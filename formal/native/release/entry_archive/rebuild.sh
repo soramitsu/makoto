@@ -7,7 +7,7 @@ rebuild_module() (
     local name=$1 source_hash=$2 object_hash=$3 cnf=$4 lrat=$5
     local root=$6 rel scratch source object setup
     : "${work:?}" "${stage:?}" "${native:?}" "${formal:?}" "${suite:?}"
-    [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]]
+    [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]] || return 1
     rel=${name//.//}
     scratch=$work/rebuild/$name
     mkdir -p "$scratch"

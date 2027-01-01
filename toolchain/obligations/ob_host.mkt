@@ -155,15 +155,26 @@ fn bare(p: &Image, e: u64) -> u64 {
     at
 }
 
-fn conjuncts(p: &Image, e: u64, out: &mut Vec<u64>, fuel: usize) uses alloc decreases fuel {
-    if fuel == 0 { return; }
-    if is_op(&p,e,SPECBINOP_AND) {
-        let v = value_of(&p,e);
-        conjuncts(&p,get(&p,v,SPECBINARY_1),&mut out,fuel-1);
-        conjuncts(&p,get(&p,v,SPECBINARY_2),&mut out,fuel-1);
-        return;
+// The parts of a conjunction from left to right. No part may be left out,
+// so nothing bounds their number.
+fn conjuncts(p: &Image, e: u64, out: &mut Vec<u64>) uses alloc {
+    let mut open: Vec<u64> = vec_new();
+    let mut waiting = 0usize;
+    let mut at = e;
+    let mut more = true;
+    while more {
+        if is_op(&p,at,SPECBINOP_AND) {
+            let v = value_of(&p,at);
+            let next = get(&p,v,SPECBINARY_2);
+            if waiting == open.len() { push(&mut open,next); } else { open[waiting] = next; }
+            waiting += 1;
+            at = get(&p,v,SPECBINARY_1);
+            continue;
+        }
+        push(&mut out,bare(&p,at));
+        more = waiting > 0;
+        if more { waiting -= 1; at = open[waiting]; }
     }
-    push(&mut out,bare(&p,e));
 }
 
 fn is_op(p: &Image, e: u64, op: u64) -> bool {
@@ -291,7 +302,7 @@ fn result_formula(p: &Image, f: u64, e: u64, fuel: usize) -> bool decreases fuel
 
 fn error_interval(p: &Image, e: u64) -> bool uses alloc {
     let mut cs: Vec<u64> = vec_new();
-    conjuncts(&p,e,&mut cs,256);
+    conjuncts(&p,e,&mut cs);
     if cs.len() != 2 || !own_op(&p,cs[0],SPECBINOP_LE) || !own_op(&p,cs[1],SPECBINOP_LE) { return false; }
     is_minus(&p,left(&p,cs[0]),b"4095") && is_result(&p,right(&p,cs[0])) && is_result(&p,left(&p,cs[1])) && is_minus(&p,right(&p,cs[1]),b"1")
 }
@@ -314,7 +325,7 @@ fn window(w: &mut World, f: u64, e: u64) -> u64 uses alloc {
     if kind_of(&w.p,e) != SPECKIND_IF { return 0; }
     let v = value_of(&w.p,e);
     let mut gs: Vec<u64> = vec_new();
-    conjuncts(&w.p,get(&w.p,v,SPECTRIPLE_0),&mut gs,256);
+    conjuncts(&w.p,get(&w.p,v,SPECTRIPLE_0),&mut gs);
     if gs.len() != 3 || !own_op(&w.p,gs[0],SPECBINOP_LE) || !own_op(&w.p,gs[1],SPECBINOP_LE) || !own_op(&w.p,gs[2],SPECBINOP_LE) { return 0; }
     if !is_zero(&w.p,left(&w.p,gs[0])) { return 0; }
     let a = right(&w.p,gs[0]);
@@ -326,7 +337,7 @@ fn window(w: &mut World, f: u64, e: u64) -> u64 uses alloc {
     let buf = found-1;
     if !same(&w.p,a,left(&w.p,gs[1])) || !same(&w.p,b,left(&w.p,gs[2])) || !plain(&w.p,f,a) || !plain(&w.p,f,b) { return 0; }
     let mut xs: Vec<u64> = vec_new();
-    conjuncts(&w.p,get(&w.p,v,SPECTRIPLE_1),&mut xs,256);
+    conjuncts(&w.p,get(&w.p,v,SPECTRIPLE_1),&mut xs);
     if xs.len() != 3 || !own_op(&w.p,xs[0],SPECBINOP_EQ) { return 0; }
     if !length_of(&w.p,left(&w.p,xs[0]),buf,false) || !length_of(&w.p,right(&w.p,xs[0]),buf,true) { return 0; }
     let mut l = Pair { a: 0, b: 0 };
@@ -337,7 +348,7 @@ fn window(w: &mut World, f: u64, e: u64) -> u64 uses alloc {
     if !same(&w.p,get(&w.p,l.a,SPECTRIPLE_1),b) || !same(&w.p,get(&w.p,l.b,SPECTRIPLE_1),b)
         || !length_of(&w.p,get(&w.p,l.a,SPECTRIPLE_2),buf,false) || !length_of(&w.p,get(&w.p,l.b,SPECTRIPLE_2),buf,true) { return 0; }
     let mut ys: Vec<u64> = vec_new();
-    conjuncts(&w.p,get(&w.p,v,SPECTRIPLE_2),&mut ys,256);
+    conjuncts(&w.p,get(&w.p,v,SPECTRIPLE_2),&mut ys);
     if ys.len() != 2 || !own_op(&w.p,ys[0],SPECBINOP_EQ) || !own_op(&w.p,ys[1],SPECBINOP_LT) { return 0; }
     if !is_buffer(&w.p,left(&w.p,ys[0]),buf,false) || !is_buffer(&w.p,right(&w.p,ys[0]),buf,true)
         || !is_result(&w.p,left(&w.p,ys[1])) || !is_zero(&w.p,right(&w.p,ys[1])) { return 0; }

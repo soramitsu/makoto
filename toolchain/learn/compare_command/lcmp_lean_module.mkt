@@ -1,0 +1,399 @@
+// The Lean text that claims the equality of two functions, with a proposed
+// proof. Helper functions are opaque: they are functions of the complete
+// clock and arguments, so one more call, one less or another argument gives
+// another answer. Only Lean decides whether the proof holds.
+//
+// Interface
+//   module(d, a, b, traced) -> Option
+//                      the text for the functions at `a` and `b` of the
+//                      canonical Core text `d`, and its plan. None when they
+//                      cannot be translated or have no plan
+//   alignment(m, d)    the plan as a member of the report
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::number;
+use cert_text::push;
+use cert_text::put;
+use cert_value::Doc;
+use lcmp_lean_body::Body;
+use lcmp_lean_body::LIMIT;
+use lcmp_lean_hint::OPEN_LEFT;
+use lcmp_lean_hint::OPEN_RIGHT;
+use lcmp_lean_hint::PAIR;
+use lcmp_lean_hint::ROW;
+use lean_layout::Layout;
+use lean_layout::RETURN;
+use lean_terms::uint;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+
+pub struct Module {
+    pub text: Vec<u8>,
+    // The loops of both functions and the rows of the plan.
+    pub left: usize,
+    pub right: usize,
+    pub plan: Vec<usize>
+}
+
+// What the next proof may use: the names of its lemmas and invariants.
+struct Rules { traced: bool, lemmas: List, invariants: List }
+
+fn clock(traced: bool) -> Vec<u8> uses alloc {
+    if traced { return copy(b"History"); }
+    copy(b"Nat")
+}
+
+fn decimal(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    number(&mut out,n as u64);
+    out
+}
+
+// The types of some terms as one product.
+fn product(parts: &List) -> Vec<u8> uses alloc {
+    let n = cert_text::entries(&parts);
+    if n == 0 { return copy(b"Unit"); }
+    if n == 1 { return entry(&parts,0); }
+    let mut out = copy(b"(");
+    for i in 0usize..n {
+        let one = entry(&parts,i);
+        if i > 0 { put(&mut out,b" \xc3\x97 "); }
+        put(&mut out,&one);
+    }
+    put(&mut out,b")");
+    out
+}
+
+// The type of all arguments and of the complete answer. The answer has the
+// clock first unless it is empty.
+struct Signature { inputs: Vec<u8>, answer: Vec<u8> }
+
+fn signature(d: &[u8], f: usize, first: &[u8]) -> Option<Signature> uses alloc {
+    let mut args = cert_text::list();
+    let mut outputs = cert_text::list();
+    if first.len() > 0 { push(&mut outputs,&first); }
+    let ret = lean_terms::ty(&d,field(&d,f,b"ret"))?;
+    push(&mut outputs,&ret);
+    let params = std::json_value::array_offsets(&d,field(&d,f,b"params"))?;
+    let locals = field(&d,f,b"locals");
+    for i in 0usize..params.len() {
+        let id = uint(&d,field(&d,params[i],b"local"))?;
+        let ty = field(&d,item(&d,locals,id),b"ty");
+        if ty >= d.len() { return None; }
+        let text = lean_terms::ty(&d,ty)?;
+        let mode = field(&d,params[i],b"mode");
+        if is_value(&d,mode,b"\"RefMut\"") { push(&mut outputs,&text); }
+        else if !is_value(&d,mode,b"\"Ref\"") && !is_value(&d,mode,b"\"Value\"") { return None; }
+        push(&mut args,&text);
+    }
+    let inputs = product(&args);
+    let answer = product(&outputs);
+    Some(Signature { inputs: inputs, answer: answer })
+}
+
+// ---- Proof steps --------------------------------------------------------------------------------
+
+fn listed(names: &List, out: &mut Vec<u8>) uses alloc {
+    for i in 0usize..cert_text::entries(&names) {
+        let one = entry(&names,i);
+        put(&mut out,b", ");
+        put(&mut out,&one);
+    }
+}
+
+// The lemmas that say what a compared loop returns.
+fn norms(names: &List) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&names) {
+        let one = entry(&names,i);
+        if !std::bytes::starts_with(&one,b"norm") { continue; }
+        if out.len() > 0 { put(&mut out,b", "); }
+        put(&mut out,&one);
+    }
+    out
+}
+
+fn solve(r: &Rules, definitions: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut known = copy(b"BitVec.le_def, BitVec.lt_def");
+    listed(&r.invariants,&mut known);
+    let side = fill(b"(disch := first | assumption | (simp_all [{}] <;> omega) | fail)",&known,b"",b"");
+    put(&mut out,b"  simp ");
+    put(&mut out,&side);
+    put(&mut out,b" [");
+    put(&mut out,&definitions);
+    listed(&r.lemmas,&mut out);
+    if r.traced { put(&mut out,b", peel, stride, resume"); }
+    put(&mut out,b", BitVec.add_comm, -Prod.exists]\n");
+    if r.traced {
+        put(&mut out,b"  all_goals repeat' (split at * <;> (try simp_all [BitVec.add_comm, -Prod.exists]) <;> subst_vars)\n");
+        put(&mut out,b"  all_goals try simp_all [BitVec.add_comm, -Prod.exists]");
+    } else { put(&mut out,b"  all_goals repeat' (split <;> try simp_all [BitVec.add_comm, -Prod.exists])"); }
+    put(&mut out,b"\n  all_goals try simp_all [-Prod.exists, BitVec.le_def, BitVec.lt_def, BitVec.toNat_not, BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_eq]\n");
+    // An opened round can establish the invariant of the rest of the loop
+    // only after its guard was split into two cases.
+    let after = norms(&r.lemmas);
+    if r.traced && after.len() > 0 {
+        let words = fill(b"  all_goals try simp {} [{}, -Prod.exists]\n",&side,&after,b"");
+        put(&mut out,&words);
+    }
+    put(&mut out,b"  all_goals omega\n");
+}
+
+// ---- Loops --------------------------------------------------------------------------------------
+
+fn types(d: &[u8], b: &Body, lp: &Layout, key: &[u8], first: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let locals = field(&d,b.f,b"locals");
+    let captured = lean_layout::shape(&d,locals,&lp.captures,b"")?;
+    let state = lean_layout::shape(&d,locals,&lp.carried,&first)?;
+    let mut out = fill(b"abbrev C{} := {}\n",&key,&captured,b"");
+    let one = fill(b"abbrev S{} := {}\n",&key,&state,b"");
+    put(&mut out,&one);
+    if lp.jumps.len() == 0 {
+        let two = fill(b"abbrev O{} := S{}\n",&key,&key,b"");
+        put(&mut out,&two);
+        return Some(out);
+    }
+    let two = fill(b"inductive O{} where\n  | done (s : S{})\n",&key,&key,b"");
+    put(&mut out,&two);
+    for i in 0usize..lp.jumps.len() {
+        let j = lp.jumps[i];
+        let name = lean_layout::name(j)?;
+        if j.kind == RETURN { let line = fill(b"  | {} (s : Answer)\n",&name,b"",b""); put(&mut out,&line); }
+        else { let line = fill(b"  | {} (s : S{})\n",&name,&key,b""); put(&mut out,&line); }
+    }
+    put(&mut out,b"  deriving Inhabited\n");
+    Some(out)
+}
+
+fn params(key: &[u8]) -> Vec<u8> uses alloc { fill(b"(h : Helpers) (c : C{}) (s : S{})",&key,&key,b"") }
+
+fn step(side: &[u8], b: &Body, i: usize, key: &[u8], out: &mut Vec<u8>) uses alloc {
+    let digits = decimal(i);
+    let name = fill(b"{}step{}",&side,&digits,b"");
+    let given = params(&key);
+    let body = entry(&b.steps,i);
+    let one = fill(b"def {} {} : Option ",&name,&given,b"");
+    let two = fill(b"(Sum S{} O{}) :=\n  {}\n",&key,&key,&body);
+    let three = fill(b"def {}{} {} := ",&side,&digits,&given);
+    let four = fill(b"loop ({} h c) s\n",&name,b"",b"");
+    put(&mut out,&one);
+    put(&mut out,&two);
+    put(&mut out,&three);
+    put(&mut out,&four);
+}
+
+fn opened(d: &[u8], b: &Body, side: &[u8], i: usize, rounds: usize, r: &mut Rules, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let digits = decimal(i);
+    let key = fill(b"{}{}",&side,&digits,b"");
+    let lp = lean_layout::read(&d,b.f,b.loops[i])?;
+    let first = clock(r.traced);
+    let made = types(&d,&b,&lp,&key,&first)?;
+    put(&mut out,&made);
+    step(&side,&b,i,&key,&mut out);
+    let given = params(&key);
+    let times = decimal(rounds);
+    let one = fill(b"theorem expose{} {} : {} h c s = ",&key,&given,&key);
+    let two = fill(b"peel ({}step{} h c) {} s := (peel_eq _ _ _).symm\n",&side,&digits,&times);
+    put(&mut out,&one);
+    put(&mut out,&two);
+    let fact = fill(b"expose{}",&key,b"",b"");
+    let shown = fill(b"{}step{}",&side,&digits,b"");
+    push(&mut r.lemmas,&fact);
+    push(&mut r.lemmas,&shown);
+    Some(())
+}
+
+// What the loop `k` of one side returns, given the invariant of loop `i`.
+fn normal(side: &[u8], k: usize, before: usize, key: &[u8], r: &mut Rules, out: &mut Vec<u8>) uses alloc {
+    let digits = decimal(k);
+    let given = params(&key);
+    let name = fill(b"{}{}",&side,&digits,b"");
+    let mut lhs = fill(b"{} h c s",&name,b"",b"");
+    if before > 0 {
+        let rounds = decimal(before);
+        let one = fill(b"theorem start{} {} : {} = ",&name,&given,&lhs);
+        let two = fill(b"resume ({}step{} h c) {} s := (resume_eq _ _ _).symm\n",&side,&digits,&rounds);
+        put(&mut out,&one);
+        put(&mut out,&two);
+        let rest = fill(b"loop ({}step{} h c) s",&side,&digits,b"");
+        cert_text::reset(&mut lhs,&rest);
+        let fact = fill(b"start{}",&name,b"",b"");
+        let shown = fill(b"{}step{}",&side,&digits,b"");
+        push(&mut r.lemmas,&fact);
+        push(&mut r.lemmas,&shown);
+    }
+    let one = fill(b"theorem norm{} {} (ok : inv{} c s) :\n",&name,&given,&key);
+    let two = fill(b"    {} = some (total{} h c s) := by\n  obtain \xe2\x9f\xa8z, hl, hr\xe2\x9f\xa9 := check{} h c s ok\n",&lhs,&key,&key);
+    put(&mut out,&one);
+    put(&mut out,&two);
+    if before > 0 { let line = fill(b"  change {} h c s = _\n",&name,b"",b""); put(&mut out,&line); }
+    let last = fill(b"  simp [total{}, hl, hr]\n",&key,b"",b"");
+    put(&mut out,&last);
+    let fact = fill(b"norm{}",&name,b"",b"");
+    push(&mut r.lemmas,&fact);
+}
+
+fn paired(d: &[u8], left: &Body, right: &Body, cells: &[usize], r: &mut Rules, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let i = cells[1];
+    let j = cells[2];
+    let key = decimal(i);
+    let other = decimal(j);
+    let first = clock(r.traced);
+    let x = lean_layout::read(&d,left.f,left.loops[i])?;
+    let y = lean_layout::read(&d,right.f,right.loops[j])?;
+    let made = types(&d,&left,&x,&key,&first)?;
+    let twin = types(&d,&right,&y,&key,&first)?;
+    if made.len() != twin.len() || std::byte_index::compare(&made,&twin) != 0 { return None; }
+    put(&mut out,&made);
+    let bind = lean_layout::bind(&x)?;
+    let inv = entry(&left.invariants,i);
+    let rank = entry(&left.ranks,i);
+    let given = params(&key);
+    let state = fill(b"{} (c : C{}) (s : S{})",&key,&key,&key);
+    let one = fill(b"def inv{} : Prop := {}{}\n",&state,&bind,&inv);
+    let two = fill(b"def rank{} : Nat := {}{}\n",&state,&bind,&rank);
+    put(&mut out,&one);
+    put(&mut out,&two);
+    step(b"L",&left,i,&key,&mut out);
+    step(b"R",&right,j,&key,&mut out);
+    let three = fill(b"theorem check{} {} (ok : inv{} c s) :\n",&key,&given,&key);
+    let four = fill(b"    \xe2\x88\x83 z, L{} h c s = some z \xe2\x88\xa7 R{} h c s = some z := by\n",&key,&other,b"");
+    put(&mut out,&three);
+    put(&mut out,&four);
+    if cells[3] == 0 && cells[4] == 0 { put(&mut out,b"  apply paired _ _"); }
+    else {
+        let more = decimal(cells[3]);
+        let less = decimal(cells[4]);
+        let words = fill(b"  apply pairedStride _ _ {} {}",&more,&less,b"");
+        put(&mut out,&words);
+    }
+    let five = fill(b" (inv{} c) (rank{} c) _ _ ok\n  intro u hu\n  simp only [inv{}] at hu\n",&key,&key,&key);
+    put(&mut out,&five);
+    let mut definitions = fill(b"Lstep{}, Rstep{}, ",&key,&other,b"");
+    let last = fill(b"inv{}, rank{}",&key,&key,b"");
+    put(&mut definitions,&last);
+    solve(&r,&definitions,&mut out);
+    let total = fill(b"def total{} {} := (L{} h c s).getD default\n",&key,&given,&key);
+    put(&mut out,&total);
+    normal(b"L",i,cells[5],&key,&mut r,&mut out);
+    normal(b"R",j,cells[6],&key,&mut r,&mut out);
+    let name = fill(b"inv{}",&key,b"",b"");
+    push(&mut r.invariants,&name);
+    Some(())
+}
+
+// ---- The whole text -----------------------------------------------------------------------------
+
+fn merged(a: &[usize], b: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a.len() || j < b.len() {
+        let left = i < a.len() && (j == b.len() || a[i] <= b[j]);
+        let value = if left { a[i] } else { b[j] };
+        cert_text::cell(&mut out,value);
+        if left && j < b.len() && a[i] == b[j] { j += 1; }
+        if left { i += 1; } else { j += 1; }
+    }
+    out
+}
+
+// The constants, the helpers and, for the history, the events.
+fn helpers(d: &[u8], left: &Body, right: &Body, own: &Signature, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    let constants = merged(&left.constants,&right.constants);
+    for i in 0usize..constants.len() {
+        let ty = field(&d,item(&d,field(&d,0,b"consts"),constants[i]),b"ty");
+        if ty >= d.len() { return None; }
+        let text = lean_terms::ty(&d,ty)?;
+        let digits = decimal(constants[i]);
+        let line = fill(b"  const{} : {}\n",&digits,&text,b"");
+        put(&mut fields,&line);
+    }
+    let calls = merged(&left.calls,&right.calls);
+    if left.traced { put(&mut out,b"inductive Event where\n"); }
+    for i in 0usize..calls.len() {
+        let f = item(&d,field(&d,0,b"fns"),calls[i]);
+        if f >= d.len() { return None; }
+        let s = signature(&d,f,b"")?;
+        let digits = decimal(calls[i]);
+        if left.traced { let line = fill(b"  | call{} (args : {})\n",&digits,&s.inputs,b""); put(&mut out,&line); }
+        let line = fill(b"  f{} : Nat \xe2\x86\x92 {} \xe2\x86\x92 {}\n",&digits,&s.inputs,&s.answer);
+        put(&mut fields,&line);
+    }
+    if left.traced { put(&mut out,b"abbrev History := List Event\n"); }
+    let words = fill(b"abbrev Inputs := {}\nabbrev Answer := {}\nstructure Helpers where\n{}\n",&own.inputs,&own.answer,&fields);
+    put(&mut out,&words);
+    Some(())
+}
+
+pub fn module(d: &[u8], a: usize, b: usize, traced: bool) -> Option<Module> uses alloc {
+    let mut left = lcmp_lean_body::body(a,b"L",traced);
+    let mut right = lcmp_lean_body::body(b,b"R",traced);
+    let one = lcmp_lean_body::entry(&mut left,&d)?;
+    let two = lcmp_lean_body::entry(&mut right,&d)?;
+    let mut plan: Vec<usize> = vec_new();
+    if !lcmp_lean_hint::plan(&left.hints,&right.hints,traced,&mut plan) { return None; }
+    let lemmas = cert_text::list();
+    let invariants = cert_text::list();
+    let mut r = Rules { traced: traced, lemmas: lemmas, invariants: invariants };
+    let first = clock(traced);
+    let own = signature(&d,a,&first)?;
+    let mut out: Vec<u8> = vec_new();
+    lcmp_lean_text::semantics(&mut out);
+    if traced { lcmp_lean_text::alignment(&mut out); }
+    put(&mut out,b"\nnamespace MakotoProof\nopen MakotoLoop\nnoncomputable section\nset_option linter.all false\nset_option maxHeartbeats 4000000\nset_option maxRecDepth 4096\n");
+    put(&mut out,b"local instance {\xce\xb1 \xce\xb2 : Type} [Inhabited \xce\xb1] : Inhabited (Sum \xce\xb1 \xce\xb2) := \xe2\x9f\xa8Sum.inl default\xe2\x9f\xa9\n\n");
+    helpers(&d,&left,&right,&own,&mut out)?;
+    for k in 0usize..plan.len()/ROW {
+        let at = k*ROW;
+        if plan[at] == OPEN_LEFT { opened(&d,&left,b"L",plan[at+1],plan[at+2],&mut r,&mut out)?; }
+        else if plan[at] == OPEN_RIGHT { opened(&d,&right,b"R",plan[at+1],plan[at+2],&mut r,&mut out)?; }
+        else { paired(&d,&left,&right,&plan[at..at+ROW],&mut r,&mut out)?; }
+        if out.len() > LIMIT { return None; }
+    }
+    put(&mut out,&one);
+    put(&mut out,&two);
+    put(&mut out,b"\ntheorem equivalent (h : Helpers) (args : Inputs) :\n    \xe2\x88\x83 o, L h args = some o \xe2\x88\xa7 R h args = some o := by\n");
+    solve(&r,b"L, R",&mut out);
+    put(&mut out,b"end\nend MakotoProof\n#print axioms MakotoProof.equivalent\n");
+    if out.len() > LIMIT { return None; }
+    Some(Module { text: out, left: left.loops.len(), right: right.loops.len(), plan: plan })
+}
+
+fn pair_of(d: &mut Doc, t: usize, name: &[u8], a: usize, b: usize) uses alloc {
+    let list = cert_value::put_array(&mut d,t,&name);
+    let one = lbench_json::count(&mut d,a as u64);
+    cert_value::push(&mut d,list,one);
+    let two = lbench_json::count(&mut d,b as u64);
+    cert_value::push(&mut d,list,two);
+}
+
+/// The plan as a member of the report.
+pub fn alignment(m: &Module, d: &mut Doc) -> usize uses alloc {
+    let t = cert_value::table(&mut d);
+    lbench_json::put_count(&mut d,t,b"left_loops",m.left as u64);
+    lbench_json::put_count(&mut d,t,b"right_loops",m.right as u64);
+    let rows = cert_value::put_array(&mut d,t,b"proof");
+    for k in 0usize..m.plan.len()/ROW {
+        let at = k*ROW;
+        let one = cert_value::table(&mut d);
+        if m.plan[at] == PAIR {
+            pair_of(&mut d,one,b"pair",m.plan[at+1],m.plan[at+2]);
+            pair_of(&mut d,one,b"steps",m.plan[at+3]+1,m.plan[at+4]+1);
+            pair_of(&mut d,one,b"prefix",m.plan[at+5],m.plan[at+6]);
+        } else {
+            let digits = decimal(m.plan[at+1]);
+            let mut key = copy(b"L");
+            if m.plan[at] == OPEN_RIGHT { cert_text::reset(&mut key,b"R"); }
+            put(&mut key,&digits);
+            cert_value::put_text(&mut d,one,b"expose",&key);
+            lbench_json::put_count(&mut d,one,b"steps",m.plan[at+2] as u64);
+        }
+        cert_value::push(&mut d,rows,one);
+    }
+    t
+}

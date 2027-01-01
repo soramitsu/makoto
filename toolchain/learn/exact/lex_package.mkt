@@ -1,0 +1,129 @@
+// A standalone learned library has a fixed manifest, one implementation
+// and its specification. Versions share the backing source bytes.
+use cert_text::fill;
+use cert_text::put;
+use lpkg_snapshot::Version;
+use src_object::Object;
+use src_object::ROW;
+use src_object::below;
+use std::bytes::equal;
+
+const INVALID: [u8; 49] = b"invalid source inventory for the learned function";
+
+// Check the three sorted relative paths before using them as file names.
+// The byte ranges must still belong to the backing object of this version.
+fn standalone(files: &Object, v: &Version) -> bool uses alloc {
+    if !files.good || !v.good || lpkg_snapshot::has_lock(&v)
+        || !equal(&v.prefix,b"learned/") || v.rows.len() != 3*ROW { return false; }
+    for i in 0usize..3 {
+        let at = i*ROW;
+        let lo = v.rows[at];
+        let hi = v.rows[at+1];
+        if lo > hi || hi > files.names.len() || hi-lo < v.prefix.len()
+            || !equal(&files.names[lo..lo+v.prefix.len()],&v.prefix)
+            || v.rows[at+2] > v.rows[at+3] || v.rows[at+3] > files.data.len()
+            || v.rows[at+4] != 0 { return false; }
+    }
+    let manifest = lpkg_snapshot::path(&files,&v,0);
+    let code = lpkg_snapshot::path(&files,&v,1);
+    if !equal(&manifest,b"Kamotsu.toml") || cert_names::module_source(&code) != cert_names::MODULE {
+        return false;
+    }
+    let path = lpkg_snapshot::path(&files,&v,2);
+    let expected = fill(b"src/{}.spec.mkt",&code[4..code.len()-4],b"",b"");
+    equal(&path,&expected)
+}
+
+fn candidate(files: &mut Object, base: &Version, changes: &lpkg_snapshot::Changes,
+             problem: &mut Vec<u8>) -> Option<Version> uses alloc {
+    let mut list = diag::diagnostics();
+    let v = lpkg_snapshot::candidate(&mut files,&base,&changes,&mut list);
+    if diag::error_count(&list) != 0 || !standalone(&files,&v) {
+        put(&mut problem,&INVALID);
+        return None;
+    }
+    Some(v)
+}
+
+pub fn fresh(files: &mut Object, module: &[u8], code: &[u8], spec_text: &[u8],
+             problem: &mut Vec<u8>) -> Option<Version> uses alloc {
+    if problem.len() != 0 { return None; }
+    if !files.good || !cert_names::is_identifier(&module) { put(&mut problem,&INVALID); return None; }
+    let prefix = cert_text::copy(b"learned/");
+    let base = Version { good: true, prefix: prefix, rows: vec_new(), lock: vec_new() };
+    let manifest = lpkg_scratch::manifest(&module);
+    let implementation = fill(b"src/{}.mkt",&module,b"",b"");
+    let interface = fill(b"src/{}.spec.mkt",&module,b"",b"");
+    let mut changes = lpkg_snapshot::changes();
+    lpkg_snapshot::change(&mut changes,b"Kamotsu.toml",&manifest);
+    lpkg_snapshot::change(&mut changes,&implementation,&code);
+    lpkg_snapshot::change(&mut changes,&interface,&spec_text);
+    candidate(&mut files,&base,&changes,&mut problem)
+}
+
+pub fn revised(files: &mut Object, base: &Version, module: &[u8], spec_text: &[u8],
+               problem: &mut Vec<u8>) -> Option<Version> uses alloc {
+    if problem.len() != 0 { return None; }
+    if !standalone(&files,&base) { put(&mut problem,&INVALID); return None; }
+    let interface = fill(b"src/{}.spec.mkt",&module,b"",b"");
+    let current = lpkg_snapshot::path(&files,&base,2);
+    if !equal(&interface,&current) { put(&mut problem,&INVALID); return None; }
+    let mut changes = lpkg_snapshot::changes();
+    lpkg_snapshot::change(&mut changes,&interface,&spec_text);
+    candidate(&mut files,&base,&changes,&mut problem)
+}
+
+pub fn tree(files: &Object, v: &Version) -> Vec<u8> uses alloc {
+    if !standalone(&files,&v) { return vec_new(); }
+    let mut d = cert_value::new();
+    let records = cert_value::array(&mut d);
+    for i in 0usize..lpkg_snapshot::count(&v) {
+        let path = lpkg_snapshot::path(&files,&v,i);
+        let role = cert_text::word(b"manifest module spec",i);
+        let digest = cert_digest::of(b"source",&files.data[v.rows[i*ROW+2]..v.rows[i*ROW+3]]);
+        let record = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,record,b"digest",&digest);
+        cert_value::put_text(&mut d,record,b"path",&path);
+        cert_value::put_text(&mut d,record,b"role",&role);
+        cert_value::push(&mut d,records,record);
+    }
+    let bytes = cert_value::canonical(&d,records);
+    cert_digest::of(b"source-tree",&bytes)
+}
+
+fn failed(problem: &mut Vec<u8>, code: i64) -> bool uses alloc,env {
+    let reason = host::message(code);
+    put(&mut problem,b"cannot write the learned library: ");
+    put(&mut problem,&reason);
+    false
+}
+
+// The caller owns the empty private directory and its cleanup. Require
+// exclusive creation of src and every file, writing the manifest last.
+pub fn materialize(dir: &[u8], files: &Object, v: &Version, problem: &mut Vec<u8>)
+        -> bool uses alloc,env,fs {
+    if problem.len() != 0 { return false; }
+    if !standalone(&files,&v) { put(&mut problem,&INVALID); return false; }
+    let kind = match host::look(&dir,false) {
+        Ok(f) => f.kind,
+        Err(code) => { return failed(&mut problem,code); },
+    };
+    if kind != host::DIRECTORY { put(&mut problem,b"expected a private directory"); return false; }
+    let names = match std::directory::names(&dir,1) {
+        Ok(entries) => entries,
+        Err(code) => { return failed(&mut problem,code); },
+    };
+    if names.len() != 0 { put(&mut problem,b"expected an empty directory"); return false; }
+    let src = below(&dir,b"src");
+    let made = host_calls::sys_mkdir(&src,0o700);
+    if made < 0 { return failed(&mut problem,made); }
+    let order = [1usize,2,0];
+    for k in 0usize..order.len() {
+        let i = order[k];
+        let name = lpkg_snapshot::path(&files,&v,i);
+        let path = below(&dir,&name);
+        let code = host::write_new(&path,&files.data[v.rows[i*ROW+2]..v.rows[i*ROW+3]],0o600);
+        if code < 0 { return failed(&mut problem,code); }
+    }
+    true
+}

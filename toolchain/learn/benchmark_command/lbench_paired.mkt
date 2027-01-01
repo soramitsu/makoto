@@ -1,0 +1,143 @@
+// Selection between libraries that have been proved to be equal. Whoever
+// proposes one has checked its proof and its fixtures before.
+//
+// Interface
+//   pool()                      no candidates yet
+//   screen(q, b, i, d, attempt, node, problem)     time library i as the
+//                               proposal with this number. The number of the
+//                               proposal that has the same bytes, usually
+//                               itself, or NONE. `node` is its report
+//   finalists(q)                the proposals within the first band
+//   confirm(q, b, chosen, attempts, tie, d, scores, problem)     nine more
+//                               runs of each, in alternating order. The report
+//                               becomes a member of the node of its proposal
+//   contenders(q, b, finalists, attempts, tied, d, problem)     confirm all
+//                               and keep the ones within the last band. Two
+//                               or more need the tie rows, if there are some
+//   settle(q, b, contenders, attempts, d, problem)     the first of those that
+//                               the tie rows leave
+//   rule(d, finalists, contenders, tie_rows)     how it was selected
+use cert_value::Doc;
+use cert_value::NONE;
+use lbench_abi::Benches;
+use lbench_json::put_count;
+use lbench_json::put_real;
+
+pub const OBJECTIVE: [u8; 67] = b"median paired teacher_ns / candidate_ns over all confirmation pairs";
+pub const CONFIRMATIONS: usize = 9;
+const ONE: u64 = 0x3ff0000000000000;
+
+// Candidate k has the number indices[k] and the library benches[k]. Byte-equal
+// libraries share the times of the first one and get no vote of their own.
+pub struct Pool { pub indices: Vec<usize>, pub benches: Vec<usize>, pub natives: Vec<usize>, pub times: Vec<u64>, pub ratios: Vec<u64> }
+
+pub fn pool() -> Pool uses alloc { Pool { indices: vec_new(), benches: vec_new(), natives: vec_new(), times: vec_new(), ratios: vec_new() } }
+
+pub fn screen(q: &mut Pool, b: &Benches, i: usize, d: &mut Doc, attempt: usize, node: &mut usize, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let artifact = cert_text::entry(&b.artifacts,i);
+    for k in 0usize..q.indices.len() {
+        if cert_text::compare_entry(&b.artifacts,q.benches[k],&artifact) != 0 { continue; }
+        node = lbench_json::copy(&mut d,q.natives[k]);
+        return q.indices[k];
+    }
+    let teacher = if q.indices.len() == 0 { i } else { q.benches[0] };
+    let mut score = lbench_times::Summary { middle: 0, p05: 0, pooled: 0 };
+    node = lbench_abi::measure(&b,i,teacher,&mut d,&mut score,&mut problem);
+    if node == NONE { return NONE; }
+    cert_text::cell(&mut q.indices,attempt);
+    cert_text::cell(&mut q.benches,i);
+    cert_text::cell(&mut q.natives,node);
+    lbench_times::append(&mut q.times,score.p05);
+    lbench_times::append(&mut q.ratios,score.pooled);
+    attempt
+}
+
+pub fn finalists(q: &Pool) -> Vec<usize> uses alloc { lbench_bands::within(&q.indices,&q.times,lbench_bands::SCREEN) }
+
+fn has(list: &[usize], x: usize) -> bool {
+    for i in 0usize..list.len() { if list[i] == x { return true; } }
+    false
+}
+
+// The numbers of the participants, and for each its time in relation to the
+// teacher. Lower is better in every stage.
+pub struct Scores { pub indices: Vec<usize>, pub times: Vec<u64> }
+
+pub fn scores() -> Scores uses alloc { Scores { indices: vec_new(), times: vec_new() } }
+
+pub fn confirm(q: &Pool, b: &Benches, chosen: &[usize], attempts: &[usize], tie: bool, d: &mut Doc, out: &mut Scores, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let mut who: Vec<usize> = vec_new();
+    for k in 0usize..q.indices.len() { if has(&chosen,q.indices[k]) { cert_text::cell(&mut who,k); } }
+    let n = who.len();
+    let mut s = lbench_abi::samples();
+    for round in 0usize..CONFIRMATIONS {
+        let reverse = round%2 == 1;
+        for j in 0usize..n {
+            let k = if reverse { n-1-j } else { j };
+            if !lbench_abi::sample(&b,q.benches[who[k]],q.benches[0],reverse,tie,&mut d,&mut s,&mut problem) { return false; }
+        }
+    }
+    for k in 0usize..n {
+        let mut runs: Vec<usize> = vec_new();
+        for round in 0usize..CONFIRMATIONS { cert_text::cell(&mut runs,round*n+(if round%2 == 1 { n-1-k } else { k })); }
+        let mine = lbench_abi::chosen(&s,&runs);
+        let all = lbench_times::summary(&mine.trials);
+        let report = lbench_abi::summarize(&mut d,&mine);
+        let index = q.indices[who[k]];
+        cert_text::cell(&mut out.indices,index);
+        lbench_times::append(&mut out.times,real::div(ONE,all.pooled));
+        if tie { cert_value::set(&mut d,attempts[index],b"tie_break",report); }
+        else { cert_value::set(&mut d,attempts[index],b"confirmation",report); }
+    }
+    true
+}
+
+fn band(tied: bool) -> u64 { if tied { lbench_bands::TIE } else { lbench_bands::PRIMARY } }
+
+// Empty if a run failed.
+pub fn contenders(q: &Pool, b: &Benches, finalists: &[usize], attempts: &[usize], tied: bool, d: &mut Doc, problem: &mut Vec<u8>) -> Vec<usize> uses alloc,env,fs,time {
+    let mut found = scores();
+    if !confirm(&q,&b,&finalists,&attempts,false,&mut d,&mut found,&mut problem) { return vec_new(); }
+    lbench_bands::within(&found.indices,&found.times,band(tied))
+}
+
+// NONE if a run failed. One contender needs no more runs.
+pub fn settle(q: &Pool, b: &Benches, contenders: &[usize], attempts: &[usize], tied: bool, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    if contenders.len() == 0 { return NONE; }
+    if !tied || contenders.len() == 1 { return contenders[0]; }
+    let mut extra = scores();
+    if !confirm(&q,&b,&contenders,&attempts,true,&mut d,&mut extra,&mut problem) { return NONE; }
+    let left = lbench_bands::within(&extra.indices,&extra.times,lbench_bands::TIE);
+    left[0]
+}
+
+fn put_words(d: &mut Doc, parent: usize, name: &[u8], words: &[u8]) uses alloc {
+    let n = cert_value::string(&mut d,&words);
+    cert_value::set(&mut d,parent,&name,n);
+}
+
+pub fn put_indices(d: &mut Doc, parent: usize, name: &[u8], xs: &[usize]) uses alloc {
+    let list = cert_value::array(&mut d);
+    for i in 0usize..xs.len() {
+        let n = lbench_json::count(&mut d,xs[i] as u64);
+        cert_value::push(&mut d,list,n);
+    }
+    cert_value::set(&mut d,parent,&name,list);
+}
+
+pub fn rule(d: &mut Doc, finalists: &[usize], contenders: &[usize], tie_rows: usize) -> usize uses alloc {
+    let root = cert_value::table(&mut d);
+    put_words(&mut d,root,b"method",b"native-paired-v2");
+    put_count(&mut d,root,b"screen_runs",3);
+    put_indices(&mut d,root,b"finalists",&finalists);
+    put_count(&mut d,root,b"confirmation_runs",CONFIRMATIONS as u64);
+    put_words(&mut d,root,b"order",b"alternating forward and reverse");
+    put_real(&mut d,root,b"screen_band",lbench_bands::SCREEN);
+    put_real(&mut d,root,b"confirmation_band",band(tie_rows > 0));
+    put_indices(&mut d,root,b"contenders",&contenders);
+    put_count(&mut d,root,b"tie_rows",tie_rows as u64);
+    put_count(&mut d,root,b"tie_runs",CONFIRMATIONS as u64);
+    put_real(&mut d,root,b"tie_band",lbench_bands::TIE);
+    put_words(&mut d,root,b"tie_break",b"earliest representative within the final latency band");
+    root
+}

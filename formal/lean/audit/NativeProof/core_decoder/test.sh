@@ -17,14 +17,14 @@ generate() {
     "$CORE_DECODER" "$1" "$fixture/ids.json" "$here/DecodedCore.lean.in" "$2"
 }
 mkdir "$work/good" "$work/bad"
-[[ $(generate "$fixture/core.json" "$work/good") == 0 ]]
+[[ $(generate "$fixture/core.json" "$work/good") == 0 ]] || exit 1
 (cd "$work/good" && shasum -a 256 -c "$fixture/expected.sha256")
 refuse() {
     if generate "$work/edit" "$work/bad" > "$work/out" 2> "$work/err"; then
         echo 'Accepted a noncanonical fragment or missing mutation' >&2
         exit 1
     fi
-    [[ ! -s $work/out && ! -e $work/bad/CoreBytes0.lean ]]
+    [[ ! -s $work/out && ! -e $work/bad/CoreBytes0.lean ]] || exit 1
     grep -q 'Invalid canonical Core' "$work/err"
 }
 { cat "$fixture/core.json"; printf '\n'; } > "$work/edit"

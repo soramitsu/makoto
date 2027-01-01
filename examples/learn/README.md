@@ -80,10 +80,10 @@ wrote still applies.
 Paths passed to `--keys` and `--out` are relative to the working directory.
 The [lookup report](../../docs/learn.md#learn-a-lookup-on-sorted-keys)
 records the digest of the key file, divisor, full-table hit count and
-probe counts. The probes cover a finite sample. Proof replay for all
-legal inputs, interpreter step counts and native timing still need
-the legacy Kamotsu command and its
-`makoto.learn.v1` report.
+probe counts. The probes cover a finite sample. For proof replay,
+interpreter step counts and paired native timings, follow the
+[training command instructions](../../docs/learn.md#learn-a-lookup-on-sorted-keys).
+That command records the checked candidate in a `makoto.learn.v1` report.
 
 ## What these examples learn
 

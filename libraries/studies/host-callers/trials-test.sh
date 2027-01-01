@@ -316,6 +316,7 @@ baseline() { printf '{"ordered_ids_and_classes": "%s", %s}\n' "$(printf '%b' "$2
 check() {
     rm -f gaps rows
     printf '%b' "$2" > lines
+    if [ "$export" = iroha_p2p ]; then printf '%b' "$outcomes" >> lines; fi
     "$trials" check f "$export" "$1" lines gaps rows ${3:+"$3"}
 }
 first='config::read#s1.assert.1' second='config::read#s2.assert.1'
@@ -388,6 +389,7 @@ echo '{}' > f/contracts/inventory.json
 # A linked program has a baseline for some modules and one for the rest.
 export=iroha_p2p
 package iroha_p2p iroha_p2p
+outcomes='all outcomes\t2 examples\t1 compared\t9 steps\t4 checks held\n'
 one='shared::one#s1.assert.1' two='other::two#s5.assert.1' three='other::three#s8.assert.1'
 for scope in records consensus streams-iroha_p2p boundaries-iroha_p2p interfaces-iroha_p2p; do
     baseline "$scope.json" '' "\"modules\": [\"none_${scope%%-*}\"], \"open_goals\": [], \"unpaired\": []"
@@ -496,6 +498,11 @@ want 2 'usage' 'an unknown option' script iroha_config --some
 rm table
 want 1 'does not cover' 'a refusal in the script' script iroha_config --record-regressions --open-goals table
 [ ! -e table ] || fail 'a refusal wrote rows'
+printf 'iroha_p2p\t2 goals\t1 public functions\n' > answer
+want 1 'examples of iroha_p2p did not run' 'missing outcomes' script iroha_p2p
+grep -q ' iroha_p2p --outcomes$' words || fail 'the script: missing --outcomes'
+printf '%b' "$outcomes" >> answer
+want 0 'all outcomes' 'linked examples' script iroha_p2p
 printf 'echo "no tools" >&2\nexit 1\n' > f/diagnostics/inspect.sh
 want 1 'no tools' 'a failed inspection' script iroha_config --all-regressions
 

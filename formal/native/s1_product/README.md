@@ -26,7 +26,7 @@ built from this checkout.
 ```sh
 pkg=$(mktemp -d)
 cp -R formal/native/s1_product/src formal/native/s1_product/Kamotsu.toml "$pkg/"
-target/release/kamotsu --package "$pkg" test --native
+target/makoto/bin/kamotsu --package "$pkg" test --native
 ```
 
 ## Direct certificate instance

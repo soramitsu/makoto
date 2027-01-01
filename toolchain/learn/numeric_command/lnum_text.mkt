@@ -1,0 +1,125 @@
+// The body of the target from one model for each output.
+//
+// Interface
+//   used(h, choice, marks)        set the mark of each feature that one of
+//        these models reads. There are at most 32 features
+//   body(p, teacher, target, params, s, e, h, choice, optimized, out,
+//        problem) -> bool
+//        `params` are the names of the target's parameters. Without
+//        `optimized` the text is right for every length of a sequence
+use cert_text::List;
+use cert_text::put;
+use image::Image;
+use lnum_dynamic::Encoding;
+use lnum_heads::Heads;
+use lnum_shape::Shape;
+use model::bits;
+use model::signed;
+
+pub fn used(h: &Heads, choice: &[usize], marks: &mut [usize]) {
+    for output in 0usize..choice.len() {
+        let n = lnum_heads::trial(&h,output,choice[output]);
+        model::mark(&h.kept.cells[lnum_heads::first_cell(&h,n)..lnum_heads::end_cell(&h,n)],&mut marks);
+    }
+}
+
+fn starts(name: &[u8], prefix: &[u8]) -> bool {
+    if name.len() < prefix.len() { return false; }
+    for i in 0usize..prefix.len() { if name[i] != prefix[i] { return false; } }
+    true
+}
+
+// No parameter starts with the prefix of the new names.
+fn fresh(params: &List) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"learn");
+    let mut taken = true;
+    while taken {
+        taken = false;
+        for i in 0usize..cert_text::entries(&params) {
+            let name = cert_text::entry(&params,i);
+            if starts(&name,&out) { taken = true; }
+        }
+        if taken { cert_text::byte(&mut out,95); }
+    }
+    out
+}
+
+// One total takes the place of all used sums of a graph. The first of them
+// has its range, and the others are zero.
+fn fuse(marks: &[bool], highs: &mut Vec<u64>) {
+    let mut first = 0usize;
+    let mut all = 0i64;
+    for j in 3usize..marks.len() {
+        if !marks[j] { continue; }
+        if first == 0 { first = j; }
+        all += signed(highs[j]);
+        highs[j] = 0;
+    }
+    if first > 0 { highs[first] = bits(all); }
+}
+
+fn preview(name: &[u8], divisor: u64, out: &mut Vec<u8>) uses alloc {
+    let mut digits: Vec<u8> = vec_new();
+    cert_text::number(&mut digits,divisor);
+    let text = cert_text::fill(b"{\n    ({} / {}) as u8\n}",&name,&digits,b"");
+    put(&mut out,&text);
+}
+
+fn emit_all(p: &Image, target: usize, features: &List, s: &Shape, highs: &[u64], h: &Heads, choice: &[usize], prefix: &[u8], code: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut leaves = cert_text::list();
+    for output in 0usize..s.outputs.len() {
+        let n = lnum_heads::trial(&h,output,choice[output]);
+        let mut names = cert_text::copy(&prefix);
+        cert_text::number(&mut names,output as u64);
+        let one = lstr_model::emit(&h.kept.cells[lnum_heads::first_cell(&h,n)..lnum_heads::end_cell(&h,n)],&features,&s.lows,&highs,
+            lnum_shape::low(s.outputs[output]),lnum_shape::high(s.outputs[output]),&names);
+        if !one.good { put(&mut problem,b"cannot safely emit this model"); return false; }
+        put(&mut code,&one.statements);
+        cert_text::push(&mut leaves,&one.value);
+    }
+    let answer = lnum_shape::answer(&p,target,&leaves);
+    put(&mut code,&answer);
+    true
+}
+
+// A long sequence goes to the teacher, which stands in the same module.
+fn own_name(p: &Image, fid: usize) -> Vec<u8> uses alloc {
+    let f = image::item(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS),fid);
+    let mut out: Vec<u8> = vec_new();
+    core_types::put_text(&p,image::get(&p,image::get(&p,f,core_ids::FUNC_NAME),core_ids::QNAME_NAME),&mut out);
+    out
+}
+
+pub fn body(p: &Image, teacher: usize, target: usize, params: &List, s: &Shape, e: &Encoding, h: &Heads, choice: &[usize], optimized: bool, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    if s.channel {
+        let n = lnum_heads::trial(&h,0,choice[0]);
+        let t = lnum_heads::record(&h,n);
+        if t.family == general_search::SCALE {
+            let name = cert_text::entry(&params,0);
+            preview(&name,h.kept.cells[lnum_heads::first_cell(&h,n)+2],&mut out);
+            return true;
+        }
+    }
+    let prefix = fresh(&params);
+    let mut highs: Vec<u64> = vec_new();
+    for j in 0usize..s.highs.len() { core_types::append(&mut highs,s.highs[j]); }
+    let mut code: Vec<u8> = vec_new();
+    if e.kind == lnum_dynamic::NONE {
+        let features = lnum_shape::expressions(&p,target,&params);
+        if !emit_all(&p,target,&features,&s,&highs,&h,&choice,&prefix,&mut code,&mut problem) { return false; }
+    } else {
+        let mut marks = [0usize; 32];
+        used(&h,&choice,&mut marks);
+        let width = s.highs.len();
+        let mut all = [false; 32];
+        for j in 0usize..width { all[j] = marks[j] != 0; }
+        if optimized && e.kind == lnum_dynamic::GRAPH { fuse(&all[0..width],&mut highs); }
+        let name = own_name(&p,teacher);
+        let c = lnum_dynamic::columns(&e,&params,&prefix,&all[0..width],&name,optimized);
+        put(&mut code,&c.code);
+        if !emit_all(&p,target,&c.values,&s,&highs,&h,&choice,&prefix,&mut code,&mut problem) { return false; }
+    }
+    if lstr_body::body(&code,&mut out) { return true; }
+    put(&mut problem,b"could not format the model");
+    false
+}

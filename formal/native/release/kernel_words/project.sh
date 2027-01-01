@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Replay a single store from the original and altered linked instruction streams.
 set -euo pipefail
-[[ $# = 6 ]]
+[[ $# = 6 ]] || exit 1
 mode=$1
 case $mode in
     header) name=HeaderWordStore; template=header_word_store_kernel; receipt=fixed-header-word.json ;;
@@ -76,6 +76,6 @@ jq -ascS --slurpfile mutation "$work/mutation" --slurpfile binding "$work/bindin
     '{modules:add,mutation:$mutation[0],binding:$binding[0]}' "$work/modules" >"$work/observations"
 "$checker" report "$mode" "$work/observations" "$work/source" "$work/code" "$stage/$name.olean" >"$work/result"
 jq -aS . "$work/result" >"$work/$receipt"
-[[ ! -d $out/$receipt ]]
+[[ ! -d $out/$receipt ]] || exit 1
 cp -R "$stage/." "$out/"
 mv -f "$work/$receipt" "$out/$receipt"

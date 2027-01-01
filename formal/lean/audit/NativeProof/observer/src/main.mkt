@@ -2,7 +2,7 @@ mod scalar;
 use scalar::dispatch;
 mod trace;
 use trace::trace;
-// Read cases independently of the production observer. Only Rust stdout may
+// Read cases independently of the production observer. Only its stdout may
 // supply the right-hand sides of generated checks against the Lean model.
 use std::bytes::append;
 use std::bytes::equal;
@@ -19,6 +19,7 @@ use std::json_text::compact;
 use std::source_text::unique;
 use std::source_text::words;
 use std::source_text::section;
+use std::source_text::unique_section;
 use std::source_text::replace_all;
 use std::source_text::replace_unique;
 
@@ -198,12 +199,13 @@ fn run() -> Option<bool>
     let action = part(&buf, 0, n as usize)?;
     let data = input(2)?;
     if equal(&action, b"symbolic") {
-        let controls = input(3)?;
-        let n = argument(4, 5)? as usize;
-        let source = variant(&data, &controls, n)?;
-        let template = input(5)?;
-        let kind = argument(6, 3)? as usize;
-        let ok = dispatch(kind, &source, &template);
+        let template = input(3)?;
+        let ok = dispatch(0, &data, &template);
+        return Some(ok);
+    }
+    if equal(&action, b"gate-tags") {
+        let template = input(3)?;
+        let ok = dispatch(if argument(4, 1)? == 0 { 2 } else { 3 }, &data, &template);
         return Some(ok);
     }
     if equal(&action, b"dispatch") {
@@ -218,41 +220,9 @@ fn run() -> Option<bool>
         let ok = dispatch(1, &data, &name);
         return Some(ok);
     }
-    if equal(&action, b"concrete") {
-        let forms = input(3)?;
-        scalar_forms(&data, &forms)?;
-        let controls = input(4)?;
-        let test = input(5)?;
-        print_str("#![allow(unused_imports, dead_code)]\n");
-        for i in 0usize..10 {
-            let src = variant(&data, &controls, i)?;
-            let cut = find(&src, b"fn directions(", 0);
-            if cut >= src.len() {
-                return None;
-            }
-            let body = replace_all(&src[0..cut], b"//!", b"//")?;
-            print_str("mod m");
-            print_uint(i as u64);
-            print_str(" { ");
-            print_bytes(&body);
-            print_str(" ");
-            print_bytes(&test);
-            print_str(" }\n");
-        }
-        print_str("fn main(){");
-        for i in 0usize..10 {
-            print_str("assert_eq!(m");
-            print_uint(i as u64);
-            print_str("::agrees(),");
-            if i == 0 {
-                print_str("true");
-            } else {
-                print_str("false");
-            }
-            print_str(");");
-        }
-        print_str("}\n");
-        return Some(true);
+    if equal(&action, b"scalar-forms") {
+        let reviewed = input(3)?;
+        return scalar_forms(&data, &reviewed);
     }
     if equal(&action, b"variant") {
         let rules = input(3)?;
@@ -589,37 +559,24 @@ fn variant(data: &[u8], table: &[u8], index: usize) -> Option<Vec<u8>>
 
 // A near-full count distinguishes refusal at entry, inside an initializer,
 // and inside a body. Test the corresponding 128-depth boundary separately.
-fn scoped_cases(rust: bool, records: &[u8], pos: &mut [usize; 1]) -> Option<bool>
+fn scoped_cases(records: &[u8], pos: &mut [usize; 1]) -> Option<bool>
     uses io, alloc
 {
     let counts = [0usize, 4091, 4092, 4093, 4094, 4095, 4096, 0, 0, 0, 0];
     let depths = [0usize, 0, 0, 0, 0, 0, 0, 126, 127, 128, 129];
     for k in 0usize..6 {
         for i in 0usize..11 {
-            if rust {
-                if k != 0 || i != 0 {
-                    print_str(", ");
-                }
-                print_str("(");
-                print_uint(k as u64);
-                print_str(", ");
-                print_uint(counts[i] as u64);
-                print_str(", ");
-                print_uint(depths[i] as u64);
-                print_str(")");
-            } else {
-                let r = row(&records, &mut pos);
-                let actual = r?;
-                print_str("example : observed ");
-                print_uint(k as u64);
-                print_str(" ");
-                print_uint(counts[i] as u64);
-                print_str(" ");
-                print_uint(depths[i] as u64);
-                print_str(" = ");
-                print_bytes(&actual);
-                print_str(" := by decide +kernel\n");
-            }
+            let r = row(&records, &mut pos);
+            let actual = r?;
+            print_str("example : observed ");
+            print_uint(k as u64);
+            print_str(" ");
+            print_uint(counts[i] as u64);
+            print_str(" ");
+            print_uint(depths[i] as u64);
+            print_str(" = ");
+            print_bytes(&actual);
+            print_str(" := by decide +kernel\n");
         }
     }
     Some(true)
@@ -632,7 +589,7 @@ fn scoped_checks(records: &[u8], n: usize) -> Option<bool>
         return None;
     }
     let mut pos = [0usize];
-    let observed = scoped_cases(false, &records, &mut pos);
+    let observed = scoped_cases(&records, &mut pos);
     observed?;
     let a = pos[0];
     for i in 0usize..10 {
@@ -914,6 +871,8 @@ fn typed_checks(data: &[u8], table: &[u8], cases: &[u8], n: usize, scoped: bool)
     Some(true)
 }
 
+// The visitor, the rows and the variables have the text that the
+// valuations of this mode were chosen for.
 fn scalar_forms(data: &[u8], reviewed: &[u8]) -> Option<bool>
     uses alloc
 {
@@ -923,19 +882,14 @@ fn scalar_forms(data: &[u8], reviewed: &[u8]) -> Option<bool>
         let first = string(&table, rule, b"start")?;
         let last = string(&table, rule, b"stop")?;
         let expected = string(&table, rule, b"expected")?;
-        let a = find(&data, &first, 0);
-        if a >= data.len() {
-            return None;
-        }
-        let offset = if i == 4 { find(&data, b"Term::Const(\"decide\"", a) } else { a };
-        let b = find(&data, &last, offset);
-        if a >= b || b >= data.len() {
-            return None;
-        }
-        let method = words(&data[a..b])?;
+        let text = unique_section(&data, &first, &last)?;
+        let method = words(&text)?;
         if !equal(&method, &expected) {
             return None;
         }
+    }
+    if item(&table, 0, 6) < table.len() {
+        return None;
     }
     Some(true)
 }

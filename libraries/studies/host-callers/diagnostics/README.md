@@ -147,6 +147,58 @@ goal digests to the report. It uses the recorded replay outcomes for this
 diagnostic. Run `proof-coverage` to reproduce those outcomes. The script
 cannot certify a release.
 
+## Linked drivers
+
+Some probes use [driver.sh](driver.sh) to compile the driver with the
+modules it reaches in the exported package. Each driver lists the modules
+to check on its first line. A Python script of the same name or
+[keyed.sh](keyed.sh) supplies inputs and independent expected results.
+
+* Every contract of the linked modules becomes a check in the program.
+  A false one stops it with status 101. The script first runs the
+  program with a false contract and requires that stop.
+* NAME`-tests` runs every original test of the linked modules, without
+  network access where the system can deny it. For each example it checks
+  that the contract admits or forbids the stated outcome. It does not call
+  the function. The scripts pin the numbers of both.
+* For the client and peer, [check.sh](check.sh) also runs the examples of
+  every module listed by a driver in the [case runner](../../cases.mkt).
+  It checks the number of examples against the linked sources and compares
+  each stated result and final arguments with those returned by the call.
+  Repeat this after each change of an export, because the driver scripts
+  do not start it.
+* A private function is reached through an accessor that a file in
+  [access](access) adds after its module. The original text stays as it is.
+* The compiler cannot turn some examples into a check, for example one
+  that compares two results of an opaque type. The accessor file of such
+  a module lists each of these examples and calls the function in a test
+  of its own. The build stops when this list differs from the compiler's.
+  For an example with `!=`, `admits` or `forbids` the call compares the
+  results only. It does not show which other values the contract allows.
+* An accessor file can also restate a clause of a contract that the
+  compiler does not accept, with an equivalent one that it does accept,
+  and it states how often the clause occurs. Two files need this.
+  [poly1305](access/poly1305.mkt) writes out a comparison of its five
+  words with zeros. [httparse](access/httparse.mkt) names the empty range
+  of a window shorter than three bytes, because the compiled check stops
+  at a range that ends below zero.
+* The peer drivers `shared`, `peer_bytes` and `relay` link code that can
+  sign with BLS and open TLS connections. They need OpenSSL and `blst`,
+  named by `OPENSSL_PREFIX` and `MAKOTO_BLST_PREFIX`. The comparisons do
+  not call either library.
+* `makoto-checked` stops a contract that recurses deeper than 1024.
+  Drivers that need a higher limit name it in a `Depth` line.
+  `shared` ran in the interpreter with the default limit and
+  needs 2048 here, for an HTTP header of 1,075 bytes. The line applies to
+  the driver only. The original tests and examples keep the default. The
+  scripts start a driver with the largest stack that the system allows.
+* A single program can hold several drivers. Build it with `sh driver.sh
+  PACKAGE SOURCE_TREE PROGRAM NAME ...` and pass it as `--driver FILE`
+  to each script. It refuses another source tree or an unknown name.
+
+The numbers of checks held in this file were counted by the interpreter
+that the earlier Rust drivers used. A compiled driver has no such count.
+
 The [inspector](inspect.mkt) takes each public function's example records
 from the Core program and evaluates the package's specification rules over
 the complete linked program. O0913 concerns a positive example. O0914 concerns a negative
@@ -210,7 +262,7 @@ study=libraries/studies/host-callers/diagnostics
 sh "$study/check.sh" "$work/trials" "$work/core" --config-regressions "$work/iroha_config"
 sh "$study/compare.sh" numeric_frame "$work/iroha"
 sh libraries/studies/proofs.sh "$work/proofs"
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/controls/configuration.tsv"
 ```
 
@@ -286,7 +338,7 @@ After exporting the client and peer and generating coverage reports, run
 ```sh
 study=libraries/studies/host-callers/diagnostics
 sh "$study/check.sh" "$work/trials" "$work/core" --record-regressions "$work/iroha" "$work/iroha_p2p"
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/records.tsv"
 ```
 
@@ -304,7 +356,9 @@ and Norito. A [Makoto generator](keyed_vectors.mkt) now writes the same bytes.
 It builds the radix tree, the witnesses, the definition identities and the
 frames from the documented formats, and imports nothing from the library that
 is compared. The runner accepts its output only with the SHA-256 digests of
-the original Rust vectors. Each command accepts either client or peer.
+the original Rust vectors. The same reference data is archived in
+[lookup_vectors.gz](lookup_vectors.gz) and [schema_vectors.gz](schema_vectors.gz).
+Each command accepts either client or peer.
 
 ```sh
 sh "$study/keyed.sh" schema "$work/iroha"
@@ -347,9 +401,9 @@ and decimal formatting. Use `--all-regressions` to check them together.
 ```sh
 diag=libraries/studies/host-callers/diagnostics
 sh "$diag/check.sh" "$work/trials" "$work/core" --interface-regressions "$work/iroha" "$work/iroha_p2p"
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/interfaces.tsv"
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$diag/controls/byte_primitives.tsv"
 for probe in bytes controllers ed_rfc examples array_examples
 do
@@ -408,7 +462,7 @@ also writes all open obligations outside the selected modules.
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-kamotsu="$PWD/target/release/kamotsu"
+kamotsu="$PWD/target/makoto/bin/kamotsu"
 sh "$diag/check.sh" "$work/trials" "$work/core" --boundary-regressions --open-goals "$work/readers.tsv" \
     "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/controls.sh "$kamotsu" "$work/proofs" \
@@ -495,7 +549,7 @@ Omit `--sanitize` for the interpreter and release checks alone.
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-bin="$PWD/target/release"
+bin="$PWD/target/makoto/bin"
 for suite in selection subscription boundaries
 do
     sh "$diag/compare.sh" "$suite" "$work/iroha"
@@ -559,13 +613,12 @@ edits must each fail at their designated theorem.
 
 Use the measured client and peer exports. The native checks use the same
 frozen compiler binaries with Lean and elan off the path. The comparison
-drivers take the original packages from the pinned Git revisions. Pass
-`--prior PATH` to supply an exported original package instead. Omit
+drivers include the original routines from the pinned Git revisions. Omit
 `--sanitize` outside Apple ARM64.
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-bin=$PWD/target/release
+bin=$PWD/target/makoto/bin
 sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/framing.tsv"
 sh "$diag/compare.sh" block_compare "$work/iroha_p2p"
@@ -675,7 +728,7 @@ resulting Ofuda covers only the isolated library and its dependencies.
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-bin="$PWD/target/release"
+bin="$PWD/target/makoto/bin"
 sh "$diag/compare.sh" signature "$work/iroha"
 sh "$diag/compare.sh" wire "$work/iroha"
 sh "$diag/release.sh" wire "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
@@ -702,7 +755,7 @@ compiler and the libraries used to build the drivers at one revision.
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-kamotsu=target/release/kamotsu
+kamotsu=target/makoto/bin/kamotsu
 sh "$diag/check.sh" "$work/trials" "$work/core" --stream-regressions --open-goals "$work/streams.tsv" \
     "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/controls.sh "$kamotsu" "$work/proofs" \
@@ -768,18 +821,15 @@ network services.
   524,304-byte destination, the size of the peer session scratch space.
   The contract compares the whole unchanged suffix. The interpreter needed
   a raised step limit for this call. The compiled driver has no such limit.
-  To regenerate the retained digests with the pinned
-  Rust reference, run the commands below with a populated Cargo cache.
+  The retained digests came from the pinned `argon2/conformance` reference.
+  To compare with an existing reference executable, use the command below.
 * [Lattice vectors](lattice.mkt) come from both upstream answer files. The
   program checks packing at widths 1 through 16, independent polynomial evaluation,
   rounding, ML-KEM-768 key and ciphertext operations including implicit
   rejection, and ML-DSA-65 verification including offset ranges.
 
 ```sh
-cargo build --release --offline --locked --target-dir "$work/argon-reference" \
-    --manifest-path "$work/iroha_p2p/argon2/conformance/Cargo.toml"
-python3 -B "$diag/ciphers.py" "$work/iroha_p2p" \
-    --rust-reference "$work/argon-reference/release/reference"
+python3 -B "$diag/ciphers.py" "$work/iroha_p2p" --rust-reference "$REFERENCE"
 ```
 
 ### Tag comparisons and CCM lengths
@@ -824,7 +874,7 @@ also need SM3 in Python's `hashlib`. Run the following from the workspace root.
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-kamotsu=target/release/kamotsu
+kamotsu=target/makoto/bin/kamotsu
 sh "$diag/check.sh" "$work/trials" "$work/core" --shared-regressions "$work/iroha" "$work/iroha_p2p"
 for root in iroha iroha_p2p; do
     python3 -B "$diag/shared.py" "$work/$root"
@@ -848,7 +898,8 @@ The [reference generator](shared.py) and [driver](shared.mkt) compare
 the exact linked program with independent expected values. Pass `--driver
 FILE` to reuse a driver built with the frozen compiler. The driver checks
 the source digest, and its tests program runs all original tests and
-every example of the linked modules. A false contract stops either one.
+checks every example of the linked modules against its contract. A false
+contract stops either one.
 
 * Each curve gets 64 boundary pairs and 64 deterministic samples. The
   oracle uses Python integers for comparison, addition, subtraction
@@ -906,9 +957,9 @@ need only the exported source directories.
 study=libraries/studies/host-callers/diagnostics
 sh "$study/check.sh" "$work/trials" "$work/core" --consensus-regressions --open-goals "$work/callers.tsv" \
     "$work/iroha" "$work/iroha_p2p"
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/consensus.tsv"
-sh "$study/roster.sh" target/release/kamotsu "$work/proofs" "$work/iroha/iroha"
+sh "$study/roster.sh" target/makoto/bin/kamotsu "$work/proofs" "$work/iroha/iroha"
 for name in consensus epoch transfer
 do
     sh "$study/compare.sh" "$name" "$work/iroha"
@@ -936,18 +987,17 @@ release tools from the same frozen source revision. On Apple ARM64 add
 natively and with ASan and TSan.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
 diag=libraries/studies/host-callers/diagnostics
 sh "$diag/compare.sh" committee "$work/iroha"
 for library in signers certificates
 do
-    sh "$diag/release.sh" "$library" target/release/kamotsu "$work/proofs" "$work/iroha"
+    sh "$diag/release.sh" "$library" target/makoto/bin/kamotsu "$work/proofs" "$work/iroha"
 done
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/committee.tsv"
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$diag/controls/selectors.tsv"
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha_p2p/iroha_p2p" "$work/iroha_p2p/coverage.json" "$diag/controls/relay.tsv"
 sh "$diag/compare.sh" membership "$work/iroha"
 sh "$diag/compare.sh" selection "$work/iroha"
@@ -1138,7 +1188,7 @@ peer export and checks the SHA-256 of the bundled vectors.
 sh "$study/blake3.sh" "$work/iroha" --seed "$BIN/makoto-seed"
 sh libraries/studies/core.sh "$work/core" makotoc blake3-steps
 sh "$study/blake3.sh" "$work/iroha" --steps "$work/core"
-sh "$study/blake3.sh" "$work/iroha" --controls target/release/kamotsu "$work/proofs"
+sh "$study/blake3.sh" "$work/iroha" --controls target/makoto/bin/kamotsu "$work/proofs"
 ```
 
 `--seed` makes the vectors again and `--vectors FILE` reads a saved

@@ -191,6 +191,47 @@ fn saved_results_report_every_row_before_stopping() uses alloc, time, io {
 }
 
 #[test]
+fn saved_indexes_keep_signed_keys_and_the_first_best_row() uses alloc {
+    let wide = 1BigInt << 257;
+    let bounds = [open(),Axis { lo: -wide, hi: -wide+15, lower: true, upper: true }];
+    let n = 257usize;
+    let mut source = score::bumpy();
+    source.prefix = 1;
+    for mode in 0usize..3 {
+        let mut prior: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut prior,3*n);
+        for i in 0usize..n {
+            let mut key = i;
+            if mode == 1 { key = n-1-i; }
+            if mode == 2 { key = (i*53)%n; }
+            vec_push(&mut prior,(((key/16) as BigInt)-8)*wide);
+            vec_push(&mut prior,-wide+((key%16) as BigInt));
+            // Floor, then target, then tied improvements in measurement order.
+            vec_push(&mut prior,if i < 2 { 3BigInt-(i as BigInt) } else { -1BigInt });
+        }
+        let mut obs: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut obs,1);
+        vec_push(&mut obs,wide);
+        let mut r = run::new(source,&bounds,1,0);
+        assert run::resume(&mut r,&bounds,&mut obs,&prior,Some(2BigInt),Some(3BigInt));
+        assert r.stop == run::TARGET && r.best == 2 && r.calls == n && r.reused == n;
+        assert r.source.calls == 0 && obs.len() == 1+3*n && obs[0] == wide;
+        for i in 0usize..n {
+            assert run::known(&r,&obs,&prior[3*i..3*i+2]) == Some(i);
+            assert run::value(&r,&obs,i) == prior[3*i+2];
+        }
+
+        // A late duplicate with a different cost invalidates even a settled run.
+        prior[3*n-3] = prior[0];
+        prior[3*n-2] = prior[1];
+        let mut bad = run::new(score::bumpy(),&bounds,1,0);
+        let mut empty: Vec<BigInt> = vec_new();
+        assert !run::resume(&mut bad,&bounds,&mut empty,&prior,Some(2BigInt),None);
+        assert bad.stop == run::INVALID && bad.source.calls == 0 && empty.len() == 0;
+    }
+}
+
+#[test]
 fn bad_domains_and_failed_measurements() uses alloc, time, io {
     let mut bounds: Vec<Axis> = vec_new();
     let mut source = score::bumpy();

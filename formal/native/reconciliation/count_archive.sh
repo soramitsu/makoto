@@ -39,7 +39,7 @@ project >"$work/projection"
 if (( ! controls )); then
     prior=$(MACHO_IMAGE=$image BATCH_ADAPTER=$adapter CLOSURE_CHECKS=$checks MAKOTO_LLVM_BATCH=$llvm \
         GOAL_TRANSITIONS=$transitions bash "$here/selector_retained.sh" grouped "$archive")
-    [[ $prior == 54 ]]
+    [[ $prior == 54 ]] || { echo "expected 54 modules of the grouped selector, found $prior" >&2; exit 1; }
     "$adapter" project "$start" "$target" "$work/bridge" >"$work/adapter"
     study replay
     n=$("$mutations" source-count "$archive" "$catalog")

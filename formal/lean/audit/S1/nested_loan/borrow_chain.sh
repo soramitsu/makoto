@@ -12,7 +12,7 @@ usage: bash borrow_chain.sh [--audit chain|sequence|gate|indices|archive]
 --bundle DIR    Check saved source, Core and inventory triples in DIR/s1
 --dispatch DIR  Read Dispatch and Conflict from this directory in bundle mode
 --save DIR      Save newly observed triples to a new directory
---release       Compile the Rust observer in release mode
+--release       Optimize the observer
 --kamotsu PATH  Check releases or measure live indexed coverage
 --report FILE   Write the ordered inventory to a new file
 --jobs N        Bound concurrent Lean and leanchecker pairs, from 1 to 8

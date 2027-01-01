@@ -1,10 +1,19 @@
 # Soundness regression fixtures — notes (X3)
 
 The fixtures of the last table of `kotowari/06-bootstrap.md` §4 ("Soundness regression
-fixtures"), one package per fixture in this directory, driven end to end through the assembled
-toolchain by `crates/kamotsu/tests/soundness.rs`, one test per table row.
+fixtures"), one package per fixture in this directory. The `soundness-*` parts of
+[the package checks](../../../../../toolchain/package-tests/check.sh) drive them end to end
+through the assembled toolchain. The runs recorded below used `crates/kamotsu/tests/soundness.rs`,
+one test per table row.
 
 ## Running
+
+```sh
+# a part, with the compiler of sh toolchain/bootstrap.sh --snapshot
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed soundness-front soundness-ledger
+```
+
+The recorded runs used these commands.
 
 ```sh
 # cheap groups (no kernel needed): seconds

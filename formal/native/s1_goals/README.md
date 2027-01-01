@@ -26,7 +26,7 @@ Build Kamotsu from the same source tree. Run the six positive fixtures and
 38 mutations without Lean or a Rust observer from the repository root.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 pkg=$(mktemp -d)
 cp -R formal/native/s1_goals/src formal/native/s1_goals/Kamotsu.toml "$pkg/"
 "$KAMOTSU" --package "$pkg" build

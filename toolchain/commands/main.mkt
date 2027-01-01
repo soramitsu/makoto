@@ -18,6 +18,8 @@ struct Options {
     json: bool, classroom: bool,
     // The argument that names the package directory, or 0.
     package: usize,
+    // A bare `--` came. The words after it belong to the user's program.
+    passed: bool,
     rest: cert_text::List
 }
 
@@ -87,13 +89,17 @@ fn take(o: &mut Options, i: usize, arg: &[u8], value: &[u8], last: bool) -> usiz
     }
     let fetching = is_fetch(&o);
     if is(&arg,b"-V") || (is(&arg,b"--version") && !fetching) { show_version(&mut o); return 1; }
-    cert_text::push(&mut o.rest,&arg);
+    if o.passed { cert_text::push(&mut o.rest,&arg); return 1; }
+    // A path may be spelled with the backslashes of Windows.
+    let words = host::slashes(&arg);
+    cert_text::push(&mut o.rest,&words);
+    if is(&arg,b"--") { o.passed = true; }
     1
 }
 
 fn options() -> Options uses alloc,env,io {
     let rest = cert_text::list();
-    let mut o = Options { stop: 0, json: false, classroom: false, package: 0, rest: rest };
+    let mut o = Options { stop: 0, json: false, classroom: false, package: 0, passed: false, rest: rest };
     let mut i = 1usize;
     while o.stop == 0 {
         let mut arg: Vec<u8> = vec_new();
@@ -373,7 +379,8 @@ fn main() uses alloc,env,fs,io,time {
     let mut package: Vec<u8> = vec_new();
     if o.package == 0 { put(&mut package,b"."); }
     else { let _there = argument(o.package,&mut package); }
-    let root = canonical(&package);
+    let place = host::slashes(&package);
+    let root = canonical(&place);
     // The standard output of `run` belongs to the program.
     r.json_on_errors = is(&command,b"run");
     let status = dispatch(&mut r,&root,&command,&args);

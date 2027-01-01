@@ -1384,10 +1384,21 @@ pub fn array(c: &mut Core, y: &mut Layout, b: &mut Scope, s: &[u8], p: usize, na
     let earlier = shadows(&c, &b, &s, name);
     let l = source_local(&mut c, &mut y, &b, &s, name, ty, mutable, earlier);
     // C writes these in place and copies the others from a list.
-    let mut plain = item == core::U8 || item == core::U16 || item == core::U32 || item == core::U64;
+    let wide = item == core::U16 || item == core::U32 || item == core::U64;
+    let mut plain = item == core::U8 || wide;
     let start = next(&s, init);
     let sep = boundary(&s, start, shut(&b, &s, init));
-    if at(&s, sep, b";") && next(&s, start) != sep { plain = false; }
+    if at(&s, sep, b";") && next(&s, start) != sep {
+        // For these wider unsigned locals the seed accepts a multi-token
+        // repeat operand only when it is a qualified MIN or MAX.
+        if wide {
+            let member = items::member(&s, start);
+            if member == NONE || next(&s, member) != sep || (!at(&s, member, b"MIN") && !at(&s, member, b"MAX")) {
+                return refuse(&mut b, start, scope::SYNTAX) != 0;
+            }
+        }
+        plain = false;
+    }
     if !plain { layout::set_name(&mut y.names, core::local_row(&c, b.owner, l), init, stop); }
     if !elements(&mut c, &mut y, &mut b, &s, l, p, next(&s, stop), init, stop, ty, plain, DEEP) { return false; }
     introduce(&mut b, &s, name, stop, l, brace);

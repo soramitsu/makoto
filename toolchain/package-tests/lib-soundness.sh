@@ -11,10 +11,15 @@ proof_profile = "saniwa/0.1"'
 stays_open() { # NAME
     fixture "$1"
     json --package "$1" check
-    brief
+    refuses
     json --package "$1" prove
-    brief every
+    refuses every
     json --package "$1" build --release --unreviewed
-    brief
+    refuses
     unpublished "$1"
+}
+# With 1. On a host that is too busy Lean can be stopped, which ends with 3.
+refuses() {
+    must test "$status" = 1
+    brief "$@"
 }

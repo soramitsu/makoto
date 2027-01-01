@@ -1,0 +1,3182 @@
+; examples_with_a_comparison
+put source/Kamotsu.toml
+|[package]
+|name = "allocationretry"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["retry"]
+|
+|[capabilities]
+|alloc = true
+put source/README.md
+|# Compare allocation failures, including a failed retry
+|
+|The two [functions](src/retry.mkt) keep the first vertex value and
+|ignore the edges of a valid graph. One requests eight slots and the
+|other requests one. Each retries once on failure. The result on two
+|failures is `Err(AllocError)`, distinct from `Ok([])`.
+|
+|## Check and replay
+|
+|Run from the repository root with Clang and jq available.
+|
+|```sh
+|export CARGO_TARGET_DIR="$PWD/target/learn-demo"
+|cargo build --locked --release -p kamotsu -p makotoc
+|tools="$CARGO_TARGET_DIR/release"
+|pkg=examples/learn-allocations
+|out="$(mktemp -d)"
+|"$tools/kamotsu" --package "$pkg" learn --compare \
+|    --item retry::bulk --as retry::small \
+|    --prove-equivalent "$pkg/domain.json" --out "$out/checked"
+|"$tools/kamotsu" --package "$out/checked" learn --check-equivalence
+|cat "$out/checked/learn.json"
+|```
+|
+|The [domain](domain.json) requests `"allocation": "all"` for 88 graphs.
+|There are four one-vertex labels with two edge choices each, plus
+|sixteen two-vertex labelings with five choices each. Both functions
+|start at the beginning of the same stream of allocator answers on
+|each input. The checker counts only actual allocation attempts.
+|
+|| Failed attempts, zero based | Result | Paths |
+|| --- | --- | ---: |
+|| None | First vertex | 88 |
+|| 0 | First vertex after retry | 88 |
+|| 0 and 1 | Allocation error | 88 |
+|
+|A successful first attempt never uses a second answer. The proof
+|compares return tags and rows on all 264 reachable paths. It excludes
+|spare capacity, allocation counts and the allocator state left for a
+|caller. It makes no claim about physical memory pressure on a host
+|where different request sizes may succeed or fail independently.
+|
+|## Run the native failure benchmark
+|
+|```sh
+|sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/retry.json"
+|```
+|
+|The [driver](benchmark.sh) repeats the comparison and replay, checks
+|the package examples natively, then compiles release C with a local
+|[allocator hook](failure.h). The [harness](bench.c) checks the return
+|tag, attempt count and vector layout for each call. It compares all
+|256 possible first bytes per schedule, with 16 randomized timing pairs
+|per workload. Timings include injection, checks and freeing the result.
+put source/bench.c
+|// Append after the emitted functions. A zero output on failure is only
+|// written once the tag has been checked separately from the payload.
+|#define BATCH(name, fn, capacity)                                               \
+|int name(uint8_t *data, unsigned failures, uint8_t *out, size_t count) {         \
+|    mk_slice_uint32_t empty = {NULL, 0};                                        \
+|    for (size_t i = 0; i < count; ++i) {                                        \
+|        __asm__ __volatile__("" : : "r"(data) : "memory");                      \
+|        mk_slice_uint8_t x = {data + (i & 255), 1};                             \
+|        attempts = 0;                                                          \
+|        failed_prefix = failures;                                              \
+|        RESULT r = fn(&x, &empty, &empty);                                     \
+|        int bad = attempts != (failures ? 2 : 1) || r.tag != (failures == 2);   \
+|        if (!r.tag) {                                                          \
+|            mk_vec_uint8_t v = r.u.v0.f0;                                      \
+|            if (v.len != 1 || !v.ptr || v.cap != capacity) bad = 1;             \
+|            if (!bad) out[i] = v.ptr[0];                                       \
+|            free(v.ptr);                                                       \
+|        } else out[i] = 0;                                                     \
+|        if (bad) return 1;                                                     \
+|    }                                                                          \
+|    return 0;                                                                  \
+|}
+|
+|BATCH(reference, BULK, 8)
+|BATCH(candidate, SMALL, 1)
+put source/benchmark.sh
+|#!/bin/sh
+|set -eu
+|origin=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+|. "$origin/../learn-sequence-graph/bench/run.sh"
+put source/domain.json
+|{
+|  "kind": "graph",
+|  "max_nodes": 2,
+|  "max_edges": 1,
+|  "values": [0, 3, 7, 255],
+|  "allocation": "all"
+|}
+put source/failure.h
+|// Prepend to the emitted translation unit for this benchmark only.
+|#include <stdlib.h>
+|
+|static volatile unsigned failed_prefix, attempts;
+|static void *try_calloc(size_t n, size_t size) {
+|    attempts++;
+|    return attempts <= failed_prefix ? NULL : calloc(n, size);
+|}
+|
+|#define calloc(n, size) try_calloc(n, size)
+put source/src/retry.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 8);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 8);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 1);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 1);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+put source/src/retry.spec.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError>
+|    uses alloc
+|    ensures x.len() == 0 ==> is_ok(result);
+|
+|example bulk([7], [0], [0]) admits Ok([7]);
+|example bulk([], [], []) admits Ok([]);
+|example bulk([], [], []) forbids Err(AllocError);
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError>
+|    uses alloc
+|    ensures x.len() == 0 ==> is_ok(result);
+|
+|example small([7], [0], [0]) admits Ok([7]);
+|example small([], [], []) admits Ok([]);
+|example small([], [], []) forbids Err(AllocError);
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg domain.json
+arg --out
+arg @W/alloc
+exit 0
+out
+|retry::bulk → retry::small. Proved equal returned values or allocation errors for every allocation outcome on 88 inputs (264 reachable paths).
+|Checked package and learn.json written to @W/alloc
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml alloc/Kamotsu.toml
+keep alloc/learn.json
+|{
+|  "as": "retry::small",
+|  "equivalence": {
+|    "allocation": "all",
+|    "allocation_errors": 88,
+|    "candidate_digest": "366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1",
+|    "candidate_steps": 5632,
+|    "coordinates": 176,
+|    "domain": {
+|      "allocation": "all",
+|      "kind": "graph",
+|      "max_edges": 1,
+|      "max_nodes": 2,
+|      "values": [
+|        0,
+|        3,
+|        7,
+|        255
+|      ]
+|    },
+|    "inputs": 88,
+|    "max_queries": 2,
+|    "method": "exhaustive-allocations-v1",
+|    "multiple_failure_paths": 88,
+|    "observations": "returned-values-excluding-capacity",
+|    "output_rows": 176,
+|    "paths": 264,
+|    "scope": "equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain",
+|    "status": "proved",
+|    "teacher_digest": "831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be",
+|    "teacher_steps": 5632
+|  },
+|  "input_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "item": "retry::bulk",
+|  "output_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 22
+|  },
+|  "review_digest": "sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"
+|}
+same source/src/retry.mkt alloc/src/retry.mkt
+same source/src/retry.spec.mkt alloc/src/retry.spec.mkt
+run alloc
+arg learn
+arg --check-equivalence
+exit 0
+out
+|retry::bulk → retry::small. Proved equal returned values or allocation errors for every allocation outcome on 88 inputs (264 reachable paths).
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg all
+arg --out
+arg @W/alloc-all
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: all-input equivalence unproved: executable Core differs and scalar, control or loop equivalence could not be established
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg all-success
+arg --out
+arg @W/alloc-success
+exit 0
+out
+|retry::bulk → retry::small. Proved equal return values on all inputs where every reservation succeeds in both executions. Allocation failures and spare capacity are outside this proof.
+|Checked package and learn.json written to @W/alloc-success
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml alloc-success/Kamotsu.toml
+keep alloc-success/learn.json
+|{
+|  "as": "retry::small",
+|  "equivalence": {
+|    "allocation": "successful",
+|    "candidate_branches": 0,
+|    "candidate_digest": "366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1",
+|    "candidate_fusions": [],
+|    "candidate_reservations": 1,
+|    "decision_nodes": 0,
+|    "domain": "all-success",
+|    "functions": 3,
+|    "method": "core-reserve-v1",
+|    "observations": "return-values",
+|    "regions": 3,
+|    "return_guards": 0,
+|    "scope": "equal returned values whenever all reservations on both executions succeed",
+|    "skeleton_bytes": 2939,
+|    "status": "proved",
+|    "symbolic_regions": 0,
+|    "teacher_branches": 0,
+|    "teacher_digest": "831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be",
+|    "teacher_fusions": [],
+|    "teacher_reservations": 1
+|  },
+|  "input_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "item": "retry::bulk",
+|  "output_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 22
+|  },
+|  "review_digest": "sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"
+|}
+same source/src/retry.mkt alloc-success/src/retry.mkt
+same source/src/retry.spec.mkt alloc-success/src/retry.spec.mkt
+run alloc-success
+arg learn
+arg --check-equivalence
+exit 0
+out
+|retry::bulk → retry::small. Proved equal return values on all inputs where every reservation succeeds in both executions. Allocation failures and spare capacity are outside this proof.
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+none
+drop source/bench.c
+drop source/benchmark.sh
+drop source/domain.json
+drop source/failure.h
+drop source/src/retry.mkt
+drop source/src/retry.spec.mkt
+put source/Kamotsu.toml
+|[package]
+|name = "nested"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/5"
+|
+|[library]
+|modules = ["walk"]
+put source/README.md
+|# Compare nested loops with an opaque visitor
+|
+|Both functions walk two columns per row. Each call to `walk::visit`
+|receives the row, column and current state. Its Boolean result controls
+|a branch and its mutable loan can replace the state. The optimized
+|function reverses the branch, changes the outer guard and removes a
+|redundant write in the inner loop.
+|
+|Run these commands from the repository root with Kamotsu on your path.
+|
+|```sh
+|out=$(mktemp -d)
+|kamotsu --package examples/learn-nested-opaque learn --compare \
+|    --item walk::original --as walk::optimized --prove-equivalent all \
+|    --equivalence full-state --out "$out/state"
+|kamotsu --package "$out/state" learn --check-equivalence --equivalence full-state
+|kamotsu --package examples/learn-nested-opaque learn --compare \
+|    --item walk::original --as walk::optimized --prove-refinement pareto \
+|    --metric steps --metric writes --out "$out/pareto"
+|kamotsu --package "$out/pareto" learn --check-refinement \
+|    --prove-refinement pareto --metric steps --metric writes
+|```
+|
+|The first proof checks the return value and final mutable byte on all
+|inputs. At each matched visit the comparison allows any shared reply and
+|any shared writeback, even if they change between iterations. The normal
+|package checks still verify the concrete visitor.
+|
+|The second proof also checks that neither Core steps nor writes increase.
+|One row with an initial state of zero gives a strict saving regardless of
+|the visitor's answers. With zero rows both versions skip the inner loop.
+|Inspect `$out/pareto/learn.json` for the witness and `max_loop_depth`.
+|The metrics describe Core execution and make no wall-clock guarantee.
+|
+|With the pinned Lean 4.30.0 installed, use the same package to check
+|termination and full-state equivalence in Lean. Each command regenerates
+|the two loop proofs and replays them with `leanchecker`.
+|
+|```sh
+|out=$(mktemp -d)
+|kamotsu --package examples/learn-nested-opaque learn --compare \
+|    --item walk::original --as walk::optimized --prove-equivalent all \
+|    --equivalence lean-full-state --out "$out/lean"
+|kamotsu --package "$out/lean" learn --check-equivalence --equivalence lean-full-state
+|```
+|
+|See the [proof boundary and limits](../../docs/learn.md#check-a-full-state-comparison-in-lean).
+put source/src/walk.mkt
+|// The comparison treats both the returned flag and the writeback as arbitrary.
+|fn visit(state: &mut u8, row: u8, col: u8) -> bool {
+|    state = state +% col;
+|    row == col
+|}
+|
+|pub fn original(rows: u8, state: &mut u8) -> u8 {
+|    let mut i = 0u8;
+|    while i < rows invariant i <= rows decreases rows - i {
+|        let mut j = 0u8;
+|        while j < 2 invariant j <= 2 decreases 2 - j {
+|            let hit = visit(&mut state, i, j);
+|            if hit { state = state +% 1; } else { state = state +% 2; }
+|            state = state +% 0;
+|            j += 1;
+|        }
+|        i += 1;
+|    }
+|    state
+|}
+|
+|pub fn optimized(rows: u8, state: &mut u8) -> u8 {
+|    let mut i = 0u8;
+|    while i != rows invariant i <= rows decreases rows - i {
+|        let mut j = 0u8;
+|        while j < 2 invariant j <= 2 decreases 2 - j {
+|            let hit = visit(&mut state, i, j);
+|            if !hit { state = 2u8 +% state; } else { state = 1u8 +% state; }
+|            j += 1;
+|        }
+|        i += 1;
+|    }
+|    state
+|}
+put source/src/walk.spec.mkt
+|pub fn original(rows: u8, state: &mut u8) -> u8
+|    ensures result == state;
+|pub fn optimized(rows: u8, state: &mut u8) -> u8
+|    ensures result == state;
+|
+|example original(0, 7 => 7) == 7;
+|example original(1, 1 => 5) == 5;
+|example original(1, 1 => 5) != 1;
+|example optimized(0, 7 => 7) == 7;
+|example optimized(1, 1 => 5) == 5;
+|example optimized(1, 1 => 5) != 1;
+run source
+arg learn
+arg --compare
+arg --item
+arg walk::original
+arg --as
+arg walk::optimized
+arg --prove-equivalent
+arg all
+arg --equivalence
+arg full-state
+arg --out
+arg @W/opaque
+exit 0
+out
+|walk::original → walk::optimized. Proved equal return values and complete final values of all mutable arguments on every well-typed input across 3 return paths, treating helpers as opaque.
+|Checked package and learn.json written to @W/opaque
+err
+|     Makotoc  front end checked nested 0.1.0 (3 source files; Core sha256:69feca183bedeb2ca915ce622b95e1fd2db8ec58d649defe1f993e5c6bb41702)
+|     Kamotsu  native witnesses for nested: @
+|     Makotoc  proof replay accepted all 30 obligations (makoto-linear/5)
+| Interpreter  example walk::@example1 (walk::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example2 (walk::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example3 (walk::original contract forbids the stated outcome) ... ok
+| Interpreter  example walk::@example4 (walk::optimized contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example5 (walk::optimized contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example6 (walk::optimized contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml opaque/Kamotsu.toml
+keep opaque/learn.json
+|{
+|  "as": "walk::optimized",
+|  "equivalence": {
+|    "candidate_digest": "55587bf1adf6a87bacdf42132585362331a02a14b0cde84636aeaa2105fecf2a",
+|    "decision_nodes": 3304,
+|    "domain": "all",
+|    "inductive_loops": 2,
+|    "input_coordinates": 2,
+|    "matched_calls": 1,
+|    "max_loop_depth": 2,
+|    "method": "core-state-semantic-v1",
+|    "mutable_parameters": [
+|      1
+|    ],
+|    "opaque_helpers": [
+|      "walk::visit"
+|    ],
+|    "return_paths": 3,
+|    "scope": "equal return values and complete final values of all mutable arguments on every well-typed input",
+|    "status": "proved",
+|    "teacher_digest": "0a8dba8f120d882aacfbaf19fe0ca04d01fca082a296031e9c3792a1acacf18e"
+|  },
+|  "input_sources": "sha256:337d94b39502afaff9a64d7d41523c7acdeabb79d0b0b1b0aacf7339cab8ea31",
+|  "item": "walk::original",
+|  "output_sources": "sha256:337d94b39502afaff9a64d7d41523c7acdeabb79d0b0b1b0aacf7339cab8ea31",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 30
+|  },
+|  "review_digest": "sha256:09f3b66646eb7946b486cfcf0a35c229e857aa794999451199cf11bd3e4d0992",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:0a8dba8f120d882aacfbaf19fe0ca04d01fca082a296031e9c3792a1acacf18e"
+|}
+same source/src/walk.mkt opaque/src/walk.mkt
+same source/src/walk.spec.mkt opaque/src/walk.spec.mkt
+run opaque
+arg learn
+arg --check-equivalence
+exit 0
+out
+|walk::original → walk::optimized. Proved equal return values and complete final values of all mutable arguments on every well-typed input across 3 return paths, treating helpers as opaque.
+err
+|     Makotoc  front end checked nested 0.1.0 (3 source files; Core sha256:69feca183bedeb2ca915ce622b95e1fd2db8ec58d649defe1f993e5c6bb41702)
+|     Kamotsu  native witnesses for nested: @
+|     Makotoc  proof replay accepted all 30 obligations (makoto-linear/5)
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg walk::original
+arg --as
+arg walk::optimized
+arg --prove-refinement
+arg pareto
+arg --metric
+arg steps
+arg --metric
+arg writes
+arg --out
+arg @W/pareto
+exit 0
+out
+|walk::original → walk::optimized. Proved no regression on any objective and a strict improvement on at least one input, preserving all mutable post-states (pareto refinement). Counted steps, writes in the entry bodies. Policy digest 5f08f5fbea1635afb917ce98953fcbae73c86e8c86a487a0306225de2a5aec02.
+|Checked package and learn.json written to @W/pareto
+err
+|     Makotoc  front end checked nested 0.1.0 (3 source files; Core sha256:69feca183bedeb2ca915ce622b95e1fd2db8ec58d649defe1f993e5c6bb41702)
+|     Kamotsu  native witnesses for nested: @
+|     Makotoc  proof replay accepted all 30 obligations (makoto-linear/5)
+| Interpreter  example walk::@example1 (walk::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example2 (walk::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example3 (walk::original contract forbids the stated outcome) ... ok
+| Interpreter  example walk::@example4 (walk::optimized contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example5 (walk::optimized contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example6 (walk::optimized contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml pareto/Kamotsu.toml
+keep pareto/learn.json
+|{
+|  "as": "walk::optimized",
+|  "input_sources": "sha256:337d94b39502afaff9a64d7d41523c7acdeabb79d0b0b1b0aacf7339cab8ea31",
+|  "item": "walk::original",
+|  "output_sources": "sha256:337d94b39502afaff9a64d7d41523c7acdeabb79d0b0b1b0aacf7339cab8ea31",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 30
+|  },
+|  "refinement": {
+|    "candidate": "walk::optimized",
+|    "candidate_digest": "55587bf1adf6a87bacdf42132585362331a02a14b0cde84636aeaa2105fecf2a",
+|    "contract_digests": {},
+|    "cost_model": "core-entry-statements-v1",
+|    "deadline": null,
+|    "deadline_policy": "meet",
+|    "decision_nodes": 3491,
+|    "domain": "all",
+|    "from": "walk::original",
+|    "inductive_loops": 2,
+|    "input_coordinates": 2,
+|    "law_evidence": null,
+|    "laws": "none",
+|    "matched_calls": 1,
+|    "max_loop_depth": 2,
+|    "method": "core-pareto-refinement-v2",
+|    "metrics": [
+|      "steps",
+|      "writes"
+|    ],
+|    "mode": "pareto",
+|    "mutable_parameters": [
+|      1
+|    ],
+|    "opaque_helpers": [
+|      "walk::visit"
+|    ],
+|    "original": "walk::original",
+|    "original_digest": "0a8dba8f120d882aacfbaf19fe0ca04d01fca082a296031e9c3792a1acacf18e",
+|    "policy_digest": "5f08f5fbea1635afb917ce98953fcbae73c86e8c86a487a0306225de2a5aec02",
+|    "predicate_digests": [],
+|    "predicates": [],
+|    "request": {
+|      "deadline": null,
+|      "deadline_policy": null,
+|      "laws": null,
+|      "metrics": [
+|        "steps",
+|        "writes"
+|      ],
+|      "mode": "pareto",
+|      "predicates": [],
+|      "resources": null,
+|      "states": [],
+|      "use_contracts": false,
+|      "via": []
+|    },
+|    "resources": null,
+|    "result_comparison": "equal",
+|    "return_paths": 3,
+|    "scope": "no regression on any objective and a strict improvement on at least one input, preserving all mutable post-states",
+|    "state_predicates": [],
+|    "status": "proved",
+|    "strict_witness": {
+|      "encoding": "core-input-bits-v1",
+|      "inputs": [
+|        1,
+|        0
+|      ],
+|      "set_bits": [
+|        [
+|          0,
+|          0
+|        ]
+|      ]
+|    },
+|    "teacher_digest": "0a8dba8f120d882aacfbaf19fe0ca04d01fca082a296031e9c3792a1acacf18e",
+|    "to": "walk::optimized",
+|    "use_contracts": false,
+|    "via": []
+|  },
+|  "review_digest": "sha256:09f3b66646eb7946b486cfcf0a35c229e857aa794999451199cf11bd3e4d0992",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:0a8dba8f120d882aacfbaf19fe0ca04d01fca082a296031e9c3792a1acacf18e"
+|}
+same source/src/walk.mkt pareto/src/walk.mkt
+same source/src/walk.spec.mkt pareto/src/walk.spec.mkt
+run pareto
+arg learn
+arg --check-refinement
+exit 0
+out
+|Replayed the recorded policy without an external policy pin.
+|walk::original → walk::optimized. Proved no regression on any objective and a strict improvement on at least one input, preserving all mutable post-states (pareto refinement). Counted steps, writes in the entry bodies. Policy digest 5f08f5fbea1635afb917ce98953fcbae73c86e8c86a487a0306225de2a5aec02.
+err
+|     Makotoc  front end checked nested 0.1.0 (3 source files; Core sha256:69feca183bedeb2ca915ce622b95e1fd2db8ec58d649defe1f993e5c6bb41702)
+|     Kamotsu  native witnesses for nested: @
+|     Makotoc  proof replay accepted all 30 obligations (makoto-linear/5)
+none
+drop source/src/walk.mkt
+drop source/src/walk.spec.mkt
+put source/Kamotsu.toml
+|[package]
+|name = "dependentfusion"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["pairs"]
+|
+|[capabilities]
+|alloc = true
+put source/README.md
+|# Prove a producer and consumer can share one loop
+|
+|In [pairs.mkt](src/pairs.mkt), `pairs::split` fills a scratch array with
+|the wrapped sum of each input byte and a row offset. A second pass
+|XORs each scratch byte with 173 and adds it to a wrapping accumulator.
+|`pairs::joined` reads each element immediately after writing it. Both
+|repeat the computation for each offset in `y`.
+|
+|For `x = [3]` and `y = [5]`, the writer computes 8. The reader computes
+|`8 ^ 173 = 165`. The result contains that byte and its complement,
+|`[165, 90]`. Empty dimensions give `[0, 255]`. An input `x` longer than
+|4,096 bytes or a failed allocation gives an empty vector.
+|
+|## Compare the implementations
+|
+|Run from the repository root with the Makoto 0.2 toolchain, Clang and jq.
+|
+|```sh
+|export CARGO_TARGET_DIR="$PWD/target/learn-demo"
+|cargo build --release --locked -p kamotsu -p makotoc
+|tools="$CARGO_TARGET_DIR/release"
+|out="$(mktemp -d)"
+|pkg=examples/learn-dependent-fusion
+|"$tools/kamotsu" --package "$pkg" learn --compare \
+|    --item pairs::split --as pairs::joined --prove-equivalent all \
+|    --out "$out/checked"
+|"$tools/kamotsu" --package "$out/checked" learn --check-equivalence
+|"$tools/kamotsu" --package "$out/checked" test --native
+|cat "$out/checked/learn.json"
+|```
+|
+|The [contract](src/pairs.spec.mkt) bounds the output length.
+|`core-dependent-fusion-v1` separately proves that the two supplied
+|implementations agree for every well-typed input under matching
+|allocation outcomes. The checker establishes that `tmp[i]` is written
+|before it is read. Later iterations write different elements and the
+|producer never reads the accumulator. Each row therefore preserves
+|the original sequence of accumulator updates, even when either loop
+|is empty. The scratch array is private to this pair of loops.
+|
+|Inspect `equivalence.teacher_fusions`. The proof records two loops at
+|depth two, one scalar accumulator, one producer-consumer dependency,
+|three bounds checks and a fixed-array limit of 4,096. Replay derives
+|these fields again from the checked code. The checker rejects shifted
+|or indirect indexing, feedback into the producer, uses of the scratch
+|array outside the pair and fusing whole nests that reuse one row of
+|storage. See the [proof rules](../../docs/learn.md#check-all-well-typed-inputs).
+|
+|## Native benchmarks
+|
+|```sh
+|measure_fusion() {
+|    report="$1"
+|    shift
+|    sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
+|        --makotoc "$tools/makotoc" --report "$out/$report.json" "$@"
+|}
+|measure_fusion nested
+|measure_fusion flat --flat
+|measure_fusion nested-fail --failures
+|measure_fusion flat-fail --flat --failures
+|```
+|
+|Each [benchmark](benchmark.sh) replays a fresh comparison, runs the
+|native examples and checks all 65,536 single-byte pairs per allocation
+|schedule against a direct Makoto sum. Eight timing workloads cover
+|empty inputs through the maximum scratch length. Each has 16 randomized
+|timing pairs. A split-to-joined ratio above one favors fusion.
+|
+|* `--flat` makes a temporary variant with a single offset, using zero if
+|  `y` is empty. This tests fusion outside a shared outer loop.
+|* `--failures` adds a redundant one-slot reservation to the split
+|  implementation after a successful two-slot reservation. Both versions
+|  still need the first reservation. The driver times success and forced
+|  failure separately. The checker must account for two redundant
+|  reservations on the split side and one on the joined side.
+|  The [shared timer](../learn-sequence-graph/bench/README.md) records
+|  `clock_batches` when it groups short failed batches in one measurement.
+put source/benchmark.sh
+|#!/bin/sh
+|set -eu
+|origin=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+|. "$origin/../learn-sequence-graph/bench/run.sh"
+put source/src/pairs.mkt
+|pub fn split(x: &[u8], y: &[u8]) -> Vec<u8> {
+|    if x.len() > 4096 {
+|        return vec_new();
+|    }
+|    let mut tmp = [0u8; 4096];
+|    let mut acc = 0u8;
+|    let mut k: usize = 0;
+|    while k < y.len()
+|        invariant k <= y.len()
+|        decreases y.len() - k
+|    {
+|        let v = y[k];
+|        let mut i: usize = 0;
+|        while i < x.len()
+|            invariant i <= x.len()
+|            decreases x.len() - i
+|        {
+|            tmp[i] = x[i] +% v;
+|            i = i + 1;
+|        }
+|        let mut j: usize = 0;
+|        while j < x.len()
+|            invariant j <= x.len()
+|            decreases x.len() - j
+|        {
+|            acc = acc +% (tmp[j] ^ 173u8);
+|            j = j + 1;
+|        }
+|        k = k + 1;
+|    }
+|    let mut out: Vec<u8> = vec_new();
+|    let ready = vec_try_reserve(&mut out, 2);
+|    if !ready {
+|        return vec_new();
+|    }
+|    vec_push(&mut out, acc);
+|    let again = vec_try_reserve(&mut out, 1);
+|    if !again {
+|        return vec_new();
+|    }
+|    vec_push(&mut out, acc ^ 255u8);
+|    if out.len() != 2 {
+|        return vec_new();
+|    }
+|    out
+|}
+|
+|pub fn joined(x: &[u8], y: &[u8]) -> Vec<u8> {
+|    if x.len() > 4096 {
+|        return vec_new();
+|    }
+|    let mut tmp = [0u8; 4096];
+|    let mut acc = 0u8;
+|    let mut k: usize = 0;
+|    while k < y.len()
+|        invariant k <= y.len()
+|        decreases y.len() - k
+|    {
+|        let v = y[k];
+|        let mut i: usize = 0;
+|        while i < x.len()
+|            invariant i <= x.len()
+|            decreases x.len() - i
+|        {
+|            tmp[i] = x[i] +% v;
+|            acc = acc +% (tmp[i] ^ 173u8);
+|            i = i + 1;
+|        }
+|        k = k + 1;
+|    }
+|    let mut out: Vec<u8> = vec_new();
+|    let ready = vec_try_reserve(&mut out, 2);
+|    if !ready {
+|        return vec_new();
+|    }
+|    vec_push(&mut out, acc);
+|    let again = vec_try_reserve(&mut out, 1);
+|    if !again {
+|        return vec_new();
+|    }
+|    vec_push(&mut out, acc ^ 255u8);
+|    if out.len() != 2 {
+|        return vec_new();
+|    }
+|    out
+|}
+put source/src/pairs.spec.mkt
+|pub fn split(x: &[u8], y: &[u8]) -> Vec<u8>
+|    uses alloc
+|    ensures result.len() == 0 || result.len() == 2;
+|
+|pub fn joined(x: &[u8], y: &[u8]) -> Vec<u8>
+|    uses alloc
+|    ensures result.len() == 0 || result.len() == 2;
+|
+|example split([], []) admits [0, 255];
+|example split([], [12]) admits [0, 255];
+|example split([3], [5]) admits [165, 90];
+|example split([255], [1]) admits [173, 82];
+|example split([1, 2, 3, 4], [7]) admits [150, 105];
+|example split([0, 255], [1, 4, 9]) admits [249, 6];
+|example split([3], [5]) forbids [0];
+|
+|example joined([], []) admits [0, 255];
+|example joined([], [12]) admits [0, 255];
+|example joined([3], [5]) admits [165, 90];
+|example joined([255], [1]) admits [173, 82];
+|example joined([1, 2, 3, 4], [7]) admits [150, 105];
+|example joined([0, 255], [1, 4, 9]) admits [249, 6];
+|example joined([3], [5]) forbids [0];
+run source
+arg learn
+arg --compare
+arg --item
+arg pairs::split
+arg --as
+arg pairs::joined
+arg --prove-equivalent
+arg all
+arg --out
+arg @W/learn-dependent-fusion
+exit 0
+out
+|pairs::split → pairs::joined. Proved producer and consumer loop fusion on all well-typed inputs, including matching allocation failures.
+|Checked package and learn.json written to @W/learn-dependent-fusion
+err
+|     Makotoc  front end checked dependentfusion 0.1.0 (3 source files; Core sha256:8e1590f2edbbaf71c1f8091644320b9fc7ba3b80fa8de947450293afc2ffe363)
+|     Kamotsu  native witnesses for dependentfusion: @
+|     Makotoc  proof replay accepted all 70 obligations (makoto-linear/4)
+| Interpreter  example pairs::@example1 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example2 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example3 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example4 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example5 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example6 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example7 (pairs::split contract forbids the stated outcome) ... ok
+| Interpreter  example pairs::@example8 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example9 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example10 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example11 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example12 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example13 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example14 (pairs::joined contract forbids the stated outcome) ... ok
+| Interpreter  14 of 14 tests and examples passed
+same source/Kamotsu.toml learn-dependent-fusion/Kamotsu.toml
+keep learn-dependent-fusion/learn.json
+|{
+|  "as": "pairs::joined",
+|  "equivalence": {
+|    "candidate_branches": 0,
+|    "candidate_digest": "93d6e36921a95416c6b0726161835eb5ca6c17671ed29cc4af8ec9a48d1ee04b",
+|    "candidate_fusions": [],
+|    "candidate_reservations": 0,
+|    "decision_nodes": 0,
+|    "domain": "all",
+|    "functions": 4,
+|    "method": "core-dependent-fusion-v1",
+|    "regions": 13,
+|    "return_guards": 0,
+|    "scope": "equal behavior on all well-typed inputs with matching effects and allocation outcomes after same-index producer and consumer fusion",
+|    "skeleton_bytes": 7824,
+|    "status": "proved",
+|    "symbolic_regions": 0,
+|    "teacher_branches": 0,
+|    "teacher_digest": "cb3e61a48c33d1091fb3b815a49003a961abf5eec36c0aa989abcd034a5861d5",
+|    "teacher_fusions": [
+|      {
+|        "accumulators": 1,
+|        "array_limit": 4096,
+|        "bounds_checks": 3,
+|        "dependencies": 1,
+|        "depth": 2,
+|        "first_loop": 0,
+|        "function": 0,
+|        "loops": 2
+|      }
+|    ],
+|    "teacher_reservations": 0
+|  },
+|  "input_sources": "sha256:3b69adab032651c7f481330ff54045389bc8f48ed89b72abc5505a02d6f436d2",
+|  "item": "pairs::split",
+|  "output_sources": "sha256:3b69adab032651c7f481330ff54045389bc8f48ed89b72abc5505a02d6f436d2",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 70
+|  },
+|  "review_digest": "sha256:90e4534875c4a621a8b529b5fd9bf761992d995469a074b7fce87da9e7ad1a4d",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:cb3e61a48c33d1091fb3b815a49003a961abf5eec36c0aa989abcd034a5861d5"
+|}
+same source/src/pairs.mkt learn-dependent-fusion/src/pairs.mkt
+same source/src/pairs.spec.mkt learn-dependent-fusion/src/pairs.spec.mkt
+run learn-dependent-fusion
+arg learn
+arg --check-equivalence
+exit 0
+out
+|pairs::split → pairs::joined. Proved producer and consumer loop fusion on all well-typed inputs, including matching allocation failures.
+err
+|     Makotoc  front end checked dependentfusion 0.1.0 (3 source files; Core sha256:8e1590f2edbbaf71c1f8091644320b9fc7ba3b80fa8de947450293afc2ffe363)
+|     Kamotsu  native witnesses for dependentfusion: @
+|     Makotoc  proof replay accepted all 70 obligations (makoto-linear/4)
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg pairs::joined
+arg --as
+arg pairs::split
+arg --prove-equivalent
+arg all
+arg --out
+arg @W/learn-dependent-fusion-back
+exit 0
+out
+|pairs::joined → pairs::split. Proved producer and consumer loop fusion on all well-typed inputs, including matching allocation failures.
+|Checked package and learn.json written to @W/learn-dependent-fusion-back
+err
+|     Makotoc  front end checked dependentfusion 0.1.0 (3 source files; Core sha256:8e1590f2edbbaf71c1f8091644320b9fc7ba3b80fa8de947450293afc2ffe363)
+|     Kamotsu  native witnesses for dependentfusion: @
+|     Makotoc  proof replay accepted all 70 obligations (makoto-linear/4)
+| Interpreter  example pairs::@example1 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example2 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example3 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example4 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example5 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example6 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example7 (pairs::split contract forbids the stated outcome) ... ok
+| Interpreter  example pairs::@example8 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example9 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example10 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example11 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example12 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example13 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example14 (pairs::joined contract forbids the stated outcome) ... ok
+| Interpreter  14 of 14 tests and examples passed
+same source/Kamotsu.toml learn-dependent-fusion-back/Kamotsu.toml
+keep learn-dependent-fusion-back/learn.json
+|{
+|  "as": "pairs::split",
+|  "equivalence": {
+|    "candidate_branches": 0,
+|    "candidate_digest": "cb3e61a48c33d1091fb3b815a49003a961abf5eec36c0aa989abcd034a5861d5",
+|    "candidate_fusions": [
+|      {
+|        "accumulators": 1,
+|        "array_limit": 4096,
+|        "bounds_checks": 3,
+|        "dependencies": 1,
+|        "depth": 2,
+|        "first_loop": 0,
+|        "function": 0,
+|        "loops": 2
+|      }
+|    ],
+|    "candidate_reservations": 0,
+|    "decision_nodes": 0,
+|    "domain": "all",
+|    "functions": 4,
+|    "method": "core-dependent-fusion-v1",
+|    "regions": 13,
+|    "return_guards": 0,
+|    "scope": "equal behavior on all well-typed inputs with matching effects and allocation outcomes after same-index producer and consumer fusion",
+|    "skeleton_bytes": 7824,
+|    "status": "proved",
+|    "symbolic_regions": 0,
+|    "teacher_branches": 0,
+|    "teacher_digest": "93d6e36921a95416c6b0726161835eb5ca6c17671ed29cc4af8ec9a48d1ee04b",
+|    "teacher_fusions": [],
+|    "teacher_reservations": 0
+|  },
+|  "input_sources": "sha256:3b69adab032651c7f481330ff54045389bc8f48ed89b72abc5505a02d6f436d2",
+|  "item": "pairs::joined",
+|  "output_sources": "sha256:3b69adab032651c7f481330ff54045389bc8f48ed89b72abc5505a02d6f436d2",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 70
+|  },
+|  "review_digest": "sha256:90e4534875c4a621a8b529b5fd9bf761992d995469a074b7fce87da9e7ad1a4d",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:93d6e36921a95416c6b0726161835eb5ca6c17671ed29cc4af8ec9a48d1ee04b"
+|}
+same source/src/pairs.mkt learn-dependent-fusion-back/src/pairs.mkt
+same source/src/pairs.spec.mkt learn-dependent-fusion-back/src/pairs.spec.mkt
+run learn-dependent-fusion-back
+arg learn
+arg --check-equivalence
+exit 0
+out
+|pairs::joined → pairs::split. Proved producer and consumer loop fusion on all well-typed inputs, including matching allocation failures.
+err
+|     Makotoc  front end checked dependentfusion 0.1.0 (3 source files; Core sha256:8e1590f2edbbaf71c1f8091644320b9fc7ba3b80fa8de947450293afc2ffe363)
+|     Kamotsu  native witnesses for dependentfusion: @
+|     Makotoc  proof replay accepted all 70 obligations (makoto-linear/4)
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg pairs::split
+arg --as
+arg pairs::joined
+arg --prove-equivalent
+arg all-success
+arg --out
+arg @W/learn-dependent-fusion-success
+exit 0
+out
+|pairs::split → pairs::joined. Proved equal return values after checking loop fusion on all inputs where every reservation succeeds in both executions. Allocation failures and spare capacity are outside this proof.
+|Checked package and learn.json written to @W/learn-dependent-fusion-success
+err
+|     Makotoc  front end checked dependentfusion 0.1.0 (3 source files; Core sha256:8e1590f2edbbaf71c1f8091644320b9fc7ba3b80fa8de947450293afc2ffe363)
+|     Kamotsu  native witnesses for dependentfusion: @
+|     Makotoc  proof replay accepted all 70 obligations (makoto-linear/4)
+| Interpreter  example pairs::@example1 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example2 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example3 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example4 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example5 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example6 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example7 (pairs::split contract forbids the stated outcome) ... ok
+| Interpreter  example pairs::@example8 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example9 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example10 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example11 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example12 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example13 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example14 (pairs::joined contract forbids the stated outcome) ... ok
+| Interpreter  14 of 14 tests and examples passed
+same source/Kamotsu.toml learn-dependent-fusion-success/Kamotsu.toml
+keep learn-dependent-fusion-success/learn.json
+|{
+|  "as": "pairs::joined",
+|  "equivalence": {
+|    "allocation": "successful",
+|    "candidate_branches": 0,
+|    "candidate_digest": "93d6e36921a95416c6b0726161835eb5ca6c17671ed29cc4af8ec9a48d1ee04b",
+|    "candidate_fusions": [],
+|    "candidate_reservations": 2,
+|    "decision_nodes": 0,
+|    "domain": "all-success",
+|    "functions": 3,
+|    "method": "core-dependent-fusion-v1",
+|    "observations": "return-values",
+|    "regions": 11,
+|    "return_guards": 0,
+|    "scope": "equal returned values whenever all reservations on both executions succeed",
+|    "skeleton_bytes": 6037,
+|    "status": "proved",
+|    "symbolic_regions": 0,
+|    "teacher_branches": 0,
+|    "teacher_digest": "cb3e61a48c33d1091fb3b815a49003a961abf5eec36c0aa989abcd034a5861d5",
+|    "teacher_fusions": [
+|      {
+|        "accumulators": 1,
+|        "array_limit": 4096,
+|        "bounds_checks": 3,
+|        "dependencies": 1,
+|        "depth": 2,
+|        "first_loop": 0,
+|        "function": 0,
+|        "loops": 2
+|      }
+|    ],
+|    "teacher_reservations": 2
+|  },
+|  "input_sources": "sha256:3b69adab032651c7f481330ff54045389bc8f48ed89b72abc5505a02d6f436d2",
+|  "item": "pairs::split",
+|  "output_sources": "sha256:3b69adab032651c7f481330ff54045389bc8f48ed89b72abc5505a02d6f436d2",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 70
+|  },
+|  "review_digest": "sha256:90e4534875c4a621a8b529b5fd9bf761992d995469a074b7fce87da9e7ad1a4d",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:cb3e61a48c33d1091fb3b815a49003a961abf5eec36c0aa989abcd034a5861d5"
+|}
+same source/src/pairs.mkt learn-dependent-fusion-success/src/pairs.mkt
+same source/src/pairs.spec.mkt learn-dependent-fusion-success/src/pairs.spec.mkt
+run learn-dependent-fusion-success
+arg learn
+arg --check-equivalence
+exit 0
+out
+|pairs::split → pairs::joined. Proved equal return values after checking loop fusion on all inputs where every reservation succeeds in both executions. Allocation failures and spare capacity are outside this proof.
+err
+|     Makotoc  front end checked dependentfusion 0.1.0 (3 source files; Core sha256:8e1590f2edbbaf71c1f8091644320b9fc7ba3b80fa8de947450293afc2ffe363)
+|     Kamotsu  native witnesses for dependentfusion: @
+|     Makotoc  proof replay accepted all 70 obligations (makoto-linear/4)
+none
+put source/Kamotsu.toml
+|[package]
+|name = "nestedfusion"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["pairs"]
+|
+|[capabilities]
+|alloc = true
+put source/README.md
+|# Check a fused pair of nested reductions
+|
+|For every pair of bytes `v` from `x` and `w` from `y`, compute two results.
+|The first adds `v ^ w` with byte wrapping. The second takes the XOR of
+|the wrapped sums `v +% w`. With `x = [3]` and `y = [5]` the two bytes
+|are `[6, 8]`. An empty input slice gives `[0, 0]`. A failed allocation
+|gives an empty vector.
+|
+|Both implementations live in [pairs.mkt](src/pairs.mkt).
+|`pairs::split` reads each element of `x` once and makes two passes
+|over `y` per outer iteration. `pairs::joined` updates both accumulators
+|in one inner pass. Each update depends only on its own accumulator,
+|the current outer byte and the current inner byte. Fusion preserves
+|the order of updates for each accumulator.
+|
+|## Compare and replay
+|
+|Run from the repository root with the Makoto 0.2 toolchain, Clang and jq.
+|
+|```sh
+|export CARGO_TARGET_DIR="$PWD/target/learn-demo"
+|cargo build --locked --release -p kamotsu -p makotoc
+|tools="$CARGO_TARGET_DIR/release"
+|pkg=examples/learn-nested-fusion
+|out="$(mktemp -d)"
+|"$tools/kamotsu" --package "$pkg" learn --compare \
+|    --item pairs::split --as pairs::joined --prove-equivalent all \
+|    --out "$out/checked"
+|"$tools/kamotsu" --package "$out/checked" learn --check-equivalence
+|"$tools/kamotsu" --package "$out/checked" test --native
+|cat "$out/checked/learn.json"
+|```
+|
+|The command compares the two supplied implementations and writes a
+|checked package with unchanged sources. The [contract](src/pairs.spec.mkt)
+|limits the result to zero or two bytes. The separate `core-nested-fusion-v1`
+|proof checks equivalence on all well-typed inputs with matching allocation
+|outcomes. Inspect `equivalence.teacher_fusions` for the depth, number of
+|loops and independent accumulators.
+|
+|## Native benchmarks
+|
+|```sh
+|sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/nested.json"
+|sh "$pkg/benchmark.sh" --failures --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/failures.json"
+|```
+|
+|The [driver](benchmark.sh) verifies that comparison preserves both
+|source files, replays the proof and checks every one of the 65,536
+|single-byte input pairs. An independent Makoto oracle computes both
+|reductions in 64-bit words and takes the low bytes at the end.
+|Nine timing workloads cover empty dimensions, narrow rectangles and
+|squares. Reports preserve 16 timing pairs per workload in randomized
+|order. A split-to-joined ratio above one favors the fused implementation.
+|
+|### Fuse both levels
+|
+|The `--perfect` option constructs two complete loop nests in a temporary
+|copy of `pairs::split`. Each traversal now has its own outer and inner
+|counter. Both implementations read `x` and `y` inside the inner loop,
+|so a zero-width rectangle reads neither slice. The proof must match both
+|pairs of counters and account for four indexed reads. Look for
+|`levels = 2` in the recorded fusion site.
+|
+|```sh
+|sh "$pkg/benchmark.sh" --perfect --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/perfect.json"
+|sh "$pkg/benchmark.sh" --perfect --failures --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/perfect-failures.json"
+|```
+|
+|### Exercise allocation failure
+|
+|Both functions reserve two bytes before pushing the first result, then
+|ask for one more free byte before pushing the second. That second request
+|already fits. With `--failures`, the driver adds another request for
+|one free byte immediately before the first push in a temporary copy of
+|`pairs::split`. The proof still uses strict `all`. It can discard the
+|two redundant requests in `split` and the single redundant request in
+|`joined` because they cannot allocate or fail.
+|
+|The [allocator hook](failure.h) counts actual allocation attempts for
+|each [native call](bench.c). In one schedule it fails the first attempt
+|and checks that both functions return an empty vector. In the other it
+|would fail the second attempt, and the driver checks that each function
+|makes exactly one allocation and returns both bytes. The report includes
+|nine workloads under each schedule. Compare timings within the same run
+|because the instrumented builds also count allocations.
+|For short failed batches, the [shared timer](../learn-sequence-graph/bench/README.md)
+|reports the number of batches per measurement in `clock_batches`.
+|
+|### Isolate redundant reservations
+|
+|To test only the allocation proof, give both functions the same
+|joined traversal and retain the extra reservation on the first side.
+|This variant requires `core-allocation-v1`, no fusion records, and
+|the same elision counts as the combined proof. The driver checks both
+|allocator schedules.
+|
+|```sh
+|sh "$pkg/benchmark.sh" --reserve-only --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/reserve-only.json"
+|```
+put source/bench.c
+|// Appended to the generated C to share its slice and vector ABI.
+|typedef struct {
+|    mk_slice_uint8_t x, y;
+|} input_pair;
+|
+|#ifdef CHECK_FAILURES
+|// The prepended allocator hook targets one actual allocation per call.
+|// Reserving a byte that already fits must not reach it a second time.
+|static inline void begin_call(unsigned fail_at) {
+|    fail_number = fail_at;
+|    attempts = 0;
+|}
+|static inline int check_calls(void) { return attempts == 1; }
+|#else
+|static inline void begin_call(unsigned fail_at) { (void)fail_at; }
+|static inline int check_calls(void) { return 1; }
+|#endif
+|
+|#define BATCH(name, fn, fail_at)                                                  \
+|int name(input_pair *rows, size_t n, uint8_t *out, size_t count) {                 \
+|    for (size_t i = 0; i < count; ++i) {                                          \
+|        __asm__ __volatile__("" : : "r"(rows) : "memory");                        \
+|        input_pair *r = &rows[i % n];                                             \
+|        begin_call(fail_at);                                                      \
+|        mk_vec_uint8_t result = fn(&r->x, &r->y);                                 \
+|        size_t want = (fail_at) == 1 ? 0 : 2;                                     \
+|        int bad = !check_calls() || result.len != want || result.cap != want      \
+|                  || (want && !result.ptr);                                       \
+|        if (!bad && want) memcpy(out, result.ptr, want);                          \
+|        if (result.cap) free(result.ptr);                                         \
+|        if (bad) return 1;                                                        \
+|        out += want;                                                              \
+|    }                                                                             \
+|    return 0;                                                                     \
+|}
+|
+|BATCH(reference, SPLIT, 2)
+|BATCH(candidate, JOINED, 2)
+|#ifdef CHECK_FAILURES
+|BATCH(reference_fail, SPLIT, 1)
+|BATCH(candidate_fail, JOINED, 1)
+|#endif
+put source/failure.h
+|// Inject into the process allocator only in the --failures benchmark.
+|#include <stdlib.h>
+|
+|static volatile unsigned fail_number, attempts;
+|static void *checked_calloc(size_t n, size_t size) {
+|    attempts += 1;
+|    return attempts == fail_number ? NULL : calloc(n, size);
+|}
+|
+|#define CHECK_FAILURES
+|#define calloc(n, size) checked_calloc(n, size)
+put source/src/pairs.mkt
+|pub fn split(x: &[u8], y: &[u8]) -> Vec<u8> {
+|    let mut a = 0u8;
+|    let mut b = 0u8;
+|    let mut i: usize = 0;
+|    while i < x.len()
+|        invariant i <= x.len()
+|        decreases x.len() - i
+|    {
+|        let v = x[i];
+|        let mut j: usize = 0;
+|        while j < y.len()
+|            invariant j <= y.len()
+|            decreases y.len() - j
+|        {
+|            a = a +% (v ^ y[j]);
+|            j = j + 1;
+|        }
+|        let mut k: usize = 0;
+|        while k < y.len()
+|            invariant k <= y.len()
+|            decreases y.len() - k
+|        {
+|            b = b ^ (v +% y[k]);
+|            k = k + 1;
+|        }
+|        i = i + 1;
+|    }
+|    let mut out: Vec<u8> = vec_new();
+|    let ready = vec_try_reserve(&mut out, 2);
+|    if !ready {
+|        return vec_new();
+|    }
+|    vec_push(&mut out, a);
+|    let again = vec_try_reserve(&mut out, 1);
+|    if !again {
+|        return vec_new();
+|    }
+|    vec_push(&mut out, b);
+|    if out.len() != 2 {
+|        return vec_new();
+|    }
+|    out
+|}
+|
+|pub fn joined(x: &[u8], y: &[u8]) -> Vec<u8> {
+|    let mut a = 0u8;
+|    let mut b = 0u8;
+|    let mut i: usize = 0;
+|    while i < x.len()
+|        invariant i <= x.len()
+|        decreases x.len() - i
+|    {
+|        let v = x[i];
+|        let mut j: usize = 0;
+|        while j < y.len()
+|            invariant j <= y.len()
+|            decreases y.len() - j
+|        {
+|            a = a +% (v ^ y[j]);
+|            b = b ^ (v +% y[j]);
+|            j = j + 1;
+|        }
+|        i = i + 1;
+|    }
+|    let mut out: Vec<u8> = vec_new();
+|    let ready = vec_try_reserve(&mut out, 2);
+|    if !ready {
+|        return vec_new();
+|    }
+|    vec_push(&mut out, a);
+|    let again = vec_try_reserve(&mut out, 1);
+|    if !again {
+|        return vec_new();
+|    }
+|    vec_push(&mut out, b);
+|    if out.len() != 2 {
+|        return vec_new();
+|    }
+|    out
+|}
+put source/src/pairs.spec.mkt
+|pub fn split(x: &[u8], y: &[u8]) -> Vec<u8>
+|    uses alloc
+|    ensures result.len() == 0 || result.len() == 2;
+|
+|pub fn joined(x: &[u8], y: &[u8]) -> Vec<u8>
+|    uses alloc
+|    ensures result.len() == 0 || result.len() == 2;
+|
+|example split([], [12]) admits [0, 0];
+|example split([7], []) admits [0, 0];
+|example split([3], [5]) admits [6, 8];
+|example split([0, 255], [1, 4, 9]) admits [253, 7];
+|example split([1, 2, 3], [7, 9]) admits [44, 6];
+|example split([3], [5]) forbids [8];
+|example joined([], [12]) admits [0, 0];
+|example joined([7], []) admits [0, 0];
+|example joined([3], [5]) admits [6, 8];
+|example joined([0, 255], [1, 4, 9]) admits [253, 7];
+|example joined([1, 2, 3], [7, 9]) admits [44, 6];
+|example joined([3], [5]) forbids [8];
+run source
+arg learn
+arg --compare
+arg --item
+arg pairs::split
+arg --as
+arg pairs::joined
+arg --prove-equivalent
+arg all
+arg --out
+arg @W/learn-nested-fusion
+exit 0
+out
+|pairs::split → pairs::joined. Proved nested loop fusion on all well-typed inputs, including matching allocation failures.
+|Checked package and learn.json written to @W/learn-nested-fusion
+err
+|     Makotoc  front end checked nestedfusion 0.1.0 (3 source files; Core sha256:78c9bfb472d5897b5cf1fd35b59be8f7635b78f74e80d50a33f1faedaa757c9d)
+|     Kamotsu  native witnesses for nestedfusion: @
+|     Makotoc  proof replay accepted all 62 obligations (makoto-linear/4)
+| Interpreter  example pairs::@example1 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example2 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example3 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example4 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example5 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example6 (pairs::split contract forbids the stated outcome) ... ok
+| Interpreter  example pairs::@example7 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example8 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example9 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example10 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example11 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example12 (pairs::joined contract forbids the stated outcome) ... ok
+| Interpreter  12 of 12 tests and examples passed
+same source/Kamotsu.toml learn-nested-fusion/Kamotsu.toml
+keep learn-nested-fusion/learn.json
+|{
+|  "as": "pairs::joined",
+|  "equivalence": {
+|    "candidate_branches": 0,
+|    "candidate_digest": "81426f1b0dc42a1179d6fcf2381cdc0a02f08d0204e2270ab9f4530b37fb4894",
+|    "candidate_fusions": [],
+|    "candidate_reservations": 0,
+|    "decision_nodes": 0,
+|    "domain": "all",
+|    "functions": 4,
+|    "method": "core-nested-fusion-v1",
+|    "regions": 11,
+|    "return_guards": 0,
+|    "scope": "equal independent loop reductions on all well-typed inputs with matching effects and allocation outcomes",
+|    "skeleton_bytes": 6734,
+|    "status": "proved",
+|    "symbolic_regions": 0,
+|    "teacher_branches": 0,
+|    "teacher_digest": "5f1d4f2c8266183567c36f39eeb3ae43512ac0a68a9176f2e4f7895cc7229e31",
+|    "teacher_fusions": [
+|      {
+|        "accumulators": 2,
+|        "array_limit": null,
+|        "bounds_checks": 2,
+|        "depth": 2,
+|        "first_loop": 0,
+|        "function": 0,
+|        "loops": 2
+|      }
+|    ],
+|    "teacher_reservations": 0
+|  },
+|  "input_sources": "sha256:77b5ccd1f8e16a90a680f6677120576f0f60c335db1aaafe91e5d64af6c38035",
+|  "item": "pairs::split",
+|  "output_sources": "sha256:77b5ccd1f8e16a90a680f6677120576f0f60c335db1aaafe91e5d64af6c38035",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 62
+|  },
+|  "review_digest": "sha256:ff681caa6f860ab62ba3d5f961cea6a640814a8a32e4731a2272856ee75deeee",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:5f1d4f2c8266183567c36f39eeb3ae43512ac0a68a9176f2e4f7895cc7229e31"
+|}
+same source/src/pairs.mkt learn-nested-fusion/src/pairs.mkt
+same source/src/pairs.spec.mkt learn-nested-fusion/src/pairs.spec.mkt
+run learn-nested-fusion
+arg learn
+arg --check-equivalence
+exit 0
+out
+|pairs::split → pairs::joined. Proved nested loop fusion on all well-typed inputs, including matching allocation failures.
+err
+|     Makotoc  front end checked nestedfusion 0.1.0 (3 source files; Core sha256:78c9bfb472d5897b5cf1fd35b59be8f7635b78f74e80d50a33f1faedaa757c9d)
+|     Kamotsu  native witnesses for nestedfusion: @
+|     Makotoc  proof replay accepted all 62 obligations (makoto-linear/4)
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg pairs::joined
+arg --as
+arg pairs::split
+arg --prove-equivalent
+arg all
+arg --out
+arg @W/learn-nested-fusion-back
+exit 0
+out
+|pairs::joined → pairs::split. Proved nested loop fusion on all well-typed inputs, including matching allocation failures.
+|Checked package and learn.json written to @W/learn-nested-fusion-back
+err
+|     Makotoc  front end checked nestedfusion 0.1.0 (3 source files; Core sha256:78c9bfb472d5897b5cf1fd35b59be8f7635b78f74e80d50a33f1faedaa757c9d)
+|     Kamotsu  native witnesses for nestedfusion: @
+|     Makotoc  proof replay accepted all 62 obligations (makoto-linear/4)
+| Interpreter  example pairs::@example1 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example2 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example3 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example4 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example5 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example6 (pairs::split contract forbids the stated outcome) ... ok
+| Interpreter  example pairs::@example7 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example8 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example9 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example10 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example11 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example12 (pairs::joined contract forbids the stated outcome) ... ok
+| Interpreter  12 of 12 tests and examples passed
+same source/Kamotsu.toml learn-nested-fusion-back/Kamotsu.toml
+keep learn-nested-fusion-back/learn.json
+|{
+|  "as": "pairs::split",
+|  "equivalence": {
+|    "candidate_branches": 0,
+|    "candidate_digest": "5f1d4f2c8266183567c36f39eeb3ae43512ac0a68a9176f2e4f7895cc7229e31",
+|    "candidate_fusions": [
+|      {
+|        "accumulators": 2,
+|        "array_limit": null,
+|        "bounds_checks": 2,
+|        "depth": 2,
+|        "first_loop": 0,
+|        "function": 0,
+|        "loops": 2
+|      }
+|    ],
+|    "candidate_reservations": 0,
+|    "decision_nodes": 0,
+|    "domain": "all",
+|    "functions": 4,
+|    "method": "core-nested-fusion-v1",
+|    "regions": 11,
+|    "return_guards": 0,
+|    "scope": "equal independent loop reductions on all well-typed inputs with matching effects and allocation outcomes",
+|    "skeleton_bytes": 6734,
+|    "status": "proved",
+|    "symbolic_regions": 0,
+|    "teacher_branches": 0,
+|    "teacher_digest": "81426f1b0dc42a1179d6fcf2381cdc0a02f08d0204e2270ab9f4530b37fb4894",
+|    "teacher_fusions": [],
+|    "teacher_reservations": 0
+|  },
+|  "input_sources": "sha256:77b5ccd1f8e16a90a680f6677120576f0f60c335db1aaafe91e5d64af6c38035",
+|  "item": "pairs::joined",
+|  "output_sources": "sha256:77b5ccd1f8e16a90a680f6677120576f0f60c335db1aaafe91e5d64af6c38035",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 62
+|  },
+|  "review_digest": "sha256:ff681caa6f860ab62ba3d5f961cea6a640814a8a32e4731a2272856ee75deeee",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:81426f1b0dc42a1179d6fcf2381cdc0a02f08d0204e2270ab9f4530b37fb4894"
+|}
+same source/src/pairs.mkt learn-nested-fusion-back/src/pairs.mkt
+same source/src/pairs.spec.mkt learn-nested-fusion-back/src/pairs.spec.mkt
+run learn-nested-fusion-back
+arg learn
+arg --check-equivalence
+exit 0
+out
+|pairs::joined → pairs::split. Proved nested loop fusion on all well-typed inputs, including matching allocation failures.
+err
+|     Makotoc  front end checked nestedfusion 0.1.0 (3 source files; Core sha256:78c9bfb472d5897b5cf1fd35b59be8f7635b78f74e80d50a33f1faedaa757c9d)
+|     Kamotsu  native witnesses for nestedfusion: @
+|     Makotoc  proof replay accepted all 62 obligations (makoto-linear/4)
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg pairs::split
+arg --as
+arg pairs::joined
+arg --prove-equivalent
+arg all-success
+arg --out
+arg @W/learn-nested-fusion-success
+exit 0
+out
+|pairs::split → pairs::joined. Proved equal return values after checking loop fusion on all inputs where every reservation succeeds in both executions. Allocation failures and spare capacity are outside this proof.
+|Checked package and learn.json written to @W/learn-nested-fusion-success
+err
+|     Makotoc  front end checked nestedfusion 0.1.0 (3 source files; Core sha256:78c9bfb472d5897b5cf1fd35b59be8f7635b78f74e80d50a33f1faedaa757c9d)
+|     Kamotsu  native witnesses for nestedfusion: @
+|     Makotoc  proof replay accepted all 62 obligations (makoto-linear/4)
+| Interpreter  example pairs::@example1 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example2 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example3 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example4 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example5 (pairs::split contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example6 (pairs::split contract forbids the stated outcome) ... ok
+| Interpreter  example pairs::@example7 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example8 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example9 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example10 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example11 (pairs::joined contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example pairs::@example12 (pairs::joined contract forbids the stated outcome) ... ok
+| Interpreter  12 of 12 tests and examples passed
+same source/Kamotsu.toml learn-nested-fusion-success/Kamotsu.toml
+keep learn-nested-fusion-success/learn.json
+|{
+|  "as": "pairs::joined",
+|  "equivalence": {
+|    "allocation": "successful",
+|    "candidate_branches": 0,
+|    "candidate_digest": "81426f1b0dc42a1179d6fcf2381cdc0a02f08d0204e2270ab9f4530b37fb4894",
+|    "candidate_fusions": [],
+|    "candidate_reservations": 2,
+|    "decision_nodes": 0,
+|    "domain": "all-success",
+|    "functions": 3,
+|    "method": "core-nested-fusion-v1",
+|    "observations": "return-values",
+|    "regions": 9,
+|    "return_guards": 0,
+|    "scope": "equal returned values whenever all reservations on both executions succeed",
+|    "skeleton_bytes": 4947,
+|    "status": "proved",
+|    "symbolic_regions": 0,
+|    "teacher_branches": 0,
+|    "teacher_digest": "5f1d4f2c8266183567c36f39eeb3ae43512ac0a68a9176f2e4f7895cc7229e31",
+|    "teacher_fusions": [
+|      {
+|        "accumulators": 2,
+|        "array_limit": null,
+|        "bounds_checks": 2,
+|        "depth": 2,
+|        "first_loop": 0,
+|        "function": 0,
+|        "loops": 2
+|      }
+|    ],
+|    "teacher_reservations": 2
+|  },
+|  "input_sources": "sha256:77b5ccd1f8e16a90a680f6677120576f0f60c335db1aaafe91e5d64af6c38035",
+|  "item": "pairs::split",
+|  "output_sources": "sha256:77b5ccd1f8e16a90a680f6677120576f0f60c335db1aaafe91e5d64af6c38035",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 62
+|  },
+|  "review_digest": "sha256:ff681caa6f860ab62ba3d5f961cea6a640814a8a32e4731a2272856ee75deeee",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:5f1d4f2c8266183567c36f39eeb3ae43512ac0a68a9176f2e4f7895cc7229e31"
+|}
+same source/src/pairs.mkt learn-nested-fusion-success/src/pairs.mkt
+same source/src/pairs.spec.mkt learn-nested-fusion-success/src/pairs.spec.mkt
+run learn-nested-fusion-success
+arg learn
+arg --check-equivalence
+exit 0
+out
+|pairs::split → pairs::joined. Proved equal return values after checking loop fusion on all inputs where every reservation succeeds in both executions. Allocation failures and spare capacity are outside this proof.
+err
+|     Makotoc  front end checked nestedfusion 0.1.0 (3 source files; Core sha256:78c9bfb472d5897b5cf1fd35b59be8f7635b78f74e80d50a33f1faedaa757c9d)
+|     Kamotsu  native witnesses for nestedfusion: @
+|     Makotoc  proof replay accepted all 62 obligations (makoto-linear/4)
+none
+drop source/bench.c
+drop source/benchmark.sh
+drop source/failure.h
+drop source/src/pairs.mkt
+drop source/src/pairs.spec.mkt
+put source/Kamotsu.toml
+|[package]
+|name = "loop-alignment"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/5"
+|
+|[library]
+|modules = ["walk"]
+put source/README.md
+|# Verify a nested loop against an unrolled inner loop
+|
+|The original makes two visits per row using an inner loop. The candidate
+|makes those calls explicitly. The number of rows comes from the input.
+|Each visit can replace the entire mutable byte.
+|
+|Run from the repository root with the pinned Lean 4.30.0 installation.
+|
+|```sh
+|out=$(mktemp -d)
+|kamotsu --package examples/learn-loop-alignment learn --compare \
+|    --item walk::original --as walk::optimized --prove-equivalent all \
+|    --equivalence lean-full-state --out "$out/proof"
+|kamotsu --package "$out/proof" learn --check-equivalence --equivalence lean-full-state
+|```
+|
+|The generated Lean proof expands the two inner visits and checks the final
+|false guard. It then uses induction on the outer loop. The comparison
+|quantifies over every initial byte and every sequence of helper writebacks.
+|Each side must produce the same return value, final byte and sequence of
+|calls with identical arguments.
+|
+|Try reversing the two column arguments in the candidate in a temporary
+|copy. The example outputs stay the same because the concrete visitor adds
+|the column to the state. An opaque visitor could instead replace the byte
+|with the column, making the order observable. The Lean comparison rejects
+|the edit.
+|
+|See the [proof rules and limits](../../docs/learn.md#check-a-full-state-comparison-in-lean).
+put source/src/walk.mkt
+|fn visit(state: &mut u8, row: u8, col: u8) {
+|    state = state +% row +% col;
+|}
+|
+|pub fn original(rows: u8, state: &mut u8) -> u8 {
+|    let mut i = 0u8;
+|    while i < rows invariant i <= rows decreases rows - i {
+|        let mut j = 0u8;
+|        while j < 2 invariant j <= 2 decreases 2 - j {
+|            visit(&mut state, i, j);
+|            j += 1;
+|        }
+|        i += 1;
+|    }
+|    state
+|}
+|
+|pub fn optimized(rows: u8, state: &mut u8) -> u8 {
+|    let mut i = 0u8;
+|    while i < rows invariant i <= rows decreases rows - i {
+|        visit(&mut state, i, 0);
+|        visit(&mut state, i, 1);
+|        i += 1;
+|    }
+|    state
+|}
+put source/src/walk.spec.mkt
+|pub fn original(rows: u8, state: &mut u8) -> u8
+|    ensures result == state;
+|pub fn optimized(rows: u8, state: &mut u8) -> u8
+|    ensures result == state;
+|
+|example original(0, 5 => 5) == 5;
+|example original(2, 7 => 11) == 11;
+|example original(1, 1 => 2) != 1;
+|example optimized(0, 5 => 5) == 5;
+|example optimized(2, 7 => 11) == 11;
+|example optimized(1, 1 => 2) != 1;
+run source
+arg learn
+arg --compare
+arg --item
+arg walk::original
+arg --as
+arg walk::optimized
+arg --prove-equivalent
+arg all
+arg --out
+arg @W/align
+exit 1
+out
+err
+|     Makotoc  front end checked loop-alignment 0.1.0 (3 source files; Core sha256:f6dd0bb2a3742629fcf8cc71497d725e36f703de539e5ed9784bcd093590f11f)
+|     Kamotsu  native witnesses for loop-alignment: @
+|     Makotoc  proof replay accepted all 26 obligations (makoto-linear/5)
+| Interpreter  example walk::@example1 (walk::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example2 (walk::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example3 (walk::original contract forbids the stated outcome) ... ok
+| Interpreter  example walk::@example4 (walk::optimized contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example5 (walk::optimized contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example6 (walk::optimized contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: all-input equivalence unproved: normalized executable transitions differ or the semantic proof is unsupported
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg walk::original
+arg --as
+arg walk::optimized
+arg --prove-equivalent
+arg all
+arg --equivalence
+arg full-state
+arg --out
+arg @W/align-state
+exit 1
+out
+err
+|     Makotoc  front end checked loop-alignment 0.1.0 (3 source files; Core sha256:f6dd0bb2a3742629fcf8cc71497d725e36f703de539e5ed9784bcd093590f11f)
+|     Kamotsu  native witnesses for loop-alignment: @
+|     Makotoc  proof replay accepted all 26 obligations (makoto-linear/5)
+| Interpreter  example walk::@example1 (walk::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example2 (walk::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example3 (walk::original contract forbids the stated outcome) ... ok
+| Interpreter  example walk::@example4 (walk::optimized contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example5 (walk::optimized contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example6 (walk::optimized contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: all-input equivalence unproved: normalized executable transitions differ or the semantic proof is unsupported
+none
+drop source/src/walk.mkt
+drop source/src/walk.spec.mkt
+put source/Kamotsu.toml
+|[package]
+|name = "retrieval"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/5"
+|
+|[library]
+|modules = ["lookup"]
+put source/README.md
+|# Prove that an indexed lookup improves retrieval
+|
+|The [original lookup](src/lookup.mkt) knows that key zero is missing.
+|It times out on every other key. The indexed lookup knows the same
+|missing key and finds every existing file. In this example the expected
+|file identifier is the key itself.
+|
+|| Original | Candidate | Accepted by `lookup::at_least_as_good` |
+|| --- | --- | --- |
+|| Timeout | Timeout | Yes |
+|| Timeout | Correct file | Yes |
+|| Correct file | Timeout | No |
+|| Correct file | Correct file | Yes |
+|| Any outcome | Wrong file | No |
+|
+|A missing-file answer is valid only for key zero. The predicate receives
+|the shared request and both results. A new success must pass the same
+|validity check even when the original provided no file to compare with.
+|
+|The following commands use the v2 policy digest for this specific example.
+|Review the lookup and its predicate before adopting this value as a trusted
+|pin. Run the commands from the Makoto repository root.
+|
+|```sh
+|out=$(mktemp -d)
+|strict=c4295e90fc4d784b48d2dbb466725099ab528800a8774f0e89feeb6f05ef57a7
+|kamotsu --package examples/learn-refinement learn --compare \
+|    --item lookup::original --as lookup::indexed \
+|    --prove-refinement strict --predicate lookup::at_least_as_good \
+|    --expect-policy "$strict" --out "$out/strict"
+|kamotsu --package "$out/strict" learn --check-refinement --expect-policy "$strict"
+|```
+|
+|Bare replay checks the policy in the saved proof. To require the same
+|predicate in a future proof, keep the reviewed `refinement.policy_digest`
+|from `learn.json` outside the package and pass `--expect-policy HEX` on
+|generation or replay. See [policy pinning](../../docs/learn.md#pin-the-policy-and-replay-the-proof).
+|
+|The proof covers all 256 keys. The witness in `learn.json` sets bit
+|zero of input zero, giving key `1`. The original returns `Timeout`
+|and the index returns `Found(1)`. Reversing the two function names
+|fails because the original drops an existing success.
+|
+|Adding a branch objective changes the policy digest. To require both
+|better retrieval and no extra branches, use the Pareto policy below.
+|
+|```sh
+|pareto=f5dcfa2043e4d041f56e3e1260613206feb9845c83951b35c3e871b49b6d23d1
+|kamotsu --package examples/learn-refinement learn --compare \
+|    --item lookup::original --as lookup::indexed \
+|    --prove-refinement pareto --predicate lookup::at_least_as_good \
+|    --metric branches --expect-policy "$pareto" --out "$out/pareto"
+|kamotsu --package "$out/pareto" learn --check-refinement --expect-policy "$pareto"
+|```
+|
+|`Timeout` is an explicit outcome of this model. The example performs no
+|network I/O. See [refinement proofs](../../docs/learn.md#prove-a-refinement)
+|for the separate Core step deadline and all five comparison modes.
+put source/src/lookup.mkt
+|// Key zero is absent. The original lookup times out for all existing files.
+|pub fn original(key: u8) -> Outcome {
+|    if key == 0 { return Outcome::Missing; }
+|    Outcome::Timeout
+|}
+|
+|pub fn indexed(key: u8) -> Outcome {
+|    if key == 0 { return Outcome::Missing; }
+|    Outcome::Found(key)
+|}
+|
+|fn valid(key: u8, file: u8) -> bool { key != 0 && file == key }
+|
+|// Check the requested file even if the original lookup timed out.
+|fn at_least_as_good(key: u8, original: Outcome, candidate: Outcome) -> bool {
+|    match candidate {
+|        Outcome::Found(file) => valid(key, file),
+|        Outcome::Missing => key == 0,
+|        Outcome::Timeout => match original {
+|            Outcome::Timeout => true,
+|            _ => false,
+|        },
+|    }
+|}
+put source/src/lookup.spec.mkt
+|#[derive(Copy)]
+|pub enum Outcome { Timeout, Missing, Found(u8) }
+|
+|pub fn original(key: u8) -> Outcome
+|    ensures key == 0 ==> result == Outcome::Missing;
+|pub fn indexed(key: u8) -> Outcome
+|    ensures key == 0 ==> result == Outcome::Missing;
+|
+|example original(0) == Outcome::Missing;
+|example original(0) != Outcome::Timeout;
+|example original(1) == Outcome::Timeout;
+|example indexed(0) == Outcome::Missing;
+|example indexed(0) != Outcome::Timeout;
+|example indexed(1) == Outcome::Found(1);
+run source
+arg learn
+arg --compare
+arg --item
+arg lookup::original
+arg --as
+arg lookup::indexed
+arg --prove-refinement
+arg strict
+arg --predicate
+arg lookup::at_least_as_good
+arg --expect-policy
+arg c4295e90fc4d784b48d2dbb466725099ab528800a8774f0e89feeb6f05ef57a7
+arg --out
+arg @W/strict
+exit 0
+out
+|lookup::original → lookup::indexed. Proved the specified relation on every input and a strict improvement on at least one input, preserving all mutable post-states (strict refinement). Checked lookup::at_least_as_good. Policy digest c4295e90fc4d784b48d2dbb466725099ab528800a8774f0e89feeb6f05ef57a7.
+|Checked package and learn.json written to @W/strict
+err
+|     Makotoc  front end checked retrieval 0.1.0 (3 source files; Core sha256:42ee7c54dc42ffcd8368ee835c2522fa5d55cdabee686c107565210b474fb9e2)
+|     Kamotsu  native witnesses for retrieval: @
+|     Makotoc  proof replay accepted all 16 obligations (makoto-linear/5)
+| Interpreter  example lookup::@example1 (lookup::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example2 (lookup::original contract forbids the stated outcome) ... ok
+| Interpreter  example lookup::@example3 (lookup::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example4 (lookup::indexed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example5 (lookup::indexed contract forbids the stated outcome) ... ok
+| Interpreter  example lookup::@example6 (lookup::indexed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml strict/Kamotsu.toml
+keep strict/learn.json
+|{
+|  "as": "lookup::indexed",
+|  "input_sources": "sha256:fbd273d193f418a14ff7588921d09b70e869c35926052f979236c5a4b13e63a8",
+|  "item": "lookup::original",
+|  "output_sources": "sha256:fbd273d193f418a14ff7588921d09b70e869c35926052f979236c5a4b13e63a8",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 16
+|  },
+|  "refinement": {
+|    "candidate": "lookup::indexed",
+|    "candidate_digest": "06a3bd7e5563bd701688b6ce74c73902a0facf9e12821e3cf7616e4c5cad3259",
+|    "contract_digests": {},
+|    "deadline": null,
+|    "deadline_policy": "meet",
+|    "decision_nodes": 23,
+|    "domain": "all",
+|    "from": "lookup::original",
+|    "input_coordinates": 1,
+|    "law_evidence": null,
+|    "laws": "none",
+|    "matched_calls": 0,
+|    "method": "core-strict-refinement-v2",
+|    "metrics": [],
+|    "mode": "strict",
+|    "mutable_parameters": [],
+|    "opaque_helpers": [],
+|    "original": "lookup::original",
+|    "original_digest": "7c397b2872382e135f1256827bfc5f1309d83592de719935f37b09df66a8af50",
+|    "policy_digest": "c4295e90fc4d784b48d2dbb466725099ab528800a8774f0e89feeb6f05ef57a7",
+|    "predicate_digests": [
+|      "7a99aeebb13e52eb54219de233b33030eaf6bb342225d406c33b0aa0d3fe9e8a"
+|    ],
+|    "predicates": [
+|      "lookup::at_least_as_good"
+|    ],
+|    "request": {
+|      "deadline": null,
+|      "deadline_policy": null,
+|      "laws": null,
+|      "metrics": [],
+|      "mode": "strict",
+|      "predicates": [
+|        "lookup::at_least_as_good"
+|      ],
+|      "resources": null,
+|      "states": [],
+|      "use_contracts": false,
+|      "via": []
+|    },
+|    "resources": null,
+|    "result_comparison": "predicates",
+|    "return_paths": 2,
+|    "scope": "the specified relation on every input and a strict improvement on at least one input, preserving all mutable post-states",
+|    "state_predicates": [],
+|    "status": "proved",
+|    "strict_witness": {
+|      "encoding": "core-input-bits-v1",
+|      "inputs": [
+|        1
+|      ],
+|      "set_bits": [
+|        [
+|          0,
+|          0
+|        ]
+|      ]
+|    },
+|    "teacher_digest": "7c397b2872382e135f1256827bfc5f1309d83592de719935f37b09df66a8af50",
+|    "to": "lookup::indexed",
+|    "use_contracts": false,
+|    "via": []
+|  },
+|  "review_digest": "sha256:b88df5ca1306f1c3929b5e645913362dca06faaa81802420b346a06da79b623d",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:7c397b2872382e135f1256827bfc5f1309d83592de719935f37b09df66a8af50"
+|}
+same source/src/lookup.mkt strict/src/lookup.mkt
+same source/src/lookup.spec.mkt strict/src/lookup.spec.mkt
+run strict
+arg learn
+arg --check-refinement
+arg --expect-policy
+arg c4295e90fc4d784b48d2dbb466725099ab528800a8774f0e89feeb6f05ef57a7
+exit 0
+out
+|lookup::original → lookup::indexed. Proved the specified relation on every input and a strict improvement on at least one input, preserving all mutable post-states (strict refinement). Checked lookup::at_least_as_good. Policy digest c4295e90fc4d784b48d2dbb466725099ab528800a8774f0e89feeb6f05ef57a7.
+err
+|     Makotoc  front end checked retrieval 0.1.0 (3 source files; Core sha256:42ee7c54dc42ffcd8368ee835c2522fa5d55cdabee686c107565210b474fb9e2)
+|     Kamotsu  native witnesses for retrieval: @
+|     Makotoc  proof replay accepted all 16 obligations (makoto-linear/5)
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg lookup::original
+arg --as
+arg lookup::indexed
+arg --prove-refinement
+arg pareto
+arg --predicate
+arg lookup::at_least_as_good
+arg --metric
+arg branches
+arg --expect-policy
+arg f5dcfa2043e4d041f56e3e1260613206feb9845c83951b35c3e871b49b6d23d1
+arg --out
+arg @W/pareto2
+exit 0
+out
+|lookup::original → lookup::indexed. Proved no regression on any objective and a strict improvement on at least one input, preserving all mutable post-states (pareto refinement). Checked lookup::at_least_as_good. Counted branches in the entry bodies. Policy digest f5dcfa2043e4d041f56e3e1260613206feb9845c83951b35c3e871b49b6d23d1.
+|Checked package and learn.json written to @W/pareto2
+err
+|     Makotoc  front end checked retrieval 0.1.0 (3 source files; Core sha256:42ee7c54dc42ffcd8368ee835c2522fa5d55cdabee686c107565210b474fb9e2)
+|     Kamotsu  native witnesses for retrieval: @
+|     Makotoc  proof replay accepted all 16 obligations (makoto-linear/5)
+| Interpreter  example lookup::@example1 (lookup::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example2 (lookup::original contract forbids the stated outcome) ... ok
+| Interpreter  example lookup::@example3 (lookup::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example4 (lookup::indexed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example5 (lookup::indexed contract forbids the stated outcome) ... ok
+| Interpreter  example lookup::@example6 (lookup::indexed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml pareto2/Kamotsu.toml
+keep pareto2/learn.json
+|{
+|  "as": "lookup::indexed",
+|  "input_sources": "sha256:fbd273d193f418a14ff7588921d09b70e869c35926052f979236c5a4b13e63a8",
+|  "item": "lookup::original",
+|  "output_sources": "sha256:fbd273d193f418a14ff7588921d09b70e869c35926052f979236c5a4b13e63a8",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 16
+|  },
+|  "refinement": {
+|    "candidate": "lookup::indexed",
+|    "candidate_digest": "06a3bd7e5563bd701688b6ce74c73902a0facf9e12821e3cf7616e4c5cad3259",
+|    "candidate_maximum": {
+|      "branches": 1,
+|      "steps": 4,
+|      "writes": 0
+|    },
+|    "contract_digests": {},
+|    "cost_model": "core-entry-statements-v1",
+|    "deadline": null,
+|    "deadline_policy": "meet",
+|    "decision_nodes": 23,
+|    "domain": "all",
+|    "from": "lookup::original",
+|    "input_coordinates": 1,
+|    "law_evidence": null,
+|    "laws": "none",
+|    "matched_calls": 0,
+|    "method": "core-pareto-refinement-v2",
+|    "metrics": [
+|      "branches"
+|    ],
+|    "mode": "pareto",
+|    "mutable_parameters": [],
+|    "opaque_helpers": [],
+|    "original": "lookup::original",
+|    "original_digest": "7c397b2872382e135f1256827bfc5f1309d83592de719935f37b09df66a8af50",
+|    "policy_digest": "f5dcfa2043e4d041f56e3e1260613206feb9845c83951b35c3e871b49b6d23d1",
+|    "predicate_digests": [
+|      "7a99aeebb13e52eb54219de233b33030eaf6bb342225d406c33b0aa0d3fe9e8a"
+|    ],
+|    "predicates": [
+|      "lookup::at_least_as_good"
+|    ],
+|    "request": {
+|      "deadline": null,
+|      "deadline_policy": null,
+|      "laws": null,
+|      "metrics": [
+|        "branches"
+|      ],
+|      "mode": "pareto",
+|      "predicates": [
+|        "lookup::at_least_as_good"
+|      ],
+|      "resources": null,
+|      "states": [],
+|      "use_contracts": false,
+|      "via": []
+|    },
+|    "resources": null,
+|    "result_comparison": "predicates",
+|    "return_paths": 2,
+|    "scope": "no regression on any objective and a strict improvement on at least one input, preserving all mutable post-states",
+|    "state_predicates": [],
+|    "status": "proved",
+|    "strict_witness": {
+|      "encoding": "core-input-bits-v1",
+|      "inputs": [
+|        1
+|      ],
+|      "set_bits": [
+|        [
+|          0,
+|          0
+|        ]
+|      ]
+|    },
+|    "teacher_digest": "7c397b2872382e135f1256827bfc5f1309d83592de719935f37b09df66a8af50",
+|    "teacher_maximum": {
+|      "branches": 1,
+|      "steps": 4,
+|      "writes": 0
+|    },
+|    "to": "lookup::indexed",
+|    "use_contracts": false,
+|    "via": []
+|  },
+|  "review_digest": "sha256:b88df5ca1306f1c3929b5e645913362dca06faaa81802420b346a06da79b623d",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:7c397b2872382e135f1256827bfc5f1309d83592de719935f37b09df66a8af50"
+|}
+same source/src/lookup.mkt pareto2/src/lookup.mkt
+same source/src/lookup.spec.mkt pareto2/src/lookup.spec.mkt
+run pareto2
+arg learn
+arg --check-refinement
+arg --expect-policy
+arg f5dcfa2043e4d041f56e3e1260613206feb9845c83951b35c3e871b49b6d23d1
+exit 0
+out
+|lookup::original → lookup::indexed. Proved no regression on any objective and a strict improvement on at least one input, preserving all mutable post-states (pareto refinement). Checked lookup::at_least_as_good. Counted branches in the entry bodies. Policy digest f5dcfa2043e4d041f56e3e1260613206feb9845c83951b35c3e871b49b6d23d1.
+err
+|     Makotoc  front end checked retrieval 0.1.0 (3 source files; Core sha256:42ee7c54dc42ffcd8368ee835c2522fa5d55cdabee686c107565210b474fb9e2)
+|     Kamotsu  native witnesses for retrieval: @
+|     Makotoc  proof replay accepted all 16 obligations (makoto-linear/5)
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg lookup::original
+arg --as
+arg lookup::indexed
+arg --prove-refinement
+arg strict
+arg --predicate
+arg lookup::at_least_as_good
+arg --expect-policy
+arg f5dcfa2043e4d041f56e3e1260613206feb9845c83951b35c3e871b49b6d23d1
+arg --out
+arg @W/pin
+exit 1
+out
+err
+|     Makotoc  front end checked retrieval 0.1.0 (3 source files; Core sha256:42ee7c54dc42ffcd8368ee835c2522fa5d55cdabee686c107565210b474fb9e2)
+|     Kamotsu  native witnesses for retrieval: @
+|     Makotoc  proof replay accepted all 16 obligations (makoto-linear/5)
+| Interpreter  example lookup::@example1 (lookup::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example2 (lookup::original contract forbids the stated outcome) ... ok
+| Interpreter  example lookup::@example3 (lookup::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example4 (lookup::indexed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example5 (lookup::indexed contract forbids the stated outcome) ... ok
+| Interpreter  example lookup::@example6 (lookup::indexed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: refinement policy digest differs from the trusted policy
+none
+drop source/src/lookup.mkt
+drop source/src/lookup.spec.mkt
+put source/Kamotsu.toml
+|[package]
+|name = "strictmodels"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["model"]
+|
+|[capabilities]
+|alloc = true
+put source/README.md
+|# All-input graph and recursive tree comparisons
+|
+|The [Makoto library](src/model.mkt) contains two pairs of complete models.
+|Each returns a variable-length `Vec<[u8;2]>`. Kamotsu compares the public
+|entry points, including their reachable helper functions. The inputs do
+|not come from a finite training or test domain.
+|
+|| Entry points | What constitutes one site |
+|| --- | --- |
+|| `graph_full` and `graph_fast` | A destination holding the clipped sum of its senders' bytes |
+|| `tree_full` and `tree_fast` | A root holding the clipped sum of its own and its descendants' bytes |
+|
+|For a directed graph, supply 1 to 4,096 nodes, at most 4,096 edges and
+|equal-length lists of valid source and destination indices. A forest
+|has 1 to 4,096 roots. Each [Tree](src/model.spec.mkt) has a byte and two
+|optional boxed children. The same recursive visit with `u64::MAX` fuel
+|runs on both paths. It can skip a subtree after its parent's partial sum
+|reaches 255. Invalid shapes, a zero budget and a refused reservation
+|produce an empty vector.
+|
+|Each result row holds total intensity `a` and the number of nonzero
+|sites `b`, independently clipped to 255. The count is
+|`min(steps, 263 + 3*a + 2*b)`. For example, two messages of value 5
+|going to the same destination produce `[10,1]`. Splitting them between
+|two destinations produces `[10,2]`.
+|
+|## What changes in the proof
+|
+|`two_pass` sums the intensities and counts active sites in separate
+|loops. `one_pass` computes the same two reductions together. Each
+|accumulator fits in a `u32` since even 4,096 times 255 fits. Both
+|variants clip once per channel. Both bypass pooling for single edges
+|or roots, and graph readout ends at the greatest destination index plus
+|one. The untouched tail consists entirely of zeroes.
+|
+|The forest keeps at most 255 positive root totals. Zeroes contribute
+|nothing to either sum. With 255 positive roots the intensity is at least
+|255 too, so visiting more roots cannot affect either output. A checked
+|invariant states that every stored root is positive. A forest with late
+|nonzero values can require visiting every root.
+|
+|Review `equivalence` in each emitted `learn.json`. The two executable
+|digests differ. `core-fusion-v1` reconstructs one two-loop fusion with
+|two accumulators, and the claim includes equal owned results for
+|matching allocation outcomes. Output allocation and emission are
+|shared. This comparison proves equality relative to the full model.
+|The recursive visitor, root compaction, destination truncation and allocation strategy
+|are common code, so the comparison does not independently certify those
+|algorithms against another teacher. For a direct check of the
+|two-channel pruning rule see [the joint visitor](../learn-verified-boxed/README.md).
+|
+|## Run from the repository root
+|
+|Put the Makoto 0.2 tools on your path. The commands use a disposable
+|package so release locks and local review policy stay outside the source
+|directory.
+|
+|```sh
+|set -e
+|out="$(mktemp -d)"
+|pkg=examples/learn-verified-fusion
+|mkdir -p "$out/lib/bench"
+|cp -R "$pkg/Kamotsu.toml" "$pkg/src" "$out/lib/"
+|cp -R "$pkg/bench/Kamotsu.toml" "$pkg/bench/src" "$out/lib/bench/"
+|kamotsu --package "$out/lib" check
+|kamotsu --package "$out/lib" proof-coverage --report "$out/coverage.json"
+|kamotsu --package "$out/lib" test --native
+|
+|for kind in graph tree; do
+|    kamotsu --package "$out/lib" learn --compare \
+|        --item "model::${kind}_full" --as "model::${kind}_fast" \
+|        --prove-equivalent all --out "$out/$kind"
+|    kamotsu --package "$out/$kind" learn --check-equivalence
+|done
+|
+|b="$out/lib/bench"
+|bin="$b/target/release/strictbench"
+|printf '%s\n' '[capabilities]' 'allow = ["io", "time", "alloc"]' > "$b/Kotowari.toml"
+|kamotsu --package "$b" build --release --native-proofs --unreviewed
+|kamotsu --package "$b" verify --policy "$b/Kotowari.toml" --unreviewed "$bin.ofuda" "$bin"
+|kamotsu --package "$b" build --release --locked --native-proofs --unreviewed
+|"$bin" > "$out/timings.txt"
+|cat "$out/timings.txt"
+|```
+|
+|The [benchmark](bench/src/main.mkt) first checks every byte at budgets
+|zero, the timed budget, and just below, at and above the natural stop.
+|It constructs the graphs and boxed forests outside the clock and
+|includes result allocation and release in the timings. The eight-edge
+|case touches low destinations. The nine-edge case touches the last
+|destination, so the scan must cover all 4,096 sites. The 4,095-root
+|case has a single positive leaf at the end. Each shape runs
+|16 pairs with alternating order. Use the median of the paired
+|`full_ms / fast_ms` ratios. The one-site paths are shared controls.
+|
+|## Check a rejection
+|
+|In a disposable copy, change only the `one_pass` activity threshold
+|from `x[i] > 0` to `x[i] > 1`. Repeat the comparisons using fresh output
+|paths. Both must fail with `K0603` even though the ordinary source
+|examples pass. Separately, change `accumulators` from 2 to 3 in a copy
+|of a valid report. Replay must reject the changed claim.
+put source/src/model.mkt
+|// The two readouts are total intensity and the number of active sites.
+|// Each clips independently to a byte. Both callers bound the width
+|// by 4096. Even the largest sum is 4096 * 255, so the u32 additions
+|// are exact and clipping once at the end is sufficient.
+|fn two_pass(x: &[u8]) -> u64 {
+|    let mut a = 0u32;
+|    let mut b = 0u32;
+|    let mut i: usize = 0;
+|    while i < x.len()
+|        invariant i <= x.len()
+|        decreases x.len() - i
+|    {
+|        a = a +% (x[i] as u32);
+|        i = i + 1;
+|    }
+|    let mut j: usize = 0;
+|    while j < x.len()
+|        invariant j <= x.len()
+|        decreases x.len() - j
+|    {
+|        let active = if x[j] > 0 { 1u8 } else { 0u8 };
+|        b = b +% (active as u32);
+|        j = j + 1;
+|    }
+|    let clipped = if a > 255 { 255u8 } else { a as u8 };
+|    let occupied = if b > 255 { 255u8 } else { b as u8 };
+|    (clipped as u64) + (occupied as u64) * 256u64
+|}
+|
+|fn one_pass(x: &[u8]) -> u64 {
+|    let mut a = 0u32;
+|    let mut b = 0u32;
+|    let mut i: usize = 0;
+|    while i < x.len()
+|        invariant i <= x.len()
+|        decreases x.len() - i
+|    {
+|        a = a +% (x[i] as u32);
+|        let active = if x[i] > 0 { 1u8 } else { 0u8 };
+|        b = b +% (active as u32);
+|        i = i + 1;
+|    }
+|    let clipped = if a > 255 { 255u8 } else { a as u8 };
+|    let occupied = if b > 255 { 255u8 } else { b as u8 };
+|    (clipped as u64) + (occupied as u64) * 256u64
+|}
+|
+|fn emit(state: u64, steps: usize) -> Vec<[u8; 2]>
+|    uses alloc
+|    ensures result.len() <= steps
+|{
+|    let a = (state & 255u64) as u8;
+|    let b = ((state >> 8) & 255u64) as u8;
+|    let stop = 263usize + (a as usize) * 3usize + (b as usize) * 2usize;
+|    let n = if stop < steps { stop } else { steps };
+|    let mut out: Vec<[u8; 2]> = vec_new();
+|    if n == 0 {
+|        return out;
+|    }
+|    let ok = vec_try_reserve(&mut out, n);
+|    if !ok {
+|        return vec_new();
+|    }
+|    let mut i: usize = 0;
+|    while i < n
+|        invariant i <= n
+|        invariant n <= capacity(out)
+|        decreases n - i
+|    {
+|        if out.len() >= n { return vec_new(); }
+|        vec_push(&mut out, [a,b]);
+|        i = i + 1;
+|    }
+|    if out.len() != n { return vec_new(); }
+|    out
+|}
+|
+|// Each sender contributes once to its destination. Both variants use
+|// the same validation and pooling rules. The buffer starts at zero,
+|// so entries past the greatest destination cannot change either sum.
+|// Callers handle empty edge lists separately. Zero signals an error.
+|fn gather(x: &[u8], send: &[u32], recv: &[u32], values: &mut [u8;4096]) -> usize
+|    ensures result <= 4096
+|{
+|    let mut width = 0usize;
+|    let mut i: usize = 0;
+|    while i < send.len()
+|        invariant i <= send.len()
+|        invariant width <= 4096
+|        decreases send.len() - i
+|    {
+|        if i >= recv.len() { return 0; }
+|        let u = send[i] as usize;
+|        let v = recv[i] as usize;
+|        if u >= x.len() || v >= x.len() || v >= 4096 { return 0; }
+|        if v >= width { width = v + 1; }
+|        let sum = (values[v] as u16) + (x[u] as u16);
+|        values[v] = if sum > 255 { 255u8 } else { sum as u8 };
+|        i = i + 1;
+|    }
+|    width
+|}
+|
+|fn single(value: u8) -> u64 {
+|    if value == 0 { 0u64 } else { (value as u64) + 256u64 }
+|}
+|
+|pub fn graph_full(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> Vec<[u8;2]> {
+|    if steps == 0 || x.len() == 0 || x.len() > 4096 || send.len() > 4096 || send.len() != recv.len() {
+|        return vec_new();
+|    }
+|    if send.len() == 0 { return emit(0, steps); }
+|    if send.len() == 1 {
+|        let u = send[0] as usize;
+|        if u >= x.len() || (recv[0] as usize) >= x.len() { return vec_new(); }
+|        return emit(single(x[u]), steps);
+|    }
+|    let mut values = [0u8;4096];
+|    let width = gather(&x, &send, &recv, &mut values);
+|    if width == 0 { return vec_new(); }
+|    let state = two_pass(&values[0..width]);
+|    emit(state, steps)
+|}
+|
+|pub fn graph_fast(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> Vec<[u8;2]> {
+|    if steps == 0 || x.len() == 0 || x.len() > 4096 || send.len() > 4096 || send.len() != recv.len() {
+|        return vec_new();
+|    }
+|    if send.len() == 0 { return emit(0, steps); }
+|    if send.len() == 1 {
+|        let u = send[0] as usize;
+|        if u >= x.len() || (recv[0] as usize) >= x.len() { return vec_new(); }
+|        return emit(single(x[u]), steps);
+|    }
+|    let mut values = [0u8;4096];
+|    let width = gather(&x, &send, &recv, &mut values);
+|    if width == 0 { return vec_new(); }
+|    let state = one_pass(&values[0..width]);
+|    emit(state, steps)
+|}
+|
+|fn visit(n: &Tree, fuel: u64) -> u8
+|    decreases fuel
+|{
+|    if fuel == 0 { return 0; }
+|    if n.value == 255 { return 255; }
+|    let left = match n.left {
+|        Some(child) => visit(&(*child), fuel - 1),
+|        None => 0u8,
+|    };
+|    let partial_sum = (n.value as u16) + (left as u16);
+|    if partial_sum >= 255 { return 255; }
+|    let right = match n.right {
+|        Some(child) => visit(&(*child), fuel - 1),
+|        None => 0u8,
+|    };
+|    let sum = partial_sum + (right as u16);
+|    if sum > 255 { 255u8 } else { sum as u8 }
+|}
+|
+|// A zero root changes neither reduction. After 255 nonzero roots,
+|// the sum is at least 255 and the count is 255, so both channels
+|// are saturated. This bound is on active roots, not visited roots.
+|fn collect(roots: &[Tree], values: &mut [u8;255]) -> usize
+|    ensures result <= 255
+|    ensures result <= roots.len()
+|    ensures forall |k in 0..result| values[k] > 0
+|{
+|    let mut used = 0usize;
+|    let mut i = 0usize;
+|    while i < roots.len() && used < 255
+|        invariant i <= roots.len() && used <= i && used <= 255
+|        invariant forall |k in 0..used| values[k] > 0
+|        decreases roots.len() - i
+|    {
+|        let value = visit(&roots[i], u64::MAX);
+|        if value > 0 {
+|            values[used] = value;
+|            used = used + 1;
+|        }
+|        i = i + 1;
+|    }
+|    used
+|}
+|
+|pub fn tree_full(roots: &[Tree], steps: usize) -> Vec<[u8;2]> {
+|    if steps == 0 || roots.len() == 0 || roots.len() > 4096 { return vec_new(); }
+|    if roots.len() == 1 {
+|        return emit(single(visit(&roots[0], u64::MAX)), steps);
+|    }
+|    let mut values = [0u8;255];
+|    let used = collect(&roots, &mut values);
+|    let state = two_pass(&values[0..used]);
+|    emit(state, steps)
+|}
+|
+|pub fn tree_fast(roots: &[Tree], steps: usize) -> Vec<[u8;2]> {
+|    if steps == 0 || roots.len() == 0 || roots.len() > 4096 { return vec_new(); }
+|    if roots.len() == 1 {
+|        return emit(single(visit(&roots[0], u64::MAX)), steps);
+|    }
+|    let mut values = [0u8;255];
+|    let used = collect(&roots, &mut values);
+|    let state = one_pass(&values[0..used]);
+|    emit(state, steps)
+|}
+put source/src/model.spec.mkt
+|pub fn graph_full(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> Vec<[u8;2]>
+|    uses alloc
+|    ensures result.len() <= steps;
+|
+|pub fn graph_fast(x: &[u8], send: &[u32], recv: &[u32], steps: usize) -> Vec<[u8;2]>
+|    uses alloc
+|    ensures result.len() <= steps;
+|
+|example graph_full([5,2], [0,0], [1,1], 2) admits [[10,1],[10,1]];
+|example graph_full([5,2], [0,0], [0,1], 1) forbids [[10,1],[10,1]];
+|example graph_fast([5,2], [0,0], [1,1], 2) admits [[10,1],[10,1]];
+|example graph_fast([5,2], [0,0], [0,1], 1) admits [[10,2]];
+|example graph_fast([255], [0,0], [0,0], 1) forbids [[255,1],[255,1]];
+|
+|/// A hierarchical input is a forest of binary subtrees.
+|pub struct Tree {
+|    pub value: u8,
+|    pub left: Option<Box<Tree>>,
+|    pub right: Option<Box<Tree>>,
+|}
+|
+|pub fn tree_full(roots: &[Tree], steps: usize) -> Vec<[u8;2]>
+|    uses alloc
+|    ensures result.len() <= steps;
+|
+|pub fn tree_fast(roots: &[Tree], steps: usize) -> Vec<[u8;2]>
+|    uses alloc
+|    ensures result.len() <= steps;
+|
+|example tree_full([Tree { value: 3, left: None, right: None }, Tree { value: 0, left: None, right: None }], 2) admits [[3,1],[3,1]];
+|example tree_full([], 0) forbids [[255,2]];
+|example tree_fast([Tree { value: 5, left: None, right: None }, Tree { value: 3, left: None, right: None }], 2) admits [[8,2],[8,2]];
+|example tree_fast([Tree { value: 255, left: None, right: None }, Tree { value: 2, left: None, right: None }], 1) admits [[255,2]];
+|example tree_fast([], 0) forbids [[0,0]];
+|
+|example graph_full([9], [], [], 2) admits [[0,0],[0,0]];
+|example graph_fast([9], [], [], 2) admits [[0,0],[0,0]];
+|example graph_full([2,3], [1], [0], 1) admits [[3,1]];
+|example graph_fast([2,3], [1], [0], 1) admits [[3,1]];
+|example graph_fast([1], [1], [0], 1) admits [];
+|example graph_fast([1], [0], [1], 1) admits [];
+|example graph_fast([1], [0,0], [0,1], 1) admits [];
+|example graph_full([1], [0,0], [0], 1) admits [];
+|example graph_fast([255], [0,0], [0,0], 1) admits [[255,1]];
+|example tree_full([Tree { value: 0, left: None, right: None }], 1) admits [[0,0]];
+|example tree_fast([Tree { value: 7, left: None, right: None }], 1) admits [[7,1]];
+|example tree_fast([], 1) admits [];
+|
+|// The highest destination may arrive first. A zero tail contributes nothing.
+|example graph_full([9,0,2,4,0], [0,2,3], [3,0,0], 1) admits [[15,2]];
+|example graph_fast([9,0,2,4,0], [0,2,3], [3,0,0], 1) admits [[15,2]];
+|example graph_fast([7,0,2,4], [2,3], [3,3], 1) admits [[6,1]];
+|example graph_fast([7,0,2,4], [2,3], [3,4], 1) admits [];
+|example graph_fast([255], [0], [0], 0) admits [];
+|example tree_fast([Tree { value: 7, left: None, right: None }], 0) admits [];
+run source
+arg learn
+arg --compare
+arg --item
+arg model::graph_full
+arg --as
+arg model::graph_fast
+arg --prove-equivalent
+arg all
+arg --out
+arg @W/graph
+exit 0
+out
+|model::graph_full → model::graph_fast. Proved equivalence on all well-typed inputs by checking fusion of independent loop reductions.
+|Checked package and learn.json written to @W/graph
+err
+|     Makotoc  front end checked strictmodels 0.1.0 (3 source files; Core sha256:47f6feddc6f41a1c5367c3f2e8dbb28e4cc74bdc1e6fbc4a278b859675fafcc7)
+|     Kamotsu  native witnesses for strictmodels: @
+|     Makotoc  proof replay accepted all 198 obligations (makoto-linear/4)
+| Interpreter  example model::@example1 (model::graph_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example2 (model::graph_full contract forbids the stated outcome) ... ok
+| Interpreter  example model::@example3 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example4 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example5 (model::graph_fast contract forbids the stated outcome) ... ok
+| Interpreter  example model::@example6 (model::tree_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example7 (model::tree_full contract forbids the stated outcome) ... ok
+| Interpreter  example model::@example8 (model::tree_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example9 (model::tree_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example10 (model::tree_fast contract forbids the stated outcome) ... ok
+| Interpreter  example model::@example11 (model::graph_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example12 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example13 (model::graph_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example14 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example15 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example16 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example17 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example18 (model::graph_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example19 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example20 (model::tree_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example21 (model::tree_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example22 (model::tree_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example23 (model::graph_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example24 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example25 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example26 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example27 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example28 (model::tree_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  28 of 28 tests and examples passed
+same source/Kamotsu.toml graph/Kamotsu.toml
+keep graph/learn.json
+|{
+|  "as": "model::graph_fast",
+|  "equivalence": {
+|    "candidate_branches": 0,
+|    "candidate_digest": "155948bb2efaf7ab46f692d964586adab4655e54c820be43dcecc2431a303a7f",
+|    "candidate_fusions": [],
+|    "candidate_reservations": 0,
+|    "decision_nodes": 0,
+|    "domain": "all",
+|    "functions": 8,
+|    "method": "core-fusion-v1",
+|    "regions": 48,
+|    "return_guards": 0,
+|    "scope": "equal independent loop reductions on all well-typed inputs with matching effects and allocation outcomes",
+|    "skeleton_bytes": 20690,
+|    "status": "proved",
+|    "symbolic_regions": 0,
+|    "teacher_branches": 0,
+|    "teacher_digest": "a21e5f76928d2cde4c592c8781165591aa98ae212a055f7314094b5d04bd1275",
+|    "teacher_fusions": [
+|      {
+|        "accumulators": 2,
+|        "array_limit": null,
+|        "bounds_checks": 2,
+|        "first_loop": 0,
+|        "function": 5,
+|        "loops": 2
+|      }
+|    ],
+|    "teacher_reservations": 0
+|  },
+|  "input_sources": "sha256:90908fc3ed38ae0f0978e6203123e5bf174f90c5c9e322e070676a62b58d3671",
+|  "item": "model::graph_full",
+|  "output_sources": "sha256:90908fc3ed38ae0f0978e6203123e5bf174f90c5c9e322e070676a62b58d3671",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 198
+|  },
+|  "review_digest": "sha256:a67eef1c430a99200854e5afa317634bc748cce044e1262fe880b5ae114f3cee",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:a21e5f76928d2cde4c592c8781165591aa98ae212a055f7314094b5d04bd1275"
+|}
+same source/src/model.mkt graph/src/model.mkt
+same source/src/model.spec.mkt graph/src/model.spec.mkt
+run graph
+arg learn
+arg --check-equivalence
+exit 0
+out
+|model::graph_full → model::graph_fast. Proved equivalence on all well-typed inputs by checking fusion of independent loop reductions.
+err
+|     Makotoc  front end checked strictmodels 0.1.0 (3 source files; Core sha256:47f6feddc6f41a1c5367c3f2e8dbb28e4cc74bdc1e6fbc4a278b859675fafcc7)
+|     Kamotsu  native witnesses for strictmodels: @
+|     Makotoc  proof replay accepted all 198 obligations (makoto-linear/4)
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg model::tree_full
+arg --as
+arg model::tree_fast
+arg --prove-equivalent
+arg all
+arg --out
+arg @W/tree
+exit 0
+out
+|model::tree_full → model::tree_fast. Proved equivalence on all well-typed inputs by checking fusion of independent loop reductions.
+|Checked package and learn.json written to @W/tree
+err
+|     Makotoc  front end checked strictmodels 0.1.0 (3 source files; Core sha256:47f6feddc6f41a1c5367c3f2e8dbb28e4cc74bdc1e6fbc4a278b859675fafcc7)
+|     Kamotsu  native witnesses for strictmodels: @
+|     Makotoc  proof replay accepted all 198 obligations (makoto-linear/4)
+| Interpreter  example model::@example1 (model::graph_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example2 (model::graph_full contract forbids the stated outcome) ... ok
+| Interpreter  example model::@example3 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example4 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example5 (model::graph_fast contract forbids the stated outcome) ... ok
+| Interpreter  example model::@example6 (model::tree_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example7 (model::tree_full contract forbids the stated outcome) ... ok
+| Interpreter  example model::@example8 (model::tree_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example9 (model::tree_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example10 (model::tree_fast contract forbids the stated outcome) ... ok
+| Interpreter  example model::@example11 (model::graph_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example12 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example13 (model::graph_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example14 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example15 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example16 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example17 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example18 (model::graph_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example19 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example20 (model::tree_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example21 (model::tree_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example22 (model::tree_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example23 (model::graph_full contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example24 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example25 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example26 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example27 (model::graph_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example model::@example28 (model::tree_fast contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  28 of 28 tests and examples passed
+same source/Kamotsu.toml tree/Kamotsu.toml
+keep tree/learn.json
+|{
+|  "as": "model::tree_fast",
+|  "equivalence": {
+|    "candidate_branches": 0,
+|    "candidate_digest": "5a5cf96af589a1924cf3781f4db143bc7ca794abcbd79c98aeea50c66a74b730",
+|    "candidate_fusions": [],
+|    "candidate_reservations": 0,
+|    "decision_nodes": 0,
+|    "domain": "all",
+|    "functions": 9,
+|    "method": "core-fusion-v1",
+|    "regions": 40,
+|    "return_guards": 0,
+|    "scope": "equal independent loop reductions on all well-typed inputs with matching effects and allocation outcomes",
+|    "skeleton_bytes": 17231,
+|    "status": "proved",
+|    "symbolic_regions": 0,
+|    "teacher_branches": 0,
+|    "teacher_digest": "594999ea7706cf7a4fe82e495031baca53ee49d67a3cb91e660a6cbd04927787",
+|    "teacher_fusions": [
+|      {
+|        "accumulators": 2,
+|        "array_limit": null,
+|        "bounds_checks": 2,
+|        "first_loop": 0,
+|        "function": 6,
+|        "loops": 2
+|      }
+|    ],
+|    "teacher_reservations": 0
+|  },
+|  "input_sources": "sha256:90908fc3ed38ae0f0978e6203123e5bf174f90c5c9e322e070676a62b58d3671",
+|  "item": "model::tree_full",
+|  "output_sources": "sha256:90908fc3ed38ae0f0978e6203123e5bf174f90c5c9e322e070676a62b58d3671",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 198
+|  },
+|  "review_digest": "sha256:a67eef1c430a99200854e5afa317634bc748cce044e1262fe880b5ae114f3cee",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:594999ea7706cf7a4fe82e495031baca53ee49d67a3cb91e660a6cbd04927787"
+|}
+same source/src/model.mkt tree/src/model.mkt
+same source/src/model.spec.mkt tree/src/model.spec.mkt
+run tree
+arg learn
+arg --check-equivalence
+exit 0
+out
+|model::tree_full → model::tree_fast. Proved equivalence on all well-typed inputs by checking fusion of independent loop reductions.
+err
+|     Makotoc  front end checked strictmodels 0.1.0 (3 source files; Core sha256:47f6feddc6f41a1c5367c3f2e8dbb28e4cc74bdc1e6fbc4a278b859675fafcc7)
+|     Kamotsu  native witnesses for strictmodels: @
+|     Makotoc  proof replay accepted all 198 obligations (makoto-linear/4)
+none
+drop source/src/model.mkt
+drop source/src/model.spec.mkt
+put source/Kamotsu.toml
+|[package]
+|name = "visitors"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["walk"]
+put source/README.md
+|# Compare two separate recursive boxed-tree visitors
+|
+|[The two entry points](src/walk.mkt) each recursively call themselves
+|on a `Tree` containing two byte readings and two optional boxed children.
+|They have no shared recursive visitor. Each returns a word with supply
+|in the low byte and demand in the next byte. Both clip each channel to
+|255 and skip further children only after both have saturated.
+|
+|The teacher extracts demand, adds and clips it, then shifts it back.
+|The candidate keeps demand in the high byte and caps its sum at 65,280.
+|Clamping to that value is equivalent to clamping the unshifted sum at
+|255. Adding 255 and 1 in one channel must not alter the other.
+|
+|`fuel` is a depth budget. Zero returns zero and one reads the root alone.
+|The proof covers every `u64` fuel value and every well-typed input
+|including asymmetric trees, missing children and arbitrary byte values.
+|
+|## Run from the repository root
+|
+|Put the Makoto 0.2 tools on your path. The commands use a disposable
+|package so release locks and local review policy stay outside the source
+|directory.
+|
+|```sh
+|set -e
+|out="$(mktemp -d)"
+|pkg=examples/learn-visitors
+|mkdir -p "$out/lib/bench"
+|cp -R "$pkg/Kamotsu.toml" "$pkg/src" "$out/lib/"
+|cp -R "$pkg/bench/Kamotsu.toml" "$pkg/bench/src" "$out/lib/bench/"
+|kamotsu --package "$out/lib" check
+|kamotsu --package "$out/lib" proof-coverage --report "$out/coverage.json"
+|kamotsu --package "$out/lib" test --native
+|
+|kamotsu --package "$out/lib" learn --compare \
+|    --item walk::teacher --as walk::packed \
+|    --prove-equivalent all --out "$out/equal"
+|kamotsu --package "$out/equal" learn --check-equivalence
+|
+|b="$out/lib/bench"
+|bin="$b/target/release/visitorbench"
+|printf '%s\n' '[capabilities]' 'allow = ["io", "time", "alloc"]' > "$b/Kotowari.toml"
+|kamotsu --package "$b" build --release --native-proofs --unreviewed
+|kamotsu --package "$b" verify --policy "$b/Kotowari.toml" --unreviewed "$bin.ofuda" "$bin"
+|kamotsu --package "$b" build --release --locked --native-proofs --unreviewed
+|"$bin" > "$out/timings.txt"
+|cat "$out/timings.txt"
+|```
+|
+|Inspect `equivalence` in `$out/equal/learn.json`. The digests of the
+|two functions differ. `core-control-v1` checks the changed scalar
+|region including overflow and branch decisions. Its conclusion applies
+|at every recursive invocation. The two visitors follow the same
+|child-selection policy. See [induction on boxed trees](../learn-boxed-induction/README.md)
+|for independently pruned calls in either order at arbitrary depth.
+|
+|The [driver](bench/src/main.mkt) checks both functions at five budgets
+|against expected results on 255-node trees. Timing alternates depth 7
+|and `u64::MAX`. Each workload uses 16 paired observations with alternating
+|execution order. Compare the median `full_ms / fast_ms` ratio for each
+|combination of root bytes. The already-saturated root is a shared
+|control path. Small differences are sensitive to host scheduling.
+|
+|For a negative control add `if y == 43264u64 { return 0; }` before the
+|high-byte clamp in `wide` in a scratch copy. The source examples miss
+|this value. A fresh all-input comparison rejects it with `K0603`.
+|Changing the recorded decision-node count must also fail replay.
+put source/src/walk.mkt
+|// Both byte accumulators saturate independently.
+|fn add(a: u64, b: u64) -> u64 {
+|    let x = (a & 255u64) + (b & 255u64);
+|    let y = ((a >> 8) & 255u64) + ((b >> 8) & 255u64);
+|    let u = if x > 255 { 255u64 } else { x };
+|    let v = if y > 255 { 255u64 } else { y };
+|    u | (v << 8)
+|}
+|
+|// Demand stays in its final byte position. The two sums have
+|// disjoint bits after clipping, even if a channel saturated.
+|fn wide(a: u64, b: u64) -> u64 {
+|    let y = (a & 65280u64) + (b & 65280u64);
+|    let x = (a & 255u64) + (b & 255u64);
+|    let high = if y <= 65280 { y } else { 65280u64 };
+|    let low = if x <= 255 { x } else { 255u64 };
+|    high | low
+|}
+|
+|pub fn teacher(n: &Tree, fuel: u64) -> u64 {
+|    if fuel == 0 { return 0; }
+|    let root = (n.supply as u64) | ((n.demand as u64) << 8);
+|    if root == 65535 || fuel == 1 { return root; }
+|    let left = match n.left {
+|        Some(kid) => teacher(&(*kid), fuel - 1),
+|        None => 0u64,
+|    };
+|    let half = add(root, left);
+|    if half == 65535 { return half; }
+|    let right = match n.right {
+|        Some(kid) => teacher(&(*kid), fuel - 1),
+|        None => 0u64,
+|    };
+|    add(half, right)
+|}
+|
+|pub fn packed(n: &Tree, fuel: u64) -> u64 {
+|    if fuel == 0 { return 0; }
+|    let root = (n.supply as u64) | ((n.demand as u64) << 8);
+|    if root == 65535 || fuel == 1 { return root; }
+|    let left = match n.left {
+|        Some(kid) => packed(&(*kid), fuel - 1),
+|        None => 0u64,
+|    };
+|    let half = wide(root, left);
+|    if half == 65535 { return half; }
+|    let right = match n.right {
+|        Some(kid) => packed(&(*kid), fuel - 1),
+|        None => 0u64,
+|    };
+|    wide(half, right)
+|}
+put source/src/walk.spec.mkt
+|pub struct Tree {
+|    pub supply: u8,
+|    pub demand: u8,
+|    pub left: Option<Box<Tree>>,
+|    pub right: Option<Box<Tree>>,
+|}
+|
+|pub fn teacher(n: &Tree, fuel: u64) -> u64
+|    ensures fuel == 0 ==> result == 0
+|    decreases fuel;
+|
+|pub fn packed(n: &Tree, fuel: u64) -> u64
+|    ensures fuel == 0 ==> result == 0
+|    decreases fuel;
+|
+|example teacher(Tree { supply: 4, demand: 5, left: None, right: None }, 0) forbids 1284;
+|example packed(Tree { supply: 4, demand: 5, left: None, right: None }, 0) forbids 1284;
+|example teacher(Tree { supply: 4, demand: 5, left: None, right: None }, 1) admits 1284;
+|example packed(Tree { supply: 4, demand: 5, left: None, right: None }, 1) admits 1284;
+|
+|example teacher(Tree {
+|    supply: 255, demand: 0,
+|    left: Some(Tree { supply: 1, demand: 1, left: None, right: None }),
+|    right: Some(Tree { supply: 1, demand: 25, left: None, right: None }),
+|}, u64::MAX) admits 6911;
+|
+|example packed(Tree {
+|    supply: 255, demand: 0,
+|    left: Some(Tree { supply: 1, demand: 1, left: None, right: None }),
+|    right: Some(Tree { supply: 1, demand: 25, left: None, right: None }),
+|}, u64::MAX) admits 6911;
+|
+|example teacher(Tree {
+|    supply: 200, demand: 190,
+|    left: Some(Tree { supply: 55, demand: 65, left: None, right: None }),
+|    right: Some(Tree { supply: 1, demand: 0, left: None, right: None }),
+|}, u64::MAX) admits 65535;
+|
+|example packed(Tree {
+|    supply: 200, demand: 190,
+|    left: Some(Tree { supply: 55, demand: 65, left: None, right: None }),
+|    right: Some(Tree { supply: 1, demand: 0, left: None, right: None }),
+|}, u64::MAX) admits 65535;
+|
+|example teacher(Tree {
+|    supply: 45, demand: 6,
+|    left: Some(Tree { supply: 221, demand: 32, left: None, right: None }),
+|    right: Some(Tree { supply: 1, demand: 2, left: None, right: None }),
+|}, u64::MAX) admits 10495;
+|
+|example packed(Tree {
+|    supply: 45, demand: 6,
+|    left: Some(Tree { supply: 221, demand: 32, left: None, right: None }),
+|    right: Some(Tree { supply: 1, demand: 2, left: None, right: None }),
+|}, u64::MAX) admits 10495;
+|
+|example teacher(Tree {
+|    supply: 17, demand: 2,
+|    left: None,
+|    right: Some(Tree { supply: 14, demand: 255, left: None, right: None }),
+|}, u64::MAX) admits 65311;
+|
+|example packed(Tree {
+|    supply: 17, demand: 2,
+|    left: None,
+|    right: Some(Tree { supply: 14, demand: 255, left: None, right: None }),
+|}, u64::MAX) admits 65311;
+|
+|example teacher(Tree {
+|    supply: 1, demand: 255,
+|    left: Some(Tree { supply: 0, demand: 255, left: None, right: None }),
+|    right: None,
+|}, u64::MAX) admits 65281;
+|
+|example packed(Tree {
+|    supply: 1, demand: 255,
+|    left: Some(Tree { supply: 0, demand: 255, left: None, right: None }),
+|    right: None,
+|}, u64::MAX) admits 65281;
+|
+|example teacher(Tree {
+|    supply: 255, demand: 255,
+|    left: Some(Tree { supply: 9, demand: 0, left: None, right: None }),
+|    right: Some(Tree { supply: 20, demand: 30, left: None, right: None }),
+|}, u64::MAX) admits 65535;
+|
+|example packed(Tree {
+|    supply: 255, demand: 255,
+|    left: Some(Tree { supply: 9, demand: 0, left: None, right: None }),
+|    right: Some(Tree { supply: 20, demand: 30, left: None, right: None }),
+|}, u64::MAX) admits 65535;
+run source
+arg learn
+arg --compare
+arg --item
+arg walk::teacher
+arg --as
+arg walk::packed
+arg --prove-equivalent
+arg all
+arg --out
+arg @W/visitors
+exit 0
+out
+|walk::teacher → walk::packed. Proved equivalence on all well-typed inputs by checking control flow, scalar results and overflow conditions.
+|Checked package and learn.json written to @W/visitors
+err
+|     Makotoc  front end checked visitors 0.1.0 (3 source files; Core sha256:eda84ed0508a390b06f58c1325a22b28425a74e36f93f6c81d87c8131831d5c8)
+|     Kamotsu  native witnesses for visitors: @
+|     Makotoc  proof replay accepted all 68 obligations (makoto-linear/4)
+| Interpreter  example walk::@example1 (walk::teacher contract forbids the stated outcome) ... ok
+| Interpreter  example walk::@example2 (walk::packed contract forbids the stated outcome) ... ok
+| Interpreter  example walk::@example3 (walk::teacher contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example4 (walk::packed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example5 (walk::teacher contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example6 (walk::packed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example7 (walk::teacher contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example8 (walk::packed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example9 (walk::teacher contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example10 (walk::packed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example11 (walk::teacher contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example12 (walk::packed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example13 (walk::teacher contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example14 (walk::packed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example15 (walk::teacher contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example walk::@example16 (walk::packed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  16 of 16 tests and examples passed
+same source/Kamotsu.toml visitors/Kamotsu.toml
+keep visitors/learn.json
+|{
+|  "as": "walk::packed",
+|  "equivalence": {
+|    "candidate_branches": 2,
+|    "candidate_digest": "23b2da426968f77af580419ac68946e87ef510a199ec00edfd20d295ac720f8a",
+|    "decision_nodes": 712,
+|    "domain": "all",
+|    "functions": 2,
+|    "method": "core-control-v1",
+|    "regions": 14,
+|    "return_guards": 0,
+|    "scope": "equal branch transitions, returns and overflow conditions on all well-typed inputs with matching effects and allocation outcomes",
+|    "skeleton_bytes": 4408,
+|    "status": "proved",
+|    "symbolic_regions": 1,
+|    "teacher_branches": 2,
+|    "teacher_digest": "27b8aa331bf390ca25f57466ce52e41bc3a6802b716331fcb3881a9b9ef1f8c0"
+|  },
+|  "input_sources": "sha256:36c83ece777c67662550f380324a1d862d60f465226e11f39d8ad8bd77363a3a",
+|  "item": "walk::teacher",
+|  "output_sources": "sha256:36c83ece777c67662550f380324a1d862d60f465226e11f39d8ad8bd77363a3a",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 68
+|  },
+|  "review_digest": "sha256:532f55a8174951a0b9f1c673038246101f13892a65fee0df20338258064edeea",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:27b8aa331bf390ca25f57466ce52e41bc3a6802b716331fcb3881a9b9ef1f8c0"
+|}
+same source/src/walk.mkt visitors/src/walk.mkt
+same source/src/walk.spec.mkt visitors/src/walk.spec.mkt
+run visitors
+arg learn
+arg --check-equivalence
+exit 0
+out
+|walk::teacher → walk::packed. Proved equivalence on all well-typed inputs by checking control flow, scalar results and overflow conditions.
+err
+|     Makotoc  front end checked visitors 0.1.0 (3 source files; Core sha256:eda84ed0508a390b06f58c1325a22b28425a74e36f93f6c81d87c8131831d5c8)
+|     Kamotsu  native witnesses for visitors: @
+|     Makotoc  proof replay accepted all 68 obligations (makoto-linear/4)
+none

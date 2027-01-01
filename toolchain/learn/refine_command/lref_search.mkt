@@ -1,0 +1,342 @@
+// The search with a budget: which body is tried next. Only a body that was
+// proved and measured gets neighbours. A measurement never proves anything,
+// and the original is always there to fall back to.
+//
+// Interface
+//   search(budget, families, bodies, original)
+//                            the other candidates for the original come from
+//                            the caller, as rearranged by lref_schedules
+//   admit(s, parent, body, speedup)
+//                            this attempt was proved and is so many times as
+//                            fast as the original (a binary64 as its bits).
+//                            Attempt 0 is the original
+//   next(s, parents, families, bodies)
+//                            append up to four bodies to try. None: the end
+//   significant(wins, confidence)
+//                            whether so many of 16 independent pairs of
+//                            processes show an improvement
+//   retain(families, filter, chosen, problem)
+//                            the candidates of the named families, in their
+//                            order: `name`, or `name@k` for one of them,
+//                            separated by commas
+use cert_text::List;
+use cert_text::cell;
+use lref_neighbors::canonical;
+
+const MAX_BYTES: usize = 65536;
+const ONE: u64 = 4607182418800017408;
+const SIGN: u64 = 9223372036854775808;
+
+pub struct Search {
+    remaining: usize,
+    seen: List,
+    seed_families: List,
+    seed_bodies: List,
+    // The waiting bodies of all nodes. A node owns the range from `first` to
+    // `last`, and gives them out from its start.
+    families: List,
+    bodies: List,
+    parents: Vec<usize>,
+    costs: Vec<u64>,
+    first: Vec<usize>,
+    last: Vec<usize>,
+    // The nodes that have bodies left are the first `count` of these.
+    open: Vec<usize>,
+    count: usize
+}
+
+pub fn search(budget: usize, families: &List, bodies: &List, original: &[u8]) -> Search uses alloc {
+    let mut seen = cert_text::list();
+    let text = canonical(&original);
+    cert_text::push(&mut seen,&text);
+    let mut a = cert_text::list();
+    let mut b = cert_text::list();
+    // No more than eight are ever used.
+    for i in 0usize..cert_text::entries(&families) {
+        if i == 8 { break; }
+        copy_entry(&families,i,&mut a);
+        copy_entry(&bodies,i,&mut b);
+    }
+    let c = cert_text::list();
+    let d = cert_text::list();
+    Search {
+        remaining: budget, seen: seen, seed_families: a, seed_bodies: b, families: c, bodies: d,
+        parents: vec_new(), costs: vec_new(), first: vec_new(), last: vec_new(), open: vec_new(), count: 0
+    }
+}
+
+fn copy_entry(from: &List, i: usize, to: &mut List) uses alloc {
+    let text = cert_text::entry(&from,i);
+    cert_text::push(&mut to,&text);
+}
+
+fn least(a: usize, b: usize) -> usize { if a < b { a } else { b } }
+
+/// The rearrangements of the original come after its first four neighbours.
+pub fn admit(s: &mut Search, parent: usize, body: &[u8], speedup: u64) uses alloc {
+    if s.remaining == 0 { return; }
+    let mut families = cert_text::list();
+    let mut bodies = cert_text::list();
+    let limit = least(s.remaining,16);
+    lref_neighbors::neighbors(&body,limit,&mut families,&mut bodies);
+    let count = cert_text::entries(&bodies);
+    let start = cert_text::entries(&s.bodies);
+    let mut place = count;
+    let mut seeds = 0usize;
+    if parent == 0 {
+        place = least(count,4);
+        seeds = least(cert_text::entries(&s.seed_bodies),least(s.remaining,8));
+    }
+    for i in 0usize..place { take(&mut s,&families,&bodies,i); }
+    for i in 0usize..seeds {
+        let family = cert_text::entry(&s.seed_families,i);
+        let text = cert_text::entry(&s.seed_bodies,i);
+        cert_text::push(&mut s.families,&family);
+        cert_text::push(&mut s.bodies,&text);
+    }
+    for i in place..count { take(&mut s,&families,&bodies,i); }
+    if parent == 0 {
+        s.seed_families = cert_text::list();
+        s.seed_bodies = cert_text::list();
+    }
+    let end = cert_text::entries(&s.bodies);
+    if end == start { return; }
+    let node = s.parents.len();
+    cell(&mut s.parents,parent);
+    let cost = real::div(ONE,speedup);
+    append(&mut s.costs,cost);
+    cell(&mut s.first,start);
+    cell(&mut s.last,end);
+    let k = s.count;
+    if k < s.open.len() { s.open[k] = node; } else { cell(&mut s.open,node); }
+    s.count = k+1;
+}
+
+fn append(out: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,x);
+}
+
+fn take(s: &mut Search, families: &List, bodies: &List, i: usize) uses alloc {
+    let family = cert_text::entry(&families,i);
+    let text = cert_text::entry(&bodies,i);
+    cert_text::push(&mut s.families,&family);
+    cert_text::push(&mut s.bodies,&text);
+}
+
+// The total order of binary64, as an order of integers.
+fn rank(bits: u64) -> u64 { if bits >= SIGN { 18446744073709551615-bits } else { bits+SIGN } }
+
+fn before(s: &Search, a: usize, b: usize) -> bool {
+    let x = rank(s.costs[a]);
+    let y = rank(s.costs[b]);
+    x < y || (x == y && s.parents[a] < s.parents[b])
+}
+
+// The fastest first, then the oldest. Few nodes are open.
+fn arrange(s: &mut Search) {
+    for i in 1usize..s.count {
+        let mut k = i;
+        while k > 0 && before(&s,s.open[k],s.open[k-1]) {
+            let node = s.open[k];
+            s.open[k] = s.open[k-1];
+            s.open[k-1] = node;
+            k = k-1;
+        }
+    }
+}
+
+fn is_new(s: &Search, text: &[u8]) -> bool {
+    for i in 0usize..cert_text::entries(&s.seen) {
+        if cert_text::compare_entry(&s.seen,i,&text) == 0 { return false; }
+    }
+    true
+}
+
+// The next body of a node that no other node had, or false.
+fn draw(s: &mut Search, node: usize, parents: &mut Vec<usize>, families: &mut List, bodies: &mut List) -> bool uses alloc {
+    while s.first[node] < s.last[node] {
+        let i = s.first[node];
+        s.first[node] = i+1;
+        let body = cert_text::entry(&s.bodies,i);
+        if body.len() > MAX_BYTES { continue; }
+        let text = canonical(&body);
+        if !is_new(&s,&text) { continue; }
+        cert_text::push(&mut s.seen,&text);
+        cell(&mut parents,s.parents[node]);
+        copy_entry(&s.families,i,&mut families);
+        cert_text::push(&mut bodies,&body);
+        return true;
+    }
+    false
+}
+
+/// Every open node gives one body in turn until there are four, or as many as
+/// the budget has left. A body that is refused later has used its share.
+pub fn next(s: &mut Search, parents: &mut Vec<usize>, families: &mut List, bodies: &mut List) uses alloc {
+    arrange(&mut s);
+    let width = least(s.remaining,4);
+    let mut count = 0usize;
+    while count < width && s.count > 0 {
+        for i in 0usize..s.count {
+            let node = s.open[i];
+            if draw(&mut s,node,&mut parents,&mut families,&mut bodies) { count = count+1; }
+            if count == width { break; }
+        }
+        let mut left = 0usize;
+        for i in 0usize..s.count {
+            let node = s.open[i];
+            if s.first[node] == s.last[node] { continue; }
+            s.open[left] = node;
+            left = left+1;
+        }
+        s.count = left;
+    }
+    s.remaining = s.remaining-count;
+}
+
+/// The exact one-sided sign test over the medians of 16 pairs of processes,
+/// not over the batches inside a process. A tie counts against the change.
+/// For equal programs P(12 or more) = 2517/65536 and P(14 or more) =
+/// 137/65536.
+pub fn significant(wins: usize, confidence: usize) -> bool { wins >= (if confidence == 99 { 14 } else { 12 }) }
+
+// ---- Families --------------------------------------------------------------
+
+fn complain(problem: &mut Vec<u8>, what: &[u8], selector: &[u8]) uses alloc {
+    cert_text::put(&mut problem,&what);
+    cert_text::byte(&mut problem,34);
+    cert_text::put_escaped(&mut problem,&selector);
+    cert_text::byte(&mut problem,34);
+}
+
+// A decimal number of digits alone, or false.
+fn ordinal(text: &[u8], out: &mut usize) -> bool {
+    if text.len() == 0 { return false; }
+    let mut n = 0usize;
+    for i in 0usize..text.len() {
+        if !cert_text::is_digit(text[i]) { return false; }
+        let d = (text[i]-48) as usize;
+        if n > (18446744073709551615-d)/10 { return false; }
+        n = n*10+d;
+    }
+    out = n;
+    true
+}
+
+fn place_of(text: &[u8], c: u8) -> usize {
+    for i in 0usize..text.len() {
+        if text[i] == c { return i; }
+    }
+    text.len()
+}
+
+fn select(families: &List, selector: &[u8], keep: &mut Vec<usize>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let end = place_of(&selector,64);
+    let single = end < selector.len();
+    let mut target = 0usize;
+    if single && !ordinal(&selector[end+1..selector.len()],&mut target) {
+        complain(&mut problem,b"invalid schedule ordinal in ",&selector);
+        return false;
+    }
+    let mut n = 0usize;
+    let mut found = false;
+    for i in 0usize..cert_text::entries(&families) {
+        if cert_text::compare_entry(&families,i,&selector[0..end]) != 0 { continue; }
+        n = n+1;
+        if single && n-1 != target { continue; }
+        if keep[i] != 0 {
+            complain(&mut problem,b"overlapping schedule selector ",&selector);
+            return false;
+        }
+        keep[i] = 1;
+        found = true;
+    }
+    if !found { complain(&mut problem,b"no proposals for schedule family ",&selector); }
+    found
+}
+
+/// The order of the filter has no effect on the order of the candidates,
+/// because the first of several equal libraries stands for all of them.
+pub fn retain(families: &List, filter: &[u8], chosen: &mut Vec<usize>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut keep: Vec<usize> = vec_new();
+    for i in 0usize..cert_text::entries(&families) { cell(&mut keep,0); }
+    let mut start = 0usize;
+    while start <= filter.len() {
+        let end = start+place_of(&filter[start..filter.len()],44);
+        if !select(&families,&filter[start..end],&mut keep,&mut problem) { return false; }
+        start = end+1;
+    }
+    for i in 0usize..keep.len() {
+        if keep[i] != 0 { cell(&mut chosen,i); }
+    }
+    true
+}
+
+// ---- Tests -----------------------------------------------------------------
+
+#[test]
+fn independent_process_thresholds() {
+    assert !significant(11,95);
+    assert significant(12,95);
+    assert !significant(13,99);
+    assert significant(14,99);
+}
+
+#[test]
+fn only_admitted_parents_get_neighbours_and_the_budget_holds() uses alloc {
+    let original = b"{ 0 }";
+    let mut families = cert_text::list();
+    let mut bodies = cert_text::list();
+    let table = b"{ 1 }\n{ 2 }\n{ 3 }\n{ 4 }\n{ 5 }\n{ 6 }\n{ 7 }\n{ 8 }";
+    for i in 0usize..8 {
+        cert_text::push(&mut families,b"test");
+        let text = cert_text::line(&table,i);
+        cert_text::push(&mut bodies,&text);
+    }
+    let mut s = search(6,&families,&bodies,&original);
+    let mut parents: Vec<usize> = vec_new();
+    let mut names = cert_text::list();
+    let mut out = cert_text::list();
+    next(&mut s,&mut parents,&mut names,&mut out);
+    assert parents.len() == 0;
+    admit(&mut s,0,&original,ONE);
+    next(&mut s,&mut parents,&mut names,&mut out);
+    assert parents.len() == 4;
+    for i in 0usize..4 { assert parents[i] == 0; }
+    // Twice as fast.
+    admit(&mut s,2,b"{ if b { return 1; } return 0; }",4611686018427387904);
+    next(&mut s,&mut parents,&mut names,&mut out);
+    assert parents.len() == 6;
+    assert parents[4] == 2;
+    assert parents[5] == 0;
+    next(&mut s,&mut parents,&mut names,&mut out);
+    assert parents.len() == 6;
+}
+
+fn picked(filter: &[u8], count: usize, first: usize, last: usize) -> bool uses alloc {
+    let mut families = cert_text::list();
+    for i in 0usize..4 {
+        let name = cert_text::word(b"a b c a",i);
+        cert_text::push(&mut families,&name);
+    }
+    let mut chosen: Vec<usize> = vec_new();
+    let mut problem: Vec<u8> = vec_new();
+    if !retain(&families,&filter,&mut chosen,&mut problem) { return count == 0 && problem.len() > 0; }
+    count > 0 && chosen.len() == count && chosen[0] == first && chosen[count-1] == last
+}
+
+#[test]
+fn a_family_filter_keeps_the_order_and_needs_every_name() uses alloc {
+    let wrong = b"a,\na,a\na,missing\na, b\na@\na@-1\na@+1\na@2\na@1@0\n@0\na@0,a\na,a@1\na@1,a@1\na@99999999999999999999";
+    assert picked(b"",0,0,0);
+    for i in 0usize..14 {
+        let filter = cert_text::line(&wrong,i);
+        assert filter.len() > 0;
+        assert picked(&filter,0,0,0);
+    }
+    assert picked(b"a@1,b",2,1,3);
+    assert picked(b"a@1,a@0",2,0,3);
+    assert picked(b"c,a",3,0,3);
+}

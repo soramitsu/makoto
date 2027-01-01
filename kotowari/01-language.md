@@ -700,7 +700,7 @@ trailing dots or spaces, UNC and device paths and named streams give
 Native crypto provides X25519, ML-KEM-768 seed expansion and decapsulation,
 context-bound ML-DSA-65 verification, ChaCha20-Poly1305, Argon2id and BLS
 signatures. The compiler's typed host table in
-`crates/makoto-core/src/host.rs` defines each signature. Cryptographic
+`toolchain/image/core_types.mkt` defines each signature. Cryptographic
 operations return the number of output bytes, and ML-DSA verification returns
 one for a valid signature and zero for a mismatch.
 

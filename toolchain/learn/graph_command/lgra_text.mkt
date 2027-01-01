@@ -1,0 +1,138 @@
+// Text of generated bodies. A template is a byte literal with `@` and one
+// letter for each inserted text. The raw layout counts, because reports and
+// the size objective measure a body before it is formatted.
+use cert_text::List;
+use cert_text::cell;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+
+/// The standard body and an optional alternative that computes the same
+/// result. `variant` is empty without an alternative. On a refusal `good` is
+/// false and `problem` has the reason.
+pub struct Drawn {
+    pub good: bool,
+    pub problem: Vec<u8>,
+    pub body: Vec<u8>,
+    pub variant: Vec<u8>,
+    pub other: Vec<u8>,
+}
+
+pub fn drawn() -> Drawn uses alloc {
+    Drawn { good: true, problem: vec_new(), body: vec_new(), variant: vec_new(), other: vec_new() }
+}
+
+pub fn refused(words: &[u8]) -> Drawn uses alloc {
+    let problem = cert_text::copy(&words);
+    Drawn { good: false, problem: problem, body: vec_new(), variant: vec_new(), other: vec_new() }
+}
+
+const LETTERS: usize = 52;
+
+/// The texts of the letters a to z and A to Z.
+pub struct Env { pool: Vec<u8>, starts: Vec<usize>, ends: Vec<usize> }
+
+pub fn env() -> Env uses alloc {
+    let mut starts: Vec<usize> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    for i in 0usize..LETTERS {
+        cell(&mut starts,0);
+        cell(&mut ends,0);
+    }
+    Env { pool: vec_new(), starts: starts, ends: ends }
+}
+
+fn slot(letter: u8) -> usize {
+    if letter >= 97 && letter <= 122 { return (letter-97) as usize; }
+    if letter >= 65 && letter <= 90 { return (letter-65) as usize+26; }
+    LETTERS
+}
+
+/// Give a letter its text. `name` is that one letter.
+pub fn set(e: &mut Env, name: &[u8], words: &[u8]) uses alloc {
+    assert name.len() == 1;
+    let i = slot(name[0]);
+    assert i < LETTERS;
+    e.starts[i] = e.pool.len();
+    put(&mut e.pool,&words);
+    e.ends[i] = e.pool.len();
+}
+
+pub fn set_number(e: &mut Env, name: &[u8], value: usize) uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    cert_text::number(&mut words,value as u64);
+    set(&mut e,&name,&words);
+}
+
+/// Append a template.
+pub fn say(out: &mut Vec<u8>, e: &Env, template: &[u8]) uses alloc {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < template.len() decreases template.len()-i {
+        if template[i] != 64 { i += 1; continue; }
+        put(&mut out,&template[start..i]);
+        assert i+1 < template.len();
+        let at = slot(template[i+1]);
+        assert at < LETTERS;
+        put(&mut out,&e.pool[e.starts[at]..e.ends[at]]);
+        i += 2;
+        start = i;
+    }
+    put(&mut out,&template[start..template.len()]);
+}
+
+/// Append a template and a line end.
+pub fn line(out: &mut Vec<u8>, e: &Env, template: &[u8]) uses alloc {
+    say(&mut out,&e,&template);
+    cert_text::byte(&mut out,10);
+}
+
+pub fn text(e: &Env, template: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    say(&mut out,&e,&template);
+    out
+}
+
+/// Several definitions `x=template` with `;` between them. A template can
+/// use the letters that stand before it.
+pub fn define(e: &mut Env, list: &[u8]) uses alloc {
+    let mut start = 0usize;
+    for i in 0usize..list.len()+1 {
+        if i < list.len() && list[i] != 59 { continue; }
+        assert start+2 <= i && list[start+1] == 61;
+        let words = text(&e,&list[start+2..i]);
+        set(&mut e,&list[start..start+1],&words);
+        start = i+1;
+    }
+}
+
+/// A template with a number at its end, such as the name of a column.
+pub fn numbered(e: &Env, template: &[u8], value: usize) -> Vec<u8> uses alloc {
+    let mut out = text(&e,&template);
+    cert_text::number(&mut out,value as u64);
+    out
+}
+
+pub fn joined(l: &List, separator: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..entries(&l) {
+        if i > 0 { put(&mut out,&separator); }
+        let words = entry(&l,i);
+        put(&mut out,&words);
+    }
+    out
+}
+
+/// Append the entries from..to of a list.
+pub fn extend(out: &mut List, l: &List, from: usize, to: usize) uses alloc {
+    for i in from..to {
+        let words = entry(&l,i);
+        cert_text::push(&mut out,&words);
+    }
+}
+
+pub fn part(l: &List, from: usize, to: usize) -> List uses alloc {
+    let mut out = cert_text::list();
+    extend(&mut out,&l,from,to);
+    out
+}

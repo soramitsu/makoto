@@ -34,7 +34,9 @@ generators share a Makoto package. To print one data program or check the origin
 200 compiled-value seeds, use a Kamotsu built from this checkout.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/search/data_programs.sh 1
 sh formal/search/programs/test.sh
 ```
@@ -68,14 +70,13 @@ and `programs claims FILE` counts claims. The report records the digests
 of the generator sources alongside the compiler digest.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 bash formal/search/runner/test.sh
-bash formal/search/search.sh --compiler target/release/kamotsu --family data --seeds 0 3000 --limit 180
-bash formal/search/search.sh --compiler target/release/kamotsu --family arithmetic --seeds 0 2000 --limit 180
-bash formal/search/search.sh --compiler target/release/kamotsu --family contracts --seeds 0 1000 --limit 180
-bash formal/search/search.sh --compiler target/release/kamotsu --driver target/release/makotoc --family compiled --seeds 0 200 --limit 180
-bash formal/search/search.sh --compiler target/release/kamotsu --family collections --seeds 0 300 --limit 180
+bash formal/search/search.sh --compiler target/makoto/bin/kamotsu --family data --seeds 0 3000 --limit 180
+bash formal/search/search.sh --compiler target/makoto/bin/kamotsu --family arithmetic --seeds 0 2000 --limit 180
+bash formal/search/search.sh --compiler target/makoto/bin/kamotsu --family contracts --seeds 0 1000 --limit 180
+bash formal/search/search.sh --compiler target/makoto/bin/kamotsu --driver target/makoto/bin/makotoc --family compiled --seeds 0 200 --limit 180
+bash formal/search/search.sh --compiler target/makoto/bin/kamotsu --family collections --seeds 0 300 --limit 180
 ```
 
 The [runner](runner/src/main.mkt) filters coverage, classifies process
@@ -106,7 +107,9 @@ bash formal/search/controls.sh --work /path/to/another/empty/folder
 ```
 
 On 2026-12-23 no accepted program broke a proved claim. The runs were 2,067 programs with stored data, 1,945 with 13,999 arithmetic claims, 1,000 with 8,253 claims about calls and loops, 300 with 2,049 claims about collections, and 200 compiled programs with 1,310 compared functions. The compiler refused 965 of the 6,500 programs, and 23 reached the time limit. All of these were data programs with seeds from 1178 on. Those 1,822 seeds ran again on 2026-12-24 with a limit of 25 minutes: 1,248 ran without a finding, 574 were refused and none reached the limit.
-All 11 planted defects were found.
+All 11 planted defects were found. These are results of the former Rust
+compiler. [The controls](controls/src/main.mkt) now plant the same eleven
+defects in the Makoto modules. Their search has not been measured yet.
 
 ## False goals
 
@@ -241,6 +244,10 @@ that stopped with a fault. No allocation was left over. All 21 kinds of change w
 The programs were the corpus above, 20 generated ones, three changed versions of each, and
 the 30 packages given with `--core`. The compiler did not accept 371 further programs.
 
+On 2027-01-01 the Makoto observer noticed all 21 kinds of change with 60 inputs for each
+function. The interpreter and the emitted C agreed on two unchanged programs, with 159 calls
+that returned and 5 faults. The corpus above has not been run again.
+
 On 2026-12-24 the compiler before the repairs and this one gave 3,703 texts for 884 programs,
 365 of them with heap types. 3,701 texts are equal. The other two differ in an exported method
 name and in nothing else. The earlier version stopped at an internal error for 45 programs
@@ -249,6 +256,11 @@ that now get the source error `E0668`. It accepted one program that is now refus
 not compare index values (ch. 01 §8.4), because with equal indices the write would reach a
 removed payload. The run noticed a changed digit in each of the five kinds of text, and
 refused four pairs of refusals that this rule does not explain.
+
+On 2027-01-01 the Makoto observer compared this compiler with a copy whose grouped sums had
+half their width. They gave 1,895 texts for 517 programs, and 133 of these programs were not
+accepted. Exactly 22 texts differed, all in the width of a grouped sum. The run also noticed
+the changed digit in each of the five kinds of text and refused the four pairs of refusals.
 
 ## Stored programs
 

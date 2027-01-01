@@ -1,4 +1,4 @@
--- Extracted from Lowering::int_binary by mixed_compare.py.
+-- Generated from compare in np_lower.mkt.
 namespace NativeProof.MixedCompare
 
 inductive Op where | le | gt | ge | lt | eq | ne deriving DecidableEq

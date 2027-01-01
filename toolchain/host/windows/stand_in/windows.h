@@ -2,8 +2,13 @@
 // system. See stand_in.c.
 #ifndef STAND_IN_WINDOWS_H
 #define STAND_IN_WINDOWS_H
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifndef STAND_IN_ITSELF  // the C runtime of Windows has another number
+#undef EAGAIN
+#define EAGAIN 11
+#endif
 #define WINAPI
 #define NTAPI
 #define __stdcall
@@ -80,6 +85,7 @@ enum {
     ERROR_HANDLE_EOF = 38, ERROR_BROKEN_PIPE = 109, ERROR_ALREADY_EXISTS = 183, ERROR_IO_PENDING = 997
 };
 DWORD GetLastError(void);
+void SetLastError(DWORD);
 BOOL CloseHandle(HANDLE);
 HANDLE CreateFileW(const wchar_t *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
 HANDLE ReOpenFile(HANDLE, DWORD, DWORD, DWORD);

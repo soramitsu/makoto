@@ -1,0 +1,619 @@
+// The translation of statements. A block becomes one term. Assignments give
+// a variable a new value for the rest of the block, and a loop or a branch
+// hands on the values of the variables that it can change.
+use scope::FLAG;
+use scope::LITERAL;
+use scope::NOTHING;
+use scope::BYTE;
+use scope::BYTES;
+use scope::RECORD;
+use scope::Source;
+use scope::WORD;
+use scope::WORDS;
+use scope::add;
+use scope::close;
+use scope::close_from;
+use scope::find;
+use scope::is;
+use scope::is_name;
+use scope::matching;
+use scope::is_open;
+use scope::kind_of;
+use scope::name_of;
+use scope::plus;
+use scope::push_text;
+use scope::put;
+use scope::read_type;
+use scope::word;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::join;
+use value::Lift;
+use value::Value;
+use value::at_level;
+use value::back;
+use value::bracketed;
+use value::deeper;
+use value::expect;
+use value::fresh;
+use value::line;
+use value::local;
+use value::spaced;
+use value::step;
+use value::updated;
+use value::value;
+
+// How a block ends: the term after its last statement and after `continue`,
+// each empty where the end is not allowed, and the form of a return.
+struct Place {
+    tail: Vec<u8>,
+    again: Vec<u8>,
+    leave: u64,
+}
+const RETURNS: u64 = 0;
+const LEAVES: u64 = 1;
+const STAYS: u64 = 2;
+
+fn text_of(parts: &[u8], more: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = copy(&parts)?;
+    put(&mut out,&more)?;
+    Some(out)
+}
+
+fn put_either(out: &mut Vec<u8>, first: bool, a: &[u8], b: &[u8]) -> Option<()> uses alloc {
+    if first { return put(&mut out,&a); }
+    put(&mut out,&b)
+}
+
+fn holds(s: &Source, from: usize, to: usize, word_text: &[u8]) -> bool {
+    if from > to { return false; }
+    for k in from..to { if is(&s,k,&word_text) { return true; } }
+    false
+}
+
+// Whether the token starts an assignment to the name before it.
+fn assigns(s: &Source, i: usize) -> bool {
+    if is(&s,i,b"=") { return true; }
+    (is(&s,i,b"+") || is(&s,i,b"-") || is(&s,i,b"*") || is(&s,i,b"/") || is(&s,i,b"%")) && is(&s,plus(i,1),b"=") && close(&s,i)
+}
+
+// The variables of the surrounding blocks that the tokens change, as one
+// name or a tuple.
+fn changes(s: &Source, l: &Lift, from: usize, to: usize) -> Option<Vec<u8>> uses alloc {
+    let mut found: Vec<Vec<u8>> = vec_new();
+    if from > to { return None; }
+    for v in 0usize..l.locals.names.len() {
+        if !is_open(&l.locals,v) { continue; }
+        let name = name_of(&l.locals,v)?;
+        let mut hit = false;
+        for k in from..to {
+            if k < 2 || !is(&s,k,&name) || is(&s,k-1,b".") { continue; }
+            if is(&s,k-1,b"mut") && is(&s,k-2,b"&") { hit = true; }
+            if assigns(&s,plus(k,1)) { hit = true; }
+            if is(&s,plus(k,1),b".") && assigns(&s,plus(k,3)) { hit = true; }
+        }
+        if hit {
+            let own = local(&name)?;
+            push_text(&mut found,&own)?;
+        }
+    }
+    if found.len() == 0 { return copy(b"()"); }
+    let all = join(&found,b", ")?;
+    if found.len() == 1 { return Some(all); }
+    bracketed(&all)
+}
+
+// Whether the last statement of the block between two brackets leaves it.
+fn ends(s: &Source, open: usize, last: usize) -> bool {
+    let mut start = plus(open,1);
+    let begin = start;
+    let mut depth = 0usize;
+    if begin > last { return false; }
+    for k in begin..last {
+        if scope::opens(&s,k) {
+            if depth >= scope::MOST { return false; }
+            depth += 1;
+        }
+        if scope::closes(&s,k) {
+            if depth == 0 { return false; }
+            depth -= 1;
+            if depth == 0 && is(&s,k,b"}") && plus(k,1) < last { start = plus(k,1); }
+        }
+        if depth == 0 && is(&s,k,b";") && plus(k,1) < last { start = plus(k,1); }
+    }
+    is(&s,start,b"return") || is(&s,start,b"continue")
+}
+
+// The bracket that opens the block after a condition.
+fn block_start(s: &Source, from: usize) -> Option<usize> {
+    let n = scope::size(&s);
+    if from > n { return None; }
+    for k in from..n {
+        if is(&s,k,b"{") { return Some(k); }
+        if is(&s,k,b";") || is(&s,k,b"}") { return None; }
+    }
+    None
+}
+
+// some RESULT, where the mutable parameters follow the value.
+fn leaving(l: &Lift, c: &Place, v: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut parts: Vec<u8> = vec_new();
+    put(&mut parts,&v)?;
+    if v.len() > 0 && l.given.len() > 0 { put(&mut parts,b", ")?; }
+    put(&mut parts,&l.given)?;
+    if parts.len() == 0 { return None; }
+    let gives = if holds_comma(&parts) { bracketed(&parts)? } else { parts };
+    if c.leave == RETURNS { return spaced(b"some",&gives,b""); }
+    if c.leave != LEAVES { return None; }
+    let done = spaced(b".done",&gives,b"")?;
+    let inner = bracketed(&done)?;
+    spaced(b"some",&inner,b"")
+}
+fn holds_comma(text: &[u8]) -> bool {
+    for i in 0usize..text.len() { if text[i] == 44 { return true; } }
+    false
+}
+
+fn flag(s: &Source, l: &mut Lift) -> Option<Vec<u8>> uses alloc {
+    let v = value(&s,&mut l,0,40)?;
+    if v.kind != FLAG { return None; }
+    copy(&v.text)
+}
+
+// The form of a loop or branch that can return, before its term.
+fn passing(c: &Place) -> Option<Vec<u8>> uses alloc {
+    if c.leave == RETURNS { return copy(b"after some ("); }
+    if c.leave == LEAVES { return copy(b"after (fun r => some (.done r)) ("); }
+    None
+}
+
+// The places at the ends of an inner block that changes the named variables.
+fn inner(names: &[u8], returns: bool, repeats: bool) -> Option<Place> uses alloc {
+    let mut tail: Vec<u8> = vec_new();
+    put_either(&mut tail,returns,b"some (.more ",b"some ")?;
+    put(&mut tail,&names)?;
+    if returns { put(&mut tail,b")")?; }
+    let again = if repeats { copy(&tail)? } else { copy(b"")? };
+    Some(Place { tail: tail, again: again, leave: if returns { LEAVES } else { STAYS } })
+}
+
+fn assign(l: &mut Lift, name: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    let own = local(&name)?;
+    let mut row: Vec<u8> = vec_new();
+    put(&mut row,b"let ")?;
+    put(&mut row,&own)?;
+    put(&mut row,b" := ")?;
+    put(&mut row,&text)?;
+    line(&mut l,&row)
+}
+
+fn fits(v: &Value, kind: u64) -> bool { v.kind == kind || (v.kind == LITERAL && kind == WORD) }
+
+fn binding(s: &Source, l: &mut Lift) -> Option<()> uses alloc {
+    expect(&s,&mut l,b"let")?;
+    if is(&s,l.at,b"mut") { l.at = plus(l.at,1); }
+    if !is_name(&s,l.at) { return None; }
+    let name = word(&s,l.at)?;
+    l.at = plus(l.at,1);
+    let mut kind = scope::UNKNOWN;
+    if is(&s,l.at,b":") {
+        let t = read_type(&s,plus(l.at,1))?;
+        if t.writes { return None; }
+        kind = t.kind;
+        l.at = t.next;
+    }
+    expect(&s,&mut l,b"=")?;
+    if is(&s,l.at,b"vec_new") {
+        l.at = plus(l.at,1);
+        expect(&s,&mut l,b"(")?;
+        expect(&s,&mut l,b")")?;
+        expect(&s,&mut l,b";")?;
+        if kind != BYTES && kind != WORDS { return None; }
+        add(&mut l.locals,&name,kind)?;
+        return assign(&mut l,&name,b"[]");
+    }
+    if is(&s,l.at,b"vec_try_reserve") {
+        // A refused reservation ends at the assertion behind it.
+        l.at = plus(l.at,1);
+        expect(&s,&mut l,b"(")?;
+        expect(&s,&mut l,b"&")?;
+        expect(&s,&mut l,b"mut")?;
+        let list = word(&s,l.at)?;
+        let k = find(&l.locals,&list);
+        if k >= l.locals.kinds.len() || (kind_of(&l.locals,k) != BYTES && kind_of(&l.locals,k) != WORDS) { return None; }
+        l.at = plus(l.at,1);
+        expect(&s,&mut l,b",")?;
+        let n = value(&s,&mut l,0,40)?;
+        if !fits(&n,WORD) { return None; }
+        expect(&s,&mut l,b")")?;
+        expect(&s,&mut l,b";")?;
+        expect(&s,&mut l,b"assert")?;
+        expect(&s,&mut l,&name)?;
+        expect(&s,&mut l,b";")?;
+        let own = local(&list)?;
+        let size = at_level(&n,2)?;
+        let both = spaced(&own,&size,b"")?;
+        let text = spaced(b"reserve e",&both,b"")?;
+        return step(&mut l,&text,b"_");
+    }
+    let v = value(&s,&mut l,0,40)?;
+    expect(&s,&mut l,b";")?;
+    if kind == scope::UNKNOWN { kind = v.kind; }
+    if kind == LITERAL || kind == NOTHING || !fits(&v,kind) { return None; }
+    add(&mut l.locals,&name,kind)?;
+    assign(&mut l,&name,&v.text)
+}
+
+// NAME = VALUE, NAME op= VALUE and NAME.MEMBER = VALUE
+fn assignment(s: &Source, l: &mut Lift) -> Option<()> uses alloc {
+    let name = word(&s,l.at)?;
+    let k = find(&l.locals,&name);
+    if k >= l.locals.kinds.len() { return None; }
+    let kind = kind_of(&l.locals,k);
+    let own = local(&name)?;
+    l.at = plus(l.at,1);
+    if is(&s,l.at,b".") {
+        let member = word(&s,plus(l.at,1))?;
+        let f = find(&l.fields,&member);
+        if kind != RECORD || f >= l.fields.kinds.len() { return None; }
+        l.at = plus(l.at,2);
+        expect(&s,&mut l,b"=")?;
+        let v = value(&s,&mut l,0,40)?;
+        expect(&s,&mut l,b";")?;
+        if !fits(&v,kind_of(&l.fields,f)) { return None; }
+        let row = updated(&own,&member,&v.text)?;
+        return line(&mut l,&row);
+    }
+    if is(&s,l.at,b"=") {
+        l.at = plus(l.at,1);
+        let v = value(&s,&mut l,0,40)?;
+        expect(&s,&mut l,b";")?;
+        if !fits(&v,kind) { return None; }
+        return assign(&mut l,&name,&v.text);
+    }
+    if kind != WORD { return None; }
+    let mut op: Vec<u8> = vec_new();
+    if is(&s,l.at,b"+") { op = copy(b"add")?; }
+    if is(&s,l.at,b"-") { op = copy(b"sub")?; }
+    if is(&s,l.at,b"*") { op = copy(b"mul")?; }
+    if is(&s,l.at,b"/") { op = copy(b"div")?; }
+    if is(&s,l.at,b"%") { op = copy(b"rem")?; }
+    if op.len() == 0 { return None; }
+    l.at = plus(l.at,1);
+    expect(&s,&mut l,b"=")?;
+    let v = value(&s,&mut l,0,40)?;
+    expect(&s,&mut l,b";")?;
+    if !fits(&v,WORD) { return None; }
+    let y = at_level(&v,2)?;
+    let text = spaced(&op,&own,&y)?;
+    step(&mut l,&text,&own)
+}
+
+// vec_push and vec_extend_from_slice after their reservation.
+fn grows(s: &Source, l: &mut Lift) -> Option<()> uses alloc {
+    let one = is(&s,l.at,b"vec_push");
+    l.at = plus(l.at,1);
+    expect(&s,&mut l,b"(")?;
+    expect(&s,&mut l,b"&")?;
+    expect(&s,&mut l,b"mut")?;
+    let name = word(&s,l.at)?;
+    let k = find(&l.locals,&name);
+    if k >= l.locals.kinds.len() { return None; }
+    let kind = kind_of(&l.locals,k);
+    l.at = plus(l.at,1);
+    expect(&s,&mut l,b",")?;
+    let v = value(&s,&mut l,0,40)?;
+    expect(&s,&mut l,b")")?;
+    expect(&s,&mut l,b";")?;
+    let own = local(&name)?;
+    let mut row = text_of(&own,b" ++ ")?;
+    if one {
+        let x = at_level(&v,2)?;
+        if kind == BYTES && v.kind == BYTE { put(&mut row,b"[byte ")?; }
+        else if kind == WORDS && fits(&v,WORD) { put(&mut row,b"[")?; }
+        else { return None; }
+        put(&mut row,&x)?;
+        put(&mut row,b"]")?;
+    } else {
+        if v.kind != kind { return None; }
+        let x = at_level(&v,1)?;
+        put(&mut row,&x)?;
+    }
+    assign(&mut l,&name,&row)
+}
+
+// One function reads the statements of a block, a branch and a loop, as only
+// a function that calls itself can recur.
+const BLOCK: u64 = 0;
+const BRANCH: u64 = 1;
+const LOOP: u64 = 2;
+
+fn statements(s: &Source, l: &mut Lift, c: &Place, form: u64, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    // `if` in all its forms. Gives true when the rest of the block belongs to
+    // the side where the condition fails.
+    if form == BRANCH {
+        let open = block_start(&s,l.at)?;
+        let after = matching(&s,open)?;
+        if after == 0 { return None; }
+        if !is(&s,after,b"else") && ends(&s,open,after-1) {
+            l.at = plus(l.at,1);
+            let test = flag(&s,&mut l)?;
+            let head = spaced(b"if",&test,b"then")?;
+            line(&mut l,&head)?;
+            let tail = copy(b"")?;
+            let again = copy(&c.again)?;
+            let side = Place { tail: tail, again: again, leave: c.leave };
+            deeper(&mut l,1)?;
+            statements(&s,&mut l,&side,BLOCK,fuel-1)?;
+            back(&mut l,1)?;
+            return line(&mut l,b"else");
+        }
+        // The whole chain up to its last block.
+        let mut end = after;
+        let mut links = 0usize;
+        let mut total = false;
+        while is(&s,end,b"else")
+            invariant links <= 64
+            decreases 64-links
+        {
+            if links == 64 || total { return None; }
+            links += 1;
+            let next = block_start(&s,end)?;
+            if next == plus(end,1) { total = true; } else if !is(&s,plus(end,1),b"if") { return None; }
+            end = matching(&s,next)?;
+        }
+        let names = changes(&s,&l,l.at,end)?;
+        if holds(&s,l.at,end,b"continue") { return None; }
+        let returns = holds(&s,l.at,end,b"return");
+        let side = inner(&names,returns,false)?;
+        for link in 0usize..links+1 {
+            if link > 0 { expect(&s,&mut l,b"else")?; }
+            if is(&s,l.at,b"if") {
+                l.at = plus(l.at,1);
+                let written = l.out.len();
+                let test = flag(&s,&mut l)?;
+                let mut head: Vec<u8> = vec_new();
+                if link > 0 {
+                    // A later condition runs only sometimes, so it may not stop.
+                    if l.out.len() != written { return None; }
+                    put(&mut head,b"else ")?;
+                } else if returns {
+                    let form = passing(&c)?;
+                    put(&mut head,&form)?;
+                } else { put(&mut head,b"(")?; }
+                put(&mut head,b"if ")?;
+                put(&mut head,&test)?;
+                put(&mut head,b" then")?;
+                line(&mut l,&head)?;
+            } else { line(&mut l,b"else")?; }
+            deeper(&mut l,1)?;
+            statements(&s,&mut l,&side,BLOCK,fuel-1)?;
+            back(&mut l,1)?;
+        }
+        if !total {
+            let rest = spaced(b"else",&side.tail,b"")?;
+            line(&mut l,&rest)?;
+        }
+        put_either(&mut l.out,returns,b") fun ",b").bind fun ")?;
+        put(&mut l.out,&names)?;
+        return put(&mut l.out,b" =>");
+    }
+    if form == LOOP {
+        let counted = is(&s,l.at,b"for");
+        let open = block_start(&s,l.at)?;
+        let last = matching(&s,open)?;
+        let names = changes(&s,&l,l.at,last)?;
+        let returns = holds(&s,l.at,last,b"return");
+        let mark = l.locals.names.len();
+        let side = inner(&names,returns,true)?;
+        l.at = plus(l.at,1);
+        let mut head: Vec<u8> = vec_new();
+        if returns { let form = passing(&c)?; put(&mut head,&form)?; } else { put(&mut head,b"(")?; }
+        let mut first: Vec<u8> = vec_new();
+        if counted {
+            let name = word(&s,l.at)?;
+            if !is_name(&s,l.at) || !is(&s,plus(l.at,1),b"in") { return None; }
+            l.at = plus(l.at,2);
+            let from = value(&s,&mut l,0,40)?;
+            if !is(&s,l.at,b".") || !is(&s,plus(l.at,1),b".") || !close(&s,l.at) { return None; }
+            l.at = plus(l.at,2);
+            let count = value(&s,&mut l,0,40)?;
+            if from.kind != WORD || count.kind != WORD { return None; }
+            let mut n = at_level(&count,2)?;
+            if !equal(&from.text,b"0") {
+                // The rounds are numbered from 0 in the model.
+                first = at_level(&from,2)?;
+                let less = spaced(&n,b"-",&first)?;
+                n = bracketed(&less)?;
+            }
+            add(&mut l.locals,&name,WORD)?;
+            let own = local(&name)?;
+            put_either(&mut head,returns,b"scan ",b"each ")?;
+            put(&mut head,&n)?;
+            put(&mut head,b" (fun ")?;
+            put(&mut head,&own)?;
+            put(&mut head,b" ")?;
+            put(&mut head,&names)?;
+            put(&mut head,b" =>")?;
+            line(&mut l,&head)?;
+            if first.len() > 0 {
+                let shifted = spaced(&first,b"+",&own)?;
+                deeper(&mut l,2)?;
+                assign(&mut l,&name,&shifted)?;
+                back(&mut l,2)?;
+            }
+        } else {
+            put_either(&mut head,returns,b"spin ",b"loop ")?;
+            put(&mut head,b"(fun ")?;
+            put(&mut head,&names)?;
+            put(&mut head,b" =>")?;
+            line(&mut l,&head)?;
+            deeper(&mut l,2)?;
+            let test = flag(&s,&mut l)?;
+            let inner_test = bracketed(&test)?;
+            let row = spaced(b"some",&inner_test,b"")?;
+            line(&mut l,&row)?;
+            back(&mut l,1)?;
+            put(&mut l.out,b")")?;
+            let start = spaced(b"(fun",&names,b"=>")?;
+            line(&mut l,&start)?;
+            back(&mut l,1)?;
+        }
+        if l.at != open { return None; }
+        deeper(&mut l,2)?;
+        statements(&s,&mut l,&side,BLOCK,fuel-1)?;
+        back(&mut l,2)?;
+        close_from(&mut l.locals,mark);
+        put_either(&mut l.out,counted,b") ",b") e.fuel ")?;
+        put(&mut l.out,&names)?;
+        put_either(&mut l.out,returns,b") fun ",b").bind fun ")?;
+        put(&mut l.out,&names)?;
+        return put(&mut l.out,b" =>");
+    }
+    // The statements from `{` to `}`.
+    let end = matching(&s,l.at)?;
+    if end == 0 { return None; }
+    let mark = l.locals.names.len();
+    l.at = plus(l.at,1);
+    while l.at < end-1
+        decreases end-l.at
+    {
+        let before = l.at;
+        if is(&s,l.at,b"return") {
+            l.at = plus(l.at,1);
+            let mut gives: Vec<u8> = vec_new();
+            if l.gives != NOTHING {
+                let v = value(&s,&mut l,0,40)?;
+                if !fits(&v,l.gives) { return None; }
+                gives = copy(&v.text)?;
+            }
+            expect(&s,&mut l,b";")?;
+            if l.at != end-1 { return None; }
+            l.at = plus(l.at,1);
+            close_from(&mut l.locals,mark);
+            let row = leaving(&l,&c,&gives)?;
+            return line(&mut l,&row);
+        }
+        if is(&s,l.at,b"continue") {
+            l.at = plus(l.at,1);
+            expect(&s,&mut l,b";")?;
+            if l.at != end-1 || c.again.len() == 0 { return None; }
+            l.at = plus(l.at,1);
+            close_from(&mut l.locals,mark);
+            return line(&mut l,&c.again);
+        }
+        if is(&s,l.at,b"let") { binding(&s,&mut l)?; }
+        else if is(&s,l.at,b"if") { statements(&s,&mut l,&c,BRANCH,fuel-1)?; }
+        else if is(&s,l.at,b"for") || is(&s,l.at,b"while") { statements(&s,&mut l,&c,LOOP,fuel-1)?; }
+        else if is(&s,l.at,b"vec_push") || is(&s,l.at,b"vec_extend_from_slice") { grows(&s,&mut l)?; }
+        else if is_name(&s,l.at) && (assigns(&s,plus(l.at,1)) || (is(&s,plus(l.at,1),b".") && assigns(&s,plus(l.at,3)))) { assignment(&s,&mut l)?; }
+        else {
+            let v = value(&s,&mut l,0,40)?;
+            if is(&s,l.at,b";") {
+                // Only a call without a result is a statement.
+                if v.kind != NOTHING { return None; }
+                l.at = plus(l.at,1);
+            } else {
+                // The last expression is the result of the function.
+                if l.at != end-1 || fuel != 40 || !fits(&v,l.gives) { return None; }
+                l.at = plus(l.at,1);
+                close_from(&mut l.locals,mark);
+                let row = leaving(&l,&c,&v.text)?;
+                return line(&mut l,&row);
+            }
+        }
+        if l.at <= before { return None; }
+    }
+    if l.at != end-1 { return None; }
+    l.at = plus(l.at,1);
+    close_from(&mut l.locals,mark);
+    if c.tail.len() > 0 { return line(&mut l,&c.tail); }
+    // The end of a function without a result.
+    if fuel != 40 || l.gives != NOTHING { return None; }
+    let none: Vec<u8> = vec_new();
+    let row = leaving(&l,&c,&none)?;
+    line(&mut l,&row)
+}
+
+// fn NAME(PARAMETERS) -> TYPE uses alloc { ... }
+pub fn function(s: &Source, l: &mut Lift, name: &[u8]) -> Option<()> uses alloc {
+    let mut at = scope::size(&s);
+    for i in 0usize..scope::size(&s) {
+        if is(&s,i,b"fn") && is(&s,plus(i,1),&name) && is(&s,plus(i,2),b"(") {
+            if at < scope::size(&s) { return None; }
+            at = i;
+        }
+    }
+    if at == scope::size(&s) { return None; }
+    l.at = plus(at,3);
+    l.temp = 0;
+    l.depth = 1;
+    l.given = vec_new();
+    let mark = l.locals.names.len();
+    let mut head: Vec<u8> = vec_new();
+    put(&mut head,b"\n\ndef ")?;
+    put(&mut head,&name)?;
+    put(&mut head,b" (e : Env)")?;
+    let mut types: Vec<u8> = vec_new();
+    let mut count = 0usize;
+    while !is(&s,l.at,b")")
+        invariant count <= 16
+        decreases 16-count
+    {
+        if count == 16 { return None; }
+        if count > 0 { expect(&s,&mut l,b",")?; }
+        count += 1;
+        let parameter = word(&s,l.at)?;
+        if !is_name(&s,l.at) || !is(&s,plus(l.at,1),b":") { return None; }
+        let t = read_type(&s,plus(l.at,2))?;
+        l.at = t.next;
+        add(&mut l.locals,&parameter,t.kind)?;
+        scope::push_word(&mut l.kinds,t.kind)?;
+        scope::push_word(&mut l.writes,if t.writes { 1 } else { 0 })?;
+        let own = local(&parameter)?;
+        let kind = scope::type_name(t.kind)?;
+        put(&mut head,b" (")?;
+        put(&mut head,&own)?;
+        put(&mut head,b" : ")?;
+        put(&mut head,&kind)?;
+        put(&mut head,b")")?;
+        if t.writes {
+            if l.given.len() > 0 { put(&mut l.given,b", ")?; }
+            put(&mut l.given,&own)?;
+            if types.len() > 0 { put(&mut types,b" \xc3\x97 ")?; }
+            put(&mut types,&kind)?;
+        }
+    }
+    l.at = plus(l.at,1);
+    l.gives = NOTHING;
+    if is(&s,l.at,b"->") {
+        let t = read_type(&s,plus(l.at,1))?;
+        if t.writes { return None; }
+        l.gives = t.kind;
+        l.at = t.next;
+        let kind = scope::type_name(t.kind)?;
+        let all = if types.len() > 0 { spaced(&kind,b"\xc3\x97",&types)? } else { kind };
+        types = all;
+    }
+    if is(&s,l.at,b"uses") && is(&s,plus(l.at,1),b"alloc") { l.at = plus(l.at,2); }
+    if !is(&s,l.at,b"{") || types.len() == 0 { return None; }
+    put(&mut head,b" : Option ")?;
+    if equal(&types,b"Nat") || equal(&types,b"Bytes") || equal(&types,b"Bool") || equal(&types,b"Certificate") { put(&mut head,&types)?; }
+    else {
+        let pair = bracketed(&types)?;
+        put(&mut head,&pair)?;
+    }
+    put(&mut head,b" :=")?;
+    put(&mut l.out,&head)?;
+    let tail: Vec<u8> = vec_new();
+    let again: Vec<u8> = vec_new();
+    let place = Place { tail: tail, again: again, leave: RETURNS };
+    statements(&s,&mut l,&place,BLOCK,40)?;
+    close_from(&mut l.locals,mark);
+    // From here on other functions can call it.
+    scope::declare(&mut l.functions,&s.module,&name,l.gives)?;
+    scope::push_word(&mut l.first,l.kinds.len() as u64)
+}

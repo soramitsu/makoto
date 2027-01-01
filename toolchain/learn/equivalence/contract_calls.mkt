@@ -1,0 +1,74 @@
+// Adapter for a pending ordinary call in checked, canonical Core.
+// The caller controls whether summaries are enabled and charges the
+// reached statement separately. The evidence belongs to one Core image.
+use values::Context;
+use std::json::field;
+use std::json::item;
+use std::json::element;
+use std::json::is_value;
+
+pub struct Evidence {
+    // Each entry names the checked function by its Core offset, followed
+    // in the parallel byte vector by the 64 lowercase contract hex digits.
+    pub functions: Vec<usize>,
+    pub digests: Vec<u8>,
+}
+
+pub fn empty() -> Evidence uses alloc {
+    Evidence { functions: vec_new(), digests: vec_new() }
+}
+
+fn record(log: &mut Evidence, d: &[u8], f: usize) -> Option<()> uses alloc {
+    for i in 0usize..log.functions.len() {
+        if log.functions[i] == f { return Some(()); }
+    }
+    let text = contract_id::digest(&d,f)?;
+    if text.len() != 64 || !vec_try_reserve(&mut log.functions,1)
+        || !vec_try_reserve(&mut log.digests,64) { return None; }
+    vec_push(&mut log.functions,f);
+    for i in 0usize..64 { vec_push(&mut log.digests,text[i]); }
+    Some(())
+}
+
+// Some(false) leaves the call pending for opaque synchronization. None
+// aborts the path. Neither outcome changes the frame or records a claim.
+pub fn apply(cx: &mut Context, d: &[u8], live: usize, pc: &mut usize,
+             slots: &mut [usize], log: &mut Evidence) -> Option<bool> uses alloc {
+    let stmt = std::json::element(&d,pc)?;
+    let call = field(&d,field(&d,pc,b"kind"),b"Call");
+    let callee = field(&d,field(&d,call,b"callee"),b"Fn");
+    if callee == d.len() || !is_value(&d,field(&d,call,b"ghost_args"),b"[]") { return Some(false); }
+    let index = contract_ops::id(&d,callee)?;
+    let f = item(&d,field(&d,0,b"fns"),index);
+    if f == d.len() { return None; }
+    let args = field(&d,call,b"args");
+    let n = contracts::size(&d,args)?;
+    let mut outputs: Vec<usize> = vec_new();
+    if contracts::call(&mut cx,&d,f,live,args,&slots,&mut outputs) == None {
+        return Some(false);
+    }
+    // Stage every store so a failed later projection, allocation or
+    // destination lookup cannot expose just the first writeback.
+    let mut next: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut next,slots.len()) { return None; }
+    for j in 0usize..slots.len() { vec_push(&mut next,slots[j]); }
+    let mut pos = args+1;
+    for i in 0usize..n {
+        let arg = element(&d,pos)?;
+        if outputs[i+1] != values::MISSING {
+            let place = field(&d,pos,b"Mut");
+            if !contract_places::store(&mut cx,&d,place,&mut next,outputs[i+1]) { return None; }
+        }
+        pos = arg.next;
+    }
+    let dst = field(&d,call,b"dst");
+    if !is_value(&d,dst,b"null") {
+        let j = contract_ops::id(&d,dst)?;
+        if j >= next.len() { return None; }
+        next[j] = outputs[0];
+    }
+    record(&mut log,&d,f)?;
+    for i in 0usize..slots.len() { slots[i] = next[i]; }
+    pc = stmt.next;
+    Some(true)
+}

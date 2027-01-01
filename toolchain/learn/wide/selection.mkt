@@ -1,0 +1,163 @@
+// Architecture selection on anonymous unsigned records. Numeric fitting
+// sees the screened columns. Every input bit remains available to trees.
+use forest::Forest;
+use numeric::Numeric;
+
+pub const BIT_TREE: usize = 9;
+// Codes below these come directly from forest::check or forest::subset.
+pub const UNSUPPORTED: usize = 11;
+pub const NO_EXACT_FIT: usize = 12;
+
+#[derive(Copy)]
+pub struct Metrics { pub valid: bool, pub exact: usize, pub worst: u64 }
+
+// As in the numeric report, a zero depth limit means unconstrained.
+// A bit forest has neither a capacity nor a depth-limit trial parameter.
+#[derive(Copy)]
+pub struct Trial {
+    pub family: usize, pub capacity: usize, pub limit: usize, pub refit: usize,
+    pub validation: Metrics, pub score: Metrics, pub cost: usize, pub size: usize,
+    pub outcome: usize,
+}
+
+pub struct Selection {
+    pub numeric: Numeric,
+    pub bits: Forest,
+    pub bit_trial: Trial,
+    pub bit_problem: usize,
+    pub training: usize,
+    pub validation: usize,
+    pub selected: usize,
+}
+
+fn missing() -> Metrics { Metrics { valid: false, exact: 0, worst: u64::MAX } }
+
+fn numeric_trial(t: general_search::Trial) -> Trial {
+    let mut before = missing();
+    if t.validated { before = Metrics { valid: true, exact: t.before_exact, worst: t.before_most }; }
+    let mut after = missing();
+    if t.outcome != general_search::NO_FIT && t.outcome != general_search::UNSAFE {
+        after = Metrics { valid: true, exact: t.exact, worst: t.most };
+    }
+    Trial { family: t.family, capacity: t.capacity, limit: t.limit, refit: t.refit,
+            validation: before, score: after, cost: t.cost, size: t.size, outcome: t.outcome }
+}
+
+// Absolute errors are compared individually. Their sum need not fit a u64.
+fn measure(f: &Forest, rows: &[u64], d: usize, labels: &[u64], ids: &[usize]) -> Metrics {
+    let mut out = Metrics { valid: true, exact: 0, worst: 0 };
+    for i in 0usize..ids.len() {
+        let row = ids[i];
+        let v = match forest::predict(&f,&rows[row*d..(row+1)*d]) {
+            Some(x) => x, None => { return missing(); },
+        };
+        let y = labels[row];
+        let error = if v < y { y-v } else { v-y };
+        if error > out.worst { out.worst = error; }
+        if error == 0 { out.exact += 1; }
+    }
+    out
+}
+
+fn expression_size(f: &Forest, widths: &[usize]) -> Option<usize> uses alloc {
+    // The numeric emitter's names are limited to sixteen inputs. This
+    // list can include arbitrary column numbers, including x100 and up.
+    let mut names: Vec<u8> = vec_new();
+    let mut paths: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut paths,widths.len()+1) { return None; }
+    vec_push(&mut paths,0usize);
+    for j in 0usize..widths.len() {
+        if !std::bytes::append(&mut names,b"x")
+            || !std::bytes::append_decimal(&mut names,j as u64) { return None; }
+        vec_push(&mut paths,names.len());
+    }
+    let text = render::expression(&f,&widths,&names,&paths)?;
+    Some(text.len())
+}
+
+// Validation is compared before complexity. Visit candidates in declaration
+// order so an exact tie always retains the smaller trial number.
+fn better(a: Trial, b: Trial, objective: usize) -> bool {
+    if a.validation.exact != b.validation.exact { return a.validation.exact > b.validation.exact; }
+    if a.validation.worst != b.validation.worst { return a.validation.worst < b.validation.worst; }
+    if objective == general_search::SIZE && a.size != b.size { return a.size < b.size; }
+    if a.cost != b.cost { return a.cost < b.cost; }
+    a.size < b.size
+}
+
+fn numeric_count(nums: &Numeric) -> usize { nums.trials.len() }
+
+pub fn count(result_fit: &Selection) -> usize {
+    numeric_count(&result_fit.numeric)+1
+}
+
+fn at(nums: &Numeric, index: usize) -> Option<Trial> {
+    if index >= nums.trials.len() { return None; }
+    let t = numeric_trial(nums.trials[index]);
+    Some(t)
+}
+
+pub fn trial(result_fit: &Selection, index: usize) -> Option<Trial> {
+    if index == numeric_count(&result_fit.numeric) {
+        let bits = result_fit.bit_trial;
+        return Some(bits);
+    }
+    at(&result_fit.numeric,index)
+}
+
+pub fn predict(result_fit: &Selection, row: &[u64]) -> Option<u64> {
+    if result_fit.selected == numeric_count(&result_fit.numeric) {
+        return forest::predict(&result_fit.bits,&row);
+    }
+    numeric::predict(&result_fit.numeric,result_fit.selected,&row)
+}
+
+pub fn fit(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
+           objective: usize, problem: &mut usize) -> Option<Selection> uses alloc {
+    problem = UNSUPPORTED;
+    if labels.len() < 2 || labels.len() > 65536 { return None; }
+    let order = general_search::shuffled(labels.len());
+    let part = general_search::partition(labels.len());
+    // The numeric screen checks the whole table, including held-out rows
+    // and every column too wide for a numeric model.
+    let nums = numeric::diagnosed(&rows,&widths,&labels,output,objective,
+                                  &order[0..part.training],&mut problem)?;
+    let mut sample = forest::empty();
+    let mut validation = missing();
+    if forest::subset(&rows,&widths,&labels,output,&order[0..part.training],&mut sample) == 0 {
+        validation = measure(&sample,&rows,widths.len(),&labels,&order[part.training..part.sampled]);
+    }
+    let mut bits = forest::empty();
+    let mut t = Trial { family: BIT_TREE, capacity: 0, limit: 0, refit: labels.len(),
+                        validation: validation, score: missing(), cost: 0, size: 0, outcome: general_search::NO_FIT };
+    let failure = forest::subset(&rows,&widths,&labels,output,&order,&mut bits);
+    if failure == 0 {
+        problem = forest::BUFFER;
+        let length = expression_size(&bits,&widths)?;
+        t.size = length;
+        // Two nodes are leaves. Each other node is one split, and the
+        // forest builder appends a separate subtree for each output bit.
+        t.cost = bits.tests.len()-2;
+        t.score = measure(&bits,&rows,widths.len(),&labels,&order);
+        t.outcome = if t.score.valid && t.score.exact == labels.len() { general_search::RANKED } else { general_search::OVER_BUDGET };
+    }
+    let mut selected = nums.trials.len();
+    let mut best = t;
+    for i in 0usize..nums.trials.len() {
+        let candidate = numeric_trial(nums.trials[i]);
+        if candidate.outcome == general_search::RANKED
+            && (selected == nums.trials.len() || better(candidate,best,objective)) {
+            best = candidate;
+            selected = i;
+        }
+    }
+    if t.outcome == general_search::RANKED && better(t,best,objective) { selected = nums.trials.len(); }
+    if selected == nums.trials.len() && t.outcome != general_search::RANKED {
+        problem = if failure == 0 { NO_EXACT_FIT } else { failure };
+        return None;
+    }
+    problem = 0;
+    let complete = Selection { numeric: nums, bits: bits, bit_trial: t, bit_problem: failure,
+                               training: part.training, validation: part.validation, selected: selected };
+    Some(complete)
+}

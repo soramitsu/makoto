@@ -42,12 +42,16 @@ To replay the [PE loader checks](pe_reader/README.md) as well, run with
 `PE_LEAN=required` and the pinned Lean toolchain on PATH. These controls
 leave Windows execution, authentication and release qualification separate.
 
-On native Windows the snapshot's POSIX runtime is unavailable. Set
-`KAMOTSU` to the native producer executable before running the scheduler
-tests or [checker.sh](checker.sh). The producer builds the Makoto packages
-in temporary directories, together with the package that each one names.
-Run `sh formal/native/binding_controls/run.sh` to check the staged Core
-reader, rejected package requests and binding results.
+On native Windows set `KAMOTSU` to the [native producer](#build-the-tools-on-windows)
+before running the scheduler tests or [checker.sh](checker.sh). The producer
+builds each Makoto package and its relative dependencies in a temporary
+directory. Run `sh formal/native/binding_controls/run.sh` to check the
+staged Core reader, rejected package requests and binding results.
+
+The standalone [approval check](approval.sh) runs before the producer build. It
+reconstructs the delegated scope with the independent host serializer.
+Qualification compares the external pin again with the Makoto policy
+reader.
 
 The Ubuntu refinement job also uses the self-hosted driver for
 [provider cases](provider_cases/test.sh) and [SDK cases](sdk_cases/test.sh).
@@ -65,6 +69,30 @@ done
 
 Both native Windows jobs still use the PowerShell entry points.
 
+## Build the tools on Windows
+
+Run these commands at the checkout root in the shell of Git for Windows.
+`WINDOWS_CC` names the C compiler for the
+[compiler adapter](../../../toolchain/host/windows/cc), here LLVM with the
+Windows SDK. The first compiler comes from the bootstrap snapshot and the
+[program build](../../../toolchain/driver/build.sh) does the rest. Choose a
+directory that does not exist yet in place of `target/makoto` for another
+build of the same checkout.
+
+```sh
+export WINDOWS_CC='C:/Program Files/LLVM/bin/clang.exe'
+export CC="$PWD/toolchain/host/windows/cc"
+mkdir -p target/toolchain
+gzip -dc toolchain/seed.c.gz > target/toolchain/seed.c
+test "$(sha256sum < target/toolchain/seed.c | cut -c1-64)" = "$(cat toolchain/seed.sha256)" &&
+  "$CC" -std=c11 -O2 -Werror=return-type target/toolchain/seed.c -o target/toolchain/makoto-seed.exe &&
+  sh toolchain/driver/build.sh target/toolchain/makoto-seed.exe target/makoto
+```
+
+The PowerShell commands below and in the linked guides use
+`target\makoto\bin\kamotsu.exe` from this build. Keep `libexec` beside
+`bin`, because Kamotsu starts its other programs from there.
+
 ## Reproduce locally
 
 From a native Windows checkout, use Clang and LLD 20.1.8 at the Windows
@@ -76,8 +104,7 @@ Set `$arch` to `aarch64` on ARM64. Choose new export directories on each host.
 
 ```powershell
 $arch = "x86_64"
-cargo build --release --locked -p kamotsu
-python scripts/check-windows-release.py target/release/kamotsu.exe $arch --proof-inputs target/windows-inputs/$arch
+python scripts/check-windows-release.py target\makoto\bin\kamotsu.exe $arch --proof-inputs target/windows-inputs/$arch
 ```
 
 The gate uses temporary package copies and runs both builds and independent
@@ -219,7 +246,7 @@ descending to smaller indices, which cannot read that slot. The examples
 include a wrapping sum with a preserved tail. The full entry result of
 36 follows from [workspace_core](WorkspaceSource.lean).
 
-The [detached review tests](../../../crates/kamotsu/tests/reviews/windows.rs)
+The [detached review tests](../../../toolchain/package-tests/review-windows-release.sh)
 use separate copies with a two-reviewer policy. The PE audit continues to
 use the strict verifier's unreviewed rehearsal records. Export fresh Ofuda
 and Core files after any contract edit, even when the PE bytes are unchanged.
@@ -230,8 +257,7 @@ host architecture, PE layout, Ofuda, verifier records and common toolchain
 build before the first launch.
 
 ```powershell
-cargo build --locked -p makotoc -p kamotsu
-$env:KAMOTSU = (Resolve-Path target/debug/kamotsu.exe).Path
+$env:KAMOTSU = (Resolve-Path target\makoto\bin\kamotsu.exe).Path
 sh formal/native/windows/scheduler.sh native-io --architecture $arch --inputs target/windows-inputs/$arch
 ```
 
@@ -314,16 +340,18 @@ reject 337 changed clock cases and
 246 changed scheduler cases. These offline tests do not execute COFF code.
 
 ```powershell
-cargo build --locked -p makotoc -p kamotsu
-$env:KAMOTSU = (Resolve-Path target/debug/kamotsu.exe).Path
+$env:KAMOTSU = (Resolve-Path target\makoto\bin\kamotsu.exe).Path
 sh formal/native/windows/scheduler.sh --architecture x86_64
 sh formal/native/windows/scheduler.sh --architecture aarch64
 sh formal/native/windows/scheduler.sh machine --architecture x86_64
 sh formal/native/windows/scheduler.sh machine --architecture aarch64
 ```
 
+On a POSIX audit host, use the driver prepared for the
+[portable controls](#portable-self-hosted-controls).
+
 ```sh
-KAMOTSU="$PWD/target/debug/kamotsu" SCHEDULER_LEAN=required sh formal/native/windows/scheduler_cases/test.sh
+SCHEDULER_LEAN=required sh formal/native/windows/scheduler_cases/test.sh
 ```
 
 The [test process](scheduler.c) runs the production scheduler with a single
@@ -400,7 +428,7 @@ in-place permutation agrees with the integer formula and parallel
 column and diagonal operations of [RFC 9106 §3.6](https://www.rfc-editor.org/rfc/rfc9106.html#section-3.6).
 
 ```sh
-KAMOTSU="$PWD/target/release/kamotsu" sh formal/native/windows/provider_cases/test.sh
+KAMOTSU="$PWD/target/makoto/bin/kamotsu" sh formal/native/windows/provider_cases/test.sh
 ```
 
 The [test](provider_cases/test.sh) uses the pinned Lean and `leanchecker`.
@@ -831,7 +859,7 @@ run with `writeOutput` even if the program exits before using every response.
 ## Diagnostic writes
 
 The [comparison tests](comparison/test.sh) run offline on a POSIX host
-with Kamotsu, jq, xxd and shasum.
+with the [prepared driver](#portable-self-hosted-controls), jq, xxd and shasum.
 They use [diagnostic_cases](diagnostic_cases/src/main.mkt) to generate
 synthetic write schedules and check the 65 expected control modules for
 each architecture. The same package checks all 17 I/O expectations above
@@ -840,7 +868,7 @@ incorrect process observations. These tests use synthetic PE inputs.
 The native I/O command above still needs a local Windows export.
 
 ```sh
-KAMOTSU="$PWD/target/debug/kamotsu" sh formal/native/windows/comparison/test.sh
+sh formal/native/windows/comparison/test.sh
 ```
 
 The [diagnostic driver](write_sources/src/controls.mkt) starts at the linked PE entry
@@ -936,7 +964,7 @@ The terminal theorems hold after any number of ready waits. Run the unit
 suite with a C compiler, `xxd`, `shasum`, pinned Lean and its `leanchecker`.
 
 ```sh
-KAMOTSU="$PWD/target/release/kamotsu" sh formal/native/windows/tls_cases/test.sh
+KAMOTSU="$PWD/target/makoto/bin/kamotsu" sh formal/native/windows/tls_cases/test.sh
 ```
 
 On each Windows host the [probe](tls_probe.c) links the exact `tls.obj`

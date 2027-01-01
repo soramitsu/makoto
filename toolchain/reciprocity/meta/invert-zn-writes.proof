@@ -1,0 +1,41 @@
+; The physical push index is the current vector length. Keep it
+; separate from the loop variable, which can start above zero.
+(thm ZnWrites
+  (Pi word RwAddr A PdUnary pick CxMux start BiI value BiI limit BiI cap BiI
+      F RwAddr n BiI G RwAddr
+    (-> (ZnFill word A pick start value limit cap F n G)
+        (ZgWrites A BiZ cap pick F G)))
+  (fn word RwAddr A PdUnary pick CxMux start BiI value BiI limit BiI cap BiI
+      F RwAddr n BiI G RwAddr run (ZnFill word A pick start value limit cap F n G)
+      P JzSafe initial (P F)
+      store (Pi h RwAddr j BiI v MsWord
+        (-> (BiNat j) (BiLt j cap) (P h) (P (CxPut pick h (A j) v))))
+    (let state (fn i BiI k BiI h RwAddr (And (BiNat k) (P h)))
+      (run (P G) state
+        (pair (BiNat BiZ) (P F) (BiSelf BiZ) initial)
+        (fn i BiI k BiI h RwAddr prior (state i k h) more (BiLt i limit) room (IaRoom k cap)
+          (let U (CxPut pick h (A (IaAt k)) (word value))
+          (let live (left (BiLt (IaAt k) cap) (BiLe (BiS k) cap) (IaSafe k cap room))
+            (prior (state (BiS i) (BiS k) U)
+              (fn nat (BiNat k) old (P h)
+                (pair (BiNat (BiS k)) (P U) (PdNextNat k nat)
+                  (store h (IaAt k) (word value) nat live old)))))))
+        (fn i BiI done (state i n G) stop (Not (BiLt i limit))
+          (right (BiNat n) (P G) done))))))
+
+; A disjoint address keeps its initial value through all pushes.
+(thm ZnOther
+  (Pi word RwAddr A PdUnary pick CxMux start BiI value BiI limit BiI cap BiI
+      F RwAddr n BiI G RwAddr u BiI
+    (-> (CxPick pick) (Pi i BiI (-> (BiLt i cap) (BiNe u (A i))))
+        (ZnFill word A pick start value limit cap F n G)
+        (McWordEq (G u) (F u))))
+  (fn word RwAddr A PdUnary pick CxMux start BiI value BiI limit BiI cap BiI
+      F RwAddr n BiI G RwAddr u BiI mux (CxPick pick)
+      apart (Pi i BiI (-> (BiLt i cap) (BiNe u (A i))))
+      run (ZnFill word A pick start value limit cap F n G)
+    (ZnWrites word A pick start value limit cap F n G run
+      (fn h RwAddr (McWordEq (h u) (F u))) (RwId (F u))
+      (fn h RwAddr i BiI v MsWord nat (BiNat i) live (BiLt i cap) prior (McWordEq (h u) (F u))
+        (RwTrans (CxPut pick h (A i) v u) (h u) (F u)
+          (CxReadOther pick h (A i) v u mux (apart i live)) prior)))))

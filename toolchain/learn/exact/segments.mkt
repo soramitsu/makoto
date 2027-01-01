@@ -1,0 +1,228 @@
+use models::Node;
+use models::Term;
+// Cover a projection by the longest consecutive intervals that fit.
+// Equal projected observations must stay on the same side of every cut.
+use options::Config;
+
+const MAX_LEAVES: usize = 32;
+const MAX_TABLE: usize = 64;
+
+#[derive(Copy)]
+struct Piece { end: usize, root: usize }
+
+// Each internal cut belongs to the two adjacent formulas at its gap,
+// regardless of which cuts appear deeper in the balanced tree.
+fn balanced(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, w: &[BigInt], values: &[BigInt], parts: &[Piece],
+            first: usize, count: usize) -> Option<usize> uses alloc
+    decreases count
+{
+    if count == 1 {
+        let part = parts[first];
+        return Some(part.root);
+    }
+    let left = (count+1)/2;
+    let next = first+left;
+    let a = parts[next-1];
+    let b = parts[next];
+    let low = values[a.end-1];
+    let high = values[a.end];
+    let limit = match cuts::crossing(&nodes,&terms,&w,low,high,a.root,b.root) {
+        Some(v) => v, None => cuts::middle(low,high),
+    };
+    let below = balanced(&mut nodes,&mut terms,&w,&values,&parts,first,left)?;
+    let above = balanced(&mut nodes,&mut terms,&w,&values,&parts,next,count-left)?;
+    models::split(&mut nodes,&mut terms,&w,limit,low,high,below,above)
+}
+
+fn cover(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, w: &[BigInt], rows: &[BigInt], labels: &[BigInt], degree: usize,
+         config: &Config, step_size: usize) -> Option<usize> uses alloc {
+    let d = w.len();
+    let n = labels.len();
+    let mut values: Vec<BigInt> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut values,n) || !vec_try_reserve(&mut ids,n) { return None; }
+    for i in 0usize..n {
+        let x = cuts::dot(&w,&rows[i*d..(i+1)*d]);
+        vec_push(&mut values,x);
+        vec_push(&mut ids,i);
+    }
+    cuts::sort(&values,&mut ids);
+    if values[ids[0]] == values[ids[n-1]] { return None; }
+
+    // Arrange the observations once. Every candidate interval can now
+    // borrow contiguous rows, even during the exponential and binary probes.
+    let mut x: Vec<BigInt> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    let mut ordered: Vec<BigInt> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut x,rows.len()) || !vec_try_reserve(&mut y,n)
+        || !vec_try_reserve(&mut ordered,n) || !vec_try_reserve(&mut ends,n) { return None; }
+    for i in 0usize..n {
+        let id = ids[i];
+        for j in 0usize..d { vec_push(&mut x,rows[id*d+j]); }
+        vec_push(&mut y,labels[id]);
+        vec_push(&mut ordered,values[id]);
+        if i > 0 && ordered[i] != ordered[i-1] { vec_push(&mut ends,i); }
+    }
+    vec_push(&mut ends,n);
+    let mut parts: Vec<Piece> = vec_new();
+    if !vec_try_reserve(&mut parts,MAX_LEAVES) { return None; }
+    let mut start = 0usize;
+    let mut first = 0usize;
+    while start < n
+        decreases n-start
+    {
+        if parts.len() == MAX_LEAVES { return None; }
+        let mut best = first;
+        let mut root = fitting::within(&mut nodes,&mut terms,&x[start*d..ends[first]*d],d,
+                                       &y[start..ends[first]],degree,&config)?;
+        let mut step = step_size;
+        let mut bad = ends.len();
+        while best+1 < bad
+            decreases bad-best
+        {
+            let mut next = best+(bad-best)/2;
+            if bad == ends.len() {
+                next = if step < bad-best { best+step } else { bad-1 };
+            }
+            let end = ends[next];
+            let trial = fitting::within(&mut nodes,&mut terms,&x[start*d..end*d],d,&y[start..end],degree,&config);
+            match trial {
+                Some(id) => { best = next; root = id; },
+                None => { bad = next; },
+            }
+            if step <= usize::MAX/2 { step *= 2; }
+        }
+        start = ends[best];
+        first = best+1;
+        vec_push(&mut parts,Piece { end: start, root: root });
+    }
+    if parts.len() < 2 { return None; }
+    balanced(&mut nodes,&mut terms,&w,&ordered,&parts,0,parts.len())
+}
+
+fn valid(rows: &[BigInt], d: usize, labels: &[BigInt]) -> bool {
+    d > 0 && d <= 16 && labels.len() > 0 && rows.len()%d == 0 && rows.len()/d == labels.len()
+}
+
+pub fn search(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], d: usize, labels: &[BigInt],
+              config: &Config, found: &mut Vec<usize>) -> Option<()> uses alloc {
+    if !valid(&rows,d,&labels) { return None; }
+    let planes: Vec<usize> = vec_new();
+    let directions = cuts::directions(&nodes,&terms,&planes,d)?;
+    let limit = if d == 1 { 3usize } else if d <= 4 { 2usize } else { 1usize };
+    let initial = found.len();
+    for degree in 1usize..limit+1 {
+        let powers = features::terms(d,degree)?;
+        for i in 0usize..directions.len()/d {
+            let attempt = cover(&mut nodes,&mut terms,&directions[i*d..(i+1)*d],&rows,&labels,degree,&config,powers.len());
+            match attempt {
+                Some(id) => {
+                    if !vec_try_reserve(&mut found,1) { return None; }
+                    vec_push(&mut found,id);
+                },
+                None => {},
+            }
+        }
+        if found.len() > initial { break; }
+    }
+    Some(())
+}
+
+// The explicit table splits at the median distinct value on the axis
+// with the most distinct coordinates. Count observations only after
+// choosing the gap, since groups of equal coordinates need not be equal
+// in size. Constant labels collapse to a single leaf.
+fn partition(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], d: usize, labels: &[BigInt],
+             ids: &[usize], depth: usize) -> Option<usize> uses alloc
+    decreases depth
+{
+    if depth == 0 || ids.len() == 0 { return None; }
+    let n = ids.len();
+    let first = labels[ids[0]];
+    let mut same = true;
+    for i in 1usize..n {
+        if labels[ids[i]] != first { same = false; break; }
+    }
+    if same { return models::constant(&mut nodes,&mut terms,first); }
+    let mut axis = 0usize;
+    let mut best = 1usize;
+    let mut low = 0BigInt;
+    let mut high = 0BigInt;
+    let mut values: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut values,n) { return None; }
+    for i in 0usize..n { vec_push(&mut values,0); }
+    let mut order = [0usize;64];
+    let mut distinct = [0usize;64];
+    for j in 0usize..d {
+        for i in 0usize..n {
+            values[i] = rows[ids[i]*d+j];
+            order[i] = i;
+        }
+        cuts::sort(&values,&mut order[0..n]);
+        let mut count = 0usize;
+        for i in 0usize..n {
+            if i == 0 || values[order[i]] != values[order[i-1]] {
+                distinct[count] = order[i];
+                count += 1;
+            }
+        }
+        if count > best {
+            axis = j;
+            best = count;
+            low = values[distinct[count/2-1]];
+            high = values[distinct[count/2]];
+        }
+        if count == n { break; }
+    }
+    if best == 1 { return None; }
+    let mut left = [0usize;64];
+    let mut right = [0usize;64];
+    let mut l = 0usize;
+    let mut r = 0usize;
+    for i in 0usize..n {
+        let id = ids[i];
+        if rows[id*d+axis] < high { left[l] = id; l += 1; }
+        else { right[r] = id; r += 1; }
+    }
+    let below = partition(&mut nodes,&mut terms,&rows,d,&labels,&left[0..l],depth-1)?;
+    let above = partition(&mut nodes,&mut terms,&rows,d,&labels,&right[0..r],depth-1)?;
+    let mut w: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut w,d) { return None; }
+    for j in 0usize..d {
+        let value = if j == axis { 1BigInt } else { 0BigInt };
+        vec_push(&mut w,value);
+    }
+    models::split(&mut nodes,&mut terms,&w,cuts::middle(low,high),low,high,below,above)
+}
+
+pub fn table(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], d: usize, labels: &[BigInt])
+        -> Option<usize> uses alloc {
+    if !valid(&rows,d,&labels) || labels.len() > MAX_TABLE { return None; }
+    let mut ids = [0usize;64];
+    for i in 0usize..labels.len() { ids[i] = i; }
+    partition(&mut nodes,&mut terms,&rows,d,&labels,&ids[0..labels.len()],labels.len())
+}
+
+fn lookup() -> Option<()> uses alloc {
+    let rows: [BigInt;8] = [1,1,1,1,1,4,-6,8];
+    let labels: [BigInt;8] = [2,2,2,2,2,1,0,5];
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let id = table(&mut nodes,&mut terms,&rows,1,&labels)?;
+    let root = nodes[id];
+    assert root.low == 1 && root.high == 4 && root.limit == 3;
+    assert models::leaves(&nodes,&terms,id) == 4;
+    let config = options::defaults();
+    let attempt = models::score(&nodes,&terms,id,&rows,1,&labels,&config.range)?;
+    assert attempt.exact == 8;
+    let conflict: [BigInt;8] = [1,2,2,2,2,1,0,5];
+    assert table(&mut nodes,&mut terms,&rows,1,&conflict) == None;
+    assert table(&mut nodes,&mut terms,&rows,2,&labels) == None;
+    Some(())
+}
+
+#[test]
+fn table_splits_at_distinct_median_and_refuses_conflicting_duplicates() uses alloc {
+    assert lookup() == Some(());
+}

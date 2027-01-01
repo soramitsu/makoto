@@ -8,13 +8,17 @@
 # goals.json, outcomes.json and toolchain.json hold what its front end, its
 # goal generator and its proof checker had determined, and native.json the
 # record of its backend. For a directory in place of a file the answers are
-# those of the current crates/kamotsu/src/verify.rs, "expected a regular file".
+# those of crates/kamotsu/src/verify.rs at revision ffcb95ce7, "expected a
+# regular file".
 set -eu
 program=$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 mkdir "$2"
 cd "$2"
 work=$(pwd -P)
+# The shell of Git for Windows must not give the program another path than it
+# compares with.
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) work=$(cygpath -m -- "$work") ;; esac
 a=ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c
 b=1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca
 printf "[specification]\nreview_attestations = 2\nreviewers = ['ed25519:%s','ed25519:%s']\n" $a $b > two.toml

@@ -1,0 +1,239 @@
+
+// ---- What the term visitor refuses, and what it visits before -----------------------
+//
+// Appended to copies of np_lower.mkt by direct_constructor_refusal.sh.
+// `observe` lowers small terms whose operands are refused at different
+// depths, and compares the number of visits and the reason with the ones of
+// the independent model. So it sees which operand is visited first. `stops`
+// prints the kinds of term that are refused at once, and `probes` prints each
+// term with its visits, for the Lean model.
+
+// Every kind in the order of its name in the exported syntax, and whether
+// DirectConstructorRefusalSource.lean lists it. The refusal of an application
+// depends on its head.
+const NAMED: usize = 31;
+const TAGS: [u8; 179] = b"App BFalse BNot BTrue CDite CIte Const Ctor Dite Exists False Forall Hole Infix Int Ite Let ListLit Match Nat Neg NoneLit Not Proj SpecFn StructLit StructUpdate True Type Unit Var";
+const REFUSED: [u8; 31] = b"0000111111011001001101011110110";
+fn named_kind(i: usize) -> u64 {
+    let kinds: [u64; 31] = [APP,BFALSE,BNOT,BTRUE,CDITE,ob_term::CITE,CONST,CTOR,ob_term::DITE,EXISTS,FALSE,FORALL,ob_term::HOLE,INFIX,INT,ITE,LET,LIST,MATCH,ob_term::NAT,NEG,NONE,NOT,PROJ,SPECFN,STRUCT,UPDATE,TRUE,ob_term::TYPE,ob_term::UNIT,VAR];
+    kinds[i]
+}
+fn put_tag(i: usize) uses alloc, io {
+    let tags = ob_term::copy(&TAGS);
+    let mut at = 0usize;
+    let mut n = 0usize;
+    for j in 0usize..tags.len() {
+        if tags[j] != 32 { continue; }
+        if n == i { print_bytes(&tags[at..j]); return; }
+        n += 1;
+        at = j+1;
+    }
+    print_bytes(&tags[at..tags.len()]);
+}
+
+#[derive(Copy)]
+struct Seen { visits: usize, omits: bool }
+
+// Lower one term in an empty context, as a premise or as a term. The visits
+// before it count for the limit.
+fn seen(a: u64, before: usize, premise: bool, t: &mut Terms) -> Seen uses alloc {
+    let f = Formulas { list: vec_new(), cells: vec_new(), width: 1 };
+    let heads = np_map::new_table();
+    let bound = np_map::new_table();
+    let locals = np_map::new_table();
+    let mut s = Lower { f: f, heads: heads, next: vec_new(), bound: bound, locals: locals, values: vec_new(), columns: vec_new(), held: vec_new(), used: 0, lengths: vec_new(), terms: before, why: 0, omits: false };
+    let g = np_goal::new_goal(a);
+    let v = if premise { hypothesis(&mut s,&g,a,&mut t) } else { term(&mut s,&g,a,0,&mut t) };
+    Seen { visits: s.terms-before, omits: v.kind == NOTHING && s.omits }
+}
+
+// A term of kind i with operands that are refused after one visit.
+fn sample(i: usize, t: &mut Terms) -> u64 uses alloc {
+    let x = ob_term::cst(b"unused",&mut t);
+    let k = named_kind(i);
+    if k == INT || k == ob_term::NAT { let digits = name(b"7",&mut t); return ob_term::mk1(k,digits,&mut t); }
+    if k == VAR { let own = ob_term::binder(b"x",&mut t); return ob_term::var(own,&mut t); }
+    if k == CONST { return x; }
+    if k == NOT || k == NEG || k == BNOT { return ob_term::mk1(k,x,&mut t); }
+    if k == INFIX { return ob_term::infix(EQ,x,x,&mut t); }
+    if k == TRUE || k == FALSE || k == BTRUE || k == BFALSE || k == ob_term::UNIT || k == ob_term::TYPE || k == ob_term::HOLE { return ob_term::leaf(k,&mut t); }
+    ob_term::mk4(k,x,x,x,x,&mut t)
+}
+
+// Terms in groups that begin with their visits, or with 0 for a term that is
+// not refused as unsupported.
+fn probe_list(t: &mut Terms) -> Vec<u64> uses alloc {
+    let near = ob_term::cst(b"unused",&mut t);
+    let far = ob_term::not(near,&mut t);
+    let int_c = ob_term::leaf(INT_C,&mut t);
+    let id = ob_term::binder(b"y",&mut t);
+    let mut out: Vec<u64> = vec_new();
+    let mut n = 0u64;
+    // The first operand is refused after one visit and the others after two.
+    for op in 0u64..15 { let a = ob_term::infix(op,near,far,&mut t); push(&mut out,2); push(&mut out,a); }
+    let mut two: Vec<u64> = vec_new();
+    let bind = ob_term::mk4(LET,id,int_c,near,far,&mut t);
+    push(&mut two,bind);
+    let not = ob_term::mk1(NOT,near,&mut t);
+    push(&mut two,not);
+    let bnot = ob_term::mk1(BNOT,near,&mut t);
+    push(&mut two,bnot);
+    let neg = ob_term::mk1(NEG,near,&mut t);
+    push(&mut two,neg);
+    let decide = ob_term::call1(b"decide",near,&mut t);
+    push(&mut two,decide);
+    let to_bool = ob_term::call1(b"Makoto.toBool",near,&mut t);
+    push(&mut two,to_bool);
+    let length = ob_term::call1(b"Makoto.Seq.len",near,&mut t);
+    push(&mut two,length);
+    let update = ob_term::call3(b"Makoto.Seq.update",near,far,far,&mut t);
+    push(&mut two,update);
+    let pushed = ob_term::call2(b"Makoto.Seq.push",near,far,&mut t);
+    push(&mut two,pushed);
+    let concat = ob_term::call2(b"Makoto.Seq.concat",near,far,&mut t);
+    push(&mut two,concat);
+    for i in 0usize..two.len() { push(&mut out,2); push(&mut out,two[i]); }
+    // Applications that are refused as they stand, also a known head with
+    // another number of operands.
+    let mut one: Vec<u64> = vec_new();
+    let other = ob_term::call1(b"unused",far,&mut t);
+    push(&mut one,other);
+    let pair = ob_term::call2(b"decide",near,near,&mut t);
+    push(&mut one,pair);
+    let couple = ob_term::call2(b"Makoto.toBool",near,near,&mut t);
+    push(&mut one,couple);
+    let module = name(b"audit",&mut t);
+    let head_term = ob_term::mk2(SPECFN,module,module,&mut t);
+    let arguments = [near];
+    let function = ob_term::app(head_term,&arguments,&mut t);
+    push(&mut one,function);
+    for i in 0usize..one.len() { push(&mut out,1); push(&mut out,one[i]); }
+    for i in 0usize..NAMED { if REFUSED[i] == 49 { let a = sample(i,&mut t); push(&mut out,1); push(&mut out,a); } }
+    // A sequence operation with another number of operands is a type error,
+    // and supported terms are no refusal at all.
+    let mut none: Vec<u64> = vec_new();
+    let lengths = ob_term::call2(b"Makoto.Seq.len",near,near,&mut t);
+    push(&mut none,lengths);
+    let updates = ob_term::call1(b"Makoto.Seq.update",near,&mut t);
+    push(&mut none,updates);
+    let pushes = ob_term::call1(b"Makoto.Seq.push",near,&mut t);
+    push(&mut none,pushes);
+    let concats = ob_term::call1(b"Makoto.Seq.concat",near,&mut t);
+    push(&mut none,concats);
+    let yes = ob_term::yes(&mut t);
+    push(&mut none,yes);
+    let seven = ob_term::num(7,&mut t);
+    push(&mut none,seven);
+    let empty = ob_term::mk1(LIST,int_c,&mut t);
+    push(&mut none,empty);
+    for i in 0usize..none.len() { push(&mut out,0); push(&mut out,none[i]); }
+    // Chains up to the depth limit and one longer.
+    let mut chain = near;
+    for depth in 1u64..130 {
+        chain = ob_term::not(chain,&mut t);
+        if depth == 1 || depth == 5 || depth == 128 { push(&mut out,depth+1); push(&mut out,chain); }
+        if depth == 129 { push(&mut out,0); push(&mut out,chain); }
+    }
+    out
+}
+
+// None is an error of the fixture.
+pub fn observe() -> Option<bool> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    for i in 0usize..NAMED {
+        let a = sample(i,&mut t);
+        let x = seen(a,0,false,&mut t);
+        if named_kind(i) != APP && (x.omits && x.visits == 1) != (REFUSED[i] == 49) { return Some(false); }
+    }
+    let list = probe_list(&mut t);
+    let mut i = 0usize;
+    while i < list.len() {
+        let a = list[i+1];
+        for k in 0usize..2 {
+            let x = seen(a,0,k == 1,&mut t);
+            if x.omits != (list[i] != 0) || x.omits && x.visits as u64 != list[i] { return Some(false); }
+        }
+        i += 2;
+    }
+    // The last visit within the limit, and one more.
+    let near = ob_term::cst(b"unused",&mut t);
+    let last = seen(near,MAX_TERMS-1,false,&mut t);
+    let over = seen(near,MAX_TERMS,false,&mut t);
+    Some(last.omits && !over.omits)
+}
+
+pub fn stops() -> Option<()> uses alloc, io {
+    let mut t = ob_term::new_terms()?;
+    print_str("-- Generated by running the term visitor of toolchain/nativeproof on each kind of term.\n");
+    print_str("namespace NativeProof.DirectConstructorRefusalSource\ndef stops : List String := [");
+    let mut some = false;
+    for i in 0usize..NAMED {
+        let a = sample(i,&mut t);
+        let x = seen(a,0,false,&mut t);
+        if named_kind(i) == APP || !x.omits || x.visits != 1 { continue; }
+        if some { print_str(","); }
+        some = true;
+        print_str("\"");
+        put_tag(i);
+        print_str("\"");
+    }
+    print_str("]\nend NativeProof.DirectConstructorRefusalSource\n");
+    Some(())
+}
+
+// The exported syntax of a probe. The model reads the constructor, the
+// operands and the name of a constant, and nothing else.
+fn wire(a: u64, t: &Terms) -> Option<()> uses alloc, io {
+    let k = kind(&t,a);
+    let mut i = 0usize;
+    while named_kind(i) != k { i += 1; }
+    print_str("[\"");
+    put_tag(i);
+    print_str("\"");
+    if k == CONST {
+        let id = arg(&t,a,0) as usize;
+        print_str(",\"");
+        print_bytes(&t.names.bytes[t.names.starts[id]..t.names.starts[id+1]]);
+        print_str("\"");
+    } else if k == NOT || k == BNOT || k == NEG {
+        print_str(",");
+        wire(arg(&t,a,0),&t)?;
+    } else if k == INFIX {
+        print_str(",null,");
+        wire(arg(&t,a,1),&t)?;
+        print_str(",");
+        wire(arg(&t,a,2),&t)?;
+    } else if k == LET {
+        print_str(",null,null,");
+        wire(arg(&t,a,2),&t)?;
+        print_str(",");
+        wire(arg(&t,a,3),&t)?;
+    } else if k == APP {
+        print_str(",");
+        wire(arg(&t,a,0),&t)?;
+        print_str(",[");
+        for j in 1usize..count(&t,a) {
+            if j > 1 { print_str(","); }
+            wire(arg(&t,a,j),&t)?;
+        }
+        print_str("]");
+    }
+    print_str("]");
+    Some(())
+}
+
+pub fn probes() -> Option<()> uses alloc, io {
+    let mut t = ob_term::new_terms()?;
+    let list = probe_list(&mut t);
+    let mut i = 0usize;
+    while i < list.len() {
+        let x = seen(list[i+1],0,true,&mut t);
+        print_str("[");
+        if x.omits { print_uint(x.visits as u64); } else { print_str("null"); }
+        print_str(",");
+        wire(list[i+1],&t)?;
+        print_str("]\n");
+        i += 2;
+    }
+    Some(())
+}

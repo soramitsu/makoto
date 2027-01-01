@@ -1,0 +1,172 @@
+// Fit a checked teacher. One cache spans all attempts. Each new error
+// budget starts with the same observations and its own probe allowance.
+use cert_text::put;
+use image::Image;
+use lex_collect::Plan;
+use lex_observed::Data;
+use lex_observed::Fit;
+use lex_observed::Miss;
+use lex_oracle::Oracle;
+use lex_oracle::Usage;
+use lex_queries::Training;
+use lex_request::Request;
+use models::Node;
+use models::Term;
+use options::Config;
+use search::Candidate;
+
+const STALLS: usize = 3;
+
+pub struct Learned {
+    pub fit: Fit,
+    pub sampling: usize,
+    pub size: usize,
+    pub usage: Usage,
+    pub boundary_queries: usize,
+    pub exhausted: bool,
+}
+
+// Partition before adding a single counterexample. Its neighbors may
+// themselves have failed, and must still count as independent failures.
+fn validate(o: &mut Oracle, p: &Image, plan: &mut Plan, xs: &mut Vec<BigInt>, ys: &mut Vec<BigInt>, t: &mut Training,
+            d: &Data, nodes: &[Node], terms: &[Term], winners: &[Candidate], limit: BigInt,
+            held: &[usize], problem: &mut Vec<u8>) -> Option<usize> uses alloc,io {
+    let mut bad: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut bad,held.len()) { return None; }
+    for i in 0usize..held.len() {
+        let good = lex_observed::fits(&d,&xs,&ys,&nodes,&terms,&winners,limit,held[i])?;
+        if !good { vec_push(&mut bad,held[i]); }
+    }
+    for i in 0usize..bad.len() {
+        lex_queries::add(&mut t,bad[i])?;
+        lex_queries::neighbors(&mut o,&p,&mut plan,&mut xs,&mut ys,&mut t,bad[i],&mut problem)?;
+    }
+    Some(bad.len())
+}
+
+// Recompute each candidate's training score after the boundary probes.
+// The joint score counts exact rows, not exact output coordinates.
+fn rescore(d: &Data, xs: &[BigInt], ys: &[BigInt], nodes: &[Node], terms: &[Term], winners: &mut [Candidate],
+           train: &[usize], before: usize) -> Option<()> {
+    for k in 0usize..winners.len() {
+        let mut candidate = winners[k];
+        let mut s = candidate.score;
+        let range = d.ranges[k];
+        for i in before..train.len() {
+            let at = train[i]*d.width;
+            let raw = models::predict(&nodes,&terms,candidate.root,&xs[at..at+d.width])?;
+            let y = ys[train[i]*winners.len()+k];
+            let error = domain::abs(domain::clamp(&range,raw)-y);
+            if error == 0 { s.exact += 1; }
+            if error > s.max_error { s.max_error = error; }
+            s.total_error += error;
+        }
+        candidate.score = s;
+        winners[k] = candidate;
+    }
+    Some(())
+}
+
+fn constants(p: &Image, q: &Request, id: usize) -> Option<Vec<BigInt>> uses alloc {
+    if q.inputs.len() == 0 { return lex_anchors::constants(&p,id as u64); }
+    let empty: Vec<BigInt> = vec_new();
+    Some(empty)
+}
+
+pub fn settle(p: &Image, q: &Request, xs: &mut Vec<BigInt>, ys: &mut Vec<BigInt>,
+              forest: &mut Vec<Node>, weights: &mut Vec<Term>, choices: &mut Vec<Candidate>,
+              problem: &mut Vec<u8>) -> Option<Learned> uses alloc,env,fs,io {
+    let mut o = lex_oracle::start(&p,&q.item,16,8,&mut problem)?;
+    let d = lex_observed::layout(o.f.inputs.len(),o.f.outputs.len(),0,&o.f.outputs)?;
+    let anchors = constants(&p,&q,o.f.id)?;
+    if choices.len() != 0 || forest.len() != 0 || weights.len() != 0
+        || xs.len() != 0 || ys.len() != 0 { return None; }
+    let mut plan = lex_collect::prepare(&mut o,&p,&q,&anchors,&mut xs,&mut ys,&mut problem)?;
+    let size = plan.train.len()+plan.held.len();
+    let full = plan.sampling == lex_collect::EXHAUSTIVE;
+    let unrestricted = q.bounds.len() == 0 && q.inputs.len() == 0;
+    let mut boolean = true;
+    for k in 0usize..d.types.len() { if d.types[k] != leval_types::BOOL { boolean = false; } }
+    let mut miss = Miss { family: q.family, rows: 0, budget: q.max_error };
+    for trial in 0usize..lex_observed::ATTEMPTS {
+        let limit = miss.budget;
+        let mut t = lex_queries::initial(&plan)?;
+        let mut stalls = 0usize;
+        let mut failures = 0usize;
+        for round in 0usize..lex_observed::ROUNDS+1 {
+            // The final pass measures the miss on every training row
+            // accumulated so far. It cannot publish another candidate.
+            let final_pass = round == lex_observed::ROUNDS;
+            let config = Config { family: q.family, accurate: q.accurate || final_pass,
+                                  range: d.ranges[0], max_error: if final_pass { 0BigInt } else { limit } };
+            let mut nodes: Vec<Node> = vec_new();
+            let mut terms: Vec<Term> = vec_new();
+            let mut winners: Vec<Candidate> = vec_new();
+            let retry = !final_pass && stalls < STALLS && t.remaining != 0;
+            let mut rows: Vec<BigInt> = vec_new();
+            let columns = lex_observed::fit_columns(&d,&xs,&ys,&t.ids,&config,
+                full && !final_pass,retry,&mut rows,&mut nodes,&mut terms,&mut winners,&mut problem)?;
+            let worst = columns.miss;
+            if worst.budget != 0 || final_pass {
+                if retry {
+                    stalls += 1;
+                    let more = lex_queries::stalled(&mut o,&p,&mut plan,&mut xs,&mut ys,&mut t,&columns.missing,&mut problem)?;
+                    // A last-round training miss already has a measured
+                    // error. Only a failed validation needs the final fit.
+                    if more && round+1 < lex_observed::ROUNDS { continue; }
+                }
+                miss = worst;
+                if miss.budget <= limit { miss.budget = limit+1; }
+                break;
+            }
+            let before = t.ids.len();
+            lex_queries::boundaries(&mut o,&p,&mut plan,&mut xs,&mut ys,&mut t,&d,&rows,limit,
+                                    &nodes,&terms,&winners,&mut problem)?;
+            rescore(&d,&xs,&ys,&nodes,&terms,&mut winners,&t.ids,before)?;
+            let mut settled = true;
+            for k in 0usize..winners.len() {
+                let c = winners[k];
+                let s = c.score;
+                if s.max_error > limit || (d.types[k] == leval_types::BOOL && s.max_error != 0) {
+                    settled = false;
+                    break;
+                }
+            }
+            if !settled { continue; }
+            let mut held: Vec<usize> = vec_new();
+            if plan.sampling == lex_collect::GENERATED {
+                lex_collect::validation(&mut o,&p,&mut plan,round,&anchors,&mut xs,
+                                        &mut ys,&t.ids,&mut held,&mut problem)?;
+            } else {
+                // An adaptive probe can reach a supplied holdout point.
+                // Never count it again as independent validation.
+                if !vec_try_reserve(&mut held,plan.held.len()) { return None; }
+                for i in 0usize..plan.held.len() {
+                    if !lex_queries::includes(&t,plan.held[i]) { vec_push(&mut held,plan.held[i]); }
+                }
+            }
+            let bad = validate(&mut o,&p,&mut plan,&mut xs,&mut ys,&mut t,&d,&nodes,&terms,&winners,
+                               limit,&held,&mut problem)?;
+            if bad != 0 { failures += bad; continue; }
+            if trial != 0 {
+                let text = lex_miss::reason(q.max_error,q.family,size,miss.family,miss.rows,limit,
+                                            &nodes,&terms,&winners,t.ids.len(),unrestricted);
+                put(&mut problem,&text);
+                return None;
+            }
+            let fit = lex_observed::finish(&d,&xs,&ys,&t.ids,&held,round+1,failures,&nodes,&terms,
+                                           &winners,&mut forest,&mut weights,&mut choices)?;
+            let learned = Learned { fit: fit, sampling: plan.sampling, size: size, usage: o.usage,
+                boundary_queries: t.boundary, exhausted: t.exhausted };
+            return Some(learned);
+        }
+        if boolean { break; }
+    }
+    let empty_nodes: Vec<Node> = vec_new();
+    let empty_terms: Vec<Term> = vec_new();
+    let empty_choices: Vec<Candidate> = vec_new();
+    let reason = lex_miss::reason(q.max_error,q.family,size,miss.family,miss.rows,miss.budget,
+                                  &empty_nodes,&empty_terms,&empty_choices,0,unrestricted);
+    put(&mut problem,&reason);
+    None
+}

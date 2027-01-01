@@ -129,6 +129,110 @@ fn direct(net: &[u64], width: usize, nodes: usize, edges: usize) -> bool {
     zero || eye
 }
 
+// data::valid bounds both counts by 4096. Since m = n * fanout,
+// no sender exceeding its share means every sender has exactly that share.
+fn uniform_senders(g: &[u64], n: usize, m: usize) -> bool {
+    if m == 0 || n == 1 { return true; }
+    if m%n != 0 { return false; }
+    let fanout = (m/n) as u16;
+    let mut sent = [0u16;4096];
+    for e in 0usize..m {
+        let src = (g[4+n+2*e]&65535) as usize;
+        sent[src] += 1;
+        if sent[src] > fanout { return false; }
+    }
+    true
+}
+
+// For nonnegative integer weights, clipping before addition or
+// multiplication cannot change the final clipped sum. With uniform
+// outdegree each layer sends the pooled state exactly fanout times,
+// even if all messages arrive at one vertex.
+fn pool_layer(g: &[u64], net: &[u64], ctx: &mut [u8]) -> bool {
+    let depth = net[360] as usize;
+    let nodes = net[357] as usize;
+    let edges = net[358] as usize;
+    let width = ctx.len();
+    for i in 0usize..width {
+        for k in 0usize..depth {
+            let layer = 64+36*k;
+            if net[layer+32+i] < 255 { return false; }
+            for j in 0usize..width {
+                let at = layer+4*i+j;
+                if net[at] < 255 || net[at+16] < 255 { return false; }
+            }
+        }
+        for j in 0usize..nodes { if net[8*i+j] < 255 { return false; } }
+        for j in 0usize..edges { if net[32+8*i+j] < 255 { return false; } }
+    }
+    let n = g[0] as usize;
+    let m = g[1] as usize;
+    if depth > 1 && !uniform_senders(&g,n,m) { return false; }
+    let mut local = [0u64;4];
+    let mut incoming = [0u64;4];
+    for c in 0usize..width {
+        let mut self_used = depth > 1;
+        let mut messages = depth > 1;
+        if depth == 1 {
+            for i in 0usize..width {
+                if net[64+4*i+c] != 255 { self_used = true; }
+                if net[80+4*i+c] != 255 { messages = true; }
+            }
+        }
+        for j in 0usize..nodes {
+            let w = net[8*c+j]-255;
+            if w == 0 { continue; }
+            let shift = (8*j) as u32;
+            if self_used && local[c] < 255 {
+                for v in 0usize..n {
+                    local[c] += w*((g[4+v] >> shift)&255);
+                    if local[c] >= 255 { break; }
+                }
+            }
+            // A single layer also supports unequal sender counts.
+            if depth == 1 && messages && incoming[c] < 255 {
+                for e in 0usize..m {
+                    let src = (g[4+n+2*e]&65535) as usize;
+                    incoming[c] += w*((g[4+src] >> shift)&255);
+                    if incoming[c] >= 255 { break; }
+                }
+            }
+        }
+        if !messages { continue; }
+        for j in 0usize..edges {
+            let w = net[32+8*c+j]-255;
+            if w == 0 || incoming[c] >= 255 { continue; }
+            let shift = (8*j) as u32;
+            for e in 0usize..m {
+                incoming[c] += w*((g[5+n+2*e] >> shift)&255);
+                if incoming[c] >= 255 { break; }
+            }
+        }
+    }
+    // For multiple layers incoming holds only the fixed edge offsets.
+    // A projection stops at the first saturation (at most 254 + 2*255).
+    let fanout = if depth == 1 { 0u64 } else { g[1]/g[0] };
+    for k in 0usize..depth {
+        let layer = 64+36*k;
+        let mut message = [0u64;4];
+        for c in 0usize..width {
+            message[c] = clip((fanout*local[c]+incoming[c]) as i64) as u64;
+        }
+        for i in 0usize..width {
+            let mut sum = g[0]*(net[layer+32+i]-255);
+            for c in 0usize..width {
+                let at = layer+4*i+c;
+                sum += (net[at]-255)*local[c]+(net[at+16]-255)*message[c];
+            }
+            ctx[i] = clip(sum as i64);
+        }
+        if k+1 < depth {
+            for c in 0usize..width { local[c] = ctx[c] as u64; }
+        }
+    }
+    true
+}
+
 pub fn pool(g: &[u64], net: &[u64], ctx: &mut [u8]) -> bool uses alloc {
     if !graph_valid(&net) || ctx.len() != net[359] as usize { return false; }
     let nodes = net[357] as usize;
@@ -159,10 +263,13 @@ pub fn pool(g: &[u64], net: &[u64], ctx: &mut [u8]) -> bool uses alloc {
         }
         return true;
     }
-    // Signed projections and later layers need every vertex state.
+    // Keep the original reservation and its failure result even when
+    // pooling can skip filling the workspace.
     let size = 8*n+4*m;
     let mut work: Vec<u64> = vec_new();
     if !vec_try_reserve(&mut work,size) { return false; }
+    if pool_layer(&g,&net,&mut ctx) { return true; }
+    // Signed terms or unequal fanout across layers need vertex states.
     for i in 0usize..size { vec_push(&mut work,0u64); }
     network::propagate(&g,&net,&mut work,true);
     for i in 0usize..n {

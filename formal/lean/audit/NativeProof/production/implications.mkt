@@ -1,0 +1,73 @@
+// Run the implication pass of np_context.mkt on seven small goals:
+//   implications
+// The premises keep their order, and the consequences follow them in the
+// order of the implications. A premise is a term by its address. Two cases
+// stand at the limit of 128 premises.
+use ob_term::IMP;
+use ob_term::OR;
+use ob_term::Terms;
+use ob_term::infix;
+use ob_term::push;
+
+fn check(given: &[u64], expected: &[u64], t: &Terms) -> bool uses alloc {
+    let mut g = np_goal::new_goal(1);
+    np_map::append(&mut g.hyps,&given);
+    np_context::apply_implications(&mut g,&t);
+    if g.hyps.len() != given.len() + expected.len() { return false; }
+    for i in 0usize..given.len() { if g.hyps[i] != given[i] { return false; } }
+    for i in 0usize..expected.len() { if g.hyps[given.len()+i] != expected[i] { return false; } }
+    true
+}
+
+fn atom(text: &[u8], t: &mut Terms) -> u64 uses alloc {
+    let b = ob_term::binder(&text,&mut t);
+    ob_term::var(b,&mut t)
+}
+
+fn run() -> Option<usize> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    let a = atom(b"a",&mut t);
+    let b = atom(b"b",&mut t);
+    let c = atom(b"c",&mut t);
+    let first = infix(IMP,a,b,&mut t);
+    let second = infix(IMP,b,c,&mut t);
+    let either = infix(OR,a,b,&mut t);
+    let none: Vec<u64> = vec_new();
+    let one = [b];
+    let two = [b, c];
+    let case1 = [a, first, second, first];
+    if !check(&case1,&two,&t) { return None; }
+    let case2 = [a, second, first];
+    if !check(&case2,&one,&t) { return None; }
+    let case3 = [first, second];
+    if !check(&case3,&none,&t) { return None; }
+    let case4 = [a, b, first];
+    if !check(&case4,&none,&t) { return None; }
+    let case5 = [a, either];
+    if !check(&case5,&none,&t) { return None; }
+    for size in 127usize..129 {
+        let mut given: Vec<u64> = vec_new();
+        for i in 2usize..size { push(&mut given,a); }
+        push(&mut given,first);
+        push(&mut given,second);
+        let ok = if size == 127 { check(&given,&one,&t) } else { check(&given,&none,&t) };
+        if !ok { return None; }
+    }
+    Some(7)
+}
+
+fn main() -> u8 uses alloc, io {
+    let done = run();
+    match done {
+        Some(n) => {
+            print_bytes(b"Checked ");
+            print_uint(n as u64);
+            print_bytes(b" cases of the production pass including two exits at the limit and an absent antecedent.\n");
+            0
+        },
+        None => {
+            eprint_bytes(b"implications: another result\n");
+            1
+        },
+    }
+}

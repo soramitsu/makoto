@@ -40,18 +40,20 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
     Some(data)
 }
 
-// makotoc and core-obligations put one line end after their JSON.
-fn without_line_end(text: &[u8]) -> Vec<u8> uses alloc {
-    if text.len() > 0 && text[text.len() - 1] == 10 { return cert_text::copy(&text[0..text.len() - 1]); }
-    cert_text::copy(&text)
-}
-
 fn read_input() -> Vec<u8> uses alloc, io {
     let mut out: Vec<u8> = vec_new();
     while true {
         match read_byte() { Some(b) => { cert_text::byte(&mut out, b); }, None => { break; }, }
     }
     out
+}
+
+// Both emit-core and core-obligations print a line feed after the JSON.
+// Accept the raw document or that single terminator. The canonical
+// readers must still see every other byte, including any extra space.
+fn document_end(data: &[u8]) -> usize {
+    if data.len() > 0 && data[data.len() - 1] == 10 { return data.len() - 1; }
+    data.len()
 }
 
 fn decode(text: &[u8]) -> Option<Image> uses alloc {
@@ -322,6 +324,18 @@ fn measure(g: &Goals, p: &Image, text: &[u8], core: &Core, linked: &[u8], policy
     true
 }
 
+fn inspect(text: &[u8], report: &[u8], linked: &[u8], policy_path: &[u8], detailed: bool) -> Option<bool> uses alloc, fs, io {
+    let problem = cert_json::utf8_problem(&text);
+    if problem.len() > 0 { complain(b"unreadable Core program: ", &problem); return Some(false); }
+    let p = decode(&text)?;
+    let mut core = rel_core::empty();
+    if !rel_core::open(&text, &mut core) { return None; }
+    let inventory = read_input();
+    let mut g = empty();
+    if !goals(&report, &inventory, &mut g) { return Some(false); }
+    Some(measure(&g, &p, &text, &core, &linked, &policy_path, detailed))
+}
+
 fn work() -> Option<bool> uses alloc, env, fs, io {
     let core_path = path_argument(1)?;
     let report_path = path_argument(2)?;
@@ -334,25 +348,15 @@ fn work() -> Option<bool> uses alloc, env, fs, io {
         if !is(&flag, b"--open-goals") || os_arg(6, &mut tail) != -2 { return None; }
         detailed = true;
     }
-    let core_file = read_file(&core_path)?;
-    let report_file = read_file(&report_path)?;
-    let text = without_line_end(&core_file);
-    let report = without_line_end(&report_file);
+    let text = read_file(&core_path)?;
+    let report = read_file(&report_path)?;
     let linked = read_file(&linked_path)?;
-    let problem = cert_json::utf8_problem(&text);
-    if problem.len() > 0 { complain(b"unreadable Core program: ", &problem); return Some(false); }
-    let p = decode(&text)?;
-    let mut core = rel_core::empty();
-    if !rel_core::open(&text, &mut core) { return None; }
-    let inventory = read_input();
-    let mut g = empty();
-    if !goals(&report, &inventory, &mut g) { return Some(false); }
-    Some(measure(&g, &p, &text, &core, &linked, &policy_path, detailed))
+    inspect(&text[0..document_end(&text)], &report[0..document_end(&report)], &linked, &policy_path, detailed)
 }
 
 fn main() -> u8 uses alloc, env, fs, io {
     match work() {
         Some(good) => { return if good { 0u8 } else { 1u8 }; }
-        None => { complain(b"usage: inspect CORE GOALS LINKED POLICY [--open-goals] < INVENTORY", b""); return 2; }
+        None => { complain(b"cannot read these files. usage: inspect CORE GOALS LINKED POLICY [--open-goals] < INVENTORY", b""); return 2; }
     }
 }

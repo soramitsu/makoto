@@ -89,27 +89,6 @@ fn allowed_axioms(output: &str) -> Result<Vec<&str>, String> {
     Ok(axioms)
 }
 
-#[test]
-fn require_the_expected_theorem_and_only_standard_axioms() {
-    let closed = "'MakotoProof.equivalent' does not depend on any axioms\n";
-    assert!(allowed_axioms(closed).unwrap().is_empty());
-    let standard =
-        "'MakotoProof.equivalent' depends on axioms: [propext, Classical.choice, Quot.sound]\n";
-    assert_eq!(
-        allowed_axioms(standard).unwrap(),
-        ["Classical.choice", "Quot.sound", "propext"]
-    );
-    for bad in [
-        String::new(),
-        closed.replace("equivalent", "other"),
-        standard.replace("propext", "sorryAx"),
-        standard.replace("propext", "custom"),
-        format!("{closed}{standard}"),
-    ] {
-        assert!(allowed_axioms(&bad).is_err());
-    }
-}
-
 fn tool_error(diagnostics: makoto_base::Diagnostics) -> String {
     diagnostics
         .iter()

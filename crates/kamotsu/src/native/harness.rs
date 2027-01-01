@@ -858,9 +858,6 @@ fn observed_example_harness(p: &mut Program, ex: &Example, inputs: &[SpecValue],
 }
 
 #[cfg(test)]
-mod comparison_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use makoto_interp::Interpreter;

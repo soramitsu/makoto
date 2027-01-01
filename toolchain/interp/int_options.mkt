@@ -43,6 +43,46 @@ fn refuse(o: &mut Options, a: &[u8], b: &[u8], c: &[u8]) -> u64 uses alloc {
     REFUSED
 }
 
+// `No such file or directory (os error 2)`: what the system says of an error
+// of a file operation. A few numbers differ between macOS and Linux.
+pub fn put_reason(out: &mut Vec<u8>, code: i64) uses alloc {
+    let n = (0-code) as u64;
+    if n == 1 { put(&mut out,b"Operation not permitted "); }
+    else if n == 2 { put(&mut out,b"No such file or directory "); }
+    else if n == 5 { put(&mut out,b"Input/output error "); }
+    else if n == 12 { put(&mut out,b"Cannot allocate memory "); }
+    else if n == 13 { put(&mut out,b"Permission denied "); }
+    else if n == 17 { put(&mut out,b"File exists "); }
+    else if n == 20 { put(&mut out,b"Not a directory "); }
+    else if n == 21 { put(&mut out,b"Is a directory "); }
+    else if n == 22 { put(&mut out,b"Invalid argument "); }
+    else if n == 24 { put(&mut out,b"Too many open files "); }
+    else if n == 27 { put(&mut out,b"File too large "); }
+    else if n == 28 { put(&mut out,b"No space left on device "); }
+    else if n == 30 { put(&mut out,b"Read-only file system "); }
+    else if n == 36 || n == 63 { put(&mut out,b"File name too long "); }
+    else if is_link(code) { put(&mut out,b"Too many levels of symbolic links "); }
+    put(&mut out,b"(os error ");
+    int_heap::put_word(&mut out,n);
+    put(&mut out,b")");
+}
+
+// A file is opened without following a link in its last component.
+pub fn is_link(code: i64) -> bool { code == -40 || code == -62 }
+
+fn unreadable(o: &mut Options, path: &[u8], code: i64) -> u64 uses alloc, fs {
+    let mut why = code;
+    // A directory opens but is not a regular file.
+    if code == -22 {
+        let h = os_open(&path,path.len(),2);
+        if h > 0 { why = -21; let closed = os_close(h); }
+    }
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b": ");
+    put_reason(&mut text,why);
+    refuse(&mut o,b"cannot read the world file ",&path,&text)
+}
+
 fn world_error(o: &mut Options, what: &[u8]) -> u64 uses alloc {
     put(&mut o.message,b"world file ");
     put(&mut o.message,&o.world_path);
@@ -153,7 +193,7 @@ pub fn accept(o: &mut Options, flag: &[u8], value: &[u8]) -> u64 uses alloc, fs 
         put(&mut o.world_path,&value);
         let world = match std::file_snapshot::read(&value,16777216) {
             Ok(b) => b,
-            Err(_) => { return refuse(&mut o,b"cannot read the world file ",&value,b""); },
+            Err(e) => { return unreadable(&mut o,&value,e); },
         };
         return read_world(&mut o,&world);
     }

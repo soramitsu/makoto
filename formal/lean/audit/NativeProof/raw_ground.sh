@@ -15,11 +15,11 @@ for flag in "$@"; do
     esac
 done
 setup
-"$GROUND_EVAL" raw "$root" "$data" > "$work/RawGroundSource.lean"
+ground_model 1 > "$work/RawGroundSource.lean"
 if (( cases )); then
     ground_observer raw
     observe_ground raw > "$work/RawGroundCases.lean"
-    changed_grounds raw "$work/RawGroundCases.lean" 7
+    changed_grounds raw "$work/RawGroundCases.lean" 8
 fi
 publish RawGroundSource.lean
 if (( cases )); then

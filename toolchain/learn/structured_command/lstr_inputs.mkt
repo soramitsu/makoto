@@ -1,0 +1,347 @@
+// Directed graphs from --inputs or --samples, as values of the interpreter
+// and as the packed rows of the learners.
+//
+// Interface
+//   channels(p, fid) -> Channels     a function with one shared slice of bytes
+//        for each number of a node, the sources and destinations as u32, one
+//        slice for each number of an edge, and a root unless every vertex has
+//        a result. `nodes` is 0 for another function
+//   plain(p, fid)                    fn(&[u8], &[u32], &[u32], u32) -> u8
+//   samples(c, steps, n, d) -> usize      an array of n graphs
+//   read(h, d, all, c, steps, g, args, problem) -> bool
+//        the arguments of each row, two cells for each, and its graph in the
+//        layout of learn/hidden_graph/data with the label 0
+//   count(g), end(g, i), vertices(g, i)
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::Heap;
+use int_heap::V;
+use lstr_outputs::Form;
+
+pub const MOST: usize = 4096;
+const VALUES: usize = 262144;
+const CHANNELS: usize = 8;
+
+#[derive(Copy)]
+pub struct Channels { pub nodes: usize, pub edges: usize, pub form: Form }
+
+pub struct Graphs {
+    pub rows: Vec<u64>,
+    // Where each graph starts in `rows`.
+    pub starts: Vec<usize>
+}
+
+pub fn graphs() -> Graphs uses alloc { Graphs { rows: vec_new(), starts: vec_new() } }
+pub fn count(g: &Graphs) -> usize { g.starts.len() }
+pub fn end(g: &Graphs, i: usize) -> usize { if i+1 < g.starts.len() { g.starts[i+1] } else { g.rows.len() } }
+pub fn vertices(g: &Graphs, i: usize) -> usize { g.rows[g.starts[i]] as usize }
+
+// ---- The function ------------------------------------------------------------
+
+fn parameter(p: &Image, fid: usize, i: usize) -> u64 { lmin_shape::parameter(&p,fid,i) }
+
+// Whether argument i is a shared slice of one integer type.
+fn column(p: &Image, fid: usize, i: usize, ty: u64) -> bool {
+    let own = parameter(&p,fid,i);
+    lmin_shape::mode(&p,fid,i) == core_ids::PARAMMODE_REF && tag(&p,own) == core_ids::TY_SLICE
+        && core_types::is_int(&p,core_types::ty_child(&p,own),ty)
+}
+
+fn by_value(p: &Image, fid: usize, i: usize, ty: u64) -> bool {
+    lmin_shape::mode(&p,fid,i) == core_ids::PARAMMODE_VALUE && core_types::is_int(&p,parameter(&p,fid,i),ty)
+}
+
+fn none(p: &Image, fid: usize) -> Channels {
+    let mut form = lstr_outputs::tree(&p,fid);
+    form.width = 0;
+    form.owned = false;
+    Channels { nodes: 0, edges: 0, form: form }
+}
+
+pub fn channels(p: &Image, fid: usize) -> Channels {
+    let n = lmin_shape::arity(&p,fid);
+    let f = lstr_outputs::function(&p,fid);
+    let ret = get(&p,f,core_ids::FUNC_RET);
+    let nothing = none(&p,fid);
+    if n == 0 { return nothing; }
+    let rooted = by_value(&p,fid,n-1,core_ids::INTTY_U32);
+    let steps = lstr_forest::has_steps(&p,fid);
+    let columns = if rooted || steps { n-1 } else { n };
+    let mut form = nothing.form;
+    let single = rooted && core_types::is_int(&p,ret,core_ids::INTTY_U8);
+    if !single {
+        form = lstr_outputs::read(&p,ret,rooted,get(&p,get(&p,f,core_ids::FUNC_NAME),core_ids::QNAME_MODULE));
+        if form.width == 0 { return nothing; }
+    }
+    let mut nodes = 0usize;
+    for i in 0usize..columns {
+        if nodes == i && column(&p,fid,i,core_ids::INTTY_U8) { nodes += 1; }
+    }
+    if columns < nodes+2 { return nothing; }
+    for i in nodes..columns {
+        let ty = if i < nodes+2 { core_ids::INTTY_U32 } else { core_ids::INTTY_U8 };
+        if !column(&p,fid,i,ty) { return nothing; }
+    }
+    let edges = columns-nodes-2;
+    if nodes == 0 || nodes > CHANNELS || edges > CHANNELS || (single && nodes+edges == 1) { return nothing; }
+    Channels { nodes: nodes, edges: edges, form: form }
+}
+
+pub fn plain(p: &Image, fid: usize) -> bool {
+    lmin_shape::arity(&p,fid) == 4 && core_types::is_int(&p,get(&p,lstr_outputs::function(&p,fid),core_ids::FUNC_RET),core_ids::INTTY_U8)
+        && column(&p,fid,0,core_ids::INTTY_U8) && column(&p,fid,1,core_ids::INTTY_U32) && column(&p,fid,2,core_ids::INTTY_U32)
+        && by_value(&p,fid,3,core_ids::INTTY_U32)
+}
+
+// ---- Generated graphs --------------------------------------------------------
+
+fn draw(state: &mut u64, n: usize) -> i64 {
+    let mut x = state;
+    x ^= x <<% 13;
+    x ^= x >> 7;
+    x ^= x <<% 17;
+    state = x;
+    (x % (n as u64)) as i64
+}
+
+fn number(d: &mut Doc, list: usize, n: i64) uses alloc {
+    let one = cert_value::integer(&mut d,n);
+    cert_value::push(&mut d,list,one);
+}
+
+fn sampled(d: &mut Doc, table: usize, name: &[u8], rows: usize, width: usize, row: usize, state: &mut u64) uses alloc {
+    let list = cert_value::put_array(&mut d,table,&name);
+    for i in 0usize..rows {
+        let one = cert_value::array(&mut d);
+        for j in 0usize..width { let v = draw(&mut state,if row % 4 == 0 { 256 } else { 32 }); number(&mut d,one,v); }
+        cert_value::push(&mut d,list,one);
+    }
+}
+
+// Step counts around the ends of a byte and of a page of rows.
+fn horizon(row: usize) -> i64 {
+    let i = row % 8;
+    if i < 3 { return i as i64; }
+    if i == 3 { return 7; }
+    if i < 7 { return 251+(i as i64); }
+    513
+}
+
+// The first graph has one vertex and no edge. The others have up to 15
+// vertices, and every third edge ends at the root.
+fn sample(c: Channels, steps: bool, row: usize, state: &mut u64, d: &mut Doc) -> usize uses alloc {
+    let most = lstr_outputs::node_limit(c.form);
+    let mut n = 1usize;
+    if row > 0 { n = 2+(draw(&mut state,14) as usize); }
+    if c.form.width > 0 && most > 0 && n > most { n = most; }
+    let mut m = 0usize;
+    if row > 0 { m = draw(&mut state,2*n+1) as usize; }
+    let root = draw(&mut state,n);
+    let t = cert_value::table(&mut d);
+    let edges = cert_value::array(&mut d);
+    for i in 0usize..m {
+        let from = draw(&mut state,n);
+        let pair = cert_value::array(&mut d);
+        number(&mut d,pair,from);
+        if i % 3 == 0 { number(&mut d,pair,root); } else { let other = draw(&mut state,n); number(&mut d,pair,other); }
+        cert_value::push(&mut d,edges,pair);
+    }
+    sampled(&mut d,t,b"nodes",n,c.nodes,row,&mut state);
+    cert_value::member(&mut d,t,b"edges",edges);
+    if c.form.width == 0 || most == 0 { cert_value::put_integer(&mut d,t,b"root",root); }
+    if c.edges > 0 { sampled(&mut d,t,b"edge_features",m,c.edges,row,&mut state); }
+    if steps { cert_value::put_integer(&mut d,t,b"steps",horizon(row)); }
+    t
+}
+
+pub fn samples(c: Channels, steps: bool, n: usize, d: &mut Doc) -> usize uses alloc {
+    let all = cert_value::array(&mut d);
+    let mut state = 0x6d616b6f746fu64;
+    for i in 0usize..n { let one = sample(c,steps,i,&mut state,&mut d); cert_value::push(&mut d,all,one); }
+    all
+}
+
+// ---- Rows --------------------------------------------------------------------
+
+fn wrong(why: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut why,&words); false }
+
+fn size(d: &Doc, n: usize) -> usize {
+    if n == cert_value::NONE || cert_value::kind(&d,n) != cert_value::ARRAY { return usize::MAX; }
+    cert_value::size(&d,n)
+}
+
+// A small number below a limit, or the limit.
+fn below(d: &Doc, n: usize, limit: usize) -> usize {
+    if n == cert_value::NONE || cert_value::kind(&d,n) != cert_value::INTEGER { return limit; }
+    let v = cert_value::value(&d,n);
+    if v < 0 || v >= limit as i64 { limit } else { v as usize }
+}
+
+fn is_number(d: &Doc, n: usize) -> bool {
+    n != cert_value::NONE && (cert_value::kind(&d,n) == cert_value::INTEGER || cert_value::kind(&d,n) == cert_value::FLOAT)
+}
+
+// One packed word for each row of bytes.
+fn matrix(d: &Doc, list: usize, width: usize, name: &[u8], out: &mut Vec<u64>, why: &mut Vec<u8>) -> bool uses alloc {
+    let mut c = cert_value::first(&d,list);
+    while c != cert_value::NONE {
+        if size(&d,c) != width {
+            let mut count: Vec<u8> = vec_new();
+            cert_text::number(&mut count,width as u64);
+            let words = fill(b"expected {} {} channels",&count,&name,b"");
+            return wrong(&mut why,&words);
+        }
+        let mut word = 0u64;
+        let mut j = 0u32;
+        let mut one = cert_value::first(&d,c);
+        while one != cert_value::NONE {
+            let v = below(&d,one,256);
+            if v == 256 { let words = fill(b"{} features must be bytes",&name,b"",b""); return wrong(&mut why,&words); }
+            word |= (v as u64) << j;
+            j += 8;
+            one = cert_value::next(&d,one);
+        }
+        core_types::append(&mut out,word);
+        c = cert_value::next(&d,c);
+    }
+    true
+}
+
+fn flat(d: &Doc, list: usize, out: &mut Vec<u64>, why: &mut Vec<u8>) -> bool uses alloc {
+    let mut c = cert_value::first(&d,list);
+    while c != cert_value::NONE {
+        let v = below(&d,c,256);
+        if v == 256 { return wrong(&mut why,b"node features must be bytes"); }
+        core_types::append(&mut out,v as u64);
+        c = cert_value::next(&d,c);
+    }
+    true
+}
+
+fn unshaped(c: Channels, steps: bool, capacity: usize, why: &mut Vec<u8>) -> bool uses alloc {
+    if steps { return wrong(&mut why,b"expected nodes, edges, steps and edge_features only for attributed edges"); }
+    if capacity > 0 { return wrong(&mut why,b"expected nodes and edges without a root, and edge_features only for attributed edges"); }
+    wrong(&mut why,b"expected nodes, edges, root and one feature row per attributed edge")
+}
+
+fn decode(d: &Doc, row: usize, c: Channels, steps: bool, left: &mut usize, out: &mut Vec<u64>, why: &mut Vec<u8>) -> bool uses alloc {
+    let capacity = if c.form.width == 0 { 0usize } else { lstr_outputs::node_limit(c.form) };
+    let mut keys = 2usize;
+    if steps { keys += 1; }
+    if c.edges > 0 { keys += 1; }
+    if capacity == 0 { keys += 1; }
+    if cert_value::kind(&d,row) != cert_value::TABLE { return unshaped(c,steps,capacity,&mut why); }
+    let all = cert_value::last_members(&d,row);
+    if all.len() != keys { return unshaped(c,steps,capacity,&mut why); }
+    let nodes = lstr_json::member(&d,&all,b"nodes");
+    let n = size(&d,nodes);
+    if n == usize::MAX { return wrong(&mut why,b"expected nodes"); }
+    let edges = lstr_json::member(&d,&all,b"edges");
+    let m = size(&d,edges);
+    if m == usize::MAX { return wrong(&mut why,b"expected edges"); }
+    if n == 0 || n > MOST || m > MOST { return wrong(&mut why,b"expected 1..=4096 nodes and up to 4096 edges"); }
+    if capacity > 0 && n > capacity { return wrong(&mut why,b"node count exceeds the result capacity"); }
+    let values = c.nodes*n+(2+c.edges)*m;
+    if values > left { return wrong(&mut why,b"graph dataset exceeds total input limit"); }
+    left -= values;
+    let mut root = 0usize;
+    if capacity == 0 {
+        root = below(&d,lstr_json::member(&d,&all,b"root"),n);
+        if root == n { return wrong(&mut why,b"invalid graph vertex"); }
+    }
+    core_types::append(&mut out,n as u64);
+    core_types::append(&mut out,m as u64);
+    core_types::append(&mut out,root as u64);
+    core_types::append(&mut out,0);
+    if c.nodes == 1 && c.edges == 0 && is_number(&d,cert_value::first(&d,nodes)) {
+        if !flat(&d,nodes,&mut out,&mut why) { return false; }
+    } else if !matrix(&d,nodes,c.nodes,b"node",&mut out,&mut why) { return false; }
+    let mut ends: Vec<u64> = vec_new();
+    let mut e = cert_value::first(&d,edges);
+    while e != cert_value::NONE {
+        if size(&d,e) != 2 { return wrong(&mut why,b"expected edge pair"); }
+        let from = below(&d,cert_value::first(&d,e),n);
+        let to = below(&d,cert_value::last(&d,e),n);
+        if from == n || to == n { return wrong(&mut why,b"invalid graph vertex"); }
+        core_types::append(&mut ends,(from as u64)+65536*(to as u64));
+        e = cert_value::next(&d,e);
+    }
+    let mut own: Vec<u64> = vec_new();
+    if c.edges > 0 {
+        let list = lstr_json::member(&d,&all,b"edge_features");
+        if size(&d,list) != m { return wrong(&mut why,b"edge_features must have one row per edge"); }
+        if !matrix(&d,list,c.edges,b"edge",&mut own,&mut why) { return false; }
+    }
+    for i in 0usize..m {
+        core_types::append(&mut out,ends[i]);
+        core_types::append(&mut out,if c.edges > 0 { own[i] } else { 0u64 });
+    }
+    true
+}
+
+// A slice of integers from every `step`-th word from `at` on.
+fn slice(h: &mut Heap, words: &[u64], at: usize, step: usize, n: usize, shift: u32, mask: u64, ty: u64) -> V uses alloc {
+    let d = int_heap::block(&mut h,2*n,n as u64);
+    for i in 0usize..n { int_heap::set(&mut h,d,i,int_heap::number(ty,(words[at+i*step] >> shift) & mask)); }
+    V { t: int_heap::ARRAY, d: d }
+}
+
+fn add(args: &mut Vec<u64>, v: V) uses alloc {
+    core_types::append(&mut args,v.t);
+    core_types::append(&mut args,v.d);
+}
+
+fn arguments(h: &mut Heap, g: &[u64], c: Channels, args: &mut Vec<u64>) uses alloc {
+    let n = g[0] as usize;
+    let m = g[1] as usize;
+    let mut j = 0u32;
+    for k in 0usize..c.nodes { add(&mut args,slice(&mut h,&g,4,1,n,j,255,core_ids::INTTY_U8)); j += 8; }
+    add(&mut args,slice(&mut h,&g,4+n,2,m,0,65535,core_ids::INTTY_U32));
+    add(&mut args,slice(&mut h,&g,4+n,2,m,16,65535,core_ids::INTTY_U32));
+    j = 0;
+    for k in 0usize..c.edges { add(&mut args,slice(&mut h,&g,5+n,2,m,j,255,core_ids::INTTY_U8)); j += 8; }
+    if c.form.width == 0 || lstr_outputs::node_limit(c.form) == 0 { add(&mut args,int_heap::number(core_ids::INTTY_U32,g[2])); }
+}
+
+pub fn read(h: &mut Heap, d: &Doc, all: usize, c: Channels, steps: bool, g: &mut Graphs, args: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut left = VALUES;
+    let mut row = cert_value::first(&d,all);
+    let mut why: Vec<u8> = vec_new();
+    while row != cert_value::NONE {
+        core_types::append_index(&mut g.starts,g.rows.len());
+        if !decode(&d,row,c,steps,&mut left,&mut g.rows,&mut why) {
+            let mut place: Vec<u8> = vec_new();
+            cert_text::number(&mut place,(g.starts.len()-1) as u64);
+            let words = fill(b"graph row {}: {}",&place,&why,b"");
+            put(&mut problem,&words);
+            return false;
+        }
+        row = cert_value::next(&d,row);
+    }
+    // The step counts are read after every graph is known to be valid.
+    row = cert_value::first(&d,all);
+    for i in 0usize..g.starts.len() {
+        arguments(&mut h,&g.rows[g.starts[i]..end(&g,i)],c,&mut args);
+        if steps {
+            let mut n = 0u64;
+            let members = cert_value::last_members(&d,row);
+            if !lstr_json::unsigned(&d,lstr_json::member(&d,&members,b"steps"),&mut n) {
+                let mut place: Vec<u8> = vec_new();
+                cert_text::number(&mut place,i as u64);
+                let words = fill(b"expected unsigned integer steps at input {}",&place,b"",b"");
+                put(&mut problem,&words);
+                return false;
+            }
+            add(&mut args,int_heap::number(core_ids::INTTY_USIZE,n));
+        }
+        row = cert_value::next(&d,row);
+    }
+    true
+}

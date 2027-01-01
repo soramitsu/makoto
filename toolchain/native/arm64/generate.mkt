@@ -44,8 +44,11 @@ const LAST: usize = 16;
 /// Not in a machine register.
 const ABSENT: usize = 255;
 
-// The size of a page of the stack on this target.
-const PAGE: usize = 16384;
+// The size of a page of the stack: what every macOS on arm64 has, and the
+// smallest that a Linux can have. With larger pages the second one touches
+// some of them several times.
+pub const PAGE: usize = 16384;
+pub const SMALL_PAGE: usize = 4096;
 
 // Marks of an operation, added to its code: the value of a or b is not
 // used again, nor is that of the destination.
@@ -82,6 +85,8 @@ pub const TO_RUNTIME: usize = 3;
 
 /// The machine code of the program.
 pub struct Code {
+    /// The size of a page of the stack.
+    pub page: usize,
     pub text: Vec<u8>,
     /// The offset of every function, and then of the entry point.
     pub starts: Vec<usize>,
@@ -1010,14 +1015,14 @@ fn print_item(w: &mut Work, p: &Program, k: usize) uses alloc {
 // frame of a page or more from the top, so that a stack overflow cannot
 // step over the guard page. After a smaller frame, the record of the next
 // call is at most one page below this one.
-fn enter(w: &mut Work, frame: usize) uses alloc {
+fn enter(w: &mut Work, frame: usize, page: usize) uses alloc {
     put(&mut w, encode::push_record());
     put(&mut w, immediate(encode::ADD_IMMEDIATE, 29, SP, 0));
-    let pages = frame / PAGE;
-    let rest = frame % PAGE;
+    let pages = frame / page;
+    let rest = frame % page;
     if pages > 0 {
         constant(&mut w, 17, pages);
-        put(&mut w, immediate(encode::SUB_IMMEDIATE | encode::SCALED, SP, SP, (PAGE / 4096) as u32));
+        put(&mut w, immediate(encode::SUB_IMMEDIATE | encode::SCALED, SP, SP, (page / 4096) as u32));
         put(&mut w, encode::memory(encode::STORE, ZERO, SP, 0, 8));
         put(&mut w, immediate(encode::SUBS_IMMEDIATE, 17, 17, 1));
         hop(&mut w, 3, 0, encode::NE, 0);
@@ -1324,7 +1329,8 @@ fn append(c: &mut Code, w: &Work) uses alloc {
 fn begin(c: &mut Code, frame: usize) uses alloc {
     let b = flow::empty(0, 0);
     let mut w = blank(&b, false);
-    enter(&mut w, frame);
+    let page = c.page;
+    enter(&mut w, frame, page);
     push(&mut c.starts, c.text.len());
     append(&mut c, &w);
 }
@@ -1376,6 +1382,6 @@ pub fn entry(c: &mut Code, p: &Program, id: usize) uses alloc {
     append(&mut c, &w);
 }
 
-pub fn code() -> Code {
-    Code { text: vec_new(), starts: vec_new(), relocations: vec_new(), runtime: 0 }
+pub fn code(page: usize) -> Code {
+    Code { page: page, text: vec_new(), starts: vec_new(), relocations: vec_new(), runtime: 0 }
 }

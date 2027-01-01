@@ -58,7 +58,7 @@ fn module_hash(root: &[u8], name: &[u8]) -> Option<[u8;64]> uses fs,alloc {
 }
 
 pub fn proof_record(root: &[u8], folder: &[u8], modules: &[Module]) -> Option<Vec<u8>> {
-    if modules.len() != 43 { return None; }
+    if modules.len() != 46 { return None; }
     let mut out = copy(b"{")?;
     for i in 0usize..modules.len() {
         if i >= modules.len() { return None; }
@@ -104,7 +104,8 @@ fn validate(root: &[u8], raw: &[u8], modules: &[Module]) -> Option<()> uses allo
 
 pub fn coverage(text: &[u8], history: bool) -> bool {
     if text.len() == 0 { return false; }
-    let mut same = false;
+    let mut same = 0usize;
+    let mut changed = 0usize;
     let mut refused = 0usize;
     let mut rejected = 0usize;
     let mut p = 0usize;
@@ -113,20 +114,27 @@ pub fn coverage(text: &[u8], history: bool) -> bool {
     {
         let row = match line(&text,p) { Some(s) => s, None => { return false; }, };
         if starts_with(&text[row.start..row.end],b"Extraction refused (") {
-            if refused >= 31 { return false; }
+            if refused >= 80 { return false; }
             refused += 1;
         }
         if starts_with(&text[row.start..row.end],b"Mutation rejected by RuntimeRefinement:") {
             if rejected >= 5 { return false; }
             rejected += 1;
         }
-        if equal(&text[row.start..row.end],b"Same model (a rejection before the call)") {
-            if same { return false; }
-            same = true;
+        if starts_with(&text[row.start..row.end],b"Changed model (") {
+            if changed >= 17 { return false; }
+            changed += 1;
+        }
+        if starts_with(&text[row.start..row.end],b"Same model (") {
+            if history && !equal(&text[row.start..row.end],b"Same model (a rejection before the call)") { return false; }
+            if same >= 2 { return false; }
+            same += 1;
         }
         p = row.next;
     }
-    same && rejected == 5 && refused == (if history { 25usize } else { 31usize })
+    if rejected != 5 { return false; }
+    if history { return same == 1 && changed == 0 && refused == 25; }
+    same == 2 && changed == 17 && refused == 80
 }
 
 fn log_sums(folder: &[u8], proof_log: &[u8], mutations: &[u8], history: bool) -> Option<Vec<u8>> uses fs,alloc {
@@ -152,7 +160,7 @@ fn log_sums(folder: &[u8], proof_log: &[u8], mutations: &[u8], history: bool) ->
 }
 
 pub fn report(root: &[u8], folder: &[u8], modules: &[Module], history: bool) -> Option<Vec<u8>> {
-    if modules.len() != 43 { return None; }
+    if modules.len() != (if history { 43usize } else { 46usize }) { return None; }
     let names = files(&folder,7,0)?;
     if names.len() != 7 { return None; }
     let mutations = load(&folder,b"mutations.txt")?;

@@ -18,6 +18,24 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def private_compiler(tool, work):
+    """Copy the compiler with the programs that it starts.
+
+    makotoc starts the kamotsu beside it, and kamotsu starts the programs in libexec/makoto beside
+    its directory. Without them they refuse to run. An older compiler has no such directory.
+    """
+    tool = tool.resolve()
+    home = work / "compiler"
+    (home / "bin").mkdir(parents=True)
+    beside = [tool.with_name(name + tool.suffix) for name in ("kamotsu", "makotoc")]
+    for program in {tool, *filter(Path.is_file, beside)}:
+        Path(shutil.copy2(program, home / "bin")).chmod(0o555)
+    programs = tool.parent.parent / "libexec/makoto"
+    if programs.is_dir():
+        shutil.copytree(programs, home / "libexec/makoto")
+    return home / "bin" / tool.name
+
+
 def snapshot(package):
     release = package / "target/release"
     files = [package / "Kamotsu.lock", *(p for p in release.rglob("*") if p.is_file())]

@@ -1,0 +1,151 @@
+// The statistics of recorded timings. The numbers are those of the tests of
+// the first implementation, and the ones of its own reports.
+use cert_text::number;
+use cert_text::put;
+use lbench_times::PAIRS;
+
+fn whole(n: usize) -> u64 { std::binary64::from_u64(n as u64) }
+
+fn pair(out: &mut Vec<u8>, a: usize, b: usize) uses alloc {
+    number(&mut out,a as u64);
+    put(&mut out,b" ");
+    number(&mut out,b as u64);
+    put(&mut out,b" ");
+}
+
+fn trial(x: &mut lbench_times::Trials, repeats: usize, low: usize, high: usize) -> bool uses alloc {
+    let mut s: Vec<u8> = vec_new();
+    number(&mut s,repeats as u64);
+    put(&mut s,b" 17 1 2 ");
+    for i in 0usize..PAIRS {
+        let candidate = 10*repeats;
+        let factor = if i < 9 { low } else { high };
+        pair(&mut s,candidate*factor,candidate);
+    }
+    let mut problem: Vec<u8> = vec_new();
+    let t = match lbench_times::report(&s,1,&mut problem) { Some(found) => found, None => { return false; }, };
+    lbench_times::add(&mut x,&t,false);
+    true
+}
+
+// The medians of the processes are 1, 2 and 3. The pooled ratios are nine
+// ones, nine twos, nine threes and twenty-one fours, so the middle is 3.
+#[test]
+fn confirmation_pools_pairs_and_normalizes_each_calibration() uses alloc {
+    let mut x = lbench_times::trials();
+    let a = trial(&mut x,1,1,4);
+    let b = trial(&mut x,4,2,4);
+    let c = trial(&mut x,2,3,4);
+    assert a && b && c;
+    let s = lbench_times::summary(&x);
+    assert s.middle == 1;
+    assert x.speedups[s.middle] == whole(2);
+    assert s.pooled == whole(3);
+    assert s.p05 == whole(10);
+}
+
+fn paired(s: &[u8]) -> bool uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let t = match lbench_times::report(&s,2,&mut problem) { Some(found) => found, None => { return false; }, };
+    t.teacher == whole(4) && t.candidate == 0x3ff4000000000000 && t.speedup == whole(3) && t.calls == 4
+        && t.pairs.len() == 2*PAIRS && t.pairs[2*PAIRS-2] == 24 && t.pairs[2*PAIRS-1] == 6
+        && std::byte_index::compare(&t.clang,b"17.1.2") == 0
+}
+
+// The medians of the two sides have the ratio 16/5. The paired one is (2+4)/2.
+#[test]
+fn paired_speedup_is_the_median_of_ratios() uses alloc {
+    let mut s = cert_text::copy(b"2 17 1 2 ");
+    for i in 0usize..PAIRS/2 { put(&mut s,b"8 4 "); }
+    for i in 0usize..PAIRS/2 { put(&mut s,b"24 6 "); }
+    assert paired(&s);
+}
+
+fn row(out: &mut Vec<u8>, n: usize, teacher: usize, candidate: usize) uses alloc {
+    number(&mut out,n as u64);
+    put(&mut out,b" 17 1 2 ");
+    for i in 0usize..PAIRS { pair(&mut out,teacher,candidate); put(&mut out,b"\n"); }
+    put(&mut out,b"\n");
+}
+
+fn series_refused(s: &[u8], rows: usize) -> bool uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let r = match lbench_times::series(&s,rows,&mut problem) { Some(found) => found, None => { return problem.len() > 0; }, };
+    false
+}
+
+fn weighted(s: &[u8]) -> bool uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let r = match lbench_times::series(&s,2,&mut problem) { Some(found) => found, None => { return false; }, };
+    r.teacher == whole(20) && r.candidate == whole(9) && r.candidates[0] == whole(2) && r.candidates[1] == whole(16)
+}
+
+#[test]
+fn time_to_target_gives_each_input_equal_weight() uses alloc {
+    let mut s: Vec<u8> = vec_new();
+    row(&mut s,8,80,16);
+    row(&mut s,1,30,16);
+    assert weighted(&s);
+    assert series_refused(&s,1);
+    let mut end = s.len();
+    while s[end-1] == 10 || s[end-1] == 32 { end -= 1; }
+    assert series_refused(&s[0..end],2);
+}
+
+fn refused(s: &[u8], rows: usize, words: &[u8]) -> bool uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let t = match lbench_times::report(&s,rows,&mut problem) { Some(found) => found, None => { return std::byte_index::compare(&problem,&words) == 0; }, };
+    false
+}
+
+// A series of 100 against 100 with other text at the start and before the
+// second of 32 numbers.
+fn text(repeats: &[u8], first: &[u8], end: &[u8]) -> Vec<u8> uses alloc {
+    let mut s = cert_text::copy(&repeats);
+    put(&mut s,b" 17 1 2 ");
+    put(&mut s,&first);
+    for i in 1usize..PAIRS { put(&mut s,b"100 100 "); }
+    put(&mut s,&end);
+    s
+}
+
+#[test]
+fn incomplete_or_invalid_timings_fail_closed() uses alloc {
+    let invalid = b"invalid native benchmark result";
+    let stopped = b"native timer did not advance";
+    let valid = text(b"4",b"100 100 ",b"");
+    assert !refused(&valid,2,b"");
+    let zero = text(b"0",b"100 100 ",b"");
+    assert refused(&zero,2,&invalid);
+    let three = text(b"3",b"100 100 ",b"");
+    assert refused(&three,2,&invalid);
+    let many = text(b"262144",b"100 100 ",b"");
+    assert refused(&many,2,&invalid);
+    let teacher = text(b"4",b"0 100 ",b"");
+    assert refused(&teacher,2,&stopped);
+    let candidate = text(b"4",b"100 0 ",b"");
+    assert refused(&candidate,2,&stopped);
+    let word = text(b"4",b"NaN 100 ",b"");
+    assert refused(&word,2,&invalid);
+    let missing = text(b"4",b" 100 ",b"");
+    assert refused(&missing,2,&invalid);
+    let extra = text(b"4",b"100 100 ",b"100");
+    assert refused(&extra,2,&invalid);
+    assert refused(&valid,0,&invalid);
+    assert refused(&valid,257,&invalid);
+    let large = text(b"4",b"18446744073709551616 100 ",b"");
+    assert refused(&large,2,&invalid);
+}
+
+fn large(s: &[u8]) -> bool uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let t = match lbench_times::report(&s,1,&mut problem) { Some(found) => found, None => { return false; }, };
+    t.pairs[0] == 18446744073709551615 && t.pairs[1] == 9007199254740993 && t.teacher == whole(100) && t.candidate == whole(100)
+}
+
+// The whole range of a counter is read. A plus sign is allowed.
+#[test]
+fn large_times_are_kept_exactly() uses alloc {
+    let s = text(b"1",b"+18446744073709551615 9007199254740993 ",b"");
+    assert large(&s);
+}

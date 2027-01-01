@@ -1,0 +1,197 @@
+// Measure a static OpenSSL before it is named for releases. Only the part
+// provider_measure of recipe/check.sh builds this program.
+//   provider-measure functions < HEADER   the runtime functions it declares
+//   provider-measure imports              what the whole runtime imports with
+//                                         the provider beyond the fixed lists
+//   provider-measure rebuild              one program, released twice
+//
+// MAKOTO_UNIX_CRYPTO names the provider. This program takes it for a
+// qualified one, because the list of those is made from its answers. No
+// other program does: kamotsu and native-recipe read only the list that they
+// carry, and nothing replaces it there.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use diag::Diagnostics;
+use rc_base::fail;
+use rc_base::is;
+use rc_base::starts;
+use src_object::Object;
+
+const VARIABLE: [u8; 18] = b"MAKOTO_UNIX_CRYPTO";
+// The runtime, TLS and cryptography. No provider supplies BLS signing.
+const NEEDS: u64 = 7;
+const TYPES: [u8; 30] = b"void uint64_t int64_t uint32_t";
+// One call into each archive of the provider.
+const SMALL: [u8; 294] = b"#include <stdint.h>\nextern int64_t mk_os_tls_alpn(int64_t h, uint8_t *out, uint64_t cap);\nextern int64_t mk_os_x25519_public(const uint8_t *, uint64_t, uint8_t *, uint64_t);\nint main(void) { uint8_t b[32] = {1};\nreturn mk_os_x25519_public(b, 32, b, 32) == 7 && mk_os_tls_alpn(1, b, 32) == 7; }\n";
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut words = [0u8;64];
+    let n = os_arg(i,&mut words);
+    if n <= 0 { return cert_text::copy(b""); }
+    cert_text::copy(&words[0..n as usize])
+}
+
+fn input() -> Vec<u8> uses alloc,io {
+    let mut out: Vec<u8> = vec_new();
+    let mut more = true;
+    while more { match read_byte() { Some(b) => { cert_text::byte(&mut out,b); }, None => { more = false; }, } }
+    out
+}
+
+fn say(words: &[u8]) uses io { print_bytes(&words); println(); }
+
+fn stop(list: &Diagnostics) uses alloc,env,io {
+    let mut out: Vec<u8> = vec_new();
+    let files = diag::sources();
+    diag::render_all(&mut out,&list,&files);
+    print_bytes(&out);
+    let _end = host_calls::sys_exit(1);
+}
+
+// The functions that rt_abi.h declares, each at the start of a line. Only a
+// provider for BLS signing has mk_os_bls_sign.
+fn functions(header: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut at = 0usize;
+    while at < header.len() decreases header.len()-at {
+        let mut end = at;
+        while end < header.len() && header[end] != 10 decreases header.len()-end { end += 1; }
+        let line = cert_text::copy(&header[at..end]);
+        at = end+1;
+        let mut open = 0usize;
+        while open < line.len() && line[open] != 40 decreases line.len()-open { open += 1; }
+        if open == line.len() { continue; }
+        let mut space = 0usize;
+        while space < open && line[space] != 32 decreases open-space { space += 1; }
+        if space == open { continue; }
+        let known = match cert_text::word_index(&TYPES,&line[0..space]) { Some(_) => true, None => false, };
+        let mut from = space+1;
+        while from < open && line[from] == 42 decreases open-from { from += 1; }
+        if !known || !starts(&line[from..open],b"mk_") || is(&line[from..open],b"mk_os_bls_sign") { continue; }
+        cert_text::push(&mut out,&line[from..open]);
+    }
+    out
+}
+
+fn has(names: &List, name: &[u8]) -> bool {
+    for i in 0usize..cert_text::entries(&names) { if cert_text::compare_entry(&names,i,&name) == 0 { return true; } }
+    false
+}
+
+fn joined(names: &List, mark: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&names) { if i > 0 { put(&mut out,&mark); } let name = cert_text::entry(&names,i); put(&mut out,&name); }
+    out
+}
+
+// A program that needs every one of these functions, so nothing of the
+// runtime is left out of its link.
+fn whole(names: &List) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&names) { let name = cert_text::entry(&names,i); let line = fill(b"extern void {}(void);\n",&name,b"",b""); put(&mut out,&line); }
+    let all = joined(&names,b", ");
+    let mut count: Vec<u8> = vec_new();
+    cert_text::number(&mut count,cert_text::entries(&names) as u64);
+    let tail = fill(b"static void (*const volatile all[])(void) = {{}};\nint main(int argc, char **argv) { (void)argv; return all[(unsigned)argc % {}u] == 0; }\n",&all,&count,b"");
+    put(&mut out,&tail);
+    out
+}
+
+// Nothing for a file that cannot be read. The measurement then refuses it.
+fn contents(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let data = match std::fs::read(&path,67108864) { Ok(all) => all, Err(_) => { return cert_text::copy(b""); }, };
+    data
+}
+
+// A release recipe with the provider of the environment, or NONE.
+fn ready(d: &mut Doc, carried: &Object, list: &mut Diagnostics) -> usize uses alloc,env,fs,io,time {
+    let target = rc_target::native();
+    let mut named: Vec<u8> = vec_new();
+    let given = host::variable(&VARIABLE,&mut named);
+    let words = b"MAKOTO_UNIX_CRYPTO names no provider";
+    if !given || named.len() == 0 || named[0] != 47 { fail(&mut list,&rc_base::NO_RUNTIME,&words); return NONE; }
+    let root = match host::canonical(&named) { Ok(path) => path, Err(_) => { fail(&mut list,&rc_base::NO_RUNTIME,&words); return NONE; }, };
+    let path = src_object::below(&root,b"provider.lock");
+    let presented = contents(&path);
+    let lock = rc_base::text_digest(&presented);
+    let name = rc_target::name_of(target);
+    let qualified = fill(b"{} {}\n",&name,&lock,b"");
+    let r = rc_native::measure(&mut d,&carried,&mut list);
+    if r == NONE { return NONE; }
+    let h = rc_host::empty(&mut d);
+    if !rc_provider::measure_at(&mut d,h,&root,target,&qualified,&carried,&mut list) { return NONE; }
+    if !rc_host::extend(&mut d,h,NEEDS,&mut list) || !rc_native::inventory(&mut d,r,h,NEEDS,&carried,&mut list) { return NONE; }
+    let own = rc_host::restricted(&mut d,h,NEEDS,target);
+    if !rc_native::attach(&mut d,r,own,&carried,&mut list) { return NONE; }
+    let shown = fill(b"provider {}",&lock,b"",b"");
+    say(&shown);
+    r
+}
+
+// Print the imports and require that the carried list has exactly these.
+fn imports(d: &Doc, r: usize, carried: &Object, list: &mut Diagnostics) -> bool uses alloc,env,fs,io,time {
+    if rc_target::native() != rc_target::MACOS_ARM64 { return fail(&mut list,&rc_base::ENV,b"only a macOS program has a list of imports"); }
+    let header = rc_units::text(&carried,b"rt_abi.h");
+    let names = functions(&header);
+    if !has(&names,b"mk_os_tls_verified") || !has(&names,b"mk_os_argon2id") { return fail(&mut list,&rc_base::ENV,b"rt_abi.h does not declare the functions of a provider"); }
+    let source = whole(&names);
+    let parent = host::temporary();
+    let mut found = cert_text::list();
+    if !rc_macos::provider_imports(&d,r,&source,&carried,&parent,&mut found,&mut list) { return false; }
+    let shown = joined(&found,b"\n");
+    if shown.len() > 0 { say(&shown); }
+    let own = joined(&found,b" ");
+    let wanted = rc_provider::imports(&carried);
+    if !is(&own,&wanted) { return fail(&mut list,&rc_base::CLOSURE,b"macos-provider-imports.txt must hold exactly the names above"); }
+    diag::count(&list) == 0
+}
+
+fn rebuild(d: &Doc, r: usize, carried: &Object, list: &mut Diagnostics) -> bool uses alloc,env,fs,io,time {
+    let parent = host::temporary();
+    let stage = rc_base::stage(&parent,&mut list);
+    if stage.len() == 0 { return false; }
+    let mut first: Vec<u8> = vec_new();
+    let mut good = true;
+    for i in 0usize..2 {
+        if !good { continue; }
+        let name = cert_text::word(b"one two",i);
+        let out = src_object::below(&stage,&name);
+        let made = rc_native::build(&d,r,NONE,NEEDS,true,&SMALL,&carried,&out,rc_macos::NO_SANITIZER,&mut list);
+        good = made.good;
+        if !good { continue; }
+        if i == 0 { put(&mut first,&made.digest); continue; }
+        if !is(&first,&made.digest) { good = fail(&mut list,&rc_base::BUILD,b"two releases of one program with the provider differ"); continue; }
+        let mut size: Vec<u8> = vec_new();
+        cert_text::number(&mut size,made.size as u64);
+        let shown = fill(b"{} bytes, artifact {}",&size,&made.digest,b"");
+        say(&shown);
+    }
+    rc_base::unstage(&stage);
+    good
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let command = argument(1);
+    if is(&command,b"functions") {
+        let header = input();
+        let names = functions(&header);
+        let shown = joined(&names,b"\n");
+        say(&shown);
+        return;
+    }
+    let mut list = diag::diagnostics();
+    let mut problem: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut problem);
+    if problem.len() > 0 { say(&problem); let _end = host_calls::sys_exit(1); }
+    let measuring = is(&command,b"imports");
+    if !measuring && !is(&command,b"rebuild") { say(b"usage: provider-measure functions|imports|rebuild"); let _end = host_calls::sys_exit(2); }
+    let mut d = cert_value::new();
+    let r = ready(&mut d,&carried,&mut list);
+    if r == NONE { stop(&list); return; }
+    let mut good = false;
+    if measuring { good = imports(&d,r,&carried,&mut list); } else { good = rebuild(&d,r,&carried,&mut list); }
+    if !good { stop(&list); }
+}

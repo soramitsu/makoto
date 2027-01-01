@@ -1,93 +1,37 @@
-// Only the two input slopes may steer symbolic multiplication. The probe
-// type hides all other coefficients, including the symbolic heads.
+// The dispatch of the lowerer sees two inputs. ../../production/lower/
+// symbolic.mkt.in has no coefficients at all, so the functions copied here
+// cannot ask for one: they would not compile.
 use std::bytes::append;
 use std::bytes::equal;
 use std::bytes::find;
 use std::decimal::parse_u64;
 use std::source_text::compact;
-use std::source_text::section;
 use std::source_text::replace_unique;
-
-fn count(s: &[u8], pattern: &[u8]) -> Option<usize> {
-    let mut n = 0usize;
-    let mut p = 0usize;
-    while p < s.len()
-        decreases s.len() - p
-    {
-        let i = find(&s, &pattern, p);
-        if i >= s.len() {
-            break;
-        }
-        if i < p || n > 500 {
-            return None;
-        }
-        n += 1;
-        p = i + 1;
-    }
-    Some(n)
-}
-
-fn body(s: &[u8], head: &[u8]) -> Option<Vec<u8>>
-    uses alloc
-{
-    let start = find(&s, &head, 0);
-    if start >= s.len() {
-        return None;
-    }
-    let stop = find(&s, b"\n    }\n", start);
-    if stop < start || stop > s.len() || s.len() - stop < 6 {
-        return None;
-    }
-    let mut out: Vec<u8> = vec_new();
-    let ok = append(&mut out, &s[start..stop + 6]);
-    if !ok {
-        return None;
-    }
-    Some(out)
-}
+use std::source_text::unique;
+use std::source_text::unique_section;
 
 fn symbol(s: &[u8], probe: &[u8]) -> Option<bool>
     uses io, alloc
 {
-    let mut binary = body(&s, b"fn binary(")?;
-    let numeric = body(&s, b"fn int_binary(")?;
-    if count(&numeric, b"[1..].iter().all(|&x| x == 0)")? != 2
-        || count(&numeric, b"[1..]")? != 2
-        || count(&numeric, b".iter()")? != 2 {
-        return None;
-    }
-    let add = count(&numeric, b"i128::checked_add")?;
-    let sub = count(&numeric, b"i128::checked_sub")?;
-    if add > 500 || sub > 500 || count(&numeric, b"i128::checked_")? != add + sub {
-        return None;
-    }
-    let operations = section(&s, b"fn scale(", b"// If the variable part is a multiple")?;
-    let shape = compact(&operations)?;
-    if !equal(
-        &shape,
-        b"fnscale(muta:Row,n:i128)->Result<Row>{forxin&muta{*x=x.checked_mul(n).ok_or(OVERFLOW)?;}Ok(a)}fncombine(muta:Row,b:&[i128],op:fn(i128,i128)->Option<i128>)->Result<Row>{for(x,&y)ina.iter_mut().zip(b){*x=op(*x,y).ok_or(OVERFLOW)?;}Ok(a)}",
-    ) {
-        return None;
-    }
-    let newline = append(&mut binary, b"\n");
-    let copied = append(&mut binary, &numeric);
-    if !newline || !copied {
-        return None;
-    }
-    let code = replace_unique(&probe, b"// METHODS", &binary)?;
+    let code = unique_section(&s, b"fn truth_value(", b"fn sorted(")?;
+    print_bytes(&probe);
     print_bytes(&code);
     Some(true)
 }
 
-fn gate(data: &[u8], start: &[u8]) -> Option<Vec<u8>>
+// The connective that a test of the gate compares with.
+fn compared(data: &[u8], start: &[u8]) -> Option<Vec<u8>>
     uses alloc
 {
+    if !unique(&data, &start) {
+        return None;
+    }
     let a = find(&data, &start, 0);
     if a >= data.len() || start.len() >= data.len() - a {
         return None;
     }
     let p = a + start.len();
-    let stop = find(&data, b"(..));", p);
+    let stop = find(&data, b";", p);
     if stop <= p || stop >= data.len() {
         return None;
     }
@@ -102,11 +46,11 @@ fn gate(data: &[u8], start: &[u8]) -> Option<Vec<u8>>
 fn tag(name: &[u8]) -> Option<bool>
     uses io
 {
-    if equal(&name, b"And") {
+    if equal(&name, b"CONJUNCTION") {
         print_str("conj");
-    } else if equal(&name, b"Or") {
+    } else if equal(&name, b"DISJUNCTION") {
         print_str("disj");
-    } else if equal(&name, b"Iff") {
+    } else if equal(&name, b"EQUIVALENCE") {
         print_str("equiv");
     } else {
         return None;
@@ -114,15 +58,16 @@ fn tag(name: &[u8]) -> Option<bool>
     Some(true)
 }
 
+// The gates outside these two tests have the reviewed text.
 fn tags(s: &[u8], template: &[u8], changed: bool) -> Option<bool>
     uses alloc, io
 {
-    let insert = body(&s, b"fn insert(")?;
-    let eq = gate(&insert, b"let equal = matches!(formula, Formula::")?;
-    let decisive = gate(&insert, b"let decisive = matches!(formula, Formula::")?;
+    let gates = unique_section(&s, b"fn truth(", b"// The formula row >= 0.")?;
+    let eq = compared(&gates, b"    let equal = k == ")?;
+    let decisive = compared(&gates, b"    let decisive = k == ")?;
     let full = replace_unique(&template, b"EQUAL", &eq)?;
     let expected = replace_unique(&full, b"DECISIVE", &decisive)?;
-    let original = compact(&insert)?;
+    let original = compact(&gates)?;
     let checked = compact(&expected)?;
     if !equal(&original, &checked) {
         return None;
@@ -142,7 +87,6 @@ fn tags(s: &[u8], template: &[u8], changed: bool) -> Option<bool>
     }
     Some(true)
 }
-
 fn kind(k: usize)
     uses io
 {

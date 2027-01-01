@@ -66,17 +66,13 @@ if [[ -z ${RECEIPT_IDENTITY:-} ]]; then
     RECEIPT_IDENTITY=$work/target/debug/receipt_identity
 fi
 prelude=$formal/Makoto/Prelude.lean
-observe() (
-    cd "$root"
-    export MAKOTO_AUDIT_PACKAGE=$package MAKOTO_AUDIT_TRACE=$work/observer.json
-    rm -f "$MAKOTO_AUDIT_TRACE"
-    if [[ -n $harness ]]; then
-        "$harness" --exact "$1" --ignored
-    else
-        cargo test --locked --offline -p kamotsu --lib "$1" -- --exact --ignored
-    fi
-    [[ -s $MAKOTO_AUDIT_TRACE ]] || { echo "Missing observer output for $1" >&2; exit 1; }
-)
+. "$here/production/tools.sh"
+if [[ -n $harness ]]; then PROOF_OBSERVE=$harness; fi
+observe() {
+    production_proof_observer
+    production_observe "$1" --output "$work/observer.json" "${@:2}"
+    [[ -s $work/observer.json ]] || { echo "Missing observer output for $1" >&2; exit 1; }
+}
 
 if [[ $action == receipt ]]; then
     if "$controls"; then
@@ -85,7 +81,7 @@ if [[ $action == receipt ]]; then
         "$RECEIPT_IDENTITY" controls "$prelude" "$work/frames"
     fi
     if [[ -n $package ]]; then
-        observe native_proof::audit::export_identity_inventory
+        observe identity --package "$package"
         "$RECEIPT_IDENTITY" receipt "$archive" "$work/observer.json" "$prelude" "$evidence"
     fi
     exit 0
@@ -114,13 +110,13 @@ replay() {
     render inventory "$1" TermRun
     count=$("$RECEIPT_IDENTITY" compare replay "$1" "$work/printed.jsonl")
     [[ $count =~ ^[0-9]+$ ]] || exit 1
-    echo "Reproduced $count released statements with the generated Rust term printer."
+    echo "Reproduced $count released statements with the generated term printer."
     total=$((total+count))
 }
 if "$controls"; then
     render cases "$data/statements.json" Print
     "$RECEIPT_IDENTITY" compare cases "$data/statements.json" "$work/printed.jsonl"
-    observe native_proof::audit::statement_syntax::export_printer_controls
+    observe printer
     render rust "$work/observer.json" Print
     "$RECEIPT_IDENTITY" compare rust "$work/observer.json" "$work/printed.jsonl"
 fi
@@ -131,7 +127,7 @@ if (( ${#inventories[@]} )); then
     done
 fi
 if [[ -n $package ]]; then
-    observe native_proof::audit::export_statement_syntax
+    observe syntax --package "$package"
     render inventory "$work/observer.json" Print
     "$RECEIPT_IDENTITY" compare audit "$work/observer.json" "$work/printed.jsonl" "$archive" "$prelude" "$evidence"
     if [[ $action == replay ]]; then replay "$work/observer.json"; fi

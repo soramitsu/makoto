@@ -65,7 +65,14 @@ pub struct Check {
     pub once: Set,
     // One byte for each local that is definitely initialized here.
     pub init: Vec<u8>,
+    // Whether the program was refused for its depth.
+    pub deep: bool,
 }
+
+// How many calls a walk over nested blocks and proof steps may make inside
+// one another: one for a block of `if` or `switch`, two for a loop or a
+// block of proof steps. Source text has at most 64 levels.
+pub const WALK_CALLS: usize = 600;
 
 const LIMIT: usize = 240;
 
@@ -123,7 +130,7 @@ pub fn begin() -> Check uses alloc {
     let once = new_set();
     Check {
         text: vec_new(), diags: vec_new(), quiet: false, start: 0, names: vec_new(), item: 0, locals: 0,
-        scratch: 0, kinds: vec_new(), scope: vec_new(), depth: 0, seen: seen, once: once, init: vec_new(),
+        scratch: 0, kinds: vec_new(), scope: vec_new(), depth: 0, seen: seen, once: once, init: vec_new(), deep: false,
     }
 }
 
@@ -228,6 +235,17 @@ pub fn err(p: &Image, v: &mut Check, code: u64, span: u64, text: &[u8], a: u64, 
     open(&mut v,code,span);
     say(&p,&mut v,&text,a,b,c);
     close(&mut v);
+}
+
+// Refuse a program whose blocks or proof steps nest deeper than a walk can
+// follow. It is said once, also while other messages are held back.
+pub fn too_deep(p: &Image, v: &mut Check) uses alloc {
+    if v.deep { return; }
+    v.deep = true;
+    let quiet = v.quiet;
+    v.quiet = false;
+    err(&p,&mut v,900,0,b"%i: blocks, loops or proof steps nest too deep for the validator, which follows 600 calls",0,0,0);
+    v.quiet = quiet;
 }
 
 pub fn is_dummy(p: &Image, span: u64) -> bool { span == 0 || get(&p,span,SPAN_FILE) == 4294967295 }

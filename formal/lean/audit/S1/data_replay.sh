@@ -6,7 +6,7 @@ data_init() {
     pkg=$native/s1_package
     templates=$native/s1_data/templates
     historical=d049ba5efbd9b0e7f837b645bf3caf30cdea07438f23aa91cbcb56937ea90657
-    kernel_source=$root/crates/kamotsu/src/native_proof/kernel.rs
+    kernel_source=$root/toolchain/nativeproof/np_audited.mkt
     if [[ ${historical_kernel:-0} == 1 ]]; then
         # Only the release's original, fixed Git revision can supply this
         # alternative pin. No path from the archive selects the checker.

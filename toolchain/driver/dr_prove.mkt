@@ -3,7 +3,7 @@
 // outcome for each and the accepted evidence.
 //
 // Interface
-//   prepare(r, p, root, kind)     a directory with the inputs of the stages,
+//   prepare(r, p)                 a directory with the inputs of the stages,
 //                                 empty after a report. The caller removes it
 //   compile(r, p, s, dir, root)   the one way into the back end. 0 when every
 //                                 obligation is proved without an assumption
@@ -15,6 +15,9 @@
 //                                 one run for a release or a verification.
 //                                 Its answer is the directory dir/name. With
 //                                 `lean` the pinned Lean gives every verdict
+//   verified(.., mode, name, step, lean)
+//                                 the same for a step of a verification. Each
+//                                 error that refuses names it
 //   is_lean(p, asked)             whether the package proves with Lean when a
 //                                 command asked for this profile
 //
@@ -45,8 +48,7 @@ fn at(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc { src_object::below(&dir,&n
 
 pub fn is_lean(p: &Package, asked: usize) -> bool { asked == cmd_inputs::LEAN || asked == cmd_inputs::ANY && p.i.profile == cmd_inputs::LEAN }
 
-fn unwritten(r: &mut Reporter, path: &[u8], code: i64) -> bool uses alloc,env,io {
-    let why = host::message(code);
+fn unwritten(r: &mut Reporter, path: &[u8], why: &[u8]) -> bool uses alloc,io {
     let line = fill(b"cannot write the checked source {}: {}",&path,&why,b"");
     cmd_report::refuse(&mut r,&IO,&line);
     false
@@ -57,9 +59,9 @@ fn placed(r: &mut Reporter, sources: &[u8], path: &[u8], text: &[u8]) -> bool us
     let whole = at(&sources,&path);
     let folder = rc_base::parent(&whole);
     let made = host::create_directories(&folder);
-    if made < 0 { return unwritten(&mut r,&path,made); }
+    if made < 0 { let why = host::message(made); return unwritten(&mut r,&path,&why); }
     let rc = host::publish_below(&sources,&path,&text);
-    if rc < 0 { return unwritten(&mut r,&path,rc); }
+    if rc < 0 { let why = cmd_report::unwritten(rc); return unwritten(&mut r,&path,&why); }
     true
 }
 
@@ -109,8 +111,8 @@ fn scripts(r: &mut Reporter, p: &Package, dir: &[u8], sources: &[u8]) -> bool us
     dr_stage::keep(&mut r,&list,&lines)
 }
 
-pub fn prepare(r: &mut Reporter, p: &Package, root: &[u8], kind: &[u8]) -> Vec<u8> uses alloc,env,fs,io {
-    let dir = dr_stage::work(&mut r,&root,&kind);
+pub fn prepare(r: &mut Reporter, p: &Package) -> Vec<u8> uses alloc,env,fs,io {
+    let dir = dr_stage::apart(&mut r);
     if dir.len() == 0 { return dir; }
     let core = at(&dir,b"core.json");
     let build = at(&dir,b"build");
@@ -295,10 +297,19 @@ fn ready(r: &mut Reporter, s: &Stages) -> bool uses alloc,io {
 }
 
 pub fn answer(r: &mut Reporter, p: &Package, s: &Stages, dir: &[u8], root: &[u8], mode: &[u8], name: &[u8], stored: bool, lean: bool) -> i32 uses alloc,env,fs,io {
+    answered(&mut r,&p,&s,&dir,&root,&mode,&name,b"",stored,lean)
+}
+
+pub fn verified(r: &mut Reporter, p: &Package, s: &Stages, dir: &[u8], root: &[u8], mode: &[u8], name: &[u8], step: &[u8], lean: bool) -> i32 uses alloc,env,fs,io {
+    answered(&mut r,&p,&s,&dir,&root,&mode,&name,&step,false,lean)
+}
+
+fn answered(r: &mut Reporter, p: &Package, s: &Stages, dir: &[u8], root: &[u8], mode: &[u8], name: &[u8], step: &[u8], stored: bool, lean: bool) -> i32 uses alloc,env,fs,io {
     if !ready(&mut r,&s) { return dr_stage::INFRASTRUCTURE; }
     let mut c = stage(&p,&s,&r,&dir,&name,stored);
     if lean { second(&mut c,&p,&dir,&root,stored); }
     host::arg(&mut c,&mode);
+    if step.len() > 0 { option(&mut c,b"--step=",&step); }
     inputs(&mut c,&s,&dir);
     dr_stage::report(&mut r,&s,&c,&STAGE)
 }
@@ -391,6 +402,7 @@ fn based(h: &mut cmd_history::Execution, dir: &[u8]) uses alloc,fs {
         from = i+1;
         cmd_history::input(&mut h,b"regenerated proof base",b"search",&digest);
         if std::bytes::equal(&kind,b"lean") { cmd_history::lean(&mut h); }
+        cmd_history::enter(&mut h,b"search");
     }
 }
 
@@ -409,7 +421,8 @@ pub fn observed(h: &mut cmd_history::Execution, dir: &[u8]) uses alloc,env,fs {
         let line = cert_text::copy(&all[from..i]);
         from = i+1;
         let id = field(&line,0);
-        let key = field(&line,1);
+        let hex = field(&line,1);
+        let key = fill(b"sha256:{}",&hex,b"",b"");
         let mut had = field(&line,2);
         // The history counts these two under their plural.
         if std::bytes::equal(&had,b"hit") { put(&mut had,b"s"); }

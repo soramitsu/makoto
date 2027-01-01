@@ -7,7 +7,7 @@ set -euo pipefail
 usage() { echo 'usage: core_verify.sh --signed-abi [--compiler MAKOTOC]'; }
 bad() { printf 'core_verify.sh --signed-abi: %s\n' "$1" >&2; usage >&2; exit 2; }
 native=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-compiler=$native/../../target/release/makotoc
+compiler=$native/../../target/makoto/bin/makotoc
 while [ "$#" -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;

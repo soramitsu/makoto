@@ -106,5 +106,5 @@ python3.12 -OB "$b/run.py" "$work/package" --tools "$tools" \
   --samples 120 --references delta --out "$work/primary"
 python3.12 -OB "$b/adaptive_checks.py" "$study/adaptive-run" --replay "$study"
 sh "$b/driver/study.sh" --boundaries "$study/faster-slices/kernel.c" "$work/guarded"
-cargo test --locked --offline -p makoto-cgen --lib emission_tests::window_guards
+sh toolchain/check-tools.sh target/toolchain/makoto-seed cgen
 ```

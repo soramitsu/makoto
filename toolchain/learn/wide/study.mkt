@@ -1,0 +1,175 @@
+// Exercise the wide-record adapter with the ordinary production fitters.
+mod heap;
+mod real;
+mod fit;
+mod network;
+mod model;
+mod tree;
+mod bounded;
+mod boosted;
+mod write;
+mod general_search;
+mod forest;
+mod render;
+mod numeric;
+mod selection;
+mod selection_tests;
+
+fn main() {}
+
+fn selected(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
+            train: &[usize], expected: &[usize]) -> Option<()> uses alloc {
+    let actual = numeric::screen(&rows,&widths,&labels,output,&train)?;
+    assert actual.len() == expected.len();
+    for j in 0usize..expected.len() { assert actual[j] == expected[j]; }
+    Some(())
+}
+
+#[test]
+fn selection_uses_only_training_rows_and_prefers_a_copy() uses alloc {
+    let mut widths = [32usize;19];
+    widths[0] = 64;
+    let outputs = [0u64,1,2,3];
+    let mut rows = [0u64;76];
+    for i in 0usize..4 {
+        for j in 0usize..19 { rows[19*i+j] = 3-outputs[i]; }
+        rows[19*i] = outputs[i];
+        rows[19*i+1] = 0;
+        rows[19*i+18] = outputs[i];
+    }
+    rows[19+18] = 4294967295;
+    let train = [3usize,0,2];
+    let expected = [18usize,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+    assert selected(&rows,&widths,&outputs,32,&train,&expected) == Some(());
+}
+
+#[test]
+fn constant_output_breaks_ties_in_input_order() uses alloc {
+    let rows = [1u64,2,3,0,2,4];
+    let widths = [8usize;3];
+    let outputs = [9u64,9];
+    let train = [0usize,1];
+    let expected = [0usize,1,2];
+    assert selected(&rows,&widths,&outputs,8,&train,&expected) == Some(());
+}
+
+#[test]
+fn centered_sums_keep_small_differences_and_round_large_ties_once() uses alloc {
+    let widths = [32usize;3];
+    let train = [0usize,1,2,3];
+    let labels = [0u64,1,2,3];
+    // The last two columns have equal nonzero variance and correlation.
+    // Computing n*xx and sx*sx in binary64 would erase the second one.
+    let rows = [1u64,4294967292,10, 0,4294967293,11, 2,4294967294,12, 0,4294967295,13];
+    let expected = [1usize,2,0];
+    assert selected(&rows,&widths,&labels,32,&train,&expected) == Some(());
+    // Variances exceed u64. Both scores round to the same binary64
+    // value, despite the second column being a closer predictor.
+    let large = [0u64,0,4294967293,4294967294,2147483647,2147483647];
+    let high = [0u64,4294967295,2147483647];
+    assert selected(&large,&widths[0..2],&high,32,&train[0..3],&train[0..2]) == Some(());
+}
+
+fn held_out() -> Option<()> uses alloc {
+    // Only row zero distinguishes the columns. It is validation row
+    // five after the general fitter's deterministic shuffle.
+    let rows = [0u64,1, 0,0, 0,0, 0,0, 0,0];
+    let labels = [1u64,0,0,0,0];
+    let widths = [1usize,8];
+    let train = [4usize,2,1,3];
+    let fit = numeric::search(&rows,&widths,&labels,8,general_search::ACCURACY,&train)?;
+    assert fit.columns.len() == 2 && fit.columns[0] == 0 && fit.columns[1] == 1;
+    assert fit.bounds.highs[0] == 1 && fit.bounds.highs[1] == 255;
+    assert fit.report.training == 4 && fit.report.validation == 1;
+    let t = fit.trials[0];
+    assert t.family == general_search::CONSTANT && t.validated;
+    assert t.before_exact == 0 && t.before_most == 1;
+    assert t.refit == 5 && t.exact == 4 && t.outcome == general_search::OVER_BUDGET;
+    assert numeric::predict(&fit,0,&rows[0..2]) == None;
+    // Changing just the validation label cannot reorder the columns.
+    let changed = [0u64;5];
+    let expected = [0usize,1];
+    selected(&rows,&widths,&changed,8,&train,&expected)
+}
+
+#[test]
+fn screening_and_fitting_share_the_original_row_order() uses alloc {
+    assert held_out() == Some(());
+}
+
+fn fit_copy() -> Option<()> uses alloc {
+    let mut widths = [8usize;24];
+    widths[0] = 64;
+    widths[1] = 32;
+    let mut rows = [0u64;768];
+    let mut labels = [0u64;32];
+    for i in 0usize..32 {
+        rows[24*i] = u64::MAX;
+        rows[24*i+19] = i as u64;
+        labels[i] = i as u64;
+    }
+    let order = general_search::shuffled(32);
+    let fit = numeric::search(&rows,&widths,&labels,8,general_search::LATENCY,&order[0..25])?;
+    assert fit.columns.len() == 16 && fit.columns[0] == 19 && fit.columns[1] == 1;
+    assert fit.bounds.highs[0] == 255 && fit.bounds.highs[1] == 4294967295;
+    assert fit.bounds.low == 0 && fit.bounds.high == 255;
+    assert fit.report.training == 25 && fit.report.validation == 7;
+    assert fit.report.ranked.len() != 0 && fit.trials.len() == model::count(&fit.kept);
+    let winner = fit.report.ranked[0];
+    let t = fit.trials[winner];
+    assert t.family == general_search::AFFINE && t.validated && t.before_exact == 7;
+    assert t.exact == 32 && t.most == 0;
+    for i in 0usize..32 {
+        assert numeric::predict(&fit,winner,&rows[24*i..24*i+24]) == Some(labels[i]);
+    }
+    assert numeric::predict(&fit,winner,&rows[0..19]) == None;
+    assert numeric::predict(&fit,fit.trials.len(),&rows[0..24]) == None;
+    rows[19] = u64::MAX;
+    assert numeric::predict(&fit,winner,&rows[0..24]) == None;
+    Some(())
+}
+
+#[test]
+fn exact_refit_predicts_with_the_original_wide_coordinates() uses alloc {
+    assert fit_copy() == Some(());
+}
+
+fn unavailable() -> Option<()> uses alloc {
+    let rows = [0u64,u64::MAX];
+    let wide = [64usize];
+    let narrow = [8usize];
+    let labels = [0u64,1];
+    let train = [0usize];
+    let input = numeric::search(&rows,&wide,&labels,8,general_search::SIZE,&train)?;
+    assert input.columns.len() == 0 && input.trials.len() == 0;
+    let output = numeric::search(&labels,&narrow,&rows,64,general_search::SIZE,&train)?;
+    assert output.columns.len() == 0 && output.report.ranked.len() == 0;
+    Some(())
+}
+
+fn accepted(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
+            objective: usize, train: &[usize]) -> Option<()> uses alloc {
+    let result_fit = numeric::search(&rows,&widths,&labels,output,objective,&train)?;
+    Some(())
+}
+
+#[test]
+fn unavailable_numeric_widths_are_distinct_from_invalid_tables() uses alloc {
+    assert unavailable() == Some(());
+    let rows = [0u64,1];
+    let wide = [0u64,256];
+    let widths = [8usize];
+    let malformed = [7usize];
+    let train = [0usize];
+    let other = [2usize];
+    let repeat = [0usize,0];
+    assert accepted(&wide,&widths,&rows,8,0,&train) == None;
+    assert accepted(&rows,&widths,&wide,8,0,&train) == None;
+    assert accepted(&rows,&widths,&rows,7,0,&train) == None;
+    assert accepted(&rows,&malformed,&rows,8,0,&train) == None;
+    assert accepted(&rows[0..1],&widths,&rows,8,0,&train) == None;
+    assert accepted(&rows,&widths,&rows,8,0,&train[0..0]) == None;
+    assert accepted(&rows,&widths,&rows,8,0,&other) == None;
+    assert accepted(&rows,&widths,&rows,8,0,&repeat) == None;
+    assert accepted(&rows,&widths,&rows,8,3,&train) == None;
+}

@@ -1,0 +1,140 @@
+// The ledger of checked packages, and the host records that must have no body.
+//
+//   ledger_cases entries CORE   validate Core, enumerate its obligations and
+//                               print its ledger, kind and identity to a line
+//   ledger_cases records CORE   give each host record of the program a body
+//                               with an assumption, and then a cleared register
+//                               file. The validator has to refuse each of them,
+//                               because the ledger does not look into a record
+//
+// The exit status is 0 as described, 1 when the program or a check fails and
+// 2 for a wrong call.
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_CLEAR_REGISTERS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_NAME;
+use core_ids::PROGRAM_FNS;
+use image::get;
+use image::item;
+use image::len;
+use image::node;
+use image::set;
+use ob_ledger::LEDGER;
+use ob_world::World;
+
+fn problems(w: &World) -> usize uses alloc {
+    let mut v = val_types::start(&w.p);
+    val_items::validate(&w.p,&mut v,val_items::EFFECTS_02);
+    v.diags.len()
+}
+
+fn entries(w: &mut World) -> Option<()> uses alloc,io {
+    if problems(&w) != 0 { return None; }
+    ob_contract::check(&mut w)?;
+    let _list = ob_items::enumerate(&mut w)?;
+    if w.failed { return None; }
+    let l = ob_ledger::ledger(&mut w);
+    if w.failed || l.entries.len() != LEDGER*l.width { return None; }
+    for i in 0usize..l.width {
+        if l.entries[LEDGER*i] == ob_ledger::LEDGER_AXIOM { print_str("declared "); } else { print_str("assumed "); }
+        let id = ob_world::name_text(&w,l.entries[LEDGER*i+1]);
+        print_bytes(&id);
+        println();
+    }
+    Some(())
+}
+
+// A body with one `assume false`, as FUNC_BODY holds it.
+fn body(w: &mut World) -> Option<u64> uses alloc {
+    let nil = 0u64;
+    let place = [4294967295u64, nil, nil];
+    let span = node(&mut w.p,&place)?;
+    let truth = [core_ids::TY_BOOL, nil];
+    let ty = node(&mut w.p,&truth)?;
+    let no = [core_ids::SPECKIND_BOOL, nil];
+    let kind = node(&mut w.p,&no)?;
+    let whole = [kind, span, ty];
+    let claim = node(&mut w.p,&whole)?;
+    let one = [claim];
+    let fields = node(&mut w.p,&one)?;
+    let step = [core_ids::GHOSTKIND_ASSUME, fields];
+    let own = node(&mut w.p,&step)?;
+    let inner = [core_ids::STMTKIND_GHOST, own];
+    let statement = node(&mut w.p,&inner)?;
+    let all = [statement, nil, span];
+    let s = node(&mut w.p,&all)?;
+    let list = [s];
+    let at = image::list(&mut w.p,&list)?;
+    Some(at+1)
+}
+
+fn records(w: &mut World) -> Option<bool> uses alloc,io {
+    if problems(&w) != 0 { return None; }
+    let fns = get(&w.p,w.p.root,PROGRAM_FNS);
+    let given = body(&mut w)?;
+    let mut n = 0u64;
+    let mut good = true;
+    for i in 0usize..len(&w.p,fns) {
+        let f = item(&w.p,fns,i);
+        if get(&w.p,f,FUNC_INTRINSIC) == 0 { continue; }
+        let mut text: Vec<u8> = vec_new();
+        core_types::put_name(&w.p,get(&w.p,f,FUNC_NAME),&mut text);
+        let fields: [usize; 2] = [FUNC_BODY, FUNC_CLEAR_REGISTERS];
+        let values = [given, 1u64];
+        for k in 0usize..2 {
+            let field = fields[k];
+            let old_value = get(&w.p,f,field);
+            if old_value != 0 { return None; }
+            set(&mut w.p,f,field,values[k]);
+            if problems(&w) == 0 {
+                good = false;
+                print_str("accepted ");
+                print_bytes(&text);
+                if k == 0 { print_str(" with a body\n"); } else { print_str(" with cleared registers\n"); }
+            }
+            set(&mut w.p,f,field,old_value);
+        }
+        n += 1;
+    }
+    if n == 0 || problems(&w) != 0 { return None; }
+    print_str("records ");
+    print_uint(n);
+    println();
+    Some(good)
+}
+
+fn complain(text: &[u8]) uses alloc,io {
+    eprint_bytes(b"ledger_cases: ");
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+}
+
+// The exit status, or None for a wrong call.
+fn run() -> Option<u8> uses alloc,env,fs,io {
+    let mode = std::file_args::path_argument(1)?;
+    let data = std::file_args::read_argument(2,16777216)?;
+    let more = std::file_args::path_argument(3);
+    let extra = match more { Some(_) => true, None => false, };
+    if extra { return None; }
+    let list = std::bytes::equal(&mode,b"entries");
+    if !list && !std::bytes::equal(&mode,b"records") { return None; }
+    let mut w = match ob_world::load(&data,2) { Some(made) => made, None => { complain(b"the program is not Core"); return Some(1); }, };
+    if list {
+        let known = entries(&mut w);
+        let good = match known { Some(_) => true, None => false, };
+        if good { return Some(0); }
+        let words = ob_world::name_text(&w,w.message);
+        complain(&words);
+        return Some(1);
+    }
+    let good = match records(&mut w) { Some(v) => v, None => { complain(b"the program is not valid"); return Some(1); }, };
+    if good { return Some(0); }
+    Some(1)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(status) => status,
+        None => { complain(b"usage: ledger_cases entries|records CORE"); 2 },
+    }
+}

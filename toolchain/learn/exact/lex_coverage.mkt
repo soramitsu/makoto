@@ -1,0 +1,94 @@
+// Read a native coverage run for a fresh table library. These results
+// only rank the possible contract examples. The final source must still
+// compile and pass the package's own proof and specification checks.
+use cert_text::List;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::text;
+use cert_value::text_is;
+
+fn count(d: &Doc, root: usize, key: &[u8], n: usize) -> bool {
+    let row = find(&d,root,&key);
+    row != NONE && cert_value::kind(&d,row) == cert_value::INTEGER && cert_value::value(&d,row) == (n as i64)
+}
+
+fn is_null(d: &Doc, row: usize, name: &[u8]) -> bool {
+    let value = find(&d,row,&name);
+    value != NONE && cert_value::kind(&d,value) == cert_value::NULL
+}
+
+fn verdict(d: &Doc, row: usize, profile: &[u8]) -> Option<bool> uses alloc {
+    let replay = find(&d,row,b"replayed");
+    if replay == NONE || cert_value::kind(&d,replay) != cert_value::BOOL { return None; }
+    let goal = text(&d,find(&d,row,b"goal_digest"));
+    if !cert_digest::is_digest(&goal) { return None; }
+    if cert_value::is_true(&d,replay) {
+        // Wide constants can require the native large-integer evidence
+        // format even when the library selects the base linear profile.
+        let evidence = find(&d,row,b"evidence_profile");
+        let wide = std::bytes::equal(&profile,b"makoto-linear/4")
+            && text_is(&d,evidence,b"makoto-linear/4-big-integers/1");
+        if (!wide && !text_is(&d,evidence,&profile)) || !is_null(&d,row,b"open_reason") { return None; }
+        return Some(true);
+    }
+    let reason = text(&d,find(&d,row,b"open_reason"));
+    if reason.len() == 0 || !is_null(&d,row,b"evidence_profile") { return None; }
+    Some(false)
+}
+
+// A new columns-only function has no preconditions. Ukehi issues a
+// well-formedness goal and an outcome goal for each line, in that order.
+fn expected(module: &[u8], ordinal: usize) -> Vec<u8> uses alloc {
+    let mut id = cert_text::copy(&module);
+    put(&mut id,b"::@example");
+    cert_text::number(&mut id,(ordinal/2+1) as u64);
+    put(&mut id,b"#d.example.");
+    cert_text::number(&mut id,(ordinal%2+1) as u64);
+    id
+}
+
+// Match the exact checked source and every expected goal. A missing
+// second goal, a duplicate or a changed order leaves the probe unusable.
+// The first open goal of each line is the diagnostic for that line.
+pub fn read(d: &Doc, root: usize, package_name: &[u8], tree: &[u8], profile: &[u8],
+            module: &[u8], lines: usize) -> Option<List> uses alloc {
+    if lines == 0 || lines > 22 || lines%2 != 0 || !cert_digest::is_digest(&tree)
+        || !text_is(&d,find(&d,root,b"package"),&package_name)
+        || !text_is(&d,find(&d,root,b"profile"),&profile)
+        || !text_is(&d,find(&d,root,b"source_tree"),&tree) { return None; }
+    let rows = find(&d,root,b"obligations");
+    if rows == NONE || cert_value::kind(&d,rows) != cert_value::ARRAY { return None; }
+    let total = cert_value::size(&d,rows);
+    if total < 2*lines || !count(&d,root,b"total",total) { return None; }
+    let mut failed = cert_text::list();
+    let mut replayed = 0usize;
+    let mut ordinal = 0usize;
+    let mut first = NONE;
+    let mut row = cert_value::first(&d,rows);
+    while row != NONE {
+        let good = verdict(&d,row,&profile)?;
+        if good { replayed += 1; }
+        let id = find(&d,row,b"id");
+        if text_is(&d,find(&d,row,b"class"),b"example") {
+            if ordinal >= 2*lines { return None; }
+            let want = expected(&module,ordinal);
+            if !text_is(&d,id,&want) { return None; }
+            if !good && first == NONE { first = id; }
+            if ordinal%2 == 1 {
+                let why = text(&d,first);
+                cert_text::push(&mut failed,&why);
+                first = NONE;
+            }
+            ordinal += 1;
+        } else {
+            let name = text(&d,id);
+            if name.len() == 0 || cert_text::has(&name,b"::@example") { return None; }
+        }
+        row = cert_value::next(&d,row);
+    }
+    if ordinal != 2*lines || !count(&d,root,b"replayed",replayed)
+        || !count(&d,root,b"open",total-replayed) { return None; }
+    Some(failed)
+}

@@ -1,0 +1,555 @@
+// The value operations: every operator, cast and literal on every machine
+// integer type, and the programs of full.txt. The operands of the integer
+// programs are the ends of the types and a fixed stream of random numbers.
+use run_lab::is;
+use run_lab::number;
+use run_lab::put;
+use run_lab::refuse;
+use run_values::DEPTH;
+use run_values::TYPES;
+use run_values::expect;
+use run_values::next_is;
+
+// ---- Running -----------------------------------------------------------------
+
+pub struct Lab {
+    pub folder: Vec<u8>,
+    // Only these programs run, separated by spaces, or all when it is empty.
+    pub only: Vec<u8>,
+    // What a changed copy does otherwise (run_change.mkt), or 0.
+    pub change: u64,
+}
+
+pub fn lab(folder: &[u8], only: &[u8], change: u64) -> Lab uses alloc {
+    let mut made = Lab { folder: vec_new(), only: vec_new(), change: change };
+    put(&mut made.folder,&folder);
+    put(&mut made.only,&only);
+    made
+}
+
+// One result: how the function ended, the value or the statement of the fault,
+// the steps and the deviations. A brief result has no deviations, and one for
+// a run that the validator should have prevented has only the reason.
+fn outcome(name: &[u8], p: &image::Image, x: &mut int_state::Exec, fid: u64, args: &[u64], brief: bool, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let none = [0u64;1];
+    let mut said: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,fid,&args,&none[0..0],&mut said);
+    if frame == 0 { return refuse(&name,&said); }
+    let returned = int_run::call(&mut x,&p,frame,true);
+    if brief && (x.stop == int_state::INTERNAL || x.conformance.len() > 0) {
+        let mut reason: Vec<u8> = vec_new();
+        if x.stop == int_state::INTERNAL {
+            put(&mut reason,b"internal interpreter error: ");
+            put(&mut reason,&x.stop_text);
+        }
+        else { int_heap::put_text(&x.h,x.conformance[int_state::R_REASON],&mut reason); }
+        let quoted = std::json_string::encode(&reason)?;
+        put(&mut out,b"\"internal\",");
+        put(&mut out,&quoted);
+        put(&mut out,b",0");
+        return Some(());
+    }
+    if returned {
+        put(&mut out,b"\"return\",");
+        let v = x.returned;
+        let good = run_values::show(&mut x.h,v,&mut out,DEPTH);
+        if !good { return refuse(&name,b"the result is not one of these values"); }
+    } else if x.stop == int_state::FAULTED {
+        put(&mut out,b"\"");
+        int_run::put_class(x.stop_class,&mut out);
+        put(&mut out,b"\",");
+        number(&mut out,image::get(&p,x.stop_statement,core_ids::STMT_SITE));
+    } else if x.stop == int_state::STEPS { put(&mut out,b"\"limit\",0"); }
+    else { return refuse(&name,b"the run stopped in another way"); }
+    put(&mut out,b",");
+    number(&mut out,x.steps);
+    if brief { return Some(()); }
+    put(&mut out,b",");
+    match run_lab::issues(&x,&mut out) {
+        Some(_) => {},
+        None => { return refuse(&name,b"too many deviations"); },
+    }
+    Some(())
+}
+
+// Every row of one function under the limit of `x`. A result has its
+// arguments unless it is brief.
+pub fn batch(name: &[u8], p: &image::Image, x: &mut int_state::Exec, fid: u64, rows: &[u8], brief: bool, out: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let mut r = run_values::Reader { at: 0, bad: false };
+    expect(&rows,&mut r,91);
+    let mut first = true;
+    while !r.bad && !next_is(&rows,&mut r,93) {
+        if !first { expect(&rows,&mut r,44); put(&mut out,b","); }
+        first = false;
+        let from = r.at;
+        expect(&rows,&mut r,91);
+        int_state::reset(&mut x);
+        let mut args: Vec<u64> = vec_new();
+        while !r.bad && !next_is(&rows,&mut r,93) {
+            if args.len() > 0 { expect(&rows,&mut r,44); }
+            let v = run_values::read(&mut x.h,&rows,&mut r,DEPTH);
+            let n = args.len();
+            int_heap::widen(&mut args,n+2);
+            args[n] = v.t;
+            args[n+1] = v.d;
+        }
+        if r.bad { break; }
+        put(&mut out,b"[");
+        if !brief { put(&mut out,&rows[from..r.at]); put(&mut out,b","); }
+        outcome(&name,&p,&mut x,fid,&args,brief,&mut out)?;
+        put(&mut out,b"]");
+        let mut k = 0usize;
+        while k < args.len() { int_heap::release(&mut x.h,int_heap::V { t: args[k], d: args[k+1] }); k += 2; }
+    }
+    if r.bad || r.at != rows.len() { return refuse(&name,b"the inputs are not in the notation"); }
+    Some(())
+}
+
+fn wanted(lab: &Lab, name: &[u8]) -> bool uses alloc {
+    if lab.only.len() == 0 { return true; }
+    match cert_text::word_index(&lab.only,&name) { Some(_) => true, None => false, }
+}
+
+// Run the last functions of a program, one for each line of `rows`, without a
+// limit that they reach and then with each of `limits` steps. A program that
+// the validator refuses is stored with its codes instead.
+fn experiment(lab: &Lab, name: &[u8], program: &[u8], rows: &[u8], limits: &[u64]) -> Option<()> uses alloc,fs,io {
+    if !wanted(&lab,&name) { return Some(()); }
+    let core = run_lab::core(&name,&program)?;
+    let mut p = run_lab::decoded(&name,&core)?;
+    run_change::program(&mut p,lab.change);
+    run_lab::store(&lab.folder,&name,b".json",&core)?;
+    let mut count = 0usize;
+    for i in 0usize..rows.len() { if rows[i] == 10 { count += 1; } }
+    let all = image::len(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS));
+    if count == 0 || count > all { return refuse(&name,b"the inputs belong to another program"); }
+    let base = all-count;
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"[");
+    let good = run_lab::accepted(&p,&mut out);
+    if !good { put(&mut out,b",["); }
+    let mut x = int_state::exec(&p);
+    run_change::values(&mut x.h,lab.change);
+    for round in 0usize..limits.len()+1 {
+        let mut limit = 5000u64;
+        if round > 0 { limit = limits[round-1]; x.max_steps = limit; }
+        let mut at = 0usize;
+        for k in 0usize..count {
+            let end = run_lab::line_end(&rows,at);
+            if round+k > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,(base+k) as u64);
+            put(&mut out,b",");
+            if good {
+                number(&mut out,limit);
+                put(&mut out,b",[");
+                batch(&name,&p,&mut x,(base+k) as u64,&rows[at..end],false,&mut out)?;
+                put(&mut out,b"]");
+            } else { put(&mut out,&rows[at..end]); }
+            put(&mut out,b"]");
+            at = end+1;
+        }
+        if !good { put(&mut out,b"]"); break; }
+    }
+    put(&mut out,b"]");
+    if good { return run_lab::store(&lab.folder,&name,b".runs",&out); }
+    run_lab::store(&lab.folder,&name,b".refused",&out)
+}
+
+// ---- Numbers -----------------------------------------------------------------
+// A list of numbers has three words for each: 1 for one below zero, and the
+// magnitude, its high word first.
+
+fn low(x: u128) -> u64 { (x & 18446744073709551615u128) as u64 }
+fn high(x: u128) -> u64 { (x >> 64) as u64 }
+
+fn add(xs: &mut Vec<u64>, minus: bool, size: u128) uses alloc {
+    let n = xs.len();
+    int_heap::widen(&mut xs,n+3);
+    xs[n] = if minus && size != 0 { 1u64 } else { 0u64 };
+    xs[n+1] = high(size);
+    xs[n+2] = low(size);
+}
+
+fn size_at(xs: &[u64], i: usize) -> u128 { ((xs[3*i+1] as u128) << 64) | (xs[3*i+2] as u128) }
+
+fn largest(ty: u64) -> u128 {
+    let bits = int_heap::bits_of(ty);
+    (0u128 -% 1u128) >> (128-(if int_heap::is_signed(ty) { bits-1 } else { bits }))
+}
+
+// The magnitude of the least value.
+fn least(ty: u64) -> u128 { if int_heap::is_signed(ty) { 1u128 << (int_heap::bits_of(ty)-1) } else { 0u128 } }
+
+fn holds(ty: u64, minus: bool, size: u128) -> bool { if minus { size <= least(ty) } else { size <= largest(ty) } }
+
+// Whether number i of `xs` is below the number `minus`, `size`.
+fn below(xs: &[u64], i: usize, minus: bool, size: u128) -> bool {
+    let first = xs[3*i] == 1;
+    if first != minus { return first; }
+    let n = size_at(&xs,i);
+    if minus { n > size } else { n < size }
+}
+
+// Keep a sorted list without repetition, and only the values of a type.
+fn insert(xs: &mut Vec<u64>, ty: u64, minus: bool, size: u128) uses alloc {
+    if !holds(ty,minus,size) { return; }
+    let sign = minus && size != 0;
+    let n = xs.len()/3;
+    let mut at = 0usize;
+    while at < n && below(&xs,at,sign,size) { at += 1; }
+    if at < n && (xs[3*at] == 1) == sign && size_at(&xs,at) == size { return; }
+    add(&mut xs,sign,size);
+    let mut i = n;
+    while i > at {
+        for k in 0usize..3 { let x = xs[3*i+k]; xs[3*i+k] = xs[3*i+k-3]; xs[3*i+k-3] = x; }
+        i -= 1;
+    }
+}
+
+// The numbers one below, at and one above another.
+fn around(xs: &mut Vec<u64>, ty: u64, minus: bool, size: u128) uses alloc {
+    insert(&mut xs,ty,minus,size);
+    let more = size != 0u128 -% 1u128;
+    if minus && size != 0 {
+        insert(&mut xs,ty,true,size-1);
+        if more { insert(&mut xs,ty,true,size+1); }
+        return;
+    }
+    if more { insert(&mut xs,ty,false,size+1); }
+    if size == 0 { insert(&mut xs,ty,true,1u128); } else { insert(&mut xs,ty,false,size-1); }
+}
+
+// The ends of a type and their neighbors, the middle, and small numbers.
+fn edges(ty: u64) -> Vec<u64> uses alloc {
+    let mut xs: Vec<u64> = vec_new();
+    let top = largest(ty);
+    let bottom = least(ty);
+    let signed = int_heap::is_signed(ty);
+    insert(&mut xs,ty,false,top);
+    insert(&mut xs,ty,false,top-1);
+    insert(&mut xs,ty,false,top/2);
+    insert(&mut xs,ty,false,top/2+1);
+    insert(&mut xs,ty,signed,bottom);
+    if signed { insert(&mut xs,ty,true,bottom-1); insert(&mut xs,ty,true,bottom/2); }
+    for n in 0u64..4 { insert(&mut xs,ty,false,n as u128); }
+    insert(&mut xs,ty,true,1u128);
+    insert(&mut xs,ty,true,2u128);
+    xs
+}
+
+// The splitmix64 generator. The stream fixes the operands, so the order of
+// the draws matters everywhere.
+fn times(a: u64, b: u64) -> u64 { low((a as u128)*(b as u128)) }
+
+pub fn draw(d: &mut u64) -> u64 {
+    let next = d +% 11400714819323198485;
+    d = next;
+    let mut z = next;
+    z = times(z ^ (z >> 30),13787848793156543929);
+    z = times(z ^ (z >> 27),10723151780598845931);
+    z ^ (z >> 31)
+}
+
+// Add a number of a random length. One outside the type becomes the least.
+fn roll(xs: &mut Vec<u64>, d: &mut u64, ty: u64) uses alloc {
+    let a = draw(&mut d);
+    let b = draw(&mut d);
+    let c = draw(&mut d);
+    let keep = 1+(c % (int_heap::bits_of(ty) as u64)) as u32;
+    let size = (((a as u128) << 64) | (b as u128)) >> (128-keep);
+    let signed = int_heap::is_signed(ty);
+    let mut minus = false;
+    if signed { let e = draw(&mut d); minus = e%2 == 1; }
+    if holds(ty,minus,size) { add(&mut xs,minus,size); } else { add(&mut xs,signed,least(ty)); }
+}
+
+// ---- Integer programs ----------------------------------------------------------
+
+fn decimal(out: &mut Vec<u8>, xs: &[u64], i: usize) uses alloc {
+    if xs[3*i] == 1 { put(&mut out,b"-"); }
+    let mut digits = [0u8;40];
+    let mut n = size_at(&xs,i);
+    let mut k = 40usize;
+    while k > 0 && (n != 0 || k == 40) {
+        k -= 1;
+        digits[k] = 48+low(n % 10) as u8;
+        n = n/10;
+    }
+    put(&mut out,&digits[k..40]);
+}
+
+fn value(out: &mut Vec<u8>, xs: &[u64], i: usize, ty: u64) uses alloc {
+    put(&mut out,b"[2,\"");
+    decimal(&mut out,&xs,i);
+    put(&mut out,b"\",\"");
+    core_types::put_word(&TYPES,ty,&mut out);
+    put(&mut out,b"\"]");
+}
+
+fn comma(out: &mut Vec<u8>, first: bool) uses alloc { if !first { put(&mut out,b","); } }
+
+// The type's name in the notation of programs.
+fn spelled(out: &mut Vec<u8>, ty: u64) uses alloc { core_types::put_word(b"u8 u16 u32 u64 usize i8 i16 i32 i64 u128 i128",ty,&mut out); }
+
+const OPS: usize = 20;
+const SIGNS: [u8; 50] = b"+ - * +% -% *% / % << <<% >> & | ^ == != < <= > >=";
+const WORDS: [u8; 97] = b"add sub mul addwrap subwrap mulwrap div rem shl shlwrap shr bitand bitor bitxor eq ne lt le gt ge";
+
+fn arithmetic(lab: &Lab, d: &mut u64) -> Option<()> uses alloc,fs,io {
+    let none = [0u64;1];
+    for ty in 0u64..11 {
+        let xs = edges(ty);
+        let n = xs.len()/3;
+        let w = int_heap::bits_of(ty) as u64;
+        let mut text: Vec<u8> = vec_new();
+        let mut rows: Vec<u8> = vec_new();
+        put(&mut text,b"(package full)\n");
+        for op in 0u64..OPS as u64 {
+            let shift = op >= 8 && op <= 10;
+            put(&mut text,b"(fn main::");
+            core_types::put_word(&WORDS,op,&mut text);
+            put(&mut text,b" ((x ");
+            spelled(&mut text,ty);
+            put(&mut text,b") (y ");
+            spelled(&mut text,if shift { 2u64 } else { ty });
+            put(&mut text,b")) ");
+            let mut ret: Vec<u8> = vec_new();
+            if op >= 14 { put(&mut ret,b"bool"); } else { spelled(&mut ret,ty); }
+            put(&mut text,&ret);
+            put(&mut text,b" pub (temp r ");
+            put(&mut text,&ret);
+            put(&mut text,b") (do (let r (");
+            core_types::put_word(&SIGNS,op,&mut text);
+            put(&mut text,b" x y)) (return r)))\n");
+            let mut ys: Vec<u64> = vec_new();
+            if shift {
+                let counts = [0u64,1,2,w/2,w-2,w-1,w,w+1,2*w,255,2147483648,4294967295];
+                for k in 0usize..12 { add(&mut ys,false,counts[k] as u128); }
+            } else { for j in 0usize..n { add(&mut ys,xs[3*j] == 1,size_at(&xs,j)); } }
+            let right = if shift { 2u64 } else { ty };
+            put(&mut rows,b"[");
+            for i in 0usize..n {
+                for j in 0usize..ys.len()/3 {
+                    comma(&mut rows,i+j == 0);
+                    put(&mut rows,b"[");
+                    value(&mut rows,&xs,i,ty);
+                    put(&mut rows,b",");
+                    value(&mut rows,&ys,j,right);
+                    put(&mut rows,b"]");
+                }
+            }
+            for _k in 0usize..32 {
+                let mut pair: Vec<u64> = vec_new();
+                roll(&mut pair,&mut d,ty);
+                if shift { let c = draw(&mut d); add(&mut pair,false,(c % (w+2)) as u128); } else { roll(&mut pair,&mut d,ty); }
+                put(&mut rows,b",[");
+                value(&mut rows,&pair,0,ty);
+                put(&mut rows,b",");
+                value(&mut rows,&pair,1,right);
+                put(&mut rows,b"]");
+            }
+            put(&mut rows,b"]\n");
+        }
+        let mut ones: Vec<u64> = vec_new();
+        for i in 0usize..n { add(&mut ones,xs[3*i] == 1,size_at(&xs,i)); }
+        for _k in 0usize..32 { roll(&mut ones,&mut d,ty); }
+        let mut functions = OPS as u64;
+        for form in 0u64..2 {
+            if form == 0 && !int_heap::is_signed(ty) { continue; }
+            functions += 1;
+            put(&mut text,b"(fn main::");
+            if form == 0 { put(&mut text,b"neg"); } else { put(&mut text,b"bitnot"); }
+            put(&mut text,b" ((x ");
+            spelled(&mut text,ty);
+            put(&mut text,b")) ");
+            spelled(&mut text,ty);
+            put(&mut text,b" pub (temp r ");
+            spelled(&mut text,ty);
+            put(&mut text,b") (do (let r (");
+            if form == 0 { put(&mut text,b"neg"); } else { put(&mut text,b"bitnot"); }
+            put(&mut text,b" x)) (return r)))\n");
+            single(&mut rows,&ones,ty);
+        }
+        for i in 0usize..n {
+            put(&mut text,b"(fn main::const");
+            number(&mut text,functions);
+            functions += 1;
+            put(&mut text,b" () ");
+            spelled(&mut text,ty);
+            put(&mut text,b" pub (do (return ");
+            decimal(&mut text,&xs,i);
+            spelled(&mut text,ty);
+            put(&mut text,b")))\n");
+            put(&mut rows,b"[[]]\n");
+        }
+        let name = titled(b"int_",ty);
+        experiment(&lab,&name,&text,&rows,&none[0..0])?;
+    }
+    Some(())
+}
+
+// One row for each number.
+fn single(rows: &mut Vec<u8>, xs: &[u64], ty: u64) uses alloc {
+    put(&mut rows,b"[");
+    for i in 0usize..xs.len()/3 {
+        comma(&mut rows,i == 0);
+        put(&mut rows,b"[");
+        value(&mut rows,&xs,i,ty);
+        put(&mut rows,b"]");
+    }
+    put(&mut rows,b"]\n");
+}
+
+fn titled(start: &[u8], ty: u64) -> Vec<u8> uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    put(&mut name,&start);
+    core_types::put_word(&TYPES,ty,&mut name);
+    name
+}
+
+fn casts(lab: &Lab, d: &mut u64) -> Option<()> uses alloc,fs,io {
+    let none = [0u64;1];
+    for from in 0u64..11 {
+        let mut text: Vec<u8> = vec_new();
+        let mut rows: Vec<u8> = vec_new();
+        put(&mut text,b"(package full)\n");
+        for to in 0u64..11 {
+            let mut xs = edges(from);
+            around(&mut xs,from,int_heap::is_signed(to),least(to));
+            around(&mut xs,from,false,largest(to));
+            let mut more: Vec<u64> = vec_new();
+            for _k in 0usize..8 { roll(&mut more,&mut d,from); }
+            for i in 0usize..8 { insert(&mut xs,from,more[3*i] == 1,size_at(&more,i)); }
+            for wrapping in 0u64..2 {
+                put(&mut text,b"(fn main::cast");
+                number(&mut text,2*to+wrapping);
+                put(&mut text,b" ((x ");
+                spelled(&mut text,from);
+                put(&mut text,b")) ");
+                spelled(&mut text,to);
+                put(&mut text,b" pub (temp r ");
+                spelled(&mut text,to);
+                put(&mut text,b") (do (let r (cast");
+                if wrapping == 1 { put(&mut text,b"%"); }
+                put(&mut text,b" x ");
+                spelled(&mut text,to);
+                put(&mut text,b")) (return r)))\n");
+                single(&mut rows,&xs,from);
+            }
+        }
+        let name = titled(b"cast_",from);
+        experiment(&lab,&name,&text,&rows,&none[0..0])?;
+    }
+    Some(())
+}
+
+// Integer patterns of every type, with both ends.
+fn literals(lab: &Lab) -> Option<()> uses alloc,fs,io {
+    let none = [0u64;1];
+    for ty in 0u64..11 {
+        let signed = int_heap::is_signed(ty);
+        let mut keys: Vec<u64> = vec_new();
+        add(&mut keys,signed,least(ty));
+        add(&mut keys,false,largest(ty));
+        add(&mut keys,false,1u128);
+        if signed { add(&mut keys,true,1u128); }
+        let mut text: Vec<u8> = vec_new();
+        put(&mut text,b"(package full)\n(fn main::arm ((x ");
+        spelled(&mut text,ty);
+        put(&mut text,b")) u8 pub (do (switch x");
+        for i in 0usize..keys.len()/3 {
+            put(&mut text,b" (");
+            decimal(&mut text,&keys,i);
+            put(&mut text,b" (return ");
+            number(&mut text,i as u64);
+            put(&mut text,b"u8))");
+        }
+        put(&mut text,b" (_ (return 9u8)))))\n");
+        let mut rows: Vec<u8> = vec_new();
+        let xs = edges(ty);
+        single(&mut rows,&xs,ty);
+        let name = titled(b"literal_",ty);
+        experiment(&lab,&name,&text,&rows,&none[0..0])?;
+    }
+    Some(())
+}
+
+// ---- Written programs ------------------------------------------------------------
+
+pub fn starts(line: &[u8], word: &[u8]) -> bool { line.len() > word.len() && is(&line[0..word.len()],&word) }
+
+// Every value of a list with every value of it.
+fn pairs(name: &[u8], list: &[u8], rows: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let mut h = int_heap::heap();
+    let mut r = run_values::Reader { at: 0, bad: false };
+    let mut ends: Vec<usize> = vec_new();
+    expect(&list,&mut r,91);
+    while !r.bad && !next_is(&list,&mut r,93) {
+        if ends.len() > 0 { expect(&list,&mut r,44); }
+        core_types::append_index(&mut ends,r.at);
+        let v = run_values::read(&mut h,&list,&mut r,DEPTH);
+        int_heap::release(&mut h,v);
+        core_types::append_index(&mut ends,r.at);
+    }
+    if r.bad || r.at != list.len() { return refuse(&name,b"the inputs are not in the notation"); }
+    put(&mut rows,b"[");
+    let n = ends.len()/2;
+    for i in 0usize..n {
+        for j in 0usize..n {
+            comma(&mut rows,i+j == 0);
+            put(&mut rows,b"[");
+            put(&mut rows,&list[ends[2*i]..ends[2*i+1]]);
+            put(&mut rows,b",");
+            put(&mut rows,&list[ends[2*j]..ends[2*j+1]]);
+            put(&mut rows,b"]");
+        }
+    }
+    put(&mut rows,b"]\n");
+    Some(())
+}
+
+fn written(lab: &Lab, text: &[u8]) -> Option<usize> uses alloc,fs,io {
+    let mut at = 0usize;
+    let mut count = 0usize;
+    while at < text.len() {
+        let end = run_lab::line_end(&text,at);
+        if !starts(&text[at..end],b"base ") { at = end+1; continue; }
+        let name = cert_text::copy(&text[at+5..end]);
+        let found = run_lab::part(&text,&name)?;
+        let mut rows: Vec<u8> = vec_new();
+        let mut limits: Vec<u64> = vec_new();
+        at = run_lab::line_end(&text,found.to)+1;
+        while at < text.len() {
+            let stop = run_lab::line_end(&text,at);
+            if starts(&text[at..stop],b"rows ") {
+                put(&mut rows,&text[at+5..stop]);
+                put(&mut rows,b"\n");
+            } else if starts(&text[at..stop],b"pairs ") { pairs(&name,&text[at+6..stop],&mut rows)?; }
+            else if starts(&text[at..stop],b"limits ") {
+                let mut n = 0u64;
+                for i in at+7..stop+1 {
+                    if i == stop || text[i] == 32 {
+                        let k = limits.len();
+                        int_heap::widen(&mut limits,k+1);
+                        limits[k] = n;
+                        n = 0;
+                    } else { n = n*10+(text[i]-48) as u64; }
+                }
+            } else { break; }
+            at = stop+1;
+        }
+        experiment(&lab,&name,&text[found.from..found.to],&rows,&limits)?;
+        count += 1;
+    }
+    Some(count)
+}
+
+pub fn observe(lab: &Lab, text: &[u8]) -> Option<()> uses alloc,fs,io {
+    let mut d = 20261222u64;
+    arithmetic(&lab,&mut d)?;
+    casts(&lab,&mut d)?;
+    literals(&lab)?;
+    let _count = written(&lab,&text)?;
+    Some(())
+}

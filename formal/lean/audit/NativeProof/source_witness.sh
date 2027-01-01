@@ -69,7 +69,7 @@ for coefficient in 2 1099511627776; do
     (cd "$good" && "$cli" explain "$goal") > "$dir/explain" 2>&1
     "$SOURCE_CASE" matrix "$dir" "$coefficient" "$release.ofuda" "$release.evidence" > "$dir/matrix"
     "$runner" --core > "$dir/frame"
-    "$KERNEL_MODEL" pinned "$dir/frame" "$root/crates/kamotsu/src/native_proof/kernel.rs" \
+    "$KERNEL_MODEL" pinned "$dir/frame" "$root/toolchain/nativeproof/np_audited.mkt" \
         "$here/source_case/Header.lean.in" "$dir"
     "$KERNEL_CASES" matrix "$dir/matrix" > "$dir/inputs"
     head -n 1 "$dir/inputs" > "$dir/call"
@@ -87,6 +87,6 @@ for coefficient in 2 1099511627776; do
         exit 1
     fi
     grep -Fq "$goal" "$dir/refusal"
-    [[ ! -e $bad/target/release/witness.ofuda ]]
+    [[ ! -e $bad/target/release/witness.ofuda ]] || exit 1
     echo "Independent kernel accepted $goal with weights $(cat "$dir/weights") and rejected the strict mutation."
 done

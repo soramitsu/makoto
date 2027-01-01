@@ -1,0 +1,54 @@
+// A task may park in a function that it called. Its frames change until it
+// ends, and the next test starts with none of them.
+fn main() {}
+
+fn pause() uses thread {
+    task_unpark(task_current());
+    let permit = task_park(0u64);
+}
+
+fn deeper(n: u32) -> u32
+    uses thread
+    ensures result == 0
+    decreases n
+{
+    if n == 0 { pause(); return 0; }
+    let below = deeper(n - 1);
+    pause();
+    below
+}
+
+fn build() -> Vec<u32>
+    uses alloc, thread
+    ensures result.len() <= 1
+{
+    let mut v: Vec<u32> = vec_new();
+    pause();
+    let room = vec_try_reserve(&mut v, 1);
+    if room { vec_push(&mut v, 7); }
+    pause();
+    v
+}
+
+#[test]
+fn in_a_call() uses thread { pause(); }
+
+#[test]
+fn in_nested_calls() uses thread {
+    let n = deeper(5);
+    assert n == 0;
+}
+
+#[test]
+fn with_a_value_of_the_heap() uses alloc, thread {
+    let v = build();
+    let w = build();
+    assert v.len() <= 1 && w.len() <= 1;
+}
+
+#[test]
+fn after_the_others() uses alloc, thread {
+    let v = build();
+    let n = deeper(2);
+    assert n == 0;
+}

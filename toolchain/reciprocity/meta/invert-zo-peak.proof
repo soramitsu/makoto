@@ -1,0 +1,78 @@
+; Bound all bucket indices and witness any nonzero peak by a bucket.
+(def ZoPeak (-> JwIndex PdUnary BiI RwAddr BiI Prop)
+  (fn idx JwIndex ptr PdUnary L BiI h RwAddr n BiI
+    (And (Pi j BiI (-> (BiLt j L) (BiLe (idx (h (ptr j))) n)))
+         (Or (BiEq n BiZ)
+             (Pi R Prop (-> (Pi j BiI (-> (BiLt j L) (BiEq (idx (h (ptr j))) n) R)) R))))))
+
+; A peak inherits any property of zero and all live indices.
+(thm ZoInspect
+  (Pi idx JwIndex ptr PdUnary L BiI h RwAddr n BiI
+    (-> (ZoPeak idx ptr L h n)
+        (Pi P (-> BiI Prop)
+          (-> (P BiZ) (Pi j BiI (-> (BiLt j L) (P (idx (h (ptr j)))))) (P n)))))
+  (fn idx JwIndex ptr PdUnary L BiI h RwAddr n BiI peak (ZoPeak idx ptr L h n)
+      P (-> BiI Prop) zero (P BiZ) each (Pi j BiI (-> (BiLt j L) (P (idx (h (ptr j))))))
+    (let at (fn j BiI (idx (h (ptr j))))
+    (let found (Pi R Prop (-> (Pi j BiI (-> (BiLt j L) (BiEq (at j) n) R)) R))
+      (peak (P n)
+        (fn high (Pi j BiI (-> (BiLt j L) (BiLe (at j) n))) source (Or (BiEq n BiZ) found)
+          (source (P n)
+            (fn eq (BiEq n BiZ) (BiSym n BiZ eq P zero))
+            (fn hit found
+              (hit (P n)
+                (fn j BiI live (BiLt j L) eq (BiEq (at j) n)
+                  (eq P (each j live))))))))))))
+
+; Induct on the array length. A new last cell either supplies the
+; maximum itself or leaves a witnessed maximum of the prefix valid.
+(thm ZoExists
+  (-> BiInj BiSep
+    (Pi idx JwIndex ptr PdUnary L BiI h RwAddr
+      (-> (BiNat L) (Pi w MsWord (BiNat (idx w)))
+          (Pi R Prop (-> (Pi n BiI (-> (ZoPeak idx ptr L h n) R)) R)))))
+  (fn inj BiInj sep BiSep idx JwIndex ptr PdUnary L BiI h RwAddr
+      nat (BiNat L) bound (Pi w MsWord (BiNat (idx w)))
+    (let at (fn j BiI (idx (h (ptr j))))
+    (let high (fn i BiI n BiI (Pi j BiI (-> (BiLt j i) (BiLe (at j) n))))
+    (let found (fn i BiI n BiI (Pi R Prop (-> (Pi j BiI (-> (BiLt j i) (BiEq (at j) n) R)) R)))
+    (let source (fn i BiI n BiI (Or (BiEq n BiZ) (found i n)))
+    (let peak (fn i BiI n BiI (ZoPeak idx ptr i h n))
+    (let has (fn i BiI (Pi R Prop (-> (Pi n BiI (-> (peak i n) R)) R)))
+    (let zero (fn i BiI (inl (BiEq BiZ BiZ) (found i BiZ) (BiRefl BiZ)))
+    (let hit (fn i BiI j BiI live (BiLt j i)
+          (inr (BiEq (at j) BiZ) (found i (at j))
+            (fn R Prop use (Pi k BiI (-> (BiLt k i) (BiEq (at k) (at j)) R))
+              (use j live (BiRefl (at j))))))
+      (nat has
+        (fn R Prop use (Pi n BiI (-> (peak BiZ n) R))
+          (use BiZ (pair (high BiZ BiZ) (source BiZ BiZ)
+            (fn j BiI bad (BiLt j BiZ)
+              (sep j (BiZeroOnly sep (BiS j) bad) (BiLe (at j) BiZ)))
+            (zero BiZ))))
+        (fn i BiI previous (has i) R Prop use (Pi m BiI (-> (peak (BiS i) m) R))
+          (previous R (fn n BiI prior (peak i n)
+            (let old (left (high i n) (source i n) prior)
+            (let x (at i)
+            (let finish (fn m BiI le (BiLe n m) last (BiLe x m) witness (source (BiS i) m)
+                  (use m (pair (high (BiS i) m) (source (BiS i) m)
+                    (fn j BiI live (BiLt j (BiS i))
+                      (RwSplit j i (BiDown inj j i live) (BiLe (at j) m)
+                        (fn eq (BiEq j i)
+                          (BiSym j i eq (fn k BiI (BiLe (at k) m)) last))
+                        (fn lt (BiLt j i)
+                          (BiTrans (at j) n m (old j lt) le))))
+                    witness)))
+            (let fresh (fn le (BiLe n x)
+                  (finish x le (BiSelf x) (hit (BiS i) i (BiSelf (BiS i)))))
+            (let inspect (ZoInspect idx ptr i h n prior)
+            (let normal (inspect BiNat (BiSelf BiZ)
+                  (fn j BiI live (BiLt j i) (bound (h (ptr j)))))
+              (JfCases n x normal (bound (h (ptr i))) R
+                (fn eq (BiEq n x) (fresh (eq (BiLe n) (BiSelf n))))
+                (fn lt (BiLt n x) (fresh (BlBefore n x lt)))
+                (fn gt (BiLt x n)
+                  (finish n (BiSelf n) (BlBefore x n gt)
+                    (inspect (source (BiS i)) (zero (BiS i))
+                      (fn j BiI live (BiLt j i)
+                        (hit (BiS i) j (BiNext (BiS j) i live)))))))))))))))))))))))))))

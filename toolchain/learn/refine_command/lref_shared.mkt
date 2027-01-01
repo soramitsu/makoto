@@ -1,0 +1,531 @@
+// One call after the match again, with values that cross the match or the
+// exit before it.
+//
+// Interface
+//   shared(r)          a complete return value read before the match
+//   weave(r, relay)    both operands read independently in each arm. The
+//                      second pass lets an arm give its result to the outer
+//                      block and moves the new value of the assignment
+//   inverted(r, pass)  the new value computed after the call and both exits
+//                      exchanged: ORIGINAL, RECOMBINE with the value built
+//                      from two saved operands, WINDOW with the operands read
+//                      on opposite sides of the match
+use cert_text::List;
+use lref_pairs::local_step;
+use lref_pairs::second_works;
+use lref_paths::operand;
+use lref_payload::AFTER;
+use lref_payload::BEFORE;
+use lref_payload::MATCH;
+use lref_payload::RETURN;
+use lref_payload::capture1;
+use lref_payload::capture2;
+use lref_rules::AFTER_TEST;
+use lref_rules::BEFORE_TEST;
+use lref_rules::IN_BRANCHES;
+use lref_rules::Rules;
+use lref_rules::add;
+use lref_rules::arms;
+use lref_rules::at;
+use lref_rules::both;
+use lref_rules::branch;
+use lref_rules::def;
+use lref_rules::exit;
+use lref_rules::finish;
+use lref_rules::finish_with;
+use lref_rules::lines;
+use lref_rules::nested;
+use lref_rules::open;
+use lref_rules::say;
+use lref_rules::sites;
+use lref_rules::statement;
+use lref_rules::text;
+use lref_rules::what;
+
+pub const ORIGINAL: usize = 0;
+pub const RECOMBINE: usize = 1;
+pub const WINDOW: usize = 2;
+
+/// Whether the assignment stores the value of an operation.
+pub fn computes(r: &Rules) -> bool {
+    at(&r,r.write,syn_ast::ASSIGN_OP) == 0 && what(&r,at(&r,r.write,syn_ast::ASSIGN_VALUE)) == syn_ast::BINARY
+}
+
+// ---- Shared ----------------------------------------------------------------
+
+// Five orders of the test, the assignment and the return. Only the last one
+// builds the result first. The name has an `@` for the number.
+fn ways(r: &mut Rules, name: &[u8], test: &[u8], commit: &[u8]) uses alloc {
+    def(&mut r,b"asked",&test);
+    def(&mut r,b"put",&commit);
+    r.w.at = 0;
+    finish_with(&mut r,&name,BEFORE_TEST,b"{asked}",b"{put}",b"{hit}",b"{no}");
+    r.w.at = 1;
+    finish_with(&mut r,&name,AFTER_TEST,b"{asked}",b"{put}",b"{hit}",b"{no}");
+    r.w.at = 2;
+    def(&mut r,&name,b"{put}if !({asked}) {#no}\n{hit}");
+    r.w.at = 3;
+    finish_with(&mut r,&name,IN_BRANCHES,b"{asked}",b"{put}",b"{hit}",b"{no}");
+    r.w.at = 4;
+    branch(&mut r,b"choice",b"{asked}",b"{result0}",b"{miss}");
+    let choice = lref_text::get(&r.w,b"choice");
+    say(&mut r,b"choice",&choice[0..lref_text::trim_end(&choice)]);
+    def(&mut r,&name,b"let learn_result = {choice};\n{put}return learn_result;\n");
+}
+
+// The argument of the test in its place, or copied before or after the call.
+fn schedules(r: &mut Rules, family: &[u8], start: &[u8]) uses alloc {
+    def(&mut r,b"begin",&start);
+    for i in 0usize..5 {
+        r.w.at = i;
+        add(&mut r,&family,b"{begin}{read}{snapshot}{call}{copied@}");
+        add(&mut r,&family,b"{begin}{read}{call}{borrowed@}");
+        add(&mut r,&family,b"{begin}{read}{call}{snapshot}{copied@}");
+    }
+}
+
+fn shared_next(r: &mut Rules) uses alloc {
+    lref_plain::stage(&mut r);
+    ways(&mut r,b"tail@",b"{guard}",b"{commit}");
+    for k in 0usize..5 {
+        if k == 0 { def(&mut r,b"begin",b"{shared}{read}{next}{selected}{snapshot}{call}"); }
+        else if k == 1 { def(&mut r,b"begin",b"{read}{next}{shared}{selected}{snapshot}{call}"); }
+        else if k == 2 { def(&mut r,b"begin",b"{shared}{selected}{read}{next}{snapshot}{call}"); }
+        else if k == 3 { def(&mut r,b"begin",b"{shared}{selected}{read}{snapshot}{next}{call}"); }
+        else { def(&mut r,b"begin",b"{shared}{selected}{read}{snapshot}{call}{next}"); }
+        for i in 0usize..5 {
+            r.w.at = i;
+            both(&mut r,b"shared-next",b"{begin}{tail@}");
+        }
+    }
+}
+
+// Two exits before the match as one condition. The first condition runs once,
+// and each exit keeps its own effects.
+fn short_gate(r: &mut Rules, previous: usize) uses alloc {
+    let gate = r.gate;
+    let first = at(&r,previous,syn_ast::IF_COND);
+    text(&mut r,b"first",first);
+    let second = at(&r,gate,syn_ast::IF_COND);
+    text(&mut r,b"second",second);
+    let first_then = at(&r,previous,syn_ast::IF_THEN);
+    lref_rules::inner(&mut r,b"first_hit",first_then);
+    let second_then = at(&r,gate,syn_ast::IF_THEN);
+    lref_rules::inner(&mut r,b"second_hit",second_then);
+    def(&mut r,b"short",b"if learn_stop {#first_hit}\n{second_hit}");
+    def(&mut r,b"short",b"let learn_stop = {first};\nif learn_stop || ({second}) {#short}\n");
+}
+
+fn shared_guards(r: &mut Rules) uses alloc {
+    schedules(&mut r,b"shared-guard",b"{prior}{shared}{stop}{selected}");
+    let gate = r.gate;
+    let base = r.base;
+    let mut previous = 0usize;
+    if base >= 2 { previous = exit(&r,statement(&r,base-2)); }
+    if previous != 0 {
+        short_gate(&mut r,previous);
+        lines(&mut r,b"top",0,base-2);
+    }
+    for i in 0usize..5 {
+        r.w.at = i;
+        def(&mut r,b"following",b"{selected}{read}{snapshot}{call}{copied@}");
+        lref_rules::inverted(&mut r,b"tree",gate,b"{following}");
+        add(&mut r,b"shared-guard",b"{prior}{shared}{tree}");
+        nested(&mut r,b"shared-guard",b"{shared}{following}");
+        if previous == 0 { continue; }
+        add(&mut r,b"shared-guard",b"{top}{short}{shared}{following}");
+        add(&mut r,b"shared-guard",b"{top}{shared}{short}{following}");
+        lref_rules::inverted(&mut r,b"tree",gate,b"{shared}{following}");
+        lref_rules::inverted(&mut r,b"tree",previous,b"{tree}");
+        add(&mut r,b"shared-guard",b"{top}{tree}");
+    }
+}
+
+fn shared_orders(r: &mut Rules, reverse: bool) uses alloc {
+    arms(&mut r,b"crossed",b"",b"",b"{stop}",b"{stop}",reverse);
+    def(&mut r,b"crossed",b"let {binding} = {crossed};\n");
+    schedules(&mut r,b"shared-order",b"{prior}{shared}{crossed}");
+    if reverse {
+        arms(&mut r,b"forked",b"",b"",b"",b"",true);
+        schedules(&mut r,b"shared-order",b"{head}{shared}let {binding} = {forked};\n");
+    }
+    for i in 0usize..5 {
+        r.w.at = i;
+        add(&mut r,b"shared-order",b"{prior}{shared}{snapshot}{crossed}{read}{call}{copied@}");
+        if r.has_read { add(&mut r,b"shared-order",b"{prior}{read}{shared}{crossed}{snapshot}{call}{copied@}"); }
+    }
+}
+
+pub fn shared(r: &mut Rules) uses alloc {
+    if !open(&mut r,true) || !lref_payload::snapshot(&mut r) { return; }
+    let f = lref_payload::fields(&r);
+    if !f.good || f.count == 0 { return; }
+    capture1(&mut r,b"",f.hit,f.first,MATCH,MATCH,b"learn_payload");
+    def(&mut r,b"hit",b"return {result0};\n");
+    let last = r.tail;
+    text(&mut r,b"miss",last);
+    ways(&mut r,b"copied@",b"{guard}",b"{store}");
+    ways(&mut r,b"borrowed@",b"{cond}",b"{store}");
+    schedules(&mut r,b"shared-test",b"{head}{shared}{selected}");
+    if computes(&r) { shared_next(&mut r); }
+    if r.gate == 0 { return; }
+    shared_guards(&mut r);
+    // An exit inside the match runs after the value of the match is read.
+    if !lref_rules::is_plain(&r,lref_paths::scrutinee(&r)) { return; }
+    shared_orders(&mut r,false);
+    if !lref_rules::catches_all(&r) { shared_orders(&mut r,true); }
+}
+
+// ---- Weave -----------------------------------------------------------------
+
+// The two operands with one of them read at its own points.
+fn chosen(r: &mut Rules, tag: &[u8], hit: usize, lhs: usize, rhs: usize, one: usize, own: [usize; 2], other: [usize; 2], prefix: &[u8]) uses alloc {
+    if one == 0 { capture2(&mut r,&tag,hit,lhs,own[0],own[1],rhs,other[0],other[1],&prefix); }
+    else { capture2(&mut r,&tag,hit,lhs,other[0],other[1],rhs,own[0],own[1],&prefix); }
+}
+
+// The match with the fresh operand at the start of the second arm.
+fn woven(r: &mut Rules, a: &[u8], b: &[u8], header: &[u8]) -> bool uses alloc {
+    let stmt = r.choice;
+    lref_rules::arms_of(&mut r,stmt,b"forked",&a,&b,&header,b"",lref_rules::slot(1,0),b"{z_before1}")
+}
+
+fn woven_split(r: &mut Rules, family: &[u8], b: &[u8]) uses alloc {
+    if woven(&mut r,b"{start}",&b,b"") { both(&mut r,&family,b"{a_shared}{forked}\n"); }
+}
+
+fn weave_snapshots(r: &mut Rules, on_hit: bool, same: bool) uses alloc {
+    if on_hit && woven(&mut r,b"",b"{tail}",b"") { both(&mut r,b"hit-input",b"{a_shared}let {binding} = {forked};\n{start}"); }
+    if woven(&mut r,b"{start}",b"{tail}",b"{a_shared}") { both(&mut r,b"arm-snapshots",b"{forked}\n"); }
+    if same { woven_split(&mut r,b"same-operand",b"{tail}"); }
+    branch(&mut r,b"last",b"learn_test",b"{pass}",b"{no}");
+    woven_split(&mut r,b"fill-both",b"{read}{call}{t_after1}{tested}{store}{last}");
+    woven_split(&mut r,b"fill-both",b"{read}{call}{tested}{t_after1}{store}{last}");
+    // The expression can be formed in each arm on its own. The assignment can
+    // still change one of its operands.
+    branch(&mut r,b"last",b"learn_test",b"{ret}",b"{no}");
+    woven_split(&mut r,b"path-results",b"{read}{call}{compute}{tested}{store}{last}");
+    woven_split(&mut r,b"path-results",b"{read}{call}{tested}{compute}{store}{last}");
+    branch(&mut r,b"last",b"{cond}",b"{compute}{store}{ret}",b"{fail}");
+    woven_split(&mut r,b"path-results",b"{read}{call}{last}");
+    if !on_hit { return; }
+    finish(&mut r,b"last",IN_BRANCHES,b"{cond}",b"{success}",b"{no}");
+    woven_split(&mut r,b"hit-store",b"{read}{call}{last}");
+    finish(&mut r,b"last",BEFORE_TEST,b"{cond}",b"{success}",b"{no}");
+    woven_split(&mut r,b"hit-store",b"{read}{call}{last}");
+    branch(&mut r,b"last",b"{cond}",b"{t_after1}{store}{pass}",b"{fail}");
+    woven_split(&mut r,b"hit-reads",b"{read}{call}{last}");
+    branch(&mut r,b"last",b"{cond}",b"{store}{t_after1}{pass}",b"{fail}");
+    woven_split(&mut r,b"hit-reads",b"{read}{call}{last}");
+}
+
+fn relay_split(r: &mut Rules, family: &[u8], a: &[u8], b: &[u8], header: &[u8], read: &[u8]) uses alloc {
+    if read.len() == 0 { arms(&mut r,b"forked",&a,&b,b"",&header,false); }
+    else if !lref_rules::slotted(&mut r,b"forked",&a,&b,&header,1,&read) { return; }
+    both(&mut r,&family,b"{a_shared}{forked}\n");
+}
+
+fn relay_steps(r: &mut Rules, on_hit: bool) uses alloc {
+    lref_plain::stage(&mut r);
+    finish_with(&mut r,b"last",AFTER_TEST,b"{cond}",b"{commit}",b"{success}",b"{no}");
+    relay_split(&mut r,b"second-step",b"{start}",b"{read}{next}{call}{last}",b"{z_before1}",b"");
+    relay_split(&mut r,b"second-step",b"{start}",b"{read}{call}{next}{last}",b"{z_before1}",b"");
+    branch(&mut r,b"last",b"learn_test",b"{success}",b"{no}");
+    relay_split(&mut r,b"second-step",b"{start}",b"{read}{call}{tested}{next}{commit}{last}",b"{z_before1}",b"");
+    if on_hit { branch(&mut r,b"last",b"{cond}",b"{early_arg}{commit}{ret}",b"{commit}{no}"); }
+    else { branch(&mut r,b"last",b"{cond}",b"{commit}return {a_result0};\n",b"{commit}{no}"); }
+    relay_split(&mut r,b"first-step",b"{read}{next}{call}{a_after0}{last}",b"{tail}",b"{z_before1}",b"");
+    relay_split(&mut r,b"first-step",b"{read}{call}{next}{a_after0}{last}",b"{tail}",b"{z_before1}",b"");
+}
+
+fn weave_relay(r: &mut Rules, on_hit: bool, steps: bool) uses alloc {
+    if woven(&mut r,b"{expr}",b"{call}{done}",b"") {
+        both(&mut r,b"yield-result",b"{a_shared}{read}let {name} = {forked};\n{a_after0}{end}");
+    }
+    if on_hit && woven(&mut r,b"{call}if !({cond}) {#fail}\n{name}",b"{call}{done}",b"") {
+        both(&mut r,b"yield-hit",b"{a_shared}{read}let {name} = {forked};\n{first_yes}");
+    }
+    finish(&mut r,b"last",AFTER_TEST,b"{cond}",b"{pass}",b"{no}");
+    relay_split(&mut r,b"split-reads",b"{start}",b"{read}{call}{last}",b"{z_before1}",b"{t_after1}");
+    finish(&mut r,b"last",AFTER_TEST,b"{cond}",b"{ret}",b"{no}");
+    relay_split(&mut r,b"split-result",b"{start}",b"{read}{call}{last}",b"{z_before1}",b"{compute}");
+    if on_hit {
+        relay_split(&mut r,b"late-snapshot",b"{start}",b"{tail}",b"",b"{z_before1}");
+        relay_split(&mut r,b"late-snapshot",b"{start}",b"{z_before1}{tail}",b"",b"");
+        relay_split(&mut r,b"late-snapshot",b"{start}",b"{read}{call}{z_before1}{done}",b"",b"");
+    }
+    if steps { relay_steps(&mut r,on_hit); }
+}
+
+pub fn weave(r: &mut Rules, relay: bool) uses alloc {
+    if !open(&mut r,true) || !second_works(&r) { return; }
+    let f = lref_payload::fields(&r);
+    if f.count == 0 || what(&r,f.first) != syn_ast::BINARY { return; }
+    let lhs = operand(&r,f.first,0);
+    let rhs = operand(&r,f.first,1);
+    let steps = local_step(&r);
+    def(&mut r,b"fail",b"{store}{no}");
+    def(&mut r,b"tested",b"let learn_test = {cond};\n");
+    capture1(&mut r,b"g_",f.hit,f.first,AFTER,AFTER,b"learn_arg");
+    def(&mut r,b"ret",b"return {g_result0};\n");
+    for k in 0usize..4 {
+        let first = 1-k/2;
+        let on_hit = k%2 == 0;
+        let late_side = if on_hit { RETURN } else { AFTER };
+        let own: [usize; 2] = [MATCH,RETURN];
+        let rest: [usize; 2] = [late_side,RETURN];
+        chosen(&mut r,b"a_",f.hit,lhs,rhs,first,own,rest,b"learn_payload");
+        chosen(&mut r,b"c_",f.first,lhs,rhs,first,own,rest,b"learn_payload");
+        def(&mut r,b"early_arg",b"let learn_arg0 = {c_result0};\n");
+        if on_hit { def(&mut r,b"first_yes",b"{early_arg}{store}{ret}"); }
+        else { def(&mut r,b"first_yes",b"{store}return {a_result0};\n"); }
+        branch(&mut r,b"end",b"{cond}",b"{first_yes}",b"{fail}");
+        def(&mut r,b"start",b"{read}{call}{a_after0}{end}");
+        for second in 0usize..2 {
+            let fresh: [usize; 2] = [RETURN,BEFORE];
+            let still: [usize; 2] = [RETURN,RETURN];
+            let late: [usize; 2] = [RETURN,AFTER];
+            chosen(&mut r,b"z_",f.hit,lhs,rhs,second,fresh,still,b"learn_fresh");
+            chosen(&mut r,b"t_",f.hit,lhs,rhs,second,fresh,late,b"learn_fresh");
+            chosen(&mut r,b"v_",f.first,lhs,rhs,second,fresh,still,b"learn_fresh");
+            def(&mut r,b"success",b"return {z_result1};\n");
+            finish(&mut r,b"done",AFTER_TEST,b"{cond}",b"{success}",b"{no}");
+            def(&mut r,b"tail",b"{read}{call}{done}");
+            def(&mut r,b"pass",b"return {t_result1};\n");
+            def(&mut r,b"compute",b"let learn_arg0 = {v_result1};\n");
+            if relay { weave_relay(&mut r,on_hit,steps); } else { weave_snapshots(&mut r,on_hit,first == second); }
+        }
+    }
+}
+
+// ---- Inverted --------------------------------------------------------------
+
+// Test after the assignment, name the test on either side of the new value,
+// or assign at both exits.
+fn ends(r: &mut Rules, name: &[u8], cond: &[u8], next: &[u8], yes: &[u8]) uses alloc {
+    def(&mut r,b"asked",&cond);
+    def(&mut r,b"step",&next);
+    def(&mut r,b"final",&yes);
+    def(&mut r,b"bound",b"{commit}if !learn_test {#no}\n{final}");
+    r.w.at = 0;
+    def(&mut r,&name,b"{step}{commit}if !({asked}) {#no}\n{final}");
+    r.w.at = 1;
+    def(&mut r,&name,b"{step}let learn_test = {asked};\n{bound}");
+    r.w.at = 2;
+    def(&mut r,&name,b"let learn_test = {asked};\n{step}{bound}");
+    r.w.at = 3;
+    def(&mut r,&name,b"{step}if !({asked}) {#commit_miss}\n{commit}{final}");
+}
+
+// One start with the first ends of one kind.
+fn endings(r: &mut Rules, family: &[u8], start: &[u8], end: &[u8], n: usize) uses alloc {
+    def(&mut r,b"begin",&start);
+    for i in 0usize..n {
+        r.w.at = i;
+        def(&mut r,b"last",&end);
+        nested(&mut r,&family,b"{begin}{last}");
+    }
+}
+
+// Two reads with different lives, the late one at each of seven places.
+fn stagger(r: &mut Rules, family: &[u8]) uses alloc {
+    for position in 0usize..7 {
+        sites(&mut r,7,position,b"{after0}");
+        def(&mut r,b"begin",b"{shared}{site0}{select}{site1}{read}{site2}{snapshot}{call}{site3}{next}{site4}");
+        def(&mut r,b"final",b"{site6}return {result0};\n");
+        nested(&mut r,&family,b"{begin}{commit}{site5}if !({guard}) {#no}\n{final}");
+        nested(&mut r,&family,b"{begin}let learn_test = {guard};\n{commit}{site5}if !learn_test {#no}\n{final}");
+    }
+}
+
+fn inverted_original(r: &mut Rules, f: lref_payload::Fields, reverse: bool) uses alloc {
+    endings(&mut r,b"inverted-input",b"{s_shared}{select}{read}{snapshot}{call}",b"{copied@}",4);
+    endings(&mut r,b"inverted-input",b"{s_shared}{select}{snapshot}{read}{call}",b"{copied@}",4);
+    endings(&mut r,b"inverted-input",b"{s_shared}{snapshot}{select}{read}{call}",b"{copied@}",4);
+    endings(&mut r,b"inverted-input",b"{s_shared}{read}{select}{snapshot}{call}",b"{copied@}",4);
+    endings(&mut r,b"inverted-input",b"{read}{s_shared}{select}{snapshot}{call}",b"{copied@}",4);
+    endings(&mut r,b"inverted-input",b"{s_shared}{select}{read}{call}{snapshot}",b"{copied@}",4);
+    endings(&mut r,b"inverted-input",b"{s_shared}{select}{read}{call}",b"{borrowed@}",4);
+    endings(&mut r,b"inverted-input",b"{read}{s_shared}{select}{call}",b"{borrowed@}",4);
+    if f.count == 2 {
+        capture2(&mut r,b"",f.hit,f.first,MATCH,MATCH,f.second,AFTER,AFTER,b"learn_payload");
+        stagger(&mut r,b"inverted-field");
+    }
+    if what(&r,f.first) == syn_ast::BINARY {
+        let lhs = operand(&r,f.first,0);
+        let rhs = operand(&r,f.first,1);
+        capture2(&mut r,b"",f.hit,lhs,MATCH,MATCH,rhs,AFTER,AFTER,b"learn_payload");
+        stagger(&mut r,b"inverted-operand");
+        capture2(&mut r,b"",f.hit,lhs,AFTER,AFTER,rhs,MATCH,MATCH,b"learn_payload");
+        stagger(&mut r,b"inverted-operand");
+    }
+    arms(&mut r,b"forked",b"{expr}",b"{expr}",b"",b"",reverse);
+    def(&mut r,b"joint",b"let {name} = {forked};\n");
+    endings(&mut r,b"inverted-join",b"{s_shared}{read}{snapshot}{joint}",b"{copied@}",4);
+    endings(&mut r,b"inverted-join",b"{read}{s_shared}{joint}{snapshot}",b"{copied@}",4);
+    endings(&mut r,b"inverted-join",b"{s_shared}{read}{joint}",b"{borrowed@}",4);
+}
+
+fn lift_one(r: &mut Rules, body: &[u8]) uses alloc {
+    let gate = r.gate;
+    lref_rules::inverted(&mut r,b"tree",gate,&body);
+    add(&mut r,b"lift-result",b"{prior}{ahead}{tree}");
+}
+
+// A complete value or one of its reads before the last exit.
+fn lift(r: &mut Rules, ahead: &[u8], inside: &[u8], value: &[u8]) uses alloc {
+    def(&mut r,b"ahead",&ahead);
+    def(&mut r,b"inside",&inside);
+    def(&mut r,b"value",&value);
+    for k in 0usize..2 {
+        if k == 0 { def(&mut r,b"asked",b"{guard}"); def(&mut r,b"begin",b"{inside}{select}{read}{snapshot}{call}"); }
+        else { def(&mut r,b"asked",b"{cond}"); def(&mut r,b"begin",b"{inside}{select}{read}{call}"); }
+        lift_one(&mut r,b"{begin}{next}{commit}if !({asked}) {#no}\nreturn {value};\n");
+        lift_one(&mut r,b"{begin}{next}let learn_test = {asked};\n{commit}if !learn_test {#no}\nreturn {value};\n");
+        lift_one(&mut r,b"{begin}let learn_test = {asked};\n{next}{commit}if !learn_test {#no}\nreturn {value};\n");
+        lift_one(&mut r,b"{begin}{next}if !({asked}) {#commit_miss}\n{commit}\nreturn {value};\n");
+    }
+}
+
+// The value is built from the saved operands at each of nine places.
+fn recombine(r: &mut Rules) uses alloc {
+    for k in 0usize..4 {
+        let split = k/2 == 1;
+        let bind = k%2 == 1;
+        if split { say(&mut r,b"ahead",b""); def(&mut r,b"behind",b"{o_after0}"); }
+        else { def(&mut r,b"ahead",b"{o_after0}"); say(&mut r,b"behind",b""); }
+        if bind { def(&mut r,b"predicate",b"let learn_test = {guard};\n"); def(&mut r,b"leaving",b"if !learn_test {#no}"); }
+        else { say(&mut r,b"predicate",b""); def(&mut r,b"leaving",b"if !({guard}) {#no}"); }
+        for position in 0usize..9 {
+            // No use before the second operand, and no place twice.
+            if (split && position == 0) || (!bind && position == 6) { continue; }
+            sites(&mut r,9,position,b"{calc}");
+            def(&mut r,b"begin",b"{o_shared}{ahead}{site0}{select}{behind}{site1}{read}{site2}{snapshot}{site3}{call}{site4}");
+            nested(&mut r,b"recombine-result",b"{begin}{next}{site5}{predicate}{site6}{commit}{site7}{leaving}\n{site8}{hit}");
+        }
+    }
+}
+
+fn inverted_recombine(r: &mut Rules, f: lref_payload::Fields) uses alloc {
+    let lhs = operand(&r,f.first,0);
+    let rhs = operand(&r,f.first,1);
+    lift(&mut r,b"{s_shared}",b"",b"{s_result0}");
+    for k in 0usize..2 {
+        let a = if k == 0 { MATCH } else { AFTER };
+        let b = if k == 0 { AFTER } else { MATCH };
+        capture2(&mut r,b"k_",f.hit,lhs,a,a,rhs,b,b,b"learn_payload");
+        lift(&mut r,b"{k_shared}",b"{k_after0}",b"{k_result0}");
+        lift(&mut r,b"{k_shared}{k_after0}",b"",b"{k_result0}");
+    }
+    for k in 0usize..2 {
+        let a = if k == 0 { MATCH } else { AFTER };
+        let b = if k == 0 { AFTER } else { MATCH };
+        capture2(&mut r,b"o_",f.first,lhs,a,a,rhs,b,b,b"learn_operand");
+        def(&mut r,b"calc",b"let learn_payload0 = {o_result0};\n");
+        recombine(&mut r);
+    }
+}
+
+// The exit inside the match, after the value the match looks at but before
+// every effect. These candidates come last.
+fn guarded_starts(r: &Rules, out: &mut List, before: &[u8], after: &[u8]) uses alloc {
+    let first = lref_text::fill(&r.w,&before);
+    let second = lref_text::fill(&r.w,&after);
+    let crossed = lref_text::get(&r.w,b"crossed");
+    let read = lref_text::get(&r.w,b"read");
+    let copy = lref_text::get(&r.w,b"snapshot");
+    let call = lref_text::get(&r.w,b"call");
+    let mut w = lref_text::words();
+    lref_text::set(&mut w,b"a",&first);
+    lref_text::set(&mut w,b"z",&second);
+    lref_text::set(&mut w,b"join",&crossed);
+    lref_text::set(&mut w,b"read",&read);
+    lref_text::set(&mut w,b"copy",&copy);
+    lref_text::set(&mut w,b"call",&call);
+    let one = lref_text::fill(&w,b"{a}{join}{z}{read}{copy}{call}");
+    cert_text::push(&mut out,&one);
+    let two = lref_text::fill(&w,b"{a}{join}{read}{z}{copy}{call}");
+    cert_text::push(&mut out,&two);
+    let three = lref_text::fill(&w,b"{a}{copy}{join}{z}{read}{call}");
+    cert_text::push(&mut out,&three);
+    let four = lref_text::fill(&w,b"{a}{read}{join}{z}{copy}{call}");
+    cert_text::push(&mut out,&four);
+}
+
+fn window_starts(r: &mut Rules, more: bool) uses alloc {
+    endings(&mut r,b"window-input",b"{o_shared}{select}{read}{value}{snapshot}{call}",b"{copied@}",4);
+    endings(&mut r,b"window-input",b"{o_shared}{select}{snapshot}{value}{read}{call}",b"{copied@}",4);
+    endings(&mut r,b"window-input",b"{o_shared}{select}{read}{snapshot}{value}{call}",b"{copied@}",4);
+    endings(&mut r,b"window-input",b"{o_shared}{read}{select}{value}{snapshot}{call}",b"{copied@}",4);
+    endings(&mut r,b"window-input",b"{o_shared}{snapshot}{select}{value}{read}{call}",b"{copied@}",4);
+    endings(&mut r,b"window-input",b"{o_shared}{select}{value}{read}{call}{snapshot}",b"{copied@}",4);
+    endings(&mut r,b"window-input",b"{o_shared}{select}{value}{read}{call}",b"{borrowed@}",4);
+    endings(&mut r,b"window-input",b"{o_shared}{read}{select}{value}{call}",b"{borrowed@}",4);
+    endings(&mut r,b"window-next",b"{o_shared}{read}{next}{select}{value}{snapshot}{call}",b"{pending@}",2);
+    endings(&mut r,b"window-next",b"{o_shared}{select}{read}{next}{value}{snapshot}{call}",b"{pending@}",2);
+    endings(&mut r,b"window-next",b"{o_shared}{select}{o_after0}{read}{next}{calc}{snapshot}{call}",b"{pending@}",2);
+    endings(&mut r,b"window-next",b"{o_shared}{select}{value}{read}{next}{snapshot}{call}",b"{pending@}",2);
+    endings(&mut r,b"window-next",b"{o_shared}{select}{value}{read}{snapshot}{next}{call}",b"{pending@}",2);
+    if !more { return; }
+    endings(&mut r,b"window-field",b"{x_after0}{o_shared}{select}{value}{read}{snapshot}{call}",b"{extra@}",2);
+    endings(&mut r,b"window-field",b"{o_shared}{x_after0}{select}{value}{read}{snapshot}{call}",b"{extra@}",2);
+    endings(&mut r,b"window-field",b"{o_shared}{select}{x_after0}{value}{read}{snapshot}{call}",b"{extra@}",2);
+    endings(&mut r,b"window-field",b"{o_shared}{select}{o_after0}{x_after0}{calc}{read}{snapshot}{call}",b"{extra@}",2);
+}
+
+fn inverted_window(r: &mut Rules, f: lref_payload::Fields, reverse: bool) uses alloc {
+    if what(&r,f.first) != syn_ast::BINARY { return; }
+    let plain = lref_rules::is_plain(&r,lref_paths::scrutinee(&r));
+    let mut last = cert_text::list();
+    if plain {
+        arms(&mut r,b"crossed",b"",b"",b"{stop}",b"{stop}",reverse);
+        def(&mut r,b"crossed",b"let {binding} = {crossed};\n");
+        guarded_starts(&r,&mut last,b"{s_shared}",b"");
+    }
+    ends(&mut r,b"pending@",b"{guard}",b"",b"{hit}");
+    if f.count == 2 {
+        capture2(&mut r,b"x_",f.hit,f.first,MATCH,MATCH,f.second,AFTER,AFTER,b"learn_payload");
+        ends(&mut r,b"extra@",b"{guard}",b"{next}",b"return {x_result0};\n");
+    }
+    let lhs = operand(&r,f.first,0);
+    let rhs = operand(&r,f.first,1);
+    for k in 0usize..2 {
+        let a = if k == 0 { MATCH } else { AFTER };
+        let b = if k == 0 { AFTER } else { MATCH };
+        capture2(&mut r,b"o_",f.first,lhs,a,a,rhs,b,b,b"learn_operand");
+        def(&mut r,b"calc",b"let learn_payload0 = {o_result0};\n");
+        def(&mut r,b"value",b"{o_after0}{calc}");
+        if plain { guarded_starts(&r,&mut last,b"{o_shared}",b"{value}"); }
+        window_starts(&mut r,f.count == 2);
+    }
+    for i in 0usize..cert_text::entries(&last) {
+        let start = cert_text::entry(&last,i);
+        say(&mut r,b"begin",&start);
+        add(&mut r,b"window-guard",b"{prior}{begin}{copied0}");
+        add(&mut r,b"window-guard",b"{prior}{begin}{copied1}");
+    }
+}
+
+pub fn inverted(r: &mut Rules, pass: usize) uses alloc {
+    if !open(&mut r,true) || !computes(&r) || r.gate == 0 { return; }
+    if !lref_payload::snapshot(&mut r) { return; }
+    let f = lref_payload::fields(&r);
+    if !f.good || f.count == 0 { return; }
+    lref_plain::stage(&mut r);
+    def(&mut r,b"commit_miss",b"{commit}{no}");
+    capture1(&mut r,b"s_",f.hit,f.first,MATCH,MATCH,b"learn_payload");
+    def(&mut r,b"hit",b"return {s_result0};\n");
+    ends(&mut r,b"copied@",b"{guard}",b"{next}",b"{hit}");
+    ends(&mut r,b"borrowed@",b"{cond}",b"{next}",b"{hit}");
+    for k in 0usize..2 {
+        let reverse = k == 1;
+        if reverse && lref_rules::catches_all(&r) { continue; }
+        if reverse {
+            arms(&mut r,b"forked",b"",b"",b"",b"",true);
+            def(&mut r,b"select",b"let {binding} = {forked};\n");
+        } else { def(&mut r,b"select",b"{selected}"); }
+        if pass == WINDOW { inverted_window(&mut r,f,reverse); }
+        else if pass == ORIGINAL { inverted_original(&mut r,f,reverse); }
+        else if what(&r,f.first) == syn_ast::BINARY { inverted_recombine(&mut r,f); }
+    }
+}

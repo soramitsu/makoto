@@ -1,0 +1,55 @@
+(def Pk16 BiI (BiS (BiS (BiS Pk13))))
+(def XzTag (-> JwIndex JzAddr RwAddr MsWord MsWord)
+  (fn idx JwIndex addr JzAddr h RwAddr t MsWord (h (addr h (idx t)))))
+(def XzFun (-> JwIndex JzAddr RwAddr MsWord MsWord)
+  (fn idx JwIndex addr JzAddr h RwAddr t MsWord (h (addr h (BiS (idx t))))))
+(def XzArg (-> JwIndex JzAddr RwAddr MsWord MsWord)
+  (fn idx JwIndex addr JzAddr h RwAddr t MsWord (h (addr h (BiS (BiS (idx t)))))))
+(def XzApp (-> RwAddr JwIndex JzAddr RwAddr MsWord Prop)
+  (fn word RwAddr idx JwIndex addr JzAddr h RwAddr t MsWord
+    (McWordEq (XzTag idx addr h t) (word Pk10))))
+; Certificate of a paired first-field walk in a single raw heap.
+; This is an intermediate result of the scan, never a premise of
+; the comparison command.
+(def XzPush (-> RwAddr JwIndex JzAddr RwAddr SpRelation Prop)
+  (fn word RwAddr idx JwIndex addr JzAddr h RwAddr P SpRelation
+    (let app (XzApp word idx addr h) (let first (XzFun idx addr h)
+      (Pi x MsWord y MsWord
+        (-> (app x) (app y) (P (first x) (first y)) (P x y)))))))
+(def XzChain (-> RwAddr JwIndex JzAddr RwAddr MsWord SpRelation)
+  (fn word RwAddr idx JwIndex addr JzAddr h RwAddr root MsWord x MsWord y MsWord
+    (Pi P SpRelation
+      (-> (P root root) (XzPush word idx addr h P) (P x y)))))
+
+; Peel one pair of matching APP tags or identify both registers
+; with the common root. Preserve the actual raw tail for induction.
+(thm XzInspect
+  (Pi word RwAddr idx JwIndex addr JzAddr h RwAddr root MsWord x MsWord y MsWord
+    (let A (XzChain word idx addr h root) (let app (XzApp word idx addr h)
+    (let first (XzFun idx addr h)
+      (-> (A x y)
+          (Pi R Prop (-> (-> (McWordEq x root) (McWordEq y root) R)
+              (-> (app x) (app y) (A (first x) (first y)) R) R)))))))
+  (fn word RwAddr idx JwIndex addr JzAddr h RwAddr root MsWord x MsWord y MsWord
+    (let A (XzChain word idx addr h root) (let app (XzApp word idx addr h)
+    (let first (XzFun idx addr h)
+    (let B (fn l MsWord r MsWord
+          (Pi R Prop (-> (-> (McWordEq l root) (McWordEq r root) R)
+              (-> (app l) (app r) (A (first l) (first r)) R) R)))
+    (let pairOf (fn l MsWord r MsWord (And (A l r) (B l r)))
+    (fn walk (A x y)
+      (right (A x y) (B x y)
+        (walk pairOf
+          (pair (A root root) (B root root)
+            (fn P SpRelation base (P root root) step (XzPush word idx addr h P) base)
+            (fn R Prop stop (-> (McWordEq root root) (McWordEq root root) R)
+                more (-> (app root) (app root) (A (first root) (first root)) R)
+              (stop (SpWord root) (SpWord root))))
+          (fn l MsWord r MsWord a (app l) b (app r) prior (pairOf (first l) (first r))
+            (let tail (left (A (first l) (first r)) (B (first l) (first r)) prior)
+              (pair (A l r) (B l r)
+                (fn P SpRelation base (P root root) step (XzPush word idx addr h P)
+                  (step l r a b (tail P base step)))
+                (fn R Prop stop (-> (McWordEq l root) (McWordEq r root) R)
+                    more (-> (app l) (app r) (A (first l) (first r)) R)
+                  (more a b tail)))))))))))))))

@@ -215,32 +215,51 @@ fn fill(x: &mut Exec, c: usize, k: usize, data: &[u8]) -> bool uses alloc {
 
 // The storage of one element, by the emitted C representation: twice the size
 // plus the alignment, which divides the size and so is the lowest bit. 0 when
-// it exceeds the byte budget or needs a type that is still missing.
-fn layout(p: &Image, m: &mut int_types::Layouts, ty: u64, fuel: usize) -> u64 uses alloc
-    decreases fuel
-{
-    if fuel == 0 { return 0; }
+// it exceeds the byte budget or needs a type that is still missing. Types
+// nest without a bound: those around the innermost one wait in a list, and
+// named types go to the list in `stride`.
+fn layout(p: &Image, m: &mut int_types::Layouts, ty: u64) -> u64 uses alloc {
+    let mut around: Vec<u64> = vec_new();
+    let mut at = ty;
+    while wraps(&p,at) {
+        core_types::append(&mut around,at);
+        at = ty_child(&p,at);
+    }
+    let mut e = innermost(&p,&mut m,at);
+    let mut left = around.len();
+    while left > 0 {
+        left -= 1;
+        let k = tag(&p,around[left]);
+        if k == TY_ARRAY {
+            let count = ty_ordinal(&p,around[left]);
+            e = if e == 0 || size_of(e) > RESERVE_LIMIT/count { 0 } else { pack(size_of(e)*count,align_of(e)) };
+        }
+        if k == TY_MUTEX { e = after(scalar(4),e); }
+        if k == TY_OPTION { e = after(scalar(1),e); }
+    }
+    e
+}
+
+// Whether the layout follows from that of the type inside. An Option of a
+// pointer is one pointer.
+fn wraps(p: &Image, ty: u64) -> bool {
+    let k = tag(&p,ty);
+    if k == TY_ATOMIC || k == TY_MUTEX { return true; }
+    if k == TY_ARRAY { return ty_ordinal(&p,ty) != 0; }
+    if k != TY_OPTION { return false; }
+    let inner = tag(&p,int_types::strip(&p,payload(&p,ty)));
+    inner != TY_BOX && inner != TY_SHARED
+}
+
+fn innermost(p: &Image, m: &mut int_types::Layouts, ty: u64) -> u64 uses alloc {
     let k = tag(&p,ty);
     let a = payload(&p,ty);
-    if k == TY_UNIT || k == TY_BOOL || k == TY_ARRAY && ty_ordinal(&p,ty) == 0 { return scalar(1); }
+    if k == TY_UNIT || k == TY_BOOL || k == TY_ARRAY { return scalar(1); }
     if k == TY_BIGINT || k == TY_BIGUINT || k == TY_SLICE { return pack(16,8); }
     if k == TY_INT { return scalar((int_bits(a)/8) as u64); }
     if k == TY_VEC { return pack(24,8); }
-    if k == TY_BOX || k == TY_SHARED || k == TY_TASK { return scalar(8); }
-    if k == TY_ATOMIC { return layout(&p,&mut m,a,fuel-1); }
-    if k == TY_ARRAY {
-        let e = layout(&p,&mut m,ty_child(&p,ty),fuel-1);
-        if e == 0 || size_of(e) > RESERVE_LIMIT/ty_ordinal(&p,ty) { return 0; }
-        return pack(size_of(e)*ty_ordinal(&p,ty),align_of(e));
-    }
-    if k == TY_MUTEX { return after(scalar(4),layout(&p,&mut m,a,fuel-1)); }
-    if k == TY_OPTION {
-        let inner = tag(&p,int_types::strip(&p,a));
-        if inner == TY_BOX || inner == TY_SHARED { return scalar(8); }
-        return after(scalar(1),layout(&p,&mut m,a,fuel-1));
-    }
-    if k == TY_REFINED { return layout(&p,&mut m,int_types::strip(&p,ty),fuel-1); }
-    if k == TY_STRUCT || k == TY_ENUM {
+    if k == TY_BOX || k == TY_SHARED || k == TY_TASK || k == TY_OPTION { return scalar(8); }
+    if k == TY_STRUCT || k == TY_ENUM || k == TY_REFINED {
         let found = m.known[a as usize];
         if found == 0 { m.missing = a+1; }
         return if found < 2 { 0 } else { found };
@@ -250,12 +269,13 @@ fn layout(p: &Image, m: &mut int_types::Layouts, ty: u64, fuel: usize) -> u64 us
 
 // The layout of a named type, 0 when it lacks another one.
 fn record(p: &Image, m: &mut int_types::Layouts, a: u64) -> u64 uses alloc {
-    let kind = tag(&p,core_types::type_def(&p,a));
-    let fuel = 512usize;
+    let def = core_types::type_def(&p,a);
+    let kind = tag(&p,def);
+    if kind == core_ids::TYPEDEF_REFINE { return layout(&p,&mut m,get(&p,payload(&p,def),core_ids::REFINEDEF_BASE)); }
     if kind == core_ids::TYPEDEF_STRUCT {
         let fields = int_types::struct_fields(&p,a);
         let mut r = Record { size: 0, align: 1, fine: true };
-        for i in 0usize..len(&p,fields) { extend(&mut r,layout(&p,&mut m,int_types::field_type(&p,fields,i),fuel-1)); }
+        for i in 0usize..len(&p,fields) { extend(&mut r,layout(&p,&mut m,int_types::field_type(&p,fields,i))); }
         return close(&r);
     }
     if kind == core_ids::TYPEDEF_ENUM {
@@ -266,7 +286,7 @@ fn record(p: &Image, m: &mut int_types::Layouts, a: u64) -> u64 uses alloc {
         for v in 0usize..int_types::variant_count(&p,a) {
             let types = int_types::variant_types(&p,a,v as u64);
             let mut r = Record { size: 0, align: 1, fine: true };
-            for i in 0usize..len(&p,types) { extend(&mut r,layout(&p,&mut m,item(&p,types,i),fuel-1)); }
+            for i in 0usize..len(&p,types) { extend(&mut r,layout(&p,&mut m,item(&p,types,i))); }
             let arm = close(&r);
             if arm == 0 { return 0; }
             if size_of(arm) > size { size = size_of(arm); }
@@ -317,7 +337,7 @@ pub fn stride(p: &Image, m: &mut int_types::Layouts, ty: u64) -> u64 uses alloc 
     let mut top = 0usize;
     while top <= m.known.len() {
         m.missing = 0;
-        let e = if top == 0 { layout(&p,&mut m,ty,512) } else { record(&p,&mut m,wait[top-1]) };
+        let e = if top == 0 { layout(&p,&mut m,ty) } else { record(&p,&mut m,wait[top-1]) };
         if m.missing != 0 {
             int_heap::widen(&mut wait,top+1);
             wait[top] = m.missing-1;

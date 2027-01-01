@@ -14,7 +14,7 @@ production_init
 observer=${S1_PRODUCTION_OBSERVER:-}
 if [[ ! $observer ]]; then
     observer="$work/observe"
-    compile_observer "$s1/production.rs" "$observer" "$root" 0 production
+    compile_observer production "$observer" 0
 fi
 reject() {
     if "$driver" "$@" > "$work/unexpected" 2> "$work/err"; then

@@ -274,7 +274,7 @@ def exercise_server(binary, directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu.exe")
+    parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/makoto/bin/kamotsu.exe")
     parser.add_argument("--architecture", choices=("x86_64", "aarch64"))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--export", type=Path)

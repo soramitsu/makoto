@@ -1,6 +1,6 @@
 # Builds and releases of workspaces, pinned roots and replacements, and what
-# they record. The packages are those of package_plan.rs, build_history.rs,
-# source_updates.rs and replace_and_approval.rs in crates/kamotsu/tests.
+# they record. The packages are those of the Rust tests for plans, histories,
+# updates, replacements and approvals at revision 48cecfbf.
 # shellcheck disable=SC2046,SC2086
 . "$tests/lib.sh"
 export KAMOTSU_JOBS=1
@@ -111,7 +111,11 @@ for mask in 022 077 027; do
     (umask "$mask"; cd "$mask"; "$tool" $release > /dev/null 2>&1) || note "umask $mask: a release failed"
     (cd "$mask/target/release/" && find . -type d ! -perm 755 -o -type f ! -perm 644 | LC_ALL=C sort) > odd
     show odd
-    note "umask $mask: $(basename "$(readlink "$mask/target/release")") $(find "$mask/target/release/" ! -name . -print | wc -l | tr -d ' ') names," \
+    # The name of the published directory has the toolchain in it.
+    name=$(basename "$(readlink "$mask/target/release")")
+    first=${first:-$name}
+    if [ "$name" = "$first" ]; then name='the same directory'; fi
+    note "umask $mask: $name, $(find "$mask/target/release/" ! -name . -print | wc -l | tr -d ' ') names," \
         "Kamotsu.lock $(find "$mask/Kamotsu.lock" -perm 644 -print | wc -l | tr -d ' ') $(find "$mask/Kamotsu.lock" -perm 600 -print | wc -l | tr -d ' ') $(find "$mask/Kamotsu.lock" -perm 640 -print | wc -l | tr -d ' ')"
 done
 tree 022/target/release/
@@ -245,12 +249,12 @@ run plan --replace leaf=../local/major
 checkout minor leaf 1.5.0
 echo '// a local edit' >> ../local/minor/src/leaf.mkt
 json plan --replace leaf=../local/minor
-checkout extra right 1.0.0 leaf@^1 extra@^1
+checkout adds right 1.0.0 leaf@^1 extra@^1
 checkout wants right 1.0.0 leaf@^2
 checkout bar right 1.0.0 leaf=../bar
 checkout nested right 1.0.0 leaf=../vendor/leaf
 checkout above right 1.0.0 leaf=../../leaf
-for name in extra wants bar nested above; do
+for name in adds wants bar nested above; do
     for words in plan check; do run $words --replace right=../local/$name; done
 done
 checkout sibling right 1.0.0 leaf=../leaf
@@ -287,7 +291,7 @@ same
 
 begin approved 'Approved plans proceed, and changed ones stop before any step'
 diamond . app
-for name in left right; do plain "$name" "$name"; done
+for name in left right app; do plain "$name" "$name"; done
 file leaf/src/word.spec.mkt 'pub fn value() -> u8 ensures result == 12;
 example value() == 12;
 example value() != 11;'

@@ -1,0 +1,106 @@
+; Only a positive loose count under a binder triggers subtraction.
+(def ZjLower (-> RwAddr JwIndex BiI MsWord MsWord (-> MsWord CxCmd) CxCmd)
+  (fn word RwAddr idx JwIndex max BiI k MsWord r MsWord cont (-> MsWord CxCmd)
+    (CxIf (Not (McWordEq k (word Pk10)))
+      (CxIf (BiLt BiZ (idx r))
+        (CxSub max (idx r) Pk1 (fn n BiI (cont (word n))))
+        (cont r))
+      (cont r))))
+
+; Relate the output word to the selected branch. The checked
+; subtraction gives the predecessor equation and the upper bound.
+(def ZjLowered (-> RwAddr JwIndex BiI MsWord MsWord MsWord Prop)
+  (fn word RwAddr idx JwIndex max BiI k MsWord r MsWord v MsWord
+    (let app (McWordEq k (word Pk10)) (let i (idx r)
+      (Pi R Prop
+        (-> (-> app (McWordEq r v) R)
+            (-> (Not app) (BiEq i BiZ) (McWordEq r v) R)
+            (Pi n BiI (-> (Not app) (BiLt BiZ i) (BiLe i max)
+                          (PdPlus n Pk1 i) (McWordEq (word n) v) R))
+            R))))))
+
+; The negative guard has a double negation on its false branch.
+; ZeDecision supplies the required equality decision on words.
+(thm ZjLowerRead
+  (Pi word RwAddr idx JwIndex max BiI k MsWord r MsWord cont (-> MsWord CxCmd)
+      H RwAddr b BiI ok CxEnd
+    (let app (McWordEq k (word Pk10))
+      (-> (Or app (Not app)) (BiNat (idx r))
+          (CxOk (ZjLower word idx max k r cont) H b ok)
+          (Pi R Prop (-> (Pi v MsWord
+            (-> (ZjLowered word idx max k r v) (CxOk (cont v) H b ok) R)) R)))))
+  (fn word RwAddr idx JwIndex max BiI k MsWord r MsWord cont (-> MsWord CxCmd)
+      H RwAddr b BiI ok CxEnd
+    (let app (McWordEq k (word Pk10)) (let i (idx r)
+    (let sub (fn n BiI (cont (word n)))
+    (let minus (CxSub max i Pk1 sub)
+    (let branch (CxIf (BiLt BiZ i) minus (cont r))
+    (let active (fn v MsWord (CxOk (cont v) H b ok))
+    (let keep (fn v MsWord R Prop (-> app (McWordEq r v) R))
+    (let zero (fn v MsWord R Prop (-> (Not app) (BiEq i BiZ) (McWordEq r v) R))
+    (let pred (fn v MsWord R Prop (Pi n BiI (-> (Not app) (BiLt BiZ i) (BiLe i max)
+                (PdPlus n Pk1 i) (McWordEq (word n) v) R)))
+    (fn decide (Or app (Not app)) nat (BiNat i)
+        run (CxOk (ZjLower word idx max k r cont) H b ok)
+        R Prop give (Pi v MsWord (-> (ZjLowered word idx max k r v) (active v) R))
+      (CxCase (Not app) branch (cont r) H b ok run R
+        (fn other (Not app) tested (CxOk branch H b ok)
+          (CxCase (BiLt BiZ i) minus (cont r) H b ok tested R
+            (fn positive (BiLt BiZ i) debit (CxOk minus H b ok)
+              (CxMinus max i Pk1 sub H b ok debit R
+                (fn n BiI bound (BiLe i max) fits (BiLe Pk1 i)
+                    sum (PdPlus n Pk1 i) next (active (word n))
+                  (let v (word n)
+                    (give v
+                      (fn Q Prop yes (keep v Q) flat (zero v Q) down (pred v Q)
+                        (down n other positive bound sum (RwId v)))
+                      next)))))
+            (fn low (Not (BiLt BiZ i)) next (active r)
+              (RwSplit BiZ i nat R
+                (fn eq (BiEq BiZ i)
+                  (give r
+                    (fn Q Prop yes (keep r Q) flat (zero r Q) down (pred r Q)
+                      (flat other (BiSym BiZ i eq) (RwId r)))
+                    next))
+                (fn gt (BiLt BiZ i) (low gt R))))))
+        (fn same (Not (Not app)) next (active r)
+          (decide R
+            (fn tag app
+              (give r
+                (fn Q Prop yes (keep r Q) flat (zero r Q) down (pred r Q)
+                  (yes tag (RwId r)))
+                next))
+            (fn other (Not app) (same other R)))))))))))))))))
+
+; Reconstruct precisely the branch whose output resumes at H,b.
+(thm ZjLowerRun
+  (-> BiSep
+    (Pi word RwAddr idx JwIndex max BiI k MsWord r MsWord cont (-> MsWord CxCmd)
+        H RwAddr b BiI ok CxEnd v MsWord
+      (-> (ZjLowered word idx max k r v) (CxOk (cont v) H b ok)
+          (CxOk (ZjLower word idx max k r cont) H b ok))))
+  (fn sep BiSep word RwAddr idx JwIndex max BiI k MsWord r MsWord cont (-> MsWord CxCmd)
+      H RwAddr b BiI ok CxEnd v MsWord
+      lowered (ZjLowered word idx max k r v) run (CxOk (cont v) H b ok)
+    (let app (McWordEq k (word Pk10)) (let i (idx r)
+    (let sub (fn n BiI (cont (word n)))
+    (let minus (CxSub max i Pk1 sub)
+    (let branch (CxIf (BiLt BiZ i) minus (cont r))
+    (let active (fn u MsWord (CxOk (cont u) H b ok))
+    (let resume (fn u MsWord eq (McWordEq u v) (McBack u v eq active run))
+    (let enter (CxOkYes (Not app) branch (cont r) H b ok)
+      (lowered (CxOk (ZjLower word idx max k r cont) H b ok)
+        (fn tag app eq (McWordEq r v)
+          (CxOkNo (Not app) branch (cont r) H b ok
+            (fn other (Not app) (other tag)) (resume r eq)))
+        (fn other (Not app) zero (BiEq i BiZ) eq (McWordEq r v)
+          (enter other
+            (CxOkNo (BiLt BiZ i) minus (cont r) H b ok
+              (fn gt (BiLt BiZ i)
+                (sep BiZ (BiZeroOnly sep Pk1 (zero (BiLe Pk1) gt))))
+              (resume r eq))))
+        (fn n BiI other (Not app) positive (BiLt BiZ i) bound (BiLe i max)
+            sum (PdPlus n Pk1 i) eq (McWordEq (word n) v)
+          (enter other
+            (CxOkYes (BiLt BiZ i) minus (cont r) H b ok positive
+              (CxOkSub max i Pk1 n sub H b ok bound positive sum (resume (word n) eq))))))))))))))))

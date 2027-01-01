@@ -10,6 +10,7 @@ vm=DataStaticVM.lean
 check=DataStaticCheck
 export LEAN_NUM_THREADS=1
 lean_run() { lean -j1 -s131072 -M6800 "$@"; }
+ulimit -s "$(ulimit -H -s)"
 mkdir "$rules"
 "$bin" "$tree/$check.lean" lean-edit "$plan" SpelledFacts >"$rules/facts"
 "$bin" "$rules/facts" lean-edit "$plan" SpelledHoles >"$rules/$check.lean"

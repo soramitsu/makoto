@@ -1,0 +1,107 @@
+// Reuse the implementation's callable interface verbatim. Contracts and
+// example suffixes are read separately by lex_decl from their owning file.
+use cert_text::List;
+use cert_text::put;
+use syn_ast::Ast;
+use syn_ast::get;
+
+pub struct Signature {
+    // From the end of the function name up to the result type, including
+    // the arrow and any comments or whitespace on either side of it.
+    pub parameters: Vec<u8>,
+    pub result_type: Vec<u8>,
+    pub names: List,
+}
+
+fn signature(tree: &Ast, source: &[u8], function: usize, problem: &mut Vec<u8>)
+        -> Option<Signature> uses alloc {
+    let result_node = get(&tree,function,syn_ast::FN_RET);
+    if result_node == 0 {
+        put(&mut problem,b"expected a result type");
+        return None;
+    }
+    let start = syn_ast::hi(&tree,get(&tree,function,syn_ast::ITEM_NAME));
+    let span = syn_ast::span(&tree,result_node);
+    let parameters = cert_text::copy(&source[start..span.lo]);
+    let result_type = cert_text::copy(&source[span.lo..span.hi]);
+    let params = get(&tree,function,syn_ast::FN_PARAMS);
+    let mut names = cert_text::list();
+    for i in 0usize..syn_ast::len(&tree,params) {
+        let p = syn_ast::item(&tree,params,i);
+        let id = get(&tree,p,syn_ast::PARAM_NAME);
+        cert_text::push(&mut names,&tree.texts[syn_ast::name(&tree,id)]);
+    }
+    let found = Signature { parameters: parameters, result_type: result_type, names: names };
+    Some(found)
+}
+
+pub fn of(source: &[u8], name: &[u8], problem: &mut Vec<u8>) -> Option<Signature> uses alloc {
+    cert_text::reset(&mut problem,b"");
+    let mut parser = syn_parse::parser();
+    if !syn_utf8::check(&mut parser.diags,&source,0) {
+        put(&mut problem,b"cannot parse the package source");
+        return None;
+    }
+    let file = syn_parse::parse(&mut parser,&source,0,syn_ast::ROLE_IMPL);
+    if diag::error_count(&parser.diags) != 0 {
+        put(&mut problem,b"cannot parse the package source");
+        return None;
+    }
+    let items = get(&parser.tree,file,syn_ast::FILE_ITEMS);
+    for i in 0usize..syn_ast::len(&parser.tree,items) {
+        let item = syn_ast::item(&parser.tree,items,i);
+        if syn_ast::kind(&parser.tree,item) != syn_ast::FN_ITEM
+            || get(&parser.tree,item,syn_ast::ITEM_GENERICS) != 0 { continue; }
+        let id = get(&parser.tree,item,syn_ast::ITEM_NAME);
+        if syn_ast::named(&parser.tree,id,&name) {
+            return signature(&parser.tree,&source,item,&mut problem);
+        }
+    }
+    put(&mut problem,b"expected a non-generic implementation of ");
+    put(&mut problem,&name);
+    None
+}
+
+fn mark(seen: &mut [u8], id: usize) -> bool {
+    if seen[id] != 0 { return false; }
+    seen[id] = 1;
+    true
+}
+
+// The two files share the lexer's interned text IDs. Keep only actual
+// identifier tokens, even if the same spelling also occurs in a literal.
+fn collect(tree: &mut Ast, seen: &mut Vec<u8>, all: &mut List, source: &[u8])
+        -> bool uses alloc {
+    let mut diags = diag::diagnostics();
+    if !syn_utf8::check(&mut diags,&source,0) { return false; }
+    let tokens = syn_lex::lex(&mut tree,&mut diags,&source,0);
+    let count = tree.texts.len();
+    let start = seen.len();
+    let room = vec_try_reserve(&mut seen,count-start);
+    assert room;
+    for i in start..count { vec_push(&mut seen,0); }
+    for i in 0usize..syn_lex::count(&tokens) {
+        if syn_lex::kind(&tokens,i) != syn_lex::NAME { continue; }
+        let id = syn_lex::text(&tokens,i);
+        if !mark(&mut seen,id) { continue; }
+        cert_text::push(&mut all,&source[syn_lex::lo(&tokens,i)..syn_lex::hi(&tokens,i)]);
+    }
+    true
+}
+
+// Helper names must avoid the union of the implementation and companion
+// identifiers. A warm start without a companion passes an empty interface.
+pub fn names(implementation: &[u8], interface: &[u8], problem: &mut Vec<u8>)
+        -> Option<List> uses alloc {
+    cert_text::reset(&mut problem,b"");
+    let mut tree = syn_ast::ast();
+    let mut seen: Vec<u8> = vec_new();
+    let mut all = cert_text::list();
+    if !collect(&mut tree,&mut seen,&mut all,&implementation)
+        || !collect(&mut tree,&mut seen,&mut all,&interface) {
+        put(&mut problem,b"cannot parse the package source");
+        return None;
+    }
+    let ordered = cert_text::sorted(&all);
+    Some(ordered)
+}

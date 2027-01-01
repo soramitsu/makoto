@@ -1,0 +1,72 @@
+use cert_text::entries;
+use cert_text::compare_entry;
+
+fn refused(interface: &[u8], implementation: &[u8], reason: &[u8]) -> bool uses alloc {
+    let mut message = cert_text::copy(b"previous diagnostic");
+    let mut d = lex_decl::empty();
+    !lex_decl::read(&interface,&implementation,b"m",b"f",&mut d,&mut message)
+        && std::bytes::equal(&message,&reason)
+}
+
+#[test]
+fn declarations_keep_their_own_clauses_and_examples() uses alloc {
+    let interface = b"pub fn f(x: BigInt) -> BigInt requires x > 0 ensures result == 2 * x ensures x < result;\nexample f(1) admits 2;\nexample g(1) admits 3;";
+    let mut d = lex_decl::empty();
+    let mut error: Vec<u8> = vec_new();
+    assert lex_decl::read(&interface,b"",b"m",b"f",&mut d,&mut error);
+    assert error.len() == 0;
+    assert entries(&d.preconditions) == 1 && compare_entry(&d.preconditions,0,b"x > 0") == 0;
+    assert entries(&d.postconditions) == 2;
+    assert compare_entry(&d.postconditions,0,b"result == 2 * x") == 0;
+    assert compare_entry(&d.postconditions,1,b"x < result") == 0;
+    assert entries(&d.examples) == 1 && compare_entry(&d.examples,0,b"(1) admits 2;") == 0;
+    assert refused(b"pub fn g(x: BigInt) -> BigInt;",b"",b"expected a non-generic declaration of m::f");
+}
+
+#[test]
+fn private_functions_take_clauses_and_examples_only_from_the_definition_file() uses alloc {
+    let interface = b"pub fn g(x: u8) -> u8 ensures result == x;\nexample f(0) admits 0;";
+    let implementation = b"fn f(x: u8) -> u8 requires x > 1 requires x < 7 ensures result == x decreases x { x }\nexample m::f(4) admits 4;";
+    let mut d = lex_decl::empty();
+    let mut error: Vec<u8> = vec_new();
+    assert lex_decl::read(&interface,&implementation,b"m",b"f",&mut d,&mut error);
+    assert error.len() == 0;
+    assert entries(&d.preconditions) == 2;
+    assert compare_entry(&d.preconditions,0,b"x > 1") == 0;
+    assert compare_entry(&d.preconditions,1,b"x < 7") == 0;
+    assert entries(&d.postconditions) == 1 && compare_entry(&d.postconditions,0,b"result == x") == 0;
+    assert entries(&d.examples) == 1 && compare_entry(&d.examples,0,b"(4) admits 4;") == 0;
+}
+
+#[test]
+fn specification_preserves_local_example_suffixes_in_source_order() uses alloc {
+    let interface = b"example m::f /* first */ (1) forbids 3;\nexample other::f(1) admits 3;\npub fn f(x: u8) -> u8 ensures result /* same */ == x;\nexample m::g(1) admits 1;\nexample f(5) admits 5;";
+    let implementation = b"pub fn f(x: u8) -> u8 requires x > 0 { x } example f(7) admits 7;";
+    let mut d = lex_decl::empty();
+    let mut error: Vec<u8> = vec_new();
+    assert lex_decl::read(&interface,&implementation,b"m",b"f",&mut d,&mut error);
+    assert error.len() == 0;
+    assert entries(&d.preconditions) == 0 && entries(&d.postconditions) == 1;
+    assert compare_entry(&d.postconditions,0,b"result /* same */ == x") == 0;
+    assert entries(&d.examples) == 2;
+    assert compare_entry(&d.examples,0,b" /* first */ (1) forbids 3;") == 0;
+    assert compare_entry(&d.examples,1,b"(5) admits 5;") == 0;
+}
+
+#[test]
+fn malformed_files_and_generic_declarations_are_refused() uses alloc {
+    let reason = b"cannot parse the package source";
+    let valid = b"fn f() -> u8 { 1 }";
+    assert refused(b"pub fn g(;", &valid, &reason);
+    assert refused(b"pub fn f() -> u8; example f(;", &valid, &reason);
+    assert refused(b"", b"fn f() -> u8 { 1 } fn g() {", &reason);
+    let broken = [255u8];
+    assert refused(&broken,&valid,&reason);
+    assert refused(b"",b"fn f<T>(x: T) -> T { x }",b"expected a non-generic declaration of m::f");
+    // A matching specification makes parsing the body unnecessary.
+    let mut d = lex_decl::empty();
+    let mut error: Vec<u8> = vec_new();
+    assert lex_decl::read(b"pub fn f() -> u8;",&broken,b"m",b"f",&mut d,&mut error);
+    assert error.len() == 0;
+    assert entries(&d.examples) == 0;
+}

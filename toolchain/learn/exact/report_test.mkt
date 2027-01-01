@@ -1,0 +1,55 @@
+// Recreate the reports for a recorded successful fit. The proof counts
+// here are fixture data. examples-check.sh independently runs the prover,
+// interpreter, release builder and verifier on the generated source.
+fn replay() -> Option<()> uses alloc,fs,env,io {
+    let mut args = cert_text::list();
+    cert_text::push(&mut args,b"--examples");
+    cert_text::push(&mut args,b"rows.json");
+    let mut problem: Vec<u8> = vec_new();
+    let request = lex_request::parse(&args,&mut problem)?;
+    let table = leval_table::read(&request.examples,&mut problem);
+    if problem.len() != 0 { return None; }
+    let e = leval_table::decode(&table,&mut problem);
+    if problem.len() != 0 { return None; }
+    let policy = options::defaults();
+    let declared: Vec<u64> = vec_new();
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let mut choices: Vec<search::Candidate> = vec_new();
+    let fit = lex_observed::settle(&e,&declared,&policy,&mut nodes,&mut terms,&mut choices,&mut problem)?;
+    let proposed = lex_probe::propose(b"predict",&e,&fit,&nodes,&terms,&choices)?;
+    let candidates = cert_text::entries(&proposed.lines);
+    assert candidates == 16;
+    let mut failures = cert_text::list();
+    for i in 0usize..16 { cert_text::push(&mut failures,b""); }
+    let chosen = lex_select::choose(&request.target,&proposed.lines,proposed.observed,&failures,1,1,&mut problem)?;
+    let tree = cert_text::copy(b"sha256:46b40473ef314a7f02e6e64018d4ab84f655466ecf359f43f6f627d6d3d2c11a");
+    let review = cert_text::copy(b"sha256:02e89768e0b620ef7b101576fc552e29de5ee1f12bd78d3ac5e7d1dd74472db1");
+    let profile = cert_text::copy(b"makoto-linear/4");
+    let mut checked = lex_report::Checked { tree: tree, review: review, profile: profile,
+        obligations: 0, proved: 0, assumptions: 0 };
+    let mut d = cert_value::new();
+    let root = cert_value::table(&mut d);
+    // Neither an empty proof nor a partial replay may yield a success report.
+    assert lex_report::add(&mut d,root,&request,&table.digest,&e,&fit,&nodes,&terms,&choices,
+                           &chosen,candidates,&checked) == None;
+    checked.obligations = 14;
+    checked.proved = 13;
+    assert lex_report::add(&mut d,root,&request,&table.digest,&e,&fit,&nodes,&terms,&choices,
+                           &chosen,candidates,&checked) == None;
+    assert cert_value::size(&d,root) == 0;
+    checked.proved = 14;
+    lex_report::add(&mut d,root,&request,&table.digest,&e,&fit,&nodes,&terms,&choices,
+                    &chosen,candidates,&checked)?;
+    let saved = lex_report::saved(&d,root);
+    let human = lex_summary::render(&request.target,b"rows",&fit,&nodes,&terms,&choices,&chosen,
+                                    candidates,checked.obligations)?;
+    print_bytes(&saved);
+    print_bytes(&human);
+    Some(())
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    if replay() == Some(()) { return 0; }
+    1
+}

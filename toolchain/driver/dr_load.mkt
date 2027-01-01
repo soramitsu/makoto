@@ -7,6 +7,10 @@
 //   regenerate(r, root, f, carried)
 //                                the same for a verification, which names its
 //                                step in every report
+//   shipped(r, dir, bound, carried, problem)
+//                                the same for a bundle, or the sources beside
+//                                a pinned certificate. The text of every
+//                                report is in `problem`, not printed
 //   bundled(r, dir, expected, carried)
 //                                `kamotsu bundle verify`, with its exit status
 //   assembled(r, t, i, tools, carried)
@@ -54,22 +58,28 @@ pub struct Package {
     pub core: Vec<u8>, pub digest: Vec<u8>
 }
 
-// Says that the sources are those of a bundle.
-const BUNDLE: u64 = 3;
 // Says that the caller tells what a refusal means.
 const CASE: u64 = 4;
+// Keeps the text of every report for the caller.
+const SHIPPED: u64 = 5;
 
-// The errors of a verification name the step that refused. A bundle has one
-// error with the text of them all.
-fn tell(r: &mut Reporter, step: u64, list: &Diagnostics, files: &Sources) uses alloc,io {
+// The step of the reports, and the text of those that are kept.
+struct Told { step: u64, text: Vec<u8> }
+
+fn told(step: u64) -> Told uses alloc { Told { step: step, text: vec_new() } }
+
+// A blank line is between two records, also when they come one by one.
+fn keep(out: &mut Vec<u8>, list: &Diagnostics, files: &Sources) uses alloc {
+    if diag::count(&list) == 0 { return; }
+    if out.len() > 0 { put(&mut out,b"\n"); }
+    diag::render_all(&mut out,&list,&files);
+}
+
+// The errors of a verification name the step that refused.
+fn tell(r: &mut Reporter, s: &mut Told, list: &Diagnostics, files: &Sources) uses alloc,io {
+    let step = s.step;
+    if step == SHIPPED { keep(&mut s.text,&list,&files); return; }
     if step == 0 || step == CASE { cmd_report::diagnostics(&mut r,&list,&files); return; }
-    if step == BUNDLE {
-        if diag::count(&list) == 0 { return; }
-        let mut all: Vec<u8> = vec_new();
-        diag::render_all(&mut all,&list,&files);
-        cmd_report::refuse(&mut r,b"K0003",&all);
-        return;
-    }
     let mut words = cert_text::copy(b"refused at verification step ");
     cert_text::number(&mut words,step);
     for i in 0usize..diag::count(&list) {
@@ -83,26 +93,31 @@ fn tell(r: &mut Reporter, step: u64, list: &Diagnostics, files: &Sources) uses a
     }
 }
 
-fn refuse(r: &mut Reporter, step: u64, code: &[u8], words: &[u8]) uses alloc,io {
+fn refuse(r: &mut Reporter, s: &mut Told, code: &[u8], words: &[u8]) uses alloc,io {
     let mut list = diag::diagnostics();
     diag::error(&mut list,&code,diag::generated(),&words);
     let none = diag::sources();
-    tell(&mut r,step,&list,&none);
+    tell(&mut r,&mut s,&list,&none);
 }
 
 // One package through the front end. None after a report. `named` says that
 // the paths in the report name the package.
 pub fn node(r: &mut Reporter, step: u64, t: &Loaded, name: &[u8], carried: &Object, needed: &List, kept: &mut fr_package::Kept, named: bool) -> Option<Env> uses alloc,io {
+    let mut s = told(step);
+    front(&mut r,&mut s,&t,&name,&carried,&needed,&mut kept,named)
+}
+
+fn front(r: &mut Reporter, s: &mut Told, t: &Loaded, name: &[u8], carried: &Object, needed: &List, kept: &mut fr_package::Kept, named: bool) -> Option<Env> uses alloc,io {
     let n = src_graph::node(&t.g,&name);
     let problem = cmd_generate::check_node(&t,n,&name);
-    if problem.len() > 0 { refuse(&mut r,step,b"K0003",&problem); return None; }
+    if problem.len() > 0 { refuse(&mut r,&mut s,b"K0003",&problem); return None; }
     let mut e = fr_state::env(fr_package::language_02(&t.g,n))?;
     let mut list = diag::diagnostics();
     let good = fr_package::check_kept(&t.g,n,&carried,&needed,&mut e,&mut list,&mut kept);
     if !good {
-        if !named { tell(&mut r,step,&list,&e.src); return None; }
+        if !named { tell(&mut r,&mut s,&list,&e.src); return None; }
         let files = fr_strict::logical(&t.g,&name,&e.src);
-        tell(&mut r,step,&list,&files);
+        tell(&mut r,&mut s,&list,&files);
         return None;
     }
     Some(e)
@@ -111,7 +126,7 @@ pub fn node(r: &mut Reporter, step: u64, t: &Loaded, name: &[u8], carried: &Obje
 // `findings` counts what the strict packages did wrong. They do not stop the
 // graph, so that one run shows all of them, and their files have paths that
 // name the package. So have those of a later error.
-fn strict(r: &mut Reporter, step: u64, t: &Loaded, name: &[u8], e: &mut Env, findings: &mut [usize]) uses alloc,io {
+fn strict(r: &mut Reporter, s: &mut Told, t: &Loaded, name: &[u8], e: &mut Env, findings: &mut [usize]) uses alloc,io {
     let n = src_graph::node(&t.g,&name);
     if !cert_value::is_true(&t.g.d,cmd_graph::of_manifest(&t,n,b"strict_dependencies")) { return; }
     let mut own = diag::diagnostics();
@@ -119,13 +134,13 @@ fn strict(r: &mut Reporter, step: u64, t: &Loaded, name: &[u8], e: &mut Env, fin
     if count == 0 { return; }
     findings[0] += count;
     let files = fr_strict::logical(&t.g,&name,&e.src);
-    tell(&mut r,step,&own,&files);
+    tell(&mut r,&mut s,&own,&files);
 }
 
-fn dependency(r: &mut Reporter, step: u64, t: &Loaded, name: &[u8], carried: &Object, needed: &List, findings: &mut [usize]) -> bool uses alloc,io {
+fn dependency(r: &mut Reporter, s: &mut Told, t: &Loaded, name: &[u8], carried: &Object, needed: &List, findings: &mut [usize]) -> bool uses alloc,io {
     let mut own = fr_package::kept();
-    let mut e = match node(&mut r,step,&t,&name,&carried,&needed,&mut own,findings[0] > 0) { Some(made) => made, None => { return false; }, };
-    strict(&mut r,step,&t,&name,&mut e,&mut findings);
+    let mut e = match front(&mut r,&mut s,&t,&name,&carried,&needed,&mut own,findings[0] > 0) { Some(made) => made, None => { return false; }, };
+    strict(&mut r,&mut s,&t,&name,&mut e,&mut findings);
     true
 }
 
@@ -141,10 +156,18 @@ fn incomplete(r: &mut Reporter, f: &Flags) uses alloc,io {
 // What a command says when it cannot read the graph of its root.
 pub fn unplanned(r: &mut Reporter, f: &Flags) uses alloc,io { failed(&r,0); incomplete(&mut r,&f); }
 
-fn replaced(f: &Flags) -> List uses alloc {
+// NAME=DIRECTORY for each local replacement, as the build history keeps it.
+fn replaced(t: &Loaded) -> List uses alloc {
     let mut out = cert_text::list();
-    let mut c = first(&f.d,f.ask);
-    while c != NONE { let name = text(&f.d,cert_value::find(&f.d,c,b"package")); cert_text::push(&mut out,&name); c = next(&f.d,c); }
+    let mut c = first(&t.r,t.replaced);
+    while c != NONE {
+        let mut words = cmd_graph::member(&t.r,c,b"package");
+        put(&mut words,b"=");
+        let dir = cmd_graph::member(&t.r,c,b"directory");
+        put(&mut words,&dir);
+        cert_text::push(&mut out,&words);
+        c = next(&t.r,c);
+    }
     out
 }
 
@@ -163,19 +186,24 @@ fn reviewed(r: &mut Reporter, f: &Flags, k: &Doc, table: usize, files: &Sources)
 // The root of a graph, once every other package passed. `measured` says that
 // the caller looks for undeclared dependencies.
 pub fn last(r: &mut Reporter, step: u64, t: &mut Loaded, i: &mut Inputs, u: &mut Tools, carried: &Object, needed: &List, findings: &mut [usize], measured: bool) -> Option<Package> uses alloc,io {
+    let mut s = told(step);
+    top(&mut r,&mut s,&mut t,&mut i,&mut u,&carried,&needed,&mut findings,measured)
+}
+
+fn top(r: &mut Reporter, s: &mut Told, t: &mut Loaded, i: &mut Inputs, u: &mut Tools, carried: &Object, needed: &List, findings: &mut [usize], measured: bool) -> Option<Package> uses alloc,io {
     let name = src_graph::root_name(&t.g);
     let n = src_graph::node(&t.g,&name);
     let mut kept = fr_package::kept();
-    let mut e = node(&mut r,step,&t,&name,&carried,&needed,&mut kept,findings[0] > 0)?;
-    if !measured { strict(&mut r,step,&t,&name,&mut e,&mut findings); }
+    let mut e = front(&mut r,&mut s,&t,&name,&carried,&needed,&mut kept,findings[0] > 0)?;
+    if !measured { strict(&mut r,&mut s,&t,&name,&mut e,&mut findings); }
     if findings[0] > 0 { return None; }
-    let core = match fr_program::core_json(&e) { Some(made) => made, None => { refuse(&mut r,step,b"K0104",b"the checked program has no canonical Core text"); return None; }, };
-    let hex = match image::core_digest(&core) { Some(made) => made, None => { refuse(&mut r,step,b"K0104",b"the checked program has no Core digest"); return None; }, };
+    let core = match fr_program::core_json(&e) { Some(made) => made, None => { refuse(&mut r,&mut s,b"K0104",b"the checked program has no canonical Core text"); return None; }, };
+    let hex = match image::core_digest(&core) { Some(made) => made, None => { refuse(&mut r,&mut s,b"K0104",b"the checked program has no Core digest"); return None; }, };
     let digest = fill(b"sha256:{}",&hex,b"",b"");
     let mut k = cert_value::new();
     let mut wrong = diag::diagnostics();
     let table = dr_table::table(&t,n,&needed,&mut e,&kept,&mut k,&mut wrong);
-    if table == NONE { tell(&mut r,step,&wrong,&e.src); return None; }
+    if table == NONE { tell(&mut r,&mut s,&wrong,&e.src); return None; }
     let graph = mem_replace(&mut t,cmd_graph::loaded());
     let inputs = mem_replace(&mut i,cmd_inputs::unread());
     let tools = mem_replace(&mut u,cmd_tools::tools(0));
@@ -184,22 +212,23 @@ pub fn last(r: &mut Reporter, step: u64, t: &mut Loaded, i: &mut Inputs, u: &mut
 }
 
 // Compile the packages of a graph. Its last package is the root.
-fn compiled(r: &mut Reporter, step: u64, t: &mut Loaded, i: &mut Inputs, tools: &mut Tools, carried: &Object) -> Option<Package> uses alloc,io {
+fn compiled(r: &mut Reporter, s: &mut Told, t: &mut Loaded, i: &mut Inputs, tools: &mut Tools, carried: &Object) -> Option<Package> uses alloc,io {
     let needed = cmd_needs::carried_modules(&t.g,&carried);
     let mut findings = [0usize;1];
     let mut c = first(&t.g.d,t.g.order);
     while c != NONE && next(&t.g.d,c) != NONE {
         let name = text(&t.g.d,c);
         c = next(&t.g.d,c);
-        let good = dependency(&mut r,step,&t,&name,&carried,&needed,&mut findings);
-        if !good { failed(&r,step); return None; }
+        let good = dependency(&mut r,&mut s,&t,&name,&carried,&needed,&mut findings);
+        if !good { failed(&r,s.step); return None; }
     }
-    let p = match last(&mut r,step,&mut t,&mut i,&mut tools,&carried,&needed,&mut findings,false) { Some(made) => made, None => { failed(&r,step); return None; }, };
+    let p = match top(&mut r,&mut s,&mut t,&mut i,&mut tools,&carried,&needed,&mut findings,false) { Some(made) => made, None => { failed(&r,s.step); return None; }, };
     Some(p)
 }
 
 pub fn assembled(r: &mut Reporter, t: &mut Loaded, i: &mut Inputs, tools: &mut Tools, carried: &Object) -> Option<Package> uses alloc,io {
-    compiled(&mut r,CASE,&mut t,&mut i,&mut tools,&carried)
+    let mut s = told(CASE);
+    compiled(&mut r,&mut s,&mut t,&mut i,&mut tools,&carried)
 }
 
 fn checked(r: &Reporter, p: &Package) uses alloc,io {
@@ -232,7 +261,7 @@ pub fn load(r: &mut Reporter, root: &[u8], f: &Flags, o: &Operation, gated: bool
     let mut i = cmd_inputs::inputs(&t,&carried);
     let mut plan = cert_value::new();
     let row = cmd_inputs::record(&i,o.release,o.asked,o.locked,&mut plan);
-    let names = replaced(&f);
+    let names = replaced(&t);
     cmd_history::observe(&mut h,&i,&plan,row,o.asked,o.locked,&names);
     let mut tools = cmd_tools::tools(i.needs);
     if gated && cmd_flags::has(&f,b"expected") {
@@ -241,7 +270,8 @@ pub fn load(r: &mut Reporter, root: &[u8], f: &Flags, o: &Operation, gated: bool
         // The approved record also has the tools.
         cmd_history::keep(&mut h,&g.d,g.record);
     }
-    let p = compiled(&mut r,0,&mut t,&mut i,&mut tools,&carried)?;
+    let mut s = told(0);
+    let p = compiled(&mut r,&mut s,&mut t,&mut i,&mut tools,&carried)?;
     if !accepted(&mut r,&f,&p) { return None; }
     Some(p)
 }
@@ -249,29 +279,40 @@ pub fn load(r: &mut Reporter, root: &[u8], f: &Flags, o: &Operation, gated: bool
 // The sources that a certificate names, in `root`. The caller has compared
 // their selection with the certificate and takes the approvals later.
 pub fn regenerate(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> Option<Package> uses alloc,env,fs,io,time {
-    again(&mut r,2,&root,&f,&carried)
-}
-
-fn again(r: &mut Reporter, step: u64, root: &[u8], f: &Flags, carried: &Object) -> Option<Package> uses alloc,env,fs,io,time {
     let mut t = cmd_graph::loaded();
     let mut list = diag::diagnostics();
     let mut files = diag::sources();
+    let mut s = told(2);
     let known = cmd_graph::load(&root,&f.d,f.ask,&mut t,&mut list,&mut files);
-    tell(&mut r,step,&list,&files);
+    tell(&mut r,&mut s,&list,&files);
     if !known { return None; }
     let mut i = cmd_inputs::inputs(&t,&carried);
     let mut tools = cmd_tools::tools(i.needs);
-    compiled(&mut r,step,&mut t,&mut i,&mut tools,&carried)
+    compiled(&mut r,&mut s,&mut t,&mut i,&mut tools,&carried)
+}
+
+// The sources in `dir`, a bundle or what a pinned certificate ships. `bound` is
+// the digest of its source lock, or empty. The folder keeps the name that the
+// user gave. None without a `problem` says that this program could not finish.
+pub fn shipped(r: &mut Reporter, dir: &[u8], bound: &[u8], carried: &Object, problem: &mut Vec<u8>) -> Option<Package> uses alloc,env,fs,io,time {
+    let mut t = cmd_graph::loaded();
+    t.lock = cmd_bundle::graph(&dir,&bound,&mut t.d,&mut t.g,&mut problem);
+    if t.lock == NONE { return None; }
+    let mut i = cmd_inputs::inputs(&t,&carried);
+    let mut tools = cmd_tools::tools(i.needs);
+    let mut s = told(SHIPPED);
+    let p = match compiled(&mut r,&mut s,&mut t,&mut i,&mut tools,&carried) { Some(made) => made, None => { put(&mut problem,&s.text); return None; }, };
+    Some(p)
 }
 
 // `kamotsu bundle verify`: the sources of a bundle match its lock and pass the
 // front end. The exit status.
 pub fn bundled(r: &mut Reporter, dir: &[u8], expected: &[u8], carried: &Object) -> i32 uses alloc,env,fs,io,time {
     let mut problem: Vec<u8> = vec_new();
-    let sound = cmd_bundle::check(&dir,&expected,&mut problem);
-    if !sound { cmd_report::refuse(&mut r,b"K0003",&problem); return 1; }
-    let f = cmd_flags::flags();
-    let p = match again(&mut r,BUNDLE,&dir,&f,&carried) { Some(made) => made, None => { return 1; }, };
+    let p = match shipped(&mut r,&dir,&expected,&carried,&mut problem) { Some(made) => made, None => {
+        if problem.len() > 0 { cmd_report::refuse(&mut r,b"K0003",&problem); }
+        return 1;
+    }, };
     let packages = cert_value::size(&p.t.d,cert_value::find(&p.t.d,p.t.lock,b"packages"));
     let files = cert_value::size(&p.k,cert_value::find(&p.k,p.table,b"files"));
     let name = text(&p.k,cert_value::find(&p.k,p.table,b"name"));

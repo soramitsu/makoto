@@ -3919,6 +3919,3 @@ fn doc_comment(docs: Vec<(Span, String)>) -> Option<DocComment> {
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests;

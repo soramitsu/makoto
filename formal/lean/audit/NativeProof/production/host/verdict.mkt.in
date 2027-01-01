@@ -1,0 +1,82 @@
+
+// The part that runtime_refinement.sh appends to np_audited and to its
+// changed copies. CALLS has one line COLUMNS/WEIGHTS/CELLS/STEPS/DEPTH for a
+// call, where - keeps the limit of a new interpreter. One interpreter serves
+// all the calls, as in the driver. The first line of the output has its
+// limits. The others have the verdict of the driver, why the interpreter
+// stopped (0 for a return), the steps and the number of checked contracts.
+fn record_words(text: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let part = std::byte_fields::separated(&text,p,44)?;
+        let w = std::decimal::canonical_u64(&text[p..part.end])?;
+        ob_term::push(&mut out,w);
+        if part.next <= p { return None; }
+        p = part.next;
+    }
+    Some(out)
+}
+
+fn field(record: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let c = std::byte_fields::column(&record,i,47)?;
+    std::bytes::copy(&record[c.start..c.end])
+}
+
+fn limit(record: &[u8], i: usize, usual: u64) -> Option<u64> uses alloc {
+    let text = field(&record,i)?;
+    if std::bytes::equal(&text,b"-") { return Some(usual); }
+    std::decimal::canonical_u64(&text)
+}
+
+fn one(k: &mut Kernel, record: &[u8], steps: u64, depth: u64) -> Option<()> uses alloc, io {
+    let c = field(&record,0)?;
+    let columns = std::decimal::canonical_u64(&c)?;
+    let w = field(&record,1)?;
+    let weights = record_words(&w)?;
+    let e = field(&record,2)?;
+    let cells = record_words(&e)?;
+    k.x.max_steps = limit(&record,3,steps)?;
+    k.x.max_call_depth = limit(&record,4,depth)?;
+    let answer = contradiction(&mut k,&cells,&weights,columns as usize);
+    k.x.max_steps = steps;
+    k.x.max_call_depth = depth;
+    let checked = k.x.held+k.x.failed+k.x.unknown+k.x.ill_defined;
+    let mut out: Vec<u8> = vec_new();
+    ob_term::cat_number(&mut out,answer);
+    ob_term::cat(&mut out,b" ");
+    ob_term::cat_number(&mut out,k.x.stop);
+    ob_term::cat(&mut out,b" ");
+    ob_term::cat_number(&mut out,k.x.steps);
+    ob_term::cat(&mut out,b" ");
+    ob_term::cat_number(&mut out,checked);
+    ob_term::cat(&mut out,b"\n");
+    print_bytes(&out);
+    Some(())
+}
+
+pub fn verdicts(core: &[u8], text: &[u8]) -> Option<()> uses alloc, io {
+    let mut k = match kernel(&core) { Some(k) => k, None => { eprint_bytes(b"not the audited checker\n"); return None; }, };
+    let steps = k.x.max_steps;
+    let depth = k.x.max_call_depth;
+    let mut head: Vec<u8> = vec_new();
+    ob_term::cat(&mut head,b"limits ");
+    ob_term::cat_number(&mut head,steps);
+    ob_term::cat(&mut head,b" ");
+    ob_term::cat_number(&mut head,depth);
+    ob_term::cat(&mut head,b"\n");
+    print_bytes(&head);
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let l = std::byte_fields::line(&text,p)?;
+        let record = std::bytes::copy(&text[p..l.end])?;
+        one(&mut k,&record,steps,depth)?;
+        if l.next <= p { return None; }
+        p = l.next;
+    }
+    Some(())
+}

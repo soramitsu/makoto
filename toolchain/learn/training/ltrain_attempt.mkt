@@ -1,0 +1,243 @@
+// Compile each attempt from the same template. Only the selected version
+// and its evidence survive the search. Every attempt resolves names afresh.
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use dr_load::Package;
+use image::Image;
+use lcmp_claim::Claim;
+use leval_pure::NOWHERE;
+use lpkg_options::Options;
+use lpkg_snapshot::Version;
+use ltrain_package::Plan;
+use ltrain_report::Checked;
+use ltrain_selection::Trials;
+use src_object::Object;
+
+pub struct Winner {
+    pub version: Version,
+    pub checked: Checked,
+    pub timing: usize,
+}
+
+fn propose(r: &mut Reporter, t: &mut Loaded, plan: &Plan, ranks: &[usize], optimized: bool,
+           problem: &mut Vec<u8>) -> Option<Version> uses alloc,io {
+    let mut body: Vec<u8> = vec_new();
+    let mut helper: Vec<u8> = vec_new();
+    if !ltrain_fit::body(&plan.fit,&plan.original,plan.teacher,plan.signature,&ranks,optimized,
+                         &mut body,&mut helper,&mut problem) { return None; }
+    let bytes = lpkg_body::replace(&plan.text,&plan.place,&body,&helper);
+    let mut changes = lpkg_snapshot::changes();
+    lpkg_snapshot::change(&mut changes,&plan.origin.path,&bytes);
+    let mut list = diag::diagnostics();
+    let v = lpkg_snapshot::candidate(&mut t.g.files,&plan.base,&changes,&mut list);
+    if !v.good {
+        let files = diag::sources();
+        cmd_report::diagnostics(&mut r,&list,&files);
+        return None;
+    }
+    Some(v)
+}
+
+fn measured(i: &mut Image, a: usize, b: usize, plan: &Plan, warm: bool, d: &mut Doc,
+            problem: &mut Vec<u8>) -> usize uses alloc,env,fs,io,time {
+    let layout = match image::schema() {
+        Some(made) => made,
+        None => { put(&mut problem,b"cannot read the checked program"); return NONE; },
+    };
+    let modules = cert_text::list();
+    let e = lbench_library::exports(&mut i,&layout,&modules);
+    let mut x = int_state::exec(&i);
+    let f = llook_signature::func(&i,a);
+    let n = image::len(&i,image::get(&i,f,core_ids::FUNC_PARAMS));
+    let mut c = lbench_cases::cases(n,false);
+    if !ltrain_fit::cases(&mut x,&i,&plan.fit,a,b,&mut c,&mut problem) { return NONE; }
+    lbench_measure::measure(&x.h,&i,&e,a,b,&c,warm,&mut d,&mut problem)
+}
+
+struct Verified { checked: Checked, program: Image, teacher: usize, target: usize }
+
+fn verify(r: &mut Reporter, p: &Package, carried: &Object, o: &Options, plan: &Plan, claim: &Claim,
+          d: &mut Doc, attempt: usize, ranks: &[usize], code: &mut usize, problem: &mut Vec<u8>)
+        -> Option<Verified> uses alloc,env,fs,io,time {
+    let i = match dr_build::image_of(&p.core) {
+        Some(made) => made,
+        None => { put(&mut problem,b"cannot read the checked program"); return None; },
+    };
+    let b = ltrain_package::function(&i,&plan.origin.target,&o,&mut problem);
+    if b == NOWHERE { return None; }
+    let subject = ltrain_package::subject(&p);
+    if !std::bytes::equal(&subject,&plan.origin.review) {
+        put(&mut problem,b"the edit changed the sealed interface");
+        return None;
+    }
+    let a = ltrain_package::function(&i,&plan.origin.item,&o,&mut problem);
+    if a == NOWHERE { return None; }
+    let digest = match ltrain_package::identity(&i,a) {
+        Some(found_digest) => found_digest,
+        None => { put(&mut problem,b"the edit changed the teacher's executable closure"); return None; },
+    };
+    if !std::bytes::equal(&digest,&plan.origin.model) {
+        put(&mut problem,b"the edit changed the teacher's executable closure");
+        return None;
+    }
+    let mut goals = lref_trial::goals();
+    let mut why: Vec<u8> = vec_new();
+    let status = lref_trial::admit(&mut r,&p,&plan.origin.root,true,&carried,&mut goals,&mut why);
+    if status != 0 { code = if goals.broken { 3 } else { status as usize }; return None; }
+    let validation = ltrain_fit::validate(&mut d,&plan.fit,&i,a,b,&ranks,&mut problem);
+    if validation == NONE { return None; }
+    let mut certificate = NONE;
+    if o.equivalence.len() != 0 {
+        certificate = lcmp_claim::prove(&i,a,b,&claim,&mut d,&mut problem);
+        if certificate == NONE { return None; }
+    }
+    let output = ltrain_package::tree(&p);
+    let review = rel_review::candidate(&p.k,p.table);
+    let input = cert_text::copy(&plan.origin.tree);
+    let checked = Checked { attempt: attempt, input: input, output: output, review: review,
+        obligations: goals.obligations, assumptions: goals.assumptions, model: NONE,
+        validation: validation, equivalence: certificate };
+    let done = Verified { checked: checked, program: i, teacher: a, target: b };
+    Some(done)
+}
+
+
+struct Trial { version: Version, verified: Verified }
+
+fn pending() -> Checked uses alloc {
+    Checked { attempt: NONE, input: vec_new(), output: vec_new(), review: vec_new(),
+              obligations: 0, assumptions: 0, model: NONE, validation: NONE, equivalence: NONE }
+}
+
+fn vacant() -> Version uses alloc {
+    Version { good: false, prefix: vec_new(), rows: vec_new(), lock: vec_new() }
+}
+
+fn evidence(v: &mut Checked) -> Checked uses alloc {
+    let previous = mem_replace(&mut v,pending());
+    previous
+}
+
+fn snapshot(v: &mut Version) -> Version uses alloc {
+    let previous = mem_replace(&mut v,vacant());
+    previous
+}
+
+fn selected(v: &mut Trial, timing: usize) -> Winner uses alloc {
+    let version = snapshot(&mut v.version);
+    let checked = evidence(&mut v.verified.checked);
+    Winner { version: version, checked: checked, timing: timing }
+}
+
+fn check(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Options,
+         plan: &Plan, claim: &Claim, d: &mut Doc, attempt: usize, ranks: &[usize], optimized: bool,
+         code: &mut usize, problem: &mut Vec<u8>) -> Option<Trial> uses alloc,env,fs,io,time {
+    let v = propose(&mut r,&mut t,&plan,&ranks,optimized,&mut problem)?;
+    lpkg_snapshot::select(&mut t.g,plan.origin.node,&v);
+    let mut p = lref_trial::assemble(&mut r,&mut t,&carried)?;
+    if !dr_load::accepted(&mut r,&f,&p) {
+        lref_trial::release(&mut t,&mut p);
+        return None;
+    }
+    let verified = match verify(&mut r,&p,&carried,&o,&plan,&claim,&mut d,attempt,&ranks,&mut code,&mut problem) {
+        Some(found) => found,
+        None => { lref_trial::release(&mut t,&mut p); return None; },
+    };
+    lref_trial::release(&mut t,&mut p);
+    let trial = Trial { version: v, verified: verified };
+    Some(trial)
+}
+
+// Keep the diagnostics of a rejected speculative body out of the caller's
+// error count, first diagnostic and missing-tool flag.
+fn inspect(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Options,
+           plan: &Plan, claim: &Claim, d: &mut Doc, attempt: usize,
+           ranks: &[usize], optimized: bool, visible: bool, code: &mut usize, problem: &mut Vec<u8>)
+        -> Option<Trial> uses alloc,env,fs,io,time {
+    if visible {
+        return check(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&mut d,attempt,
+                     &ranks,optimized,&mut code,&mut problem);
+    }
+    let mut quiet = cmd_report::reporter(r.json,r.classroom);
+    quiet.quiet = true;
+    check(&mut quiet,&mut t,&f,&carried,&o,&plan,&claim,&mut d,attempt,
+          &ranks,optimized,&mut code,&mut problem)
+}
+
+fn step(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Options,
+        plan: &Plan, claim: &Claim, d: &mut Doc, trials: &mut Trials, index: usize,
+        best: &mut Winner, code: &mut usize, problem: &mut Vec<u8>) -> Option<bool> uses alloc,env,fs,io,time {
+    let ranks = ltrain_selection::ranks(&trials,index);
+    let opt = ltrain_selection::optimized(&trials,index);
+    let visible = ltrain_selection::visible(&trials,index);
+    let mut why: Vec<u8> = vec_new();
+    let mut status = 1usize;
+    let mut trial = match inspect(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&mut d,index,
+                                  &ranks,opt,visible,&mut status,&mut why) {
+        Some(value) => value,
+        None => {
+            if visible { code = status; put(&mut problem,&why); return None; }
+            if status != 1 {
+                // Repeat a hidden infrastructure failure for its diagnostics.
+                // No result of the repeat may enter selection.
+                let mut last = 1usize;
+                let _repeat = check(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&mut d,index,
+                                    &ranks,opt,&mut last,&mut problem);
+                code = status;
+                return None;
+            }
+            ltrain_selection::reject(&trials,&mut d);
+            cmd_report::status(&r,b"Kamotsu",b"candidate rejected during verification");
+            return Some(false);
+        },
+    };
+    let mut timing = NONE;
+    if trials.native {
+        let a = trial.verified.teacher;
+        let b = trial.verified.target;
+        timing = measured(&mut trial.verified.program,a,b,&plan,trials.warm,&mut d,&mut why);
+        if timing == NONE {
+            code = 3;
+            put(&mut problem,b"native selection failed: ");
+            put(&mut problem,&why);
+            return None;
+        }
+        let n = cert_value::find(&d,timing,b"candidate_ns");
+        let cost = match ltrain_selection::time_of(&d,n) {
+            Some(value) => value,
+            None => { put(&mut problem,b"invalid native timing"); return None; },
+        };
+        let ns = lref_measure::fixed(cost,3);
+        let number = lref_output::decimal(index+1);
+        let words = cert_text::fill(b"verified candidate {} measured {} ns per call",&number,&ns,b"");
+        cmd_report::status(&r,b"Kamotsu",&words);
+    }
+    let validation = trial.verified.checked.validation;
+    let better = ltrain_selection::accept(&mut trials,&mut d,validation,timing,&mut problem)?;
+    if better {
+        let _old = mem_replace(&mut best,selected(&mut trial,timing));
+    }
+    Some(true)
+}
+
+pub fn search(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Options,
+              plan: &Plan, claim: &Claim, d: &mut Doc, trials: &mut Trials,
+              code: &mut usize, problem: &mut Vec<u8>) -> Option<Winner> uses alloc,env,fs,io,time {
+
+    let mut best = Winner { version: vacant(), checked: pending(), timing: NONE };
+    for index in 0usize..ltrain_selection::count(&trials) {
+        if !ltrain_selection::more(&trials,&d) { break; }
+        let _passed = step(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&mut d,&mut trials,index,
+                           &mut best,&mut code,&mut problem)?;
+    }
+    if trials.winner == NONE {
+        let unused = cert_value::table(&mut d);
+        let _ok = ltrain_selection::finish(&trials,&mut d,unused,&mut problem);
+        return None;
+    }
+    Some(best)
+}

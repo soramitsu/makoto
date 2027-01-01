@@ -23,7 +23,7 @@ mkdir job logs
 echo '{"Parent":"theorem parent : True := trivial\n"}' >pool
 "$bin" assemble "$plan" "$s1" pool job >job/all
 printf '%s\n' Parent CounterMatrices CounterMatrixSource CounterMatrixPacket Unified >job/closure
-[[ $("$bin" partition job) = "1 4" ]]
+[[ $("$bin" partition job) = "1 4" ]] || exit 1
 jq -ce 'keys == ["Parent"]' job/prior >/dev/null
 echo '{"Unified":"foreign"}' >collision
 mkdir duplicate missing
@@ -38,7 +38,7 @@ reject partition missing
 # object writer sorts release names lexicographically.
 jq -nc '[range(37) as $i | ["pkg\($i)", "/evidence tree/\($i)"]]' >job/folders
 "$bin" folders job/folders >paths
-[[ $(wc -l <paths) = *37 && $(sed -n '11p' paths) = '/evidence tree/10' ]]
+[[ $(wc -l <paths) = *37 && $(sed -n '11p' paths) = '/evidence tree/10' ]] || exit 1
 for edit in '.[4][0] = .[2][0]' '.[4][1] += "\n"' 'del(.[1])'; do
     jq "$edit" job/folders >bad
     reject folders bad
@@ -63,7 +63,7 @@ jq -r '.packages[] | "\(if .accepted then .route else "mixed" end) \(.receipts) 
 jq -e '.verdicts.pkg34 == "mixed 8 3 4 rejected edits" and (.verdicts | length) == 37' report > /dev/null
 digest=$(shasum -a 256 report | cut -d' ' -f1)
 jq --arg pin "$digest" '.pin = $pin' "$plan" >sample
-[[ $("$bin" verify sample job report) = "$digest" ]]
+[[ $("$bin" verify sample job report) = "$digest" ]] || exit 1
 echo >>report
 reject verify sample job report
 for edit in '.packages.pkg8.core = .packages.pkg7.core' \
@@ -95,7 +95,7 @@ reject merge pool conflict
 mkdir aggregate
 "$bin" assemble "$s1/loan_cases/aggregate.json" "$s1" combined aggregate >aggregate/all
 jq -r 'keys[]' aggregate/all >aggregate/closure
-[[ $("$bin" partition aggregate) = "2 12" ]]
+[[ $("$bin" partition aggregate) = "2 12" ]] || exit 1
 
 # OpenLoans requires the complete parent. A generated example must never
 # replace a static module, add a new name or hide an unused parent.
@@ -104,7 +104,7 @@ mkdir loans bad-loans
 jq '(.modules - .proofs) | map({key:.,value:"import Parent\n"}) | from_entries' "$plan" >loans/generated
 "$bin" assemble "$plan" "$s1" pool loans >loans/all
 jq -r 'keys[]' loans/all >loans/closure
-[[ $("$bin" partition loans) = "1 24" ]]
+[[ $("$bin" partition loans) = "1 24" ]] || exit 1
 for edit in 'del(.OpenLoansCase0)' '.OpenLoans = "import Parent"' '.Other = "unused"'; do
     jq "$edit" loans/generated >bad-loans/generated
     reject assemble "$plan" "$s1" pool bad-loans
@@ -126,7 +126,7 @@ for name in 'a tree/First' 'a tree/Second' 'b/nested/path'; do
     echo receipt >"$name/arith.evidence/new"
 done
 "$bin" census small census 'a tree' b >commands
-[[ $(head -1 commands) = fixtures/First ]]
+[[ $(head -1 commands) = fixtures/First ]] || exit 1
 jq -e '.fixtures[0] == ["First","a tree/First",["new"]]' census/listing >/dev/null
 for changed in extra absent repeat receipt; do
     mkdir "$changed"

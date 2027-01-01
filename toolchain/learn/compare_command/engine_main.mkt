@@ -1,0 +1,131 @@
+// The comparison of two functions of a Core program, without a package.
+//
+//   engine model FORMAT CORE MODULE::FN        the canonical closure
+//   engine MODE CORE MODULE::FN MODULE::FN [PATH ...]
+//   engine refine CORE MODULE::FN MODULE::FN REQUEST [PIN]
+//   engine domain CORE MODULE::FN MODULE::FN SET
+//   engine lean|traced CORE MODULE::FN MODULE::FN FILE
+//
+// MODE is a method of `--equivalence`, or `on-success` for the comparison
+// that lets every allocation succeed. The program prints the proof as
+// canonical JSON, or the reason for which there is none with status 1. It
+// trusts that the program passed validation and proof. `domain` runs both
+// functions on a finite set of inputs, which is JSON. `lean` writes the text
+// that Lean has to check to a new file and prints the pending report.
+// `traced` writes the steps of the loops of the first function in the form that
+// lists all calls.
+use image::Image;
+use core_types::put;
+use std::file_args::path_argument;
+
+fn load(path: &[u8]) -> Option<Image> uses alloc, fs {
+    let input = match std::file_snapshot::read(&path,4294967296) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    image::decode(&s,ty,&input)
+}
+
+fn finish(status: u8, text: &[u8]) uses io {
+    if status == 0 { print_bytes(&text); } else { eprint_bytes(&text); eprint_bytes(b"\n"); }
+}
+
+fn model(p: &Image, root: usize, format: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut h = lcmp_model::heap(&p)?;
+    lcmp_model::closure(&mut h,root,&format)
+}
+
+// The other arguments, each with a zero byte at its end.
+fn rest(from: usize) -> Vec<u8> uses alloc, env {
+    let mut out: Vec<u8> = vec_new();
+    for i in from..4096usize {
+        let s = match path_argument(i) { Some(s) => s, None => { return out; }, };
+        put(&mut out,&s);
+        core_types::append_byte(&mut out,0);
+    }
+    out
+}
+
+fn argument(i: usize) -> Vec<u8> uses alloc, env {
+    let s = match path_argument(i) { Some(s) => s, None => { return vec_new(); }, };
+    s
+}
+
+fn refined(h: &mut lcmp_model::Heap, original: usize, candidate: usize, d: &mut cert_value::Doc, problem: &mut Vec<u8>) -> usize uses alloc, env, fs {
+    let path = argument(5);
+    let input = match std::file_snapshot::read(&path,1048576) { Ok(data) => data, Err(_) => { return cert_value::NONE; }, };
+    let given = cert_json::any(&input,&mut d,&mut problem);
+    if given == cert_value::NONE { return given; }
+    let mut asked = lcmp_request::request();
+    if !lcmp_request::recorded(&d,given,&mut asked) { put(&mut problem,b"invalid refinement policy"); return cert_value::NONE; }
+    if !lcmp_request::validate(&mut asked,&mut problem) { return cert_value::NONE; }
+    let request = lcmp_request::node(&asked,&mut d);
+    let pin = argument(6);
+    lcmp_refine::prove(&mut h,original,candidate,request,&pin,&mut d,&mut problem)
+}
+
+fn written(text: &[u8], n: usize, problem: &mut Vec<u8>) -> usize uses alloc, env, fs {
+    let path = argument(5);
+    if n == cert_value::NONE { return n; }
+    match std::fs::write_new(&path,&text) { Ok(_) => { return n; }, Err(_) => {}, }
+    put(&mut problem,b"cannot write the text");
+    cert_value::NONE
+}
+
+fn stated(p: &Image, h: &lcmp_model::Heap, original: usize, candidate: usize, d: &mut cert_value::Doc, problem: &mut Vec<u8>) -> usize uses alloc, env, fs {
+    let mut text: Vec<u8> = vec_new();
+    let n = lcmp_lean::generate(&p,&h,original,candidate,&mut text,&mut d,&mut problem);
+    written(&text,n,&mut problem)
+}
+
+fn listed(p: &Image, original: usize, d: &mut cert_value::Doc, problem: &mut Vec<u8>) -> usize uses alloc, env, fs {
+    let mut text: Vec<u8> = vec_new();
+    if !lcmp_lean::events(&p,original,&mut text) { put(&mut problem,b"no translation"); return cert_value::NONE; }
+    let n = cert_value::table(&mut d);
+    written(&text,n,&mut problem)
+}
+
+fn proved(p: &Image, h: &mut lcmp_model::Heap, how: usize, original: usize, candidate: usize, d: &mut cert_value::Doc, problem: &mut Vec<u8>) -> usize uses alloc, env, fs, io {
+    if how == 9 { return lcmp_prove::on_success(&mut h,original,candidate,&mut d,&mut problem); }
+    if how == 10 { return refined(&mut h,original,candidate,&mut d,&mut problem); }
+    if how == 11 {
+        let given = argument(5);
+        let mut set: Vec<u8> = vec_new();
+        if !lcmp_finite::read(&given,&mut set,&mut problem) { return cert_value::NONE; }
+        return lcmp_domain::prove(&p,&mut h,original,candidate,&set,&mut d,&mut problem);
+    }
+    if how == 12 { return stated(&p,&h,original,candidate,&mut d,&mut problem); }
+    if how == 13 { return listed(&p,original,&mut d,&mut problem); }
+    let paths = rest(5);
+    lcmp_prove::compare(&mut h,original,candidate,how,&paths,&mut d,&mut problem)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mode = match path_argument(1) { Some(s) => s, None => { return 2; }, };
+    let second = match path_argument(2) { Some(s) => s, None => { return 2; }, };
+    let third = match path_argument(3) { Some(s) => s, None => { return 2; }, };
+    let fourth = match path_argument(4) { Some(s) => s, None => { return 2; }, };
+    let mut text: Vec<u8> = vec_new();
+    if std::byte_index::compare(&mode,b"model") == 0 {
+        let p = match load(&third) { Some(p) => p, None => { finish(2,b"cannot read the program"); return 2; }, };
+        let root = leval_pure::function(&p,&fourth);
+        let found = match model(&p,root,&second) { Some(t) => t, None => { finish(1,b"no model"); return 1; }, };
+        put(&mut text,&found);
+        put(&mut text,b"\n");
+        finish(0,&text);
+        return 0;
+    }
+    let p = match load(&second) { Some(p) => p, None => { finish(2,b"cannot read the program"); return 2; }, };
+    let original = leval_pure::function(&p,&third);
+    let candidate = leval_pure::function(&p,&fourth);
+    let how = match cert_text::word_index(b"auto syntactic structural scalar control-flow loop return-value full-state observational success refine domain lean traced",&mode) { Some(i) => i, None => { return 2; }, };
+    let mut h = match lcmp_model::heap(&p) { Some(h) => h, None => { finish(2,b"out of memory"); return 2; }, };
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let node = proved(&p,&mut h,how,original,candidate,&mut d,&mut problem);
+    if node == cert_value::NONE { finish(1,&problem); return 1; }
+    let written = lbench_json::text(&d,node);
+    put(&mut text,&written);
+    put(&mut text,b"\n");
+    finish(0,&text);
+    0
+}

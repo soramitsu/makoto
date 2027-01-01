@@ -4,7 +4,7 @@ set -eu
 package=
 harness=
 usage() {
-    echo "usage: $0 --package PATH [--harness TEST_BINARY]" >&2
+    echo "usage: $0 --package PATH [--harness FILE]" >&2
     exit "$1"
 }
 while [ "$#" -gt 0 ]; do
@@ -24,17 +24,11 @@ if [ -n "$harness" ]; then
     [ -x "$harness" ] || usage 2
 fi
 . "$(dirname "$0")/probe.sh"
+. "$here/production/tools.sh"
+if [ -n "$harness" ]; then PROOF_OBSERVE=$harness; fi
+production_proof_observer
 mkdir "$work/MakotoPkg"
-test_name=native_proof::frames::transport::audit::export_regenerated_frame_declarations
-(
-    cd "$root"
-    export KAMOTSU_FRAME_SOURCE="$package" KAMOTSU_FRAME_DEFINITIONS="$work/MakotoPkg/Defs.lean"
-    if [ -n "$harness" ]; then
-        "$harness" --exact "$test_name" --ignored
-    else
-        cargo test --locked --offline -p kamotsu --lib "$test_name" -- --exact --ignored
-    fi
-)
+production_observe frames --output "$work/MakotoPkg/Defs.lean" --package "$package"
 cp "$here/FrameChecksum.lean.inc" "$work/Checked.lean"
 cd "$work"
 cp MakotoPkg/Defs.lean original

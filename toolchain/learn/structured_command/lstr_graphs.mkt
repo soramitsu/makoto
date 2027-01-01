@@ -1,0 +1,545 @@
+// Learn message passing on directed graphs, from the result of the teacher
+// for each graph or for each of its vertices.
+//
+// Interface
+//   accepts(p, fid) -> bool             a teacher with the slices of a graph
+//   form(p, fid) -> Form                its result
+//   train(x, p, s, t, fit, problem)     every model for it
+//
+// One number for each vertex has the general models of learn/dynamic too.
+// Networks carry one hidden byte in each vertex, or up to four.
+use cert_text::List;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use image::Image;
+use image::get;
+use int_state::Exec;
+use lgra_sequence::Readout;
+use lnum_dynamic::Encoding;
+use lpkg_options::Options;
+use lstr_fit::Fit;
+use lstr_inputs::Channels;
+use lstr_inputs::Graphs;
+use lstr_outputs::Form;
+use lstr_task::Setting;
+use lstr_vector::Drawn;
+
+const HOPS: usize = 3;
+const SAMPLES: usize = 512;
+
+pub fn accepts(p: &Image, fid: usize) -> bool {
+    let c = lstr_inputs::channels(&p,fid);
+    c.nodes > 0 || lstr_inputs::plain(&p,fid)
+}
+
+pub fn form(p: &Image, fid: usize) -> Form { let c = lstr_inputs::channels(&p,fid); c.form }
+
+// What all models of one teacher share.
+struct Task { g: Graphs, nodes: usize, edges: usize, hops: usize, teacher: Vec<u8> }
+
+fn local_name(p: &Image, fid: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let own = get(&p,lstr_outputs::function(&p,fid),core_ids::FUNC_NAME);
+    core_types::put_text(&p,get(&p,own,core_ids::QNAME_NAME),&mut out);
+    out
+}
+
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+// ---- Parameters --------------------------------------------------------------
+
+fn architecture(d: &mut Doc, params: usize, t: &Options) uses alloc {
+    if t.structure == lstr_task::AUTO { cert_value::put_text(&mut d,params,b"architecture",b"auto"); }
+    else { cert_value::put_text(&mut d,params,b"architecture",b"gnn"); }
+}
+
+fn header(d: &mut Doc, t: &Options, encoder: &[u8], width: usize, layers: usize, hops: usize, rows: usize) -> usize uses alloc {
+    let params = cert_value::table(&mut d);
+    architecture(&mut d,params,&t);
+    cert_value::put_text(&mut d,params,b"encoder",&encoder);
+    cert_value::put_text(&mut d,params,b"family",b"gnn");
+    lstr_report::put_count(&mut d,params,b"hidden_width",width);
+    lstr_report::put_count(&mut d,params,b"hops",layers);
+    lstr_report::put_count(&mut d,params,b"max_hops",hops);
+    lstr_report::put_count(&mut d,params,b"training_rows",rows);
+    cert_value::put_text(&mut d,params,b"aggregation",b"incoming_sum");
+    cert_value::put_text(&mut d,params,b"activation",b"clamp_u8");
+    params
+}
+
+fn layer(d: &mut Doc, list: usize, own: i64, incoming: i64, bias: i64) uses alloc {
+    let one = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,one,b"own",own);
+    cert_value::put_integer(&mut d,one,b"incoming",incoming);
+    cert_value::put_integer(&mut d,one,b"bias",bias);
+    cert_value::push(&mut d,list,one);
+}
+
+// The layers and projections of a network with a hidden vector.
+fn network(d: &mut Doc, t: &Options, k: &Task, m: &[u64]) -> usize uses alloc {
+    let width = lgra_columns::width(&m);
+    let depth = lgra_columns::depth(&m);
+    let params = header(&mut d,&t,b"hidden-graph",width,depth,k.hops,lstr_inputs::count(&k.g));
+    let layers = cert_value::put_array(&mut d,params,b"layers");
+    for i in 0usize..depth {
+        let at = 64+36*i;
+        let one = cert_value::table(&mut d);
+        lstr_report::put_matrix(&mut d,one,b"own",&m,at,4,width,width);
+        lstr_report::put_matrix(&mut d,one,b"incoming",&m,at+16,4,width,width);
+        let biases = lstr_report::weights(&mut d,&m,at+32,width);
+        cert_value::member(&mut d,one,b"bias",biases);
+        cert_value::push(&mut d,layers,one);
+    }
+    lstr_report::put_count(&mut d,params,b"node_channels",k.nodes);
+    lstr_report::put_count(&mut d,params,b"edge_channels",k.edges);
+    lstr_report::put_matrix(&mut d,params,b"node_weights",&m,0,8,width,k.nodes);
+    lstr_report::put_matrix(&mut d,params,b"edge_weights",&m,32,8,width,k.edges);
+    params
+}
+
+// ---- Models ------------------------------------------------------------------
+
+// Take over a body, unless its text was refused.
+fn drawn(made: &lgra_text::Drawn, out: &mut Drawn, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !made.good { return fail(&mut problem,&made.problem); }
+    put(&mut out.body,&made.body);
+    put(&mut out.variant,&made.variant);
+    put(&mut out.other,&made.other);
+    true
+}
+
+fn blank() -> Drawn uses alloc { Drawn { body: vec_new(), helper: vec_new(), variant: vec_new(), other: vec_new() } }
+
+// The general models over the features of the root and its neighbours. They
+// are compared with the networks on the same graphs.
+fn ordinary(s: &Setting, t: &Options, k: &Task, e: &Encoding, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let width = lnum_dynamic::features(&e);
+    let mut x: Vec<u64> = vec_new();
+    lnum_dynamic::rows(&e,&mut x);
+    let mut b = write::Box { count: width, lows: [0i64; 16], highs: [0i64; 16], low: s.low, high: s.high };
+    let mut names = cert_text::list();
+    for j in 0usize..width {
+        b.lows[j] = lnum_dynamic::low(&e,j);
+        b.highs[j] = lnum_dynamic::high(&e,j);
+        let name = lnum_dynamic::feature(&e,j);
+        cert_text::push(&mut names,&name);
+    }
+    let c = general_search::Config { family: general_search::AUTO, objective: t.objective, error: t.max_error as i64 };
+    let mut trials: Vec<general_search::Trial> = vec_new();
+    let mut kept = model::empty();
+    let mut ranked: Vec<usize> = vec_new();
+    lstr_ranks::search(&x,&fit.labels,&b,&c,&mut trials,&mut kept,&mut ranked);
+    for i in 0usize..ranked.len() {
+        let one = trials[ranked[i]];
+        let from = model::first(&kept,one.model);
+        let to = kept.ends[one.model];
+        if !general(&s,&k,&e,&x,&names,&b,&kept.cells[from..to],one.family,one.capacity,&mut fit,&mut problem) { return false; }
+    }
+    true
+}
+
+fn general(s: &Setting, k: &Task, e: &Encoding, x: &[u64], names: &List, b: &write::Box, m: &[u64], kind: usize, capacity: usize, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let width = b.count;
+    let mut used = [0usize; 16];
+    model::mark(&m,&mut used[0..width]);
+    let mut flags = [false; 16];
+    for j in 0usize..width { flags[j] = used[j] != 0; }
+    let columns = lnum_dynamic::columns(&e,&s.args,&s.prefix,&flags[0..width],&k.teacher,false);
+    let lows = lstr_ranks::lows(&b);
+    let highs = lstr_ranks::highs(&b);
+    let out = fill(b"{}out",&s.prefix,b"",b"");
+    let part = lstr_model::emit(&m,&columns.values,&lows,&highs,s.low,s.high,&out);
+    if !part.good { return fail(&mut problem,b"unsafe graph readout"); }
+    let mut d = blank();
+    let body = fill(b"{}{}({}) as u8",&columns.code,&part.statements,&part.value);
+    put(&mut d.body,&body);
+    let mut predictions: Vec<u64> = vec_new();
+    for i in 0usize..lnum_dynamic::count(&e) {
+        match model::predict(&m,&x[i*width..(i+1)*width],s.low,s.high) {
+            Some(y) => { core_types::append(&mut predictions,y as% u64); },
+            None => { return fail(&mut problem,b"invalid graph prediction"); },
+        }
+    }
+    let params = lstr_report::rule(&mut fit.doc,&m,width,&mut problem);
+    if params == cert_value::NONE { return false; }
+    let word = lstr_report::family(kind);
+    cert_value::put_text(&mut fit.doc,params,b"family",&word);
+    cert_value::put_text(&mut fit.doc,params,b"architecture",b"auto");
+    cert_value::put_text(&mut fit.doc,params,b"encoder",b"graph");
+    lstr_report::put_features(&mut fit.doc,params,&names,&used[0..width]);
+    lstr_fit::propose(&mut fit,params,capacity,&predictions,&d,&mut problem)
+}
+
+// One byte for each vertex and a readout of all states of the root. The
+// search takes some of the graphs, and every graph measures the result.
+fn scalar_networks(s: &Setting, t: &Options, k: &Task, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let some = lstr_fit::spread(lstr_inputs::count(&k.g),SAMPLES);
+    let mut rows: Vec<u64> = vec_new();
+    for i in 0usize..some.len() {
+        for j in k.g.starts[some[i]]..lstr_inputs::end(&k.g,some[i]) { core_types::append(&mut rows,k.g.rows[j]); }
+    }
+    let mut all: Vec<u64> = vec_new();
+    match lstr_fits::scalar_graphs(&rows,k.hops,&mut all) {
+        Some(_n) => {},
+        None => { return fail(&mut problem,b"expected 1..=4096 valid rooted graphs with one bounded label each"); },
+    }
+    for at in 0usize..all.len()/scalar::WORDS {
+        let m = lstr_report::part(&all,at*scalar::WORDS,scalar::WORDS);
+        let depth = m[0] as usize;
+        let mut predictions: Vec<u64> = vec_new();
+        for i in 0usize..lstr_inputs::count(&k.g) {
+            match scalar::predict(&k.g.rows[k.g.starts[i]..lstr_inputs::end(&k.g,i)],&m) {
+                Some(y) => { core_types::append(&mut predictions,y as u64); },
+                None => { return fail(&mut problem,b"invalid graph network prediction"); },
+            }
+        }
+        let made = lgra_graph::draw(&m,&s.args,&s.prefix,&k.teacher);
+        let mut d = blank();
+        if !drawn(&made,&mut d,&mut problem) { return false; }
+        let params = header(&mut fit.doc,&t,b"graph",1,depth,k.hops,some.len());
+        let layers = cert_value::put_array(&mut fit.doc,params,b"layers");
+        for i in 1usize..depth+1 { layer(&mut fit.doc,layers,(m[i]/2555) as i64-2,((m[i]/511)%5) as i64-2,(m[i]%511) as i64-255); }
+        let mut readout: Vec<u64> = vec_new();
+        core_types::append(&mut readout,model::bits(model::NETWORK));
+        core_types::append(&mut readout,(depth+1) as u64);
+        core_types::append(&mut readout,m[9+depth+2]);
+        core_types::append(&mut readout,0);
+        core_types::append(&mut readout,m[9+depth+1]);
+        for i in 0usize..depth+1 { core_types::append(&mut readout,m[9+i]); }
+        let table = lstr_report::rule(&mut fit.doc,&readout,depth+1,&mut problem);
+        if table == cert_value::NONE { return false; }
+        cert_value::member(&mut fit.doc,params,b"readout",table);
+        if !lstr_fit::propose(&mut fit,params,depth,&predictions,&d,&mut problem) { return false; }
+    }
+    true
+}
+
+// One byte for each vertex, from several numbers for a vertex or an edge.
+fn feature_networks(s: &Setting, t: &Options, k: &Task, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut all: Vec<u64> = vec_new();
+    match lstr_fits::feature_graphs(&k.g.rows,k.nodes,k.edges,k.hops,&mut all) {
+        Some(_n) => {},
+        None => { return fail(&mut problem,b"expected 1..=4096 valid rooted feature graphs with one byte label each"); },
+    }
+    for at in 0usize..all.len()/attributes::WORDS {
+        let m = lstr_report::part(&all,at*attributes::WORDS,attributes::WORDS);
+        let depth = m[42] as usize;
+        let mut predictions: Vec<u64> = vec_new();
+        for i in 0usize..lstr_inputs::count(&k.g) {
+            match attributes::predict(&k.g.rows[k.g.starts[i]..lstr_inputs::end(&k.g,i)],&m) {
+                Some(y) => { core_types::append(&mut predictions,y as u64); },
+                None => { return fail(&mut problem,b"invalid feature network prediction"); },
+            }
+        }
+        let made = lgra_feature::draw(&m,&s.args,&s.prefix,&k.teacher);
+        let mut d = blank();
+        if !drawn(&made,&mut d,&mut problem) { return false; }
+        let params = header(&mut fit.doc,&t,b"feature-graph",1,depth,k.hops,lstr_inputs::count(&k.g));
+        let layers = cert_value::put_array(&mut fit.doc,params,b"layers");
+        for i in 0usize..depth {
+            let from = 16+3*i;
+            layer(&mut fit.doc,layers,(m[from] as i64)-255,(m[from+1] as i64)-255,(m[from+2] as i64)-255);
+        }
+        lstr_report::put_count(&mut fit.doc,params,b"node_channels",k.nodes);
+        lstr_report::put_count(&mut fit.doc,params,b"edge_channels",k.edges);
+        let nodes = lstr_report::weights(&mut fit.doc,&m,0,k.nodes);
+        cert_value::member(&mut fit.doc,params,b"node_weights",nodes);
+        let edges = lstr_report::weights(&mut fit.doc,&m,8,k.edges);
+        cert_value::member(&mut fit.doc,params,b"edge_weights",edges);
+        if !lstr_fit::propose(&mut fit,params,depth,&predictions,&d,&mut problem) { return false; }
+    }
+    true
+}
+
+// Several bytes for each vertex and one for the root.
+fn hidden_networks(s: &Setting, t: &Options, k: &Task, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    for width in 2usize..lstr_task::WIDEST+1 {
+        if s.hidden == lstr_task::ADAPTIVE && lstr_fit::models(&fit) > 0 { return true; }
+        if !lstr_task::wanted(s.hidden,width) { continue; }
+        let mut all: Vec<u64> = vec_new();
+        match lstr_fits::hidden_graphs(&k.g.rows,k.nodes,k.edges,k.hops,width,&mut all) {
+            Some(_n) => {},
+            None => { return fail(&mut problem,b"expected 1..=4096 valid rooted feature graphs with one byte label each"); },
+        }
+        for at in 0usize..all.len()/hidden_search::WORDS {
+            let m = lstr_report::part(&all,at*hidden_search::WORDS,hidden_search::WORDS);
+            let mut predictions: Vec<u64> = vec_new();
+            for i in 0usize..lstr_inputs::count(&k.g) {
+                match network::predict(&k.g.rows[k.g.starts[i]..lstr_inputs::end(&k.g,i)],&m) {
+                    Some(y) => { core_types::append(&mut predictions,y as u64); },
+                    None => { return fail(&mut problem,b"invalid vector graph prediction"); },
+                }
+            }
+            let made = lgra_hidden::draw(&m,&s.args,&s.prefix,&k.teacher);
+            let mut d = blank();
+            if !drawn(&made,&mut d,&mut problem) { return false; }
+            let params = network(&mut fit.doc,&t,&k,&m);
+            let table = cert_value::put_table(&mut fit.doc,params,b"readout");
+            let row = lstr_report::weights(&mut fit.doc,&m,352,width);
+            cert_value::member(&mut fit.doc,table,b"weights",row);
+            cert_value::put_integer(&mut fit.doc,table,b"bias",(m[356] as i64)-255);
+            if !lstr_fit::propose(&mut fit,params,width*lgra_columns::depth(&m),&predictions,&d,&mut problem) { return false; }
+        }
+    }
+    true
+}
+
+// ---- Several outputs ---------------------------------------------------------
+
+struct Shape { form: Form, record: Vec<u8>, fields: List }
+
+fn emit(s: &Setting, t: &Options, k: &Task, o: &Shape, m: &[u64], gate: &[u64], r: &Readout, d: &mut Drawn, problem: &mut Vec<u8>) -> bool uses alloc {
+    if o.form.owned {
+        let made = lgra_outputs::draw_rows(&m,&s.args,&s.prefix,&k.teacher,o.form.rows,&gate,&r,t.all_inputs);
+        return drawn(&made,&mut d,&mut problem);
+    }
+    let made = lgra_outputs::draw_multi(&m,&s.args,&s.prefix,&k.teacher,lstr_outputs::node_limit(o.form),&o.record,&o.fields);
+    drawn(&made,&mut d,&mut problem)
+}
+
+fn propose(s: &Setting, t: &Options, k: &Task, o: &Shape, m: &[u64], gate: &[u64], r: &Readout, bytes: &[u8], fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let width = lgra_columns::width(&m);
+    let mut d = blank();
+    if !emit(&s,&t,&k,&o,&m,&gate,&r,&mut d,&mut problem) { return false; }
+    let limit = lstr_outputs::node_limit(o.form);
+    let params = network(&mut fit.doc,&t,&k,&m);
+    if limit == 0 { cert_value::put_text(&mut fit.doc,params,b"output_scope",b"root"); }
+    else { cert_value::put_text(&mut fit.doc,params,b"output_scope",b"nodes"); }
+    lstr_report::put_count(&mut fit.doc,params,b"output_channels",o.form.width);
+    lstr_report::put_fields(&mut fit.doc,params,o.record.len() > 0,&o.fields);
+    if limit == 0 || o.form.owned {
+        let none = cert_value::null(&mut fit.doc);
+        cert_value::member(&mut fit.doc,params,b"node_capacity",none);
+    } else { lstr_report::put_count(&mut fit.doc,params,b"node_capacity",limit); }
+    cert_value::put_flag(&mut fit.doc,params,b"variable_length",o.form.owned);
+    let table = cert_value::put_table(&mut fit.doc,params,b"readout");
+    let rows = cert_value::put_array(&mut fit.doc,table,b"weights");
+    let biases = cert_value::put_array(&mut fit.doc,table,b"bias");
+    for i in 0usize..lgra_columns::outputs(&m) {
+        let at = network::head(i);
+        let row = lstr_report::weights(&mut fit.doc,&m,at,width);
+        cert_value::push(&mut fit.doc,rows,row);
+        lstr_report::put_signed(&mut fit.doc,biases,(m[at+4] as i64)-255);
+    }
+    if gate.len() > 0 { lstr_report::put_emission(&mut fit.doc,params,&gate); }
+    if r.kind != lgra_sequence::NONE { lgra_sequence::record(&mut fit.doc,params,&r,b"clipped-sum"); }
+    let answers = lstr_report::as_words(&bytes);
+    lstr_fit::propose(&mut fit,params,width*lgra_columns::depth(&m),&answers,&d,&mut problem)
+}
+
+// One row for the root, or one for each vertex.
+fn aligned(s: &Setting, t: &Options, k: &Task, o: &Shape, width: usize, labels: &[u8], fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let each = lstr_outputs::node_limit(o.form) > 0;
+    let mut all: Vec<u64> = vec_new();
+    match lstr_fits::graph_rows(&k.g.rows,&labels,k.nodes,k.edges,k.hops,width,o.form.width,each,&mut all) {
+        Some(_n) => {},
+        None => { return fail(&mut problem,b"expected 1..=4096 valid graphs with matching vertex rows and 1..=8 byte outputs"); },
+    }
+    let r = lgra_sequence::none();
+    for at in 0usize..all.len()/hidden_search::MULTI {
+        let m = lstr_report::part(&all,at*hidden_search::MULTI,hidden_search::MULTI);
+        let mut made: Vec<u8> = vec_new();
+        for i in 0usize..lstr_inputs::count(&k.g) {
+            let row = match network::predict_multi(&k.g.rows[k.g.starts[i]..lstr_inputs::end(&k.g,i)],&m,each) {
+                Some(found) => found,
+                None => { return fail(&mut problem,b"invalid graph output model"); },
+            };
+            put(&mut made,&row);
+        }
+        if !propose(&s,&t,&k,&o,&m,&k.g.rows[0..0],&r,&made,&mut fit,&mut problem) { return false; }
+    }
+    true
+}
+
+// A gate says how many rows each vertex gives.
+fn gated(s: &Setting, t: &Options, k: &Task, o: &Shape, width: usize, labels: &[u8], lengths: &[usize], fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut all: Vec<u64> = vec_new();
+    match lstr_fits::gated_graphs(&k.g.rows,&labels,&lengths,k.nodes,k.edges,k.hops,width,o.form.width,&mut all) {
+        Some(_n) => {},
+        None => { return fail(&mut problem,b"no single feature threshold with 0..=4 copies fits every output length"); },
+    }
+    let r = lgra_sequence::none();
+    for at in 0usize..all.len()/graph_length::WORDS {
+        let m = lstr_report::part(&all,at*graph_length::WORDS,graph_length::WORDS);
+        let mut made: Vec<u8> = vec_new();
+        for i in 0usize..lengths.len() {
+            let row = match graph_length::predict(&k.g.rows[k.g.starts[i]..lstr_inputs::end(&k.g,i)],&m) {
+                Some(found) => found,
+                None => { return fail(&mut problem,b"invalid graph emission model"); },
+            };
+            if row.len() != lengths[i]*o.form.width { return fail(&mut problem,b"wrong predicted graph length"); }
+            put(&mut made,&row);
+        }
+        if !propose(&s,&t,&k,&o,&m[4..graph_length::WORDS],&m[0..4],&r,&made,&mut fit,&mut problem) { return false; }
+    }
+    true
+}
+
+fn generated(g: &[u64], mode: usize, m: &[u64], limit: Option<usize>) -> Option<Vec<u8>> uses alloc {
+    if mode == lstr_task::SEQUENCE { return sequence::predict(&g,&m); }
+    if mode == lstr_task::STREAM { return stream::predict(&g,&m,limit,true); }
+    if mode == lstr_task::STOP { return stop::predict(&g,&m,limit,true,0); }
+    if mode == lstr_task::PREDICATE { return predicate::predict(&g,&m,limit,true,0); }
+    function::predict(&g,&m,limit,true,0)
+}
+
+fn bound(limits: &[usize], i: usize) -> Option<usize> {
+    if limits.len() == 0 { return None; }
+    Some(limits[i])
+}
+
+fn sequences(s: &Setting, t: &Options, k: &Task, o: &Shape, width: usize, labels: &[u8], lengths: &[usize], limits: &[usize], fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mode = fit.length;
+    let own = if mode == lstr_task::SEQUENCE { 0usize } else { limits.len() };
+    let mut m: Vec<u64> = vec_new();
+    match lstr_fits::graph_sequence(&k.g.rows,mode,&labels,&lengths,k.nodes,k.edges,k.hops,width,o.form.width,&limits[0..own],&mut m) {
+        Some(_n) => {},
+        None => { lstr_ending::refuse(mode,&lengths,&limits[0..own],&mut problem); return false; },
+    }
+    if m.len() == 0 { return true; }
+    let mut made: Vec<u8> = vec_new();
+    for i in 0usize..lengths.len() {
+        let row = match generated(&k.g.rows[k.g.starts[i]..lstr_inputs::end(&k.g,i)],mode,&m,bound(&limits[0..own],i)) {
+            Some(found) => found,
+            None => { return fail(&mut problem,b"invalid graph decoder"); },
+        };
+        if row.len() != lengths[i]*o.form.width { return fail(&mut problem,b"wrong predicted graph sequence length"); }
+        put(&mut made,&row);
+    }
+    let at = lstr_ending::network_at(mode);
+    let last = last_argument(&s,own);
+    let r = lstr_ending::ending(mode,&m,sequence::GRAPH,&last);
+    propose(&s,&t,&k,&o,&m[at..at+sequence::GRAPH],&k.g.rows[0..0],&r,&made,&mut fit,&mut problem)
+}
+
+fn last_argument(s: &Setting, limits: usize) -> Vec<u8> uses alloc {
+    if limits == 0 { return vec_new(); }
+    entry(&s.args,cert_text::entries(&s.args)-1)
+}
+
+// The rule that ends a sequence is a function of the program.
+fn custom(x: &mut Exec, p: &Image, s: &Setting, t: &Options, k: &Task, o: &Shape, width: usize, labels: &[u8], lengths: &[usize], limits: &[usize], fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let mut answers: Vec<u8> = vec_new();
+    let z = lstr_custom::sizes(k.nodes,k.edges,k.hops,width,o.form.width);
+    let mut m: Vec<u64> = vec_new();
+    match lstr_custom::search(&mut x,&p,s.stop,&k.g.rows,&lengths[0..0],&labels,&lengths,z,&limits,&mut answers,&mut m) {
+        Some(_n) => {},
+        None => { lstr_ending::refuse(lstr_task::STOP,&lengths,&limits,&mut problem); return false; },
+    }
+    if m.len() == 0 { return true; }
+    if answers.len() != labels.len() { return fail(&mut problem,b"wrong predicted graph predicate length"); }
+    let last = last_argument(&s,limits.len());
+    let name = lstr_observe::name(&p,s.stop);
+    let r = lgra_sequence::readout(&m[sequence::GRAPH..m.len()],lgra_sequence::FUNCTION,&k.g.rows[0..0],&last,&name,false);
+    propose(&s,&t,&k,&o,&m[0..sequence::GRAPH],&k.g.rows[0..0],&r,&answers,&mut fit,&mut problem)
+}
+
+fn several(x: &mut Exec, p: &Image, s: &Setting, t: &Options, k: &Task, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let form = fit.form;
+    let mut o = Shape { form: form, record: vec_new(), fields: cert_text::list() };
+    if form.record != lstr_outputs::NONE {
+        let name = lstr_outputs::name(&p,form);
+        put(&mut o.record,&name);
+        let fields = lstr_outputs::fields(&p,form);
+        for i in 0usize..cert_text::entries(&fields) { let one = entry(&fields,i); cert_text::push(&mut o.fields,&one); }
+    }
+    let labels = lstr_report::as_bytes(&fit.labels);
+    let mut lengths: Vec<usize> = vec_new();
+    for i in 0usize..fit.counts.len() { core_types::append_index(&mut lengths,fit.counts[i]/form.width); }
+    let limits = lstr_fit::horizons(&fit);
+    for width in 1usize..lstr_task::WIDEST+1 {
+        if !lstr_task::wanted(s.hidden,width) { continue; }
+        let good = if s.stop != lstr_task::NONE { custom(&mut x,&p,&s,&t,&k,&o,width,&labels,&lengths,&limits,&mut fit,&mut problem) }
+            else if lstr_task::sequential(fit.length) { sequences(&s,&t,&k,&o,width,&labels,&lengths,&limits,&mut fit,&mut problem) }
+            else if fit.length == lstr_task::LEARNED { gated(&s,&t,&k,&o,width,&labels,&lengths,&mut fit,&mut problem) }
+            else { aligned(&s,&t,&k,&o,width,&labels,&mut fit,&mut problem) };
+        if !good { return false; }
+        if s.hidden == lstr_task::ADAPTIVE && lstr_fit::models(&fit) > 0 { return true; }
+    }
+    true
+}
+
+// ---- Training ----------------------------------------------------------------
+
+// The networks read the label of a graph with one result from its header.
+fn label(g: &mut Graphs, labels: &[u64]) {
+    for i in 0usize..g.starts.len() { let at = g.starts[i]+3; g.rows[at] = labels[i]; }
+}
+
+fn pack(e: &Encoding, g: &mut Graphs) uses alloc {
+    let mut node = 0usize;
+    let mut edge = 0usize;
+    for i in 0usize..lnum_dynamic::count(&e) {
+        core_types::append_index(&mut g.starts,g.rows.len());
+        let ends = e.table.ends[i];
+        let edges = e.table.edge_ends[i];
+        core_types::append(&mut g.rows,(ends-node) as u64);
+        core_types::append(&mut g.rows,(edges-edge) as u64);
+        core_types::append(&mut g.rows,e.table.roots[i] as u64);
+        core_types::append(&mut g.rows,0);
+        for j in node..ends { core_types::append(&mut g.rows,e.table.values[j] as% u64); }
+        for j in edge..edges {
+            core_types::append(&mut g.rows,(e.table.src[j] as u64)+65536*(e.table.dst[j] as u64));
+            core_types::append(&mut g.rows,0);
+        }
+        node = ends;
+        edge = edges;
+    }
+}
+
+// One number for each vertex, and a byte for the root.
+fn plain(x: &mut Exec, p: &Image, s: &Setting, t: &Options, k: &mut Task, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,io {
+    let e = match lnum_dynamic::load(&p,s.teacher,&t,&mut problem) { Some(found) => found, None => { return false; }, };
+    pack(&e,&mut k.g);
+    fit.cells = 8;
+    for i in 0usize..lnum_dynamic::count(&e) {
+        lnum_dynamic::arguments(&mut x.h,&p,s.teacher,&e,i,&mut fit.args);
+        core_types::append_index(&mut fit.rows,1);
+    }
+    put(&mut fit.digest,&e.table.input_digest);
+    if !lstr_fit::observe(&mut fit,&mut x,&p,&s,&mut problem) { return false; }
+    label(&mut k.g,&fit.labels);
+    let open = s.hidden == lstr_task::ADAPTIVE || s.hidden == lstr_task::COMPARE;
+    if t.structure == lstr_task::AUTO && open && !ordinary(&s,&t,&k,&e,&mut fit,&mut problem) { return false; }
+    if (open || s.hidden == 1) && !scalar_networks(&s,&t,&k,&mut fit,&mut problem) { return false; }
+    hidden_networks(&s,&t,&k,&mut fit,&mut problem)
+}
+
+fn rows(x: &mut Exec, p: &Image, s: &Setting, t: &Options, c: Channels, k: &mut Task, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let steps = lstr_forest::has_steps(&p,s.teacher);
+    let mut d = cert_value::new();
+    let mut all = cert_value::NONE;
+    if t.sampling == lpkg_options::PROVIDED {
+        all = lstr_json::load(&t.inputs,&mut d,&mut problem);
+        if all == cert_value::NONE { return false; }
+    } else if t.sampling == lpkg_options::GENERATED && t.samples <= lstr_inputs::MOST { all = lstr_inputs::samples(c,steps,t.samples,&mut d); }
+    else { return fail(&mut problem,b"variable inputs require --inputs FILE or --samples N (2..=4096)"); }
+    if !lstr_inputs::read(&mut x.h,&d,all,c,steps,&mut k.g,&mut fit.args,&mut problem) { return false; }
+    let n = lstr_inputs::count(&k.g);
+    fit.cells = if n == 0 { 0usize } else { fit.args.len()/n };
+    let each = c.form.width > 0 && lstr_outputs::node_limit(c.form) > 0;
+    for i in 0usize..n { core_types::append_index(&mut fit.rows,if each { lstr_inputs::vertices(&k.g,i) } else { 1usize }); }
+    let digest = lstr_json::digest(&d,all);
+    put(&mut fit.digest,&digest);
+    true
+}
+
+pub fn train(x: &mut Exec, p: &Image, s: &Setting, t: &Options, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,io {
+    let c = lstr_inputs::channels(&p,s.teacher);
+    let hops = if t.hops == lpkg_options::NONE { HOPS } else { t.hops };
+    let teacher = local_name(&p,s.teacher);
+    let mut k = Task { g: lstr_inputs::graphs(), nodes: c.nodes, edges: c.edges, hops: hops, teacher: teacher };
+    if c.nodes == 0 {
+        k.nodes = 1;
+        return plain(&mut x,&p,&s,&t,&mut k,&mut fit,&mut problem);
+    }
+    if !rows(&mut x,&p,&s,&t,c,&mut k,&mut fit,&mut problem) { return false; }
+    if !lstr_fit::observe(&mut fit,&mut x,&p,&s,&mut problem) { return false; }
+    if c.form.width > 0 { return several(&mut x,&p,&s,&t,&k,&mut fit,&mut problem); }
+    label(&mut k.g,&fit.labels);
+    let one = s.hidden == lstr_task::ADAPTIVE || s.hidden == lstr_task::COMPARE || s.hidden == 1;
+    if one && !feature_networks(&s,&t,&k,&mut fit,&mut problem) { return false; }
+    hidden_networks(&s,&t,&k,&mut fit,&mut problem)
+}

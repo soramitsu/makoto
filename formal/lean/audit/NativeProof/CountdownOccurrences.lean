@@ -125,7 +125,7 @@ private theorem add_facts (bound : Bindings types env v s) (linked : matchGuard 
     change (fact.relation,fact.left,fact.right) = (r,i,j) at ident
     simp only [Prod.mk.injEq] at ident
     obtain ⟨rfl,rfl,rfl⟩ := ident
-    exact scoped_facts _ _ _ _ _ _ _ _ _ bound linked p taken fact inside
+    exact (scoped_facts _ _ _ _ _ _ _ _ _ bound linked p taken fact inside).2
 
 /-- Source evaluation selects the recursive occurrences. Their emitted
 branch tests select the same path and their observed facts hold. -/

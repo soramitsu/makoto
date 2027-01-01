@@ -45,6 +45,6 @@ if [[ $mutations = 1 ]]; then
         fi
         count=$((count + 1))
     done 3< "$here/production/strings.tsv"
-    [[ $count = 9 ]]
+    [[ $count = 9 ]] || exit 1
 fi
 echo "Checked all 1,112,064 Unicode scalar values with the production writer."

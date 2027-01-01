@@ -1,0 +1,281 @@
+// Where a learned package goes, and how it gets there. The destination must
+// be new and must not become an input of the package that was read. All files
+// are written to a private directory beside it, which one rename makes
+// public. The kernel refuses that rename when something is there by then.
+//
+// Interface
+//   destination(root, module, name)
+//                         target/learn/MODULE-NAME below the package
+//   output_problem(root, path)
+//                         why the path cannot be a destination, or nothing.
+//                         Nothing is created. Call it before any work
+//   publish(root, path, files, v, report, name, extra)
+//                         write a version of the package with learn.json and,
+//                         unless `name` is empty, one more file. The reason
+//                         of a failure, or nothing. The private directory is
+//                         gone in both cases
+//   stage(root, path, files, v, report, name, extra) -> Stage
+//   commit(root, path, s) the two halves of publish
+//   invalid(path, why), unpublished(path, why)
+//                         the messages for code K0603 and exit status 1
+//
+// `root` is the canonical directory of the package. publish looks again
+// whether the destination is an input before it creates anything, and once
+// more right before the rename. A parent of the destination may have become
+// a link into the package since the first look.
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use lpkg_snapshot::Version;
+use src_object::Object;
+use src_object::below;
+use std::byte_index::compare;
+
+const OCCUPIED: [u8; 30] = b"output must be a new directory";
+const PROTECTED: [u8; 37] = b"output would change the input package";
+// The inputs of a package in lower case.
+const INPUTS: [u8; 71] = b"src proofs kamotsu.toml kotowari.toml kamotsu.lock kamotsu.sources.lock";
+
+const MISSING: i64 = -2;
+// No package path has more than three parts.
+const DEPTH: usize = 8;
+
+// `path` is empty when nothing was created, and `problem` when all is well.
+pub struct Stage { pub path: Vec<u8>, pub problem: Vec<u8> }
+
+pub fn destination(root: &[u8], module: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    let leaf = fill(b"target/learn/{}-{}",&module,&name,b"");
+    below(&root,&leaf)
+}
+
+pub fn invalid(path: &[u8], why: &[u8]) -> Vec<u8> uses alloc {
+    let shown = cert_text::lossy(&path);
+    fill(b"invalid output {}: {}",&shown,&why,b"")
+}
+
+pub fn unpublished(path: &[u8], why: &[u8]) -> Vec<u8> uses alloc {
+    let shown = cert_text::lossy(&path);
+    fill(b"could not publish {}: {}",&shown,&why,b"")
+}
+
+// The path from the root directory without `.` parts and repeated slashes.
+// A `..` stays, for its meaning depends on links, and so does a last slash.
+fn absolute(words: &[u8], why: &mut Vec<u8>) -> Vec<u8> uses alloc,env {
+    let path = host::slashes(&words);
+    let mut out: Vec<u8> = vec_new();
+    if path.len() == 0 { put(&mut why,b"cannot make an empty path absolute"); return out; }
+    let drive = host::has_drive(&path);
+    if !host::is_absolute(&path) {
+        let mut here = [0u8;4096];
+        let size = host_calls::sys_cwd(&mut here);
+        if size < 0 { let reason = host::message(size); put(&mut why,&reason); return out; }
+        put(&mut out,&here[0..size as usize]);
+    } else if path.len() > 1 && path[1] == 47 && (path.len() == 2 || path[2] != 47) { byte(&mut out,47); }
+    let mut at = 0usize;
+    while at < path.len() decreases path.len()-at {
+        let mut end = at;
+        while end < path.len() && path[end] != 47 decreases path.len()-end { end += 1; }
+        if end > at && !(end-at == 1 && path[at] == 46) {
+            // A drive of Windows has no slash before it.
+            if (out.len() == 0 && !drive) || (out.len() > 0 && out[out.len()-1] != 47) { byte(&mut out,47); }
+            put(&mut out,&path[at..end]);
+        }
+        at = end+1;
+    }
+    if out.len() == 0 || (path[path.len()-1] == 47 && out[out.len()-1] != 47) { byte(&mut out,47); }
+    out
+}
+
+// Where the last part of an absolute path starts, or its length when that is
+// `..` or the root, which name nothing that could be created.
+fn leaf(path: &[u8]) -> usize {
+    let mut end = path.len();
+    while end > 0 && path[end-1] == 47 decreases end { end -= 1; }
+    let mut start = end;
+    while start > 0 && path[start-1] != 47 decreases start { start -= 1; }
+    if start == end || compare(&path[start..end],b"..") == 0 { return path.len(); }
+    start
+}
+
+// The end of the parent of a path whose last part starts at `at`.
+fn parent(path: &[u8], at: usize) -> usize {
+    let mut end = at;
+    while end > 1 && path[end-1] == 47 decreases end { end -= 1; }
+    end
+}
+
+// Whether a path without links is an input of the package in `root`, below
+// one or the root itself.
+fn is_input(root: &[u8], path: &[u8]) -> bool uses alloc {
+    let mut at = root.len();
+    if at == 0 || path.len() <= at || compare(&path[0..at],&root) != 0 { return false; }
+    if root[at-1] != 47 {
+        if path[at] != 47 { return false; }
+        at += 1;
+    }
+    let mut end = at;
+    while end < path.len() && path[end] != 47 decreases path.len()-end { end += 1; }
+    let name = cert_sources::lower(&path[at..end]);
+    match cert_text::word_index(&INPUTS,&name) { Some(_) => true, None => false, }
+}
+
+// A directory without links, or the reason why there is none.
+struct Real { path: Vec<u8>, code: i64 }
+
+fn real(path: &[u8]) -> Real uses alloc,fs {
+    let whole = match host::canonical(&path) { Ok(p) => p, Err(code) => { return Real { path: vec_new(), code: code }; }, };
+    Real { path: whole, code: 0 }
+}
+
+fn private(directory: &[u8]) -> Real uses alloc,env,fs {
+    let whole = match host::work_directory(&directory,b"run-") { Ok(p) => p, Err(code) => { return Real { path: vec_new(), code: code }; }, };
+    Real { path: whole, code: 0 }
+}
+
+// Why a destination would change the package, or nothing. What does not
+// exist has no links. `path` is absolute and has a last part.
+fn protection(root: &[u8], path: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let mut end = path.len();
+    let mut rest = path.len();
+    let mut r = real(&path);
+    while r.path.len() == 0 decreases end {
+        let up = leaf(&path[0..end]);
+        if r.code != MISSING || up == end { return host::message(r.code); }
+        rest = up;
+        end = parent(&path,up);
+        r = real(&path[0..end]);
+    }
+    let full = below(&r.path,&path[rest..path.len()]);
+    let own = real(&root);
+    if own.code < 0 { return host::message(own.code); }
+    if is_input(&own.path,&full) { return copy(&PROTECTED); }
+    vec_new()
+}
+
+pub fn output_problem(root: &[u8], words: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let mut why: Vec<u8> = vec_new();
+    let path = absolute(&words,&mut why);
+    if why.len() > 0 { return why; }
+    // A link that leads nowhere is something, too.
+    if leaf(&path) == path.len() || host::present(&path) { return copy(&OCCUPIED); }
+    protection(&root,&path)
+}
+
+fn is_directory(path: &[u8]) -> bool uses fs {
+    match host::look(&path,true) { Ok(f) => f.kind == host::DIRECTORY, Err(_) => false, }
+}
+
+// Create a directory and what is missing above it. The code of the first
+// failure counts, which host::create_directories does not tell.
+fn create(path: &[u8]) -> i64 uses fs {
+    let mut end = path.len();
+    let mut code = host_calls::sys_mkdir(&path,0o777);
+    while code == MISSING decreases end {
+        let up = leaf(&path[0..end]);
+        if up == end { return code; }
+        end = parent(&path,up);
+        code = host_calls::sys_mkdir(&path[0..end],0o777);
+    }
+    while (code == 0 || is_directory(&path[0..end])) && end < path.len() decreases path.len()-end {
+        while end < path.len() && path[end] == 47 decreases path.len()-end { end += 1; }
+        while end < path.len() && path[end] != 47 decreases path.len()-end { end += 1; }
+        code = host_calls::sys_mkdir(&path[0..end],0o777);
+    }
+    if code == 0 || is_directory(&path[0..end]) { 0 } else { code }
+}
+
+fn stopped(s: &mut Stage, code: i64) uses alloc,env {
+    let words = host::message(code);
+    put(&mut s.problem,&words);
+}
+
+fn write(package: &[u8], name: &[u8], data: &[u8]) -> i64 uses alloc,fs {
+    let path = below(&package,&name);
+    let made = create(&path[0..leaf(&path)-1]);
+    if made < 0 { return made; }
+    host::write_new(&path,&data,0o666)
+}
+
+pub fn stage(root: &[u8], words: &[u8], files: &Object, v: &Version, report: &[u8], name: &[u8], extra: &[u8]) -> Stage uses alloc,env,fs {
+    let mut s = Stage { path: vec_new(), problem: vec_new() };
+    let path = absolute(&words,&mut s.problem);
+    if s.problem.len() > 0 { return s; }
+    if leaf(&path) == path.len() { put(&mut s.problem,&OCCUPIED); return s; }
+    let why = protection(&root,&path);
+    if why.len() > 0 { put(&mut s.problem,&why); return s; }
+    let end = parent(&path,leaf(&path));
+    let above = create(&path[0..end]);
+    if above < 0 { stopped(&mut s,above); return s; }
+    // Without links in its path the directory can be removed even if one of
+    // them leads elsewhere by then.
+    let beside = real(&path[0..end]);
+    if beside.code < 0 { stopped(&mut s,beside.code); return s; }
+    let made = private(&beside.path);
+    if made.code < 0 { stopped(&mut s,made.code); return s; }
+    put(&mut s.path,&made.path);
+    let package = below(&s.path,b"candidate");
+    let mut code = 0i64;
+    let size = lpkg_snapshot::count(&v);
+    let mut i = 0usize;
+    while i < size && code == 0 decreases size-i {
+        let own = lpkg_snapshot::path(&files,&v,i);
+        let data = lpkg_snapshot::contents(&files,&v,i);
+        code = write(&package,&own,&data);
+        i += 1;
+    }
+    if code == 0 { code = write(&package,b"learn.json",&report); }
+    if code == 0 && name.len() > 0 { code = write(&package,&name,&extra); }
+    if code < 0 {
+        stopped(&mut s,code);
+        let _gone = host::remove_tree(&s.path,DEPTH);
+    }
+    s
+}
+
+pub fn commit(root: &[u8], words: &[u8], s: &Stage) -> Vec<u8> uses alloc,env,fs {
+    if s.problem.len() > 0 { return copy(&s.problem); }
+    let mut why: Vec<u8> = vec_new();
+    let path = absolute(&words,&mut why);
+    if why.len() == 0 { let found = protection(&root,&path); put(&mut why,&found); }
+    if why.len() == 0 {
+        let package = below(&s.path,b"candidate");
+        let code = host_calls::sys_rename(&package,&words,true);
+        if code < 0 { let reason = host::message(code); put(&mut why,&reason); }
+    }
+    let _gone = host::remove_tree(&s.path,DEPTH);
+    why
+}
+
+pub fn publish(root: &[u8], words: &[u8], files: &Object, v: &Version, report: &[u8], name: &[u8], extra: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let s = stage(&root,&words,&files,&v,&report,&name,&extra);
+    commit(&root,&words,&s)
+}
+
+#[test]
+fn inputs_are_reserved_in_any_case_and_only_at_the_top() uses alloc {
+    assert is_input(b"/pkg",b"/pkg/SrC/hidden");
+    assert is_input(b"/pkg",b"/pkg/proofs/new");
+    assert is_input(b"/pkg",b"/pkg/Kamotsu.lock");
+    assert is_input(b"/pkg",b"/pkg/Kamotsu.sources.lock");
+    assert is_input(b"/pkg",b"/pkg/kotowari.TOML");
+    assert is_input(b"/",b"/Kamotsu.toml");
+    assert !is_input(b"/pkg",b"/pkg");
+    assert !is_input(b"/pkg",b"/pkg/output/src");
+    assert !is_input(b"/pkg",b"/pkg/src-copy");
+    assert !is_input(b"/pkg",b"/pkg2/src");
+    assert !is_input(b"/pkg",b"/src");
+}
+
+#[test]
+fn the_default_destination_has_the_name_of_the_target() uses alloc {
+    let path = destination(b"/w/pkg",b"tone",b"exact_learned");
+    assert compare(&path,b"/w/pkg/target/learn/tone-exact_learned") == 0;
+}
+
+#[test]
+fn the_last_part_of_a_path_must_name_something() uses alloc {
+    assert leaf(b"/a/b") == 3 && leaf(b"/a/b/") == 3 && leaf(b"/a") == 1;
+    assert leaf(b"/") == 1 && leaf(b"/a/..") == 5 && leaf(b"/a/../") == 6;
+    assert parent(b"/a//b",4) == 2 && parent(b"/a",1) == 1;
+}

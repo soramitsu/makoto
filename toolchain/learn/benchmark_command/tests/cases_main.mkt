@@ -1,0 +1,224 @@
+// Benchmarks of chosen values, also of values that no checked pair of
+// functions would have.
+//   cases_main KIND CORE MODULES F G ROWS ARGS TEACHER CANDIDATE AFTER [BEFORE]
+// KIND is `table` for the C text of the rows, `time`, `each` or `state` for a
+// report of one program, and `abi` for one of separate libraries. ARGS has
+// the names of functions from the number of a row to each argument. TEACHER
+// and CANDIDATE name functions for the expected results, and AFTER those for
+// the final states, `-` for an argument that has none, or only `-`. `short`
+// in place of BEFORE takes the storage of the first vector away, and `retype0`
+// or `retype1` gives this argument the type of its parameter. Otherwise BEFORE is a file with C text for the start of the program.
+//   cases_main rows CORE - F G FILE     the values of the rows of a file, the
+//                             results of F and the final states, if G agrees
+//   cases_main clock FILE     the report of the C text of a file with one row
+use cert_text::List;
+use cert_text::put;
+use image::Image;
+use int_heap::V;
+use int_state::Exec;
+use lbench_cases::Cases;
+use lbench_library::Exports;
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut cells = [0u8;4096];
+    let n = os_arg(i,&mut cells);
+    if n <= 0 { return vec_new(); }
+    cert_text::copy(&cells[0..n as usize])
+}
+
+fn words(text: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut k = 0usize;
+    let mut more = true;
+    while more {
+        let one = cert_text::word(&text,k);
+        more = one.len() > 0;
+        if more { cert_text::push(&mut out,&one); }
+        k += 1;
+    }
+    out
+}
+
+fn is_none(name: &[u8]) -> bool { name.len() == 1 && name[0] == 45 }
+
+// The value of a function of the row, which the execution keeps.
+fn value(x: &mut Exec, p: &Image, name: &[u8], row: usize, out: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let f = leval_pure::function(&p,&name);
+    if f == leval_pure::NOWHERE { put(&mut problem,b"no such function "); put(&mut problem,&name); return false; }
+    int_state::reset(&mut x);
+    let mut args: Vec<u64> = vec_new();
+    lbench_cases::push_value(&mut args,int_heap::number(image::payload(&p,lbench_types::parameter(&p,f,0)),row as u64));
+    let none: [u64; 0] = [];
+    let frame = int_run::prepare(&mut x,&p,f as u64,&args,&none,&mut problem);
+    if frame == 0 { return false; }
+    let _ended = int_run::call(&mut x,&p,frame,true);
+    if x.stop != int_state::RUNNING { put(&mut problem,b"no value from "); put(&mut problem,&name); return false; }
+    let v = x.returned;
+    int_heap::retain(&mut x.h,v);
+    lbench_cases::push_value(&mut out,v);
+    true
+}
+
+fn fill(x: &mut Exec, p: &Image, rows: usize, args: &List, teacher: &[u8], candidate: &[u8], after: &List, c: &mut Cases, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    for row in 0usize..rows {
+        for i in 0usize..cert_text::entries(&args) {
+            let name = cert_text::entry(&args,i);
+            if !value(&mut x,&p,&name,row,&mut c.args,&mut problem) { return false; }
+        }
+        if !value(&mut x,&p,&teacher,row,&mut c.teacher,&mut problem) { return false; }
+        if !c.state { if !value(&mut x,&p,&candidate,row,&mut c.candidate,&mut problem) { return false; } continue; }
+        for i in 0usize..cert_text::entries(&after) {
+            let name = cert_text::entry(&after,i);
+            if is_none(&name) { lbench_cases::push_value(&mut c.teacher_after,int_state::NOTHING); continue; }
+            if !value(&mut x,&p,&name,row,&mut c.teacher_after,&mut problem) { return false; }
+        }
+    }
+    true
+}
+
+fn separate(x: &Exec, p: &Image, e: &Exports, f: usize, g: usize, c: &Cases, d: &mut cert_value::Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let none = lbench_cases::cases(c.arity,true);
+    let mut b = lbench_abi::benches();
+    let mut n = lbench_abi::compile(&x.h,&p,&e,f,g,&c,&none,false,&mut b,&mut problem);
+    if n != cert_value::NONE && !lbench_abi::setup(&mut b,n,cert_value::NONE,&mut problem) { n = cert_value::NONE; }
+    let mut score = lbench_times::Summary { middle: 0, p05: 0, pooled: 0 };
+    if n != cert_value::NONE { n = lbench_abi::measure(&b,n,n,&mut d,&mut score,&mut problem); }
+    lbench_abi::discard(&b);
+    n
+}
+
+fn whole(x: &Exec, p: &Image, e: &Exports, f: usize, g: usize, c: &Cases, kind: u8, before: &[u8], d: &mut cert_value::Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let mut text: Vec<u8> = vec_new();
+    if before.len() > 0 {
+        let start = match std::fs::read(&before,65536) { Ok(data) => data, Err(_) => { put(&mut problem,b"cannot read the C text"); return cert_value::NONE; }, };
+        put(&mut text,&start);
+    }
+    if !lbench_library::emit(&p,&e,&mut text,&mut problem) { return cert_value::NONE; }
+    let shape = if c.state { lbench_fixture::STATE } else { lbench_fixture::PLAIN };
+    if !lbench_fixture::generate(&x.h,&p,f,g,&c,shape,&mut text,&mut problem) { return cert_value::NONE; }
+    lbench_measure::finish(&mut text,kind == 101);
+    let none = cert_text::list();
+    if kind == 101 { return lbench_measure::run_alone(&text,lbench_cases::count(&c),&mut d,&mut problem); }
+    lbench_measure::run(&text,lbench_cases::count(&c),&none,&mut d,&mut problem)
+}
+
+fn count(words: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..words.len() { if cert_text::is_digit(words[i]) && n < 1000 { n = 10*n+(words[i]-48) as usize; } }
+    n
+}
+
+const DEPTH: usize = 64;
+
+// {a, b}, [a, b], some a, none, true and 1, and a bar for no value.
+fn put_shown(h: &mut int_heap::Heap, v: V, out: &mut Vec<u8>, left: usize) uses alloc decreases left {
+    let k = int_heap::kind(v);
+    if v.t == 0 || left == 0 { put(&mut out,b"-"); return; }
+    if k == int_heap::BOOL { if v.d == 1 { put(&mut out,b"true"); } else { put(&mut out,b"false"); } return; }
+    if k == int_heap::NONE { put(&mut out,b"none"); return; }
+    if int_heap::is_int(v) { int_heap::put_int(&mut h,v,&mut out); return; }
+    if k == int_heap::SOME { put(&mut out,b"some "); let inner = int_heap::at(&h,v.d,0); put_shown(&mut h,inner,&mut out,left-1); return; }
+    let record = k == int_heap::STRUCT;
+    if !record && k != int_heap::ARRAY { put(&mut out,b"?"); return; }
+    if record { put(&mut out,b"{"); } else { put(&mut out,b"["); }
+    for i in 0usize..int_heap::len(&h,v.d) {
+        if i > 0 { put(&mut out,b", "); }
+        let inner = int_heap::at(&h,v.d,i);
+        put_shown(&mut h,inner,&mut out,left-1);
+    }
+    if record { put(&mut out,b"}"); } else { put(&mut out,b"]"); }
+}
+
+fn put_line(h: &mut int_heap::Heap, name: &[u8], row: usize, list: &[u64], from: usize, count: usize, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,&name);
+    cert_text::number(&mut out,row as u64);
+    put(&mut out,b":");
+    for i in from..from+count { put(&mut out,b" "); put_shown(&mut h,lbench_cases::value(&list,i),&mut out,DEPTH); }
+    put(&mut out,b"\n");
+}
+
+fn listed(p: &Image, f: usize, g: usize, path: &[u8], problem: &mut Vec<u8>) -> u8 uses alloc,env,fs,io {
+    let mut x = int_state::exec(&p);
+    let mut c = lbench_cases::cases(0,false);
+    if !lbench_state::cases(&mut x,&p,f,g,&path,&mut c,&mut problem) { return 1; }
+    let mut out: Vec<u8> = vec_new();
+    for row in 0usize..lbench_cases::count(&c) {
+        put_line(&mut x.h,b"args ",row,&c.args,row*c.arity,c.arity,&mut out);
+        put_line(&mut x.h,b"result ",row,&c.teacher,row,1,&mut out);
+        put_line(&mut x.h,b"after ",row,&c.teacher_after,row*c.arity,c.arity,&mut out);
+    }
+    print_bytes(&out);
+    0
+}
+
+fn show(d: &cert_value::Doc, n: usize) -> u8 uses alloc,io {
+    if n == cert_value::NONE { return 1; }
+    let shown = lbench_json::pretty(&d,n);
+    print_bytes(&shown);
+    print_bytes(b"\n");
+    0
+}
+
+fn run(kind: &[u8], core: &[u8], problem: &mut Vec<u8>) -> Option<u8> uses alloc,env,fs,io,time {
+    let input = match std::fs::read(&core,268435456) { Ok(data) => data, Err(_) => { return None; }, };
+    let mut d = cert_value::new();
+    if kind[0] == 99 {
+        let none = cert_text::list();
+        let made = lbench_measure::run(&input,1,&none,&mut d,&mut problem);
+        return Some(show(&d,made));
+    }
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let mut p = image::decode(&s,ty,&input)?;
+    let third = argument(3);
+    let modules = if is_none(&third) { cert_text::list() } else { words(&third) };
+    let e = lbench_library::exports(&mut p,&s,&modules);
+    let item = argument(4);
+    let other = argument(5);
+    let f = leval_pure::function(&p,&item);
+    let g = leval_pure::function(&p,&other);
+    if f == leval_pure::NOWHERE || g == leval_pure::NOWHERE { return None; }
+    let number = argument(6);
+    if kind[0] == 114 { return Some(listed(&p,f,g,&number,&mut problem)); }
+    let names = argument(7);
+    let args = words(&names);
+    let teacher = argument(8);
+    let candidate = argument(9);
+    let finals = argument(10);
+    let after = words(&finals);
+    let last = argument(11);
+    let mut x = int_state::exec(&p);
+    let mut c = lbench_cases::cases(cert_text::entries(&args),kind[0] == 115 || kind[0] == 97 || !is_none(&finals));
+    if !fill(&mut x,&p,count(&number),&args,&teacher,&candidate,&after,&mut c,&mut problem) { return Some(1); }
+    if last.len() == 5 && last[0] == 115 { x.h.cells[(c.args[1] as usize)+int_heap::EXTRA] = 0; }
+    if last.len() == 7 && last[0] == 114 {
+        let k = if last[6] == 49 { 1usize } else { 0 };
+        let ty = lbench_types::parameter(&p,f,k);
+        let wanted = if image::tag(&p,ty) == core_ids::TY_BIGUINT { int_heap::BIGUINT } else { image::payload(&p,ty) };
+        let v = int_heap::with_type(lbench_cases::value(&c.args,k),wanted);
+        c.args[2*k] = v.t;
+    }
+    if kind[0] == 116 && kind[1] == 97 {
+        let mut out: Vec<u8> = vec_new();
+        let shape = if c.state { lbench_fixture::STATE } else { lbench_fixture::PLAIN };
+        if !lbench_fixture::generate(&x.h,&p,f,g,&c,shape,&mut out,&mut problem) { return Some(1); }
+        print_bytes(&out);
+        return Some(0);
+    }
+    let n = if kind[0] == 97 { separate(&x,&p,&e,f,g,&c,&mut d,&mut problem) } else { whole(&x,&p,&e,f,g,&c,kind[0],&last,&mut d,&mut problem) };
+    Some(show(&d,n))
+}
+
+fn main() -> u8 uses alloc,env,fs,io,time {
+    let kind = argument(1);
+    let core = argument(2);
+    let mut problem: Vec<u8> = vec_new();
+    let status = if kind.len() < 3 { None } else { run(&kind,&core,&mut problem) };
+    match status {
+        Some(code) => {
+            if code != 0 { print_bytes(b"says: "); print_bytes(&problem); print_bytes(b"\n"); }
+            code
+        },
+        None => { eprint_bytes(b"cases_main: cannot read the arguments or the program\n"); 2 },
+    }
+}

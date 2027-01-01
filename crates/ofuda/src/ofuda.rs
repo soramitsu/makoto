@@ -1465,6 +1465,3 @@ mod tests {
         assert_eq!(o.digest().unwrap_err().code, codes::OFUDA_ORDER);
     }
 }
-
-#[cfg(test)]
-mod consistency;

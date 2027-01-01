@@ -22,6 +22,38 @@ fn one_hop_difference_at_an_unseen_root() uses alloc {
     assert one_hop() == Some(33u8);
 }
 
+fn rescore() -> Option<()> uses alloc {
+    // Exceed the 128-graph sample. In label order, alternate a dense
+    // fallback with a single sender, reusing the dirty workspace.
+    let mut rows: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut rows,129*122);
+    for i in 0usize..129 {
+        let n = if i%2 == 0 { 40usize } else { 32usize };
+        let edges = if i%2 == 0 { n-1 } else { 1usize };
+        let header = [n as u64,edges as u64,(n-1) as u64,i as u64];
+        for j in 0usize..4 { vec_push(&mut rows,header[j]); }
+        // Vertex 8 leaves its value in work[32], the next graph's id for vertex 0.
+        let sender = if i%2 == 0 { 8usize } else { 0usize };
+        for v in 0usize..n {
+            let x = if v == sender { i as u64 } else { 0u64 };
+            vec_push(&mut rows,x);
+        }
+        for v in 0usize..edges {
+            vec_push(&mut rows,(v+65536*(n-1)) as u64);
+            vec_push(&mut rows,0u64);
+        }
+    }
+    let model = search::fit(&rows,1,0,2,2)?;
+    assert model.len() == WORDS;
+    assert model[352] == 256 && model[353] == 255 && model[356] == 255;
+    Some(())
+}
+
+#[test]
+fn full_fit_reuses_workspace_across_root_layouts() uses alloc {
+    assert rescore() == Some(());
+}
+
 fn chain(source: u64, first: u64, last: u64, label: u64) -> [u64;11] {
     [3u64,2,2,label,source,pair(1,2),pair(4,2),65536,first,131073,last]
 }

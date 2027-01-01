@@ -1,0 +1,200 @@
+// Write a relocatable ELF object for arm64 Linux. It has the sections
+// .text, .rodata and .bss, and a symbol for every function, data item and
+// global, for the entry point and for every runtime function in use. The
+// contents of the sections and the names are those of the Mach-O object,
+// without the underscore that macOS puts in front of a name.
+use flow::Program;
+use generate::Code;
+use object::bytes;
+use object::word;
+use object::wide;
+use object::zeros;
+use object::suffix;
+use object::aligned;
+
+// The header of the file, and the size of an entry of the table of
+// sections, of symbols and of relocations.
+const HEADER: usize = 64;
+const SECTION: usize = 64;
+const SYMBOL: usize = 24;
+const RELOCATION: usize = 24;
+
+// The sections in order, after the empty one. The note says that the stack
+// need not be executable. A linker assumes the opposite without it.
+const TEXT: usize = 1;
+const RELA: usize = 2;
+const RODATA: usize = 3;
+const BSS: usize = 4;
+const SYMTAB: usize = 6;
+const STRTAB: usize = 7;
+const SHSTRTAB: usize = 8;
+const SECTIONS: usize = 9;
+
+// Kinds of symbols: the type, plus 16 for one that other objects see.
+const OBJECT: usize = 1;
+const FUNCTION: usize = 2;
+const GLOBAL: usize = 16;
+
+// One entry of the symbol table. The name follows at the end of strings.
+fn symbol(table: &mut Vec<u8>, strings: &[u8], kind: usize, section: usize, address: usize, size: usize) uses alloc {
+    word(&mut table, strings.len());
+    bytes(&mut table, kind, 1);
+    bytes(&mut table, 0, 1);
+    bytes(&mut table, section, 2);
+    wide(&mut table, address);
+    wide(&mut table, size);
+}
+
+// One entry of the table of sections. name is an offset in the names below.
+fn section(out: &mut Vec<u8>, name: usize, kind: usize, flags: usize, at: usize, size: usize) uses alloc {
+    word(&mut out, name);
+    word(&mut out, kind);
+    wide(&mut out, flags);
+    wide(&mut out, 0);
+    wide(&mut out, at);
+    wide(&mut out, size);
+}
+
+// The rest of an entry: two numbers that depend on the kind, the alignment
+// and the size of the entries of a table.
+fn described(out: &mut Vec<u8>, link: usize, info: usize, alignment: usize, each: usize) uses alloc {
+    word(&mut out, link);
+    word(&mut out, info);
+    wide(&mut out, alignment);
+    wide(&mut out, each);
+}
+
+// The ELF type of a relocation. Distances are to the symbol itself.
+fn relocation(kind: usize) -> usize {
+    // R_AARCH64_CALL26, ADR_PREL_PG_HI21 and ADD_ABS_LO12_NC.
+    if kind == generate::BRANCH26 { return 283; }
+    if kind == generate::PAGE21 { return 275; }
+    assert kind == generate::PAGEOFF12;
+    277
+}
+
+/// Append the object to out. Return false if the program exceeds a limit.
+/// line is for that message. The file has no limit of its own, because its
+/// offsets have 64 bits.
+pub fn write(c: &Code, p: &Program, line: usize, out: &mut Vec<u8>) -> bool uses io, alloc {
+    let functions = c.starts.len() - 1;
+    let items = p.data_ends.len();
+    let globals = p.globals.len();
+    if !object::fits(&c, &p, line) { return false; }
+    let mut table: Vec<u8> = vec_new();
+    let mut strings: Vec<u8> = vec_new();
+    let mut constants: Vec<u8> = vec_new();
+    flow::push_bytes(&mut strings, b"\0");
+    zeros(&mut table, SYMBOL);
+    for id in 0usize..functions {
+        symbol(&mut table, &strings, FUNCTION, TEXT, c.starts[id], c.starts[id + 1] - c.starts[id]);
+        flow::push_bytes(&mut strings, b"mk_f");
+        suffix(&mut strings, id);
+    }
+    let mut from = 0usize;
+    for k in 0usize..items {
+        let end = p.data_ends[k];
+        symbol(&mut table, &strings, OBJECT, RODATA, constants.len(), end - from);
+        flow::push_bytes(&mut strings, b"mk_d");
+        suffix(&mut strings, k);
+        flow::push_bytes(&mut constants, &p.data[from..end]);
+        // As in the Mach-O object, no two items have the same address.
+        if from == end { zeros(&mut constants, 1); }
+        from = end;
+    }
+    for k in 0usize..globals {
+        symbol(&mut table, &strings, OBJECT, BSS, p.global_starts[k], p.globals[k]);
+        flow::push_bytes(&mut strings, b"mk_g");
+        suffix(&mut strings, k);
+    }
+    // Entry 0 of the table is empty, and local symbols come first.
+    let locals = 1 + functions + items + globals;
+    symbol(&mut table, &strings, GLOBAL + FUNCTION, TEXT, c.starts[functions], c.text.len() - c.starts[functions]);
+    flow::push_bytes(&mut strings, b"mk_entry\0");
+    // The symbol of every runtime function in use, the fault exit first.
+    let mut numbers = [0usize; 12];
+    let mut undefined = 0usize;
+    for n in 0usize..12 {
+        if object::used(&c, n) {
+            numbers[n] = locals + 1 + undefined;
+            undefined += 1;
+            symbol(&mut table, &strings, GLOBAL, 0, 0, 0);
+            let mut name: Vec<u8> = vec_new();
+            object::import(&mut name, n);
+            flow::push_bytes(&mut strings, &name[1..name.len()]);
+        }
+    }
+
+    let mut titles: Vec<u8> = vec_new();
+    flow::push_bytes(&mut titles, b"\0.rela.text\0.rodata\0.bss\0.note.GNU-stack\0.symtab\0.strtab\0.shstrtab\0");
+
+    let count = c.relocations.len() / 2;
+    let constant = HEADER + c.text.len();
+    let relocated = aligned(constant + constants.len(), 8);
+    let listed = relocated + count * RELOCATION;
+    let named = listed + table.len();
+    let titled = named + strings.len();
+    let sections = aligned(titled + titles.len(), 8);
+
+    // The header: 64 bits, little-endian, a relocatable file for AArch64.
+    word(&mut out, 0x464c457f);
+    word(&mut out, 0x00010102);
+    wide(&mut out, 0);
+    bytes(&mut out, 1, 2);
+    bytes(&mut out, 183, 2);
+    word(&mut out, 1);
+    wide(&mut out, 0);
+    wide(&mut out, 0);
+    wide(&mut out, sections);
+    word(&mut out, 0);
+    bytes(&mut out, HEADER, 2);
+    bytes(&mut out, 0, 2);
+    bytes(&mut out, 0, 2);
+    bytes(&mut out, SECTION, 2);
+    bytes(&mut out, SECTIONS, 2);
+    bytes(&mut out, SHSTRTAB, 2);
+
+    flow::push_bytes(&mut out, &c.text);
+    flow::push_bytes(&mut out, &constants);
+    zeros(&mut out, relocated - constant - constants.len());
+    let bases = [1usize, 1 + functions, 1 + functions + items, 0];
+    for i in 0usize..count {
+        let what = c.relocations[2 * i + 1];
+        let class = what / 4 % 4;
+        let item = what / 16;
+        let number = if class == generate::TO_RUNTIME { numbers[item] } else { bases[class] + item };
+        wide(&mut out, c.relocations[2 * i]);
+        word(&mut out, relocation(what % 4));
+        word(&mut out, number);
+        wide(&mut out, 0);
+    }
+    flow::push_bytes(&mut out, &table);
+    flow::push_bytes(&mut out, &strings);
+    flow::push_bytes(&mut out, &titles);
+    zeros(&mut out, sections - titled - titles.len());
+
+    // The table of sections. The name .text is the end of .rela.text.
+    zeros(&mut out, SECTION);
+    // PROGBITS, allocated and executable.
+    section(&mut out, 6, 1, 6, HEADER, c.text.len());
+    described(&mut out, 0, 0, 4, 0);
+    // RELA. The flag says that info is the number of a section.
+    section(&mut out, 1, 4, 64, relocated, count * RELOCATION);
+    described(&mut out, SYMTAB, TEXT, 8, RELOCATION);
+    // PROGBITS, allocated.
+    section(&mut out, 12, 1, 2, constant, constants.len());
+    described(&mut out, 0, 0, 1, 0);
+    // NOBITS, allocated and writable. It has no bytes in the file.
+    section(&mut out, 20, 8, 3, relocated, p.globals_size);
+    described(&mut out, 0, 0, 16, 0);
+    section(&mut out, 25, 1, 0, relocated, 0);
+    described(&mut out, 0, 0, 1, 0);
+    // SYMTAB. info is the number of the first symbol that is not local.
+    section(&mut out, 41, 2, 0, listed, table.len());
+    described(&mut out, STRTAB, locals, 8, SYMBOL);
+    section(&mut out, 49, 3, 0, named, strings.len());
+    described(&mut out, 0, 0, 1, 0);
+    section(&mut out, 57, 3, 0, titled, titles.len());
+    described(&mut out, 0, 0, 1, 0);
+    true
+}

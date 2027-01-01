@@ -1,0 +1,83 @@
+(def ZbStart (-> RwKey RwAddr CxView BiI BiI JzSafe Prop)
+  (fn key RwKey word RwAddr view CxView max BiI slot BiI P JzSafe
+    (Pi h RwAddr slots BiI bc BiI bn BiI B ByteStream dc BiI dn BiI D ByteStream
+      (let S (view h)
+        (-> (BiNat slots) (IaInit slots max bc bn B dc dn D)
+            (IaLayout word S dn) (IaKey key word D S)
+            (McLive S McZero) (McWordEq (h slot) McZero) (P h))))))
+(def ZbMemos (-> DzRaw RwKey JwIndex CxView JzSafe BiI JzSafe Prop)
+  (fn raw DzRaw key RwKey idx JwIndex view CxView safe JzSafe slot BiI P JzSafe
+    (Pi h RwAddr H RwAddr
+      (-> (safe h) (safe H) (McWordEq (h slot) (H slot))
+          (EzEdit (DzMemory raw idx) key (view h) (view H)) (P h) (P H)))))
+(def ZbIncr (-> JzSafe RwAddr JwIndex BiI CxMux BiI JzSafe Prop)
+  (fn safe JzSafe word RwAddr idx JwIndex max BiI pick CxMux slot BiI P JzSafe
+    (Pi h RwAddr b BiI H RwAddr c BiI v MsWord
+      (-> (safe h) (CxOk (ZbPrefix word idx max pick slot h) h b (CxExit H c v)) (P h) (P H)))))
+(def ZbRequest (-> DzRaw RwKey RwFlag RwAddr JwIndex JfAddr CxView JzSafe BiI JzSafe Prop)
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+      view CxView safe JzSafe slot BiI P JzSafe
+    (Pi h RwAddr H RwAddr L BiI q BiI i BiI x MsWord y MsWord
+      A RwAddr t MsWord B RwAddr
+      (-> (safe h) (safe H) (McWordEq (h slot) (H slot))
+          (McOlder (view h) (key (word i) x y McZero))
+          (ZbInputs view word slot h (word i) x y)
+          (ExTable (view h) L A) (BiLt q L)
+          (ExCall raw key flag word idx at L q i x y (view h) A t (view H) B) (P h) (P H)))))
+(def ZbFlow (-> DzRaw RwKey RwFlag RwAddr JwIndex JfAddr CxView JzSafe BiI CxMux BiI RwAddr Prop)
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+      view CxView safe JzSafe max BiI pick CxMux slot BiI H RwAddr
+    (Pi P JzSafe
+      (-> (ZbStart key word view max slot P)
+          (ZbMemos raw key idx view safe slot P)
+          (ZbIncr safe word idx max pick slot P)
+          (ZbRequest raw key flag word idx at view safe slot P) (P H)))))
+
+; Build the four history steps from a zero-filled vector, physical
+; memo edits, the executed counter prefix and bucket operations.
+; Reachability by these operations is still an explicit premise.
+(thm ZbHistory
+  (-> BiInj BiSep DzSplit
+    (Pi raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+      rows JzSize addr JzAddr view CxView safe JzSafe
+      max BiI pick CxMux slot BiI H RwAddr
+      (-> (JfStride at IaEight)
+          (JzFrame raw key flag word idx at rows addr view safe)
+          (RwZero flag)
+          (McWordEq (word BiZ) McZero)
+          (JwFits word idx BiZ)
+          (Not (McSyntax (key McZero McZero McZero McZero)))
+          (ZbFlow raw key flag word idx at view safe max pick slot H)
+          (ZaHistory view safe word idx addr max pick slot H))))
+  (fn inj BiInj sep BiSep split DzSplit
+      raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+      rows JzSize addr JzAddr view CxView safe JzSafe
+      max BiI pick CxMux slot BiI H RwAddr
+    (fn stride (JfStride at IaEight)
+        frame (JzFrame raw key flag word idx at rows addr view safe)
+        zero (RwZero flag)
+        empty (McWordEq (word BiZ) McZero)
+        fits (JwFits word idx BiZ)
+        blank (Not (McSyntax (key McZero McZero McZero McZero)))
+        run (ZbFlow raw key flag word idx at view safe max pick slot H)
+      (fn P JzSafe init (ZaInitRule view idx slot P) idle (ZaIdleRule view safe slot P)
+          tick (ZaTickRule safe word idx max pick slot P)
+          add (ZaAddRule view safe word idx addr slot P)
+        (run P
+          (fn h RwAddr slots BiI bc BiI bn BiI B ByteStream dc BiI dn BiI D ByteStream
+              nat (BiNat slots) setup (IaInit slots max bc bn B dc dn D)
+              layout (IaLayout word (view h) dn) fields (IaKey key word D (view h))
+              live (McLive (view h) McZero) scalar (McWordEq (h slot) McZero)
+            (ZbInit inj sep key word idx view slot h max dc dn D empty fits blank
+              (right (IaDone slots max bc bn B) (IaDone IaEight max dc dn D)
+                (IaBoth inj sep slots max bc bn B dc dn D nat setup)) layout fields live scalar P init))
+          (fn h RwAddr G RwAddr ready (safe h) after (safe G)
+              scalar (McWordEq (h slot) (G slot)) edit (EzEdit (DzMemory raw idx) key (view h) (view G))
+            (idle h G ready after
+              (ZbEdit raw key flag word idx at rows addr view safe slot h G frame ready after scalar edit)))
+          (fn h RwAddr b BiI G RwAddr c BiI v MsWord
+            (ZbTick inj sep safe word idx max pick slot h b G c v P tick))
+          (fn h RwAddr G RwAddr L BiI q BiI i BiI x MsWord y MsWord
+              A RwAddr t MsWord B RwAddr
+            (ZbAction inj sep split raw key flag word idx at rows addr view safe slot P
+              h G L q i x y A t B stride frame zero idle add)))))))

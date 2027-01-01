@@ -1,0 +1,277 @@
+// Refine a fitted model's cuts against an external teacher. Each segment
+// connects the closest training observations on opposite sides of a cut.
+// Retain its endpoints so appending new rows cannot change another cut.
+use models::Node;
+use models::Term;
+use options::Config;
+use domain::Axis;
+use domain::abs;
+use quotient::divide;
+
+#[derive(Copy)]
+struct Coordinate { base: BigInt, delta: BigInt }
+
+#[derive(Copy)]
+struct Segment { cut: usize, below: usize, above: usize, steps: BigInt }
+
+#[derive(Copy)]
+pub struct Reading { segment: usize, k: BigInt, label: BigInt }
+
+const LEFT: usize = 0;
+const RIGHT: usize = 1;
+const BISECT: usize = 2;
+
+pub struct Probe {
+    pub queries: usize,
+    pub exhausted: bool,
+    d: usize,
+    budget: usize,
+    range: Axis,
+    max_error: BigInt,
+    segments: Vec<Segment>,
+    coordinates: Vec<Coordinate>,
+    retained: usize,
+    current: usize,
+    phase: usize,
+    pending: bool,
+    expected: BigInt,
+    position: BigInt,
+    low: BigInt,
+    high: BigInt,
+    before: bool,
+    left_value: BigInt,
+    right_value: BigInt,
+    have_left: bool,
+    have_right: bool,
+}
+
+fn segment(segments: &mut Vec<Segment>, coordinates: &mut Vec<Coordinate>,
+           nodes: &[Node], terms: &[Term], cut: usize, a: &[BigInt], b: &[BigInt])
+        -> Option<()> uses alloc {
+    let mut steps = 0BigInt;
+    for j in 0usize..a.len() {
+        let span = abs(b[j]-a[j]);
+        if span > steps { steps = span; }
+    }
+    if steps <= 1 { return Some(()); }
+    let node = nodes[cut];
+    let below = models::leaf_at(&nodes,&terms,node.below,&a)?;
+    let above = models::leaf_at(&nodes,&terms,node.above,&b)?;
+    if !vec_try_reserve(&mut segments,1) || !vec_try_reserve(&mut coordinates,a.len()) {
+        return None;
+    }
+    vec_push(&mut segments,Segment { cut: cut, below: below, above: above, steps: steps });
+    for j in 0usize..a.len() {
+        vec_push(&mut coordinates,Coordinate { base: a[j], delta: b[j]-a[j] });
+    }
+    Some(())
+}
+
+// Partition stably, visiting the parent before both children. Ties take
+// the last maximum on the left and the first minimum on the right.
+fn walk(segments: &mut Vec<Segment>, coordinates: &mut Vec<Coordinate>,
+        nodes: &[Node], terms: &[Term], root: usize, rows: &[BigInt], d: usize, ids: &[usize])
+        -> Option<()> uses alloc
+    decreases root
+{
+    if root >= nodes.len() { return None; }
+    let node = nodes[root];
+    if node.leaf || ids.len() < 2 { return Some(()); }
+    if node.below >= root || node.above >= root { return None; }
+    let mut left: Vec<usize> = vec_new();
+    let mut right: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut left,ids.len()) || !vec_try_reserve(&mut right,ids.len()) {
+        return None;
+    }
+    let mut low = 0BigInt;
+    let mut high = 0BigInt;
+    let mut a = 0usize;
+    let mut b = 0usize;
+    for i in 0usize..ids.len() {
+        let at = ids[i]*d;
+        let v = models::value(&nodes,&terms,root,&rows[at..at+d])?;
+        if v < node.limit {
+            if left.len() == 0 || v >= low { low = v; a = at; }
+            vec_push(&mut left,ids[i]);
+        } else {
+            if right.len() == 0 || v < high { high = v; b = at; }
+            vec_push(&mut right,ids[i]);
+        }
+    }
+    if left.len() > 0 && right.len() > 0 {
+        segment(&mut segments,&mut coordinates,&nodes,&terms,root,
+                &rows[a..a+d],&rows[b..b+d])?;
+    }
+    walk(&mut segments,&mut coordinates,&nodes,&terms,node.below,&rows,d,&left)?;
+    walk(&mut segments,&mut coordinates,&nodes,&terms,node.above,&rows,d,&right)
+}
+
+pub fn start(nodes: &[Node], terms: &[Term], root: usize, rows: &[BigInt], d: usize, config: &Config,
+             budget: usize) -> Option<Probe> uses alloc {
+    if d == 0 || d > 16 || rows.len()%d != 0 || config.max_error < 0
+        || sampler::is_empty(&config.range) { return None; }
+    let mut segments: Vec<Segment> = vec_new();
+    let mut coordinates: Vec<Coordinate> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut ids,rows.len()/d) { return None; }
+    for i in 0usize..rows.len()/d { vec_push(&mut ids,i); }
+    walk(&mut segments,&mut coordinates,&nodes,&terms,root,&rows,d,&ids)?;
+    let probe = Probe { queries: 0, exhausted: false, d: d, budget: budget,
+                        range: config.range, max_error: config.max_error,
+                        segments: segments, coordinates: coordinates, retained: 0,
+                        current: 0, phase: LEFT, pending: false, expected: 0, position: 0,
+                        low: 0, high: 0, before: false, left_value: 0, right_value: 0,
+                        have_left: false, have_right: false };
+    Some(probe)
+}
+
+fn coordinate(c: Coordinate, k: BigInt, steps: BigInt) -> BigInt {
+    if c.delta == steps { return c.base+k; }
+    if c.delta == -steps { return c.base-k; }
+    c.base+divide(c.delta*k,steps)
+}
+
+fn point(p: &Probe, k: BigInt, x: &mut [BigInt]) {
+    let s = p.segments[p.current];
+    for j in 0usize..p.d {
+        let c = p.coordinates[p.current*p.d+j];
+        x[j] = coordinate(c,k,s.steps);
+    }
+}
+
+fn keep(p: &mut Probe, readings: &mut Vec<Reading>, k: BigInt, y: BigInt) uses alloc {
+    let reading = Reading { segment: p.current, k: k, label: y };
+    vec_push(&mut readings,reading);
+    p.retained += 1;
+}
+
+fn finish(p: &mut Probe, readings: &mut Vec<Reading>) uses alloc {
+    if p.phase == BISECT {
+        let low = p.low;
+        let high = p.high;
+        let left = p.left_value;
+        let right = p.right_value;
+        if p.have_left { keep(&mut p,&mut readings,low,left); }
+        if p.have_right { keep(&mut p,&mut readings,high,right); }
+    }
+    p.current += 1;
+    p.phase = LEFT;
+    p.have_left = false;
+    p.have_right = false;
+}
+
+// Some(true) issues exactly one query. Supply its answer before requesting
+// another point. Some(false) means the retained rows are ready to append.
+// Use one initially empty readings buffer for the entire probe.
+pub fn next(nodes: &[Node], terms: &[Term], p: &mut Probe, readings: &mut Vec<Reading>,
+            x: &mut [BigInt]) -> Option<bool> uses alloc {
+    if p.pending || x.len() != p.d || readings.len() != p.retained { return None; }
+    if p.exhausted || p.current == p.segments.len() { return Some(false); }
+    if p.queries == p.budget {
+        if p.phase == BISECT && !vec_try_reserve(&mut readings,2) { return None; }
+        p.exhausted = true;
+        finish(&mut p,&mut readings);
+        return Some(false);
+    }
+    let s = p.segments[p.current];
+    let mut formula = s.below;
+    if p.phase == LEFT {
+        // Locating the proposed cut uses only the model. No teacher
+        // budget is consumed by this first binary search.
+        if s.cut >= nodes.len() { return None; }
+        let node = nodes[s.cut];
+        let mut low = 0BigInt;
+        let mut high = s.steps;
+        while high-low > 1
+            decreases high-low
+        {
+            let mid = (high+low) >> 1;
+            point(&p,mid,&mut x);
+            let v = models::value(&nodes,&terms,s.cut,&x)?;
+            if v < node.limit { low = mid; } else { high = mid; }
+        }
+        p.low = low;
+        p.high = high;
+        p.position = low;
+    } else if p.phase == RIGHT {
+        p.position = p.high;
+        formula = s.above;
+    } else {
+        p.position = (p.low+p.high) >> 1;
+    }
+    point(&p,p.position,&mut x);
+    let raw = models::predict(&nodes,&terms,formula,&x)?;
+    p.expected = domain::clamp(&p.range,raw);
+    p.pending = true;
+    p.queries += 1;
+    Some(true)
+}
+
+// None is an ineligible input. A teacher error must abort the caller's
+// refinement instead of being reported as an ineligible row.
+pub fn answer(p: &mut Probe, readings: &mut Vec<Reading>, reply: Option<BigInt>)
+        -> Option<()> uses alloc {
+    if !p.pending || readings.len() != p.retained { return None; }
+    // Each reply can finish the first pair or the bisection endpoints.
+    if p.phase != LEFT && !vec_try_reserve(&mut readings,2) { return None; }
+    p.pending = false;
+    let y = match reply {
+        Some(v) => v,
+        None => { finish(&mut p,&mut readings); return Some(()); },
+    };
+    let agrees = abs(p.expected-y) <= p.max_error;
+    if p.phase == LEFT {
+        p.left_value = y;
+        p.before = agrees;
+        p.phase = RIGHT;
+        return Some(());
+    }
+    if p.phase == RIGHT {
+        let left = p.left_value;
+        let low = p.low;
+        let high = p.high;
+        keep(&mut p,&mut readings,low,left);
+        keep(&mut p,&mut readings,high,y);
+        if p.before && agrees { finish(&mut p,&mut readings); return Some(()); }
+        // When both disagree, locate the end of the lower piece first.
+        let s = p.segments[p.current];
+        if !p.before { p.low = 0; p.high = low; }
+        else { p.high = s.steps; }
+        p.phase = BISECT;
+    } else if agrees {
+        p.low = p.position;
+        p.left_value = y;
+        p.have_left = true;
+    } else {
+        p.high = p.position;
+        p.right_value = y;
+        p.have_right = true;
+    }
+    if p.high-p.low <= 1 { finish(&mut p,&mut readings); }
+    Some(())
+}
+
+pub fn append(p: &Probe, readings: &[Reading], rows: &mut Vec<BigInt>, labels: &mut Vec<BigInt>)
+        -> Option<()> uses alloc {
+    if p.pending || (!p.exhausted && p.current != p.segments.len())
+        || rows.len()%p.d != 0 || rows.len()/p.d != labels.len()
+        || readings.len() != p.retained || readings.len() > usize::MAX/p.d { return None; }
+    for i in 0usize..readings.len() {
+        let r = readings[i];
+        if r.segment >= p.segments.len() { return None; }
+        let s = p.segments[r.segment];
+        if r.k < 0 || r.k > s.steps { return None; }
+    }
+    if !vec_try_reserve(&mut rows,readings.len()*p.d)
+        || !vec_try_reserve(&mut labels,readings.len()) { return None; }
+    for i in 0usize..readings.len() {
+        let r = readings[i];
+        let s = p.segments[r.segment];
+        for j in 0usize..p.d {
+            let c = p.coordinates[r.segment*p.d+j];
+            vec_push(&mut rows,coordinate(c,r.k,s.steps));
+        }
+        vec_push(&mut labels,r.label);
+    }
+    Some(())
+}

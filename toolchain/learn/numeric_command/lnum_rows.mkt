@@ -1,0 +1,148 @@
+// The inputs that a model is fitted to.
+//
+// Interface
+//   choose(o, b, r, problem)     provided, generated or all inputs in the
+//                                ranges of `b`, for the options of the command
+//   json(cells, width), digest(cells, width)    a table as an array of arrays
+//   picks(rows, limit)           which rows a measurement uses
+//   mode_name(mode)              the word for `sampling` in the report
+//
+// Rows are signed numbers by their bits, one after the other.
+use cert_text::fill;
+use cert_text::put;
+use lpkg_options::Options;
+use model::signed;
+use write::Box;
+
+pub const PROVIDED: usize = 0;
+pub const GENERATED: usize = 1;
+pub const EXHAUSTIVE: usize = 2;
+pub const ADAPTIVE: usize = 3;
+pub const EXAMPLES: usize = 4;
+const MODES: [u8; 47] = b"provided generated exhaustive adaptive examples";
+const MOST: usize = 65536;
+
+// `whole` tells that no input is missing.
+pub struct Rows { pub cells: Vec<u64>, pub width: usize, pub mode: usize, pub whole: bool }
+
+pub fn empty() -> Rows uses alloc { Rows { cells: vec_new(), width: 0, mode: PROVIDED, whole: false } }
+
+pub fn count(r: &Rows) -> usize { r.cells.len()/r.width }
+
+pub fn mode_name(mode: usize) -> Vec<u8> uses alloc { cert_text::word(&MODES,mode) }
+
+fn put_ranges(out: &mut Vec<u8>, b: &Box) uses alloc {
+    cert_text::byte(&mut out,91);
+    for j in 0usize..b.count {
+        if j > 0 { put(&mut out,b", "); }
+        put(&mut out,b"Bounds { min: ");
+        cert_text::signed(&mut out,b.lows[j]);
+        put(&mut out,b", max: ");
+        cert_text::signed(&mut out,b.highs[j]);
+        put(&mut out,b" }");
+    }
+    cert_text::byte(&mut out,93);
+}
+
+fn fits(m: &lnum_read::Matrix, b: &Box, i: usize) -> bool {
+    let start = if i == 0 { 0usize } else { m.ends[i-1] };
+    if m.ends[i]-start != b.count { return false; }
+    for j in 0usize..b.count {
+        let v = signed(m.cells[start+j]);
+        if v < b.lows[j] || v > b.highs[j] { return false; }
+    }
+    true
+}
+
+fn provided(path: &[u8], b: &Box, r: &mut Rows, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let text = lnum_read::file(&path,&mut problem);
+    if problem.len() > 0 { return false; }
+    let mut m = lnum_read::matrix();
+    if !lnum_read::rows(&text,&mut m,&mut problem) { return false; }
+    let n = m.ends.len();
+    if n < 2 || n > MOST { put(&mut problem,b"--inputs needs 2..=65536 distinct rows"); return false; }
+    // Rows are looked at one after the other, for their types and then for
+    // equal ones before them.
+    let mut good = 0usize;
+    while good < n && fits(&m,&b,good) { good += 1; }
+    let again = if good < 2 { good } else { distinct::repeated(&m.cells[0..good*b.count],b.count) };
+    let mut place: Vec<u8> = vec_new();
+    if again < good {
+        cert_text::number(&mut place,again as u64);
+        let words = fill(b"duplicate --inputs row {}",&place,b"",b"");
+        put(&mut problem,&words);
+        return false;
+    }
+    if good < n {
+        cert_text::number(&mut place,good as u64);
+        let mut ranges: Vec<u8> = vec_new();
+        put_ranges(&mut ranges,&b);
+        let words = fill(b"--inputs row {} does not match {}",&place,&ranges,b"");
+        put(&mut problem,&words);
+        return false;
+    }
+    for i in 0usize..m.cells.len() { core_types::append(&mut r.cells,m.cells[i]); }
+    r.mode = PROVIDED;
+    true
+}
+
+fn take(r: &mut Rows, cells: &[u64], mode: usize) uses alloc {
+    for i in 0usize..cells.len() { core_types::append(&mut r.cells,cells[i]); }
+    r.mode = mode;
+}
+
+pub fn choose(o: &Options, b: &Box, r: &mut Rows, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    r.width = b.count;
+    let all = general_pool::domain(&b);
+    if o.sampling == lpkg_options::PROVIDED {
+        if !provided(&o.inputs,&b,&mut r,&mut problem) { return false; }
+    } else if o.sampling == lpkg_options::GENERATED && (o.samples as u64) < all {
+        let some = general_pool::sampled(&b,o.samples);
+        take(&mut r,&some,GENERATED);
+    } else if all <= MOST as u64 {
+        let every = general_pool::everything(&b);
+        take(&mut r,&every,EXHAUSTIVE);
+    } else {
+        put(&mut problem,b"domain exceeds 65536 inputs. Choose --samples N or --inputs FILE to check error on observations only");
+        return false;
+    }
+    r.whole = count(&r) as u64 == all;
+    true
+}
+
+pub fn json(cells: &[u64], width: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::byte(&mut out,91);
+    for i in 0usize..cells.len() {
+        if i%width == 0 { if i > 0 { put(&mut out,b"],["); } else { cert_text::byte(&mut out,91); } }
+        else { cert_text::byte(&mut out,44); }
+        cert_text::signed(&mut out,signed(cells[i]));
+    }
+    if cells.len() > 0 { cert_text::byte(&mut out,93); }
+    cert_text::byte(&mut out,93);
+    out
+}
+
+pub fn digest(cells: &[u64], width: usize) -> Vec<u8> uses alloc {
+    let text = json(&cells,width);
+    cert_digest::of(b"source",&text)
+}
+
+const STEP: u64 = 0x9e3779b97f4a7c15;
+
+// Both ends, and one reproducible row of each part between them. A fixed
+// step of 257 would only see equal inputs of two bytes.
+pub fn picks(rows: usize, limit: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let n = if rows < limit { rows } else { limit };
+    let mut state = 93u64;
+    for i in 0usize..n {
+        if i == 0 { core_types::append_index(&mut out,0); continue; }
+        if i+1 == n { core_types::append_index(&mut out,rows-1); continue; }
+        let start = i*rows/n;
+        let size = (i+1)*rows/n-start;
+        state = state +% STEP;
+        core_types::append_index(&mut out,start+((distinct::scrambled(state)%(size as u64)) as usize));
+    }
+    out
+}

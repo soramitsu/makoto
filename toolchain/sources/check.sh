@@ -10,6 +10,10 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/source-check.XXXXXXXX")
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
+# The answers name files, so the shell of Git for Windows must not give the
+# programs other paths than it compares with.
+windows=
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) windows=1; tmp=$(cygpath -m -- "$tmp") ;; esac
 modules=toolchain/base/diag
 for name in text names value toml digest semver codes schema report manifest files sources policy lock; do
     modules="$modules toolchain/certify/cert_$name"
@@ -17,9 +21,13 @@ done
 for name in toml object git strict lock index catalog graph solve fetch control; do modules="$modules toolchain/sources/src_$name"; done
 # The module paths have no blanks.
 # shellcheck disable=SC2086
-OPTIMIZE=-O1 sh toolchain/build-tool.sh "$compiler" toolchain/sources/main.mkt "$tmp/sources" \
-    --std "bytes little_endian path fs directory file_args decimal sha256 byte_index hex utf8 unicode git_tree file_snapshot file_buffer" \
-    --host -- $modules
+build() { # MAIN PROGRAM
+    OPTIMIZE=-O1 sh toolchain/build-tool.sh "$compiler" "toolchain/sources/$1.mkt" "$tmp/$2" \
+        --std "bytes little_endian path fs directory file_args decimal sha256 byte_index hex utf8 unicode git_tree file_snapshot file_buffer" \
+        --host -- $modules
+}
+build main sources
+build src_capture_test capture
 sources=$tmp/sources
 
 fail() { echo "check.sh: $*" >&2; exit 1; }
@@ -64,6 +72,31 @@ while read -r _ old new; do
     { echo "=== $old $new"; answer "$tmp/pair" diff "$tmp/index/$old" "$tmp/index/$new" < /dev/null; } >> "$tmp/differences"
 done < "$tmp/pairs"
 sed '/^#/d' toolchain/sources/tests/differences.txt | cmp - "$tmp/differences"
+
+# A module that is also an input of the generator, with the bytes that the
+# reader of the package captured before and with others.
+zeros=$(printf '%064d' 0)
+mkdir -p "$tmp/app/src" "$tmp/app/tools"
+printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2027"\n[toolchain]\nmakoto = "0.1.0"\n' > "$tmp/app/Kamotsu.toml"
+printf '[generator]\ntool = "tools/copy.wasm"\ntool_sha256 = "%s"\ninputs = ["src/input.mkt"]\ninputs_sha256 = "%s"\noutputs = ["src/out.mkt"]\n' \
+    "$zeros" "$zeros" >> "$tmp/app/Kamotsu.toml"
+echo tool > "$tmp/app/tools/copy.wasm"
+for name in main input out; do printf 'fn %s() {}' "$name" > "$tmp/app/src/$name.mkt"; done
+captured() { [ "$("$tmp/capture" "$tmp/app" app/src/input.mkt "$1")" = "$2" ] || fail "a captured input: $2"; }
+captured 'fn input() {}' accepted
+captured different 'cannot capture generator for app: generator file `src/input.mkt` changed while taking the compiler snapshot'
+
+# Eight writers of different bytes under one name: one of them wins, the file
+# has its bytes and the others say so. The winner may write it again.
+for n in 1 2 3 4 5 6 7 8; do
+    { if "$sources" publish "$tmp/joint" lock "lock $n" 2> "$tmp/writer.$n"; then echo "$n" >> "$tmp/winners"; fi; } &
+done
+wait
+winner=$(cat "$tmp/winners")
+[ "$(cat "$tmp/joint/lock")" = "lock $winner" ] || fail "the winners of eight writers: $winner"
+[ "$(grep -l 'exists with different bytes' "$tmp"/writer.* | wc -l)" -eq 7 ] || fail "a losing writer gave another reason"
+"$sources" publish "$tmp/joint" lock "lock $winner" || fail "the same bytes were refused"
+[ "$(ls -A "$tmp/joint")" = lock ] || fail "a writer left a file"
 
 for name in $(env | sed -n 's/^\(GIT_[A-Z_]*\)=.*/\1/p'); do unset "$name"; done
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
@@ -118,6 +151,11 @@ commit() {
     git -C "$repo" -c user.name=Fixture -c user.email=test@example.invalid commit -q --no-gpg-sign -m "$1"
     git -C "$repo" rev-parse HEAD
 }
+# chmod changes nothing on Windows, so the index gets the mode.
+if [ -n "$windows" ]; then
+    git -C "$repo" add .
+    git -C "$repo" update-index --chmod=+x tools/run
+fi
 rev=$(commit source)
 
 # Edits after the commit, tracked or not, never reach the store. Two
@@ -209,18 +247,24 @@ cmp "$tmp/exact" "$tmp/four"
 refuse 'expected package sam-ple_2, found sample' read sam-ple_2 "$url" "$rev" "$sha" "$tmp/copy"
 refuse 'File exists (os error 17)' write "$tmp/store" sample "$url" "$rev" "$sha" "$tmp/copy"
 settle
-chmod 644 "$tmp/copy/tools/run"
+run=$tmp/copy/tools/run
+# The store keeps the mode in a second stream of the file on Windows, which a
+# copy with cp lacks and a renamed file keeps.
+if [ -n "$windows" ]; then mv "$run" "$tmp/marked"; cp "$tmp/marked" "$run"; else chmod 644 "$run"; fi
 refuse 'SHA-256 mismatch' read sample "$url" "$rev" "$sha" "$tmp/copy"
 settle
-chmod 755 "$tmp/copy/tools/run"
+if [ -n "$windows" ]; then rm "$run"; mv "$tmp/marked" "$run"; else chmod 755 "$run"; fi
 mkdir "$tmp/copy/.GIT"
 printf x > "$tmp/copy/.GIT/config"
 refuse 'invalid tracked path ".GIT"' read sample "$url" "$rev" "$sha" "$tmp/copy"
 settle
 rm -rf "$tmp/copy/.GIT"
-mkfifo "$tmp/copy/pipe"
-refuse 'expected a regular file at' read sample "$url" "$rev" "$sha" "$tmp/copy"
-settle
+if [ -n "$windows" ]; then echo "sources: a pipe in a copy was NOT RUN on Windows"
+else
+    mkfifo "$tmp/copy/pipe"
+    refuse 'expected a regular file at' read sample "$url" "$rev" "$sha" "$tmp/copy"
+    settle
+fi
 printf 'different\n' > "$tmp/store/$sha/tools.txt"
 refuse "cannot load pinned sample ($sha): tracked-file SHA-256 mismatch" fetch "$tmp/store" sample "$url" "$rev" "$sha"
 settle

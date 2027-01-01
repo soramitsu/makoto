@@ -3,13 +3,14 @@
 Work package X1 (ch. 06 §4 rows 1, 4, 6, 3). Owned paths: `examples/{search,fill,mask,codec}/**`,
 `crates/kamotsu/tests/{search,fill,mask,codec}.rs`, this file.
 
-Toolchain binaries: `RUSTC_WRAPPER= CARGO_TARGET_DIR=target/X1 cargo build -p kamotsu -p makotoc --offline`;
+Toolchain binaries: at the time a debug build of the Rust packages `kamotsu` and `makotoc`
+in `target/X1`, now `sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto`;
 every command below ran from the package directory with `KAMOTSU_JOBS=2` (`1` for single-item
 exploration), on a host whose load average was 100–550 throughout, so wall times are long.
 
 At 20:28, on the lead's advice, the tools were rebuilt with the hash crate optimised (no source
-change): `… cargo build -p kamotsu -p makotoc --offline --config 'profile.dev.package.sha2.opt-level=3'`,
-and the later `cargo test` runs (fill, mask) pass the same `--config`. Everything before that —
+change): `--config 'profile.dev.package.sha2.opt-level=3'`,
+and the later Rust tests (fill, mask) pass the same `--config`. Everything before that —
 all four manual pipelines and the search and codec tests — ran with the plain debug build.
 The build digest does not depend on the profile: with the rebuilt tools,
 `kamotsu build --release --locked` in `examples/mask` matched the committed lock (toolchain
@@ -37,11 +38,12 @@ unchanged, plus the full `[verification]` table of `examples/transfer` in `Kamot
   obligations, the `mid + 1` overflow goal is gone); `build --release` exit 1, `K0301`, and
   exactly one `K0201`: `search::binary_search#s2.termination.1`. The rewritten lock records no
   proof for it and a goal digest different from the committed one; no `target/release`.
-  `cargo test --test search a_search_that_keeps_lo_at_mid…`: ok (24 min).
-- `cargo test --test search search_check_test_build_release_and_verify` (the whole sequence
+  Checked at the time with the Rust test `a_search_that_keeps_lo_at_mid…`: ok (24 min).
+- The Rust test `search_check_test_build_release_and_verify` (the whole sequence
   in a copy: check … verify, `--locked` release with byte-identical executable, Core and goal
   list, verify again, committed lock equal to the regenerated one): ok (37 min). The two
   tests were run separately (`--test-threads=1` and a name filter) to keep the load down.
+  Now both are in `sh toolchain/package-tests/check.sh target/toolchain/makoto-seed example-search`.
 
 ## fill (row 4)
 
@@ -121,8 +123,9 @@ unchanged, plus the full `[verification]` table of `examples/transfer` in `Kamot
   rewrite the script; the
   rewritten lock records no proof for the obligation and a new goal digest; no
   `target/release`.
-- `cargo test -p kamotsu --test codec`: 2 passed (main sequence and rejection fixture),
-  28 min.
+- Checked at the time with the Rust tests of `codec`: 2 passed (main sequence and rejection
+  fixture), 28 min. Now with
+  `sh toolchain/package-tests/check.sh target/toolchain/makoto-seed example-codec`.
 
 ## Toolchain findings
 
@@ -176,8 +179,9 @@ regenerated one, `verify` accepted, `build --release --locked` (byte-identical e
 Core and goal list), `verify` accepted again; and the rejection fixture as a separate test.
 `KAMOTSU_JOBS` is passed through when set.
 
-Final run, after the rebuild:
-`RUSTC_WRAPPER= CARGO_TARGET_DIR=target/X1 KAMOTSU_JOBS=2 cargo test -p kamotsu --offline --config 'profile.dev.package.sha2.opt-level=3' --test search --test fill --test mask --test codec`
+Final run, after the rebuild, with the Rust tests `search`, `fill`, `mask` and `codec`
+(`KAMOTSU_JOBS=2`; now
+`sh toolchain/package-tests/check.sh target/toolchain/makoto-seed example-search example-fill example-mask example-codec`)
 → 8 passed, 0 failed, no warnings (codec 59 s, fill 42 s, mask 27 s, search 52 s, with the
 shared evidence cache warm; production may be skipped from the cache, replay never is).
 Earlier cold-cache runs: search 24 + 37 min and codec 28 min (plain debug build, heavy

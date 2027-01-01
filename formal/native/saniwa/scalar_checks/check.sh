@@ -35,7 +35,7 @@ export MAKOTO_CORE_OBSERVER
 count=0
 while read -r label; do
     sh "$here/../core_observe.sh" terms "$label.dylib" core "$label.ids" >"$label.terms"
-    (( count += 1 ))
+    (( count += 1 )) || exit 1
 done <./jobs
 "$checks" module checks >ScalarCounterexamples.lean
 sh "$here/../release/guard_observer/compile.sh" ScalarCounterexamples.lean "$PWD"

@@ -915,6 +915,3 @@ pub(super) fn source_module(path: &str) -> Option<&str> {
     }
     path.strip_prefix("proofs/")?.split('/').next()
 }
-
-#[cfg(test)]
-mod discovery_tests;

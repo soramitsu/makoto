@@ -1,0 +1,52 @@
+// Generated text in the layout of `kamotsu fmt`.
+//
+// Interface
+//   body(code, out)       the body of a function with these statements,
+//                         braces included. False when they do not parse
+//   items(code, out)      whole declarations, without space at the end
+use cert_text::copy;
+use cert_text::put;
+
+fn trimmed(text: &[u8]) -> usize {
+    let mut n = text.len();
+    while n > 0 && text[n-1] <= 32 { n -= 1; }
+    n
+}
+
+fn laid(text: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut p = syn_parse::parser();
+    syn_format::format(&mut p,&mut out,&text,0)
+}
+
+pub fn body(code: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut text = copy(b"fn candidate() {\n");
+    put(&mut text,&code);
+    put(&mut text,b"\n}");
+    let mut done: Vec<u8> = vec_new();
+    if !laid(&text,&mut done) { return false; }
+    let mut at = 0usize;
+    while at < done.len() && done[at] != 123 { at += 1; }
+    let end = trimmed(&done);
+    if at >= end { return false; }
+    put(&mut out,&done[at..end]);
+    true
+}
+
+pub fn items(code: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut done: Vec<u8> = vec_new();
+    if !laid(&code,&mut done) { return false; }
+    let end = trimmed(&done);
+    put(&mut out,&done[0..end]);
+    true
+}
+
+#[test]
+fn a_body_keeps_its_braces_and_bad_text_is_refused() uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    assert body(b"let  x=1u8;x",&mut out);
+    assert std::bytes::equal(&out,b"{\n    let x = 1u8;\n    x\n}");
+    let mut other: Vec<u8> = vec_new();
+    assert !body(b"let x = ;",&mut other) && other.len() == 0;
+    assert items(b"fn a(){ }",&mut other);
+    assert std::bytes::equal(&other,b"fn a() {}");
+}

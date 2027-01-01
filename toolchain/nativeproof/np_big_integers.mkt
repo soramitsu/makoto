@@ -790,12 +790,22 @@ fn literals(p: &mut Prep, out: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc 
     out.len() <= MAX_LITERALS
 }
 
-fn normalize(p: &mut Prep, t: &mut Terms) -> bool uses alloc {
+// `values` gets four entries for each new variable: the variable, 0 for a
+// quotient by Euclid, 1 for one that truncates or 2 for a numeral, the number
+// and the divisor. No rule reads them. np_random.mkt evaluates the prepared
+// goal with them.
+fn normalize(p: &mut Prep, values: &mut Vec<u64>, t: &mut Terms) -> bool uses alloc {
     let up = new_table();
     let down = new_table();
     let mut r = Rules { left: MAX_ALTERNATIVES, named: vec_new(), up: up, down: down };
     if !rewrite(&mut p,&mut r,DISTRIBUTE,&mut t) { return false; }
     if !powers(&mut p,&mut t) || !corners(&mut p,&mut t) || !quotients(&mut p,&mut r,&mut t) { return false; }
+    let mut at = 0usize;
+    while at < r.named.len() {
+        let row = [r.named[at+4], r.named[at], r.named[at+2], r.named[at+3]];
+        np_map::append(&mut values,&row);
+        at += NAMED;
+    }
     let mut all: Vec<u64> = vec_new();
     if !literals(&mut p,&mut all,&mut t) { return false; }
     if all.len() == 0 { return true; }
@@ -816,6 +826,8 @@ fn normalize(p: &mut Prep, t: &mut Terms) -> bool uses alloc {
             if v == 0 { return false; }
             push(&mut c.values,all[i]);
             push(&mut c.vars,v);
+            let row = [v, 2, all[i], 0];
+            np_map::append(&mut values,&row);
             push(&mut terms,(c.values.len()-1) as u64);
             push(&mut terms,num(1,&mut t));
             rest = zero;
@@ -842,10 +854,19 @@ fn normalize(p: &mut Prep, t: &mut Terms) -> bool uses alloc {
 }
 
 pub fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut values: Vec<u64> = vec_new();
+    let mut kept = 0usize;
+    prepare_with_values(&d,&mut g,&mut values,&mut kept,&mut t)
+}
+
+// The same with the values of the new variables and the number of premises
+// that come before the added ones.
+pub fn prepare_with_values(d: &Definitions, g: &mut Goal, values: &mut Vec<u64>, kept: &mut usize, t: &mut Terms) -> bool uses alloc {
     if !evaluate(&d,&mut g,&mut t) { return false; }
     let mut p = np_prep::new_prep(&g);
     let mut ok = np_prepare::writes_and_tags(&mut p,&d,&mut t);
-    if ok { ok = normalize(&mut p,&mut t); }
+    kept = p.g.hyps.len();
+    if ok { ok = normalize(&mut p,&mut values,&mut t); }
     if !ok {
         if p.g.why != 0 { g.why = p.g.why; return false; }
         return limit(&mut g,&mut t);

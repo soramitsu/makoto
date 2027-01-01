@@ -360,7 +360,33 @@ pub fn force_type(e: &mut Env, t: usize, place: Span) -> bool uses alloc {
         return false;
     }
     set(&mut e, at, fr_state::TYPE_STATE, fr_state::BUSY);
-    let body = define_type(&mut e, t);
+    // A chain of aliases has no limit, so go down in a loop: each alias of
+    // `chain` needs the next one. The order is that of `resolve_type`, whose
+    // calls then find every alias done, or an error to report.
+    let mut chain: Vec<usize> = vec_new();
+    cell(&mut chain, t);
+    let mut ok = true; // whether the alias that left the chain is done
+    while chain.len() > 0 {
+        let last = chain.len() - 1;
+        let current = chain[last];
+        let next = if ok { needed_alias(&mut e, current) } else { GO_ON };
+        if next > GO_ON {
+            let row = e.types[next - GO_ON - 1];
+            set(&mut e, row, fr_state::TYPE_STATE, fr_state::BUSY);
+            cell(&mut chain, next - GO_ON - 1);
+            continue;
+        }
+        fr_state::cut(&mut chain, last);
+        ok = finish_type(&mut e, current, ok);
+    }
+    ok
+}
+
+// Define a type item whose aliases are done. Not `ready` when one of them
+// failed, which has been reported.
+fn finish_type(e: &mut Env, t: usize, ready: bool) -> bool uses alloc {
+    let at = e.types[t];
+    let body = if ready { define_type(&mut e, t) } else { None };
     // A cycle found inside has already marked the entry.
     if h(&e, at, fr_state::TYPE_STATE) == fr_state::FAILED { return false; }
     let mut ok = false;
@@ -370,6 +396,77 @@ pub fn force_type(e: &mut Env, t: usize, place: Span) -> bool uses alloc {
     }
     fr_state::settle(&mut e, at, fr_state::TYPE_STATE, ok);
     ok
+}
+
+// What a type node still needs: nothing, or `resolve_type` has to go on here,
+// also to report an error, or an alias (its index + GO_ON + 1).
+const NOTHING: usize = 0;
+const GO_ON: usize = 1;
+
+// The first alias that the definition of an alias or a refinement needs.
+fn needed_alias(e: &mut Env, t: usize) -> usize uses alloc {
+    let at = e.types[t];
+    let form = h(&e, at, fr_state::TYPE_FORM);
+    if waiting(&e) || form == fr_state::FORM_STRUCT || form == fr_state::FORM_ENUM || form == fr_state::FORM_INVARIANT { return GO_ON; }
+    let src = h(&e, at, fr_state::TYPE_SRC);
+    let cx = fr_state::with_record(fr_state::src_ctx(&e, src), t + 1);
+    let target = node(&e, h(&e, src, fr_state::SRC_ITEM), syn_ast::ALIAS_TYPE);
+    needed(&mut e, cx, target)
+}
+
+fn needed(e: &mut Env, cx: Ctx, t: usize) -> usize uses alloc {
+    let k = kind(&e, t);
+    if k == syn_ast::PATH { return needed_path(&mut e, cx, t); }
+    if k == syn_ast::TY_BOOL || k == syn_ast::TY_INT || k == syn_ast::TY_UNIT || k == syn_ast::TY_MATH_INT || k == syn_ast::TY_NAT { return NOTHING; }
+    if k == syn_ast::TY_SEQ || k == syn_ast::TY_OPTION || k == syn_ast::TY_ARRAY {
+        let element = node(&e, t, syn_ast::TY_ELEMENT);
+        let r = needed(&mut e, cx, element);
+        // The length comes after the element.
+        return if r == NOTHING && k == syn_ast::TY_ARRAY { GO_ON } else { r };
+    }
+    if !e.v02 || (k != syn_ast::TY_TUPLE && k != syn_ast::TY_INSTANCE) { return GO_ON; }
+    let mut parts = 0usize;
+    let mut last = NOTHING;
+    if k == syn_ast::TY_TUPLE { parts = node(&e, t, syn_ast::TY_TUPLE_ELEMENTS); }
+    else {
+        let word = word_of(&e, node(&e, t, syn_ast::TY_INSTANCE_PATH));
+        parts = node(&e, node(&e, t, syn_ast::TY_INSTANCE_ARGS), syn_ast::GENERIC_ARGS_LIST);
+        let two = is(&e, word, b"Map") || is(&e, word, b"Result");
+        if !two && !is(&e, word, b"Set") && owner_tag(&e, word) == 0 { return GO_ON; }
+        if count(&e, parts) != (if two { 2 } else { 1 }) { return GO_ON; }
+        // What an Atomic holds is checked before anything that follows it.
+        if owner_tag(&e, word) == core_ids::TY_ATOMIC { last = GO_ON; }
+    }
+    let mut i = 0usize;
+    while i < count(&e, parts) {
+        let part = child(&e, parts, i);
+        let r = if syn_ast::is_type(kind(&e, part)) { needed(&mut e, cx, part) } else { GO_ON };
+        if r != NOTHING { return r; }
+        i += 1;
+    }
+    last
+}
+
+fn needed_path(e: &mut Env, cx: Ctx, p: usize) -> usize uses alloc {
+    if substitution(&e, cx, p) != 0 { return GO_ON; }
+    let word = word_of(&e, p);
+    if word != 0 && fr_env::lookup(&e, cx.module, word) == 0 {
+        let known = is(&e, word, b"BigInt") || is(&e, word, b"BigUint") || is(&e, word, b"AllocError");
+        return if e.v02 && known { NOTHING } else { GO_ON };
+    }
+    // This records the use at the place in the order where it belongs. An
+    // error is reported by `resolve_type`.
+    e.quiet += 1;
+    let found = fr_env::resolve(&mut e, cx, p);
+    e.quiet -= 1;
+    let d = match found { Some(d) => d, None => { return GO_ON; }, };
+    if def_kind(d) != fr_state::DEF_TYPE || generic_record(&e, def_index(d)) != 0 { return GO_ON; }
+    let at = e.types[def_index(d)];
+    if h_core(&e, at, fr_state::TYPE_CORE) != 0 { return NOTHING; }
+    if h(&e, at, fr_state::TYPE_FORM) != fr_state::FORM_ALIAS { return GO_ON; }
+    let state = h(&e, at, fr_state::TYPE_STATE);
+    if state == fr_state::TODO { return def_index(d) + GO_ON + 1; }
+    if state == fr_state::DONE && h(&e, at, fr_state::TYPE_KIND) == fr_state::RES_ALIAS { NOTHING } else { GO_ON }
 }
 
 #[derive(Copy)]
@@ -3385,6 +3482,9 @@ const LOCAL_OWNED: usize = 4;
 const LOCAL_CELLS: usize = 5;
 const MAX_STEPS: usize = 1000000;
 const MAX_CONST_CALLS: usize = 32;
+// Constants and expressions that wait for each other. The evaluation calls
+// itself for each, so this bounds the stack.
+const MAX_NESTED: usize = 7500;
 
 fn evaluation(cx: Ctx) -> Eval uses alloc { Eval { cx: cx, dry: 0, base: 0, locals: vec_new(), function: false, left: MAX_STEPS } }
 
@@ -3607,6 +3707,17 @@ fn const_path(e: &mut Env, cx: Ctx, x: usize) -> Option<Val> uses alloc {
 
 fn eval(e: &mut Env, c: &mut Eval, x: usize, hint: u64) -> Option<Val> uses alloc {
     if waiting(&e) { return None; }
+    if e.nested >= MAX_NESTED {
+        let place = span(&e, x);
+        err(&mut e, fr_codes::CONST_DOMAIN, place, b"the constants needed here are nested deeper than 7500 constants and expressions (an implementation limit)");
+        return None;
+    }
+    e.nested += 1;
+    let r = eval_form(&mut e, &mut c, x, hint);
+    e.nested -= 1;
+    r
+}
+fn eval_form(e: &mut Env, c: &mut Eval, x: usize, hint: u64) -> Option<Val> uses alloc {
     let place = span(&e, x);
     if c.function && !step(&mut e, &mut c, place) { return None; }
     let k = kind(&e, x);
@@ -4590,7 +4701,9 @@ pub fn force_const(e: &mut Env, k: usize, place: Span) -> bool uses alloc {
     set(&mut e, row, fr_state::CONST_STATE, fr_state::BUSY);
     let home_cx = fr_state::src_ctx(&e, src);
     let the_item = h(&e, src, fr_state::SRC_ITEM);
+    e.nested += 1;
     let r = const_item(&mut e, home_cx, the_item);
+    e.nested -= 1;
     if h(&e, row, fr_state::CONST_STATE) == fr_state::FAILED { return false; }
     let mut ok = false;
     match r {

@@ -1,7 +1,7 @@
 /* A skip never passes the exact end of a limit. The twenty heads test `i` and
  * `n`, with and without `k`, in both 64-bit types, first with checked and then
  * with wrapping arithmetic. A unit without its skips must print the same. */
-static uint64_t (*const heads[])(mk_slice_uint8_t *, mk_slice_uint8_t *, uint64_t, uint64_t, uint64_t, uint64_t *, mk_s0 *) = { HEADS };
+static uint64_t (*const heads[])(mk_slice_uint8_t *, mk_slice_uint8_t *, uint64_t, uint64_t, uint64_t, uint64_t *, mk_s1 *) = { HEADS };
 static uint64_t state = 88172645463325252u;
 static uint64_t next(uint64_t n) {
     state ^= state << 13; state ^= state >> 7; state ^= state << 17;
@@ -15,7 +15,7 @@ int main(void) {
     static uint8_t a[40], b[40];
     mk_slice_uint8_t x = {a, 40}, y = {b, 40};
     uint64_t r = 0;
-    mk_s0 q = {0};
+    mk_s1 q = {0};
     for (size_t head = 0; head < sizeof heads / sizeof *heads; head++) {
         const unsigned form = head % 5;
         const int checked = head / 5 % 2 == 0;

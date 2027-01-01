@@ -15,7 +15,7 @@ const TEXT: usize = 0x7fffffff;
 const FILE: usize = 0xffffffff;
 const NAMED: usize = 16777202;
 
-fn bytes(out: &mut Vec<u8>, value: usize, size: usize) uses alloc {
+pub fn bytes(out: &mut Vec<u8>, value: usize, size: usize) uses alloc {
     let ready = vec_try_reserve(&mut out, size);
     assert ready;
     let mut rest = value;
@@ -26,11 +26,11 @@ fn bytes(out: &mut Vec<u8>, value: usize, size: usize) uses alloc {
     assert rest == 0;
 }
 
-fn word(out: &mut Vec<u8>, value: usize) uses alloc { bytes(&mut out, value, 4); }
+pub fn word(out: &mut Vec<u8>, value: usize) uses alloc { bytes(&mut out, value, 4); }
 
-fn wide(out: &mut Vec<u8>, value: usize) uses alloc { bytes(&mut out, value, 8); }
+pub fn wide(out: &mut Vec<u8>, value: usize) uses alloc { bytes(&mut out, value, 8); }
 
-fn zeros(out: &mut Vec<u8>, count: usize) uses alloc { flow::fill_bytes(&mut out, count, 0); }
+pub fn zeros(out: &mut Vec<u8>, count: usize) uses alloc { flow::fill_bytes(&mut out, count, 0); }
 
 // A segment or section name occupies 16 bytes.
 fn title(out: &mut Vec<u8>, name: &[u8]) uses alloc {
@@ -39,7 +39,7 @@ fn title(out: &mut Vec<u8>, name: &[u8]) uses alloc {
 }
 
 // A decimal number and the zero byte that ends a name.
-fn suffix(out: &mut Vec<u8>, n: usize) uses alloc {
+pub fn suffix(out: &mut Vec<u8>, n: usize) uses alloc {
     let mut digits = [0u8; 21];
     let mut from = 20usize;
     let mut rest = n;
@@ -67,7 +67,7 @@ const EXPORTED: usize = 0x0f;
 const UNDEFINED: usize = 1;
 
 // The undefined symbols in order: the fault exit and the runtime functions.
-fn import(strings: &mut Vec<u8>, n: usize) uses alloc {
+pub fn import(strings: &mut Vec<u8>, n: usize) uses alloc {
     if n == 0 { flow::push_bytes(&mut strings, b"_mk_fault\0"); }
     if n == 1 { flow::push_bytes(&mut strings, b"_mk_print_int\0"); }
     if n == 2 { flow::push_bytes(&mut strings, b"_mk_print_uint\0"); }
@@ -91,7 +91,21 @@ fn relocation(kind: usize, symbol: usize) -> usize {
     symbol + 0x4c000000
 }
 
-fn aligned(n: usize, to: usize) -> usize { (n + to - 1) / to * to }
+pub fn aligned(n: usize, to: usize) -> usize { (n + to - 1) / to * to }
+
+/// Whether the program needs import n: the fault exit always, and 1 + f if it
+/// uses runtime function f.
+pub fn used(c: &Code, n: usize) -> bool { n == 0 || (c.runtime >> ((n - 1) as u32)) & 1 == 1 }
+
+/// Whether the program is within the limits that hold for every target.
+pub fn fits(c: &Code, p: &Program, line: usize) -> bool uses io {
+    if c.starts.len() - 1 + p.data_ends.len() + p.globals.len() > NAMED {
+        flow::refuse(line, b"the limit of 16777202 functions, data items and globals is exceeded");
+        return false;
+    }
+    if c.text.len() > TEXT { flow::refuse(line, b"the limit of 2 GiB of machine code is exceeded"); return false; }
+    true
+}
 
 /// Append the object to out. Return false if it would exceed a limit of the
 /// format. line is for that message.
@@ -99,11 +113,7 @@ pub fn write(c: &Code, p: &Program, line: usize, out: &mut Vec<u8>) -> bool uses
     let functions = c.starts.len() - 1;
     let items = p.data_ends.len();
     let globals = p.globals.len();
-    if functions + items + globals > NAMED {
-        flow::refuse(line, b"the limit of 16777202 functions, data items and globals is exceeded");
-        return false;
-    }
-    if c.text.len() > TEXT { flow::refuse(line, b"the limit of 2 GiB of machine code is exceeded"); return false; }
+    if !fits(&c, &p, line) { return false; }
     let mut table: Vec<u8> = vec_new();
     let mut strings: Vec<u8> = vec_new();
     let mut constants: Vec<u8> = vec_new();
@@ -137,7 +147,7 @@ pub fn write(c: &Code, p: &Program, line: usize, out: &mut Vec<u8>) -> bool uses
     let mut numbers = [0usize; 12];
     let mut undefined = 0usize;
     for n in 0usize..12 {
-        if n == 0 || (c.runtime >> ((n - 1) as u32)) & 1 == 1 {
+        if used(&c, n) {
             numbers[n] = locals + 1 + undefined;
             undefined += 1;
             symbol(&mut table, &strings, UNDEFINED, 0, 0);

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Compare exact coverage, refusal controls and, when supplied, the five
-# inventories produced by the S1 Rust observer with --statements.
+# inventories produced by the S1 observer with --statements.
 set -eu
 export LC_ALL=C
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)

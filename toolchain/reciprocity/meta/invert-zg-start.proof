@@ -1,0 +1,54 @@
+; The sentinel goes straight to the miss continuation. No vector
+; bounds or arithmetic witnesses are needed on this branch.
+(thm ZgStart
+  (Pi data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      miss CxCmd h RwAddr b BiI ok CxEnd
+    (-> (CxOk miss h b ok)
+        (CxOk (ZgLoop data len max idx k x y miss McZero) h b ok)))
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      miss CxCmd h RwAddr b BiI ok CxEnd run (CxOk miss h b ok)
+      P (-> MsWord Prop) step (Pi p MsWord
+        (-> (CxOk (ZgProbe data len max idx k x y p (ZgGoto P) miss) h b ok) (P p)))
+    (let i (idx McZero)
+    (let link (ZgGet data len max i Pk7 (ZgGoto P))
+    (let right (fn r MsWord (CxIf (McWordEq r y) (CxSome McZero) link))
+    (let left (fn l MsWord (CxIf (McWordEq l x) (ZgGet data len max i Pk2 right) link))
+    (let tag (fn t MsWord (CxIf (McWordEq t k) (ZgGet data len max i Pk1 left) link))
+      (step McZero
+        (CxOkYes (McWordEq McZero McZero) miss (CxGet data len i tag) h b ok
+          (fn Q (-> MsWord Prop) zero (Q McZero) zero) run)))))))))
+
+; A matching first row returns p without touching column seven.
+; Its two additions must pass both arithmetic and vector checks.
+(thm ZgMatch
+  (Pi data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      miss CxCmd h RwAddr b BiI ok CxEnd p MsWord
+    (let i (idx p) (let j (BiS i) (let s (BiS j)
+      (-> (Not (McWordEq p McZero)) (BiLt i len)
+          (HzRoom max len i Pk1 j) (HzRoom max len i Pk2 s)
+          (McWordEq (h (data i)) k) (McWordEq (h (data j)) x) (McWordEq (h (data s)) y)
+          (ok h b p) (CxOk (ZgLoop data len max idx k x y miss p) h b ok))))))
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      miss CxCmd h RwAddr b BiI ok CxEnd p MsWord
+    (let i (idx p) (let j (BiS i) (let s (BiS j)
+    (fn nz (Not (McWordEq p McZero)) bound (BiLt i len)
+        first (HzRoom max len i Pk1 j) second (HzRoom max len i Pk2 s)
+        kind (McWordEq (h (data i)) k) a (McWordEq (h (data j)) x) d (McWordEq (h (data s)) y)
+        accept (ok h b p) P (-> MsWord Prop) step (Pi z MsWord
+          (-> (CxOk (ZgProbe data len max idx k x y z (ZgGoto P) miss) h b ok) (P z)))
+      (let link (ZgGet data len max i Pk7 (ZgGoto P))
+      (let right (fn r MsWord (CxIf (McWordEq r y) (CxSome p) link))
+      (let two (ZgGet data len max i Pk2 right)
+      (let left (fn l MsWord (CxIf (McWordEq l x) two link))
+      (let one (ZgGet data len max i Pk1 left)
+      (let tag (fn t MsWord (CxIf (McWordEq t k) one link))
+      (let hit (CxOkYes (McWordEq (h (data s)) y) (CxSome p) link h b ok d accept)
+      (let readTwo (HzAdd max len i Pk2 s (fn v BiI (CxGet data len v right)) h b ok second
+            (fn live (BiLt s len) (CxOkGet data len s right h b ok live hit)))
+      (let readOne (HzAdd max len i Pk1 j (fn v BiI (CxGet data len v left)) h b ok first
+            (fn live (BiLt j len) (CxOkGet data len j left h b ok live
+              (CxOkYes (McWordEq (h (data j)) x) two link h b ok a readTwo))))
+        (step p
+          (CxOkNo (McWordEq p McZero) miss (CxGet data len i tag) h b ok nz
+            (CxOkGet data len i tag h b ok bound
+              (CxOkYes (McWordEq (h (data i)) k) one link h b ok kind readOne)))))))))))))))))))

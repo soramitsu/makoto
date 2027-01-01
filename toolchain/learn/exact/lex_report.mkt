@@ -1,0 +1,101 @@
+// Report for a new standalone library with a proved formula contract.
+// The caller supplies the final checked package and its replay totals.
+// Proposal coverage cannot attest to the smaller published interface.
+use cert_value::Doc;
+use cert_value::put_text;
+use cert_value::put_integer;
+use leval_table::Examples;
+use lex_select::Selection;
+
+pub struct Checked {
+    pub tree: Vec<u8>,
+    pub review: Vec<u8>,
+    pub profile: Vec<u8>,
+    pub obligations: usize,
+    pub proved: usize,
+    pub assumptions: usize,
+}
+
+fn absent(d: &mut Doc, parent: usize, key: &[u8]) uses alloc {
+    let value = cert_value::null(&mut d);
+    cert_value::member(&mut d,parent,&key,value);
+}
+
+fn types(d: &mut Doc, root: usize, e: &Examples) uses alloc {
+    let inputs = cert_value::put_array(&mut d,root,b"input_types");
+    for i in 0usize..e.inputs.len() {
+        let name = leval_types::name(e.inputs[i]);
+        cert_value::push_text(&mut d,inputs,&name);
+    }
+    let outputs = cert_value::put_array(&mut d,root,b"output_types");
+    let out = leval_types::name(e.output);
+    for i in 0usize..e.outputs { cert_value::push_text(&mut d,outputs,&out); }
+}
+
+fn totals(d: &mut Doc, parent: usize, checked: &Checked) uses alloc {
+    put_text(&mut d,parent,b"contract",b"formula");
+    put_integer(&mut d,parent,b"obligations",checked.obligations as i64);
+    put_integer(&mut d,parent,b"proved",checked.proved as i64);
+}
+
+fn established(d: &mut Doc, root: usize, checked: &Checked, chosen: &Selection, candidates: usize) uses alloc {
+    let facts = cert_value::put_table(&mut d,root,b"formally_established");
+    totals(&mut d,facts,&checked);
+    cert_value::put_flag(&mut d,facts,b"complete",true);
+    put_text(&mut d,facts,b"scope",b"every input of the declared types");
+    put_text(&mut d,facts,b"profile",&checked.profile);
+    let _open = cert_value::put_array(&mut d,facts,b"open");
+    put_integer(&mut d,facts,b"package_assumptions",checked.assumptions as i64);
+    lex_select::report(&mut d,facts,&chosen,candidates);
+    // No teacher contract is present in an examples file. Even zero
+    // measured error establishes no universal comparison to a teacher.
+    absent(&mut d,facts,b"error_bound");
+    absent(&mut d,facts,b"error_bound_item");
+    put_text(&mut d,facts,b"error_bound_status",b"not established");
+    let attempts = cert_value::put_array(&mut d,root,b"attempts");
+    let attempt = cert_value::table(&mut d);
+    totals(&mut d,attempt,&checked);
+    cert_value::put_flag(&mut d,attempt,b"comparison",false);
+    put_text(&mut d,attempt,b"examples",b"observations");
+    cert_value::push(&mut d,attempts,attempt);
+}
+
+// Keep the report as a JSON value for the command's machine-readable
+// record. Only the saved learn.json needs indentation and a final newline.
+pub fn add(d: &mut Doc, root: usize, request: &lex_request::Request, digest: &[u8],
+           e: &Examples, fit: &lex_observed::Fit, nodes: &[models::Node], terms: &[models::Term],
+           choices: &[search::Candidate], chosen: &Selection, candidates: usize, checked: &Checked)
+        -> Option<()> uses alloc {
+    if root >= cert_value::count(&d) || cert_value::kind(&d,root) != cert_value::TABLE
+        || cert_value::size(&d,root) != 0 || request.item.len() != 0 || request.examples.len() == 0
+        || !cert_digest::is_digest(&digest) || !cert_digest::is_digest(&checked.tree)
+        || !cert_digest::is_digest(&checked.review) || !std::bytes::equal(&checked.profile,b"makoto-linear/4")
+        || checked.obligations == 0 || checked.proved != checked.obligations
+        || candidates == 0 || candidates > 22 || candidates%2 != 0
+        || chosen.admits > candidates/2 || chosen.forbids > candidates/2 { return None; }
+    let kept = chosen.admits+chosen.forbids;
+    if cert_text::entries(&chosen.unproved) > candidates-kept || chosen.derived > kept
+        || checked.obligations < 2*kept { return None; }
+    let budget = lex_formula::literal(request.max_error,b"")?;
+    put_text(&mut d,root,b"schema",b"makoto.learn.exact.v1");
+    absent(&mut d,root,b"item");
+    put_text(&mut d,root,b"as",&request.target);
+    types(&mut d,root,&e);
+    put_text(&mut d,root,b"max_error",&budget);
+    if request.accurate { put_text(&mut d,root,b"optimize",b"accuracy"); }
+    else { put_text(&mut d,root,b"optimize",b"size"); }
+    lex_heads::add(&mut d,root,&e,&nodes,&terms,&choices)?;
+    lex_empirical::add(&mut d,root,&e,&fit)?;
+    established(&mut d,root,&checked,&chosen,candidates);
+    put_text(&mut d,root,b"examples_digest",&digest);
+    put_text(&mut d,root,b"output_sources",&checked.tree);
+    put_text(&mut d,root,b"review_digest",&checked.review);
+    Some(())
+}
+
+pub fn saved(d: &Doc, root: usize) -> Vec<u8> uses alloc {
+    let text = cert_value::canonical(&d,root);
+    let mut out = pv_pretty::pretty(&text);
+    cert_text::byte(&mut out,10);
+    out
+}

@@ -3,123 +3,92 @@ use storage::read;
 use storage::write;
 use storage::document;
 use storage::sorted;
-use std::bytes::copy;
 use std::bytes::concat;
 use std::bytes::equal;
 use std::bytes::find;
-use std::bytes::starts_with;
 use std::bytes::ends_with;
 use std::byte_writer::writer;
 use std::byte_writer::put;
-use std::byte_writer::put_json;
 use std::byte_writer::finish;
 use std::json::field;
-use std::json::item;
 use std::json_value::string;
 use std::json_value::array_offsets;
-use std::json_value::member_offsets;
 use std::json_members::add;
 use std::json_order::sorted_utf8;
 use std::makoto_digest::v1;
 
-// Rebuild the source set of the profile-3 compiler. In particular a
-// toolchain.json match alone would not notice an edited compiler source.
-fn rust(path: &[u8]) -> bool {
-    if !starts_with(&path,b"crates/") || path.len() <= 7 { return false; }
-    let slash = find(&path,b"/",7);
-    if slash >= path.len() { return false; }
-    let start = slash+1;
-    if equal(&path[start..path.len()],b"Cargo.toml") || equal(&path[start..path.len()],b"build.rs") ||
-        starts_with(&path[start..path.len()],b"src/") { return true; }
-    starts_with(&path,b"crates/makoto-cgen/vendor/mimalloc/") &&
-        (ends_with(&path,b".c") || ends_with(&path,b".h"))
-}
-
-fn lean(path: &[u8]) -> bool {
-    if starts_with(&path,b"formal/lean/") && path.len() >= 12 {
-        if starts_with(&path,b"formal/lean/Makoto/") { return ends_with(&path,b".lean"); }
-        return std::byte_fields::contains_word(
-            b"lean-toolchain lean-toolchain.sha256 Makoto.lean lakefile.toml lake-manifest.json",
-            &path[12..path.len()]);
+// The inventory of a toolchain is a JSON list of [path, SHA-256], in byte order
+// of the paths and without spaces. Its digest is the build that locks and
+// certificates record. The build script of a source tree names the paths, one
+// on a line. It takes whole directories of the library, the runtime and the
+// Lean sources, so a file added there gives another inventory. Every file is
+// read again here. A digest alone would not notice an edited source.
+fn allowed(path: &[u8]) -> bool {
+    if path.len() == 0 || path[0] == 47 || path[0] == 46 || path[path.len()-1] == 47 { return false; }
+    if find(&path,b"//",0) < path.len() || find(&path,b"/.",0) < path.len() ||
+        find(&path,b"tests/",0) < path.len() || ends_with(&path,b"_test.mkt") { return false; }
+    for i in 0usize..path.len() {
+        let c = path[i];
+        let letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+        if !letter && !(c >= 45 && c <= 57) && c != 95 { return false; }
     }
-    if starts_with(&path,b"formal/saniwa/") && path.len() >= 14 {
-        if starts_with(&path,b"formal/saniwa/Saniwa/") { return ends_with(&path,b".lean"); }
-        if find(&path,b"/",14) < path.len() { return false; }
-        return ends_with(&path,b".lean") || std::byte_fields::contains_word(
-            b"lakefile.toml lake-manifest.json lean-toolchain",&path[14..path.len()]);
-    }
-    false
+    true
 }
 
-fn library(path: &[u8]) -> Option<Vec<u8>> uses alloc {
-    if !starts_with(&path,b"std/") || !ends_with(&path,b".mkt") || path.len() < 5 { return Some(vec_new()); }
-    let name = std::path::file_name(&path)?;
-    let flat = concat(b"std/",&name)?;
-    if equal(&path,&flat) { return Some(flat); }
-    let folders = b"std/text/src/ std/collections/src/ std/uint/src/ std/bigint/src/";
-    if name.len() > path.len() { return None; }
-    if std::byte_fields::contains_word(&folders,&path[0..path.len()-name.len()]) { return Some(flat); }
-    Some(vec_new())
-}
-
-fn names(root: &[u8], files: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
-    let mut fields: Vec<u8> = vec_new();
+// A list that ended early lacks one of these.
+fn complete(listed: &[u8]) -> bool uses alloc {
+    let needed = b"std/bytes.mkt toolchain/commands/build.sh toolchain/commands/main.mkt toolchain/nativeproof/np_check.mkt toolchain/obligations/ob_items.mkt";
+    let required = 5usize;
+    let mut found = 0usize;
     let mut pos = 0usize;
-    while pos < files.len() decreases files.len()-pos {
-        let end = find(&files,b"\0",pos);
-        if pos >= end || end >= files.len() { return None; }
-        let path = copy(&files[pos..end])?;
-        if path.len() == 0 || path[0] == 47 || path[0] == 46 ||
-            find(&path,b"/.",0) < path.len() { return None; }
-        let name = if equal(&path,b"Cargo.toml") || equal(&path,b"Cargo.lock") || rust(&path) || lean(&path) {
-            copy(&path)?
-        } else { library(&path)? };
-        if name.len() > 0 {
-            let file = join(&root,&path)?;
-            let data = match std::file_snapshot::digest(&file,268435456) {
-                Ok(d) => d, Err(_) => { return None; },
-            };
-            add(&mut fields,&name,&data.hash,true)?;
+    while pos < listed.len()
+        invariant found <= pos
+        decreases listed.len()-pos
+    {
+        let end = find(&listed,b"\n",pos);
+        if pos >= end || end >= listed.len() { return false; }
+        if std::byte_fields::contains_word(&needed,&listed[pos..end]) {
+            if found >= required { return false; }
+            found += 1;
         }
         pos = end+1;
     }
-    let doc = sorted(&fields)?;
-    if field(&doc,0,b"crates/ukehi/src/symex.rs") == doc.len() ||
-        field(&doc,0,b"crates/ukehi/src/scope.rs") == doc.len() ||
-        field(&doc,0,b"crates/kamotsu/src/native_proof/mod.rs") == doc.len() { return None; }
-    Some(doc)
+    found == required
 }
 
-pub fn versioned(root: &[u8], files: &[u8], version: &[u8]) -> Option<Vec<u8>> {
-    if root.len() == 0 || files.len() == 0 { return None; }
-    let doc = names(&root,&files)?;
-    let entries = member_offsets(&doc,0)?;
-    if version.len() == 0 { return None; }
-    let quoted = std::json_string::encode(&version)?;
+pub fn sources(root: &[u8], listed: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || listed.len() == 0 || !complete(&listed) { return None; }
     let mut out = writer();
     put(&mut out,b"[");
-    for i in 0usize..entries.len() {
-        if i >= entries.len() { return None; }
-        put(&mut out,b"[");
-        put_json(&mut out,&doc,entries[i].key)?;
-        put(&mut out,b",");
-        put_json(&mut out,&doc,entries[i].value)?;
-        put(&mut out,b"],");
+    let mut pos = 0usize;
+    let mut before = 0usize;
+    while pos < listed.len() decreases listed.len()-pos {
+        let end = find(&listed,b"\n",pos);
+        if pos >= end || end >= listed.len() || !allowed(&listed[pos..end]) { return None; }
+        if pos > 0 {
+            // Each path once and in order.
+            if before >= pos || std::byte_index::compare(&listed[before..pos-1],&listed[pos..end]) >= 0 { return None; }
+            put(&mut out,b",");
+        }
+        let file = join(&root,&listed[pos..end])?;
+        let data = match std::file_snapshot::digest(&file,268435456) {
+            Ok(d) => d, Err(_) => { return None; },
+        };
+        put(&mut out,b"[\"");
+        put(&mut out,&listed[pos..end]);
+        put(&mut out,b"\",\"");
+        put(&mut out,&data.hash);
+        put(&mut out,b"\"]");
+        before = pos;
+        pos = end+1;
     }
-    put(&mut out,b"[\"rustc\",");
-    put(&mut out,&quoted);
-    put(&mut out,b"]]");
+    put(&mut out,b"]");
     finish(out)
 }
 
-pub fn inventory(root: &[u8], files: &[u8], candidate: &[u8]) -> Option<Vec<u8>> {
-    if root.len() == 0 || files.len() == 0 { return None; }
-    let raw = sorted_utf8(&candidate)?;
-    let values = array_offsets(&raw,0)?;
-    if values.len() == 0 { return None; }
-    let compiler = values[values.len()-1];
-    let version = string(&raw,item(&raw,compiler,1))?;
-    let rebuilt = versioned(&root,&files,&version)?;
+pub fn inventory(root: &[u8], listed: &[u8], candidate: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || listed.len() == 0 { return None; }
+    let rebuilt = sources(&root,&listed)?;
     if !equal(&rebuilt,&candidate) { return None; }
     Some(rebuilt)
 }

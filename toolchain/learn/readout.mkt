@@ -116,14 +116,71 @@ fn clamp(value: i64, low: i64, high: i64) -> i64 {
     value
 }
 
+// Equal columns contribute only the sum of their weights. Give each
+// group one digit, ignoring zero columns. For m shifted weights in
+// 0..=4 the sum is in 0..=4*m, so different sums never share a slot.
+fn projection_strides(states: &[u64], strides: &mut [usize]) -> bool {
+    let mut slots = 1usize;
+    let rows = states.len()/4;
+    for i in 0usize..4 {
+        if strides[i] != 0 { continue; }
+        let mut first = 0usize;
+        while first < rows && states[4*first+i] == 0 { first += 1; }
+        if first == rows { continue; }
+        strides[i] = slots;
+        let mut size = 1usize;
+        for j in (i+1)..4 {
+            let mut k = 0usize;
+            while k < rows && states[4*k+i] == states[4*k+j] { k += 1; }
+            if k == rows {
+                strides[j] = slots;
+                size += 1;
+            }
+        }
+        slots = slots * (4*size+1);
+    }
+    // Four distinct nonzero columns give 625 slots. Otherwise at
+    // most 9*5*5 suffice. Keep ordinary arithmetic for non-byte inputs.
+    if slots > 225 { return false; }
+    for i in 0usize..states.len() { if states[i] > 255 { return false; } }
+    true
+}
+
+fn redundant(key: u64, strides: &[usize], seen: &mut [u64]) -> bool {
+    let mut slot = 0usize;
+    for i in 0usize..4 {
+        let digit = ((key >> ((4*i) as u32)) & 15) as usize;
+        if digit > 4 { return false; }
+        slot += digit * strides[i];
+    }
+    // The same projection gives the same biases and errors. A custom
+    // list may supply a cheaper representative later. Zero means unseen.
+    let cost = (key >> 16) + 1;
+    if seen[slot] != 0 && seen[slot] <= cost { return true; }
+    seen[slot] = cost;
+    false
+}
+
 fn select(states: &[u64], labels: &[u8], keys: &[u64], model: &mut [u64]) -> Loss {
     let mut best = Loss { squared: u64::MAX, max: 255, cost: u64::MAX };
     let mut chosen = 0u64;
     let mut bias = 0i64;
+    let mut strides = [0usize; 4];
+    let mut seen = [0u64; 225];
+    let mut compact = false;
     for k in 0usize..keys.len() {
         let key = keys[k];
         let norm = key >> 16;
         if best.squared == 0 && best.cost <= norm { break; }
+        // Let constant and first-coordinate fits finish before scanning
+        // columns. Small lists (including local changes) use direct scoring.
+        if k == 2 && best.squared != 0 && keys.len() > 25 && labels.len() >= 16 {
+            compact = projection_strides(&states, &mut strides);
+            if compact {
+                for j in 0usize..k { redundant(keys[j], &strides, &mut seen); }
+            }
+        }
+        if compact && redundant(key, &strides, &mut seen) { continue; }
         let row = Row { a: coefficient(key, 0), b: coefficient(key, 1),
                         c: coefficient(key, 2), d: coefficient(key, 3) };
 
@@ -246,6 +303,32 @@ fn scoring_ties() uses alloc {
     let labels: [u8; 2] = [5, 11];
     let exact = head(&rows, &labels, &all, &mut model, 2, false);
     assert exact.squared == 0 && exact.cost == 1 && model[0] == 256 && model[1] == 255;
+}
+
+#[test]
+fn equal_columns_preserve_custom_order() {
+    let mut states = [0u64; 128];
+    let mut labels = [0u8; 32];
+    for i in 0usize..32 {
+        states[4*i] = i as u64;
+        states[4*i+1] = i as u64;
+        labels[i] = (i+8) as u8;
+    }
+    labels[31] = 40;
+    // 2*a-b, b and a project identically. The cheaper b must replace
+    // the first choice, then keep its place ahead of the equally cheap a.
+    let mut keys = [0x32214u64; 32];
+    keys[30] = 0x12232;
+    keys[31] = 0x12223;
+    let mut model = [255u64; 5];
+    let loss = head(&states, &labels, &keys, &mut model, 4, false);
+    assert loss.squared == 1 && loss.max == 1 && loss.cost == 9;
+    assert model[0] == 255 && model[1] == 256 && model[4] == 263;
+    // A mismatch confined to the last row must split the two columns.
+    states[124] = 32;
+    let exact = head(&states, &labels, &keys, &mut model, 4, false);
+    assert exact.squared == 0 && exact.cost == 9;
+    assert model[0] == 256 && model[1] == 255 && model[4] == 263;
 }
 
 #[test]

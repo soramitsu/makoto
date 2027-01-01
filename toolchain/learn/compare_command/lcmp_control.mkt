@@ -1,0 +1,480 @@
+// Skeletons of a closure and the scalar code at each marker in them.
+//
+// Equal skeletons are necessary and never enough. The caller also has to
+// prove every pair of regions.
+use core_ids::PARAM_LOCAL;
+use core_ids::RVALUE_NONE;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVUNARY_OP;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::UNOP_NOT;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::set;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use lcmp_model::Heap;
+use lcmp_model::Ids;
+use lcmp_model::Model;
+use lcmp_model::Slots;
+use lcmp_model::BODY;
+use lcmp_model::FUEL;
+use lcmp_model::LOCALS;
+use lcmp_model::PARAMS;
+use lcmp_model::RET;
+use lcmp_code::cell;
+use lcmp_code::kind;
+use lcmp_code::body;
+use lcmp_code::rebuild;
+use lcmp_code::scalar;
+use lcmp_code::scalar_type;
+use lcmp_code::zeros;
+
+// A function has the types of its locals and a list of regions. A control
+// region has the types of its own locals and a block. A scalar region is a
+// list of assignments: the local, its type and the value.
+pub const TYPES: usize = 0;
+pub const REGIONS: usize = 1;
+pub const PRIVATE: usize = 0;
+pub const CODE: usize = 1;
+
+const NESTING: usize = 32;
+
+pub struct Skeleton { pub text: Vec<u8>, pub functions: Vec<u64>, pub guards: usize }
+
+// ---- Acyclic control flow -----------------------------------------------------------------------
+
+// A true arm that ends in a return cannot reach what follows. The else block
+// then runs exactly on the false edge, and moving it there changes no order.
+fn flatten(h: &mut Heap, at: usize, count: &mut Vec<u64>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let list = h.q.cells[at];
+    let mut out: Vec<u64> = vec_new();
+    let mut moved = false;
+    for i in 0usize..len(&h.q,list) {
+        let s = item(&h.q,list,i);
+        let inner = lcmp_code::blocks(&h.q,s);
+        for j in 0usize..inner.len() { if !flatten(&mut h,inner[j] as usize,&mut count,fuel-1) { return false; } }
+        append(&mut out,s);
+        if kind(&h.q,s) != STMTKIND_IF { continue; }
+        let a = body(&h.q,s);
+        let otherwise = get(&h.q,a,STMTIF_ELSE_BLOCK);
+        if len(&h.q,otherwise) == 0 || !lcmp_code::ends_in_return(&h.q,get(&h.q,a,STMTIF_THEN_BLOCK)) { continue; }
+        count[0] += 1;
+        moved = true;
+        for j in 0usize..len(&h.q,otherwise) { append(&mut out,item(&h.q,otherwise,j)); }
+        set(&mut h.q,a,STMTIF_ELSE_BLOCK,0);
+    }
+    !moved || rebuild(&mut h,at,&out)
+}
+
+// `depth` counts down to the greatest nesting of tests in a region.
+fn eligible(q: &Image, s: u64, locals: u64, depth: usize) -> bool decreases depth {
+    let k = kind(&q,s);
+    let a = body(&q,s);
+    if k == STMTKIND_LET {
+        let mut args = [0u64; 2];
+        return lcmp_code::scalar_local(&q,locals,get(&q,a,STMTLET_DST))
+            && lcmp_code::inputs(&q,get(&q,a,STMTLET_RV),locals,&mut args) != lcmp_code::NOTHING;
+    }
+    if k == STMTKIND_RETURN {
+        let v = get(&q,a,STMTRETURN_VALUE);
+        return v != 0 && scalar(&q,v-1,locals);
+    }
+    if k != STMTKIND_IF || depth == 0 || !scalar(&q,get(&q,a,STMTIF_COND),locals) { return false; }
+    let yes = get(&q,a,STMTIF_THEN_BLOCK);
+    for i in 0usize..len(&q,yes) { if !eligible(&q,item(&q,yes,i),locals,depth-1) { return false; } }
+    let no = get(&q,a,STMTIF_ELSE_BLOCK);
+    for i in 0usize..len(&q,no) { if !eligible(&q,item(&q,no,i),locals,depth-1) { return false; } }
+    true
+}
+
+// Move each longest run of scalar statements into a region of its own.
+fn partition(h: &mut Heap, at: usize, locals: u64, regions: &mut Vec<u64>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let list = h.q.cells[at];
+    let mut out: Vec<u64> = vec_new();
+    let mut run: Vec<u64> = vec_new();
+    let mut found = false;
+    for i in 0usize..len(&h.q,list) {
+        let s = item(&h.q,list,i);
+        if eligible(&h.q,s,locals,NESTING) {
+            if run.len() == 0 {
+                let mark = match lcmp_code::marker(&mut h) { Some(m) => m, None => { return false; } };
+                append(&mut out,mark);
+                let region = match image::block(&mut h.q,2) { Some(r) => r, None => { return false; } };
+                append(&mut regions,region as u64);
+                found = true;
+            }
+            append(&mut run,s);
+            continue;
+        }
+        if run.len() > 0 {
+            let code = cell(regions[regions.len()-1],CODE);
+            if !rebuild(&mut h,code,&run) { return false; }
+            lcmp_code::truncate(&mut run,0);
+        }
+        let inner = lcmp_code::blocks(&h.q,s);
+        for j in 0usize..inner.len() { if !partition(&mut h,inner[j] as usize,locals,&mut regions,fuel-1) { return false; } }
+        append(&mut out,s);
+    }
+    if run.len() > 0 {
+        let code = cell(regions[regions.len()-1],CODE);
+        if !rebuild(&mut h,code,&run) { return false; }
+    }
+    !found || rebuild(&mut h,at,&out)
+}
+
+// A local used in one region only cannot carry a value across its border.
+// The others are the interface, in the order of their declarations. The last
+// pass runs with the private ones switched off, so that no use is missed.
+fn split(h: &mut Heap, ids: &mut Ids, f: u64) -> Option<u64> uses alloc {
+    let locals = get(&h.q,f,LOCALS);
+    let n = len(&h.q,locals);
+    let mut regions: Vec<u64> = vec_new();
+    if !partition(&mut h,cell(f,BODY),locals,&mut regions,FUEL) { return None; }
+    let mut names = lcmp_model::identity(n,true);
+    let mut owner = zeros(n);
+    let mut shared = zeros(n);
+    let params = get(&h.q,f,PARAMS);
+    for i in 0usize..len(&h.q,params) { shared[get(&h.q,item(&h.q,params,i),PARAM_LOCAL) as usize] = 1; }
+    if !lcmp_model::block(&mut h.q,&mut ids,&mut names,f,BODY,FUEL) { return None; }
+    for i in 0usize..names.trace.len() { shared[names.trace[i] as usize] = 1; }
+    for r in 0usize..regions.len() {
+        lcmp_code::truncate(&mut names.trace,0);
+        if !lcmp_model::block(&mut h.q,&mut ids,&mut names,regions[r],CODE,FUEL) { return None; }
+        for i in 0usize..names.trace.len() {
+            let j = names.trace[i] as usize;
+            if owner[j] != 0 && owner[j] != (r as u64)+1 { shared[j] = 1; }
+            owner[j] = (r as u64)+1;
+        }
+    }
+    names.traced = false;
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        // A local that nothing names needs no slot. It remains where both
+        // arms of a branch return.
+        if shared[i] == 0 {
+            if owner[i] != 0 && !scalar_type(&h.q,item(&h.q,locals,i)) { return None; }
+            names.map[i] = 0;
+            continue;
+        }
+        append(&mut kept,item(&h.q,locals,i));
+        names.map[i] = kept.len() as u64;
+    }
+    for i in 0usize..len(&h.q,params) {
+        let one = item(&h.q,params,i);
+        if !lcmp_model::local(&mut h.q,&mut names,one,PARAM_LOCAL) { return None; }
+    }
+    if !lcmp_model::block(&mut h.q,&mut ids,&mut names,f,BODY,FUEL) { return None; }
+    for r in 0usize..regions.len() {
+        let mut own: Vec<u64> = vec_new();
+        for i in 0usize..n {
+            if shared[i] != 0 || owner[i] != (r as u64)+1 { continue; }
+            append(&mut own,item(&h.q,locals,i));
+            names.map[i] = (kept.len()+own.len()) as u64;
+        }
+        if !lcmp_model::block(&mut h.q,&mut ids,&mut names,regions[r],CODE,FUEL) { return None; }
+        if !rebuild(&mut h,cell(regions[r],PRIVATE),&own) { return None; }
+        for i in 0usize..n { if shared[i] == 0 { names.map[i] = 0; } }
+    }
+    if !rebuild(&mut h,cell(f,LOCALS),&kept) { return None; }
+    let list = image::list(&mut h.q,&regions)?;
+    let mut fields = [0u64; 2];
+    fields[TYPES] = get(&h.q,f,LOCALS);
+    fields[REGIONS] = list;
+    image::node(&mut h.q,&fields)
+}
+
+pub fn factor(h: &mut Heap, m: &Model) -> Option<Skeleton> uses alloc {
+    let mut ids = lcmp_model::preserving();
+    let mut functions: Vec<u64> = vec_new();
+    let mut guards = zeros(1);
+    for i in 0usize..m.fns.len() {
+        let f = m.fns[i];
+        if !flatten(&mut h,cell(f,BODY),&mut guards,FUEL) { return None; }
+        let one = split(&mut h,&mut ids,f)?;
+        append(&mut functions,one);
+    }
+    let text = lcmp_model::text(&h,&m)?;
+    Some(Skeleton { text: text, functions: functions, guards: guards[0] as usize })
+}
+
+pub fn control(h: &mut Heap, root: usize) -> Option<Skeleton> uses alloc {
+    let m = lcmp_model::build(&mut h,root,b"makoto.control-skeleton.v1")?;
+    factor(&mut h,&m)
+}
+
+// ---- Straight-line scalar code ------------------------------------------------------------------
+
+// Give a scalar result a local of its own, also for a literal or a
+// parameter. It has one writer and one reader.
+fn materialize(h: &mut Heap, at: usize, ret: u64, types: &mut Vec<u64>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let list = h.q.cells[at];
+    let mut out: Vec<u64> = vec_new();
+    let mut changed = false;
+    for i in 0usize..len(&h.q,list) {
+        let s = item(&h.q,list,i);
+        if kind(&h.q,s) == STMTKIND_RETURN {
+            let a = body(&h.q,s);
+            let v = get(&h.q,a,STMTRETURN_VALUE);
+            if v != 0 {
+                let dst = types.len() as u64;
+                append(&mut types,ret);
+                let bound = match lcmp_code::bind(&mut h,dst,v-1) { Some(b) => b, None => { return false; } };
+                let reader = match lcmp_code::copy_of(&mut h,dst) { Some(c) => c, None => { return false; } };
+                append(&mut out,bound);
+                set(&mut h.q,a,STMTRETURN_VALUE,reader+1);
+                changed = true;
+            }
+        } else {
+            let inner = lcmp_code::blocks(&h.q,s);
+            for j in 0usize..inner.len() { if !materialize(&mut h,inner[j] as usize,ret,&mut types,fuel-1) { return false; } }
+        }
+        append(&mut out,s);
+    }
+    !changed || rebuild(&mut h,at,&out)
+}
+
+// The assignments of all regions in a row and where each region starts. A
+// local is defined in the region of its stamp, and hidden in the one that
+// reads it, both plus one.
+struct Runs { all: Vec<u64>, starts: Vec<u64>, defined: Vec<u64>, hidden: Vec<u64>, compact: bool }
+
+fn collect(h: &mut Heap, at: usize, locals: u64, w: &mut Runs, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let list = h.q.cells[at];
+    let mut active = false;
+    for i in 0usize..len(&h.q,list) {
+        let s = item(&h.q,list,i);
+        let rv = lcmp_code::let_rv(&h.q,s);
+        if rv != 0 {
+            let dst = lcmp_code::let_dst(&h.q,s);
+            let mut args = [0u64; 2];
+            let mut n = lcmp_code::NOTHING;
+            if lcmp_code::scalar_local(&h.q,locals,dst) { n = lcmp_code::inputs(&h.q,rv,locals,&mut args); }
+            if n != lcmp_code::NOTHING {
+                if !active { append(&mut w.starts,w.all.len() as u64); active = true; }
+                let region = w.starts.len() as u64;
+                if w.compact {
+                    for j in 0usize..n {
+                        if !lcmp_code::is_copy(&h.q,args[j]) { continue; }
+                        let id = payload(&h.q,args[j]) as usize;
+                        if w.defined[id] == region { w.hidden[id] = region; }
+                    }
+                }
+                if w.defined[dst as usize] == region { return false; }
+                w.defined[dst as usize] = region;
+                // No value of a scalar type is None, so this marks the place
+                // of a scalar in the skeleton. Every region keeps its last.
+                let fields = [dst,item(&h.q,locals,dst as usize),rv];
+                let one = match image::node(&mut h.q,&fields) { Some(x) => x, None => { return false; } };
+                append(&mut w.all,one);
+                let none = [RVALUE_NONE,0u64];
+                let mark = match image::node(&mut h.q,&none) { Some(x) => x, None => { return false; } };
+                let a = body(&h.q,s);
+                set(&mut h.q,a,STMTLET_RV,mark);
+                continue;
+            }
+        }
+        active = false;
+        let inner = lcmp_code::blocks(&h.q,s);
+        for j in 0usize..inner.len() { if !collect(&mut h,inner[j] as usize,locals,&mut w,fuel-1) { return false; } }
+    }
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..len(&h.q,list) {
+        let s = item(&h.q,list,i);
+        let rv = lcmp_code::let_rv(&h.q,s);
+        if rv != 0 && tag(&h.q,rv) == RVALUE_NONE {
+            let dst = lcmp_code::let_dst(&h.q,s);
+            if lcmp_code::scalar_local(&h.q,locals,dst) && w.hidden[dst as usize] != 0 { continue; }
+        }
+        append(&mut kept,s);
+    }
+    kept.len() == len(&h.q,list) || rebuild(&mut h,at,&kept)
+}
+
+fn scalars_of(h: &mut Heap, ids: &mut Ids, f: u64, compact: bool) -> Option<u64> uses alloc {
+    let trial = image::block(&mut h.q,1)?;
+    let original = get(&h.q,f,BODY);
+    let copy = lcmp_model::clone_block(&mut h,original)?;
+    h.q.cells[trial] = copy;
+    let mut types = lcmp_code::items(&h.q,get(&h.q,f,LOCALS));
+    let ret = get(&h.q,f,RET);
+    if scalar_type(&h.q,ret) { if !materialize(&mut h,trial,ret,&mut types,FUEL) { return None; } }
+    let n = types.len();
+    let locals = image::list(&mut h.q,&types)?;
+    let defined = zeros(n);
+    let hidden = zeros(n);
+    let mut w = Runs { all: vec_new(), starts: vec_new(), defined: defined, hidden: hidden, compact: compact };
+    if !collect(&mut h,trial,locals,&mut w,FUEL) { return None; }
+    let mut names = lcmp_model::slots();
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        if w.hidden[i] != 0 { append(&mut names.map,0); continue; }
+        append(&mut kept,types[i]);
+        append(&mut names.map,kept.len() as u64);
+    }
+    // The numbers of the parameters belong to the skeleton.
+    let params = get(&h.q,f,PARAMS);
+    for i in 0usize..len(&h.q,params) {
+        let id = get(&h.q,item(&h.q,params,i),PARAM_LOCAL);
+        if names.map[id as usize] != id+1 { return None; }
+    }
+    // This visits every executable use that is left. One of a hidden local
+    // makes the attempt fail.
+    if !lcmp_model::block(&mut h.q,&mut ids,&mut names,trial as u64,0,FUEL) { return None; }
+    let mut regions: Vec<u64> = vec_new();
+    for r in 0usize..w.starts.len() {
+        let from = w.starts[r] as usize;
+        let to = if r+1 < w.starts.len() { w.starts[r+1] as usize } else { w.all.len() };
+        let mut own: Vec<u64> = vec_new();
+        for i in from..to {
+            let one = w.all[i];
+            let dst = get(&h.q,one,0) as usize;
+            let rv = get(&h.q,one,2);
+            if !lcmp_model::rvalue(&mut h.q,&mut ids,&mut names,rv) { return None; }
+            if w.hidden[dst] != 0 {
+                if w.hidden[dst] != (r as u64)+1 || names.map[dst] != 0 { return None; }
+                // A hidden local can be read after its only definition and
+                // until the end of its region.
+                append(&mut own,dst as u64);
+                names.map[dst] = (kept.len()+own.len()) as u64;
+            }
+            if !lcmp_model::local(&mut h.q,&mut names,one,0) { return None; }
+        }
+        for i in 0usize..own.len() { names.map[own[i] as usize] = 0; }
+        let list = image::list(&mut h.q,&w.all[from..to])?;
+        append(&mut regions,list);
+    }
+    let split_body = h.q.cells[trial];
+    set(&mut h.q,f,BODY,split_body);
+    if !rebuild(&mut h,cell(f,LOCALS),&kept) { return None; }
+    let list = image::list(&mut h.q,&regions)?;
+    let mut fields = [0u64; 2];
+    fields[TYPES] = get(&h.q,f,LOCALS);
+    fields[REGIONS] = list;
+    image::node(&mut h.q,&fields)
+}
+
+pub fn straight(h: &mut Heap, root: usize) -> Option<Skeleton> uses alloc {
+    let m = lcmp_model::build(&mut h,root,b"makoto.scalar-skeleton.v1")?;
+    let mut ids = lcmp_model::preserving();
+    let mut functions: Vec<u64> = vec_new();
+    for i in 0usize..m.fns.len() {
+        // Hiding is optional. A use elsewhere in the function stops it.
+        let mut one = 0u64;
+        match scalars_of(&mut h,&mut ids,m.fns[i],true) { Some(x) => { one = x; }, None => {}, }
+        if one == 0 { one = scalars_of(&mut h,&mut ids,m.fns[i],false)?; }
+        append(&mut functions,one);
+    }
+    let text = lcmp_model::text(&h,&m)?;
+    Some(Skeleton { text: text, functions: functions, guards: 0 })
+}
+
+// ---- The same state after every call ------------------------------------------------------------
+
+pub struct State { pub text: Vec<u8>, pub functions: usize, pub inverted: usize }
+
+fn terminal(q: &Image, items: &[u64]) -> bool {
+    let n = items.len();
+    if n == 0 || kind(&q,items[n-1]) != STMTKIND_RETURN { return false; }
+    for i in 0usize..n-1 {
+        let k = kind(&q,items[i]);
+        if k != STMTKIND_LET && k != STMTKIND_ASSIGN && k != STMTKIND_CALL { return false; }
+    }
+    true
+}
+
+// Turn `let n = !c; if n { A } B` into `if c { B } A`. A and B both return,
+// so neither runs into the other, and a `!` of a copy cannot fail.
+fn normalize(h: &mut Heap, at: usize, removed: &mut Vec<u64>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let list = h.q.cells[at];
+    let mut last = 0usize;
+    for i in 0usize..len(&h.q,list) {
+        let s = item(&h.q,list,i);
+        if kind(&h.q,s) != STMTKIND_IF { continue; }
+        let a = body(&h.q,s);
+        if !normalize(&mut h,cell(a,STMTIF_THEN_BLOCK),&mut removed,fuel-1) || !normalize(&mut h,cell(a,STMTIF_ELSE_BLOCK),&mut removed,fuel-1) { return false; }
+        last = i;
+    }
+    if last == 0 { return true; }
+    let before = item(&h.q,list,last-1);
+    let rv = lcmp_code::let_rv(&h.q,before);
+    if rv == 0 || tag(&h.q,rv) != RVALUE_UNARY { return true; }
+    let u = payload(&h.q,rv);
+    let input = get(&h.q,u,RVUNARY_ARG);
+    if get(&h.q,u,RVUNARY_OP) != UNOP_NOT || !lcmp_code::is_copy(&h.q,input) { return true; }
+    let dst = lcmp_code::let_dst(&h.q,before);
+    let a = body(&h.q,item(&h.q,list,last));
+    let yes = lcmp_code::items(&h.q,get(&h.q,a,STMTIF_THEN_BLOCK));
+    let mut tail: Vec<u64> = vec_new();
+    for i in last+1..len(&h.q,list) { append(&mut tail,item(&h.q,list,i)); }
+    if !lcmp_code::copies(&h.q,get(&h.q,a,STMTIF_COND),dst) || len(&h.q,get(&h.q,a,STMTIF_ELSE_BLOCK)) > 0
+        || !terminal(&h.q,&yes) || !terminal(&h.q,&tail) { return true; }
+    if dst >= removed.len() as u64 || removed[dst as usize] != 0 { return false; }
+    removed[dst as usize] = 1;
+    set(&mut h.q,a,STMTIF_COND,input);
+    if !rebuild(&mut h,cell(a,STMTIF_THEN_BLOCK),&tail) { return false; }
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..last-1 { append(&mut out,item(&h.q,list,i)); }
+    append(&mut out,item(&h.q,list,last));
+    for i in 0usize..yes.len() { append(&mut out,yes[i]); }
+    rebuild(&mut h,at,&out)
+}
+
+// The closure of an entry without allocation, up to the direction of its
+// guards. A deleted guard must occur nowhere else, which the visit with its
+// number switched off establishes. Locals are then numbered by their first
+// use after the parameters, so two parameters can never trade places.
+pub fn state(h: &mut Heap, root: usize) -> Option<State> uses alloc {
+    let m = lcmp_model::build(&mut h,root,b"makoto.state-model.v1")?;
+    let mut ids = lcmp_model::preserving();
+    let f = m.fns[0];
+    let locals = get(&h.q,f,LOCALS);
+    let n = len(&h.q,locals);
+    let mut removed = zeros(n);
+    if !normalize(&mut h,cell(f,BODY),&mut removed,FUEL) { return None; }
+    let mut seen = lcmp_model::identity(n,true);
+    let mut inverted = 0usize;
+    for i in 0usize..n { if removed[i] != 0 { seen.map[i] = 0; inverted += 1; } }
+    let params = get(&h.q,f,PARAMS);
+    for i in 0usize..len(&h.q,params) {
+        let one = item(&h.q,params,i);
+        if !lcmp_model::local(&mut h.q,&mut seen,one,PARAM_LOCAL) { return None; }
+    }
+    if !lcmp_model::block(&mut h.q,&mut ids,&mut seen,f,BODY,FUEL) { return None; }
+    let mut names = lcmp_model::slots();
+    for i in 0usize..n { append(&mut names.map,0); }
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..seen.trace.len() {
+        let id = seen.trace[i] as usize;
+        if names.map[id] != 0 { continue; }
+        append(&mut kept,item(&h.q,locals,id));
+        names.map[id] = kept.len() as u64;
+    }
+    for i in 0usize..len(&h.q,params) {
+        let one = item(&h.q,params,i);
+        if !lcmp_model::local(&mut h.q,&mut names,one,PARAM_LOCAL) { return None; }
+    }
+    if !lcmp_model::block(&mut h.q,&mut ids,&mut names,f,BODY,FUEL) { return None; }
+    if !rebuild(&mut h,cell(f,LOCALS),&kept) { return None; }
+    let text = lcmp_model::text(&h,&m)?;
+    Some(State { text: text, functions: m.fns.len(), inverted: inverted })
+}

@@ -9,6 +9,17 @@
 //                              a line. A line "open items" then comes first,
 //                              for the tests among them. An item that is not
 //                              a test is an error.
+//   cases outcomes CORE [MODULES]
+//                              run the examples only, with the largest step
+//                              limit of the host drivers. MODULES names a file
+//                              with one module a line and leaves out examples
+//                              of every other module. The contract of a
+//                              function can admit more outcomes than the one
+//                              it returns. This mode also requires the stated outcome and
+//                              final arguments of every example without `!=`
+//                              or `forbids` from the run itself. It prints
+//                              "all outcomes" and the numbers of examples,
+//                              compared outcomes, steps and checks held.
 //   cases paths CORE           call the two readers of operator_profile with
 //                              no scratch space, over 7 sizes and 8 lengths
 //
@@ -37,8 +48,13 @@ fn complain(a: &[u8], b: &[u8]) uses io {
     eprint_bytes(b"\n");
 }
 
+fn read_file(path: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc, fs {
+    let data = match std::file_snapshot::read(&path, limit) { Ok(data) => data, Err(_) => { return None; }, };
+    Some(data)
+}
+
 fn load(path: &[u8]) -> Option<Image> uses alloc, fs {
-    let input = match std::file_snapshot::read(&path, 4294967296) { Ok(data) => data, Err(_) => { return None; }, };
+    let input = read_file(&path, 4294967296)?;
     let s = image::schema()?;
     let ty = wire::named(&s, b"Program")?;
     image::decode(&s, ty, &input)
@@ -106,7 +122,10 @@ fn lines(text: &[u8]) -> usize {
     n
 }
 
-struct Totals { tests: u64, examples: u64, steps: u64, held: u64, chosen: u64, chosen_held: u64 }
+// The largest step limit of the host drivers in host-callers/diagnostics.
+const HOST_STEPS: u64 = 300000000;
+
+struct Totals { tests: u64, examples: u64, compared: u64, steps: u64, held: u64, chosen: u64, chosen_held: u64 }
 
 fn tests(x: &mut Exec, p: &Image, items: &[u8], t: &mut Totals) -> bool uses alloc, io {
     let fns = get(&p, p.root, core_ids::PROGRAM_FNS);
@@ -125,20 +144,36 @@ fn tests(x: &mut Exec, p: &Image, items: &[u8], t: &mut Totals) -> bool uses all
     true
 }
 
-fn examples(x: &mut Exec, p: &Image, t: &mut Totals) -> bool uses alloc, io {
+// The module in the name of an example, which reads module::@exampleN.
+fn module_of(p: &Image, e: u64) -> Vec<u8> uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    put_name(&p, get(&p, e, core_ids::EXAMPLE_NAME), &mut name);
+    let mut end = 0usize;
+    while end < name.len() && name[end] != 58 { end += 1; }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, &name[0..end]);
+    out
+}
+
+fn examples(x: &mut Exec, p: &Image, stated: bool, modules: &[u8], chosen: bool, t: &mut Totals) -> bool uses alloc, io {
     let list = get(&p, p.root, core_ids::PROGRAM_EXAMPLES);
     for i in 0usize..len(&p, list) {
+        if chosen {
+            let module = module_of(&p, item(&p, list, i));
+            if line_of(&modules, &module) == lines(&modules) { continue; }
+        }
         int_state::reset(&mut x);
         let e = int_run::run_example(&mut x, &p, i);
         // An example whose arguments cannot be executed did not run at all.
         let good = e.ran && int_run::example_passed(&x, &e) && decided(&x);
-        if !good {
+        if !good || (stated && e.compared && !e.matches) {
             let mut name: Vec<u8> = vec_new();
             put_name(&p, get(&p, item(&p, list, i), core_ids::EXAMPLE_NAME), &mut name);
-            explain(&x, &p, &name);
+            if good { complain(&name, b" did not return the stated outcome"); } else { explain(&x, &p, &name); }
             return false;
         }
         t.examples += 1;
+        if e.compared { t.compared += 1; }
         t.steps += x.steps;
         t.held += x.held;
         int_run::release_example(&mut x, &e);
@@ -146,8 +181,7 @@ fn examples(x: &mut Exec, p: &Image, t: &mut Totals) -> bool uses alloc, io {
     true
 }
 
-fn run(p: &Image, items: &[u8], chosen: bool) -> bool uses alloc, io {
-    let mut x = int_state::exec(&p);
+fn constants(x: &mut Exec, p: &Image) -> bool uses alloc, io {
     int_state::reset(&mut x);
     let constants = int_run::check_constants(&mut x, &p);
     if constants.bad.len() != 0 || constants.undecided.len() != 0 {
@@ -155,7 +189,33 @@ fn run(p: &Image, items: &[u8], chosen: bool) -> bool uses alloc, io {
         else { complain(b"a constant is not decided: ", &constants.reasons); }
         return false;
     }
-    let mut t = Totals { tests: 0, examples: 0, steps: 0, held: 0, chosen: 0, chosen_held: 0 };
+    true
+}
+
+fn outcomes(p: &Image, modules: &[u8], chosen: bool) -> bool uses alloc, io {
+    let mut x = int_state::exec(&p);
+    x.max_steps = HOST_STEPS;
+    if !constants(&mut x, &p) { return false; }
+    let mut t = Totals { tests: 0, examples: 0, compared: 0, steps: 0, held: 0, chosen: 0, chosen_held: 0 };
+    if !examples(&mut x, &p, true, &modules, chosen, &mut t) { return false; }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"all outcomes\t");
+    put_word(&mut out, t.examples);
+    put(&mut out, b" examples\t");
+    put_word(&mut out, t.compared);
+    put(&mut out, b" compared\t");
+    put_word(&mut out, t.steps);
+    put(&mut out, b" steps\t");
+    put_word(&mut out, t.held);
+    put(&mut out, b" checks held\n");
+    print_bytes(&out);
+    true
+}
+
+fn run(p: &Image, items: &[u8], chosen: bool) -> bool uses alloc, io {
+    let mut x = int_state::exec(&p);
+    if !constants(&mut x, &p) { return false; }
+    let mut t = Totals { tests: 0, examples: 0, compared: 0, steps: 0, held: 0, chosen: 0, chosen_held: 0 };
     if !tests(&mut x, &p, &items, &mut t) { return false; }
     let mut out: Vec<u8> = vec_new();
     if chosen {
@@ -166,7 +226,7 @@ fn run(p: &Image, items: &[u8], chosen: bool) -> bool uses alloc, io {
         put_word(&mut out, t.chosen_held);
         put(&mut out, b" checks held\n");
     }
-    if !examples(&mut x, &p, &mut t) { return false; }
+    if !examples(&mut x, &p, false, b"", false, &mut t) { return false; }
     put(&mut out, b"all cases\t");
     put_word(&mut out, t.tests);
     put(&mut out, b" tests\t");
@@ -267,16 +327,16 @@ fn work() -> Option<bool> uses alloc, env, fs, io {
     let more = os_arg(3, &mut tail) != -2;
     let mut items: Vec<u8> = vec_new();
     if more {
-        if !is(&mode, b"run") || os_arg(4, &mut tail) != -2 { return None; }
+        if (!is(&mode, b"run") && !is(&mode, b"outcomes")) || os_arg(4, &mut tail) != -2 { return None; }
         let name = path_argument(3)?;
-        let data = match std::file_snapshot::read(&name, 16777216) { Ok(data) => data, Err(_) => { return None; }, };
-        if data.len() > 0 && data[data.len() - 1] != 10 { return None; }
-        put(&mut items, &data);
+        items = read_file(&name, 16777216)?;
+        if items.len() > 0 && items[items.len() - 1] != 10 { return None; }
     }
     let p = load(&file)?;
     let mut ill: Vec<u8> = vec_new();
     if !int_admit::admitted(&p, &mut ill) { complain(b"", &ill); return Some(false); }
     if is(&mode, b"run") { return Some(run(&p, &items, more)); }
+    if is(&mode, b"outcomes") { return Some(outcomes(&p, &items, more)); }
     if is(&mode, b"paths") { return Some(paths(&p)); }
     None
 }
@@ -284,6 +344,6 @@ fn work() -> Option<bool> uses alloc, env, fs, io {
 fn main() -> u8 uses alloc, env, fs, io {
     match work() {
         Some(good) => { return if good { 0u8 } else { 1u8 }; }
-        None => { complain(b"usage: cases run CORE [ITEMS] | paths CORE", b""); return 2; }
+        None => { complain(b"usage: cases run CORE [ITEMS] | outcomes CORE [MODULES] | paths CORE", b""); return 2; }
     }
 }

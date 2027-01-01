@@ -25,60 +25,13 @@ fi
 trap 'exit 1' HUP INT TERM
 renice -n 10 $$ > /dev/null 2>&1 || true
 cases=$work/cases
-mkdir -p "$cases/run" "$cases/refused" "$cases/generated" "$cases/taken" "$work/references" "$work/mutants" "$work/tools"
+mkdir -p "$cases" "$work/references" "$work/mutants" "$work/tools"
 
 sh "$here/build.sh" tools "$seed" "$work/tools" & tools=$!
 cc -std=c11 -O1 -Wall -Werror -c "$here/tests/heap.c" -o "$work/tools/heap.o"
-for name in generate owners; do
-    "$seed" < "$here/tests/$name.mkt" > "$work/$name.c"
-    cc -std=c11 -O1 -w "$work/$name.c" -o "$work/$name"
-done
 
-# Every operator at every type. The core tests add forms of the syntax.
-while read -r type most least width class print value kinds; do
-    sed -n "s/^[ $class]//p" "$here/tests/values.in" |
-        sed "s/@T@/$type/g; s/@M@/$most/g; s/@L@/$least/g; s/@P@/$print/g; s/@V@/$value/g" > "$cases/run/values.$type"
-    for kind in $kinds; do
-        sed "s/@T@/$type/g; s/@M@/$most/g; s/@L@/$least/g; s/@W@/$width/g" "$here/core/tests/$kind.in" > "$cases/run/$kind.$type"
-    done
-done <<'TYPES'
-u8 255 0 8 WU uint u64 every wide unsigned
-u16 65535 0 16 WU uint u64 every wide unsigned
-u32 4294967295 0 32 WU uint u64 every wide unsigned
-u64 18446744073709551615 0 64 WU uint u64 every wide unsigned
-usize 18446744073709551615 0 64 WU uint u64 every wide unsigned
-i8 127 128 8 S int i64 every signed
-i16 32767 32768 16 S int i64 every signed
-i32 2147483647 2147483648 32 WS int i64 every wide signed
-i64 9223372036854775807 9223372036854775808 64 WS int i64 every wide signed
-TYPES
-for name in order suffix; do cp "$here/core/tests/$name.mkt" "$cases/run/$name"; done
-for name in calls control; do cp "$here/arm64/tests/programs/$name.mkt" "$cases/run/arm64.$name"; done
-cp "$here/tests/control.mkt" "$cases/run/control"
-for file in "$here"/tests/programs/*.mkt; do cp "$file" "$cases/run/$(basename "$file" .mkt)"; done
-printf 'first line\n\000\377 second' > "$cases/run/input.input"
-
-# One source a line, after its name. Two spaces stand for a newline.
-lines() { printf '%s\n' "$1" | sed 's/  /\
-/g'; }
-cat "$here/tests/faults.txt" "$here/core/tests/fault.txt" |
-    while IFS='|' read -r name source; do lines "$source" > "$cases/run/fault.$name"; done
-while IFS='|' read -r name reason source; do
-    { echo "$reason"; lines "$source"; } > "$cases/refused/$name"
-done < "$here/tests/refused.txt"
-cp "$here/core/tests/names.mkt" "$cases/run/names"
-# The programs of the core tests, which have little to run.
-for kind in same fault; do
-    while IFS='|' read -r name source; do lines "$source" > "$cases/taken/$kind.$name"; done < "$here/core/tests/$kind.txt"
-done
-sh "$here/core/tests/sweep.sh" "$here/core/tests/sweep.txt" "$cases/taken" "$cases/taken"
+sh "$here/tests/collect.sh" "$seed" "$cases" "$work" "$first" "$generated"
 wait "$tools"
-i=$first
-while [ "$i" -lt $((first + generated)) ]; do
-    for level in 0 1 2; do echo "$i $level" | "$work/generate" > "$cases/generated/$level.$i"; done
-    echo "$i" | "$work/owners" > "$cases/generated/owners.$i"
-    i=$((i + 1))
-done
 
 # The check of a loop measure, apart from complete programs.
 sh "$here/tests/measures.sh" "$seed" "$work/tools" "$work/sweep" > "$work/measures.log" 2>&1 & sweep=$!

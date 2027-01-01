@@ -52,8 +52,8 @@ To replay just these proofs from a trusted local export and its
 [pinned Lean tools](../../lean/lean-toolchain) on PATH.
 
 ```sh
-cargo build --locked -p makotoc -p kamotsu
-export KAMOTSU="$PWD/target/debug/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/native/windows/refine.sh contracts x86_64 --unsigned --mutations \
   --inputs target/windows-inputs/x86_64 --proofs target/windows-proofs/x86_64
 ```
@@ -115,10 +115,11 @@ the chunk bytes from the unique source output. The
 can change which bytes survive a failed write.
 
 With the pinned Lean tools on the path, run these checks from this directory.
-Use Kamotsu and makotoc built together from this checkout.
+Use Kamotsu and makotoc built together from this checkout and export
+`MAKOTO_DRIVER` as in the [portable controls](README.md#portable-self-hosted-controls).
 
 ```sh
-export KAMOTSU="$PWD/../../../target/debug/kamotsu"
+export KAMOTSU="$PWD/../../../target/makoto/bin/kamotsu"
 sh projection/test.sh
 sh core_sources/test.sh
 sh core_links/test.sh
@@ -164,10 +165,10 @@ directory to the Lean host. From the repository root use a fresh compiler
 for the same source revision.
 
 ```sh
-cargo build --locked -p makotoc -p kamotsu
-export KAMOTSU="$PWD/target/debug/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/native/windows/refine.sh reader x86_64 --bound 2 --jobs 3 \
-  --inputs target/windows-reader --makotoc target/debug/makotoc --unsigned \
+  --inputs target/windows-reader --makotoc target/makoto/bin/makotoc --unsigned \
   --output target/windows-proofs/x86_64/reader
 ```
 

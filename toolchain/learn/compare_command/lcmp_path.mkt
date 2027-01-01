@@ -1,0 +1,516 @@
+// Two checked functions run side by side on the same arbitrary inputs.
+//
+// A test of either side splits the inputs, and the two sides meet again at
+// every call, loop and exit. Each split covers all the inputs that it had.
+// Neither side may drop a reachable fault or run past its end. A helper is
+// opaque: its complete inputs have to agree, then both sides get the same
+// arbitrary answer. Nothing about its body is used.
+use bdd::ONE;
+use bdd::ZERO;
+use core_ids::ARG_CONST;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::CALLEE_FN;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::LOCALDECL_TY;
+use core_ids::LOOPJUMP_DEPTH;
+use core_ids::PARAMMODE_REF;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAMMODE_VALUE;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PATTERNBIND_BINDS;
+use core_ids::PATTERNBIND_VARIANT;
+use core_ids::PATTERN_BIND;
+use core_ids::PATTERN_BOOL;
+use core_ids::PATTERN_INT;
+use core_ids::PATTERN_NONE;
+use core_ids::PATTERN_SOME;
+use core_ids::PATTERN_VARIANT;
+use core_ids::PATTERN_WILDCARD;
+use core_ids::PROGRAM_FNS;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::SWITCHARM_BODY;
+use core_ids::SWITCHARM_PATTERN;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use lcmp_order::Order;
+use lcmp_sym::Cx;
+use lcmp_sym::Frame;
+
+// How a path goes on. A jump names the loop that it leaves by its distance.
+pub const NEXT: u64 = 0;
+pub const BREAK: u64 = 1;
+pub const CONTINUE: u64 = 2;
+pub const RETURN: u64 = 3;
+
+#[derive(Copy)]
+pub struct Path { pub left: Frame, pub right: Frame, pub cost: [u64; 14], pub live: usize, pub flow: u64, pub a: u64, pub b: u64 }
+
+pub fn side(t: &Path, i: usize) -> Frame { if i == 0 { t.left } else { t.right } }
+pub fn put_side(t: &mut Path, i: usize, f: Frame) { if i == 0 { t.left = f; } else { t.right = f; } }
+
+const COST: usize = 10;
+const REST: usize = 24;
+const ROW: usize = 28;
+
+// Paths in lists. A path is in one list at a time, by its number plus one.
+pub struct Pool { cells: Vec<u64>, next: Vec<usize>, previous: Vec<usize>, free: usize }
+
+#[derive(Copy)]
+pub struct List { pub head: usize, tail: usize, pub count: usize }
+
+pub fn pool() -> Pool uses alloc { Pool { cells: vec_new(), next: vec_new(), previous: vec_new(), free: 0 } }
+pub fn empty() -> List { List { head: 0, tail: 0, count: 0 } }
+
+pub fn at(p: &Pool, id: usize) -> Path {
+    let at = (id-1)*ROW;
+    let left = lcmp_sym::unpack(&p.cells[at..at+lcmp_sym::PACKED]);
+    let right = lcmp_sym::unpack(&p.cells[at+lcmp_sym::PACKED..at+2*lcmp_sym::PACKED]);
+    let mut cost = [0u64; 14];
+    for i in 0usize..14 { cost[i] = p.cells[at+COST+i]; }
+    Path { left: left, right: right, cost: cost, live: p.cells[at+REST] as usize, flow: p.cells[at+REST+1], a: p.cells[at+REST+2], b: p.cells[at+REST+3] }
+}
+
+pub fn put(p: &mut Pool, id: usize, t: &Path) {
+    let at = (id-1)*ROW;
+    lcmp_sym::pack(&t.left,&mut p.cells,at);
+    lcmp_sym::pack(&t.right,&mut p.cells,at+lcmp_sym::PACKED);
+    for i in 0usize..14 { p.cells[at+COST+i] = t.cost[i]; }
+    p.cells[at+REST] = t.live as u64;
+    p.cells[at+REST+1] = t.flow;
+    p.cells[at+REST+2] = t.a;
+    p.cells[at+REST+3] = t.b;
+}
+pub fn after(p: &Pool, id: usize) -> usize { p.next[id-1] }
+
+pub fn push(p: &mut Pool, l: &mut List, t: Path) uses alloc {
+    let mut id = p.free;
+    if id != 0 { p.free = p.next[id-1]; } else {
+        for i in 0usize..ROW { append(&mut p.cells,0); }
+        core_types::append_index(&mut p.next,0);
+        core_types::append_index(&mut p.previous,0);
+        id = p.next.len();
+    }
+    put(&mut p,id,&t);
+    p.next[id-1] = 0;
+    p.previous[id-1] = l.tail;
+    if l.tail != 0 { p.next[l.tail-1] = id; } else { l.head = id; }
+    l.tail = id;
+    l.count += 1;
+}
+
+fn release(p: &mut Pool, id: usize) { p.next[id-1] = p.free; p.free = id; }
+
+// The last path, as for a stack.
+pub fn pop(p: &mut Pool, l: &mut List) -> Option<Path> {
+    let id = l.tail;
+    if id == 0 { return None; }
+    let t = at(&p,id);
+    l.tail = p.previous[id-1];
+    if l.tail != 0 { p.next[l.tail-1] = 0; } else { l.head = 0; }
+    l.count -= 1;
+    release(&mut p,id);
+    Some(t)
+}
+
+// The first path, to go through a list in its order.
+pub fn shift(p: &mut Pool, l: &mut List) -> Option<Path> {
+    let id = l.head;
+    if id == 0 { return None; }
+    let t = at(&p,id);
+    l.head = p.next[id-1];
+    if l.head != 0 { p.previous[l.head-1] = 0; } else { l.tail = 0; }
+    l.count -= 1;
+    release(&mut p,id);
+    Some(t)
+}
+
+pub fn extend(p: &mut Pool, l: &mut List, more: List) {
+    if more.count == 0 { return; }
+    p.previous[more.head-1] = l.tail;
+    if l.tail != 0 { p.next[l.tail-1] = more.head; } else { l.head = more.head; }
+    l.tail = more.tail;
+    l.count += more.count;
+}
+
+// The same path with frames of its own for a part of its inputs.
+pub fn fork(c: &mut Cx, t: &Path, live: usize) -> Option<Path> uses alloc {
+    let n = lcmp_sym::weight(&t.left)+lcmp_sym::weight(&t.right);
+    if !lcmp_sym::charge(&mut c,n) { return None; }
+    let left = lcmp_sym::copy(&mut c,t.left);
+    let right = lcmp_sym::copy(&mut c,t.right);
+    Some(Path { left: left, right: right, cost: t.cost, live: live, flow: t.flow, a: t.a, b: t.b })
+}
+
+// ---- Patterns -----------------------------------------------------------------------------------
+
+fn literal(c: &mut Cx, q: &Image, text: u64, v: u64) -> Option<usize> uses alloc {
+    // The program is checked, so the number fits the type. Compare the exact
+    // low bits at that width.
+    let w = lcmp_sym::word_of(&mut c,&q,v)?;
+    let id = text as usize;
+    let number = word::literal(&q.bytes[q.starts[id]..q.starts[id+1]],w.width,w.signed)?;
+    let mut out = ONE;
+    for i in 0usize..w.width {
+        let mut same = w.bits[i];
+        if number.bits[i] == ZERO { same = bdd::invert(&mut c.b,w.bits[i])?; }
+        out = bdd::band(&mut c.b,out,same)?;
+    }
+    Some(out)
+}
+
+// The inputs on which a value has the form of a pattern.
+pub fn matches(c: &mut Cx, q: &Image, pattern: u64, v: u64) -> Option<usize> uses alloc {
+    let k = tag(&q,pattern);
+    let a = payload(&q,pattern);
+    if k == PATTERN_WILDCARD { return Some(ONE); }
+    let form = lcmp_sym::form(&c,v);
+    let u = lcmp_sym::first(&c,v);
+    if form == lcmp_sym::MAYBE {
+        let mut there = k == PATTERN_SOME;
+        if k == PATTERN_BIND {
+            let i = get(&q,a,PATTERNBIND_VARIANT);
+            if i > 1 { return None; }
+            there = i == 1;
+        } else if k != PATTERN_SOME && k != PATTERN_NONE { return None; }
+        if there { return Some(u as usize); }
+        return bdd::invert(&mut c.b,u as usize);
+    }
+    if k == PATTERN_VARIANT || k == PATTERN_BIND {
+        let i = if k == PATTERN_BIND { get(&q,a,PATTERNBIND_VARIANT) } else { a };
+        if form == lcmp_sym::VARIANT { return Some(if i == u { ONE } else { ZERO }); }
+        if form != lcmp_sym::CHOICE { return None; }
+        if i >= (lcmp_sym::size(&c,u)/2) as u64 { return None; }
+        return Some(lcmp_sym::entry(&c,u,2*i as usize) as usize);
+    }
+    if k == PATTERN_BOOL {
+        let on = lcmp_sym::condition(&mut c,&q,v)?;
+        if a == 1 { return Some(on); }
+        return bdd::invert(&mut c.b,on);
+    }
+    if k == PATTERN_INT { return literal(&mut c,&q,a,v); }
+    None
+}
+
+// Enter an arm that some input reaches, with its fields bound.
+pub fn take(c: &mut Cx, q: &Image, f: &mut Frame, arm: u64, v: u64) -> bool uses alloc {
+    let pattern = get(&q,arm,SWITCHARM_PATTERN);
+    let k = tag(&q,pattern);
+    let a = payload(&q,pattern);
+    let form = lcmp_sym::form(&c,v);
+    if k == PATTERN_SOME && a != 0 {
+        let inner = lcmp_sym::second(&c,v);
+        if form != lcmp_sym::MAYBE || inner == 0 || !lcmp_sym::set(&mut c,&f,a-1,inner-1) { return false; }
+    }
+    if k == PATTERN_BIND {
+        let i = get(&q,a,PATTERNBIND_VARIANT);
+        let binds = get(&q,a,PATTERNBIND_BINDS);
+        let mut fields: Vec<u64> = vec_new();
+        let mut l = lcmp_sym::second(&c,v);
+        if form == lcmp_sym::MAYBE {
+            if i != 0 {
+                if l == 0 { return false; }
+                append(&mut fields,l-1);
+            }
+        } else {
+            if form == lcmp_sym::CHOICE {
+                let all = lcmp_sym::first(&c,v);
+                if i >= (lcmp_sym::size(&c,all)/2) as u64 { return false; }
+                l = lcmp_sym::entry(&c,all,2*i as usize+1);
+            } else if form != lcmp_sym::VARIANT { return false; }
+            for j in 0usize..lcmp_sym::size(&c,l) { append(&mut fields,lcmp_sym::entry(&c,l,j)); }
+        }
+        if fields.len() != len(&q,binds) || !lcmp_sym::charge(&mut c,fields.len()) { return false; }
+        for j in 0usize..fields.len() {
+            let to = item(&q,binds,j);
+            if to != 0 { if !lcmp_sym::set(&mut c,&f,to-1,fields[j]) { return false; } }
+        }
+    }
+    lcmp_sym::enter(&mut c,&mut f,get(&q,arm,SWITCHARM_BODY));
+    true
+}
+
+// ---- One side -----------------------------------------------------------------------------------
+
+// A checked index serves reads and loans. Split once here, so that a call can
+// write back to exactly the element that gave its argument. An input that is
+// left over after all elements is a fault.
+fn checked_index(c: &mut Cx, q: &Image, t: &mut Path, p: &mut Pool, pending: &mut List, i: usize, dst: u64, n: usize, v: u64) -> bool uses alloc {
+    let index = match lcmp_sym::word_of(&mut c,&q,v) { Some(w) => w, None => { return false; } };
+    for j in 0usize..n {
+        if !lcmp_sym::charge(&mut c,1) { return false; }
+        let one = match word::constant(j as u128,64,false) { Some(w) => w, None => { return false; } };
+        let same = match word::binary(&mut c.b,core_ids::BINOP_EQ as usize,&index,&one) { Some(w) => w, None => { return false; } };
+        let hit = match bdd::band(&mut c.b,t.live,same.word.bits[0]) { Some(x) => x, None => { return false; } };
+        if hit == ZERO { continue; }
+        let at = lcmp_sym::bits(&mut c,&one);
+        if hit == t.live {
+            let f = side(&t,i);
+            return lcmp_sym::set(&mut c,&f,dst,at);
+        }
+        let mut other = match fork(&mut c,&t,hit) { Some(x) => x, None => { return false; } };
+        let f = side(&other,i);
+        if !lcmp_sym::set(&mut c,&f,dst,at) { return false; }
+        push(&mut p,&mut pending,other);
+        t.live = match bdd::bxor(&mut c.b,t.live,hit) { Some(x) => x, None => { return false; } };
+    }
+    false
+}
+
+fn switch(c: &mut Cx, q: &Image, t: &mut Path, p: &mut Pool, pending: &mut List, i: usize, v: u64, arms: u64) -> bool uses alloc {
+    for j in 0usize..len(&q,arms) {
+        if !lcmp_sym::charge(&mut c,1) { return false; }
+        let arm = item(&q,arms,j);
+        let test = match matches(&mut c,&q,get(&q,arm,SWITCHARM_PATTERN),v) { Some(x) => x, None => { return false; } };
+        let hit = match bdd::band(&mut c.b,t.live,test) { Some(x) => x, None => { return false; } };
+        if hit == ZERO { continue; }
+        if hit == t.live {
+            let mut f = side(&t,i);
+            if !take(&mut c,&q,&mut f,arm,v) { return false; }
+            put_side(&mut t,i,f);
+            return true;
+        }
+        let mut other = match fork(&mut c,&t,hit) { Some(x) => x, None => { return false; } };
+        let mut f = side(&other,i);
+        if !take(&mut c,&q,&mut f,arm,v) { return false; }
+        put_side(&mut other,i,f);
+        push(&mut p,&mut pending,other);
+        t.live = match bdd::bxor(&mut c.b,t.live,hit) { Some(x) => x, None => { return false; } };
+    }
+    false
+}
+
+// The arms of a switch over an option: the one with a value, the other one
+// and the local of the value.
+#[derive(Copy)]
+struct Arms { some: u64, none: u64, bind: u64 }
+
+fn option_arms(q: &Image, arms: u64) -> Option<Arms> {
+    if len(&q,arms) != 2 { return None; }
+    let a = item(&q,arms,0);
+    let b = item(&q,arms,1);
+    let x = get(&q,a,SWITCHARM_PATTERN);
+    let y = get(&q,b,SWITCHARM_PATTERN);
+    let i = tag(&q,x);
+    let j = tag(&q,y);
+    if i == PATTERN_SOME && (j == PATTERN_NONE || j == PATTERN_WILDCARD) {
+        return Some(Arms { some: get(&q,a,SWITCHARM_BODY), none: get(&q,b,SWITCHARM_BODY), bind: payload(&q,x) });
+    }
+    if i == PATTERN_NONE && j == PATTERN_SOME {
+        return Some(Arms { some: get(&q,b,SWITCHARM_BODY), none: get(&q,a,SWITCHARM_BODY), bind: payload(&q,y) });
+    }
+    if i == PATTERN_NONE && j == PATTERN_WILDCARD {
+        return Some(Arms { some: get(&q,b,SWITCHARM_BODY), none: get(&q,a,SWITCHARM_BODY), bind: 0 });
+    }
+    None
+}
+
+fn branch(c: &mut Cx, q: &Image, t: &mut Path, p: &mut Pool, pending: &mut List, i: usize, test: usize, arms: Arms, v: u64) -> bool uses alloc {
+    let yes = match bdd::band(&mut c.b,t.live,test) { Some(x) => x, None => { return false; } };
+    let no = match bdd::bxor(&mut c.b,t.live,yes) { Some(x) => x, None => { return false; } };
+    let mut f = side(&t,i);
+    if yes == ZERO {
+        lcmp_sym::enter(&mut c,&mut f,arms.none);
+        put_side(&mut t,i,f);
+        return true;
+    }
+    if no != ZERO {
+        let mut other = match fork(&mut c,&t,no) { Some(x) => x, None => { return false; } };
+        let mut g = side(&other,i);
+        lcmp_sym::enter(&mut c,&mut g,arms.none);
+        put_side(&mut other,i,g);
+        push(&mut p,&mut pending,other);
+    }
+    t.live = yes;
+    if arms.bind != 0 {
+        let inner = lcmp_sym::second(&c,v);
+        if inner == 0 || !lcmp_sym::set(&mut c,&f,arms.bind-1,inner-1) { return false; }
+    }
+    lcmp_sym::enter(&mut c,&mut f,arms.some);
+    put_side(&mut t,i,f);
+    true
+}
+
+// Run one side up to a call, a loop or an exit and leave that statement
+// pending: when the other side splits, both parts have to see it. 0 is the
+// end of a fragment.
+fn advance(c: &mut Cx, q: &Image, r: &mut Order, t: &mut Path, p: &mut Pool, pending: &mut List, i: usize) -> Option<u64> uses alloc {
+    while lcmp_sym::charge(&mut c,1) {
+        let mut f = side(&t,i);
+        let s = lcmp_sym::next(&c,&q,&mut f);
+        put_side(&mut t,i,f);
+        if s == 0 { return Some(0); }
+        if r.on && r.contracts {
+            let applied = lcmp_contract::apply(&mut c,&q,&mut f,t.live,s)?;
+            if applied {
+                put_side(&mut t,i,f);
+                if !lcmp_order::charge(&mut r,&q,&mut t.cost,i,s) { return None; }
+                continue;
+            }
+        }
+        let k = lcmp_code::kind(&q,s);
+        let a = lcmp_code::body(&q,s);
+        if k == STMTKIND_WHILE || k == STMTKIND_CALL || k == STMTKIND_RETURN || k == STMTKIND_BREAK || k == STMTKIND_CONTINUE { return Some(s); }
+        if !lcmp_order::charge(&mut r,&q,&mut t.cost,i,s) { return None; }
+        lcmp_sym::consume(&mut c,&mut f);
+        put_side(&mut t,i,f);
+        if k == STMTKIND_BOUNDSCHECK {
+            let all = lcmp_sym::load(&c,&q,&f,get(&q,a,STMTBOUNDSCHECK_PLACE))?;
+            if lcmp_sym::form(&c,all) != lcmp_sym::PARTS { return None; }
+            let n = lcmp_sym::size(&c,lcmp_sym::first(&c,all));
+            let v = lcmp_sym::read(&mut c,&q,&f,get(&q,a,STMTBOUNDSCHECK_INDEX))?;
+            let dst = get(&q,a,STMTBOUNDSCHECK_DST);
+            let at = match lcmp_sym::known(&c,v) { Some(x) => x, None => 18446744073709551615usize };
+            if at < n { if !lcmp_sym::set(&mut c,&f,dst,v) { return None; } }
+            else if fixed(&c,v) { return None; }
+            else if !checked_index(&mut c,&q,&mut t,&mut p,&mut pending,i,dst,n,v) { return None; }
+        } else if k == STMTKIND_IF {
+            let v = lcmp_sym::read(&mut c,&q,&f,get(&q,a,STMTIF_COND))?;
+            let test = lcmp_sym::condition(&mut c,&q,v)?;
+            let arms = Arms { some: get(&q,a,STMTIF_THEN_BLOCK), none: get(&q,a,STMTIF_ELSE_BLOCK), bind: 0 };
+            if !branch(&mut c,&q,&mut t,&mut p,&mut pending,i,test,arms,v) { return None; }
+        } else if k == STMTKIND_SWITCH {
+            let v = lcmp_sym::read(&mut c,&q,&f,get(&q,a,STMTSWITCH_SCRUTINEE))?;
+            if lcmp_sym::form(&c,v) == lcmp_sym::MAYBE {
+                let arms = option_arms(&q,get(&q,a,STMTSWITCH_ARMS))?;
+                let test = lcmp_sym::first(&c,v) as usize;
+                if !branch(&mut c,&q,&mut t,&mut p,&mut pending,i,test,arms,v) { return None; }
+            } else if !switch(&mut c,&q,&mut t,&mut p,&mut pending,i,v,get(&q,a,STMTSWITCH_ARMS)) { return None; }
+        } else if !lcmp_sym::step(&mut c,&q,&f,t.live,s) { return None; }
+    }
+    None
+}
+
+fn fixed(c: &Cx, v: u64) -> bool { match lcmp_sym::known(&c,v) { Some(n) => true, None => false } }
+
+// ---- Both sides ---------------------------------------------------------------------------------
+
+fn target(q: &Image, call: u64) -> u64 {
+    let callee = get(&q,call,STMTCALL_CALLEE);
+    if tag(&q,callee) != CALLEE_FN { return 0; }
+    payload(&q,callee)+1
+}
+
+fn accepted(mode: u64, kind: u64) -> bool {
+    (mode == PARAMMODE_REFMUT && kind == ARG_MUT) || (mode == PARAMMODE_REF && kind == ARG_SHARED) || (mode == PARAMMODE_VALUE && kind == ARG_VALUE)
+}
+
+fn remember(list: &mut Vec<u64>, id: u64) uses alloc {
+    for i in 0usize..list.len() { if list[i] == id { return; } }
+    append(&mut list,id);
+}
+
+fn call(c: &mut Cx, q: &Image, t: &mut Path, x: u64, y: u64) -> bool uses alloc {
+    let id = target(&q,x);
+    if id == 0 || id != target(&q,y) { return false; }
+    let f = item(&q,get(&q,q.root,PROGRAM_FNS),(id-1) as usize);
+    let params = get(&q,f,FUNC_PARAMS);
+    let us = get(&q,x,STMTCALL_ARGS);
+    let vs = get(&q,y,STMTCALL_ARGS);
+    if len(&q,us) != len(&q,params) || len(&q,vs) != len(&q,params) { return false; }
+    for i in 0usize..len(&q,params) {
+        let mode = get(&q,item(&q,params,i),PARAM_MODE);
+        let u = item(&q,us,i);
+        let v = item(&q,vs,i);
+        // Two loans of the same constant are equal without its content.
+        if mode == PARAMMODE_REF && tag(&q,u) == ARG_CONST && tag(&q,v) == ARG_CONST {
+            if payload(&q,u) != payload(&q,v) { return false; }
+            continue;
+        }
+        if !accepted(mode,tag(&q,u)) || !accepted(mode,tag(&q,v)) { return false; }
+        let left = match lcmp_sym::argument(&mut c,&q,&t.left,u) { Some(n) => n, None => { return false; } };
+        let right = match lcmp_sym::argument(&mut c,&q,&t.right,v) { Some(n) => n, None => { return false; } };
+        if !lcmp_sym::equal(&mut c,&q,t.live,left,right,lcmp_sym::NESTING) { return false; }
+    }
+    // Everything was read before the first write. The loans of a checked
+    // call are apart, also those of two fields of one record.
+    for i in 0usize..len(&q,params) {
+        let one = item(&q,params,i);
+        if get(&q,one,PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let ty = get(&q,item(&q,get(&q,f,FUNC_LOCALS),get(&q,one,PARAM_LOCAL) as usize),LOCALDECL_TY);
+        let post = match lcmp_sym::arbitrary(&mut c,&q,ty) { Some(n) => n, None => { return false; } };
+        if !lcmp_sym::write(&mut c,&q,&t.left,payload(&q,item(&q,us,i)),post) { return false; }
+        if !lcmp_sym::write(&mut c,&q,&t.right,payload(&q,item(&q,vs,i)),post) { return false; }
+    }
+    let answer = match lcmp_sym::arbitrary(&mut c,&q,get(&q,f,FUNC_RET)) { Some(n) => n, None => { return false; } };
+    let a = get(&q,x,STMTCALL_DST);
+    let b = get(&q,y,STMTCALL_DST);
+    if a != 0 { if !lcmp_sym::set(&mut c,&t.left,a-1,answer) { return false; } }
+    lcmp_sym::consume(&mut c,&mut t.left);
+    if b != 0 { if !lcmp_sym::set(&mut c,&t.right,b-1,answer) { return false; } }
+    lcmp_sym::consume(&mut c,&mut t.right);
+    c.calls += 1;
+    remember(&mut c.helpers,id-1);
+    true
+}
+
+fn returned(c: &mut Cx, q: &Image, t: &mut Path, x: u64, y: u64) -> bool uses alloc {
+    let u = get(&q,x,STMTRETURN_VALUE);
+    let v = get(&q,y,STMTRETURN_VALUE);
+    if (u == 0) != (v == 0) { return false; }
+    let mut left = lcmp_sym::UNIT;
+    let mut right = lcmp_sym::UNIT;
+    if u != 0 {
+        left = match lcmp_sym::read(&mut c,&q,&t.left,u-1) { Some(n) => n, None => { return false; } };
+        right = match lcmp_sym::read(&mut c,&q,&t.right,v-1) { Some(n) => n, None => { return false; } };
+    }
+    t.flow = RETURN;
+    t.a = left;
+    t.b = right;
+    true
+}
+
+// Run both sides to an exit or to a pair of loops. The answer is whether
+// there are loops, which are then in `a` and `b`.
+pub fn drive(c: &mut Cx, q: &Image, r: &mut Order, t: &mut Path, p: &mut Pool, pending: &mut List) -> Option<bool> uses alloc {
+    while t.flow == NEXT {
+        let x = advance(&mut c,&q,&mut r,&mut t,&mut p,&mut pending,0)?;
+        let y = advance(&mut c,&q,&mut r,&mut t,&mut p,&mut pending,1)?;
+        if x == 0 && y == 0 { return Some(false); }
+        if x == 0 || y == 0 { return None; }
+        let k = lcmp_code::kind(&q,x);
+        let j = lcmp_code::kind(&q,y);
+        if k == STMTKIND_WHILE && j == STMTKIND_WHILE { t.a = x; t.b = y; return Some(true); }
+        // Seen again after a split, a call or an exit counts once.
+        if !lcmp_order::charge(&mut r,&q,&mut t.cost,0,x) || !lcmp_order::charge(&mut r,&q,&mut t.cost,1,y) || k != j { return None; }
+        let a = lcmp_code::body(&q,x);
+        let b = lcmp_code::body(&q,y);
+        if k == STMTKIND_CALL { if !call(&mut c,&q,&mut t,a,b) { return None; } }
+        else if k == STMTKIND_RETURN { if !returned(&mut c,&q,&mut t,a,b) { return None; } }
+        else if k == STMTKIND_BREAK || k == STMTKIND_CONTINUE {
+            let depth = get(&q,a,LOOPJUMP_DEPTH);
+            if depth != get(&q,b,LOOPJUMP_DEPTH) { return None; }
+            t.flow = if k == STMTKIND_BREAK { BREAK } else { CONTINUE };
+            t.a = depth;
+        } else { return None; }
+    }
+    Some(false)
+}

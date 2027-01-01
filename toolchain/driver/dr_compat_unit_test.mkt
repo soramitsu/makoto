@@ -1,0 +1,312 @@
+// Cases of `kamotsu compat` that no pair of packages reaches.
+//   dr_compat_unit_test KERNEL DIRECTORY [CASE]
+// KERNEL is the arithmetic checker. DIRECTORY has the cases with given values,
+// see dr_compat_unit_values, and core.json, the checked program
+//   type R = bool where true;
+//   fn touch(xs: &mut R) {}
+//   fn id(x: u64) -> u64 requires x < 10 ensures result == x { x }
+// with `touch` and `id` as its functions 5 and 6. The answer has a line for
+// each case, `NAME ok` or `NAME: WHAT IS WRONG`. CASE runs only one of the
+// cases with given values.
+use cert_text::copy;
+use dr_compat_phase::Phase;
+use np_audited::Kernel;
+use np_compute::Rules;
+use ob_compat::Context;
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_FACTS;
+use ob_items::OB_WHAT;
+use ob_items::Obligations;
+use ob_world::name_text;
+
+// The budget of the reference interpreter, crates/makoto-interp/src/lib.rs
+// of revision 48cecfbf.
+const STEPS: u64 = 10000000;
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+fn argument(i: usize) -> Vec<u8> uses alloc, env {
+    let mut words = [0u8; 4096];
+    let n = os_arg(i, &mut words);
+    if n < 0 { return vec_new(); }
+    copy(&words[0..n as usize])
+}
+
+// `text` with `other` in place of the first `part`, or empty.
+fn replaced(text: &[u8], part: &[u8], other: &[u8]) -> Vec<u8> uses alloc {
+    let mut at = 0usize;
+    while at + part.len() <= text.len() {
+        if is(&text[at..at + part.len()], &part) {
+            let mut out = copy(&text[0..at]);
+            cert_text::put(&mut out, &other);
+            cert_text::put(&mut out, &text[at + part.len()..text.len()]);
+            return out;
+        }
+        at += 1;
+    }
+    vec_new()
+}
+
+fn context(core: &[u8], line: &[u8], why: &mut Vec<u8>) -> Option<Context> uses alloc {
+    ob_compat::build(&core, b"main fixture\n", &core, b"main fixture\n", &line, 1, &mut why)
+}
+
+// ---- A stop of the checker ----------------------------------------------------
+
+// What the driver reads about the first result.
+fn read(some: &pv_lean::Results) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let n = dr_compat_phase::outcome(&mut d, &some, 0);
+    let digest = cert_value::text(&d, cert_value::find(&d, n, b"evidence"));
+    if digest.len() > 0 { return copy(b"accepted"); }
+    let message = cert_value::text(&d, cert_value::find(&d, n, b"message"));
+    if dr_compat_cert::undecided(&d, n) { return cert_text::fill(b"undecided: {}", &message, b"", b""); }
+    cert_text::fill(b"refused: {}", &message, b"", b"")
+}
+
+fn replay(k: &mut Kernel, c: &mut Context, r: &Rules, o: &Obligations, p: &mut Phase, object: &[u8]) -> Vec<u8> uses alloc, io {
+    let mut some = pv_lean::results();
+    dr_compat_phase::replay(&mut k, &mut c.w, &r, &o, &mut p, 0, &object, &mut some);
+    read(&some)
+}
+
+// The evidence with zero for every weight.
+fn weightless(object: &[u8]) -> Vec<u8> uses alloc {
+    let mark = b"\"weights\":";
+    let mut from = 0usize;
+    while from + mark.len() < object.len() && !is(&object[from..from + mark.len()], &mark) { from += 1; }
+    let mut out = copy(&object[0..from]);
+    let mut number = false;
+    for i in from..object.len() {
+        let digit = object[i] >= 48 && object[i] <= 57;
+        if digit && !number { cert_text::byte(&mut out, 48); }
+        if !digit { cert_text::byte(&mut out, object[i]); }
+        number = digit;
+    }
+    out
+}
+
+fn expect(got: &[u8], wanted: &[u8]) -> Vec<u8> uses alloc {
+    if is(&got, &wanted) { return vec_new(); }
+    cert_text::fill(b"`{}`, and not `{}`", &got, &wanted, b"")
+}
+
+// compat/proof.rs, supplied_evidence_retains_kernel_resource_stops
+fn stop(k: &mut Kernel, core: &[u8]) -> Vec<u8> uses alloc, env, fs, io, time {
+    let kinds = [pv_lean::INCONCLUSIVE, pv_lean::REJECTED, pv_lean::NO_EVIDENCE];
+    for i in 0usize..3 {
+        let mut some = pv_lean::results();
+        pv_lean::open(&mut some, kinds[i], b"K0205 kernel detail", b"");
+        let got = read(&some);
+        let mut wanted = copy(b"refused: kernel detail");
+        if i == 0 { cert_text::reset(&mut wanted, b"undecided: kernel detail"); }
+        let one = expect(&got, &wanted);
+        if one.len() > 0 { return one; }
+    }
+    if k.x.max_steps != STEPS { return copy(b"another budget of steps"); }
+    let mut why: Vec<u8> = vec_new();
+    let mut c = match context(&core, b"fixture\tmain\tid\tfunction\t\tfn 6\tfn 6\n", &mut why) { Some(made) => made, None => { return why; }, };
+    let r = match np_compute::rules(&mut c.w, &c.goals) { Some(made) => made, None => { return copy(b"no rules"); }, };
+    let o = dr_compat_unit_values::goals(&c);
+    let build = [48u8; 64];
+    let mut p = match dr_compat_phase::phase(&mut c.w, &o, &build) { Some(made) => made, None => { return copy(b"no phase"); }, };
+    let mut some = pv_lean::results();
+    dr_compat_phase::produce(&mut k, &mut c.w, &r, &o, &mut p, 0, &mut some);
+    let found = read(&some);
+    let first = expect(&found, b"accepted");
+    if first.len() > 0 { return first; }
+    let object = cert_text::entry(&some.objects, 0);
+    k.x.max_steps = 10;
+    let halted = replay(&mut k, &mut c, &r, &o, &mut p, &object);
+    k.x.max_steps = STEPS;
+    let second = expect(&halted, b"undecided: the arithmetic checker reached no verdict within its limits");
+    if second.len() > 0 { return second; }
+    let again = replay(&mut k, &mut c, &r, &o, &mut p, &object);
+    let third = expect(&again, b"accepted");
+    if third.len() > 0 { return third; }
+    let changed = weightless(&object);
+    let denied = replay(&mut k, &mut c, &r, &o, &mut p, &changed);
+    expect(&denied, b"refused: Makoto rejected the arithmetic witness")
+}
+
+// ---- A refined sequence behind a mutable reference ------------------------------
+
+// ukehi compat/goals_tests.rs, refined_sequence_referents_keep_the_length_frame
+// The language refines scalars only. Core has other bases as well.
+fn sequence(core: &[u8], base: &[u8]) -> Vec<u8> uses alloc {
+    let own = replaced(&core, b"\"base\":\"Bool\"", &base);
+    if own.len() == 0 { return copy(b"the program has no refinement of a Boolean"); }
+    let mut why: Vec<u8> = vec_new();
+    let mut c = match context(&own, b"fixture\tmain\ttouch\tfunction\t\tfn 5\tfn 5\n", &mut why) { Some(made) => made, None => { return why; }, };
+    for n in 0usize..c.goals.list.len() / OB {
+        let what = name_text(&c.w, c.goals.list[OB * n + OB_WHAT]);
+        if c.entries[ob_compat::ROW * n + ob_compat::ROW_RULE] != ob_compat::R_OUTCOME || !is(&what, b"OLD referent 1 keeps its length") { continue; }
+        let bs = ob_goals::oldest_first(&c.w, c.goals.list[OB * n + OB_BINDERS]);
+        if bs.len() != 3 { return copy(b"the goal does not have three variables"); }
+        let first = c.w.heap[bs[0] as usize + 1];
+        let last = c.w.heap[bs[2] as usize + 1];
+        let x = ob_term::var(first, &mut c.w.t);
+        let y = ob_term::var(last, &mut c.w.t);
+        let a = ob_term::seq_len(y, &mut c.w.t);
+        let b = ob_term::seq_len(x, &mut c.w.t);
+        let frame = ob_term::eq(a, b, &mut c.w.t);
+        if c.goals.list[OB * n + OB_CLAIM] != frame { return copy(b"the claim is not the frame"); }
+        let hs = ob_goals::oldest_first(&c.w, c.goals.list[OB * n + OB_FACTS]);
+        let mut known = false;
+        for i in 0usize..hs.len() {
+            let origin = name_text(&c.w, c.w.heap[hs[i] as usize + 2]);
+            if c.w.heap[hs[i] as usize + 1] == frame && is(&origin, b"NEW referent 1 keeps its length") { known = true; }
+        }
+        if !known { return copy(b"the frame of NEW is not a premise"); }
+        let vs = dr_compat_refute::variables(&c, n);
+        if dr_compat_refute::part(&c, vs[2], ob_compat::V_GUARD + 1) != frame { return copy(b"the final value is not guarded by the frame"); }
+        return vec_new();
+    }
+    copy(b"no goal preserves the length")
+}
+
+fn sequences(core: &[u8]) -> Vec<u8> uses alloc {
+    let one = sequence(&core, b"\"base\":{\"Slice\":\"Bool\"}");
+    if one.len() > 0 { return one; }
+    sequence(&core, b"\"base\":{\"Array\":[\"Bool\",2]}")
+}
+
+// ---- The closed goal ------------------------------------------------------------
+
+fn fact(c: &mut Context, before: u64, term: u64) -> u64 uses alloc {
+    let origin = ob_term::name(b"wf", &mut c.w.t);
+    let one = [before, term, origin];
+    ob_world::cell(&mut c.w, &one)
+}
+
+// ukehi compat/refute.rs, closes_in_order_and_substitutes_by_identity_under_quantifiers
+fn closing(core: &[u8]) -> Vec<u8> uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    let mut c = match context(&core, b"fixture\tmain\tid\tfunction\t\tfn 6\tfn 6\n", &mut why) { Some(made) => made, None => { return why; }, };
+    let r = match np_compute::rules(&mut c.w, &c.goals) { Some(made) => made, None => { return copy(b"no rules"); }, };
+    if c.entries[ob_compat::ROW_RULE] != ob_compat::R_PRECONDITION { return copy(b"the first goal is not the precondition"); }
+    let bs = ob_goals::oldest_first(&c.w, c.goals.list[OB_BINDERS]);
+    if bs.len() != 1 { return copy(b"the precondition does not have one variable"); }
+    // Another variable with the name of the first one.
+    let outer = c.w.heap[bs[0] as usize + 1];
+    let carrier = c.w.heap[bs[0] as usize + 2];
+    let name = c.w.t.spelling[outer as usize] - 2;
+    let inner = ob_term::binder_named(name, &mut c.w.t);
+    if inner == outer || c.w.t.spelling[inner as usize] != c.w.t.spelling[outer as usize] { return copy(b"the two variables do not share a name"); }
+    let zero = ob_term::int_text(b"0", &mut c.w.t);
+    let most = ob_term::int_text(b"18446744073709551615", &mut c.w.t);
+    let x = ob_term::var(outer, &mut c.w.t);
+    let y = ob_term::var(inner, &mut c.w.t);
+    let low = ob_term::le(zero, x, &mut c.w.t);
+    let high = ob_term::le(x, most, &mut c.w.t);
+    let head = fact(&mut c, 0, low);
+    let both = fact(&mut c, head, high);
+    c.goals.list[OB_FACTS] = both;
+    let equal = ob_term::eq(y, x, &mut c.w.t);
+    c.goals.list[OB_CLAIM] = ob_term::mk3(ob_term::FORALL, inner, carrier, equal, &mut c.w.t);
+    let before = match ob_compat::program(&c) { Some(words) => words, None => { return copy(b"no comparison program"); }, };
+    let mut d = cert_value::new();
+    let tuple = cert_value::array(&mut d);
+    let mut lines: Vec<u8> = vec_new();
+    let mut empty = false;
+    match dr_compat_refute::refute(&mut c, &r, 0, &d, tuple, &mut lines) { Some(_) => { empty = true; }, None => {}, }
+    if empty { return copy(b"no value is a counterexample"); }
+    let count = expect(&lines, b"expected 1 bindings, received 0");
+    if count.len() > 0 { return count; }
+    cert_value::push_text(&mut d, tuple, b"18446744073709551615");
+    let closed = match dr_compat_refute::refute(&mut c, &r, 0, &d, tuple, &mut lines) { Some(made) => made, None => { return lines; }, };
+    let after = match ob_compat::program(&c) { Some(words) => words, None => { return copy(b"no comparison program"); }, };
+    if !is(&before, &after) { return copy(b"the comparison program is another one"); }
+    if closed.list.len() != OB { return copy(b"there is not one closed goal"); }
+    if closed.list[OB_BINDERS] != 0 || closed.list[OB_FACTS] != 0 { return copy(b"the closed goal has variables or premises"); }
+    let a = ob_term::le(zero, most, &mut c.w.t);
+    let b = ob_term::le(most, most, &mut c.w.t);
+    let same = ob_term::eq(y, most, &mut c.w.t);
+    let all = ob_term::mk3(ob_term::FORALL, inner, carrier, same, &mut c.w.t);
+    let denied = ob_term::not(all, &mut c.w.t);
+    let parts = [a, b, denied];
+    let wanted = ob_term::conj_keep(&parts, &mut c.w.t);
+    if closed.list[OB_CLAIM] != wanted { return copy(b"the closed claim is another one"); }
+    let text = match ob_goals::goal_statement(&mut c.w, &closed, 0) { Some(made) => made, None => { return copy(b"the closed claim has no text"); }, };
+    if text.len() == 0 { return copy(b"the closed claim has an empty text"); }
+    if ob_compat::is_preservation(ob_compat::R_REFUTATION) { return copy(b"a closed goal can be refuted again"); }
+    vec_new()
+}
+
+// ---- The rules ------------------------------------------------------------------
+
+// ukehi compat/goals_tests.rs, only_ensures_equivalence_reports_narrowing. The
+// driver finds the narrowed guarantees by this name.
+fn kinds() -> Vec<u8> uses alloc {
+    let all = b"precondition outcome ensures_equivalence spec_domain spec_equality spec_result type_correspondence sealed_example definedness refutation";
+    let public = b"yes yes no yes yes no yes yes no no";
+    let mut narrowing = 0usize;
+    for k in 0usize..10 {
+        let mut own: Vec<u8> = vec_new();
+        ob_compat::rule_name(k as u64, &mut own);
+        let named = cert_text::word(&all, k);
+        let one = expect(&own, &named);
+        if one.len() > 0 { return one; }
+        let answer = cert_text::word(&public, k);
+        if ob_compat::is_preservation(k as u64) != is(&answer, b"yes") { return cert_text::fill(b"{} has the other answer", &own, b"", b""); }
+        if dr_compat_cert::narrows(&own) { narrowing += 1; if k as u64 != ob_compat::R_ENSURES { return cert_text::fill(b"{} narrows", &own, b"", b""); } }
+    }
+    if narrowing == 1 { vec_new() } else { copy(b"no rule narrows") }
+}
+
+// ---- Two valid certificates ------------------------------------------------------
+
+// sources/commands.rs, the first half of
+// a_label_error_stops_and_an_unfrozen_side_is_unchecked
+fn conflict() -> Vec<u8> uses alloc {
+    let mut v = dr_compat_cert::verdicts();
+    dr_compat_cert::hear(&mut v, b"compatible", b"one");
+    dr_compat_cert::hear(&mut v, b"compatible", b"two");
+    let agreed = dr_compat_cert::conflict(&v);
+    if agreed.len() > 0 { return copy(b"two equal verdicts are a conflict"); }
+    if !is(&v.label, b"certified_compatible") || !is(&v.certificate, b"one") { return copy(b"the first certificate does not count"); }
+    dr_compat_cert::hear(&mut v, b"incompatible", b"three");
+    let words = dr_compat_cert::conflict(&v);
+    let one = expect(&words, b"conflicting valid verdicts");
+    if one.len() > 0 { return one; }
+    let mut u = dr_compat_cert::verdicts();
+    dr_compat_cert::hear(&mut u, b"incompatible", b"one");
+    dr_compat_cert::hear(&mut u, b"compatible", b"two");
+    let turned = dr_compat_cert::conflict(&u);
+    expect(&turned, b"conflicting valid verdicts")
+}
+
+fn told(name: &[u8], problem: &[u8]) -> bool uses io {
+    print_bytes(&name);
+    if problem.len() == 0 { print_bytes(b" ok\n"); return true; }
+    print_bytes(b": ");
+    print_bytes(&problem);
+    print_bytes(b"\n");
+    false
+}
+
+fn main() -> u8 uses alloc, env, fs, io, time {
+    let one = argument(1);
+    let two = argument(2);
+    let program = match std::file_snapshot::read(&one, 268435456) { Ok(data) => data, Err(_) => { eprint_bytes(b"cannot read KERNEL\n"); return 2; }, };
+    let only = argument(3);
+    if only.len() > 0 { return if dr_compat_unit_values::cases(&two, &only) { 0 } else { 1 }; }
+    let place = cert_text::fill(b"{}/core.json", &two, b"", b"");
+    let mut core = match std::file_snapshot::read(&place, 268435456) { Ok(data) => data, Err(_) => { eprint_bytes(b"cannot read core.json\n"); return 2; }, };
+    while core.len() > 0 && core[core.len() - 1] == 10 { let last = core.len() - 1; let _end = vec_remove(&mut core, last); }
+    let mut k = match np_audited::kernel(&program) { Some(made) => made, None => { eprint_bytes(b"KERNEL is not the audited checker\n"); return 2; }, };
+    let a = stop(&mut k, &core);
+    let b = sequences(&core);
+    let c = closing(&core);
+    let d = conflict();
+    let e = kinds();
+    let mut good = told(b"stop", &a);
+    if !told(b"sequence", &b) { good = false; }
+    if !told(b"closing", &c) { good = false; }
+    if !told(b"conflict", &d) { good = false; }
+    if !told(b"rules", &e) { good = false; }
+    if !dr_compat_unit_values::cases(&two, b"") { good = false; }
+    if good { 0 } else { 1 }
+}

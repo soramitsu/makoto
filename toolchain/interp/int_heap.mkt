@@ -302,6 +302,30 @@ pub fn slice(h: &mut Heap, d: u64, a: usize, b: usize, extra: usize) -> u64 uses
     new
 }
 
+// An owned snapshot of a checked array or Vec window. A whole sequence
+// can share its block until a writer calls own. Only VECTOR observes the
+// capacity in EXTRA, and even a reserved empty Vec gives the empty array.
+pub fn read_slice(h: &mut Heap, d: u64, a: usize, b: usize) -> V uses alloc {
+    if a == b { return plain(ARRAY); }
+    if a == 0 && b == len(&h,d) {
+        let v = V { t: ARRAY, d: d };
+        retain(&mut h,v);
+        return v;
+    }
+    V { t: ARRAY, d: slice(&mut h,d,a,b,0) }
+}
+
+// Specification sequences only. A shrinking sequence copies at most
+// geometrically smaller blocks. Avoid retaining a large block for a
+// small result, or a chain of descriptors for nested subranges.
+pub fn spec_range(h: &mut Heap, v: V, a: usize, b: usize) -> V uses alloc {
+    let n = b-a;
+    if n < 16 || n == len(&h,v.d) { return read_slice(&mut h,v.d,a,b); }
+    let base = if is_view(&h,v.d) { h.cells[(v.d as usize)+HEAD+1] } else { v.d };
+    if n < len(&h,base)/2 { return read_slice(&mut h,v.d,a,b); }
+    subrange(&mut h,v,a,b)
+}
+
 // The caller gives up its reference and receives one to a block that
 // nothing else refers to.
 pub fn own(h: &mut Heap, v: V) -> V uses alloc {

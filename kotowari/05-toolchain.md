@@ -1833,7 +1833,7 @@ The emitter is kept small enough to inspect, and obeys:
 - **Byte ranges.** A release library can skip the common prefix of two byte
   streams before the loop that compares them. The streams can be ranges of one
   buffer, or of slices, arrays and vectors in local values and struct fields.
-  The [analysis](../crates/makoto-cgen/src/stream_prefix.rs) evaluates one
+  The [analysis](../toolchain/cgen/cg_skip.mkt) evaluates one
   iteration for two equal bytes. That iteration may only move each cursor by one.
   It must test at least one limit. Each test besides the one of the two bytes must
   compare values of an unsigned 64-bit type whose distance falls by one per
@@ -1917,7 +1917,7 @@ The emitter is kept small enough to inspect, and obeys:
   original evaluation order.
 - **Cursor bounds.** Release C can also check a subscript once at the entry when its
   check depends on the data of earlier iterations. The
-  [analysis](../crates/makoto-cgen/src/cursor_bounds.rs) follows each path through an
+  [analysis](../toolchain/cgen/cg_cursor.mkt) follows each path through an
   iteration without nested loops and applies to borrowed slices. The middle of a halved
   search interval stays below the end of the interval, so the first end has to fit the
   slice. The subscript can add a fixed offset and scale the middle by a constant. A cursor
@@ -1959,7 +1959,7 @@ The emitter is kept small enough to inspect, and obeys:
   [Scheduling proofs](../formal/lean/Makoto/NativeLoops.lean) · [Checked-map proof](../formal/lean/audit/ParallelMap.lean) · [Chunk arithmetic proof](../formal/lean/audit/ParallelChunkWords.lean)
 - **Borrowed tree folds.** In 0.2, checked and release C can use a continuation
   stack for a total function with a shared record argument, a `u64` measure
-  argument and a scalar result. The [analysis](../crates/makoto-cgen/src/fold_stack.rs)
+  argument and a scalar result. The [analysis](../toolchain/cgen/cg_fold.mkt)
   checks for direct calls on boxed children, scalar locals, immutable bindings,
   exhaustive branches and no other calls or loops. It computes the locals
   needed after each call. The generated code saves those values and the

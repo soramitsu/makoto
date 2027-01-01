@@ -1,0 +1,74 @@
+// Native measurements use the interpreter's answers for each function.
+// An approximate model can disagree with its teacher on a measured row.
+// The caller has already admitted the candidate and checked the teacher's
+// identity, so warm starts can reuse their original selection observations.
+use cert_text::put;
+use image::Image;
+use int_state::Exec;
+use lbench_cases::Cases;
+
+fn results(x: &mut Exec, p: &Image, fid: usize, args: &[u64], width: usize,
+           out: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let none: [u64; 0] = [];
+    for i in 0usize..args.len()/width {
+        int_state::reset(&mut x);
+        let frame = int_run::prepare(&mut x,&p,fid as u64,&args[i*width..(i+1)*width],&none,&mut problem);
+        if frame == 0 { return false; }
+        let returned = int_run::call(&mut x,&p,frame,true);
+        if x.stop == int_state::INTERNAL || x.stop == int_state::IO {
+            if x.stop == int_state::INTERNAL { put(&mut problem,b"internal interpreter error: "); }
+            else { put(&mut problem,b"console I/O: "); }
+            put(&mut problem,&x.stop_text);
+            return false;
+        }
+        if !returned || !int_run::passed(&x) || x.unknown != 0 || x.undecided.len() != 0 || x.dropped != 0 {
+            let functions = image::get(&p,p.root,core_ids::PROGRAM_FNS);
+            int_state::item_name(&p,image::item(&p,functions,fid),&mut problem);
+            put(&mut problem,b" failed on native benchmark input");
+            return false;
+        }
+        // reset releases the interpreter's reference on the next row.
+        let v = x.returned;
+        int_heap::retain(&mut x.h,v);
+        lbench_cases::push_value(&mut out,v);
+    }
+    true
+}
+
+fn measure(x: &mut Exec, p: &Image, a: usize, b: usize, c: &mut Cases, rows: usize,
+           observed: bool, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let width = 2*c.arity;
+    let supplied = if observed { 2*rows } else { 0usize };
+    if c.state || width == 0 || rows == 0 || c.args.len() != rows*width
+        || c.teacher.len() != supplied || c.candidate.len() != 0 {
+        put(&mut problem,b"invalid native benchmark rows");
+        return false;
+    }
+    // As in a native run, no contracts execute inside either timed body.
+    let checked = x.check;
+    x.check = false;
+    let ready = observed || results(&mut x,&p,a,&c.args,width,&mut c.teacher,&mut problem);
+    let ok = ready && results(&mut x,&p,b,&c.args,width,&mut c.candidate,&mut problem);
+    x.check = checked;
+    ok
+}
+
+pub fn numeric(x: &mut Exec, p: &Image, f: &lnum_fit::Fit, a: usize, b: usize, c: &mut Cases,
+               problem: &mut Vec<u8>) -> bool uses alloc,io {
+    if f.rows.width == 0 || f.rows.cells.len()%f.rows.width != 0 {
+        put(&mut problem,b"invalid native benchmark rows");
+        return false;
+    }
+    let rows = lnum_fit::picks(&f);
+    for i in 0usize..rows.len() {
+        lnum_fit::arguments(&mut x.h,&p,a,&f,rows[i],&mut c.args);
+    }
+    measure(&mut x,&p,a,b,&mut c,rows.len(),false,&mut problem)
+}
+
+pub fn warm(x: &mut Exec, p: &Image, f: &lwarm_fit::Warm, a: usize, b: usize, c: &mut Cases,
+            problem: &mut Vec<u8>) -> bool uses alloc,io {
+    lwarm_fit::cases(&mut x.h,&f,&p,a,&mut c);
+    let rows = lbench_cases::count(&c);
+    measure(&mut x,&p,a,b,&mut c,rows,true,&mut problem)
+}

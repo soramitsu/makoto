@@ -1,10 +1,12 @@
 use call_batches::call_inventory;
 use call_transcript::call_summary;
 use sources::call_inputs;
+use sources::call_production;
 use std::json_value::member_offsets;
 use obligations::inventory;
 use goal_transcript::agreement;
 use sources::goal_inputs;
+use sources::goal_production;
 use std::source_text::words;
 use full::survey;
 use batches::census;
@@ -13,7 +15,6 @@ use sources::extended;
 use transcript::validate;
 use std::file_tree::files;
 use std::bytes::find;
-use std::json_order::sorted_ascii;
 use std::json_value::array_offsets;
 use std::json_value::string;
 use std::json::item;
@@ -25,6 +26,7 @@ use files::token;
 use aggregate::measure;
 use control::coverage;
 use sources::inputs;
+use sources::production;
 use std::byte_fields::word;
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
@@ -33,9 +35,9 @@ use std::byte_writer::number;
 use std::byte_writer::finish;
 use std::bytes::equal;
 use std::bytes::concat;
-use std::file_snapshot::read;
 use std::json::field;
 use std::json_lines::strings;
+use std::bytes::starts_with;
 use std::json_members::object;
 use std::json_members::add;
 use std::json_text::compact;
@@ -43,13 +45,63 @@ use std::json_text::indented;
 use std::json_value::unsigned;
 use std::sha256::hex;
 
-fn pinned(report: &[u8], data: bool) -> bool uses alloc {
+// A report has two parts. `report` is what the proofs and the comparisons
+// gave for the programs, and its compact text has one of these digests.
+// `production` measures the observer that ran, which may change while the
+// programs and their results stay the same.
+fn pinned(report: &[u8], name: &[u8]) -> bool uses alloc {
     let hash = hex(&report);
-    if data {
-        equal(&hash,b"469c7e720397991bc8aee8b087f27f03b49f8791a1b0318c881bd6978ddd4513")
-    } else {
-        equal(&hash,b"d04ecfbc5c553567e668c7d0972ba74679eb295b812ebab9bc8a955890b36e80")
-    }
+    if equal(&name,b"control") { return equal(&hash,b"f14116ba165dfcec0d80944e2c91c4c5a73a26912dfe3f4fac605c83605565ee"); }
+    if equal(&name,b"data") { return equal(&hash,b"99bc86db6e2fe728e90a66708b3d4e0b020a2b4170fe15059e13af6e18681424"); }
+    if equal(&name,b"full") { return equal(&hash,b"30332a0377ef4dbe8732e612a0cc91566b24f559ee8127219c52fa7b140161b7"); }
+    if equal(&name,b"static") { return equal(&hash,b"56e2fcdf1edfd3093d3cbaed590e7afbb85b981599bb53027cb5c01ee1bd1146"); }
+    if equal(&name,b"goals") { return equal(&hash,b"PIN-GOALS"); }
+    if equal(&name,b"values") { return equal(&hash,b"PIN-VALUES"); }
+    if equal(&name,b"loans") { return equal(&hash,b"PIN-LOANS"); }
+    if equal(&name,b"slices") { return equal(&hash,b"PIN-SLICES"); }
+    equal(&name,b"vectors") && equal(&hash,b"PIN-VECTORS")
+}
+
+fn is_family(name: &[u8]) -> bool {
+    equal(&name,b"values") || equal(&name,b"loans") || equal(&name,b"slices") || equal(&name,b"vectors")
+}
+
+fn assembled(report: &[u8], production: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"production",&production,false)?;
+    add(&mut fields,b"report",&report,false)?;
+    let doc = object(&fields)?;
+    let pretty = indented(&doc,2)?;
+    concat(&pretty,b"\n")
+}
+
+// Keep a new report, or compare the archived one. Its digest is the one of
+// `report`.
+fn settled(folder: &[u8], root: &[u8], name: &[u8], report: &[u8], fresh: bool) -> Option<()> uses alloc,fs {
+    if !pinned(&report,&name) { return None; }
+    let measured = if equal(&name,b"goals") { goal_production(&root)? }
+                   else if is_family(&name) { call_production(&root)? }
+                   else { production(&root)? };
+    let text = assembled(&report,&measured)?;
+    if fresh { return store(&folder,b"report.json",&text); }
+    let saved = load(&folder,b"report.json")?;
+    if equal(&saved,&text) { Some(()) } else { None }
+}
+
+// The report of an archive, or nothing for a new run.
+fn earlier_report(folder: &[u8], fresh: bool) -> Option<Vec<u8>> uses alloc,fs {
+    if fresh { return Some(vec_new()); }
+    let raw = load(&folder,b"report.json")?;
+    let doc = compact(&raw)?;
+    token(&doc,b"report")
+}
+
+fn ending(out: &mut Writer, report: &[u8], fresh: bool) uses alloc {
+    if fresh {
+        let digest = hex(&report);
+        put(&mut out,&digest);
+        put(&mut out,b"\n");
+    } else { put(&mut out,b"No observer or Lean run.\n"); }
 }
 
 fn logs(folder: &[u8], doc: &[u8], label: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
@@ -79,9 +131,8 @@ fn raw_proof(folder: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
 
 pub fn check_parent(folder: &[u8], parent: &[u8]) -> Option<()> {
     if folder.len() == 0 || parent.len() == 0 { return None; }
-    let data = load(&parent,b"report.json")?;
-    if !pinned(&data,false) { return None; }
-    let doc = compact(&data)?;
+    let doc = earlier_report(&parent,false)?;
+    if !pinned(&doc,b"control") { return None; }
     let expected = token(&doc,b"proof")?;
     let actual = raw_proof(&folder)?;
     if equal(&actual,&expected) { Some(()) } else { None }
@@ -117,67 +168,38 @@ fn report(folder: &[u8], source: &[u8], prior: &[u8], saved: &[u8]) -> Option<Ve
         if !equal(&expected,&controls) { return None; }
         add(&mut fields,b"controls",&controls,false)?;
     }
-    let doc = object(&fields)?;
-    let pretty = indented(&doc,2)?;
-    concat(&pretty,b"\n")
+    object(&fields)
 }
 
-fn authenticate(folder: &[u8], source: &[u8], prior: &[u8], fresh: bool) -> Option<Vec<u8>> uses fs,alloc {
+fn authenticate(folder: &[u8], root: &[u8], assets: &[u8], prior: &[u8], fresh: bool) -> Option<Vec<u8>> uses fs,alloc {
     let data = prior.len() > 0;
-    let generated = if fresh {
-        let current = report(&folder,&source,&prior,b"")?;
-        if !pinned(&current,data) { return None; }
-        store(&folder,b"report.json",&current)?;
-        current
-    } else {
-        let raw = load(&folder,b"report.json")?;
-        if !pinned(&raw,data) { return None; }
-        let doc = compact(&raw)?;
-        let current = report(&folder,&source,&prior,&doc)?;
-        if !equal(&current,&raw) { return None; }
-        current
-    };
-    let parsed = compact(&generated)?;
-    token(&parsed,b"coverage")
+    let source = inputs(&root,&assets,data)?;
+    let saved = earlier_report(&folder,fresh)?;
+    let doc = report(&folder,&source,&prior,&saved)?;
+    if data { settled(&folder,&root,b"data",&doc,fresh)?; } else { settled(&folder,&root,b"control",&doc,fresh)?; }
+    Some(doc)
 }
 
-fn baseline(folder: &[u8], root: &[u8], assets: &[u8], prior: &[u8], fresh: bool)
-    -> Option<Vec<u8>> uses alloc,fs {
-    let source = inputs(&root,&assets,&prior,false)?;
-    authenticate(&folder,&source,b"",fresh)
-}
-
-pub fn check(folder: &[u8], root: &[u8], assets: &[u8], parent: &[u8], data: bool, fresh: bool)
+pub fn check(folder: &[u8], root: &[u8], assets: &[u8], parent: &[u8], fresh: bool)
     -> Option<Vec<u8>> {
-    if folder.len() == 0 || parent.len() == 0 { return None; }
+    if folder.len() == 0 { return None; }
+    let data = parent.len() > 0;
     let mut out = writer();
-    let stats = if data {
-        let prior = load(&parent,b"exec.rs")?;
-        baseline(&parent,&root,&assets,&prior,false)?
-    } else {
-        let prior = match read(&parent,16777216) { Ok(v) => v, Err(_) => { return None; }, };
-        if prior.len() == 0 { return None; }
-        if !fresh { put(&mut out,b"Using the pinned pre-repair interpreter source.\n"); }
-        baseline(&folder,&root,&assets,&prior,fresh)?
-    };
+    let first = if data { authenticate(&parent,&root,&assets,b"",false)? }
+                else { authenticate(&folder,&root,&assets,b"",fresh)? };
+    let stats = token(&first,b"coverage")?;
     let positions = unsigned(&stats,field(&stats,0,b"positions"))?;
     put(&mut out,b"Matched 12 programs, 48 runs, ");
     number(&mut out,positions);
     put(&mut out,b" positions, 17 statement kinds and 192 controls.\n");
-    if data {
-        let source = inputs(&root,&assets,b"",true)?;
-        let results = authenticate(&folder,&source,&stats,fresh)?;
-        let ticks = unsigned(&results,field(&results,0,b"ticks"))?;
-        put(&mut out,b"Matched 27 returns, 17 faults, ");
-        number(&mut out,ticks);
-        put(&mut out,b" ticks, 68 invalid inputs, 116 controls and eight corrected conformance reports.\n");
-    }
-    if fresh {
-        let raw = load(&folder,b"report.json")?;
-        let sum = hex(&raw);
-        put(&mut out,&sum);
-        put(&mut out,b"\n");
-    } else { put(&mut out,b"No Rust or Lean execution.\n"); }
+    if !data { ending(&mut out,&first,fresh); return finish(out); }
+    let second = authenticate(&folder,&root,&assets,&stats,fresh)?;
+    let results = token(&second,b"coverage")?;
+    let ticks = unsigned(&results,field(&results,0,b"ticks"))?;
+    put(&mut out,b"Matched 27 returns, 17 faults, ");
+    number(&mut out,ticks);
+    put(&mut out,b" ticks, 68 invalid inputs, 116 controls and eight corrected conformance reports.\n");
+    ending(&mut out,&second,fresh);
     finish(out)
 }
 
@@ -241,8 +263,6 @@ fn full_report(folder: &[u8], source: &[u8], saved: &[u8], out: &mut Writer) -> 
     add(&mut fields,b"rejected",&rejected,false)?;
     add(&mut fields,b"compared",&compared,false)?;
     let doc = object(&fields)?;
-    let ascii = sorted_ascii(&doc)?;
-    let pretty = indented(&ascii,2)?;
     let programs = unsigned(&coverage_text,field(&coverage_text,0,b"programs"))?;
     let scalar = unsigned(&coverage_text,field(&coverage_text,0,b"scalar"))?;
     let refused = unsigned(&coverage_text,field(&coverage_text,0,b"refused"))?;
@@ -262,31 +282,20 @@ fn full_report(folder: &[u8], source: &[u8], saved: &[u8], out: &mut Writer) -> 
     put(&mut out,b" scalar runs also match Makoto. ");
     number(&mut out,refused);
     put(&mut out,b" refused programs are not counted.\n21 changed definitions and 7 changed executions rejected.\n");
-    concat(&pretty,b"\n")
+    Some(doc)
 }
 
-pub fn full_check(folder: &[u8], root: &[u8], assets: &[u8], fresh: bool, snapshot: bool, preservation: bool)
+pub fn full_check(folder: &[u8], root: &[u8], assets: &[u8], fresh: bool, preservation: bool)
     -> Option<Vec<u8>> {
     if folder.len() == 0 || assets.len() == 0 { return None; }
     let mut out = writer();
     let source = extended(&root,&assets,preservation)?;
-    let saved: Vec<u8> = if fresh { vec_new() } else { load(&folder,b"report.json")? };
-    let doc: Vec<u8> = if fresh { vec_new() } else { compact(&saved)? };
-    let report_text = if preservation { preservation_report(&folder,&source,&doc,&mut out)? }
-                      else { full_report(&folder,&source,&doc,&mut out)? };
-    let digest = hex(&report_text);
-    if preservation {
-        if snapshot {
-            if !equal(&digest,b"8e3777dd2561c259b3977576f86ae84d530f6e037426173b4b050eda7f4d118f") { return None; }
-            put(&mut out,b"Source snapshot 7013f4fc, separate from the published data-static archive.\n");
-        } else if !equal(&digest,b"4d08224aca603cc52c230fadf6e67ce62df1371844cfb1d1329f8a93b8909301") { return None; }
-    } else if snapshot {
-        if !equal(&digest,b"dabb8c10235ccf4f8b0643ed3c3eb214866e3863f7ff78522ee03273f872cafb") { return None; }
-        put(&mut out,b"Source snapshot 7013f4fc, separate from the published data-full archive.\n");
-    } else if !equal(&digest,b"8938dca50b7c307f9efd9844e13429ebb79bdf5a85010a2d4802f2635ebc4509") {
-        return None;
-    }
-    complete(&folder,&saved,&report_text,&digest,out,fresh)
+    let saved = earlier_report(&folder,fresh)?;
+    let doc = if preservation { preservation_report(&folder,&source,&saved,&mut out)? }
+              else { full_report(&folder,&source,&saved,&mut out)? };
+    if preservation { settled(&folder,&root,b"static",&doc,fresh)?; } else { settled(&folder,&root,b"full",&doc,fresh)?; }
+    ending(&mut out,&doc,fresh);
+    finish(out)
 }
 
 fn complete(folder: &[u8], saved: &[u8], report_text: &[u8], digest: &[u8], summary: Writer, fresh: bool)
@@ -352,13 +361,13 @@ fn preservation_report(folder: &[u8], source: &[u8], saved: &[u8], out: &mut Wri
     number(&mut out,totals.unread);
     put(&mut out,b" of them unreadable for Lean), ");
     number(&mut out,runs);
-    put(&mut out,b" matching runs.\nGenerated functions: Rust accepts ");
+    put(&mut out,b" matching runs.\nGenerated functions: the validator accepts ");
     number(&mut out,accepted);
     put(&mut out,b" and refuses ");
     number(&mut out,refused);
     put(&mut out,b". All ");
     number(&mut out,totals.runs);
-    put(&mut out,b" runs of accepted functions match.\nRust alone accepts 1, Lean alone accepts 2. None of them has an ill-formed run.\nWith the spelling rules Rust accepts ");
+    put(&mut out,b" runs of accepted functions match.\nThe validator alone accepts 1, Lean alone accepts 2. None of them has an ill-formed run.\nWith the spelling rules the validator accepts ");
     number(&mut out,accepted+totals.changes);
     put(&mut out,b" and refuses ");
     number(&mut out,refused-totals.changes);
@@ -369,11 +378,10 @@ fn preservation_report(folder: &[u8], source: &[u8], saved: &[u8], out: &mut Wri
     put(&mut out,b" of them with ");
     number(&mut out,totals.invalid);
     put(&mut out,b" ill-formed runs.\n33 changed definitions, 5 changed validators and 3 changed observations rejected.\n");
-    let pretty = indented(&doc,2)?;
-    concat(&pretty,b"\n")
+    Some(doc)
 }
 
-fn goal_report(folder: &[u8], assets: &[u8], source: &[u8], saved: &[u8], out: &mut Writer)
+fn goal_report(folder: &[u8], assets: &[u8], production: &[u8], source: &[u8], saved: &[u8], out: &mut Writer)
     -> Option<Vec<u8>> uses alloc,fs {
     let captures = concat(&folder,b"/generated")?;
     let stats = inventory(&captures)?;
@@ -395,8 +403,19 @@ fn goal_report(folder: &[u8], assets: &[u8], source: &[u8], saved: &[u8], out: &
     let controls = load(&assets,b"goals.controls.json")?;
     let edits = compact(&controls)?;
     let expected = member_offsets(&edits,item(&edits,0,0))?;
-    let variants = member_offsets(&edits,item(&edits,0,1))?;
-    if proofs.len() != expected.len() || comparisons.len() != variants.len() || refusals.len() != variants.len() {
+    let schedule = load(&assets,b"goals.runs")?;
+    let listed = strings(&schedule)?;
+    let variants = array_offsets(&listed,0)?;
+    // Every module of the generator was changed once.
+    let measured = strings(&production)?;
+    let entries = array_offsets(&measured,0)?;
+    let mut generator = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&measured,entries[i])?;
+        if starts_with(&name,b"toolchain/obligations/") { generator += 1; }
+    }
+    if proofs.len() != expected.len() || comparisons.len() != variants.len() || refusals.len() != generator {
         return None;
     }
     let mut fields: Vec<u8> = vec_new();
@@ -415,28 +434,23 @@ fn goal_report(folder: &[u8], assets: &[u8], source: &[u8], saved: &[u8], out: &
     number(&mut out,proofs.len() as u64);
     put(&mut out,b" changed definitions and ");
     number(&mut out,comparisons.len() as u64);
-    put(&mut out,b" changes of Ukehi rejected.\n");
-    let doc = object(&fields)?;
-    let pretty = indented(&doc,2)?;
-    concat(&pretty,b"\n")
+    put(&mut out,b" changes of the generator rejected.\n");
+    object(&fields)
 }
 
-pub fn goal_check(folder: &[u8], root: &[u8], assets: &[u8], fresh: bool, snapshot: bool)
-    -> Option<Vec<u8>> {
+pub fn goal_check(folder: &[u8], root: &[u8], assets: &[u8], fresh: bool) -> Option<Vec<u8>> {
     if folder.len() == 0 || assets.len() == 0 { return None; }
     let mut out = writer();
-    let source = goal_inputs(&root,&assets,&root)?;
-    let saved: Vec<u8> = if fresh { vec_new() } else { load(&folder,b"report.json")? };
-    let doc: Vec<u8> = if fresh { vec_new() } else { compact(&saved)? };
-    let report_text = goal_report(&folder,&assets,&source,&doc,&mut out)?;
-    let digest = hex(&report_text);
-    if snapshot {
-        if !equal(&digest,b"2b9d4705dc622b5453d5c3aaa07124360e875c5e013e5210b7c2d53f2fa72311") { return None; }
-        put(&mut out,b"Source snapshot 7013f4fc, separate from the published data-goal archive.\n");
-    } else if !equal(&digest,b"db2a787e5488dfd28c0059e15b516d18356520c71472fe2efa05914594c35e1c") { return None; }
-    complete(&folder,&saved,&report_text,&digest,out,fresh)
+    let source = goal_inputs(&root,&assets)?;
+    let saved = earlier_report(&folder,fresh)?;
+    let modules = load(&root,b"formal/native/raw_runs/goal_changes/modules.txt")?;
+    let doc = goal_report(&folder,&assets,&modules,&source,&saved,&mut out)?;
+    settled(&folder,&root,b"goals",&doc,fresh)?;
+    ending(&mut out,&doc,fresh);
+    finish(out)
 }
 
+// The reports on programs of the former Rust generators.
 fn published_calls(family: &[u8], digest: &[u8], snapshot: bool) -> bool {
     if snapshot {
         if equal(&family,b"values") { return equal(&digest,b"419af83f78556adff99f24c66eb34962ab8ef8983451c3c2b9bd773b62837782"); }
@@ -497,19 +511,26 @@ fn call_report(folder: &[u8], assets: &[u8], family: &[u8], source: &[u8], saved
     add(&mut fields,b"rejected",&rejected,false)?;
     add(&mut fields,b"compared",&compared,false)?;
     put(&mut out,&summary);
-    let doc = object(&fields)?;
-    let pretty = indented(&doc,2)?;
-    concat(&pretty,b"\n")
+    object(&fields)
 }
 
-pub fn call_check(folder: &[u8], root: &[u8], assets: &[u8], family: &[u8], fresh: bool, snapshot: bool)
+pub fn call_check(folder: &[u8], root: &[u8], assets: &[u8], family: &[u8], fresh: bool, former: bool, snapshot: bool)
     -> Option<Vec<u8>> {
     if folder.len() == 0 || family.len() == 0 { return None; }
-    let source = call_inputs(&root,&assets,&family)?;
-    let saved: Vec<u8> = if fresh { vec_new() } else { load(&folder,b"report.json")? };
-    let doc: Vec<u8> = if fresh { vec_new() } else { compact(&saved)? };
+    let source = call_inputs(&root,&assets,&family,former)?;
     let mut out = writer();
-    let report_text = call_report(&folder,&assets,&family,&source,&doc,&mut out)?;
+    if !former {
+        let earlier = earlier_report(&folder,fresh)?;
+        let doc = call_report(&folder,&assets,&family,&source,&earlier,&mut out)?;
+        settled(&folder,&root,&family,&doc,fresh)?;
+        ending(&mut out,&doc,fresh);
+        return finish(out);
+    }
+    let saved: Vec<u8> = if fresh { vec_new() } else { load(&folder,b"report.json")? };
+    let earlier: Vec<u8> = if fresh { vec_new() } else { compact(&saved)? };
+    let doc = call_report(&folder,&assets,&family,&source,&earlier,&mut out)?;
+    let pretty = indented(&doc,2)?;
+    let report_text = concat(&pretty,b"\n")?;
     let digest = hex(&report_text);
     if !published_calls(&family,&digest,snapshot) { return None; }
     if snapshot { put(&mut out,b"Source snapshot 99ee3e40, separate from the published call archives.\n"); }

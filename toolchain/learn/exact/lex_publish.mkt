@@ -1,0 +1,58 @@
+// The exact table path keeps the checked version in memory. Publish that
+// version only, never files reopened from a compiler's working directory.
+use cert_text::put;
+use cert_value::Doc;
+use cmd_report::Reporter;
+use lex_plan::Plan;
+use lex_request::Request;
+use lpkg_snapshot::Version;
+use src_object::Object;
+use models::Node;
+use models::Term;
+use search::Candidate;
+
+pub struct Published {
+    pub record: Doc,
+    pub root: usize,
+    pub summary: Vec<u8>,
+}
+
+pub fn show(r: &Reporter, p: &mut Published) uses alloc,io {
+    if r.json { cmd_report::record(&r,b"learn",&mut p.record,p.root); }
+    else { cmd_report::text(&r,&p.summary); }
+}
+
+// Both the formal check and the interpreted predictions must apply to
+// this exact version. Format the entire reply before making it visible.
+pub fn finish(root: &[u8], request: &Request, files: &Object, p: &Plan, v: &Version,
+              nodes: &[Node], terms: &[Term], winners: &[Candidate],
+              chosen: &lex_select::Selection,
+              checked: &lex_report::Checked, program: &image::Image, problem: &mut Vec<u8>)
+        -> Option<Published> uses alloc,env,fs,io {
+    let candidates = cert_text::entries(&p.proposed.lines);
+    let tree = lex_package::tree(&files,&v);
+    if !cert_digest::is_digest(&tree) || !std::bytes::equal(&tree,&checked.tree) {
+        put(&mut problem,b"checked source tree differs from the package to be published");
+        return None;
+    }
+    if !lex_verify::run(&program,&request.target,&p.data,&p.fitted,&nodes,&terms,&winners,&mut problem) {
+        return None;
+    }
+    let mut d = cert_value::new();
+    let record = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,record,b"output",&p.destination);
+    let table = cert_value::put_table(&mut d,record,b"report");
+    lex_report::add(&mut d,table,&request,&p.digest,&p.data,&p.fitted,&nodes,&terms,&winners,
+                    &chosen,candidates,&checked)?;
+    let report = lex_report::saved(&d,table);
+    let shown = lex_summary::render(&request.target,&p.destination,&p.fitted,&nodes,&terms,&winners,
+                                    &chosen,candidates,checked.obligations)?;
+    let why = lpkg_publish::publish(&root,&p.destination,&files,&v,&report,b"",b"");
+    if why.len() > 0 {
+        let message = lpkg_publish::unpublished(&p.destination,&why);
+        put(&mut problem,&message);
+        return None;
+    }
+    let published = Published { record: d, root: record, summary: shown };
+    Some(published)
+}

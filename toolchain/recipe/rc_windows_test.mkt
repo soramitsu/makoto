@@ -52,8 +52,7 @@ fn carried_but(name: &[u8]) -> Object uses alloc {
 }
 
 fn place() -> Vec<u8> uses alloc,env,fs {
-    let mut parent: Vec<u8> = vec_new();
-    if !host::variable(b"TMPDIR",&mut parent) || parent.len() == 0 { put(&mut parent,b"/tmp"); }
+    let parent = host::temporary();
     let made = match host::work_directory(&parent,b"rc-windows-") { Ok(path) => path, Err(_) => { return copy(b""); }, };
     // The tools name themselves by the path without links.
     let whole = match host::canonical(&made) { Ok(path) => path, Err(_) => { return copy(b""); }, };
@@ -106,11 +105,22 @@ fn tools(directory: &[u8], machine: usize, more: &[u8]) -> bool uses alloc,fs {
         && save(&directory,b"unit",&unit,0o644) && save(&directory,b"exe",&image,0o644) && save(&directory,b"lib",b"!<arch>\nlibrary",0o644)
 }
 
+// The directory of the system's libraries, which the copies of placed.sh
+// have below the stand-ins, and from there the way up to the root.
+fn from_libraries() -> Vec<u8> uses alloc {
+    let mut out = rc_stand_in_test::at(b"usr/lib");
+    let own = copy(&out);
+    for i in 0usize..own.len() { if own[i] == 47 { put(&mut out,b"/.."); } }
+    out
+}
+
 // A loader that starts a tool or lists its libraries. Only libraries of the
 // system are taken, so the stand-in is named by a path from there.
 fn loader_text(more: &[u8]) -> Vec<u8> uses alloc {
     let head = b"#!/bin/sh\n[ \"$1\" = --inhibit-cache ] || exit 9\nshift\nhere=${0%/*}\n";
-    let rest = b"if [ \"$1\" = --list ]; then\n    echo \"$1 $2\" >> \"$here/lists\"\n    printf '\\tlinux-vdso.so.1 (0x0)\\n\\tlibx.so => /usr/lib/../..%s/libtool.dylib (0x00ff)\\n' \"$here\"\n    exit 0\nfi\nexec \"$@\"\n";
+    let form = b"if [ \"$1\" = --list ]; then\n    echo \"$1 $2\" >> \"$here/lists\"\n    printf '\\tlinux-vdso.so.1 (0x0)\\n\\tlibx.so => {}%s/libtool.dylib (0x00ff)\\n' \"$here\"\n    exit 0\nfi\nexec \"$@\"\n";
+    let up = from_libraries();
+    let rest = fill(&form,&up,b"",b"");
     fill(b"{}{}{}",&head,&more,&rest)
 }
 
@@ -507,6 +517,20 @@ fn a_provider_is_checked_again_before_linking() uses alloc,env,fs {
     rc_base::unstage(&root);
 }
 
+#[test]
+fn nothing_is_built_without_the_provider_that_a_program_needs() uses alloc {
+    for target in 0usize..5 {
+        for needs in 0u64..16 {
+            let mut list = diag::diagnostics();
+            let wanted = (target == WINDOWS_ARM64 || target == WINDOWS_X86_64) && needs > 1;
+            assert rc_win_provider::available(target,needs,true,&mut list) && diag::count(&list) == 0;
+            assert rc_win_provider::available(target,needs,false,&mut list) == !wanted;
+            if wanted { assert once(&list,b"C0721",b"Windows TLS and crypto require a matching native MAKOTO_WINDOWS_CRYPTO provider"); }
+            else { assert diag::count(&list) == 0; }
+        }
+    }
+}
+
 // What Windows calls an absolute path. No other system has such names, so the
 // rule itself is asked.
 #[test]
@@ -559,6 +583,11 @@ fn a_provider_is_linked_only_on_its_own_system() uses alloc,env,fs {
     let mut absent = diag::diagnostics();
     assert rc_win_provider::measure_named(&mut d,b"C:/nowhere",WINDOWS_X86_64,&o,&mut absent) == NONE && says(&absent,b"C0721",&words);
     // What programs need less than the provider gets less of it.
+    let unneeded = rc_host::restricted(&mut d,h,0,WINDOWS_X86_64);
+    let bare = rc_host::empty(&mut d);
+    let left = cert_value::canonical(&d,unneeded);
+    let wanted = cert_value::canonical(&d,bare);
+    assert is(&left,&wanted);
     let part = rc_host::restricted(&mut d,h,1,WINDOWS_X86_64);
     let headers = rc_host::runtime_headers(&d,part,WINDOWS_X86_64);
     let services = rc_win_services::headers(&o);
@@ -617,7 +646,8 @@ fn prepared(d: &mut Doc, root: &[u8], system: &[u8], target: usize, kind: usize,
     if is(&system,b"Linux") {
         let text = loader_text(&more);
         let loader = src_object::below(&root,b"loader");
-        if !save(&root,b"loader",&text,0o755) { return NONE; }
+        let libraries = rc_stand_in_test::at(b"usr/lib");
+        if host::create_directories(&libraries) < 0 || !save(&root,b"loader",&text,0o755) { return NONE; }
         cert_value::put_text(&mut d,t,b"loader",&loader);
     }
     let mut record: Vec<u8> = vec_new();
@@ -882,6 +912,32 @@ fn every_step_below_a_loader_can_be_refused() uses alloc,env,fs,time {
     assert !silent.good && once(&silent.list,b"C0710",b"could not identify libraries loaded by the Linux native tool");
     let odd = failed(b"Linux",plain,b"[ \"$1\" != --list ] || { echo odd; exit 0; }\n",b"",b"",&PROGRAM,b"");
     assert !odd.good && once(&odd.list,b"C0710",b"unrecognized Linux tool loader inventory");
+}
+
+// A library that the system adds to every program would be in no record. The
+// file is below the directory of the stand-ins (placed.sh).
+#[test]
+fn a_loader_that_preloads_a_library_is_refused() uses alloc,env,fs,time {
+    let words = b"the Linux native recipe requires an empty system loader preload configuration";
+    let root = place();
+    let o = carried();
+    let mut d = cert_value::new();
+    let mut early = diag::diagnostics();
+    assert rc_stand_in_test::clear() && rc_stand_in_test::save(b"etc/ld.so.preload",b"/usr/lib/x.so\n",0o644);
+    assert prepared(&mut d,&root,b"Linux",WINDOWS_ARM64,rc_pe::PLAIN,b"",&o,&mut early) == NONE && once(&early,b"C0710",&words);
+    // Tools that need no loader do not read it.
+    let mut list = diag::diagnostics();
+    assert prepared(&mut d,&root,b"Darwin",WINDOWS_ARM64,rc_pe::PLAIN,b"",&o,&mut list) != NONE;
+    // An empty file is as none, until something is written to it.
+    assert rc_stand_in_test::save(b"etc/ld.so.preload",b"",0o644);
+    let r = prepared(&mut d,&root,b"Linux",WINDOWS_ARM64,rc_pe::PLAIN,b"",&o,&mut list);
+    assert r != NONE && diag::count(&list) == 0;
+    assert rc_stand_in_test::save(b"etc/ld.so.preload",b"/usr/lib/x.so\n",0o644);
+    let out = src_object::below(&root,b"out");
+    let made = rc_windows::build(&d,r,NONE,0,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+    assert !made.good && once(&list,b"C0710",&words) && !host::present(&out);
+    let _swept = rc_stand_in_test::clear();
+    rc_base::unstage(&root);
 }
 
 // The program's own name is taken by something else.

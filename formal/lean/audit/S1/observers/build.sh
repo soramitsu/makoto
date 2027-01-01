@@ -2,11 +2,11 @@
 # Build one of the observers of this directory against the production modules
 # of a source tree. They print what those modules do, or compare it with rows
 # that the Lean programs wrote.
-#   build.sh COMPILER NEW_PROGRAM validator|runs|production|goals|drops [TREE]
+#   build.sh COMPILER NEW_PROGRAM validator|runs|production|goals|drops|programs [TREE]
 # TREE is another checkout, whose modules and build script then take part
 # instead of those of this one.
 set -eu
-usage() { echo "usage: build.sh COMPILER NEW_PROGRAM validator|runs|production|goals|drops [TREE]" >&2; exit 2; }
+usage() { echo "usage: build.sh COMPILER NEW_PROGRAM validator|runs|production|goals|drops|programs [TREE]" >&2; exit 2; }
 [ "$#" = 3 ] || [ "$#" = 4 ] || usage
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 case $1 in /*) compiler=$1 ;; *) compiler=$PWD/$1 ;; esac
@@ -16,7 +16,8 @@ case $3 in
     validator) own="rows graphs flow" interp= ;;
     runs) own="rows vm" ;;
     production) own="rows package terms" ;;
-    goals) own="rows lines" ;;
+    goals) own="rows lines set" ;;
+    programs) own="rows lines set build random owners speech" ;;
     drops) own= interp= ;;
     *) usage ;;
 esac
@@ -62,14 +63,16 @@ END {
     echo "build.sh: val_body.mkt is not in the form that the observer knows" >&2; exit 1; }
 fi
 
-# The plans are written in the notation of the validator's own tests.
+# These programs are written in the notation of the validator's own tests. The
+# random ones take their numbers from the generator of the search tests.
 notation=
-if [ "$3" = drops ]; then notation=$(modules validate val_ asm); fi
+if [ "$3" = drops ] || [ "$3" = programs ]; then notation=$(modules validate val_ asm); fi
+if [ "$3" = programs ]; then notation="$notation formal/search/observers/so_random"; fi
 
 # The generator of the obligations runs the closed tests of a program. A program
 # that starts from source also needs the front end.
 source= embed=
-if [ "$3" = production ] || [ "$3" = goals ]; then
+if [ "$3" = production ] || [ "$3" = goals ] || [ "$3" = programs ]; then
     interp="$interp cases contract model normal"
     source="$(modules obligations ob_ term class names world render spec linked defs state wd same host init place call exec profile \
             ledger items goals report contract closed)

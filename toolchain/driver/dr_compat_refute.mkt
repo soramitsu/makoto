@@ -1,0 +1,435 @@
+// Close a public preservation goal over the values of a certificate. The
+// result is one goal without variables: every fact of the original goal holds
+// for these values and its claim does not. The caller proves that goal like
+// any other one, so nothing here has to be trusted about the values.
+//
+// Interface
+//   lengths(c, n, d, tuple)   why the tuple cannot be an outcome, or empty
+//   term(c, r, ty, d, n, refined, why)
+//                             the literal of a JSON value, or 0
+//   refute(c, r, n, d, tuple, why)
+//                             the closed goal for goal `n`
+//   close(c, n, actuals)      the same from the terms of the values
+//
+// A value is null, a boolean, a decimal string, a list, ["none"],
+// ["some", V], [TYPE, VARIANT] or [TYPE, {FIELD: V}]. TYPE is the name of the
+// old type with its owner.
+use cert_text::copy;
+use cert_text::fill;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::kind;
+use cert_value::next;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_NAME;
+use core_ids::FIELDDEF_TY;
+use core_ids::INTTY_U8;
+use core_ids::REFINEDEF_BASE;
+use core_ids::REFINEDEF_NAME;
+use core_ids::QNAME_NAME;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_MATHINT;
+use core_ids::TY_MATHNAT;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SEQ;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use np_compute::Rules;
+use np_map::Table;
+use ob_compat::Context;
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_FACTS;
+use ob_items::OB_WHAT;
+use ob_items::Obligations;
+use ob_term::Terms;
+use ob_term::mk;
+use ob_world::World;
+use ob_world::name_text;
+
+// Every machine integer has at most 39 digits. The other integer types get
+// the larger limit of evidence.
+const MACHINE_DIGITS: usize = 39;
+const DIGITS: usize = 1024;
+const DEPTH: usize = 512;
+
+fn say(why: &mut Vec<u8>, words: &[u8]) -> u64 uses alloc { cert_text::reset(&mut why, &words); 0 }
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+// ---- Goal variables -----------------------------------------------------------
+
+// The descriptions of the variables of goal `n`, in order.
+pub fn variables(c: &Context, n: usize) -> Vec<u64> uses alloc {
+    ob_goals::oldest_first(&c.w, c.entries[ob_compat::ROW * n + ob_compat::ROW_BINDERS])
+}
+pub fn part(c: &Context, v: u64, k: usize) -> u64 { c.w.heap[v as usize + k] }
+
+fn under(w: &World, ty: u64) -> u64 {
+    let mut at = ty;
+    while tag(&w.p, at) == TY_REFINED {
+        let d = item(&w.p, get(&w.p, w.p.root, core_ids::PROGRAM_TYPES), payload(&w.p, at) as usize);
+        at = get(&w.p, payload(&w.p, d), REFINEDEF_BASE);
+    }
+    at
+}
+
+// The length of a list is part of the frame of a mutable parameter.
+pub fn lengths(c: &Context, n: usize, d: &Doc, tuple: usize) -> Vec<u8> uses alloc {
+    let vs = variables(&c, n);
+    let mut wanted: Vec<u8> = vec_new();
+    let mut given: Vec<u8> = vec_new();
+    cert_text::number(&mut wanted, vs.len() as u64);
+    cert_text::number(&mut given, cert_value::size(&d, tuple) as u64);
+    if vs.len() != cert_value::size(&d, tuple) { return fill(b"expected {} bindings, received {}", &wanted, &given, b""); }
+    let mut known: Vec<usize> = vec_new();
+    let mut at = cert_value::first(&d, tuple);
+    for i in 0usize..vs.len() {
+        let value = at;
+        at = next(&d, at);
+        let k = tag(&c.w.p, under(&c.w, part(&c, vs[i], ob_compat::V_TYPE)));
+        if k != TY_SLICE && k != TY_ARRAY { continue; }
+        if kind(&d, value) != cert_value::ARRAY { return copy(b"expected sequence binding"); }
+        let role = part(&c, vs[i], ob_compat::V_ROLE);
+        let own = part(&c, vs[i], ob_compat::V_AT) as usize;
+        let size = cert_value::size(&d, value);
+        if role == ob_compat::ENTRY { cert_text::cell(&mut known, own); cert_text::cell(&mut known, size); }
+        if role != ob_compat::FINAL { continue; }
+        let mut same = false;
+        let mut j = 0usize;
+        while j < known.len() { if known[j] == own { same = known[j + 1] == size; } j += 2; }
+        if !same { return copy(b"final referent changed length"); }
+    }
+    vec_new()
+}
+
+// ---- Values -------------------------------------------------------------------
+
+// Whether `a` is below `b`, for canonical decimal numbers.
+pub fn below(a: &[u8], b: &[u8]) -> bool {
+    let first = a.len() > 0 && a[0] == 45;
+    let second = b.len() > 0 && b[0] == 45;
+    if first != second { return first; }
+    if a.len() != b.len() { return (a.len() < b.len()) != first; }
+    let o = std::byte_index::compare(&a, &b);
+    if first { o > 0 } else { o < 0 }
+}
+
+fn integer(w: &mut World, ty: u64, words: &[u8], why: &mut Vec<u8>) -> u64 uses alloc {
+    let machine = tag(&w.p, ty) == TY_INT;
+    let negative = words.len() > 0 && words[0] == 45;
+    let from = if negative { 1usize } else { 0usize };
+    if machine && words.len() - from > MACHINE_DIGITS { return say(&mut why, b"decimal binding exceeds the 39-digit limit"); }
+    if words.len() - from > DIGITS { return say(&mut why, b"decimal binding exceeds the 1024-digit limit"); }
+    // The reader of the reference also takes a plus sign and separators, and
+    // then finds that the spelling is not the canonical one.
+    let mut digits = 0usize;
+    let mut good = words.len() > from;
+    for i in from..words.len() {
+        if words[i] >= 48 && words[i] <= 57 { digits += 1; } else if words[i] == 95 && digits > 0 { } else if i == 0 && words[i] == 43 && words.len() > 1 { } else { good = false; }
+    }
+    if !good || digits == 0 { return say(&mut why, b"invalid decimal string"); }
+    let zeros = words[from] == 48 && (words.len() > from + 1 || negative);
+    if zeros || digits != words.len() - from { return say(&mut why, b"noncanonical decimal string"); }
+    if machine {
+        let k = payload(&w.p, ty);
+        let least = ob_world::min_term(k, &mut w);
+        let most = ob_world::max_term(k, &mut w);
+        let a = name_text(&w, ob_term::arg(&w.t, least, 0));
+        let b = name_text(&w, ob_term::arg(&w.t, most, 0));
+        if below(&words, &a) || below(&b, &words) {
+            let mut own: Vec<u8> = vec_new();
+            core_types::int_name(k, &mut own);
+            let line = fill(b"integer out of range for {}", &own, b"", b"");
+            return say(&mut why, &line);
+        }
+    }
+    if negative && tag(&w.p, ty) == TY_BIGUINT { return say(&mut why, b"negative BigUint"); }
+    if negative && tag(&w.p, ty) == TY_MATHNAT { return say(&mut why, b"negative nat"); }
+    ob_term::int_text(&words, &mut w.t)
+}
+
+// The message of a failed step of the renderer, which is then forgotten.
+fn stopped(w: &mut World, why: &mut Vec<u8>) -> u64 uses alloc {
+    let words = name_text(&w, w.message);
+    w.failed = false;
+    w.code = 0;
+    w.message = 0;
+    w.span = 0;
+    say(&mut why, &words)
+}
+
+// The second element of [TYPE, VALUE], or NONE.
+fn tagged(c: &Context, id: u64, d: &Doc, n: usize, why: &mut Vec<u8>) -> usize uses alloc {
+    if kind(&d, n) != cert_value::ARRAY { let _no = say(&mut why, b"expected a tagged nominal value"); return NONE; }
+    if cert_value::size(&d, n) != 2 { let _no = say(&mut why, b"expected [type, payload]"); return NONE; }
+    let own = ob_compat::qualified_type(&c, id);
+    let first = cert_value::first(&d, n);
+    if kind(&d, first) != cert_value::STRING || !cert_value::text_is(&d, first, &own) {
+        let line = fill(b"expected qualified type {}", &own, b"", b"");
+        let _no = say(&mut why, &line);
+        return NONE;
+    }
+    next(&d, first)
+}
+
+fn carrier(w: &mut World, ty: u64, why: &mut Vec<u8>) -> u64 uses alloc {
+    match ob_render::carrier_of(&mut w, ty, 0) { Some(c) => { return c; }, None => {}, }
+    stopped(&mut w, &mut why)
+}
+
+fn elements(c: &mut Context, r: &Rules, ty: u64, el: u64, d: &Doc, n: usize, refined: bool, why: &mut Vec<u8>, fuel: usize) -> u64 uses alloc decreases fuel {
+    if fuel == 0 { return say(&mut why, b"expected a sequence"); }
+    if kind(&d, n) != cert_value::ARRAY { return say(&mut why, b"expected a sequence"); }
+    let k = tag(&c.w.p, ty);
+    let size = cert_value::size(&d, n) as u64;
+    let mut most = 65535u64;
+    if tag(&c.w.p, el) == TY_INT && payload(&c.w.p, el) == INTTY_U8 { most = 67108864; }
+    if k == TY_ARRAY { most = get(&c.w.p, payload(&c.w.p, ty), 1); }
+    let mut words: Vec<u8> = vec_new();
+    cert_text::number(&mut words, most);
+    if k == TY_ARRAY && size != most { let line = fill(b"expected array length {}", &words, b"", b""); return say(&mut why, &line); }
+    if k == TY_SLICE && size > most { let line = fill(b"slice length exceeds {}", &words, b"", b""); return say(&mut why, &line); }
+    let own = carrier(&mut c.w, el, &mut why);
+    if own == 0 { return 0; }
+    let mut cells: Vec<u64> = vec_new();
+    ob_term::push(&mut cells, own);
+    let mut at = cert_value::first(&d, n);
+    while at != NONE {
+        let x = value(&mut c, &r, el, &d, at, refined, &mut why, fuel - 1);
+        if x == 0 { return 0; }
+        ob_term::push(&mut cells, x);
+        at = next(&d, at);
+    }
+    mk(ob_term::LIST, &cells, &mut c.w.t)
+}
+
+fn option(c: &mut Context, r: &Rules, ty: u64, d: &Doc, n: usize, refined: bool, why: &mut Vec<u8>, fuel: usize) -> u64 uses alloc decreases fuel {
+    if fuel == 0 { return say(&mut why, b"expected a sequence"); }
+    let el = payload(&c.w.p, ty);
+    let shaped = kind(&d, n) == cert_value::ARRAY && cert_value::size(&d, n) > 0;
+    let first = if shaped { cert_value::first(&d, n) } else { NONE };
+    let size = if shaped { cert_value::size(&d, n) } else { 0usize };
+    if size == 1 && kind(&d, first) == cert_value::STRING && cert_value::text_is(&d, first, b"none") {
+        let own = carrier(&mut c.w, el, &mut why);
+        if own == 0 { return 0; }
+        return ob_term::mk1(ob_term::NONE, own, &mut c.w.t);
+    }
+    if size == 2 && kind(&d, first) == cert_value::STRING && cert_value::text_is(&d, first, b"some") {
+        let x = value(&mut c, &r, el, &d, next(&d, first), refined, &mut why, fuel - 1);
+        if x == 0 { return 0; }
+        return ob_term::call1(b"some", x, &mut c.w.t);
+    }
+    say(&mut why, b"expected [\"none\"] or [\"some\",value]")
+}
+
+fn variant(c: &mut Context, ty: u64, d: &Doc, n: usize, why: &mut Vec<u8>) -> u64 uses alloc {
+    let id = payload(&c.w.p, ty);
+    let own = tagged(&c, id, &d, n, &mut why);
+    if own == NONE { return 0; }
+    if kind(&d, own) != cert_value::STRING { return say(&mut why, b"expected a variant name"); }
+    let mut e = 0u64;
+    match ob_world::enum_def(&mut c.w, id, 0) { Some(found) => { e = found + 1; }, None => {}, }
+    if e == 0 { return stopped(&mut c.w, &mut why); }
+    let vs = get(&c.w.p, e - 1, ENUMDEF_VARIANTS);
+    let label = cert_value::text(&d, own);
+    let mut k = len(&c.w.p, vs);
+    for i in 0usize..len(&c.w.p, vs) {
+        let words = ob_world::program_text(&c.w, item(&c.w.p, vs, i));
+        if k == len(&c.w.p, vs) && is(&words, &label) { k = i; }
+    }
+    if k == len(&c.w.p, vs) { return say(&mut why, b"unknown enum variant"); }
+    match ob_render::variant_term(&mut c.w, id, k as u64, 0) { Some(made) => { return made; }, None => {}, }
+    stopped(&mut c.w, &mut why)
+}
+
+fn structure(c: &mut Context, r: &Rules, ty: u64, d: &Doc, n: usize, refined: bool, why: &mut Vec<u8>, fuel: usize) -> u64 uses alloc decreases fuel {
+    if fuel == 0 { return say(&mut why, b"expected a sequence"); }
+    let id = payload(&c.w.p, ty);
+    let own = tagged(&c, id, &d, n, &mut why);
+    if own == NONE { return 0; }
+    if kind(&d, own) != cert_value::TABLE { return say(&mut why, b"expected a field object"); }
+    let mut s = 0u64;
+    match ob_world::struct_def(&mut c.w, id, 0) { Some(found) => { s = found + 1; }, None => {}, }
+    if s == 0 { return stopped(&mut c.w, &mut why); }
+    let fs = get(&c.w.p, s - 1, STRUCTDEF_FIELDS);
+    if cert_value::size(&d, own) != len(&c.w.p, fs) { return say(&mut why, b"wrong number of struct fields"); }
+    let mut cells: Vec<u64> = vec_new();
+    let mut labels: Vec<u64> = vec_new();
+    for i in 0usize..len(&c.w.p, fs) {
+        let f = item(&c.w.p, fs, i);
+        let words = ob_world::program_text(&c.w, get(&c.w.p, f, FIELDDEF_NAME));
+        let at = cert_value::find(&d, own, &words);
+        if at == NONE { let line = fill(b"missing field {}", &words, b"", b""); return say(&mut why, &line); }
+        let mut label = 0u64;
+        match ob_world::field_name(&mut c.w, id, i, 0) { Some(made) => { label = made + 1; }, None => {}, }
+        if label == 0 { return stopped(&mut c.w, &mut why); }
+        let ft = get(&c.w.p, f, FIELDDEF_TY);
+        let x = value(&mut c, &r, ft, &d, at, refined, &mut why, fuel - 1);
+        if x == 0 { return 0; }
+        ob_term::push(&mut labels, label - 1);
+        ob_term::push(&mut labels, x);
+    }
+    let whole = carrier(&mut c.w, ty, &mut why);
+    if whole == 0 { return 0; }
+    ob_term::push(&mut cells, whole);
+    for i in 0usize..labels.len() { ob_term::push(&mut cells, labels[i]); }
+    mk(ob_term::STRUCT, &cells, &mut c.w.t)
+}
+
+// A value within one refinement: 1, or 0 with the reason.
+fn inside(c: &mut Context, r: &Rules, id: u64, v: u64, why: &mut Vec<u8>) -> u64 uses alloc {
+    let mut claim = 0u64;
+    match ob_render::pred_claim(&mut c.w, id, v, 0, ob_render::FUEL) { Some(made) => { claim = made; }, None => {}, }
+    if claim == 0 { return stopped(&mut c.w, &mut why); }
+    let mut g = np_goal::new_goal(claim);
+    np_compute::compute(&r, &mut g, &mut c.w.t);
+    let k = ob_term::kind(&c.w.t, g.claim);
+    if k == ob_term::TRUE { return 1; }
+    let d = item(&c.w.p, get(&c.w.p, c.w.p.root, core_ids::PROGRAM_TYPES), id as usize);
+    let q = get(&c.w.p, payload(&c.w.p, d), REFINEDEF_NAME);
+    let own = ob_world::program_text(&c.w, get(&c.w.p, q, QNAME_NAME));
+    let outside = fill(b"value outside refinement {}", &own, b"", b"");
+    let open = fill(b"cannot decide membership in refinement {}", &own, b"", b"");
+    if k == ob_term::FALSE { return say(&mut why, &outside); }
+    say(&mut why, &open)
+}
+
+fn value(c: &mut Context, r: &Rules, ty: u64, d: &Doc, n: usize, refined: bool, why: &mut Vec<u8>, fuel: usize) -> u64 uses alloc decreases fuel {
+    if fuel == 0 { return say(&mut why, b"expected a sequence"); }
+    let k = tag(&c.w.p, ty);
+    let form = kind(&d, n);
+    if k == TY_UNIT {
+        if form != cert_value::NULL { return say(&mut why, b"expected null for unit"); }
+        return ob_term::leaf(ob_term::UNIT, &mut c.w.t);
+    }
+    if k == TY_BOOL {
+        if form != cert_value::BOOL { return say(&mut why, b"expected a JSON boolean"); }
+        return ob_term::leaf(if cert_value::is_true(&d, n) { ob_term::BTRUE } else { ob_term::BFALSE }, &mut c.w.t);
+    }
+    if k == TY_INT || k == TY_BIGINT || k == TY_BIGUINT || k == TY_MATHINT || k == TY_MATHNAT {
+        if form != cert_value::STRING { return say(&mut why, b"expected a decimal string"); }
+        let words = cert_value::text(&d, n);
+        return integer(&mut c.w, ty, &words, &mut why);
+    }
+    if k == TY_REFINED {
+        let id = payload(&c.w.p, ty);
+        let mut def = 0u64;
+        match ob_world::refine_def(&mut c.w, id, 0) { Some(found) => { def = found + 1; }, None => {}, }
+        if def == 0 { return stopped(&mut c.w, &mut why); }
+        let own = get(&c.w.p, def - 1, REFINEDEF_BASE);
+        let v = value(&mut c, &r, own, &d, n, refined, &mut why, fuel - 1);
+        if v == 0 { return 0; }
+        // A correspondence ranges over the common base, so also over values
+        // outside of both subsets. Every other value has the refinement of its
+        // own side.
+        if refined && inside(&mut c, &r, id, v, &mut why) == 0 { return 0; }
+        return v;
+    }
+    if k == TY_ARRAY || k == TY_SLICE || k == TY_SEQ {
+        let mut el = payload(&c.w.p, ty);
+        if k == TY_ARRAY { el = get(&c.w.p, el, 0); }
+        return elements(&mut c, &r, ty, el, &d, n, refined, &mut why, fuel - 1);
+    }
+    if k == TY_OPTION { return option(&mut c, &r, ty, &d, n, refined, &mut why, fuel - 1); }
+    if k == TY_ENUM { return variant(&mut c, ty, &d, n, &mut why); }
+    if k == TY_STRUCT { return structure(&mut c, &r, ty, &d, n, refined, &mut why, fuel - 1); }
+    say(&mut why, b"a binding of a 0.2 type: not supported by rules version 1")
+}
+
+pub fn term(c: &mut Context, r: &Rules, ty: u64, d: &Doc, n: usize, refined: bool, why: &mut Vec<u8>) -> u64 uses alloc {
+    value(&mut c, &r, ty, &d, n, refined, &mut why, DEPTH)
+}
+
+// ---- The closed goal ----------------------------------------------------------
+
+// Every value is a closed literal and no inner variable shares the identity
+// of a goal variable, so nothing can be captured.
+fn instantiate(a: u64, actuals: &Table, t: &mut Terms) -> u64 uses alloc {
+    let k = ob_term::kind(&t, a);
+    if k == ob_term::VAR {
+        let v = np_map::get(&actuals, ob_term::arg(&t, a, 0));
+        return if v == 0 { a } else { v };
+    }
+    let mut xs = np_term::operands(&t, a);
+    let mut i = 0usize;
+    let mut at = np_term::slot(k, xs.len(), 0);
+    if at == np_term::NO_SLOT { return a; }
+    while at != np_term::NO_SLOT {
+        let x = instantiate(xs[at], &actuals, &mut t);
+        xs[at] = x;
+        i += 1;
+        at = np_term::slot(k, xs.len(), i);
+    }
+    mk(k, &xs, &mut t)
+}
+
+pub fn close(c: &mut Context, n: usize, actuals: &Table) -> Obligations uses alloc {
+    let at = OB * n;
+    let facts = ob_goals::oldest_first(&c.w, c.goals.list[at + OB_FACTS]);
+    let mut parts: Vec<u64> = vec_new();
+    for i in 0usize..facts.len() {
+        let one = c.w.heap[(facts[i] as usize) + 1];
+        let made = instantiate(one, &actuals, &mut c.w.t);
+        ob_term::push(&mut parts, made);
+    }
+    let claim = instantiate(c.goals.list[at + OB_CLAIM], &actuals, &mut c.w.t);
+    let denied = ob_term::not(claim, &mut c.w.t);
+    ob_term::push(&mut parts, denied);
+    let whole = ob_term::conj_keep(&parts, &mut c.w.t);
+    let before = name_text(&c.w, c.goals.list[at + OB_WHAT]);
+    let words = fill(b"closed refutation of {}", &before, b"", b"");
+    let what = ob_term::name(&words, &mut c.w.t);
+    let mut list: Vec<u64> = vec_new();
+    for i in 0usize..OB { ob_term::push(&mut list, c.goals.list[at + i]); }
+    list[OB_WHAT] = what;
+    list[OB_BINDERS] = 0;
+    list[OB_FACTS] = 0;
+    list[OB_CLAIM] = whole;
+    let made = Obligations { list: list };
+    made
+}
+
+pub fn refute(c: &mut Context, r: &Rules, n: usize, d: &Doc, tuple: usize, why: &mut Vec<u8>) -> Option<Obligations> uses alloc {
+    let problem = lengths(&c, n, &d, tuple);
+    if problem.len() > 0 { let _no = say(&mut why, &problem); return None; }
+    if !ob_compat::is_preservation(c.entries[ob_compat::ROW * n + ob_compat::ROW_RULE]) {
+        let _no = say(&mut why, b"only a public preservation rule can be refuted");
+        return None;
+    }
+    let vs = variables(&c, n);
+    let bs = ob_goals::oldest_first(&c.w, c.goals.list[OB * n + OB_BINDERS]);
+    let mut actuals = np_map::new_table();
+    let mut at = cert_value::first(&d, tuple);
+    for i in 0usize..vs.len() {
+        let ty = part(&c, vs[i], ob_compat::V_TYPE);
+        let refined = part(&c, vs[i], ob_compat::V_ROLE) != ob_compat::BASE;
+        let v = term(&mut c, &r, ty, &d, at, refined, &mut why);
+        if v == 0 {
+            let mut place: Vec<u8> = vec_new();
+            cert_text::number(&mut place, i as u64);
+            let line = fill(b"binding {}: {}", &place, &why, b"");
+            let _no = say(&mut why, &line);
+            return None;
+        }
+        let b = c.w.heap[(bs[i] as usize) + 1];
+        np_map::set(&mut actuals, b, v);
+        at = next(&d, at);
+    }
+    let made = close(&mut c, n, &actuals);
+    Some(made)
+}

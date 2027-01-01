@@ -10,6 +10,8 @@
 //   needs(core)                           what a program needs of the host
 //   emitted(r, p, s, dir, source, release), emitted_for(.., tune)
 //                                         its C, from the C program
+//   verified(r, p, s, dir, source, list)  the C of a release. Its errors are
+//                                         in `list` and not reported
 //   translated(r, p, c, dir, made)        run a call of the C program
 //   image_of(core)                        the parts of a Core program
 use cert_text::fill;
@@ -81,7 +83,7 @@ pub fn check(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 
 
 pub fn admitted(r: &mut Reporter, root: &[u8], p: &mut Package, carried: &Object) -> i32 uses alloc,env,fs,io,time {
     let s = dr_stage::stages(&carried);
-    let dir = dr_prove::prepare(&mut r,&p,&root,b"proof");
+    let dir = dr_prove::prepare(&mut r,&p);
     if dir.len() == 0 { return 1; }
     let code = dr_prove::compile(&mut r,&p,&s,&dir,&root);
     dr_stage::remove(&dir);
@@ -180,11 +182,18 @@ fn refusal(line: &[u8], files: &diag::Sources, list: &mut diag::Diagnostics) -> 
 // Run the C program with its output in the new file `made`. It writes what it
 // refuses for a caller without the sources, which this program has.
 pub fn translated(r: &mut Reporter, p: &Package, s: &Stages, c: &host::Command, dir: &[u8], made: &[u8]) -> i32 uses alloc,env,fs,io {
+    let mut list = diag::diagnostics();
+    let code = tried(&mut r,&p,&s,&c,&dir,&made,&mut list);
+    if code == 1 { cmd_report::diagnostics(&mut r,&list,&p.e.src); }
+    code
+}
+
+// 1 with the errors in `list`, which are not reported yet.
+fn tried(r: &mut Reporter, p: &Package, s: &Stages, c: &host::Command, dir: &[u8], made: &[u8], list: &mut diag::Diagnostics) -> i32 uses alloc,env,fs,io {
     let told = src_object::below(&dir,b"emitter");
     let code = dr_stage::filed(&mut r,&s,&c,&EMITTER,&made,&told);
     if code == 0 || code == dr_stage::INFRASTRUCTURE { return code; }
     let words = match std::file_snapshot::read(&told,16777216) { Ok(data) => data, Err(_) => { cmd_report::refuse(&mut r,b"K0101",b"the C program left no report"); return dr_stage::INFRASTRUCTURE; }, };
-    let mut list = diag::diagnostics();
     let mut known = true;
     let mut from = 0usize;
     for i in 0usize..words.len() {
@@ -197,7 +206,6 @@ pub fn translated(r: &mut Reporter, p: &Package, s: &Stages, c: &host::Command, 
         cmd_report::refuse(&mut r,b"K0101",b"the C program could not read the checked program");
         return dr_stage::INFRASTRUCTURE;
     }
-    cmd_report::diagnostics(&mut r,&list,&p.e.src);
     1
 }
 
@@ -205,6 +213,17 @@ pub fn translated(r: &mut Reporter, p: &Package, s: &Stages, c: &host::Command, 
 // failure the proofs exclude. The recipe of an ARM64 target also schedules
 // the C for it, unless `tune` names another choice.
 pub fn emitted_for(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], source: &[u8], release: bool, tune: &[u8]) -> i32 uses alloc,env,fs,io {
+    let c = emitter(&mut p,&s,&dir,release,&tune);
+    translated(&mut r,&p,&s,&c,&dir,&source)
+}
+
+// The C of a release for its verification, which reports the errors itself.
+pub fn verified(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], source: &[u8], list: &mut diag::Diagnostics) -> i32 uses alloc,env,fs,io {
+    let c = emitter(&mut p,&s,&dir,true,b"");
+    tried(&mut r,&p,&s,&c,&dir,&source,&mut list)
+}
+
+fn emitter(p: &mut Package, s: &Stages, dir: &[u8], release: bool, tune: &[u8]) -> host::Command uses alloc,env {
     let core = src_object::below(&dir,b"core.json");
     let mut c = dr_stage::command(&s,&EMITTER);
     host::arg(&mut c,&core);
@@ -217,14 +236,16 @@ pub fn emitted_for(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], so
         else { host::arg(&mut c,b"portable"); }
     }
     runtime(&mut c,&mut p);
-    translated(&mut r,&p,&s,&c,&dir,&source)
+    c
 }
 
 pub fn emitted(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], source: &[u8], release: bool) -> i32 uses alloc,env,fs,io {
     emitted_for(&mut r,&mut p,&s,&dir,&source,release,b"")
 }
 
-fn executable(path: &[u8]) -> i64 uses fs {
+// Windows decides by the ending of the name.
+fn executable(path: &[u8]) -> i64 uses env,fs {
+    if host::windows() { return 0; }
     let h = os_open(&path,path.len(),0);
     if h < 0 { return h; }
     let done = host_calls::sys_chmod(h,0o755);
@@ -235,6 +256,14 @@ fn executable(path: &[u8]) -> i64 uses fs {
 // Move the program to its place, which a running one can hold.
 fn placed(r: &mut Reporter, a: &rc_macos::Artifact, root: &[u8], name: &[u8]) -> Vec<u8> uses alloc,env,fs,io {
     let folder = src_object::below(&root,b"target/debug");
+    if host::windows() {
+        let mut problem: Vec<u8> = vec_new();
+        if !rel_windows::component(&name,&mut problem) {
+            let words = fill(b"invalid executable name: {}",&problem,b"",b"");
+            cmd_report::refuse(&mut r,&IO,&words);
+            return vec_new();
+        }
+    }
     let mut dest = src_object::below(&folder,&name);
     if rc_target::is_windows(rc_target::native()) { put(&mut dest,b".exe"); }
     let mut done = host::create_directories(&folder);
@@ -247,10 +276,11 @@ fn placed(r: &mut Reporter, a: &rc_macos::Artifact, root: &[u8], name: &[u8]) ->
     vec_new()
 }
 
-fn native(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], root: &[u8], carried: &Object, h: &mut Execution) -> i32 uses alloc,env,fs,io,time {
+fn native(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], root: &[u8], remarks: bool, carried: &Object, h: &mut Execution) -> i32 uses alloc,env,fs,io,time {
     cmd_history::enter(&mut h,b"native");
     let part = match needs(&p.core) { Some(n) => n, None => { cmd_report::refuse(&mut r,b"K0101",b"the checked program cannot be read again"); return dr_stage::INFRASTRUCTURE; }, };
     let mut list = diag::diagnostics();
+    if !dr_tool::available(part,&mut list) { cmd_report::diagnostics(&mut r,&list,&p.e.src); return cmd_graph::status_of(&list); }
     let ready = rc_kept::planned(&mut p.tools.k,false,false,part,&carried,&mut list);
     if !ready.good { cmd_report::diagnostics(&mut r,&list,&p.e.src); return cmd_graph::status_of(&list); }
     dr_tool::recorded(&mut h,&mut p,&ready,&carried);
@@ -273,29 +303,31 @@ fn native(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], root: &[u8]
     cmd_history::enter(&mut h,b"publish");
     let name = cert_text::copy(&p.i.root);
     let dest = placed(&mut r,&made,&root,&name);
-    dr_stage::remove(&out);
-    if dest.len() == 0 { return 1; }
+    if dest.len() == 0 { dr_stage::remove(&out); return 1; }
     let mut words = fill(b"linked {} (",&dest,b"",b"");
     cert_text::number(&mut words,made.size as u64);
     put(&mut words,b" bytes, ");
     put(&mut words,&made.digest);
     put(&mut words,b")");
     cmd_report::status(&r,b"cc",&words);
+    if remarks { dr_speed::report(&mut r,&mut p.tools.k,&carried,&p.i.root,&p.core,&p.e.src,false,part & rc_target::RUNTIME != 0,&source,&made.generated_c,&out); }
+    dr_stage::remove(&out);
     0
 }
 
-fn proved(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], root: &[u8], carried: &Object, h: &mut Execution) -> i32 uses alloc,env,fs,io,time {
+fn proved(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], root: &[u8], remarks: bool, carried: &Object, h: &mut Execution) -> i32 uses alloc,env,fs,io,time {
     cmd_history::enter(&mut h,b"goals");
     let code = dr_prove::compile(&mut r,&p,&s,&dir,&root);
     dr_prove::observed(&mut h,&dir);
     if code != 0 { return code; }
     cmd_history::enter(&mut h,b"policy");
-    if !p.i.library { return native(&mut r,&mut p,&s,&dir,&root,&carried,&mut h); }
+    if !p.i.library { return native(&mut r,&mut p,&s,&dir,&root,remarks,&carried,&mut h); }
     cmd_report::status(&r,b"Kamotsu",b"source library proved; its modules build into each consuming executable");
+    if remarks { dr_speed::report(&mut r,&mut p.tools.k,&carried,&p.i.root,&p.core,&p.e.src,false,false,b"",b"",b""); }
     0
 }
 
-pub fn build(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+pub fn build(r: &mut Reporter, root: &[u8], f: &Flags, remarks: bool, carried: &Object) -> i32 uses alloc,env,fs,io,time {
     let s = dr_stage::stages(&carried);
     let o = cmd_approval::operation(b"build",cmd_inputs::ANY,false);
     let mut h = cmd_history::start(&root,false);
@@ -304,8 +336,8 @@ pub fn build(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 
         return 1;
     }, };
     let mut code = 1i32;
-    let dir = dr_prove::prepare(&mut r,&p,&root,b"proof");
-    if dir.len() > 0 { code = proved(&mut r,&mut p,&s,&dir,&root,&carried,&mut h); }
+    let dir = dr_prove::prepare(&mut r,&p);
+    if dir.len() > 0 { code = proved(&mut r,&mut p,&s,&dir,&root,remarks,&carried,&mut h); }
     dr_stage::remove(&dir);
     cmd_history::finish(&mut r,&h,&root,code);
     code

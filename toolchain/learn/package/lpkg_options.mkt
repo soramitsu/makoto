@@ -1,0 +1,481 @@
+// The options of `kamotsu learn` for a teacher in the package. The options of
+// --minimize, --inspect, --evaluate and the comparisons have other parsers.
+//
+// Interface
+//   parse(args) -> Options       `problem` has the reason of a refusal, which
+//                                is a wrong command line: code K0001, the
+//                                help text and exit status 2. The first wrong
+//                                option counts, and then the first conflict.
+//                                The other fields mean nothing then
+//   qualified(words, module, name) -> reason
+//                                read MODULE::FN
+//   decimal(words)               a signed decimal integer of any size without
+//                                a plus sign and leading zeros, or nothing
+//   unsigned(words, most)        a number of machine size
+//   *_NAMES                      the spelling of each code, for
+//                                cert_text::word
+//
+// A text option that was not given is empty, for no option takes an empty
+// value.
+use cert_text::List;
+use cert_text::byte;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_text::reset;
+use cert_text::word_index;
+use std::byte_index::compare;
+
+// Not chosen. Only `architecture`, `native` and the counts keep this value.
+pub const NONE: usize = 18446744073709551615;
+
+// What is learned from: generated samples, a file with inputs or every input.
+pub const EXHAUSTIVE: usize = 0;
+pub const GENERATED: usize = 1;
+pub const PROVIDED: usize = 2;
+
+pub const STRUCTURE_NAMES: [u8; 22] = b"auto bit-tree gnn fold";
+pub const AUTO: usize = 0;
+pub const BIT_TREE: usize = 1;
+pub const GNN: usize = 2;
+pub const FOLD: usize = 3;
+
+pub const ARCHITECTURE_NAMES: [u8; 60] = b"auto constant affine tree error-tree boosted relu deep scale";
+pub const ANY: usize = 0;
+pub const CONSTANT: usize = 1;
+pub const AFFINE: usize = 2;
+pub const TREE: usize = 3;
+pub const ERROR_TREE: usize = 4;
+pub const BOOSTED: usize = 5;
+pub const RELU: usize = 6;
+pub const DEEP: usize = 7;
+pub const SCALE: usize = 8;
+
+pub const OBJECTIVE_NAMES: [u8; 21] = b"latency accuracy size";
+pub const LATENCY: usize = 0;
+pub const ACCURACY: usize = 1;
+pub const SIZE: usize = 2;
+
+pub const LENGTH_NAMES: [u8; 66] = b"aligned learned sequence stream stop predicate function generalize";
+pub const ALIGNED: usize = 0;
+pub const LEARNED_LENGTH: usize = 1;
+pub const SEQUENCE: usize = 2;
+pub const STREAM: usize = 3;
+pub const STOP: usize = 4;
+pub const PREDICATE: usize = 5;
+pub const FUNCTION: usize = 6;
+pub const GENERALIZE: usize = 7;
+
+pub const RANKING_NAMES: [u8; 21] = b"size learned adaptive";
+pub const BY_SIZE: usize = 0;
+pub const LEARNED: usize = 1;
+pub const ADAPTIVE: usize = 2;
+
+pub const COUNTEREXAMPLE_NAMES: [u8; 55] = b"off auto opaque bit feedback guided exhaustive boundary";
+pub const OFF: usize = 0;
+pub const SOME: usize = 1;
+pub const OPAQUE: usize = 2;
+pub const BIT: usize = 3;
+pub const FEEDBACK: usize = 4;
+pub const GUIDED: usize = 5;
+pub const EVERY: usize = 6;
+pub const BOUNDARY: usize = 7;
+
+// At most one of these. They take the place of a numeric model.
+pub const POLICY_NAMES: [u8; 62] = b"none --discover --learn-representation --induce --learn-memory";
+pub const DISCOVER: usize = 1;
+pub const REPRESENTATION: usize = 2;
+pub const INDUCE: usize = 3;
+pub const MEMORY: usize = 4;
+
+// Widen the hidden state only if no smaller one meets the error, or compare
+// all widths. Other values are the width.
+pub const WIDEN: usize = 0;
+pub const COMPARE: usize = 5;
+const MAX_WIDTH: u64 = 4;
+const MAX_HOPS: u64 = 8;
+const MAX_PROBES: usize = 256;
+pub const QUERY_LIMIT: usize = 65536;
+pub const MAX_OPAQUE_QUERIES: usize = 131072;
+
+pub const STATIC: usize = 0;
+pub const NATIVE: usize = 1;
+
+pub struct Options {
+    pub problem: Vec<u8>,
+    pub module: Vec<u8>, pub item: Vec<u8>,
+    pub target_module: Vec<u8>, pub target: Vec<u8>,
+    // The target has the default name.
+    pub implicit: bool,
+    // The file of a guarded lookup. Without it a model is fitted, and the
+    // options from here to `samples` are its.
+    pub keys: Vec<u8>,
+    pub structure: usize,
+    // NONE if it was left open.
+    pub architecture: usize,
+    pub output_length: usize,
+    pub stop_module: Vec<u8>, pub stop: Vec<u8>,
+    // --prove-equivalent all or all-success
+    pub all_inputs: bool,
+    // The greatest depth of a graph model, or NONE.
+    pub hops: usize,
+    pub hidden: usize,
+    pub max_error: u64,
+    pub objective: usize,
+    pub sampling: usize, pub samples: usize, pub inputs: Vec<u8>,
+    // How many rows an adaptive sampler may ask for, or NONE.
+    pub probes: usize,
+    pub policy: usize,
+    pub ranking: usize,
+    pub counterexamples: usize,
+    pub probe_values: Vec<u8>, pub probe_limit: usize,
+    pub warm_start: bool,
+    // An error limit of a warm start as it was given, in decimal. It may be
+    // greater than max_error can hold. Empty means that there is none.
+    pub warm_error: Vec<u8>,
+    pub out: Vec<u8>,
+    // STATIC, NATIVE or NONE. The default needs the types of the inputs.
+    pub native: usize,
+    // The domain of an equivalence proof.
+    pub equivalence: Vec<u8>
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+fn is_flag(words: &[u8]) -> bool { words.len() > 1 && words[0] == 45 && words[1] == 45 }
+
+fn is_name(words: &[u8]) -> bool {
+    if words.len() == 0 || cert_text::is_digit(words[0]) { return false; }
+    for i in 0usize..words.len() {
+        if !cert_text::is_digit(words[i]) && !cert_text::is_letter(words[i]) && words[i] != 95 { return false; }
+    }
+    true
+}
+
+pub fn qualified(words: &[u8], module: &mut Vec<u8>, name: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let mut i = 0usize;
+    while i+1 < words.len() && !(words[i] == 58 && words[i+1] == 58) decreases words.len()-i { i += 1; }
+    if i+1 >= words.len() || !is_name(&words[0..i]) || !is_name(&words[i+2..words.len()]) {
+        return fill(b"expected MODULE::FN, got `{}`",&words,b"",b"");
+    }
+    reset(&mut module,&words[0..i]);
+    reset(&mut name,&words[i+2..words.len()]);
+    vec_new()
+}
+
+pub fn decimal(words: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    if words.len() > 0 && (words[0] == 43 || words[0] == 45) { at = 1; }
+    if at == words.len() { return out; }
+    for i in at..words.len() { if !cert_text::is_digit(words[i]) { return out; } }
+    while at+1 < words.len() && words[at] == 48 decreases words.len()-at { at += 1; }
+    // There is no negative zero.
+    if words[0] == 45 && words[at] != 48 { byte(&mut out,45); }
+    put(&mut out,&words[at..words.len()]);
+    out
+}
+
+pub fn unsigned(words: &[u8], most: u64) -> Option<u64> {
+    let mut at = 0usize;
+    if words.len() > 1 && words[0] == 43 { at = 1; }
+    if at == words.len() { return None; }
+    let mut n = 0u64;
+    for i in at..words.len() {
+        if !cert_text::is_digit(words[i]) { return None; }
+        let digit = (words[i]-48) as u64;
+        if digit > most || n > (most-digit)/10 { return None; }
+        n = n*10+digit;
+    }
+    Some(n)
+}
+
+// A number between two bounds, or NONE after a refusal.
+fn number(problem: &mut Vec<u8>, words: &[u8], least: u64, most: u64, message: &[u8]) -> usize uses alloc {
+    match unsigned(&words,most) {
+        Some(n) => { if n >= least { return n as usize; } },
+        None => {},
+    }
+    put(&mut problem,&message);
+    NONE
+}
+
+// The code of a word, or NONE after a refusal.
+fn choice(problem: &mut Vec<u8>, names: &[u8], first: usize, words: &[u8], message: &[u8]) -> usize uses alloc {
+    match word_index(&names,&words) { Some(n) => { if n >= first { return n; } }, None => {}, }
+    put(&mut problem,&message);
+    NONE
+}
+
+// What was given so far, where the default value would not show it.
+struct Given { limit: bool, warm: bool, sampling: bool, hidden: bool }
+
+fn empty() -> Options uses alloc {
+    Options {
+        problem: vec_new(), module: vec_new(), item: vec_new(), target_module: vec_new(), target: vec_new(),
+        implicit: false, keys: vec_new(), structure: AUTO, architecture: NONE, output_length: NONE,
+        stop_module: vec_new(), stop: vec_new(), all_inputs: false, hops: NONE, hidden: WIDEN, max_error: 0,
+        objective: NONE, sampling: EXHAUSTIVE, samples: 0, inputs: vec_new(), probes: NONE, policy: 0,
+        ranking: NONE, counterexamples: NONE, probe_values: vec_new(), probe_limit: NONE, warm_start: false,
+        warm_error: vec_new(), out: vec_new(), native: NONE, equivalence: vec_new(),
+    }
+}
+
+fn refuse(o: &mut Options, message: &[u8]) uses alloc { put(&mut o.problem,&message); }
+
+const ITEM: usize = 0;
+const TARGET: usize = 1;
+
+fn named(o: &mut Options, words: &[u8], what: usize) uses alloc {
+    let mut module: Vec<u8> = vec_new();
+    let mut name: Vec<u8> = vec_new();
+    let why = qualified(&words,&mut module,&mut name);
+    refuse(&mut o,&why);
+    if what == ITEM { put(&mut o.module,&module); put(&mut o.item,&name); }
+    if what == TARGET { put(&mut o.target_module,&module); put(&mut o.target,&name); }
+    if what == PREDICATE { put(&mut o.stop_module,&module); put(&mut o.stop,&name); }
+}
+
+fn error_limit(o: &mut Options, g: &mut Given, words: &[u8]) uses alloc {
+    g.limit = true;
+    if !g.warm {
+        match unsigned(&words,4294967295) {
+            Some(n) => { o.max_error = n; },
+            None => { refuse(&mut o,b"--max-error takes a nonnegative u32"); },
+        }
+        return;
+    }
+    let digits = decimal(&words);
+    if digits.len() == 0 || digits[0] == 45 { refuse(&mut o,b"--max-error takes a nonnegative decimal integer"); return; }
+    reset(&mut o.warm_error,&digits);
+    match unsigned(&digits,4294967295) { Some(n) => { o.max_error = n; }, None => { o.max_error = 4294967295; }, }
+}
+
+fn architecture(o: &mut Options, words: &[u8]) uses alloc {
+    // `auto` here is a model of numbers whose family is left open.
+    match word_index(&STRUCTURE_NAMES,&words) { Some(n) => { if n != AUTO { o.structure = n; return; } }, None => {}, }
+    o.architecture = choice(&mut o.problem,&ARCHITECTURE_NAMES,0,&words,
+        b"--architecture takes auto, constant, affine, tree, error-tree, boosted, relu, deep, scale, bit-tree, gnn or fold");
+}
+
+fn hidden(o: &mut Options, g: &mut Given, words: &[u8]) uses alloc {
+    g.hidden = true;
+    if is(&words,b"auto") { o.hidden = COMPARE; return; }
+    o.hidden = number(&mut o.problem,&words,1,MAX_WIDTH,b"--hidden-width takes auto or 1..=4");
+}
+
+// Take one option with its value. An option that was given before is not
+// known any more.
+fn take(o: &mut Options, g: &mut Given, flag: &[u8], words: &[u8]) uses alloc {
+    if is(&flag,b"--item") && o.item.len() == 0 { named(&mut o,&words,ITEM); return; }
+    if is(&flag,b"--as") && o.target.len() == 0 { named(&mut o,&words,TARGET); return; }
+    if is(&flag,b"--out") && o.out.len() == 0 { put(&mut o.out,&words); return; }
+    if is(&flag,b"--probe-values") && o.probe_values.len() == 0 { put(&mut o.probe_values,&words); return; }
+    if is(&flag,b"--probe-limit") && o.probe_limit == NONE {
+        o.probe_limit = number(&mut o.problem,&words,65536,131072,b"--probe-limit takes 65536..=131072");
+        return;
+    }
+    if is(&flag,b"--ranking") && o.ranking == NONE {
+        o.ranking = choice(&mut o.problem,&RANKING_NAMES,0,&words,b"--ranking takes size, learned or adaptive");
+        return;
+    }
+    if is(&flag,b"--counterexamples") && o.counterexamples == NONE {
+        o.counterexamples = choice(&mut o.problem,&COUNTEREXAMPLE_NAMES,0,&words,
+            b"--counterexamples takes off, auto, opaque, bit, feedback, guided, exhaustive or boundary");
+        return;
+    }
+    if is(&flag,b"--max-error") || is(&flag,b"--keys") {
+        if g.limit || o.keys.len() > 0 { refuse(&mut o,b"choose exactly one of --max-error and --keys"); return; }
+        if is(&flag,b"--keys") { put(&mut o.keys,&words); return; }
+        error_limit(&mut o,&mut g,&words);
+        return;
+    }
+    if is(&flag,b"--samples") && !g.sampling {
+        g.sampling = true;
+        o.sampling = GENERATED;
+        o.samples = number(&mut o.problem,&words,2,65536,b"--samples takes 2..=65536");
+        return;
+    }
+    if is(&flag,b"--inputs") && !g.sampling {
+        g.sampling = true;
+        o.sampling = PROVIDED;
+        put(&mut o.inputs,&words);
+        return;
+    }
+    if is(&flag,b"--probes") && o.probes == NONE {
+        // The greatest number that is NONE is above every limit, too.
+        o.probes = number(&mut o.problem,&words,2,18446744073709551615,b"--probes takes 2..");
+        if o.problem.len() == 0 && o.probes == NONE { o.probes = NONE-1; }
+        return;
+    }
+    if is(&flag,b"--hops") && o.hops == NONE {
+        o.hops = number(&mut o.problem,&words,1,MAX_HOPS,b"--hops takes a maximum depth of 1..=8");
+        return;
+    }
+    if is(&flag,b"--hidden-width") && !g.hidden { hidden(&mut o,&mut g,&words); return; }
+    if is(&flag,b"--architecture") && o.architecture == NONE && o.structure == AUTO { architecture(&mut o,&words); return; }
+    if is(&flag,b"--stop-predicate") && o.stop.len() == 0 { named(&mut o,&words,PREDICATE); return; }
+    if is(&flag,b"--output-length") && o.output_length == NONE {
+        o.output_length = choice(&mut o.problem,&LENGTH_NAMES,1,&words,
+            b"--output-length takes learned, sequence, stream, stop, predicate, function or generalize");
+        return;
+    }
+    if is(&flag,b"--prove-equivalent") && o.equivalence.len() == 0 { put(&mut o.equivalence,&words); return; }
+    if is(&flag,b"--selection") && o.native == NONE {
+        o.native = choice(&mut o.problem,b"static native",0,&words,b"--selection takes native or static");
+        return;
+    }
+    if is(&flag,b"--optimize") && o.objective == NONE {
+        o.objective = choice(&mut o.problem,&OBJECTIVE_NAMES,0,&words,b"--optimize takes latency, accuracy or size");
+        return;
+    }
+    let message = fill(b"unexpected or repeated learn option `{}`",&flag,b"",b"");
+    refuse(&mut o,&message);
+}
+
+fn one_policy(o: &mut Options, flag: &[u8], n: usize) uses alloc {
+    if o.policy == n {
+        let message = fill(b"repeated learn option `{}`",&flag,b"",b"");
+        refuse(&mut o,&message);
+        return;
+    }
+    if o.policy > 0 {
+        let first = cert_text::word(&POLICY_NAMES,o.policy);
+        let message = fill(b"choose only one of {} and {}",&first,&flag,b"");
+        refuse(&mut o,&message);
+        return;
+    }
+    o.policy = n;
+}
+
+fn read(o: &mut Options, g: &mut Given, args: &List) uses alloc {
+    let count = cert_text::entries(&args);
+    let mut i = 0usize;
+    while i < count && o.problem.len() == 0 decreases count-i {
+        let flag = cert_text::entry(&args,i);
+        i += 1;
+        if is(&flag,b"--warm-start") {
+            if o.warm_start { refuse(&mut o,b"repeated learn option `--warm-start`"); }
+            o.warm_start = true;
+            continue;
+        }
+        let mut policy = 0usize;
+        if is_flag(&flag) { match word_index(&POLICY_NAMES,&flag) { Some(n) => { policy = n; }, None => {}, } }
+        if policy > 0 { one_policy(&mut o,&flag,policy); continue; }
+        let mut words: Vec<u8> = vec_new();
+        if i < count { let given = cert_text::entry(&args,i); put(&mut words,&given); }
+        i += 1;
+        if words.len() == 0 || is_flag(&words) {
+            let message = fill(b"expected a value after `{}`",&flag,b"",b"");
+            refuse(&mut o,&message);
+            return;
+        }
+        take(&mut o,&mut g,&flag,&words);
+    }
+}
+
+// Options that only a search for an expression has.
+fn induction_problem(o: &Options) -> Vec<u8> uses alloc {
+    if o.counterexamples != NONE && o.policy != INDUCE { return copy(b"--counterexamples requires --induce"); }
+    if o.probe_values.len() > 0 && o.counterexamples != OPAQUE { return copy(b"--probe-values requires --induce --counterexamples opaque"); }
+    if o.probe_limit != NONE && o.counterexamples != OPAQUE && o.counterexamples != BIT && o.counterexamples != FEEDBACK {
+        return copy(b"--probe-limit requires --induce --counterexamples opaque, bit or feedback");
+    }
+    if o.ranking != NONE && o.policy != INDUCE { return copy(b"--ranking requires --induce"); }
+    vec_new()
+}
+
+// A search that already exists starts from a learned candidate.
+fn warm(o: &mut Options, g: &mut Given) uses alloc {
+    if o.item.len() == 0 || o.keys.len() > 0 || o.policy > 0 || o.structure != AUTO || o.output_length != NONE
+        || o.hops != NONE || g.hidden || o.stop.len() > 0 || o.equivalence.len() > 0
+        || (o.objective != NONE && o.objective != LATENCY) {
+        refuse(&mut o,b"--warm-start requires a numeric --item and optimizes complete search latency");
+        return;
+    }
+    // A seed may be arbitrarily far from the returned candidate. The search
+    // itself must still meet the original contract.
+    if !g.limit { o.max_error = 4294967295; g.limit = true; }
+    if !g.sampling { o.sampling = GENERATED; o.samples = 256; g.sampling = true; }
+}
+
+fn is_open(o: &Options) -> bool { o.architecture == NONE || o.architecture == ANY }
+
+// Conflicts of the options once their defaults are known.
+fn conflict(o: &Options, g: &Given, optimized: bool) -> Vec<u8> uses alloc {
+    let exact = g.limit && o.max_error == 0;
+    let graph = o.hops != NONE || g.hidden;
+    if o.policy > 0 && (o.architecture != NONE || o.structure != AUTO || optimized) {
+        let mode = cert_text::word(&POLICY_NAMES,o.policy);
+        return fill(b"{} excludes --architecture and --optimize",&mode,b"",b"");
+    }
+    if o.policy > 0 || o.structure == BIT_TREE {
+        let mut mode = copy(b"bit-tree");
+        if o.policy > 0 { let own = cert_text::word(&POLICY_NAMES,o.policy); reset(&mut mode,&own); }
+        if o.sampling != GENERATED || !exact { return fill(b"{} requires --samples N and --max-error 0",&mode,b"",b""); }
+        if o.native == NATIVE || o.output_length != NONE || graph || o.probes != NONE {
+            return fill(b"{} uses static selection without structured options or probes",&mode,b"",b"");
+        }
+    }
+    if o.native == NATIVE && o.objective != LATENCY { return copy(b"--selection native requires the latency objective"); }
+    if graph && ((o.structure == FOLD && o.hops != NONE) || !is_open(&o)) {
+        return copy(b"--hops requires gnn or auto, --hidden-width also accepts fold");
+    }
+    if o.probes != NONE && (o.keys.len() > 0 || o.structure != AUTO || graph) {
+        return copy(b"--probes supports numeric models and fixed feature encoders only");
+    }
+    if o.output_length != NONE && (o.probes != NONE || o.keys.len() > 0 || !is_open(&o)) {
+        return copy(b"--output-length requires a graph or tree vector model");
+    }
+    if o.equivalence.len() > 0 && !exact { return copy(b"--prove-equivalent requires --max-error 0"); }
+    if o.keys.len() > 0 {
+        if o.objective != LATENCY || o.architecture != NONE || g.sampling || o.structure != AUTO || graph {
+            return copy(b"--keys supports only guarded lookup and --optimize latency");
+        }
+        return vec_new();
+    }
+    if !g.limit { return copy(b"learn requires --max-error N or --keys FILE"); }
+    vec_new()
+}
+
+fn settle(o: &mut Options, g: &mut Given) uses alloc {
+    let own = induction_problem(&o);
+    refuse(&mut o,&own);
+    if o.problem.len() > 0 { return; }
+    if o.warm_start { warm(&mut o,&mut g); }
+    if o.problem.len() > 0 { return; }
+    if o.probes != NONE && o.probes > MAX_PROBES { refuse(&mut o,b"--probes takes 2..=256 for this sampler"); return; }
+    if o.item.len() == 0 { refuse(&mut o,b"learn requires exactly one of --item MODULE::FN and --examples FILE"); return; }
+    if o.target.len() == 0 {
+        o.implicit = true;
+        let module = copy(&o.module);
+        let name = fill(b"{}_learned",&o.item,b"",b"");
+        put(&mut o.target_module,&module);
+        put(&mut o.target,&name);
+    }
+    let optimized = o.objective != NONE;
+    if !optimized { o.objective = if o.policy > 0 { ACCURACY } else { LATENCY }; }
+    if o.native == NONE && (o.objective != LATENCY || o.structure == BIT_TREE) { o.native = STATIC; }
+    if o.stop.len() > 0 {
+        if o.output_length != NONE && o.output_length != PREDICATE { refuse(&mut o,b"--stop-predicate requires --output-length predicate"); return; }
+        o.output_length = PREDICATE;
+    }
+    let why = conflict(&o,&g,optimized);
+    refuse(&mut o,&why);
+    if o.problem.len() > 0 { return; }
+    if o.output_length == NONE { o.output_length = ALIGNED; }
+    o.all_inputs = is(&o.equivalence,b"all") || is(&o.equivalence,b"all-success");
+    if o.ranking == NONE { o.ranking = BY_SIZE; }
+    if o.counterexamples == NONE { o.counterexamples = OFF; }
+    if o.probe_limit == NONE { o.probe_limit = QUERY_LIMIT; }
+}
+
+pub fn parse(args: &List) -> Options uses alloc {
+    let mut o = empty();
+    // The error limit of a warm start has no bound, wherever the option is.
+    let mut g = Given { limit: false, warm: false, sampling: false, hidden: false };
+    for i in 0usize..cert_text::entries(&args) { if cert_text::compare_entry(&args,i,b"--warm-start") == 0 { g.warm = true; } }
+    read(&mut o,&mut g,&args);
+    if o.problem.len() == 0 { settle(&mut o,&mut g); }
+    o
+}

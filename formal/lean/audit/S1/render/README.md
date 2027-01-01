@@ -1,7 +1,7 @@
 # S1 observations and counterexamples
 
 The [production driver](../../../../native/s1_production/README.md) checks
-the identities from the Rust Core observer before the renderers emit Lean.
+the identities from the [production observer](../observers/production.mkt) before the renderers emit Lean.
 It also checks the compiler diagnostics for changed sources, release bytes
 and verifier results when requested. The [Lean check](../check.sh) elaborates
 the completed files and runs the kernel checker.
@@ -127,7 +127,7 @@ occurrence count, failing goal identifier and counterexample arity.
 Run the [sample](../CORE-VC.md), [widths](../CORE-VC.md#every-integer-width),
 [calls](../CORE-VC-CALLS.md), [recursion](../CORE-VC-REC.md) and
 [loop](../CORE-VC-LOOP.md) checks through [the shared host](../core_vc.sh).
-The Rust observer supplies Core and the rule-2 inventory. An independent
+The production observer supplies Core and the rule-2 inventory. An independent
 reader proposes the Core JSON tree for Lean's serialization check.
 The separate direct receipt audit invokes only the witness renderer and
 derives validity from the receipts. The focused shell test checks the

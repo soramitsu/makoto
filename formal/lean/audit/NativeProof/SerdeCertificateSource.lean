@@ -1,4 +1,4 @@
--- Generated from the expanded serde Serialize implementations by serde_certificate.sh.
+-- Record of revision 48cecfbf: the expanded serde Serialize implementations of that revision.
 import audit.NativeProof.SerdeValueWriter
 
 namespace NativeProof.SerdeCertificateSource

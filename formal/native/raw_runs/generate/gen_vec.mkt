@@ -1,0 +1,585 @@
+// A seeded generator of functions over vectors. The first function owns two
+// vectors or borrows from outside, the others borrow. It tracks which places
+// the checks admit while lengths change, and sometimes ignores what it knows.
+use gen_case::R;
+use gen_case::V;
+use gen_case::W;
+use gen_core::Builder;
+use gen_core::NOWHERE;
+use gen_core::Place;
+use gen_core::append;
+use gen_core::assign;
+use gen_core::block;
+use gen_core::branch;
+use gen_core::byte;
+use gen_core::check_index;
+use gen_core::cp;
+use gen_core::cut;
+use gen_core::deref;
+use gen_core::drop_place;
+use gen_core::lend;
+use gen_core::let_bin;
+use gen_core::let_len;
+use gen_core::let_load;
+use gen_core::let_none;
+use gen_core::let_use;
+use gen_core::look;
+use gen_core::mv;
+use gen_core::num;
+use gen_core::operate;
+use gen_core::pl;
+use gen_core::put;
+use gen_core::ranged;
+use gen_core::same_place;
+use gen_core::temp;
+use gen_core::value;
+use gen_kinds::K_BYTE;
+use gen_kinds::K_CELL;
+use gen_kinds::K_FLAG;
+use gen_kinds::K_OPT;
+use gen_kinds::K_SIZE;
+use gen_kinds::plain;
+use gen_kinds::type_of;
+use gen_run::Batch;
+use gen_slice_case::between;
+use gen_slice_case::spot;
+use gen_spots::CUT;
+use gen_spots::LIST;
+use gen_spots::NOT;
+use gen_spots::NO_KIND;
+use gen_spots::ONE;
+use gen_spots::Spots;
+use gen_spots::admit;
+use gen_spots::chosen;
+use gen_spots::enter;
+use gen_spots::form;
+use gen_spots::kind;
+use gen_spots::new_call;
+use gen_spots::new_function;
+use gen_spots::nowhere;
+use gen_spots::one_size;
+use gen_spots::parameter;
+use gen_spots::parts;
+use gen_spots::place_of;
+use gen_spots::shape;
+use gen_spots::shape_type;
+use gen_spots::slips;
+use gen_spots::spot_count;
+use gen_spots::use_place;
+use gen_spots::used_place;
+use gen_types::BOOL;
+use gen_types::BYTE;
+use gen_types::SIZE;
+use gen_types::UNIT;
+use gen_types::integer;
+use gen_types::maybe;
+use gen_types::vector;
+use gen_values::below;
+use gen_values::chance;
+use gen_values::one_of;
+use gen_vec_case::length;
+use gen_vec_case::room;
+use core_ids::BINOP_ADD;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::HEAPOP_MEMREPLACE;
+use core_ids::HEAPOP_MEMSWAP;
+use core_ids::HEAPOP_SLICESWAP;
+use core_ids::HEAPOP_VECEXTENDFROMSLICE;
+use core_ids::HEAPOP_VECINSERT;
+use core_ids::HEAPOP_VECNEW;
+use core_ids::HEAPOP_VECPOP;
+use core_ids::HEAPOP_VECPUSH;
+use core_ids::HEAPOP_VECREMOVE;
+use core_ids::HEAPOP_VECREVERSE;
+use core_ids::HEAPOP_VECSWAPREMOVE;
+use core_ids::HEAPOP_VECTRUNCATE;
+use core_ids::INTTY_U32;
+
+const ELEMENTS: [u64; 3] = [0,5,4];
+
+// ---- Choices -----------------------------------------------------------------
+
+// Whether p can be lent beside the loans that the call has so far.
+fn apart(g: &Spots, p: Place, own: bool) -> bool {
+    for k in 0usize..g.owned.len() {
+        let q = used_place(&g,k);
+        if !(own || g.owned[k] == 1) || p.local != q.local { continue; }
+        if p.n == 0 || q.n == 0 || same_place(p,q) { return false; }
+    }
+    true
+}
+
+// What a choice asks of a spot: a container that can be divided, one value, a
+// writable vector, a writable container, another vector of the shape x than
+// the spot `one`, bytes outside the variable of `one`, or a loan of shape x.
+const DIVISIBLE: u64 = 0;
+const VALUE: u64 = 1;
+const VECTOR: u64 = 2;
+const CONTAINER: u64 = 3;
+const PARTNER: u64 = 4;
+const SOURCE: u64 = 5;
+const LOAN: u64 = 6;
+fn good(g: &Spots, i: usize, rule: u64, x: u64, one: Place, own: bool, slip: bool) -> bool {
+    let s = g.shapes[i];
+    let p = place_of(&g,i);
+    let writable = g.writable[i] == 1;
+    if rule == DIVISIBLE { return parts(s) != NO_KIND && !ranged(p); }
+    if rule == VALUE { return form(s) == ONE; }
+    if rule == VECTOR { return form(s) == LIST && (writable || slip); }
+    if rule == CONTAINER { return parts(s) != NO_KIND && (writable || slip); }
+    if rule == PARTNER { return s == x && writable && (slip || !same_place(p,one)); }
+    if rule == SOURCE { return parts(s) == K_BYTE && (slip || p.local != one.local); }
+    if form(x) == CUT { if parts(s) != kind(x) { return false; } } else if s != x { return false; }
+    slip || (writable || !own) && apart(&g,p,own)
+}
+fn find(g: &mut Spots, rule: u64, x: u64, one: Place, own: bool, slip: bool) -> usize uses alloc {
+    let mut all: Vec<u64> = vec_new();
+    for i in 0usize..spot_count(&g) { if good(&g,i,rule,x,one,own,slip) { put(&mut all,i as u64); } }
+    chosen(&mut g,&all)
+}
+fn some(g: &mut Spots, rule: u64, slip: bool) -> usize uses alloc { find(&mut g,rule,0,pl(0),false,slip) }
+fn number(g: &mut Spots) -> u64 {
+    if g.sizes.len() == 0 || chance(&mut g.d,55) { return num((below(&mut g.d,6)/2) as u64); }
+    cp(one_size(&mut g))
+}
+
+// Keep the spots for which `keep` holds one.
+fn keep_spots(g: &mut Spots, keep: &[u64]) uses alloc {
+    let mut k = spot_count(&g);
+    while k > 0 {
+        k -= 1;
+        if keep[k] == 0 { gen_spots::remove(&mut g,k); }
+    }
+}
+// The elements of p have no known places any more.
+fn forget(g: &mut Spots, p: Place) uses alloc {
+    if slips(&mut g) { return; }
+    let mut keep: Vec<u64> = vec_new();
+    for k in 0usize..spot_count(&g) { let q = place_of(&g,k); put(&mut keep,if q.local != p.local || q.n <= p.n { 1u64 } else { 0u64 }); }
+    keep_spots(&mut g,&keep);
+}
+// Only whole variables, and the place `one`, have known places.
+fn forget_parts(g: &mut Spots, one: Place) uses alloc {
+    let mut keep: Vec<u64> = vec_new();
+    for k in 0usize..spot_count(&g) { let q = place_of(&g,k); put(&mut keep,if q.n == 0 || same_place(q,one) { 1u64 } else { 0u64 }); }
+    keep_spots(&mut g,&keep);
+}
+
+// ---- Steps -------------------------------------------------------------------
+
+fn element(b: &mut Builder, g: &mut Spots, c: u64) uses alloc {
+    let i = some(&mut g,DIVISIBLE,false);
+    if i == NOT { return; }
+    let k = parts(g.shapes[i]);
+    let writable = g.writable[i] == 1;
+    let n = number(&mut g);
+    let p = spot(&mut b,c,place_of(&g,i),n);
+    admit(&mut g,p,shape(ONE,k,0),writable);
+}
+fn part(b: &mut Builder, g: &mut Spots, c: u64) uses alloc {
+    let i = some(&mut g,DIVISIBLE,false);
+    if i == NOT { return; }
+    let k = parts(g.shapes[i]);
+    let writable = g.writable[i] == 1;
+    let mut hi = 0u64;
+    if chance(&mut g.d,60) { hi = cp(length(&mut b,c,place_of(&g,i))); } else { hi = number(&mut g); }
+    let lo = num(below(&mut g.d,2) as u64);
+    let p = between(&mut b,c,place_of(&g,i),lo,hi);
+    admit(&mut g,p,shape(CUT,k,0),writable);
+}
+// Replaces, reads or drops an element.
+fn touch(b: &mut Builder, g: &mut Spots, c: u64) uses alloc {
+    let i = some(&mut g,VALUE,false);
+    if i == NOT { return; }
+    let p = place_of(&g,i);
+    let k = kind(g.shapes[i]);
+    let write = g.writable[i] == 1 || slips(&mut g);
+    if k == K_BYTE || k == K_CELL {
+        let q = if k == K_CELL { deref(p) } else { p };
+        if write { assign(&mut b,c,q,byte(below(&mut g.d,9) as u64)); return; }
+        let t = temp(&mut b,BYTE);
+        let_load(&mut b,c,t,q);
+    } else if write {
+        drop_place(&mut b,c,p);
+        if slips(&mut g) { return; }
+        let t = temp(&mut b,type_of(k));
+        let_none(&mut b,c,t);
+        assign(&mut b,c,p,mv(t));
+    } else {
+        let t = temp(&mut b,integer(INTTY_U32));
+        gen_core::let_tag(&mut b,c,t,p);
+    }
+}
+fn gone(b: &mut Builder, g: &mut Spots, c: u64, k: u64, t: u64) uses alloc {
+    if !plain(k) && !slips(&mut g) { drop_place(&mut b,c,pl(t)); }
+}
+
+// Push or insert a new element of kind k. The answer is whether one can be
+// made here.
+fn add(b: &mut Builder, g: &mut Spots, c: u64, p: Place, k: u64, blind: bool, published: bool) -> bool uses alloc {
+    let t = type_of(k);
+    let x = temp(&mut b,t);
+    if k == K_CELL { return false; }
+    if k == K_BYTE { let_use(&mut b,c,x,byte(below(&mut g.d,9) as u64)); } else { let_none(&mut b,c,x); }
+    let i = number(&mut g);
+    let insert = chance(&mut g.d,35) && !published;
+    let act = block(&mut b);
+    lend(&mut b,p);
+    if insert { value(&mut b,i); }
+    value(&mut b,if plain(k) { cp(x) } else { mv(x) });
+    operate(&mut b,act,NOWHERE,if insert { HEAPOP_VECINSERT } else { HEAPOP_VECPUSH },t);
+    if blind { append(&mut b,c,act); return true; }
+    let ok = room(&mut b,c,t,p,num(1));
+    let mut both = ok;
+    if insert {
+        let n = length(&mut b,c,p);
+        let low = temp(&mut b,BOOL);
+        both = temp(&mut b,BOOL);
+        let_bin(&mut b,c,low,BINOP_LE,i,cp(n));
+        let yes = block(&mut b);
+        let_use(&mut b,yes,both,cp(ok));
+        let no = block(&mut b);
+        let_use(&mut b,no,both,gen_core::flag(false));
+        branch(&mut b,c,cp(low),yes,no);
+    }
+    let other = block(&mut b);
+    gone(&mut b,&mut g,other,k,x);
+    branch(&mut b,c,cp(both),act,other);
+    true
+}
+// Take an element out. Its index may belong to another vector, or to an
+// earlier length.
+fn take(b: &mut Builder, g: &mut Spots, c: u64, p: Place, k: u64, blind: bool, published: bool) uses alloc {
+    let t = type_of(k);
+    let mut i = number(&mut g);
+    if !blind {
+        let checked = temp(&mut b,SIZE);
+        check_index(&mut b,c,checked,i,p);
+        i = cp(checked);
+    }
+    let r = temp(&mut b,t);
+    let ways = [HEAPOP_VECREMOVE,HEAPOP_VECSWAPREMOVE];
+    let mut op = HEAPOP_VECREMOVE;
+    if !published { op = one_of(&mut g.d,&ways); }
+    lend(&mut b,p);
+    value(&mut b,i);
+    operate(&mut b,c,r,op,t);
+    gone(&mut b,&mut g,c,k,r);
+}
+// The vector becomes an empty one.
+fn renew(b: &mut Builder, g: &mut Spots, c: u64, p: Place, t: u64, blind: bool) uses alloc {
+    let r = temp(&mut b,vector(t));
+    operate(&mut b,c,r,HEAPOP_VECNEW,t);
+    if chance(&mut g.d,50) {
+        let earlier = temp(&mut b,vector(t));
+        lend(&mut b,p);
+        value(&mut b,mv(r));
+        operate(&mut b,c,earlier,HEAPOP_MEMREPLACE,vector(t));
+        drop_place(&mut b,c,pl(earlier));
+        return;
+    }
+    if !blind { drop_place(&mut b,c,p); }
+    assign(&mut b,c,p,mv(r));
+}
+// Append the bytes of another container.
+fn extend(b: &mut Builder, g: &mut Spots, c: u64, p: Place, blind: bool, slip: bool) -> bool uses alloc {
+    let i = find(&mut g,SOURCE,0,p,false,slip);
+    if i == NOT { return false; }
+    let q = place_of(&g,i);
+    let n = length(&mut b,c,q);
+    let act = block(&mut b);
+    lend(&mut b,p);
+    look(&mut b,q);
+    operate(&mut b,act,NOWHERE,HEAPOP_VECEXTENDFROMSLICE,BYTE);
+    if blind { append(&mut b,c,act); return true; }
+    let ok = room(&mut b,c,BYTE,p,cp(n));
+    let none = block(&mut b);
+    branch(&mut b,c,cp(ok),act,none);
+    true
+}
+// An operation on a whole vector. With `published` it has a contract.
+fn change(b: &mut Builder, g: &mut Spots, c: u64, published: bool) uses alloc {
+    let slip = slips(&mut g);
+    let i = some(&mut g,VECTOR,slip);
+    if i == NOT { return; }
+    let p = place_of(&g,i);
+    let s = g.shapes[i];
+    let k = kind(s);
+    let t = type_of(k);
+    let blind = slips(&mut g);
+    let what = below(&mut g.d,10);
+    if published && (what == 3 || what == 6 || what == 8) { return; }
+    if what <= 2 { if !add(&mut b,&mut g,c,p,k,blind,published) { return; } }
+    if what == 3 {
+        let r = temp(&mut b,maybe(t));
+        lend(&mut b,p);
+        operate(&mut b,c,r,HEAPOP_VECPOP,t);
+        gone(&mut b,&mut g,c,k,r);
+    }
+    if what == 4 || what == 5 { take(&mut b,&mut g,c,p,k,blind,published); }
+    if what == 6 {
+        let n = number(&mut g);
+        lend(&mut b,p);
+        value(&mut b,n);
+        operate(&mut b,c,NOWHERE,HEAPOP_VECTRUNCATE,t);
+    }
+    if what == 7 { renew(&mut b,&mut g,c,p,t,blind); }
+    if what == 8 {
+        let other = find(&mut g,PARTNER,s,p,false,slip);
+        if other == NOT { return; }
+        let q = place_of(&g,other);
+        lend(&mut b,p);
+        lend(&mut b,q);
+        operate(&mut b,c,NOWHERE,HEAPOP_MEMSWAP,vector(t));
+        forget(&mut g,q);
+    }
+    if what == 9 { if k != K_BYTE || !extend(&mut b,&mut g,c,p,blind,slip) { return; } }
+    forget(&mut g,p);
+}
+// An operation on elements, which keeps the length.
+fn arrange(b: &mut Builder, g: &mut Spots, c: u64, published: bool) uses alloc {
+    let slip = slips(&mut g);
+    let i = some(&mut g,CONTAINER,slip);
+    if i == NOT { return; }
+    let p = place_of(&g,i);
+    let t = type_of(parts(g.shapes[i]));
+    if !published && chance(&mut g.d,50) {
+        lend(&mut b,p);
+        operate(&mut b,c,NOWHERE,HEAPOP_VECREVERSE,t);
+        return;
+    }
+    let mut ends = [0u64;2];
+    for n in 0usize..2 {
+        ends[n] = number(&mut g);
+        if slips(&mut g) || ranged(p) { continue; }
+        let j = temp(&mut b,SIZE);
+        check_index(&mut b,c,j,ends[n],p);
+        ends[n] = cp(j);
+    }
+    lend(&mut b,p);
+    value(&mut b,ends[0]);
+    value(&mut b,ends[1]);
+    operate(&mut b,c,NOWHERE,HEAPOP_SLICESWAP,t);
+}
+fn call(b: &mut Builder, g: &mut Spots, c: u64) uses alloc {
+    let last = g.starts.len()-2;
+    if g.me == last { return; }
+    let target = g.me+1+below(&mut g.d,last-g.me);
+    new_call(&mut g);
+    let from = g.starts[target] as usize;
+    let end = g.starts[target+1] as usize;
+    let mut lists: Vec<u64> = vec_new();
+    for n in from..end {
+        let s = g.params[2*n];
+        let own = g.params[2*n+1] == W;
+        if g.params[2*n+1] == V {
+            if s == shape(ONE,K_SIZE,0) {
+                if g.sizes.len() == 0 { gen_core::drop_pending(&mut b); return; }
+                gen_core::same(&mut b,one_size(&mut g));
+            } else { gen_core::same(&mut b,one_of(&mut g.d,&g.flags)); }
+            continue;
+        }
+        let slip = slips(&mut g);
+        let found = find(&mut g,LOAN,s,pl(0),own,slip);
+        if found == NOT { gen_core::drop_pending(&mut b); return; }
+        let p = place_of(&g,found);
+        use_place(&mut g,p,own);
+        put(&mut lists,if own && form(s) == LIST { 1u64 } else { 0u64 });
+        if own { lend(&mut b,p); } else { look(&mut b,p); }
+    }
+    gen_core::call(&mut b,c,NOWHERE,target as u64);
+    for n in 0usize..lists.len() { if lists[n] == 1 { let p = used_place(&g,n); forget(&mut g,p); } }
+}
+
+// ---- Blocks ------------------------------------------------------------------
+
+const DEEP: usize = 20;
+fn inner(b: &mut Builder, g: &mut Spots, depth: usize, published: bool, fuel: usize) -> u64 uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let before = gen_spots::saved(&g);
+    let m = g.sizes.len();
+    let c = block(&mut b);
+    steps(&mut b,&mut g,c,depth,3,published,fuel-1);
+    if !slips(&mut g) {
+        // Lengths that the block may have changed.
+        gen_spots::restore(&mut g,&before);
+        cut(&mut g.sizes,m);
+    }
+    c
+}
+fn steps(b: &mut Builder, g: &mut Spots, c: u64, depth: usize, most: usize, published: bool, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut left = 1+below(&mut g.d,most);
+    while left > 0 {
+        left -= 1;
+        let what = below(&mut g.d,20);
+        if what == 4 || what == 5 { part(&mut b,&mut g,c); }
+        else if what >= 6 && what <= 8 { touch(&mut b,&mut g,c); }
+        else if what >= 9 && what <= 13 { change(&mut b,&mut g,c,published); }
+        else if what == 14 { arrange(&mut b,&mut g,c,published); }
+        else if what >= 15 && what <= 17 { call(&mut b,&mut g,c); }
+        else if what == 18 && depth > 0 {
+            let yes = inner(&mut b,&mut g,depth-1,published,fuel-1);
+            let mut no = 0u64;
+            if chance(&mut g.d,50) { no = inner(&mut b,&mut g,depth-1,published,fuel-1); } else { no = block(&mut b); }
+            let on = one_of(&mut g.d,&g.flags);
+            branch(&mut b,c,cp(on),yes,no);
+        }
+        else if what == 19 && depth > 0 && g.loops == 0 { each(&mut b,&mut g,c,depth-1,published,fuel-1); }
+        else { element(&mut b,&mut g,c); }
+    }
+}
+// A loop over the indices of a container, whose length is read again.
+fn each(b: &mut Builder, g: &mut Spots, c: u64, depth: usize, published: bool, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let at = some(&mut g,DIVISIBLE,false);
+    if at == NOT { return; }
+    let p = place_of(&g,at);
+    let k = parts(g.shapes[at]);
+    let writable = g.writable[at] == 1;
+    g.loops = g.loops+1;
+    g.names = g.names+1;
+    let i = gen_core::local(&mut b,b"i",g.names+1,SIZE,true);
+    let n = temp(&mut b,SIZE);
+    let on = temp(&mut b,BOOL);
+    let j = temp(&mut b,SIZE);
+    let sizes = g.sizes.len();
+    if !slips(&mut g) { forget_parts(&mut g,p); }
+    let body = block(&mut b);
+    let e = spot(&mut b,body,p,cp(i));
+    admit(&mut g,e,shape(ONE,k,0),writable);
+    steps(&mut b,&mut g,body,depth,4,published,fuel-1);
+    let_bin(&mut b,body,j,BINOP_ADD,cp(i),num(1));
+    assign(&mut b,body,pl(i),cp(j));
+    forget_parts(&mut g,pl(NOWHERE));
+    cut(&mut g.sizes,sizes);
+    let head = block(&mut b);
+    let_len(&mut b,head,n,p);
+    let_bin(&mut b,head,on,BINOP_LT,cp(i),cp(n));
+    let_use(&mut b,c,i,num(0));
+    gen_core::repeat(&mut b,c,head,cp(on),body);
+    g.loops = g.loops-1;
+}
+
+// ---- Functions and groups ----------------------------------------------------
+
+fn function(b: &mut Builder, g: &mut Spots, me: usize, published: bool) uses alloc {
+    let from = g.starts[me] as usize;
+    let end = g.starts[me+1] as usize;
+    let gives = me == 0 && g.params[1] == V;
+    gen_core::start(&mut b,b"f",me as u64+1,if gives { shape_type(g.params[0]) } else { UNIT },true);
+    enter(&mut g,me);
+    for n in from..end { let id = gen_core::param(&mut b,b"p",(n-from) as u64+1,shape_type(g.params[2*n]),g.params[2*n+1]); }
+    let c = block(&mut b);
+    let mut own: Vec<u64> = vec_new();
+    for n in from..end {
+        let s = g.params[2*n];
+        let mode = g.params[2*n+1];
+        let id = (n-from) as u64;
+        if s == shape(ONE,K_SIZE,0) { put(&mut g.sizes,id); }
+        else if s == shape(ONE,K_FLAG,0) { put(&mut g.flags,id); }
+        else if mode == V {
+            let x = gen_core::local(&mut b,b"x",own.len() as u64+1,shape_type(s),true);
+            let_use(&mut b,c,x,mv(id));
+            admit(&mut g,pl(x),s,true);
+            put(&mut own,x);
+        } else { admit(&mut g,pl(id),s,mode == W); }
+    }
+    steps(&mut b,&mut g,c,2,if me == 0 { 9usize } else { 5usize },published,DEEP);
+    let first = if gives { 1usize } else { 0usize };
+    for n in first..own.len() { if !slips(&mut g) { drop_place(&mut b,c,pl(own[n])); } }
+    if gives { gen_core::give_back(&mut b,c,mv(own[0])); } else { gen_core::return_unit(&mut b,c); }
+    gen_core::finish(&mut b,c);
+}
+
+// The answer is whether every function has few enough locals for the decoder
+// on the Lean side.
+fn assembly(t: &mut Batch, g: &mut Spots, outside: bool, published: bool) -> bool uses alloc {
+    let start = gen_core::functions(&t.b);
+    let first = one_of(&mut g.d,&ELEMENTS);
+    let mut other = first;
+    if !chance(&mut g.d,60) { other = one_of(&mut g.d,&ELEMENTS); }
+    let kinds = [first,other];
+    let modes = [R,W,W];
+    cut(&mut g.params,0);
+    cut(&mut g.starts,0);
+    new_function(&mut g);
+    for n in 0usize..2 {
+        let how = below(&mut g.d,8);
+        let mut mode = V;
+        if outside && how > 0 { mode = one_of(&mut g.d,&modes); }
+        let mut s = LIST;
+        if outside && how >= 4 && how <= 6 { s = CUT; }
+        if outside && how == 7 { s = ONE; }
+        parameter(&mut g,shape(s,kinds[n],0),mode);
+    }
+    for n in 0usize..3 { parameter(&mut g,shape(ONE,K_SIZE,0),V); }
+    for n in 0usize..2 { parameter(&mut g,shape(ONE,K_FLAG,0),V); }
+    let others = 1+below(&mut g.d,3);
+    for f in 0usize..others {
+        new_function(&mut g);
+        let many = 1+below(&mut g.d,3);
+        for n in 0usize..many {
+            let k = one_of(&mut g.d,&kinds);
+            let how = below(&mut g.d,8);
+            let s = if how <= 3 { LIST } else if how <= 6 { CUT } else { ONE };
+            let mode = one_of(&mut g.d,&modes);
+            parameter(&mut g,shape(s,k,0),mode);
+        }
+        parameter(&mut g,shape(ONE,K_SIZE,0),V);
+        parameter(&mut g,shape(ONE,K_FLAG,0),V);
+    }
+    new_function(&mut g);
+    for f in 0usize..1+others { function(&mut t.b,&mut g,f,published); }
+    for r in 0usize..8 {
+        let at = gen_run::open_row(&mut t);
+        for k in 0usize..2 {
+            let n = below(&mut g.d,5);
+            let spare = below(&mut g.d,3);
+            let how = form(g.params[2*k]);
+            let mut many = n;
+            if how == LIST { gen_values::vector_of(&mut t.rows,n,n+spare); }
+            if how == CUT { gen_values::array_of(&mut t.rows,n); }
+            if how == ONE { many = 1; }
+            for i in 0usize..many { gen_kinds::value(&mut t.rows,kinds[k],r+i,10+40*(k as u64)+4*(i as u64)); }
+        }
+        for k in 0usize..3 { let n = below(&mut g.d,5); gen_values::size(&mut t.rows,n as u64); }
+        for k in 0usize..2 { let on = chance(&mut g.d,50); gen_values::truth(&mut t.rows,on); }
+        gen_run::close_row(&mut t,at);
+    }
+    for f in start..gen_core::functions(&t.b) { if gen_core::local_count(&t.b,f) > 200 { return false; } }
+    true
+}
+
+pub fn vectors(folder: &[u8], count: usize) -> Option<()> uses alloc,fs,io {
+    gen_vec_case::vectors(&folder)?;
+    let mut g = nowhere(20261225);
+    let rates = [0u64,3u64,6u64,10u64];
+    for k in 0usize..count {
+        let mut t = gen_run::batch(&folder,true);
+        let outside = k%2 == 1;
+        let published = k/8%2 == 0;
+        g.slip = rates[k/2%4];
+        for i in 0usize..3 {
+            let first = gen_core::functions(&t.b);
+            let start = t.rows.len();
+            while !assembly(&mut t,&mut g,outside,published) {
+                gen_core::forget_functions(&mut t.b,first);
+                cut(&mut t.rows,start);
+            }
+            gen_run::add(&mut t,first,5,start)?;
+        }
+        let mut name: Vec<u8> = vec_new();
+        if outside { core_types::put(&mut name,b"borrowed_"); } else { core_types::put(&mut name,b"vectors_"); }
+        gen_call::three_digits(&mut name,k);
+        gen_run::write(&t,&name)?;
+    }
+    Some(())
+}

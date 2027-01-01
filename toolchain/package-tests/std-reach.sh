@@ -1,12 +1,19 @@
 # All packages of a graph share one standard library. A package needs the
 # grants of the functions of it that it reaches (D-207).
 . "$here/lib.sh"
-# The errors of a check, or that it passed. The digests and the counts of the
-# graph change with the standard library.
+# The errors of a check, or that it passed, and how many goals have no proof.
+# The digests and the number of all goals change with the standard library.
 checked() { # PACKAGE
     json --package "$1" check
     brief
-    sed 's/^{.*"kind":"check".*/the check passed/' "$log/$step.out" > "$log/checked"
+    awk '/^{.*"kind":"witness-cache"/ {
+            proved = tried = $0
+            sub(/.*"replays":/, "", proved); sub(/.*"searches":/, "", tried)
+            print (tried + 0 ? "goals without a proof: " (tried - proved) : "no goal was tried")
+            next
+        }
+        /^{.*"kind":"check"/ { print "the check passed"; next }
+        { print }' "$log/$step.out" > "$log/checked"
     mv "$log/checked" "$log/$step.out"
 }
 member_of() { # NAME MODULE CODE CONTRACT [DEPENDENCY ...]

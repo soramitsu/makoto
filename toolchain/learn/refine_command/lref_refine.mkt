@@ -1,0 +1,285 @@
+// The search for a function that refines another one: it may do less, and the
+// claim says less of what. The bodies are small changes of the original, or
+// the one that the package already has. Each is proved against the original,
+// and only then measured.
+//
+// Interface
+//   run(r, root, f, a, c, carried, t, o)      the command after its options
+//                                             and its package are read
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use dr_load::Package;
+use image::Image;
+use lcmp_claim::Claim;
+use lpkg_snapshot::Version;
+use lref_output::Asked;
+use lref_output::EXISTING;
+use lref_output::decimal;
+use lref_output::told;
+use lref_repairs::Repairs;
+use lref_trial::Goals;
+use lref_trial::Origin;
+use lref_trial::Pair;
+use lref_trial::put_words;
+use lref_trial::refuse;
+use src_object::Object;
+
+const LARGEST: usize = 16777216;
+const INFINITY: u64 = 9218868437227405312;
+
+// The attempts, and the best of them.
+struct Found { d: Doc, attempts: Vec<usize>, selected: usize, best: u64, last: Vec<u8> }
+
+fn found() -> Found uses alloc {
+    let d = cert_value::new();
+    let last = cert_text::copy(b"no replacement body found");
+    Found { d: d, attempts: vec_new(), selected: NONE, best: INFINITY, last: last }
+}
+
+// The rows are read once for all bodies.
+fn rows(path: &[u8], out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let data = match std::fs::read(&path,LARGEST) { Ok(found) => found, Err(e) => {
+        if e == -27 { let why = fill(b"{} exceeds 16777216 bytes",&path,b"",b""); put(&mut problem,&why); return false; }
+        let words = lmin_json::problem_of(e);
+        let why = fill(b"cannot read {}: {}",&path,&words,b"");
+        put(&mut problem,&why);
+        return false;
+    }, };
+    put(&mut out,&data);
+    true
+}
+
+// The report of a proved body and its cost, which is the time or the number
+// of tokens. False with the reason.
+fn judged(a: &Asked, i: &mut Image, pair: Pair, o: &Origin, g: &Goals, inputs: &[u8], report: usize, tokens: usize, s: &mut Found, native: &mut usize, score: &mut u64, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,io,time {
+    if g.assumptions != 0 { put(&mut problem,b"refinement search needs a proof with zero assumptions"); return false; }
+    if !a.measured { score = real::f(tokens); return true; }
+    let layout = match image::schema() { Some(made) => made, None => { put(&mut problem,b"cannot read the checked program"); return false; }, };
+    let e = lbench_library::exports(&mut i,&layout,&o.modules);
+    let mut x = int_state::exec(&i);
+    native = lref_measure::measure(&mut x,&i,&e,pair.first,pair.second,&inputs,&a.limits,&mut s.d,&mut score,&mut problem);
+    if native == NONE { return false; }
+    if score == 0 || score >= INFINITY { put(&mut problem,b"invalid native timing"); return false; }
+    true
+}
+
+fn accepted(s: &mut Found, family: &[u8], report: usize, native: usize, score: u64) uses alloc {
+    let node = cert_value::table(&mut s.d);
+    put_words(&mut s.d,node,b"family",&family);
+    cert_value::put_flag(&mut s.d,node,b"accepted",true);
+    lbench_json::put_real(&mut s.d,node,b"score",score);
+    let measured = if native == NONE { cert_value::null(&mut s.d) } else { native };
+    cert_value::set(&mut s.d,node,b"native",measured);
+    let sources = cert_value::text(&s.d,find(&s.d,report,b"output_sources"));
+    put_words(&mut s.d,node,b"output_sources",&sources);
+    let review = cert_value::text(&s.d,find(&s.d,report,b"review_digest"));
+    put_words(&mut s.d,node,b"review_digest",&review);
+    let own = find(&s.d,report,b"refinement");
+    let claimed = lbench_json::copy(&mut s.d,own);
+    cert_value::set(&mut s.d,node,b"refinement",claimed);
+    cert_text::cell(&mut s.attempts,node);
+}
+
+fn rejected(r: &Reporter, s: &mut Found, family: &[u8], why: &[u8]) uses alloc,io {
+    lref_output::say(&r,b"Rejected {}: {}",&family,&why);
+    let node = cert_value::table(&mut s.d);
+    put_words(&mut s.d,node,b"family",&family);
+    cert_value::put_flag(&mut s.d,node,b"accepted",false);
+    put_words(&mut s.d,node,b"reason",&why);
+    cert_text::cell(&mut s.attempts,node);
+    cert_text::reset(&mut s.last,&why);
+}
+
+// The function that the package has, with every message of its tests.
+fn existing(r: &mut Reporter, root: &[u8], a: &Asked, c: &Claim, carried: &Object, p: &Package, i: &mut Image, pair: Pair, o: &Origin, inputs: &[u8], s: &mut Found) -> usize uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let mut g = lref_trial::goals();
+    if lref_trial::admit(&mut r,&p,&root,true,&carried,&mut g,&mut problem) != 0 { let _status = refuse(&mut r,&problem); return NONE; }
+    let claimed = lcmp_claim::prove(&i,pair.first,pair.second,&c,&mut s.d,&mut problem);
+    if claimed == NONE { let _status = refuse(&mut r,&problem); return NONE; }
+    let report = lref_trial::report(&mut s.d,&p,&o,b"refinement",claimed,&g,&mut problem);
+    let mut native = NONE;
+    let mut score = 0u64;
+    if report == NONE || !judged(&a,&mut i,pair,&o,&g,&inputs,report,0,&mut s,&mut native,&mut score,&mut problem) { let _status = refuse(&mut r,&problem); return NONE; }
+    accepted(&mut s,b"existing",report,native,score);
+    s.selected = 0;
+    s.best = score;
+    report
+}
+
+fn proposals(text: &[u8], p: &Image, pair: Pair, o: &mut Origin, out: &mut Repairs, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut rules = lref_rules::load(&text);
+    let teacher = lref_trial::items(&mut o,&mut rules,&mut problem);
+    if teacher == 0 { return false; }
+    lref_repairs::generate(&mut rules,&p,pair.first,teacher,&mut out,&mut problem)
+}
+
+// One body: prove it, judge it and note the result. False ends the search.
+fn tried(r: &mut Reporter, root: &[u8], a: &Asked, c: &Claim, carried: &Object, t: &mut Loaded, o: &Origin, base: &Version, text: &[u8], all: &Repairs, k: usize, inputs: &[u8], s: &mut Found, chosen: &mut usize) -> bool uses alloc,env,fs,io,time {
+    let mut quiet = cmd_report::reporter(false,false);
+    quiet.quiet = true;
+    let family = cert_text::entry(&all.families,k);
+    let body = cert_text::entry(&all.bodies,k);
+    let mut problem: Vec<u8> = vec_new();
+    let mut broken = false;
+    let mut v = match lref_trial::proved(&mut quiet,&root,&mut t,&o,&base,&text,&body,&c,true,&carried,&mut s.d,&mut broken,&mut problem) { Some(made) => made, None => {
+        if broken { let _status = refuse(&mut r,&problem); return false; }
+        rejected(&r,&mut s,&family,&problem);
+        return true;
+    }, };
+    let report = v.report;
+    let mut g = lref_trial::goals();
+    g.assumptions = v.assumptions;
+    let mut native = NONE;
+    let mut score = 0u64;
+    let good = judged(&a,&mut v.i,v.pair,&o,&g,&inputs,report,all.tokens[k],&mut s,&mut native,&mut score,&mut problem);
+    lref_trial::release(&mut t,&mut v.p);
+    if !good { rejected(&r,&mut s,&family,&problem); return true; }
+    accepted(&mut s,&family,report,native,score);
+    if real::lt(score,s.best) { s.best = score; s.selected = s.attempts.len()-1; chosen = report; }
+    true
+}
+
+// Try all bodies. The report of the best one, or NONE after a refusal.
+fn searched(r: &mut Reporter, root: &[u8], a: &Asked, c: &Claim, carried: &Object, t: &mut Loaded, o: &Origin, base: &Version, text: &[u8], all: &Repairs, inputs: &[u8], s: &mut Found) -> usize uses alloc,env,fs,io,time {
+    let mut chosen = NONE;
+    for k in 0usize..cert_text::entries(&all.bodies) {
+        if !tried(&mut r,&root,&a,&c,&carried,&mut t,&o,&base,&text,&all,k,&inputs,&mut s,&mut chosen) { return NONE; }
+    }
+    if chosen == NONE { let _status = told(&mut r,b"no proposal passed refinement and validation ({})",&s.last); }
+    chosen
+}
+
+// The limits that the user gave, and null for the others.
+fn record(a: &Asked, s: &mut Found, o: &Origin, inputs: &[u8], report: usize) -> usize uses alloc {
+    let root = cert_value::table(&mut s.d);
+    put_words(&mut s.d,root,b"schema",b"makoto.learn.refinement-search.v1");
+    put_words(&mut s.d,root,b"item",&o.item);
+    put_words(&mut s.d,root,b"as",&o.target);
+    put_words(&mut s.d,root,b"input_sources",&o.tree);
+    if a.measured {
+        put_words(&mut s.d,root,b"selection",b"native");
+        put_words(&mut s.d,root,b"objective",b"minimum candidate median of observed batch averages in ns/call");
+        let digest = cert_digest::of(b"source",&inputs);
+        put_words(&mut s.d,root,b"inputs_digest",&digest);
+    } else {
+        put_words(&mut s.d,root,b"selection",b"source");
+        put_words(&mut s.d,root,b"objective",b"fewest body tokens among proved proposals");
+        let none = cert_value::null(&mut s.d);
+        cert_value::set(&mut s.d,root,b"inputs_digest",none);
+    }
+    let sources = cert_value::text(&s.d,find(&s.d,report,b"output_sources"));
+    put_words(&mut s.d,root,b"output_sources",&sources);
+    let limits = lref_measure::put_ceilings(&mut s.d,&a.limits);
+    cert_value::set(&mut s.d,root,b"ceilings",limits);
+    let list = cert_value::put_array(&mut s.d,root,b"attempts");
+    for i in 0usize..s.attempts.len() { cert_value::push(&mut s.d,list,s.attempts[i]); }
+    lbench_json::put_count(&mut s.d,root,b"selected_attempt",s.selected as u64);
+    root
+}
+
+// The greatest batch average of the candidate.
+fn greatest(d: &Doc, native: usize) -> u64 {
+    let mut most = 0i64;
+    let mut pair = cert_value::first(&d,find(&d,native,b"paired_batch_ns"));
+    while pair != NONE {
+        let ns = cert_value::value(&d,cert_value::nth(&d,pair,1));
+        if ns > most { most = ns; }
+        pair = cert_value::next(&d,pair);
+    }
+    let calls = cert_value::value(&d,find(&d,native,b"calls_per_batch"));
+    real::div(std::binary64::from_u64(most as u64),std::binary64::from_u64(calls as u64))
+}
+
+fn told_time(a: &Asked, s: &Found, attempt: usize) -> Vec<u8> uses alloc {
+    let native = find(&s.d,attempt,b"native");
+    let many = cert_value::value(&s.d,find(&s.d,native,b"rows")) as usize;
+    let count = decimal(many);
+    let middle = lref_measure::fixed(s.best,3);
+    let most = lref_measure::fixed(greatest(&s.d,native),3);
+    let mut out = fill(b"Observed batch averages over {} rows, median {} ns/call and maximum {} ns/call. ",&count,&middle,&most);
+    put(&mut out,b"These measurements give no per-call guarantee.\n");
+    let calls = find(&s.d,native,b"individual_calls");
+    if calls == NONE { return out; }
+    match lmin_json::unsigned(&s.d,find(&s.d,calls,b"candidate_max_ns")) {
+        Some(ns) => {
+            let words = decimal(ns as usize);
+            let line = fill(b"Longest individually timed candidate call was {} ns on the supplied rows.\n",&words,b"",b"");
+            put(&mut out,&line);
+        },
+        None => {},
+    }
+    out
+}
+
+fn tell(r: &Reporter, a: &Asked, s: &Found, report: usize, name: &[u8]) uses alloc,io {
+    let mode = cert_value::text(&s.d,find(&s.d,find(&s.d,report,b"refinement"),b"mode"));
+    let first = fill(b"{} \xE2\x86\x92 {}. Proved {} refinement.\n",&a.item,&a.target,&mode);
+    cmd_report::text(&r,&first);
+    let attempt = s.attempts[s.selected];
+    if a.action != EXISTING {
+        let family = cert_value::text(&s.d,find(&s.d,attempt,b"family"));
+        let quoted = lref_output::quoted(&family);
+        let count = decimal(s.attempts.len());
+        let words = fill(b"Selected {} from {} proposals.\n",&quoted,&count,b"");
+        cmd_report::text(&r,&words);
+    }
+    if a.measured { let words = told_time(&a,&s,attempt); cmd_report::text(&r,&words); }
+    let last = fill(b"Checked package, learn.json and {} written to {}\n",&name,&a.out,b"");
+    cmd_report::text(&r,&last);
+}
+
+fn finished(r: &mut Reporter, a: &Asked, t: &Loaded, o: &Origin, v: &Version, inputs: &[u8], report: usize, s: &mut Found) -> i32 uses alloc,env,fs,io {
+    let search = record(&a,&mut s,&o,&inputs,report);
+    let mut name = cert_text::copy(b"synthesis");
+    if a.action == EXISTING { cert_text::reset(&mut name,b"latency"); }
+    let file = fill(b"{}.json",&name,b"",b"");
+    let code = lref_output::publish(&mut r,&a,&s.d,&t,&o,&v,report,&file,search);
+    if code != 0 { return code; }
+    if !r.json { tell(&r,&a,&s,report,&file); return 0; }
+    lref_output::record(&r,&mut s.d,b"refinement",report);
+    lref_output::record(&r,&mut s.d,&name,search);
+    0
+}
+
+pub fn run(r: &mut Reporter, root: &[u8], f: &Flags, a: &Asked, c: &Claim, carried: &Object, t: &mut Loaded, o: &mut Origin) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let base = lpkg_snapshot::whole(&t.g,o.node);
+    let mut p = match lref_trial::opened(&mut r,&f,&mut t,&carried) { Some(made) => made, None => { return 1; }, };
+    let mut i = match dr_build::image_of(&p.core) { Some(made) => made, None => { return refuse(&mut r,b"cannot read the checked program"); }, };
+    let pair = lref_trial::original(&p,&i,&mut o,&mut problem);
+    if !pair.good { return refuse(&mut r,&problem); }
+    let mut all = lref_repairs::repairs();
+    let mut text: Vec<u8> = vec_new();
+    if a.action != EXISTING {
+        if lref_text::is(&a.item,&a.target) || !lref_trial::same_module(&a.item,&a.target) { return refuse(&mut r,b"synthesis needs distinct functions in the same module"); }
+        let mut g = lref_trial::goals();
+        let code = lref_trial::admit(&mut r,&p,&root,false,&carried,&mut g,&mut problem);
+        if code != 0 { return code; }
+        lref_trial::release(&mut t,&mut p);
+        let own = match lref_trial::source(&t,&o) { Some(made) => made, None => { return told(&mut r,b"missing {}",&o.path); }, };
+        put(&mut text,&own);
+        if !proposals(&text,&i,pair,&mut o,&mut all,&mut problem) { return refuse(&mut r,&problem); }
+    }
+    let mut inputs: Vec<u8> = vec_new();
+    if a.measured && !rows(&a.inputs,&mut inputs,&mut problem) { return refuse(&mut r,&problem); }
+    let mut s = found();
+    if a.action == EXISTING {
+        let report = existing(&mut r,&root,&a,&c,&carried,&p,&mut i,pair,&o,&inputs,&mut s);
+        if report == NONE { return 1; }
+        lref_trial::release(&mut t,&mut p);
+        return finished(&mut r,&a,&t,&o,&base,&inputs,report,&mut s);
+    }
+    let report = searched(&mut r,&root,&a,&c,&carried,&mut t,&o,&base,&text,&all,&inputs,&mut s);
+    if report == NONE { return 1; }
+    let body = cert_text::entry(&all.bodies,s.selected);
+    let v = lref_trial::version(&mut t,&o,&base,&text,&body);
+    finished(&mut r,&a,&t,&o,&v,&inputs,report,&mut s)
+}

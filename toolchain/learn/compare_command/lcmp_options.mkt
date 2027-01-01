@@ -1,0 +1,342 @@
+// The options of `kamotsu learn` --compare, --synthesize, --superoptimize and
+// of the two replays. The first argument names the action. The reasons of a
+// refusal belong to code K0603 and exit status 1.
+//
+// Interface
+//   read(args, action, a, c, problem)   the options and the claim of a
+//                                comparison or a search. `a.action` gets
+//                                COMPARE, lref_output::SYNTHESIZE,
+//                                SUPEROPTIMIZE or EXISTING. COMPARE is for
+//                                lcmp_command, the others are for
+//                                lref_command
+//   replayed(args, refines, d, n, c, problem)
+//                                the claim that the proof `n` records. The
+//                                arguments may ask for a claim that it must
+//                                be equal to
+//   scope(words, c, problem)     the value of --prove-equivalent
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use lcmp_claim::Claim;
+use lcmp_request::Request;
+use lref_output::Asked;
+use lref_output::EXISTING;
+use lref_output::SUPEROPTIMIZE;
+use lref_output::SYNTHESIZE;
+
+pub const COMPARE: u64 = 3;
+
+const LIMITS: [u8; 74] = b"--max-ns --max-call-ns --max-allocations --max-memory-bytes --max-io-bytes";
+const POLICY: [u8; 127] = b"--prove-refinement --predicate --metric --deadline --expect-policy --state-predicate --via --laws --deadline-policy --resources";
+
+// What was given, before it is known whether it fits together.
+struct Given {
+    order: Request,
+    opaque: bool,
+    tuned: bool, budgeted: bool, confident: bool, targeted: bool,
+    scoped: bool, scope: Vec<u8>,
+    named: bool, placed: bool,
+    inputs: bool, latency: bool, native: bool
+}
+
+fn given() -> Given uses alloc {
+    let order = lcmp_request::request();
+    Given { order: order, opaque: false, tuned: false, budgeted: false, confident: false, targeted: false, scoped: false, scope: vec_new(),
+        named: false, placed: false, inputs: false, latency: false, native: false }
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::bytes::equal(&a,&b) }
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+fn told(problem: &mut Vec<u8>, template: &[u8], a: &[u8]) -> bool uses alloc {
+    let words = fill(&template,&a,b"",b"");
+    fail(&mut problem,&words)
+}
+
+fn listed(table: &[u8], words: &[u8]) -> bool {
+    if words.len() == 0 { return false; }
+    match cert_text::word_index(&table,&words) { Some(i) => true, None => false }
+}
+
+// ---- An equality --------------------------------------------------------------------------------
+
+fn mode(c: &mut Claim, g: &mut Given, words: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    if g.named { return fail(&mut problem,b"unexpected or repeated equivalence option --equivalence"); }
+    g.named = true;
+    put(&mut c.mode,&words);
+    true
+}
+
+// Whether the name of the mode and the observed paths fit together.
+fn fits(c: &Claim, named: bool, problem: &mut Vec<u8>) -> bool uses alloc {
+    let observes = named && is(&c.mode,b"observational");
+    let paths = entries(&c.paths);
+    if paths > 0 && !observes { return fail(&mut problem,b"--observe requires --equivalence observational"); }
+    if observes && paths == 0 { return fail(&mut problem,b"observational equivalence requires at least one --observe PATH"); }
+    if !named || is(&c.mode,&lcmp_claim::LEAN) || !is(&c.mode,b"auto") && listed(&lcmp_claim::MODES,&c.mode) { return true; }
+    told(&mut problem,b"unknown equivalence mode `{}`",&c.mode)
+}
+
+pub fn scope(words: &[u8], c: &mut Claim, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    if is(&words,b"all") { c.scope = lcmp_claim::ALL; return true; }
+    if is(&words,b"all-success") { c.scope = lcmp_claim::SUCCESS; return true; }
+    let text = match std::fs::read(&words,65536) { Ok(found) => found, Err(e) => {
+        if e == -27 { return told(&mut problem,b"{} exceeds 65536 bytes",&words); }
+        let reason = lmin_json::problem_of(e);
+        let why = fill(b"cannot read {}: {}",&words,&reason,b"");
+        return fail(&mut problem,&why);
+    }, };
+    c.scope = lcmp_claim::FINITE;
+    lcmp_finite::read(&text,&mut c.domain,&mut problem)
+}
+
+// ---- One option ---------------------------------------------------------------------------------
+
+fn unexpected(key: &[u8], problem: &mut Vec<u8>) -> bool uses alloc { told(&mut problem,b"unexpected or repeated comparison option {}",&key) }
+
+fn budget(a: &mut Asked, words: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let n = lcmp_request::digits(&words);
+    let mut value = 0usize;
+    if n.len() < 4 { for i in 0usize..n.len() { value = value*10+(n[i]-48) as usize; } }
+    if value < 1 || value > 128 { return fail(&mut problem,b"--search-budget takes 1..=128"); }
+    a.budget = value;
+    true
+}
+
+// The options of --superoptimize. `found` tells whether this is one.
+fn search(a: &mut Asked, g: &mut Given, key: &[u8], words: &[u8], found: &mut bool, problem: &mut Vec<u8>) -> bool uses alloc,env {
+    found = true;
+    if is(&key,b"--compiler-profile") && !g.tuned {
+        g.tuned = true;
+        a.tunes = is(&words,b"auto");
+        return a.tunes || is(&words,b"release") || fail(&mut problem,b"--compiler-profile takes release or auto");
+    }
+    if is(&key,b"--search-budget") && !g.budgeted { g.budgeted = true; return budget(&mut a,&words,&mut problem); }
+    if is(&key,b"--confidence") && !g.confident {
+        g.confident = true;
+        if is(&words,b"99") { a.confidence = 99; return true; }
+        a.confidence = 95;
+        return is(&words,b"95") || fail(&mut problem,b"--confidence takes 95 or 99");
+    }
+    if is(&key,b"--target") && !g.targeted {
+        g.targeted = true;
+        let host = lbench_native::arch();
+        let same = is(&words,b"native") || is(&words,&host) || is(&words,b"arm64") && is(&host,b"aarch64");
+        return same || fail(&mut problem,b"native superoptimization requires the host --target");
+    }
+    found = false;
+    true
+}
+
+fn number_of(digits: &[u8]) -> u64 {
+    let mut n = 0u64;
+    for i in 0usize..digits.len() { n = n*10+(digits[i]-48) as u64; }
+    n
+}
+
+fn limit(a: &mut Asked, key: &[u8], words: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let which = match cert_text::word_index(&LIMITS,&key) { Some(i) => i, None => 0 };
+    let digits = lcmp_request::digits(&words);
+    if digits.len() == 0 { return told(&mut problem,b"invalid limit for {}",&key); }
+    let n = number_of(&digits);
+    // The first two are times.
+    if n == 0 && which < 2 { return told(&mut problem,b"invalid or repeated limit for {}",&key); }
+    let fresh = lref_measure::limit(&mut a.limits,which,n);
+    fresh || told(&mut problem,b"invalid or repeated limit for {}",&key)
+}
+
+fn take(a: &mut Asked, c: &mut Claim, g: &mut Given, key: &[u8], words: &[u8], problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    if a.action == SUPEROPTIMIZE {
+        let mut found = false;
+        let good = search(&mut a,&mut g,&key,&words,&mut found,&mut problem);
+        if found { return good; }
+    }
+    if is(&key,b"--equivalence") { return mode(&mut c,&mut g,&words,&mut problem); }
+    if is(&key,b"--observe") { cert_text::push(&mut c.paths,&words); return true; }
+    if listed(&LIMITS,&key) { return limit(&mut a,&key,&words,&mut problem); }
+    if listed(&POLICY,&key) { return lcmp_request::option(&mut g.order,&key,&words,&mut problem); }
+    if is(&key,b"--item") && a.item.len() == 0 { put(&mut a.item,&words); return lcmp_request::name(&words,&mut problem); }
+    if is(&key,b"--as") && a.target.len() == 0 { put(&mut a.target,&words); return lcmp_request::name(&words,&mut problem); }
+    if is(&key,b"--out") && !g.placed { g.placed = true; put(&mut a.out,&words); return true; }
+    if is(&key,b"--tie-inputs") && !a.tied { a.tied = true; put(&mut a.ties,&words); return true; }
+    if is(&key,b"--schedule-families") && !a.filtered && a.action == SYNTHESIZE { a.filtered = true; put(&mut a.families,&words); return true; }
+    if is(&key,b"--inputs") && !g.inputs { g.inputs = true; put(&mut a.inputs,&words); return true; }
+    if is(&key,b"--optimize") && !g.latency && is(&words,b"latency") { g.latency = true; return true; }
+    if is(&key,b"--selection") && !g.native && is(&words,b"native") { g.native = true; return true; }
+    if is(&key,b"--prove-equivalent") && !g.scoped { g.scoped = true; return scope(&words,&mut c,&mut problem); }
+    unexpected(&key,&mut problem)
+}
+
+// ---- All of them --------------------------------------------------------------------------------
+
+fn whole(a: &mut Asked, c: &mut Claim, g: &mut Given, problem: &mut Vec<u8>) -> bool uses alloc {
+    if a.item.len() == 0 || a.target.len() == 0 || !g.placed { return fail(&mut problem,b"expected --item, --as and --out"); }
+    if !fits(&c,g.named,&mut problem) { return false; }
+    let full = is(&c.mode,b"full-state") || is(&c.mode,&lcmp_claim::LEAN);
+    let directed = lcmp_request::requested(&g.order);
+    let timed = g.inputs && g.latency && g.native;
+    let limited = lref_measure::has_limits(&a.limits);
+    a.measured = timed;
+    if a.filtered && (!full || directed) { return fail(&mut problem,b"--schedule-families requires mutable full-state synthesis"); }
+    if a.tied && (!full || directed || !timed) { return fail(&mut problem,b"--tie-inputs requires mutable full-state synthesis or tuning with native latency selection"); }
+    if a.action == SUPEROPTIMIZE && (directed || !full) { return fail(&mut problem,b"--superoptimize requires --semantic or --equivalence lean-full-state, with opaque callees"); }
+    if directed {
+        if g.named || g.scoped { return fail(&mut problem,b"refinement is a separate all-input comparison"); }
+        if (g.inputs || g.latency || g.native || limited) && !timed { return fail(&mut problem,b"native refinement measurement needs --inputs FILE --optimize latency --selection native"); }
+        if !lcmp_request::validate(&mut g.order,&mut problem) { return false; }
+        a.refines = true;
+        c.refines = true;
+        let text = lcmp_request::text(&g.order);
+        put(&mut c.request,&text);
+        put(&mut c.pin,&g.order.pin);
+        if a.action == COMPARE && g.inputs { a.action = EXISTING; }
+        return true;
+    }
+    if !g.scoped { return fail(&mut problem,b"expected --prove-equivalent or --prove-refinement"); }
+    if g.named && c.scope != lcmp_claim::ALL { return fail(&mut problem,b"explicit equivalence modes require --prove-equivalent all"); }
+    let searches = a.action != COMPARE;
+    if limited || (searches || g.inputs || g.latency || g.native) && !(full && timed) {
+        return fail(&mut problem,b"mutable tuning and synthesis require --equivalence full-state (or --semantic) or --equivalence lean-full-state, with --prove-equivalent all --optimize latency --selection native --inputs FILE");
+    }
+    true
+}
+
+pub fn read(args: &List, action: u64, a: &mut Asked, c: &mut Claim, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    a.action = action;
+    let mut g = given();
+    let n = entries(&args);
+    let mut i = 1usize;
+    while i < n decreases n-i {
+        let key = entry(&args,i);
+        i += 1;
+        if action == SUPEROPTIMIZE && is(&key,b"--opaque-callees") && !g.opaque { g.opaque = true; continue; }
+        if is(&key,b"--use-contracts") {
+            if !lcmp_request::option(&mut g.order,&key,b"",&mut problem) { return false; }
+            continue;
+        }
+        if is(&key,b"--semantic") {
+            if !mode(&mut c,&mut g,b"full-state",&mut problem) { return false; }
+            continue;
+        }
+        if i == n { return told(&mut problem,b"missing value for {}",&key); }
+        let words = entry(&args,i);
+        i += 1;
+        if !take(&mut a,&mut c,&mut g,&key,&words,&mut problem) { return false; }
+    }
+    whole(&mut a,&mut c,&mut g,&mut problem)
+}
+
+// ---- Replays ------------------------------------------------------------------------------------
+
+fn same_paths(a: &Claim, b: &Claim) -> bool uses alloc {
+    if entries(&a.paths) != entries(&b.paths) { return false; }
+    for i in 0usize..entries(&a.paths) {
+        let one = entry(&a.paths,i);
+        if cert_text::compare_entry(&b.paths,i,&one) != 0 { return false; }
+    }
+    true
+}
+
+// The mode and the paths that a proof names. Only one kind of proof names no
+// mode and is still a proof of a certain mode.
+fn stored(d: &Doc, n: usize, c: &mut Claim, named: &mut bool, problem: &mut Vec<u8>) -> bool uses alloc {
+    let at = find(&d,n,b"mode");
+    if at == NONE {
+        let method = find(&d,n,b"method");
+        if method != NONE && cert_value::text_is(&d,method,b"core-state-semantic-v1") { named = true; put(&mut c.mode,b"full-state"); }
+        return true;
+    }
+    if cert_value::kind(&d,at) != cert_value::STRING { return fail(&mut problem,b"invalid recorded equivalence mode"); }
+    let words = cert_value::text(&d,at);
+    named = true;
+    put(&mut c.mode,&words);
+    let list = find(&d,n,b"observations");
+    if list == NONE { return true; }
+    if cert_value::kind(&d,list) != cert_value::ARRAY { return fail(&mut problem,b"invalid recorded observations"); }
+    let all = cert_value::children(&d,list);
+    for i in 0usize..all.len() {
+        if cert_value::kind(&d,all[i]) != cert_value::STRING { return fail(&mut problem,b"invalid recorded observations"); }
+        let path = cert_value::text(&d,all[i]);
+        cert_text::push(&mut c.paths,&path);
+    }
+    true
+}
+
+fn domain(d: &Doc, n: usize, c: &mut Claim, problem: &mut Vec<u8>) -> bool uses alloc {
+    let at = find(&d,n,b"domain");
+    if at != NONE && cert_value::text_is(&d,at,b"all") { c.scope = lcmp_claim::ALL; return true; }
+    if at != NONE && cert_value::text_is(&d,at,b"all-success") { c.scope = lcmp_claim::SUCCESS; return true; }
+    c.scope = lcmp_claim::FINITE;
+    // The comparison reads it again and refuses what is no domain.
+    if at == NONE { put(&mut c.domain,b"null"); return true; }
+    let text = lbench_json::text(&d,at);
+    put(&mut c.domain,&text);
+    true
+}
+
+fn equality(args: &List, d: &Doc, n: usize, c: &mut Claim, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut e = lcmp_claim::claim();
+    let mut asked = false;
+    let count = entries(&args);
+    let mut i = 1usize;
+    while i < count decreases count-i {
+        let key = entry(&args,i);
+        if i+1 == count { return told(&mut problem,b"missing value for {}",&key); }
+        let words = entry(&args,i+1);
+        i += 2;
+        if is(&key,b"--equivalence") && !asked { asked = true; put(&mut e.mode,&words); }
+        else if is(&key,b"--observe") { cert_text::push(&mut e.paths,&words); }
+        else { return told(&mut problem,b"unexpected or repeated equivalence option {}",&key); }
+    }
+    if !fits(&e,asked,&mut problem) { return false; }
+    let mut named = false;
+    if !stored(&d,n,&mut c,&mut named,&mut problem) { return false; }
+    if asked {
+        if !fits(&c,named,&mut problem) { return false; }
+        if !named || !is(&c.mode,&e.mode) || !same_paths(&c,&e) { return fail(&mut problem,b"recorded equivalence mode or observations differ from the request"); }
+    }
+    domain(&d,n,&mut c,&mut problem)
+}
+
+fn refinement(args: &List, d: &Doc, n: usize, c: &mut Claim, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let mut r = lcmp_request::request();
+    if !lcmp_request::recorded(&d,find(&d,n,b"request"),&mut r) { return fail(&mut problem,b"invalid or obsolete refinement request, regenerate with the v2 prover"); }
+    if !lcmp_request::validate(&mut r,&mut problem) { return false; }
+    let mut e = lcmp_request::request();
+    let count = entries(&args);
+    let mut i = 1usize;
+    while i < count decreases count-i {
+        let key = entry(&args,i);
+        i += 1;
+        let mut words: Vec<u8> = vec_new();
+        if !is(&key,b"--use-contracts") {
+            if i == count { return told(&mut problem,b"missing value for {}",&key); }
+            let next = entry(&args,i);
+            put(&mut words,&next);
+            i += 1;
+        }
+        if !lcmp_request::option(&mut e,&key,&words,&mut problem) { return false; }
+    }
+    put(&mut c.pin,&e.pin);
+    cert_text::reset(&mut e.pin,b"");
+    if lcmp_request::requested(&e) {
+        if !lcmp_request::validate(&mut e,&mut problem) { return false; }
+        if !lcmp_request::same(&e,&r) { return fail(&mut problem,b"recorded refinement objectives differ from the request"); }
+        let names = entries(&e.predicates)+entries(&e.states)+entries(&e.via) > 0 || e.contracts;
+        if c.pin.len() == 0 && names { return fail(&mut problem,b"names alone do not identify a trusted policy, supply --expect-policy HEX"); }
+    }
+    c.refines = true;
+    let text = lcmp_request::text(&r);
+    put(&mut c.request,&text);
+    true
+}
+
+pub fn replayed(args: &List, refines: bool, d: &Doc, n: usize, c: &mut Claim, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    if refines { return refinement(&args,&d,n,&mut c,&mut problem); }
+    equality(&args,&d,n,&mut c,&mut problem)
+}

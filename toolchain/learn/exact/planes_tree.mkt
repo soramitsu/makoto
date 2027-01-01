@@ -1,0 +1,196 @@
+use models::Node;
+use models::Term;
+// Grow a decision tree over the affine pieces. A row may agree with
+// several planes. Count all of them before picking a side's best match.
+
+fn add(counts: &mut [usize], n: usize, mask: u64) {
+    for j in 0usize..n {
+        if (mask & (1u64 << (j as u32))) != 0 { counts[j] += 1; }
+    }
+}
+
+// Descending support, with equal counts in plane selection order.
+fn ranked(fits: &[u64], ids: &[usize], n: usize, out: &mut [usize]) -> usize {
+    let mut counts = [0usize;12];
+    for i in 0usize..ids.len() { add(&mut counts,n,fits[ids[i]]); }
+    let mut len = 0usize;
+    for k in 0usize..n {
+        let count = counts[k];
+        if count == 0 { continue; }
+        let mut j = len;
+        while j > 0 && counts[out[j-1]] < count
+            decreases j
+        {
+            out[j] = out[j-1];
+            j -= 1;
+        }
+        out[j] = k;
+        len += 1;
+    }
+    len
+}
+
+// Prefer a limit derived from two of the fitted formulas if they meet
+// in the observed gap. They need not be the most common pair.
+fn meets(nodes: &[Node], terms: &[Term], planes: &[usize], fits: &[u64], ids: &[usize], cut: usize,
+         w: &[BigInt], low: BigInt, high: BigInt) -> Option<BigInt> uses alloc {
+    let mut left = [0usize;12];
+    let mut right = [0usize;12];
+    let n = ranked(&fits,&ids[0..cut],planes.len(),&mut left);
+    let k = ranked(&fits,&ids[cut..ids.len()],planes.len(),&mut right);
+    for i in 0usize..n {
+        for j in 0usize..k {
+            if left[i] == right[j] { continue; }
+            let p = planes[left[i]];
+            let q = planes[right[j]];
+            let found = cuts::crossing(&nodes,&terms,&w,low,high,p,q);
+            match found {
+                Some(limit) => { return Some(limit); },
+                None => {},
+            }
+        }
+    }
+    None
+}
+
+#[derive(Copy)]
+struct Choice {
+    support: usize,
+    direction: usize,
+    cut: usize,
+    limit: BigInt,
+    crossing: bool,
+}
+
+// Maximizing the sum of the two winning counts minimizes the total
+// number of unexplained rows. Keep only the earliest optimum along
+// each direction and prefer the first crossing among tied directions.
+fn choose(nodes: &[Node], terms: &[Term], planes: &[usize], fits: &[u64], ids: &mut [usize],
+          weights: &[BigInt], d: usize, values: &[BigInt], total: &[usize],
+          baseline: usize) -> Option<Choice> uses alloc {
+    let mut best = Choice { support: baseline, direction: 0, cut: 0, limit: 0, crossing: false };
+    let n = fits.len();
+    for j in 0usize..weights.len()/d {
+        let offset = j*n;
+        cuts::sort(&values[offset..offset+n],&mut ids);
+        let mut left = [0usize;12];
+        let mut score = baseline;
+        let mut cut = 0usize;
+        for pos in 1usize..ids.len() {
+            let previous = ids[pos-1];
+            add(&mut left,planes.len(),fits[previous]);
+            if values[offset+previous] == values[offset+ids[pos]] { continue; }
+            let mut lo = 0usize;
+            let mut hi = 0usize;
+            for k in 0usize..planes.len() {
+                let right = total[k]-left[k];
+                if left[k] > lo { lo = left[k]; }
+                if right > hi { hi = right; }
+            }
+            if lo+hi > score { score = lo+hi; cut = pos; }
+        }
+        if cut == 0 || score < best.support || (score == best.support && best.crossing) { continue; }
+        let low = values[offset+ids[cut-1]];
+        let high = values[offset+ids[cut]];
+        let found = meets(&nodes,&terms,&planes,&fits,&ids,cut,&weights[j*d..(j+1)*d],low,high);
+        match found {
+            Some(limit) => {
+                best = Choice { support: score, direction: j, cut: cut, limit: limit, crossing: true };
+                if score == ids.len() { break; }
+            },
+            None => {
+                if score > best.support {
+                    best = Choice { support: score, direction: j, cut: cut,
+                                    limit: cuts::middle(low,high), crossing: false };
+                }
+            },
+        }
+    }
+    if best.cut == 0 { return None; }
+    // Each iteration reused the same index buffer. Restore the chosen
+    // partition from the projection and the original row numbers.
+    let start = best.direction*n;
+    cuts::sort(&values[start..start+n],&mut ids);
+    Some(best)
+}
+
+fn grow(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, planes: &[usize], fits: &[u64], ids: &mut [usize],
+        weights: &[BigInt], d: usize, values: &[BigInt], depth: usize,
+        leaves: &mut usize) -> Option<usize> uses alloc
+    decreases depth
+{
+    if leaves >= 32 { return None; }
+    let mut total = [0usize;12];
+    for i in 0usize..ids.len() { add(&mut total,planes.len(),fits[ids[i]]); }
+    let mut baseline = 0usize;
+    let mut whole = planes.len();
+    for k in 0usize..planes.len() {
+        if total[k] > baseline { baseline = total[k]; }
+        if total[k] == ids.len() && (whole == planes.len()
+            || models::size(&nodes,&terms,planes[k]) < models::size(&nodes,&terms,planes[whole])) { whole = k; }
+    }
+    if whole != planes.len() { leaves += 1; return Some(planes[whole]); }
+    if depth == 0 { return None; }
+    let best = choose(&nodes,&terms,&planes,&fits,&mut ids,&weights,d,&values,&total,baseline)?;
+    let at = best.direction*fits.len();
+    let cut = best.cut;
+    let low = values[at+ids[cut-1]];
+    let high = values[at+ids[cut]];
+    let n = ids.len();
+    let below = grow(&mut nodes,&mut terms,&planes,&fits,&mut ids[0..cut],&weights,d,&values,depth-1,&mut leaves)?;
+    let above = grow(&mut nodes,&mut terms,&planes,&fits,&mut ids[cut..n],&weights,d,&values,depth-1,&mut leaves)?;
+    let start = best.direction*d;
+    models::split(&mut nodes,&mut terms,&weights[start..start+d],best.limit,low,high,below,above)
+}
+
+pub fn tree(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], d: usize, planes: &[usize],
+            fits: &[u64]) -> Option<usize> uses alloc {
+    let n = fits.len();
+    if planes.len() < 2 || planes.len() > 12 || d == 0 || d > 16
+        || n == 0 || rows.len()%d != 0 || rows.len()/d != n { return None; }
+    let weights = cuts::directions(&nodes,&terms,&planes,d)?;
+    let count = weights.len()/d;
+    if count > usize::MAX/n { return None; }
+    let mut values: Vec<BigInt> = vec_new();
+    let mut ids: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut ids,n) || !vec_try_reserve(&mut values,count*n) { return None; }
+    for i in 0usize..n { vec_push(&mut ids,i); }
+    for j in 0usize..count {
+        for i in 0usize..n {
+            let x = cuts::dot(&weights[j*d..(j+1)*d],&rows[i*d..(i+1)*d]);
+            vec_push(&mut values,x);
+        }
+    }
+    let mut leaves = 0usize;
+    grow(&mut nodes,&mut terms,&planes,&fits,&mut ids,&weights,d,&values,8,&mut leaves)
+}
+
+// Both axes classify all rows correctly. Only the second axis follows
+// the crossing of the two affine pieces and recovers the unsampled cut.
+fn tied_directions() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let powers = [0u64,16];
+    let a: [BigInt;2] = [5,-1];
+    let b: [BigInt;2] = [-5,1];
+    let p = models::leaf(&mut nodes,&mut terms,&powers,&a,1)?;
+    let q = models::leaf(&mut nodes,&mut terms,&powers,&b,1)?;
+    let planes = [p,q];
+    let rows: [BigInt;8] = [-4,-9, -1,-8, 2,10, 4,11];
+    let fits = [1u64,1,2,2];
+    let root = tree(&mut nodes,&mut terms,&rows,2,&planes,&fits)?;
+    let cut = nodes[root];
+    assert !cut.leaf && cut.limit == 5 && cut.low == -8 && cut.high == 10;
+    let term = terms[cut.start];
+    assert cut.end == cut.start+1 && term.power == 16 && term.coefficient == 1;
+    let x: [BigInt;2] = [-3,9];
+    assert models::predict(&nodes,&terms,root,&x) == Some(4BigInt);
+    let tied = [3u64,3,3,3];
+    assert tree(&mut nodes,&mut terms,&rows,2,&planes,&tied) == Some(p);
+    Some(())
+}
+
+#[test]
+fn favor_the_crossing_when_several_directions_predict_equally_well() uses alloc {
+    assert tied_directions() == Some(());
+}

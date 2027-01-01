@@ -1,0 +1,58 @@
+; Bound every local occurring in a live syntax tree.
+(def ZaRows (-> CxView KzMap RwAddr BiI Prop)
+  (fn view CxView tree KzMap h RwAddr n BiI
+    (Pi t MsWord (-> (KzSeen view h t) (ZzLocals (tree h t) n)))))
+
+; An old live handle seen as syntax after the update had the same
+; key before it. Recover its old syntax witness to use tree stability.
+(thm ZaOld
+  (Pi view CxView safe JzSafe tree KzMap h RwAddr H RwAddr n BiI
+    (-> (ZzStable view safe tree) (safe h) (safe H) (McPrefix (view h) (view H))
+        (ZaRows view tree h n)
+        (Pi t MsWord (-> (KzSeen view H t) (McLive (view h) t) (ZzLocals (tree H t) n)))))
+  (fn view CxView safe JzSafe tree KzMap h RwAddr H RwAddr n BiI
+      stable (ZzStable view safe tree) ready (safe h) after (safe H)
+      prefix (McPrefix (view h) (view H)) rows (ZaRows view tree h n)
+      t MsWord seen (KzSeen view H t) live (McLive (view h) t)
+    (let S (view h) (let T (view H)
+    (let syntax (right (McLive T t) (McSyntax (McRow T t)) seen)
+    (let old (pair (McLive S t) (McSyntax (McRow S t)) live
+          (McKeyKeep S T prefix t live McSyntax syntax))
+      (stable h H ready after prefix t old (fn v BiT (ZzLocals v n)) (rows t old))))))))
+
+; A single append leaves only the newly allocated handle to check.
+(thm ZaAppend
+  (Pi view CxView safe JzSafe tree KzMap h RwAddr H RwAddr a MsWord n BiI
+    (-> (ZzStable view safe tree) (safe h) (safe H) (McFresh (view h) (view H) a)
+        (ZaRows view tree h n) (-> (KzSeen view H a) (ZzLocals (tree H a) n))
+        (ZaRows view tree H n)))
+  (fn view CxView safe JzSafe tree KzMap h RwAddr H RwAddr a MsWord n BiI
+      stable (ZzStable view safe tree) ready (safe h) after (safe H)
+      fresh (McFresh (view h) (view H) a) rows (ZaRows view tree h n)
+      new (-> (KzSeen view H a) (ZzLocals (tree H a) n))
+    (let S (view h) (let T (view H)
+    (let bound (fn z MsWord (-> (KzSeen view H z) (ZzLocals (tree H z) n)))
+      (fresh (ZaRows view tree H n)
+        (fn prefix (McPrefix S T) unused (Not (McLive S a)) made (McLive T a)
+            older (McOlder S (McRow T a))
+            domain (Pi z MsWord (-> (McLive T z) (Or (McLive S z) (McWordEq a z))))
+            t MsWord seen (KzSeen view H t)
+          (let live (left (McLive T t) (McSyntax (McRow T t)) seen)
+            (domain t live (ZzLocals (tree H t) n)
+              (ZaOld view safe tree h H n stable ready after prefix rows t seen)
+              (fn eq (McWordEq a t) (eq bound new seen)))))))))))
+
+; With no new live handles every row follows the old-handle case.
+(thm ZaKeep
+  (Pi view CxView safe JzSafe tree KzMap h RwAddr H RwAddr n BiI
+    (-> (ZzStable view safe tree) (safe h) (safe H) (McPrefix (view h) (view H))
+        (Pi t MsWord (-> (McLive (view H) t) (McLive (view h) t)))
+        (ZaRows view tree h n) (ZaRows view tree H n)))
+  (fn view CxView safe JzSafe tree KzMap h RwAddr H RwAddr n BiI
+      stable (ZzStable view safe tree) ready (safe h) after (safe H)
+      prefix (McPrefix (view h) (view H))
+      same (Pi t MsWord (-> (McLive (view H) t) (McLive (view h) t)))
+      rows (ZaRows view tree h n) t MsWord seen (KzSeen view H t)
+    (let T (view H)
+      (ZaOld view safe tree h H n stable ready after prefix rows t seen
+        (same t (left (McLive T t) (McSyntax (McRow T t)) seen))))))

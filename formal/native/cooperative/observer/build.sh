@@ -28,11 +28,11 @@ open_line int_sched.mkt 'random: u64,'
 open_line int_exec.mkt 'fn finish_task(x: &mut Exec) uses alloc {'
 open_line int_exec.mkt 'fn reschedule(x: &mut Exec, finished: bool) -> bool uses alloc {'
 
-modules="toolchain/core/wire toolchain/core/declarations toolchain/core/execution toolchain/core/specs
-    toolchain/image/image toolchain/image/core_ids toolchain/image/core_types"
-for m in big heap types code eval body world state builtin run; do modules="$modules toolchain/interp/int_$m"; done
+# modules.txt has every module of the observer. The study's reader measures
+# the same files.
+list=$here/modules.txt
+standard=$(sed -n 's|^std/||p' "$list")
+modules=$(sed -e '/^std\//d' -e "s|^toolchain/interp/\(int_sched\)\$|$tmp/\1|" -e "s|^toolchain/interp/\(int_exec\)\$|$tmp/\1|" "$list")
 # The module paths of the repository have no spaces.
 # shellcheck disable=SC2086
-sh toolchain/build-tool.sh "$compiler" "$here/main.mkt" "$out" --std "bytes decimal json sha256
-    byte_writer little_endian hex json_value json_string utf8 json_object json_text byte_index file_args
-    file_buffer file_snapshot path fs" -- $modules "$tmp/int_sched" "$tmp/int_exec"
+sh toolchain/build-tool.sh "$compiler" "$here/main.mkt" "$out" --std "$standard" -- $modules

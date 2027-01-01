@@ -1,0 +1,351 @@
+// Reduced ordered decision diagrams. Terminals occupy 0 and 1. All other
+// children have smaller identifiers and strictly later variables. Order
+// corresponding word bits together, most significant first, then by slot.
+pub const ZERO: usize = 0;
+pub const ONE: usize = 1;
+pub const MAX_NODES: usize = 65536;
+const MAX_APPLICATIONS: usize = 262144;
+const AND: usize = 0;
+const OR: usize = 1;
+const XOR: usize = 2;
+const ABSENT: usize = usize::MAX;
+
+// Both indexes compare the entire key. For a node it is the variable
+// and both children. For a cached application it is the operation and
+// its two ordered operands, with position fixed to zero.
+#[derive(Copy)]
+struct Key { slot: usize, pos: usize, low: usize, high: usize, value: usize }
+struct Table { keys: Vec<usize>, slots: Vec<usize> }
+pub struct Bdd { unique: Table, memo: Table }
+
+fn empty() -> Table uses alloc {
+    Table { keys: vec_new(), slots: vec_new() }
+}
+pub fn new() -> Bdd uses alloc { Bdd { unique: empty(), memo: empty() } }
+fn size(t: &Table) -> usize { t.keys.len()/5 }
+fn entry(t: &Table, index: usize) -> Key {
+    let j = index*5;
+    Key { slot: t.keys[j], pos: t.keys[j+1], low: t.keys[j+2], high: t.keys[j+3], value: t.keys[j+4] }
+}
+fn key_at(t: &Table, id: usize) -> Key { entry(&t,id-2) }
+pub fn nodes(b: &Bdd) -> usize { size(&b.unique) }
+
+fn hash(k: Key) -> usize {
+    let mut x = (k.slot as u64) *% 0x9e3779b185ebca87;
+    x = (x ^ (k.pos as u64)) *% 0xc2b2ae3d27d4eb4f;
+    x = (x ^ (k.low as u64)) *% 0x9e3779b185ebca87;
+    x = (x ^ (k.high as u64)) *% 0xc2b2ae3d27d4eb4f;
+    (x ^ (x >> 32)) as usize
+}
+
+fn locate(t: &Table, k: Key) -> usize {
+    if t.slots.len() == 0 { return ABSENT; }
+    let mask = t.slots.len()-1;
+    let mut i = hash(k) & mask;
+    while t.slots[i] != 0 {
+        let stored = entry(&t,t.slots[i]-1);
+        if stored.slot == k.slot && stored.pos == k.pos && stored.low == k.low && stored.high == k.high {
+            return stored.value;
+        }
+        i = (i+1) & mask;
+    }
+    ABSENT
+}
+
+fn place(t: &mut Table, id: usize) {
+    let mask = t.slots.len()-1;
+    let mut i = hash(entry(&t,id)) & mask;
+    while t.slots[i] != 0 { i = (i+1) & mask; }
+    t.slots[i] = id+1;
+}
+
+fn insert(t: &mut Table, key: Key, limit: usize) -> bool uses alloc {
+    let id = size(&t);
+    if id >= limit || !vec_try_reserve(&mut t.keys,5) { return false; }
+    if id*2 >= t.slots.len() {
+        let n = if id == 0 { 16usize } else { t.slots.len() };
+        if !vec_try_reserve(&mut t.slots,n) { return false; }
+        for j in 0usize..t.slots.len() { t.slots[j] = 0; }
+        for j in 0usize..n { vec_push(&mut t.slots,0usize); }
+        for j in 0usize..id { place(&mut t,j); }
+    }
+    vec_push(&mut t.keys,key.slot);
+    vec_push(&mut t.keys,key.pos);
+    vec_push(&mut t.keys,key.low);
+    vec_push(&mut t.keys,key.high);
+    vec_push(&mut t.keys,key.value);
+    place(&mut t,id);
+    true
+}
+
+fn precedes(slot: usize, pos: usize, other: Key) -> bool {
+    pos > other.pos || (pos == other.pos && slot < other.slot)
+}
+
+pub fn node(b: &mut Bdd, slot: usize, pos: usize, low: usize, high: usize) -> Option<usize> uses alloc {
+    let id = nodes(&b)+2;
+    if low >= id || high >= id || slot > 4294967295usize { return None; }
+    if low == high { return Some(low); }
+    if low > ONE && !precedes(slot,pos,key_at(&b.unique,low)) { return None; }
+    if high > ONE && !precedes(slot,pos,key_at(&b.unique,high)) { return None; }
+    let k = Key { slot: slot, pos: pos, low: low, high: high, value: id };
+    let found = locate(&b.unique,k);
+    if found != ABSENT { return Some(found); }
+    if !insert(&mut b.unique,k,MAX_NODES) { return None; }
+    Some(id)
+}
+
+pub fn variable(b: &mut Bdd, slot: usize, pos: usize) -> Option<usize> uses alloc {
+    node(&mut b,slot,pos,ZERO,ONE)
+}
+
+fn known(b: &Bdd, key: Key) -> usize {
+    let a = key.low;
+    let c = key.high;
+    if key.slot == AND {
+        if a == ZERO || a == c { return a; }
+        if a == ONE { return c; }
+    } else if key.slot == OR {
+        if a == ZERO || a == c { return c; }
+        if a == ONE { return ONE; }
+    } else {
+        if a == ZERO { return c; }
+        if a == c { return ZERO; }
+    }
+    locate(&b.memo,key)
+}
+
+// Complete each low branch before its high branch. The explicit stack
+// holds one frame per variable and reuses slots as the walk unwinds.
+#[derive(Copy)]
+struct Pending { key: Key, root: usize, left: usize, right: usize, low: usize }
+
+fn apply(b: &mut Bdd, op: usize, x: usize, y: usize) -> Option<usize> uses alloc {
+    if x > nodes(&b)+1 || y > nodes(&b)+1 { return None; }
+    let mut stack: Vec<Pending> = vec_new();
+    let mut depth = 0usize;
+    let mut a = x;
+    let mut c = y;
+    while true {
+        if a > c { let swap = a; a = c; c = swap; }
+        let key = Key { slot: op, pos: 0, low: a, high: c, value: 0 };
+        let mut value = known(&b,key);
+        if value == ABSENT {
+            // At least c is nonterminal. Hold an operand unchanged when
+            // it lies below the split (or is the constant one in XOR).
+            let right = key_at(&b.unique,c);
+            let mut root = c;
+            let mut ah = a;
+            let mut ch = c;
+            if a > ONE {
+                let left = key_at(&b.unique,a);
+                if precedes(left.slot,left.pos,right) { root = a; }
+                if !precedes(right.slot,right.pos,left) {
+                    a = left.low;
+                    ah = left.high;
+                }
+            }
+            if root == c {
+                c = right.low;
+                ch = right.high;
+            }
+            let frame = Pending { key: key, root: root, left: ah, right: ch, low: ABSENT };
+            if depth == stack.len() {
+                if depth == MAX_NODES || !vec_try_reserve(&mut stack,1) { return None; }
+                vec_push(&mut stack,frame);
+            } else { stack[depth] = frame; }
+            depth += 1;
+            continue;
+        }
+        while depth != 0 {
+            let mut frame = stack[depth-1];
+            if frame.low == ABSENT {
+                frame.low = value;
+                stack[depth-1] = frame;
+                a = frame.left;
+                c = frame.right;
+                break;
+            }
+            let split = key_at(&b.unique,frame.root);
+            value = node(&mut b,split.slot,split.pos,frame.low,value)?;
+            frame.key.value = value;
+            if !insert(&mut b.memo,frame.key,MAX_APPLICATIONS) { return None; }
+            depth -= 1;
+        }
+        if depth == 0 { return Some(value); }
+    }
+    None
+}
+
+pub fn band(b: &mut Bdd, x: usize, y: usize) -> Option<usize> uses alloc { apply(&mut b,AND,x,y) }
+pub fn bor(b: &mut Bdd, x: usize, y: usize) -> Option<usize> uses alloc { apply(&mut b,OR,x,y) }
+pub fn bxor(b: &mut Bdd, x: usize, y: usize) -> Option<usize> uses alloc { apply(&mut b,XOR,x,y) }
+pub fn invert(b: &mut Bdd, x: usize) -> Option<usize> uses alloc { bxor(&mut b,x,ONE) }
+
+// Mark only the reachable part of the original graph. Then replace each
+// node in postorder. Children created by elimination are already projected.
+pub fn project(b: &mut Bdd, formula: usize, inputs: usize, universal: bool) -> Option<usize> uses alloc {
+    if formula > nodes(&b)+1 { return None; }
+    if formula <= ONE { return Some(formula); }
+    let mut map: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut map,formula+1) { return None; }
+    for j in 0usize..(formula+1) { vec_push(&mut map,ABSENT); }
+    let mut cursor = formula;
+    map[formula] = ZERO;
+    while cursor > ONE {
+        if map[cursor] != ABSENT {
+            let k = key_at(&b.unique,cursor);
+            map[k.low] = ZERO;
+            map[k.high] = ZERO;
+        }
+        cursor -= 1;
+    }
+    map[ZERO] = ZERO;
+    map[ONE] = ONE;
+    for j in 2usize..(formula+1) {
+        if map[j] == ABSENT { continue; }
+        let k = key_at(&b.unique,j);
+        let low = map[k.low];
+        let high = map[k.high];
+        let projected = if k.slot < inputs { node(&mut b,k.slot,k.pos,low,high) }
+            else if universal { band(&mut b,low,high) } else { bor(&mut b,low,high) };
+        let value = projected?;
+        map[j] = value;
+    }
+    Some(map[formula])
+}
+
+// A sparse assignment lists the set bits in increasing (slot, position)
+// order. The path order interleaves slots, so sort before publication.
+fn less(bits: &[usize], a: usize, b: usize) -> bool {
+    bits[2*a] < bits[2*b] || (bits[2*a] == bits[2*b] && bits[2*a+1] < bits[2*b+1])
+}
+
+fn exchange(bits: &mut [usize], a: usize, b: usize) {
+    for j in 0usize..2 {
+        let x = bits[2*a+j];
+        bits[2*a+j] = bits[2*b+j];
+        bits[2*b+j] = x;
+    }
+}
+
+fn sink(bits: &mut [usize], root: usize, n: usize) {
+    let mut parent = root;
+    while parent < n/2 {
+        let mut child = 2*parent+1;
+        if child+1 < n && less(&bits,child,child+1) { child += 1; }
+        if !less(&bits,parent,child) { break; }
+        exchange(&mut bits,parent,child);
+        parent = child;
+    }
+}
+
+fn sort(bits: &mut [usize]) {
+    let mut n = bits.len()/2;
+    let mut start = n/2;
+    while start > 0 {
+        start -= 1;
+        sink(&mut bits,start,n);
+    }
+    while n > 1 {
+        n -= 1;
+        exchange(&mut bits,0,n);
+        sink(&mut bits,0,n);
+    }
+}
+
+// First eliminate all helper responses universally. Choosing a different
+// input for each response would give a spurious entry witness.
+pub fn entry_witness(b: &mut Bdd, formula: usize, inputs: usize) -> Option<Vec<usize>> uses alloc {
+    let mut id = project(&mut b,formula,inputs,true)?;
+    if id == ZERO { return None; }
+    let mut bits: Vec<usize> = vec_new();
+    while id > ONE {
+        let k = key_at(&b.unique,id);
+        if k.low != ZERO { id = k.low; continue; }
+        if !vec_try_reserve(&mut bits,2) { return None; }
+        vec_push(&mut bits,k.slot);
+        vec_push(&mut bits,k.pos);
+        id = k.high;
+    }
+    if id != ONE { return None; }
+    sort(&mut bits);
+    Some(bits)
+}
+
+fn contains(bits: &[usize], slot: usize, pos: usize) -> bool {
+    let mut low = 0usize;
+    let mut high = bits.len()/2;
+    while low < high {
+        let mid = low+(high-low)/2;
+        let key = bits[2*mid];
+        let offset = bits[2*mid+1];
+        if key == slot && offset == pos { return true; }
+        if key < slot || (key == slot && offset < pos) { low = mid+1; }
+        else { high = mid; }
+    }
+    false
+}
+
+pub fn assigned(b: &Bdd, formula: usize, bits: &[usize]) -> Option<bool> {
+    if formula > nodes(&b)+1 || bits.len()%2 != 0 { return None; }
+    for i in 0usize..(bits.len()/2) {
+        if bits[2*i] > 4294967295usize || (i > 0 && !less(&bits,i-1,i)) { return None; }
+    }
+    let mut id = formula;
+    while id > ONE {
+        let k = key_at(&b.unique,id);
+        id = if contains(&bits,k.slot,k.pos) { k.high } else { k.low };
+    }
+    Some(id == ONE)
+}
+
+// Independent concrete evaluation for byte-domain differential tests.
+pub fn evaluate(b: &Bdd, formula: usize, inputs: &[u8]) -> usize {
+    if formula > nodes(&b)+1 { return ABSENT; }
+    let mut id = formula;
+    while id > ONE {
+        let k = key_at(&b.unique,id);
+        if k.slot >= inputs.len() || k.pos >= 8 { return ABSENT; }
+        id = if ((inputs[k.slot] >> (k.pos as u32)) & 1) == 0 { k.low } else { k.high };
+    }
+    id
+}
+
+#[test]
+fn application_limit_keeps_known_answers_and_refuses_new_ones() uses alloc {
+    // Each root is the conjunction of a longer suffix. AND of any two
+    // returns the longer suffix. All 725*724/2 pairs fit in the existing
+    // node set but exceed the separate bound on cached applications.
+    let mut b = new();
+    let mut path = [0usize;725];
+    let mut child = ONE;
+    for j in 0usize..725 {
+        child = match node(&mut b,724-j,0,ZERO,child) {
+            Some(v) => v, None => { assert false; return; },
+        };
+        path[j] = child;
+    }
+    for j in 1usize..724 {
+        for i in 0usize..j { assert band(&mut b,path[i],path[j]) == Some(path[j]); }
+    }
+    assert size(&b.memo) == 723*724/2;
+    let remaining = MAX_APPLICATIONS-size(&b.memo);
+    for i in 0usize..remaining { assert band(&mut b,path[i],path[724]) == Some(path[724]); }
+    assert band(&mut b,path[remaining],path[724]) == None;
+    assert size(&b.memo) == MAX_APPLICATIONS && nodes(&b) == 725;
+    assert band(&mut b,path[724],path[0]) == Some(path[724]);
+    assert band(&mut b,path[724],path[remaining]) == None;
+}
+
+#[test]
+fn child_edges_must_follow_the_variable_order() uses alloc {
+    let mut b = new();
+    assert variable(&mut b,2,4) == Some(2usize);
+    assert node(&mut b,2,4,ZERO,2) == None;
+    assert node(&mut b,3,4,2,ONE) == None;
+    assert node(&mut b,0,3,2,ONE) == None;
+    assert node(&mut b,1,4,2,ONE) == Some(3usize);
+    assert node(&mut b,0,5,3,4) == None;
+    assert nodes(&b) == 2;
+}

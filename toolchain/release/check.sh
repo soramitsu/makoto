@@ -9,8 +9,14 @@ cd "$root"
 compiler=${1:-target/toolchain/makoto-seed}
 [ "$#" -eq 0 ] || shift
 here=toolchain/release
-parts="review core release publish windows history sidecar replay driver"
+parts="review core release publish windows pointer history sidecar replay driver"
+windows=
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
 if [ "$#" -eq 0 ]; then
+    if [ -n "$windows" ]; then
+        echo "release publish: NOT RUN on Windows, because its tests make links and change modes. pointer has few of its cases"
+        parts=$(echo "$parts" | sed 's/ publish / /')
+    fi
     # shellcheck disable=SC2086
     printf '%s\n' $parts | xargs -n 1 -P "${JOBS:-2}" sh "$here/check.sh" "$compiler"
     exit
@@ -61,8 +67,15 @@ history() {
     add commands cmd_ lessons report record replace graph needs inputs history tools
     std="$std git_tree"
     mkdir "$tmp/history.work"
-    mkfifo "$tmp/history.work/pipe"
-    tests history
+    if [ -n "$windows" ]; then
+        echo "release history: the tests were NOT RUN on Windows, because they make links and a pipe. The races follow"
+        # shellcheck disable=SC2086
+        sh toolchain/build-tool.sh "$compiler" "$here/tests/history.mkt" "$tmp/history" --std "$std" --host \
+            -- $modules toolchain/certify/tests/cert_expect toolchain/certify/tests/cert_sample
+    else
+        mkfifo "$tmp/history.work/pipe"
+        tests history
+    fi
     # Two builds of one root that finish together lose neither baseline.
     for round in 1 2 3 4 5 6 7 8 9 10 11 12; do
         project=$tmp/history.work/race$round
@@ -80,6 +93,16 @@ sidecar() {
     add commands cmd_ lessons report bundle
     std="$std git_tree"
     tests sidecar
+}
+
+# The file that Windows has in place of the public link. Elsewhere the tests
+# run against a stand-in for the Windows calls, which exists for macOS.
+pointer() {
+    case $(uname -s) in
+        MINGW*|MSYS*|CYGWIN*) tests pointer ;;
+        Darwin) (CC=$root/toolchain/host/windows/stand_in/cc; export CC; tests pointer) ;;
+        *) echo "release pointer: not run, because the stand-in for Windows needs macOS" ;;
+    esac
 }
 
 # The program itself has no proof checker yet and accepts nothing. The test
@@ -106,6 +129,7 @@ for part do
     case $part in
         history) history ;;
         sidecar) sidecar ;;
+        pointer) pointer ;;
         replay) replay ;;
         driver) driver ;;
         *) tests "$part" ;;

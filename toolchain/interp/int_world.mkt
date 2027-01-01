@@ -73,14 +73,13 @@ pub fn add_argument(w: &mut World, text: &[u8]) uses alloc {
 // Insert an environment variable in the order of the names.
 pub fn add_variable(w: &mut World, name: &[u8], text: &[u8]) uses alloc {
     let n = w.env.len()/3;
-    let mut at = 0usize;
-    while at < n && std::byte_index::compare(&w.bytes[(w.env[3*at] as usize)..(w.env[3*at+1] as usize)],&name) < 0 { at += 1; }
+    let mut same = false;
+    let at = variable_position(&w,&name,true,&mut same);
     let start = w.bytes.len() as u64;
     put(&mut w.bytes,&name);
     let middle = w.bytes.len() as u64;
     put(&mut w.bytes,&text);
     let end = w.bytes.len() as u64;
-    let same = at < n && std::byte_index::compare(&w.bytes[(w.env[3*at] as usize)..(w.env[3*at+1] as usize)],&name) == 0;
     if !same {
         for i in 0usize..3 { add(&mut w.env,0); }
         let mut k = 3*n;
@@ -122,18 +121,27 @@ pub fn unix_left(w: &World) -> bool { w.unix_next < w.unix.len() }
 
 pub fn random_left(w: &World) -> usize { w.random.len()-w.random_next }
 
+// Find the name or its insertion point. Try the last row first on writes
+// so sorted input needs only one comparison per new name.
+fn variable_position(w: &World, name: &[u8], inserting: bool, found: &mut bool) -> usize {
+    let mut low = 0usize;
+    let mut high = w.env.len()/3;
+    let mut mid = if inserting && high > 0 { high-1 } else { high/2 };
+    found = false;
+    while low < high {
+        let c = std::byte_index::compare(&w.bytes[(w.env[3*mid] as usize)..(w.env[3*mid+1] as usize)],&name);
+        if c == 0 { found = true; return mid; }
+        if c < 0 { low = mid+1; } else { high = mid; }
+        mid = low+(high-low)/2;
+    }
+    low
+}
+
 // The row of a variable, or the number of rows.
 pub fn variable(w: &World, name: &[u8]) -> usize {
-    let n = w.env.len()/3;
-    let mut low = 0usize;
-    let mut high = n;
-    while low < high {
-        let mid = low+(high-low)/2;
-        let c = std::byte_index::compare(&w.bytes[(w.env[3*mid] as usize)..(w.env[3*mid+1] as usize)],&name);
-        if c == 0 { return mid; }
-        if c < 0 { low = mid+1; } else { high = mid; }
-    }
-    n
+    let mut found = false;
+    let at = variable_position(&w,&name,false,&mut found);
+    if found { at } else { variables(&w) }
 }
 
 fn digit(c: u8) -> u8 {

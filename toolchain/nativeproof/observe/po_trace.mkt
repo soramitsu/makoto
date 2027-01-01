@@ -1,0 +1,218 @@
+// The records of one accepted replay as JSON.
+use np_goal::Goal;
+use np_goal::new_goal;
+use np_map::append;
+use ob_term::Terms;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::push;
+use po_json::boolean;
+use po_json::integer;
+use po_json::numbers;
+use po_json::rows;
+use po_watch::BRANCHES;
+use po_watch::CALL;
+use po_watch::CLASSES;
+use po_watch::GOAL;
+use po_watch::GRAPH;
+use po_watch::at_part;
+use po_watch::next;
+
+// Part `i` of the record at `at`.
+fn copied(seen: &[u64], at: usize, i: usize) -> Vec<u64> uses alloc {
+    let from = at_part(&seen,at,i);
+    np_goal::duplicate(&seen[from..from+(seen[from-1] as usize)])
+}
+fn goal_of(seen: &[u64], at: usize) -> Goal uses alloc {
+    let claim = seen[at_part(&seen,at,2)];
+    let bs = copied(&seen,at,0);
+    let hs = copied(&seen,at,1);
+    let mut g = new_goal(claim);
+    append(&mut g.binders,&bs);
+    append(&mut g.hyps,&hs);
+    g
+}
+fn put_branches(out: &mut Vec<u8>, seen: &[u64], at: usize) uses alloc {
+    let list = copied(&seen,at,0);
+    let cells = copied(&seen,at,1);
+    rows(&mut out,&list,&cells);
+}
+
+// The formulas of a lowered goal. An inequality shows only the columns that
+// its branches keep.
+fn nodes(out: &mut Vec<u8>, list: &[u64], cells: &[u64], width: usize, order: &[u64]) uses alloc {
+    let names = b"constantatom    not     and     or      iff     ";
+    cat(&mut out,b"[");
+    for i in 0usize..list.len()/np_expand::FORMULA {
+        if i > 0 { cat(&mut out,b","); }
+        let k = list[np_expand::FORMULA*i];
+        let a = list[np_expand::FORMULA*i+1];
+        let from = 8*(k as usize);
+        let mut end = from+8;
+        while names[end-1] == 32 { end -= 1; }
+        cat(&mut out,b"[\"");
+        cat(&mut out,&names[from..end]);
+        cat(&mut out,b"\",");
+        if k == np_expand::CONSTANT { boolean(&mut out,a != 0); }
+        else if k == np_expand::INEQUALITY {
+            cat(&mut out,b"[");
+            for c in 0usize..order.len() {
+                if c > 0 { cat(&mut out,b","); }
+                let at = 2*((a as usize)*width+(order[c] as usize));
+                integer(&mut out,np_num::join(cells[at],cells[at+1]));
+            }
+            cat(&mut out,b"]");
+        }
+        else {
+            cat_number(&mut out,a);
+            if k != np_expand::NEGATION { cat(&mut out,b","); cat_number(&mut out,list[np_expand::FORMULA*i+2]); }
+        }
+        cat(&mut out,b"]");
+    }
+    cat(&mut out,b"]");
+}
+
+fn graph(out: &mut Vec<u8>, seen: &[u64], at: usize, branches: usize, g: &Goal, whole: bool, t: &mut Terms) -> Option<()> uses alloc {
+    let list = copied(&seen,at,0);
+    let cells = copied(&seen,at,1);
+    let width = seen[at_part(&seen,at,2)] as usize;
+    let roots = copied(&seen,at,3);
+    let included = copied(&seen,at,4);
+    let order = copied(&seen,at,5);
+    let columns = copied(&seen,at,6);
+    cat(&mut out,b"{\"branches\":");
+    put_branches(&mut out,&seen,branches);
+    // The binders that have a column, by their positions.
+    cat(&mut out,b",\"columns\":");
+    let mut used: Vec<u64> = vec_new();
+    for j in 0usize..columns.len() { if columns[j] != 0 { push(&mut used,j as u64); } }
+    numbers(&mut out,&used);
+    if whole { cat(&mut out,b",\"goal\":"); po_json::describe(&mut out,&g,&mut t)?; }
+    cat(&mut out,b",\"included\":[");
+    for i in 0usize..included.len() { if i > 0 { cat(&mut out,b","); } boolean(&mut out,included[i] != 0); }
+    cat(&mut out,b"],\"nodes\":");
+    nodes(&mut out,&list,&cells,width,&order);
+    cat(&mut out,b",\"roots\":[");
+    for i in 0usize..roots.len()/2 {
+        if i > 0 { cat(&mut out,b","); }
+        cat(&mut out,b"[");
+        cat_number(&mut out,roots[2*i]);
+        cat(&mut out,b",");
+        boolean(&mut out,roots[2*i+1] != 0);
+        cat(&mut out,b"]");
+    }
+    cat(&mut out,b"]}");
+    Some(())
+}
+
+fn classes(out: &mut Vec<u8>, seen: &[u64], at: usize, branches: usize, g: &Goal, t: &mut Terms) -> Option<()> uses alloc {
+    let terms = copied(&seen,at,0);
+    let kids = copied(&seen,at,1);
+    let starts = copied(&seen,at,2);
+    let reps = copied(&seen,at,3);
+    let columns = copied(&seen,at,4);
+    if terms.len()+1 != starts.len() || terms.len() != reps.len() { return None; }
+    cat(&mut out,b"{\"branches\":");
+    put_branches(&mut out,&seen,branches);
+    cat(&mut out,b",\"columns\":");
+    numbers(&mut out,&columns);
+    cat(&mut out,b",\"edges\":[");
+    for i in 0usize..terms.len() { if i > 0 { cat(&mut out,b","); } numbers(&mut out,&kids[starts[i] as usize..starts[i+1] as usize]); }
+    cat(&mut out,b"],\"goal\":");
+    po_json::describe(&mut out,&g,&mut t)?;
+    cat(&mut out,b",\"nodes\":[");
+    for i in 0usize..terms.len() {
+        if i > 0 { cat(&mut out,b","); }
+        if !po_json::scoped(&mut out,&g.binders,terms[i],&t) { return None; }
+    }
+    cat(&mut out,b"],\"representatives\":");
+    numbers(&mut out,&reps);
+    cat(&mut out,b"}");
+    Some(())
+}
+
+// The lowered goals and the equality classes, each as the text of a list,
+// and the number of the first.
+pub struct Lowered {
+    pub graphs: Vec<u8>,
+    pub merged: Vec<u8>,
+    pub number: usize,
+}
+
+pub fn goals(seen: &[u64], whole: bool, t: &mut Terms) -> Option<Lowered> uses alloc {
+    let mut s = Lowered { graphs: vec_new(), merged: vec_new(), number: 0 };
+    let mut at = 0usize;
+    let mut last = 0usize;
+    while at < seen.len() {
+        let k = seen[at];
+        let after = next(&seen,at);
+        if k == GOAL { last = at; at = after; continue; }
+        if seen[last] != GOAL || after >= seen.len() || seen[after] != BRANCHES { return None; }
+        let g = goal_of(&seen,last);
+        if k == GRAPH {
+            if s.number > 0 { cat(&mut s.graphs,b","); }
+            s.number += 1;
+            graph(&mut s.graphs,&seen,at,after,&g,whole,&mut t)?;
+        } else {
+            if k != CLASSES { return None; }
+            if s.merged.len() > 0 { cat(&mut s.merged,b","); }
+            classes(&mut s.merged,&seen,at,after,&g,&mut t)?;
+        }
+        at = next(&seen,after);
+    }
+    Some(s)
+}
+
+// The branches that the checker weighed, and its calls with their number.
+pub struct Weighed {
+    pub weighed: Vec<u8>,
+    pub list: Vec<u8>,
+    pub number: usize,
+}
+
+fn recorded(seen: &[u64]) -> Option<Weighed> uses alloc {
+    if seen.len() == 0 || seen[0] != BRANCHES { return None; }
+    let mut c = Weighed { weighed: vec_new(), list: vec_new(), number: 0 };
+    put_branches(&mut c.weighed,&seen,0);
+    let mut at = next(&seen,0);
+    let mut n = 0usize;
+    while at < seen.len() {
+        if seen[at] != CALL { return None; }
+        let cells = copied(&seen,at,0);
+        let weights = copied(&seen,at,1);
+        let columns = seen[at_part(&seen,at,2)];
+        if n > 0 { cat(&mut c.list,b","); }
+        cat(&mut c.list,b"{\"cells\":");
+        numbers(&mut c.list,&cells);
+        cat(&mut c.list,b",\"columns\":");
+        cat_number(&mut c.list,columns);
+        cat(&mut c.list,b",\"op\":\"contradiction\",\"weights\":");
+        numbers(&mut c.list,&weights);
+        cat(&mut c.list,b"}");
+        n += 1;
+        at = next(&seen,at);
+    }
+    c.number = n;
+    Some(c)
+}
+
+// There has to be one list of branches and a call for each of the `expected`
+// witnesses.
+pub fn kernel_calls(seen: &[u64], expected: usize) -> Option<Weighed> uses alloc {
+    let c = recorded(&seen)?;
+    if c.number != expected { return None; }
+    Some(c)
+}
+
+// For the message of a refusal: what the checker weighed. The last call is
+// the one it rejected. None if it did not come to a call.
+pub fn rejected_call(out: &mut Vec<u8>, seen: &[u64]) -> Option<()> uses alloc {
+    let c = recorded(&seen)?;
+    if c.number == 0 { return None; }
+    cat(&mut out,b" {\"branches\":");
+    cat(&mut out,&c.weighed);
+    cat(&mut out,b",\"calls\":[");
+    cat(&mut out,&c.list);
+    cat(&mut out,b"]}");
+    Some(())
+}

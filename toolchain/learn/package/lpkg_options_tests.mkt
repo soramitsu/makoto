@@ -1,0 +1,149 @@
+// The tests of the option parser of `kamotsu learn`. Each table has one
+// command line in each row. The texts of the refusals are compared in
+// check.sh.
+use cert_text::List;
+use cert_text::fill;
+use lpkg_options::NONE;
+use lpkg_options::Options;
+use std::byte_index::compare;
+
+fn split(line: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut start = 0usize;
+    for i in 0usize..line.len()+1 {
+        if i == line.len() || line[i] == 32 {
+            if i > start { cert_text::push(&mut out,&line[start..i]); }
+            start = i+1;
+        }
+    }
+    out
+}
+
+fn parse(before: &[u8], line: &[u8]) -> Options uses alloc {
+    let whole = fill(b"{} {}",&before,&line,b"");
+    let args = split(&whole);
+    lpkg_options::parse(&args)
+}
+
+fn good(o: &Options) -> bool { o.problem.len() == 0 }
+
+// Whether no row of a table is accepted.
+fn all_refused(before: &[u8], rows: &[u8]) -> bool uses alloc {
+    let mut count = 1usize;
+    for i in 0usize..rows.len() { if rows[i] == 10 { count += 1; } }
+    for i in 0usize..count {
+        let row = cert_text::line(&rows,i);
+        let o = parse(&before,&row);
+        if good(&o) { return false; }
+    }
+    true
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+#[test]
+fn warm_start_samples_automatically_and_keeps_a_separate_search_contract() uses alloc {
+    let o = parse(b"",b"--warm-start --item x::y");
+    assert good(&o) && o.warm_start && o.implicit;
+    assert is(&o.target_module,b"x") && is(&o.target,b"y_learned");
+    assert o.keys.len() == 0 && o.sampling == lpkg_options::GENERATED && o.samples == 256;
+    assert o.max_error == 4294967295 && o.warm_error.len() == 0;
+    assert all_refused(b"--item x::y --warm-start",b"--warm-start\n--optimize size\n--optimize accuracy\n--keys keys.json\n--discover --samples 8 --max-error 0\n--prove-equivalent all --max-error 0\n--architecture bit-tree\n--output-length learned");
+    assert all_refused(b"",b"--examples data.json --warm-start");
+}
+
+// The original has no test of its own for these.
+#[test]
+fn a_warm_start_takes_an_error_limit_of_any_size() uses alloc {
+    let large = parse(b"--max-error 00340282366920938463463374607431768211456",b"--item x::y --warm-start");
+    assert good(&large) && large.max_error == 4294967295;
+    assert is(&large.warm_error,b"340282366920938463463374607431768211456");
+    let zero = parse(b"--max-error -0",b"--item x::y --warm-start");
+    assert good(&zero) && zero.max_error == 0 && is(&zero.warm_error,b"0");
+    let plus = parse(b"--max-error +7",b"--item x::y");
+    assert good(&plus) && plus.max_error == 7 && plus.warm_error.len() == 0;
+    assert all_refused(b"--item x::y --warm-start --max-error",b"-1\n1_0\n+\n-\n1.0\n0x1");
+    assert all_refused(b"--item x::y --max-error",b"-0\n+\n1_0\n4294967296\n18446744073709551616");
+}
+
+#[test]
+fn ranking_is_an_explicit_induction_option_only() uses alloc {
+    let args = b"--item m::foo --as m::bar --samples 64 --max-error 0";
+    let plain = parse(&args,b"--induce");
+    assert good(&plain) && plain.ranking == lpkg_options::BY_SIZE && plain.counterexamples == lpkg_options::OFF;
+    let size = parse(&args,b"--induce --ranking size");
+    assert good(&size) && size.ranking == lpkg_options::BY_SIZE;
+    let learned = parse(&args,b"--ranking learned --induce");
+    assert good(&learned) && learned.ranking == lpkg_options::LEARNED;
+    let adaptive = parse(&args,b"--counterexamples auto --induce --ranking adaptive");
+    assert good(&adaptive) && adaptive.ranking == lpkg_options::ADAPTIVE && adaptive.counterexamples == lpkg_options::SOME;
+    let opaque = parse(&args,b"--induce --counterexamples opaque");
+    assert good(&opaque) && opaque.counterexamples == lpkg_options::OPAQUE;
+    let guided = parse(&args,b"--induce --counterexamples guided");
+    assert good(&guided) && guided.counterexamples == lpkg_options::GUIDED;
+    assert all_refused(&args,b"--counterexamples auto\n--counterexamples bit\n--induce --counterexamples exhaustive --counterexamples off\n--induce --counterexamples small\n--discover --counterexamples boundary\n--induce --ranking\n--induce --ranking accuracy\n--induce --ranking size --ranking learned\n--ranking learned\n--discover --ranking size\n--learn-memory --ranking learned\n--architecture bit-tree --ranking learned");
+}
+
+#[test]
+fn probe_values_require_explicit_opaque_induction() uses alloc {
+    let args = b"--item m::foo --samples 64 --max-error 0";
+    let plain = parse(&args,b"--induce --counterexamples opaque");
+    assert good(&plain) && plain.probe_values.len() == 0;
+    let given = parse(&args,b"--probe-values values.json --induce --counterexamples opaque");
+    assert good(&given) && is(&given.probe_values,b"values.json");
+    assert all_refused(&args,b"--probe-values values.json\n--induce --probe-values values.json\n--counterexamples opaque --probe-values values.json\n--induce --counterexamples guided --probe-values values.json\n--induce --counterexamples bit --probe-values values.json\n--induce --counterexamples feedback --probe-values values.json\n--induce --counterexamples auto --probe-values values.json\n--induce --counterexamples opaque --probe-values\n--induce --counterexamples opaque --probe-values a --probe-values b");
+}
+
+#[test]
+fn probe_limits_are_bounded_and_require_opaque_or_feedback_induction() uses alloc {
+    let args = b"--item m::foo --samples 64 --max-error 0";
+    let plain = parse(&args,b"--induce --counterexamples opaque");
+    assert good(&plain) && plain.probe_limit == lpkg_options::QUERY_LIMIT;
+    for i in 0usize..3 {
+        let words = cert_text::word(b"65536 100000 131072",i);
+        let n = if i == 0 { lpkg_options::QUERY_LIMIT } else if i == 1 { 100000 } else { lpkg_options::MAX_OPAQUE_QUERIES };
+        let a = fill(b"--probe-limit {} --induce --counterexamples opaque --probe-values a",&words,b"",b"");
+        let opaque = parse(&args,&a);
+        assert good(&opaque) && opaque.probe_limit == n;
+        let b = fill(b"--induce --counterexamples bit --probe-limit {}",&words,b"",b"");
+        let bit = parse(&args,&b);
+        assert good(&bit) && bit.probe_limit == n && bit.counterexamples == lpkg_options::BIT;
+        let c = fill(b"--induce --counterexamples feedback --probe-limit {}",&words,b"",b"");
+        let feedback = parse(&args,&c);
+        assert good(&feedback) && feedback.probe_limit == n && feedback.counterexamples == lpkg_options::FEEDBACK;
+    }
+    assert all_refused(&args,b"--probe-limit 131072\n--induce --probe-limit 65536\n--induce --counterexamples auto --probe-limit 65536\n--induce --counterexamples guided --probe-limit 131072\n--induce --counterexamples bit --probe-limit 131073\n--induce --counterexamples feedback --probe-limit 131073\n--induce --counterexamples opaque --probe-limit\n--induce --counterexamples opaque --probe-limit invalid\n--induce --counterexamples opaque --probe-limit 65535\n--induce --counterexamples opaque --probe-limit 131073\n--induce --counterexamples opaque --probe-limit 70000 --probe-limit 80000");
+}
+
+#[test]
+fn discovery_requires_exact_generated_observations_and_no_family() uses alloc {
+    for mode in 1usize..5 {
+        let flag = cert_text::word(&lpkg_options::POLICY_NAMES,mode);
+        let prefix = fill(b"--item m::foo --as m::bar {}",&flag,b"",b"");
+        assert all_refused(&prefix,b"--max-error 0\n--max-error 0 --inputs rows.json\n--samples 32 --max-error 1\n--keys data");
+        let valid = fill(b"{} --samples 32 --max-error 0",&prefix,b"",b"");
+        for k in 0usize..2 {
+            let more = cert_text::line(b"\n--selection static",k);
+            let o = parse(&valid,&more);
+            assert good(&o) && o.policy == mode && o.native == lpkg_options::STATIC;
+            assert o.keys.len() == 0 && o.objective == lpkg_options::ACCURACY;
+        }
+        assert all_refused(&valid,b"--discover\n--learn-representation\n--induce\n--learn-memory\n--architecture auto\n--architecture bit-tree\n--architecture gnn\n--optimize latency\n--selection native\n--probes 8\n--hops 1\n--hidden-width auto\n--output-length stop\n--stop-predicate m::halt");
+    }
+}
+
+#[test]
+fn learned_function_arguments_are_unambiguous() uses alloc {
+    let prefix = b"--item m::foo --as m::bar";
+    assert all_refused(&prefix,b"\n--max-error -1\n--max-error 1 --selection native --optimize size\n--max-error 2 --selection bogus\n--max-error 1 --selection native --selection static\n--max-error 4294967296\n--max-error 1 --architecture bad\n--max-error 1 --hops 0\n--max-error 1 --prove-equivalent domain.json\n--max-error 0 --prove-equivalent a --prove-equivalent b\n--max-error 0 --output-length unknown\n--max-error 0 --stop-predicate halt\n--max-error 0 --stop-predicate m::halt --output-length stop\n--max-error 0 --stop-predicate m::halt --stop-predicate m::again\n--max-error 0 --output-length sequence --output-length learned\n--max-error 0 --output-length sequence --architecture affine\n--max-error 0 --output-length learned --output-length learned\n--max-error 0 --output-length learned --architecture affine\n--keys file --output-length learned");
+    assert all_refused(&prefix,b"--max-error 1 --hidden-width 0\n--max-error 1 --hidden-width 5\n--max-error 1 --hidden-width 2 --hidden-width auto\n--max-error 1 --architecture deep --hidden-width auto\n--keys file --hidden-width 2\n--max-error 1 --hops 9\n--max-error 1 --hops 2 --hops 3\n--max-error 1 --architecture fold --hops 1\n--max-error 1 --architecture gnn --architecture auto\n--keys file --architecture gnn\n--max-error 1 --samples 1\n--max-error 1 --samples 65537\n--max-error 1 --samples 64 --inputs file\n--max-error 1 --probes 1\n--max-error 1 --probes 257\n--max-error 1 --probes 8 --probes 8\n--max-error 1 --probes 8 --architecture gnn\n--max-error 1 --probes 8 --architecture fold\n--max-error 1 --probes 8 --hops 1\n--max-error 1 --probes 8 --hidden-width auto");
+    assert all_refused(&prefix,b"--keys data --probes 8\n--keys file --architecture affine\n--max-error 1 --keys data\n--keys data --keys other\n--keys data --out\n--keys data --as x::f\n--keys x --optimize size\n--keys x --foo y");
+    assert all_refused(b"--as m::x --max-error 1 --item",b"../m::x\nm::f::x\nm::\nm::7\nm::a.b\nx");
+    let o = parse(&prefix,b"--max-error 0 --out result --optimize latency");
+    assert good(&o) && o.keys.len() == 0 && o.structure == lpkg_options::AUTO && o.output_length == lpkg_options::ALIGNED;
+    assert o.stop.len() == 0 && !o.all_inputs && o.hops == NONE && o.hidden == lpkg_options::WIDEN && o.max_error == 0;
+    assert o.architecture == NONE && o.objective == lpkg_options::LATENCY && o.sampling == lpkg_options::EXHAUSTIVE && o.probes == NONE;
+    assert is(&o.out,b"result") && !o.implicit && is(&o.target,b"bar");
+    let table = parse(&prefix,b"--keys data");
+    assert good(&table) && is(&table.keys,b"data");
+}

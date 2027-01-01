@@ -74,7 +74,7 @@ tar -xjf "$release" -C "$fixed" --strip-components=1
 )
 stock="$op/bin/sail"
 original="$op/share/libsail/plugins"
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/runtime_reads.sh" --packet "$prior" --stock "$stock" \
   --plugins "$original" --fixed "$fixed" --fixed-plugins "$plugins" \
   --gmp "$gmp" --z3 "$z3" --out "$work/reads"
@@ -214,7 +214,7 @@ Info-ZIP `unzip` on PATH. Allow temporary space for the ZIP and the
 `qualification-sail-20261221-recordings.zip`.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/recording_identity.sh" --recordings "$recordings" \
   --verify "$packet/arm64/continuous.json" --run "$work/corrected/run" \
   --run "$work/variant-fixed/run" --run "$work/variant-no-fold/run"

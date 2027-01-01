@@ -22,10 +22,9 @@ if [[ -z ${PARSED_ASSUMPTIONS:-} ]]; then
     build_reader parsed_assumptions
     PARSED_ASSUMPTIONS=$work/parsed_assumptions/target/debug/parsed_assumptions
 elif [[ $PARSED_ASSUMPTIONS != /* ]]; then PARSED_ASSUMPTIONS=$PWD/$PARSED_ASSUMPTIONS; fi
-(cd "$root" && cargo build --locked --offline --message-format=json -p makoto-front -p ukehi) \
-    > "$work/cargo.jsonl"
-bash "$here/interpreter_driver.sh" --parsed "$work/cargo.jsonl" \
-    "$here/parsed_assumptions.rs" "$work/observer"
+. "$here/production/tools.sh"
+production_makotoc
+production_observer assumptions PARSED_OBSERVER
 
 templates=$here/parsed_assumptions
 source_file=$work/ObservedSources.lean
@@ -36,16 +35,17 @@ clean=0
 for i in {0..60}; do
     start_case "$i"
     (cd "$pkg" && "$ASSUMPTION_CASES" linked "$data" "$i") > "$folder/files"
-    "$work/observer" < "$folder/files" > "$folder/trace"
+    PATH=/usr/bin:/bin "$MAKOTOC" emit-core --std "$root/std" "$pkg" > "$folder/core"
+    "$PARSED_OBSERVER" "$folder/files" "$folder/core" > "$folder/trace"
     pending=$("$PARSED_ASSUMPTIONS" pending "$folder/files")
     invoke "$pending" audit
-    "$ASSUMPTION_CASES" ledger "$root/crates" "$folder/audit.log" > "$folder/cli"
+    "$ASSUMPTION_CASES" ledger "$data" "$folder/audit.log" > "$folder/cli"
     if (( i == 0 )); then
         "$PARSED_ASSUMPTIONS" controls "$folder/files" "$folder/trace" "$folder/cli"
     fi
     n=$(cd "$folder" && "$PARSED_ASSUMPTIONS" theorem files trace cli "$templates/theorem.lean.in" "$i") ||
         { echo "parsed assumption fixture $i failed" >&2; exit 1; }
-    (( (n > 0) == pending ))
+    (( (n > 0) == pending )) || exit 1
     packages=$((packages+1))
     total=$((total+n))
     clean=$((clean+1-pending))

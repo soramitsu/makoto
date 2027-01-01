@@ -1661,7 +1661,19 @@ fn signature_offset(d: &[u8], x: &Image) -> Option<usize> {
 fn signature_profile(d: &[u8], x: &Image, offset: usize) -> Option<Signature> uses alloc {
     let text = named_segment(&d, &x, b"__TEXT")?;
     if text >= x.segments.len() || x.text >= x.sections.len() { return None; }
-    inspect_signature(&d, offset, x.sections[x.text].size, x.segments[text].bytes)
+    // The classic macOS linker 955.13 records the whole __TEXT segment
+    // as its executable extent. Select the expected value from the
+    // signed LC_BUILD_VERSION command, independently of the directory.
+    let build = one_in_image(&x, 0x32, 20)?;
+    let segment = x.segments[text].bytes;
+    let mut code = x.sections[x.text].size;
+    if build <= d.len() && d.len() - build >= 32
+        && load32(&d,build+4) == 32 && load32(&d,build+8) == 1
+        && load32(&d,build+20) == 1 && load32(&d,build+24) == 3
+        && load32(&d,build+28) == 0x03bb0d00 {
+        code = segment;
+    }
+    inspect_signature(&d, offset, code, segment)
 }
 
 fn quoted_hash(out: &mut Writer, d: &[u8]) uses alloc {

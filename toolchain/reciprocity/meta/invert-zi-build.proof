@@ -1,0 +1,54 @@
+; Build a finite run by extending the heap produced at the
+; previous index. No value or address separation is needed yet.
+(thm ZiBuild
+  (Pi D PdUnary A PdUnary pick CxMux F RwAddr a BiI
+    (-> (BiNat a)
+        (Pi R Prop (-> (Pi H RwAddr (-> (ZiCopy D A pick F a H) R)) R))))
+  (fn D PdUnary A PdUnary pick CxMux F RwAddr a BiI nat (BiNat a)
+    (let copy (ZiCopy D A pick F)
+    (let exists (fn i BiI (Pi R Prop (-> (Pi H RwAddr (-> (copy i H) R)) R)))
+    (let next (fn i BiI V RwAddr (CxPut pick V (A i) (V (D i))))
+    (let step (fn P (-> BiI RwAddr Prop)
+          (Pi i BiI V RwAddr (-> (P i V) (P (BiS i) (next i V)))))
+      (nat exists
+        (fn R Prop give (Pi H RwAddr (-> (copy BiZ H) R))
+          (give F (fn P (-> BiI RwAddr Prop) initial (P BiZ F) advance (step P) initial)))
+        (fn i BiI prior (exists i) R Prop give (Pi H RwAddr (-> (copy (BiS i) H) R))
+          (prior R
+            (fn V RwAddr run (copy i V)
+              (give (next i V)
+                (fn P (-> BiI RwAddr Prop) initial (P BiZ F) advance (step P)
+                  (advance i V (run P initial advance))))))))))))))
+
+; Disjoint initialized slices permit every read of the forward
+; loop. Use the constructed run to witness the growth branch.
+(thm ZiMoved
+  (Pi D PdUnary A PdUnary pick CxMux F RwAddr a BiI end BiI cap BiI
+    (-> (BiNat a) (BiLt cap end)
+        (Pi i BiI j BiI (-> (BiLt i a) (BiLt j a) (BiNe (D j) (A i))))
+        (Pi R Prop (-> (Pi H RwAddr (-> (ZiBuffer D A pick F H a end cap) R)) R))))
+  (fn D PdUnary A PdUnary pick CxMux F RwAddr a BiI end BiI cap BiI
+      nat (BiNat a) overflow (BiLt cap end)
+      disjoint (Pi i BiI j BiI (-> (BiLt i a) (BiLt j a) (BiNe (D j) (A i))))
+      R Prop give (Pi H RwAddr (-> (ZiBuffer D A pick F H a end cap) R))
+    (let apart (Pi i BiI j BiI (-> (BiLt i j) (BiLt j a) (BiNe (D j) (A i))))
+    (let safe (fn i BiI j BiI earlier (BiLt i j) high (BiLt j a)
+          (disjoint i j (BiTrans (BiS i) j a earlier (BlBefore j a high)) high))
+      (ZiBuild D A pick F a nat R
+        (fn H RwAddr run (ZiCopy D A pick F a H)
+          (let still (ZiStill D A F H) (let move (ZiMove D A pick F H a)
+          (let fresh (And apart (ZiCopy D A pick F a H))
+            (give H
+              (inr (And (BiLe end cap) still) (And (BiLt cap end) move)
+                (pair (BiLt cap end) move overflow
+                  (inr still fresh (pair apart (ZiCopy D A pick F a H) safe run))))))))))))))
+
+; Spare capacity preserves both the data base and the heap.
+(thm ZiStayed
+  (Pi D PdUnary pick CxMux F RwAddr a BiI end BiI cap BiI
+    (-> (BiLe end cap) (ZiBuffer D D pick F F a end cap)))
+  (fn D PdUnary pick CxMux F RwAddr a BiI end BiI cap BiI small (BiLe end cap)
+    (let still (ZiStill D D F F)
+      (inl (And (BiLe end cap) still) (And (BiLt cap end) (ZiMove D D pick F F a))
+        (pair (BiLe end cap) still small
+          (fn P (-> PdUnary RwAddr Prop) initial (P D F) initial))))))

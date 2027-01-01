@@ -1,0 +1,67 @@
+(def ZgGoto (-> (-> MsWord Prop) MsWord CxCmd)
+  (fn P (-> MsWord Prop) v MsWord h RwAddr b BiI ok CxEnd no CxFail trap Prop (P v)))
+; The loop state is just the current handle. It reads data and
+; leaves the incoming heap and fuel unchanged until it returns
+; or takes the exit to allocation.
+(def ZgLoop (-> PdUnary BiI BiI JwIndex MsWord MsWord MsWord CxCmd MsWord CxCmd)
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      miss CxCmd start MsWord h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (Pi P (-> MsWord Prop)
+      (-> (Pi p MsWord
+            (-> (ZgProbe data len max idx k x y p (ZgGoto P) miss h b ok no trap) (P p)))
+          (P start)))))
+
+; Follow the link only after a failed comparison. Each operand
+; comes from a bounded read in the same physical data slice.
+(thm ZgStep
+  (-> BiInj BiSep
+    (Pi data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      miss CxCmd h RwAddr b BiI ok CxEnd buf RwAddr p MsWord
+    (let win (ok h b) (let stop (CxOk miss h b ok)
+    (let path (ZgPath buf idx k x y win stop)
+      (-> (ZgSlice data len h buf)
+          (CxOk (ZgProbe data len max idx k x y p (ZgGoto path) miss) h b ok)
+          (path p)))))))
+  (fn inj BiInj sep BiSep
+      data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      miss CxCmd h RwAddr b BiI ok CxEnd buf RwAddr p MsWord
+    (let win (ok h b) (let stop (CxOk miss h b ok)
+    (let path (ZgPath buf idx k x y win stop)
+    (fn slice (ZgSlice data len h buf)
+        run (CxOk (ZgProbe data len max idx k x y p (ZgGoto path) miss) h b ok)
+      (let again (ZgGoto path)
+      (let i (idx p)
+      (let link (ZgGet data len max i Pk7 again)
+      (let right (fn r MsWord (CxIf (McWordEq r y) (CxSome p) link))
+      (let left (fn l MsWord (CxIf (McWordEq l x) (ZgGet data len max i Pk2 right) link))
+      (let tag (fn t MsWord (CxIf (McWordEq t k) (ZgGet data len max i Pk1 left) link))
+      (let a (McWordEq (buf i) k)
+      (let u (McWordEq (buf (BiS i)) x) (let v (McWordEq (buf (BiS (BiS i))) y)
+      (let begin (CxGet data len i tag)
+      (let first (ZgGet data len max i Pk1 left)
+      (let second (ZgGet data len max i Pk2 right)
+      (let pass (ZgCode data len max idx k x y p again miss h b ok run)
+        (CxCase (McWordEq p McZero) miss begin h b ok pass (path p)
+          (ZgStop buf idx k x y win stop p)
+          (fn nz (Not (McWordEq p McZero)) start (CxOk begin h b ok)
+            (let follow (fn rejected (ZgReject a u v) load (CxOk link h b ok)
+                  (ZgSkip buf idx k x y win stop p nz rejected
+                    (ZgSeven inj sep data len max i again h b ok buf slice load)))
+            (let byTag (ZgTag data len i tag h b ok buf slice start)
+              (CxCase a first link h b ok byTag (path p)
+                (fn kind a go (CxOk first h b ok)
+                  (let byLeft (ZgOne inj sep data len max i left h b ok buf slice go)
+                    (CxCase u second link h b ok byLeft (path p)
+                      (fn l u next (CxOk second h b ok)
+                        (let byRight (ZgTwo inj sep data len max i right h b ok buf slice next)
+                          (CxCase v (CxSome p) link h b ok byRight (path p)
+                            (ZgHit buf idx k x y win stop p nz kind l)
+                            (fn bad (Not v)
+                              (follow (fn R Prop t (-> (Not a) R) f (-> a (Not u) R)
+                                          s (-> a u (Not v) R) (s kind l bad)))))))
+                      (fn bad (Not u)
+                        (follow (fn R Prop t (-> (Not a) R) f (-> a (Not u) R)
+                                    s (-> a u (Not v) R) (f kind bad)))))))
+                (fn bad (Not a)
+                  (follow (fn R Prop t (-> (Not a) R) f (-> a (Not u) R)
+                              s (-> a u (Not v) R) (t bad))))))))))))))))))))))))))))

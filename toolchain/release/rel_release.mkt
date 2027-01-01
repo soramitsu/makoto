@@ -16,7 +16,6 @@
 //                                    warns of stale scripts. With --locked,
 //                                    the committed lock must be the one that
 //                                    is regenerated, before any proof starts
-//   attempting(r, count, jobs)       the replay base is ready
 //   attempted(r, id, q, outcome, cached)
 //                                    one goal is finished
 //   proved(r, k, p, s, core, g, goals, w, plans, q, outcomes, lock, path, files)
@@ -202,13 +201,18 @@ pub fn approve(r: &mut Release, k: &Doc, p: usize, path: &[u8], reviews: &rel_re
 
 fn goal_count(g: &Doc, goals: usize) -> usize { cert_value::size(&g,find(&g,goals,b"obligations")) }
 
-pub fn goals(r: &mut Release, g: &Doc, goals: usize, files: &Sources) -> bool uses alloc {
-    let n = decimal(goal_count(&g,goals));
-    let definitions = text(&g,find(&g,goals,b"definitions"));
-    let words = fill(b"generated {} obligations and their goals (definitions {})",&n,&definitions,b"");
-    say(&mut r,b"Ukehi",&words);
+// `told` says that the proof program has given the number of the goals, which
+// it does if there is no assumption.
+pub fn goals(r: &mut Release, g: &Doc, goals: usize, told: bool, files: &Sources) -> bool uses alloc {
     let mut list = diag::diagnostics();
-    if rel_admit::ledger(&g,goals,&mut list) { return true; }
+    let good = rel_admit::ledger(&g,goals,&mut list);
+    if !told || !good {
+        let n = decimal(goal_count(&g,goals));
+        let definitions = text(&g,find(&g,goals,b"definitions"));
+        let words = fill(b"generated {} obligations and their goals (definitions {})",&n,&definitions,b"");
+        say(&mut r,b"Ukehi",&words);
+    }
+    if good { return true; }
     refuse(&mut r,&list,&files);
     let m = decimal(cert_value::size(&g,find(&g,goals,b"ledger")));
     let why = fill(b"release refused: the assumption ledger has {} entries; a release requires it to be empty, used or not",&m,b"",b"");
@@ -340,16 +344,6 @@ pub fn locked(r: &mut Release, k: &Doc, p: usize, g: &Doc, goals: usize, w: &Doc
     compare_lock(&mut r,&k,p,&g,goals,&w,plans,&lock,&files)
 }
 
-pub fn attempting(r: &mut Release, count: usize, jobs: usize) uses alloc {
-    let name = profile(&r);
-    let ready = fill(b"prepared {} replay base {}",&name,&r.base,b"");
-    say(&mut r,b"Saniwa",&ready);
-    let n = decimal(count);
-    let m = decimal(jobs);
-    let words = fill(b"producing evidence for {} goals ({} at a time)",&n,&m,b"");
-    say(&mut r,b"Producer",&words);
-}
-
 pub fn attempted(r: &mut Release, id: &[u8], q: &Doc, outcome: usize, cached: bool) uses alloc {
     if !rel_assemble::accepted(&q,outcome) {
         let reason = text(&q,find(&q,outcome,b"reason"));
@@ -416,7 +410,8 @@ uses alloc, env, fs {
     cert_lock::write(&mut out,&d,root);
     let rc = host::publish(&path,&out);
     if rc < 0 {
-        let why = host::message(rc);
+        let mut why = host::message(rc);
+        if rc == -22 { cert_text::reset(&mut why,b"expected a regular output file"); }
         let words = fill(b"cannot write Kamotsu.lock: {}",&why,b"",b"");
         failed(&mut r,b"K0002",&words);
         return false;
@@ -582,7 +577,7 @@ pub fn staged(r: &mut Release, out: &[u8], k: &Doc, p: usize, bytes: &[u8], b: &
     let name = named(&k,p);
     let own = artifact_name(&r,&k,p);
     let mut invalid: Vec<u8> = vec_new();
-    if own.len() > name.len() && !rel_windows::component(&name,&mut invalid) {
+    if (host::windows() || own.len() > name.len()) && !rel_windows::component(&name,&mut invalid) {
         let words = fill(b"invalid release filename: {}",&invalid,b"",b"");
         failed(&mut r,b"K0306",&words);
         return false;
@@ -641,7 +636,7 @@ fn divergent(r: &mut Release, name: &[u8], refusal: &rel_publish::Refusal) uses 
     rel_log::record(&mut r.log,b"release-divergent",&d,n);
 }
 
-pub fn publish(r: &mut Release, k: &Doc, p: usize, control: &[u8], target: &[u8], problem: &[u8], s: &[u8], core: &Core) -> bool uses alloc, env, fs {
+pub fn publish(r: &mut Release, k: &Doc, p: usize, control: &[u8], target: &[u8], problem: &[u8], s: &[u8], core: &Core, report: &[u8]) -> bool uses alloc, env, fs {
     if problem.len() > 0 { failed(&mut r,b"K0306",&problem); return false; }
     let name = named(&k,p);
     let mut refusal = rel_publish::refusal_record();
@@ -655,7 +650,10 @@ pub fn publish(r: &mut Release, k: &Doc, p: usize, control: &[u8], target: &[u8]
     }
     let link = fill(b"{}/release",&target,b"",b"");
     let n = decimal(r.objects);
-    let mut words = fill(b"wrote {}/{}.ofuda ({})",&link,&name,&r.digest);
+    // On Windows target/release is a file, so the generation is shown.
+    let mut shown: Vec<u8> = vec_new();
+    if host::windows() { put(&mut shown,&refusal.place); } else { put(&mut shown,&link); }
+    let mut words = fill(b"wrote {}/{}.ofuda ({})",&shown,&name,&r.digest);
     let rest = fill(b" and the evidence bundle ({} objects)",&n,b"",b"");
     put(&mut words,&rest);
     say(&mut r,b"Ofuda",&words);
@@ -676,7 +674,7 @@ pub fn publish(r: &mut Release, k: &Doc, p: usize, control: &[u8], target: &[u8]
     let artifact = text(&r.d,at(&r.d,r.root,b"artifact.digest"));
     let kind = text(&r.d,at(&r.d,r.root,b"codegen.evidence_kind"));
     let file = artifact_name(&r,&k,p);
-    let mut line = fill(b"published release {}/{} ({})",&link,&file,&artifact);
+    let mut line = fill(b"published release {}/{} ({})",&shown,&file,&artifact);
     let more = fill(b" from generation {}; stage S0, back-end evidence {}",&refusal.place,&kind,b"");
     put(&mut line,&more);
     say(&mut r,b"Kamotsu",&line);
@@ -692,6 +690,7 @@ pub fn publish(r: &mut Release, k: &Doc, p: usize, control: &[u8], target: &[u8]
     cert_value::put_text(&mut d,t,b"link",&link);
     cert_value::put_text(&mut d,t,b"generation",&refusal.place);
     if lock.len() > 0 { cert_value::put_text(&mut d,t,b"source_lock",&lock); }
+    put(&mut r.log.out,&report);
     rel_log::record(&mut r.log,b"release",&d,t);
     r.end = 0;
     true

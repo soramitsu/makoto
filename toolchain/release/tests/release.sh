@@ -10,6 +10,10 @@ here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 mkdir "$2"
 cd "$2"
 work=$(pwd -P)
+# The shell of Git for Windows must not give the program another path than it
+# compares with. chmod changes nothing there, and target/release is a file.
+windows=
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) windows=1; work=$(cygpath -m -- "$work") ;; esac
 in=$here/tiny
 gzip -dc "$in/tiny.gz" > built
 mkdir root
@@ -29,15 +33,22 @@ release() {
 }
 same() { cmp "$1" "$2" || { echo "release.sh: $1 differs from $2" >&2; exit 1; }; }
 mode() { find "$1" -prune -type "$2" -perm "$3" | grep -q . || { echo "release.sh: $1 does not have mode $3" >&2; exit 1; }; }
+if [ -n "$windows" ]; then
+    echo "releases: modes and the cases private, permissions and search were NOT RUN on Windows"
+    mode() { :; }
+fi
 
 release missing --locked --unreviewed
 release first --unreviewed
 same root/Kamotsu.lock "$in/Kamotsu.lock"
 g=$(cd root/target/releases && ls)
-[ "$(readlink root/target/release)" = "releases/$g" ]
+if [ -n "$windows" ]; then
+    printf '%s\n' "$g" > pointer
+    same root/target/release pointer
+else [ "$(readlink root/target/release)" = "releases/$g" ]; fi
 g=root/target/releases/$g
 same "$g/tiny.ofuda" "$in/tiny.ofuda"
-same root/target/release/tiny built
+if [ -n "$windows" ]; then same "$g/tiny" built; else same root/target/release/tiny built; fi
 for e in "$in"/tiny.evidence/*; do same "$g/tiny.evidence/$(basename "$e")" "$e"; mode "$g/tiny.evidence/$(basename "$e")" f 0644; done
 [ "$(ls "$g" | wc -l)" -eq 3 ] && [ "$(ls "$g/tiny.evidence" | wc -l)" -eq 12 ]
 mode "$g" d 0755
@@ -60,15 +71,17 @@ printf x >> "$g/tiny"
 release content --unreviewed
 rm -r "$g"
 release restored --unreviewed
-chmod 600 "$g/tiny.ofuda"
-release private --unreviewed
-mode "$g/tiny.ofuda" f 0600
-chmod 644 "$g/tiny"
-release permissions --unreviewed
-chmod 755 "$g/tiny"
-chmod 700 "$g/tiny.evidence"
-release search --unreviewed
-chmod 755 "$g/tiny.evidence"
+if [ -z "$windows" ]; then
+    chmod 600 "$g/tiny.ofuda"
+    release private --unreviewed
+    mode "$g/tiny.ofuda" f 0600
+    chmod 644 "$g/tiny"
+    release permissions --unreviewed
+    chmod 755 "$g/tiny"
+    chmod 700 "$g/tiny.evidence"
+    release search --unreviewed
+    chmod 755 "$g/tiny.evidence"
+fi
 : > "$g/note"
 release extra --unreviewed
 rm "$g/note"
@@ -96,10 +109,19 @@ same root/Kamotsu.lock "$in/open.lock"
 [ ! -e root/target ]
 release open-locked --locked --unreviewed
 
-diff "$here/release.expected" answers >&2 || exit 1
+expected=$here/release.expected
+if [ -n "$windows" ]; then
+    # The words name the generation in place of target/release.
+    expected=windows.expected
+    sed '/^private /d; /^permissions /d; /^search /d
+        s!\(wrote @/target/release\)\(/tiny[.]ofuda (sha256:\)\([0-9a-f]*\)!\1s/\3\2\3!
+        s!\(published release @/target/release\)\(/tiny (.* from generation @/target/releases/\)\([0-9a-f]*\)!\1s/\3\2\3!' \
+        "$here/release.expected" > $expected
+fi
+diff "$expected" answers >&2 || exit 1
 
 # Two cases that the original cannot be led into. The words are those of
-# crates/kamotsu/src/release.rs.
+# crates/kamotsu/src/release.rs at revision ffcb95ce7.
 says() { grep -qF "$1" answers || { cat answers >&2; echo "release.sh: no $1" >&2; exit 1; }; }
 unpublished() { [ ! -e root/target/release ] && [ ! -e root/target/releases ] && [ -z "$(ls root/target/kamotsu/staging 2> /dev/null)" ]; }
 kind=

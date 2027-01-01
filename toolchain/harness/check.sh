@@ -43,12 +43,26 @@ cd "$root"
 
 # A limit of processor time, so that a busy machine is no failure.
 limited() { seconds=$1; shift; (ulimit -t "$seconds"; exec "$@") < /dev/null; }
+windows=
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
+if [ -n "$windows" ]; then
+    timeout --version 2> /dev/null | grep coreutils > /dev/null || fail "no timeout program of the GNU coreutils"
+    # The shell of Git has no such limit. This counts elapsed time, so it gives
+    # ten times as much.
+    limited() { seconds=$1; shift; timeout $((10*seconds)) "$@" < /dev/null; }
+fi
 hex() { od -An -v -tx1 | tr -d ' \n'; }
 digest() { if command -v sha256sum > /dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1; }
 
 limited 60 "$bin/tests" > "$tmp/out" 2>&1 || { cat "$tmp/out" >&2; fail "unit tests"; }
 
-core_of() { if [ -f "$here/cases/$1/core.json" ]; then echo "$here/cases/$1/core.json"; else echo "crates/makoto-core/tests/golden/$1.core.json"; fi; }
+# The options of a program with fixed inputs, and the program of a second set.
+options_of() { if [ -f "$here/cases/$1/world.json" ]; then echo "--world $here/cases/$1/world.json"; fi; }
+# The [runtime] table of a program, as the driver passes it to core-emit-c.
+runtime_of() { if [ "$1" = tasks ]; then echo "--workers 4 --stack-kib 256"; fi; }
+source_of() { echo "$here/cases/${1%-nul}"; }
+
+core_of() { set -- "${1%-nul}"; if [ -f "$here/cases/$1/core.json" ]; then echo "$here/cases/$1/core.json"; else echo "crates/makoto-core/tests/golden/$1.core.json"; fi; }
 
 # One line for each case: kind, name, end, status, fault or -, error stream
 # and output, or the reason of a case without a harness.
@@ -79,11 +93,14 @@ suite() {
 # The cases are those of the reference, and each harness does in the
 # interpreter what its case says.
 programs="heap put count wide large block history keep fixture records fault pick router
-    slice numbers array list vectors linear handles shapes nominal scalar-text codec divrem fill ledger mask search transfer"
+    slice numbers array list vectors linear handles shapes nominal scalar-text codec divrem fill ledger mask search transfer
+    tasks world world-nul"
 total=0
 for name in $programs; do
     dir=$tmp/$name
-    suite "$name" "$dir"
+    # The path of the repository has no spaces.
+    # shellcheck disable=SC2046
+    suite "$name" "$dir" $(options_of "$name")
     if [ -f "$here/cases/$name/native.txt" ]; then
         awk '$3 == "skipped" || $3 == "open" { print; next } { print $1, $2, "agrees" }' "$dir/lines" > "$dir/list"
         cmp "$dir/list" "$here/cases/$name/native.txt" || fail "$name: other cases than the reference"
@@ -92,7 +109,8 @@ for name in $programs; do
     count=$(grep -c . "$dir/built" || true)
     [ "$count" = "$(grep -c . "$dir/ids" || true)" ] || fail "$name: not one harness for each case"
     if [ "$count" = 0 ]; then [ ! -e "$dir/suite.json" ] || fail "$name: a suite without cases"; continue; fi
-    limited 300 "$bin/cases" run "$dir/suite.json" "$dir/ids" > "$dir/run" || fail "$name: the suite does not run"
+    # shellcheck disable=SC2046
+    limited 300 "$bin/cases" run "$dir/suite.json" "$dir/ids" $(options_of "$name") > "$dir/run" || fail "$name: the suite does not run"
     awk '{ if ($3 == "fault") print "fault:" $5, $6, $7; else print $3, $6, $7 }' "$dir/built" > "$dir/want"
     cut -d ' ' -f 1,3,4 "$dir/run" > "$dir/have"
     cmp "$dir/have" "$dir/want" || fail "$name: a harness does something else than its case"
@@ -153,6 +171,7 @@ answers 2 'not a Core program' "$here/check.sh" "$tmp/none"
 sed 's/"entry":[0-9]*/"entry":0/' "$mask" > "$tmp/bad.json"
 answers 1 'the program is not well-formed Core' "$tmp/bad.json" "$tmp/none"
 answers 1 'cannot write ' "$mask" "$tmp/mask"
+answers 3 "test main::first: the interpreter reached no verdict (the world's \`random_hex\` bytes are exhausted)" "$(core_of world)" "$tmp/none" --world "$here/cases/world/short.json"
 [ -z "$(ls "$tmp/none")" ] || fail "files without a verdict"
 
 # The judge, with a script instead of a compiled suite. It must accept three
@@ -168,11 +187,14 @@ judge() {
     cat "$tmp/out" "$tmp/err" > "$tmp/both"
     [ "$status" = "$want" ] || { cat "$tmp/both" >&2; fail "judge $cases: status $status"; }
 }
-judge 1 "$stand/cases.json" "$stand/program.sh" "$tmp/stand" native 20000 "$stand" human
-diff "$stand/expected.txt" "$tmp/both" || fail "judge: another report"
-judge 1 "$stand/cases.json" "$stand/program.sh" "$tmp/stand-json" native 20000 "$stand" json
-grep -v '"kind":"\(status\|diagnostic\)"' "$tmp/out" > "$tmp/judged"
-diff "$stand/records.txt" "$tmp/judged" || fail "judge: other records"
+if [ -n "$windows" ]; then echo "native harness: the judge of a script was NOT RUN on Windows, which starts no script as a program"
+else
+    judge 1 "$stand/cases.json" "$stand/program.sh" "$tmp/stand" native 20000 "$stand" human
+    diff "$stand/expected.txt" "$tmp/both" || fail "judge: another report"
+    judge 1 "$stand/cases.json" "$stand/program.sh" "$tmp/stand-json" native 20000 "$stand" json
+    grep -v '"kind":"\(status\|diagnostic\)"' "$tmp/out" > "$tmp/judged"
+    diff "$stand/records.txt" "$tmp/judged" || fail "judge: other records"
+fi
 judge 3 "$stand/cases.json" "$tmp/absent" "$tmp/stand-absent" native 20000 "$stand" human
 grep -F 'error[K0002]: cannot run the native harness: ' "$tmp/both" > /dev/null || fail "judge: a missing program"
 # A report that lost a part is no verdict.
@@ -185,12 +207,18 @@ sed 's/{"end":"[^"]*","kind":\("[a-z]*"\),"name":\("[^"]*"\),"span":\({[^}]*}\),
 judge 0 "$tmp/skipped.json" "$tmp/absent" "$tmp/stand-skipped" native 20000 "$here/cases/pick" human
 grep -F ' 0 agree with the interpreter, 0 disagree, 3 not run natively' "$tmp/both" > /dev/null || { cat "$tmp/both" >&2; fail "judge: skipped cases"; }
 
-echo "native harness: $total harnesses of stored programs, altered examples and the judge"
+echo "native harness: $total harnesses of stored programs, altered examples$([ -n "$windows" ] || echo ' and the judge')"
 [ -n "$emitter" ] || exit 0
 
 # The C for macOS is the reference's. Then compile the stored suites with
 # every runtime check for this host and judge them.
-case $(uname -s) in Darwin) platform=macos ;; Linux) platform=linux ;; *) fail "no recipe for this host" ;; esac
+case $(uname -s) in
+    Darwin) platform=macos ;;
+    Linux) platform=linux ;;
+    MINGW*|MSYS*|CYGWIN*) platform=windows ;;
+    *) fail "no recipe for this host" ;;
+esac
+needs_of() { if grep -E 'mk_host_|mk_rt_' "$1" > /dev/null; then echo 1; else echo 0; fi; }
 native=0
 same=0
 for name in $programs; do
@@ -198,19 +226,21 @@ for name in $programs; do
     [ -s "$dir/ids" ] || continue
     set --
     while read -r id; do set -- "$@" --case "$id"; done < "$dir/ids"
+    # shellcheck disable=SC2046
+    set -- "$@" $(options_of "$name") $(runtime_of "$name")
     "$emitter" "$dir/suite.json" "$@" --platform macos > "$dir/suite.c" || fail "$name: no C"
     want=$(sed -n "s/^$name //p" "$here/cases/c.txt")
     if [ -n "$want" ]; then
-        [ "$(digest "$dir/suite.c")" = "$want" ] || fail "$name: other C than the reference"
+        # The clock in nanoseconds is younger than the reference.
+        sed '/^int64_t mk_test_os_steady_ns(void) {$/,/^$/d' "$dir/suite.c" > "$dir/older.c"
+        [ "$(digest "$dir/older.c")" = "$want" ] || fail "$name: other C than the reference"
         same=$((same+1))
     fi
     if [ $platform != macos ]; then "$emitter" "$dir/suite.json" "$@" --platform $platform > "$dir/suite.c" || fail "$name: no C"; fi
-    needs=0
-    if grep -E 'mk_host_|mk_rt_' "$dir/suite.c" > /dev/null; then needs=1; fi
-    "$recipe" build checked $needs "$dir/built.d" < "$dir/suite.c" > "$dir/program" || { cat "$dir/program" >&2; fail "$name: no program"; }
+    "$recipe" build checked "$(needs_of "$dir/suite.c")" "$dir/built.d" < "$dir/suite.c" > "$dir/program" || { cat "$dir/program" >&2; fail "$name: no program"; }
     program=$(sed -n 1p "$dir/program")
     chmod 755 "$program"
-    judge 0 "$dir/cases.json" "$program" "$dir/work" native 600000 "$here/cases/$name" human
+    judge 0 "$dir/cases.json" "$program" "$dir/work" native 600000 "$(source_of "$name")" human
     count=$(grep -c . "$dir/ids")
     grep -F " $count agree with the interpreter, 0 disagree, " "$tmp/both" > /dev/null || { cat "$tmp/both" >&2; fail "$name: not $count agree"; }
     native=$((native+count))
@@ -237,3 +267,61 @@ wrong output fault "$other" "1 agree with the interpreter, 1 disagree" 'output b
 sed 's/^{"cases":\[\(.*\)\],"files"/{"cases":[\1,\1],"files"/' "$tmp/fault/cases.json" > "$other"
 wrong position fault "$other" "2 agree with the interpreter, 2 disagree" 'the native run ended with status Some(2) and'
 echo "native harness: wrong expectations are disagreements"
+
+# The whole entry point of examples/parallel-map as a release: its map of
+# 65535 words runs in parallel. toolchain/interp/check.sh has the same stored
+# Core end with status 0 and without output in the interpreter.
+parallel=toolchain/interp/cases/coverage/parallel_map.core.json
+tune=portable
+case $(uname -m) in arm64|aarch64) tune=arm64 ;; esac
+"$emitter" "$parallel" --release --tune $tune > "$tmp/parallel.c" || fail "no release C of the parallel map"
+[ $platform != macos ] || grep -F dispatch_apply_f "$tmp/parallel.c" > /dev/null || fail "the map is not parallel"
+"$recipe" build release 0 "$tmp/parallel.d" < "$tmp/parallel.c" > "$tmp/parallel.txt" || { cat "$tmp/parallel.txt" >&2; fail "no release of the parallel map"; }
+program=$(sed -n 1p "$tmp/parallel.txt")
+chmod 755 "$program"
+status=0
+env -i "$program" > "$tmp/out" 2> "$tmp/err" < /dev/null || status=$?
+[ "$status" = 0 ] && [ ! -s "$tmp/out" ] && [ ! -s "$tmp/err" ] || { cat "$tmp/out" "$tmp/err" >&2; fail "the parallel map ends with status $status"; }
+echo "native harness: the whole parallel map ends as in the interpreter"
+
+# Some of the programs instrumented. `tasks` runs on several threads and
+# `world` takes a step of the scheduler, both with the host runtime.
+instrumented() {
+    want=$1 kind=$2 name=$3 source=$4 label=$5
+    case $kind in address) mode=asan ;; thread) mode=tsan ;; *) mode=native ;; esac
+    "$recipe" build "$kind" "$(needs_of "$source")" "$tmp/$label.d" < "$source" > "$tmp/$label.txt" || { cat "$tmp/$label.txt" >&2; fail "$label: no $kind build of $name"; }
+    chmod 755 "$(sed -n 1p "$tmp/$label.txt")"
+    judge "$want" "$tmp/$name/cases.json" "$(sed -n 1p "$tmp/$label.txt")" "$tmp/$label" $mode 600000 "$(source_of "$name")" human
+}
+if [ $platform = windows ]; then
+    echo "native harness: the address and thread sanitizers were NOT RUN on Windows"
+    exit 0
+fi
+if [ $platform = linux ]; then
+    for kind in address thread; do
+        "$recipe" build $kind 0 "$tmp/refused.d" < "$tmp/pick/suite.c" > "$tmp/out" 2>&1 && fail "a $kind build on Linux"
+        grep -F 'the static Linux recipe cannot run a sanitizer build' "$tmp/out" > /dev/null || { cat "$tmp/out" >&2; fail "$kind: another refusal"; }
+    done
+    echo "native harness: no sanitizer build on Linux"
+    exit 0
+fi
+clean=0
+for kind in address thread; do
+    for name in pick vectors heap tasks world; do
+        instrumented 0 $kind $name "$tmp/$name/suite.c" "$kind-$name"
+        count=$(grep -c . "$tmp/$name/ids")
+        grep -F " $count agree with the interpreter, 0 disagree, " "$tmp/both" > /dev/null || { cat "$tmp/both" >&2; fail "$kind $name: not $count agree"; }
+        clean=$((clean+count))
+    done
+done
+# Allocations that are one byte short. The first case of `vectors` writes past
+# one. Its output stays the same, so only the address sanitizer shows it.
+short=$tmp/short.c
+sed 's/return calloc(1, size ? (size_t)size : 1);/return calloc(1, size ? (size_t)size-1 : 1);/' "$tmp/vectors/suite.c" > "$short"
+cmp "$short" "$tmp/vectors/suite.c" > /dev/null && fail "no allocation to shorten"
+instrumented 0 checked vectors "$short" short-plain
+instrumented 1 address vectors "$short" short-address
+if ! grep -F ' 2 agree with the interpreter, 1 disagree, 0 not run' "$tmp/both" > /dev/null || ! grep -F 'AddressSanitizer: heap-buffer-overflow' "$tmp/both" > /dev/null; then
+    cat "$tmp/both" >&2; fail "the address sanitizer's finding"
+fi
+echo "native harness: $clean instrumented cases agree, and a write past an allocation is a disagreement"

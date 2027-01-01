@@ -1,0 +1,376 @@
+// Both functions from the same arbitrary inputs to every pair of returns.
+//
+// An equality proof compares the complete results and the final state that
+// was asked for. A directed comparison checks its policy at every return.
+// Anything without support and every exhausted limit ends without a proof.
+use bdd::ONE;
+use bdd::ZERO;
+use core_ids::FIELDDEF_NAME;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_FNS;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_STRUCT;
+use core_types::append;
+use core_types::put;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use lcmp_model::Heap;
+use lcmp_order::COSTS;
+use lcmp_order::Order;
+use lcmp_path::Path;
+use lcmp_sym::Cx;
+use lcmp_sym::Frame;
+
+// Which final values count besides the results.
+pub const RESULTS: usize = 0;
+pub const EVERYTHING: usize = 1;
+pub const CHOSEN: usize = 2;
+
+fn function(q: &Image, id: usize) -> u64 { item(&q,get(&q,q.root,PROGRAM_FNS),id) }
+fn param(q: &Image, f: u64, i: usize) -> u64 { item(&q,get(&q,f,FUNC_PARAMS),i) }
+fn local_type(q: &Image, f: u64, id: u64) -> u64 { get(&q,item(&q,get(&q,f,FUNC_LOCALS),id as usize),LOCALDECL_TY) }
+
+// ---- What to observe ----------------------------------------------------------------------------
+
+// Rows of a watched value: its locals on both sides, the length of its path
+// and the positions on the path.
+
+// A position in decimal without superfluous zeros.
+fn index(text: &[u8]) -> Option<u64> {
+    if text.len() == 0 || text.len() > 19 || (text.len() > 1 && text[0] == 48) { return None; }
+    let mut out = 0u64;
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 { return None; }
+        out = out*10+((text[i]-48) as u64);
+    }
+    Some(out)
+}
+
+fn field(q: &Image, fields: u64, name: &[u8]) -> Option<u64> {
+    for i in 0usize..len(&q,fields) { if image::is_text(&q,get(&q,item(&q,fields,i),FIELDDEF_NAME),&name) { return Some(i as u64); } }
+    None
+}
+
+fn part_end(text: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < text.len() && text[at] != 46 { at += 1; }
+    at
+}
+
+// Resolve `argument.field.index...` once, against the checked signatures.
+fn watch(c: &mut Cx, q: &Image, a: u64, b: u64, text: &[u8], rows: &mut Vec<u64>) -> Option<bool> uses alloc {
+    let mut at = part_end(&text,0);
+    let arg = index(&text[0..at])?;
+    if arg >= len(&q,get(&q,a,FUNC_PARAMS)) as u64 || arg >= len(&q,get(&q,b,FUNC_PARAMS)) as u64 { return None; }
+    let x = param(&q,a,arg as usize);
+    let y = param(&q,b,arg as usize);
+    if get(&q,x,PARAM_MODE) != PARAMMODE_REFMUT || get(&q,y,PARAM_MODE) != PARAMMODE_REFMUT { return None; }
+    let mut t = local_type(&q,a,get(&q,x,PARAM_LOCAL));
+    let mut path: Vec<u64> = vec_new();
+    while at < text.len() {
+        let end = part_end(&text,at+1);
+        let k = tag(&q,t);
+        if k == TY_STRUCT {
+            let def = core_types::type_def(&q,payload(&q,t));
+            if tag(&q,def) != TYPEDEF_STRUCT { return None; }
+            let fields = get(&q,payload(&q,def),STRUCTDEF_FIELDS);
+            if !lcmp_sym::charge(&mut c,len(&q,fields)) { return None; }
+            let i = field(&q,fields,&text[at+1..end])?;
+            append(&mut path,i);
+            t = get(&q,item(&q,fields,i as usize),FIELDDEF_TY);
+        } else if k == TY_ARRAY {
+            let i = index(&text[at+1..end])?;
+            if i >= core_types::ty_ordinal(&q,t) { return None; }
+            append(&mut path,i);
+            t = core_types::ty_child(&q,t);
+        } else {
+            // An option counts as a whole. What it holds has a value only
+            // when it is there, which the comparison knows.
+            return None;
+        }
+        at = end;
+    }
+    append(&mut rows,get(&q,x,PARAM_LOCAL));
+    append(&mut rows,get(&q,y,PARAM_LOCAL));
+    append(&mut rows,path.len() as u64);
+    for i in 0usize..path.len() { append(&mut rows,path[i]); }
+    Some(true)
+}
+
+fn text_end(paths: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < paths.len() && paths[at] != 0 { at += 1; }
+    at
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && std::byte_index::compare(&a,&b) == 0 }
+
+fn earlier(paths: &[u8], from: usize, to: usize) -> bool {
+    let mut at = 0usize;
+    while at < from {
+        let end = text_end(&paths,at);
+        if same(&paths[at..end],&paths[from..to]) { return true; }
+        at = end+1;
+    }
+    false
+}
+
+// `paths` ends each path with a zero byte.
+fn observed(c: &mut Cx, q: &Image, a: u64, b: u64, scope: usize, paths: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let mut rows: Vec<u64> = vec_new();
+    if scope == RESULTS { return Some(rows); }
+    if scope == EVERYTHING {
+        let n = len(&q,get(&q,a,FUNC_PARAMS));
+        for i in 0usize..n {
+            if get(&q,param(&q,a,i),PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+            append(&mut rows,get(&q,param(&q,a,i),PARAM_LOCAL));
+            append(&mut rows,get(&q,param(&q,b,i),PARAM_LOCAL));
+            append(&mut rows,0);
+        }
+        return Some(rows);
+    }
+    if paths.len() == 0 { return None; }
+    let mut at = 0usize;
+    while at < paths.len() {
+        let end = text_end(&paths,at);
+        if !lcmp_sym::charge(&mut c,end-at) || earlier(&paths,at,end) { return None; }
+        let done = watch(&mut c,&q,a,b,&paths[at..end],&mut rows)?;
+        at = end+1;
+    }
+    Some(rows)
+}
+
+fn part(c: &Cx, f: &Frame, id: u64, path: &[u64]) -> Option<u64> {
+    let mut v = lcmp_sym::slot(&c,&f,id)?;
+    for i in 0usize..path.len() {
+        if lcmp_sym::form(&c,v) != lcmp_sym::PARTS { return None; }
+        let l = lcmp_sym::first(&c,v);
+        if path[i] >= lcmp_sym::size(&c,l) as u64 { return None; }
+        v = lcmp_sym::entry(&c,l,path[i] as usize);
+    }
+    Some(v)
+}
+
+fn equal_ends(c: &mut Cx, q: &Image, t: &Path, rows: &[u64]) -> bool uses alloc {
+    if t.a != lcmp_sym::UNIT || t.b != lcmp_sym::UNIT { if !lcmp_sym::equal(&mut c,&q,t.live,t.a,t.b,lcmp_sym::NESTING) { return false; } }
+    let mut at = 0usize;
+    while at < rows.len() {
+        let n = rows[at+2] as usize;
+        if !lcmp_sym::charge(&mut c,n) { return false; }
+        let x = match part(&c,&t.left,rows[at],&rows[at+3..at+3+n]) { Some(v) => v, None => { return false; } };
+        let y = match part(&c,&t.right,rows[at+1],&rows[at+3..at+3+n]) { Some(v) => v, None => { return false; } };
+        if !lcmp_sym::equal(&mut c,&q,t.live,x,y,lcmp_sym::NESTING) { return false; }
+        at += 3+n;
+    }
+    true
+}
+
+// ---- A directed comparison at one pair of returns -----------------------------------------------
+
+pub fn metric_name(m: usize, out: &mut Vec<u8>) uses alloc {
+    if m == lcmp_order::STEPS { put(&mut out,b"Steps"); }
+    else if m == lcmp_order::BRANCHES { put(&mut out,b"Branches"); }
+    else if m == lcmp_order::WRITES { put(&mut out,b"Writes"); }
+    else if m == lcmp_order::TIME { put(&mut out,b"Nanoseconds"); }
+    else if m == lcmp_order::MEMORY { put(&mut out,b"MemoryBytes"); }
+    else if m == lcmp_order::ALLOCATIONS { put(&mut out,b"Allocations"); }
+    else { put(&mut out,b"IoBytes"); }
+}
+
+fn explained(c: &mut Cx, q: &Image, r: &mut Order, bad: usize) uses alloc { lcmp_witness::explain(&mut c,&q,bad,&r.inputs,&mut r.violation); }
+
+fn label(r: &mut Order, what: u64) uses alloc {
+    if what == 0 { put(&mut r.violation,b"result"); return; }
+    put(&mut r.violation,b"mutable parameter ");
+    cert_text::number(&mut r.violation,what-1);
+}
+
+// One pair of values under one relation, or under equality when `rel` is
+// past the last one. The answer holds the inputs with a strict gain.
+fn pair(c: &mut Cx, q: &Image, r: &mut Order, live: usize, x: u64, y: u64, rel: usize, what: u64) -> Option<usize> uses alloc {
+    if rel >= r.relations.len() {
+        let good = lcmp_sym::equal_guard(&mut c,&q,live,x,y,lcmp_sym::NESTING)?;
+        if good == live { return Some(ZERO); }
+        let bad = bdd::bxor(&mut c.b,live,good)?;
+        label(&mut r,what);
+        put(&mut r.violation,b" differs");
+        explained(&mut c,&q,&mut r,bad);
+        return None;
+    }
+    let id = r.relations[rel+1];
+    let mut args: Vec<u64> = vec_new();
+    if r.relations[rel+2] == 1 {
+        if !lcmp_sym::charge(&mut c,r.inputs.len()) { return None; }
+        for i in 0usize..r.inputs.len() { append(&mut args,r.inputs[i]); }
+    }
+    let at = args.len();
+    append(&mut args,x);
+    append(&mut args,y);
+    let f = function(&q,id as usize);
+    let good = lcmp_predicate::evaluate(&mut c,&q,f,live,&args)?;
+    if good != live {
+        let bad = bdd::bxor(&mut c.b,live,good)?;
+        core_types::put_name(&q,get(&q,f,FUNC_NAME),&mut r.violation);
+        put(&mut r.violation,b" rejects the ");
+        label(&mut r,what);
+        put(&mut r.violation,b" pair");
+        explained(&mut c,&q,&mut r,bad);
+        return None;
+    }
+    if !r.strict { return Some(ZERO); }
+    args[at] = y;
+    args[at+1] = x;
+    let back = lcmp_predicate::evaluate(&mut c,&q,f,live,&args)?;
+    bdd::bxor(&mut c.b,live,back)
+}
+
+fn number(r: &mut Order, n: u64) uses alloc { cert_text::number(&mut r.violation,n); }
+
+// The limits that the new version has to keep on every path.
+fn limited(c: &mut Cx, q: &Image, r: &mut Order, t: &Path) -> bool uses alloc {
+    let steps = t.cost[COSTS+lcmp_order::STEPS];
+    let before = t.cost[lcmp_order::STEPS];
+    if r.deadline > 0 {
+        if steps > r.deadline {
+            put(&mut r.violation,b"candidate needs ");
+            number(&mut r,steps);
+            put(&mut r.violation,b" Core steps, deadline is ");
+            let limit = r.deadline;
+            number(&mut r,limit);
+            put(&mut r.violation,b" (original ");
+            number(&mut r,before);
+            put(&mut r.violation,b")");
+            explained(&mut c,&q,&mut r,t.live);
+            return false;
+        }
+        if before > r.deadline { r.recovered = match bdd::bor(&mut c.b,r.recovered,t.live) { Some(x) => x, None => { return false; } }; }
+    }
+    if r.priced {
+        for i in 0usize..4 {
+            let actual = t.cost[COSTS+lcmp_order::TIME+i];
+            if !r.limited[i] || actual <= r.limits[i] { continue; }
+            put(&mut r.violation,b"candidate ");
+            metric_name(lcmp_order::TIME+i,&mut r.violation);
+            put(&mut r.violation,b" cost ");
+            number(&mut r,actual);
+            put(&mut r.violation,b" exceeds ");
+            let limit = r.limits[i];
+            number(&mut r,limit);
+            explained(&mut c,&q,&mut r,t.live);
+            return false;
+        }
+    }
+    true
+}
+
+fn cheaper(c: &mut Cx, q: &Image, r: &mut Order, t: &Path) -> Option<usize> uses alloc {
+    let mut gain = ZERO;
+    for i in 0usize..r.metrics.len() {
+        let m = r.metrics[i] as usize;
+        let before = t.cost[m];
+        let after = t.cost[COSTS+m];
+        if after > before {
+            put(&mut r.violation,b"candidate increases ");
+            metric_name(m,&mut r.violation);
+            put(&mut r.violation,b" from ");
+            number(&mut r,before);
+            put(&mut r.violation,b" to ");
+            number(&mut r,after);
+            explained(&mut c,&q,&mut r,t.live);
+            return None;
+        }
+        if after < before { gain = t.live; }
+    }
+    Some(gain)
+}
+
+fn directed(c: &mut Cx, q: &Image, r: &mut Order, t: &Path, a: u64, b: u64) -> Option<bool> uses alloc {
+    if !limited(&mut c,&q,&mut r,&t) { return None; }
+    let mut gain = cheaper(&mut c,&q,&mut r,&t)?;
+    let rows = r.relations.len();
+    let mut plain = true;
+    for i in 0usize..rows/lcmp_order::RELATION { if r.relations[i*lcmp_order::RELATION] == 0 { plain = false; } }
+    if plain { let done = pair(&mut c,&q,&mut r,t.live,t.a,t.b,rows,0)?; }
+    for i in 0usize..rows/lcmp_order::RELATION {
+        let at = i*lcmp_order::RELATION;
+        if r.relations[at] != 0 { continue; }
+        let better = pair(&mut c,&q,&mut r,t.live,t.a,t.b,at,0)?;
+        gain = bdd::bor(&mut c.b,gain,better)?;
+    }
+    for i in 0usize..len(&q,get(&q,a,FUNC_PARAMS)) {
+        if get(&q,param(&q,a,i),PARAM_MODE) != PARAMMODE_REFMUT { continue; }
+        let x = lcmp_sym::slot(&c,&t.left,get(&q,param(&q,a,i),PARAM_LOCAL))?;
+        let y = lcmp_sym::slot(&c,&t.right,get(&q,param(&q,b,i),PARAM_LOCAL))?;
+        let mut rel = rows;
+        for j in 0usize..rows/lcmp_order::RELATION { if rel == rows && r.relations[j*lcmp_order::RELATION] == i as u64+1 { rel = j*lcmp_order::RELATION; } }
+        let better = pair(&mut c,&q,&mut r,t.live,x,y,rel,i as u64+1)?;
+        gain = bdd::bor(&mut c.b,gain,better)?;
+    }
+    for i in 0usize..14 { if t.cost[i] > r.maximum[i] { r.maximum[i] = t.cost[i]; } }
+    r.improved = bdd::bor(&mut c.b,r.improved,gain)?;
+    r.covered = bdd::bor(&mut c.b,r.covered,t.live)?;
+    Some(true)
+}
+
+// ---- The run ------------------------------------------------------------------------------------
+
+fn begun(c: &mut Cx, q: &Image, r: &mut Order, a: u64, b: u64, left: &Frame, right: &Frame) -> bool uses alloc {
+    let n = len(&q,get(&q,a,FUNC_PARAMS));
+    if n != len(&q,get(&q,b,FUNC_PARAMS)) { return false; }
+    for i in 0usize..n {
+        let x = get(&q,param(&q,a,i),PARAM_LOCAL);
+        let y = get(&q,param(&q,b,i),PARAM_LOCAL);
+        let v = match lcmp_sym::arbitrary(&mut c,&q,local_type(&q,a,x)) { Some(u) => u, None => { return false; } };
+        if r.on { append(&mut r.inputs,v); }
+        if !lcmp_sym::set(&mut c,&left,x,v) || !lcmp_sym::set(&mut c,&right,y,v) { return false; }
+    }
+    c.coordinates = c.inputs;
+    true
+}
+
+// Whether every pair of returns is good. The caller has checked the
+// signature and the obligations of the program.
+pub fn run(c: &mut Cx, h: &Heap, original: usize, candidate: usize, scope: usize, paths: &[u8], r: &mut Order) -> bool uses alloc {
+    match walk(&mut c,&h,original,candidate,scope,&paths,&mut r) { Some(yes) => yes, None => false }
+}
+
+fn walk(c: &mut Cx, h: &Heap, original: usize, candidate: usize, scope: usize, paths: &[u8], r: &mut Order) -> Option<bool> uses alloc {
+    if !leval_pure::pure(&h.q,original) || !leval_pure::pure(&h.q,candidate) { return None; }
+    let a = function(&h.q,original);
+    let b = function(&h.q,candidate);
+    let left = lcmp_sym::frame(&mut c,&h.q,a)?;
+    let right = lcmp_sym::frame(&mut c,&h.q,b)?;
+    let rows = observed(&mut c,&h.q,a,b,scope,&paths)?;
+    if !begun(&mut c,&h.q,&mut r,a,b,&left,&right) { return None; }
+    let mut p = lcmp_path::pool();
+    let mut pending = lcmp_path::empty();
+    lcmp_path::push(&mut p,&mut pending,Path { left: left, right: right, cost: [0u64; 14], live: ONE, flow: lcmp_path::NEXT, a: 0, b: 0 });
+    while pending.count > 0 {
+        let last = lcmp_path::pop(&mut p,&mut pending)?;
+        let mut t = last;
+        let looped = lcmp_path::drive(&mut c,&h.q,&mut r,&mut t,&mut p,&mut pending)?;
+        if looped {
+            let ends = lcmp_induct::summarize(&mut c,&h,&mut r,&mut p,t)?;
+            lcmp_path::extend(&mut p,&mut pending,ends);
+            continue;
+        }
+        if t.flow != lcmp_path::RETURN { return None; }
+        if r.on { let done = directed(&mut c,&h.q,&mut r,&t,a,b)?; }
+        else if !equal_ends(&mut c,&h.q,&t,&rows) { return None; }
+        c.paths += 1;
+    }
+    Some(true)
+}

@@ -1,0 +1,351 @@
+// What one run measured and what an approval leaves of it, over stand-ins.
+// Every need is inventoried before a measurement starts, so that no compiler
+// runs. MAKOTO_UNIX_CRYPTO names the directory `unix-crypto` of the stand-ins.
+use cert_text::copy;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use diag::Diagnostics;
+use rc_base::is;
+use rc_base::member;
+use rc_kept::Kept;
+use rc_stand_in_test::at;
+use rc_stand_in_test::clear;
+use rc_stand_in_test::gone;
+use rc_stand_in_test::once;
+use rc_stand_in_test::save;
+use rc_stand_in_test::save_named;
+use src_object::Object;
+
+const INSTALLED: [u8; 258] = b"opt/homebrew/opt/openssl@3/include/openssl/evp.h opt/homebrew/opt/openssl@3/include/openssl/ssl.h opt/homebrew/opt/openssl@3/lib/libcrypto.a opt/homebrew/opt/openssl@3/lib/libssl.a opt/homebrew/opt/blst/include/blst.h opt/homebrew/opt/blst/include/blst_aux.h";
+const UNBOUND: [u8; 133] = b"the checked native build needs a host library or a header of the host runtime that the approved plan did not bind; nothing was linked";
+const NOTHING: u64 = 0;
+const FILES: u64 = 1;
+const TLS: u64 = 3;
+const CRYPTO: u64 = 5;
+const BLS: u64 = 13;
+const ALL: u64 = 15;
+
+fn install() -> bool uses alloc,fs { clear() && save_named(&INSTALLED) && save_named(b"opt/homebrew/opt/blst/lib/libblst.a") }
+
+// A recipe that no build here reads.
+fn fresh() -> Kept uses alloc {
+    let mut k = rc_kept::kept();
+    k.base = cert_value::table(&mut k.d);
+    k
+}
+
+// On macOS the measurements of the two kinds of build are apart.
+fn table(k: &Kept, release: bool) -> usize uses env {
+    if release && rc_target::native() == rc_target::MACOS_ARM64 { k.release } else { k.checked }
+}
+
+// Say what the units for these needs read, as an inventory would.
+fn inventoried(k: &mut Kept, release: bool, needs: u64) uses alloc,env {
+    let h = table(&k,release);
+    let was = rc_host::needs(&k.d,h);
+    rc_stand_in_test::set_needs(&mut k.d,h,needs);
+    rc_stand_in_test::inventoried(&mut k.d,h,rc_target::native(),b"headers");
+    rc_stand_in_test::set_needs(&mut k.d,h,was);
+}
+
+fn ready(release: bool, needs: u64) -> Kept uses alloc,env {
+    let mut k = fresh();
+    inventoried(&mut k,release,needs);
+    k
+}
+
+// The measurement for these needs in canonical form, or nothing.
+fn supplied(k: &mut Kept, release: bool, needs: u64, o: &Object) -> Vec<u8> uses alloc,env,fs,time {
+    let mut list = diag::diagnostics();
+    let part = rc_kept::libraries(&mut k,release,needs,&o,&mut list);
+    if part == NONE || diag::count(&list) > 0 { return copy(b""); }
+    if !rc_host::binds_runtime(&k.d,part,rc_target::native()) { return copy(b""); }
+    cert_value::canonical(&k.d,part)
+}
+
+// The installed libraries for these needs, measured by themselves.
+fn alone(needs: u64) -> Vec<u8> uses alloc,env,fs {
+    let mut d = cert_value::new();
+    let h = rc_host::empty(&mut d);
+    let mut list = diag::diagnostics();
+    if !rc_host::extend(&mut d,h,needs,&mut list) { return copy(b""); }
+    rc_stand_in_test::inventoried(&mut d,h,rc_target::native(),b"headers");
+    cert_value::canonical(&d,h)
+}
+
+fn refused(k: &mut Kept, release: bool, needs: u64, o: &Object) -> bool uses alloc,env,fs,time {
+    let mut list = diag::diagnostics();
+    rc_kept::libraries(&mut k,release,needs,&o,&mut list) == NONE && once(&list,b"K0007",&UNBOUND)
+}
+
+// The libraries and the archives of a measurement: `openssl:2 blst:1 `.
+fn libraries(k: &mut Kept, release: bool, needs: u64, o: &Object) -> Vec<u8> uses alloc,env,fs,time {
+    let mut list = diag::diagnostics();
+    let part = rc_kept::libraries(&mut k,release,needs,&o,&mut list);
+    if part == NONE { return copy(b"none"); }
+    let mut out: Vec<u8> = vec_new();
+    let rows = cert_value::members(&k.d,find(&k.d,part,b"libraries"));
+    for i in 0usize..rows.len() {
+        let name = cert_value::key(&k.d,rows[i]);
+        cert_text::put(&mut out,&name);
+        cert_text::byte(&mut out,58);
+        cert_text::number(&mut out,cert_value::size(&k.d,find(&k.d,rows[i],b"archives")) as u64);
+        cert_text::byte(&mut out,32);
+    }
+    out
+}
+
+fn headers(k: &mut Kept, needs: u64, o: &Object) -> Vec<u8> uses alloc,env,fs,time {
+    let mut list = diag::diagnostics();
+    let part = rc_kept::libraries(&mut k,false,needs,&o,&mut list);
+    if part == NONE { return copy(b"none"); }
+    rc_host::runtime_headers(&k.d,part,rc_target::native())
+}
+
+// Whether one of the messages has this code and these words in its text.
+fn tells(list: &Diagnostics, code: &[u8], words: &[u8]) -> bool uses alloc {
+    for i in 0usize..diag::count(&list) {
+        if !diag::has_code(&list,i,&code) { continue; }
+        let mut text: Vec<u8> = vec_new();
+        diag::put_message(&mut text,&list,i);
+        if cert_text::has(&text,&words) { return true; }
+    }
+    false
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool { a.len() > 0 && is(&a,&b) }
+
+// One process plans every root of a workspace.
+#[test]
+fn a_root_binds_its_own_libraries_whatever_was_measured_before() uses alloc,env,fs,time {
+    let o = rc_stand_in_test::carried();
+    assert install();
+    let crypto = alone(CRYPTO);
+    let files = alone(FILES);
+    let mut k = ready(false,ALL);
+    let first = supplied(&mut k,false,ALL,&o);
+    let both = libraries(&mut k,false,ALL,&o);
+    assert first.len() > 0 && is(&both,b"blst:1 openssl:2 ");
+    // Nothing is there to be measured again.
+    assert clear();
+    let later = supplied(&mut k,false,CRYPTO,&o);
+    let one = libraries(&mut k,false,CRYPTO,&o);
+    assert same(&later,&crypto) && is(&one,b"openssl:1 ") && cert_text::has(&later,b"lib/libcrypto.a") && !cert_text::has(&later,b"lib/libssl.a");
+    // A root that only opens files links no library and still binds the
+    // headers of the runtime. One without host operations binds neither.
+    let plain = supplied(&mut k,false,FILES,&o);
+    let no_library = libraries(&mut k,false,FILES,&o);
+    assert same(&plain,&files) && no_library.len() == 0;
+    let own = headers(&mut k,FILES,&o);
+    let more = headers(&mut k,CRYPTO,&o);
+    assert own.len() == 71 && more.len() == 71 && !is(&own,&more);
+    let none = libraries(&mut k,false,NOTHING,&o);
+    let unread = headers(&mut k,NOTHING,&o);
+    assert none.len() == 0 && unread.len() == 0;
+    // The other order gives the same identities. On Linux the second root
+    // would measure the provider.
+    if rc_target::native() != rc_target::MACOS_ARM64 { return; }
+    assert install();
+    let mut other = ready(false,ALL);
+    let a = supplied(&mut other,false,FILES,&o);
+    let b = supplied(&mut other,false,CRYPTO,&o);
+    let c = supplied(&mut other,false,ALL,&o);
+    assert same(&a,&files) && same(&b,&crypto) && same(&c,&first);
+    let _swept = clear();
+}
+
+// The static provider of a release. Its bytes on the disk change after it
+// was measured, and then it disappears.
+#[test]
+fn a_provider_is_measured_once_and_never_after_approval() uses alloc,env,fs,time {
+    let o = rc_stand_in_test::carried();
+    let target = rc_target::native();
+    if rc_target::is_windows(target) { return; }
+    // A program without TLS measures no provider, and neither does one that
+    // also signs with BLS, which the provider does not supply.
+    assert install() && rc_stand_in_test::provider(b"unix-crypto",target,b"one");
+    let mut k = ready(true,ALL);
+    let plain = supplied(&mut k,true,FILES,&o);
+    let own = table(&k,true);
+    assert plain.len() > 0 && find(&k.d,own,b"provider") == NONE;
+    let signing = supplied(&mut k,true,ALL,&o);
+    assert signing.len() > 0 && find(&k.d,own,b"provider") == NONE;
+    // One with TLS alone measures it, and nothing that is installed.
+    let mut other = ready(true,ALL);
+    let tls = supplied(&mut other,true,TLS,&o);
+    let place = at(b"unix-crypto");
+    assert cert_text::has(&tls,b"\"provider\":{") && cert_text::has(&tls,&place) && !cert_text::has(&tls,b"homebrew");
+    // Other bytes in the directory change nothing for this run.
+    assert save(b"unix-crypto/lib/libcrypto.a",b"!<arch>\ntwo",0o644);
+    let mut third = ready(true,ALL);
+    let mut list = diag::diagnostics();
+    assert rc_kept::libraries(&mut third,true,TLS,&o,&mut list) == NONE && diag::count(&list) == 1 && tells(&list,b"C0712",b"provider.lock in");
+    let crypto = supplied(&mut other,true,CRYPTO,&o);
+    assert cert_text::has(&crypto,b"\"provider\":{") && !cert_text::has(&crypto,b"libssl.a");
+    rc_kept::seal(&mut other,true,TLS);
+    let after = supplied(&mut other,true,TLS,&o);
+    assert same(&after,&tls);
+    assert gone(b"unix-crypto");
+    let absent = supplied(&mut other,true,TLS,&o);
+    assert same(&absent,&tls);
+    // A plan without TLS was approved: no provider follows it, whether one
+    // is there or not.
+    for i in 0usize..2 {
+        if i == 0 { assert rc_stand_in_test::provider(b"unix-crypto",target,b"one"); } else { assert gone(b"unix-crypto"); }
+        let mut last = ready(true,ALL);
+        let files = supplied(&mut last,true,FILES,&o);
+        rc_kept::seal(&mut last,true,FILES);
+        assert refused(&mut last,true,TLS,&o);
+        let again = supplied(&mut last,true,FILES,&o);
+        assert same(&again,&files);
+    }
+    let _swept = clear();
+}
+
+// Both measurements of a run on macOS: the installed OpenSSL and the provider.
+fn separate(o: &Object) -> Kept uses alloc,env,fs,time {
+    let mut k = ready(false,TLS);
+    inventoried(&mut k,true,TLS);
+    let checked = supplied(&mut k,false,TLS,&o);
+    // The installed library is measured, and nothing of it is in the other.
+    assert rc_host::needs(&k.d,k.release) == 0 && cert_value::size(&k.d,find(&k.d,k.release,b"libraries")) == 0;
+    let release = supplied(&mut k,true,TLS,&o);
+    assert checked.len() > 0 && release.len() > 0 && !is(&checked,&release);
+    assert !cert_text::has(&checked,b"provider") && cert_text::has(&release,b"\"provider\":{");
+    let again = supplied(&mut k,false,TLS,&o);
+    assert same(&again,&checked);
+    k
+}
+
+#[test]
+fn a_checked_build_and_a_release_never_share_a_measurement() uses alloc,env,fs,time {
+    let target = rc_target::native();
+    if target != rc_target::MACOS_ARM64 { return; }
+    let o = rc_stand_in_test::carried();
+    for i in 0usize..2 {
+        assert install() && rc_stand_in_test::provider(b"unix-crypto",target,b"one");
+        let mut k = separate(&o);
+        let release = i == 0;
+        let first = supplied(&mut k,release,TLS,&o);
+        rc_kept::seal(&mut k,release,TLS);
+        let after = supplied(&mut k,release,TLS,&o);
+        assert same(&after,&first);
+        assert refused(&mut k,!release,TLS,&o) && refused(&mut k,!release,CRYPTO,&o) && refused(&mut k,!release,FILES,&o);
+    }
+    let _swept = clear();
+}
+
+// What a plan record takes from a measurement, without the archives.
+fn bound(d: &Doc, h: usize, target: usize) -> Vec<u8> uses alloc {
+    let l = find(&d,find(&d,h,b"libraries"),b"openssl");
+    let first = member(&d,l,b"headers");
+    let second = rc_host::runtime_headers(&d,h,target);
+    cert_text::fill(b"{} {}",&first,&second,b"")
+}
+
+// Another archive under a lock that is correct again. The plan record names
+// each archive by its digest, so its approval is another one.
+#[test]
+fn a_relocked_substitute_differs_in_its_archive_alone() uses alloc,env,fs {
+    let target = rc_target::native();
+    if rc_target::is_windows(target) { return; }
+    assert clear();
+    assert rc_stand_in_test::provider(b"own",target,b"one") && rc_stand_in_test::provider(b"substitute",target,b"two");
+    let mut d = cert_value::new();
+    let one = rc_stand_in_test::provided(&mut d,b"own",target,b"",TLS);
+    let two = rc_stand_in_test::provided(&mut d,b"substitute",target,b"",TLS);
+    let again = rc_stand_in_test::provided(&mut d,b"own",target,b"",TLS);
+    assert one != NONE && two != NONE && again != NONE;
+    let a = cert_value::canonical(&d,one);
+    let b = cert_value::canonical(&d,again);
+    assert same(&a,&b);
+    let head = bound(&d,one,target);
+    let other = bound(&d,two,target);
+    assert head.len() == 143 && same(&head,&other);
+    let was = find(&d,find(&d,find(&d,one,b"libraries"),b"openssl"),b"archives");
+    let new = find(&d,find(&d,find(&d,two,b"libraries"),b"openssl"),b"archives");
+    assert cert_value::size(&d,was) == 2 && cert_value::size(&d,new) == 2;
+    let ssl = member(&d,was,b"lib/libssl.a");
+    let their_ssl = member(&d,new,b"lib/libssl.a");
+    let crypto = member(&d,was,b"lib/libcrypto.a");
+    let their_crypto = member(&d,new,b"lib/libcrypto.a");
+    assert same(&ssl,&their_ssl) && crypto.len() == 71 && their_crypto.len() == 71 && !is(&crypto,&their_crypto);
+    // No release takes either of them: the toolchain names neither lock.
+    for i in 0usize..2 {
+        let mut list = diag::diagnostics();
+        let h = if i == 0 { one } else { two };
+        assert rc_provider::admitted(&d,h,target,true,b"refused",&mut list) == rc_provider::REFUSED;
+        assert diag::count(&list) == 1 && tells(&list,b"C0712",b"is not one this compiler names for releases");
+        let mut none = diag::diagnostics();
+        assert rc_provider::admitted(&d,h,target,false,b"refused",&mut none) == rc_provider::PROVIDED;
+    }
+    let _swept = clear();
+}
+
+// Approve `bound` after everything was measured, take the libraries away
+// and ask for each of the needs in turn: those in `given` are supplied as
+// before, and all others are refused.
+fn only(measured: u64, bound: u64, given: &[u8], o: &Object) -> bool uses alloc,env,fs,time {
+    let asked: [u64; 5] = [FILES,TLS,CRYPTO,BLS,ALL];
+    for i in 0usize..5 {
+        if !install() { return false; }
+        let mut k = ready(false,measured);
+        let first = supplied(&mut k,false,measured,&o);
+        let before = supplied(&mut k,false,asked[i],&o);
+        rc_kept::seal(&mut k,false,bound);
+        if first.len() == 0 || before.len() == 0 || !clear() { return false; }
+        if given[i] == 43 {
+            let after = supplied(&mut k,false,asked[i],&o);
+            if !same(&after,&before) { return false; }
+        } else if !refused(&mut k,false,asked[i],&o) { return false; }
+        let none = libraries(&mut k,false,NOTHING,&o);
+        if none.len() > 0 { return false; }
+    }
+    true
+}
+
+#[test]
+fn after_approval_nothing_more_is_measured() uses alloc,env,fs,time {
+    let o = rc_stand_in_test::carried();
+    assert only(ALL,CRYPTO,b"+-+--",&o);
+    // TLS links libcrypto.a too. The headers of the unit for cryptography
+    // are another matter: only an inventory of both supplies it.
+    assert only(ALL,TLS,b"++---",&o);
+    assert only(ALL,FILES,b"+----",&o);
+    assert only(ALL,NOTHING,b"-----",&o);
+    assert only(ALL,ALL,b"+++++",&o);
+    // Nothing was measured before the approval.
+    let mut k = fresh();
+    rc_kept::seal(&mut k,false,NOTHING);
+    assert refused(&mut k,false,FILES,&o);
+    let _swept = clear();
+}
+
+// A library that is missing, and a runtime that cannot be inventoried,
+// say nothing about the program. Neither leaves a measurement.
+#[test]
+fn a_failed_measurement_is_not_kept() uses alloc,env,fs,time {
+    let o = rc_stand_in_test::carried();
+    assert install() && gone(b"opt/homebrew/opt/blst/lib/libblst.a");
+    let mut k = ready(false,BLS);
+    let mut list = diag::diagnostics();
+    assert rc_kept::libraries(&mut k,false,BLS,&o,&mut list) == NONE && diag::count(&list) == 2;
+    assert tells(&list,b"K0102",b"a host library or the host runtime of the checked native build cannot be measured on this host");
+    assert tells(&list,b"C0712",b"the checked host build needs the blst headers and static archive");
+    let h = table(&k,false);
+    assert rc_host::needs(&k.d,h) == 0;
+    assert cert_value::size(&k.d,find(&k.d,h,b"libraries")) == 0;
+    // The same program once the archive is there again.
+    assert save_named(b"opt/homebrew/opt/blst/lib/libblst.a");
+    let later = supplied(&mut k,false,BLS,&o);
+    let own = alone(BLS);
+    assert same(&later,&own);
+    // No compiler is below the root that could say what the units read.
+    let mut other = fresh();
+    let mut why = diag::diagnostics();
+    assert rc_kept::libraries(&mut other,false,FILES,&o,&mut why) == NONE && diag::count(&why) >= 2 && diag::has_code(&why,0,b"K0102");
+    let unread = table(&other,false);
+    assert rc_host::needs(&other.d,unread) == 0 && cert_value::size(&other.d,find(&other.d,unread,b"units")) == 0;
+    let _swept = clear();
+}

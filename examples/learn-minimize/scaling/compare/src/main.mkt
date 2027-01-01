@@ -141,47 +141,91 @@ fn precedes(a: &Trial, b: &Trial) -> bool {
     a.repeat < b.repeat
 }
 
-fn ordered_index(rows: &[Trial], order: &mut Vec<usize>, index: usize) -> bool
-    uses alloc
+// Insertion at the lower bound put newer rows before equal keys.
+// Compare in the opposite direction for a newer left operand to keep that tie.
+fn index_precedes(rows: &[Trial], a: usize, b: usize) -> Option<bool> {
+    if a >= rows.len() || b >= rows.len() {
+        return None;
+    }
+    if a > b {
+        return Some(!precedes(&rows[b], &rows[a]));
+    }
+    Some(precedes(&rows[a], &rows[b]))
+}
+
+fn sift(rows: &[Trial], order: &mut [usize], root: usize, size: usize) -> Option<()>
+    requires size <= order.len()
 {
-    if index >= rows.len() {
-        return false;
-    }
-    let mut lo = 0usize;
-    let mut hi = order.len();
-    while lo < hi
-        decreases hi - lo
+    let mut i = root;
+    while i < size / 2
+        decreases size - i
     {
-        let mid = lo + (hi - lo) / 2;
-        if mid < lo || mid >= hi || mid >= order.len() || order[mid] >= rows.len() {
-            return false;
+        let mut child = i * 2 + 1;
+        if child >= size {
+            return None;
         }
-        if precedes(&rows[order[mid]], &rows[index]) {
-            lo = mid + 1;
+        if child + 1 < size {
+            let right_larger = index_precedes(&rows, order[child], order[child + 1])?;
+            if right_larger {
+                child += 1;
+            }
+        }
+        let smaller = index_precedes(&rows, order[i], order[child])?;
+        if !smaller {
+            break;
+        }
+        slice_swap(&mut order, i, child);
+        i = child;
+    }
+    Some(())
+}
+
+// Keep the append-only rows in place. Monotone inputs need only a scan
+// and possibly a reversal. Heap sort handles mixed batches without allocating.
+fn sort_indices(rows: &[Trial], order: &mut [usize]) -> Option<()> {
+    let n = order.len();
+    if n < 2 {
+        return Some(());
+    }
+    let mut ascending = true;
+    let mut descending = true;
+    for i in 1usize..n {
+        let increasing = index_precedes(&rows, order[i - 1], order[i])?;
+        if increasing {
+            descending = false;
         } else {
-            hi = mid;
+            ascending = false;
+        }
+        if !ascending && !descending {
+            break;
         }
     }
-    let mut cursor = order.len();
-    let room = vec_try_reserve(&mut order, 1);
-    if !room {
-        return false;
+    if ascending {
+        return Some(());
     }
-    vec_push(&mut order, index);
-    while cursor > lo
-        decreases cursor
+    if descending {
+        for i in 0usize..n / 2 {
+            slice_swap(&mut order, i, n - 1 - i);
+        }
+        return Some(());
+    }
+    let mut root = n / 2;
+    while root > 0
+        decreases root
     {
-        if cursor >= order.len() {
-            return false;
-        }
-        order[cursor] = order[cursor - 1];
-        cursor -= 1;
+        root -= 1;
+        sift(&rows, &mut order, root, n)?;
     }
-    if lo >= order.len() {
-        return false;
+    let mut size = n;
+    while size > 1
+        invariant size <= order.len()
+        decreases size
+    {
+        size -= 1;
+        slice_swap(&mut order, 0, size);
+        sift(&rows, &mut order, 0, size)?;
     }
-    order[lo] = index;
-    true
+    Some(())
 }
 
 fn load(bytes: &[u8], paired: bool, rows: &mut Vec<Trial>, order: &mut Vec<usize>) -> Option<usize>
@@ -206,15 +250,17 @@ fn load(bytes: &[u8], paired: bool, rows: &mut Vec<Trial>, order: &mut Vec<usize
         let keep = row.solver == 2;
         vec_push(&mut rows, row);
         if keep {
-            let sorted = ordered_index(&rows, &mut order, index);
-            if !sorted {
+            let space = vec_try_reserve(&mut order, 1);
+            if !space {
                 return None;
             }
+            vec_push(&mut order, index);
         }
     }
     if start >= rows.len() {
         return None;
     }
+    sort_indices(&rows, &mut order)?;
     Some(start)
 }
 

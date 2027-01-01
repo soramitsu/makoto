@@ -40,16 +40,22 @@ the script share. `--check` builds once more and compares with the installed dir
 
 ## Qualify it
 
-1. macOS only: measure the libSystem functions a provider adds. The test prints them and
+1. macOS only: measure the libSystem functions a provider adds. The command prints them and
    fails until [`macos-provider-imports.txt`](../crates/makoto-cgen/src/recipe/macos-provider-imports.txt)
    holds exactly those names, one per line and sorted. Look at each name before entering it.
    A function that loads code, starts a process or switches contexts means that the
-   configure options are wrong. The list tests refuse such names.
+   configure options are wrong. The part `provider` of the same script refuses such names.
 
    ```sh
    export MAKOTO_UNIX_CRYPTO=$PWD/target/unix-crypto/arm64-apple-macos
-   cargo test --release --locked -p makoto-cgen --lib -- --ignored --nocapture the_import_list_is_what_the_whole_runtime_links
+   sh toolchain/recipe/check.sh target/toolchain/makoto-seed provider_measure
    ```
+
+   It links every function of the runtime except BLS signing, then releases one program twice
+   with the provider and compares the bytes. A program of its own does this and takes your
+   provider for a qualified one. `kamotsu` reads only its own list. Where Homebrew's OpenSSL is
+   installed, the command first checks itself with its headers and archives of empty functions.
+   Without `MAKOTO_UNIX_CRYPTO` it says that no provider was measured.
 
 2. A second person repeats the build from the same source archive with the same tools and
    compares the last line that `build.py` prints: the target and the digest of `provider.lock`.
@@ -60,8 +66,8 @@ the script share. `--check` builds once more and compares with the installed dir
 ## Check it
 
 ```sh
-python3 -B scripts/unix-crypto/check-provider.py --kamotsu target/release/kamotsu
-python3 -B scripts/unix-crypto/check-tls.py --kamotsu target/release/kamotsu --release
+python3 -B scripts/unix-crypto/check-provider.py --kamotsu target/makoto/bin/kamotsu
+python3 -B scripts/unix-crypto/check-tls.py --kamotsu target/makoto/bin/kamotsu --release
 ```
 
 The first refuses an absent, changed and relocked provider and an obsolete approval, then
@@ -69,10 +75,12 @@ releases a program, reproduces it with `--locked` and verifies it. The second ru
 as TLS client and server on 127.0.0.1 with certificates made for the run. Before step 3,
 `check-provider.py --unqualified` checks that no release links the provider.
 
-On Linux, one more test links the provider with the real tools before it is qualified:
+On Linux, the same command links the provider with the real tools before it is qualified. It
+releases one static program twice and compares the bytes:
 
 ```sh
-cargo test --release --locked -p makoto-cgen --lib -- --ignored --nocapture a_static_program_links_the_provider_reproducibly
+export MAKOTO_UNIX_CRYPTO=$PWD/target/unix-crypto/aarch64-unknown-linux-musl
+sh toolchain/recipe/check.sh target/toolchain/makoto-seed provider_measure
 ```
 
 ## What the checks prove

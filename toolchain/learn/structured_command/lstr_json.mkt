@@ -1,0 +1,113 @@
+// The rows of --inputs for graphs and trees.
+//
+// Interface
+//   load(path, d, problem) -> usize     the array of 2 to 4096 rows, or NONE
+//   digest(d, rows)                     the identity of the rows
+//   member(d, all, name)                a member among the last ones of a
+//        table, or NONE
+//   unsigned(d, n, out)                 a number that u64 holds
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+
+const BYTES: usize = 16777216;
+const LEVELS: usize = 130;
+
+fn unread(path: &[u8], code: i64, problem: &mut Vec<u8>) uses alloc,env {
+    if code == -27 { put(&mut problem,b"--inputs exceeds 16 MiB"); return; }
+    let why = host::message(code);
+    let words = fill(b"cannot read {}: {}",&path,&why,b"");
+    put(&mut problem,&words);
+}
+
+fn directory(path: &[u8]) -> bool uses fs {
+    match host::look(&path,true) { Ok(there) => there.kind == host::DIRECTORY, Err(_code) => false, }
+}
+
+fn text(path: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let real = match host::canonical(&path) { Ok(there) => there, Err(code) => { unread(&path,code,&mut problem); return vec_new(); }, };
+    // The runtime opens regular files alone. A directory has its own code.
+    let data = match std::fs::read(&real,BYTES) {
+        Ok(found) => found,
+        Err(code) => {
+            let mut fault = code;
+            if fault == -22 && directory(&real) { fault = -21; }
+            unread(&path,fault,&mut problem);
+            return vec_new();
+        },
+    };
+    data
+}
+
+pub fn load(path: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs {
+    let words = text(&path,&mut problem);
+    if problem.len() > 0 { return NONE; }
+    let mut why: Vec<u8> = vec_new();
+    let root = cert_json::any(&words,&mut d,&mut why);
+    if root == NONE || why.len() > 0 {
+        let all = fill(b"invalid --inputs JSON: {}",&why,b"",b"");
+        put(&mut problem,&all);
+        return NONE;
+    }
+    if cert_value::kind(&d,root) != cert_value::ARRAY || cert_value::size(&d,root) < 2 || cert_value::size(&d,root) > 4096 {
+        put(&mut problem,b"expected 2..=4096 dynamic input rows");
+        return NONE;
+    }
+    root
+}
+
+// The canonical writer has no numbers above i64::MAX. A step count can be
+// one, and its digits stay as they are.
+fn compact(d: &Doc, n: usize, out: &mut Vec<u8>, left: usize) uses alloc decreases left {
+    assert left > 0;
+    let k = cert_value::kind(&d,n);
+    if k == cert_value::FLOAT { let digits = cert_value::text(&d,n); put(&mut out,&digits); return; }
+    if k == cert_value::ARRAY {
+        cert_text::byte(&mut out,91);
+        let mut c = cert_value::first(&d,n);
+        while c != NONE {
+            if c != cert_value::first(&d,n) { cert_text::byte(&mut out,44); }
+            compact(&d,c,&mut out,left-1);
+            c = cert_value::next(&d,c);
+        }
+        cert_text::byte(&mut out,93);
+        return;
+    }
+    if k != cert_value::TABLE { cert_value::put_canonical(&mut out,&d,n); return; }
+    let all = cert_value::last_members(&d,n);
+    cert_text::byte(&mut out,123);
+    for i in 0usize..all.len() {
+        if i > 0 { cert_text::byte(&mut out,44); }
+        let name = cert_value::key(&d,all[i]);
+        diag::put_json_string(&mut out,&name);
+        cert_text::byte(&mut out,58);
+        compact(&d,all[i],&mut out,left-1);
+    }
+    cert_text::byte(&mut out,125);
+}
+
+pub fn digest(d: &Doc, rows: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    compact(&d,rows,&mut out,LEVELS);
+    cert_digest::of(b"source",&out)
+}
+
+pub fn member(d: &Doc, all: &[usize], name: &[u8]) -> usize {
+    for i in 0usize..all.len() { if cert_value::key_is(&d,all[i],&name) { return all[i]; } }
+    NONE
+}
+
+// A number of a JSON text that u64 holds.
+pub fn unsigned(d: &Doc, n: usize, out: &mut u64) -> bool uses alloc {
+    if n == cert_value::NONE { return false; }
+    if cert_value::kind(&d,n) == cert_value::INTEGER {
+        let v = cert_value::value(&d,n);
+        out = if v < 0 { 0u64 } else { v as u64 };
+        return v >= 0;
+    }
+    if cert_value::kind(&d,n) != cert_value::FLOAT { return false; }
+    let words = cert_value::text(&d,n);
+    match std::decimal::parse_u64(&words) { Some(v) => { out = v; return true; }, None => {}, }
+    false
+}

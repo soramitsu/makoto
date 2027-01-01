@@ -42,11 +42,22 @@ for key in "${names[@]}"; do
 done
 src=$tmp/source
 mkdir "$src"
+seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
+case $seed in /*) ;; *) seed=$PWD/$seed ;; esac
+[[ -x $seed ]] || { echo "controls.sh: no compiler at $seed" >&2; exit 1; }
+# The build script of the toolchain names its sources. It gets no compiler
+# here, so it ends after the list.
+MAKOTO_INVENTORY=$tmp/hashes sh "$root/toolchain/commands/build.sh" /usr/bin/false "$tmp/none" \
+    >"$tmp/listing" 2>&1 || true
+[[ -s $tmp/hashes ]] || { tail -n 5 "$tmp/listing" >&2; exit 1; }
 (
     cd "$root"
-    rsync -a --exclude=.lake --exclude=target --exclude=__pycache__ --exclude='.makoto-controls.*' \
-        Cargo.toml Cargo.lock crates std examples formal kotowari docs "$src/"
-)
+    {
+        cut -c67- "$tmp/hashes" | grep -v '^toolchain/\|^std/'
+        printf '%s\n' std toolchain formal/lean/audit/NativeProof/scalar_sources/fixture/core.json
+    } >"$tmp/copied"
+    tar -cf - -T "$tmp/copied"
+) | (cd "$src" && tar -xf -)
 # Build the generator once with the original compiler. Testing a changed
 # compiler must never change the inputs or decide whether a fault counts.
 MAKOTO_PROGRAMS=$(sh "$here/programs/build.sh" "$tmp")
@@ -60,14 +71,12 @@ for key in "${names[@]}"; do
         "$driver" patch "$key" "$src/$file" >"$tmp/changed"
         mv "$src/$file" "$tmp/original"
         mv "$tmp/changed" "$src/$file"
-        (
-            cd "$src"
-            CARGO_TARGET_DIR="$tmp/target" cargo build --release --locked --offline -q -p kamotsu -p makotoc
-        ) </dev/null
-        # Refresh the timestamp so the next build observes the restoration.
+        # Every program is built again, since each reads some of the modules.
+        rm -rf "$tmp/built"
+        JOBS=$jobs sh "$src/toolchain/driver/build.sh" "$seed" "$tmp/built" </dev/null >"$tmp/build.log" 2>&1 ||
+            { tail -n 20 "$tmp/build.log" >&2; exit 1; }
         mv "$tmp/original" "$src/$file"
-        touch "$src/$file"
-        bin=$tmp/target/release
+        bin=$tmp/built/bin
         args=(--compiler "$bin/kamotsu" --family "$family" --jobs "$jobs")
         if [[ $family == compiled ]]; then args+=(--driver "$bin/makotoc"); fi
         found=0

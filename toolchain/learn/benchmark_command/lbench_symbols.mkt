@@ -1,0 +1,79 @@
+// The public names of a generated library. toolchain/cgen/cg_abi.mkt writes
+// the same names into the library and its header.
+//
+// Interface
+//   put_symbol(p, f, out)       the link name of a function
+//   qualify(p, text, out)       C text with the prefix of the package in
+//                               place of each leading mk_
+use cert_text::number;
+use cert_text::put;
+use image::Image;
+use image::get;
+
+fn is_word(c: u8) -> bool { cert_text::is_digit(c) || cert_text::is_letter(c) || c == 95 }
+
+fn put_prefix(p: &Image, out: &mut Vec<u8>) uses alloc {
+    let id = get(&p,p.root,core_ids::PROGRAM_PACKAGE) as usize;
+    let from = p.starts[id];
+    let to = p.starts[id+1];
+    put(&mut out,b"makoto_");
+    let mut plain = true;
+    for i in from..to { if !is_word(p.bytes[i]) { plain = false; } }
+    if !plain { put(&mut out,b"x"); }
+    number(&mut out,(to-from) as u64);
+    if plain { put(&mut out,&p.bytes[from..to]); }
+    else {
+        put(&mut out,b"_");
+        let hex = b"0123456789abcdef";
+        for i in from..to {
+            cert_text::byte(&mut out,hex[(p.bytes[i]/16) as usize]);
+            cert_text::byte(&mut out,hex[(p.bytes[i]%16) as usize]);
+        }
+    }
+    put(&mut out,b"_");
+}
+
+// Each part of the type of a method follows its length, as the module does.
+pub fn put_symbol(p: &Image, f: usize, out: &mut Vec<u8>) uses alloc {
+    put_prefix(&p,&mut out);
+    let q = get(&p,lbench_types::func(&p,f),core_ids::FUNC_NAME);
+    let module = get(&p,q,core_ids::QNAME_MODULE) as usize;
+    number(&mut out,(p.starts[module+1]-p.starts[module]) as u64);
+    put(&mut out,&p.bytes[p.starts[module]..p.starts[module+1]]);
+    put(&mut out,b"_");
+    let name = get(&p,q,core_ids::QNAME_NAME) as usize;
+    let to = p.starts[name+1];
+    let mut at = p.starts[name];
+    let mut method = false;
+    let mut i = at;
+    while i+1 < to {
+        if p.bytes[i] != 58 || p.bytes[i+1] != 58 { i += 1; continue; }
+        if i > at {
+            number(&mut out,(i-at) as u64);
+            put(&mut out,&p.bytes[at..i]);
+            method = true;
+        }
+        i += 2;
+        at = i;
+    }
+    if method { put(&mut out,b"_"); }
+    put(&mut out,&p.bytes[at..to]);
+}
+
+pub fn qualify(p: &Image, text: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut prefix: Vec<u8> = vec_new();
+    put_prefix(&p,&mut prefix);
+    let mut i = 0usize;
+    let mut from = 0usize;
+    while i < text.len() {
+        if i+3 <= text.len() && text[i] == 109 && text[i+1] == 107 && text[i+2] == 95 {
+            put(&mut out,&text[from..i]);
+            put(&mut out,&prefix);
+            i += 3;
+            from = i;
+        }
+        while i < text.len() && is_word(text[i]) { i += 1; }
+        while i < text.len() && !is_word(text[i]) { i += 1; }
+    }
+    put(&mut out,&text[from..text.len()]);
+}

@@ -8,6 +8,7 @@ use std::template::render;
 use std::bytes::copy;
 use files::load;
 use files::bind;
+use std::byte_fields::line;
 use std::byte_fields::word;
 use std::bytes::concat;
 use std::bytes::equal;
@@ -22,7 +23,6 @@ use std::json_members::add;
 use std::json_members::object;
 use std::path::join;
 use std::sha256::hex;
-use std::source_text::replace_unique;
 
 fn path(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
     match join(&root,&file) { Ok(p) => Some(p), Err(_) => None, }
@@ -37,18 +37,50 @@ fn directory(folder: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc,fs {
     match names(&folder,4096) { Ok(v) => Some(v), Err(_) => None, }
 }
 
-pub fn production(root: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {
-    workspace(&root,&replacement,b"base core syntax front validate interp",true,b"",false)
+// modules.txt has one module on each line, without its extension, or another
+// file that the observer reads, with it.
+pub fn observers(root: &[u8], folder: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || folder.len() == 0 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let name = concat(&folder,b"/modules.txt")?;
+    let list = load(&root,&name)?;
+    let mut pos = 0usize;
+    while pos < list.len() decreases list.len()-pos {
+        let s = line(&list,pos)?;
+        let entry = copy(&list[s.start..s.end])?;
+        // The files of the folder follow.
+        if !starts_with(&entry,&folder) {
+            let whole = ends_with(&entry,b".txt") || ends_with(&entry,b".sh");
+            let file = if whole { copy(&entry)? } else { concat(&entry,b".mkt")? };
+            include_file(&mut out,&root,&file)?;
+        }
+        pos = s.next;
+    }
+    let dir = path(&root,&folder)?;
+    let entries = files(&dir,1024,4)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let file = path(&folder,&entries[i])?;
+        include_file(&mut out,&root,&file)?;
+    }
+    object(&out)
 }
 
-fn workspace(root: &[u8], replacement: &[u8], list: &[u8], intrinsics: bool, generator: &[u8], lists: bool)
+pub fn production(root: &[u8]) -> Option<Vec<u8>> {
+    observers(&root,b"formal/native/raw_runs/observe")
+}
+
+pub fn call_production(root: &[u8]) -> Option<Vec<u8>> {
+    observers(&root,b"formal/native/raw_runs/generate")
+}
+
+fn workspace(root: &[u8], list: &[u8], generator: &[u8], lists: bool)
     -> Option<Vec<u8>> uses alloc,fs
     ensures match result { Some(_) => root.len() > 0, None => true, } {
     if root.len() == 0 { return None; }
     let mut out: Vec<u8> = vec_new();
     include_file(&mut out,&root,b"Cargo.toml")?;
     include_file(&mut out,&root,b"Cargo.lock")?;
-    if intrinsics { include_file(&mut out,&root,b"std/intrinsics.spec.mkt")?; }
     let folder = path(&root,b"crates")?;
     let crates = directory(&folder)?;
     for i in 0usize..crates.len() {
@@ -77,9 +109,7 @@ fn workspace(root: &[u8], replacement: &[u8], list: &[u8], intrinsics: bool, gen
             if i >= entries.len() { return None; }
             if ends_with(&entries[i],b".rs") {
                 let file = path(&source,&entries[i])?;
-                if replacement.len() > 0 && equal(&file,b"crates/makoto-interp/src/exec.rs") {
-                    bind(&mut out,&file,&replacement)?;
-                } else { include_file(&mut out,&root,&file)?; }
+                include_file(&mut out,&root,&file)?;
             }
         }
         pos = s.next;
@@ -100,28 +130,6 @@ fn workspace(root: &[u8], replacement: &[u8], list: &[u8], intrinsics: bool, gen
     object(&out)
 }
 
-fn insert(text: &[u8], anchor: &[u8], code: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let line = concat(&code,b"\n            ")?;
-    let patch = concat(&line,&anchor)?;
-    replace_unique(&text,&anchor,&patch)
-}
-
-pub fn instrument(text: &[u8]) -> Option<Vec<u8>> {
-    if text.len() == 0 { return None; }
-    let a = insert(&text,b"let step = match fr.conts.last_mut() {",
-        b"\n            let (audit_mode,audit_pc,audit_site) = match fr.conts.last().unwrap() {\n                Cont::Block {stmts,pc} => (0,*pc,stmts.get(*pc).map_or(0, |s| s.site.0)),\n                Cont::Loop {s,phase,..} => (match phase {\n                    LoopPhase::Top=>1,LoopPhase::Head=>2,LoopPhase::Body=>3\n                },0,s.site.0)\n            };\n            eprintln!(\"P {} {} {} {} {} {}\", self.cur.id, fr.fid.0, depth,\n                audit_mode,audit_pc,audit_site);")?;
-    let b = insert(&a,b"fr.conts.pop();\n                        continue;",b"eprintln!(\"A 8\");")?;
-    let c = insert(&b,b"fr.lock_switched = true;",b"eprintln!(\"A 9\");")?;
-    let d = insert(&c,b"match step {\n                Step::Next => {}",
-        b"\n            eprintln!(\"A {}\",match &step {\n                Step::Next=>0, Step::Loop(_)=>1, Step::Enter(_)=>2, Step::Call(_)=>3,\n                Step::Return(_)=>4, Step::Break(_)=>5, Step::Continue(_)=>6,\n                Step::Switch=>7, Step::Descend{..}=>10\n            });")?;
-    let e = replace_unique(&d,b"Value::Bool(true) => Ok(Step::Enter(then_block)),",
-        b"Value::Bool(true) => { eprintln!(\"V 0\"); Ok(Step::Enter(then_block)) },")?;
-    let f = replace_unique(&e,b"Value::Bool(false) => Ok(Step::Enter(else_block)),",
-        b"Value::Bool(false) => { eprintln!(\"V 1\"); Ok(Step::Enter(else_block)) },")?;
-    insert(&f,b"return Ok(Step::Enter(&arm.body));",
-        b"eprintln!(\"V {}\",arms.iter().position(|a| std::ptr::eq(a,arm)).unwrap());")
-}
-
 fn modules(root: &[u8], s1: &[u8], list: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     let mut pos = 0usize;
     let mut out: Vec<u8> = vec_new();
@@ -139,59 +147,36 @@ fn modules(root: &[u8], s1: &[u8], list: &[u8]) -> Option<Vec<u8>> uses alloc,fs
     object(&out)
 }
 
-fn control(root: &[u8], s1: &[u8], assets: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+fn control(root: &[u8], s1: &[u8], assets: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
     let lean = modules(&root,&s1,b"CoreJson CoreBytes SchemaSyntax Schema RawControl RawStep RawSimulation RawProgress RawRun RawOwnership RawVisibility RawPackage")?;
-    let origin = production(&root,&source)?;
-    let observer = instrument(&source)?;
     let audit = load(&assets,b"control.lean.in")?;
-    let mut scripts: Vec<u8> = vec_new();
-    // Historical observer source is measured as bytes, never executed.
-    include_file(&mut scripts,&s1,b"raw_observe.py")?;
-    include_file(&mut scripts,&s1,b"raw_observe.rs")?;
-    include_file(&mut scripts,&s1,b"RawVM.lean")?;
-    bind(&mut scripts,b"audit",&audit)?;
-    bind(&mut scripts,b"observer",&observer)?;
-    let files = object(&scripts)?;
+    let exercise = load(&s1,b"RawVM.lean")?;
     let mut fields: Vec<u8> = vec_new();
     add(&mut fields,b"lean",&lean,false)?;
-    add(&mut fields,b"scripts",&files,false)?;
-    add(&mut fields,b"rust",&origin,false)?;
+    bind(&mut fields,b"audit",&audit)?;
+    bind(&mut fields,b"exercise",&exercise)?;
     object(&fields)
 }
 
-pub fn inputs(root: &[u8], assets: &[u8], replacement: &[u8], data: bool) -> Option<Vec<u8>> {
+pub fn inputs(root: &[u8], assets: &[u8], data: bool) -> Option<Vec<u8>> {
     if root.len() == 0 || assets.len() == 0 { return None; }
     let s1 = path(&root,b"formal/lean/audit/S1")?;
-    let original = load(&root,b"crates/makoto-interp/src/exec.rs")?;
-    if !data {
-        let result_text = if replacement.len() == 0 { control(&root,&s1,&assets,&original)? }
-                          else { control(&root,&s1,&assets,&replacement)? };
-        let digest = hex(&result_text);
-        if !equal(&digest,b"17145f0df2fe67772f182bcdde7c11929b9eee8633cf26eaa341dbba3cb05263") { return None; }
-        return Some(result_text);
-    }
-    let prod = control(&root,&s1,&assets,&original)?;
+    let positions = control(&root,&s1,&assets)?;
+    if !data { return Some(positions); }
     let lean = modules(&root,&s1,b"DataTree DataStore DataOps DataBalance DataConserve DataRun DataSuffix DataBridge")?;
     let audit = load(&assets,b"data.lean.in")?;
-    let harness = load(&s1,b"raw_data.rs")?;
     let exercise = load(&s1,b"DataVM.lean")?;
     let mut fields: Vec<u8> = vec_new();
     add(&mut fields,b"lean",&lean,false)?;
     bind(&mut fields,b"audit",&audit)?;
-    bind(&mut fields,b"harness",&harness)?;
     bind(&mut fields,b"exercise",&exercise)?;
-    add(&mut fields,b"production",&prod,false)?;
-    add(&mut fields,b"parent",b"d04ecfbc5c553567e668c7d0972ba74679eb295b812ebab9bc8a955890b36e80",true)?;
-    let result_text = object(&fields)?;
-    let digest = hex(&result_text);
-    if !equal(&digest,b"4186b0c129d6e49d46426a11a8bca4ecefdd8ebd97c1b16406a75af5df9d5664") { return None; }
-    Some(result_text)
+    add(&mut fields,b"parent",&positions,false)?;
+    object(&fields)
 }
 
 pub fn extended(root: &[u8], assets: &[u8], preservation: bool) -> Option<Vec<u8>> {
     if root.len() == 0 || assets.len() == 0 { return None; }
     let s1 = path(&root,b"formal/lean/audit/S1")?;
-    let prod = workspace(&root,b"",b"base core validate interp",false,b"",false)?;
     let base = b"CoreJson SchemaSyntax CoreBytes RawControl RawOwnership Schema RawStep RawSimulation RawProgress RawRun RawPackage DataTree DataStore DataOps DataBalance DataConserve DataRun DataSuffix DataBridge DataInvariant DataRelations";
     let full = b"DataFullNumber DataFullArith DataFullWords DataFullStore DataFullDrive DataFullRule DataFullOps DataFullConserve DataFullRun DataFullSwitch DataFullFaults DataFullRange DataFullAgree DataFullInstance";
     let (original,lean) = if preservation {
@@ -203,32 +188,27 @@ pub fn extended(root: &[u8], assets: &[u8], preservation: bool) -> Option<Vec<u8
     let audit = if preservation { load(&assets,b"static.lean.in")? } else { load(&assets,b"full.lean.in")? };
     let exercise = if preservation { load(&s1,b"DataStaticVM.lean")? } else { load(&s1,b"DataFullVM.lean")? };
     let controls = if preservation { load(&assets,b"static.controls.json")? } else { load(&assets,b"full.controls.json")? };
+    let changes = if preservation { load(&assets,b"static.runs")? } else { load(&assets,b"full.runs")? };
     let ordered = sorted_ascii(&controls)?;
     let encoded = spaced(&ordered)?;
     let mut fields: Vec<u8> = vec_new();
     add(&mut fields,b"lean",&lean,false)?;
     add(&mut fields,b"parents",&original,false)?;
-    add(&mut fields,b"rust",&prod,false)?;
     bind(&mut fields,b"audit",&audit)?;
     bind(&mut fields,b"exercise",&exercise)?;
-    if preservation {
-        let mut files: Vec<u8> = vec_new();
-        include_file(&mut files,&s1,b"data_full.rs")?;
-        include_file(&mut files,&s1,b"data_static.rs")?;
-        let scripts = object(&files)?;
-        add(&mut fields,b"harness",&scripts,false)?;
-    } else {
-        let harness = load(&s1,b"data_full.rs")?;
-        bind(&mut fields,b"harness",&harness)?;
-    }
     bind(&mut fields,b"controls",&encoded)?;
+    bind(&mut fields,b"runs",&changes)?;
     object(&fields)
 }
 
-pub fn goal_inputs(root: &[u8], assets: &[u8], generator: &[u8]) -> Option<Vec<u8>> {
-    if root.len() == 0 || assets.len() == 0 || generator.len() == 0 { return None; }
+// The generator of the goal record. Its changes are made from the same files.
+pub fn goal_production(root: &[u8]) -> Option<Vec<u8>> {
+    observers(&root,b"formal/native/raw_runs/goal_changes")
+}
+
+pub fn goal_inputs(root: &[u8], assets: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 || assets.len() == 0 { return None; }
     let s1 = path(&root,b"formal/lean/audit/S1")?;
-    let rust = workspace(&root,b"",b"base core validate",false,&generator,true)?;
     let plan = load(&assets,b"goals.plan")?;
     let list = words(&plan)?;
     let mut parents: Vec<u8> = vec_new();
@@ -258,18 +238,17 @@ pub fn goal_inputs(root: &[u8], assets: &[u8], generator: &[u8]) -> Option<Vec<u
     let lean = object(&generated)?;
     let audit = load(&assets,b"goals.lean.in")?;
     let exercise = load(&s1,b"DataGoalVM.lean")?;
-    let harness = load(&s1,b"data_goal.rs")?;
     let controls = load(&assets,b"goals.controls.json")?;
+    let changes = load(&assets,b"goals.runs")?;
     let sorted = sorted_ascii(&controls)?;
     let encoded = spaced(&sorted)?;
     let mut fields: Vec<u8> = vec_new();
     add(&mut fields,b"lean",&lean,false)?;
     add(&mut fields,b"parents",&old_files,false)?;
-    add(&mut fields,b"rust",&rust,false)?;
     bind(&mut fields,b"audit",&audit)?;
     bind(&mut fields,b"exercise",&exercise)?;
-    bind(&mut fields,b"harness",&harness)?;
     bind(&mut fields,b"controls",&encoded)?;
+    bind(&mut fields,b"runs",&changes)?;
     object(&fields)
 }
 
@@ -302,7 +281,19 @@ fn belongs(config: &[u8], name: &[u8]) -> Option<bool> uses alloc {
     Some(false)
 }
 
-pub fn call_inputs(root: &[u8], assets: &[u8], family: &[u8]) -> Option<Vec<u8>> {
+// The Rust generators of a former source tree, which its reports measure.
+fn former_generators(s1: &[u8], config: &[u8], values: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let driver = string(&config,field(&config,0,b"harness"))?;
+    let mut programs: Vec<u8> = vec_new();
+    include_file(&mut programs,&s1,&driver)?;
+    if !values {
+        include_file(&mut programs,&s1,b"data_call.rs")?;
+        include_file(&mut programs,&s1,b"data_duty.rs")?;
+    }
+    object(&programs)
+}
+
+pub fn call_inputs(root: &[u8], assets: &[u8], family: &[u8], former: bool) -> Option<Vec<u8>> {
     if root.len() == 0 || assets.len() == 0 || family.len() == 0 { return None; }
     let values = equal(&family,b"values");
     if !values && !equal(&family,b"loans") && !equal(&family,b"slices") && !equal(&family,b"vectors") { return None; }
@@ -311,18 +302,8 @@ pub fn call_inputs(root: &[u8], assets: &[u8], family: &[u8]) -> Option<Vec<u8>>
     let doc = compact(&plans)?;
     let config = token(&doc,&family)?;
     let data = control_bytes(&config)?;
-    let generator = if values { vec_new() } else { copy(&root)? };
-    let rust = workspace(&root,b"",b"base core validate interp",false,&generator,false)?;
     let run = string(&config,field(&config,0,b"vm"))?;
     let exercise = load(&s1,&run)?;
-    let driver = string(&config,field(&config,0,b"harness"))?;
-    let mut programs: Vec<u8> = vec_new();
-    include_file(&mut programs,&s1,&driver)?;
-    if !values {
-        include_file(&mut programs,&s1,b"data_call.rs")?;
-        include_file(&mut programs,&s1,b"data_duty.rs")?;
-    }
-    let harness = object(&programs)?;
     let schedule = concat(&family,b".plan")?;
     let plan = load(&assets,&schedule)?;
     let list = words(&plan)?;
@@ -349,10 +330,17 @@ pub fn call_inputs(root: &[u8], assets: &[u8], family: &[u8]) -> Option<Vec<u8>>
     let mut fields: Vec<u8> = vec_new();
     add(&mut fields,b"lean",&lean,false)?;
     add(&mut fields,b"parents",&prior,false)?;
-    add(&mut fields,b"rust",&rust,false)?;
+    if former {
+        let generator = if values { vec_new() } else { copy(&root)? };
+        let rust = workspace(&root,b"base core validate interp",&generator,false)?;
+        add(&mut fields,b"rust",&rust,false)?;
+    }
     bind(&mut fields,b"audit",&audit)?;
     bind(&mut fields,b"exercise",&exercise)?;
-    add(&mut fields,b"harness",&harness,false)?;
+    if former {
+        let harness = former_generators(&s1,&config,values)?;
+        add(&mut fields,b"harness",&harness,false)?;
+    }
     bind(&mut fields,b"controls",&data)?;
     object(&fields)
 }

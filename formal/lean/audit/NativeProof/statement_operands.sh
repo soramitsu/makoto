@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerate the operand classifiers or scalar printer and optionally replay
-# each altered Rust input through the unchanged independent Lean proof.
+# each altered source text through the unchanged independent Lean proof.
 set -euo pipefail
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 repo=$(CDPATH='' cd "$here/../../../.." && pwd -P)
@@ -30,9 +30,8 @@ if [[ -z ${STATEMENT_OPERANDS:-} ]]; then
 elif [[ $STATEMENT_OPERANDS != /* ]]; then
     STATEMENT_OPERANDS=$PWD/$STATEMENT_OPERANDS
 fi
-cp "$repo/crates/ukehi/src/term.rs" "$work/"
+cp "$repo/toolchain/obligations/ob_term.mkt" "$work/"
 if [[ $mode == text ]]; then
-    cp "$repo/crates/ukehi/src/names.rs" "$work/"
     source_module=StatementOperandTextSource
     target=StatementOperandText
 else
@@ -40,13 +39,13 @@ else
     target=StatementOperandRules
 fi
 extract() {
-    (cd "$work" && "$STATEMENT_OPERANDS" term.rs "$mode" names.rs "$@")
+    (cd "$work" && "$STATEMENT_OPERANDS" ob_term.mkt "$mode" "$@")
 }
 extract check > "$work/0.lean"
 if "$write"; then
     cp "$work/0.lean" "$here/$source_module.lean"
 elif ! cmp -s "$work/0.lean" "$here/$source_module.lean"; then
-    echo "$source_module.lean differs from the Rust printer. Regenerate and review." >&2
+    echo "$source_module.lean differs from the Makoto printer. Regenerate and review." >&2
     exit 1
 fi
 if "$mutations"; then

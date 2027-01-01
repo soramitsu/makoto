@@ -1,0 +1,79 @@
+// Templates with named words, for longer pieces of generated source.
+//
+//   let mut w = lstr_text::words();
+//   lstr_text::set(&mut w,b'a',b"node");
+//   lstr_text::say(&mut out,&w,b"let x = $a.left;\n");
+//
+// `$` and a letter stand for the text of that letter. Generated source has
+// no `$` of its own. A later text for a letter replaces an earlier one.
+use cert_text::List;
+use cert_text::put;
+
+pub struct Words { keys: Vec<u8>, texts: List }
+
+pub fn words() -> Words uses alloc {
+    let texts = cert_text::list();
+    Words { keys: vec_new(), texts: texts }
+}
+
+pub fn set(w: &mut Words, key: u8, text: &[u8]) uses alloc {
+    cert_text::byte(&mut w.keys,key);
+    cert_text::push(&mut w.texts,&text);
+}
+
+pub fn number(w: &mut Words, key: u8, value: u64) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    cert_text::number(&mut text,value);
+    set(&mut w,key,&text);
+}
+
+fn insert(out: &mut Vec<u8>, w: &Words, key: u8) uses alloc {
+    let mut i = w.keys.len();
+    while i > 0 {
+        i -= 1;
+        if w.keys[i] != key { continue; }
+        let text = cert_text::entry(&w.texts,i);
+        put(&mut out,&text);
+        return;
+    }
+    // A template without its word is a mistake in the program.
+    assert false;
+}
+
+pub fn say(out: &mut Vec<u8>, w: &Words, template: &[u8]) uses alloc {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i+1 < template.len() {
+        if template[i] != 36 { i += 1; continue; }
+        put(&mut out,&template[start..i]);
+        insert(&mut out,&w,template[i+1]);
+        i += 2;
+        start = i;
+    }
+    put(&mut out,&template[start..template.len()]);
+}
+
+pub fn said(w: &Words, template: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    say(&mut out,&w,&template);
+    out
+}
+
+/// The first template or the second one.
+pub fn either(w: &Words, first: bool, a: &[u8], b: &[u8]) -> Vec<u8> uses alloc {
+    if first { return said(&w,&a); }
+    said(&w,&b)
+}
+
+#[test]
+fn words_replace_their_letters() uses alloc {
+    let mut w = words();
+    set(&mut w,97,b"node");
+    set(&mut w,98,b"$a");
+    number(&mut w,99,40);
+    let one = said(&w,b"$a.x[$c] {$b}");
+    assert std::bytes::equal(&one,b"node.x[40] {$a}");
+    set(&mut w,97,b"");
+    let two = said(&w,b"$a$a|");
+    assert std::bytes::equal(&two,b"|");
+}

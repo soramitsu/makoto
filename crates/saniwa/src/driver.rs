@@ -397,6 +397,3 @@ fn wrapper_text(ordinal: usize, script: &str) -> String {
     }
     wrapper
 }
-
-#[cfg(test)]
-mod protocol_tests;

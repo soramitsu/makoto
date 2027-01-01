@@ -1,0 +1,66 @@
+; head reads its cached word a second time on a hit.
+(def HmMemo (-> PdUnary BiI BiI BiI CxCmd CxCmd)
+  (fn ptr PdUnary len BiI max BiI a BiI miss CxCmd
+    (CxAdd max a Pk5 (fn p BiI (CxGet ptr len p (fn saved MsWord
+      (CxIf (McWordEq saved McZero) miss
+        (CxAdd max a Pk5 (fn r BiI (CxGet ptr len r CxSome))))))))))
+(def HmWrite (-> CxMux PdUnary BiI BiI BiI MsWord CxCmd)
+  (fn pick CxMux ptr PdUnary len BiI max BiI a BiI t MsWord
+    (CxAdd max a Pk5 (fn q BiI
+      (CxCheck (BiLt q len) (CxCheck (BiLt q len)
+        (CxSet pick ptr q t (CxSome t))))))))
+(thm HmAddFive
+  (-> BiInj BiSep (Pi max BiI a BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+    (-> (CxOk (CxAdd max a Pk5 k) h b ok) (CxOk (k (FxFive a)) h b ok))))
+  (fn inj BiInj sep BiSep max BiI a BiI k (-> BiI CxCmd) h RwAddr b BiI ok CxEnd
+      run (CxOk (CxAdd max a Pk5 k) h b ok)
+    (let five (PdNext BiS a Pk4 (BiS (FgThird a))
+                (PdNext BiS a Pk3 (FgThird a) (FgThree a)))
+      (CxPlus max a Pk5 k h b ok run (CxOk (k (FxFive a)) h b ok)
+        (fn p BiI sum (PdPlus a Pk5 p) next (CxOk (k p) h b ok)
+          (FgIterUnique inj sep BiS a Pk5 p (FxFive a) sum five
+            (fn i BiI (CxOk (k i) h b ok)) next))))))
+(thm HmRead
+  (-> BiInj BiSep (Pi ptr PdUnary len BiI max BiI a BiI miss CxCmd h RwAddr b BiI ok CxEnd
+    (-> (CxOk (HmMemo ptr len max a miss) h b ok)
+        (Pi R Prop
+          (-> (-> (BiLt (FxFive a) len) (Not (McWordEq (h (ptr (FxFive a))) McZero))
+                  (ok h b (h (ptr (FxFive a)))) R)
+              (-> (BiLt (FxFive a) len) (McWordEq (h (ptr (FxFive a))) McZero)
+                  (CxOk miss h b ok) R)
+              R)))))
+  (fn inj BiInj sep BiSep ptr PdUnary len BiI max BiI a BiI miss CxCmd h RwAddr b BiI ok CxEnd
+      run (CxOk (HmMemo ptr len max a miss) h b ok)
+      R Prop
+      hit (-> (BiLt (FxFive a) len) (Not (McWordEq (h (ptr (FxFive a))) McZero))
+              (ok h b (h (ptr (FxFive a)))) R)
+      cold (-> (BiLt (FxFive a) len) (McWordEq (h (ptr (FxFive a))) McZero)
+               (CxOk miss h b ok) R)
+    (let load (fn r BiI (CxGet ptr len r CxSome))
+    (let again (CxAdd max a Pk5 load)
+    (let test (fn saved MsWord (CxIf (McWordEq saved McZero) miss again))
+    (let first (fn i BiI (CxGet ptr len i test))
+    (let p (FxFive a)
+      (CxRead ptr len p test h b ok (HmAddFive inj sep max a first h b ok run) R
+        (fn bound (BiLt p len) branch (CxOk (test (h (ptr p))) h b ok)
+          (let zero (McWordEq (h (ptr p)) McZero)
+            (CxCase zero miss again h b ok branch R
+              (cold bound)
+              (fn nz (Not zero) second (CxOk again h b ok)
+                (CxRead ptr len p CxSome h b ok (HmAddFive inj sep max a load h b ok second) R
+                  (fn checked (BiLt p len) final (ok h b (h (ptr p)))
+                    (hit bound nz final)))))))))))))))
+(thm HmStore
+  (-> BiInj BiSep (Pi pick CxMux ptr PdUnary len BiI max BiI a BiI t MsWord h RwAddr b BiI ok CxEnd
+    (-> (CxOk (HmWrite pick ptr len max a t) h b ok)
+        (And (BiLt (FxFive a) len) (ok (CxPut pick h (ptr (FxFive a)) t) b t)))))
+  (fn inj BiInj sep BiSep pick CxMux ptr PdUnary len BiI max BiI a BiI t MsWord h RwAddr b BiI ok CxEnd
+      run (CxOk (HmWrite pick ptr len max a t) h b ok)
+    (let save (fn q BiI (CxSet pick ptr q t (CxSome t)))
+    (let once (fn q BiI (CxCheck (BiLt q len) (save q)))
+    (let twice (fn q BiI (CxCheck (BiLt q len) (once q)))
+    (let p (FxFive a)
+      (CxChecked (BiLt p len) (save p) h b ok
+        (right (BiLt p len) (CxOk (once p) h b ok)
+          (CxChecked (BiLt p len) (once p) h b ok
+            (HmAddFive inj sep max a twice h b ok run))))))))))

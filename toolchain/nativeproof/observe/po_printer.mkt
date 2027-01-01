@@ -1,0 +1,344 @@
+// Small goals for the forms and scopes of the statement printer that the
+// released packages do not have. An independent printer reads the same syntax
+// and has to agree. The binders are made in a fixed order, since their
+// identities are part of the output.
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::new_goal;
+use ob_term::APP;
+use ob_term::BFALSE;
+use ob_term::BNOT;
+use ob_term::BOOL_C;
+use ob_term::BTRUE;
+use ob_term::CDITE;
+use ob_term::CITE;
+use ob_term::CTOR;
+use ob_term::DITE;
+use ob_term::EXISTS;
+use ob_term::FORALL;
+use ob_term::HOLE;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LET;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::MAP_C;
+use ob_term::MATCH;
+use ob_term::NAMED_C;
+use ob_term::NEG;
+use ob_term::NONE;
+use ob_term::OPTION_C;
+use ob_term::PROP_C;
+use ob_term::P_CTOR;
+use ob_term::P_NONE;
+use ob_term::P_SOME;
+use ob_term::P_WILD;
+use ob_term::SET_C;
+use ob_term::SPECFN;
+use ob_term::STRUCT;
+use ob_term::TYPE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UNIT_C;
+use ob_term::UPDATE;
+use ob_term::and;
+use ob_term::binder;
+use ob_term::cat;
+use ob_term::cst;
+use ob_term::eq;
+use ob_term::infix;
+use ob_term::int_text;
+use ob_term::leaf;
+use ob_term::match_let;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::mk2;
+use ob_term::mk3;
+use ob_term::mk4;
+use ob_term::mk5;
+use ob_term::name;
+use ob_term::natural;
+use ob_term::no;
+use ob_term::num;
+use ob_term::proj;
+use ob_term::push;
+use ob_term::var;
+use ob_term::witness;
+use ob_term::yes;
+
+fn carrier(kind: u64, t: &mut Terms) -> u64 uses alloc { leaf(kind,&mut t) }
+fn same(b: u64, t: &mut Terms) -> u64 uses alloc { let v = var(b,&mut t); eq(v,v,&mut t) }
+fn apply(f: u64, xs: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let mut own: Vec<u64> = vec_new();
+    push(&mut own,f);
+    for i in 0usize..xs.len() { push(&mut own,xs[i]); }
+    mk(APP,&own,&mut t)
+}
+
+fn applications(t: &mut Terms) -> Goal uses alloc {
+    let unit_c = carrier(UNIT_C,&mut t);
+    let units = mk1(LIST_C,unit_c,&mut t);
+    let nested = mk1(OPTION_C,units,&mut t);
+    let f = cst(b"@id",&mut t);
+    let one = leaf(UNIT,&mut t);
+    let of_unit = mk1(TYPE,unit_c,&mut t);
+    let hole = leaf(HOLE,&mut t);
+    let a = [of_unit, one];
+    let explicit = apply(f,&a,&mut t);
+    let b = [hole, one];
+    let implicit = apply(f,&b,&mut t);
+    let value = mk1(NONE,units,&mut t);
+    let of_nested = mk1(TYPE,nested,&mut t);
+    let c = [of_nested, value];
+    let typed = apply(f,&c,&mut t);
+    let none: Vec<u64> = vec_new();
+    let plain = cst(b"id",&mut t);
+    let once = apply(plain,&none,&mut t);
+    let twice = apply(once,&none,&mut t);
+    let five = natural(5,&mut t);
+    let d = [five];
+    let called = apply(twice,&d,&mut t);
+    let mut g = new_goal(eq(typed,value,&mut t));
+    push(&mut g.hyps,eq(explicit,implicit,&mut t));
+    push(&mut g.hyps,eq(called,five,&mut t));
+    g
+}
+
+fn conditionals(t: &mut Terms) -> Goal uses alloc {
+    let proposition = binder(b"c1",&mut t);
+    let outer = witness(&mut t);
+    let inner = witness(&mut t);
+    let p = var(proposition,&mut t);
+    let deep = same(inner,&mut t);
+    let condition = mk4(DITE,inner,p,deep,deep,&mut t);
+    let prop = carrier(PROP_C,&mut t);
+    let wide = same(outer,&mut t);
+    let claim = mk5(CDITE,prop,outer,condition,wide,wide,&mut t);
+    let bool_c = carrier(BOOL_C,&mut t);
+    let bools = mk1(LIST_C,bool_c,&mut t);
+    let up = leaf(BTRUE,&mut t);
+    let down = leaf(BFALSE,&mut t);
+    let ups = mk2(LIST,bool_c,up,&mut t);
+    let downs = mk2(LIST,bool_c,down,&mut t);
+    let ordinary = mk4(CITE,bools,p,ups,downs,&mut t);
+    let mut g = new_goal(claim);
+    add_binder(&mut g,proposition,prop,PLAIN);
+    push(&mut g.hyps,eq(ordinary,ordinary,&mut t));
+    g
+}
+
+fn bindings(t: &mut Terms) -> Goal uses alloc {
+    let taken = binder(b"m0",&mut t);
+    let occupied = binder(b"z0",&mut t);
+    let outer = match_let(&mut t);
+    let local = match_let(&mut t);
+    let inner = binder(b"m0",&mut t);
+    let int_c = carrier(INT_C,&mut t);
+    let a = var(taken,&mut t);
+    let b = var(local,&mut t);
+    let value = mk4(LET,local,int_c,a,b,&mut t);
+    let x = var(inner,&mut t);
+    let y = var(outer,&mut t);
+    let equal = eq(x,y,&mut t);
+    let right = mk3(EXISTS,inner,int_c,equal,&mut t);
+    let left = eq(y,a,&mut t);
+    let both = and(left,right,&mut t);
+    let claim = mk4(LET,outer,int_c,value,both,&mut t);
+    let shadow = binder(b"m0",&mut t);
+    let reflexive = same(shadow,&mut t);
+    let premise = mk3(FORALL,shadow,int_c,reflexive,&mut t);
+    let mut g = new_goal(claim);
+    add_binder(&mut g,taken,int_c,PLAIN);
+    add_binder(&mut g,occupied,int_c,PLAIN);
+    push(&mut g.hyps,premise);
+    g
+}
+
+fn patterns(t: &mut Terms) -> Goal uses alloc {
+    let scrutinee = binder(b"value",&mut t);
+    let outside = binder(b"x",&mut t);
+    let bound = binder(b"x",&mut t);
+    let int_c = carrier(INT_C,&mut t);
+    let v = var(scrutinee,&mut t);
+    let truth = yes(&mut t);
+    let falsity = no(&mut t);
+    let nothing = mk1(NONE,int_c,&mut t);
+    let conditional = mk3(ITE,truth,v,nothing,&mut t);
+    let x = var(bound,&mut t);
+    let y = var(outside,&mut t);
+    let found = mk1(P_SOME,bound+1,&mut t);
+    let absent = leaf(P_NONE,&mut t);
+    let any = leaf(P_WILD,&mut t);
+    let ignore = mk1(P_SOME,0,&mut t);
+    let equal = eq(x,y,&mut t);
+    let reflexive = eq(y,y,&mut t);
+    let first = [conditional, found, equal, absent, reflexive];
+    let binding = mk(MATCH,&first,&mut t);
+    let second = [v, ignore, truth, any, falsity];
+    let ignored = mk(MATCH,&second,&mut t);
+    let module = name(b"printer",&mut t);
+    let ty = name(b"Choice",&mut t);
+    let variant = name(b"On",&mut t);
+    let on = mk3(CTOR,module,ty,variant,&mut t);
+    let is_on = mk3(P_CTOR,module,ty,variant,&mut t);
+    let third = [on, is_on, ignored, any, falsity];
+    let choices = mk(MATCH,&third,&mut t);
+    let optional = mk1(OPTION_C,int_c,&mut t);
+    let mut g = new_goal(and(binding,choices,&mut t));
+    add_binder(&mut g,scrutinee,optional,PLAIN);
+    add_binder(&mut g,outside,int_c,PLAIN);
+    g
+}
+
+fn read(v: u64, t: &mut Terms) -> u64 uses alloc {
+    let row = name(b"f_row",&mut t);
+    let number = name(b"f_number",&mut t);
+    let inside = proj(v,row,&mut t);
+    proj(inside,number,&mut t)
+}
+
+fn structures(t: &mut Terms) -> Goal uses alloc {
+    let x = binder(b"x",&mut t);
+    let module = name(b"printer",&mut t);
+    let marker_name = name(b"Marker",&mut t);
+    let marker = mk2(NAMED_C,module,marker_name,&mut t);
+    let row_name = name(b"Row",&mut t);
+    let row = mk2(NAMED_C,module,row_name,&mut t);
+    let outer_name = name(b"Outer",&mut t);
+    let outer = mk2(NAMED_C,module,outer_name,&mut t);
+    let number = name(b"f_number",&mut t);
+    let mark = name(b"f_marker",&mut t);
+    let place = name(b"f_row",&mut t);
+    let negative = int_text(b"-5",&mut t);
+    let empty = mk1(STRUCT,marker,&mut t);
+    let fields = [row, number, negative, mark, empty];
+    let value = mk(STRUCT,&fields,&mut t);
+    let v = var(x,&mut t);
+    let updated = mk3(UPDATE,v,place,value,&mut t);
+    let copy_name = name(b"copy",&mut t);
+    let copied = mk2(SPECFN,module,copy_name,&mut t);
+    let xs = [v];
+    let called = apply(copied,&xs,&mut t);
+    let a = read(v,&mut t);
+    let b = read(called,&mut t);
+    let c = read(updated,&mut t);
+    let mut g = new_goal(eq(c,negative,&mut t));
+    add_binder(&mut g,x,outer,PLAIN);
+    push(&mut g.hyps,eq(a,b,&mut t));
+    g
+}
+
+fn observed(module: &[u8], own: &[u8], t: &mut Terms) -> u64 uses alloc {
+    let m = name(&module,&mut t);
+    let n = name(&own,&mut t);
+    let f = mk2(SPECFN,m,n,&mut t);
+    eq(f,f,&mut t)
+}
+
+fn collection_views(t: &mut Terms) -> Goal uses alloc {
+    let int_c = carrier(INT_C,&mut t);
+    let bytes = mk1(LIST_C,int_c,&mut t);
+    let keys = binder(b"keys",&mut t);
+    let contents = binder(b"contents",&mut t);
+    let set = mk1(SET_C,bytes,&mut t);
+    let map = mk2(MAP_C,bytes,bytes,&mut t);
+    let a = same(keys,&mut t);
+    let b = same(contents,&mut t);
+    let mut g = new_goal(and(a,b,&mut t));
+    add_binder(&mut g,keys,set,PLAIN);
+    add_binder(&mut g,contents,map,PLAIN);
+    push(&mut g.hyps,observed(b"main",b"view",&mut t));
+    push(&mut g.hyps,observed(b"string",b"string::String::view",&mut t));
+    push(&mut g.hyps,observed(b"collections",b"collections::HashMap<string::String,Vec<u8>>::view",&mut t));
+    g
+}
+
+fn operators(t: &mut Terms) -> Goal uses alloc {
+    let x = binder(b"x",&mut t);
+    let y = binder(b"y",&mut t);
+    let int_c = carrier(INT_C,&mut t);
+    let a = var(x,&mut t);
+    let b = var(y,&mut t);
+    let mut sum = mk1(NEG,a,&mut t);
+    // From + to %, from & to <->, and below from = to >=.
+    for op in 0u64..5 { sum = infix(op,sum,b,&mut t); }
+    let falsity = no(&mut t);
+    let truth = yes(&mut t);
+    let mut logical = ob_term::not(falsity,&mut t);
+    for op in 11u64..15 { logical = infix(op,logical,truth,&mut t); }
+    let mut g = new_goal(logical);
+    add_binder(&mut g,x,int_c,PLAIN);
+    add_binder(&mut g,y,int_c,PLAIN);
+    push(&mut g.hyps,eq(sum,a,&mut t));
+    let down = leaf(BFALSE,&mut t);
+    let up = leaf(BTRUE,&mut t);
+    let flipped = mk1(BNOT,down,&mut t);
+    push(&mut g.hyps,eq(flipped,up,&mut t));
+    for op in 5u64..11 { push(&mut g.hyps,infix(op,a,b,&mut t)); }
+    g
+}
+
+// Goals with an occurrence outside the scope of its binder.
+fn unbound(i: usize, b: u64, given: u64, t: &mut Terms) -> Goal uses alloc {
+    let v = var(b,&mut t);
+    let h = var(given,&mut t);
+    let int_c = carrier(INT_C,&mut t);
+    let truth = yes(&mut t);
+    let falsity = no(&mut t);
+    let mut claim = v;
+    if i == 1 { claim = mk4(LET,b,int_c,v,v,&mut t); }
+    if i == 2 { claim = mk4(DITE,given,h,truth,falsity,&mut t); }
+    if i == 3 { let prop = carrier(PROP_C,&mut t); claim = mk5(CDITE,prop,given,h,truth,falsity,&mut t); }
+    if i == 4 {
+        let nothing = mk1(NONE,int_c,&mut t);
+        let found = mk1(P_SOME,b+1,&mut t);
+        let any = leaf(P_WILD,&mut t);
+        let xs = [nothing, found, v, any, v];
+        claim = mk(MATCH,&xs,&mut t);
+    }
+    let mut g = new_goal(claim);
+    if i == 5 { let reflexive = same(b,&mut t); push(&mut g.hyps,mk3(EXISTS,b,int_c,reflexive,&mut t)); }
+    g
+}
+
+fn put(out: &mut Vec<u8>, label: &[u8], g: &Goal, t: &mut Terms) -> Option<()> uses alloc {
+    if out[out.len()-1] != 91 { cat(&mut out,b","); }
+    po_json::syntax(&mut out,&label,&g,true,&mut t)
+}
+
+fn prints(g: &Goal, t: &Terms) -> Option<()> uses alloc { let text = po_json::statement(&g,&t)?; Some(()) }
+
+pub fn controls(out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    cat(&mut out,b"{\"definitions\":\"\",\"goals\":[");
+    let a = applications(&mut t);
+    put(&mut out,b"applications",&a,&mut t)?;
+    let b = conditionals(&mut t);
+    put(&mut out,b"conditionals",&b,&mut t)?;
+    let c = bindings(&mut t);
+    put(&mut out,b"bindings",&c,&mut t)?;
+    let d = patterns(&mut t);
+    put(&mut out,b"patterns",&d,&mut t)?;
+    let e = structures(&mut t);
+    put(&mut out,b"structures",&e,&mut t)?;
+    let f = collection_views(&mut t);
+    put(&mut out,b"collection_views",&f,&mut t)?;
+    let g = operators(&mut t);
+    put(&mut out,b"operators",&g,&mut t)?;
+    cat(&mut out,b"],\"unbound\":[");
+    let absent = binder(b"absent",&mut t);
+    let given = witness(&mut t);
+    let names = b"undeclared     let_value      dite_condition cdite_conditionescaped_patternpremise_scope  ";
+    for i in 0usize..6 {
+        let g = unbound(i,absent,given,&mut t);
+        let mut end = 15*(i+1);
+        while names[end-1] == 32 { end -= 1; }
+        if i > 0 { cat(&mut out,b","); }
+        po_json::syntax(&mut out,&names[15*i..end],&g,false,&mut t)?;
+        // The printer has to refuse each of them.
+        match prints(&g,&t) { Some(_) => { return None; }, None => {}, }
+    }
+    cat(&mut out,b"]}");
+    Some(())
+}

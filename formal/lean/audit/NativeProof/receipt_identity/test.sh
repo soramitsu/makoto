@@ -47,14 +47,14 @@ defs=sha256:b9ccc779267e563b55b00ce113d07bf2dd8714050110191f4bf4ce1e676e682b
 sed "s/}$/,\"prelude\":\"$prelude\",\"definitions\":\"$defs\"}/" "$work/expected" >"$work/full"
 "$RECEIPT_IDENTITY" domain "$work/manifest" "$work/prelude" "$work/ordered" >"$work/result"
 cmp "$work/full" "$work/result"
-[[ $("$RECEIPT_IDENTITY" tag prelude "$work/prelude") = "$prelude" ]]
-[[ $("$RECEIPT_IDENTITY" key "$prelude") = "d18fb7849582c8bcd632a3e4936be2a433feb4e12122bc68f4b5e17d6fa8b643" ]]
-[[ $("$RECEIPT_IDENTITY" lean-key "$prelude") = '[209, 143, 183, 132, 149, 130, 200, 188, 214, 50, 163, 228, 147, 107, 226, 164, 51, 254, 180, 225, 33, 34, 188, 104, 244, 181, 225, 125, 111, 168, 182, 67]' ]]
+[[ $("$RECEIPT_IDENTITY" tag prelude "$work/prelude") = "$prelude" ]] || exit 1
+[[ $("$RECEIPT_IDENTITY" key "$prelude") = "d18fb7849582c8bcd632a3e4936be2a433feb4e12122bc68f4b5e17d6fa8b643" ]] || exit 1
+[[ $("$RECEIPT_IDENTITY" lean-key "$prelude") = '[209, 143, 183, 132, 149, 130, 200, 188, 214, 50, 163, 228, 147, 107, 226, 164, 51, 254, 180, 225, 33, 34, 188, 104, 244, 181, 225, 125, 111, 168, 182, 67]' ]] || exit 1
 for mode in key lean-key; do
     if "$RECEIPT_IDENTITY" "$mode" "$prelude!" >"$work/refused" 2>&1; then exit 1; fi
 done
 printf '%s' '{ "z": 2, "a": "\u03b2" }' >"$work/text"
-[[ $("$RECEIPT_IDENTITY" canonical "$work/text") = '{"a":"β","z":2}' ]]
+[[ $("$RECEIPT_IDENTITY" canonical "$work/text") = '{"a":"β","z":2}' ]] || exit 1
 sed 's/"a",/"z",/' "$work/ordered" > "$work/duplicate"
 if "$RECEIPT_IDENTITY" derive "$work/manifest" "$work/prelude" "$work/duplicate" > "$work/refused" 2>&1; then
     echo 'Accepted a duplicate source obligation.' >&2

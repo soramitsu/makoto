@@ -1,0 +1,177 @@
+// Reviewed parts of the production modules. A part is compared with the
+// digest of the text that was reviewed, so any other change is refused.
+use change::replace;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::fs::read;
+use std::sha256::hex;
+use std::source_text::section;
+use std::source_text::unique;
+
+pub fn input(file: &[u8]) -> Option<Vec<u8>> {
+    if file.len() == 0 {
+        return None;
+    }
+    match read(&file, 16777216) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+pub fn copy(s: &[u8], a: usize, b: usize) -> Option<Vec<u8>> {
+    if a >= b || b > s.len() {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let ok = append(&mut out, &s[a..b]);
+    if !ok {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn part(data: &[u8], first: &[u8], stop: &[u8]) -> Option<Vec<u8>> {
+    if first.len() == 0 || !unique(&data, &first) {
+        return None;
+    }
+    section(&data, &first, &stop)
+}
+
+pub fn same(text: &[u8], expected: &[u8]) -> bool {
+    if expected.len() != 64 {
+        return false;
+    }
+    let digest = hex(&text);
+    equal(&digest, &expected)
+}
+
+pub fn reviewed(text: &[u8], expected: &[u8]) -> Option<()> {
+    if !same(&text, &expected) {
+        let digest = hex(&text);
+        eprint_bytes(b"A reviewed text has changed. Its digest is ");
+        eprint_bytes(&digest);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    Some(())
+}
+
+// The item that starts with `first` at the beginning of a line: one line, or
+// all lines to the closing brace of its body.
+fn declared(data: &[u8], first: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut line: Vec<u8> = vec_new();
+    let one = append(&mut line, b"\n");
+    let two = append(&mut line, &first);
+    if !one || !two || first.len() == 0 {
+        return None;
+    }
+    let before = find(&data, &line, 0);
+    if before >= data.len() || find(&data, &line, before + 1) != data.len() {
+        return None;
+    }
+    let a = before + 1;
+    let end = find(&data, b"\n", a);
+    if end >= data.len() || end <= a {
+        return None;
+    }
+    if data[end - 1] != 123 {
+        return copy(&data, a, end);
+    }
+    let close = find(&data, b"\n}\n", a);
+    if close >= data.len() {
+        return None;
+    }
+    copy(&data, a, close + 2)
+}
+
+// The rows of reviewed.tsv: key, module, start of an item, digest.
+fn rows(key: &[u8]) -> Option<usize>
+    uses alloc, fs, io
+{
+    let table = input(b"reviewed.tsv")?;
+    let mut at = 0usize;
+    let mut count = 0usize;
+    while at < table.len()
+        decreases table.len() - at
+    {
+        let stop = find(&table, b"\n", at);
+        let a = find(&table, b"\t", at);
+        if stop >= table.len() || a >= stop {
+            return None;
+        }
+        let b = find(&table, b"\t", a + 1);
+        if b >= stop {
+            return None;
+        }
+        let c = find(&table, b"\t", b + 1);
+        if c >= stop || stop - c != 65 {
+            return None;
+        }
+        if equal(&table[at..a], &key) {
+            let data = input(&table[a + 1..b])?;
+            let text = declared(&data, &table[b + 1..c])?;
+            let digest = hex(&text);
+            if !equal(&digest, &table[c + 1..stop]) {
+                eprint_bytes(&table[a + 1..c]);
+                eprint_bytes(b" has changed. Its digest is ");
+                eprint_bytes(&digest);
+                eprint_bytes(b"\n");
+                return None;
+            }
+            if count >= table.len() {
+                return None;
+            }
+            count += 1;
+        }
+        at = stop + 1;
+    }
+    Some(count)
+}
+
+pub fn items(key: &[u8], count: usize) -> bool {
+    if count == 0 {
+        return false;
+    }
+    match rows(&key) {
+        Some(n) => n == count,
+        None => false,
+    }
+}
+
+fn contains(data: &[u8], text: &[u8]) -> bool {
+    find(&data, &text, 0) < data.len()
+}
+
+// One of two forms of a choice. A control first puts the second form into
+// the source, which then takes the same path as the unchanged text.
+pub fn choice(
+    text: &[u8],
+    yes: &[u8],
+    no: &[u8],
+    name: &[u8],
+    changed: bool,
+    out: &mut Vec<u8>,
+) -> Option<Vec<u8>> {
+    if text.len() == 0 {
+        return None;
+    }
+    let now = if changed { replace(&text, &yes, &no)? } else { copy(&text, 0, text.len())? };
+    let positive = contains(&now, &yes);
+    if positive == contains(&now, &no) {
+        return None;
+    }
+    let header = append(&mut out, b"def ");
+    let label = append(&mut out, &name);
+    let colon = append(&mut out, b" : Bool := ");
+    let flag = if positive { append(&mut out, b"true\n") } else { append(&mut out, b"false\n") };
+    if !header || !label || !colon || !flag {
+        return None;
+    }
+    if positive {
+        return replace(&now, &yes, &name);
+    }
+    replace(&now, &no, &name)
+}

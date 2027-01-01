@@ -1,0 +1,123 @@
+use cert_text::List;
+use cert_text::list;
+use cert_text::push;
+use cert_text::entries;
+use lex_select::choose;
+use std::bytes::equal;
+
+// The test function returns its argument. Give the two independent
+// proof results for each sample in probe order.
+fn pair(lines: &mut List, failures: &mut List, x: usize, yes: &[u8], no: &[u8]) uses alloc {
+    let mut arg: Vec<u8> = vec_new();
+    cert_text::number(&mut arg,x as u64);
+    let good = cert_text::fill(b"\nexample predict({}) admits {};", &arg,&arg,b"");
+    let bad = cert_text::fill(b"\nexample predict({}) forbids 42;", &arg,b"",b"");
+    push(&mut lines,&good);
+    push(&mut lines,&bad);
+    push(&mut failures,&yes);
+    push(&mut failures,&no);
+}
+
+fn selected() -> Option<()> uses alloc {
+    let mut lines = list();
+    let mut failures = list();
+    pair(&mut lines,&mut failures,0,b"p0",b"n0");
+    pair(&mut lines,&mut failures,1,b"",b"n1");
+    pair(&mut lines,&mut failures,2,b"",b"");
+    pair(&mut lines,&mut failures,3,b"",b"n3");
+    let mut problem = cert_text::copy(b"previous attempt");
+    let chosen = choose(b"model::predict",&lines,2,&failures,1,1,&mut problem)?;
+    assert problem.len() == 0;
+    assert equal(&chosen.text,b"\nexample predict(1) admits 1;\nexample predict(2) admits 2;\nexample predict(2) forbids 42;");
+    assert chosen.admits == 2 && chosen.forbids == 1 && chosen.derived == 2;
+    let mut d = cert_value::new();
+    let root = cert_value::table(&mut d);
+    lex_select::report(&mut d,root,&chosen,entries(&lines));
+    let json = cert_value::canonical(&d,root);
+    assert equal(&json,b"{\"examples\":{\"admits\":2,\"candidates\":8,\"derived_from_formula\":2,\"forbids\":1,\"kept\":3,\"not_proved\":[\"p0\",\"n0\",\"n1\",\"n3\"],\"source\":\"observations\"}}");
+    Some(())
+}
+
+#[test]
+fn proved_lines_keep_side_order_and_report_open_obligations_in_probe_order() uses alloc {
+    assert selected() == Some(());
+}
+
+fn limits() -> Option<()> uses alloc {
+    let mut lines = list();
+    let mut failures = list();
+    pair(&mut lines,&mut failures,0,b"",b"");
+    let mut problem: Vec<u8> = vec_new();
+    let one = choose(b"m::predict",&lines,1,&failures,1,0,&mut problem)?;
+    assert one.admits == 1 && one.forbids == 1 && one.derived == 0;
+    for i in 1usize..11 { pair(&mut lines,&mut failures,i,b"",b""); }
+    let usual = choose(b"m::predict",&lines,8,&failures,0,0,&mut problem)?;
+    assert usual.admits == 2 && usual.forbids == 1 && usual.derived == 0;
+    let strict = choose(b"m::predict",&lines,8,&failures,11,11,&mut problem)?;
+    assert strict.admits == 11 && strict.forbids == 11 && strict.derived == 6;
+    assert entries(&strict.unproved) == 0;
+    let mut blocked = list();
+    push(&mut blocked,b"unresolved");
+    push(&mut blocked,b"unresolved");
+    let mut single = list();
+    push(&mut single,b"\nexample predict(1) admits 1;");
+    push(&mut single,b"\nexample predict(1) forbids 2;");
+    let empty = choose(b"m::predict",&single,1,&blocked,0,0,&mut problem)?;
+    assert empty.text.len() == 0 && entries(&empty.unproved) == 2;
+    Some(())
+}
+
+#[test]
+fn default_counts_are_preferences_and_larger_minima_apply_to_each_side() uses alloc {
+    assert limits() == Some(());
+}
+
+fn refused(lines: &List, observed: usize, failures: &List, positive: usize, negative: usize)
+        -> Vec<u8> uses alloc {
+    let mut problem = cert_text::copy(b"old failure");
+    match choose(b"model::predict",&lines,observed,&failures,positive,negative,&mut problem) {
+        Some(_) => { assert false; },
+        None => {},
+    }
+    problem
+}
+
+#[test]
+fn insufficient_proofs_identify_only_obligations_for_the_first_failing_side() uses alloc {
+    let mut lines = list();
+    let mut failures = list();
+    pair(&mut lines,&mut failures,0,b"p0",b"n0");
+    pair(&mut lines,&mut failures,1,b"",b"n1");
+    pair(&mut lines,&mut failures,2,b"p2",b"");
+    let positive = refused(&lines,3,&failures,2,2);
+    assert equal(&positive,b"cannot publish model::predict because its contract examples do not prove. The policy requires 2 `admits` examples, and the proof checker accepts 1 of 3 candidates. Open obligations: p0; p2. Functions with one integer output have the widest support, so learning each output separately can help. Nothing was written");
+    let negative = refused(&lines,3,&failures,1,2);
+    assert equal(&negative,b"cannot publish model::predict because its contract examples do not prove. The policy requires 2 `forbids` examples, and the proof checker accepts 1 of 3 candidates. Open obligations: n0; n1. Functions with one integer output have the widest support, so learning each output separately can help. Nothing was written");
+}
+
+fn malformed(lines: &List, observed: usize, failures: &List) -> bool uses alloc {
+    let reason = refused(&lines,observed,&failures,0,0);
+    equal(&reason,b"the generated contract examples did not compile")
+}
+
+#[test]
+fn malformed_pairs_or_missing_proof_results_are_never_selected() uses alloc {
+    let mut lines = list();
+    let mut failures = list();
+    assert malformed(&lines,0,&failures);
+    pair(&mut lines,&mut failures,0,b"",b"");
+    assert malformed(&lines,2,&failures);
+    let mut short = list();
+    push(&mut short,b"");
+    assert malformed(&lines,1,&short);
+    let mut changed = list();
+    push(&mut changed,b"\nexample predict(0) admits 0;");
+    push(&mut changed,b"\nexample predict(1) forbids 42;");
+    assert malformed(&changed,1,&failures);
+    let mut reversed = list();
+    push(&mut reversed,b"\nexample predict(0) forbids 42;");
+    push(&mut reversed,b"\nexample predict(0) admits 0;");
+    assert malformed(&reversed,1,&failures);
+    for i in 1usize..12 { pair(&mut lines,&mut failures,i,b"",b""); }
+    assert malformed(&lines,8,&failures);
+}

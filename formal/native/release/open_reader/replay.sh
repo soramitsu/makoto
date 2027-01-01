@@ -21,7 +21,7 @@ jq -ceS '.assertions' "$work/plan" >"$work/assertions"
 jq -er '.files|keys[]' "$work/plan" >"$work/list"
 mkdir "$work/readers"
 while IFS= read -r name; do
-    [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]]
+    [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]] || exit 1
     folder=$(jq -er --arg name "$name" '.files[$name].folder' "$work/plan")
     folder=$(cd "$folder" && pwd -P)
     rel=${name//.//}

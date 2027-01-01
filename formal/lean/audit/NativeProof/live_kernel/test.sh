@@ -28,7 +28,7 @@ expected=b48693a9932701bdda4a9c22840bc3ee89eb5d018498dd43535084e4d6ae15bc
 (cd "$work" && echo "$expected  LiveKernel.lean" | shasum -a 256 -c -)
 refuse() {
     if generate; then echo "Missing control evidence was accepted" >&2; exit 1; fi
-    [[ ! -s $work/LiveKernel.lean ]]
+    [[ ! -s $work/LiveKernel.lean ]] || exit 1
     grep -q 'Missing typed Core observation' "$work/err"
 }
 for label in opcode operands arguments branch; do

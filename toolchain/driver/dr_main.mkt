@@ -65,7 +65,7 @@ fn prove(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses
     let o = cmd_approval::operation(b"prove",cmd_inputs::ANY,false);
     let mut unused = cmd_history::start(&root,false);
     let made = match dr_load::load(&mut r,&root,&f,&o,false,&carried,&mut unused) { Some(found) => found, None => { return 1; }, };
-    let dir = dr_prove::prepare(&mut r,&made,&root,b"proof");
+    let dir = dr_prove::prepare(&mut r,&made);
     if dir.len() == 0 { return 1; }
     let code = dr_prove::prove(&mut r,&made,&s,&dir,&root,&a);
     dr_stage::remove(&dir);
@@ -73,10 +73,25 @@ fn prove(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses
 }
 
 pub fn build(r: &mut Reporter, root: &[u8], f: &Flags, o: &cmd_plan::Options, workspace: bool, remarks: bool, carried: &Object) -> i32 uses alloc,env,fs,io,time {
-    if remarks { return absent(&mut r,b"build --explain-performance"); }
-    if !o.release { return dr_build::build(&mut r,&root,&f,&carried); }
-    let a = dr_release::Asked { locked: o.locked, asked: o.asked, grouped: workspace };
+    if !o.release { return dr_build::build(&mut r,&root,&f,remarks,&carried); }
+    let a = dr_release::Asked { locked: o.locked, asked: o.asked, grouped: workspace, remarks: remarks };
     dr_release::release(&mut r,&root,&f,&a,&carried)
+}
+
+// The first word chooses a proof mode or an inspection. After another first
+// word, `--evaluate` decides wherever it stands, and then `--examples`.
+fn learn(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let count = cert_text::entries(&f.rest);
+    let mut labeled = false;
+    for i in 0usize..count {
+        let word = cert_text::entry(&f.rest,i);
+        if i == 0 && (is(&word,b"--inspect") || is(&word,b"--compare") || is(&word,b"--synthesize") || is(&word,b"--superoptimize")
+            || is(&word,b"--check-equivalence") || is(&word,b"--check-refinement")) { break; }
+        if is(&word,b"--evaluate") { return leval_command::run(&mut r,&root,&f,&carried); }
+        if is(&word,b"--examples") { labeled = true; }
+    }
+    if labeled { return lex_standalone::run(&mut r,&root,&f,&carried); }
+    learn_command::run(&mut r,&f.rest,cmd_flags::has(&f,b"expected_review"))
 }
 
 pub fn run(r: &mut Reporter, root: &[u8], command: &[u8], f: &Flags) -> i32 uses alloc,env,fs,io,time {
@@ -108,5 +123,7 @@ pub fn run(r: &mut Reporter, root: &[u8], command: &[u8], f: &Flags) -> i32 uses
         for i in 0usize..count { let word = cert_text::entry(&f.rest,i); if is(&word,b"--bounds") { return dr_bounds::bounds(&mut r,&root,&f,&carried); } }
         return dr_run::test(&mut r,&root,&f,&carried);
     }
+    if is(&command,b"compat") { return dr_compat::compat(&mut r,&root,&f,&carried); }
+    if is(&command,b"learn") { return learn(&mut r,&root,&f,&carried); }
     absent(&mut r,&command)
 }

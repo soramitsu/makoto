@@ -1,0 +1,61 @@
+// Shorten a rational coefficient within the error allowed by the fit.
+#[derive(Copy)]
+pub struct Fraction {
+    pub num: BigInt,
+    pub den: BigInt,
+}
+
+// Smallest positive denominator in the closed interval [lo/ld, hi/hd].
+// Among ties prefer the numerator closest to zero.
+pub fn simplest(lo: BigInt, ld: BigInt, hi: BigInt, hd: BigInt) -> Option<Fraction> {
+    if ld <= 0 || hd <= 0 { return None; }
+    if ld == hd {
+        if lo > hi { return None; }
+    } else if lo*hd > hi*ld { return None; }
+    if lo <= 0 && hi >= 0 {
+        return Some(Fraction { num: 0, den: 1 });
+    }
+
+    // Reflect a negative interval to keep both divisions nonnegative.
+    let negative = hi < 0;
+    let mut a = if negative { -hi } else { lo };
+    let mut b = if negative { hd } else { ld };
+    let mut c = if negative { -lo } else { hi };
+    let mut d = if negative { ld } else { hd };
+
+    // The common continued fraction prefix maps the remaining tail t to
+    // (p*t + r)/(q*t + s). Keep its two convergents as we scan, so even
+    // a long prefix needs neither a stack of digits nor recursive calls.
+    let mut p = 1BigInt;
+    let mut q = 0BigInt;
+    let mut r = 0BigInt;
+    let mut s = 1BigInt;
+    let mut skip = 0usize;
+    while b > 0 && d > 0 {
+        let step = ratio::divide(a,b,&mut skip);
+        let whole = step.digit;
+        let left = step.rest;
+        let right = if whole == 1 { c-d } else { c-whole*d };
+        // Once the tail interval contains an integer, its smallest
+        // integer minimizes the original denominator.
+        if left == 0 || right >= d {
+            let digit = if left == 0 { whole } else { whole+1 };
+            let num = p*digit+r;
+            let signed = if negative { -num } else { num };
+            return Some(Fraction { num: signed, den: q*digit+s });
+        }
+        let next_p = if whole == 1 { p+r } else { p*whole+r };
+        let next_q = if whole == 1 { q+s } else { q*whole+s };
+        r = p;
+        s = q;
+        p = next_p;
+        q = next_q;
+        // Reciprocals reverse the endpoints. Both remainders are
+        // positive and their sum strictly decreases from b+d.
+        a = d;
+        c = b;
+        b = right;
+        d = left;
+    }
+    None
+}

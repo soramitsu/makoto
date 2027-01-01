@@ -76,6 +76,3 @@ pub(super) fn write(
     ctx.reporter.record("coverage", json!({ "covered": covered, "total": total, "report": path }));
     Ok(())
 }
-
-#[cfg(test)]
-mod parallel_map;

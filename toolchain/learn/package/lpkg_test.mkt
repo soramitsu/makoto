@@ -1,0 +1,267 @@
+// The package functions of `kamotsu learn` without its training and proofs,
+// for the comparisons in check.sh.
+//   lpkg_test output ROOT PATH
+//       check a destination
+//   lpkg_test publish ROOT PATH REPORT [NAME=FILE ...] [+NAME=FILE]
+//             [-- PROGRAM ARGUMENT ...]
+//       check the destination and publish the package in ROOT with changed
+//       files, REPORT as learn.json and one more file. PROGRAM runs after
+//       all files are staged and before the rename
+//   lpkg_test options OPTION ...
+//       what the options of the command mean
+//   lpkg_test body FILE MODULE NAME BODY [HELPER]
+//       the source with another body, with the texts from two files
+//   lpkg_test append FILE TEXT
+//       the source with the declarations in another file
+//   lpkg_test standalone ROOT MODULE implicit|named
+//   lpkg_test library MODULE
+// Refusals have the text and exit status of the command.
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use src_graph::Graph;
+use std::byte_index::compare;
+use std::file_args::path_argument;
+
+const LIMIT: usize = 16777216;
+
+fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
+
+fn word(i: usize) -> Vec<u8> uses alloc,env {
+    let given = match path_argument(i) { Some(v) => v, None => { return vec_new(); }, };
+    given
+}
+
+fn leave(status: i32) uses env,io { let _never = host_calls::sys_exit(status); }
+
+fn refuse(message: &[u8]) uses alloc,env,io {
+    let line = fill(b"error[K0603]: {}\n",&message,b"",b"");
+    eprint_bytes(&line);
+    leave(1);
+}
+
+fn infrastructure(message: &[u8]) uses alloc,env,io {
+    let line = fill(b"lpkg_test: {}\n",&message,b"",b"");
+    eprint_bytes(&line);
+    leave(3);
+}
+
+fn file(path: &[u8]) -> Vec<u8> uses alloc,env,fs,io {
+    let data = match std::file_snapshot::read(&path,LIMIT) { Ok(v) => v, Err(_) => { infrastructure(&path); return vec_new(); }, };
+    data
+}
+
+fn real(path: &[u8]) -> Vec<u8> uses alloc,env,fs,io {
+    let whole = match host::canonical(&path) { Ok(p) => p, Err(_) => { infrastructure(&path); return vec_new(); }, };
+    whole
+}
+
+fn output(root: &[u8], path: &[u8]) uses alloc,env,fs,io {
+    let why = lpkg_publish::output_problem(&root,&path);
+    if why.len() == 0 { return; }
+    let message = lpkg_publish::invalid(&path,&why);
+    refuse(&message);
+}
+
+fn package(root: &[u8]) -> Graph uses alloc,env,fs,io,time {
+    let mut g = src_graph::graph();
+    let mut from = src_graph::source(src_graph::LOCAL,b"",b"");
+    put(&mut from.control,&root);
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    let good = src_graph::discover(&mut g,&from,&root,&mut list,&mut files);
+    if good { return g; }
+    let mut shown: Vec<u8> = vec_new();
+    diag::render_all(&mut shown,&list,&files);
+    infrastructure(&shown);
+    g
+}
+
+fn equals(words: &[u8]) -> usize {
+    for i in 0usize..words.len() { if words[i] == 61 { return i; } }
+    words.len()
+}
+
+// Run the program whose name is argument `at`. Its status.
+fn run(at: usize) -> i64 uses alloc,env {
+    let program = word(at);
+    let mut c = host::command(&program);
+    host::inherit(&mut c);
+    let mut i = at+1;
+    while i < 64 decreases 64-i {
+        let given = word(i);
+        if given.len() == 0 { break; }
+        host::arg(&mut c,&given);
+        i += 1;
+    }
+    host::pass(&c)
+}
+
+fn publish(root: &[u8], path: &[u8]) uses alloc,env,fs,io,time {
+    let name = word(4);
+    let report = file(&name);
+    let mut c = lpkg_snapshot::changes();
+    let mut extra: Vec<u8> = vec_new();
+    let mut data: Vec<u8> = vec_new();
+    let mut program = 0usize;
+    let mut i = 5usize;
+    while i < 64 && program == 0 decreases 64-i {
+        let given = word(i);
+        i += 1;
+        if given.len() == 0 { break; }
+        if is(&given,b"--") { program = i; continue; }
+        let at = equals(&given);
+        if at == given.len() { infrastructure(&given); }
+        let from = copy(&given[at+1..given.len()]);
+        let bytes = file(&from);
+        if given[0] == 43 { put(&mut extra,&given[1..at]); put(&mut data,&bytes); }
+        else { lpkg_snapshot::change(&mut c,&given[0..at],&bytes); }
+    }
+    let mut g = package(&root);
+    let own = src_graph::root_name(&g);
+    let n = src_graph::node(&g,&own);
+    let base = lpkg_snapshot::whole(&g,n);
+    let mut list = diag::diagnostics();
+    let next = lpkg_snapshot::candidate(&mut g.files,&base,&c,&mut list);
+    if !next.good {
+        let shown = cert_report::message(&list,0);
+        refuse(&shown);
+    }
+    let s = lpkg_publish::stage(&root,&path,&g.files,&next,&report,&extra,&data);
+    if program > 0 && s.problem.len() == 0 {
+        let status = run(program);
+        if status != 0 { infrastructure(b"the program between the two halves failed"); }
+    }
+    let why = lpkg_publish::commit(&root,&path,&s);
+    if why.len() > 0 { let message = lpkg_publish::unpublished(&path,&why); refuse(&message); }
+}
+
+fn show(name: &[u8], value: &[u8]) uses alloc,io {
+    let line = fill(b"{} {}\n",&name,&value,b"");
+    print_bytes(&line);
+}
+
+fn count(name: &[u8], n: usize) uses alloc,io {
+    if n == lpkg_options::NONE { show(&name,b"-"); return; }
+    let mut digits: Vec<u8> = vec_new();
+    cert_text::number(&mut digits,n as u64);
+    show(&name,&digits);
+}
+
+fn choice(name: &[u8], names: &[u8], n: usize) uses alloc,io {
+    if n == lpkg_options::NONE { show(&name,b"-"); return; }
+    let value = cert_text::word(&names,n);
+    show(&name,&value);
+}
+
+fn flag(name: &[u8], value: bool) uses alloc,io { if value { show(&name,b"yes"); } }
+
+fn path(name: &[u8], module: &[u8], item: &[u8]) uses alloc,io {
+    let whole = fill(b"{}::{}",&module,&item,b"");
+    show(&name,&whole);
+}
+
+fn options() uses alloc,env,io {
+    let mut args = cert_text::list();
+    let mut given = [0u8;4096];
+    let mut i = 2usize;
+    while i < 64 decreases 64-i {
+        // An empty argument is one, too.
+        let n = os_arg(i,&mut given);
+        if n < 0 { break; }
+        cert_text::push(&mut args,&given[0..n as usize]);
+        i += 1;
+    }
+    let o = lpkg_options::parse(&args);
+    if o.problem.len() > 0 {
+        let line = fill(b"error[K0001]: {}\n",&o.problem,b"",b"");
+        eprint_bytes(&line);
+        leave(2);
+        return;
+    }
+    path(b"item",&o.module,&o.item);
+    path(b"target",&o.target_module,&o.target);
+    flag(b"implicit",o.implicit);
+    choice(b"native",b"static native",o.native);
+    choice(b"policy",&lpkg_options::POLICY_NAMES,o.policy);
+    choice(b"ranking",&lpkg_options::RANKING_NAMES,o.ranking);
+    choice(b"counterexamples",&lpkg_options::COUNTEREXAMPLE_NAMES,o.counterexamples);
+    count(b"probe-limit",o.probe_limit);
+    if o.probe_values.len() > 0 { show(b"probe-values",&o.probe_values); }
+    if o.out.len() > 0 { show(b"out",&o.out); }
+    if o.equivalence.len() > 0 { show(b"equivalence",&o.equivalence); }
+    if o.keys.len() > 0 { show(b"keys",&o.keys); return; }
+    choice(b"structure",&lpkg_options::STRUCTURE_NAMES,o.structure);
+    choice(b"architecture",&lpkg_options::ARCHITECTURE_NAMES,o.architecture);
+    choice(b"output-length",&lpkg_options::LENGTH_NAMES,o.output_length);
+    if o.stop.len() > 0 { path(b"stop",&o.stop_module,&o.stop); }
+    flag(b"all-inputs",o.all_inputs);
+    count(b"hops",o.hops);
+    count(b"hidden",o.hidden);
+    count(b"max-error",o.max_error as usize);
+    choice(b"objective",&lpkg_options::OBJECTIVE_NAMES,o.objective);
+    choice(b"sampling",b"exhaustive generated provided",o.sampling);
+    count(b"samples",o.samples);
+    if o.inputs.len() > 0 { show(b"inputs",&o.inputs); }
+    count(b"probes",o.probes);
+    flag(b"warm-start",o.warm_start);
+    if o.warm_error.len() > 0 { show(b"warm-error",&o.warm_error); }
+}
+
+fn body() uses alloc,env,fs,io {
+    let from = word(2);
+    let module = word(3);
+    let name = word(4);
+    let with = word(5);
+    let more = word(6);
+    let source = file(&from);
+    let text = file(&with);
+    let mut helper: Vec<u8> = vec_new();
+    if more.len() > 0 { let data = file(&more); put(&mut helper,&data); }
+    let p = lpkg_body::find(&source,&module,&name);
+    if p.problem.len() > 0 { refuse(&p.problem); return; }
+    let out = lpkg_body::replace(&source,&p,&text,&helper);
+    print_bytes(&out);
+}
+
+fn declare() uses alloc,env,fs,io {
+    let from = word(2);
+    let more = word(3);
+    let source = file(&from);
+    let text = file(&more);
+    let out = lpkg_body::appended(&source,&text);
+    print_bytes(&out);
+}
+
+fn standalone(root: &[u8], module: &[u8]) uses alloc,env,fs,io,time {
+    let kind = word(4);
+    let mut problem: Vec<u8> = vec_new();
+    let own = lpkg_scratch::standalone(&root,&module,is(&kind,b"implicit"),&mut problem);
+    if problem.len() > 0 { refuse(&problem); return; }
+    if own { print_bytes(b"yes\n"); } else { print_bytes(b"no\n"); }
+}
+
+fn library() uses alloc,env,fs,io {
+    let module = word(2);
+    let mut problem: Vec<u8> = vec_new();
+    let made = lpkg_scratch::library(&module,&mut problem);
+    if problem.len() > 0 { refuse(&problem); return; }
+    let line = fill(b"{}\n",&made,b"",b"");
+    print_bytes(&line);
+}
+
+fn main() uses alloc,env,fs,io,time {
+    let command = word(1);
+    if is(&command,b"options") { options(); return; }
+    if is(&command,b"body") { body(); return; }
+    if is(&command,b"append") { declare(); return; }
+    if is(&command,b"library") { library(); return; }
+    let given = word(2);
+    let path = word(3);
+    if path.len() == 0 { infrastructure(b"output|publish|options|body|standalone|library ..."); }
+    let root = real(&given);
+    if is(&command,b"output") { output(&root,&path); }
+    else if is(&command,b"publish") { output(&root,&path); publish(&root,&path); }
+    else if is(&command,b"standalone") { standalone(&root,&path); }
+    else { infrastructure(&command); }
+}

@@ -1,0 +1,58 @@
+// The file of a saved search as the command line names it. The checkpoint
+// module of the search publishes it and only says whether it could.
+//
+// Interface
+//   taken(save, resume)     whether --save names a file that --resume does not
+//   problem(path)           why a search cannot be saved there
+//   actual(path)            the file that a link to a saved search leads to
+use cert_text::copy;
+
+// Only the owner can read the trial.
+const OWNER: u64 = 384;
+
+// Files are read without following a link. The user may name one to resume.
+pub fn actual(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    if path.len() == 0 { return copy(&path); }
+    let real = match host::canonical(&path) { Ok(found) => found, Err(_) => { return copy(&path); }, };
+    real
+}
+
+pub fn taken(save: &[u8], resume: &[u8]) -> bool uses alloc,fs {
+    if save.len() == 0 { return false; }
+    // A link to nothing is a free name here. The checkpoint refuses it.
+    match host::look(&save,true) { Ok(_) => {}, Err(_) => { return false; }, }
+    if resume.len() == 0 { return true; }
+    let a = match host::canonical(&save) { Ok(real) => real, Err(_) => { return true; }, };
+    let b = match host::canonical(&resume) { Ok(real) => real, Err(_) => { return true; }, };
+    std::byte_index::compare(&a,&b) != 0
+}
+
+// Try what the checkpoint does, up to a new file beside the wanted one.
+fn denied(dir: i64, name: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let mut info = [0u8;64];
+    let found = posix::status(dir,&name,&mut info);
+    if found != 64 && found != -2 { return host::message(found); }
+    if found == 64 && std::little_endian::load64(&info,0) & 0xf000 != 0x8000 { return copy(b"expected a regular output file"); }
+    let trial = b".mkt-minimize-trial";
+    let h = posix::create(dir,&trial,OWNER);
+    if h < 0 && h != -17 { return host::message(h); }
+    if h >= 0 {
+        let _closed = os_close(h);
+        let _gone = posix::remove(dir,&trial);
+    }
+    copy(b"cannot reserve a temporary output file")
+}
+
+pub fn problem(path: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let mut cut = path.len();
+    while cut > 0 && path[cut-1] != 47 decreases cut { cut -= 1; }
+    let name = copy(&path[cut..path.len()]);
+    if name.len() == 0 || std::byte_index::compare(&name,b".") == 0 || std::byte_index::compare(&name,b"..") == 0 {
+        return copy(b"expected a file name");
+    }
+    let dir = if cut == 0 { os_open(b".",1,2) } else { os_open(&path,cut,2) };
+    if dir < 0 { return host::message(dir); }
+    let why = denied(dir,&name);
+    let _closed = os_close(dir);
+    why
+}

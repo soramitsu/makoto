@@ -1,0 +1,160 @@
+// The inputs and the result of a search over wide integers. Every argument
+// is one coordinate, also a std::uint::U256. Only a call splits it into its
+// two words.
+//
+// Interface
+//   read(p, id, domain, problem) -> bool
+//                       fills the domain. True when some coordinate needs
+//                       more than 32 bits. False with a message in `problem`
+//                       for types that a warm start does not accept
+//   scalar(kind)        the type of its numbers: BigUint for a U256
+//   axis(kind)          its range
+//   flatten(d, x, out)  append the arguments of the call, two for a U256
+//   number(words)       the result of a call as one number
+//   base()              2^128
+//   digits(x)           a number in decimal
+//
+// A kind is a code of leval_types, or U256.
+use cert_text::put;
+use domain::Axis;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+
+pub const U256: u64 = 64;
+
+pub struct Domain { pub inputs: Vec<u64>, pub output: u64 }
+
+pub fn domain() -> Domain uses alloc { Domain { inputs: vec_new(), output: leval_types::NONE } }
+
+pub fn base() -> BigInt { 1BigInt << 128 }
+
+fn named(p: &Image, name: u64, words: &[u8]) -> bool uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    core_types::put_name(&p,name,&mut text);
+    std::bytes::equal(&text,&words)
+}
+
+fn field(p: &Image, one: u64, words: &[u8]) -> bool uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    core_types::put_text(&p,get(&p,one,core_ids::FIELDDEF_NAME),&mut text);
+    std::bytes::equal(&text,&words) && core_types::is_int(&p,get(&p,one,core_ids::FIELDDEF_TY),core_ids::INTTY_U128)
+}
+
+fn is_uint(p: &Image, ty: u64) -> bool uses alloc {
+    let s = payload(&p,core_types::type_def(&p,payload(&p,ty)));
+    let list = get(&p,s,core_ids::STRUCTDEF_FIELDS);
+    if len(&p,list) != 2 || !named(&p,get(&p,s,core_ids::STRUCTDEF_NAME),b"uint::U256") { return false; }
+    field(&p,item(&p,list,0),b"hi") && field(&p,item(&p,list,1),b"lo")
+}
+
+// The kind of a type, or NONE with a message.
+fn kind(p: &Image, ty: u64, problem: &mut Vec<u8>) -> u64 uses alloc {
+    let k = tag(&p,ty);
+    if k == core_ids::TY_INT { return payload(&p,ty); }
+    if k == core_ids::TY_BIGINT { return leval_types::BIGINT; }
+    if k == core_ids::TY_BIGUINT { return leval_types::BIGUINT; }
+    if k == core_ids::TY_STRUCT {
+        if is_uint(&p,ty) { return U256; }
+        put(&mut problem,b"warm start expects std::uint::U256 for 256-bit integers");
+    } else {
+        put(&mut problem,b"warm start requires by-value integer arguments and result");
+    }
+    leval_types::NONE
+}
+
+fn is_wide(kind: u64) -> bool {
+    kind == U256 || kind == leval_types::BIGINT || kind == leval_types::BIGUINT || core_types::int_bits(kind) > 32
+}
+
+pub fn read(p: &Image, id: usize, d: &mut Domain, problem: &mut Vec<u8>) -> bool uses alloc {
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),id);
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    let mut wide = false;
+    for i in 0usize..len(&p,params) {
+        let local = get(&p,item(&p,params,i),core_ids::PARAM_LOCAL) as usize;
+        let ty = get(&p,item(&p,get(&p,f,core_ids::FUNC_LOCALS),local),core_ids::LOCALDECL_TY);
+        let one = kind(&p,ty,&mut problem);
+        if one == leval_types::NONE { return false; }
+        core_types::append(&mut d.inputs,one);
+        if is_wide(one) { wide = true; }
+    }
+    d.output = kind(&p,get(&p,f,core_ids::FUNC_RET),&mut problem);
+    if d.output == leval_types::NONE { return false; }
+    wide || is_wide(d.output)
+}
+
+pub fn digits(x: BigInt) -> Vec<u8> uses alloc {
+    let text = match lex_formula::literal(x,b"") { Some(v) => v, None => { return vec_new(); }, };
+    text
+}
+
+pub fn scalar(kind: u64) -> u64 { if kind == U256 { leval_types::BIGUINT } else { kind } }
+
+pub fn is_unsigned(kind: u64) -> bool { kind < leval_types::BIGINT && !core_types::int_signed(kind) }
+
+pub fn axis(kind: u64) -> Axis uses alloc {
+    let ty = scalar(kind);
+    let low = leval_types::low(ty);
+    let high = leval_types::high(ty);
+    let mut a = Axis { lower: low.len() != 0, upper: high.len() != 0, lo: 0, hi: 0 };
+    if a.lower { a.lo = leval_types::big(&low); }
+    if a.upper { a.hi = leval_types::big(&high); }
+    if kind == U256 {
+        a.upper = true;
+        a.hi = (1BigInt << 256)-1;
+    }
+    a
+}
+
+fn add(out: &mut Vec<BigInt>, x: BigInt) uses alloc {
+    let room = vec_try_reserve(&mut out,1);
+    assert room;
+    vec_push(&mut out,x);
+}
+
+pub fn flatten(d: &Domain, x: &[BigInt], out: &mut Vec<BigInt>) uses alloc {
+    let half = base();
+    for i in 0usize..d.inputs.len() {
+        if d.inputs[i] == U256 {
+            add(&mut out,x[i]/half);
+            add(&mut out,x[i]%half);
+        } else { add(&mut out,x[i]); }
+    }
+}
+
+pub fn number(words: &[BigInt]) -> BigInt {
+    if words.len() == 2 { return words[0]*base()+words[1]; }
+    words[0]
+}
+
+fn inside(a: &Axis, x: BigInt) -> bool { (!a.lower || x >= a.lo) && (!a.upper || x <= a.hi) }
+
+#[test]
+fn uint_is_bounded_and_rejoins_both_words() uses alloc {
+    let a = axis(U256);
+    let low = inside(&a,-1);
+    let high = inside(&a,1BigInt << 256);
+    assert !low;
+    assert !high;
+    let mut d = domain();
+    core_types::append(&mut d.inputs,U256);
+    let mut numbers: Vec<BigInt> = vec_new();
+    add(&mut numbers,0);
+    add(&mut numbers,base()-1);
+    add(&mut numbers,base());
+    add(&mut numbers,(1BigInt << 256)-1);
+    for i in 0usize..numbers.len() {
+        let here = inside(&a,numbers[i]);
+        assert here;
+        let mut words: Vec<BigInt> = vec_new();
+        flatten(&d,&numbers[i..i+1],&mut words);
+        assert words.len() == 2;
+        assert words[0] < base() && words[1] < base();
+        let again = number(&words);
+        assert again == numbers[i];
+    }
+}

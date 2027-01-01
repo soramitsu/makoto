@@ -1,6 +1,7 @@
 // The functions of posix.h over the Windows API and the Universal C
 // Runtime. Every program that is built for Windows includes this file. It
-// needs Windows 10 or later, and the libraries ntdll, bcrypt and shell32.
+// needs Windows 10 or later, and the libraries ntdll, bcrypt, shell32 and
+// advapi32.
 #define MAKOTO_WINDOWS_CALLS
 #define WIN32_LEAN_AND_MEAN
 #ifndef _WIN32_WINNT
@@ -346,6 +347,7 @@ static HANDLE lock_object(const wchar_t *name, bool *existed) {
     SECURITY_DESCRIPTOR all;
     SECURITY_ATTRIBUTES open = {sizeof open, &all, 0};
     if (!InitializeSecurityDescriptor(&all, SECURITY_DESCRIPTOR_REVISION) || !SetSecurityDescriptorDacl(&all, 1, NULL, 0)) return NULL;
+    SetLastError(0);
     HANDLE h = CreateEventW(&open, 1, 0, name);
     *existed = h && GetLastError() == ERROR_ALREADY_EXISTS;
     return h;
@@ -502,7 +504,7 @@ int posix_close(int fd) {
 int posix_fclose(FILE *file) {
     int unwritten = fflush(file);
     unlock_directory(handle_of(_fileno(file)));
-    return fclose(file) || unwritten ? EOF : 0;
+    return (fclose)(file) || unwritten ? EOF : 0;
 }
 
 int posix_fileno(FILE *file) { return _fileno(file); }
@@ -614,7 +616,7 @@ int posix_dirfd(DIR *dir) { return dir->fd; }
 int posix_closedir(DIR *dir) {
     int fd = dir->fd;
     free(dir);
-    return _close(fd);
+    return posix_close(fd);
 }
 
 // The runtime tells the end from an error by errno, which it clears before.

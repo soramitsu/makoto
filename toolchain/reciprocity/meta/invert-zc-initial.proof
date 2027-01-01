@@ -1,0 +1,30 @@
+; Only the used prefix of a bucket buffer participates in lookups.
+(def ZcSame (-> BiI RwAddr RwAddr Prop)
+  (fn L BiI A RwAddr B RwAddr
+    (Pi i BiI (-> (BiLt i L) (McWordEq (B i) (A i))))))
+(thm ZcCarry
+  (Pi S MsState L BiI A RwAddr B RwAddr
+    (-> (ZcSame L A B) (ExTable S L A) (ExTable S L B)))
+  (fn S MsState L BiI A RwAddr B RwAddr same (ZcSame L A B) table (ExTable S L A)
+      i BiI lt (BiLt i L)
+    (McBack (B i) (A i) (same i lt) (RwPointer S) (table i lt))))
+
+; Initialization determines the final length of the bucket vector.
+; Transfer the zero heads to physical reads at that exact length.
+(thm ZcInitial
+  (-> BiInj BiSep
+    (Pi word RwAddr S MsState L BiI max BiI bc BiI bn BiI B ByteStream
+        dc BiI dn BiI D ByteStream A RwAddr
+      (-> (McWordEq (word BiZ) McZero) (BiNat L) (IaInit L max bc bn B dc dn D)
+          (Pi j BiI (-> (BiLt j bn) (McWordEq (A j) (word (B j)))))
+          (ExTable S L A))))
+  (fn inj BiInj sep BiSep word RwAddr S MsState L BiI max BiI bc BiI bn BiI B ByteStream
+      dc BiI dn BiI D ByteStream A RwAddr
+      zero (McWordEq (word BiZ) McZero) nat (BiNat L) setup (IaInit L max bc bn B dc dn D)
+      read (Pi j BiI (-> (BiLt j bn) (McWordEq (A j) (word (B j)))))
+    (IaBoth inj sep L max bc bn B dc dn D nat setup (ExTable S L A)
+      (fn buckets (IaDone L max bc bn B) data (IaDone IaEight max dc dn D)
+        (let count (left (BiEq bn L) (And (HvValid bn bc max) (IaZeros B bn)) buckets)
+          (ZcCarry S L (fn j BiI (word (B j))) A
+            (fn j BiI lt (BiLt j L) (read j (BiSym bn L count (BiLt j) lt)))
+            (ExInitial L max bc bn B word S buckets zero)))))))

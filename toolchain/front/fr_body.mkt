@@ -60,6 +60,7 @@ pub const ACC_MUT: usize = 4;
 pub const ACC_GHOST: usize = 5;
 
 const SCOPE_CELLS: usize = 4; // name, variable, number, type
+const SMALL_SCOPE: usize = 32;
 const LOCAL_CELLS: usize = 10; // the constants from L_NAME on
 const L_NAME: usize = 0; // name + 1, or 0 for a temporary
 const L_NUMBER: usize = 1; // shadow or temporary number
@@ -98,6 +99,7 @@ pub struct Body {
     locals: Vec<usize>,
     shadows: Vec<usize>,
     scope: Vec<usize>,
+    scope_index: Vec<usize>,
     // The blocks under construction, one after the other.
     stmts: Vec<u64>,
     base: usize,
@@ -112,7 +114,8 @@ pub fn body(cx: Ctx, kind: usize) -> Body {
     Body {
         cx: cx, kind: kind, ret: 0, effects: 0, may_diverge: false, self_ty: 0, binder: 0,
         charged: 0, lock_call: 0, reachable: true, params: 0, temps: 0, bound: 0,
-        locals: vec_new(), shadows: vec_new(), scope: vec_new(), stmts: vec_new(), base: 0, marks: vec_new(),
+        locals: vec_new(), shadows: vec_new(), scope: vec_new(), scope_index: vec_new(),
+        stmts: vec_new(), base: 0, marks: vec_new(),
         log: vec_new(), aliases: vec_new(), loops: vec_new(), lent: vec_new(),
     }
 }
@@ -127,18 +130,78 @@ fn flag(x: bool) -> usize { if x { 1 } else { 0 } }
 
 // ---- Locals ----------------------------------------------------------------
 
-fn shadow(b: &mut Body, name: usize) -> usize uses alloc {
+// Dense (name, count) pairs outlive scope resets. Large bodies append an
+// equal number of cells for an index and one cell for the used length of
+// the pairs. Only indexed vectors have odd length. A slot holds the offset
+// of a count (always odd), or zero. The index is at most half full.
+const SMALL_SHADOWS: usize = 32;
+
+fn shadow_slot(items: &[usize], name: usize) -> usize {
+    let n = items.len() / 2;
+    let mut i = scope_slot(name, n);
+    while items[n + i] != 0 && items[items[n + i] - 1] != name {
+        i = (i + 1) & (n - 1);
+    }
+    n + i
+}
+
+// Double the pair capacity, rebuild the index and find the new name's slot.
+fn grow_shadows(items: &mut Vec<usize>, used: usize, name: usize) -> usize uses alloc {
+    let n = used * 2;
+    let more = 2 * n + 1 - items.len();
+    if !vec_try_reserve(&mut items, more) {
+        cut(&mut items, used); // keep all counts and resume linear lookup
+        return 0;
+    }
+    while items.len() < 2 * n + 1 { vec_push(&mut items, 0); }
+    items[n] = 0; // the old used length overlaps the first new slot
     let mut i = 0usize;
-    while i < b.shadows.len() {
-        if b.shadows[i] == name {
-            let n = b.shadows[i + 1];
-            b.shadows[i + 1] = n + 1;
-            return n;
-        }
+    while i < used {
+        let slot = shadow_slot(&items, items[i]);
+        items[slot] = i + 1;
         i += 2;
     }
-    cell(&mut b.shadows, name);
-    cell(&mut b.shadows, 1);
+    shadow_slot(&items, name)
+}
+
+fn shadow(b: &mut Body, name: usize) -> usize uses alloc {
+    let len = b.shadows.len();
+    let mut used = len;
+    let mut slot = 0usize;
+    if len % 2 == 0 {
+        let mut i = 0usize;
+        while i < len {
+            if b.shadows[i] == name {
+                let n = b.shadows[i + 1];
+                b.shadows[i + 1] = n + 1;
+                return n;
+            }
+            i += 2;
+        }
+        if len == 2 * SMALL_SHADOWS { slot = grow_shadows(&mut b.shadows, used, name); }
+    } else {
+        slot = shadow_slot(&b.shadows, name);
+        let at = b.shadows[slot];
+        if at != 0 {
+            let n = b.shadows[at];
+            b.shadows[at] = n + 1;
+            return n;
+        }
+        used = b.shadows[len - 1];
+        if used == len / 2 { slot = grow_shadows(&mut b.shadows, used, name); }
+    }
+    if slot == 0 {
+        let room = vec_try_reserve(&mut b.shadows, 2);
+        assert room;
+        vec_push(&mut b.shadows, name);
+        vec_push(&mut b.shadows, 1);
+    } else {
+        b.shadows[slot] = used + 1;
+        b.shadows[used] = name;
+        b.shadows[used + 1] = 1;
+        let last = b.shadows.len() - 1;
+        b.shadows[last] = used + 2;
+    }
     0
 }
 
@@ -229,11 +292,45 @@ pub fn local_list(e: &mut Env, b: &Body) -> u64 uses alloc {
 
 // ---- Scope -----------------------------------------------------------------
 
+// A large scope keeps bucket heads followed by one previous link per row.
+// Both use lookup's one-based cell offsets. Links run newest first, even
+// for different names in the same bucket. The table size depends on the
+// number of bindings, never on the largest text id.
+fn scope_slot(name: usize, n: usize) -> usize {
+    let x = (name as u64) *% 11400714819323198485;
+    ((x ^ (x >> 32)) as usize) & (n - 1)
+}
+
+fn link_scope(b: &mut Body, at: usize) {
+    let n = b.scope_index.len() / 2;
+    let slot = scope_slot(b.scope[at], n);
+    b.scope_index[n + at / SCOPE_CELLS] = b.scope_index[slot];
+    b.scope_index[slot] = at + 1;
+}
+
+fn index_scope(b: &mut Body) uses alloc {
+    let mut n = 2 * SMALL_SCOPE;
+    while n < b.scope.len() / SCOPE_CELLS { n *= 2; }
+    let mut slots: Vec<usize> = vec_new();
+    // The index is optional. Keep the linear lookup if it does not fit.
+    if !vec_try_reserve(&mut slots, n * 2) { b.scope_index = slots; return; }
+    while slots.len() < n * 2 { vec_push(&mut slots, 0); }
+    b.scope_index = slots;
+    let mut i = 0usize;
+    while i < b.scope.len() { link_scope(&mut b, i); i += SCOPE_CELLS; }
+}
+
 fn bind(b: &mut Body, name: usize, what: usize, number: usize, ty: u64) uses alloc {
+    let at = b.scope.len();
     cell(&mut b.scope, name);
     cell(&mut b.scope, what);
     cell(&mut b.scope, number);
     cell(&mut b.scope, ty as usize);
+    if b.scope_index.len() == 0 {
+        if at == SMALL_SCOPE * SCOPE_CELLS { index_scope(&mut b); }
+    } else if at / SCOPE_CELLS == b.scope_index.len() / 2 {
+        index_scope(&mut b);
+    } else { link_scope(&mut b, at); }
 }
 pub fn bind_local(b: &mut Body, name: usize, l: u64) uses alloc { bind(&mut b, name, VAR_LOCAL, l as usize, 0); }
 pub fn bind_bound(b: &mut Body, name: usize, id: u64, ty: u64) uses alloc { bind(&mut b, name, VAR_BOUND, id as usize, ty); }
@@ -241,35 +338,98 @@ pub fn bind_poisoned(b: &mut Body, name: usize) uses alloc { bind(&mut b, name, 
 pub fn bind_synth(b: &mut Body, name: usize, ty: u64) uses alloc { bind(&mut b, name, VAR_SYNTH, 0, ty); }
 pub fn bind_alias(b: &mut Body, name: usize, alias: usize) uses alloc { bind(&mut b, name, VAR_ALIAS, alias, 0); }
 
+fn lookup_earlier(b: &Body, name: usize, end: usize) -> usize {
+    let n = b.scope_index.len() / 2;
+    if n == 0 {
+        let mut i = end;
+        while i > 0 {
+            i -= SCOPE_CELLS;
+            if b.scope[i] == name { return i + 1; }
+        }
+        return 0;
+    }
+    let mut v = b.scope_index[scope_slot(name, n)];
+    while v != 0 {
+        if b.scope[v - 1] == name { return v; }
+        v = b.scope_index[n + (v - 1) / SCOPE_CELLS];
+    }
+    0
+}
+
 // The innermost variable of a name plus one, or 0. `var_kind` and the others
 // take the variable itself.
 pub fn lookup(b: &Body, name: usize) -> usize {
     let mut i = b.scope.len();
-    while i > 0 {
+    // Try the most recent pair without touching the index.
+    if i >= 2 * SCOPE_CELLS {
+        i -= SCOPE_CELLS;
+        if b.scope[i] == name { return i + 1; }
         i -= SCOPE_CELLS;
         if b.scope[i] == name { return i + 1; }
     }
-    0
+    lookup_earlier(&b, name, i)
 }
 pub fn var_kind(b: &Body, v: usize) -> usize { b.scope[v + 1] }
 pub fn var_number(b: &Body, v: usize) -> usize { b.scope[v + 2] }
 pub fn var_ty(b: &Body, v: usize) -> u64 { b.scope[v + 3] as u64 }
 
 pub fn scope_mark(b: &Body) -> usize { b.scope.len() }
-pub fn scope_reset(b: &mut Body, mark: usize) uses alloc { cut(&mut b.scope, mark); }
+pub fn scope_reset(b: &mut Body, mark: usize) uses alloc {
+    let n = b.scope_index.len() / 2;
+    if n != 0 && mark == 0 {
+        let empty: Vec<usize> = vec_new();
+        b.scope_index = empty;
+    } else if n != 0 {
+        // Undo insertions in reverse to expose each previous bucket head.
+        let mut i = b.scope.len();
+        while i > mark {
+            i -= SCOPE_CELLS;
+            let slot = scope_slot(b.scope[i], n);
+            b.scope_index[slot] = b.scope_index[n + i / SCOPE_CELLS];
+        }
+    }
+    cut(&mut b.scope, mark);
+}
 // An empty scope for a contract with parameter names of its own. Give the
 // result to `return_scope` afterwards.
 pub fn take_scope(b: &mut Body) -> Vec<usize> uses alloc {
     let mut all: Vec<usize> = vec_new();
     let mut i = 0usize;
     while i < b.scope.len() { cell(&mut all, b.scope[i]); i += 1; }
-    cut(&mut b.scope, 0);
+    scope_reset(&mut b, 0);
     all
 }
 pub fn return_scope(b: &mut Body, all: &[usize]) uses alloc {
-    cut(&mut b.scope, 0);
+    scope_reset(&mut b, 0);
     let mut i = 0usize;
     while i < all.len() { cell(&mut b.scope, all[i]); i += 1; }
+    if all.len() > SMALL_SCOPE * SCOPE_CELLS { index_scope(&mut b); }
+}
+
+#[test]
+fn large_scopes_restore_shadowed_positions() uses alloc {
+    let mut b = body(fr_state::ctx(0, 0), KIND_FN);
+    bind_local(&mut b, 0, 7);
+    let start = scope_mark(&b);
+    for i in 1usize..100 { bind_local(&mut b, i * 65536, i as u64); }
+    let outer = scope_mark(&b);
+    bind_bound(&mut b, 0, 17, 23);
+    bind_alias(&mut b, usize::MAX, 9);
+    for i in 1usize..200 { bind_synth(&mut b, i * 65536, 11); }
+    assert lookup(&b, 0) == outer + 1 && var_ty(&b, outer) == 23;
+    assert lookup(&b, usize::MAX) == outer + 5 && lookup(&b, 1) == 0;
+    assert lookup(&b, 65536) == outer + 9;
+    let saved = take_scope(&mut b);
+    assert lookup(&b, 0) == 0 && lookup(&b, usize::MAX) == 0;
+    for i in 0usize..80 { bind_poisoned(&mut b, i); }
+    return_scope(&mut b, &saved);
+    assert lookup(&b, 0) == outer + 1 && lookup(&b, 1) == 0;
+    assert lookup(&b, usize::MAX) == outer + 5 && var_number(&b, outer + 4) == 9;
+    scope_reset(&mut b, outer);
+    assert lookup(&b, 0) == 1 && lookup(&b, usize::MAX) == 0;
+    for i in 1usize..100 { assert lookup(&b, i * 65536) == 4 * i + 1; }
+    scope_reset(&mut b, start);
+    assert lookup(&b, 65536) == 0 && var_number(&b, 0) == 7;
 }
 
 // ---- Blocks ----------------------------------------------------------------

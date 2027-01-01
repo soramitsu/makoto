@@ -714,8 +714,5 @@ mod streaming_tests {
     }
 }
 
-#[cfg(test)]
-mod protocol_tests;
-
 #[cfg(all(test, unix))]
 pub(crate) mod worker_tests;

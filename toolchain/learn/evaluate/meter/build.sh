@@ -19,7 +19,8 @@ verify() {
         exit 1
     fi
 }
-cp -R "$host/src" "$tmp/src"
+mkdir "$tmp/src"
+cp "$host/src/"*.mkt "$tmp/src/"
 set -- compiler statements expr storage scan modules symbols tokens number emit lex
 sh "$host/input.sh" "$tmp/src" "$@" > "$tmp/input"
 baseline=297a8a21704a8e1591d2d9aa111ac4c23e1fd89e791e334254cb50c2cac3c2d2

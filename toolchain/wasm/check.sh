@@ -5,11 +5,11 @@
 #   check.sh --programs DIRECTORY  (programs that build.sh already built)
 # Run it with makoto-checked too, which also checks indexes and contracts.
 # The expected values are those of the WebAssembly specification, of
-# crates/kamotsu/tests/generator.rs and of kamotsu from revision 48cecfbf.
+# the Rust generator tests and of kamotsu from revision 48cecfbf.
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 here=$root/toolchain/wasm
-fixture=$root/crates/kamotsu/tests/fixtures/generator/copy.wasm
+fixture=$here/copy.wasm
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/wasm-check.XXXXXXXX")
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
@@ -103,7 +103,10 @@ chmod 640 "$p/src/out.mkt"
 refuses 'generated source src/out.mkt differs from the pinned generator output; run kamotsu generate' generate "$p" --check
 says 'reproduced 1 generated sources, updated 1' generate "$p"
 same "$p/src/out.mkt" "$tmp/source" "a changed output was kept"
-case $(ls -l "$p/src/out.mkt") in -rw-r-----*) ;; *) fail "the mode of an output changed" ;; esac
+case $(uname -s) in
+    MINGW*|MSYS*|CYGWIN*) echo "wasm: the mode of a replaced output was NOT RUN on Windows, where chmod changes nothing" ;;
+    *) case $(ls -l "$p/src/out.mkt") in -rw-r-----*) ;; *) fail "the mode of an output changed" ;; esac ;;
+esac
 
 # Both pins
 echo changed > "$p/input.txt"

@@ -10,20 +10,23 @@ on any generated list stops the run.
 
 ## Reproduce
 
-Use a frozen checkout on macOS, Linux or WSL with Lean 4.30.0,
-`leanchecker`, Rust and the locked Cargo dependencies available offline.
-Run from the repository root. Each `--work` directory must be new.
+Use a frozen checkout on macOS, Linux or WSL with Lean 4.30.0, `leanchecker`
+and a C11 compiler. Run from the repository root. Each `--work` directory
+must be new.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc --bins
-export KAMOTSU="$PWD/target/release/kamotsu"
+sh toolchain/bootstrap.sh --snapshot
+export MAKOTO_SEED="$PWD/target/toolchain/makoto-seed"
+tools=$(mktemp -d)/tools
+sh toolchain/driver/build.sh "$MAKOTO_SEED" "$tools"
+export KAMOTSU="$tools/bin/kamotsu"
 audit=formal/lean/audit/S1
 pkg=$(mktemp -d)
 cp -R formal/native/s1_goals/src formal/native/s1_goals/Kamotsu.toml "$pkg/"
 "$KAMOTSU" --package "$pkg" build
 "$pkg/target/debug/s1_goals" --controls formal/native/s1_goals/controls.json
 sh "$audit/real_goals.sh" --work /tmp/s1-acceptance \
-  --suite acceptance --makotoc target/release/makotoc --print-controls --declarations --require-all
+  --suite acceptance --makotoc "$tools/bin/makotoc" --print-controls --declarations --require-all
 ```
 
 The standalone controls check six accepted reports or release verdicts
@@ -45,7 +48,7 @@ Core emission. This uses the library package, never `examples/norito`.
 ```sh
 python3 -B libraries/checkout.py --export-release norito /tmp/s1-pins
 sh "$audit/real_goals.sh" --work /tmp/s1-archive \
-  --suite archive --makotoc target/release/makotoc --libraries /tmp/s1-pins \
+  --suite archive --makotoc target/makoto/bin/makotoc --libraries /tmp/s1-pins \
   --print-controls --declarations --require-all
 ```
 
@@ -58,7 +61,7 @@ Omit both input options to run without a release packet.
 
 ```sh
 sh "$audit/real_goals.sh" --work /tmp/s1-windows \
-  --suite windows-reader --makotoc target/release/makotoc --print-controls --declarations --require-all \
+  --suite windows-reader --makotoc target/makoto/bin/makotoc --print-controls --declarations --require-all \
   --windows-inputs "$CONSOLE_INPUTS" --reader-inputs "$READER_INPUTS"
 ```
 
@@ -72,7 +75,7 @@ make those refusals fail the command.
 
 ```sh
 sh "$audit/real_goals.sh" --work /tmp/s1-releases \
-  --suite windows-release --makotoc target/release/makotoc --print-controls --declarations \
+  --suite windows-release --makotoc target/makoto/bin/makotoc --print-controls --declarations \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
@@ -270,7 +273,7 @@ compiler build throughout.
 
 ```sh
 audit=formal/lean/audit/S1
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$audit/windows_host.sh" --work /tmp/s1-host \
   --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package \
   --reviewed "$REVIEWED" --provider "$PROVIDER"

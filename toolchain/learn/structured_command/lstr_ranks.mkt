@@ -1,0 +1,116 @@
+// General models in the order of the package command.
+//
+// Interface
+//   search(x, y, b, c, trials, kept, ranked)
+//        every trial for one output, and the numbers of the usable ones
+//        with the best first. Cost and size are those of the text of
+//        lstr_model
+//   lows(b), highs(b)     the ranges of the inputs by the bits of the ends
+//
+// general/general_search measures the text of general/write. The two texts have
+// different sizes, and equal costs are ordered by size, so the usable trials
+// are measured and ordered again here.
+use cert_text::List;
+use model::Models;
+use model::bits;
+use general_search::Config;
+use general_search::Trial;
+use write::Box;
+
+pub fn lows(b: &Box) -> Vec<u64> uses alloc {
+    let all = b.lows;
+    let mut out: Vec<u64> = vec_new();
+    for j in 0usize..b.count { core_types::append(&mut out,bits(all[j])); }
+    out
+}
+
+pub fn highs(b: &Box) -> Vec<u64> uses alloc {
+    let all = b.highs;
+    let mut out: Vec<u64> = vec_new();
+    for j in 0usize..b.count { core_types::append(&mut out,bits(all[j])); }
+    out
+}
+
+fn names(count: usize) -> List uses alloc {
+    let mut out = cert_text::list();
+    for j in 0usize..count {
+        let mut one = cert_text::copy(b"x");
+        cert_text::number(&mut one,j as u64);
+        cert_text::push(&mut out,&one);
+    }
+    out
+}
+
+// The numbers that order usable trials, most important first.
+fn key(t: &Trial, objective: usize, i: usize) -> u64 {
+    let before = if t.validated { t.before_total } else { u64::MAX };
+    let cost = t.cost as u64;
+    let size = t.size as u64;
+    if objective == general_search::ACCURACY {
+        if i == 0 { return t.most; }
+        if i == 1 { return t.total; }
+        if i == 2 { return before; }
+        return if i == 3 { cost } else { size };
+    }
+    let small = objective == general_search::SIZE;
+    if i == 0 { return if small { size } else { cost }; }
+    if i == 1 { return before; }
+    if i == 2 { return t.most; }
+    if i == 3 { return t.total; }
+    if small { cost } else { size }
+}
+
+fn better(a: &Trial, b: &Trial, objective: usize) -> bool {
+    for i in 0usize..5 {
+        let p = key(&a,objective,i);
+        let q = key(&b,objective,i);
+        if p != q { return p < q; }
+    }
+    false
+}
+
+fn equal(kept: &Models, i: usize, k: usize) -> bool {
+    model::same(&kept.cells[model::first(&kept,i)..kept.ends[i]],&kept.cells[model::first(&kept,k)..kept.ends[k]])
+}
+
+pub fn search(x: &[u64], y: &[u64], b: &Box, c: &Config, trials: &mut Vec<Trial>, kept: &mut Models, ranked: &mut Vec<usize>) uses alloc {
+    let mut s = general_search::start();
+    let from = trials.len();
+    general_search::run(&x,&y,&b,&c,&mut s,&mut trials,&mut kept);
+    let features = names(b.count);
+    let low = lows(&b);
+    let high = highs(&b);
+    let begin = ranked.len();
+    for n in from..trials.len() {
+        let mut t = trials[n];
+        let at = model::first(&kept,t.model);
+        if kept.ends[t.model] == at { continue; }
+        let code = lstr_model::emit(&kept.cells[at..kept.ends[t.model]],&features,&low,&high,b.low,b.high,b"v");
+        t.outcome = general_search::UNSAFE;
+        if !code.good { trials[n] = t; continue; }
+        let score = model::score(&kept.cells[at..kept.ends[t.model]],&x,&y,b.count,b.low,b.high);
+        assert score.valid;
+        t.cost = code.cost;
+        t.size = code.statements.len()+code.value.len();
+        t.most = score.most;
+        t.total = score.total;
+        t.exact = score.exact;
+        t.outcome = if score.most > c.error as u64 { general_search::OVER_BUDGET } else { general_search::RANKED };
+        for i in begin..ranked.len() {
+            let other = trials[ranked[i]];
+            if t.outcome == general_search::RANKED && equal(&kept,other.model,t.model) { t.outcome = general_search::DUPLICATE; }
+        }
+        trials[n] = t;
+        if t.outcome != general_search::RANKED { continue; }
+        // Equal ones keep the order of their trials.
+        core_types::append_index(&mut ranked,n);
+        let mut place = ranked.len()-1;
+        while place > begin {
+            let other = trials[ranked[place-1]];
+            if !better(&t,&other,c.objective) { break; }
+            ranked[place] = ranked[place-1];
+            place -= 1;
+        }
+        ranked[place] = n;
+    }
+}

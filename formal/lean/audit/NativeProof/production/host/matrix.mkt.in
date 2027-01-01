@@ -1,0 +1,118 @@
+// Run `check` of np_kernel, or of a changed copy, on signed matrices.
+//   matrix INPUT COPY    one line ROWS/CELLS/WEIGHTS for a matrix, with ;
+//                        between its rows
+// host_matrix.sh appends `checked`, which calls the numbered copy.
+// np_audited is recorder.mkt here.
+// Prints the recorded call, `reject` or `limit`. A record of a branch holds
+// one width for all its rows, so a matrix with unequal rows has no form
+// here and ends the program.
+use np_audited::Kernel;
+use np_audited::recorder;
+use np_rows::Branches;
+use np_rows::add_cell;
+use np_rows::no_branches;
+use np_rows::open_branch;
+use ob_term::push;
+use std::byte_fields::column;
+use std::byte_fields::line;
+use std::byte_fields::separated;
+use std::bytes::copy;
+use std::decimal::canonical_i128;
+use std::decimal::canonical_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+// The cells of one row. Returns its width.
+fn row(b: &mut Branches, text: &[u8]) -> Option<usize> uses alloc {
+    let mut n = 0usize;
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let part = separated(&text,p,44)?;
+        let v = canonical_i128(&text[p..part.end])?;
+        add_cell(&mut b,v);
+        n += 1;
+        if part.next <= p { return None; }
+        p = part.next;
+    }
+    Some(n)
+}
+
+fn count(text: &[u8]) -> usize {
+    if text.len() == 0 { return 0; }
+    let mut n = 1usize;
+    for i in 0usize..text.len() { if text[i] == 44 { n += 1; } }
+    n
+}
+
+fn matrix(b: &mut Branches, rows: usize, text: &[u8]) -> Option<()> uses alloc {
+    if rows == 0 { open_branch(&mut b,0,0); return Some(()); }
+    let first = separated(&text,0,59)?;
+    let columns = count(&text[0..first.end]);
+    open_branch(&mut b,rows,columns);
+    let mut p = 0usize;
+    for r in 0usize..rows {
+        let part = separated(&text,p,59)?;
+        let n = row(&mut b,&text[p..part.end])?;
+        if n != columns { return None; }
+        p = part.next;
+    }
+    if p != text.len() { return None; }
+    Some(())
+}
+
+fn weights(text: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let part = separated(&text,p,44)?;
+        let w = canonical_u64(&text[p..part.end])?;
+        push(&mut out,w);
+        if part.next <= p { return None; }
+        p = part.next;
+    }
+    Some(out)
+}
+
+fn one(which: u64, record: &[u8]) -> Option<()> uses alloc, io {
+    let a = column(&record,0,47)?;
+    let c = column(&record,1,47)?;
+    let w = column(&record,2,47)?;
+    let rows = canonical_u64(&record[a.start..a.end])?;
+    let mut b = no_branches();
+    matrix(&mut b,rows as usize,&record[c.start..c.end])?;
+    let chosen = weights(&record[w.start..w.end])?;
+    let mut k = recorder();
+    let answer = checked(which,&mut k,&b,&chosen);
+    if answer == np_audited::ACCEPTED && k.calls == 1 { print_bytes(&k.line); }
+    else if answer == np_audited::REJECTED && k.calls == 0 { print_bytes(b"reject"); }
+    else if answer == np_audited::INCONCLUSIVE && k.calls == 0 { print_bytes(b"limit"); }
+    else { print_bytes(b"invalid call"); }
+    print_bytes(b"\n");
+    Some(())
+}
+
+fn run() -> Option<()> uses env, fs, alloc, io {
+    let text = read_argument(1,16777216)?;
+    let copy_number = path_argument(2)?;
+    let which = canonical_u64(&copy_number)?;
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let l = line(&text,p)?;
+        let record = copy(&text[p..l.end])?;
+        one(which,&record)?;
+        if l.next <= p { return None; }
+        p = l.next;
+    }
+    Some(())
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let done = run();
+    match done { Some(_) => 0, None => { eprint_bytes(b"matrix: input without a form\n"); 1 }, }
+}

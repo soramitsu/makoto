@@ -49,7 +49,7 @@ fn object(target: usize, mark: &[u8]) -> Vec<u8> uses alloc {
 fn loader_text() -> Vec<u8> uses alloc {
     let own = root();
     let head = fill(b"#!/bin/sh\n[ \"$1\" = --inhibit-cache ] || exit 9\nshift\nroot={}\necho \"$LC_ALL $SOURCE_DATE_EPOCH ${HOME-none} $PWD\" >> \"$root/settings\"\n",&own,b"",b"");
-    let rest = b"if [ \"$1\" = --list ]; then\n    [ ! -f \"$root/stop\" ] || exit 3\n    [ ! -f \"$root/list\" ] || exec cat \"$root/list\"\n    printf '\\tlinux-vdso.so.1 (0x00007fff)\\n\\tlibx.so.1 => %s/usr/lib/libx.so (0x00ff)\\n' \"$root\"\n    exit 0\nfi\nexec \"$@\"\n";
+    let rest = b"if [ \"$1\" = --list ]; then\n    [ ! -f \"$root/stop\" ] || exit 3\n    case \"$2\" in *ld.lld) [ ! -f \"$root/stop-lld\" ] || exit 3 ;; esac\n    [ ! -f \"$root/list\" ] || exec cat \"$root/list\"\n    printf '\\tlinux-vdso.so.1 (0x00007fff)\\n\\tlibx.so.1 => %s/usr/lib/libx.so (0x00ff)\\n' \"$root\"\n    exit 0\nfi\nexec \"$@\"\n";
     fill(b"{}{}",&head,&rest,b"")
 }
 
@@ -59,7 +59,7 @@ fn clang_text(target: usize, more: &[u8]) -> Vec<u8> uses alloc {
     let own = root();
     let name = architecture(target);
     let head = fill(b"#!/bin/sh\nroot={}\nmusl={}-linux-musl\necho \"clang $*\" >> \"$root/log\"\n",&own,&name,b"");
-    let body = b"case \"$*\" in\n*--version) echo 'Debian clang version 19.1.7'; echo /usr/bin; exit 0 ;;\n*' -x c -') cat > \"$root/probe\"\n    printf 'program.o: - %s/usr/lib/llvm-19/lib/clang/19/include/stddef.h \\\\\\n  %s/usr/include/%s/stdio.h\\n' \"$root\" \"$root\" \"$musl\"\n    exit 0 ;;\nesac\nlast= out= report= name= list= own=clang-include system=musl-include\nfor word; do\n    case \"$last\" in -o) out=$word ;; -MF) report=$word ;; esac\n    case \"$word\" in *.c|*.S) name=$word ;; -M) list=1 own=$root/usr/lib/llvm-19/lib/clang/19/include system=$root/usr/include/$musl ;; esac\n    last=$word\ndone\ncase \"$name\" in program.c) files=\"$own/stddef.h $system/stdio.h\" ;; *.S) files= ;; *) files=\"./rt_abi.h $system/stdio.h $system/unistd.h\" ;; esac\ncase \"$*\" in *-DMK_OPENSSL*|*-DMK_TLS*) files=\"$files $own/stddef.h\" ;; esac\n[ ! -d host-libs ] || files=\"$files host-libs/openssl/include/openssl/ssl.h\"\nif [ -n \"$list\" ]; then echo \"program.o: $name $files\"; exit 0; fi\n[ -z \"$report\" ] || echo \"program.o: $name $files\" > \"$report\"\ncat \"$root/unit\" > \"$out\"\n";
+    let body = b"case \"$*\" in\n*--version) echo 'Debian clang version 19.1.7'; echo /usr/bin; exit 0 ;;\n*' -x c -') cat > \"$root/probe\"\n    printf 'program.o: - %s/usr/lib/llvm-19/lib/clang/19/include/stddef.h \\\\\\n  %s/usr/include/%s/stdio.h\\n' \"$root\" \"$root\" \"$musl\"\n    exit 0 ;;\nesac\nlast= out= report= name= list= own=clang-include system=musl-include\nfor word; do\n    case \"$last\" in -o) out=$word ;; -MF) report=$word ;; esac\n    case \"$word\" in *.c|*.S) name=$word ;; -M) list=1 own=$root/usr/lib/llvm-19/lib/clang/19/include system=$root/usr/include/$musl ;; esac\n    last=$word\ndone\ncase \"$name\" in program.c) files=\"$own/stddef.h $system/stdio.h\" ;; *.S) files= ;; static.c) files=\"./mimalloc.h $system/stdio.h $system/unistd.h\" ;; *) files=\"./rt_abi.h $system/stdio.h $system/unistd.h\" ;; esac\ncase \"$*\" in *-DMK_OPENSSL*|*-DMK_TLS*) files=\"$files $own/stddef.h\" ;; esac\n[ ! -d host-libs ] || files=\"$files host-libs/openssl/include/openssl/ssl.h\"\nif [ -n \"$list\" ]; then echo \"program.o: $name $files\"; exit 0; fi\n[ -z \"$report\" ] || echo \"program.o: $name $files\" > \"$report\"\ncat \"$root/unit\" > \"$out\"\n";
     fill(b"{}{}{}",&head,&more,&body)
 }
 
@@ -374,6 +374,34 @@ fn linked_as(report: &[u8]) -> bool uses alloc {
     rc_linux::link_inputs(&report,&names)
 }
 
+// The report of a linker that read these files, against the staged ones.
+fn read_as_linked(names: &[u8], staged: &[u8]) -> bool uses alloc {
+    let mut text = fill(b"program: {}\n",&names,b"",b"");
+    let mut i = 0usize;
+    while i < 40 decreases 40-i {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { break; }
+        let rule = fill(b"\n{}:\n",&name,b"",b"");
+        put(&mut text,&rule);
+        i += 1;
+    }
+    let mut all = cert_text::list();
+    rc_linux::listing(&mut all,&staged);
+    rc_linux::link_inputs(&text,&all)
+}
+
+#[test]
+fn the_linker_reads_the_archives_of_the_provider_and_no_others() uses alloc {
+    let own = b"crt1.o crti.o program.o libc.a builtins.a crtn.o";
+    let both = fill(b"{} host-libs/openssl/lib/libssl.a host-libs/openssl/lib/libcrypto.a",&own,b"",b"");
+    assert read_as_linked(&both,&both) && read_as_linked(&own,&own);
+    // One that the recipe does not link, one that was not read, and one of
+    // the system in its place.
+    assert !read_as_linked(&both,&own) && !read_as_linked(&own,&both);
+    let other = fill(b"{} host-libs/openssl/lib/libssl.a /usr/lib/libcrypto.a",&own,b"",b"");
+    assert !read_as_linked(&other,&both);
+}
+
 #[test]
 fn the_linker_report_names_exactly_the_staged_inputs() uses alloc {
     let first = b"program: \\\n crt1.o \\\n crti.o \\\n program.o \\\n libc.a \\\n builtins.a \\\n crtn.o\n";
@@ -397,8 +425,16 @@ fn the_linker_report_names_exactly_the_staged_inputs() uses alloc {
     // Another target, a rule that is none, and bytes that are no text.
     let target = fill(b"program.o:{}{}",&first[8..first.len()],&rules,b"");
     assert !linked_as(&target);
+    let another = fill(b"another:{}{}",&first[8..first.len()],&rules,b"");
+    assert !linked_as(&another);
     let line = fill(b"{}{}crtn.o\n",&first,&rules,b"");
     assert !linked_as(&line);
+    // As many rules as inputs: one without its colon, and one twice in the
+    // place of another.
+    let open = fill(b"{}{}",&first,b"\ncrt1.o:\n\ncrti.o:\n\nprogram.o:\n\nlibc.a:\n\nbuiltins.a:\n\ncrtn.o;\n",b"");
+    assert !linked_as(&open);
+    let doubled = fill(b"{}{}",&first,b"\ncrt1.o:\n\ncrti.o:\n\nprogram.o:\n\nlibc.a:\n\nbuiltins.a:\n\ncrt1.o:\n",b"");
+    assert !linked_as(&doubled);
     let bytes = fill(b"{}{}{}",&first,&rules,b"\xff:\n");
     assert !linked_as(&bytes) && !linked_as(b"");
     let wide = fill(b"{}{}",b"program:\tcrt1.o crti.o\r program.o libc.a builtins.a crtn.o",&rules,b"");
@@ -449,16 +485,14 @@ fn commands_name_only_staged_files() uses alloc {
         assert is(&services,&line);
         let link = rc_linux::link_words(target,b"",b"");
         let expected = linking(target,b"",b"");
-        let mut i = 0usize;
         // The words matter, not the space between them.
-        while true {
-            let word = cert_text::word(&expected,i);
-            let made = cert_text::word(&link,i);
-            assert is(&word,&made) && !rc_base::starts(&word,b"-l");
-            if word.len() == 0 { break; }
-            i += 1;
-        }
-        assert i == 25;
+        let mut made = cert_value::new();
+        let root = cert_value::table(&mut made);
+        rc_linux::put_words(&mut made,root,b"link",&link);
+        let shown = cert_value::canonical(&made,root);
+        let all = array(&expected);
+        let whole = fill(b"{\"link\":{}}",&all,b"",b"");
+        assert is(&shown,&whole) && !cert_text::has(&link,b" -l");
         for p in 0usize..2 {
             let lines = unit_lines(target,p == 1);
             let needs = if p == 1 { 7u64 } else { 1u64 };
@@ -624,6 +658,9 @@ fn a_tool_loads_only_libraries_of_the_system() uses alloc,env,fs {
     let missing = line(b"usr/lib/none.so");
     assert loads(b"",b"") && loads(b"\tlinux-vdso.so.1 (0x1)\n",b"") && loads(&outside,b"") && loads(&missing,b"");
     assert loads(b"\tx.so.1 => not found\n",b"") && loads(b"\tx.so.1 => a.so (0x1)\n",b"") && loads(b"\tstatically linked\n",b"") && loads(b"\xff",b"");
+    // Every byte of the report is text, also in a name that is not used.
+    let foreign = fill(b"\t\xff.so => {}/usr/lib/a.so (0x1)\n",&own,b"",b"");
+    assert loads(&foreign,b"");
     for i in 0usize..4 {
         let ending = cert_text::line(b"(0x)\n(0x1g)\n(0x1\n(0x1) more",i);
         let bad = fill(b"{}\ty.so => {}/lib/b.so {}\n",&first,&own,&ending);
@@ -681,6 +718,8 @@ fn a_tool_names_its_version_in_one_plain_line() uses alloc,env,fs,time {
     assert version(&clang,b"echo 'gcc version 20'; echo 'clang version 20'; exit 0\n",b"C0710",&words);
     assert version(&clang,b"echo 'clang version 20 /opt'; exit 0\n",b"C0710",&words);
     assert version(&clang,b"printf 'clang version 20 \\303\\251\\n'; exit 0\n",b"C0710",&words);
+    // Bytes that are no text are refused on every line.
+    assert version(&clang,b"printf 'clang version 20\\n\\377\\n'; exit 0\n",b"C0710",&words);
     assert version(&lld,b"exit 0\n",b"C0710",&words);
     assert version(&lld,b"echo LLD 19; exit 4\n",b"C0710",b"could not identify the selected Linux native tool");
     let _swept = rc_stand_in_test::clear();
@@ -705,6 +744,7 @@ fn linked_clang(name: &[u8]) -> bool uses alloc,fs {
 fn clang_has_one_versioned_directory() uses alloc,env,fs {
     assert rc_stand_in_test::clear() && resource(b"");
     assert linked_clang(b"usr/lib/llvm-19/bin/clang") && resource(b"");
+    assert rc_stand_in_test::save_named(b"usr/lib/llvm-19/lib/clang/18/include/other.h") && resource(b"");
     assert rc_stand_in_test::save_named(b"usr/lib/llvm-19/lib/clang/19/include/stddef.h usr/lib/llvm-19/lib/clang/18/include/other.h");
     assert resource(b"usr/lib/llvm-19/lib/clang/19");
     // A second one that holds the header, or a header that is a directory.
@@ -753,6 +793,9 @@ fn the_headers_of_the_prelude_are_measured() uses alloc,env,fs,time {
     assert collected(b"exit 3\n",b"C0710",&none) && collected(b"echo 'program.o: -'; exit 0\n",b"C0710",&none);
     assert collected(b"echo 'other.o: -'; exit 0\n",b"C0712",b"unrecognized compiler dependency inventory");
     assert collected(b"echo 'program.o: - /elsewhere/x.h'; exit 0\n",b"C0710",b"a Linux native header is outside the selected sysroot");
+    let invalid = b"invalid Linux native header name";
+    assert collected(b"echo \"program.o: - $root/usr/include/$musl/../x.h\"; exit 0\n",b"C0710",&invalid);
+    assert collected(b"echo \"program.o: - $root/usr/lib/llvm-19/lib/clang/19/include/a/../../x.h\"; exit 0\n",b"C0710",&invalid);
     let path = at(b"usr/include/aarch64-linux-musl/none.h");
     let words = fill(b"cannot read Linux native input {}",&path,b"",b"");
     assert collected(b"echo \"program.o: - $root/usr/include/$musl/none.h\"; exit 0\n",b"C0710",&words);
@@ -788,14 +831,14 @@ fn a_measurement_is_made_of_the_whole_system() uses alloc,env,fs,time {
         let mut other = cert_value::new();
         let want = recipe(&mut other,target,b"");
         assert r != NONE && diag::count(&list) == 0 && same_text(&d,r,&other,want);
-        for i in 0usize..12 { assert unmeasured(target,i); }
+        for i in 0usize..14 { assert unmeasured(target,i); }
     }
     let _swept = rc_stand_in_test::clear();
 }
 
 // One thing that is missing on a Linux system.
 fn unmeasured(target: usize, act: usize) -> bool uses alloc,env,fs,time {
-    let chosen = if act > 8 { act-9 } else { 9usize };
+    let chosen = if act > 8 && act < 12 { act-9 } else { 9usize };
     let more = cert_text::line(b"case \"$*\" in *' -x c -') exit 1 ;; esac\ncase \"$*\" in *-config?--version) exit 1 ;; esac\ncase \"$*\" in --version) exit 1 ;; esac",chosen);
     let whole = fill(b"{}\n",&more,b"",b"");
     if !system(target,&whole) { return false; }
@@ -820,7 +863,16 @@ fn unmeasured(target: usize, act: usize) -> bool uses alloc,env,fs,time {
     }
     if act == 8 { put(&mut words,b"this toolchain does not carry the source of its ELF inspector"); }
     if act == 9 { put(&mut words,b"could not inventory Linux Clang and musl headers"); }
-    if act > 9 { put(&mut words,b"could not identify the selected Linux native tool"); }
+    if act > 9 && act < 12 { put(&mut words,b"could not identify the selected Linux native tool"); }
+    // The second tool alone, and a library that is listed and no file.
+    if act == 12 { let _made = save(b"stop-lld",b"",0o644); put(&mut words,b"could not identify libraries loaded by the Linux native tool"); }
+    if act == 13 {
+        let _gone = rc_stand_in_test::gone(b"usr/lib/libx.so");
+        let _made = save(b"usr/lib/libx.so/file",b"",0o644);
+        let path = at(b"usr/lib/libx.so");
+        let own = fill(b"cannot read Linux native input {}",&path,b"",b"");
+        put(&mut words,&own);
+    }
     let mut d = cert_value::new();
     let mut list = diag::diagnostics();
     rc_linux::measure(&mut d,target,&o,&mut list) == NONE && once(&list,b"C0710",&words)
@@ -948,7 +1000,7 @@ fn a_program_takes_two_commands() uses alloc,env,fs,time {
         let link = linking(target,b"",b"");
         let own = root();
         // The loader takes its own argument and the name of the tool.
-        let skip = own.len()+32;
+        let skip = own.len()+31;
         let text = fill(b"clang {}\nld.lld {}\n",&compile[skip..compile.len()],&link[skip+1..link.len()],b"");
         assert logged(&text);
         // Needs without the runtime are those of a program without needs.
@@ -986,7 +1038,7 @@ fn a_runtime_is_built_from_its_own_copies() uses alloc,env,fs,time {
         assert made.good && diag::count(&list) == 0 && rc_stand_in_test::entries(b"out") == 1;
         assert find(&d,r,b"host") == NONE;
         let own = root();
-        let skip = own.len()+32;
+        let skip = own.len()+31;
         let line = program_line(target);
         let mut text = fill(b"clang {}\n",&line[skip..line.len()],b"",b"");
         let units = unit_lines(target,provider);
@@ -1044,8 +1096,12 @@ fn a_build_has_one_runtime_and_no_sanitizer() uses alloc,env,fs,time {
         let mut needs = 1u64;
         let mut sanitizer = rc_macos::NO_SANITIZER;
         let source = rc_base::either(k == 0,b"#include \"other.h\"\n",&PROGRAM);
-        let all = b"unsupported compiler input in generated C\nthe static Linux recipe cannot run a sanitizer build or reuse a release runtime\nthe static Linux recipe cannot run a sanitizer build or reuse a release runtime\nthe Linux runtime requirements differ from the measured inputs\nthe Linux services recipe requires only the embedded host runtime\na Linux native tool or loaded library changed after recipe selection";
-        let words = cert_text::line(&all,k);
+        let all = b"unsupported compiler input in generated C\nthe static Linux recipe cannot run a sanitizer build or reuse a release runtime\nthe static Linux recipe cannot run a sanitizer build or reuse a release runtime\nthe Linux runtime requirements differ from the measured inputs\nthe Linux services recipe requires only the embedded host runtime";
+        // With its own runtime a build gets as far as the tools, which are not there.
+        let line = cert_text::line(&all,k);
+        let missing = fill(b"cannot read Linux native input {}",&rc_linux::CLANG,b"",b"");
+        let words = rc_base::either(k == 5,&missing,&line);
+        let code = rc_base::either(k == 5,b"C0710",b"C0712");
         if k == 1 { sanitizer = rc_macos::ADDRESS; }
         if k == 2 { assert rc_linux::attach(&mut d,r,h,false,&o,&mut list); used = h; }
         if k == 3 { used = h; needs = 3; }
@@ -1056,7 +1112,7 @@ fn a_build_has_one_runtime_and_no_sanitizer() uses alloc,env,fs,time {
         }
         if k == 5 { used = h; }
         let made = rc_linux::build(&d,r,used,needs,&source,&o,&out,sanitizer,&mut list);
-        assert !made.good && once(&list,b"C0712",&words) && !host::present(&out);
+        assert !made.good && once(&list,&code,&words) && !host::present(&out);
     }
     let _swept = rc_stand_in_test::clear();
 }
@@ -1118,6 +1174,9 @@ fn refuses(runtime: bool, act: usize, more: &[u8], code: &[u8], words: &[u8]) ->
         if act == 21 { cert_value::put_text(&mut d,logical,b"musl-include/other.h",&made); }
     }
     if act == 22 { good = save(b"usr/include/aarch64-linux-musl/unistd.h",b"changed",0o644); }
+    if act == 25 { good = rc_stand_in_test::gone(b"usr/lib/llvm-19/bin/clang"); }
+    if act == 26 { good = rc_stand_in_test::gone(b"usr/bin/ld.lld"); }
+    if act == 27 { good = rc_stand_in_test::gone(b"usr/lib/libx.so"); }
     if !good { return false; }
     let out = at(b"out");
     let left_out = rc_base::either(act == 23,b"runtime/host_net.c",b"");
@@ -1138,6 +1197,13 @@ fn a_changed_tool_or_library_stops_the_build() uses alloc,env,fs,time {
     assert refuses(false,1,b"",b"C0710",b"the Linux native recipe requires an empty system loader preload configuration");
     assert refuses(false,2,b"",b"C0712",&CHANGED) && refuses(false,3,b"",b"C0712",&CHANGED);
     assert refuses(false,4,b"",b"C0712",&CHANGED) && refuses(false,5,b"",b"C0712",&CHANGED);
+    for i in 0usize..3 {
+        let library = at(b"usr/lib/libx.so");
+        let tool = rc_base::either(i == 0,&rc_linux::CLANG,&rc_linux::LLD);
+        let path = rc_base::either(i < 2,&tool,&library);
+        let words = fill(b"cannot read Linux native input {}",&path,b"",b"");
+        assert refuses(false,25+i,b"",b"C0710",&words);
+    }
     assert refuses(false,6,b"",b"C0710",b"unrecognized Linux tool loader inventory");
     assert refuses(false,7,b"",b"C0711",b"could not create artifact directory");
     let _swept = rc_stand_in_test::clear();
@@ -1172,7 +1238,7 @@ fn every_step_of_a_link_can_be_refused() uses alloc,env,fs,time {
     assert refuses(false,0,b"case \"$*\" in *libc.a*) exit 0 ;; esac\n",b"C0711",b"could not read the Linux linker dependency inventory");
     assert refuses(false,0,b"case \"$*\" in *libc.a*) echo 'program: /usr/lib/libc.a' > link.d; exit 0 ;; esac\n",b"C0712",&LINKED);
     assert refuses(false,0,b"case \"$*\" in *libc.a*) { echo 'program: crt1.o crti.o program.o libc.a builtins.a crtn.o'; printf '%s:\\n' crt1.o crti.o program.o libc.a builtins.a crtn.o; } > link.d; exit 0 ;; esac\n",b"C0711",b"could not read the linked Linux executable");
-    assert refuses(false,0,b"case \"$*\" in *libc.a*) echo text > \"$root/image\" ;; esac\n",b"C0713",b"not a little-endian ELF64 executable");
+    assert refuses(false,0,b"case \"$*\" in *libc.a*) cat \"$root/unit\" > \"$root/image\" ;; esac\n",b"C0713",b"expected a little-endian ELF64 Linux executable");
     // Something else has the name of the program.
     let image = rc_elf_test::image(rc_elf::AARCH64);
     let made = cert_digest::of(b"artifact",&image);
@@ -1217,5 +1283,24 @@ fn a_changed_archive_of_the_provider_is_not_linked() uses alloc,env,fs,time {
     let made = rc_linux::build(&d,r,h,7,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
     assert !made.good && rc_stand_in_test::entries(b"out") == 0;
     assert once_about(&list,b"C0712",b"lib/libssl.a of the openssl library in {} changed after it was measured",b"provider");
+    let _swept = rc_stand_in_test::clear();
+}
+
+// The refusal names the variant of a unit, not only its file.
+#[test]
+fn a_unit_is_named_with_its_library() uses alloc,env,fs,time {
+    let target = LINUX_ARM64;
+    let more = b"case \"$*\" in *' -MD '*host_net.c*) exit 3 ;; esac\n";
+    assert system(target,&more) && rc_stand_in_test::provider(b"provider",target,b"one");
+    let o = rc_stand_in_test::carried();
+    let mut d = cert_value::new();
+    let r = recipe(&mut d,target,&more);
+    let mut list = diag::diagnostics();
+    let h = rc_host::empty(&mut d);
+    let place = at(b"provider");
+    assert rc_provider::measure_at(&mut d,h,&place,target,b"",&o,&mut list) && rc_linux::inventory(&mut d,r,h,7,&o,&mut list);
+    let out = at(b"out");
+    let made = rc_linux::build(&d,r,h,7,&PROGRAM,&o,&out,rc_macos::NO_SANITIZER,&mut list);
+    assert !made.good && once(&list,b"C0712",b"could not compile host_net.c -DMK_TLS") && rc_stand_in_test::entries(b"out") == 0;
     let _swept = rc_stand_in_test::clear();
 }

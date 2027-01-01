@@ -1,0 +1,1208 @@
+// The differences between the surfaces of two versions of a package
+// (kotowari/05, 2.5).
+//
+// A difference that every user can see breaks the interface. One that lies in
+// a hidden part, or for which there is no rule, leaves the question open.
+// Everything else that differs becomes a request, which asks for a proof that
+// the two meanings agree.
+//
+// Interface
+//   compare(a, x, b, y)   the surface x of the program a, and y of b
+//   order(l, width)       the rows of `width` texts of a list, ascending
+//   add(l, ...)           one difference
+use cert_text::List;
+use cert_text::cell;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::push;
+use cert_text::put;
+use dr_compat_surface::Surface;
+use dr_compat_surface::at;
+use dr_compat_surface::atom;
+use dr_compat_surface::count;
+use dr_compat_surface::is;
+use dr_compat_surface::open;
+use fr_state::Env;
+use fr_state::h;
+use fr_state::word;
+use image::Image;
+
+// A difference has the owner, the module, the name and the kind of its
+// declaration, the rule, and what the old and the new version say. One that
+// leaves the question open also has the reason.
+pub const BREAK: usize = 7;
+pub const UNKNOWN: usize = 8;
+// A request has the owner, the module, the name and the kind, the path within
+// the declaration or nothing, and the two subjects of ob_compat.
+pub const REQUEST: usize = 7;
+
+pub struct Delta { pub breaks: List, pub unknown: List, pub requests: List }
+
+pub struct Key { pub owner: Vec<u8>, pub module: Vec<u8>, pub name: Vec<u8>, pub kind: Vec<u8> }
+
+pub fn key(owner: &[u8], module: &[u8], name: &[u8], kind: &[u8]) -> Key uses alloc {
+    let a = cert_text::copy(&owner);
+    let b = cert_text::copy(&module);
+    let c = cert_text::copy(&name);
+    let d = cert_text::copy(&kind);
+    Key { owner: a, module: b, name: c, kind: d }
+}
+
+pub fn add(o: &mut Delta, k: &Key, rule: &[u8], was: &[u8], now: &[u8], reason: &[u8]) uses alloc {
+    if reason.len() == 0 { row(&mut o.breaks, &k, &rule, &was, &now); return; }
+    row(&mut o.unknown, &k, &rule, &was, &now);
+    push(&mut o.unknown, &reason);
+}
+fn row(l: &mut List, k: &Key, rule: &[u8], was: &[u8], now: &[u8]) uses alloc {
+    push(&mut l, &k.owner);
+    push(&mut l, &k.module);
+    push(&mut l, &k.name);
+    push(&mut l, &k.kind);
+    push(&mut l, &rule);
+    push(&mut l, &was);
+    push(&mut l, &now);
+}
+
+pub fn order(l: &List, width: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..cert_text::entries(&l) / width { cell(&mut out, i); }
+    let mut size = 1usize;
+    while size < out.len() {
+        let mut next: Vec<usize> = vec_new();
+        let mut from = 0usize;
+        while from < out.len() {
+            let mid = if out.len() - from > size { from + size } else { out.len() };
+            let end = if out.len() - mid > size { mid + size } else { out.len() };
+            let mut i = from;
+            let mut j = mid;
+            while i < mid || j < end {
+                if j == end || (i < mid && row_order(&l, width, out[i], out[j]) <= 0) { cell(&mut next, out[i]); i += 1; }
+                else { cell(&mut next, out[j]); j += 1; }
+            }
+            from = end;
+        }
+        out = next;
+        size = size * 2;
+    }
+    out
+}
+fn row_order(l: &List, width: usize, a: usize, b: usize) -> i32 uses alloc {
+    for k in 0usize..width {
+        let other = entry(&l, b * width + k);
+        let c = cert_text::compare_entry(&l, a * width + k, &other);
+        if c != 0 { return c; }
+    }
+    0
+}
+
+// ---- Types as text ---------------------------------------------------------
+
+fn boxed(e: &Env, s: &Surface, name: &[u8], t: u64, base: bool, out: &mut Vec<u8>) uses alloc {
+    put(&mut out, &name);
+    type_text(&e, &s, image::payload(&e.img, t), base, &mut out);
+    if is(&name, b"[") { put(&mut out, b"]"); } else { put(&mut out, b">"); }
+}
+
+// With `base` a refinement is written as what it refines. The identity of a
+// struct or an enum always stays.
+fn type_text(e: &Env, s: &Surface, t: u64, base: bool, out: &mut Vec<u8>) uses alloc {
+    let k = image::tag(&e.img, t);
+    let v = image::payload(&e.img, t);
+    if k == core_ids::TY_UNIT { put(&mut out, b"()"); return; }
+    if k == core_ids::TY_BOOL { put(&mut out, b"bool"); return; }
+    if k == core_ids::TY_INT { core_types::int_name(v, &mut out); return; }
+    if k == core_ids::TY_BIGINT { put(&mut out, b"BigInt"); return; }
+    if k == core_ids::TY_BIGUINT { put(&mut out, b"BigUint"); return; }
+    if k == core_ids::TY_MATHINT || (k == core_ids::TY_MATHNAT && base) { put(&mut out, b"int"); return; }
+    if k == core_ids::TY_MATHNAT { put(&mut out, b"nat"); return; }
+    if k == core_ids::TY_REFINED && base {
+        type_text(&e, &s, image::get(&e.img, image::payload(&e.img, core_types::type_def(&e.img, v)), core_ids::REFINEDEF_BASE), true, &mut out);
+        return;
+    }
+    if is_nominal(k) {
+        let r = s.types[v as usize];
+        assert r != 0;
+        let kind = dr_compat_surface::kind_word(at(&s, r - 1, dr_compat_surface::KIND));
+        let owner = dr_compat_surface::owner_of(&s, r - 1);
+        let name = dr_compat_surface::full(&e.img, &s, r - 1);
+        let words = fill(b"{} {}/{}", &kind, &owner, &name);
+        put(&mut out, &words);
+        return;
+    }
+    if k == core_ids::TY_ARRAY {
+        put(&mut out, b"[");
+        type_text(&e, &s, image::get(&e.img, v, 0), base, &mut out);
+        put(&mut out, b"; ");
+        cert_text::number(&mut out, image::get(&e.img, v, 1));
+        put(&mut out, b"]");
+        return;
+    }
+    if k == core_ids::TY_MATHMAP {
+        put(&mut out, b"Map<");
+        type_text(&e, &s, image::get(&e.img, v, 0), base, &mut out);
+        put(&mut out, b", ");
+        type_text(&e, &s, image::get(&e.img, v, 1), base, &mut out);
+        put(&mut out, b">");
+        return;
+    }
+    if k == core_ids::TY_SLICE { boxed(&e, &s, b"[", t, base, &mut out); return; }
+    if k == core_ids::TY_OPTION { boxed(&e, &s, b"Option<", t, base, &mut out); return; }
+    if k == core_ids::TY_SEQ { boxed(&e, &s, b"Seq<", t, base, &mut out); return; }
+    if k == core_ids::TY_BOX { boxed(&e, &s, b"Box<", t, base, &mut out); return; }
+    if k == core_ids::TY_VEC { boxed(&e, &s, b"Vec<", t, base, &mut out); return; }
+    if k == core_ids::TY_SHARED { boxed(&e, &s, b"Shared<", t, base, &mut out); return; }
+    if k == core_ids::TY_MUTEX { boxed(&e, &s, b"Mutex<", t, base, &mut out); return; }
+    if k == core_ids::TY_ATOMIC { boxed(&e, &s, b"Atomic<", t, base, &mut out); return; }
+    if k == core_ids::TY_TASK { boxed(&e, &s, b"Task<", t, base, &mut out); return; }
+    assert k == core_ids::TY_MATHSET;
+    boxed(&e, &s, b"Set<", t, base, &mut out);
+}
+fn is_nominal(k: u64) -> bool { k == core_ids::TY_STRUCT || k == core_ids::TY_ENUM || k == core_ids::TY_REFINED }
+fn shown(e: &Env, s: &Surface, t: u64, base: bool) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); type_text(&e, &s, t, base, &mut out); out }
+
+fn hidden(e: &Env, s: &Surface, t: u64) -> bool {
+    let k = image::tag(&e.img, t);
+    let v = image::payload(&e.img, t);
+    if is_nominal(k) { return s.nameable[v as usize] == 0; }
+    if k == core_ids::TY_ARRAY { return hidden(&e, &s, image::get(&e.img, v, 0)); }
+    if k == core_ids::TY_MATHMAP { return hidden(&e, &s, image::get(&e.img, v, 0)) || hidden(&e, &s, image::get(&e.img, v, 1)); }
+    let plain = k == core_ids::TY_UNIT || k == core_ids::TY_BOOL || k == core_ids::TY_INT || k == core_ids::TY_BIGINT || k == core_ids::TY_BIGUINT
+        || k == core_ids::TY_MATHINT || k == core_ids::TY_MATHNAT;
+    !plain && hidden(&e, &s, v)
+}
+
+// ---- Members of a declaration ----------------------------------------------
+
+fn body(e: &Env, s: &Surface, r: usize) -> u64 { image::payload(&e.img, core_types::type_def(&e.img, at(&s, r, dr_compat_surface::CORE))) }
+fn fields_of(e: &Env, s: &Surface, r: usize) -> u64 { image::get(&e.img, body(&e, &s, r), core_ids::STRUCTDEF_FIELDS) }
+fn field_type(e: &Env, fields: u64, i: usize) -> u64 { image::get(&e.img, image::item(&e.img, fields, i), core_ids::FIELDDEF_TY) }
+fn field_label(e: &Env, fields: u64, i: usize) -> Vec<u8> uses alloc { dr_compat_surface::text(&e.img, image::get(&e.img, image::item(&e.img, fields, i), core_ids::FIELDDEF_NAME)) }
+fn field_public(e: &Env, s: &Surface, r: usize, i: usize) -> bool {
+    let infos = at(&s, r, dr_compat_surface::INFO) as usize;
+    infos == 0 || h(&e, fr_state::item(&e, infos, i), fr_state::FI_PUBLIC) != 0
+}
+// The place of a field with this name plus one.
+fn field_named(e: &Env, fields: u64, name: &[u8]) -> usize {
+    for i in 0usize..image::len(&e.img, fields) {
+        if image::is_text(&e.img, image::get(&e.img, image::item(&e.img, fields, i), core_ids::FIELDDEF_NAME), &name) { return i + 1; }
+    }
+    0
+}
+
+fn variants_of(e: &Env, s: &Surface, r: usize) -> u64 { image::get(&e.img, body(&e, &s, r), core_ids::ENUMDEF_VARIANTS) }
+fn variants_by_name(p: &Image, names: u64) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..image::len(&p, names) {
+        cell(&mut out, i);
+        let mut k = i;
+        while k > 0 && image::compare_strings(&p, image::item(&p, names, out[k - 1]), image::item(&p, names, out[k])) > 0 {
+            let x = out[k];
+            out[k] = out[k - 1];
+            out[k - 1] = x;
+            k -= 1;
+        }
+    }
+    out
+}
+fn variant_named(p: &Image, names: u64, name: &[u8]) -> usize {
+    for i in 0usize..image::len(&p, names) { if image::is_text(&p, image::item(&p, names, i), &name) { return i + 1; } }
+    0
+}
+fn shape(e: &Env, s: &Surface, r: usize, v: usize) -> usize {
+    let infos = at(&s, r, dr_compat_surface::INFO) as usize;
+    if infos == 0 { return syn_ast::SHAPE_TUPLE; }
+    h(&e, fr_state::item(&e, infos, v), fr_state::VI_SHAPE)
+}
+fn payload_types(e: &Env, s: &Surface, r: usize, v: usize) -> u64 { core_types::payload_list(&e.img, body(&e, &s, r), v as u64) }
+fn payload_count(e: &Env, s: &Surface, r: usize, v: usize) -> usize {
+    let types = payload_types(&e, &s, r, v);
+    if types == 0 { 0 } else { image::len(&e.img, types) }
+}
+fn payload_label(e: &Env, s: &Surface, r: usize, v: usize, i: usize) -> Vec<u8> uses alloc {
+    let infos = at(&s, r, dr_compat_surface::INFO) as usize;
+    let mut out: Vec<u8> = vec_new();
+    if infos == 0 { cert_text::number(&mut out, i as u64); return out; }
+    let own = h(&e, fr_state::item(&e, infos, v), fr_state::VI_FIELDS);
+    fr_state::put_text(&mut out, &e.tree, h(&e, fr_state::item(&e, own, i), fr_state::FI_NAME));
+    out
+}
+
+// The definition of a function, a specification function or a lemma.
+fn callable(e: &Env, s: &Surface, r: usize) -> u64 {
+    let k = at(&s, r, dr_compat_surface::KIND);
+    let mut list = core_ids::PROGRAM_LEMMAS;
+    if k == dr_compat_surface::FN { list = core_ids::PROGRAM_FNS; }
+    if k == dr_compat_surface::SPEC_FN { list = core_ids::PROGRAM_SPEC_FNS; }
+    image::item(&e.img, image::get(&e.img, e.img.root, list), at(&s, r, dr_compat_surface::CORE) as usize)
+}
+fn params_of(e: &Env, s: &Surface, r: usize) -> u64 {
+    let k = at(&s, r, dr_compat_surface::KIND);
+    let mut field = core_ids::LEMMA_PARAMS;
+    if k == dr_compat_surface::FN { field = core_ids::FUNC_PARAMS; }
+    if k == dr_compat_surface::SPEC_FN { field = core_ids::SPECFN_PARAMS; }
+    image::get(&e.img, callable(&e, &s, r), field)
+}
+fn arity(e: &Env, s: &Surface, r: usize) -> usize { image::len(&e.img, params_of(&e, &s, r)) }
+fn param_mode(e: &Env, s: &Surface, r: usize, i: usize) -> u64 {
+    if at(&s, r, dr_compat_surface::KIND) != dr_compat_surface::FN { return core_ids::PARAMMODE_VALUE; }
+    image::get(&e.img, image::item(&e.img, params_of(&e, &s, r), i), core_ids::PARAM_MODE)
+}
+fn param_type(e: &Env, s: &Surface, r: usize, i: usize) -> u64 {
+    let k = at(&s, r, dr_compat_surface::KIND);
+    let mut field = core_ids::LEMMA_LOCALS;
+    if k == dr_compat_surface::FN { field = core_ids::FUNC_LOCALS; }
+    if k == dr_compat_surface::SPEC_FN { field = core_ids::SPECFN_LOCALS; }
+    let mut id = image::item(&e.img, params_of(&e, &s, r), i);
+    if k == dr_compat_surface::FN { id = image::get(&e.img, id, core_ids::PARAM_LOCAL); }
+    let locals = image::get(&e.img, callable(&e, &s, r), field);
+    image::get(&e.img, image::item(&e.img, locals, id as usize), core_ids::LOCALDECL_TY)
+}
+// A lemma has no result, which 0 says.
+fn result_type(e: &Env, s: &Surface, r: usize) -> u64 {
+    let k = at(&s, r, dr_compat_surface::KIND);
+    if k == dr_compat_surface::FN { return image::get(&e.img, callable(&e, &s, r), core_ids::FUNC_RET); }
+    if k == dr_compat_surface::SPEC_FN { return image::get(&e.img, callable(&e, &s, r), core_ids::SPECFN_RET); }
+    0
+}
+fn is_callable(k: u64) -> bool { k >= dr_compat_surface::FN }
+
+fn mode_word(m: u64) -> Vec<u8> uses alloc { cert_text::word(b"value shared mutable ghost", m as usize) }
+
+// ---- Closures --------------------------------------------------------------
+
+fn closure(s: &Surface, r: usize) -> Vec<u8> uses alloc {
+    let mut seen: Vec<usize> = vec_new();
+    let mut reached = 0usize;
+    for _i in 0usize..count(&s) { cell(&mut seen, 0); }
+    let mut pending: Vec<usize> = vec_new();
+    cell(&mut pending, r);
+    while pending.len() > 0 {
+        let i = pending[pending.len() - 1];
+        cut(&mut pending);
+        if seen[i] == 1 { continue; }
+        seen[i] = 1;
+        reached += 1;
+        let end = at(&s, i, dr_compat_surface::DEPS_END) as usize;
+        for k in at(&s, i, dr_compat_surface::DEPS) as usize..end { if seen[s.deps[k]] == 0 { cell(&mut pending, s.deps[k]); } }
+    }
+    let mut hash = dr_compat_surface::stream(b"typed-closure-v1");
+    let mut head: Vec<u8> = vec_new();
+    open(&mut head, b"closure", reached);
+    let _first = std::sha256::update(&mut hash, &head);
+    for i in 0usize..seen.len() {
+        if seen[i] == 0 { continue; }
+        let from = if i == 0 { 0usize } else { s.term_ends[i - 1] };
+        let _next = std::sha256::update(&mut hash, &s.terms[from..s.term_ends[i]]);
+    }
+    dr_compat_surface::finish(&mut hash)
+}
+fn cut(v: &mut Vec<usize>) {
+    let last = v.len() - 1;
+    let _gone = vec_remove(&mut v, last);
+}
+
+// The dependencies of the written type of a slot, and of the named type that
+// its elements have.
+fn slot_terms(e: &Env, s: &Surface, r: usize, name: &[u8], leaf: u64, out: &mut Vec<u8>) uses alloc {
+    let constant = at(&s, r, dr_compat_surface::KIND) == dr_compat_surface::CONSTANT;
+    let mut pending: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < s.slots.len() {
+        let own = s.slots[i] == r && cert_text::compare_entry(&s.slot_names, s.slots[i + 1], &name) == 0;
+        if own { for k in s.slots[i + 2]..s.slots[i + 3] { cell(&mut pending, s.sources[k]); } }
+        i += dr_compat_surface::SLOT_CELLS;
+    }
+    let mut found: Vec<usize> = vec_new();
+    let mut digests = cert_text::list();
+    while pending.len() > 0 {
+        let q = pending[pending.len() - 1];
+        cut(&mut pending);
+        if holds(&found, q) { continue; }
+        let kind = at(&s, q, dr_compat_surface::KIND);
+        // The type of the uses of a constant has no predicate, also behind an
+        // alias. The alias itself and the lengths of its arrays count.
+        if constant && kind == dr_compat_surface::REFINEMENT { continue; }
+        if constant && kind == dr_compat_surface::ALIAS {
+            for k in at(&s, q, dr_compat_surface::DEPS) as usize..at(&s, q, dr_compat_surface::DEPS_END) as usize { cell(&mut pending, s.deps[k]); }
+            let mut term: Vec<u8> = vec_new();
+            open(&mut term, b"alias", 3);
+            let owner = dr_compat_surface::owner_of(&s, q);
+            atom(&mut term, &owner);
+            let own = dr_compat_surface::normalized(&s, q);
+            atom(&mut term, &own);
+            dr_compat_surface::dependency_terms(&e, &s, q, &mut term);
+            let d = dr_compat_surface::digest(b"typed-slot-alias-v1", &term);
+            cell(&mut found, q);
+            push(&mut digests, &d);
+            continue;
+        }
+        let d = closure(&s, q);
+        cell(&mut found, q);
+        push(&mut digests, &d);
+    }
+    if is_nominal(image::tag(&e.img, leaf)) {
+        let q = s.types[image::payload(&e.img, leaf) as usize];
+        assert q != 0;
+        if !holds(&found, q - 1) { let d = closure(&s, q - 1); cell(&mut found, q - 1); push(&mut digests, &d); }
+    }
+    // The rows are in the order of their names.
+    open(&mut out, b"dependencies", found.len());
+    let mut last = 0usize;
+    for _k in 0usize..found.len() {
+        let mut best = found.len();
+        for j in 0usize..found.len() { if found[j] >= last && (best == found.len() || found[j] < found[best]) { best = j; } }
+        let name_of = dr_compat_surface::full(&e.img, &s, found[best]);
+        let d = entry(&digests, best);
+        open(&mut out, b"definition", 2);
+        atom(&mut out, &name_of);
+        atom(&mut out, &d);
+        last = found[best] + 1;
+    }
+}
+fn holds(l: &[usize], x: usize) -> bool { for i in 0usize..l.len() { if l[i] == x { return true; } } false }
+
+// ---- Aggregates ------------------------------------------------------------
+
+// How a user gets at a value. A value that one can also store, or the result
+// of a function, shows its exact type.
+const INPUT: usize = 0;
+const SPEC_RESULT: usize = 1;
+const INVARIANT: usize = 2;
+fn element(x: usize) -> usize { if x == INPUT { INPUT } else { INVARIANT } }
+fn of_param(mode: u64) -> usize { if mode == core_ids::PARAMMODE_REFMUT { INVARIANT } else { INPUT } }
+fn of_result(k: u64) -> usize { if k == dr_compat_surface::FN { INVARIANT } else { SPEC_RESULT } }
+
+// The type inside an array, a slice, an option or a sequence, plus one.
+fn inside(p: &Image, t: u64) -> u64 {
+    let k = image::tag(&p, t);
+    if k == core_ids::TY_ARRAY { return image::get(&p, image::payload(&p, t), 0) + 1; }
+    if k == core_ids::TY_SLICE || k == core_ids::TY_OPTION || k == core_ids::TY_SEQ { return image::payload(&p, t) + 1; }
+    0
+}
+
+struct Walk { paths: List, slots: List, rows: Vec<usize>, types: Vec<u64>, kinds: Vec<usize> }
+fn step(w: &mut Walk, path: &[u8], r: usize, slot: &[u8], t: u64, x: usize) uses alloc {
+    push(&mut w.paths, &path);
+    push(&mut w.slots, &slot);
+    cell(&mut w.rows, r);
+    word(&mut w.types, t);
+    cell(&mut w.kinds, x);
+    cell(&mut w.kinds, cert_text::entries(&w.paths) - 1);
+}
+
+struct Routes { names: List, types: Vec<u64>, digests: List }
+
+// The aggregates without a name of their own that a user can read or write
+// below a declaration.
+fn routes(e: &Env, s: &Surface, r: usize) -> Routes uses alloc {
+    let k = at(&s, r, dr_compat_surface::KIND);
+    let core = at(&s, r, dr_compat_surface::CORE);
+    let mut w = Walk { paths: cert_text::list(), slots: cert_text::list(), rows: vec_new(), types: vec_new(), kinds: vec_new() };
+    if k == dr_compat_surface::STRUCT { below(&e, &s, &mut w, r, b""); }
+    if k == dr_compat_surface::ALIAS { step(&mut w, b"target", r, b"target", core, INVARIANT); }
+    if k == dr_compat_surface::CONSTANT { step(&mut w, b"constant", r, b"constant", at(&s, r, dr_compat_surface::INFO), INVARIANT); }
+    if is_callable(k) {
+        let own = result_type(&e, &s, r);
+        if own != 0 { step(&mut w, b"result", r, b"result", own, of_result(k)); }
+        let mut i = arity(&e, &s, r);
+        while i > 0 {
+            i -= 1;
+            let mut name = cert_text::copy(b"parameter/");
+            cert_text::number(&mut name, i as u64);
+            step(&mut w, &name, r, &name, param_type(&e, &s, r, i), of_param(param_mode(&e, &s, r, i)));
+        }
+    }
+    let mut out = Routes { names: cert_text::list(), types: vec_new(), digests: cert_text::list() };
+    let mut visited: Vec<usize> = vec_new();
+    if k == dr_compat_surface::STRUCT { cell(&mut visited, r); }
+    while w.types.len() > 0 {
+        let last = w.types.len() - 1;
+        let t = w.types[last];
+        let from = w.rows[last];
+        let x = w.kinds[last * 2];
+        let path = entry(&w.paths, w.kinds[last * 2 + 1]);
+        let slot = entry(&w.slots, w.kinds[last * 2 + 1]);
+        fr_state::cut_words(&mut w.types, last);
+        cut(&mut w.rows);
+        cut(&mut w.kinds);
+        cut(&mut w.kinds);
+        let el = inside(&e.img, t);
+        if el != 0 {
+            // The target of an alias is compared as a whole by its own row.
+            if x == INVARIANT && !(k == dr_compat_surface::ALIAS && is(&path, b"target")) {
+                let mut leaf = t;
+                while inside(&e.img, leaf) != 0 { leaf = inside(&e.img, leaf) - 1; }
+                let mut term: Vec<u8> = vec_new();
+                open(&mut term, b"type", 2);
+                let own = shown(&e, &s, t, false);
+                atom(&mut term, &own);
+                slot_terms(&e, &s, from, &slot, leaf, &mut term);
+                let d = dr_compat_surface::digest(b"typed-slot-v1", &term);
+                push(&mut out.names, &path);
+                word(&mut out.types, t);
+                push(&mut out.digests, &d);
+            }
+            let next = fill(b"{}/element", &path, b"", b"");
+            step(&mut w, &next, from, &slot, el - 1, element(x));
+            continue;
+        }
+        if image::tag(&e.img, t) != core_ids::TY_STRUCT { continue; }
+        let q = s.types[image::payload(&e.img, t) as usize];
+        assert q != 0;
+        if holds(&visited, q - 1) { continue; }
+        cell(&mut visited, q - 1);
+        below(&e, &s, &mut w, q - 1, &path);
+    }
+    out
+}
+fn below(e: &Env, s: &Surface, w: &mut Walk, r: usize, path: &[u8]) uses alloc {
+    let fields = fields_of(&e, &s, r);
+    let names = fr_review::by_name(&e.img, fields);
+    let mut i = names.len();
+    while i > 0 {
+        i -= 1;
+        if !field_public(&e, &s, r, names[i]) { continue; }
+        let label = field_label(&e, fields, names[i]);
+        let local = fill(b"field/{}", &label, b"", b"");
+        let mut whole = cert_text::copy(&path);
+        if path.len() > 0 { put(&mut whole, b"/"); }
+        put(&mut whole, &local);
+        step(&mut w, &whole, r, &local, field_type(&e, fields, names[i]), INVARIANT);
+    }
+}
+
+// ---- Reachable types -------------------------------------------------------
+
+// Pairs of types at the same public place of both versions, last first out.
+struct Pairs { was: Vec<u64>, now: Vec<u64>, kinds: Vec<usize> }
+fn both(w: &mut Pairs, t: u64, u: u64, x: usize) uses alloc { word(&mut w.was, t); word(&mut w.now, u); cell(&mut w.kinds, x); }
+
+fn public_fields(a: &Env, x: &Surface, r: usize, b: &Env, y: &Surface, n: usize, w: &mut Pairs) uses alloc {
+    let fields = fields_of(&a, &x, r);
+    let others = fields_of(&b, &y, n);
+    let names = fr_review::by_name(&a.img, fields);
+    for i in 0usize..names.len() {
+        let label = field_label(&a, fields, names[i]);
+        let k = field_named(&b, others, &label);
+        if k == 0 || !field_public(&a, &x, r, names[i]) || !field_public(&b, &y, n, k - 1) { continue; }
+        both(&mut w, field_type(&a, fields, names[i]), field_type(&b, others, k - 1), INVARIANT);
+    }
+}
+fn payload_named(e: &Env, s: &Surface, r: usize, v: usize, name: &[u8]) -> usize uses alloc {
+    for i in 0usize..payload_count(&e, &s, r, v) { let own = payload_label(&e, &s, r, v, i); if is(&own, &name) { return i + 1; } }
+    0
+}
+fn payload_fields(a: &Env, x: &Surface, r: usize, b: &Env, y: &Surface, n: usize, w: &mut Pairs) uses alloc {
+    let names = variants_of(&a, &x, r);
+    let order_of = variants_by_name(&a.img, names);
+    for i in 0usize..order_of.len() {
+        let v = order_of[i];
+        let label = dr_compat_surface::text(&a.img, image::item(&a.img, names, v));
+        let k = variant_named(&b.img, variants_of(&b, &y, n), &label);
+        if k == 0 { continue; }
+        for j in 0usize..payload_count(&a, &x, r, v) {
+            let field = payload_label(&a, &x, r, v, j);
+            let other = payload_named(&b, &y, n, k - 1, &field);
+            if other == 0 { continue; }
+            both(&mut w, image::item(&a.img, payload_types(&a, &x, r, v), j), image::item(&b.img, payload_types(&b, &y, n, k - 1), other - 1), INVARIANT);
+        }
+    }
+}
+fn base_of(e: &Env, s: &Surface, r: usize) -> u64 { image::get(&e.img, body(&e, &s, r), core_ids::REFINEDEF_BASE) }
+
+struct Reach { shape: Vec<usize>, exact: Vec<usize> }
+
+// The rows of both versions that belong together: for each old one the new
+// one plus one, and whether the owner of its module stayed the same.
+struct Match { rows: Vec<usize>, same: Vec<usize> }
+
+fn matched(a: &Env, x: &Surface, b: &Env, y: &Surface) -> Match uses alloc {
+    let mut m = Match { rows: vec_new(), same: vec_new() };
+    let mut j = 0usize;
+    for i in 0usize..count(&x) {
+        let module = dr_compat_surface::text(&a.img, at(&x, i, dr_compat_surface::MODULE));
+        let name = dr_compat_surface::text(&a.img, at(&x, i, dr_compat_surface::NAME));
+        let mut c = 1i32;
+        while j < count(&y) {
+            c = compare_name(&b, &y, j, &module, &name);
+            if c >= 0 { break; }
+            j += 1;
+        }
+        if j == count(&y) || c != 0 { cell(&mut m.rows, 0); cell(&mut m.same, 0); continue; }
+        cell(&mut m.rows, j + 1);
+        let first = dr_compat_surface::owner_of(&x, i);
+        let second = dr_compat_surface::owner_of(&y, j);
+        cell(&mut m.same, if is(&first, &second) { 1 } else { 0 });
+    }
+    m
+}
+fn compare_name(e: &Env, s: &Surface, r: usize, module: &[u8], name: &[u8]) -> i32 {
+    let c = image_compare(&e.img, at(&s, r, dr_compat_surface::MODULE), &module);
+    if c != 0 { return c; }
+    image_compare(&e.img, at(&s, r, dr_compat_surface::NAME), &name)
+}
+fn image_compare(p: &Image, id: u64, words: &[u8]) -> i32 { std::byte_index::compare(&p.bytes[p.starts[id as usize]..p.starts[id as usize + 1]], &words) }
+
+fn reached(a: &Env, x: &Surface, b: &Env, y: &Surface, m: &Match) -> Reach uses alloc {
+    let mut out = Reach { shape: vec_new(), exact: vec_new() };
+    let mut w = Pairs { was: vec_new(), now: vec_new(), kinds: vec_new() };
+    for r in 0usize..count(&x) {
+        cell(&mut out.shape, 0);
+        cell(&mut out.exact, 0);
+        if m.rows[r] == 0 || m.same[r] == 0 { continue; }
+        let n = m.rows[r] - 1;
+        let k = at(&x, r, dr_compat_surface::KIND);
+        if at(&y, n, dr_compat_surface::KIND) != k { continue; }
+        let seen = at(&x, r, dr_compat_surface::PUBLIC) == 1 && at(&y, n, dr_compat_surface::PUBLIC) == 1;
+        if !seen && !(at(&x, r, dr_compat_surface::ENTRY) == 1 && at(&y, n, dr_compat_surface::ENTRY) == 1) { continue; }
+        if k == dr_compat_surface::ALIAS { both(&mut w, at(&x, r, dr_compat_surface::CORE), at(&y, n, dr_compat_surface::CORE), INVARIANT); }
+        if k == dr_compat_surface::STRUCT { public_fields(&a, &x, r, &b, &y, n, &mut w); }
+        if k == dr_compat_surface::ENUM { payload_fields(&a, &x, r, &b, &y, n, &mut w); }
+        if k == dr_compat_surface::REFINEMENT { both(&mut w, base_of(&a, &x, r), base_of(&b, &y, n), INVARIANT); }
+        if k == dr_compat_surface::CONSTANT { both(&mut w, at(&x, r, dr_compat_surface::INFO), at(&y, n, dr_compat_surface::INFO), INVARIANT); }
+        if !is_callable(k) { continue; }
+        for i in 0usize..arity(&a, &x, r) {
+            if i >= arity(&b, &y, n) || param_mode(&a, &x, r, i) != param_mode(&b, &y, n, i) { continue; }
+            both(&mut w, param_type(&a, &x, r, i), param_type(&b, &y, n, i), of_param(param_mode(&a, &x, r, i)));
+        }
+        if result_type(&a, &x, r) != 0 { both(&mut w, result_type(&a, &x, r), result_type(&b, &y, n), of_result(k)); }
+    }
+    while w.kinds.len() > 0 {
+        let last = w.kinds.len() - 1;
+        let t = w.was[last];
+        let u = w.now[last];
+        let way = w.kinds[last];
+        fr_state::cut_words(&mut w.was, last);
+        fr_state::cut_words(&mut w.now, last);
+        cut(&mut w.kinds);
+        let k = image::tag(&a.img, t);
+        if image::tag(&b.img, u) != k { continue; }
+        let v = image::payload(&a.img, t);
+        let z = image::payload(&b.img, u);
+        if k == core_ids::TY_ARRAY {
+            if image::get(&a.img, v, 1) == image::get(&b.img, z, 1) { both(&mut w, image::get(&a.img, v, 0), image::get(&b.img, z, 0), element(way)); }
+            continue;
+        }
+        if k == core_ids::TY_MATHMAP {
+            both(&mut w, image::get(&a.img, v, 0), image::get(&b.img, z, 0), element(way));
+            both(&mut w, image::get(&a.img, v, 1), image::get(&b.img, z, 1), element(way));
+            continue;
+        }
+        if is_nominal(k) {
+            let r = x.types[v as usize] - 1;
+            if m.rows[r] == 0 || m.rows[r] != y.types[z as usize] || m.same[r] == 0 { continue; }
+            if way == INVARIANT { out.exact[r] = 1; }
+            if out.shape[r] == 1 { continue; }
+            out.shape[r] = 1;
+            let n = m.rows[r] - 1;
+            if k == core_ids::TY_STRUCT { public_fields(&a, &x, r, &b, &y, n, &mut w); }
+            if k == core_ids::TY_ENUM { payload_fields(&a, &x, r, &b, &y, n, &mut w); }
+            if k == core_ids::TY_REFINED { both(&mut w, base_of(&a, &x, r), base_of(&b, &y, n), way); }
+            continue;
+        }
+        let plain = k == core_ids::TY_UNIT || k == core_ids::TY_BOOL || k == core_ids::TY_INT || k == core_ids::TY_BIGINT || k == core_ids::TY_BIGUINT
+            || k == core_ids::TY_MATHINT || k == core_ids::TY_MATHNAT;
+        if !plain { both(&mut w, v, z, element(way)); }
+    }
+    out
+}
+
+// ---- Values of constants ---------------------------------------------------
+
+fn quoted(out: &mut Vec<u8>, words: &[u8]) uses alloc { put(&mut out, b"\""); cert_text::put_escaped(&mut out, &words); put(&mut out, b"\""); }
+fn quoted_string(p: &Image, id: u64, out: &mut Vec<u8>) uses alloc { let own = dr_compat_surface::text(&p, id); quoted(&mut out, &own); }
+fn put_qname(p: &Image, q: u64, out: &mut Vec<u8>) uses alloc {
+    put(&mut out, b"QName { module: ");
+    quoted_string(&p, image::get(&p, q, core_ids::QNAME_MODULE), &mut out);
+    put(&mut out, b", name: ");
+    quoted_string(&p, image::get(&p, q, core_ids::QNAME_NAME), &mut out);
+    put(&mut out, b" }");
+}
+fn plain_value(p: &Image, v: u64) -> u64 {
+    let mut t = v;
+    while image::tag(&p, image::get(&p, t, core_ids::SPEC_KIND)) == core_ids::SPECKIND_COERCE { t = image::payload(&p, image::get(&p, t, core_ids::SPEC_KIND)); }
+    t
+}
+
+// A closed value, as certificates name it.
+fn put_value(p: &Image, t: u64, out: &mut Vec<u8>) uses alloc {
+    let kind = image::get(&p, plain_value(&p, t), core_ids::SPEC_KIND);
+    let k = image::tag(&p, kind);
+    let v = image::payload(&p, kind);
+    if k == core_ids::SPECKIND_UNIT { put(&mut out, b"Unit"); return; }
+    if k == core_ids::SPECKIND_BOOL { if v != 0 { put(&mut out, b"Bool(true)"); } else { put(&mut out, b"Bool(false)"); } return; }
+    if k == core_ids::SPECKIND_INT { put(&mut out, b"Integer("); quoted_string(&p, v, &mut out); put(&mut out, b")"); return; }
+    if k == core_ids::SPECKIND_NONE { put(&mut out, b"None"); return; }
+    if k == core_ids::SPECKIND_SOME { put(&mut out, b"Some("); put_value(&p, v, &mut out); put(&mut out, b")"); return; }
+    if k == core_ids::SPECKIND_ARRAY { put(&mut out, b"Array("); put_values(&p, v, &mut out); put(&mut out, b")"); return; }
+    if k == core_ids::SPECKIND_STRUCT {
+        let of = image::payload(&p, core_types::type_def(&p, image::get(&p, v, core_ids::SPECSTRUCT_0)));
+        let fields = image::get(&p, of, core_ids::STRUCTDEF_FIELDS);
+        let given = image::get(&p, v, core_ids::SPECSTRUCT_1);
+        let names = fr_review::by_name(&p, fields);
+        put(&mut out, b"Struct(");
+        put_qname(&p, image::get(&p, of, core_ids::STRUCTDEF_NAME), &mut out);
+        put(&mut out, b", {");
+        for i in 0usize..names.len() {
+            if i > 0 { put(&mut out, b", "); }
+            quoted_string(&p, image::get(&p, image::item(&p, fields, names[i]), core_ids::FIELDDEF_NAME), &mut out);
+            put(&mut out, b": ");
+            put_value(&p, image::item(&p, given, names[i]), &mut out);
+        }
+        put(&mut out, b"})");
+        return;
+    }
+    assert k == core_ids::SPECKIND_VARIANT;
+    let of = image::payload(&p, core_types::type_def(&p, image::get(&p, v, core_ids::SPECVARIANT_0)));
+    put(&mut out, b"Variant(");
+    put_qname(&p, image::get(&p, of, core_ids::ENUMDEF_NAME), &mut out);
+    put(&mut out, b", ");
+    quoted_string(&p, image::item(&p, image::get(&p, of, core_ids::ENUMDEF_VARIANTS), image::get(&p, v, core_ids::SPECVARIANT_1) as usize), &mut out);
+    put(&mut out, b", ");
+    put_values(&p, image::get(&p, v, core_ids::SPECVARIANT_2), &mut out);
+    put(&mut out, b")");
+}
+fn put_values(p: &Image, list: u64, out: &mut Vec<u8>) uses alloc {
+    put(&mut out, b"[");
+    for i in 0usize..image::len(&p, list) { if i > 0 { put(&mut out, b", "); } put_value(&p, image::item(&p, list, i), &mut out); }
+    put(&mut out, b"]");
+}
+fn value_text(p: &Image, t: u64) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); put_value(&p, t, &mut out); out }
+
+// Whether a user sees the difference of two values. The loss of a field or
+// of a form of literals is a difference of the type and has its own row.
+fn observable(a: &Env, x: &Surface, b: &Env, y: &Surface, t: u64, u: u64) -> bool uses alloc {
+    let first = image::get(&a.img, plain_value(&a.img, t), core_ids::SPEC_KIND);
+    let second = image::get(&b.img, plain_value(&b.img, u), core_ids::SPEC_KIND);
+    let k = image::tag(&a.img, first);
+    if k == image::tag(&b.img, second) {
+        let v = image::payload(&a.img, first);
+        let w = image::payload(&b.img, second);
+        if k == core_ids::SPECKIND_SOME { return observable(&a, &x, &b, &y, v, w); }
+        if k == core_ids::SPECKIND_ARRAY {
+            if image::len(&a.img, v) != image::len(&b.img, w) { return true; }
+            return some_observable(&a, &x, &b, &y, v, w);
+        }
+        if k == core_ids::SPECKIND_STRUCT {
+            let r = x.types[image::get(&a.img, v, core_ids::SPECSTRUCT_0) as usize] - 1;
+            let n = y.types[image::get(&b.img, w, core_ids::SPECSTRUCT_0) as usize] - 1;
+            if same_name(&a, &x, r, &b, &y, n) { return field_observable(&a, &x, &b, &y, r, n, image::get(&a.img, v, core_ids::SPECSTRUCT_1), image::get(&b.img, w, core_ids::SPECSTRUCT_1)); }
+        }
+        if k == core_ids::SPECKIND_VARIANT {
+            let id = image::get(&a.img, v, core_ids::SPECVARIANT_0) as usize;
+            let r = x.types[id] - 1;
+            let n = y.types[image::get(&b.img, w, core_ids::SPECVARIANT_0) as usize] - 1;
+            if same_name(&a, &x, r, &b, &y, n) {
+                if x.nameable[id] == 0 { return false; }
+                let one = dr_compat_surface::text(&a.img, image::item(&a.img, variants_of(&a, &x, r), image::get(&a.img, v, core_ids::SPECVARIANT_1) as usize));
+                if !image::is_text(&b.img, image::item(&b.img, variants_of(&b, &y, n), image::get(&b.img, w, core_ids::SPECVARIANT_1) as usize), &one) { return true; }
+                return some_observable(&a, &x, &b, &y, image::get(&a.img, v, core_ids::SPECVARIANT_2), image::get(&b.img, w, core_ids::SPECVARIANT_2));
+            }
+        }
+    }
+    let one = value_text(&a.img, t);
+    let two = value_text(&b.img, u);
+    !is(&one, &two)
+}
+fn some_observable(a: &Env, x: &Surface, b: &Env, y: &Surface, v: u64, w: u64) -> bool uses alloc {
+    for i in 0usize..image::len(&a.img, v) {
+        if i < image::len(&b.img, w) && observable(&a, &x, &b, &y, image::item(&a.img, v, i), image::item(&b.img, w, i)) { return true; }
+    }
+    false
+}
+fn field_observable(a: &Env, x: &Surface, b: &Env, y: &Surface, r: usize, n: usize, v: u64, w: u64) -> bool uses alloc {
+    let fields = fields_of(&a, &x, r);
+    let others = fields_of(&b, &y, n);
+    for i in 0usize..image::len(&a.img, fields) {
+        let label = field_label(&a, fields, i);
+        let k = field_named(&b, others, &label);
+        if k == 0 || !field_public(&a, &x, r, i) || !field_public(&b, &y, n, k - 1) { continue; }
+        if !same_type(&a, &x, field_type(&a, fields, i), &b, &y, field_type(&b, others, k - 1)) { continue; }
+        if observable(&a, &x, &b, &y, image::item(&a.img, v, i), image::item(&b.img, w, k - 1)) { return true; }
+    }
+    false
+}
+fn same_name(a: &Env, x: &Surface, r: usize, b: &Env, y: &Surface, n: usize) -> bool uses alloc {
+    let one = dr_compat_surface::full(&a.img, &x, r);
+    let two = dr_compat_surface::full(&b.img, &y, n);
+    is(&one, &two)
+}
+
+// ---- One declaration -------------------------------------------------------
+
+fn same_type(a: &Env, x: &Surface, t: u64, b: &Env, y: &Surface, u: u64) -> bool uses alloc {
+    let one = shown(&a, &x, t, false);
+    let two = shown(&b, &y, u, false);
+    is(&one, &two)
+}
+fn same_result(a: &Env, x: &Surface, r: usize, b: &Env, y: &Surface, n: usize) -> bool uses alloc {
+    let t = result_type(&a, &x, r);
+    let u = result_type(&b, &y, n);
+    if t == 0 || u == 0 { return t == u; }
+    same_type(&a, &x, t, &b, &y, u)
+}
+fn same_signature(a: &Env, x: &Surface, r: usize, b: &Env, y: &Surface, n: usize) -> bool uses alloc {
+    if arity(&a, &x, r) != arity(&b, &y, n) { return false; }
+    for i in 0usize..arity(&a, &x, r) {
+        if param_mode(&a, &x, r, i) != param_mode(&b, &y, n, i) { return false; }
+        if !same_type(&a, &x, param_type(&a, &x, r, i), &b, &y, param_type(&b, &y, n, i)) { return false; }
+    }
+    same_result(&a, &x, r, &b, &y, n)
+}
+
+fn compare_types(a: &Env, x: &Surface, t: u64, b: &Env, y: &Surface, u: u64, shared: bool, k: &Key, rule: &[u8], o: &mut Delta) -> bool uses alloc {
+    let was = shown(&a, &x, t, false);
+    let now = shown(&b, &y, u, false);
+    if is(&was, &now) { return true; }
+    let mut reason: Vec<u8> = vec_new();
+    if shared && image::tag(&a.img, t) == core_ids::TY_ARRAY && image::tag(&b.img, u) == core_ids::TY_SLICE {
+        let one = shown(&a, &x, image::get(&a.img, image::payload(&a.img, t), 0), true);
+        let two = shown(&b, &y, image::payload(&b.img, u), true);
+        if is(&one, &two) { put(&mut reason, b"shared fixed-array to slice correspondence is unestablished"); }
+    }
+    if reason.len() == 0 {
+        let one = shown(&a, &x, t, true);
+        let two = shown(&b, &y, u, true);
+        if is(&one, &two) { put(&mut reason, b"the types differ only in refinements of one base"); }
+    }
+    add(&mut o, &k, &rule, &was, &now, &reason);
+    false
+}
+
+fn joined(names: &List, first: &[u8], last: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(&first);
+    for i in 0usize..cert_text::entries(&names) {
+        if i > 0 { put(&mut out, b", "); }
+        let own = entry(&names, i);
+        quoted(&mut out, &own);
+    }
+    put(&mut out, &last);
+    out
+}
+fn same_list(a: &List, b: &List) -> bool uses alloc {
+    if cert_text::entries(&a) != cert_text::entries(&b) { return false; }
+    for i in 0usize..cert_text::entries(&a) { let own = entry(&b, i); if cert_text::compare_entry(&a, i, &own) != 0 { return false; } }
+    true
+}
+fn field_names(e: &Env, fields: u64) -> List uses alloc {
+    let names = fr_review::by_name(&e.img, fields);
+    let mut out = cert_text::list();
+    for i in 0usize..names.len() { let label = field_label(&e, fields, names[i]); push(&mut out, &label); }
+    out
+}
+fn constructible(e: &Env, s: &Surface, r: usize) -> bool {
+    if s.nameable[at(&s, r, dr_compat_surface::CORE) as usize] == 0 { return false; }
+    for i in 0usize..image::len(&e.img, fields_of(&e, &s, r)) { if !field_public(&e, &s, r, i) { return false; } }
+    true
+}
+fn layout(e: &Env, s: &Surface, r: usize) -> Vec<u8> uses alloc {
+    let fields = fields_of(&e, &s, r);
+    let names = fr_review::by_name(&e.img, fields);
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i > 0 { put(&mut out, b", "); }
+        let label = field_label(&e, fields, names[i]);
+        let own = shown(&e, &s, field_type(&e, fields, names[i]), false);
+        put(&mut out, &label);
+        put(&mut out, b": ");
+        put(&mut out, &own);
+    }
+    out
+}
+
+// A reason that only holds for something hidden.
+fn said(holds: bool, why: &[u8]) -> Vec<u8> uses alloc { if !holds { return vec_new(); } cert_text::copy(&why) }
+
+fn structs(a: &Env, x: &Surface, r: usize, b: &Env, y: &Surface, n: usize, k: &Key, o: &mut Delta) -> bool uses alloc {
+    let one = body(&a, &x, r);
+    let two = body(&b, &y, n);
+    if image::get(&a.img, one, core_ids::STRUCTDEF_LINEAR) == 0 && image::get(&b.img, two, core_ids::STRUCTDEF_LINEAR) != 0 { add(&mut o, &k, b"linear", b"false", b"true", b""); }
+    if image::get(&a.img, one, core_ids::STRUCTDEF_COPY) != 0 && image::get(&b.img, two, core_ids::STRUCTDEF_COPY) == 0 { add(&mut o, &k, b"copy", b"true", b"false", b""); }
+    let fields = fields_of(&a, &x, r);
+    let others = fields_of(&b, &y, n);
+    let names = field_names(&a, fields);
+    let now_names = field_names(&b, others);
+    let same = same_list(&names, &now_names);
+    let made = constructible(&a, &x, r);
+    if made && (!constructible(&b, &y, n) || !same) {
+        let was = joined(&names, b"[", b"]");
+        let mut now = joined(&now_names, b"[", b"]");
+        if !constructible(&b, &y, n) { cert_text::reset(&mut now, b"hidden"); }
+        add(&mut o, &k, b"constructor", &was, &now, b"");
+    }
+    let mut supported = same;
+    for i in 0usize..cert_text::entries(&names) {
+        let name = entry(&names, i);
+        let f = field_named(&a, fields, &name) - 1;
+        let g = field_named(&b, others, &name);
+        if field_public(&a, &x, r, f) {
+            if g == 0 || !field_public(&b, &y, n, g - 1) {
+                let rule = fill(b"field-access/{}", &name, b"", b"");
+                add(&mut o, &k, &rule, b"public", b"hidden or removed", b"");
+            }
+            if g != 0 {
+                let rule = fill(b"field-type/{}", &name, b"", b"");
+                let _same = compare_types(&a, &x, field_type(&a, fields, f), &b, &y, field_type(&b, others, g - 1), false, &k, &rule, &mut o);
+            }
+        }
+        if g == 0 || !same_type(&a, &x, field_type(&a, fields, f), &b, &y, field_type(&b, others, g - 1)) { supported = false; }
+    }
+    if !supported && !made {
+        let was = layout(&a, &x, r);
+        let now = layout(&b, &y, n);
+        add(&mut o, &k, b"representation", &was, &now, b"field carriers or names changed in a struct with hidden construction");
+    }
+    supported
+}
+
+fn variant_names(e: &Env, s: &Surface, r: usize) -> List uses alloc {
+    let names = variants_of(&e, &s, r);
+    let order_of = variants_by_name(&e.img, names);
+    let mut out = cert_text::list();
+    for i in 0usize..order_of.len() { let own = dr_compat_surface::text(&e.img, image::item(&e.img, names, order_of[i])); push(&mut out, &own); }
+    out
+}
+fn variant_layout(e: &Env, s: &Surface, r: usize, v: usize) -> Vec<u8> uses alloc {
+    let mut names = cert_text::list();
+    for i in 0usize..payload_count(&e, &s, r, v) { let own = payload_label(&e, &s, r, v, i); push(&mut names, &own); }
+    let form = cert_text::word(b"Unit Tuple Named", shape(&e, &s, r, v));
+    let list = joined(&names, b"[", b"]");
+    fill(b"{} {}", &form, &list, b"")
+}
+fn enums(a: &Env, x: &Surface, r: usize, b: &Env, y: &Surface, n: usize, k: &Key, o: &mut Delta) -> bool uses alloc {
+    if fr_sema::enum_is_copy(&a, at(&x, r, dr_compat_surface::CORE)) && !fr_sema::enum_is_copy(&b, at(&y, n, dr_compat_surface::CORE)) { add(&mut o, &k, b"copy", b"true", b"false", b""); }
+    let secret = x.nameable[at(&x, r, dr_compat_surface::CORE) as usize] == 0;
+    let names = variant_names(&a, &x, r);
+    let now_names = variant_names(&b, &y, n);
+    if !same_list(&names, &now_names) {
+        let was = joined(&names, b"{", b"}");
+        let now = joined(&now_names, b"{", b"}");
+        let why = said(secret, b"the variants belong to an externally unnameable enum");
+        add(&mut o, &k, b"variants", &was, &now, &why);
+        return false;
+    }
+    let mut supported = true;
+    for i in 0usize..cert_text::entries(&names) {
+        let name = entry(&names, i);
+        let v = variant_named(&a.img, variants_of(&a, &x, r), &name) - 1;
+        let w = variant_named(&b.img, variants_of(&b, &y, n), &name) - 1;
+        let was = variant_layout(&a, &x, r, v);
+        let now = variant_layout(&b, &y, n, w);
+        if !is(&was, &now) {
+            let rule = fill(b"variant-layout/{}", &name, b"", b"");
+            let why = said(secret, b"the variant belongs to an externally unnameable enum");
+            add(&mut o, &k, &rule, &was, &now, &why);
+            supported = false;
+            continue;
+        }
+        for j in 0usize..payload_count(&a, &x, r, v) {
+            let field = payload_label(&a, &x, r, v, j);
+            let rule = fill(b"variant-type/{}/{}", &name, &field, b"");
+            if !compare_types(&a, &x, image::item(&a.img, payload_types(&a, &x, r, v), j), &b, &y, image::item(&b.img, payload_types(&b, &y, n, w), j), false, &k, &rule, &mut o) { supported = false; }
+        }
+    }
+    supported
+}
+
+fn constants(a: &Env, x: &Surface, r: usize, b: &Env, y: &Surface, n: usize, k: &Key, o: &mut Delta) uses alloc {
+    let t = at(&x, r, dr_compat_surface::INFO);
+    let u = at(&y, n, dr_compat_surface::INFO);
+    let one = shown(&a, &x, t, false);
+    let two = shown(&b, &y, u, false);
+    if !is(&one, &two) {
+        let secret = hidden(&a, &x, t) || hidden(&b, &y, u);
+        let why = said(secret, b"the changed constant type contains a hidden nominal representation");
+        add(&mut o, &k, b"constant-type", &one, &two, &why);
+        return;
+    }
+    let v = image::get(&a.img, at(&x, r, dr_compat_surface::CORE), core_ids::CONSTDEF_VALUE);
+    let w = image::get(&b.img, at(&y, n, dr_compat_surface::CORE), core_ids::CONSTDEF_VALUE);
+    let was = value_text(&a.img, v);
+    let now = value_text(&b.img, w);
+    if is(&was, &now) { return; }
+    let public = observable(&a, &x, &b, &y, v, w);
+    let why = said(!public, b"the evaluated difference lies in a hidden field or across a hidden representation change");
+    add(&mut o, &k, b"constant-value", &was, &now, &why);
+}
+
+// The equations of a contract, ascending. The words `model:` start the only
+// one of a function that follows a model.
+fn cases_of(e: &Env, s: &Surface, r: usize) -> List uses alloc {
+    let mut out = cert_text::list();
+    if at(&s, r, dr_compat_surface::KIND) != dr_compat_surface::FN { return out; }
+    let cases = image::get(&e.img, callable(&e, &s, r), core_ids::FUNC_CONTRACT_CASES);
+    for i in 0usize..image::len(&e.img, cases) { let own = dr_compat_surface::text(&e.img, image::item(&e.img, cases, i)); push(&mut out, &own); }
+    cert_text::sorted(&out)
+}
+fn model_of(cases: &List) -> Vec<u8> uses alloc {
+    if cert_text::entries(&cases) == 0 { return vec_new(); }
+    let own = entry(&cases, 0);
+    if own.len() < 6 || !is(&own[0..6], b"model:") { return vec_new(); }
+    cert_text::copy(&own[6..own.len()])
+}
+fn case_layout(e: &Env, s: &Surface, r: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let f = callable(&e, &s, r);
+    let cases = cases_of(&e, &s, r);
+    if cert_text::entries(&cases) == 0 { return out; }
+    let model = model_of(&cases);
+    fr_review::layout_terms(&e.img, &mut out, f, cert_text::entries(&cases) == 1 && model.len() > 0);
+    out
+}
+fn contracts(a: &Env, x: &Surface, r: usize, b: &Env, y: &Surface, n: usize, k: &Key, o: &mut Delta) uses alloc {
+    let cases = cases_of(&a, &x, r);
+    if cert_text::entries(&cases) == 0 { return; }
+    let others = cases_of(&b, &y, n);
+    let one = case_layout(&a, &x, r);
+    let two = case_layout(&b, &y, n);
+    let pin = model_of(&cases);
+    if pin.len() > 0 {
+        let next = model_of(&others);
+        if !is(&pin, &next) {
+            let mut now = cert_text::copy(&next);
+            if next.len() == 0 { cert_text::reset(&mut now, b"absent"); }
+            add(&mut o, &k, b"contract-model", &pin, &now, b"");
+        }
+        else if !is(&one, &two) { add(&mut o, &k, b"contract-model-layout", b"positional layout", b"changed", b""); }
+        return;
+    }
+    let mut all = true;
+    for i in 0usize..cert_text::entries(&cases) {
+        let own = entry(&cases, i);
+        let mut found = false;
+        for j in 0usize..cert_text::entries(&others) { if cert_text::compare_entry(&others, j, &own) == 0 { found = true; } }
+        if !found { all = false; }
+    }
+    if !all { add(&mut o, &k, b"contract-cases", b"required", b"removed or changed", b""); return; }
+    if !is(&one, &two) { add(&mut o, &k, b"contract-case-layout", b"positional layout", b"changed", b""); }
+}
+
+// The parameters as `("MODE", "TYPE")`, in their order.
+fn slots_of(e: &Env, s: &Surface, r: usize) -> List uses alloc {
+    let mut out = cert_text::list();
+    for i in 0usize..arity(&e, &s, r) {
+        let mode = mode_word(param_mode(&e, &s, r, i));
+        let own = shown(&e, &s, param_type(&e, &s, r, i), true);
+        push(&mut out, &mode);
+        push(&mut out, &own);
+    }
+    out
+}
+fn slots_text(l: &List, rows: &[usize]) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"[");
+    for i in 0usize..rows.len() {
+        if i > 0 { put(&mut out, b", "); }
+        let mode = entry(&l, rows[i] * 2);
+        let own = entry(&l, rows[i] * 2 + 1);
+        put(&mut out, b"(");
+        quoted(&mut out, &mode);
+        put(&mut out, b", ");
+        quoted(&mut out, &own);
+        put(&mut out, b")");
+    }
+    put(&mut out, b"]");
+    out
+}
+fn in_place(n: usize) -> Vec<usize> uses alloc { let mut out: Vec<usize> = vec_new(); for i in 0usize..n { cell(&mut out, i); } out }
+
+fn effects_of(e: &Env, s: &Surface, r: usize) -> u64 { if at(&s, r, dr_compat_surface::KIND) == dr_compat_surface::FN { image::get(&e.img, callable(&e, &s, r), core_ids::FUNC_EFFECTS) } else { 0 } }
+fn effects_text(p: &Image, list: u64) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"[");
+    for i in 0usize..image::len(&p, list) {
+        if i > 0 { put(&mut out, b", "); }
+        let own = cert_text::word(b"Io Alloc Fs Net Time Rand Env Thread", image::item(&p, list, i) as usize);
+        put(&mut out, &own);
+    }
+    put(&mut out, b"]");
+    out
+}
+fn is_partial(e: &Env, s: &Surface, r: usize) -> bool { at(&s, r, dr_compat_surface::KIND) == dr_compat_surface::FN && image::get(&e.img, callable(&e, &s, r), core_ids::FUNC_PARTIAL) != 0 }
+
+fn callables(a: &Env, x: &Surface, r: usize, b: &Env, y: &Surface, n: usize, k: &Key, o: &mut Delta) -> bool uses alloc {
+    contracts(&a, &x, r, &b, &y, n, &k, &mut o);
+    if !is_partial(&a, &x, r) && is_partial(&b, &y, n) { add(&mut o, &k, b"partial", b"false", b"true", b""); }
+    let size = arity(&a, &x, r);
+    let next = arity(&b, &y, n);
+    if size != next {
+        let mut one: Vec<u8> = vec_new();
+        let mut two: Vec<u8> = vec_new();
+        cert_text::number(&mut one, size as u64);
+        cert_text::number(&mut two, next as u64);
+        add(&mut o, &k, b"arity", &one, &two, b"");
+    } else {
+        let one = slots_of(&a, &x, r);
+        let two = slots_of(&b, &y, n);
+        let rows = in_place(size);
+        let was = slots_text(&one, &rows);
+        let now = slots_text(&two, &rows);
+        let first = order(&one, 2);
+        let second = order(&two, 2);
+        let was_set = slots_text(&one, &first);
+        let now_set = slots_text(&two, &second);
+        if !is(&was, &now) && is(&was_set, &now_set) { add(&mut o, &k, b"parameter-order", &was, &now, b""); }
+    }
+    for i in 0usize..size {
+        if i >= next { break; }
+        let m = param_mode(&a, &x, r, i);
+        let q = param_mode(&b, &y, n, i);
+        if m != q {
+            let mut rule = cert_text::copy(b"parameter-mode/");
+            cert_text::number(&mut rule, i as u64);
+            let was = mode_word(m);
+            let now = mode_word(q);
+            add(&mut o, &k, &rule, &was, &now, b"");
+        }
+        let mut rule = cert_text::copy(b"parameter-type/");
+        cert_text::number(&mut rule, i as u64);
+        let shared = m == core_ids::PARAMMODE_REF && q == core_ids::PARAMMODE_REF;
+        let _same = compare_types(&a, &x, param_type(&a, &x, r, i), &b, &y, param_type(&b, &y, n, i), shared, &k, &rule, &mut o);
+    }
+    if result_type(&a, &x, r) != 0 && result_type(&b, &y, n) != 0 {
+        let _same = compare_types(&a, &x, result_type(&a, &x, r), &b, &y, result_type(&b, &y, n), false, &k, b"result-type", &mut o);
+    }
+    let before = effects_of(&a, &x, r);
+    let after = effects_of(&b, &y, n);
+    if core_types::effect_set(&b.img, after) & core_types::effect_set(&a.img, before) != core_types::effect_set(&b.img, after) {
+        let was = effects_text(&a.img, before);
+        let now = effects_text(&b.img, after);
+        add(&mut o, &k, b"effects", &was, &now, b"");
+    }
+    if at(&x, r, dr_compat_surface::CHECKED) == 1 && at(&y, n, dr_compat_surface::CHECKED) == 0 { add(&mut o, &k, b"err-only-on-alloc-failure", b"required", b"removed", b""); }
+    same_signature(&a, &x, r, &b, &y, n)
+}
+
+// Whether the meanings of the two can be compared by proof.
+fn data(a: &Env, x: &Surface, r: usize, b: &Env, y: &Surface, n: usize, k: &Key, o: &mut Delta) -> bool uses alloc {
+    let kind = at(&x, r, dr_compat_surface::KIND);
+    if kind == dr_compat_surface::STRUCT { return structs(&a, &x, r, &b, &y, n, &k, &mut o); }
+    if kind == dr_compat_surface::ENUM { return enums(&a, &x, r, &b, &y, n, &k, &mut o); }
+    if kind == dr_compat_surface::REFINEMENT { return compare_types(&a, &x, base_of(&a, &x, r), &b, &y, base_of(&b, &y, n), false, &k, b"refinement-base", &mut o); }
+    if kind == dr_compat_surface::ALIAS { return compare_types(&a, &x, at(&x, r, dr_compat_surface::CORE), &b, &y, at(&y, n, dr_compat_surface::CORE), false, &k, b"alias-target", &mut o); }
+    if kind == dr_compat_surface::CONSTANT { constants(&a, &x, r, &b, &y, n, &k, &mut o); return false; }
+    callables(&a, &x, r, &b, &y, n, &k, &mut o)
+}
+
+// ---- Requests --------------------------------------------------------------
+
+fn type_subject(p: &Image, t: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let s = match image::schema() { Some(made) => made, None => { return out; }, };
+    let ty = match wire::named(&s, b"Ty") { Some(made) => made, None => { return out; }, };
+    let text = match image::encode(&s, ty, &p, t) { Some(made) => made, None => { return out; }, };
+    put(&mut out, b"type ");
+    put(&mut out, &text);
+    out
+}
+fn subject(e: &Env, s: &Surface, r: usize) -> Vec<u8> uses alloc {
+    let k = at(&s, r, dr_compat_surface::KIND);
+    let id = at(&s, r, dr_compat_surface::CORE);
+    if k == dr_compat_surface::ALIAS { return type_subject(&e.img, id); }
+    if k <= dr_compat_surface::REFINEMENT {
+        let mut out = cert_text::copy(b"type {\"Refined\":");
+        if k == dr_compat_surface::STRUCT { cert_text::reset(&mut out, b"type {\"Struct\":"); }
+        if k == dr_compat_surface::ENUM { cert_text::reset(&mut out, b"type {\"Enum\":"); }
+        cert_text::number(&mut out, id);
+        put(&mut out, b"}");
+        return out;
+    }
+    let mut out = cert_text::copy(b"lemma ");
+    if k == dr_compat_surface::FN { cert_text::reset(&mut out, b"fn "); }
+    if k == dr_compat_surface::SPEC_FN { cert_text::reset(&mut out, b"spec "); }
+    if k == dr_compat_surface::EXAMPLE { cert_text::reset(&mut out, b"example "); }
+    cert_text::number(&mut out, id);
+    out
+}
+fn request(o: &mut Delta, k: &Key, slot: &[u8], was: &[u8], now: &[u8]) uses alloc {
+    push(&mut o.requests, &k.owner);
+    push(&mut o.requests, &k.module);
+    push(&mut o.requests, &k.name);
+    push(&mut o.requests, &k.kind);
+    push(&mut o.requests, &slot);
+    push(&mut o.requests, &was);
+    push(&mut o.requests, &now);
+}
+
+// The row of the function that an example is about.
+fn target(e: &Env, s: &Surface, r: usize) -> usize {
+    let i = at(&s, r, dr_compat_surface::CORE) as usize;
+    let f = image::get(&e.img, image::item(&e.img, image::get(&e.img, e.img.root, core_ids::PROGRAM_EXAMPLES), i), core_ids::EXAMPLE_CALLEE);
+    for q in 0usize..count(&s) { if at(&s, q, dr_compat_surface::KIND) == dr_compat_surface::FN && at(&s, q, dr_compat_surface::CORE) == f { return q + 1; } }
+    0
+}
+fn exposed(s: &Surface, r: usize) -> bool { at(&s, r, dr_compat_surface::PUBLIC) == 1 || at(&s, r, dr_compat_surface::ENTRY) == 1 }
+
+fn observed(a: &Env, x: &Surface, b: &Env, y: &Surface, m: &Match, seen: &List, r: usize, k: &Key, o: &mut Delta) uses alloc {
+    let t = target(&a, &x, r);
+    if t == 0 || !exposed(&x, t - 1) || m.rows[t - 1] == 0 || m.same[t - 1] == 0 { return; }
+    let u = m.rows[t - 1] - 1;
+    if at(&y, u, dr_compat_surface::KIND) != dr_compat_surface::FN || !exposed(&y, u) { return; }
+    // Another signature of the target has a row of its own.
+    if !same_signature(&a, &x, t - 1, &b, &y, u) { return; }
+    let own = closure(&x, r);
+    match cert_text::locate(&seen, &own) { Some(_) => { return; }, None => {}, }
+    // The same number of the same target can only have another closure here.
+    let was = subject(&a, &x, r);
+    let now = subject(&b, &y, u);
+    request(&mut o, &k, b"", &was, &now);
+}
+
+fn aggregates(a: &Env, x: &Surface, r: usize, b: &Env, y: &Surface, n: usize, k: &Key, o: &mut Delta) uses alloc {
+    let one = routes(&a, &x, r);
+    if one.types.len() == 0 { return; }
+    let two = routes(&b, &y, n);
+    for i in 0usize..one.types.len() {
+        let slot = entry(&one.names, i);
+        for j in 0usize..two.types.len() {
+            if cert_text::compare_entry(&two.names, j, &slot) != 0 { continue; }
+            if !same_type(&a, &x, one.types[i], &b, &y, two.types[j]) { continue; }
+            let d = entry(&one.digests, i);
+            if cert_text::compare_entry(&two.digests, j, &d) == 0 { continue; }
+            let was = type_subject(&a.img, one.types[i]);
+            let now = type_subject(&b.img, two.types[j]);
+            request(&mut o, &k, &slot, &was, &now);
+        }
+    }
+}
+
+pub fn compare(a: &Env, x: &Surface, b: &Env, y: &Surface) -> Delta uses alloc {
+    let mut o = Delta { breaks: cert_text::list(), unknown: cert_text::list(), requests: cert_text::list() };
+    let m = matched(&a, &x, &b, &y);
+    let reach = reached(&a, &x, &b, &y, &m);
+    let mut all = cert_text::list();
+    for r in 0usize..count(&y) {
+        if at(&y, r, dr_compat_surface::KIND) != dr_compat_surface::EXAMPLE { continue; }
+        let t = target(&b, &y, r);
+        if t != 0 && exposed(&y, t - 1) { let d = closure(&y, r); push(&mut all, &d); }
+    }
+    let seen = cert_text::sorted(&all);
+    for r in 0usize..count(&x) {
+        let kind = at(&x, r, dr_compat_surface::KIND);
+        let owner = dr_compat_surface::owner_of(&x, r);
+        let module = dr_compat_surface::text(&a.img, at(&x, r, dr_compat_surface::MODULE));
+        let name = dr_compat_surface::text(&a.img, at(&x, r, dr_compat_surface::NAME));
+        let form = dr_compat_surface::kind_word(kind);
+        let k = key(&owner, &module, &name, &form);
+        if kind == dr_compat_surface::EXAMPLE { observed(&a, &x, &b, &y, &m, &seen, r, &k, &mut o); continue; }
+        let open_to_all = exposed(&x, r);
+        if !open_to_all && reach.shape[r] == 0 && reach.exact[r] == 0 { continue; }
+        if m.rows[r] == 0 || m.same[r] == 0 { if open_to_all { add(&mut o, &k, b"removed", &form, b"absent", b""); } continue; }
+        let n = m.rows[r] - 1;
+        if at(&y, n, dr_compat_surface::KIND) != kind {
+            if open_to_all { let other = dr_compat_surface::kind_word(at(&y, n, dr_compat_surface::KIND)); add(&mut o, &k, b"kind", &form, &other, b""); }
+            continue;
+        }
+        let public = at(&x, r, dr_compat_surface::PUBLIC) == 1;
+        if public && at(&y, n, dr_compat_surface::PUBLIC) == 0 { add(&mut o, &k, b"public", b"true", b"false", b""); }
+        if public && at(&x, r, dr_compat_surface::SEALED) == 1 && at(&y, n, dr_compat_surface::SEALED) == 0 { add(&mut o, &k, b"spec-file-access", b"true", b"false", b""); }
+        let comparable = data(&a, &x, r, &b, &y, n, &k, &mut o);
+        if open_to_all && exposed(&y, n) { aggregates(&a, &x, r, &b, &y, n, &k, &mut o); }
+        if !comparable || kind == dr_compat_surface::CONSTANT || (!open_to_all && reach.exact[r] == 0) { continue; }
+        let one = closure(&x, r);
+        let two = closure(&y, n);
+        if is(&one, &two) { continue; }
+        let was = subject(&a, &x, r);
+        let now = subject(&b, &y, n);
+        request(&mut o, &k, b"", &was, &now);
+    }
+    o
+}

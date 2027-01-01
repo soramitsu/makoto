@@ -166,7 +166,7 @@ d=formal/native/reconciliation
 packet="$base/qualification-sail-20261221"
 arm="$base/qualification-dispatch-20261221/arm64"
 prior="$base/qualification-retry-20261221"
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/register_objects.sh" --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --out "$work/objects"
 native=(--object "$work/objects/fixed/armv9.o" --gmp "$gmp")

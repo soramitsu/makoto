@@ -1,68 +1,14 @@
-use std::byte_fields::quoted;
-use std::byte_writer::writer;
-use std::byte_writer::put;
-use std::byte_writer::finish;
 use std::bytes::equal;
-use std::bytes::find;
 use std::bytes::starts_with;
 use std::json::field;
 use std::json_value::array_offsets;
 use std::json_value::string;
 
-fn clean(text: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let mut out = writer();
-    let mut p = 0usize;
-    while p < text.len()
-        decreases text.len()-p
-    {
-        let c = text[p];
-        if c == 47 && text.len()-p >= 2 && text[p+1] == 47 {
-            let stop = find(&text,b"\n",p+2);
-            if stop <= p { return None; }
-            p = stop;
-        } else if c == 34 {
-            let literal = quoted(&text,p,34,92)?;
-            put(&mut out,&text[p..literal.next]);
-            p = literal.next;
-        } else {
-            if !(c == 32 || (9 <= c && c <= 13)) { put(&mut out,&text[p..p+1]); }
-            p += 1;
-        }
-    }
-    finish(out)
-}
-
-pub fn compact(text: &[u8]) -> Option<Vec<u8>> {
-    let data = clean(&text)?;
-    let mut out = writer();
-    let mut p = 0usize;
-    while p < data.len()
-        decreases data.len()-p
-    {
-        let start = find(&data,b"Err(\"",p);
-        if start < p || start > data.len() { return None; }
-        put(&mut out,&data[p..start]);
-        if start == data.len() { break; }
-        if data.len()-start < 5 { return None; }
-        let literal = quoted(&data,start+4,34,92)?;
-        if literal.next < data.len() && data[literal.next] == 41 {
-            put(&mut out,b"Err(REJECT)");
-            p = literal.next+1;
-        } else {
-            put(&mut out,&data[start..literal.next]);
-            p = literal.next;
-        }
-    }
-    let normalized = finish(out)?;
-    if text.len() == 0 && normalized.len() > 0 { return None; }
-    Some(normalized)
-}
-
-pub fn selected(rows: &[Decision], name: &[u8]) -> Option<usize> {
-    if rows.len() == 0 { return None; }
-    for i in 0usize..rows.len() {
-        if i >= rows.len() { return None; }
-        if equal(&rows[i].name,&name) { return Some(rows[i].value); }
+pub fn selected(rows: &Decisions, name: &[u8]) -> Option<usize> {
+    if name.len() == 0 { return None; }
+    for i in 0usize..rows.names.len() {
+        if i >= rows.names.len() || i >= rows.values.len() { return None; }
+        if equal(&rows.names[i],&name) { return Some(rows.values[i]); }
     }
     None
 }
@@ -89,10 +35,10 @@ fn choose(text: &[u8], rules: &[u8], offset: usize) -> Option<[usize;2]> uses al
     Some([size,p])
 }
 
-pub fn lift(text: &[u8], rules: &[u8], name: &[u8]) -> Option<Vec<Decision>> {
+pub fn lift(text: &[u8], rules: &[u8], name: &[u8]) -> Option<Decisions> {
     if rules.len() == 0 { return None; }
     let fragments = array_offsets(&rules,field(&rules,0,&name))?;
-    let mut out: Vec<Decision> = vec_new();
+    let mut out = Decisions { names:vec_new(), values:vec_new() };
     let mut p = 0usize;
     for i in 0usize..fragments.len() {
         if i >= fragments.len() || p > text.len() { return None; }
@@ -108,9 +54,12 @@ pub fn lift(text: &[u8], rules: &[u8], name: &[u8]) -> Option<Vec<Decision>> {
             let label = string(&rules,entry[0])?;
             if selected(&out,&label) != None { return None; }
             let choice = choose(&text[p..text.len()],&rules,entry[1])?;
-            let ok = vec_try_reserve(&mut out,1);
+            let ok = vec_try_reserve(&mut out.names,1);
             if !ok { return None; }
-            vec_push(&mut out,Decision { name:label,value:choice[1] });
+            let more = vec_try_reserve(&mut out.values,1);
+            if !more { return None; }
+            vec_push(&mut out.names,label);
+            vec_push(&mut out.values,choice[1]);
             choice[0]
         };
         if size > text.len()-p { return None; }

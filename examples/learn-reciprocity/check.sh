@@ -8,7 +8,12 @@ root=$(CDPATH='' cd "$here/../.." && pwd -P)
 case "${1:-test}/$#" in
     test/0|test/1|prove/1|verify/2|verify/3|euler/1|euler/2|foundations/1|rebuild/1) ;;
     kernel/2|dependent/1|native/1|square/1|cubic/1|inert/1|pentagonal/1|scope/1|artin/1|export-euler/1|ring/1|joint/1|metatheory/1) ;;
-    *) echo "usage: $0 [test | prove | verify PROOF [LAWS] | euler [FILE] | kernel FILE | dependent | native | square | cubic | inert | pentagonal | scope | artin | joint | export-euler | ring | metatheory | foundations | rebuild]" >&2; exit 2 ;;
+    metatheory-book/2)
+        if [ -z "$2" ] || [ -e "$2" ] || [ -L "$2" ]; then
+            echo "metatheory-book requires a new output file" >&2
+            exit 2
+        fi ;;
+    *) echo "usage: $0 [test | prove | verify PROOF [LAWS] | euler [FILE] | kernel FILE | dependent | native | square | cubic | inert | pentagonal | scope | artin | joint | export-euler | ring | metatheory | metatheory-book FILE | foundations | rebuild]" >&2; exit 2 ;;
 esac
 mode=${1:-test}
 case "$mode" in cubic|joint) mode=native ;; esac
@@ -57,7 +62,7 @@ verify_proof() {
 
 kernel=$root/toolchain/reciprocity
 case "$mode" in
-    test|metatheory)
+    test|metatheory|metatheory-book)
         # Project the exact translation unit used by dependent replay.
         mkdir "$tmp/core"
         build_program dependent "$tmp/core" "$kernel/kernel.mkt"
@@ -71,9 +76,14 @@ case "$mode" in
             build_program "$reader" "$tmp/meta-src" "$kernel/$reader.mkt" prooflex
         done
         cp "$kernel/cpattern.mkt" "$tmp/meta-src/"
-        for reader in mainread runread skipread initread telread primread nodestore; do
+        for reader in mainread runread skipread initread telread primread nodestore headread; do
             build_program "$reader" "$tmp/meta-src" "$kernel/$reader.mkt" prooflex cpattern
         done
+        if [ "$mode" = metatheory-book ]; then
+            sh "$here/meta-test.sh" "$tmp" "$kernel/meta" --book
+            (set -C; cat "$tmp/valid" > "$2")
+            exit 0
+        fi
         sh "$here/meta-test.sh" "$tmp" "$kernel/meta"
         if [ "$mode" = metatheory ]; then exit 0; fi ;;
 esac

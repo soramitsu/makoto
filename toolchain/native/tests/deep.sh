@@ -2,6 +2,7 @@
 # Check that running out of stack stops at the guard page, with a signal
 # and no other effect, and that ordinary recursion is deep enough.
 #   sh deep.sh TOOLS
+# ../linux/check.sh sets LINK and RUN, as for classes.sh.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 tools=$1
@@ -12,13 +13,13 @@ bad=0
 build() {
     "$tools/flow" > "$work/flow"
     "$tools/arm64" < "$work/flow" > "$work/program.o"
-    cc "$work/program.o" "$tools/runtime.o" -o "$work/program"
+    ${LINK:-cc -o} "$work/program" "$work/program.o" "$tools/runtime.o"
 }
 # stops NAME: a source on standard input that recurses without end.
 stops() {
     build
     status=0
-    (ulimit -c 0; "$work/program" > "$work/out" 2> "$work/error") 2> /dev/null || status=$?
+    (ulimit -c 0; ${RUN:-} "$work/program" > "$work/out" 2> "$work/error") 2> /dev/null || status=$?
     # SIGSEGV or SIGBUS, as the seed's C.
     if [ "$status" -ne 139 ] && [ "$status" -ne 138 ] || [ -s "$work/error" ] || [ -s "$work/out" ]; then
         echo "$1: status $status, $(head -c 200 "$work/error") $(head -c 100 "$work/out")"; bad=1
@@ -49,6 +50,6 @@ build <<'SOURCE'
 fn f(n: u64) -> u64 { if n == 0 { return 0; } return f(n - 1) + 1; }
 fn main() uses io { print_uint(f(1000000)); }
 SOURCE
-[ "$("$work/program")" = 1000000 ] || { echo 'recursion to a depth of 1000000 fails'; bad=1; }
+[ "$(${RUN:-} "$work/program")" = 1000000 ] || { echo 'recursion to a depth of 1000000 fails'; bad=1; }
 [ "$bad" -eq 0 ] || exit 1
 echo '3 programs stop at the guard page, and one recurses a million times'

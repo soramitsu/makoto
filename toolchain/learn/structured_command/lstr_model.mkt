@@ -1,0 +1,447 @@
+// The source text of a fitted model as one i64 expression.
+//
+// Interface
+//   emit(m, features, lows, highs, low, high, prefix) -> Part
+//        `m` is one complete list of general/model. Each input has an i64
+//        expression in `features` and its range, by the bits of the ends.
+//        Fresh names start with `prefix`. `statements` stand before the
+//        `value`, and `cost` estimates the arithmetic and the branches.
+//        Not `good` when a sum on the way can leave the signed 64-bit
+//        range for some input, even if the result would fit
+//
+// general/write.mkt has another form of the same models, for functions that
+// are measured there. This is the text that a package receives, and the size
+// of a trial counts its bytes.
+use cert_text::List;
+use cert_text::entry;
+use cert_text::entries;
+use cert_text::fill;
+use cert_text::put;
+use model::signed;
+use model::bits;
+
+pub struct Part { pub good: bool, pub statements: Vec<u8>, pub value: Vec<u8>, pub cost: usize }
+
+struct Sum { good: bool, text: Vec<u8>, low: i64, high: i64, cost: usize }
+
+const DEPTH: usize = 9;
+
+fn at_point(n: i64) -> Sum uses alloc { Sum { good: true, text: vec_new(), low: n, high: n, cost: 0 } }
+fn nothing() -> Sum uses alloc { Sum { good: false, text: vec_new(), low: 0, high: 0, cost: 0 } }
+fn less(a: i64, b: i64) -> i64 { if b < a { b } else { a } }
+fn more(a: i64, b: i64) -> i64 { if a < b { b } else { a } }
+fn fits(v: i128) -> bool { v >= (i64::MIN as i128) && v <= (i64::MAX as i128) }
+
+fn digits(n: i64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::signed(&mut out,n);
+    out
+}
+
+fn literal(out: &mut Vec<u8>, n: i64) uses alloc {
+    cert_text::signed(&mut out,n);
+    put(&mut out,b"i64");
+}
+
+fn numbered(prefix: &[u8], letter: &[u8], i: usize) -> Vec<u8> uses alloc {
+    let mut out = fill(b"{}{}",&prefix,&letter,b"");
+    cert_text::number(&mut out,i as u64);
+    out
+}
+
+// Every product and every partial sum must fit, in the order of the text.
+fn widen(s: &mut Sum, low: i64, high: i64, weight: i64) {
+    let a = (low as i128)*(weight as i128);
+    let b = (high as i128)*(weight as i128);
+    let mut least = s.low as i128;
+    let mut most = s.high as i128;
+    if a < b { least += a; most += b; } else { least += b; most += a; }
+    if !fits(a) || !fits(b) || !fits(least) || !fits(most) { s.good = false; return; }
+    s.low = least as i64;
+    s.high = most as i64;
+}
+
+fn product(s: &mut Sum, value: &[u8], low: i64, high: i64, weight: i64) uses alloc {
+    if weight == 0 { return; }
+    widen(&mut s,low,high,weight);
+    if !s.good { return; }
+    if weight == -1 && s.text.len() > 0 {
+        put(&mut s.text,b" - ");
+        put(&mut s.text,&value);
+        s.cost += 1;
+        return;
+    }
+    if s.text.len() > 0 {
+        put(&mut s.text,b" + ");
+        s.cost += 1;
+    }
+    put(&mut s.text,&value);
+    if weight != 1 {
+        put(&mut s.text,b" * (");
+        literal(&mut s.text,weight);
+        put(&mut s.text,b")");
+        s.cost += 1;
+    }
+}
+
+// A bias and its weights. Positive terms come first, so that a difference
+// reads like one.
+fn linear(w: &[u64], names: &List, lows: &[u64], highs: &[u64]) -> Sum uses alloc {
+    if w.len() != lows.len()+1 { return nothing(); }
+    let mut s = at_point(signed(w[0]));
+    if w[0] != 0 { literal(&mut s.text,signed(w[0])); }
+    for side in 0usize..2 {
+        for j in 0usize..lows.len() {
+            let weight = signed(w[1+j]);
+            if weight == 0 || (weight < 0) != (side == 1) { continue; }
+            let name = entry(&names,j);
+            product(&mut s,&name,signed(lows[j]),signed(highs[j]),weight);
+            if !s.good { return s; }
+        }
+    }
+    if s.text.len() == 0 { put(&mut s.text,b"0i64"); }
+    s
+}
+
+// The bias and weights a + weight*b. False when one does not fit.
+fn mixed(a: &[u64], weight: i64, b: &[u64], out: &mut Vec<u64>) -> bool uses alloc {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() {
+        let scaled = (weight as i128)*(signed(b[i]) as i128);
+        let sum = (signed(a[i]) as i128)+scaled;
+        if !fits(scaled) || !fits(sum) { return false; }
+        core_types::append(&mut out,bits(sum as i64));
+    }
+    true
+}
+
+// The positive or the negative part of a unit.
+fn half(unit: &[u64], sign: i64, out: &mut Vec<u64>) -> bool uses alloc {
+    for i in 0usize..unit.len() {
+        let weight = signed(unit[i]);
+        if weight == i64::MIN && sign < 0 { return false; }
+        core_types::append(&mut out,bits(more(weight*sign,0)));
+    }
+    true
+}
+
+fn opposites(a: &[u64], b: &[u64]) -> bool {
+    for i in 0usize..a.len() {
+        if signed(a[i]) == i64::MIN || -signed(a[i]) != signed(b[i]) { return false; }
+    }
+    true
+}
+
+// One rectifier as two affine branches. The active one is the base plus the
+// weighted unit. The comparison is of the positive and the negative part of
+// the unit, so a comparison of two inputs stays one.
+fn piecewise(base: &[u64], unit: &[u64], weight: i64, names: &List, lows: &[u64], highs: &[u64]) -> Sum uses alloc {
+    let mut active: Vec<u64> = vec_new();
+    let mut plus: Vec<u64> = vec_new();
+    let mut minus: Vec<u64> = vec_new();
+    if !mixed(&base,weight,&unit,&mut active) { return nothing(); }
+    let a = linear(&active,&names,&lows,&highs);
+    let b = linear(&base,&names,&lows,&highs);
+    if !a.good || !b.good || !half(&unit,1,&mut plus) || !half(&unit,-1,&mut minus) { return nothing(); }
+    let left = linear(&plus,&names,&lows,&highs);
+    let right = linear(&minus,&names,&lows,&highs);
+    if !left.good || !right.good { return nothing(); }
+    let opposite = opposites(&base,&active);
+    // The larger of the two for a positive weight, else the smaller.
+    let mut s = at_point(0);
+    if weight >= 0 {
+        s.low = more(a.low,b.low);
+        s.high = more(a.high,b.high);
+        if opposite { s.low = more(s.low,0); }
+    } else {
+        s.low = less(a.low,b.low);
+        s.high = less(a.high,b.high);
+        if opposite { s.high = less(s.high,0); }
+    }
+    let test = fill(b"(if {} >= {} { ",&left.text,&right.text,b"");
+    let sides = fill(b"{} } else { {} })",&a.text,&b.text,b"");
+    put(&mut s.text,&test);
+    put(&mut s.text,&sides);
+    s.cost = 3+left.cost+right.cost+(if a.cost > b.cost { a.cost } else { b.cost });
+    s
+}
+
+// Where the bias of a unit starts, in a network with one unit in each layer.
+fn unit_at(inputs: usize, layers: usize, k: usize) -> usize {
+    let mut at = model::START+1+inputs+layers;
+    for i in 0usize..k { at += 1+inputs+i; }
+    at
+}
+
+// base + w*max(0,unit) is the larger of base and base + w*unit for a positive
+// w, the smaller for a negative one. When the other side reads the original
+// inputs alone at every step, the network is a chain of comparisons.
+fn chained(m: &[u64], names: &List, lows: &[u64], highs: &[u64], prefix: &[u8], code: &mut Vec<u8>) -> Sum uses alloc {
+    let inputs = lows.len();
+    let layers = m[3] as usize;
+    let mut now: Vec<u64> = vec_new();
+    for i in 0usize..1+inputs+layers { core_types::append(&mut now,m[model::START+i]); }
+    // The other side of each layer, from the last to the first.
+    let mut texts = cert_text::list();
+    let mut parts: Vec<u64> = vec_new();
+    let mut k = layers;
+    while k > 0 {
+        k -= 1;
+        let w = signed(now[1+inputs+k]);
+        if w == 0 { return nothing(); }
+        for i in 0usize..k { if now[1+inputs+i] != 0 { return nothing(); } }
+        let other = linear(&now[0..1+inputs],&names,&lows,&highs);
+        if !other.good { return nothing(); }
+        cert_text::push(&mut texts,&other.text);
+        core_types::append(&mut parts,bits(other.low));
+        core_types::append(&mut parts,bits(other.high));
+        core_types::append(&mut parts,other.cost as u64);
+        core_types::append(&mut parts,if w > 0 { 1u64 } else { 0u64 });
+        let at = unit_at(inputs,layers,k);
+        let mut next: Vec<u64> = vec_new();
+        if !mixed(&now[0..1+inputs+k],w,&m[at..at+1+inputs+k],&mut next) { return nothing(); }
+        for i in 0usize..next.len() { now[i] = next[i]; }
+    }
+    let mut s = linear(&now[0..1+inputs],&names,&lows,&highs);
+    if !s.good { return s; }
+    for i in 0usize..layers {
+        let j = layers-1-i;
+        let greater = parts[4*j+3] == 1;
+        let name = numbered(&prefix,b"h",i);
+        let other = entry(&texts,j);
+        let test = fill(b"let {} = if {} ",&name,&s.text,b"");
+        let sides = fill(b" {} { {} } else { ",&other,&s.text,b"");
+        let last = fill(b"{} };\n",&other,b"",b"");
+        put(&mut code,&test);
+        if greater { put(&mut code,b">="); } else { put(&mut code,b"<="); }
+        put(&mut code,&sides);
+        put(&mut code,&last);
+        let low = signed(parts[4*j]);
+        let high = signed(parts[4*j+1]);
+        s.low = if greater { more(s.low,low) } else { less(s.low,low) };
+        s.high = if greater { more(s.high,high) } else { less(s.high,high) };
+        s.cost += parts[4*j+2] as usize+3;
+        cert_text::reset(&mut s.text,&name);
+    }
+    s
+}
+
+fn deep(m: &[u64], names: &List, lows: &[u64], highs: &[u64], prefix: &[u8], statements: &mut Vec<u8>) -> Sum uses alloc {
+    let inputs = lows.len();
+    let layers = m[3] as usize;
+    if layers < 2 { return nothing(); }
+    let mut all = cert_text::list();
+    let mut least: Vec<u64> = vec_new();
+    let mut most: Vec<u64> = vec_new();
+    for j in 0usize..inputs {
+        let name = entry(&names,j);
+        cert_text::push(&mut all,&name);
+        core_types::append(&mut least,lows[j]);
+        core_types::append(&mut most,highs[j]);
+    }
+    let mut cost = 0usize;
+    let mut code: Vec<u8> = vec_new();
+    for k in 0usize..layers {
+        let at = unit_at(inputs,layers,k);
+        let one = linear(&m[at..at+1+inputs+k],&all,&least,&most);
+        if !one.good { return nothing(); }
+        let name = numbered(&prefix,b"h",k);
+        if one.high > 0 && one.low < 0 {
+            let whole = numbered(&prefix,b"z",k);
+            let sum = fill(b"let {} = {};\n",&whole,&one.text,b"");
+            let kept = fill(b"let {} = if {} > 0 { {} } else { 0i64 };\n",&name,&whole,&whole);
+            put(&mut code,&sum);
+            put(&mut code,&kept);
+            cost += one.cost+2;
+        } else if one.high > 0 {
+            let kept = fill(b"let {} = {};\n",&name,&one.text,b"");
+            put(&mut code,&kept);
+            cost += one.cost;
+        } else {
+            let zero = fill(b"let {} = 0i64;\n",&name,b"",b"");
+            put(&mut code,&zero);
+        }
+        cert_text::push(&mut all,&name);
+        core_types::append(&mut least,bits(more(one.low,0)));
+        core_types::append(&mut most,bits(more(one.high,0)));
+    }
+    let mut out = linear(&m[model::START..model::START+1+inputs+layers],&all,&least,&most);
+    if !out.good { return out; }
+    out.cost += cost;
+    let mut chain: Vec<u8> = vec_new();
+    let folded = chained(&m,&names,&lows,&highs,&prefix,&mut chain);
+    if folded.good && folded.cost <= out.cost { put(&mut statements,&chain); return folded; }
+    put(&mut statements,&code);
+    out
+}
+
+#[derive(Copy)]
+struct Branch { good: bool, low: i64, high: i64, cost: usize, end: usize }
+
+// The tree at `at`. Its range and longest path go back to the caller, and
+// the position after it.
+fn tree(m: &[u64], at: usize, names: &List, text: &mut Vec<u8>, levels: usize) -> Branch uses alloc decreases levels {
+    let failed = Branch { good: false, low: 0, high: 0, cost: 0, end: at };
+    if at+1 >= m.len() || levels == 0 { return failed; }
+    let limit = signed(m[at+1]);
+    if m[at] == 0 {
+        literal(&mut text,limit);
+        return Branch { good: true, low: limit, high: limit, cost: 0, end: at+2 };
+    }
+    let j = m[at]-1;
+    if j >= entries(&names) as u64 { return failed; }
+    let name = entry(&names,j as usize);
+    put(&mut text,b"if ");
+    put(&mut text,&name);
+    put(&mut text,b" <= ");
+    literal(&mut text,limit);
+    put(&mut text,b" { ");
+    let a = tree(&m,at+2,&names,&mut text,levels-1);
+    if !a.good { return failed; }
+    put(&mut text,b" } else { ");
+    let b = tree(&m,a.end,&names,&mut text,levels-1);
+    if !b.good { return failed; }
+    put(&mut text,b" }");
+    Branch { good: true, low: less(a.low,b.low), high: more(a.high,b.high), cost: 3+(if a.cost > b.cost { a.cost } else { b.cost }), end: b.end }
+}
+
+fn single(m: &[u64], names: &List) -> Sum uses alloc {
+    let mut s = at_point(0);
+    let one = tree(&m,model::NODES,&names,&mut s.text,DEPTH);
+    s.good = one.good;
+    s.low = one.low;
+    s.high = one.high;
+    s.cost = one.cost;
+    s
+}
+
+fn boosted(m: &[u64], names: &List) -> Sum uses alloc {
+    let bias = signed(m[3]);
+    let trees = m[2] as usize;
+    let mut s = at_point(bias);
+    if bias != 0 || trees == 0 { literal(&mut s.text,bias); }
+    let mut at = model::START;
+    for k in 0usize..trees {
+        if s.text.len() > 0 {
+            put(&mut s.text,b" + ");
+            s.cost += 1;
+        }
+        put(&mut s.text,b"(");
+        let one = tree(&m,at,&names,&mut s.text,DEPTH);
+        put(&mut s.text,b")");
+        if !one.good { return nothing(); }
+        widen(&mut s,one.low,one.high,1);
+        if !s.good { return s; }
+        s.cost += one.cost;
+        at = one.end;
+    }
+    s
+}
+
+// The sum of a network with at most one layer.
+fn shallow(m: &[u64], names: &List, lows: &[u64], highs: &[u64], prefix: &[u8], statements: &mut Vec<u8>) -> Sum uses alloc {
+    let n = lows.len()+1;
+    let units = m[3] as usize;
+    let mut s = linear(&m[model::START..model::START+n],&names,&lows,&highs);
+    if !s.good || units == 0 { return s; }
+    let mut code: Vec<u8> = vec_new();
+    let mut at = model::START+n;
+    for i in 0usize..units {
+        let unit = linear(&m[at+1..at+1+n],&names,&lows,&highs);
+        if !unit.good { return nothing(); }
+        let name = numbered(&prefix,b"h",i);
+        let sum = fill(b"let {} = {};\n",&name,&unit.text,b"");
+        put(&mut code,&sum);
+        let ramp = fill(b"(if {} > 0 { {} } else { 0i64 })",&name,&name,b"");
+        s.cost += unit.cost+2;
+        product(&mut s,&ramp,more(unit.low,0),more(unit.high,0),signed(m[at]));
+        if !s.good { return s; }
+        at += n+1;
+    }
+    if units == 1 {
+        let from = model::START+n;
+        let folded = piecewise(&m[model::START..from],&m[from+1..from+1+n],signed(m[from]),&names,&lows,&highs);
+        if folded.good { return folded; }
+    }
+    put(&mut statements,&code);
+    s
+}
+
+fn quotient(text: &[u8], divisor: &[u8]) -> Vec<u8> uses alloc { fill(b"((({}) as u64) / {}u64) as i64",&text,&divisor,b"") }
+
+// Division that drops the fraction, on magnitudes. A proof knows the
+// inequalities of an unsigned quotient, but a signed value can cross zero.
+fn divided(s: &mut Sum, divisor: i64, prefix: &[u8], statements: &mut Vec<u8>) uses alloc {
+    let parts = digits(divisor);
+    if s.low >= 0 {
+        let whole = quotient(&s.text,&parts);
+        cert_text::reset(&mut s.text,&whole);
+    } else if s.low == i64::MIN {
+        // The smallest number has no positive magnitude.
+        let whole = fill(b"({}) / {}i64",&s.text,&parts,b"");
+        cert_text::reset(&mut s.text,&whole);
+    } else {
+        let name = fill(b"{}num",&prefix,b"",b"");
+        let sum = fill(b"let {} = {};\n",&name,&s.text,b"");
+        put(&mut statements,&sum);
+        let size = fill(b"0i64 - {}",&name,b"",b"");
+        let part = quotient(&size,&parts);
+        let negative = fill(b"0i64 - ({})",&part,b"",b"");
+        s.cost += 2;
+        if s.high <= 0 { cert_text::reset(&mut s.text,&negative); } else {
+            s.cost += 2;
+            let other = quotient(&name,&parts);
+            let both = fill(b"(if {} < 0 { {} } else { {} })",&name,&negative,&other);
+            cert_text::reset(&mut s.text,&both);
+        }
+    }
+    let power = ((divisor as u64) & ((divisor as u64)-1)) == 0;
+    s.cost += if power { 1usize } else { 4usize };
+    s.low = s.low/divisor;
+    s.high = s.high/divisor;
+}
+
+fn limit(out: &mut Vec<u8>, raw: &[u8], operator: &[u8], n: i64) uses alloc {
+    let end = digits(n);
+    let test = fill(b"if {} {} {}i64 { ",&raw,&operator,&end);
+    let value = fill(b"{}i64 } else ",&end,b"",b"");
+    put(&mut out,&test);
+    put(&mut out,&value);
+}
+
+// The value before the ends of the output range apply.
+fn whole(m: &[u64], names: &List, lows: &[u64], highs: &[u64], prefix: &[u8], statements: &mut Vec<u8>) -> Sum uses alloc {
+    let kind = signed(m[0]);
+    if kind == model::TREE { return single(&m,&names); }
+    if kind == model::SUM { return boosted(&m,&names); }
+    if kind == model::DEEP { return deep(&m,&names,&lows,&highs,&prefix,&mut statements); }
+    if kind == model::NETWORK { return shallow(&m,&names,&lows,&highs,&prefix,&mut statements); }
+    let mut s = at_point(signed(m[1]));
+    literal(&mut s.text,signed(m[1]));
+    s
+}
+
+fn failed() -> Part uses alloc { Part { good: false, statements: vec_new(), value: vec_new(), cost: 0 } }
+
+pub fn emit(m: &[u64], features: &List, lows: &[u64], highs: &[u64], low: i64, high: i64, prefix: &[u8]) -> Part uses alloc {
+    let inputs = entries(&features);
+    if lows.len() != inputs || highs.len() != inputs || low > high || !model::complete(&m,inputs) { return failed(); }
+    for j in 0usize..inputs { if signed(lows[j]) > signed(highs[j]) { return failed(); } }
+    let mut statements: Vec<u8> = vec_new();
+    let mut s = whole(&m,&features,&lows,&highs,&prefix,&mut statements);
+    if !s.good { return failed(); }
+    let kind = signed(m[0]);
+    if (kind == model::NETWORK || kind == model::DEEP) && signed(m[2]) > 1 { divided(&mut s,signed(m[2]),&prefix,&mut statements); }
+    let raw = fill(b"{}raw",&prefix,b"",b"");
+    let mut clamp: Vec<u8> = vec_new();
+    if s.low < low { limit(&mut clamp,&raw,b"<",low); s.cost += 2; }
+    if s.high > high { limit(&mut clamp,&raw,b">",high); s.cost += 2; }
+    if clamp.len() > 0 {
+        let first = fill(b"let {} = {};\n",&raw,&s.text,b"");
+        put(&mut statements,&first);
+        let last = fill(b"({}{ {} })",&clamp,&raw,b"");
+        cert_text::reset(&mut s.text,&last);
+    }
+    let value = cert_text::copy(&s.text);
+    Part { good: true, statements: statements, value: value, cost: s.cost }
+}

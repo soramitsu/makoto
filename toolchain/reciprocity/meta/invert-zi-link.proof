@@ -1,0 +1,66 @@
+; A failed comparison needs bounds only for the fields reached
+; before the first mismatch. The tag and link are common to all cases.
+(def ZiMismatch (-> PdUnary BiI BiI MsWord MsWord MsWord RwAddr BiI Prop)
+  (fn data PdUnary len BiI max BiI k MsWord x MsWord y MsWord F RwAddr i BiI
+    (let j (BiS i) (let s (BiS j)
+    (let tag (McWordEq (F (data i)) k)
+    (let left (McWordEq (F (data j)) x)
+    (let right (McWordEq (F (data s)) y)
+      (Pi R Prop
+        (-> (-> (Not tag) R)
+            (-> tag (HzRoom max len i Pk1 j) (Not left) R)
+            (-> tag (HzRoom max len i Pk1 j) left (HzRoom max len i Pk2 s) (Not right) R)
+            R)))))))))
+
+(thm ZiField
+  (Pi data PdUnary len BiI max BiI i BiI off BiI j BiI use (-> MsWord CxCmd)
+      F RwAddr b BiI ok CxEnd
+    (-> (HzRoom max len i off j) (CxOk (use (F (data j))) F b ok)
+        (CxOk (ZgGet data len max i off use) F b ok)))
+  (fn data PdUnary len BiI max BiI i BiI off BiI j BiI use (-> MsWord CxCmd)
+      F RwAddr b BiI ok CxEnd
+      room (HzRoom max len i off j) next (CxOk (use (F (data j))) F b ok)
+    (HzAdd max len i off j (fn v BiI (CxGet data len v use)) F b ok room
+      (fn live (BiLt j len) (CxOkGet data len j use F b ok live next)))))
+
+; Reconstruct a single probe using the successor predicate at
+; the handle read from column seven.
+(thm ZiLink
+  (Pi data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      F RwAddr p MsWord miss CxCmd b BiI ok CxEnd P (-> MsWord Prop)
+    (let i (idx p)
+      (-> (Not (McWordEq p McZero)) (BiLt i len) (ZiMismatch data len max k x y F i)
+          (HzRoom max len i Pk7 (BiS (FsSix i))) (P (F (data (BiS (FsSix i)))))
+          (CxOk (ZgProbe data len max idx k x y p (ZgGoto P) miss) F b ok))))
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      F RwAddr p MsWord miss CxCmd b BiI ok CxEnd P (-> MsWord Prop)
+    (let i (idx p) (let j (BiS i) (let s (BiS j) (let t (BiS (FsSix i))
+    (let A (McWordEq (F (data i)) k)
+    (let B (McWordEq (F (data j)) x)
+    (let C (McWordEq (F (data s)) y)
+    (fn nz (Not (McWordEq p McZero)) bound (BiLt i len)
+        reject (ZiMismatch data len max k x y F i)
+        room (HzRoom max len i Pk7 t) tail (P (F (data t)))
+      (let link (ZgGet data len max i Pk7 (ZgGoto P))
+      (let right (fn r MsWord (CxIf (McWordEq r y) (CxSome p) link))
+      (let two (ZgGet data len max i Pk2 right)
+      (let left (fn l MsWord (CxIf (McWordEq l x) two link))
+      (let one (ZgGet data len max i Pk1 left)
+      (let tag (fn a MsWord (CxIf (McWordEq a k) one link))
+      (let follow (ZiField data len max i Pk7 t (ZgGoto P) F b ok room tail)
+      (let first (fn kind A fits (HzRoom max len i Pk1 j)
+                       body (CxOk (left (F (data j))) F b ok)
+            (CxOkYes A one link F b ok kind
+              (ZiField data len max i Pk1 j left F b ok fits body)))
+        (CxOkNo (McWordEq p McZero) miss (CxGet data len i tag) F b ok nz
+          (CxOkGet data len i tag F b ok bound
+            (reject (CxOk (tag (F (data i))) F b ok)
+              (fn bad (Not A) (CxOkNo A one link F b ok bad follow))
+              (fn kind A fits (HzRoom max len i Pk1 j) bad (Not B)
+                (first kind fits (CxOkNo B two link F b ok bad follow)))
+              (fn kind A fits (HzRoom max len i Pk1 j) same B more (HzRoom max len i Pk2 s)
+                  bad (Not C)
+                (first kind fits
+                  (CxOkYes B two link F b ok same
+                    (ZiField data len max i Pk2 s right F b ok more
+                      (CxOkNo C (CxSome p) link F b ok bad follow))))))))))))))))))))))))))

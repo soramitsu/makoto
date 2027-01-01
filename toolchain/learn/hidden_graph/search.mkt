@@ -33,6 +33,7 @@ struct Batch {
     states: Vec<u64>,
     columns: Vec<u8>,
     conflict: bool,
+    original_roots: bool,
 }
 
 fn prepare(rows: &[u64], ids: &[usize], labels: &[u8], tags: &[usize],
@@ -44,6 +45,8 @@ fn prepare(rows: &[u64], ids: &[usize], labels: &[u8], tags: &[usize],
         size += data::emitted(&rows,ids[i],scope);
     }
     batch.rows = size;
+    // Sampled roots already have their exact depth-limited neighborhoods.
+    batch.original_roots = !sampled && !scope.all;
     batch.conflict = sampled && data::conflict(&rows,&ids,&labels,&tags,outputs,scope);
     if !vec_try_reserve(&mut batch.states,4*size)
         || !vec_try_reserve(&mut batch.columns,size*outputs) { return false; }
@@ -65,35 +68,43 @@ fn prepare(rows: &[u64], ids: &[usize], labels: &[u8], tags: &[usize],
 }
 
 fn blank(outputs: usize, scope: Scope) -> Batch uses alloc {
-    Batch { scope: scope, outputs: outputs, rows: 0, states: vec_new(), columns: vec_new(), conflict: false }
+    Batch { scope: scope, outputs: outputs, rows: 0, states: vec_new(), columns: vec_new(),
+            conflict: false, original_roots: false }
 }
 
 fn gather(rows: &[u64], ids: &[usize], model: &[u64], work: &mut [u64],
-          scope: Scope, states: &mut Vec<u64>) {
+          batch: &mut Batch) {
+    let scope = batch.scope;
     let all = scope.all;
     let width = model[359] as usize;
     let mut pos = 0usize;
     for i in 0usize..ids.len() {
         let at = ids[i];
         let end = at+data::length(&rows,at);
-        network::propagate(&rows[at..end],&model,&mut work,all);
         let first = if all { 0usize } else { rows[at+2] as usize };
         let last = if all { rows[at] as usize } else { first+1 };
+        // Copies use the original vertex even if the root moves to slot zero.
+        let mut state = first;
+        if batch.original_roots {
+            state = network::rescore_root(&rows[at..end],&model,&mut work);
+        } else {
+            network::propagate(&rows[at..end],&model,&mut work,all);
+        }
         for v in first..last {
             let copies = data::copies(scope,rows[at+4+v]);
             for k in 0usize..copies {
-                for j in 0usize..width { states[pos+j] = work[4*v+j]; }
+                for j in 0usize..width { batch.states[pos+j] = work[4*state+j]; }
                 pos += 4;
             }
+            state += 1;
         }
     }
-    assert pos == states.len();
+    assert pos == batch.states.len();
 }
 
 fn evaluate(rows: &[u64], ids: &[usize], heads: &[u64], work: &mut [u64],
             batch: &mut Batch, model: &mut [u64], local: bool, ceiling: u64) -> Loss {
-    let scope = batch.scope;
-    gather(&rows,&ids,&model,&mut work,scope,&mut batch.states);
+    gather(&rows,&ids,&model,&mut work,&mut batch);
     let size = batch.rows;
     let width = model[359] as usize;
     let mut loss = Loss { squared: 0, max: 0, cost: 0 };

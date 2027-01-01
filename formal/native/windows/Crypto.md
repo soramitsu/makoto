@@ -3,14 +3,14 @@
 ## Reproduce
 
 Use the [Windows release tools](../../../docs/windows-services.md#reproduce-on-each-native-host)
-and a matching release build of Kamotsu. Run on each native host with
+and [Kamotsu built on the host](README.md#build-the-tools-on-windows). Run on each native host with
 `x86_64` or `aarch64` as appropriate.
 
 ```powershell
 $arch = "x86_64"
 & ./scripts/windows-crypto/setup.ps1 -Architecture $arch
 & ./formal/native/windows/provider_cases/run.ps1 -Architecture $arch
-python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu target/release/kamotsu.exe
+python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu target\makoto\bin\kamotsu.exe
 ```
 
 On the Linux audit host, put the [pinned Lean](../../lean/lean-toolchain),
@@ -18,7 +18,7 @@ On the Linux audit host, put the [pinned Lean](../../lean/lean-toolchain),
 Use Kamotsu built from this checkout.
 
 ```sh
-KAMOTSU="$PWD/target/release/kamotsu" sh formal/native/windows/provider_cases/test.sh
+KAMOTSU="$PWD/target/makoto/bin/kamotsu" sh formal/native/windows/provider_cases/test.sh
 ```
 
 The [provider checks](provider_cases/README.md) also support an optional

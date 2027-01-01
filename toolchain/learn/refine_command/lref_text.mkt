@@ -1,0 +1,218 @@
+// Text pieces with names, and templates that put them together.
+//
+// The candidate programs of the synthesis are rearranged source text. A rule
+// names its pieces once and then writes each candidate as one template.
+//
+// Interface
+//   words()                      no pieces yet
+//   set(w, name, value)          a piece. A second one with the same name
+//                                hides the first
+//   get(w, name) -> Vec<u8>      its text
+//   empty(w, name)               whether its text is empty
+//   def(w, name, template)       set with a filled template
+//   fill(w, template) -> Vec<u8> the template with
+//                                  {name}   the piece
+//                                  {#name}  the piece as a block, see block
+//                                  {{  }}   one brace
+//                                An `@` in a name stands for the digit w.at,
+//                                so that both arms of a match share a
+//                                template
+//   indent(out, text)            append every line, indented by four blanks
+//   block(text) -> Vec<u8>       the indented text in braces
+//   line_end(s, at)              where the line at this offset ends
+//   next_line(s, end)            where the one after it starts
+//   blank(s), leading(s)         no text but white space, and how much of it
+//                                there is before the text
+//   trim_end(s) -> usize         the length without white space at the end
+//   is(a, b)                     equal texts
+//
+// Lines are those of Rust's str::lines: a newline ends a line, a carriage
+// return before it belongs to the ending, and there is no line after the
+// last newline.
+use cert_text::byte;
+use cert_text::cell;
+use cert_text::put;
+use std::byte_index::compare;
+
+pub struct Words {
+    pool: Vec<u8>,
+    // For each piece: start and end of its name, then of its text.
+    cells: Vec<usize>,
+    pub at: usize
+}
+
+const CELLS: usize = 4;
+
+pub fn words() -> Words uses alloc { Words { pool: vec_new(), cells: vec_new(), at: 0 } }
+
+pub fn is(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && compare(&a,&b) == 0 }
+
+fn letter(b: u8, at: usize) -> u8 { if b == 64 { (48+at%10) as u8 } else { b } }
+
+pub fn set(w: &mut Words, name: &[u8], value: &[u8]) uses alloc {
+    let start = w.pool.len();
+    for i in 0usize..name.len() {
+        let c = letter(name[i],w.at);
+        byte(&mut w.pool,c);
+    }
+    let middle = w.pool.len();
+    put(&mut w.pool,&value);
+    let end = w.pool.len();
+    cell(&mut w.cells,start);
+    cell(&mut w.cells,middle);
+    cell(&mut w.cells,middle);
+    cell(&mut w.cells,end);
+}
+
+fn named(w: &Words, i: usize, name: &[u8]) -> bool {
+    let lo = w.cells[i];
+    if w.cells[i+1]-lo != name.len() { return false; }
+    for k in 0usize..name.len() {
+        if w.pool[lo+k] != letter(name[k],w.at) { return false; }
+    }
+    true
+}
+
+// A template that names no piece is a mistake in this program, so it stops
+// instead of proposing a different text.
+fn find(w: &Words, name: &[u8]) -> usize {
+    let mut i = w.cells.len();
+    while i >= CELLS {
+        i -= CELLS;
+        if named(&w,i,&name) { return i; }
+    }
+    assert false;
+    0
+}
+
+pub fn get(w: &Words, name: &[u8]) -> Vec<u8> uses alloc {
+    let i = find(&w,&name);
+    cert_text::copy(&w.pool[w.cells[i+2]..w.cells[i+3]])
+}
+
+pub fn empty(w: &Words, name: &[u8]) -> bool {
+    let i = find(&w,&name);
+    w.cells[i+2] == w.cells[i+3]
+}
+
+pub fn fill(w: &Words, template: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < template.len() {
+        let c = template[i];
+        if c != 123 && c != 125 { i += 1; continue; }
+        put(&mut out,&template[start..i]);
+        assert i+1 < template.len();
+        if template[i+1] == c {
+            byte(&mut out,c);
+            i += 2;
+            start = i;
+            continue;
+        }
+        assert c == 123;
+        let mut end = i+1;
+        while template[end] != 125 { end += 1; }
+        if template[i+1] == 35 {
+            let k = find(&w,&template[i+2..end]);
+            put(&mut out,b"{\n");
+            indent(&mut out,&w.pool[w.cells[k+2]..w.cells[k+3]]);
+            byte(&mut out,125);
+        } else {
+            let k = find(&w,&template[i+1..end]);
+            put(&mut out,&w.pool[w.cells[k+2]..w.cells[k+3]]);
+        }
+        i = end+1;
+        start = i;
+    }
+    put(&mut out,&template[start..template.len()]);
+    out
+}
+
+pub fn def(w: &mut Words, name: &[u8], template: &[u8]) uses alloc {
+    let value = fill(&w,&template);
+    set(&mut w,&name,&value);
+}
+
+pub fn line_end(s: &[u8], at: usize) -> usize {
+    let mut i = at;
+    while i < s.len() && s[i] != 10 { i += 1; }
+    if i < s.len() && i > at && s[i-1] == 13 { return i-1; }
+    i
+}
+
+pub fn next_line(s: &[u8], end: usize) -> usize {
+    let mut i = end;
+    if i < s.len() && s[i] == 13 { i += 1; }
+    if i < s.len() { i += 1; }
+    i
+}
+
+pub fn indent(out: &mut Vec<u8>, s: &[u8]) uses alloc {
+    let mut at = 0usize;
+    while at < s.len() {
+        let end = line_end(&s,at);
+        put(&mut out,b"    ");
+        put(&mut out,&s[at..end]);
+        byte(&mut out,10);
+        at = next_line(&s,end);
+    }
+}
+
+pub fn block(s: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"{\n");
+    indent(&mut out,&s);
+    byte(&mut out,125);
+    out
+}
+
+pub fn leading(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < s.len() && cert_text::is_space(cert_text::scalar(&s,i)) { i += cert_text::scalar_size(&s,i); }
+    i
+}
+
+pub fn blank(s: &[u8]) -> bool { leading(&s) == s.len() }
+
+pub fn trim_end(s: &[u8]) -> usize {
+    let mut end = s.len();
+    while end > 0 {
+        let mut i = end-1;
+        while i > 0 && s[i]&192 == 128 { i -= 1; }
+        if !cert_text::is_space(cert_text::scalar(&s[i..end],0)) { return end; }
+        end = i;
+    }
+    end
+}
+
+#[test]
+fn templates_name_their_pieces() uses alloc {
+    let mut w = words();
+    set(&mut w,b"cond",b"a == b");
+    set(&mut w,b"yes",b"x = 1;\nreturn x;\n");
+    let out = fill(&w,b"if {cond} {#yes} else {{}}\n");
+    assert is(&out,b"if a == b {\n    x = 1;\n    return x;\n} else {}\n");
+    def(&mut w,b"arm@",b"{yes}one;");
+    w.at = 1;
+    def(&mut w,b"arm@",b"{yes}two;");
+    let both = fill(&w,b"{arm0}|{arm1}");
+    assert is(&both,b"x = 1;\nreturn x;\none;|x = 1;\nreturn x;\ntwo;");
+    assert !empty(&w,b"cond");
+    set(&mut w,b"cond",b"");
+    assert empty(&w,b"cond");
+}
+
+#[test]
+fn lines_are_those_of_rust() uses alloc {
+    let plain = block(b"a\r\n\nb\n");
+    assert is(&plain,b"{\n    a\n    \n    b\n}");
+    // A carriage return without a newline is part of the last line.
+    let open = block(b"a\n\r");
+    assert is(&open,b"{\n    a\n    \r\n}");
+    let none = block(b"");
+    assert is(&none,b"{\n}");
+    assert trim_end(b"a \xe3\x80\x80\n") == 1;
+    assert blank(b" \t\xc2\xa0");
+    assert leading(b"\xc2\xa0 x") == 3;
+}

@@ -60,7 +60,7 @@ merge_imports() {
     "$entry_reader" merge "$work/groups" >"$work/merge"
     jq -r '.[0][] | [.[0],.[1],.[2].source_sha256,.[2].object_sha256] | @tsv' "$work/merge" >"$work/files"
     while IFS=$'\t' read -r name group source_hash object_hash; do
-        [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]]
+        [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]] || return 1
         case $group in
             0) roots=("${first[@]}") ;;
             1) roots=("${second[@]}") ;;
@@ -87,7 +87,7 @@ publish_entry() {
     local filename=$1
     "$entry_reader" pretty "$work/result" >"$tmp/$filename"
     cp "$tmp/$filename" "$stage/$filename"
-    [[ ! -e $out/${stage##*/} && ! -d $out/$filename ]]
+    [[ ! -e $out/${stage##*/} && ! -d $out/$filename ]] || return 1
     mv "$stage" "$out/"
     mv -f "$tmp/$filename" "$out/$filename"
     jq -r '.theorem' "$out/$filename"

@@ -67,7 +67,7 @@ else
         joint guard "$archive/report.json" "$(label "$plan" /pin)" >/dev/null
         execution=$archive
     else
-        [[ $(awk 'END {print NR}' "$out/assumptions") == 1 && $(<"$out/assumptions") == 'Audited '* ]]
+        [[ $(awk 'END {print NR}' "$out/assumptions") == 1 && $(<"$out/assumptions") == 'Audited '* ]] || exit 1
         cp "$out/vm" "$tree/LoanTraceExercise.lean"
         joint_lean "$tree" --run LoanTraceExercise.lean count "$(absolute "$combined/core.json")" >"$out/count.jsonl"
         joint_lean "$tree" --run LoanTraceExercise.lean nested "$(absolute "$nested/core.json")" >"$out/nested.jsonl"

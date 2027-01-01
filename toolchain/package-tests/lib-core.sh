@@ -4,9 +4,14 @@
 # generator of the obligations and the interpreter.
 . "$here/lib.sh"
 make_kept front env KEEP="$keep/front.new" sh -c 'sh toolchain/front/check.sh "$1" makotoc && mv "$KEEP" "${KEEP%.new}"' - "$seed"
+# The standard library as the package tool carries it, see recipe/archive.sh:
+# its packages keep their modules under one flat name.
+standard=$log/std
+mkdir "$standard"
+cp "$root"/std/*.mkt "$root"/std/text/src/*.mkt "$root"/std/collections/src/*.mkt "$root"/std/uint/src/*.mkt "$root"/std/bigint/src/*.mkt "$standard/"
 # The Core of a package that the front end accepts.
 core() { # PACKAGE FILE
-    "$keep/front/makotoc" emit-core --std "$root/std" "$1" > "$2" 2> "$log/front" ||
+    "$keep/front/makotoc" emit-core --std "$standard" "$1" > "$2" 2> "$log/front" ||
         { cat "$log/front" >&2; echo "$0: the front end refuses $1" >&2; exit 1; }
 }
 # An obligation of a program, the text of its goals and its definitions.

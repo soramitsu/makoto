@@ -47,8 +47,133 @@ given the additional storage, budget and field conditions.
 [FySound](meta/invert-f-sound.goal) constructs a decoder from the
 arena history through the end of the command loop. It uses that
 decoder to replay all eleven registrations and to interpret the
-plain or certificate result. This still requires a trace of the
-parser, synthesis and command operations.
+plain or certificate result. [GzSound](meta/invert-g-sound.goal)
+lets each registration use the already installed rules during
+synthesis. [HzSound](meta/invert-h-sound.goal) obtains the sort
+observations at all eleven registrations from projected executions
+of `sort_of` and the covered paths through `head`. This still requires
+traces of the parser, synthesis and command operations.
+[HzComputed](meta/invert-h-computed.goal) constructs a direct sort
+return and an immediate cache hit. It types the original term and
+proves membership at the level returned by both calls, given the
+preceding inference and the input invariants.
+[KzSound](meta/invert-k-sound.goal) proves declarative equality and
+equality of interpretations for a separate projection of recursive
+`head` calls. It covers memo hits, direct returns and LET misses.
+It needs heap and allocation invariants and a successful projected
+execution. [NzSound](meta/invert-n-sound.goal) adds APP misses where
+the function returns a lambda. It requires a typing derivation for
+the argument at the reached domain. [NzComputed](meta/invert-n-computed.goal)
+constructs the execution tree for an identity application with
+cached children and proves that its denotation belongs to that domain.
+[OzComputed](meta/invert-o-computed.goal) specializes the argument
+to `Prop` and the domain to `Type`. It derives the argument typing,
+the application typing and equality with `Prop` from the corresponding
+rows under the stated model and heap premises.
+[QzSound](meta/invert-q-sound.goal) obtains the beta argument typing
+from a nonempty type memo equal to the returned lambda's domain.
+[SzSound](meta/invert-s-sound.goal) interprets trees of successful
+`synth` calls consisting of type-cache hits and APP misses. It proves
+reachability, inference, declarative typing and membership. It uses
+the covered `head` paths, a contract for true returns from `equal`,
+and representation assumptions on the heaps.
+[TzSound](meta/invert-t-sound.goal) discharges that contract for
+identical handles and for equal weak heads when comparison bypasses
+the speculative loop.
+[UzSound](meta/invert-u-sound.goal) extends the same result to
+recursive comparison of distinct application heads. Each call
+must still bypass speculation or finish on identical input handles.
+[VzSound](meta/invert-v-sound.goal) adds the case where reducing
+an application rebuilds it with the reduced function and original
+argument. It covers the immediate non-APP exits from both spine
+lookups under an explicit contract for the returned node.
+[WzSound](meta/invert-w-sound.goal) derives the constructor contract
+from a bucket observation, a scan or insertion and assumptions on
+the returned heap and decoder.
+[XzSound](meta/invert-x-sound.goal) includes speculative comparison
+in those synthesis trees. When a child returns false the caller
+may still succeed by reducing both applications in the updated heap.
+Comparison that opens PI or LAM bodies remains outside this result.
+[YzSound](meta/invert-y-sound.goal) covers both binder kinds when
+the two openings with a shared fresh local return identical handles.
+The domains can be distinct and require recursive comparison.
+[ZzSound](meta/invert-z-sound.goal) obtains the fresh local from a
+checked counter write and an observed LOCAL bucket search or insertion.
+[ZaSound](meta/invert-za-sound.goal) derives the bound on old names
+from a history of the arena. Both results still require representation
+laws and a link from execution to the observed operations.
+[ZbSound](meta/invert-zb-sound.goal) builds that history from
+observations of the initialized vectors, memo edits, checked counter
+writes and compact bucket operations.
+[ZcSound](meta/invert-zc-sound.goal) derives the table invariant,
+slot bounds and bucket operations from a history using one heap
+slice and a projection of successful node calls.
+[ZdSound](meta/invert-zd-sound.goal) constructs a single decoder for
+the safe heaps and returns it with the judgments for the covered
+application trees.
+[ZeSound](meta/invert-ze-sound.goal) derives the binary allocation
+contract from the node projection, row layout, syntax stability
+and post-call heap safety.
+[ZfSound](meta/invert-zf-sound.goal) derives syntax of cached types
+from arena histories that record the constructor keys and writes
+to the two memo columns. It still needs a history for each safe heap.
+[ZgProjection](meta/invert-zg-projection.goal) derives the constructor
+premise of `ZfSound` from a projected loop and explicit storage
+witnesses. [ZgDecision](meta/invert-zg-decision.goal) proves that
+a hit selects the first matching handle and a miss reaches zero.
+[ZhNode](meta/invert-zh-node.goal) constructs one class of successful
+calls from the budget and hash calculation, an empty bucket, spare
+capacity and memory representation premises.
+[ZiSound](meta/invert-zi-sound.goal) replaces the abstract constructor
+in the application proof with checked bucket paths, buffer operations
+and row writes. [ZjSound](meta/invert-zj-sound.goal) also computes
+the loose bound and highest free identifier before publishing each
+new row. Both results require a history of the safe heaps and a
+synthesis tree for the covered calls.
+[ZkSound](meta/invert-zk-sound.goal) defines the allowed heaps by
+reachability from one initialized arena. It constructs the histories
+and derives closure under the checked writes and node calls. The
+representation of those heaps and the production call tree remain
+open obligations.
+[ZlSound](meta/invert-zl-sound.goal) threads the vector's base,
+length and capacity through reservation and the eight pushes. It
+proves that length stays within capacity at every reachable heap,
+given an initial observation and preservation of these two fields
+by ordinary stores. Connecting the observations to the C vector
+remains open.
+[ZmSound](meta/invert-zm-sound.goal) derives the initial observations
+from the two projected reserves and fills, the matching array reads
+and descriptor, and the starting value of the counter.
+[ZnSound](meta/invert-zn-sound.goal) derives the reads and the
+counter value from a sequence of projected word stores.
+[ZoSound](meta/invert-zo-sound.goal) reads the descriptor from an
+allocation history indexed by the largest bucket head. It derives
+the descriptor at entry and its stability on ordinary writes.
+[ZpSound](meta/invert-zp-sound.goal) derives the input heap for
+synthesis from histories whose constructor paths include the chosen
+allocation and operations. The history no longer needs the resulting
+descriptor as a premise on every insertion.
+[ZqSound](meta/invert-zq-sound.goal) uses these same paths inside
+the synthesis tree. It derives the descriptor at each reached call,
+including calls from replacement, head reduction and comparison.
+[ZrSound](meta/invert-zr-sound.goal) uses a successful execution of
+the projected metadata and push commands on a miss. It recovers
+the values written into the row and the return observation.
+Connecting those paths and the synthesis tree to a production run
+remains open.
+[LzSound](meta/invert-l-sound.goal) covers the last two calls in
+lambda synthesis. Given the earlier domain and body judgments and
+the arena invariants, it proves typing and membership at the type
+decoded from the returned handle. [LzUndo](meta/invert-l-undo.goal)
+shows that reopening the closed type with the same local recovers
+the original syntax tree.
+[MzSound](meta/invert-m-sound.goal) starts before opening the lambda
+body. It proves that changing the fresh local's value leaves the
+closed type unchanged. It still needs a typing derivation for the
+recursive call under that local and a representation of the heaps.
+[MzComputed](meta/invert-m-computed.goal) constructs the local
+derivation for the identity lambda and identifies its type as
+`KPi A A`, given the domain, heap, decoder and constructor premises.
 [CyHit](meta/invert-c-hit.goal) handles a nonempty
 cache on any live syntax row with the cache invariant.
 Both readers reconstruct name tables from traces of writes and
@@ -72,7 +197,7 @@ seed or builds one from the pinned snapshot. [The tests](../../examples/learn-re
 translate selected source and the generated `dependent.c`, combine the
 derivations in dependency order and supply a separate sequence of
 required conclusions. The driver uses the same translation unit for
-the executable and all eight C readers. No theorem
+the executable and all nine C readers. No theorem
 archive, Lean toolchain, learner, network, package profile or Ofuda is
 involved. `check.sh native` separately checks the number theory library
 with the production checker. A pass there does not discharge a soundness
@@ -86,10 +211,10 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 3,041 theorems and 1,851 required conclusions on identical
+each checked 3,750 theorems and 2,560 required conclusions on identical
 inputs. Each extension replayed all the derivations and goals.
-The independent checker was rebuilt at the instruction projection
-stage to reduce the cost of term lookup.
+The latest checker rebuild compares arguments of applications with
+a common function before reducing the function.
 
 | Through | Theorems | Required conclusions | New refusals |
 | --- | ---: | ---: | ---: |
@@ -156,6 +281,112 @@ stage to reduce the cost of term lookup.
 | Registered primitive inference and immediate reuse | 3,037 | 1,847 | 6 |
 | Final decoder and both command modes | 3,041 | 1,851 | 8 |
 | Changes to the required primitive and command results | — | — | 4 |
+| Access to the incoming rule vector during synthesis | 3,047 | 1,857 | 8 |
+| Carrying that prefix through the main callback | 3,050 | 1,860 | 5 |
+| Head guard, memo test, store and sort inspection | 3,060 | 1,870 | 13 |
+| Projecting the generated head and sort operations | 3,064 | 1,874 | 54 |
+| From successful sort execution to the head observation | 3,067 | 1,877 | 10 |
+| Sort executions at all eleven registrations | 3,070 | 1,880 | 7 |
+| Constructing individual head and sort operations | 3,076 | 1,886 | 12 |
+| Direct sort return, immediate reuse and decoded reduction | 3,081 | 1,891 | 11 |
+| Typing and membership at the returned level | 3,086 | 1,896 | 10 |
+| Changes to the required payload, mode results, typing and membership | — | — | 5 |
+| LET reduction and publication of a memo | 3,090 | 1,900 | 10 |
+| Row reads and the single memo edit | 3,095 | 1,905 | 11 |
+| Projected LET and opening operations | 3,097 | 1,907 | 46 |
+| Traversal, declarative opening and semantic interpretation | 3,102 | 1,912 | 10 |
+| Moving the input and writing the recursive result | 3,112 | 1,922 | 19 |
+| Induction on head calls | 3,118 | 1,928 | 18 |
+| Projected replacement, quotation and heap preservation | 3,139 | 1,949 | 75 |
+| Induction on replacement calls and matching-index execution | 3,145 | 1,955 | 23 |
+| Changes to the opening, reachability and equality conclusions | — | — | 6 |
+| Projecting the closing branch and lambda tail | 3,157 | 1,967 | 52 |
+| Closing a type, typing the lambda and reopening the type | 3,174 | 1,984 | 26 |
+| Changes to lambda typing, membership and reopened syntax | — | — | 3 |
+| Quotation under changes to one local, opening and local typing | 3,187 | 1,997 | 21 |
+| From opening the lambda body to the returned PI handle | 3,191 | 2,001 | 22 |
+| Changes to the quoted tree, lambda body and returned type | — | — | 3 |
+| Identity lambda from bound zero to the decoded product | 3,197 | 2,007 | 20 |
+| Changes to the result handle, identity body and codomain | — | — | 3 |
+| Projecting the beta arm, decoding its rows and opening the body | 3,207 | 2,017 | 52 |
+| Cache miss, function call and lambda inspection | 3,214 | 2,024 | 16 |
+| Carrying the argument through both recursive calls | 3,220 | 2,030 | 16 |
+| Induction over mixed beta, LET, hit and direct calls | 3,225 | 2,035 | 22 |
+| Changes to the typing premise and the two equality judgments | — | — | 3 |
+| Constructing hits, APP dispatch and opening bound zero | 3,232 | 2,042 | 23 |
+| Identity application, final memo and original argument | 3,238 | 2,048 | 24 |
+| Changes to the returned handle, memo value and membership | — | — | 3 |
+| Reading a live sort and typing its universe successor | 3,242 | 2,052 | 13 |
+| Sorts zero and one, application and closed codomain opening | 3,245 | 2,055 | 16 |
+| Identity lambda inference and discharging the argument judgment | 3,252 | 2,062 | 16 |
+| Typing and evaluating the identity applied to Prop | 3,254 | 2,064 | 16 |
+| Changes to the inferred universe, result and membership | — | — | 3 |
+| Reading the argument type in the heap returned by the function | 3,259 | 2,069 | 22 |
+| Induction over head calls with observed argument memos | 3,262 | 2,072 | 12 |
+| Changes to the memo slot, domain field and result | — | — | 3 |
+| APP dispatch, calls, product fields, comparison and type write | 3,269 | 2,079 | 70 |
+| Complete APP trace and general small application rule | 3,271 | 2,081 | 10 |
+| Changes to the trace and comparison conclusion | — | — | 4 |
+| Recursive results, PI children and type publication | 3,277 | 2,087 | 19 |
+| Transport through opening and the physical write at offset six | 3,282 | 2,092 | 18 |
+| Application inference, memo hits and dispatch order | 3,289 | 2,099 | 26 |
+| Induction over nested synthesis and head calls | 3,294 | 2,104 | 19 |
+| Changes to the budgets, comparison contract and judgments | — | — | 6 |
+| Comparison guard, direct equality and equal weak heads | 3,305 | 2,115 | 66 |
+| Exhaustion, direct success and synthesis with projected equality | 3,308 | 2,118 | 10 |
+| Changes to comparison order, fuel, typing and membership | — | — | 6 |
+| Structural comparison through the APP return | 3,314 | 2,124 | 61 |
+| Decoding both APP rows across a recursive comparison | 3,323 | 2,133 | 30 |
+| Comparison induction and synthesis with APP congruence | 3,330 | 2,140 | 23 |
+| Changes to the returned heap, arguments, tags and judgments | — | — | 7 |
+| Neutral APP projection through the head store | 3,336 | 2,146 | 56 |
+| Neutral reduction, returned key and synthesis | 3,344 | 2,154 | 26 |
+| Changes to the neutral execution and judgments | — | — | 6 |
+| APP bucket lookup, insertion and the constructor contract | 3,349 | 2,159 | 20 |
+| Changes to liveness, bucket pointers, key order and judgments | — | — | 6 |
+| Speculative comparison reader, scan and checked arithmetic | 3,358 | 2,168 | 85 |
+| Paired traversal, both comparison outcomes and recursive calls | 3,389 | 2,199 | 96 |
+| Fallback, comparison induction and application synthesis | 3,394 | 2,204 | 15 |
+| Changes to the loop result, state, call order and judgments | — | — | 8 |
+| Fresh local, paired opening and direct comparison of bodies | 3,405 | 2,215 | 30 |
+| Binder comparison and synthesis with convertible domains | 3,413 | 2,223 | 24 |
+| Changes to freshness, body reads, the local and judgments | — | — | 7 |
+| Fresh counter projection, checked store and LOCAL allocation | 3,429 | 2,239 | 70 |
+| Changes to the serial, counter evidence, operands and judgments | — | — | 8 |
+| Occurrence paths, arena histories and counter invariant | 3,448 | 2,258 | 39 |
+| Changes to the history rules, bound and judgments | — | — | 7 |
+| Physical initialization, edits, increments and bucket operations | 3,462 | 2,272 | 39 |
+| Changes to physical fields, operation order and judgments | — | — | 7 |
+| Bucket selection, publication and the table across calls | 3,485 | 2,295 | 78 |
+| Changes to arithmetic, cost, heap and decoding conclusions | — | — | 8 |
+| A common decoder for bounded arenas and application synthesis | 3,509 | 2,319 | 46 |
+| Changes to decoder depth, word capacity, heap and judgments | — | — | 8 |
+| Binary allocation from field comparisons and the final layout | 3,520 | 2,330 | 36 |
+| Changes to constructor cases, raw fields, heap and judgments | — | — | 7 |
+| Live syntax targets for type-cache hits | 3,548 | 2,358 | 76 |
+| Changes to cache columns, key classification, addresses and judgments | — | — | 10 |
+| Bucket traversal, reservation and insertion | 3,585 | 2,395 | 84 |
+| Changes to traversal, write order, capacity, exit and call conclusions | — | — | 14 |
+| Constructing the eight writes and an insertion into an empty bucket | 3,598 | 2,408 | 41 |
+| Changes to store addresses, the bucket link, exit and call conclusions | — | — | 11 |
+| Forward scans, relocated buffers and a common constructor | 3,633 | 2,443 | 57 |
+| Changes to copy order, reservation, layout, history and typing conclusions | — | — | 22 |
+| Metadata evaluation and publication, including 12 reader refusals | 3,649 | 2,459 | 48 |
+| Changes to field reads, arithmetic, publication and semantic conclusions | — | — | 12 |
+| Initialization and reachable heaps for synthesis | 3,671 | 2,481 | 48 |
+| Changes to histories, heap effects, initialization and typing conclusions | — | — | 19 |
+| Vector capacity across allocation, cache writes and counter updates | 3,690 | 2,500 | 52 |
+| Changes to address, length, execution and membership conclusions | — | — | 19 |
+| Deriving the initial vector state from the two fills | 3,696 | 2,506 | 15 |
+| Changes to initial capacities, reads, pointer progression and typing | — | — | 6 |
+| Counter, reservations and stores, including 12 generated C controls | 3,709 | 2,519 | 49 |
+| Changes to the write histories, separation, lengths and membership | — | — | 13 |
+| Maximum bucket head and allocation history | 3,726 | 2,536 | 39 |
+| Changes to the maximum, field reads, memo effects and typing | — | — | 17 |
+| Replaying constructor paths before synthesis | 3,744 | 2,554 | 46 |
+| Changes to allocation, publication, histories and membership | — | — | 18 |
+| Constructor paths inside synthesis | 3,750 | 2,560 | 25 |
+| Changes to history, capacity, call projection and membership | — | — | 6 |
 
 The first two C readers and the independent checker rejected 65 new inputs
 per build. Of those, 24 were refused by the readers, 21 changed the
@@ -230,7 +461,7 @@ return value and removal of the cache reachability premise. Five
 further checks change the resumed frame, second result, disjointness,
 rule pointer and second call's final heap.
 
-The driver has 1,273 refusal cases. The table counts each case once.
+The driver has 3,890 refusal cases. The table counts each case once.
 Earlier proof and goal prefixes were compared byte for byte. When
 five earlier files received comment edits, the comparison excluded
 only comment lines. The store stage introduced the projected constant
@@ -278,6 +509,375 @@ Four additional tests kept all proofs intact on the full
 final arena with its initial arena and exchanged the certificate's
 two stop positions in `FySound`.
 
+The rule prefix stages added eight proof and goal pairs. Both builds
+replayed each complete input and checked 13 further mutations with
+their dependencies. These include reading one rule past the incoming
+count, presenting the output vector as the input, using the ninth
+prefix at call eleven, and exchanging the last two calls. These
+stages produced a 4,198,993-byte input.
+
+The head and sort stages added 36 theorems in 34 proof and goal pairs. Both builds
+replayed the complete positive input at each stage. The 72 proof
+mutations ran with the affected files and their dependencies.
+Of 45 edits to generated C, [headread](headread.mkt) refused 35.
+The other ten each changed a projected operand and the checker
+rejected each at `HzCode` on the full projection-stage input.
+Five edits kept every proof intact on the 4,315,199-byte input.
+They changed the returned level in `HzRun`, the plain endpoint and
+certificate boundaries in `HzSound`, and the argument order of typing
+and membership in `HzComputed`. The driver runs all controls against
+the current assembly when invoked from scratch.
+
+The recursive head and replacement stages added 59 theorems and
+59 required conclusions. The traversal stage revised the machine
+rules and replayed the earlier derivations with the added rule,
+including separate proofs of its interpretation and declarative
+validity. The first 40 proof mutations were repeated after this
+revision. In all, 122 new proof mutations ran with the affected
+modules and their dependencies. Both builds repeated the previous
+45 generated head controls and checked 90 new ones. Of the 90,
+the reader refused 69 and the checker rejected 21 changed operands
+at `JzCode` or `RzCode`. Six more tests kept all derivations intact
+on the 4,465,780-byte input and changed the opening order, final
+state, quoted result or one of the equality conclusions. These are
+staged refusal counts. The full positive input includes every module.
+
+The two closing stages added 29 theorems in 21 proof and goal pairs.
+Both builds replayed each complete positive input and repeated the
+135 earlier generated head controls. The reader refused 29 new C
+edits. The checker rejected seven changed operands at `LzCode` and
+42 proof mutations with the affected modules and their dependencies.
+Three further tests kept all proofs intact on the 4,545,383-byte
+input. They changed the result heap for typing, the type handle for
+membership or the reopened tree in the required conclusions.
+
+The two valuation stages added 17 theorems in eleven proof and goal
+pairs. Both builds checked 43 proof edits with their transitive
+dependencies and replayed both complete positive inputs. On the
+4,576,327-byte input, three tests changed just the conclusions.
+They substituted the original tree for the closed tree, the opened
+body for the binder body, or the intermediate type handle for the
+returned PI handle.
+
+The identity case added six theorems in five pairs. Both builds
+checked 20 mutations with the affected dependencies. Appending the
+five pairs to the identical reader outputs gave the same 4,597,923
+bytes in both builds. Three further tests kept every derivation
+intact on that input and changed the result handle, the body in
+the typing conclusion, or the codomain in the membership conclusion.
+
+The beta stages added 41 theorems and 41 required conclusions in
+31 pairs. Both builds repeated the 171 generated head controls and
+ran 29 more. The reader refused 26 edits. The other three changed
+the first depth increment, the lambda tag or the second increment.
+The checker rejected each changed projection at `NzCode`. The four
+earlier projections were byte-identical. Both builds checked 124
+proof edits with the affected modules and their dependencies.
+Three conclusion edits ran on the full 4,683,302-byte input and
+three on the full 4,728,507-byte input. They kept the derivations
+intact. These counts combine staged runs. The driver also supports
+running the entire refusal suite against one final assembly.
+
+The sort instance added 16 theorems in 13 pairs. Both builds
+checked 61 proof edits with their dependencies and three changed
+conclusions on the 4,776,259-byte input. The conclusion tests
+exchange the two sorts separately in the declarative type, the
+declarative equality and set membership. The new kernel unit test
+changed the generated test code. Repeating the source and C
+projections gave the same definitions and telescope rows in each
+build.
+
+The argument memo proof added 34 proof mutations and three changes
+to the required conclusions of the 4,804,906-byte input. For the
+application branch both builds repeated 200 earlier `headread` and
+78 earlier `primread` cases. The new checks rejected 33 malformed
+application bodies and 12 changes to dispatch and return. Six more
+changes yielded different operands and failed at `SzCode`. The
+proof tests ran 111 mutations with their dependencies. Four changes
+to required conclusions used the full 4,834,842-byte trace input.
+Six more used the 4,922,552-byte recursive synthesis input. These
+are staged counts. No mutation test substitutes for checking the
+positive derivations and independent claims.
+
+The comparison stage repeated 239 head reader controls and added
+30 structural refusals and nine changes to projected operands. All
+nine failed at `TzCode`. The six earlier reader modes emitted
+byte-identical definitions. Both builds ran 37 proof mutations with
+their dependencies and six conclusion changes on the 4,956,591-byte
+input. The new kernel tests preserved the projections of both the
+Makoto source and generated C.
+
+The structural comparison stage repeated 278 earlier reader cases.
+The reader refused 36 new changes to generated C. Six other changes
+altered the projected instructions and failed at `UzCode`. Both builds
+checked 72 proof edits with their dependencies and seven changed
+conclusions on the complete 5,030,325-byte input. These counts span
+the staged runs.
+
+The neutral stage repeated 320 earlier reader cases. It rejected
+32 new changes in the reader and six changes to operands at `VzCode`.
+Both builds ran 44 proof mutations with their dependencies and six
+changes to the required conclusions on the 5,075,036-byte input.
+The bucket and constructor proofs added 20 proof mutations and six
+full-input conclusion changes at 5,097,883 bytes. The reader and
+proof controls were run in stages. The complete inputs include every
+earlier proof and required conclusion in driver order.
+
+For speculation both builds repeated all 358 earlier head reader
+cases. The reader rejected 52 additional changes to the generated C.
+Six altered projections failed at `XzCode`. The three proof stages
+rejected 27, 96 and 15 mutations respectively with their dependencies.
+Eight changes to required conclusions kept the derivations intact
+and used the complete 5,266,691-byte input. Both builds also ran the
+six dependent kernel tests and the 1,506-theorem certificate.
+
+The two binder stages added 54 proof mutations with their dependencies
+and seven changes to independent conclusions on the 5,359,212-byte
+input. The seventh kernel test exercises both binder tags. Both
+builds ran the kernel tests and the 1,506-theorem certificate again.
+
+For the counter proof, both builds repeated the 416 earlier head
+reader cases. The reader rejected 19 new changes. An increment of
+two changed the projection and failed at `ZzCode`. The two stages
+added 50 and 39 proof mutations checked with their dependencies, plus
+eight and seven conclusion changes checked against the full derivations.
+The inputs were 5,416,971 and 5,465,020 bytes. The total counts the
+controls across stages. It is not a rerun of all earlier mutations
+against the last book.
+
+The physical operation stage added 39 proof mutations with their
+dependencies and seven changes to the independent conclusions on
+the 5,517,679-byte input. Appending this stage to the two separately
+assembled books reproduced identical inputs. An independent rebuild
+of the ordinary checker accepted the same file.
+
+The bucket stage repeated the 19 earlier node reader cases. Of the
+22 new cases, the reader refused 19 and three changed the projected
+operands and failed at `ZcCode`. Both builds checked all 41 with
+the reader proofs and their dependencies. They also rejected 56
+proof edits with their dependencies and eight changes to conclusions
+against the full book. Generating both node projections from each
+build and extending its previous book reproduced the same 5,586,785
+bytes. The independent ordinary rebuild accepted this input too.
+
+The common decoder added 46 proof edits checked with their
+dependencies and eight altered conclusions checked with the full
+derivations in both builds. Extending each book yielded identical
+5,640,194-byte inputs. The independent ordinary rebuild accepted
+the same input.
+
+The binary allocation stage added 36 proof edits checked with their
+dependencies and seven altered conclusions checked on the full book
+in both builds. Appending this stage to each regenerated book gave
+the same 5,690,485 bytes. The independent ordinary rebuild accepted
+that input. The instrumented checker used 186,760,459 work units.
+
+The type-cache stage added 28 theorems and 28 required conclusions.
+Appending the new files to the two preceding books independently
+gave identical 5,789,116-byte inputs. Reassembling the source files
+in driver order with each build's generated definitions reproduced
+the same bytes. Both builds and the separate ordinary rebuild
+accepted the full book. Both builds rejected 76 proof mutations
+on their dependency closures and ten altered conclusions against
+the full book. Earlier controls retain their staged results. The instrumented
+ordinary checker used 195,054,284 of 200,000,000 work units, leaving
+4,945,716. Its peak term vector contained 6,321,918 words.
+
+The traversal stage added 37 theorems and 37 required conclusions.
+The two builds reproduced the earlier row and bucket projections
+byte for byte. Both accepted the full 5,871,792-byte book, as did
+the separate ordinary rebuild. The instrumented replay charged
+197,067,071 units with a peak of 6,321,918 term words. Both builds
+repeated 41 node reader cases. Of the 15 additional C edits, the
+reader rejected 12 and three changed the projected comparison
+operands and failed at `ZgCode`. Both builds rejected 69 proof edits
+and 14 changes to the required conclusions.
+
+The eight-write construction added 13 theorems and 13 required
+conclusions. Both builds and a separate ordinary rebuild checked the
+full 5,908,611-byte book. Reassembling the source and each build's
+generated definitions in driver order reproduced the same bytes.
+The instrumented ordinary checker used 197,705,589 of 200,000,000
+work units. The peak term vector contained 6,321,918 words.
+Both builds rejected 41 proof edits and 11 changed conclusions.
+
+For the traversal and eight-write stages the positive runs used
+the entire book. The negative runs grouped the affected conclusions
+and retained their transitively referenced declarations in book
+order, including the projected definitions used by those proofs.
+Each group passed before mutation. The tests required refusal at
+the named declaration for proof edits and changed conclusions.
+Both builds additionally repeated the change from the post-debit
+budget to the starting budget in the final `ZhNode` conclusion with
+the entire book loaded. They rejected it at the same declaration
+and byte. The kernel, node reader and independent checker unit
+tests passed in both builds. The driver above replays the full
+book for these tests. The staged
+total includes earlier results from their respective runs.
+
+The eight-write book left 2,294,411 units. To estimate the
+cost of future extensions, separate instrumented Makoto builds ran
+the identical 3,585-theorem traversal input. With the existing
+placement formula, increasing `WALKS` from 65,536 to 262,144 reduced
+the charge from 197,067,071 to 193,110,574 units. Spreading the
+larger cache's entries with `(n/6 + 43*op + 1777*cut + 7919*d) % WALKS`
+reduced it to 192,009,934. Enlarging only the term table to
+2,097,169 or 4,194,301 buckets used 194,014,037 or 192,170,304 units
+respectively. All four experimental builds passed the checker unit
+tests and returned the same counts and exit status. The larger
+caches need more memory. These experiments left [the checker](meta.mkt)
+and its replay limits unchanged.
+
+The forward scan stage extended the traversal cache to variable
+shifts and instantiations. The checker records a result only after
+a successful traversal, including any required weakening of the
+argument. The generation, term index, cutoff, recursion depth and
+tagged operand must all match. Entering a cached traversal still
+checks depth and spends fuel. A unit test covers cutoff changes,
+weakening a substituted variable, a refused descent to depth 1,025,
+index reuse and exhaustion on a hit.
+
+Four instrumented ordinary builds checked the same 5,908,611 bytes.
+Each exited successfully with identical counts and a peak term
+vector of 6,321,918 words. The larger table uses the spread formula
+above and needs an additional 9 MiB for its slots on this host.
+
+| Variable results cached | Slots | Work units | User CPU seconds |
+| --- | ---: | ---: | ---: |
+| No | 65,536 | 197,705,589 | 6.44 |
+| Yes | 65,536 | 191,562,211 | 5.82 |
+| No | 262,144 | 192,655,731 | 6.82 |
+| Yes | 262,144 | 184,888,954 | 6.30 |
+
+The last configuration leaves the most proof budget. The timings
+are single measurements. The ordinary and sanitizer builds passed
+the unit tests, 28 logic controls, both previous full books and the
+135 proof and conclusion changes from the traversal and eight-write
+stages on their respective dependency closures. Both reproduced
+the full-book refusal for the changed `ZhNode` return budget.
+
+The forward scan book has 6,023,488 bytes and charged 196,348,624
+units. The metadata book has 6,094,067 bytes and charged 199,048,105,
+leaving 951,895 of 200,000,000 units. Both retained the same peak
+term vector. Each full book was assembled with each build's generated
+definitions and compared byte for byte against the driver order.
+A separate ordinary checker build reproduced the same generated C
+and accepted both inputs. The new proof and conclusion changes used
+five dependency groups per stage, each checked before mutation.
+The ordinary and sanitizer builds produced matching refusal traces
+for all 127 of these changes. Both also rejected the entire book
+with membership reversed in the last `ZjSound` goal at byte 6,094,065.
+The metadata tests also changed the tag choices, child fields,
+guards, arithmetic and assignments in the generated C. Both node
+readers rejected all 12 changes and repeated the earlier 56 cases.
+These are staged checks. The complete driver applies its changes
+to the entire book.
+
+The independent checker's application comparison now uses congruence.
+If the two interned applications have the identical function term,
+equality of their arguments suffices. The recursive argument comparison
+spends fuel and increments depth. Unequal arguments still require
+head reduction since a function can discard its argument. If neither
+application reduces, the disagreement already found is decisive.
+Without this last check a chain of rigid applications could repeat
+the same failing comparison at each level. A unit test covers that
+case, conversion under a common function, a constant function,
+different heads, exhaustion and the depth limit.
+
+On the same 6,094,067-byte metadata book the instrumented ordinary
+checker charged 199,048,105 units before congruence and 180,323,151
+afterwards. Both runs accepted all 3,649 theorems and 2,459 required
+conclusions. The peak term vector fell from 6,321,918 to 6,117,708
+words. Single user CPU measurements were 6.72 and 6.42 seconds.
+Neither the budget nor the proof rules changed.
+
+The first reachability book exhausted the budget at the earlier
+`ZaSound` conclusion, although its new dependency group passed by
+itself. The new theorem used `JzLen at rows` where the synthesis tree
+of `ZfSound` uses `fn A RwAddr (at (rows A) BiZ)`. Spelling out that
+same function in the new theorem and its required conclusion avoids
+expanding the trees to compare them. The final 6,170,462-byte book
+charged 181,574,132 units, leaving 18,425,868. Its peak term vector
+still contained 6,117,708 words. Each build's projected definitions
+and current sources reproduced the identical book in driver order.
+
+The rebuilt ordinary and sanitizer checkers passed the unit tests,
+28 logic controls, both previous full books, 68 node reader cases
+and the 127 forward scan and metadata mutations on their dependency
+groups. Both repeated the full-book membership refusal at `ZjSound`.
+Both checkers and a separate ordinary build accepted the reachability book.
+The five new groups passed with the rebuilt checkers and with the
+earlier comparison code. All three produced matching refusal traces
+for 48 proof edits and 19 changed conclusions. On the full input
+both rebuilt checkers rejected the reversed typing judgment in
+`ZkSound` at byte 6,170,460.
+
+The first vector proof stopped in `ZlSound`. Using a common expression
+for the word length let the focused replay finish, but the whole
+book exhausted its budget at the earlier `ZiSound` goal. Comparing
+the same 187 theorems and two conclusions took 29,345,322 units.
+Writing the store as a local function applied to the two metadata
+values reduced this to 23,816,292 units. Using the same length
+application on both sides of the push comparison alone took
+10,745,512 units. Together these changes took 4,804,371 units.
+All four versions checked the same required conclusions.
+
+The 6,243,967-byte vector book used 182,760,005 units and reached
+6,117,708 words of term storage. The two assemblies from the projected
+definitions matched byte for byte. Ordinary, sanitizer and separate
+ordinary builds accepted the full book. The ordinary and sanitizer
+builds rejected 52 proof edits and 19 changed conclusions in five checked groups.
+On the entire book both rejected reversed membership at `ZlSound`
+at byte 6,243,965.
+
+The initialization book used 182,935,007 units on 6,267,619 bytes.
+The two assemblies were identical. The three builds accepted the
+complete book. The ordinary and sanitizer builds rejected 15 proof
+edits and six changed conclusions in two checked dependency groups.
+Both builds produced matching refusal traces for these and the
+preceding 71 cases. Both rejected the reversed typing judgment in
+the last `ZmSound` conclusion at byte 6,267,617 on the entire input.
+
+The physical initialization book used 183,193,735 units on 6,311,304
+bytes. Both builds repeated the 30 existing initializer controls and
+rejected 12 more. Changing the fresh counter to one fails in the default
+reader. In `stores` mode it changes the projection and fails at `ZnCode`.
+The other edits cover the target field, loop inputs, push and reserve
+order. The builds rejected 37 proof mutations and 13 changed conclusions
+in two checked dependency groups, and reversed membership at `ZnSound`
+at byte 6,311,302 on the complete input.
+
+The allocation history book used 183,722,170 units on 6,364,922 bytes.
+Both assemblies matched. Ordinary, sanitizer and separate ordinary
+builds accepted both complete books. The ordinary and sanitizer builds
+rejected 39 proof mutations and 17 changed conclusions in two checked
+dependency groups. These include the `McYes` definition used by the
+flag mutation. Both rejected reversed typing at `ZoSound` at byte
+6,364,920 on the complete input. Refusal traces matched between builds.
+The final proof spells out the scan application as in the required
+conclusion. The earlier version with a reducible abbreviation on one
+side failed comparison. The goal and checker limits are unchanged.
+
+The constructor history book used 184,487,356 units on 6,442,314
+bytes. Both assemblies matched. Ordinary, sanitizer and separate
+ordinary builds accepted the complete book. Ordinary and sanitizer
+replays rejected 46 proof edits and 18 changed conclusions in seven
+checked dependency groups with matching traces. Both rejected reversed
+membership at `ZpSound` at byte 6,442,312 on the full input.
+The first version exhausted the budget at `WzSound`. Spelling out
+the same scan, row count and length expressions throughout reduced
+the cost on the 1,001-theorem group for the final conclusion from
+113,492,820 to 30,473,760 units. The conclusion, checker and
+limits were unchanged.
+
+The recursive constructor book used 185,469,507 units on 6,484,614
+bytes. The assemblies matched. All three builds accepted the book.
+The ordinary and sanitizer builds rejected 25 proof edits and six
+changed conclusions in five checked dependency groups with matching
+traces. Both rejected reversed membership at `ZqSound` at byte
+6,484,612 on the complete input.
+The remaining controls were run at their respective stages.
+
 At 3,631,622 bytes the former 65,537-bucket term table exhausted the
 200,000,000-unit replay budget at `IcDecoded`. Each collision costs
 a probe. With 524,287 buckets the same input consumed 58,645,406
@@ -291,6 +891,71 @@ single-heap and instruction semantics prefixes, the 28 logic cases,
 semantics through the post-store frame. Other earlier refusals retain
 their staged results. A separate
 normal rebuild produced identical checker C and accepted the final input.
+
+The 3,187-theorem input reached the limit of 24,000,000 words at
+`KzExample` with 98,180,324 units of fuel remaining. [The checker](meta.mkt)
+now keeps the declared proposition and releases temporary terms after
+each successful proof comparison. It also releases each separate
+required conclusion after checking it. On the same 3,174-theorem
+input, instrumented runs measured 23,997,894 words before this change
+and a high water mark of 1,291,464 words afterwards. Work fell from
+102,136,532 to 81,059,152 units. These are counts of term storage and
+charged work, independent of wall time.
+
+Each bucket insertion prepends a link. Cleanup verifies and removes
+the links in reverse order, charging one unit per removal. A retained
+application can cache only a retained result. All six fields of a
+reused record are rewritten. Tests exercise collisions, partial fuel
+exhaustion, cached reductions, statement lifetimes and refusal of a
+changed goal after reuse. Recomputing an uncached result and charging
+for cleanup can change which inputs fit the budget. The limits and
+proof rules are unchanged. Both builds repeated the 28 logic controls
+and the full positive input from the preceding lambda stage.
+
+The 3,429-theorem input exhausted the 200,000,000-unit budget while
+comparing the last required conclusion, `ZzSound`. [The independent
+checker](meta.mkt) now reuses capture-avoiding substitutions and
+weakenings within a single generation of the term arena. It compares
+the full key on each hit. The key records the generation, input term,
+cutoff, recursion depth, operation and operand. One slot per hash
+value holds the last completed result. Advancing the generation
+before cleanup invalidates all entries before an index can be reused.
+Each lookup still enters the charged traversal. The original 65,536
+entries took 393,216 words when allocated. The budget and recursion limits
+are unchanged.
+
+Instrumented ordinary builds on the same 3,413-theorem input charged
+197,623,875 units before this change and 153,160,441 afterwards.
+Both accepted it with the same 6,321,918-word peak term vector.
+The cache adds separate storage and work per lookup. On this host
+the measured user CPU time increased from 2.66 to 3.48 seconds on
+that input. The 3,429- and 3,448-theorem inputs used 160,909,353
+and 168,649,210 units. The physical operation stage used 176,564,011
+units, the bucket stage used 185,486,981 and the common decoder
+used 193,368,426. Both builds repeated the 28 logic controls and
+checked the six inputs from binder comparison through the common
+decoder. Unit tests force
+key mismatches, check the depth and fuel limits, reuse a temporary
+index and distinguish equal numeric operands for the two operations.
+
+At the common decoder stage the term table grew from 524,287 to
+1,048,573 slots, about 4 MiB more on this host. At that stage the walk
+cache retained 65,536 entries. Its slot calculation includes recursion depth,
+so walks of a shared subterm at different depths need not evict each
+other. The exact comparison, charges and limits are unchanged. A unit
+test checks reuse at two depths. On the same 5,640,194 bytes the two
+instrumented ordinary builds used 193,368,426 and 178,984,810 units
+respectively. The peak term vector stayed at 6,321,918 words. Both
+replays returned the same counts and exit status. Measured user CPU
+times were 4.87 and 4.77 seconds in single runs on a busy host.
+
+The rebuilt normal and sanitizer checkers repeated all six complete
+inputs, 28 logic controls, 41 node reader cases, 102 proof edits and
+16 altered conclusions from the bucket and common decoder stages.
+The 16 diagnostics matched the earlier output byte for byte in each
+build. Running the source and C readers again reproduced the same
+book in both builds. A separate ordinary rebuild generated identical
+checker C and accepted the book.
 
 Of the first 98 name-array cases, the readers
 refused nine malformed sources before projection. The HOL checker rejected
@@ -310,9 +975,21 @@ For the generated entry tests the seed was rebuilt from
 `01acac01da1f467ea198b605ca5765cbaafd47ecdefd652a99fc7001f84aa2a9`.
 Both seeds produced identical C for the versions of `meta.mkt` and
 `kernel.mkt` used at that stage. The term-table rebuild used the
-second seed. The staged runs used the driver to assemble the new
-proof sections on the verified prefixes and checked that the final
-inputs matched across both builds.
+second seed. For the head and sort tests, a fresh build of the
+second seed reproduced the earlier `dependent.c` byte for byte.
+The installed seed produced different unrelated runtime helpers
+but the same ten `headread` definitions. The staged runs used the
+driver to assemble the new proof sections on the verified prefixes.
+Reassembling with all the readers reproduced the same final input
+in both builds.
+For structural comparison, neutral reduction and the constructor
+proofs, the final builds used a fresh seed from the snapshot with
+decompressed SHA-256
+`eb42cef470e64f91c24ef6af32dcc2dec1eb462f87abc1f44204b3b8f15273eb`.
+It reproduced the earlier independent checker's C. The last change
+to the allocation test affected only that test function in generated
+C. Both builds repeated the kernel tests and certificate replay and
+reproduced all source and C projections after this change.
 The driver checks the snapshot when there is no existing seed executable.
 The digest identifies the bootstrap input. The HOL checker still reads
 and verifies every derivation.
@@ -337,7 +1014,7 @@ declarations and 49 required conclusions.
 
 | Path | Main checked conclusion | Input still required |
 | --- | --- | --- |
-| Small, both modes | [FySound](meta/invert-f-sound.goal) supplies the decoder, installed rules, initial cache reachability and final bucket validity for the two branches below. | A successful `HkMain` with the [registration trace](meta/invert-f-loaded.proof), a subsequent arena log and the [command trace](meta/invert-f-visible.proof) for each decoder satisfying the reconstructed conditions. |
+| Small, both modes | [HzSound](meta/invert-h-sound.goal) supplies the decoder, installed rules, initial cache reachability and final bucket validity for the two branches below. | A successful `HkMain` with the [registration trace](meta/invert-h-adapt.proof), a subsequent arena log and the [command trace](meta/invert-f-visible.proof) for each decoder satisfying the reconstructed conditions. |
 | Small, plain | [IlSound](meta/loader-sound.goal) gives the installed rules and uses [IaSound](meta/driver-start.goal), [DxSound](meta/driver-sound.goal), [NuSound](meta/reader-entry.goal) and [OuSound](meta/plain-run.goal) for the command results. | A zero return in [HkMain](meta/host-main.proof) with [IlStartup](meta/loader-startup.proof) and [DxCall](meta/driver-call.proof) in the successful callback, command traces and compact layout and decoding laws. A stream may have no check commands. |
 | Small, certificate | [IlSound](meta/loader-sound.goal) also recovers exactly one argument after the program name, its four bytes, source intervals, typing and membership for every request via [CeProject](meta/cert-route.goal) and [PySound](meta/prefix-sound.goal). | The same entry and representation premises, including traces of inference, head reduction and checking. |
 | Archive | [KtBodies](meta/archive-typing.goal) types every ordinary and theorem body. [MaSound](meta/archive.goal) derives validity of the final table and excludes a closed derivation of falsehood. | `MaLoop` for typing. Semantic validity also requires initialization, boundary and family checks, and proofs that these checks justify the extra rows in the starting signature. |
@@ -370,10 +1047,66 @@ the field accessors and arithmetic and read helpers. It skips the
 untaken alternative as one balanced compound statement, rejects
 directives there and includes that text in the macro hygiene check.
 It does not establish the behavior of the skipped arms.
+The `app` mode checks the route past the eight earlier tags to
+APP. It matches the intervening comparisons, the direct `equal` call
+inside that arm, the final assignment and the enclosing returns to
+the shared tail. It produces no definitions. The driver requires
+this check, `primread ops` and `headread app` on the same C input.
 [nodestore.mkt](nodestore.mkt) matches the generated `node` body,
 the field accessors, reservation and push helpers. It projects the
 three comparisons and eight pushed operands into `ErGate` and `ErStore`.
-The other operations in the body are checked syntactically.
+Its `bucket` mode projects the three inputs to the index calculation.
+Its `walk` mode emits the short-circuit tests in `ZgProbe` with the
+three comparison operands from the loop. It checks the zero test,
+getter offsets, link load and return before emitting any output.
+Each mode requires canonical values for operands it does not emit.
+The reader matches the remaining body and the numeric literals exactly.
+[headread.mkt](headread.mkt) checks the generated guard, memo test
+and reload, field reads, dispatch, bounds tests, direct store and
+return of `head`, along with `sort_of` and the relevant helpers.
+[HzCode](meta/invert-h-code.goal) connects the ten default operands
+to the commands used in the proofs. The same reader checks the LET
+arm, `open_body` and both branches of `replace`. Its `let` and
+`replace` modes emit eight and thirteen more operands respectively.
+It locates the sole `replace` call in `synth`, checks the PI/LAM
+guard and preceding calls, then follows the lambda branch through
+the PI constructor and output assignment. The `close` mode emits
+seven operands for [LzCode](meta/invert-l-code.goal). The `beta` mode
+checks the two recursive calls, the tag and body loads on the
+function result, the call to `open_body` and the assignment of the
+second result. It emits the two depth increments and the lambda tag
+for [NzCode](meta/invert-n-code.goal). The `app` mode anchors the
+application branch in `synth` at the unique call to `equal`. It
+checks the call identities, arguments, optional returns, diagnostics,
+opening and assignment. [SzCode](meta/invert-s-code.goal) uses its
+six projected operands. The `neutral` mode follows the non-lambda,
+non-successor APP alternative in `head` through the node call,
+the two spine lookups, the member and product tests, the recursion
+guard and the memo store. It emits six operands for
+[VzCode](meta/invert-v-code.goal). The projection takes the first
+non-APP exit in each spine lookup. The nested PI alternative in
+`synth` remains opaque.
+The `equal` mode follows the `equal` wrapper into `compare`. It
+checks the option constructors and returns, the short-circuit
+guards before the speculative loop, and both calls to `head`
+through the comparison of their results. It emits nine operands
+for [TzCode](meta/invert-t-code.goal). The body of the speculative
+loop and the structural comparison suffix are outside this projection.
+The `structural` mode additionally recognizes the suffix through the
+recursive APP return and emits six operands for [UzCode](meta/invert-u-code.goal).
+Both modes leave the speculative loop body opaque.
+The `speculate` mode checks both loops, their exits and the remaining
+comparison code through the final binder call. It emits the scan
+start, limit, both APP tests and the two changes to the recursive
+arguments for [XzCode](meta/invert-x-code.goal). The projection uses
+the `equal` and `structural` operands from the same C input. The
+matcher checks the literal LOCAL tag and the final depth increment
+directly. [YzTailRead](meta/invert-y-tail.goal) uses these constants
+in the direct-return projection of the binder suffix.
+The `fresh` mode matches the complete counter read, checked addition,
+assignment, second read, call to `node` and return. It emits the
+increment for [ZzCode](meta/invert-z-code.goal). The driver requires
+the fresh and comparison projections from the same generated file.
 The [shared matcher](cpattern.mkt) binds numbered temporaries,
 record and storage names, and the identities of `run` and `skip` across
 their declarations, definitions and calls. It checks the generated
@@ -945,17 +1678,1265 @@ the selector and decidable equality on the entire index carrier
 cache. These results do not show that production C supplies these
 representations or executes the projected commands.
 
-The parser and synthesis premises in `FxRead` and `FxTest` still
+### Rules available during registration
+
+The intermediate premise `FxTest` has no incoming rule count.
+Justifying its lookups using the completed table would be circular.
+[GzRead and GzFirst](meta/invert-g-before.goal) start with the
+empty vector and derive [IgDuring](meta/invert-lookup.goal) for
+the prefix reached so far. [GzTest](meta/invert-g-probe.goal) uses
+the decoder equations before parsing and the corresponding load to
+give synthesis access to this prefix. [GzDirect](meta/invert-g-direct.goal)
+uses the incoming vector and count, even if the push reallocates
+the vector. [GzStep](meta/invert-g-step.goal) extends the invariant
+only after replaying the current call. [GzSequence](meta/invert-g-sequence.goal)
+and [GzBatch](meta/invert-g-batch.goal) prove this for all eleven
+literals. [GzSound](meta/invert-g-sound.goal) uses the resulting
+registration proof in the `FySound` callback.
+
+The parser and synthesis premises in `FxRead` and `GzProbe` still
 require a successful `IlParse` and an `MmInfer` in the full initial
-signature under the reconstructed preconditions. `FxTest` has no
-incoming rule count. Justifying its lookups using the completed
-table would be circular. Use the earlier vector and its proved
-prefix as in [IgDuring](meta/invert-lookup.goal). The `FyCall` premise
+signature under the reconstructed preconditions. The prefix theorem
+justifies lookups given their `IlLookup` and load witnesses. The
+implementation must still supply those witnesses. The `FyCall` premise
 requires a stop scan and the numeric loop trace under the decoder,
 load, reachability and rule-table conditions. Its wrapper provides
 the table, but `DxTrace` has no rule-vector argument. Connecting
 each executed lookup to the same vector and constructing the
 recursive traces remain open.
+
+### Head reduction and level returned by sort_of
+
+[HzRun](meta/invert-h-run.goal) inverts a successful projected
+execution. It recovers the one-unit charge, the zero loose field,
+the [memo hit or store](meta/invert-f-stop.proof), and the sort
+tag and level of the returned handle in the **output** heap.
+[HzReady](meta/invert-h-probe.proof) requires a syntax key on a hit.
+On a miss it requires a SORT input and preservation of the bucket
+vector across the store. A SORT cannot select LET or APP under
+the [tag representation](meta/invert-h-tags.goal). The proof
+makes no assumption about what those recursive arms would return.
+[HzRegister](meta/invert-h-register.goal) derives the two observations
+needed by `GzCall` from this trace. [HzAdapt](meta/invert-h-adapt.goal)
+carries the stride through all eleven calls before [HzSound](meta/invert-h-sound.goal)
+uses the result in the main callback.
+
+[HzReduced](meta/invert-h-reduced.goal) uses the decoder, reachability,
+link and sort representation premises to prove reduction to the sort
+at the returned level. [HzTyped](meta/invert-h-typed.goal) combines
+this with inference for the original term. The typing and set
+membership conclusions use the term decoded **before** inference.
+They use the same foundational assumptions as [IlTyped](meta/loader-kind.goal).
+
+[HzComputed](meta/invert-h-computed.goal) starts with an inference
+whose result is a nonzero closed SORT with an empty head memo.
+[HzFit](meta/invert-h-fit.goal) derives space for the reads from
+liveness and arena bounds. [HzTwice](meta/invert-h-twice.goal)
+constructs both calls for any remaining natural budget `n` with
+`n + 2` representable. The first writes the handle to offset five.
+The second reads it from that heap. Both return the original first
+field. [HzDecode](meta/invert-h-decode.goal) establishes the decoder
+equations after the write. This local theorem observes a constant
+auxiliary vector and makes no claim about bucket storage. Registration
+uses the real bucket observation and still needs its preservation.
+Neither result derives the preceding inference from the execution
+of `synth` or treats generated C as an execution trace.
+
+### Recursive head calls and opening a binder
+
+[KzSound](meta/invert-k-sound.goal) starts with a reachable heap and
+a live syntax handle. For a successful projected head call it proves
+reachability of the returned heap, declarative equality under
+`KxRules`, and equality of the two denotations in the empty context.
+The first term uses the incoming heap. The second uses the returned
+heap, even if its base address and length changed. The model assumes
+`VTheory`, the binder representation laws, a hierarchy and an
+interpretation satisfying the signature. The conclusion concerns
+equality. It does not assert that the input has a type.
+
+[JzHeadCode](meta/invert-j-head.goal) exposes the guard, memo read and
+three field loads. The restricted relation permits a hit at any tag.
+On a miss it models the LET case and the direct return case. It has
+no successful APP miss, which says nothing about the production
+result of that branch. [JzLetRun](meta/invert-j-run.proof) threads the
+budget and heap from opening into the recursive call. [JzJoin](meta/invert-j-join.proof)
+carries the original handle through both paths before publishing the
+memo. [JzStoreOk](meta/invert-j-writes.proof) derives the decoder
+equations and the single cache edit from a write at offset five.
+[JzInduct](meta/invert-j-tree.proof) discharges the recursive call
+hypothesis in [JzSound](meta/invert-j-sound.proof).
+
+An opened arena term need not be the syntax constructor `KSub`.
+[KxOpened](meta/refinement.proof) derives the step from the declarative
+opening rule and transitivity. [MrOpenModel](meta/machine.proof)
+justifies the same step using the substitution theorem.
+[KzOpens](meta/invert-k-opens.proof) supplies the opening premise of
+`JzSound` by a second induction. [RzCode](meta/invert-k-code.proof)
+specializes the successful opening branches to the projected operands.
+[KzAdvance](meta/invert-k-advance.proof) derives the traversal using
+the loose bound, bound index comparison, leaf case or two recursive
+calls. Only the right child of a binder sees a larger depth.
+[KzChildren](meta/invert-k-children.proof) uses the heap and budget
+returned by the first child for the second. [KzReturn](meta/invert-k-return.proof)
+handles reusing the parent as well as calling `node`. [KzSub](meta/invert-k-quote.proof)
+quotes the original operands and the result of that traversal in one
+environment to establish `MfGraphOpen`.
+[KzExample](meta/invert-k-example.goal) constructs a successful
+replacement of bound index zero at depth zero from the three
+in-bounds loads and the remaining natural budget. The projection
+returns the argument, preserves the heap and deducts one unit.
+The example requires no hypothesis about a recursive result.
+
+These are inductive relations on successful calls. The proofs do
+not establish termination or that the generated C induces the
+relations. [JzFrame and JzRoom](meta/invert-j-frame.proof) require
+the current row representation and its preservation by an in-bounds
+memo store. [KzLayout](meta/invert-k-layout.proof) and
+[KzQuote](meta/invert-k-quote.proof) require the physical fields,
+tree shapes, metadata and quoted terms to agree.
+[KzAlloc](meta/invert-k-depth.proof) requires a successful node
+operation to preserve prior handles and produce the requested fork.
+[ZeAlloc](meta/invert-ze-alloc.goal) derives this contract given the
+node, layout and safety premises below. Establishing the premises for
+each live arena and connecting the two call trees to production
+execution remain open.
+
+### Application of a lambda
+
+[NzSound](meta/invert-n-sound.goal) uses the same head induction
+with an additional case for a cold application. Both recursive
+calls use that combined induction hypothesis. A LET can open to a
+beta redex and either recursive beta call can encounter another LET.
+The proof adds no reduction rule to the machine or to the HOL reader.
+
+1. [NzColdRead](meta/invert-n-cold.proof) exposes the charged budget
+   and the function and argument handles in the entry heap.
+   [NzInvoke](meta/invert-n-invoke.proof) exposes the first recursive
+   call, then reads the tag and body using the returned heap and length.
+2. [NzApplication and NzLambda](meta/invert-n-args.proof) recover the
+   ordered terms from the two rows. [NzDistinct](meta/invert-n-distinct.proof)
+   uses the constructor equations and `VTheory` to distinguish the
+   tags. The syntax premise for a lambda key remains explicit.
+3. [NzMove](meta/invert-n-move.proof) carries the argument to the
+   returned heap. [NzReplay](meta/invert-n-replay.proof) opens the
+   body there, checks the second recursive call in the heap returned
+   by replacement and identifies the final cache address.
+   [NzFinish](meta/invert-n-finish.proof) uses both reductions,
+   the graph opening and the argument derivation to justify the write.
+
+[NzDemand](meta/invert-n-redex.proof) asks for `MrInf` of the
+original argument at the domain decoded from the returned lambda.
+It is conditional on the budget, the actual first call in the chosen
+recursive relation, the tag and the reduction to that lambda.
+It says nothing about the value of the application. Deriving this
+premise for general calls from the earlier inference or checking
+trace is open. See [the counterexample](#why-a-successful-head-call-alone-is-insufficient).
+
+[QzObserved](meta/invert-q-demand.proof) gives one sufficient condition.
+For each relevant function return at the charged budget with a lambda
+tag, the argument's slot at offset six in that returned heap must be
+in bounds, nonzero and equal to the lambda's first field.
+[QzArgument](meta/invert-q-argument.proof) reads the type pointer
+and uses cache coherence. [QzDemand](meta/invert-q-demand.proof)
+transports the argument to the entry heap. [QzSound](meta/invert-q-sound.goal)
+uses these observations in the induction over `head`. This requires
+exact handle equality. It leaves open missing entries and types
+that are convertible but have different handles.
+
+[NzExample](meta/invert-n-example.goal) spells out the row premises
+for a cold application whose function is a lambda with body bound
+zero. The function and argument each have a nonzero memo pointing
+to themselves. [NzMemo](meta/invert-n-memo.proof) constructs both
+hits, [NzZero](meta/invert-n-zero.proof) uses the actual replacement
+tree, and [NzSelfTree](meta/invert-n-self.proof) transports the given
+argument inference to the observed domain. The four charges are
+the outer call, the function hit, replacement and the argument hit.
+Starting with `n + 4`, the call returns the original argument with
+`n` units left.
+
+[NzComputed](meta/invert-n-computed.goal) proves that the only write
+stores this argument at offset five of the application. It derives
+reachability of the new heap, declarative equality and equality of
+denotations with the argument **in the original heap**, and membership
+of the application in the domain. The row observations, checked
+arithmetic, representation invariants and argument inference are
+premises. The example constructs a projected execution. It does
+not construct the initial arena from bytes or derive a general typing
+rule from equality.
+
+### Typing the identity applied to Prop
+
+[OzComputed](meta/invert-o-computed.goal) uses the same application
+and cache observations as `NzComputed`. It replaces the argument
+inference hypothesis with [two sort rows](meta/invert-o-pair.goal).
+The argument has level zero, the lambda domain has level one and
+the domain is closed. The decoder is required to recognize these
+levels. The proof also takes an arbitrary atom label for a constant
+sort table.
+
+* [OzEntry](meta/invert-o-entry.proof) derives liveness from the APP
+  and LAM rows, decodes the sorts and applies the universe rule.
+* [OzLambda](meta/invert-o-lambda.proof) opens bound zero with a
+  fresh local, uses its type and closes the unchanged sort to derive
+  the product type of the function. [OzSkip](meta/invert-o-skip.proof)
+  constructs a graph opening of the closed codomain.
+* [OzCheck](meta/invert-o-check.proof) identifies the application,
+  lambda and body in the entry heap. [OzApply](meta/invert-o-apply.proof)
+  constructs the small application rule's function inference,
+  product reduction, argument inference, comparison and opening.
+  The product and the compared types are already identical here.
+
+The conclusion includes the head execution tree, its one memo write,
+reachability, the declarative judgment that the application has type
+`Type`, its equality with `Prop` and the corresponding denotational
+claims. There is no input typing derivation for this example.
+The proof still assumes the heap invariants and observations. It
+does not derive execution of `synth` from the compiled program.
+
+The `identity_head_budget` test in [kernel.mkt](kernel.mkt) builds
+the rows with `node`, calls `synth` and primes the two child memos.
+It checks every arena data word after each insufficient budget
+from zero through three, after success with four and the result of
+a subsequent hit with one. This exercises the implementation on
+one input independently of the HOL derivation.
+
+### Inferring the type of a nested application
+
+[SzSound](meta/invert-s-sound.goal) quantifies over call trees of
+arbitrary finite depth within the runtime guards. The input term
+is decoded before the call. The inferred type is decoded from the
+returned handle after the final write.
+
+1. [SzDecide](meta/invert-s-decide.proof) obtains the decision at
+   offset six from successful execution. [SzHit](meta/invert-s-hit.proof)
+   uses the second read and the coherent type memo. [SzMiss](meta/invert-s-miss.proof)
+   accounts for the guard, one charge and all three incoming fields.
+   [SzSelect](meta/invert-s-route.proof) follows the APP path past
+   the preceding alternatives. Each excluded arm has no successful
+   continuation in this projection.
+2. [SzTrace](meta/invert-s-trace.goal) records the heaps, budgets
+   and handles at each call boundary. [SzInvoke](meta/invert-s-invoke.proof)
+   infers the function's type and reduces it with `head`.
+   [SzPi](meta/invert-s-pi.proof) reads the product and its children
+   in the resulting heap. [SzArgument](meta/invert-s-argument.proof)
+   moves the saved domain across argument inference and compares it
+   to the inferred type in that order.
+3. [SzOpen](meta/invert-s-sub.proof) transports the codomain and
+   argument through comparison and uses the replacement traversal
+   to obtain the graph opening. [SzFinish](meta/invert-s-finish.proof)
+   applies [SzApplyRule](meta/invert-s-rule.goal) to the original
+   term. This rule allows distinct compared types. The proof needs
+   a successful comparison and its contract.
+4. [SzPost](meta/invert-s-post.proof) derives the logical edit from
+   the physical store. [SzSaved](meta/invert-s-saved.proof) preserves
+   syntax of the result, including a freshly allocated type.
+   [SzAdvance](meta/invert-s-advance.goal) and [SzInduct](meta/invert-s-induct.proof)
+   justify both recursive calls. [SzJudgment](meta/invert-s-judgment.goal)
+   obtains declarative typing and semantic membership from the inference.
+
+The base cases are memo hits. `SzRows` requires that the cached type
+is a syntax row. [ZfRead](meta/invert-zf-read.goal) supplies this
+from a type pointer invariant. `SzEquality` requires a true comparison
+to preserve heap safety and supply the machine comparison trace. The proof
+uses the `QzStep` fragment for `head`, including its beta observation.
+It still assumes the layout, quotation, allocation, write safety,
+decoder and model premises stated in the goal. Proving these facts
+and building the call trees from the production run remain open.
+
+### Two early returns from comparison
+
+[TzSound](meta/invert-t-sound.goal) specializes the synthesis tree
+to comparisons justified by [TzEquality](meta/invert-t-equality.proof).
+The hypotheses include the common heap and model invariants. There
+is no separate assumption that the comparison is correct. The
+comparison command describes only successful true returns. Its
+`McZero` result is a fixed marker for this exit.
+
+* [TzTrace](meta/invert-t-trace.goal) recovers the depth check and
+  one charge before either exit. [TzDirect](meta/invert-t-direct.proof)
+  constructs a success for identical inputs at depth zero with one
+  unit of budget. [TzEmpty](meta/invert-t-empty.proof) rules out any
+  covered success with zero budget.
+* For different handles the projection follows the short-circuit
+  APP tests past the speculative loop. [TzPairRead](meta/invert-t-pair.proof)
+  gives the second call the heap and budget returned by the first.
+  [TzHeads](meta/invert-t-heads.proof) preserves the second input
+  through the first call and the first result through the second.
+  Identical result handles then justify comparison of the original
+  inputs by reflexivity and the weak-head rule.
+  [TzCompare](meta/invert-t-compare.proof) constructs the machine
+  comparison in the final heap.
+
+The [kernel tests](kernel.mkt) compare the identity application
+with its argument in both orders, check the depth boundary and
+reject equality of different sorts. `nested_application_types`
+checks two nested APP misses with primed leaves. Budgets zero
+through eight fail before the inner write. Eleven units suffice
+for both writes, leaving only the two type slots changed. A
+subsequent hit costs one. These tests exercise concrete input
+cases independently of the conditional execution theorems.
+
+### Comparing distinct application heads
+
+[UzSound](meta/invert-u-sound.goal) takes a synthesis tree with type
+hits and APP misses. It proves reachability of the returned state,
+inference, declarative typing and semantic membership. Its comparison
+tree admits the two early exits above and recursive APP congruence.
+The input and result handles, both heaps and both budgets are part of
+every call. The depth guard and budget charge apply at each level.
+
+1. The `structural` mode of [headread](headread.mkt) checks the
+   comparison prefix and follows unequal head results through the
+   tag tests, both recursive calls and the APP return. It records
+   the three allowed kinds, the two depth increments and the saved
+   tag test. [UzCode](meta/invert-u-code.proof) checks these six
+   operands. Both recursive calls pass the original try count.
+2. [UzTrace](meta/invert-u-trace.goal) recovers two successful calls.
+   The function handles come from the heap returned by the second
+   head reduction. The argument loads use the address and length
+   of the heap returned by comparison of the functions.
+3. [UzFunction](meta/invert-u-stable.proof) uses the preserved row
+   key to recover the APP tag and first field after that call.
+   [UzMoved](meta/invert-u-moved.goal) decodes the parent there and
+   transports the parent and first child back to the earlier state.
+   The arguments stay in the state in which they were loaded.
+4. [UzBlock](meta/invert-u-block.proof) uses the two child comparisons
+   and APP congruence. [UzAdvance](meta/invert-u-step.proof) lifts this
+   comparison through both head reductions. [UzInduct](meta/invert-u-tree.proof)
+   closes the recursive calls and [UzEquality](meta/invert-u-equality.goal)
+   supplies the depth-zero comparison used by synthesis.
+
+The statement requires syntax for APP keys and explicitly requires
+that a compact APP key cannot equal one with a different tag. The
+constructor equation for a known APP tag alone says nothing about
+other tags. Deriving these laws from the concrete representation is
+open. The proof retains the `QzStep` restrictions on head reduction
+and the earlier heap and model premises. It excludes the speculative
+loop and the continuation that opens PI and LAM bodies.
+
+The [kernel test](kernel.mkt) `structural_application_comparison`
+uses an outer LET to bypass speculation. With a neutral function
+and a delayed zero argument, comparison succeeds in 15 units cold
+and seven with cached heads. Budgets zero through six fail on the
+cached case. Changing the other argument to one returns false.
+The cold neutral head path lies outside `QzStep`. The larger head
+relation below includes this branch.
+
+### Rebuilding an application after reducing its function
+
+[VzSound](meta/invert-v-sound.goal) uses the same synthesis and
+comparison rules as `UzSound`. Either operation can now call a head
+tree containing a neutral application. On a cold APP the projection
+reduces the function, bypasses the lambda and successor cases and
+calls `node(APP, f, y)` with the returned function and the original
+argument. The argument does not need its own reduction.
+
+* [VzTrace](meta/invert-v-trace.goal) follows the call and the
+  physical store. In the heap returned by `node`, each spine lookup
+  encounters a non-APP tag on its first iteration. The reader checks
+  the positive arities two and four, both zero returns and the fixed
+  member and product comparisons that zero bypasses. The projection
+  also requires the last APP test guarding recursion to fail.
+* [VzBuild](meta/invert-v-build.proof) requires the node operation
+  to preserve safety, supply the heap path and return a live handle
+  with the requested compact key. [VzRebuild](meta/invert-v-rebuild.goal)
+  decodes that key and transports the two older operands through the
+  constructor call. [VzJoin](meta/invert-v-join.proof) applies the
+  neutral reduction rule to the original input.
+* [VzPublish](meta/invert-v-publish.proof) justifies the head memo
+  using that reduction. [VzAdvance](meta/invert-v-advance.goal) adds
+  the branch before induction, allowing recursive calls to mix it
+  with hits, direct heads, LET and the covered beta case.
+
+The theorem does not yet construct a trace from the kernel test
+above, cover longer spines, or justify successor, projection,
+eliminator and natural recursion reductions.
+
+### From the node operation to the returned application
+
+[WzSound](meta/invert-w-sound.goal) replaces the `VzBuild` hypothesis
+with the bucket and heap observations in [WzTrace](meta/invert-w-observed.proof).
+For a call on two live children it requires the incoming bucket
+pointers, an in-range slot, the `ExCall` scan or insertion, safety
+of the returned heap and decoding in that heap. The flag for a
+zero memo must denote an empty cache.
+
+* [WzRoute](meta/invert-w-route.proof) recovers a constructor
+  execution and valid outgoing bucket pointers. On reuse,
+  [WzNode](meta/invert-w-node.proof) uses the complete key comparison
+  and an unchanged syntax state. On insertion, it proves that the
+  children predate the new row and that the step adds no memo fact.
+* [WzObserved](meta/invert-w-observed.goal) returns the heap path,
+  live handle, exact application key and outgoing bucket invariant.
+  [WzBuild](meta/invert-w-build.proof) supplies the part needed by
+  the neutral case. No assumption about uniqueness of a hash is needed.
+
+The last part of `structural_application_comparison` reduces a LET in
+function position. With four units it caches that LET and fails before
+insertion. With three more it adds one row, checks the key, loose
+bound, free-local field and blank caches, and publishes the head.
+Rebuilding the same key reuses that row and leaves the argument's
+head memo empty.
+
+The observation still has to be obtained from production `node`.
+In particular, the proof does not derive the hash calculation,
+the physical bucket addresses, the budget charge, or the successful
+post-allocation heap and decoder invariants from the generated C.
+
+### Speculative comparison and fallback
+
+[XzSound](meta/invert-x-sound.goal) retains the synthesis, head and
+bucket premises of `WzSound`. Its comparison relation records the
+remaining tries and the actual Boolean result of each returning
+call. [XzEquality](meta/invert-x-equality.goal) specializes the
+recursive theorem to three tries, depth zero and a true return.
+The entry guard still charges the caller before checking handle
+identity. A trap or an absent result supplies neither Boolean result.
+
+* [XzMeet](meta/invert-x-meet.proof) extracts a paired walk from
+  the first loop when the two registers agree. The loop tests up to
+  sixteen pairs of application tags. A stop with unequal registers
+  resumes ordinary comparison directly.
+* [XzNotApp](meta/invert-x-zero.proof) uses the sentinel's decoding
+  as `KTop` to exclude an APP tag at zero. [XzAtRoot](meta/invert-x-end.proof)
+  uses well-foundedness of the function edges to prove that the
+  second register reaches the shared root when the first one does.
+  This matters because the second loop only tests the first register.
+* [XzTurnRead](meta/invert-x-turn.goal) recovers the incremented depth
+  and decremented try count. On success the function handles are read
+  **after** comparison of the arguments. [XzCarry](meta/invert-x-carry.proof)
+  preserves the paired walk if the allocation moves.
+  [XzJoin](meta/invert-x-join.proof) combines the argument comparison
+  in the earlier heap with the function comparison in the later heap.
+* [XzLoopSafe](meta/invert-x-loop.goal) gives a heap path on both
+  exits. On a failed child the left register is still short of the
+  root. [XzCheck](meta/invert-x-check.proof) resumes on the original
+  operands with the **returned** heap and budget. [XzResume](meta/invert-x-resume.proof)
+  transports a successful comparison back to the entry heap.
+* [XzOrdinarySafe](meta/invert-x-ordinary.goal) covers immediate
+  rejection at the tags, disagreement on the first fields of PI,
+  LAM or APP, disagreement on the second fields of APP, and the
+  earlier positive paths. False establishes preservation only.
+  [XzInduct](meta/invert-x-tree.proof) discharges recursive calls
+  for both results. The projection stops short of opening two binder
+  bodies with a common fresh local.
+
+The [kernel tests](kernel.mkt) exercise the boundary independently.
+`speculative_spine_limit` finds the common function on step sixteen.
+The cold run consumes 81 units and the cached run needs 49. Adding
+one more argument triggers ordinary comparison at a cost of 121.
+In `speculative_argument_mismatch` the constant function ignores
+its argument. Four units leave the two different arguments cached
+and the applications unevaluated. A retry with twelve succeeds.
+These executions do not construct the call trees or heap assumptions
+of `XzSound`.
+
+### Comparing binders whose openings coincide
+
+[YzEquality](meta/invert-y-equality.goal) adds a positive PI or LAM
+branch to the ordinary comparison that follows the speculation tests.
+Its domain comparison can itself use the enlarged comparison tree.
+Only the final comparison of opened bodies must take the direct
+identity return. The body handles before opening need not be equal.
+
+1. [YzBlockRead](meta/invert-y-block.goal) recovers the saved tag,
+   both domain handles, the successful recursive call and both body
+   reads. The call to `fresh` uses the original left domain. The body
+   reads use the heap returned by the domain comparison.
+2. [YzTailRead](meta/invert-y-tail.proof) inverts the fresh call,
+   two guarded `open_body` calls and the increased depth and budget
+   charge of the final comparison. [YzOpenBoth](meta/invert-y-open.proof)
+   uses both replacement trees and carries the first result across
+   the second opening. Identity of handles then gives one opened tree.
+3. [YzInjective](meta/invert-y-injective.proof) uses the two strict
+   free-identifier bounds. Closing the shared tree at that serial
+   recovers both original trees by `BiUndoOpened`. Determinism of
+   closing identifies them. Their quotations in the incoming heap
+   therefore give the same term.
+4. [YzEarlier](meta/invert-y-earlier.proof) and
+   [YzResult](meta/invert-y-result.proof) transport the conclusion
+   back across the domain call. [YzBinder](meta/invert-y-rule.goal)
+   applies the relevant congruence rule with domain conversion and
+   reflexivity of the body in the extended context.
+
+[YzSound](meta/invert-y-sound.goal) spells out the additional
+representation assumptions. Equal compact keys with a PI or LAM
+source must agree on the body field. Free-name metadata and a single
+quotation environment must describe the old syntax. The fresh call
+must preserve old rows and return a local above the free identifiers
+of all previously live syntax. A recursive comparison of distinct
+opened handles still needs a proof.
+
+In [`binder_direct_comparison`](kernel.mkt) the domains are a sort
+and a LET reducing to that sort. Each binder costs twelve units cold
+and ten with warm heads. On the warm path, six units suffice to
+consume a fresh serial. Seven allow the local row to be allocated.
+Every budget below ten fails. Changing one body from the variable
+to Nat gives a false comparison. The test checks synthesis of all
+six terms after the cost measurements.
+
+### Fresh local identifiers
+
+[ZzFresh](meta/invert-z-fresh.goal) supplies the fresh-call premise
+of the binder proof. It covers a successful projected `fresh` with
+the LOCAL tag. Earning the identifier and constructing its row are
+separate operations.
+
+1. [ZzLimit](meta/invert-z-limit.proof) uses the subtraction and
+   comparison in checked addition to prove that the successor fits.
+   [ZzStep](meta/invert-z-step.goal) recovers the exact call to
+   `node` on the updated heap, with the reloaded identifier, the
+   original type handle and the original budget. The field update
+   requires [ZzSlot](meta/invert-z-store.proof), which says that a
+   representable increment preserves safety, the logical view and old
+   trees. No update is assumed safe on overflow.
+2. [ZzPermitCall](meta/invert-z-permit.goal) establishes that the
+   call follows a checked write and the type is still live.
+   [ZzObserved](meta/invert-z-observed.goal) uses an observation of
+   the selected bucket and either a matching row or an append. The
+   observation must also supply safety and decoding after the call.
+   [ZzPointers](meta/invert-z-fields.goal) uses the dependency
+   fields of a LOCAL key. Its serial is data. Only the type handle
+   and the reserved zero handle need to be live.
+3. [ZzNodeCall](meta/invert-z-nodecall.goal) composes the heap
+   transitions and interprets the returned key as a local leaf.
+   [ZzBound](meta/invert-z-bound.goal) follows occurrences of local
+   leaves up either child edge. Induction over the metadata calculation
+   proves that the stored free maximum is strictly below the successor
+   if the old counter bounds each occurrence. This also covers rows
+   with no locals when the old counter is zero.
+
+[ZaCounter](meta/invert-za-counter.goal) proves the occurrence bound
+by induction on an arena history. Its four cases are initialization
+with just the reserved row, updates preserving live keys and the
+counter, a checked counter write, and a single row append.
+[ZaIncrement](meta/invert-za-increment.proof) preserves the bound
+even when allocation subsequently fails. [ZaBorn](meta/invert-za-born.goal)
+needs only the constructor operands for a new syntax row. A LOCAL
+uses the current serial. A binary row uses two earlier handles.
+[ZaPeel](meta/invert-za-occurs.proof) rules out occurrences in
+atoms and bound indices and separates the two children of a fork.
+[ZaAppend](meta/invert-za-append.proof) transports all older rows
+using their unchanged keys and the tree stability law.
+
+[ZaSound](meta/invert-za-sound.goal) expands the history rules in
+the application synthesis conclusion. The quantifier over safe
+heaps still requires a history witness for each such heap. The
+proof also assumes the compact key interpretation, tree stability,
+word representation, metadata and decoding laws. Matching the C
+syntax alone supplies neither these laws nor execution traces.
+
+### From physical operations to an arena history
+
+[ZbHistory](meta/invert-zb-history.goal) constructs the four
+transitions used in the counter proof. The input trace `ZbFlow`
+describes operations on buffers, rows and the scalar counter.
+
+* [ZbInit](meta/invert-zb-init.goal) uses the zero-filled eight-word
+  data buffer obtained from [IaBoth](meta/driver-zero.proof). The
+  only live handle is zero. The zero key must be outside the syntax
+  keys and the incoming counter word must be zero.
+* [ZbEdit](meta/invert-zb-edit.goal) derives the unchanged live keys
+  from the common handle domain and preservation of the tag, operands
+  and link across a memo edit.
+* [ZbTick](meta/invert-zb-tick.goal) ends at the counter reload.
+  [ZbPrefixOk](meta/invert-zb-prefix.proof) recovers its successful
+  execution from a completed fresh call, reusing the arithmetic
+  witnesses. [ZbExtend](meta/invert-zb-extend.goal) extends a trace
+  up to that point without assuming a trace for the intermediate heap.
+* [ZbNode](meta/invert-zb-node.proof) separates a successful search
+  from a reservation followed by eight pushes and a bucket update.
+  The hit case returns the old view. In the other case the proof
+  obtains a fresh handle and the exact inserted row. Given its live
+  handle, [ZbColumns](meta/invert-zb-columns.goal) checks the offsets
+  of its three key columns against the new vector base.
+  [ZbAction](meta/invert-zb-action.goal) transports the call's
+  operand conditions through this readback to justify the append.
+
+[ZbSound](meta/invert-zb-sound.goal) uses these steps for the
+counter argument inside application synthesis. It still needs a
+physical trace for every safe heap, including older dependencies,
+the constructor's arguments, a bounded bucket and the scalar fields
+that remain unchanged. Constructing these witnesses from successful
+kernel execution remains open.
+
+### Following a single bucket table
+
+[ZcExec](meta/invert-zc-exec.goal) inverts a successful node projection.
+[ZcCharged](meta/invert-zc-charge.proof) rules out an empty budget and
+accounts for one unit on both paths. [ZcCode](meta/invert-zc-code.goal)
+checks the order of the three projected inputs. For tag `k` and fields
+`x` and `y` the selected index is
+`((k * 65537 + x % L) * 104729 + y % L) % L`, with `L = 2097169`.
+The proof is parametric in all three numeric literals. The reader
+checks their values. [ZcIndexed](meta/invert-zc-index.goal) recovers
+both products, both additions, the three Euclidean divisions and the
+final strict bound. The [arithmetic rules](meta/invert-zc-arith.proof)
+use repeated addition and quotient and remainder witnesses.
+
+On a hit, [ZcLooked](meta/invert-zc-lookup.proof) follows the raw
+scan from the selected head and keeps the original heap. An insertion
+uses the same head for its link. It requires the append to preserve
+the bucket slice up to publication. [ZcPublish](meta/invert-zc-publish.goal)
+derives the new head and preservation of the other entries from the
+checked write. A failed scan before an insertion is unnecessary for
+this direction of the proof. The model allows duplicate keys.
+
+[ZcHistory](meta/invert-zc-history.goal) carries both `ZbFlow` and
+the table invariant through `ZcFlow`. Initialization connects reads
+to the zero fill. Memo edits require unchanged heads. [ZcTick](meta/invert-zc-tick.goal)
+uses separation from the counter to preserve the table through the
+checked write. Each node call threads its resulting table to the next
+step. [ZcTraces](meta/invert-zc-traces.goal) derives the LOCAL and APP
+observations used by [ZcSound](meta/invert-zc-sound.goal). It still
+requires safety and decoding at the returned heap. The projection
+from execution must establish the arithmetic witnesses, chain scan
+or row insertion, memory separation and correspondence of the
+heap reads. Syntactic reader checks alone do not prove these facts.
+
+### A common decoder for the safe heaps
+
+[ZdFamily](meta/invert-zd-family.goal) selects a finite decoder before
+the heap is chosen. For every safe heap with the stated physical
+history, the selected decoder maps the sentinel to the top term and
+satisfies the equation at every live row. The argument uses a natural
+word maximum, bounded word indices, the sentinel's three empty fields
+and its interpretation on three top inputs.
+
+* [ZdDepth](meta/invert-zd-depth.proof) counts guaranteed expansions
+  of the syntax keys above a finite base. A deeper fold may be used
+  wherever a shallower one suffices.
+* [ZdHistory](meta/invert-zd-history.goal) proves that as many
+  expansions as there are rows suffice. A memo edit preserves the
+  domain and keys. The counter write preserves the view. On an
+  insertion [ZdGrows](meta/invert-zd-growth.proof) uses the new live
+  handle to show strict growth of the row count. [ZdNext](meta/invert-zd-step.proof)
+  spends one expansion to interpret the new row in the earlier arena.
+* [ZdBound](meta/invert-zd-bound.goal) bounds the row count by one
+  plus the maximum word value. Each row occupies at least one word.
+  A larger count would put the first unrepresentable index inside the
+  buffer where indices must round-trip. [ZdUniform](meta/invert-zd-uniform.goal)
+  thus gives a common sufficient depth. The bound is for existence.
+  Replay never expands a term once for every possible machine word.
+
+[ZdPost](meta/invert-zd-post.goal) uses the decoder equations at
+the returned safe heap. [ZdSound](meta/invert-zd-sound.goal) requires
+the quotation, binary allocation, syntax reading, LOCAL and APP
+safety, memo and initial judgment contracts for any finite decoder
+satisfying those equations. It returns a decoder and proves reachability,
+inference, declarative typing and semantic membership for that decoder.
+These contracts, the input history and the synthesis tree still need
+to be derived from execution.
+
+### From a binary node call to a syntax tree
+
+[ZeKeys](meta/invert-ze-key.goal) uses the word round trip, decidable
+index equality and the tag interpretations for PI, LAM, APP and LET.
+The two child handles and the reserved zero give all three earlier
+dependencies. [ZeNode](meta/invert-ze-node.goal) derives the path
+through memory and the resulting compact key. A hit leaves memory
+unchanged. An insertion has a fresh row and clear memo fields.
+
+[ZeGate](meta/invert-ze-gate.goal) proves equality of all three raw
+columns. On a hit it follows the comparisons to the matching row.
+On an insertion it uses the values pushed into the new buffer.
+The proof needs no injectivity assumption on compact keys.
+[ZeTree](meta/invert-ze-tree.goal) reads those columns at the final
+base and selects the binary clause of the row layout.
+[ZeTransfer](meta/invert-ze-result.goal) uses stability of the old
+syntax along the path to recover the original two child trees.
+
+[ZeSound](meta/invert-ze-sound.goal) uses [ZeAlloc](meta/invert-ze-alloc.goal)
+to discharge the binary allocation contract in the common decoder
+argument. It requires the word round trip, the LET syntax law and
+`ZeSafe`, which says that a successful binary call on two seen
+children in a safe heap returns a safe heap. The heap projection,
+row layout and syntax stability remain premises.
+
+### Syntax of cached types
+
+[ZfSound](meta/invert-zf-sound.goal) supplies `SzRows` to the
+application proof. For a live syntax source and an in-bounds,
+nonzero read of column six, [ZfRead](meta/invert-zf-read.goal)
+identifies the stored handle and obtains syntax of its row.
+The typing judgment still comes from cache coherence at the input.
+Knowing that a pointer denotes syntax alone gives no typing rule.
+
+The proof uses two inductions over the same arena operations.
+
+1. [ZfDomain](meta/invert-zf-domain.goal) shows that each live handle
+   is zero or denotes syntax. The initial row is the sentinel.
+   [ZfLift](meta/invert-zf-lift.goal) uses the actual key of a new
+   row and preserves old keys. A bucket hit, memo edit or counter
+   increment introduces no new live handle. The store rule needs
+   liveness of the value. [ZfAdapt](meta/invert-zf-adapt.goal)
+   extracts the nonzero guard from a successful `CpTail` and uses
+   the classification to recover the stored value's syntax.
+2. [ZfHistory](meta/invert-zf-history.goal) shows that every readable
+   type pointer has a live syntax target. A new row has empty memo
+   columns. [ZfWeak](meta/invert-zf-weak.goal) handles a write to
+   column five. [ZfSix](meta/invert-zf-six.goal) obtains the logical
+   type edit and key preservation from the same column-six store.
+   [ZfEdit](meta/invert-zf-edit.goal) distinguishes inherited entries
+   from new entries. [ZfOutside](meta/invert-zf-effect.goal) uses
+   address separation to preserve the counter and every bucket head.
+   [ZfErase](meta/invert-zf-erase.goal) supplies the earlier physical
+   history used for the decoder and bucket table.
+
+The representation contract `SzRoom` quantifies over writes of
+any live value, including zero and expressions with loose indices.
+The history therefore also permits a bounded physical write in
+column six. [ZfReset](meta/invert-zf-reset.goal) rules out a readable
+entry from a zero write. [ZfRaw](meta/invert-zf-raw.goal) preserves
+the invariant for either class of value. This extra case makes no
+claim that synthesis returned the value. The synthesis tree still
+checks the nonzero and loose-count guards.
+
+The history premise `ZfTrace` still needs the syntax of each issued
+constructor key, old dependencies, a live syntax source and live
+value at each write, and successful projected operations or the
+explicit bounded update. The frame, disjoint addresses, write
+contracts, input reachability and model assumptions remain open
+at the production entry points.
+
+### Searching a constructor bucket
+
+[ZgProject](meta/invert-zg-project.goal) derives `ZcNode` from
+`ZgNode` for an arbitrary key. [ZgProgram](meta/invert-zg-program.goal)
+passes the same remainder and remaining budget through the checked
+arithmetic to the lookup. [ZgExec](meta/invert-zg-exec.goal) derives
+the debit, slot equation, slot bound and `ExCall` for a successful
+exit. [ZgProjection](meta/invert-zg-projection.goal) supplies the
+universal `project` argument of `ZfSound` given the corresponding
+observation of `ZgNode` for every tuple satisfying the supplied
+`node` relation. This premise has no restriction to safe heaps or
+calls reached in one history.
+
+The bucket read starts a finite [loop](meta/invert-zg-step.proof).
+[ZgCode](meta/invert-zg-code.goal) identifies the tag and two child
+comparisons in the generated projection. The [read proofs](meta/invert-zg-read.goal)
+use the bounds of each executed load to transfer its result to the
+raw data view. A mismatch at any of the
+three positions follows the link at offset seven. [ZgWalk](meta/invert-zg-loop.goal)
+uses induction over the loop to derive a hit or a chain of mismatches
+ending in zero. [ZgDecision](meta/invert-zg-decision.goal) uses
+[exclusion and uniqueness](meta/invert-zg-exclusive.goal) to rule out
+any hit on an insertion and to show that all successful scans from
+the same head agree. [Two forward proofs](meta/invert-zg-start.goal)
+construct loop executions for an empty bucket with a successful continuation
+and for an immediate match with bounded reads.
+
+[ZgMissed](meta/invert-zg-miss.goal) extracts the length guard and
+successful reservation. [ZgReserved](meta/invert-zg-reserve.goal)
+preserves the chosen buffer and capacity through reuse or growth.
+[ZgPushed](meta/invert-zg-push.proof) uses the second read of the
+same bucket as the link, combines the [eight stores](meta/invert-zg-insert.goal)
+with both layout witnesses and retains both bounds checks on publication.
+[ZgUnchanged](meta/invert-zg-away.goal) derives preservation of the
+bucket slice by induction over disjoint heap writes.
+
+This result is conditional on the projection of the call. In particular,
+the initial row count, data base and capacity need a connection to the
+actual vector. A hit does not constrain the capacity. The miss model
+takes the metadata values as parameters and models the post-reserve
+bucket read on the original heap.
+It requires the reservation and block writes, a view of the resulting
+layout, and a sequence of writes confined to a disjoint data region.
+It still needs a proof that the allocator, copy and push operations
+produce these witnesses for the same execution, including when storage
+moves. The length cutoff and allocation limit are separate parameters.
+
+### Constructing an insertion from eight heap writes
+
+[ZhNode](meta/invert-zh-node.goal) covers a zero bucket head and an
+array with room for the new row. Its arithmetic premise records just
+the selected slot and the remaining budget. The continuation ignores
+the success callback. [ZhBound](meta/invert-zh-bound.goal) obtains
+the slot bound from the remainder. [ZhThen](meta/invert-zh-then.goal)
+resumes at that slot and budget. The conclusion gives a successful
+`ZgNode`, the corresponding `ExCall` at this very slot and equality of
+the old and new counter values.
+
+[ZhEight](meta/invert-zh-eight.goal) spells out the eight heap
+updates. [ZhEnd](meta/invert-zh-end.goal) proves the successor row
+begins after the link. Each [single write](meta/invert-zh-cell.goal)
+gives an `IlStore` on that slice. The same updates extend a sequence of
+writes confined to the data region. [ZhFrame](meta/invert-zh-frame.goal)
+uses the final heap's safety and address agreement to separate this
+region from all buckets and the counter. [ZhPush](meta/invert-zh-push.goal)
+derives the two witnesses required by `ZgPush` and constructs the
+checked publication. [ZhKeep](meta/invert-zh-keep.goal) proves
+counter preservation through the whole sequence, including publication.
+[ZhReuse](meta/invert-zh-reuse.goal) constructs the reserve branch
+with unchanged capacity. [ZhEmpty](meta/invert-zh-empty.goal) combines
+these results with the zero-head execution. There are no allocator
+writes before the eight updates in this case.
+
+The empty-bucket proof assumes a correct pre-layout, the metadata values,
+the cutoff and word bounds, and safety, address agreement and layout
+at the explicitly constructed result heap. The general `ZhPush`
+also permits a moved buffer given a prefix of confined writes.
+
+### Following a chain and copying the vector
+
+[ZiFound](meta/invert-zi-found.goal) and [ZiScan](meta/invert-zi-scan.goal)
+construct a loop execution from a finite path through the physical
+heap. A hit needs three equal fields. A mismatch needs only the
+comparisons up to the first unequal field and the checked read of
+the link at offset seven. Each hop resumes at the handle in that
+cell. A miss ends at zero and resumes the insertion continuation.
+
+[ZiBuild and ZiMoved](meta/invert-zi-build.goal) construct a forward
+copy for disjoint slices. Each iteration reads the old array in the
+current heap and writes the corresponding cell of the destination.
+[ZiCopied](meta/invert-zi-copy.goal) proves agreement of the entire
+live prefix and confinement of the writes. It suffices that no earlier
+destination write aliases a later source read. [ZiSpace](meta/invert-zi-space.goal)
+also handles reuse and growth in place. [ZiGrow](meta/invert-zi-grow.goal)
+uses the doubling and capacity selection rules and supplies the same
+copied prefix to the chosen continuation.
+
+[ZiHead](meta/invert-zi-head.goal) proves that the second bucket read
+still gives the original head. [ZiInsert](meta/invert-zi-insert.goal)
+uses that read for the new link. [ZiLayout](meta/invert-zi-layout.goal)
+derives the data layout just before publication from the frame for
+the published heap, address separation, agreement on the destination
+base and the row count. [ZiProject](meta/invert-zi-project.goal)
+constructs the projected call and fresh-counter equality together.
+[ZiContracts](meta/invert-zi-contracts.goal) gives these results for
+the same constructor used by [ZiHistory](meta/invert-zi-history.goal)
+and [ZiSound](meta/invert-zi-sound.goal). The history no longer needs
+a separate counter equality at each call.
+
+### Computing the two metadata fields
+
+[ZjRead](meta/invert-zj-tags.goal) follows the BOUND and LOCAL
+assignments before the four short-circuit tests for PI, LAM, APP and
+LET. A BOUND assignment must pass the checked addition even if a
+later test overwrites it. [ZjLowerRead](meta/invert-zj-lower.goal)
+distinguishes application, a zero loose count, and the predecessor
+of a positive count under a binder. [ZjMaxRead](meta/invert-zj-max.goal)
+proves that the reloaded field is at the original offset. The chosen
+word is one of the operands and its index bounds both.
+
+[ZjValues](meta/invert-zj-values.goal) relates the result to both
+children's fields in the reserved heap. The right child contributes
+its adjusted loose count and unadjusted free identifier. Each is
+compared with the corresponding left field. [ZjPosted](meta/invert-zj-posted.goal)
+ties these exact values to the eight writes and the link read from
+that same heap. [ZjOpens](meta/invert-zj-op.goal) recovers the
+earlier constructor model. [ZjSound](meta/invert-zj-sound.goal)
+uses the checked constructor throughout the history, substitution,
+reduction, comparison and synthesis tree. It returns a decoder,
+reachability of the final heap, inference, independent typing and
+semantic membership in the empty environment under the stated
+premises.
+
+The safety premise is still substantive. The constructor requires
+a safe input and, on insertion, safety, the incremented row count
+and live addresses of the published heap. Deriving the safety
+contracts for this constructor does not prove preservation of the
+invariant by the C operations. The buffer model assumes successful
+allocation. The new capacity recorded by the runtime must still be
+connected to the selected size. The [reader](nodestore.mkt) checks
+the fixed metadata instruction pattern. Justifying that reading and
+the checked-word model against generated execution remains a trust
+obligation. Local equations for a row also leave the global meaning
+of the fields in `LzFree` and `MzRead` open. The covered synthesis
+tree still needs memo hits at its leaves, initial cache coherence and
+a history for every safe heap.
+
+### Deriving histories from a single initialized heap
+
+[ZkReach](meta/invert-zk-reach.proof) is the least predicate that
+contains the initial heap and is closed under the two memo writes,
+the checked fresh-counter update and issued node calls. Its definition
+quantifies over predicates on heaps. The node used to generate this
+set runs the metadata program with the predicate `ZkAny`, which holds
+on every heap. No rule requires a derivation of reachability for its
+output. A node still needs the issued key's syntax, older children,
+operand observations and a successful projected operation.
+
+[ZkHistory](meta/invert-zk-history.goal) proves the history needed
+for every reachable heap by induction. Each step carries a proof that
+the input was reached and a proof of the property being established.
+[ZkClosed](meta/invert-zk-call.goal) derives reachability of a node's
+result using its input and the issuance evidence. [ZkLift](meta/invert-zk-lift.goal)
+uses the exit of the operation to identify the actual published heap.
+[ZkContracts](meta/invert-zk-contracts.goal) uses that proof to supply
+the earlier constructor projection and counter preservation.
+
+[ZkSlot](meta/invert-zk-counter.goal) constructs the checked increment
+from the space available for the successor. It reloads the counter
+after the write. [ZkRooms](meta/invert-zk-memo.goal) derives reachability
+of both memo writes. For the head cache it establishes that adding
+five fits the machine bound from the round trip at the reached index.
+For the type cache the direct checked store suffices. Applying the
+frame at each result yields the fields used in synthesis. The
+assumptions on memo writes now concern the row count, live addresses
+and the nonproof flag at a head write. The counter still needs
+preservation of the decoded view and the trees of existing syntax.
+
+[ZkReserve](meta/invert-zk-reserve.goal) proves that reserving from
+an empty vector can select the requested capacity. [ZkLoop](meta/invert-zk-fill.goal)
+constructs the stores in increasing order. A zero-length loop leaves
+its input unchanged. [ZkVectors](meta/invert-zk-vectors.goal) uses
+these facts for the bucket array and the sentinel row.
+[ZkOrigin](meta/invert-zk-origin.goal) obtains the initial live
+handle and key observations from a one-row layout and the physical
+cells. [ZkSeed](meta/invert-zk-seed.goal) constructs the initialization
+witness at both the allocation limit in words and the larger arithmetic
+bound used in the history. Only the initialized prefixes matter.
+
+[ZkSound](meta/invert-zk-sound.goal) uses these results in the
+application theorem. It takes a concrete initial observation of the
+zeroed arrays, one row, the zero counter and the size bounds. It
+requires the input heap of synthesis to be reachable. Its constructor
+takes reachability of the input and the issuance premises. The earlier
+universal history and separate post-call safety assumptions have been
+discharged for this model.
+
+This leaves a distinction between reaching a heap and interpreting it.
+The frame, separation, cache and decoding laws must hold on the whole
+generated set. A miss still requires agreement with the new row count
+and destination addresses. The scalar length, capacity and allocation
+base in the C vector need a representation that justifies these
+observations across relocation. The initialization proof constructs a
+compatible trace from the observed state. It does not establish that
+each successful production initialization supplies that state. The
+input's semantic cache coherence, the synthesis tree and other decoder
+premises also remain to be derived from execution.
+
+### Following the vector through reservation and publication
+
+The [node routine](kernel.mkt) reserves room for eight more words
+after a miss. [ZlReserve](meta/invert-zl-reserve.proof) records the
+current capacity, the requested length and the capacity actually
+selected. Reuse keeps the old capacity. Growth computes its double
+as a mathematical number and tests it against the allocation limit
+before it can be used. [ZlReserved](meta/invert-zl-reserve.goal)
+derives a bound on the selected size and the buffer transition
+used in the earlier copy proof. The model permits reallocation
+in place and movement of the initialized prefix.
+
+[ZlStep](meta/invert-zl-eight.proof) takes a pointer, length,
+capacity and word heap. A successful push checks for room, writes
+at the old length and increments the length. For an arbitrary
+continuation, [ZlBounds, ZlEight and ZlRun](meta/invert-zl-eight.goal)
+prove both directions between eight such pushes and the conjunction
+of sufficient capacity and the continuation on the resulting vector.
+The pointer and capacity remain fixed throughout these writes.
+[ZlPosted](meta/invert-zl-post.goal) uses the metadata program,
+reads the link on the relocated heap, runs those pushes in the
+order extracted by the node reader and updates the corresponding
+bucket. It relates the heap at return to the final vector fields.
+
+[ZlCapacity](meta/invert-zl-op.goal) transports the old bound on
+a hit and obtains the new one from the selected capacity on a miss.
+[ZlQuietSteps](meta/invert-zl-quiet.goal) handles the two cache
+writes, the direct type update and the counter increment. It
+requires the length and capacity to be unchanged by a store into
+the counter or an existing element. [ZlInduct](meta/invert-zl-induct.goal)
+retains the input's reachability at each step. Together these yield
+[ZlValid](meta/invert-zl-valid.goal), which proves that every reached
+vector has length at most its capacity and capacity at most the
+allocation limit. Individual node calls need no such input witness.
+
+[ZlLength](meta/invert-zl-length.goal) proves that adding eight
+words increases the row count by exactly one. It rules out unequal
+natural row indices with equal starting offsets using strict order.
+[ZlAddress](meta/invert-zl-address.goal) propagates equality at the
+base pointer to the entire live slice by induction on word offsets.
+[ZlLayout](meta/invert-zl-layout.goal) applies both arguments using
+the frame at the input and the published heap.
+[ZlBoot](meta/invert-zl-boot.goal) recovers the first row and initial
+capacity bound from the two eight-word observations at entry.
+[ZlLift](meta/invert-zl-lift.goal) and [ZlContracts](meta/invert-zl-contracts.goal)
+derive the constructor interface used in [ZlSound](meta/invert-zl-sound.goal).
+
+The remaining representation premise is explicit in
+[ZlSeen](meta/invert-zl-post.proof). After publication the observed
+base, word length and capacity must match the descriptor carried
+by the execution. The word heap models array contents, bucket cells
+and the counter. The eight stores alone cannot establish a change
+to the vector's scalar fields. A production proof must relate these
+fields to the same allocation across the call, including successful
+reallocation, and show their isolation during ordinary stores.
+The theorem also requires the initial observations, the frame,
+the synthesis tree and the interpretation premises of the earlier
+application argument.
+
+### Deriving the initial vector state
+
+[ZmExact](meta/invert-zm-exact.goal) proves that any successful
+reservation from a vector with zero length and capacity chooses
+exactly the requested size. Reuse requires a zero request. Growth
+cannot select twice the old capacity because a natural successor
+cannot be at most zero. [ZmRoom](meta/invert-zm-room.goal) retains
+the bound on the request as well.
+
+[ZmInit](meta/invert-zm-init.proof) starts with a projected
+`IaInit` execution at the allocation limit in words. The two streams
+in that execution must describe the two live slices at the return of
+`initialize`, before `primitives`. The observed vector descriptor
+must agree with the resulting data array. Neither the lengths, the
+capacity nor the stream contents are specified numerically in these
+observations. [ZmSlice](meta/invert-zm-slice.goal) uses the fill
+invariant to identify the loop's exit length and prove that each
+read yields the zero word. [ZmOrigin](meta/invert-zm-origin.goal)
+obtains the address progression from the frame at the initial heap.
+[ZmReady](meta/invert-zm-init.goal) uses these facts to derive the
+zeroed bucket array, zeroed sentinel, eight-word length and capacity,
+size bounds and zero counter required by the previous theorem.
+
+[ZmSound](meta/invert-zm-sound.goal) uses this derivation in the
+application proof. This is the eight-word dependent arena. The
+export and joint paths have a separate eleven-word arena.
+
+### Following the counter and both fills on one heap
+
+[The initialization reader](initread.mkt) runs twice on the same
+generated C. The default output still requires a zero counter.
+The `stores` mode projects its literal and the sequence of operations
+from the caller and initializer. [ZnCode](meta/invert-zn-code.goal)
+requires the assignment of zero, both reserves and both loops in
+that order. The reader checks the two occurrences of 2,097,169.
+The theorem is universal in the number of buckets.
+
+[ZnPair](meta/invert-zn-pair.goal) follows the counter through
+reserves with zero old length. Copying an empty prefix leaves every
+word unchanged. [ZnFill](meta/invert-zn-fill.proof) records the loop
+index separately from the vector length. Each push checks for room
+and writes at the old length. [ZnStream](meta/invert-zn-fill.goal)
+uses a constant stream to witness the logical loop. This observation
+alone says nothing about the heap. [ZnCells](meta/invert-zn-cells.goal)
+proves by induction that every word in the live prefix has the pushed
+value. [ZnBounds](meta/invert-zn-bounds.goal) obtains the lengths
+and capacities from those same executions.
+
+[ZnSeparated](meta/invert-zn-separated.goal) uses the returned data
+descriptor and fullness to extend separation of live cells to the
+whole allocation. [ZnKeep](meta/invert-zn-keep.goal) proves that
+both fills preserve the counter and the data fill preserves the
+completed bucket array. [ZnReady](meta/invert-zn-init.goal) thereby
+constructs the earlier initial state, including its two read laws.
+[ZnSound](meta/invert-zn-sound.goal) still assumes a matching
+descriptor, address separation, the machine representation and
+a successful execution of the projected commands. Recognizing
+the generated text does not prove the execution premise.
+
+### Looking up an allocation by the largest bucket head
+
+An insertion publishes the old word length as a bucket head. A
+logical scan takes the maximum of the head offsets and zero.
+[ZoExists](meta/invert-zo-peak.goal) and [ZoUnique](meta/invert-zo-unique.goal)
+establish existence and uniqueness of that value for a finite table
+of natural offsets, including an empty table. [ZoScanPeak](meta/invert-zo-scan.goal)
+derives its bound and witness from the zero and successor equations
+for a scan. The scan is a proof device. The kernel still reads the
+descriptor directly.
+
+For one run, three functions of the offset supply the row count,
+addresses and capacity. [ZoHeads](meta/invert-zo-heads.goal) derives
+the zero bucket heads and both data dimensions from the initializer
+using disjoint allocations. [ZoEntry](meta/invert-zo-entry.goal)
+selects the zero entry of that history. Its premises specify the
+sentinel allocation at index zero. They do not specify which index
+the scan of the returned heap selects.
+
+[ZoQuiet](meta/invert-zo-quiet.goal) proves that a store to the
+counter or a live data cell preserves all bucket heads.
+[ZoIndex](meta/invert-zo-index.goal) uses uniqueness to prove that
+the scan result is unchanged. This gives the length and capacity
+law in [ZoLength](meta/invert-zo-length.goal) and the row count
+and address laws in [ZoMemo](meta/invert-zo-memo.goal). The dependent
+arena has no separate proof-status column. This interpretation reads
+the head and type memo words and assigns the auxiliary flag
+`McEmpty` everywhere. The frame must hold for that interpretation.
+[ZoSound](meta/invert-zo-sound.goal) uses these results in place of
+the earlier `ZlQuiet`, `ZkFixed` and `RwZero` premises.
+
+Separately, [ZoPosted](meta/invert-zo-post.goal) derives the published
+descriptor when the old head offsets are bounded by the inserted
+offset, its encoding round-trips, and the allocation history records
+the resulting vector at that offset. The call tree in `ZoSound` still
+uses `ZlOp` with its publication observation.
+
+### Deriving publication from the operations before synthesis
+
+[ZpOp](meta/invert-zp-op.proof) records two ways to complete a node
+call. Both use the generated hash and budget commands and a finite
+lookup path. A hit returns the existing handle and heap. A miss
+records the reservation, allocation at the insertion offset, cutoff,
+disjointness, and a metadata computation. The latter is specified by
+[ZpMeta](meta/invert-zp-resume.proof) for every continuation on the
+two computed fields. The link is read from the heap after reservation.
+The resulting heap is defined by eight stores followed by the bucket
+assignment. Neither the current vector invariant nor the returned
+descriptor appears among the premises of a path.
+
+1. [ZpState](meta/invert-zp-state.proof) records that the observed
+   length is the maximum head plus eight, with a natural row count
+   and valid capacity. [ZpInitial](meta/invert-zp-initial.goal)
+   proves it for the two fills. The row-count function satisfies a
+   [schedule equation](meta/invert-zp-schedule.goal) at row starts.
+   The sentinel is row zero, so an all-zero table already accounts
+   for eight words.
+2. [ZpSame](meta/invert-zp-buffer.goal) follows the old bucket heads
+   through reuse or copying and the eight new stores. The upper
+   bound on every head follows from the preceding invariant.
+   [ZpFit](meta/invert-zp-fit.goal) obtains the handle round trip
+   from the reservation bound and the machine word range.
+   [ZpCommit](meta/invert-zp-commit.goal) applies `ZoPosted` to the
+   final write. It recovers the descriptor for this allocation
+   and the invariant for the next operation.
+3. [ZpMiss](meta/invert-zp-miss.goal) uses that descriptor to build
+   the checked push and publication sequence.
+   [ZpPromote](meta/invert-zp-promote.goal) derives the earlier
+   `ZlOp` relation for either path. [ZpStores](meta/invert-zp-store.goal)
+   transports properties of the maximum through the memo writes
+   and counter update. [ZpHistory](meta/invert-zp-history.goal)
+   carries the invariant and earlier reachability together by
+   induction, yielding [ZpReach](meta/invert-zp-reachable.goal).
+4. [ZpSound](meta/invert-zp-sound.goal) uses that induction to
+   supply the heap component of `JzIn` independently of the decoder.
+   The live syntax handle and semantic reachability of the input
+   view are still premises. The theorem concludes inference,
+   declarative typing and membership for the covered synthesis tree.
+
+### Constructor paths inside synthesis
+
+In `ZpSound` the history stops at the input to synthesis.
+[ZqSound](meta/invert-zq-sound.goal) instantiates every recursive
+relation with `ZkCall` over `ZpOp`. This includes opening a binder,
+allocating a fresh local, rebuilding an application in `head` and
+the recursive operations of `equal` and `synth`. All use one
+reachability predicate generated by these same constructor paths.
+
+1. [ZqSeed](meta/invert-zq-seed.goal) proves the startup facts for
+   any constructor relation. [ZqBound](meta/invert-zq-bound.goal)
+   extracts the allocator bound from the initializer.
+2. [ZqState](meta/invert-zq-state.goal) instantiates both histories
+   in `ZpHistory` with the original paths. It keeps the original call
+   and takes only the resulting state invariant from `ZpPromote`.
+   Separation is required only on heaps in that history.
+3. [ZqLift](meta/invert-zq-lift.goal) derives the incoming vector
+   bound and the corresponding `ZlOp` call for the same arguments,
+   budgets, heaps and result. [ZqContracts](meta/invert-zq-contracts.goal)
+   uses this fact for projection and counter preservation. It derives
+   reachability of the returned heap from the original operation.
+4. The synthesis proof uses those contracts to apply `ZfSound`.
+   This covers type memo hits and the supported APP misses. It
+   still requires live input syntax, semantic reachability of the
+   input view, the decoder and frame laws and a successful call tree.
+
+### Obtaining metadata from one execution
+
+An insertion in `ZpOp` carries two words and a proof that the
+metadata computation can return those words to any continuation.
+[ZrOp](meta/invert-zr-op.proof) takes one successful run of
+[ZrPush](meta/invert-zr-post.proof) on the buffer after reservation.
+This includes computing the fields, loading the old link, performing
+the eight pushes and updating the bucket. The exit observes the
+heap, budget and handle. It has no vector descriptor component.
+
+[ZrChain](meta/invert-zr-bind.goal) composes two operations by
+retaining the intermediate word of their successful execution.
+[ZrGet and ZrLower](meta/invert-zr-steps.goal) cover a checked
+field read and the conditional decrement. [ZrMax](meta/invert-zr-max.goal)
+keeps the chosen operand, including the repeated read on the
+greater branch. [ZrPair](meta/invert-zr-pair.goal) combines these
+results for both metadata fields. [ZrDispatch](meta/invert-zr-dispatch.goal)
+retains the actual sequence of tag decisions. [ZrMeta](meta/invert-zr-meta.goal)
+then proves the continuation property for the returned pair, using
+the preliminary BOUND and LOCAL assignments even when the binary
+branch overwrites them.
+
+[ZrPosted](meta/invert-zr-post.goal) uses this result to expose the
+row, link and publication. [ZrProject](meta/invert-zr-op.goal)
+derives the earlier constructor path with exactly the observed
+result. [ZrLift](meta/invert-zr-lift.goal) carries that projection
+through the history while preserving the original operation at
+each step. [ZrSound](meta/invert-zr-sound.goal) uses that same
+operation for the input heap and all covered recursive calls.
+
+Production replay must supply the history itself, including lookup
+paths, the projected commands, key and operand facts, the allocation
+schedule and its agreement with the allocator. There is no argument
+that an arbitrary successful C execution has all these properties.
+
+### Closing a local in the inferred type of a lambda body
+
+[LzWalk](meta/invert-l-walk.proof) proves by induction that a successful
+projected closing call preserves earlier syntax and performs
+`BiRunClose`. [LzAdvance](meta/invert-l-advance.proof) uses the maximum
+free identifier at offset four to skip older subtrees. A matching
+handle becomes a bound index at the current depth. Other leaves keep
+their syntax. The two child calls thread the heap and budget through
+reuse or allocation of the parent. [LzExample](meta/invert-l-example.goal)
+constructs a match at depth zero from field reads, budget and a
+successful BOUND constructor call. [LzUndo](meta/invert-l-undo.goal)
+uses a second successful call that opens the result in the heap left
+by closing. It proves equality of trees, allowing different handles.
+
+[LzSound](meta/invert-l-sound.goal) starts just after inference of
+the body type. [LzTail](meta/invert-l-tail.proof) extracts the closing
+traversal and PI constructor call. [LzPi](meta/invert-l-pi.proof)
+relates the stored row to the domain read before closing and the
+codomain read after closing. [LzType](meta/invert-l-type.proof)
+derives machine inference, declarative typing and semantic membership
+under the same model assumptions as `KzSound`. The final theorem
+also establishes reachability of the returned heap.
+
+The domain must be closed and have a sort derivation. `LzCalls`
+requires the body inference to hold under a typed local in every
+interpretation of the machine rules. For each local value, `LzBody`
+supplies a decoder, an opening of the body, its inferred type and
+agreement on a common codomain. [LzEach](meta/invert-l-body.proof)
+uses the same physical traversal for all these decoders to derive
+the required abstraction. The proof still needs unique local
+identifiers, correct row metadata, layout and constructor contracts,
+including the returned BOUND tree and PI row key. Deriving those
+premises and the earlier judgments from production calls remains open.
+
+[MzSound](meta/invert-m-sound.goal) discharges `LzCalls` and `LzBody`
+for a specific [local typing rule](meta/invert-m-under.proof).
+The domain and body handles are read in heap `B` before opening.
+[MzDomain](meta/invert-m-domain.proof) derives closedness of the domain
+from its loose field. Opening with the fresh local returns handle `w`
+in heap `J`. [MzOpen](meta/invert-m-open.proof) builds the local's row
+and quotation. The body inference returns type handle `t` in heap `h`.
+[MzFamily](meta/invert-m-family.proof) requires a decoder for each
+local value and an inference under the hypothesis that this value
+inhabits the domain. This premise mentions neither the closing result
+nor the PI handle.
+
+[MzExact](meta/invert-m-exact.proof) inducts over the structural closing
+traversal. A hit becomes a bound index with a [unique translation](meta/invert-m-index.proof).
+Every other free variable has the same value in both environments.
+The [binary case](meta/invert-m-fork.proof) uses the same shift policy
+for both translations. This yields equality of the quoted terms,
+including when the stored free bound permits a shortcut. [MzAcross](meta/invert-m-across.proof)
+uses that equality twice. The original body predates the fresh local,
+and closing has removed it from the inferred type. This supplies
+one codomain for every valuation. The final judgments use the
+original domain and body in `B` and the returned handle in `G`.
+
+In [MzComputed](meta/invert-m-computed.goal), the body is bound
+index zero. [MzTop](meta/invert-m-top.proof) identifies its quotation
+as `KTop`. [KzExample](meta/invert-k-example.proof) gives the actual
+opening operation in the projection. It returns the local unchanged.
+[MzIdentity](meta/invert-m-identity.proof) supplies the recursive
+typing judgment under each valuation, using the local's second
+field as the domain handle. [MzSkip](meta/invert-m-skip.proof) derives
+the closing return directly from the free bound and local ID, with
+one unit debited. [MzReturn](meta/invert-m-return.proof) decodes the
+stored product. This gives typing and membership for `KLam A KTop`
+at `KPi A A` without assuming the two replacement results or an
+inference of the body. The domain sort, row and decoder contracts,
+heap transition during local inference and successful PI allocation
+are still inputs. The theorem does not derive those observations
+from a run of the parser and checker.
 
 ### Buffered input and command processing
 
@@ -1476,13 +3457,39 @@ is still open. These local lemmas do not assert that a complete
 
 ## Open implementation obligations
 
-1. Construct `HkMain` with the [FySound callback](meta/invert-f-sound.goal),
+1. Construct `HkMain` with the [HzSound callback](meta/invert-h-sound.goal),
    `NgRun` and `MaAccepted` from
    successful executions. Connect the C projections to execution under
    the stated host contracts. Derive `DgScan`, `DgLoop`, `DdCycle`,
-   `IaInit` and `FxCall`, including vector writes, allocation,
-   arithmetic, the parser and synthesis logs, the head branches and the
-   joint input buffer and sort setup. Connect `IcBefore` and `IcLater`
+   `IaInit` and `HzCall`, including vector writes, allocation,
+   arithmetic, the parser and synthesis logs, the projected `sort_of`
+   execution and `HzReady` at each call. Construct the `NzSound` and
+   `MzSound` call trees and heap premises. Derive the domain sort,
+   fresh identifier bound, decoder family and recursive inference
+   in `MzFamily` from the preceding lambda operations. Derive
+   `NzDemand` for each reached beta redex. Cover the remaining non-lambda APP paths,
+   including longer spines, successor, projections and recursors.
+   Extend `YzEquality` to distinct opened handles under PI and LAM binders.
+   Derive `ZoInit` from the executed reserves and loops and a `ZkReach`
+   derivation for each production input to synthesis. Prove the frame and memory
+   separation on these heaps, the syntax of constructor keys, argument
+   validity and older dependencies of each node. Prove liveness at both
+   memo writes, the frame for the empty auxiliary flag and
+   preservation of the decoded view and trees on counter writes.
+   Derive the finite probes, reserve operation, copy, checked metadata
+   program, pushes and allocation schedule of `ZrSound` from the same execution.
+   Relate the maximum bucket head to this run's allocation history
+   at every publication. Establish the word and sentinel interpretation
+   from the generated operations. Prove
+   counter isolation, key shape,
+   the LOCAL leaf and tag laws, syntax stability, and `YzRight`,
+   `LzFree` and `MzRead` from the representation.
+   Derive APP syntax
+   and tag separation from the arena representation. Extend the
+   synthesis induction to misses outside APP and connect its call
+   tree to execution.
+   Establish the joint input buffer and sort setup. Connect
+   `IcBefore` and `IcLater`
    to the executed vector and syntax arena reads. Derive the projected
    `CpSynth` execution from the production C for the covered branches
    and extend coverage to the recursive arms. Establish `DzArena`,
@@ -1517,7 +3524,8 @@ is still open. These local lemmas do not assert that a complete
    hypothesis.
 
 The trusted base of the current replay includes the small HOL reader,
-its type checking and beta conversion, the mathematical encodings and
+its type checking, beta conversion, cache keys and invalidation on
+temporary term reuse, the mathematical encodings and
 goal selection, source translators and their interpretation of Makoto,
 driver, bootstrap, generated runtime, system C compiler and host.
 The production kernels remain trusted for production replay.

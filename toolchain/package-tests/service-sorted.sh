@@ -10,7 +10,7 @@ statements() { # FILE
     # The identity of each goal, in the order of the names.
     sed -n 's/.*"goal":"\([^"]*\)","id":"\([^"]*\)","kind":"obligation".*/\2 \1/p' "$log/$step.out" | sort > "$1"
     must test -s "$1"
-    sed 's/ sha256:.*//' "$1" > "$log/$step.out"
+    echo "$(wc -l < "$1" | tr -d ' ') goals, $(sha < "$1")" > "$log/$step.out"
 }
 example sorted
 statements before

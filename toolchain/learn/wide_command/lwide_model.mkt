@@ -1,0 +1,184 @@
+// A fitted model of any kind for the columns of one layout.
+//
+// Interface
+//   blank(output) -> Model              nothing fitted yet. The learners fill
+//                          the part of their kind, and set `kind`
+//   predict(m, row, work) -> Option<u64>      `work` from workspace(m)
+//   features(m) -> Vec<usize>           the columns that it reads, ascending
+//   expression(m, l, problem) -> Option<Vec<u8>>    its source text
+//   queries(m)             how many rows it asked for beyond the samples
+use cert_text::put;
+use lwide_forest::Forest;
+use lwide_graph::Graph;
+use lwide_layout::Layout;
+use lwide_numeric::Numeric;
+use lwide_selection::Metrics;
+use lwide_selection::Selection;
+use lwide_selection::Trial;
+use write::Box;
+
+pub const AUTOMATIC: usize = 0;
+pub const TREES: usize = 1;
+pub const GRAPH: usize = 2;
+pub const EXPANSION: usize = 3;
+pub const PROGRAM: usize = 4;
+pub const MEMORY: usize = 5;
+
+pub struct Model {
+    pub kind: usize,
+    pub bits: Forest,
+    pub search: Selection,
+    pub graph: Graph,
+    pub expansion: lwide_expand_model::Model,
+    pub memory: lwide_memory_model::Model,
+    pub program: lwide_program::Program
+}
+
+pub fn unsearched() -> Selection uses alloc {
+    let b = Box { count: 0, lows: [0i64;16], highs: [0i64;16], low: 0, high: 0 };
+    let report = lwide_search::start();
+    let trials: Vec<lwide_search::Trial> = vec_new();
+    let kept = model::empty();
+    let numeric = Numeric { columns: vec_new(), bounds: b, report: report, trials: trials, kept: kept };
+    let none = Metrics { valid: false, exact: 0, worst: 0 };
+    let t = Trial { family: 0, capacity: 0, limit: 0, refit: 0, validation: none, score: none, cost: 0, size: 0, outcome: lwide_search::NO_FIT };
+    let bits = lwide_forest::empty();
+    Selection { numeric: numeric, bits: bits, bit_trial: t, bit_problem: 0, training: 0, validation: 0, selected: 0 }
+}
+
+// The numeric trial that was chosen, or false for the bit trees.
+pub fn numeric(m: &Model) -> bool { m.kind == AUTOMATIC && m.search.selected < m.search.numeric.trials.len() }
+
+pub fn workspace(m: &Model) -> Vec<u64> uses alloc {
+    if m.kind == MEMORY { return lwide_memory_model::workspace(&m.memory); }
+    let mut out: Vec<u64> = vec_new();
+    if m.kind == GRAPH { for i in 0usize..m.graph.maps.len() { core_types::append(&mut out,0); } }
+    out
+}
+
+pub fn predict(m: &Model, row: &[u64], work: &mut [u64]) -> Option<u64> uses alloc {
+    if m.kind == AUTOMATIC { return lwide_selection::predict(&m.search,&row); }
+    if m.kind == TREES { return lwide_forest::predict(&m.bits,&row); }
+    if m.kind == GRAPH { return lwide_graph::predict(&m.graph,&row,&mut work); }
+    if m.kind == EXPANSION { return lwide_expand_model::predict(&m.expansion,&row); }
+    if m.kind == MEMORY { return lwide_memory_model::evaluate(&m.memory,&row,false,&mut work); }
+    if m.kind == PROGRAM { return lwide_program::predict(&m.program,&row); }
+    None
+}
+
+pub fn queries(m: &Model) -> usize {
+    if m.kind == EXPANSION { return m.expansion.queries; }
+    if m.kind == MEMORY { return m.memory.queries; }
+    if m.kind == PROGRAM { return m.program.stats.queries; }
+    0
+}
+
+fn columns(bits: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..bits.len() { if i == 0 || bits[i]/64 != bits[i-1]/64 { cert_text::cell(&mut out,bits[i]/64); } }
+    out
+}
+
+fn model_of(n: &Numeric, i: usize) -> usize { let t = n.trials[i]; t.model }
+
+// The parameters of the chosen numeric model.
+pub fn chosen(s: &Selection) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let k = model_of(&s.numeric,s.selected);
+    for i in model::first(&s.numeric.kept,k)..s.numeric.kept.ends[k] { core_types::append(&mut out,s.numeric.kept.cells[i]); }
+    out
+}
+
+fn places(m: &lwide_expand_model::Model, out: &mut Vec<usize>) uses alloc {
+    for i in 0usize..m.axes.len() { let a = m.axes[i]; cert_text::cell(&mut out,a.column); }
+}
+
+fn responses(m: &lwide_memory_model::Model, out: &mut Vec<usize>) uses alloc {
+    for i in 0usize..m.axes.len() { let a = m.axes[i]; cert_text::cell(&mut out,a.column); }
+}
+
+pub fn features(m: &Model) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    if m.kind == GRAPH { let bits = lwide_graph::active(&m.graph); return columns(&bits); }
+    if m.kind == TREES { let bits = lwide_forest::active(&m.bits); return columns(&bits); }
+    if m.kind == AUTOMATIC && !numeric(&m) { let bits = lwide_forest::active(&m.search.bits); return columns(&bits); }
+    if m.kind == AUTOMATIC {
+        let cells = chosen(&m.search);
+        let mut used: Vec<usize> = vec_new();
+        for i in 0usize..m.search.numeric.columns.len() { cert_text::cell(&mut used,0); }
+        model::mark(&cells,&mut used);
+        for i in 0usize..used.len() { if used[i] != 0 { cert_text::cell(&mut out,m.search.numeric.columns[i]); } }
+        return sorted(&out);
+    }
+    if m.kind == EXPANSION { places(&m.expansion,&mut out); }
+    if m.kind == MEMORY { responses(&m.memory,&mut out); }
+    if m.kind == PROGRAM { let read = lwide_program::fields(&m.program); return sorted(&read); }
+    sorted(&out)
+}
+
+// Distinct columns in ascending order.
+fn sorted(a: &[usize]) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let mut low = 0usize;
+    for i in 0usize..a.len() {
+        let mut least = usize::MAX;
+        for j in 0usize..a.len() { if a[j] >= low && a[j] < least { least = a[j]; } }
+        if least == usize::MAX { break; }
+        cert_text::cell(&mut out,least);
+        low = least+1;
+    }
+    out
+}
+
+fn arithmetic(m: &Model, l: &Layout, problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut names = cert_text::list();
+    let mut lows: Vec<u64> = vec_new();
+    let mut highs: Vec<u64> = vec_new();
+    let b = m.search.numeric.bounds;
+    for i in 0usize..b.count {
+        let j = m.search.numeric.columns[i];
+        let flag = l.widths[j] == 1;
+        let mut text: Vec<u8> = vec_new();
+        if flag { put(&mut text,b"(if "); } else { put(&mut text,b"("); }
+        put(&mut text,&l.code[l.paths[j]..l.paths[j+1]]);
+        if flag { put(&mut text,b" { 1i64 } else { 0i64 })"); } else { put(&mut text,b" as i64)"); }
+        cert_text::push(&mut names,&text);
+        core_types::append(&mut lows,model::bits(b.lows[i]));
+        core_types::append(&mut highs,model::bits(b.highs[i]));
+    }
+    let cells = chosen(&m.search);
+    let prefix = lwide_layout::prefix(&l);
+    let part = lstr_model::emit(&cells,&names,&lows,&highs,b.low,b.high,&prefix);
+    if !part.good { put(&mut problem,b"cannot safely emit this wide-record model"); return None; }
+    let mut out = cert_text::copy(&part.statements);
+    put(&mut out,b"(");
+    put(&mut out,&part.value);
+    put(&mut out,b") as u");
+    cert_text::number(&mut out,l.output as u64);
+    Some(out)
+}
+
+pub fn expression(m: &Model, l: &Layout, problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    if numeric(&m) { return arithmetic(&m,&l,&mut problem); }
+    if m.kind == AUTOMATIC {
+        let text = match lwide_forest_text::expression(&m.search.bits,&l.widths,&l.code,&l.paths) { Some(t) => t, None => { put(&mut problem,b"cannot render bit trees within the source budget"); return None; }, };
+        return Some(text);
+    }
+    if m.kind == TREES {
+        let text = match lwide_forest_text::expression(&m.bits,&l.widths,&l.code,&l.paths) { Some(t) => t, None => { put(&mut problem,b"cannot render bit trees within the source budget"); return None; }, };
+        return Some(text);
+    }
+    if m.kind == GRAPH {
+        let text = match lwide_graph_text::expression(&m.graph,&l.widths,&l.code,&l.paths) { Some(t) => t, None => { put(&mut problem,b"discovered graph exceeds the source expansion budget"); return None; }, };
+        return Some(text);
+    }
+    if m.kind == EXPANSION {
+        let text = match lwide_expand_text::expression(&m.expansion,&l.widths,&l.code,&l.paths) { Some(t) => t, None => { put(&mut problem,b"cannot safely emit the fitted arithmetic within the source budget"); return None; }, };
+        return Some(text);
+    }
+    if m.kind == MEMORY {
+        let text = match lwide_memory_text::expression(&m.memory,&l.code,&l.paths) { Some(t) => t, None => { put(&mut problem,b"cannot render response memory within the source budget"); return None; }, };
+        return Some(text);
+    }
+    lwide_program::expression(&m.program,&l,&mut problem)
+}

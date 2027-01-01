@@ -23,6 +23,7 @@ cat > "$tmp/pkg/src/main.mkt" <<'MKT'
 use std::byte_pattern::search;
 use std::byte_pattern::all;
 use std::byte_pattern::Hit;
+use std::bytes::equal;
 fn captured(hit: &Hit) -> bool {
     hit.captures.len() == 1 && hit.captures[0].len() == 1 && hit.captures[0][0] == 50
 }
@@ -40,10 +41,22 @@ fn invalid() -> Option<usize> uses alloc {
     let bad = all(b"abc", b"@")?;
     Some(bad.len())
 }
+fn check_overlapping_starts() -> Option<bool> uses alloc {
+    // The next literal prefix starts inside the first, unsuccessful run.
+    let first = search(b"x=xxx=abc!", b"x=@w@!", 0)?;
+    if first.start != 4 || first.end != 10 || first.captures.len() != 1
+        || !equal(&first.captures[0], b"abc") { return Some(false); }
+    // An empty whitespace run cannot let a later, longer run set the shift.
+    let second = search(b"xx \rZ\n", b"x@s@@l@\n", 0)?;
+    Some(second.start == 1 && second.end == 6 && second.captures.len() == 1
+        && equal(&second.captures[0], b"Z"))
+}
 fn main() uses alloc {
     let ok = match inspect() { Some(yes) => yes, None => false, };
     let rejected = match invalid() { Some(n) => false, None => true, };
+    let overlapping = match check_overlapping_starts() { Some(yes) => yes, None => false, };
     assert ok && rejected;
+    assert overlapping;
 }
 MKT
 build() {

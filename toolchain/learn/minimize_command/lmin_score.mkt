@@ -1,0 +1,95 @@
+// The objective of a package for the search in toolchain/learn/big, which
+// calls it `score`. Each question goes to the process that lmin_worker runs.
+// A copy of a source asks the same process. Only the counter of the calls,
+// which the session compares with its own, belongs to the copy.
+//
+// Interface used by the search
+//   Source, Inputs, NUMERIC and the other encodings, width, guided, done,
+//   observe, measure, predict, estimate_row, disconnect
+// Interface of this command
+//   source(stream, advised, pooled), inputs(width)
+use domain::Axis;
+
+pub const NUMERIC: usize = 0;
+pub const SEQUENCE: usize = 1;
+pub const GRAPH: usize = 2;
+pub const SIGNED: usize = 3;
+pub const RECURSIVE: usize = 4;
+// Every pool with an encoding of its own. The arguments stay in the child.
+const HELD: usize = 5;
+
+pub struct Offsets { pub offsets: Vec<usize> }
+pub struct Roots { pub roots: Vec<usize> }
+
+// The session also knows the tables of linked objectives. They stay empty.
+pub struct Inputs { pub sequences: Offsets, pub graphs: Roots, pub histories: Offsets, width: usize }
+
+pub fn inputs(width: usize) -> Inputs uses alloc {
+    Inputs { sequences: Offsets { offsets: vec_new() }, graphs: Roots { roots: vec_new() }, histories: Offsets { offsets: vec_new() }, width: width }
+}
+
+#[derive(Copy)]
+pub struct Source { pub prefix: usize, pub calls: usize, stream: i64, advised: bool, pub encoding: usize }
+
+pub fn source(stream: i64, advised: bool, pooled: bool) -> Source {
+    Source { prefix: 0, calls: 0, stream: stream, advised: advised, encoding: if pooled { HELD } else { NUMERIC } }
+}
+
+pub fn width(s: &Source, axes: &[Axis], table: &Inputs) -> Option<usize> {
+    if s.encoding == NUMERIC && axes.len() > 0 { return Some(axes.len()); }
+    if s.encoding == HELD && axes.len() == 0 && table.width > 0 { return Some(table.width); }
+    None
+}
+
+pub fn guided(s: &Source) -> bool { s.advised }
+pub fn done(s: &Source) -> bool { false }
+
+// The process also serves the next part of the search.
+pub fn disconnect(s: &mut Source) {}
+
+// The numbers of both messages have the form of lmin_wide.
+fn ask(s: &Source, who: &[u8], x: &[BigInt], k: usize) -> Option<BigInt> uses alloc,net {
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,&who);
+    if s.encoding == HELD { std::byte_writer::number(&mut out,k as u64); }
+    else {
+        for j in 0usize..x.len() {
+            if j > 0 { std::byte_writer::put(&mut out,b","); }
+            let mut text: Vec<u8> = vec_new();
+            lmin_wide::put_value(&mut text,x[j]);
+            std::byte_writer::put(&mut out,&text);
+        }
+    }
+    let words = std::byte_writer::finish(out)?;
+    if !lmin_channel::send(s.stream,&words) { return None; }
+    let reply = lmin_channel::receive(s.stream)?;
+    if reply.len() == 1 && reply[0] == 120 { lmin_channel::abandon(); }
+    if reply.len() < 2 || reply[0] != 61 { return None; }
+    lmin_wide::take_value(&reply[1..reply.len()])
+}
+
+pub fn predict(s: &mut Source, data: &[BigInt], x: &[BigInt]) -> Option<BigInt> uses alloc,net {
+    if !s.advised || s.encoding != NUMERIC { return None; }
+    ask(&s,b"g",&x,0)
+}
+
+pub fn observe(s: &mut Source, bounds: &[Axis], data: &[BigInt], x: &[BigInt], start: usize) -> Option<BigInt> uses time,io,alloc,net {
+    if s.encoding != NUMERIC || x.len() != bounds.len() { return None; }
+    for j in 0usize..x.len() {
+        let a = bounds[j];
+        if !saved::within(&a,x[j]) { return None; }
+    }
+    s.calls += 1;
+    ask(&s,b"o",&x,0)
+}
+
+pub fn estimate_row(s: &mut Source, x: &[BigInt], table: &Inputs, k: usize) -> Option<BigInt> uses alloc,net {
+    if !s.advised { return None; }
+    ask(&s,b"g",&x,k)
+}
+
+pub fn measure(s: &mut Source, axes: &[Axis], data: &[BigInt], x: &[BigInt], table: &Inputs, k: usize) -> Option<BigInt> uses time,io,alloc,net {
+    if s.encoding == NUMERIC { let prefix = s.prefix; return observe(&mut s,&axes,&data,&x,prefix); }
+    s.calls += 1;
+    ask(&s,b"o",&x,k)
+}

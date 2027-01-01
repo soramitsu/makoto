@@ -1,0 +1,95 @@
+// Fixed batches for comparing builds with an external process timer.
+// Read one selector from stdin and print deterministic results for cmp.
+
+// Each layer copies the four channels of the preceding vertex. Vary
+// the root so every call has a result we can check independently.
+fn ring() uses io {
+    let mut g = [0u64;12292];
+    g[0] = 4096;
+    g[1] = 4096;
+    for i in 0usize..4096 {
+        g[4+i] = ((i%256) as u64)*0x01010101;
+        g[4100+2*i] = (i+65536*((i+1)%4096)) as u64;
+    }
+    let mut m = [255u64;361];
+    m[357] = 4;
+    m[358] = 0;
+    m[359] = 4;
+    m[360] = 8;
+    for c in 0usize..4 {
+        m[9*c] = 256;
+        for layer in 0usize..8 { m[80+36*layer+5*c] = 256; }
+    }
+    m[352] = 256;
+    let mut sum = 0u64;
+    for i in 0usize..512 {
+        let root = (i*73)%4096;
+        g[2] = root as u64;
+        let actual = network::predict(&g,&m);
+        assert actual == Some(((root+4096-8)%256) as u8);
+        match actual { Some(byte) => { sum += byte as u64; }, None => { assert false; }, }
+    }
+    print_uint(sum);
+    println();
+}
+
+// A position-only transition with a distinct initial row. Include
+// random access across wraparound, revalidating the model on each call.
+fn seeks() uses io {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 1;
+    m[29] += 201;
+    m[130] = 256;
+    let context = [0u8;1];
+    let mut row = [0u8;1];
+    let mut sum = 0u64;
+    for i in 0usize..131072 {
+        let index = (i*7919)%70000;
+        assert rows::at(&m,&context,70000,index,&mut row);
+        let expected = if index == 0 { 201u8 } else { (index%256) as u8 };
+        assert row[0] == expected;
+        sum += row[0] as u64;
+    }
+    print_uint(sum);
+    println();
+}
+
+// Fit depth-two boosted trees to 16 byte-valued features. Include all
+// three model snapshots in the comparison, even if the last one agrees.
+fn trees() uses alloc, io {
+    let mut x: Vec<u64> = vec_new();
+    assert vec_try_reserve(&mut x,65536);
+    let mut seed = 1u64;
+    for i in 0usize..65536 {
+        seed = seed *% 6364136223846793005 +% 1;
+        vec_push(&mut x,seed >> 56);
+    }
+    let mut y = [0u64;4096];
+    for i in 0usize..4096 {
+        y[i] = (x[16*i]+x[16*i+5]+2*x[16*i+9])/4;
+    }
+    let mut models = model::empty();
+    boosted::fit(&x,&y,16,2,&mut models);
+    assert model::count(&models) == 3;
+    for i in 0usize..3 {
+        let start = model::first(&models,i);
+        let end = models.ends[i];
+        assert model::complete(&models.cells[start..end],16);
+        for j in start..end { print_uint(models.cells[j]); print_str(" "); }
+        println();
+    }
+}
+
+fn main() -> u8 uses alloc, io {
+    match read_byte() {
+        Some(c) => {
+            if c == 103 { ring(); }
+            else if c == 115 { seeks(); }
+            else if c == 116 { trees(); }
+            else { return 2; }
+        },
+        None => { return 2; },
+    }
+    0
+}

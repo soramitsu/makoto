@@ -8,7 +8,7 @@ compiler.
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
 bash formal/lean/audit/S1/check.sh --task-rights --release --jobs 1 \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 ```
 
 The [Makoto generator](render/src/worker.mkt) checks the original and edited
@@ -135,7 +135,7 @@ first. It and the atomic audit supply checked dependencies. Use the
 same frozen checkout and a new work directory. The
 [service planner](real_goals.md#shared-service-replay-driver) generates
 the four worker sources and checks their Core identities against the
-reviewed digests. Cargo builds the observer offline.
+reviewed digests. The observer is built from the Makoto sources.
 
 ```sh
 sh formal/lean/audit/S1/service.sh task_fork --work /tmp/s1-task-fork \

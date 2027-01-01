@@ -115,7 +115,7 @@ noncomputable def rawExtend (hyps : List Raw) : List Raw := by
   classical
   exact extend rawParts hyps
 
-/-- Apply the bounded Rust pass to an ordered raw sequent. For each source
+/-- Apply the bounded pass of `np_context.mkt` to an ordered raw sequent. For each source
 environment, eventual truth of every original hypothesis supplies all the
 hypotheses needed by the continuation. -/
 theorem raw_transfer (ρ : Env) (hyps : List Raw) (claim : Raw)

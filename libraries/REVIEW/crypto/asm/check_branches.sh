@@ -4,7 +4,7 @@
 # 1. makotoc emit-c --release --library <lib> (the C the release build compiles)
 # 2. make the function under test externally visible and noinline (its callees still
 #    inline into it), compile with the release recipe's optimisation flags
-#    (crates/makoto-cgen/src/recipe.rs CC_ARGS: -std=c11 -O3 -fwrapv
+#    (CC in toolchain/recipe/rc_macos.mkt: -std=c11 -O3 -fwrapv
 #    -fno-strict-aliasing -fno-builtin -fno-stack-protector) for arm64 and x86_64
 # 3. list conditional branches in the function body
 #

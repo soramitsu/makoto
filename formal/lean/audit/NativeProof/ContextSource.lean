@@ -1,4 +1,4 @@
-/- Generated from the Rust context simplifier by context_rules.py. -/
+/- Generated from the context simplifier in np_context.mkt. -/
 namespace NativeProof.ContextSubstitution
 
 def visitsQuantifier (isOuter : Bool) : Bool := !isOuter

@@ -75,6 +75,33 @@ fn update(model: &[u64], layer: usize, width: usize, work: &mut [u64], v: usize,
     for i in 0usize..width { work[v+i] = next[i]; }
 }
 
+// All senders have contributed. Evaluate the same signed matrix for
+// each receiver, decoding its bias and weights once per layer.
+fn update_layer(model: &[u64], layer: usize, width: usize, work: &mut [u64], sums: usize, n: usize) {
+    let mut own = [0i64;16];
+    let mut incoming = [0i64;16];
+    let mut bias = [0i64;4];
+    for i in 0usize..width {
+        bias[i] = (model[layer+32+i] as i64)-255;
+        for j in 0usize..width {
+            own[4*i+j] = (model[layer+4*i+j] as i64)-255;
+            incoming[4*i+j] = (model[layer+16+4*i+j] as i64)-255;
+        }
+    }
+    for v in 0usize..n {
+        let mut next = [0u64;4];
+        for i in 0usize..width {
+            let mut z = bias[i];
+            for j in 0usize..width {
+                z += own[4*i+j]*(work[4*v+j] as i64);
+                z += incoming[4*i+j]*(work[sums+4*v+j] as i64);
+            }
+            next[i] = clip(z);
+        }
+        for i in 0usize..width { work[4*v+i] = next[i]; }
+    }
+}
+
 // The fitter validates each graph once and reuses this workspace
 // across proposals. It contains four words per vertex for states,
 // four per vertex for sums and four per edge for projected offsets.
@@ -103,8 +130,27 @@ pub fn propagate(g: &[u64], model: &[u64], work: &mut [u64], all: bool) {
             }
         }
     }
+    // Compact root graphs fit in 1024 words. For larger graphs
+    // decode the matrices once per full layer. On the final layer
+    // without edge offsets, sum each channel in one local accumulator.
+    let large = 4+n+2*edges > 1024;
     for k in 0usize..depth {
         let last = !all && k+1 == depth;
+        if large && last && features == 0 {
+            for c in 0usize..width {
+                let mut total = 0u64;
+                for j in 0usize..edges {
+                    let pair = g[4+n+2*j];
+                    if pair >> 16 == g[2] {
+                        let src = (pair & 65535) as usize;
+                        total += work[4*src+c];
+                    }
+                }
+                work[sums+4*root+c] = total;
+            }
+            update(&model,64+36*k,width,&mut work,4*root,sums);
+            return;
+        }
         let start = if last { root } else { 0usize };
         let end = if last { root+1 } else { n };
         for i in (4*start)..(4*end) { work[sums+i] = 0; }
@@ -123,7 +169,11 @@ pub fn propagate(g: &[u64], model: &[u64], work: &mut [u64], all: bool) {
                 work[sums+4*dst+c] += x;
             }
         }
-        for v in start..end { update(&model,64+36*k,width,&mut work,4*v,sums); }
+        if large && !last {
+            update_layer(&model,64+36*k,width,&mut work,sums,n);
+        } else {
+            for v in start..end { update(&model,64+36*k,width,&mut work,4*v,sums); }
+        }
     }
 }
 
@@ -190,6 +240,98 @@ fn neighborhood(g: &[u64], depth: usize, out: &mut [u64]) -> usize {
     start+2*edges
 }
 
+// Index incoming edges in the cleared workspace prefix. Zero ends a
+// list and means "unseen" in the vertex map, so both ids are one-based.
+// The queue gives each vertex its compact id in order of distance from
+// the root. Only receivers strictly inside the radius need their edges.
+fn indexed_neighborhood(g: &[u64], depth: usize, work: &mut [u64], near: &mut [u64]) -> bool {
+    let n = g[0] as usize;
+    let m = g[1] as usize;
+    let root = g[2] as usize;
+    let ids = n;
+    let links = 2*n;
+    let queue = links+m;
+    let edges = queue+n;
+    // Reserve the header, root and first incoming edge. The first
+    // edge at each receiver already has a zero link. Count subsequent
+    // root edges and stop as soon as they alone exceed the buffer.
+    let mut remaining = (near.len()-7)/2;
+    for j in 0usize..m {
+        let dst = (g[4+n+2*j] >> 16) as usize;
+        if work[dst] != 0 {
+            if dst == root {
+                if remaining == 0 { return false; }
+                remaining -= 1;
+            }
+            work[links+j] = work[dst];
+        }
+        work[dst] = (j+1) as u64;
+    }
+    work[ids+root] = 1;
+    work[queue] = g[2];
+    let mut count = 1usize;
+    let mut kept = 0usize;
+    let mut first = 0usize;
+    for d in 0usize..depth {
+        let end = count;
+        for i in first..end {
+            let v = work[queue+i] as usize;
+            let mut link = work[v];
+            while link != 0 {
+                let j = (link-1) as usize;
+                let src = (g[4+n+2*j] & 65535) as usize;
+                if work[ids+src] == 0 {
+                    work[queue+count] = src as u64;
+                    count += 1;
+                    work[ids+src] = count as u64;
+                }
+                work[edges+kept] = j as u64;
+                kept += 1;
+                if 4+count+2*kept > near.len() || count == n { return false; }
+                link = work[links+j];
+            }
+        }
+        if count == end { break; }
+        first = end;
+    }
+    near[0] = count as u64;
+    near[1] = kept as u64;
+    near[2] = 0;
+    near[3] = g[3];
+    for i in 0usize..count { near[4+i] = g[4+(work[queue+i] as usize)]; }
+    for i in 0usize..kept {
+        let at = 4+n+2*(work[edges+i] as usize);
+        let src = (g[at] & 65535) as usize;
+        let dst = (g[at] >> 16) as usize;
+        near[4+count+2*i] = (work[ids+src]-1)+65536*(work[ids+dst]-1);
+        near[5+count+2*i] = g[at+1];
+    }
+    true
+}
+
+// Use the same synchronous propagation for both layouts. Bound the
+// temporary graph to 8 KiB and use the original input for dense roots.
+fn predict_states(g: &[u64], model: &[u64], work: &mut [u64], all: bool) -> usize {
+    if !all && !small(&g) {
+        let mut near = [0u64;1024];
+        if indexed_neighborhood(&g,model[360] as usize,&mut work,&mut near) {
+            propagate(&near,&model,&mut work,false);
+            return 0;
+        }
+    }
+    propagate(&g,&model,&mut work,all);
+    if all { 0usize } else { g[2] as usize }
+}
+
+// The fitter reuses work across graphs and trials. The list heads,
+// vertex ids and links need fresh zero sentinels for indexed_neighborhood.
+pub fn rescore_root(g: &[u64], model: &[u64], work: &mut [u64]) -> usize {
+    if !small(&g) {
+        for i in 0usize..(2*(g[0] as usize)+(g[1] as usize)) { work[i] = 0; }
+    }
+    predict_states(&g,&model,&mut work,false)
+}
+
 pub fn predict(g: &[u64], model: &[u64]) -> Option<u8> {
     if !valid(&model) || !data::valid(&g,model[357] as usize,model[358] as usize) { return None; }
     if small(&g) {
@@ -205,8 +347,8 @@ pub fn predict(g: &[u64], model: &[u64]) -> Option<u8> {
         return Some(read(&model,352,&scratch,0));
     }
     let mut work = [0u64;49152];
-    propagate(&g,&model,&mut work,false);
-    Some(read(&model,352,&work,4*(g[2] as usize)))
+    let root = predict_states(&g,&model,&mut work,false);
+    Some(read(&model,352,&work,4*root))
 }
 
 // The state and sum buffers need eight words per vertex, plus up to
@@ -236,13 +378,12 @@ pub fn predict_multi(g: &[u64], model: &[u64], all: bool) -> Option<Vec<u8>> use
 
 fn project_outputs(g: &[u64], model: &[u64], all: bool,
                    work: &mut [u64]) -> Option<Vec<u8>> uses alloc {
-    let start = if all { 0usize } else { g[2] as usize };
-    let end = if all { g[0] as usize } else { start+1 };
+    let count = if all { g[0] as usize } else { 1usize };
     let outputs = model[396] as usize;
     let mut bytes: Vec<u8> = vec_new();
-    if !vec_try_reserve(&mut bytes,(end-start)*outputs) { return None; }
-    propagate(&g,&model,&mut work,all);
-    for v in start..end {
+    if !vec_try_reserve(&mut bytes,count*outputs) { return None; }
+    let start = predict_states(&g,&model,&mut work,all);
+    for v in start..(start+count) {
         for h in 0usize..outputs {
             vec_push(&mut bytes,read(&model,head(h),&work,4*v));
         }
@@ -356,6 +497,99 @@ fn agrees(g: &[u64], model: &[u64], all: bool, expected: &[u8]) -> Option<bool> 
     Some(true)
 }
 
+// The all-vertex path always propagates the original graph.
+fn compare_root(g: &[u64], model: &[u64]) -> Option<()> uses alloc {
+    let rows = predict_multi(&g,&model,true)?;
+    let heads = model[396] as usize;
+    let start = (g[2] as usize)*heads;
+    if model[359] >= 2 { assert predict(&g,&model[0..361]) == Some(rows[start]); }
+    assert agrees(&g,&model,false,&rows[start..start+heads]) == Some(true);
+    Some(())
+}
+
+#[test]
+fn dense_root_boundary() uses alloc {
+    // 509 parallel messages and two vertices fit exactly in 1024 words.
+    // Interleave edges to a different receiver. Keep the last sender
+    // distinct so stopping the sum at the cutoff changes the result.
+    let mut g = [0u64;2114];
+    g[0] = 64; g[2] = 63; g[4] = 0xffff; g[5] = 0xfcff;
+    for i in 0usize..511 {
+        g[68+4*i] = 65536*62;
+        g[70+4*i] = 65536*63;
+    }
+    g[2110] += 1;
+    let mut m = [255u64;397];
+    m[357] = 2; m[358] = 0; m[359] = 2; m[360] = 1; m[396] = 2;
+    m[0] = 256; m[9] = 256;
+    m[80] = 257; m[81] = 253; m[85] = 256;
+    m[352] = 256; m[362] = 256;
+    let mut work = [99u64;4608];
+    for count in 509usize..512 {
+        g[1] = (2*count) as u64;
+        let end = 68+4*count;
+        let y = if count == 511 { 6u8 } else { 0u8 };
+        assert predict(&g[0..end],&m[0..361]) == Some(y);
+        assert compare_root(&g[0..end],&m) == Some(());
+        let root = rescore_root(&g[0..end],&m,&mut work);
+        let expected = if count == 509 { 0usize } else { 63usize };
+        assert root == expected;
+        assert work[4*root] == y as u64;
+    }
+    // A self-loop consumes the old root, with negative and positive
+    // offsets applied before the two channels are summed.
+    g[1] = 1023; g[67] = 0x040c;
+    g[2112] = 63*65537; g[2113] = 0x0103;
+    m[358] = 2; m[32] = 254; m[41] = 256;
+    m[360] = 2; m[116] = 256; m[121] = 256;
+    // First channel becomes 2*(3+9-5) = 14, then 14-3 = 11.
+    assert predict(&g,&m[0..361]) == Some(11u8);
+    assert compare_root(&g,&m) == Some(());
+    g[2112] = 64*65536;
+    let empty = [0u8;2];
+    assert predict(&g,&m[0..361]) == None;
+    assert agrees(&g,&m,false,&empty) == None;
+}
+
+#[test]
+fn reverse_paths_match_full_propagation() uses alloc {
+    // The last nine vertices form a path, with two edges into its
+    // middle, a back edge and a loop. All other vertices are isolated.
+    let mut g = [0u64;4122];
+    g[0] = 4096; g[1] = 11; g[2] = 4095;
+    for i in 0usize..9 { g[4091+i] = 0x0801+3*(i as u64); }
+    for i in 0usize..8 {
+        g[4100+2*i] = (4087+i+65536*(4088+i)) as u64;
+        g[4101+2*i] = (i+256*(7-i)) as u64;
+    }
+    g[4116] = g[4106]; g[4117] = 0x0301;
+    g[4118] = 4094+65536*4093; g[4119] = 0x0102;
+    g[4120] = 4095*65537; g[4121] = 0x0503;
+    let mut m = [255u64;397];
+    m[357] = 2; m[358] = 2; m[359] = 2; m[396] = 3;
+    m[0] = 256; m[9] = 256; m[32] = 254; m[41] = 256;
+    m[352] = 256; m[362] = 256; m[366] = 254; m[367] = 256;
+    for k in 0usize..8 {
+        m[360] = (k+1) as u64;
+        m[80+36*k] = 256; m[85+36*k] = 256;
+        m[68+36*k] = 254; m[96+36*k] = 256;
+        assert compare_root(&g,&m) == Some(());
+    }
+    g[2] = 73;
+    assert compare_root(&g,&m) == Some(());
+    // Even a malformed record disconnected from this root is fatal.
+    let slots = [4099usize,4120,4121];
+    let bad = [65536u64,4096,65536];
+    let empty = [0u8;3];
+    for i in 0usize..slots.len() {
+        let saved = g[slots[i]];
+        g[slots[i]] = bad[i];
+        assert predict(&g,&m[0..361]) == None;
+        assert agrees(&g,&m,false,&empty) == None;
+        g[slots[i]] = saved;
+    }
+}
+
 #[test]
 fn shared_readouts_follow_vertex_order() uses alloc {
     let mut g = [3u64,5,2,0,0xdcf0,0x0201,0x0204,
@@ -433,16 +667,6 @@ fn scratch_boundary() uses alloc {
     assert agrees(&g,&model,true,&expected) == Some(true);
 }
 
-// The all-vertex path always propagates the original graph.
-fn check_root(g: &[u64], m: &[u64]) -> Option<()> uses alloc {
-    let dense = predict_multi(&g,&m,true)?;
-    let outputs = m[396] as usize;
-    let at = (g[2] as usize)*outputs;
-    assert agrees(&g,&m,false,&dense[at..at+outputs]) == Some(true);
-    if m[359] >= 2 { assert predict(&g,&m[0..361]) == Some(dense[at]); }
-    Some(())
-}
-
 #[test]
 fn reverse_frontiers_and_full_validation() uses alloc {
     // Reverse edge order discovers the next sender in the same scan.
@@ -464,7 +688,7 @@ fn reverse_frontiers_and_full_validation() uses alloc {
         m[80+36*k] = 256; m[85+36*k] = 256;
         m[360] = (k+1) as u64;
         assert neighborhood(&g,k+1,&mut packed) == 4+(k+2)+2*(k+1);
-        assert check_root(&g,&m) == Some(());
+        assert compare_root(&g,&m) == Some(());
     }
     // A cycle, a self-loop, parallel edges with distinct features and
     // a local carry. The root and its predecessor are both rediscovered.
@@ -472,9 +696,9 @@ fn reverse_frontiers_and_full_validation() uses alloc {
     g[4106] = 4095*65537;
     g[4108] = g[4102];
     m[68] = 256;
-    assert check_root(&g,&m) == Some(());
+    assert compare_root(&g,&m) == Some(());
     m[359] = 1;
-    assert check_root(&g,&m) == Some(());
+    assert compare_root(&g,&m) == Some(());
     m[359] = 2;
     let slots = [4usize,12290,12291];
     let invalid = [65536u64,4096,65536];
@@ -502,13 +726,13 @@ fn neighborhood_capacity_and_fallback() uses alloc {
     m[0] = 256; m[80] = 256; m[352] = 256;
     let mut packed = [0u64;52];
     assert neighborhood(&g[0..68],1,&mut packed) == 52;
-    assert check_root(&g[0..68],&m) == Some(());
+    assert compare_root(&g[0..68],&m) == Some(());
     // First exceed the vertex limit, then just the edge limit.
     g[66] = 31*65536+15;
     assert neighborhood(&g[0..68],1,&mut packed) == 0;
-    assert check_root(&g[0..68],&m) == Some(());
+    assert compare_root(&g[0..68],&m) == Some(());
     g[66] = 31*65536;
     g[1] = 17;
     assert neighborhood(&g,1,&mut packed) == 0;
-    assert check_root(&g,&m) == Some(());
+    assert compare_root(&g,&m) == Some(());
 }

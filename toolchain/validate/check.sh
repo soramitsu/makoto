@@ -52,6 +52,13 @@ limited "$tmp/core-cases" run $here/cases/samples.txt $here/cases/core.txt $here
 "$tmp/core-cases" emit $here/cases/samples.txt aggregates > "$tmp/colors.json"
 "$tmp/core-check" validate "$tmp/colors.json"
 
+# A function type is named by lower-case digits of its digest and no others.
+test "$("$tmp/core-cases" name 0123456789abcdef0123)" = '{fn#0123456789abcdef}'
+for digest in 0123456789ABCDEF 0123456789abcde; do
+    if "$tmp/core-cases" name "$digest" > "$tmp/out" 2> /dev/null || [ -s "$tmp/out" ]; then
+        echo "check.sh: a function type named by $digest" >&2; exit 1; fi
+done
+
 # The driver fails on a refused program and on input that is not Core.
 sed 's/"entry":[0-9]*/"entry":null/' "$golden/fill.core.json" > "$tmp/bad.json"
 if "$tmp/core-check" validate "$tmp/bad.json" > "$tmp/out" 2> "$tmp/err"; then
@@ -120,20 +127,82 @@ awk 'BEGIN {
     print "" }' > "$tmp/want"
 limited "$tmp/core-check" print "$tmp/deep.json" | grep '^  = !(match ' > "$tmp/out"
 cmp "$tmp/out" "$tmp/want"
-# Slices of slices reach the rules. A type may have 1,024 levels, and the
-# validator stops beyond that.
-for levels in 1000 2000; do
+# Slices of slices reach the rules at any depth.
+for levels in 1000 5000; do
     awk -v levels=$levels '{ at = index($0,"\"ty\":")+4; open = ""; shut = ""
         for (i = 0; i < levels; i++) { open = open "{\"Slice\":"; shut = shut "}" }
         end = at+index(substr($0,at+1),"}")
         print substr($0,1,at) open substr($0,at+1,end-at) shut substr($0,end+1) }' "$golden/fill.core.json" > "$tmp/deep.json"
     if limited "$tmp/core-check" validate "$tmp/deep.json" > "$tmp/out" 2> "$tmp/err"; then
         echo "check.sh: accepted $levels slices of slices" >&2; exit 1; fi
-    case "$levels $(grep -c '^error\[E0901\] 1:363..364: internal compiler error: ill-formed Core: buffer::@example1: ' "$tmp/out")" in
-        "1000 1"|"2000 0") ;;
-        *) echo "check.sh: wrong answer for $levels slices of slices" >&2; exit 1 ;;
-    esac
+    test "$(grep -c '^error\[E0901\] 1:363..364: internal compiler error: ill-formed Core: buffer::@example1: ' "$tmp/out")" = 1 || {
+        echo "check.sh: wrong answer for $levels slices of slices" >&2; exit 1; }
 done
+# Aliases can nest a type as deep as the source has lines.
+# cases/nested.core.json is what the reference compiler makes of
+#     spec fn same(x: V0) -> bool { x == x }
+#     fn main() {}
+#     type V1 = u8;
+#     type V0 = Map<V1, int>;
+# and the sums are those of its output for longer chains of the same form, so
+# it accepts all of these. Its stack overflows at 8,192 maps in the keys of
+# one another, so the last two lines have no sum. That bound is our own.
+while read -r levels sum open shut; do
+    awk -v open="$open" -v shut="$shut" -v levels="$levels" '{
+        for (i = 0; i < levels; i++) { a = a open; b = b shut }
+        gsub(/[{]"MathMap":[[][{]"Int":"U8"[}],"MathInt"[]][}]/,a "{\"Int\":\"U8\"}" b); print }' $here/cases/nested.core.json > "$tmp/nested.json"
+    test "$sum" = - || test "$(cksum < "$tmp/nested.json" | tr ' ' ,)" = "$sum" || {
+        echo "check.sh: not the program of the reference: $levels levels of $open" >&2; exit 1; }
+    if limited "$tmp/core-check" validate "$tmp/nested.json" > "$tmp/out" 2> "$tmp/err"; then accepted=yes; else accepted=no; fi
+    case "$levels $accepted $(head -1 "$tmp/out")" in
+        "$levels yes ") test "$levels" != 8193 ;;
+        '8193 no error[E0901] 0:13..18: internal compiler error: ill-formed Core: main::same: local x#0: type `Map<u8, int>`: the keys of `Map` nest deeper than 8192 levels') ;;
+        *) false ;;
+    esac || { head -c 1000 "$tmp/out" "$tmp/err" >&2; echo "check.sh: wrong answer for $levels levels of $open" >&2; exit 1; }
+done <<'EOF'
+1 2652009182,2761 {"MathMap":[ ,"MathInt"]}
+300 1580315620,24289 {"MathMap":[ ,"MathInt"]}
+5000 2097408239,362689 {"MathMap":[ ,"MathInt"]}
+5000 1511011560,362689 {"MathMap":["MathInt", ]}
+3000 2007867009,74689 {"Seq": }
+3000 389370885,74689 {"Vec": }
+2000 237755819,68689 {"Option": }
+3000 1604317324,74689 {"Box": }
+8192 - {"MathMap":[ ,"MathInt"]}
+8193 - {"MathMap":[ ,"MathInt"]}
+EOF
+# Blocks and proof steps nest as deep as the walk can follow without
+# overflowing its stack: 600 calls, one for a block of `if` and two for a
+# block of proof steps. The reference has no bound of its own. The compiler
+# admits 64 levels in the source (E0129), which are at most 130 calls.
+printf '%s\n' 'base deep' '(package deep)' '(fn main::f () () (do (return)))' end > "$tmp/deep.txt"
+"$tmp/core-cases" emit "$tmp/deep.txt" deep > "$tmp/flat.json"
+while read -r levels answer form open; do
+    awk -v open="$open" -v form="$form" -v levels="$levels" '{
+        at = index($0,"\"body\":[{\"kind\":{\"Return\"")+7
+        span = substr($0,at); span = substr(span,index(span,"\"span\":")); span = substr(span,1,index(span,"}"))
+        gsub(/@/,span,open)
+        printf "%s", substr($0,1,at)
+        for (i = 0; i < levels; i++) {
+            if (form == "Ghost" && i == 0) printf "{\"kind\":{\"Ghost\":%s", substr(open,9); else printf "%s", open
+        }
+        while (i-- > 0) printf "]}}%s,\"site\":%d,%s}", (form == "Ghost" && i == 0) ? "}" : "", i, span
+        rest = substr($0,at+1); sub(/"site":0/,"\"site\":" levels,rest)
+        print "," rest }' "$tmp/flat.json" > "$tmp/deep.json"
+    if limited "$tmp/core-check" partial "$tmp/deep.json" > "$tmp/out" 2> "$tmp/err"; then accepted=yes; else accepted=no; fi
+    case "$answer $accepted $(cat "$tmp/out")" in
+        "yes yes ") ;;
+        'no no error[E0900]: internal compiler error: ill-formed Core: main::f: blocks, loops or proof steps nest too deep for the validator, which follows 600 calls') ;;
+        *) head -c 1000 "$tmp/out" "$tmp/err" >&2; echo "check.sh: wrong answer for $levels levels of $form" >&2; exit 1 ;;
+    esac
+done <<'EOF'
+599 yes If {"kind":{"If":{"cond":{"Const":{"Bool":true}},"else_block":[],"then_block":[
+600 no If {"kind":{"If":{"cond":{"Const":{"Bool":true}},"else_block":[],"then_block":[
+5000 no If {"kind":{"If":{"cond":{"Const":{"Bool":true}},"else_block":[],"then_block":[
+299 yes Ghost {"kind":{"AssertBy":{"prop":{"kind":{"Bool":true},@,"ty":"Bool"},"steps":[
+300 no Ghost {"kind":{"AssertBy":{"prop":{"kind":{"Bool":true},@,"ty":"Bool"},"steps":[
+5000 no Ghost {"kind":{"AssertBy":{"prop":{"kind":{"Bool":true},@,"ty":"Bool"},"steps":[
+EOF
 echo '{}' > "$tmp/bad.json"
 for mode in validate print; do
     if "$tmp/core-check" $mode "$tmp/bad.json" > "$tmp/out" 2> "$tmp/err"; then

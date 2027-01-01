@@ -54,7 +54,8 @@ native_release() { # PACKAGE NAME
     brief
     out=$(released "$1") certificate=$out/$2.ofuda artifact=$out/$2
     flat "$certificate" > "$log/flat"
-    grep -E '^\.(assumptions|codegen\.(evidence_kind|recipe\.id|target)|toolchain\.(saniwa_profile|ukehi_rules|kernel\.(name|version)))' "$log/flat" | record 'the certificate'
+    grep -E '^\.(assumptions|codegen\.(evidence_kind|recipe\.id|target)|toolchain\.(saniwa_profile|ukehi_rules|kernel\.(name|version)))' "$log/flat" |
+        sed 's/^\(\.codegen\.target \)".*"$/\1"HOST"/' | record 'the certificate'
     verify_release
     rm -rf "$log/first"
     cp -R "$out" "$log/first"

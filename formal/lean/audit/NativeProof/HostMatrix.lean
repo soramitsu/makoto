@@ -46,7 +46,7 @@ private theorem append_fields (r : List Coeff) (acc : List Nat) :
   | nil => simp
   | cons x xs ih => simp [ih, List.append_assoc]
 
-/-- The recursive traversal models both mutable Rust vectors with arbitrary
+/-- The recursive traversal models both mutable vectors of the driver with arbitrary
 initial contents. The zero branch leaves both alone. -/
 theorem emitted (rs : Pairs) (cols : Nat) (rect : ∀ p ∈ rs, p.1.length = cols)
     (cs ws : List Nat) :

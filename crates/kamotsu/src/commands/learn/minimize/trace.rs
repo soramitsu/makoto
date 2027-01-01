@@ -274,58 +274,6 @@ impl Trace {
         }
         Ok(())
     }
-
-    /// The position of the first lowest measurement.
-    pub fn best(&self) -> Option<usize> {
-        (0..self.rows.len()).min_by_key(|&i| &self.rows[i].value)
-    }
-
-    /// A table for people, with a star at the best measurement.
-    pub fn text(&self) -> String {
-        let place = |row: &Row| {
-            let index = row.index.map(|i| format!("input row {i}"));
-            let input = row.input.as_ref();
-            let input = input.map(|x| format!("[{}]", exact::strings(x).join(", ")));
-            index.into_iter().chain(input).collect::<Vec<_>>().join(" ")
-        };
-        let best = self.best();
-        let id = &self.identity;
-        let types = id.input_types.join(", ");
-        let mut out = format!("{}({types}) -> {}\n", id.item, id.output_type);
-        for (i, row) in self.rows.iter().enumerate() {
-            let mark = if best == Some(i) { '*' } else { ' ' };
-            out += &format!("{mark}{:5}  {} -> {}\n", i + 1, place(row), row.value);
-        }
-        for row in &self.outside {
-            out += &format!("outside {} -> {}\n", place(row), row.value);
-        }
-        out + &match best {
-            Some(i) => format!(
-                "Best measured output {} at {}, evaluation {} of {}.\n",
-                self.rows[i].value,
-                place(&self.rows[i]),
-                i + 1,
-                self.rows.len()
-            ),
-            None => "No measurements in the domain.\n".into(),
-        }
-    }
-
-    pub fn report(&self) -> Json {
-        let rows = |rows: &[Row]| rows.iter().map(Row::json).collect::<Vec<_>>();
-        let best = self.best().map(|i| {
-            let mut best = self.rows[i].json();
-            best["evaluation"] = json!(i);
-            best
-        });
-        json!({
-            "schema": SCHEMA, "item": self.identity.item,
-            "teacher_model": self.identity.teacher_model,
-            "input_types": self.identity.input_types, "output_type": self.identity.output_type,
-            "guide": self.guide, "domain": self.domain, "evaluations": self.rows.len(),
-            "observations": rows(&self.rows), "outside_domain": rows(&self.outside), "best": best
-        })
-    }
 }
 
 /// Keeps every completed measurement and writes them to a file while the

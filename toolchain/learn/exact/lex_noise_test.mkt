@@ -1,0 +1,99 @@
+// Independent input and report checks for the standalone publication tests.
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::text_is;
+
+// Each input and label is positive and below 2^501. Generate its digits
+// independently of the decimal printer used for model source and reports.
+fn digits(out: &mut Vec<u8>, n: BigInt) uses alloc {
+    let mut buf = [0u8;160];
+    let mut start = buf.len();
+    let mut value = n;
+    while value > 0 decreases value {
+        let q = value/10;
+        start -= 1;
+        buf[start] = 48+(value-q*10) as u8;
+        value = q;
+    }
+    put(&mut out,&buf[start..buf.len()]);
+}
+
+pub fn rows() -> Vec<u8> uses alloc {
+    let slope = (1BigInt << 400)+7;
+    let mut out = cert_text::copy(b"[");
+    for i in 0usize..60 {
+        let x = (1BigInt << 100)+1000*(i as BigInt);
+        let noise = (((31*i*i+7*i)%23) as BigInt)-11;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"");
+        digits(&mut out,x);
+        put(&mut out,b"\", \"");
+        digits(&mut out,slope*x+noise);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"]");
+    out
+}
+
+fn count(d: &Doc, parent: usize, key: &[u8]) -> i64 {
+    let n = find(&d,parent,&key);
+    if n == NONE || kind(&d,n) != cert_value::INTEGER { return -1; }
+    cert_value::value(&d,n)
+}
+
+fn proved(d: &Doc, root: usize) -> bool {
+    if !text_is(&d,find(&d,root,b"schema"),b"makoto.learn.exact.v1") { return false; }
+    let facts = find(&d,root,b"formally_established");
+    let total = count(&d,facts,b"obligations");
+    let open = find(&d,facts,b"open");
+    cert_value::is_true(&d,find(&d,facts,b"complete"))
+        && total > 0 && count(&d,facts,b"proved") == total
+        && open != NONE && kind(&d,open) == cert_value::ARRAY && cert_value::size(&d,open) == 0
+}
+
+fn measured(d: &Doc, part: usize, budget: u64) -> bool uses alloc {
+    let n = find(&d,part,b"max_error");
+    if n == NONE || kind(&d,n) != cert_value::STRING { return false; }
+    let error = cert_value::text(&d,n);
+    match std::decimal::parse_u64(&error) {
+        Some(value) => value >= 1 && value <= budget,
+        None => false,
+    }
+}
+
+pub fn accepted(report: &[u8], limit: &[u8]) -> bool uses alloc {
+    let budget = match std::decimal::parse_u64(&limit) {
+        Some(n) => n,
+        None => { return false; },
+    };
+    if budget < 1 || budget > 13 { return false; }
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::parse(&report,&mut d,&mut problem);
+    if root == NONE || !proved(&d,root) || !text_is(&d,find(&d,root,b"max_error"),&limit) {
+        return false;
+    }
+    // A proved formula does not imply a universal error bound on noisy data.
+    let facts = find(&d,root,b"formally_established");
+    let bound = find(&d,facts,b"error_bound");
+    let panel = find(&d,root,b"empirical");
+    bound != NONE && kind(&d,bound) == cert_value::NULL
+        && measured(&d,find(&d,panel,b"training"),budget)
+        && measured(&d,find(&d,panel,b"holdout"),budget)
+}
+
+pub fn exact_holdout(report: &[u8]) -> bool uses alloc {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::parse(&report,&mut d,&mut problem);
+    if root == NONE || !proved(&d,root) { return false; }
+    let panel = find(&d,root,b"empirical");
+    let held = find(&d,panel,b"holdout");
+    let inputs = count(&d,held,b"inputs");
+    inputs > 0 && count(&d,held,b"exact") == inputs
+        && text_is(&d,find(&d,held,b"max_error"),b"0")
+        && text_is(&d,find(&d,held,b"total_error"),b"0")
+}

@@ -130,25 +130,20 @@ SHA-256 values are pinned separately from the proof report.
 | `observe` | `cfd30c1073c8d266aab94b52d31535387f16a8790cc91974e371c0b1ccb2c914` |
 
 The compiler and test executable match the [field audit](../NativeProof/FIELD-SLICES.md).
-The test is [native_proof::audit::export](../../../../crates/kamotsu/src/native_proof/audit.rs).
-The [observer](production.rs) uses the [library build helper](production/operations.sh).
-To build candidates from a frozen checkout with its own target directory,
-run the following from its root. A different toolchain, checkout path or
-source revision can change binary identities. The native comparison
-refuses different tools before running them.
+The test is `native_proof::audit::export` of the original revision.
+The pinned `observe` came from the Rust observer and build helper in the
+original revision. The current [build helper](production/operations.sh)
+uses `MAKOTO_SEED` to compile the [Makoto observer](observers/production.mkt).
+That executable has a different digest and cannot be used with this packet.
+
+`kamotsu` and `harness` were release builds of Rust 1.94.1 in the original
+frozen checkout: the package tool, and the test program of its library.
+A different toolchain, checkout path or source revision can change the
+digests, so a build of this source tree cannot replace them. The native
+comparison checks all three pins before running any of the tools. Set
+`tools` to a directory with the three executables of that build and run
 
 ```sh
-export CARGO_TARGET_DIR="$(mktemp -d)"
-export CARGO_BUILD_JOBS=2 RUSTUP_TOOLCHAIN=1.94.1
-tools=$(mktemp -d)
-cargo build --release --locked --offline -p kamotsu --bin kamotsu
-harness=$(cargo test --release --locked --offline -p kamotsu --lib --no-run \
-  --message-format=json-render-diagnostics | jq -ser '
-    [.[] | select(.target.kind == ["lib"] and .target.name == "kamotsu" and .executable) | .executable]
-    | if length == 1 then .[0] else error("missing unique kamotsu harness") end')
-install -m 0555 "$CARGO_TARGET_DIR/release/kamotsu" "$tools/kamotsu"
-install -m 0555 "$harness" "$tools/harness"
-bash "$s1/production.sh" compile "$s1/production.rs" "$tools/observe" "$PWD" 0 linked
 bash "$s1/corevc_structured.sh" --bundle "$result/bundle" \
   --check-report "$result/structured.json" --native-tools "$tools"
 ```

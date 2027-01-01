@@ -1,3 +1,3 @@
 #!/usr/bin/env bash
 set -euo pipefail
-exec bash "$(dirname "$0")/rust_sources/run.sh" printer "$@"
+exec bash "$(dirname "$0")/lowering.sh" statement_terms "$@"

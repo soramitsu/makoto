@@ -1,92 +1,15 @@
-use guards::body;
 use std::byte_fields::line;
-use std::byte_fields::identifier;
-use std::byte_writer::Writer;
 use std::byte_writer::writer;
 use std::byte_writer::number;
 use std::byte_writer::put;
 use std::byte_writer::finish;
-use std::bytes::equal;
 use std::bytes::starts_with;
-use std::bytes::ascii_lowercase;
 use std::bytes::occurrences;
-use std::source_tokens::next;
-use std::source_tokens::find_sequence;
-use std::source_text::find_last;
-
-fn names(syntax: &[u8], out: &mut Writer) -> Option<()> uses alloc {
-    let decl = body(&syntax,b"pub enum Op {")?;
-    let mut pos = b"pub enum Op {".len();
-    let mut first = true;
-    while pos < decl.len()
-        decreases decl.len() - pos
-    {
-        let token = next(&decl,pos)?;
-        if equal(&decl[token.start..token.end],b"}") {
-            if first || token.end != decl.len() { return None; }
-            return Some(());
-        }
-        let name = identifier(&decl,pos)?;
-        if token.start != name.start || token.end != name.end { return None; }
-        let op = ascii_lowercase(&decl[name.start..name.end])?;
-        if !first { put(&mut out,b" | "); }
-        put(&mut out,&op);
-        first = false;
-        let delimiter = next(&decl,token.end)?;
-        if equal(&decl[delimiter.start..delimiter.end],b"}") && delimiter.end == decl.len() { return Some(()); }
-        if !equal(&decl[delimiter.start..delimiter.end],b",") || delimiter.end <= pos { return None; }
-        pos = delimiter.end;
-    }
-    None
-}
-
-// The surrounding eval arms have already passed the source guard. Read
-// each pattern independently, including the two sharing a single return.
-fn shortcuts(ground: &[u8], out: &mut Writer) -> Option<()> uses alloc {
-    let run = body(&ground,b"fn eval(")?;
-    let arms = body(&run,b"match (&a, op) {")?;
-    let count = occurrences(&arms,b"Op::");
-    if count == 0 { return None; }
-    let mut pos = 0usize;
-    for i in 0usize..count {
-        let hit = find_sequence(&arms,b"Op::",pos)?;
-        if hit.start < pos { return None; }
-        let before = find_last(&arms[pos..hit.start],b"(V::Prop(");
-        if before >= hit.start-pos { return None; }
-        let prefix = find_sequence(&arms,b"(V::Prop(",pos+before)?;
-        let value = next(&arms,prefix.end)?;
-        let name = next(&arms,hit.end)?;
-        let op = ascii_lowercase(&arms[name.start..name.end])?;
-        let ret = find_sequence(&arms,b"return Some(V::Prop(",name.end)?;
-        let answer = next(&arms,ret.end)?;
-        put(&mut out,b"  | .");
-        put(&mut out,&op);
-        put(&mut out,b", ");
-        put(&mut out,&arms[value.start..value.end]);
-        put(&mut out,b" => some ");
-        put(&mut out,&arms[answer.start..answer.end]);
-        put(&mut out,b"\n");
-        pos = name.end;
-    }
-    Some(())
-}
-
-pub fn dispatch(ground: &[u8], syntax: &[u8]) -> Option<Vec<u8>> {
-    if ground.len() == 0 || syntax.len() == 0 { return None; }
-    let mut out = writer();
-    put(&mut out,b"-- Generated from Ukehi's Op declaration and the short-circuit arms of Eval::eval.\n");
-    put(&mut out,b"namespace NativeProof.RawGround\ninductive Infix where\n  | ");
-    names(&syntax,&mut out)?;
-    put(&mut out,b"\n  deriving DecidableEq\ndef short : Infix → Bool → Option Bool\n");
-    shortcuts(&ground,&mut out)?;
-    put(&mut out,b"  | _, _ => none\nend NativeProof.RawGround\n");
-    finish(out)
-}
 
 pub fn named(cases: &[u8]) -> Option<Vec<u8>> {
     if cases.len() == 0 { return None; }
     let mut out = writer();
-    put(&mut out,b"-- Printed from source terms and the actual successful Ukehi results.\n");
+    put(&mut out,b"-- Printed from source terms and the results of the bounded evaluator.\n");
     put(&mut out,b"import audit.NativeProof.GroundValues\n\nnamespace NativeProof.GroundCases\n");
     let mut pos = 0usize;
     let mut index = 0u64;
@@ -118,7 +41,7 @@ pub fn summary(cases: &[u8], raw: bool) -> Option<Vec<u8>> {
         number(&mut out,machine as u64);
         put(&mut out,b" raw evaluations and ");
         number(&mut out,(count-machine) as u64);
-        put(&mut out,b" original printed expressions checked; all seven independent Rust mutations changed a result.\n");
+        put(&mut out,b" original printed expressions checked; all seven changed evaluators gave another result.\n");
     } else {
         if count == 0 { return None; }
         put(&mut out,b"Ground evaluation: ");

@@ -63,7 +63,7 @@ else
     "$S1_SCALAR" direct-witness "$table" "$job/observed" >"$tree/CoreVCNativeObserved.lean"
     "$S1_SCALAR" direct-table "$job/templates" "$program" "$job" >"$job/summary"
 fi
-"$KERNEL_MODEL" pinned "$job/frame" "$root/crates/kamotsu/src/native_proof/kernel.rs" \
+"$KERNEL_MODEL" pinned "$job/frame" "$root/toolchain/nativeproof/np_audited.mkt" \
     "$audit/scalar_sources/receipts/Header.lean.in" "$job" >"$job/kernel-log"
 "$S1_SCALAR" direct-kernel "$job/templates" "$job" >"$job/kernel-request"
 "$S1_RENDER_DRIVER" --direct "$job/kernel-request" "$job/Matched.lean" >"$tree/CoreVCNativeKernel.lean"

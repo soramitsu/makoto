@@ -1,0 +1,229 @@
+// The candidates of the synthesis for one source file, without a package.
+//
+//   cases schedules FILE TEACHER STUDENT      the rearranged bodies
+//   cases neighbors FILE FUNCTION LIMIT       the neighbours of one body
+//   cases search FILE TEACHER STUDENT RUNS BUDGET
+//                                             what the search tries when the
+//                                             attempts end like this
+//   cases digest FILE TEACHER STUDENT RUNS [BUDGET | FAMILIES]
+//                                             the number of the candidates, or
+//                                             of the attempts with a budget,
+//                                             and two digests. FAMILIES keeps
+//                                             those of --schedule-families
+//
+// Prints one line `family length` and the text of the body for each candidate
+// in their order, for the search `parent family length`. RUNS says which ones
+// were proved, as lengths with commas between: proved ones, then others, then
+// proved ones and so on. All are as fast as the original. A `+` before it
+// stands for one candidate more in front of the rearranged ones. The first digest is that of the lines
+// without the lengths, the second one that of the proved candidates with their
+// texts. check.sh compares them with recorded ones.
+use cert_text::List;
+use lref_rules::Rules;
+use std::file_args::path_argument;
+
+fn number(out: &mut Vec<u8>, n: usize) uses alloc {
+    let mut unit = 1usize;
+    while n/unit >= 10 { unit = unit*10; }
+    while unit > 0 {
+        cert_text::byte(&mut out,(48+n/unit%10) as u8);
+        unit = unit/10;
+    }
+}
+
+fn show(out: &mut Vec<u8>, family: &[u8], body: &[u8]) uses alloc {
+    cert_text::put(&mut out,&family);
+    cert_text::byte(&mut out,32);
+    number(&mut out,body.len());
+    cert_text::byte(&mut out,10);
+    cert_text::put(&mut out,&body);
+    cert_text::byte(&mut out,10);
+}
+
+fn refuse(text: &[u8]) -> u8 uses io {
+    eprint_bytes(&text);
+    eprint_bytes(b"\n");
+    1
+}
+
+fn list(families: &List, bodies: &List) uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&bodies) {
+        let family = cert_text::entry(&families,i);
+        let body = cert_text::entry(&bodies,i);
+        show(&mut out,&family,&body);
+    }
+    print_bytes(&out);
+}
+
+// `text` is a number.
+fn value_of(text: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..text.len() { n = n*10+(text[i]-48) as usize; }
+    n
+}
+
+// One cell for each attempt, 1 if it was proved.
+fn verdicts(runs: &[u8], out: &mut Vec<usize>) uses alloc {
+    let mut from = 0usize;
+    if runs.len() > 0 && runs[0] == 43 { from = 1; }
+    let mut good = 1usize;
+    while from < runs.len() {
+        let to = from+std::bytes::find(&runs[from..runs.len()],b",",0);
+        for i in 0usize..value_of(&runs[from..to]) { cert_text::cell(&mut out,good); }
+        good = 1-good;
+        from = to+1;
+    }
+}
+
+struct Tried { parents: Vec<usize>, families: List, bodies: List }
+
+fn replay(r: &mut Rules, teacher: usize, more: bool, good: &[usize], budget: usize, t: &mut Tried) uses alloc {
+    let mut families = cert_text::list();
+    let mut bodies = cert_text::list();
+    if more {
+        cert_text::push(&mut families,b"observed-updates");
+        cert_text::push(&mut bodies,b"{ observed }");
+    }
+    for i in 0usize..lref_rules::count(&r) {
+        let family = lref_rules::family(&r,i);
+        let body = lref_rules::body(&r,i);
+        cert_text::push(&mut families,&family);
+        cert_text::push(&mut bodies,&body);
+    }
+    let block = lref_rules::at(&r,teacher,syn_ast::FN_BODY);
+    let own = cert_text::copy(&r.source[lref_rules::lo(&r,block)..lref_rules::hi(&r,block)]);
+    let original = lref_rules::rename(&mut r,&own);
+    let mut s = lref_search::search(budget,&families,&bodies,&original);
+    cert_text::cell(&mut t.parents,0);
+    cert_text::push(&mut t.families,b"baseline");
+    cert_text::push(&mut t.bodies,&original);
+    let mut done = 0usize;
+    while done < t.parents.len() {
+        let end = t.parents.len();
+        while done < end {
+            let body = cert_text::entry(&t.bodies,done);
+            if done < good.len() && good[done] == 1 { lref_search::admit(&mut s,done,&body,4607182418800017408); }
+            done = done+1;
+        }
+        lref_search::next(&mut s,&mut t.parents,&mut t.families,&mut t.bodies);
+    }
+}
+
+fn put_digest(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let digest = cert_digest::of(b"list",&text);
+    cert_text::byte(&mut out,32);
+    cert_text::put(&mut out,&digest[7..digest.len()]);
+}
+
+// With parents, each line begins with that of the candidate.
+fn digest(t: &Tried, good: &[usize]) uses alloc, io {
+    let mut names: Vec<u8> = vec_new();
+    let mut texts: Vec<u8> = vec_new();
+    let count = cert_text::entries(&t.bodies);
+    for i in 0usize..count {
+        let family = cert_text::entry(&t.families,i);
+        let body = cert_text::entry(&t.bodies,i);
+        let known = i < good.len() && good[i] == 1;
+        if t.parents.len() > 0 {
+            number(&mut names,t.parents[i]);
+            cert_text::byte(&mut names,32);
+            if known { number(&mut texts,t.parents[i]); cert_text::byte(&mut texts,32); }
+        }
+        cert_text::put(&mut names,&family);
+        cert_text::byte(&mut names,10);
+        if known { show(&mut texts,&family,&body); }
+    }
+    let mut out: Vec<u8> = vec_new();
+    number(&mut out,count);
+    put_digest(&mut out,&names);
+    put_digest(&mut out,&texts);
+    cert_text::byte(&mut out,10);
+    print_bytes(&out);
+}
+
+fn proposed(r: &Rules) uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..lref_rules::count(&r) {
+        let family = lref_rules::family(&r,i);
+        let body = lref_rules::body(&r,i);
+        show(&mut out,&family,&body);
+    }
+    print_bytes(&out);
+}
+
+// The bodies of the families in `filter`, or all without one.
+fn kept(r: &Rules, filter: &[u8], t: &mut Tried) -> bool uses alloc {
+    let mut families = cert_text::list();
+    for i in 0usize..lref_rules::count(&r) {
+        let family = lref_rules::family(&r,i);
+        cert_text::push(&mut families,&family);
+    }
+    let mut chosen: Vec<usize> = vec_new();
+    let mut problem: Vec<u8> = vec_new();
+    if filter.len() == 0 {
+        for i in 0usize..lref_rules::count(&r) { cert_text::cell(&mut chosen,i); }
+    } else if !lref_search::retain(&families,&filter,&mut chosen,&mut problem) { return false; }
+    for k in 0usize..chosen.len() {
+        let family = lref_rules::family(&r,chosen[k]);
+        let body = lref_rules::body(&r,chosen[k]);
+        cert_text::push(&mut t.families,&family);
+        cert_text::push(&mut t.bodies,&body);
+    }
+    true
+}
+
+// The budget or the families, or nothing.
+fn last_argument() -> Vec<u8> uses alloc, env {
+    let found = match path_argument(6) { Some(s) => s, None => { return vec_new(); }, };
+    found
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mode = match path_argument(1) { Some(s) => s, None => { return 2; }, };
+    let path = match path_argument(2) { Some(s) => s, None => { return 2; }, };
+    let teacher = match path_argument(3) { Some(s) => s, None => { return 2; }, };
+    let last = match path_argument(4) { Some(s) => s, None => { return 2; }, };
+    let source = match std::file_snapshot::read(&path,16777216) { Ok(data) => data, Err(_) => { return refuse(b"cannot read the source"); }, };
+    let mut r = lref_rules::load(&source);
+    if !r.good { return refuse(b"the source does not parse"); }
+    let a = lref_rules::function(&r,&teacher);
+    if a == 0 { return refuse(b"no such function"); }
+    if lref_text::is(&mode,b"neighbors") {
+        let limit = value_of(&last);
+        let block = lref_rules::at(&r,a,syn_ast::FN_BODY);
+        let body = cert_text::copy(&source[lref_rules::lo(&r,block)..lref_rules::hi(&r,block)]);
+        let mut families = cert_text::list();
+        let mut bodies = cert_text::list();
+        lref_neighbors::neighbors(&body,limit,&mut families,&mut bodies);
+        list(&families,&bodies);
+        return 0;
+    }
+    let b = lref_rules::function(&r,&last);
+    if b == 0 { return refuse(b"no such function"); }
+    lref_rules::start(&mut r,a,b);
+    lref_schedules::propose(&mut r);
+    if lref_text::is(&mode,b"schedules") { proposed(&r); return 0; }
+    let runs = match path_argument(5) { Some(s) => s, None => { return 2; }, };
+    let mut good: Vec<usize> = vec_new();
+    verdicts(&runs,&mut good);
+    let names = cert_text::list();
+    let texts = cert_text::list();
+    let mut t = Tried { parents: vec_new(), families: names, bodies: texts };
+    let budget = last_argument();
+    if budget.len() > 0 && budget[0] >= 48 && budget[0] <= 57 {
+        let more = runs.len() > 0 && runs[0] == 43;
+        replay(&mut r,a,more,&good,value_of(&budget),&mut t);
+    } else if !kept(&r,&budget,&mut t) { return refuse(b"no such family"); }
+    if lref_text::is(&mode,b"digest") { digest(&t,&good); return 0; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&t.bodies) {
+        number(&mut out,t.parents[i]);
+        cert_text::byte(&mut out,32);
+        let family = cert_text::entry(&t.families,i);
+        let body = cert_text::entry(&t.bodies,i);
+        show(&mut out,&family,&body);
+    }
+    print_bytes(&out);
+    0
+}

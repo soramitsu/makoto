@@ -137,8 +137,12 @@ if [ "${4:-}" = --prepare-producer ]; then
     exit 0
 fi
 package_only=false
+through_checked=false
 if [ "$#" = 4 ] && [ "$4" = --prepare-package ]; then
     package_only=true
+elif [ "$#" = 4 ] && [ "$4" = --through-checked ]; then
+    # Library vector checks need both compilers and the locked package driver.
+    through_checked=true
 elif [ "$#" != 3 ]; then
     exit 2
 fi
@@ -189,6 +193,7 @@ cp -R "$pkg/src" "$pkg/Kamotsu.toml" "$root/"
 sed 's/::compile;/::compile_checked;/;s/return compile(/return compile_checked(/' \
     "$pkg/src/main.mkt" > "$root/src/main.mkt"
 build_tool checked
+if [ "$through_checked" = true ]; then exit 0; fi
 prepare_validation
 build_tool validate
 prepare release_id digest files

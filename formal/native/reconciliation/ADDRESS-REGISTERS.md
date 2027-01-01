@@ -21,7 +21,7 @@ absolute directory containing `sail.c`, `sail_failure.c` and `sail.h`.
 
 ```sh
 d=formal/native/reconciliation
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 SAIL_RUNTIME="$build/lib" sh "$d/register_paths/test.sh"
 sh "$d/regenerated_projection.sh" --old "$old" --new "$new" \
   --snapshot "$snapshot" --model "$c" --library "$build/lib" --bundle "$bundle" \

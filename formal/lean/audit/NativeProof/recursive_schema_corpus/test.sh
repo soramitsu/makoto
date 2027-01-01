@@ -21,7 +21,7 @@ reject() {
         echo "Unexpectedly accepted $*" >&2
         exit 1
     fi
-    [[ ! -s $work/out && -s $work/err ]]
+    [[ ! -s $work/out && -s $work/err ]] || exit 1
     cmp "$here/fixture.lean.expected" "$work/Example.lean"
 }
 data=$here/fixture.lean.in

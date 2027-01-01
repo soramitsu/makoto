@@ -1,0 +1,118 @@
+; A rejected probe stops at the first failed comparison.
+(def ZgReject (-> Prop Prop Prop Prop)
+  (fn a Prop b Prop c Prop
+    (Pi R Prop (-> (-> (Not a) R) (-> a (Not b) R) (-> a b (Not c) R) R))))
+
+; A miss reaches zero after finitely many rejected probes, each
+; following the link in column seven.
+(def ZgEnd (-> RwAddr JwIndex MsWord MsWord MsWord MsWord Prop)
+  (fn buf RwAddr idx JwIndex k MsWord x MsWord y MsWord p MsWord
+    (Pi P (-> MsWord Prop)
+      (-> (Pi i MsWord (-> (McWordEq i McZero) (P i)))
+          (Pi i MsWord
+            (-> (Not (McWordEq i McZero))
+                (ZgReject (McWordEq (buf (idx i)) k) (McWordEq (buf (BiS (idx i))) x)
+                          (McWordEq (buf (BiS (BiS (idx i)))) y))
+                (P (buf (BiS (FsSix (idx i))))) (P i)))
+          (P p)))))
+
+; The continuation and its evidence must describe the same outcome.
+(def ZgPath (-> RwAddr JwIndex MsWord MsWord MsWord (-> MsWord Prop) Prop MsWord Prop)
+  (fn buf RwAddr idx JwIndex k MsWord x MsWord y MsWord win (-> MsWord Prop) miss Prop p MsWord
+    (Pi R Prop
+      (-> (Pi z MsWord (-> (ExScan buf idx k x y p z) (win z) R))
+          (-> (ZgEnd buf idx k x y p) miss R) R))))
+
+(thm ZgStop
+  (Pi buf RwAddr idx JwIndex k MsWord x MsWord y MsWord win (-> MsWord Prop) miss Prop p MsWord
+    (-> (McWordEq p McZero) miss
+        (ZgPath buf idx k x y win miss p)))
+  (fn buf RwAddr idx JwIndex k MsWord x MsWord y MsWord win (-> MsWord Prop) miss Prop p MsWord
+    (let tag (fn i MsWord (McWordEq (buf (idx i)) k))
+    (let a (fn i MsWord (McWordEq (buf (BiS (idx i))) x))
+    (let b (fn i MsWord (McWordEq (buf (BiS (BiS (idx i)))) y))
+    (let link (fn i MsWord (buf (BiS (FsSix (idx i)))))
+    (fn zero (McWordEq p McZero) empty miss R Prop
+        found (Pi z MsWord (-> (ExScan buf idx k x y p z) (win z) R))
+        absent (-> (ZgEnd buf idx k x y p) miss R)
+      (absent
+        (fn P (-> MsWord Prop)
+            stop (Pi i MsWord (-> (McWordEq i McZero) (P i)))
+            next (Pi i MsWord
+                   (-> (Not (McWordEq i McZero)) (ZgReject (tag i) (a i) (b i))
+                       (P (link i)) (P i)))
+          (stop p zero))
+        empty))))))))
+
+(thm ZgHit
+  (Pi buf RwAddr idx JwIndex k MsWord x MsWord y MsWord win (-> MsWord Prop) miss Prop p MsWord
+    (-> (Not (McWordEq p McZero))
+        (McWordEq (buf (idx p)) k) (McWordEq (buf (BiS (idx p))) x)
+        (McWordEq (buf (BiS (BiS (idx p)))) y) (win p)
+        (ZgPath buf idx k x y win miss p)))
+  (fn buf RwAddr idx JwIndex k MsWord x MsWord y MsWord win (-> MsWord Prop) miss Prop p MsWord
+    (let tag (fn i MsWord (McWordEq (buf (idx i)) k))
+    (let a (fn i MsWord (McWordEq (buf (BiS (idx i))) x))
+    (let b (fn i MsWord (McWordEq (buf (BiS (BiS (idx i)))) y))
+    (let link (fn i MsWord (buf (BiS (FsSix (idx i)))))
+    (fn nz (Not (McWordEq p McZero)) ok (tag p) u (a p) v (b p) winner (win p) R Prop
+        found (Pi z MsWord (-> (ExScan buf idx k x y p z) (win z) R))
+        absent (-> (ZgEnd buf idx k x y p) miss R)
+      (found p
+        (fn P RwPairs
+            yes (Pi i MsWord
+                  (-> (Not (McWordEq i McZero)) (tag i) (a i) (b i) (P i i)))
+            noTag (Pi i MsWord j MsWord
+                    (-> (Not (McWordEq i McZero)) (Not (tag i)) (P (link i) j) (P i j)))
+            noLeft (Pi i MsWord j MsWord
+                     (-> (Not (McWordEq i McZero)) (tag i) (Not (a i)) (P (link i) j) (P i j)))
+            noRight (Pi i MsWord j MsWord
+                      (-> (Not (McWordEq i McZero)) (tag i) (a i) (Not (b i))
+                          (P (link i) j) (P i j)))
+          (yes p nz ok u v))
+        winner))))))))
+
+(thm ZgSkip
+  (Pi buf RwAddr idx JwIndex k MsWord x MsWord y MsWord win (-> MsWord Prop) miss Prop p MsWord
+    (-> (Not (McWordEq p McZero))
+        (ZgReject (McWordEq (buf (idx p)) k) (McWordEq (buf (BiS (idx p))) x)
+                  (McWordEq (buf (BiS (BiS (idx p)))) y))
+        (ZgPath buf idx k x y win miss (buf (BiS (FsSix (idx p)))))
+        (ZgPath buf idx k x y win miss p)))
+  (fn buf RwAddr idx JwIndex k MsWord x MsWord y MsWord win (-> MsWord Prop) miss Prop p MsWord
+    (let tag (fn i MsWord (McWordEq (buf (idx i)) k))
+    (let a (fn i MsWord (McWordEq (buf (BiS (idx i))) x))
+    (let b (fn i MsWord (McWordEq (buf (BiS (BiS (idx i)))) y))
+    (let link (fn i MsWord (buf (BiS (FsSix (idx i)))))
+    (fn nz (Not (McWordEq p McZero)) reject (ZgReject (tag p) (a p) (b p))
+        tail (ZgPath buf idx k x y win miss (link p)) R Prop
+        found (Pi z MsWord (-> (ExScan buf idx k x y p z) (win z) R))
+        absent (-> (ZgEnd buf idx k x y p) miss R)
+      (tail R
+        (fn z MsWord scan (ExScan buf idx k x y (link p) z) winner (win z)
+          (found z
+            (fn P RwPairs
+              yes (Pi i MsWord
+                    (-> (Not (McWordEq i McZero)) (tag i) (a i) (b i) (P i i)))
+              noTag (Pi i MsWord j MsWord
+                      (-> (Not (McWordEq i McZero)) (Not (tag i)) (P (link i) j) (P i j)))
+              noLeft (Pi i MsWord j MsWord
+                       (-> (Not (McWordEq i McZero)) (tag i) (Not (a i)) (P (link i) j) (P i j)))
+              noRight (Pi i MsWord j MsWord
+                        (-> (Not (McWordEq i McZero)) (tag i) (a i) (Not (b i))
+                            (P (link i) j) (P i j)))
+              (let rest (scan P yes noTag noLeft noRight)
+                (reject (P p z)
+                  (fn bad (Not (tag p)) (noTag p z nz bad rest))
+                  (fn ok (tag p) bad (Not (a p)) (noLeft p z nz ok bad rest))
+                  (fn ok (tag p) u (a p) bad (Not (b p)) (noRight p z nz ok u bad rest)))))
+            winner))
+        (fn end (ZgEnd buf idx k x y (link p)) empty miss
+          (absent
+            (fn P (-> MsWord Prop)
+              stop (Pi i MsWord (-> (McWordEq i McZero) (P i)))
+              next (Pi i MsWord
+                     (-> (Not (McWordEq i McZero)) (ZgReject (tag i) (a i) (b i))
+                         (P (link i)) (P i)))
+              (next p nz reject (end P stop next)))
+            empty))))))))))

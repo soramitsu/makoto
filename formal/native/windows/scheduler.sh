@@ -211,7 +211,7 @@ check_probe() {
 # Compile the services exactly as a release does, from private copies.
 compile_object() {
     clang=$(realpath "$opt_clang")
-    check "$work/flags" scheduler_cases recipe "$recipe/windows.rs" "$arch"
+    check "$work/flags" scheduler_cases recipe "$root/toolchain/recipe/rc_windows.mkt" "$arch"
     objects=$work/objects
     mkdir "$objects"
     cp -R "$recipe/windows/include" "$objects/include"

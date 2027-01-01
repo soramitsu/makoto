@@ -1,0 +1,65 @@
+// Tasks on several threads. The order in which they run does not show.
+use std::task;
+
+fn add(total: &mut i64, x: i64) { total = total +% x; }
+
+fn value(total: &mut i64) -> i64 { total }
+
+fn worker(total: Shared<Mutex<i64>>, id: i64) -> i64 uses alloc, thread {
+    let mut i: u32 = 0;
+    while i < 50 decreases 50 - i {
+        total.with_lock(|t: &mut i64| add(&mut t, id));
+        i += 1;
+    }
+    id +% 100
+}
+
+fn start(total: &Shared<Mutex<i64>>, id: i64) -> Option<Task<i64>> uses alloc, thread {
+    let mine: Shared<Mutex<i64>> = shared_clone(&total);
+    let n: i64 = id;
+    match task::spawn(move || worker(mine, n)) {
+        Ok(t) => Some(t),
+        Err(_) => None,
+    }
+}
+
+// The caller waits in this function.
+fn finish(t: Option<Task<i64>>) -> i64 uses thread {
+    match t {
+        Some(t) => task_join(t),
+        None => 0,
+    }
+}
+
+fn run() -> Option<i64> uses io, alloc, thread {
+    let total: Shared<Mutex<i64>> = match shared_try_new(Mutex::new(0i64)) { Some(s) => s, None => { return None; } };
+    let a = start(&total, 1);
+    let b = start(&total, 2);
+    let c = start(&total, 3);
+    print_int(finish(a));
+    println();
+    print_int(finish(b));
+    println();
+    print_int(finish(c));
+    println();
+    let sum: i64 = total.with_lock(|t: &mut i64| value(&mut t));
+    Some(sum)
+}
+
+#[test]
+fn three_workers() uses io, alloc, thread {
+    match run() {
+        Some(x) => { print_int(x); }
+        None => {}
+    }
+}
+
+#[test]
+fn and_three_more() uses io, alloc, thread {
+    match run() {
+        Some(x) => { print_int(x); }
+        None => {}
+    }
+}
+
+fn main() {}

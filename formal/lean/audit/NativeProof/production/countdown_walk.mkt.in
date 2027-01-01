@@ -1,0 +1,426 @@
+
+// ---- Observation of the walk ------------------------------------------------------
+//
+// Appended to a copy of ob_schemas.mkt by runner/countdown.sh. In the copy
+// `walk` also writes to `seen`: 1, the value and the source of a condition
+// after its walk, or 2, the measured parameter, the new value, its source and
+// the facts at a recursive call before its check.
+//
+// A value of the walk is the address of a term, and equal values have equal
+// addresses. The observation numbers the values in the order in which they
+// first occur, parameters first and parts before the whole. A value that
+// neither a condition nor a fact nor a call mentions gets no number.
+struct Shown { keys: Vec<u64>, ids: Vec<u64>, positions: bool }
+
+fn compares(op: u64) -> bool { op == LT || op == LE || op == GT || op == GE || op == EQ || op == NE }
+fn put_relation(out: &mut Vec<u8>, op: u64) uses alloc {
+    if op == LE { ob_term::cat(&mut out,b"le"); }
+    if op == LT { ob_term::cat(&mut out,b"lt"); }
+    if op == GE { ob_term::cat(&mut out,b"ge"); }
+    if op == GT { ob_term::cat(&mut out,b"gt"); }
+    if op == EQ { ob_term::cat(&mut out,b"equal"); }
+    if op == NE { ob_term::cat(&mut out,b"unequal"); }
+}
+fn put_numeral(out: &mut Vec<u8>, t: &Terms, a: u64) uses alloc {
+    let i = arg(&t,a,0) as usize;
+    ob_term::cat(&mut out,b"(");
+    ob_term::cat(&mut out,&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]]);
+    ob_term::cat(&mut out,b")");
+}
+
+fn is_parameter(s: &Shown, b: u64) -> bool { np_map::contains(&s.ids,b) }
+fn put_parameter(s: &Shown, b: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    for i in 0usize..s.ids.len() {
+        if s.ids[i] == b {
+            let n = if s.positions { i as u64 } else { b };
+            ob_term::cat_number(&mut out,n);
+            return Some(());
+        }
+    }
+    None
+}
+
+fn enter(s: &mut Shown, t: &Terms, key: u64) uses alloc {
+    if np_map::contains(&s.keys,key) { return; }
+    let k = kind(&t,key);
+    if k == NOT { let a = arg(&t,key,0); enter(&mut s,&t,a); }
+    if k == INFIX {
+        let op = arg(&t,key,0);
+        if compares(op) || op == AND || op == SUB || op == DIV {
+            let a = arg(&t,key,1);
+            enter(&mut s,&t,a);
+            let b = arg(&t,key,2);
+            enter(&mut s,&t,b);
+        }
+    }
+    if np_term::applies(&t,key,1) == np_term::F_LEN { let a = arg(&t,key,1); enter(&mut s,&t,a); }
+    push(&mut s.keys,key);
+}
+fn place(s: &Shown, key: u64) -> Option<u64> {
+    for i in 0usize..s.keys.len() { if s.keys[i] == key { return Some(i as u64); } }
+    None
+}
+fn put_place(s: &Shown, key: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let i = place(&s,key)?;
+    ob_term::cat_number(&mut out,i);
+    Some(())
+}
+fn put_places(s: &Shown, t: &Terms, key: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    ob_term::cat(&mut out,b" ");
+    put_place(&s,arg(&t,key,1),&mut out)?;
+    ob_term::cat(&mut out,b" ");
+    put_place(&s,arg(&t,key,2),&mut out)
+}
+
+fn put_node(s: &Shown, t: &Terms, key: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let k = kind(&t,key);
+    if k == VAR && is_parameter(&s,arg(&t,key,0)) { ob_term::cat(&mut out,b".var "); return put_parameter(&s,arg(&t,key,0),&mut out); }
+    if k == INT { ob_term::cat(&mut out,b".integer "); put_numeral(&mut out,&t,key); return Some(()); }
+    if k == NOT { ob_term::cat(&mut out,b".neg "); return put_place(&s,arg(&t,key,0),&mut out); }
+    if k == INFIX && arg(&t,key,0) == AND { ob_term::cat(&mut out,b".both"); return put_places(&s,&t,key,&mut out); }
+    if k == INFIX && compares(arg(&t,key,0)) {
+        ob_term::cat(&mut out,b".compare .");
+        put_relation(&mut out,arg(&t,key,0));
+        return put_places(&s,&t,key,&mut out);
+    }
+    if np_term::applies(&t,key,1) == np_term::F_LEN { ob_term::cat(&mut out,b".length "); return put_place(&s,arg(&t,key,1),&mut out); }
+    ob_term::cat(&mut out,b".other");
+    Some(())
+}
+fn put_nodes(s: &Shown, t: &Terms, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    ob_term::cat(&mut out,b"[");
+    for i in 0usize..s.keys.len() {
+        if i > 0 { ob_term::cat(&mut out,b","); }
+        put_node(&s,&t,s.keys[i],&mut out)?;
+    }
+    ob_term::cat(&mut out,b"]");
+    Some(())
+}
+// The same with the two steps that a recursive argument can take.
+fn put_keys(s: &Shown, t: &Terms, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    ob_term::cat(&mut out,b"[");
+    for i in 0usize..s.keys.len() {
+        if i > 0 { ob_term::cat(&mut out,b","); }
+        let key = s.keys[i];
+        let step = kind(&t,key) == INFIX && (arg(&t,key,0) == SUB || arg(&t,key,0) == DIV);
+        if step {
+            if arg(&t,key,0) == SUB { ob_term::cat(&mut out,b".step .subtract"); } else { ob_term::cat(&mut out,b".step .divide"); }
+            put_places(&s,&t,key,&mut out)?;
+        } else {
+            ob_term::cat(&mut out,b".symbol (");
+            put_node(&s,&t,key,&mut out)?;
+            ob_term::cat(&mut out,b")");
+        }
+    }
+    ob_term::cat(&mut out,b"]");
+    Some(())
+}
+fn put_facts(s: &Shown, facts: &[u64], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    ob_term::cat(&mut out,b"[");
+    let mut i = 0usize;
+    while i < facts.len() {
+        if i > 0 { ob_term::cat(&mut out,b","); }
+        ob_term::cat(&mut out,b"(.");
+        put_relation(&mut out,facts[i]);
+        ob_term::cat(&mut out,b",");
+        put_place(&s,facts[i+1],&mut out)?;
+        ob_term::cat(&mut out,b",");
+        put_place(&s,facts[i+2],&mut out)?;
+        ob_term::cat(&mut out,b")");
+        i += 3;
+    }
+    ob_term::cat(&mut out,b"]");
+    Some(())
+}
+
+// A term of the emitted declaration as the type Raw of the Lean modules.
+fn put_raw(s: &Shown, t: &Terms, a: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let k = kind(&t,a);
+    if k == VAR { ob_term::cat(&mut out,b"(.var "); put_parameter(&s,arg(&t,a,0),&mut out)?; }
+    else if k == INT { ob_term::cat(&mut out,b"(.int "); put_numeral(&mut out,&t,a); }
+    else if k == ob_term::BTRUE { ob_term::cat(&mut out,b"(.bool true"); }
+    else if k == ob_term::BFALSE { ob_term::cat(&mut out,b"(.bool false"); }
+    else if k == NOT { ob_term::cat(&mut out,b"(.unary .notP "); put_raw(&s,&t,arg(&t,a,0),&mut out)?; }
+    else if np_term::applies(&t,a,1) == np_term::F_LEN {
+        ob_term::cat(&mut out,b"(.app (.const \"Makoto.Seq.len\") [");
+        put_raw(&s,&t,arg(&t,a,1),&mut out)?;
+        ob_term::cat(&mut out,b"]");
+    } else if k == INFIX {
+        let op = arg(&t,a,0);
+        ob_term::cat(&mut out,b"(.infixOp .");
+        if op == EQ { ob_term::cat(&mut out,b"eq"); }
+        else if op == NE { ob_term::cat(&mut out,b"ne"); }
+        else if op == AND { ob_term::cat(&mut out,b"and"); }
+        else if op == SUB { ob_term::cat(&mut out,b"sub"); }
+        else if op == DIV { ob_term::cat(&mut out,b"div"); }
+        else if compares(op) { put_relation(&mut out,op); }
+        else { return None; }
+        ob_term::cat(&mut out,b" ");
+        put_raw(&s,&t,arg(&t,a,1),&mut out)?;
+        ob_term::cat(&mut out,b" ");
+        put_raw(&s,&t,arg(&t,a,2),&mut out)?;
+    } else { return None; }
+    ob_term::cat(&mut out,b")");
+    Some(())
+}
+
+// ---- Conditions alone ---------------------------------------------------------------
+
+fn observe_guard(a: u64, own: u64, ids: &[u64], t: &mut Terms, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let m = Measure { form: SCALAR, a: 0, b: 0 };
+    let mut x = new_descent(own,m,&ids,&mut t);
+    let root = walk(&mut x,a,0,&mut t)?;
+    let mut s = Shown { keys: vec_new(), ids: vec_new(), positions: true };
+    np_map::append(&mut s.ids,&ids);
+    for i in 0usize..x.params.len() { enter(&mut s,&t,x.params[i]); }
+    enter(&mut s,&t,root);
+    ob_term::cat(&mut out,b"\xe2\x9f\xa8");
+    put_nodes(&s,&t,&mut out)?;
+    ob_term::cat(&mut out,b",");
+    put_place(&s,root,&mut out)?;
+    ob_term::cat(&mut out,b",");
+    put_raw(&s,&t,a,&mut out)?;
+    for side in 0usize..2 {
+        while x.facts.len() > 0 { let gone = np_map::pop(&mut x.facts); }
+        assume_value(&mut x,root,side == 0,0,&mut t)?;
+        ob_term::cat(&mut out,b",");
+        put_facts(&s,&x.facts,&mut out)?;
+    }
+    ob_term::cat(&mut out,b"\xe2\x9f\xa9");
+    Some(())
+}
+fn observe_guards(name: &[u8], terms: &[u64], own: u64, ids: &[u64], t: &mut Terms, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    ob_term::cat(&mut out,b"def ");
+    ob_term::cat(&mut out,&name);
+    ob_term::cat(&mut out,b" : List Observation :=\n  [");
+    for i in 0usize..terms.len() {
+        if i > 0 { ob_term::cat(&mut out,b",\n    "); }
+        observe_guard(terms[i],own,&ids,&mut t,&mut out)?;
+    }
+    ob_term::cat(&mut out,b"]\n\n");
+    Some(())
+}
+pub fn observe_conditions(out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    let own = cst(b"count",&mut t);
+    let first = binder(b"n",&mut t);
+    let second = binder(b"xs",&mut t);
+    let ids = [first, second];
+    let n = var(first,&mut t);
+    let xs = var(second,&mut t);
+    let size = seq_len(xs,&mut t);
+    let zero = np_num::lit(0,&mut t);
+    let mut accepted: Vec<u64> = vec_new();
+    let ops = [LT, LE, GT, GE, EQ, NE];
+    for i in 0usize..6 { let a = infix(ops[i],n,size,&mut t); push(&mut accepted,a); }
+    let below = infix(LT,n,zero,&mut t);
+    let nonnegative = not(below,&mut t);
+    let nonempty = infix(NE,size,zero,&mut t);
+    let both = infix(AND,nonnegative,nonempty,&mut t);
+    push(&mut accepted,both);
+    let twice = infix(AND,nonnegative,nonnegative,&mut t);
+    push(&mut accepted,twice);
+    let btrue = leaf(ob_term::BTRUE,&mut t);
+    let bfalse = leaf(ob_term::BFALSE,&mut t);
+    let constants = infix(EQ,btrue,bfalse,&mut t);
+    let misread = seq_len(n,&mut t);
+    let wrong = infix(LT,zero,misread,&mut t);
+    let refused = [constants, wrong];
+    observe_guards(b"observations",&accepted,own,&ids,&mut t,&mut out)?;
+    observe_guards(b"refusals",&refused,own,&ids,&mut t,&mut out)
+}
+
+// ---- A whole declaration --------------------------------------------------------------
+
+fn put_shape(s: &Shown, t: &Terms, key: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if kind(&t,key) == NOT {
+        ob_term::cat(&mut out,b"(.neg ");
+        put_shape(&s,&t,arg(&t,key,0),&mut out)?;
+    } else if kind(&t,key) == INFIX && arg(&t,key,0) == AND {
+        ob_term::cat(&mut out,b"(.both ");
+        put_shape(&s,&t,arg(&t,key,1),&mut out)?;
+        ob_term::cat(&mut out,b" ");
+        put_shape(&s,&t,arg(&t,key,2),&mut out)?;
+    } else if kind(&t,key) == INFIX && compares(arg(&t,key,0)) {
+        ob_term::cat(&mut out,b"(");
+        put_node(&s,&t,key,&mut out)?;
+    } else { return None; }
+    ob_term::cat(&mut out,b")");
+    Some(())
+}
+fn put_site(s: &Shown, seen: &[u64], at: usize, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    ob_term::cat(&mut out,b"(.scalar ");
+    put_place(&s,seen[at+1],&mut out)?;
+    ob_term::cat(&mut out,b" ");
+    put_place(&s,seen[at+2],&mut out)?;
+    ob_term::cat(&mut out,b")");
+    Some(())
+}
+fn after(seen: &[u64], at: usize) -> usize { if seen[at] == 1 { at+3 } else { at+5+(seen[at+4] as usize) } }
+
+// The structure of the declaration. Every condition and every recursive call
+// takes the next event of its kind. Returns the place behind the last one.
+fn put_structure(s: &Shown, t: &Terms, own: u64, a: u64, seen: &[u64], from: usize, out: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let k = kind(&t,a);
+    let mut at = from;
+    if k == VAR { ob_term::cat(&mut out,b"(.leaf .variable)"); return Some(at); }
+    if k == INT { ob_term::cat(&mut out,b"(.leaf .integer)"); return Some(at); }
+    if k == ob_term::TRUE { ob_term::cat(&mut out,b"(.leaf .truth)"); return Some(at); }
+    if k == ob_term::FALSE { ob_term::cat(&mut out,b"(.leaf .falsity)"); return Some(at); }
+    if k == INFIX {
+        ob_term::cat(&mut out,b"(.infixE ");
+        at = put_structure(&s,&t,own,arg(&t,a,1),&seen,at,&mut out)?;
+        ob_term::cat(&mut out,b" ");
+        at = put_structure(&s,&t,own,arg(&t,a,2),&seen,at,&mut out)?;
+        ob_term::cat(&mut out,b")");
+        return Some(at);
+    }
+    if k == NOT {
+        ob_term::cat(&mut out,b"(.unary .not ");
+        at = put_structure(&s,&t,own,arg(&t,a,0),&seen,at,&mut out)?;
+        ob_term::cat(&mut out,b")");
+        return Some(at);
+    }
+    if k == ITE || k == DITE || k == CITE || k == CDITE {
+        let mut first = 0usize;
+        if k == DITE || k == CITE { first = 1; }
+        if k == CDITE { first = 2; }
+        ob_term::cat(&mut out,b"(.cond .");
+        if k == ITE { ob_term::cat(&mut out,b"ite "); }
+        if k == DITE { ob_term::cat(&mut out,b"dite "); }
+        if k == CITE { ob_term::cat(&mut out,b"cite "); }
+        if k == CDITE { ob_term::cat(&mut out,b"cdite "); }
+        let mut work: Vec<u8> = vec_new();
+        at = put_structure(&s,&t,own,arg(&t,a,first),&seen,at,&mut work)?;
+        if at >= seen.len() || seen[at] != 1 || seen[at+2] != arg(&t,a,first) { return None; }
+        put_shape(&s,&t,seen[at+1],&mut out)?;
+        at = after(&seen,at);
+        ob_term::cat(&mut out,b" ");
+        ob_term::cat(&mut out,&work);
+        for side in 1usize..3 {
+            ob_term::cat(&mut out,b" ");
+            at = put_structure(&s,&t,own,arg(&t,a,first+side),&seen,at,&mut out)?;
+        }
+        ob_term::cat(&mut out,b")");
+        return Some(at);
+    }
+    if k != APP || arg(&t,a,0) != own { return None; }
+    let mut args: Vec<u8> = vec_new();
+    for i in 1usize..count(&t,a) {
+        if i > 1 { ob_term::cat(&mut args,b","); }
+        at = put_structure(&s,&t,own,arg(&t,a,i),&seen,at,&mut args)?;
+    }
+    if at >= seen.len() || seen[at] != 2 { return None; }
+    ob_term::cat(&mut out,b"(.app ");
+    put_site(&s,&seen,at,&mut out)?;
+    ob_term::cat(&mut out,b" (.specFn own) [");
+    ob_term::cat(&mut out,&args);
+    ob_term::cat(&mut out,b"])");
+    Some(after(&seen,at))
+}
+
+fn put_arguments(s: &Shown, t: &Terms, name: &[u8], measure: u64, seen: &[u64], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    ob_term::cat(&mut out,b"def ");
+    ob_term::cat(&mut out,&name);
+    ob_term::cat(&mut out,b"Formal : Nat := ");
+    put_parameter(&s,measure,&mut out)?;
+    ob_term::cat(&mut out,b"\ndef ");
+    ob_term::cat(&mut out,&name);
+    ob_term::cat(&mut out,b"Keys : List CountdownArguments.Key := ");
+    put_keys(&s,&t,&mut out)?;
+    ob_term::cat(&mut out,b"\ndef ");
+    ob_term::cat(&mut out,&name);
+    ob_term::cat(&mut out,b"Calls : List (Call \xc3\x97 List Triple \xc3\x97 RawGround.Raw) :=\n  [");
+    let mut at = 0usize;
+    let mut some = false;
+    while at < seen.len() {
+        if seen[at] == 2 {
+            if some { ob_term::cat(&mut out,b",\n    "); }
+            some = true;
+            ob_term::cat(&mut out,b"(");
+            put_site(&s,&seen,at,&mut out)?;
+            ob_term::cat(&mut out,b",");
+            put_facts(&s,&seen[at+5..after(&seen,at)],&mut out)?;
+            ob_term::cat(&mut out,b",");
+            put_raw(&s,&t,seen[at+3],&mut out)?;
+            ob_term::cat(&mut out,b")");
+        }
+        at = after(&seen,at);
+    }
+    ob_term::cat(&mut out,b"]\n");
+    Some(())
+}
+fn put_events(s: &Shown, t: &Terms, seen: &[u64], out: &mut Vec<u8>) -> Option<()> uses alloc {
+    ob_term::cat(&mut out,b"def log : List Event :=\n  [");
+    let mut at = 0usize;
+    while at < seen.len() {
+        if at > 0 { ob_term::cat(&mut out,b",\n    "); }
+        if seen[at] == 1 {
+            ob_term::cat(&mut out,b".guard ");
+            put_place(&s,seen[at+1],&mut out)?;
+            ob_term::cat(&mut out,b" ");
+            put_raw(&s,&t,seen[at+2],&mut out)?;
+        } else {
+            ob_term::cat(&mut out,b".site ");
+            put_site(&s,&seen,at,&mut out)?;
+            ob_term::cat(&mut out,b" ");
+            put_facts(&s,&seen[at+5..after(&seen,at)],&mut out)?;
+        }
+        at = after(&seen,at);
+    }
+    ob_term::cat(&mut out,b"]\n");
+    Some(())
+}
+
+// The first specification function of a program, `count` of module `model`
+// with one integer parameter. `role` is 0 for the first example, 1 for the
+// one with a division and 2 for the one whose argument does not decrease.
+pub fn observe_declaration(w: &mut World, role: u64, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let s = schemas(&mut w)?;
+    let f = item(&w.p,get(&w.p,w.p.root,PROGRAM_SPEC_FNS),0);
+    let span = get(&w.p,f,SPECFN_SPAN);
+    let own = spec_fn_term(&mut w,0,span)?;
+    let module = name(b"model",&mut w.t);
+    let count_name = name(b"count",&mut w.t);
+    if arg(&w.t,own,0) != module || arg(&w.t,own,1) != count_name { return None; }
+    let m = measured(&w.p,f)?;
+    if m.form != SCALAR { return None; }
+    let mut env = new_env();
+    let mut params: Vec<u64> = vec_new();
+    let d = ob_spec::definition(&mut w,f,&mut env,&mut params)?;
+    let mut shown = Shown { keys: vec_new(), ids: vec_new(), positions: false };
+    let mut i = 0usize;
+    while i < params.len() { push(&mut shown.ids,params[i]); i += 3; }
+    let mut x = new_descent(own,m,&shown.ids,&mut w.t);
+    let mut done = false;
+    match walk(&mut x,d.b,0,&mut w.t) { Some(_) => { done = true; }, None => {}, }
+    if role == 2 {
+        let message = name(b"recursive integer argument does not strictly decrease",&mut w.t);
+        if done || x.why != message || s.why[0] != message+2 { return None; }
+        ob_term::cat(&mut out,b"def editedRefused : Bool := ");
+        if is_admitted(&s,0) { ob_term::cat(&mut out,b"false\n"); } else { ob_term::cat(&mut out,b"true\n"); }
+        return Some(());
+    }
+    if !done || x.calls != 2 || !is_admitted(&s,0) { return None; }
+    for k in 0usize..x.params.len() { enter(&mut shown,&w.t,x.params[k]); }
+    let mut at = 0usize;
+    while at < x.seen.len() {
+        if x.seen[at] == 1 { enter(&mut shown,&w.t,x.seen[at+1]); }
+        else {
+            let mut k = at+5;
+            while k < after(&x.seen,at) { enter(&mut shown,&w.t,x.seen[k+1]); enter(&mut shown,&w.t,x.seen[k+2]); k += 3; }
+            enter(&mut shown,&w.t,x.seen[at+2]);
+        }
+        at = after(&x.seen,at);
+    }
+    let measure = shown.ids[m.a];
+    if role == 1 { return put_arguments(&shown,&w.t,b"dividing",measure,&x.seen,&mut out); }
+    put_arguments(&shown,&w.t,b"original",measure,&x.seen,&mut out)?;
+    ob_term::cat(&mut out,b"def nodes : Nodes := ");
+    put_nodes(&shown,&w.t,&mut out)?;
+    ob_term::cat(&mut out,b"\ndef term : Input := ");
+    let end = put_structure(&shown,&w.t,own,d.b,&x.seen,0,&mut out)?;
+    if end != x.seen.len() { return None; }
+    ob_term::cat(&mut out,b"\n");
+    put_events(&shown,&w.t,&x.seen,&mut out)
+}

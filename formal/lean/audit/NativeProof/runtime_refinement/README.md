@@ -1,30 +1,15 @@
-# Runtime refinement reader
+# The driver with the audited checker
 
-From the repository root run
+[cases.sh](cases.sh) runs `np_audited` with the audited program on the five
+`contradiction` calls of [kernel_cases](../kernel_cases/README.md). The
+expected verdicts and step counts are the replies of the Rust interpreter of
+revision 48cecfbf that are stored there. Each call runs with the usual
+limits, with exactly its number of steps and with one step less, and the
+first also with one frame. A call that ends at a limit gives no verdict.
 
-```sh
-bash formal/lean/audit/NativeProof/runtime_refinement.sh
-cd formal/lean
-lake env bash audit/NativeProof/runtime_refinement.sh --mutations
-```
+[changes.tsv](changes.tsv) has seven changes of the driver, one to a line
+with the text before and after. Each must give other answers. An interpreter
+with changed step and depth tests must differ in the five exact step counts
+and in the one frame. A program with another digest is refused.
 
-The second command needs the imported Lean modules. For an isolated
-build and `leanchecker` replay, follow the [frame replay](../../S1/FRAME-REPLAY.md).
-Use Kamotsu from this checkout. Set `RUNTIME_REFINEMENT` to reuse an
-already checked executable. Pass `--write` to replace
-`RuntimeRefinementSource.lean` after reviewing a source change.
-
-The reader scans Rust tokens in every Core and interpreter source file.
-It matches the reviewed entry and ghost bodies shared with
-[the frame checks](../runtime_frames/README.md), plus the cache, test
-reduction and thread wrapper in `guards.rs.in`. It translates the final
-match in `kernel::check` to Lean after checking the invocation and the
-early return forms.
-
-Mutation mode rechecks each changed file. Every one of the 31 refusal
-cases must fail extraction. One extra early rejection must yield identical
-Lean bytes. Each of the five changed outcome conversions must produce
-a distinct module that elaborates before its consumer fails. The source
-checks and proof mutations leave the relation
-[`RuntimeRefinement.Refines`](../RuntimeRefinement.lean) as a separate
-assumption about real interpreter calls.
+[The reader](../host_call/README.md) compares the source of the driver.

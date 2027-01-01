@@ -1,0 +1,55 @@
+; The flag records the observed result. The returned word is the
+; same normal-return marker as for the positive comparison trace.
+(def XzDone (-> McFlag CxCmd)
+  (fn result McFlag h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (And (McFlagEq result McYes) (ok h b McZero))))
+(def XzFront (-> RwAddr JwIndex JzAddr JzSize BiI XzCall BiI McFlag
+                 MsWord MsWord BiI CxCmd CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI rec XzCall
+      tries BiI result McFlag x MsWord y MsWord depth BiI next CxCmd
+    (let done (XzDone result)
+    (let scan (XxSpec word idx addr len max rec depth tries x y done next)
+    (let gate (XzGate TxLeft TxRight word idx addr len x y scan next)
+      (TzGuard TxLimit TxBudget TxCharge max depth
+        (CxIf (McWordEq x y) done (CxIf (BiLt TxZero tries) gate next))))))))
+
+; The direct return, fallthrough and speculative paths all pass
+; through the same depth check and budget charge.
+(thm XzEnter
+  (-> BiInj BiSep
+    (Pi word RwAddr idx JwIndex addr JzAddr len JzSize max BiI rec XzCall
+      tries BiI result McFlag x MsWord y MsWord depth BiI next CxCmd h RwAddr b BiI ok CxEnd
+    (let scan (XxSpec word idx addr len max rec depth tries x y (XzDone result) next)
+      (-> (BiNat depth)
+          (CxOk (XzFront word idx addr len max rec tries result x y depth next) h b ok)
+          (Pi R Prop (-> (Pi mid BiI (-> (FgCost FgLimit depth b mid)
+            (McWordEq x y) (McFlagEq result McYes) (ok h mid McZero) R))
+            (Pi mid BiI (-> (FgCost FgLimit depth b mid) (CxOk next h mid ok) R))
+            (Pi mid BiI (-> (FgCost FgLimit depth b mid) (BiLt BiZ tries)
+                (XzApp word idx addr h x) (XzApp word idx addr h y) (CxOk scan h mid ok) R)) R))))))
+  (fn inj BiInj sep BiSep
+      word RwAddr idx JwIndex addr JzAddr len JzSize max BiI rec XzCall
+      tries BiI result McFlag x MsWord y MsWord depth BiI next CxCmd h RwAddr b BiI ok CxEnd
+    (let scan (XxSpec word idx addr len max rec depth tries x y (XzDone result) next)
+    (fn nat (BiNat depth)
+        run (CxOk (XzFront word idx addr len max rec tries result x y depth next) h b ok)
+      (let done (XzDone result)
+      (let gate (XzGate Pk10 Pk10 word idx addr len x y scan next)
+      (let check (CxIf (BiLt BiZ tries) gate next)
+      (let body (CxIf (McWordEq x y) done check)
+      (let cost (FgCost FgLimit depth b)
+      (fn R Prop same (Pi m BiI (-> (cost m) (McWordEq x y) (McFlagEq result McYes) (ok h m McZero) R))
+          skip (Pi m BiI (-> (cost m) (CxOk next h m ok) R))
+          try (Pi m BiI (-> (cost m) (BiLt BiZ tries) (XzApp word idx addr h x)
+                  (XzApp word idx addr h y) (CxOk scan h m ok) R))
+        (TzEnter inj sep max depth body h b ok nat run R
+          (fn m BiI paid (cost m) test (CxOk body h m ok)
+            (CxCase (McWordEq x y) done check h m ok test R
+              (fn eq (McWordEq x y) exit (CxOk done h m ok)
+                (exit R (same m paid eq)))
+              (fn diff (Not (McWordEq x y)) decide (CxOk check h m ok)
+                (CxCase (BiLt BiZ tries) gate next h m ok decide R
+                  (fn positive (BiLt BiZ tries) tags (CxOk gate h m ok)
+                    (XzGated word idx addr len x y scan next h m ok tags R
+                      (skip m paid) (try m paid positive)))
+                  (fn empty (Not (BiLt BiZ tries)) (skip m paid)))))))))))))))))

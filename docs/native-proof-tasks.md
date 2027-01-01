@@ -11,6 +11,25 @@ after native replay. For this profile, Lean checks the entire regenerated packag
 when the embedded checker cannot admit its definitions. The machine-code audits
 in `formal/native` have their own Lean dependencies.
 
+The results in the sections below, with their numbers, dates and digests, belong to
+the revision that each section records. In the older sections the compiler was
+written in Rust, and a count of passed tests is the count of its Rust tests. The
+commands run the checks of this source tree, which are in Makoto. Each one is the
+counterpart of the recorded run and can hold more or fewer cases:
+
+| Crate or test that an older section names | Check in this source tree |
+| --- | --- |
+| Build of `kamotsu` and `makotoc` | `sh toolchain/bootstrap.sh --snapshot`, then `sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto`. The programs are in `target/makoto/bin`. The second command refuses a directory that already has them. `kamotsu` starts other programs of the directory, so a command that copies it has to copy all of `target/makoto`. |
+| `makoto-syntax`, `makoto-front`, `makoto-core` | `sh toolchain/check-tools.sh COMPILER syntax front core image` |
+| `makoto-validate`, `makoto-interp` | `sh toolchain/check-tools.sh COMPILER validate interp` |
+| `ukehi`, `ofuda` | `sh toolchain/check-tools.sh COMPILER obligations certify` |
+| `kamotsu` library tests of `native_proof` | `sh toolchain/check-tools.sh COMPILER nativeproof nativesearch prove` |
+| `makoto-cgen`, `saniwa`, `harae` | `sh toolchain/check-tools.sh COMPILER cgen recipe lean lint` |
+| Integration tests in `crates/kamotsu/tests` | Parts of [`toolchain/package-tests`](../toolchain/package-tests/check.sh) and [`toolchain/commands`](../toolchain/commands/check.sh) |
+| `makoto-learn` and the tests of `kamotsu learn` | Scripts in `toolchain/learn`. The maps of the [command](learn-command-tests.md), [equivalence](learn-equivalence-tests.md), [library](learn-library-tests.md) and [package](learn-package-tests.md) tests name the check of each test and what is open. |
+
+`COMPILER` is `target/toolchain/makoto-seed`.
+
 ## Standalone dependent kernel soundness
 
 The [independent Makoto checker](../toolchain/reciprocity/meta.mkt)
@@ -234,19 +253,380 @@ decoder after the last row allocation. [FyLoaded](../toolchain/reciprocity/meta/
 replays the eleven calls with it and derives the rule table.
 [FySound](../toolchain/reciprocity/meta/invert-f-sound.goal) uses that
 decoder for the plain and certificate branches of a successful main trace.
+[GzStep](../toolchain/reciprocity/meta/invert-g-step.goal) makes the
+incoming rule prefix available during synthesis. It derives the
+next prefix after the push. [GzSound](../toolchain/reciprocity/meta/invert-g-sound.goal)
+applies this to all eleven calls before entering the command loop.
+[headread](../toolchain/reciprocity/headread.mkt) projects the generated
+`sort_of` call and the cache hit and direct return paths of `head`.
+[HzRun](../toolchain/reciprocity/meta/invert-h-run.goal) derives the
+memo operation, budget charge, SORT test and level read from a
+successful projected execution under the stated representation and
+branch conditions. [HzSound](../toolchain/reciprocity/meta/invert-h-sound.goal)
+uses those executions across all eleven registrations.
+[HzTyped](../toolchain/reciprocity/meta/invert-h-typed.goal) derives
+typing and set membership at the actual returned level, given the
+preceding inference. [HzComputed](../toolchain/reciprocity/meta/invert-h-computed.goal)
+constructs a direct return and an immediate hit from an empty head
+memo on a closed, nonzero SORT. It also derives decoder correctness
+after the write and the two judgments for the input term.
+
+[KzSound](../toolchain/reciprocity/meta/invert-k-sound.goal) covers
+projected recursive `head` calls on cache hits, direct returns and
+LET misses. It derives reachability, declarative equality and equal
+interpretations using the original and returned heaps.
+[JzSound](../toolchain/reciprocity/meta/invert-j-sound.proof) discharges
+the recursive head hypothesis by induction.
+[KzOpens](../toolchain/reciprocity/meta/invert-k-opens.proof) supplies
+its opening premise by induction over the open arm of `replace`.
+The proof carries handles across both children and uses the returned
+base for the cache write. [KzExample](../toolchain/reciprocity/meta/invert-k-example.goal)
+constructs the bound-zero case from row observations and budget.
+
+[NzSound](../toolchain/reciprocity/meta/invert-n-sound.goal) includes
+APP misses where the function returns a lambda. The `beta` mode of
+[headread](../toolchain/reciprocity/headread.mkt) checks the function
+call, lambda test, body load, opening and second call. The proof
+threads the heaps and budgets through both recursive calls and
+the memo store. [NzDemand](../toolchain/reciprocity/meta/invert-n-redex.proof)
+requires argument inference at the domain of the reached lambda.
+[NzComputed](../toolchain/reciprocity/meta/invert-n-computed.goal)
+constructs the execution for a cold application of an identity lambda
+with both children cached. Given the entry rows, checked arithmetic,
+heap invariants and argument inference, four charges return the
+argument and update only the application memo. The proof derives
+declarative equality, equal denotations in the entry heap and
+membership in the domain.
+
+[OzComputed](../toolchain/reciprocity/meta/invert-o-computed.goal)
+derives the type of the identity applied to `Prop` and equality
+with `Prop`. [OzEntry](../toolchain/reciprocity/meta/invert-o-entry.proof)
+discharges the argument inference from two sort rows and universe
+ascent. [OzCheck](../toolchain/reciprocity/meta/invert-o-check.proof)
+also derives inference for the application. The representation,
+initial heap and row observations remain premises. The
+`identity_head_budget` regression in [kernel.mkt](../toolchain/reciprocity/kernel.mkt)
+constructs the corresponding application and tests the four charges
+and single memo write on the production path.
+
+[QzSound](../toolchain/reciprocity/meta/invert-q-sound.goal)
+derives the beta premise from an in-bounds, nonempty argument type
+memo in the heap returned by the function call. The memo must equal
+the lambda domain handle. [QzDemand](../toolchain/reciprocity/meta/invert-q-demand.proof)
+uses the cache invariant and preservation of the original argument.
+This covers one way of supplying the argument typing. It leaves
+unequal but convertible handles and missing memos open.
+
+[SzSound](../toolchain/reciprocity/meta/invert-s-sound.goal) covers
+recursive synthesis trees built from type hits and APP misses.
+The `app` modes of [primread](../toolchain/reciprocity/primread.mkt)
+and [headread](../toolchain/reciprocity/headread.mkt) check dispatch
+and return, the two recursive calls, head reduction, the PI guard,
+comparison and opening on the same generated C input.
+[SzTrace](../toolchain/reciprocity/meta/invert-s-trace.goal) records
+the heaps and budgets across the calls.
+[SzBranch](../toolchain/reciprocity/meta/invert-s-branch.proof)
+uses the saved product fields, comparison, actual replacement tree
+and physical write at offset six. The proof derives reachability,
+inference, declarative typing and semantic membership. It depends
+on the covered head paths, syntax of cached types, a trace contract
+for positive comparisons and the stated heap and model invariants.
+
+[TzSound](../toolchain/reciprocity/meta/invert-t-sound.goal) proves
+the same synthesis judgments for projected comparisons returning
+true on identical handles or identical weak heads after bypassing
+the speculative loop. The `equal` mode of `headread` checks the
+wrapper, comparison prefix and both head calls.
+[TzEquality](../toolchain/reciprocity/meta/invert-t-equality.proof)
+derives the comparison contract on these paths. The proof covers
+exhaustion at zero and a direct success at one budget unit.
+The kernel tests cover the depth boundary, two cached heads,
+unequal sorts and two nested application misses.
+
+[UzSound](../toolchain/reciprocity/meta/invert-u-sound.goal) extends
+the synthesis result to recursive comparison of distinct application
+heads. The `structural` mode of `headread` follows the generated C
+through the APP return. [UzTrace](../toolchain/reciprocity/meta/invert-u-trace.goal)
+identifies the heap and budget used for each child call.
+[UzMoved](../toolchain/reciprocity/meta/invert-u-moved.goal) reconstructs
+the application using the first field from before comparison of the
+functions and the second field from afterward.
+[UzEquality](../toolchain/reciprocity/meta/invert-u-equality.goal)
+derives the comparison contract by induction. The statement retains
+the covered head paths and requires syntax and tag separation for
+compact APP keys. A kernel test checks a delayed argument, a mismatch
+and the exact budget boundary after caching the heads.
+
+[VzSound](../toolchain/reciprocity/meta/invert-v-sound.goal) admits
+cold neutral APP heads in synthesis and comparison. The `neutral`
+reader follows the node call, immediate non-APP exits from both
+spine lookups and the memo write. [VzTrace](../toolchain/reciprocity/meta/invert-v-trace.goal)
+uses the returned function and the original argument.
+[VzPublish](../toolchain/reciprocity/meta/invert-v-publish.proof)
+derives the reduction licensing the write, assuming the heap path,
+safety and live compact row in [VzBuild](../toolchain/reciprocity/meta/invert-v-build.proof).
+
+[WzSound](../toolchain/reciprocity/meta/invert-w-sound.goal) derives
+that constructor contract for a bucket scan or insertion.
+[WzNode](../toolchain/reciprocity/meta/invert-w-node.proof) derives
+the heap path and the returned key in both cases.
+[WzObserved](../toolchain/reciprocity/meta/invert-w-observed.goal)
+also preserves valid bucket pointers. The kernel test exhausts the
+budget before insertion, retries and checks both allocation and reuse.
+
+[XzSound](../toolchain/reciprocity/meta/invert-x-sound.goal) extends
+the application synthesis result to the speculative comparison loops.
+The `speculate` mode of [headread](../toolchain/reciprocity/headread.mkt)
+checks the generated comparison and projects six operands.
+[XzMeet](../toolchain/reciprocity/meta/invert-x-meet.proof) recovers
+a shared function from the bounded scan.
+[XzLoopSafe](../toolchain/reciprocity/meta/invert-x-loop.goal) proves
+preservation for either outcome of the argument walk and comparison
+when the walk succeeds. A failed child can have updated the heap.
+[XzCheck](../toolchain/reciprocity/meta/invert-x-check.proof) uses
+that heap and the remaining budget for ordinary conversion.
+[XzEquality](../toolchain/reciprocity/meta/invert-x-equality.goal)
+handles recursive comparisons at varying depths and try counts.
+The kernel tests cover sixteen versus seventeen applications and a
+constant function applied to different arguments. Production execution
+still has to supply the projected traces and heap invariants.
+
+[YzSound](../toolchain/reciprocity/meta/invert-y-sound.goal) adds
+the PI and LAM comparison branch for identical opened handles.
+[YzOpenBoth](../toolchain/reciprocity/meta/invert-y-open.proof) carries
+the first opening across the second. With strict identifier bounds,
+[YzInjective](../toolchain/reciprocity/meta/invert-y-injective.proof)
+recovers the original bodies by deterministic closing.
+[YzResult](../toolchain/reciprocity/meta/invert-y-result.goal) combines
+this with recursive domain comparison. The kernel test measures both
+tags, checks the fresh row and tests a disagreement on the bodies.
+
+[ZzSound](../toolchain/reciprocity/meta/invert-z-sound.goal) obtains
+the fresh-call contract from the generated counter operations and
+an observed LOCAL bucket lookup or append.
+[ZzStep](../toolchain/reciprocity/meta/invert-z-step.goal) proves the
+increment fits and identifies the type, serial, heap and budget used
+in the node call. [ZzFresh](../toolchain/reciprocity/meta/invert-z-fresh.goal)
+uses the old occurrence bound and the free-name metadata to show
+the serial is strictly newer than every previously seen name.
+[ZaSound](../toolchain/reciprocity/meta/invert-za-sound.goal) derives
+that bound from the [history of the arena](../toolchain/reciprocity/meta/invert-za-counter.goal).
+The history separates a completed increment from the later allocation.
+An unsuccessful allocation may leave the serial consumed.
+
+[ZbSound](../toolchain/reciprocity/meta/invert-zb-sound.goal)
+constructs the history from vector initialization, edits to compact
+rows, checked counter updates and observed bucket calls.
+[ZbExtend](../toolchain/reciprocity/meta/invert-zb-extend.goal)
+recovers the counter update from a completed fresh call. Given the
+table and operand conditions, [ZbAction](../toolchain/reciprocity/meta/invert-zb-action.goal)
+derives either unchanged live keys or a new row and its operands,
+reading the three key fields at the resulting vector base.
+
+[ZcSound](../toolchain/reciprocity/meta/invert-zc-sound.goal) uses
+one bucket slice throughout the history. [ZcHistory](../toolchain/reciprocity/meta/invert-zc-history.goal)
+derives the incoming table and carries it through each operation.
+[ZcExec](../toolchain/reciprocity/meta/invert-zc-exec.goal) connects
+the budget decrement, index arithmetic, scan and checked publication
+to an in-range bucket call. The `bucket` mode of the
+[node reader](../toolchain/reciprocity/nodestore.mkt) projects the
+tag and both operands and checks the literals in the generated C.
+
+[ZdFamily](../toolchain/reciprocity/meta/invert-zd-family.goal)
+constructs a decoder for all safe heaps with those physical
+histories. The row count bounds the necessary depth. The machine
+word limit and the round trips of indices inside the buffer bound
+that count. [ZdSound](../toolchain/reciprocity/meta/invert-zd-sound.goal)
+returns the decoder with the typing and membership results, given
+the remaining contracts for any decoder satisfying the equations.
+
+[ZeSound](../toolchain/reciprocity/meta/invert-ze-sound.goal)
+discharges the binary allocation contract for these application
+trees. [ZeGate](../toolchain/reciprocity/meta/invert-ze-gate.goal)
+identifies the three raw fields on both a hit and an insertion.
+[ZeAlloc](../toolchain/reciprocity/meta/invert-ze-alloc.goal) connects
+those fields to the returned fork using the physical layout and
+stability of old syntax.
+
+[ZfSound](../toolchain/reciprocity/meta/invert-zf-sound.goal) derives
+`SzRows` for these trees. [ZfDomain](../toolchain/reciprocity/meta/invert-zf-domain.goal)
+classifies every live handle as zero or syntax using the keys of
+issued nodes. [ZfHistory](../toolchain/reciprocity/meta/invert-zf-history.goal)
+preserves live syntax targets through both memo writes, allocation,
+reuse and counter changes. A bounded representation write may clear
+a slot even though successful synthesis excludes a zero result.
+[ZfRead](../toolchain/reciprocity/meta/invert-zf-read.goal) connects
+that invariant to the read of column six. Cache coherence still
+supplies the typing judgment.
+
+[ZgProjection](../toolchain/reciprocity/meta/invert-zg-projection.goal)
+derives the constructor premise of `ZfSound` given successful calls of
+`ZgNode`. The `walk` mode of the [node reader](../toolchain/reciprocity/nodestore.mkt)
+projects the short-circuit comparisons and the link read.
+[ZgDecision](../toolchain/reciprocity/meta/invert-zg-decision.goal)
+identifies the first matching handle or proves the search reached
+zero with no match. [ZgPushed](../toolchain/reciprocity/meta/invert-zg-push.goal)
+connects the second bucket read, reserved buffer, eight stores,
+disjoint data writes and publication to insertion.
+[ZgExec](../toolchain/reciprocity/meta/invert-zg-exec.goal) recovers
+the budget debit, bounded bucket index and constructor call.
+
+[ZhNode](../toolchain/reciprocity/meta/invert-zh-node.goal) constructs
+a successful projected call and its `ExCall` when the chosen bucket
+is empty and the allocation has room. It starts with the checked
+budget and hash calculation, layout and safety premises, metadata
+and bounds. [ZhEight](../toolchain/reciprocity/meta/invert-zh-eight.goal)
+derives all eight row stores and the confinement of heap writes from
+one sequence. [ZhPush](../toolchain/reciprocity/meta/invert-zh-push.goal)
+connects these writes to the second read, publication and preservation
+of the counter.
+
+[ZiSound](../toolchain/reciprocity/meta/invert-zi-sound.goal) specializes
+the application proof to finite hit and miss paths, buffer reuse,
+growth in place or a moved array, and the physical writes.
+[ZiCopied](../toolchain/reciprocity/meta/invert-zi-copy.goal) derives
+prefix agreement and confinement of writes from the same forward
+copy. [ZiLayout](../toolchain/reciprocity/meta/invert-zi-layout.goal)
+derives the layout before publication from the published heap's frame.
+[ZjSound](../toolchain/reciprocity/meta/invert-zj-sound.goal) additionally
+requires the metadata computations to run before publication.
+[ZjPosted](../toolchain/reciprocity/meta/invert-zj-posted.goal) relates
+the checked maxima and binder decrement to the actual stored fields.
+The constructor in this theorem supplies the projection, safety
+contracts and fresh-counter preservation used by the application
+proof. Its miss case still requires safety, the incremented count
+and address agreement at the resulting heap.
+
+[ZkSound](../toolchain/reciprocity/meta/invert-zk-sound.goal) defines
+the heap predicate by finite reachability from a single initial heap.
+[ZkSeed](../toolchain/reciprocity/meta/invert-zk-seed.goal) constructs
+the initialization witness from the observed zeroed arrays, row count,
+counter and bounds, using the frame at that heap.
+[ZkHistory](../toolchain/reciprocity/meta/invert-zk-history.goal)
+derives the prerequisite histories by induction.
+[ZkContracts](../toolchain/reciprocity/meta/invert-zk-contracts.goal)
+derives reachability of the published heap from the node call and
+its input witnesses. [ZkRooms](../toolchain/reciprocity/meta/invert-zk-memo.goal)
+and [ZkSlot](../toolchain/reciprocity/meta/invert-zk-counter.goal)
+cover the two memo writes and the checked counter increment.
+The frame, interpretation and separation laws must still hold for
+all heaps generated this way.
+
+[ZlSound](../toolchain/reciprocity/meta/invert-zl-sound.goal) uses
+the capacity selected at reserve and the base, length and capacity
+carried by the eight pushes. [ZlValid](../toolchain/reciprocity/meta/invert-zl-valid.goal)
+proves the capacity invariant at every reached heap by induction
+from one initial bound. [ZlLayout](../toolchain/reciprocity/meta/invert-zl-layout.goal)
+derives the successor row count and agreement of all live addresses
+using the frame and the observed descriptor at publication.
+[ZmSound](../toolchain/reciprocity/meta/invert-zm-sound.goal) derives
+the initial vector state from the projected execution of `initialize`.
+[ZmReady](../toolchain/reciprocity/meta/invert-zm-init.goal) relates
+the two output lengths and the actual capacity to the requested sizes,
+then proves every initialized cell is zero. It requires bounded reads
+of both output arrays, agreement with the data vector's descriptor
+and the initial counter observation on the same heap.
+[ZnSound](../toolchain/reciprocity/meta/invert-zn-sound.goal) derives
+both read laws and the counter value from the projected constructor,
+reserves and pushes. [ZnKeep](../toolchain/reciprocity/meta/invert-zn-keep.goal)
+proves the data fill leaves the completed bucket array intact.
+[ZoSound](../toolchain/reciprocity/meta/invert-zo-sound.goal) uses
+the largest bucket head to index an allocation history for one run.
+[ZoEntry](../toolchain/reciprocity/meta/invert-zo-entry.goal) obtains
+the initial observation from the sentinel allocation and the disjoint
+slices. Ordinary writes preserve the index. This yields the length,
+capacity and address laws. The dependent arena interpretation gives
+its auxiliary proof-status flag the constant value `McEmpty`.
+[ZpSound](../toolchain/reciprocity/meta/invert-zp-sound.goal)
+uses the history before synthesis to derive reachability of the input
+heap. Each [constructor path](../toolchain/reciprocity/meta/invert-zp-op.proof)
+records a hit or an insertion, with a reservation and a computation
+of the metadata on the insertion path. [ZpCommit](../toolchain/reciprocity/meta/invert-zp-commit.goal)
+derives the published descriptor and the next capacity and length
+invariant. [ZpReach](../toolchain/reciprocity/meta/invert-zp-reachable.goal)
+replays these paths through memo and counter updates.
+[ZqSound](../toolchain/reciprocity/meta/invert-zq-sound.goal)
+uses the same constructor paths throughout the recursive operations
+of synthesis. [ZqState](../toolchain/reciprocity/meta/invert-zq-state.goal)
+keeps the invariant on exactly the heaps they reach.
+[ZqLift](../toolchain/reciprocity/meta/invert-zq-lift.goal) recovers
+the capacity bound and publication for each call. The allocator bound
+is derived from initialization.
+[ZrSound](../toolchain/reciprocity/meta/invert-zr-sound.goal)
+uses a single successful metadata computation on the reserved buffer.
+[ZrMeta](../toolchain/reciprocity/meta/invert-zr-meta.goal) derives
+the continuation property from that run. [ZrPosted](../toolchain/reciprocity/meta/invert-zr-post.goal)
+connects the computed fields to the old link, eight pushes and bucket
+write. [ZrProject](../toolchain/reciprocity/meta/invert-zr-op.goal)
+recovers the constructor path with the original heap and result.
+
+[LzSound](../toolchain/reciprocity/meta/invert-l-sound.goal) covers
+the projected closing call and PI construction in lambda synthesis.
+[LzWalk](../toolchain/reciprocity/meta/invert-l-walk.proof) derives
+the closing traversal from a successful call tree.
+[LzPi](../toolchain/reciprocity/meta/invert-l-pi.proof) identifies
+the returned type using the stored PI row. Given the arena contracts,
+domain and local body judgments and model assumptions, the proof
+derives reachability, inference, declarative typing and membership.
+[LzUndo](../toolchain/reciprocity/meta/invert-l-undo.goal) proves that
+closing and reopening with the same local recovers the syntax tree.
+
+[MzSound](../toolchain/reciprocity/meta/invert-m-sound.goal) connects
+the projected body opening to the closing call and the returned PI.
+It derives closedness of the domain from its row and uses the
+[recursive inference](../toolchain/reciprocity/meta/invert-m-family.proof)
+under a fresh local. [MzClosed](../toolchain/reciprocity/meta/invert-m-exact.proof)
+proves that changing just that local's value preserves the quoted
+closed type. [MzAcross](../toolchain/reciprocity/meta/invert-m-across.proof)
+uses this to derive the shared codomain required by the lambda rule.
+[MzComputed](../toolchain/reciprocity/meta/invert-m-computed.goal)
+derives the identity lambda's body typing and constructs the opening
+and closing operations from their field and budget premises. It
+proves that the PI handle decodes to `KPi A A` and that `KLam A KTop`
+has this type and belongs to its interpretation.
 
 The first open steps are constructing `HkMain` with the
-[registration trace](../toolchain/reciprocity/meta/invert-f-loaded.proof),
+[registration trace](../toolchain/reciprocity/meta/invert-h-adapt.proof),
 subsequent [bucket log](../toolchain/reciprocity/meta/invert-e-log.proof)
 and [command callback](../toolchain/reciprocity/meta/invert-f-visible.proof)
 from execution. Establish
 bucket indices, child liveness, the executed comparisons and link
 reads, metadata, reservation, the pushes and bucket publication.
 Establish the reserved word vectors and their mapping to syntax
-memory, the parser, synthesis and head observations of each
-[`FxCall`](../toolchain/reciprocity/meta/invert-f-step.proof),
+memory, the parser, synthesis and sort traces of each
+[`HzCall`](../toolchain/reciprocity/meta/invert-h-register.proof),
 and the transitions of `declaration` at the generated
-call sites. Connect executed reads to the same vector throughout
+call sites. Prove syntax of the input row on a hit, the input tag and
+bucket preservation on a direct miss, and construct the `NzSound`
+and `MzSound` execution trees and their heap, quotation and node
+allocation premises. Derive the domain sort, fresh local, decoder
+family and recursive body inference in `MzFamily` from execution.
+Derive the argument premise of `NzDemand` from the actual inference
+and checking traces. Extend
+`YzEquality` to distinct opened handles under PI and LAM binders.
+Establish `ZoInit` from the actual constructor, reserves and writes.
+Supply the maximum scan and allocation history for the executed calls.
+Establish `ZkReach` at each synthesis input. Prove separation of the
+data, scalar and bucket addresses, liveness at writes, the frame with
+the empty auxiliary flag, older dependencies and the syntax of each issued key.
+Prove counter isolation, the LOCAL key and leaf
+interpretation, tree stability, the body-field law `YzRight` and the metadata and
+quotation laws `LzFree` and `MzRead` from production operations.
+Derive APP syntax and tag separation from
+the concrete rows. Extend the synthesis induction beyond
+hits and APP misses, and build its tree from production execution.
+Derive the constructor's finite paths and metadata commands from
+the generated operations. Connect the cutoff, capacity choice,
+post-call vector fields and copied prefix to actual allocation.
+Construct the input history and the recursive call tree from a single
+execution. Supply the runs of `ZrPush` for the inserted rows, prove
+the allocator's disjointness and supply the row-count function,
+addresses and capacities for the same execution.
+Prove the published layout and initial cache coherence.
+Establish the word round trip, tag and sentinel interpretations,
+and the decoder-dependent premises of `ZrSound`. Cover longer spines,
+successor, projections, eliminators and natural recursion in `head`.
+Connect executed reads to the same vector throughout
 registration and command processing. Connect the production C
 execution to the [projected commands](../toolchain/reciprocity/meta/invert-c-machine.proof)
 and cover the remaining dispatch arms. Prove the raw arena layout,
@@ -273,7 +653,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ```
 
-Normal and sanitizer replay each checked 3,041 theorems with 1,851
+Normal and sanitizer replay each checked 3,750 theorems with 2,560
 required conclusions. The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 lists the staged runs.
 The first six covered 474 controls through `NvStable`. The next six added
@@ -305,16 +685,176 @@ changed projections and conclusions ran against the full input at
 their respective stages. The eight further registration and command
 stages added 79 mutations with their dependencies. Four more tests
 changed the required membership, typing, plain endpoint and certificate
-boundaries on the complete input. The staged total is 1,273 per build.
+boundaries on the complete input. The two rule prefix stages replayed the
+full input and checked 13 mutations of the rule prefix and its use
+with the relevant dependencies. Seven head and sort stages replayed
+the full positive input and checked 72 proof mutations with their
+dependencies. The reader refused 35 C edits. Ten operand changes
+failed at `HzCode` on the complete projection-stage input. Five more
+tests changed only the required level, command endpoints, typing
+and membership on the full head and sort input. Recursive head and
+replacement added 122 proof mutations replayed with their dependencies,
+69 reader refusals and 21 projected operand changes. All 45 prior
+generated head controls were repeated. Six more controls changed
+only required conclusions on the complete input. The closing and
+lambda stages repeated all 135 generated head controls and added
+29 reader refusals, seven changed operands rejected at `LzCode`
+and 42 proof mutations with their dependencies. Both stages replayed
+the complete positive input. Three more tests changed only the
+required typing, membership and reopened syntax on the full input.
+The valuation proofs added 43 proof mutations with their dependencies
+and three changes to required conclusions on the complete input.
+The identity case added 20 proof mutations with their dependencies
+and three changes to required conclusions on the complete input.
+The beta and identity application stages added 29 generated C
+controls, 124 proof edits checked with their dependencies and six
+conclusion changes on complete inputs. Both builds repeated all
+171 earlier head reader controls. The sort application added 61 proof
+mutations with their dependencies and three full-input conclusion
+changes. The argument memo proof added 34 proof mutations and
+three full-input conclusion changes. The recursive synthesis stages
+repeated 200 earlier head reader and 78 earlier primitive reader
+cases. They added 51 generated C controls, 111 proof mutations with
+their dependencies and ten full-input conclusion changes.
+The comparison stages repeated the 239 previous head reader cases
+and added 39 generated C controls, 37 proof mutations and six
+full-input conclusion changes. Structural APP comparison repeated
+the 278 earlier head reader cases and added 42 generated C controls,
+72 proof edits and seven changes to the complete set of conclusions.
+The neutral case repeated all 320 earlier head reader controls and
+added 38 generated C controls, 44 proof edits and six conclusion
+changes. Bucket lookup and insertion added 20 proof edits and six
+conclusion changes. The speculative comparison stages repeated 358
+earlier reader controls and added 52 reader refusals, six changed
+projections rejected at `XzCode`, 138 proof edits with their dependencies
+and eight full-input conclusion changes. Binder comparison added 54
+proof edits and seven full-input conclusion changes. Counter and LOCAL
+allocation repeated 416 reader cases and added 19 reader refusals,
+one changed projection, 50 proof edits and eight conclusion changes.
+Arena histories and their construction from physical operations
+each added 39 proof edits and seven conclusion changes. The bucket
+stage repeated the 19 earlier node reader controls and added 19 reader
+refusals, three projected operand swaps, 56 proof edits with their
+dependencies and eight full-input conclusion changes. The common
+decoder added 46 proof edits and eight full-input conclusion changes.
+Binary allocation added 36 proof edits and seven full-input
+conclusion changes. Both builds rejected the 76 type-cache proof
+edits with their dependencies and ten conclusion changes against
+the full book. The traversal stage repeated all 41 prior node reader
+cases and added 12 reader refusals, three changed projections,
+69 proof edits and 14 changed conclusions. The new proof and conclusion
+controls ran on dependency closures. The eight-write construction
+added 41 proof edits and 11 changed conclusions on dependency
+closures. Both builds also rejected the changed `ZhNode` return
+budget on the full book. The forward scan proofs added 57 proof
+edits and 22 conclusion changes. Metadata added 36 proof edits,
+12 conclusion changes and 12 reader refusals. These used checked
+dependency closures and both builds repeated the 56 earlier node
+reader cases. Both also rejected reversed semantic membership at
+`ZjSound` on the full book. Reachability added 48 proof edits
+and 19 changed conclusions. The vector descriptor proofs added
+52 edits and 19 changed conclusions. The initialization proofs
+added 15 edits and six changed conclusions. The physical writes added
+37 proof edits, 13 changed conclusions and 12 generated C cases.
+The maximum and descriptor proofs added 39 proof edits and 17 changed
+conclusions. Constructor histories added 46 proof edits and 18 changed
+conclusions. The recursive constructor paths added 25 proof edits
+and six changed conclusions. Counting each case once gives a staged total of 3,890
+per build.
 The independent checker exhausted its budget on the 2,844-theorem
 input. Enlarging its term table reduced collision scans while
 preserving the fuel, depth and node limits. Both rebuilt checkers
 replayed all derivations and required conclusions, the 28 logic
 controls, 64 earlier primitive reader cases and 61 new refusals.
 The other earlier refusals were checked at their respective stages.
-Rerunning the source and generated C readers in both builds produced
-the same 4,159,798-byte input. A separately rebuilt normal checker
-accepted that input too.
+At 3,187 theorems the independent checker reached the four million
+term limit. Releasing proof temporaries after successful comparisons
+reduced peak term storage on the 3,174-theorem input from 23,997,894
+to 1,291,464 words with the same limits. Both rebuilt checkers passed
+the statement, collision, cache and fuel tests, the 28 logic controls
+and all four complete inputs from 3,174 through 3,197 theorems.
+Rerunning the source and generated C readers in both builds and
+appending the identity proofs produced the same 4,597,923-byte input.
+A separately rebuilt normal checker
+accepted that input too. Reassembling all reader outputs for the
+beta proof and adding the computed example yielded the same
+4,728,507 bytes in both builds. The separate normal rebuild replayed
+that input and the 4,776,259-byte sort instance. The new identity
+test preserved all source and generated C projections.
+The memo and recursive synthesis inputs were 4,804,906 and
+4,922,552 bytes respectively. The early comparison input was 4,956,591
+bytes. Structural APP comparison extended it to 5,030,325 bytes.
+Neutral reduction and the bucket proofs extended it to 5,075,036
+and 5,097,883 bytes respectively. Speculative comparison extended
+the input to 5,266,691 bytes. Direct comparison of opened binders
+extended it to 5,359,212 bytes. The counter proof extended the input
+to 5,416,971 bytes and exhausted the 200,000,000-unit budget in
+the last conclusion. Memoizing substitutions and weakenings with
+exact keys and invalidation before term reuse brought this input
+to 160,909,353 units. The arena history input used 168,649,210
+units at 5,465,020 bytes. The physical operations extended this to
+5,517,679 bytes and 176,564,011 units. The bucket proof used
+185,486,981 units on 5,586,785 bytes. The common decoder used
+193,368,426 units on 5,640,194 bytes. Both builds repeated the
+28 logic controls and checked the six inputs from binder comparison
+through the common decoder with the same resource limits. Including
+depth in walk cache placement and using 1,048,573 term slots reduced
+the last input to 178,984,810 units. Both rebuilt checkers repeated
+those inputs, the logic controls, the 41 node reader cases, 102 proof
+edits and 16 conclusion changes. The readers reproduced identical
+inputs in both builds. Appending the binary allocation proofs to
+each book gave 5,690,485 bytes and consumed 186,760,459 units in
+the instrumented ordinary checker. Appending the type-cache
+proofs gave identical 5,789,116-byte books in both builds.
+The separate ordinary rebuild accepted the same input.
+The instrumented replay used 195,054,284 of 200,000,000 units.
+The traversal proofs extended this to 5,871,792 bytes and
+197,067,071 units. The eight-write construction extended the book
+to 5,908,611 bytes and 197,705,589 units. The ordinary, sanitizer
+and independent ordinary replays accepted both books.
+Extending the charged traversal cache to variables and spreading
+262,144 entries across recursion depths reduced the charge on the
+same eight-write input to 184,888,954. The proof rules and limits
+are unchanged. The rebuilt checkers repeated the logic controls and
+135 traversal and eight-write proof and conclusion mutations.
+The forward scan book used 6,023,488 bytes and 196,348,624 units.
+The metadata book used 6,094,067 bytes and 199,048,105 units.
+Using congruence for applications of an identical function reduced
+the charge on that same input to 180,323,151. The 6,170,462-byte
+reachability book used 181,574,132 of the 200,000,000 units.
+Both rebuilds and a separate ordinary build accepted it. The two
+rebuilds and the previous comparison code agreed on all 67 new
+refusals in five dependency groups. Both rebuilds also rejected
+the reversed typing judgment at `ZkSound` on the full input.
+The vector book used 182,760,005 units on 6,243,967 bytes. Both builds
+rejected reversed membership at `ZlSound` on that input. The
+initialization book used 182,935,007 units on 6,267,619 bytes.
+Both builds rejected reversed typing at `ZmSound` on that full input.
+The 92 new vector and initialization changes used seven checked
+dependency groups. Both builds gave matching refusal traces.
+The physical writes used 183,193,735 units on 6,311,304 bytes.
+The allocation history used 183,722,170 units on 6,364,922 bytes.
+Both builds and a separate ordinary build accepted both complete
+inputs. The two builds repeated all 30 earlier initializer controls
+and checked the 118 new cases in stages. Both also rejected reversed
+membership at `ZnSound` and reversed typing at `ZoSound` on their
+respective complete inputs.
+The constructor history book used 184,487,356 units on 6,442,314
+bytes. Both builds and a separate ordinary build accepted it.
+The two builds agreed on all 64 new refusals in seven checked
+dependency groups and rejected reversed membership at `ZpSound`
+on the complete input.
+The recursive constructor book used 185,469,507 units on 6,484,614
+bytes. Both builds and a separate ordinary build accepted it. The
+two builds agreed on 31 new refusals in five checked dependency
+groups and rejected reversed membership at `ZqSound` on the full input.
+The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
+gives the comparison on the same input and the scope of staged tests.
+Both dependent builds verified
+1,506 theorems, 708 definitions and 35 required conclusions.
+For the head and sort stages, rebuilding the
+dependent kernel from the hash-checked snapshot reproduced the
+earlier generated C in both builds.
 The separate dependent tests rejected 68 invalid certificates and six
 invalid plain streams. Both builds accepted a theorem padded to exactly
 33,554,432 bytes, rejected one extra space and distinguished a closed
@@ -846,17 +1386,18 @@ replayed 217 of 217 source obligations and the
 [pixel generator](../examples/metal-map/data/src/main.mkt) replayed 320 of 320
 with `makoto-linear/4`. Neither package has an open source obligation.
 The contracts cover the first matching byte slice, size bounds and error
-paths. The [generator tests](../crates/kamotsu/tests/services_std/generators.rs)
+paths. The [generator tests](../toolchain/package-tests/service-generators.sh)
 separately compare all seven output files with the original Python fixtures.
 These checks cover the fixed inputs. The source proofs do not establish
 equivalence to Python or correctness of the native backend.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 for pkg in examples/learn-function-table/fixture examples/metal-map/data; do
-    target/release/kamotsu --package "$pkg" test --native
+    target/makoto/bin/kamotsu --package "$pkg" test --native
 done
-cargo test --release --locked --offline -p kamotsu --test services_std generators -- --include-ignored
+sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu service-generators
 ```
 
 ### Graph benchmarks in Makoto
@@ -879,12 +1420,13 @@ replayed 1,284 of 1,284 source obligations. Neither build
 had open source obligations. The count varies with the selected
 implementation. The contracts do not establish the accuracy
 of the host clock or the correctness of the statistics. The
-[regression test](../crates/kamotsu/tests/services_std/graph_bench.rs)
+[regression test](../toolchain/package-tests/service-graph-bench.sh)
 checks fixed workloads and recomputes the medians from the raw samples.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
-tools="${CARGO_TARGET_DIR:-target}/release"
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+tools=target/makoto/bin
 out=$(mktemp -d)
 "$tools/kamotsu" --package examples/learn-function-table/bench test --native
 run_graph_benchmark() {
@@ -900,7 +1442,7 @@ for suite in custom-stop function-graph generalize-graph; do
     run_graph_benchmark "$suite" "$suite-all" --all-inputs
 done
 run_graph_benchmark function-graph graph-failures --failures
-cargo test --release --locked --offline -p kamotsu --test services_std graph_bench -- --include-ignored
+sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu service-graph-bench
 ```
 
 ### Remaining benchmark drivers
@@ -933,8 +1475,9 @@ checks](../formal/native/README.md). [Qualification limits](arm64-qualification-
 and the [source soundness audit](native-proof-soundness.md) still apply.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
-export PATH="$PWD/target/release:$PATH"
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export PATH="$PWD/target/makoto/bin:$PATH"
 tools/bench/check.sh
 for pkg in tools/bench examples/learn-minimize/scaling/bench formal/native/release/bench; do
     kamotsu --package "$pkg" test --native
@@ -1049,7 +1592,7 @@ inputs and run external compilers in disposable directories. The Lean checks
 require the pinned toolchain. Run the image checks on Darwin ARM64.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 formal/ledger/check.sh
 formal/native/image/test.sh
 formal/native/benchmark_result_tests.sh
@@ -1131,8 +1674,8 @@ three-library source tree. The native host checks use jq and shasum.
 Run the following from the repository root on Darwin ARM64.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
-export PATH="$PWD/target/release:$PATH"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
+export PATH="$PWD/target/makoto/bin:$PATH"
 formal/native/diagnostics/test.sh
 formal/native/batch_controls/test.sh
 formal/native/portable_goals/test.sh
@@ -1146,8 +1689,8 @@ formal/lean/audit/NativeProof/probes/test.sh
 bash formal/lean/audit/NativeProof/runner/test.sh
 formal/lean/tests/check_tokens.sh
 formal/lean/audit/parallel_dispatch.sh
-formal/lean/audit/parallel_guards.sh --makotoc "$PWD/target/release/makotoc"
-formal/lean/audit/parallel_lanes.sh --makotoc "$PWD/target/release/makotoc"
+formal/lean/audit/parallel_guards.sh --makotoc "$PWD/target/makoto/bin/makotoc"
+formal/lean/audit/parallel_lanes.sh --makotoc "$PWD/target/makoto/bin/makotoc"
 for probe in frame_checksum ground_package norito_radix; do
     sh "formal/lean/audit/NativeProof/$probe.sh" --package "$norito"
 done
@@ -1237,8 +1780,8 @@ The image SHA-256 is `7d46fe7a4e7144d98399eb103f6a0c0c2c9e2b92cea69ee861d52e2e8c
 The reconciliation image is a separate input.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
-export PATH="$PWD/target/release:$PATH"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
+export PATH="$PWD/target/makoto/bin:$PATH"
 formal/native/unit_proofs/test.sh
 formal/native/timings/test.sh
 formal/native/reconciliation/projection/test.sh
@@ -1263,7 +1806,7 @@ formal/lean/tests/check_tokens.sh
 The [S1 renderer](../formal/lean/audit/S1/render/README.md) reproduced
 83 Lean files, 138 module names, 3,314 baseline conclusions and 546
 control conclusions. The compiler matched 729 loan cases. Passing the
-compiled [drop observer](../formal/lean/audit/S1/drop_matrix.rs) to
+compiled [drop observer](../formal/lean/audit/S1/observers/drops.mkt) to
 `render/matrix/test.sh` also checked all 1,104 drop decisions. The
 [NativeProof commands](../formal/lean/audit/NativeProof/observer/README.md)
 exercise 14 compiled checks and the comparison-case helper. The two
@@ -2594,7 +3137,8 @@ files in a staged build. A changed package must identify the changed
 field. An extra top-level table must trigger the separate schema error.
 Swapping the two messages fails the control. Run
 `sh formal/native/binding_controls/run.sh` and
-`sh formal/native/binding_controls/test.sh` with Kamotsu on the path. The [copy rule](../formal/native/copy_loop/src/main.mkt)
+`sh formal/native/binding_controls/test.sh` with `KAMOTSU` set to
+`target/makoto/bin/kamotsu`. The [copy rule](../formal/native/copy_loop/src/main.mkt)
 matched 459 acceptances and 342 refusals. For 36 malformed inputs the
 native reader returned an ordinary error in place of a host exception.
 The checked, optimized and archived image runs reproduced all three
@@ -2639,7 +3183,7 @@ Use a Kamotsu built from the checkout. These commands use test fixtures
 and do not need a signing key, a Windows host or a captured execution.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 for p in saniwa/scalar_checks windows/build_identity windows/receipt_checks \
          reconciliation/simd_trials reconciliation/trajectory_sources reconciliation/trajectory_checks \
          reconciliation/a32_reader
@@ -2719,7 +3263,7 @@ tests use synthetic data. The last command needs the C output of the
 table example.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 d=formal/native/reconciliation
 for p in trajectory_blocks trajectory_pages trajectory_sources trajectory_checks effect_flow word_checks
 do
@@ -2768,7 +3312,7 @@ The seed kernel control needs RetailDraw.olean built from this checkout.
 The archived Sail controls additionally need MAKOTO_SAIL_SEGMENTS.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 d=formal/native/reconciliation
 for p in boot_monitor retail_trace segment_frames seed_chunks effect_scope effect_bounds effect_terms
 do
@@ -2832,7 +3376,7 @@ the measured binaries. The optional projection, kernel and recorder runs
 below need trusted local imports or the matching qualification archive.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 d=formal/native/reconciliation
 for p in column_controls count_projection kernel_bundle recorder_checks decode_programs
 do
@@ -2843,7 +3387,6 @@ do
   sh "formal/native/release/$p/test.sh"
 done
 bash formal/lean/audit/NativeProof/evidence_read.sh
-bash formal/lean/audit/NativeProof/serde_certificate.sh --mutations
 sh "$d/branch_readback/test.sh"
 sh "$d/regenerated_controls.sh" --controls
 sh "$d/column_tests.sh" --imports "$imports" --lean-bin "$leanbin" --output "$new_directory"
@@ -2902,7 +3445,7 @@ qualification packets. The last three checks need the matching local
 Sail archive and Arm source tree.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 d=formal/native/reconciliation
 for p in recording_manifest wrapper_trials sail_library body_programs
 do
@@ -2967,7 +3510,7 @@ Set `packet` as in the previous checkpoint for the full Arm input check.
 Use the pinned Lean and a Kamotsu built from this checkout.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 export MAKOTO_SAIL019="$packet/inputs/releases/sail-0.19.tbz"
 export MAKOTO_ARM94="$packet/inputs/new/arm-v9.4-a"
 export MAKOTO_ARM94_OLD="$packet/inputs/old/arm-v9.4-a"
@@ -3040,7 +3583,7 @@ Run with Kamotsu and Makotoc built from this checkout, Lean 4.30.0 and
 Clang. Use new directories for the recordings.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 w=$(mktemp -d)
 for p in windows/sdk_cases windows/tls_cases reconciliation/caller_consistency \
          reconciliation/wrapper_depth reconciliation/llvm_batch \
@@ -3115,8 +3658,8 @@ Use Kamotsu and Makotoc from this checkout, Lean 4.30.0 and a clean work
 directory. Run the standalone regressions at the repository root.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
-export PATH="$PWD/target/release:$PATH"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
+export PATH="$PWD/target/makoto/bin:$PATH"
 audit=formal/lean/audit/S1
 for package in s1_goals s1_calls s1_contracts s1_echo_rows \
     release/sha_ranks release/sha_loans release/guard_writes \
@@ -3221,7 +3764,7 @@ checks, set `p` to the absolute path of the extracted
 `qualification-semantics-20261222` directory.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/native/cooperative/test.sh
 sh formal/native/raw_runs/test.sh
 sh formal/native/reconciliation/packets/test.sh
@@ -3288,10 +3831,12 @@ root with Kamotsu built from this checkout and the Lean 4.30.0 tools.
 ```sh
 audit=formal/lean/audit/S1/data_full.sh
 work=$(mktemp -d)
-sh "$audit" --snapshot --work "$work/full" --jobs 2
-sh "$audit" --snapshot --archive "$work/full"
-sh formal/native/raw_runs/test.sh --snapshot "$work/full"
+sh "$audit" --work "$work/full" --jobs 2
+sh "$audit" --archive "$work/full"
 ```
+
+The driver now compares the Makoto interpreter with Lean. The numbers below
+are those of the interpreter in Rust at `7013f4fc`.
 
 At `7013f4fc` the new and old drivers produced the same 57,206 report
 bytes. All 37,756 runs of 72 programs matched across 72,683 ticks.
@@ -3301,8 +3846,9 @@ rejected 75,451 changed answers or inputs, 21 changed definitions, six
 interpreter edits and one exchange of switch arms. The four scalar
 interpreter edits produced the same 21, 2, 8 and 281 disagreements in
 both independent readers. The driver also matched 3,294 planted scalar
-changes and 15 refusals. The December 23 packet was unavailable. Its
-original digest remains required in the default mode.
+changes and 15 refusals. The December 23 packet was unavailable. The
+driver at that revision requires its original digest unless it gets the
+option `--snapshot`.
 
 The `raw_runs` release for this milestone replayed 5,111 obligations,
 passed 983 native examples and reproduced the executable and Ofuda in
@@ -3318,8 +3864,8 @@ The finite comparisons leave these obligations open.
 ```sh
 audit=formal/lean/audit/S1
 sh formal/native/raw_runs/test.sh
-sh "$audit/data_static.sh" --snapshot --work "$new" --jobs 2
-sh "$audit/data_static.sh" --snapshot --archive "$new"
+sh "$audit/data_static.sh" --work "$new" --jobs 2
+sh "$audit/data_static.sh" --archive "$new"
 ```
 
 Use a new directory for `new`. The [static check](../formal/lean/audit/S1/data_static.md)
@@ -3336,7 +3882,7 @@ Three disagreements remain about admission. Lean alone accepts
 the earlier spelling rules adds 39 Rust acceptances, with 91 ill-formed
 runs across 33 functions. The original December 23 report was unavailable.
 Its reproduction needs the matching source tree and the original digest.
-The separate snapshot is rejected under that digest.
+The driver at `7013f4fc` rejects the report of this run under that digest.
 
 ### Gate draw binding in Makoto (2026-12-28)
 
@@ -3365,12 +3911,12 @@ assumption and the possible all-zero stream remain open.
 audit=formal/lean/audit/S1
 sh formal/native/raw_runs/test.sh
 sh "$audit/data_cases/check.sh"
-sh "$audit/data_goal.sh" --snapshot --work /tmp/s1-goal --jobs 2
-sh "$audit/data_goal.sh" --snapshot --archive /tmp/s1-goal
+sh "$audit/data_goal.sh" --work /tmp/s1-goal --jobs 2
+sh "$audit/data_goal.sh" --archive /tmp/s1-goal
 for family in values loans slices vectors
 do
-  sh "$audit/data_call.sh" --snapshot --family "$family" --work "/tmp/s1-$family" --jobs 2
-  sh "$audit/data_call.sh" --snapshot --family "$family" --archive "/tmp/s1-$family"
+  sh "$audit/data_call.sh" --family "$family" --work "/tmp/s1-$family" --jobs 2
+  sh "$audit/data_call.sh" --family "$family" --archive "/tmp/s1-$family"
 done
 ```
 
@@ -3387,7 +3933,9 @@ Both implementations produced the same 428,769 report bytes, including
 the refusals for 85 proof edits and 38 changed generators. All 1,888
 generated files and 554 changed files agreed.
 
-The call snapshots use `99ee3e40` and the plan from `64e4720f`. Each
+The call snapshots use `99ee3e40` and the plan from `64e4720f`. With
+`--snapshot` the driver of the calls takes the programs of `99ee3e40` and
+has to reach the digest of that report. Each
 native report matched the independent validator on the same traces.
 The last column counts rejected proof, validator and observation edits
 in that order.
@@ -3658,14 +4206,14 @@ external solver assumptions as separate work.
 ### S1 program comparison and Core observations (2026-12-28)
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 audit=formal/lean/audit/S1
 sh formal/native/s1_comparison/test.sh
 sh formal/native/s1_goals/test.sh
-sh "$audit/real_goals.sh" --suite acceptance --makotoc target/release/makotoc \
+sh "$audit/real_goals.sh" --suite acceptance --makotoc target/makoto/bin/makotoc \
   --print-controls --declarations --require-all --work "$fresh/acceptance"
 sh "$audit/real_goals.sh" --suite libraries --libraries "$pins" \
-  --makotoc target/release/makotoc --work "$fresh/libraries"
+  --makotoc target/makoto/bin/makotoc --work "$fresh/libraries"
 sh "$audit/real_goals.sh" --suite windows-release --host-questions \
   --cores "$windows_inputs" --declarations --print-controls --work "$fresh/host"
 for check in core_decoder kernel_cases live_kernel scalar_sources historical_candidates; do
@@ -3896,7 +4444,7 @@ necessary to qualify the historical reports.
 ### Guarded data program generation (2026-12-28)
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/search/programs/test.sh
 sh formal/search/data_programs.sh 1
 bash formal/search/search.sh --compiler "$KAMOTSU" --family data --seeds 0 6
@@ -3916,7 +4464,7 @@ consecutive reference draws.
 ### Arithmetic program generation (2026-12-28)
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/search/programs/test.sh
 bash formal/search/search.sh --compiler "$KAMOTSU" --family arithmetic --seeds 0 6
 ```
@@ -3934,7 +4482,7 @@ bit widths 0 through 128.
 ### Contract program generation (2026-12-28)
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/search/programs/test.sh
 bash formal/search/search.sh --compiler "$KAMOTSU" --family contracts --seeds 0 6
 ```
@@ -3951,7 +4499,7 @@ and a subsequent fractional draw.
 ### Collection program generation and claim filtering (2026-12-28)
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/search/programs/test.sh
 bash formal/search/search.sh --compiler "$KAMOTSU" --family collections --seeds 0 6
 ```
@@ -3968,7 +4516,7 @@ reproduced its locked artifacts and passed all 882 native examples.
 ### Cold replay of archived S1 modules (2026-12-28)
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/native/s1_archive/test.sh
 sh formal/lean/audit/S1/render/test.sh
 ```
@@ -3993,9 +4541,9 @@ and rejects 166. No checker rule or production pin changed.
 ### Compiled-value program generation (2026-12-28)
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/search/programs/test.sh
-bash formal/search/search.sh --compiler "$KAMOTSU" --driver target/release/makotoc --family compiled --seeds 0 6
+bash formal/search/search.sh --compiler "$KAMOTSU" --driver target/makoto/bin/makotoc --family compiled --seeds 0 6
 ```
 
 The [compiled-value generator](../formal/search/programs/src/compiled.mkt)
@@ -4011,15 +4559,15 @@ and agreed with the interpreter on all 904 native examples.
 ### Native seeded searches and compiler controls
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
-export KAMOTSU="$PWD/target/release/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 bash formal/search/runner/test.sh
 sh formal/search/controls/test.sh
 for family in data arithmetic contracts collections
 do
   bash formal/search/search.sh --compiler "$KAMOTSU" --family "$family" --jobs 1 --limit 180 --seeds 0 6
 done
-bash formal/search/search.sh --compiler "$KAMOTSU" --driver target/release/makotoc \
+bash formal/search/search.sh --compiler "$KAMOTSU" --driver target/makoto/bin/makotoc \
   --family compiled --jobs 1 --limit 180 --seeds 0 6
 bash formal/search/controls.sh --work "$work/controls" --only narrow-group --step 6 --jobs 1
 ```
@@ -4045,7 +4593,7 @@ translation or code generation. It leaves their general correctness open.
 ### Native S1 transfer proof driver
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 audit=formal/lean/audit/S1
 sh formal/native/s1_transfer/test.sh
 sh "$audit/transfer_kernel.sh" --checked "$package" --work "$fresh" \
@@ -4071,7 +4619,7 @@ PE execution remain separate obligations.
 ### Linked encoder, Text and scalar progress checks
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 ENCODER_CALLS_CHECK_LEAN=1 sh formal/native/encoder_calls/test.sh
 TEXT_LOANS_CHECK_LEAN=1 sh formal/native/release/text_loans/test.sh
 sh formal/native/release/slot_claims/test.sh
@@ -4106,7 +4654,7 @@ complete release gate remain open here.
 ### Decoder, trajectory and regenerated branch controls
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 d=formal/native/reconciliation
 sh "$d/decoder_controls/test.sh"
 sh "$d/trajectory_checks/test.sh"
@@ -4133,7 +4681,7 @@ recordings were unavailable for these last two comparisons.
 ### Native S1 plans, Core obligations and nested loans
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 s=formal/lean/audit/S1
 bash "$s/check.sh" --release --drops-only
 bash "$s/check.sh" --release --task-rights --kamotsu "$KAMOTSU"
@@ -4190,7 +4738,7 @@ recording remains open.
 ### Native goal and compiler searches
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/search/goal_checks/test.sh
 sh formal/search/compiler_checks/test.sh
 bash formal/search/goals.sh --work "$work/goals" --seeds 0 2 --jobs 1 \
@@ -4250,7 +4798,7 @@ remain unsupported.
 ### Length reader and linked call sites
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 LENGTH_READ_CHECK_LEAN=1 sh formal/native/length_read/test.sh
 sh formal/native/length_read.sh "$checked" "$core" --output "$work/reader"
 sh formal/native/release/controls.sh length_read "$checked" "$core"
@@ -7062,10 +7610,12 @@ For the S0 starting executable, use an immutable installed Kamotsu.
 `KAMOTSU="$(command -v kamotsu)" PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --qualify`
 rehearses the native release, verification and locked build in a disposable
 directory. The following longer version retains the source copy for
-the graph audit. The Cargo invocation builds the existing test-only
-[observer](../crates/kamotsu/src/native_proof/audit/direct_receipts.rs).
-It requires the Rust development toolchain. The sample archive contains
-the observer output and can be checked offline using the bootstrap kit.
+the graph audit. The [observer](../toolchain/nativeproof/observe/observe.sh)
+is a Makoto program. It needs a `makotoc`, which `MAKOTOC` names. Without
+`PROOF_OBSERVE` the script builds the observer first. The sample archive
+contains the observer output and can be checked offline using the bootstrap
+kit. The digests of exports recorded below came from the Rust test program
+that the observer replaces.
 
 ```sh
 set -eu
@@ -7087,22 +7637,19 @@ export KAMOTSU="$(command -v kamotsu)"
     cmp "$seed" "$work/start"
     cmp "$seed.ofuda" "$work/start.ofuda"
 )
-export MAKOTO_AUDIT_PACKAGE=$pkg
-export MAKOTO_AUDIT_ARCHIVE=$pkg/target/release/makoto_seed.ofuda
-export MAKOTO_AUDIT_TRACE=$work/direct-release.jsonl
-CARGO_TARGET_DIR="$work/observer" cargo test --release --locked --offline -p kamotsu \
-    --lib native_proof::audit::export_direct_receipts -- --exact --ignored
-PATH=/usr/bin:/bin sh toolchain/reproof-test.sh "$pkg" "$MAKOTO_AUDIT_TRACE"
-PATH=/usr/bin:/bin sh toolchain/sample.sh "$pkg" "$MAKOTO_AUDIT_TRACE"
+export MAKOTOC="$(command -v makotoc)" PROOF_OBSERVE="$work/observer"
+sh toolchain/nativeproof/observe/build.sh "$PROOF_OBSERVE"
+sh toolchain/nativeproof/observe/observe.sh receipts --output "$work/direct-release.jsonl" \
+    --package "$pkg" --archive "$pkg/target/release/makoto_seed.ofuda"
+PATH=/usr/bin:/bin sh toolchain/reproof-test.sh "$pkg" "$work/direct-release.jsonl"
+PATH=/usr/bin:/bin sh toolchain/sample.sh "$pkg" "$work/direct-release.jsonl"
 ```
 
 For the independent supplied-statement check, export the original
 statements from that same frozen package and observer.
 
 ```sh
-MAKOTO_AUDIT_TRACE="$work/statements.json" CARGO_TARGET_DIR="$work/observer" \
-    cargo test --release --locked --offline -p kamotsu --lib \
-    native_proof::audit::export_statement_syntax -- --exact --ignored
+sh toolchain/nativeproof/observe/observe.sh syntax --output "$work/statements.json" --package "$pkg"
 target/toolchain/makoto-claims extract < "$work/statements.json" > "$work/statements.bin"
 PATH=/usr/bin:/bin sh toolchain/sample.sh "$pkg" "$work/direct-release.jsonl" "$work/statements.bin"
 KAMOTSU="$(command -v kamotsu)" PATH=/usr/bin:/bin \
@@ -7110,10 +7657,7 @@ KAMOTSU="$(command -v kamotsu)" PATH=/usr/bin:/bin \
 driver=$work/driver/package
 artifact=$driver/target/release/seed_package
 pin=$(basename "$(readlink "$driver/target/release")")
-MAKOTO_AUDIT_PACKAGE="$driver" MAKOTO_AUDIT_ARCHIVE="$artifact.ofuda" \
-    MAKOTO_AUDIT_TRACE="$work/driver.json" \
-    CARGO_TARGET_DIR="$work/observer" cargo test --release --locked --offline \
-    -p kamotsu --lib native_proof::audit::export_statement_syntax -- --exact --ignored
+sh toolchain/nativeproof/observe/observe.sh syntax --output "$work/driver.json" --package "$driver"
 target/toolchain/makoto-claims extract < "$work/driver.json" > "$work/driver.bin"
 target/toolchain/makoto-claims verify "$artifact.ofuda" "$pin" "$artifact" \
     "$artifact.evidence" "$driver" "$work/driver.bin"
@@ -7136,10 +7680,8 @@ for package in "$pkg" "$driver"; do
         "$package" "$name" "$pin" "$list" > "$work/candidate"
     cmp "$work/candidate" "$expected"
 done
-MAKOTO_AUDIT_PACKAGE="$driver" MAKOTO_AUDIT_ARCHIVE="$artifact.ofuda" \
-    MAKOTO_AUDIT_TRACE="$work/direct-package.jsonl" CARGO_TARGET_DIR="$work/observer" \
-    cargo test --release --locked --offline -p kamotsu --lib \
-    native_proof::audit::export_direct_receipts -- --exact --ignored
+sh toolchain/nativeproof/observe/observe.sh receipts --output "$work/direct-package.jsonl" \
+    --package "$driver" --archive "$artifact.ofuda"
 PATH=/usr/bin:/bin sh toolchain/reproof-test.sh "$driver" "$work/direct-package.jsonl" seed_package
 ```
 
@@ -7357,10 +7899,7 @@ for tool in claims examples audit; do
     source_dir=$work/$tool-s0/$tool
     artifact=$source_dir/target/release/makoto_$tool
     pin=$(basename "$(readlink "$source_dir/target/release")")
-    MAKOTO_AUDIT_PACKAGE="$source_dir" MAKOTO_AUDIT_ARCHIVE="$artifact.ofuda" \
-        MAKOTO_AUDIT_TRACE="$work/$tool.json" CARGO_TARGET_DIR="$work/observer" \
-        cargo test --release --locked --offline -p kamotsu --lib \
-        native_proof::audit::export_statement_syntax -- --exact --ignored
+    sh toolchain/nativeproof/observe/observe.sh syntax --output "$work/$tool.json" --package "$source_dir"
     target/toolchain/makoto-claims extract < "$work/$tool.json" > "$work/$tool.bin"
     PATH=/usr/bin:/bin sh toolchain/maintainer/qualification.sh \
         "$source_dir" "makoto_$tool" "$pin" "$work/$tool.bin" > "$work/$tool.pin"
@@ -10165,7 +10704,8 @@ sh toolchain/source-library-v2-test.sh "$BIN/makoto-derive"
 sh toolchain/source-library-v3-test.sh "$BIN/makoto-derive"
 sh toolchain/archive-layoutcheck-test.sh "$BIN/makoto-derive" "$BIN/makoto-models"
 sh toolchain/archive-replay-test.sh "$BIN/makoto-derive" "$BIN/makoto-models"
-cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-norito \
+    proof-norito-examples
 ```
 
 In the earlier signed-width compiler, the example checker missed
@@ -11910,8 +12450,12 @@ The universal signed matrix theorem remains the proof of soundness.
 ```sh
 export ELAN_TOOLCHAIN=$(cat formal/lean/lean-toolchain)
 bash formal/lean/audit/NativeProof/core_witness.sh
-cargo test --release --locked --offline -p kamotsu --test native_proofs -- --include-ignored --skip signed_norito
-cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-closed \
+    proof-codec proof-commands proof-contiguous proof-contracts proof-contracts-release \
+    proof-divrem proof-fields proof-fill proof-gates proof-gates-program proof-h4 proof-ledger \
+    proof-linked-model proof-mask proof-models proof-orphans proof-programs proof-recursion \
+    proof-search proof-settlement proof-slices proof-symbolic proof-symbolic-limits \
+    proof-traits proof-transfer proof-x25519 proof-norito proof-norito-examples
 ```
 
 With the guarded checker and the indexed loop measure fix, the
@@ -11948,14 +12492,14 @@ regular and checked binaries agreed with the platform SHA-256 tool
 on five records in three groups, detected both edits and rejected
 20 malformed inputs under ASan and UBSan. The reader accepts the
 compact unselected export from the independent observer. It reads
-no evidence and produces no proof verdict. Set `OBSERVER` to the
-production audit test executable for the same frozen sources.
+no evidence and produces no proof verdict. Set `PROOF_OBSERVE` to a
+program from `toolchain/nativeproof/observe/build.sh` and `MAKOTOC` to
+the compiler for the same frozen sources.
 
 ```sh
 sh toolchain/maintainer/stream-inventory.sh "$BIN/makoto-seed" "$WORK/inventory"
-unset MAKOTO_AUDIT_ARCHIVE
-MAKOTO_AUDIT_PACKAGE="$WORK/verifier-src" MAKOTO_AUDIT_TRACE="$WORK/identity.json" \
-    "$OBSERVER" --exact native_proof::audit::export_identity_inventory --ignored
+sh toolchain/nativeproof/observe/observe.sh identity --output "$WORK/identity.json" \
+    --package "$WORK/verifier-src"
 "$WORK/inventory/stream-inventory" "$WORK/verifier.input" < "$WORK/identity.json" > "$WORK/observed"
 "$BIN/makoto-derive" replay-stream "$WORK/verifier.input" > "$WORK/regenerated"
 sed 's@^makoto-inventory-stream/1 @makoto-stream-replay/1 @' "$WORK/observed" | cmp - "$WORK/regenerated"
@@ -13805,7 +14349,7 @@ bound in `refine_zero` and eight goals in `radix_tail`.
 
 ```sh
 work=$(mktemp -d)
-KAMOTSU="$PWD/target/release/kamotsu" sh toolchain/maintainer/lift-loans.sh \
+KAMOTSU="$PWD/target/makoto/bin/kamotsu" sh toolchain/maintainer/lift-loans.sh \
     target/toolchain/makoto-seed "$work/lift"
 sh toolchain/tools.sh target/toolchain/makoto-seed "$work/tools" toolchain --prepare-verifier
 sh toolchain/maintainer/verifier-source.sh "$work/lift/lift-loans" \
@@ -14516,9 +15060,7 @@ It can diagnose disagreement before a new inventory pin is trusted.
     sh toolchain/maintainer/stream-inventory.sh "$BIN/makoto-seed" "$WORK/inventory"
     "$driver" lock "$pkg" > "$WORK/lock"
     "$driver" locked "$pkg" "$WORK/lock" > "$WORK/input"
-    unset MAKOTO_AUDIT_ARCHIVE MAKOTO_AUDIT_GOAL MAKOTO_AUDIT_GOALS
-    MAKOTO_AUDIT_PACKAGE="$pkg" MAKOTO_AUDIT_TRACE="$WORK/identity.json" \
-        "$OBSERVER" --exact native_proof::audit::export_identity_inventory --ignored
+    sh toolchain/nativeproof/observe/observe.sh identity --output "$WORK/identity.json" --package "$pkg"
     "$d" source-groups-candidate-v1 "$pkg" "$WORK/lock" > "$WORK/candidate"
     "$d" export-groups-v1 "$pkg" "$WORK/lock" "$WORK/candidate" "$WORK/groups"
     "$reader" "$WORK/input" --compare-groups "$WORK/groups" \
@@ -20906,6 +21448,95 @@ sh "$b/expanded/source-count-field-test.sh" "$b/fixed/makoto-package"
 shasum -a 256 -c "$b/fixed/full.sha"
 ```
 
+### S1 production release with payload enums
+
+The [datatype tables](../toolchain/obligations/ob_datatypes.mkt) and
+their readers must use the same interned function names for tags,
+payload fields and recursive record predicates. Indexing by the enclosing
+constant term left 77 goals open in the S1 driver build (16 in
+`directory`, 49 in `fs`, 12 in `path`). The [constructor cases](../toolchain/nativeproof/cases/prepared.cases)
+check the tag and payload of `Err` together, a wrong tag, a wrong payload
+and an attempt to read the inactive `Ok` field.
+
+With a fresh self-hosted installation from the same frozen sources, run
+
+```sh
+export MAKOTO_SEED="$PWD/target/toolchain/makoto-seed"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
+bash formal/native/s1_production/test.sh --release
+```
+
+On `278734467` with the datatype fix, the same driver Core replayed
+9,460/9,460 obligations and the receipt reader replayed 6,281/6,281.
+The cold builds verified eight receipts each under `makoto-linear/4`.
+The locks and published generations matched byte for byte. Substituting
+`x + x` for `x + y` left exactly `main::add#s0.overflow.1` and
+`main::add#s1.postcondition.1` open. This is an unreviewed local release.
+
+The seven acceptance fixtures replayed 317/317 archived obligations.
+On the pinned Norito sources, `proof-coverage` under `makoto-linear/3`
+replayed 2,799/2,804 before and after the datatype fix. Every ID and
+verdict matched. The remaining five goals concern arithmetic equality
+classes in `open_entries` and `read_array`, the `put_prefix` loop
+invariant and two quantified `get_prefix` postconditions.
+
+With the [arithmetic class fix](../toolchain/nativeproof/np_arithmetic_classes.mkt)
+each disequality direction has its own row and each subgoal counts its
+own branches against the existing limit. Replay accepted 445/445 archived
+obligations, including 39 in `widecases` and 31 in `widerel`. On the same
+pinned Norito source tree, all 2,804 IDs matched and exactly those five
+verdicts changed to accepted. To reproduce the coverage check, export
+`norito`, `sha2` and `simdutf8` at the [pinned revisions](../libraries/export-sources.toml)
+into sibling directories under `$packages` and run
+
+```sh
+KAMOTSU_EVIDENCE_CACHE=off KAMOTSU_JOBS=4 "$KAMOTSU" \
+    --package "$packages/norito" proof-coverage --report "$packages/norito.json"
+```
+
+### Compiler lookup for large observers on 2026-12-31
+
+The S1 production observer exceeded the optional declaration index.
+Its constant, import, alias and record lookups fell back to scanning
+the whole source. The compiler measured here kept the 16,384-cell
+function and module prefix and expanded the full table to 32,768 cells.
+The current [qualified compiler](../toolchain/seed.qualification) uses
+16,384 cells in total. The [larger index](../toolchain/maintainer/declaration-index/compiler.patch)
+can be tested separately with the [compiler instructions](../toolchain/README.md#large-declaration-index).
+
+```sh
+PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot
+out="$PWD/target/toolchain"
+gzip -dc toolchain/seed.c.gz | cmp - "$out/makoto-seed.c"
+sh toolchain/record-index-test.sh "$out/makoto-seed" "$out/makoto-checked"
+work=$(mktemp -d)
+MAKOTO_SEED="$out/makoto-seed" bash formal/lean/audit/S1/production.sh \
+    compile production "$work/observe" 1
+KAMOTSU="$PWD/target/makoto/bin/kamotsu" S1_PRODUCTION_OBSERVER="$work/observe" \
+    bash formal/native/s1_production/test.sh --release
+```
+
+On macOS arm64, the seed took 4.01 seconds instead of 20.81 seconds
+on a fixture with 8,192 padding constants and an unchanged literal
+initializer. Both produced the same 66,361 bytes of C. These are single
+runs on a shared host. The checked compilers also agreed on output,
+diagnostics and exit status with 8,192 and 16,384 constants, including
+a private field, a changed import and a wrong element width. The larger
+case exercises fallback. The regression suite additionally resolves a
+late constant and refuses its removal.
+
+The compiler passed 1,016 interpreter and native cases and the package
+driver passed 1,087. Independent verification and locked rebuilds
+reproduced each release, lock, Ofuda and evidence. The four source
+streams contain 9,577 compiler, 11,193 package, 9,577 validation and
+112,873 verifier statements. In each stream, 28 IDs were replaced
+when source positions in `compile_source` moved. Another 124 retained
+IDs have changed statements. Statement order, enclosing function and
+obligation kind agree at each ordinal. All 143,220 obligations replayed.
+Source translation remains trusted. The uncompressed compiler C is
+8,853,987 bytes with SHA-256
+`eb42cef470e64f91c24ef6af32dcc2dec1eb462f87abc1f44204b3b8f15273eb`.
+
 ### Source proofs and array results on 2026-12-27
 
 The Makoto source verifier can resolve and prove the complete pinned
@@ -22398,7 +23029,7 @@ states the new names. No function returned a wrong result.
 
 | Check | Measured result | First remaining proof |
 | --- | --- | --- |
-| [Stale checks from source](../crates/kamotsu/tests/stale_index.rs) | Check, build, both release profiles and the interpreter refuse the stale index and three stale payloads. The unchanged vector and four payload writes are proved. Seven reverted parts of the validator repair each fail a named test | Prove that validated Core 0.2 never uses a lapsed check |
+| [Stale checks from source](../toolchain/package-tests/stale-index.sh) | Check, build, both release profiles and the interpreter refuse the stale index and three stale payloads. The unchanged vector and four payload writes are proved. Seven reverted parts of the validator repair each fail a named test | Prove that validated Core 0.2 never uses a lapsed check |
 | [Search for proved programs that fail](../formal/search/README.md) | No finding in 5,512 programs, and all 11 planted defects were found | An observation about these programs only. Prove the goal translation (S1-06) |
 | Goals before and after the repair | 6,592 goals of the seven fixtures, both Norito trees and SHA-2 are equal by ID, digest and replay result, with none open. The Norito executable is byte-identical. The signed Norito revisions `5d44e692` and `00df9543` close all 2,747 and 2,804 goals, and their releases, verification and locked rebuilds pass | An observation about these packages. Prove the goal translation (S1-06) and the refinement of Norito (REF-01) |
 | [Refinement with one persistent heap](../formal/native/reconciliation/semantics_threaded.md) | Every finite, infinite and prefix behavior of the modeled C program is permitted by unrestricted Sail, given `Duties`. The premises `Storage` and `Obligations` of the earlier wrapper proof are shown to be unsatisfiable. All 293 parent modules and 7 new ones pass the kernel. 21 changed statements and 4 changed compiled functions fail at the intended theorem | Discharge `Duties` for the compiled decoders (ARM-06, ARM-12) |
@@ -22531,7 +23162,7 @@ The linked guides include the fresh runs. The packet binds the sources
 at `75826d8b`. Run its portable Core checks from a checkout of that
 revision with `p` set to the absolute packet path. The production
 regressions also run on the current tree. Use one frozen source copy and
-a dedicated Cargo target for the release sequences. The signed tests
+a dedicated build directory for the release sequences. The signed tests
 require the historical objects in the three linked repositories.
 
 ```sh
@@ -22541,24 +23172,25 @@ python3.12 -OBS "$x/raw_data.py" --archive "$p/core-data"
 python3.12 -OBS "$x/data_prefix.py" --archive "$p/prefix"
 python3.12 -OBS "$x/cooperative_tasks.py" --archive "$p/tasks"
 python3.12 -OBS "$x/cooperative_repair.py" . . "$p/tasks"
-cargo test --locked --offline -p makoto-interp
-cargo test --release --locked --offline -p kamotsu --test native_proofs -- --include-ignored --skip signed_norito
-cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+sh toolchain/check-tools.sh target/toolchain/makoto-seed interp
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-closed \
+    proof-codec proof-commands proof-contiguous proof-contracts proof-contracts-release \
+    proof-divrem proof-fields proof-fill proof-gates proof-gates-program proof-h4 proof-ledger \
+    proof-linked-model proof-mask proof-models proof-orphans proof-programs proof-recursion \
+    proof-search proof-settlement proof-slices proof-symbolic proof-symbolic-limits \
+    proof-traits proof-transfer proof-x25519 proof-norito proof-norito-examples
 ```
 
-The current Makoto drivers also check these packets. Pass the historical
-sources explicitly to check their pinned identities and replay the
-cooperative observer against the repaired interpreter.
+The packets of the control, data and cooperative runs belong to the
+interpreter in Rust. Only the drivers of that revision read them. The drivers
+of this source tree make and check packets of the Makoto interpreter. The
+packet of the invariants needs only its historical Lean sources.
 
 ```sh
 prior=$(mktemp -d)
 git archive 75826d8b | tar -x -C "$prior"
 x=formal/lean/audit/S1
-sh "$x/raw_semantics.sh" --archive "$p/core" --sources "$prior"
-sh "$x/raw_data.sh" --archive "$p/core-data" --sources "$prior"
 sh "$x/data_prefix.sh" --archive "$p/prefix" --sources "$prior/formal/lean/audit/S1"
-sh "$x/cooperative_tasks.sh" --archive "$p/tasks" --sources "$prior"
-sh "$x/cooperative_tasks.sh" --archive "$p/tasks" --sources "$prior" --repair "$prior"
 ```
 
 ### Loop initialization and interpreter audit on 2026-12-22
@@ -22607,7 +23239,7 @@ general theorems without an archived package.
 
 ```sh
 work=$(mktemp -d)
-KAMOTSU="$PWD/target/release/kamotsu" bash formal/lean/audit/S1/scalar_host.sh \
+KAMOTSU="$PWD/target/makoto/bin/kamotsu" bash formal/lean/audit/S1/scalar_host.sh \
   --work "$work/host" --jobs 2
 ```
 
@@ -22728,11 +23360,11 @@ equivalent executable check at 50,000,001 iterations. The
 [pinned instance](../formal/lean/audit/S1/frame_raw_kernel.lean.inc)
 discharges the signature table and erased equations for functions 5–8.
 
-Use Kamotsu from this checkout, Rust, Lean 4.30.0 and `leanchecker`.
+Use Kamotsu from this checkout, Lean 4.30.0 and `leanchecker`.
 The second command checks the source and verdict mutations separately.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 w=$(mktemp -d)
 bash formal/lean/audit/S1/frame_simulation.sh --work "$w/simulation" --jobs 2 --events
 LEAN_PATH="$w/simulation/lean" bash formal/lean/audit/NativeProof/runtime_refinement.sh --mutations
@@ -23639,7 +24271,7 @@ fresh builds and kernel replay.
 
 ```sh
 d=formal/native/reconciliation
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/dispatch_archive.sh" "$packet" --recordings "$recordings"
 ```
 
@@ -23843,7 +24475,7 @@ caches as shown below for a single source rebuild.
 
 ```sh
 d=formal/native/reconciliation
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/regenerate_sail.sh" --arm "$new" \
   --release "$releases/sail-0.19.tbz" --sail "$op/bin/sail" \
   --plugins "$op/share/libsail/plugins" --z3 "$solver" --out "$build"
@@ -23851,7 +24483,7 @@ c="$build/arm-v9.4-a/c/armv9.c"
 cmp "$c" "$packet/toolchain/arm-v9.4-a/armv9.c"
 sh "$d/regenerated_handlers.sh" --bundle "$bundle" --new "$new" \
   --model "$c" --out "$work/handler-new.json"
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/regenerated_projection.sh" --old "$old" --new "$new" \
   --snapshot "$snapshot" --model "$c" --library "$build/lib" --bundle "$bundle" \
   --step-inputs "$packet/arm64/replay" --out "$work/projection" --complete
@@ -24063,8 +24695,13 @@ Use one immutable binary, keep Lean and elan off the native tool path
 and run the following checks in the frozen tree.
 
 ```sh
-cargo test --release --locked --offline -p kamotsu --test native_proofs -- --include-ignored
-target/release/kamotsu --package libraries/norito proof-coverage --report /tmp/field-coverage.json
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-closed \
+    proof-codec proof-commands proof-contiguous proof-contracts proof-contracts-release \
+    proof-divrem proof-fields proof-fill proof-gates proof-gates-program proof-h4 proof-ledger \
+    proof-linked-model proof-mask proof-models proof-orphans proof-programs proof-recursion \
+    proof-search proof-settlement proof-slices proof-symbolic proof-symbolic-limits \
+    proof-traits proof-transfer proof-x25519 proof-norito proof-norito-examples
+target/makoto/bin/kamotsu --package libraries/norito proof-coverage --report /tmp/field-coverage.json
 ```
 
 The Rust 1.94.1 Apple ARM64 compiler had SHA-256
@@ -24080,7 +24717,7 @@ are separate from the unit count. The five coverage reports agree on all
 Norito goal reopened. Whole-package refinement remains open.
 
 The same executable was checked before and after a fresh run of
-`bash formal/lean/audit/S1/check.sh --release --jobs 5 --controls --kamotsu target/release/kamotsu`.
+`bash formal/lean/audit/S1/check.sh --release --jobs 5 --controls --kamotsu target/makoto/bin/kamotsu`.
 Lean 4.30.0 and `leanchecker` checked 284 modules and the assumptions of
 1,685 conclusions. The 72 observations, 74 releases and 127 refusals
 plus two aggregate checks gave the same 275 ordered records as the prior
@@ -24212,10 +24849,9 @@ release commands in [field ownership and release checks](#field-ownership-and-re
 For the additional unit and sanitizer controls run
 
 ```sh
-cargo test --release --locked --offline -p kamotsu --lib native_proof::
-cargo test --release --locked --offline -p kamotsu --lib native::harness
-cargo test --release --locked --offline -p kamotsu --test host \
-  sanitizers_run_every_harnessed_case_before_refusing_a_skipped_one -- --ignored
+sh toolchain/check-tools.sh target/toolchain/makoto-seed nativeproof nativesearch prove \
+    harness
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed host-tests
 ```
 
 The Rust 1.94.1 Apple ARM64 executable had SHA-256
@@ -24246,7 +24882,7 @@ toolchain available.
 
 ```sh
 bash formal/lean/audit/S1/check.sh --release --jobs 5 --controls \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 ```
 
 Lean and `leanchecker` replayed 284 modules and checked the transitive
@@ -24263,11 +24899,11 @@ obligation generation to execution remains open.
 
 Use the frozen compiler from the combined qualification. The measured
 SHA-256 was `a2b1a5f52095987a7cd8f4d83dce19043935ff35e9a21833552f280d31372b3f`.
-With Lean 4.30.0, `leanchecker` and the locked offline Rust dependencies
-available, run these commands from the root.
+With Lean 4.30.0 and `leanchecker` available, run these commands from
+the root.
 
 ```sh
-tool=target/release/kamotsu
+tool=target/makoto/bin/kamotsu
 s=formal/lean/audit/S1
 bash "$s/core_vc.sh" --release --controls --jobs 2 --kamotsu "$tool"
 bash "$s/core_vc.sh" --widths --release --jobs 2 --kamotsu "$tool"
@@ -24306,7 +24942,7 @@ branching blocks. Use the compiler identified in the
 
 ```sh
 s=formal/lean/audit/S1
-tool=target/release/kamotsu
+tool=target/makoto/bin/kamotsu
 for mode in calls rec loop
 do
   python3.12 -OB "$s/core_vc_$mode.py" --release --jobs 2 --kamotsu "$tool"
@@ -24375,7 +25011,7 @@ a vector. Use the frozen compiler and build the NativeProof modules
 for the receipt checks.
 
 ```sh
-tool=target/release/kamotsu
+tool=target/makoto/bin/kamotsu
 bash formal/lean/audit/S1/nested_loans.sh --regions --release --jobs 1 --kamotsu "$tool"
 bash formal/lean/audit/NativeProof/lowering.sh vector_slice --mutations
 bash formal/lean/audit/NativeProof/vector_slice_receipt.sh --kamotsu "$tool"
@@ -24409,11 +25045,11 @@ remain open. The original arithmetic checker is unchanged.
 
 The [storage replay](../formal/lean/audit/S1/README.md#vector-reservation-and-storage)
 runs independently from the complete S1 command. It requires the same
-Lean and Rust tools and the same frozen release compiler.
+Lean tools and the same frozen release compiler.
 
 ```sh
 bash formal/lean/audit/S1/check.sh --reserve-storage --release --jobs 1 \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 ```
 
 The combined storage audit replayed 28 modules and checked the
@@ -24444,9 +25080,9 @@ same frozen compiler for each release, verification and locked rebuild.
 
 ```sh
 bash formal/lean/audit/S1/check.sh --release --heap-only --jobs 3 \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 bash formal/lean/audit/S1/check.sh --task-rights --release --jobs 1 \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 ```
 
 The [heap interpretation](../formal/lean/audit/S1/README.md#heap-contracts-and-direct-calls)
@@ -24474,37 +25110,41 @@ Use the [S1 prerequisites](../formal/lean/audit/S1/README.md#field-drops-at-join
 and one frozen checkout per target directory. Export the three library
 pins as described in [AGENTS.md](../AGENTS.md) and retain the historical
 Git objects in the disposable copies for both signed regressions. The
-gate test also needs an older reader, built here from `90a2dd10`. Set
+gate test also needs an older reader. Set `KAMOTSU_01` to a `kamotsu` of
+language 0.1. This run used one that Rust had built from `90a2dd10`. Set
 `LEAN_BIN` to the Lean 4.30.0 binary directory. Start with Lean and elan
 outside the ordinary tool path. The two S1 commands add Lean for the
 maintainer checks and the audit isolates each native release subprocess.
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
+export LEAN_NUM_THREADS=2
 export KAMOTSU_PYTHON="$(command -v python3.12)"
 if command -v lean || command -v elan; then exit 1; fi
 PATH="$LEAN_BIN:$PATH" bash formal/lean/audit/S1/check.sh --release --drops-only
 bash formal/lean/tests/check_tokens.sh
-cargo test --locked --offline -p makoto-validate -p makoto-front -p makoto-interp
-cargo test --release --locked --offline -p makoto-interp --lib benchmark_tree_inference -- --ignored
-cargo test --locked --offline -p makoto-cgen --no-fail-fast
-mkdir "$work/reader"
-git archive 90a2dd10 | tar -x -C "$work/reader"
-(cd "$work/reader" && CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked --offline -p kamotsu)
-export KAMOTSU_01="$work/reader/target/release/kamotsu"
+sh toolchain/check-tools.sh target/toolchain/makoto-seed validate front interp cgen recipe
+export KAMOTSU_01=/path/to/kamotsu-0.1
 export KAMOTSU_EVIDENCE_CACHE=off
-cargo build --release --locked --offline -p kamotsu --bin kamotsu
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 PATH="$LEAN_BIN:$PATH" bash formal/lean/audit/S1/check.sh --release --jobs 4 --controls \
-  --kamotsu target/release/kamotsu
-target/release/kamotsu --package libraries/norito proof-coverage --report "$work/norito.json"
-cargo test --release --locked --offline -p kamotsu --test native_proofs -- --include-ignored
-cargo test --release --locked --offline -p kamotsu --test services_acceptance \
-  --test services_core --test services_digests --test services_gate --test services_soundness \
-  -- --include-ignored --test-threads=4
-cargo test --release --locked --offline -p kamotsu --test services_env \
-  --test services_native_arguments --test services_reserve --test services_std \
-  --test services_tcp --test services_wording -- --include-ignored --test-threads=3
-cargo test --release --locked --offline -p makotoc --test services_export -- --include-ignored
+  --kamotsu target/makoto/bin/kamotsu
+target/makoto/bin/kamotsu --package libraries/norito proof-coverage --report "$work/norito.json"
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-closed \
+    proof-codec proof-commands proof-contiguous proof-contracts proof-contracts-release \
+    proof-divrem proof-fields proof-fill proof-gates proof-gates-program proof-h4 proof-ledger \
+    proof-linked-model proof-mask proof-models proof-orphans proof-programs proof-recursion \
+    proof-search proof-settlement proof-slices proof-symbolic proof-symbolic-limits \
+    proof-traits proof-transfer proof-x25519 proof-norito proof-norito-examples \
+    service-packages service-packages-store service-packages-echo service-mutants \
+    service-sorted service-store service-store-history service-store-demo service-store-faults \
+    service-echo-review service-seeds service-sanitizers service-conventions service-checklist \
+    service-frame service-trace service-merge service-core service-digests service-gate \
+    service-gate-files service-gate-world service-gate-reader service-refused service-open \
+    service-open-more service-traits service-snapshot service-release-snapshot service-native \
+    service-shapes service-env service-examples service-reserve service-std-text \
+    service-std-chain service-collision service-release-text service-release-collections \
+    service-release-uint service-release-bigint service-tcp service-generators service-wording \
+    service-export service-export-string
 ```
 
 The [validator](../crates/makoto-validate/src/validate.rs) now distinguishes
@@ -24533,8 +25173,7 @@ To repeat the Windows test in a Debian ARM64 guest with
 `/usr/bin/clang` and `/usr/bin/lld-link`, run
 
 ```sh
-cargo test --release --locked --offline -p makoto-cgen --lib \
-  both_windows_images_are_reproducible_and_restrict_imports -- --ignored
+sh toolchain/recipe/check.sh target/toolchain/makoto-seed windows_images
 ```
 
 The earlier frozen Apple ARM64 release compiler (executable SHA-256
@@ -24753,7 +25392,7 @@ use a Linux glibc host with Clang, LLD, OpenSSL 3 development headers
 and curl. The self-hosted tools in `target/toolchain` build the HTTP client.
 
 ```sh
-cargo build --release --locked --offline -p makotoc
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 /usr/bin/python3 -B scripts/check-services-glibc.py
 ```
 
@@ -24768,7 +25407,7 @@ Clang's Linux x86-64 target and Debian's x86-64 libraries. This exercises
 the system allocator and installed TLS library. The static `/2` release
 and x86-64 compiler checks for these applications remain open.
 
-The [runtime regression](../crates/makoto-cgen/tests/linux_services.rs)
+The [runtime regression](../toolchain/recipe/cases/directory.c)
 caught an incorrect error for a final symlink in directory mode 7.
 Linux still enforces `RESOLVE_NO_SYMLINKS` for every component. Both
 guest architectures passed the glibc host contracts with TLS and BLS
@@ -24820,16 +25459,17 @@ Norito release tests passed, including independent verification, locked
 rebuilds and the negative controls.
 
 ```sh
-cargo test --locked --offline -p kamotsu --lib native_proof::replay_tests::linear4::arbitrary_precision
-cargo test --locked --offline -p makoto-cgen --test behavior bigint::
-cargo test --locked --offline -p kamotsu --test learn minimize::
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases changed
+sh toolchain/cgen/check.sh target/toolchain/makoto-seed stored drivers
+sh toolchain/learn/minimize_command/check.sh target/makoto/bin/kamotsu
 kamotsu --package examples/learn-bigint proof-coverage
 kamotsu --package examples/learn-bigint test --native --sanitize
 for p in transfer mask fill codec divrem search ledger; do
     kamotsu --package "examples/$p" proof-coverage
 done
 kamotsu --package libraries/norito proof-coverage
-cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-norito \
+    proof-norito-examples
 ```
 
 No goals remain open in these fixtures. Both types use the existing `Int`
@@ -24847,11 +25487,10 @@ Each of 109 false variants changes a literal by one, a sign, a bound or an
 operation. All 109 kept an obligation open.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu
-bash formal/lean/audit/NativeProof/big_integer_corpus.sh target/release/kamotsu
-cargo test --locked --offline -p kamotsu --lib native_proof::replay_tests::big_integers
-cargo test --locked --offline -p kamotsu --lib native_proof::lifted
-cargo test --release --locked --offline -p kamotsu --test big_integer_proofs
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+bash formal/lean/audit/NativeProof/big_integer_corpus.sh target/makoto/bin/kamotsu
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases changed
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed big-release big-contracts
 ```
 
 The ordinary search runs first, so goals that it closes keep their evidence.
@@ -24895,8 +25534,8 @@ the edited function open.
 
 ```sh
 kamotsu --package std/bigint proof-coverage
-cargo test --locked --offline -p kamotsu --test bigint contracts
-cargo test --locked --offline -p kamotsu --test services_std bigint_release
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed big-contracts \
+    service-release-bigint
 cd formal/lean && lake env lean audit/NativeProof/BigBits.lean
 ```
 
@@ -24929,7 +25568,7 @@ wide product use one-word operands. Larger operands are covered by the
 comparisons below. Shifts, bitwise operations and byte conversions have no
 integer lemma.
 
-The [division controls](../crates/kamotsu/tests/uint_arithmetic.rs) make
+The [division controls](../toolchain/package-tests/uint.sh) make
 six edits: ignoring the bit carried out of the doubled remainder, stopping
 the loop one step early, admitting a divisor of 65 bits to the two-digit
 path, accepting an equal high word, dropping a carry from the 512-bit
@@ -24939,29 +25578,27 @@ the high word left two `overflowing_add` postconditions open, and omitting
 `high(p10)` left the `widening_mul` postcondition open.
 
 To reproduce from the repository root on macOS, use a fixed checkout
-and a fresh target directory. The [release regression](../crates/kamotsu/tests/services_std.rs)
+and a fresh build directory. The [release regression](../crates/kamotsu/tests/services_std.rs)
 also compares the clean rebuild and checks a consumer with a false assertion.
 
 ```sh
 out=$(mktemp -d)
-export CARGO_TARGET_DIR="$out/cargo"
-cargo build --release --locked --offline -p kamotsu
-cp "$CARGO_TARGET_DIR/release/kamotsu" "$out/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed "$out/makoto"
 cp -R std/uint "$out/uint"
 (
     cd "$out/uint" || exit 1
     export PATH=/usr/bin:/bin:/usr/sbin:/sbin ELAN_HOME="$out/absent" KAMOTSU_EVIDENCE_CACHE=off
-    "$out/kamotsu" proof-coverage --report "$out/uint.json"
-    "$out/kamotsu" test --native --sanitize
-    "$out/kamotsu" build --release --unreviewed
-    "$out/kamotsu" verify --unreviewed target/release/makoto_uint.ofuda target/release/makoto_uint
+    "$out/makoto/bin/kamotsu" proof-coverage --report "$out/uint.json"
+    "$out/makoto/bin/kamotsu" test --native --sanitize
+    "$out/makoto/bin/kamotsu" build --release --unreviewed
+    "$out/makoto/bin/kamotsu" verify --unreviewed target/release/makoto_uint.ofuda target/release/makoto_uint
 )
-cargo test --release --locked --offline -p kamotsu --test services_std --test uint_arithmetic uint
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-release-uint uint
 (cd formal/lean && lean audit/NativeProof/UintArithmetic.lean)
 ```
 
-The [whole-integer comparison](../crates/kamotsu/tests/uint_arithmetic.rs)
-runs the Makoto functions against Rust `BigUint` in the interpreter, and
+The [whole-integer comparison](../toolchain/package-tests/uint.sh)
+runs the Makoto functions against the numbers of `bc` in the interpreter, and
 compiles the division and wide-product cases against the carried module.
 The proofs stop at checked Core, so the compiled run also exercises the
 trusted back end. The optional
@@ -25013,22 +25650,24 @@ at stage S0 with the trusted back end.
 [signed slice theorem](../formal/lean/audit/S1/SignedSliceRelease.lean) and
 [boxed ownership theorem](../formal/lean/audit/S1/LinearRelease.lean).
 Use the pinned Lean toolchain and Linux release tools in a frozen checkout
-with a separate Cargo target directory.
+with a separate build directory.
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.94.1 KAMOTSU_EVIDENCE_CACHE=off LEAN_NUM_THREADS=2 CARGO_INCREMENTAL=0
-cargo fetch --locked
-cargo build --release --locked --offline -p kamotsu
+export KAMOTSU_EVIDENCE_CACHE=off LEAN_NUM_THREADS=2
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 bash formal/lean/tests/check_tokens.sh
-bash formal/lean/audit/S1/check.sh --release --kamotsu target/release/kamotsu
-bash formal/lean/audit/S1/check.sh --release --controls --kamotsu target/release/kamotsu
-cargo test --release --locked --offline -p kamotsu --lib -- native_proof::replay_tests::linear4 native_proof::linear4::intervals
-cargo test --release --locked --offline -p kamotsu --lib native_proof::lower::tests
+bash formal/lean/audit/S1/check.sh --release --kamotsu target/makoto/bin/kamotsu
+bash formal/lean/audit/S1/check.sh --release --controls --kamotsu target/makoto/bin/kamotsu
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases releases changed
 bash formal/lean/audit/NativeProof/evidence_read.sh
-cargo test --release --locked --offline -p ukehi
-cargo test --release --locked --offline -p kamotsu --test native_proofs
-cargo test --release --locked --offline -p kamotsu --test native_proofs -- --ignored
-target/release/kamotsu --package libraries/norito proof-coverage
+sh toolchain/check-tools.sh target/toolchain/makoto-seed obligations
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-closed \
+    proof-codec proof-commands proof-contiguous proof-contracts proof-contracts-release \
+    proof-divrem proof-fields proof-fill proof-gates proof-gates-program proof-h4 proof-ledger \
+    proof-linked-model proof-mask proof-models proof-orphans proof-programs proof-recursion \
+    proof-search proof-settlement proof-slices proof-symbolic proof-symbolic-limits \
+    proof-traits proof-transfer proof-x25519 proof-norito proof-norito-examples
+target/makoto/bin/kamotsu --package libraries/norito proof-coverage
 ```
 
 Independent module replays use two workers. Add `--jobs 1` to either S1
@@ -25538,24 +26177,16 @@ bodyless required records leaves the decision unchanged.
 
 Run the [maintainer driver](../formal/lean/audit/NativeProof/check.sh)
 for the full suite. To repeat just this part, use a frozen checkout,
-the pinned Lean toolchain and an isolated Cargo target on Apple ARM64.
+the pinned Lean toolchain and an isolated build directory on Apple ARM64.
 
 ```sh
 set -eu
 work=$(mktemp -d)
-export CARGO_TARGET_DIR="$work/target" RUST_MIN_STACK=16777216
-cargo build --release --locked --offline -p kamotsu --bin kamotsu
-cp "$CARGO_TARGET_DIR/release/kamotsu" "$work/kamotsu"
-cargo test --locked --offline -p makoto-syntax -p makoto-front -p ukehi --lib
-cargo test --release --locked --offline -p kamotsu --test native_proofs -- \
-    --include-ignored --test-threads=2 the_compiler_refuses_an_unused_assumption_without_lean \
-    release_replays_witnesses_and_enforces_the_artifact_and_policy_gates \
-    search_library_releases_ search_executable_releases_ \
-    divrem_library_releases_ divrem_executable_releases_ \
-    mask_library_releases_ mask_executable_releases_ \
-    codec_library_releases_ codec_executable_releases_ \
-    fill_library_releases_ fill_executable_releases_ \
-    ledger_library_releases_ ledger_executable_releases_
+sh toolchain/driver/build.sh target/toolchain/makoto-seed "$work/makoto"
+sh toolchain/check-tools.sh target/toolchain/makoto-seed syntax front obligations
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-commands proof-gates \
+    proof-gates-program proof-search proof-divrem proof-mask proof-codec proof-fill \
+    proof-ledger proof-programs
 cd formal/lean
 lake build --wfail Makoto.V2 Makoto.Proof.Seq
 mkdir -p .lake/build/lib/lean/audit/NativeProof
@@ -25568,9 +26199,9 @@ do
 done
 bash audit/NativeProof/lowering.sh assumption_ledger --mutations --compiled
 bash audit/NativeProof/lowering.sh source_assumptions --mutations
-bash audit/NativeProof/source_assumption_cases.sh --kamotsu "$work/kamotsu"
+bash audit/NativeProof/source_assumption_cases.sh --kamotsu "$work/makoto/bin/kamotsu"
 lake env bash audit/NativeProof/parsed_assumptions.sh \
-    --kamotsu "$work/kamotsu" --lean-output "$work/ObservedSources.lean"
+    --kamotsu "$work/makoto/bin/kamotsu" --lean-output "$work/ObservedSources.lean"
 ```
 
 The [observer](../formal/lean/audit/NativeProof/parsed_assumptions.rs)
@@ -25584,12 +26215,12 @@ file and implement them in reverse order. The ledger follows declaration
 order. Ten changes to observations failed the comparison. Lean separately
 distinguished an exchanged pair, a dropped declaration and shifted numbers.
 
-The [source check](../formal/lean/audit/NativeProof/runner/src/listing.mkt)
-covers 29 rules across 115 Rust functions. Five paired controls check
+The [source check](../formal/lean/audit/NativeProof/runner/listing.sh)
+covered 29 rules across 115 Rust functions. Five paired controls check
 that the 0.1 compiler refuses constant functions, grouped imports and
 calls in constant expressions. In the ordinary counterpart of each
 program the assumption reaches the ledger.
-The [ledger check](../formal/lean/audit/NativeProof/runner/src/listing.mkt)
+The [ledger check](../formal/lean/audit/NativeProof/runner/ledger.sh)
 also covers register clearing on intrinsic records and distinguishes
 the original program from copied and borrowed blocks used for comparison.
 Both checks preserve the existing rule values. The source check rejected
@@ -25623,18 +26254,16 @@ This maintainer check changes no release profile, review signature or
 
 Use the frozen compiler sources from the [linked run](#symbolic-callers-and-the-01-assumption-audit-on-2026-12-18),
 the matching audit sources and the pinned Lean toolchain on Apple ARM64.
-Keep one Cargo target directory for this checkout. The last three commands
+Keep one build directory for this checkout. The last three commands
 exercise the source witnesses, lowering and embedded arithmetic checker
 separately from the [driver](../formal/lean/audit/NativeProof/check.sh).
 
 ```sh
 set -eu
 work=$(mktemp -d)
-export CARGO_TARGET_DIR="$work/target"
 MAKOTO_AUDIT_JOBS=3 bash formal/lean/audit/NativeProof/check.sh
-cargo build --release --locked --offline -p kamotsu --bin kamotsu
-cp "$CARGO_TARGET_DIR/release/kamotsu" "$work/kamotsu"
-bash formal/lean/audit/NativeProof/source_witness.sh --kamotsu "$work/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed "$work/makoto"
+bash formal/lean/audit/NativeProof/source_witness.sh --kamotsu "$work/makoto/bin/kamotsu"
 bash formal/lean/audit/NativeProof/dag_cases.sh
 bash formal/lean/audit/NativeProof/core_witness.sh
 ```
@@ -25759,7 +26388,7 @@ about a partial expansion stayed open and equal-input congruence still
 worked. See the [conditional Lean argument](../formal/lean/audit/NativeProof/SymbolicModels.lean)
 and [trusted steps](native-proof-soundness.md#pure-contract-models-under-profile-4).
 
-The [0.1 audit](../formal/lean/audit/NativeProof/runner/src/listing.mkt)
+The [0.1 audit](../formal/lean/audit/NativeProof/runner/listing.sh)
 originally checked 29 rules across 92 Rust functions and rejected 11
 unrecognized source changes. All 29 modeled rule changes failed the Lean check. The
 frontend now rejects an unreachable index after a diverging base and
@@ -25788,23 +26417,26 @@ the Lean toolchain pinned under `formal/lean`.
 ```sh
 set -eu
 work=$(mktemp -d)
-export CARGO_TARGET_DIR="$work/target"
-cargo build --release --locked --offline -p kamotsu -p makotoc
-cp "$CARGO_TARGET_DIR/release/kamotsu" "$work/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed "$work/makoto"
 bash formal/lean/audit/NativeProof/check.sh
 # To repeat the assumption checks once the audit modules have been built
 bash formal/lean/audit/NativeProof/lowering.sh source_assumptions --mutations
-bash formal/lean/audit/NativeProof/source_assumption_cases.sh --kamotsu "$work/kamotsu"
-cargo test --release --locked --offline -p kamotsu --lib native_proof::lower::tests
-cargo test --release --locked --offline -p kamotsu --test native_proofs -- --include-ignored
+bash formal/lean/audit/NativeProof/source_assumption_cases.sh --kamotsu "$work/makoto/bin/kamotsu"
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-closed \
+    proof-codec proof-commands proof-contiguous proof-contracts proof-contracts-release \
+    proof-divrem proof-fields proof-fill proof-gates proof-gates-program proof-h4 proof-ledger \
+    proof-linked-model proof-mask proof-models proof-orphans proof-programs proof-recursion \
+    proof-search proof-settlement proof-slices proof-symbolic proof-symbolic-limits \
+    proof-traits proof-transfer proof-x25519 proof-norito proof-norito-examples
 sh libraries/studies/host-callers/contracts/equations.sh --test
 sh libraries/studies/proofs.sh "$work/proofs"
 sh libraries/studies/host-callers/contracts/symbolic-test.sh "$work/proofs"
 for name in iroha_config iroha iroha_p2p
 do
-    KAMOTSU="$work/kamotsu" sh scripts/check-services-libraries.sh --package "$name" --native
+    KAMOTSU="$work/makoto/bin/kamotsu" sh scripts/check-services-libraries.sh --package "$name" --native
     python3 -B libraries/checkout.py --export-services "$name" "$work/$name"
-    sh libraries/studies/host-callers/contracts/symbolic.sh "$work/kamotsu" "$work/proofs" \
+    sh libraries/studies/host-callers/contracts/symbolic.sh "$work/makoto/bin/kamotsu" "$work/proofs" \
         "$work/$name" "$name" --report "$work/$name.symbolic.json" --release "$work/$name.symbolic"
 done
 ```
@@ -25841,14 +26473,18 @@ Run the following from the workspace root.
 ```sh
 set -eu
 work=$(mktemp -d)
-cargo build --release --locked --offline -p kamotsu -p makotoc
-cp target/release/kamotsu "$work/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed "$work/makoto"
 for name in iroha_config iroha iroha_p2p
 do
-    KAMOTSU="$work/kamotsu" sh scripts/check-services-libraries.sh --package "$name" --native
+    KAMOTSU="$work/makoto/bin/kamotsu" sh scripts/check-services-libraries.sh --package "$name" --native
 done
-KAMOTSU="$work/kamotsu" sh scripts/check-services-libraries.sh --standalone --native
-cargo test --release --locked --offline -p kamotsu --test native_proofs -- --include-ignored
+KAMOTSU="$work/makoto/bin/kamotsu" sh scripts/check-services-libraries.sh --standalone --native
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-closed \
+    proof-codec proof-commands proof-contiguous proof-contracts proof-contracts-release \
+    proof-divrem proof-fields proof-fill proof-gates proof-gates-program proof-h4 proof-ledger \
+    proof-linked-model proof-mask proof-models proof-orphans proof-programs proof-recursion \
+    proof-search proof-settlement proof-slices proof-symbolic proof-symbolic-limits \
+    proof-traits proof-transfer proof-x25519 proof-norito proof-norito-examples
 ```
 
 On Apple ARM64 the cold reports retain every previous ordered obligation
@@ -25920,11 +26556,11 @@ frozen release compiler and the pinned library repositories.
 
 ```sh
 work=$(mktemp -d)
-cp target/release/kamotsu "$work/kamotsu"
+cp -R target/makoto "$work/makoto"
 for name in iroha_config iroha iroha_p2p
 do
     python3 -B libraries/checkout.py --export-services "$name" "$work/$name"
-    KAMOTSU="$work/kamotsu" sh scripts/check-services-libraries.sh --package "$name"
+    KAMOTSU="$work/makoto/bin/kamotsu" sh scripts/check-services-libraries.sh --package "$name"
 done
 ```
 
@@ -26114,8 +26750,13 @@ The release regression rejects changed steps, counts, mixed evidence,
 profile substitutions and a changed callee with the same contract.
 
 ```sh
-cargo test --release --locked --offline -p kamotsu --test native_proofs -- --include-ignored
-cargo test --release --locked --offline -p kamotsu --test manifest_profile --test compat closed_test_
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-closed \
+    proof-codec proof-commands proof-contiguous proof-contracts proof-contracts-release \
+    proof-divrem proof-fields proof-fill proof-gates proof-gates-program proof-h4 proof-ledger \
+    proof-linked-model proof-mask proof-models proof-orphans proof-programs proof-recursion \
+    proof-search proof-settlement proof-slices proof-symbolic proof-symbolic-limits \
+    proof-traits proof-transfer proof-x25519 proof-norito proof-norito-examples profile-closed
+sh toolchain/check-tools.sh target/toolchain/makoto-seed compat
 bash formal/lean/audit/NativeProof/closed_test_receipt.sh --controls --ofuda "$artifact.ofuda"
 ```
 
@@ -26131,7 +26772,7 @@ for the subsequent modular run.
 
 ### Wide division and paired timing checks on 2026-12-16
 
-The [C backend](../crates/makoto-cgen/src/int128.rs) computes signed
+The [C backend](../toolchain/cgen/fragments.c) computes signed
 and unsigned 128-bit quotients with word-sized divides. The
 [arithmetic audit](../formal/lean/audit/WideDivision.lean) covers the
 unsigned dispatch, both prefix lengths, casts, wrapped products and
@@ -26198,12 +26839,12 @@ passed 7/9 elapsed comparisons. Maintenance and full-width carries remain
 open. Replays now reject reused timing blocks across workloads and Rust
 controls. The 30 timing tests and 49 archived grouped comparisons passed.
 
-The remaining legacy qualification commands use Lean 4.30.0.
+The remaining qualification commands use Lean 4.30.0.
 
 ```sh
-cargo test --locked --offline -p makoto-cgen --lib -- wide_ int128::tests
-cargo test --locked --offline -p harae --lib
-cargo test --locked --offline -p kamotsu --bin kamotsu -- deny_division
+sh toolchain/cgen/check.sh target/toolchain/makoto-seed names stored heap texts drivers
+sh toolchain/check-tools.sh target/toolchain/makoto-seed lint
+sh toolchain/commands/check.sh target/toolchain/makoto-seed session
 bash formal/lean/audit/NativeProof/wide_division.sh --mutations
 bench=crates/makoto-cgen/benchmarks
 for suite in paired_stats projection_stats seed_timing; do
@@ -26354,7 +26995,7 @@ require the two environment variables below.
 d=formal/native/reconciliation
 e=target/services-02
 guarded="$e/niuepay-machine/retail-steps"
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 PYTHON="$py" sh "$d/step_replay.sh" --evidence "$e" --snapshot "$work/armv9.c.gz" \
   --sail-source "$sail" --archive "$guarded/run" --lean-bin "$LEAN_BIN" \
   --jobs 5 --correspondence --output "$work/branch-check"
@@ -26493,7 +27134,7 @@ the locally retained capture use a fresh output directory.
 d=formal/native/reconciliation
 e=target/services-02
 guarded="$e/niuepay-machine/retail-steps"
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 PYTHON="$py" sh "$d/step_replay.sh" --evidence "$e" --snapshot "$work/armv9.c.gz" \
   --sail-source "$sail" --archive "$guarded/run" --lean-bin "$LEAN_BIN" \
   --jobs 5 --output "$work/rechecked"
@@ -26568,7 +27209,7 @@ sh "$d/vector_segmented.sh" --continuous --evidence "$e" --lean-bin "$LEAN_BIN" 
   --snapshot "$work/armv9.c.gz" --sail-source "$sail" --runtime "$work/runtime/lib" \
   --gmp "$(brew --prefix gmp)" --output "$work/continuous"
 cmp "$whole/checked.json" "$work/continuous/checked.json"
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 PYTHON="$py" sh "$d/retail_seed_audit.sh" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --snapshot "$work/armv9.c.gz" --sail-source "$sail" --archive "$work/continuous/run" \
   --jobs 5 --output "$work/certified"
@@ -27356,7 +27997,7 @@ the checked Core and the guarded C loop, followed by linked execution.
 The frozen certificate does not qualify the new object.
 
 ```sh
-cargo test --locked --offline -p makoto-cgen --lib emission_tests::window_guards
+sh toolchain/cgen/check.sh target/toolchain/makoto-seed stored
 b=crates/makoto-cgen/benchmarks/reconciliation
 python3.12 -OB "$b/adaptive_checks.py" "$study/adaptive-run" --replay "$study"
 ```
@@ -27400,7 +28041,7 @@ reversals and the 22 earlier controls. Run on Apple ARM64 with the native profil
 outside the tool path and the evidence cache disabled.
 
 ```sh
-cargo build --release --locked --offline -p makotoc
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 study=libraries/studies/host-callers
 export KAMOTSU_EVIDENCE_CACHE=off
 sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --all-regressions \
@@ -27409,13 +28050,13 @@ sh "$study/diagnostics/remaining.sh" "$work/trials" --open-goals "$work/open.tsv
     --output "$work/remaining.md" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/proofs.sh "$work/proofs"
 sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
-sh "$study/rs16/check.sh" target/release/kamotsu "$work/proofs" "$work/iroha_config" --sanitize --controls
+sh "$study/rs16/check.sh" target/makoto/bin/kamotsu "$work/proofs" "$work/iroha_config" --sanitize --controls
 python3 -B libraries/checkout.py --export-release curve25519_dalek "$work/curve25519_dalek"
-sh "$study/fields/check.sh" "target/release/kamotsu" "$work/proofs" curve25519_dalek "$work/curve25519_dalek" "$work/iroha" --controls
+sh "$study/fields/check.sh" target/makoto/bin/kamotsu "$work/proofs" curve25519_dalek "$work/curve25519_dalek" "$work/iroha" --controls
 python3 -B libraries/checkout.py --export-release blake2 "$work/blake2"
-sh "$study/fields/check.sh" "target/release/kamotsu" "$work/proofs" blake2 "$work/blake2" "$work/iroha" --controls --sanitize
+sh "$study/fields/check.sh" target/makoto/bin/kamotsu "$work/proofs" blake2 "$work/blake2" "$work/iroha" --controls --sanitize
 ```
 
 Repeat the first diagnostic with `--require-complete` and a fresh
@@ -27496,9 +28137,9 @@ root, with the trial exports in `$work`, run
 study=libraries/studies/host-callers
 sh "$study/diagnostics/compare.sh" committee "$work/iroha"
 sh libraries/studies/proofs.sh "$work/proofs"
-sh "$study/diagnostics/release.sh" certificates target/release/kamotsu "$work/proofs" "$work/iroha" --sanitize
-sh "$study/check_records.sh" target/release/kamotsu "$work/proofs" "$work/iroha" --sanitize
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh "$study/diagnostics/release.sh" certificates target/makoto/bin/kamotsu "$work/proofs" "$work/iroha" --sanitize
+sh "$study/check_records.sh" target/makoto/bin/kamotsu "$work/proofs" "$work/iroha" --sanitize
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/diagnostics/controls/committee.tsv"
 ```
 
@@ -27629,9 +28270,9 @@ throughout with Lean and elan outside the native tool path. Omit
 the pinned Lean tools to check the independent byte models.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 diag=libraries/studies/host-callers/diagnostics
-bin=$PWD/target/release
+bin=$PWD/target/makoto/bin
 sh "$diag/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh "$diag/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
@@ -27694,10 +28335,10 @@ elan off the tool path. Omit `--sanitize` outside Apple ARM64. The final
 command uses the separate pinned Lean tools.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 study=libraries/studies/host-callers
 diag=$study/diagnostics
-bin=$PWD/target/release
+bin=$PWD/target/makoto/bin
 sh "$diag/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh "$diag/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
@@ -27705,13 +28346,14 @@ sh "$diag/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" --output "$
 sh libraries/studies/proofs.sh "$work/proofs"
 for root in iroha iroha_p2p
 do
-    for suite in consensus transactions membership selection
+    for suite in consensus transactions membership
     do
-        python3 -B "$diag/$suite.py" "$work/$root"
+        sh "$diag/compare.sh" "$suite" "$work/$root"
     done
     sh libraries/studies/controls.sh "$bin/kamotsu" "$work/proofs" \
         "$work/$root/$root" "$work/$root/coverage.json" "$diag/controls/selectors.tsv"
 done
+sh "$diag/compare.sh" selection "$work/iroha"
 python3 -B "$diag/relay.py" "$work/iroha_p2p"
 python3 -B "$diag/shared.py" "$work/iroha_p2p"
 sh "$study/check_records.sh" "$bin/kamotsu" "$work/proofs" "$work/iroha" --sanitize
@@ -27783,20 +28425,21 @@ and keep Lean and elan outside the native proof path. The last command
 uses the pinned Lean tools for the separate mathematical models.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 diag=libraries/studies/host-callers/diagnostics
-bin=$PWD/target/release
+bin=$PWD/target/makoto/bin
 sh "$diag/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh "$diag/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" --output "$work/remaining.md" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 for root in iroha iroha_p2p
 do
-    for suite in boundaries transactions signature nonce
+    for suite in transactions signature nonce
     do
-        python3 -B "$diag/$suite.py" "$work/$root"
+        sh "$diag/compare.sh" "$suite" "$work/$root"
     done
 done
+sh "$diag/compare.sh" boundaries "$work/iroha"
 python3 -B "$diag/authority.py" "$work/iroha_p2p"
 python3 -B "$diag/shared.py" "$work/iroha_p2p"
 sh libraries/studies/proofs.sh "$work/proofs"
@@ -27867,7 +28510,7 @@ Use Python 3.11 or later and run from the repository root.
 
 ```sh
 study=libraries/studies/host-callers
-bin=${CARGO_TARGET_DIR:-target}/release
+bin=target/makoto/bin
 sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "$work/open.tsv" \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh "$study/diagnostics/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" \
@@ -27937,9 +28580,9 @@ and keep `work` set to the directory containing them. With one frozen
 compiler build on Apple ARM64, run
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 study=libraries/studies/host-callers
-bin=${CARGO_TARGET_DIR:-target}/release
+bin=target/makoto/bin
 sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --all-regressions \
     --open-goals "$work/open.tsv" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh "$study/diagnostics/remaining.sh" "$work/trials" --open-goals "$work/open.tsv" \
@@ -28065,7 +28708,7 @@ The release gate includes every original test and every required
 example in the linked dependencies.
 
 ```sh
-kamotsu="$PWD/target/release/kamotsu"
+kamotsu="$PWD/target/makoto/bin/kamotsu"
 for name in sm3 keccak
 do
     KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package "$name" --sanitize
@@ -28103,7 +28746,7 @@ boundary](native-proof-soundness.md). The [ARM64 inventory](arm64-qualification-
 tracks machine-code qualification separately.
 
 ```sh
-kamotsu="$PWD/target/release/kamotsu"
+kamotsu="$PWD/target/makoto/bin/kamotsu"
 for name in hex http chacha20 sm4
 do
     KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package "$name" --sanitize
@@ -28182,12 +28825,10 @@ decimal uniqueness and check the last digit separately for literals
 outside the signed coefficient range.
 
 ```sh
-kamotsu="$PWD/target/release/kamotsu"
+kamotsu="$PWD/target/makoto/bin/kamotsu"
 KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package itoa --sanitize
 work=$(mktemp -d)
 python3 -B libraries/checkout.py --export-release itoa "$work/export"
-(cd "$work/export/itoa/conformance" && cargo fetch --locked)
-CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/itoa/conformance/compare.py" --kamotsu "$kamotsu"
 sh libraries/studies/host-callers/diagnostics/arithmetic.sh "$work/export"
 ```
 
@@ -28197,7 +28838,9 @@ wrong sign, a missing carry, a nondecreasing recursive limit and a
 false short-buffer assertion. Altering the weights of a bounds witness
 and recomputing its address reached K0207. The two typed readers agreed
 on 616 controls and accepted all 420 certificates. Both execution modes
-matched all 364 Rust records. The [linked comparison](../libraries/studies/host-callers/diagnostics/boundaries.mkt)
+matched all 364 Rust records. At the time `conformance/compare.py` of the
+exported library built the Rust program for these records. The
+[linked comparison](../libraries/studies/host-callers/diagnostics/boundaries.mkt)
 checked 1,408 additional writes. The final command uses Lean 4.30.0 and
 `leanchecker` to check a [separate model](../libraries/studies/host-callers/diagnostics/Decimal.lean).
 Its correspondence to the pinned sources is manually reviewed.
@@ -28268,7 +28911,7 @@ libraries available. On hosts without the Apple sanitizer recipe,
 omit `--sanitize` to retain interpreter, release and verifier checks.
 
 ```sh
-kamotsu="$PWD/target/release/kamotsu"
+kamotsu="$PWD/target/makoto/bin/kamotsu"
 for package in arrayvec ctr ed25519 subtle
 do
     KAMOTSU="$kamotsu" sh scripts/check-services-libraries.sh --package "$package" --sanitize
@@ -28385,7 +29028,7 @@ sh "$diag/check.sh" "$work/trials" "$work/core" --all-regressions --open-goals "
 sh libraries/studies/proofs.sh "$work/proofs"
 for name in iroha iroha_p2p
 do
-    sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
         "$work/$name/$name" "$work/$name/coverage.json" "$diag/controls/boundaries.tsv"
 done
 for probe in boundaries blocks transactions
@@ -28452,7 +29095,7 @@ sh "$diag/check.sh" "$work/trials" "$work/core" --stream-regressions --open-goal
 sh libraries/studies/proofs.sh "$work/proofs"
 for name in iroha iroha_p2p
 do
-    sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
         "$work/$name/$name" "$work/$name/coverage.json" "$diag/controls/streams.tsv"
 done
 sh "$diag/compare.sh" streams "$work/iroha"
@@ -28513,7 +29156,7 @@ sh libraries/studies/proofs.sh "$work/proofs"
 for name in iroha iroha_p2p
 do
     python3 -B "$diag/shared.py" "$work/$name"
-    sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+    sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
         "$work/$name/$name" "$work/$name/coverage.json" "$diag/controls/shared.tsv"
 done
 ```
@@ -28569,9 +29212,9 @@ sh "$study/check.sh" "$work/trials" "$work/core" --consensus-regressions --open-
     "$work/iroha" "$work/iroha_p2p"
 sh "$study/check.sh" "$work/trials" "$work/core" --config-regressions --open-goals "$work/config.tsv" "$work/iroha_config"
 sh libraries/studies/proofs.sh "$work/proofs"
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/consensus.tsv"
-sh "$study/blake3.sh" "$work/iroha" --controls target/release/kamotsu "$work/proofs"
+sh "$study/blake3.sh" "$work/iroha" --controls target/makoto/bin/kamotsu "$work/proofs"
 for probe in consensus epoch transfer
 do
     sh "$study/compare.sh" "$probe" "$work/iroha"
@@ -28636,12 +29279,12 @@ run the following on Apple ARM64.
 ```sh
 study=libraries/studies/host-callers
 sh libraries/studies/proofs.sh "$work/proofs"
-sh "$study/check_records.sh" target/release/kamotsu "$work/proofs" "$work/iroha" --sanitize
+sh "$study/check_records.sh" target/makoto/bin/kamotsu "$work/proofs" "$work/iroha" --sanitize
 sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --record-regressions "$work/iroha" "$work/iroha_p2p"
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/diagnostics/controls/records.tsv"
 sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --config-regressions "$work/iroha_config"
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
 ```
 
@@ -28806,7 +29449,7 @@ study=libraries/studies/host-callers
 sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
 sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --config-regressions "$work/iroha_config"
 sh libraries/studies/proofs.sh "$work/proofs"
-sh libraries/studies/controls.sh "${CARGO_TARGET_DIR:-target}/release/kamotsu" "$work/proofs" \
+sh libraries/studies/controls.sh "target/makoto/bin/kamotsu" "$work/proofs" \
     "$work/iroha_config/iroha_config" "$work/iroha_config/coverage.json" "$study/diagnostics/controls/configuration.tsv"
 sh "$study/check_primitives.sh" "$work/proofs" "$work/iroha_config"
 sh "$study/diagnostics/compare.sh" operator "$work/iroha_config"
@@ -28872,7 +29515,7 @@ cover the Rust comparison. Use the [three trial commands](../libraries/studies/h
 for the [remaining library migrations](#remaining-library-migrations).
 
 ```sh
-bin=${CARGO_TARGET_DIR:-target}/release
+bin=target/makoto/bin
 KAMOTSU="$bin/kamotsu" sh scripts/check-services-libraries.sh --package num_bigint --sanitize
 sh libraries/studies/host-callers/diagnostics/compare.sh writers "$work/iroha_config"
 sh libraries/studies/proofs.sh "$work/proofs"
@@ -28937,10 +29580,10 @@ workspace run with this build reported **2,121 passed, 138 ignored**.
 The opt-in regressions are counted separately.
 
 ```bash
-cargo test --release --locked --offline -p ukehi --lib ground
-cargo test --release --locked --offline -p kamotsu --test native_proofs large_array_writes
-cargo test --release --locked --offline -p kamotsu --lib native_proof::lower::tests
-cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+sh toolchain/obligations/check.sh target/toolchain/makoto-seed cases
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-norito \
+    proof-norito-examples
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases
 bash formal/lean/audit/NativeProof/ground_source.sh --mutations --big-proofs
 bash formal/lean/audit/NativeProof/raw_ground.sh --cases
 cd formal/lean
@@ -28990,23 +29633,21 @@ checks, 54 source fixtures, ten Core controls and both S2-22 tests
 passed. All eight certificate tests passed with a 0.1 reader built
 from `ec4600f0cdac72db1893c2773b3d771ed5af1bd9a08be8c5cce2e7dd32fb9b67`.
 That reader refused the newer fields at step 1 with O0603. All three
-[wording checks](../crates/kamotsu/tests/services_wording.rs) passed.
+[wording checks](../toolchain/package-tests/service-wording.sh) passed.
 They check the trusted components, distinguish total and partial entry
 points and withhold the acceptance message on a policy refusal.
 
-To reproduce the workspace run, use a fresh target directory and the
-same release settings. For the opt-in tests supply the matching native
-tools, a separate 0.1 reader in `KAMOTSU_01` and the pinned Git objects.
+The workspace run used a fresh target directory and the release settings
+of that revision. Its tests are now the parts of the checks below. Some
+of them need the matching native tools, a separate 0.1 reader in
+`KAMOTSU_01` and the pinned Git objects, and say when they were skipped.
 
 ```bash
-export RUSTFLAGS=-Dwarnings RUST_MIN_STACK=16777216 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64
-export CARGO_TARGET_DIR=$(mktemp -d) KAMOTSU_JOBS=5 RUST_TEST_THREADS=4
-flags=(--release --locked --offline --config 'profile.release.package.kamotsu.opt-level=1' --config 'profile.release.package.ukehi.opt-level=1')
-cargo build "${flags[@]}" --workspace
-cargo test "${flags[@]}" --workspace --no-fail-fast
-cargo test "${flags[@]}" -p kamotsu --test services_acceptance --test services_std --test services_soundness -- --ignored
-cargo test "${flags[@]}" -p kamotsu --test services_gate --test services_wording -- --include-ignored
-cargo test "${flags[@]}" -p kamotsu --test native_proofs signed_norito -- --ignored
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+sh toolchain/check-tools.sh target/toolchain/makoto-seed
+sh toolchain/commands/check.sh target/toolchain/makoto-seed
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed
 bash formal/lean/check.sh
 ```
 
@@ -29062,15 +29703,14 @@ The WebSocket application rechecks the first three libraries under the
 0.2 interpretation. The wide slice harness checks the fourth. Counts across
 packages include linked obligations in each program.
 
-Use Python 3.11 or newer with the library pins checked out. To reproduce
-the compiler build, use the [release settings](#local-results-on-2026-12-13)
-in a fresh target and add the front-end setting below.
+Use Python 3.11 or newer with the library pins checked out and build the
+tools as in the [local results](#local-results-on-2026-12-13). The compiler
+of this run was a Rust build with its front end at a lower optimization level.
 
 ```bash
-cargo build "${flags[@]}" --config 'profile.release.package.makoto-front.opt-level=1' -p kamotsu
 python3 -B libraries/test_checkout.py
-KAMOTSU="$CARGO_TARGET_DIR/release/kamotsu" sh scripts/check-services-libraries.sh --standalone --sanitize
-python3 -B libraries/conformance/base64/compare.py --kamotsu "$CARGO_TARGET_DIR/release/kamotsu"
+KAMOTSU="target/makoto/bin/kamotsu" sh scripts/check-services-libraries.sh --standalone --sanitize
+python3 -B libraries/conformance/base64/compare.py --kamotsu "target/makoto/bin/kamotsu"
 ```
 
 The [script](../scripts/check-services-libraries.sh) checks the ordered
@@ -29127,7 +29767,7 @@ replayed 18 obligations. The [file test](../crates/kamotsu/tests/fixtures/servic
 replayed eight, independently verified and returned success after writing
 and reading a single byte. Three false claims stayed open, covering
 guaranteed creation, a full write and the value read. Reproduce with
-`cargo test --release --locked --offline -p kamotsu --test services_gate -- --include-ignored --skip a_02_certificate_given_to_a_01_reader`.
+`sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-gate service-gate-files service-gate-world`.
 
 Across the original eight libraries and this file example, the independent wire
 and typed readers checked 3,709 certificates in nine Ofuda. The typed
@@ -29163,7 +29803,7 @@ compares clock, random, argument and environment observations in fresh
 native processes. An invalid random request consumes nothing. A short
 stream stops the comparison with status 3. The deadline check uses a
 fixed scheduler to distinguish a timer expiration from a permit or
-cancellation. Run `cargo test --release --locked --offline -p makoto-cgen --lib world_waits`.
+cancellation. Run `sh toolchain/cgen/check.sh target/toolchain/makoto-seed texts`.
 Test inputs are only emitted for checked test suites.
 
 The [C runtime test](../crates/makoto-cgen/tests/runtime/world_inputs.c)
@@ -29189,9 +29829,9 @@ Their separate `makoto-linear/4-crypto-equality/1` interpretation checks
 the original conditional equations and both full-buffer write guards.
 
 ```bash
-cargo test --release --locked --offline -p makoto-front --lib intrinsics
-cargo test --release --locked --offline -p kamotsu --lib host_equality
-cargo test --release --locked --offline -p kamotsu --test native_proofs h4_library
+sh toolchain/front/check.sh target/toolchain/makoto-seed tests cases runs
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases changed
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-h4
 ```
 
 The declaration tests reject changed symbols, reordered or missing inputs,
@@ -29212,11 +29852,11 @@ assertions, a missing preparation flag and a rehashed BLS witness with
 zero weights. The proof relies on the stated successful host equations.
 The C runtime and cryptographic provider remain trusted.
 
-A [linked module test](../crates/kamotsu/tests/linked_operations.rs)
+A [linked module test](../toolchain/package-tests/linked-operations.sh)
 checks 0.1 declarations and recursion under a 0.2 consumer. The linker
 uses the owning manifest to resolve legacy names. A service can refer to
 `payload::capacity` while `capacity(v)` remains the vector operation.
-Run `cargo test --release --locked --offline -p kamotsu --test linked_operations --test services_digests`.
+Run `sh toolchain/package-tests/check.sh target/toolchain/makoto-seed linked-operations service-digests`.
 
 #### Configuration reader
 
@@ -29226,8 +29866,8 @@ To repeat it with Lean hidden, run
 
 ```bash
 sh libraries/studies/proofs.sh target/proofs
-sh libraries/studies/configuration/check.sh prove target/release/kamotsu target/proofs
-python3 -B libraries/studies/configuration/vectors.py --kamotsu target/release/kamotsu
+sh libraries/studies/configuration/check.sh prove target/makoto/bin/kamotsu target/proofs
+python3 -B libraries/studies/configuration/vectors.py --kamotsu target/makoto/bin/kamotsu
 bash libraries/studies/configuration/diagnostics.sh
 sh scripts/check-services-libraries.sh --package toml --sanitize
 sh scripts/check-services-libraries.sh --package iroha_config_base --sanitize
@@ -29272,8 +29912,8 @@ checked both parsers against their own path limits. Makoto accepted
 were the expected differences between the 512-byte decoded path
 boundary and the pinned Rust parser's 80-component boundary.
 All 2,016 queries were distinct. The
-[vector runner](../libraries/studies/configuration/vectors.py) needs
-the locked Rust dependencies in the local Cargo cache.
+[vector runner](../libraries/studies/configuration/vectors.py) built
+that parser at the time. It now compares with recorded answers.
 The source graph conformance executable replayed 6,684/6,684 and
 agreed with Iroha's Rust reader on 17 path orders and 17 refusals.
 Follow the exported READMEs for the differential drivers. Run them in
@@ -29433,9 +30073,8 @@ AddressSanitizer and ThreadSanitizer agreed on all 37 cases.
 The [writer audit](#owned-values-in-kvstore) rejected 124 individual
 changes to early return statements or digests. The workspace library
 suite passed 1,140 tests with nine ignored, and all 26 native behavior
-tests passed. Reproduce on the frozen source with
-`cargo test --release --locked --offline --workspace --lib` and
-`cargo test --release --locked --offline -p makoto-cgen --test behavior`.
+tests passed. Both suites were in Rust. Their checks are now the parts of
+`sh toolchain/check-tools.sh target/toolchain/makoto-seed`.
 
 The frozen Apple ARM64 compiler for the new table examples is stage S0,
 build `da37eb23d51d126dffbc0f781e9b6d23677b9bd9209ddcf8837a2dfdbb8efd20`.
@@ -29638,8 +30277,8 @@ eight release tests, two native argument checks and 53 soundness tests.
 The 0.1 reader was `d5507daa…0d52ee9`. The initial workspace library
 run still expected 14 sorting examples. The frontend test now checks
 all 16 and requires both a permitted and a forbidden result for
-`Key::clone`. Running `cargo test --locked --offline --workspace --lib`
-again passed 1,085 tests with nine ignored. The full workspace integration
+`Key::clone`. A second run of the Rust library suite passed 1,085 tests
+with nine ignored. The full workspace integration
 suite remains a separate gate.
 
 Run the qualification on disposable copies with sibling dependencies
@@ -29648,8 +30287,8 @@ in place. Use an empty evidence cache for the first release, move
 and the lock. Use the independent readers on the resulting archives.
 
 ```sh
-cargo test --locked --offline -p kamotsu --lib -- native_proof::lower::tests record_cases constructor_equality record_sequences record_specialization
-python3.12 -B scripts/check-services-cache.py --tool target/release/kamotsu --jobs 3
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases releases changed
+python3.12 -B scripts/check-services-cache.py --tool target/makoto/bin/kamotsu --jobs 3
 bash formal/lean/audit/NativeProof/evidence_wire.sh --controls --ofuda "$OFUDA"
 bash formal/lean/audit/NativeProof/evidence_read.sh --ofuda "$OFUDA"
 ```
@@ -29684,7 +30323,7 @@ The [host decoder](../formal/lean/audit/NativeProof/EchoHost.lean) checks
 handles, buffer windows, byte counts and EOF. The [loopback audit](../formal/lean/audit/NativeProof/echo_host.sh)
 used the real C network runtime and an independent TCP peer. Lean checked two
 observed executions and rejected 18 altered records. The [interpreter
-tests](../crates/kamotsu/tests/services_acceptance/echo_trace.rs) separately
+tests](../toolchain/package-tests/service-frame.sh) separately
 exercise the package's frame function. The [handler audit](#echo-on-apple-arm64)
 also derives the buffer offsets and lengths by interpreting the handler's
 Core instructions and compares the peer bytes with a verified executable.
@@ -29762,10 +30401,10 @@ for a reviewed release.
 ```sh
 python3.11 -B libraries/checkout.py --export-release norito "$EXPORTS"
 pkg="$EXPORTS/norito"
-target/release/kamotsu --package "$pkg" proof-coverage
-target/release/kamotsu --package "$pkg" build --release --unreviewed --native-proofs
-target/release/kamotsu --package "$pkg" verify --unreviewed "$pkg/target/release/norito.ofuda" "$pkg/target/release/norito"
-target/release/kamotsu --package "$pkg" build --release --unreviewed --locked
+target/makoto/bin/kamotsu --package "$pkg" proof-coverage
+target/makoto/bin/kamotsu --package "$pkg" build --release --unreviewed --native-proofs
+target/makoto/bin/kamotsu --package "$pkg" verify --unreviewed "$pkg/target/release/norito.ofuda" "$pkg/target/release/norito"
+target/makoto/bin/kamotsu --package "$pkg" build --release --unreviewed --locked
 ```
 
 On Apple ARM64, frozen build `318c3868…a656ce` also verified the export
@@ -29865,7 +30504,7 @@ preceding proof assertions. A source change requires a fresh unlock
 and new receipts. For either spelling run the service commands below.
 The negative leading-plus edit now opens the run assertion and three
 return checks in `parse`, including the accept-set postcondition.
-The [acceptance test](../crates/kamotsu/tests/services_acceptance.rs)
+The [acceptance test](../toolchain/package-tests/service-mutants.sh)
 requires exactly those locations and release refusal. The
 [focused tests](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
 also check the wrong variant, changed payload, incomplete applications
@@ -29882,7 +30521,7 @@ ones proved. One unnecessary cast and its former check disappeared.
 The open groups at that point were 26 postconditions, seven assertions, six lemma
 conclusions, `format#s20.precondition.1` and
 `integer_part#s6.invariant_preserved.3`. The
-[arithmetic regression](../crates/kamotsu/tests/amount_arithmetic.rs)
+[arithmetic regression](../toolchain/package-tests/amount.sh)
 includes the maximum value, both overflow boundaries and untouched
 output bytes.
 
@@ -29943,7 +30582,7 @@ On the optimized build `d17f9627…d342382a`, independent verification
 accepted all 907 goals. A locked rebuild matched every byte. All
 19 native cases agreed with the interpreter for seeds 0 to 15.
 Separate ASan and TSan runs passed. To repeat the seed sweep, run
-`cargo test --release --locked --offline -p kamotsu --test services_acceptance sorted_native_and_sanitized -- --ignored`.
+`sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-seeds service-sanitizers`.
 This build and `7afc788f…0400dac` each preserved all 3,121 ordered
 obligations of the original seven and pinned Norito by ID, class,
 goal digest and replay verdict.
@@ -30037,12 +30676,9 @@ controls. The key exercises the protocol without conveying human approval.
 Use an isolated package and one fixed compiler, with Lean off the path.
 
 ```sh
-cargo test --locked --offline -p kamotsu --lib -- native_proof::lower::tests record_cases
-cargo test --locked --offline -p kamotsu --test services_acceptance -- router_proves_and_runs_without_lean router_rejects_a_status_zero_handler
-cargo test --locked --offline -p kamotsu --test services_acceptance -- amount_proves_and_runs_without_lean amount_rejects_a_leading_plus amount_checks_the_parse_result_tag_and_payload
-cargo test --locked --offline -p kamotsu --lib -- native_proof::lower::tests record_cases constructor_equality record_specialization record_sequences
-cargo test --locked --offline -p kamotsu --test services_acceptance -- sorted_proves_and_runs_without_lean sorted_rejects_a_weak_cmp sorted_rejects_a_missing_law
-cargo test --locked --offline -p kamotsu --test services_native_arguments --test amount_arithmetic
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases releases changed
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-packages \
+    service-mutants service-sorted service-examples amount
 kamotsu --package examples/0.2/amount proof-coverage
 kamotsu --package examples/0.2/sorted proof-coverage
 KAMOTSU=$(command -v kamotsu)
@@ -30080,9 +30716,10 @@ Moving the public `AmountError::code` contract into a declaration-only
 subject. Every ID and goal digest stayed identical in order across that
 move. Run the `inherent_method_review` test in `kamotsu --test reviews` and
 the `inherent_contracts` and `spec_examples` tests in `makoto-front --lib`.
-The [interpreter regression](../crates/kamotsu/tests/services_acceptance.rs)
-checks all seven tests and 28 examples across `amount`, `router` and `echo`
-including the absence of undecided runtime checks. It exercises the test
+The interpreter regressions ([`amount` and `router`](../toolchain/package-tests/service-packages.sh),
+[`echo`](../toolchain/package-tests/service-packages-echo.sh))
+check all seven tests and 28 examples across `amount`, `router` and `echo`
+including the absence of undecided runtime checks. They exercise the test
 functions without starting a listener.
 
 A guarded vector program replayed 2/2 goals. An allocation-only policy
@@ -30112,10 +30749,11 @@ regressions in their own run. Its [fee reconciliation result](../crates/makoto-c
 was 1.121× the same-column Rust kernel on Apple ARM64, with 49/60 paired wins.
 
 ```sh
-cargo test --locked --offline -p makoto-front --lib
-cargo test --locked --offline -p kamotsu --test services_soundness
-cargo test --locked --offline -p kamotsu --test services_acceptance -- amount_router_and_echo_run_their_tests_and_examples echo_rejects_send_under_lock
-cargo test --release --locked --offline -p makotoc --test services_export -- --include-ignored
+sh toolchain/check-tools.sh target/toolchain/makoto-seed front
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-refused service-open \
+    service-open-more service-traits service-snapshot service-release-snapshot service-native \
+    service-sanitizers service-shapes service-conventions service-packages \
+    service-packages-echo service-echo-review service-export service-export-string
 kamotsu --package examples/0.2/amount proof-coverage
 kamotsu --package examples/0.2/router proof-coverage
 ```
@@ -30137,7 +30775,7 @@ the release. The loopback gate passed four single clients and two overlapping
 clients. The local compiler uses the same pinned LLVM 20.1.8 binaries at an
 alternate absolute path, which changes its recipe identity.
 
-The [mutation regression](../crates/kamotsu/tests/services_acceptance.rs)
+The [mutation regression](../toolchain/package-tests/service-echo-review.sh)
 keeps the linked review digest fixed. Dropping a complete frame, refusing
 two-digit ports, resetting the capped sent count and returning zero without
 attempting a write each fail a postcondition in the corresponding function.
@@ -30155,13 +30793,13 @@ instructions and runs 1,021 schedules up to eight bytes plus six handler
 cases. Lean replayed 29 observed schedules up to three bytes.
 
 ```text
-cargo test --locked --offline -p kamotsu --test services_acceptance -- echo_rejects_review_mutations echo_proves_and_runs_without_lean
-cargo build --release --locked -p kamotsu --example echo_core
-bash formal/lean/audit/NativeProof/echo_delivery.sh --package PACKAGE --observer OBSERVER --ofuda VERIFIED_OFUDA
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-packages-echo service-echo-review
+KAMOTSU="$PWD/target/makoto/bin/kamotsu" bash formal/lean/audit/NativeProof/echo_delivery.sh --package PACKAGE --ofuda VERIFIED_OFUDA
 ```
 
-Use the `target/release/examples/echo_core` executable for the host. For
-the additional Lean checks, build the audit modules, then run the last
+The audit builds its observer from Makoto with the compiler that `KAMOTSU`
+names. To use a built one, add `--observer FILE`. For the additional
+Lean checks, build the audit modules, then run the last
 command from `formal/lean` with `lake env bash audit/NativeProof/echo_delivery.sh`,
 absolute input paths and `--lean`. The first open family is general
 correspondence of every compiled connection with the finite history model.
@@ -30177,7 +30815,7 @@ Ofuda and all evidence. The rehearsal used `--unreviewed` and the example's
 policy with `allow_partial = true`. Setting it to false refused `main::main`
 at step 6 with O0922. The verifier policy must be a separate file. Editing
 the packaged `Kotowari.toml` instead gave O0701 at the source check in step 4.
-The [acceptance suite](../crates/kamotsu/tests/services_acceptance.rs) checks
+The [acceptance suite](../toolchain/package-tests/service-packages-echo.sh) checks
 both refusals. The same compiler reproduced all 145 files with a temporary
 test signature and an external review policy. Both [typed evidence readers](../formal/lean/audit/NativeProof/evidence_read.sh)
 agreed on 134 wire controls and accepted the 142 Echo certificates and
@@ -30356,15 +30994,14 @@ Linux architecture the corresponding runtime command is
 `bash crates/makoto-cgen/tests/runtime/linux-musl.sh`.
 
 ```sh
-cargo test --release --locked --offline -p makoto-front -p ukehi --lib
-cargo test --release --locked --offline -p kamotsu --test services_soundness -- --include-ignored
-cargo test --release --locked --offline -p kamotsu --test services_tcp -- --include-ignored
-cargo test --release --locked --offline -p kamotsu --test services_env -- --include-ignored
-cargo test --release --locked --offline -p kamotsu --test services_core --test services_digests
-cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
-cargo test --locked --offline -p makoto-core --lib intrinsics::tests
-cargo test --locked --offline -p kamotsu --lib -- native_proof::lower::tests package::local::std_link_tests guarded_push guarded_data finite_collections closed_constructor closed_vector host_equality
-cargo test --release --locked --offline -p kamotsu --test services_acceptance -- echo_trace:: echo_rejects_send_under_lock every_package_follows_the_conventions
+sh toolchain/check-tools.sh target/toolchain/makoto-seed front obligations validate
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-refused service-open \
+    service-open-more service-traits service-snapshot service-release-snapshot service-native \
+    service-sanitizers service-shapes service-conventions service-tcp service-env service-core \
+    service-digests proof-norito proof-norito-examples service-packages-echo \
+    service-echo-review service-frame service-trace
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases changed
+sh toolchain/commands/check.sh target/toolchain/makoto-seed linking
 ```
 
 ### Guarded results and finite collections
@@ -30427,7 +31064,7 @@ locked rebuild and compare every file.
 ```sh
 kamotsu --package "$amount" prove --native-proofs --item amount::digit
 kamotsu --package "$amount" prove --native-proofs --item 'amount::@example1'
-cargo test --locked --offline -p kamotsu --lib -- guarded_data finite_collections
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases changed
 kamotsu --package "$pkg" build --release --native-proofs --unreviewed
 kamotsu --package "$pkg" verify --unreviewed --policy "$pkg/Kotowari.toml" "$pkg/target/release/$name.ofuda" "$pkg/target/release/$name"
 kamotsu --package "$pkg" build --release --locked --unreviewed
@@ -30455,7 +31092,7 @@ in force.
 
 The [map and sequence fixture](../crates/kamotsu/tests/fixtures/collection_updates.mkt)
 has six obligations. Its clean locked rebuild matched every file.
-The [replay tests](../crates/kamotsu/tests/linked_countdown.rs) replace
+The [replay tests](../toolchain/package-tests/linked-updates.sh) replace
 the weights in each of the four prepared witnesses with zeros, recompute
 both evidence references and require K0402 for the original obligation.
 The three map identities use direct translation and the read after the
@@ -30474,10 +31111,10 @@ opens just its third example obligation. The [library test](../crates/kamotsu/te
 checks the release policy in addition to proof coverage.
 
 ```sh
-cargo test --locked --offline -p kamotsu --test linked_countdown
-cargo test --locked --offline -p kamotsu --test services_std -- owned_table
-cargo test --locked --offline -p kamotsu --test services_acceptance -- kvstore_
-cargo test --release --locked --offline -p kamotsu --test services_acceptance kvstore_passes -- --ignored
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed linked-countdown linked-map \
+    linked-updates service-std-chain service-release-collections service-packages-store \
+    service-store service-store-history service-store-demo service-store-faults service-seeds \
+    service-sanitizers
 ```
 
 #### Store ranges, lookups and rollback
@@ -30487,7 +31124,7 @@ uses the exact recursive equation only for a well-formed map and a
 present, well-formed node. A write followed by restoration must use
 the same map and key and supply the old lookup, including absence.
 The [two prepared profiles](../kotowari/A3-native-linear.md#one-linked-fold-step)
-have separate identities. The [release test](../crates/kamotsu/tests/linked_countdown.rs)
+have separate identities. The [release test](../toolchain/package-tests/linked-map.sh)
 checks seven obligations with Lean hidden, reproduces the artifact,
 lock and evidence bytes from a clean build, and rejects both a wrong
 key and an omitted absence condition. Changing the weights of any of
@@ -30508,7 +31145,7 @@ for `e`. After undoing all writes, one more undo must report an empty
 history. The ordinary run took no retries. Each of the **41** single
 allocation failures caused exactly one retry.
 
-The [failure control](../crates/kamotsu/tests/services_acceptance.rs)
+The [failure control](../toolchain/package-tests/service-store-history.sh)
 pushes a history node when growing the table fails. For a fresh key this
 preserves both the empty map and its origin. The interpreter caught the
 extra step at the sixth postcondition of `put`. In a disposable copy,
@@ -30518,7 +31155,7 @@ two goals open under `prove --native-proofs --item kvstore::put`. Both
 reached the observation limit. Only the history clause failed at runtime.
 
 A positive example checks that its contract allows a particular result.
-The [execution test](../crates/kamotsu/tests/services_acceptance.rs)
+The [execution test](../toolchain/package-tests/service-store-faults.sh)
 also checks that each stated result and final mutable argument actually
 occurs. With allocation available, `push_byte` appends the byte. Failing
 the first allocation produces the other stated outcome, `Err(AllocError)`
@@ -30671,7 +31308,7 @@ The [demo](../examples/0.2/kvstore/src/main.mkt) now checks both writes,
 both returned byte strings, the miss, deletion and undo. A failed read
 after deletion used to print an error and continue to a successful exit.
 At allocation 21 the expected transcript is now `green\nout of memory\n`
-and the exit status is 1. The [execution tests](../crates/kamotsu/tests/services_acceptance.rs)
+and the exit status is 1. The [execution tests](../toolchain/package-tests/service-store-demo.sh)
 check the clean run and all 28 failure positions, independently of the
 12 positions in the package test suite. The compiled tests substitute
 a counting allocator in a temporary translation unit.
@@ -30712,7 +31349,7 @@ for every positive 64-bit stride. For example, at a full capacity of
 48,038,396,025,285,291 entries the next append can request exactly one
 more slot. Doubling would be too large.
 
-The [source tests](../crates/kamotsu/tests/services_reserve.rs) use
+The [source tests](../toolchain/package-tests/service-reserve.sh) use
 20 element types at their last admissible count and one above it.
 The extracted Rust decision matched 11,869 additional cases. The
 [generated C test](../formal/lean/audit/NativeProof/reserve_audit/check.sh)
@@ -32492,7 +33129,7 @@ The locked rebuild reproduced the lock, executable, Ofuda and all
 witness bytes. The demo printed `green`, `-`, `green` on separate lines.
 The three tests and 34 linked examples agreed with the interpreter
 in ordinary checked, AddressSanitizer and ThreadSanitizer runs. None
-were skipped. The [demo tests](../crates/kamotsu/tests/services_acceptance.rs)
+were skipped. The [demo tests](../toolchain/package-tests/service-store-demo.sh)
 matched output, allocation count and status in the interpreter and
 instrumented checked and release C for the successful run and all
 28 failures. At position 21, the CLI also stopped with status 1
@@ -32645,7 +33282,7 @@ theorem slots, axiom checks, statements and digests. They include hiding
 a proof file in a block comment, adding a section premise and moving
 checks into a definition that never runs. Scope controls omit one of two
 sites with the same digest and try counting an ID in two families.
-Two [interpreter controls](../crates/kamotsu/tests/services_acceptance.rs)
+Two [interpreter controls](../toolchain/package-tests/service-store-history.sh)
 clear the history while leaving the expected bytes in the map. Losing
 the tail on success violated `undo` postconditions 3 and 4. Losing the
 head on allocation failure violated 3 and 5 at positions 11 and 12.
@@ -32752,43 +33389,37 @@ and `lake env bash audit/NativeProof/check_modules.sh` from
 
 ```sh
 set -eu
-cargo test --locked --offline -p ukehi --lib countdown::collections_tests
-cargo test --locked --offline -p kamotsu --lib native_proof::lower::tests
-cargo test --locked --offline -p kamotsu --lib -- closed_store record_paths structural_wf fold_step map_cancel map_updates
-cargo test --locked --offline -p kamotsu --test linked_countdown
-cargo test --locked --offline -p makoto-front --lib -- kvstore_ tests_02::alloc_result
-cargo test --release --locked --offline -p makoto-interp --lib
-cargo test --release --locked --offline -p kamotsu --test services_reserve
+sh toolchain/obligations/check.sh target/toolchain/makoto-seed cases
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed store cases changed
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed linked-countdown linked-map \
+    linked-updates service-reserve
+sh toolchain/front/check.sh target/toolchain/makoto-seed tests cases runs
+sh toolchain/check-tools.sh target/toolchain/makoto-seed interp
 bash formal/lean/audit/NativeProof/runtime_entry.sh
 bash formal/lean/audit/NativeProof/runtime_refinement.sh --mutations
 bash formal/lean/audit/NativeProof/core_witness.sh
-cargo test --release --locked --offline -p kamotsu --test services_acceptance -- kvstore_demo_
-cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
-cargo test --locked --offline -p kamotsu --test services_acceptance -- kvstore_replays_each_origin kvstore_colliding_keys kvstore_failed_growth kvstore_undo_distinguishes
-cargo test --release --locked --offline -p kamotsu --test services_acceptance -- --ignored kvstore_passes kvstore_native_and_sanitized kvstore_survives_every_allocation_failure
-cargo test --locked --offline -p kamotsu --test services_std -- chain_lookup failed_growth appending_a_duplicate replacement_must removal_must replacing_and_removing
-cargo test --release --locked --offline -p kamotsu --test services_std owned_table_release
-cargo test --locked --offline -p kamotsu --test services_std appending_an_owned_entry
-cargo test --locked --offline -p kamotsu --test services_acceptance -- kvstore_checks_the_saved_value kvstore_lookup_proves kvstore_undo_replays kvstore_proves_all_four kvstore_undo_restores kvstore_proves_the_saved_lookup
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-store-demo \
+    proof-norito proof-norito-examples service-store service-store-history \
+    service-packages-store service-store-faults service-seeds service-sanitizers \
+    service-std-chain service-collision service-release-collections
 bash formal/lean/audit/NativeProof/evidence_wire.sh --controls
 bash formal/lean/audit/NativeProof/evidence_read.sh
-cargo build --release --locked --offline -p kamotsu
 out=$(mktemp -d)
-cp "${CARGO_TARGET_DIR:-target}/release/kamotsu" "$out/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed "$out/makoto"
 cp -R examples/0.2/kvstore "$out/store"
 cp -R std/collections "$out/table"
 cp -R std/text "$out/text"
 (
   export PATH=/usr/bin:/bin:/usr/sbin:/sbin KAMOTSU_EVIDENCE_CACHE=off
-  "$out/kamotsu" --package "$out/text" proof-coverage --report "$out/text.json"
-  "$out/kamotsu" --package "$out/table" proof-coverage --report "$out/table.json"
-  "$out/kamotsu" --package "$out/store" proof-coverage --report "$out/coverage.json"
-  "$out/kamotsu" --package "$out/store" build --release --native-proofs --unreviewed
-  "$out/kamotsu" --package "$out/store" verify --policy "$out/store/Kotowari.toml" --unreviewed \
+  "$out/makoto/bin/kamotsu" --package "$out/text" proof-coverage --report "$out/text.json"
+  "$out/makoto/bin/kamotsu" --package "$out/table" proof-coverage --report "$out/table.json"
+  "$out/makoto/bin/kamotsu" --package "$out/store" proof-coverage --report "$out/coverage.json"
+  "$out/makoto/bin/kamotsu" --package "$out/store" build --release --native-proofs --unreviewed
+  "$out/makoto/bin/kamotsu" --package "$out/store" verify --policy "$out/store/Kotowari.toml" --unreviewed \
     "$out/store/target/release/kvstore.ofuda" "$out/store/target/release/kvstore"
   cp "$out/store/Kamotsu.lock" "$out/first.lock"
   mv "$out/store/target" "$out/first"
-  "$out/kamotsu" --package "$out/store" build --release --locked --unreviewed
+  "$out/makoto/bin/kamotsu" --package "$out/store" build --release --locked --unreviewed
   cmp "$out/first.lock" "$out/store/Kamotsu.lock"
   diff -rq "$out/first/release" "$out/store/target/release"
   "$out/store/target/release/kvstore" > "$out/transcript"
@@ -32797,7 +33428,7 @@ cp -R std/text "$out/text"
 (cd formal/lean && lake build Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination &&
   lake env bash audit/NativeProof/linked_library_coverage.sh --release --prove-all \
     --text "$out/text.json" --collections "$out/table.json" --kvstore "$out/coverage.json" \
-    --kamotsu "$out/kamotsu" --report-controls --remaining "$out/remaining.tsv" \
+    --kamotsu "$out/makoto/bin/kamotsu" --report-controls --remaining "$out/remaining.tsv" \
     --traces "$out/traces.json" &&
   test -f "$out/remaining.tsv" && test ! -s "$out/remaining.tsv" &&
   lake env bash audit/NativeProof/kvstore_controls.sh --release --lean --sanitize \
@@ -32807,9 +33438,9 @@ bash formal/lean/audit/NativeProof/evidence_read.sh \
 # On Darwin ARM64 with Xcode and the pinned Lean tools on PATH.
 # Use the current tool for the layout reader and the matching archived
 # verifier for the store release.
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 bash formal/native/kvstore/verify.sh --package "$out/store" \
-  --kamotsu "$out/kamotsu" --ofuda "$out/store/target/release/kvstore.ofuda" \
+  --kamotsu "$out/makoto/bin/kamotsu" --ofuda "$out/store/target/release/kvstore.ofuda" \
   --traces "$out/traces.json" --lean --mutations --report "$out/linked-execution.json" \
   --export-proofs "$out/linked-proofs"
 ```
@@ -32838,7 +33469,7 @@ Omitting the fourth byte equality left `width_4` open. Omitting the
 append left the success content postcondition open.
 
 The [release regression](../crates/kamotsu/tests/services_std.rs) runs with
-`cargo test --release --locked --offline -p kamotsu --test services_std owned_string_`.
+`sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-std-text service-release-text`.
 The repeat with `082fff08…80bb0f05` verified all 206 certificates and
 reproduced the same library Core. Each build reproduced its own lock,
 Ofuda and witnesses from scratch. Omitting the verifier's allocation
@@ -32948,8 +33579,9 @@ extends record rendering within the existing native interpretation. The
 linked countdown rule and the arithmetic checker are unchanged.
 
 ```sh
-cargo test --locked --offline --release -p ukehi render::recursive
-cargo test --locked --offline --release -p kamotsu --test learn shapes::binary_tree
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed changed
+sh toolchain/learn/structured_command/check.sh target/toolchain/makoto-seed target/makoto/bin/makotoc \
+    tree-score
 ```
 
 Native replay accepted 22/22 original obligations, 35/35 for the guarded
@@ -32968,7 +33600,7 @@ partially specify the results. Check the independent predictions with
 the [native benchmarks](learn.md#run-the-native-benchmarks).
 
 ```sh
-cargo test --locked --offline --release -p kamotsu --test learn
+sh toolchain/learn/structured_command/check.sh target/toolchain/makoto-seed target/makoto/bin/makotoc
 ```
 
 The [attributed graph](../examples/learn-features/README.md) replayed
@@ -32986,7 +33618,7 @@ also checked both the teacher and the learned function on a 262,144-level
 chain in a worker with a 64 KiB stack.
 
 ```sh
-cargo test --locked --offline --release -p makoto-cgen --lib fold_stack
+sh toolchain/cgen/check.sh target/toolchain/makoto-seed stored drivers
 ```
 
 The [vector state example](../examples/learn-hidden/README.md) admits a
@@ -33022,7 +33654,9 @@ With the [benchmark setup](learn.md#run-the-native-benchmarks), reproduce
 the output checks and inspect the paired timings with these commands.
 
 ```sh
-cargo test --release --locked --offline -p kamotsu --test learn owned_outputs
+sh toolchain/learn/structured_command/check.sh target/toolchain/makoto-seed target/makoto/bin/makotoc \
+    vg-nodes vg-incoming vg-nodes-n vg-incoming-n to-totals to-scores to-labels to-totals-n \
+    to-scores-n to-labels-n rec-4 rec-auto rec-4-n bad-length fallible fallible-n
 for suite in learn-tree-outputs learn-variable-graph; do
     "examples/$suite/benchmark.sh" \
         --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
@@ -33056,8 +33690,11 @@ examples and measures the selected implementation. Both modes passed
 including 524,288 output rows on a 64 KiB worker stack.
 
 ```sh
-cargo test --release --locked --offline -p kamotsu --lib commands::learn::equivalence
-cargo test --release --locked --offline -p kamotsu --test learn independent
+front=$(mktemp -d)
+KEEP="$front" sh toolchain/front/check.sh target/toolchain/makoto-seed makotoc
+sh toolchain/learn/proof_command/claims-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/structured_command/check.sh target/toolchain/makoto-seed target/makoto/bin/makotoc \
+    lt lg
 for suite in learn-length-graph learn-length-tree; do
     "examples/$suite/benchmark.sh" --kamotsu "$tools/kamotsu" \
         --makotoc "$tools/makotoc" --report "$out/$suite.json" || break
@@ -33110,10 +33747,18 @@ With the [setup](learn.md#try-an-example), run the positive, negative
 and replay tests and reproduce the measurements.
 
 ```sh
-cargo test --release --locked --offline -p makoto-core
-cargo test --release --locked --offline -p makoto-learn sequence
-cargo test --release --locked --offline -p kamotsu --lib commands::learn::proof
-cargo test --release --locked --offline -p kamotsu --test learn sequence
+sh toolchain/check-tools.sh target/toolchain/makoto-seed core image validate interp
+sh toolchain/learn/equivalence/diagram-check.sh target/toolchain/makoto-seed
+front=$(mktemp -d)
+KEEP="$front" sh toolchain/front/check.sh target/toolchain/makoto-seed makotoc
+sh toolchain/learn/equivalence/contract-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/sequence/check.sh target/toolchain/makoto-seed
+sh toolchain/learn/stream/check.sh target/toolchain/makoto-seed
+sh toolchain/learn/proof_command/claims-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/loops-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/schedules-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/structured_command/check.sh target/toolchain/makoto-seed target/makoto/bin/makotoc \
+    st-seq
 for suite in learn-sequence-graph learn-sequence-tree learn-sequence-switch; do
     "examples/$suite/benchmark.sh" --kamotsu "$tools/kamotsu" \
         --makotoc "$tools/makotoc" --report "$out/$suite.json" || break
@@ -33176,9 +33821,16 @@ a [bootstrapped seed](../toolchain/README.md#start-without-rust) for the
 standalone stream benchmark.
 
 ```sh
-cargo test --release --locked --offline -p makoto-learn sequence
-cargo test --release --locked --offline -p kamotsu --lib commands::learn
-cargo test --release --locked --offline -p kamotsu --test learn -- stream:: counts::
+sh toolchain/learn/sequence/check.sh target/toolchain/makoto-seed
+sh toolchain/learn/stream/check.sh target/toolchain/makoto-seed
+front=$(mktemp -d)
+KEEP="$front" sh toolchain/front/check.sh target/toolchain/makoto-seed makotoc
+sh toolchain/learn/proof_command/claims-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/loops-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/schedules-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/structured_command/check.sh target/toolchain/makoto-seed target/makoto/bin/makotoc \
+    st-stream sg-aligned sg-bad0 sg-bad1 sg-bad2 sg-bad3 sg-bad4 sc-static sc-native cn-sum \
+    cn-edges cn-sum-n cn-edges-n
 sh toolchain/learn/hidden-build.sh target/toolchain/makoto-seed stream "$out/stream"
 "$out/stream" --jsonl
 examples/learn-stream-count/benchmark.sh --kamotsu "$tools/kamotsu" \
@@ -33216,7 +33868,7 @@ ordinal, the step and head sizes and the number of copies on both sides.
 Replay reconstructs these fields. This is a separate executable Core
 equivalence check. It leaves the native contract kernel unchanged.
 
-The [proof tests](../crates/kamotsu/src/commands/learn/proof/tests.rs)
+The [proof tests](../toolchain/learn/proof_command/claims-check.sh)
 cover multiple copies, early exits, changed guards, arithmetic faults,
 shared state, order of effects and an allocating guard. An
 [altered second iteration](../crates/kamotsu/tests/learn/stop.rs)
@@ -33252,10 +33904,17 @@ a [bootstrapped seed](../toolchain/README.md#start-without-rust) for the
 standalone stopping benchmark.
 
 ```sh
-cargo test --release --locked --offline -p makoto-learn sequence::stop
-cargo test --release --locked --offline -p makoto-core
-cargo test --release --locked --offline -p kamotsu --lib commands::learn::proof
-cargo test --release --locked --offline -p kamotsu --test learn -- stop:: counts::
+sh toolchain/learn/stop/check.sh target/toolchain/makoto-seed
+sh toolchain/check-tools.sh target/toolchain/makoto-seed core image validate interp
+sh toolchain/learn/equivalence/diagram-check.sh target/toolchain/makoto-seed
+front=$(mktemp -d)
+KEEP="$front" sh toolchain/front/check.sh target/toolchain/makoto-seed makotoc
+sh toolchain/learn/equivalence/contract-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/claims-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/loops-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/schedules-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/structured_command/check.sh target/toolchain/makoto-seed target/makoto/bin/makotoc \
+    sg-stop sc-static sc-native cn-sum cn-edges cn-sum-n cn-edges-n
 sh toolchain/learn/hidden-build.sh target/toolchain/makoto-seed stop "$out/stop"
 "$out/stop" --jsonl
 examples/learn-stream-count/benchmark.sh --kamotsu "$tools/kamotsu" \
@@ -33345,11 +34004,18 @@ a [bootstrapped seed](../toolchain/README.md#start-without-rust) for the
 standalone predicate benchmark.
 
 ```sh
-cargo test --release --locked --offline -p makoto-learn
-cargo test --release --locked --offline -p makoto-core
-cargo test --release --locked --offline -p makoto-interp --lib
-cargo test --release --locked --offline -p kamotsu --lib commands::learn
-cargo test --release --locked --offline -p kamotsu --test learn -- predicate:: custom_stop:: fusion::
+sh toolchain/learn/induction/check.sh target/toolchain/makoto-seed
+sh toolchain/learn/predicate/check.sh target/toolchain/makoto-seed
+sh toolchain/check-tools.sh target/toolchain/makoto-seed core image validate interp
+sh toolchain/learn/equivalence/diagram-check.sh target/toolchain/makoto-seed
+front=$(mktemp -d)
+KEEP="$front" sh toolchain/front/check.sh target/toolchain/makoto-seed makotoc
+sh toolchain/learn/equivalence/contract-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/claims-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/loops-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/schedules-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/structured_command/check.sh target/toolchain/makoto-seed target/makoto/bin/makotoc \
+    st-pred cs-stop
 sh toolchain/learn/hidden-build.sh target/toolchain/makoto-seed predicate "$out/predicate"
 "$out/predicate" --jsonl
 for suite in learn-predicate-graph learn-predicate-tree learn-fusion; do
@@ -33402,13 +34068,13 @@ shared outer loop and separate complete rectangular nests. Each
 dimension has a private counter, a shared immutable extent across
 passes and matching bounds checks. The proof preserves the order
 of each reduction, even with an empty axis. The
-[mutation tests](../crates/kamotsu/src/commands/learn/proof/tests.rs)
+[mutation tests](../toolchain/learn/proof_command/claims-check.sh)
 change each axis, introduce dependencies and vary fault conditions.
 
 `core-allocation-v1` removes a guarded reserve only when zero slots
 are requested or an earlier successful call guarantees enough spare
 capacity on that vector. A push spends one slot. The
-[negative cases](../crates/kamotsu/src/commands/learn/proof/schedules.rs)
+[negative cases](../toolchain/learn/proof_command/schedules-check.sh)
 include exhausted space, a second vector, a retry and changed failure
 results. Both nested variants combine fusion with the removal of two
 redundant requests on one side and one on the other. The original
@@ -33458,11 +34124,17 @@ a [bootstrapped seed](../toolchain/README.md#start-without-rust) for the
 standalone full-position benchmark.
 
 ```sh
-cargo test --release --locked --offline -p makoto-learn
-cargo test --release --locked --offline -p makoto-core
-cargo test --release --locked --offline -p makoto-interp --lib
-cargo test --release --locked --offline -p kamotsu --lib commands::learn
-cargo test --release --locked --offline -p kamotsu --test learn
+sh toolchain/learn/induction/check.sh target/toolchain/makoto-seed
+sh toolchain/learn/function/check.sh target/toolchain/makoto-seed
+sh toolchain/check-tools.sh target/toolchain/makoto-seed core image validate interp
+sh toolchain/learn/equivalence/diagram-check.sh target/toolchain/makoto-seed
+front=$(mktemp -d)
+KEEP="$front" sh toolchain/front/check.sh target/toolchain/makoto-seed makotoc
+sh toolchain/learn/equivalence/contract-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/claims-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/loops-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/schedules-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/structured_command/check.sh target/toolchain/makoto-seed target/makoto/bin/makotoc
 sh toolchain/learn/hidden-build.sh target/toolchain/makoto-seed function "$out/function"
 "$out/function" --jsonl
 for suite in function-graph function-table custom-stop; do
@@ -33497,13 +34169,17 @@ examples/learn-nested-fusion/benchmark.sh --perfect --failures \
 checks the result and complete final values of all mutable arguments under
 `--prove-equivalent all`. These checks run after ordinary source checks
 and leave the native goal translator and arithmetic kernel unchanged.
-Run the [unit tests](../crates/kamotsu/src/commands/learn/proof/tests.rs)
+Run the [unit tests](../toolchain/learn/proof_command/claims-check.sh)
 and [publication and replay controls](../crates/kamotsu/tests/learn/semantic_state.rs)
 from Makoto.
 
 ```sh
-cargo test --release --locked --offline -p kamotsu --lib commands::learn::proof::tests::state_
-cargo test --release --locked --offline -p kamotsu --test learn semantic_state
+front=$(mktemp -d)
+KEEP="$front" sh toolchain/front/check.sh target/toolchain/makoto-seed makotoc
+sh toolchain/learn/proof_command/claims-check.sh target/toolchain/makoto-seed "$front/makotoc"
+work=$(mktemp -d)
+sh toolchain/learn/compare_command/package_build.sh target/toolchain/makoto-seed "$work/compare" target/makoto/libexec/makoto
+sh toolchain/learn/compare_command/command_check.sh "$work/compare/bin/learn-compare" state
 ```
 
 To reproduce the comparison with the sibling Meowface checkout, use
@@ -33511,8 +34187,8 @@ the same release executable throughout. The temporary library follows
 the module layout in Meowface's `research/learn_pounce/Makefile`.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu
-tool="$PWD/target/release/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+tool="$PWD/target/makoto/bin/kamotsu"
 tmp=$(mktemp -d)
 mkdir -p "$tmp/lib/src"
 cp ../meowface/research/learn_pounce/Kamotsu.toml "$tmp/lib/"
@@ -33557,7 +34233,9 @@ generate a second proof and require the same mode during replay.
     --item kittens::pounce --as kittens::learned_pounce \
     --prove-equivalent all --out "$tmp/lean"
 "$tool" --package "$tmp/lean" learn --check-equivalence --equivalence lean-full-state
-cargo test --release --locked --offline -p kamotsu --test lean_full_state -- --include-ignored
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed lean-state-modes \
+    lean-state-native lean-state-large lean-state-literal lean-state-loops lean-state-helpers \
+    lean-state-nested
 ```
 
 The comparison and replay checked all 397 obligations with zero assumptions
@@ -33672,11 +34350,17 @@ a [bootstrapped seed](../toolchain/README.md#start-without-rust) for the
 standalone generalization benchmark.
 
 ```sh
-cargo test --release --locked --offline -p makoto-learn
-cargo test --release --locked --offline -p makoto-core
-cargo test --release --locked --offline -p makoto-interp --lib
-cargo test --release --locked --offline -p kamotsu --lib commands::learn
-cargo test --release --locked --offline -p kamotsu --test learn
+sh toolchain/learn/induction/check.sh target/toolchain/makoto-seed
+sh toolchain/learn/function/generalize-check.sh target/toolchain/makoto-seed
+sh toolchain/check-tools.sh target/toolchain/makoto-seed core image validate interp
+sh toolchain/learn/equivalence/diagram-check.sh target/toolchain/makoto-seed
+front=$(mktemp -d)
+KEEP="$front" sh toolchain/front/check.sh target/toolchain/makoto-seed makotoc
+sh toolchain/learn/equivalence/contract-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/claims-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/loops-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/schedules-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/structured_command/check.sh target/toolchain/makoto-seed target/makoto/bin/makotoc
 sh toolchain/learn/hidden-build.sh target/toolchain/makoto-seed generalize "$out/generalize"
 "$out/generalize" --jsonl
 run_learn_benchmark() {
@@ -36739,9 +37423,13 @@ replayed 317/317 with unchanged obligation IDs and goal digests. The
 pinned Norito catalogue at `00df9543` replayed 2,804/2,804.
 
 ```sh
-cargo test --release --locked --offline -p makoto-interp
-cargo test --release --locked --offline -p kamotsu --test learn
-cargo test --release --locked --offline -p kamotsu --lib commands::learn
+sh toolchain/check-tools.sh target/toolchain/makoto-seed interp
+sh toolchain/learn/structured_command/check.sh target/toolchain/makoto-seed target/makoto/bin/makotoc
+front=$(mktemp -d)
+KEEP="$front" sh toolchain/front/check.sh target/toolchain/makoto-seed makotoc
+sh toolchain/learn/proof_command/claims-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/loops-check.sh target/toolchain/makoto-seed "$front/makotoc"
+sh toolchain/learn/proof_command/schedules-check.sh target/toolchain/makoto-seed "$front/makotoc"
 ```
 
 For the same store source, builds `b9f1a053…191ca1b8` and
@@ -36782,7 +37470,7 @@ examples. With Lean hidden it replayed 11/11 goals, verified independently
 and reproduced the lock and release bytes. Removing the reservation
 left only `kvstore::push_byte#s0.precondition.1` open, at `vec_push`.
 The focused release failed with K0301. The current
-[regression](../crates/kamotsu/tests/services_acceptance.rs) also proves
+[regression](../toolchain/package-tests/service-store.sh) also proves
 the item inside the complete package and checks the omitted reservation.
 
 The [byte copy](../examples/0.2/kvstore/src/kvstore.mkt) now establishes
@@ -36882,18 +37570,11 @@ Run the following checks from a frozen tree. The last command measures
 native replay separately from statement generation and the interpreter.
 
 ```sh
-cargo test --locked --offline -p makoto-front --lib kvstore_runs_the_owned_examples
-cargo test --locked --offline -p makoto-front --lib string_clone_preserves_utf8
-cargo test --locked --offline -p kamotsu --test reviews store_review_covers
-cargo test --locked --offline -p kamotsu --test services_std owned_string_
-cargo test --locked --offline -p makoto-front --lib owned_spec_projections
-cargo test --locked --offline -p ukehi --lib inherent_view
-cargo test --locked --offline -p ukehi --lib render::recursive
-cargo test --locked --offline -p ukehi --lib countdown::collections_tests
-cargo test --locked --offline -p ukehi --lib countdown::linked
-cargo test --locked --offline -p kamotsu --test linked_countdown
-cargo test --locked --offline -p kamotsu --lib -- native_proof::lower::tests closed_constructor finite_collections guarded_data
-cargo test --locked --offline -p kamotsu --test services_acceptance -- kvstore_push_byte_requires_capacity kvstore_copy_bytes_checks_each_prefix kvstore_push_node_keeps_the_previous_history
+sh toolchain/front/check.sh target/toolchain/makoto-seed tests cases runs
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed review-store service-std-text \
+    service-release-text linked-countdown linked-map linked-updates service-store
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed changed store cases
+sh toolchain/obligations/check.sh target/toolchain/makoto-seed cases
 (cd formal/lean && lake env bash audit/NativeProof/lowering.sh countdown_projection --mutations --compiled)
 (cd formal/lean && lake build Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination &&
   lake env bash audit/NativeProof/text_contracts.sh --kvstore &&
@@ -36906,7 +37587,7 @@ kamotsu --package examples/0.2/kvstore proof-coverage --report "$out/kvstore.jso
 
 ### Trait contracts and instance dispatch
 
-The [source fixtures](../crates/kamotsu/tests/services_soundness.rs) exercise
+The [source fixtures](../toolchain/package-tests/service-traits.sh) exercise
 non-generic traits on nominal types. With Lean hidden on Apple ARM64, S2-07
 replayed 3/4 obligations. Only `reading#d.impl_contract.1` remained open.
 Relaxing the implementation's input bound from 10 to 1,000 gave 4/4.
@@ -36993,14 +37674,13 @@ The independent statement printer matched 22 controls including qualified
 instances with type and length arguments, plain and generic inherent views,
 seven Rust constructor fixtures and six unbound refusals.
 
-Run these checks from a frozen source tree with its own Cargo target directory.
+Run these checks from a frozen source tree with its own build directory.
 
 ```sh
-cargo test --locked --offline -p makoto-front --lib trait_
-cargo test --locked --offline -p makoto-front --lib -- mono::tests derives::tests slice_swap
-cargo test --locked --offline -p ukehi --lib equation_and_opened_predicate
-cargo test --locked --offline -p kamotsu --lib predicate_equation_retains_its_own_bound_index
-cargo test --locked --offline -p kamotsu --test services_acceptance -- sorted_
+sh toolchain/front/check.sh target/toolchain/makoto-seed tests cases runs
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases changed
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-packages \
+    service-sorted service-mutants service-seeds service-sanitizers
 work=$(mktemp -d)
 cp -R examples/0.2/sorted "$work/sorted"
 k=$(command -v kamotsu)
@@ -37009,11 +37689,11 @@ k=$(command -v kamotsu)
     "$k" --package "$work/sorted" proof-coverage --report "$work/sorted.json"
     "$k" --package "$work/sorted" prove --native-proofs --item 'key::<key::Key as cmp::Ord>::cmp'
 )
-cargo test --locked --offline -p ukehi --lib trait_refinement
-cargo test --locked --offline -p kamotsu --lib std_link_tests
-cargo test --release --locked --offline -p kamotsu --test services_soundness -- --include-ignored s2_07 s2_38 trait_
-cargo test --release --locked --offline -p kamotsu --test native_proofs trait_executable -- --ignored
-cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed changed
+sh toolchain/commands/check.sh target/toolchain/makoto-seed linking
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-open \
+    service-open-more service-native service-traits proof-traits proof-norito \
+    proof-norito-examples
 bash formal/lean/audit/NativeProof/statement_syntax.sh --controls
 bash formal/lean/audit/NativeProof/statement_syntax.sh --package "$PKG" --ofuda "$OFUDA"
 bash formal/lean/audit/NativeProof/evidence_read.sh --ofuda "$OFUDA"
@@ -37030,7 +37710,7 @@ obligations under each profile across the 11 libraries. The 22 releases
 passed independent verification and byte-identical clean locked rebuilds.
 Both profiles produced the same ordered IDs, classes and replay results.
 Only `limits` differed in Core. Reproduce with
-`python3.12 -B scripts/check-niuepay.py ../niue-payments/niue-makoto --tool target/release/kamotsu --jobs 2`.
+`python3.12 -B scripts/check-niuepay.py ../niue-payments/niue-makoto --tool target/makoto/bin/kamotsu --jobs 2`.
 
 On that source, `7e367121` missed the elapsed speed gate at 0.978×
 optimized Rust columns. The [release inlining change](../crates/makoto-cgen/benchmarks/reconciliation/README.md#revised-reconciliation-library-on-2026-12-13)
@@ -37070,7 +37750,7 @@ The input is the revised 844-goal checkout and both output paths must be new.
 python3.12 -B crates/makoto-cgen/benchmarks/reconciliation/run.py \
   ../niue-payments/niue-makoto/money/reconciliation --services --tools "$TOOLS" \
   --archive batch-run --samples 120 --thread-cpu --mutations
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 bash formal/native/reconciliation/verify.sh --archive batch-run \
   --tools "$TOOLS" --lean-bin "$LEAN_BIN" --output batch-check --mutations
 ```
@@ -37999,7 +38679,7 @@ sh "$audit/caller_checks/test.sh"
 PYTHON=python3.12 bash "$audit/deferred_archive.sh" --caller --archive "$v" --controls
 PYTHON=python3.12 bash "$audit/deferred_timing.sh" --previous "$v/arm" --campaign "$v/chains" --scope chains --controls
 PYTHON=python3.12 sh "$audit/deferred_verify.sh" --caller --archive "$v/arm" --lean-bin "$LEAN_BIN" --output fresh-caller
-KAMOTSU="$PWD/target/release/kamotsu" sh "$audit/caller_consistency.sh" --archive "$v"
+KAMOTSU="$PWD/target/makoto/bin/kamotsu" sh "$audit/caller_consistency.sh" --archive "$v"
 ```
 
 #### NiuePay deferred ARM64 execution on 2026-12-14
@@ -38182,7 +38862,7 @@ directory for the separate maintainer audit. Use fresh output paths.
 bench=crates/makoto-cgen/benchmarks/reconciliation
 audit=formal/native/reconciliation
 v=target/services-02/7f2d9dfc-validation
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 PYTHON=python3.12 bash "$audit/count_archive.sh" --archive "$v"
 PYTHON=python3.12 bash "$audit/count_archive.sh" --archive "$v" --controls
 bash "$audit/carry_run.sh" --variant count --archive "$v" --tools "$TOOLS" --output count-replay.json
@@ -38315,7 +38995,7 @@ groups. Both implementations had large wall-time outliers. All
 Reproduce with Python 3.12 from the repository root. Use a new CSV path.
 
 ```sh
-python3.12 -B scripts/check-niuepay.py ../niue-payments/niue-makoto --tool target/release/kamotsu --jobs 3
+python3.12 -B scripts/check-niuepay.py ../niue-payments/niue-makoto --tool target/makoto/bin/kamotsu --jobs 3
 python3.12 -B crates/makoto-cgen/benchmarks/reconciliation/run.py ../niue-payments/niue-makoto/money/reconciliation --services --mutations --samples 120 --trials-csv trials.csv --require-faster
 ```
 
@@ -38342,11 +39022,13 @@ instances with one false assertion, the report recorded two searches,
 one checker invocation and one open goal.
 
 ```sh
-cargo test --locked --offline -p kamotsu --lib -- witness_cache:: native_proof::replay_tests::cache_poison:: native_proof::instance_report::
-cargo test --locked --offline -p kamotsu --test instance_coverage
+sh toolchain/check-tools.sh target/toolchain/makoto-seed prove
+sh toolchain/commands/check.sh target/toolchain/makoto-seed rebound
+sh toolchain/commands/unit_check.sh target/toolchain/makoto-seed
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed instance-coverage
 ```
 
-Run `python3 scripts/check-services-cache.py --tool target/release/kamotsu`
+Run `python3 scripts/check-services-cache.py --tool target/makoto/bin/kamotsu`
 on Apple ARM64. Each disposable package uses an isolated cache and an empty
 tool path. The default is one proof worker. Use `--jobs N` to select a
 different worker count. The driver verifies each local rehearsal with
@@ -38357,7 +39039,7 @@ an executable test changes, the driver checks that definitions and IDs
 stay fixed and counts distinct new statements from the two Ofudas.
 
 Build `f2d780c0…be065017` on Apple ARM64 used six workers. Repeat
-with `python3 -B scripts/check-services-cache.py --tool target/release/kamotsu --jobs 6`.
+with `python3 -B scripts/check-services-cache.py --tool target/makoto/bin/kamotsu --jobs 6`.
 All eight unchanged checks used zero searches. Both comparisons
 matched every file in each package, including 2,026 in the store.
 Times are elapsed seconds on a shared machine.
@@ -38448,37 +39130,44 @@ instances with different statements and generic Saniwa scripts.
 
 ### Reproduction
 
-Use a clean source snapshot and its own Cargo target directory. Keep Lean, Lake
+Use a clean source snapshot and its own build directory. Keep Lean, Lake
 and Elan outside the executable path for native checks. Set `KAMOTSU_01` to a
 frozen legacy reader for the cross-version refusal test. Run the following
 from the repository root on a Mac with the Xcode runtime libraries.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
-cargo test --locked --offline -p kamotsu --lib native_proof::lower::tests
-cargo test --locked --offline -p makotoc --test services_export
-cargo test --locked --offline -p kamotsu --test services_core --test services_digests --test services_soundness
-cargo test --release --locked --offline -p kamotsu --test services_soundness -- --ignored
-cargo test --release --locked --offline -p kamotsu --test services_acceptance -- --include-ignored --test-threads=1
-cargo test --release --locked --offline -p kamotsu --test services_std --test linked_countdown
-cargo test --release --locked --offline -p kamotsu --test native_proofs contiguous_
-cargo test --release --locked --offline -p kamotsu --test reviews --test compat
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-export \
+    service-export-string service-core service-digests service-refused service-open \
+    service-open-more service-traits service-snapshot service-release-snapshot service-native \
+    service-sanitizers service-shapes service-conventions service-packages \
+    service-packages-store service-packages-echo service-mutants service-sorted service-store \
+    service-store-history service-store-demo service-store-faults service-echo-review \
+    service-seeds service-checklist service-frame service-trace service-merge service-std-text \
+    service-std-chain service-collision service-release-text service-release-collections \
+    service-release-uint service-release-bigint service-tcp service-generators \
+    linked-countdown linked-map linked-updates proof-contiguous review-store review-change \
+    review-quorum review-policy review-methods review-traits review-balance review-required \
+    review-workspace review-windows
+sh toolchain/check-tools.sh target/toolchain/makoto-seed compat
 python3 -B scripts/check-contracts.py
-cargo test --release --locked --offline -p kamotsu --test services_gate -- --include-ignored
-cargo test --release --locked --offline -p kamotsu --test native_proofs executable -- --ignored --test-threads=1
-cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-gate \
+    service-gate-files service-gate-world service-gate-reader proof-gates proof-gates-program \
+    proof-orphans proof-programs proof-settlement proof-traits proof-norito \
+    proof-norito-examples
 for pkg in examples/{search,transfer,fill,mask,codec,divrem,ledger} libraries/norito examples/0.2/{fees,settlement,split}
 do
-    target/release/kamotsu --package "$pkg" --message-format json proof-coverage
+    target/makoto/bin/kamotsu --package "$pkg" --message-format json proof-coverage
 done
 reports=$(mktemp -d)
 for name in amount split sorted router kvstore fees echo
 do
-    target/release/kamotsu --package "examples/0.2/$name" proof-coverage --report "$reports/$name.json"
+    target/makoto/bin/kamotsu --package "examples/0.2/$name" proof-coverage --report "$reports/$name.json"
 done
-target/release/kamotsu --package std/text proof-coverage --report "$reports/makoto_text.json"
-target/release/kamotsu --package std/collections proof-coverage --report "$reports/makoto_collections.json"
-bash formal/lean/audit/NativeProof/linked_library_coverage.sh --text "$reports/makoto_text.json" --collections "$reports/makoto_collections.json" --kvstore "$reports/kvstore.json" --kamotsu target/release/kamotsu --report-controls
+target/makoto/bin/kamotsu --package std/text proof-coverage --report "$reports/makoto_text.json"
+target/makoto/bin/kamotsu --package std/collections proof-coverage --report "$reports/makoto_collections.json"
+bash formal/lean/audit/NativeProof/linked_library_coverage.sh --text "$reports/makoto_text.json" --collections "$reports/makoto_collections.json" --kvstore "$reports/kvstore.json" --kamotsu target/makoto/bin/kamotsu --report-controls
 ```
 
 To check independent source libraries in a local NiuePay checkout, run
@@ -38611,7 +39300,7 @@ Each executable ran, passed independent verification and reproduced its binary, 
 evidence and lock under a locked rebuild. Changed transfer executable bytes and an
 Ofuda naming the other architecture were refused on both targets.
 
-On either supported build host, run `cargo test --release --locked -p kamotsu --test native_proofs executable -- --ignored --test-threads=1`.
+On either supported build host, run `sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu proof-programs`.
 The Linux recipes establish S0 source-proof replay and native reproduction.
 Functional refinement from Core to the final Linux machine code remains open for both targets.
 [Build requirements](../README.md#trying-it) · [CI matrix](../.github/workflows/kamotsu-package-tests.yml)
@@ -38701,27 +39390,29 @@ Run the following commands on each native Linux host with Clang, LLD,
 compiler-rt, musl development files and Python cryptography installed.
 
 ```sh
-cargo test --release --locked -p makoto-cgen --lib -- host_libraries:: recipe::
-cargo test --release --locked -p makoto-cgen --test linux_services -- --ignored
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+sh toolchain/check-tools.sh target/toolchain/makoto-seed recipe
+sh toolchain/recipe/check.sh target/toolchain/makoto-seed directory   # the measured static runtime
 bash crates/makoto-cgen/tests/runtime/linux-musl.sh
-cargo test --release --locked -p kamotsu --test services_gate -- --include-ignored --skip a_02_certificate_given_to_a_01_reader --test-threads=1
-cargo build --release --locked -p kamotsu
+sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu service-gate service-gate-files service-gate-world
 python3 -B scripts/check-services-linux.py
 # With the eight pinned libraries from the host effects table available
 sh scripts/check-services-libraries.sh --native
 python3 -B libraries/conformance/base64/compare.py
 ```
 
-Supply a matching 0.1 reader through `KAMOTSU_01` to run the separate
-cross-version control. Guest testing measures correctness only. No service
+Supply a matching 0.1 reader through `KAMOTSU_01` to run the part
+`service-gate-reader`, a separate cross-version control. Guest testing measures correctness only. No service
 throughput or latency comparison follows from emulated execution.
 
 ### Windows executable releases
 
 The Windows release gate covers x86-64 and ARM64. From a native Windows checkout
-with LLVM installed, run `cargo build --release --locked -p kamotsu`, then
-`python scripts/check-windows-release.py target/release/kamotsu.exe x86_64`
-or the same command with `aarch64` on ARM64. A fresh Kamotsu process verifies each
+with LLVM installed and a Windows build of Kamotsu, run
+`python scripts/check-windows-release.py C:\makoto\bin\kamotsu.exe x86_64`
+or the same command with `aarch64` on ARM64. The programs of `toolchain/` do not run
+on Windows yet, so this source tree does not build a `kamotsu.exe`. A fresh Kamotsu process verifies each
 Ofuda, and the gate rebuilds from the lock after moving the original build directory
 aside. It compares the complete release tree and checks that a changed executable,
 target triple or evidence object is refused.
@@ -38798,7 +39489,8 @@ Another 391 executable checks per target exercise every output prefix
 and uniform short-write limit for all seven writers. A separate
 [compiled-model test](../formal/native/windows/pair_checks/src/main.mkt) compares all
 65,793 inputs of length zero through two for `pair` against the
-[proof-admitted Core interpreter](../crates/kamotsu/examples/windows_pair_audit.rs).
+[Core interpreter](../formal/native/windows/pair_audit/main.mkt), after
+`makotoc` has proved the package.
 Both targets matched on every exit status. The 65,793-byte sequence has
 SHA-256 `3939c501509adb7c121268d6fa0f5fe954397388d99b139f3fa12c2aa76df35e`.
 The ten native `pair` samples include a three-byte stream. The kernel
@@ -38913,9 +39605,13 @@ entry proofs also passed. Their 68 archived modules per architecture
 reproduced the counts in the table above and both status sequences
 matched the local sweep.
 
-The `refine.sh pair-sweep` command below runs the audit automatically
-with `--core-runner`. To run it alone use
-`target/debug/examples/windows_pair_audit --suite target/windows-proofs/x86_64/results.json > pair.status`.
+With `--core-runner`, `refine.sh pair-sweep` uses `makotoc emit-core` to
+export all ten programs afresh. The
+[Makoto interpreter audit](../formal/native/windows/pair_audit/main.mkt)
+checks each Core digest against the refinement report before running the
+program. On each target the frozen exporter replayed 428 obligations and
+the interpreter ran 131,858 cases. All 65,793 `pair` status bytes matched
+the archived sequence.
 
 The [comparison](../formal/native/windows/compare_targets.sh) checks
 648 Lean source files per target, including 68 entry modules, 309 stdout
@@ -38968,23 +39664,38 @@ byte literal and projected program. Lean rejected all ten serialization
 equalities and all ten executable-program equalities. These checks use the
 Core shared by both targets. CI builds the proofs from fresh directories.
 
-To reproduce, append `--proof-inputs target/windows-inputs/x86_64` to the release
-gate command on x86-64. Use `target/windows-inputs/aarch64` on ARM64. On the audit host build
-`cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc --example windows_pair_audit`,
-put the pinned Lean tools on PATH and run `export KAMOTSU="$PWD/target/debug/kamotsu"`.
-Run `sh formal/native/windows/refine.sh x86_64 --unsigned --mutations --kamotsu target/debug/kamotsu --inputs target/windows-inputs/x86_64 --output target/windows-proofs/x86_64`
-on a trusted local export. For the input sweep run
-`sh formal/native/windows/refine.sh pair-sweep x86_64 target/windows-inputs/x86_64/pair.exe --core-runner target/debug/examples/windows_pair_audit --statuses target/windows-proofs/x86_64/pair.status --report target/windows-proofs/x86_64/results.json`.
-For the stdout and diagnostic tables run
-`sh formal/native/windows/refine.sh writes x86_64 --inputs target/windows-inputs/x86_64 --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/writes`
-and
-`sh formal/native/windows/refine.sh diagnostics x86_64 --inputs target/windows-inputs/x86_64 --report target/windows-proofs/x86_64/results.json --output target/windows-proofs/x86_64/diagnostics`.
-Repeat all four commands replacing `x86_64` with `aarch64`.
-Run `sh formal/native/windows/compare_targets.sh target/windows-proofs --inputs target/windows-inputs --unsigned`
-to compare all ten Core identities and observations and check the archived
-sources, theorem inventories and release digests for both sets of tables.
-Compare the two complete status sequences with
-`cmp target/windows-proofs/x86_64/pair.status target/windows-proofs/aarch64/pair.status`.
+To reproduce the audit with trusted local exports, append
+`--proof-inputs target/windows-inputs/x86_64` to the release gate command
+on x86-64. Use `target/windows-inputs/aarch64` on ARM64. On the audit host,
+follow the [Windows setup instructions](../formal/native/windows/README.md#reproduce-locally)
+to prepare the pinned Lean tools and the matching `KAMOTSU` and `MAKOTOC`
+executables. Build the interpreter once with
+`sh formal/native/windows/pair_audit/build.sh target/toolchain/makoto-seed target/windows-tools/pair-audit`.
+
+Run the entry proofs, input sweep and both schedule checks in fresh proof
+directories. The final comparison checks all ten Core identities, recorded
+observations, archived sources, theorem inventories and release digests.
+
+```sh
+set -eu
+for arch in x86_64 aarch64; do
+  inputs="target/windows-inputs/$arch"
+  proofs="target/windows-proofs/$arch"
+  sh formal/native/windows/refine.sh "$arch" --unsigned --mutations \
+    --kamotsu "$KAMOTSU" --makotoc "$MAKOTOC" --inputs "$inputs" --output "$proofs"
+  sh formal/native/windows/refine.sh pair-sweep "$arch" "$inputs/pair.exe" \
+    --makotoc "$MAKOTOC" --core-runner target/windows-tools/pair-audit \
+    --statuses "$proofs/pair.status" --report "$proofs/results.json"
+  for schedule in writes diagnostics; do
+    sh formal/native/windows/refine.sh "$schedule" "$arch" --inputs "$inputs" \
+      --report "$proofs/results.json" --output "$proofs/$schedule"
+  done
+done
+sh formal/native/windows/compare_targets.sh target/windows-proofs \
+  --inputs target/windows-inputs --unsigned
+cmp target/windows-proofs/x86_64/pair.status target/windows-proofs/aarch64/pair.status
+```
+
 [Hosted verification](../formal/native/windows/README.md#authenticate-a-hosted-run)
 checks an attested manifest on the trusted branch. The workflow archives
 all Lean sources and per-image digests.
@@ -39009,8 +39720,7 @@ Each `*_certified` theorem combines that result with validation of the
 linked PE entry for the same canonical Core. The schedule jobs require
 all ten results per architecture and reject five contract mutations.
 
-After the local `refine.sh` step above, keep `KAMOTSU` set to the same
-paired build with `export KAMOTSU="$PWD/target/debug/kamotsu"`. Run
+Keep `KAMOTSU` set to the same executable used for entry refinement. Run
 `sh formal/native/windows/refine.sh contracts x86_64 --unsigned --mutations --inputs target/windows-inputs/x86_64 --proofs target/windows-proofs/x86_64`
 and repeat for `aarch64`. The schedule and comparison commands above
 check the combined results. Hosted exports require the run identity
@@ -39025,17 +39735,16 @@ generation remain open. These fixture proofs leave the Ofuda stage at S0.
 #### Windows services and wider qualification
 
 Run the following in a fresh Windows checkout with the pinned LLVM tools.
-Use `aarch64` on the ARM64 host. Preserve the compiler throughout each run.
+Use `aarch64` on the ARM64 host. Set `$bin` to the directory of a Windows build of
+Kamotsu, which this source tree does not make yet. Preserve the compiler throughout
+each run.
 
 ```powershell
 $arch = "x86_64"
-cargo build --release --locked -p kamotsu -p makotoc
-cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
-cargo test --release --locked -p kamotsu --test reviews windows_review -- --include-ignored
-cargo build --release --locked -p kamotsu --example echo_core
-python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture $arch --observer target/release/examples/echo_core.exe
-python -B scripts/check-windows-release.py target/release/kamotsu.exe $arch --proof-inputs target/windows-inputs/$arch --pair-statuses target/$arch.status
-$env:KAMOTSU = (Resolve-Path target/release/kamotsu.exe).Path
+$bin = "C:\makoto\bin"
+python -B scripts/check-windows-services.py --kamotsu $bin/kamotsu.exe --architecture $arch --observer $bin/makotoc.exe
+python -B scripts/check-windows-release.py $bin/kamotsu.exe $arch --proof-inputs target/windows-inputs/$arch --pair-statuses target/$arch.status
+$env:KAMOTSU = (Resolve-Path "$bin/kamotsu.exe").Path
 sh formal/native/windows/scheduler.sh native-io --architecture $arch --inputs target/windows-inputs/$arch
 & ./formal/native/windows/sdk_cases/run.ps1 -Architecture $arch
 & "$env:ProgramFiles/Git/bin/bash.exe" formal/native/windows/byte_order.sh --windows $arch
@@ -39063,7 +39772,7 @@ reached by their entry points. Their x86-64 PE bytes matched the earlier
 builds. The public recursive workspace contract covers visited bytes,
 preservation and the wrapped sum of all original and replacement bytes
 through the selected index. All 80 workspace obligations replayed. The
-[review regression](../crates/kamotsu/tests/reviews/windows.rs) drops an
+[review regression](../toolchain/package-tests/review-windows.sh) drops an
 original byte during recursion. It preserves the zero-filled entry result
 of 36 but fails the general postcondition. The revised
 services gate replayed 8/8 for `gate`, 16/16 for `files` and
@@ -39118,13 +39827,12 @@ and jq 1.7 or later before starting. The audit hosts need Git's `sh` on PATH.
 
 ```powershell
 $arch = "x86_64"
-cargo build --release --locked -p kamotsu -p makotoc
-cargo build --release --locked -p kamotsu --example echo_core
-$tool = "target/release/kamotsu.exe"
+$bin = "C:\makoto\bin"   # a Windows build of Kamotsu
+$tool = "$bin/kamotsu.exe"
 $env:KAMOTSU = (Resolve-Path $tool).Path
 & ./formal/native/windows/sdk_cases/run.ps1 -Architecture $arch
 sh formal/native/windows/scheduler.sh --architecture $arch
-python -B scripts/check-windows-signed-services.py --architecture $arch --kamotsu $tool --observer target/release/examples/echo_core.exe
+python -B scripts/check-windows-signed-services.py --architecture $arch --kamotsu $tool --observer $bin/makotoc.exe
 python -B scripts/check-services-cache.py --tool $tool --jobs 2
 python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
 & ./scripts/windows-crypto/setup.ps1
@@ -39206,12 +39914,13 @@ LLVM 20.1.8 at an alternate absolute path in the frozen tool build.
 
 ```powershell
 $arch = "x86_64"
-$env:KAMOTSU = (Resolve-Path target/release/kamotsu.exe).Path
+$bin = "C:\makoto\bin"   # a Windows build of Kamotsu
+$env:KAMOTSU = (Resolve-Path "$bin/kamotsu.exe").Path
 & ./formal/native/windows/sdk_cases/run.ps1 -Architecture $arch
 sh formal/native/windows/scheduler.sh clocks --architecture $arch
 sh formal/native/windows/scheduler.sh --architecture $arch
 sh formal/native/windows/scheduler.sh machine --architecture $arch
-python -B scripts/check-windows-release.py target/release/kamotsu.exe $arch --proof-inputs target/windows-inputs --reader-inputs target/windows-reader
+python -B scripts/check-windows-release.py $bin/kamotsu.exe $arch --proof-inputs target/windows-inputs --reader-inputs target/windows-reader
 sh formal/native/windows/scheduler.sh native-io --architecture $arch --inputs target/windows-inputs
 python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
 ```
@@ -39221,11 +39930,12 @@ the reader export to a host with the pinned Lean tools and run from the
 repository root.
 
 ```sh
-cargo build --locked -p kamotsu -p makotoc
-export KAMOTSU="$PWD/target/debug/kamotsu"
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/native/windows/core_links/test.sh
 sh formal/native/windows/reader_plans/test.sh
-sh formal/native/windows/refine.sh reader x86_64 --inputs target/windows-reader --makotoc target/debug/makotoc --bound 2 --jobs 3 --unsigned --output target/windows-proofs/x86_64/reader
+sh formal/native/windows/refine.sh reader x86_64 --inputs target/windows-reader --makotoc target/makoto/bin/makotoc --bound 2 --jobs 3 --unsigned --output target/windows-proofs/x86_64/reader
 ```
 
 The [reader validator](../formal/native/windows/Reader.lean) requires the
@@ -39297,7 +40007,7 @@ The [TLS instruction proof](../formal/native/windows/TlsMachine.lean)
 connects the decoded retry blocks to the finite-history theorem on both
 targets. It checks the conditional branches, call arguments and live
 registers on retry. Reproduce with
-`KAMOTSU="$PWD/target/release/kamotsu" sh formal/native/windows/tls_cases/test.sh`
+`KAMOTSU="$PWD/target/makoto/bin/kamotsu" sh formal/native/windows/tls_cases/test.sh`
 on the Lean host. The proof assumes the entry register values and external
 call ABI. It excludes setup, cleanup and the library internals.
 
@@ -39311,13 +40021,14 @@ subjects, 18 specifications and their index. It rejected altered inputs
 and fixture keys in the operator role. Independent approvals remain external.
 
 Run `python -B scripts/check-windows-signed-services.py --architecture x86_64`
-with the release compiler and `echo_core` example built. All eight service
+with `--kamotsu` and `--observer` naming the `kamotsu.exe` and `makotoc.exe` of a
+Windows build. All eight service
 fixtures passed signed verification and locked rebuilds, including 2,031
 goals in `kvstore`. The independent reader matched all 4,327 certificates.
 These tests use a disposable key per fixture. Their goals overlap the
 review set and do not increase its count.
 
-Run `python -B scripts/check-services-cache.py --tool target/release/kamotsu.exe --jobs 2`
+Run `python -B scripts/check-services-cache.py --tool C:\makoto\bin\kamotsu.exe --jobs 2`
 to compare local releases before and after edits. All eight comparisons
 passed. Editing the absent-key test in `kvstore` required four searches,
 2,027 cache hits and 2,031 replays. All 2,035 post-edit files matched a
@@ -39392,8 +40103,8 @@ safety and the required termination property on success. The checks include
 five console output forms. They observe a literal or a live scalar and
 preserve the program data. They omit the host's delivery of output.
 
-Use a frozen Linux or WSL tree with Lean 4.30.0, `leanchecker`, Python 3.12
-and the locked Cargo dependencies. The package checks also use a current
+Use a frozen Linux or WSL tree with Lean 4.30.0, `leanchecker` and
+Python 3.12. The package checks also use a current
 `kamotsu`, `jq`, `shasum`, `zip` and `unzip`. Use a separate new directory for each run.
 
 ```sh
@@ -39401,9 +40112,9 @@ audit=formal/lean/audit/S1
 export KAMOTSU="$(command -v kamotsu)"
 sh "$audit/service/check-package.sh"
 sh "$audit/data_package.sh" --work /tmp/s1-package --jobs 2
-cargo build --release --offline --locked -p makotoc
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 python3 -B libraries/checkout.py --export-release norito /tmp/s1-pins
-sh "$audit/real_goals.sh" --suite archive --makotoc target/release/makotoc \
+sh "$audit/real_goals.sh" --suite archive --makotoc target/makoto/bin/makotoc \
   --libraries /tmp/s1-pins --work /tmp/s1-real --print-controls
 ```
 
@@ -39459,15 +40170,15 @@ reviewed Windows Ofuda files described in the
 
 ```sh
 audit=formal/lean/audit/S1
-cargo build --release --locked --offline -p makotoc -p kamotsu
-export KAMOTSU="$PWD/target/release/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$audit/data_package.sh" --work /tmp/s1-package --jobs 2
 sh "$audit/real_goals.sh" --suite windows-reader --work /tmp/s1-windows \
-  --makotoc target/release/makotoc --print-controls --declarations --require-all \
+  --makotoc target/makoto/bin/makotoc --print-controls --declarations --require-all \
   --windows-inputs "$CONSOLE_INPUTS" --reader-inputs "$READER_INPUTS"
 python3 -B libraries/checkout.py --export-release norito /tmp/s1-pins
 sh "$audit/real_goals.sh" --suite archive --work /tmp/s1-archive \
-  --libraries /tmp/s1-pins --makotoc target/release/makotoc --require-all --print-controls
+  --libraries /tmp/s1-pins --makotoc target/makoto/bin/makotoc --require-all --print-controls
 for check in ReadInputs ScratchInputs; do
   LEAN_PATH=/tmp/s1-package lean -j1 -s131072 -DwarningAsError=true \
     --run "$audit/$check.lean" /tmp/s1-windows/inputs || exit
@@ -39537,12 +40248,12 @@ fresh export of the three pinned library trees as above.
 
 ```sh
 audit=formal/lean/audit/S1
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$audit/real_goals.sh" --work /tmp/s1-releases --suite windows-release \
-  --makotoc target/release/makotoc --reviewed "$REVIEWED" --provider "$PROVIDER" \
+  --makotoc target/makoto/bin/makotoc --reviewed "$REVIEWED" --provider "$PROVIDER" \
   --print-controls --declarations
 sh "$audit/real_goals.sh" --work /tmp/s1-all --suite archive \
-  --makotoc target/release/makotoc --libraries /tmp/s1-pins \
+  --makotoc target/makoto/bin/makotoc --libraries /tmp/s1-pins \
   --print-controls --declarations --require-all
 sh "$audit/data_package.sh" --work /tmp/s1-checked --octet "$REVIEWED/octet.zip" \
   --transfer "$REVIEWED/transfer.zip" --core /tmp/s1-releases/inputs/transfer.json \
@@ -39774,7 +40485,7 @@ proofs.
 
 ```sh
 sh formal/lean/audit/S1/service.sh data_box_nested --checked /tmp/s1-package \
-  --compiler "$PWD/target/release/makotoc" --work /tmp/s1-box-nested
+  --compiler "$PWD/target/makoto/bin/makotoc" --work /tmp/s1-box-nested
 ```
 
 Lean checked **95 theorem declarations**. The compiler replayed **7/7**
@@ -39808,7 +40519,7 @@ caller frames, effects across tasks and production provider correspondence.
 ```sh
 audit=formal/lean/audit/S1
 sh "$audit/service.sh" host_box --work /tmp/s1-host-box --checked /tmp/s1-package \
-  --host /tmp/s1-host-machine/proof --compiler "$PWD/target/release/makotoc"
+  --host /tmp/s1-host-machine/proof --compiler "$PWD/target/makoto/bin/makotoc"
 sh "$audit/service.sh" echo_lock --work /tmp/s1-echo-lock \
   --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package --reviewed "$REVIEWED"
 ```
@@ -39858,7 +40569,7 @@ generation and unrestricted package proof remain open.
 ```sh
 sh formal/lean/audit/S1/service.sh host_box --work /tmp/s1-reserve \
   --checked /tmp/s1-package --host /tmp/s1-host-machine/proof \
-  --compiler "$PWD/target/release/makotoc"
+  --compiler "$PWD/target/makoto/bin/makotoc"
 ```
 
 The [extended allocation audit](../formal/lean/audit/S1/host_box.md#reservation-across-a-mutable-loan)
@@ -39980,7 +40691,7 @@ Windows coverage stays at 54/74 bodies and 648/847 questions.
 #### Mixed allocation conditions for every decision stream
 
 ```sh
-sh formal/lean/audit/S1/service.sh host_box --work /tmp/s1-heap-conditions   --checked /tmp/s1-package --host /tmp/s1-host-machine/proof   --compiler "$PWD/target/release/makotoc"
+sh formal/lean/audit/S1/service.sh host_box --work /tmp/s1-heap-conditions   --checked /tmp/s1-package --host /tmp/s1-host-machine/proof   --compiler "$PWD/target/makoto/bin/makotoc"
 ```
 
 The [expanded allocation replay](../formal/lean/audit/S1/host_box.md#conditions-for-all-allocation-paths)
@@ -40129,7 +40840,7 @@ and run the worker audit with one frozen compiler.
 
 ```sh
 bash formal/lean/audit/S1/check.sh --task-rights --release --jobs 1 \
-  --kamotsu target/release/kamotsu
+  --kamotsu target/makoto/bin/kamotsu
 ```
 
 The [worker audit](../formal/lean/audit/S1/TASK-RIGHTS.md#bounded-termination)
@@ -40888,7 +41599,7 @@ The [projection check](../formal/lean/audit/S1/ValidatorBridgeJoinDepthProbe.lea
 reconstructed **1,377 ordered observations** across all 15 Windows inputs.
 The two earlier reports checked 835 ordinary rows and 46 service rows
 covering 74 starts and 807 outer exits. Truncating either report failed.
-The [nested observer](../formal/lean/audit/S1/validator_nested.rs)
+The [nested observer](../formal/lean/audit/S1/observers/validator.mkt)
 matched **496 nested exits** in 35 bodies, including 434 live states
 and 62 absent successors. Lean supplies the interleaving of these three
 reports. Their separate comparisons check order within each report. Of the nested exits, 395 occur at depth one, 93 at depth
@@ -41172,12 +41883,12 @@ each insufficient step, depth or driver fuel budget. The probe checked
 detected 14 changes to decoding, recorded contracts, calls and guards.
 The connection to compiler-generated caller evidence remains open.
 
-The [validator regression](../crates/makoto-validate/src/validate/profile_02.rs)
+The [validator regression](../toolchain/validate/cases/profile_02.txt)
 also checks the drop rule for `VecTruncate`, `BoxTryNew` and
 `SharedTryNew`. Each rejects direct and nested linear types and task
 handles with `E0925`, while accepting byte and owned non-linear
-payloads. Reproduce it on Windows with
-`cargo test --locked --offline -p makoto-validate discarding_heap_intrinsics`.
+payloads. It ran as a Rust test on Windows at the time. Reproduce it with
+`sh toolchain/check-tools.sh target/toolchain/makoto-seed validate`.
 This enforces a necessary ownership condition. The general connection
 between Rust validation and the Lean call machine remains open.
 
@@ -41192,10 +41903,10 @@ recursive types. Across 16 specification functions there were three
 edges. The five type slots included one refinement and no predicate
 edges. The constructed controls include a predicate self-dependency.
 
-The second command builds [the Rust comparison](../formal/lean/audit/S1/validator_bridge.rs)
-in a temporary workspace using the offline Cargo cache. It checks all
+The second command builds [the observer](../formal/lean/audit/S1/observers/validator.mkt)
+from the validator in `toolchain/validate`. It checks all
 3,798 ordered function pairs including self pairs, seven lemma pairs,
-16 specification rows and five type rows. The Rust validator rejected
+16 specification rows and five type rows. The validator rejected
 161 reverse edges, three missing decreases and a predicate self-dependency.
 Six changes to the expected edges were detected at their exact positions.
 
@@ -41829,7 +42540,7 @@ revision and the release compiler.
 
 ```sh
 sh "$audit/host_call_audit.sh" heap-stack --jobs 3 --work /tmp/s1-heap-stack \
-  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-reserve-files
+  --compiler "$PWD/target/makoto/bin/makotoc" --proof /tmp/s1-reserve-files
 ```
 
 [The call and allocation replay](../formal/lean/audit/S1/real_goals.md#allocation-across-ordinary-calls)
@@ -41871,7 +42582,7 @@ covered 160 paths and 320 runs, checked 1,280 nested draws and rejected
 
 ```sh
 sh "$audit/host_call_audit.sh" shared-heap --jobs 3 --work /tmp/s1-shared-heap \
-  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-stack
+  --compiler "$PWD/target/makoto/bin/makotoc" --proof /tmp/s1-heap-stack
 ```
 
 [The shared ownership audit](../formal/lean/audit/S1/real_goals.md#shared-allocation-and-the-last-alias)
@@ -41891,7 +42602,7 @@ the local obligations for all Core dispatchers remains open.
 
 ```sh
 sh "$audit/host_call_audit.sh" heap-bounds --jobs 3 --work /tmp/s1-heap-bounds \
-  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-stack
+  --compiler "$PWD/target/makoto/bin/makotoc" --proof /tmp/s1-heap-stack
 ```
 
 [The budget and source contract replay](../formal/lean/audit/S1/real_goals.md#comparing-depth-and-steps-in-the-mixed-machine)
@@ -41986,11 +42697,11 @@ other loop measures and arbitrary allocation layouts remain open.
 
 For a fresh replay use a new work directory, a fixed compiler and
 both sets of release archives from the same Windows target. Put the
-pinned Lean tools, `leanchecker` and Cargo on `PATH`.
+pinned Lean tools and `leanchecker` on `PATH`.
 
 ```sh
 sh "$audit/windows_safety.sh" --jobs 3 --work /tmp/s1-windows-safety \
-  --compiler "$PWD/target/release/makotoc" \
+  --compiler "$PWD/target/makoto/bin/makotoc" \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
@@ -42008,13 +42719,13 @@ sh "$audit/host_call_audit.sh" entry-safety --work /tmp/s1-entry-safety \
   --calls /tmp/s1-call-obligations --stack /tmp/s1-heap-stack \
   --inputs /tmp/s1-task/inputs --reviewed "$REVIEWED" --provider "$PROVIDER"
 sh "$audit/host_call_audit.sh" heap-shared --jobs 3 --work /tmp/s1-heap-shared \
-  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-bounds
+  --compiler "$PWD/target/makoto/bin/makotoc" --proof /tmp/s1-heap-bounds
 sh "$audit/host_call_audit.sh" heap-alias --jobs 3 --work /tmp/s1-heap-alias \
-  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-shared
+  --compiler "$PWD/target/makoto/bin/makotoc" --proof /tmp/s1-heap-shared
 sh "$audit/host_call_audit.sh" heap-handoff --jobs 3 --work /tmp/s1-heap-handoff \
-  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-alias
+  --compiler "$PWD/target/makoto/bin/makotoc" --proof /tmp/s1-heap-alias
 sh "$audit/host_call_audit.sh" heap-delegated --jobs 3 --work /tmp/s1-heap-delegated \
-  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-handoff
+  --compiler "$PWD/target/makoto/bin/makotoc" --proof /tmp/s1-heap-handoff
 ```
 
 [Entry safety](../formal/lean/audit/S1/HostEntrySafety.lean) covers
@@ -44808,7 +45519,7 @@ ordered comparison, including the mixed proof in
 
 ```sh
 sh "$audit/data_erased.sh" --jobs 3 --work /tmp/s1-erased \
-  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-package \
+  --compiler "$PWD/target/makoto/bin/makotoc" --proof /tmp/s1-package \
   --echo /tmp/s1-task/inputs/echo.json
 ```
 
@@ -44823,9 +45534,9 @@ in the shell. The Makoto launcher handled the limit in the same run.
 Use a fresh work directory to include the release rehearsals.
 
 ```sh
-KAMOTSU="$PWD/target/release/kamotsu" \
+KAMOTSU="$PWD/target/makoto/bin/kamotsu" \
 sh "$audit/data_erased.sh" --releases --jobs 3 --work /tmp/s1-erased-releases \
-  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-package \
+  --compiler "$PWD/target/makoto/bin/makotoc" --proof /tmp/s1-package \
   --echo /tmp/s1-task/inputs/echo.json
 ```
 
@@ -45361,7 +46072,7 @@ The stock compiler checked, built and ran three packages with Lean absent. The n
 
 A partially supported conjunction can allocate rows for its arithmetic left operand and a length gate while visiting its right operand. The checked visitor keeps those effects when a scoped suffix reports an unsupported term, and stops on an invalid suffix. Ten production comparisons checked the exact root, graph, cache, columns and length facts. The general case still needs a source-directed model for a failure inside either arbitrary operand and for nested sequence operations. [Compound premises](../formal/lean/audit/NativeProof/MixedPartial.lean) · [Production comparison](../formal/lean/audit/NativeProof/observer/README.md)
 
-The product comparison proof derives a concrete early exit from the two factors' coefficient rows. A nonlinear product omits its enclosing premise, retains the columns visited for both factors, and skips the comparison's right operand. The receipt theorem establishes the original claim for all typed inputs satisfying the original premises. In a source package with `x*y >= z` and `x >= 0`, ordinary compilation proved `x+1 >= 1`. Removing the second premise left a counterexample at `x = -1, y = z = 0`, and stopped checking, building and execution. The valid package also passed separate verification and reproduced its locked release. [Byte-to-source proof](../formal/lean/audit/NativeProof/MixedProductSource.lean) · [Compiler regression](../crates/makotoc/tests/cli.rs)
+The product comparison proof derives a concrete early exit from the two factors' coefficient rows. A nonlinear product omits its enclosing premise, retains the columns visited for both factors, and skips the comparison's right operand. The receipt theorem establishes the original claim for all typed inputs satisfying the original premises. In a source package with `x*y >= z` and `x >= 0`, ordinary compilation proved `x+1 >= 1`. Removing the second premise left a counterexample at `x = -1, y = z = 0`, and stopped checking, building and execution. The valid package also passed separate verification and reproduced its locked release. [Byte-to-source proof](../formal/lean/audit/NativeProof/MixedProductSource.lean) · [Compiler regression](../toolchain/commands/tests/compiler.sh)
 
 The direct mixed scalar audit now starts with the ordered binder declarations and raw Ukehi terms. It checks duplicate IDs, declaration and premise counts, carrier agreement and lexical scope. The source visitor builds its own rows, graph, roots and sparse matrices. For every admitted assignment, replay of all matrices establishes the original claim under its original premises. Run the comparisons below from `formal/lean` after building the static audit modules. [Declaration-to-replay proof](../formal/lean/audit/NativeProof/MixedSourceGoal.lean) · [Exact raw input and refusal controls](../formal/lean/audit/NativeProof/MixedParserCases.lean)
 
@@ -45398,7 +46109,7 @@ The identity audit regenerates the original statement at every obligation, compu
 
 To check the production statement printer from raw syntax, run `bash formal/lean/audit/NativeProof/statement_syntax.sh --package PATH --ofuda FILE`. The independent model shares the declaration-wide counter across the claim and all premises. It checks every emitted binder name as well as the exact UTF-8 statement and the regenerated receipt identities. [Executable printer](../formal/lean/audit/NativeProof/StatementPrinter.lean) · [Release comparison](../formal/lean/audit/NativeProof/statement_syntax.sh)
 
-Run `bash formal/lean/audit/NativeProof/check.sh` from the checkout to reproduce the formal and compiled checks. For the production translator regressions alone, run `cargo test --locked --offline -p kamotsu --lib native_proof::lower::tests`.
+Run `bash formal/lean/audit/NativeProof/check.sh` from the checkout to reproduce the formal and compiled checks. For the production translator regressions alone, run `sh toolchain/check-tools.sh target/toolchain/makoto-seed nativeproof`.
 
 ### Signed Norito qualification
 
@@ -45432,7 +46143,7 @@ Frozen Kamotsu `f6f46672…989d9201` passed both signed regressions after the ch
 | `5d44e692` | 2,747 | `6aafc185302a21d41b403cdfdc541c9e0177a6c81c7ac5977f2c06fa2fa822f9` |
 | `00df9543` | 2,804 | `58287b87c5fa9873263eed479153fb8e7037737f2ad9c4c9ad71630f2d8619cd` |
 
-Reproduce the signed runs with `cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored`. Run `cargo test --release --locked --offline -p kamotsu --test parallel_loops` for scheduling and scalar fallback, and `cargo test --release --locked --offline -p makotoc --test cli` for ordinary compiler admission.
+Reproduce the signed runs with `LONG=1 sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu proof-norito proof-norito-examples`. Run `sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu c-parallel parallel-build` for scheduling and scalar fallback, and `sh toolchain/commands/check.sh --program target/makoto/bin/kamotsu makotoc` for ordinary compiler admission.
 
 The ARM64 installer build `4f81ace6…bd3e4d` and the pinned Lean verifier independently accepted all 2,804 ordered source obligations on signed Norito `00df9543`. Both assumption ledgers were empty. The native Ofuda digest was `88e0355b3998e22c79c547d50e8a0b99e6a71f6853a74e5c6a79863df993b79e` and the matching Lean Ofuda digest was `08677d7e6a39a90cc4bf2330c2dd956f2c716e3044ac12b1fe38536bab053161`.
 
@@ -45468,27 +46179,27 @@ All 26 recursive declarations and all 2,747 obligations at the earlier signed No
 - [x] Replay all seven obligations comparing prepared and in-place frames. Changing the second payload byte from 9 to 8 reopened the buffer equality.
 - [x] Replay the successful return of `frame::write_frame`. The checker verifies the shift between the payload and frame checksum intervals, the bytes copied at each offset and the preserved bytes outside the frame.
 - [x] Confirm complete linked SHA-2, SIMD UTF-8 and collection coverage in the full signed package run, including the map-entry boundary assertions.
-- [x] Qualify both signed revisions with `cargo test --release --locked --offline -p kamotsu --test native_proofs signed_norito -- --ignored`. Each test exports its three pinned source repositories and checks the inventory and all obligations, verifies the released Ofuda in separate processes before and after a byte-for-byte locked rebuild, and exercises evidence and source mutations.
+- [x] Qualify both signed revisions with `LONG=1 sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu proof-norito proof-norito-examples`. Each part exports its three pinned source repositories and checks the inventory and all obligations, verifies the released Ofuda in separate processes before and after a byte-for-byte locked rebuild, and exercises evidence and source mutations.
 
 ## Compiler admission and native execution
 
-- Ordinary compiler commands enforce public specification and example requirements, proof-kernel restrictions, capability ceilings and the requested assurance stage across the linked source packages. [Compiler admission](../crates/kamotsu/src/compiler.rs) · [CLI regressions](../crates/makotoc/tests/cli.rs)
-- `read_byte` is verified for every byte or EOF response. Call-scoped scratch buffers start with their exact zero-filled contents. Native certificates record the corresponding input-progress and storage assumptions for packages that use them. `os_wipe` has a compiler-owned byte-store implementation. [Input checks](../crates/kamotsu/tests/binary_input.rs) · [Scratch and wipe checks](../crates/kamotsu/tests/host.rs)
+- Ordinary compiler commands enforce public specification and example requirements, proof-kernel restrictions, capability ceilings and the requested assurance stage across the linked source packages. [Compiler admission](../crates/kamotsu/src/compiler.rs) · [CLI regressions](../toolchain/commands/tests/compiler.sh)
+- `read_byte` is verified for every byte or EOF response. Call-scoped scratch buffers start with their exact zero-filled contents. Native certificates record the corresponding input-progress and storage assumptions for packages that use them. `os_wipe` has a compiler-owned byte-store implementation. [Input checks](../crates/kamotsu/tests/binary_input.rs) · [Scratch and wipe checks](../toolchain/package-tests/host-checks.sh)
 - External file, socket, TLS and crypto operations still require effect contracts and a native runtime covered by the artifact guarantee. The compiler identifies and refuses those operations during goal generation. [Host ABI](../crates/makoto-core/src/host.rs)
-- Eligible pointwise loops can execute across cores after source proof replay, dependency analysis and runtime range checks. Lean checks chunk coverage, preservation of read values, the pointwise output contract for every worker order, the worker's unsigned chunk arithmetic and the byte-distance comparison used to rule out overlapping writes across iterations. Signed right-shift maps use the scalar helper in workers. Its word-level proof covers 8-, 16-, 32- and 64-bit values and every unsigned 32-bit count. The native regression compares checked faults and dispatches a 65,535-word signed map. The S0 recognizer and machine-code translation remain trusted. [Signed shift proof](../formal/lean/audit/ParallelSignedShift.lean) [Checked-map theorem](../formal/lean/audit/ParallelMap.lean) · [Guard and schedule proofs](../formal/lean/Makoto/NativeLoops.lean) · [Chunk arithmetic proof](../formal/lean/audit/ParallelChunkWords.lean) · [End-to-end native test](../crates/kamotsu/tests/parallel_loops.rs)
+- Eligible pointwise loops can execute across cores after source proof replay, dependency analysis and runtime range checks. Lean checks chunk coverage, preservation of read values, the pointwise output contract for every worker order, the worker's unsigned chunk arithmetic and the byte-distance comparison used to rule out overlapping writes across iterations. Signed right-shift maps use the scalar helper in workers. Its word-level proof covers 8-, 16-, 32- and 64-bit values and every unsigned 32-bit count. The native regression compares checked faults and dispatches a 65,535-word signed map. The S0 recognizer and machine-code translation remain trusted. [Signed shift proof](../formal/lean/audit/ParallelSignedShift.lean) [Checked-map theorem](../formal/lean/audit/ParallelMap.lean) · [Guard and schedule proofs](../formal/lean/Makoto/NativeLoops.lean) · [Chunk arithmetic proof](../formal/lean/audit/ParallelChunkWords.lean) · [End-to-end native test](../toolchain/package-tests/c-parallel.sh)
 
 - The Darwin ARM64 Norito streaming proofs cover the protocol-default and bounded header, arbitrary-seed CRC and bounded field backpatches. The signed-library checks now cover owned UTF-8 assignment, stateful field and byte writes, and the public compact Text encoder’s complete frame or unchanged caller heap on refusal. The complete Text encoder proof follows the argument registers into the linked CRC helper and checks every physical return across the full owned Text range. Whole-package source-to-machine refinement remains open. The benchmark results and per-image inventories identify the exact binaries and outstanding native obligations. [Norito release proofs](../formal/native/README.md) · [Prevalidated string measurements](../examples/norito/benchmark/typed.md)
 
 ## Acceptance fixtures
 
-Cross-checkout witness reuse is exercised by `cargo test --release --locked --offline -p kamotsu --test shared_witnesses -- --include-ignored` on arm64 macOS. A warm native release of `transfer` replayed all 28 obligations with zero searches and reproduced the cold release bytes. [Two-checkout measurements](design/kamotsu-package-management.md#transfer-release-in-two-checkouts)
+Cross-checkout witness reuse is exercised by `sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu proof-witnesses proof-witnesses-transfer` on arm64 macOS. A warm native release of `transfer` replayed all 28 obligations with zero searches and reproduced the cold release bytes. [Two-checkout measurements](design/kamotsu-package-management.md#transfer-release-in-two-checkouts)
 
 The congruence storage change preserved every ordered obligation record for
 the seven fixtures below and the [pinned Norito export](#reproduce). All 317
 fixture goals and 2,804 library goals replayed with no open obligations or
 unadmitted definitions. To repeat the comparison, run the coverage commands
 with each frozen compiler and compare `jq -cS '.obligations'` on each pair
-of reports. Run `cargo test --release --locked --offline -p kamotsu --lib -- native_proof::congruence witness_cache::`
+of reports. Run `sh toolchain/check-tools.sh target/toolchain/makoto-seed nativeproof prove`
 for the work budget, term signatures and per-key lease checks.
 
 | Package | Obligations | Deliberate mutation |
@@ -45568,7 +46279,7 @@ The run used disposable Git exports of the pinned Norito revision, SHA-2 revisio
 `09845600b07faa44e04d6ef9d793fef046bf02f1`.
 
 To compare this source inventory and compiler Core with a relocated exact-pin bundle,
-run `cargo test --release --locked --offline -p kamotsu --test source_bundles pinned_norito_bundle -- --ignored --nocapture`
+run `sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu source-bundle-norito`
 with the three repositories available under `libraries/`. The package-management
 qualification records the bundle's lock digest and the independent Git archive comparison.
 [Relocated Norito source bundle](design/kamotsu-package-management.md#relocated-norito-source-bundle)
@@ -45793,13 +46504,15 @@ KAMOTSU_JOBS=1 SANIWA_PRODUCER_SECONDS=1800 \
 ## Reproduce
 
 Run from the Makoto repository root with the libraries checked out at the revisions in
-`libraries/sources.toml`. The first command builds Kamotsu and its embedded kernel.
+`libraries/sources.toml`. The first two commands build Kamotsu and its embedded kernel.
 
 ```sh
-cargo build --locked --offline --release -p kamotsu
-cargo test --locked --offline -p kamotsu --lib --test native_proofs --test manifest_profile
-cargo test --locked --offline -p ukehi -p ofuda
-k="$PWD/target/release/kamotsu"
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+sh toolchain/check-tools.sh target/toolchain/makoto-seed nativeproof nativesearch prove obligations certify
+sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu \
+  $(cd toolchain/package-tests && ls proof-*.sh profile-*.sh | sed 's/\.sh$//')
+k="$PWD/target/makoto/bin/kamotsu"
 out="$PWD/target/native-proof-coverage"
 mkdir -p "$out"
 for p in transfer mask fill codec divrem search ledger; do

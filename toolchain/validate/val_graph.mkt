@@ -1,6 +1,7 @@
 // Dependency cycles between functions, lemmas, specification functions and
 // refinement predicates (ch. 03 section 3, code E0910). Self-recursion of
 // one item is legal where it has a measure; every longer cycle is not.
+use core_types::append;
 use core_types::append_byte;
 use core_types::append_index;
 use core_types::payload_list;
@@ -214,21 +215,22 @@ fn put_kind(kind: usize, out: &mut Vec<u8>) uses alloc {
 // ---- What a specification function needs -----------------------------------
 
 // The definitions that a type names. Handles carry no logical value.
-fn named_types(p: &Image, ty: u64, out: &mut Vec<usize>, fuel: usize) uses alloc
-    decreases fuel
-{
-    assert fuel > 0;
+fn named_types(p: &Image, ty: u64, out: &mut Vec<usize>) uses alloc {
+    // The value types of the maps around `at`.
+    let mut todo: Vec<u64> = vec_new();
     let mut at = ty;
     while at != 0 {
         let k = tag(&p,at);
-        if k >= TY_STRUCT && k <= TY_REFINED { append_index(&mut out,payload(&p,at) as usize); return; }
-        if k == TY_MUTEX || k == TY_ATOMIC || k == TY_TASK { return; }
         if k == TY_MATHMAP {
-            named_types(&p,get(&p,payload(&p,at),MAPTY_0),&mut out,fuel-1);
-            at = get(&p,payload(&p,at),MAPTY_1);
+            append(&mut todo,get(&p,payload(&p,at),MAPTY_1));
+            at = get(&p,payload(&p,at),MAPTY_0);
             continue;
         }
-        at = ty_child(&p,at);
+        if k >= TY_STRUCT && k <= TY_REFINED { append_index(&mut out,payload(&p,at) as usize); at = 0; }
+        else if k == TY_MUTEX || k == TY_ATOMIC || k == TY_TASK { at = 0; }
+        else { at = ty_child(&p,at); }
+        let n = todo.len();
+        if at == 0 && n > 0 { at = vec_remove(&mut todo,n-1); }
     }
 }
 
@@ -239,7 +241,7 @@ fn needs(p: &Image, e: u64, skip: u64, types: &mut Vec<usize>, calls: &mut Vec<u
     spec_nodes(&p,e,&mut nodes);
     for i in 0usize..nodes.len() {
         let kind = get(&p,nodes[i],SPEC_KIND);
-        named_types(&p,get(&p,nodes[i],SPEC_TY),&mut types,256);
+        named_types(&p,get(&p,nodes[i],SPEC_TY),&mut types);
         if tag(&p,kind) == SPECKIND_CALL {
             let f = get(&p,payload(&p,kind),SPECCALL_0);
             if f+1 != skip { append_index(&mut calls,f as usize); }
@@ -248,7 +250,7 @@ fn needs(p: &Image, e: u64, skip: u64, types: &mut Vec<usize>, calls: &mut Vec<u
         if k != SPECKIND_LET && k != SPECKIND_FORALL && k != SPECKIND_EXISTS && k != SPECKIND_MATCH { continue; }
         let mut binders: Vec<u64> = vec_new();
         spec_binders(&p,nodes[i],&mut binders);
-        for j in 0usize..binders.len() { named_types(&p,get(&p,binders[j],BINDER_TY),&mut types,256); }
+        for j in 0usize..binders.len() { named_types(&p,get(&p,binders[j],BINDER_TY),&mut types); }
     }
 }
 
@@ -262,15 +264,15 @@ fn definitions(p: &Image) -> Definitions uses alloc {
         let def = type_def(&p,i as u64);
         let d = payload(&p,def);
         if tag(&p,def) == TYPEDEF_REFINE {
-            named_types(&p,get(&p,d,REFINEDEF_BASE),&mut types.edges,256);
+            named_types(&p,get(&p,d,REFINEDEF_BASE),&mut types.edges);
             needs(&p,get(&p,d,REFINEDEF_PRED),0,&mut types.edges,&mut calls.edges);
         } else if tag(&p,def) == TYPEDEF_STRUCT {
             let fields = get(&p,d,STRUCTDEF_FIELDS);
-            for j in 0usize..len(&p,fields) { named_types(&p,get(&p,item(&p,fields,j),FIELDDEF_TY),&mut types.edges,256); }
+            for j in 0usize..len(&p,fields) { named_types(&p,get(&p,item(&p,fields,j),FIELDDEF_TY),&mut types.edges); }
         } else {
             for r in 0usize..len(&p,get(&p,d,ENUMDEF_VARIANTS)) {
                 let fields = payload_list(&p,d,r as u64);
-                for j in 0usize..len(&p,fields) { named_types(&p,item(&p,fields,j),&mut types.edges,256); }
+                for j in 0usize..len(&p,fields) { named_types(&p,item(&p,fields,j),&mut types.edges); }
             }
         }
         end_node(&mut types);
@@ -295,9 +297,9 @@ pub fn spec_dependencies(p: &Image, v: &mut Check) -> Graph uses alloc {
         let locals = get(&p,f,SPECFN_LOCALS);
         for j in 0usize..len(&p,params) {
             let l = item(&p,params,j);
-            if l < len(&p,locals) as u64 { named_types(&p,get(&p,item(&p,locals,l as usize),LOCALDECL_TY),&mut types,256); }
+            if l < len(&p,locals) as u64 { named_types(&p,get(&p,item(&p,locals,l as usize),LOCALDECL_TY),&mut types); }
         }
-        named_types(&p,get(&p,f,SPECFN_RET),&mut types,256);
+        named_types(&p,get(&p,f,SPECFN_RET),&mut types);
         let pres = get(&p,f,SPECFN_REQUIRES);
         let measure = get(&p,f,SPECFN_DECREASES);
         for j in 0usize..len(&p,pres) { needs(&p,get(&p,item(&p,pres,j),CLAUSE_PROP),0,&mut types,&mut g.edges); }

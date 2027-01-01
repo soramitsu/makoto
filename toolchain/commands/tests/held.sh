@@ -1,6 +1,6 @@
 # Updates that hold the other pins, notices of an index, and a lock that is
-# read again. The packages are those of the tests in
-# crates/kamotsu/src/sources/{registry,commands/workflow}_tests.
+# read again. The packages are those of the Rust registry and workflow tests at
+# revision 48cecfbf.
 # shellcheck disable=SC2046
 . "$tests/lib.sh"
 profile=makoto-linear/3

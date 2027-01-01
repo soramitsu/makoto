@@ -1,6 +1,7 @@
 # ARM64 backend
 
-Flow 2 text in, a Mach-O object for arm64 macOS out. The formats and the
+Flow 2 text in, an object file for ARM64 out, Mach-O for macOS or ELF for
+Linux. The formats and the
 limits of a program are in [CONTRACT.md](../CONTRACT.md), sections "Flow 2"
 and "Machine code".
 
@@ -9,11 +10,12 @@ sh build.sh tool SEED OUTPUT                  # build the backend through C
 sh build.sh object BACKEND PROGRAM.flow OUTPUT.o
 sh build.sh program BACKEND PROGRAM.flow OUTPUT
 JOBS=2 sh check.sh SEED [WORK]                # test all of this
+TARGET=linux sh build.sh tool SEED OUTPUT     # the backend that writes ELF
 ```
 
 The tool reads standard input and writes standard output. A refusal is
 `arm64: line N: reason` on standard error, status 1 and no output. Another
-tool calls `backend::translate(text, out)` instead.
+tool calls `backend::translate(text, target, out)` instead.
 
 | Module | Content |
 | --- | --- |
@@ -21,7 +23,8 @@ tool calls `backend::translate(text, out)` instead.
 | `check.mkt` | Rules for a whole function or program: jump targets, initialization, frame size, calls, entry |
 | `generate.mkt` | Machine code for one function |
 | `encode.mkt` | The words of the instructions |
-| `object.mkt` | The object file |
+| `object.mkt` | The Mach-O object, and what both formats share |
+| `elf.mkt` | The ELF object |
 | `backend.mkt`, `main.mkt` | The steps in order, and the tool |
 
 Functions are read, checked and generated one after the other, so only one
@@ -55,6 +58,9 @@ generated a second time, with branches that reach 128 MiB.
 | `encodings.sh` | Every form of instruction and a whole object with the system disassembler |
 | `refusals.sh` | Invalid programs, truncated files and files with one change with the expected message |
 | `mutations.sh` | Copies of the backend with one deliberate error, each of which one of the others has to notice |
+
+`refusals.sh` also translates every valid program for Linux. The object and
+the code for Linux are tested in [linux/](../linux/README.md).
 
 The scripts need Xcode and an ARM64 Mac. `mutations.sh` builds the backend
 once for every error and takes most of the time.

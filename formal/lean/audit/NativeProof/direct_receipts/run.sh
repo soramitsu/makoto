@@ -10,10 +10,10 @@ mode=branch
 case ${1:-} in closure|transfer|rows) mode=$1; shift ;; esac
 usage() {
     case $mode in
-        branch) echo 'usage: direct_branch_receipt.sh --package PATH --archive FILE --artifact FILE --verifier FILE --harness FILE --runner FILE [--lean-path DIR] [--lean-bin DIR] [--save-proof FILE]' ;;
+        branch) echo 'usage: direct_branch_receipt.sh --package PATH --archive FILE --artifact FILE --verifier FILE [--harness FILE] --runner FILE [--lean-path DIR] [--lean-bin DIR] [--save-proof FILE]' ;;
         closure) echo 'usage: direct_closure.sh [--controls] [--package PATH --archive FILE] [--harness FILE] [--runner FILE] [--lean-path DIR] [--lean-bin DIR] [--inventory FILE] [--prove-widths [--width-cache DIR]]' ;;
-        transfer) echo 'usage: direct_closure_base.sh --package PATH --from-archive FILE --to-archive FILE --harness FILE [--lean-path DIR] [--lean-bin DIR] [--save-prefix-proof FILE]' ;;
-        rows) echo 'usage: direct_row_receipts.sh --package PATH --archive FILE --harness FILE [--shape pair|sum] [--lean-path DIR] [--lean-bin DIR] [--inventory FILE]' ;;
+        transfer) echo 'usage: direct_closure_base.sh --package PATH --from-archive FILE --to-archive FILE [--harness FILE] [--lean-path DIR] [--lean-bin DIR] [--save-prefix-proof FILE]' ;;
+        rows) echo 'usage: direct_row_receipts.sh --package PATH --archive FILE [--harness FILE] [--shape pair|sum] [--lean-path DIR] [--lean-bin DIR] [--inventory FILE]' ;;
     esac
 }
 invalid() { usage >&2; exit 2; }
@@ -70,12 +70,11 @@ while (( $# )); do
 done
 [[ -z $cache || $proofs == widths ]] || invalid
 if [[ $mode == branch ]]; then
-    [[ -f $artifact && -x $verifier && -x $harness && -x $runner ]] || invalid
+    [[ -f $artifact && -x $verifier && -x $runner ]] || invalid
 elif [[ $mode == transfer ]]; then
-    [[ -f $target && -x $harness ]] || invalid
-elif [[ $mode == rows ]]; then
-    [[ -x $harness ]] || invalid
+    [[ -f $target ]] || invalid
 fi
+[[ -z $harness || -x $harness ]] || invalid
 if [[ -n $package || -n $archive || $controls != yes ]]; then
     [[ -d $package && -f $archive ]] || invalid
 fi
@@ -122,17 +121,15 @@ if [[ ( $mode == closure || $mode == branch ) && -z ${KERNEL_MODEL:-} ]]; then
     build kernel_model
     KERNEL_MODEL=$work/kernel_model/target/debug/kernel_model
 fi
-observe() (
-    cd "$root"
-    export MAKOTO_AUDIT_PACKAGE=$package MAKOTO_AUDIT_ARCHIVE=${3:-$archive} MAKOTO_AUDIT_TRACE=$work/$2
-    unset MAKOTO_AUDIT_GOAL MAKOTO_AUDIT_GOALS MAKOTO_AUDIT_SELECTOR
-    if [[ -n $harness ]]; then
-        "$harness" --exact "native_proof::audit::$1" --ignored
-    else
-        cargo test --locked --offline -p kamotsu --lib "native_proof::audit::$1" -- --exact --ignored
-    fi
-    [[ -s $work/$2 ]]
-)
+. "$here/production/tools.sh"
+if [[ -n $harness ]]; then PROOF_OBSERVE=$harness; fi
+production_proof_observer
+observe() {
+    local mode=$1 file=$work/$2
+    shift 2
+    production_observe "$mode" --output "$file" --package "$package" "$@"
+    [[ -s $file ]] || { echo "No $mode in this package or release" >&2; return 1; }
+}
 verify_module() (
     cd "$work"
     local name=$1
@@ -140,8 +137,8 @@ verify_module() (
     "$bin/lean" -DwarningAsError=true "$@" -o "$name.olean" "$name.lean" </dev/null
     "$bin/leanchecker" "$name" </dev/null
 )
-observe export_statement_syntax syntax
-observe export_direct_receipts graphs
+observe syntax syntax
+observe receipts graphs --archive "$archive"
 cmp "$archive" "$work/release.ofuda"
 export LEAN_PATH="$work:$modules:$formal/.lake/build/lib/lean"
 cp "$here/StatementRun.lean.in" "$work/Print.lean"
@@ -156,7 +153,7 @@ if [[ $mode == transfer ]]; then
     cp "$target" "$work/next.ofuda"
     "$RECEIPT_IDENTITY" compare audit "$work/syntax" "$work/printed.jsonl" "$work/next.ofuda" \
         "$formal/Makoto/Prelude.lean" "$name.evidence" > "$work/second.report"
-    observe export_direct_receipts second "$target"
+    observe receipts second --archive "$target"
     cmp "$target" "$work/next.ofuda"
     "$DIRECT_RECEIPTS" transfer "$work/release.ofuda" "$stem.evidence" "$work/next.ofuda" "$name.evidence" \
         "$work/graphs" "$work/second" "$data/SignedBase.lean.in" "$work" > "$work/report"
@@ -179,7 +176,7 @@ else
         . "$here/production/tools.sh"
         production_kernel_core "$work/core.raw"
     fi
-    "$KERNEL_MODEL" pinned "$work/core.raw" "$root/crates/kamotsu/src/native_proof/kernel.rs" \
+    "$KERNEL_MODEL" pinned "$work/core.raw" "$root/toolchain/nativeproof/np_audited.mkt" \
         "$here/kernel_model/Header.lean.in" "$work"
     if [[ $mode == branch ]]; then
         "$DIRECT_RECEIPTS" branch "${inputs[@]}" "$work/kernel" "$data/Branch.lean.in" "$work" > "$work/report"

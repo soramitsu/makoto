@@ -22,7 +22,7 @@ paths() {
     local dir
     search=()
     while IFS= read -r dir; do
-        [[ -d $dir && $dir != *:* ]]
+        [[ -d $dir && $dir != *:* ]] || return 1
         search+=("$(cd "$dir" && pwd -P)")
     done <"$1"
     (( ${#search[@]} ))
@@ -53,7 +53,7 @@ for module in "$@"; do
         sh "$release/guard_observer/compile.sh" "$dir/$name.lean" "$dir" "$includes"
         printf '%s\n' "$name" >>"$work/ordinary"
     else
-        [[ ! -s $work/assertions ]]
+        [[ ! -s $work/assertions ]] || exit 1
         bash "$release/header_writer.sh" --sat "$dir" "$name" "$includes" >"$work/assertions"
     fi
 done

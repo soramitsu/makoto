@@ -1,0 +1,63 @@
+// The conversions of lmin_wide against the operations of the language.
+fn plain(x: BigInt) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out,2000);
+    assert room;
+    let mut rest = if x < 0 { -x } else { x };
+    while rest > 0 { vec_push(&mut out,48+((rest%10) as u8)); rest = rest/10; }
+    if out.len() == 0 { vec_push(&mut out,48); }
+    if x < 0 { vec_push(&mut out,45); }
+    for i in 0usize..out.len()/2 {
+        let other = out.len()-1-i;
+        let kept = out[i];
+        out[i] = out[other];
+        out[other] = kept;
+    }
+    out
+}
+
+fn returns(x: BigInt, width: usize) -> bool uses alloc {
+    if lmin_wide::bits(x) != width || lmin_wide::bits(-x) != width { return false; }
+    let mut hex: Vec<u8> = vec_new();
+    lmin_wide::put_value(&mut hex,x);
+    if lmin_wide::take_value(&hex) != Some(x) { return false; }
+    let wanted = plain(x);
+    if lmin_wide::parse(&wanted) != Some(x) { return false; }
+    let mut out = std::byte_writer::writer();
+    if x < 0 { std::byte_writer::put(&mut out,b"-"); }
+    if lmin_wide::decimal(&mut out,x) == None { return false; }
+    match std::byte_writer::finish(out) { Some(text) => std::bytes::equal(&text,&wanted), None => false, }
+}
+
+// Around every power of two from one word to the first split in four.
+#[test]
+fn every_width_returns() uses alloc {
+    let one: BigInt = 1;
+    let none: BigInt = 0;
+    let less: BigInt = -1;
+    assert returns(none,0);
+    assert returns(one,1);
+    assert returns(less,1);
+    for n in 2usize..2200 {
+        if n%64 > 2 && n%61 != 0 { continue; }
+        let x = one << (n as u32);
+        assert returns(x-1,n) && returns(x,n+1) && returns(-x,n+1);
+    }
+    let mut x: BigInt = 7;
+    let mut width = lmin_wide::bits(x);
+    for i in 0usize..40 {
+        x = x*1000003+(i as BigInt)*(one << 70);
+        width = lmin_wide::bits(x);
+        assert (one << (width as u32)) > x && (one << ((width-1) as u32)) <= x;
+        assert returns(x,width) && returns(-x,width);
+    }
+}
+
+#[test]
+fn only_its_own_form_is_read() uses alloc {
+    let mut w: Vec<u64> = vec_new();
+    assert !lmin_wide::read_hex(b"",&mut w) && !lmin_wide::read_hex(b"-",&mut w);
+    assert !lmin_wide::read_hex(b"1F",&mut w) && !lmin_wide::read_hex(b"1 2",&mut w) && !lmin_wide::read_hex(b"--1",&mut w);
+    assert lmin_wide::take_value(b"-10000000000000000") == Some(-18446744073709551616BigInt);
+    assert lmin_wide::parse(b"01") == None && lmin_wide::parse(b"-0") == None && lmin_wide::parse(b"+1") == None;
+}

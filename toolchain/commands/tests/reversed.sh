@@ -1,6 +1,8 @@
 # The conservation law of examples/ledger, and the same law reversed. Exactly
 # the goals about that law may reopen: one for each return and both examples.
 . "$tests/lib.sh"
+# One producer. More of them report in the order in which they finish.
+export KAMOTSU_JOBS=1
 from=$(CDPATH='' cd "$tests/../../../examples/ledger" && pwd -P)
 mkdir ledger ledger/src
 cp "$from/Kamotsu.toml" ledger/

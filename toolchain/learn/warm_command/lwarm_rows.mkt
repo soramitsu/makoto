@@ -1,0 +1,216 @@
+// The calls that a warm start over wide integers can observe.
+//
+// Interface
+//   generated(p, id, d, count, rows, mode, problem)
+//                       up to `count` distinct rows in ascending order. A
+//                       small finite domain is complete. `mode` becomes
+//                       GENERATED or EXHAUSTIVE
+//   provided(path, d, rows, problem)
+//                       the rows of a file, in its order
+//   ranks(rows, width) -> Vec<u64>
+//                       the coordinates for the choice of probes
+//   MODES               the names of the modes
+//
+// All rows stand one behind the other in `rows`. With a message in `problem`
+// they mean nothing.
+use cert_text::put;
+use domain::Axis;
+use image::Image;
+use lwarm_domain::Domain;
+use lwarm_domain::U256;
+
+pub const MODES: [u8; 29] = b"provided generated exhaustive";
+pub const PROVIDED: usize = 0;
+pub const GENERATED: usize = 1;
+pub const EXHAUSTIVE: usize = 2;
+
+const STORAGE: [u8; 36] = b"cannot store the rows for this model";
+// Draws for each wanted row before the sample ends early.
+const DRAWS: usize = 16;
+
+fn store(out: &mut Vec<BigInt>, x: BigInt) uses alloc {
+    let room = vec_try_reserve(&mut out,1);
+    assert room;
+    vec_push(&mut out,x);
+}
+
+fn axes(d: &Domain, out: &mut Vec<Axis>) uses alloc {
+    for i in 0usize..d.inputs.len() {
+        let one = lwarm_domain::axis(d.inputs[i]);
+        let room = vec_try_reserve(&mut out,1);
+        assert room;
+        vec_push(&mut out,one);
+    }
+}
+
+// How many inputs there are, or 0 for more than `most`.
+fn size(all: &[Axis], most: usize) -> usize {
+    let mut n = 1usize;
+    for i in 0usize..all.len() {
+        let one = all[i];
+        match sampler::length(&one) {
+            Some(span) => {
+                if span > ((most/n) as BigInt) { return 0; }
+                n *= span as usize;
+            },
+            None => { return 0; },
+        }
+    }
+    n
+}
+
+// All inputs, with the last coordinate as the fastest one.
+fn every(all: &[Axis], n: usize, rows: &mut Vec<BigInt>) uses alloc {
+    let width = all.len();
+    for i in 0usize..n {
+        let base = rows.len();
+        for j in 0usize..width { store(&mut rows,0); }
+        let mut rest = i;
+        for k in 0usize..width {
+            let j = width-1-k;
+            let one = all[j];
+            let span = (one.hi-one.lo+1) as usize;
+            rows[base+j] = one.lo+((rest%span) as BigInt);
+            rest = rest/span;
+        }
+    }
+}
+
+fn before(rows: &[BigInt], width: usize, a: usize, b: usize) -> bool {
+    for j in 0usize..width {
+        let x = rows[a*width+j];
+        let y = rows[b*width+j];
+        if x != y { return x < y; }
+    }
+    false
+}
+
+// The numbers of the rows in ascending order, by merging.
+fn sorted(rows: &[BigInt], width: usize) -> Vec<usize> uses alloc {
+    let n = rows.len()/width;
+    let mut order: Vec<usize> = vec_new();
+    let mut next: Vec<usize> = vec_new();
+    for i in 0usize..n { cert_text::cell(&mut order,i); cert_text::cell(&mut next,i); }
+    let mut run = 1usize;
+    while run < n {
+        let mut start = 0usize;
+        while start < n {
+            let middle = if n-start < run { n } else { start+run };
+            let end = if n-middle < run { n } else { middle+run };
+            let mut a = start;
+            let mut b = middle;
+            for k in start..end {
+                let mut left = a < middle;
+                if left && b < end && before(&rows,width,order[b],order[a]) { left = false; }
+                if left { next[k] = order[a]; a += 1; } else { next[k] = order[b]; b += 1; }
+            }
+            start = end;
+        }
+        for k in 0usize..n { order[k] = next[k]; }
+        run = run*2;
+    }
+    order
+}
+
+fn key(row: &[BigInt]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for j in 0usize..row.len() {
+        let digits = lwarm_domain::digits(row[j]);
+        put(&mut out,&digits);
+        cert_text::byte(&mut out,32);
+    }
+    out
+}
+
+// The corners first, then draws near the constants of the search.
+fn draws(p: &Image, id: usize, all: &[Axis], count: usize, found: &mut Vec<BigInt>) -> Option<()> uses alloc {
+    let anchors = lex_anchors::constants(&p,id as u64)?;
+    let width = all.len();
+    let mut largest = 0usize;
+    for i in 0usize..anchors.len() {
+        let n = domain::bits(anchors[i]);
+        if n > largest { largest = n; }
+    }
+    let bits = if largest < 960 { 1024u64 } else { (largest as u64)+64 };
+    let mut stream = sampler::new(bits,0);
+    let first = sampler::corners(&all)?;
+    let mut known = std::byte_pool::pool();
+    let mut n = 0usize;
+    for i in 0usize..5+count*DRAWS {
+        if n == count { break; }
+        let mut row: Vec<BigInt> = vec_new();
+        if i < 5 {
+            for j in 0usize..width { store(&mut row,first[i*width+j]); }
+        } else {
+            let one = sampler::row(&mut stream,&all,&anchors)?;
+            for j in 0usize..width { store(&mut row,one[j]); }
+        }
+        let words = key(&row);
+        if std::byte_pool::intern(&mut known,&words) != Some(n) {
+            if std::byte_pool::size(&known) != n { return None; }
+            continue;
+        }
+        n += 1;
+        for j in 0usize..width { store(&mut found,row[j]); }
+    }
+    Some(())
+}
+
+pub fn generated(p: &Image, id: usize, d: &Domain, count: usize, rows: &mut Vec<BigInt>, mode: &mut usize,
+                 problem: &mut Vec<u8>) uses alloc {
+    let mut all: Vec<Axis> = vec_new();
+    axes(&d,&mut all);
+    let whole = size(&all,count);
+    if whole != 0 {
+        every(&all,whole,&mut rows);
+        mode = EXHAUSTIVE;
+        return;
+    }
+    mode = GENERATED;
+    let mut found: Vec<BigInt> = vec_new();
+    if draws(&p,id,&all,count,&mut found) == None { put(&mut problem,&STORAGE); return; }
+    let width = all.len();
+    let order = sorted(&found,width);
+    for i in 0usize..order.len() {
+        for j in 0usize..width { store(&mut rows,found[order[i]*width+j]); }
+    }
+}
+
+pub fn provided(path: &[u8], d: &Domain, rows: &mut Vec<BigInt>, problem: &mut Vec<u8>) uses alloc,env,fs {
+    let mut types: Vec<u64> = vec_new();
+    for i in 0usize..d.inputs.len() { core_types::append(&mut types,lwarm_domain::scalar(d.inputs[i])); }
+    let mut cells = leval_cells::cells();
+    if !leval_rows::inputs(&path,&types,&mut cells,&mut problem) { return; }
+    leval_table::numbers(&cells,&mut rows);
+    let width = types.len();
+    let most = lwarm_domain::axis(U256);
+    for i in 0usize..rows.len() {
+        if d.inputs[i%width] != U256 || sampler::contains(&most,rows[i]) { continue; }
+        let mut row: Vec<u8> = vec_new();
+        let mut place: Vec<u8> = vec_new();
+        cert_text::number(&mut row,(i/width) as u64);
+        cert_text::number(&mut place,(i%width+1) as u64);
+        let text = cert_text::fill(b"input row {}: coordinate {} is outside the range of U256",&row,&place,b"");
+        put(&mut problem,&text);
+        return;
+    }
+}
+
+// The probes only need an order. The position of a number among all numbers
+// of its column keeps neighbors apart at any size.
+pub fn ranks(rows: &[BigInt], width: usize) -> Vec<u64> uses alloc {
+    let n = rows.len()/width;
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..rows.len() { core_types::append(&mut out,0); }
+    for j in 0usize..width {
+        let mut column: Vec<BigInt> = vec_new();
+        for i in 0usize..n { store(&mut column,rows[i*width+j]); }
+        let order = sorted(&column,1);
+        let mut rank = 0usize;
+        for k in 0usize..n {
+            if k > 0 && column[order[k]] != column[order[k-1]] { rank = k; }
+            out[order[k]*width+j] = views::ordered(rank as i64);
+        }
+    }
+    out
+}

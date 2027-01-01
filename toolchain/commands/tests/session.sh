@@ -1,6 +1,6 @@
 # One command after another on the same package: what a proof, a build, a
 # lock, a history and an approval leave for the next one. The packages are
-# those of crates/kamotsu/src/cli_tests.rs and its modules.
+# those of the Rust command tests at revision 48cecfbf.
 # shellcheck disable=SC2046
 . "$tests/lib.sh"
 export KAMOTSU_JOBS=1
@@ -92,6 +92,23 @@ run why --rebuild check
 json verify --unreviewed ../kept/word.ofuda ../kept/word
 body 12
 json verify --unreviewed ../kept/word.ofuda ../kept/word
+
+begin profile 'The history names one profile for all native ones, and its goals and proofs are read again'
+for number in 3 4; do
+    if [ "$number" = 4 ]; then language=0.2.0; fi
+    profile=makoto-linear/$number
+    word "$number"
+    cd "$number"
+    build
+    note "$(sed 's/.*"proof profile":\(\[[^]]*\]\).*/\1/' target/kamotsu/build-history-v1.json)"
+    build
+    for name in goals search replay; do json why --rebuild "$name"; done
+    body 12 ' // edited'
+    build
+    json why --rebuild search
+    cd ..
+done
+language= profile=makoto-linear/3
 
 begin locked 'Locks that --locked refuses'
 word .
@@ -319,11 +336,21 @@ for name in run test; do
 done
 language= profile=makoto-linear/3
 
+# A module without items, which no specification policy refuses, and a
+# release of a library that has nothing else.
+plain() { file "$1/src/$2.mkt" "// $2"; }
+bare() { # NAME VERSION [DEPENDENCY ...]
+    called=$1 number=$2
+    shift 2
+    publish "$called" "$number" "$called" "$@"
+    plain "$repos/$called" "$called"
+    commit "$called" "$number"
+}
 begin routes 'A registry root in a bundle, without its repositories'
 repos=$work/routes/repos pins=$work/routes/pins
-publish leaf 1.0.0 leaf
-publish leaf 1.2.0 leaf
-publish app 2.0.0 app leaf@^1
+bare leaf 1.0.0
+bare leaf 1.2.0
+bare app 2.0.0 leaf@^1
 index repos/index.toml app-2.0.0 leaf-1.0.0 leaf-1.2.0
 mkdir control
 cd control
@@ -340,11 +367,13 @@ json check
 
 begin verified 'Releases of a plain, a pinned and an editable root, verified in each other'
 repos=$work/verified/repos pins=$work/verified/pins
-publish leaf 1.0.0 leaf
-publish leaf 1.1.0 leaf
+bare leaf 1.0.0
+bare leaf 1.1.0
 index repos/index.toml leaf-1.0.0 leaf-1.1.0
 package plain leaf leaf
+plain plain leaf
 package mixed app app leaf@^1
+plain mixed app
 mkdir pinned
 cd mixed
 json fetch $(reviewed ../repos/index.toml) --pin leaf=1.0.0

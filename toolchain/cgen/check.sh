@@ -7,7 +7,8 @@
 # parts do not depend on each other. Set KEEP to a directory to keep the
 # programs between runs, OPTIMIZE for their C compiler flags, and INTERPRETER
 # to a built core-run for `same`. SHARE=1/3 compares only the first of three
-# shares of the stored programs.
+# shares of the stored programs. TEXT_CC names the C compiler of the emitted
+# programs (default cc, on Windows the clang.exe of the recipe).
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 cd "$root"
@@ -26,6 +27,52 @@ emit=$bin/core-emit-c
 metal=$bin/core-emit-metal
 assemble=$bin/core-cases
 fail() { echo "check.sh: $*" >&2; exit 1; }
+
+# compile ARGUMENT... : the compiler of the emitted programs. On Windows it is
+# not CC, which is toolchain/host/windows/cc there and only for programs of the
+# Makoto compiler. The C library of Windows opens the streams in text mode, so
+# streams.c changes them before main. LLVM for Windows has no run-time library
+# for the sanitizers, so undefined behavior traps and addresses are not checked.
+windows= trapped=
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
+text_cc=${TEXT_CC:-cc}
+compile() { "$text_cc" "$@"; }
+if [ -n "$windows" ]; then
+    text_cc=${TEXT_CC:-C:/Program Files/LLVM/bin/clang.exe}
+    echo "check.sh: address and thread sanitizers NOT RUN on Windows, undefined behavior traps" >&2
+    "$text_cc" -dM -E -x c - < /dev/null > "$tmp/macros" || fail "no C compiler at $text_cc, see TEXT_CC"
+    # That library lacks what clang asks for the features of the processor.
+    features=
+    if grep '^#define __x86_64__ ' "$tmp/macros" > /dev/null; then
+        features="-DMK_CRC64_TEST_PORTABLE -DMK_CCITT_TEST_PORTABLE"
+        if grep pclmulqdq /proc/cpuinfo > /dev/null 2>&1; then features=-mpclmul; fi
+    fi
+    compile() {
+        left=$# before='' linking=1
+        while [ "$left" -gt 0 ]; do
+            argument=$1 left=$((left-1)); shift
+            case $argument in
+                -fsyntax-only|-c) linking= ;;
+                -fsanitize=*) set -- "$@" -fsanitize=undefined; argument=-fsanitize-trap=all ;;
+                -fno-sanitize-recover=*|-pthread) continue ;;
+                /*) argument=$(cygpath -m -- "$argument") ;;
+            esac
+            if [ "$before" = -o ] && [ -n "$linking" ]; then argument=$argument.exe; fi
+            before=$argument
+            set -- "$@" "$argument"
+        done
+        [ -z "$linking" ] || set -- "$@" -fuse-ld=lld crates/makoto-cgen/tests/support/streams.c
+        # shellcheck disable=SC2086
+        "$text_cc" $features -D_CRT_SECURE_NO_WARNINGS "$@"
+    }
+    # The shell chooses the status of a program that trapped, and it can be
+    # below 128. Where every exit is accepted, this one is not.
+    echo 'int main(int n, char **v) { (void)v; return n + 2147483647; }' > "$tmp/trap.c"
+    compile -std=c11 -O0 -fno-wrapv -fsanitize=undefined -fno-sanitize-recover=all "$tmp/trap.c" -o "$tmp/trap" || fail "no program that traps"
+    trapped=0
+    "$tmp/trap" > /dev/null 2>&1 || trapped=$?
+    [ "$trapped" != 0 ] || fail "undefined behavior does not trap"
+fi
 
 need_emitter() { [ -x "$emit" ] || sh $here/build.sh "$compiler" "$emit"; }
 need_metal() { [ -x "$metal" ] || sh $here/build.sh "$compiler" "$metal" metal; }
@@ -58,13 +105,61 @@ part_names() {
     }
     for name in mk_s128 mk_vec_uint8_t mk_resume0 mk_device_42 mk_batch64_42 'mk_new#'; do trial "$name" reached; done
     trial mk_u128 free
+    # A known source of each kind, with the whole answer.
+    known() { # FILE STATUS, the answer on standard input
+        code=0
+        LC_ALL=C sh $here/names.sh --list "$tmp/$1" > "$tmp/names" || code=$?
+        [ "$code" = "$2" ] || fail "names.sh ends with $code for a known $1"
+        sed "s#$tmp/##" "$tmp/names" | LC_ALL=C sort | cmp - "$tmp/answer" || fail "names.sh finds something else in a known $1"
+    }
+    printf 'mk_resume0: mk_device_42(); mk_batch64_42(); mk_resume_task();\n' > "$tmp/known.c"
+    cat > "$tmp/answer" <<'END'
+fixed mk_batch64_42
+fixed mk_device_42
+fixed mk_resume0
+fixed mk_resume_task
+mk_batch64_42 (known.c) is a mk_batch{N} name
+mk_device_42 (known.c) is a mk_device_{N} name
+mk_resume0 (known.c) is a mk_resume{N} name
+END
+    known known.c 1
+    cat > "$tmp/known.mkt" <<'END'
+fn mk_s1() { put(b"mk_vec_# mk_plain\nmk_y1 \"mk_y2"); put(b"mk_s mk_drop_all"); } // "mk_s2"
+END
+    # A comment, a name outside a string and a bare prefix are no fixed names.
+    cat > "$tmp/answer" <<'END'
+4 fixed names, 1 templates, none reachable
+fixed mk_drop_all
+fixed mk_plain
+fixed mk_y1
+fixed mk_y2
+template mk_vec_
+END
+    known known.mkt 0
+    printf 'fn f() { let n = named(&mut u.t,b"mk_s",id); let m = named(&mut t,b"mk_even",id); }\n' > "$tmp/known.mkt"
+    printf '%s\n' 'fixed mk_even' 'mk_even# (known.mkt) is a template of no listed family' 'template mk_even' 'template mk_s' > "$tmp/answer"
+    known known.mkt 1
+    printf 'fn f() { put(b"mk_odd#"); }\n' > "$tmp/known.mkt"
+    printf '%s\n' 'mk_odd# (known.mkt) is a template of no listed family' 'template mk_odd' > "$tmp/answer"
+    known known.mkt 1
+    printf 'fn f() { put(b"mk_plain); }\n' > "$tmp/known.mkt"
+    printf '%s\n' 'fixed mk_plain' 'known.mkt:1: a string has no end' > "$tmp/answer"
+    known known.mkt 1
     source=crates/makoto-cgen/src
     set --
     for file in $here/cg_*.mkt toolchain/recipe/rc_*.mkt; do
         case $file in */cg_files.mkt|*_test.mkt) ;; *) set -- "$@" "$file" ;; esac
     done
-    sh $here/names.sh "$@" $here/fragments.c $source/*.[ch] $source/sha256/*.[chm]* $source/recipe/*/*.[ch] \
-        || fail "a fixed name is also the name of a generated declaration"
+    sh $here/names.sh --list "$@" $here/fragments.c $source/*.[ch] $source/sha256/*.[chm]* $source/recipe/*/*.[ch] > "$tmp/names" \
+        || { grep -v '^fixed \|^template ' "$tmp/names" >&2; fail "a fixed name is also the name of a generated declaration"; }
+    # The scan must see the names that matter.
+    for name in mk_u128 mk_unit mk_rt_spawn mk_os_open mk_world_random mk_pending_copy mk_vec_grow; do
+        grep -qxF "fixed $name" "$tmp/names" || fail "the scan missed $name"
+    done
+    for name in mk_s mk_e mk_fn mk_a mk_vec_ mk_bulk_copy mk_resume mk_device_ mk_batch; do
+        grep -qxF "template $name" "$tmp/names" || fail "the scan missed the template $name"
+    done
+    grep 'none reachable$' "$tmp/names"
 }
 
 part_programs() { need_emitter; need_metal; need_assembler; echo "programs: built"; }
@@ -183,19 +278,19 @@ part_metal() {
 }
 
 # Programs with a known result. They run in both modes, optimized and with
-# the sanitizers, as crates/makoto-cgen/tests/behavior.rs runs them.
+# the sanitizers.
 cases=toolchain/validate
 strict="-std=c11 -fno-strict-aliasing -Wall -Wextra -Werror"
 export UBSAN_OPTIONS=halt_on_error=1 ASAN_OPTIONS=halt_on_error=1
 linked=
 # observe FLAGS NAME MODE STATUS STDOUT STDERR: STATUS any accepts every exit
-# that is not a signal.
+# that is neither a signal nor a trap.
 observe() {
     # shellcheck disable=SC2086
-    cc $strict $1 "$tmp/$2.$3.c" $linked -o "$tmp/program" || fail "$2 $3: the C compiler refuses the text"
+    compile $strict $1 "$tmp/$2.$3.c" $linked -o "$tmp/program" || fail "$2 $3: the C compiler refuses the text"
     code=0
     "$tmp/program" > "$tmp/stdout" 2> "$tmp/stderr" || code=$?
-    if [ "$4" = any ]; then [ "$code" -lt 128 ] || fail "$2 $3: status $code"
+    if [ "$4" = any ]; then [ "$code" -lt 128 ] && [ "$code" != "$trapped" ] || fail "$2 $3: status $code"
     else [ "$code" = "$4" ] || fail "$2 $3: status $code, expected $4"; fi
     printf -- "$5" > "$tmp/want"
     cmp "$tmp/want" "$tmp/stdout" || fail "$2 $3: standard output"
@@ -354,16 +449,31 @@ part_heap() {
     "$emit" "$tmp/tasks.core" --release --workers 4 --stack-kib 512 --handles 1024 > "$tmp/tuned.c" || fail "tasks is refused with limits"
     grep -A 1 -F 'mk_rt_set_max_handles(UINT32_C(1024));' "$tmp/tuned.c" \
         | grep -F 'mk_rt_main(argc, argv, mk_entry, &status, UINT32_C(4), UINT32_C(512));' > /dev/null || fail "the given runtime limits"
-    source=crates/makoto-cgen/src
-    case $(uname -m) in arm64|aarch64) switch=rt_switch_arm64.S ;; *) switch=rt_switch_x86_64.S ;; esac
-    linked="$source/rt_sched.c $source/host_io.c $source/host_net.c $source/$switch"
-    [ "$(uname -s)" = Darwin ] || linked="$linked -pthread"
-    normal $h contention 0 '4000\n4000\n'
-    normal $h steady_ns 0 'true\n'
+    # The part windows_services of recipe/check.sh runs the program with four
+    # tasks on the runtime for Windows. Its stored texts are those of this emitter.
+    "$assemble" emit $h contention > "$tmp/contention.core" || fail "contention: cannot assemble the program"
+    for mode in checked release; do
+        option=; [ $mode = checked ] || option=--release
+        # shellcheck disable=SC2086
+        "$emit" "$tmp/contention.core" $option --workers 4 --stack-kib 1024 --handles 65536 | cmp - toolchain/recipe/cases/contention-$mode.c \
+            || fail "recipe/cases/contention-$mode.c is another text"
+    done
+    if [ -n "$windows" ]; then
+        # The runtime in these files is for the other systems.
+        linked=
+        echo "heap: contention, steady_ns and host_calls NOT RUN here, windows_services of recipe/check.sh runs contention" >&2
+    else
+        source=crates/makoto-cgen/src
+        case $(uname -m) in arm64|aarch64) switch=rt_switch_arm64.S ;; *) switch=rt_switch_x86_64.S ;; esac
+        linked="$source/rt_sched.c $source/host_io.c $source/host_net.c $source/$switch"
+        [ "$(uname -s)" = Darwin ] || linked="$linked -pthread"
+        normal $h contention 0 '4000\n4000\n'
+        normal $h steady_ns 0 'true\n'
+    fi
     # Language 0.1 has host calls in development builds only.
     "$assemble" emit $h host_calls > "$tmp/host_calls.core" || fail "host_calls: cannot assemble the program"
     "$emit" "$tmp/host_calls.core" > "$tmp/host_calls.checked.c" || fail "host_calls is refused"
-    observe -O2 host_calls checked 0 '-2\n0\ntrue\n' ''
+    [ -n "$windows" ] || observe -O2 host_calls checked 0 '-2\n0\ntrue\n' ''
     code=0
     "$emit" "$tmp/host_calls.core" --release > "$tmp/stdout" 2> "$tmp/stderr" || code=$?
     [ "$code" = 1 ] && [ ! -s "$tmp/stdout" ] && grep -F 'native host calls require checked execution' "$tmp/stderr" > /dev/null \
@@ -420,7 +530,7 @@ part_masks() {
             "$emit" "$tmp/reference/$name.core" $options > "$tmp/masks.c" || fail "$name $options is refused"
             for flags in -O2 "-O0 -fno-wrapv -fsanitize=undefined,address -fno-sanitize-recover=all -fno-omit-frame-pointer"; do
                 # shellcheck disable=SC2086
-                cc $strict $flags "$tmp/masks.c" -o "$tmp/program" || fail "$name $options: the C compiler refuses the text"
+                compile $strict $flags "$tmp/masks.c" -o "$tmp/program" || fail "$name $options: the C compiler refuses the text"
                 "$tmp/program" > "$tmp/stdout" 2> "$tmp/stderr" || fail "$name $options: status $?"
                 [ ! -s "$tmp/stderr" ] && cmp "$tmp/masks.want" "$tmp/stdout" || fail "$name $options: other values"
                 ran=$((ran+1))
@@ -494,7 +604,8 @@ tool() {
 }
 
 # The mask window, for every table of four inputs and every read-once formula
-# of up to six. The numbers are those of crates/makoto-cgen/src/boolean.rs.
+# of up to six. The numbers are those of the Rust test at
+# revision 48cecfbf.
 part_window() {
     tool "$bin/cgen-window" window core text types int files memo unit layout own walk big expr mask
     "$bin/cgen-window" > "$tmp/stdout" || fail "window: status $?"
@@ -503,8 +614,8 @@ part_window() {
 }
 
 # The identity of an executable graph. The first three digests and the kinds are
-# those of crates/makoto-cgen/src/sha256.rs. The others only have to be equal or
-# different, as in src/emission_tests/identity.rs.
+# those of the Rust tests at revision 48cecfbf. The others only have to be equal
+# or different.
 part_identity() {
     tool "$bin/cgen-identity" identity core memo text types unit identity walk sha
     gzip -dc $here/cases/reference.tar.gz | (cd "$tmp" && tar xf -)
@@ -532,7 +643,7 @@ sanitized="-O0 -fno-wrapv -fsanitize=undefined,address -fno-sanitize-recover=all
 # shellcheck disable=SC2086
 drive() { # LABEL FLAGS FILE...
     label=$1 flags=$2; shift 2
-    cc $strict $flags -Wno-unused-function -I $here/cases/drivers "$@" -o "$tmp/program" || fail "$label: the C compiler refuses the text"
+    compile $strict $flags -Wno-unused-function -I $here/cases/drivers "$@" -o "$tmp/program" || fail "$label: the C compiler refuses the text"
 }
 
 # What the generated text must have, where no output of the reference can say so:
@@ -590,6 +701,18 @@ part_texts() {
     for call in os_arg os_env_get vec_env_copy; do counted 2 "mk_test_$call("; done
     text c core02-1; made
     lacks mk_test_os_arg mk_test_os_env_get mk_test_vec_env_copy
+    # A program that starts itself is alone with its standard input and locks it
+    # once. Others may read the stream of a suite or a library, so each byte is
+    # read with the lock. From tests/binary_input.rs in crates/kamotsu.
+    for mode in "" --release; do
+        # shellcheck disable=SC2086
+        text c o_stdin $mode; made; holds 'getc_unlocked(stdin)'
+        # shellcheck disable=SC2086
+        text c o_stdin --library $mode --module main; made; lacks getc_unlocked; holds 'fgetc(stdin)'
+    done
+    for platform in macos linux windows; do
+        text c o_stdin --case 5 --platform $platform; made; lacks getc_unlocked; holds 'fgetc(stdin)'
+    done
     # The [runtime] table changes a suite only when it runs under the runtime.
     text plain core02-5 --case 5 --platform macos; made
     text c core02-5 --case 5 --platform macos --workers 3 --stack-kib 512 --handles 1024; made
@@ -598,7 +721,8 @@ part_texts() {
     holds 'case 0: (void)mk_fn5(); break;' 'if (selected >= 1) return 2;'
     ordered 'mk_rt_set_max_handles(UINT32_C(1024));' 'mk_rt_main(argc, argv, mk_entry, &status, UINT32_C(3), UINT32_C(512));'
     # Every wait of a world, with a runtime that records what it is asked for.
-    text c suite-b --case 12 --platform macos --world $here/cases/waits.json; made
+    platform=macos; [ -z "$windows" ] || platform=windows
+    text c suite-b --case 12 --platform $platform --world $here/cases/waits.json; made
     sed 's/^int main(/int unit_entry(/' "$tmp/c" > "$tmp/waits.c"; cat $d/waits.c >> "$tmp/waits.c"
     drive "the waits of a world" "-O2 -fwrapv" "$tmp/waits.c"
     code=0; "$tmp/program" || code=$?
@@ -632,9 +756,66 @@ part_texts() {
         echo 'int main(void) { mk_e0 right = { .tag = 1 }; return makoto_x10_6367656e2d7465737473_4code_4code4Side_code(&right) != 9; }' > "$tmp/methods.c"
         cat "$tmp/c" "$tmp/methods.c" > "$tmp/whole.c"
         # shellcheck disable=SC2086
-        cc $strict $sanitized "$tmp/whole.c" -o "$tmp/program" && "$tmp/program" || fail "$label: a method cannot be called"
+        compile $strict $sanitized "$tmp/whole.c" -o "$tmp/program" && "$tmp/program" || fail "$label: a method cannot be called"
         held=$((held+1))
     done
+    # A function that clears its registers keeps its C export, a method too.
+    # The stored programs have no public function, so each one becomes public.
+    for change in '' 's/"clear_registers":true,//'; do
+        for name in 29:4main_ 30:4main3Key_; do
+            sed -e 's/"public":false/"public":true/g' -e "$change" "$tmp/reference/cleared_inline-${name%%:*}.core" > "$tmp/reference/changed.core"
+            text c changed --header --module main; made
+            for function in secret caller other; do counted 1 "_${name#*:}$function("; done
+        done
+    done
+    # A library has one header for both modes.
+    text c changed --header --release --module main
+    [ "$code" = 2 ] && [ ! -s "$tmp/c" ] || fail "a header takes a mode"; held=$((held+1))
+    sed 's/"public":false/"public":true/g' "$tmp/reference/rust_inline-1.core" > "$tmp/reference/open.core"
+    text c open --header --module main; made
+    for function in leaf guarded caller words; do counted 1 "makoto_x10_6367656e2d7465737473_4main_$function("; done
+    # In the forms of cleared_inline.rs each function but main clears its registers
+    # in turn. The attribute stands on its two lines and the header stays.
+    # marks FILE [ID]: with an ID the program whose function ID clears its registers,
+    # without one the functions that return a number, as ID.TYPE
+    marks() {
+        awk -v want="${2-}" '{
+            s = $0; id = 0
+            while ((k = index(s,",\"test\":")) > 0) {
+                piece = substr(s,1,k+7); s = substr(s,k+8)
+                if (want == "") {
+                    if (piece !~ /"body":null|"name":"main"[}]/ && match(piece,/"ret":[{]"Int":"[A-Za-z0-9]*"/)) {
+                        t = substr(piece,RSTART+14,RLENGTH-15)
+                        print id "." (t == "U8" ? "uint8_t" : t == "U32" ? "uint32_t" : t == "U64" || t == "Usize" ? "uint64_t" : t)
+                    }
+                } else {
+                    if (id == want) {
+                        p = 0
+                        while ((q = index(substr(piece,p+1),"\"decreases\":")) > 0) p += q
+                        piece = substr(piece,1,p-1) "\"clear_registers\":true," substr(piece,p)
+                    }
+                    printf "%s", piece
+                }
+                id++
+            }
+            if (want != "") print s
+        }' "$1"
+    }
+    clear='static __attribute__((noinline, disable_tail_calls, zero_call_used_regs("all"))) '
+    marked=0
+    for name in $(cd "$tmp/reference" && ls cleared_inline-?.core cleared_inline-1?.core cleared_inline-2[0-7].core mu-clear-scan.core); do
+        sed 's/"public":false/"public":true/g' "$tmp/reference/$name" > "$tmp/reference/open.core"
+        text open.h open --header --module main; made
+        for one in $(marks "$tmp/reference/open.core"); do
+            marks "$tmp/reference/open.core" "${one%%.*}" > "$tmp/reference/marked.core"
+            text c marked --library --release --module main; made
+            counted 2 "$clear${one#*.} mk_fn${one%%.*}("
+            text h marked --header --module main; made
+            cmp "$tmp/open.h" "$tmp/h" || fail "$name: another header"
+            marked=$((marked+1))
+        done
+    done
+    [ $marked = 38 ] || fail "$marked functions in the forms of cleared_inline.rs"
     # A literal outside its type is refused wherever it comes from.
     while read -r program type value other; do
         literals=$tmp/reference/$program.core
@@ -684,9 +865,9 @@ LITERALS
     grep '^extern ' "$tmp/c" >> "$tmp/externs"
     [ "$(grep -c 'mk_rt_\|mk_heap_' "$tmp/externs")" -ge 18 ] || fail "a runtime function has no declaration"
     { printf '#include <stdint.h>\n#include "rt_abi.h"\n'; cat "$tmp/externs"; } > "$tmp/abi.c"
-    cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -I crates/makoto-cgen/src "$tmp/abi.c" || fail "a declaration differs from rt_abi.h"
+    compile -std=c11 -Wall -Wextra -Werror -fsyntax-only -I crates/makoto-cgen/src "$tmp/abi.c" || fail "a declaration differs from rt_abi.h"
     sed 's/mk_os_sleep_ms(uint32_t)/mk_os_sleep_ms(uint64_t)/' "$tmp/abi.c" > "$tmp/other.c"
-    ! cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -I crates/makoto-cgen/src "$tmp/other.c" 2> /dev/null || fail "another declaration is accepted"
+    ! compile -std=c11 -Wall -Wextra -Werror -fsyntax-only -I crates/makoto-cgen/src "$tmp/other.c" 2> /dev/null || fail "another declaration is accepted"
     echo "texts: $held statements hold"
 }
 
@@ -801,6 +982,8 @@ part_drivers() {
         "$emit" "$tmp/reference/mu-exchange.core" --header --module code > "$tmp/big.h" || fail "mu-exchange has no header"
         ! grep -F ' mk_' "$tmp/big.h" > /dev/null || fail "the header of a library has a private name"
         for flags in "-O2 -fwrapv" "-g -fsanitize=address,undefined" "-g -fsanitize=thread"; do
+            # Windows has no sanitizer for threads.
+            case $windows$flags in 1*=thread) continue ;; esac
             drive "mu-exchange $mode" "$flags" -I "$tmp" "$tmp/big.c" $d/library.c -pthread
             "$tmp/program" > "$tmp/stdout" 2> "$tmp/stderr" && [ ! -s "$tmp/stderr" ] || fail "mu-exchange $mode $flags: $(head -c 400 "$tmp/stderr")"
             ran=$((ran+1))
@@ -838,7 +1021,7 @@ part_same() {
             # shellcheck disable=SC2086
             "$emit" "$tmp/$2.core" $option > "$tmp/$2.$mode.c" || fail "$2 $mode is refused"
             # shellcheck disable=SC2086
-            cc $strict -O2 "$tmp/$2.$mode.c" -o "$tmp/program" || fail "$2 $mode: the C compiler refuses the text"
+            compile $strict -O2 "$tmp/$2.$mode.c" -o "$tmp/program" || fail "$2 $mode: the C compiler refuses the text"
             code=0
             "$tmp/program" > "$tmp/stdout" 2> "$tmp/stderr" || code=$?
             [ "$code" = "$wanted" ] || fail "$2 $mode: status $code, the interpreter has $wanted"

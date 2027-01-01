@@ -11,6 +11,7 @@ use std::bytes::find;
 use std::decimal::digits;
 use std::fs::write_new;
 use std::hex::decode;
+use std::json::field;
 use std::json::item;
 use std::json::is_value;
 use std::json_value::string;
@@ -62,8 +63,14 @@ pub fn plan(dir: &[u8], direct: &[u8], services: &[u8], changes: &[u8]) -> Optio
     put(&mut out,b"\n");
     for i in 0usize..rows.len() {
         if i >= rows.len() { return None; }
-        let name = label(&changes,item(&changes,rows[i],2))?;
-        put(&mut out,&name);
+        let names = array_offsets(&changes,field(&changes,rows[i],b"accepts"))?;
+        if names.len() == 0 { return None; }
+        for k in 0usize..names.len() {
+            if k >= names.len() { return None; }
+            let name = label(&changes,names[k])?;
+            if k > 0 { put(&mut out,b" "); }
+            put(&mut out,&name);
+        }
         put(&mut out,b"\n");
     }
     finish(out)
@@ -106,23 +113,34 @@ pub fn report(direct: &[u8], services: &[u8], changes: &[u8], schema: &[u8]) -> 
     let p = check(&actual,0,&direct,&initial)?;
     let q = check(&actual,p,&services,&prepared)?;
     if q != actual.len() { return None; }
+    let mut controls = 0u64;
     for i in 0usize..mutations.len() {
         if i >= mutations.len() { return None; }
-        let name = label(&changes,item(&changes,mutations[i],2))?;
+        let names = array_offsets(&changes,field(&changes,mutations[i],b"accepts"))?;
         let id = digits((i+1) as u64)?;
         let file = concat(b"actual",&id)?;
         let data = load(2,&file)?;
-        let row = line(&data,0)?;
-        if row.next != data.len() || !matches_line(&data[0..row.end],&name,b"accepted",b"",true) { return None; }
+        let mut r = 0usize;
+        for k in 0usize..names.len() {
+            if k >= names.len() { return None; }
+            let name = label(&changes,names[k])?;
+            let row = line(&data,r)?;
+            if !matches_line(&data[r..row.end],&name,b"accepted",b"",true) { return None; }
+            r = row.next;
+            controls += 1;
+        }
+        if r != data.len() { return None; }
     }
     if initial.len() > 1048576 || prepared.len() > 1048576 { return None; }
     let mut out = writer();
-    put(&mut out,b"Rust certificate audit: ");
+    put(&mut out,b"Certificate decoder audit: ");
     number(&mut out,(initial.len()+prepared.len()) as u64);
     put(&mut out,b" inputs, ");
     number(&mut out,selectors.len() as u64);
     put(&mut out,b" selectors, ");
     number(&mut out,mutations.len() as u64);
-    put(&mut out,b" replay mutations\n");
+    put(&mut out,b" changed checkers and ");
+    number(&mut out,controls);
+    put(&mut out,b" inputs that only they accept\n");
     finish(out)
 }

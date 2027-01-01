@@ -78,7 +78,7 @@ case $1 in
         # The same change as in tools.sh.
         sed 's/::compile;/::compile_checked;/;s/return compile(/return compile_checked(/' \
             "$self/src/main.mkt" > "$work/checked/main.mkt"
-        ! cmp -s "$self/src/main.mkt" "$work/checked/main.mkt"
+        ! cmp -s "$self/src/main.mkt" "$work/checked/main.mkt" || exit 1
         frame "$self/src" > "$work/input"
         frame "$work/checked" > "$work/checked.input"
         sh "$here/build.sh" program "$2" "$work/input" "$3" & job=$!

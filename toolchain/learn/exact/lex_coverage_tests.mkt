@@ -1,0 +1,56 @@
+// A line needs both proofs. If both are open, keep the first goal's
+// identity, and resume at the next line even after a failed proof.
+use cert_value::Doc;
+use cert_value::put_text;
+use cert_value::put_integer;
+
+fn goal(d: &mut Doc, rows: usize, id: &[u8], proved: bool) uses alloc {
+    let row = cert_value::table(&mut d);
+    let digest = cert_digest::of(b"goal",&id);
+    put_text(&mut d,row,b"goal_digest",&digest);
+    put_text(&mut d,row,b"class",b"example");
+    put_text(&mut d,row,b"id",&id);
+    cert_value::put_flag(&mut d,row,b"replayed",proved);
+    let none = cert_value::null(&mut d);
+    if proved {
+        put_text(&mut d,row,b"evidence_profile",b"makoto-linear/4");
+        cert_value::member(&mut d,row,b"open_reason",none);
+    } else {
+        cert_value::member(&mut d,row,b"evidence_profile",none);
+        put_text(&mut d,row,b"open_reason",b"no bounded linear refutation");
+    }
+    cert_value::push(&mut d,rows,row);
+}
+
+fn mixed() -> Option<()> uses alloc {
+    let mut d = cert_value::new();
+    let root = cert_value::table(&mut d);
+    let tree = cert_digest::of(b"source-tree",b"fixture");
+    put_text(&mut d,root,b"package",b"learned");
+    put_text(&mut d,root,b"profile",b"makoto-linear/4");
+    put_text(&mut d,root,b"source_tree",&tree);
+    put_integer(&mut d,root,b"total",8);
+    put_integer(&mut d,root,b"open",4);
+    put_integer(&mut d,root,b"replayed",4);
+    let rows = cert_value::put_array(&mut d,root,b"obligations");
+    goal(&mut d,rows,b"m::@example1#d.example.1",false);
+    goal(&mut d,rows,b"m::@example1#d.example.2",false);
+    goal(&mut d,rows,b"m::@example2#d.example.1",true);
+    goal(&mut d,rows,b"m::@example2#d.example.2",true);
+    goal(&mut d,rows,b"m::@example3#d.example.1",true);
+    goal(&mut d,rows,b"m::@example3#d.example.2",false);
+    goal(&mut d,rows,b"m::@example4#d.example.1",false);
+    goal(&mut d,rows,b"m::@example4#d.example.2",true);
+    let failed = lex_coverage::read(&d,root,b"learned",&tree,b"makoto-linear/4",b"m",4)?;
+    assert cert_text::entries(&failed) == 4;
+    assert cert_text::compare_entry(&failed,0,b"m::@example1#d.example.1") == 0;
+    assert cert_text::compare_entry(&failed,1,b"") == 0;
+    assert cert_text::compare_entry(&failed,2,b"m::@example3#d.example.2") == 0;
+    assert cert_text::compare_entry(&failed,3,b"m::@example4#d.example.1") == 0;
+    Some(())
+}
+
+#[test]
+fn only_two_replayed_goals_make_an_example_eligible() uses alloc {
+    assert mixed() == Some(());
+}

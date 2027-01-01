@@ -1,0 +1,369 @@
+// A scalar graph network as synchronous scatter and update passes. The last
+// layer is only needed at the root, so its messages read the layer before
+// directly. Networks have the packed words of structured/scalar.mkt: depth,
+// eight layer codes, and an affine readout of the root after every layer.
+use affine::byte_bounds;
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+use lgra_edges::activation;
+use lgra_text::Drawn;
+use lgra_text::Env;
+use lgra_text::define;
+use lgra_text::line;
+use lgra_text::say;
+use lgra_text::set;
+use lgra_text::set_number;
+use lgra_text::text;
+
+const WORDS: usize = 20;
+const READOUT: usize = 9;
+
+fn depth(m: &[u64]) -> usize { m[0] as usize }
+fn own(m: &[u64], k: usize) -> i64 { (m[1+k]/2555) as i64-2 }
+fn incoming(m: &[u64], k: usize) -> i64 { ((m[1+k]/511)%5) as i64-2 }
+fn bias(m: &[u64], k: usize) -> i64 { (m[1+k]%511) as i64-255 }
+
+pub fn valid(m: &[u64]) -> bool {
+    if m.len() != WORDS || m[0] == 0 || m[0] > 8 { return false; }
+    for k in 0usize..depth(&m) {
+        if m[1+k] >= 12775 || !lgra_edges::supported(own(&m,k),incoming(&m,k),bias(&m,k)) { return false; }
+    }
+    true
+}
+
+/// The answer is the last state of the root, without a readout.
+pub fn final_state_only(m: &[u64]) -> bool {
+    let n = depth(&m);
+    if m[READOUT+n+2] != 1 || m[READOUT+n+1] != 0 || m[READOUT+n] != 1 { return false; }
+    for i in 0usize..n { if m[READOUT+i] != 0 { return false; } }
+    true
+}
+
+// The constant answer for a root without edges, or -1. It depends on one
+// byte, so all of them are tried, with every state that the readout takes.
+fn isolated(m: &[u64]) -> i64 {
+    let n = depth(&m);
+    if n < 2 { return -1; }
+    let mut first = -1i64;
+    for x in 0usize..256 {
+        let mut row = [0u8;9];
+        row[0] = x as u8;
+        for k in 0usize..n {
+            row[k+1] = lgra_clip::clamped(own(&m,k)*(row[k] as i64)+bias(&m,k)) as u8;
+        }
+        let y = match affine::readout(&row[0..n+1],&m[READOUT..READOUT+n+3],byte_bounds()) {
+            Some(y) => y,
+            None => { return -1; },
+        };
+        if x == 0 { first = y; } else if y != first { return -1; }
+    }
+    first
+}
+
+fn frame(names: &List, p: &[u8], teacher: &[u8]) -> Env uses alloc {
+    let base = entry(&names,0);
+    let src = entry(&names,1);
+    let dst = entry(&names,2);
+    let root = entry(&names,3);
+    let out = lgra_edges::fallback(&teacher,&names,3);
+    let mut e = lgra_edges::letters(&p,&base,&src,&dst,&root,&out);
+    define(&mut e,b"w=@r as usize");
+    e
+}
+
+fn layer(code: &mut Vec<u8>, m: &[u64], k: usize, last: &[u8], sum: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    activation(&mut code,own(&m,k),incoming(&m,k),bias(&m,k),&last,&sum,&name)
+}
+
+// The state before the last layer at one vertex.
+fn previous(code: &mut Vec<u8>, e: &Env, m: &[u64], input: &[u8], index: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    let mut l = lgra_text::env();
+    let p = text(&e,b"@p");
+    set(&mut l,b"p",&p);
+    set(&mut l,b"x",&input);
+    set(&mut l,b"i",&index);
+    let last = text(&l,b"@x[@i]");
+    if depth(&m) == 1 { return last; }
+    let sum = text(&l,b"@psums[@i]");
+    layer(&mut code,&m,depth(&m)-2,&last,&sum,&name)
+}
+
+// Every layer before the last. The result names the column of the states
+// that the last but one layer reads, and `features` gets the root's history.
+fn layers(code: &mut Vec<u8>, names: &List, p: &[u8], teacher: &[u8], m: &[u64], features: &mut List) -> Vec<u8> uses alloc {
+    let n = depth(&m);
+    let mut input = entry(&names,0);
+    for k in 0usize..n-1 {
+        let mut e = frame(&names,&p,&teacher);
+        set_number(&mut e,b"k",k);
+        set(&mut e,b"x",&input);
+        define(&mut e,b"i=@pi@k;u=@pu@k;v=@pv@k;o=@pold@k;j=@pj@k");
+        line(&mut code,&e,b"
+            let mut @i: usize = 0;
+            while @i < @s.len()
+                invariant @i <= @s.len()
+                decreases @s.len() - @i
+            {
+                let @u = @s[@i] as usize;
+                let @v = @d[@i] as usize;
+                if @u >= @b.len() || @v >= @b.len() { @f }
+                let @o = @psums[@v];
+                if @o < 1020 {
+                    @psums[@v] = @o + (@x[@u] as u16);
+                }
+                @i = @i + 1;
+            }");
+        if k+2 == n { break; }
+        // All messages are read before one vertex changes. A later layer can
+        // still need the state of the root.
+        line(&mut code,&e,b"
+            let mut @j: usize = 0;
+            while @j < @b.len()
+                invariant @j <= @b.len()
+                decreases @b.len() - @j
+            {");
+        let last = text(&e,b"@x[@j]");
+        let sum = text(&e,b"@psums[@j]");
+        let name = text(&e,b"@px@k");
+        let next = layer(&mut code,&m,k,&last,&sum,&name);
+        set(&mut e,b"y",&next);
+        line(&mut code,&e,b"
+                @pstates[@j] = @y;
+                @psums[@j] = 0u16;
+                @j = @j + 1;
+            }");
+        let states = text(&e,b"@pstates");
+        cert_text::reset(&mut input,&states);
+        if m[READOUT+k+1] != 0 { line(&mut code,&e,b"let @pskip@k = @pstates[@w];"); }
+        let skip = text(&e,b"(@pskip@k as i64)");
+        cert_text::push(&mut features,&skip);
+    }
+    input
+}
+
+fn put_readout(code: &mut Vec<u8>, m: &[u64], features: &List, p: &[u8]) -> bool uses alloc {
+    let inputs = depth(&m)+1;
+    let mut words: Vec<u64> = vec_new();
+    let mut lows: Vec<u64> = vec_new();
+    let mut highs: Vec<u64> = vec_new();
+    let total = 5+inputs;
+    let room = vec_try_reserve(&mut words,total) && vec_try_reserve(&mut lows,inputs) && vec_try_reserve(&mut highs,inputs);
+    assert room;
+    for i in 0usize..total {
+        let mut x = 0u64;
+        if i == 0 { x = 5; }
+        if i == 1 { x = inputs as u64; }
+        if i == 2 { x = m[READOUT+inputs+1]; }
+        if i == 4 { x = m[READOUT+inputs]; }
+        if i > 4 { x = m[READOUT+i-5]; }
+        assert words.len() < total;
+        vec_push(&mut words,x);
+    }
+    for i in 0usize..inputs {
+        assert lows.len() < inputs && highs.len() < inputs;
+        vec_push(&mut lows,0);
+        vec_push(&mut highs,255);
+    }
+    let mut head = copy(&p);
+    put(&mut head,b"head");
+    let part = lstr_model::emit(&words,&features,&lows,&highs,0,255,&head);
+    if !part.good { return false; }
+    put(&mut code,&part.statements);
+    put(&mut code,b"(");
+    put(&mut code,&part.value);
+    put(&mut code,b") as u8\n");
+    true
+}
+
+// `known` is the constant answer of a root without edges, or -1.
+fn pass(code: &mut Vec<u8>, m: &[u64], names: &List, p: &[u8], teacher: &[u8], capacity: usize, known: i64) -> bool
+    uses alloc
+{
+    let n = depth(&m);
+    let mut e = frame(&names,&p,&teacher);
+    set_number(&mut e,b"n",capacity);
+    if known >= 0 { lgra_edges::isolated_probe(&mut code,&e,known); }
+    if n > 1 { line(&mut code,&e,b"let mut @psums = [0u16; @n];"); }
+    if n > 2 { line(&mut code,&e,b"let mut @pstates = [0u8; @n];"); }
+    let mut features = cert_text::list();
+    let first = text(&e,b"(@b[@w] as i64)");
+    cert_text::push(&mut features,&first);
+    let input = layers(&mut code,&names,&p,&teacher,&m,&mut features);
+    define(&mut e,b"i=@pedge;u=@pfrom;v=@pto;z=@ptotal");
+    say(&mut code,&e,b"
+        let mut @z = 0u32;
+        let mut @i: usize = 0;
+        while @i < @s.len()
+            invariant @i <= @s.len()
+            invariant @z <= 255 * @i
+            decreases @s.len() - @i
+        {
+            ");
+    // The scatter before has checked every edge of a deeper network. Only
+    // the sources of the root are read here, and their index is tested again.
+    if n == 1 {
+        line(&mut code,&e,b"let @u = @s[@i] as usize;
+            let @v = @d[@i];
+            if @u >= @b.len() || (@v as usize) >= @b.len() { @f }
+            if @v == @r {");
+    } else {
+        line(&mut code,&e,b"if @d[@i] == @r {
+            let @u = @s[@i] as usize;
+            if @u >= @b.len() { @f }");
+    }
+    let u = text(&e,b"@u");
+    let w = text(&e,b"@w");
+    let z = text(&e,b"@z");
+    let name = text(&e,b"@pmessage");
+    let sent = previous(&mut code,&e,&m,&input,&u,&name);
+    set(&mut e,b"x",&sent);
+    line(&mut code,&e,b"
+                @z = @z + (@x as u32);
+            }
+            @i = @i + 1;
+        }");
+    let mut last = text(&e,b"@b[@w]");
+    if n > 1 {
+        let prior = text(&e,b"@pprior");
+        cert_text::reset(&mut last,&prior);
+        if m[READOUT+n-1] != 0 || own(&m,n-1) != 0 {
+            let local = text(&e,b"@plocal");
+            let x = previous(&mut code,&e,&m,&input,&w,&local);
+            set(&mut e,b"x",&x);
+            line(&mut code,&e,b"let @pprior = @x;");
+        }
+        let feature = text(&e,b"(@pprior as i64)");
+        cert_text::push(&mut features,&feature);
+    }
+    let output = text(&e,b"@poutput");
+    let y = layer(&mut code,&m,n-1,&last,&z,&output);
+    if final_state_only(&m) {
+        put(&mut code,&y);
+        return true;
+    }
+    set(&mut e,b"y",&y);
+    let feature = text(&e,b"(@y as i64)");
+    cert_text::push(&mut features,&feature);
+    put_readout(&mut code,&m,&features,&p)
+}
+
+// A scalar network is the identity projection of one node column without
+// edge columns, so the second forms of learn/feature_emit apply.
+fn projected(m: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let room = vec_try_reserve(&mut out,43);
+    assert room;
+    for i in 0usize..43 {
+        let mut x = 255u64;
+        if i == 0 { x = 256; }
+        if i >= 16 && i < 40 && (i-16)/3 < depth(&m) {
+            let k = (i-16)/3;
+            let part = (i-16)%3;
+            if part == 0 { x = (own(&m,k)+255) as u64; }
+            else if part == 1 { x = (incoming(&m,k)+255) as u64; }
+            else { x = (bias(&m,k)+255) as u64; }
+        }
+        if i == 40 { x = 1; }
+        if i == 41 { x = 0; }
+        if i == 42 { x = m[0]; }
+        assert out.len() < 43;
+        vec_push(&mut out,x);
+    }
+    out
+}
+
+/// `names` are the nodes, sources, destinations and the root.
+pub fn draw(model: &[u64], names: &List, p: &[u8], teacher: &[u8]) -> Drawn uses alloc {
+    if entries(&names) != 4 { return lgra_text::refused(b"expected four graph arguments"); }
+    if !valid(&model) { return lgra_text::refused(b"unsupported graph network dimensions or coefficients"); }
+    let n = depth(&model);
+    let mut drawn = lgra_text::drawn();
+    if n > 1 && final_state_only(&model) {
+        let network = projected(&model);
+        let second = lgra_feature::alternative(&network,&names,&p,&teacher);
+        if !second.good { return second; }
+        cert_text::reset(&mut drawn.variant,&second.variant);
+        cert_text::reset(&mut drawn.other,&second.other);
+    }
+    let mut e = frame(&names,&p,&teacher);
+    line(&mut drawn.body,&e,b"if @b.len() > 4096 || @s.len() > 4096
+         || @s.len() != @d.len() || (@w) >= @b.len() { @f }");
+    // An empty edge list can pass by all buffers. The constant is written
+    // where a proof would have to follow states through arrays or a readout.
+    let known = isolated(&model);
+    if known >= 0 && (own(&model,n-1) != 0 || !final_state_only(&model)) {
+        lgra_edges::empty_edges(&mut drawn.body,&e,known);
+    }
+    let mut full: Vec<u8> = vec_new();
+    if !pass(&mut full,&model,&names,&p,&teacher,4096,known) { return lgra_text::refused(b"unsafe graph readout"); }
+    if n == 1 {
+        put(&mut drawn.body,&full);
+        return drawn;
+    }
+    // Small graphs do not clear 4096 slots. Both paths have the same layers.
+    let mut small: Vec<u8> = vec_new();
+    if !pass(&mut small,&model,&names,&p,&teacher,64,-1) { return lgra_text::refused(b"unsafe graph readout"); }
+    set(&mut e,b"x",&small);
+    set(&mut e,b"y",&full);
+    line(&mut drawn.body,&e,b"if @b.len() <= 64 { @x } else { @y }");
+    drawn
+}
+
+fn code(own: i64, incoming: i64, bias: i64) -> u64 {
+    ((own+2)*2555+(incoming+2)*511+bias+255) as u64
+}
+
+// Two layers, the readout weights w0 and one for the last state, and a bias.
+fn two(first: i64, second: i64, bias: i64, w: i64, constant: i64) -> [u64;20] {
+    let mut m = [0u64;20];
+    m[0] = 2;
+    m[1] = code(first,1,0);
+    m[2] = code(second,1,bias);
+    m[READOUT] = w as% u64;
+    m[READOUT+2] = 1;
+    m[READOUT+3] = constant as% u64;
+    m[READOUT+4] = 1;
+    m
+}
+
+fn four() -> List uses alloc {
+    let mut names = cert_text::list();
+    cert_text::push(&mut names,b"xs");
+    cert_text::push(&mut names,b"s");
+    cert_text::push(&mut names,b"t");
+    cert_text::push(&mut names,b"r");
+    names
+}
+
+#[test]
+fn a_root_without_edges_is_constant_only_for_all_readings() uses alloc {
+    let same = two(0,1,15,0,0);
+    assert isolated(&same) == 15;
+    // The answer now differs only for the last value of the byte.
+    let last = two(0,1,15,1,-269);
+    assert isolated(&last) == -1;
+    let names = four();
+    let d = draw(&last,&names,b"learn",b"teacher");
+    assert d.good;
+}
+
+#[test]
+fn unsafe_scatter_or_readout_weights_are_refused() uses alloc {
+    let names = four();
+    let mut m = [0u64;20];
+    m[0] = 1;
+    m[1] = code(3,1,0);
+    m[READOUT+1] = 1;
+    m[READOUT+3] = 1;
+    let wide = draw(&m,&names,b"learn",b"teacher");
+    assert !wide.good && wide.body.len() == 0;
+    m[1] = code(1,1,0);
+    let fine = draw(&m,&names,b"learn",b"teacher");
+    assert fine.good;
+    m[READOUT+1] = 0x7fffffffffffffff;
+    let large = draw(&m,&names,b"learn",b"teacher");
+    assert !large.good && large.body.len() == 0;
+}

@@ -313,23 +313,77 @@ fn is_chain(p: &Image, e: u64) -> bool {
     false
 }
 
-fn list_of(c: &mut Code, h: &mut Heap, p: &Image, items: u64, depth: usize, entry: bool, fuel: usize) uses alloc
-    decreases fuel
-{
-    assert fuel > 0;
-    for i in 0usize..len(&p,items) { expression(&mut c,&mut h,&p,item(&p,items,i),depth+i,entry,fuel-1); }
+// What is still to be emitted. A specification function with many `let` lines
+// nests as deep as it is long, so the parts are in a list and the last one is
+// the next. The forms after NODE are the code between and after the operands
+// of a node. x, y and z are theirs.
+const NODE: u64 = 0;
+const DONE: u64 = 1;
+const SECOND: u64 = 2;
+const THIRD: u64 = 3;
+const BINDER: u64 = 4;
+const ENDS: u64 = 5;
+const LOOP: u64 = 6;
+const PROVED: u64 = 7;
+
+struct Part { form: u64, e: u64, depth: usize, entry: bool, x: u64, y: u64, z: u64 }
+
+// A part is seven words of the list.
+fn later(todo: &mut Vec<u64>, part: Part) uses alloc {
+    add(&mut todo,part.form);
+    add(&mut todo,part.e);
+    add(&mut todo,part.depth as u64);
+    add(&mut todo,if part.entry { 1u64 } else { 0u64 });
+    add(&mut todo,part.x);
+    add(&mut todo,part.y);
+    add(&mut todo,part.z);
 }
 
-// Emit `e` with `depth` values of the frame below it. `entry` selects the
-// entry state inside old(..).
-fn expression(c: &mut Code, h: &mut Heap, p: &Image, e: u64, depth: usize, entry: bool, fuel: usize) uses alloc
-    decreases fuel
-{
-    assert fuel > 0;
-    let f = fuel-1;
-    let d = depth;
+fn last(todo: &mut Vec<u64>) -> Part uses alloc {
+    let n = todo.len();
+    let z = vec_remove(&mut todo,n-1);
+    let y = vec_remove(&mut todo,n-2);
+    let x = vec_remove(&mut todo,n-3);
+    let entry = vec_remove(&mut todo,n-4) == 1;
+    let depth = vec_remove(&mut todo,n-5) as usize;
+    let e = vec_remove(&mut todo,n-6);
+    let form = vec_remove(&mut todo,n-7);
+    Part { form: form, e: e, depth: depth, entry: entry, x: x, y: y, z: z }
+}
+
+fn operand(todo: &mut Vec<u64>, e: u64, depth: usize, entry: bool) uses alloc {
+    later(&mut todo,Part { form: NODE, e: e, depth: depth, entry: entry, x: 0, y: 0, z: 0 });
+}
+
+fn then(todo: &mut Vec<u64>, form: u64, e: u64, depth: usize, entry: bool, x: u64, y: u64) uses alloc {
+    later(&mut todo,Part { form: form, e: e, depth: depth, entry: entry, x: x, y: y, z: 0 });
+}
+
+// Operands in order, so the last one goes to the list first.
+fn list_of(todo: &mut Vec<u64>, p: &Image, items: u64, depth: usize, entry: bool) uses alloc {
+    let mut i = len(&p,items);
+    while i > 0 {
+        i -= 1;
+        operand(&mut todo,item(&p,items,i),depth+i,entry);
+    }
+}
+
+// Emit `e` with `depth` values of the frame below it.
+fn expression(c: &mut Code, h: &mut Heap, p: &Image, e: u64, depth: usize) uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    operand(&mut todo,e,depth,false);
+    while todo.len() > 0 {
+        let part = last(&mut todo);
+        if part.form == NODE { node(&mut c,&mut h,&p,part.e,part.depth,part.entry,&mut todo); }
+        else if part.form >= BINDER { quantifier(&mut c,&p,&part,&mut todo); }
+        else { after(&mut c,&mut h,&p,&part,&mut todo); }
+    }
+}
+
+// The code of one node before its operands. `entry` selects the entry state
+// inside old(..).
+fn node(c: &mut Code, h: &mut Heap, p: &Image, e: u64, d: usize, entry: bool, todo: &mut Vec<u64>) uses alloc {
     let kind = get(&p,e,SPEC_KIND);
-    let span = get(&p,e,SPEC_SPAN);
     let k = tag(&p,kind);
     let v = payload(&p,kind);
     c.pending += 1;
@@ -364,20 +418,11 @@ fn expression(c: &mut Code, h: &mut Heap, p: &Image, e: u64, depth: usize, entry
         return;
     }
     if k == SPECKIND_UNIT { constant(&mut c,int_heap::plain(int_heap::UNIT)); return; }
-    if k == SPECKIND_COERCE {
-        expression(&mut c,&mut h,&p,v,d,entry,f);
-        let to = get(&p,e,SPEC_TY);
-        let from = get(&p,v,SPEC_TY);
-        if tag(&p,to) == TY_MATHNAT && tag(&p,from) != TY_MATHNAT { op(&mut c,NATURAL,0); add(&mut c.words,span); }
-        let ids = int_types::missing(&p,from,to);
-        for i in 0usize..ids.len() { op(&mut c,REFINE,ids[i]); add(&mut c.words,span); }
-        return;
-    }
-    if k == SPECKIND_LIFT || k == SPECKIND_VIEW { expression(&mut c,&mut h,&p,v,d,entry,f); return; }
+    if k == SPECKIND_LIFT || k == SPECKIND_VIEW { operand(&mut todo,v,d,entry); return; }
     if k == SPECKIND_OLD {
         if c.mode != FRAME { refuse(&mut c,NO_ENTRY,0); return; }
         op(&mut c,ENTRY,0);
-        expression(&mut c,&mut h,&p,v,d,true,f);
+        operand(&mut todo,v,d,true);
         return;
     }
     if k == SPECKIND_INT {
@@ -392,100 +437,15 @@ fn expression(c: &mut Code, h: &mut Heap, p: &Image, e: u64, depth: usize, entry
     if k == SPECKIND_BOOL { constant(&mut c,int_heap::boolean(v == 1)); return; }
     if k == SPECKIND_INTMIN { let n = int_heap::min_of(&mut h,v,int_heap::MATH); constant(&mut c,n); return; }
     if k == SPECKIND_INTMAX { let n = int_heap::max_of(&mut h,v,int_heap::MATH); constant(&mut c,n); return; }
-    if k == SPECKIND_NOT { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,NOT,0); return; }
-    if k == SPECKIND_NEG { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,NEG,0); return; }
     if k == SPECKIND_BINARY {
-        let o = get(&p,v,SPECBINARY_0);
-        let connective = o >= SPECBINOP_AND && o <= SPECBINOP_IMPLIES;
-        let start = c.words.len() as u64;
-        expression(&mut c,&mut h,&p,get(&p,v,SPECBINARY_1),d,entry,f);
-        close(&mut c,start,d);
-        let mut hole = 0usize;
-        if connective { op(&mut c,LEFT,o); hole = c.words.len(); add(&mut c.words,0); }
-        let middle = c.words.len() as u64;
-        expression(&mut c,&mut h,&p,get(&p,v,SPECBINARY_2),d+1,entry,f);
-        close(&mut c,middle,d+1);
-        if connective { op(&mut c,RIGHT,o); fix(&mut c,hole); return; }
-        op(&mut c,BINARY,o);
-        add(&mut c.words,span);
+        then(&mut todo,SECOND,e,d,entry,c.words.len() as u64,0);
+        operand(&mut todo,get(&p,v,SPECBINARY_1),d,entry);
         return;
     }
-    if k == SPECKIND_BIGBITS {
-        let args = get(&p,v,SPECBITS_1);
-        let n = len(&p,args);
-        if n == 0 { refuse(&mut c,NO_OPERANDS,0); return; }
-        list_of(&mut c,&mut h,&p,args,d,entry,f);
-        op(&mut c,BITS,get(&p,v,SPECBITS_0) | ((n as u64) << 4));
-        return;
-    }
-    if k == SPECKIND_MACHINE {
-        let args = get(&p,v,SPECMACHINE_2);
-        list_of(&mut c,&mut h,&p,args,d,entry,f);
-        op(&mut c,MACHINE,get(&p,v,SPECMACHINE_0) | (get(&p,v,SPECMACHINE_1) << 4) | ((len(&p,args) as u64) << 8));
-        add(&mut c.words,span);
-        return;
-    }
-    if k == SPECKIND_FIELD {
-        expression(&mut c,&mut h,&p,get(&p,v,SPECFIELD_0),d,entry,f);
-        op(&mut c,FIELD,get(&p,v,SPECFIELD_1));
-        return;
-    }
-    if k == SPECKIND_SEQLEN { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,LENGTH,0); return; }
     if k == SPECKIND_SEQEMPTY { constant(&mut c,int_heap::plain(int_heap::ARRAY)); return; }
-    if k == SPECKIND_SEQLIT || k == SPECKIND_ARRAY {
-        list_of(&mut c,&mut h,&p,v,d,entry,f);
-        op(&mut c,SEQUENCE,len(&p,v) as u64);
-        return;
-    }
-    if k == SPECKIND_CALL {
-        let args = get(&p,v,SPECCALL_1);
-        list_of(&mut c,&mut h,&p,args,d,entry,f);
-        op(&mut c,CALL,get(&p,v,SPECCALL_0));
-        add(&mut c.words,len(&p,args) as u64);
-        add(&mut c.words,span);
-        return;
-    }
-    if k == SPECKIND_IF {
-        expression(&mut c,&mut h,&p,get(&p,v,SPECTRIPLE_0),d,entry,f);
-        op(&mut c,BRANCH,0);
-        let other = c.words.len();
-        add(&mut c.words,0);
-        expression(&mut c,&mut h,&p,get(&p,v,SPECTRIPLE_1),d,entry,f);
-        op(&mut c,JUMP,0);
-        let end = c.words.len();
-        add(&mut c.words,0);
-        fix(&mut c,other);
-        expression(&mut c,&mut h,&p,get(&p,v,SPECTRIPLE_2),d,entry,f);
-        fix(&mut c,end);
-        return;
-    }
-    if k == SPECKIND_MATCH {
-        expression(&mut c,&mut h,&p,get(&p,v,SPECMATCH_0),d,entry,f);
-        let arms = get(&p,v,SPECMATCH_1);
-        let mut ends: Vec<u64> = vec_new();
-        for i in 0usize..len(&p,arms) {
-            let a = item(&p,arms,i);
-            let outer = c.bound;
-            let next = pattern(&mut c,&mut h,&p,get(&p,a,SPECARM_PATTERN),d+1);
-            let n = c.bound-outer;
-            expression(&mut c,&mut h,&p,get(&p,a,SPECARM_BODY),d+1+n,entry,f);
-            c.bound = outer;
-            op(&mut c,SLIDE,(1+n) as u64);
-            op(&mut c,JUMP,0);
-            add(&mut ends,c.words.len() as u64);
-            add(&mut c.words,0);
-            fix(&mut c,next);
-        }
-        refuse(&mut c,NO_ARM,0);
-        for i in 0usize..ends.len() { fix(&mut c,ends[i] as usize); }
-        return;
-    }
-    if k == SPECKIND_LET {
-        expression(&mut c,&mut h,&p,get(&p,v,SPECLET_1),d,entry,f);
-        bind(&mut c,get(&p,get(&p,v,SPECLET_0),BINDER_ID),d);
-        expression(&mut c,&mut h,&p,get(&p,v,SPECLET_2),d+1,entry,f);
-        c.bound -= 1;
-        op(&mut c,SLIDE,1);
+    if k == SPECKIND_IF || k == SPECKIND_MATCH || k == SPECKIND_LET {
+        then(&mut todo,SECOND,e,d,entry,0,0);
+        operand(&mut todo,if k == SPECKIND_LET { get(&p,v,SPECLET_1) } else { get(&p,v,0) },d,entry);
         return;
     }
     if k == SPECKIND_FORALL || k == SPECKIND_EXISTS {
@@ -494,50 +454,174 @@ fn expression(c: &mut Code, h: &mut Heap, p: &Image, e: u64, depth: usize, entry
             let b = item(&p,binders,i);
             if get(&p,b,BINDER_RANGE) == 0 { refuse(&mut c,UNBOUNDED,get(&p,b,BINDER_NAME)); return; }
         }
-        quantifier(&mut c,&mut h,&p,binders,0,get(&p,v,QUANTIFIER_1),if k == SPECKIND_FORALL { 1u64 } else { 0u64 },d,entry,f);
+        then(&mut todo,BINDER,e,d,entry,0,0);
+        return;
+    }
+    if k == SPECKIND_NONE { constant(&mut c,int_heap::plain(int_heap::NONE)); return; }
+    if k == SPECKIND_VARIANT && len(&p,get(&p,v,SPECVARIANT_2)) == 0 {
+        constant(&mut c,V { t: int_heap::ENUM | (get(&p,v,SPECVARIANT_0) << 32), d: get(&p,v,SPECVARIANT_1) });
+        return;
+    }
+    if k == SPECKIND_BIGBITS && len(&p,get(&p,v,SPECBITS_1)) == 0 { refuse(&mut c,NO_OPERANDS,0); return; }
+    if k == SPECKIND_MAPEMPTY { constant(&mut c,int_heap::plain(int_heap::MAP)); return; }
+    if k == SPECKIND_SETEMPTY { constant(&mut c,int_heap::plain(int_heap::SET)); return; }
+    // The others are one instruction after their operands.
+    then(&mut todo,DONE,e,d,entry,0,0);
+    let list = operands(&p,k,v);
+    if list != 0 { list_of(&mut todo,&p,list,d,entry); return; }
+    if k == SPECKIND_SEQLIT || k == SPECKIND_ARRAY || k == SPECKIND_CALL || k == SPECKIND_MACHINE || k == SPECKIND_STRUCT { return; }
+    if k == SPECKIND_COERCE || k == SPECKIND_NOT || k == SPECKIND_NEG || k == SPECKIND_SEQLEN || k == SPECKIND_SOME || k == SPECKIND_MAPDOM
+        || k == SPECKIND_SETLEN || k == SPECKIND_TAG || k == SPECKIND_CAPACITY { operand(&mut todo,v,d,entry); return; }
+    if k == SPECKIND_FIELD || k == SPECKIND_REPEAT { operand(&mut todo,get(&p,v,0),d,entry); return; }
+    if k == SPECKIND_SEQUPDATE || k == SPECKIND_SEQSUBRANGE || k == SPECKIND_MAPINSERT { operand(&mut todo,get(&p,v,2),d+2,entry); }
+    operand(&mut todo,get(&p,v,1),d+1,entry);
+    operand(&mut todo,get(&p,v,0),d,entry);
+}
+
+// The operands of the kinds that have a list of them.
+fn operands(p: &Image, k: u64, v: u64) -> u64 {
+    if k == SPECKIND_SEQLIT || k == SPECKIND_ARRAY { return v; }
+    if k == SPECKIND_CALL { return get(&p,v,SPECCALL_1); }
+    if k == SPECKIND_MACHINE { return get(&p,v,SPECMACHINE_2); }
+    if k == SPECKIND_BIGBITS { return get(&p,v,SPECBITS_1); }
+    if k == SPECKIND_STRUCT { return get(&p,v,SPECSTRUCT_1); }
+    if k == SPECKIND_VARIANT { return get(&p,v,SPECVARIANT_2); }
+    0
+}
+
+// The code between and after the operands of a node.
+fn after(c: &mut Code, h: &mut Heap, p: &Image, part: &Part, todo: &mut Vec<u64>) uses alloc {
+    let e = part.e;
+    let d = part.depth;
+    let entry = part.entry;
+    let kind = get(&p,e,SPEC_KIND);
+    let k = tag(&p,kind);
+    let v = payload(&p,kind);
+    if k == SPECKIND_BINARY {
+        let o = get(&p,v,SPECBINARY_0);
+        let connective = o >= SPECBINOP_AND && o <= SPECBINOP_IMPLIES;
+        if part.form == SECOND {
+            close(&mut c,part.x,d);
+            let mut hole = 0u64;
+            if connective { op(&mut c,LEFT,o); hole = c.words.len() as u64; add(&mut c.words,0); }
+            then(&mut todo,DONE,e,d,entry,c.words.len() as u64,hole);
+            operand(&mut todo,get(&p,v,SPECBINARY_2),d+1,entry);
+            return;
+        }
+        close(&mut c,part.x,d+1);
+        if connective { op(&mut c,RIGHT,o); fix(&mut c,part.y as usize); return; }
+        op(&mut c,BINARY,o);
+        add(&mut c.words,get(&p,e,SPEC_SPAN));
+        return;
+    }
+    if k == SPECKIND_IF {
+        if part.form == DONE { fix(&mut c,part.x as usize); return; }
+        // The hole of the first jump, then that of the second.
+        let second = part.form == SECOND;
+        op(&mut c,if second { BRANCH } else { JUMP },0);
+        let hole = c.words.len() as u64;
+        add(&mut c.words,0);
+        if !second { fix(&mut c,part.x as usize); }
+        then(&mut todo,if second { THIRD } else { DONE },e,d,entry,hole,0);
+        operand(&mut todo,get(&p,v,if second { SPECTRIPLE_1 } else { SPECTRIPLE_2 }),d,entry);
+        return;
+    }
+    if k == SPECKIND_MATCH { arm(&mut c,&mut h,&p,&part,&mut todo); return; }
+    if k == SPECKIND_LET {
+        if part.form == DONE { c.bound -= 1; op(&mut c,SLIDE,1); return; }
+        bind(&mut c,get(&p,get(&p,v,SPECLET_0),BINDER_ID),d);
+        then(&mut todo,DONE,e,d,entry,0,0);
+        operand(&mut todo,get(&p,v,SPECLET_2),d+1,entry);
+        return;
+    }
+    finish(&mut c,&p,e,k,v);
+}
+
+// Arm x of a match. The holes at the ends of the arms before it are a chain
+// through the code, and y is the last one, 0 for none. The form THIRD ends an
+// arm with x >> 32 binders. Its z is the hole for the address of the next arm.
+fn arm(c: &mut Code, h: &mut Heap, p: &Image, part: &Part, todo: &mut Vec<u64>) uses alloc {
+    let arms = get(&p,payload(&p,get(&p,part.e,SPEC_KIND)),SPECMATCH_1);
+    let d = part.depth;
+    if part.form == THIRD {
+        let n = part.x >> 32;
+        c.bound -= n as usize;
+        op(&mut c,SLIDE,1+n);
+        op(&mut c,JUMP,0);
+        let hole = c.words.len() as u64;
+        add(&mut c.words,part.y);
+        fix(&mut c,part.z as usize);
+        then(&mut todo,SECOND,part.e,d,part.entry,(part.x & 0xffffffff)+1,hole);
+        return;
+    }
+    if part.x == len(&p,arms) as u64 {
+        refuse(&mut c,NO_ARM,0);
+        let mut at = part.y;
+        while at != 0 {
+            let before = c.words[at as usize];
+            fix(&mut c,at as usize);
+            at = before;
+        }
+        return;
+    }
+    let a = item(&p,arms,part.x as usize);
+    let outer = c.bound;
+    let next = pattern(&mut c,&mut h,&p,get(&p,a,SPECARM_PATTERN),d+1);
+    let n = c.bound-outer;
+    later(&mut todo,Part { form: THIRD, e: part.e, depth: d, entry: part.entry, x: part.x | ((n as u64) << 32), y: part.y, z: next as u64 });
+    operand(&mut todo,get(&p,a,SPECARM_BODY),d+1+n,part.entry);
+}
+
+// The instruction of a node whose operands are on the stack.
+fn finish(c: &mut Code, p: &Image, e: u64, k: u64, v: u64) uses alloc {
+    let span = get(&p,e,SPEC_SPAN);
+    if k == SPECKIND_COERCE {
+        let to = get(&p,e,SPEC_TY);
+        let from = get(&p,v,SPEC_TY);
+        if tag(&p,to) == TY_MATHNAT && tag(&p,from) != TY_MATHNAT { op(&mut c,NATURAL,0); add(&mut c.words,span); }
+        let ids = int_types::missing(&p,from,to);
+        for i in 0usize..ids.len() { op(&mut c,REFINE,ids[i]); add(&mut c.words,span); }
+        return;
+    }
+    let count = len(&p,operands(&p,k,v)) as u64;
+    if k == SPECKIND_NOT { op(&mut c,NOT,0); return; }
+    if k == SPECKIND_NEG { op(&mut c,NEG,0); return; }
+    if k == SPECKIND_BIGBITS { op(&mut c,BITS,get(&p,v,SPECBITS_0) | (count << 4)); return; }
+    if k == SPECKIND_MACHINE {
+        op(&mut c,MACHINE,get(&p,v,SPECMACHINE_0) | (get(&p,v,SPECMACHINE_1) << 4) | (count << 8));
+        add(&mut c.words,span);
+        return;
+    }
+    if k == SPECKIND_FIELD { op(&mut c,FIELD,get(&p,v,SPECFIELD_1)); return; }
+    if k == SPECKIND_SEQLEN { op(&mut c,LENGTH,0); return; }
+    if k == SPECKIND_SEQLIT || k == SPECKIND_ARRAY { op(&mut c,SEQUENCE,count); return; }
+    if k == SPECKIND_CALL {
+        op(&mut c,CALL,get(&p,v,SPECCALL_0));
+        add(&mut c.words,count);
+        add(&mut c.words,span);
         return;
     }
     if k == SPECKIND_STRUCT {
-        let items = get(&p,v,SPECSTRUCT_1);
-        list_of(&mut c,&mut h,&p,items,d,entry,f);
-        op(&mut c,RECORD,len(&p,items) as u64);
+        op(&mut c,RECORD,count);
         add(&mut c.words,int_heap::STRUCT | (get(&p,v,SPECSTRUCT_0) << 32));
         return;
     }
-    if k == SPECKIND_REPEAT {
-        expression(&mut c,&mut h,&p,get(&p,v,SPECREPEAT_0),d,entry,f);
-        op(&mut c,REPEAT,get(&p,v,SPECREPEAT_1));
-        return;
-    }
-    if k == SPECKIND_SOME { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,PRESENT,0); return; }
-    if k == SPECKIND_NONE { constant(&mut c,int_heap::plain(int_heap::NONE)); return; }
+    if k == SPECKIND_REPEAT { op(&mut c,REPEAT,get(&p,v,SPECREPEAT_1)); return; }
+    if k == SPECKIND_SOME { op(&mut c,PRESENT,0); return; }
     if k == SPECKIND_VARIANT {
-        let items = get(&p,v,SPECVARIANT_2);
-        let ty = get(&p,v,SPECVARIANT_0) << 32;
-        let variant = get(&p,v,SPECVARIANT_1);
-        if len(&p,items) == 0 { constant(&mut c,V { t: int_heap::ENUM | ty, d: variant }); return; }
-        list_of(&mut c,&mut h,&p,items,d,entry,f);
-        op(&mut c,CHOICE,len(&p,items) as u64);
-        add(&mut c.words,int_heap::VARIANT | ty);
-        add(&mut c.words,variant);
+        op(&mut c,CHOICE,count);
+        add(&mut c.words,int_heap::VARIANT | (get(&p,v,SPECVARIANT_0) << 32));
+        add(&mut c.words,get(&p,v,SPECVARIANT_1));
         return;
     }
-    if k == SPECKIND_MAPEMPTY { constant(&mut c,int_heap::plain(int_heap::MAP)); return; }
-    if k == SPECKIND_SETEMPTY { constant(&mut c,int_heap::plain(int_heap::SET)); return; }
-    if k == SPECKIND_MAPDOM { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,MAP_DOMAIN,0); return; }
-    if k == SPECKIND_SETLEN { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,SET_LENGTH,0); return; }
-    if k == SPECKIND_TAG { expression(&mut c,&mut h,&p,v,d,entry,f); op(&mut c,TAG,0); return; }
+    if k == SPECKIND_MAPDOM { op(&mut c,MAP_DOMAIN,0); return; }
+    if k == SPECKIND_SETLEN { op(&mut c,SET_LENGTH,0); return; }
+    if k == SPECKIND_TAG { op(&mut c,TAG,0); return; }
     if k == SPECKIND_CAPACITY {
         let chain = c.mode == FRAME && is_chain(&p,v);
-        expression(&mut c,&mut h,&p,v,d,entry,f);
         op(&mut c,CAPACITY,if chain { 1u64 } else { 0u64 });
         return;
     }
-    // The remaining kinds evaluate two or three operands in order.
-    let three = k == SPECKIND_SEQUPDATE || k == SPECKIND_SEQSUBRANGE || k == SPECKIND_MAPINSERT;
-    expression(&mut c,&mut h,&p,get(&p,v,0),d,entry,f);
-    expression(&mut c,&mut h,&p,get(&p,v,1),d+1,entry,f);
-    if three { expression(&mut c,&mut h,&p,get(&p,v,2),d+2,entry,f); }
     if k == SPECKIND_SEQINDEX { op(&mut c,INDEX,0); add(&mut c.words,span); return; }
     if k == SPECKIND_SEQUPDATE { op(&mut c,UPDATE,0); add(&mut c.words,span); return; }
     if k == SPECKIND_SEQSUBRANGE { op(&mut c,SUBRANGE,0); add(&mut c.words,span); return; }
@@ -584,38 +668,52 @@ fn pattern(c: &mut Code, h: &mut Heap, p: &Image, at: u64, depth: usize) -> usiz
     next
 }
 
-// One bounded binder and what it scopes over. The loop keeps the current
-// value, the end and the first unknown instance on the stack. The current
-// value is the bound variable.
-fn quantifier(c: &mut Code, h: &mut Heap, p: &Image, binders: u64, i: usize, body: u64, all: u64, d: usize, entry: bool, fuel: usize) uses alloc
-    decreases fuel
-{
-    assert fuel > 0;
-    if i == len(&p,binders) {
-        expression(&mut c,&mut h,&p,body,d,entry,fuel-1);
-        op(&mut c,TRUTH,0);
+// Binder x of a quantifier and what it scopes over. The loop keeps the
+// current value, the end and the first unknown instance on the stack. The
+// current value is the bound variable. ENDS follows the two ends of the
+// range, LOOP the code in the loop, and PROVED the quantified proposition.
+fn quantifier(c: &mut Code, p: &Image, part: &Part, todo: &mut Vec<u64>) uses alloc {
+    let e = part.e;
+    let d = part.depth;
+    let entry = part.entry;
+    let kind = get(&p,e,SPEC_KIND);
+    let v = payload(&p,kind);
+    let all = if tag(&p,kind) == SPECKIND_FORALL { 1u64 } else { 0u64 };
+    if part.form == PROVED { op(&mut c,TRUTH,0); return; }
+    if part.form == LOOP {
+        // The first word in the loop, its head and the hole for its end.
+        close(&mut c,part.x,d+3);
+        c.bound -= 1;
+        op(&mut c,NEXT,all);
+        add(&mut c.words,part.y);
+        let second = c.words.len();
+        add(&mut c.words,0);
+        fix(&mut c,part.z as usize);
+        fix(&mut c,second);
         return;
     }
-    let b = item(&p,binders,i);
-    let ends = get(&p,b,BINDER_RANGE)-1;
-    expression(&mut c,&mut h,&p,get(&p,ends,SPECPAIR_0),d,entry,fuel-1);
-    expression(&mut c,&mut h,&p,get(&p,ends,SPECPAIR_1),d+1,entry,fuel-1);
+    let binders = get(&p,v,QUANTIFIER_0);
+    if part.x == len(&p,binders) as u64 {
+        then(&mut todo,PROVED,e,d,entry,0,0);
+        operand(&mut todo,get(&p,v,QUANTIFIER_1),d,entry);
+        return;
+    }
+    let b = item(&p,binders,part.x as usize);
+    if part.form == BINDER {
+        let ends = get(&p,b,BINDER_RANGE)-1;
+        then(&mut todo,ENDS,e,d,entry,part.x,0);
+        operand(&mut todo,get(&p,ends,SPECPAIR_1),d+1,entry);
+        operand(&mut todo,get(&p,ends,SPECPAIR_0),d,entry);
+        return;
+    }
     op(&mut c,RANGE,0);
     let head = label(&mut c);
     op(&mut c,HEAD,all);
-    let first = c.words.len();
+    let hole = c.words.len() as u64;
     add(&mut c.words,0);
     bind(&mut c,get(&p,b,BINDER_ID),d);
-    let start = c.words.len() as u64;
-    quantifier(&mut c,&mut h,&p,binders,i+1,body,all,d+3,entry,fuel-1);
-    close(&mut c,start,d+3);
-    c.bound -= 1;
-    op(&mut c,NEXT,all);
-    add(&mut c.words,head);
-    let second = c.words.len();
-    add(&mut c.words,0);
-    fix(&mut c,first);
-    fix(&mut c,second);
+    later(&mut todo,Part { form: LOOP, e: e, depth: d, entry: entry, x: c.words.len() as u64, y: head, z: hole });
+    then(&mut todo,BINDER,e,d+3,entry,part.x+1,0);
 }
 
 // ---- Units -----------------------------------------------------------------------
@@ -672,7 +770,7 @@ pub fn unit(c: &mut Code, h: &mut Heap, p: &Image, e: u64, mode: u64) -> usize u
     let at = slot_of(&c,e);
     if c.keys[at] == e { return c.units[at] as usize; }
     let start = open(&mut c,mode,0);
-    expression(&mut c,&mut h,&p,e,if mode == SELF { 1usize } else { 0usize },false,4096);
+    expression(&mut c,&mut h,&p,e,if mode == SELF { 1usize } else { 0usize });
     seal(&mut c,start);
     remember(&mut c,e,start as u64);
     start
@@ -688,10 +786,10 @@ pub fn function(c: &mut Code, h: &mut Heap, p: &Image, f: u64) -> usize uses all
     let start = open(&mut c,PARAMS,params);
     let clauses = get(&p,f,SPECFN_REQUIRES);
     for i in 0usize..len(&p,clauses) {
-        expression(&mut c,&mut h,&p,get(&p,item(&p,clauses,i),CLAUSE_PROP),n,false,4096);
+        expression(&mut c,&mut h,&p,get(&p,item(&p,clauses,i),CLAUSE_PROP),n);
         op(&mut c,REQUIRE,(i+1) as u64);
     }
-    expression(&mut c,&mut h,&p,get(&p,f,SPECFN_BODY),n,false,4096);
+    expression(&mut c,&mut h,&p,get(&p,f,SPECFN_BODY),n);
     seal(&mut c,start);
     remember(&mut c,f,start as u64);
     start

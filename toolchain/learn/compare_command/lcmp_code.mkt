@@ -1,0 +1,219 @@
+// Reading and building the statements of a model.
+use core_ids::BINOP_SHL;
+use core_ids::BINOP_SHR;
+use core_ids::BINOP_DIV;
+use core_ids::BINOP_REM;
+use core_ids::CONSTINT_TY;
+use core_ids::CONSTINT_VALUE;
+use core_ids::CONSTVAL_BOOL;
+use core_ids::CONSTVAL_INT;
+use core_ids::CONSTVAL_UNIT;
+use core_ids::OPERAND_CONST;
+use core_ids::OPERAND_COPY;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_USE;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVUNARY_ARG;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SPAN;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::set;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use lcmp_model::Heap;
+
+pub const NOTHING: usize = 99;
+
+pub fn kind(q: &Image, s: u64) -> u64 { tag(&q,get(&q,s,STMT_KIND)) }
+pub fn body(q: &Image, s: u64) -> u64 { payload(&q,get(&q,s,STMT_KIND)) }
+pub fn cell(at: u64, field: usize) -> usize { (at as usize)+field }
+
+// Refer from a cell to a new list of these statements.
+pub fn rebuild(h: &mut Heap, at: usize, items: &[u64]) -> bool uses alloc {
+    let list = match image::list(&mut h.q,&items) { Some(l) => l, None => { return false; } };
+    h.q.cells[at] = list;
+    true
+}
+
+pub fn items(q: &Image, list: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..len(&q,list) { append(&mut out,item(&q,list,i)); }
+    out
+}
+
+pub fn truncate(v: &mut Vec<u64>, n: usize) {
+    let mut left = v.len();
+    while left > n { left -= 1; let gone = vec_remove(&mut v,left); }
+}
+
+pub fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..n { append(&mut out,0); }
+    out
+}
+
+// ---- Types and operands -------------------------------------------------------------------------
+
+pub fn scalar_type(q: &Image, t: u64) -> bool { let k = tag(&q,t); k == TY_INT || k == TY_BOOL }
+
+// The type of a local in a list of types. A local without one is no scalar.
+pub fn scalar_local(q: &Image, locals: u64, id: u64) -> bool {
+    id < len(&q,locals) as u64 && scalar_type(&q,item(&q,locals,id as usize))
+}
+
+pub fn is_copy(q: &Image, o: u64) -> bool { tag(&q,o) == OPERAND_COPY }
+pub fn copies(q: &Image, o: u64, id: u64) -> bool { tag(&q,o) == OPERAND_COPY && payload(&q,o) == id }
+
+// A boolean or integer constant, or a copy of a local with such a type.
+pub fn scalar(q: &Image, o: u64, locals: u64) -> bool {
+    let k = tag(&q,o);
+    if k == OPERAND_COPY { return scalar_local(&q,locals,payload(&q,o)); }
+    if k != OPERAND_CONST { return false; }
+    let c = tag(&q,payload(&q,o));
+    c == CONSTVAL_INT || c == CONSTVAL_BOOL
+}
+
+pub fn is_shift(op: u64) -> bool { op >= BINOP_SHL && op <= BINOP_SHR }
+
+// The operands of a scalar operation that can only fail by overflow, or
+// NOTHING. Division, remainder and variable shifts stay as they are written.
+pub fn inputs(q: &Image, rv: u64, locals: u64, out: &mut [u64; 2]) -> usize {
+    let k = tag(&q,rv);
+    let a = payload(&q,rv);
+    let mut n = 1usize;
+    if k == RVALUE_USE { out[0] = a; }
+    else if k == RVALUE_UNARY { out[0] = get(&q,a,RVUNARY_ARG); }
+    else if k == RVALUE_CAST { out[0] = get(&q,a,RVCAST_ARG); }
+    else if k == RVALUE_BINARY {
+        let op = get(&q,a,RVBINARY_OP);
+        out[0] = get(&q,a,RVBINARY_LHS);
+        out[1] = get(&q,a,RVBINARY_RHS);
+        n = 2;
+        if op == BINOP_DIV || op == BINOP_REM || (is_shift(op) && tag(&q,out[1]) != OPERAND_CONST) { return NOTHING; }
+    }
+    else { return NOTHING; }
+    for i in 0usize..n { if !scalar(&q,out[i],locals) { return NOTHING; } }
+    n
+}
+
+// The value of an unsigned integer constant.
+pub fn unsigned(q: &Image, o: u64) -> Option<u128> {
+    if tag(&q,o) != OPERAND_CONST { return None; }
+    let c = payload(&q,o);
+    if tag(&q,c) != CONSTVAL_INT { return None; }
+    let n = payload(&q,c);
+    if core_types::int_signed(get(&q,n,CONSTINT_TY)) { return None; }
+    let id = get(&q,n,CONSTINT_VALUE) as usize;
+    std::decimal::parse_u128(&q.bytes[q.starts[id]..q.starts[id+1]])
+}
+
+// The local of a place without projections, plus one.
+pub fn whole(q: &Image, place: u64) -> u64 {
+    if len(&q,get(&q,place,PLACE_PROJ)) == 0 { get(&q,place,PLACE_LOCAL)+1 } else { 0 }
+}
+
+// ---- Statements ---------------------------------------------------------------------------------
+
+pub fn copy_of(h: &mut Heap, id: u64) -> Option<u64> uses alloc {
+    let fields = [OPERAND_COPY,id];
+    image::node(&mut h.q,&fields)
+}
+
+fn unit(h: &mut Heap) -> Option<u64> uses alloc {
+    let nothing = [CONSTVAL_UNIT,0u64];
+    let c = image::node(&mut h.q,&nothing)?;
+    let fields = [OPERAND_CONST,c];
+    image::node(&mut h.q,&fields)
+}
+
+fn statement(h: &mut Heap, k: u64, a: u64) -> Option<u64> uses alloc {
+    let one = [k,a];
+    let inner = image::node(&mut h.q,&one)?;
+    let mut fields = [0u64; 3];
+    fields[STMT_KIND] = inner;
+    fields[STMT_SPAN] = h.dummy;
+    image::node(&mut h.q,&fields)
+}
+
+// let dst = operand;
+pub fn bind(h: &mut Heap, dst: u64, operand: u64) -> Option<u64> uses alloc {
+    let one = [RVALUE_USE,operand];
+    let rv = image::node(&mut h.q,&one)?;
+    let mut fields = [0u64; 2];
+    fields[STMTLET_DST] = dst;
+    fields[STMTLET_RV] = rv;
+    let a = image::node(&mut h.q,&fields)?;
+    statement(&mut h,STMTKIND_LET,a)
+}
+
+// if cond {}
+pub fn test(h: &mut Heap, cond: u64) -> Option<u64> uses alloc {
+    let mut fields = [0u64; 3];
+    fields[STMTIF_COND] = cond;
+    let a = image::node(&mut h.q,&fields)?;
+    statement(&mut h,STMTKIND_IF,a)
+}
+
+// A test of a unit value cannot occur in validated Core. It marks where a
+// region was and is never run.
+pub fn marker(h: &mut Heap) -> Option<u64> uses alloc {
+    let cond = unit(&mut h)?;
+    test(&mut h,cond)
+}
+
+pub fn ends_in_return(q: &Image, list: u64) -> bool {
+    let n = len(&q,list);
+    n > 0 && kind(&q,item(&q,list,n-1)) == STMTKIND_RETURN
+}
+
+// The condition of an `if` without an else block, or zero.
+pub fn guard(q: &Image, s: u64) -> u64 {
+    if kind(&q,s) != STMTKIND_IF { return 0; }
+    let a = body(&q,s);
+    if len(&q,get(&q,a,STMTIF_ELSE_BLOCK)) > 0 { return 0; }
+    get(&q,a,STMTIF_COND)
+}
+pub fn guarded(q: &Image, s: u64) -> u64 { get(&q,body(&q,s),STMTIF_THEN_BLOCK) }
+
+// The local and the value of a `let`. The value is zero for another statement.
+pub fn let_rv(q: &Image, s: u64) -> u64 { if kind(&q,s) == STMTKIND_LET { get(&q,body(&q,s),STMTLET_RV) } else { 0 } }
+pub fn let_dst(q: &Image, s: u64) -> u64 { get(&q,body(&q,s),STMTLET_DST) }
+
+// The cells of the blocks inside a statement, in the order of a visit.
+pub fn blocks(q: &Image, s: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let k = kind(&q,s);
+    let a = body(&q,s);
+    if k == STMTKIND_IF {
+        append(&mut out,cell(a,STMTIF_THEN_BLOCK) as u64);
+        append(&mut out,cell(a,STMTIF_ELSE_BLOCK) as u64);
+    } else if k == core_ids::STMTKIND_WHILE {
+        append(&mut out,cell(a,core_ids::STMTWHILE_HEAD) as u64);
+        append(&mut out,cell(a,core_ids::STMTWHILE_BODY) as u64);
+    } else if k == core_ids::STMTKIND_SWITCH {
+        let arms = get(&q,a,core_ids::STMTSWITCH_ARMS);
+        for i in 0usize..len(&q,arms) { append(&mut out,cell(item(&q,arms,i),core_ids::SWITCHARM_BODY) as u64); }
+    }
+    out
+}

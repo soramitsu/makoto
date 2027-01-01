@@ -1,0 +1,131 @@
+// The members `model` and `probes` of a learn.json for a numeric model.
+//
+// Interface
+//   head(d, h, output, rank) -> usize       the object of one output
+//   probes(d, q) -> usize                   how the rows were asked for
+//
+// A document sorts its members when it is written.
+use cert_value::Doc;
+use lnum_heads::Heads;
+use lnum_measure::Probes;
+use general_search::Trial;
+
+fn put_size(d: &mut Doc, t: usize, name: &[u8], n: usize) uses alloc { lbench_json::put_count(&mut d,t,&name,n as u64); }
+
+fn put_null(d: &mut Doc, t: usize, name: &[u8]) uses alloc {
+    let n = cert_value::null(&mut d);
+    cert_value::member(&mut d,t,&name,n);
+}
+
+fn put_score(d: &mut Doc, parent: usize, name: &[u8], exact: usize, most: u64, total: u64) uses alloc {
+    let t = cert_value::put_table(&mut d,parent,&name);
+    put_size(&mut d,t,b"exact",exact);
+    lbench_json::put_count(&mut d,t,b"max_error",most);
+    lbench_json::put_count(&mut d,t,b"total_error",total);
+}
+
+fn reason(outcome: usize) -> Vec<u8> uses alloc {
+    if outcome == general_search::NO_FIT { return cert_text::copy(b"no fit"); }
+    if outcome == general_search::UNSAFE { return cert_text::copy(b"unsafe arithmetic"); }
+    if outcome == general_search::OVER_BUDGET { return cert_text::copy(b"error budget"); }
+    if outcome == general_search::DUPLICATE { return cert_text::copy(b"duplicate model"); }
+    vec_new()
+}
+
+fn trial(d: &mut Doc, t: &Trial, rank: usize) -> usize uses alloc {
+    let out = cert_value::table(&mut d);
+    let family = lnum_heads::family_name(t.family);
+    cert_value::put_text(&mut d,out,b"family",&family);
+    put_size(&mut d,out,b"capacity",t.capacity);
+    put_size(&mut d,out,b"refit_rows",t.refit);
+    if t.family == general_search::BOOSTED { put_size(&mut d,out,b"depth_limit",t.limit); }
+    if t.outcome == general_search::RANKED { put_size(&mut d,out,b"rank",rank); } else { put_null(&mut d,out,b"rank"); }
+    if t.validated { put_score(&mut d,out,b"validation_before_refit",t.before_exact,t.before_most,t.before_total); }
+    else { put_null(&mut d,out,b"validation_before_refit"); }
+    // Without its text a model has neither a score nor a size.
+    if t.outcome == general_search::NO_FIT || t.outcome == general_search::UNSAFE {
+        put_null(&mut d,out,b"score");
+        put_null(&mut d,out,b"cost");
+        put_null(&mut d,out,b"size");
+    } else {
+        put_score(&mut d,out,b"score",t.exact,t.most,t.total);
+        put_size(&mut d,out,b"cost",t.cost);
+        put_size(&mut d,out,b"size",t.size);
+    }
+    let why = reason(t.outcome);
+    if why.len() == 0 { put_null(&mut d,out,b"rejection"); } else { cert_value::put_text(&mut d,out,b"rejection",&why); }
+    out
+}
+
+// The parameters are written as text, which is read back into the document.
+fn parameters_of(d: &mut Doc, m: &[u64], width: usize) -> Option<usize> uses alloc {
+    let fields = parameters::fields(&m,width)?;
+    let mut text = cert_text::copy(b"{");
+    cert_text::put(&mut text,&fields);
+    cert_text::put(&mut text,b"}");
+    let mut why: Vec<u8> = vec_new();
+    let at = cert_json::any(&text,&mut d,&mut why);
+    if at == cert_value::NONE || why.len() > 0 { return None; }
+    Some(at)
+}
+
+pub fn head(d: &mut Doc, h: &Heads, output: usize, rank: usize, width: usize) -> usize uses alloc {
+    let first = lnum_heads::from(&h.trial_ends,output);
+    let chosen = lnum_heads::trial(&h,output,rank);
+    let t = lnum_heads::record(&h,chosen);
+    let made = parameters_of(&mut d,&h.kept.cells[lnum_heads::first_cell(&h,chosen)..lnum_heads::end_cell(&h,chosen)],width);
+    let out = match made { Some(at) => at, None => cert_value::table(&mut d), };
+    let mut family = cert_text::copy(b"unsigned-scale");
+    if t.family != general_search::SCALE {
+        let plain = lnum_heads::family_name(t.family);
+        cert_text::reset(&mut family,&plain);
+    }
+    cert_value::put_text(&mut d,out,b"family",&family);
+    put_size(&mut d,out,b"selected_trial",chosen-first);
+    put_size(&mut d,out,b"training_rows",h.training);
+    put_size(&mut d,out,b"validation_rows",h.validation);
+    put_size(&mut d,out,b"refit_rows",t.refit);
+    let list = cert_value::put_array(&mut d,out,b"trials");
+    for n in first..h.trial_ends[output] {
+        let mut place = 0usize;
+        for i in 0usize..lnum_heads::ranks(&h,output) { if lnum_heads::trial(&h,output,i) == n { place = i; } }
+        let one = lnum_heads::record(&h,n);
+        let row = trial(&mut d,&one,place);
+        cert_value::push(&mut d,list,row);
+    }
+    out
+}
+
+pub fn probes(d: &mut Doc, q: &Probes) -> usize uses alloc {
+    let out = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,out,b"policy",b"geometry-v1");
+    put_size(&mut d,out,b"pool_size",q.pool);
+    let mode = lnum_rows::mode_name(q.sampling);
+    cert_value::put_text(&mut d,out,b"pool_sampling",&mode);
+    cert_value::put_text(&mut d,out,b"pool_rows_digest",&q.digest);
+    let order = cert_value::put_array(&mut d,out,b"indices");
+    for i in 0usize..q.order.len() {
+        let n = cert_value::integer(&mut d,q.order[i] as i64);
+        cert_value::push(&mut d,order,n);
+    }
+    let all = cert_value::put_array(&mut d,out,b"views");
+    for i in 0usize..q.kinds.len() {
+        let one = cert_value::table(&mut d);
+        let kind = q.kinds[i];
+        if kind == views::NEAREST { cert_value::put_text(&mut d,one,b"kind",b"joint"); }
+        else if kind == views::DIRECTION {
+            cert_value::put_text(&mut d,one,b"kind",b"projection");
+            let list = cert_value::put_array(&mut d,one,b"direction");
+            for j in 0usize..q.direction.len() {
+                let n = lbench_json::real(&mut d,q.direction[j]);
+                cert_value::push(&mut d,list,n);
+            }
+        } else {
+            cert_value::put_text(&mut d,one,b"kind",b"axis");
+            put_size(&mut d,one,b"column",kind);
+        }
+        lbench_json::put_real(&mut d,one,b"weight",q.weights[i]);
+        cert_value::push(&mut d,all,one);
+    }
+    out
+}

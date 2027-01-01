@@ -7,8 +7,8 @@ bash audit/NativeProof/kvstore_controls.sh
 lake env bash audit/NativeProof/linked_library_coverage.sh --prove-helpers --prove-lemmas
 ```
 
-The Rust observer supplies the standalone collection and linked store
-inventories. The shared host first checks the original statement digests.
+The observer of the proof checker supplies the standalone collection and
+linked store inventories. The shared host first checks the original statement digests.
 The Makoto reader selects the 218 helper and 997 lemma obligations in
 package order, excluding the ten table conclusions already checked by
 the lookup and write proofs. It hashes the selected raw rows, so one site

@@ -94,24 +94,18 @@ if [[ -z ${RECEIPT_IDENTITY:-} ]]; then
     build_reader receipt_identity
     RECEIPT_IDENTITY=$work/receipt_identity/target/debug/receipt_identity
 fi
-observe() (
-    cd "$root"
-    export MAKOTO_AUDIT_PACKAGE=$package MAKOTO_AUDIT_TRACE=$inventory
-    unset MAKOTO_AUDIT_GOAL MAKOTO_AUDIT_GOALS MAKOTO_AUDIT_SELECTOR
-    if [[ $mode == lengths ]]; then
-        export MAKOTO_AUDIT_GOALS=$work/targets MAKOTO_AUDIT_SELECTOR=bounds
-    elif [[ $mode == writers || $mode == closed ]]; then
-        export MAKOTO_AUDIT_GOALS=$work/targets MAKOTO_AUDIT_SELECTOR=contextual
-    elif [[ -n $goal ]]; then
-        export MAKOTO_AUDIT_GOAL=$goal
-    fi
-    observer=native_proof::audit::export_identity_inventory
-    if [[ -n $harness ]]; then
-        "$harness" --exact "$observer" --ignored
-    else
-        cargo test --locked --offline -p kamotsu --lib "$observer" -- --exact --ignored
-    fi
-)
+. "$here/production/tools.sh"
+if [[ -n $harness ]]; then PROOF_OBSERVE=$harness; fi
+production_proof_observer
+observe() {
+    local -a request=()
+    case $mode in
+        lengths) request=(--goals "$work/targets" --selector bounds) ;;
+        writers|closed) request=(--goals "$work/targets" --selector contextual) ;;
+        *) if [[ -n $goal ]]; then request=(--goal "$goal"); fi ;;
+    esac
+    production_observe identity --output "$inventory" --package "$package" ${request[@]+"${request[@]}"}
+}
 inventory=$work/original.json
 goal=
 identify() {
@@ -133,17 +127,14 @@ if [[ $archive_flag == --ofuda ]]; then
         build_reader kernel_model
         KERNEL_MODEL=$work/kernel_model/target/debug/kernel_model
     fi
-    if [[ -n $harness ]]; then
-        cp "$harness" "$work/observer"
-        harness=$work/observer
-    fi
+    cp "$PROOF_OBSERVE" "$work/observer"
+    PROOF_OBSERVE=$work/observer
     if [[ -n $runner ]]; then
         "$runner" --core > "$work/core.raw"
     else
-        . "$here/production/tools.sh"
         production_kernel_core "$work/core.raw"
     fi
-    "$KERNEL_MODEL" pinned "$work/core.raw" "$root/crates/kamotsu/src/native_proof/kernel.rs" \
+    "$KERNEL_MODEL" pinned "$work/core.raw" "$root/toolchain/nativeproof/np_audited.mkt" \
         "$here/kernel_model/Header.lean.in" "$work"
     verify_module Matched
     generate() {

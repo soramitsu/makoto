@@ -57,26 +57,32 @@ function load(path, from,    row, status, text, on, word) {
     return status == 0
 }
 
-# An accessor file can name a contract clause that the checked compiler does
-# not accept, as "// Clause TEXT", and an equal one that it does accept, as
-# "// Becomes TEXT" on the next line. The clause has to occur exactly once in
-# the module. Nothing else in the original text changes.
-function restate(name, text,    row, n, i, j, old, new, at, seen, place) {
+# An accessor file can name a clause of a contract that the checked compiler
+# does not accept, as "// Clause N TEXT", and an equivalent one that it does
+# accept, as "// Becomes TEXT" on the next line. The text has to occur exactly N
+# times in the module when its turn comes. Nothing else changes.
+function restate(name, text,    row, n, i, j, times, old, new, at, seen, left, done) {
     n = split(text, row, "\n")
     for (i = 1; i <= n; i++) {
         if (row[i] !~ /^\/\/ (Clause|Becomes) /) continue
-        if (row[i] !~ /^\/\/ Clause / || row[i + 1] !~ /^\/\/ Becomes /) stop("access/" name ".mkt has half a clause")
-        old = substr(row[i], 11); new = substr(row[i + 1], 12); seen = 0
+        if (row[i] !~ /^\/\/ Clause [1-9][0-9]* ./ || row[i + 1] !~ /^\/\/ Becomes ./) stop("access/" name ".mkt has half a clause")
+        old = substr(row[i], 11)
+        times = old + 0
+        old = substr(old, index(old, " ") + 1)
+        new = substr(row[i + 1], 12)
+        seen = 0
         for (j = 1; j <= parts; j++) {
             if (part_name[j] != name) continue
-            at = index(body[j], old)
-            if (!at) continue
-            seen++; place = j
-            if (index(substr(body[j], at + 1), old)) seen++
+            left = body[j]
+            done = ""
+            while (at = index(left, old)) {
+                done = done substr(left, 1, at - 1) new
+                left = substr(left, at + length(old))
+                seen++
+            }
+            body[j] = done left
         }
-        if (seen != 1) stop("the clause " old " occurs " seen " times in " name)
-        at = index(body[place], old)
-        body[place] = substr(body[place], 1, at - 1) new substr(body[place], at + length(old))
+        if (seen != times) stop("the text " old " occurs " seen " times in " name)
         i++
     }
 }

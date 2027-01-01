@@ -1,0 +1,496 @@
+// A graph network on columns of node and edge features, one scalar for each
+// vertex. The projected node state and every message are clipped on their own,
+// before the sum. Networks have the packed words of structured/attributes.mkt.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+use cert_text::signed;
+use lgra_clip::value;
+use lgra_text::Drawn;
+use lgra_text::Env;
+use lgra_text::define;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::say;
+use lgra_text::set;
+use lgra_text::set_number;
+use lgra_text::text;
+
+const WORDS: usize = 43;
+const NODES: usize = 0;
+const EDGES: usize = 8;
+
+/// The order of work: scatter and update every vertex, gather the senders of
+/// the root alone, or add into bytes without an update.
+const STANDARD: usize = 0;
+const GATHER: usize = 1;
+const PROPAGATE: usize = 2;
+
+struct Shape { model: Vec<u64>, nodes: List, features: List, letters: Env }
+
+fn node_columns(m: &[u64]) -> usize { m[40] as usize }
+fn edge_columns(m: &[u64]) -> usize { m[41] as usize }
+fn depth(m: &[u64]) -> usize { m[42] as usize }
+fn own(m: &[u64], k: usize) -> i64 { value(m[16+3*k]) }
+fn incoming(m: &[u64], k: usize) -> i64 { value(m[17+3*k]) }
+fn bias(m: &[u64], k: usize) -> i64 { value(m[18+3*k]) }
+
+pub fn valid(m: &[u64]) -> bool {
+    if m.len() != WORDS || m[40] == 0 || m[40] > 8 || m[41] > 8 || m[42] == 0 || m[42] > 8 { return false; }
+    for i in 0usize..16 { if m[i] < 253 || m[i] > 257 { return false; } }
+    for k in 0usize..depth(&m) {
+        if m[16+3*k] > 510 || m[17+3*k] > 510 || m[18+3*k] > 510 { return false; }
+        if !lgra_edges::supported(own(&m,k),incoming(&m,k),bias(&m,k)) { return false; }
+    }
+    true
+}
+
+fn cell(columns: &List, i: usize, index: &[u8]) -> Vec<u8> uses alloc {
+    let mut e = env();
+    let name = entry(&columns,i);
+    set(&mut e,b"x",&name);
+    set(&mut e,b"i",&index);
+    text(&e,b"@x[@i]")
+}
+
+fn first_unit(weights: &[u64], n: usize) -> usize {
+    for i in 0usize..n { if weights[i] == 256 { return i; } }
+    n
+}
+
+fn live(weights: &[u64], n: usize) -> usize {
+    let mut count = 0usize;
+    for i in 0usize..n { if weights[i] != 255 { count += 1; } }
+    count
+}
+
+// Up to eight signed terms and the state of a sender fit i32. A column with
+// weight zero is not read, but its length is still checked. `prior` is empty
+// for the first state of a vertex.
+fn project(code: &mut Vec<u8>, columns: &List, weights: &[u64], index: &[u8], prior: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    let n = entries(&columns);
+    let terms = live(&weights,n);
+    if terms == 0 {
+        if prior.len() == 0 { return copy(b"0u8"); }
+        return copy(&prior);
+    }
+    let unit = first_unit(&weights,n);
+    if prior.len() == 0 && terms == 1 && unit < n { return cell(&columns,unit,&index); }
+    let mut e = env();
+    set(&mut e,b"n",&name);
+    set(&mut e,b"x",&prior);
+    say(&mut code,&e,b"let @n = ");
+    if prior.len() > 0 { say(&mut code,&e,b"(@x as i32)"); }
+    let mut some = prior.len() > 0;
+    let mut below = false;
+    for i in 0usize..n {
+        if weights[i] == 255 { continue; }
+        if weights[i] < 255 { below = true; }
+        if some { put(&mut code,b" + "); }
+        some = true;
+        let field = cell(&columns,i,&index);
+        set(&mut e,b"x",&field);
+        say(&mut code,&e,b"(@x as i32)");
+        if weights[i] == 256 { continue; }
+        put(&mut code,b" * (");
+        signed(&mut code,value(weights[i]));
+        put(&mut code,b"i32)");
+    }
+    put(&mut code,b";\n");
+    if below { return text(&e,b"(if @n < 0 { 0u8 } else if @n > 255 { 255u8 } else { @n as u8 })"); }
+    text(&e,b"(if @n > 255 { 255u8 } else { @n as u8 })")
+}
+
+fn state(code: &mut Vec<u8>, q: &Shape, k: usize, index: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    if k == 0 { return project(&mut code,&q.nodes,&q.model[NODES..EDGES],&index,b"",&name); }
+    let p = text(&q.letters,b"@p");
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    set(&mut e,b"i",&index);
+    text(&e,b"@pstates[@i]")
+}
+
+fn message(code: &mut Vec<u8>, q: &Shape, index: &[u8], prior: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    project(&mut code,&q.features,&q.model[EDGES..16],&index,&prior,&name)
+}
+
+fn suffixed(name: &[u8], suffix: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(&name);
+    put(&mut out,&suffix);
+    out
+}
+
+fn layer(code: &mut Vec<u8>, q: &Shape, k: usize, prior: &[u8], sum: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    lgra_edges::activation(&mut code,own(&q.model,k),incoming(&q.model,k),bias(&q.model,k),&prior,&sum,&name)
+}
+
+fn update(code: &mut Vec<u8>, q: &Shape, k: usize, index: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    let mut prior: Vec<u8> = vec_new();
+    if own(&q.model,k) != 0 {
+        let local = suffixed(&name,b"own");
+        let x = state(&mut code,&q,k,&index,&local);
+        put(&mut prior,&x);
+    }
+    let p = text(&q.letters,b"@p");
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    set(&mut e,b"i",&index);
+    let sum = text(&e,b"@psums[@i]");
+    layer(&mut code,&q,k,&prior,&sum,&name)
+}
+
+// The letters of the arguments, with i, u and v for one pass over the edges.
+fn frame(q: &Shape, k: usize) -> Env uses alloc {
+    let p = text(&q.letters,b"@p");
+    let base = text(&q.letters,b"@b");
+    let src = text(&q.letters,b"@s");
+    let dst = text(&q.letters,b"@d");
+    let root = text(&q.letters,b"@r");
+    let out = text(&q.letters,b"@f");
+    let mut e = lgra_edges::letters(&p,&base,&src,&dst,&root,&out);
+    set_number(&mut e,b"k",k);
+    define(&mut e,b"i=@pi@k;u=@pu@k;v=@pv@k");
+    e
+}
+
+// For plain incoming sums no message is negative, so stopping at 255 after
+// each addition gives the exact next byte. Two byte buffers take turns and
+// no pass over the vertices is needed.
+fn propagate(code: &mut Vec<u8>, q: &Shape, capacity: usize) uses alloc {
+    for k in 0usize..depth(&q.model)-1 {
+        let mut e = frame(&q,k);
+        set_number(&mut e,b"n",capacity);
+        set_number(&mut e,b"m",k%2);
+        define(&mut e,b"t=@ppass@m;z=@psum@k");
+        put(&mut code,b"\n                ");
+        if k < 2 { put(&mut code,b"let mut "); }
+        line(&mut code,&e,b"@t = [0u8; @n];
+                let mut @i: usize = 0;
+                while @i < @s.len()
+                    invariant @i <= @s.len()
+                    decreases @s.len() - @i
+                {
+                    let @u = @s[@i] as usize;
+                    let @v = @d[@i] as usize;
+                    if @u >= @b.len() || @v >= @b.len() { @f }");
+        let u = text(&e,b"@u");
+        let i = text(&e,b"@i");
+        let mut prior: Vec<u8> = vec_new();
+        if k == 0 {
+            let name = text(&e,b"@pinitial");
+            let x = state(&mut code,&q,0,&u,&name);
+            put(&mut prior,&x);
+        } else {
+            set_number(&mut e,b"o",(k-1)%2);
+            say(&mut prior,&e,b"@ppass@o[@u]");
+        }
+        let name = text(&e,b"@pedge@k");
+        let sent = message(&mut code,&q,&i,&prior,&name);
+        set(&mut e,b"x",&sent);
+        line(&mut code,&e,b"
+                    let @z = (@t[@v] as u16) + (@x as u16);
+                    @t[@v] = if @z > 255 { 255u8 } else { @z as u8 };
+                    @i = @i + 1;
+                }");
+    }
+}
+
+// Scatter and update every layer before the last. The sums stop at 1020, as
+// in the scalar network, because each message is one byte.
+fn scatter(code: &mut Vec<u8>, q: &Shape, capacity: usize) uses alloc {
+    let n = depth(&q.model);
+    let mut sizes = frame(&q,0);
+    set_number(&mut sizes,b"n",capacity);
+    if n > 1 { line(&mut code,&sizes,b"let mut @psums = [0u16; @n];"); }
+    if n > 2 { line(&mut code,&sizes,b"let mut @pstates = [0u8; @n];"); }
+    for k in 0usize..n-1 {
+        let mut e = frame(&q,k);
+        define(&mut e,b"o=@pold@k;j=@pj@k");
+        line(&mut code,&e,b"
+                let mut @i: usize = 0;
+                while @i < @s.len()
+                    invariant @i <= @s.len()
+                    decreases @s.len() - @i
+                {
+                    let @u = @s[@i] as usize;
+                    let @v = @d[@i] as usize;
+                    if @u >= @b.len() || @v >= @b.len() { @f }
+                    let @o = @psums[@v];
+                    if @o < 1020 {");
+        let u = text(&e,b"@u");
+        let i = text(&e,b"@i");
+        let j = text(&e,b"@j");
+        let node = text(&e,b"@pnode@k");
+        let edge = text(&e,b"@pedge@k");
+        let prior = state(&mut code,&q,k,&u,&node);
+        let sent = message(&mut code,&q,&i,&prior,&edge);
+        set(&mut e,b"x",&sent);
+        line(&mut code,&e,b"
+                        @psums[@v] = @o + (@x as u16);
+                    }
+                    @i = @i + 1;
+                }");
+        if k+2 == n { break; }
+        // The state buffer is written after every old message was read.
+        line(&mut code,&e,b"
+                let mut @j: usize = 0;
+                while @j < @b.len()
+                    invariant @j <= @b.len()
+                    decreases @b.len() - @j
+                {");
+        let name = text(&e,b"@pnext@k");
+        let next = update(&mut code,&q,k,&j,&name);
+        set(&mut e,b"x",&next);
+        line(&mut code,&e,b"
+                    @pstates[@j] = @x;
+                    @psums[@j] = 0u16;
+                    @j = @j + 1;
+                }");
+    }
+}
+
+// With few edges, gathering the senders of a sender on demand saves clearing
+// and writing the sums. The native benchmark decides whether that pays.
+fn sender(code: &mut Vec<u8>, q: &Shape, index: &[u8], name: &[u8]) -> Vec<u8> uses alloc {
+    let mut e = frame(&q,0);
+    set(&mut e,b"n",&name);
+    set(&mut e,b"a",&index);
+    define(&mut e,b"i=@nedge;u=@nfrom;z=@nsum");
+    line(&mut code,&e,b"
+            let mut @z = 0u32;
+            let mut @i: usize = 0;
+            while @i < @s.len()
+                invariant @i <= @s.len()
+                invariant @z <= 255 * @i
+                decreases @s.len() - @i
+            {
+                if (@d[@i] as usize) == @a {
+                    let @u = @s[@i] as usize;
+                    if @u >= @b.len() { @f }");
+    let u = text(&e,b"@u");
+    let i = text(&e,b"@i");
+    let z = text(&e,b"@z");
+    let first = suffixed(&name,b"prior");
+    let second = suffixed(&name,b"message");
+    let prior = state(&mut code,&q,0,&u,&first);
+    let sent = message(&mut code,&q,&i,&prior,&second);
+    set(&mut e,b"x",&sent);
+    line(&mut code,&e,b"
+                    @z = @z + (@x as u32);
+                }
+                @i = @i + 1;
+            }");
+    let mut last: Vec<u8> = vec_new();
+    if own(&q.model,0) != 0 {
+        let local = suffixed(&name,b"own");
+        let x = state(&mut code,&q,0,&index,&local);
+        put(&mut last,&x);
+    }
+    layer(&mut code,&q,0,&last,&z,&name)
+}
+
+fn before_last(code: &mut Vec<u8>, q: &Shape, index: &[u8], name: &[u8], strategy: usize) -> Vec<u8> uses alloc {
+    let n = depth(&q.model);
+    if strategy == GATHER { return sender(&mut code,&q,&index,&name); }
+    if strategy == PROPAGATE {
+        let mut e = frame(&q,0);
+        set_number(&mut e,b"m",(n-2)%2);
+        set(&mut e,b"a",&index);
+        return text(&e,b"@ppass@m[@a]");
+    }
+    if n == 1 { return state(&mut code,&q,0,&index,&name); }
+    update(&mut code,&q,n-2,&index,&name)
+}
+
+// Only the last state of the root is seen. Its messages come straight from
+// the sums of the layer before, without another pass over the vertices.
+fn gather(code: &mut Vec<u8>, q: &Shape, strategy: usize) uses alloc {
+    let n = depth(&q.model);
+    let mut e = frame(&q,0);
+    define(&mut e,b"i=@pindex;u=@pfrom");
+    line(&mut code,&e,b"
+            let mut @ptotal = 0u32;
+            let mut @i: usize = 0;
+            while @i < @s.len()
+                invariant @i <= @s.len()
+                invariant @ptotal <= 255 * @i
+                decreases @s.len() - @i
+            {");
+    if n == 1 || strategy == GATHER {
+        line(&mut code,&e,b"if (@d[@i] as usize) >= @b.len() ||
+                (@s[@i] as usize) >= @b.len() { @f }");
+    }
+    line(&mut code,&e,b"
+                if @d[@i] == @r {
+                    let @u = @s[@i] as usize;
+                    if @u >= @b.len() { @f }");
+    let u = text(&e,b"@u");
+    let i = text(&e,b"@i");
+    let source = text(&e,b"@psource");
+    let name = text(&e,b"@pmessage");
+    let prior = before_last(&mut code,&q,&u,&source,strategy);
+    let sent = message(&mut code,&q,&i,&prior,&name);
+    set(&mut e,b"x",&sent);
+    line(&mut code,&e,b"
+                    @ptotal = @ptotal + (@x as u32);
+                }
+                @i = @i + 1;
+            }");
+    let mut last: Vec<u8> = vec_new();
+    if own(&q.model,n-1) != 0 {
+        let root = text(&e,b"@r as usize");
+        let local = text(&e,b"@proot");
+        let x = before_last(&mut code,&q,&root,&local,strategy);
+        put(&mut last,&x);
+    }
+    let total = text(&e,b"@ptotal");
+    let answer = text(&e,b"@panswer");
+    let y = layer(&mut code,&q,n-1,&last,&total,&answer);
+    put(&mut code,&y);
+}
+
+fn pass(code: &mut Vec<u8>, q: &Shape, capacity: usize, strategy: usize) uses alloc {
+    if strategy == PROPAGATE {
+        propagate(&mut code,&q,capacity);
+        gather(&mut code,&q,PROPAGATE);
+        return;
+    }
+    scatter(&mut code,&q,capacity);
+    gather(&mut code,&q,STANDARD);
+}
+
+fn alone(m: &[u64], start: i64) -> i64 {
+    let mut x = start;
+    for k in 0usize..depth(&m) { x = lgra_clip::clamped(own(&m,k)*x+bias(&m,k)); }
+    x
+}
+
+fn render(q: &Shape, names: &List, strategy: usize) -> Vec<u8> uses alloc {
+    let mut code: Vec<u8> = vec_new();
+    let e = frame(&q,0);
+    let n = depth(&q.model);
+    say(&mut code,&e,b"if @b.len() > 4096 || @s.len() > 4096 ||
+         (@r as usize) >= @b.len() || @s.len() != @d.len()");
+    lgra_edges::lengths(&mut code,&e,&names,node_columns(&q.model),edge_columns(&q.model));
+    // The first sum forgets every state if there is no edge. The last bias is
+    // then the answer, which a replay of the contract can see directly.
+    if strategy == PROPAGATE { lgra_edges::empty_edges(&mut code,&e,lgra_clip::clamped(bias(&q.model,n-1))); }
+    if strategy == GATHER {
+        line(&mut code,&e,b"if @s.len() <= 16 {");
+        gather(&mut code,&q,GATHER);
+        line(&mut code,&e,b"} else {");
+    }
+    if n > 1 {
+        line(&mut code,&e,b"if @b.len() <= 64 {");
+        pass(&mut code,&q,64,strategy);
+        line(&mut code,&e,b"} else {");
+        // A root that receives nothing runs clipped affine maps of one byte.
+        // Their composition is monotone, so equal ends mean a constant.
+        let y = alone(&q.model,0);
+        if y == alone(&q.model,255) { lgra_edges::isolated_probe(&mut code,&e,y); }
+        pass(&mut code,&q,4096,strategy);
+        line(&mut code,&e,b"}");
+    } else { pass(&mut code,&q,4096,strategy); }
+    if strategy == GATHER { put(&mut code,b"}"); }
+    code
+}
+
+fn shape(model: &[u64], names: &List, p: &[u8], teacher: &[u8]) -> Shape uses alloc {
+    let n = node_columns(&model);
+    let edges = edge_columns(&model);
+    let base = entry(&names,0);
+    let src = entry(&names,n);
+    let dst = entry(&names,n+1);
+    let root = entry(&names,n+2+edges);
+    let out = lgra_edges::fallback(&teacher,&names,n+2+edges);
+    let letters = lgra_edges::letters(&p,&base,&src,&dst,&root,&out);
+    let mut words: Vec<u64> = vec_new();
+    let room = vec_try_reserve(&mut words,WORDS);
+    assert room;
+    for i in 0usize..WORDS {
+        assert words.len() < WORDS;
+        vec_push(&mut words,model[i]);
+    }
+    let nodes = lgra_text::part(&names,0,n);
+    let features = lgra_text::part(&names,n+2,n+2+edges);
+    Shape { model: words, nodes: nodes, features: features, letters: letters }
+}
+
+fn fits(model: &[u64], names: &List) -> bool {
+    valid(&model) && entries(&names) == node_columns(&model)+edge_columns(&model)+3
+}
+
+fn unsupported() -> Drawn uses alloc { lgra_text::refused(b"unsupported graph feature dimensions or coefficients") }
+
+fn second(model: &[u64]) -> usize {
+    let n = depth(&model);
+    if n == 2 && own(&model,1) == 0 { return GATHER; }
+    if n < 3 { return STANDARD; }
+    for k in 0usize..n-1 {
+        if own(&model,k) != 0 || incoming(&model,k) != 1 || bias(&model,k) != 0 { return STANDARD; }
+    }
+    PROPAGATE
+}
+
+/// The second form of a network, or none. `body` stays empty. A network
+/// without a second form is not checked, as only `draw` can use it.
+pub fn alternative(model: &[u64], names: &List, p: &[u8], teacher: &[u8]) -> Drawn uses alloc {
+    if model.len() != WORDS || depth(&model) > 8 { return unsupported(); }
+    let mut drawn = lgra_text::drawn();
+    let strategy = second(&model);
+    if strategy == STANDARD { return drawn; }
+    if !fits(&model,&names) { return unsupported(); }
+    let q = shape(&model,&names,&p,&teacher);
+    let other = render(&q,&names,strategy);
+    cert_text::reset(&mut drawn.other,&other);
+    if strategy == GATHER { cert_text::reset(&mut drawn.variant,b"small-graph-gather"); }
+    else { cert_text::reset(&mut drawn.variant,b"saturating-scatter"); }
+    drawn
+}
+
+/// `names` are the node columns, sources, destinations, edge columns and the
+/// root.
+pub fn draw(model: &[u64], names: &List, p: &[u8], teacher: &[u8]) -> Drawn uses alloc {
+    if !fits(&model,&names) { return unsupported(); }
+    let mut drawn = alternative(&model,&names,&p,&teacher);
+    let q = shape(&model,&names,&p,&teacher);
+    let body = render(&q,&names,STANDARD);
+    cert_text::reset(&mut drawn.body,&body);
+    drawn
+}
+
+fn columns(n: usize) -> List uses alloc {
+    let mut names = cert_text::list();
+    for i in 0usize..n { cert_text::push(&mut names,b"x"); }
+    names
+}
+
+#[test]
+fn eight_channels_are_the_widest_and_weights_stop_at_two() uses alloc {
+    let nodes = [2i64,1,-1,-2,2,2,1,-1];
+    let edges = [2i64,2,1,-1,-1,-2,2,1];
+    let mut m = [255u64;43];
+    for i in 0usize..8 { m[i] = (nodes[i]+255) as u64; m[8+i] = (edges[i]+255) as u64; }
+    m[16] = 256;
+    m[17] = 256;
+    m[18] = 172;
+    m[40] = 8;
+    m[41] = 8;
+    m[42] = 1;
+    let names = columns(19);
+    let fine = draw(&m,&names,b"learn",b"fallback");
+    assert fine.good;
+    let short = columns(18);
+    let few = draw(&m,&short,b"learn",b"fallback");
+    assert !few.good && few.body.len() == 0;
+    m[8] = 258;
+    let heavy = draw(&m,&names,b"learn",b"fallback");
+    assert !heavy.good && heavy.body.len() == 0;
+    m[8] = 255;
+    m[40] = 9;
+    let long = columns(20);
+    let wide = draw(&m,&long,b"learn",b"fallback");
+    assert !wide.good && wide.body.len() == 0;
+}

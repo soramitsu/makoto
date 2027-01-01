@@ -1,0 +1,360 @@
+// Versions of a package in which a learned function joins a module. Each one
+// passes the front end, its proofs and its tests like the package itself, and
+// has to keep what the package promised before. Nothing is printed.
+//
+// Interface
+//   bench(t, n, subject, model, scratch)   the package that the versions change.
+//                            It owns the graph
+//   function(i, name, problem)   a public function with a sealed promise, or
+//                            leval_pure::NOWHERE with the reason
+//   teacher(i, name, problem)    the same for one that can be measured
+//   identity(i, f)           the digest of everything that it executes, or
+//                            nothing when it has none
+//   subject(p)               what a reviewer of the package approves
+//   version(b, a, code, spec)    the package with these two files
+//   probe(b, f, carried, a, v, out, problem)
+//                            the first open obligation of each example of the
+//                            target, in the order of the source
+//   check(b, f, carried, a, d, v, compared, nodes, terms, choices,
+//         e, code, problem)
+//                            everything that a version has to pass
+//
+// The code of `check` is PASSED, or REFUSED with the reason, or COMPARISON
+// when only the comparison with the original is not proved, or BROKEN when a
+// program of the toolchain gave no answer. BROKEN is no verdict and ends the
+// search. Only with PASSED is there a package, which then owns the graph.
+use cert_text::List;
+use cert_text::put;
+use cert_value::NONE;
+use cert_value::find;
+use cmd_flags::Flags;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use dr_load::Package;
+use dr_stage::Stages;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use lexisting_draft::Asked;
+use lexisting_draft::Draft;
+use lexisting_proof::Proof;
+use lpkg_snapshot::Version;
+use leval_table::Examples;
+use models::Node;
+use models::Term;
+use search::Candidate;
+use src_object::Object;
+use src_object::below;
+
+pub const PASSED: i64 = 0;
+pub const REFUSED: i64 = 1;
+pub const COMPARISON: i64 = 2;
+pub const BROKEN: i64 = 3;
+
+const MOST: usize = 65536;
+
+pub struct Bench {
+    pub t: Loaded,
+    pub node: usize,
+    pub base: Version,
+    // What no version may change. The identity is empty for a table.
+    pub subject: Vec<u8>,
+    pub model: Vec<u8>,
+    // A private directory for what the proof program keeps.
+    pub scratch: Vec<u8>,
+}
+
+pub struct Checked { pub p: Package, pub found: Proof, pub promised: bool }
+
+// ---- Functions -----------------------------------------------------------------
+
+fn sealed(p: &Image, f: u64) -> bool {
+    let list = get(&p,f,core_ids::FUNC_ENSURES);
+    for i in 0usize..len(&p,list) {
+        if get(&p,item(&p,list,i),core_ids::CLAUSE_ORIGIN) == core_ids::CLAUSEORIGIN_SPECFILE { return true; }
+    }
+    false
+}
+
+fn say(problem: &mut Vec<u8>, template: &[u8], name: &[u8]) -> usize uses alloc {
+    let words = cert_text::fill(&template,&name,b"",b"");
+    put(&mut problem,&words);
+    leval_pure::NOWHERE
+}
+
+pub fn teacher(p: &Image, name: &[u8], problem: &mut Vec<u8>) -> usize uses alloc {
+    let f = leval_pure::function(&p,&name);
+    if f == leval_pure::NOWHERE { return say(&mut problem,b"unknown function `{}`",&name); }
+    if leval_pure::measurable(&p,f) { return f; }
+    say(&mut problem,b"`{}` must be total and pure",&name)
+}
+
+pub fn function(p: &Image, name: &[u8], problem: &mut Vec<u8>) -> usize uses alloc {
+    let f = leval_pure::function(&p,&name);
+    if f == leval_pure::NOWHERE { return say(&mut problem,b"unknown function `{}`",&name); }
+    let at = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),f);
+    if get(&p,at,core_ids::FUNC_PUBLIC) != 0 && leval_pure::measurable(&p,f) && sealed(&p,at) { return f; }
+    say(&mut problem,b"`{}` must be public, total and pure with a sealed postcondition",&name)
+}
+
+fn executed(p: &Image, f: usize) -> Option<Vec<u8>> uses alloc {
+    if !leval_pure::pure(&p,f) { return None; }
+    let mut h = lcmp_model::heap(&p)?;
+    let text = lcmp_model::closure(&mut h,f,b"makoto.contract-model.v1")?;
+    let digest = cert_digest::of(b"core",&text);
+    Some(digest)
+}
+
+pub fn identity(p: &Image, f: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let found = executed(&p,f);
+    match found { Some(digest) => { put(&mut out,&digest); }, None => {}, }
+    out
+}
+
+pub fn subject(p: &Package) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let root = rel_review::subject(&p.k,p.table,&mut d);
+    cert_value::canonical(&d,root)
+}
+
+// ---- The graph -------------------------------------------------------------------
+
+fn taken(t: &mut Loaded) -> Loaded uses alloc {
+    let own = mem_replace(&mut t,cmd_graph::loaded());
+    own
+}
+
+// `t` is empty while a package owns the graph.
+fn exchange(t: &mut Loaded, u: &mut Loaded) uses alloc { let _was = mem_replace(&mut t,taken(&mut u)); }
+
+pub fn release(t: &mut Loaded, p: &mut Package) uses alloc { exchange(&mut t,&mut p.t); }
+
+pub fn assemble(r: &mut Reporter, t: &mut Loaded, carried: &Object) -> Option<Package> uses alloc,io {
+    let mut i = cmd_inputs::inputs(&t,&carried);
+    let mut tools = cmd_tools::tools(i.needs);
+    dr_load::assembled(&mut r,&mut t,&mut i,&mut tools,&carried)
+}
+
+pub fn bench(t: &mut Loaded, n: usize, subject: &[u8], model: &[u8], scratch: &[u8]) -> Bench uses alloc {
+    let base = lpkg_snapshot::whole(&t.g,n);
+    let own = taken(&mut t);
+    let promise = cert_text::copy(&subject);
+    let digest = cert_text::copy(&model);
+    let place = cert_text::copy(&scratch);
+    Bench { t: own, node: n, base: base, subject: promise, model: digest, scratch: place }
+}
+
+fn file(a: &Asked, tail: &[u8]) -> Vec<u8> uses alloc { cert_text::fill(b"src/{}{}",&a.module,&tail,b"") }
+
+pub fn version(b: &mut Bench, a: &Asked, code: &[u8], interface: &[u8], problem: &mut Vec<u8>) -> Option<Version> uses alloc {
+    let mut c = lpkg_snapshot::changes();
+    let first = file(&a,b".mkt");
+    lpkg_snapshot::change(&mut c,&first,&code);
+    if interface.len() > 0 {
+        let second = file(&a,b".spec.mkt");
+        lpkg_snapshot::change(&mut c,&second,&interface);
+    }
+    let mut list = diag::diagnostics();
+    let v = lpkg_snapshot::candidate(&mut b.t.g.files,&b.base,&c,&mut list);
+    if !v.good || diag::error_count(&list) != 0 { put(&mut problem,b"invalid source inventory for the learned function"); return None; }
+    Some(v)
+}
+
+// The reviewed specification that the user expects is that of every version.
+fn pinned(q: &mut Reporter, f: &Flags, p: &Package) -> bool uses alloc,io {
+    let expected = cmd_flags::value(&f,b"expected_review");
+    if expected.len() == 0 { return true; }
+    let mut list = diag::diagnostics();
+    let mut unused = rel_log::log(false);
+    let good = rel_review::pin(&p.k,p.table,&expected,&mut list,&mut unused);
+    cmd_report::diagnostics(&mut q,&list,&p.e.src);
+    good
+}
+
+fn because(q: &Reporter, problem: &mut Vec<u8>) uses alloc {
+    if problem.len() > 0 { return; }
+    if q.first.len() > 0 { put(&mut problem,&q.first); } else { put(&mut problem,b"unknown"); }
+}
+
+// The graph is back in the bench after a refusal.
+fn compiled(q: &mut Reporter, b: &mut Bench, f: &Flags, carried: &Object, v: &Version, problem: &mut Vec<u8>) -> Option<Package> uses alloc,io {
+    lpkg_snapshot::select(&mut b.t.g,b.node,&v);
+    let mut p = match assemble(&mut q,&mut b.t,&carried) { Some(made) => made, None => { because(&q,&mut problem); return None; }, };
+    if pinned(&mut q,&f,&p) { return Some(p); }
+    because(&q,&mut problem);
+    release(&mut b.t,&mut p);
+    None
+}
+
+// ---- The examples -----------------------------------------------------------------
+
+fn qualified(a: &Asked, name: &[u8]) -> Vec<u8> uses alloc { cert_text::fill(b"{}::{}",&a.module,&name,b"") }
+
+fn silent() -> Reporter uses alloc {
+    let mut q = cmd_report::reporter(false,false);
+    q.quiet = true;
+    q.json_on_errors = true;
+    q
+}
+
+fn listed(q: &mut Reporter, b: &Bench, p: &Package, s: &Stages, a: &Asked, out: &mut List, problem: &mut Vec<u8>) -> i64 uses alloc,env,fs,io {
+    let i = match dr_build::image_of(&p.core) { Some(made) => made, None => { put(&mut problem,b"the checked program cannot be read again"); return BROKEN; }, };
+    let dir = dr_prove::prepare(&mut q,&p);
+    if dir.len() == 0 { because(&q,&mut problem); return BROKEN; }
+    let name = qualified(&a,&a.target);
+    let mut names = cert_text::list();
+    cert_text::push(&mut names,&name);
+    let mut answer = lexisting_proof::answer();
+    let mut found = lexisting_proof::empty();
+    let code = lexisting_proof::attempt(&mut q,&p,&i,&s,&dir,&b.scratch,&names,&mut answer,&mut found,&mut problem);
+    dr_stage::remove(&dir);
+    if code == dr_stage::INFRASTRUCTURE { return BROKEN; }
+    if code != 0 { return REFUSED; }
+    let _was = mem_replace(&mut out,lexisting_proof::failures(&i,&name,&found));
+    PASSED
+}
+
+pub fn probe(b: &mut Bench, f: &Flags, carried: &Object, a: &Asked, v: &Version, out: &mut List, problem: &mut Vec<u8>) -> i64 uses alloc,env,fs,io {
+    let mut q = silent();
+    let s = dr_stage::stages(&carried);
+    let mut p = match compiled(&mut q,&mut b,&f,&carried,&v,&mut problem) { Some(made) => made, None => { return REFUSED; }, };
+    let code = listed(&mut q,&b,&p,&s,&a,&mut out,&mut problem);
+    release(&mut b.t,&mut p);
+    code
+}
+
+// ---- One version -------------------------------------------------------------------
+
+fn tested(q: &mut Reporter, s: &Stages, dir: &[u8], problem: &mut Vec<u8>) -> i64 uses alloc,env,fs,io {
+    let core = below(&dir,b"core.json");
+    let sources = below(&dir,b"sources");
+    let reason = below(&dir,b"reason");
+    let out = below(&dir,b"tests.out");
+    let err = below(&dir,b"tests.err");
+    let mut c = dr_stage::command(&s,b"core-run");
+    host::arg(&mut c,b"test");
+    host::arg(&mut c,&core);
+    host::arg(&mut c,b"--sources");
+    host::arg(&mut c,&sources);
+    host::args(&mut c,b"--message-format human --reason");
+    host::arg(&mut c,&reason);
+    let code = dr_stage::filed(&mut q,&s,&c,b"core-run",&out,&err);
+    if code == 0 { return PASSED; }
+    let words = match std::file_snapshot::read(&reason,MOST) { Ok(text) => text, Err(_) => {
+        because(&q,&mut problem);
+        return BROKEN;
+    }, };
+    put(&mut problem,&words);
+    REFUSED
+}
+
+fn row(name: &[u8], i: &Image, o: &mut lex_oracle::Oracle, a: &Asked, nodes: &[Node], terms: &[Term], choices: &[Candidate], x: &[BigInt], problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let mut made: Vec<BigInt> = vec_new();
+    let admitted = match lex_oracle::label(&mut o,&i,&x,&mut made,&mut problem) { Some(good) => good, None => { return false; }, };
+    if !admitted { put(&mut problem,b"the learned function rejects a measured input"); return false; }
+    let mut good = made.len() == choices.len();
+    for k in 0usize..made.len() {
+        if !good { break; }
+        let choice = choices[k];
+        good = match models::predict(&nodes,&terms,choice.root,&x) { Some(raw) => clamped(a.layout.outputs.types[k],raw,made[k]), None => false, };
+    }
+    if !good { put(&mut problem,b"emitted code disagrees with the fitted model"); }
+    good
+}
+
+fn clamped(ty: u64, raw: BigInt, y: BigInt) -> bool uses alloc {
+    match lex_observed::axis(ty) { Some(range) => domain::clamp(&range,raw) == y, None => false, }
+}
+
+// Compare the compiled function with the model on every measured input.
+fn predicts(i: &Image, a: &Asked, nodes: &[Node], terms: &[Term], choices: &[Candidate], e: &Examples, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let name = qualified(&a,&a.target);
+    let f = function(&i,&name,&mut problem);
+    if f == leval_pure::NOWHERE { return false; }
+    let layout = match lexisting_tree::of(&i,f,&mut problem) { Some(made) => made, None => { return false; }, };
+    if !lexisting_tree::same(&layout,&a.layout) { put(&mut problem,b"the edit changed the target's signature"); return false; }
+    let mut o = match lex_oracle::start(&i,&name,16,8,&mut problem) { Some(made) => made, None => { return false; }, };
+    let d = a.layout.inputs.types.len();
+    let mut rows: Vec<BigInt> = vec_new();
+    leval_table::numbers(&e.rows,&mut rows);
+    for k in 0usize..e.count { if !row(&name,&i,&mut o,&a,&nodes,&terms,&choices,&rows[k*d..k*d+d],&mut problem) { return false; } }
+    true
+}
+
+fn kept(p: &Package, i: &Image, b: &Bench, a: &Asked, problem: &mut Vec<u8>) -> bool uses alloc {
+    if a.existing {
+        let now = subject(&p);
+        if !std::bytes::equal(&now,&b.subject) { put(&mut problem,b"the edit changed the sealed interface"); return false; }
+    }
+    if a.origin.len() == 0 { return true; }
+    let f = teacher(&i,&a.origin,&mut problem);
+    if f == leval_pure::NOWHERE { return false; }
+    let digest = identity(&i,f);
+    if b.model.len() > 0 && std::bytes::equal(&digest,&b.model) { return true; }
+    put(&mut problem,b"the edit changed the teacher's executable closure");
+    false
+}
+
+fn judged(q: &mut Reporter, s: &Stages, dir: &[u8], p: &Package, i: &Image, b: &Bench, a: &Asked, d: &Draft, compared: bool, nodes: &[Node], terms: &[Term], choices: &[Candidate], e: &Examples,
+          out: &mut Proof, promised: &mut bool, problem: &mut Vec<u8>) -> i64 uses alloc,env,fs,io {
+    let mut names = cert_text::list();
+    for k in 0usize..cert_text::entries(&d.functions) {
+        let short = cert_text::entry(&d.functions,k);
+        let whole = qualified(&a,&short);
+        cert_text::push(&mut names,&whole);
+    }
+    let mut own: Vec<u8> = vec_new();
+    if compared { let whole = qualified(&a,&d.comparison); put(&mut own,&whole); cert_text::push(&mut names,&own); }
+    // Look for open goals first. The rest of the check is slower.
+    let mut answer = lexisting_proof::answer();
+    let code = lexisting_proof::attempt(&mut q,&p,&i,&s,&dir,&b.scratch,&names,&mut answer,&mut out,&mut problem);
+    if code == dr_stage::INFRASTRUCTURE { return BROKEN; }
+    if code != 0 { return REFUSED; }
+    if out.profile.len() > 0 && cert_text::entries(&out.open) > 0 {
+        let why = lexisting_proof::reason(&out);
+        put(&mut problem,&why);
+        if lexisting_proof::beyond(&out,&own) { return REFUSED; }
+        return COMPARISON;
+    }
+    let whole = dr_prove::compile(&mut q,&p,&s,&dir,&b.scratch);
+    if whole != 0 { because(&q,&mut problem); return if whole == dr_stage::INFRASTRUCTURE { BROKEN } else { REFUSED }; }
+    let tests = tested(&mut q,&s,&dir,&mut problem);
+    if tests != PASSED { return tests; }
+    if !predicts(&i,&a,&nodes,&terms,&choices,&e,&mut problem) { return REFUSED; }
+    if !compared { return PASSED; }
+    // The comparison relies on the original's contract, which therefore
+    // needs its own proof.
+    let mut teachers = cert_text::list();
+    cert_text::push(&mut teachers,&a.origin);
+    let mut theirs = lexisting_proof::empty();
+    let read = lexisting_proof::part(&i,&teachers,&answer,&mut theirs);
+    promised = read && lexisting_proof::complete(&theirs);
+    PASSED
+}
+
+pub fn check(b: &mut Bench, f: &Flags, carried: &Object, a: &Asked, d: &Draft, v: &Version, compared: bool, nodes: &[Node], terms: &[Term], choices: &[Candidate], e: &Examples,
+             code: &mut i64, problem: &mut Vec<u8>) -> Option<Checked> uses alloc,env,fs,io {
+    code = REFUSED;
+    let mut q = silent();
+    let s = dr_stage::stages(&carried);
+    let mut p = match compiled(&mut q,&mut b,&f,&carried,&v,&mut problem) { Some(made) => made, None => { return None; }, };
+    let mut found = lexisting_proof::empty();
+    let mut promised = false;
+    let image = dr_build::image_of(&p.core);
+    match image {
+        Some(i) => {
+            if kept(&p,&i,&b,&a,&mut problem) {
+                let dir = dr_prove::prepare(&mut q,&p);
+                if dir.len() == 0 { because(&q,&mut problem); code = BROKEN; }
+                else { code = judged(&mut q,&s,&dir,&p,&i,&b,&a,&d,compared,&nodes,&terms,&choices,&e,&mut found,&mut promised,&mut problem); }
+                dr_stage::remove(&dir);
+            }
+        },
+        None => { put(&mut problem,b"the checked program cannot be read again"); code = BROKEN; },
+    }
+    if code != PASSED { release(&mut b.t,&mut p); return None; }
+    let made = Checked { p: p, found: found, promised: promised };
+    Some(made)
+}

@@ -1,0 +1,244 @@
+// The places of the scalar coordinates in the signature of an existing
+// function. A parameter or a result can be a record or an array, so each
+// coordinate has a path, and a value needs text between its coordinates.
+//
+// Interface
+//   of(p, fid, problem)      the layout of a checked function. None with the
+//                            reason when it cannot be learned
+//   columns(inputs, output, count)   one parameter for each column of a table.
+//                            Several outputs form an array
+//   same(a, b)               whether both have the same coordinate types
+//   paths(t, names)          the paths of the inputs, such as p.x or d[0]
+//   below(t, base)           the paths of a result with this name
+//   render(t, leaves)        the value with one text for each coordinate
+//   literal(ty, n)           a number of that type, true or false for a bool
+//   literals(t, row)         the value with these numbers
+//
+// The arguments of a call are one value, with a comma between parameters.
+use cert_text::List;
+use cert_text::put;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+
+const INPUTS: usize = 16;
+const OUTPUTS: usize = 8;
+// A type and 32 levels below it, as in leval_layout.
+const LEVELS: usize = 33;
+
+pub struct Places {
+    // The codes of leval_types.
+    pub types: Vec<u64>,
+    // The parameter that has the coordinate, and the rest of its path.
+    pub owners: Vec<usize>,
+    pub suffixes: List,
+    // One text before each coordinate and one after the last.
+    pub pieces: List,
+}
+
+pub struct Layout { pub inputs: Places, pub outputs: Places }
+
+fn places() -> Places uses alloc {
+    let suffixes = cert_text::list();
+    let pieces = cert_text::list();
+    Places { types: vec_new(), owners: vec_new(), suffixes: suffixes, pieces: pieces }
+}
+
+fn leaf(t: &mut Places, ty: u64, owner: usize, suffix: &[u8], open: &mut Vec<u8>) uses alloc {
+    core_types::append(&mut t.types,ty);
+    cert_text::cell(&mut t.owners,owner);
+    cert_text::push(&mut t.suffixes,&suffix);
+    cert_text::push(&mut t.pieces,&open);
+    cert_text::reset(&mut open,b"");
+}
+
+fn element(suffix: &[u8], i: u64) -> Vec<u8> uses alloc {
+    let mut path = cert_text::copy(&suffix);
+    put(&mut path,b"[");
+    cert_text::number(&mut path,i);
+    put(&mut path,b"]");
+    path
+}
+
+// A record of another module keeps the name of that module.
+fn record(p: &Image, name: u64, module: &[u8], open: &mut Vec<u8>) uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    core_types::put_name(&p,name,&mut words);
+    let cut = std::bytes::find(&words,b"::",0);
+    if std::bytes::equal(&words[0..cut],&module) { put(&mut open,&words[cut+2..words.len()]); } else { put(&mut open,&words); }
+}
+
+// The caller has unfolded the same type with its limits.
+fn walk(p: &Image, ty: u64, types: &[u64], module: &[u8], owner: usize, suffix: &[u8], t: &mut Places, open: &mut Vec<u8>, left: usize)
+        -> bool uses alloc decreases left {
+    if left == 0 || t.types.len() >= types.len() { return false; }
+    let k = tag(&p,ty);
+    if k == core_ids::TY_ARRAY {
+        let inner = core_types::ty_child(&p,ty);
+        put(&mut open,b"[");
+        for i in 0u64..core_types::ty_ordinal(&p,ty) {
+            if i > 0 { put(&mut open,b", "); }
+            let path = element(&suffix,i);
+            if !walk(&p,inner,&types,&module,owner,&path,&mut t,&mut open,left-1) { return false; }
+        }
+        put(&mut open,b"]");
+        return true;
+    }
+    if k == core_ids::TY_STRUCT {
+        let id = payload(&p,ty);
+        let fields = int_types::struct_fields(&p,id);
+        record(&p,core_types::type_name(&p,id),&module,&mut open);
+        put(&mut open,b" { ");
+        for i in 0usize..len(&p,fields) {
+            if i > 0 { put(&mut open,b", "); }
+            let mut path = cert_text::copy(&suffix);
+            put(&mut path,b".");
+            let name = get(&p,item(&p,fields,i),core_ids::FIELDDEF_NAME);
+            core_types::put_text(&p,name,&mut path);
+            core_types::put_text(&p,name,&mut open);
+            put(&mut open,b": ");
+            if !walk(&p,int_types::field_type(&p,fields,i),&types,&module,owner,&path,&mut t,&mut open,left-1) { return false; }
+        }
+        put(&mut open,b" }");
+        return true;
+    }
+    let at = t.types.len();
+    let coordinate = types[at];
+    leaf(&mut t,coordinate,owner,&suffix,&mut open);
+    true
+}
+
+pub fn of(p: &Image, fid: usize, problem: &mut Vec<u8>) -> Option<Layout> uses alloc {
+    let mut given: Vec<u64> = vec_new();
+    let mut made: Vec<u64> = vec_new();
+    if !leval_layout::inputs(&p,fid,INPUTS,&mut given,&mut problem)
+        || !leval_layout::output(&p,fid,OUTPUTS,&mut made,&mut problem) { return None; }
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),fid);
+    let mut module: Vec<u8> = vec_new();
+    core_types::put_text(&p,get(&p,get(&p,f,core_ids::FUNC_NAME),core_ids::QNAME_MODULE),&mut module);
+    let mut inputs = places();
+    let mut open: Vec<u8> = vec_new();
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    let mut good = true;
+    for i in 0usize..len(&p,params) {
+        if i > 0 { put(&mut open,b", "); }
+        let local = get(&p,item(&p,params,i),core_ids::PARAM_LOCAL) as usize;
+        let ty = get(&p,item(&p,get(&p,f,core_ids::FUNC_LOCALS),local),core_ids::LOCALDECL_TY);
+        good = good && walk(&p,ty,&given,&module,i,b"",&mut inputs,&mut open,LEVELS);
+    }
+    cert_text::push(&mut inputs.pieces,&open);
+    let mut outputs = places();
+    let mut rest: Vec<u8> = vec_new();
+    good = good && walk(&p,leval_layout::result_type(&p,fid),&made,&module,0,b"",&mut outputs,&mut rest,LEVELS);
+    cert_text::push(&mut outputs.pieces,&rest);
+    if !good || inputs.types.len() != given.len() || outputs.types.len() != made.len() { return None; }
+    let layout = Layout { inputs: inputs, outputs: outputs };
+    Some(layout)
+}
+
+pub fn columns(given: &[u64], output: u64, count: usize) -> Layout uses alloc {
+    let mut inputs = places();
+    let mut open: Vec<u8> = vec_new();
+    for i in 0usize..given.len() {
+        if i > 0 { put(&mut open,b", "); }
+        leaf(&mut inputs,given[i],i,b"",&mut open);
+    }
+    cert_text::push(&mut inputs.pieces,b"");
+    let mut outputs = places();
+    if count == 1 { leaf(&mut outputs,output,0,b"",&mut open); cert_text::push(&mut outputs.pieces,b""); }
+    else {
+        put(&mut open,b"[");
+        for i in 0usize..count {
+            if i > 0 { put(&mut open,b", "); }
+            let path = element(b"",i as u64);
+            leaf(&mut outputs,output,0,&path,&mut open);
+        }
+        cert_text::push(&mut outputs.pieces,b"]");
+    }
+    Layout { inputs: inputs, outputs: outputs }
+}
+
+fn equal(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+pub fn same(a: &Layout, b: &Layout) -> bool {
+    equal(&a.inputs.types,&b.inputs.types) && equal(&a.outputs.types,&b.outputs.types)
+}
+
+pub fn paths(t: &Places, names: &List) -> Option<List> uses alloc {
+    let mut all = cert_text::list();
+    for i in 0usize..t.types.len() {
+        if t.owners[i] >= cert_text::entries(&names) { return None; }
+        let mut path = cert_text::entry(&names,t.owners[i]);
+        let rest = cert_text::entry(&t.suffixes,i);
+        put(&mut path,&rest);
+        cert_text::push(&mut all,&path);
+    }
+    Some(all)
+}
+
+pub fn below(t: &Places, base: &[u8]) -> List uses alloc {
+    let mut all = cert_text::list();
+    for i in 0usize..t.types.len() {
+        let mut path = cert_text::copy(&base);
+        let rest = cert_text::entry(&t.suffixes,i);
+        put(&mut path,&rest);
+        cert_text::push(&mut all,&path);
+    }
+    all
+}
+
+pub fn render(t: &Places, leaves: &List) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&t.pieces) {
+        let between = cert_text::entry(&t.pieces,i);
+        put(&mut out,&between);
+        if i < cert_text::entries(&leaves) {
+            let own = cert_text::entry(&leaves,i);
+            put(&mut out,&own);
+        }
+    }
+    out
+}
+
+pub fn literal(ty: u64, n: BigInt) -> Option<Vec<u8>> uses alloc {
+    if ty != leval_types::BOOL { return lex_formula::literal(n,b""); }
+    let mut word: Vec<u8> = vec_new();
+    if n == 0 { put(&mut word,b"false"); } else { put(&mut word,b"true"); }
+    Some(word)
+}
+
+pub fn literals(t: &Places, row: &[BigInt]) -> Option<Vec<u8>> uses alloc {
+    if row.len() != t.types.len() { return None; }
+    let mut leaves = cert_text::list();
+    for i in 0usize..row.len() {
+        let text = literal(t.types[i],row[i])?;
+        cert_text::push(&mut leaves,&text);
+    }
+    let whole = render(&t,&leaves);
+    Some(whole)
+}
+
+fn places_of(t: &Places) -> Places uses alloc {
+    let mut out = places();
+    for i in 0usize..t.types.len() {
+        let ty = t.types[i];
+        core_types::append(&mut out.types,ty);
+        vec_push(&mut out.owners,t.owners[i]);
+    }
+    for i in 0usize..cert_text::entries(&t.suffixes) { let one = cert_text::entry(&t.suffixes,i); cert_text::push(&mut out.suffixes,&one); }
+    for i in 0usize..cert_text::entries(&t.pieces) { let one = cert_text::entry(&t.pieces,i); cert_text::push(&mut out.pieces,&one); }
+    out
+}
+
+pub fn twin(t: &Layout) -> Layout uses alloc {
+    let a = places_of(&t.inputs);
+    let b = places_of(&t.outputs);
+    Layout { inputs: a, outputs: b }
+}

@@ -1,0 +1,107 @@
+use domain::Axis;
+
+fn closed(lo: BigInt, hi: BigInt) -> Axis {
+    Axis { lower: true, upper: true, lo: lo, hi: hi }
+}
+
+fn small() -> Option<()> uses alloc {
+    let empty: Vec<BigInt> = vec_new();
+    let offset = 1BigInt << 500;
+    let axes = [closed(-1,1),closed(offset,offset+6)];
+    let mut stack: Vec<BigInt> = vec_new();
+    let mut d = lex_draw::training(&axes,&empty,Some(21usize))?;
+    assert d.exhaustive && d.wanted == 21 && d.attempts == 21;
+    // Simulate a precondition that rejects the first coordinate zero.
+    let mut labels = 0usize;
+    for i in 0usize..21 {
+        let x = lex_draw::next(&mut d,&axes,&empty,labels,&mut stack)?;
+        assert x.len() == 2 && x[0] == ((i%3) as BigInt)-1 && x[1] == offset+((i/3) as BigInt);
+        if x[0] != 0 { labels += 1; }
+    }
+    assert labels == 14 && d.attempts == 0;
+    let fewer = lex_draw::training(&axes,&empty,Some(20usize))?;
+    assert !fewer.exhaustive && fewer.wanted == 20 && fewer.attempts == 320;
+    let exact = [closed(0,1023)];
+    let default_box = lex_draw::training(&exact,&empty,None)?;
+    assert default_box.exhaustive && default_box.attempts == 1024;
+    let wider = [closed(0,1024)];
+    let generated = lex_draw::training(&wider,&empty,None)?;
+    assert !generated.exhaustive && generated.wanted == 256 && generated.attempts == 4096;
+    let huge = [closed(-offset,offset),closed(-offset,offset)];
+    let far = lex_draw::training(&huge,&empty,Some(65536usize))?;
+    assert !far.exhaustive && far.attempts == 1048576;
+    Some(())
+}
+
+#[test]
+fn bounded_inputs_use_first_coordinate_as_minor_digit() uses alloc {
+    assert small() == Some(());
+}
+
+fn draw_width(d: &mut lex_draw::Draw, axes: &[Axis], anchors: &[BigInt], n: usize)
+        -> Option<usize> uses alloc {
+    let mut stack: Vec<BigInt> = vec_new();
+    let x = lex_draw::next(&mut d,&axes,&anchors,n,&mut stack)?;
+    Some(x.len())
+}
+
+fn proposals() -> Option<()> uses alloc {
+    let open = Axis { lower: false, upper: false, lo: 0, hi: 0 };
+    let axes = [open,open];
+    let anchors: [BigInt;1] = [1BigInt << 4096];
+    let mut stack: Vec<BigInt> = vec_new();
+    let mut d = lex_draw::training(&axes,&anchors,Some(10usize))?;
+    let corners: [BigInt;5] = [0,0,-1,1,0];
+    for i in 0usize..5 {
+        let x = lex_draw::next(&mut d,&axes,&anchors,0,&mut stack)?;
+        assert x[0] == corners[i] && x[1] == corners[i];
+    }
+    // The queue is a stack. Neighbors of the last axis come out first.
+    let mut reference = sampler::new(4161,0);
+    let center = sampler::row(&mut reference,&axes,&anchors)?;
+    let dx: [BigInt;6] = [0,0,0,1,-1,0];
+    let dy: [BigInt;6] = [0,1,-1,0,0,0];
+    for i in 0usize..6 {
+        let x = lex_draw::next(&mut d,&axes,&anchors,i,&mut stack)?;
+        assert x[0] == center[0]+dx[i] && x[1] == center[1]+dy[i];
+    }
+    // After the midpoint every position consumes a fresh draw.
+    for i in 0usize..149 {
+        let x = lex_draw::next(&mut d,&axes,&anchors,5,&mut stack)?;
+        let expected = sampler::row(&mut reference,&axes,&anchors)?;
+        assert x[0] == expected[0] && x[1] == expected[1];
+    }
+    assert d.attempts == 0;
+    for round in 0usize..2 {
+        let mut held = lex_draw::validation(&axes,&anchors,round)?;
+        assert held.wanted == 64 && held.attempts == 1024 && !held.exhaustive;
+        let mut stream = sampler::new(4161,1+(round as u64));
+        for i in 0usize..64 {
+            let x = lex_draw::next(&mut held,&axes,&anchors,i,&mut stack)?;
+            let expected = sampler::row(&mut stream,&axes,&anchors)?;
+            assert x[0] == expected[0] && x[1] == expected[1];
+        }
+        assert draw_width(&mut held,&axes,&anchors,64) == None;
+        assert held.attempts == 960;
+    }
+    Some(())
+}
+
+#[test]
+fn neighbors_holdout_seeds_and_draw_limits() uses alloc {
+    assert proposals() == Some(());
+}
+
+fn limit(axes: &[Axis], samples: usize) -> Option<usize> uses alloc {
+    let empty: Vec<BigInt> = vec_new();
+    let d = lex_draw::training(&axes,&empty,Some(samples))?;
+    Some(d.wanted)
+}
+
+#[test]
+fn invalid_limits_and_empty_intervals_fail_before_sampling() uses alloc {
+    let open = Axis { lower: true, upper: false, lo: 0, hi: 0 };
+    let a = [open];
+    let bad = [open,closed(5,4)];
+    assert limit(&bad,256) == None && limit(&a,1) == None && limit(&a,65537) == None;
+}

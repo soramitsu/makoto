@@ -1,7 +1,7 @@
 import audit.NativeProof.CountdownEmittedSource
 import audit.NativeProof.CountdownProjection
 
-/-! The structural part of Descent::walk on the canonical declaration.
+/-! The structural part of `walk` in ob_schemas.mkt on the canonical declaration.
 Each application/condition has the call or guard resulting from its own
 symbol keys. The theorem about visits is independent of these annotations. -/
 namespace NativeProof.CountdownEmitted
@@ -98,7 +98,7 @@ def requested (own : Name) : Nat → Env → Input → Option Walk
     | .listE xs | .structE xs => sequence sub xs
 
 /-- A successful structural walk retains the checked work and the actual
-increment of the Rust call counter. Resource failures can only cut it short. -/
+increment of the call counter in `walk`. Resource failures can only cut it short. -/
 def run (own : Name) : Nat → Env → Input → Option Result
   | 0,_,_ => none
   | n+1,env,t =>

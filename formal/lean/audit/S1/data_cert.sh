@@ -48,6 +48,7 @@ trap 'exit 1' HUP INT TERM
 data_init
 S1_PRODUCT=${S1_PRODUCT:-$(build s1_product)}
 proofs=$native/s1_product/templates
+published=7013f4fc50477bf059a8e1580c290368852d004ecd16e5a690200cc5077a3b05
 plan=$templates/cert.json
 controls=$templates/controls.json
 if [[ $mode == --data ]]; then
@@ -78,7 +79,15 @@ collect_cert() {
     "$S1_PACKAGE" collect "$folder/roots" "$here" "$folder/staged" >"$folder/list"
     "$S1_DATA" modules "$folder/staged" "$folder/list" >"$folder/all"
     "$S1_PACKAGE" digests "$folder/all" >"$folder/digests"
-    cp "$here/DataCertVM.lean" "$here/data_goal.rs" "$folder/"
+    cp "$here/DataCertVM.lean" "$folder/"
+    # The report has the digest of the program that wrote the corpus. That of
+    # the published ones was in Rust and is read from its revision as data.
+    if [[ $fresh == 1 ]]; then
+        (cd "$here/observers" && cat build.sh programs.txt programs.mkt s1_build.mkt \
+            s1_random.mkt s1_owners.mkt s1_speech.mkt s1_set.mkt s1_lines.mkt s1_rows.mkt)
+    else
+        git -C "$root" --no-replace-objects show "$published:formal/lean/audit/S1/data_goal.rs"
+    fi >"$folder/data_goal.rs"
     git -C "$root" --no-replace-objects show \
         "$historical:formal/lean/audit/S1/data_cert.py" \
         >"$folder/historical"

@@ -17,7 +17,7 @@ reject() {
         echo 'Expected the altered selected proof inputs to be rejected' >&2
         exit 1
     fi
-    [[ ! -s $work/out && ! -e $work/refused/report ]]
+    [[ ! -s $work/out && ! -e $work/refused/report ]] || exit 1
     grep -q 'Verifier report, source inventory or selected receipt mismatch' "$work/error"
 }
 mkdir "$work/accepted" "$work/refused"

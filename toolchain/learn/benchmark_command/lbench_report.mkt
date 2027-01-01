@@ -1,0 +1,80 @@
+// The reports of one program with paired batches, and of a series for each
+// row. Every value of a report is a node of the caller's document.
+//
+// Interface
+//   put_timing(d, t, flags)          the object of lbench_times::report
+//   put_series(d, s, flags)          the object of lbench_times::series
+use cert_text::List;
+use cert_value::Doc;
+use lbench_json::put_count;
+use lbench_json::put_real;
+use lbench_times::Series;
+use lbench_times::Timing;
+
+fn put_words(d: &mut Doc, parent: usize, name: &[u8], words: &[u8]) uses alloc {
+    let n = cert_value::string(&mut d,&words);
+    cert_value::set(&mut d,parent,&name,n);
+}
+
+// What the two kinds have in common.
+fn put_conditions(d: &mut Doc, root: usize, rows: usize, clang: &[u8], flags: &List) uses alloc,env {
+    put_count(&mut d,root,b"pairs",lbench_times::PAIRS as u64);
+    put_count(&mut d,root,b"warmup_pairs",lbench_times::WARMUP_PAIRS as u64);
+    put_count(&mut d,root,b"rows",rows as u64);
+    put_words(&mut d,root,b"order",b"alternating-teacher-first");
+    put_words(&mut d,root,b"clock",b"monotonic");
+    put_words(&mut d,root,b"clang",&clang);
+    lbench_json::put_list(&mut d,root,b"flags",&flags);
+    let arch = lbench_native::arch();
+    put_words(&mut d,root,b"arch",&arch);
+    let os = lbench_native::os();
+    put_words(&mut d,root,b"os",&os);
+}
+
+pub fn put_pairs(d: &mut Doc, root: usize, pairs: &[u64]) uses alloc {
+    let list = cert_value::array(&mut d);
+    let mut i = 0usize;
+    while i+1 < pairs.len() {
+        let pair = cert_value::array(&mut d);
+        let a = lbench_json::count(&mut d,pairs[i]);
+        cert_value::push(&mut d,pair,a);
+        let b = lbench_json::count(&mut d,pairs[i+1]);
+        cert_value::push(&mut d,pair,b);
+        cert_value::push(&mut d,list,pair);
+        i += 2;
+    }
+    cert_value::set(&mut d,root,b"paired_batch_ns",list);
+}
+
+pub fn put_timing(d: &mut Doc, t: &Timing, flags: &List) -> usize uses alloc,env {
+    let root = cert_value::table(&mut d);
+    put_real(&mut d,root,b"teacher_ns",t.teacher);
+    put_real(&mut d,root,b"candidate_ns",t.candidate);
+    put_real(&mut d,root,b"speedup",t.speedup);
+    put_pairs(&mut d,root,&t.pairs);
+    put_count(&mut d,root,b"repeats",t.repeats);
+    put_count(&mut d,root,b"calls_per_batch",t.calls);
+    put_words(&mut d,root,b"measurement",b"batch-throughput");
+    put_conditions(&mut d,root,t.rows,&t.clang,&flags);
+    root
+}
+
+pub fn put_series(d: &mut Doc, s: &Series, flags: &List) -> usize uses alloc,env {
+    let root = cert_value::table(&mut d);
+    put_real(&mut d,root,b"teacher_ns",s.teacher);
+    put_real(&mut d,root,b"candidate_ns",s.candidate);
+    put_real(&mut d,root,b"speedup",s.speedup);
+    let list = cert_value::array(&mut d);
+    for i in 0usize..s.repeats.len() {
+        let one = cert_value::table(&mut d);
+        put_real(&mut d,one,b"teacher_ns",s.teachers[i]);
+        put_real(&mut d,one,b"candidate_ns",s.candidates[i]);
+        put_count(&mut d,one,b"repeats",s.repeats[i]);
+        put_real(&mut d,one,b"speedup",s.speedups[i]);
+        cert_value::push(&mut d,list,one);
+    }
+    cert_value::set(&mut d,root,b"per_input",list);
+    put_words(&mut d,root,b"measurement",b"mean-of-input-medians");
+    put_conditions(&mut d,root,s.repeats.len(),&s.clang,&flags);
+    root
+}

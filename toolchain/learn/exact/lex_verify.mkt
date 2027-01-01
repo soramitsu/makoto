@@ -1,0 +1,71 @@
+// Check the emitted function on the original typed table. Every row is
+// distinct, including holdout rows and those moved into training. The
+// interpreter supplies the observed answer independently of the fitter.
+use image::Image;
+use leval_table::Examples;
+use leval_cells::Cells;
+use lex_observed::Fit;
+use models::Node;
+use models::Term;
+use search::Candidate;
+use cert_text::put;
+
+fn shape(f: &leval_execute::Function, e: &Examples) -> bool {
+    if f.inputs.len() != e.width || f.outputs.len() != e.outputs { return false; }
+    for i in 0usize..e.width { if f.inputs[i] != e.inputs[i] { return false; } }
+    for i in 0usize..e.outputs { if f.outputs[i] != e.output { return false; } }
+    true
+}
+
+fn number(c: &Cells, i: usize) -> BigInt {
+    leval_types::big(&c.text[leval_cells::start(&c,i)..leval_cells::end(&c,i)])
+}
+
+// Compare against the clamped predictions even when an error budget
+// permits the fitted model to disagree with a training label.
+fn agrees(e: &Examples, answers: &Cells, fit: &Fit, nodes: &[Node], terms: &[Term],
+          choices: &[Candidate]) -> bool uses alloc {
+    if leval_cells::count(&answers) != e.count*e.outputs { return false; }
+    let mut x: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut x,e.width) { return false; }
+    for i in 0usize..e.width { vec_push(&mut x,0); }
+    for row in 0usize..e.count {
+        for j in 0usize..e.width { x[j] = number(&e.rows,row*e.width+j); }
+        for k in 0usize..e.outputs {
+            let candidate = choices[k];
+            let prediction = match models::predict(&nodes,&terms,candidate.root,&x) {
+                Some(value) => value,
+                None => { return false; },
+            };
+            let axis = fit.bounds[k];
+            if domain::clamp(&axis,prediction) != number(&answers,row*e.outputs+k) { return false; }
+        }
+    }
+    true
+}
+
+// The caller has compiled the new standalone library and checked its Core.
+pub fn run(p: &Image, name: &[u8], e: &Examples, fit: &Fit,
+           nodes: &[Node], terms: &[Term], choices: &[Candidate], problem: &mut Vec<u8>)
+        -> bool uses alloc,io {
+    if e.width == 0 || e.width > leval_table::MAX_INPUTS || e.inputs.len() != e.width
+        || e.outputs == 0 || e.outputs > leval_table::MAX_OUTPUTS || e.outputs != choices.len()
+        || e.outputs != fit.bounds.len() || e.count == 0 || e.count > 65536
+        || leval_cells::count(&e.rows) != e.count*e.width {
+        put(&mut problem,b"invalid dimensions for the learned function");
+        return false;
+    }
+    let mut f = leval_execute::function();
+    if !leval_execute::find(&p,&name,&mut f,&mut problem) { return false; }
+    if !shape(&f,&e) {
+        put(&mut problem,b"the edit changed the target's signature");
+        return false;
+    }
+    let mut answers = leval_cells::cells();
+    if !leval_execute::run(&p,&f,&name,&e.rows,&mut answers,&mut problem) { return false; }
+    if !agrees(&e,&answers,&fit,&nodes,&terms,&choices) {
+        put(&mut problem,b"emitted code disagrees with the fitted model");
+        return false;
+    }
+    true
+}

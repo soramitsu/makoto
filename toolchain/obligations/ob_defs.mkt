@@ -226,25 +226,31 @@ pub fn ready_order(w: &mut World, rows: &Rows, what: &[u8]) -> Option<Vec<u64>> 
 // Dependencies of spec functions, through types and predicates as well.
 struct Reach { seen: Vec<bool>, pending: Vec<u64> }
 
-fn reach_type(p: &Image, r: &mut Reach, ty: u64, fuel: usize) uses alloc decreases fuel {
-    if fuel == 0 { return; }
-    let k = tag(&p,ty);
-    let v = payload(&p,ty);
-    if k == TY_STRUCT || k == TY_ENUM || k == TY_REFINED {
-        if v < r.seen.len() as u64 && !r.seen[v as usize] {
-            r.seen[v as usize] = true;
-            push(&mut r.pending,v);
-        }
-        return;
+// The parts of a map are visited from left to right. A dependency that is
+// left out would put a definition before the ones that it needs, so nothing
+// bounds the nesting.
+fn reach_type(p: &Image, r: &mut Reach, ty: u64) uses alloc {
+    let mut open: Vec<u64> = vec_new();
+    let mut waiting = 0usize;
+    let mut at = ty;
+    while at != 0 {
+        let k = tag(&p,at);
+        let v = payload(&p,at);
+        let mut next = 0u64;
+        if k == TY_STRUCT || k == TY_ENUM || k == TY_REFINED {
+            if v < r.seen.len() as u64 && !r.seen[v as usize] {
+                r.seen[v as usize] = true;
+                push(&mut r.pending,v);
+            }
+        } else if k == TY_MATHMAP {
+            let second = get(&p,v,MAPTY_1);
+            if waiting == open.len() { push(&mut open,second); } else { open[waiting] = second; }
+            waiting += 1;
+            next = get(&p,v,MAPTY_0);
+        } else if k != TY_MUTEX && k != TY_ATOMIC && k != TY_TASK { next = core_types::ty_child(&p,at); }
+        if next == 0 && waiting > 0 { waiting -= 1; next = open[waiting]; }
+        at = next;
     }
-    if k == TY_MUTEX || k == TY_ATOMIC || k == TY_TASK { return; }
-    if k == TY_MATHMAP {
-        reach_type(&p,&mut r,get(&p,v,MAPTY_0),fuel-1);
-        reach_type(&p,&mut r,get(&p,v,MAPTY_1),fuel-1);
-        return;
-    }
-    let inner = core_types::ty_child(&p,ty);
-    if inner != 0 { reach_type(&p,&mut r,inner,fuel-1); }
 }
 
 // `own` is the function whose direct calls are recursion, plus one.
@@ -254,14 +260,14 @@ fn reach_expression(p: &Image, r: &mut Reach, e: u64, own: u64, out: &mut Rows) 
     let mut binders: Vec<u64> = vec_new();
     core_types::spec_binders(&p,e,&mut binders);
     for i in 0usize..nodes.len() {
-        reach_type(&p,&mut r,get(&p,nodes[i],SPEC_TY),FUEL);
+        reach_type(&p,&mut r,get(&p,nodes[i],SPEC_TY));
         let node = get(&p,nodes[i],SPEC_KIND);
         if tag(&p,node) == SPECKIND_CALL {
             let f = get(&p,payload(&p,node),SPECCALL_0);
             if f+1 != own { add_open(&mut out,f); }
         }
     }
-    for i in 0usize..binders.len() { reach_type(&p,&mut r,get(&p,binders[i],BINDER_TY),FUEL); }
+    for i in 0usize..binders.len() { reach_type(&p,&mut r,get(&p,binders[i],BINDER_TY)); }
 }
 
 pub fn spec_rows(w: &World) -> Rows uses alloc {
@@ -278,9 +284,9 @@ pub fn spec_rows(w: &World) -> Rows uses alloc {
         let locals = get(&w.p,f,SPECFN_LOCALS);
         for k in 0usize..len(&w.p,params) {
             let d = item(&w.p,params,k);
-            if d < len(&w.p,locals) as u64 { reach_type(&w.p,&mut r,get(&w.p,item(&w.p,locals,d as usize),LOCALDECL_TY),FUEL); }
+            if d < len(&w.p,locals) as u64 { reach_type(&w.p,&mut r,get(&w.p,item(&w.p,locals,d as usize),LOCALDECL_TY)); }
         }
-        reach_type(&w.p,&mut r,get(&w.p,f,SPECFN_RET),FUEL);
+        reach_type(&w.p,&mut r,get(&w.p,f,SPECFN_RET));
         let needs = get(&w.p,f,SPECFN_REQUIRES);
         for k in 0usize..len(&w.p,needs) { reach_expression(&w.p,&mut r,get(&w.p,item(&w.p,needs,k),CLAUSE_PROP),0,&mut out); }
         let steps = get(&w.p,f,SPECFN_DECREASES);
@@ -294,15 +300,15 @@ pub fn spec_rows(w: &World) -> Rows uses alloc {
             let def = core_types::type_def(&w.p,id);
             let body = payload(&w.p,def);
             if tag(&w.p,def) == TYPEDEF_REFINE {
-                reach_type(&w.p,&mut r,get(&w.p,body,REFINEDEF_BASE),FUEL);
+                reach_type(&w.p,&mut r,get(&w.p,body,REFINEDEF_BASE));
                 reach_expression(&w.p,&mut r,get(&w.p,body,REFINEDEF_PRED),0,&mut out);
             } else if tag(&w.p,def) == TYPEDEF_STRUCT {
                 let fields = get(&w.p,body,STRUCTDEF_FIELDS);
-                for k in 0usize..len(&w.p,fields) { reach_type(&w.p,&mut r,get(&w.p,item(&w.p,fields,k),FIELDDEF_TY),FUEL); }
+                for k in 0usize..len(&w.p,fields) { reach_type(&w.p,&mut r,get(&w.p,item(&w.p,fields,k),FIELDDEF_TY)); }
             } else {
                 for v in 0usize..len(&w.p,get(&w.p,body,ENUMDEF_VARIANTS)) {
                     let parts = core_types::payload_list(&w.p,body,v as u64);
-                    for k in 0usize..len(&w.p,parts) { reach_type(&w.p,&mut r,item(&w.p,parts,k),FUEL); }
+                    for k in 0usize..len(&w.p,parts) { reach_type(&w.p,&mut r,item(&w.p,parts,k)); }
                 }
             }
         }

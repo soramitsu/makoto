@@ -112,7 +112,7 @@ table_controls() (
     stage_lean_module SearchExecution body
     echo "Checked hash, equality, first-match lookup and allocation replies. Rejected four changed loops and proved their counterexamples."
     rejected=$(project_table --updates)
-    [[ $rejected =~ ^[0-9]+$ ]]
+    [[ $rejected =~ ^[0-9]+$ ]] || exit 1
     stage_lean_module TableUpdates "$here/TableUpdates.lean.inc"
     echo "Checked the table view, writes, refusals and restored reads. Rejected $rejected changes to eight table functions."
     bash "$here/demo_projection/check.sh" --history "$work" --module DemoTable > body

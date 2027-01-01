@@ -11,7 +11,7 @@ Put the [pinned Lean](../../../lean/lean-toolchain), `leanchecker`, `xxd`
 and a C11 compiler named `cc` on the tool path. From the repository root run
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/native/windows/provider_cases/test.sh
 ```
 

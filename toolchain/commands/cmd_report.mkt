@@ -15,11 +15,20 @@ pub struct Reporter {
     // Errors so far, and the code and message of the first.
     pub errors: usize, pub first: Vec<u8>,
     // A tool or a file that the command needs was missing.
-    pub missing: bool
+    pub missing: bool,
+    // While `compat` reads one of its two inputs, the start of every message.
+    pub input: Vec<u8>
 }
 
 pub fn reporter(json: bool, classroom: bool) -> Reporter uses alloc {
-    Reporter { json: json, json_on_errors: false, quiet: false, classroom: classroom, errors: 0, first: vec_new(), missing: false }
+    Reporter { json: json, json_on_errors: false, quiet: false, classroom: classroom, errors: 0, first: vec_new(), missing: false, input: vec_new() }
+}
+
+// Why host::publish or host::publish_below did not write a file. Both answer
+// -22 when something else than a file has the name.
+pub fn unwritten(code: i64) -> Vec<u8> uses alloc,env {
+    if code == -22 { return cert_text::copy(b"expected a regular output file"); }
+    host::message(code)
 }
 
 fn line(r: &Reporter, words: &[u8]) uses io {
@@ -110,7 +119,29 @@ pub fn explain(from: &Diagnostics, i: usize, lesson: &[u8]) -> Diagnostics uses 
     one
 }
 
+// The diagnostics of an input of `compat` under one code.
+fn framed(r: &mut Reporter, from: &Diagnostics) -> Diagnostics uses alloc {
+    let mut out = diag::diagnostics();
+    for i in 0usize..diag::count(&from) {
+        let code = cert_report::code(&from,i);
+        let message = cert_report::message(&from,i);
+        if is_missing(&code) { r.missing = true; }
+        let mut words = cert_text::copy(&r.input);
+        let rest = cert_text::fill(b"[{}] {}",&code,&message,b"");
+        put(&mut words,&rest);
+        diag::begin(&mut out,diag::severity(&from,i),b"K0010",diag::place(&from,i),&words);
+        diag::copy_parts(&mut out,&from,i);
+    }
+    out
+}
+
 pub fn diagnostics(r: &mut Reporter, list: &Diagnostics, files: &Sources) uses alloc,io {
+    if r.input.len() == 0 { shown(&mut r,&list,&files); return; }
+    let own = framed(&mut r,&list);
+    shown(&mut r,&own,&files);
+}
+
+fn shown(r: &mut Reporter, list: &Diagnostics, files: &Sources) uses alloc,io {
     let count = diag::count(&list);
     let mut i = 0usize;
     while i < count decreases count-i {

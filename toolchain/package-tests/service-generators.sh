@@ -1,12 +1,15 @@
 # Two generators as native programs. The digests of their files are those that
 # the original generators gave. They refuse arguments and inputs that are
-# not what they expect, and leave no output then.
+# not what they expect, and leave no output then. They use modules of std that
+# are newer than the reference program, so service-generators.txt has no line
+# of it: what each run does is stated here.
 . "$here/lib.sh"
-start() { # EXAMPLE
+start() { # EXAMPLE PROGRAM
     copy "$root/examples/$1" program
     chmod -R u+w program
-    json --package program build
-    brief
+    "$tool" --message-format json --package program build > said 2>&1 || { cat said >&2; exit 1; }
+    must test -x "$2"
+    note "$1 is built"
 }
 gives() { # yes|no ARGUMENT ...
     want=$1
@@ -20,8 +23,8 @@ gives() { # yes|no ARGUMENT ...
 }
 sum() { must test "$(sha < "$1")" = "$2"; note "$1 has its digest"; }
 
-start metal-map/data
 binary=$work/program/target/debug/pixel_data
+start metal-map/data "$binary"
 pixels() {
     sum 'nested/data set/pixels.bin' 3498910cf39f146430cccf9c139644622ff9d0028570ff2e24739475f35180b6
     sum 'nested/data set/expected.bin' 5e7e317982117ec3e50fa72cd33a1987780ea17e22363537308d3040d0da7bb2
@@ -38,8 +41,8 @@ gives no 'nested/data set/pixels.bin'
 pixels
 
 rm -rf program
-start learn-function-table/fixture
 binary=$work/program/target/debug/graph_fixture
+start learn-function-table/fixture "$binary"
 graph=examples/learn-function-graph
 copy "$root/$graph" $graph
 chmod -R u+w $graph

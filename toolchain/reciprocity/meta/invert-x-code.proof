@@ -1,0 +1,62 @@
+; Positive and negative recursive outcomes are separate. Exhaustion
+; has neither outcome, so it cannot enter the fallback continuation.
+(type XzCall (-> BiI McFlag SzPositive))
+(type XzWhile (-> MsWord MsWord RwAddr BiI Prop))
+(def XzTry (-> XzCall MsWord MsWord BiI BiI CxCmd CxCmd CxCmd)
+  (fn rec XzCall a MsWord v MsWord depth BiI tries BiI yes CxCmd no CxCmd
+      h RwAddr b BiI ok CxEnd fail CxFail trap Prop
+    (Or (SzPass (rec tries McYes) a v depth yes h b ok fail trap)
+        (SzPass (rec tries McNo) a v depth no h b ok fail trap))))
+; A false return breaks with x unchanged. Only a true return reads
+; the first fields in the heap produced by the recursive call.
+(def XzTurn (-> BiI BiI JwIndex JzAddr JzSize BiI XzCall BiI BiI MsWord XzWhile
+                MsWord MsWord CxCmd)
+  (fn inc BiI dec BiI idx JwIndex addr JzAddr len JzSize max BiI rec XzCall
+      depth BiI tries BiI root MsWord P XzWhile x MsWord y MsWord
+    (let stop (CxSome x)
+    (let move (XzPair Pk1 idx addr len max x y
+          (fn l MsWord r MsWord H RwAddr m BiI (XzNeed (P l r H m) H m)))
+    (let arg (fn a MsWord v MsWord
+          (CxAdd max depth inc (fn i BiI
+            (CxSub max tries dec (fn j BiI (XzTry rec a v i j move stop))))))
+      (CxIf (McWordEq x root) stop (XzPair Pk2 idx addr len max x y arg)))))))
+; Only the final left register is tested. No right-register test
+; or APP guard is added inside this second loop.
+(def XzPass (-> BiI BiI JwIndex JzAddr JzSize BiI XzCall BiI BiI MsWord
+              MsWord MsWord RwAddr BiI RwAddr BiI MsWord Prop)
+  (fn inc BiI dec BiI idx JwIndex addr JzAddr len JzSize max BiI rec XzCall
+      depth BiI tries BiI root MsWord a MsWord v MsWord h RwAddr b BiI G RwAddr n BiI u MsWord
+    (Pi P XzWhile (-> (Pi x MsWord y MsWord H RwAddr m BiI
+      (-> (CxOk (XzTurn inc dec idx addr len max rec depth tries root P x y) H m (CxExit G n u))
+          (P x y H m))) (P a v h b)))))
+
+; Run the paired scan, then restart from the original operands if
+; it found a common register. Both fallthroughs receive the current
+; heap and budget. Returning false from the child need not undo writes.
+(def XzSpec (-> BiI BiI BiI BiI BiI BiI RwAddr JwIndex JzAddr JzSize BiI XzCall
+               BiI BiI MsWord MsWord CxCmd CxCmd CxCmd)
+  (fn start BiI limit BiI left BiI right BiI inc BiI dec BiI
+      word RwAddr idx JwIndex addr JzAddr len JzSize max BiI rec XzCall
+      depth BiI tries BiI a MsWord v MsWord done CxCmd next CxCmd
+      h RwAddr b BiI ok CxEnd fail CxFail trap Prop
+    (let check (fn s MsWord u MsWord (CxIf (McWordEq u s) done next))
+    (let args (fn s MsWord
+          (JzBind (JzSend (XzPass inc dec idx addr len max rec depth tries s a v)) (check s)))
+      (Pi R Prop (-> (Pi s MsWord t MsWord
+        (-> (XzScan start limit left right word idx addr len max h b a v s t)
+            (CxIf (McWordEq s t) (args s) next h b ok fail trap) R)) R))))))
+(def XxSpec (-> RwAddr JwIndex JzAddr JzSize BiI XzCall BiI BiI MsWord MsWord CxCmd CxCmd CxCmd)
+  (XzSpec XxStart XxLimit XxLeft XxRight XxDepth XxTries))
+
+; Check the two loop constants, both APP tests and the independent
+; increments for depth and the decreasing speculation count.
+(thm XzCode
+  (Pi word RwAddr idx JwIndex addr JzAddr len JzSize max BiI rec XzCall
+      depth BiI tries BiI a MsWord v MsWord done CxCmd next CxCmd h RwAddr b BiI ok CxEnd
+      (-> (CxOk (XxSpec word idx addr len max rec depth tries a v done next) h b ok)
+          (CxOk (XzSpec BiZ Pk16 Pk10 Pk10 Pk1 Pk1
+                  word idx addr len max rec depth tries a v done next) h b ok)))
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI rec XzCall
+      depth BiI tries BiI a MsWord v MsWord done CxCmd next CxCmd h RwAddr b BiI ok CxEnd
+    (fn run (CxOk (XxSpec word idx addr len max rec depth tries a v done next) h b ok)
+      run)))

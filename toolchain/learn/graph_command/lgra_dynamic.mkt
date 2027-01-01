@@ -1,0 +1,325 @@
+// The features of a sequence, a rooted graph or a tree of records as source
+// text: statements for the used columns and one expression for each column.
+//
+// The text is that of the reference with its line breaks and indentation,
+// because the size of a candidate counts them. learn/dynamic/columns and
+// learn/records/emit compute the same features in a layout of their own.
+use branches::Schema;
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entry;
+use cert_text::push;
+use cert_text::put;
+use element::Kind;
+use lgra_text::Env;
+use lgra_text::define;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::set;
+use lgra_text::text;
+
+pub struct Columns { pub code: Vec<u8>, pub values: List }
+
+fn columns() -> Columns uses alloc {
+    let values = cert_text::list();
+    Columns { code: vec_new(), values: values }
+}
+
+fn add(c: &mut Columns, e: &Env, template: &[u8]) uses alloc {
+    let value = text(&e,&template);
+    push(&mut c.values,&value);
+}
+
+fn set_signed(e: &mut Env, name: &[u8], x: i64) uses alloc {
+    let mut digits: Vec<u8> = vec_new();
+    cert_text::signed(&mut digits,x);
+    set(&mut e,&name,&digits);
+}
+
+fn element_text(k: Kind) -> Vec<u8> uses alloc {
+    if k.boolean { return copy(b"(if @x[@j] { 1i64 } else { 0i64 })"); }
+    copy(b"(@x[@j] as i64)")
+}
+
+// An element of the column x, at the index that the template names.
+fn at(e: &Env, k: Kind, index: &[u8]) -> Vec<u8> uses alloc {
+    let mut l = env();
+    let x = text(&e,b"@x");
+    let j = text(&e,&index);
+    set(&mut l,b"x",&x);
+    set(&mut l,b"j",&j);
+    let template = element_text(k);
+    text(&l,&template)
+}
+
+fn put_end(c: &mut Columns, e: &mut Env, k: Kind, index: &[u8]) uses alloc {
+    let value = at(&e,k,&index);
+    set(&mut e,b"y",&value);
+    add(&mut c,&e,b"(if @x.len() == 0 { 0i64 } else { @y })");
+}
+
+// A count of adjacent pairs, by the comparison of its fold.
+fn put_pair(updates: &mut Vec<u8>, e: &mut Env, fold: usize) uses alloc {
+    let sign = cert_text::word(b"< > != == <= >=",fold);
+    set(&mut e,b"o",&sign);
+    line(&mut updates,&e,b"if @i > 0 && @q @o @v { @a = @a + 1; }");
+}
+
+// The longest run. A first element equal to the initial previous value
+// extends the run of no elements, which also gives one.
+fn put_run(code: &mut Vec<u8>, invariants: &mut Vec<u8>, updates: &mut Vec<u8>, e: &mut Env, equal: bool) uses alloc {
+    define(&mut e,b"r=@arun");
+    line(&mut code,&e,b"let mut @r = 0i32;");
+    line(&mut invariants,&e,b"invariant 0 <= @r <= @i");
+    if equal { define(&mut e,b"o=@v == @q;y=1"); } else { define(&mut e,b"o=@v != 0;y=0"); }
+    line(&mut updates,&e,b"if @o { @r = @r + 1; } else { @r = @y; }
+                         if @r > @a { @a = @r; }");
+}
+
+/// Columns of learn/dynamic/layout for the slice or vector `x`, with or
+/// without the ordered folds, as `used` has one flag for each. `direct`
+/// leaves out the guard, where the teacher has the same contract.
+pub fn sequence(k: Kind, x: &[u8], p: &[u8], used: &[bool], teacher: &[u8], direct: bool) -> Columns uses alloc {
+    let mut c = columns();
+    let mut e = env();
+    set(&mut e,b"x",&x);
+    set(&mut e,b"p",&p);
+    set(&mut e,b"t",&teacher);
+    define(&mut e,b"i=@pi;v=@pv;q=@pprev");
+    set_signed(&mut e,b"l",k.low);
+    set_signed(&mut e,b"h",k.high);
+    if !direct { line(&mut c.code,&e,b"if @x.len() > 4096 { return @t(&@x); }"); }
+    add(&mut c,&e,b"(@x.len() as i64)");
+    put_end(&mut c,&mut e,k,b"0");
+    put_end(&mut c,&mut e,k,b"@x.len() - 1");
+    let first = entry(&c.values,1);
+    set(&mut e,b"g",&first);
+    let mut invariants: Vec<u8> = vec_new();
+    let mut updates: Vec<u8> = vec_new();
+    let mut previous = false;
+    let folds = layout::width(k,false,false);
+    for j in 3usize..used.len() {
+        lgra_text::set_number(&mut e,b"n",j);
+        define(&mut e,b"a=@pf@n");
+        if j < 5 { add(&mut c,&e,b"@a"); } else { add(&mut c,&e,b"(@a as i64)"); }
+        if !used[j] { continue; }
+        if j < 5 {
+            line(&mut c.code,&e,b"let mut @a = @g;");
+            line(&mut invariants,&e,b"invariant @l <= @a <= @h");
+            if j == 3 { line(&mut updates,&e,b"if @v < @a { @a = @v; }"); }
+            else { line(&mut updates,&e,b"if @v > @a { @a = @v; }"); }
+            continue;
+        }
+        line(&mut c.code,&e,b"let mut @a = 0i32;");
+        if j > 5 && j < folds {
+            line(&mut invariants,&e,b"invariant @i * (@l) <= @a <= @i * @h");
+            line(&mut updates,&e,b"@a = @a + (@v as i32);");
+            continue;
+        }
+        line(&mut invariants,&e,b"invariant 0 <= @a <= @i");
+        if j == 5 { line(&mut updates,&e,b"if @v != 0 { @a = @a + 1; }"); continue; }
+        let fold = j-folds;
+        if fold != 7 { previous = true; }
+        if fold < 6 { put_pair(&mut updates,&mut e,fold); }
+        else if fold == 6 { line(&mut updates,&e,b"if @q == 0 && @v != 0 { @a = @a + 1; }"); }
+        else { put_run(&mut c.code,&mut invariants,&mut updates,&mut e,fold == 8); }
+    }
+    if previous {
+        line(&mut c.code,&e,b"let mut @q = 0i64;");
+        line(&mut updates,&e,b"@q = @v;");
+    }
+    if updates.len() == 0 { return c; }
+    let read = at(&e,k,b"@i");
+    set(&mut e,b"y",&read);
+    set(&mut e,b"m",&invariants);
+    set(&mut e,b"u",&updates);
+    line(&mut c.code,&e,b"let mut @i: usize = 0;
+            while @i < @x.len()
+                invariant @i <= @x.len()
+                @m
+                decreases @x.len() - @i
+            {
+                let @v = @y;
+                @u
+                @i = @i + 1;
+            }");
+    c
+}
+
+// The test of a message, and the message itself.
+fn put_message(updates: &mut Vec<u8>, e: &mut Env, k: Kind, j: usize) uses alloc {
+    if j == 3 || j == 6 { define(&mut e,b"o=@u == @r"); }
+    else if j == 4 || j == 7 { define(&mut e,b"o=@v == @r"); }
+    else { define(&mut e,b"o=@u == @r && @v == @r"); }
+    set(&mut e,b"y",b"1i32");
+    if j > 5 {
+        let mut value = at(&e,k,b"@u as usize");
+        if j == 6 {
+            let other = at(&e,k,b"@v as usize");
+            cert_text::reset(&mut value,&other);
+        }
+        let sent = cert_text::fill(b"({} as i32)",&value,b"",b"");
+        set(&mut e,b"y",&sent);
+    }
+    line(&mut updates,&e,b"if @o { @a = @a + @y; }");
+}
+
+/// Columns of a directed multigraph. `names` are the node values, sources,
+/// destinations and the root. With `fused` one running sum stands for all
+/// used reductions, and the later ones are zero.
+pub fn graph(k: Kind, names: &List, p: &[u8], used: &[bool], teacher: &[u8], fused: bool) -> Columns uses alloc {
+    let mut c = columns();
+    let mut e = env();
+    let nodes = entry(&names,0);
+    let src = entry(&names,1);
+    let dst = entry(&names,2);
+    let root = entry(&names,3);
+    set(&mut e,b"x",&nodes);
+    set(&mut e,b"s",&src);
+    set(&mut e,b"d",&dst);
+    set(&mut e,b"r",&root);
+    set(&mut e,b"t",&teacher);
+    set(&mut e,b"p",&p);
+    define(&mut e,b"i=@pi;u=@pu;v=@pv");
+    define(&mut e,b"f=return @t(&@x, &@s, &@d, @r)");
+    line(&mut c.code,&e,b"if @x.len() > 4096 || @s.len() > 4096
+        || @s.len() != @d.len() || (@r as usize) >= @x.len() { @f; }");
+    add(&mut c,&e,b"(@x.len() as i64)");
+    add(&mut c,&e,b"(@s.len() as i64)");
+    let value = at(&e,k,b"@r as usize");
+    push(&mut c.values,&value);
+    let mut invariants: Vec<u8> = vec_new();
+    let mut updates: Vec<u8> = vec_new();
+    let mut limit = 0i64;
+    for j in 3usize..used.len() {
+        lgra_text::set_number(&mut e,b"n",j);
+        if fused { define(&mut e,b"a=@ptotal"); } else { define(&mut e,b"a=@pf@n"); }
+        if fused && limit > 0 { push(&mut c.values,b"0i64"); } else { add(&mut c,&e,b"(@a as i64)"); }
+        if !used[j] { continue; }
+        if !fused || limit == 0 { line(&mut c.code,&e,b"let mut @a = 0i32;"); }
+        if fused { if j < 6 { limit += 1; } else { limit += k.high; } }
+        else if j < 6 { line(&mut invariants,&e,b"invariant 0 <= @a <= @i"); }
+        else {
+            set_signed(&mut e,b"l",k.low);
+            set_signed(&mut e,b"h",k.high);
+            line(&mut invariants,&e,b"invariant @i * (@l) <= @a <= @i * @h");
+        }
+        put_message(&mut updates,&mut e,k,j);
+    }
+    if fused {
+        set_signed(&mut e,b"l",limit);
+        line(&mut invariants,&e,b"invariant 0 <= @ptotal <= @i * @l");
+    }
+    set(&mut e,b"m",&invariants);
+    set(&mut e,b"y",&updates);
+    line(&mut c.code,&e,b"let mut @i: usize = 0;
+        while @i < @s.len()
+            invariant @i <= @s.len()
+            @m
+            decreases @s.len() - @i
+        {
+            let @u = @s[@i];
+            let @v = @d[@i];
+            if (@u as usize) >= @x.len() || (@v as usize) >= @x.len() { @f; }
+            @y
+            @i = @i + 1;
+        }");
+    c
+}
+
+fn field(s: &Schema, i: usize) -> Vec<u8> uses alloc {
+    let start = if i == 0 { 0usize } else { s.ends[i-1] };
+    copy(&s.names[start..s.ends[i]])
+}
+
+fn known(routes: &[u64], r: u64) -> bool {
+    for i in 0usize..routes.len() { if routes[i] == r { return true; } }
+    false
+}
+
+// One column. A value below an option is a variable that the walk sets.
+fn put_column(c: &mut Columns, body: &mut Vec<u8>, p: &[u8], used: &[bool], optional: bool, value: &[u8]) uses alloc {
+    if !optional { push(&mut c.values,&value); return; }
+    let j = cert_text::entries(&c.values);
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    set(&mut e,b"x",&value);
+    lgra_text::set_number(&mut e,b"j",j);
+    if used[j] {
+        line(&mut c.code,&e,b"let mut @pcolumn@j = 0i64;");
+        line(&mut body,&e,b"@pcolumn@j = @x;");
+    }
+    add(&mut c,&e,b"@pcolumn@j");
+}
+
+// The node at one route, then the nodes behind its links. `link` is the
+// expression that leads to it.
+fn node(c: &mut Columns, body: &mut Vec<u8>, s: &Schema, routes: &[u64], names: &Env, used: &[bool], direct: bool,
+        r: u64, link: &[u8], left: usize) uses alloc decreases left
+{
+    if left == 0 { return; }
+    let mut e = env();
+    let arg = text(&names,b"@a");
+    let teacher = text(&names,b"@t");
+    let p = text(&names,b"@p");
+    set(&mut e,b"a",&arg);
+    set(&mut e,b"t",&teacher);
+    set(&mut e,b"p",&p);
+    set(&mut e,b"l",&link);
+    if !known(&routes,r) {
+        // No row had this link. The model cannot see a subtree behind it.
+        if !direct { line(&mut body,&e,b"match @l { Some(_) => { return @t(&@a); } None => {} }"); }
+        return;
+    }
+    let optional = r != 1 || s.root == branches::OPTIONAL;
+    let mut here = copy(&link);
+    if optional {
+        lgra_text::set_number(&mut e,b"j",cert_text::entries(&c.values));
+        line(&mut body,&e,b"match @l { Some(@pnode@j) => {");
+        put_column(&mut c,&mut body,&p,&used,true,b"1i64");
+        let inner = text(&e,b"(*@pnode@j)");
+        cert_text::reset(&mut here,&inner);
+    }
+    set(&mut e,b"n",&here);
+    for i in 0usize..s.tags.len() {
+        if s.tags[i] == branches::LINK { continue; }
+        let name = field(&s,i);
+        set(&mut e,b"f",&name);
+        let mut value = text(&e,b"(@n.@f as i64)");
+        if s.tags[i] == branches::BOOL {
+            let flag = text(&e,b"(if @n.@f { 1i64 } else { 0i64 })");
+            cert_text::reset(&mut value,&flag);
+        }
+        put_column(&mut c,&mut body,&p,&used,optional,&value);
+    }
+    let mut child = 2*r;
+    for i in 0usize..s.tags.len() {
+        if s.tags[i] != branches::LINK { continue; }
+        let name = field(&s,i);
+        set(&mut e,b"f",&name);
+        let next = text(&e,b"@n.@f");
+        node(&mut c,&mut body,&s,&routes,&names,&used,direct,child,&next,left-1);
+        child += 1;
+    }
+    if optional { put(&mut body,b"} None => {} }\n"); }
+}
+
+/// Columns of a record with links, for the routes of learn/records/panel.
+pub fn record(s: &Schema, routes: &[u64], arg: &[u8], p: &[u8], used: &[bool], teacher: &[u8], direct: bool) -> Columns
+    uses alloc
+{
+    let mut c = columns();
+    let mut body: Vec<u8> = vec_new();
+    let mut e = env();
+    set(&mut e,b"a",&arg);
+    set(&mut e,b"t",&teacher);
+    set(&mut e,b"p",&p);
+    let mut root = copy(&arg);
+    if s.root == branches::BOXED {
+        let boxed = text(&e,b"(*@a)");
+        cert_text::reset(&mut root,&boxed);
+    }
+    node(&mut c,&mut body,&s,&routes,&e,&used,direct,1,&root,routes.len()+2);
+    put(&mut c.code,&body);
+    c
+}

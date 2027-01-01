@@ -1,0 +1,147 @@
+// `kamotsu learn --evaluate --item MODULE::FN (--input ROW | --inputs FILE)
+// [--as MODULE::FN [--model DIRECTORY] [--max-error N]]`: the exact results
+// of a checked function, and the errors of a learned one beside it.
+//
+// The package is loaded and proved first, so a function whose package does
+// not check has no results. The rows are read after the function is found,
+// because its types say what they mean. --model names another package with the
+// learned function. It is loaded without the options of the first one.
+use cert_text::entry;
+use cert_text::put;
+use cert_value::find;
+use cmd_flags::Flags;
+use cmd_report::Reporter;
+use dr_load::Package;
+use leval_cells::Cells;
+use leval_execute::Function;
+use leval_options::Options;
+use src_object::Object;
+
+const REFUSED: [u8; 5] = b"K0603";
+
+fn refuse(r: &mut Reporter, why: &[u8]) -> i32 uses alloc,io { cmd_report::refuse(&mut r,&REFUSED,&why); 1 }
+
+// Load a package and prove all that it promises.
+fn checked(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> Option<Package> uses alloc,env,fs,io,time {
+    let o = cmd_approval::operation(b"learn",cmd_inputs::ANY,false);
+    let mut unused = cmd_history::start(&root,false);
+    let p = dr_load::load(&mut r,&root,&f,&o,false,&carried,&mut unused)?;
+    let s = dr_stage::stages(&carried);
+    let dir = dr_prove::prepare(&mut r,&p);
+    if dir.len() == 0 { return None; }
+    let code = dr_prove::compile(&mut r,&p,&s,&dir,&root);
+    dr_stage::remove(&dir);
+    if code != 0 { return None; }
+    Some(p)
+}
+
+// A function, its results and where it came from.
+struct Side { f: Function, answers: Cells, origin: leval_report::Origin }
+
+fn side() -> Side uses alloc {
+    Side { f: leval_execute::function(), answers: leval_cells::cells(),
+        origin: leval_report::Origin { item: vec_new(), sources: vec_new(), review: vec_new() } }
+}
+
+fn origin(p: &Package, name: &[u8], o: &mut leval_report::Origin) uses alloc {
+    let sources = cert_value::text(&p.k,find(&p.k,p.table,b"tree"));
+    let review = rel_review::candidate(&p.k,p.table);
+    put(&mut o.item,&name);
+    put(&mut o.sources,&sources);
+    put(&mut o.review,&review);
+}
+
+fn read_rows(f: &Flags, o: &Options, types: &[u64], rows: &mut Cells, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    if o.input != 0 {
+        let text = entry(&f.rest,o.input);
+        return leval_rows::input(&text,&types,&mut rows,&mut problem);
+    }
+    let path = entry(&f.rest,o.inputs);
+    leval_rows::inputs(&path,&types,&mut rows,&mut problem)
+}
+
+// Find the original and run it on all rows. They have its types.
+fn first(p: &Package, f: &Flags, o: &Options, name: &[u8], rows: &mut Cells, s: &mut Side, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,io {
+    let i = match dr_build::image_of(&p.core) { Some(made) => made, None => { put(&mut problem,b"cannot read the checked program"); return false; }, };
+    if !leval_execute::find(&i,&name,&mut s.f,&mut problem) { return false; }
+    if !read_rows(&f,&o,&s.f.inputs,&mut rows,&mut problem) { return false; }
+    origin(&p,&name,&mut s.origin);
+    leval_execute::run(&i,&s.f,&name,&rows,&mut s.answers,&mut problem)
+}
+
+fn same(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn second(p: &Package, original: &Side, name: &[u8], rows: &Cells, s: &mut Side, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let i = match dr_build::image_of(&p.core) { Some(made) => made, None => { put(&mut problem,b"cannot read the checked program"); return false; }, };
+    if !leval_execute::find(&i,&name,&mut s.f,&mut problem) { return false; }
+    if !same(&original.f.inputs,&s.f.inputs) || !same(&original.f.outputs,&s.f.outputs) {
+        let words = cert_text::fill(b"{} and {} need matching input and output coordinates",&original.origin.item,&name,b"");
+        put(&mut problem,&words);
+        return false;
+    }
+    origin(&p,&name,&mut s.origin);
+    leval_execute::run(&i,&s.f,&name,&rows,&mut s.answers,&mut problem)
+}
+
+fn tell_results(r: &mut Reporter, name: &[u8], s: &Side, rows: &Cells) uses alloc,io {
+    if !r.json {
+        let words = leval_report::results(&name,&s.f,&rows,&s.answers);
+        cmd_report::text(&r,&words);
+        return;
+    }
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    let report = leval_report::report(&mut d,t,&s.f,&s.origin);
+    leval_report::add_results(&mut d,report,&s.f,&rows,&s.answers);
+    cmd_report::record(&r,b"learn",&mut d,t);
+}
+
+// The exit status: a comparison that exceeds --max-error is refused after it
+// has been shown.
+fn tell_differences(r: &mut Reporter, o: &Options, a: &Side, b: &Side, rows: &Cells) -> i32 uses alloc,io {
+    let s = leval_report::compare(&a.answers,&b.answers,a.f.outputs.len());
+    let n = leval_cells::count(&rows)/a.f.inputs.len();
+    let met = !o.bounded || leval_types::compare(&s.most,&o.limit) <= 0;
+    if r.json {
+        let mut d = cert_value::new();
+        let t = cert_value::table(&mut d);
+        let report = leval_report::report(&mut d,t,&a.f,&a.origin);
+        leval_report::add_differences(&mut d,report,&a.f,&rows,&a.answers,&b.answers,&s,&b.origin);
+        leval_report::add_summary(&mut d,report,n,&s,&o.limit,met);
+        cmd_report::record(&r,b"learn",&mut d,t);
+    } else {
+        let words = leval_report::differences(&a.f,&rows,&a.answers,&b.answers,&s);
+        cmd_report::text(&r,&words);
+    }
+    if met { return 0; }
+    let words = cert_text::fill(b"maximum error {} exceeds --max-error {}",&s.most,&o.limit,b"");
+    refuse(&mut r,&words)
+}
+
+/// `f.rest` has the arguments after `learn`, one of which is --evaluate.
+pub fn run(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let mut o = leval_options::options();
+    let mut problem: Vec<u8> = vec_new();
+    if !leval_options::read(&f.rest,&mut o,&mut problem) { cmd_help::usage(&problem); return 2; }
+    let p = match checked(&mut r,&root,&f,&carried) { Some(made) => made, None => { return 1; }, };
+    let mut rows = leval_cells::cells();
+    let mut original = side();
+    let name = entry(&f.rest,o.item);
+    if !first(&p,&f,&o,&name,&mut rows,&mut original,&mut problem) { return refuse(&mut r,&problem); }
+    if o.against == 0 { tell_results(&mut r,&name,&original,&rows); return 0; }
+    let other = entry(&f.rest,o.against);
+    let mut learned = side();
+    if o.model == 0 {
+        if !second(&p,&original,&other,&rows,&mut learned,&mut problem) { return refuse(&mut r,&problem); }
+        return tell_differences(&mut r,&o,&original,&learned,&rows);
+    }
+    let path = entry(&f.rest,o.model);
+    let plain = cmd_flags::flags();
+    let q = match checked(&mut r,&path,&plain,&carried) { Some(made) => made, None => { return 1; }, };
+    if !second(&q,&original,&other,&rows,&mut learned,&mut problem) { return refuse(&mut r,&problem); }
+    tell_differences(&mut r,&o,&original,&learned,&rows)
+}

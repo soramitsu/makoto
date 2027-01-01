@@ -43,7 +43,7 @@ and otherwise calls itself on `subrange(s, 0, last)` and adds `int(s[last])`.
 The verifier matches the exact validated Core tree, the declaration ID of the
 self-call, and the complete Ukehi-emitted definition. It checks the generated
 guard on **every** in-range element (`0 ≤ s[i] ≤ 2⁶⁴−1`), zero result outside
-the guard, and emitted measure `(len(s) + 1).toNat`. [Recursive schema recognition](../crates/ukehi/src/sum.rs)
+the guard, and emitted measure `(len(s) + 1).toNat`. [Recursive schema recognition](../toolchain/obligations/ob_schemas.mkt)
 
 This schema is total. On nonempty lists the prefix has one fewer element and
 inherits the element bounds. Induction on length identifies the result on the
@@ -73,7 +73,7 @@ The checker also admits interval measures with strict endpoint progress under th
 actual path predicates, scoped subtraction aliases, positive integer quotients
 with strict decrease, and strict list prefixes on nonempty inputs. Every
 recursive declaration in the regenerated base must pass both the Core and
-emitted-term checks. [Recursive admission](../crates/ukehi/src/countdown.rs)
+emitted-term checks. [Recursive admission](../toolchain/obligations/ob_schemas.mkt)
 
 The **linked countdown** in 0.2 admits a fold over a refined record with one
 owned link. Its second argument is an `Option<Box<R>>`. The first argument
@@ -91,7 +91,7 @@ one. For a present child, adding one to both depths preserves strict order.
 In both cases the current measure is nonnegative, so the single-component
 natural embedding preserves the decrease.
 
-[Admission](../crates/ukehi/src/countdown/linked.rs) checks the source field
+[Admission](../toolchain/obligations/ob_linked.mkt) checks the source field
 indices and the generated projections, binders, guard, helper, call and
 termination component. The nonnegative bound must be a positive conjunct
 under the reached option's own equality. Neither the domain nor the default
@@ -111,7 +111,7 @@ interpreting that value in the enclosing scope. The relational translation
 can expand only the outer application in the claim, keeping nested calls
 available for congruence. The pinned syntax
 checker limits a body to 128 nodes and depth 32. Expansion permits 12 nested
-calls, term depth 256 and 65,536 node visits per goal. [Definition unfolding](../crates/ukehi/src/unfold.rs)
+calls, term depth 256 and 65,536 node visits per goal. [Definition unfolding](../toolchain/obligations/ob_unfold.mkt)
 
 ## 2. Evidence object
 
@@ -221,7 +221,7 @@ changed value. The subject must be a known variable or field path
 independent of the quantified index. The upper bound must be the same
 subject's length or an integer literal equal to its actual length.
 Other bounds go through the ordinary bounded quantifier evaluator.
-[Implementation](../crates/ukehi/src/ground/sparse.rs) ·
+[Implementation](../toolchain/obligations/ob_ground.mkt) ·
 [Sequence laws](../formal/lean/audit/NativeProof/SparseValues.lean)
 
 The contextual and focused steps continue below. Record projections, finite
@@ -229,9 +229,9 @@ enum cases, options and integer-list equality can introduce fresh
 observations. A possible original counterexample must extend to the generated
 observations. An equal-length pair of distinct integer lists has a differing
 in-range index. Every rule that uses this fact preserves the index and range
-constraint. [Typed declaration information](../crates/ukehi/src/datatype.rs)
-· [Records and options](../crates/kamotsu/src/native_proof/records.rs)
-· [Sequence comparison](../crates/kamotsu/src/native_proof/list_equality.rs)
+constraint. [Typed declaration information](../toolchain/obligations/ob_datatypes.mkt)
+· [Records and options](../toolchain/nativeproof/np_records.mkt)
+· [Sequence comparison](../toolchain/nativeproof/np_lists.mkt)
 
 1. Substitute literal integer lists established by whole equalities into a
    leading universal claim. Evaluate closed expressions and introduce leading
@@ -246,7 +246,7 @@ constraint. [Typed declaration information](../crates/ukehi/src/datatype.rs)
    sequence prefixes, integer-list equality, sequence reads and packed words, in that order.
 4. Normalize signed truncating division and remainder, integer conditionals,
    Euclidean division and fixed-width XOR, in that order. Lower to the
-   arithmetic branches in the pinned order. [Replay pipeline](../crates/kamotsu/src/native_proof/mod.rs)
+   arithmetic branches in the pinned order. [Replay pipeline](../toolchain/nativeproof/np_translate.mkt)
 
 **Large contexts.** The focused translation selects whole hypotheses before
 unfolding, after its extra context simplification, before its second right
@@ -264,7 +264,7 @@ claim or to false has priority, followed by assignments to a relevant binder,
 greater overlap, fewer distinct dependencies and later position. Eligibility
 uses a budget of 512 nodes per term and 131,072 visits per pass. An uninspected
 premise can be omitted. Source labels and proof scripts play no role.
-[Premise selection](../crates/kamotsu/src/native_proof/premises.rs)
+[Premise selection](../toolchain/nativeproof/np_premises.mkt)
 
 The verifier translates the hypotheses together with the negated claim. It
 expands their Boolean structure into branches of simultaneous inequalities.
@@ -296,7 +296,7 @@ and a strictly negative sum of constants, the verifier can finish that branch
 early. The resulting prefix still requires an independently checked witness.
 Other branches continue to expand.
 The retained columns follow original binder order. The pinned lowering
-implementation supplies branch and row order. [Goal lowering](../crates/kamotsu/src/native_proof/lower.rs)
+implementation supplies branch and row order. [Goal lowering](../toolchain/nativeproof/np_lower.mkt)
 
 **Closed evaluation.** The contextual translation first evaluates supported
 scalar expressions, including literal-list lengths and reads. A false left
@@ -306,14 +306,14 @@ over integers with explicit bounds `lo ≤ i < hi`, it can evaluate the predicat
 at every index of a concrete half-open range of up to 256 elements. An empty
 range satisfies the universal. A symbolic bound or an unknown evaluation
 leaves the expression available to later rules. The evaluator permits 131,072
-visits and depth 192. [Closed evaluation](../crates/kamotsu/src/native_proof/closed.rs)
+visits and depth 192. [Closed evaluation](../toolchain/nativeproof/np_closed.mkt)
 
 **Right introduction.** The verifier opens up to 128 leading universal
 quantifiers and implications on the right of the goal.
 Each universal introduces an arbitrary variable with its scoped binder identity.
 Each implication adds its antecedent as a hypothesis. Earlier hypotheses retain
 their original scope, and the enlarged context must fit the binder and hypothesis
-limits below. [Quantifier introduction](../crates/kamotsu/src/native_proof/quantifiers.rs)
+limits below. [Quantifier introduction](../toolchain/nativeproof/np_open.mkt)
 
 **One identity for each variable in scope.** The rules look a variable up by
 identity and do not track which binder is nearest. No binder in a goal may repeat
@@ -322,7 +322,7 @@ for the regenerated goal, for a prepared goal, for each subgoal and at the start
 of each translation, and refuses a goal that fails. Copies of one quantifier in
 separate places may share an identity. When right introduction opens one of
 them, the copies in the premises get new identities.
-[Scopes](../crates/ukehi/src/scope.rs)
+[Scopes](../toolchain/nativeproof/np_goal.mkt)
 
 When a predicate body is both the claim and the right side of a retained
 definition equivalence, its two quantifiers have independent scopes. If opening
@@ -331,7 +331,7 @@ the recursive translation can retry once with fresh local identities in the
 claim. The copy must preserve every free variable and pass a structural
 alpha-equivalence check. The original equation, its scope and any previously
 successful translation remain unchanged.
-[Scoped predicate copies](../crates/ukehi/src/equations.rs)
+[Scoped predicate copies](../toolchain/obligations/ob_equations.mkt)
 
 **Universal instantiation.** In the contextual translation, a whole positive
 integer universal premise can supply an instance of its entire binder-free
@@ -348,7 +348,7 @@ comparison on the same integer-list binder, possibly within a conjunction.
 Substitution uses binding identities, keeps every guard on both indices,
 and leaves each antecedent before the inner universal in its original scope.
 Each pass considers up to eight candidates per collection and adds at most 16
-instances, subject to 128 total hypotheses, 4,096 traversal visits and depth 128. [Universal instantiation](../crates/kamotsu/src/native_proof/instantiate.rs)
+instances, subject to 128 total hypotheses, 4,096 traversal visits and depth 128. [Universal instantiation](../toolchain/nativeproof/np_instantiate.mkt)
 
 **Context simplification.** Split conjunctions in a whole positive premise
 into their conjuncts. An unconditional equality with an outer variable on the
@@ -362,7 +362,7 @@ of literal integer lists can simplify directly. Element-by-element equality
 expansion accepts up to 64 elements. An integer universal can receive an outer
 substitution when its fresh binder cannot capture the replacement. The later
 implication pass scans whole positive implications once, adding an exact
-consequent when its antecedent is already known. It stops at 128 hypotheses. [Context simplification](../crates/kamotsu/src/native_proof/context.rs)
+consequent when its antecedent is already known. It stops at 128 hypotheses. [Context simplification](../toolchain/nativeproof/np_context.mkt)
 
 **Records, fieldless enums and typed applications.** Ukehi reconstructs field
 names, field carriers, constructor names and function signatures from the
@@ -373,7 +373,7 @@ equal exactly when all their fields agree, including fields that are lists,
 options and nested records. A conditional record selects the corresponding
 branch for each projected field. Fieldless enum values have one tag per
 constructor, constrained to the declared finite range. Matches must cover
-the variants, optionally with a final wildcard. [Declaration table](../crates/ukehi/src/datatype.rs)
+the variants, optionally with a final wildcard. [Declaration table](../toolchain/obligations/ob_datatypes.mkt)
 
 For outer options of other eligible carriers, a fresh proposition denotes
 presence and a fresh value of the declared element type denotes the payload.
@@ -388,7 +388,7 @@ passes use one. If relational preprocessing fails on a context of more than
 24 premises, it can retry with 24 whole premises selected by the dependency
 rule above. Up to three comparisons per call, 24 congruence facts,
 160 fresh observations, 131,072 visits and traversal depth 192 are supported.
-[Datatype and application normalization](../crates/kamotsu/src/native_proof/records.rs)
+[Datatype and application normalization](../toolchain/nativeproof/np_records.mkt)
 
 **Integer options.** An arbitrary outer `Option Int` can be represented by a
 Boolean presence tag and an integer payload. Two options are equal precisely
@@ -398,7 +398,7 @@ When a match produces data, its tag selects a branch and its `some` binder
 receives the actual payload. An absent option places no constraint on its unused payload. The pass permits
 32 fresh pairs, 32 nodes per copied payload expression, 65,536 visits and depth
 128. Closed evaluation and right introduction run again on the simplified
-goal. [Integer option simplification](../crates/kamotsu/src/native_proof/options.rs)
+goal. [Integer option simplification](../toolchain/nativeproof/np_options.mkt)
 
 **Sequence lengths.** Each list binder has its own nonnegative length. A list
 literal has its element count as length. An update preserves length at every
@@ -421,7 +421,7 @@ elements, and all zero-length replications agree. Comparing a list with its
 own point update checks whether the index misses or already holds the
 replacement. A conditional chooses the comparison in its selected branch.
 The observation pass permits 64 list expressions and 32 pairs, 192 nodes per
-copied operand, 16,384 visits and depth 128. [Sequence comparison](../crates/kamotsu/src/native_proof/list_equality.rs)
+copied operand, 16,384 visits and depth 128. [Sequence comparison](../toolchain/nativeproof/np_lists.mkt)
 
 **Sequence reads.** The contextual translation can represent an observed
 integer-list lookup by a fresh integer. Out-of-range reads yield zero. A read
@@ -439,7 +439,7 @@ return zero. The source list itself also gives zero past its end. A conditional
 list selects its branch before looking up the element. The pass permits
 48 symbolic read values, 128 derived facts, 16,384 visits
 and depth 128. The enlarged context must also fit the lowering limits.
-[Sequence read normalization](../crates/kamotsu/src/native_proof/reads.rs)
+[Sequence read normalization](../toolchain/nativeproof/np_reads.mkt)
 
 **Frame invariants and byte copies.** For an integer list updated at one
 index, the verifier may specialize positive universal premises at the indices
@@ -467,7 +467,7 @@ postcondition requires its own checked evidence. The frame translation permits
 4,096 binders and initial hypotheses, 131,072 input nodes, depth 192, 10
 candidate indices, six selected frame instances, 12 supporting definitions,
 and 1,024 final branches. Boolean propagation permits 192 variables, 1,024
-clauses and 262,144 propagation steps. [Frame translation](../crates/kamotsu/src/native_proof/frames.rs) · [Guard propagation](../crates/kamotsu/src/native_proof/frames/guards.rs)
+clauses and 262,144 propagation steps. [Frame translation](../toolchain/nativeproof/np_frames.mkt) · [Guard propagation](../toolchain/nativeproof/np_guards.mkt)
 
 A positive universal asserting equal reads outside a half-open write interval
 can establish a wider agreement on the same two lists. Two such universals
@@ -482,7 +482,7 @@ The search considers at most 48 agreements and unfolds up to
 `read_chain` can use up to 64 positive quantified equalities and 48 point
 updates. Each link from a quantified premise retains up to six antecedents.
 Every point-update link requires the write to miss the selected read.
-[Composition of write intervals](../crates/kamotsu/src/native_proof/frames/encoding/chain.rs) · [Guarded read-equality paths](../crates/kamotsu/src/native_proof/frames/read_chain.rs)
+[Composition of write intervals](../toolchain/nativeproof/np_encoding.mkt) · [Guarded read-equality paths](../toolchain/nativeproof/np_read_chain.mkt)
 
 **Pure calls after a point write.** The verifier can determine which reads of
 one integer-list argument affect a pure call by interpreting its admitted,
@@ -506,7 +506,7 @@ of bytes can retain its value after a later header write. Writing 256 elsewhere
 can change the domain test, and the equality then needs separate evidence.
 The pass permits 64 calls, 8,192 evaluations, depth 160, 64 observed positions
 and four element intervals per application. Each frame component considers up
-to 24 applications and adds at most 12 call-preservation premises. [Finite read discovery](../crates/ukehi/src/footprint.rs) · [Point-write conditions](../crates/kamotsu/src/native_proof/frames/footprints.rs)
+to 24 applications and adds at most 12 call-preservation premises. [Finite read discovery](../toolchain/obligations/ob_footprint.mkt) · [Point-write conditions](../toolchain/nativeproof/np_frame_parts.mkt)
 
 **Cell observations.** The verifier can unfold the source predicates in a
 claim and handle each resulting conjunct separately. It can also enumerate
@@ -519,7 +519,7 @@ bounds, or the original cell, when the indices differ. Checked finite
 footprints can also relate the results of pure calls. A rewritten conjunct
 requires both its original path guards and the resulting assertion to
 replay. The search admits at most 384 equalities and ten links per path.
-[Cell observations](../crates/kamotsu/src/native_proof/frames/observations.rs)
+[Cell observations](../toolchain/nativeproof/np_observations.mkt)
 
 At a constructor return, the verifier can use each conjunct of a positive
 specification separately and split on a copy loop’s actual guard. Both
@@ -527,7 +527,7 @@ branches keep their original conditions. To relate reads at differently
 written offsets, it can propose links between cells of the same list and
 require an explicit proof that their original integer indices are equal.
 Every pointwise path retains its range, shifted-copy and frame conditions.
-[Return decomposition](../crates/kamotsu/src/native_proof/frames/accepted.rs) · [Index equalities](../crates/kamotsu/src/native_proof/frames/cells.rs)
+[Return decomposition](../toolchain/nativeproof/np_returns.mkt) · [Index equalities](../toolchain/nativeproof/np_observations.mkt)
 
 For a one-step recursive calculation, the verifier can select up to four
 nested conditional branches that contain the recursive call. Every selected
@@ -536,7 +536,7 @@ equations for earlier calls may replace those values; the verifier expands
 nonrecursive helpers from the current package. Integer normalization and
 equality congruence then establish the executable update. Substitution
 stops on a cycle, with a limit of 65,536 visits and depth 64.
-[Guarded recursive calculations](../crates/kamotsu/src/native_proof/frames/recurrence.rs)
+[Guarded recursive calculations](../toolchain/nativeproof/np_calculation.mkt)
 
 **Little-endian word reconstruction.** For a word of `8n` bits, where
 `n` is 1, 2, 4 or 8, the verifier recognizes a base value of zero and
@@ -549,7 +549,7 @@ as `(value / 2^(8j)) % 256`; every antecedent is checked at all `n`
 positions. At step `j`, the existing low `8j` bits and the shifted digit
 occupy disjoint positions, so their OR is `value % 2^(8(j+1))`. The value's
 proved range `0 ≤ value < 2^(8n)` yields the final equality.
-[Word reconstruction](../crates/kamotsu/src/native_proof/frames/packed.rs)
+[Word reconstruction](../toolchain/nativeproof/np_calculation.mkt)
 
 **Length-prefixed encodings.** The frame translation can preserve a previously
 established encoding predicate across a disjoint write. The verifier checks
@@ -563,7 +563,7 @@ A recursive read is allowed only in that second branch, on the same list at
 half-open interval from `at` to `at + W(v)`. The fixed-width arm uses the
 analogous induction on a nonnegative width, with an empty interval at zero
 and advancement by one byte when the width decreases by one. Each body walk
-allows 1,024 nodes and depth 64. [Regenerated prefix schemas](../crates/ukehi/src/footprint/prefix.rs)
+allows 1,024 nodes and depth 64. [Regenerated prefix schemas](../toolchain/obligations/ob_footprint.mkt)
 
 Application requires a positive encoding of the old list and a complete
 pointwise agreement premise outside the write. The verifier checks the list
@@ -577,13 +577,13 @@ from the stricter body in which the last digit equals the nonnegative
 value below the radix, and a continuation digit equals the radix plus the
 low remainder and recurses on the quotient. The interval alone establishes
 preservation across a disjoint write. The digit equalities permit uniqueness.
-[Encoding preservation](../crates/kamotsu/src/native_proof/frames/encoding.rs)
+[Encoding preservation](../toolchain/nativeproof/np_encoding.mkt)
 
 A tag update can preserve a positive byte-field wrapper whose regenerated
 body consists of its bounds, an admitted encoding predicate and a slice
 equal to the field bytes. The verifier checks the exact old and updated
 applications, both slice endpoints, the updated value’s element range and
-that the update falls outside the prefix and data. [Byte-field preservation](../crates/kamotsu/src/native_proof/frames/field.rs)
+that the update falls outside the prefix and data. [Byte-field preservation](../toolchain/nativeproof/np_encoding.mkt)
 
 For a source-defined fold of an interval, the verifier checks the base case,
 the guard, the recursive call with the end decreased by one and the body’s
@@ -591,7 +591,7 @@ reads. Preservation requires agreement on every read and both applications’
 domains. For shifted intervals it additionally requires a literal base,
 equal interval lengths and a step whose only arguments are the previous
 result and the byte at the new interval’s last slot. Under those conditions
-induction uses relative positions in the two intervals. [Interval fold schemas](../crates/ukehi/src/footprint/fold.rs) · [Application obligations](../crates/kamotsu/src/native_proof/frames/transport.rs)
+induction uses relative positions in the two intervals. [Interval fold schemas](../toolchain/obligations/ob_footprint.mkt) · [Application obligations](../toolchain/nativeproof/np_transport.mkt)
 
 **Guarded sums.** Calls to the guarded sum schema in §1 on the same list can
 share a fresh integer. A literal list of up to 32 integers yields the exact
@@ -608,7 +608,7 @@ The verifier obtains the element-domain condition from Ukehi's complete
 quantified premise, elementwise bounds on a small literal list, or sufficient
 bounds for the base and value of an earlier update. A symbolic sum may remain
 an unconstrained integer where no applicable equation is available. The pass
-allows 32 symbolic sums, 8,192 visits and depth 128. [Guarded sum normalization](../crates/kamotsu/src/native_proof/sums.rs)
+allows 32 symbolic sums, 8,192 visits and depth 128. [Guarded sum normalization](../toolchain/nativeproof/np_sums.mkt)
 
 **Sequence prefixes.** For an integer list `s`, the pinned half-open
 `subrange(s, 0, len(s) − 1)` drops the last element. Its length is
@@ -621,7 +621,7 @@ equals the replacement. These rules can be iterated for nested prefixes.
 Recognition requires the same length source after removing point updates from
 both operands. The pass bounds fresh prefixes at 32, read observations at 48,
 copied operand groups at 32 nodes and traversal at 16,384 visits and depth 128.
-[Prefix normalization](../crates/kamotsu/src/native_proof/prefixes.rs) · [Pinned sequence operations](../formal/lean/Makoto/Prelude.lean)
+[Prefix normalization](../toolchain/nativeproof/np_prefixes.mkt) · [Pinned sequence operations](../formal/lean/Makoto/Prelude.lean)
 
 **Packed words.** In an unsigned word of width `w`, masking the low `k` bits
 of an integer with `2^k − 1` gives its Euclidean remainder modulo `2^k`, for
@@ -630,7 +630,7 @@ of an integer with `2^k − 1` gives its Euclidean remainder modulo `2^k`, for
 `lo + hi * 2^k` when `0 ≤ lo < 2^k` and `0 ≤ hi < 2^(w−k)`. Either operand
 order is supported. Two concrete operands can be masked and evaluated directly.
 The pass permits 64 symbolic word results, 16,384 visits and depth 128.
-[Packed word normalization](../crates/kamotsu/src/native_proof/packed.rs)
+[Packed word normalization](../toolchain/nativeproof/np_packed.mkt)
 
 **Euclidean division.** For an eligible integer expression `n` and a positive
 signed-128-bit literal divisor `d`, the verifier can introduce a fresh integer
@@ -641,7 +641,7 @@ negative dividends. Division by one yields its dividend, and remainder by one
 yields zero. This rule applies to the Euclidean operators on logic integers.
 Source signed truncating division and remainder have distinct operations in the
 prelude. The pass permits 32 fresh quotients, 4,096 visits and depth 128.
-[Division normalization](../crates/kamotsu/src/native_proof/division.rs)
+[Division normalization](../toolchain/nativeproof/np_division.mkt)
 
 **Signed truncation.** For `q = Int.tdiv(x,y)` and `r = Int.tmod(x,y)` in the
 pinned integer logic, division truncates toward zero. At `y = 0` the total
@@ -658,13 +658,13 @@ An implication's sign premise applies only to its consequent. For a signed
 machine word, each executable division or remainder has a `div_zero`
 obligation excluding both a zero divisor and the minimum word paired
 with `−1`. The pass permits 16 operand pairs, 32 nodes per operand,
-32,768 visits and depth 128. [Truncating division](../crates/kamotsu/src/native_proof/truncation.rs) · [Pinned integer lemmas](../formal/lean/Makoto/Proof/Word.lean)
+32,768 visits and depth 128. [Truncating division](../toolchain/nativeproof/np_truncation.mkt) · [Pinned integer lemmas](../formal/lean/Makoto/Proof/Word.lean)
 
 **Integer conditionals.** A nondependent integer `if c then a else b` over
 the outer scope can be represented by a fresh `v` and the hypothesis
 `(c ∧ v = a) ∨ (¬c ∧ v = b)`. Repeated occurrences of the same conditional
 share that value. The pass permits 32 such values, 8,192 visits and depth
-128. [Conditional normalization](../crates/kamotsu/src/native_proof/conditionals.rs)
+128. [Conditional normalization](../toolchain/nativeproof/np_conditionals.mkt)
 
 **Fixed-width XOR.** The verifier evaluates `Makoto.bxor` with a literal width
 from 1 through 64 and a literal signedness. It truncates integer operands to
@@ -676,7 +676,7 @@ integer value requires that variable to lie in the output range. The verifier
 can also use a constant established by an earlier unconditional equality
 premise. This normalization admits up to 64 distinct symbolic results,
 16,384 term visits and a traversal depth of 128. Its derived binders and facts
-also count toward the arithmetic lowering limits. [XOR normalization](../crates/kamotsu/src/native_proof/words.rs)
+also count toward the arithmetic lowering limits. [XOR normalization](../toolchain/nativeproof/np_words.mkt)
 
 | Lowering limit | Maximum |
 | --- | ---: |
@@ -702,7 +702,7 @@ Zero-weight rows contribute nothing. The Makoto checker uses exact, bounded
 integer arithmetic and permits at most 65,536 cells per matrix including its
 constant column. The replay profile counts an interpreter fault, exhausted
 budget, malformed evidence or an unsupported goal as a failure to establish
-the obligation. Successful replay reports an empty axiom set. [Embedded Makoto checker](../crates/kamotsu/src/native_proof/kernel.mkt) · [Host adapter](../crates/kamotsu/src/native_proof/kernel.rs)
+the obligation. Successful replay reports an empty axiom set. [Embedded Makoto checker](../crates/kamotsu/src/native_proof/kernel.mkt) · [Host adapter](../toolchain/nativeproof/np_kernel.mkt)
 
 Proof search is untrusted. The Fourier–Motzkin producer proposes weights, and
 the verifier regenerates every row and rechecks the weights without running
@@ -747,7 +747,7 @@ the result. Neither type has an upper bound. Both require a nonzero divisor.
 Signed executable division truncates toward zero.
 
 For a closed example with a `BigInt` or `BigUint` argument or result, the
-[`computed` evaluator](../crates/ukehi/src/ground/big_examples.rs) can
+[`computed` evaluator](../toolchain/obligations/ob_big.mkt) can
 reduce exact integer literals, negation, addition, subtraction, multiplication,
 comparisons and simple conditionals before evaluating the surrounding
 proposition. Specification division and remainder are Euclidean and require
@@ -766,7 +766,7 @@ under the original branch guards. The operation result is opaque to
 the descent check. Membership contributes no lower bound and set size
 is outside the supported measures. The separate walk of the emitted
 declaration still requires the same nonzero recursive call count.
-[Source projection](../crates/ukehi/src/countdown/source.rs)
+[Source projection](../toolchain/obligations/ob_schemas.mkt)
 
 The following trusted rules apply only to their stated term shapes. Preparation permits
 48 fresh binders, 96 additional hypotheses and 262,144 node visits per goal.
@@ -885,9 +885,9 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   refute stays open. In particular, an operation on two symbolic operands
   at a symbolic width is an opaque integer, and nothing follows from its
   operands beyond the stated premises.
-  [Preparation](../crates/kamotsu/src/native_proof/linear4/big_integers.rs),
-  [evaluation](../crates/kamotsu/src/native_proof/linear4/exact.rs),
-  [lifted rows](../crates/kamotsu/src/native_proof/lifted.rs),
+  [Preparation](../toolchain/nativeproof/np_big_integers.mkt),
+  [evaluation](../toolchain/nativeproof/np_exact.mkt),
+  [lifted rows](../toolchain/nativeproof/np_lifted.mkt),
   [arithmetic facts in Lean](../formal/lean/audit/NativeProof/BigIntegers.lean)
 - **Closed constructors.** Evidence tagged `makoto-linear/4-closed-constructor/1`
   requires `prepared = true` and a version 4 package. In the conclusion, reduce
@@ -1067,7 +1067,7 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   version 4 preparation. The bounds are 288 facts per context, 32 steps
   per path, 768 visits across all candidate pairs and 96 new equations.
   Exhausting a bound rejects this preparation. [The semantic proof](../formal/lean/audit/S1/BlendReadProof.lean)
-  checks the steps. The [Rust matcher](../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+  checks the steps. The [matcher](../toolchain/nativeproof/np_joined.mkt)
   remains trusted to reconstruct them. The certificate supplies no path.
 - **Loop frame reads.** A prepared rules-2 certificate with identity
   `makoto-linear/4-frame-reads/1` in a `makoto-linear/4` package
@@ -1103,7 +1103,7 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   For a variable, intersect direct literal
   bounds `c ≤ v` and `v ≤ d` with any interval derived from the first
   assignment `v = e`. Require both bounds and a nonempty intersection.
-  The [interval pass](../crates/kamotsu/src/native_proof/linear4/intervals.rs)
+  The [interval pass](../toolchain/nativeproof/np_joined.mkt)
   allows 96 recursive visits for the whole right-hand side of each
   candidate assignment. Use checked signed 128-bit arithmetic. An
   unavailable bound, a divisor interval containing zero or a failed
@@ -1138,7 +1138,7 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   a `makoto-linear/4` package and `prepared = true`. Search tries this route
   last, retaining the earlier preparations and their priority. The entire
   conclusion must be `len (Makoto.V2.list_slice v.elems lo hi) > 0`.
-  The [matcher](../crates/kamotsu/src/native_proof/linear4/vector_slice.rs)
+  The [matcher](../toolchain/nativeproof/np_windows.mkt)
   requires bare variable references. Each referenced identity must have
   exactly one outer declaration, with carrier `Vec Int` for `v` and
   `Int` for the two endpoints. Keep the original ordinary hypotheses and
@@ -1156,7 +1156,7 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   requires `makoto-linear/4` and `prepared = true`. This is the last
   preparation tried. The complete claim has the form
   `len (Makoto.V2.list_slice field lo hi) > 0`. The
-  [matcher](../crates/kamotsu/src/native_proof/linear4/field_slice.rs)
+  [matcher](../toolchain/nativeproof/np_windows.mkt)
   walks one to 32 named projections from a uniquely declared variable,
   using the datatype table. Each field name must be unique in its record
   and the terminal type must be `List Int`. Both endpoints must be bare,
@@ -1198,7 +1198,7 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   its declared arity and compare every argument in order. Counted slices
   contribute both the used prefix and the count. A proof of equal written
   bytes does not identify the status or any unwritten suffix. The embedded
-  [contract reader](../crates/makoto-front/src/intrinsics/crypto.rs)
+  [contract reader](../toolchain/front/fr_intrinsics.mkt)
   checks the status range, the write endpoints, the success guard and
   the input projections against the operation's signature.
 - **Products.** Each product `x · y` of two non-constant atoms becomes one opaque variable
@@ -1491,7 +1491,7 @@ A different algorithm, even one computing the same mathematical function,
 needs a separate compatibility review.
 
 The declaration contains exactly one `sha256:` digest. Its payload is the
-[canonical graph](../crates/makoto-core/src/contract_model.rs) tagged
+[canonical graph](../toolchain/interp/int_model.mkt) tagged
 `makoto.contract-model.v1` in the Makoto Core digest domain. Starting at
 the declared function, number reachable functions, borrowed constants
 and named layouts in discovery order. Retain executable locals, parameter
@@ -1548,7 +1548,7 @@ executes the enclosing function on sample inputs.
    pairwise equal outputs. Identical terms need no equality premise.
    A join retains the common incoming call history. This rule works
    independently of the size of the callee body.
-2. [Symbolically execute](../crates/ukehi/src/symex/symbolic_models.rs)
+2. [Symbolically execute](../toolchain/obligations/ob_exec.mkt)
    the pure model from its actual inputs. Use fresh identities for
    internal versions. Reuse the existing rules for assignments, guarded
    joins, checked operations and loop cuts. Ignore ghost steps during
@@ -1597,7 +1597,7 @@ full proof before replacing a lock by a partial update.
 
 ### 6.1. Eligibility and identity
 
-Use the [Core scan](../crates/makoto-core/src/closed_test.rs) on the
+Use the [Core scan](../toolchain/interp/int_normal.mkt) on the
 validated program. The entry is a parameterless `#[test]` returning unit,
 with no preconditions, ghost locals or ghost statements other than direct
 assertions. Ordinary branches and loops can contain direct assertions. Scan
@@ -1607,7 +1607,7 @@ host operations), scratch arguments, spawns, locks or calls back to the
 entry. Helpers keep all their modular obligations. Their erasable proofs do
 not participate in reduction.
 
-[Ukehi](../crates/ukehi/src/closed_test.rs) assigns each eligible assertion
+[Ukehi](../toolchain/obligations/ob_closed.mkt) assigns each eligible assertion
 its original obligation ID and the single canonical statement specified
 in [chapter 04 §10](04-verification.md#10-closed-test-assertions-under-rules-3-02-opt-in).
 Encode it as the canonical JSON below, with `M` replaced by the full
@@ -1641,9 +1641,9 @@ following fields, canonical UTF-8 JSON, and the same 1 MiB size limit.
 | `base`, `id`, `goal` | The regenerated base, obligation ID and goal digest |
 | `test_reduction` | An object with exactly `steps` and `visits`, both unsigned 64-bit integers |
 
-The [verifier](../crates/kamotsu/src/native_proof/closed_test.rs) checks
+The [verifier](../toolchain/nativeproof/np_receipts.mkt) checks
 eligibility, canonical bytes and bindings, then independently
-[reduces the test](../crates/makoto-interp/src/normalization.rs) from
+[reduces the test](../toolchain/interp/int_normal.mkt) from
 empty entry. It checks all direct assertions, requiring strict true on
 every visit, including repeated loop visits. It requires normal completion
 and compares the complete statement count and the selected site's visit

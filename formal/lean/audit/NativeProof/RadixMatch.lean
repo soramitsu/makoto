@@ -5,7 +5,7 @@ namespace NativeProof.RadixSyntax
 inductive ArgSort | int | list | prop deriving DecidableEq
 inductive Kind | power | width (r : Int) | marked | shortest (r : Int) deriving DecidableEq
 
-/-- Return the candidate literal only from the node inspected by Rust. A
+/-- Return the candidate literal only from the node that `base_of` inspects. A
 successful arm still compares the entire selected expression with the
 extracted term, including each occurrence of the recursive call head. -/
 def cutoff : E → Option Int

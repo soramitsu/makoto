@@ -1,0 +1,120 @@
+// Numbers and booleans of JSON in one flat list. A cell keeps the canonical
+// digits of its number, and whether it was a boolean or a string.
+//
+// Interface
+//   cells()                      an empty list
+//   read(text, value, cells, problem)    add one JSON value
+//   push(cells, digits)          add a number that is canonical already
+//   count(cells)                 the number of cells
+//   start(cells, i), end(cells, i)       where the digits of cell i are in
+//                                        cells.text; true is 1
+//   is_boolean(cells, i), is_quoted(cells, i)
+//   repeated(cells, width)       the first row that repeats an earlier one, and
+//                                that one; `second` is the number of rows
+//                                when all of them differ
+use cert_text::put;
+use leval_json::Span;
+
+/// The longest number, with its sign. 2^200000 has 60206 digits.
+pub const MAX_DIGITS: usize = 65536;
+
+pub struct Cells { pub text: Vec<u8>, ends: Vec<usize>, marks: Vec<u8> }
+
+const BOOLEAN: u8 = 1;
+const QUOTED: u8 = 2;
+
+pub fn cells() -> Cells uses alloc { Cells { text: vec_new(), ends: vec_new(), marks: vec_new() } }
+
+pub fn count(c: &Cells) -> usize { c.ends.len() }
+pub fn start(c: &Cells, i: usize) -> usize { if i == 0 { 0 } else { c.ends[i-1] } }
+pub fn end(c: &Cells, i: usize) -> usize { c.ends[i] }
+pub fn is_boolean(c: &Cells, i: usize) -> bool { c.marks[i] == BOOLEAN }
+pub fn is_quoted(c: &Cells, i: usize) -> bool { c.marks[i] == QUOTED }
+
+pub fn digits(c: &Cells, i: usize) -> Vec<u8> uses alloc { cert_text::copy(&c.text[start(&c,i)..end(&c,i)]) }
+
+fn close(c: &mut Cells, mark: u8) uses alloc {
+    let end = c.text.len();
+    cert_text::cell(&mut c.ends,end);
+    cert_text::byte(&mut c.marks,mark);
+}
+
+pub fn push(c: &mut Cells, digits: &[u8]) uses alloc { put(&mut c.text,&digits); close(&mut c,0); }
+
+// At most 40 characters of a text.
+fn put_shown(out: &mut Vec<u8>, s: &[u8]) uses alloc {
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < s.len() && n < 40 decreases s.len()-i { i += cert_text::scalar_size(&s,i); n += 1; }
+    put(&mut out,&s[0..i]);
+    if i < s.len() { put(&mut out,b"..."); }
+}
+
+fn refuse(s: &[u8], v: Span, problem: &mut Vec<u8>) uses alloc {
+    let b = leval_json::first(&s,v);
+    let number = b == 45 || cert_text::is_digit(b);
+    if !number { put(&mut problem,b"expected an integer, a decimal string or a boolean, got "); }
+    put_shown(&mut problem,&s[v.start..v.end]);
+    if number { put(&mut problem,b" is not an exact integer. Write all of its digits, in a string if a tool rounds large numbers"); }
+}
+
+pub fn read(s: &[u8], v: Span, c: &mut Cells, problem: &mut Vec<u8>) -> bool uses alloc {
+    let b = leval_json::first(&s,v);
+    // No other JSON value starts with these letters.
+    if b == 116 { put(&mut c.text,b"1"); close(&mut c,BOOLEAN); return true; }
+    if b == 102 { put(&mut c.text,b"0"); close(&mut c,BOOLEAN); return true; }
+    let mut words: Vec<u8> = vec_new();
+    let mut size = leval_json::size(v);
+    if b == 34 {
+        if !leval_json::string(&s,v.start,v,&mut words,&mut problem) { return false; }
+        size = words.len();
+    }
+    if size > MAX_DIGITS { put(&mut problem,b"an integer has more than 65536 digits"); return false; }
+    let mut good = false;
+    if b == 34 { good = leval_types::integer(&words,&mut c.text); }
+    else { good = leval_types::integer(&s[v.start..v.end],&mut c.text); }
+    if !good { refuse(&s,v,&mut problem); return false; }
+    close(&mut c,if b == 34 { QUOTED } else { 0u8 });
+    true
+}
+
+/// Whether two rows of `width` cells have the same numbers.
+pub fn same(c: &Cells, width: usize, i: usize, j: usize) -> bool {
+    for k in 0usize..width {
+        let a = i*width+k;
+        let b = j*width+k;
+        if std::byte_index::compare(&c.text[start(&c,a)..end(&c,a)],&c.text[start(&c,b)..end(&c,b)]) != 0 { return false; }
+    }
+    true
+}
+
+#[derive(Copy)]
+pub struct Pair { pub first: usize, pub second: usize }
+
+pub fn repeated(c: &Cells, width: usize) -> Pair uses alloc {
+    let n = count(&c)/width;
+    let mut found = Pair { first: 0, second: n };
+    if n < 2 { return found; }
+    // The digits of a row with a space after each number.
+    let mut text: Vec<u8> = vec_new();
+    let mut starts: Vec<usize> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        cert_text::cell(&mut starts,text.len());
+        for k in i*width..i*width+width {
+            put(&mut text,&c.text[start(&c,k)..end(&c,k)]);
+            cert_text::byte(&mut text,32);
+        }
+        cert_text::cell(&mut ends,text.len());
+    }
+    let ranks = cert_text::ranks(&text,&starts,&ends);
+    for r in 1usize..n {
+        let a = ranks[r-1];
+        let b = ranks[r];
+        // Equal rows keep their order, so the first of them comes before.
+        if b < found.second && std::byte_index::compare(&text[starts[a]..ends[a]],&text[starts[b]..ends[b]]) == 0 {
+            found = Pair { first: a, second: b };
+        }
+    }
+    found
+}

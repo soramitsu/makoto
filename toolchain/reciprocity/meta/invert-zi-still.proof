@@ -1,0 +1,28 @@
+; Reuse retains both base and heap. Growth can keep the same
+; allocation or move the initialized prefix to a new array.
+(def ZiStill (-> PdUnary PdUnary RwAddr RwAddr Prop)
+  (fn D PdUnary A PdUnary F RwAddr H RwAddr
+    (Pi P (-> PdUnary RwAddr Prop) (-> (P D F) (P A H)))))
+(def ZiMove (-> PdUnary PdUnary CxMux RwAddr RwAddr BiI Prop)
+  (fn D PdUnary A PdUnary pick CxMux F RwAddr H RwAddr a BiI
+    (Or (ZiStill D A F H)
+        (And (Pi i BiI j BiI (-> (BiLt i j) (BiLt j a) (BiNe (D j) (A i))))
+             (ZiCopy D A pick F a H)))))
+(def ZiBuffer (-> PdUnary PdUnary CxMux RwAddr RwAddr BiI BiI BiI Prop)
+  (fn D PdUnary A PdUnary pick CxMux F RwAddr H RwAddr a BiI end BiI cap BiI
+    (Or (And (BiLe end cap) (ZiStill D A F H))
+        (And (BiLt cap end) (ZiMove D A pick F H a)))))
+
+; Retaining a buffer needs no prefix writes.
+(thm ZiIdle
+  (Pi D PdUnary A PdUnary pick CxMux F RwAddr H RwAddr a BiI end BiI
+      (-> (ZiStill D A F H)
+          (And (EzCopy (FbAt D F) a (FbAt A H)) (ZgWrites A BiZ end pick F H))))
+  (fn D PdUnary A PdUnary pick CxMux F RwAddr H RwAddr a BiI end BiI
+    (fn still (ZiStill D A F H)
+      (still (fn B PdUnary V RwAddr
+               (And (EzCopy (FbAt D F) a (FbAt B V)) (ZgWrites B BiZ end pick F V)))
+        (pair (EzCopy (FbAt D F) a (FbAt D F)) (ZgWrites D BiZ end pick F F)
+          (fn i BiI below (BiLt i a) (RwId (F (D i))))
+          (fn P JzSafe init (P F) step (Pi V RwAddr i BiI x MsWord
+            (-> (BiLe BiZ i) (BiLt i end) (P V) (P (CxPut pick V (D i) x)))) init))))))

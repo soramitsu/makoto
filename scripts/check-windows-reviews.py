@@ -115,8 +115,8 @@ def operator_inputs(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kamotsu", type=Path, default=HERE.parent / "target/release/kamotsu.exe")
-    parser.add_argument("--observer", type=Path, default=HERE.parent / "target/release/examples/echo_core.exe")
+    parser.add_argument("--kamotsu", type=Path, default=HERE.parent / "target/makoto/bin/kamotsu.exe")
+    parser.add_argument("--observer", type=Path, default=HERE.parent / "target/makoto/bin/makotoc.exe")
     parser.add_argument("--policies", type=Path, help="operator-controlled verifier policy directory")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--operator-env", action="store_true", help="require independent policy and signature variables")

@@ -1,0 +1,881 @@
+// The executable closure of a function as a graph that a proof can rewrite.
+//
+// Every table is numbered in order of discovery, so linked but unrelated
+// items take no part, and ghost code is gone. The program and all models of
+// one comparison are nodes of one image. Two values are then equal exactly
+// when their nodes agree, and a rewrite never touches the program: a model
+// owns a copy of each function.
+//
+// A block is known by the cell that refers to its list of statements.
+use core_ids::ARG_CONST;
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::CONSTDEF_TY;
+use core_ids::CONSTDEF_VALUE;
+use core_ids::EFFECT_ALLOC;
+use core_ids::ENUMDEF_PAYLOADS;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FIELDDEF_TY;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_EFFECTS;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_PARTIAL;
+use core_ids::FUNC_RET;
+use core_ids::FUNC_TEST;
+use core_ids::HEAPOP_VECCAPACITY;
+use core_ids::HEAPOP_VECEXTENDFROMSLICE;
+use core_ids::HEAPOP_VECNEW;
+use core_ids::HEAPOP_VECPOP;
+use core_ids::HEAPOP_VECPUSH;
+use core_ids::HEAPOP_VECREVERSE;
+use core_ids::HEAPOP_VECTRUNCATE;
+use core_ids::HEAPOP_VECTRYRESERVE;
+use core_ids::INTRINSIC_HEAP;
+use core_ids::LOCALDECL_GHOST;
+use core_ids::LOCALDECL_TY;
+use core_ids::OPERAND_CONST;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PATTERNBIND_BINDS;
+use core_ids::PATTERN_BIND;
+use core_ids::PATTERN_SOME;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::PROGRAM_CONSTS;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::PROJ_INDEX;
+use core_ids::PROJ_RANGE;
+use core_ids::REFINEDEF_BASE;
+use core_ids::RVALUE_ARRAY;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVALUE_CAST;
+use core_ids::RVALUE_LEN;
+use core_ids::RVALUE_LOAD;
+use core_ids::RVALUE_NONE;
+use core_ids::RVALUE_REPEAT;
+use core_ids::RVALUE_STRUCT;
+use core_ids::RVALUE_TAG;
+use core_ids::RVALUE_UNARY;
+use core_ids::RVALUE_VARIANT;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_RHS;
+use core_ids::RVCAST_ARG;
+use core_ids::RVREPEAT_ELEM;
+use core_ids::RVSTRUCT_FIELDS;
+use core_ids::RVSTRUCT_TY;
+use core_ids::RVUNARY_ARG;
+use core_ids::RVVARIANT_FIELDS;
+use core_ids::RVVARIANT_TY;
+use core_ids::SPAN_FILE;
+use core_ids::SPECKIND_ARRAY;
+use core_ids::SPECKIND_BOOL;
+use core_ids::SPECKIND_COERCE;
+use core_ids::SPECKIND_INT;
+use core_ids::SPECKIND_NONE;
+use core_ids::SPECKIND_REPEAT;
+use core_ids::SPECKIND_SOME;
+use core_ids::SPECKIND_STRUCT;
+use core_ids::SPECKIND_UNIT;
+use core_ids::SPECKIND_VARIANT;
+use core_ids::SPEC_KIND;
+use core_ids::SPEC_TY;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTASSIGN_SRC;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTBOUNDSCHECK_INDEX;
+use core_ids::STMTBOUNDSCHECK_PLACE;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTCALL_GHOST_ARGS;
+use core_ids::STMTDROP_PLACE;
+use core_ids::STMTIF_COND;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_DROP;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RANGECHECK;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_VARIANTCHECK;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STMTRANGECHECK_HI;
+use core_ids::STMTRANGECHECK_HI_DST;
+use core_ids::STMTRANGECHECK_LO;
+use core_ids::STMTRANGECHECK_LO_DST;
+use core_ids::STMTRANGECHECK_PLACE;
+use core_ids::STMTRETURN_VALUE;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTSWITCH_SCRUTINEE;
+use core_ids::STMTVARIANTCHECK_PLACE;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_COND;
+use core_ids::STMTWHILE_DECREASES;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMTWHILE_INVARIANTS;
+use core_ids::STMTWHILE_UNROLL;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SITE;
+use core_ids::STRUCTDEF_COPY;
+use core_ids::STRUCTDEF_FIELDS;
+use core_ids::STRUCTDEF_LINEAR;
+use core_ids::SWITCHARM_BODY;
+use core_ids::SWITCHARM_PATTERN;
+use core_ids::TYPEDEF_REFINE;
+use core_ids::TYPEDEF_STRUCT;
+use core_ids::TY_ARRAY;
+use core_ids::TY_BIGINT;
+use core_ids::TY_BIGUINT;
+use core_ids::TY_BOOL;
+use core_ids::TY_BOX;
+use core_ids::TY_ENUM;
+use core_ids::TY_INT;
+use core_ids::TY_OPTION;
+use core_ids::TY_REFINED;
+use core_ids::TY_SHARED;
+use core_ids::TY_SLICE;
+use core_ids::TY_STRUCT;
+use core_ids::TY_UNIT;
+use core_ids::TY_VEC;
+use core_types::append;
+use core_types::put;
+use image::Image;
+use image::get;
+use image::set;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+
+// Statements and types nested deeper than this have no model.
+pub const FUEL: usize = 512;
+const DUMMY_FILE: u64 = 4294967295;
+
+// A function of a model. `intrinsic` is stored plus one, as in Core.
+pub const PARAMS: usize = 0;
+pub const RET: usize = 1;
+pub const LOCALS: usize = 2;
+pub const BODY: usize = 3;
+pub const INTRINSIC: usize = 4;
+pub const EFFECTS: usize = 5;
+const SIZE: usize = 6;
+
+// The nodes of a comparison with the wire schema of Core in flat tables.
+pub struct Heap {
+    pub q: Image,
+    pub s: wire::Layout,
+    form: Vec<usize>,
+    first: Vec<usize>,
+    end: Vec<usize>,
+    kind: Vec<usize>,
+    wrap: Vec<usize>,
+    plain: Vec<u8>,
+    // A span without a source position. All nodes of models share it.
+    pub dummy: u64,
+    pub span: usize,
+    pub statement: usize,
+    pub kinds: usize,
+    pub rv: usize,
+    pub operand: usize,
+    pub ty: usize,
+    param: usize,
+    loop_rule: usize,
+    call_rule: usize,
+}
+
+// Identities in order of discovery, and the position of each plus one.
+struct Table { order: Vec<u64>, at: Vec<u64> }
+
+// A pass over a finished model leaves its numbers as they are (`fixed`).
+pub struct Ids {
+    fns: Table,
+    consts: Table,
+    types: Table,
+    pub fixed: bool,
+    pub fixed_fns: bool,
+}
+
+// The new number of each local plus one, zero for one that must not occur.
+// A traced pass lists the locals in the order of the visit, before renaming.
+pub struct Slots { pub map: Vec<u64>, pub traced: bool, pub trace: Vec<u64> }
+
+// The functions as nodes. Constants and types stay as they are written.
+pub struct Model { pub format: Vec<u8>, pub fns: Vec<u64>, consts: Vec<u8>, types: Vec<u8> }
+
+fn index_of(s: &wire::Layout, name: &[u8]) -> Option<usize> {
+    let t = wire::named(&s,&name)?;
+    Some(t.id)
+}
+
+fn number(out: &mut Vec<usize>, n: usize) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,n);
+}
+
+// Take a copy of a program. New nodes come after those of the program, and
+// no text is added.
+pub fn heap(p: &Image) -> Option<Heap> uses alloc {
+    let s = image::schema()?;
+    let plain = image::plain_choices(&s)?;
+    let mut q = image::empty()?;
+    if !vec_try_reserve(&mut q.cells,p.cells.len()+4096) || !vec_try_reserve(&mut q.bytes,p.bytes.len())
+        || !vec_try_reserve(&mut q.starts,p.starts.len()) { return None; }
+    vec_extend_from_slice(&mut q.cells,&p.cells[1..p.cells.len()]);
+    vec_extend_from_slice(&mut q.bytes,&p.bytes);
+    vec_extend_from_slice(&mut q.starts,&p.starts[2..p.starts.len()]);
+    q.root = p.root;
+    let dummy = image::block(&mut q,3)?;
+    q.cells[dummy+SPAN_FILE] = DUMMY_FILE;
+    let mut form: Vec<usize> = vec_new();
+    let mut first: Vec<usize> = vec_new();
+    let mut end: Vec<usize> = vec_new();
+    let mut kind: Vec<usize> = vec_new();
+    let mut wrap: Vec<usize> = vec_new();
+    for i in 0usize..s.rules.len() {
+        let r = s.rules[i];
+        number(&mut form,r.form);
+        number(&mut first,r.first);
+        number(&mut end,r.end);
+    }
+    for i in 0usize..s.slots.len() {
+        let t = wire::child(s.slots[i]);
+        number(&mut kind,t.id);
+        number(&mut wrap,t.wrappers);
+    }
+    let span = index_of(&s,b"Span")?;
+    let statement = index_of(&s,b"Stmt")?;
+    let kinds = index_of(&s,b"StmtKind")?;
+    let rv = index_of(&s,b"Rvalue")?;
+    let operand = index_of(&s,b"Operand")?;
+    let ty = index_of(&s,b"Ty")?;
+    let param = index_of(&s,b"Param")?;
+    let loop_rule = index_of(&s,b"StmtWhile")?;
+    let call_rule = index_of(&s,b"StmtCall")?;
+    let h = Heap { q: q, s: s, form: form, first: first, end: end, kind: kind, wrap: wrap, plain: plain, dummy: dummy as u64,
+        span: span, statement: statement, kinds: kinds, rv: rv, operand: operand, ty: ty, param: param,
+        loop_rule: loop_rule, call_rule: call_rule,
+    };
+    Some(h)
+}
+
+// ---- Values of a wire type ----------------------------------------------------------------------
+
+// Fields that only a proof reads: the contract of a loop, the witnesses of
+// a call and the number of a statement.
+fn proof_field(h: &Heap, rule: usize, i: usize) -> bool {
+    if rule == h.loop_rule { return i == STMTWHILE_INVARIANTS || i == STMTWHILE_DECREASES || i == STMTWHILE_UNROLL; }
+    (rule == h.call_rule && i == STMTCALL_GHOST_ARGS) || (rule == h.statement && i == STMT_SITE)
+}
+
+fn erased(h: &Heap, s: u64) -> bool { tag(&h.q,get(&h.q,s,STMT_KIND)) == STMTKIND_GHOST }
+
+// Copy a value with everything below it, without ghost code and positions.
+pub fn clone(h: &mut Heap, rule: usize, wrappers: usize, v: u64, fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let w = wrappers & 3;
+    if w == wire::OPTIONAL {
+        if v == 0 { return Some(0); }
+        let inner = clone(&mut h,rule,wrappers >> 2,v-1,fuel-1)?;
+        return Some(inner+1);
+    }
+    if w == wire::LIST {
+        let n = len(&h.q,v);
+        let filter = rule == h.statement && wrappers >> 2 == 0;
+        let mut kept = n;
+        if filter { for i in 0usize..n { if erased(&h,item(&h.q,v,i)) { kept -= 1; } } }
+        if kept == 0 { return Some(0); }
+        let at = image::block(&mut h.q,kept+1)?;
+        h.q.cells[at] = kept as u64;
+        let mut j = at+1;
+        for i in 0usize..n {
+            let x = item(&h.q,v,i);
+            if filter && erased(&h,x) { continue; }
+            let y = clone(&mut h,rule,wrappers >> 2,x,fuel-1)?;
+            h.q.cells[j] = y;
+            j += 1;
+        }
+        return Some(at as u64);
+    }
+    let form = h.form[rule];
+    if form == wire::NUMBER || form == wire::BOOLEAN || form == wire::STRING { return Some(v); }
+    if rule == h.span { return Some(h.dummy); }
+    let first = h.first[rule];
+    if form == wire::CHOICE {
+        if h.plain[rule] == 1 { return Some(v); }
+        let k = tag(&h.q,v);
+        let at = image::block(&mut h.q,2)?;
+        h.q.cells[at] = k;
+        let slot = first+k as usize;
+        if h.kind[slot] != 0 {
+            let x = payload(&h.q,v);
+            let below = h.kind[slot];
+            let wrap = h.wrap[slot];
+            let y = clone(&mut h,below,wrap,x,fuel-1)?;
+            h.q.cells[at+1] = y;
+        }
+        return Some(at as u64);
+    }
+    let n = h.end[rule]-first;
+    let at = image::block(&mut h.q,n)?;
+    for i in 0usize..n {
+        if proof_field(&h,rule,i) { continue; }
+        let x = get(&h.q,v,i);
+        let below = h.kind[first+i];
+        let wrap = h.wrap[first+i];
+        let y = clone(&mut h,below,wrap,x,fuel-1)?;
+        h.q.cells[at+i] = y;
+    }
+    Some(at as u64)
+}
+
+// Whether two values are the same. Values nested too deeply are not.
+pub fn same(h: &Heap, rule: usize, wrappers: usize, v: u64, x: u64, fuel: usize) -> bool decreases fuel {
+    if fuel == 0 { return false; }
+    let w = wrappers & 3;
+    if w == wire::OPTIONAL {
+        if v == 0 || x == 0 { return v == x; }
+        return same(&h,rule,wrappers >> 2,v-1,x-1,fuel-1);
+    }
+    if w == wire::LIST {
+        let n = len(&h.q,v);
+        if n != len(&h.q,x) { return false; }
+        for i in 0usize..n { if !same(&h,rule,wrappers >> 2,item(&h.q,v,i),item(&h.q,x,i),fuel-1) { return false; } }
+        return true;
+    }
+    let form = h.form[rule];
+    if v == x { return true; }
+    if form == wire::NUMBER || form == wire::BOOLEAN || form == wire::STRING || h.plain[rule] == 1 { return false; }
+    let first = h.first[rule];
+    if form == wire::CHOICE {
+        let k = tag(&h.q,v);
+        if k != tag(&h.q,x) { return false; }
+        let slot = first+k as usize;
+        return h.kind[slot] == 0 || same(&h,h.kind[slot],h.wrap[slot],payload(&h.q,v),payload(&h.q,x),fuel-1);
+    }
+    for i in 0usize..h.end[rule]-first {
+        if !same(&h,h.kind[first+i],h.wrap[first+i],get(&h.q,v,i),get(&h.q,x,i),fuel-1) { return false; }
+    }
+    true
+}
+
+pub fn same_type(h: &Heap, a: u64, b: u64) -> bool { same(&h,h.ty,0,a,b,FUEL) }
+pub fn same_types(h: &Heap, a: u64, b: u64) -> bool { same(&h,h.ty,wire::LIST,a,b,FUEL) }
+pub fn same_block(h: &Heap, a: u64, b: u64) -> bool { same(&h,h.statement,wire::LIST,a,b,FUEL) }
+pub fn same_statement(h: &Heap, a: u64, b: u64) -> bool { same(&h,h.statement,0,a,b,FUEL) }
+pub fn clone_type(h: &mut Heap, t: u64) -> Option<u64> uses alloc { let rule = h.ty; clone(&mut h,rule,0,t,FUEL) }
+pub fn clone_statement(h: &mut Heap, s: u64) -> Option<u64> uses alloc { let rule = h.statement; clone(&mut h,rule,0,s,FUEL) }
+pub fn clone_block(h: &mut Heap, b: u64) -> Option<u64> uses alloc { let rule = h.statement; clone(&mut h,rule,wire::LIST,b,FUEL) }
+
+// ---- Renumbering --------------------------------------------------------------------------------
+
+fn table() -> Table uses alloc { Table { order: vec_new(), at: vec_new() } }
+
+pub fn fresh() -> Ids uses alloc {
+    let fns = table();
+    let consts = table();
+    let kinds = table();
+    Ids { fns: fns, consts: consts, types: kinds, fixed: false, fixed_fns: false }
+}
+
+// The numbers of a finished model stay.
+pub fn preserving() -> Ids uses alloc {
+    let mut ids = fresh();
+    ids.fixed = true;
+    ids.fixed_fns = true;
+    ids
+}
+
+pub fn slots() -> Slots uses alloc { Slots { map: vec_new(), traced: false, trace: vec_new() } }
+
+// Every local keeps its number.
+pub fn identity(n: usize, traced: bool) -> Slots uses alloc {
+    let mut out = slots();
+    for i in 0usize..n { append(&mut out.map,(i as u64)+1); }
+    out.traced = traced;
+    out
+}
+
+fn intern(t: &mut Table, id: u64) -> u64 uses alloc {
+    while t.at.len() <= id as usize { append(&mut t.at,0); }
+    let known = t.at[id as usize];
+    if known != 0 { return known-1; }
+    let n = t.order.len() as u64;
+    append(&mut t.order,id);
+    t.at[id as usize] = n+1;
+    n
+}
+
+// Each function below names what it changes by the cell that refers to it, a
+// field of the block `at`. Element i of a list is its field i+1.
+
+fn named(q: &mut Image, ids: &mut Ids, at: u64, field: usize) uses alloc {
+    if ids.fixed { return; }
+    let id = get(&q,at,field);
+    let new = intern(&mut ids.types,id);
+    set(&mut q,at,field,new);
+}
+
+fn ty(q: &mut Image, ids: &mut Ids, at: u64, field: usize, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let t = get(&q,at,field);
+    let k = tag(&q,t);
+    if k == TY_UNIT || k == TY_BOOL || k == TY_INT || k == TY_BIGINT || k == TY_BIGUINT { return true; }
+    if k == TY_STRUCT || k == TY_ENUM || k == TY_REFINED { named(&mut q,&mut ids,t,1); return true; }
+    if k == TY_ARRAY { let of = payload(&q,t); return ty(&mut q,&mut ids,of,0,fuel-1); }
+    if k == TY_SLICE || k == TY_OPTION || k == TY_BOX || k == TY_VEC || k == TY_SHARED { return ty(&mut q,&mut ids,t,1,fuel-1); }
+    false
+}
+
+// A constant is a literal. In particular it never refers to a function or
+// a binder.
+fn literal(q: &mut Image, ids: &mut Ids, at: u64, field: usize, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let v = get(&q,at,field);
+    if !ty(&mut q,&mut ids,v,SPEC_TY,FUEL) { return false; }
+    let kind = get(&q,v,SPEC_KIND);
+    let k = tag(&q,kind);
+    let a = payload(&q,kind);
+    if k == SPECKIND_INT || k == SPECKIND_BOOL || k == SPECKIND_UNIT || k == SPECKIND_NONE { return true; }
+    if k == SPECKIND_SOME || k == SPECKIND_COERCE { return literal(&mut q,&mut ids,kind,1,fuel-1); }
+    if k == SPECKIND_REPEAT { return literal(&mut q,&mut ids,a,0,fuel-1); }
+    let mut parts = a;
+    if k == SPECKIND_STRUCT { named(&mut q,&mut ids,a,0); parts = get(&q,a,1); }
+    else if k == SPECKIND_VARIANT { named(&mut q,&mut ids,a,0); parts = get(&q,a,2); }
+    else if k != SPECKIND_ARRAY { return false; }
+    for i in 0usize..len(&q,parts) { if !literal(&mut q,&mut ids,parts,1+i,fuel-1) { return false; } }
+    true
+}
+
+// An executable use of an erased or missing local has no model. The trace
+// gets the number before the change.
+pub fn local(q: &mut Image, slots: &mut Slots, at: u64, field: usize) -> bool uses alloc {
+    let id = get(&q,at,field);
+    if slots.traced { append(&mut slots.trace,id); }
+    if id >= slots.map.len() as u64 || slots.map[id as usize] == 0 { return false; }
+    set(&mut q,at,field,slots.map[id as usize]-1);
+    true
+}
+
+// A nullable local is stored plus one.
+fn maybe_local(q: &mut Image, slots: &mut Slots, at: u64, field: usize) -> bool uses alloc {
+    let id = get(&q,at,field);
+    if id == 0 { return true; }
+    if slots.traced { append(&mut slots.trace,id-1); }
+    if id > slots.map.len() as u64 || slots.map[(id-1) as usize] == 0 { return false; }
+    set(&mut q,at,field,slots.map[(id-1) as usize]);
+    true
+}
+
+fn operand(q: &mut Image, slots: &mut Slots, at: u64, field: usize) -> bool uses alloc {
+    let o = get(&q,at,field);
+    if tag(&q,o) == OPERAND_CONST { return true; }
+    local(&mut q,&mut slots,o,1)
+}
+
+fn operands(q: &mut Image, slots: &mut Slots, at: u64, field: usize) -> bool uses alloc {
+    let list = get(&q,at,field);
+    for i in 0usize..len(&q,list) { if !operand(&mut q,&mut slots,list,1+i) { return false; } }
+    true
+}
+
+fn place(q: &mut Image, slots: &mut Slots, at: u64, field: usize) -> bool uses alloc {
+    let at_place = get(&q,at,field);
+    if !local(&mut q,&mut slots,at_place,PLACE_LOCAL) { return false; }
+    let proj = get(&q,at_place,PLACE_PROJ);
+    for i in 0usize..len(&q,proj) {
+        let e = item(&q,proj,i);
+        let k = tag(&q,e);
+        if k == PROJ_INDEX { if !local(&mut q,&mut slots,e,1) { return false; } }
+        else if k == PROJ_RANGE {
+            let r = payload(&q,e);
+            if !local(&mut q,&mut slots,r,0) || !local(&mut q,&mut slots,r,1) { return false; }
+        }
+    }
+    true
+}
+
+pub fn rvalue(q: &mut Image, ids: &mut Ids, slots: &mut Slots, rv: u64) -> bool uses alloc {
+    let k = tag(&q,rv);
+    let a = payload(&q,rv);
+    if k == RVALUE_NONE { return true; }
+    if k == RVALUE_BINARY { return operand(&mut q,&mut slots,a,RVBINARY_LHS) && operand(&mut q,&mut slots,a,RVBINARY_RHS); }
+    if k == RVALUE_LOAD || k == RVALUE_LEN || k == RVALUE_TAG { return place(&mut q,&mut slots,rv,1); }
+    if k == RVALUE_STRUCT { named(&mut q,&mut ids,a,RVSTRUCT_TY); return operands(&mut q,&mut slots,a,RVSTRUCT_FIELDS); }
+    if k == RVALUE_VARIANT { named(&mut q,&mut ids,a,RVVARIANT_TY); return operands(&mut q,&mut slots,a,RVVARIANT_FIELDS); }
+    if k == RVALUE_ARRAY { return operands(&mut q,&mut slots,rv,1); }
+    if k == RVALUE_UNARY { return operand(&mut q,&mut slots,a,RVUNARY_ARG); }
+    if k == RVALUE_CAST { return operand(&mut q,&mut slots,a,RVCAST_ARG); }
+    if k == RVALUE_REPEAT { return operand(&mut q,&mut slots,a,RVREPEAT_ELEM); }
+    operand(&mut q,&mut slots,rv,1)
+}
+
+fn call(q: &mut Image, ids: &mut Ids, slots: &mut Slots, a: u64) -> bool uses alloc {
+    if !maybe_local(&mut q,&mut slots,a,STMTCALL_DST) { return false; }
+    let callee = get(&q,a,STMTCALL_CALLEE);
+    let id = payload(&q,callee);
+    if !ids.fixed_fns { let new = intern(&mut ids.fns,id); set(&mut q,callee,1,new); }
+    let args = get(&q,a,STMTCALL_ARGS);
+    for i in 0usize..len(&q,args) {
+        let arg = item(&q,args,i);
+        let k = tag(&q,arg);
+        if k == ARG_VALUE { if !operand(&mut q,&mut slots,arg,1) { return false; } }
+        else if k == ARG_SHARED || k == ARG_MUT { if !place(&mut q,&mut slots,arg,1) { return false; } }
+        else if k == ARG_CONST {
+            let c = payload(&q,arg);
+            if !ids.fixed { let n = intern(&mut ids.consts,c); set(&mut q,arg,1,n); }
+        }
+        else { return false; }
+    }
+    true
+}
+
+fn switch(q: &mut Image, ids: &mut Ids, slots: &mut Slots, a: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 || !operand(&mut q,&mut slots,a,STMTSWITCH_SCRUTINEE) { return false; }
+    let arms = get(&q,a,STMTSWITCH_ARMS);
+    for i in 0usize..len(&q,arms) {
+        let arm = item(&q,arms,i);
+        let pattern = get(&q,arm,SWITCHARM_PATTERN);
+        let k = tag(&q,pattern);
+        if k == PATTERN_SOME { if !maybe_local(&mut q,&mut slots,pattern,1) { return false; } }
+        else if k == PATTERN_BIND {
+            let binds = get(&q,payload(&q,pattern),PATTERNBIND_BINDS);
+            for j in 0usize..len(&q,binds) { if !maybe_local(&mut q,&mut slots,binds,1+j) { return false; } }
+        }
+        if !block(&mut q,&mut ids,&mut slots,arm,SWITCHARM_BODY,fuel-1) { return false; }
+    }
+    true
+}
+
+fn statement(q: &mut Image, ids: &mut Ids, slots: &mut Slots, s: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let kind = get(&q,s,STMT_KIND);
+    let k = tag(&q,kind);
+    let a = payload(&q,kind);
+    if k == STMTKIND_LET {
+        if !local(&mut q,&mut slots,a,STMTLET_DST) { return false; }
+        let rv = get(&q,a,STMTLET_RV);
+        return rvalue(&mut q,&mut ids,&mut slots,rv);
+    }
+    if k == STMTKIND_BOUNDSCHECK {
+        return local(&mut q,&mut slots,a,STMTBOUNDSCHECK_DST) && operand(&mut q,&mut slots,a,STMTBOUNDSCHECK_INDEX)
+            && place(&mut q,&mut slots,a,STMTBOUNDSCHECK_PLACE);
+    }
+    if k == STMTKIND_ASSIGN { return place(&mut q,&mut slots,a,STMTASSIGN_PLACE) && operand(&mut q,&mut slots,a,STMTASSIGN_SRC); }
+    if k == STMTKIND_CALL { return call(&mut q,&mut ids,&mut slots,a); }
+    if k == STMTKIND_IF {
+        return operand(&mut q,&mut slots,a,STMTIF_COND) && block(&mut q,&mut ids,&mut slots,a,STMTIF_THEN_BLOCK,fuel-1)
+            && block(&mut q,&mut ids,&mut slots,a,STMTIF_ELSE_BLOCK,fuel-1);
+    }
+    if k == STMTKIND_SWITCH { return switch(&mut q,&mut ids,&mut slots,a,fuel-1); }
+    if k == STMTKIND_WHILE {
+        return block(&mut q,&mut ids,&mut slots,a,STMTWHILE_HEAD,fuel-1) && operand(&mut q,&mut slots,a,STMTWHILE_COND)
+            && block(&mut q,&mut ids,&mut slots,a,STMTWHILE_BODY,fuel-1);
+    }
+    if k == STMTKIND_RETURN {
+        // The operand is nullable, so its reference is stored plus one.
+        let o = get(&q,a,STMTRETURN_VALUE);
+        if o == 0 || tag(&q,o-1) == OPERAND_CONST { return true; }
+        return local(&mut q,&mut slots,o-1,1);
+    }
+    if k == STMTKIND_VARIANTCHECK { return place(&mut q,&mut slots,a,STMTVARIANTCHECK_PLACE); }
+    if k == STMTKIND_DROP { return place(&mut q,&mut slots,a,STMTDROP_PLACE); }
+    if k == STMTKIND_RANGECHECK {
+        return place(&mut q,&mut slots,a,STMTRANGECHECK_PLACE) && operand(&mut q,&mut slots,a,STMTRANGECHECK_LO)
+            && operand(&mut q,&mut slots,a,STMTRANGECHECK_HI) && local(&mut q,&mut slots,a,STMTRANGECHECK_LO_DST)
+            && local(&mut q,&mut slots,a,STMTRANGECHECK_HI_DST);
+    }
+    k == STMTKIND_UNREACHABLE || k == STMTKIND_BREAK || k == STMTKIND_CONTINUE
+}
+
+pub fn block(q: &mut Image, ids: &mut Ids, slots: &mut Slots, at: u64, field: usize, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let list = get(&q,at,field);
+    statements(&mut q,&mut ids,&mut slots,list,fuel-1)
+}
+
+// Drop the ghost statements of one block and renumber the others.
+fn statements(q: &mut Image, ids: &mut Ids, slots: &mut Slots, list: u64, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let mut kept = 0usize;
+    for i in 0usize..len(&q,list) {
+        let s = item(&q,list,i);
+        if tag(&q,get(&q,s,STMT_KIND)) == STMTKIND_GHOST { continue; }
+        kept += 1;
+        set(&mut q,list,kept,s);
+    }
+    if kept < len(&q,list) { set(&mut q,list,0,kept as u64); }
+    for i in 0usize..kept {
+        let s = item(&q,list,i);
+        if !statement(&mut q,&mut ids,&mut slots,s,fuel-1) { return false; }
+    }
+    true
+}
+
+
+// ---- Building a model ---------------------------------------------------------------------------
+
+fn write(h: &Heap, rule: usize, wrappers: usize, v: u64, out: &mut Vec<u8>) -> bool uses alloc {
+    let full = wire::Type { id: rule, wrappers: wrappers };
+    let text = match image::encode(&h.s,full,&h.q,v) { Some(b) => b, None => { return false; } };
+    put(&mut out,&text);
+    true
+}
+
+fn write_named(h: &Heap, name: &[u8], wrappers: usize, v: u64, out: &mut Vec<u8>) -> bool uses alloc {
+    let t = match wire::named(&h.s,&name) { Some(t) => t, None => { return false; } };
+    write(&h,t.id,wrappers,v,&mut out)
+}
+
+fn flag(on: u64, out: &mut Vec<u8>) uses alloc {
+    if on == 1 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+// The vector operations that a learned function can use. Their Core body is
+// absent, and the model names the operation in its place.
+fn vector_operation(q: &Image, intrinsic: u64) -> bool {
+    if intrinsic == 0 || tag(&q,intrinsic-1) != INTRINSIC_HEAP { return false; }
+    let op = payload(&q,intrinsic-1);
+    op == HEAPOP_VECNEW || op == HEAPOP_VECTRYRESERVE || op == HEAPOP_VECPUSH || op == HEAPOP_VECEXTENDFROMSLICE
+        || op == HEAPOP_VECCAPACITY || op == HEAPOP_VECTRUNCATE || op == HEAPOP_VECREVERSE || op == HEAPOP_VECPOP
+}
+
+fn function(h: &mut Heap, ids: &mut Ids, f: u64) -> Option<u64> uses alloc {
+    let intrinsic = get(&h.q,f,FUNC_INTRINSIC);
+    if get(&h.q,f,FUNC_PARTIAL) == 1 || get(&h.q,f,FUNC_TEST) == 1 { return None; }
+    let effects = get(&h.q,f,FUNC_EFFECTS);
+    for i in 0usize..len(&h.q,effects) { if item(&h.q,effects,i) != EFFECT_ALLOC { return None; } }
+    let source = get(&h.q,f,FUNC_BODY);
+    if intrinsic == 0 { if source == 0 { return None; } }
+    else if source != 0 || !vector_operation(&h.q,intrinsic) { return None; }
+    let out = image::block(&mut h.q,SIZE)? as u64;
+    let mut names = slots();
+    let mut kinds: Vec<u64> = vec_new();
+    let locals = get(&h.q,f,FUNC_LOCALS);
+    let rule = h.ty;
+    for i in 0usize..len(&h.q,locals) {
+        let l = item(&h.q,locals,i);
+        if get(&h.q,l,LOCALDECL_GHOST) == 1 { append(&mut names.map,0); continue; }
+        let source_type = get(&h.q,l,LOCALDECL_TY);
+        let t = clone(&mut h,rule,0,source_type,FUEL)?;
+        append(&mut kinds,t);
+        append(&mut names.map,kinds.len() as u64);
+    }
+    let list = image::list(&mut h.q,&kinds)?;
+    set(&mut h.q,out,LOCALS,list);
+    for i in 0usize..len(&h.q,list) { if !ty(&mut h.q,&mut ids,list,1+i,FUEL) { return None; } }
+    let mut kept: Vec<u64> = vec_new();
+    let params = get(&h.q,f,FUNC_PARAMS);
+    for i in 0usize..len(&h.q,params) {
+        let one = item(&h.q,params,i);
+        let mode = get(&h.q,one,PARAM_MODE);
+        if mode == PARAMMODE_GHOST { continue; }
+        let mut fields = [0u64; 2];
+        fields[PARAM_LOCAL] = get(&h.q,one,PARAM_LOCAL);
+        fields[PARAM_MODE] = mode;
+        let copy = image::node(&mut h.q,&fields)?;
+        if !local(&mut h.q,&mut names,copy,PARAM_LOCAL) { return None; }
+        append(&mut kept,copy);
+    }
+    let kept_list = image::list(&mut h.q,&kept)?;
+    set(&mut h.q,out,PARAMS,kept_list);
+    let source_ret = get(&h.q,f,FUNC_RET);
+    let ret = clone(&mut h,rule,0,source_ret,FUEL)?;
+    set(&mut h.q,out,RET,ret);
+    if !ty(&mut h.q,&mut ids,out,RET,FUEL) { return None; }
+    if source != 0 {
+        let body = clone_block(&mut h,source-1)?;
+        set(&mut h.q,out,BODY,body);
+    }
+    set(&mut h.q,out,INTRINSIC,intrinsic);
+    set(&mut h.q,out,EFFECTS,effects);
+    if !block(&mut h.q,&mut ids,&mut names,out,BODY,FUEL) { return None; }
+    Some(out)
+}
+
+// Field and variant names stay, so that exchanging two slots of the same
+// type changes the model. Only the base of a refinement is executable.
+fn layout(h: &mut Heap, ids: &mut Ids, def: u64, out: &mut Vec<u8>) -> bool uses alloc {
+    let k = tag(&h.q,def);
+    let d = payload(&h.q,def);
+    let rule = h.ty;
+    if k == TYPEDEF_REFINE {
+        let cell = match image::block(&mut h.q,1) { Some(c) => c, None => { return false; } };
+        let source = get(&h.q,d,REFINEDEF_BASE);
+        let base = match clone(&mut h,rule,0,source,FUEL) { Some(t) => t, None => { return false; } };
+        h.q.cells[cell] = base;
+        put(&mut out,b"{\"Refined\":");
+        if !ty(&mut h.q,&mut ids,cell as u64,0,FUEL) || !write(&h,rule,0,base,&mut out) { return false; }
+        put(&mut out,b"}");
+        return true;
+    }
+    if k == TYPEDEF_STRUCT {
+        let field = match index_of(&h.s,b"FieldDef") { Some(f) => f, None => { return false; } };
+        let source = get(&h.q,d,STRUCTDEF_FIELDS);
+        let fields = match clone(&mut h,field,wire::LIST,source,FUEL) { Some(f) => f, None => { return false; } };
+        for i in 0usize..len(&h.q,fields) {
+            let one = item(&h.q,fields,i);
+            if !ty(&mut h.q,&mut ids,one,FIELDDEF_TY,FUEL) { return false; }
+        }
+        put(&mut out,b"{\"Struct\":{\"copy\":");
+        flag(get(&h.q,d,STRUCTDEF_COPY),&mut out);
+        put(&mut out,b",\"fields\":");
+        if !write(&h,field,wire::LIST,fields,&mut out) { return false; }
+        put(&mut out,b",\"linear\":");
+        flag(get(&h.q,d,STRUCTDEF_LINEAR),&mut out);
+        put(&mut out,b"}}");
+        return true;
+    }
+    let source = get(&h.q,d,ENUMDEF_PAYLOADS);
+    let payloads = match clone(&mut h,rule,wire::LIST+(wire::LIST << 2),source,FUEL) { Some(f) => f, None => { return false; } };
+    let mut carried = 0usize;
+    for i in 0usize..len(&h.q,payloads) {
+        let list = item(&h.q,payloads,i);
+        carried += len(&h.q,list);
+        for j in 0usize..len(&h.q,list) { if !ty(&mut h.q,&mut ids,list,1+j,FUEL) { return false; } }
+    }
+    put(&mut out,b"{\"Enum\":{\"payloads\":");
+    if carried > 0 { if !write(&h,rule,wire::LIST+(wire::LIST << 2),payloads,&mut out) { return false; } } else { put(&mut out,b"[]"); }
+    put(&mut out,b",\"variants\":");
+    if !write_named(&h,b"str",wire::LIST,get(&h.q,d,ENUMDEF_VARIANTS),&mut out) { return false; }
+    put(&mut out,b"}}");
+    true
+}
+
+// An entry of a table of the program. A reference may name none.
+fn entry(q: &Image, table: usize, id: usize) -> Option<u64> {
+    let list = get(&q,q.root,table);
+    if id < len(&q,list) { Some(item(&q,list,id)) } else { None }
+}
+
+pub fn build(h: &mut Heap, root: usize, format: &[u8]) -> Option<Model> uses alloc {
+    let mut ids = fresh();
+    let mut fns: Vec<u64> = vec_new();
+    let mut constants: Vec<u8> = vec_new();
+    let mut layouts: Vec<u8> = vec_new();
+    let first = intern(&mut ids.fns,root as u64);
+    let mut n = first as usize;
+    while n < ids.fns.order.len() {
+        let id = ids.fns.order[n] as usize;
+        n += 1;
+        let f = entry(&h.q,PROGRAM_FNS,id)?;
+        let g = function(&mut h,&mut ids,f)?;
+        append(&mut fns,g);
+    }
+    // An argument can lend an entry of the table of constants. A constant in
+    // an expression is an operand and has no entry here.
+    let value_rule = index_of(&h.s,b"Spec")?;
+    let rule = h.ty;
+    n = 0;
+    while n < ids.consts.order.len() {
+        let id = ids.consts.order[n] as usize;
+        if n > 0 { put(&mut constants,b","); }
+        n += 1;
+        let c = entry(&h.q,PROGRAM_CONSTS,id)?;
+        let at = image::block(&mut h.q,2)?;
+        let source_type = get(&h.q,c,CONSTDEF_TY);
+        let t = clone(&mut h,rule,0,source_type,FUEL)?;
+        h.q.cells[at] = t;
+        let source_value = get(&h.q,c,CONSTDEF_VALUE);
+        let v = clone(&mut h,value_rule,0,source_value,FUEL)?;
+        h.q.cells[at+1] = v;
+        if !ty(&mut h.q,&mut ids,at as u64,0,FUEL) || !literal(&mut h.q,&mut ids,at as u64,1,FUEL) { return None; }
+        put(&mut constants,b"{\"ty\":");
+        if !write(&h,rule,0,t,&mut constants) { return None; }
+        put(&mut constants,b",\"value\":");
+        if !write(&h,value_rule,0,v,&mut constants) { return None; }
+        put(&mut constants,b"}");
+    }
+    // Functions and constants introduce named types, and fields refer to
+    // further ones, so the table grows while it is written.
+    n = 0;
+    while n < ids.types.order.len() {
+        let id = ids.types.order[n] as usize;
+        if n > 0 { put(&mut layouts,b","); }
+        n += 1;
+        let def = entry(&h.q,PROGRAM_TYPES,id)?;
+        if !layout(&mut h,&mut ids,def,&mut layouts) { return None; }
+    }
+    let mut name: Vec<u8> = vec_new();
+    put(&mut name,&format);
+    Some(Model { format: name, fns: fns, consts: constants, types: layouts })
+}
+
+// Canonical JSON of a model.
+pub fn text(h: &Heap, m: &Model) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"{\"consts\":[");
+    put(&mut out,&m.consts);
+    put(&mut out,b"],\"fns\":[");
+    for i in 0usize..m.fns.len() {
+        let f = m.fns[i];
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"body\":");
+        if !write(&h,h.statement,wire::LIST,get(&h.q,f,BODY),&mut out) { return None; }
+        if len(&h.q,get(&h.q,f,EFFECTS)) > 0 {
+            put(&mut out,b",\"effects\":");
+            if !write_named(&h,b"Effect",wire::LIST,get(&h.q,f,EFFECTS),&mut out) { return None; }
+        }
+        if get(&h.q,f,INTRINSIC) != 0 {
+            put(&mut out,b",\"intrinsic\":");
+            if !write_named(&h,b"Intrinsic",0,get(&h.q,f,INTRINSIC)-1,&mut out) { return None; }
+        }
+        put(&mut out,b",\"locals\":");
+        if !write(&h,h.ty,wire::LIST,get(&h.q,f,LOCALS),&mut out) { return None; }
+        put(&mut out,b",\"params\":");
+        if !write(&h,h.param,wire::LIST,get(&h.q,f,PARAMS),&mut out) { return None; }
+        put(&mut out,b",\"ret\":");
+        if !write(&h,h.ty,0,get(&h.q,f,RET),&mut out) { return None; }
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"],\"format\":\"");
+    put(&mut out,&m.format);
+    put(&mut out,b"\",\"types\":[");
+    put(&mut out,&m.types);
+    put(&mut out,b"]}");
+    Some(out)
+}
+
+// Number the functions of a model again by their first call after a rewrite
+// that can move or drop calls. Functions without a caller go.
+pub fn renumber(h: &mut Heap, m: &mut Model) -> bool uses alloc {
+    let mut ids = preserving();
+    ids.fixed_fns = false;
+    let first = intern(&mut ids.fns,0);
+    let mut kept: Vec<u64> = vec_new();
+    let mut n = first as usize;
+    while n < ids.fns.order.len() {
+        let id = ids.fns.order[n] as usize;
+        n += 1;
+        if id >= m.fns.len() { return false; }
+        let f = m.fns[id];
+        let mut names = identity(len(&h.q,get(&h.q,f,LOCALS)),false);
+        if !block(&mut h.q,&mut ids,&mut names,f,BODY,FUEL) { return false; }
+        append(&mut kept,f);
+    }
+    let mut left = m.fns.len();
+    while left > 0 { left -= 1; let gone = vec_remove(&mut m.fns,left); }
+    for i in 0usize..kept.len() { append(&mut m.fns,kept[i]); }
+    true
+}
+
+// The complete text of a closure, or none for one that has no model.
+pub fn closure(h: &mut Heap, root: usize, format: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let m = build(&mut h,root,&format)?;
+    text(&h,&m)
+}

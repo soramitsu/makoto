@@ -557,7 +557,7 @@ fn print_lemma(p: &Image, id: u64, l: u64, out: &mut Vec<u8>) uses alloc {
     print_measure(&p,locals,get(&p,l,LEMMA_DECREASES),&mut out);
     if body == 0 { return; }
     put(&mut out,b"  {\n");
-    code(&p,locals,STEPS,body-1,2,&mut out,1024);
+    code(&p,locals,STEPS,body-1,2,&mut out);
     put(&mut out,b"  }\n");
 }
 
@@ -617,7 +617,7 @@ fn print_func(p: &Image, id: u64, f: u64, out: &mut Vec<u8>) uses alloc {
     let body = get(&p,f,FUNC_BODY);
     if body == 0 { return; }
     put(&mut out,b"  {\n");
-    code(&p,locals,BLOCK,body-1,2,&mut out,1024);
+    code(&p,locals,BLOCK,body-1,2,&mut out);
     put(&mut out,b"  }\n");
 }
 
@@ -687,7 +687,6 @@ fn print_example(p: &Image, e: u64, out: &mut Vec<u8>) uses alloc {
 
 const BLOCK: usize = 0;
 const STEPS: usize = 1;
-const GHOST: usize = 2;
 
 fn pad(depth: usize, out: &mut Vec<u8>) uses alloc { for i in 0usize..depth { put(&mut out,b"  "); } }
 
@@ -703,123 +702,154 @@ fn close(depth: usize, text: &[u8], out: &mut Vec<u8>) uses alloc {
     put(&mut out,&text);
 }
 
-// One recursive function over blocks, lists of proof steps and the rest of
-// the line of one ghost statement.
-fn code(p: &Image, locals: u64, form: usize, at: u64, depth: usize, out: &mut Vec<u8>, fuel: usize) uses alloc
-    decreases fuel
-{
-    assert fuel > 0;
-    if form == STEPS {
-        for i in 0usize..len(&p,at) {
-            let g = item(&p,at,i);
-            put_site(get(&p,g,GHOSTSTMT_SITE),depth,&mut out);
-            code(&p,locals,GHOST,get(&p,g,GHOSTSTMT_KIND),depth,&mut out,fuel-1);
+// What is still to be written of a body, in rows of a form, a node, the
+// depth of its lines and the next index in a list. Blocks nest without a
+// bound, so they are in a list and the last row is the next one.
+const ARMS: usize = 3;
+const GHOST_ARMS: usize = 4;
+const TEST: usize = 5;
+const OTHERWISE: usize = 6;
+const END: usize = 7;
+
+fn later(todo: &mut Vec<u64>, form: usize, at: u64, depth: usize, next: usize) uses alloc {
+    append(&mut todo,form as u64);
+    append(&mut todo,at);
+    append(&mut todo,depth as u64);
+    append(&mut todo,next as u64);
+}
+
+// A block or a list of proof steps, each on its own lines.
+fn code(p: &Image, locals: u64, list: usize, body: u64, indent: usize, out: &mut Vec<u8>) uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    later(&mut todo,list,body,indent,0);
+    while todo.len() > 0 {
+        let n = todo.len();
+        let i = vec_remove(&mut todo,n-1) as usize;
+        let depth = vec_remove(&mut todo,n-2) as usize;
+        let at = vec_remove(&mut todo,n-3);
+        let form = vec_remove(&mut todo,n-4) as usize;
+        if form == END { close(depth,b"}\n",&mut out); continue; }
+        if form == OTHERWISE { close(depth,b"} else {\n",&mut out); continue; }
+        if form == TEST { put_test(&p,locals,at,depth,&mut out); continue; }
+        if i >= len(&p,at) { continue; }
+        later(&mut todo,form,at,depth,i+1);
+        let x = item(&p,at,i);
+        if form == ARMS || form == GHOST_ARMS {
+            pad(depth,&mut out);
+            later(&mut todo,END,0,depth,0);
+            if form == ARMS {
+                put_pattern(&p,locals,get(&p,x,SWITCHARM_PATTERN),&mut out);
+                later(&mut todo,BLOCK,get(&p,x,SWITCHARM_BODY),depth+1,0);
+            } else {
+                put_spec_pattern(&p,locals,get(&p,x,GHOSTARM_PATTERN),&mut out);
+                later(&mut todo,STEPS,get(&p,x,GHOSTARM_STEPS),depth+1,0);
+            }
+            put(&mut out,b" => {\n");
+            continue;
         }
-        return;
-    }
-    if form == GHOST {
-        let k = tag(&p,at);
-        let g = payload(&p,at);
-        put(&mut out,b"ghost ");
-        if k == GHOSTKIND_ASSERTBY {
-            put(&mut out,b"assert ");
-            put_spec(&p,locals,get(&p,g,GHOSTBY_PROP),&mut out);
-            put(&mut out,b" by {\n");
-            code(&p,locals,STEPS,get(&p,g,GHOSTBY_STEPS),depth+1,&mut out,fuel-1);
-        } else if k == GHOSTKIND_ASSERTFORALL {
-            put(&mut out,b"assert forall |");
-            put_binders(&p,locals,get(&p,g,GHOSTFORALL_BINDERS),&mut out);
-            put(&mut out,b"| ");
-            let guard = get(&p,g,GHOSTFORALL_GUARD);
-            if guard != 0 {
-                put_spec(&p,locals,guard-1,&mut out);
-                put(&mut out,b" ==> ");
-            }
-            put_spec(&p,locals,get(&p,g,GHOSTFORALL_PROP),&mut out);
-            put(&mut out,b" by {\n");
-            code(&p,locals,STEPS,get(&p,g,GHOSTFORALL_STEPS),depth+1,&mut out,fuel-1);
-        } else if k == GHOSTKIND_IF {
-            put(&mut out,b"if ");
-            put_spec(&p,locals,get(&p,g,GHOSTIF_COND),&mut out);
-            put(&mut out,b" {\n");
-            code(&p,locals,STEPS,get(&p,g,GHOSTIF_THEN_STEPS),depth+1,&mut out,fuel-1);
-            close(depth,b"} else {\n",&mut out);
-            code(&p,locals,STEPS,get(&p,g,GHOSTIF_ELSE_STEPS),depth+1,&mut out,fuel-1);
-        } else if k == GHOSTKIND_MATCH {
-            put(&mut out,b"match ");
-            put_spec(&p,locals,get(&p,g,GHOSTMATCH_SCRUTINEE),&mut out);
-            put(&mut out,b" {\n");
-            let arms = get(&p,g,GHOSTMATCH_ARMS);
-            for i in 0usize..len(&p,arms) {
-                let a = item(&p,arms,i);
-                pad(depth+1,&mut out);
-                put_spec_pattern(&p,locals,get(&p,a,GHOSTARM_PATTERN),&mut out);
-                put(&mut out,b" => {\n");
-                code(&p,locals,STEPS,get(&p,a,GHOSTARM_STEPS),depth+2,&mut out,fuel-1);
-                close(depth+1,b"}\n",&mut out);
-            }
-        } else {
-            put_ghost(&p,locals,at,&mut out);
-            put(&mut out,b"\n");
-            return;
+        if form == STEPS {
+            put_site(get(&p,x,GHOSTSTMT_SITE),depth,&mut out);
+            put_step(&p,locals,get(&p,x,GHOSTSTMT_KIND),depth,&mut out,&mut todo);
+            continue;
         }
-        close(depth,b"}\n",&mut out);
-        return;
+        put_site(get(&p,x,STMT_SITE),depth,&mut out);
+        put_block_stmt(&p,locals,get(&p,x,STMT_KIND),depth,&mut out,&mut todo);
     }
-    for i in 0usize..len(&p,at) {
-        let s = item(&p,at,i);
-        let kind = get(&p,s,STMT_KIND);
-        let k = tag(&p,kind);
-        let v = payload(&p,kind);
-        put_site(get(&p,s,STMT_SITE),depth,&mut out);
-        if k == STMTKIND_IF {
-            put(&mut out,b"if ");
-            put_operand(&p,locals,get(&p,v,STMTIF_COND),&mut out);
-            put(&mut out,b" {\n");
-            code(&p,locals,BLOCK,get(&p,v,STMTIF_THEN_BLOCK),depth+1,&mut out,fuel-1);
-            close(depth,b"} else {\n",&mut out);
-            code(&p,locals,BLOCK,get(&p,v,STMTIF_ELSE_BLOCK),depth+1,&mut out,fuel-1);
-            close(depth,b"}\n",&mut out);
-        } else if k == STMTKIND_SWITCH {
-            put(&mut out,b"switch ");
-            put_operand(&p,locals,get(&p,v,STMTSWITCH_SCRUTINEE),&mut out);
-            put(&mut out,b" {\n");
-            let arms = get(&p,v,STMTSWITCH_ARMS);
-            for j in 0usize..len(&p,arms) {
-                let a = item(&p,arms,j);
-                pad(depth+1,&mut out);
-                put_pattern(&p,locals,get(&p,a,SWITCHARM_PATTERN),&mut out);
-                put(&mut out,b" => {\n");
-                code(&p,locals,BLOCK,get(&p,a,SWITCHARM_BODY),depth+2,&mut out,fuel-1);
-                close(depth+1,b"}\n",&mut out);
-            }
-            close(depth,b"}\n",&mut out);
-        } else if k == STMTKIND_WHILE {
-            if get(&p,v,STMTWHILE_UNROLL) == 1 { put(&mut out,b"#[unroll] "); }
-            put(&mut out,b"while {\n");
-            code(&p,locals,BLOCK,get(&p,v,STMTWHILE_HEAD),depth+1,&mut out,fuel-1);
-            close(depth,b"} test ",&mut out);
-            put_operand(&p,locals,get(&p,v,STMTWHILE_COND),&mut out);
-            put(&mut out,b"\n");
-            let invariants = get(&p,v,STMTWHILE_INVARIANTS);
-            for j in 0usize..len(&p,invariants) {
-                close(depth+1,b"invariant ",&mut out);
-                put_spec(&p,locals,get(&p,item(&p,invariants,j),CLAUSE_PROP),&mut out);
-                put(&mut out,b"\n");
-            }
-            close(depth+1,b"decreases ",&mut out);
-            put_specs(&p,locals,get(&p,v,STMTWHILE_DECREASES),&mut out);
-            put(&mut out,b"\n");
-            close(depth,b"do {\n",&mut out);
-            code(&p,locals,BLOCK,get(&p,v,STMTWHILE_BODY),depth+1,&mut out,fuel-1);
-            close(depth,b"}\n",&mut out);
-        } else if k == STMTKIND_GHOST {
-            code(&p,locals,GHOST,v,depth,&mut out,fuel-1);
-        } else {
-            put_line(&p,locals,kind,&mut out);
-            put(&mut out,b"\n");
+}
+
+// The rest of the first line of a ghost statement. What nests in it joins
+// `todo`, last part first.
+fn put_step(p: &Image, locals: u64, at: u64, depth: usize, out: &mut Vec<u8>, todo: &mut Vec<u64>) uses alloc {
+    let k = tag(&p,at);
+    let g = payload(&p,at);
+    put(&mut out,b"ghost ");
+    if k == GHOSTKIND_ASSERTBY {
+        put(&mut out,b"assert ");
+        put_spec(&p,locals,get(&p,g,GHOSTBY_PROP),&mut out);
+        put(&mut out,b" by {\n");
+        later(&mut todo,END,0,depth,0);
+        later(&mut todo,STEPS,get(&p,g,GHOSTBY_STEPS),depth+1,0);
+    } else if k == GHOSTKIND_ASSERTFORALL {
+        put(&mut out,b"assert forall |");
+        put_binders(&p,locals,get(&p,g,GHOSTFORALL_BINDERS),&mut out);
+        put(&mut out,b"| ");
+        let guard = get(&p,g,GHOSTFORALL_GUARD);
+        if guard != 0 {
+            put_spec(&p,locals,guard-1,&mut out);
+            put(&mut out,b" ==> ");
         }
+        put_spec(&p,locals,get(&p,g,GHOSTFORALL_PROP),&mut out);
+        put(&mut out,b" by {\n");
+        later(&mut todo,END,0,depth,0);
+        later(&mut todo,STEPS,get(&p,g,GHOSTFORALL_STEPS),depth+1,0);
+    } else if k == GHOSTKIND_IF {
+        put(&mut out,b"if ");
+        put_spec(&p,locals,get(&p,g,GHOSTIF_COND),&mut out);
+        put(&mut out,b" {\n");
+        later(&mut todo,END,0,depth,0);
+        later(&mut todo,STEPS,get(&p,g,GHOSTIF_ELSE_STEPS),depth+1,0);
+        later(&mut todo,OTHERWISE,0,depth,0);
+        later(&mut todo,STEPS,get(&p,g,GHOSTIF_THEN_STEPS),depth+1,0);
+    } else if k == GHOSTKIND_MATCH {
+        put(&mut out,b"match ");
+        put_spec(&p,locals,get(&p,g,GHOSTMATCH_SCRUTINEE),&mut out);
+        put(&mut out,b" {\n");
+        later(&mut todo,END,0,depth,0);
+        later(&mut todo,GHOST_ARMS,get(&p,g,GHOSTMATCH_ARMS),depth+1,0);
+    } else {
+        put_ghost(&p,locals,at,&mut out);
+        put(&mut out,b"\n");
     }
+}
+
+// The same for a statement.
+fn put_block_stmt(p: &Image, locals: u64, kind: u64, depth: usize, out: &mut Vec<u8>, todo: &mut Vec<u64>) uses alloc {
+    let k = tag(&p,kind);
+    let v = payload(&p,kind);
+    if k == STMTKIND_IF {
+        put(&mut out,b"if ");
+        put_operand(&p,locals,get(&p,v,STMTIF_COND),&mut out);
+        put(&mut out,b" {\n");
+        later(&mut todo,END,0,depth,0);
+        later(&mut todo,BLOCK,get(&p,v,STMTIF_ELSE_BLOCK),depth+1,0);
+        later(&mut todo,OTHERWISE,0,depth,0);
+        later(&mut todo,BLOCK,get(&p,v,STMTIF_THEN_BLOCK),depth+1,0);
+    } else if k == STMTKIND_SWITCH {
+        put(&mut out,b"switch ");
+        put_operand(&p,locals,get(&p,v,STMTSWITCH_SCRUTINEE),&mut out);
+        put(&mut out,b" {\n");
+        later(&mut todo,END,0,depth,0);
+        later(&mut todo,ARMS,get(&p,v,STMTSWITCH_ARMS),depth+1,0);
+    } else if k == STMTKIND_WHILE {
+        if get(&p,v,STMTWHILE_UNROLL) == 1 { put(&mut out,b"#[unroll] "); }
+        put(&mut out,b"while {\n");
+        later(&mut todo,END,0,depth,0);
+        later(&mut todo,BLOCK,get(&p,v,STMTWHILE_BODY),depth+1,0);
+        later(&mut todo,TEST,v,depth,0);
+        later(&mut todo,BLOCK,get(&p,v,STMTWHILE_HEAD),depth+1,0);
+    } else if k == STMTKIND_GHOST {
+        put_step(&p,locals,v,depth,&mut out,&mut todo);
+    } else {
+        put_line(&p,locals,kind,&mut out);
+        put(&mut out,b"\n");
+    }
+}
+
+// The lines between the head and the body of a loop.
+fn put_test(p: &Image, locals: u64, v: u64, depth: usize, out: &mut Vec<u8>) uses alloc {
+    close(depth,b"} test ",&mut out);
+    put_operand(&p,locals,get(&p,v,STMTWHILE_COND),&mut out);
+    put(&mut out,b"\n");
+    let invariants = get(&p,v,STMTWHILE_INVARIANTS);
+    for j in 0usize..len(&p,invariants) {
+        close(depth+1,b"invariant ",&mut out);
+        put_spec(&p,locals,get(&p,item(&p,invariants,j),CLAUSE_PROP),&mut out);
+        put(&mut out,b"\n");
+    }
+    close(depth+1,b"decreases ",&mut out);
+    put_specs(&p,locals,get(&p,v,STMTWHILE_DECREASES),&mut out);
+    put(&mut out,b"\n");
+    close(depth,b"do {\n",&mut out);
 }
 
 // One line for a statement with its site and without nested blocks.

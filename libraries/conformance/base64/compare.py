@@ -126,13 +126,16 @@ def check_sizes(binary):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kamotsu", type=Path, default=LIBRARIES.parent / "target/release/kamotsu")
+    parser.add_argument("--kamotsu", type=Path, default=LIBRARIES.parent / "target/makoto/bin/kamotsu")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="makoto-base64-") as tmp:
         work = Path(tmp).resolve()
-        compiler = work / "kamotsu"
+        # The compiler starts the programs in libexec beside its directory.
+        compiler = work / "compiler/bin/kamotsu"
+        compiler.parent.mkdir(parents=True)
         shutil.copy2(args.kamotsu, compiler)
         compiler.chmod(0o555)
+        shutil.copytree(args.kamotsu.resolve().parent.parent / "libexec", work / "compiler/libexec")
         root = work / "packages"
         subprocess.run([sys.executable, "-B", LIBRARIES / "checkout.py", "--export-release", "base64", root],
                        check=True)

@@ -5,6 +5,8 @@
 //
 //   set NAME VALUE            steps depth output workspace records spec-steps
 //                             spec-depth seed; check and orders take on or off
+//   set input on|off          on: the program reads standard input, and its
+//                             output goes to standard output and not here
 //   set alloc never|at N,..|seed N
 //   world JSON                the inputs of clock, random and environment
 //   inputs                    what is known about them
@@ -24,6 +26,7 @@
 //   candidate FUNCTION K ENTRY [FINAL [RESULT]]
 //   normalize FUNCTION
 //   model FUNCTION            the digest of its contract model
+//   model-text FUNCTION       the canonical JSON of that model
 //   cases                     the check of all contract cases and models
 //   states FUNCTION SITE:LOCAL,.. ..
 //                             states of a closed test under those contracts
@@ -249,6 +252,12 @@ fn contracts(x: &mut Exec, p: &Image, line: &[u8], out: &mut Vec<u8>) uses alloc
         fid = function(&p,&name);
         if fid == NO_FUNCTION { put(&mut out,b"error no function\n"); return; }
     }
+    if line.len() > 5 && line[5] == 45 {
+        let model = int_model::text(&p,fid);
+        match model { Some(t) => { put(&mut out,&t); }, None => { put(&mut out,b"none"); }, }
+        put(&mut out,b"\n");
+        return;
+    }
     if line[0] == 109 {
         match int_model::digest(&p,fid) { Some(d) => { put(&mut out,&d); }, None => { put(&mut out,b"none"); }, }
         put(&mut out,b"\n");
@@ -404,6 +413,10 @@ fn companion(x: &mut Exec, p: &Image, line: &[u8], out: &mut Vec<u8>) uses alloc
         at = end;
         k += 3;
     }
+    let mut n = int_report::notes();
+    let row = item(&p,get(&p,p.root,core_ids::PROGRAM_EXAMPLES),i as usize);
+    int_show::example_notes(&p,get(&p,row,core_ids::EXAMPLE_NAME),&e,&mut n);
+    int_report::put_notes(&n,b"note ",&mut out);
     if e.ran { let returned = x.stop == int_state::RUNNING; put_run(&mut x,&p,returned,&mut out); }
     if e.compared { if e.matches { put(&mut out,b"matches yes\n"); } else { put(&mut out,b"matches no\n"); } }
     if e.differs != 0 {
@@ -572,6 +585,7 @@ pub fn defaults(x: &mut Exec) {
     x.explicit_depth = false;
     x.check = true;
     x.live = false;
+    x.linux = false;
     x.sched_seed = 0;
     x.alloc_mode = int_state::NEVER_FAILS;
     x.comparing = false;
@@ -617,7 +631,9 @@ fn set(x: &mut Exec, p: &Image, line: &[u8]) -> bool uses alloc {
     }
     let on = is(&value,b"on");
     if is(&name,b"check") { x.check = on; return on || is(&value,b"off"); }
+    if is(&name,b"linux") { x.linux = on; return on || is(&value,b"off"); }
     if is(&name,b"orders") { x.comparing = on; return on || is(&value,b"off"); }
+    if is(&name,b"input") { x.live = on; x.input = int_state::READABLE; return on || is(&value,b"off"); }
     if is(&name,b"cover") { if on { int_cover::start(&mut x,&p); } return on; }
     if value.len() == 0 { return false; }
     let n = number(&value);
@@ -708,7 +724,7 @@ pub fn answer(x: &mut Exec, p: &Image, line: &[u8], out: &mut Vec<u8>) uses allo
     else if is(&first,b"clause") || is(&first,b"candidate") { clause(&mut x,&p,&line,&mut out); }
     else if is(&first,b"same") { same(&p,&line,&mut out); }
     else if is(&first,b"normalize") { normalize(&mut x,&p,&line,&mut out); }
-    else if is(&first,b"model") || is(&first,b"cases") || is(&first,b"states") { contracts(&mut x,&p,&line,&mut out); }
+    else if is(&first,b"model") || is(&first,b"model-text") || is(&first,b"cases") || is(&first,b"states") { contracts(&mut x,&p,&line,&mut out); }
     else if is(&first,b"validate") {
         let mut message: Vec<u8> = vec_new();
         if int_admit::admitted(&p,&mut message) { put(&mut out,b"valid\n"); } else { put_quoted(&mut out,b"refused ",&message); }

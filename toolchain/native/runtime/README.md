@@ -1,7 +1,8 @@
 # C runtime and linking of native programs
 
 The interface is in [CONTRACT.md](../CONTRACT.md), sections "Machine code"
-and "Runtime and linking". macOS on ARM64 with Xcode only.
+and "Runtime and linking". The scripts here are for macOS on ARM64 with
+Xcode. [linux/](../linux/README.md) builds the same `runtime.c` for Linux.
 
 ```sh
 sh build.sh OUTPUT.o [SOURCE.c]              # compile the runtime

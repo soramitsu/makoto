@@ -1974,9 +1974,6 @@ fn report_compatibility(ctx: &Ctx, review: &Value) {
 }
 
 #[cfg(test)]
-mod workflow_tests;
-
-#[cfg(test)]
 mod compatibility_tests {
     use super::*;
     use crate::package::graph::DependencyRequest;

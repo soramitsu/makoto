@@ -70,12 +70,12 @@ nested 'state.keep = 0;'
 different
 
 note 'A state with 4096 bytes in it, a flag and 32 more bytes'
-promise='result.len() == 32' admitted='[5u8;32]' forbidden='[5u8;33]'
+promise='result[0] == old(s).tag[0]' admitted='[5u8;32]' forbidden='[6u8;32]'
 pair '#[derive(Copy)] pub struct Page { bytes:[u8;4096], ready:bool }' 's:&mut Frame' \
     'Frame { page: Page { bytes: [0u8;4096], ready: false }, tag: [5u8;32] } => Frame { page: Page { bytes: [0u8;4096], ready: true }, tag: [5u8;32] }' '[u8;32]' \
     'refresh(&mut s); s.page.bytes[4095] = s.page.bytes[4095] ^ 1; s.tag' 'refresh(&mut s); s.page.bytes[4095] = s.page.bytes[4095] ^ 1; s.tag'
-{ sed -n 1p source/src/step.mkt; echo '#[derive(Copy)] pub struct Frame { page:Page, tag:[u8;32] }'; grep '^pub fn' source/src/step.spec.mkt; } > contract
-{ echo 'fn refresh(s:&mut Frame) { s.page.ready = true; }'; sed 1d source/src/step.mkt; } > body
+{ sed -n 1p source/src/step.mkt; echo '#[derive(Copy)] pub struct Frame { page:Page, tag:[u8;32] }'; grep -E '^(pub fn|example) ' source/src/step.spec.mkt; } > contract
+{ echo 'fn refresh(s:&mut Frame) ensures s.tag[0] == old(s).tag[0] { s.page.ready = true; }'; sed 1d source/src/step.mkt; } > body
 cat contract > source/src/step.spec.mkt
 cat body > source/src/step.mkt
 same

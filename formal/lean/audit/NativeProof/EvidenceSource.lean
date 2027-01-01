@@ -1,4 +1,4 @@
--- Generated from the Rust certificate schema and dispatch by evidence_decoder.sh.
+-- Generated from the certificate schema of toolchain/nativeproof by evidence_decoder.sh.
 namespace NativeProof.EvidenceSource
 inductive Selector where
   | direct

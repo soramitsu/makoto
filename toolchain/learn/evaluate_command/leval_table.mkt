@@ -1,0 +1,432 @@
+// Labeled tables for `kamotsu learn --examples`.
+//
+// Interface
+//   read(path, problem)          the rows of a file before their types are known
+//   parse(text, problem)         the same for a text, whose errors have the
+//                                same words
+//   decode(table, problem)       the typed observations
+//   check_types(table, data, inputs, outputs, problem)
+//                                whether an existing target can have them
+//   numbers(cells, out)          append the numbers of data.rows or
+//                                data.labels, row after row
+//
+// A row is an object with one of `inputs`, `input` and `x` and one of
+// `output` and `y`, or a list. The last element of a list is its output, and
+// the ones before it are the inputs, also when they are one list. A scalar
+// stands for a list of one. The table is a list of rows, or an object with
+// the rows in `examples` and optional names in `input_types` and
+// `output_type`.
+use cert_text::List;
+use cert_text::put;
+use leval_cells::Cells;
+use leval_json::Fields;
+use leval_json::Span;
+
+pub const MAX_INPUTS: usize = 16;
+pub const MAX_OUTPUTS: usize = 8;
+
+pub struct Table {
+    text: Vec<u8>,
+    // The values of all rows as spans of the text, and how many of them there
+    // are up to the end of each row.
+    inputs: Vec<usize>, outputs: Vec<usize>,
+    input_ends: Vec<usize>, output_ends: Vec<usize>,
+    // The names that the file declares. An empty name is a name too.
+    pub typed: bool, pub input_types: List,
+    pub labeled: bool, pub output_type: Vec<u8>,
+    // The source digest of the text without the spaces around it.
+    pub digest: Vec<u8>,
+}
+
+// Every row has `width` cells in rows and `outputs` cells in labels.
+pub struct Examples {
+    pub count: usize, pub width: usize, pub outputs: usize,
+    pub inputs: Vec<u64>, pub output: u64,
+    pub rows: Cells, pub labels: Cells,
+}
+
+fn say(problem: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8], c: &[u8]) -> bool uses alloc {
+    let words = cert_text::fill(&template,&a,&b,&c);
+    put(&mut problem,b"--examples: ");
+    put(&mut problem,&words);
+    false
+}
+
+fn shown(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::number(&mut out,n as u64);
+    out
+}
+
+fn side(s: &[u8], v: Span, out: &mut Vec<usize>) uses alloc {
+    if leval_json::first(&s,v) == 91 { leval_json::members(&s,v,&mut out); } else { leval_json::push(&mut out,v); }
+}
+
+// The field with one of the names. Each name may stand once in an object, so
+// two fields have two of them.
+#[derive(Copy)]
+struct Taken { at: usize, good: bool }
+
+fn take(f: &Fields, names: &[u8], used: &mut [usize], slot: usize, problem: &mut Vec<u8>) -> Taken uses alloc {
+    let mut found = Taken { at: leval_json::length(&f.values), good: true };
+    let mut count = 0usize;
+    for i in 0usize..3 {
+        let name = cert_text::word(&names,i);
+        if name.len() == 0 { continue; }
+        let at = leval_json::find(&f,&name);
+        if at < leval_json::length(&f.values) { count += 1; found.at = at; }
+    }
+    if count != 1 {
+        let name = cert_text::word(&names,0);
+        let words = cert_text::fill(b"expected one `{}` field",&name,b"",b"");
+        put(&mut problem,&words);
+        found.good = false;
+    }
+    used[slot] = found.at;
+    found
+}
+
+// The first name, in the order of names, of a field that nothing used.
+fn unknown(f: &Fields, used: &[usize], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut least = leval_json::length(&f.values);
+    for i in 0usize..leval_json::length(&f.values) {
+        let mut free = true;
+        for k in 0usize..used.len() { if used[k] == i { free = false; } }
+        if !free { continue; }
+        if least < leval_json::length(&f.values) {
+            let name = cert_text::entry(&f.names,least);
+            if cert_text::compare_entry(&f.names,i,&name) > 0 { continue; }
+        }
+        least = i;
+    }
+    if least == leval_json::length(&f.values) { return false; }
+    let name = cert_text::entry(&f.names,least);
+    let words = cert_text::fill(b"unknown field `{}`",&name,b"",b"");
+    put(&mut problem,&words);
+    true
+}
+
+fn object_row(s: &[u8], t: &mut Table, v: Span, problem: &mut Vec<u8>) uses alloc {
+    let f = leval_json::fields(&s,v,&mut problem);
+    if problem.len() > 0 { return; }
+    let mut used = [0usize;2];
+    let x = take(&f,b"inputs input x",&mut used,0,&mut problem);
+    if !x.good { return; }
+    let y = take(&f,b"output y",&mut used,1,&mut problem);
+    if !y.good { return; }
+    if unknown(&f,&used,&mut problem) { return; }
+    side(&s,leval_json::nth(&f.values,x.at),&mut t.inputs);
+    side(&s,leval_json::nth(&f.values,y.at),&mut t.outputs);
+}
+
+fn row(s: &[u8], t: &mut Table, v: Span, problem: &mut Vec<u8>) uses alloc {
+    if leval_json::first(&s,v) == 123 { object_row(&s,&mut t,v,&mut problem); return; }
+    let mut parts: Vec<usize> = vec_new();
+    if leval_json::first(&s,v) == 91 { leval_json::members(&s,v,&mut parts); }
+    let n = leval_json::length(&parts);
+    if n == 0 { put(&mut problem,b"expected an input/output pair"); return; }
+    if n == 2 { side(&s,leval_json::nth(&parts,0),&mut t.inputs); }
+    else { for i in 0usize..n-1 { leval_json::push(&mut t.inputs,leval_json::nth(&parts,i)); } }
+    side(&s,leval_json::nth(&parts,n-1),&mut t.outputs);
+}
+
+fn type_problem(why: &[u8], problem: &mut Vec<u8>) uses alloc {
+    let _said = say(&mut problem,b"types must be names such as \"BigInt\": {}",&why,b"",b"");
+}
+
+// The names of `input_types`, a list of strings.
+fn read_names(s: &[u8], t: &mut Table, v: Span, problem: &mut Vec<u8>) uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    t.typed = true;
+    if leval_json::first(&s,v) != 91 { leval_json::mistyped(&s,v.start,v,b"a sequence",&mut why); }
+    else {
+        let mut items: Vec<usize> = vec_new();
+        leval_json::members(&s,v,&mut items);
+        let mut i = 0usize;
+        while i < leval_json::length(&items) && why.len() == 0 {
+            let mut name: Vec<u8> = vec_new();
+            if leval_json::first(&s,leval_json::nth(&items,i)) != 34 { leval_json::mistyped(&s,v.start,leval_json::nth(&items,i),b"a string",&mut why); }
+            else { let _good = leval_json::string(&s,v.start,leval_json::nth(&items,i),&mut name,&mut why); }
+            cert_text::push(&mut t.input_types,&name);
+            i += 1;
+        }
+    }
+    if why.len() > 0 { type_problem(&why,&mut problem); }
+}
+
+fn read_name(s: &[u8], t: &mut Table, v: Span, problem: &mut Vec<u8>) uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    let mut name: Vec<u8> = vec_new();
+    t.labeled = true;
+    if leval_json::first(&s,v) != 34 { leval_json::mistyped(&s,v.start,v,b"a string",&mut why); }
+    else { let _good = leval_json::string(&s,v.start,v,&mut name,&mut why); }
+    put(&mut t.output_type,&name);
+    if why.len() > 0 { type_problem(&why,&mut problem); }
+}
+
+// The value with the rows, after the declarations around it.
+fn header(s: &[u8], t: &mut Table, v: Span, problem: &mut Vec<u8>) -> Span uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    let f = leval_json::fields(&s,v,&mut why);
+    if why.len() > 0 { let _said = say(&mut problem,b"{}",&why,b"",b""); return v; }
+    let n = leval_json::length(&f.values);
+    let mut used = [0usize;3];
+    used[0] = leval_json::find(&f,b"input_types");
+    used[1] = leval_json::find(&f,b"output_type");
+    used[2] = leval_json::find(&f,b"examples");
+    if used[0] < n { read_names(&s,&mut t,leval_json::nth(&f.values,used[0]),&mut problem); }
+    if problem.len() == 0 && used[1] < n { read_name(&s,&mut t,leval_json::nth(&f.values,used[1]),&mut problem); }
+    if problem.len() > 0 { return v; }
+    if unknown(&f,&used,&mut why) { let _said = say(&mut problem,b"{}",&why,b"",b""); return v; }
+    if used[2] == n { let _said = say(&mut problem,b"missing `examples`",b"",b"",b""); return v; }
+    leval_json::nth(&f.values,used[2])
+}
+
+fn table(text: &[u8]) -> Table uses alloc {
+    let copied = cert_text::copy(&text);
+    let types = cert_text::list();
+    Table { text: copied, inputs: vec_new(), outputs: vec_new(), input_ends: vec_new(), output_ends: vec_new(),
+        typed: false, input_types: types, labeled: false, output_type: vec_new(), digest: vec_new() }
+}
+
+fn fill_rows(s: &[u8], t: &mut Table, problem: &mut Vec<u8>) uses alloc {
+    let v = leval_json::whole(&s);
+    let digest = cert_digest::of(b"source",&s[v.start..v.end]);
+    put(&mut t.digest,&digest);
+    let mut list = v;
+    if leval_json::first(&s,v) == 123 { list = header(&s,&mut t,v,&mut problem); }
+    if problem.len() > 0 { return; }
+    if leval_json::first(&s,list) != 91 {
+        let _said = say(&mut problem,b"expected an array of input/output pairs",b"",b"",b"");
+        return;
+    }
+    let mut items: Vec<usize> = vec_new();
+    leval_json::members(&s,list,&mut items);
+    if leval_json::length(&items) == 0 || leval_json::length(&items) > leval_rows::MAX_ROWS {
+        let _said = say(&mut problem,b"expected 1..=65536 examples",b"",b"",b"");
+        return;
+    }
+    for i in 0usize..leval_json::length(&items) {
+        let mut why: Vec<u8> = vec_new();
+        row(&s,&mut t,leval_json::nth(&items,i),&mut why);
+        if why.len() > 0 {
+            let place = shown(i);
+            let _said = say(&mut problem,b"row {}: {}",&place,&why,b"");
+            return;
+        }
+        let a = leval_json::length(&t.inputs);
+        let b = leval_json::length(&t.outputs);
+        cert_text::cell(&mut t.input_ends,a);
+        cert_text::cell(&mut t.output_ends,b);
+    }
+}
+
+pub fn parse(text: &[u8], problem: &mut Vec<u8>) -> Table uses alloc {
+    let mut t = table(&text);
+    if leval_file::checked(&text,b"--examples",&mut problem) { fill_rows(&text,&mut t,&mut problem); }
+    t
+}
+
+pub fn read(path: &[u8], problem: &mut Vec<u8>) -> Table uses alloc,env,fs {
+    let text = leval_file::read(&path,b"--examples",&mut problem);
+    let mut t = table(&text);
+    if problem.len() == 0 { fill_rows(&text,&mut t,&mut problem); }
+    t
+}
+
+// What the values of each column have in common: nothing seen yet, booleans
+// or integers, and the cells of the least and the greatest number. Zero
+// belongs to every integer type, so it stands there first.
+struct Columns { kinds: Vec<u8>, low: Vec<usize>, high: Vec<usize> }
+
+const BOOLEANS: u8 = 1;
+const INTEGERS: u8 = 2;
+const ZERO: usize = 18446744073709551615;
+
+fn columns(n: usize) -> Columns uses alloc {
+    let mut c = Columns { kinds: vec_new(), low: vec_new(), high: vec_new() };
+    for i in 0usize..n {
+        cert_text::byte(&mut c.kinds,0);
+        cert_text::cell(&mut c.low,ZERO);
+        cert_text::cell(&mut c.high,ZERO);
+    }
+    c
+}
+
+// Whether cell `at` is further from zero than the cell `edge`.
+fn beyond(c: &Cells, at: usize, edge: usize) -> bool {
+    if edge == ZERO { return true; }
+    let order = leval_types::compare(&c.text[leval_cells::start(&c,at)..leval_cells::end(&c,at)],
+        &c.text[leval_cells::start(&c,edge)..leval_cells::end(&c,edge)]);
+    if c.text[leval_cells::start(&c,at)] == 45 { order < 0 } else { order > 0 }
+}
+
+// Add a value to the cells and to column j.
+fn observe(s: &[u8], v: Span, out: &mut Cells, c: &mut Columns, j: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let good = leval_cells::read(&s,v,&mut out,&mut problem);
+    if !good { return false; }
+    let at = leval_cells::count(&out)-1;
+    let boolean = leval_cells::is_boolean(&out,at);
+    let kind = if boolean { BOOLEANS } else { INTEGERS };
+    if c.kinds[j] != 0 && c.kinds[j] != kind { put(&mut problem,b"cannot mix booleans and integers"); return false; }
+    c.kinds[j] = kind;
+    if boolean { return true; }
+    let below = out.text[leval_cells::start(&out,at)] == 45;
+    let edge = if below { c.low[j] } else { c.high[j] };
+    if beyond(&out,at,edge) { if below { c.low[j] = at; } else { c.high[j] = at; } }
+    true
+}
+
+fn fits(ty: u64, c: &Cells, edge: usize) -> bool {
+    edge == ZERO || leval_types::contains(ty,&c.text[leval_cells::start(&c,edge)..leval_cells::end(&c,edge)])
+}
+
+// An undeclared column has unknown future values, so it gets the widest type
+// and not the width or the sign of the ones that were seen.
+fn type_of(cells: &Cells, c: &Columns, j: usize, declared: bool, name: &[u8], problem: &mut Vec<u8>) -> u64 uses alloc {
+    let boolean = c.kinds[j] == BOOLEANS;
+    if !declared { return if boolean { leval_types::BOOL } else { leval_types::BIGINT }; }
+    let ty = leval_types::named(&name);
+    let mut words: Vec<u8> = vec_new();
+    if ty == leval_types::NONE { put(&mut words,b"unsupported type {}"); }
+    else if boolean != (ty == leval_types::BOOL) { put(&mut words,b"the observed values do not have type {}"); }
+    else if !fits(ty,&cells,c.low[j]) || !fits(ty,&cells,c.high[j]) { put(&mut words,b"integer values do not fit {}"); }
+    if words.len() > 0 {
+        let why = cert_text::fill(&words,&name,b"",b"");
+        put(&mut problem,&why);
+    }
+    ty
+}
+
+fn first_of(ends: &[usize], i: usize) -> usize { if i == 0 { 0 } else { ends[i-1] } }
+
+fn at_cell(i: usize, side: &[u8], j: usize, why: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let a = shown(i);
+    let b = shown(j);
+    let place = cert_text::fill(b"row {}, {} {}",&a,&side,&b);
+    say(&mut problem,b"{}: {}",&place,&why,b"")
+}
+
+fn observe_row(t: &Table, i: usize, e: &mut Examples, x: &mut Columns, y: &mut Columns, problem: &mut Vec<u8>) -> bool uses alloc {
+    let a = first_of(&t.input_ends,i);
+    let b = first_of(&t.output_ends,i);
+    if t.input_ends[i]-a != e.width || t.output_ends[i]-b != e.outputs {
+        let place = shown(i);
+        let width = shown(e.width);
+        let count = shown(e.outputs);
+        return say(&mut problem,b"row {} needs {} inputs and {} outputs",&place,&width,&count);
+    }
+    let mut why: Vec<u8> = vec_new();
+    for j in 0usize..e.width {
+        if !observe(&t.text,leval_json::nth(&t.inputs,a+j),&mut e.rows,&mut x,j,&mut why) { return at_cell(i,b"input",j,&why,&mut problem); }
+    }
+    for j in 0usize..e.outputs {
+        if !observe(&t.text,leval_json::nth(&t.outputs,b+j),&mut e.labels,&mut y,0,&mut why) { return at_cell(i,b"output",j,&why,&mut problem); }
+    }
+    true
+}
+
+fn distinct(e: &Examples, problem: &mut Vec<u8>) -> bool uses alloc {
+    let pair = leval_cells::repeated(&e.rows,e.width);
+    if pair.second == e.count { return true; }
+    let a = shown(pair.first);
+    let b = shown(pair.second);
+    if leval_cells::same(&e.labels,e.outputs,pair.first,pair.second) {
+        return say(&mut problem,b"rows {} and {}: duplicate input",&a,&b,b"");
+    }
+    say(&mut problem,b"rows {} and {}: conflicting outputs for the same input",&a,&b,b"")
+}
+
+fn choose_types(t: &Table, e: &mut Examples, x: &Columns, y: &Columns, problem: &mut Vec<u8>) uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    for j in 0usize..e.width {
+        let mut name: Vec<u8> = vec_new();
+        if t.typed { let words = cert_text::entry(&t.input_types,j); put(&mut name,&words); }
+        let ty = type_of(&e.rows,&x,j,t.typed,&name,&mut why);
+        if why.len() > 0 {
+            let place = shown(j);
+            let _said = say(&mut problem,b"input {}: {}",&place,&why,b"");
+            return;
+        }
+        add_type(&mut e.inputs,ty);
+    }
+    e.output = type_of(&e.labels,&y,0,t.labeled,&t.output_type,&mut why);
+    if why.len() > 0 { let _said = say(&mut problem,b"output: {}",&why,b"",b""); }
+}
+
+fn add_type(out: &mut Vec<u64>, ty: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,ty);
+}
+
+pub fn decode(t: &Table, problem: &mut Vec<u8>) -> Examples uses alloc {
+    let rows = leval_cells::cells();
+    let labels = leval_cells::cells();
+    let mut e = Examples { count: t.input_ends.len(), width: t.input_ends[0], outputs: t.output_ends[0],
+        inputs: vec_new(), output: 0, rows: rows, labels: labels };
+    if e.width == 0 || e.width > MAX_INPUTS || e.outputs == 0 || e.outputs > MAX_OUTPUTS {
+        let _said = say(&mut problem,b"expected 1..=16 input and 1..=8 output coordinates",b"",b"",b"");
+        return e;
+    }
+    if t.typed && cert_text::entries(&t.input_types) != e.width {
+        let width = shown(e.width);
+        let _said = say(&mut problem,b"expected {} entries in input_types",&width,b"",b"");
+        return e;
+    }
+    let mut x = columns(e.width);
+    let mut y = columns(1);
+    for i in 0usize..e.count { if !observe_row(&t,i,&mut e,&mut x,&mut y,&mut problem) { return e; } }
+    if distinct(&e,&mut problem) { choose_types(&t,&mut e,&x,&y,&mut problem); }
+    e
+}
+
+fn unlike(have: u64, want: u64, declared: bool) -> bool {
+    (declared && have != want) || (have == leval_types::BOOL) != (want == leval_types::BOOL)
+}
+
+fn all_fit(types: &[u64], c: &Cells, row: usize) -> bool {
+    for k in 0usize..types.len() { if !fits(types[k],&c,row*types.len()+k) { return false; } }
+    true
+}
+
+/// Refuse declarations that contradict an existing target, and values that
+/// its types do not have.
+pub fn check_types(t: &Table, e: &Examples, inputs: &[u64], outputs: &[u64], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    let mut place = 0usize;
+    if e.width != inputs.len() || e.outputs != outputs.len() {
+        let a = shown(e.width);
+        let b = shown(e.outputs);
+        let c = shown(inputs.len());
+        let d = shown(outputs.len());
+        let have = cert_text::fill(b"--examples has {} inputs and {} outputs, but the target has {} and ",&a,&b,&c);
+        put(&mut problem,&have);
+        put(&mut problem,&d);
+        return false;
+    }
+    for i in 0usize..inputs.len() {
+        if words.len() == 0 && unlike(e.inputs[i],inputs[i],t.typed) { place = i; put(&mut words,b"--examples input {} does not match target type"); }
+    }
+    for i in 0usize..outputs.len() {
+        if words.len() == 0 && unlike(e.output,outputs[i],t.labeled) { place = i; put(&mut words,b"--examples output {} does not match target type"); }
+    }
+    let mut i = 0usize;
+    while i < e.count && words.len() == 0 {
+        if !all_fit(&inputs,&e.rows,i) || !all_fit(&outputs,&e.labels,i) { place = i; put(&mut words,b"--examples row {} does not fit the target types"); }
+        i += 1;
+    }
+    if words.len() == 0 { return true; }
+    let number = shown(place);
+    let why = cert_text::fill(&words,&number,b"",b"");
+    put(&mut problem,&why);
+    false
+}
+
+/// Append the numbers of a list of cells, in their order.
+pub fn numbers(c: &Cells, out: &mut Vec<BigInt>) uses alloc {
+    let n = leval_cells::count(&c);
+    let ok = vec_try_reserve(&mut out,n);
+    assert ok;
+    for i in 0usize..n { vec_push(&mut out,leval_types::big(&c.text[leval_cells::start(&c,i)..leval_cells::end(&c,i)])); }
+}

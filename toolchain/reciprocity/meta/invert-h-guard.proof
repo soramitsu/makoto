@@ -1,0 +1,48 @@
+; head accepts depth 4096. Its remaining guards and budget debit
+; coincide with those of synth.
+(def HmHeadLimit BiI (FgP1024 (FgP1024 FgLimit)))
+(def HmGuard (-> PdUnary BiI BiI BiI BiI CxCmd CxCmd)
+  (fn ptr PdUnary len BiI max BiI a BiI depth BiI body CxCmd
+    (CxIf (BiLt HmHeadLimit depth) CxNone
+      (CxBudget (fn b BiI (CxIf (BiEq b BiZ) CxNone
+        (CxAdd max a Pk3 (fn c BiI (CxGet ptr len c (fn loose MsWord
+          (CxIf (McWordEq loose McZero)
+            (CxBudget (fn before BiI
+              (CxSub max before Pk1 (fn mid BiI (CxPay mid body))))) CxNone)))))))))))
+; Invert the actual depth comparison first. To reuse CxEnter for the
+; common tail, take synth's depth exactly at its accepted limit.
+(thm HmEnter
+  (-> BiInj BiSep (Pi ptr PdUnary len BiI max BiI a BiI depth BiI body CxCmd
+      h RwAddr b BiI ok CxEnd
+    (-> (BiNat depth) (CxOk (HmGuard ptr len max a depth body) h b ok)
+        (Pi R Prop (-> (Pi mid BiI
+          (-> (FgCost HmHeadLimit depth b mid) (BiLt (FgThird a) len)
+              (McWordEq (h (ptr (FgThird a))) McZero) (CxOk body h mid ok) R)) R)))))
+  (fn inj BiInj sep BiSep ptr PdUnary len BiI max BiI a BiI depth BiI body CxCmd
+      h RwAddr b BiI ok CxEnd nat (BiNat depth) run (CxOk (HmGuard ptr len max a depth body) h b ok)
+      R Prop use (Pi mid BiI
+        (-> (FgCost HmHeadLimit depth b mid) (BiLt (FgThird a) len)
+            (McWordEq (h (ptr (FgThird a))) McZero) (CxOk body h mid ok) R))
+    (let pay (fn n BiI (CxPay n body))
+    (let debit (CxBudget (fn before BiI (CxSub max before Pk1 pay)))
+    (let closed (fn value MsWord (CxIf (McWordEq value McZero) debit CxNone))
+    (let add (CxAdd max a Pk3 (fn i BiI (CxGet ptr len i closed)))
+    (let check (CxBudget (fn n BiI (CxIf (BiEq n BiZ) CxNone add)))
+      (CxBypass (BiLt HmHeadLimit depth) check h b ok run R
+        (fn pass (Not (BiLt HmHeadLimit depth)) tail (CxOk check h b ok)
+          (let limit (CxNat1024 (FgP1024 FgLimit) (CxNat1024 FgLimit CxLimit))
+          (let allowed (CxCompare inj sep depth HmHeadLimit nat limit pass)
+          (let shared (CxOkNo (BiLt FgLimit FgLimit) CxNone check h b ok
+                (BiStrict inj sep FgLimit CxLimit) tail)
+            (CxEnter inj sep ptr len max a FgLimit body h b ok CxLimit shared R
+              (fn c BiI mid BiI equal (LuDepth FgLimit FgLimit) nz (BiNe b BiZ)
+                  add3 (PdPlus a LuLoose c) live (BiLt c len) zero (McWordEq (h (ptr c)) McZero)
+                  cap (BiLe b max) enough (BiLe LuCharge b) sub (PdPlus mid LuCharge b)
+                  rest (CxOk body h mid ok)
+                (let fuel (BiTrans BiZ Pk1 b (BiNext BiZ BiZ (BiSelf BiZ)) enough)
+                (let eq (FgSumThree inj sep a c add3)
+                  (use mid
+                    (FgCharged inj sep HmHeadLimit depth b mid max fuel cap allowed nz sub)
+                    (eq (fn i BiI (BiLt i len)) live)
+                    (eq (fn i BiI (McWordEq (h (ptr i)) McZero)) zero)
+                    rest)))))))))))))))))

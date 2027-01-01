@@ -1,0 +1,122 @@
+// Generate cases for fr_test_main. Use "print" on the baseline runner
+// to fill in the expected answers, then run both builds on that file.
+// Usage: runtime_bench MODE SIZE WIDTH COPIES
+//   l  read-only array call                       a  same, show references
+//   m  independent mutable argument               b  overlapping argument (refusal)
+//   r  SIZE functions with WIDTH references       c  same, across files
+//   q  table of WIDTH references to SIZE constants
+//   s  SIZE locals copying the first, then use the last
+//   d  descending recursion cycle (refusal)        u  ascending cycle (refusal)
+// WIDTH is ignored outside of r, c and q. COPIES repeats the whole package.
+
+fn number(k: usize) -> usize uses env {
+    let mut digits = [0u8;8];
+    let size = os_arg(k,&mut digits);
+    assert size > 0 && size <= 8;
+    let mut n = 0usize;
+    for i in 0usize..size as usize {
+        assert digits[i] >= 48 && digits[i] <= 57;
+        n = n * 10 + (digits[i]-48) as usize;
+    }
+    n
+}
+
+fn num(n: usize) uses io { print_uint(n as u64); }
+
+fn args(n: usize, mutable: bool, bad: bool) uses io {
+    print_bytes(b"== src/main.mkt\nfn consume(");
+    if mutable { print_bytes(b"out: &mut u8, "); }
+    print_bytes(b"data: [u8; "); num(n); print_bytes(b"]) {}\nfn main() { let x = 1u8; let y = 2u8; ");
+    if mutable { print_bytes(b"let mut z = 3u8; "); }
+    print_bytes(b"consume(");
+    if mutable { print_bytes(b"&mut z, "); }
+    print_bytes(b"[");
+    for i in 0usize..n {
+        if i > 0 { print_bytes(b","); }
+        if bad && i + 1 == n { print_bytes(b"z"); }
+        else if i % 2 == 0 { print_bytes(b"x"); }
+        else { print_bytes(b"y"); }
+    }
+    print_bytes(b"]); }\n");
+}
+
+fn refs(n: usize, width: usize, cross: bool) uses io {
+    if cross { print_bytes(b"== src/shared.mkt\npub fn make() -> u8 { 0 }\n== src/main.mkt\nmod shared;\n"); }
+    else { print_bytes(b"== src/main.mkt\nconst A: u8 = 1;\nconst B: u8 = 2;\n"); }
+    for i in 0usize..n {
+        print_bytes(b"fn field_"); num(i); print_bytes(b"() -> [u8; "); num(width); print_bytes(b"] { [");
+        for j in 0usize..width {
+            if j > 0 { print_bytes(b","); }
+            if cross { print_bytes(b"shared::make()"); }
+            else if (i+j)%2 == 0 { print_bytes(b"A"); }
+            else { print_bytes(b"B"); }
+        }
+        print_bytes(b"] }\n");
+    }
+    print_bytes(b"fn main() {}\n");
+}
+
+fn table(n: usize, width: usize) uses io {
+    print_bytes(b"== src/main.mkt\nfn table() -> [u8; "); num(width); print_bytes(b"] { [");
+    for i in 0usize..width {
+        if i > 0 { print_bytes(b","); }
+        print_bytes(b"K"); num(i%n);
+    }
+    print_bytes(b"] }\n");
+    for i in 0usize..n {
+        print_bytes(b"const K"); num(i); print_bytes(b": u8 = "); num(i%256); print_bytes(b";\n");
+    }
+    print_bytes(b"fn main() {}\n");
+}
+
+fn scope(n: usize) uses io {
+    print_bytes(b"== src/main.mkt\nfn consume(data: u8) {}\nfn main() {\n    let field_0 = 7u8;\n");
+    for i in 1usize..n {
+        print_bytes(b"    let field_"); num(i); print_bytes(b" = field_0;\n");
+    }
+    print_bytes(b"    consume(field_"); num(n-1); print_bytes(b");\n}\n");
+}
+
+// Both directions visit the same declarations. A little cycle is useful for
+// checking the exact order and span of the refusal before timing large ones.
+fn ring(n: usize, descending: bool) uses io {
+    print_bytes(b"== src/main.mkt\n");
+    for i in 0usize..n {
+        print_bytes(b"fn member_"); num(i+100000);
+        print_bytes(b"() { member_");
+        let next = if descending { (i+n-1)%n } else { (i+1)%n };
+        num(next+100000);
+        print_bytes(b"(); }\n");
+    }
+    print_bytes(b"fn main() {}\n");
+}
+
+fn main() uses env,io {
+    let mut mode = [0u8;1];
+    let size = os_arg(1,&mut mode);
+    assert size == 1;
+    let n = number(2);
+    let width = number(3);
+    let copies = number(4);
+    assert n > 0 && n <= 65535 && width > 0 && width <= 65535 && copies > 0;
+    for i in 0usize..copies {
+        print_bytes(b"# perf-"); print_bytes(&mode); num(i);
+        if mode[0] == 100 || mode[0] == 117 {
+            print_bytes(b" 0.1\n");
+            ring(n,mode[0] == 100);
+        } else if mode[0] == 108 || mode[0] == 109 || mode[0] == 98 || mode[0] == 97 {
+            if mode[0] == 97 { print_bytes(b" 0.1 references\n"); }
+            else { print_bytes(b" 0.1\n"); }
+            args(n,mode[0] == 109 || mode[0] == 98,mode[0] == 98);
+        } else {
+            print_bytes(b" 0.1 references\n");
+            if mode[0] == 115 { scope(n); }
+            else if mode[0] == 113 { table(n,width); }
+            else {
+                assert mode[0] == 114 || mode[0] == 99;
+                refs(n,width,mode[0] == 99);
+            }
+        }
+        print_bytes(b"--\n");
+    }
+}

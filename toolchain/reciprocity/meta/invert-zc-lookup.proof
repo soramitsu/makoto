@@ -1,0 +1,76 @@
+; Read the selected bucket once. A hit follows the raw chain from
+; that head. An insertion links to it and updates the same bucket.
+; Failure and abort supply no evidence of a successful return.
+(def ZcSearch (-> DzRaw RwKey RwFlag RwAddr JwIndex JfAddr CxView BiI
+                  PdUnary CxMux MsWord MsWord MsWord BiI CxCmd)
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr view CxView
+      L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI
+      h RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (let S (view h) (let A (FbAt ptr h) (let p (A q)
+      (Pi R Prop
+        (-> (Pi z MsWord (-> (ExScan (raw S) idx k x y p z) (ok h b z) R))
+            (Pi n BiI M RwAddr l MsWord f MsWord
+              (let z (FvAddr word at n) (let H (CxPut pick M (ptr q) z)
+                (-> (EzInsert raw key flag word idx at n S (view H) (ErStore k x y l f p))
+                    (ZcSame L A (FbAt ptr M))
+                    (ZcWrite ptr pick L q z M b ok no trap) R))))
+            (-> (no h b) R) (-> trap R) R)))))))
+(def ZcLookup (-> DzRaw RwKey RwFlag RwAddr JwIndex JfAddr CxView BiI
+                  PdUnary CxMux MsWord MsWord MsWord BiI CxCmd)
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr view CxView
+      L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI
+    (CxCheck (BiLt q L) (ZcSearch raw key flag word idx at view L ptr pick k x y q))))
+(thm ZcInRange
+  (Pi raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr view CxView
+      L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI h RwAddr b BiI ok CxEnd
+    (-> (CxOk (ZcLookup raw key flag word idx at view L ptr pick k x y q) h b ok)
+        (BiLt q L)))
+  (fn raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr view CxView
+      L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI h RwAddr b BiI ok CxEnd
+      run (CxOk (ZcLookup raw key flag word idx at view L ptr pick k x y q) h b ok)
+    (let search (ZcSearch raw key flag word idx at view L ptr pick k x y q)
+      (left (BiLt q L) (CxOk search h b ok)
+        (CxChecked (BiLt q L) search h b ok run)))))
+
+; Transport each concrete return along the observed exit. The lookup
+; spends no further budget after the caller's debit.
+(thm ZcLooked
+  (-> BiInj BiSep
+    (Pi raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr view CxView
+        L BiI ptr PdUnary pick CxMux i BiI x MsWord y MsWord q BiI
+        h RwAddr b BiI G RwAddr c BiI v MsWord
+      (-> (CxPick pick) (BiNat L) (FbBase ptr)
+          (CxOk (ZcLookup raw key flag word idx at view L ptr pick (word i) x y q) h b (CxExit G c v))
+          (And (BiEq b c)
+            (ExCall raw key flag word idx at L q i x y (view h) (FbAt ptr h) v (view G) (FbAt ptr G))))))
+  (fn inj BiInj sep BiSep raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+      view CxView L BiI ptr PdUnary pick CxMux i BiI x MsWord y MsWord q BiI
+      h RwAddr b BiI G RwAddr c BiI v MsWord mux (CxPick pick) nat (BiNat L) base (FbBase ptr)
+      run (CxOk (ZcLookup raw key flag word idx at view L ptr pick (word i) x y q) h b (CxExit G c v))
+    (let S (view h) (let A (FbAt ptr h) (let p (A q) (let k (word i)
+    (let ok (CxExit G c v) (let addr (FvAddr word at)
+    (let search (ZcSearch raw key flag word idx at view L ptr pick k x y q)
+    (let scan (ExScan (raw S) idx k x y p)
+    (let write (fn n BiI V MsState l MsWord f MsWord
+          (EzInsert raw key flag word idx at n S V (ErStore k x y l f p)))
+    (let hit (fn P ExOut (Pi z MsWord (-> (scan z) (P z S A))))
+    (let add (fn P ExOut (Pi n BiI V MsState l MsWord f MsWord B RwAddr
+          (-> (write n V l f) (FvStore A L q (addr n) B) (P (addr n) V B))))
+    (let call (ExCall raw key flag word idx at L q i x y S A)
+    (let result (fn H RwAddr j BiI z MsWord (And (BiEq b j) (call z (view H) (FbAt ptr H))))
+    (let goal (result G c v)
+    (let resume (fn H RwAddr z MsWord ret (ok H b z) proof (call z (view H) (FbAt ptr H))
+          (ret result (pair (BiEq b b) (call z (view H) (FbAt ptr H)) (BiRefl b) proof)))
+      (right (BiLt q L) (CxOk search h b ok) (CxChecked (BiLt q L) search h b ok run) goal
+        (fn z MsWord found (scan z) ret (ok h b z)
+          (resume h z ret (fn P ExOut take (hit P) put (add P) (take z found))))
+        (fn n BiI M RwAddr l MsWord f MsWord
+          (let z (addr n) (let H (CxPut pick M (ptr q) z)
+          (fn push (write n (view H) l f) same (ZcSame L A (FbAt ptr M))
+              publish (CxOk (ZcWrite ptr pick L q z) M b ok)
+            (ZcPublish inj sep ptr pick L q h M z b ok mux nat base same publish goal
+              (fn store (FvStore A L q z (FbAt ptr H)) ret (ok H b z)
+                (resume H z ret
+                  (fn P ExOut take (hit P) put (add P)
+                    (put n (view H) l f (FbAt ptr H) push store)))))))))
+        (fn failed False (failed goal)) (fn trap False (trap goal))))))))))))))))))))

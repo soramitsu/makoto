@@ -1,0 +1,83 @@
+// Whether a contract leaves one result for each input. Only then may a new
+// body skip the length guard of its teacher. This picks what to propose, and
+// the verifier still has to prove the shorter body.
+//
+// Interface
+//   unique_result(p, teacher, target) -> bool
+//        both have the same clauses, the result is an integer, and a clause
+//        gives it without using it, for all inputs or for an empty and for a
+//        nonempty sequence
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+
+const NOWHERE: u64 = 18446744073709551615;
+const LIFTS: usize = 1024;
+
+fn kind(p: &Image, s: u64) -> u64 { tag(&p,get(&p,s,core_ids::SPEC_KIND)) }
+fn inside(p: &Image, s: u64) -> u64 { payload(&p,get(&p,s,core_ids::SPEC_KIND)) }
+
+// The term below lifts and coercions.
+fn base(p: &Image, s: u64) -> u64 {
+    let mut at = s;
+    for i in 0usize..LIFTS {
+        if kind(&p,at) != core_ids::SPECKIND_LIFT && kind(&p,at) != core_ids::SPECKIND_COERCE { return at; }
+        at = inside(&p,at);
+    }
+    at
+}
+
+fn is_binary(p: &Image, s: u64, operator: u64) -> bool {
+    kind(&p,s) == core_ids::SPECKIND_BINARY && get(&p,inside(&p,s),core_ids::SPECBINARY_0) == operator
+}
+
+fn left(p: &Image, s: u64) -> u64 { get(&p,inside(&p,s),core_ids::SPECBINARY_1) }
+fn right(p: &Image, s: u64) -> u64 { get(&p,inside(&p,s),core_ids::SPECBINARY_2) }
+
+// A quote within a name has a backslash in front, so only the kind of a term
+// matches.
+fn independent(p: &Image, s: u64) -> Option<bool> uses alloc {
+    let types = image::schema()?;
+    let ty = wire::named(&types,b"Spec")?;
+    let text = image::encode(&types,ty,&p,s)?;
+    Some(std::bytes::find(&text,b"\"kind\":\"Result\"",0) == text.len())
+}
+
+fn defines(p: &Image, s: u64) -> bool uses alloc {
+    if !is_binary(&p,s,core_ids::SPECBINOP_EQ) || kind(&p,base(&p,left(&p,s))) != core_ids::SPECKIND_RESULT { return false; }
+    independent(&p,right(&p,s)) == Some(true)
+}
+
+// The parameter whose length a guard compares with zero, or NOWHERE.
+fn measured(p: &Image, guard: u64) -> u64 {
+    let zero = base(&p,right(&p,guard));
+    if kind(&p,zero) != core_ids::SPECKIND_INT || !image::is_text(&p,inside(&p,zero),b"0") { return NOWHERE; }
+    let size = base(&p,left(&p,guard));
+    if kind(&p,size) != core_ids::SPECKIND_SEQLEN { return NOWHERE; }
+    let view = inside(&p,size);
+    if kind(&p,view) != core_ids::SPECKIND_VIEW { return NOWHERE; }
+    let list = inside(&p,view);
+    if kind(&p,list) != core_ids::SPECKIND_LOCAL { return NOWHERE; }
+    inside(&p,list)
+}
+
+pub fn unique_result(p: &Image, teacher: usize, target: usize) -> bool uses alloc {
+    if tag(&p,lmin_shape::output(&p,teacher)) != core_ids::TY_INT { return false; }
+    let mut why: Vec<u8> = vec_new();
+    if !llook_signature::same_contract(&p,teacher,target,&mut why) { return false; }
+    let list = get(&p,item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),teacher),core_ids::FUNC_ENSURES);
+    let mut empty = NOWHERE;
+    let mut nonempty = NOWHERE;
+    for i in 0usize..len(&p,list) {
+        let prop = get(&p,item(&p,list,i),core_ids::CLAUSE_PROP);
+        if defines(&p,prop) { return true; }
+        if !is_binary(&p,prop,core_ids::SPECBINOP_IMPLIES) || !defines(&p,right(&p,prop)) { continue; }
+        let guard = left(&p,prop);
+        if is_binary(&p,guard,core_ids::SPECBINOP_EQ) && measured(&p,guard) != NOWHERE { empty = measured(&p,guard); }
+        if is_binary(&p,guard,core_ids::SPECBINOP_GT) && measured(&p,guard) != NOWHERE { nonempty = measured(&p,guard); }
+    }
+    empty != NOWHERE && empty == nonempty
+}

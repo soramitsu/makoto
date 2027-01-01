@@ -105,14 +105,15 @@ fn selected(v: &mut Check, root: &[u8], a: &Asked) -> Vec<u8> uses alloc,env,fs 
     let own = local(&root,pinned);
     if !rel_verify::select(&mut v,&a.expected,&own) { return vec_new(); }
     if !pinned { return copy(&root); }
-    let dir = rel_verify::beside(&a.ofuda,b".sources");
+    rel_verify::beside(&a.ofuda,b".sources")
+}
+
+// The package in that directory. Whatever is wrong with shipped sources is
+// one K0003 with the text of every report, in `problem`.
+fn loaded(r: &mut Reporter, v: &Check, place: &[u8], f: &Flags, carried: &Object, problem: &mut Vec<u8>) -> Option<Package> uses alloc,env,fs,io,time {
+    if rel_verify::mode(&v) != cert_ofuda::PINNED { return dr_load::regenerate(&mut r,&place,&f,&carried); }
     let bound = rel_verify::bound(&v);
-    let mut d = cert_value::new();
-    let mut problem: Vec<u8> = vec_new();
-    let lock = cmd_bundle::read(&dir,&bound,&mut d,&mut problem);
-    if lock != NONE && problem.len() == 0 { return dir; }
-    refuse(&mut v,2,b"K0003",&problem);
-    vec_new()
+    dr_load::shipped(&mut r,&place,&bound,&carried,&mut problem)
 }
 
 // The regenerated goals and the toolchain of this program.
@@ -130,9 +131,9 @@ fn compared(r: &mut Reporter, v: &mut Check, p: &mut Package, s: &Stages, dir: &
     // The certificate names its profile, and only the root can allow it.
     p.i.closed = std::byte_index::compare(&name,&rel_profile::LINEAR_5) == 0 && allowed(&p);
     show(&mut v);
-    let code = dr_prove::answer(&mut r,&p,&s,&dir,&root,b"--goals",b"goals",false,lean);
-    if code == dr_stage::INFRASTRUCTURE { return false; }
-    if code != 0 { refuse(&mut v,3,b"K0104",b"the goals of these sources cannot be generated"); return false; }
+    let code = dr_prove::verified(&mut r,&p,&s,&dir,&root,b"--goals",b"goals",b"3",lean);
+    if code == REFUSED { rel_verify::refused(&mut v,3); }
+    if code != 0 { return false; }
     x.goals = dr_prove::read(&mut r,&dir,b"goals/goals.json",&mut x.g);
     if x.goals == NONE { return false; }
     let mut problem: Vec<u8> = vec_new();
@@ -182,9 +183,9 @@ fn replayed(r: &mut Reporter, v: &mut Check, p: &Package, s: &Stages, a: &Asked,
     show(&mut v);
     if !handed(&mut r,&v,&b,count,&given) { return NONE; }
     let mode = fill(b"--replay={}",&given,b"",b"");
-    let code = dr_prove::answer(&mut r,&p,&s,&dir,&root,&mode,b"proofs",false,lean);
+    let code = dr_prove::verified(&mut r,&p,&s,&dir,&root,&mode,b"proofs",b"5",lean);
     // The replay base of the regenerated goals was refused, which is a verdict.
-    if code == 1 { refuse(&mut v,5,b"K0104",b"the replay base of these sources cannot be prepared"); }
+    if code == REFUSED { rel_verify::refused(&mut v,5); }
     if code != 0 { return NONE; }
     let outcomes = dr_prove::read(&mut r,&dir,b"proofs/outcomes.json",&mut q);
     if outcomes == NONE { return NONE; }
@@ -209,8 +210,9 @@ fn rebuilt(r: &mut Reporter, v: &mut Check, p: &mut Package, s: &Stages, a: &Ask
     if !ready.good { rel_verify::refuse(&mut v,7,&list,&p.e.src); return; }
     let source = below(&dir,b"program.c");
     show(&mut v);
-    let code = dr_build::emitted(&mut r,&mut p,&s,&dir,&source,true);
-    if code != 0 { refuse(&mut v,7,b"K0104",b"the C of the checked program cannot be generated"); return; }
+    let code = dr_build::verified(&mut r,&mut p,&s,&dir,&source,&mut list);
+    if code == REFUSED { rel_verify::refuse(&mut v,7,&list,&p.e.src); }
+    if code != 0 { return; }
     let words = match std::file_snapshot::read(&source,1073741824) { Ok(bytes) => bytes, Err(_) => { refuse(&mut v,7,b"K0405",b"the generated C cannot be read"); return; }, };
     let staging = below(&root,b"target/kamotsu/verify");
     let work = match host::work_directory(&staging,b"") {
@@ -266,7 +268,9 @@ fn sourced(r: &mut Reporter, v: &mut Check, root: &[u8], f: &Flags, a: &Asked, c
     if place.len() == 0 { return -1; }
     show(&mut v);
     let before = r.errors;
-    let mut p = match dr_load::regenerate(&mut r,&place,&f,&carried) { Some(made) => made, None => {
+    let mut problem: Vec<u8> = vec_new();
+    let mut p = match loaded(&mut r,&v,&place,&f,&carried,&mut problem) { Some(made) => made, None => {
+        if problem.len() > 0 { refuse(&mut v,2,b"K0003",&problem); return -1; }
         if r.errors > before { return REFUSED; }
         return dr_stage::INFRASTRUCTURE;
     }, };
@@ -277,7 +281,7 @@ fn sourced(r: &mut Reporter, v: &mut Check, root: &[u8], f: &Flags, a: &Asked, c
     let s = dr_stage::stages(&carried);
     if s.problem.len() > 0 { undecided(&mut v,&s.problem); return -1; }
     show(&mut v);
-    let dir = dr_prove::prepare(&mut r,&p,&root,b"proof");
+    let dir = dr_prove::prepare(&mut r,&p);
     if dir.len() == 0 { return dr_stage::INFRASTRUCTURE; }
     checked(&mut r,&mut v,&mut p,&s,&f,&a,&dir,&root,&name,&carried);
     dr_stage::remove(&dir);

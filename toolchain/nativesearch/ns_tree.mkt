@@ -51,7 +51,9 @@ use ob_term::Terms;
 use ob_term::VAR;
 use ob_term::arg;
 use ob_term::kind;
+use ob_term::mk3;
 use ob_term::push;
+use ob_term::var;
 
 const LEAVES: [u64;24] = [10,13,14,0,6,33,18,19,20,21,22,23,24,26,27,17,11,12,35,39,48,3,38,29];
 const COST: usize = 24;
@@ -349,3 +351,65 @@ pub fn produce(r: &Rules, goal: &Goal, c: &mut Certificate, t: &mut Terms) -> bo
     clear(&mut c);
     false
 }
+
+// ---- Tests -----------------------------------------------------------------
+
+// `for all i, x <= i`, which holds for no x.
+fn below(x: u64, i: u64, t: &mut Terms) -> u64 uses alloc {
+    let whole = ob_term::leaf(INT_C,&mut t);
+    let a = var(x,&mut t);
+    let b = var(i,&mut t);
+    let body = ob_term::le(a,b,&mut t);
+    mk3(FORALL,i,whole,body,&mut t)
+}
+
+// The claim `all` after the premise `x = 0 -> other`.
+fn repeated(x: u64, other: u64, all: u64, t: &mut Terms) -> Goal uses alloc {
+    let whole = ob_term::leaf(INT_C,&mut t);
+    let zero = ob_term::int_text(b"0",&mut t);
+    let a = var(x,&mut t);
+    let guard = ob_term::eq(a,zero,&mut t);
+    let premise = ob_term::imp(guard,other,&mut t);
+    let mut g = np_goal::new_goal(all);
+    np_goal::add_binder(&mut g,x,whole,np_goal::PLAIN);
+    push(&mut g.hyps,premise);
+    g
+}
+
+// One round without a proof. True if it left a claim closed.
+fn round_leaves(r: &Rules, g: &Goal, copies: bool, t: &mut Terms) -> bool uses alloc {
+    let none: Vec<u64> = vec_new();
+    let mut s = Search { cost: COST, copies: copies, closed: false };
+    let mut c = np_cert::blank();
+    let found = solve(&mut s,&r,&g,0,&none,0,&mut c,&mut t);
+    assert !found;
+    s.closed
+}
+
+// The search opens a claim that a premise repeats only in the second round.
+// derivation.rs has the same test.
+fn copy_cases() -> Option<()> uses alloc {
+    let core = b"{\"consts\":[],\"entry\":null,\"examples\":[],\"files\":[],\"fns\":[],\"lemmas\":[],\"package\":\"p\",\"spec_fns\":[],\"types\":[]}";
+    let mut w = ob_world::load(&core,1)?;
+    let obligations = ob_items::enumerate(&mut w)?;
+    let r = np_compute::rules(&mut w,&obligations)?;
+    let x = ob_term::binder(b"x",&mut w.t);
+    let i = ob_term::binder(b"i",&mut w.t);
+    let all = below(x,i,&mut w.t);
+    let copied = repeated(x,all,all,&mut w.t);
+    assert opens_a_copy(&copied,&mut w.t);
+    assert round_leaves(&r,&copied,false,&mut w.t);
+    assert !round_leaves(&r,&copied,true,&mut w.t);
+    let mut c = np_cert::blank();
+    assert !produce(&r,&copied,&mut c,&mut w.t);
+    // The same premise with a variable of its own.
+    let j = ob_term::binder(b"j",&mut w.t);
+    let other = below(x,j,&mut w.t);
+    let own = repeated(x,other,all,&mut w.t);
+    assert !opens_a_copy(&own,&mut w.t);
+    assert !round_leaves(&r,&own,false,&mut w.t);
+    Some(())
+}
+
+#[test]
+fn copy_test() uses alloc { match copy_cases() { Some(_) => {}, None => { assert false; }, } }

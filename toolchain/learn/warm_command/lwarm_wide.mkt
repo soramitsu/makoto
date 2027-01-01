@@ -1,0 +1,328 @@
+// Fit the predictors of a search over wide integers and compare the complete
+// searches.
+//
+// Interface
+//   none()              before the training
+//   train(p, s, id, text, big, options, nodes, terms, problem) -> Wide
+//                       observes the search and fits its first candidate.
+//                       `text` is the module with it, `big` tells whether
+//                       the package has BigInt. The caller keeps the models
+//                       in `nodes` and `terms`, empty at the start
+//   ranks(w)            the ranks of the predictors for lwarm_start::choices
+//   validate(p, predictor, target, w, nodes, terms, rank, doc, problem)
+//                       -> usize
+//                       replays a predictor and the new function. The node
+//                       of its report, or NONE with a message
+//
+// Every row of the pool is a call of the search. A fifth of them compares
+// complete searches, the others fit the predictor.
+use cert_text::put;
+use cert_value::Doc;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use leval_cells::Cells;
+use lpkg_options::Options;
+use lwarm_domain::Domain;
+use lwarm_seeds::Seeds;
+use lwarm_seeds::Source;
+use lwarm_start::Start;
+use models::Node;
+use models::Term;
+
+pub const NONE: usize = 18446744073709551615;
+
+pub struct Wide {
+    pub domain: Domain,
+    pub source: Source,
+    pub seeds: Seeds,
+    // The observed arguments, one number each, with the answers and the
+    // steps of the original search.
+    pub rows: Cells,
+    pub labels: Cells,
+    pub steps: Vec<u64>,
+    pub selection: Vec<usize>,
+    pub mode: usize,
+    // The rows of the pool in the order of the probes. Empty without probes.
+    pub probes: Vec<usize>,
+    pub pool: usize
+}
+
+fn check(p: &Image, id: usize, d: &Domain, options: &Options, problem: &mut Vec<u8>) uses alloc {
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),id);
+    if len(&p,get(&p,f,core_ids::FUNC_REQUIRES)) != 0 {
+        put(&mut problem,b"general learning needs functions without preconditions");
+        return;
+    }
+    let family = options.architecture;
+    if family != lpkg_options::NONE && family > lpkg_options::AFFINE {
+        put(&mut problem,b"wide warm starts support --architecture auto, affine or constant");
+        return;
+    }
+    if d.inputs.len() > 16 { put(&mut problem,b"wide warm starts support up to 16 parameters"); return; }
+}
+
+fn pool(p: &Image, id: usize, d: &Domain, options: &Options, rows: &mut Vec<BigInt>, mode: &mut usize, problem: &mut Vec<u8>)
+        uses alloc,env,fs {
+    if options.sampling == lpkg_options::PROVIDED {
+        mode = lwarm_rows::PROVIDED;
+        lwarm_rows::provided(&options.inputs,&d,&mut rows,&mut problem);
+    } else if options.sampling == lpkg_options::GENERATED {
+        lwarm_rows::generated(&p,id,&d,options.samples,&mut rows,&mut mode,&mut problem);
+    } else { put(&mut problem,b"wide warm starts need --samples or --inputs"); }
+}
+
+// Call the function on one row and count its steps.
+fn observe(o: &mut lex_oracle::Oracle, p: &Image, d: &Domain, row: &[BigInt], steps: &mut u64, problem: &mut Vec<u8>)
+        -> Option<BigInt> uses alloc,io {
+    let mut x: Vec<BigInt> = vec_new();
+    lwarm_domain::flatten(&d,&row,&mut x);
+    let before = o.usage.steps;
+    let mut y: Vec<BigInt> = vec_new();
+    let there = lex_oracle::label(&mut o,&p,&x,&mut y,&mut problem)?;
+    if !there { put(&mut problem,b"unexpected precondition"); return None; }
+    steps = o.usage.steps-before;
+    Some(lwarm_domain::number(&y))
+}
+
+fn record(w: &mut Wide, row: &[BigInt], y: BigInt, steps: u64) uses alloc {
+    for j in 0usize..row.len() {
+        let one = lwarm_domain::digits(row[j]);
+        leval_cells::push(&mut w.rows,&one);
+    }
+    let answer = lwarm_domain::digits(y);
+    leval_cells::push(&mut w.labels,&answer);
+    core_types::append(&mut w.steps,steps);
+}
+
+fn probed(o: &mut lex_oracle::Oracle, p: &Image, w: &mut Wide, budget: usize, rows: &[BigInt], problem: &mut Vec<u8>)
+        -> Option<()> uses alloc,io {
+    let width = w.domain.inputs.len();
+    let n = rows.len()/width;
+    if n < 2 || n > 65536 { put(&mut problem,b"geometry needs 2..=65536 rows of 1..=16 features"); return None; }
+    let most = if n < views::MAX_PROBES { n } else { views::MAX_PROBES };
+    if budget < 2 || budget > most {
+        let mut words: Vec<u8> = vec_new();
+        cert_text::number(&mut words,most as u64);
+        let text = cert_text::fill(b"--probes needs 2..={} rows from this pool",&words,b"",b"");
+        put(&mut problem,&text);
+        return None;
+    }
+    let places = lwarm_rows::ranks(&rows,width);
+    let mut s = views::start(&places,width,budget)?;
+    while s.next < n && w.probes.len() < budget {
+        let i = s.next;
+        let mut steps = 0u64;
+        let y = observe(&mut o,&p,&w.domain,&rows[i*width..(i+1)*width],&mut steps,&mut problem)?;
+        record(&mut w,&rows[i*width..(i+1)*width],y,steps);
+        cert_text::cell(&mut w.probes,i);
+        // The size of an answer is enough to look for changes.
+        let size = domain::bits(y) as i64;
+        views::tell(&mut s,views::ordered(if y < 0 { -size } else { size }));
+    }
+    Some(())
+}
+
+fn measure(p: &Image, name: &[u8], w: &mut Wide, budget: usize, rows: &[BigInt], problem: &mut Vec<u8>)
+        -> Option<()> uses alloc,io {
+    let mut o = lex_oracle::start_wide(&p,&name,&mut problem)?;
+    if budget != lpkg_options::NONE { return probed(&mut o,&p,&mut w,budget,&rows,&mut problem); }
+    let width = w.domain.inputs.len();
+    for i in 0usize..rows.len()/width {
+        let mut steps = 0u64;
+        let y = observe(&mut o,&p,&w.domain,&rows[i*width..(i+1)*width],&mut steps,&mut problem)?;
+        record(&mut w,&rows[i*width..(i+1)*width],y,steps);
+    }
+    Some(())
+}
+
+fn fit(w: &mut Wide, family: usize, limit: &[u8], nodes: &mut Vec<Node>, terms: &mut Vec<Term>, problem: &mut Vec<u8>) uses alloc {
+    let n = leval_cells::count(&w.labels);
+    let chosen = lwarm_split::selection(n);
+    if chosen.len() == 0 { put(&mut problem,&lwarm_split::TOO_FEW); return; }
+    for i in 0usize..chosen.len() { cert_text::cell(&mut w.selection,chosen[i]); }
+    let rest = lwarm_split::fitting(n,&chosen);
+    let width = w.domain.inputs.len();
+    let mut rows = leval_cells::cells();
+    let mut labels = leval_cells::cells();
+    for i in 0usize..rest.len() {
+        for j in 0usize..width {
+            let one = leval_cells::digits(&w.rows,rest[i]*width+j);
+            leval_cells::push(&mut rows,&one);
+        }
+        let answer = leval_cells::digits(&w.labels,rest[i]);
+        leval_cells::push(&mut labels,&answer);
+    }
+    let mut x: Vec<BigInt> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    leval_table::numbers(&rows,&mut x);
+    leval_table::numbers(&labels,&mut y);
+    let mut way = options::AUTO;
+    if family == lpkg_options::CONSTANT { way = options::CONSTANT; }
+    if family == lpkg_options::AFFINE { way = options::AFFINE; }
+    let mut most: Option<BigInt> = None;
+    if limit.len() > 0 { most = Some(leval_types::big(&limit)); }
+    lwarm_seeds::fit(&mut w.seeds,&w.source,&mut nodes,&mut terms,&x,&y,way,most,&mut problem);
+}
+
+pub fn none() -> Wide uses alloc {
+    let mut d = lwarm_domain::domain();
+    d.output = leval_types::BIGINT;
+    let mut unused: Vec<u8> = vec_new();
+    let source = lwarm_seeds::source(&d,b"",b"",b"",false,&mut unused);
+    let rows = leval_cells::cells();
+    let labels = leval_cells::cells();
+    Wide { domain: d, source: source, seeds: lwarm_seeds::none(), rows: rows, labels: labels, steps: vec_new(),
+           selection: vec_new(), mode: 0, probes: vec_new(), pool: 0 }
+}
+
+pub fn train(p: &Image, s: &Start, id: usize, text: &[u8], big: bool, options: &Options, nodes: &mut Vec<Node>,
+             terms: &mut Vec<Term>, problem: &mut Vec<u8>) -> Wide uses alloc,env,fs,io {
+    let mut d = lwarm_domain::domain();
+    for i in 0usize..s.domain.inputs.len() { core_types::append(&mut d.inputs,s.domain.inputs[i]); }
+    d.output = s.domain.output;
+    let mut early: Vec<u8> = vec_new();
+    let source = lwarm_seeds::source(&d,&text,&s.name,&s.helper,big,&mut early);
+    let seeds = lwarm_seeds::none();
+    let rows = leval_cells::cells();
+    let labels = leval_cells::cells();
+    let mut w = Wide { domain: d, source: source, seeds: seeds, rows: rows, labels: labels, steps: vec_new(),
+                       selection: vec_new(), mode: 0, probes: vec_new(), pool: 0 };
+    check(&p,id,&w.domain,&options,&mut problem);
+    if problem.len() > 0 { return w; }
+    let mut all: Vec<BigInt> = vec_new();
+    let mut mode = 0usize;
+    pool(&p,id,&w.domain,&options,&mut all,&mut mode,&mut problem);
+    w.mode = mode;
+    if problem.len() > 0 { return w; }
+    w.pool = all.len()/w.domain.inputs.len();
+    let path = cert_text::fill(b"{}::{}",&s.module,&s.name,b"");
+    if measure(&p,&path,&mut w,options.probes,&all,&mut problem) == None {
+        if problem.len() == 0 { put(&mut problem,b"cannot measure the search"); }
+        return w;
+    }
+    // The original reads the signature after the observations.
+    if early.len() > 0 { put(&mut problem,&early); return w; }
+    fit(&mut w,options.architecture,&options.warm_error,&mut nodes,&mut terms,&mut problem);
+    w
+}
+
+pub fn ranks(w: &Wide) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..lwarm_seeds::count(&w.seeds) { cert_text::cell(&mut out,i); }
+    out
+}
+
+// ---- Validation -----------------------------------------------------------------
+
+fn row(w: &Wide, i: usize) -> Vec<u8> uses alloc {
+    let width = w.domain.inputs.len();
+    let mut out: Vec<u8> = vec_new();
+    for j in 0usize..width {
+        let one = leval_cells::digits(&w.rows,i*width+j);
+        put(&mut out,&one);
+        cert_text::byte(&mut out,32);
+    }
+    out
+}
+
+fn read(words: &[u8], out: &mut Vec<BigInt>) uses alloc {
+    let mut start = 0usize;
+    for i in 0usize..words.len() {
+        if words[i] != 32 { continue; }
+        let room = vec_try_reserve(&mut out,1);
+        assert room;
+        vec_push(&mut out,leval_types::big(&words[start..i]));
+        start = i+1;
+    }
+}
+
+// The predictor gives what its model says on every observed row.
+fn replay(p: &Image, name: &[u8], w: &Wide, nodes: &[Node], terms: &[Term], rank: usize, problem: &mut Vec<u8>)
+        -> Option<u64> uses alloc,io {
+    let mut o = lex_oracle::start_wide(&p,&name,&mut problem)?;
+    for i in 0usize..leval_cells::count(&w.labels) {
+        let words = row(&w,i);
+        let mut x: Vec<BigInt> = vec_new();
+        read(&words,&mut x);
+        let mut steps = 0u64;
+        let y = observe(&mut o,&p,&w.domain,&x,&mut steps,&mut problem)?;
+        if lwarm_seeds::predict(&w.seeds,&nodes,&terms,rank,&x) == Some(y) { continue; }
+        put(&mut problem,b"emitted wide seed disagrees with model on row ");
+        cert_text::number(&mut problem,i as u64);
+        return None;
+    }
+    Some(o.usage.steps)
+}
+
+fn input(d: &mut Doc, w: &Wide, i: usize) -> usize uses alloc {
+    let width = w.domain.inputs.len();
+    let list = cert_value::array(&mut d);
+    for j in 0usize..width {
+        let one = leval_cells::digits(&w.rows,i*width+j);
+        cert_value::push_text(&mut d,list,&one);
+    }
+    list
+}
+
+// The new function on every row. Only the selected ones are reported.
+fn compare(p: &Image, name: &[u8], w: &Wide, d: &mut Doc, rows: usize, s: &mut lwarm_report::Sums, problem: &mut Vec<u8>)
+        -> Option<()> uses alloc,io {
+    let mut o = lex_oracle::start_wide(&p,&name,&mut problem)?;
+    let mut k = 0usize;
+    for i in 0usize..leval_cells::count(&w.labels) {
+        let words = row(&w,i);
+        let mut x: Vec<BigInt> = vec_new();
+        read(&words,&mut x);
+        let mut after = 0u64;
+        let y = observe(&mut o,&p,&w.domain,&x,&mut after,&mut problem)?;
+        if k == w.selection.len() || w.selection[k] != i { continue; }
+        k += 1;
+        let arguments = input(&mut d,&w,i);
+        let known = leval_cells::digits(&w.labels,i);
+        let teacher = cert_value::string(&mut d,&known);
+        let answer = lwarm_domain::digits(y);
+        let found = cert_value::string(&mut d,&answer);
+        lwarm_report::add(&mut d,&mut s,rows,arguments,teacher,found,w.steps[i],after);
+    }
+    Some(())
+}
+
+fn probes(d: &mut Doc, w: &Wide) -> usize uses alloc {
+    if w.probes.len() == 0 { return cert_value::null(&mut d); }
+    let out = cert_value::table(&mut d);
+    let list = cert_value::put_array(&mut d,out,b"indices");
+    for i in 0usize..w.probes.len() {
+        let one = cert_value::integer(&mut d,w.probes[i] as i64);
+        cert_value::push(&mut d,list,one);
+    }
+    cert_value::put_text(&mut d,out,b"policy",b"rank-geometry-v1");
+    let mode = cert_text::word(&lwarm_rows::MODES,w.mode);
+    cert_value::put_text(&mut d,out,b"pool_sampling",&mode);
+    cert_value::put_integer(&mut d,out,b"pool_size",w.pool as i64);
+    out
+}
+
+pub fn validate(p: &Image, predictor: &[u8], target: &[u8], w: &Wide, nodes: &[Node], terms: &[Term], rank: usize,
+                d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,io {
+    let cost = match replay(&p,&predictor,&w,&nodes,&terms,rank,&mut problem) { Some(n) => n, None => { return NONE; }, };
+    let rows = cert_value::array(&mut d);
+    let mut s = lwarm_report::sums();
+    if compare(&p,&target,&w,&mut d,rows,&mut s,&mut problem) == None { return NONE; }
+    let seed = cert_value::table(&mut d);
+    let n = leval_cells::count(&w.labels);
+    cert_value::put_integer(&mut d,seed,b"exact",lwarm_seeds::exact_rows(&w.seeds,rank) as i64);
+    cert_value::put_integer(&mut d,seed,b"inputs",(n-w.selection.len()) as i64);
+    let most = lwarm_seeds::largest_error(&w.seeds,rank);
+    let total = lwarm_seeds::total_error(&w.seeds,rank);
+    cert_value::put_text(&mut d,seed,b"max_error",&most);
+    cert_value::put_integer(&mut d,seed,b"replay_steps",cost as i64);
+    cert_value::put_text(&mut d,seed,b"total_error",&total);
+    let asked = probes(&mut d,&w);
+    let mut mode = cert_text::word(&lwarm_rows::MODES,w.mode);
+    if w.probes.len() > 0 { cert_text::reset(&mut mode,b"adaptive"); }
+    let out = lwarm_report::begin(&mut d,n,&mode,asked,seed);
+    lwarm_report::finish(&mut d,out,rows,&s);
+    out
+}

@@ -182,6 +182,8 @@ use core_ids::CONSTVAL_BYTES;
 use core_ids::PLACE_LOCAL;
 use core_ids::PLACE_PROJ;
 use core_ids::PROJ_FIELD;
+use core_ids::PROJ_RANGE;
+use core_ids::PROJ_VARIANT;
 use core_ids::GHOSTSTMT_KIND;
 use core_ids::GHOSTSTMT_SITE;
 use core_ids::GHOSTSTMT_SPAN;
@@ -670,14 +672,26 @@ fn enter(x: &mut Exec, p: &Image, frame: u64) uses alloc {
     let row = int_body::INFO*(fid as usize);
     let n = x.b.info[row+int_body::PARAMS] as usize;
     if n == 0 { return; }
-    let needed = x.b.info[row+int_body::SNAPSHOT] == 1;
+    let mut needed = x.b.info[row+int_body::SNAPSHOT];
     let params = get(&p,x.b.info[row+int_body::FUNC],FUNC_PARAMS);
     let entry = int_heap::block(&mut x.h,2*n,n as u64);
     let slots = int_state::slots_of(frame);
+    // A partial snapshot requires exclusive buffers. Keep the full entry
+    // on shared loans, external records or any unexpected block.
+    if needed != 0 && needed != int_body::ALL {
+        for i in 0usize..n {
+            let v = slot_pair(&x,slots+2*i);
+            if int_heap::is_block(v) && (v.t != int_heap::ARRAY || v.d == 0 || x.h.cells[v.d as usize] != 1) {
+                needed = int_body::ALL;
+                break;
+            }
+        }
+    }
     for i in 0usize..n {
         let mut v = slot_pair(&x,slots+2*i);
         let k = v.t & 31;
-        if !needed && (k == int_heap::ARRAY || k == int_heap::STRUCT || k == int_heap::VECTOR) && v.t & int_heap::GHOST == 0
+        if (needed == 0 || i < 64 && needed & (1u64 << (i as u32)) == 0)
+            && (k == int_heap::ARRAY || k == int_heap::STRUCT || k == int_heap::VECTOR) && v.t & int_heap::GHOST == 0
             && get(&p,item(&p,params,i),PARAM_MODE) == PARAMMODE_REFMUT { v = NOTHING; }
         int_heap::retain(&mut x.h,v);
         int_heap::set(&mut x.h,entry,i,v);
@@ -706,6 +720,39 @@ fn ghost_slot(x: &mut Exec, name: u64, site: u64, r: V, before: &[u8]) -> V uses
 
 fn no_argument(x: &mut Exec) -> bool uses alloc { int_state::internal(&mut x,b"missing argument") }
 
+// Two places of one local that part at a field, whatever their indices are.
+fn apart(p: &Image, a: u64, b: u64) -> bool {
+    let left = get(&p,a,PLACE_PROJ);
+    let right = get(&p,b,PLACE_PROJ);
+    let mut i = 0usize;
+    while i < len(&p,left) && i < len(&p,right) {
+        let u = item(&p,left,i);
+        let v = item(&p,right,i);
+        let k = tag(&p,u);
+        if k != tag(&p,v) || k == PROJ_RANGE { return false; }
+        if k == PROJ_FIELD && payload(&p,u) != payload(&p,v) { return true; }
+        if k == PROJ_VARIANT && payload(&p,u) != payload(&p,v) { return false; }
+        i += 1;
+    }
+    false
+}
+
+// Whether another argument of a call may reach the place lent by argument
+// `n`. Its obligation of disjointness can fail in this very run.
+fn reached_twice(p: &Image, args: u64, n: usize) -> bool {
+    let place = payload(&p,item(&p,args,n));
+    let l = get(&p,place,PLACE_LOCAL);
+    for i in 0usize..len(&p,args) {
+        if i == n { continue; }
+        let arg = item(&p,args,i);
+        let k = tag(&p,arg);
+        let c = payload(&p,arg);
+        if (k == ARG_SHARED || k == ARG_MUT) && get(&p,c,PLACE_LOCAL) == l && !apart(&p,place,c) { return true; }
+        if k == ARG_VALUE && tag(&p,c) != OPERAND_CONST && payload(&p,c) == l { return true; }
+    }
+    false
+}
+
 // Bind value arguments, loans and scratch buffers to the parameters from
 // `first` on, in source order.
 fn bind(x: &mut Exec, p: &Image, frame: u64, func: u64, first: usize, args: u64) -> bool uses alloc {
@@ -732,7 +779,11 @@ fn bind(x: &mut Exec, p: &Image, frame: u64, func: u64, first: usize, args: u64)
                 v = int_state::slot_value(&x,l);
                 if v.t == 0 { return int_state::no_value(&mut x,&p,l); }
                 x.h.cells[x.base+2*(l as usize)] = 0;
-            } else { v = int_state::take_place(&mut x,&p,c); }
+            }
+            // Each such loan is of the value before the call. The callee's
+            // first write copies what they share.
+            else if reached_twice(&p,args,a-1) { v = int_state::read_place(&mut x,&p,c); }
+            else { v = int_state::take_place(&mut x,&p,c); }
         }
         else if kind == ARG_CONST { v = int_state::constant(&mut x,&p,c,get(&p,item(&p,get(&p,func,FUNC_LOCALS),k),LOCALDECL_TY)); }
         else {
@@ -802,7 +853,10 @@ fn console(x: &mut Exec, p: &Image, intrinsic: u64, dst: u64, args: u64) -> bool
     let k = tag(&p,intrinsic);
     if k == INTRINSIC_READBYTE {
         let mut v = int_heap::plain(int_heap::NONE);
-        if x.live {
+        if x.live && x.input == int_state::DIRECTORY {
+            return int_state::halt(&mut x,int_state::IO,b"read_byte: stdin read failed: Is a directory (os error 21)");
+        }
+        if x.live && x.input == int_state::READABLE {
             match read_byte() { Some(b) => { v = int_heap::wrap_one(&mut x.h,int_heap::SOME,int_heap::number(INTTY_U8,b as u64)); }, None => {}, }
         }
         if dst != 0 { int_state::store(&mut x,dst-1,v); } else { drop_value(&mut x,v); }
@@ -1592,7 +1646,13 @@ pub fn run(x: &mut Exec, p: &Image, frame: u64) -> bool uses alloc, io {
             return false;
         }
         if how == RETURNS {
-            if x.s.current == int_sched::MAIN { return true; }
+            if x.s.current == int_sched::MAIN {
+                // The row still names the frame that parked last.
+                let me = int_sched::find(&x.s,x.s.current);
+                let top = x.frame;
+                if me != int_sched::MISSING { x.s.tasks[me+int_sched::FRAME] = top; }
+                return true;
+            }
             finish_task(&mut x);
         }
         if !reschedule(&mut x,how == RETURNS) { return false; }

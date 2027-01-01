@@ -68,6 +68,12 @@ mutual
   termination_by structural arms
 end
 
+theorem ghost_arms_flat (arms : List (List Ghost)) :
+    scanGhostArms arms = arms.flatMap scanGhosts := by
+  induction arms with
+  | nil => rfl
+  | cons a t ih => simp [scanGhostArms, takeEdge, Source.ghostArmTail, ih]
+
 mutual
   def scanExec : Exec → List Entry
     | .branch l r => scanExecs l ++ takeEdge Source.execElse (scanExecs r)
@@ -83,6 +89,12 @@ mutual
     | [] => [] | b::bs => scanExecs b ++ takeEdge Source.switchTail (scanExecArms bs)
   termination_by structural xs => xs
 end
+
+theorem exec_arms_flat (arms : List (List Exec)) :
+    scanExecArms arms = arms.flatMap scanExecs := by
+  induction arms with
+  | nil => rfl
+  | cons a t ih => simp [scanExecArms, takeEdge, Source.switchTail, ih]
 
 mutual
   def freeExec : Exec → Prop
@@ -111,6 +123,158 @@ mutual
     cases arms <;> simp [scanExecArms,freeExecArms,execs_exact,exec_arms_exact,takeEdge,Source.switchTail]
   termination_by structural arms
 end
+
+/-! The generator keeps the open lists of a body on a stack of its own and has
+no limit on the nesting. A frame is the rest of one open list. Each turn takes
+the first member of the innermost frame, records it and opens its lists. -/
+inductive Frame where | block (rest : List Exec) | steps (rest : List Ghost)
+
+private def eachArm (b : Bool) (xs : List α) := xs.take 1 ++ takeEdge b (xs.drop 1)
+
+def ghostOwn : Ghost → List Entry
+  | .assume s => takeEdge Source.assumeEntry [.assume s]
+  | _ => []
+
+def ghostOpens : Ghost → List Frame
+  | .assertBy xs => takeEdge Source.bySteps [.steps xs]
+  | .assertForall xs => takeEdge Source.forallSteps [.steps xs]
+  | .branch l r => .steps l :: takeEdge Source.ghostElse [.steps r]
+  | .cases arms => (eachArm Source.ghostArmTail arms).map .steps
+  | _ => []
+
+def execOwn : Exec → List Entry
+  | .ghost g => takeEdge Source.ghostInExec (ghostOwn g)
+  | _ => []
+
+def execOpens : Exec → List Frame
+  | .branch l r => .block l :: takeEdge Source.execElse [.block r]
+  | .cases arms => (eachArm Source.switchTail arms).map .block
+  | .loop h b => takeEdge Source.loopHead [.block h] ++ takeEdge Source.loopBody [.block b]
+  | .ghost g => takeEdge Source.ghostInExec (ghostOpens g)
+  | _ => []
+
+/-- `Drains stack out`: the walk that starts with this stack ends and has
+recorded `out`. -/
+inductive Drains : List Frame → List Entry → Prop where
+  | done : Drains [] []
+  | popBlock : Drains rest out → Drains (.block [] :: rest) out
+  | popSteps : Drains rest out → Drains (.steps [] :: rest) out
+  | statement : Drains (execOpens e ++ .block es :: rest) out →
+      Drains (.block (e :: es) :: rest) (execOwn e ++ out)
+  | step : Drains (ghostOpens g ++ .steps gs :: rest) out →
+      Drains (.steps (g :: gs) :: rest) (ghostOwn g ++ out)
+
+def scanFrame : Frame → List Entry
+  | .block es => scanExecs es
+  | .steps gs => scanGhosts gs
+
+theorem ghost_opens (g : Ghost) : ghostOwn g ++ (ghostOpens g).flatMap scanFrame = scanGhost g := by
+  cases g with
+  | cases arms => cases arms <;> simp [ghostOwn, ghostOpens, eachArm, takeEdge, Source.ghostArmTail,
+      scanGhost, scanGhostArms, scanFrame, ghost_arms_flat, List.flatMap_map]
+  | _ => simp [ghostOwn, ghostOpens, takeEdge, Source.bySteps, Source.forallSteps, Source.ghostElse,
+      scanGhost, scanFrame]
+
+theorem exec_opens (e : Exec) : execOwn e ++ (execOpens e).flatMap scanFrame = scanExec e := by
+  cases e with
+  | cases arms => cases arms <;> simp [execOwn, execOpens, eachArm, takeEdge, Source.switchTail,
+      scanExec, scanExecArms, scanFrame, exec_arms_flat, List.flatMap_map]
+  | ghost g => simp [execOwn, execOpens, takeEdge, Source.ghostInExec, scanExec, ghost_opens]
+  | _ => simp [execOwn, execOpens, takeEdge, Source.execElse, Source.loopHead, Source.loopBody,
+      scanExec, scanFrame]
+
+/-- Whatever a walk records is the scan of the bodies on its stack, in order. -/
+theorem drains_exact {stack : List Frame} {out : List Entry} (h : Drains stack out) :
+    out = stack.flatMap scanFrame := by
+  induction h with
+  | done => rfl
+  | popBlock _ ih => simpa [scanFrame, scanExecs] using ih
+  | popSteps _ ih => simpa [scanFrame, scanGhosts] using ih
+  | @statement e es rest out _ ih =>
+    rw [ih, List.flatMap_append, ← List.append_assoc, exec_opens]
+    simp [scanFrame, scanExecs]
+  | @step g gs rest out _ ih =>
+    rw [ih, List.flatMap_append, ← List.append_assoc, ghost_opens]
+    simp [scanFrame, scanGhosts]
+
+private theorem each_arm (xs : List α) : eachArm true xs = xs :=
+  List.take_append_drop 1 xs
+
+mutual
+  theorem ghost_drains (g : Ghost) (rest : List Frame) (some : ∃ out, Drains rest out) :
+      ∃ out, Drains (ghostOpens g ++ rest) out := by
+    cases g with
+    | assertBy xs => exact ghosts_drain xs rest some
+    | assertForall xs => exact ghosts_drain xs rest some
+    | branch l r => exact ghosts_drain l _ (ghosts_drain r rest some)
+    | cases arms =>
+      have opened := ghost_arms_drain arms rest some
+      simpa [ghostOpens, Source.ghostArmTail, each_arm] using opened
+    | assertion | assign | call | assume _ => exact some
+  termination_by structural g
+  theorem ghosts_drain (gs : List Ghost) (rest : List Frame) (some : ∃ out, Drains rest out) :
+      ∃ out, Drains (.steps gs :: rest) out := by
+    cases gs with
+    | nil => exact some.elim fun out h => ⟨out, .popSteps h⟩
+    | cons g gs =>
+      exact (ghost_drains g _ (ghosts_drain gs rest some)).elim fun _ h => ⟨_, .step h⟩
+  termination_by structural gs
+  theorem ghost_arms_drain (arms : List (List Ghost)) (rest : List Frame)
+      (some : ∃ out, Drains rest out) : ∃ out, Drains (arms.map .steps ++ rest) out := by
+    cases arms with
+    | nil => exact some
+    | cons a arms => exact ghosts_drain a _ (ghost_arms_drain arms rest some)
+  termination_by structural arms
+end
+
+mutual
+  theorem exec_drains (e : Exec) (rest : List Frame) (some : ∃ out, Drains rest out) :
+      ∃ out, Drains (execOpens e ++ rest) out := by
+    cases e with
+    | branch l r => exact execs_drain l _ (execs_drain r rest some)
+    | loop h b => exact execs_drain h _ (execs_drain b rest some)
+    | cases arms =>
+      have opened := exec_arms_drain arms rest some
+      simpa [execOpens, Source.switchTail, each_arm] using opened
+    | ghost g => exact ghost_drains g rest some
+    | letv | bounds | assign | call | ret | unreachable | breakLoop | continueLoop
+    | variantCheck | rangeCheck | drop | spawn | withLock => exact some
+  termination_by structural e
+  theorem execs_drain (es : List Exec) (rest : List Frame) (some : ∃ out, Drains rest out) :
+      ∃ out, Drains (.block es :: rest) out := by
+    cases es with
+    | nil => exact some.elim fun out h => ⟨out, .popBlock h⟩
+    | cons e es =>
+      exact (exec_drains e _ (execs_drain es rest some)).elim fun _ h => ⟨_, .statement h⟩
+  termination_by structural es
+  theorem exec_arms_drain (arms : List (List Exec)) (rest : List Frame)
+      (some : ∃ out, Drains rest out) : ∃ out, Drains (arms.map .block ++ rest) out := by
+    cases arms with
+    | nil => exact some
+    | cons a arms => exact execs_drain a _ (exec_arms_drain arms rest some)
+  termination_by structural arms
+end
+
+/-- The walk over a function body ends, and it records exactly the entries of
+the scan, at any nesting. -/
+theorem walk_body (body : List Exec) (out : List Entry) :
+    Drains [.block body] out ↔ out = scanExecs body := by
+  constructor
+  · intro h
+    simpa [scanFrame] using drains_exact h
+  · rintro rfl
+    obtain ⟨out, h⟩ := execs_drain body [] ⟨[], .done⟩
+    simpa [drains_exact h, scanFrame] using h
+
+/-- The same for the steps of a lemma. -/
+theorem walk_proof (steps : List Ghost) (out : List Entry) :
+    Drains [.steps steps] out ↔ out = scanGhosts steps := by
+  constructor
+  · intro h
+    simpa [scanFrame] using drains_exact h
+  · rintro rfl
+    obtain ⟨out, h⟩ := ghosts_drain steps [] ⟨[], .done⟩
+    simpa [drains_exact h, scanFrame] using h
 
 structure LemmaItem where
   name : Nat

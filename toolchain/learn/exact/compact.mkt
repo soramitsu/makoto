@@ -1,0 +1,158 @@
+use models::Node;
+use models::Term;
+// Shorten a rational fit within its error budget, then center the
+// intercept for the actual truncating integer division.
+use domain::abs;
+use quotient::divide;
+use options::Config;
+
+fn floor(x: BigInt, d: BigInt) -> BigInt {
+    let q = divide(x,d);
+    if q*d > x { q-1 } else { q }
+}
+
+fn nearest(n: BigInt, d: BigInt) -> BigInt { floor(n*2+d,d*2) }
+
+// Intersect the admissible dividends. At zero the interval extends on
+// both sides, because the language truncates negative quotients toward zero.
+fn intercept(sums: &[BigInt], labels: &[BigInt], d: BigInt, error: BigInt) -> Option<BigInt> {
+    let mut first = 0BigInt;
+    let mut last = 0BigInt;
+    for i in 0usize..labels.len() {
+        let low = labels[i]-error;
+        let high = labels[i]+error;
+        let a = low*d-sums[i];
+        let b = high*d-sums[i];
+        let lo = if low > 0 { a } else { a-d+1 };
+        let hi = if high < 0 { b } else { b+d-1 };
+        if i == 0 || lo > first { first = lo; }
+        if i == 0 || hi < last { last = hi; }
+        if first > last { return None; }
+    }
+    if first <= 0 && last >= 0 { return Some(0BigInt); }
+    let mid = floor(first+last,2);
+    let whole = nearest(mid,d)*d;
+    if first <= whole && whole <= last { return Some(whole); }
+    Some(mid)
+}
+
+fn center(matrix: &[BigInt], labels: &[BigInt], slopes: &[BigInt], d: BigInt)
+        -> Option<BigInt> uses alloc {
+    let width = slopes.len();
+    let mut sums: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut sums,labels.len()) { return None; }
+    let mut low = 0BigInt;
+    let mut high = 0BigInt;
+    for i in 0usize..labels.len() {
+        let mut sum = 0BigInt;
+        for j in 1usize..width { sum += slopes[j]*matrix[i*width+j]; }
+        vec_push(&mut sums,sum);
+        let residual = labels[i]*d-sum;
+        if i == 0 || residual < low { low = residual; }
+        if i == 0 || residual > high { high = residual; }
+    }
+    // Truncation shifts a residual by less than 1. Rounding the midpoint
+    // to an integral dividend costs at most half a unit. These four
+    // consecutive bounds therefore include a feasible intercept.
+    let half = divide(high-low,d*2);
+    let first = if half > 0 { half-1 } else { 0BigInt };
+    for i in 0usize..4 {
+        let found = intercept(&sums,&labels,d,first+(i as BigInt));
+        match found { Some(n) => { return Some(n); }, None => {}, }
+    }
+    None
+}
+
+// Share the permissible slack across slopes at each column's largest
+// magnitude, then combine the resulting fractions over one denominator.
+fn simplify(raw: &[BigInt], largest: &[BigInt], den: BigInt, slack: BigInt,
+            up: usize, down: usize, coeff: &mut [BigInt]) -> Option<BigInt> {
+    let n = raw.len()-1;
+    let mut divisor = 1BigInt;
+    let t = slack*(up as BigInt);
+    for j in 1usize..raw.len() {
+        let scale = largest[j]*(down as BigInt)*(n as BigInt);
+        let a = raw[j]*2*scale;
+        let b = den*2*scale;
+        let f = interval::simplest(a-t,b,a+t,b)?;
+        let step = divide(f.den,basis::gcd(divisor,f.den));
+        if step != 1 {
+            for k in 1usize..j { coeff[k] = coeff[k]*step; }
+            divisor = divisor*step;
+        }
+        coeff[j] = f.num*divide(divisor,f.den);
+    }
+    Some(divisor)
+}
+
+fn propose(nodes: &mut Vec<Node>, stored: &mut Vec<Term>, matrix: &[BigInt], labels: &[BigInt], terms: &[u64],
+           coeff: &mut [BigInt], divisor: BigInt, found: &mut Vec<usize>) -> Option<()> uses alloc {
+    // Only the slopes survive recentering. Reduce them before computing
+    // the intercept, since it must be an integer over this denominator.
+    let mut g = divisor;
+    for j in 1usize..coeff.len() {
+        if g == 1 { break; }
+        g = basis::gcd(g,coeff[j]);
+    }
+    if g != 1 {
+        for j in 1usize..coeff.len() { coeff[j] = divide(coeff[j],g); }
+    }
+    let d = divide(divisor,g);
+    let c = center(&matrix,&labels,&coeff,d)?;
+    coeff[0] = c;
+    let root = models::leaf(&mut nodes,&mut stored,&terms,&coeff,d)?;
+    for j in 0usize..found.len() {
+        if models::same(&nodes,&stored,found[j],root) { return Some(()); }
+    }
+    if !vec_try_reserve(&mut found,1) { return None; }
+    vec_push(&mut found,root);
+    Some(())
+}
+
+// For each attainable budget share the available slack between the
+// slopes. Also try a power of two to avoid a large common denominator.
+pub fn shorten(nodes: &mut Vec<Node>, stored: &mut Vec<Term>, matrix: &[BigInt], labels: &[BigInt], terms: &[u64],
+               raw: &[BigInt], den: BigInt, level: BigInt, config: &Config,
+               found: &mut Vec<usize>) -> Option<()> uses alloc {
+    let n = terms.len();
+    if n == 0 || n != raw.len() || den <= 0 || level < 0 || labels.len() == 0
+        || matrix.len()%n != 0 || matrix.len()/n != labels.len() { return None; }
+    let mut largest: Vec<BigInt> = vec_new();
+    let mut trial: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut largest,n) || !vec_try_reserve(&mut trial,n) { return None; }
+    let mut high = 0BigInt;
+    for j in 0usize..n {
+        let mut top = 0BigInt;
+        for i in 0usize..labels.len() {
+            let a = abs(matrix[i*n+j]);
+            if a > top { top = a; }
+        }
+        if top == 0 { return None; }
+        if j > 0 && top > high { high = top; }
+        vec_push(&mut largest,top);
+        vec_push(&mut trial,0);
+    }
+    let double = level*2;
+    let needed = if double > den { -floor(den-double,den*2) } else { 0BigInt };
+    let budget = if config.max_error > needed { config.max_error } else { needed };
+    let goals = if config.accurate && budget != needed { 2usize } else { 1usize };
+    let up = [16usize,4,1,1,1,1];
+    let down = [1usize,1,1,4,64,4096];
+    for k in 0usize..goals {
+        let goal = if k == 0 { budget } else { needed };
+        let slack = goal*den*2+den-double;
+        let margin = if slack > 0 { slack } else { 1BigInt };
+        for i in 0usize..up.len() {
+            let d = simplify(&raw,&largest,den,margin,up[i],down[i],&mut trial)?;
+            propose(&mut nodes,&mut stored,&matrix,&labels,&terms,&mut trial,d,&mut found)?;
+        }
+        let reach = high*((n-1) as BigInt)*den*2;
+        let bits = domain::bits(divide(reach,margin));
+        if bits >= 4294967295usize { return None; }
+        let d = 1BigInt << ((bits+1) as u32);
+        for j in 1usize..n { trial[j] = nearest(raw[j]*d,den); }
+        propose(&mut nodes,&mut stored,&matrix,&labels,&terms,&mut trial,d,&mut found)?;
+    }
+    for j in 1usize..n { trial[j] = raw[j]; }
+    propose(&mut nodes,&mut stored,&matrix,&labels,&terms,&mut trial,den,&mut found)
+}

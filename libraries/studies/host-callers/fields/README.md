@@ -4,11 +4,13 @@ These are [trial dependencies](../sources.toml) of the client, configuration
 reader and peer. To reproduce the component checks, use a C11 compiler, the
 Makoto tools and local Git objects for the pinned `blst`, `sha2`,
 `curve25519_dalek` and `blake2` libraries. Export each library as the catalog
-has it and an `--original` host program with the trial patches. With `KAMOTSU`
-set to the prover, run from the workspace root
+has it and an `--original` host program with the trial patches. From the
+workspace root, with the [toolchain](../README.md#reproduce-the-trials)
+already built, run
 
 ```sh
 set -eu
+KAMOTSU=target/makoto/bin/kamotsu
 study=libraries/studies/host-callers
 work=$(mktemp -d)
 python3 -B "$study/export.py" --original iroha "$work/iroha"

@@ -1,0 +1,107 @@
+// Compare both the seeded sequence and the distinct observations. The
+// sorted BigInt index ignores the final cell of each row (normally a label).
+use domain::Axis;
+
+pub fn insert(order: &mut Vec<usize>, rows: &mut Vec<BigInt>, x: &[BigInt]) uses alloc {
+    if index::find(&order,&rows,0,&x) != None { return; }
+    let id = order.len();
+    assert vec_try_reserve(&mut rows,x.len()+1);
+    for i in 0usize..x.len() { vec_push(&mut rows,x[i]); }
+    vec_push(&mut rows,0);
+    assert index::insert(&mut order,&rows,0,x.len(),id);
+}
+
+fn samples() -> Option<()> uses alloc {
+    let bound = -(1BigInt << 300);
+    let axes = [
+        Axis { lo: 0, hi: 0, lower: true, upper: false },
+        Axis { lo: -3, hi: 4, lower: true, upper: true },
+        Axis { lo: 0, hi: bound, lower: false, upper: true },
+    ];
+    assert sampler::length(&axes[0]) == None;
+    assert sampler::length(&axes[1]) == Some(8BigInt);
+    let mut order: Vec<usize> = vec_new();
+    let mut rows: Vec<BigInt> = vec_new();
+    let first = sampler::corners(&axes)?;
+    assert first.len() == 15;
+    let expected: [BigInt;15] = [0,0,bound,1,1,bound,0,-1,bound,0,-3,bound,0,4,bound];
+    for i in 0usize..15 { assert first[i] == expected[i]; }
+    for i in 0usize..5 { insert(&mut order,&mut rows,&first[3*i..3*i+3]); }
+
+    let anchors: Vec<BigInt> = vec_new();
+    let mut s = sampler::new(700,9);
+    let mut same = sampler::new(700,9);
+    let mut draws = 0usize;
+    for i in 0usize..800 {
+        if order.len() == 400 { break; }
+        let x = sampler::row(&mut s,&axes,&anchors)?;
+        let y = sampler::row(&mut same,&axes,&anchors)?;
+        assert x.len() == 3 && y.len() == 3;
+        for j in 0usize..3 { assert x[j] == y[j]; }
+        if i == 0 { assert x[0] == 12 && x[1] == 2 && x[2] == bound-255; }
+        insert(&mut order,&mut rows,&x);
+        draws += 1;
+    }
+    assert draws == 396 && order.len() == 400;
+    let mut small = 0usize;
+    let mut large = 0usize;
+    for i in 0usize..400 {
+        let at = 4*order[i];
+        for j in 0usize..3 { assert sampler::contains(&axes[j],rows[at+j]); }
+        let width = domain::bits(rows[at]);
+        if width < 8 { small += 1; }
+        if width > 512 { large += 1; }
+    }
+    assert small == 206 && large == 26;
+    Some(())
+}
+
+#[test]
+fn samples_respect_open_and_closed_ends() uses alloc {
+    assert samples() == Some(());
+}
+
+fn draw(s: &mut sampler::Sampler, axes: &[Axis], anchors: &[BigInt]) -> Option<usize> uses alloc {
+    let row = sampler::row(&mut s,&axes,&anchors)?;
+    Some(row.len())
+}
+
+fn neighbors(axes: &[Axis], center: &[BigInt]) -> Option<usize> uses alloc {
+    let rows = sampler::stencil(&axes,&center)?;
+    Some(rows.len())
+}
+
+fn anchors_and_neighbors() -> Option<()> uses alloc {
+    let open = Axis { lo: 8, hi: -8, lower: false, upper: false };
+    let fixed = Axis { lo: 2, hi: 2, lower: true, upper: true };
+    let top = Axis { lo: 3, hi: 0, lower: false, upper: true };
+    let axes = [open,fixed,top];
+    let anchors: [BigInt;2] = [7000,-47];
+    let mut s = sampler::new(70,5);
+    let expected: [BigInt;7] = [-11,-2766287,-16,-107344222336,-8,-51,-7011];
+    for i in 0usize..7 {
+        let x = sampler::row(&mut s,&axes,&anchors)?;
+        assert x[1] == 2 && x[2] == expected[i];
+    }
+
+    let x: [BigInt;3] = [-1,2,0];
+    let local = sampler::stencil(&axes,&x)?;
+    let want: [BigInt;12] = [-1,2,0,-2,2,0,0,2,0,-1,2,-1];
+    assert local.len() == want.len();
+    for i in 0usize..want.len() { assert local[i] == want[i]; }
+    let reversed = Axis { lo: 1, hi: 0, lower: true, upper: true };
+    let bad = [open,reversed];
+    assert sampler::is_empty(&reversed);
+    assert draw(&mut s,&bad,&anchors) == None;
+    assert neighbors(&bad,&x) == None;
+    let off: [BigInt;3] = [0,3,0];
+    assert neighbors(&axes,&off) == None;
+    let after = sampler::row(&mut s,&axes,&anchors)?;
+    assert after[0] == 196443771992355 && after[2] == -39;
+    Some(())
+}
+
+#[test]
+fn anchor_stream_stencils_and_rejected_rows() uses alloc {
+    assert anchors_and_neighbors() == Some(());
+}

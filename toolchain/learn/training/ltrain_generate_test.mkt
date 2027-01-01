@@ -1,0 +1,225 @@
+// Exercise the flag parser, checked numeric fitting, source parser and
+// immutable snapshots. No candidate here is admitted or published.
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::push;
+use image::Image;
+use image::get;
+use image::item;
+use lpkg_options::Options;
+use lpkg_snapshot::Version;
+use src_object::Object;
+use std::bytes::equal;
+use std::bytes::ends_with;
+
+fn read(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,16777216) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn load() -> Option<Image> uses alloc,fs {
+    let data = read(b"fixture.core")?;
+    let schema = image::schema()?;
+    let ty = wire::named(&schema,b"Program")?;
+    image::decode(&schema,ty,&data)
+}
+
+fn locate(p: &Image, o: &Options) -> Option<usize> {
+    let functions = get(&p,p.root,core_ids::PROGRAM_FNS);
+    for i in 0usize..image::len(&p,functions) {
+        let name = get(&p,item(&p,functions,i),core_ids::FUNC_NAME);
+        if image::is_text(&p,get(&p,name,core_ids::QNAME_MODULE),&o.module)
+            && image::is_text(&p,get(&p,name,core_ids::QNAME_NAME),&o.item) { return Some(i); }
+    }
+    None
+}
+
+fn options(teacher: &[u8], target: &[u8], error: &[u8], samples: &[u8]) -> Options uses alloc {
+    let mut args = cert_text::list();
+    push(&mut args,b"--item");
+    push(&mut args,&teacher);
+    if target.len() > 0 { push(&mut args,b"--as"); push(&mut args,&target); }
+    if samples.len() > 0 { push(&mut args,b"--samples"); push(&mut args,&samples); }
+    push(&mut args,b"--max-error");
+    push(&mut args,&error);
+    push(&mut args,b"--selection");
+    push(&mut args,b"static");
+    let o = lpkg_options::parse(&args);
+    assert o.problem.len() == 0;
+    o
+}
+
+fn version(files: &mut Object, o: &Options, code: &[u8], interface: &[u8]) -> Version uses alloc {
+    let prefix = copy(b"photometry/");
+    let empty = Version { good: true, prefix: prefix, rows: vec_new(), lock: vec_new() };
+    let mut changes = lpkg_snapshot::changes();
+    lpkg_snapshot::change(&mut changes,b"Kamotsu.toml",b"unchanged");
+    let a = fill(b"src/{}.mkt",&o.module,b"",b"");
+    let b = fill(b"src/{}.spec.mkt",&o.module,b"",b"");
+    lpkg_snapshot::change(&mut changes,&a,&code);
+    if interface.len() != 0 { lpkg_snapshot::change(&mut changes,&b,&interface); }
+    let mut list = diag::diagnostics();
+    let v = lpkg_snapshot::candidate(&mut files,&empty,&changes,&mut list);
+    assert v.good;
+    v
+}
+
+fn contents(files: &Object, v: &Version, at: usize) -> Vec<u8> uses alloc {
+    lpkg_snapshot::contents(&files,&v,at)
+}
+
+fn generate(p: &Image, o: &Options, contract: &[u8], implementation: &[u8], declaration: &[u8],
+            problem: &mut Vec<u8>) -> Option<()> uses alloc,env,fs,io {
+    let teacher = locate(&p,&o)?;
+    let path = fill(b"fixture/src/{}.mkt",&o.module,b"",b"");
+    let companion = fill(b"fixture/src/{}.spec.mkt",&o.module,b"",b"");
+    let code = read(&path)?;
+    let interface = read(&companion)?;
+    let mut files = src_object::empty();
+    let base = version(&mut files,&o,&code,&interface);
+    let place = lpkg_body::find(&code,&o.module,&o.item);
+    assert place.problem.len() == 0;
+    let fit = lnum_fit::train(&p,teacher,teacher,&o,&place.parameters,&mut problem)?;
+    let addition = ltrain_numeric::from_numeric(&files,&base,&o,&p,teacher,&fit,0,0,&mut problem)?;
+    assert equal(&addition.contract,&contract);
+    let changed = ltrain_generate::append(&mut files,&base,&o,&addition,&mut problem)?;
+    let a = contents(&files,&changed,1);
+    let b = contents(&files,&changed,2);
+    assert a.len() == code.len()+implementation.len() && ends_with(&a,&implementation);
+    assert b.len() == interface.len()+declaration.len() && ends_with(&b,&declaration);
+    let old_a = contents(&files,&base,1);
+    let old_b = contents(&files,&base,2);
+    assert equal(&old_a,&code) && equal(&old_b,&interface);
+    assert std::bytes::starts_with(&a,&code) && std::bytes::starts_with(&b,&interface);
+    assert lpkg_snapshot::place(&base,0) == lpkg_snapshot::place(&changed,0);
+    let location = lpkg_body::find(&a,&o.target_module,&o.target);
+    assert location.problem.len() == 0;
+    let mut body: Vec<u8> = vec_new();
+    let choice = lnum_fit::choice(&fit,0);
+    assert lnum_fit::body(&fit,&p,teacher,teacher,&choice,false,&mut body,&mut problem);
+    let replaced = lpkg_body::replace(&a,&location,&body,b"");
+    assert std::bytes::find(&replaced,b"unreachable",0) == replaced.len();
+    assert std::bytes::starts_with(&replaced,&code);
+    let name = fill(b"out/src/{}.mkt",&o.module,b"",b"");
+    let dest = fill(b"out/src/{}.spec.mkt",&o.module,b"",b"");
+    match std::fs::write_new(&name,&replaced) { Ok(_) => {}, Err(_) => { return None; }, }
+    match std::fs::write_new(&dest,&b) { Ok(_) => {}, Err(_) => { return None; }, }
+    Some(())
+}
+
+fn automatic(p: &Image, problem: &mut Vec<u8>) -> Option<()> uses alloc,env,fs,io {
+    let a = options(b"calibration::corrected",b"calibration::fresh",b"1",b"");
+    generate(&p,&a,b"bounded-formula",b"\npub fn fresh(level: u8) -> u16 { unreachable }\n",
+        b"\npub fn fresh(level: u8) -> u16\n    ensures result <= (response(level as int)) + 1\n    ensures (response(level as int)) <= result + 1;\n\nexample fresh(0u8) admits 10u16;\nexample fresh(0u8) forbids 0u16;\n",&mut problem)?;
+    let b = options(b"contrast::distance",b"",b"0",b"32");
+    generate(&p,&b,b"teacher",b"\npub fn distance_learned(a: u8, b: u8) -> u8 { unreachable }\n",
+        b"\npub fn distance_learned(a: u8, b: u8) -> u8\n    ensures a >= b ==> result == a - b\n    ensures a < b ==> result == b - a;\n\nexample distance_learned(0, 255) admits 255;\nexample distance_learned(8, 8) forbids 1;\nexample distance_learned(26, 9) admits 17;\n",&mut problem)?;
+    let c = options(b"scale::twice",b"",b"0",b"");
+    generate(&p,&c,b"teacher",
+        b"\npub fn twice_learned(x: u8) -> u16 { unreachable }\n\nexample twice_learned(42) admits 84;\nexample twice_learned(3) forbids 7;\n",
+        b"\npub fn twice_learned(x: u8) -> u16 ensures result == 2 * x;\n",&mut problem)?;
+    Some(())
+}
+
+fn refused(code: &[u8], companion: &[u8], why: &[u8]) uses alloc {
+    let o = options(b"tone::missing",b"tone::fresh",b"0",b"");
+    let mut files = src_object::empty();
+    let base = version(&mut files,&o,&code,&companion);
+    let bytes = files.data.len();
+    let mut problem: Vec<u8> = vec_new();
+    let answer = ltrain_generate::from_teacher(&files,&base,&o,&mut problem);
+    match answer { Some(_) => { assert false; }, None => {}, }
+    assert equal(&why,&problem);
+    assert files.data.len() == bytes;
+}
+
+fn declarations(problem: &mut Vec<u8>) -> Option<()> uses alloc {
+    let signature = b"pub fn missing(x:u8) -> u8 ensures result == x;";
+    refused(b"",b"",b"missing src/tone.spec.mkt");
+    refused(b"",b"pub fn another() -> u8;",b"expected a non-generic declaration of tone::missing");
+    refused(b"",b"pub fn missing<T>(x:T) -> T;",b"expected a non-generic declaration of tone::missing");
+    refused(b"fn missing(",&signature,b"cannot parse implementation of tone::missing");
+    refused(b"fn missing() {}",&signature,b"expected a return type");
+    refused(b"fn another() {}",&signature,b"expected a non-generic implementation of tone::missing");
+    refused(b"",b"pub fn missing(",b"cannot parse specification of tone::missing");
+    let o = options(b"tone::missing",b"tone::fresh",b"0",b"");
+    let mut files = src_object::empty();
+    let base = version(&mut files,&o,
+        b"pub fn missing(x: u8) -> u8 uses alloc { x }\nexample missing(3) admits 3;",
+        b"example tone::missing(4) admits 4;\nexample other::missing(6) forbids 5;\npub fn missing(x:u8) -> u8 ensures result == x;\nexample missing(7) forbids 6;");
+    let a = ltrain_generate::from_teacher(&files,&base,&o,&mut problem)?;
+    let changed = ltrain_generate::append(&mut files,&base,&o,&a,&mut problem)?;
+    let body = contents(&files,&changed,1);
+    let interface = contents(&files,&changed,2);
+    assert ends_with(&body,b"\n\npub fn fresh(x: u8) -> u8 uses alloc { unreachable }\n\nexample fresh(3) admits 3;\n");
+    assert ends_with(&interface,b"\n\npub fn fresh(x:u8) -> u8 ensures result == x;\n\nexample tone::fresh(4) admits 4;\nexample fresh(7) forbids 6;\n");
+    Some(())
+}
+
+fn contains(text: &[u8], want: &[u8]) -> bool {
+    std::bytes::find(&text,&want,0) != text.len()
+}
+
+fn record_cases(p: &Image, problem: &mut Vec<u8>) -> Option<()> uses alloc,fs {
+    let o = options(b"scale::original",b"scale::fresh",b"1",b"");
+    let teacher = locate(&p,&o)?;
+    let code = read(b"fixture/src/scale.mkt")?;
+    let companion = read(b"fixture/src/scale.spec.mkt")?;
+    let mut files = src_object::empty();
+    let base = version(&mut files,&o,&code,&companion);
+    let mut names = cert_text::list();
+    push(&mut names,b"p");
+    let minimum = model::bits(-128);
+    let rows = [minimum,127u64,0,2,4,1,5,7,0,8,9,1];
+    let labels = [127u64,minimum,0,4,2,1,7,5,0,9,8,1];
+    let f = lnum_fit::from_examples(&p,teacher,teacher,&rows,&labels,&o,&names,&mut problem)?;
+    let mut short: Vec<u8> = vec_new();
+    let fail = ltrain_numeric::from_numeric(&files,&base,&o,&p,teacher,&f,1,5,&mut short);
+    match fail { Some(_) => { assert false; }, None => {}, }
+    assert equal(&short,b"generating contract examples for this package requires at least 5 observations");
+    let a = ltrain_numeric::from_numeric(&files,&base,&o,&p,teacher,&f,2,1,&mut problem)?;
+    assert equal(&a.contract,b"observations");
+    let changed = ltrain_generate::append(&mut files,&base,&o,&a,&mut problem)?;
+    let text = contents(&files,&changed,2);
+    assert contains(&text,b"p.coords[0] == -128 && p.coords[1] == 127 && !p.active ==> 126 <= result.coords[0] <= 127");
+    assert contains(&text,b"!p.active ==> -128 <= result.coords[1] <= -127");
+    assert contains(&text,b"p.coords[0] == 2 && p.coords[1] == 4 && p.active ==> result.active == true");
+    assert contains(&text,b"example fresh(Pair { coords: [-128i8, 127i8], active: false }) admits Pair { coords: [127i8, -128i8], active: false };");
+    assert contains(&text,b"example fresh(Pair { coords: [-128i8, 127i8], active: false }) forbids Pair { coords: [-128i8, -128i8], active: false };");
+    assert ends_with(&text,b"example fresh(Pair { coords: [2i8, 4i8], active: true }) admits Pair { coords: [4i8, 2i8], active: true };\n");
+    Some(())
+}
+
+fn formula_case(p: &Image, companion: &[u8], expected: &[u8], problem: &mut Vec<u8>) -> Option<()> uses alloc {
+    let o = options(b"scale::twice",b"scale::fresh",b"65535",b"");
+    let teacher = locate(&p,&o)?;
+    let mut files = src_object::empty();
+    let base = version(&mut files,&o,b"pub fn twice(x:u8) -> u16 { 2 * (x as u16) }",&companion);
+    let mut names = cert_text::list();
+    push(&mut names,b"x");
+    let rows = [0u64,1,2,3];
+    let labels = [0u64,2,4,6];
+    let f = lnum_fit::from_examples(&p,teacher,teacher,&rows,&labels,&o,&names,&mut problem)?;
+    let a = ltrain_numeric::from_numeric(&files,&base,&o,&p,teacher,&f,1,1,&mut problem)?;
+    assert equal(&a.contract,&expected);
+    let changed = ltrain_generate::append(&mut files,&base,&o,&a,&mut problem)?;
+    let text = contents(&files,&changed,2);
+    assert contains(&text,b"ensures x == 0 ==> result == ");
+    assert contains(&text,b"example fresh(0u8) admits ") && contains(&text,b"example fresh(0u8) forbids ");
+    Some(())
+}
+
+fn run(p: &Image, problem: &mut Vec<u8>) -> Option<()> uses alloc,env,fs,io {
+    declarations(&mut problem)?;
+    record_cases(&p,&mut problem)?;
+    formula_case(&p,b"pub fn twice(x:u8) -> u16 ensures result == result + 1;",b"observations",&mut problem)?;
+    formula_case(&p,b"pub fn twice(y:u8) -> u16 ensures result == 2 * y;",b"observations",&mut problem)?;
+    formula_case(&p,b"pub fn twice(x:u8) -> u16 ensures result == 2 * /* result */ x;",b"bounded-formula",&mut problem)?;
+    automatic(&p,&mut problem)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let p = match load() { Some(image) => image, None => { return 2; }, };
+    let mut problem: Vec<u8> = vec_new();
+    if run(&p,&mut problem) == None { eprint_bytes(&problem); return 1; }
+    0
+}

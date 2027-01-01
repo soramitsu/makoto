@@ -1,4 +1,4 @@
--- Generated from expand_with_cuts.
+-- Generated from assign, parents and the start of expand in np_expand.mkt.
 namespace NativeProof.InitialCase
 
 def constantPolarity : Bool := true

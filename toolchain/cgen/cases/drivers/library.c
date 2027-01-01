@@ -2,11 +2,22 @@
  * rules, from several threads as well. */
 #include "big.h"
 #include <assert.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <process.h>
+#undef small
+#else
 #include <pthread.h>
+#endif
 #define N(x) makoto_3big_##x
 #define F(x) makoto_3big_4code_##x
 static N(big) shared;
+#ifdef _WIN32
+static unsigned __stdcall work(void *arg) {
+#else
 static void *work(void *arg) {
+#endif
     (void)arg;
     for (int i = 0; i < 2000; ++i) {
         N(big) three[3] = {N(big_share)(shared), {.small = i}, {.small = -i}};
@@ -30,9 +41,21 @@ int main(void) {
     N(big) minimum = N(big_import)((const uint64_t[1]){UINT64_C(1) << 63}, 1, 1);
     assert(!minimum.p && minimum.small == INT64_MIN);
     N(big_discard)(f.f0); N(big_discard)(f.f1); N(big_discard)(g.f0); N(big_discard)(g.f1);
+#ifdef _WIN32
+    HANDLE t[4];
+    for (int i = 0; i < 4; ++i) {
+        t[i] = (HANDLE)_beginthreadex(NULL, 0, work, NULL, 0, NULL);
+        assert(t[i] != NULL);
+    }
+    for (int i = 0; i < 4; ++i) {
+        assert(WaitForSingleObject(t[i], INFINITE) == WAIT_OBJECT_0);
+        assert(CloseHandle(t[i]));
+    }
+#else
     pthread_t t[4];
     for (int i = 0; i < 4; ++i) assert(!pthread_create(&t[i], 0, work, 0));
     for (int i = 0; i < 4; ++i) assert(!pthread_join(t[i], 0));
+#endif
     N(big_discard)(shared);
     return 0;
 }

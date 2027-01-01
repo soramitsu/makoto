@@ -1,0 +1,268 @@
+// learn-fit: show what the modules here propose for a function of a checked
+// package. Nothing is proved or published here.
+//
+//   learn-fit CORE OPTIONS
+//        CORE is the program in Core. OPTIONS has the words after `kamotsu
+//        learn`, each ended by a zero byte. Prints the attempts: for each
+//        its number, its ranks and the name of an optimization, if it is one
+//   learn-fit CORE OPTIONS ATTEMPT SOURCE [NEW-CORE]
+//        SOURCE is the module of the target. Prints the attempts, the number,
+//        the member `model` of this attempt, with NEW-CORE the member
+//        `validation`, and the module with the new body. NEW-CORE is the
+//        program with that body
+//   learn-fit earlier CORE OPTIONS ...
+//        the same with the search of revision 48cecfbf
+//   learn-fit report LEARN.JSON
+//        the same lines for a report of that revision, without the module. It
+//        has `refit_rows` only once for an output, and here each trial has it
+//   learn-fit picks ROWS LIMIT
+//        the rows of a measurement
+//
+// Status: 0, 1 for a refusal with its reason on standard error, 2 for a wrong
+// command line or an unreadable program.
+use cert_text::List;
+use cert_text::put;
+use image::Image;
+use image::get;
+use image::item;
+use lnum_fit::Fit;
+use std::file_args::path_argument;
+
+fn complain(words: &[u8]) -> u8 uses io {
+    eprint_bytes(b"learn-fit: ");
+    eprint_bytes(&words);
+    eprint_bytes(b"\n");
+    2
+}
+
+fn load(path: &[u8]) -> Option<Image> uses alloc,fs {
+    let core = match std::file_snapshot::read(&path,268435456) { Ok(found) => found, Err(_code) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    image::decode(&s,ty,&core)
+}
+
+fn read_words(path: &[u8], out: &mut List) -> bool uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,65536) { Ok(found) => found, Err(_code) => { return false; }, };
+    let mut at = 0usize;
+    while at < data.len() {
+        let end = std::bytes::find(&data,b"\0",at);
+        if end == data.len() { return false; }
+        cert_text::push(&mut out,&data[at..end]);
+        at = end+1;
+    }
+    true
+}
+
+fn functions(p: &Image) -> u64 { get(&p,p.root,core_ids::PROGRAM_FNS) }
+
+fn locate(p: &Image, module: &[u8], name: &[u8]) -> usize {
+    for i in 0usize..image::len(&p,functions(&p)) {
+        let full = get(&p,item(&p,functions(&p),i),core_ids::FUNC_NAME);
+        if image::is_text(&p,get(&p,full,core_ids::QNAME_MODULE),&module) && image::is_text(&p,get(&p,full,core_ids::QNAME_NAME),&name) { return i; }
+    }
+    lpkg_options::NONE
+}
+
+fn parameters(p: &Image, fid: usize) -> List uses alloc {
+    let mut out = cert_text::list();
+    let f = item(&p,functions(&p),fid);
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    for i in 0usize..image::len(&p,params) {
+        let local = item(&p,get(&p,f,core_ids::FUNC_LOCALS),get(&p,item(&p,params,i),core_ids::PARAM_LOCAL) as usize);
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_text(&p,get(&p,image::payload(&p,get(&p,local,core_ids::LOCALDECL_ORIGIN)),core_ids::SOURCEORIGIN_NAME),&mut name);
+        cert_text::push(&mut out,&name);
+    }
+    out
+}
+
+fn line(name: &[u8], words: &[u8]) uses io {
+    print_bytes(&name);
+    print_bytes(b": ");
+    print_bytes(&words);
+    print_bytes(b"\n");
+}
+
+fn place(name: &[u8], n: usize) uses alloc,io {
+    let mut words: Vec<u8> = vec_new();
+    cert_text::number(&mut words,n as u64);
+    line(&name,&words);
+}
+
+const ATTEMPTS: usize = 16;
+
+// The shorter form of a choice comes before its plain one. which has twice
+// the number of the choice, and one more for the shorter form.
+fn attempts(f: &Fit, out: &mut List, which: &mut Vec<usize>) uses alloc {
+    for i in 0usize..lnum_fit::choices(&f) {
+        let choice = lnum_fit::choice(&f,i);
+        let mut words: Vec<u8> = vec_new();
+        for k in 0usize..choice.len() {
+            if k > 0 { put(&mut words,b" "); }
+            cert_text::number(&mut words,choice[k] as u64);
+        }
+        let name = lnum_fit::optimization(&f,&choice);
+        if name.len() > 0 && which.len() < ATTEMPTS {
+            let shorter = cert_text::fill(b"{} {}",&words,&name,b"");
+            cert_text::push(&mut out,&shorter);
+            core_types::append_index(&mut which,2*i+1);
+        }
+        if which.len() < ATTEMPTS {
+            cert_text::push(&mut out,&words);
+            core_types::append_index(&mut which,2*i);
+        }
+    }
+}
+
+fn list(all: &List) uses alloc,io {
+    for i in 0usize..cert_text::entries(&all) { let words = cert_text::entry(&all,i); line(b"attempt",&words); }
+}
+
+// A member of an object in its own words, or nothing.
+fn member(json: &[u8], object: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let at = std::json::field(&json,object,&name);
+    if at == json.len() { return vec_new(); }
+    cert_text::copy(&json[at..std::json::end(&json,at)])
+}
+
+// The ranks between blanks, and the optimization if it has a name.
+fn tried(json: &[u8], at: usize) -> Vec<u8> uses alloc {
+    let ranks = member(&json,at,b"ranks");
+    let way = member(&json,at,b"optimization");
+    let mut out: Vec<u8> = vec_new();
+    for i in 1usize..ranks.len() {
+        if ranks[i] == 44 { cert_text::byte(&mut out,32); } else if ranks[i] != 93 { cert_text::byte(&mut out,ranks[i]); }
+    }
+    if way.len() > 2 && way[0] == 34 {
+        cert_text::byte(&mut out,32);
+        put(&mut out,&way[1..way.len()-1]);
+    }
+    out
+}
+
+// Numbers keep their spelling. The names of a trial are in order, and
+// `rejection` comes after `refit_rows`.
+fn report(path: &[u8]) -> Option<()> uses alloc,fs,io {
+    let data = match std::file_snapshot::read(&path,268435456) { Ok(found) => found, Err(_code) => { return None; }, };
+    let json = std::json_order::sorted_utf8(&data)?;
+    let tries = std::json::field(&json,0,b"attempts");
+    let size = std::json::count(&json,tries)?;
+    for i in 0usize..size {
+        let words = tried(&json,std::json::item(&json,tries,i));
+        line(b"attempt",&words);
+    }
+    let chosen = member(&json,0,b"selected_attempt");
+    line(b"selected",&chosen);
+    let model = member(&json,0,b"model");
+    let here = std::bytes::find(&model,b"\"refit_rows\":",0);
+    if here == model.len() { return None; }
+    let stop = std::json::end(&model,here+13);
+    let rows = cert_text::copy(&model[here..stop]);
+    let mut whole: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < model.len() {
+        let next = std::bytes::find(&model,b"\"rejection\":",at+1);
+        put(&mut whole,&model[at..next]);
+        if next < model.len() { put(&mut whole,&rows); cert_text::byte(&mut whole,44); }
+        at = next;
+    }
+    line(b"model",&whole);
+    let validation = member(&json,0,b"validation");
+    line(b"validation",&validation);
+    Some(())
+}
+
+fn number(i: usize) -> Option<usize> uses alloc,env {
+    let words = path_argument(i)?;
+    match std::decimal::parse_u64(&words) { Some(n) => Some(n as usize), None => None, }
+}
+
+fn picks() -> Option<()> uses alloc,env,io {
+    let rows = number(2)?;
+    let limit = number(3)?;
+    let all = lnum_rows::picks(rows,limit);
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..all.len() {
+        if i > 0 { put(&mut out,b" "); }
+        cert_text::number(&mut out,all[i] as u64);
+    }
+    line(b"picks",&out);
+    Some(())
+}
+
+fn say(why: &mut Vec<u8>, words: &[u8]) -> Option<u8> uses alloc { put(&mut why,&words); None }
+
+fn fitted(p: &Image, teacher: usize, target: usize, o: &lpkg_options::Options, params: &List, earlier: bool, why: &mut Vec<u8>) -> Option<Fit> uses alloc,env,fs,io {
+    if earlier { return lnum_fit::earlier(&p,teacher,target,&o,&params,&mut why); }
+    lnum_fit::train(&p,teacher,target,&o,&params,&mut why)
+}
+
+// None is a refusal if why has its reason.
+fn run(why: &mut Vec<u8>) -> Option<u8> uses alloc,env,fs,io {
+    let first = path_argument(1)?;
+    if std::byte_index::compare(&first,b"picks") == 0 { picks()?; return Some(0); }
+    let second = path_argument(2)?;
+    if std::byte_index::compare(&first,b"report") == 0 { report(&second)?; return Some(0); }
+    if std::byte_index::compare(&first,b"earlier") == 0 {
+        let third = path_argument(3)?;
+        return shown(&second,&third,4,&mut why);
+    }
+    shown(&first,&second,3,&mut why)
+}
+
+// The other arguments start at `next`.
+fn shown(core: &[u8], options: &[u8], next: usize, why: &mut Vec<u8>) -> Option<u8> uses alloc,env,fs,io {
+    let mut words = cert_text::list();
+    if !read_words(&options,&mut words) { return None; }
+    let o = lpkg_options::parse(&words);
+    if o.problem.len() > 0 { return say(&mut why,&o.problem); }
+    let p = load(&core)?;
+    let teacher = locate(&p,&o.module,&o.item);
+    let target = locate(&p,&o.target_module,&o.target);
+    if teacher == lpkg_options::NONE || target == lpkg_options::NONE { return say(&mut why,b"unknown function"); }
+    let params = parameters(&p,target);
+    let f = fitted(&p,teacher,target,&o,&params,next == 4,&mut why)?;
+    let mut all = cert_text::list();
+    let mut which: Vec<usize> = vec_new();
+    attempts(&f,&mut all,&mut which);
+    list(&all);
+    let mut more = [0u8; 1];
+    if os_arg(next,&mut more) == -2 { return Some(0); }
+    let n = number(next)?;
+    if n >= which.len() { return None; }
+    let path = path_argument(next+1)?;
+    let source = match std::file_snapshot::read(&path,16777216) { Ok(found) => found, Err(_code) => { return None; }, };
+    place(b"selected",n);
+    let choice = lnum_fit::choice(&f,which[n]/2);
+    let mut d = cert_value::new();
+    let member = lnum_fit::model(&mut d,&f,&choice);
+    let text = lbench_json::text(&d,member);
+    line(b"model",&text);
+    if os_arg(next+2,&mut more) != -2 {
+        let place = path_argument(next+2)?;
+        let q = load(&place)?;
+        let now = locate(&q,&o.target_module,&o.target);
+        let second = lnum_fit::validate(&mut d,&f,&q,now,&choice,&mut why);
+        if second == cert_value::NONE { return None; }
+        let found = lbench_json::text(&d,second);
+        line(b"validation",&found);
+    }
+    let shorter = which[n]%2 == 1;
+    let mut body: Vec<u8> = vec_new();
+    if !lnum_fit::body(&f,&p,teacher,target,&choice,shorter,&mut body,&mut why) { return None; }
+    let here = lpkg_body::find(&source,&o.target_module,&o.target);
+    if here.problem.len() > 0 { return say(&mut why,&here.problem); }
+    let whole = lpkg_body::replace(&source,&here,&body,b"");
+    print_bytes(&whole);
+    Some(0)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut why: Vec<u8> = vec_new();
+    match run(&mut why) { Some(status) => { return status; }, None => {}, }
+    if why.len() == 0 { return complain(b"wrong arguments or unreadable input"); }
+    eprint_bytes(&why);
+    eprint_bytes(b"\n");
+    1
+}

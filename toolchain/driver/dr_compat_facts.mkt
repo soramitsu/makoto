@@ -1,0 +1,687 @@
+// What the manifests, policies and effects of two versions of a package
+// promise, and whether the specification of a version still holds
+// (kotowari/05, 2.5).
+//
+// Interface
+//   frozen(t)             the sources of a version and their identity
+//   compiled(r, f, carried)
+//                         the same after the front end
+//   owners(d, closure)    the modules of a closure and who owns each
+//   compare(o, a, b)      the differences of two sides. The reason why there
+//                         is no comparison, or nothing
+//   attained()            an empty qualification
+//   qualify(s, g, goals, proved, plain, out)
+//                         whether the sources of a version meet every policy
+//                         once `proved` is proved. `goals` is what the proof
+//                         program wrote and `plain` has the functions that a
+//                         new version cannot turn into tests. The reason of
+//                         the refusal, or nothing
+//   regular(p)            these functions of the old version
+//   counts(a, b, item)    whether NEW has as many proved examples as OLD. The
+//                         function without them and the reason, or nothing
+use cert_text::List;
+use cert_text::cell;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::push;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use dr_compat_delta::Delta;
+use dr_compat_surface::Surface;
+use cmd_graph::Loaded;
+use cmd_report::Reporter;
+use dr_load::Package;
+use fr_state::Env;
+use src_object::Object;
+
+// One version: its closure record, that record's identity and its sources
+// after the front end.
+pub struct Side {
+    pub d: Doc, pub closure: usize, pub id: Vec<u8>,
+    pub p: Package,
+    pub modules: List, pub owners: List,
+    pub s: Surface
+}
+
+// The sources of a version before the front end.
+pub struct Frozen { pub t: Loaded, pub d: Doc, pub closure: usize, pub id: Vec<u8> }
+
+// It takes the graph out of the caller's variable.
+pub fn frozen(t: &mut Loaded) -> Frozen uses alloc {
+    let own = mem_replace(&mut t, cmd_graph::loaded());
+    let mut d = cert_value::new();
+    let closure = cmd_frozen::closure(&own.g, &mut d);
+    let id = cmd_frozen::id(&d, closure);
+    let made = Frozen { t: own, d: d, closure: closure, id: id };
+    made
+}
+
+fn again(l: &List) -> List uses alloc {
+    let mut out = cert_text::list();
+    for i in 0usize..entries(&l) { let one = entry(&l, i); push(&mut out, &one); }
+    out
+}
+
+// None after a report.
+pub fn compiled(r: &mut Reporter, f: &mut Frozen, carried: &Object) -> Option<Side> uses alloc, env, io {
+    let mut i = cmd_inputs::inputs(&f.t, &carried);
+    let mut tools = cmd_tools::tools(i.needs);
+    let mut p = dr_load::assembled(&mut r, &mut f.t, &mut i, &mut tools, &carried)?;
+    let o = owners(&f.d, f.closure);
+    let modules = again(&o.modules);
+    let names = again(&o.owners);
+    let library = cert_value::text_is(&f.d, find(&f.d, f.closure, b"kind"), b"library");
+    let s = dr_compat_surface::collect(&mut p.e, &o.modules, &o.owners, library);
+    let mut d = cert_value::new();
+    let closure = cert_value::graft(&mut d, &f.d, f.closure);
+    let id = cert_text::copy(&f.id);
+    let made = Side { d: d, closure: closure, id: id, p: p, modules: modules, owners: names, s: s };
+    Some(made)
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+fn text(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc { cert_value::text(&d, find(&d, n, &name)) }
+
+pub struct Owned { pub modules: List, pub owners: List }
+
+// A library has an empty main module of its own.
+pub fn owners(d: &Doc, closure: usize) -> Owned uses alloc {
+    let mut modules = cert_text::list();
+    let mut names = cert_text::list();
+    let mut n = first(&d, find(&d, closure, b"nodes"));
+    while n != NONE {
+        let name = text(&d, n, b"name");
+        let mut m = first(&d, find(&d, n, b"modules"));
+        while m != NONE {
+            let module = cert_value::text(&d, m);
+            push(&mut modules, &module);
+            push(&mut names, &name);
+            m = next(&d, m);
+        }
+        n = next(&d, n);
+    }
+    if cert_value::text_is(&d, find(&d, closure, b"kind"), b"library") {
+        let root = text(&d, closure, b"root");
+        push(&mut modules, b"main");
+        push(&mut names, &root);
+    }
+    // The types of the language that a declaration can be made of, such as a pair.
+    let mut own = false;
+    for i in 0usize..entries(&modules) { if cert_text::compare_entry(&modules, i, b"prelude") == 0 { own = true; } }
+    if !own { push(&mut modules, b"prelude"); push(&mut names, b"@prelude"); }
+    let order = cert_text::order(&modules);
+    let mut out = Owned { modules: cert_text::list(), owners: cert_text::list() };
+    for i in 0usize..order.len() {
+        let module = entry(&modules, order[i]);
+        let name = entry(&names, order[i]);
+        push(&mut out.modules, &module);
+        push(&mut out.owners, &name);
+    }
+    out
+}
+
+// The owner of a module, or nothing.
+pub fn owner(s: &Side, module: &[u8]) -> Vec<u8> uses alloc {
+    match cert_text::locate(&s.modules, &module) { Some(i) => entry(&s.owners, i), None => vec_new(), }
+}
+
+fn fact(o: &mut Delta, owner_name: &[u8], name: &[u8], rule: &[u8], was: &[u8], now: &[u8]) uses alloc {
+    let k = dr_compat_delta::key(&owner_name, b"", &name, b"manifest");
+    dr_compat_delta::add(&mut o, &k, &rule, &was, &now, b"");
+}
+
+// A text as it is, and another value as JSON.
+fn value(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    if n == NONE { return cert_text::copy(b"null"); }
+    if cert_value::kind(&d, n) == cert_value::STRING { return cert_value::text(&d, n); }
+    cert_value::canonical(&d, n)
+}
+// The names of an ascending list, as JSON.
+fn array(names: &List) -> Vec<u8> uses alloc {
+    let mut w = cert_value::new();
+    let made = cert_value::array(&mut w);
+    for i in 0usize..entries(&names) { let own = entry(&names, i); cert_value::push_text(&mut w, made, &own); }
+    cert_value::canonical(&w, made)
+}
+
+// ---- Modules ---------------------------------------------------------------
+
+fn has_module(d: &Doc, closure: usize, name: &[u8], module: &[u8]) -> bool uses alloc {
+    let mut n = first(&d, find(&d, closure, b"nodes"));
+    while n != NONE {
+        if cert_value::text_is(&d, find(&d, n, b"name"), &name) { return cert_value::has_text(&d, find(&d, n, b"modules"), &module); }
+        n = next(&d, n);
+    }
+    false
+}
+
+fn modules(o: &mut Delta, a: &Side, b: &Side) uses alloc {
+    let mut n = first(&a.d, find(&a.d, a.closure, b"nodes"));
+    while n != NONE {
+        let name = text(&a.d, n, b"name");
+        let mut m = first(&a.d, find(&a.d, n, b"modules"));
+        while m != NONE {
+            let module = cert_value::text(&a.d, m);
+            m = next(&a.d, m);
+            let mut found = cert_text::copy(b"absent");
+            let mut c = first(&b.d, find(&b.d, b.closure, b"nodes"));
+            while c != NONE {
+                if cert_value::has_text(&b.d, find(&b.d, c, b"modules"), &module) { let one = text(&b.d, c, b"name"); cert_text::reset(&mut found, &one); break; }
+                c = next(&b.d, c);
+            }
+            if is(&found, &name) && c != NONE { continue; }
+            let title = fill(b"module/{}", &module, b"", b"");
+            fact(&mut o, &name, &title, b"module-owner", &name, &found);
+        }
+        n = next(&a.d, n);
+    }
+}
+
+// The pairs of owner and module that only NEW has, ascending.
+pub fn added(a: &Side, b: &Side) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut n = first(&b.d, find(&b.d, b.closure, b"nodes"));
+    while n != NONE {
+        let name = text(&b.d, n, b"name");
+        let mut m = first(&b.d, find(&b.d, n, b"modules"));
+        while m != NONE {
+            let module = cert_value::text(&b.d, m);
+            if !has_module(&a.d, a.closure, &name, &module) { push(&mut out, &name); push(&mut out, &module); }
+            m = next(&b.d, m);
+        }
+        n = next(&b.d, n);
+    }
+    out
+}
+
+// ---- Packages --------------------------------------------------------------
+
+// The effects that the functions of a package declare, by name.
+fn effects(s: &Side, name: &[u8]) -> List uses alloc {
+    let mut bits = 0u64;
+    let fns = image::get(&s.p.e.img, s.p.e.img.root, core_ids::PROGRAM_FNS);
+    for i in 0usize..image::len(&s.p.e.img, fns) {
+        let f = image::item(&s.p.e.img, fns, i);
+        if image::get(&s.p.e.img, f, core_ids::FUNC_INTRINSIC) != 0 { continue; }
+        let module = dr_compat_surface::text(&s.p.e.img, image::get(&s.p.e.img, image::get(&s.p.e.img, f, core_ids::FUNC_NAME), core_ids::QNAME_MODULE));
+        let own = owner(&s, &module);
+        if own.len() > 0 && is(&own, &name) { bits = bits | core_types::effect_set(&s.p.e.img, image::get(&s.p.e.img, f, core_ids::FUNC_EFFECTS)); }
+    }
+    let mut names = cert_text::list();
+    for k in 0u64..8 {
+        if bits & core_types::effect_bit(k) == 0 { continue; }
+        let mut word: Vec<u8> = vec_new();
+        core_types::effect_name(k, &mut word);
+        push(&mut names, &word);
+    }
+    cert_text::sorted(&names)
+}
+
+fn names_of(d: &Doc, n: usize) -> List uses alloc {
+    let mut out = cert_text::list();
+    if n == NONE { return out; }
+    let mut c = first(&d, n);
+    while c != NONE { let own = cert_value::text(&d, c); push(&mut out, &own); c = next(&d, c); }
+    out
+}
+fn within(small: &List, large: &List) -> bool uses alloc {
+    for i in 0usize..entries(&small) {
+        let own = entry(&small, i);
+        match cert_text::locate(&large, &own) { Some(_) => {}, None => { return false; }, }
+    }
+    true
+}
+
+const POLICY: [u8; 187] = b"minimum_stage positive_examples negative_examples review_attestations families empty_ledger verified_dependencies public_contracts_in_spec_files sequential_only capabilities allow_partial";
+const POLICY_COUNT: usize = 11;
+
+fn policies(o: &mut Delta, name: &[u8], a: &Doc, was: usize, b: &Doc, now: usize) uses alloc {
+    let mut w = cert_value::new();
+    let first_one = cert_value::graft(&mut w, &a, was);
+    let second = cert_value::graft(&mut w, &b, now);
+    let both = cert_policy::compose(&mut w, second, first_one);
+    for i in 0usize..POLICY_COUNT {
+        let field = cert_text::word(&POLICY, i);
+        let wanted = value(&w, find(&w, both, &field));
+        let given = value(&w, find(&w, second, &field));
+        if is(&wanted, &given) { continue; }
+        let rule = fill(b"policy/{}", &field, b"", b"");
+        let before = value(&w, find(&w, first_one, &field));
+        fact(&mut o, &name, &rule, &rule, &before, &given);
+    }
+}
+
+fn kind_name(g: &src_graph::Graph, n: usize) -> Vec<u8> uses alloc { if src_graph::is_library(&g, n) { cert_text::copy(b"library") } else { cert_text::copy(b"binary") } }
+
+fn packages(o: &mut Delta, a: &Side, b: &Side) uses alloc {
+    let mut c = first(&b.d, find(&b.d, b.closure, b"nodes"));
+    while c != NONE {
+        let name = text(&b.d, c, b"name");
+        c = next(&b.d, c);
+        let n = src_graph::node(&b.p.t.g, &name);
+        let m = src_graph::node(&a.p.t.g, &name);
+        let manifest = find(&b.p.t.g.d, n, b"manifest");
+        let earlier = if m == NONE { NONE } else { find(&a.p.t.g.d, m, b"manifest") };
+        let granted = names_of(&b.p.t.g.d, find(&b.p.t.g.d, manifest, b"capabilities"));
+        let mut own = NONE;
+        if m != NONE { own = find(&a.p.t.g.d, earlier, b"capabilities"); }
+        let before = names_of(&a.p.t.g.d, own);
+        if !within(&granted, &before) {
+            let was = array(&before);
+            let now = array(&granted);
+            fact(&mut o, &name, b"grants", b"grants", &was, &now);
+        }
+        let old_effects = effects(&a, &name);
+        let new_effects = effects(&b, &name);
+        if !within(&new_effects, &old_effects) {
+            let was = array(&old_effects);
+            let now = array(&new_effects);
+            fact(&mut o, &name, b"declared-effects", b"declared-effects", &was, &now);
+        }
+        if m == NONE { continue; }
+        let was = kind_name(&a.p.t.g, m);
+        let now = kind_name(&b.p.t.g, n);
+        if !is(&was, &now) { fact(&mut o, &name, b"package-kind", b"package-kind", &was, &now); }
+        let strict = cert_value::is_true(&a.p.t.g.d, find(&a.p.t.g.d, earlier, b"strict_dependencies"));
+        if strict && !cert_value::is_true(&b.p.t.g.d, find(&b.p.t.g.d, manifest, b"strict_dependencies")) {
+            fact(&mut o, &name, b"strict-dependencies", b"strict-dependencies", b"true", b"false");
+        }
+        let shown = names_of(&a.p.t.g.d, find(&a.p.t.g.d, earlier, b"public_dependencies"));
+        let later = names_of(&b.p.t.g.d, find(&b.p.t.g.d, manifest, b"public_dependencies"));
+        if !within(&shown, &later) {
+            let one = array(&shown);
+            let two = array(&later);
+            fact(&mut o, &name, b"public-dependencies", b"public-dependencies", &one, &two);
+        }
+        policies(&mut o, &name, &a.p.t.g.d, find(&a.p.t.g.d, m, b"policy"), &b.p.t.g.d, find(&b.p.t.g.d, n, b"policy"));
+    }
+}
+
+// ---- Aliases ---------------------------------------------------------------
+
+// The public aliases of a version and the packages that each leads to.
+struct Exposed { names: List, modules: List, owners: List, problem: Vec<u8> }
+
+fn is_alias(e: &Env, d: usize) -> bool {
+    fr_state::def_kind(d) == fr_state::DEF_TYPE && fr_state::h(&e, e.types[fr_state::def_index(d)], fr_state::TYPE_CORE) == 0
+}
+fn definition_name(e: &mut Env, d: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_facts::put_name(&mut e, d, &mut out);
+    out
+}
+fn definition_module(e: &Env, d: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    fr_state::put_text(&mut out, &e.tree, fr_state::module_name(&e, fr_state::def_module(&e, d)));
+    out
+}
+
+// The owner of the types of the language is no package.
+fn exposed(s: &mut Side) -> Exposed uses alloc {
+    let mut out = Exposed { names: cert_text::list(), modules: cert_text::list(), owners: cert_text::list(), problem: vec_new() };
+    let refs = fr_facts::references(&s.p.e);
+    for i in 0usize..s.p.e.types.len() {
+        let d = fr_state::def(fr_state::DEF_TYPE, i);
+        if !is_alias(&s.p.e, d) || !fr_state::def_public(&s.p.e, d) { continue; }
+        let mut seen: Vec<usize> = vec_new();
+        let mut pending: Vec<usize> = vec_new();
+        cell(&mut pending, d);
+        let mut names = cert_text::list();
+        while pending.len() > 0 {
+            let last = pending.len() - 1;
+            let at = vec_remove(&mut pending, last);
+            if holds(&seen, at) { continue; }
+            cell(&mut seen, at);
+            let module = definition_module(&s.p.e, at);
+            let own = owner(&s, &module);
+            if own.len() == 0 {
+                let first_name = definition_name(&mut s.p.e, d);
+                let other = definition_name(&mut s.p.e, at);
+                let why = fill(b"alias {} exposes an item without an owner: {}", &first_name, &other, b""); cert_text::reset(&mut out.problem, &why);
+                return out;
+            }
+            push(&mut names, &own);
+            if !is_alias(&s.p.e, at) { continue; }
+            let mut r = 0usize;
+            while r < refs.len() {
+                if refs[r + fr_facts::REF_SITE] == fr_facts::SITE_DECLARATION && refs[r + fr_facts::REF_OWNER] == at { cell(&mut pending, refs[r + fr_facts::REF_TARGET]); }
+                r += fr_facts::REF_CELLS;
+            }
+        }
+        let sorted = distinct(&names);
+        let name = definition_name(&mut s.p.e, d);
+        let module = definition_module(&s.p.e, d);
+        let list = array(&sorted);
+        push(&mut out.names, &name);
+        push(&mut out.modules, &module);
+        push(&mut out.owners, &list);
+    }
+    out
+}
+fn holds(l: &[usize], x: usize) -> bool { for i in 0usize..l.len() { if l[i] == x { return true; } } false }
+fn distinct(names: &List) -> List uses alloc {
+    let sorted = cert_text::sorted(&names);
+    let mut out = cert_text::list();
+    for i in 0usize..entries(&sorted) {
+        let own = entry(&sorted, i);
+        if i > 0 && cert_text::compare_entry(&sorted, i - 1, &own) == 0 { continue; }
+        push(&mut out, &own);
+    }
+    out
+}
+
+fn aliases(o: &mut Delta, a: &mut Side, b: &mut Side) -> Vec<u8> uses alloc {
+    let later = exposed(&mut b);
+    if later.problem.len() > 0 { return cert_text::copy(&later.problem); }
+    let earlier = exposed(&mut a);
+    if earlier.problem.len() > 0 { return cert_text::copy(&earlier.problem); }
+    for i in 0usize..entries(&earlier.names) {
+        let name = entry(&earlier.names, i);
+        let module = entry(&earlier.modules, i);
+        let own = owner(&a, &module);
+        let other = owner(&b, &module);
+        if !is(&own, &other) { continue; }
+        for j in 0usize..entries(&later.names) {
+            if cert_text::compare_entry(&later.names, j, &name) != 0 { continue; }
+            let was = entry(&earlier.owners, i);
+            let now = entry(&later.owners, j);
+            let before = listed(&was);
+            let after = listed(&now);
+            if within(&after, &before) { continue; }
+            let title = fill(b"alias-exposure/{}", &name, b"", b"");
+            fact(&mut o, &own, &title, b"alias-exposure", &was, &now);
+        }
+    }
+    vec_new()
+}
+fn listed(json: &[u8]) -> List uses alloc {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let n = cert_json::read(&json, &mut d, &mut problem);
+    names_of(&d, n)
+}
+
+pub fn compare(o: &mut Delta, a: &mut Side, b: &mut Side) -> Vec<u8> uses alloc {
+    modules(&mut o, &a, &b);
+    packages(&mut o, &a, &b);
+    aliases(&mut o, &mut a, &mut b)
+}
+
+// ---- Policies ----------------------------------------------------------------
+
+pub struct Attained { pub d: Doc, pub records: usize, pub k: Doc, pub outside: usize, pub proved: List }
+
+pub fn attained() -> Attained uses alloc {
+    let d = cert_value::new();
+    let k = cert_value::new();
+    let proved = cert_text::list();
+    let made = Attained { d: d, records: NONE, k: k, outside: NONE, proved: proved };
+    made
+}
+
+fn function_name(p: &Package, f: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    core_types::put_name(&p.e.img, image::get(&p.e.img, f, core_ids::FUNC_NAME), &mut out);
+    out
+}
+
+fn functions(p: &Package) -> u64 { image::get(&p.e.img, p.e.img.root, core_ids::PROGRAM_FNS) }
+
+// The public functions of a version that are no tests, ascending.
+pub fn regular(p: &Package) -> List uses alloc {
+    let fns = functions(&p);
+    let mut out = cert_text::list();
+    for i in 0usize..image::len(&p.e.img, fns) {
+        let f = image::item(&p.e.img, fns, i);
+        if image::get(&p.e.img, f, core_ids::FUNC_INTRINSIC) != 0 || image::get(&p.e.img, f, core_ids::FUNC_PUBLIC) == 0 || image::get(&p.e.img, f, core_ids::FUNC_TEST) != 0 { continue; }
+        let name = function_name(&p, f);
+        push(&mut out, &name);
+    }
+    cert_text::sorted(&out)
+}
+
+// The functions among `plain` that this version calls tests.
+fn demoted(p: &Package, plain: &List) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    if entries(&plain) == 0 { return out; }
+    let fns = functions(&p);
+    for i in 0usize..image::len(&p.e.img, fns) {
+        let f = image::item(&p.e.img, fns, i);
+        if image::get(&p.e.img, f, core_ids::FUNC_PUBLIC) == 0 || image::get(&p.e.img, f, core_ids::FUNC_TEST) == 0 { continue; }
+        let name = function_name(&p, f);
+        match cert_text::locate(&plain, &name) { Some(_) => { fr_state::word(&mut out, f); }, None => {}, }
+    }
+    out
+}
+
+// Whether a specification file declares the function.
+fn sealed(s: &Side, name: &[u8]) -> bool uses alloc {
+    for r in 0usize..dr_compat_surface::count(&s.s) {
+        if dr_compat_surface::at(&s.s, r, dr_compat_surface::KIND) != dr_compat_surface::FN { continue; }
+        let own = dr_compat_surface::full(&s.p.e.img, &s.s, r);
+        if is(&own, &name) { return dr_compat_surface::at(&s.s, r, dr_compat_surface::SEALED) != 0; }
+    }
+    false
+}
+
+fn joined(r: &cert_verdict::Reasons, prefix: &[u8], out: &mut Vec<u8>) uses alloc {
+    for i in 0usize..cert_verdict::count(&r) {
+        let words = cert_verdict::message(&r, i);
+        if out.len() > 0 { cert_text::put(&mut out, b", "); }
+        cert_text::put(&mut out, &prefix);
+        cert_text::put(&mut out, &words);
+    }
+}
+
+// What the package and each dependency ask of this compiler.
+fn compiler(s: &Side) -> Vec<u8> uses alloc {
+    let stage = cert_text::word(&cert_names::STAGES, cert_names::TOOLCHAIN_STAGE);
+    let table = s.p.table;
+    let mut out: Vec<u8> = vec_new();
+    let mut own = cert_verdict::reasons();
+    cert_verdict::compiler(&s.p.k, find(&s.p.k, table, b"policy"), &stage, &s.p.i.toolchain, &s.p.k, find(&s.p.k, table, b"capabilities"), &mut own);
+    joined(&own, b"", &mut out);
+    let mut n = first(&s.p.k, find(&s.p.k, table, b"dependencies"));
+    while n != NONE {
+        let name = text(&s.p.k, n, b"name");
+        let prefix = fill(b"dependency `{}`: ", &name, b"", b"");
+        let mut some = cert_verdict::reasons();
+        cert_verdict::compiler(&s.p.k, find(&s.p.k, n, b"policy"), &stage, &s.p.i.toolchain, &s.p.k, find(&s.p.k, n, b"capabilities"), &mut some);
+        joined(&some, &prefix, &mut out);
+        n = next(&s.p.k, n);
+    }
+    out
+}
+
+fn unmet(k: &Doc, policy: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let mut some = cert_verdict::reasons();
+    cert_verdict::refusals(&k, policy, &mut some);
+    if cert_verdict::count(&some) == 0 { return vec_new(); }
+    let words = cert_verdict::message(&some, 0);
+    fill(b"package `{}`: {}", &name, &words, b"")
+}
+
+// The first policy that no certificate of this toolchain can meet, in the
+// order of the names of the packages.
+fn refusals(s: &Side) -> Vec<u8> uses alloc {
+    let root = text(&s.p.k, s.p.table, b"name");
+    let mut asked = false;
+    let mut n = first(&s.p.k, find(&s.p.k, s.p.table, b"dependencies"));
+    while n != NONE {
+        let name = text(&s.p.k, n, b"name");
+        if !asked && std::byte_index::compare(&root, &name) < 0 {
+            asked = true;
+            let own = unmet(&s.p.k, find(&s.p.k, s.p.table, b"policy"), &root);
+            if own.len() > 0 { return own; }
+        }
+        let other = unmet(&s.p.k, find(&s.p.k, n, b"policy"), &name);
+        if other.len() > 0 { return other; }
+        n = next(&s.p.k, n);
+    }
+    if asked { return vec_new(); }
+    unmet(&s.p.k, find(&s.p.k, s.p.table, b"policy"), &root)
+}
+
+fn assumptions(g: &Doc, goals: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut n = first(&g, find(&g, goals, b"ledger"));
+    while n != NONE {
+        let words = assumption(&g, n);
+        if out.len() > 0 { cert_text::put(&mut out, b", "); }
+        cert_text::put(&mut out, &words);
+        n = next(&g, n);
+    }
+    out
+}
+// What the compiler says about an entry of the assumption ledger.
+pub fn assumption(g: &Doc, n: usize) -> Vec<u8> uses alloc {
+    let kind = text(&g, n, b"kind");
+    let id = text(&g, n, b"id");
+    let statement = text(&g, n, b"statement");
+    let mut out = fill(b"assumption ledger: {} `{}`: ", &kind, &id, b"");
+    cert_text::put(&mut out, &statement);
+    out
+}
+
+// The Core text of a version with some of its tests as plain functions.
+fn untested(s: &mut Side, changed: &[u64]) -> Option<Vec<u8>> uses alloc {
+    if changed.len() == 0 { let same = cert_text::copy(&s.p.core); return Some(same); }
+    for i in 0usize..changed.len() { image::set(&mut s.p.e.img, changed[i], core_ids::FUNC_TEST, 0); }
+    let made = fr_program::core_json(&s.p.e);
+    for i in 0usize..changed.len() { image::set(&mut s.p.e.img, changed[i], core_ids::FUNC_TEST, 1); }
+    made
+}
+
+pub fn qualify(s: &mut Side, g: &Doc, goals: usize, proved: &List, plain: &List, out: &mut Attained) -> Vec<u8> uses alloc {
+    let assumed = assumptions(&g, goals);
+    if assumed.len() > 0 { return assumed; }
+    let ids = cert_text::sorted(&proved);
+    let mut n = first(&g, find(&g, goals, b"obligations"));
+    while n != NONE {
+        let id = text(&g, n, b"id");
+        let known = match cert_text::locate(&ids, &id) { Some(_) => true, None => false, };
+        if !known { return fill(b"ordinary obligation {} lacks replayed evidence", &id, b"", b""); }
+        n = next(&g, n);
+    }
+    let never = refusals(&s);
+    if never.len() > 0 { return never; }
+    let tool = compiler(&s);
+    if tool.len() > 0 { return tool; }
+    // The compiler exempts tests from sealed contracts and from the numbers of
+    // examples. Keep the coverage that a function of OLD already had.
+    let changed = demoted(&s.p, &plain);
+    let words = match untested(&mut s, &changed) { Some(made) => made, None => { return cert_text::copy(b"the checked program has no canonical Core text"); }, };
+    let mut core = rel_core::empty();
+    if !rel_core::open(&words, &mut core) { return cert_text::copy(b"the checked program cannot be read again"); }
+    out.records = rel_assemble::examples(&words, &core, &g, goals, rel_package::is_02(&s.p.k, s.p.table), &mut out.d);
+    let table = cert_value::graft(&mut out.k, &s.p.k, s.p.table);
+    out.outside = find(&out.k, table, b"unsealed");
+    for i in 0usize..changed.len() {
+        let name = function_name(&s.p, changed[i]);
+        if !sealed(&s, &name) { cert_value::push_text(&mut out.k, out.outside, &name); }
+    }
+    for i in 0usize..entries(&ids) { let one = entry(&ids, i); push(&mut out.proved, &one); }
+    let mut reasons = cert_verdict::reasons();
+    rel_assemble::specification(&out.k, table, &out.d, out.records, &out.proved, &mut reasons);
+    if cert_verdict::count(&reasons) == 0 { return vec_new(); }
+    cert_verdict::message(&reasons, 0)
+}
+
+// ---- Examples ------------------------------------------------------------------
+
+const UNBOUNDED: i64 = 4294967295;
+
+// The examples of one sign whose goals are all proved.
+fn proved_examples(a: &Attained, record: usize, sign: &[u8]) -> i64 uses alloc {
+    let mut total = 0i64;
+    let mut n = first(&a.d, find(&a.d, record, &sign));
+    while n != NONE {
+        let goals = cert_value::children(&a.d, find(&a.d, n, b"goals"));
+        let mut good = goals.len() > 0;
+        for i in 0usize..goals.len() {
+            let id = cert_value::text(&a.d, goals[i]);
+            match cert_text::locate(&a.proved, &id) { Some(_) => {}, None => { good = false; }, }
+        }
+        if good { total += 1; }
+        n = next(&a.d, n);
+    }
+    total
+}
+fn exempt(a: &Attained, record: usize) -> bool { let n = find(&a.d, record, b"exempt"); n != NONE && cert_value::kind(&a.d, n) != cert_value::NULL }
+fn record_of(a: &Attained, name: &[u8]) -> usize {
+    let mut n = first(&a.d, a.records);
+    while n != NONE {
+        if cert_value::text_is(&a.d, find(&a.d, n, b"function"), &name) { return n; }
+        n = next(&a.d, n);
+    }
+    NONE
+}
+fn fewer(item: &mut Vec<u8>, name: &[u8], template: &[u8], have: i64, had: i64) -> Vec<u8> uses alloc {
+    cert_text::reset(&mut item, &name);
+    let mut now: Vec<u8> = vec_new();
+    cert_text::signed(&mut now, have);
+    let mut before: Vec<u8> = vec_new();
+    cert_text::signed(&mut before, had);
+    fill(&template, &name, &before, &now)
+}
+
+// The strictest policy about examples that OLD can pass, and then each
+// function that both have. A proof about OLD never adds an example to NEW.
+pub fn counts(a: &Attained, b: &Attained, item: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let mut least = UNBOUNDED;
+    let mut least_negative = UNBOUNDED;
+    let mut bounded = false;
+    let mut n = first(&a.d, a.records);
+    let empty = n == NONE;
+    while n != NONE {
+        let positive = proved_examples(&a, n, b"positive");
+        if positive < least { least = positive; }
+        if !exempt(&a, n) {
+            bounded = true;
+            let negative = proved_examples(&a, n, b"negative");
+            if negative < least_negative { least_negative = negative; }
+        }
+        n = next(&a.d, n);
+    }
+    n = first(&b.d, b.records);
+    while n != NONE {
+        let name = text(&b.d, n, b"function");
+        if empty { return fewer(&mut item, &name, b"{} has a finite positive example count; OLD's floor is unbounded", 0, 0); }
+        if !bounded && !exempt(&b, n) { return fewer(&mut item, &name, b"{} has a finite negative example count; OLD's floor is unbounded", 0, 0); }
+        n = next(&b.d, n);
+    }
+    let mut w = cert_value::new();
+    let floor = cert_policy::neutral(&mut w);
+    let one = cert_value::integer(&mut w, least);
+    cert_value::set(&mut w, floor, b"positive_examples", one);
+    let two = cert_value::integer(&mut w, least_negative);
+    cert_value::set(&mut w, floor, b"negative_examples", two);
+    let all_sealed = cert_value::boolean(&mut w, cert_value::size(&a.k, a.outside) == 0);
+    cert_value::set(&mut w, floor, b"public_contracts_in_spec_files", all_sealed);
+    let mut reasons = cert_verdict::reasons();
+    cert_verdict::specification(&w, floor, &b.k, b.outside, &b.d, b.records, &b.proved, &b.k, NONE, &mut reasons);
+    if cert_verdict::count(&reasons) > 0 {
+        let who = cert_verdict::subject(&reasons, 0);
+        cert_text::reset(&mut item, &who);
+        return cert_verdict::message(&reasons, 0);
+    }
+    n = first(&b.d, b.records);
+    while n != NONE {
+        let name = text(&b.d, n, b"function");
+        let m = record_of(&a, &name);
+        if m != NONE {
+            let positive = proved_examples(&b, n, b"positive");
+            let had = proved_examples(&a, m, b"positive");
+            if positive < had { return fewer(&mut item, &name, b"{} has fewer proved positive examples ({} to {})", positive, had); }
+            let negative = proved_examples(&b, n, b"negative");
+            let had_negative = proved_examples(&a, m, b"negative");
+            if negative < had_negative { return fewer(&mut item, &name, b"{} has fewer proved negative examples ({} to {})", negative, had_negative); }
+        }
+        n = next(&b.d, n);
+    }
+    vec_new()
+}

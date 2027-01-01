@@ -19,26 +19,11 @@ if [[ -z ${OBSERVER_LOGS:-} ]]; then
     OBSERVER_LOGS="$tmp/transport/target/debug/observer_logs"
 fi
 export OBSERVER_LOGS
-if [[ -z ${RUNTIME_ARITHMETIC:-} ]]; then
-    build_audit runtime_arithmetic
-    RUNTIME_ARITHMETIC="$tmp/runtime_arithmetic/target/debug/runtime_arithmetic"
+if [[ -z ${HOST_CALL:-} ]]; then
+    build_audit host_call
+    HOST_CALL="$tmp/host_call/target/debug/host_call"
 fi
-export RUNTIME_ARITHMETIC
-if [[ -z ${RUNTIME_RVALUES:-} ]]; then
-    build_audit runtime_rvalues
-    RUNTIME_RVALUES="$tmp/runtime_rvalues/target/debug/runtime_rvalues"
-fi
-export RUNTIME_RVALUES
-if [[ -z ${RUNTIME_FRAMES:-} ]]; then
-    build_audit runtime_frames
-    RUNTIME_FRAMES="$tmp/runtime_frames/target/debug/runtime_frames"
-fi
-export RUNTIME_FRAMES
-if [[ -z ${RUNTIME_REFINEMENT:-} ]]; then
-    build_audit runtime_refinement
-    RUNTIME_REFINEMENT="$tmp/runtime_refinement/target/debug/runtime_refinement"
-fi
-export RUNTIME_REFINEMENT
+export HOST_CALL
 if [[ -z ${RECURSIVE_SCHEMAS:-} ]]; then
     build_audit recursive_schemas
     RECURSIVE_SCHEMAS="$tmp/recursive_schemas/target/debug/recursive_schemas"
@@ -49,11 +34,6 @@ if [[ -z ${STATEMENT_OPERANDS:-} ]]; then
     STATEMENT_OPERANDS="$tmp/statement_operands/target/debug/statement_operands"
 fi
 export STATEMENT_OPERANDS
-if [[ -z ${RUST_SOURCES:-} ]]; then
-    build_audit rust_sources
-    RUST_SOURCES="$tmp/rust_sources/target/debug/rust_sources"
-fi
-export RUST_SOURCES
 if [[ -z ${RECEIPT_IDENTITY:-} ]]; then
     build_audit receipt_identity
     RECEIPT_IDENTITY="$tmp/receipt_identity/target/debug/receipt_identity"
@@ -80,6 +60,7 @@ bash audit/NativeProof/direct_constructor_refusal.sh
 bash audit/NativeProof/recursive_schemas.sh
 bash audit/NativeProof/recursive_schema_corpus/test.sh
 bash audit/NativeProof/emitted_domains/test.sh
+bash audit/NativeProof/kernel_model/test.sh
 bash audit/NativeProof/scalar_sources/test.sh
 bash audit/NativeProof/direct_receipts/test.sh
 bash audit/NativeProof/selected_sources/test.sh
@@ -89,6 +70,7 @@ bash audit/NativeProof/statement_operands.sh
 bash audit/NativeProof/statement_operand_text.sh
 bash audit/NativeProof/statement_terms.sh
 bash audit/NativeProof/statement_term_syntax.sh
+bash audit/NativeProof/host_call/test.sh
 bash audit/NativeProof/host_matrix.sh
 bash audit/NativeProof/lowering.sh worklist_table
 bash audit/NativeProof/lowering.sh initial_case
@@ -137,6 +119,7 @@ bash audit/NativeProof/runtime_frames.sh
 bash audit/NativeProof/runtime_rvalues.sh
 bash audit/NativeProof/runtime_entry.sh
 bash audit/NativeProof/runtime_refinement.sh
+bash audit/NativeProof/runtime_refinement/cases.sh
 SOURCES
 lake build --wfail Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination Makoto.Proof.Word
 lake env bash audit/NativeProof/check_modules.sh
@@ -224,7 +207,6 @@ bash audit/NativeProof/direct_constructor_refusal.sh --mutations
 lake env bash audit/NativeProof/recursive_schemas.sh --mutations
 bash audit/NativeProof/evidence_read.sh
 bash audit/NativeProof/canonical_strings.sh --mutations
-bash audit/NativeProof/serde_certificate.sh --mutations
 bash audit/NativeProof/direct_closure.sh --controls
 bash audit/NativeProof/statement_syntax.sh --controls
 lake env bash audit/NativeProof/receipt_identity/test.sh

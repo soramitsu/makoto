@@ -1,0 +1,152 @@
+// One set of coordinates per distinct, eligible interpreter call. Training
+// and validation use indices into these flat arrays. A retry can reuse a
+// previously measured input without inadvertently training on a held row.
+use cert_text::put;
+use domain::Axis;
+use image::Image;
+use lex_draw::Draw;
+use lex_oracle::Oracle;
+use lex_request::Request;
+
+pub const PROVIDED: usize = 0;
+pub const GENERATED: usize = 1;
+pub const EXHAUSTIVE: usize = 2;
+
+pub struct Plan {
+    pub sampling: usize,
+    pub probes: usize,
+    pub train: Vec<usize>,
+    pub held: Vec<usize>,
+    pub axes: Vec<Axis>,
+    pub slots: Vec<usize>,
+}
+
+fn limits(types: &[u64], bounds: &[u8], problem: &mut Vec<u8>) -> Option<Vec<Axis>> uses alloc {
+    let mut axes: Vec<Axis> = vec_new();
+    if bounds.len() > 0 {
+        if !leval_rows::bounds(&bounds,&types,&mut axes,&mut problem) { return None; }
+    } else {
+        if !vec_try_reserve(&mut axes,types.len()) { return None; }
+        for i in 0usize..types.len() {
+            let a = lex_observed::axis(types[i])?;
+            vec_push(&mut axes,a);
+        }
+    }
+    Some(axes)
+}
+
+// The oracle's dense key also counts skipped rows. Zero marks a key
+// without a stored label. Positive slots are one-based observation IDs.
+pub fn observe(o: &mut Oracle, p: &Image, x: &[BigInt], slots: &mut Vec<usize>,
+               rows: &mut Vec<BigInt>, labels: &mut Vec<BigInt>, problem: &mut Vec<u8>)
+        -> Option<usize> uses alloc,io {
+    let mut y: Vec<BigInt> = vec_new();
+    let eligible = lex_oracle::label(&mut o,&p,&x,&mut y,&mut problem)?;
+    if !eligible { return Some(0usize); }
+    if o.last >= o.usage.calls || x.len() == 0 || y.len() == 0 { return None; }
+    if o.last < slots.len() && slots[o.last] != 0 { return Some(slots[o.last]); }
+    if !vec_try_reserve(&mut rows,x.len()) || !vec_try_reserve(&mut labels,y.len()) { return None; }
+    if o.last >= slots.len() {
+        let count = o.last+1-slots.len();
+        if !vec_try_reserve(&mut slots,count) { return None; }
+        for i in 0usize..count { vec_push(&mut slots,0); }
+    }
+    for i in 0usize..x.len() { vec_push(&mut rows,x[i]); }
+    for i in 0usize..y.len() { vec_push(&mut labels,y[i]); }
+    slots[o.last] = rows.len()/x.len();
+    Some(slots[o.last])
+}
+
+fn draw(o: &mut Oracle, p: &Image, d: &mut Draw, axes: &[Axis], anchors: &[BigInt],
+        slots: &mut Vec<usize>, rows: &mut Vec<BigInt>, labels: &mut Vec<BigInt>, exclude: &[usize],
+        selected: &mut Vec<usize>, problem: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    let mut stack: Vec<BigInt> = vec_new();
+    let mut known: Vec<u8> = vec_new();
+    let count = rows.len()/axes.len();
+    if !vec_try_reserve(&mut known,count+d.wanted) || !vec_try_reserve(&mut selected,d.wanted) { return None; }
+    for i in 0usize..count { vec_push(&mut known,0); }
+    for i in 0usize..exclude.len() {
+        if exclude[i] >= count { return None; }
+        known[exclude[i]] = 1;
+    }
+    let attempts = d.attempts;
+    for i in 0usize..attempts {
+        if selected.len() >= d.wanted { break; }
+        let x = lex_draw::next(&mut d,&axes,&anchors,selected.len(),&mut stack)?;
+        let id = observe(&mut o,&p,&x,&mut slots,&mut rows,&mut labels,&mut problem)?;
+        if id == 0 { continue; }
+        if id > known.len() { vec_push(&mut known,0); }
+        if known[id-1] == 0 {
+            known[id-1] = 1;
+            vec_push(&mut selected,id-1);
+        }
+    }
+    Some(())
+}
+
+// A fresh stream is used for each validation round. Exclude the current
+// training indices, including counterexamples added since the initial fit.
+pub fn validation(o: &mut Oracle, p: &Image, plan: &mut Plan, round: usize, anchors: &[BigInt],
+                  rows: &mut Vec<BigInt>, labels: &mut Vec<BigInt>, train: &[usize],
+                  held: &mut Vec<usize>, problem: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    if plan.sampling != GENERATED || held.len() != 0 { return None; }
+    let mut axes: Vec<Axis> = vec_new();
+    if !vec_try_reserve(&mut axes,plan.axes.len()) { return None; }
+    for j in 0usize..plan.axes.len() { vec_push(&mut axes,plan.axes[j]); }
+    let mut d = lex_draw::validation(&axes,&anchors,round)?;
+    draw(&mut o,&p,&mut d,&axes,&anchors,&mut plan.slots,&mut rows,&mut labels,&train,&mut held,&mut problem)
+}
+
+pub fn provided(o: &mut Oracle, p: &Image, given: &[BigInt], keep_all: bool, probes: Option<usize>,
+                rows: &mut Vec<BigInt>, labels: &mut Vec<BigInt>, problem: &mut Vec<u8>)
+        -> Option<Plan> uses alloc,io {
+    let width = o.f.inputs.len();
+    if width == 0 || given.len()%width != 0 || given.len()/width > 65536
+        || rows.len() != 0 || labels.len() != 0 { return None; }
+    let axes = limits(&o.f.inputs,b"",&mut problem)?;
+    let mut slots: Vec<usize> = vec_new();
+    for i in 0usize..given.len()/width {
+        let id = observe(&mut o,&p,&given[i*width..(i+1)*width],&mut slots,&mut rows,&mut labels,&mut problem)?;
+    }
+    if rows.len() == 0 {
+        put(&mut problem,b"no --inputs row satisfies the function's precondition");
+        return None;
+    }
+    let mut train: Vec<usize> = vec_new();
+    let mut held: Vec<usize> = vec_new();
+    if lex_partition::observed(rows.len()/width,keep_all,&mut train,&mut held) == None { return None; }
+    let budget = match probes { Some(n) => n, None => 0usize, };
+    let plan = Plan { sampling: PROVIDED, probes: budget, train: train, held: held, axes: axes, slots: slots };
+    Some(plan)
+}
+
+pub fn prepare(o: &mut Oracle, p: &Image, q: &Request, anchors: &[BigInt], rows: &mut Vec<BigInt>,
+               labels: &mut Vec<BigInt>, problem: &mut Vec<u8>) -> Option<Plan> uses alloc,env,fs,io {
+    if !std::bytes::equal(&q.item,&o.name) || problem.len() != 0 || rows.len() != 0 || labels.len() != 0 {
+        return None;
+    }
+    let table = q.family == options::TABLE;
+    if q.inputs.len() != 0 {
+        let mut cells = leval_cells::cells();
+        if !leval_rows::inputs(&q.inputs,&o.f.inputs,&mut cells,&mut problem) { return None; }
+        let mut given: Vec<BigInt> = vec_new();
+        leval_table::numbers(&cells,&mut given);
+        return provided(&mut o,&p,&given,table,q.probes,&mut rows,&mut labels,&mut problem);
+    }
+    let axes = limits(&o.f.inputs,&q.bounds,&mut problem)?;
+    let samples = if table && q.samples == None { Some(64usize) } else { q.samples };
+    let mut d = lex_draw::training(&axes,&anchors,samples)?;
+    let mut train: Vec<usize> = vec_new();
+    let held: Vec<usize> = vec_new();
+    let mut slots: Vec<usize> = vec_new();
+    if draw(&mut o,&p,&mut d,&axes,&anchors,&mut slots,&mut rows,&mut labels,&held,&mut train,&mut problem)
+        == None { return None; }
+    if train.len() == 0 {
+        put(&mut problem,b"no generated input satisfies the function's precondition. Supply eligible rows with --inputs");
+        return None;
+    }
+    let budget = match q.probes { Some(n) => n, None => 4096usize, };
+    let kind = if d.exhaustive { EXHAUSTIVE } else { GENERATED };
+    let plan = Plan { sampling: kind, probes: budget, train: train, held: held, axes: axes, slots: slots };
+    Some(plan)
+}

@@ -1,0 +1,379 @@
+// The comparison of all mutable state that the pinned Lean 4.30.0 checks.
+// The theorem is made from the program each time. No text, module or
+// argument comes from a saved proof. The symbolic comparison only helps to
+// choose the form of the proof, and what it says is never an axiom.
+//
+// Interface
+//   generate(p, h, original, candidate, text, d, problem) -> usize
+//                         the text, and the report that is still pending
+//   events(p, f, out) -> bool
+//                         the steps of the loops of one function in the
+//                         form that lists all calls
+//   prove(p, h, original, candidate, d, problem) -> usize
+//                         the report, after `lean` has compiled the text,
+//                         `leanchecker` has replayed the module and the
+//                         theorem uses no axiom but the three of Lean
+//   axioms(out, names, problem) -> bool
+//                         the names from the report at the end of the text
+use bdd::nodes;
+use cert_text::List;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use image::Image;
+use lcmp_lean_module::Module;
+use lcmp_model::Heap;
+use lcmp_sym::Cx;
+use lcmp_symbolic::EVERYTHING;
+use ln_toolchain::Toolchain;
+use std::json::field;
+
+const METHOD: [u8; 23] = b"core-lean-full-state-v1";
+const FILE: [u8; 21] = b"MakotoEquivalent.lean";
+const SHOWN: usize = 4096;
+
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> usize uses alloc { put(&mut problem,&words); NONE }
+
+// ---- The text -----------------------------------------------------------------------------------
+
+// The program as canonical text with the types first, where they are soon
+// found.
+fn document(p: &Image) -> Option<Vec<u8>> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let text = image::encode(&s,ty,&p,p.root)?;
+    let mut out = copy(b"{\"types\":");
+    let types = field(&text,0,b"types");
+    let consts = field(&text,0,b"consts");
+    let fns = field(&text,0,b"fns");
+    if types >= text.len() || fns >= text.len() { return None; }
+    put(&mut out,&text[types..std::json::end(&text,types)]);
+    if consts < text.len() { put(&mut out,b",\"consts\":"); put(&mut out,&text[consts..std::json::end(&text,consts)]); }
+    put(&mut out,b",\"fns\":");
+    put(&mut out,&text[fns..std::json::end(&text,fns)]);
+    put(&mut out,b"}");
+    Some(out)
+}
+
+// Every way through one function, with any answer of its helpers and with
+// every fault. Two different runs cannot be compared here.
+fn safe(c: &mut Cx, h: &Heap, id: usize) -> bool uses alloc {
+    let mut order = lcmp_order::none();
+    lcmp_symbolic::run(&mut c,&h,id,id,EVERYTHING,b"",&mut order)
+}
+
+fn once(list: &mut Vec<u64>, id: u64) uses alloc {
+    for i in 0usize..list.len() { if list[i] == id { return; } }
+    core_types::append(&mut list,id);
+}
+
+fn both(a: &Cx, b: &Cx) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..a.helpers.len() { once(&mut out,a.helpers[i]); }
+    for i in 0usize..b.helpers.len() { once(&mut out,b.helpers[i]); }
+    out
+}
+
+fn checks(c: &Cx, d: &mut Doc, list: usize) uses alloc {
+    let one = cert_value::table(&mut d);
+    lbench_json::put_count(&mut d,one,b"decision_nodes",nodes(&c.b) as u64);
+    lbench_json::put_count(&mut d,one,b"return_paths",c.paths as u64);
+    cert_value::push(&mut d,list,one);
+}
+
+fn put_plan(h: &Heap, original: usize, m: &Module, left: &Cx, right: &Cx, d: &mut Doc) -> usize uses alloc {
+    let n = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,n,b"status",b"pending");
+    cert_value::put_text(&mut d,n,b"method",&METHOD);
+    lcmp_prove::whole_state(&h,original,&mut d,n);
+    cert_value::put_text(&mut d,n,b"domain",b"all");
+    lbench_json::put_count(&mut d,n,b"input_coordinates",left.coordinates as u64);
+    let used = both(&left,&right);
+    lcmp_prove::names(&h.q,&used,&mut d,n,b"opaque_helpers");
+    lbench_json::put_count(&mut d,n,b"lean_loops",(m.plan.len()/lcmp_lean_hint::ROW) as u64);
+    let plan = lcmp_lean_module::alignment(&m,&mut d);
+    cert_value::set(&mut d,n,b"alignment",plan);
+    let depth = if left.depth > right.depth { left.depth } else { right.depth };
+    lbench_json::put_count(&mut d,n,b"max_loop_depth",depth as u64);
+    let list = cert_value::put_array(&mut d,n,b"safety_checks");
+    checks(&left,&mut d,list);
+    checks(&right,&mut d,list);
+    n
+}
+
+// Different loops: the history of all calls takes the place of an alignment.
+fn traced(h: &Heap, text: &[u8], original: usize, candidate: usize, out: &mut Vec<u8>, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut left = lcmp_sym::context();
+    let mut right = lcmp_sym::context();
+    if !safe(&mut left,&h,original) || !safe(&mut right,&h,candidate) { return fail(&mut problem,b"could not establish full-state safety for each entry"); }
+    let fns = field(&text,0,b"fns");
+    let made = lcmp_lean_module::module(&text,std::json::item(&text,fns,original),std::json::item(&text,fns,candidate),true);
+    match made {
+        Some(m) => {
+            put(&mut out,&m.text);
+            return put_plan(&h,original,&m,&left,&right,&mut d);
+        },
+        None => {},
+    }
+    fail(&mut problem,b"unsupported loop alignment, incompatible layouts, or exhausted translation budget")
+}
+
+// The steps of the loops of one function with the list of all calls.
+pub fn events(p: &Image, f: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    let text = match document(&p) { Some(made) => made, None => { return false; }, };
+    let mut b = lcmp_lean_body::body(std::json::item(&text,field(&text,0,b"fns"),f),b"L",true);
+    let made = lcmp_lean_body::entry(&mut b,&text);
+    if made == None { return false; }
+    for i in 0usize..cert_text::entries(&b.steps) { let one = cert_text::entry(&b.steps,i); put(&mut out,&one); put(&mut out,b"\n"); }
+    true
+}
+
+pub fn generate(p: &Image, h: &Heap, original: usize, candidate: usize, out: &mut Vec<u8>, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let reason = lcmp_prove::signature(&h,original,candidate);
+    if reason.len() > 0 { return fail(&mut problem,&reason); }
+    let text = match document(&p) { Some(made) => made, None => { return fail(&mut problem,b"cannot read the checked program"); }, };
+    let n = lcmp_prove::transition(&h,original,candidate,&mut d);
+    if n != NONE {
+        let fns = field(&text,0,b"fns");
+        let made = lcmp_lean_module::module(&text,std::json::item(&text,fns,original),std::json::item(&text,fns,candidate),false);
+        match made {
+            Some(m) => {
+                put(&mut out,&m.text);
+                cert_value::put_text(&mut d,n,b"status",b"pending");
+                cert_value::put_text(&mut d,n,b"method",&METHOD);
+                lbench_json::put_count(&mut d,n,b"lean_loops",(m.plan.len()/lcmp_lean_hint::ROW) as u64);
+                return n;
+            },
+            None => {},
+        }
+    }
+    traced(&h,&text,original,candidate,&mut out,&mut d,&mut problem)
+}
+
+// ---- Lean ---------------------------------------------------------------------------------------
+
+// The first characters of what a program printed.
+fn shown(err: &[u8], out: &[u8]) -> Vec<u8> uses alloc {
+    let mut all = cert_text::lossy(&err);
+    let more = cert_text::lossy(&out);
+    put(&mut all,&more);
+    let mut end = 0usize;
+    let mut count = 0usize;
+    while end < all.len() && count < SHOWN {
+        end += 1;
+        while end < all.len() && all[end] & 192 == 128 { end += 1; }
+        count += 1;
+    }
+    copy(&all[0..end])
+}
+
+// `exit status: 1` or `signal: 9 (SIGKILL)`.
+fn ended(status: i64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if status < 256 { put(&mut out,b"exit status: "); cert_text::signed(&mut out,status); return out; }
+    let signal = (status-256) as usize;
+    put(&mut out,b"signal: ");
+    cert_text::number(&mut out,signal as u64);
+    // The numbers that every system shares.
+    let name = cert_text::word(b"- SIGHUP SIGINT SIGQUIT SIGILL SIGTRAP SIGABRT - SIGFPE SIGKILL - SIGSEGV - SIGPIPE SIGALRM SIGTERM",signal);
+    if name.len() > 1 { let words = fill(b" ({})",&name,b"",b""); put(&mut out,&words); }
+    out
+}
+
+// Neither program sees a module, a setting or a file of the package.
+fn run(t: &Toolchain, dir: &[u8], name: &[u8], words: &List, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let bin = src_object::below(&t.root,b"bin");
+    let program = src_object::below(&bin,&name);
+    let mut c = ln_process::command(&program,&dir);
+    let path = fill(b"PATH={}",&bin,b"",b"");
+    host::set(&mut c,&path);
+    host::set(&mut c,b"LEAN_PATH=.");
+    for i in 0usize..cert_text::entries(&words) { let one = cert_text::entry(&words,i); host::arg(&mut c,&one); }
+    let ran = ln_process::run(&c,b"",0);
+    if ran.problem.len() > 0 {
+        let why = ln_process::message(&ran.problem);
+        let text = fill(b"cannot run {}: {}",&name,&why,b"");
+        put(&mut problem,&text);
+        return false;
+    }
+    if ran.status != 0 || ran.err.len() > 0 {
+        let status = ended(ran.status);
+        let message = shown(&ran.err,&ran.out);
+        let text = fill(b"Lean full-state verification failed in {} ({}): {}",&name,&status,&message);
+        put(&mut problem,&text);
+        return false;
+    }
+    put(&mut out,&ran.out);
+    true
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && std::byte_index::compare(&a,&b) == 0 }
+
+fn known(name: &[u8]) -> bool { is(&name,b"propext") || is(&name,b"Quot.sound") || is(&name,b"Classical.choice") }
+
+/// The whole output has to be the report about the one theorem.
+pub fn axioms(out: &[u8], names: &mut List, problem: &mut Vec<u8>) -> bool uses alloc {
+    if is(&out,b"'MakotoProof.equivalent' does not depend on any axioms\n") { return true; }
+    // The length of the first part.
+    let start = 45usize;
+    if !std::bytes::starts_with(&out,b"'MakotoProof.equivalent' depends on axioms: [") || !std::bytes::ends_with(&out,b"]\n") || out.len() < start+2 {
+        put(&mut problem,b"missing or unexpected Lean theorem dependency report");
+        return false;
+    }
+    let end = out.len()-2;
+    let mut found = cert_text::list();
+    let mut from = start;
+    let mut at = from;
+    while at <= end {
+        let last = at == end;
+        if !last && !(out[at] == 44 && at+1 < end && out[at+1] == 32) { at += 1; continue; }
+        if !known(&out[from..at]) {
+            let words = fill(b"unapproved Lean axiom: {}",&out[from..at],b"",b"");
+            put(&mut problem,&words);
+            return false;
+        }
+        cert_text::push(&mut found,&out[from..at]);
+        if last { break; }
+        at += 2;
+        from = at;
+    }
+    let all = cert_text::sorted(&found);
+    for i in 0usize..cert_text::entries(&all) { let one = cert_text::entry(&all,i); cert_text::push(&mut names,&one); }
+    true
+}
+
+fn compiled(t: &Toolchain, dir: &[u8], text: &[u8], names: &mut List, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let path = src_object::below(&dir,&FILE);
+    let code = host::write_new(&path,&text,0o600);
+    if code < 0 {
+        let why = host::message(code);
+        let words = fill(b"cannot stage Lean theorem: {}",&why,b"",b"");
+        put(&mut problem,&words);
+        return false;
+    }
+    let mut words = cert_text::list();
+    cert_text::push(&mut words,b"-j1");
+    cert_text::push(&mut words,b"-Ddebug.skipKernelTC=false");
+    cert_text::push(&mut words,b"-DwarningAsError=true");
+    cert_text::push(&mut words,b"-o");
+    cert_text::push(&mut words,b"MakotoEquivalent.olean");
+    cert_text::push(&mut words,&FILE);
+    let mut out: Vec<u8> = vec_new();
+    if !run(&t,&dir,b"lean",&words,&mut out,&mut problem) { return false; }
+    if !axioms(&out,&mut names,&mut problem) { return false; }
+    let mut again = cert_text::list();
+    cert_text::push(&mut again,b"--verbose");
+    cert_text::push(&mut again,b"MakotoEquivalent");
+    let mut replayed: Vec<u8> = vec_new();
+    if !run(&t,&dir,b"leanchecker",&again,&mut replayed,&mut problem) { return false; }
+    if !is(&replayed,b"replaying MakotoEquivalent\n") { put(&mut problem,b"leanchecker did not replay the generated module"); return false; }
+    true
+}
+
+fn reasons(list: &diag::Diagnostics, out: &mut Vec<u8>) uses alloc {
+    for i in 0usize..diag::count(&list) {
+        if i > 0 { put(&mut out,b"\n"); }
+        diag::put_code(&mut out,&list,i);
+        put(&mut out,b": ");
+        diag::put_message(&mut out,&list,i);
+    }
+}
+
+fn verified(text: &[u8], names: &mut List, kernel: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let mut lost: Vec<u8> = vec_new();
+    let carried = rc_archive::load(&mut lost);
+    if lost.len() > 0 { put(&mut problem,&lost); return false; }
+    let mut list = diag::diagnostics();
+    let t = ln_toolchain::locate(&carried,&mut list);
+    if !t.good { reasons(&list,&mut problem); return false; }
+    let parent = ln_process::temporary();
+    let dir = ln_process::scratch(&parent);
+    if dir.len() == 0 { put(&mut problem,b"cannot create Lean workspace"); return false; }
+    let good = compiled(&t,&dir,&text,&mut names,&mut problem);
+    ln_process::remove(&dir);
+    if !good { return false; }
+    let now = ln_toolchain::remeasure(&t,&mut list);
+    if now.len() == 0 { reasons(&list,&mut problem); return false; }
+    if !is(&now,&t.kernel) { put(&mut problem,b"Lean installation changed during verification"); return false; }
+    put(&mut kernel,&t.kernel);
+    true
+}
+
+pub fn prove(p: &Image, h: &mut Heap, original: usize, candidate: usize, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let mut text: Vec<u8> = vec_new();
+    let n = generate(&p,&h,original,candidate,&mut text,&mut d,&mut problem);
+    if n == NONE { return n; }
+    let mut names = cert_text::list();
+    let mut kernel: Vec<u8> = vec_new();
+    if !verified(&text,&mut names,&mut kernel,&mut problem) { return NONE; }
+    let lean = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,lean,b"protocol",b"lean4-leanchecker-v1");
+    cert_value::put_text(&mut d,lean,b"version",b"4.30.0");
+    cert_value::put_text(&mut d,lean,b"kernel_digest",&kernel);
+    let hex = std::sha256::hex(&text);
+    let digest = fill(b"sha256:{}",&hex,b"",b"");
+    cert_value::put_text(&mut d,lean,b"source_digest",&digest);
+    cert_value::put_text(&mut d,lean,b"theorem",b"MakotoProof.equivalent");
+    lbench_json::put_list(&mut d,lean,b"axioms",&names);
+    cert_value::set(&mut d,n,b"lean",lean);
+    cert_value::put_text(&mut d,n,b"domain",b"all");
+    cert_value::put_text(&mut d,n,b"status",b"proved");
+    n
+}
+
+#[test]
+fn only_the_report_about_the_theorem_with_the_axioms_of_lean_is_accepted() uses alloc {
+    let mut names = cert_text::list();
+    let mut why: Vec<u8> = vec_new();
+    let closed = axioms(b"'MakotoProof.equivalent' does not depend on any axioms\n",&mut names,&mut why);
+    assert closed && cert_text::entries(&names) == 0;
+    let standard = axioms(b"'MakotoProof.equivalent' depends on axioms: [propext, Classical.choice, Quot.sound]\n",&mut names,&mut why);
+    assert standard && cert_text::entries(&names) == 3;
+    assert cert_text::compare_entry(&names,0,b"Classical.choice") == 0 && cert_text::compare_entry(&names,1,b"Quot.sound") == 0;
+    let bad = refused(b"") && refused(b"'MakotoProof.other' does not depend on any axioms\n")
+        && refused(b"'MakotoProof.equivalent' depends on axioms: [sorryAx, Classical.choice, Quot.sound]\n")
+        && refused(b"'MakotoProof.equivalent' depends on axioms: [custom, Classical.choice, Quot.sound]\n")
+        && refused(b"'MakotoProof.equivalent' depends on axioms: []\n")
+        && refused(b"'MakotoProof.equivalent' does not depend on any axioms\n'MakotoProof.equivalent' depends on axioms: [propext, Classical.choice, Quot.sound]\n");
+    assert bad;
+}
+
+fn refused(out: &[u8]) -> bool uses alloc {
+    let mut names = cert_text::list();
+    let mut why: Vec<u8> = vec_new();
+    let good = axioms(&out,&mut names,&mut why);
+    !good && why.len() > 0
+}
+
+fn has(text: &[u8], part: &[u8]) -> bool { std::bytes::find(&text,&part,0) < text.len() }
+
+// As in rebuilding_a_nested_option_preserves_only_active_variant_payloads of
+// crates/makoto-core/src/equivalence/lean/tests.rs. The symbolic comparison
+// refuses such places, so no generated theorem has them.
+#[test]
+fn a_place_below_two_variants_is_read_and_rebuilt_on_the_active_side() uses alloc {
+    let d = b"{\"types\":[{\"Enum\":{\"name\":{\"module\":\"test\",\"name\":\"Message\"},\"payloads\":[[],[{\"Int\":\"U8\"},\"Bool\"]],\"variants\":[\"Empty\",\"Data\"]}}],\"locals\":[{\"ty\":{\"Option\":{\"Enum\":0}}},{\"ty\":{\"Enum\":0}}],\"place\":{\"local\":0,\"proj\":[{\"Variant\":1},{\"Field\":0},{\"Variant\":1},{\"Field\":0}]},\"tags\":[{\"Tag\":{\"local\":0,\"proj\":[]}},{\"Tag\":{\"local\":1,\"proj\":[]}}],\"word\":{\"Int\":\"U32\"}}";
+    let locals = field(&d,0,b"locals");
+    let place = field(&d,0,b"place");
+    let word = field(&d,0,b"word");
+    let tags = field(&d,0,b"tags");
+    let read_made = lean_places::load(&d,locals,place);
+    let mut read: Vec<u8> = vec_new();
+    match read_made { Some(t) => { put(&mut read,&t); }, None => {}, }
+    assert has(&read,b"match (Option.getD v0 default) with | (Sum.inr mktPayload)");
+    let write_made = lean_places::store(&d,locals,place,b"x");
+    let mut write: Vec<u8> = vec_new();
+    match write_made { Some(t) => { put(&mut write,&t); }, None => {}, }
+    assert std::bytes::starts_with(&write,b"(Option.some ((Sum.inr (let (_, mktSlot1)");
+    assert has(&write,b"(x, mktSlot1)");
+    let outer_made = lean_expr::rvalue(&d,locals,std::json::item(&d,tags,0),word);
+    let mut outer: Vec<u8> = vec_new();
+    match outer_made { Some(t) => { put(&mut outer,&t); }, None => {}, }
+    assert has(&outer,b"Option.isSome v0");
+    let inner_made = lean_expr::rvalue(&d,locals,std::json::item(&d,tags,1),word);
+    let mut inner: Vec<u8> = vec_new();
+    match inner_made { Some(t) => { put(&mut inner,&t); }, None => {}, }
+    assert has(&inner,b"Sum.elim (fun _ => (0 : BitVec 32)) (fun _ => (1 : BitVec 32))");
+}

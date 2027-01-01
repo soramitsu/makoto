@@ -1,0 +1,76 @@
+// The parts of a packed sequence model: a network of `words` words, its
+// decoder and the rule that ends a sequence.
+//
+// Interface
+//   network_at(mode) -> usize
+//   ending(mode, m, words, limit) -> Readout
+//        `limit` is the expression of the step count, or empty
+//   refuse(mode, lengths, limits, problem)
+//        why the learner of a mode takes no such observations. The function
+//        of --stop-predicate is like STOP
+use cert_text::fill;
+use cert_text::put;
+
+const DECISIONS: usize = 1048576;
+
+// The rule is before the network, or after the decoder when a word with the
+// size of the network comes first.
+pub fn network_at(mode: usize) -> usize {
+    if mode == lstr_task::SEQUENCE { return 0; }
+    if mode == lstr_task::STREAM { return sequence::COUNT; }
+    if mode == lstr_task::STOP { return sequence::STOP; }
+    1
+}
+
+fn kind(mode: usize) -> usize {
+    if mode == lstr_task::SEQUENCE { return lgra_sequence::BYTE; }
+    if mode == lstr_task::STREAM { return lgra_sequence::COUNT; }
+    if mode == lstr_task::STOP { return lgra_sequence::STOP; }
+    if mode == lstr_task::PREDICATE { return lgra_sequence::PREDICATE; }
+    lgra_sequence::LEARNED
+}
+
+pub fn ending(mode: usize, m: &[u64], words: usize, limit: &[u8]) -> lgra_sequence::Readout uses alloc {
+    let at = network_at(mode);
+    let end = at+words+decoder::WORDS;
+    let from = if at == 1 { end } else { 0usize };
+    let to = if at == 1 { m.len() } else { at };
+    lgra_sequence::readout(&m[at+words..end],kind(mode),&m[from..to],&limit,b"",mode == lstr_task::GENERALIZE)
+}
+
+fn most(limits: &[usize], i: usize) -> usize { if limits.len() == 0 { sequence::DEFAULT_LIMIT } else { limits[i] } }
+
+// More decisions than the learners of a rule take.
+fn too_many(lengths: &[usize], limits: &[usize]) -> bool {
+    let mut left = DECISIONS;
+    for i in 0usize..lengths.len() {
+        let n = if lengths[i] < most(&limits,i) { lengths[i]+1 } else { lengths[i] };
+        if n > left { return true; }
+        left -= n;
+    }
+    false
+}
+
+pub fn refuse(mode: usize, lengths: &[usize], limits: &[usize], problem: &mut Vec<u8>) uses alloc {
+    if mode == lstr_task::SEQUENCE {
+        put(&mut problem,b"expected 1..=4 hidden channels and one sequence of 0..=255 rows with 1..=8 bytes per row for each input");
+        return;
+    }
+    if mode >= lstr_task::PREDICATE && too_many(&lengths,&limits) {
+        put(&mut problem,b"predicate training exceeds 1048576 observed and inferred decisions");
+        return;
+    }
+    if mode >= lstr_task::STOP {
+        for i in 0usize..lengths.len() {
+            if lengths[i] <= most(&limits,i) { continue; }
+            let mut row: Vec<u8> = vec_new();
+            let mut limit: Vec<u8> = vec_new();
+            cert_text::number(&mut row,i as u64);
+            cert_text::number(&mut limit,most(&limits,i) as u64);
+            let words = fill(b"sequence {} exceeds its safety limit of {} rows",&row,&limit,b"");
+            put(&mut problem,&words);
+            return;
+        }
+    }
+    put(&mut problem,b"expected 1..=4 hidden channels and one sequence of rows with 1..=8 bytes per row for each input");
+}

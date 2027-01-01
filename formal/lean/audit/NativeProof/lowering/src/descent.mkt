@@ -1,0 +1,286 @@
+// Read the comparison, bound and ordering decisions of the countdown walk in
+// ob_schemas.mkt. Whitespace and comments have been removed. Each reader
+// accepts the reviewed statement forms only and derives a complete table.
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+
+fn starts(s: &[u8], p: usize, part: &[u8]) -> bool {
+    p <= s.len() && part.len() <= s.len() - p && equal(&s[p..p + part.len()], &part)
+}
+
+fn relation(name: &[u8]) -> Option<usize> {
+    if equal(&name, b"LE") {
+        return Some(0);
+    }
+    if equal(&name, b"GE") {
+        return Some(1);
+    }
+    if equal(&name, b"LT") {
+        return Some(2);
+    }
+    if equal(&name, b"GT") {
+        return Some(3);
+    }
+    if equal(&name, b"EQ") {
+        return Some(4);
+    }
+    if equal(&name, b"NE") {
+        return Some(5);
+    }
+    None
+}
+
+fn label(out: &mut Vec<u8>, i: usize) -> bool
+    uses alloc
+{
+    if i == 0 {
+        return append(&mut out, b".le");
+    }
+    if i == 1 {
+        return append(&mut out, b".ge");
+    }
+    if i == 2 {
+        return append(&mut out, b".lt");
+    }
+    if i == 3 {
+        return append(&mut out, b".gt");
+    }
+    if i == 4 {
+        return append(&mut out, b".equal");
+    }
+    if i == 5 {
+        return append(&mut out, b".unequal");
+    }
+    false
+}
+
+// `op==LE&&truth` or `op==GT&&!truth`, as an index over relations and truth.
+fn condition(s: &[u8]) -> Option<usize> {
+    if !starts(&s, 0, b"op==") {
+        return None;
+    }
+    let split = find(&s, b"&&", 4);
+    if split <= 4 || split >= s.len() || s.len() - split < 2 {
+        return None;
+    }
+    let op = relation(&s[4..split])?;
+    if op >= 6 {
+        return None;
+    }
+    if equal(&s[split + 2..s.len()], b"truth") {
+        return Some(2 * op + 1);
+    }
+    if equal(&s[split + 2..s.len()], b"!truth") {
+        return Some(2 * op);
+    }
+    None
+}
+
+// Six arms `(P)||(Q){kept=R;}` joined by `elseif`, where the endpoints may
+// change places. Together they must decide every relation at both truths.
+fn guards(s: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut kept = [6usize; 12];
+    let mut swap = [false; 12];
+    let mut p = 0usize;
+    for arm in 0usize..6 {
+        if arm > 0 {
+            if p > s.len() || s.len() - p < 6 || !starts(&s, p, b"elseif") {
+                return None;
+            }
+            p += 6;
+        }
+        if !starts(&s, p, b"(") {
+            return None;
+        }
+        let a = find(&s, b")||(", p);
+        if a <= p || a >= s.len() || s.len() - a < 4 {
+            return None;
+        }
+        let b = find(&s, b"){kept=", a + 4);
+        if b <= a + 4 || b >= s.len() || s.len() - b < 7 {
+            return None;
+        }
+        let c = find(&s, b";", b + 7);
+        if c <= b + 7 || c >= s.len() {
+            return None;
+        }
+        let first = condition(&s[p + 1..a])?;
+        let second = condition(&s[a + 4..b])?;
+        let op = relation(&s[b + 7..c])?;
+        let changed = starts(&s, c, b";l=b;r=a;}");
+        if !changed && !starts(&s, c, b";}") {
+            return None;
+        }
+        if op >= 6 || first >= 12 || second >= 12 || first == second {
+            return None;
+        }
+        if kept[first] != 6 || kept[second] != 6 {
+            return None;
+        }
+        kept[first] = op;
+        kept[second] = op;
+        swap[first] = changed;
+        swap[second] = changed;
+        let width = if changed { 10usize } else { 2usize };
+        if s.len() - c < width {
+            return None;
+        }
+        p = c + width;
+    }
+    if p != s.len() {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let order = [4usize, 1, 3, 0, 2, 5];
+    for i in 0usize..6 {
+        let tag = order[i];
+        if tag >= 6 {
+            return None;
+        }
+        for truth in 0usize..2 {
+            let k = 2 * tag + truth;
+            if k >= 12 || kept[k] >= 6 {
+                return None;
+            }
+            let a = append(&mut out, b"  | ");
+            let b = label(&mut out, tag);
+            let c = if truth == 1 {
+                append(&mut out, b", true => (")
+            } else {
+                append(&mut out, b", false => (")
+            };
+            let d = label(&mut out, kept[k]);
+            let e = if swap[k] {
+                append(&mut out, b", true)\n")
+            } else {
+                append(&mut out, b", false)\n")
+            };
+            if !a || !b || !c || !d || !e {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+// `op==LE||op==LT||op==EQ`. A relation may occur once.
+fn select(s: &[u8], action: u8, choices: &mut [u8; 6]) -> Option<bool> {
+    let mut p = 0usize;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if !starts(&s, p, b"op==") || s.len() - p <= 4 {
+            return None;
+        }
+        let stop = find(&s, b"||", p + 4);
+        if stop <= p + 4 || stop > s.len() {
+            return None;
+        }
+        let k = relation(&s[p + 4..stop])?;
+        if k >= 6 || choices[k] != 0 {
+            return None;
+        }
+        choices[k] = action;
+        if stop == s.len() {
+            return Some(true);
+        }
+        if s.len() - stop < 2 {
+            return None;
+        }
+        p = stop + 2;
+    }
+    None
+}
+
+// The scan starts from the constant itself. A branch may leave for the next
+// fact after it has seen zero, or raise the bound by one. Every relation
+// without a branch keeps the constant.
+fn raised(s: &[u8], choices: &mut [u8; 6]) -> Option<bool> {
+    let zero = b"ifc.v==0{nonzero=true;}continue;}";
+    let next = b"letnext=np_num::add(c.v,1);ifnext.good{bound=next.v;}}";
+    let mut p = 0usize;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if !starts(&s, p, b"if") || s.len() - p <= 2 {
+            return None;
+        }
+        let open = find(&s, b"{", p + 2);
+        if open <= p + 2 || open >= s.len() {
+            return None;
+        }
+        let mut action = 0u8;
+        let mut width = 0usize;
+        if starts(&s, open + 1, &zero) {
+            action = 3;
+            width = zero.len();
+        } else if starts(&s, open + 1, &next) {
+            action = 2;
+            width = next.len();
+        } else {
+            return None;
+        }
+        let ok = select(&s[p + 2..open], action, &mut choices);
+        ok?;
+        if width > s.len() - open - 1 {
+            return None;
+        }
+        p = open + 1 + width;
+    }
+    for k in 0usize..6 {
+        if choices[k] == 0 {
+            choices[k] = 1;
+        }
+    }
+    Some(true)
+}
+
+pub fn descent_ops(s: &[u8], kind: &[u8]) -> Option<Vec<u8>> {
+    if s.len() == 0 {
+        return None;
+    }
+    if equal(&kind, b"guards") {
+        return guards(&s);
+    }
+    let order = [4usize, 1, 3, 0, 2, 5];
+    let mut choices = [0u8; 6];
+    let forward = equal(&kind, b"forward");
+    if forward {
+        let ok = select(&s, 1, &mut choices);
+        ok?;
+    } else if equal(&kind, b"bounds") {
+        let ok = raised(&s, &mut choices);
+        ok?;
+    } else {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..6 {
+        let k = order[i];
+        if k >= 6 {
+            return None;
+        }
+        let a = append(&mut out, b"  | ");
+        let b = label(&mut out, k);
+        let c = if forward {
+            if choices[k] == 1 {
+                append(&mut out, b" => true\n")
+            } else {
+                append(&mut out, b" => false\n")
+            }
+        } else if choices[k] == 1 {
+            append(&mut out, b" => .weak\n")
+        } else if choices[k] == 2 {
+            append(&mut out, b" => .strict\n")
+        } else {
+            append(&mut out, b" => .nonzero\n")
+        };
+        if !a || !b || !c {
+            return None;
+        }
+    }
+    Some(out)
+}

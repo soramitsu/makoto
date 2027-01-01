@@ -1,0 +1,367 @@
+// Calls, matches and subranges in the contracts of a random function, and
+// assertions between its statements, as data_goal.md describes them. The
+// function is read and written in the notation of val_asm.
+use core_types::append_index;
+use core_types::put;
+use core_types::put_number;
+use so_random::Random;
+
+const FUEL: usize = 1000;
+const NONE: usize = 1000000;
+
+// The parts of a text: for each atom and list its first and last byte, and the
+// part after everything inside it. Part 0 is unused.
+struct Tree { text: Vec<u8>, from: Vec<usize>, to: Vec<usize>, next: Vec<usize> }
+fn parse(source: &[u8]) -> Tree uses alloc {
+    let mut a = Tree { text: vec_new(), from: vec_new(), to: vec_new(), next: vec_new() };
+    put(&mut a.text,&source);
+    append_index(&mut a.from,0);
+    append_index(&mut a.to,0);
+    append_index(&mut a.next,1);
+    let mut stack: Vec<usize> = vec_new();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < a.text.len() {
+        let c = a.text[i];
+        if c == 32 || c == 10 { i += 1; continue; }
+        let k = a.from.len();
+        if c == 41 {
+            assert depth > 0;
+            depth -= 1;
+            let open = stack[depth];
+            a.next[open] = k;
+            i += 1;
+            a.to[open] = i;
+            continue;
+        }
+        append_index(&mut a.from,i);
+        append_index(&mut a.next,k+1);
+        i += 1;
+        if c == 40 {
+            if depth < stack.len() { stack[depth] = k; } else { append_index(&mut stack,k); }
+            depth += 1;
+        } else { while i < a.text.len() && a.text[i] != 32 && a.text[i] != 10 && a.text[i] != 41 && a.text[i] != 40 { i += 1; } }
+        append_index(&mut a.to,i);
+    }
+    assert depth == 0;
+    a
+}
+fn is_list(a: &Tree, n: usize) -> bool { a.text[a.from[n]] == 40 }
+fn kid(a: &Tree, n: usize, k: usize) -> usize {
+    let mut c = n+1;
+    let mut left = k;
+    while left > 0 && c < a.next[n] { c = a.next[c]; left -= 1; }
+    if is_list(&a,n) && c < a.next[n] { c } else { 0 }
+}
+fn count(a: &Tree, n: usize) -> usize {
+    let mut size = 0usize;
+    let mut c = n+1;
+    if !is_list(&a,n) { return 0; }
+    while c < a.next[n] { c = a.next[c]; size += 1; }
+    size
+}
+fn is(a: &Tree, n: usize, word: &[u8]) -> bool { n != 0 && s1_rows::same_text(&a.text[a.from[n]..a.to[n]],&word) }
+fn raw(a: &Tree, n: usize, out: &mut Vec<u8>) uses alloc { put(&mut out,&a.text[a.from[n]..a.to[n]]); }
+// The position of the first word of a list in a table, or NONE.
+fn head(a: &Tree, n: usize, table: &[u8]) -> usize {
+    let h = kid(&a,n,0);
+    let mut at = 0usize;
+    let mut k = 0usize;
+    if h == 0 { return NONE; }
+    while at < table.len() {
+        let mut end = at;
+        while end < table.len() && table[end] != 32 { end += 1; }
+        if is(&a,h,&table[at..end]) { return k; }
+        at = end+1;
+        k += 1;
+    }
+    NONE
+}
+
+// ---- Types -----------------------------------------------------------------------
+
+fn numbered(text: &[u8]) -> bool { for i in 0usize..text.len() { if text[i] == 36 { return true; } } false }
+// The type of a bound variable or a local, from where it is introduced.
+fn atom_type(a: &Tree, n: usize, out: &mut Vec<u8>) uses alloc {
+    if is(&a,n,b"true") || is(&a,n,b"false") { put(&mut out,b"bool"); return; }
+    let from = a.from[n];
+    let to = a.to[n];
+    let c = a.text[from];
+    if c == 45 || (c >= 48 && c <= 57) {
+        let mut at = from+1;
+        while at < to && a.text[at] >= 48 && a.text[at] <= 57 { at += 1; }
+        if at == to { put(&mut out,b"int"); } else { put(&mut out,&a.text[at..to]); }
+        return;
+    }
+    if is(&a,n,b"result") { raw(&a,kid(&a,1,3),&mut out); return; }
+    let bound = numbered(&a.text[from..to]);
+    for k in 2usize..a.from.len() {
+        if !is_list(&a,k-1) || a.next[k-1] <= k || is_list(&a,k) { continue; }
+        // The first word of a list, or the second one for a local.
+        let size = count(&a,k-1);
+        if bound {
+            if !s1_rows::same_text(&a.text[a.from[k]..a.to[k]],&a.text[from..to]) { continue; }
+            if size == 3 { put(&mut out,b"int"); } else { raw(&a,kid(&a,k-1,1),&mut out); }
+            return;
+        }
+        let local = head(&a,k-1,b"var mut temp") != NONE;
+        let x = if local { kid(&a,k-1,1) } else { k };
+        if x == 0 || size < 2 || !s1_rows::same_text(&a.text[a.from[x]..a.to[x]],&a.text[from..to]) { continue; }
+        raw(&a,kid(&a,k-1,size-1),&mut out);
+        return;
+    }
+    assert false;
+}
+// The type of an expression in the notation. Those that no change needs are
+// written as `other`.
+fn put_type(a: &Tree, n: usize, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    if !is_list(&a,n) { atom_type(&a,n,&mut out); return; }
+    if head(&a,n,b"lift neg len tag + - * / %") != NONE { put(&mut out,b"int"); return; }
+    if head(&a,n,b"not == != < <= > >= && || ==> <==> forall exists") != NONE { put(&mut out,b"bool"); return; }
+    let k = head(&a,n,b"old min max ite machine field where");
+    if k == 0 { put_type(&a,kid(&a,n,1),&mut out,fuel-1); return; }
+    if k < 3 { raw(&a,kid(&a,n,1),&mut out); return; }
+    if k == 3 { put_type(&a,kid(&a,n,2),&mut out,fuel-1); return; }
+    if k == 4 { raw(&a,kid(&a,n,2),&mut out); return; }
+    if k == 5 { raw(&a,kid(&a,n,3),&mut out); return; }
+    if k == 6 { put_type(&a,kid(&a,n,3),&mut out,fuel-1); return; }
+    if head(&a,n,b"at") == NONE { put(&mut out,b"other"); return; }
+    // An element of `(view X)`, where X is an array: `(Array T N)`.
+    let view = kid(&a,n,1);
+    assert head(&a,view,b"view") == 0;
+    let mut whole: Vec<u8> = vec_new();
+    put_type(&a,kid(&a,view,1),&mut whole,fuel-1);
+    let mut end = whole.len();
+    assert end > 7 && std::bytes::equal(&whole[0usize..7],b"(Array ");
+    while whole[end-1] != 32 { end -= 1; }
+    put(&mut out,&whole[7..end-1]);
+}
+
+// ---- Expressions -------------------------------------------------------------------
+
+pub struct Speech { pub dice: Random, bound: usize }
+pub fn start(s: u64) -> Speech { Speech { dice: Random { s: s }, bound: 100000 } }
+fn below(s: &mut Speech, n: usize) -> usize { so_random::below(&mut s.dice,n) }
+fn chance(s: &mut Speech, percent: usize) -> bool { so_random::chance(&mut s.dice,percent) }
+fn binder(s: &mut Speech) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    s.bound += 1;
+    put(&mut out,b"z$");
+    put_number(s.bound as u64,&mut out);
+    out
+}
+// Whether an expression introduces a bound variable. It occurs once in a
+// function, so such an expression is not repeated.
+fn binds(text: &[u8]) -> bool {
+    for i in 0usize..text.len() {
+        if text[i] != 40 { continue; }
+        let mut at = i+1;
+        while at < text.len() && text[at] >= 97 && text[at] <= 122 { at += 1; }
+        if at < text.len() && at > i+1 && text[at] == 36 { return true; }
+    }
+    false
+}
+fn put3(out: &mut Vec<u8>, x: &[u8], y: &[u8], z: &[u8]) uses alloc { put(&mut out,&x); put(&mut out,&y); put(&mut out,&z); }
+fn put_near(out: &mut Vec<u8>, drawn: usize) uses alloc { if drawn == 0 { put(&mut out,b"-1"); } else { put_number((drawn-1) as u64,&mut out); } }
+fn put_size(out: &mut Vec<u8>, drawn: usize) uses alloc { put_number((if drawn == 0 { 1usize } else { drawn-1 }) as u64,&mut out); }
+
+fn dress_bool(s: &mut Speech, e: &[u8], twin: &[u8], near: usize, out: &mut Vec<u8>) uses alloc {
+    let k = below(&mut s,6);
+    if k == 0 { put3(&mut out,b"(main::both ",&twin,b" (not "); put3(&mut out,&e,b"))",b""); }
+    else if k == 1 { put(&mut out,b"(&& (main::small "); put_near(&mut out,near); put3(&mut out,b") ",&e,b")"); }
+    else if k == 2 {
+        put3(&mut out,b"(match ",&twin,b" (true ");
+        if near > 1 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+        put3(&mut out,b") (false ",&e,b"))");
+    } else if k == 3 {
+        let b = binder(&mut s);
+        put3(&mut out,b"(match (some ",&twin,b") (none ");
+        put3(&mut out,&e,b") ((some (",&b);
+        put3(&mut out,b" bool)) (not ",&b,b")))");
+    } else if k == 4 {
+        let color = if near == 0 { 1usize } else { (near-1)%3 };
+        put(&mut out,b"(match (variant main::Color ");
+        put_number(color as u64,&mut out);
+        put3(&mut out,b") ((v 1) ",&twin,b") (_ (not ");
+        put(&mut out,&e);
+        put(&mut out,b")))");
+    } else {
+        put(&mut out,b"(match ");
+        put_near(&mut out,near);
+        put3(&mut out,b"i32 (0 ",&twin,b") (_ ");
+        put(&mut out,&e);
+        put(&mut out,b"))");
+    }
+}
+fn dress_int(s: &mut Speech, e: &[u8], twin: &[u8], near: usize, out: &mut Vec<u8>) uses alloc {
+    let k = below(&mut s,8);
+    if k == 0 { put3(&mut out,b"(main::twice ",&e,b")"); }
+    else if k == 1 { put3(&mut out,b"(+ ",&e,b" (main::base))"); }
+    else if k == 2 {
+        put3(&mut out,b"(match ",&twin,b" (");
+        put_near(&mut out,near);
+        put(&mut out,b" ");
+        put_near(&mut out,near);
+        put3(&mut out,b") (_ ",&e,b"))");
+    } else if k == 3 {
+        let b = binder(&mut s);
+        put3(&mut out,b"(match (some ",&e,b") ((some (");
+        put3(&mut out,&b,b" int)) (- ",&b);
+        put(&mut out,b" 1)) (none 0))");
+    } else if k == 4 {
+        put3(&mut out,b"(at (sub (seq int ",&twin,b" 3 ");
+        put(&mut out,&e);
+        put(&mut out,b") ");
+        put_size(&mut out,near);
+        put(&mut out,b" 3) 0)");
+    } else if k == 5 {
+        let b = binder(&mut s);
+        put(&mut out,b"(match (variant main::Shape 1 ");
+        put_near(&mut out,near);
+        put3(&mut out,b"i32) ((bind 1 (",&b,b" i32)) (lift ");
+        put3(&mut out,&b,b")) (_ ",&e);
+        put(&mut out,b"))");
+    } else if k == 6 { put3(&mut out,b"(at (main::row ",&e,b") "); put_size(&mut out,near); put(&mut out,b")"); }
+    else { put3(&mut out,b"(ite (main::small ",&twin,b") "); put(&mut out,&e); put(&mut out,b" 9)"); }
+}
+// The text of part `n`, whose inner expressions are done.
+fn dressed(s: &mut Speech, a: &Tree, n: usize, e: &[u8], out: &mut Vec<u8>) uses alloc {
+    if !chance(&mut s,14) { put(&mut out,&e); return; }
+    let mut t: Vec<u8> = vec_new();
+    put_type(&a,n,&mut t,FUEL);
+    let mut twin: Vec<u8> = vec_new();
+    let truth = std::bytes::equal(&t,b"bool");
+    let int_ = std::bytes::equal(&t,b"int");
+    let machine = t[0] == 105 || t[0] == 117;
+    if !binds(&e) || !(truth || int_ || machine) { put(&mut twin,&e); }
+    else if truth { put(&mut twin,b"true"); }
+    else { put(&mut twin,b"5"); if !int_ { put(&mut twin,&t); } }
+    let near = below(&mut s,5);
+    if truth { dress_bool(&mut s,&e,&twin,near,&mut out); }
+    else if int_ { dress_int(&mut s,&e,&twin,near,&mut out); }
+    else if machine && near > 1 {
+        put3(&mut out,b"(match ",&twin,b" (");
+        put_near(&mut out,near);
+        put(&mut out,b" ");
+        put_near(&mut out,near);
+        put3(&mut out,&t,b") (_ ",&e);
+        put(&mut out,b"))");
+    } else { put(&mut out,&e); }
+}
+fn inside(s: &mut Speech, a: &Tree, n: usize, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut first = NONE;
+    if head(&a,n,b"old not neg lift + - * / % == != < <= > >= && || ==> <==> ite") != NONE { first = 1; }
+    else if head(&a,n,b"where forall exists") != NONE { first = 2; }
+    if first == NONE { raw(&a,n,&mut out); return; }
+    put(&mut out,b"(");
+    raw(&a,kid(&a,n,0),&mut out);
+    if first == 2 { put(&mut out,b" "); raw(&a,kid(&a,n,1),&mut out); }
+    for k in first..count(&a,n) { put(&mut out,b" "); formula(&mut s,&a,kid(&a,n,k),&mut out,fuel-1); }
+    put(&mut out,b")");
+}
+fn formula(s: &mut Speech, a: &Tree, n: usize, out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let mut e: Vec<u8> = vec_new();
+    inside(&mut s,&a,n,&mut e,fuel-1);
+    dressed(&mut s,&a,n,&e,&mut out);
+}
+
+// ---- Statements --------------------------------------------------------------------
+
+// The statements of a list from part `skip` on. `told` are the requirements
+// that an assertion may repeat, now or on entry.
+fn block(s: &mut Speech, a: &Tree, n: usize, skip: usize, told: &[usize], out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    for k in skip..count(&a,n) {
+        if told.len() > 0 && chance(&mut s,12) {
+            let which = below(&mut s,told.len());
+            put(&mut out,b" (assert ");
+            if chance(&mut s,30) {
+                let mut e: Vec<u8> = vec_new();
+                put(&mut e,b"(old ");
+                formula(&mut s,&a,told[which],&mut e,FUEL);
+                put(&mut e,b")");
+                dressed(&mut s,&a,told[which],&e,&mut out);
+            } else { formula(&mut s,&a,told[which],&mut out,FUEL); }
+            put(&mut out,b")");
+        }
+        put(&mut out,b" ");
+        statement(&mut s,&a,kid(&a,n,k),&told,&mut out,fuel-1);
+    }
+}
+fn statement(s: &mut Speech, a: &Tree, n: usize, told: &[usize], out: &mut Vec<u8>, fuel: usize) uses alloc
+    decreases fuel
+{
+    assert fuel > 0;
+    let form = head(&a,n,b"if while switch");
+    if form == NONE { raw(&a,n,&mut out); return; }
+    if form == 0 {
+        put(&mut out,b"(if ");
+        raw(&a,kid(&a,n,1),&mut out);
+        put(&mut out,b" (");
+        block(&mut s,&a,kid(&a,n,2),0,&told,&mut out,fuel-1);
+        put(&mut out,b") (");
+        block(&mut s,&a,kid(&a,n,3),0,&told,&mut out,fuel-1);
+        put(&mut out,b"))");
+    } else if form == 1 {
+        put(&mut out,b"(while (");
+        block(&mut s,&a,kid(&a,n,1),0,&told,&mut out,fuel-1);
+        put(&mut out,b") ");
+        raw(&a,kid(&a,n,2),&mut out);
+        put(&mut out,b" (");
+        let says = kid(&a,n,3);
+        for k in 0usize..count(&a,says) { put(&mut out,b" "); formula(&mut s,&a,kid(&a,says,k),&mut out,FUEL); }
+        put(&mut out,b") ");
+        raw(&a,kid(&a,n,4),&mut out);
+        block(&mut s,&a,n,5,&told,&mut out,fuel-1);
+        put(&mut out,b")");
+    } else {
+        put(&mut out,b"(switch ");
+        raw(&a,kid(&a,n,1),&mut out);
+        for k in 2usize..count(&a,n) {
+            let arm = kid(&a,n,k);
+            put(&mut out,b" (");
+            raw(&a,kid(&a,arm,0),&mut out);
+            block(&mut s,&a,arm,1,&told,&mut out,fuel-1);
+            put(&mut out,b")");
+        }
+        put(&mut out,b")");
+    }
+}
+pub fn function(s: &mut Speech, text: &[u8]) -> Vec<u8> uses alloc {
+    let a = parse(&text);
+    let mut out: Vec<u8> = vec_new();
+    let mut told: Vec<usize> = vec_new();
+    let size = count(&a,1);
+    for k in 0usize..size {
+        let c = kid(&a,1,k);
+        if head(&a,c,b"requires") == NONE { continue; }
+        let e = kid(&a,c,1);
+        if !binds(&a.text[a.from[e]..a.to[e]]) { append_index(&mut told,e); }
+    }
+    put(&mut out,b"(");
+    for k in 0usize..size {
+        let c = kid(&a,1,k);
+        if k > 0 { put(&mut out,b" "); }
+        let form = head(&a,c,b"requires ensures do");
+        if form == NONE || k < 4 { raw(&a,c,&mut out); }
+        else if form == 2 { put(&mut out,b"(do"); block(&mut s,&a,c,1,&told,&mut out,FUEL); put(&mut out,b")"); }
+        else {
+            if form == 0 { put(&mut out,b"(requires "); } else { put(&mut out,b"(ensures "); }
+            formula(&mut s,&a,kid(&a,c,1),&mut out,FUEL);
+            put(&mut out,b")");
+        }
+    }
+    put(&mut out,b")\n");
+    out
+}

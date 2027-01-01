@@ -1,0 +1,189 @@
+// A learned Boolean tree as an ordinary Makoto expression. A leaf answers
+// "stop before this row?", and the position starts at zero. Trees have the
+// four-word nodes of learn/predicate/decision.mkt.
+use cert_text::List;
+use cert_text::cell;
+use cert_text::copy;
+use cert_text::entry;
+use cert_value::Doc;
+use lgra_text::define;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::set;
+use lgra_text::set_number;
+use lgra_text::text;
+
+const LE: u64 = 2;
+const EQ: u64 = 3;
+const CONTEXT: u64 = 8;
+const POSITION: u64 = 12;
+const CONSTANT: u64 = 16;
+
+pub fn feature(d: &mut Doc, f: u64) -> usize uses alloc {
+    let t = cert_value::table(&mut d);
+    if f < CONTEXT { cert_value::put_integer(&mut d,t,b"channel",f as i64); }
+    else if f < POSITION { cert_value::put_integer(&mut d,t,b"context",(f-CONTEXT) as i64); }
+    else if f == POSITION { cert_value::put_text(&mut d,t,b"index",b"low-byte"); }
+    else { cert_value::put_integer(&mut d,t,b"constant",(f-CONSTANT) as i64); }
+    t
+}
+
+pub fn record_test(d: &mut Doc, kind: u64, a: u64, b: u64) -> usize uses alloc {
+    let t = cert_value::table(&mut d);
+    let left = feature(&mut d,a);
+    cert_value::member(&mut d,t,b"left",left);
+    if kind == LE || kind == EQ {
+        let right = feature(&mut d,b);
+        cert_value::member(&mut d,t,b"right",right);
+        if kind == LE { cert_value::put_text(&mut d,t,b"op",b"<="); }
+        else { cert_value::put_text(&mut d,t,b"op",b"=="); }
+    } else {
+        cert_value::put_integer(&mut d,t,b"bit",b as i64);
+        cert_value::put_text(&mut d,t,b"op",b"bit");
+    }
+    t
+}
+
+fn node(d: &mut Doc, tree: &[u64], i: usize, left: usize) -> usize uses alloc decreases left {
+    let at = 4*i;
+    if left == 0 || tree[at] <= 1 { return cert_value::boolean(&mut d,tree[at] == 1); }
+    let t = cert_value::table(&mut d);
+    let test = record_test(&mut d,tree[at],tree[at+1],tree[at+2]);
+    cert_value::member(&mut d,t,b"test",test);
+    let yes = node(&mut d,&tree,i+1,left-1);
+    cert_value::member(&mut d,t,b"yes",yes);
+    let no = node(&mut d,&tree,tree[at+3] as usize,left-1);
+    cert_value::member(&mut d,t,b"no",no);
+    t
+}
+
+/// The number of rows without a steps argument, or the name of the argument.
+pub fn put_limit(d: &mut Doc, t: usize, limit: &[u8]) uses alloc {
+    if limit.len() == 0 { cert_value::put_integer(&mut d,t,b"limit",4096); }
+    else { cert_value::put_text(&mut d,t,b"limit",b"steps"); }
+}
+
+pub fn record(d: &mut Doc, tree: &[u64], limit: &[u8]) -> usize uses alloc {
+    let t = cert_value::table(&mut d);
+    cert_value::put_flag(&mut d,t,b"before_emit",true);
+    put_limit(&mut d,t,&limit);
+    let root = node(&mut d,&tree,0,tree.len());
+    cert_value::member(&mut d,t,b"tree",root);
+    t
+}
+
+pub fn operand(f: u64, row: &List, context: &List, index: &[u8]) -> Vec<u8> uses alloc {
+    if f < CONTEXT { return entry(&row,f as usize); }
+    if f < POSITION { return entry(&context,(f-CONTEXT) as usize); }
+    let mut e = env();
+    if f == POSITION {
+        set(&mut e,b"k",&index);
+        return text(&e,b"(@k as% u8)");
+    }
+    set_number(&mut e,b"n",(f-CONSTANT) as usize);
+    text(&e,b"@nu8")
+}
+
+pub fn test_expression(kind: u64, a: u64, b: u64, row: &List, context: &List, index: &[u8]) -> Vec<u8> uses alloc {
+    let mut e = env();
+    let left = operand(a,&row,&context,&index);
+    set(&mut e,b"a",&left);
+    if kind != LE && kind != EQ {
+        set_number(&mut e,b"b",1usize << (b as u32));
+        return text(&e,b"(@a & @bu8) != 0");
+    }
+    let right = operand(b,&row,&context,&index);
+    set(&mut e,b"b",&right);
+    if kind == LE { return text(&e,b"@a <= @b"); }
+    text(&e,b"@a == @b")
+}
+
+/// A branch over two expressions. A branch over true and false is the test
+/// itself, or its negation.
+pub fn branch(check: &[u8], yes: &[u8], no: &[u8]) -> Vec<u8> uses alloc {
+    let mut e = env();
+    set(&mut e,b"c",&check);
+    set(&mut e,b"y",&yes);
+    set(&mut e,b"n",&no);
+    if std::bytes::equal(&yes,b"true") && std::bytes::equal(&no,b"false") { return copy(&check); }
+    if std::bytes::equal(&yes,b"false") && std::bytes::equal(&no,b"true") { return text(&e,b"!(@c)"); }
+    text(&e,b"if @c { @y } else { @n }")
+}
+
+fn expression_at(tree: &[u64], i: usize, row: &List, context: &List, index: &[u8], left: usize) -> Vec<u8>
+    uses alloc decreases left
+{
+    let at = 4*i;
+    if tree[at] == 1 { return copy(b"true"); }
+    if left == 0 || tree[at] == 0 { return copy(b"false"); }
+    let check = test_expression(tree[at],tree[at+1],tree[at+2],&row,&context,&index);
+    let yes = expression_at(&tree,i+1,&row,&context,&index,left-1);
+    let no = expression_at(&tree,tree[at+3] as usize,&row,&context,&index,left-1);
+    branch(&check,&yes,&no)
+}
+
+pub fn expression(tree: &[u64], row: &List, context: &List, index: &[u8]) -> Vec<u8> uses alloc {
+    expression_at(&tree,0,&row,&context,&index,tree.len())
+}
+
+/// Tests whose first hit is known from the first row: the channel, the byte
+/// that it meets, whether it falls, and whether only equality stops it.
+pub struct Hits { pub good: bool, pub cells: Vec<usize> }
+
+fn no_hits() -> Hits uses alloc { Hits { good: false, cells: vec_new() } }
+
+/// For a disjunction only the earliest hit matters. A target of an equality
+/// behind the first position is never reached. Unit steps cannot skip a byte
+/// that they can reach. Tests of several channels, of drifting channels or of
+/// the index have no plan.
+pub fn plan(tree: &[u64], model: &[u64]) -> Hits uses alloc {
+    if !decoder::indexable(&model) { return no_hits(); }
+    let mut tests = [0u64;1533];
+    let n = match decision::any_of(&tree,&mut tests) {
+        Some(n) => n,
+        None => { return no_hits(); },
+    };
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let kind = tests[3*i];
+        let a = tests[3*i+1];
+        let b = tests[3*i+2];
+        if kind != LE && kind != EQ { return no_hits(); }
+        let reverse = a >= CONSTANT;
+        let channel = if reverse { b } else { a };
+        let bound = if reverse { a } else { b };
+        if channel >= CONTEXT || bound < CONSTANT || channel >= model[1] { return no_hits(); }
+        let bias = model[141+14*(channel as usize)];
+        if bias != 254 && bias != 256 { return no_hits(); }
+        let falls = bias == 254;
+        if kind == LE && falls == reverse { return no_hits(); }
+        cell(&mut out,channel as usize);
+        cell(&mut out,(bound-CONSTANT) as usize);
+        cell(&mut out,if falls { 1usize } else { 0usize });
+        cell(&mut out,if kind == EQ { 1usize } else { 0usize });
+    }
+    Hits { good: true, cells: out }
+}
+
+/// Write the least of the limit and all hits. The result names it.
+pub fn count(code: &mut Vec<u8>, p: &[u8], initial: &List, limit: &[u8], hits: &Hits) -> Vec<u8> uses alloc {
+    let mut n = copy(&limit);
+    for i in 0usize..hits.cells.len()/4 {
+        let mut e = env();
+        set(&mut e,b"p",&p);
+        set_number(&mut e,b"i",i);
+        set(&mut e,b"n",&n);
+        let value = entry(&initial,hits.cells[4*i]);
+        set(&mut e,b"v",&value);
+        set_number(&mut e,b"x",hits.cells[4*i+1]);
+        if hits.cells[4*i+2] == 1 { define(&mut e,b"h=@v;l=@xu8"); }
+        else { define(&mut e,b"h=@xu8;l=@v"); }
+        if hits.cells[4*i+3] == 1 { define(&mut e,b"u=@n"); }
+        else { define(&mut e,b"u=0usize"); }
+        line(&mut code,&e,b"let @pgap@i = if @h >= @l {(@h - @l) as usize} else {@u};
+            let @puntil@i = if @pgap@i < @n {@pgap@i} else {@n};");
+        let next = text(&e,b"@puntil@i");
+        cert_text::reset(&mut n,&next);
+    }
+    n
+}

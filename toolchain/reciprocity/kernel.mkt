@@ -794,3 +794,373 @@ fn closed_and_open() uses alloc {
     assert equal(&mut a,y,y,0) == None;
     assert synth(&mut a,y,0) == None;
 }
+
+#[test]
+fn identity_head_budget() uses alloc {
+    // NzComputed uses a cold APP with both children cached as themselves.
+    let mut a = Arena { data: vec_new(), buckets: vec_new(), rules: vec_new(), fresh: 0,
+        budget: 50000, want: 0, got: 0, site: 0 };
+    assert initialize(&mut a) == Some(());
+    let domain = a.data.len();
+    assert node(&mut a,SORT,1,0) == Some(domain);
+    let body = a.data.len();
+    assert node(&mut a,BOUND,0,0) == Some(body);
+    let identity = a.data.len();
+    assert node(&mut a,LAM,domain,body) == Some(identity);
+    let argument = a.data.len();
+    assert node(&mut a,SORT,0,0) == Some(argument);
+    let app = a.data.len();
+    assert node(&mut a,APP,identity,argument) == Some(app);
+    assert synth(&mut a,app,0) == Some(domain);
+    assert head(&mut a,identity,0) == Some(identity);
+    assert head(&mut a,argument,0) == Some(argument);
+    assert a.data[identity+5] == identity && a.data[argument+5] == argument;
+    assert a.data[app+5] == 0;
+    let mut before: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut before,a.data.len());
+    for i in 0usize..a.data.len() { vec_push(&mut before,a.data[i]); }
+
+    // Exhaustion at any one of the four charges leaves the memo empty.
+    for fuel in 0usize..4usize {
+        a.budget = fuel;
+        assert head(&mut a,app,0) == None;
+        assert a.budget == 0 && a.data.len() == before.len();
+        for i in 0usize..before.len() { assert a.data[i] == before[i]; }
+    }
+    a.budget = 4;
+    assert head(&mut a,app,0) == Some(argument);
+    assert a.budget == 0 && a.data.len() == before.len();
+    for i in 0usize..before.len() {
+        if i == app+5 { assert a.data[i] == argument; }
+        else { assert a.data[i] == before[i]; }
+    }
+    a.budget = 1;
+    assert head(&mut a,app,0) == Some(argument);
+    assert a.budget == 0;
+
+    // The two handles differ, but both weak heads are the argument.
+    // Compare spends one step plus the two cached head calls.
+    for fuel in 0usize..3usize {
+        a.budget = fuel;
+        assert equal(&mut a,app,argument,0) == None;
+        assert a.budget == 0;
+    }
+    a.budget = 3;
+    assert equal(&mut a,app,argument,0) == Some(true);
+    assert a.budget == 0;
+    a.budget = 3;
+    assert equal(&mut a,argument,app,0) == Some(true);
+    assert a.budget == 0;
+    a.budget = 3;
+    assert equal(&mut a,domain,argument,0) == Some(false);
+    assert a.budget == 0;
+    a.budget = 1;
+    assert equal(&mut a,app,app,2049) == None;
+    assert a.budget == 1;
+    assert equal(&mut a,app,app,2048) == Some(true);
+    assert a.budget == 0;
+}
+
+#[test]
+fn nested_application_types() uses alloc {
+    // TzSound permits an APP miss inside a second APP miss. Prime
+    // only the leaves and the head of the identity's product type.
+    let mut a = Arena { data: vec_new(), buckets: vec_new(), rules: vec_new(), fresh: 0,
+        budget: 50000, want: 0, got: 0, site: 0 };
+    assert initialize(&mut a) == Some(());
+    let domain = a.data.len();
+    assert node(&mut a,SORT,1,0) == Some(domain);
+    let body = a.data.len();
+    assert node(&mut a,BOUND,0,0) == Some(body);
+    let identity = a.data.len();
+    assert node(&mut a,LAM,domain,body) == Some(identity);
+    let prop = a.data.len();
+    assert node(&mut a,SORT,0,0) == Some(prop);
+    let inner = a.data.len();
+    assert node(&mut a,APP,identity,prop) == Some(inner);
+    let outer = a.data.len();
+    assert node(&mut a,APP,identity,inner) == Some(outer);
+    let product = a.data.len();
+    assert node(&mut a,PI,domain,domain) == Some(product);
+    assert synth(&mut a,identity,0) == Some(product);
+    assert head(&mut a,product,0) == Some(product);
+    assert synth(&mut a,prop,0) == Some(domain);
+    assert a.data[inner+6] == 0 && a.data[outer+6] == 0;
+    let mut before: Vec<usize> = vec_new();
+    assert vec_try_reserve(&mut before,a.data.len());
+    for i in 0usize..a.data.len() { vec_push(&mut before,a.data[i]); }
+
+    // Three steps precede inner synthesis. Its six steps must all
+    // finish before it can publish its type. The parent then spends
+    // one step on equal and one on opening the codomain.
+    for fuel in 0usize..9usize {
+        a.budget = fuel;
+        assert synth(&mut a,outer,0) == None;
+        assert a.budget == 0 && a.data.len() == before.len();
+        for i in 0usize..before.len() { assert a.data[i] == before[i]; }
+    }
+    a.budget = 11;
+    assert synth(&mut a,outer,0) == Some(domain);
+    assert a.budget == 0 && a.data.len() == before.len();
+    for i in 0usize..before.len() {
+        if i == inner+6 || i == outer+6 { assert a.data[i] == domain; }
+        else { assert a.data[i] == before[i]; }
+    }
+    a.budget = 1;
+    assert synth(&mut a,outer,0) == Some(domain);
+    assert a.budget == 0;
+}
+
+#[test]
+fn structural_application_comparison() uses alloc {
+    let mut a = Arena { data: vec_new(), buckets: vec_new(), rules: vec_new(), fresh: 0,
+        budget: 50000, want: 0, got: 0, site: 0 };
+    assert initialize(&mut a) == Some(());
+    let naturals = a.data.len();
+    assert node(&mut a,NAT,0,0) == Some(naturals);
+    let arrow = a.data.len();
+    assert node(&mut a,PI,naturals,naturals) == Some(arrow);
+    let f = a.data.len();
+    assert fresh(&mut a,LOCAL,arrow) == Some(f);
+    let zero = a.data.len();
+    assert node(&mut a,LIT,0,0) == Some(zero);
+    let one = a.data.len();
+    assert node(&mut a,LIT,1,0) == Some(one);
+    let bound = a.data.len();
+    assert node(&mut a,BOUND,0,0) == Some(bound);
+    let delayed = a.data.len();
+    assert node(&mut a,LET,zero,bound) == Some(delayed);
+    let app = a.data.len();
+    assert node(&mut a,APP,f,delayed) == Some(app);
+    let left = a.data.len();
+    assert node(&mut a,LET,app,bound) == Some(left);
+    let right = a.data.len();
+    assert node(&mut a,APP,f,zero) == Some(right);
+    let other = a.data.len();
+    assert node(&mut a,APP,f,one) == Some(other);
+
+    // The outer LET bypasses speculation with all three tries left.
+    // The neutral f leaves two distinct APP heads. Only comparison
+    // of the arguments reduces the inner LET to zero.
+    a.budget = 15;
+    assert compare(&mut a,left,right,0,3) == Some(true);
+    assert a.budget == 0;
+    assert a.data[left+5] == app && a.data[right+5] == right;
+    assert app != right && a.data[delayed+5] == zero;
+
+    // With cached heads, the outer call costs three, comparing f
+    // with itself costs one, and comparing the arguments costs three.
+    for fuel in 0usize..7usize {
+        a.budget = fuel;
+        assert compare(&mut a,left,right,0,3) == None;
+        assert a.budget == 0;
+    }
+    a.budget = 7;
+    assert compare(&mut a,left,right,0,3) == Some(true);
+    assert a.budget == 0;
+    a.budget = 9;
+    assert compare(&mut a,left,other,0,3) == Some(false);
+    assert a.budget == 0;
+
+    // Reducing a LET in function position now needs a new APP row.
+    // The first attempt can cache the LET but cannot pay for node.
+    a.budget = 3;
+    let two = a.data.len();
+    assert node(&mut a,LIT,2,0) == Some(two);
+    let delayed_f = a.data.len();
+    assert node(&mut a,LET,f,bound) == Some(delayed_f);
+    let cold = a.data.len();
+    assert node(&mut a,APP,delayed_f,two) == Some(cold);
+    let rebuilt = a.data.len();
+    a.budget = 4;
+    assert head(&mut a,cold,0) == None;
+    assert a.budget == 0 && a.data.len() == rebuilt;
+    assert a.data[delayed_f+5] == f && a.data[cold+5] == 0;
+
+    a.budget = 3;
+    assert head(&mut a,cold,0) == Some(rebuilt);
+    assert a.budget == 0 && a.data.len() == rebuilt+STRIDE;
+    assert a.data[cold+5] == rebuilt && a.data[two+5] == 0;
+    assert tag(&a,rebuilt) == APP && first(&a,rebuilt) == f && second(&a,rebuilt) == two;
+    assert a.data[rebuilt+3] == 0 && a.data[rebuilt+4] == first(&a,f);
+    assert a.data[rebuilt+5] == 0 && a.data[rebuilt+6] == 0;
+
+    // The same key must be found in the updated bucket.
+    a.budget = 3;
+    assert head(&mut a,rebuilt,0) == Some(rebuilt);
+    assert a.budget == 0 && a.data.len() == rebuilt+STRIDE;
+    assert a.data[rebuilt+5] == rebuilt && a.data[two+5] == 0;
+}
+
+#[test]
+fn speculative_spine_limit() uses alloc {
+    let mut a = Arena { data: vec_new(), buckets: vec_new(), rules: vec_new(), fresh: 0,
+        budget: 50000, want: 0, got: 0, site: 0 };
+    assert initialize(&mut a) == Some(());
+    let naturals = a.data.len();
+    assert node(&mut a,NAT,0,0) == Some(naturals);
+    let mut ty = naturals;
+    for i in 0usize..17usize {
+        let arrow = a.data.len();
+        assert node(&mut a,PI,naturals,ty) == Some(arrow);
+        ty = arrow;
+    }
+    let f = a.data.len();
+    assert fresh(&mut a,LOCAL,ty) == Some(f);
+    let bound = a.data.len();
+    assert node(&mut a,BOUND,0,0) == Some(bound);
+    let mut left = f;
+    let mut right = f;
+    for i in 0usize..16usize {
+        let literal = a.data.len();
+        assert node(&mut a,LIT,i,0) == Some(literal);
+        let delayed = a.data.len();
+        assert node(&mut a,LET,literal,bound) == Some(delayed);
+        let l = a.data.len();
+        assert node(&mut a,APP,left,literal) == Some(l);
+        let r = a.data.len();
+        assert node(&mut a,APP,right,delayed) == Some(r);
+        left = l;
+        right = r;
+    }
+
+    // Only the sixteenth step finds f. Each distinct argument pair
+    // costs five steps cold. No application head is forced.
+    a.budget = 81;
+    assert compare(&mut a,left,right,0,3) == Some(true);
+    assert a.budget == 0 && a.data[f+5] == 0;
+    let mut x = left;
+    let mut y = right;
+    for i in 0usize..16usize {
+        let arg = second(&a,x);
+        let other = second(&a,y);
+        assert a.data[arg+5] == arg && a.data[other+5] == arg;
+        assert a.data[x+5] == 0 && a.data[y+5] == 0;
+        x = first(&a,x);
+        y = first(&a,y);
+    }
+    assert x == f && y == f;
+    a.budget = 48;
+    assert compare(&mut a,left,right,0,3) == None;
+    assert a.budget == 0;
+    a.budget = 49;
+    assert compare(&mut a,left,right,0,3) == Some(true);
+    assert a.budget == 0;
+
+    // One more argument puts f out of reach. Ordinary comparison
+    // spends 1 + 35 + 35 on entry and both neutral heads, 49 on
+    // the shorter spines and one on the shared final argument.
+    a.budget = 3;
+    let last = a.data.len();
+    assert node(&mut a,LIT,16,0) == Some(last);
+    let l = a.data.len();
+    assert node(&mut a,APP,left,last) == Some(l);
+    let r = a.data.len();
+    assert node(&mut a,APP,right,last) == Some(r);
+    let size = a.data.len();
+    a.budget = 121;
+    assert compare(&mut a,l,r,0,3) == Some(true);
+    assert a.budget == 0 && a.data.len() == size;
+    assert a.data[l+5] == l && a.data[r+5] == r;
+    assert a.data[left+5] == left && a.data[right+5] == right;
+    assert a.data[f+5] == f && a.data[last+5] == 0;
+}
+
+#[test]
+fn speculative_argument_mismatch() uses alloc {
+    let mut a = Arena { data: vec_new(), buckets: vec_new(), rules: vec_new(), fresh: 0,
+        budget: 50000, want: 0, got: 0, site: 0 };
+    assert initialize(&mut a) == Some(());
+    let naturals = a.data.len();
+    assert node(&mut a,NAT,0,0) == Some(naturals);
+    let zero = a.data.len();
+    assert node(&mut a,LIT,0,0) == Some(zero);
+    let one = a.data.len();
+    assert node(&mut a,LIT,1,0) == Some(one);
+    let two = a.data.len();
+    assert node(&mut a,LIT,2,0) == Some(two);
+    let constant = a.data.len();
+    assert node(&mut a,LAM,naturals,two) == Some(constant);
+    let left = a.data.len();
+    assert node(&mut a,APP,constant,zero) == Some(left);
+    let right = a.data.len();
+    assert node(&mut a,APP,constant,one) == Some(right);
+
+    // Four steps suffice to discover the mismatch. Both application
+    // heads still have to be evaluated before equality can succeed.
+    a.budget = 4;
+    assert compare(&mut a,left,right,0,3) == None;
+    assert a.budget == 0 && a.data[zero+5] == zero && a.data[one+5] == one;
+    assert a.data[constant+5] == 0 && a.data[two+5] == 0;
+    assert a.data[left+5] == 0 && a.data[right+5] == 0;
+    a.budget = 12;
+    assert compare(&mut a,left,right,0,3) == Some(true);
+    assert a.budget == 0 && a.data[left+5] == two && a.data[right+5] == two;
+}
+
+#[test]
+fn binder_direct_comparison() uses alloc {
+    for k in PI..(LAM+1) {
+        let mut a = Arena { data: vec_new(), buckets: vec_new(), rules: vec_new(), fresh: 0,
+            budget: 50000, want: 0, got: 0, site: 0 };
+        assert initialize(&mut a) == Some(());
+        let domain = a.data.len();
+        assert node(&mut a,SORT,1,0) == Some(domain);
+        let bound = a.data.len();
+        assert node(&mut a,BOUND,0,0) == Some(bound);
+        let delayed = a.data.len();
+        assert node(&mut a,LET,domain,bound) == Some(delayed);
+        let left = a.data.len();
+        assert node(&mut a,k,delayed,bound) == Some(left);
+        let right = a.data.len();
+        assert node(&mut a,k,domain,bound) == Some(right);
+        let naturals = a.data.len();
+        assert node(&mut a,NAT,0,0) == Some(naturals);
+        let other = a.data.len();
+        assert node(&mut a,k,domain,naturals) == Some(other);
+
+        // Three charges reach the domains. The cold LET comparison
+        // costs five. A fresh local, two opens and identity cost four.
+        let local = a.data.len();
+        a.budget = 12;
+        assert compare(&mut a,left,right,0,3) == Some(true);
+        assert a.budget == 0 && a.fresh == 1 && a.data.len() == local+STRIDE;
+        assert a.data[left+5] == left && a.data[right+5] == right;
+        assert a.data[delayed+5] == domain && a.data[domain+5] == domain;
+        assert tag(&a,local) == LOCAL && first(&a,local) == 1 && second(&a,local) == delayed;
+        assert a.data[local+5] == 0 && a.data[bound+5] == 0;
+
+        // Cached domains cost three. At six charges fresh consumes
+        // a serial even though node cannot yet allocate the row.
+        for fuel in 0usize..11usize {
+            let serial = a.fresh;
+            let size = a.data.len();
+            a.budget = fuel;
+            if fuel < 10 { assert compare(&mut a,left,right,0,3) == None; }
+            else { assert compare(&mut a,left,right,0,3) == Some(true); }
+            assert a.budget == 0;
+            if fuel < 6 { assert a.fresh == serial; }
+            else { assert a.fresh == serial+1; }
+            if fuel < 7 { assert a.data.len() == size; }
+            else {
+                assert a.data.len() == size+STRIDE && tag(&a,size) == LOCAL;
+                assert first(&a,size) == a.fresh && second(&a,size) == delayed;
+                assert a.data[size+5] == 0;
+            }
+        }
+
+        // Comparing the opened variable with Nat forces both heads.
+        let last = a.data.len();
+        let serial = a.fresh;
+        a.budget = 12;
+        assert compare(&mut a,left,other,0,3) == Some(false);
+        assert a.budget == 0 && a.fresh == serial+1 && a.data.len() == last+STRIDE;
+        assert a.data[last+5] == last && a.data[naturals+5] == naturals;
+
+        // Check formation after measuring the cold path.
+        a.budget = 50000;
+        assert synth(&mut a,left,0) != None;
+        assert synth(&mut a,right,0) != None;
+        assert synth(&mut a,other,0) != None;
+    }
+}

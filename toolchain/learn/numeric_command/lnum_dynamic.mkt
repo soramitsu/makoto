@@ -1,0 +1,303 @@
+// Inputs of any length: a sequence, or a directed graph with a root. A fixed
+// list of features stands for each one, next to the original values.
+//
+// Interface
+//   load(p, teacher, o, problem) -> Option<Encoding>    None is a refusal.
+//        The kind is NONE for a function whose inputs are coordinates
+//   count(e), features(e), low(e, j), high(e, j)
+//   rows(e, cells)                  the table of features
+//   arguments(h, p, fid, e, row, args)    the original values of one row
+//   select(e, order)                keep these rows, in this order
+//   kind_name(e), feature(e, j)     the words of the report
+//   columns(e, names, prefix, used, teacher, optimized)
+//        the statements and expressions of the features
+//
+// learn/dynamic has the features, and graph_command/lgra_dynamic their text.
+// A teacher that takes records with links is refused as an unknown type.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use core_types::append;
+use element::Kind;
+use image::Image;
+use image::payload;
+use image::tag;
+use int_heap::Heap;
+use int_heap::V;
+use lpkg_options::Options;
+
+pub const NONE: usize = 0;
+pub const SEQUENCE: usize = 1;
+pub const GRAPH: usize = 2;
+const NAMES: [u8; 19] = b"none sequence graph";
+const MOST_ROWS: usize = 4096;
+
+pub struct Encoding {
+    pub kind: usize,
+    pub vector: bool,
+    // Whether the columns have the folds of a sequence too.
+    pub folds: bool,
+    pub element: Kind,
+    // The rows of the table that are used, in order.
+    pub order: Vec<usize>,
+    pub table: inputs::Table
+}
+
+fn nothing() -> inputs::Table uses alloc {
+    inputs::Table { values: vec_new(), ends: vec_new(), src: vec_new(), dst: vec_new(), edge_ends: vec_new(), roots: vec_new(),
+        width: 0, rows: vec_new(), input_digest: vec_new() }
+}
+
+pub fn plain() -> Encoding uses alloc {
+    let k = Kind { low: 0, high: 0, boolean: false, sum: false };
+    let table = nothing();
+    Encoding { kind: NONE, vector: false, folds: true, element: k, order: vec_new(), table: table }
+}
+
+pub fn count(e: &Encoding) -> usize { e.order.len() }
+pub fn features(e: &Encoding) -> usize { e.table.width }
+pub fn low(e: &Encoding, j: usize) -> i64 { layout::low(e.element,e.kind == GRAPH,j) }
+pub fn high(e: &Encoding, j: usize) -> i64 { layout::high(e.element,e.kind == GRAPH,j) }
+pub fn kind_name(e: &Encoding) -> Vec<u8> uses alloc { cert_text::word(&NAMES,e.kind) }
+
+pub fn feature(e: &Encoding, j: usize) -> Vec<u8> uses alloc {
+    let name = match layout::name(e.element,e.kind == GRAPH,j) { Some(words) => words, None => { return vec_new(); }, };
+    name
+}
+
+fn is_u32(p: &Image, ty: u64) -> bool { core_types::is_int(&p,ty,core_ids::INTTY_U32) }
+
+fn is_loan(p: &Image, fid: usize, i: usize, kind: u64) -> bool {
+    lmin_shape::mode(&p,fid,i) == core_ids::PARAMMODE_REF && tag(&p,lmin_shape::parameter(&p,fid,i)) == kind
+}
+
+fn shape(p: &Image, fid: usize) -> usize {
+    let n = lmin_shape::arity(&p,fid);
+    if n == 1 && (is_loan(&p,fid,0,core_ids::TY_SLICE) || is_loan(&p,fid,0,core_ids::TY_VEC)) { return SEQUENCE; }
+    if n != 4 || lmin_shape::mode(&p,fid,3) != core_ids::PARAMMODE_VALUE || !is_u32(&p,lmin_shape::parameter(&p,fid,3)) { return NONE; }
+    for i in 0usize..3 { if !is_loan(&p,fid,i,core_ids::TY_SLICE) { return NONE; } }
+    for i in 1usize..3 { if !is_u32(&p,payload(&p,lmin_shape::parameter(&p,fid,i))) { return NONE; } }
+    GRAPH
+}
+
+// ---- Why the rows of a file are refused -----------------------------------------
+
+fn number(n: i64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::signed(&mut out,n);
+    out
+}
+
+fn say(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+fn element_ok(d: &Doc, n: usize, k: Kind) -> bool {
+    if k.boolean && cert_value::kind(&d,n) == cert_value::BOOL { return true; }
+    cert_value::kind(&d,n) == cert_value::INTEGER && cert_value::value(&d,n) >= k.low && cert_value::value(&d,n) <= k.high
+}
+
+fn values_ok(d: &Doc, list: usize, k: Kind, left: &mut usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if list == cert_value::NONE || cert_value::kind(&d,list) != cert_value::ARRAY { return say(&mut problem,b"expected an array of scalar values"); }
+    let size = cert_value::size(&d,list);
+    if size > 4096 || size > left { return say(&mut problem,b"maximum length 4096, maximum of 262144 elements across all rows"); }
+    left -= size;
+    let mut c = cert_value::first(&d,list);
+    while c != cert_value::NONE {
+        if !element_ok(&d,c,k) {
+            let a = number(k.low);
+            let b = number(k.high);
+            let words = fill(b"expected an element in {}..={}",&a,&b,b"");
+            return say(&mut problem,&words);
+        }
+        c = cert_value::next(&d,c);
+    }
+    true
+}
+
+fn vertex_ok(d: &Doc, n: usize, nodes: usize, row: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if n != cert_value::NONE && cert_value::kind(&d,n) == cert_value::INTEGER && cert_value::value(&d,n) >= 0
+        && cert_value::value(&d,n) < nodes as i64 { return true; }
+    let place = number(row as i64);
+    let words = fill(b"invalid vertex on graph row {}",&place,b"",b"");
+    say(&mut problem,&words)
+}
+
+fn member(d: &Doc, all: &[usize], name: &[u8]) -> usize {
+    for i in 0usize..all.len() { if cert_value::key_is(&d,all[i],&name) { return all[i]; } }
+    cert_value::NONE
+}
+
+fn graph_ok(d: &Doc, n: usize, row: usize, k: Kind, left: &mut usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut all: Vec<usize> = vec_new();
+    if cert_value::kind(&d,n) == cert_value::TABLE {
+        let found = cert_value::last_members(&d,n);
+        for i in 0usize..found.len() { core_types::append_index(&mut all,found[i]); }
+    }
+    if all.len() != 3 {
+        let place = number(row as i64);
+        let words = fill(b"expected nodes, edges and root on graph row {}",&place,b"",b"");
+        return say(&mut problem,&words);
+    }
+    let nodes = member(&d,&all,b"nodes");
+    if !values_ok(&d,nodes,k,&mut left,&mut problem) { return false; }
+    let size = cert_value::size(&d,nodes);
+    if !vertex_ok(&d,member(&d,&all,b"root"),size,row,&mut problem) { return false; }
+    let edges = member(&d,&all,b"edges");
+    if edges == cert_value::NONE || cert_value::kind(&d,edges) != cert_value::ARRAY { return say(&mut problem,b"expected an array of directed edges"); }
+    let links = cert_value::size(&d,edges);
+    if links > 4096 || links*2 > left { return say(&mut problem,b"graph exceeds edge or total input limit"); }
+    left -= 2*links;
+    let mut c = cert_value::first(&d,edges);
+    while c != cert_value::NONE {
+        if cert_value::kind(&d,c) != cert_value::ARRAY || cert_value::size(&d,c) != 2 { return say(&mut problem,b"expected [source, destination] for each edge"); }
+        if !vertex_ok(&d,cert_value::first(&d,c),size,row,&mut problem) || !vertex_ok(&d,cert_value::last(&d,c),size,row,&mut problem) { return false; }
+        c = cert_value::next(&d,c);
+    }
+    true
+}
+
+// The first fault, in the order in which the rows are read.
+fn explain(text: &[u8], kind: usize, k: Kind, problem: &mut Vec<u8>) uses alloc {
+    let mut d = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let root = cert_json::any(&text,&mut d,&mut why);
+    if root == cert_value::NONE || why.len() > 0 {
+        let words = fill(b"invalid --inputs JSON: {}",&why,b"",b"");
+        put(&mut problem,&words);
+        return;
+    }
+    if cert_value::kind(&d,root) != cert_value::ARRAY || cert_value::size(&d,root) < 2 || cert_value::size(&d,root) > MOST_ROWS {
+        put(&mut problem,b"expected 2..=4096 dynamic input rows");
+        return;
+    }
+    let mut left = 262144usize;
+    let mut c = cert_value::first(&d,root);
+    let mut row = 0usize;
+    while c != cert_value::NONE {
+        let good = if kind == GRAPH { graph_ok(&d,c,row,k,&mut left,&mut problem) } else { values_ok(&d,c,k,&mut left,&mut problem) };
+        if !good { return; }
+        c = cert_value::next(&d,c);
+        row += 1;
+    }
+    put(&mut problem,b"invalid dynamic feature dimensions");
+}
+
+// ---- Loading --------------------------------------------------------------------
+
+fn natural(size: usize) -> Vec<usize> uses alloc {
+    let mut order: Vec<usize> = vec_new();
+    for i in 0usize..size { core_types::append_index(&mut order,i); }
+    order
+}
+
+fn readable(k: Kind, graph: bool, text: &[u8]) -> Option<()> uses alloc {
+    let _table = inputs::load(k,graph,&text,true)?;
+    Some(())
+}
+
+fn element_of(p: &Image, teacher: usize) -> Option<Kind> uses alloc {
+    let first = lmin_shape::parameter(&p,teacher,0);
+    let mut name: Vec<u8> = vec_new();
+    core_types::display(&p,payload(&p,first),&mut name);
+    element::kind(&name)
+}
+
+// The rows of the file, or the first ones of the fixed sequence.
+fn table_of(o: &Options, kind: usize, k: Kind, folds: bool, problem: &mut Vec<u8>) -> Option<inputs::Table> uses alloc,env,fs {
+    if o.sampling == lpkg_options::PROVIDED {
+        let text = lnum_read::file(&o.inputs,&mut problem);
+        if problem.len() > 0 { return None; }
+        if readable(k,kind == GRAPH,&text) == None { explain(&text,kind,k,&mut problem); return None; }
+        return inputs::load(k,kind == GRAPH,&text,folds);
+    }
+    if o.sampling != lpkg_options::GENERATED || o.samples > MOST_ROWS {
+        put(&mut problem,b"variable inputs require --inputs FILE or --samples N (2..=4096)");
+        return None;
+    }
+    put(&mut problem,b"invalid dynamic feature dimensions");
+    let table = inputs::generated(k,kind == GRAPH,o.samples,folds)?;
+    cert_text::reset(&mut problem,b"");
+    Some(table)
+}
+
+pub fn load_with(p: &Image, teacher: usize, o: &Options, folds: bool, problem: &mut Vec<u8>) -> Option<Encoding> uses alloc,env,fs {
+    let kind = shape(&p,teacher);
+    if kind == NONE { let none = plain(); return Some(none); }
+    let first = lmin_shape::parameter(&p,teacher,0);
+    let k = match element_of(&p,teacher) {
+        Some(found) => found,
+        None => { put(&mut problem,b"elements must be boolean or 8/16/32-bit integers"); return None; },
+    };
+    let table = table_of(&o,kind,k,folds,&mut problem)?;
+    let order = natural(table.ends.len());
+    let e = Encoding { kind: kind, vector: tag(&p,first) == core_ids::TY_VEC, folds: folds, element: k, order: order, table: table };
+    Some(e)
+}
+
+pub fn load(p: &Image, teacher: usize, o: &Options, problem: &mut Vec<u8>) -> Option<Encoding> uses alloc,env,fs {
+    load_with(&p,teacher,&o,true,&mut problem)
+}
+
+pub fn rows(e: &Encoding, out: &mut Vec<u64>) uses alloc {
+    for i in 0usize..e.order.len() {
+        for j in 0usize..e.table.width { append(&mut out,e.table.rows[e.order[i]*e.table.width+j]); }
+    }
+}
+
+// The type with these ends.
+fn integer(k: Kind) -> u64 {
+    if k.low == -128 { return core_ids::INTTY_I8; }
+    if k.low == -32768 { return core_ids::INTTY_I16; }
+    if k.low < 0 { return core_ids::INTTY_I32; }
+    if k.high == 255 { return core_ids::INTTY_U8; }
+    if k.high == 65535 { return core_ids::INTTY_U16; }
+    core_ids::INTTY_U32
+}
+
+fn argument(h: &mut Heap, e: &Encoding, row: usize, column: usize) -> V uses alloc {
+    let u32_type = core_ids::INTTY_U32;
+    if column == 3 { return int_heap::number(u32_type,e.table.roots[row] as u64); }
+    let first = if row == 0 { 0usize } else if column == 0 { e.table.ends[row-1] } else { e.table.edge_ends[row-1] };
+    let end = if column == 0 { e.table.ends[row] } else { e.table.edge_ends[row] };
+    let n = end-first;
+    let d = int_heap::block(&mut h,2*n,n as u64);
+    for i in 0usize..n {
+        let at = first+i;
+        let mut v = V { t: 0, d: 0 };
+        if column == 1 { v = int_heap::number(u32_type,e.table.src[at] as u64); }
+        else if column == 2 { v = int_heap::number(u32_type,e.table.dst[at] as u64); }
+        else if e.element.boolean { v = int_heap::boolean(e.table.values[at] != 0); }
+        else { v = int_heap::integer(&mut h,integer(e.element),e.table.values[at] as i128); }
+        int_heap::set(&mut h,d,i,v);
+    }
+    if !e.vector { return V { t: int_heap::ARRAY, d: d }; }
+    h.cells[(d as usize)+int_heap::EXTRA] = n as u64;
+    V { t: int_heap::VECTOR, d: d }
+}
+
+pub fn arguments(h: &mut Heap, p: &Image, fid: usize, e: &Encoding, row: usize, args: &mut Vec<u64>) uses alloc {
+    for i in 0usize..lmin_shape::arity(&p,fid) {
+        let v = argument(&mut h,&e,e.order[row],i);
+        append(&mut args,v.t);
+        append(&mut args,v.d);
+    }
+}
+
+fn shorten(list: &mut Vec<usize>, size: usize) {
+    let mut left = list.len();
+    while left > size { left -= 1; let gone = vec_remove(&mut list,left); }
+}
+
+pub fn select(e: &mut Encoding, order: &[usize]) uses alloc {
+    if e.kind == NONE { return; }
+    let mut some: Vec<usize> = vec_new();
+    for i in 0usize..order.len() { core_types::append_index(&mut some,e.order[order[i]]); }
+    shorten(&mut e.order,some.len());
+    for i in 0usize..some.len() { e.order[i] = some[i]; }
+}
+
+pub fn columns(e: &Encoding, names: &List, prefix: &[u8], used: &[bool], teacher: &[u8], optimized: bool) -> lgra_dynamic::Columns uses alloc {
+    if e.kind == GRAPH { return lgra_dynamic::graph(e.element,&names,&prefix,&used,&teacher,optimized); }
+    let name = cert_text::entry(&names,0);
+    lgra_dynamic::sequence(e.element,&name,&prefix,&used,&teacher,optimized)
+}

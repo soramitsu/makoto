@@ -5,16 +5,16 @@ set_option linter.unusedSimpArgs false
 
 /-! The remaining list constructors, every term, and the goal statement.
 
-`StatementTerms` relates each arm of the generated model of Ukehi's Rust term printer to the
+`StatementTerms` relates each arm of the generated model of the printer in `ob_term.mkt` to the
 independent printer. This module finishes the term induction and composes it with the extracted
 statement frame, so that the frame's `p.open`, `p.carrier` and `p.term` calls are the generated
 model's operations rather than parameters. The results are about these Lean models: every
-modeled printer state, sufficient fuel and `SignTest`. Their correspondence with the Rust source
-rests on the extractors, and with compiled Rust on more. -/
+modeled printer state, sufficient fuel and `SignTest`. Their correspondence with the Makoto source
+rests on the extractors, and with the compiled program on more. -/
 
 namespace NativeProof.StatementTerms
 open StatementPrinter StatementCarrierSource StatementOperandRules
-open StatementTermSource (Printer PM Bv Pat push scopePush capture propagate close lookup search openB
+open StatementTermSource (Printer PM Bv Pat push scopePush close lookup search openB
   printAtomic isAtomic isNameLike carrierAtomic)
 open StatementTermSource renaming term → rterm, carrier → rcarrier, choose → rchoose
 
@@ -137,8 +137,8 @@ theorem depthFields_mem {a : String × RT} : {xs : List (String × RT)} → a �
   | (_, _) :: _, .head _ => by simp only [depthFields]; omega
   | (_, _) :: _, .tail _ m => by have := depthFields_mem m; simp only [depthFields]; omega
 
-/-- Every term with enough fuel: the independent printer keeps its scope and the Rust
-renderer appends exactly the independent text with the same naming counters, failing exactly
+/-- Every term with enough fuel: the independent printer keeps its scope and the
+Makoto printer appends exactly the independent text with the same naming counters, failing exactly
 when it fails. -/
 theorem agree (sign : SignTest) (d : Nat) : ∀ t : RT, depth t ≤ d → Agree d t := by
   induction d with
@@ -147,18 +147,18 @@ theorem agree (sign : SignTest) (d : Nat) : ∀ t : RT, depth t ≤ d → Agree 
     intro t h
     cases t with
     | Var id => exact agree_var d id
-    | Const x => exact agree_leaf (x := x) (a := true) (n := true) rfl rfl rfl
-    | Hole => exact agree_leaf (x := "_") (a := true) (n := false) rfl rfl rfl
+    | Const x => exact agree_leaf (x := x) (a := true) (n := true) rfl (fun _ _ => rfl) rfl
+    | Hole => exact agree_leaf (x := "_") (a := true) (n := false) rfl (fun _ _ => rfl) rfl
     | Ctor m ty v =>
-      exact agree_leaf (x := "MakotoPkg.m_" ++ m ++ ".T_" ++ ty ++ ".v_" ++ v) (a := true) (n := true) rfl rfl rfl
-    | SpecFn m n => exact agree_leaf (x := "MakotoPkg.m_" ++ m ++ ".sf_" ++ StatementOperandTextSource.specSpelling n) (a := true) (n := true) rfl rfl rfl
+      exact agree_leaf (x := "MakotoPkg.m_" ++ m ++ ".T_" ++ ty ++ ".v_" ++ v) (a := true) (n := true) rfl (fun _ _ => rfl) rfl
+    | SpecFn m n => exact agree_leaf (x := "MakotoPkg.m_" ++ m ++ ".sf_" ++ StatementOperandTextSource.specSpelling n) (a := true) (n := true) rfl (fun _ _ => rfl) rfl
     | Int n => exact agree_int d n
     | Nat n => exact agree_nat d n
-    | True => exact agree_leaf (x := "True") (a := true) (n := false) rfl rfl rfl
-    | False => exact agree_leaf (x := "False") (a := true) (n := false) rfl rfl rfl
-    | BTrue => exact agree_leaf (x := "true") (a := true) (n := false) rfl rfl rfl
-    | BFalse => exact agree_leaf (x := "false") (a := true) (n := false) rfl rfl rfl
-    | Unit => exact agree_leaf (x := "()") (a := true) (n := false) rfl rfl rfl
+    | True => exact agree_leaf (x := "True") (a := true) (n := false) rfl (fun _ _ => rfl) rfl
+    | False => exact agree_leaf (x := "False") (a := true) (n := false) rfl (fun _ _ => rfl) rfl
+    | BTrue => exact agree_leaf (x := "true") (a := true) (n := false) rfl (fun _ _ => rfl) rfl
+    | BFalse => exact agree_leaf (x := "false") (a := true) (n := false) rfl (fun _ _ => rfl) rfl
+    | Unit => exact agree_leaf (x := "()") (a := true) (n := false) rfl (fun _ _ => rfl) rfl
     | «Type» c => exact agree_type c (by simpa [depth] using h)
     | App f args =>
       simp only [depth] at h
@@ -209,7 +209,7 @@ theorem agree (sign : SignTest) (d : Nat) : ∀ t : RT, depth t ≤ d → Agree 
     | NoneLit c => exact agree_none c (by simpa [depth] using h)
 
 /-- The term theorem without the scope bookkeeping: from every modeled printer state `toP out s`,
-the generated model of `Printer::term` appends the independent text and reaches the corresponding
+the generated model of `put_term` appends the independent text and reaches the corresponding
 independent state, or both fail, given `SignTest` and enough fuel. -/
 theorem term_agrees (sign : SignTest) (t : RT) (d : Nat) (enough : depth t ≤ d) (out : String) (s : State) :
     ((rterm t).run (toP out s)).toOption =
@@ -222,7 +222,7 @@ theorem term_agrees (sign : SignTest) (t : RT) (d : Nat) (enough : depth t ≤ d
 
 /-! ## The goal statement -/
 
-/-- A Rust printer call run on an empty buffer: the text it appends, with the buffer restored.
+/-- A printer call run on an empty buffer: the text it appends, with the buffer restored.
 `isolate_append` shows that the call on the shared buffer appends exactly this text and
 reaches the same state, which is how the statement frame reads `out ++ (← printTerm h)`. -/
 def isolate (x : PM Unit) : PM String := fun p =>
@@ -239,7 +239,7 @@ theorem toOption_run'_indep {α} (x : M α) (s : State) : (x.run' s).toOption = 
   show (Except.map _ (x s)).toOption = (x s).toOption.map Prod.fst
   cases x s <;> rfl
 
-/-- A value-returning Rust operation that leaves the buffer alone and tracks the independent
+/-- A value-returning operation that leaves the buffer alone and tracks the independent
 state exactly. -/
 def SimV {α β} (r : PM α) (m : M β) (rel : β → α) : Prop :=
   ∀ out s, (r.run (toP out s)).toOption = ((m.run s).toOption.map fun (b, s') => (rel b, toP out s'))
@@ -290,7 +290,7 @@ theorem isolate_append {α} {r : PM Unit} {m : M α} {w : α → String} (h : Si
   simp only [Option.map_map, Function.comp_def]
   rfl
 
-/-- `p.term(h)?` and `p.carrier(c)` on the statement buffer, as the frame extraction reads them. -/
+/-- `put_term` and `put_carrier` on the statement buffer, as the frame extraction reads them. -/
 theorem term_in_place (sign : SignTest) (t : RT) (d : Nat) (enough : depth t ≤ d) (out : String) (s : State) :
     ((rterm t).run (toP out s)).toOption =
       ((isolate (rterm t)).run (toP out s)).toOption.map fun (text, p) => ((), {p with out := p.out ++ text}) :=
@@ -315,8 +315,8 @@ theorem mapM_simV {α β γ} (r : γ → PM α) (e : γ → Lean.Json) (m : Lean
       Option.map_bind, Function.comp_def, StateT.run_pure, toOption_pure, Option.bind_some, Option.map_some,
       Option.map_map, bind_some_map]
 
-/-- The Rust goal statement, with the extracted frame's name, carrier and term operations
-instantiated by the generated Rust model, prints the independent statement and binder names,
+/-- The goal statement of `ob_term`, with the extracted frame's name, carrier and term operations
+instantiated by the generated model, prints the independent statement and binder names,
 and fails exactly when the independent printer fails. -/
 theorem goal_agrees (sign : SignTest) (fuel : Nat) (bs : List (Bv × Ty)) (hs : List RT) (claim : RT)
     (carriers : ∀ b ∈ bs, StatementCarriers.height b.2 ≤ fuel) (premises : ∀ h ∈ hs, depth h ≤ fuel)

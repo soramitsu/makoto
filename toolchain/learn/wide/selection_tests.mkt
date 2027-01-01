@@ -1,0 +1,108 @@
+// Exercise both fits on the same inputs. No teacher names or validation
+// examples outside the original table participate in selection.
+use selection::fit;
+use selection::trial;
+use selection::predict;
+
+fn reverse(n: u64) -> u64 {
+    let mut value = 0u64;
+    for j in 0usize..8 { value = (value << 1) | ((n >> (j as u32)) & 1); }
+    value
+}
+
+fn families() -> Option<()> uses alloc {
+    let widths = [8usize;24];
+    let mut rows = [0u64;6144];
+    let mut labels = [0u64;256];
+    for i in 0usize..256 { rows[24*i+19] = i as u64; }
+    let expected = [general_search::CONSTANT,general_search::AFFINE,selection::BIT_TREE];
+    for k in 0usize..3 {
+        for i in 0usize..256 {
+            labels[i] = if k == 0 { 13u64 } else if k == 1 { i as u64 } else { reverse(i as u64) };
+        }
+        let mut error = 0usize;
+        let result_fit = fit(&rows,&widths,&labels,8,general_search::LATENCY,&mut error)?;
+        assert error == 0 && result_fit.training == 204 && result_fit.validation == 52;
+        let chosen = trial(&result_fit,result_fit.selected)?;
+        assert chosen.family == expected[k];
+        assert chosen.validation.valid && chosen.validation.exact == result_fit.validation;
+        assert chosen.score.valid && chosen.score.exact == 256;
+        let mut tree = false;
+        let mut bits = false;
+        for i in 0usize..selection::count(&result_fit) {
+            let t = trial(&result_fit,i)?;
+            if t.family == general_search::TREE { tree = true; }
+            if t.family == selection::BIT_TREE { bits = true; }
+        }
+        assert tree && bits;
+        for i in 0usize..256 {
+            assert predict(&result_fit,&rows[24*i..24*(i+1)]) == Some(labels[i]);
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn same_inputs_choose_distinct_families_from_labels() uses alloc {
+    assert families() == Some(());
+}
+
+fn ensembles() -> Option<()> uses alloc {
+    let widths = [8usize;4];
+    let mut rows = [0u64;1024];
+    let mut labels = [0u64;256];
+    for i in 0usize..256 {
+        for j in 0usize..4 {
+            let v = ((i as u64) >> ((2*j) as u32)) & 3;
+            rows[4*i+j] = v;
+            if v >= 2 { labels[i] += 1; }
+        }
+    }
+    let mut error = 0usize;
+    let result_fit = fit(&rows,&widths,&labels,8,general_search::SIZE,&mut error)?;
+    let mut found = [false;2];
+    for i in 0usize..selection::count(&result_fit) {
+        let t = trial(&result_fit,i)?;
+        assert t.refit == 256;
+        if t.family == general_search::BOOSTED && t.capacity == 8 {
+            assert t.limit == 1 || t.limit == 2;
+            found[t.limit-1] = true;
+        }
+    }
+    assert found[0] && found[1];
+    Some(())
+}
+
+#[test]
+fn numeric_ensembles_keep_their_limits_in_wide_search() uses alloc {
+    assert ensembles() == Some(());
+}
+
+fn no_columns(nums: &numeric::Numeric) -> bool { nums.columns.len() == 0 }
+
+fn widths_and_errors() -> Option<()> uses alloc {
+    let rows = [0u64,u64::MAX];
+    let widths = [64usize];
+    let mut error = 0usize;
+    let result_fit = fit(&rows,&widths,&rows,64,general_search::ACCURACY,&mut error)?;
+    let t = trial(&result_fit,result_fit.selected)?;
+    assert no_columns(&result_fit.numeric) && t.family == selection::BIT_TREE;
+    assert t.validation.valid && t.validation.exact == 0 && t.validation.worst == u64::MAX;
+    assert t.cost == 64 && t.size > 0 && t.score.exact == 2;
+    assert predict(&result_fit,&rows[1..2]) == Some(u64::MAX);
+    let narrow = [8usize];
+    let labels = [0u64,1];
+    let outside = fit(&rows,&narrow,&labels,8,general_search::SIZE,&mut error);
+    match outside { Some(_) => { return None; }, None => {}, }
+    assert error == forest::INPUT;
+    let repeated = [0u64,0];
+    let contradiction = fit(&repeated,&narrow,&labels,8,general_search::SIZE,&mut error);
+    match contradiction { Some(_) => { return None; }, None => {}, }
+    assert error == forest::CONFLICT;
+    Some(())
+}
+
+#[test]
+fn unsupported_numeric_width_and_malformed_observations() uses alloc {
+    assert widths_and_errors() == Some(());
+}

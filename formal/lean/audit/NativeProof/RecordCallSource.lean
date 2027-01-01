@@ -1,4 +1,4 @@
--- Generated from records.rs by record_calls.py.
+-- Generated from application in np_records.mkt.
 namespace NativeProof.RecordCall
 
 def checkHead : Bool := true

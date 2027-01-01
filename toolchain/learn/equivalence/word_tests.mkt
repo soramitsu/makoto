@@ -1,0 +1,171 @@
+use bdd::Bdd;
+use word::Computed;
+use word::Word;
+
+// Evaluate every root, including the low result bits on faulting inputs.
+fn check(b: &Bdd, got: &Computed, inputs: &[u8], width: usize, signed: bool,
+         raw: u128, overflow: bool) {
+    assert got.word.width == width && got.word.signed == signed;
+    for i in 0usize..width {
+        let expected = ((raw >> (i as u32)) & 1) as usize;
+        assert bdd::evaluate(&b,got.word.bits[i],&inputs) == expected;
+    }
+    let flag = if overflow { 1usize } else { 0usize };
+    assert bdd::evaluate(&b,got.fault,&inputs) == flag;
+}
+
+fn value(byte: u8, signed: bool) -> i128 {
+    let n = byte as i128;
+    if signed && n >= 128 { n-256 } else { n }
+}
+
+fn outside(n: i128, signed: bool) -> bool {
+    if signed { n < -128 || n > 127 } else { n < 0 || n > 255 }
+}
+
+fn exact(op: usize, a: i128, c: i128) -> i128 {
+    if op == word::ADD || op == word::ADD_WRAP { return a+c; }
+    if op == word::SUB || op == word::SUB_WRAP { return a-c; }
+    if op == word::BIT_AND { return ((a as% u8) & (c as% u8)) as i128; }
+    if op == word::BIT_OR { return ((a as% u8) | (c as% u8)) as i128; }
+    if op == word::BIT_XOR { return ((a as% u8) ^ (c as% u8)) as i128; }
+    let yes = (op == word::EQ && a == c) || (op == word::NE && a != c)
+        || (op == word::LT && a < c) || (op == word::LE && a <= c)
+        || (op == word::GT && a > c) || (op == word::GE && a >= c);
+    if yes { 1 } else { 0 }
+}
+
+fn sweep(signed: bool) -> Option<()> uses alloc {
+    let mut b = bdd::new();
+    let x = word::input(&mut b,0,8,signed)?;
+    let y = word::input(&mut b,1,8,signed)?;
+    for op in word::ADD..word::GE+1 {
+        let checked = op == word::ADD || op == word::SUB;
+        let wrapped = op == word::ADD_WRAP || op == word::SUB_WRAP;
+        if !checked && !wrapped && op < word::BIT_AND { continue; }
+        let comparison = op >= word::EQ;
+        let width = if comparison { 1usize } else { 8usize };
+        let got = word::binary(&mut b,op,&x,&y)?;
+        for i in 0usize..256 {
+            let a = value(i as u8,signed);
+            for j in 0usize..256 {
+                let pair = [i as u8,j as u8];
+                let expected = exact(op,a,value(j as u8,signed));
+                check(&b,&got,&pair,width,signed && !comparison,expected as% u128,
+                      checked && outside(expected,signed));
+            }
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn checked_byte_operators_match_the_entire_signed_and_unsigned_domains() uses alloc {
+    assert sweep(false) == Some(());
+    assert sweep(true) == Some(());
+}
+
+fn intermediates(signed: bool) -> Option<()> uses alloc {
+    let mut b = bdd::new();
+    let x = word::input(&mut b,0,8,signed)?;
+    let factor = word::constant(253,8,signed)?;
+    let product = word::binary(&mut b,word::MUL,&x,&factor)?;
+    let wrapped = word::binary(&mut b,word::MUL_WRAP,&x,&factor)?;
+    let negative = word::unary(&mut b,word::NEG,&x)?;
+    let complement = word::unary(&mut b,word::BIT_NOT,&x)?;
+    let wide = word::cast(&mut b,&x,16,true,false)?;
+    let changed = word::cast(&mut b,&x,8,!signed,false)?;
+    let raw = word::cast(&mut b,&x,8,!signed,true)?;
+    for i in 0usize..256 {
+        let input = [i as u8];
+        let a = value(i as u8,signed);
+        let p = a * value(253,signed);
+        check(&b,&product,&input,8,signed,p as% u128,outside(p,signed));
+        check(&b,&wrapped,&input,8,signed,p as% u128,false);
+        check(&b,&negative,&input,8,signed,(-a) as% u128,outside(-a,signed));
+        check(&b,&complement,&input,8,signed,(255-i) as u128,false);
+        check(&b,&wide,&input,16,true,a as% u128,false);
+        check(&b,&changed,&input,8,!signed,i as u128,outside(a,!signed));
+        check(&b,&raw,&input,8,!signed,i as u128,false);
+    }
+    for k in 0usize..8 {
+        let count = word::constant(k as u128,32,false)?;
+        let left = word::binary(&mut b,word::SHL,&x,&count)?;
+        let low = word::binary(&mut b,word::SHL_WRAP,&x,&count)?;
+        let right = word::binary(&mut b,word::SHR,&x,&count)?;
+        for i in 0usize..256 {
+            let input = [i as u8];
+            let a = value(i as u8,signed);
+            let scaled = a * (1i128 << (k as u32));
+            check(&b,&left,&input,8,signed,scaled as% u128,outside(scaled,signed));
+            check(&b,&low,&input,8,signed,scaled as% u128,false);
+            check(&b,&right,&input,8,signed,(a >> (k as u32)) as% u128,false);
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn checked_and_wrapping_intermediates_match_exact_arithmetic() uses alloc {
+    assert intermediates(false) == Some(());
+    assert intermediates(true) == Some(());
+}
+
+fn boundaries() -> Option<()> uses alloc {
+    let mut b = bdd::new();
+    let flag = word::input(&mut b,0,1,false)?;
+    let inverse = word::unary(&mut b,word::NOT,&flag)?;
+    let zero = [0u8];
+    let one = [1u8];
+    check(&b,&inverse,&zero,1,false,1,false);
+    check(&b,&inverse,&one,1,false,0,false);
+    let min = word::literal(b"-170141183460469231731687303715884105728",128,true)?;
+    let max = word::literal(b"340282366920938463463374607431768211455",128,false)?;
+    let two = word::constant(2,128,false)?;
+    let count = word::constant(127,32,false)?;
+    let doubled = word::binary(&mut b,word::MUL,&max,&two)?;
+    let negated = word::unary(&mut b,word::NEG,&min)?;
+    let right = word::binary(&mut b,word::SHR,&min,&count)?;
+    let left = word::binary(&mut b,word::SHL,&max,&count)?;
+    check(&b,&doubled,&zero,128,false,u128::MAX-1,true);
+    check(&b,&negated,&zero,128,true,1u128 << 127,true);
+    check(&b,&right,&zero,128,true,u128::MAX,false);
+    check(&b,&left,&zero,128,false,1u128 << 127,true);
+    Some(())
+}
+
+#[test]
+fn boolean_and_full_width_literals_keep_their_extreme_bits() uses alloc {
+    assert boundaries() == Some(());
+}
+
+fn invalid(w: Option<Word>) -> bool { match w { Some(_) => false, None => true } }
+fn refused(c: Option<Computed>) -> bool { match c { Some(_) => false, None => true } }
+
+fn refusals() -> Option<()> uses alloc {
+    let mut b = bdd::new();
+    assert invalid(word::input(&mut b,0,0,false));
+    assert invalid(word::constant(1,1,true));
+    assert invalid(word::constant(256,8,false));
+    assert invalid(word::constant(0,129,false));
+    assert invalid(word::literal(b"-129",8,true));
+    assert invalid(word::literal(b"128",8,true));
+    assert invalid(word::literal(b"-1",8,false));
+    let x = word::input(&mut b,0,8,false)?;
+    let y = word::input(&mut b,1,8,true)?;
+    let count = word::constant(8,32,false)?;
+    assert refused(word::binary(&mut b,word::SHL,&x,&x));
+    assert refused(word::binary(&mut b,word::SHL_WRAP,&x,&count));
+    assert refused(word::binary(&mut b,word::SHR,&x,&count));
+    assert refused(word::binary(&mut b,word::ADD,&x,&y));
+    assert refused(word::binary(&mut b,word::EQ,&x,&count));
+    assert refused(word::binary(&mut b,word::DIV,&x,&x));
+    assert refused(word::binary(&mut b,word::REM,&x,&x));
+    assert refused(word::cast(&mut b,&x,256,false,true));
+    Some(())
+}
+
+#[test]
+fn unsupported_words_and_shift_counts_remain_unresolved() uses alloc {
+    assert refusals() == Some(());
+}

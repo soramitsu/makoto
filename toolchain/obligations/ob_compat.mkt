@@ -176,7 +176,7 @@ pub fn is_preservation(k: u64) -> bool { k == R_PRECONDITION || k == R_OUTCOME |
 // its owner and its name as strings of the comparison program.
 const MOD: usize = 4;
 
-pub struct Part { p: Image, types: u64, specs: u64, modules: Vec<u64> }
+pub struct Part { pub p: Image, types: u64, specs: u64, modules: Vec<u64> }
 
 // The rules of the schema where a copy differs from its source.
 struct Kinds { ty: usize, variant: usize, record: usize, call: usize, qname: usize, span: usize }
@@ -214,9 +214,12 @@ fn inner(ty: Type) -> Type { Type { id: ty.id, wrappers: ty.wrappers >> 2 } }
 // Copy a value of type `ty` from one side into the comparison program. Types
 // and specification functions get their new numbers, modules their new names
 // and every span becomes the dummy span.
+fn rule_at(s: &Layout, id: usize) -> wire::Rule { s.rules[id] }
+fn slot_at(s: &Layout, id: usize) -> wire::Slot { s.slots[id] }
+
 fn carry(c: &Schema, part: &Part, ty: Type, v: u64, into: &mut Image, fuel: usize) -> Option<u64> uses alloc decreases fuel {
     if fuel == 0 { return None; }
-    let r = c.s.rules[ty.id];
+    let r = rule_at(&c.s,ty.id);
     if (ty.wrappers & 3) == wire::OPTIONAL {
         if v == 0 { return Some(0); }
         let x = carry(&c,&part,inner(ty),v-1,&mut into,fuel-1)?;
@@ -239,7 +242,7 @@ fn carry(c: &Schema, part: &Part, ty: Type, v: u64, into: &mut Image, fuel: usiz
         let k = tag(&part.p,v);
         let base = image::block(&mut into,2)?;
         into.cells[base] = k;
-        let slot = c.s.slots[r.first+(k as usize)];
+        let slot = slot_at(&c.s,r.first+(k as usize));
         if slot.id == 0 { return Some(base as u64); }
         let mut x = payload(&part.p,v);
         if ty.id == c.k.ty && (k == TY_STRUCT || k == TY_ENUM || k == TY_REFINED) { x += part.types; }
@@ -261,7 +264,7 @@ fn carry(c: &Schema, part: &Part, ty: Type, v: u64, into: &mut Image, fuel: usiz
             if id == 0 { return None; }
             x = id-1;
         }
-        else { x = carry(&c,&part,wire::child(c.s.slots[i]),own,&mut into,fuel-1)?; }
+        else { x = carry(&c,&part,wire::child(slot_at(&c.s,i)),own,&mut into,fuel-1)?; }
         into.cells[base+at] = x;
     }
     Some(base as u64)
@@ -271,14 +274,32 @@ const DEPTH: usize = 512;
 // One field of a record, copied.
 fn carry_field(c: &Schema, part: &Part, rule: &[u8], v: u64, field: usize, into: &mut Image) -> Option<u64> uses alloc {
     let ty = wire::named(&c.s,&rule)?;
-    let slot = c.s.slots[c.s.rules[ty.id].first+field];
+    let r = rule_at(&c.s,ty.id);
+    let slot = slot_at(&c.s,r.first+field);
     carry(&c,&part,wire::child(slot),get(&part.p,v,field),&mut into,DEPTH)
 }
 
 // The program with only the function `main`, as the reference builds it.
 fn empty_program() -> Vec<u8> uses alloc {
     let mut out: Vec<u8> = vec_new();
-    cat(&mut out,b"@EMPTY@");
+    cat(&mut out,b"{\"consts\":[],\"entry\":5,\"examples\":[],\"files\":[\"src/main.mkt\"],\"fns\":[{\"body\":null,\"decreases\":[],\"effects\":[\"Io\"],\"ensures\":[],");
+    cat(&mut out,b"\"intrinsic\":\"PrintInt\",\"locals\":[{\"ghost\":false,\"mutable\":false,\"origin\":{\"Source\":{\"name\":\"x\",\"shadow\":0}},\"span\":{\"file\":429");
+    cat(&mut out,b"4967295,\"hi\":0,\"lo\":0},\"ty\":{\"Int\":\"I64\"}}],\"name\":{\"module\":\"@builtin\",\"name\":\"print_int\"},\"params\":[{\"local\":0,\"mode\":\"Va");
+    cat(&mut out,b"lue\"}],\"public\":true,\"requires\":[],\"ret\":\"Unit\",\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0},\"test\":false},{\"body\":null,\"decreases\"");
+    cat(&mut out,b":[],\"effects\":[\"Io\"],\"ensures\":[],\"intrinsic\":\"PrintUint\",\"locals\":[{\"ghost\":false,\"mutable\":false,\"origin\":{\"Source\":{\"name\":\"");
+    cat(&mut out,b"x\",\"shadow\":0}},\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0},\"ty\":{\"Int\":\"U64\"}}],\"name\":{\"module\":\"@builtin\",\"name\":\"print_uint");
+    cat(&mut out,b"\"},\"params\":[{\"local\":0,\"mode\":\"Value\"}],\"public\":true,\"requires\":[],\"ret\":\"Unit\",\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0},\"");
+    cat(&mut out,b"test\":false},{\"body\":null,\"decreases\":[],\"effects\":[\"Io\"],\"ensures\":[],\"intrinsic\":\"PrintBool\",\"locals\":[{\"ghost\":false,\"mutable\"");
+    cat(&mut out,b":false,\"origin\":{\"Source\":{\"name\":\"x\",\"shadow\":0}},\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0},\"ty\":\"Bool\"}],\"name\":{\"module\":");
+    cat(&mut out,b"\"@builtin\",\"name\":\"print_bool\"},\"params\":[{\"local\":0,\"mode\":\"Value\"}],\"public\":true,\"requires\":[],\"ret\":\"Unit\",\"span\":{\"file");
+    cat(&mut out,b"\":4294967295,\"hi\":0,\"lo\":0},\"test\":false},{\"body\":null,\"decreases\":[],\"effects\":[\"Io\"],\"ensures\":[],\"intrinsic\":\"PrintStr\",\"loca");
+    cat(&mut out,b"ls\":[],\"name\":{\"module\":\"@builtin\",\"name\":\"print_str\"},\"params\":[],\"public\":true,\"requires\":[],\"ret\":\"Unit\",\"span\":{\"file\":42");
+    cat(&mut out,b"94967295,\"hi\":0,\"lo\":0},\"test\":false},{\"body\":null,\"decreases\":[],\"effects\":[\"Io\"],\"ensures\":[],\"intrinsic\":\"Println\",\"locals\":[");
+    cat(&mut out,b"],\"name\":{\"module\":\"@builtin\",\"name\":\"println\"},\"params\":[],\"public\":true,\"requires\":[],\"ret\":\"Unit\",\"span\":{\"file\":4294967295");
+    cat(&mut out,b",\"hi\":0,\"lo\":0},\"test\":false},{\"body\":[{\"kind\":{\"Return\":{\"value\":null}},\"site\":0,\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0}}],");
+    cat(&mut out,b"\"decreases\":[],\"effects\":[],\"ensures\":[],\"intrinsic\":null,\"locals\":[],\"name\":{\"module\":\"main\",\"name\":\"main\"},\"params\":[],\"publi");
+    cat(&mut out,b"c\":false,\"requires\":[],\"ret\":\"Unit\",\"span\":{\"file\":4294967295,\"hi\":0,\"lo\":0},\"test\":false}],\"lemmas\":[],\"package\":\"compat\",\"sp");
+    cat(&mut out,b"ec_fns\":[],\"types\":[]}");
     out
 }
 
@@ -415,8 +436,8 @@ fn put_list(w: &mut World, field: usize, items: &[u64]) -> Option<()> uses alloc
 // the same place in `goals`.
 pub struct Context {
     pub w: World,
-    older: Part,
-    newer: Part,
+    pub older: Part,
+    pub newer: Part,
     schema: Schema,
     pub goals: Obligations,
     pub entries: Vec<u64>,
@@ -550,8 +571,10 @@ fn same_name(c: &Context, a: u64, b: u64) -> bool {
     let s = module_row(&c,get(&c.w.p,y,QNAME_MODULE));
     get(&c.w.p,x,QNAME_NAME) == get(&c.w.p,y,QNAME_NAME) && r.good && s.good && r.owner == s.owner && r.module == s.module
 }
-// The nominal type of a value in a certificate: OWNER/MODULE::NAME.
+// The nominal type of a value in a certificate: OWNER/MODULE::NAME. No type
+// of the program has an empty one.
 pub fn qualified_type(c: &Context, id: u64) -> Vec<u8> uses alloc {
+    if id as usize >= len(&c.w.p,get(&c.w.p,c.w.p.root,PROGRAM_TYPES)) { return vec_new(); }
     let q = type_qname(&c.w.p,id);
     let r = module_row(&c,get(&c.w.p,q,QNAME_MODULE));
     let mut out = text_at(&c.w.p,r.owner);
@@ -639,7 +662,7 @@ fn corresponds(c: &mut Context, a: u64, b: u64, fuel: usize) -> Option<()> uses 
     wrong(&mut c.w,b"source types have no established cross-version correspondence")
 }
 
-fn transported(c: &mut Context, from: u64, to: u64, v: u64) -> Option<u64> uses alloc {
+pub fn transported(c: &mut Context, from: u64, to: u64, v: u64) -> Option<u64> uses alloc {
     corresponds(&mut c,from,to,DEPTH)?;
     convert(&mut c.w,from,to,v,DEPTH)
 }
@@ -751,7 +774,8 @@ fn membership_part(w: &mut World, ty: u64, v: u64, depth: u64, defined: bool, fu
             let label = field_name(&mut w,x,i,0)?;
             let ft = get(&w.p,item(&w.p,fs,i),FIELDDEF_TY);
             let one = ob_term::proj(v,label,&mut w.t);
-            push(&mut parts,membership_part(&mut w,ft,one,depth,defined,fuel-1)?);
+            let made = membership_part(&mut w,ft,one,depth,defined,fuel-1)?;
+            push(&mut parts,made);
         }
         return Some(conj(&parts,&mut w.t));
     }
@@ -931,7 +955,8 @@ fn conjunction(w: &mut World, out: &mut Pending, st: &mut Frame, c: &Contract, e
     for j in 0usize..len(&w.p,c.gives) {
         let s = get(&w.p,item(&w.p,c.gives,j),CLAUSE_PROP);
         clause_defined(&mut w,&mut out,&mut st,c.locals,&e,s,&terms,rule,class)?;
-        push(&mut terms,clause_term(&mut w,&e,s)?);
+        let made = clause_term(&mut w,&e,s)?;
+        push(&mut terms,made);
     }
     Some(conj(&terms,&mut w.t))
 }
@@ -1001,7 +1026,8 @@ fn entries(c: &mut Context, out: &mut Pending, a: &Contract, b: &Contract, class
         let from = param_type(&c.w,&a,i);
         let to = param_type(&c.w,&b,i);
         let x = open_value(&mut c.w,&mut st,from,OLD,ENTRY,i)?;
-        push(&mut after,transported(&mut c,from,to,x)?);
+        let made = transported(&mut c,from,to,x)?;
+        push(&mut after,made);
         push(&mut before,x);
     }
     let ae = scope_of(&mut c.w,&a,&before);
@@ -1160,13 +1186,15 @@ fn observation(c: &mut Context, out: &mut Pending, x: u64, a: &Contract, b: &Con
         clause_defined(&mut c.w,&mut out,&mut st,0,&closed,s,&none,R_DEFINED,class)?;
         let mut own = scope_copy(&mut c.w,&closed);
         let v = ob_render::datum(&mut c.w,&mut own,s)?;
-        push(&mut args,transported(&mut c,from,to,v)?);
+        let made = transported(&mut c,from,to,v)?;
+        push(&mut args,made);
         let last = get(&c.w.p,one,EXAMPLEARG_AFTER);
         if last != 0 {
             clause_defined(&mut c.w,&mut out,&mut st,0,&closed,last-1,&none,R_DEFINED,class)?;
             let y = ob_render::datum(&mut c.w,&mut own,last-1)?;
             push(&mut finals,b.params[i]);
-            push(&mut finals,transported(&mut c,from,to,y)?);
+            let last_moved = transported(&mut c,from,to,y)?;
+            push(&mut finals,last_moved);
         }
     }
     let pre = scope_of(&mut c.w,&b,&args);

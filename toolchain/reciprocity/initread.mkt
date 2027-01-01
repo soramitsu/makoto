@@ -23,7 +23,7 @@ use cpattern::hygiene;
 
 struct Init {
     bucket_start: usize, bucket_value: usize, data_start: usize, data_value: usize,
-    strict: bool, post: bool, stride: usize,
+    strict: bool, post: bool, stride: usize, fresh: usize,
 }
 // All numbered references must name the same initializer, including
 // the separate call in the generated tests. Count top-level mentions
@@ -116,15 +116,18 @@ fn initialize(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Init) -> Option<()>
 // Recognize the uninterrupted construction at outer depth in Xrun.
 // The call must take the address of this very record. No second call
 // or preprocessor branch is allowed anywhere in that function.
-fn construction(s: &[u8], p: &mut Scan, n: &mut Names) -> bool {
-    eat(&s,&mut p,&mut n,b"Rarena D31 = (Rarena){0}; m_slots D32 = {0}; T31.field_data = T32;")
-        && eat(&s,&mut p,&mut n,b"m_slots D33 = {0}; T31.field_buckets = T33; m_slots D34 = {0}; T31.field_rules = T34;")
-        && eat(&s,&mut p,&mut n,b"m_usize D35 = 0ULL; T31.field_fresh = T35; m_usize D36 = 200000000ULL; T31.field_budget = T36;")
-        && eat(&s,&mut p,&mut n,b"m_usize D37 = 0ULL; T31.field_want = T37; m_usize D38 = 0ULL; T31.field_got = T38;")
-        && eat(&s,&mut p,&mut n,b"m_usize D39 = 0ULL; T31.field_site = T39; Rarena v_a = T31; Rarena *D40 = &v_a;")
-        && eat(&s,&mut p,&mut n,b"m_opt_unit D41 = Xinitialize(T40);")
+fn construction(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Init) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena D31 = (Rarena){0}; m_slots D32 = {0}; T31.field_data = T32;")
+        || !eat(&s,&mut p,&mut n,b"m_slots D33 = {0}; T31.field_buckets = T33; m_slots D34 = {0}; T31.field_rules = T34;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D35 =") { return None; }
+    r.fresh = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; T31.field_fresh = T35; m_usize D36 = 200000000ULL; T31.field_budget = T36;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D37 = 0ULL; T31.field_want = T37; m_usize D38 = 0ULL; T31.field_got = T38;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D39 = 0ULL; T31.field_site = T39; Rarena v_a = T31; Rarena *D40 = &v_a;")
+        || !eat(&s,&mut p,&mut n,b"m_opt_unit D41 = Xinitialize(T40);") { return None; }
+    Some(())
 }
-fn caller(s: &[u8], n: &mut Names, a: &mut Spans, after: usize) -> Option<()> {
+fn caller(s: &[u8], n: &mut Names, a: &mut Spans, after: usize, r: &mut Init) -> Option<()> {
     for k in 0usize..240 { n.end[k] = 0; }
     let run = once(&s,&mut n,&mut a,b"m_u8 Xrun(m_slice v_s,m_bool v_cert){")?;
     if run <= after { return None; }
@@ -137,7 +140,7 @@ fn caller(s: &[u8], n: &mut Names, a: &mut Spans, after: usize) -> Option<()> {
         if s[i] == 35 || function(&s[i..p.at],b"_initialize") { return None; }
         if !found && depth == 1 && boundary && agree(&s,&mut n,i,p.at,b"Rarena") {
             p.at = i;
-            if !construction(&s,&mut p,&mut n) { return None; }
+            construction(&s,&mut p,&mut n,&mut r)?;
             keep(&mut a,i,p.at)?;
             found = true;
         } else {
@@ -165,7 +168,7 @@ fn read(s: &[u8], r: &mut Init) -> Option<()> {
     runtime(&s,&mut n,&mut a,&mut r)?;
     for k in 0usize..a.count { if a.to[k] > body { return None; } }
     keep(&mut a,body,p.at)?;
-    caller(&s,&mut n,&mut a,p.at)?;
+    caller(&s,&mut n,&mut a,p.at,&mut r)?;
     hygiene(&s,&mut n,&a)
 }
 
@@ -187,7 +190,24 @@ fn emit(r: &Init) uses io {
     if r.post { print_str("(fn i BiI i))\n"); } else { print_str("BiS)\n"); }
     value(b"Stride",r.stride);
 }
-fn main() -> u8 uses io, alloc {
+// Success passes the heap from construction through both reservations,
+// then both loops. The loop counts and values share driver-fill's
+// projection, checked against the same C translation unit.
+fn stores(r: &Init) uses io {
+    value(b"Fresh",r.fresh);
+    print_str("(def ZnProgram (-> RwAddr CxMux BiI BiI BiI PdUnary PdUnary PdUnary PdUnary BiI BiI BiI BiI RwAddr RwAddr RwAddr RwAddr RwAddr Prop)\n");
+    print_str("  (fn word RwAddr pick CxMux slot BiI L BiI limit BiI B PdUnary D PdUnary ptr PdUnary A PdUnary\n");
+    print_str("      bc BiI bn BiI dc BiI dn BiI pre RwAddr H RwAddr J RwAddr K RwAddr G RwAddr\n");
+    print_str("    (DdFour (ZlReserve B ptr pick (CxPut pick pre slot (word IaFresh)) H BiZ L BiZ limit bc)\n");
+    print_str("            (ZlReserve D A pick H J BiZ IaStride BiZ limit dc)\n");
+    print_str("            (ZnFill word ptr pick IaBucketStart IaBucketValue L bc J bn K)\n");
+    print_str("            (ZnFill word A pick IaDataStart IaDataValue IaStride dc K dn G))))\n");
+}
+fn main() -> u8 uses io, alloc, env {
+    let mut option = [0u8;16];
+    let len = os_arg(1,&mut option);
+    let physical = len == 6 && same(&option[0..6],b"stores");
+    if (!physical && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -199,9 +219,16 @@ fn main() -> u8 uses io, alloc {
         }
     }
     let mut r = Init { bucket_start: 0, bucket_value: 0, data_start: 0, data_value: 0,
-        strict: false, post: false, stride: 0 };
+        strict: false, post: false, stride: 0, fresh: 0 };
     if read(&s,&mut r) == None { return 1; }
-    emit(&r);
+    if physical {
+        if !r.strict || !r.post || r.bucket_start != 0 || r.bucket_value != 0
+            || r.data_start != 0 || r.data_value != 0 { return 1; }
+        stores(&r);
+    } else {
+        if r.fresh != 0 { return 1; }
+        emit(&r);
+    }
     0
 }
 

@@ -1,0 +1,135 @@
+use cert_text::List;
+use lex_request::Request;
+use std::bytes::equal;
+
+// Only the fixtures below are space-separated. The package driver supplies
+// whole arguments, so paths containing spaces need no special treatment.
+fn words(text: &[u8]) -> List uses alloc {
+    let mut args = cert_text::list();
+    let mut start = 0usize;
+    for i in 0usize..text.len()+1 {
+        if i == text.len() || text[i] == 32 {
+            if i > start { cert_text::push(&mut args,&text[start..i]); }
+            start = i+1;
+        }
+    }
+    args
+}
+
+fn accepted(args: &List) -> Option<Request> uses alloc {
+    let mut error = cert_text::copy(b"old diagnostic");
+    let q = lex_request::parse(&args,&mut error)?;
+    assert error.len() == 0;
+    Some(q)
+}
+
+fn budgets() -> Option<()> uses alloc {
+    let mut args = words(b"--item m::f --max-error");
+    let huge = [57u8;4000];
+    cert_text::push(&mut args,&huge);
+    let teacher = accepted(&args)?;
+    // Four thousand nines are 10^4000 - 1, independently of the parser's
+    // grouping of decimal digits.
+    let mut power = 1BigInt;
+    for i in 0usize..125 { power = power*10; }
+    for i in 0usize..5 { power = power*power; }
+    assert teacher.max_error == power-1;
+    assert equal(&teacher.item,b"m::f") && teacher.examples.len() == 0;
+    assert teacher.implicit_target && equal(&teacher.target,b"m::f_learned");
+    let data = words(b"--examples rows.json");
+    let table = accepted(&data)?;
+    assert table.max_error == 0 && table.family == options::AUTO && !table.accurate;
+    assert table.item.len() == 0 && equal(&table.examples,b"rows.json");
+    assert table.implicit_target && equal(&table.target,b"model::predict");
+    assert table.samples == None && table.probes == None;
+    assert table.inputs.len() == 0 && table.bounds.len() == 0 && table.out.len() == 0;
+    Some(())
+}
+
+#[test]
+fn budgets_have_any_size_and_default_to_exact() uses alloc {
+    assert budgets() == Some(());
+}
+
+fn rejected(args: &List, expected: &[u8]) uses alloc {
+    let mut error: Vec<u8> = vec_new();
+    match lex_request::parse(&args,&mut error) {
+        Some(_) => { assert false; },
+        None => { assert equal(&error,&expected); },
+    }
+}
+
+fn bad(text: &[u8], expected: &[u8]) uses alloc {
+    let args = words(&text);
+    rejected(&args,&expected);
+}
+
+#[test]
+fn incompatible_flags_are_rejected() uses alloc {
+    let source = b"learn requires exactly one of --item MODULE::FN and --examples FILE";
+    bad(b"",&source);
+    bad(b"--item m::f --examples rows.json",&source);
+    let number = b"--max-error takes a nonnegative decimal integer";
+    bad(b"--item m::f --max-error -1",&number);
+    bad(b"--item m::f --max-error 1.5",&number);
+    bad(b"--item m::f --max-error 1 --max-error 1",b"unexpected or repeated exact learn option `--max-error`");
+    bad(b"--item m::f --architecture deep",b"exact learning supports --architecture auto, constant, affine, polynomial, piecewise, tree, relu or table");
+    bad(b"--item m::f --samples 1",b"--samples takes 2..=65536");
+    let inputs = b"choose --inputs or generated samples with --samples and --bounds";
+    bad(b"--item m::f --samples 4 --inputs rows.json",&inputs);
+    bad(b"--item m::f --bounds [[0,1]] --inputs rows.json",&inputs);
+    bad(b"--item m::f --selection native",b"unexpected or repeated exact learn option `--selection`");
+    bad(b"--item m::f --keys keys.json",b"unexpected or repeated exact learn option `--keys`");
+    bad(b"--item m::f --out",b"expected a value after `--out`");
+    let teacher = b"--examples has no function to query with --samples, --inputs, --bounds or --probes";
+    bad(b"--examples rows.json --samples 4",&teacher);
+    bad(b"--examples rows.json --probes 4",&teacher);
+    bad(b"--examples rows.json --probes 0",&teacher);
+    bad(b"--examples rows.json --inputs extra",&teacher);
+    bad(b"--examples rows.json --bounds []",&teacher);
+}
+
+fn flags() -> Option<()> uses alloc {
+    let mut args = words(b"--as _m::f2 --item m1::_f --max-error +0010 --architecture tree --optimize accuracy --selection static --samples +2 --probes 0 --bounds [[0,1]] --out");
+    cert_text::push(&mut args,b"new model.mkt");
+    let q = accepted(&args)?;
+    assert !q.implicit_target && equal(&q.target,b"_m::f2") && equal(&q.item,b"m1::_f");
+    assert q.samples == Some(2usize) && q.probes == Some(0usize);
+    assert q.max_error == 10 && q.family == options::PIECEWISE && q.accurate;
+    assert equal(&q.bounds,b"[[0,1]]") && equal(&q.out,b"new model.mkt");
+    let supplied = words(b"--item m::f --inputs rows.json --probes 65536 --max-error -000 --architecture relu --optimize size");
+    let given = accepted(&supplied)?;
+    assert equal(&given.inputs,b"rows.json") && given.probes == Some(lex_request::MAX_SAMPLES);
+    assert given.family == options::PIECEWISE && !given.accurate && given.max_error == 0;
+    let families = words(b"auto constant affine polynomial piecewise table");
+    for i in 0usize..cert_text::entries(&families) {
+        let mut one = words(b"--item m::f --optimize latency --samples 65536 --architecture");
+        let name = cert_text::entry(&families,i);
+        cert_text::push(&mut one,&name);
+        let r = accepted(&one)?;
+        assert r.family == i && !r.accurate && r.samples == Some(lex_request::MAX_SAMPLES);
+    }
+    Some(())
+}
+
+#[test]
+fn qualified_targets_aliases_and_sample_boundaries() uses alloc {
+    assert flags() == Some(());
+    bad(b"--item 1m::f",b"expected MODULE::FN, got `1m::f`");
+    bad(b"--item m::f --as m::a::b",b"expected MODULE::FN, got `m::a::b`");
+    bad(b"--item m::f --as m::",b"expected MODULE::FN, got `m::`");
+    bad(b"--item m::f --samples 65537",b"--samples takes 2..=65536");
+    bad(b"--item m::f --probes 18446744073709551616",b"--probes takes 0..=65536");
+    bad(b"--item m::f --probes -0",b"--probes takes 0..=65536");
+    bad(b"--item m::f --selection static --selection static",b"unexpected or repeated exact learn option `--selection`");
+    bad(b"--item m::f --optimize fast",b"--optimize takes latency, accuracy or size");
+    let number = b"--max-error takes a nonnegative decimal integer";
+    bad(b"--item m::f --max-error +",&number);
+    bad(b"--item m::f --max-error +-1",&number);
+    bad(b"--item m::f --max-error 1_0",&number);
+    bad(b"--item m::f --max-error 1234567890123456789x",&number);
+    bad(b"--item m::f --out --as a::b",b"expected a value after `--out`");
+    let mut empty = words(b"--item m::f --out");
+    cert_text::push(&mut empty,b"");
+    rejected(&empty,b"expected a value after `--out`");
+}

@@ -16,8 +16,19 @@ mkdir -p "$(dirname "$out")"
 mkdir "$out"
 src=$out/overlay
 mkdir "$src"
-cp -pL "$installed" "$out/kamotsu"
-trap 'rm -f "$out/kamotsu" "$out/seed"' EXIT
+# kamotsu starts the programs in libexec beside its directory.
+mkdir -p "$out/compiler/bin"
+trap 'rm -rf "$out/compiler" "$out/seed"' EXIT
+cp -pL "$installed" "$out/compiler/bin/kamotsu"
+while [ -L "$installed" ]; do
+    next=$(readlink "$installed")
+    case $next in /*) installed=$next ;; *) installed=$(dirname "$installed")/$next ;; esac
+done
+home=$(CDPATH='' cd "$(dirname "$installed")/.." && pwd -P)
+if [ -d "$home/libexec/makoto" ]; then
+    mkdir "$out/compiler/libexec"
+    cp -R "$home/libexec/makoto" "$out/compiler/libexec/"
+fi
 trap 'exit 1' HUP INT TERM
 cp -pL "$seed" "$out/seed"
 cp "$here/../crates/kamotsu/src/native_proof/kernel.mkt" "$out/original.mkt"
@@ -53,17 +64,49 @@ echo 'Removing proof clauses restored the original kernel source.'
 
 # Build a comparison executable from the exact unannotated source. This is
 # an execution control only. Native releases below use the annotated copy.
+limbs='    // Reject the first non-limb before adding a carry to it.'
 for variant in original annotated; do
     kernel=$out/original.mkt
     if [ "$variant" = annotated ]; then kernel=$src/kernel.mkt; fi
     [ "$(tail -n 1 "$kernel")" = 'fn main() {}' ]
     sed '$d' "$kernel" > "$out/$variant-tests.mkt"
-    cat "$here/tests/kernel.mkt" >> "$out/$variant-tests.mkt"
+    if [ "$variant" = original ]; then cat "$here/tests/kernel.mkt"
+    else
+        # These cases give digits above 32 bits, which the added clauses of
+        # the annotated kernel forbid. Its refusals follow below.
+        awk -v mark="$limbs" '$0 == mark {skip = 1; seen += 1}
+            !skip || /^ *let mut digits/ {print}
+            skip && /return 17;/ {skip = 0; ended += 1}
+            END {if (seen != 1 || ended != 1) exit 1}' "$here/tests/kernel.mkt"
+    fi >> "$out/$variant-tests.mkt"
     "$out/seed" < "$out/$variant-tests.mkt" > "$out/$variant-tests.c"
     "${CC:-cc}" -std=c11 -O2 -Werror=return-type "$out/$variant-tests.c" -o "$out/$variant-tests"
     "$out/$variant-tests"
     printf 'Passed the arithmetic cases for %s kernel.\n' "$variant"
 done
+# The annotated kernel checks its clauses when it runs. Digits outside 32
+# bits stop it before the call that the original kernel answers with false.
+for digits in '4294967296 0' '4294967295 18446744073709551615' '4294967295 0'; do
+    sed '$d' "$src/kernel.mkt" > "$out/clause.mkt"
+    cat >> "$out/clause.mkt" <<END
+fn main() -> u8 {
+    let mut digits: [u64; 7] = [0; 7];
+    digits[0] = ${digits% *}u64;
+    digits[1] = ${digits#* }u64;
+    if add_at(&mut digits, 0, 1) { return 0; }
+    return 1;
+}
+END
+    "$out/seed" < "$out/clause.mkt" > "$out/clause.c"
+    "${CC:-cc}" -std=c11 -O2 -Werror=return-type "$out/clause.c" -o "$out/clause"
+    status=0
+    "$out/clause" > "$out/clause.out" 2> "$out/clause.err" || status=$?
+    expected=101
+    if [ "$digits" = '4294967295 0' ]; then expected=0; fi
+    [ "$status" = "$expected" ] ||
+        { echo "The annotated kernel ended with $status for the digits $digits." >&2; exit 1; }
+done
+echo 'The annotated kernel refused both digits outside 32 bits and accepted the largest digit.'
 mkdir "$out/comparison"
 cp "$src/direct.mkt" "$out/comparison/main.mkt"
 cp "$src/branches.mkt" "$src/branches.spec.mkt" "$src/witness.mkt" "$src/witness.spec.mkt" "$out/comparison/"
@@ -86,7 +129,7 @@ for name in direct prove; do
     sed '$d' "$src/kernel.mkt" >> "$pkg/src/branches.mkt"
 done
 
-tool=$out/kamotsu
+tool=$out/compiler/bin/kamotsu
 for name in direct prove; do
     pkg=$out/$name
     release=$pkg/target/release/makoto_$name

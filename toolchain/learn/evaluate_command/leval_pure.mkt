@@ -1,0 +1,267 @@
+// Which functions can be evaluated. Everything that such a function reaches
+// is total and calls nothing outside the program.
+//
+// Interface
+//   function(p, name)      the index of MODULE::FN, NOWHERE without one
+//   measurable(p, fid)     whether its results can be observed: it is no
+//                          test, and it is pure, or it returns an owned
+//                          vector of bytes and has a vector model
+//   pure(p, fid)           no effects, tasks, scratch memory or intrinsics
+//   modeled(p, fid)        the closure has a vector model. It may allocate
+//                          and work on a local vector, and all its types and
+//                          lent constants are executable
+use core_types::append;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+
+pub const NOWHERE: usize = 18446744073709551615;
+// An owned row has one to eight bytes.
+const CHANNELS: u64 = 8;
+
+fn func(p: &Image, fid: u64) -> u64 { item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),fid as usize) }
+
+/// The name was read as MODULE::FN, so its first separator is the only one.
+pub fn function(p: &Image, name: &[u8]) -> usize {
+    let cut = std::bytes::find(&name,b"::",0);
+    if cut+2 > name.len() { return NOWHERE; }
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let q = get(&p,item(&p,fns,i),core_ids::FUNC_NAME);
+        if image::is_text(&p,get(&p,q,core_ids::QNAME_MODULE),&name[0..cut])
+            && image::is_text(&p,get(&p,q,core_ids::QNAME_NAME),&name[cut+2..name.len()]) { return i; }
+    }
+    NOWHERE
+}
+
+// What is reached, in the order in which it was found.
+struct Work { found: Vec<u64>, seen: Vec<u8> }
+
+fn work(p: &Image, field: usize) -> Work uses alloc {
+    let mut w = Work { found: vec_new(), seen: vec_new() };
+    for i in 0usize..len(&p,get(&p,p.root,field)) { cert_text::byte(&mut w.seen,0); }
+    w
+}
+
+fn reach(w: &mut Work, id: u64) uses alloc {
+    if w.seen[id as usize] != 0 { return; }
+    w.seen[id as usize] = 1;
+    append(&mut w.found,id);
+}
+
+// A call lends no scratch memory. Its target is reached as well.
+fn call(p: &Image, at: u64, fns: &mut Work) -> bool uses alloc {
+    let args = get(&p,at,core_ids::STMTCALL_ARGS);
+    for i in 0usize..len(&p,args) { if tag(&p,item(&p,args,i)) == core_ids::ARG_SCRATCH { return false; } }
+    let callee = get(&p,at,core_ids::STMTCALL_CALLEE);
+    if tag(&p,callee) != core_ids::CALLEE_FN { return false; }
+    reach(&mut fns,payload(&p,callee));
+    true
+}
+
+pub fn pure(p: &Image, root: usize) -> bool uses alloc {
+    let mut fns = work(&p,core_ids::PROGRAM_FNS);
+    reach(&mut fns,root as u64);
+    let mut at = 0usize;
+    while at < fns.found.len() {
+        let f = func(&p,fns.found[at]);
+        at += 1;
+        let body = get(&p,f,core_ids::FUNC_BODY);
+        if get(&p,f,core_ids::FUNC_TEST) != 0 || get(&p,f,core_ids::FUNC_PARTIAL) != 0 || body == 0
+            || get(&p,f,core_ids::FUNC_INTRINSIC) != 0 || len(&p,get(&p,f,core_ids::FUNC_EFFECTS)) != 0 { return false; }
+        let mut all: Vec<u64> = vec_new();
+        core_types::statements(&p,body-1,&mut all);
+        for i in 0usize..all.len() {
+            let kind = get(&p,all[i],core_ids::STMT_KIND);
+            let k = tag(&p,kind);
+            if k == core_ids::STMTKIND_SPAWN || k == core_ids::STMTKIND_WITHLOCK { return false; }
+            if k == core_ids::STMTKIND_CALL && !call(&p,payload(&p,kind),&mut fns) { return false; }
+        }
+    }
+    true
+}
+
+// ---- The vector model -------------------------------------------------------
+
+// A type that exists when the program runs. The named ones are reached.
+fn executable(p: &Image, ty: u64, types: &mut Work) -> bool uses alloc {
+    let mut at = ty;
+    loop_types(&p,&mut at);
+    let k = tag(&p,at);
+    if k == core_ids::TY_STRUCT || k == core_ids::TY_ENUM || k == core_ids::TY_REFINED {
+        reach(&mut types,payload(&p,at));
+        return true;
+    }
+    k == core_ids::TY_UNIT || k == core_ids::TY_BOOL || k == core_ids::TY_INT || k == core_ids::TY_BIGINT || k == core_ids::TY_BIGUINT
+}
+
+// The element inside arrays, slices, options, boxes, vectors and shared
+// values.
+fn loop_types(p: &Image, at: &mut u64) {
+    let mut k = tag(&p,at);
+    while k == core_ids::TY_ARRAY || k == core_ids::TY_SLICE || k == core_ids::TY_OPTION || k == core_ids::TY_BOX
+        || k == core_ids::TY_VEC || k == core_ids::TY_SHARED {
+        at = core_types::ty_child(&p,at);
+        k = tag(&p,at);
+    }
+}
+
+fn fields(p: &Image, list: u64, types: &mut Work) -> bool uses alloc {
+    for i in 0usize..len(&p,list) { if !executable(&p,get(&p,item(&p,list,i),core_ids::FIELDDEF_TY),&mut types) { return false; } }
+    true
+}
+
+fn definition(p: &Image, def: u64, types: &mut Work) -> bool uses alloc {
+    let body = payload(&p,def);
+    let k = tag(&p,def);
+    if k == core_ids::TYPEDEF_STRUCT { return fields(&p,get(&p,body,core_ids::STRUCTDEF_FIELDS),&mut types); }
+    if k == core_ids::TYPEDEF_REFINE { return executable(&p,get(&p,body,core_ids::REFINEDEF_BASE),&mut types); }
+    let lists = get(&p,body,core_ids::ENUMDEF_PAYLOADS);
+    for i in 0usize..len(&p,lists) {
+        let one = item(&p,lists,i);
+        for j in 0usize..len(&p,one) { if !executable(&p,item(&p,one,j),&mut types) { return false; } }
+    }
+    true
+}
+
+// The value of a constant names neither a specification function nor a
+// variable.
+fn literal(p: &Image, value: u64, types: &mut Work) -> bool uses alloc {
+    let mut nodes: Vec<u64> = vec_new();
+    core_types::spec_nodes(&p,value,&mut nodes);
+    for i in 0usize..nodes.len() {
+        if !executable(&p,get(&p,nodes[i],core_ids::SPEC_TY),&mut types) { return false; }
+        let kind = get(&p,nodes[i],core_ids::SPEC_KIND);
+        let k = tag(&p,kind);
+        if k == core_ids::SPECKIND_STRUCT { reach(&mut types,get(&p,payload(&p,kind),core_ids::SPECSTRUCT_0)); continue; }
+        if k == core_ids::SPECKIND_VARIANT { reach(&mut types,get(&p,payload(&p,kind),core_ids::SPECVARIANT_0)); continue; }
+        if k != core_ids::SPECKIND_INT && k != core_ids::SPECKIND_BOOL && k != core_ids::SPECKIND_UNIT
+            && k != core_ids::SPECKIND_NONE && k != core_ids::SPECKIND_SOME && k != core_ids::SPECKIND_COERCE
+            && k != core_ids::SPECKIND_REPEAT && k != core_ids::SPECKIND_ARRAY { return false; }
+    }
+    true
+}
+
+fn vector_operation(p: &Image, op: u64) -> bool {
+    if tag(&p,op) != core_ids::INTRINSIC_HEAP { return false; }
+    let k = payload(&p,op);
+    k == core_ids::HEAPOP_VECNEW || k == core_ids::HEAPOP_VECTRYRESERVE || k == core_ids::HEAPOP_VECPUSH
+        || k == core_ids::HEAPOP_VECEXTENDFROMSLICE || k == core_ids::HEAPOP_VECCAPACITY || k == core_ids::HEAPOP_VECTRUNCATE
+        || k == core_ids::HEAPOP_VECREVERSE || k == core_ids::HEAPOP_VECPOP
+}
+
+// The executable locals, the result and the kind of a function.
+fn signature(p: &Image, f: u64, types: &mut Work) -> bool uses alloc {
+    if get(&p,f,core_ids::FUNC_TEST) != 0 || get(&p,f,core_ids::FUNC_PARTIAL) != 0 { return false; }
+    let effects = get(&p,f,core_ids::FUNC_EFFECTS);
+    for i in 0usize..len(&p,effects) { if item(&p,effects,i) != core_ids::EFFECT_ALLOC { return false; } }
+    let locals = get(&p,f,core_ids::FUNC_LOCALS);
+    for i in 0usize..len(&p,locals) {
+        let one = item(&p,locals,i);
+        if get(&p,one,core_ids::LOCALDECL_GHOST) != 0 { continue; }
+        if !executable(&p,get(&p,one,core_ids::LOCALDECL_TY),&mut types) { return false; }
+    }
+    let op = get(&p,f,core_ids::FUNC_INTRINSIC);
+    let bodiless = get(&p,f,core_ids::FUNC_BODY) == 0;
+    if bodiless != (op != 0) || op != 0 && !vector_operation(&p,op-1) { return false; }
+    executable(&p,get(&p,f,core_ids::FUNC_RET),&mut types)
+}
+
+// The types that a value names and the constants that a call lends. The
+// loader has checked that no executable statement reads a ghost local.
+fn statement(p: &Image, kind: u64, fns: &mut Work, types: &mut Work, consts: &mut Work) -> bool uses alloc {
+    let k = tag(&p,kind);
+    let d = payload(&p,kind);
+    if k == core_ids::STMTKIND_SPAWN || k == core_ids::STMTKIND_WITHLOCK { return false; }
+    if k == core_ids::STMTKIND_LET {
+        let rv = get(&p,d,core_ids::STMTLET_RV);
+        if tag(&p,rv) == core_ids::RVALUE_STRUCT { reach(&mut types,get(&p,payload(&p,rv),core_ids::RVSTRUCT_TY)); }
+        if tag(&p,rv) == core_ids::RVALUE_VARIANT { reach(&mut types,get(&p,payload(&p,rv),core_ids::RVVARIANT_TY)); }
+    }
+    if k != core_ids::STMTKIND_CALL { return true; }
+    let args = get(&p,d,core_ids::STMTCALL_ARGS);
+    for i in 0usize..len(&p,args) {
+        let one = item(&p,args,i);
+        if tag(&p,one) == core_ids::ARG_CONST { reach(&mut consts,payload(&p,one)); }
+    }
+    call(&p,d,&mut fns)
+}
+
+pub fn modeled(p: &Image, root: usize) -> bool uses alloc {
+    let mut fns = work(&p,core_ids::PROGRAM_FNS);
+    let mut types = work(&p,core_ids::PROGRAM_TYPES);
+    let mut consts = work(&p,core_ids::PROGRAM_CONSTS);
+    reach(&mut fns,root as u64);
+    let mut at = 0usize;
+    while at < fns.found.len() {
+        let f = func(&p,fns.found[at]);
+        at += 1;
+        if !signature(&p,f,&mut types) { return false; }
+        let body = get(&p,f,core_ids::FUNC_BODY);
+        if body == 0 { continue; }
+        let mut all: Vec<u64> = vec_new();
+        core_types::statements(&p,body-1,&mut all);
+        for i in 0usize..all.len() {
+            if !statement(&p,get(&p,all[i],core_ids::STMT_KIND),&mut fns,&mut types,&mut consts) { return false; }
+        }
+    }
+    let table = get(&p,p.root,core_ids::PROGRAM_CONSTS);
+    for i in 0usize..consts.found.len() {
+        let one = item(&p,table,consts.found[i] as usize);
+        if !executable(&p,get(&p,one,core_ids::CONSTDEF_TY),&mut types) { return false; }
+        if !literal(&p,get(&p,one,core_ids::CONSTDEF_VALUE),&mut types) { return false; }
+    }
+    let mut next = 0usize;
+    while next < types.found.len() {
+        let def = core_types::type_def(&p,types.found[next]);
+        if !definition(&p,def,&mut types) { return false; }
+        next += 1;
+    }
+    true
+}
+
+fn named(p: &Image, name: u64, short: &[u8]) -> bool {
+    image::is_text(&p,get(&p,name,core_ids::QNAME_MODULE),b"prelude")
+        && (short.len() == 0 || image::is_text(&p,get(&p,name,core_ids::QNAME_NAME),&short))
+}
+
+// The type itself, or T of the prelude's Result<T, AllocError>. 0 for
+// another enumeration.
+fn owned(p: &Image, ty: u64) -> u64 {
+    if tag(&p,ty) != core_ids::TY_ENUM { return ty; }
+    let def = core_types::type_def(&p,payload(&p,ty));
+    if tag(&p,def) != core_ids::TYPEDEF_ENUM { return 0; }
+    let e = payload(&p,def);
+    let variants = get(&p,e,core_ids::ENUMDEF_VARIANTS);
+    if get(&p,e,core_ids::ENUMDEF_ORIGIN) != core_ids::TYPEORIGIN_INSTANCE+1 || !named(&p,get(&p,e,core_ids::ENUMDEF_NAME),b"")
+        || len(&p,variants) != 2 || !image::is_text(&p,item(&p,variants,0),b"Ok") || !image::is_text(&p,item(&p,variants,1),b"Err") { return 0; }
+    let good = core_types::payload_list(&p,e,0);
+    let bad = core_types::payload_list(&p,e,1);
+    if len(&p,good) != 1 || len(&p,bad) != 1 || tag(&p,item(&p,bad,0)) != core_ids::TY_STRUCT { return 0; }
+    let error = core_types::type_def(&p,payload(&p,item(&p,bad,0)));
+    if tag(&p,error) != core_ids::TYPEDEF_STRUCT { return 0; }
+    let s = payload(&p,error);
+    if !named(&p,get(&p,s,core_ids::STRUCTDEF_NAME),b"AllocError") || len(&p,get(&p,s,core_ids::STRUCTDEF_FIELDS)) != 0 { return 0; }
+    item(&p,good,0)
+}
+
+// Vec<u8> or Vec<[u8; N]> with N from 1 to 8.
+fn returns_bytes(p: &Image, ty: u64) -> bool {
+    let vector = owned(&p,ty);
+    if vector == 0 || tag(&p,vector) != core_ids::TY_VEC { return false; }
+    let row = payload(&p,vector);
+    if core_types::is_int(&p,row,core_ids::INTTY_U8) { return true; }
+    if tag(&p,row) != core_ids::TY_ARRAY || !core_types::is_int(&p,core_types::ty_child(&p,row),core_ids::INTTY_U8) { return false; }
+    let width = core_types::ty_ordinal(&p,row);
+    width >= 1 && width <= CHANNELS
+}
+
+pub fn measurable(p: &Image, fid: usize) -> bool uses alloc {
+    let f = func(&p,fid as u64);
+    if get(&p,f,core_ids::FUNC_TEST) != 0 { return false; }
+    if pure(&p,fid) { return true; }
+    returns_bytes(&p,get(&p,f,core_ids::FUNC_RET)) && modeled(&p,fid)
+}

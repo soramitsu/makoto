@@ -1,0 +1,350 @@
+// The inputs of a finite set, numbered from zero. The number of inputs is
+// known before any of them is made, and each has one number, so a loop over
+// the numbers meets every input once.
+//
+// A graph has columns of bytes for its nodes, the sources and targets of its
+// edges, and columns of bytes for the edges. Both ends of an edge are free,
+// so loops, parallel edges and every order of the edges occur. A tree has
+// every shape with one or two links in a node.
+//
+// Interface
+//   plan(p, f, d, problem)       how the set fits the parameters of f. An
+//                                empty plan with the reason otherwise
+//   make(h, p, d, a, k, out)     the arguments of input k in the heap of the
+//                                interpreter, two cells each
+//   describe(h, p, d, a, args, out)     an input in the form that --inputs
+//                                takes
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::number;
+use cert_text::put;
+use cert_value::Doc;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_PARAMS;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_FNS;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::V;
+use lcmp_finite::Domain;
+
+const CHANNELS: usize = 8;
+const MOST: usize = 65536;
+const LARGEST: usize = 18446744073709551615;
+
+pub struct Plan {
+    // The number of inputs, 0 for no plan.
+    pub count: usize,
+    // Of each block the nodes, the edges and the inputs for one step.
+    blocks: Vec<usize>,
+    steps: usize,
+    // Columns of a graph.
+    nodes: usize,
+    edges: usize,
+    // The record of a tree, its links and the number of trees of each size.
+    record: u64,
+    links: Vec<usize>,
+    trees: Vec<usize>
+}
+
+pub fn none() -> Plan uses alloc {
+    Plan { count: 0, blocks: vec_new(), steps: 1, nodes: 0, edges: 0, record: 0, links: vec_new(), trees: vec_new() }
+}
+
+fn cell(out: &mut Vec<usize>, value: usize) uses alloc { cert_text::cell(&mut out,value); }
+
+fn times(a: usize, b: usize) -> usize {
+    if a == 0 || b == 0 { return 0; }
+    if a > LARGEST/b { return LARGEST; }
+    a*b
+}
+
+fn plus(a: usize, b: usize) -> usize { if a > LARGEST-b { LARGEST } else { a+b } }
+
+fn power(a: usize, n: usize) -> usize {
+    let mut out = 1usize;
+    for i in 0usize..n { out = times(out,a); }
+    out
+}
+
+// ---- Parameters ---------------------------------------------------------------------------------
+
+fn function(p: &Image, f: usize) -> u64 { item(&p,get(&p,p.root,PROGRAM_FNS),f) }
+fn arity(p: &Image, f: usize) -> usize { len(&p,get(&p,function(&p,f),FUNC_PARAMS)) }
+fn mode(p: &Image, f: usize, i: usize) -> u64 { get(&p,item(&p,get(&p,function(&p,f),FUNC_PARAMS),i),PARAM_MODE) }
+
+fn type_of(p: &Image, f: usize, i: usize) -> u64 {
+    let at = get(&p,item(&p,get(&p,function(&p,f),FUNC_PARAMS),i),PARAM_LOCAL) as usize;
+    get(&p,item(&p,get(&p,function(&p,f),FUNC_LOCALS),at),LOCALDECL_TY)
+}
+
+// Whether the last argument is a count.
+fn counts(p: &Image, f: usize) -> bool {
+    let n = arity(&p,f);
+    if n == 0 || mode(&p,f,n-1) != core_ids::PARAMMODE_VALUE { return false; }
+    core_types::is_int(&p,type_of(&p,f,n-1),core_ids::INTTY_USIZE)
+}
+
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+fn graph(p: &Image, f: usize, n: usize, d: &Domain, a: &mut Plan, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut columns: Vec<usize> = vec_new();
+    for i in 0usize..n {
+        let t = type_of(&p,f,i);
+        if mode(&p,f,i) != core_ids::PARAMMODE_REF || tag(&p,t) != core_ids::TY_SLICE { return fail(&mut problem,b"graph equivalence needs shared slices without a root"); }
+        let one = payload(&p,t);
+        if tag(&p,one) != core_ids::TY_INT { return fail(&mut problem,b"expected integer graph columns"); }
+        cell(&mut columns,payload(&p,one) as usize);
+    }
+    let byte = core_ids::INTTY_U8 as usize;
+    let index = core_ids::INTTY_U32 as usize;
+    let mut k = 0usize;
+    while k < n && columns[k] == byte { k += 1; }
+    if k+2 > n || columns[k] != index || columns[k+1] != index { return fail(&mut problem,b"graph equivalence needs source and destination columns"); }
+    let mut plain = k >= 1 && k <= CHANNELS && n-k-2 <= CHANNELS;
+    for i in k+2..n { if columns[i] != byte { plain = false; } }
+    if !plain { return fail(&mut problem,b"unsupported graph feature columns"); }
+    a.nodes = k;
+    a.edges = n-k-2;
+    for x in 1usize..d.nodes+1 {
+        for m in 0usize..d.edges+1 {
+            let one = times(power(d.values.len(),x*a.nodes+m*a.edges),power(x,2*m));
+            cell(&mut a.blocks,x);
+            cell(&mut a.blocks,m);
+            cell(&mut a.blocks,one);
+        }
+    }
+    true
+}
+
+// ---- Trees --------------------------------------------------------------------------------------
+
+fn fields(p: &Image, id: u64) -> u64 { int_types::struct_fields(&p,id) }
+
+fn put_field(p: &Image, list: u64, i: usize, out: &mut Vec<u8>) uses alloc { core_types::put_text(&p,get(&p,item(&p,list,i),core_ids::FIELDDEF_NAME),&mut out); }
+
+// Whether a field is an absent or boxed record of the same type.
+fn is_link(p: &Image, ty: u64, id: u64) -> bool {
+    if tag(&p,ty) != core_ids::TY_OPTION { return false; }
+    let inner = payload(&p,ty);
+    if tag(&p,inner) != core_ids::TY_BOX { return false; }
+    let last = payload(&p,inner);
+    tag(&p,last) == core_ids::TY_STRUCT && payload(&p,last) == id
+}
+
+fn linked(a: &Plan, i: usize) -> bool {
+    for k in 0usize..a.links.len() { if a.links[k] == i { return true; } }
+    false
+}
+
+fn holds(p: &Image, ty: u64, d: &Domain) -> bool {
+    let t = payload(&p,ty);
+    if core_types::int_bits(t) > 32 { return false; }
+    let signed = core_types::int_signed(t);
+    let bits = core_types::int_bits(t) as u32;
+    let low = if signed { 0i64-(1i64 << (bits-1)) } else { 0i64 };
+    let high = if signed { (1i64 << (bits-1))-1 } else { (1i64 << bits)-1 };
+    for i in 0usize..d.values.len() { if d.values[i] < low || d.values[i] > high { return false; } }
+    true
+}
+
+fn tree(p: &Image, f: usize, n: usize, d: &Domain, a: &mut Plan, problem: &mut Vec<u8>) -> bool uses alloc {
+    if n != 1 || mode(&p,f,0) != core_ids::PARAMMODE_REF || tag(&p,type_of(&p,f,0)) != core_ids::TY_STRUCT { return fail(&mut problem,b"tree equivalence needs one borrowed recursive record"); }
+    a.record = payload(&p,type_of(&p,f,0));
+    let list = fields(&p,a.record);
+    for i in 0usize..len(&p,list) { if is_link(&p,int_types::field_type(&p,list,i),a.record) { cell(&mut a.links,i); } }
+    if a.links.len() < 1 || a.links.len() > 2 { return fail(&mut problem,b"tree equivalence needs one borrowed recursive record"); }
+    let mut contents = 1usize;
+    for i in 0usize..len(&p,list) {
+        if linked(&a,i) { continue; }
+        let t = int_types::field_type(&p,list,i);
+        if tag(&p,t) == core_ids::TY_BOOL { contents = times(contents,2); continue; }
+        if tag(&p,t) == core_ids::TY_INT && holds(&p,t,&d) { contents = times(contents,d.values.len()); continue; }
+        let mut name: Vec<u8> = vec_new();
+        put_field(&p,list,i,&mut name);
+        let words = fill(b"unsupported field or out-of-range equivalence value for {}",&name,b"",b"");
+        return fail(&mut problem,&words);
+    }
+    // One absent link, and then every way to share the rest of the nodes.
+    cell(&mut a.trees,1);
+    for x in 1usize..d.nodes+1 {
+        let mut below = 0usize;
+        if a.links.len() == 1 { below = a.trees[x-1]; }
+        else { for l in 0usize..x { below = plus(below,times(a.trees[l],a.trees[x-1-l])); } }
+        let all = times(contents,below);
+        cell(&mut a.trees,all);
+        cell(&mut a.blocks,x);
+        cell(&mut a.blocks,0);
+        cell(&mut a.blocks,all);
+    }
+    true
+}
+
+pub fn plan(p: &Image, f: usize, d: &Domain, problem: &mut Vec<u8>) -> Plan uses alloc {
+    let mut a = none();
+    let last = counts(&p,f);
+    if last != d.stepped {
+        put(&mut problem,b"equivalence domain must specify steps exactly when the signature has a trailing usize count");
+        return a;
+    }
+    let mut n = arity(&p,f);
+    if last { n = n-1; a.steps = d.steps.len(); }
+    let fits = if d.tree { tree(&p,f,n,&d,&mut a,&mut problem) } else { graph(&p,f,n,&d,&mut a,&mut problem) };
+    if !fits { return a; }
+    let mut all = 0usize;
+    for i in 0usize..a.blocks.len()/3 { all = plus(all,a.blocks[3*i+2]); }
+    all = times(all,a.steps);
+    if all < 1 || all > MOST { put(&mut problem,b"equivalence exceeds 65536 inputs, reduce the domain"); return a; }
+    a.count = all;
+    a
+}
+
+// ---- Values -------------------------------------------------------------------------------------
+
+struct Rank { left: usize }
+
+fn digit(r: &mut Rank, base: usize) -> usize {
+    let d = r.left%base;
+    r.left = r.left/base;
+    d
+}
+
+fn push(out: &mut Vec<u64>, v: V) uses alloc {
+    let grown = vec_try_reserve(&mut out,2);
+    assert grown;
+    vec_push(&mut out,v.t);
+    vec_push(&mut out,v.d);
+}
+
+fn column(h: &mut int_heap::Heap, d: &Domain, r: &mut Rank, n: usize, nodes: usize) -> V uses alloc {
+    let b = int_heap::block(&mut h,2*n,n as u64);
+    for i in 0usize..n {
+        let mut v = int_heap::plain(int_heap::EMPTY);
+        if nodes > 0 { let to = digit(&mut r,nodes); v = int_heap::number(core_ids::INTTY_U32,to as u64); }
+        else { let at = digit(&mut r,d.values.len()); v = int_heap::number(core_ids::INTTY_U8,d.values[at] as u64); }
+        int_heap::set(&mut h,b,i,v);
+    }
+    V { t: int_heap::ARRAY, d: b }
+}
+
+fn branch(h: &mut int_heap::Heap, p: &Image, d: &Domain, a: &Plan, n: usize, rank: usize, fuel: usize) -> V uses alloc decreases fuel {
+    if n == 0 || fuel == 0 { return int_heap::plain(int_heap::NONE); }
+    let inner = node(&mut h,&p,&d,&a,n,rank,fuel-1);
+    let boxed = int_heap::wrap_one(&mut h,int_heap::BOXED,inner);
+    int_heap::wrap_one(&mut h,int_heap::SOME,boxed)
+}
+
+// The tree with n nodes and this number among them.
+fn node(h: &mut int_heap::Heap, p: &Image, d: &Domain, a: &Plan, n: usize, rank: usize, fuel: usize) -> V uses alloc decreases fuel {
+    let list = fields(&p,a.record);
+    let size = len(&p,list);
+    let b = int_heap::block(&mut h,2*size,size as u64);
+    let mut r = Rank { left: rank };
+    for i in 0usize..size {
+        let t = int_types::field_type(&p,list,i);
+        let mut v = int_heap::plain(int_heap::NONE);
+        if linked(&a,i) {}
+        else if tag(&p,t) == core_ids::TY_BOOL { let bit = digit(&mut r,2); v = int_heap::boolean(bit != 0); }
+        else { let at = digit(&mut r,d.values.len()); v = int_heap::integer(&mut h,payload(&p,t),d.values[at] as i128); }
+        int_heap::set(&mut h,b,i,v);
+    }
+    if fuel == 0 { return V { t: int_heap::STRUCT | (a.record << 32), d: b }; }
+    if a.links.len() == 1 {
+        let one = branch(&mut h,&p,&d,&a,n-1,r.left,fuel-1);
+        int_heap::set(&mut h,b,a.links[0],one);
+    } else {
+        // The trees with fewer nodes on the first link come first.
+        let mut first = 0usize;
+        while first+1 < n && r.left >= a.trees[first]*a.trees[n-1-first] decreases n-first {
+            r.left = r.left-a.trees[first]*a.trees[n-1-first];
+            first += 1;
+        }
+        let one = branch(&mut h,&p,&d,&a,first,r.left%a.trees[first],fuel-1);
+        int_heap::set(&mut h,b,a.links[0],one);
+        let two = branch(&mut h,&p,&d,&a,n-1-first,r.left/a.trees[first],fuel-1);
+        int_heap::set(&mut h,b,a.links[1],two);
+    }
+    V { t: int_heap::STRUCT | (a.record << 32), d: b }
+}
+
+pub fn make(h: &mut int_heap::Heap, p: &Image, d: &Domain, a: &Plan, k: usize, out: &mut Vec<u64>) uses alloc {
+    let mut r = Rank { left: k };
+    let mut i = 0usize;
+    while r.left >= a.blocks[3*i+2]*a.steps { r.left = r.left-a.blocks[3*i+2]*a.steps; i += 1; }
+    let mut step = 0usize;
+    if d.stepped { let at = digit(&mut r,a.steps); step = d.steps[at]; }
+    let n = a.blocks[3*i];
+    let m = a.blocks[3*i+1];
+    if d.tree { let v = node(&mut h,&p,&d,&a,n,r.left,2*n+2); push(&mut out,v); }
+    else {
+        for c in 0usize..a.nodes { let v = column(&mut h,&d,&mut r,n,0); push(&mut out,v); }
+        for c in 0usize..2 { let v = column(&mut h,&d,&mut r,m,n); push(&mut out,v); }
+        for c in 0usize..a.edges { let v = column(&mut h,&d,&mut r,m,0); push(&mut out,v); }
+    }
+    if d.stepped { push(&mut out,int_heap::number(core_ids::INTTY_USIZE,step as u64)); }
+}
+
+pub fn release(h: &mut int_heap::Heap, args: &[u64]) uses alloc {
+    for i in 0usize..args.len()/2 { int_heap::release(&mut h,V { t: args[2*i], d: args[2*i+1] }); }
+}
+
+// ---- Words --------------------------------------------------------------------------------------
+
+// The columns from `from` to `to` as a list of rows.
+fn rows(h: &int_heap::Heap, j: &mut Doc, args: &[u64], from: usize, to: usize) -> usize uses alloc {
+    let all = cert_value::array(&mut j);
+    for i in 0usize..int_heap::len(&h,args[2*from+1]) {
+        let row = cert_value::array(&mut j);
+        for c in from..to {
+            let one = cert_value::integer(&mut j,int_heap::at(&h,args[2*c+1],i).d as i64);
+            cert_value::push(&mut j,row,one);
+        }
+        cert_value::push(&mut j,all,row);
+    }
+    all
+}
+
+fn shown(h: &int_heap::Heap, p: &Image, j: &mut Doc, a: &Plan, v: V, fuel: usize) -> usize uses alloc decreases fuel {
+    let k = int_heap::kind(v);
+    if fuel == 0 || k == int_heap::NONE { return cert_value::null(&mut j); }
+    if k == int_heap::SOME || k == int_heap::BOXED { return shown(&h,&p,&mut j,&a,int_heap::at(&h,v.d,0),fuel-1); }
+    if k == int_heap::BOOL { return cert_value::boolean(&mut j,v.d != 0); }
+    if k != int_heap::STRUCT { return cert_value::integer(&mut j,int_heap::small(v) as i64); }
+    let t = cert_value::table(&mut j);
+    let list = fields(&p,a.record);
+    for i in 0usize..len(&p,list) {
+        let one = shown(&h,&p,&mut j,&a,int_heap::at(&h,v.d,i),fuel-1);
+        let mut name: Vec<u8> = vec_new();
+        put_field(&p,list,i,&mut name);
+        cert_value::set(&mut j,t,&name,one);
+    }
+    t
+}
+
+pub fn describe(h: &int_heap::Heap, p: &Image, d: &Domain, a: &Plan, args: &[u64], out: &mut Vec<u8>) uses alloc {
+    let mut j = cert_value::new();
+    let mut root = 0usize;
+    if d.tree {
+        root = shown(&h,&p,&mut j,&a,V { t: args[0], d: args[1] },128);
+        if d.stepped { let inner = root; root = cert_value::table(&mut j); cert_value::set(&mut j,root,b"tree",inner); }
+    } else {
+        root = cert_value::table(&mut j);
+        let nodes = rows(&h,&mut j,&args,0,a.nodes);
+        cert_value::set(&mut j,root,b"nodes",nodes);
+        let ends = rows(&h,&mut j,&args,a.nodes,a.nodes+2);
+        cert_value::set(&mut j,root,b"edges",ends);
+        if a.edges > 0 {
+            let features = rows(&h,&mut j,&args,a.nodes+2,a.nodes+2+a.edges);
+            cert_value::set(&mut j,root,b"edge_features",features);
+        }
+    }
+    if d.stepped { lbench_json::put_count(&mut j,root,b"steps",args[args.len()-1]); }
+    let text = lbench_json::text(&j,root);
+    put(&mut out,&text);
+}

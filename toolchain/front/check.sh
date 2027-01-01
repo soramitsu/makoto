@@ -13,9 +13,13 @@
 # cases_facts.txt holds the references and effects that its tests state, and
 # cases_lapsed.txt the refusal of a use after a change (E0668), which is newer
 # than that revision: its text and the names are those of lapsed_check and its
-# test in crates/makoto-front. cases_tests.txt has the programs of the tests in
+# test in crates/makoto-front. cases_graphs.txt has module graphs with and
+# without cycles, and cases_aliases.txt random aliases of each other, with the
+# errors in order. cases_tests.txt has the programs of the tests in
 # crates/makoto-front that no other file has, named after them. Each answer
-# has the outcome that its test asserts. The form of the files is described in
+# has the outcome that its test asserts. `core *` stands where a standard
+# module differs from that revision. cases_data.txt is tests/data_02.mkt, which
+# is also changed by `mutants`. The form of the files is described in
 # fr_test_main.mkt. packages.txt gives the number of sources and the
 # digest that the same revision printed for packages of this repository.
 # runs.txt holds what those tests assert about runs of accepted cases.
@@ -72,6 +76,13 @@ part_cases() {
     for cases in "$here"/cases*.txt; do
         "$bin/front" "$cases" || fail "$cases differs"
     done
+    # The fields of an invariant are a second type of Core. Its name is not one
+    # of the source, so no reference has it.
+    awk '/^# / { on = $2 == "one-declaration-of-an-invariant"; $0 = $1 " " $2 " " $3 } on' "$here/cases_facts.txt" > "$tmp/one"
+    "$bin/front" "$tmp/one" core > "$tmp/one.core" || fail "the case of an invariant has no program"
+    sed 's/.*,"types":\[//' "$tmp/one.core" | grep -o '{"Struct":{\|{"Refine":{\|"name":{"module":"intervals","name":"[^"]*"}' > "$tmp/one.types"
+    printf '%s\n' '{"Struct":{' '"name":{"module":"intervals","name":"{fields#Range}"}' '{"Refine":{' '"name":{"module":"intervals","name":"Range"}' |
+        cmp - "$tmp/one.types" || fail "an invariant has other types"
     # One array literal is too long to be stored.
     awk 'BEGIN {
         printf "# array-of-65536-elements 0.1\n== src/main.mkt\nfn main() { let a = ["
@@ -81,6 +92,36 @@ part_cases() {
         printf "\"notes\":[],\"schema\":\"makoto.kamotsu.message.v0\",\"severity\":\"error\"}\n"
     }' > "$tmp/long"
     "$bin/front" "$tmp/long" || fail "a long array literal differs"
+    # 9000 aliases that each name the next one, and the same closed to a ring.
+    awk -v n=9000 'BEGIN {
+        for (ring = 0; ring < 2; ring++) {
+            printf "# %d-aliases-%s 0.1\n== src/main.mkt\n", n, ring ? "in-a-ring" : "forward"
+            for (i = 0; i < n; i++) printf "type T%d = T%d;\n", i, i + 1
+            if (!ring) printf "type T%d = u8;\nfn f(x: T0) -> u8 { x }\nfn main() {}\n--\n", n
+        }
+        printf "type T%d = T0;\nfn main() {}\n--\n{\"code\":\"E0402\",\"kind\":\"diagnostic\",\"labels\":[{\"location\":{\"column\":1,\"end_column\":14,", n
+        printf "\"end_line\":1,\"file\":\"src/main.mkt\",\"line\":1},\"text\":\"defined here\"}],\"location\":{\"column\":14,\"end_column\":16,"
+        printf "\"end_line\":%d,\"file\":\"src/main.mkt\",\"line\":%d},\"message\":\"the definition of type `T0` depends on itself\",", n + 1, n + 1
+        printf "\"notes\":[],\"schema\":\"makoto.kamotsu.message.v0\",\"severity\":\"error\"}\n"
+    }' | sed '/^fn f(x: T0)/,/^--$/ { /^--$/ a\
+core sha256:2888421f9921e83db3d65de06ed9f51aabf5a6d4d182e148a323d7076a1857e7
+    }' > "$tmp/aliases"
+    "$bin/front" "$tmp/aliases" || fail "a long chain of aliases differs"
+    # A constant may wait for 7500 constants and expressions. The reference
+    # overflows its stack here, so this refusal is not from it. Code that is
+    # not optimized overflows before the limit, with 28 KB for each constant.
+    awk -v n=4000 'BEGIN {
+        printf "# %d-constants-forward 0.1\n== src/main.mkt\n", n
+        for (i = 0; i < n; i++) printf "const C%d: u64 = 1 + C%d;\n", i, i + 1
+        printf "const C%d: u64 = 1;\nfn main() {}\n--\n{\"code\":\"E0471\",\"kind\":\"diagnostic\",\"labels\":[],\"location\":{\"column\":20,\"end_column\":29,", n
+        printf "\"end_line\":2501,\"file\":\"src/main.mkt\",\"line\":2501},\"message\":\"the constants needed here are nested deeper than 7500 constants and expressions (an implementation limit)\","
+        printf "\"notes\":[],\"schema\":\"makoto.kamotsu.message.v0\",\"severity\":\"error\"}\n"
+    }' > "$tmp/constants"
+    if [ "${OPTIMIZE:-}" = -O0 ]; then
+        echo "front: the limit of nested constants is not checked with -O0"
+    else
+        "$bin/front" "$tmp/constants" || fail "a long chain of constants differs"
+    fi
     # Each public function of the acceptance packages has a contract in a
     # specification file.
     awk '/^# / { $0 = $0 " review some" } /^core sha256:/ { $0 = "traits none\nno undeclared" } { print }' "$here/cases_packages.txt" > "$tmp/review"
@@ -131,7 +172,7 @@ part_packages() {
 }
 
 # Every line of these packages deleted or doubled, and every replacement of
-# crates/makoto-front/tests/robust.rs.
+# the Rust robustness test at revision ffcb95ce7.
 part_mutants() {
     for cases in packages data; do
         "$bin/front" "$here/cases_$cases.txt" mutants > "$tmp/out" || { cat "$tmp/out" >&2; fail "a change to a package of cases_$cases.txt"; }
@@ -142,9 +183,11 @@ part_mutants() {
 # runs.txt: requests to toolchain/interp/cases.mkt, with `case NAME` for a
 # stored case in the place of its program. A line `change TEXT` and a line
 # `to TEXT` after it damage the Core first, as a test does before it calls the
-# validator.
+# validator. A change to the same text only asks that the text is there.
 part_runs() {
-    awk '/^case / { print $2 }' "$here/runs.txt" > "$tmp/names"
+    streaming=language_tests/constants::streaming_bytes_reuse_the_live_workspace_budget_between_calls.1
+    reading=language_tests/runtime::input_retries_interruption_and_propagates_read_errors_before_the_call_returns.1
+    { awk '/^case / { print $2 }' "$here/runs.txt"; echo $reading; } > "$tmp/names"
     awk 'NR == FNR { wanted[$1] = 1; next } /^# / { on = $2 in wanted } on' "$tmp/names" "$here"/cases*.txt > "$tmp/wanted"
     "$bin/front" "$tmp/wanted" core > "$tmp/cores" || fail "a case of runs.txt has no program"
     LC_ALL=C awk 'FNR == 1 { file++ }
@@ -158,6 +201,39 @@ part_runs() {
         /^> / && ready { print "program " program; ready = 0 }
         { print }' "$tmp/cores" "$here/runs.txt" > "$tmp/replay"
     "$bin/core-cases" check "$tmp/replay" || fail "a run differs from runs.txt"
+    # Two tests give their program bytes to read, and the runner passes on its
+    # own input. A run that needs too much workspace takes none of it.
+    given() { # NAME INPUT OUTPUT, the requests on standard input
+        { awk -v name="$1" '/^# / { on = $2 == name } on && /^\{"consts":/ { print "program " $0 }' "$tmp/cores"; cat; } > "$tmp/asked"
+        # The two texts are formats with octal escapes.
+        # shellcheck disable=SC2059
+        printf "$2" | "$bin/core-cases" check "$tmp/asked" > "$tmp/out" || { cat "$tmp/out" >&2; fail "another run of $1"; }
+        asked=$(grep -c '^> ' "$tmp/asked")
+        # shellcheck disable=SC2059
+        { printf "$3"; echo "$asked of $asked requests answered as stored"; } | cmp - "$tmp/out" || fail "another output of $1"
+    }
+    given $streaming '\000\377' '0\n255\nend' <<'END'
+> set input on
+> set workspace 3
+> entry
+resource limit: more than 3 live scratch bytes
+> set workspace 4
+> entry
+exit 255
+no failed
+no undefined
+no unknown
+no violation
+END
+    given $reading '\377' '' <<'END'
+> set input on
+> entry
+exit 255
+no failed
+no undefined
+no unknown
+no violation
+END
     # Two of those tests also assert that profile 0.1 refuses their program.
     for name in src-tests_02-collections-686 tests_02/boxed_examples::closed_boxes_supply_fresh_owners_for_arguments_and_outcomes.1; do
         awk -v name="$name" '/^# / { on = $2 == name } on && /^\{"consts":/' "$tmp/cores" > "$tmp/core.json"

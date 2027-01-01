@@ -1,0 +1,79 @@
+#!/bin/sh
+# Compile or link C that the Makoto compiler generated, for Windows. This is
+# the $CC of the build scripts and takes the arguments of cc:
+#   CC=$PWD/toolchain/host/windows/cc sh toolchain/driver/build.sh SEED OUT
+# $WINDOWS_CC names the C compiler (default clang) and $WINDOWS_CC_FLAGS holds
+# words that go before all others. For example
+#   WINDOWS_CC='C:/Program Files/LLVM/bin/clang.exe'    with the Windows SDK
+#   WINDOWS_CC=zig WINDOWS_CC_FLAGS='cc -target aarch64-windows-gnu'
+# The headers beside this script stand for those of POSIX, and posix.c is
+# linked into every program. Windows has no address sanitizer for these
+# compilers, so a build that asks for one gets the traps of the undefined
+# behavior sanitizer. The output has exactly the name that was given, with or
+# without .exe, and holds no time.
+set -eu
+here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+cc=${WINDOWS_CC:-clang}
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-windows-cc.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# The shells of Git for Windows and of MSYS2 have their own paths.
+if command -v cygpath >/dev/null 2>&1; then
+    native() { cygpath -m -- "$1"; }
+    export MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1
+else
+    native() { printf '%s\n' "$1"; }
+fi
+
+link=1
+out=a.exe
+sanitize=
+debug=
+count=$#
+while [ "$count" -gt 0 ]; do
+    word=$1
+    shift
+    count=$((count - 1))
+    case $word in
+        -c|-S|-E|-fsyntax-only) link= ;;
+        -g*) debug=1 ;;
+        -o)
+            [ "$count" -gt 0 ] || { echo "cc: -o without a name" >&2; exit 2; }
+            out=$1
+            shift
+            count=$((count - 1))
+            continue ;;
+        -fsanitize=*) sanitize=1; continue ;;
+        -fno-sanitize-recover=*) continue ;;
+        -I/*) word=-I$(native "${word#-I}") ;;
+        # A macro whose value is the path of a file, in quotes.
+        -D*=\"/*\") path=${word#*=\"}; word=${word%%=*}=\"$(native "${path%\"}")\" ;;
+        /*) word=$(native "$word") ;;
+    esac
+    set -- "$@" "$word"
+done
+if [ -n "$sanitize" ]; then set -- "$@" -fsanitize=undefined -fsanitize-trap=all -fno-omit-frame-pointer; fi
+
+# $WINDOWS_CC_FLAGS is a list of words.
+# shellcheck disable=SC2086
+compile() { "$cc" ${WINDOWS_CC_FLAGS:-} "$@"; }
+: > "$tmp/empty.c"
+compile -dM -E "$(native "$tmp/empty.c")" > "$tmp/macros"
+grep -q '^#define _WIN32 ' "$tmp/macros" || { echo "cc: $cc does not compile for Windows" >&2; exit 2; }
+set -- -I "$(native "$here")" -D_CRT_SECURE_NO_WARNINGS "$@"
+if [ -z "$link" ]; then
+    if [ "$out" = a.exe ]; then compile "$@"; else compile "$@" -o "$(native "$out")"; fi
+    exit
+fi
+if grep -q '^#define _MSC_VER ' "$tmp/macros"; then
+    set -- -fuse-ld=lld "$@" -Xlinker /Brepro
+else
+    # zig writes no time and does not know the option.
+    case ${cc##*/} in zig|zig.exe) ;; *) set -- "$@" -Wl,--no-insert-timestamp ;; esac
+    [ -n "$debug" ] || set -- "$@" -s
+fi
+# Some linkers add .exe to a name that lacks it.
+compile "$@" "$(native "$here/posix.c")" -lntdll -lbcrypt -lshell32 -ladvapi32 -o "$(native "$tmp/program.exe")"
+mv "$tmp/program.exe" "$out"
+if [ -n "$debug" ] && [ -f "$tmp/program.pdb" ]; then mv "$tmp/program.pdb" "${out%.exe}.pdb"; fi

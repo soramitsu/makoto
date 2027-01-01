@@ -1,0 +1,75 @@
+// The options of an evaluation. The first test has the cases of the test with
+// its name in crates/kamotsu/src/commands/learn/exact/evaluate.rs.
+use cert_text::List;
+use leval_options::Options;
+
+fn words(text: &[u8]) -> List uses alloc {
+    let mut args = cert_text::list();
+    let mut i = 0usize;
+    while i < text.len() {
+        let mut end = i;
+        while end < text.len() && text[end] != 32 { end += 1; }
+        cert_text::push(&mut args,&text[i..end]);
+        i = end+1;
+    }
+    args
+}
+
+fn says(text: &[u8], expected: &[u8]) -> bool uses alloc {
+    let args = words(&text);
+    let mut o = leval_options::options();
+    let mut problem: Vec<u8> = vec_new();
+    let good = leval_options::read(&args,&mut o,&mut problem);
+    good == (expected.len() == 0) && std::bytes::equal(&problem,&expected)
+}
+
+#[test]
+fn evaluation_needs_one_input_source_and_a_target_for_comparisons() uses alloc {
+    let a = says(b"--evaluate --item m::f --input [1]",b"");
+    let b = says(b"--evaluate --item m::f --inputs rows.json",b"");
+    let c = says(b"--evaluate --item m::f --as m::g --model out --input [1] --max-error 0",b"");
+    assert a && b && c;
+    let d = says(b"--evaluate --item m::f",b"--evaluate requires --input JSON_ROW or --inputs FILE");
+    let e = says(b"--evaluate --input [1]",b"--evaluate requires --item MODULE::FN");
+    let f = says(b"--evaluate --item m::f --input [1] --inputs rows.json",b"unexpected or repeated evaluation option `--inputs`");
+    let g = says(b"--evaluate --item m::f --input [1] --max-error 1",b"--model and --max-error compare with --as MODULE::FN");
+    let h = says(b"--evaluate --item m::f --input [1] --model out",b"--model and --max-error compare with --as MODULE::FN");
+    let i = says(b"--evaluate --item m::f --as m::g --input [1] --max-error -1",b"--max-error takes a nonnegative decimal integer");
+    let j = says(b"--evaluate --evaluate --item m::f --input [1]",b"expected a value after `--evaluate`");
+    let k = says(b"--evaluate --item m::f --input [1] --samples 5",b"unexpected or repeated evaluation option `--samples`");
+    assert d && e && f && g && h && i && j && k;
+}
+
+#[test]
+fn values_and_places_are_kept() uses alloc {
+    let args = words(b"--as m::g --input -1 --item _a1::B_2 --max-error +0050 --evaluate --model x");
+    let mut o = leval_options::options();
+    let mut problem: Vec<u8> = vec_new();
+    let good = leval_options::read(&args,&mut o,&mut problem);
+    assert good && problem.len() == 0;
+    assert o.against == 1 && o.input == 3 && o.item == 5 && o.model == 10 && o.inputs == 0;
+    let limit = std::bytes::equal(&o.limit,b"50");
+    assert o.bounded && limit;
+    // A limit is no longer absent after a zero.
+    let a = says(b"--evaluate --item m::f --as m::g --input 1 --max-error 0 --max-error 0",b"unexpected or repeated evaluation option `--max-error`");
+    let b = says(b"--evaluate --item m::f --as m::g --input 1 --max-error -0",b"");
+    assert a && b;
+}
+
+#[test]
+fn a_value_is_no_option_and_a_name_has_two_parts() uses alloc {
+    let a = says(b"--evaluate --item",b"expected a value after `--item`");
+    let b = says(b"--evaluate --item --input 1",b"expected a value after `--item`");
+    let c = says(b"--evaluate  --item m::f",b"expected a value after ``");
+    let d = says(b"--evaluate --item m::f --input  x",b"expected a value after `--input`");
+    assert a && b && c && d;
+    let e = says(b"--item f --evaluate",b"expected MODULE::FN, got `f`");
+    let f = says(b"--as m::f::g --evaluate",b"expected MODULE::FN, got `m::f::g`");
+    let g = says(b"--item 1m::f --evaluate",b"expected MODULE::FN, got `1m::f`");
+    let h = says(b"--item m:: --evaluate",b"expected MODULE::FN, got `m::`");
+    let i = says(b"--item ::f --evaluate",b"expected MODULE::FN, got `::f`");
+    let j = says(b"--item m::f-g --evaluate",b"expected MODULE::FN, got `m::f-g`");
+    let k = says(b"--item m::f --item m::f",b"unexpected or repeated evaluation option `--item`");
+    let l = says(b"extra m::f --evaluate",b"unexpected or repeated evaluation option `extra`");
+    assert e && f && g && h && i && j && k && l;
+}

@@ -224,8 +224,8 @@ def qualify(tool, arch, tmp, name, count, observer=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu.exe")
-    parser.add_argument("--observer", type=Path, help="cargo-built echo_core example for the delivery audit")
+    parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/makoto/bin/kamotsu.exe")
+    parser.add_argument("--observer", type=Path, help="makotoc of the same build, which emits the Core for the delivery audit")
     parser.add_argument("--architecture", choices=TARGETS, help="expected Windows compiler target")
     args = parser.parse_args()
     if not __debug__ or os.name != "nt":

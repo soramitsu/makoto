@@ -195,15 +195,15 @@ done
 variant literal unused 'fn main() -> u8 { transform(7) }' 'fn main() {}'
 emit unused release
 lines unused release "$unroll" MK_UNROLL_LOOP
-step='acc = (acc *% 3) +% i;'
+adds='acc = (acc *% 3) +% i;'
 large() { # NEW_NAME TEXT NEW_TEXT
     variant literal "$1" "$2" "$3"
     emit "$1" release
     lines "$1" release "$unroll" MK_UNROLL_LOOP
 }
 large literal-long 5 80
-large literal-body "$step" "$step $step $step $step $step $step $step $step $step $step"
-large literal-nested "$step" 'let mut j = 0u8; while j < 2 invariant j <= 2 decreases 2 - j { acc = acc +% j; j += 1; }'
+large literal-body "$adds" "$adds $adds $adds $adds $adds $adds $adds $adds $adds $adds"
+large literal-nested "$adds" 'let mut j = 0u8; while j < 2 invariant j <= 2 decreases 2 - j { acc = acc +% j; j += 1; }'
 
 # The scalar control has one more operation after the increment. It changes
 # no result and no place of an earlier fault.
@@ -354,7 +354,8 @@ for choice in 'mix checked' 'mix-byte checked' 'mix-three checked' 'mix-three re
     swap $name $form $name "$dispatch" "dispatched++; $dispatch"
     # Without the branches for the host, and so on one thread.
     swap $name $form $name-plain '#if defined(__APPLE__)' '#if 0'
-    swap $name-plain $form $name-plain '#if defined(__aarch64__) || defined(__arm64__)' '#if 0'
+    # Only the groups of eight have a branch for the processor.
+    case $name in *-byte) ;; *) swap $name-plain $form $name-plain '#if defined(__aarch64__) || defined(__arm64__)' '#if 0' ;; esac
     case $name in *-byte) driver=$work/narrow.c word=uint8_t ;; *) driver=map_chunks word=uint64_t ;; esac
     case $name in *-three) inputs=1 ;; *) inputs=0 ;; esac
     for one in $name $name-plain; do

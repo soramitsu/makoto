@@ -65,14 +65,54 @@ pub fn components(g: &Graph) -> Vec<usize> uses alloc {
     out
 }
 
-fn sort(items: &mut Vec<usize>, lo: usize, hi: usize) {
+// Insertion sort only short runs. Long runs already in order need no writes.
+fn small_or_ordered(items: &mut Vec<usize>, lo: usize, hi: usize) -> bool {
     let mut i = lo + 1;
     while i < hi {
         let x = items[i];
+        if items[i - 1] <= x { i += 1; continue; }
+        if hi - lo > 32 { return false; }
         let mut j = i;
         while j > lo && items[j - 1] > x { items[j] = items[j - 1]; j -= 1; }
         items[j] = x;
         i += 1;
+    }
+    true
+}
+
+// Reuse the components buffer: n vertex slots followed by one size per
+// component. Zero denotes an omitted singleton, other owners are one-based.
+fn order_by_vertex(out: &mut Vec<usize>, owner: &mut Vec<usize>, cursor: &mut Vec<usize>, n: usize) {
+    let mut v = 0usize;
+    while v < n { owner[v] = 0; v += 1; }
+    let mut at = 0usize;
+    let mut i = 0usize;
+    while i < cursor.len() {
+        let size = out[at];
+        owner[n + i] = size;
+        cursor[i] = 0;
+        let mut k = 1usize;
+        while k <= size { owner[out[at + k]] = i + 1; k += 1; }
+        at += 1 + size;
+        i += 1;
+    }
+    // The first vertex encountered opens its cycle at the end of the
+    // preceding cycles. Later members fill that cycle in ascending order.
+    at = 0;
+    v = 0;
+    while v < n {
+        if owner[v] != 0 {
+            let id = owner[v] - 1;
+            if cursor[id] == 0 {
+                let size = owner[n + id];
+                out[at] = size;
+                cursor[id] = at + 1;
+                at += 1 + size;
+            }
+            out[cursor[id]] = v;
+            cursor[id] += 1;
+        }
+        v += 1;
     }
 }
 
@@ -80,17 +120,18 @@ fn sort(items: &mut Vec<usize>, lo: usize, hi: usize) {
 pub fn cycles(g: &Graph) -> Vec<usize> uses alloc {
     let mut all = components(&g);
     let mut firsts: Vec<usize> = vec_new(); // first member * 2^32 + position
+    let mut ordered = true;
     let mut at = 0usize;
     while at < all.len() {
         let size = all[at];
         if size > 1 {
-            sort(&mut all, at + 1, at + 1 + size);
+            if ordered { ordered = small_or_ordered(&mut all, at + 1, at + 1 + size); }
             cell(&mut firsts, all[at + 1] * 4294967296 + at);
         }
         at += 1 + size;
     }
     let count = firsts.len();
-    sort(&mut firsts, 0, count);
+    if ordered { ordered = small_or_ordered(&mut firsts, 0, count); }
     let mut out: Vec<usize> = vec_new();
     let mut i = 0usize;
     while i < count {
@@ -99,5 +140,31 @@ pub fn cycles(g: &Graph) -> Vec<usize> uses alloc {
         while k <= all[at] { cell(&mut out, all[at + k]); k += 1; }
         i += 1;
     }
+    if !ordered { order_by_vertex(&mut out, &mut all, &mut firsts, g.starts.len()); }
     out
+}
+
+#[test]
+fn interleaved_cycles_in_reverse_order() uses alloc {
+    // Two long descending rings, then 64 pairs. Each ring depends on
+    // the next, so components emits the last one first. Vertex 0 is alone.
+    let counts = [2usize, 64];
+    for c in 0usize..2 {
+        let groups = counts[c];
+        let mut g = graph();
+        begin(&mut g);
+        for i in 0usize..128 {
+            begin(&mut g);
+            edge(&mut g, 1 + (i + 128 - groups) % 128);
+            if i + 1 < groups { edge(&mut g, i + 2); }
+        }
+        let found = cycles(&g);
+        let size = 128 / groups;
+        assert found.len() == 128 + groups;
+        for i in 0usize..groups {
+            let at = i * (size + 1);
+            assert found[at] == size;
+            for k in 0usize..size { assert found[at + k + 1] == 1 + i + groups * k; }
+        }
+    }
 }

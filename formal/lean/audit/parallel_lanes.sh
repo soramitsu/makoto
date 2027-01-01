@@ -30,12 +30,17 @@ prepare
 compiler
 (cd "$formal" && lake build --wfail Makoto.Proof.Word Makoto.Proof.Termination)
 
-# Keep the publication observer and all of its transitive dependencies on
-# the compiler's workspace lock. Cargo selects the complete link closure.
+# The definitions of each package and the equations of its specification
+# functions come from the front end and the obligation generator of this
+# checkout. MAKOTOC names the compiler under test here, so a finished front
+# end for the observer has another name.
 if [[ -z $observer ]]; then
-    sh "$audit/NativeProof/compile_observer.sh" "$work" \
-        "$audit/NativeProof/pointwise_publication.rs" pointwise-publication
-    observer=$work/pointwise-publication
+    root=$repo
+    MAKOTOC=${MAKOTO_AUDIT_FRONT:-}
+    . "$audit/NativeProof/production/tools.sh"
+    production_makotoc
+    production_observer equations EQUATIONS
+    observer=$audit/NativeProof/production/pointwise.sh
 else
     observer=$(absolute "$observer")
 fi

@@ -1,0 +1,697 @@
+// Random integer goals and an evaluator, for two tests of what the rules
+// mean. The evaluator implements the total functions of the logic with the
+// arithmetic of toolchain/interp/int_big.mkt. The rules calculate with
+// toolchain/obligations/ob_big.mkt, so both sides share no arithmetic.
+// - A counterexample of a goal satisfies the lifted rows of one branch.
+// - The preparation for big integers keeps the truth of a goal under the
+//   values of its new variables.
+// The tests are semantics.rs, lifted.rs and replay_tests/big_integers.rs in
+// crates/kamotsu/src/native_proof, with the same random numbers. The checker
+// does not use this module.
+use int_big::order;
+use int_big::width;
+use np_cases::children;
+use np_goal::Goal;
+use np_goal::PLAIN;
+use np_goal::add_binder;
+use np_goal::new_goal;
+use np_goal::replace_goal;
+use np_num::high;
+use np_num::lit;
+use np_num::low;
+use np_polynomial::atom_at;
+use np_polynomial::degree;
+use np_rows::branch_count;
+use np_rows::cell;
+use np_rows::no_branches;
+use np_term::F_POW2;
+use np_term::F_TDIV;
+use np_term::F_TMOD;
+use np_term::applies;
+use np_term::choice;
+use ob_term::ADD;
+use ob_term::AND;
+use ob_term::CITE;
+use ob_term::DIV;
+use ob_term::EQ;
+use ob_term::FALSE;
+use ob_term::GE;
+use ob_term::GT;
+use ob_term::IFF;
+use ob_term::IMP;
+use ob_term::INFIX;
+use ob_term::INT;
+use ob_term::INT_C;
+use ob_term::ITE;
+use ob_term::LE;
+use ob_term::LT;
+use ob_term::MOD;
+use ob_term::MUL;
+use ob_term::NE;
+use ob_term::NEG;
+use ob_term::NOT;
+use ob_term::OR;
+use ob_term::SUB;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::VAR;
+use ob_term::arg;
+use ob_term::call1;
+use ob_term::call2;
+use ob_term::infix;
+use ob_term::int_text;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk1;
+use ob_term::mk3;
+use ob_term::push;
+use ob_term::var;
+use ob_unfold::Definitions;
+
+// ---- Values -----------------------------------------------------------------------------------------
+
+// A truth value in `yes`, or an integer as sign and magnitude. A term of
+// another form has no value.
+struct Value { good: bool, logical: bool, yes: bool, minus: bool, limbs: Vec<u64> }
+
+fn stuck() -> Value uses alloc {
+    let v = Value { good: false, logical: false, yes: false, minus: false, limbs: vec_new() };
+    v
+}
+fn truth(yes: bool) -> Value uses alloc {
+    let v = Value { good: true, logical: true, yes: yes, minus: false, limbs: vec_new() };
+    v
+}
+fn whole(minus: bool, limbs: &[u64]) -> Value uses alloc {
+    let n = width(&limbs);
+    let own = np_goal::duplicate(&limbs[0..n]);
+    let v = Value { good: true, logical: false, yes: false, minus: minus && n > 0, limbs: own };
+    v
+}
+fn word(n: u64) -> Value uses alloc { let one = [n]; whole(false,&one) }
+fn zeros(n: usize) -> Vec<u64> uses alloc {
+    let mut v: Vec<u64> = vec_new();
+    for i in 0usize..n { push(&mut v,0); }
+    v
+}
+
+fn plus(x: &Value, y: &Value, flip: bool) -> Value uses alloc {
+    let other = y.minus != flip;
+    if x.minus == other {
+        let n = (if x.limbs.len() > y.limbs.len() { x.limbs.len() } else { y.limbs.len() })+1;
+        let mut sum = zeros(n);
+        int_big::add(&mut sum,n,&x.limbs,&y.limbs);
+        return whole(x.minus,&sum);
+    }
+    if order(&x.limbs,&y.limbs) == 0 {
+        let mut rest = zeros(y.limbs.len());
+        int_big::sub(&mut rest,&y.limbs,&x.limbs);
+        return whole(other,&rest);
+    }
+    let mut rest = zeros(x.limbs.len());
+    int_big::sub(&mut rest,&x.limbs,&y.limbs);
+    whole(x.minus,&rest)
+}
+fn times(x: &Value, y: &Value) -> Value uses alloc {
+    let mut product = zeros(x.limbs.len()+y.limbs.len());
+    int_big::mul(&mut product,&x.limbs,&y.limbs);
+    whole(x.minus != y.minus,&product)
+}
+// 0 for smaller, 1 for equal, 2 for larger.
+fn compare(x: &Value, y: &Value) -> u64 {
+    if x.minus != y.minus { return if x.minus { 0 } else { 2 }; }
+    let o = order(&x.limbs,&y.limbs);
+    if x.minus { 2-o } else { o }
+}
+
+// The quotient or the remainder of a division, which truncates or follows
+// Euclid. A division by zero gives 0 and the number itself.
+fn divided(x: &Value, y: &Value, truncates: bool, rest: bool) -> Value uses alloc {
+    let m = x.limbs.len();
+    let n = y.limbs.len();
+    if n == 0 { if rest { return whole(x.minus,&x.limbs); } return word(0); }
+    let mut quotient = zeros(m+1);
+    let mut left = zeros(m+1);
+    for i in 0usize..m { left[i] = x.limbs[i]; }
+    if n == 1 {
+        for i in 0usize..m { quotient[i] = x.limbs[i]; }
+        let one = int_big::shorten(&mut quotient,m,y.limbs[0]);
+        for i in 0usize..m+1 { left[i] = 0; }
+        left[0] = one;
+    } else if m >= n {
+        let mut divisor = zeros(n);
+        for i in 0usize..n { divisor[i] = y.limbs[i]; }
+        int_big::div(&mut quotient,&mut left,m+1,&mut divisor,n);
+    }
+    let q = whole(x.minus != y.minus,&quotient);
+    let r = whole(x.minus,&left);
+    if truncates || !r.minus { if rest { return r; } return q; }
+    // A negative remainder takes one more divisor.
+    if rest { return plus(&r,&y,y.minus); }
+    let one = word(1);
+    plus(&q,&one,!y.minus)
+}
+
+fn numeral(text: &[u8]) -> Value uses alloc {
+    let minus = text.len() > 0 && text[0] == 45;
+    let mut i = if minus { 1usize } else { 0usize };
+    let size = text.len()/18+2;
+    let mut limbs = zeros(size);
+    while i < text.len() {
+        let mut scale = 1u64;
+        let mut part = 0u64;
+        while i < text.len() && scale < 1000000000000000000 {
+            part = part*10+((text[i]-48) as u64);
+            scale *= 10;
+            i += 1;
+        }
+        let over = int_big::scale(&mut limbs,size,scale,part);
+        assert over == 0;
+    }
+    whole(minus,&limbs)
+}
+fn numeral_term(x: &Value, t: &mut Terms) -> u64 uses alloc {
+    let mut limbs = np_goal::duplicate(&x.limbs);
+    let mut n = limbs.len();
+    let mut back: Vec<u8> = vec_new();
+    while n > 0 {
+        let digit = int_big::shorten(&mut limbs,n,10);
+        let c = [(48+digit) as u8];
+        ob_term::cat(&mut back,&c);
+        if limbs[n-1] == 0 { n -= 1; }
+    }
+    if back.len() == 0 { ob_term::cat(&mut back,b"0"); }
+    if x.minus { ob_term::cat(&mut back,b"-"); }
+    let mut text: Vec<u8> = vec_new();
+    let mut i = back.len();
+    while i > 0 { i -= 1; let c = [back[i]]; ob_term::cat(&mut text,&c); }
+    int_text(&text,&mut t)
+}
+
+// Numbers by a key, such as the value of each variable.
+struct Numbers { keys: Vec<u64>, minus: Vec<u64>, ends: Vec<u64>, limbs: Vec<u64> }
+
+fn no_numbers() -> Numbers uses alloc {
+    let n = Numbers { keys: vec_new(), minus: vec_new(), ends: vec_new(), limbs: vec_new() };
+    n
+}
+fn put(n: &mut Numbers, key: u64, x: &Value) uses alloc {
+    push(&mut n.keys,key);
+    push(&mut n.minus,if x.minus { 1u64 } else { 0u64 });
+    np_map::append(&mut n.limbs,&x.limbs);
+    let end = n.limbs.len() as u64;
+    push(&mut n.ends,end);
+}
+fn number_at(n: &Numbers, i: usize) -> Value uses alloc {
+    let from = if i == 0 { 0usize } else { n.ends[i-1] as usize };
+    whole(n.minus[i] == 1,&n.limbs[from..n.ends[i] as usize])
+}
+fn number_of(n: &Numbers, key: u64) -> Value uses alloc {
+    for i in 0usize..n.keys.len() { if n.keys[i] == key { return number_at(&n,i); } }
+    stuck()
+}
+
+fn compared(op: u64, x: &Value, y: &Value) -> Value uses alloc {
+    if x.logical != y.logical { return stuck(); }
+    if x.logical {
+        if op == EQ { return truth(x.yes == y.yes); }
+        if op == NE { return truth(x.yes != y.yes); }
+        return stuck();
+    }
+    let c = compare(&x,&y);
+    if op == EQ { return truth(c == 1); }
+    if op == NE { return truth(c != 1); }
+    if op == LT { return truth(c == 0); }
+    if op == LE { return truth(c <= 1); }
+    if op == GT { return truth(c == 2); }
+    truth(c >= 1)
+}
+
+fn evaluate(a: u64, env: &Numbers, t: &Terms) -> Value uses alloc {
+    let k = kind(&t,a);
+    if k == INT { let id = arg(&t,a,0) as usize; return numeral(&t.names.bytes[t.names.starts[id]..t.names.starts[id+1]]); }
+    if k == VAR { return number_of(&env,arg(&t,a,0)); }
+    if k == TRUE { return truth(true); }
+    if k == FALSE { return truth(false); }
+    if k == NOT || k == NEG {
+        let x = evaluate(arg(&t,a,0),&env,&t);
+        if !x.good || x.logical != (k == NOT) { return stuck(); }
+        if k == NOT { return truth(!x.yes); }
+        return whole(!x.minus,&x.limbs);
+    }
+    if k == ITE || k == CITE {
+        let at = choice(k);
+        let c = evaluate(arg(&t,a,at),&env,&t);
+        if !c.good || !c.logical { return stuck(); }
+        return evaluate(arg(&t,a,if c.yes { at+1 } else { at+2 }),&env,&t);
+    }
+    if applies(&t,a,1) == F_POW2 {
+        let x = evaluate(arg(&t,a,1),&env,&t);
+        if !x.good || x.logical || x.limbs.len() > 1 { return stuck(); }
+        if x.minus || x.limbs.len() == 0 { return word(1); }
+        let one = [1u64];
+        let n = x.limbs[0];
+        if n > 100000 { return stuck(); }
+        let mut power = zeros((n/64) as usize+2);
+        int_big::shift_left(&mut power,&one,n as u32);
+        return whole(false,&power);
+    }
+    let f = applies(&t,a,2);
+    if f != F_TDIV && f != F_TMOD && k != INFIX { return stuck(); }
+    let x = evaluate(arg(&t,a,1),&env,&t);
+    let y = evaluate(arg(&t,a,2),&env,&t);
+    if !x.good || !y.good { return stuck(); }
+    if k != INFIX { if x.logical || y.logical { return stuck(); } return divided(&x,&y,true,f == F_TMOD); }
+    let op = arg(&t,a,0);
+    if op == AND || op == OR || op == IMP || op == IFF {
+        if !x.logical || !y.logical { return stuck(); }
+        if op == AND { return truth(x.yes && y.yes); }
+        if op == OR { return truth(x.yes || y.yes); }
+        if op == IMP { return truth(!x.yes || y.yes); }
+        return truth(x.yes == y.yes);
+    }
+    if op == ADD || op == SUB || op == MUL || op == DIV || op == MOD {
+        if x.logical || y.logical { return stuck(); }
+        if op == ADD || op == SUB { return plus(&x,&y,op == SUB); }
+        if op == MUL { return times(&x,&y); }
+        return divided(&x,&y,false,op == MOD);
+    }
+    compared(op,&x,&y)
+}
+
+// Whether a formula is false or true, or has no value.
+const NO: u64 = 0;
+const YES: u64 = 1;
+const OPEN: u64 = 2;
+fn stands(a: u64, env: &Numbers, t: &Terms) -> u64 uses alloc {
+    let v = evaluate(a,&env,&t);
+    if !v.good || !v.logical { return OPEN; }
+    if v.yes { YES } else { NO }
+}
+// The same for all of some premises, and for a goal.
+fn all_stand(hyps: &[u64], env: &Numbers, t: &Terms) -> u64 uses alloc {
+    let mut out = YES;
+    for i in 0usize..hyps.len() {
+        let r = stands(hyps[i],&env,&t);
+        if r == OPEN { return OPEN; }
+        if r == NO { out = NO; }
+    }
+    out
+}
+fn goal_stands(g: &Goal, env: &Numbers, t: &Terms) -> u64 uses alloc {
+    let given = all_stand(&g.hyps,&env,&t);
+    if given != YES { return if given == NO { YES } else { OPEN }; }
+    stands(g.claim,&env,&t)
+}
+
+// ---- Random goals -----------------------------------------------------------------------------------
+
+struct Random { seed: u64, literals: Vec<u64>, vars: Vec<u64>, division: bool }
+
+fn below(r: &mut Random, n: u64) -> u64 {
+    r.seed = r.seed *% 6364136223846793005 +% 1442695040888963407;
+    (r.seed >> 33) % n
+}
+
+fn new_random(seed: u64, division: bool, t: &mut Terms) -> Random uses alloc {
+    let mut r = Random { seed: seed, literals: vec_new(), vars: vec_new(), division: division };
+    let x = ob_term::binder(b"x",&mut t);
+    let y = ob_term::binder(b"y",&mut t);
+    let z = ob_term::binder(b"z",&mut t);
+    push(&mut r.vars,x);
+    push(&mut r.vars,y);
+    push(&mut r.vars,z);
+    r
+}
+// Sums, products and conditionals over small literals.
+fn small(seed: u64, t: &mut Terms) -> Random uses alloc {
+    let mut r = new_random(seed,false,&mut t);
+    let mut n = -6i128;
+    while n < 7 { let a = lit(n,&mut t); push(&mut r.literals,a); n += 1; }
+    r
+}
+fn two_to(k: u32) -> Value uses alloc {
+    let one = [1u64];
+    let mut limbs = zeros((k/64) as usize+2);
+    int_big::shift_left(&mut limbs,&one,k);
+    whole(false,&limbs)
+}
+fn around(r: &mut Random, n: &Value, t: &mut Terms) uses alloc {
+    let one = word(1);
+    let before = plus(&n,&one,true);
+    let after = plus(&n,&one,false);
+    let minus = whole(!n.minus,&n.limbs);
+    let terms = [numeral_term(&n,&mut t), numeral_term(&before,&mut t), numeral_term(&after,&mut t), numeral_term(&minus,&mut t)];
+    np_map::append(&mut r.literals,&terms);
+}
+// Literals around a few wide values and their products, with division.
+fn wide(seed: u64, t: &mut Terms) -> Random uses alloc {
+    let mut r = new_random(seed,true,&mut t);
+    let p200 = two_to(200);
+    let p4096 = two_to(4096);
+    let seventeen = word(17);
+    let c = plus(&p200,&seventeen,false);
+    let low_three = word(3);
+    let a = plus(&p4096,&low_three,true);
+    let square = times(&c,&c);
+    let mixed = times(&c,&a);
+    let five = word(5);
+    let more = plus(&mixed,&five,false);
+    let three = times(&c,&low_three);
+    let factor = word(7);
+    let seven = times(&c,&factor);
+    let one = word(1);
+    let less = plus(&seven,&one,true);
+    let p62 = two_to(62);
+    let p64 = two_to(64);
+    around(&mut r,&c,&mut t);
+    around(&mut r,&a,&mut t);
+    around(&mut r,&square,&mut t);
+    around(&mut r,&more,&mut t);
+    around(&mut r,&three,&mut t);
+    around(&mut r,&p62,&mut t);
+    around(&mut r,&p64,&mut t);
+    around(&mut r,&less,&mut t);
+    r
+}
+
+fn number(r: &mut Random, t: &mut Terms) -> u64 uses alloc {
+    if below(&mut r,3) == 0 { let n = below(&mut r,9) as i128; return lit(n-4,&mut t); }
+    let count = r.literals.len() as u64;
+    let k = below(&mut r,count) as usize;
+    r.literals[k]
+}
+fn variable(r: &mut Random, t: &mut Terms) -> u64 uses alloc { let k = below(&mut r,3) as usize; var(r.vars[k],&mut t) }
+
+fn data(r: &mut Random, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let mut flat = depth == 0;
+    if !flat { flat = below(&mut r,5) == 0; }
+    if flat {
+        if below(&mut r,2) == 0 { return variable(&mut r,&mut t); }
+        return number(&mut r,&mut t);
+    }
+    let d = depth-1;
+    let forms = if r.division { 12u64 } else { 8u64 };
+    let k = below(&mut r,forms);
+    if k < 6 {
+        let a = data(&mut r,d,&mut t);
+        let b = data(&mut r,d,&mut t);
+        return infix(if k < 2 { ADD } else if k < 4 { SUB } else { MUL },a,b,&mut t);
+    }
+    if k == 6 { let a = data(&mut r,d,&mut t); return mk1(NEG,a,&mut t); }
+    if k == 7 {
+        let c = prop(&mut r,0,&mut t);
+        let a = data(&mut r,d,&mut t);
+        let b = data(&mut r,d,&mut t);
+        return mk3(ITE,c,a,b,&mut t);
+    }
+    let top = data(&mut r,d,&mut t);
+    let which = below(&mut r,4);
+    let mut divisor = 0u64;
+    if which == 0 { divisor = variable(&mut r,&mut t); }
+    else if which == 1 { let n = below(&mut r,300) as i128; let e = lit(n-20,&mut t); divisor = call1(b"Makoto.pow2",e,&mut t); }
+    else { divisor = number(&mut r,&mut t); }
+    if k == 8 { return infix(DIV,top,divisor,&mut t); }
+    if k == 9 { return infix(MOD,top,divisor,&mut t); }
+    if k == 10 { return call2(b"Int.tdiv",top,divisor,&mut t); }
+    call2(b"Int.tmod",top,divisor,&mut t)
+}
+fn prop(r: &mut Random, depth: usize, t: &mut Terms) -> u64 uses alloc {
+    let mut deep = depth > 0;
+    if deep { deep = below(&mut r,2) == 0; }
+    if deep {
+        let a = prop(&mut r,depth-1,&mut t);
+        let b = prop(&mut r,depth-1,&mut t);
+        let k = below(&mut r,4);
+        if k == 3 { return mk1(NOT,a,&mut t); }
+        return infix(if k == 0 { AND } else if k == 1 { OR } else { IMP },a,b,&mut t);
+    }
+    let ops = [LE, LT, GE, GT, EQ, NE];
+    let op = ops[below(&mut r,6) as usize];
+    let a = data(&mut r,2,&mut t);
+    let b = data(&mut r,1,&mut t);
+    infix(op,a,b,&mut t)
+}
+fn random_goal(r: &mut Random, t: &mut Terms) -> Goal uses alloc {
+    let mut g = new_goal(0);
+    let n = below(&mut r,4);
+    for i in 0u64..n { let a = prop(&mut r,1,&mut t); push(&mut g.hyps,a); }
+    let c = leaf(INT_C,&mut t);
+    for i in 0usize..3 { add_binder(&mut g,r.vars[i],c,PLAIN); }
+    g.claim = prop(&mut r,1,&mut t);
+    g
+}
+fn valuation(r: &mut Random, t: &mut Terms) -> Numbers uses alloc {
+    let mut env = no_numbers();
+    let none = no_numbers();
+    for i in 0usize..3 {
+        let a = number(&mut r,&mut t);
+        let step = below(&mut r,3);
+        let more = word(step);
+        let x = evaluate(a,&none,&t);
+        let value = plus(&x,&more,false);
+        put(&mut env,r.vars[i],&value);
+    }
+    env
+}
+
+// ---- The tests --------------------------------------------------------------------------------------
+
+const VALUATIONS: usize = 12;
+
+// Whether the values of the atoms satisfy every row of a branch.
+fn satisfied(b: &np_rows::Branches, i: usize, monomials: &[u64], atoms: &Numbers) -> bool uses alloc {
+    let mut columns = no_numbers();
+    for c in 0usize..monomials.len() {
+        let mut x = word(1);
+        for j in 0usize..degree(monomials[c]) { let atom = number_at(&atoms,atom_at(monomials[c],j) as usize-1); x = times(&x,&atom); }
+        put(&mut columns,0,&x);
+    }
+    for row in 0usize..b.list[np_rows::BRANCH*i+1] as usize {
+        let mut sum = word(0);
+        for c in 0usize..monomials.len() {
+            let v = cell(&b,i,row,c);
+            if v == 0 { continue; }
+            let m = np_num::magnitude(v) as% i128;
+            let size = [low(m), high(m)];
+            let column = number_at(&columns,c);
+            let coefficient = whole(v < 0,&size);
+            let product = times(&coefficient,&column);
+            sum = plus(&sum,&product,false);
+        }
+        if sum.minus { return false; }
+    }
+    true
+}
+
+// A counterexample of a goal satisfies the lifted rows of one branch.
+// `counts` gets the number of lifted goals, of counterexamples and of goals
+// with products. `bad` gets a goal that fails.
+pub fn lifted_rows(d: &Definitions, seed: u64, goals: usize, counts: &mut Vec<u64>, bad: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut r = small(seed,&mut t);
+    let mut lifted = 0u64;
+    let mut checked = 0u64;
+    let mut products = 0u64;
+    let mut good = true;
+    for n in 0usize..goals {
+        let g = random_goal(&mut r,&mut t);
+        let mut q = np_products::new_products();
+        let mut columns: Vec<u64> = vec_new();
+        let mut b = no_branches();
+        if !np_lifted::system(&d,&g,&mut q,&mut columns,&mut b,&mut t) { continue; }
+        lifted += 1;
+        let mut more = false;
+        for i in 0usize..branch_count(&b) { if b.list[np_rows::BRANCH*i+1] > 12 { more = true; } }
+        if more { products += 1; }
+        for v in 0usize..VALUATIONS {
+            let env = valuation(&mut r,&mut t);
+            let stood = goal_stands(&g,&env,&t);
+            if stood == YES { continue; }
+            // A name introduced after the abstraction has no recorded meaning.
+            let mut atoms = no_numbers();
+            let mut known = stood == NO;
+            for i in 0usize..q.atoms.len() {
+                let mut j = 0usize;
+                while j < q.meanings.len() && q.meanings[j] != q.atoms[i] { j += 2; }
+                if j >= q.meanings.len() { known = false; continue; }
+                let x = evaluate(q.meanings[j+1],&env,&t);
+                if !x.good || x.logical { known = false; continue; }
+                put(&mut atoms,q.atoms[i],&x);
+            }
+            if stood == NO && !known { continue; }
+            let mut met = false;
+            let mut at = 0usize;
+            for i in 0usize..branch_count(&b) {
+                let size = columns[at] as usize;
+                if known && !met { met = satisfied(&b,i,&columns[at+1..at+1+size],&atoms); }
+                at += size+1;
+            }
+            if !met && good { good = false; replace_goal(&mut bad,&g); }
+            checked += 1;
+        }
+    }
+    push(&mut counts,lifted);
+    push(&mut counts,checked);
+    push(&mut counts,products);
+    good
+}
+
+// Whether a formula has no variable outside a list.
+fn is_over(a: u64, ids: &[u64], t: &Terms) -> bool uses alloc {
+    if kind(&t,a) == VAR { return np_map::contains(&ids,arg(&t,a,0)); }
+    let parts = children(a,&t);
+    for i in 0usize..parts.len() { if !is_over(parts[i],&ids,&t) { return false; } }
+    true
+}
+
+// The preparation for big integers keeps the truth of each goal, and its
+// added premises hold. A relation of the numerals alone always holds.
+// `counts` gets the number of prepared goals, of goals with a numeral of
+// their own, of goals with a quotient and of counterexamples.
+pub fn big_integers(d: &Definitions, seed: u64, goals: usize, counts: &mut Vec<u64>, bad: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let mut r = wide(seed,&mut t);
+    let mut prepared = 0u64;
+    let mut constants = 0u64;
+    let mut quotients = 0u64;
+    let mut refuted = 0u64;
+    let mut good = true;
+    for n in 0usize..goals {
+        let g = random_goal(&mut r,&mut t);
+        let mut own = np_goal::copy_goal(&g);
+        let mut values: Vec<u64> = vec_new();
+        let mut kept = 0usize;
+        if !np_big_integers::prepare_with_values(&d,&mut own,&mut values,&mut kept,&mut t) { continue; }
+        prepared += 1;
+        let mut numerals: Vec<u64> = vec_new();
+        let mut i = 0usize;
+        while i < values.len() { if values[i+1] == 2 { push(&mut numerals,arg(&t,values[i],0)); } i += 4; }
+        if numerals.len() > 0 { constants += 1; }
+        if 4*numerals.len() < values.len() { quotients += 1; }
+        let mut relations: Vec<u64> = vec_new();
+        for j in kept..own.hyps.len() { if is_over(own.hyps[j],&numerals,&t) { push(&mut relations,own.hyps[j]); } }
+        for v in 0usize..VALUATIONS {
+            let mut env = valuation(&mut r,&mut t);
+            let mut ok = true;
+            i = 0;
+            while i < values.len() {
+                let mut x = evaluate(values[i+2],&env,&t);
+                if values[i+1] != 2 {
+                    let y = evaluate(values[i+3],&env,&t);
+                    if !y.good || y.logical { ok = false; }
+                    x = divided(&x,&y,values[i+1] == 1,false);
+                }
+                if !x.good || x.logical { ok = false; }
+                put(&mut env,arg(&t,values[i],0),&x);
+                i += 4;
+            }
+            let before = goal_stands(&g,&env,&t);
+            if before == OPEN || goal_stands(&own,&env,&t) != before { ok = false; }
+            if before == NO { refuted += 1; }
+            if all_stand(&g.hyps,&env,&t) == YES && own.hyps.len() > kept { if all_stand(&own.hyps[kept..own.hyps.len()],&env,&t) != YES { ok = false; } }
+            if all_stand(&relations,&env,&t) != YES { ok = false; }
+            if !ok && good { good = false; replace_goal(&mut bad,&g); }
+        }
+    }
+    push(&mut counts,prepared);
+    push(&mut counts,constants);
+    push(&mut counts,quotients);
+    push(&mut counts,refuted);
+    good
+}
+
+// ---- Tests of the evaluator and of the columns ---------------------------------------------------------
+
+// Each quotient and remainder plus 8, since these tables hold no negative numbers.
+fn division_cases() -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    // 7 and -7 by 2, by -2 and by 0.
+    let signs = [0u64, 1, 0, 1, 0, 1];
+    let sizes = [2u64, 2, 2, 2, 0, 0];
+    let turns = [0u64, 0, 1, 1, 0, 0];
+    let euclid = [11u64, 9, 4, 9, 5, 9, 12, 9, 8, 15, 8, 1];
+    let cut = [11u64, 9, 5, 7, 5, 9, 11, 7, 8, 15, 8, 1];
+    let eight = word(8);
+    let seven = [7u64];
+    for i in 0usize..6 {
+        let x = whole(signs[i] == 1,&seven);
+        let size = [sizes[i]];
+        let y = whole(turns[i] == 1,&size);
+        for j in 0usize..2 {
+            let a = divided(&x,&y,false,j == 1);
+            let b = divided(&x,&y,true,j == 1);
+            let above = plus(&a,&eight,false);
+            let over = plus(&b,&eight,false);
+            let want = word(euclid[2*i+j]);
+            let other = word(cut[2*i+j]);
+            assert compare(&above,&want) == 1 && compare(&over,&other) == 1;
+        }
+    }
+    // A number of several limbs and its text.
+    let none = no_numbers();
+    let p = two_to(200);
+    let text = numeral_term(&p,&mut t);
+    let same = int_text(b"1606938044258990275541962092341162602522202993782792835301376",&mut t);
+    let back = evaluate(text,&none,&t);
+    assert text == same && compare(&back,&p) == 1;
+    // (c*c + 5) = c*c + 5 and -(c*c + 5) = c*(-c - 1) + (c - 5) for c = 2^200 + 17.
+    let seventeen = word(17);
+    let five = word(5);
+    let c = plus(&p,&seventeen,false);
+    let square = times(&c,&c);
+    let more = plus(&square,&five,false);
+    let q = divided(&more,&c,false,false);
+    let rest = divided(&more,&c,false,true);
+    assert compare(&q,&c) == 1 && compare(&rest,&five) == 1;
+    let minus = whole(true,&more.limbs);
+    let down = divided(&minus,&c,false,false);
+    let up = divided(&minus,&c,false,true);
+    let left = plus(&c,&five,true);
+    let product = times(&down,&c);
+    let sum = plus(&product,&up,false);
+    assert compare(&up,&left) == 1 && compare(&sum,&minus) == 1;
+    Some(())
+}
+#[test]
+fn division_test() uses alloc { match division_cases() { Some(_) => {}, None => { assert false; }, } }
+
+// The lowering gives a column to each variable that occurs, in the order of
+// the binders. lifted.rs has the same test.
+fn column_cases() -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    let ty = leaf(INT_C,&mut t);
+    let mut g = new_goal(0);
+    let mut vars: Vec<u64> = vec_new();
+    for i in 0usize..4 {
+        let b = ob_term::binder(b"v",&mut t);
+        add_binder(&mut g,b,ty,PLAIN);
+        let v = var(b,&mut t);
+        push(&mut vars,v);
+    }
+    // Variable 1 does not occur. 7 <= v3 and 5 <= v0 give v2 < 3.
+    let seven = lit(7,&mut t);
+    let five = lit(5,&mut t);
+    let three = lit(3,&mut t);
+    let first = ob_term::le(seven,vars[3],&mut t);
+    let second = ob_term::le(five,vars[0],&mut t);
+    push(&mut g.hyps,first);
+    push(&mut g.hyps,second);
+    g.claim = ob_term::lt(vars[2],three,&mut t);
+    let mut b = no_branches();
+    let ok = np_lower::lower(&g,&mut b,&mut t);
+    assert ok && b.note == 0 && branch_count(&b) == 1 && b.list[2] == 4;
+    // The rows v3 - 7, v0 - 5 and v2 - 3.
+    let constants = [7u64, 5, 3];
+    let columns = [3usize, 1, 2];
+    for i in 0usize..3 {
+        let mut found = false;
+        for row in 0usize..b.list[1] as usize {
+            let mut same = cell(&b,0,row,0) == -(constants[i] as i128);
+            for c in 1usize..4 { if cell(&b,0,row,c) != (if c == columns[i] { 1i128 } else { 0i128 }) { same = false; } }
+            if same { found = true; }
+        }
+        assert found;
+    }
+    Some(())
+}
+#[test]
+fn columns_test() uses alloc { match column_cases() { Some(_) => {}, None => { assert false; }, } }

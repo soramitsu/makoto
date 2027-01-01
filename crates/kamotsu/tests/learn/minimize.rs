@@ -464,20 +464,6 @@ fn a_saved_search_continues_the_uninterrupted_sequence() {
             "already exists",
         );
     }
-
-    // Inspection needs neither a package nor another call.
-    let run = kamotsu(tmp.path(), &["learn", "--inspect", &part]);
-    assert_eq!(run.code, 0, "{}", run.summary());
-    let report = &run.record("learn").unwrap()["report"];
-    let saved = trace(Path::new(&part));
-    assert_eq!(report["observations"], saved["observations"]);
-    assert_eq!(report["evaluations"], 12);
-    let best = report["best"]["evaluation"].as_u64().unwrap() as usize;
-    assert_eq!(
-        report["best"]["value"],
-        saved["observations"][best]["value"]
-    );
-    assert_eq!(kamotsu(tmp.path(), &["learn", "--inspect"]).code, 2);
 }
 
 #[test]
@@ -582,7 +568,6 @@ fn altered_or_mismatched_saves_are_rejected() {
     for text in ["", "[]", "{}", &good.to_string()[..90]] {
         fs::write(&path, text).unwrap();
         refused(&pkg, &resume, "cannot resume");
-        refused(&pkg, &["--inspect", file], "run.json");
     }
     fs::write(&path, good.to_string()).unwrap();
     let other = [&["--item", "cost::distance"], &resume[2..]].concat();

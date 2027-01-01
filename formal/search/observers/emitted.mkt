@@ -1,6 +1,7 @@
 // Write the C text of every emission mode for a list of Makoto modules, so
 // that two revisions of the compiler can be compared.
 //   emitted OUT_DIR FILE...
+// A FILE that ends in .json holds stored Core instead of source.
 // Prints one JSON line for each file: the paths it wrote, or the refusals.
 use core_types::put;
 use std::file_args::path_argument;
@@ -20,7 +21,7 @@ fn joined(a: &[u8], b: &[u8]) -> Vec<u8> uses alloc {
 }
 
 // A text goes to a file and its path to the line. A refusal goes to the line.
-fn store(line: &mut Vec<u8>, stem: &[u8], mode: &[u8], good: bool, text: &[u8], why: &[u8]) -> bool uses alloc,fs,io {
+fn store(line: &mut Vec<u8>, stem: &[u8], mode: &[u8], good: bool, text: &[u8], why: &[u8]) -> bool uses alloc,env,fs,io {
     if !good {
         let said = joined(b"refused: ",&why);
         member(&mut line,&mode,&said);
@@ -32,7 +33,7 @@ fn store(line: &mut Vec<u8>, stem: &[u8], mode: &[u8], good: bool, text: &[u8], 
     put(&mut path,&mode);
     put(&mut path,b".c");
     member(&mut line,&mode,&path);
-    let wrote = host::write_mode(&path,&text,420);
+    let wrote = host::publish(&path,&text);
     if wrote >= 0 { return true; }
     eprint_bytes(b"emitted: cannot write ");
     eprint_bytes(&path);
@@ -40,7 +41,7 @@ fn store(line: &mut Vec<u8>, stem: &[u8], mode: &[u8], good: bool, text: &[u8], 
     false
 }
 
-fn modes(line: &mut Vec<u8>, stem: &[u8], p: &mut image::Image) -> Option<bool> uses alloc,fs,io {
+fn modes(line: &mut Vec<u8>, stem: &[u8], p: &mut image::Image) -> Option<bool> uses alloc,env,fs,io {
     let b = so_emit::back(&mut p)?;
     let names = b"checked release arm64   library header  ";
     let mut fine = true;
@@ -63,6 +64,11 @@ fn modes(line: &mut Vec<u8>, stem: &[u8], p: &mut image::Image) -> Option<bool> 
     Some(fine)
 }
 
+fn original(stored: bool, source: &[u8]) -> Option<so_program::Found> uses alloc,env {
+    if stored { return so_program::from_core(&source); }
+    so_program::from_source(&source)
+}
+
 fn one(out: &[u8], path: &[u8]) -> Option<bool> uses alloc,env,fs,io {
     let source = match std::fs::read(&path,268435456) { Ok(data) => data, Err(_) => { return None; }, };
     if !std::utf8::valid(&source) { return None; }
@@ -71,7 +77,8 @@ fn one(out: &[u8], path: &[u8]) -> Option<bool> uses alloc,env,fs,io {
     put(&mut line,b"{");
     member(&mut line,b"program",&name);
     let mut fine = true;
-    let mut found = so_program::from_source(&source)?;
+    let stored = std::bytes::ends_with(&name,b".json");
+    let mut found = original(stored,&source)?;
     if found.good {
         let folder = joined(&out,b"/");
         let stem = joined(&folder,&name);

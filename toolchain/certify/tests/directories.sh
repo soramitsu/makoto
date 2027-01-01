@@ -1,7 +1,8 @@
 #!/bin/sh
 # Scan package directories that hold links, odd names and missing files.
 # usage: directories.sh PROGRAM NEW_DIRECTORY
-# The packages and expected results are those of crates/ofuda/src/inventory.rs.
+# The packages and expected results are those of crates/ofuda/src/inventory.rs
+# at revision ffcb95ce7.
 set -eu
 program=$1
 tmp=$2

@@ -43,7 +43,7 @@ else
     echo 'Five native releases and the eight-file candidate package agree'
     cat "$work/release-summary"
     n=$("$mutations" source-grouped "$archive" "$catalog")
-    [[ $n == 43 ]]
+    [[ $n == 43 ]] || { echo "expected 43 changed sources, found $n" >&2; exit 1; }
     "$adapter" controls "$start" "$target" "$work/bridge" >"$work/adapter"
 fi
 
@@ -54,7 +54,7 @@ spans "$work/bridge" >"$work/spans"
 "$mutations" adapter "$work/bridge" >"$work/span-edits"
 reader spans >"$work/span-plan"
 while IFS=$'\t' read -r key part label reason; do
-    [[ $part == adapter ]]
+    [[ $part == adapter ]] || { echo "the plan changes another file: $part" >&2; exit 1; }
     reject "$label" "$reason" spans "$work/$key"
 done <"$work/span-plan"
 projection_controls grouped

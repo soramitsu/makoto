@@ -33,9 +33,9 @@ const FUEL: usize = 200;
 // More locals than any function has.
 const STRIDE: usize = 4096;
 // How a parameter is passed.
-const VALUE: u8 = 0;
-const SHARED: u8 = 1;
-const EXCLUSIVE: u8 = 2;
+const VALUE: usize = 0;
+const SHARED: usize = 1;
+const EXCLUSIVE: usize = 2;
 
 pub struct Gen {
     pub dice: Random,
@@ -48,7 +48,7 @@ pub struct Gen {
     // For each loop around a statement: whether it can be left or repeated from
     // there, and the locals with a value at every exit so far, STRIDE for each.
     levels: [usize; 8],
-    exits: Vec<u8>,
+    exits: Vec<usize>,
     depth: usize,
     // Whether a formula may use `old`.
     past: bool,
@@ -67,15 +67,15 @@ pub struct Gen {
     loose: Vec<usize>,
     results: Vec<usize>,
     from: Vec<usize>,
-    modes: Vec<u8>,
+    modes: Vec<usize>,
     types: Vec<usize>,
 }
 
 pub fn new() -> Gen uses alloc {
-    let types = s1_build::start();
+    let table = s1_build::start();
     let fun = s1_build::empty();
     Gen {
-        dice: Random { s: 0 }, t: types, f: fun, ints: [0usize; 2], ret: UNIT, params: vec_new(), vars: vec_new(), levels: [0usize; 8], exits: vec_new(), depth: 0,
+        dice: Random { s: 0 }, t: table, f: fun, ints: [0usize; 2], ret: UNIT, params: vec_new(), vars: vec_new(), levels: [0usize; 8], exits: vec_new(), depth: 0,
         past: false, diverges: false, parts: vec_new(), peers: vec_new(), own: 0, recursive: false, changes: vec_new(), strips: vec_new(),
         loose: vec_new(), results: vec_new(), from: vec_new(), modes: vec_new(), types: vec_new(),
     }
@@ -1099,7 +1099,7 @@ fn cycle(g: &mut Gen, init: &mut Vec<u8>, depth: usize, out: &mut Vec<u8>, fuel:
     put(&mut says,b")");
     let level = g.depth;
     assert level < 8;
-    while g.exits.len() < 8*STRIDE { append_byte(&mut g.exits,0); }
+    while g.exits.len() < 8*STRIDE { append_index(&mut g.exits,0); }
     g.levels[level] = 0;
     g.depth = level+1;
     let mut inner = again(&init);
@@ -1120,12 +1120,14 @@ fn cycle(g: &mut Gen, init: &mut Vec<u8>, depth: usize, out: &mut Vec<u8>, fuel:
     put(&mut out,&says);
     g.levels[level] = 1;
     assert inner.len() <= STRIDE;
-    for l in 0usize..STRIDE { g.exits[level*STRIDE+l] = if has(&inner,l) { 1u8 } else { 0u8 }; }
+    for l in 0usize..STRIDE { g.exits[level*STRIDE+l] = if has(&inner,l) { 1usize } else { 0usize }; }
     let mut within = again(&inner);
     let end = block(&mut g,&mut within,depth-1,&mut out,fuel-1);
     put(&mut out,b")");
     g.depth = level;
-    s1_build::become(&mut init,&g.exits[level*STRIDE..level*STRIDE+STRIDE]);
+    let mut left: Vec<u8> = vec_new();
+    for l in 0usize..STRIDE { if g.exits[level*STRIDE+l] == 1 { insert(&mut left,l); } }
+    s1_build::become(&mut init,&left);
     true
 }
 fn leave(g: &mut Gen, init: &mut Vec<u8>, out: &mut Vec<u8>) uses alloc {
@@ -1174,16 +1176,16 @@ fn of_slices(g: &mut Gen) -> Vec<usize> uses alloc {
     append_index(&mut out,g.ints[0]);
     out
 }
-fn put_mode(m: u8) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); if m == SHARED { put(&mut out,b"& "); } if m == EXCLUSIVE { put(&mut out,b"&mut "); } out }
-fn param(g: &mut Gen, name: u8, t: usize, m: u8) uses alloc {
+fn put_mode(m: usize) -> Vec<u8> uses alloc { let mut out: Vec<u8> = vec_new(); if m == SHARED { put(&mut out,b"& "); } if m == EXCLUSIVE { put(&mut out,b"&mut "); } out }
+fn param(g: &mut Gen, name: u8, t: usize, m: usize) uses alloc {
     let mode = put_mode(m);
     let l = s1_build::param(&mut g.f,name,&g.t,t,&mode);
     append_index(&mut g.params,l);
-    append_byte(&mut g.modes,m);
+    append_index(&mut g.modes,m);
     append_index(&mut g.types,t);
     if m == EXCLUSIVE { append_index(&mut g.changes,l); }
 }
-fn mode(g: &mut Gen, loans: usize) -> u8 {
+fn mode(g: &mut Gen, loans: usize) -> usize {
     if loans == 0 { return VALUE; }
     if loans == 1 { return if chance(&mut g,50) { SHARED } else { VALUE }; }
     let k = below(&mut g,10);
@@ -1210,8 +1212,8 @@ fn signature(g: &mut Gen, mixed: bool, loans: usize) uses alloc {
     if k == 0 { ret = UNIT; } else if k == 1 { ret = BOOL; }
     else if k < 4 && mixed { let which = below(&mut g,2); ret = g.parts[which]; }
     g.ret = ret;
-    let mut modes: Vec<u8> = vec_new();
-    for i in 0usize..4+g.parts.len() { let m = mode(&mut g,loans); append_byte(&mut modes,m); }
+    let mut modes: Vec<usize> = vec_new();
+    for i in 0usize..4+g.parts.len() { let m = mode(&mut g,loans); append_index(&mut modes,m); }
     let low = g.ints[0];
     let high = g.ints[1];
     param(&mut g,97,low,modes[0]);
@@ -1268,14 +1270,13 @@ fn members_of(list: &[usize]) -> Vec<usize> uses alloc {
     out
 }
 fn clear(g: &mut Gen) uses alloc {
-    let f = s1_build::empty();
+    s1_build::clear(&mut g.f);
     let params: Vec<usize> = vec_new();
     let vars: Vec<usize> = vec_new();
     let parts: Vec<usize> = vec_new();
     let peers: Vec<usize> = vec_new();
     let changes: Vec<usize> = vec_new();
     let strips: Vec<usize> = vec_new();
-    g.f = f;
     g.params = params;
     g.vars = vars;
     g.parts = parts;
@@ -1292,7 +1293,7 @@ pub fn program(g: &mut Gen) uses alloc {
     let loose: Vec<usize> = vec_new();
     let results: Vec<usize> = vec_new();
     let from: Vec<usize> = vec_new();
-    let modes: Vec<u8> = vec_new();
+    let modes: Vec<usize> = vec_new();
     let types: Vec<usize> = vec_new();
     g.loose = loose;
     g.results = results;

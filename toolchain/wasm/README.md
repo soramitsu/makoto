@@ -1,8 +1,7 @@
 # Package generators
 
 This runs the WebAssembly modules that [`[generator]`](../../kotowari/05-toolchain.md)
-tables name, in place of the Rust crate wasmi. It ports
-`crates/kamotsu/src/generator`. After [bootstrapping](../README.md#start-without-rust):
+tables name, in place of the Rust crate wasmi. After [bootstrapping](../README.md#start-without-rust):
 
 ```sh
 sh toolchain/wasm/check.sh                 # build with makoto-seed and check
@@ -80,7 +79,8 @@ flushed to disk before they are renamed.
 the specification and the limits demand. [wasm_case.mkt](wasm_case.mkt)
 describes the notation. [check.sh](check.sh) runs them and then whole
 packages, with the same expectations as
-[the tests of kamotsu](../../crates/kamotsu/tests/generator.rs).
+the generator tests at revision 48cecfbf.
+Their tool is [copy.wasm](copy.wasm), assembled from [copy.wat](copy.wat).
 
 ## Measuring startup
 
@@ -91,7 +91,7 @@ process startup, file reads and publishing a new file.
 
 ```sh
 work=$(mktemp -d)
-fixture=crates/kamotsu/tests/fixtures/generator/copy.wasm
+fixture=toolchain/wasm/copy.wasm
 OPTIMIZE=-O2 sh toolchain/wasm/build.sh target/toolchain/makoto-seed \
     "$work/bin" makoto-wasm makoto-wasm-bench
 printf '%s\n' 'pub fn answer() -> u8 { 42 }' > "$work/input.txt"

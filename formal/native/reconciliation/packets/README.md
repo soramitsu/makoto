@@ -30,6 +30,12 @@ For a historical qualification, restore its exact revision and changes
 as documented in the packet README. Use that revision's reader in the
 restored tree. A packet that records an older audit source will fail
 the source check in this checkout. Leave the recorded hashes intact.
+The Rust paths in [the record reader](../packet_records/src/release.mkt) and
+[the checker](src/main.mkt), and the Rust tests in
+[the assurance pins](../assurance_pins.json), name parts of such packets.
+They are data. The checks compare the interpreter source and the
+[obligation generator](../packet_records/src/real.mkt) in the restored
+tree with the digests recorded in the packet.
 
 For a packet matching the current checkout, put a matched `kamotsu` and
 `makotoc` on PATH. From the repository root, run the corresponding stage.

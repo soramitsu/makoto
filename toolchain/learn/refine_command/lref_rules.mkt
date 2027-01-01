@@ -1,0 +1,661 @@
+// The common ground of the synthesis rules: the function to rearrange, the
+// pieces of its text, and the list of candidates.
+//
+// Most rules look for the same shape at the end of a function: a call whose
+// result is named, one assignment, an early exit, and a last expression.
+// Before the call there may be a match with two arms whose value is named,
+// with one read between them. A rule never looks into a function that is
+// called. Whether a candidate is right is decided elsewhere, by a proof.
+//
+// Interface
+//   load(text) -> Rules          a parsed implementation. `good` tells
+//                                whether it has no syntax error
+//   function(r, name) -> usize   its function with this name, or 0
+//   start(r, teacher, student)   the function to rearrange, and the one whose
+//                                parameter names a candidate uses
+//   open(r, joined) -> bool      forget all pieces and set those of the common
+//                                shape. False when the function has another
+//                                shape. With `joined` the match is needed too.
+//                                  before    everything before the call
+//                                  call, expr, name     the statement of the
+//                                            call, the call, its result name
+//                                  store     the assignment
+//                                  cond, yes the exit
+//                                  no        the last expression, returned
+//                                and with the match
+//                                  head, selected, read the statements before
+//                                            it, it, the read after it
+//                                  binding   the name of its value
+//                                  join      the match with the call in both
+//                                            arms
+//                                and when the statement before the match is an
+//                                exit too (r.gate)
+//                                  prior, stop          the statements before
+//                                            it, and it
+//   Pieces
+//   say, def, text, lines, rest  set a piece from text, a template, a node, a
+//                                range of statements, the end of the function
+//   branch(r, name, cond, yes, no)
+//   finish(r, name, order, cond, yes, no)
+//                                an if with both templates as blocks, and the
+//                                same with the assignment in both branches,
+//                                before the test, or after a named test
+//   finish_with(r, name, order, cond, store, yes, no)
+//                                with another assignment
+//   sites(r, n, at, template)    the pieces site0, site1 and so on, all empty
+//                                except the one at this place
+//   inverted(r, name, exit, rest)
+//                                the exit with its branches exchanged
+//   fork(r, name, a, b)          the match with these templates as the ends of
+//                                its arms. An empty one leaves the value of
+//                                its arm to the binding
+//   arms(r, name, a, b, form)    the same with more choices, see Form. False
+//                                when the form does not fit the arms
+//   slotted(r, name, a, b, header, at, read)
+//                                the same with a text at the start of the
+//                                second arm and another one after `at` of its
+//                                statements
+//   Candidates
+//   add(r, family, template)     one more, unless there is an equal one or the
+//                                limit is reached
+//   nested(r, family, template)  with the rest inside the exchanged exit
+//                                before the match, if there is one
+//   both(r, family, template)    after the statements before the match, and
+//                                nested
+//   count(r), family(r, i), body(r, i)
+use cert_text::List;
+use cert_text::byte;
+use cert_text::cell;
+use cert_text::put;
+use diag::Diagnostics;
+use lref_text::Words;
+use syn_ast::Ast;
+use syn_ast::get;
+use syn_ast::kind;
+use syn_parse::Parser;
+
+// The largest number of candidates of one search.
+pub const MOST: usize = 3488;
+
+pub const IN_BRANCHES: usize = 0;
+pub const BEFORE_TEST: usize = 1;
+pub const AFTER_TEST: usize = 2;
+
+/// Which arm comes first, and one statement put into an arm.
+#[derive(Copy)]
+pub struct Form { pub reverse: bool, pub insert: bool, pub arm: usize, pub at: usize }
+
+pub struct Rules {
+    pub good: bool,
+    pub source: Vec<u8>,
+    pub parser: Parser,
+    file: usize,
+    // The statements of the function and what the common shape says of them.
+    pub body: usize,
+    pub list: usize,
+    pub total: usize,
+    pub produce: usize,
+    pub write: usize,
+    pub guard: usize,
+    pub tail: usize,
+    // How many statements precede the match, the match statement and its match.
+    pub base: usize,
+    pub choice: usize,
+    pub matching: usize,
+    pub gate: usize,
+    pub has_read: bool,
+    pub w: Words,
+    // A tree for the tokens of a candidate, the names of the parameters in
+    // it, and their new names.
+    teacher: Vec<usize>,
+    student: List,
+    renamed: bool,
+    tokens: Ast,
+    problems: Diagnostics,
+    families: List,
+    bodies: List,
+    sums: Vec<usize>
+}
+
+pub fn load(source: &[u8]) -> Rules uses alloc {
+    let mut parser = syn_parse::parser();
+    let file = syn_parse::parse(&mut parser,&source,0,syn_ast::ROLE_IMPL);
+    let good = diag::error_count(&parser.diags) == 0;
+    let copy = cert_text::copy(&source);
+    let w = lref_text::words();
+    let student = cert_text::list();
+    let tokens = syn_ast::ast();
+    let problems = diag::diagnostics();
+    let families = cert_text::list();
+    let bodies = cert_text::list();
+    Rules {
+        good: good, source: copy, parser: parser, file: file,
+        body: 0, list: 0, total: 0, produce: 0, write: 0, guard: 0, tail: 0,
+        base: 0, choice: 0, matching: 0, gate: 0, has_read: false, w: w,
+        teacher: vec_new(), student: student, renamed: false, tokens: tokens, problems: problems,
+        families: families, bodies: bodies, sums: vec_new()
+    }
+}
+
+pub fn at(r: &Rules, n: usize, field: usize) -> usize { get(&r.parser.tree,n,field) }
+
+pub fn what(r: &Rules, n: usize) -> usize { kind(&r.parser.tree,n) }
+
+pub fn length(r: &Rules, list: usize) -> usize { syn_ast::len(&r.parser.tree,list) }
+
+pub fn nth(r: &Rules, list: usize, i: usize) -> usize { syn_ast::item(&r.parser.tree,list,i) }
+
+pub fn lo(r: &Rules, n: usize) -> usize { syn_ast::lo(&r.parser.tree,n) }
+
+pub fn hi(r: &Rules, n: usize) -> usize { syn_ast::hi(&r.parser.tree,n) }
+
+pub fn function(r: &Rules, name: &[u8]) -> usize {
+    let items = at(&r,r.file,syn_ast::FILE_ITEMS);
+    for i in 0usize..length(&r,items) {
+        let item = nth(&r,items,i);
+        if what(&r,item) != syn_ast::FN_ITEM { continue; }
+        if syn_ast::named(&r.parser.tree,at(&r,item,syn_ast::ITEM_NAME),&name) { return item; }
+    }
+    0
+}
+
+/// The function with this name that has a body and no type parameters, or 0.
+pub fn definition(r: &Rules, name: &[u8]) -> usize {
+    let items = at(&r,r.file,syn_ast::FILE_ITEMS);
+    for i in 0usize..length(&r,items) {
+        let item = nth(&r,items,i);
+        if what(&r,item) != syn_ast::FN_ITEM || !syn_ast::named(&r.parser.tree,at(&r,item,syn_ast::ITEM_NAME),&name) { continue; }
+        if at(&r,item,syn_ast::ITEM_GENERICS) == 0 && at(&r,item,syn_ast::FN_BODY) != 0 { return item; }
+    }
+    0
+}
+
+pub fn parameter(r: &Rules, item: usize, i: usize) -> Vec<u8> uses alloc {
+    let name = at(&r,nth(&r,at(&r,item,syn_ast::FN_PARAMS),i),syn_ast::PARAM_NAME);
+    cert_text::copy(&r.source[lo(&r,name)..hi(&r,name)])
+}
+
+/// Choose the functions. Call this once.
+pub fn start(r: &mut Rules, teacher: usize, student: usize) uses alloc {
+    r.body = at(&r,teacher,syn_ast::FN_BODY);
+    if r.body != 0 {
+        r.list = at(&r,r.body,syn_ast::BLOCK_STATEMENTS);
+        r.total = length(&r,r.list);
+        r.tail = at(&r,r.body,syn_ast::BLOCK_TAIL);
+    }
+    let mut n = length(&r,at(&r,teacher,syn_ast::FN_PARAMS));
+    let m = length(&r,at(&r,student,syn_ast::FN_PARAMS));
+    if m < n { n = m; }
+    for i in 0usize..n {
+        let before = parameter(&r,teacher,i);
+        let after = parameter(&r,student,i);
+        if !lref_text::is(&before,&after) { r.renamed = true; }
+        let id = syn_ast::intern(&mut r.tokens,&before);
+        cell(&mut r.teacher,id);
+        cert_text::push(&mut r.student,&after);
+    }
+}
+
+// ---- Reading the function --------------------------------------------------
+
+pub fn statement(r: &Rules, i: usize) -> usize { nth(&r,r.list,i) }
+
+/// An if without else whose block ends with a return, or 0.
+pub fn exit(r: &Rules, stmt: usize) -> usize {
+    if what(&r,stmt) != syn_ast::EXPR_STATEMENT { return 0; }
+    let n = at(&r,stmt,syn_ast::EXPR_STATEMENT_EXPR);
+    if what(&r,n) != syn_ast::IF { return 0; }
+    if at(&r,n,syn_ast::IF_PATTERN) != 0 || at(&r,n,syn_ast::IF_ELSE) != 0 { return 0; }
+    let stmts = at(&r,at(&r,n,syn_ast::IF_THEN),syn_ast::BLOCK_STATEMENTS);
+    let count = length(&r,stmts);
+    if count == 0 { return 0; }
+    if what(&r,nth(&r,stmts,count-1)) != syn_ast::RETURN { return 0; }
+    n
+}
+
+/// The value a let statement names, or 0 for another statement.
+pub fn value_of(r: &Rules, stmt: usize) -> usize {
+    if what(&r,stmt) != syn_ast::LET { return 0; }
+    at(&r,stmt,syn_ast::LET_VALUE)
+}
+
+/// A field, or a variable or constant.
+pub fn is_place(r: &Rules, n: usize) -> bool {
+    let k = what(&r,n);
+    k == syn_ast::FIELD || k == syn_ast::PATH
+}
+
+/// Fields of a variable, or the variable itself.
+pub fn is_plain(r: &Rules, n: usize) -> bool {
+    let mut e = n;
+    while what(&r,e) == syn_ast::FIELD { e = at(&r,e,syn_ast::BASE); }
+    what(&r,e) == syn_ast::PATH
+}
+
+fn plain_let(r: &Rules, stmt: usize) -> bool {
+    at(&r,stmt,syn_ast::LET_MUT) == 0 && at(&r,stmt,syn_ast::LET_TYPE) == 0
+}
+
+/// Whether an arm of the match has the pattern `_`.
+pub fn catches_all(r: &Rules) -> bool {
+    let all = at(&r,r.matching,syn_ast::MATCH_ARMS);
+    for i in 0usize..length(&r,all) {
+        let pattern = at(&r,nth(&r,all,i),syn_ast::ARM_PATTERN);
+        if what(&r,pattern) == syn_ast::PAT_WILDCARD { return true; }
+    }
+    false
+}
+
+/// Whether there are one to eight statements before the match, all exits.
+pub fn only_exits(r: &Rules) -> bool {
+    if r.base < 1 || r.base > 8 { return false; }
+    for i in 0usize..r.base {
+        if exit(&r,statement(&r,i)) == 0 { return false; }
+    }
+    true
+}
+
+// ---- Pieces ----------------------------------------------------------------
+
+pub fn say(r: &mut Rules, name: &[u8], value: &[u8]) uses alloc { lref_text::set(&mut r.w,&name,&value); }
+
+pub fn def(r: &mut Rules, name: &[u8], template: &[u8]) uses alloc { lref_text::def(&mut r.w,&name,&template); }
+
+pub fn empty(r: &Rules, name: &[u8]) -> bool { lref_text::empty(&r.w,&name) }
+
+pub fn text(r: &mut Rules, name: &[u8], node: usize) uses alloc {
+    let a = lo(&r,node);
+    let b = hi(&r,node);
+    lref_text::set(&mut r.w,&name,&r.source[a..b]);
+}
+
+// The lines after the first lose the blanks they have in common, so that a
+// statement can move to another depth.
+fn put_statement(out: &mut Vec<u8>, s: &[u8]) uses alloc {
+    let first = lref_text::line_end(&s,0);
+    put(&mut out,&s[0..first]);
+    byte(&mut out,10);
+    let begin = lref_text::next_line(&s,first);
+    let mut pad = 0usize;
+    let mut found = false;
+    let mut i = begin;
+    while i < s.len() {
+        let end = lref_text::line_end(&s,i);
+        if !lref_text::blank(&s[i..end]) {
+            let n = lref_text::leading(&s[i..end]);
+            if !found || n < pad { pad = n; }
+            found = true;
+        }
+        i = lref_text::next_line(&s,end);
+    }
+    i = begin;
+    while i < s.len() {
+        let end = lref_text::line_end(&s,i);
+        let mut from = i;
+        // A shorter line, or one with a character across this point, stays.
+        if pad <= end-i && (pad == end-i || s[i+pad]&192 != 128) { from = i+pad; }
+        put(&mut out,&s[from..end]);
+        byte(&mut out,10);
+        i = lref_text::next_line(&s,end);
+    }
+}
+
+pub fn put_lines(r: &Rules, out: &mut Vec<u8>, list: usize, from: usize, to: usize) uses alloc {
+    for i in from..to {
+        let n = nth(&r,list,i);
+        put_statement(&mut out,&r.source[lo(&r,n)..hi(&r,n)]);
+    }
+}
+
+pub fn lines(r: &mut Rules, name: &[u8], from: usize, to: usize) uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_lines(&r,&mut out,r.list,from,to);
+    say(&mut r,&name,&out);
+}
+
+/// The statements of a block.
+pub fn inner(r: &mut Rules, name: &[u8], block: usize) uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let list = at(&r,block,syn_ast::BLOCK_STATEMENTS);
+    put_lines(&r,&mut out,list,0,length(&r,list));
+    say(&mut r,&name,&out);
+}
+
+pub fn put_rest(r: &Rules, out: &mut Vec<u8>, from: usize) uses alloc {
+    put_lines(&r,&mut out,r.list,from,r.total);
+    if r.tail != 0 {
+        put(&mut out,b"return ");
+        put(&mut out,&r.source[lo(&r,r.tail)..hi(&r,r.tail)]);
+        put(&mut out,b";\n");
+    }
+}
+
+/// The statements from here on and the last expression, returned.
+pub fn rest(r: &mut Rules, name: &[u8], from: usize) uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_rest(&r,&mut out,from);
+    say(&mut r,&name,&out);
+}
+
+pub fn put_branch(out: &mut Vec<u8>, cond: &[u8], yes: &[u8], no: &[u8]) uses alloc {
+    put(&mut out,b"if ");
+    put(&mut out,&cond);
+    put(&mut out,b" {\n");
+    lref_text::indent(&mut out,&yes);
+    put(&mut out,b"} else {\n");
+    lref_text::indent(&mut out,&no);
+    put(&mut out,b"}\n");
+}
+
+pub fn branch(r: &mut Rules, name: &[u8], cond: &[u8], yes: &[u8], no: &[u8]) uses alloc {
+    let a = lref_text::fill(&r.w,&cond);
+    let b = lref_text::fill(&r.w,&yes);
+    let c = lref_text::fill(&r.w,&no);
+    let mut out: Vec<u8> = vec_new();
+    put_branch(&mut out,&a,&b,&c);
+    say(&mut r,&name,&out);
+}
+
+pub fn finish_with(r: &mut Rules, name: &[u8], order: usize, cond: &[u8], store: &[u8], yes: &[u8], no: &[u8]) uses alloc {
+    let a = lref_text::fill(&r.w,&cond);
+    let commit = lref_text::fill(&r.w,&store);
+    let b = lref_text::fill(&r.w,&yes);
+    let c = lref_text::fill(&r.w,&no);
+    let mut out: Vec<u8> = vec_new();
+    if order == IN_BRANCHES {
+        let mut hit = cert_text::copy(&commit);
+        put(&mut hit,&b);
+        let mut miss = cert_text::copy(&commit);
+        put(&mut miss,&c);
+        put_branch(&mut out,&a,&hit,&miss);
+    } else if order == AFTER_TEST {
+        put(&mut out,b"let learn_test = ");
+        put(&mut out,&a);
+        put(&mut out,b";\n");
+        put(&mut out,&commit);
+        put_branch(&mut out,b"learn_test",&b,&c);
+    } else {
+        put(&mut out,&commit);
+        put_branch(&mut out,&a,&b,&c);
+    }
+    say(&mut r,&name,&out);
+}
+
+pub fn finish(r: &mut Rules, name: &[u8], order: usize, cond: &[u8], yes: &[u8], no: &[u8]) uses alloc {
+    finish_with(&mut r,&name,order,&cond,b"{store}",&yes,&no);
+}
+
+pub fn sites(r: &mut Rules, n: usize, position: usize, template: &[u8]) uses alloc {
+    let value = lref_text::fill(&r.w,&template);
+    for i in 0usize..n {
+        r.w.at = i;
+        if i == position { say(&mut r,b"site@",&value); } else { say(&mut r,b"site@",b""); }
+    }
+}
+
+fn put_inverted(r: &Rules, out: &mut Vec<u8>, guard: usize, following: &[u8]) uses alloc {
+    let cond = at(&r,guard,syn_ast::IF_COND);
+    let list = at(&r,at(&r,guard,syn_ast::IF_THEN),syn_ast::BLOCK_STATEMENTS);
+    let mut hit: Vec<u8> = vec_new();
+    put_lines(&r,&mut hit,list,0,length(&r,list));
+    put(&mut out,b"if !(");
+    put(&mut out,&r.source[lo(&r,cond)..hi(&r,cond)]);
+    put(&mut out,b") {\n");
+    lref_text::indent(&mut out,&following);
+    put(&mut out,b"} else {\n");
+    lref_text::indent(&mut out,&hit);
+    put(&mut out,b"}\n");
+}
+
+pub fn inverted(r: &mut Rules, name: &[u8], guard: usize, following: &[u8]) uses alloc {
+    let inside = lref_text::fill(&r.w,&following);
+    let mut out: Vec<u8> = vec_new();
+    put_inverted(&r,&mut out,guard,&inside);
+    say(&mut r,&name,&out);
+}
+
+// ---- The match -------------------------------------------------------------
+
+pub fn form(reverse: bool) -> Form { Form { reverse: reverse, insert: false, arm: 0, at: 0 } }
+
+pub fn slot(arm: usize, position: usize) -> Form { Form { reverse: false, insert: true, arm: arm, at: position } }
+
+// A match with two arms whose value gets a plain name.
+fn two_arms(r: &Rules, stmt: usize) -> bool {
+    let m = value_of(&r,stmt);
+    if m == 0 || !plain_let(&r,stmt) { return false; }
+    if what(&r,m) != syn_ast::MATCH { return false; }
+    length(&r,at(&r,m,syn_ast::MATCH_ARMS)) == 2
+}
+
+// One arm. `ends` tells whether the arm goes on with `following` instead of
+// giving its value to the binding.
+fn put_arm(r: &Rules, out: &mut Vec<u8>, stmt: usize, i: usize, ends: bool, following: &[u8], header: &[u8], form: Form, read: &[u8]) -> bool uses alloc {
+    let m = value_of(&r,stmt);
+    let arm = nth(&r,at(&r,m,syn_ast::MATCH_ARMS),i);
+    let pattern = at(&r,arm,syn_ast::ARM_PATTERN);
+    let body = at(&r,arm,syn_ast::ARM_BODY);
+    let mut code = cert_text::copy(&header);
+    put(&mut out,&r.source[lo(&r,pattern)..hi(&r,pattern)]);
+    put(&mut out,b" => ");
+    if !ends {
+        if header.len() == 0 { put(&mut out,&r.source[lo(&r,body)..hi(&r,body)]); }
+        else {
+            put(&mut code,&r.source[lo(&r,body)..hi(&r,body)]);
+            let whole = lref_text::block(&code);
+            put(&mut out,&whole);
+        }
+        put(&mut out,b",\n");
+        return true;
+    }
+    let mut value = body;
+    let here = form.insert && form.arm == i;
+    if what(&r,body) == syn_ast::BLOCK {
+        let list = at(&r,body,syn_ast::BLOCK_STATEMENTS);
+        let count = length(&r,list);
+        if here {
+            if form.at > count { return false; }
+            put_lines(&r,&mut code,list,0,form.at);
+            put(&mut code,&read);
+            put_lines(&r,&mut code,list,form.at,count);
+        } else { put_lines(&r,&mut code,list,0,count); }
+        value = at(&r,body,syn_ast::BLOCK_TAIL);
+        if value == 0 { return false; }
+    } else if here { return false; }
+    let name = at(&r,stmt,syn_ast::LET_NAME);
+    put(&mut code,b"let ");
+    put(&mut code,&r.source[lo(&r,name)..hi(&r,name)]);
+    put(&mut code,b" = ");
+    put(&mut code,&r.source[lo(&r,value)..hi(&r,value)]);
+    put(&mut code,b";\n");
+    put(&mut code,&following);
+    let whole = lref_text::block(&code);
+    put(&mut out,&whole);
+    put(&mut out,b",\n");
+    true
+}
+
+/// The statement as a match whose arms end with the filled templates. The
+/// texts `header0` and `header1` go before everything else in their arm.
+pub fn arms_of(r: &mut Rules, stmt: usize, name: &[u8], a: &[u8], b: &[u8], header0: &[u8], header1: &[u8], form: Form, read: &[u8]) -> bool uses alloc {
+    if !two_arms(&r,stmt) { return false; }
+    let first = lref_text::fill(&r.w,&a);
+    let second = lref_text::fill(&r.w,&b);
+    let before = lref_text::fill(&r.w,&header0);
+    let between = lref_text::fill(&r.w,&header1);
+    let insertion = lref_text::fill(&r.w,&read);
+    let mut inside: Vec<u8> = vec_new();
+    for k in 0usize..2 {
+        let i = if form.reverse { 1-k } else { k };
+        let fits = if i == 0 { put_arm(&r,&mut inside,stmt,0,a.len() > 0,&first,&before,form,&insertion) }
+            else { put_arm(&r,&mut inside,stmt,1,b.len() > 0,&second,&between,form,&insertion) };
+        if !fits { return false; }
+    }
+    let scrutinee = at(&r,value_of(&r,stmt),syn_ast::MATCH_VALUE);
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"match ");
+    put(&mut out,&r.source[lo(&r,scrutinee)..hi(&r,scrutinee)]);
+    put(&mut out,b" ");
+    let whole = lref_text::block(&inside);
+    put(&mut out,&whole);
+    say(&mut r,&name,&out);
+    true
+}
+
+/// The same for the match of the common shape, without an insertion.
+pub fn arms(r: &mut Rules, name: &[u8], a: &[u8], b: &[u8], header0: &[u8], header1: &[u8], reverse: bool) uses alloc {
+    let stmt = r.choice;
+    let done = arms_of(&mut r,stmt,&name,&a,&b,&header0,&header1,form(reverse),b"");
+    // The common shape has been checked with ends for both arms.
+    assert done;
+}
+
+pub fn fork(r: &mut Rules, name: &[u8], a: &[u8], b: &[u8]) uses alloc { arms(&mut r,&name,&a,&b,b"",b"",false); }
+
+pub fn slotted(r: &mut Rules, name: &[u8], a: &[u8], b: &[u8], header: &[u8], position: usize, read: &[u8]) -> bool uses alloc {
+    let stmt = r.choice;
+    arms_of(&mut r,stmt,&name,&a,&b,b"",&header,slot(1,position),&read)
+}
+
+// ---- The common shape ------------------------------------------------------
+
+fn joins(r: &mut Rules, prefix: usize) -> bool uses alloc {
+    if !plain_let(&r,r.produce) || prefix == 0 { return false; }
+    let mut base = prefix-1;
+    let mut reads = false;
+    // A read between the match and the call.
+    if prefix >= 2 {
+        let value = value_of(&r,statement(&r,prefix-1));
+        if value != 0 && is_place(&r,value) { reads = true; base = prefix-2; }
+    }
+    let choice = statement(&r,base);
+    if !arms_of(&mut r,choice,b"join",b"{expr}",b"{expr}",b"",b"",form(false),b"") { return false; }
+    r.base = base;
+    r.choice = choice;
+    r.matching = value_of(&r,choice);
+    r.has_read = reads;
+    lines(&mut r,b"head",0,base);
+    lines(&mut r,b"selected",base,base+1);
+    if reads { lines(&mut r,b"read",base+1,base+2); } else { say(&mut r,b"read",b""); }
+    let name = at(&r,choice,syn_ast::LET_NAME);
+    text(&mut r,b"binding",name);
+    r.gate = 0;
+    if base > 0 {
+        let gate = exit(&r,statement(&r,base-1));
+        if gate != 0 {
+            r.gate = gate;
+            lines(&mut r,b"prior",0,base-1);
+            lines(&mut r,b"stop",base-1,base);
+        }
+    }
+    true
+}
+
+pub fn open(r: &mut Rules, joined: bool) -> bool uses alloc {
+    r.w = lref_text::words();
+    r.gate = 0;
+    if r.body == 0 || r.total < 3 || r.tail == 0 { return false; }
+    let prefix = r.total-3;
+    r.produce = statement(&r,prefix);
+    r.write = statement(&r,prefix+1);
+    r.guard = exit(&r,statement(&r,prefix+2));
+    let value = value_of(&r,r.produce);
+    if value == 0 || what(&r,value) != syn_ast::CALL { return false; }
+    if what(&r,r.write) != syn_ast::ASSIGN || r.guard == 0 { return false; }
+    lines(&mut r,b"before",0,prefix);
+    lines(&mut r,b"call",prefix,prefix+1);
+    lines(&mut r,b"store",prefix+1,prefix+2);
+    text(&mut r,b"expr",value);
+    let name = at(&r,r.produce,syn_ast::LET_NAME);
+    text(&mut r,b"name",name);
+    let cond = at(&r,r.guard,syn_ast::IF_COND);
+    text(&mut r,b"cond",cond);
+    let then = at(&r,r.guard,syn_ast::IF_THEN);
+    inner(&mut r,b"yes",then);
+    rest(&mut r,b"no",prefix+3);
+    if !joined { return true; }
+    joins(&mut r,prefix)
+}
+
+/// Whether there is a match and a call to join, asked after open(r, false).
+pub fn joined(r: &mut Rules) -> bool uses alloc { let prefix = r.total-3; joins(&mut r,prefix) }
+
+// ---- Candidates ------------------------------------------------------------
+
+pub fn count(r: &Rules) -> usize { r.sums.len() }
+
+pub fn family(r: &Rules, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&r.families,i) }
+
+pub fn body(r: &Rules, i: usize) -> Vec<u8> uses alloc { cert_text::entry(&r.bodies,i) }
+
+fn sum(s: &[u8]) -> usize {
+    let mut h = 14695981039346656037usize;
+    for i in 0usize..s.len() { h = (h ^ (s[i] as usize)) *% 1099511628211; }
+    h
+}
+
+// Which parameter this is, or their number.
+fn renamed(r: &Rules, name: usize) -> usize {
+    for i in 0usize..r.teacher.len() {
+        if r.teacher[i] == name { return i; }
+    }
+    r.teacher.len()
+}
+
+/// Give the parameters their new names, all at once. A field, a name after
+/// `::`, a text and a comment stay. A name that is captured needs the proof.
+pub fn rename(r: &mut Rules, body: &[u8]) -> Vec<u8> uses alloc {
+    if !r.renamed { return cert_text::copy(&body); }
+    let tokens = syn_lex::lex(&mut r.tokens,&mut r.problems,&body,0);
+    let mut out: Vec<u8> = vec_new();
+    let mut done = 0usize;
+    for i in 0usize..syn_lex::count(&tokens) {
+        if syn_lex::kind(&tokens,i) != syn_lex::NAME { continue; }
+        if i > 0 {
+            let last = syn_lex::kind(&tokens,i-1);
+            if last == syn_lex::P_DOT || last == syn_lex::P_COLON_COLON { continue; }
+        }
+        let k = renamed(&r,syn_lex::text(&tokens,i));
+        if k == r.teacher.len() { continue; }
+        let new = cert_text::entry(&r.student,k);
+        put(&mut out,&body[done..syn_lex::lo(&tokens,i)]);
+        put(&mut out,&new);
+        done = syn_lex::hi(&tokens,i);
+    }
+    put(&mut out,&body[done..body.len()]);
+    out
+}
+
+pub fn add_text(r: &mut Rules, family: &[u8], code: &[u8]) uses alloc {
+    if r.sums.len() >= MOST { return; }
+    let plain = lref_text::block(&code);
+    let body = rename(&mut r,&plain);
+    let key = sum(&body);
+    for i in 0usize..r.sums.len() {
+        if r.sums[i] == key && cert_text::compare_entry(&r.bodies,i,&body) == 0 { return; }
+    }
+    cell(&mut r.sums,key);
+    cert_text::push(&mut r.families,&family);
+    cert_text::push(&mut r.bodies,&body);
+}
+
+pub fn add(r: &mut Rules, family: &[u8], template: &[u8]) uses alloc {
+    let code = lref_text::fill(&r.w,&template);
+    add_text(&mut r,&family,&code);
+}
+
+pub fn nested(r: &mut Rules, family: &[u8], template: &[u8]) uses alloc {
+    if r.gate == 0 { return; }
+    let inside = lref_text::fill(&r.w,&template);
+    let mut out = lref_text::get(&r.w,b"prior");
+    put_inverted(&r,&mut out,r.gate,&inside);
+    add_text(&mut r,&family,&out);
+}
+
+pub fn both(r: &mut Rules, family: &[u8], template: &[u8]) uses alloc {
+    let body = lref_text::fill(&r.w,&template);
+    let mut code = lref_text::get(&r.w,b"head");
+    put(&mut code,&body);
+    add_text(&mut r,&family,&code);
+    nested(&mut r,&family,&template);
+}

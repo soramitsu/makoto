@@ -1,0 +1,357 @@
+// A numeric model of an ordinary function: its rows, the answers of the
+// teacher, the search of each output and what the command needs of them.
+//
+// Interface
+//   train(p, teacher, target, o, params, problem) -> Option<Fit>
+//        None is a refusal with its reason in `problem`. `params` are the
+//        names of the target's parameters in their order
+//   earlier(p, teacher, target, o, params, problem)
+//        the search of revision 48cecfbf, for comparisons with its reports:
+//        a sequence has no columns of folds, and there are no error trees or
+//        sums of trees unless they were asked for
+//   from_examples(p, teacher, target, cells, labels, o, params, problem)
+//        the same with answers that the caller has already
+//   choices(f) -> usize           how many combinations to try, at most 16
+//   choice(f, i) -> Vec<usize>    the i-th: a rank for each output
+//   seeds(f) -> Vec<usize>        the ranks of one output for a warm start
+//   optimization(f, choice)       the name of a shorter form, or empty. The
+//                                 command tries it before the plain one
+//   body(f, p, teacher, target, choice, optimized, out, problem) -> bool
+//        the new body, braces included. There is no helper function
+//   model(d, f, choice) -> usize  the member `model` of learn.json
+//   validate(d, f, q, target, choice, problem) -> usize
+//        run the target of the new program `q` on all rows. The member
+//        `validation`, or NONE when it differs from the model or is not
+//        within the error
+//   picks(f) -> Vec<usize>        the rows for a measurement
+//   arguments(h, p, fid, f, row, args)   the parameters for one of them
+//   predict(f, cells, choice, out) -> bool    the answers of the models
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use core_types::append;
+use image::Image;
+use int_heap::Heap;
+use lnum_dynamic::Encoding;
+use lnum_heads::Heads;
+use lnum_measure::Labels;
+use lnum_measure::Probes;
+use lnum_rows::Rows;
+use lnum_shape::Shape;
+use lpkg_options::Options;
+use model::signed;
+
+pub struct Fit {
+    pub shape: Shape,
+    pub encoding: Encoding,
+    pub rows: Rows,
+    pub labels: Labels,
+    pub probes: Probes,
+    pub heads: Heads,
+    pub params: List,
+    // Lists of ranks, best first.
+    pub ranks: Vec<usize>,
+    pub family: usize,
+    pub error: i64,
+    pub fold: bool,
+    // The contract leaves one result.
+    pub exact: bool
+}
+
+pub fn outputs(f: &Fit) -> usize { f.shape.outputs.len() }
+
+// The constants of the two modules have different orders.
+fn family_of(architecture: usize) -> usize {
+    if architecture == lpkg_options::CONSTANT { return general_search::CONSTANT; }
+    if architecture == lpkg_options::AFFINE { return general_search::AFFINE; }
+    if architecture == lpkg_options::TREE { return general_search::TREE; }
+    if architecture == lpkg_options::ERROR_TREE { return general_search::ERROR_TREE; }
+    if architecture == lpkg_options::BOOSTED { return general_search::BOOSTED; }
+    if architecture == lpkg_options::RELU { return general_search::RELU; }
+    if architecture == lpkg_options::DEEP { return general_search::DEEP; }
+    if architecture == lpkg_options::SCALE { return general_search::SCALE; }
+    general_search::AUTO
+}
+
+fn objective_of(objective: usize) -> usize {
+    if objective == lpkg_options::ACCURACY { return general_search::ACCURACY; }
+    if objective == lpkg_options::SIZE { return general_search::SIZE; }
+    general_search::LATENCY
+}
+
+// All inputs of a channel get a division alone, unless something else was
+// asked for.
+fn family(o: &Options, s: &Shape) -> usize {
+    if o.architecture != lpkg_options::NONE { return family_of(o.architecture); }
+    if o.structure == lpkg_options::FOLD { return general_search::AFFINE; }
+    if o.probes == lpkg_options::NONE && s.channel && o.objective == lpkg_options::LATENCY && o.sampling == lpkg_options::EXHAUSTIVE { return general_search::SCALE; }
+    general_search::AUTO
+}
+
+fn fits(family: usize, s: &Shape, problem: &mut Vec<u8>) -> bool uses alloc {
+    if family != general_search::SCALE || s.channel { return true; }
+    put(&mut problem,b"scale expects fn(u16) -> u8");
+    false
+}
+
+fn copied(from: &List) -> List uses alloc {
+    let mut out = cert_text::list();
+    for i in 0usize..cert_text::entries(&from) {
+        let one = cert_text::entry(&from,i);
+        cert_text::push(&mut out,&one);
+    }
+    out
+}
+
+fn fitted(p: &Image, teacher: usize, target: usize, o: &Options, params: &List, earlier: bool, problem: &mut Vec<u8>) -> Option<Fit> uses alloc,env,fs,io {
+    let mut e = lnum_dynamic::load_with(&p,teacher,&o,!earlier,&mut problem)?;
+    let mut s = lnum_shape::shape();
+    let encoded = e.kind != lnum_dynamic::NONE;
+    let mut r = lnum_rows::empty();
+    if encoded { for j in 0usize..lnum_dynamic::features(&e) { lnum_shape::input(&mut s,lnum_dynamic::low(&e,j),lnum_dynamic::high(&e,j)); } }
+    if !lnum_shape::read(&p,teacher,target,encoded,&mut s,&mut problem) { return None; }
+    if encoded {
+        lnum_dynamic::rows(&e,&mut r.cells);
+        r.width = lnum_dynamic::features(&e);
+        r.mode = if o.sampling == lpkg_options::GENERATED { lnum_rows::GENERATED } else { lnum_rows::PROVIDED };
+    } else {
+        let b = lnum_shape::bounds(&s,0);
+        if !lnum_rows::choose(&o,&b,&mut r,&mut problem) { return None; }
+    }
+    let kind = family(&o,&s);
+    if !fits(kind,&s,&mut problem) { return None; }
+    let mut m = lnum_measure::labels();
+    let mut q = lnum_measure::probes();
+    let asked = if o.probes == lpkg_options::NONE { lnum_measure::all(&p,teacher,&s,&r,&e,&mut m,&mut problem) }
+        else { lnum_measure::acquire(&p,teacher,&s,&mut r,&mut e,o.probes,&mut m,&mut q,&mut problem) };
+    if !asked { return None; }
+    let error = o.max_error as i64;
+    let mut h = lnum_heads::heads();
+    let way = if earlier { lnum_heads::EARLIER } else if e.kind == lnum_dynamic::SEQUENCE { lnum_heads::ORDERED } else { lnum_heads::PLAIN };
+    if !lnum_heads::run(&r.cells,&m.cells,&s,kind,objective_of(o.objective),error,way,&mut h,&mut problem) { return None; }
+    let ranks = lnum_heads::choices(&h);
+    let exact = encoded && lnum_exact::unique_result(&p,teacher,target);
+    let names = copied(&params);
+    let made = Fit { shape: s, encoding: e, rows: r, labels: m, probes: q, heads: h, params: names, ranks: ranks,
+        family: kind, error: error, fold: encoded && o.structure == lpkg_options::FOLD, exact: exact };
+    Some(made)
+}
+
+pub fn train(p: &Image, teacher: usize, target: usize, o: &Options, params: &List, problem: &mut Vec<u8>) -> Option<Fit> uses alloc,env,fs,io {
+    fitted(&p,teacher,target,&o,&params,false,&mut problem)
+}
+
+pub fn earlier(p: &Image, teacher: usize, target: usize, o: &Options, params: &List, problem: &mut Vec<u8>) -> Option<Fit> uses alloc,env,fs,io {
+    fitted(&p,teacher,target,&o,&params,true,&mut problem)
+}
+
+pub fn from_examples(p: &Image, teacher: usize, target: usize, cells: &[u64], labels: &[u64], o: &Options, params: &List, problem: &mut Vec<u8>) -> Option<Fit> uses alloc {
+    let mut s = lnum_shape::shape();
+    if !lnum_shape::read(&p,teacher,target,false,&mut s,&mut problem) { return None; }
+    let kind = if o.architecture == lpkg_options::NONE { general_search::AUTO } else { family_of(o.architecture) };
+    if !fits(kind,&s,&mut problem) { return None; }
+    let mut r = lnum_rows::empty();
+    r.width = lnum_shape::features(&s);
+    r.mode = lnum_rows::EXAMPLES;
+    for i in 0usize..cells.len() { append(&mut r.cells,cells[i]); }
+    let mut m = lnum_measure::labels();
+    for i in 0usize..labels.len() { append(&mut m.cells,labels[i]); }
+    let error = o.max_error as i64;
+    let mut h = lnum_heads::heads();
+    if !lnum_heads::run(&r.cells,&m.cells,&s,kind,objective_of(o.objective),error,lnum_heads::PLAIN,&mut h,&mut problem) { return None; }
+    let ranks = lnum_heads::choices(&h);
+    let e = lnum_dynamic::plain();
+    let q = lnum_measure::probes();
+    let names = copied(&params);
+    let made = Fit { shape: s, encoding: e, rows: r, labels: m, probes: q, heads: h, params: names, ranks: ranks,
+        family: kind, error: error, fold: false, exact: false };
+    Some(made)
+}
+
+// ---- Choices ----------------------------------------------------------------------
+
+pub fn choices(f: &Fit) -> usize { f.ranks.len()/outputs(&f) }
+
+pub fn choice(f: &Fit, i: usize) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let n = outputs(&f);
+    for k in 0usize..n { core_types::append_index(&mut out,f.ranks[i*n+k]); }
+    out
+}
+
+pub fn seeds(f: &Fit) -> Vec<usize> uses alloc { lnum_heads::seeds(&f.heads) }
+
+// The cells of the model of an output.
+fn first_cell(f: &Fit, output: usize, rank: usize) -> usize {
+    lnum_heads::first_cell(&f.heads,lnum_heads::trial(&f.heads,output,rank))
+}
+
+fn end_cell(f: &Fit, output: usize, rank: usize) -> usize {
+    lnum_heads::end_cell(&f.heads,lnum_heads::trial(&f.heads,output,rank))
+}
+
+// Two equal weights on sums that are never negative can share one total.
+fn fuses(f: &Fit, rank: usize) -> bool {
+    let at = first_cell(&f,0,rank);
+    if signed(f.heads.kept.cells[at]) != model::NETWORK || f.heads.kept.cells[at+3] != 0 { return false; }
+    if signed(f.shape.lows[2]) != 0 { return false; }
+    let mut found = 0usize;
+    let mut one = 0u64;
+    for j in 3usize..f.shape.lows.len() {
+        let w = f.heads.kept.cells[at+model::START+1+j];
+        if w == 0 { continue; }
+        if found == 1 && w != one { return false; }
+        one = w;
+        found += 1;
+    }
+    found == 2
+}
+
+pub fn optimization(f: &Fit, choice: &[usize]) -> Vec<u8> uses alloc {
+    if choice.len() != 1 { return vec_new(); }
+    if f.encoding.kind == lnum_dynamic::GRAPH && fuses(&f,choice[0]) { return cert_text::copy(b"fused-reductions"); }
+    if f.encoding.kind == lnum_dynamic::SEQUENCE && f.exact {
+        let mut marks = [0usize; 32];
+        lnum_text::used(&f.heads,&choice,&mut marks);
+        let mut ends = marks[0] == 0;
+        for j in 3usize..32 { if marks[j] != 0 { ends = false; } }
+        if ends { return cert_text::copy(b"endpoints"); }
+    }
+    vec_new()
+}
+
+pub fn body(f: &Fit, p: &Image, teacher: usize, target: usize, choice: &[usize], optimized: bool, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    lnum_text::body(&p,teacher,target,&f.params,&f.shape,&f.encoding,&f.heads,&choice,optimized,&mut out,&mut problem)
+}
+
+// ---- Report -----------------------------------------------------------------------
+
+fn put_count(d: &mut Doc, t: usize, name: &[u8], n: usize) uses alloc { lbench_json::put_count(&mut d,t,&name,n as u64); }
+
+pub fn model(d: &mut Doc, f: &Fit, choice: &[usize]) -> usize uses alloc {
+    let width = f.shape.lows.len();
+    let mut out = 0usize;
+    if choice.len() == 1 { out = lnum_report::head(&mut d,&f.heads,0,choice[0],width); }
+    else {
+        out = cert_value::table(&mut d);
+        cert_value::put_text(&mut d,out,b"family",b"product");
+        let list = cert_value::put_array(&mut d,out,b"outputs");
+        for output in 0usize..choice.len() {
+            let one = lnum_report::head(&mut d,&f.heads,output,choice[output],width);
+            cert_value::push(&mut d,list,one);
+        }
+    }
+    if f.encoding.kind != lnum_dynamic::NONE {
+        let mut marks = [0usize; 32];
+        lnum_text::used(&f.heads,&choice,&mut marks);
+        let kind = lnum_dynamic::kind_name(&f.encoding);
+        cert_value::put_text(&mut d,out,b"encoder",&kind);
+        let all = cert_value::put_array(&mut d,out,b"features");
+        let active = cert_value::put_array(&mut d,out,b"active_features");
+        for j in 0usize..width {
+            let name = lnum_dynamic::feature(&f.encoding,j);
+            cert_value::push_text(&mut d,all,&name);
+            if marks[j] != 0 { cert_value::push_text(&mut d,active,&name); }
+        }
+    }
+    let mut family = cert_text::copy(b"fold");
+    if !f.fold {
+        let plain = lnum_heads::family_name(f.family);
+        cert_text::reset(&mut family,&plain);
+    }
+    cert_value::put_text(&mut d,out,b"architecture",&family);
+    cert_value::put_integer(&mut d,out,b"max_error",f.error);
+    put_count(&mut d,out,b"observations",lnum_rows::count(&f.rows));
+    out
+}
+
+pub fn predict(f: &Fit, cells: &[u64], choice: &[usize], out: &mut Vec<u64>) -> bool uses alloc {
+    for output in 0usize..choice.len() {
+        let ty = f.shape.outputs[output];
+        let at = first_cell(&f,output,choice[output]);
+        let end = end_cell(&f,output,choice[output]);
+        match model::predict(&f.heads.kept.cells[at..end],&cells,lnum_shape::low(ty),lnum_shape::high(ty)) {
+            Some(y) => { append(&mut out,model::bits(y)); },
+            None => { return false; },
+        }
+    }
+    true
+}
+
+fn apart(a: i64, b: i64) -> u64 { if a < b { (b-a) as u64 } else { (a-b) as u64 } }
+
+fn at_row(template: &[u8], error: &[u8], row: usize, output: usize) -> Vec<u8> uses alloc {
+    let mut i: Vec<u8> = vec_new();
+    cert_text::number(&mut i,row as u64);
+    let mut j: Vec<u8> = vec_new();
+    cert_text::number(&mut j,output as u64);
+    if error.len() == 0 { return fill(&template,&i,&j,b""); }
+    fill(&template,&error,&i,&j)
+}
+
+pub fn validate(d: &mut Doc, f: &Fit, q: &Image, target: usize, choice: &[usize], problem: &mut Vec<u8>) -> usize uses alloc,io {
+    let mut m = lnum_measure::labels();
+    if !lnum_measure::all(&q,target,&f.shape,&f.rows,&f.encoding,&mut m,&mut problem) { return cert_value::NONE; }
+    let n = lnum_rows::count(&f.rows);
+    let width = f.rows.width;
+    let mut exact = 0usize;
+    let mut most = 0u64;
+    let mut total = 0u64;
+    for i in 0usize..n {
+        let mut same = true;
+        let mut wanted: Vec<u64> = vec_new();
+        let known = predict(&f,&f.rows.cells[i*width..(i+1)*width],&choice,&mut wanted);
+        for j in 0usize..choice.len() {
+            let at = i*choice.len()+j;
+            if !known && j >= wanted.len() || wanted[j] != m.cells[at] {
+                let words = at_row(b"emitted code disagrees with model on row {}, output {}",b"",i,j);
+                put(&mut problem,&words);
+                return cert_value::NONE;
+            }
+            let error = apart(signed(f.labels.cells[at]),signed(m.cells[at]));
+            if error > f.error as u64 || lnum_shape::high(f.shape.outputs[j]) == 1 && error != 0 {
+                let mut size: Vec<u8> = vec_new();
+                cert_text::number(&mut size,error);
+                let words = at_row(b"error {} on row {}, output {} exceeds budget",&size,i,j);
+                put(&mut problem,&words);
+                return cert_value::NONE;
+            }
+            if error != 0 { same = false; }
+            total += error;
+            if error > most { most = error; }
+        }
+        if same { exact += 1; }
+    }
+    let out = cert_value::table(&mut d);
+    put_count(&mut d,out,b"inputs",n);
+    put_count(&mut d,out,b"exact",exact);
+    lbench_json::put_count(&mut d,out,b"max_error",most);
+    lbench_json::put_count(&mut d,out,b"total_error",total);
+    let mode = lnum_rows::mode_name(f.rows.mode);
+    cert_value::put_text(&mut d,out,b"sampling",&mode);
+    cert_value::put_flag(&mut d,out,b"exhaustive",f.rows.whole);
+    let identity = lnum_rows::digest(&f.rows.cells,width);
+    cert_value::put_text(&mut d,out,b"rows_digest",&identity);
+    lbench_json::put_count(&mut d,out,b"candidate_steps",lnum_measure::total(&m));
+    if f.rows.mode == lnum_rows::EXAMPLES {
+        let answers = lnum_rows::digest(&f.labels.cells,choice.len());
+        cert_value::put_text(&mut d,out,b"labels_digest",&answers);
+    } else { lbench_json::put_count(&mut d,out,b"teacher_steps",lnum_measure::total(&f.labels)); }
+    if f.encoding.kind != lnum_dynamic::NONE { cert_value::put_text(&mut d,out,b"inputs_digest",&f.encoding.table.input_digest); }
+    if f.probes.order.len() > 0 {
+        let asked = lnum_report::probes(&mut d,&f.probes);
+        cert_value::member(&mut d,out,b"probes",asked);
+    }
+    out
+}
+
+// ---- Measurement -------------------------------------------------------------------
+
+pub fn picks(f: &Fit) -> Vec<usize> uses alloc {
+    lnum_rows::picks(lnum_rows::count(&f.rows),if f.encoding.kind == lnum_dynamic::NONE { 256 } else { 64 })
+}
+
+pub fn arguments(h: &mut Heap, p: &Image, fid: usize, f: &Fit, row: usize, args: &mut Vec<u64>) uses alloc {
+    lnum_measure::arguments(&mut h,&p,fid,&f.shape,&f.rows,&f.encoding,row,&mut args);
+}

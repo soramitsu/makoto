@@ -1,0 +1,296 @@
+// The arithmetic of the bounded evaluator and of the fold of big integer
+// examples. Each choice of the source must be one of the known forms in
+// forms.tsv, which gives its Lean text. The rest of the reviewed text is
+// compared with a digest.
+use pinned::copy;
+use pinned::input;
+use pinned::items;
+use pinned::part;
+use pinned::reviewed;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::source_text::unique;
+use std::template::render;
+
+fn keep(out: &mut Vec<Vec<u8>>, value: Vec<u8>) -> bool
+    uses alloc
+{
+    let room = vec_try_reserve(&mut out, 1);
+    if !room {
+        return false;
+    }
+    vec_push(&mut out, value);
+    true
+}
+
+// The rows of forms.tsv: kind, text of the source, text of the model.
+fn meaning(kind: &[u8], text: &[u8]) -> Option<Vec<u8>>
+    uses alloc, fs
+{
+    let table = input(b"forms.tsv")?;
+    let mut at = 0usize;
+    while at < table.len()
+        decreases table.len() - at
+    {
+        let stop = find(&table, b"\n", at);
+        let a = find(&table, b"\t", at);
+        if stop >= table.len() || a >= stop {
+            return None;
+        }
+        let b = find(&table, b"\t", a + 1);
+        if b >= stop {
+            return None;
+        }
+        if equal(&table[at..a], &kind) && equal(&table[a + 1..b], &text) {
+            return copy(&table, b + 1, stop);
+        }
+        at = stop + 1;
+    }
+    None
+}
+
+fn number(text: &[u8]) -> bool {
+    if text.len() == 0 || text.len() > 18 || text[0] == 48 {
+        return false;
+    }
+    for i in 0usize..text.len() {
+        if text[i] < 48 || text[i] > 57 {
+            return false;
+        }
+    }
+    true
+}
+
+// Take the text between two markers out of the source. The first marker
+// must occur exactly once.
+fn hole(
+    text: &[u8],
+    out: &mut Vec<Vec<u8>>,
+    kind: &[u8],
+    before: &[u8],
+    after: &[u8],
+) -> Option<Vec<u8>>
+    uses alloc, fs
+{
+    if before.len() == 0 || after.len() == 0 || !unique(&text, &before) {
+        return None;
+    }
+    let first = find(&text, &before, 0);
+    if first >= text.len() || before.len() > text.len() - first {
+        return None;
+    }
+    let a = first + before.len();
+    let b = find(&text, &after, a);
+    if b <= a || b >= text.len() {
+        return None;
+    }
+    let held = copy(&text, a, b)?;
+    let mut rest = copy(&text, 0, a)?;
+    let mark = append(&mut rest, b"@");
+    let tail = append(&mut rest, &text[b..text.len()]);
+    if !mark || !tail {
+        return None;
+    }
+    if equal(&kind, b"number") {
+        if !number(&held) {
+            return None;
+        }
+        let kept = keep(&mut out, held);
+        if !kept {
+            return None;
+        }
+    } else {
+        let lean = meaning(&kind, &held)?;
+        let kept = keep(&mut out, lean);
+        if !kept {
+            return None;
+        }
+    }
+    Some(rest)
+}
+
+// The evaluator itself: twenty values of the arithmetic, then the operators
+// that end an evaluation after their first operand.
+fn evaluator(out: &mut Vec<Vec<u8>>) -> Option<()>
+    uses alloc, fs, io
+{
+    let source = input(b"ob_ground.mkt")?;
+    let text = part(&source, b"pub struct Eval {", b"\n// ---- Goals")?;
+    let text = hole(&text, &mut out, b"number", b"if width < 0 || width > ", b" { return 0; }")?;
+    let text = hole(&text, &mut out, b"bits", b"if f == F_BAND { bits = ", b"; }")?;
+    let text = hole(&text, &mut out, b"bits", b"if f == F_BOR { bits = ", b"; }")?;
+    let text = hole(&text, &mut out, b"bits", b"let mut bits = ", b";")?;
+    let text = hole(&text, &mut out, b"limit", b"if sign && width > 0 && ", b" { return")?;
+    let text = hole(&text, &mut out, b"checked", b"if op == ADD { return ", b"; }")?;
+    let text = hole(&text, &mut out, b"checked", b"if op == SUB { return ", b"; }")?;
+    let text = hole(&text, &mut out, b"checked", b"if op == MUL { return ", b"; }")?;
+    let text = hole(&text, &mut out, b"zero", b"if op == DIV { if b == 0 { return ", b"; }")?;
+    let text = hole(&text, &mut out, b"checked", b"if op == DIV { if b == 0 { return @; } return ", b"; }")?;
+    let text = hole(&text, &mut out, b"zero", b"if op == MOD {\n        if b == 0 { return ", b"; }")?;
+    let text = hole(&text, &mut out, b"checked", b"if b == 0 { return @; }\n        if a == np_num::MIN && b == -1 { return 0; }\n        return ", b";")?;
+    let text = hole(&text, &mut out, b"zero", b"fn quotient(a: i128, b: i128, t: &mut Terms) -> u64 uses alloc {\n    if b == 0 { return ", b"; }")?;
+    let text = hole(&text, &mut out, b"checked", b"return if f == F_TDIV { ", b" }")?;
+    let text = hole(&text, &mut out, b"zero", b"fn remainder(a: i128, b: i128, t: &mut Terms) -> u64 uses alloc {\n    if b == 0 { return ", b"; }")?;
+    let text = hole(&text, &mut out, b"checked", b"return if f == F_TDIV { @ } else { ", b" }")?;
+    let text = hole(&text, &mut out, b"compare", b"if op == LT { return truth(", b",&mut t); }")?;
+    let text = hole(&text, &mut out, b"compare", b"if op == LE { return truth(", b",&mut t); }")?;
+    let text = hole(&text, &mut out, b"compare", b"if op == GT { return truth(", b",&mut t); }")?;
+    let text = hole(&text, &mut out, b"compare", b"if op == GE { return truth(", b",&mut t); }")?;
+    let text = hole(&text, &mut out, b"truth", b"        if kind(&t,x) == ", b" && op == ")?;
+    let text = hole(&text, &mut out, b"operator", b"        if kind(&t,x) == @ && op == ", b" { return x; }")?;
+    let text = hole(&text, &mut out, b"truth", b"        if (kind(&t,x) == ", b" && op == ")?;
+    let text = hole(&text, &mut out, b"operator", b"        if (kind(&t,x) == @ && op == ", b") || (kind(&t,x) == ")?;
+    let text = hole(&text, &mut out, b"truth", b"        if (kind(&t,x) == @ && op == @) || (kind(&t,x) == ", b" && op == ")?;
+    let text = hole(&text, &mut out, b"operator", b"        if (kind(&t,x) == @ && op == @) || (kind(&t,x) == @ && op == ", b") { return truth(")?;
+    let text = hole(&text, &mut out, b"truth", b"        if (kind(&t,x) == @ && op == @) || (kind(&t,x) == @ && op == @) { return truth(", b",&mut t); }")?;
+    reviewed(&text, b"28f5a434643e8ea323cc46187a4c6f4f5ef9b874b19b891fc264b07e1f4a49a7")?;
+    let numbers = input(b"np_num.mkt")?;
+    let checked = part(&numbers, b"pub const MIN: i128", b"\n// The value of a numeral")?;
+    reviewed(&checked, b"bd9a8c61d32ff1f036cfa7eb84d3fd69c661a98f105bbd59487afd0afdeaf0dd")?;
+    Some(())
+}
+
+// The arithmetic of integers without a bound and the fold of an example.
+fn examples(out: &mut Vec<Vec<u8>>) -> Option<()>
+    uses alloc, fs, io
+{
+    let source = input(b"ob_big.mkt")?;
+    let text = part(&source, b"const BASE: u64", b"\nfn check(")?;
+    let text = hole(&text, &mut out, b"number", b"ob_world::power_text(", b")")?;
+    let text = hole(&text, &mut out, b"exact", b"if op == ADD { return ", b"; }")?;
+    let text = hole(&text, &mut out, b"exact", b"if op == SUB { return ", b"; }")?;
+    let text = hole(&text, &mut out, b"exact", b"if op == MUL { let v = ", b";")?;
+    let text = hole(&text, &mut out, b"exact", b"        return literal(&r,&mut t);\n    }\n    let v = ", b";")?;
+    let text = hole(&text, &mut out, b"exact", b"    if op == MOD {\n        if ", b" return literal(&r,&mut t); }")?;
+    let text = hole(&text, &mut out, b"order", b"let mut yes = ", b";")?;
+    let text = hole(&text, &mut out, b"order", b"if op == NE { yes = ", b"; }")?;
+    let text = hole(&text, &mut out, b"order", b"if op == LT { yes = ", b"; }")?;
+    let text = hole(&text, &mut out, b"order", b"if op == LE { yes = ", b"; }")?;
+    let text = hole(&text, &mut out, b"order", b"if op == GT { yes = ", b"; }")?;
+    let text = hole(&text, &mut out, b"order", b"if op == GE { yes = ", b"; }")?;
+    reviewed(&text, b"7f8c6f6f2794c50ce562f7681b6e26fdfd6cce4b2accb1ebefb8b99a6de44c7e")?;
+    if !items(b"ground", 12) {
+        return None;
+    }
+    Some(())
+}
+
+// The operators of a goal in the order of their numbers.
+fn infix(out: &mut Vec<u8>) -> Option<()>
+    uses alloc, fs, io
+{
+    let terms = input(b"ob_term.mkt")?;
+    let list = part(&terms, b"pub const ADD: u64", b"\n\n")?;
+    let mut at = 0usize;
+    let mut n = 0usize;
+    while at < list.len()
+        decreases list.len() - at
+    {
+        let stop = find(&list, b"\n", at);
+        let colon = find(&list, b": u64 = ", at);
+        if stop <= at || colon >= stop || colon - at <= 10 || !equal(&list[at..at + 10], b"pub const ") {
+            return None;
+        }
+        if stop - colon < 10 || stop - colon > 11 || list[stop - 1] != 59 {
+            return None;
+        }
+        let first = list[colon + 8];
+        if first < 48 || first > 57 {
+            return None;
+        }
+        let mut value = (first - 48) as usize;
+        if stop - colon == 11 {
+            let second = list[colon + 9];
+            if second < 48 || second > 57 {
+                return None;
+            }
+            value = value * 10 + (second - 48) as usize;
+        }
+        if value != n {
+            return None;
+        }
+        if n > 0 {
+            let bar = append(&mut out, b" | ");
+        }
+        let word = meaning(b"operator", &list[at + 10..colon])?;
+        let name = append(&mut out, &word);
+        n += 1;
+        at = if stop < list.len() { stop + 1 } else { stop };
+    }
+    if n != 15 {
+        return None;
+    }
+    Some(())
+}
+
+fn shortcut(out: &mut Vec<u8>, op: &[u8], value: &[u8], answer: &[u8]) -> bool
+    uses alloc
+{
+    let a = append(&mut out, b"  | .");
+    let b = append(&mut out, &op);
+    let c = append(&mut out, b", ");
+    let d = append(&mut out, &value);
+    let e = append(&mut out, b" => some ");
+    let f = append(&mut out, &answer);
+    let g = append(&mut out, b"\n");
+    a && b && c && d && e && f && g
+}
+
+fn dispatch(values: &[Vec<u8>]) -> Option<Vec<u8>>
+    uses alloc, fs, io
+{
+    if values.len() != 27 {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let a = append(&mut out, b"-- Generated by raw_ground.sh from the operators and the evaluation of an infix term.\n");
+    let b = append(&mut out, b"namespace NativeProof.RawGround\ninductive Infix where\n  | ");
+    infix(&mut out)?;
+    let c = append(&mut out, b"\n  deriving DecidableEq\ndef short : Infix \xe2\x86\x92 Bool \xe2\x86\x92 Option Bool\n");
+    let d = shortcut(&mut out, &values[21], &values[20], &values[20]);
+    let e = shortcut(&mut out, &values[23], &values[22], &values[26]);
+    let f = shortcut(&mut out, &values[25], &values[24], &values[26]);
+    let g = append(&mut out, b"  | _, _ => none\nend NativeProof.RawGround\n");
+    if !a || !b || !c || !d || !e || !f || !g {
+        return None;
+    }
+    Some(out)
+}
+
+fn model(raw: bool) -> Option<Vec<u8>>
+    uses alloc, fs, io
+{
+    let mut values: Vec<Vec<u8>> = vec_new();
+    evaluator(&mut values)?;
+    if raw {
+        return dispatch(&values);
+    }
+    // The model of the arithmetic has no use for the seven last values.
+    if values.len() != 27 {
+        return None;
+    }
+    for i in 0usize..7 {
+        if values.len() == 0 {
+            return None;
+        }
+        let last = values.len() - 1;
+        let _value = vec_remove(&mut values, last);
+    }
+    examples(&mut values)?;
+    let template = input(b"ground.lean.in")?;
+    render(&template, &values)
+}
+
+pub fn ground(mode: usize) -> bool {
+    if mode > 1 {
+        return false;
+    }
+    match model(mode == 1) {
+        Some(text) => {
+            print_bytes(&text);
+            true
+        },
+        None => false,
+    }
+}

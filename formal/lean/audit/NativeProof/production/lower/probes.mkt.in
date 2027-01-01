@@ -356,10 +356,64 @@ fn see_interning(t: &mut Terms) -> bool uses alloc, io {
     true
 }
 
+// ---- Arithmetic leaves ------------------------------------------------------
+// Each line has the constant and the coefficients of one row. The answer is
+// the node of the formula row >= 0 as the Lean model AffineAtom writes it.
+fn see_integer(r: &mut Input, s: &[u8]) -> i128 uses alloc {
+    let w = see_word(&mut r,&s);
+    let negative = w.len() > 0 && w[0] == 45;
+    let mut from = 0usize;
+    if negative { from = 1; }
+    if w.len() == from || w.len()-from > 39 { r.ok = false; return 0; }
+    // The negative side holds every value.
+    let mut v = 0i128;
+    for i in from..w.len() {
+        if w[i] < 48 || w[i] > 57 { r.ok = false; return 0; }
+        let next = np_num::mul(v,10);
+        let sum = np_num::sub(next.v,(w[i]-48) as i128);
+        if !next.good || !sum.good { r.ok = false; return 0; }
+        v = sum.v;
+    }
+    if negative { return v; }
+    let own = np_num::sub(0,v);
+    if !own.good { r.ok = false; }
+    own.v
+}
+fn see_atoms(table: &[u8], t: &mut Terms) uses alloc, io {
+    let mut from = [0usize; 1];
+    while from[0] < table.len() {
+        let l = see_line(&table,&mut from);
+        let mut r = Input { from: l[0], ok: true, sort: 0 };
+        let stop = l[1];
+        let g = np_goal::new_goal(0);
+        let mut s = see_new(&g,&t);
+        // The only row of this graph is as wide as the line.
+        while r.ok && r.from < stop {
+            let v = see_integer(&mut r,&table[0..stop]);
+            push(&mut s.f.cells,low(v));
+            push(&mut s.f.cells,high(v));
+        }
+        assert r.ok && s.f.cells.len() > 0;
+        s.f.width = s.f.cells.len()/2;
+        let id = nonnegative(&mut s,0);
+        let k = formula_kind(&s,id);
+        if k == CONSTANT {
+            print_str(".literal ");
+            see_flag(operand(&s,id,1));
+        } else {
+            assert k == INEQUALITY;
+            print_str(".atom ");
+            see_row(&s,operand(&s,id,1));
+        }
+        print_str("\n");
+    }
+}
+
 fn see_probe(what: &[u8], table: &[u8]) -> Option<bool> uses alloc, io {
     let mut t = ob_term::new_terms()?;
     if std::bytes::equal(&what,b"logic") { see_logic(&table,&mut t); return Some(true); }
     if std::bytes::equal(&what,b"declarations") { see_declarations(&mut t); return Some(true); }
+    if std::bytes::equal(&what,b"atoms") { see_atoms(&table,&mut t); return Some(true); }
     if std::bytes::equal(&what,b"interning") { let ok = see_interning(&mut t); return Some(ok); }
     None
 }

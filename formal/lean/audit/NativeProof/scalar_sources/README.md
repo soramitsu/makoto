@@ -14,10 +14,12 @@ bash countdown_domain.sh --package PATH --archive FILE
 ```
 
 The shell builds disposable reader packages and requests original source
-data from the Rust test observer. Set `KAMOTSU` to a compiler from this
-checkout. For a prebuilt setup, supply `--harness FILE`, `--lean-bin DIR`
-and `--lean-path DIR`. The bounds and contextual commands also take `--runner FILE` for
-the matching `native_kernel_audit` executable. `RECEIPT_IDENTITY`,
+data from the [observer of the proof checker](../../../../../toolchain/nativeproof/observe).
+Set `KAMOTSU` to a compiler from this checkout and `MAKOTO_SEED` to a
+bootstrap compiler for the observers. For a prebuilt setup, supply
+`--harness FILE` for a finished observer, `--lean-bin DIR` and
+`--lean-path DIR`. The bounds and contextual commands also take `--runner FILE` for
+a program that answers like [kernel_runner](../production/kernel_runner.mkt). `RECEIPT_IDENTITY`,
 `KERNEL_MODEL` and `SCALAR_SOURCES` select existing reader binaries.
 
 The independent identity reader recomputes all released goal and evidence

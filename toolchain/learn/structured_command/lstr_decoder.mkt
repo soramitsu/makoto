@@ -1,0 +1,117 @@
+// The source of a tree fold whose last state starts a sequence of rows.
+//
+// Interface
+//   emit(t, m, rows, r, all_inputs) -> Drawn
+//        the function reads the state, finds the length and writes the rows.
+//        The second form, if there is one, finds each row by its number
+//
+// A length can depend on the tree while every byte depends on the row number
+// alone. Then no state is computed at all, except for a proof about all
+// inputs, which follows the calls of the teacher.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use lgra_sequence::Readout;
+use lstr_rows::Rows;
+use lstr_tree::Tree;
+use lstr_vector::Drawn;
+
+// A leaf has no child states. When the length is one byte that is a field of
+// the root, a zero there needs no memory.
+fn empty_leaf(t: &Tree, m: &[u64], rows: Rows, r: &Readout, code: &mut Vec<u8>) uses alloc {
+    if !lgra_sequence::byte_length(&r) { return; }
+    let width = m[142] as usize;
+    let c = lstr_vector::projection(&r.decoder,2,width,(r.decoder[15] as i64)-255);
+    if c == width { return; }
+    let fields = m[140] as usize;
+    let j = lstr_vector::projection(&m,lstr_vector::payload_row(c),fields,lstr_vector::bias(&m,c));
+    if j == fields { return; }
+    let plain = lstr_tree::plain(&t);
+    if t.types[plain[j]] == leval_types::BOOL { return; }
+    let name = entry(&t.fields,plain[j]);
+    let first = fill(b"if {}.{} == 0",&t.arg,&name,b"");
+    put(&mut code,&first);
+    for k in 0usize..t.links.len() {
+        let link = lstr_tree::link(&t,k);
+        let test = fill(b" && (match {}.{} { Some(_) => false, None => true, })",&t.arg,&link,b"");
+        put(&mut code,&test);
+    }
+    let nothing = lstr_rows::success(rows,b"vec_new()");
+    let last = fill(b" { return {}; }\n",&nothing,b"",b"");
+    put(&mut code,&last);
+}
+
+fn context(t: &Tree, width: usize, skipped: bool, code: &mut Vec<u8>) -> List uses alloc {
+    let mut out = cert_text::list();
+    if skipped {
+        for i in 0usize..width { cert_text::push(&mut out,b"0u8"); }
+        return out;
+    }
+    let h = lstr_tree::helper(&t);
+    let first = fill(b"let {}state = {}(&{}, u64::MAX);\n",&t.prefix,&h,&t.arg);
+    put(&mut code,&first);
+    for i in 0usize..width {
+        let mut at: Vec<u8> = vec_new();
+        let mut shift: Vec<u8> = vec_new();
+        cert_text::number(&mut at,i as u64);
+        cert_text::number(&mut shift,(8*i) as u64);
+        let name = fill(b"{}context{}",&t.prefix,&at,b"");
+        let mut bits = fill(b"{}state",&t.prefix,b"",b"");
+        if i > 0 {
+            let moved = fill(b"({}state >> {})",&t.prefix,&shift,b"");
+            cert_text::reset(&mut bits,&moved);
+        }
+        let line = fill(b"let {} = ({} & 255u64) as u8;\n",&name,&bits,b"");
+        put(&mut code,&line);
+        cert_text::push(&mut out,&name);
+    }
+    out
+}
+
+// No row can depend on the tree when none is wanted.
+fn wants_none(r: &Readout) -> bool {
+    if r.kind >= lgra_sequence::STOP { return r.limit.len() > 0; }
+    r.kind == lgra_sequence::COUNT && r.rule[0] == count::HORIZON && (r.rule[2] as% i64) <= 0 && r.rule[1] == 1
+}
+
+pub fn emit(t: &Tree, m: &[u64], rows: Rows, r: &Readout, all_inputs: bool) -> Drawn uses alloc {
+    let width = m[142] as usize;
+    let f = lstr_vector::frame(&t,&m,true,false,true,r.kind == lgra_sequence::LEARNED,all_inputs);
+    let skipped = !all_inputs && lgra_sequence::position_only(&r);
+    let mut code: Vec<u8> = vec_new();
+    let mut counting: Vec<u8> = vec_new();
+    empty_leaf(&t,&m,rows,&r,&mut code);
+    let bytes = context(&t,width,skipped,&mut code);
+    let from = code.len();
+    let mut length: Vec<u8> = vec_new();
+    if r.kind == lgra_sequence::COUNT {
+        let name = lgra_units::tree_count(&mut code,&mut counting,rows,&r.rule,&t);
+        put(&mut length,&name);
+    }
+    let mut drawn = Drawn { body: vec_new(), helper: vec_new(), variant: vec_new(), other: vec_new() };
+    let method = lgra_sequence::optimization(&r);
+    if method.len() > 0 {
+        put(&mut drawn.variant,&method);
+        if wants_none(&r) {
+            let nothing = lstr_rows::success(rows,b"vec_new()");
+            let first = fill(b"if {}==0 {return {};}\n",&t.steps,&nothing,b"");
+            put(&mut drawn.other,&first);
+        }
+        let start = if lgra_sequence::position_only(&r) { from } else { 0usize };
+        put(&mut drawn.other,&code[start..code.len()]);
+        lgra_sequence::emit(&mut drawn.other,&t.prefix,rows,&bytes,&r,&length,true);
+    }
+    lgra_sequence::emit(&mut code,&t.prefix,rows,&bytes,&r,&length,false);
+    put(&mut drawn.body,&code);
+    if !skipped {
+        let one = lstr_tree::scalar();
+        let none = [0u64; 1];
+        let inner = lstr_vector::step(&t,&m,&f,&one,&none[0..0],b"node",b"remaining - 1",false);
+        let source = lstr_vector::helper(&t,&f,b"",b"",&inner);
+        put(&mut drawn.helper,&source);
+    }
+    put(&mut drawn.helper,&counting);
+    drawn
+}

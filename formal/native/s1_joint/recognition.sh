@@ -35,7 +35,7 @@ proof_scripts() {
 
 canonical_sources() {
     local root=$1 group=$2 prior=$3 out=$4
-    [[ $(joint size "$prior" .) == 526 ]]
+    [[ $(joint size "$prior" .) == 526 ]] || { echo 'expected 526 prior sources' >&2; exit 1; }
     cp "$prior" "$out/prior"
     loan grouped "$group/inventory.json" "$root/nested/inventory.json" "$group/definitions.txt" \
         "$root/nested/definitions.txt" "$cases/GroupedClaims.lean.in" >"$out/claims"

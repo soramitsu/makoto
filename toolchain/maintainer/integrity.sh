@@ -44,10 +44,10 @@ allow = ["io", "alloc", "env", "fs"]
 allow_partial = false
 POLICY
 
-tool=$out/kamotsu
-cp -pL "$installed" "$tool"
-trap 'rm -f "$tool"' EXIT
+tool=$out/compiler/bin/kamotsu
+trap 'rm -rf "$out/compiler"' EXIT
 trap 'exit 1' HUP INT TERM
+sh "$here/maintainer/compiler.sh" "$installed" "$out/compiler"
 "$tool" --package "$pkg" proof-coverage --report "$out/coverage.json"
 "$tool" --package "$pkg" test --native
 "$tool" --package "$pkg" build --release --native-proofs --unreviewed

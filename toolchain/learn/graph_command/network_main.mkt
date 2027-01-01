@@ -1,0 +1,409 @@
+// Write one network as a Makoto program that tests itself.
+//   network NUMBER
+// The networks and graphs are those of the tests of the original emitters.
+// The program has the drawn bodies and asserts, for each graph, the answer
+// of the library that fits the networks, and the answer of the teacher for
+// every input outside the limits. Without the number of a network it prints
+// how many there are.
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::set;
+use lgra_text::set_number;
+
+const NETWORKS: usize = 25;
+const FEATURE_ANSWER: usize = 239;
+const SCALAR_ANSWER: usize = 219;
+
+// Words of learn/hidden_graph/data.mkt without a header.
+struct Graph { nodes: Vec<u64>, edges: Vec<u64>, root: usize }
+
+struct Case { model: Vec<u64>, scalar: bool, names: List, nodes: usize, edges: usize }
+
+fn add(list: &mut Vec<u64>, x: u64) uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    assert room;
+    vec_push(&mut list,x);
+}
+
+fn join(g: &mut Graph, u: usize, v: usize, word: u64) uses alloc {
+    add(&mut g.edges,(u as u64)+65536*(v as u64));
+    add(&mut g.edges,word);
+}
+
+fn graph(root: usize) -> Graph { Graph { nodes: vec_new(), edges: vec_new(), root: root } }
+
+// Weights and layers have 255 added in the words of a model.
+fn plus(x: i64) -> u64 { (x+255) as u64 }
+
+fn put_name(c: &mut Case, word: &[u8], i: usize) uses alloc {
+    let mut name = cert_text::copy(&word);
+    cert_text::number(&mut name,i as u64);
+    cert_text::push(&mut c.names,&name);
+}
+
+fn feature(nodes: &[i64], edges: &[i64], layers: &[i64]) -> Case uses alloc {
+    let names = cert_text::list();
+    let mut c = Case { model: vec_new(), scalar: false, names: names, nodes: nodes.len(), edges: edges.len() };
+    for i in 0usize..8 { add(&mut c.model,if i < nodes.len() { plus(nodes[i]) } else { 255 }); }
+    for i in 0usize..8 { add(&mut c.model,if i < edges.len() { plus(edges[i]) } else { 255 }); }
+    for i in 0usize..24 { add(&mut c.model,if i < layers.len() { plus(layers[i]) } else { 255 }); }
+    add(&mut c.model,nodes.len() as u64);
+    add(&mut c.model,edges.len() as u64);
+    add(&mut c.model,(layers.len()/3) as u64);
+    for i in 0usize..nodes.len() { put_name(&mut c,b"node",i); }
+    cert_text::push(&mut c.names,b"src");
+    cert_text::push(&mut c.names,b"dst");
+    for i in 0usize..edges.len() { put_name(&mut c,b"edge",i); }
+    cert_text::push(&mut c.names,b"root");
+    c
+}
+
+// Every state of the root has weight one.
+fn scalar(depth: usize) -> Case uses alloc {
+    let layers = [-2i64,1,-255,1,1,-32,2,-1,255,-1,2,3];
+    let names = cert_text::list();
+    let mut c = Case { model: vec_new(), scalar: true, names: names, nodes: 1, edges: 0 };
+    add(&mut c.model,depth as u64);
+    for k in 0usize..8 {
+        let at = 3*(k%4);
+        let code = (layers[at]+2)*2555+(layers[at+1]+2)*511+layers[at+2]+255;
+        add(&mut c.model,if k < depth { code as u64 } else { 0 });
+    }
+    for i in 0usize..depth+1 { add(&mut c.model,1); }
+    add(&mut c.model,(0-5i64) as% u64);
+    add(&mut c.model,(depth+1) as u64);
+    while c.model.len() < 20 { add(&mut c.model,0); }
+    cert_text::push(&mut c.names,b"xs");
+    cert_text::push(&mut c.names,b"from");
+    cert_text::push(&mut c.names,b"to");
+    cert_text::push(&mut c.names,b"query");
+    c
+}
+
+fn saturating(depth: usize) -> Case uses alloc {
+    let mut layers = [0i64;24];
+    for k in 0usize..depth { layers[3*k+1] = 1; }
+    layers[3*depth-3] = -1;
+    layers[3*depth-1] = -3;
+    let nodes = [2i64,-1];
+    let edges = [1i64,-1];
+    feature(&nodes,&edges,&layers[0..3*depth])
+}
+
+fn signs(depth: usize) -> Case uses alloc {
+    let mut layers = [0i64;24];
+    let pair = [-1i64,1,29,2,-1,-50];
+    for i in 0usize..3*depth { layers[i] = pair[i%6]; }
+    let nodes = [2i64,-1];
+    let edges = [1i64,-2];
+    feature(&nodes,&edges,&layers[0..3*depth])
+}
+
+fn gathered() -> Case uses alloc {
+    let nodes = [2i64,-1];
+    let edges = [-1i64,1];
+    let layers = [1i64,2,-7,0,-1,129];
+    feature(&nodes,&edges,&layers)
+}
+
+fn widest() -> Case uses alloc {
+    let nodes = [2i64,1,-1,-2,2,2,1,-1];
+    let edges = [2i64,2,1,-1,-1,-2,2,1];
+    let layers = [1i64,1,-83];
+    feature(&nodes,&edges,&layers)
+}
+
+fn constant() -> Case uses alloc {
+    let nodes = [0i64,1];
+    let layers = [0i64,1,13,-2,1,65];
+    feature(&nodes,&nodes[0..0],&layers)
+}
+
+fn network(i: usize) -> Case uses alloc {
+    if i < 6 { return saturating(i+3); }
+    if i == 6 { return gathered(); }
+    if i < 15 { return signs(i-6); }
+    if i == 15 { return widest(); }
+    if i == 16 { return constant(); }
+    scalar(i-16)
+}
+
+fn saturated(n: usize) -> Graph uses alloc {
+    let mut g = graph(3);
+    for i in 0usize..n { add(&mut g.nodes,60+256*(i as u64)); }
+    let ends = [1usize,1,1,2,2,3,3,0,0,3];
+    for j in 0usize..22 {
+        let u = if j < 17 { 0usize } else { ends[2*(j-17)] };
+        let v = if j < 17 { 1usize } else { ends[2*(j-17)+1] };
+        join(&mut g,u,v,(j as u64)+256*28);
+    }
+    g
+}
+
+fn ring(count: usize, broken: bool) -> Graph uses alloc {
+    let mut g = graph(2);
+    add(&mut g.nodes,17+256*2);
+    add(&mut g.nodes,1+256*2);
+    add(&mut g.nodes,14+256*21);
+    let ends = [0usize,1,1,2,2,0,1,1];
+    for j in 0usize..count {
+        let u = if broken && j == 3 { 3usize } else { ends[2*(j%4)] };
+        let v = if broken && j == 3 { 0usize } else { ends[2*(j%4)+1] };
+        join(&mut g,u,v,(j as u64)+256*2);
+    }
+    g
+}
+
+fn signed_graph(n: usize) -> Graph uses alloc {
+    let mut g = graph(3);
+    for i in 0usize..n { add(&mut g.nodes,210+256*(3*i as u64)); }
+    let ends = [1usize,2,2,3,3,1,1,3,3,3];
+    for j in 0usize..14 {
+        let u = if j < 9 { 0usize } else { ends[2*(j-9)] };
+        let v = if j < 9 { 1usize } else { ends[2*(j-9)+1] };
+        join(&mut g,u,v,(14*j as u64)+256*85);
+    }
+    g
+}
+
+fn wide_graph() -> Graph uses alloc {
+    let mut g = graph(1);
+    let row = [5u64,9,20,2,7,8,0,3];
+    let mut word = 0u64;
+    let mut tens = 0u64;
+    let mut twos = 0u64;
+    for i in 0usize..8 {
+        word = word | (row[i] << ((8*i) as u32));
+        tens = tens | (10u64 << ((8*i) as u32));
+        twos = twos | (2u64 << ((8*i) as u32));
+    }
+    add(&mut g.nodes,word);
+    add(&mut g.nodes,0);
+    join(&mut g,0,1,tens);
+    join(&mut g,0,1,twos);
+    g
+}
+
+// An edge that is not at the root, one that leaves the graph, or both.
+fn isolated_graph(i: usize) -> Graph uses alloc {
+    let mut g = graph(2);
+    for v in 0usize..65 { add(&mut g.nodes,20+256*14); }
+    if i == 1 { join(&mut g,99,1,0); }
+    if i == 2 { join(&mut g,0,1,0); }
+    if i > 1 { join(&mut g,1,2,0); }
+    if i == 3 { join(&mut g,99,1,0); }
+    g
+}
+
+fn walk(n: usize, reversed: bool, broken: bool) -> Graph uses alloc {
+    let mut g = graph(n-1);
+    for i in 0usize..n {
+        let mut x = 255u64;
+        if i == 2 { x = 0; } else if i == n-1 { x = 73; }
+        add(&mut g.nodes,x);
+    }
+    for i in 0usize..11 {
+        let j = if reversed { 10-i } else { i };
+        if j < 6 { join(&mut g,0,1,0); }
+        else if j < 8 { join(&mut g,1,2,0); }
+        else if j == 8 { join(&mut g,2,n-1,0); }
+        else if j == 9 { join(&mut g,n-1,0,0); }
+        else { join(&mut g,n-1,n-1,0); }
+    }
+    if broken { join(&mut g,n,0,0); }
+    g
+}
+
+fn large() -> Graph uses alloc {
+    let mut g = graph(0);
+    for i in 0usize..4097 { add(&mut g.nodes,3); }
+    g
+}
+
+fn graphs(i: usize) -> usize {
+    if i < 6 { return 2; }
+    if i == 6 { return 7; }
+    if i < 15 { return 2; }
+    if i == 15 { return 1; }
+    if i == 16 { return 4; }
+    13
+}
+
+fn input(i: usize, j: usize) -> Graph uses alloc {
+    if i < 6 { return saturated(if j == 0 { 4 } else { 65 }); }
+    if i == 6 {
+        let counts = [0usize,1,4,16,17,63,4];
+        return ring(counts[j],j == 6);
+    }
+    if i < 15 { return signed_graph(if j == 0 { 4 } else { 65 }); }
+    if i == 15 { return wide_graph(); }
+    if i == 16 { return isolated_graph(j); }
+    if j == 12 { return large(); }
+    let sizes = [4usize,64,65,4096];
+    walk(sizes[j/3],j%3 > 0,j%3 == 2)
+}
+
+// The answer of the library, or of the teacher for an input that it refuses.
+fn expected(c: &Case, g: &Graph) -> usize uses alloc {
+    let mut words: Vec<u64> = vec_new();
+    add(&mut words,g.nodes.len() as u64);
+    add(&mut words,(g.edges.len()/2) as u64);
+    add(&mut words,g.root as u64);
+    add(&mut words,0);
+    for i in 0usize..g.nodes.len() { add(&mut words,g.nodes[i]); }
+    for i in 0usize..g.edges.len() { add(&mut words,g.edges[i]); }
+    if c.scalar {
+        return match scalar::predict(&words,&c.model) { Some(y) => y as usize, None => SCALAR_ANSWER, };
+    }
+    match attributes::predict(&words,&c.model) { Some(y) => y as usize, None => FEATURE_ANSWER, }
+}
+
+fn cell(g: &Graph, kind: usize, channel: usize, i: usize) -> u64 {
+    if kind == 0 { return (g.nodes[i] >> ((8*channel) as u32)) & 255; }
+    if kind == 1 { return g.edges[2*i]%65536; }
+    if kind == 2 { return g.edges[2*i]/65536; }
+    (g.edges[2*i+1] >> ((8*channel) as u32)) & 255
+}
+
+// One argument as an array, whose first element fills it.
+fn put_column(out: &mut Vec<u8>, name: &[u8], g: &Graph, kind: usize, channel: usize) uses alloc {
+    let n = if kind == 0 { g.nodes.len() } else { g.edges.len()/2 };
+    let first = if n == 0 { 0u64 } else { cell(&g,kind,channel,0) };
+    let mut e = env();
+    set(&mut e,b"n",&name);
+    set_number(&mut e,b"c",n);
+    set_number(&mut e,b"x",first as usize);
+    if kind == 1 || kind == 2 { set(&mut e,b"t",b"u32"); } else { set(&mut e,b"t",b"u8"); }
+    line(&mut out,&e,b"    let mut @n = [@x@t; @c];");
+    for i in 0usize..n {
+        let x = cell(&g,kind,channel,i);
+        if x == first { continue; }
+        set_number(&mut e,b"i",i);
+        set_number(&mut e,b"x",x as usize);
+        line(&mut out,&e,b"    @n[@i] = @x@t;");
+    }
+}
+
+// The kind of argument k and its channel.
+fn kind(c: &Case, k: usize) -> usize {
+    if k < c.nodes { return 0; }
+    if k-c.nodes < 2 { return 1+k-c.nodes; }
+    3
+}
+
+fn channel(c: &Case, k: usize) -> usize { if k < c.nodes { k } else if k < c.nodes+2 { 0 } else { k-c.nodes-2 } }
+
+fn put_call(out: &mut Vec<u8>, c: &Case, g: &Graph, form: &[u8], first: &[u8], answer: usize) uses alloc {
+    put(&mut out,b"    let answer = ");
+    put(&mut out,&form);
+    put(&mut out,b"(");
+    for k in 0usize..entries(&c.names)-1 {
+        let mut name = entry(&c.names,k);
+        if k == 0 && first.len() > 0 { cert_text::reset(&mut name,&first); }
+        let mut e = env();
+        set(&mut e,b"n",&name);
+        lgra_text::say(&mut out,&e,b"&@n, ");
+    }
+    let mut e = env();
+    set_number(&mut e,b"r",g.root);
+    set_number(&mut e,b"y",answer);
+    line(&mut out,&e,b"@ru32);
+    assert answer == @yu8;");
+}
+
+fn put_test(out: &mut Vec<u8>, c: &Case, g: &Graph, j: usize, form: &[u8]) uses alloc {
+    let mut e = env();
+    set(&mut e,b"f",&form);
+    set_number(&mut e,b"j",j);
+    set_number(&mut e,b"c",g.nodes.len()+1);
+    line(&mut out,&e,b"\n#[test]\nfn @f_graph@j() {");
+    for k in 0usize..entries(&c.names)-1 {
+        let name = entry(&c.names,k);
+        put_column(&mut out,&name,&g,kind(&c,k),channel(&c,k));
+    }
+    let answer = expected(&c,&g);
+    put_call(&mut out,&c,&g,&form,b"",answer);
+    // A length test also guards a column whose weight is zero.
+    if !c.scalar {
+        line(&mut out,&e,b"    let longer = [0u8; @c];");
+        put_call(&mut out,&c,&g,&form,b"longer",FEATURE_ANSWER);
+    }
+    put(&mut out,b"}\n");
+}
+
+fn put_function(out: &mut Vec<u8>, c: &Case, name: &[u8], body: &[u8]) uses alloc {
+    put(&mut out,b"fn ");
+    put(&mut out,&name);
+    put(&mut out,b"(");
+    let last = entries(&c.names)-1;
+    for k in 0usize..last {
+        let mut e = env();
+        let arg = entry(&c.names,k);
+        set(&mut e,b"n",&arg);
+        let what = kind(&c,k);
+        if what == 1 || what == 2 { set(&mut e,b"t",b"u32"); } else { set(&mut e,b"t",b"u8"); }
+        lgra_text::say(&mut out,&e,b"@n: &[@t], ");
+    }
+    let root = entry(&c.names,last);
+    put(&mut out,&root);
+    put(&mut out,b": u32) -> u8 {\n");
+    put(&mut out,&body);
+    put(&mut out,b"\n}\n\n");
+}
+
+fn program(i: usize) -> Vec<u8> uses alloc {
+    let c = network(i);
+    let mut out: Vec<u8> = vec_new();
+    let mut drawn = lgra_text::drawn();
+    if c.scalar {
+        let d = lgra_graph::draw(&c.model,&c.names,b"learn",b"teacher");
+        assert d.good;
+        cert_text::reset(&mut drawn.body,&d.body);
+        cert_text::reset(&mut drawn.other,&d.other);
+        put_function(&mut out,&c,b"teacher",b"    219u8");
+    } else {
+        let d = lgra_feature::draw(&c.model,&c.names,b"learn",b"fallback");
+        assert d.good;
+        cert_text::reset(&mut drawn.body,&d.body);
+        cert_text::reset(&mut drawn.other,&d.other);
+        put_function(&mut out,&c,b"fallback",b"    239u8");
+    }
+    put_function(&mut out,&c,b"standard",&drawn.body);
+    let both = drawn.other.len() > 0;
+    if both { put_function(&mut out,&c,b"variant",&drawn.other); }
+    put(&mut out,b"fn main() {}\n");
+    for j in 0usize..graphs(i) {
+        let g = input(i,j);
+        put_test(&mut out,&c,&g,j,b"standard");
+        if both { put_test(&mut out,&c,&g,j,b"variant"); }
+    }
+    out
+}
+
+fn main() -> u8 uses alloc,env,io {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    if n > 0 {
+        match std::decimal::parse_u64(&name[0..n as usize]) {
+            Some(i) => {
+                if i < NETWORKS as u64 {
+                    let out = program(i as usize);
+                    print_bytes(&out);
+                    return 0;
+                }
+            },
+            None => {},
+        }
+        eprint_bytes(b"usage: network [NUMBER]\n");
+        return 2;
+    }
+    let mut out: Vec<u8> = vec_new();
+    cert_text::number(&mut out,NETWORKS as u64);
+    put(&mut out,b"\n");
+    print_bytes(&out);
+    0
+}

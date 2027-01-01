@@ -17,7 +17,7 @@ stages=
 if [ "$#" = 3 ]; then stages=$(CDPATH='' cd "$3" && pwd -P); fi
 cd "$root"
 std="binary64 byte_index byte_writer bytes decimal directory file_args file_buffer file_snapshot float_shortest
-    fs git_tree hex json json_object json_string json_text json_value little_endian path sha256 unicode utf8"
+    fs git_tree hex json json_object json_order json_string json_text json_value little_endian path sha256 unicode utf8"
 modules="toolchain/source-pinned/ed25519_dalek/src/ed25519_dalek toolchain/source-pinned/curve25519_dalek/src/edwards
     toolchain/source-pinned/ed25519/src/ed25519 toolchain/norito-pinned/sha2/src/sha512"
 add() { # DIRECTORY PREFIX NAME ...
@@ -43,9 +43,22 @@ add wasm wasm_ vec fault num module body fuel load exec run generator files
 add prove pv_ pretty
 add commands cmd_ lessons report record replace frozen graph help flags why bundle sources needs settings inputs \
     review update history tools approval plan workspace new codes fmt generate
-add interp int_ big body code eval heap options sched state types world
+add interp int_ big body code eval heap options sched state types world builtin exec run admit
 add release rel_ log core package profile assemble review admit assure artifact windows publish verify release
-add driver dr_ table stage load prove native_judge native strict bounds tool build release verify audit explain run makotoc main
+add learn '' learn_command big/observations big/inspect_output big/saved_search
+add learn/minimize_command lmin_ options command
+add driver dr_ table stage load prove native_judge native strict bounds tool speed build release verify audit explain run makotoc \
+    compat_surface compat_delta compat_facts compat_cert compat_decide compat
+add learn/big '' domain quotient index
+add learn/evaluate_command leval_ types json cells file rows table options pure layout execute report command
+add learn/package lpkg_ snapshot publish scratch
+add learn '' general/distinct extrema/heap
+add learn/exact '' sampler options features models ratio interval linear minimax basis compact fitting cuts segments \
+    planes planes_tree search lex_request lex_formula lex_division lex_result lex_render lex_columns \
+    lex_miss lex_partition lex_observed lex_samples lex_examples lex_select lex_coverage lex_probe \
+    lex_heads lex_empirical lex_summary lex_report lex_verify lex_package lex_plan lex_publish lex_driver lex_standalone
+. toolchain/learn/training/modules.sh
+add driver dr_ main
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/kamotsu-build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -63,11 +76,16 @@ done > "$tmp/scripts"
 sh toolchain/cgen/build.sh "$compiler" "$tmp/none" metal
 sh toolchain/commands/makotoc.sh "$compiler" "$tmp/none"
 echo toolchain/commands/makotoc.sh >> "$tmp/scripts"
+sh toolchain/driver/dr_compat_build.sh "$compiler" "$tmp/none"
+echo toolchain/driver/dr_compat_build.sh >> "$tmp/scripts"
+sh toolchain/learn/minimize_command/build.sh "$compiler" "$tmp/none"
 unset MAKOTO_TOOL_SOURCES
 {
     cat "$tmp/sources" "$tmp/scripts"
+    echo toolchain/learn/training/modules.sh
     for path in toolchain/src/*.mkt toolchain/seed.c.gz toolchain/input.sh toolchain/build-tool.sh \
         toolchain/commands/build.sh toolchain/driver/build.sh toolchain/recipe/archive.sh toolchain/host/host.h toolchain/host/host_windows.h \
+        toolchain/host/windows/cc toolchain/host/windows/*.[ch] toolchain/host/windows/sys/*.h \
         toolchain/host/bind.sh formal/lean/audit/NativeProof/scalar_sources/fixture/core.json; do echo "$path"; done
 } | LC_ALL=C sort -u > "$tmp/all"
 hash() { if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -c1-64; }

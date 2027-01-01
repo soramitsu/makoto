@@ -223,9 +223,11 @@ fn libraries(target: usize, tool: &[u8], list: &mut Diagnostics) -> Loaded uses 
     out
 }
 
+fn unreadable(path: &[u8], list: &mut Diagnostics) -> bool uses alloc { let words = fill(b"cannot read Linux native input {}",&path,b"",b""); fail(&mut list,&ENV,&words) }
+
 fn measured(d: &mut Doc, table: usize, key: &[u8], path: &[u8], list: &mut Diagnostics) -> bool uses alloc,fs {
     let made = rc_base::tool_digest(&path);
-    if made.len() == 0 { let words = fill(b"cannot read Linux native input {}",&path,b"",b""); return fail(&mut list,&ENV,&words); }
+    if made.len() == 0 { return unreadable(&path,&mut list); }
     cert_value::put_text(&mut d,table,&key,&made);
     true
 }
@@ -246,7 +248,8 @@ fn identify(d: &mut Doc, tools: usize, key: &[u8], target: usize, tool: &[u8], m
     let done = rc_base::checked(&c,&ENV,b"could not identify the selected Linux native tool",&mut list);
     if done.status != 0 { return false; }
     let mut end = 0usize;
-    let mut good = true;
+    let bad = cert_json::utf8_problem(&done.out);
+    let mut good = bad.len() == 0;
     while end < done.out.len() && done.out[end] != 10 decreases done.out.len()-end { if done.out[end] >= 128 || done.out[end] == 47 { good = false; } end += 1; }
     if end > 0 && done.out[end-1] == 13 { end -= 1; }
     if !good || !cert_text::has(&done.out[0..end],&marker) { return fail(&mut list,&ENV,b"unrecognized Linux native tool version"); }
@@ -296,6 +299,9 @@ fn staged_name(path: &[u8], clang: &[u8], musl: &[u8]) -> Vec<u8> uses alloc {
     cert_text::copy(b"")
 }
 
+// Whether a path starts with a directory, in whatever form the rest is.
+fn within(path: &[u8], root: &[u8]) -> bool uses alloc { let own = rc_base::relative(&path,&root); own.len() > 0 || is(&path,&root) }
+
 fn collect_headers(d: &mut Doc, headers: usize, target: usize, resource: &[u8], list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
     let clang = src_object::below(&resource,b"include");
     let musl = musl_include(target);
@@ -313,6 +319,7 @@ fn collect_headers(d: &mut Doc, headers: usize, target: usize, resource: &[u8], 
         let path = cert_text::entry(&paths.list,i);
         if is(&path,b"-") { continue; }
         let name = staged_name(&path,&clang,&musl);
+        if name.len() == 0 && (within(&path,&clang) || within(&path,&musl)) { return fail(&mut list,&ENV,b"invalid Linux native header name"); }
         if name.len() == 0 { return fail(&mut list,&ENV,b"a Linux native header is outside the selected sysroot"); }
         if !input(&mut d,headers,&name,&path,&mut list) { return false; }
         any = true;
@@ -321,13 +328,14 @@ fn collect_headers(d: &mut Doc, headers: usize, target: usize, resource: &[u8], 
     true
 }
 
+// The arguments as host::args takes them. An empty part of a command leaves
+// two spaces side by side, which do not end it.
 pub fn words(d: &mut Doc, list: usize, text: &[u8]) uses alloc {
-    let mut i = 0usize;
-    while true {
-        let word = cert_text::word(&text,i);
-        if word.len() == 0 { return; }
-        cert_value::push_text(&mut d,list,&word);
-        i += 1;
+    let mut start = 0usize;
+    for i in 0usize..text.len()+1 {
+        if i < text.len() && text[i] != 32 { continue; }
+        if i > start { cert_value::push_text(&mut d,list,&text[start..i]); }
+        start = i+1;
     }
 }
 
@@ -579,13 +587,15 @@ fn check_tools(d: &Doc, r: usize, list: &mut Diagnostics) -> bool uses alloc,env
         let kind = rc_base::either(i == 0,b"cc",b"linker");
         let want = find(&d,find(&d,tools,&kind),b"digest");
         let made = rc_base::tool_digest(&path);
-        if made.len() == 0 || !cert_value::text_is(&d,want,&made) { return changed(&mut list); }
+        if made.len() == 0 { return unreadable(&path,&mut list); }
+        if !cert_value::text_is(&d,want,&made) { return changed(&mut list); }
     }
     let all = cert_value::members(&d,find(&d,r,b"tool_libraries"));
     for i in 0usize..all.len() {
         let path = cert_value::key(&d,all[i]);
         let made = rc_base::tool_digest(&path);
-        if made.len() == 0 || !cert_value::text_is(&d,all[i],&made) { return changed(&mut list); }
+        if made.len() == 0 { return unreadable(&path,&mut list); }
+        if !cert_value::text_is(&d,all[i],&made) { return changed(&mut list); }
     }
     for i in 0usize..2 {
         let path = rc_base::either(i == 0,&CLANG,&LLD);
@@ -664,8 +674,7 @@ pub fn inventory(d: &mut Doc, r: usize, h: usize, part: u64, carried: &Object, l
     let units = rc_host::missing(&d,h,part,target);
     if units.len() > 0 {
         if supported(&d,h,target,false,&mut list) == rc_provider::REFUSED || !check_tools(&d,r,&mut list) { return false; }
-        let mut parent: Vec<u8> = vec_new();
-        if !host::variable(b"TMPDIR",&mut parent) || parent.len() == 0 { put(&mut parent,b"/tmp"); }
+        let parent = host::temporary();
         let stage = rc_base::stage(&parent,&mut list);
         if stage.len() == 0 { return false; }
         let mut good = true;
@@ -724,8 +733,8 @@ fn compile_unit(d: &Doc, r: usize, h: usize, unit: usize, carried: &Object, stag
     }
     let words = unit_words(target,unit);
     let c = command(target,&words,&directory);
-    let source = rc_units::source(unit,target);
-    let message = fill(b"could not compile {}",&source,b"",b"");
+    let shown = rc_units::name(unit,target);
+    let message = fill(b"could not compile {}",&shown,b"",b"");
     let done = rc_base::checked(&c,&BUILD,&message,&mut list);
     if done.status != 0 { return false; }
     let report = src_object::below(&directory,b"compile.d");

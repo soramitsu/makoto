@@ -1,0 +1,146 @@
+// Reference 48cecfbf, m::f(x: BigInt) = if x < 5 { 2 } else { 7 }.
+// The 24 training inputs and 64 held inputs come from [-100,100].
+use image::Image;
+use lex_adaptive::settle;
+use lex_collect_tests::pairs;
+use lex_collect_tests::request;
+use lex_oracle_tests::program;
+use lex_request::Request;
+use models::Node;
+use models::Term;
+use search::Candidate;
+use std::bytes::equal;
+
+fn step() -> Option<Image> uses alloc {
+    program(b"(fn m::f ((x BigInt)) BigInt (temp small bool) (temp y BigInt) (do (let small (< x (big 5))) (if small ((let y (big 2))) ((let y (big 7)))) (return y)))")
+}
+
+fn sampled(probes: Option<usize>) -> Option<()> uses alloc,env,fs,io {
+    let p = step()?;
+    let mut q = request(b"--bounds",b"[[-100,100]]")?;
+    q.samples = Some(24usize);
+    q.probes = probes;
+    let mut why: Vec<u8> = vec_new();
+    let mut x: Vec<BigInt> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    let mut choices: Vec<Candidate> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let a = settle(&p,&q,&mut x,&mut y,&mut nodes,&mut terms,&mut choices,&mut why)?;
+    assert why.len() == 0 && a.sampling == lex_collect::GENERATED && a.size == 24;
+    assert a.fit.rounds == 2 && a.fit.held.len() == 64 && a.fit.holdout.exact == 64;
+    assert a.fit.training.exact == a.fit.train.len() && a.usage.skipped == 0;
+    assert choices.len() == 1;
+    let c = choices[0];
+    let score = c.score;
+    assert c.family == options::PIECEWISE && score.exact == a.fit.train.len();
+    assert score.max_error == 0 && score.total_error == 0;
+    if probes == None {
+        assert a.boundary_queries == 4 && !a.exhausted && a.fit.counterexamples == 0;
+        assert a.usage.calls == 91 && a.usage.steps == 364 && a.fit.train.len() == 27;
+        let cut = nodes[c.root];
+        assert cut.low == 4 && cut.limit == 5 && cut.high == 5;
+        assert pairs(&x,&y,&a.fit.train,b"sha256:aa4acdab8b881412f50c54766617abceafad8bc8065dc680c0f9a1bcd2879c8e") == Some(true);
+        assert pairs(&x,&y,&a.fit.held,b"sha256:b8b1cf8a6402bab420d551c1746b0fcfa57fabb3a96385da017f27ffb0503ddd") == Some(true);
+    } else {
+        assert a.usage.calls == 114 && a.usage.steps == 456 && a.fit.train.len() == 25;
+        assert a.fit.counterexamples == 1;
+        if probes == Some(0usize) { assert a.boundary_queries == 0 && !a.exhausted; }
+        else { assert a.boundary_queries == 1 && a.exhausted; }
+        assert pairs(&x,&y,&a.fit.train,b"sha256:5e3d835b5eff30e42942b445828f3dce8e757c0e8f6e660327f2ab76b84ed88c") == Some(true);
+        assert pairs(&x,&y,&a.fit.held,b"sha256:eff7c62b32c5c6ece5404705a2b5b5d2ae1f59afe55b9cc7cfb6e950d5b1f1c6") == Some(true);
+    }
+    Some(())
+}
+
+#[test]
+fn refine_both_sides_and_validate_on_the_next_stream() uses alloc,env,fs,io {
+    assert sampled(None) == Some(());
+}
+
+#[test]
+fn an_incomplete_boundary_pair_still_requires_fresh_validation() uses alloc,env,fs,io {
+    assert sampled(Some(0usize)) == Some(());
+    assert sampled(Some(1usize)) == Some(());
+}
+
+fn count(p: &Image, q: &Request, choices: &mut Vec<Candidate>, why: &mut Vec<u8>)
+        -> Option<usize> uses alloc,env,fs,io {
+    let mut x: Vec<BigInt> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let a = settle(&p,&q,&mut x,&mut y,&mut nodes,&mut terms,&mut choices,&mut why)?;
+    Some(a.fit.train.len())
+}
+
+fn refusal() -> Option<()> uses alloc,env,fs,io {
+    let p = step()?;
+    let mut q = request(b"--bounds",b"[[-100,100]]")?;
+    q.samples = Some(24usize);
+    q.family = options::CONSTANT;
+    q.probes = Some(0usize);
+    let mut why: Vec<u8> = vec_new();
+    let mut choices: Vec<Candidate> = vec_new();
+    assert count(&p,&q,&mut choices,&mut why) == None;
+    assert choices.len() == 0;
+    assert equal(&why,b"no model reproduces every observation exactly. The best one found is a constant model with maximum error 3 on 24 inputs. To accept that error, rerun with --max-error 3. Use --architecture table to repeat the observations without generalizing. Nothing was written");
+    Some(())
+}
+
+#[test]
+fn a_larger_confirmed_budget_is_only_a_suggestion() uses alloc,env,fs,io {
+    assert refusal() == Some(());
+}
+
+// The bounded remainder case in the package test has no error budget.
+// Enumerating the entire box permits a table when the formula search misses.
+fn residue() -> Option<()> uses alloc,env,fs,io {
+    let p = program(b"(fn m::f ((x BigInt)) BigInt (temp y BigInt) (do (let y (% x (big 7))) (return y)))")?;
+    let q = request(b"--bounds",b"[[-10,10]]")?;
+    let mut why: Vec<u8> = vec_new();
+    let mut x: Vec<BigInt> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    let mut choices: Vec<Candidate> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let a = settle(&p,&q,&mut x,&mut y,&mut nodes,&mut terms,&mut choices,&mut why)?;
+    assert a.sampling == lex_collect::EXHAUSTIVE && a.size == 21 && a.usage.calls == 21;
+    assert a.fit.train.len() == 21 && a.fit.training.exact == 21 && a.fit.held.len() == 0;
+    assert choices.len() == 1 && why.len() == 0;
+    let c = choices[0];
+    for i in 0usize..21 {
+        assert x[i] == (i as BigInt)-10;
+        assert models::predict(&nodes,&terms,c.root,&x[i..i+1]) == Some(x[i]%7);
+    }
+    Some(())
+}
+
+#[test]
+fn a_complete_remainder_domain_can_be_learned_exactly() uses alloc,env,fs,io {
+    assert residue() == Some(());
+}
+
+fn neighbors() -> Option<()> uses alloc,io {
+    let p = program(b"(fn m::f ((x u8)) u8 (requires (> (lift x) 2)) (do (return x)))")?;
+    let mut why: Vec<u8> = vec_new();
+    let mut o = lex_oracle::start(&p,b"m::f",16,8,&mut why)?;
+    let mut x: Vec<BigInt> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    let given: [BigInt;4] = [3,4,5,6];
+    let mut plan = lex_collect::provided(&mut o,&p,&given,false,Some(3usize),&mut x,&mut y,&mut why)?;
+    let mut t = lex_queries::initial(&plan)?;
+    let missing: [u8;4] = [1,0,0,1];
+    let added = lex_queries::stalled(&mut o,&p,&mut plan,&mut x,&mut y,&mut t,&missing,&mut why)?;
+    assert added && t.ids.len() == 5 && x[4] == 7 && y[4] == 7;
+    // 2 is ineligible. 4 and 5 already belong to training. 7 is new.
+    assert o.usage.calls == 6 && o.usage.skipped == 1 && t.remaining == 1;
+    lex_queries::neighbors(&mut o,&p,&mut plan,&mut x,&mut y,&mut t,0,&mut why)?;
+    assert t.remaining == 0 && t.boundary == 0 && o.usage.calls == 6 && why.len() == 0;
+    Some(())
+}
+
+#[test]
+fn stencils_charge_cached_skips_but_never_charge_training_points() uses alloc,io {
+    assert neighbors() == Some(());
+}

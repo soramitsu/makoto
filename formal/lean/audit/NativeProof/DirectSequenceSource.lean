@@ -1,4 +1,4 @@
--- Generated from Lowering::term, hypothesis and the finite vector operations.
+-- Generated from sequence, term, hypothesis and the row operations in np_lower.mkt.
 namespace NativeProof.DirectSequenceSource
 def readLength : Bool := true
 def keepUpdate : Bool := true

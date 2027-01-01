@@ -1,0 +1,222 @@
+// What a checked function answers for the rows of a table, in the
+// interpreter of the packages.
+//
+// Interface
+//   start(p, problem) -> bool            whether the image can run
+//   exec(p) -> Exec                      an interpreter for `one`
+//   arguments(h, p, fid, s, r, e, row, args)     the parameters for one row.
+//        The caller releases them
+//   one(x, p, fid, s, r, e, row, m, problem)     add one answer
+//   all(p, fid, s, r, e, m, problem)     the answers for every row in order
+//   acquire(p, fid, s, r, e, budget, m, probes, problem)
+//        ask for some rows alone and keep only those in `r`. The next row is
+//        where the geometry of the earlier answers is least certain
+//
+// Neither function has preconditions, and both programs passed their proofs.
+// So contracts are not checked again on each row.
+use cert_text::fill;
+use cert_text::put;
+use core_types::append;
+use image::Image;
+use int_heap::Heap;
+use int_heap::V;
+use int_state::Exec;
+use lnum_dynamic::Encoding;
+use lnum_rows::Rows;
+use lnum_shape::Shape;
+use model::bits;
+use model::signed;
+
+// A type and 32 levels below it.
+const LEVELS: usize = 33;
+
+// One row of labels after the other, and the steps of each run.
+pub struct Labels { pub cells: Vec<u64>, pub steps: Vec<u64> }
+
+pub fn labels() -> Labels uses alloc { Labels { cells: vec_new(), steps: vec_new() } }
+
+pub fn total(m: &Labels) -> u64 {
+    let mut out = 0u64;
+    for i in 0usize..m.steps.len() { out += m.steps[i]; }
+    out
+}
+
+// How the rows were asked for. No rows without a budget.
+pub struct Probes {
+    pub order: Vec<usize>,
+    pub pool: usize,
+    pub sampling: usize,
+    pub digest: Vec<u8>,
+    // Kinds and weights of the views, and the direction of the projection.
+    pub kinds: Vec<usize>,
+    pub weights: Vec<u64>,
+    pub direction: Vec<u64>
+}
+
+pub fn probes() -> Probes uses alloc {
+    Probes { order: vec_new(), pool: 0, sampling: 0, digest: vec_new(), kinds: vec_new(), weights: vec_new(), direction: vec_new() }
+}
+
+pub fn start(p: &Image, problem: &mut Vec<u8>) -> bool uses alloc { int_admit::admitted(&p,&mut problem) }
+
+pub fn exec(p: &Image) -> Exec uses alloc {
+    let mut x = int_state::exec(&p);
+    x.check = false;
+    x
+}
+
+fn value(h: &mut Heap, p: &Image, ty: u64, cells: &[u64], at: &mut usize, left: usize) -> V uses alloc decreases left {
+    let k = image::tag(&p,ty);
+    if left == 0 || k == core_ids::TY_BOOL || k == core_ids::TY_INT {
+        let v = cells[at];
+        at += 1;
+        if k == core_ids::TY_BOOL { return int_heap::boolean(v != 0); }
+        return int_heap::integer(&mut h,image::payload(&p,ty),signed(v) as i128);
+    }
+    let fixed = k == core_ids::TY_ARRAY;
+    let id = image::payload(&p,ty);
+    let list = if fixed { 0u64 } else { int_types::struct_fields(&p,id) };
+    let n = if fixed { core_types::ty_ordinal(&p,ty) as usize } else { image::len(&p,list) };
+    let d = int_heap::block(&mut h,2*n,n as u64);
+    // A block can still hold old cells.
+    for i in 0usize..n { int_heap::set(&mut h,d,i,V { t: 0, d: 0 }); }
+    for i in 0usize..n {
+        let inner = if fixed { core_types::ty_child(&p,ty) } else { int_types::field_type(&p,list,i) };
+        let v = value(&mut h,&p,inner,&cells,&mut at,left-1);
+        int_heap::set(&mut h,d,i,v);
+    }
+    if fixed { return V { t: int_heap::ARRAY, d: d }; }
+    V { t: int_heap::STRUCT | (id << 32), d: d }
+}
+
+pub fn arguments(h: &mut Heap, p: &Image, fid: usize, s: &Shape, r: &Rows, e: &Encoding, row: usize, args: &mut Vec<u64>) uses alloc {
+    if e.kind != lnum_dynamic::NONE { lnum_dynamic::arguments(&mut h,&p,fid,&e,row,&mut args); return; }
+    let mut at = 0usize;
+    for i in 0usize..lmin_shape::arity(&p,fid) {
+        let v = value(&mut h,&p,lmin_shape::parameter(&p,fid,i),&r.cells[row*r.width..(row+1)*r.width],&mut at,LEVELS);
+        append(&mut args,v.t);
+        append(&mut args,v.d);
+    }
+}
+
+pub fn release(h: &mut Heap, args: &[u64]) uses alloc {
+    let mut k = 0usize;
+    while k < args.len() { int_heap::release(&mut h,V { t: args[k], d: args[k+1] }); k += 2; }
+}
+
+// The scalars of a result, in the order of the coordinates.
+fn collect(h: &Heap, v: V, out: &mut Vec<u64>, left: usize) uses alloc decreases left {
+    let k = v.t & 31;
+    if left == 0 { return; }
+    if k == int_heap::BOOL { append(&mut out,if v.d == 0 { 0u64 } else { 1u64 }); return; }
+    if k != int_heap::ARRAY && k != int_heap::STRUCT { append(&mut out,bits(int_heap::small(v) as i64)); return; }
+    for i in 0usize..int_heap::len(&h,v.d) { collect(&h,int_heap::at(&h,v.d,i),&mut out,left-1); }
+}
+
+fn clean(x: &Exec) -> bool {
+    x.stop == int_state::RUNNING && int_run::contracts_ok(&x) && x.undecided.len() == 0 && x.conformance.len() == 0 && x.dropped == 0
+}
+
+pub fn one(x: &mut Exec, p: &Image, fid: usize, s: &Shape, r: &Rows, e: &Encoding, row: usize, m: &mut Labels, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    int_state::reset(&mut x);
+    let mut args: Vec<u64> = vec_new();
+    let none: [u64; 0] = [];
+    arguments(&mut x.h,&p,fid,&s,&r,&e,row,&mut args);
+    let frame = int_run::prepare(&mut x,&p,fid as u64,&args,&none,&mut problem);
+    release(&mut x.h,&args);
+    if frame == 0 { return false; }
+    let _ended = int_run::call(&mut x,&p,frame,true);
+    if x.stop == int_state::INTERNAL {
+        let words = fill(b"internal interpreter error: {}",&x.stop_text,b"",b"");
+        put(&mut problem,&words);
+        return false;
+    }
+    append(&mut m.steps,x.steps);
+    if !clean(&x) {
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_name(&p,image::get(&p,image::item(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS),fid),core_ids::FUNC_NAME),&mut name);
+        let mut place: Vec<u8> = vec_new();
+        cert_text::number(&mut place,row as u64);
+        let words = fill(b"{} failed on observation {}",&name,&place,b"");
+        put(&mut problem,&words);
+        return false;
+    }
+    let before = m.cells.len();
+    let v = x.returned;
+    if int_run::fits(&x.h,&p,v,lmin_shape::output(&p,fid)) { collect(&x.h,v,&mut m.cells,LEVELS); }
+    if m.cells.len() == before+s.outputs.len() { return true; }
+    put(&mut problem,b"interpreter result does not match its declared type");
+    false
+}
+
+pub fn all(p: &Image, fid: usize, s: &Shape, r: &Rows, e: &Encoding, m: &mut Labels, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    if !start(&p,&mut problem) { return false; }
+    let mut x = exec(&p);
+    for row in 0usize..lnum_rows::count(&r) {
+        if !one(&mut x,&p,fid,&s,&r,&e,row,&mut m,&mut problem) { return false; }
+    }
+    true
+}
+
+fn describe(s: &views::State, features: usize, q: &mut Probes) uses alloc {
+    for i in 0usize..views::count(&s) {
+        core_types::append_index(&mut q.kinds,views::kind(&s,i));
+        append(&mut q.weights,views::weight(&s,i));
+    }
+    for j in 0usize..features { append(&mut q.direction,views::coefficient(&s,j)); }
+    for i in 0usize..s.order.len() { core_types::append_index(&mut q.order,s.order[i]); }
+}
+
+fn shorten(list: &mut Vec<u64>, size: usize) {
+    let mut left = list.len();
+    while left > size { left -= 1; let gone = vec_remove(&mut list,left); }
+}
+
+// Keep the rows that were asked for, in that order.
+fn select(r: &mut Rows, order: &[usize]) uses alloc {
+    let mut some: Vec<u64> = vec_new();
+    for i in 0usize..order.len() { for j in 0usize..r.width { append(&mut some,r.cells[order[i]*r.width+j]); } }
+    shorten(&mut r.cells,some.len());
+    for k in 0usize..some.len() { r.cells[k] = some[k]; }
+}
+
+pub fn acquire(p: &Image, fid: usize, s: &Shape, r: &mut Rows, e: &mut Encoding, budget: usize, m: &mut Labels, q: &mut Probes, problem: &mut Vec<u8>) -> bool
+    uses alloc,io
+{
+    if !start(&p,&mut problem) { return false; }
+    let rows = lnum_rows::count(&r);
+    if rows < 2 || rows > 65536 || r.width == 0 || r.width > 16 {
+        put(&mut problem,b"geometry needs 2..=65536 rows of 1..=16 features");
+        return false;
+    }
+    if budget < 2 || budget > views::MAX_PROBES || budget > rows {
+        let mut most: Vec<u8> = vec_new();
+        cert_text::number(&mut most,if rows < views::MAX_PROBES { rows as u64 } else { views::MAX_PROBES as u64 });
+        let words = fill(b"--probes needs 2..={} rows from this pool",&most,b"",b"");
+        put(&mut problem,&words);
+        return false;
+    }
+    let mut pool: Vec<u64> = vec_new();
+    for i in 0usize..r.cells.len() { append(&mut pool,views::ordered(signed(r.cells[i]))); }
+    let mut x = exec(&p);
+    let none: Vec<usize> = vec_new();
+    let mut state = views::resume(&pool,r.width,budget,&none,&q.weights);
+    while state.next != forms::NONE {
+        let row = state.next;
+        let from = m.cells.len();
+        if !one(&mut x,&p,fid,&s,&r,&e,row,&mut m,&mut problem) { return false; }
+        let mut told: Vec<u64> = vec_new();
+        for k in from..m.cells.len() { append(&mut told,views::ordered(signed(m.cells[k]))); }
+        if !views::observe(&mut state,row,&told) { put(&mut problem,b"internal sampler error"); return false; }
+    }
+    q.pool = rows;
+    q.sampling = r.mode;
+    let identity = lnum_rows::digest(&r.cells,r.width);
+    put(&mut q.digest,&identity);
+    describe(&state,r.width,&mut q);
+    r.whole = r.whole && rows == q.order.len();
+    r.mode = lnum_rows::ADAPTIVE;
+    select(&mut r,&q.order);
+    lnum_dynamic::select(&mut e,&q.order);
+    true
+}

@@ -5,11 +5,42 @@
 // The record has a line for every allocation, with its size and a number
 // for the block that it extends, and one for every release. Its last line
 // counts the blocks that are still held at the end.
-#include <malloc/malloc.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+static void *extend(void *p, size_t size) { return malloc_zone_realloc(malloc_default_zone(), p, size); }
+static void release(void *p, int ours) {
+    if (ours) memset(p, 0xdd, malloc_size(p));
+    malloc_zone_free(malloc_default_zone(), p);
+}
+#else
+// A static musl has no other name for the functions replaced here. So each
+// block gets pages of its own, with its size in front, and a use after its
+// release stops the program. The blocks of the library itself stay.
+#include <sys/mman.h>
+enum { FRONT = 4096 };
+static void *extend(void *p, size_t size) {
+    if (size > SIZE_MAX / 2) return NULL;
+    size_t *block = mmap(NULL, size + FRONT, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (block == MAP_FAILED) return NULL;
+    *block = size;
+    void *q = (char *)block + FRONT;
+    if (p) {
+        size_t *old = (size_t *)(void *)((char *)p - FRONT);
+        memcpy(q, p, *old < size ? *old : size);
+        munmap(old, *old + FRONT);
+    }
+    return q;
+}
+static void release(void *p, int ours) {
+    size_t *block = (size_t *)(void *)((char *)p - FRONT);
+    if (ours) munmap(block, *block + FRONT);
+}
+#endif
 
 enum { ROOM = 1 << 20 };
 // The live blocks, by address, in an open table.
@@ -60,7 +91,7 @@ void *realloc(void *p, size_t size) {
     calls++;
     if (record) fprintf(record, "take %zu for %ld%s\n", size, number, calls == target ? ", refused" : "");
     if (calls == target) return NULL;
-    void *q = malloc_zone_realloc(malloc_default_zone(), p, size);
+    void *q = extend(p, size);
     if (!q) { if (record) fputs("no memory\n", record); return NULL; }
     if (p) drop(i); else number = ++blocks;
     add(q, number);
@@ -72,12 +103,12 @@ void free(void *p) {
     start();
     if (!p) return;
     size_t i = find(p);
-    if (table[i].at) {
+    int ours = table[i].at != NULL;
+    if (ours) {
         if (record) fprintf(record, "give %ld\n", table[i].number);
         drop(i);
-        memset(p, 0xdd, malloc_size(p));
     }
-    malloc_zone_free(malloc_default_zone(), p);
+    release(p, ours);
 }
 
 __attribute__((destructor)) static void stop(void) {

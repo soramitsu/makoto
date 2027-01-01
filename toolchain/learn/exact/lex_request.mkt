@@ -1,0 +1,184 @@
+// Parse the Learn arguments left after package-wide flags are separated.
+// Names stay qualified. Empty byte vectors denote absent optional fields,
+// since an explicitly empty value is an error for every flag.
+use cert_text::List;
+use cert_text::put;
+use std::bytes::equal;
+
+pub const MAX_SAMPLES: usize = 65536;
+
+pub struct Request {
+    pub item: Vec<u8>,
+    pub examples: Vec<u8>,
+    pub target: Vec<u8>,
+    pub implicit_target: bool,
+    pub out: Vec<u8>,
+    pub max_error: BigInt,
+    pub family: usize,
+    pub accurate: bool,
+    pub samples: Option<usize>,
+    pub inputs: Vec<u8>,
+    pub bounds: Vec<u8>,
+    pub probes: Option<usize>,
+}
+
+pub fn identifier(s: &[u8]) -> bool {
+    if s.len() == 0 || cert_text::is_digit(s[0]) { return false; }
+    for i in 0usize..s.len() {
+        if !cert_text::is_letter(s[i]) && !cert_text::is_digit(s[i]) && s[i] != 95 {
+            return false;
+        }
+    }
+    true
+}
+
+fn qualified(s: &[u8]) -> bool {
+    let at = std::bytes::find(&s,b"::",0);
+    at < s.len() && identifier(&s[0..at]) && identifier(&s[at+2..s.len()])
+}
+
+// Accept an optional sign and leading zeros. Parse short decimal groups
+// so neither the full budget nor its magnitude ever needs a machine word.
+fn budget(s: &[u8]) -> Option<BigInt> {
+    if s.len() == 0 { return None; }
+    let negative = s[0] == 45;
+    let mut start = if negative || s[0] == 43 { 1usize } else { 0usize };
+    if start == s.len() { return None; }
+    let mut width = (s.len()-start)%18;
+    if width == 0 { width = 18; }
+    let mut total = 0BigInt;
+    while start < s.len() decreases s.len()-start {
+        let part = std::decimal::parse_u64(&s[start..start+width])?;
+        if negative && part != 0 { return None; }
+        total = total*1000000000000000000BigInt+(part as BigInt);
+        start += width;
+        width = 18;
+    }
+    Some(total)
+}
+
+fn count(s: &[u8], minimum: usize) -> Option<usize> {
+    let start = if s.len() > 0 && s[0] == 43 { 1usize } else { 0usize };
+    let n = std::decimal::parse_u64(&s[start..s.len()])?;
+    if n < (minimum as u64) || n > (MAX_SAMPLES as u64) { return None; }
+    Some(n as usize)
+}
+
+fn architecture(s: &[u8]) -> Option<usize> {
+    if equal(&s,b"auto") { return Some(options::AUTO); }
+    if equal(&s,b"constant") { return Some(options::CONSTANT); }
+    if equal(&s,b"affine") { return Some(options::AFFINE); }
+    if equal(&s,b"polynomial") { return Some(options::POLYNOMIAL); }
+    if equal(&s,b"piecewise") || equal(&s,b"tree") || equal(&s,b"relu") {
+        return Some(options::PIECEWISE);
+    }
+    if equal(&s,b"table") { return Some(options::TABLE); }
+    None
+}
+
+fn refuse(error: &mut Vec<u8>, message: &[u8]) -> Option<Request> uses alloc {
+    put(&mut error,&message);
+    None
+}
+
+fn unexpected(error: &mut Vec<u8>, flag: &[u8]) -> Option<Request> uses alloc {
+    let message = cert_text::fill(b"unexpected or repeated exact learn option `{}`",&flag,b"",b"");
+    refuse(&mut error,&message)
+}
+
+fn argument(args: &List, i: usize) -> Vec<u8> uses alloc {
+    if i >= cert_text::entries(&args) { return vec_new(); }
+    cert_text::entry(&args,i)
+}
+
+// Keep the diagnostic separate so a failed parse cannot publish a partial
+// request. Only the option names are compared for duplicates, never values.
+pub fn parse(args: &List, error: &mut Vec<u8>) -> Option<Request> uses alloc {
+    cert_text::reset(&mut error,b"");
+    let mut item: Vec<u8> = vec_new();
+    let mut examples: Vec<u8> = vec_new();
+    let mut target: Vec<u8> = vec_new();
+    let mut out: Vec<u8> = vec_new();
+    let mut inputs: Vec<u8> = vec_new();
+    let mut bounds: Vec<u8> = vec_new();
+    let mut samples: Option<usize> = None;
+    let mut probes: Option<usize> = None;
+    let mut max_error = 0BigInt;
+    let mut family = options::AUTO;
+    let mut accurate = false;
+    let n = cert_text::entries(&args);
+    let mut i = 0usize;
+    while i < n decreases n-i {
+        let flag = cert_text::entry(&args,i);
+        let value = argument(&args,i+1);
+        if value.len() == 0 || std::bytes::starts_with(&value,b"--") {
+            let message = cert_text::fill(b"expected a value after `{}`",&flag,b"",b"");
+            return refuse(&mut error,&message);
+        }
+        // At most twelve distinct flags can reach this point.
+        for j in 0usize..i/2 {
+            if cert_text::compare_entry(&args,j*2,&flag) == 0 {
+                return unexpected(&mut error,&flag);
+            }
+        }
+        if equal(&flag,b"--item") || equal(&flag,b"--as") {
+            if !qualified(&value) {
+                let message = cert_text::fill(b"expected MODULE::FN, got `{}`",&value,b"",b"");
+                return refuse(&mut error,&message);
+            }
+            if equal(&flag,b"--item") { put(&mut item,&value); }
+            else { put(&mut target,&value); }
+        } else if equal(&flag,b"--examples") { put(&mut examples,&value); }
+        else if equal(&flag,b"--out") { put(&mut out,&value); }
+        else if equal(&flag,b"--inputs") { put(&mut inputs,&value); }
+        else if equal(&flag,b"--bounds") { put(&mut bounds,&value); }
+        else if equal(&flag,b"--samples") {
+            samples = count(&value,2);
+            if samples == None { return refuse(&mut error,b"--samples takes 2..=65536"); }
+        } else if equal(&flag,b"--probes") {
+            probes = count(&value,0);
+            if probes == None { return refuse(&mut error,b"--probes takes 0..=65536"); }
+        } else if equal(&flag,b"--max-error") {
+            max_error = match budget(&value) {
+                Some(v) => v,
+                None => { return refuse(&mut error,b"--max-error takes a nonnegative decimal integer"); },
+            };
+        } else if equal(&flag,b"--architecture") {
+            family = match architecture(&value) {
+                Some(v) => v,
+                None => { return refuse(&mut error,b"exact learning supports --architecture auto, constant, affine, polynomial, piecewise, tree, relu or table"); },
+            };
+        } else if equal(&flag,b"--optimize") {
+            accurate = equal(&value,b"accuracy");
+            if !accurate && !equal(&value,b"latency") && !equal(&value,b"size") {
+                return refuse(&mut error,b"--optimize takes latency, accuracy or size");
+            }
+        } else if !equal(&flag,b"--selection") || !equal(&value,b"static") {
+            return unexpected(&mut error,&flag);
+        }
+        i += 2;
+    }
+    if inputs.len() != 0 && (samples != None || bounds.len() != 0) {
+        return refuse(&mut error,b"choose --inputs or generated samples with --samples and --bounds");
+    }
+    if (item.len() == 0) == (examples.len() == 0) {
+        return refuse(&mut error,b"learn requires exactly one of --item MODULE::FN and --examples FILE");
+    }
+    let implicit_target = target.len() == 0;
+    if item.len() != 0 {
+        if implicit_target {
+            put(&mut target,&item);
+            put(&mut target,b"_learned");
+        }
+    } else {
+        if samples != None || inputs.len() != 0 || bounds.len() != 0 || probes != None {
+            return refuse(&mut error,b"--examples has no function to query with --samples, --inputs, --bounds or --probes");
+        }
+        if implicit_target { put(&mut target,b"model::predict"); }
+    }
+    let request = Request { item: item, examples: examples, target: target,
+                            implicit_target: implicit_target, out: out, max_error: max_error,
+                            family: family, accurate: accurate, samples: samples,
+                            inputs: inputs, bounds: bounds, probes: probes };
+    Some(request)
+}

@@ -168,21 +168,20 @@ pub fn example_notes(p: &Image, name: u64, e: &Example, n: &mut Notes) uses allo
 fn is_sequence(k: u64) -> bool { k == int_heap::ARRAY || k == int_heap::VECTOR }
 
 // A short description of a value. Large values are named by their size.
-fn put_value(x: &mut Exec, p: &Image, value: V, out: &mut Vec<u8>, fuel: usize) uses alloc
-    decreases fuel
-{
-    let v = int_heap::inside(&x.h,value);
+fn put_value(x: &mut Exec, p: &Image, value: V, out: &mut Vec<u8>) uses alloc {
+    let mut v = int_heap::inside(&x.h,value);
+    let mut depth = 0usize;
+    while v.t & 31 == int_heap::SOME {
+        put(&mut out,b"Some(");
+        depth += 1;
+        let one = int_heap::at(&x.h,v.d,0);
+        v = int_heap::inside(&x.h,one);
+    }
     let k = v.t & 31;
     if k == int_heap::UNIT { put(&mut out,b"()"); }
     else if k == int_heap::BOOL { if v.d == 1 { put(&mut out,b"true"); } else { put(&mut out,b"false"); } }
     else if int_heap::is_int(v) { int_heap::put_int(&mut x.h,v,&mut out); }
     else if k == int_heap::NONE { put(&mut out,b"None"); }
-    else if k == int_heap::SOME {
-        let inner = int_heap::at(&x.h,v.d,0);
-        put(&mut out,b"Some(");
-        if fuel > 0 { put_value(&mut x,&p,inner,&mut out,fuel-1); }
-        put(&mut out,b")");
-    }
     else if k == int_heap::ENUM || k == int_heap::VARIANT {
         let def = type_def(&p,v.t >> 32);
         put_text(&p,get(&p,def_name(&p,def),QNAME_NAME),&mut out);
@@ -204,6 +203,7 @@ fn put_value(x: &mut Exec, p: &Image, value: V, out: &mut Vec<u8>, fuel: usize) 
             int_heap::put_word(&mut out,n as u64);
         }
     }
+    for i in 0usize..depth { put(&mut out,b")"); }
 }
 
 pub struct Difference { pub path: Vec<u8>, pub stated: Vec<u8>, pub observed: Vec<u8> }
@@ -221,7 +221,7 @@ pub fn difference(x: &mut Exec, p: &Image, func: u64, e: &Example) -> Difference
         else { put(&mut r.path,b"argument "); int_heap::put_word(&mut r.path,i+1); }
     }
     if e.observed.t == 0 {
-        put_value(&mut x,&p,e.stated,&mut r.stated,64);
+        put_value(&mut x,&p,e.stated,&mut r.stated);
         put(&mut r.observed,b"missing referent");
         return r;
     }
@@ -271,7 +271,7 @@ pub fn difference(x: &mut Exec, p: &Image, func: u64, e: &Example) -> Difference
         a = int_heap::inside(&x.h,int_heap::at(&x.h,a.d,i));
         b = int_heap::inside(&x.h,int_heap::at(&x.h,b.d,i));
     }
-    put_value(&mut x,&p,a,&mut r.stated,64);
-    put_value(&mut x,&p,b,&mut r.observed,64);
+    put_value(&mut x,&p,a,&mut r.stated);
+    put_value(&mut x,&p,b,&mut r.observed);
     r
 }

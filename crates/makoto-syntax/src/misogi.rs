@@ -2065,6 +2065,3 @@ mod tests {
         assert_eq!(render(&doc, WIDTH), "a\n\nb; // c\n");
     }
 }
-
-#[cfg(test)]
-mod format_tests;

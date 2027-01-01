@@ -1,9 +1,11 @@
 import Std
 import audit.NativeProof.WorklistTable
 
-/-! Whole-graph soundness of repeated calls to the restricted Rust Boolean
-worklist methods, given their local transfer table. The audit compiles the
-actual source with abstract ports and an append-only interface to both queues.
+/-! Whole-graph soundness of repeated calls to the two gate functions of the
+branch expansion, given their local transfer table. The audit runs copies of
+np_expand.mkt on each state of a gate and its operands. The text of both
+functions is reviewed. They read the known values of the gate and its two
+operands and write one of them, the changed queue and the split queue.
 The proof is independent of scheduling and permits every port alias pattern. -/
 namespace NativeProof.Worklist
 
@@ -103,7 +105,7 @@ private theorem local_sound (op : Op) (a : Alias) (s : Triple (Option Bool)) (m 
   · intro x; cases x <;> decide
 
 /-- A discarded honest model for each of the two source mutants. These use
-observed outputs from flipping the negation and equality operators in Rust. -/
+observed outputs from flipping the negation and equality operators in a copy. -/
 theorem flipped_negation_loses_model :
     let m : Triple Bool := ⟨true, false, false⟩
     compatible (unpack 2) m = true ∧ relation .neg m.root m.left m.right = true ∧

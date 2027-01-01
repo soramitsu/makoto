@@ -1,0 +1,168 @@
+use domain::Axis;
+use models::Node;
+use models::Term;
+use refine::Reading;
+use refine::next;
+use refine::answer;
+
+fn jump(x: BigInt) -> BigInt {
+    if x < (1BigInt << 500)+98765 { return x*2; }
+    x*2+(1BigInt << 80)
+}
+
+fn winner(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], labels: &[BigInt])
+        -> Option<usize> uses alloc {
+    let config = options::defaults();
+    let mut found: Vec<search::Candidate> = vec_new();
+    let mut found_missing: Vec<usize> = vec_new();
+    search::run(&mut nodes,&mut terms,&rows,1,&labels,&config,&mut found,&mut found_missing)?;
+    assert found.len() > 0;
+    let first = found[0];
+    let score = first.score;
+    assert score.max_error == 0 && score.exact == labels.len();
+    Some(first.root)
+}
+
+fn locate() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut rows = fit_tests::draw(1,520,1,120)?;
+    let mut labels: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut labels,120);
+    for i in 0usize..120 { vec_push(&mut labels,jump(rows[i])); }
+    let root = winner(&mut nodes,&mut terms,&rows,&labels)?;
+    let config = options::defaults();
+    let mut readings: Vec<Reading> = vec_new();
+    let mut p = refine::start(&nodes,&terms,root,&rows,1,&config,2000)?;
+    let mut x: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut x,1);
+    vec_push(&mut x,0);
+    let mut calls = 0usize;
+    for i in 0usize..530 {
+        let ask = next(&nodes,&terms,&mut p,&mut readings,&mut x)?;
+        if !ask { break; }
+        calls += 1;
+        answer(&mut p,&mut readings,Some(jump(x[0])))?;
+    }
+    assert calls == p.queries && calls < 530 && !p.exhausted;
+    refine::append(&p,&readings,&mut rows,&mut labels)?;
+    assert rows.len() > 120 && rows.len() == labels.len();
+    for i in 120usize..rows.len() { assert labels[i] == jump(rows[i]); }
+    let final_id = winner(&mut nodes,&mut terms,&rows,&labels)?;
+    let cut = nodes[final_id];
+    let c = (1BigInt << 500)+98765;
+    assert !cut.leaf && cut.limit == c && cut.low == c-1 && cut.high == c;
+
+    let mut limited: Vec<Reading> = vec_new();
+    let mut short = refine::start(&nodes,&terms,root,&rows[0..120],1,&config,10)?;
+    for i in 0usize..10 {
+        assert next(&nodes,&terms,&mut short,&mut limited,&mut x) == Some(true);
+        answer(&mut short,&mut limited,Some(jump(x[0])))?;
+    }
+    assert next(&nodes,&terms,&mut short,&mut limited,&mut x) == Some(false);
+    assert short.exhausted && short.queries == 10;
+    Some(())
+}
+
+#[test]
+fn bisection_finds_a_jump_that_no_formula_predicts() uses alloc {
+    assert locate() == Some(());
+}
+
+fn tied() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let a = models::constant(&mut nodes,&mut terms,-10)?;
+    let b = models::constant(&mut nodes,&mut terms,20)?;
+    let w: [BigInt;2] = [1,0];
+    let root = models::split(&mut nodes,&mut terms,&w,5,0,10,a,b)?;
+    let rows: [BigInt;8] = [0,1,0,10,10,3,10,-8];
+    let range = Axis { lo: 0, hi: 10, lower: true, upper: true };
+    let mut config = options::defaults();
+    config.range = range;
+    config.max_error = 1;
+    let mut readings: Vec<Reading> = vec_new();
+    let mut p = refine::start(&nodes,&terms,root,&rows,2,&config,2)?;
+    let mut x: Vec<BigInt> = vec_new();
+    let mut fresh: Vec<BigInt> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut x,2);
+    vec_push(&mut x,0);
+    assert next(&nodes,&terms,&mut p,&mut readings,&mut x) == None;
+    vec_push(&mut x,0);
+    assert answer(&mut p,&mut readings,Some(1BigInt)) == None;
+    assert next(&nodes,&terms,&mut p,&mut readings,&mut x) == Some(true);
+    assert next(&nodes,&terms,&mut p,&mut readings,&mut x) == None;
+    assert refine::append(&p,&readings,&mut fresh,&mut labels) == None;
+    // Last left tie and first right tie select (0,10) and (10,3).
+    // The negative second-coordinate offset truncates toward zero.
+    assert x[0] == 4 && x[1] == 8;
+    answer(&mut p,&mut readings,Some(1BigInt))?;
+    assert next(&nodes,&terms,&mut p,&mut readings,&mut x) == Some(true);
+    assert x[0] == 5 && x[1] == 7;
+    answer(&mut p,&mut readings,Some(9BigInt))?;
+    assert next(&nodes,&terms,&mut p,&mut readings,&mut x) == Some(false);
+    assert p.queries == 2 && !p.exhausted;
+    let empty: Vec<Reading> = vec_new();
+    assert refine::append(&p,&empty,&mut fresh,&mut labels) == None;
+    refine::append(&p,&readings,&mut fresh,&mut labels)?;
+    assert fresh.len() == 4 && fresh[0] == 4 && fresh[1] == 8 && fresh[2] == 5 && fresh[3] == 7;
+    assert labels.len() == 2 && labels[0] == 1 && labels[1] == 9;
+    Some(())
+}
+
+#[test]
+fn stable_ties_and_clamped_tolerance_settle_in_two_queries() uses alloc {
+    assert tied() == Some(());
+}
+
+fn unavailable() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let a = models::constant(&mut nodes,&mut terms,1)?;
+    let b = models::constant(&mut nodes,&mut terms,2)?;
+    let w: [BigInt;1] = [1];
+    let lower = models::split(&mut nodes,&mut terms,&w,2,0,4,a,b)?;
+    let root = models::split(&mut nodes,&mut terms,&w,6,4,8,lower,a)?;
+    let config = options::defaults();
+    let rows: [BigInt;3] = [0,4,8];
+    let mut x: Vec<BigInt> = vec_new();
+    let mut fresh: Vec<BigInt> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut x,1);
+    vec_push(&mut x,0);
+    let mut readings: Vec<Reading> = vec_new();
+    let mut p = refine::start(&nodes,&terms,root,&rows,1,&config,4)?;
+    assert next(&nodes,&terms,&mut p,&mut readings,&mut x) == Some(true) && x[0] == 5;
+    answer(&mut p,&mut readings,Some(2BigInt))?;
+    assert next(&nodes,&terms,&mut p,&mut readings,&mut x) == Some(true) && x[0] == 6;
+    // Discard an incomplete pair, then continue at the lower cut.
+    let skipped: Option<BigInt> = None;
+    answer(&mut p,&mut readings,skipped)?;
+    assert next(&nodes,&terms,&mut p,&mut readings,&mut x) == Some(true) && x[0] == 1;
+    answer(&mut p,&mut readings,Some(1BigInt))?;
+    assert next(&nodes,&terms,&mut p,&mut readings,&mut x) == Some(true) && x[0] == 2;
+    answer(&mut p,&mut readings,Some(2BigInt))?;
+    assert next(&nodes,&terms,&mut p,&mut readings,&mut x) == Some(false);
+    assert p.queries == 4 && !p.exhausted;
+    refine::append(&p,&readings,&mut fresh,&mut labels)?;
+    assert fresh.len() == 2 && fresh[0] == 1 && fresh[1] == 2;
+    let mut limited: Vec<Reading> = vec_new();
+    let mut short = refine::start(&nodes,&terms,root,&rows,1,&config,1)?;
+    assert next(&nodes,&terms,&mut short,&mut limited,&mut x) == Some(true);
+    answer(&mut short,&mut limited,Some(2BigInt))?;
+    assert next(&nodes,&terms,&mut short,&mut limited,&mut x) == Some(false) && short.exhausted;
+    refine::append(&short,&limited,&mut fresh,&mut labels)?;
+    assert fresh.len() == 2 && labels.len() == 2;
+    let adjacent: [BigInt;2] = [1,2];
+    let mut unused: Vec<Reading> = vec_new();
+    let mut done = refine::start(&nodes,&terms,lower,&adjacent,1,&config,0)?;
+    assert next(&nodes,&terms,&mut done,&mut unused,&mut x) == Some(false);
+    assert done.queries == 0 && !done.exhausted;
+    Some(())
+}
+
+#[test]
+fn ineligible_inputs_and_exhaustion_preserve_only_complete_pairs() uses alloc {
+    assert unavailable() == Some(());
+}

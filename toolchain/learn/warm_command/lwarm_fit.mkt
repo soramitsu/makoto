@@ -1,0 +1,178 @@
+// A warm start as the package command tries it, for small and for wide
+// integers. The loop of attempts, the proof of each new version and the
+// publication belong to the command.
+//
+// Interface
+//   train(p, id, text, big, options, nodes, terms, problem) -> Warm
+//        observe the search `id` of the checked program and fit its
+//        predictors. `text` is the source of the module. `big` tells whether
+//        the language of the package has BigInt. With a message in `problem`
+//        there is nothing to try, and it is the refusal of the command
+//   choices(w) -> Vec<usize>      pairs of a rank and a strategy in the order
+//        of trial. The command limits their number
+//   strategy(w, pair)             its name, the member `strategy` of an attempt
+//   body(w, pair)                 the body of the new function with its braces
+//   helper(w, p, id, pair, problem) -> Vec<u8>
+//        the private function that it calls, for the end of the module
+//   model(d, w, nodes, terms, pair) -> usize      the member `model`
+//   validate(d, w, nodes, terms, q, target, pair, problem) -> usize
+//        run the predictor and the new function MODULE::FN of the checked
+//        version `q`. The member `validation`, or NONE with the reason
+//   cases(h, w, p, id, c)         the rows that are timed natively, with the
+//        answers of the original search
+//
+// `nodes` and `terms` belong to the caller and are empty at the start. They
+// have the models of wide predictors.
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use image::Image;
+use image::get;
+use int_heap::Heap;
+use int_heap::V;
+use lbench_cases::Cases;
+use lpkg_options::Options;
+use lwarm_small::Small;
+use lwarm_start::Start;
+use lwarm_wide::Wide;
+use models::Node;
+use models::Term;
+
+pub struct Warm { pub start: Start, pub small: Small, pub wide: Wide }
+
+pub fn train(p: &Image, id: usize, text: &[u8], big: bool, o: &Options, nodes: &mut Vec<Node>, terms: &mut Vec<Term>, problem: &mut Vec<u8>)
+        -> Warm uses alloc,env,fs,io {
+    let s = lwarm_start::begin(&p,id,&text,&o.target,&mut problem);
+    if problem.len() > 0 { return Warm { start: s, small: lwarm_small::none(), wide: lwarm_wide::none() }; }
+    if s.wide {
+        let made = lwarm_wide::train(&p,&s,id,&text,big,&o,&mut nodes,&mut terms,&mut problem);
+        return Warm { start: s, small: lwarm_small::none(), wide: made };
+    }
+    let made = match lwarm_small::train(&p,id,&s.search.parameters,&o,&mut problem) {
+        Some(some) => some,
+        None => {
+            if problem.len() == 0 { put(&mut problem,b"no model fits the training rows"); }
+            return Warm { start: s, small: lwarm_small::none(), wide: lwarm_wide::none() };
+        },
+    };
+    Warm { start: s, small: made, wide: lwarm_wide::none() }
+}
+
+pub fn choices(w: &Warm) -> Vec<usize> uses alloc {
+    if w.start.wide {
+        let some = lwarm_wide::ranks(&w.wide);
+        return lwarm_start::choices(&w.start,&some);
+    }
+    let ranks = lwarm_small::ranks(&w.small);
+    lwarm_start::choices(&w.start,&ranks)
+}
+
+pub fn strategy(w: &Warm, pair: &[usize]) -> Vec<u8> uses alloc { lwarm_start::strategy(&w.start,&pair) }
+pub fn body(w: &Warm, pair: &[usize]) -> Vec<u8> uses alloc { lwarm_start::body(&w.start,&pair) }
+
+pub fn helper(w: &Warm, p: &Image, id: usize, pair: &[usize], problem: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let mut seed: Vec<u8> = vec_new();
+    if w.start.wide {
+        let made = lwarm_seeds::body(&w.wide.seeds,pair[0]);
+        put(&mut seed,&made);
+    } else if !lwarm_small::body(&w.small,&p,id,pair[0],&mut seed,&mut problem) { return vec_new(); }
+    lwarm_start::predictor(&w.start,&seed)
+}
+
+pub fn model(d: &mut Doc, w: &Warm, nodes: &[Node], terms: &[Term], pair: &[usize]) -> usize uses alloc {
+    let mut own = NONE;
+    if w.start.wide {
+        match lwarm_seeds::describe(&mut d,&w.wide.seeds,&nodes,&terms,&w.wide.source,pair[0]) { Some(n) => { own = n; }, None => {}, }
+    } else { own = lwarm_small::model(&mut d,&w.small,pair[0]); }
+    if own == NONE { return NONE; }
+    lwarm_start::describe(&mut d,&w.start,&pair,own)
+}
+
+pub fn validate(d: &mut Doc, w: &Warm, nodes: &[Node], terms: &[Term], q: &Image, target: &[u8], pair: &[usize], problem: &mut Vec<u8>)
+        -> usize uses alloc,io {
+    let predictor = fill(b"{}::{}",&w.start.module,&w.start.helper,b"");
+    let first = leval_pure::function(&q,&predictor);
+    let second = leval_pure::function(&q,&target);
+    if first == leval_pure::NOWHERE {
+        let words = fill(b"unknown function `{}`",&predictor,b"",b"");
+        put(&mut problem,&words);
+        return NONE;
+    }
+    if second == leval_pure::NOWHERE {
+        let words = fill(b"unknown function `{}`",&target,b"",b"");
+        put(&mut problem,&words);
+        return NONE;
+    }
+    if !leval_pure::measurable(&q,first) {
+        let words = fill(b"`{}` must be total and pure",&predictor,b"",b"");
+        put(&mut problem,&words);
+        return NONE;
+    }
+    if w.start.wide { return lwarm_wide::validate(&q,&predictor,&target,&w.wide,&nodes,&terms,pair[0],&mut d,&mut problem); }
+    lwarm_small::validate(&q,first,second,&w.small,pair[0],&mut d,&mut problem)
+}
+
+// ---- Native measurement -------------------------------------------------------------
+
+fn whole(h: &mut Heap, ty: u64, words: &[u8]) -> V uses alloc {
+    match int_heap::parse(&mut h,ty,&words) { Some(v) => { return v; }, None => {}, }
+    V { t: 0, d: 0 }
+}
+
+// The answer of the original search as a value of its result type.
+fn answer(h: &mut Heap, p: &Image, ty: u64, w: &Wide, i: usize) -> V uses alloc {
+    let words = leval_cells::digits(&w.labels,i);
+    if w.domain.output != lwarm_domain::U256 { return whole(&mut h,w.domain.output,&words); }
+    let one: [BigInt; 1] = [leval_types::big(&words)];
+    let mut parts: Vec<BigInt> = vec_new();
+    let mut d = lwarm_domain::domain();
+    core_types::append(&mut d.inputs,lwarm_domain::U256);
+    lwarm_domain::flatten(&d,&one,&mut parts);
+    let block = int_heap::block(&mut h,4,2);
+    for k in 0usize..2 { int_heap::set(&mut h,block,k,V { t: 0, d: 0 }); }
+    for k in 0usize..2 {
+        let digits = lwarm_domain::digits(parts[k]);
+        let v = whole(&mut h,core_ids::INTTY_U128,&digits);
+        int_heap::set(&mut h,block,k,v);
+    }
+    V { t: int_heap::STRUCT | (image::payload(&p,ty) << 32), d: block }
+}
+
+fn arguments(h: &mut Heap, p: &Image, id: usize, w: &Wide, i: usize, args: &mut Vec<u64>) uses alloc {
+    let width = w.domain.inputs.len();
+    let mut row: Vec<BigInt> = vec_new();
+    for j in 0usize..width {
+        let words = leval_cells::digits(&w.rows,i*width+j);
+        let room = vec_try_reserve(&mut row,1);
+        assert room;
+        vec_push(&mut row,leval_types::big(&words));
+    }
+    let mut parts: Vec<BigInt> = vec_new();
+    lwarm_domain::flatten(&w.domain,&row,&mut parts);
+    let mut cells = leval_cells::cells();
+    for k in 0usize..parts.len() {
+        let words = lwarm_domain::digits(parts[k]);
+        leval_cells::push(&mut cells,&words);
+    }
+    leval_layout::arguments(&mut h,&p,id,&cells,0,&mut args);
+}
+
+pub fn cases(h: &mut Heap, w: &Warm, p: &Image, id: usize, c: &mut Cases) uses alloc {
+    let ty = leval_layout::result_type(&p,id);
+    if w.start.wide {
+        for k in 0usize..w.wide.selection.len() {
+            let i = w.wide.selection[k];
+            arguments(&mut h,&p,id,&w.wide,i,&mut c.args);
+            let v = answer(&mut h,&p,ty,&w.wide,i);
+            lbench_cases::push_value(&mut c.teacher,v);
+        }
+        return;
+    }
+    for k in 0usize..w.small.selection.len() {
+        let i = w.small.selection[k];
+        lnum_measure::arguments(&mut h,&p,id,&w.small.shape,&w.small.rows,&w.small.plain,i,&mut c.args);
+        let v = int_heap::integer(&mut h,image::payload(&p,ty),model::signed(w.small.before.cells[i]) as i128);
+        lbench_cases::push_value(&mut c.teacher,v);
+    }
+}

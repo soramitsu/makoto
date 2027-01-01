@@ -1,0 +1,234 @@
+// Guesses about the number of rounds of a loop, from which the comparison of
+// different loops proposes a proof. None is ever taken for a fact. A loop
+// that is opened a wrong number of times leaves a rest, and a wrong group of
+// rounds leaves a goal that Lean does not prove.
+//
+// Interface
+//   infer(d, lp, before, stmt, inside, h) the hint for the loop `stmt` after the
+//                                         statements `before` of its block,
+//                                         with `inside` loops in it
+//   plan(left, right, traced, out)        which loops are opened and which are
+//                                         compared, in rows of ROW cells
+//
+// Hints are kept in rows of WIDE cells: the rounds + 1 or 0, the steps of the
+// counter in one round, its steps before the loop, the number of loops inside.
+use lean_layout::Layout;
+use lean_terms::uint;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+
+pub const WIDE: usize = 4;
+const MOST: usize = 4096;
+
+// Rows of a plan: the kind, the loop, then for OPEN_* the rounds, and for
+// PAIR the other loop, the extra steps of both and the steps before both.
+pub const ROW: usize = 7;
+pub const OPEN_LEFT: usize = 0;
+pub const OPEN_RIGHT: usize = 1;
+pub const PAIR: usize = 2;
+
+fn append(out: &mut Vec<usize>, value: usize) uses alloc {
+    let grown = vec_try_reserve(&mut out,1);
+    assert grown;
+    vec_push(&mut out,value);
+}
+
+fn holds(ids: &[usize], id: usize) -> bool {
+    for i in 0usize..ids.len() { if ids[i] == id { return true; } }
+    false
+}
+
+fn branch(d: &[u8], stmt: usize, name: &[u8]) -> usize { field(&d,field(&d,stmt,b"kind"),&name) }
+
+// The slot that an operand copies, or the largest number.
+fn copied(d: &[u8], operand: usize) -> usize {
+    match uint(&d,field(&d,operand,b"Copy")) { Some(id) => id, None => usize::MAX, }
+}
+
+// The value + 1 of a literal that is not negative, or 0.
+fn literal(d: &[u8], operand: usize) -> usize {
+    let value = field(&d,field(&d,field(&d,operand,b"Const"),b"Int"),b"value");
+    if value >= d.len() || d[value] != 34 { return 0; }
+    let end = std::json::end(&d,value);
+    if end < value+3 { return 0; }
+    match std::decimal::canonical_u64(&d[value+1..end-1]) { Some(n) => if n == 18446744073709551615 { 0 } else { n as usize+1 }, None => 0, }
+}
+
+fn is_any(d: &[u8], at: usize, a: &[u8], b: &[u8]) -> bool { is_value(&d,at,&a) || is_value(&d,at,&b) }
+
+// The last value that a block gives the slot before the loop, as literal().
+fn initial(d: &[u8], block: &[usize], id: usize) -> usize {
+    let mut i = block.len();
+    while i > 0 {
+        i -= 1;
+        let made = branch(&d,block[i],b"Let");
+        if made == d.len() || uint(&d,field(&d,made,b"dst")) != Some(id) { continue; }
+        let used = field(&d,field(&d,made,b"rv"),b"Use");
+        let n = if used < d.len() { literal(&d,used) } else { 0usize };
+        if n > 0 { return n; }
+    }
+    0
+}
+
+// The amount of `slot = slot + literal`, or 1 for any other write.
+fn delta(d: &[u8], previous: usize, source: usize) -> usize {
+    let temp = copied(&d,source);
+    if previous == d.len() || temp == usize::MAX { return 1; }
+    let made = branch(&d,previous,b"Let");
+    if made == d.len() || uint(&d,field(&d,made,b"dst")) != Some(temp) { return 1; }
+    let pair = field(&d,field(&d,made,b"rv"),b"Binary");
+    if pair == d.len() { return 1; }
+    let op = field(&d,pair,b"op");
+    if !is_any(&d,op,b"\"Add\"",b"\"AddWrap\"") && !is_any(&d,op,b"\"Sub\"",b"\"SubWrap\"") { return 1; }
+    let n = literal(&d,field(&d,pair,b"rhs"));
+    if n == 0 || n-1 > MOST { return 1; }
+    n-1
+}
+
+// The writes to a slot in some statements, without those of inner loops.
+fn updates(d: &[u8], block: &[usize], id: usize) -> Option<usize> uses alloc {
+    let mut count = 0usize;
+    let mut todo: Vec<usize> = vec_new();
+    let mut previous = d.len();
+    for i in 0usize..block.len() {
+        let n = visit(&d,block[i],previous,id,&mut todo)?;
+        count += n;
+        previous = block[i];
+    }
+    let mut next = 0usize;
+    while next < todo.len() {
+        let list = std::json_value::array_offsets(&d,todo[next])?;
+        next += 1;
+        previous = d.len();
+        for i in 0usize..list.len() {
+            let n = visit(&d,list[i],previous,id,&mut todo)?;
+            count += n;
+            previous = list[i];
+        }
+    }
+    Some(count)
+}
+
+fn visit(d: &[u8], stmt: usize, previous: usize, id: usize, todo: &mut Vec<usize>) -> Option<usize> uses alloc {
+    let write = branch(&d,stmt,b"Assign");
+    if write < d.len() {
+        if uint(&d,field(&d,field(&d,write,b"place"),b"local")) != Some(id) { return Some(0); }
+        return Some(delta(&d,previous,field(&d,write,b"src")));
+    }
+    let fork = branch(&d,stmt,b"If");
+    if fork < d.len() {
+        append(&mut todo,field(&d,fork,b"then_block"));
+        append(&mut todo,field(&d,fork,b"else_block"));
+        return Some(0);
+    }
+    let choice = branch(&d,stmt,b"Switch");
+    if choice < d.len() {
+        let arms = std::json_value::array_offsets(&d,field(&d,choice,b"arms"))?;
+        for i in 0usize..arms.len() { append(&mut todo,field(&d,arms[i],b"body")); }
+    }
+    Some(0)
+}
+
+pub fn infer(d: &[u8], lp: &Layout, before: &[usize], stmt: usize, inside: usize, out: &mut Vec<usize>) -> Option<()> uses alloc {
+    let node = branch(&d,stmt,b"While");
+    let head = std::json_value::array_offsets(&d,field(&d,node,b"head"))?;
+    let mut fuel = 0usize;
+    let mut width = 1usize;
+    let mut prefix = 0usize;
+    let mut i = head.len();
+    while i > 0 {
+        i -= 1;
+        let pair = field(&d,field(&d,branch(&d,head[i],b"Let"),b"rv"),b"Binary");
+        if pair == d.len() { continue; }
+        let op = field(&d,pair,b"op");
+        let above = is_any(&d,op,b"\"Gt\"",b"\"Ge\"");
+        if !above && !is_any(&d,op,b"\"Lt\"",b"\"Le\"") && !is_any(&d,op,b"\"Eq\"",b"\"Ne\"") { continue; }
+        let lhs = field(&d,pair,b"lhs");
+        let rhs = field(&d,pair,b"rhs");
+        let reverse = !holds(&lp.carried,copied(&d,lhs));
+        if reverse && !holds(&lp.carried,copied(&d,rhs)) { continue; }
+        let id = if reverse { copied(&d,rhs) } else { copied(&d,lhs) };
+        let bound = if reverse { lhs } else { rhs };
+        // Prefer induction for a large or unknown number of rounds. The last
+        // look at the guard counts, and one more if the bound is included.
+        let upper = if above != reverse { initial(&d,&before,id) } else { literal(&d,bound) };
+        let more = if is_any(&d,op,b"\"Le\"",b"\"Ge\"") { 2usize } else { 1usize };
+        if upper > 0 && upper <= MOST && upper-1+more <= MOST { fuel = upper+more; }
+        let body = std::json_value::array_offsets(&d,field(&d,node,b"body"))?;
+        width = updates(&d,&body,id)?;
+        if width == 0 { width = 1; }
+        prefix = updates(&d,&before,id)?;
+        break;
+    }
+    append(&mut out,fuel);
+    append(&mut out,width);
+    append(&mut out,prefix);
+    append(&mut out,inside);
+    Some(())
+}
+
+fn divisor(a: usize, b: usize) -> usize {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 { let r = x%y; x = y; y = r; }
+    x
+}
+
+fn row(out: &mut Vec<usize>, cells: &[usize]) uses alloc { for i in 0usize..ROW { append(&mut out,cells[i]); } }
+
+fn open(out: &mut Vec<usize>, kind: usize, loop_at: usize, rounds: usize) uses alloc {
+    append(&mut out,kind);
+    append(&mut out,loop_at);
+    append(&mut out,rounds);
+    for k in 3usize..ROW { append(&mut out,0); }
+}
+
+fn alike(left: &[usize], right: &[usize]) -> bool {
+    if left.len() != right.len() { return false; }
+    for i in 0usize..left.len() { if left[i] != right[i] { return false; } }
+    true
+}
+
+fn beyond(a: usize, b: usize) -> usize { if a > b { a-b } else { 0 } }
+
+// Inner loops come first in each function, so a loop can only refer to what
+// is defined and proved before it. Without a history the loops are compared
+// one with one. False when there is no plan.
+pub fn plan(left: &[usize], right: &[usize], traced: bool, out: &mut Vec<usize>) -> bool uses alloc {
+    if traced && alike(&left,&right) { return false; }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut changed = false;
+    while i < left.len() || j < right.len() {
+        if traced && i < left.len() && left[i] > 0 {
+            open(&mut out,OPEN_LEFT,i/WIDE,left[i]-1);
+            i += WIDE;
+            changed = true;
+            continue;
+        }
+        if traced && j < right.len() && right[j] > 0 {
+            open(&mut out,OPEN_RIGHT,j/WIDE,right[j]-1);
+            j += WIDE;
+            changed = true;
+            continue;
+        }
+        if i >= left.len() || j >= right.len() { return false; }
+        let mut cells = [0usize;7];
+        cells[0] = PAIR;
+        cells[1] = i/WIDE;
+        cells[2] = j/WIDE;
+        if traced {
+            let x = divisor(left[i+1],right[j+1]);
+            cells[3] = right[j+1]/x-1;
+            cells[4] = left[i+1]/x-1;
+            cells[5] = beyond(right[j+2],left[i+2]);
+            cells[6] = beyond(left[i+2],right[j+2]);
+        }
+        for k in 3usize..ROW { if cells[k] != 0 { changed = true; } }
+        row(&mut out,&cells);
+        i += WIDE;
+        j += WIDE;
+    }
+    !traced || changed
+}

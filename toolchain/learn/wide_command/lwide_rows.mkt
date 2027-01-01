@@ -1,0 +1,60 @@
+// The rows of the training, random and boundary panels.
+//
+// Interface
+//   PANELS, count(k, samples), seed(k), name(k)   the three panels in order
+//   next(l, k, state, out)     append the next row of a panel
+//   batch(l)                   how many rows are evaluated together
+//   digest / add / finished    the identity of rows, over their values as
+//                              little-endian 64-bit words
+use lwide_layout::Layout;
+use std::sha256::Stream;
+
+pub const PANELS: usize = 3;
+const BATCH: usize = 256;
+const CELLS: usize = 131072;
+
+pub fn count(k: usize, samples: usize) -> usize { if k == 0 { samples } else if k == 1 { 4096usize } else { 512usize } }
+pub fn seed(k: usize) -> u64 { if k == 0 { panels::TRAIN } else if k == 1 { panels::RANDOM } else { panels::BOUNDARY } }
+
+pub fn name(k: usize) -> Vec<u8> uses alloc {
+    if k == 0 { return cert_text::copy(b"training"); }
+    if k == 1 { return cert_text::copy(b"random_holdout"); }
+    cert_text::copy(b"boundary_holdout")
+}
+
+pub fn batch(l: &Layout) -> usize {
+    let n = CELLS/l.widths.len();
+    if n < 1 { 1usize } else if n > BATCH { BATCH } else { n }
+}
+
+pub fn next(l: &Layout, k: usize, state: &mut u64, out: &mut Vec<u64>) uses alloc {
+    let start = out.len();
+    let n = l.widths.len();
+    for j in 0usize..n { core_types::append(&mut out,0); }
+    let good = panels::row(&l.widths,&l.options,&mut state,k == 2,&mut out[start..start+n]);
+    assert good;
+}
+
+pub fn training(l: &Layout, samples: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let room = vec_try_reserve(&mut out,samples*l.widths.len());
+    assert room;
+    let mut state = panels::TRAIN;
+    for i in 0usize..samples { next(&l,0,&mut state,&mut out); }
+    out
+}
+
+pub fn add(s: &mut Stream, row: &[u64]) uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    let room = std::little_endian::append_words64(&mut data,&row);
+    assert room;
+    let good = std::sha256::update(&mut s,&data);
+    assert good;
+}
+
+pub fn finished(s: &Stream) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"sha256:");
+    let hash = std::sha256::finalize(&s);
+    match hash { Some(words) => cert_text::put(&mut out,&words), None => { assert false; }, }
+    out
+}

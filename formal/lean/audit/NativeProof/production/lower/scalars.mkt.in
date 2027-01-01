@@ -1,0 +1,220 @@
+
+// Complete terms through the unchanged visitor, evaluated at 100 points, and
+// premises that are dropped after they have introduced a length.
+fn see_op(op: u64, a: u64, b: u64, t: &mut Terms) -> u64 uses alloc { ob_term::infix(op,a,b,&mut t) }
+
+fn see_whole(s: &mut Lower, g: &Goal, a: u64, t: &mut Terms) -> Value uses alloc {
+    s.why = 0;
+    s.omits = false;
+    term(&mut s,&g,a,0,&mut t)
+}
+fn see_refused(s: &mut Lower, g: &Goal, a: u64, t: &mut Terms) -> bool uses alloc {
+    let v = see_whole(&mut s,&g,a,&mut t);
+    v.kind == NOTHING && s.why != 0
+}
+
+// The value of a column is stored with the offset 100.
+fn see_total(s: &Lower, row: u64, columns: &Vec<u64>) -> i128 {
+    let mut sum = 0i128;
+    for i in 0usize..s.f.width { let v = (columns[i] as i128)-100; sum += at(&s,row,i)*v; }
+    sum
+}
+
+// The value of every formula at one point. A formula follows its operands.
+fn see_truths(s: &Lower, columns: &Vec<u64>) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..s.f.list.len()/FORMULA {
+        let id = i as u64;
+        let k = formula_kind(&s,id);
+        let a = operand(&s,id,1);
+        let b = operand(&s,id,2);
+        let mut v = false;
+        if k == CONSTANT { v = a == 1; }
+        else if k == INEQUALITY { v = see_total(&s,a,&columns) >= 0; }
+        else if k == NEGATION { v = out[a as usize] == 0; }
+        else {
+            let x = out[a as usize] == 1;
+            let y = out[b as usize] == 1;
+            if k == CONJUNCTION { v = x && y; }
+            else if k == DISJUNCTION { v = x || y; }
+            else { assert k == EQUIVALENCE; v = x == y; }
+        }
+        push(&mut out,if v { 1u64 } else { 0u64 });
+    }
+    out
+}
+
+// Every formula is found again under its own identity.
+fn see_interned(s: &mut Lower) -> bool uses alloc {
+    let n = s.f.list.len()/FORMULA;
+    for i in 0usize..n {
+        let id = i as u64;
+        let k = formula_kind(&s,id);
+        let a = operand(&s,id,1);
+        let b = operand(&s,id,2);
+        if intern(&mut s,k,a,b) != id { return false; }
+    }
+    s.f.list.len()/FORMULA == n
+}
+
+fn see_expected(op: u64, x: i128, y: i128) -> bool {
+    if op == EQ { return x == y; }
+    if op == NE { return x != y; }
+    if op == LT { return x < y; }
+    if op == LE { return x <= y; }
+    if op == GT { return x > y; }
+    assert op == GE;
+    x >= y
+}
+
+fn see_scalar_terms(t: &mut Terms) -> bool uses alloc {
+    let int_c = ob_term::leaf(INT_C,&mut t);
+    let bool_c = ob_term::leaf(BOOL_C,&mut t);
+    let a = ob_term::binder(b"a",&mut t);
+    let b = ob_term::binder(b"b",&mut t);
+    let p = ob_term::binder(b"p",&mut t);
+    let q = ob_term::binder(b"q",&mut t);
+    let local = ob_term::binder(b"t",&mut t);
+    let mut g = np_goal::new_goal(0);
+    see_binder(&mut g,a,INT_C,&mut t);
+    see_binder(&mut g,b,INT_C,&mut t);
+    see_binder(&mut g,p,BOOL_C,&mut t);
+    see_binder(&mut g,q,PROP_C,&mut t);
+    let mut s = see_new(&g,&t);
+    let va = ob_term::var(a,&mut t);
+    let vb = ob_term::var(b,&mut t);
+    let vp = ob_term::var(p,&mut t);
+    let vq = ob_term::var(q,&mut t);
+    let vt = ob_term::var(local,&mut t);
+    let ops = [ADD, SUB, EQ, NE, LT, LE, GT, GE];
+    let mut simple: Vec<u64> = vec_new();
+    for i in 0usize..8 {
+        let e = see_op(ops[i],va,vb,&mut t);
+        let v = see_whole(&mut s,&g,e,&mut t);
+        if v.kind != (if i < 2 { INTEGER } else { PROPOSITION }) { return false; }
+        push(&mut simple,v.a);
+    }
+    let zero = ob_term::int_text(b"0",&mut t);
+    let one = ob_term::int_text(b"1",&mut t);
+    let two = ob_term::int_text(b"2",&mut t);
+    let three = ob_term::int_text(b"3",&mut t);
+    let yes = ob_term::leaf(BTRUE,&mut t);
+    let bp = see_op(EQ,vp,yes,&mut t);
+    let not_bp = ob_term::mk1(NOT,bp,&mut t);
+    let twice = see_op(MUL,va,two,&mut t);
+    let thrice = see_op(MUL,three,vb,&mut t);
+    let sum = see_op(ADD,vt,twice,&mut t);
+    let below = see_op(LE,sum,zero,&mut t);
+    let flag = ob_term::call1(b"Makoto.toBool",vq,&mut t);
+    let not_p = ob_term::mk1(BNOT,vp,&mut t);
+    let not_q = ob_term::mk1(NOT,vq,&mut t);
+    let again = ob_term::mk1(NOT,not_q,&mut t);
+    let minus = ob_term::mk1(NEG,va,&mut t);
+    let mut whole: Vec<u64> = vec_new();
+    push(&mut whole,see_op(OR,bp,not_bp,&mut t));
+    push(&mut whole,see_op(OR,bp,vq,&mut t));
+    push(&mut whole,see_op(IMP,vq,bp,&mut t));
+    push(&mut whole,see_op(IFF,bp,vq,&mut t));
+    push(&mut whole,ob_term::mk4(LET,local,int_c,thrice,below,&mut t));
+    push(&mut whole,see_op(EQ,flag,not_p,&mut t));
+    push(&mut whole,see_op(AND,again,again,&mut t));
+    push(&mut whole,see_op(EQ,minus,vb,&mut t));
+    let mut entries: Vec<u64> = vec_new();
+    for i in 0usize..8 {
+        let v = see_whole(&mut s,&g,whole[i],&mut t);
+        if v.kind != PROPOSITION { return false; }
+        push(&mut entries,v.a);
+    }
+    let least = ob_term::int_text(b"-170141183460469231731687303715884105728",&mut t);
+    let greatest = ob_term::int_text(b"170141183460469231731687303715884105727",&mut t);
+    let mut refused: Vec<u64> = vec_new();
+    push(&mut refused,vt);
+    push(&mut refused,ob_term::mk4(LET,a,int_c,one,va,&mut t));
+    push(&mut refused,ob_term::mk4(LET,local,bool_c,one,vp,&mut t));
+    push(&mut refused,see_op(MUL,va,vb,&mut t));
+    push(&mut refused,see_op(ADD,vp,va,&mut t));
+    push(&mut refused,ob_term::mk1(NEG,least,&mut t));
+    push(&mut refused,see_op(ADD,greatest,one,&mut t));
+    for i in 0usize..7 { if !see_refused(&mut s,&g,refused[i],&mut t) { return false; } }
+    if !see_interned(&mut s) { return false; }
+    let points = [0u64, 4, 5, 7, 10];
+    for i in 0usize..100 {
+        let x = (points[i/20] as i128)-5;
+        let y = (points[i/4%5] as i128)-5;
+        let z = i/2%2 == 1;
+        let w = i%2 == 1;
+        let nz = if z { 100u64 } else { 99u64 };
+        let nw = if w { 100u64 } else { 99u64 };
+        let args = [(x+100) as u64, (y+100) as u64, nz, nw];
+        let mut columns: Vec<u64> = vec_new();
+        for k in 0usize..5 { push(&mut columns,101); }
+        for k in 0usize..4 { let c = s.columns[k] as usize; if c != 0 { columns[c] = args[k]; } }
+        let truths = see_truths(&s,&columns);
+        if see_total(&s,simple[0],&columns) != x+y || see_total(&s,simple[1],&columns) != x-y { return false; }
+        for k in 2usize..8 { if (truths[simple[k] as usize] == 1) != see_expected(ops[k],x,y) { return false; } }
+        let expected = [true, z || w, !w || z, z == w, 3*y+2*x <= 0, w != z, w, 0-x == y];
+        for k in 0usize..8 { if (truths[entries[k] as usize] == 1) != expected[k] { return false; } }
+    }
+    true
+}
+
+fn see_row_is(s: &Lower, id: u64, constant: i128, a: i128, b: i128, c: i128) -> bool {
+    if formula_kind(&s,id) != INEQUALITY || s.f.width != 4 { return false; }
+    let row = operand(&s,id,1);
+    at(&s,row,0) == constant && at(&s,row,1) == a && at(&s,row,2) == b && at(&s,row,3) == c
+}
+
+// A premise can introduce the length of a list before its unsupported right
+// operand drops it. The fact about the length stays, and nothing else does.
+fn see_partial_roots(t: &mut Terms) -> bool uses alloc {
+    let n = ob_term::binder(b"n",&mut t);
+    let left = ob_term::binder(b"left",&mut t);
+    let right = ob_term::binder(b"right",&mut t);
+    let bool_c = ob_term::leaf(BOOL_C,&mut t);
+    let bools = ob_term::mk1(LIST_C,bool_c,&mut t);
+    let ints = see_list(&mut t);
+    let mut g = np_goal::new_goal(0);
+    np_goal::add_binder(&mut g,left,bools,0);
+    see_binder(&mut g,n,INT_C,&mut t);
+    np_goal::add_binder(&mut g,right,ints,0);
+    let mut s = see_new(&g,&t);
+    let vn = ob_term::var(n,&mut t);
+    let two = ob_term::int_text(b"2",&mut t);
+    let claim = see_op(GE,vn,two,&mut t);
+    let first = see_whole(&mut s,&g,claim,&mut t);
+    if first.kind != PROPOSITION { return false; }
+    let zero = ob_term::int_text(b"0",&mut t);
+    let five = ob_term::int_text(b"5",&mut t);
+    let vr = ob_term::var(right,&mut t);
+    let got = ob_term::seq_get(vr,zero,&mut t);
+    let read = see_op(EQ,got,five,&mut t);
+    let order = [right, left, right];
+    for i in 0usize..3 {
+        let list = ob_term::var(order[i],&mut t);
+        let length = ob_term::seq_len(list,&mut t);
+        let guard = see_op(LE,length,vn,&mut t);
+        let premise = see_op(AND,guard,read,&mut t);
+        s.why = 0;
+        s.omits = false;
+        let v = hypothesis(&mut s,&g,premise,&mut t);
+        if v.kind != NOTHING || s.why == 0 || !s.omits { return false; }
+    }
+    let last = see_whole(&mut s,&g,claim,&mut t);
+    if last.kind != PROPOSITION || last.a != first.a || s.lengths.len() != 2 { return false; }
+    // n, right and left are met in this order. Each fact is about the column
+    // of its own list, also when the value of the list is found again.
+    let of_right = s.lengths[0];
+    let of_left = s.lengths[1];
+    see_row_is(&s,of_right,0,0,1,0) && see_row_is(&s,of_left,0,0,0,1) && see_row_is(&s,first.a,-2,1,0,0)
+}
+
+fn see_agreement() -> Option<bool> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    if !see_scalar_terms(&mut t) { return Some(false); }
+    Some(see_partial_roots(&mut t))
+}
+// Whether this copy of the lowerer has the expected values.
+pub fn agrees() -> bool uses alloc {
+    let done = see_agreement();
+    match done { Some(ok) => ok, None => false, }
+}

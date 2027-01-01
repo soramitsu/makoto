@@ -1,6 +1,7 @@
 #!/bin/sh
 # Regenerate the goals of trials, inspect their contracts and examples and
-# compare them with the reviewed baselines. iroha_config also runs its tests.
+# compare them with the reviewed baselines. Run the tests of iroha_config
+# and check the driver examples of iroha and iroha_p2p against actual results.
 #   check.sh TRIALS TOOLS EXPORT... [--closed-tests] [--BASELINE] [--open-goals FILE] [--require-complete]
 #   check.sh TRIALS TOOLS EXPORT... --check-paths
 # TRIALS is the program of ../trials.sh and TOOLS a directory that ../../core.sh
@@ -19,7 +20,7 @@
 # --check-paths only runs the two configuration readers without scratch space.
 # BIN names the toolchain directory.
 set -eu
-usage() { sed -n '4,5s/^#   /usage: /p' "$0" >&2; exit 2; }
+usage() { sed -n '5,6s/^#   /usage: /p' "$0" >&2; exit 2; }
 [ "$#" -ge 3 ] || usage
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 folder=${here%/*}
@@ -84,8 +85,11 @@ while IFS= read -r export; do
     rm -f "$work/goals" "$work/lines" "$work/gaps" "$work/open"
     "$trials" goals "$folder" "$export" ${closed:+"$closed"} > "$work/goals"
     IFS= read -r name < "$work/goals"
-    run=''
-    [ "$name" != iroha_config ] || run=--run
+    case $name in
+        iroha_config) run=--run ;;
+        iroha|iroha_p2p) run=--outcomes ;;
+        *) run='' ;;
+    esac
     sed 1d "$work/goals" > "$work/inventory"
     isolated sh "$here/inspect.sh" "$tools" "$export" "$name" ${closed:+"$closed"} ${rows:+--open-goals} \
         ${run:+"$run"} < "$work/inventory" > "$work/lines"

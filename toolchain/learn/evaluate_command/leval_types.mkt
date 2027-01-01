@@ -1,0 +1,128 @@
+// The scalar types of learned functions, and numbers as decimal text.
+//
+// A number is canonical text: digits without leading zeros, a minus sign
+// below zero, and no other sign. So equal numbers have equal texts. A
+// boolean is the number 0 or 1.
+//
+// Interface
+//   name(ty), named(words)      a type and its name; NONE for other words
+//   low(ty), high(ty)           the ends of its range, empty when open
+//   contains(ty, number)        whether the type has the number
+//   compare(a, b)               -1, 0 or 1 by value
+//   integer(words, out)         append the number that the words spell
+//   big(number)                 the number itself
+//
+// An integer type has the code that int_heap gives it. BOOL is added here.
+use cert_text::put;
+
+pub const BIGINT: u64 = 13;
+pub const BIGUINT: u64 = 14;
+pub const BOOL: u64 = 16;
+pub const NONE: u64 = 255;
+
+const NAMES: [u8; 71] = b"u8 u16 u32 u64 usize i8 i16 i32 i64 u128 i128 ? ? BigInt BigUint ? bool";
+
+const I128: u64 = 10;
+
+pub fn name(ty: u64) -> Vec<u8> uses alloc { cert_text::word(&NAMES,ty as usize) }
+
+pub fn named(words: &[u8]) -> u64 {
+    if words.len() == 0 || words[0] == 63 { return NONE; }
+    match cert_text::word_index(&NAMES,&words) { Some(i) => i as u64, None => NONE, }
+}
+
+fn is_signed(ty: u64) -> bool { (ty >= 5 && ty <= 8) || ty == I128 }
+
+// The greatest size of a number of a machine type on one side of zero.
+fn reach(ty: u64, below: bool) -> u128 {
+    if ty == BOOL { return if below { 0u128 } else { 1u128 }; }
+    let signed = is_signed(ty);
+    if below && !signed { return 0; }
+    let mut bits = 64u32;
+    if ty == 0 || ty == 5 { bits = 8; }
+    else if ty == 1 || ty == 6 { bits = 16; }
+    else if ty == 2 || ty == 7 { bits = 32; }
+    else if ty == 9 || ty == I128 { bits = 128; }
+    let top = 1u128 << (bits-1);
+    if signed { return if below { top } else { top-1 }; }
+    top-1+top
+}
+
+fn number(n: u128) -> Vec<u8> uses alloc {
+    let high = (n/10000000000000000000u128/10000000000000000000u128) as u64;
+    let middle = (n/10000000000000000000u128%10000000000000000000u128) as u64;
+    let low = (n%10000000000000000000u128) as u64;
+    let mut out: Vec<u8> = vec_new();
+    if high > 0 { cert_text::number(&mut out,high); }
+    if high > 0 { padded(&mut out,middle); } else if middle > 0 { cert_text::number(&mut out,middle); }
+    if high > 0 || middle > 0 { padded(&mut out,low); } else { cert_text::number(&mut out,low); }
+    out
+}
+
+fn padded(out: &mut Vec<u8>, n: u64) uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    cert_text::number(&mut words,n);
+    for i in words.len()..19 { cert_text::byte(&mut out,48); }
+    put(&mut out,&words);
+}
+
+pub fn low(ty: u64) -> Vec<u8> uses alloc {
+    if ty == BIGINT { return vec_new(); }
+    if ty == BIGUINT || reach(ty,true) == 0 { return cert_text::copy(b"0"); }
+    let mut out = cert_text::copy(b"-");
+    let words = number(reach(ty,true));
+    put(&mut out,&words);
+    out
+}
+
+pub fn high(ty: u64) -> Vec<u8> uses alloc {
+    if ty == BIGINT || ty == BIGUINT { return vec_new(); }
+    number(reach(ty,false))
+}
+
+pub fn contains(ty: u64, n: &[u8]) -> bool {
+    if ty == BIGINT { return true; }
+    let below = n[0] == 45;
+    if ty == BIGUINT { return !below; }
+    let start = if below { 1usize } else { 0usize };
+    if n.len()-start > 39 { return false; }
+    match std::decimal::parse_u128(&n[start..n.len()]) { Some(size) => size <= reach(ty,below), None => false, }
+}
+
+pub fn compare(a: &[u8], b: &[u8]) -> i32 {
+    let below = a[0] == 45;
+    if below != (b[0] == 45) { return if below { -1i32 } else { 1i32 }; }
+    let mut order = 0i32;
+    if a.len() < b.len() { order = -1; }
+    else if a.len() > b.len() { order = 1; }
+    else { order = std::byte_index::compare(&a,&b); }
+    if below { 0-order } else { order }
+}
+
+/// An optional sign and digits. Nothing is appended for other words.
+pub fn integer(words: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut start = 0usize;
+    if words.len() > 0 && (words[0] == 43 || words[0] == 45) { start = 1; }
+    if start == words.len() { return false; }
+    for i in start..words.len() { if !cert_text::is_digit(words[i]) { return false; } }
+    let below = words[0] == 45;
+    while start+1 < words.len() && words[start] == 48 decreases words.len()-start { start += 1; }
+    if below && words[start] != 48 { cert_text::byte(&mut out,45); }
+    put(&mut out,&words[start..words.len()]);
+    true
+}
+
+pub fn big(n: &[u8]) -> BigInt {
+    let below = n[0] == 45;
+    let mut start = if below { 1usize } else { 0usize };
+    let mut width = (n.len()-start)%36;
+    if width == 0 { width = 36; }
+    let mut value = 0BigInt;
+    while start < n.len() decreases n.len()-start {
+        let part = match std::decimal::parse_u128(&n[start..start+width]) { Some(p) => p, None => 0u128, };
+        value = value*1000000000000000000000000000000000000BigInt+(part as BigInt);
+        start += width;
+        width = 36;
+    }
+    if below { -value } else { value }
+}

@@ -4,6 +4,7 @@
 
 use cert_expect::text;
 use cert_expect::that;
+use cert_value::Doc;
 use cert_value::NONE;
 
 fn main() { }
@@ -124,4 +125,64 @@ fn text_that_is_not_utf8() uses alloc, io {
     text(&short,b"invalid utf-8 sequence of 3 bytes from index 1");
     let cut = cert_json::utf8_problem(b"a\xf0\x9f\x98");
     text(&cut,b"incomplete utf-8 byte sequence from index 1");
+}
+
+// One value of a text that another program wrote.
+fn foreign(source: &[u8], d: &mut Doc) -> usize uses alloc, io {
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::any(&source,&mut d,&mut problem);
+    text(&problem,b"");
+    root
+}
+
+fn alike(x: &[u8], y: &[u8], expected: bool) uses alloc, io {
+    let mut a = cert_value::new();
+    let mut b = cert_value::new();
+    let i = foreign(&x,&mut a);
+    let j = foreign(&y,&mut b);
+    that(cert_value::same(&a,i,&b,j) == expected);
+    that(cert_value::same(&b,j,&a,i) == expected);
+    // A copy is the same value and has the same digits.
+    let mut c = cert_value::new();
+    let k = cert_value::graft(&mut c,&a,i);
+    that(cert_value::same(&c,k,&b,j) == expected);
+}
+
+// Equality as serde_json::Value has it: an integer is no float, the zeros are
+// equal, and the last of the members with one name counts.
+#[test]
+fn foreign_numbers_are_copied_and_compared() uses alloc, io {
+    let mut a = cert_value::new();
+    let root = foreign(b"{\"a\":[1.5,1e3,-0.0],\"b\":18446744073709551615}",&mut a);
+    let mut b = cert_value::new();
+    let copy = cert_value::graft(&mut b,&a,root);
+    let list = cert_value::find(&b,copy,b"a");
+    let words: [u8; 15] = b"1.5 1000.0 -0.0";
+    for i in 0usize..3 {
+        let n = cert_value::nth(&b,list,i);
+        let digits = cert_value::text(&b,n);
+        let wanted = cert_text::word(&words,i);
+        that(cert_value::kind(&b,n) == cert_value::FLOAT);
+        text(&digits,&wanted);
+    }
+    let big = cert_value::text(&b,cert_value::find(&b,copy,b"b"));
+    text(&big,b"18446744073709551615");
+    alike(b"1.5",b"1.5",true);
+    alike(b"1.5",b"15e-1",true);
+    alike(b"1.5",b"1.25",false);
+    alike(b"1e3",b"1000.0",true);
+    alike(b"1e3",b"1000",false);
+    alike(b"-0.0",b"0.0",true);
+    alike(b"-0.0",b"0",false);
+    alike(b"1.5",b"\"1.5\"",false);
+    alike(b"18446744073709551615",b"18446744073709551614",false);
+    alike(b"{\"a\":1.5,\"b\":[2.5]}",b"{\"b\":[2.5],\"a\":1.5}",true);
+    alike(b"{\"a\":1.5}",b"{\"b\":1.5}",false);
+    alike(b"{\"a\":1.5}",b"{\"a\":1.5,\"b\":1}",false);
+    alike(b"[1.5,2]",b"[2,1.5]",false);
+    alike(b"[1.5]",b"[1.5,1.5]",false);
+    alike(b"{\"a\":1,\"a\":2.5}",b"{\"a\":2.5}",true);
+    alike(b"{\"a\":2.5,\"a\":1}",b"{\"a\":2.5}",false);
+    alike(b"true",b"true",true);
+    alike(b"null",b"false",false);
 }

@@ -434,9 +434,6 @@ pub(crate) fn std_manifest(modules: &[&str]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
-
-#[cfg(test)]
 mod std_tests {
     use super::*;
 

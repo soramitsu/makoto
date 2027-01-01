@@ -1,0 +1,221 @@
+// Publication on Windows: the unit tests of release/windows.rs on real
+// directories. check.sh builds them with toolchain/host/windows/stand_in/cc,
+// which stands in for the Windows calls, or with the compiler of a Windows
+// host. The bytes 1 to 4 stand for the releases.
+use cert_expect::contains;
+use cert_expect::text;
+use cert_expect::that;
+use cert_text::copy;
+use cert_text::fill;
+use rel_publish::Refusal;
+
+fn main() {}
+
+fn at(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc { fill(b"{}/{}",&dir,&name,b"") }
+
+// The digest that names release n: the byte n, 32 times.
+fn hex(n: u8) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..32 { cert_text::byte(&mut out,48); cert_text::byte(&mut out,48+n); }
+    out
+}
+
+fn write(path: &[u8], n: u8, times: usize) uses alloc, fs {
+    let mut bytes: Vec<u8> = vec_new();
+    for i in 0usize..times { cert_text::byte(&mut bytes,n); }
+    that(host::write_new(&path,&bytes,0o666) == 0);
+}
+
+fn holds(path: &[u8], bytes: &[u8]) uses alloc, fs, io {
+    let got = match std::file_snapshot::read(&path,4096) { Ok(b) => b, Err(e) => { that(false); return; }, };
+    text(&got,&bytes);
+}
+
+fn there(path: &[u8]) -> bool uses fs { host::present(&path) }
+
+fn scratch(name: &[u8]) -> Vec<u8> uses alloc, fs {
+    let own = fill(b"pointer-{}",&name,b"",b"");
+    if there(&own) { that(host::remove_tree(&own,9) == 0); }
+    that(host::create_directories(&own) == 0);
+    let whole = match host::canonical(&own) { Ok(p) => p, Err(e) => { that(false); return vec_new(); }, };
+    whole
+}
+
+fn staged(target: &[u8], n: u8) -> Vec<u8> uses alloc, fs {
+    let dir = at(&target,b"staging");
+    let evidence = at(&dir,b"p.evidence");
+    that(host::create_directories(&evidence) == 0);
+    let program = at(&dir,b"p.exe");
+    write(&program,n,1);
+    let object = at(&evidence,b"object");
+    write(&object,n,2);
+    dir
+}
+
+// Publish release n and return its generation.
+fn good(target: &[u8], n: u8) -> Vec<u8> uses alloc, env, fs, io {
+    let dir = staged(&target,n);
+    let mut r = rel_publish::refusal_record();
+    let name = hex(n);
+    let done = rel_publish::publish(&target,&dir,&name,&mut r);
+    if !done { let words = rel_publish::refusal(&r); text(&words,b""); }
+    that(!there(&dir));
+    let wanted = fill(b"{}/releases/{}",&target,&name,b"");
+    text(&r.place,&wanted);
+    wanted
+}
+
+fn bad(target: &[u8], dir: &[u8], n: u8) -> Vec<u8> uses alloc, env, fs {
+    let mut r = rel_publish::refusal_record();
+    let name = hex(n);
+    that(!rel_publish::publish(&target,&dir,&name,&mut r));
+    rel_publish::refusal(&r)
+}
+
+// target/release is a file with one digest and a line end.
+fn names(target: &[u8], n: u8) uses alloc, fs, io {
+    let pointer = at(&target,b"release");
+    let digits = hex(n);
+    let wanted = fill(b"{}\n",&digits,b"",b"");
+    holds(&pointer,&wanted);
+}
+
+#[test]
+fn this_is_windows_for_the_program() uses env { that(host::windows()); }
+
+#[test]
+fn current_generation_switch_retains_previous_and_refuses_damaged_generations() uses alloc, env, fs, io {
+    let target = scratch(b"switch");
+    let first = good(&target,1);
+    names(&target,1);
+    let second = good(&target,2);
+    names(&target,2);
+    let one = at(&first,b"p.exe");
+    holds(&one,b"\x01");
+    // The same release again.
+    let again = good(&target,2);
+    text(&again,&second);
+    that(there(&first));
+    let third = good(&target,3);
+    that(!there(&first));
+    let two = at(&second,b"p.exe");
+    holds(&two,b"\x02");
+    that(os_unlink(&two,two.len()) == 0);
+    write(&two,8,1);
+    let dir = staged(&target,2);
+    let words = bad(&target,&dir,2);
+    contains(&words,b"p.exe");
+    names(&target,3);
+    that(there(&third));
+    holds(&two,b"\x08");
+}
+
+#[test]
+fn open_reader_of_an_obsolete_generation_does_not_block_publication() uses alloc, env, fs, io {
+    let target = scratch(b"reader");
+    let first = good(&target,1);
+    let one = at(&first,b"p.exe");
+    let held = os_open(&one,one.len(),0);
+    that(held > 0);
+    let second = good(&target,2);
+    let third = good(&target,3);
+    names(&target,3);
+    let object = at(&second,b"p.evidence/object");
+    that(there(&object));
+    let mut byte = [0u8;4];
+    that(os_read(held,&mut byte,0,4) == 1);
+    that(byte[0] == 1);
+    that(os_close(held) == 0);
+    let fourth = good(&target,4);
+    names(&target,4);
+    that(!there(&first));
+    let digits = hex(1);
+    let retired = fill(b"{}/releases/.retired-{}",&target,&digits,b"");
+    that(!there(&retired));
+    that(there(&third));
+    that(there(&fourth));
+}
+
+#[test]
+fn a_retired_generation_that_was_left_goes_with_the_next_release() uses alloc, env, fs, io {
+    let target = scratch(b"retired");
+    let first = good(&target,1);
+    let store = at(&target,b"releases");
+    let digits = hex(9);
+    let left = fill(b"{}/.retired-{}/p.evidence",&store,&digits,b"");
+    that(host::create_directories(&left) == 0);
+    let own = at(&store,b".retired-by-hand");
+    that(host::create_directories(&own) == 0);
+    let second = good(&target,2);
+    that(!there(&left[0..left.len()-11]));
+    that(there(&own));
+    that(there(&first));
+    that(there(&second));
+}
+
+// Give a file in one directory a second name in another.
+fn link(from: &[u8], name: &[u8], to: &[u8], second: &[u8]) uses fs {
+    let a = host_calls::sys_folder(-1,&from,false);
+    let b = host_calls::sys_folder(-1,&to,false);
+    that(a > 0 && b > 0);
+    that(host_calls::sys_link_in(a,&name,b,&second) == 0);
+    that(os_close(a) == 0);
+    that(os_close(b) == 0);
+}
+
+// Nothing is moved into the store before the pointer was read.
+fn kept(target: &[u8], dir: &[u8], n: u8) uses alloc, fs {
+    let program = at(&dir,b"p.exe");
+    that(there(&program));
+    let digits = hex(n);
+    let generation = fill(b"{}/releases/{}",&target,&digits,b"");
+    that(!there(&generation));
+}
+
+fn damaged(target: &[u8], dir: &[u8], bytes: &[u8]) uses alloc, env, fs, io {
+    let pointer = at(&target,b"release");
+    that(host::write_new(&pointer,&bytes,0o666) == 0);
+    let words = bad(&target,&dir,1);
+    let wanted = fill(b"cannot publish release at {}: invalid target/release generation digest",&target,b"",b"");
+    text(&words,&wanted);
+    holds(&pointer,&bytes);
+    kept(&target,&dir,1);
+    that(os_unlink(&pointer,pointer.len()) == 0);
+}
+
+#[test]
+fn multiply_linked_files_and_redirected_pointers_are_refused_before_switch() uses alloc, env, fs, io {
+    let target = scratch(b"refused");
+    let dir = staged(&target,1);
+    let other = at(&target,b"other");
+    link(&dir,b"p.exe",&target,b"other");
+    let words = bad(&target,&dir,1);
+    contains(&words,b"hard link");
+    let pointer = at(&target,b"release");
+    that(!there(&pointer));
+    that(os_unlink(&other,other.len()) == 0);
+    damaged(&target,&dir,b"..\\outside\n");
+    damaged(&target,&dir,b"");
+    let digits = hex(1);
+    damaged(&target,&dir,&digits);
+    let long = fill(b"{}\n\n",&digits,b"",b"");
+    damaged(&target,&dir,&long);
+    // An older layout, or anything else that is no file, is not moved away.
+    that(host::create_directories(&pointer) == 0);
+    let more = bad(&target,&dir,1);
+    let wanted = fill(b"cannot publish release at {}: unexpected file type at {}/release",&target,&target,b"");
+    text(&more,&wanted);
+    kept(&target,&dir,1);
+    that(host::remove_tree(&pointer,9) == 0);
+    let first = good_again(&target,&dir);
+    names(&target,1);
+}
+
+// The refused stage was not changed, so it can still be published.
+fn good_again(target: &[u8], dir: &[u8]) -> bool uses alloc, env, fs, io {
+    let mut r = rel_publish::refusal_record();
+    let name = hex(1);
+    let done = rel_publish::publish(&target,&dir,&name,&mut r);
+    that(done);
+    done
+}

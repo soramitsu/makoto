@@ -30,7 +30,8 @@ theorem guardFacts_sound (v : Nat → Int) (g : GuardKey) (truth : Bool)
     simp only [guardFacts, List.mem_singleton] at hf
     subst f
     have checked := normalize_sound op (v a) (v b) truth h
-    cases op <;> cases truth <;> simpa [normalize, IndexedFact.valid, Fact.valid, fact] using checked
+    refine ⟨⟨op, truth, by cases op <;> cases truth <;> rfl⟩, ?_⟩
+    cases op <;> cases truth <;> simpa [normalize, Fact.valid, fact] using checked
   | neg g ih =>
     apply ih
     cases truth <;> simp [hasTruth, GuardKey.interpret, Guard.meaning] at * <;> assumption

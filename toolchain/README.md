@@ -54,7 +54,7 @@ rebuild the canonical bytes and compare both digests with the published
 list. The [0.2 checks](core/services-check.sh) exercise omitted defaults,
 payloads, effects, intrinsics and new executable and specification nodes.
 Both profiles must agree on all eight old images.
-The [source check](../crates/kamotsu/tests/core_golden.rs)
+The [source check](package-tests/core-golden.sh)
 is separate. A stored image cannot establish how a compiler lowered
 the source or whether its obligations hold.
 
@@ -248,7 +248,7 @@ The [general learner](learn/general/learn.sh) fits the functions of
 It has [linear, ReLU](learn/general/fit.mkt) and [deep](learn/general/network.mkt)
 models, [greedy](learn/general/tree.mkt) and [bounded](learn/general/bounded.mkt)
 trees and [boosted](learn/general/boosted.mkt) trees. The
-[search](learn/general/search.mkt) ranks them, and the shared
+[search](learn/general/general_search.mkt) ranks them, and the shared
 [launcher](learn/plane/learn.sh) runs the finished function on every input.
 Run `sh toolchain/learn/general/check.sh target/toolchain` after changing one
 of these files or the [arithmetic they share](learn/real.mkt). It compares 360 fits
@@ -375,9 +375,10 @@ A 0.2.0 toolchain manifest can import items from `std::bytes`,
 use `std::statistics`, `std::bigint` and `std::uint`. The package driver follows imports in
 the original sources and binds implementations, contracts and proof
 companions to the source lock. The [carried files](tools/standard.mkt)
-are generated from the repository's standard library. No external copy
-is needed by an installed driver. To compare the table with a checkout,
-run the following command from the repository root.
+are generated from the standard library at qualification time. No external
+copy is needed by an installed driver. The [retirement inventory](../docs/rust-retirement.md)
+records which changes still need qualification. To compare the frozen
+table with a checkout, run the following command from the repository root.
 
 ```sh
 sh toolchain/maintainer/standard-source.sh target/toolchain/makoto-seed
@@ -1360,7 +1361,12 @@ example `let Out { n, ok } = step(x);`. Renamed fields, `..`, nested
 patterns, exclusive arguments and fields that own storage remain outside
 this form.
 The [record index checks](record-index-test.sh) exercise aliases and
-name resolution across modules with identically named records.
+name resolution across modules with identically named records. The
+qualified compiler scans the source when the optional declaration index
+exceeds the 16,384-cell catalog. The test puts an import, an alias and a
+referenced constant after 8,192 other constants and checks successful
+lookup and four refusals. The [larger index](#large-declaration-index)
+exercises the same cases with the declarations indexed.
 
 The [big integer tests](bigint-test.sh) check `BigInt` and `BigUint`
 literals, signed division, bitwise operations, arithmetic right shift
@@ -1410,6 +1416,30 @@ postconditions and rejects unsupported ones. Checked byte sequence equality
 and concatenation can require snapshots of mutable inputs at entry. A
 failed snapshot allocation traps. Runtime checks use machine arithmetic.
 The separate source verifier covers only the subset described above.
+
+### Large declaration index
+
+The [experimental patch](maintainer/declaration-index/compiler.patch)
+reserves 16,384 more cells for records, imports, aliases and constants
+without raising the function and module limit. Its earlier
+[qualification](../docs/native-proof-tasks.md#compiler-lookup-for-large-observers-on-2026-12-31)
+covers a different compiler revision. Test it in a private copy from the
+repository root.
+
+```sh
+set -eu
+work=$(mktemp -d)
+cp -R toolchain/src "$work/src"
+patch -s -f -F 0 -p1 -d "$work/src" < toolchain/maintainer/declaration-index/compiler.patch
+sh toolchain/input.sh "$work/src" compiler statements expr storage scan modules symbols tokens number emit lex > "$work/index.input"
+sed 's/::compile;/::compile_checked;/;s/return compile(/return compile_checked(/' \
+    "$work/index.input" > "$work/index-checked.input"
+for variant in index index-checked; do
+    target/toolchain/makoto-seed < "$work/$variant.input" > "$work/$variant.c"
+    cc -std=c11 -O1 -Werror=return-type "$work/$variant.c" -o "$work/$variant"
+done
+sh toolchain/record-index-test.sh "$work/index" "$work/index-checked"
+```
 
 ## Audit an existing release
 

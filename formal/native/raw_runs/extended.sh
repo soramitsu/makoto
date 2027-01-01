@@ -1,33 +1,18 @@
 #!/bin/sh
-# Run the independent Rust interpreter and six isolated changes to it.
+# Run the interpreter and six changes of it on the value operations.
 set -eu
-source=$1 assets=$2 bin=$3 work=$4
-tree=$work/source
-mkdir "$tree" "$work/changed" "$work/scratch"
-cp "$source"/Cargo.toml "$source"/Cargo.lock "$tree/"
-cp -R "$source/crates" "$source/std" "$tree/"
-examples=$tree/crates/makoto-interp/examples
-mkdir -p "$examples"
-cp "$source/formal/lean/audit/S1/data_full.rs" "$examples/"
-export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$tree/target"
-run() {
-    mkdir "$1"
-    (cd "$tree" && cargo run -q --locked --offline -j2 -p makoto-interp --example data_full -- "$1")
-}
-run "$work/actual"
-set -f
-while read -r label file cases; do
-    output=$work/scratch/$label
+root=$1 assets=$2 observers=$3 bin=$4 work=$5
+programs=$root/formal/native/raw_runs/observe/full.txt
+mkdir "$work/actual" "$work/changed"
+"$observers/runs" full "$programs" "$work/actual"
+while read -r label cases; do
     selected=$work/changed/$label
-    "$bin" "$source/$file" rust-edit "$assets/full.controls.json" "$label" >"$tree/$file"
-    run "$output" </dev/null
-    cp "$source/$file" "$tree/$file"
     mkdir "$selected"
+    "$observers/changed" --change "$label" full "$programs" "$selected" "$cases" </dev/null
     for program in $cases; do
-        cp "$output/$program.json" "$output/$program.runs" "$selected/"
         case "$program" in
             int_*) count=$("$bin" "$selected/$program.json" differences "$selected/$program.runs")
-                  [ "$count" -gt 0 ] || { echo "Makoto accepted $label" >&2; exit 1; };;
+                  [ "$count" -gt 0 ] || { echo "The scalar checker accepted $label" >&2; exit 1; };;
         esac
     done
     echo "Ran changed interpreter $label"

@@ -1,21 +1,22 @@
 # Native backend: interface between the pieces
 
-Status: experimental, stage 2. Nothing here is part of the qualified
-toolchain. The [bootstrap compiler](../src/compiler.mkt) and its seed are
-unchanged and stay the reference for every comparison.
+Status: experimental, for macOS and Linux on ARM64. Nothing here is part of
+the qualified toolchain. The [bootstrap compiler](../src/compiler.mkt) and
+its seed are unchanged and stay the reference for every comparison.
 
 ```
 source --build--> Core --emit_c--> C11          compared byte for byte with the seed
                    |
-                   +----lower----> Flow --arm64--> Mach-O object --cc--> executable
+                   +----lower----> Flow --arm64--> Mach-O or ELF object --linker--> executable
 ```
 
 | Files | Piece |
 | --- | --- |
 | `core/` | Typed Core in Makoto: data model, builder from source, C emitter |
 | `extent.mkt` | Sizes and offsets of every type, the one written layout |
-| `arm64/` | Flow reader and validator, ARM64 encoder, Mach-O object writer |
-| `runtime/` | The C runtime object with its import list, and linking |
+| `arm64/` | Flow reader and validator, ARM64 encoder, Mach-O and ELF object writers |
+| `runtime/` | The C runtime object, and its import list and linking for macOS |
+| `linux/` | Import list, linking, verification and tests for Linux |
 | `lower.mkt`, `main.mkt` | Core to Flow, and the program from source to Flow |
 | `build.sh`, `check.sh`, `tests/` | Source to executable, and the comparison of both paths |
 | `docs/design/2026-12-31-native-backend.md` | Stages and the proposed change to D-31 |
@@ -292,7 +293,11 @@ them.
 
 ## Machine code
 
-Target: `arm64-apple-macos`. Function `id` is the local symbol `_mk_f<id>`,
+Targets: `arm64-apple-macos`, and Linux on ARM64 with static musl. The text
+below describes macOS, and the end of this section what Linux changes.
+Nothing before this section depends on the target.
+
+Function `id` is the local symbol `_mk_f<id>`,
 following AAPCS64 with Apple's rules (`x18` is never touched, `x29`/`x30`
 frame records are kept, the stack is 16-byte aligned). A register holding a
 value of a narrow type is always zero-extended or sign-extended to 64 bits,
@@ -352,7 +357,26 @@ void mk_eprint_bytes(const uint8_t *, uint64_t);
 int64_t mk_read_byte(void);
 ```
 
+**Linux.** `backend::translate` takes the target, `backend::MACOS` or
+`backend::LINUX`. A program of the seed has no arguments, so each tool is
+built for one target: `build.sh native-linux` and `arm64-linux`. The two
+objects of a program hold the same constants, globals, symbols and
+relocations, and the same code but for the probes.
+
+| | macOS | Linux |
+| --- | --- | --- |
+| Object | Mach-O | ELF, `ET_REL`, with `.text .rela.text .rodata .bss .note.GNU-stack` and the tables of symbols and names |
+| Names | `_mk_f0`, `_mk_entry`, `_realloc` | `mk_f0`, `mk_entry`, `realloc` |
+| Relocations | `BRANCH26`, `PAGE21`, `PAGEOFF12` | `CALL26`, `ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC`, all with addend 0 |
+| Pages that a frame touches | every 16 KiB | every 4 KiB, the smallest page that a kernel may have |
+| Narrow arguments on the stack | in eight bytes, unlike Apple's rule | in eight bytes, which is the rule |
+
+An ELF object has no limit of its own below 4 GiB for the file. The other
+limits are the same.
+
 ## Runtime and linking
+
+This section describes macOS. [Linux](#linux) follows at its end.
 
 `runtime/` holds the C that stays: `main`, input and output, and the fault
 exit. It is compiled once to one object, `runtime.o`. `main` runs `mk_entry`
@@ -398,7 +422,32 @@ The scripts start again without the caller's variables and functions, except
 `/bin/sh -p`: `SHELLOPTS=noexec` makes a plain `sh` return 0 without running
 any script.
 
+### Linux
+
+```sh
+sh linux/sysroot.sh zig LLVM LLD WORK SYSROOT        # tools and musl, or `debian SYSROOT`
+sh linux/build.sh SYSROOT OUTPUT.o [SOURCE.c]
+sh linux/link.sh SYSROOT PROGRAM.o RUNTIME.o OUTPUT
+sh linux/verify.sh SYSROOT EXECUTABLE PROGRAM.o RUNTIME.o
+```
+
+The runtime is the same `runtime.c`. The rules for objects, the two links
+and the comparison of every byte are those of macOS, with `linux/imports.txt`,
+`linux/programs.txt` and `linux/sections.txt`. These points differ:
+
+- Clang and LLD come from `SYSROOT`, with musl. The options are those of the
+  recipe `cc-linux-arm64-musl/1`, plus `--strip-debug`.
+- The section `.makoto.objects` holds the SHA-256 of both objects and of
+  every library file that the linker gets.
+- `link.sh` refuses an image that is not static or not at a fixed address,
+  has a segment that can be written and executed, or a stack that can be
+  executed. There is no signature.
+- The guard of the thread's stack has 64 KiB, since musl does not probe.
+
 ## Acceptance
+
+The rows are for macOS. `linux/check.sh` repeats them on Linux where it says
+so below the table.
 
 | Test | What must hold | Script |
 | --- | --- | --- |
@@ -420,3 +469,11 @@ any script.
 `tests/mutations.txt`. A difference between a native
 program and the seed's C comes from the lowering or from the backend.
 `tests/flowc.sh` translates the same Flow to C to tell which.
+
+`linux/check.sh` runs these rows on Linux, with the same programs: programs,
+generated programs and owners, core programs, faults, stack, the native
+tools and linking. Of the row for the compiler it runs the snapshot, and it
+compares the answers to all programs and refusals of `check.sh`. The suites
+of `toolchain/bootstrap.sh` need a C compiler on the guest and do not run.
+Refusals, loop measures and layout do not depend on the target. It has
+errors of its own in `linux/tests/mutations.txt`.

@@ -22,8 +22,7 @@ time_release() {
 }
 
 freeze_tools() {
-    mkdir "$work/tools"
-    cp "$tools/kamotsu" "$tools/makotoc" "$work/tools/"
+    copy_tools "$tools" "$work/tools"
     tools=$work/tools
 }
 
@@ -53,7 +52,7 @@ check_image() {
     cp "$work/archive/kernel.c" "$work/build/"
     "$release" clang "$family" "$work" >"$work/argv"
     while IFS= read -r -d '' arg; do command+=("$arg"); done <"$work/argv"
-    [[ ${command[0]} == clang ]]
+    [[ ${command[0]} == clang ]] || { echo "expected a clang command, found ${command[0]}" >&2; exit 1; }
     (cd "$work/build"; "${command[@]}" >&2)
     cmp "$work/build/kernel.o" "$work/archive/kernel.o" >&2
     echo '["*_4main6corpus3ffi12record_batch","_makoto_23niue_fee_reconciliation_14reconciliation_record_batch"]' >"$work/selectors"

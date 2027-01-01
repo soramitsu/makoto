@@ -1,0 +1,227 @@
+// What is claimed about two functions, and its proof.
+//
+// Interface
+//   claim()                       the automatic comparison on every input
+//   full_state()                  equal results and final states, --semantic
+//   prove(p, original, candidate, c, d, problem) -> usize
+//                                 the proof as a node of `d`, or NONE with
+//                                 the reason
+//   description(d, n)             the proof in words
+//   directed(d, n)                the same for a refinement
+//
+// NONE says that the claim is not proved. The functions may differ, use what
+// no method can compare, or need more than the fixed limits. Every proof is
+// an object with a method, its scope and the digests of both functions. The
+// caller has checked the package and proved its obligations.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use image::Image;
+use lcmp_model::Heap;
+
+pub const ALL: u64 = 0;
+// Every reservation succeeds in both runs.
+pub const SUCCESS: u64 = 1;
+// The inputs of `domain`.
+pub const FINITE: u64 = 2;
+
+pub const MODES: [u8; 88] = b"auto syntactic structural scalar control-flow loop return-value full-state observational";
+pub const LEAN: [u8; 15] = b"lean-full-state";
+
+pub struct Claim {
+    // A refinement has a request, the JSON text of its policy.
+    pub refines: bool,
+    pub request: Vec<u8>,
+    pub pin: Vec<u8>,
+    // An equality. Without a mode the automatic comparison looks for one.
+    pub mode: Vec<u8>,
+    pub paths: List,
+    pub scope: u64,
+    pub domain: Vec<u8>
+}
+
+pub fn claim() -> Claim uses alloc {
+    let paths = cert_text::list();
+    Claim { refines: false, request: vec_new(), pin: vec_new(), mode: vec_new(), paths: paths, scope: ALL, domain: vec_new() }
+}
+
+pub fn full_state() -> Claim uses alloc {
+    let mut c = claim();
+    put(&mut c.mode,b"full-state");
+    c
+}
+
+pub fn is(a: &[u8], b: &[u8]) -> bool { std::bytes::equal(&a,&b) }
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> usize uses alloc { put(&mut problem,&words); NONE }
+
+// The two digests that tie a proof to its functions.
+fn bind(h: &mut Heap, original: usize, candidate: usize, d: &mut Doc, n: usize, problem: &mut Vec<u8>) -> usize uses alloc {
+    if n == NONE { return n; }
+    let one = match lcmp_digest::teacher(&mut h,original) { Some(made) => made, None => { return fail(&mut problem,b"missing teacher digest"); }, };
+    let two = match lcmp_digest::teacher(&mut h,candidate) { Some(made) => made, None => { return fail(&mut problem,b"missing candidate digest"); }, };
+    let first = cert_value::string(&mut d,&one);
+    cert_value::set(&mut d,n,b"teacher_digest",first);
+    let second = cert_value::string(&mut d,&two);
+    cert_value::set(&mut d,n,b"candidate_digest",second);
+    n
+}
+
+fn refined(h: &mut Heap, original: usize, candidate: usize, c: &Claim, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let request = cert_json::any(&c.request,&mut d,&mut problem);
+    if request == NONE { return NONE; }
+    let made = lcmp_refine::prove(&mut h,original,candidate,request,&c.pin,&mut d,&mut problem);
+    let n = bind(&mut h,original,candidate,&mut d,made,&mut problem);
+    if n != NONE { cert_value::set(&mut d,n,b"request",request); }
+    n
+}
+
+fn observed(paths: &List) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&paths) {
+        let one = cert_text::entry(&paths,i);
+        put(&mut out,&one);
+        cert_text::byte(&mut out,0);
+    }
+    out
+}
+
+fn equal(p: &Image, h: &mut Heap, original: usize, candidate: usize, c: &Claim, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,io,time {
+    if c.mode.len() == 0 {
+        if c.scope == FINITE { return lcmp_domain::prove(&p,&mut h,original,candidate,&c.domain,&mut d,&mut problem); }
+        let none: Vec<u8> = vec_new();
+        let mut made = NONE;
+        if c.scope == SUCCESS { made = lcmp_prove::on_success(&mut h,original,candidate,&mut d,&mut problem); }
+        else { made = lcmp_prove::compare(&mut h,original,candidate,lcmp_prove::AUTO,&none,&mut d,&mut problem); }
+        return bind(&mut h,original,candidate,&mut d,made,&mut problem);
+    }
+    if c.scope != ALL { return fail(&mut problem,b"explicit equivalence modes require --prove-equivalent all"); }
+    let mut n = NONE;
+    if is(&c.mode,&LEAN) { n = lcmp_lean::prove(&p,&mut h,original,candidate,&mut d,&mut problem); }
+    else {
+        let mode = match cert_text::word_index(&MODES,&c.mode) { Some(i) => i, None => 0 };
+        if mode == 0 { return fail(&mut problem,b"unknown equivalence mode"); }
+        let paths = observed(&c.paths);
+        n = lcmp_prove::compare(&mut h,original,candidate,mode,&paths,&mut d,&mut problem);
+        // Its certificates are older than the other modes and name none.
+        if mode == lcmp_prove::STATE { return bind(&mut h,original,candidate,&mut d,n,&mut problem); }
+    }
+    if n == NONE { return n; }
+    let name = cert_value::string(&mut d,&c.mode);
+    cert_value::set(&mut d,n,b"mode",name);
+    bind(&mut h,original,candidate,&mut d,n,&mut problem)
+}
+
+pub fn prove(p: &Image, original: usize, candidate: usize, c: &Claim, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,io,time {
+    let mut h = match lcmp_model::heap(&p) { Some(made) => made, None => { return fail(&mut problem,b"cannot read the checked program"); }, };
+    if c.refines { return refined(&mut h,original,candidate,&c,&mut d,&mut problem); }
+    equal(&p,&mut h,original,candidate,&c,&mut d,&mut problem)
+}
+
+// ---- Words --------------------------------------------------------------------------------------
+
+const FUSED: [u8; 61] = b"core-fusion-v1 core-nested-fusion-v1 core-dependent-fusion-v1";
+
+fn count_text(d: &Doc, n: usize, name: &[u8]) -> Vec<u8> uses alloc {
+    let one = find(&d,n,&name);
+    if one == NONE { return cert_text::copy(b"null"); }
+    lbench_json::text(&d,one)
+}
+
+fn domain_words(d: &Doc, n: usize, out: &mut Vec<u8>) uses alloc {
+    let domain = find(&d,n,b"domain");
+    let inputs = count_text(&d,n,b"inputs");
+    let kind = if domain == NONE { NONE } else if cert_value::kind(&d,domain) != cert_value::TABLE { NONE } else { find(&d,domain,b"kind") };
+    let mut name: Vec<u8> = vec_new();
+    if kind == NONE { put(&mut name,b"input"); } else { let words = cert_value::text(&d,kind); put(&mut name,&words); }
+    let words = fill(b"Proved equivalence on all {} inputs in the declared finite {} domain.",&inputs,&name,b"");
+    put(&mut out,&words);
+}
+
+fn method_words(name: &[u8]) -> Vec<u8> uses alloc {
+    if is(&name,b"core-dependent-fusion-v1") { return cert_text::copy(b"Proved producer and consumer loop fusion on all well-typed inputs, including matching allocation failures."); }
+    if is(&name,b"core-nested-fusion-v1") { return cert_text::copy(b"Proved nested loop fusion on all well-typed inputs, including matching allocation failures."); }
+    if is(&name,b"core-allocation-v1") { return cert_text::copy(b"Proved equivalence on all well-typed inputs and allocation outcomes, including failures."); }
+    if is(&name,b"core-fusion-v1") { return cert_text::copy(b"Proved equivalence on all well-typed inputs by checking fusion of independent loop reductions."); }
+    if is(&name,b"core-inductive-loop-v1") { return cert_text::copy(b"Proved equal results and all mutable post-states for every trip count by paired loop induction with opaque helpers."); }
+    if is(&name,b"core-loop-v1") { return cert_text::copy(b"Proved equivalence on all well-typed inputs by matching guarded loop steps for every iteration count."); }
+    if is(&name,b"core-state-v1") { return cert_text::copy(b"Proved equal return values and complete final values of all mutable arguments on every well-typed input."); }
+    if is(&name,b"core-control-v1") { return cert_text::copy(b"Proved equivalence on all well-typed inputs by checking control flow, scalar results and overflow conditions."); }
+    vec_new()
+}
+
+pub fn description(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mode = find(&d,n,b"mode");
+    if mode != NONE && cert_value::kind(&d,mode) == cert_value::STRING {
+        let scope = cert_value::text(&d,find(&d,n,b"scope"));
+        let name = cert_value::text(&d,mode);
+        return fill(b"Proved {} ({}).",&scope,&name,b"");
+    }
+    let method = cert_value::text(&d,find(&d,n,b"method"));
+    if is(&method,b"exhaustive-allocations-v1") {
+        let inputs = count_text(&d,n,b"inputs");
+        let paths = count_text(&d,n,b"paths");
+        return fill(b"Proved equal returned values or allocation errors for every allocation outcome on {} inputs ({} reachable paths).",&inputs,&paths,b"");
+    }
+    let domain = find(&d,n,b"domain");
+    if domain != NONE && cert_value::text_is(&d,domain,b"all-success") {
+        put(&mut out,b"Proved equal return values");
+        let fused = cert_text::word_index(&FUSED,&method);
+        match fused { Some(i) => { put(&mut out,b" after checking loop fusion"); }, None => {}, }
+        put(&mut out,b" on all inputs where every reservation succeeds in both executions. Allocation failures and spare capacity are outside this proof.");
+        return out;
+    }
+    let known = method_words(&method);
+    if known.len() > 0 { return known; }
+    if is(&method,b"core-state-semantic-v1") {
+        let paths = count_text(&d,n,b"return_paths");
+        return fill(b"Proved equal return values and complete final values of all mutable arguments on every well-typed input across {} return paths, treating helpers as opaque.",&paths,b"",b"");
+    }
+    if is(&method,b"core-scalar-v1") {
+        let regions = count_text(&d,n,b"symbolic_regions");
+        let mut noun = cert_text::copy(b"regions");
+        if is(&regions,b"1") { cert_text::reset(&mut noun,b"region"); }
+        return fill(b"Proved equivalence on all well-typed inputs by matching executable control flow and checking {} scalar {} symbolically.",&regions,&noun,b"");
+    }
+    if domain != NONE && cert_value::text_is(&d,domain,b"all") { return cert_text::copy(b"Proved equivalence on all well-typed inputs by executable Core identity."); }
+    domain_words(&d,n,&mut out);
+    out
+}
+
+fn names(d: &Doc, n: usize, field: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let list = find(&d,n,&field);
+    if list == NONE { return out; }
+    let all = cert_value::children(&d,list);
+    for i in 0usize..all.len() {
+        if i > 0 { put(&mut out,b", "); }
+        let words = cert_value::text(&d,all[i]);
+        put(&mut out,&words);
+    }
+    out
+}
+
+pub fn directed(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    let scope = cert_value::text(&d,find(&d,n,b"scope"));
+    let mode = cert_value::text(&d,find(&d,n,b"mode"));
+    let mut out = fill(b"Proved {} ({} refinement).",&scope,&mode,b"");
+    let predicates = names(&d,n,b"predicates");
+    if predicates.len() > 0 { let words = fill(b" Checked {}.",&predicates,b"",b""); put(&mut out,&words); }
+    let deadline = find(&d,n,b"deadline");
+    if deadline != NONE && cert_value::kind(&d,deadline) != cert_value::NULL {
+        let limit = lbench_json::text(&d,deadline);
+        let words = fill(b" The deadline is {} Core entry steps.",&limit,b"",b"");
+        put(&mut out,&words);
+    }
+    let metrics = names(&d,n,b"metrics");
+    if metrics.len() > 0 { let words = fill(b" Counted {} in the entry bodies.",&metrics,b"",b""); put(&mut out,&words); }
+    let resources = find(&d,n,b"resources");
+    if resources != NONE && cert_value::kind(&d,resources) != cert_value::NULL { put(&mut out,b" Resource bounds depend on the declared target costs."); }
+    let digest = cert_value::text(&d,find(&d,n,b"policy_digest"));
+    let words = fill(b" Policy digest {}.",&digest,b"",b"");
+    put(&mut out,&words);
+    out
+}

@@ -1,0 +1,179 @@
+// The laws of an order, for all values at once.
+//
+// A chain of comparisons and the word `better` need more than one relation
+// that holds for the pair at hand. Reflexivity, transitivity and the others
+// are checked for arbitrary values, also for ones that no program returns.
+// The first inputs stay the same within a triple. Two objectives that agree
+// on every pair are one objective, which the diagrams show by equal roots.
+use bdd::ONE;
+use bdd::ZERO;
+use cert_value::Doc;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_RET;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAM_LOCAL;
+use core_ids::PROGRAM_FNS;
+use core_types::append;
+use core_types::put;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use lcmp_order::Order;
+use lcmp_order::RELATION;
+use lcmp_sym::Cx;
+
+pub const NONE: usize = 0;
+pub const PREORDER: usize = 1;
+pub const PARTIAL: usize = 2;
+pub const TOTAL_PREORDER: usize = 3;
+pub const TOTAL: usize = 4;
+
+// The words of a report, in the order of the numbers above.
+pub fn words() -> Vec<u8> uses alloc { cert_text::copy(b"none preorder partial-order total-preorder total-order") }
+
+fn function(q: &Image, id: u64) -> u64 { item(&q,get(&q,q.root,PROGRAM_FNS),id as usize) }
+
+fn local_type(q: &Image, f: u64, i: usize) -> u64 {
+    let id = get(&q,item(&q,get(&q,f,FUNC_PARAMS),i),PARAM_LOCAL);
+    get(&q,item(&q,get(&q,f,FUNC_LOCALS),id as usize),LOCALDECL_TY)
+}
+
+fn unsupported(problem: &mut Vec<u8>) uses alloc {
+    cert_text::reset(&mut problem,b"unable to check relation laws or distinguish objectives on the full domain");
+}
+
+fn holds(c: &mut Cx, q: &Image, r: &Order, rel: usize, n: usize, inputs: &[u64], a: u64, b: u64) -> Option<usize> uses alloc {
+    let mut args: Vec<u64> = vec_new();
+    if r.relations[rel+2] == 1 {
+        if !lcmp_sym::charge(&mut c,n) { return None; }
+        for i in 0usize..n { append(&mut args,inputs[i]); }
+    }
+    append(&mut args,a);
+    append(&mut args,b);
+    lcmp_predicate::evaluate(&mut c,&q,function(&q,r.relations[rel+1]),ONE,&args)
+}
+
+fn broken(c: &mut Cx, q: &Image, f: u64, law: &[u8], bad: usize, inputs: &[u64], problem: &mut Vec<u8>) uses alloc {
+    core_types::put_name(&q,get(&q,f,FUNC_NAME),&mut problem);
+    put(&mut problem,b" fails ");
+    put(&mut problem,&law);
+    put(&mut problem,b" (shared inputs followed by x, y, z)");
+    lcmp_witness::explain(&mut c,&q,bad,&inputs,&mut problem);
+}
+
+// One relation at x, y and z, which are the last three inputs. Some(false)
+// is a broken law with its text. The root of the relation goes to `root`.
+fn one(c: &mut Cx, q: &Image, r: &Order, rel: usize, laws: usize, n: usize, inputs: &[u64], xy: usize, problem: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let f = function(&q,r.relations[rel+1]);
+    let x = inputs[n];
+    let y = inputs[n+1];
+    let z = inputs[n+2];
+    let xx = holds(&mut c,&q,&r,rel,n,&inputs,x,x)?;
+    if xx != ONE {
+        let bad = bdd::invert(&mut c.b,xx)?;
+        broken(&mut c,&q,f,b"reflexivity",bad,&inputs,&mut problem);
+        return Some(false);
+    }
+    let yz = holds(&mut c,&q,&r,rel,n,&inputs,y,z)?;
+    let xz = holds(&mut c,&q,&r,rel,n,&inputs,x,z)?;
+    let premise = bdd::band(&mut c.b,xy,yz)?;
+    let no = bdd::invert(&mut c.b,xz)?;
+    let gap = bdd::band(&mut c.b,premise,no)?;
+    if gap != ZERO {
+        broken(&mut c,&q,f,b"transitivity",gap,&inputs,&mut problem);
+        return Some(false);
+    }
+    if laws == PREORDER { return Some(true); }
+    let yx = holds(&mut c,&q,&r,rel,n,&inputs,y,x)?;
+    if laws == PARTIAL || laws == TOTAL {
+        let tied = bdd::band(&mut c.b,xy,yx)?;
+        let same = lcmp_sym::equal_guard(&mut c,&q,tied,x,y,lcmp_sym::NESTING)?;
+        let bad = bdd::bxor(&mut c.b,tied,same)?;
+        if bad != ZERO {
+            broken(&mut c,&q,f,b"antisymmetry",bad,&inputs,&mut problem);
+            return Some(false);
+        }
+    }
+    if laws == TOTAL || laws == TOTAL_PREORDER {
+        let either = bdd::bor(&mut c.b,xy,yx)?;
+        if either != ONE {
+            let bad = bdd::invert(&mut c.b,either)?;
+            broken(&mut c,&q,f,b"totality",bad,&inputs,&mut problem);
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+// The relations at `rels` on arbitrary values of one type.
+fn domain(c: &mut Cx, q: &Image, r: &Order, rels: &[u64], ty: u64, laws: usize, before: &[u64], problem: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let mut inputs: Vec<u64> = vec_new();
+    for i in 0usize..before.len() { append(&mut inputs,before[i]); }
+    for i in 0usize..3 { let v = lcmp_sym::arbitrary(&mut c,&q,ty)?; append(&mut inputs,v); }
+    c.coordinates = c.inputs;
+    let n = before.len();
+    let mut roots: Vec<usize> = vec_new();
+    for i in 0usize..rels.len() {
+        let rel = rels[i] as usize;
+        let xy = holds(&mut c,&q,&r,rel,n,&inputs,inputs[n],inputs[n+1])?;
+        for j in 0usize..roots.len() {
+            if roots[j] != xy { continue; }
+            put(&mut problem,b"duplicate Pareto objectives ");
+            core_types::put_name(&q,get(&q,function(&q,r.relations[rels[j] as usize+1]),FUNC_NAME),&mut problem);
+            put(&mut problem,b" and ");
+            core_types::put_name(&q,get(&q,function(&q,r.relations[rel+1]),FUNC_NAME),&mut problem);
+            put(&mut problem,b" agree on every input and outcome pair");
+            return Some(false);
+        }
+        core_types::append_index(&mut roots,xy);
+        if laws == NONE { continue; }
+        let good = one(&mut c,&q,&r,rel,laws,n,&inputs,xy,&mut problem)?;
+        if !good { return Some(false); }
+    }
+    Some(true)
+}
+
+fn all(c: &mut Cx, q: &Image, r: &Order, entry: u64, laws: usize, problem: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let mut before: Vec<u64> = vec_new();
+    for i in 0usize..len(&q,get(&q,entry,FUNC_PARAMS)) {
+        let v = lcmp_sym::arbitrary(&mut c,&q,local_type(&q,entry,i))?;
+        append(&mut before,v);
+    }
+    let mut results: Vec<u64> = vec_new();
+    for i in 0usize..r.relations.len()/RELATION { if r.relations[i*RELATION] == 0 { append(&mut results,(i*RELATION) as u64); } }
+    if results.len() > 0 {
+        let good = domain(&mut c,&q,&r,&results,get(&q,entry,FUNC_RET),laws,&before,&mut problem)?;
+        if !good { return Some(false); }
+    }
+    if laws == NONE { return Some(true); }
+    for i in 0usize..r.relations.len()/RELATION {
+        let what = r.relations[i*RELATION];
+        if what == 0 { continue; }
+        let single = [(i*RELATION) as u64];
+        let good = domain(&mut c,&q,&r,&single,local_type(&q,entry,(what-1) as usize),laws,&before,&mut problem)?;
+        if !good { return Some(false); }
+    }
+    Some(true)
+}
+
+// The evidence as a node of `d`, null if there is nothing to check. NONE of
+// cert_value is a refusal with its text.
+pub fn check(q: &Image, r: &Order, original: usize, laws: usize, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut results = 0usize;
+    for i in 0usize..r.relations.len()/RELATION { if r.relations[i*RELATION] == 0 { results += 1; } }
+    if laws == NONE && results < 2 { return cert_value::null(&mut d); }
+    let mut c = lcmp_sym::context();
+    let done = all(&mut c,&q,&r,function(&q,original as u64),laws,&mut problem);
+    match done {
+        Some(good) => { if !good { return cert_value::NONE; } },
+        None => { unsupported(&mut problem); return cert_value::NONE; },
+    }
+    let node = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,node,b"domain",b"all");
+    cert_value::put_integer(&mut d,node,b"distinct_result_relations",results as i64);
+    cert_value::put_integer(&mut d,node,b"decision_nodes",bdd::nodes(&c.b) as i64);
+    node
+}

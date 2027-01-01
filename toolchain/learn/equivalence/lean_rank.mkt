@@ -1,0 +1,347 @@
+// A loop ranking function is a proposal. The comparison theorem still
+// has to establish the invariant and strict descent on every backedge.
+use lean_layout::Layout;
+use lean_terms::uint;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::bytes::equal;
+
+pub struct Rank { pub condition: Vec<u8>, pub measure: Vec<u8> }
+
+// Layout lists are sorted by local number.
+fn contains(ids: &[usize], id: usize) -> bool {
+    let mut lo = 0usize;
+    let mut hi = ids.len();
+    while lo < hi {
+        let mid = lo+(hi-lo)/2;
+        if ids[mid] == id { return true; }
+        if ids[mid] < id { lo = mid+1; } else { hi = mid; }
+    }
+    false
+}
+
+fn visible(layout: &Layout, id: usize) -> bool {
+    contains(&layout.captures,id) || contains(&layout.carried,id)
+}
+
+// Return the unwrapped SpecKind. A missing decreases clause has no kind.
+fn strip(d: &[u8], node: usize) -> usize {
+    let mut p = node;
+    while p < d.len() {
+        let kind = field(&d,p,b"kind");
+        let lifted = field(&d,kind,b"Lift");
+        if lifted < d.len() { p = lifted; }
+        else {
+            let inner = field(&d,kind,b"Coerce");
+            if inner == d.len() { return kind; }
+            p = inner;
+        }
+    }
+    d.len()
+}
+
+// For != only, the first measure can disambiguate a countdown. Either
+// the variable itself or a subtraction starting with it is sufficient.
+fn countdown(d: &[u8], first: usize, id: usize) -> bool {
+    let k = strip(&d,first);
+    if uint(&d,field(&d,k,b"Local")) == Some(id) { return true; }
+    let pair = field(&d,k,b"Binary");
+    if !is_value(&d,item(&d,pair,0),b"\"Sub\"") { return false; }
+    let left = strip(&d,item(&d,pair,1));
+    uint(&d,field(&d,left,b"Local")) == Some(id)
+}
+
+// Mathematical literals have no machine width. Normalize the parsed
+// decimal sign and leading zeroes before writing any digits into Lean.
+fn literal(out: &mut Writer, d: &[u8], pos: usize) -> Option<()> uses alloc {
+    if pos >= d.len() || d[pos] != 34 { return None; }
+    let q = std::json::end(&d,pos);
+    if q <= pos+2 || q > d.len() || d[q-1] != 34 { return None; }
+    let mut start = pos+1;
+    let negative = d[start] == 45;
+    if negative || d[start] == 43 { start += 1; }
+    if start == q-1 { return None; }
+    for i in start..q-1 {
+        if d[i] < 48 || d[i] > 57 { return None; }
+    }
+    while start+1 < q-1 && d[start] == 48 { start += 1; }
+    put(&mut out,b"(");
+    if negative && d[start] != 48 { put(&mut out,b"-"); }
+    put(&mut out,&d[start..q-1]);
+    put(&mut out,b" : Int)");
+    Some(())
+}
+
+fn local(out: &mut Writer, d: &[u8], node: usize, pos: usize, layout: &Layout) -> Option<()> uses alloc {
+    let id = uint(&d,pos)?;
+    if !visible(&layout,id) { return None; }
+    // For a Lift use the type immediately under the lift, even when
+    // the identity of the local was recovered through more coercions.
+    let inner = field(&d,field(&d,node,b"kind"),b"Lift");
+    let typed = if inner < d.len() { inner } else { node };
+    let ty = field(&d,typed,b"ty");
+    let t = core_integer::integer(&d,field(&d,ty,b"Int"))?;
+    if t.signed { put(&mut out,b"(v"); } else { put(&mut out,b"(Int.ofNat v"); }
+    number(&mut out,id as u64);
+    if t.signed { put(&mut out,b".toInt)"); } else { put(&mut out,b".toNat)"); }
+    Some(())
+}
+
+// Pending right operands and closing parentheses replace recursive
+// descent. This needs space proportional to the nesting of the measure.
+#[derive(Copy)]
+struct Pending { right: usize, op: usize }
+
+fn measure(out: &mut Writer, d: &[u8], first: usize, layout: &Layout) -> Option<()> uses alloc {
+    let mut stack: Vec<Pending> = vec_new();
+    let mut top = 0usize;
+    let mut node = first;
+    while true {
+        let k = strip(&d,node);
+        let pair = field(&d,k,b"Binary");
+        if pair < d.len() {
+            let op = item(&d,pair,0);
+            if !is_value(&d,op,b"\"Add\"") && !is_value(&d,op,b"\"Sub\"")
+                && !is_value(&d,op,b"\"Mul\"") { return None; }
+            let pending = Pending { right: item(&d,pair,2), op: op };
+            if top == stack.len() {
+                if !vec_try_reserve(&mut stack,1) { return None; }
+                vec_push(&mut stack,pending);
+            } else { stack[top] = pending; }
+            top += 1;
+            put(&mut out,b"(");
+            node = item(&d,pair,1);
+            continue;
+        }
+        let id = field(&d,k,b"Local");
+        if id < d.len() { local(&mut out,&d,node,id,&layout)?; }
+        else { literal(&mut out,&d,field(&d,k,b"Int"))?; }
+        while top != 0 && stack[top-1].op == d.len() {
+            put(&mut out,b")");
+            top -= 1;
+        }
+        if top == 0 { break; }
+        let parent = stack[top-1];
+        if is_value(&d,parent.op,b"\"Add\"") { put(&mut out,b" + "); }
+        else if is_value(&d,parent.op,b"\"Sub\"") { put(&mut out,b" - "); }
+        else { put(&mut out,b" * "); }
+        node = parent.right;
+        stack[top-1] = Pending { right: d.len(), op: d.len() };
+    }
+    Some(())
+}
+
+fn result_terms(inv: &mut Writer, rank: &mut Writer) -> Option<Rank> uses alloc {
+    let condition = std::byte_writer::take(&mut inv)?;
+    let text = std::byte_writer::take(&mut rank)?;
+    Some(Rank { condition: condition, measure: text })
+}
+
+fn fallback(d: &[u8], first: usize, layout: &Layout) -> Option<Rank> uses alloc {
+    let mut inv = writer();
+    let mut rank = writer();
+    let mut out = writer();
+    if first < d.len() && measure(&mut out,&d,first,&layout) == Some(()) {
+        let term = finish(out)?;
+        put(&mut inv,b"(0 : Int) ≤ ");
+        put(&mut inv,&term);
+        put(&mut rank,b"Int.toNat ");
+        put(&mut rank,&term);
+    } else {
+        put(&mut inv,b"True");
+        put(&mut rank,b"0");
+    }
+    result_terms(&mut inv,&mut rank)
+}
+
+fn counter(x: &[u8], bound: &[u8], down: bool, ne: bool, inclusive: bool) -> Option<Rank> uses alloc {
+    let mut inv = writer();
+    let mut rank = writer();
+    if down {
+        put(&mut rank,&x);
+        put(&mut rank,b".toNat");
+        if ne {
+            put(&mut inv,&bound);
+            put(&mut inv,b" ≤ ");
+            put(&mut inv,&x);
+        } else { put(&mut inv,b"True"); }
+    } else {
+        put(&mut rank,b"(~~~");
+        put(&mut rank,&x);
+        put(&mut rank,b").toNat");
+        if inclusive { put(&mut inv,b"True"); }
+        else {
+            put(&mut inv,&x);
+            put(&mut inv,b" ≤ ");
+            put(&mut inv,&bound);
+        }
+    }
+    result_terms(&mut inv,&mut rank)
+}
+
+fn copied(d: &[u8], pos: usize) -> usize {
+    match uint(&d,field(&d,pos,b"Copy")) { Some(id) => id, None => usize::MAX, }
+}
+
+// Search the loop head backwards. Prefer a carried left operand when
+// both sides qualify. Body temporaries cannot be bounds at this cut.
+pub fn induction(d: &[u8], f: usize, stmt: usize, layout: &Layout) -> Option<Rank> uses alloc {
+    let lp = field(&d,field(&d,stmt,b"kind"),b"While");
+    let first = item(&d,field(&d,lp,b"decreases"),0);
+    let head = std::json_value::array_offsets(&d,field(&d,lp,b"head"))?;
+    let locals = field(&d,f,b"locals");
+    let mut i = head.len();
+    while i > 0 {
+        i -= 1;
+        let decl = field(&d,field(&d,head[i],b"kind"),b"Let");
+        let pair = field(&d,field(&d,decl,b"rv"),b"Binary");
+        if pair == d.len() { continue; }
+        let op = field(&d,pair,b"op");
+        let ne = is_value(&d,op,b"\"Ne\"");
+        let ge = is_value(&d,op,b"\"Ge\"");
+        let greater = ge || is_value(&d,op,b"\"Gt\"");
+        let inclusive = ge || is_value(&d,op,b"\"Le\"");
+        if !ne && !greater && !inclusive && !is_value(&d,op,b"\"Lt\"") { continue; }
+        let lhs = field(&d,pair,b"lhs");
+        let rhs = field(&d,pair,b"rhs");
+        let left = copied(&d,lhs);
+        let reverse = !contains(&layout.carried,left);
+        let id = if reverse { copied(&d,rhs) } else { left };
+        if reverse && !contains(&layout.carried,id) { continue; }
+        let other = if reverse { lhs } else { rhs };
+        let local_id = copied(&d,other);
+        if local_id != usize::MAX && !visible(&layout,local_id) { continue; }
+        let slot = item(&d,locals,id);
+        if slot == d.len() { return None; }
+        let machine = field(&d,field(&d,slot,b"ty"),b"Int");
+        if machine == d.len() { continue; }
+        let ty = core_integer::integer(&d,machine)?;
+        if ty.signed { continue; }
+        let x = lean_layout::var(id)?;
+        let bound = lean_expr::operand(&d,other)?;
+        let down = if ne { countdown(&d,first,id) } else { greater != reverse };
+        return counter(&x,&bound,down,ne,inclusive);
+    }
+    fallback(&d,first,&layout)
+}
+
+// These Core fragments isolate the proposal from the later proof. Use
+// real layout discovery so captures, carried slots and temporaries are
+// determined by executable occurrences only.
+fn proposal(signed: bool, head: &[u8], measures: &[u8]) -> Option<Rank> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"body\":[{\"kind\":{\"While\":{\"body\":[{\"kind\":{\"Assign\":{\"place\":{\"local\":0,\"proj\":[]},\"src\":{\"Copy\":0}}}}],\"cond\":{\"Copy\":1},\"decreases\":[");
+    put(&mut out,&measures);
+    put(&mut out,b"],\"head\":[");
+    put(&mut out,&head);
+    put(&mut out,b"],\"invariants\":[]}}}],\"locals\":[{\"ty\":{\"Int\":");
+    if signed { put(&mut out,b"\"I8\""); } else { put(&mut out,b"\"U8\""); }
+    put(&mut out,b"}},{\"ty\":\"Bool\"},{\"ty\":{\"Int\":\"U8\"}},{\"ty\":{\"Int\":\"U8\"}},{\"ty\":\"Bool\"}],\"params\":[{\"local\":0,\"mode\":\"RefMut\"}]}");
+    let d = finish(out)?;
+    let stmt = item(&d,field(&d,0,b"body"),0);
+    let layout = lean_layout::read(&d,0,stmt)?;
+    induction(&d,0,stmt,&layout)
+}
+
+fn comparison(op: &[u8], reverse: bool, bound: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"kind\":{\"Let\":{\"dst\":1,\"rv\":{\"Binary\":{\"lhs\":");
+    if reverse { put(&mut out,&bound); } else { put(&mut out,b"{\"Copy\":0}"); }
+    put(&mut out,b",\"op\":\"");
+    put(&mut out,&op);
+    put(&mut out,b"\",\"rhs\":");
+    if reverse { put(&mut out,b"{\"Copy\":0}"); } else { put(&mut out,&bound); }
+    put(&mut out,b"}}}}}");
+    finish(out)
+}
+
+fn check(rank: &Rank, inv: &[u8], text: &[u8]) {
+    assert equal(&rank.condition,&inv);
+    assert equal(&rank.measure,&text);
+}
+
+fn directional() -> Option<()> uses alloc {
+    let signed = comparison(b"Gt",false,b"{\"Const\":{\"Int\":{\"ty\":\"I8\",\"value\":\"0\"}}}")?;
+    let math = b"{\"kind\":{\"Binary\":[\"Add\",{\"kind\":{\"Binary\":[\"Mul\",{\"kind\":{\"Lift\":{\"kind\":{\"Local\":0},\"ty\":{\"Int\":\"I8\"}}},\"ty\":\"MathInt\"},{\"kind\":{\"Int\":\"2\"},\"ty\":\"MathInt\"}]},\"ty\":\"MathInt\"},{\"kind\":{\"Int\":\"1\"},\"ty\":\"MathInt\"}]},\"ty\":\"MathInt\"}";
+    let a = proposal(true,&signed,&math)?;
+    check(&a,b"(0 : Int) ≤ (((v0.toInt) * (2 : Int)) + (1 : Int))",b"Int.toNat (((v0.toInt) * (2 : Int)) + (1 : Int))");
+    let ne = comparison(b"Ne",false,b"{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"0\"}}}")?;
+    let diff = b"{\"kind\":{\"Binary\":[\"Sub\",{\"kind\":{\"Lift\":{\"kind\":{\"Local\":0},\"ty\":{\"Int\":\"U8\"}}},\"ty\":\"MathInt\"},{\"kind\":{\"Int\":\"0\"},\"ty\":\"MathInt\"}]},\"ty\":\"MathInt\"}";
+    let b = proposal(false,&ne,&diff)?;
+    check(&b,b"(0 : BitVec 8) ≤ v0",b"v0.toNat");
+    let simple = b"{\"kind\":{\"Lift\":{\"kind\":{\"Coerce\":{\"kind\":{\"Local\":0},\"ty\":{\"Int\":\"U8\"}}},\"ty\":{\"Int\":\"U8\"}}},\"ty\":\"MathInt\"}";
+    let c = proposal(false,&ne,&simple)?;
+    check(&c,b"(0 : BitVec 8) ≤ v0",b"v0.toNat");
+    let up = comparison(b"Ne",true,b"{\"Copy\":2}")?;
+    let d = proposal(false,&up,b"{\"kind\":{\"Local\":2},\"ty\":{\"Int\":\"U8\"}}")?;
+    check(&d,b"v0 ≤ v2",b"(~~~v0).toNat");
+    Some(())
+}
+
+#[test]
+fn signed_decreases_uses_lifted_math_and_unsigned_ne_uses_the_direction() uses alloc {
+    assert directional() == Some(());
+}
+
+fn guards() -> Option<()> uses alloc {
+    let bound = b"{\"Copy\":2}";
+    let lt = comparison(b"Lt",false,&bound)?;
+    let gt = comparison(b"Gt",true,&bound)?;
+    let le = comparison(b"Le",false,&bound)?;
+    let ge = comparison(b"Ge",false,&bound)?;
+    let a = proposal(false,&lt,b"")?;
+    let b = proposal(false,&gt,b"")?;
+    let c = proposal(false,&le,b"")?;
+    let d = proposal(false,&ge,b"")?;
+    check(&a,b"v0 ≤ v2",b"(~~~v0).toNat");
+    check(&b,b"v0 ≤ v2",b"(~~~v0).toNat");
+    check(&c,b"True",b"(~~~v0).toNat");
+    check(&d,b"True",b"v0.toNat");
+    let mut out = writer();
+    put(&mut out,b"{\"kind\":{\"Let\":{\"dst\":4,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":0},\"op\":\"Ge\",\"rhs\":{\"Copy\":2}}}}}},");
+    put(&mut out,&lt);
+    let two = finish(out)?;
+    let e = proposal(false,&two,b"")?;
+    check(&e,b"v0 ≤ v2",b"(~~~v0).toNat");
+    let fresh = b"{\"kind\":{\"Let\":{\"dst\":3,\"rv\":{\"Use\":{\"Copy\":2}}}}},{\"kind\":{\"Let\":{\"dst\":1,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":0},\"op\":\"Lt\",\"rhs\":{\"Copy\":3}}}}}}";
+    let f = proposal(false,&fresh,b"")?;
+    check(&f,b"True",b"0");
+    let moved = comparison(b"Lt",false,b"{\"Move\":2}")?;
+    let bad = proposal(false,&moved,b"");
+    match bad { Some(_) => { return None; }, None => {}, }
+    Some(())
+}
+
+#[test]
+fn reversed_guards_inclusive_bounds_and_head_order() uses alloc {
+    assert guards() == Some(());
+}
+
+fn alternatives() -> Option<()> uses alloc {
+    let eq = comparison(b"Eq",false,b"{\"Copy\":2}")?;
+    let numeric = b"{\"kind\":{\"Binary\":[\"Sub\",{\"kind\":{\"Lift\":{\"kind\":{\"Local\":2},\"ty\":{\"Int\":\"U8\"}}},\"ty\":\"MathInt\"},{\"kind\":{\"Int\":\"-340282366920938463463374607431768211457\"},\"ty\":\"MathInt\"}]},\"ty\":\"MathInt\"}";
+    let a = proposal(false,&eq,&numeric)?;
+    check(&a,b"(0 : Int) ≤ ((Int.ofNat v2.toNat) - (-340282366920938463463374607431768211457 : Int))",
+        b"Int.toNat ((Int.ofNat v2.toNat) - (-340282366920938463463374607431768211457 : Int))");
+    let b = proposal(false,&eq,b"{\"kind\":{\"Int\":\"-000\"},\"ty\":\"MathInt\"}")?;
+    check(&b,b"(0 : Int) ≤ (0 : Int)",b"Int.toNat (0 : Int)");
+    let c = proposal(false,&eq,b"{\"kind\":{\"Int\":\"1) #check False\"},\"ty\":\"MathInt\"}")?;
+    check(&c,b"True",b"0");
+    let d = proposal(false,&eq,b"{\"kind\":{\"Local\":3},\"ty\":{\"Int\":\"U8\"}}")?;
+    check(&d,b"True",b"0");
+    let unsupported = b"{\"kind\":{\"Binary\":[\"Div\",{\"kind\":{\"Int\":\"4\"},\"ty\":\"MathInt\"},{\"kind\":{\"Int\":\"2\"},\"ty\":\"MathInt\"}]},\"ty\":\"MathInt\"},{\"kind\":{\"Int\":\"2\"},\"ty\":\"MathInt\"}";
+    let e = proposal(false,&eq,&unsupported)?;
+    check(&e,b"True",b"0");
+    Some(())
+}
+
+#[test]
+fn only_the_first_supported_measure_can_supply_a_fallback() uses alloc {
+    assert alternatives() == Some(());
+}

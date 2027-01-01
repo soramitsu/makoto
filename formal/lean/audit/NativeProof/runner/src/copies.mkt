@@ -1,0 +1,91 @@
+// Copies of a production module with the changes that lowering/KEY.json
+// reviews. The compiled observers of listing.sh put them into one program.
+use std::bytes::find;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_string::decode;
+use std::json_text::compact;
+use std::source_text::replace_unique;
+
+fn input(path: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    match read(&path, 16777216) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn text(s: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let stop = end(&s, p);
+    if stop <= p || stop > s.len() {
+        return None;
+    }
+    let value = decode(&s[p..stop])?;
+    if value.len() == 0 {
+        return None;
+    }
+    Some(value)
+}
+
+// The changes are the rules and then the refusals that say so. One whose
+// text is not in the module belongs to another module of the same list, and
+// one whose text occurs twice is an error. `wanted` 0 only counts.
+fn change(wanted: usize) -> Option<bool>
+    uses fs, alloc, io
+{
+    let raw = input(b"changes")?;
+    let s = compact(&raw)?;
+    let body = input(b"module")?;
+    let mut seen = 0usize;
+    for pass in 0usize..2 {
+        let list = if pass == 0 { field(&s, 0, b"rules") } else { field(&s, 0, b"refusals") };
+        for j in 0usize..129 {
+            let entry = item(&s, list, j);
+            if entry >= s.len() {
+                break;
+            }
+            if j == 128 {
+                return None;
+            }
+            if pass == 1 && !is_value(&s, field(&s, entry, b"compiled"), b"true") {
+                continue;
+            }
+            let before = text(&s, field(&s, entry, b"original"))?;
+            if find(&body, &before, 0) >= body.len() {
+                continue;
+            }
+            if seen >= 128 {
+                return None;
+            }
+            seen += 1;
+            let after = text(&s, field(&s, entry, b"changed"))?;
+            let changed = replace_unique(&body, &before, &after)?;
+            if seen == wanted {
+                print_bytes(&changed);
+                return Some(true);
+            }
+        }
+    }
+    if wanted > 0 {
+        return None;
+    }
+    print_uint(seen as u64);
+    println();
+    Some(true)
+}
+
+pub fn changed_copy(wanted: usize) -> bool {
+    if wanted > 128 {
+        return false;
+    }
+    match change(wanted) {
+        Some(true) => true,
+        _ => false,
+    }
+}

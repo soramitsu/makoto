@@ -39,7 +39,7 @@ theorem sound (p : Program) (height depth gas id aid pid gid : Nat)
         called xs dimensions ok
 
 /-- The concrete release resource configuration and an evaluator height
-covering every typed trace within the Rust step bound. -/
+covering every typed trace within the step bound of the driver. -/
 def defaultCheck (p : Program) (id : Nat) (rows : List (List Coeff)) (ws : List Weight) : Option Bool :=
   check p (2*RuntimeEntry.maxSteps+1) RuntimeEntry.maxDepth RuntimeEntry.maxSteps id rows ws
 

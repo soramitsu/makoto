@@ -28,7 +28,7 @@ and the first and last pages of each binary16 sweep without a Sail build.
 
 ```sh
 d=formal/native/reconciliation
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/simd_trials/test.sh"
 sh "$d/vector_extra/test.sh"
 sh "$d/vector_selectors/test.sh"

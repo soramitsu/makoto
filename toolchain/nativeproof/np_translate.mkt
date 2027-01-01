@@ -30,6 +30,7 @@ use np_cert::LIFTED_PRODUCTS;
 use np_cert::POINTWISE_STORE;
 use np_cert::POLYNOMIAL;
 use np_cert::PREDICATE_FACTS;
+use np_cert::PRUNED;
 use np_cert::READ_CHAIN;
 use np_cert::RECURSIVE;
 use np_cert::RECURSIVE_CORE;
@@ -38,6 +39,7 @@ use np_cert::RELATIONAL;
 use np_cert::SLICED;
 use np_cert::SPARSE;
 use np_cert::THIN;
+use np_cert::TREE;
 use np_compute::Rules;
 use np_compute::compute;
 use np_goal::Goal;
@@ -157,6 +159,15 @@ fn prepare(r: &Rules, code: u64, g: &mut Goal, t: &mut Terms) -> u64 uses alloc 
         let most = if code == THIN { 4usize } else { 14usize };
         return step(np_premises::select(&mut g,most,most,&mut t));
     }
+    unselected(code,&mut g,&mut t)
+}
+
+// A translation with steps, prefixes or goals of its own cannot be used
+// inside of another one, which has no place for them.
+fn unselected(code: u64, g: &mut Goal, t: &mut Terms) -> u64 uses alloc {
+    if code == TREE { fail(&mut g,b"a derivation tree requires its proof steps",&mut t); return REFUSED; }
+    if code == PRUNED { fail(&mut g,b"prefix derivation requires explicit prefix selections",&mut t); return REFUSED; }
+    if np_cert::is_composite(code) { fail(&mut g,b"a component derivation requires its leaf selections",&mut t); return REFUSED; }
     fail(&mut g,b"this checker has no rules for the translation",&mut t);
     REFUSED
 }
@@ -221,6 +232,7 @@ fn finish(r: &Rules, g: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses a
         let mut own = copy_goal(&g);
         return matrices(&r,FOCUSED,&mut own,&mut out,&mut t);
     }
+    let before = branch_count(&out);
     let mut pending: Vec<u64> = vec_new();
     push(&mut pending,g.claim);
     let mut count = 0usize;
@@ -234,7 +246,7 @@ fn finish(r: &Rules, g: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses a
         let state = np_recursive::part(&r,&mut part,&mut out,&mut t);
         if state == np_recursive::REFUSED { return false; }
         if state == np_recursive::LEFT { if !matrices(&r,FOCUSED,&mut part,&mut out,&mut t) { return false; } }
-        if branch_count(&out) > 128 { return refuse(&mut out,b"native proof limit: recursive equality branches",&mut t); }
+        if branch_count(&out)-before > 128 { return refuse(&mut out,b"native proof limit: recursive equality branches",&mut t); }
     }
     true
 }
@@ -246,7 +258,11 @@ fn recursive(r: &Rules, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool
     let state = np_recursive::start(&r,&mut g,&mut out,&mut t);
     if state != np_recursive::LEFT { return state == np_recursive::DONE; }
     let mut own = no_branches();
-    if finish(&r,&g,&mut own,&mut t) { add_branches(&mut out,&own); return true; }
+    if finish(&r,&g,&mut own,&mut t) {
+        add_branches(&mut out,&own);
+        if out.note == 0 { out.note = own.note; }
+        return true;
+    }
     // Only a refused scope gets another try, with binders of its own for the
     // same predicate.
     let mut claim = 0u64;

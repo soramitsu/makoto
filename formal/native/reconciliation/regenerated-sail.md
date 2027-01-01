@@ -94,7 +94,7 @@ Use the [recording guide](regenerated-run.md) for the raw native runs.
 
 ```sh
 d=formal/native/reconciliation
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/regenerated_archive.sh" --packet "$packet"
 PYTHON="$py" sh "$d/regenerated_archive.sh" --packet "$packet" \
   --reextract --recordings "$recordings"
@@ -141,7 +141,7 @@ opam switch create arm ocaml-base-compiler.5.2.1 -y
 opam switch import --switch=arm "$packet/toolchain/arm.export" -y
 op="$OPAMROOT/arm"
 build="$work/build"
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/regenerate_sail.sh" --arm "$new" \
   --release "$releases/sail-0.19.tbz" --sail "$op/bin/sail" \
   --plugins "$op/share/libsail/plugins" --z3 "$solver" --out "$build"
@@ -199,7 +199,7 @@ sh "$d/regenerated_handlers.sh" --bundle "$bundle" --new "$new" \
   --old --model "$work/archived.c" --out "$work/handler-old.json"
 sh "$d/regenerated_handlers.sh" --bundle "$bundle" --new "$new" \
   --model "$c" --out "$work/handler-new.json"
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/regenerated_projection.sh" --old "$old" --new "$new" \
   --snapshot "$snapshot" --model "$c" --library "$build/lib" --bundle "$bundle" --complete \
   --step-inputs "$packet/arm64/replay" \

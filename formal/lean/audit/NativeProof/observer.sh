@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Compile observers into copies of the production lowerer. Makoto stages both
 # sides of each comparison and the Lean kernel or interpreter checks the
-# generated cases. scalar_dag still observes the Rust lowerer.
+# generated cases.
 set -euo pipefail
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 formal=$(CDPATH='' cd "$here/../.." && pwd -P)
 root=$(CDPATH='' cd "$formal/../.." && pwd -P)
-native=$root/crates/kamotsu/src/native_proof
 lowerer=$root/toolchain/nativeproof/np_lower.mkt
 data=$here/observer
 
@@ -55,20 +54,8 @@ work=$tmp
 . "$here/production/tools.sh"
 cd "$formal"
 export LEAN_PATH=${LEAN_PATH:-$formal/.lake/build/lib/lean}
-source=$tmp/observer.rs
 records=$tmp/records
 audit() { "$OBSERVER_AUDIT" "$@"; }
-# scalar_dag still compiles Rust.
-rust() {
-    (cd "$root" && cargo build --locked --offline -p ukehi --message-format=json) > "$tmp/cargo.jsonl"
-    ln -s "$native" "$tmp/native"
-    cp "$native/lower.rs" "$tmp/original"
-    lower=$tmp/original
-}
-observe() {
-    sh "$here/interpreter_driver.sh" --ukehi "$tmp/cargo.jsonl" "$source" "$tmp/observe"
-    "$tmp/observe" > "$records"
-}
 # copies COUNT SOURCE: copy 0 has the text of SOURCE and every other copy one
 # edit of observer/$key.json.
 copies() {
@@ -96,25 +83,54 @@ run() {
 }
 case "$key" in
     scalar_dag)
-        rust
         controls=$data/scalar_dag.json
         target=$tmp/ScalarSource.lean
         cp "$data/scalar_dag.lean.in" "$target"
+        copies 10 "$lowerer"
+        set --
         for i in 0 1 2 3 4; do
-            audit symbolic "$lower" "$controls" "$i" "$here/scalar_dag.rs" 0 > "$source"
-            rustc --edition=2021 -Dwarnings "$source" -o "$tmp/symbolic"
-            "$tmp/symbolic" > "$tmp/$i.table"
+            audit symbolic "$tmp/lower_$i.mkt" "$here/production/lower/symbolic.mkt.in" > "$tmp/symbolic_$i.mkt"
+            set -- "$@" "symbolic_$i=$tmp/symbolic_$i"
+        done
+        cat > "$tmp/dispatch.mkt" <<'MAKOTO'
+use std::decimal::argument;
+fn run() -> Option<bool> uses env, alloc, io {
+    let n = argument(1,4)?;
+    if n == 0 { return Some(symbolic_0::dispatches()); }
+    if n == 1 { return Some(symbolic_1::dispatches()); }
+    if n == 2 { return Some(symbolic_2::dispatches()); }
+    if n == 3 { return Some(symbolic_3::dispatches()); }
+    if n == 4 { return Some(symbolic_4::dispatches()); }
+    None
+}
+MAKOTO
+        production_driver >> "$tmp/dispatch.mkt"
+        seed=$(production_seed)
+        MAKOTO_SEED=$seed sh "$here/production/build.sh" "$tmp/dispatch.mkt" "$tmp/symbolic" "$@" >&2
+        for i in 0 1 2 3 4; do
+            "$tmp/symbolic" "$i" > "$tmp/$i.table"
             if ((i)) && cmp -s "$tmp/0.table" "$tmp/$i.table"; then
                 echo "Unobserved symbolic dispatch change $i" >&2
                 exit 1
             fi
             audit dispatch "$tmp/$i.table" "$controls" "$i" >> "$target"
         done
-        audit symbolic "$lower" "$controls" 0 "$data/insert.rs.in" 2 >> "$target"
-        audit symbolic "$lower" "$controls" 5 "$data/insert.rs.in" 3 >> "$target"
+        audit gate-tags "$tmp/lower_0.mkt" "$data/insert.mkt.in" 0 >> "$target"
+        audit gate-tags "$tmp/lower_5.mkt" "$data/insert.mkt.in" 1 >> "$target"
         if ! "$write"; then diff -u "$here/ScalarSource.lean" "$target"; fi
-        audit concrete "$lower" "$data/scalar_forms.json" "$controls" "$here/scalar_runtime.rs" > "$source"
-        observe
+        audit scalar-forms "$lowerer" "$data/scalar_forms.json"
+        {
+            echo 'fn run() -> Option<bool> uses alloc, io {'
+            echo '    let mut good = lower_0::agrees();'
+            for i in 1 2 3 4 5 6 7 8 9; do
+                echo "    if lower_$i::agrees() { eprint_bytes(b\"scalar change $i has the expected values\\n\"); good = false; }"
+            done
+            echo '    Some(good)'
+            echo '}'
+            production_driver
+        } > "$tmp/driver.mkt"
+        production_lowerers "$tmp/observe" 10 visitors scalars
+        "$tmp/observe"
         if "$write"; then cp "$target" "$here/ScalarSource.lean"; fi
         echo "Matched 540 symbolic dispatches, 100 concrete valuations and partially lowered list premises. Distinguished nine mutations." ;;
     boolean_traversal|direct_let)

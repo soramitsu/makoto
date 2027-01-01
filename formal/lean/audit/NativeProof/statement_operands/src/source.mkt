@@ -1,46 +1,155 @@
+// Read functions and constants from the source of the Makoto printer.
+use std::byte_fields::contains_word;
+use std::byte_fields::identifier;
+use std::byte_fields::line;
+use std::byte_fields::quoted;
+use std::byte_fields::split_words;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
 use std::bytes::copy;
 use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::template::render_one;
 
-fn indent(src: &[u8], end: usize) -> Option<usize> {
-    if end > src.len() { return None; }
-    let mut i = end;
-    while i > 0
-        invariant i <= end
-        decreases i
+pub fn compact(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
     {
-        if src[i-1] == 10 { break; }
-        if src[i-1] != 32 { return None; }
-        i = i-1;
+        let c = text[p];
+        if c == 47 && text.len()-p >= 2 && text[p+1] == 47 {
+            let stop = find(&text,b"\n",p+2);
+            if stop <= p { return None; }
+            p = stop;
+        } else if c == 34 {
+            let literal = quoted(&text,p,34,92)?;
+            put(&mut out,&text[p..literal.next]);
+            p = literal.next;
+        } else {
+            if !(c == 32 || (9 <= c && c <= 13)) { put(&mut out,&text[p..p+1]); }
+            p += 1;
+        }
     }
-    Some(end-i)
+    let normalized = finish(out)?;
+    if text.len() == 0 && normalized.len() > 0 { return None; }
+    Some(normalized)
 }
 
-pub fn block(src: &[u8], header: &[u8], nested: bool) -> Option<Vec<u8>> {
-    if src.len() <= header.len() { return None; }
-    let s = std::rust_tokens::unique_body(&src,&header)?;
-    if s.start < header.len() || !equal(&src[s.start-header.len()..s.start],&header) { return None; }
-    let spaces = indent(&src,s.start-header.len())?;
-    let closing = indent(&src,s.end)?;
-    if spaces != closing || nested != (spaces > 0) || closing > s.end-s.start ||
-        (s.next < src.len() && src[s.next] != 10) { return None; }
-    copy(&src[s.start..s.end-closing])
+pub fn function(src: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    let private = render_one(b"\nfn @0@(",&name)?;
+    let public = render_one(b"\npub fn @0@(",&name)?;
+    let own = occurrences(&src,&private);
+    let shown = occurrences(&src,&public);
+    if own > 1 || shown > 1 || own == shown { return None; }
+    let mut start = find(&src,&private,0);
+    if start >= src.len() {
+        start = find(&src,&public,0);
+        if start >= src.len() || src.len()-start < 5 { return None; }
+        start += 5;
+    } else { start += 1; }
+    let line = find(&src,b"\n",start);
+    if line >= src.len() || line <= start { return None; }
+    if src[line-1] == 125 { return compact(&src[start..line]); }
+    let stop = find(&src,b"\n}\n",line);
+    if stop < line || stop >= src.len() || src.len()-stop < 2 { return None; }
+    compact(&src[start..stop+2])
 }
 
-pub fn capture(src: &[u8], pattern: &[u8]) -> Option<Vec<u8>> {
-    if pattern.len() == 0 { return None; }
-    // Anchor the final delimiter at EOF. A body can itself contain the
-    // delimiter, for instance braces in a Rust record pattern.
-    let at = std::bytes::find(&pattern,b"@0@",0);
-    if at > pattern.len() || pattern.len()-at < 3 { return None; }
-    let suffix = pattern.len()-at-3;
-    if suffix > src.len() || at > src.len()-suffix ||
-        !equal(&src[0..at],&pattern[0..at]) ||
-        !equal(&src[src.len()-suffix..src.len()],&pattern[at+3..pattern.len()]) { return None; }
-    copy(&src[at..src.len()-suffix])
+pub fn declared(src: &[u8], name: &[u8], expected: &[u8]) -> Option<()> {
+    if name.len() == 0 { return None; }
+    let body = function(&src,&name)?;
+    if equal(&body,&expected) { Some(()) } else { None }
 }
 
-pub fn quoted_char(ch: &[u8]) -> Option<Vec<u8>> {
-    let chars = std::utf8::scalars(&ch)?;
-    if chars.len() != 1 { return None; }
-    std::json_string::encode(&ch)
+pub fn literal(text: &[u8]) -> Option<Vec<u8>> {
+    if text.len() < 3 || text[0] != 98 { return None; }
+    let data = std::json_string::decode(&text[1..text.len()])?;
+    std::json_string::encode(&data)
+}
+
+pub fn between(text: &[u8], head: &[u8], tail: &[u8]) -> Option<Vec<u8>> {
+    if head.len() > text.len() || tail.len() > text.len()-head.len() { return None; }
+    if !starts_with(&text,&head) || !equal(&text[text.len()-tail.len()..text.len()],&tail) { return None; }
+    copy(&text[head.len()..text.len()-tail.len()])
+}
+
+// One line of the table with the number of the kind that it adds. A line
+// that adds no kind is not counted.
+struct Entry { counted: bool, value: u64 }
+
+// The line has to name kind `k`, with a number above the last one. A u64
+// constant from the first kind up that is neither in the table nor a pattern
+// is refused.
+fn entry(text: &[u8], names: &[Vec<u8>], k: usize, floor: u64) -> Option<Entry> uses alloc {
+    let other = Entry { counted:false, value:0 };
+    if !starts_with(&text,b"pub const ") { return Some(other); }
+    let id = identifier(&text,10)?;
+    if id.start != 10 { return None; }
+    let name = copy(&text[10..id.end])?;
+    let tail = copy(&text[id.end..text.len()])?;
+    if starts_with(&tail,b": usize = ") { return Some(other); }
+    let spelled = between(&tail,b": u64 = ",b";")?;
+    let value = parse_u64(&spelled)?;
+    let named = k < names.len() && equal(&names[k],&name);
+    if k == 0 && !named { return Some(other); }
+    if k > 0 && value <= floor {
+        if contains_word(b"ADD SUB MUL DIV MOD EQ NE LT LE GT GE AND OR IMP IFF",&name) { return Some(other); }
+        return None;
+    }
+    if k == names.len() && contains_word(b"P_SOME P_NONE P_CTOR P_WILD",&name) { return Some(other); }
+    if !named { return None; }
+    Some(Entry { counted:true, value:value })
+}
+
+// The numbers of the term kinds, in the order of the table.
+pub fn kinds(src: &[u8]) -> Option<Kinds> {
+    if src.len() == 0 { return None; }
+    let names = split_words(b"VAR CONST HOLE CTOR SPECFN INT NAT TRUE FALSE BTRUE BFALSE UNIT TYPE APP INFIX NOT NEG BNOT FORALL EXISTS LET ITE DITE CITE CDITE MATCH PROJ STRUCT UPDATE LIST NONE")?;
+    let tags = split_words(b"Var Const Hole Ctor SpecFn Int Nat True False BTrue BFalse Unit Type App Infix Not Neg BNot Forall Exists Let Ite Dite CIte CDite Match Proj StructLit StructUpdate ListLit NoneLit")?;
+    if names.len() != 31 || tags.len() != 31 { return None; }
+    let mut values: Vec<u64> = vec_new();
+    let mut floor = 0u64;
+    let mut pos = 0usize;
+    while pos < src.len()
+        decreases src.len()-pos
+    {
+        let row = line(&src,pos)?;
+        pos = row.next;
+        let text = copy(&src[row.start..row.end])?;
+        let one = entry(&text,&names,values.len(),floor)?;
+        if !one.counted { continue; }
+        floor = one.value;
+        let room = vec_try_reserve(&mut values,1);
+        if !room { return None; }
+        vec_push(&mut values,floor);
+    }
+    if values.len() != 31 { return None; }
+    Some(Kinds { names:names, tags:tags, values:values })
+}
+
+pub fn number(kinds: &Kinds, name: &[u8]) -> Option<u64> {
+    if name.len() == 0 { return None; }
+    for i in 0usize..kinds.names.len() {
+        if i >= kinds.names.len() || i >= kinds.values.len() { return None; }
+        if equal(&kinds.names[i],&name) { return Some(kinds.values[i]); }
+    }
+    None
+}
+
+// The accessors of the term table and the three functions that write text.
+pub fn services(src: &[u8]) -> Option<()> {
+    if src.len() == 0 { return None; }
+    declared(&src,b"kind",b"fnkind(t:&Terms,a:u64)->u64{t.cells[aasusize]}")?;
+    declared(&src,b"count",b"fncount(t:&Terms,a:u64)->usize{t.cells[(aasusize)+1]asusize}")?;
+    declared(&src,b"arg",b"fnarg(t:&Terms,a:u64,i:usize)->u64{asserti<t.cells[(aasusize)+1]asusize;t.cells[(aasusize)+2+i]}")?;
+    declared(&src,b"cat",b"fncat(out:&mutVec<u8>,text:&[u8])usesalloc{letok=vec_try_reserve(&mutout,text.len());assertok;vec_extend_from_slice(&mutout,&text);}")?;
+    declared(&src,b"copy",b"fncopy(text:&[u8])->Vec<u8>usesalloc{letmutout:Vec<u8>=vec_new();cat(&mutout,&text);out}")?;
+    declared(&src,b"put",b"fnput(p:&mutPrinter,text:&[u8])usesalloc{cat(&mutp.out,&text);}")?;
+    declared(&src,b"put_name",b"fnput_name(p:&mutPrinter,t:&Terms,id:u64)usesalloc{leti=idasusize;cat(&mutp.out,&t.names.bytes[t.names.starts[i]..t.names.starts[i+1]]);}")
 }

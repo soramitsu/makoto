@@ -6,7 +6,7 @@
 # iroha_p2p. --native also runs the cases as native code, and --sanitize adds
 # AddressSanitizer and ThreadSanitizer on Apple ARM64.
 #
-# KAMOTSU names the prover (target/release/kamotsu), BIN the self-hosted tools
+# KAMOTSU names the prover (target/makoto/bin/kamotsu), BIN the self-hosted tools
 # (target/toolchain), PROOFS a program that libraries/studies/proofs.sh has
 # built, and PYTHON the interpreter of libraries/checkout.py.
 set -eu
@@ -38,8 +38,8 @@ work=$(CDPATH='' cd "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 # A build that finishes during the run must not replace the prover.
-tool=$work/kamotsu
-cp "${KAMOTSU:-$root/target/release/kamotsu}" "$tool"
+tool=$work/compiler/bin/kamotsu
+sh "$root/toolchain/maintainer/compiler.sh" "${KAMOTSU:-$root/target/makoto/bin/kamotsu}" "$work/compiler"
 chmod 555 "$tool"
 proofs=${PROOFS:-}
 if [ -z "$proofs" ]; then

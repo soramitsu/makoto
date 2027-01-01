@@ -1,0 +1,539 @@
+// Equivalence of two functions of one checked program.
+//
+// The caller has validated the program and proved its obligations. Fusion in
+// particular relies on the capacity proofs of the original loops. A proof
+// says how the equality was established, for which inputs and what was
+// compared, and running it again gives the same text. A refusal can mean a
+// real difference, an operation without support or an exhausted limit. None
+// of these is ever reported as equal.
+use cert_value::Doc;
+use core_ids::ENUMDEF_NAME;
+use core_ids::ENUMDEF_PAYLOADS;
+use core_ids::ENUMDEF_VARIANTS;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::FUNC_PARAMS;
+use core_ids::FUNC_REQUIRES;
+use core_ids::FUNC_RET;
+use core_ids::LOCALDECL_TY;
+use core_ids::PARAMMODE_GHOST;
+use core_ids::PARAMMODE_REFMUT;
+use core_ids::PARAM_LOCAL;
+use core_ids::PARAM_MODE;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_TYPES;
+use core_ids::QNAME_MODULE;
+use core_ids::TYPEDEF_ENUM;
+use core_ids::TY_ENUM;
+use core_ids::TY_VEC;
+use core_types::append;
+use core_types::put;
+use image::Image;
+use image::get;
+use image::len;
+use image::item;
+use image::tag;
+use image::payload;
+use lcmp_align::Stats;
+use lcmp_fusion::Fusion;
+use lcmp_loops::Loops;
+use lcmp_model::Heap;
+use lcmp_sym::Cx;
+
+// The order is that of the words in `modes`.
+pub const AUTO: usize = 0;
+pub const SYNTACTIC: usize = 1;
+pub const STRUCTURAL: usize = 2;
+pub const SCALAR: usize = 3;
+pub const CONTROL: usize = 4;
+pub const LOOP: usize = 5;
+pub const RETURN: usize = 6;
+pub const STATE: usize = 7;
+pub const OBSERVED: usize = 8;
+
+fn same_state() -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"equal return values and complete final values of all mutable arguments on every well-typed input");
+    out
+}
+
+fn count(d: &mut Doc, node: usize, name: &[u8], n: usize) uses alloc { cert_value::put_integer(&mut d,node,&name,n as i64); }
+
+fn function(p: &Image, id: usize) -> u64 { item(&p,get(&p,p.root,PROGRAM_FNS),id) }
+
+fn type_of(p: &Image, f: u64, i: usize) -> u64 {
+    let at = get(&p,item(&p,get(&p,f,FUNC_PARAMS),i),PARAM_LOCAL) as usize;
+    get(&p,item(&p,get(&p,f,FUNC_LOCALS),at),LOCALDECL_TY)
+}
+
+// Why two functions cannot be compared, or nothing.
+pub fn signature(h: &Heap, original: usize, candidate: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let fns = len(&h.q,get(&h.q,h.q.root,PROGRAM_FNS));
+    if original >= fns || candidate >= fns { put(&mut out,b"unknown Core function"); return out; }
+    let a = function(&h.q,original);
+    let b = function(&h.q,candidate);
+    let n = len(&h.q,get(&h.q,a,FUNC_PARAMS));
+    if len(&h.q,get(&h.q,a,FUNC_REQUIRES)) > 0 || len(&h.q,get(&h.q,b,FUNC_REQUIRES)) > 0 {
+        put(&mut out,b"general learning needs functions without preconditions");
+        return out;
+    }
+    if !lcmp_model::same_type(&h,get(&h.q,a,FUNC_RET),get(&h.q,b,FUNC_RET)) || n != len(&h.q,get(&h.q,b,FUNC_PARAMS)) {
+        put(&mut out,b"learning needs matching parameter and result types");
+        return out;
+    }
+    if n == 0 { put(&mut out,b"learning needs at least one input"); return out; }
+    for i in 0usize..n {
+        let mode = get(&h.q,item(&h.q,get(&h.q,b,FUNC_PARAMS),i),PARAM_MODE);
+        if get(&h.q,item(&h.q,get(&h.q,a,FUNC_PARAMS),i),PARAM_MODE) != mode || !lcmp_model::same_type(&h,type_of(&h.q,a,i),type_of(&h.q,b,i)) {
+            put(&mut out,b"learning needs matching parameter types and modes");
+            return out;
+        }
+        if mode == PARAMMODE_GHOST { put(&mut out,b"learning requires executable parameters"); return out; }
+    }
+    out
+}
+
+pub fn returns(p: &Image, id: usize) -> u64 { get(&p,function(&p,id),FUNC_RET) }
+
+/// Whether the function takes anything but values and shared references.
+pub fn lent(p: &Image, id: usize) -> bool {
+    let params = get(&p,function(&p,id),FUNC_PARAMS);
+    for i in 0usize..len(&p,params) {
+        let mode = get(&p,item(&p,params,i),PARAM_MODE);
+        if mode != core_ids::PARAMMODE_VALUE && mode != core_ids::PARAMMODE_REF { return true; }
+    }
+    false
+}
+
+// The positions of the parameters that the caller lends for writing.
+fn mutable(p: &Image, f: u64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let params = get(&p,f,FUNC_PARAMS);
+    for i in 0usize..len(&p,params) { if get(&p,item(&p,params,i),PARAM_MODE) == PARAMMODE_REFMUT { append(&mut out,i as u64); } }
+    out
+}
+
+fn positions(d: &mut Doc, node: usize, name: &[u8], list: &[u64]) uses alloc {
+    let array = cert_value::put_array(&mut d,node,&name);
+    for i in 0usize..list.len() {
+        let n = cert_value::integer(&mut d,list[i] as i64);
+        cert_value::push(&mut d,array,n);
+    }
+}
+
+// Vec<T> and Result<Vec<T>, AllocError> keep the format of vectors, also
+// when the entry returns its input without an allocation.
+fn vector(p: &Image, t: u64) -> bool {
+    if tag(&p,t) == TY_VEC { return true; }
+    if tag(&p,t) != TY_ENUM { return false; }
+    let def = item(&p,get(&p,p.root,PROGRAM_TYPES),payload(&p,t) as usize);
+    if tag(&p,def) != TYPEDEF_ENUM { return false; }
+    let e = payload(&p,def);
+    let names = get(&p,e,ENUMDEF_VARIANTS);
+    let payloads = get(&p,e,ENUMDEF_PAYLOADS);
+    if !image::is_text(&p,get(&p,get(&p,e,ENUMDEF_NAME),QNAME_MODULE),b"prelude") || len(&p,names) != 2 || len(&p,payloads) == 0 { return false; }
+    let good = item(&p,payloads,0);
+    image::is_text(&p,item(&p,names,0),b"Ok") && image::is_text(&p,item(&p,names,1),b"Err") && len(&p,good) == 1 && tag(&p,item(&p,good,0)) == TY_VEC
+}
+
+fn report(d: &mut Doc, method: &[u8], scope: &[u8]) -> usize uses alloc {
+    let node = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,node,b"method",&method);
+    cert_value::put_text(&mut d,node,b"status",b"proved");
+    cert_value::put_text(&mut d,node,b"domain",b"all");
+    cert_value::put_text(&mut d,node,b"scope",&scope);
+    node
+}
+
+fn same_text(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && std::byte_index::compare(&a,&b) == 0 }
+
+// The same executable Core, with every branch and all of its effects.
+fn identity(h: &mut Heap, original: usize, candidate: usize, stateful: bool, d: &mut Doc) -> Option<usize> uses alloc {
+    let returned = get(&h.q,function(&h.q,original),FUNC_RET);
+    let plain = !vector(&h.q,returned) && leval_pure::pure(&h.q,original) && leval_pure::pure(&h.q,candidate);
+    let mut format: Vec<u8> = vec_new();
+    if stateful || plain {
+        if !leval_pure::pure(&h.q,original) || !leval_pure::pure(&h.q,candidate) { return None; }
+        put(&mut format,b"makoto.contract-model.v1");
+    } else { put(&mut format,b"makoto.vector-model.v1"); }
+    let left = lcmp_model::closure(&mut h,original,&format)?;
+    let right = lcmp_model::closure(&mut h,candidate,&format)?;
+    if !same_text(&left,&right) { return None; }
+    let node = report(&mut d,b"core-identity-v1",b"identical executable Core on all well-typed inputs with the same allocation outcomes");
+    count(&mut d,node,b"canonical_bytes",left.len());
+    Some(node)
+}
+
+fn structure(h: &mut Heap, original: usize, candidate: usize, lent: &[u64], d: &mut Doc) -> Option<usize> uses alloc {
+    if !leval_pure::pure(&h.q,original) || !leval_pure::pure(&h.q,candidate) { return None; }
+    let left = lcmp_control::state(&mut h,original)?;
+    let right = lcmp_control::state(&mut h,candidate)?;
+    if !same_text(&left.text,&right.text) { return None; }
+    let scope = same_state();
+    let node = report(&mut d,b"core-state-v1",&scope);
+    positions(&mut d,node,b"mutable_parameters",&lent);
+    count(&mut d,node,b"teacher_inverted_guards",left.inverted);
+    count(&mut d,node,b"candidate_inverted_guards",right.inverted);
+    count(&mut d,node,b"functions",left.functions);
+    count(&mut d,node,b"canonical_bytes",left.text.len());
+    Some(node)
+}
+
+fn regions(d: &mut Doc, node: usize, s: &Stats) uses alloc {
+    count(&mut d,node,b"functions",s.functions);
+    count(&mut d,node,b"regions",s.regions);
+    count(&mut d,node,b"symbolic_regions",s.symbolic);
+    count(&mut d,node,b"decision_nodes",s.nodes);
+    count(&mut d,node,b"skeleton_bytes",s.bytes);
+}
+
+fn branches(d: &mut Doc, node: usize, s: &Stats) uses alloc {
+    regions(&mut d,node,&s);
+    count(&mut d,node,b"teacher_branches",s.left_branches);
+    count(&mut d,node,b"candidate_branches",s.right_branches);
+    count(&mut d,node,b"return_guards",s.guards);
+}
+
+fn scalars(h: &mut Heap, original: usize, candidate: usize, d: &mut Doc) -> Option<usize> uses alloc {
+    let a = lcmp_control::straight(&mut h,original)?;
+    let b = lcmp_control::straight(&mut h,candidate)?;
+    let s = lcmp_align::straight(&h,&a,&b)?;
+    let node = report(&mut d,b"core-scalar-v1",b"equal scalar computations and overflow conditions in matching executable control flow on all well-typed inputs with the same allocation outcomes");
+    regions(&mut d,node,&s);
+    Some(node)
+}
+
+// Only the automatic comparison leaves pairs without a branch to others.
+fn control(h: &mut Heap, original: usize, candidate: usize, branched: bool, d: &mut Doc) -> Option<usize> uses alloc {
+    let a = lcmp_control::control(&mut h,original)?;
+    let b = lcmp_control::control(&mut h,candidate)?;
+    let s = lcmp_align::control(&h,&a,&b)?;
+    if branched && s.guards+s.left_branches+s.right_branches == 0 { return None; }
+    let node = report(&mut d,b"core-control-v1",b"equal branch transitions, returns and overflow conditions on all well-typed inputs with matching effects and allocation outcomes");
+    branches(&mut d,node,&s);
+    Some(node)
+}
+
+fn total(rows: &[u64], width: usize, field: usize) -> usize {
+    let mut out = 0usize;
+    for i in 0usize..rows.len()/width { out += rows[i*width+field] as usize; }
+    out
+}
+
+fn loop_rows(d: &mut Doc, node: usize, name: &[u8], rows: &[u64]) uses alloc {
+    let array = cert_value::put_array(&mut d,node,&name);
+    for i in 0usize..rows.len()/lcmp_loops::ROW {
+        let row = cert_value::table(&mut d);
+        let at = i*lcmp_loops::ROW;
+        count(&mut d,row,b"function",rows[at+lcmp_loops::FUNCTION] as usize);
+        count(&mut d,row,b"loop_index",rows[at+lcmp_loops::LOOP] as usize);
+        count(&mut d,row,b"unrolls",rows[at+lcmp_loops::UNROLLS] as usize);
+        count(&mut d,row,b"peels",rows[at+lcmp_loops::PEELS] as usize);
+        count(&mut d,row,b"head_statements",rows[at+lcmp_loops::HEAD] as usize);
+        count(&mut d,row,b"body_statements",rows[at+lcmp_loops::STEP] as usize);
+        cert_value::push(&mut d,array,row);
+    }
+}
+
+fn unrolled(h: &mut Heap, original: usize, candidate: usize, rewritten: bool, d: &mut Doc) -> Option<usize> uses alloc {
+    let a = lcmp_loops::loops(&mut h,original)?;
+    let b = lcmp_loops::loops(&mut h,candidate)?;
+    if a.count == 0 || b.count == 0 || (rewritten && a.rows.len() == 0 && b.rows.len() == 0) { return None; }
+    let s = lcmp_align::control(&h,&a.rest,&b.rest)?;
+    let node = report(&mut d,b"core-loop-v1",b"equal guarded loop steps for all iteration counts and all well-typed inputs with matching effects and allocation outcomes");
+    branches(&mut d,node,&s);
+    count(&mut d,node,b"teacher_unrolls",total(&a.rows,lcmp_loops::ROW,lcmp_loops::UNROLLS));
+    count(&mut d,node,b"teacher_peels",total(&a.rows,lcmp_loops::ROW,lcmp_loops::PEELS));
+    count(&mut d,node,b"candidate_unrolls",total(&b.rows,lcmp_loops::ROW,lcmp_loops::UNROLLS));
+    count(&mut d,node,b"candidate_peels",total(&b.rows,lcmp_loops::ROW,lcmp_loops::PEELS));
+    loop_rows(&mut d,node,b"teacher_loops",&a.rows);
+    loop_rows(&mut d,node,b"candidate_loops",&b.rows);
+    Some(node)
+}
+
+fn fusion_rows(d: &mut Doc, node: usize, name: &[u8], rows: &[u64]) uses alloc {
+    let array = cert_value::put_array(&mut d,node,&name);
+    for i in 0usize..rows.len()/lcmp_fusion::ROW {
+        let row = cert_value::table(&mut d);
+        let at = i*lcmp_fusion::ROW;
+        let depth = rows[at+lcmp_fusion::DEPTH] as usize;
+        let levels = rows[at+lcmp_fusion::LEVELS] as usize;
+        let links = rows[at+lcmp_fusion::LINKS] as usize;
+        count(&mut d,row,b"function",rows[at+lcmp_fusion::FUNCTION] as usize);
+        count(&mut d,row,b"first_loop",rows[at+lcmp_fusion::FIRST] as usize);
+        if depth != 1 { count(&mut d,row,b"depth",depth); }
+        if levels != 1 { count(&mut d,row,b"levels",levels); }
+        count(&mut d,row,b"loops",rows[at+lcmp_fusion::COUNT] as usize);
+        count(&mut d,row,b"accumulators",rows[at+lcmp_fusion::SUMS] as usize);
+        if links != 0 { count(&mut d,row,b"dependencies",links); }
+        count(&mut d,row,b"bounds_checks",rows[at+lcmp_fusion::CHECKS] as usize);
+        let limit = rows[at+lcmp_fusion::LIMIT] as usize;
+        if limit > 0 { count(&mut d,row,b"array_limit",limit-1); } else {
+            let nothing = cert_value::null(&mut d);
+            cert_value::member(&mut d,row,b"array_limit",nothing);
+        }
+        cert_value::push(&mut d,array,row);
+    }
+}
+
+fn deepest(rows: &[u64]) -> usize {
+    let mut out = 0usize;
+    for i in 0usize..rows.len()/lcmp_fusion::ROW { let n = rows[i*lcmp_fusion::ROW+lcmp_fusion::DEPTH] as usize; if n > out { out = n; } }
+    out
+}
+
+// What may differ besides the order of independent loops.
+const EXACT: usize = 0;
+const FUSED: usize = 1;
+const SUCCESSFUL: usize = 2;
+const FAILURES: usize = 3;
+
+fn reordered(h: &mut Heap, original: usize, candidate: usize, policy: usize, d: &mut Doc) -> Option<usize> uses alloc {
+    let success = policy == SUCCESSFUL;
+    let elide = policy == FAILURES;
+    let exact = policy == EXACT || policy == FUSED;
+    let a = lcmp_fusion::fusion(&mut h,original,elide,exact)?;
+    let b = lcmp_fusion::fusion(&mut h,candidate,elide,exact)?;
+    let dependent = total(&a.rows,lcmp_fusion::ROW,lcmp_fusion::LINKS)+total(&b.rows,lcmp_fusion::ROW,lcmp_fusion::LINKS) > 0;
+    let nested = deepest(&a.rows) > 1 || deepest(&b.rows) > 1;
+    let fused = a.rows.len()+b.rows.len() > 0;
+    if policy == FUSED && !fused { return None; }
+    if (elide || !fused) && a.reservations == 0 && b.reservations == 0 { return None; }
+    let s = lcmp_align::control(&h,&a.rest,&b.rest)?;
+    let node = cert_value::table(&mut d);
+    let mut method: Vec<u8> = vec_new();
+    put(&mut method,b"core-");
+    if dependent { put(&mut method,b"dependent-fusion"); }
+    else if nested { put(&mut method,b"nested-fusion"); }
+    else if elide { put(&mut method,b"allocation"); }
+    else if fused { put(&mut method,b"fusion"); }
+    else { put(&mut method,b"reserve"); }
+    put(&mut method,b"-v1");
+    let mut scope: Vec<u8> = vec_new();
+    if elide { put(&mut scope,b"equal behavior for all well-typed inputs and allocation outcomes, including failures, after removing proven nonallocating reservations"); }
+    else if success { put(&mut scope,b"equal returned values whenever all reservations on both executions succeed"); }
+    else if dependent { put(&mut scope,b"equal behavior on all well-typed inputs with matching effects and allocation outcomes after same-index producer and consumer fusion"); }
+    else { put(&mut scope,b"equal independent loop reductions on all well-typed inputs with matching effects and allocation outcomes"); }
+    cert_value::put_text(&mut d,node,b"method",&method);
+    cert_value::put_text(&mut d,node,b"status",b"proved");
+    if success { cert_value::put_text(&mut d,node,b"domain",b"all-success"); } else { cert_value::put_text(&mut d,node,b"domain",b"all"); }
+    cert_value::put_text(&mut d,node,b"scope",&scope);
+    branches(&mut d,node,&s);
+    fusion_rows(&mut d,node,b"teacher_fusions",&a.rows);
+    fusion_rows(&mut d,node,b"candidate_fusions",&b.rows);
+    count(&mut d,node,b"teacher_reservations",a.reservations);
+    count(&mut d,node,b"candidate_reservations",b.reservations);
+    if elide {
+        count(&mut d,node,b"teacher_elided_reservations",a.reservations);
+        count(&mut d,node,b"candidate_elided_reservations",b.reservations);
+        cert_value::put_text(&mut d,node,b"allocation",b"all");
+    }
+    if success {
+        cert_value::put_text(&mut d,node,b"allocation",b"successful");
+        cert_value::put_text(&mut d,node,b"observations",b"return-values");
+    }
+    Some(node)
+}
+
+// ---- All inputs side by side --------------------------------------------------------------------
+
+fn name(p: &Image, id: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    core_types::put_name(&p,get(&p,function(&p,id as usize),FUNC_NAME),&mut out);
+    out
+}
+
+// The names of different functions in ascending order.
+pub fn names(p: &Image, ids: &[u64], d: &mut Doc, node: usize, key: &[u8]) uses alloc {
+    let array = cert_value::put_array(&mut d,node,&key);
+    let mut last: Vec<u8> = vec_new();
+    for i in 0usize..ids.len() {
+        let mut best: Vec<u8> = vec_new();
+        for j in 0usize..ids.len() {
+            let one = name(&p,ids[j]);
+            let later = i == 0 || std::byte_index::compare(&last,&one) < 0;
+            if later && (best.len() == 0 || std::byte_index::compare(&one,&best) < 0) { cert_text::reset(&mut best,&one); }
+        }
+        cert_value::push_text(&mut d,array,&best);
+        cert_text::reset(&mut last,&best);
+    }
+}
+
+// What the run says about loops.
+pub fn looped(c: &Cx, d: &mut Doc, node: usize) uses alloc {
+    if c.loops != 0 { count(&mut d,node,b"inductive_loops",c.loops); }
+    if c.counted != 0 { count(&mut d,node,b"fully_executed_loops",c.counted); }
+    if c.depth > 1 { count(&mut d,node,b"max_loop_depth",c.depth); }
+}
+
+fn put_paths(d: &mut Doc, node: usize, paths: &[u8], scope: &mut Vec<u8>) uses alloc {
+    let array = cert_value::put_array(&mut d,node,b"observations");
+    let mut from = 0usize;
+    for i in 0usize..paths.len() {
+        if paths[i] != 0 { continue; }
+        cert_value::push_text(&mut d,array,&paths[from..i]);
+        if from > 0 { put(&mut scope,b", "); }
+        put(&mut scope,&paths[from..i]);
+        from = i+1;
+    }
+}
+
+fn symbolic(h: &Heap, original: usize, candidate: usize, scope: usize, paths: &[u8], lent: &[u64], induction: bool, d: &mut Doc) -> Option<usize> uses alloc {
+    let mut c = lcmp_sym::context();
+    let mut order = lcmp_order::none();
+    if !lcmp_symbolic::run(&mut c,&h,original,candidate,scope,&paths,&mut order) { return None; }
+    // Induction counts only if there was a loop to prove.
+    if induction && c.loops == 0 { return None; }
+    let node = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,node,b"status",b"proved");
+    cert_value::put_text(&mut d,node,b"domain",b"all");
+    count(&mut d,node,b"input_coordinates",c.coordinates);
+    names(&h.q,&c.helpers,&mut d,node,b"opaque_helpers");
+    count(&mut d,node,b"matched_calls",c.calls);
+    count(&mut d,node,b"return_paths",c.paths);
+    count(&mut d,node,b"decision_nodes",bdd::nodes(&c.b));
+    looped(&c,&mut d,node);
+    if scope == lcmp_symbolic::EVERYTHING {
+        let text = same_state();
+        if induction { cert_value::put_text(&mut d,node,b"method",b"core-inductive-loop-v1"); }
+        else { cert_value::put_text(&mut d,node,b"method",b"core-state-semantic-v1"); }
+        cert_value::put_text(&mut d,node,b"scope",&text);
+        positions(&mut d,node,b"mutable_parameters",&lent);
+        return Some(node);
+    }
+    if scope == lcmp_symbolic::RESULTS {
+        cert_value::put_text(&mut d,node,b"method",b"core-return-value-v1");
+        cert_value::put_text(&mut d,node,b"scope",b"equal return values on every well-typed input, excluding final mutable state");
+        positions(&mut d,node,b"ignored_mutable_parameters",&lent);
+        return Some(node);
+    }
+    let mut text: Vec<u8> = vec_new();
+    put(&mut text,b"equal return values and final values at ");
+    put_paths(&mut d,node,&paths,&mut text);
+    put(&mut text,b" on every well-typed input, excluding other state");
+    cert_value::put_text(&mut d,node,b"method",b"core-observational-v1");
+    cert_value::put_text(&mut d,node,b"scope",&text);
+    Some(node)
+}
+
+fn some(node: Option<usize>) -> usize { match node { Some(n) => n, None => cert_value::NONE } }
+
+/// The comparison of all final state without any fallback, or NONE.
+pub fn transition(h: &Heap, original: usize, candidate: usize, d: &mut Doc) -> usize uses alloc {
+    let lent = mutable(&h.q,function(&h.q,original));
+    some(symbolic(&h,original,candidate,lcmp_symbolic::EVERYTHING,b"",&lent,false,&mut d))
+}
+
+/// What such a proof says and about which arguments.
+pub fn whole_state(h: &Heap, original: usize, d: &mut Doc, node: usize) uses alloc {
+    let text = same_state();
+    cert_value::put_text(&mut d,node,b"scope",&text);
+    let lent = mutable(&h.q,function(&h.q,original));
+    positions(&mut d,node,b"mutable_parameters",&lent);
+}
+
+fn inductive(h: &Heap, original: usize, candidate: usize, lent: &[u64], d: &mut Doc) -> usize uses alloc {
+    some(symbolic(&h,original,candidate,lcmp_symbolic::EVERYTHING,b"",&lent,true,&mut d))
+}
+
+fn automatic(h: &mut Heap, original: usize, candidate: usize, d: &mut Doc) -> usize uses alloc {
+    let none: Vec<u64> = vec_new();
+    let mut node = some(identity(&mut h,original,candidate,false,&mut d));
+    if node == cert_value::NONE { node = some(scalars(&mut h,original,candidate,&mut d)); }
+    if node == cert_value::NONE { node = some(control(&mut h,original,candidate,true,&mut d)); }
+    if node == cert_value::NONE { node = some(unrolled(&mut h,original,candidate,true,&mut d)); }
+    if node == cert_value::NONE { node = some(reordered(&mut h,original,candidate,EXACT,&mut d)); }
+    if node == cert_value::NONE { node = some(reordered(&mut h,original,candidate,FAILURES,&mut d)); }
+    if node == cert_value::NONE { node = inductive(&h,original,candidate,&none,&mut d); }
+    node
+}
+
+fn unproved(mode: usize, stateful: bool, problem: &mut Vec<u8>) uses alloc {
+    put(&mut problem,b"all-input equivalence unproved: ");
+    if (mode == AUTO || mode == STATE) && stateful { put(&mut problem,b"normalized executable transitions differ or the semantic proof is unsupported"); }
+    else if mode == AUTO { put(&mut problem,b"executable Core differs and scalar, control or loop equivalence could not be established"); }
+    else if mode == OBSERVED { put(&mut problem,b"invalid observation path, mismatched observations or unsupported symbolic execution"); }
+    else { put(&mut problem,b"functions differ or the selected method cannot establish equality"); }
+}
+
+fn retext(d: &mut Doc, node: usize, name: &[u8], words: &[u8]) uses alloc {
+    let word = cert_value::find(&d,node,&name);
+    let new = cert_value::string(&mut d,&words);
+    let from = cert_value::get(&d,new,cert_value::TEXT);
+    let to = cert_value::get(&d,new,cert_value::TEXT_END);
+    cert_value::put(&mut d,word,cert_value::TEXT,from);
+    cert_value::put(&mut d,word,cert_value::TEXT_END,to);
+}
+
+// Equal results whenever every reservation of both executions succeeds. A
+// failed allocation and spare capacity are outside this claim, and the
+// report says so.
+pub fn on_success(h: &mut Heap, original: usize, candidate: usize, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    if original == candidate { put(&mut problem,b"equivalence needs two distinct functions"); return cert_value::NONE; }
+    let reason = signature(&h,original,candidate);
+    if reason.len() > 0 { put(&mut problem,&reason); return cert_value::NONE; }
+    let lent = mutable(&h.q,function(&h.q,original));
+    if lent.len() > 0 {
+        put(&mut problem,b"allocation-conditional comparison does not support mutable parameters");
+        return cert_value::NONE;
+    }
+    let node = some(reordered(&mut h,original,candidate,SUCCESSFUL,&mut d));
+    if node != cert_value::NONE { return node; }
+    let strict = compare(&mut h,original,candidate,AUTO,b"",&mut d,&mut problem);
+    if strict == cert_value::NONE { return strict; }
+    retext(&mut d,strict,b"domain",b"all-success");
+    let allocation = cert_value::find(&d,strict,b"allocation");
+    if allocation == cert_value::NONE { cert_value::put_text(&mut d,strict,b"allocation",b"successful"); }
+    else { retext(&mut d,strict,b"allocation",b"successful"); }
+    cert_value::put_text(&mut d,strict,b"observations",b"return-values");
+    retext(&mut d,strict,b"scope",b"equal returned values whenever all reservations on both executions succeed");
+    strict
+}
+
+// The proof as a node of `d`, or NONE and the reason. `paths` has the values
+// to observe, each with a zero byte at its end. A chosen method is never
+// replaced by one that observes something else.
+pub fn compare(h: &mut Heap, original: usize, candidate: usize, mode: usize, paths: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    if original == candidate { put(&mut problem,b"equivalence needs two distinct functions"); return cert_value::NONE; }
+    let reason = signature(&h,original,candidate);
+    if reason.len() > 0 { put(&mut problem,&reason); return cert_value::NONE; }
+    let lent = mutable(&h.q,function(&h.q,original));
+    let stateful = lent.len() > 0;
+    if stateful && (mode == SCALAR || mode == CONTROL) {
+        put(&mut problem,b"scalar and control-flow modes require value or shared inputs");
+        return cert_value::NONE;
+    }
+    if mode == STATE && !stateful {
+        put(&mut problem,b"semantic state comparison requires at least one mutable parameter");
+        return cert_value::NONE;
+    }
+    let mut node = cert_value::NONE;
+    if mode == SYNTACTIC {
+        node = some(identity(&mut h,original,candidate,stateful,&mut d));
+        if node != cert_value::NONE && stateful {
+            positions(&mut d,node,b"mutable_parameters",&lent);
+            let text = same_state();
+            retext(&mut d,node,b"scope",&text);
+        }
+    }
+    else if mode == STRUCTURAL || (mode == AUTO && stateful) {
+        node = some(structure(&mut h,original,candidate,&lent,&mut d));
+        if node == cert_value::NONE && mode == AUTO { node = some(symbolic(&h,original,candidate,lcmp_symbolic::EVERYTHING,b"",&lent,false,&mut d)); }
+    }
+    else if mode == AUTO { node = automatic(&mut h,original,candidate,&mut d); }
+    else if mode == SCALAR { node = some(scalars(&mut h,original,candidate,&mut d)); }
+    else if mode == CONTROL { node = some(control(&mut h,original,candidate,false,&mut d)); }
+    else if mode == LOOP && !stateful {
+        node = some(unrolled(&mut h,original,candidate,false,&mut d));
+        if node == cert_value::NONE { node = some(reordered(&mut h,original,candidate,FUSED,&mut d)); }
+        if node == cert_value::NONE { node = inductive(&h,original,candidate,&lent,&mut d); }
+    }
+    else if mode == LOOP { node = inductive(&h,original,candidate,&lent,&mut d); }
+    else {
+        let scope = if mode == RETURN { lcmp_symbolic::RESULTS } else if mode == STATE { lcmp_symbolic::EVERYTHING } else { lcmp_symbolic::CHOSEN };
+        node = some(symbolic(&h,original,candidate,scope,&paths,&lent,false,&mut d));
+    }
+    if node == cert_value::NONE { unproved(mode,stateful,&mut problem); }
+    node
+}

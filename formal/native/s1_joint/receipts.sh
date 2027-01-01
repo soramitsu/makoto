@@ -15,7 +15,7 @@ receipt_stage() {
             record text LoanLoopsReceiptClaims27 "$out/first" text LoanLoopsReceiptClaims29 "$out/second" >"$out/generated" ;;
         caller)
             loan rows "$cases/rows.json" "$cases/Caller.lean.in" "$cases/Rows.lean.in" "$cases/Invoice.lean.in" >"$out/generated"
-            [[ $(joint size "$out/generated" .) == 29 ]] ;;
+            [[ $(joint size "$out/generated" .) == 29 ]] || return 1 ;;
         issuance) walk=IssuanceWalk ;;
         *) cp "$job/empty" "$out/generated" ;;
     esac
@@ -117,7 +117,7 @@ run_receipts() {
     if [[ $key == loops ]]; then
         args+=("${recognition_files[@]}")
         while IFS= read -r path; do args+=("$path"); done <"$out/order"
-        [[ ${#args[@]} == 34 ]]
+        [[ ${#args[@]} == 34 ]] || { echo "expected 34 arguments for the loop receipts, found ${#args[@]}" >&2; exit 1; }
         cp -R "$out/data/." "$tree/"
     elif [[ $key == issuance ]]; then
         args+=("$s1/../../Makoto/Prelude.lean" "$root/nested" "$root/canonical/release"

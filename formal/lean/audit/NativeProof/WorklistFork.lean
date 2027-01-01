@@ -2,12 +2,23 @@ import audit.NativeProof.Worklist
 
 namespace NativeProof.Worklist
 
-/-- The actual fork copies the case, assigns one polarity in each copy, and
-continues with the original case. Both calls deliberately ignore assign's
-return. The extracted table therefore also checks preassigned identifiers. -/
+/-- A split puts the case with the opposite value of the first operand on
+the stack and continues with the other one. The expansion splits only while
+that operand is unknown. An observed 0 says that a known operand causes no
+split. The case then continues as it is, here in both copies. -/
 def forkValues (old : Option Bool) (first : Bool) : Option Bool × Option Bool :=
   let packed := forks.getD (2 * digit old + (if first then 1 else 0)) 0
-  (undigit (packed % 3), undigit (packed / 3))
+  if packed = 0 then (old, old) else (undigit (packed % 3), undigit (packed / 3))
+
+/-- A known operand never splits, whatever the kind of the gate. -/
+theorem known_never_splits (v first : Bool) :
+    forks.getD (2 * digit (some v) + (if first then 1 else 0)) 0 = 0 := by
+  cases v <;> cases first <;> decide
+
+/-- A split on an unknown operand has one case for each of its values. -/
+theorem fork_covers (first v : Bool) :
+    (forkValues none first).1 = some v ∨ (forkValues none first).2 = some v := by
+  cases first <;> cases v <;> decide
 
 private theorem fork_values (old : Option Bool) (first v : Bool) (h : allowed old v = true) :
     allowed (forkValues old first).1 v = true ∨ allowed (forkValues old first).2 v = true := by
@@ -30,7 +41,7 @@ private theorem honest_write [DecidableEq α] (s : Known α) (m : α → Bool) (
     simpa [write] using ok
   · simpa [write, same] using h k
 
-/-- A finite expansion schedule. Each fork uses its recorded Rust orientation.
+/-- A finite expansion schedule. Each fork uses its recorded orientation.
 An early stop can be represented by a terminal node at any depth. -/
 inductive Schedule (α : Type) where
   | emit

@@ -7,9 +7,9 @@ lake env bash audit/NativeProof/direct_constructor_sequence/test.sh
 ```
 
 For a release, supply the direct closure inventory and the ordered JSON
-lines from `native_proof::audit::export_direct_receipts`. They must
-describe the same archive. The driver also supports running just the Rust
-source checks by omitting both arguments.
+lines that the observer in `toolchain/nativeproof/observe` prints for the
+direct receipts. They must describe the same archive. Without both
+arguments the driver checks only the sequence rules of `np_lower.mkt`.
 
 ```sh
 lake env bash audit/NativeProof/direct_constructor_sequence.sh \
@@ -26,7 +26,7 @@ constant are counted separately.
 The Lean reader in `direct_constructor_sequence.lean.in` reconstructs
 the length and equality results from the raw syntax. Changing the first
 expected observation must produce a result mismatch. Separate controls
-perturb the intercepts and coefficients before comparing the Rust atoms.
+perturb the intercepts and coefficients before comparing the observed atoms.
 
 ## Regression inputs
 

@@ -1,0 +1,137 @@
+// Parts that all graph bodies share: the test of the columns, one scalar
+// layer, and the answer of a root that receives nothing.
+use cert_text::List;
+use cert_text::byte;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+use cert_text::signed;
+use lgra_text::Env;
+use lgra_text::define;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::say;
+use lgra_text::set;
+use lgra_text::text;
+
+/// Letters for the arguments of a graph: p prefix, b first node column,
+/// s sources, d destinations, r root and f the statement of the way out.
+pub fn letters(p: &[u8], base: &[u8], src: &[u8], dst: &[u8], root: &[u8], fallback: &[u8]) -> Env uses alloc {
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    set(&mut e,b"b",&base);
+    set(&mut e,b"s",&src);
+    set(&mut e,b"d",&dst);
+    set(&mut e,b"r",&root);
+    set(&mut e,b"f",&fallback);
+    e
+}
+
+/// A call of the teacher with every argument but the last borrowed.
+pub fn fallback(teacher: &[u8], names: &List, last: usize) -> Vec<u8> uses alloc {
+    let mut e = env();
+    let borrowed = lgra_text::part(&names,0,last);
+    let args = lgra_text::joined(&borrowed,b", &");
+    set(&mut e,b"t",&teacher);
+    set(&mut e,b"a",&args);
+    if last == entries(&names) { return text(&e,b"return @t(&@a);"); }
+    let root = entry(&names,last);
+    set(&mut e,b"r",&root);
+    text(&e,b"return @t(&@a, @r);")
+}
+
+/// The other columns must be as long as the first node column or as the
+/// sources. The list has the node columns, both endpoints and the features.
+pub fn lengths(code: &mut Vec<u8>, e: &Env, names: &List, nodes: usize, features: usize) uses alloc {
+    for i in 1usize..nodes {
+        say(&mut code,&e,b" || @b.len() != ");
+        let name = entry(&names,i);
+        put(&mut code,&name);
+        put(&mut code,b".len()");
+    }
+    for i in 0usize..features {
+        say(&mut code,&e,b" || @s.len() != ");
+        let name = entry(&names,nodes+2+i);
+        put(&mut code,&name);
+        put(&mut code,b".len()");
+    }
+    line(&mut code,&e,b" { @f }");
+}
+
+fn term(sum: &mut Vec<u8>, weight: i64, value: &[u8]) uses alloc {
+    if weight == 0 { return; }
+    if sum.len() > 0 { put(&mut sum,b" + "); }
+    put(&mut sum,b"(");
+    put(&mut sum,&value);
+    put(&mut sum,b" as i32)");
+    if weight == 1 { return; }
+    put(&mut sum,b" * (");
+    signed(&mut sum,weight);
+    put(&mut sum,b"i32)");
+}
+
+/// One layer of a scalar network. Both operands are bytes or sums of at most
+/// 4096 bytes, so the products and the signed sum fit i32.
+pub fn activation(code: &mut Vec<u8>, own_weight: i64, weight: i64, bias: i64, own: &[u8], incoming: &[u8], name: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    let mut sum: Vec<u8> = vec_new();
+    term(&mut sum,own_weight,&own);
+    term(&mut sum,weight,&incoming);
+    if bias != 0 {
+        if sum.len() > 0 { put(&mut sum,b" + "); }
+        put(&mut sum,b"(");
+        signed(&mut sum,bias);
+        put(&mut sum,b"i32)");
+    }
+    let mut e = env();
+    set(&mut e,b"n",&name);
+    set(&mut e,b"x",&sum);
+    line(&mut code,&e,b"let @n = @x;");
+    if own_weight < 0 || weight < 0 || bias < 0 {
+        return text(&e,b"(if @n < 0 { 0u8 } else if @n > 255 { 255u8 } else { @n as u8 })");
+    }
+    text(&e,b"(if @n > 255 { 255u8 } else { @n as u8 })")
+}
+
+/// Whether a layer keeps its meaning when a sum stops at 1020. The smallest
+/// positive answer there is 1020 - 2*255 - 255 = 255, the largest negative
+/// one is -1020 + 2*255 + 255, below zero.
+pub fn supported(own: i64, incoming: i64, bias: i64) -> bool {
+    own >= -2 && own <= 2 && incoming >= -2 && incoming <= 2 && incoming != 0 && bias >= -255 && bias <= 255
+}
+
+/// Return a known constant for a root without incoming edges, before a large
+/// workspace is cleared. The probe stops at the first incoming edge. The
+/// pass that follows checks all endpoints again.
+pub fn isolated_probe(code: &mut Vec<u8>, e: &Env, answer: i64) uses alloc {
+    let p = text(&e,b"@p");
+    let base = text(&e,b"@b");
+    let src = text(&e,b"@s");
+    let dst = text(&e,b"@d");
+    let root = text(&e,b"@r");
+    let out = text(&e,b"@f");
+    let mut l = letters(&p,&base,&src,&dst,&root,&out);
+    lgra_text::set_number(&mut l,b"y",lgra_clip::clamped(answer) as usize);
+    define(&mut l,b"i=@pprobe");
+    line(&mut code,&l,b"let mut @i: usize = 0;
+            let mut @pfound = false;
+            while @i < @s.len() && !@pfound
+                invariant @i <= @s.len()
+                decreases @s.len() - @i
+            {
+                @pfound = @d[@i] == @r;
+                if (@s[@i] as usize) >= @b.len()
+                    || (@d[@i] as usize) >= @b.len() { @f }
+                @i = @i + 1;
+            }
+            if !@pfound { return @yu8; }");
+}
+
+/// `return Yu8;` when there is no edge at all.
+pub fn empty_edges(code: &mut Vec<u8>, e: &Env, answer: i64) uses alloc {
+    say(&mut code,&e,b"if @s.len() == 0 { return ");
+    signed(&mut code,answer);
+    put(&mut code,b"u8; }");
+    byte(&mut code,10);
+}

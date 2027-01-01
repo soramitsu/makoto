@@ -1,0 +1,49 @@
+// JSON files of rows that a command option names.
+//
+// Interface
+//   read(path, flag, problem)       the text of a file, checked to be JSON
+//   checked(text, flag, problem)    the same check for a text
+//   MAX_BYTES                       the size that is accepted
+use cert_text::put;
+
+pub const MAX_BYTES: usize = 16777216;
+
+fn say(problem: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8], c: &[u8]) uses alloc {
+    let words = cert_text::fill(&template,&a,&b,&c);
+    put(&mut problem,&words);
+}
+
+pub fn checked(text: &[u8], flag: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut why = cert_json::utf8_problem(&text);
+    if why.len() == 0 { let _json = leval_json::check(&text,&mut why); }
+    if why.len() == 0 { return true; }
+    say(&mut problem,b"invalid {} JSON: {}",&flag,&why,b"");
+    false
+}
+
+fn unread(path: &[u8], flag: &[u8], code: i64, problem: &mut Vec<u8>) uses alloc,env {
+    if code == -27 { say(&mut problem,b"{} exceeds 16 MiB",&flag,b"",b""); return; }
+    let why = host::message(code);
+    say(&mut problem,b"cannot read {} {}: {}",&flag,&path,&why);
+}
+
+// What a path names, or why nothing can be read there. The runtime opens
+// regular files alone, and no link.
+fn found(path: &[u8], flag: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let there = match host::look(&path,true) { Ok(file) => file, Err(code) => { unread(&path,&flag,code,&mut problem); return vec_new(); }, };
+    if there.kind == host::DIRECTORY { unread(&path,&flag,-21,&mut problem); return vec_new(); }
+    if there.kind != host::REGULAR { say(&mut problem,b"cannot read {} {}: not a regular file",&flag,&path,b""); return vec_new(); }
+    let real = match host::canonical(&path) { Ok(text) => text, Err(code) => { unread(&path,&flag,code,&mut problem); return vec_new(); }, };
+    real
+}
+
+pub fn read(path: &[u8], flag: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let real = found(&path,&flag,&mut problem);
+    if real.len() == 0 { return vec_new(); }
+    let text = match std::fs::read(&real,MAX_BYTES) {
+        Ok(data) => data,
+        Err(code) => { unread(&path,&flag,code,&mut problem); return vec_new(); },
+    };
+    let _good = checked(&text,&flag,&mut problem);
+    text
+}

@@ -1,0 +1,63 @@
+// Whole-front-end workloads in docs/runtime-performance.md. Set seed to
+// the compiler path and run these commands at the repository root.
+// work=$(mktemp -d)
+// sh toolchain/build-tool.sh "$seed" toolchain/front/module_bench.mkt "$work/modules" --std bytes
+// KEEP="$work" OPTIMIZE=-O2 sh toolchain/front/check.sh "$seed" programs
+// "$work/modules" sparse > "$work/cases"
+// "$work/front" "$work/cases"
+// Generate the input once, then time just the last command. Select sparse,
+// chain, ring, small or cycles. The Core digests come from the original
+// pairwise checker. For a ring the first import is the reported span.
+use std::bytes::equal;
+
+fn name(i: usize) uses io { print_bytes(b"g"); print_uint((10000 + i) as u64); }
+
+fn cycle_error(n: usize) uses io {
+    print_bytes(b"{\"code\":\"E0308\",\"kind\":\"diagnostic\",\"labels\":[],\"location\":{\"column\":1,\"end_column\":21,");
+    print_bytes(b"\"end_line\":1,\"file\":\"src/g10000.mkt\",\"line\":1},\"message\":\"the module dependency graph has a cycle through ");
+    for i in 0usize..n {
+        if i > 0 { print_bytes(b", "); }
+        name(i);
+    }
+    print_bytes(b"\",\"notes\":[],\"schema\":\"makoto.kamotsu.message.v0\",\"severity\":\"error\"}\n");
+}
+
+// Modules at multiples of stride form a chain. The other files are empty.
+// An empty digest closes the chain into a ring of all n modules.
+fn cases(n: usize, stride: usize, copies: usize, digest: &[u8]) uses io {
+    let ring = digest.len() == 0;
+    assert !ring || stride == 1;
+    for serial in 0usize..copies {
+        print_bytes(b"# graph-"); print_uint(serial as u64); print_bytes(b" 0.1\n");
+        for i in 0usize..n {
+            print_bytes(b"== src/"); name(i); print_bytes(b".mkt\n");
+            if i % stride != 0 { continue; }
+            if i + stride < n || ring {
+                let target = (i + stride) % n;
+                print_bytes(b"use "); name(target); print_bytes(b"::f"); name(target); print_bytes(b";\n");
+            }
+            print_bytes(b"pub fn f"); name(i); print_bytes(b"() {}\n");
+        }
+        print_bytes(b"== src/main.mkt\n");
+        for i in 0usize..n { print_bytes(b"mod "); name(i); print_bytes(b";\n"); }
+        print_bytes(b"fn main() {}\n--\n");
+        if ring { cycle_error(n); }
+        else { print_bytes(b"core sha256:"); print_bytes(&digest); print_bytes(b"\n"); }
+    }
+}
+
+fn main() uses env, io {
+    let mut mode = [0u8;8];
+    let size = os_arg(1, &mut mode);
+    assert size > 0 && size <= 8;
+    let n = size as usize;
+    if equal(&mode[0..n], b"sparse") {
+        cases(4096, 8, 1, b"f12fbaa6fbc855129efd43aa11aea5f16566c57c86a5ff33d8877d8e51bfe96b");
+    } else if equal(&mode[0..n], b"chain") {
+        cases(2048, 1, 1, b"453d7d24104133b0a98fecc943f4216035b38691d0b6b7f6c45ef3a76207963d");
+    } else if equal(&mode[0..n], b"small") {
+        cases(8, 1, 64, b"e6fe06ce557aa2ce5539ed6b81ab74fa120d82d0d51f7ff61cf17fb51fe0ee64");
+    } else if equal(&mode[0..n], b"ring") { cases(2048, 1, 1, b""); }
+    else if equal(&mode[0..n], b"cycles") { cases(8, 1, 64, b""); }
+    else { assert false; }
+}

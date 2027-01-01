@@ -1,0 +1,191 @@
+// Run np_check, or a changed copy, on certificates about synthetic goals.
+//   decoder DIR COPY NAME...    one line NAME|ANSWER|TRACE for each file
+//   decoder --read INDEX        `true` or `false` for each file of a JSON list,
+//                               whether it is a certificate in its only form
+// decoder.sh appends `checked`, which calls the numbered copy. The goal is
+// the second obligation of a program, behind one that no case names.
+use np_audited::Kernel;
+use np_base::Bindings;
+use np_compute::Rules;
+use ob_items::Obligations;
+use ob_term::cat;
+use ob_term::name;
+use ob_term::num;
+use ob_term::push;
+use ob_unfold::Bodies;
+use ob_unfold::Definitions;
+use ob_unfold::Kinds;
+use ob_world::World;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+// The number of the goal, its last premise and the answer that a closed
+// test gives. Goal 20 belongs to the other kind of closed test.
+fn goal(name: &[u8]) -> u64 {
+    if equal(&name,b"v4-contracts-symbolic") { return 2118; }
+    if equal(&name,b"v4-models-symbolic") { return 2119; }
+    if starts_with(&name,b"v4-contracts") { return 18; }
+    if starts_with(&name,b"v4-models") { return 19; }
+    if equal(&name,b"v4-symbolic-declined") { return 2122; }
+    if starts_with(&name,b"v4-symbolic") { return 2121; }
+    if equal(&name,b"v4-scope-copied") { return 24; }
+    if starts_with(&name,b"v4-scope-") { return 23; }
+    if starts_with(&name,b"v4-both-") { return 20; }
+    17
+}
+fn has_cases(name: &[u8], n: u64) -> bool { n == 18 || n == 2118 || equal(&name,b"v4-both-models") }
+fn has_models(name: &[u8], n: u64) -> bool { n == 19 || n == 2119 || equal(&name,b"v4-both-contracts") }
+
+fn binder(w: &mut World, head: u64, id: u64, origin: u64) -> u64 uses alloc {
+    let at = w.heap.len() as u64;
+    push(&mut w.heap,head);
+    push(&mut w.heap,id);
+    push(&mut w.heap,1);
+    push(&mut w.heap,origin);
+    at
+}
+fn fact(w: &mut World, head: u64, n: u64, origin: u64) -> u64 uses alloc {
+    let at = w.heap.len() as u64;
+    let term = num(n,&mut w.t);
+    push(&mut w.heap,head);
+    push(&mut w.heap,term);
+    push(&mut w.heap,origin);
+    at
+}
+
+fn obligation(w: &mut World, o: &mut Obligations, label: &[u8], n: u64) uses alloc {
+    let own = name(b"ordinary",&mut w.t);
+    let model = name(&ob_state::SYMBOLIC_MODEL,&mut w.t);
+    let mut facts = 0u64;
+    let mut vars = 0u64;
+    if marks::is_symbolic(n) {
+        vars = binder(&mut w,vars,marks::MODEL+1,model);
+        vars = binder(&mut w,vars,marks::LAST,own);
+        vars = binder(&mut w,vars,marks::MODEL,model);
+        vars = binder(&mut w,vars,marks::FIRST,own);
+        facts = fact(&mut w,facts,marks::FACT+2,model);
+        facts = fact(&mut w,facts,marks::FACT,own);
+        facts = fact(&mut w,facts,marks::FACT+3,model);
+        facts = fact(&mut w,facts,marks::FACT+1,own);
+    } else {
+        vars = binder(&mut w,vars,marks::LAST,own);
+        vars = binder(&mut w,vars,marks::FIRST,own);
+        facts = fact(&mut w,facts,marks::FACT,own);
+        facts = fact(&mut w,facts,marks::FACT+1,own);
+    }
+    if has_cases(&label,n) {
+        let states = name(&ob_state::CASE_STATES,&mut w.t);
+        facts = fact(&mut w,facts,marks::FACT+4,states);
+    }
+    if has_models(&label,n) {
+        let states = name(&ob_state::MODEL_STATES,&mut w.t);
+        facts = fact(&mut w,facts,marks::FACT+4,states);
+    }
+    let claim = marks::claim(n,&mut w.t);
+    let from = o.list.len();
+    for i in 0usize..ob_items::OB { push(&mut o.list,0); }
+    o.list[from+ob_items::OB_BINDERS] = vars;
+    o.list[from+ob_items::OB_FACTS] = facts;
+    o.list[from+ob_items::OB_CLAIM] = claim;
+}
+
+fn digest(out: &mut Vec<u8>, pair: &[u8]) uses alloc {
+    cat(&mut out,b"sha256:");
+    for i in 0usize..32usize { cat(&mut out,&pair); }
+}
+
+fn bindings() -> Bindings uses alloc {
+    let mut ids: Vec<u8> = vec_new();
+    let mut ends: Vec<u64> = vec_new();
+    cat(&mut ids,b"another");
+    push(&mut ends,ids.len() as u64);
+    cat(&mut ids,b"audit::\xce\xbb");
+    push(&mut ends,ids.len() as u64);
+    let mut goals: Vec<u8> = vec_new();
+    digest(&mut goals,b"ef");
+    digest(&mut goals,b"cd");
+    let mut base: Vec<u8> = vec_new();
+    digest(&mut base,b"ab");
+    let b = Bindings { ids: ids, ends: ends, goals: goals, base: base };
+    b
+}
+
+fn one(which: u64, label: &[u8], bytes: &[u8]) -> Option<()> uses alloc, io {
+    let rules = if starts_with(&label,b"v4-") { 2u64 } else { 1u64 };
+    let mut w = ob_world::new_world(rules)?;
+    let n = goal(&label);
+    push(&mut w.t.spelling,if has_models(&label,n) { 2019u64 } else { 1918u64 });
+    let mut o = Obligations { list: vec_new() };
+    obligation(&mut w,&mut o,b"",25);
+    obligation(&mut w,&mut o,&label,n);
+    let b = bindings();
+    let kinds = Kinds { none: 0 };
+    let bodies = Bodies { types: kinds };
+    let d = Definitions { bodies: bodies };
+    let ranges = ob_range::Rules { functions: 0 };
+    let r = Rules { d: d, ranges: ranges };
+    let mut k = Kernel { line: vec_new() };
+    let mut why: Vec<u8> = vec_new();
+    let from = w.t.spelling.len();
+    let answer = checked(which,&mut k,&mut w,&r,&o,&b,&bytes,&mut why);
+    if (answer == np_audited::ACCEPTED) != (why.len() == 0) { return None; }
+    print_bytes(&label);
+    if answer == np_audited::ACCEPTED { print_bytes(b"|accepted|"); }
+    else if answer == np_audited::REJECTED { print_bytes(b"|rejected|"); }
+    else if answer == np_audited::INCONCLUSIVE { print_bytes(b"|inconclusive|"); }
+    else { return None; }
+    let mut trace: Vec<u8> = vec_new();
+    for i in from..w.t.spelling.len() {
+        let text = ob_world::name_text(&w,w.t.spelling[i]-2);
+        if i > from { cat(&mut trace,b";"); }
+        cat(&mut trace,&text);
+    }
+    // The checker runs after every other boundary.
+    cat(&mut trace,&k.line);
+    print_bytes(&trace);
+    print_bytes(b"\n");
+    Some(())
+}
+
+fn is_certificate(bytes: &[u8]) -> bool uses alloc {
+    if bytes.len() > np_cert::MAX_BYTES { return false; }
+    let mut c = np_cert::blank();
+    if !np_cert::decode(&bytes,&mut c) { return false; }
+    let again = np_cert::encode(&c);
+    np_cert::equal_bytes(&again,&bytes)
+}
+
+fn read_all() -> Option<()> uses env, fs, alloc, io {
+    let index = read_argument(2,268435456)?;
+    let rows = array_offsets(&index,0)?;
+    for i in 0usize..rows.len() {
+        let path = string(&index,rows[i])?;
+        let bytes = match std::fs::read(&path,16777216) { Ok(b) => b, Err(_) => { return None; }, };
+        if is_certificate(&bytes) { print_bytes(b"true\n"); } else { print_bytes(b"false\n"); }
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses env, fs, alloc, io {
+    let dir = path_argument(1)?;
+    if equal(&dir,b"--read") { return read_all(); }
+    let copy_number = path_argument(2)?;
+    let which = canonical_u64(&copy_number)?;
+    for i in 3usize..65536usize {
+        let label = match path_argument(i) { Some(n) => n, None => { return Some(()); }, };
+        let path = match std::path::join(&dir,&label) { Ok(p) => p, Err(_) => { return None; }, };
+        let bytes = match std::fs::read(&path,16777216) { Ok(b) => b, Err(_) => { return None; }, };
+        one(which,&label,&bytes)?;
+    }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let done = run();
+    match done { Some(_) => 0, None => { eprint_bytes(b"decoder: a case without a form\n"); 1 }, }
+}

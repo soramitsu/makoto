@@ -1,0 +1,356 @@
+// The slot operations of the interpreter on prepared slots, one row of numbers
+// for each case. FrameFlatControls.lean and FrameHeapControls.lean write the
+// rows that they have to give.
+//   frame_slots values CORE    copy, write, shared loan and mutable loan
+//   frame_slots owners CORE    a write to an array with other holders
+//   frame_slots code CORE      the code that the interpreter makes of the kernel
+// CORE is the audited arithmetic checker. Its functions supply the frames. The
+// operands, places and calls are added to its image. Every operation is the
+// one that a pass of the interpreter uses.
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::CALLEE_FN;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_USIZE;
+use core_ids::OPERAND_COPY;
+use core_ids::PLACE_LOCAL;
+use core_ids::PROJ_INDEX;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTCALL_CALLEE;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTLET_DST;
+use core_ids::STMT_KIND;
+use image::Image;
+use image::get;
+use image::payload;
+use image::tag;
+use int_heap::ARRAY;
+use int_heap::BOOL;
+use int_heap::GHOST;
+use int_heap::V;
+use int_heap::number;
+use int_state::Exec;
+use int_state::NOTHING;
+use ob_term::cat;
+use ob_term::cat_number;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+const ADD_AT: u64 = 5;
+const ADD_PRODUCT: u64 = 6;
+const GREATER: u64 = 7;
+
+// Slot 0 has the case and slot 1 the index of the write.
+struct Nodes {
+    copy: u64,
+    element: u64,
+    shared: u64,
+    mutable: u64,
+}
+
+fn pair(p: &mut Image, a: u64, b: u64) -> Option<u64> uses alloc {
+    let cells = [a,b];
+    image::node(&mut p,&cells)
+}
+
+fn call(p: &mut Image, callee: u64, args: &[u64], dst: u64) -> Option<u64> uses alloc {
+    let list = image::list(&mut p,&args)?;
+    let target = pair(&mut p,CALLEE_FN,callee)?;
+    let cells = [list,target,dst,0];
+    let body = image::node(&mut p,&cells)?;
+    let kind = pair(&mut p,STMTKIND_CALL,body)?;
+    let statement = [kind,0,0];
+    image::node(&mut p,&statement)
+}
+
+fn nodes(p: &mut Image) -> Option<Nodes> uses alloc {
+    let copy = pair(&mut p,OPERAND_COPY,0)?;
+    let index = pair(&mut p,OPERAND_COPY,1)?;
+    let step = pair(&mut p,PROJ_INDEX,1)?;
+    let steps = [step];
+    let path = image::list(&mut p,&steps)?;
+    let element = pair(&mut p,0,path)?;
+    let whole = pair(&mut p,0,0)?;
+    let value = pair(&mut p,ARG_VALUE,index)?;
+    let lent = pair(&mut p,ARG_SHARED,whole)?;
+    let moved = pair(&mut p,ARG_MUT,whole)?;
+    let reads = [lent,value];
+    let writes = [moved,value,value];
+    let shared = call(&mut p,GREATER,&reads,4)?;
+    let mutable = call(&mut p,ADD_AT,&writes,4)?;
+    Some(Nodes { copy: copy, element: element, shared: shared, mutable: mutable })
+}
+
+// ---- Rows --------------------------------------------------------------------
+
+fn add(out: &mut Vec<u8>, n: u64) uses alloc {
+    if out.len() == 0 { cat(&mut out,b"["); } else { cat(&mut out,b", "); }
+    cat_number(&mut out,n);
+}
+
+fn print(out: &mut Vec<u8>) uses alloc, io {
+    cat(&mut out,b"]\n");
+    print_bytes(&out);
+}
+
+// 0 nothing, 1 a value in the slot, 2 a counted block, 4 a ghost value,
+// 5 a value that is not known. An array has its length before its words.
+fn fields(x: &Exec, v: V, out: &mut Vec<u8>) uses alloc {
+    if v.t == 0 { add(&mut out,0); return; }
+    if v.t & GHOST != 0 { add(&mut out,4); return; }
+    if v.t & 31 == int_heap::UNKNOWN { add(&mut out,5); return; }
+    if v.t != ARRAY {
+        assert v.t == BOOL;
+        add(&mut out,1);
+        add(&mut out,v.d);
+        return;
+    }
+    add(&mut out,if v.d == 0 { 1u64 } else { 2u64 });
+    let n = if v.d == 0 { 0usize } else { int_heap::len(&x.h,v.d) };
+    add(&mut out,n as u64);
+    for i in 0usize..n { let w = word(&x,v,i); add(&mut out,w); }
+}
+
+fn word(x: &Exec, v: V, i: usize) -> u64 {
+    let e = int_heap::at(&x.h,v.d,i);
+    assert e.t == number(INTTY_U64,0).t;
+    e.d
+}
+
+fn slot(x: &Exec, frame: u64, k: usize) -> V {
+    let c = int_state::slots_of(frame)+2*k;
+    V { t: x.h.cells[c], d: x.h.cells[c+1] }
+}
+
+fn array(x: &mut Exec, w: u64, n: usize) -> V uses alloc {
+    let at = int_heap::block(&mut x.h,2*n,n as u64);
+    for i in 0usize..n { int_heap::set(&mut x.h,at,i,number(INTTY_U64,w)); }
+    V { t: ARRAY, d: at }
+}
+
+// ---- The cases of one slot ----------------------------------------------------
+
+// Forms of the slot: 0 nothing, 1 a ghost Boolean, 2 the unknown value, 3 true,
+// 4 an array of its own, 5 an array that another slot holds as well, 6 an
+// array that the host holds as well.
+struct Case {
+    form: u64,
+    word: u64,
+    size: usize,
+    index: usize,
+}
+
+// A new running frame with the case in slot 0. The previous blocks stay in use.
+fn prepare(x: &mut Exec, p: &Image, c: &Case) -> u64 uses alloc {
+    int_state::reset(&mut x);
+    let frame = int_state::new_frame(&mut x,&p,ADD_PRODUCT);
+    int_state::load(&mut x,frame);
+    let mut v = NOTHING;
+    if c.form == 1 { v = V { t: BOOL | GHOST, d: 1 }; }
+    if c.form == 2 { v = x.unchecked; }
+    if c.form == 3 { v = int_heap::boolean(true); }
+    if c.form == 4 { v = if c.size == 0 { int_heap::plain(ARRAY) } else { array(&mut x,c.word,c.size) }; }
+    if c.form > 4 {
+        v = array(&mut x,c.word,c.size);
+        int_heap::retain(&mut x.h,v);
+        if c.form == 5 { int_state::put_slot(&mut x,frame,2,v); }
+    }
+    int_state::put_slot(&mut x,frame,0,v);
+    int_state::put_slot(&mut x,frame,1,number(INTTY_USIZE,c.index as u64));
+    frame
+}
+
+fn sample(x: &mut Exec, p: &Image, n: &Nodes, c: &Case) uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    let mut frame = prepare(&mut x,&p,&c);
+    fields(&x,slot(&x,frame,0),&mut out);
+    add(&mut out,c.index as u64);
+    // Copy the slot and write a word through it.
+    let copy = int_state::operand(&mut x,&p,n.copy);
+    if copy.t == 0 { add(&mut out,0); }
+    else {
+        fields(&x,slot(&x,frame,0),&mut out);
+        let written = int_state::write_place(&mut x,&p,n.element,number(INTTY_U64,7));
+        if written { fields(&x,slot(&x,frame,0),&mut out); } else { add(&mut out,0); }
+        fields(&x,copy,&mut out);
+    }
+    // Lend it as & and write a word while the loan is in use.
+    frame = prepare(&mut x,&p,&c);
+    let reader = int_exec::callee_frame(&mut x,&p,n.shared);
+    if reader == 0 { add(&mut out,0); }
+    else {
+        fields(&x,slot(&x,frame,0),&mut out);
+        fields(&x,slot(&x,reader,0),&mut out);
+        let written = int_state::write_place(&mut x,&p,n.element,number(INTTY_U64,7));
+        if written { fields(&x,slot(&x,frame,0),&mut out); } else { add(&mut out,0); }
+        fields(&x,slot(&x,reader,0),&mut out);
+    }
+    // Lend it as &mut and return.
+    frame = prepare(&mut x,&p,&c);
+    let writer = int_exec::callee_frame(&mut x,&p,n.mutable);
+    if writer == 0 { add(&mut out,0); }
+    else {
+        fields(&x,slot(&x,frame,0),&mut out);
+        fields(&x,slot(&x,writer,0),&mut out);
+        let back = int_exec::complete(&mut x,&p,writer,int_heap::boolean(true));
+        if back { fields(&x,slot(&x,frame,0),&mut out); } else { add(&mut out,0); }
+    }
+    print(&mut out);
+}
+
+fn values(x: &mut Exec, p: &Image, n: &Nodes) uses alloc, io {
+    for form in 0u64..4 {
+        let c = Case { form: form, word: 0, size: 0, index: 0 };
+        sample(&mut x,&p,&n,&c);
+    }
+    let words = [0u64,1,u64::MAX];
+    for form in 4u64..7 {
+        for w in 0usize..3 {
+            for size in 0usize..4 {
+                for index in 0usize..size+1 {
+                    let c = Case { form: form, word: words[w], size: size, index: index };
+                    sample(&mut x,&p,&n,&c);
+                }
+            }
+        }
+    }
+}
+
+// ---- Holders of one block -----------------------------------------------------
+
+fn append(list: &mut Vec<u64>, n: u64) uses alloc {
+    let ok = vec_try_reserve(&mut list,1);
+    assert ok;
+    vec_push(&mut list,n);
+}
+
+// The other holders are copies in the same frame, in a waiting frame and in
+// the hands of the host.
+fn holders(x: &mut Exec, p: &Image, n: &Nodes, w: u64, active: usize, waiting: usize, saved: usize) uses alloc, io {
+    int_state::reset(&mut x);
+    let live = x.h.live;
+    let frame = int_state::new_frame(&mut x,&p,ADD_PRODUCT);
+    let caller = int_state::new_frame(&mut x,&p,ADD_AT);
+    int_state::load(&mut x,frame);
+    let root = array(&mut x,w,1);
+    int_state::put_slot(&mut x,frame,0,root);
+    int_state::put_slot(&mut x,frame,1,number(INTTY_USIZE,0));
+    let mut kept: Vec<u64> = vec_new();
+    for i in 0usize..active+waiting+saved {
+        let v = int_state::operand(&mut x,&p,n.copy);
+        assert v.t == ARRAY;
+        append(&mut kept,v.d);
+        if i < active { int_state::put_slot(&mut x,frame,2+i,v); }
+        else if i < active+waiting { int_state::put_slot(&mut x,caller,i-active,v); }
+    }
+    let first = slot(&x,frame,0);
+    let before = x.h.cells[first.d as usize];
+    let mut same = 0u64;
+    for i in 0usize..kept.len() { if kept[i] == first.d { same += 1; } }
+    let done = int_state::write_place(&mut x,&p,n.element,number(INTTY_U64,if w == 0 { 1u64 } else { 0u64 }));
+    assert done;
+    let next = slot(&x,frame,0);
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,w);
+    add(&mut out,active as u64);
+    add(&mut out,waiting as u64);
+    add(&mut out,saved as u64);
+    add(&mut out,before);
+    add(&mut out,same);
+    add(&mut out,x.h.cells[next.d as usize]);
+    add(&mut out,if next.d == first.d { 1u64 } else { 0u64 });
+    let one = kept.len() == 0;
+    add(&mut out,if one { 0u64 } else { x.h.cells[kept[0] as usize] });
+    let now = word(&x,next,0);
+    add(&mut out,now);
+    add(&mut out,if one { 0u64 } else { word(&x,V { t: ARRAY, d: kept[0] },0) });
+    for i in 0usize..kept.len() { assert word(&x,V { t: ARRAY, d: kept[i] },0) == w; }
+    print(&mut out);
+    // Every count was exact: releasing each holder once frees every block.
+    for i in active+waiting..kept.len() { int_heap::release(&mut x.h,V { t: ARRAY, d: kept[i] }); }
+    int_heap::release(&mut x.h,V { t: ARRAY, d: frame });
+    int_heap::release(&mut x.h,V { t: ARRAY, d: caller });
+    assert x.h.live == live;
+}
+
+fn owners(x: &mut Exec, p: &Image, n: &Nodes) uses alloc, io {
+    let words = [0u64,1,u64::MAX];
+    for w in 0usize..3 {
+        for active in 0usize..4 {
+            for waiting in 0usize..4 {
+                for saved in 0usize..4 { holders(&mut x,&p,&n,words[w],active,waiting,saved); }
+            }
+        }
+    }
+}
+
+// ---- Code ---------------------------------------------------------------------
+
+// Each word of a function: 0 with the kind of the statement and the local that
+// it writes, 1 a target, 2 the top of a loop, 3 its slot, 4 its test, 5 a jump,
+// 6 the end. Targets count from the start of the function.
+fn code(x: &mut Exec, p: &Image, fid: u64) uses alloc, io {
+    let row = int_body::function(&mut x.b,&p,fid);
+    let start = x.b.info[row+int_body::START] as usize;
+    let mut out: Vec<u8> = vec_new();
+    let mut k = start;
+    while true {
+        let w = x.b.words[k];
+        let kind = w & 255;
+        k += 1;
+        if kind == int_body::END { add(&mut out,6); break; }
+        if kind == int_body::JUMP { add(&mut out,5); add(&mut out,(w >> 8)-(start as u64)); continue; }
+        if kind == int_body::TOP { add(&mut out,2); add(&mut out,3); k += 1; continue; }
+        if kind == int_body::TEST { add(&mut out,4); }
+        else {
+            add(&mut out,0);
+            add(&mut out,kind);
+            let a = payload(&p,get(&p,w >> 8,STMT_KIND));
+            if kind == STMTKIND_LET { add(&mut out,get(&p,a,STMTLET_DST)); }
+            else if kind == STMTKIND_BOUNDSCHECK { add(&mut out,get(&p,a,STMTBOUNDSCHECK_DST)); }
+            else if kind == STMTKIND_ASSIGN { add(&mut out,get(&p,get(&p,a,STMTASSIGN_PLACE),PLACE_LOCAL)); }
+            else if kind == STMTKIND_CALL {
+                add(&mut out,get(&p,a,STMTCALL_DST)-1);
+                add(&mut out,payload(&p,get(&p,a,STMTCALL_CALLEE)));
+            }
+        }
+        if kind == STMTKIND_IF || kind == int_body::TEST {
+            add(&mut out,1);
+            add(&mut out,x.b.words[k]-(start as u64));
+            k += 1;
+        }
+    }
+    print(&mut out);
+}
+
+fn run() -> Option<()> uses alloc, env, fs, io {
+    let mode = path_argument(1)?;
+    let core = read_argument(2,16777216)?;
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let n = core.len();
+    let end = if n > 0 && core[n-1] == 10 { n-1 } else { n };
+    let mut p = image::decode(&s,ty,&core[0..end])?;
+    let own = nodes(&mut p)?;
+    let mut x = int_state::exec(&p);
+    x.check = false;
+    if equal(&mode,b"values") { values(&mut x,&p,&own); return Some(()); }
+    if equal(&mode,b"owners") { owners(&mut x,&p,&own); return Some(()); }
+    if equal(&mode,b"code") {
+        for f in 5u64..9 { code(&mut x,&p,f); }
+        return Some(());
+    }
+    None
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() { Some(_) => 0, None => { eprint_bytes(b"usage: frame_slots values|owners|code CORE\n"); 2 }, }
+}

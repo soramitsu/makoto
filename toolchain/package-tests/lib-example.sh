@@ -6,6 +6,9 @@
 with_lean() {
     [ -x "$elan/toolchains/leanprover--lean4---v4.30.0/bin/lean" ] || skip 'because the pinned Lean 4.30.0 is not installed'
     export ELAN_HOME="$elan"
+    # The time for one step of the producer. Two minutes are too short on a
+    # busy host. It is not part of a proof or of its replay.
+    export SANIWA_PRODUCER_SECONDS=1800
 }
 example() { # NAME [DIRECTORY]
     copy "$root/examples/$1" "${2:-$1}"
@@ -36,10 +39,9 @@ summary() { # CERTIFICATE
 library_of() { # CERTIFICATE
     for module in Auto Seq SeqSimp Termination Word WordSimp; do
         echo "Makoto/Proof/$module.lean sha256:$(digest_of source "$root/formal/lean/Makoto/Proof/$module.lean")"
-    done | awk '{ printf "%s[\"%s\",\"%s\"]", (NR == 1 ? "[" : ","), $1, $2 } END { printf "]" }' > proofs
-    if flat "$1" | grep -q -x -F ".toolchain.proof_library \"sha256:$(digest_of proof-library proofs)\""; then note 'the proof library is that of formal/lean'
+    done | awk '{ printf "%s[\"%s\",\"%s\"]", (NR == 1 ? "[" : ","), $1, $2 } END { printf "]" }' > "$log/proofs"
+    if flat "$1" | grep -q -x -F ".toolchain.proof_library \"sha256:$(digest_of proof-library "$log/proofs")\""; then note 'the proof library is that of formal/lean'
     else note 'MISMATCH: the proof library is another one'; fi
-    rm proofs
 }
 # What two releases of the same sources have in common.
 content() { flat "$1" | grep -E '^\.core |^\.obligations\[[0-9]+\]\.(id|goal) '; }
@@ -65,7 +67,7 @@ through() { # NAME
     json build --release --unreviewed
     # A release says what happened and no more.
     said | tr '[:upper:]' '[:lower:]' > claims
-    must grep -q 'native code generated (trusted back end, stage s0)' claims
+    grep -q 'native code generated (trusted back end, stage s0)' claims || { grep '"code":' "$log/$step.out" >&2; exit 1; }
     if grep -E 'validated|verified' claims >&2; then exit 1; fi
     rm claims
     brief

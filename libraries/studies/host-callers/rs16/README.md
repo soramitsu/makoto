@@ -2,14 +2,12 @@
 
 Run from the Makoto workspace root with a C11 compiler and an export that
 contains `iroha_primitives`, made with `--original` as in the
-[trial instructions](../README.md#reproduce-the-trials). To reproduce the
-Apple ARM64 run, use the same [compiler settings](../../../../docs/native-proof-tasks.md#library-host-effects)
-for both tools in a fresh target directory.
+[trial instructions](../README.md#reproduce-the-trials). Use the toolchain
+from the same build throughout the run.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
 sh libraries/studies/proofs.sh "$work/proofs"
-sh libraries/studies/host-callers/rs16/check.sh target/release/kamotsu "$work/proofs" "$work/iroha_config" \
+sh libraries/studies/host-callers/rs16/check.sh target/makoto/bin/kamotsu "$work/proofs" "$work/iroha_config" \
     --sanitize --controls
 ```
 

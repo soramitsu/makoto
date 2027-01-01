@@ -1,0 +1,562 @@
+// Bodies with several outputs: an array or record at the root, fixed arrays
+// with one slot for each vertex, vectors with one row for each vertex, rows
+// that a gate repeats, and sequences. All use the same workspace.
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+use lgra_columns::Columns;
+use lgra_columns::advance;
+use lgra_columns::answers;
+use lgra_columns::construct;
+use lgra_columns::depth;
+use lgra_columns::has_bias;
+use lgra_columns::has_own;
+use lgra_columns::identity_incoming;
+use lgra_columns::letters;
+use lgra_columns::scatter;
+use lgra_columns::state;
+use lgra_columns::update;
+use lgra_columns::width;
+use lgra_hidden::SOURCE_BUDGET;
+use lgra_sequence::Readout;
+use lgra_text::Drawn;
+use lgra_text::define;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::numbered;
+use lgra_text::say;
+use lgra_text::set;
+use lgra_text::set_number;
+use lgra_text::text;
+use lstr_rows::Rows;
+
+fn identity_readout(m: &[u64]) -> bool {
+    let n = width(&m);
+    if lgra_columns::outputs(&m) != n { return false; }
+    for i in 0usize..n {
+        let at = network::head(i);
+        if m[at+4] != 255 { return false; }
+        for j in 0usize..n {
+            let expect = if i == j { 256u64 } else { 255u64 };
+            if m[at+j] != expect { return false; }
+        }
+    }
+    true
+}
+
+// The last layer is a plain sum and the outputs are the hidden bytes. No
+// message is negative, so each addition may stop at 255.
+fn direct_sums(m: &[u64]) -> bool {
+    let k = depth(&m)-1;
+    identity_incoming(&m,k) && identity_readout(&m) && !has_own(&m,k) && !has_bias(&m,k)
+}
+
+// Scatter one layer into byte columns named by `buffer`, or without a buffer
+// into one sum for each channel.
+fn direct_output(code: &mut Vec<u8>, c: &Columns, k: usize, buffer: &[u8]) uses alloc {
+    let pool = buffer.len() == 0;
+    let mut e = letters(&c);
+    set_number(&mut e,b"k",k);
+    define(&mut e,b"i=@pedge@k;u=@pfrom@k;v=@pto@k");
+    // Edge projections without a negative weight can be pooled before the
+    // last clip. Others still clip every message. At most 4096 messages of
+    // (1 + 8 * 2) bytes fit u32.
+    let edges = lgra_columns::edge_columns(&c.model);
+    let mut merged = pool;
+    for j in 0usize..width(&c.model) {
+        for i in 0usize..edges { if c.model[32+8*j+i] < 255 { merged = false; } }
+    }
+    let mut bounds: Vec<u8> = vec_new();
+    if pool {
+        for j in 0usize..width(&c.model) {
+            let mut weight = 1usize;
+            if merged { for i in 0usize..edges { weight += (c.model[32+8*j+i]-255) as usize; } }
+            set_number(&mut e,b"c",j);
+            set_number(&mut e,b"x",255*weight);
+            line(&mut code,&e,b"let mut @pwide@c = 0u32;");
+            line(&mut bounds,&e,b"invariant @pwide@c <= (@i as u32) * @xu32");
+        }
+    }
+    set(&mut e,b"y",&bounds);
+    line(&mut code,&e,b"let mut @i: usize = 0;
+            while @i < @s.len()
+            invariant @i <= @s.len()
+            @ydecreases @s.len() - @i {
+            let @u = @s[@i] as usize;
+            let @v = @d[@i] as usize;
+            if @u >= @b.len() || @v >= @b.len() { @f }");
+    let i = text(&e,b"@i");
+    let u = text(&e,b"@u");
+    let from = state(&mut code,&c,k,&u,&i);
+    let mut sent = cert_text::list();
+    if merged { lgra_text::extend(&mut sent,&from,0,entries(&from)); }
+    else {
+        let all = lgra_columns::messages(&mut code,&c,&from,&i);
+        lgra_text::extend(&mut sent,&all,0,entries(&all));
+    }
+    for j in 0usize..width(&c.model) {
+        let message = entry(&sent,j);
+        set(&mut e,b"m",&message);
+        set_number(&mut e,b"c",j);
+        if !pool {
+            set(&mut e,b"y",&buffer);
+            define(&mut e,b"o=@p@y@c[@v];z=@pnew@kc@c");
+            line(&mut code,&e,b"let @z=(@o as u16) + (@m as u16);
+                    @o = if @z > 255 {255u8} else {@z as u8};");
+            continue;
+        }
+        say(&mut code,&e,b"@pwide@c = @pwide@c + (@m as u32)");
+        if merged {
+            for n in 0usize..edges {
+                let name = entry(&c.features,n);
+                set(&mut e,b"x",&name);
+                for w in 255u64..c.model[32+8*j+n] { say(&mut code,&e,b" + (@x[@i] as u32)"); }
+            }
+        }
+        line(&mut code,&e,b";");
+    }
+    line(&mut code,&e,b"@i = @i + 1; }");
+    if !pool { return; }
+    for j in 0usize..width(&c.model) {
+        set_number(&mut e,b"c",j);
+        line(&mut code,&e,b"let @ppool@c = if @pwide@c > 255 { 255u8 } else { @pwide@c as u8 };");
+    }
+}
+
+// All layers before the last. In a sum of two layers each pass goes straight
+// into its byte column, without a walk over every vertex in between.
+fn propagate(code: &mut Vec<u8>, c: &Columns, cap: usize, direct: bool) uses alloc {
+    let n = depth(&c.model);
+    let fuse = direct && n == 2 && !has_bias(&c.model,0) && !has_own(&c.model,0) && identity_incoming(&c.model,0);
+    let mut e = letters(&c);
+    set_number(&mut e,b"n",cap);
+    for i in 0usize..width(&c.model) {
+        set_number(&mut e,b"c",i);
+        if !direct || (n > 1 && !fuse) { line(&mut code,&e,b"let mut @psum@c = [0@t; @n];"); }
+        if n > 1 { line(&mut code,&e,b"let mut @pstate@c = [0u8; @n];"); }
+    }
+    for k in 0usize..n-1 {
+        if fuse { direct_output(&mut code,&c,k,b"state"); continue; }
+        scatter(&mut code,&c,k);
+        advance(&mut code,&c,k);
+    }
+}
+
+fn result_arrays(code: &mut Vec<u8>, c: &Columns, count: usize, cap: usize) uses alloc {
+    let mut e = letters(&c);
+    set_number(&mut e,b"n",cap);
+    for i in 0usize..count {
+        set_number(&mut e,b"c",i);
+        line(&mut code,&e,b"let mut @presult@c = [0u8; @n];");
+    }
+}
+
+fn result_cells(c: &Columns, count: usize) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut e = letters(&c);
+    for i in 0usize..count {
+        set_number(&mut e,b"c",i);
+        let cell = text(&e,b"@presult@c[@prow]");
+        cert_text::push(&mut out,&cell);
+    }
+    out
+}
+
+fn row_loop(code: &mut Vec<u8>, c: &Columns) uses alloc {
+    let mut e = letters(&c);
+    define(&mut e,b"j=@prow");
+    line(&mut code,&e,b"let mut @j: usize = 0;
+                while @j < @b.len()
+                invariant @j <= @b.len()
+                decreases @b.len() - @j {");
+}
+
+fn vertices(code: &mut Vec<u8>, c: &Columns, cap: usize, direct: bool) uses alloc {
+    let n = lgra_columns::outputs(&c.model);
+    let k = depth(&c.model)-1;
+    let mut e = letters(&c);
+    let mut arrays = cert_text::list();
+    for i in 0usize..n {
+        let name = numbered(&e,b"@presult",i);
+        cert_text::push(&mut arrays,&name);
+    }
+    result_arrays(&mut code,&c,n,cap);
+    propagate(&mut code,&c,cap,direct);
+    if direct { direct_output(&mut code,&c,k,b"result"); }
+    else {
+        scatter(&mut code,&c,k);
+        row_loop(&mut code,&c);
+        let j = text(&e,b"@prow");
+        let last = update(&mut code,&c,k,&j,&j);
+        let values = answers(&mut code,&c,&last);
+        for i in 0usize..n {
+            let name = entry(&arrays,i);
+            let value = entry(&values,i);
+            set(&mut e,b"x",&name);
+            set(&mut e,b"y",&value);
+            line(&mut code,&e,b"@x[@prow] = @y;");
+        }
+        line(&mut code,&e,b"@prow = @prow + 1; }");
+    }
+    let all = construct(&c,&arrays,false);
+    put(&mut code,&all);
+}
+
+// Sum the last hidden states into the context of a decoder. If the last layer
+// is a plain sum, a clip at each destination before the clip of the total
+// changes nothing, and the fused form needs no buffer for the vertices.
+fn sequence(c: &Columns, rows: Rows, r: &Readout, cap: usize, fuse: bool) -> Vec<u8> uses alloc {
+    let mut code: Vec<u8> = vec_new();
+    let direct = direct_sums(&c.model);
+    let k = depth(&c.model)-1;
+    let mut e = letters(&c);
+    propagate(&mut code,&c,cap,direct);
+    let mut context = cert_text::list();
+    for i in 0usize..width(&c.model) {
+        let name = numbered(&e,b"@ppool",i);
+        cert_text::push(&mut context,&name);
+    }
+    if fuse { direct_output(&mut code,&c,k,b""); }
+    else {
+        if direct {
+            result_arrays(&mut code,&c,width(&c.model),cap);
+            direct_output(&mut code,&c,k,b"result");
+        } else { scatter(&mut code,&c,k); }
+        for i in 0usize..width(&c.model) {
+            set_number(&mut e,b"c",i);
+            line(&mut code,&e,b"let mut @ppool@c = 0u8;");
+        }
+        row_loop(&mut code,&c);
+        let mut states = cert_text::list();
+        if direct {
+            let cells = result_cells(&c,width(&c.model));
+            lgra_text::extend(&mut states,&cells,0,entries(&cells));
+        } else {
+            let j = text(&e,b"@prow");
+            let last = update(&mut code,&c,k,&j,&j);
+            lgra_text::extend(&mut states,&last,0,entries(&last));
+        }
+        for i in 0usize..width(&c.model) {
+            let value = entry(&states,i);
+            set(&mut e,b"v",&value);
+            set_number(&mut e,b"c",i);
+            line(&mut code,&e,b"let @ptotal@c = (@ppool@c as u16) + (@v as u16);
+                    @ppool@c = if @ptotal@c > 255 {255u8} else {@ptotal@c as u8};");
+        }
+        line(&mut code,&e,b"@prow = @prow + 1; }");
+    }
+    let mut length: Vec<u8> = vec_new();
+    if r.kind == lgra_sequence::COUNT {
+        let src = text(&e,b"@s");
+        let n = lgra_stream::graph_count(&mut code,&c.prefix,rows,&r.rule,&c.nodes,&src,&c.root);
+        cert_text::reset(&mut length,&n);
+    }
+    lgra_sequence::emit(&mut code,&c.prefix,rows,&context,&r,&length,fuse || cap == 64);
+    code
+}
+
+fn row_values(code: &mut Vec<u8>, c: &Columns, rows: Rows, direct: bool) -> List uses alloc {
+    if direct { return result_cells(&c,rows.width); }
+    let e = letters(&c);
+    let j = text(&e,b"@prow");
+    let last = update(&mut code,&c,depth(&c.model)-1,&j,&j);
+    answers(&mut code,&c,&last)
+}
+
+// Rows that a gate repeats. A filter needs at most one row for each vertex,
+// so it can reserve all at once. If that fails, the teacher decides.
+fn gated(code: &mut Vec<u8>, c: &Columns, rows: Rows, gate: &[u64], direct: bool, optimize: bool) uses alloc {
+    let mut e = letters(&c);
+    let ty = lstr_rows::ty(rows);
+    set(&mut e,b"y",&ty);
+    define(&mut e,b"o=@pout;j=@prow");
+    line(&mut code,&e,b"let mut @o: @y = vec_new();");
+    let copies = if gate[2] > gate[3] { gate[2] } else { gate[3] };
+    let mut reserved: Vec<u8> = vec_new();
+    if optimize && copies > 0 {
+        line(&mut code,&e,b"let @phint = vec_try_reserve(&mut @o, @b.len());");
+        if copies == 1 {
+            line(&mut code,&e,b"if !@phint { @f }");
+            define(&mut e,b"i=invariant @b.len() <= capacity(@o)");
+            let n = text(&e,b"@b.len()");
+            cert_text::reset(&mut reserved,&n);
+        }
+    }
+    line(&mut code,&e,b"let mut @j: usize = 0;
+                while @j < @b.len()
+                invariant @j <= @b.len()
+                @i
+                decreases @b.len() - @j {");
+    let values = row_values(&mut code,&c,rows,direct);
+    let column = entry(&c.nodes,gate[0] as usize);
+    set(&mut e,b"x",&column);
+    let feature = text(&e,b"@x[@j]");
+    let row = lstr_rows::row(rows,&values);
+    let out = text(&e,b"@o");
+    let failure = lstr_rows::failure(rows);
+    let copied = lstr_rows::append(&gate,&feature,&row,&out,&failure,&c.prefix,&reserved);
+    put(&mut code,&copied);
+    line(&mut code,&e,b"@j = @j + 1; }");
+    let done = lstr_rows::success(rows,&out);
+    put(&mut code,&done);
+}
+
+// One row for each vertex, reserved at once. Bytes of an identity readout are
+// copied as one prefix.
+fn vector_result(c: &Columns, rows: Rows, gate: &[u64], cap: usize, optimize: bool) -> Vec<u8> uses alloc {
+    let mut code: Vec<u8> = vec_new();
+    let direct = (gate.len() > 0 || optimize) && direct_sums(&c.model);
+    let k = depth(&c.model)-1;
+    propagate(&mut code,&c,cap,direct);
+    if direct {
+        result_arrays(&mut code,&c,rows.width,cap);
+        direct_output(&mut code,&c,k,b"result");
+    } else { scatter(&mut code,&c,k); }
+    if gate.len() > 0 {
+        gated(&mut code,&c,rows,&gate,direct,optimize);
+        return code;
+    }
+    let mut e = letters(&c);
+    let ty = lstr_rows::ty(rows);
+    let failure = lstr_rows::failure(rows);
+    set(&mut e,b"y",&ty);
+    set(&mut e,b"z",&failure);
+    define(&mut e,b"o=@pout;j=@prow");
+    line(&mut code,&e,b"let mut @o: @y = vec_new();
+            let @preserved = vec_try_reserve(&mut @o, @b.len());
+            if !@preserved { return @z; }");
+    if direct && !rows.array {
+        line(&mut code,&e,b"vec_extend_from_slice(&mut @o, &@presult0[0..@b.len()]); if @o.len() != @b.len() { return @z; }");
+    } else {
+        line(&mut code,&e,b"let mut @j: usize = 0;
+                while @j < @b.len()
+                invariant @j <= @b.len()
+                invariant @b.len() <= capacity(@o)
+                decreases @b.len() - @j {
+                if @o.len() >= @b.len() { return @z; }");
+        let values = row_values(&mut code,&c,rows,direct);
+        let row = lstr_rows::row(rows,&values);
+        set(&mut e,b"x",&row);
+        line(&mut code,&e,b"vec_push(&mut @o,@x); @j = @j + 1; }
+                if @o.len() != @b.len() { return @z; }");
+    }
+    let out = text(&e,b"@o");
+    let done = lstr_rows::success(rows,&out);
+    put(&mut code,&done);
+    code
+}
+
+// The guards that every body starts with. `invalid` tests the first column.
+fn guards(c: &Columns, names: &List, invalid: &[u8]) -> Vec<u8> uses alloc {
+    let mut code: Vec<u8> = vec_new();
+    let e = letters(&c);
+    put(&mut code,b"if ");
+    put(&mut code,&invalid);
+    say(&mut code,&e,b" || @s.len() > 4096 || @s.len() != @d.len()");
+    lgra_edges::lengths(&mut code,&e,&names,lgra_columns::node_columns(&c.model),lgra_columns::edge_columns(&c.model));
+    code
+}
+
+// Rows that only depend on their position need no messages. The endpoints of
+// every edge are still checked.
+fn positional(c: &Columns, rows: Rows, r: &Readout, start: &[u8], all_inputs: bool) -> Drawn uses alloc {
+    let mut drawn = lgra_text::drawn();
+    let e = letters(&c);
+    let mut fast = cert_text::copy(&start);
+    line(&mut fast,&e,b"let mut @pj=0usize;
+                    while @pj<@s.len()
+                    invariant @pj<=@s.len()
+                    decreases @s.len()-@pj {
+                        if (@s[@pj] as usize)>=@b.len() || (@d[@pj] as usize)>=@b.len() { @f }
+                        @pj=@pj+1;
+                    }");
+    let src = text(&e,b"@s");
+    let length = lgra_stream::graph_count(&mut fast,&c.prefix,rows,&r.rule,&c.nodes,&src,&c.root);
+    if all_inputs {
+        let body = sequence(&c,rows,&r,4096,false);
+        put(&mut drawn.body,&start);
+        put(&mut drawn.body,&body);
+    } else {
+        // The recurrent form can leave the messages out too. The context
+        // weights are zero, and placeholders keep the later slots in place.
+        let mut zeros = cert_text::list();
+        for i in 0usize..width(&c.model) { cert_text::push(&mut zeros,b"0u8"); }
+        put(&mut drawn.body,&fast);
+        lgra_sequence::emit(&mut drawn.body,&c.prefix,rows,&zeros,&r,&length,false);
+    }
+    let none = cert_text::list();
+    lgra_sequence::emit(&mut fast,&c.prefix,rows,&none,&r,&length,true);
+    cert_text::reset(&mut drawn.variant,b"position-sequence");
+    cert_text::reset(&mut drawn.other,&fast);
+    drawn
+}
+
+/// Rows in a vector: one for each vertex, copies that `gate` chooses, or the
+/// rows of a decoder. `all_inputs` returns the failure for a malformed graph
+/// where the equivalence with the teacher is proved for every input.
+pub fn draw_rows(model: &[u64], names: &List, p: &[u8], teacher: &[u8], rows: Rows, gate: &[u64], r: &Readout, all_inputs: bool)
+    -> Drawn uses alloc
+{
+    let decodes = r.kind != lgra_sequence::NONE;
+    if !network::valid_multi(&model) { return lgra_text::refused(b"invalid multi-output network"); }
+    let mut channels = lgra_columns::outputs(&model);
+    if decodes { channels = r.decoder[1] as usize; }
+    if rows.width != channels { return lgra_text::refused(b"invalid multi-output network"); }
+    let slices = lgra_columns::node_columns(&model)+lgra_columns::edge_columns(&model)+2;
+    let horizon = entries(&names) == slices+1 && decodes && r.kind != lgra_sequence::BYTE;
+    if entries(&names) != slices && !horizon { return lgra_text::refused(b"wrong output capacity or graph arguments"); }
+    let mut root: Vec<u8> = vec_new();
+    if horizon {
+        let steps = entry(&names,slices);
+        cert_text::reset(&mut root,&steps);
+    }
+    let mut out = lgra_edges::fallback(&teacher,&names,slices);
+    if all_inputs && (gate.len() > 0 || decodes) {
+        let failure = lstr_rows::failure(rows);
+        let refusal = cert_text::fill(b"return {};",&failure,b"",b"");
+        cert_text::reset(&mut out,&refusal);
+    }
+    let none = cert_text::list();
+    let c = lgra_columns::columns(&model,&names,&p,&root,&out,b"",&none,depth(&model));
+    let e = letters(&c);
+    let invalid = text(&e,b"@b.len() == 0 || @b.len() > 4096");
+    let start = guards(&c,&names,&invalid);
+    if lgra_sequence::position_only(&r) { return positional(&c,rows,&r,&start,all_inputs); }
+    let direct = direct_sums(&c.model);
+    let mut drawn = lgra_text::drawn();
+    put(&mut drawn.body,&start);
+    put(&mut drawn.other,&start);
+    if decodes {
+        let standard = sequence(&c,rows,&r,4096,false);
+        put(&mut drawn.body,&standard);
+        if direct {
+            let fused = sequence(&c,rows,&r,4096,true);
+            put(&mut drawn.other,&fused);
+            cert_text::reset(&mut drawn.variant,b"fused-message-pool");
+            return drawn;
+        }
+        let small = sequence(&c,rows,&r,64,false);
+        choose(&mut drawn.other,&c,&small,&standard);
+    } else {
+        // Every message is added before the first row is chosen.
+        let standard = vector_result(&c,rows,&gate,4096,false);
+        put(&mut drawn.body,&standard);
+        let small = vector_result(&c,rows,&gate,64,true);
+        if direct {
+            let large = vector_result(&c,rows,&gate,4096,true);
+            choose(&mut drawn.other,&c,&small,&large);
+        } else { choose(&mut drawn.other,&c,&small,&standard); }
+    }
+    cert_text::reset(&mut drawn.variant,b"compact-node-buffers");
+    drawn
+}
+
+fn choose(out: &mut Vec<u8>, c: &Columns, small: &[u8], large: &[u8]) uses alloc {
+    let l = letters(&c);
+    let base = text(&l,b"@b");
+    let mut e = env();
+    set(&mut e,b"b",&base);
+    set(&mut e,b"x",&small);
+    set(&mut e,b"y",&large);
+    say(&mut out,&e,b" if @b.len() <= 64 { @x } else { @y }");
+}
+
+// Without an edge every vertex stands alone. The workspace can be left out
+// only if the outputs are constant over all first states. Slots of vertices
+// that do not exist must stay zero.
+fn constant_answer(c: &Columns, cap: usize) -> Vec<u8> uses alloc {
+    let mut values = cert_text::list();
+    for i in 0usize..lgra_columns::outputs(&c.model) {
+        let y = lgra_columns::isolated(&c.model,i);
+        if y < 0 || (cap > 0 && y != 0) { return vec_new(); }
+        let mut e = env();
+        set_number(&mut e,b"y",y as usize);
+        set_number(&mut e,b"n",cap);
+        if cap > 0 {
+            let zeros = text(&e,b"[0u8; @n]");
+            cert_text::push(&mut values,&zeros);
+        } else {
+            let byte = text(&e,b"@yu8");
+            cert_text::push(&mut values,&byte);
+        }
+    }
+    construct(&c,&values,cap == 0)
+}
+
+fn rooted(c: &Columns, start: &[u8]) -> Drawn uses alloc {
+    let mut drawn = lgra_text::drawn();
+    let e = letters(&c);
+    let mut full: Vec<u8> = vec_new();
+    lgra_columns::pass(&mut full,&c,4096,false);
+    let n = depth(&c.model);
+    let mut standard: Vec<u8> = vec_new();
+    if n > 1 && full.len() <= SOURCE_BUDGET {
+        line(&mut standard,&e,b"if @b.len() <= 64 {");
+        lgra_columns::pass(&mut standard,&c,64,false);
+        let mut s = env();
+        set(&mut s,b"x",&full);
+        line(&mut standard,&s,b"} else { @x }");
+    } else { put(&mut standard,&full); }
+    put(&mut drawn.body,&start);
+    put(&mut drawn.body,&standard);
+    if n == 2 && !has_own(&c.model,1) {
+        put(&mut drawn.other,&start);
+        say(&mut drawn.other,&e,b" if @s.len() <= 16 {");
+        lgra_columns::readout(&mut drawn.other,&c,true,false);
+        let mut s = env();
+        set(&mut s,b"x",&standard);
+        say(&mut drawn.other,&s,b"} else { @x }");
+        cert_text::reset(&mut drawn.variant,b"small-graph-gather");
+    }
+    drawn
+}
+
+/// Several outputs without a vector. With `capacity` slots the result is one
+/// array for each output over all vertices, and no root is given. Capacity 0
+/// asks for the outputs of the root. `record` is the name of a record that
+/// takes them in the order of `fields`, or empty for an array.
+pub fn draw_multi(model: &[u64], names: &List, p: &[u8], teacher: &[u8], capacity: usize, record: &[u8], fields: &List) -> Drawn
+    uses alloc
+{
+    if !network::valid_multi(&model) { return lgra_text::refused(b"invalid multi-output network"); }
+    let count = lgra_columns::outputs(&model);
+    if record.len() > 0 && entries(&fields) != count { return lgra_text::refused(b"invalid multi-output network"); }
+    if record.len() == 0 && capacity > 0 && count != 1 { return lgra_text::refused(b"invalid multi-output network"); }
+    let slices = lgra_columns::node_columns(&model)+lgra_columns::edge_columns(&model)+2;
+    let mut total = slices;
+    if capacity == 0 { total += 1; }
+    if entries(&names) != total || capacity > 4096 { return lgra_text::refused(b"wrong output capacity or graph arguments"); }
+    let mut root: Vec<u8> = vec_new();
+    let mut layers = depth(&model);
+    if capacity == 0 {
+        let last = entry(&names,slices);
+        cert_text::reset(&mut root,&last);
+        layers -= 1;
+    }
+    let out = lgra_edges::fallback(&teacher,&names,slices);
+    let c = lgra_columns::columns(&model,&names,&p,&root,&out,&record,&fields,layers);
+    let mut e = letters(&c);
+    set_number(&mut e,b"n",capacity);
+    let mut invalid = text(&e,b"(@r as usize) >= @b.len() || @b.len() > 4096");
+    if capacity > 0 {
+        let bounded = text(&e,b"@b.len() == 0 || @b.len() > @n");
+        cert_text::reset(&mut invalid,&bounded);
+    }
+    let mut start = guards(&c,&names,&invalid);
+    let answer = constant_answer(&c,capacity);
+    if answer.len() > 0 {
+        set(&mut e,b"y",&answer);
+        line(&mut start,&e,b"if @s.len() == 0 { return @y; }");
+    }
+    if capacity == 0 { return rooted(&c,&start); }
+    let mut drawn = lgra_text::drawn();
+    put(&mut drawn.body,&start);
+    vertices(&mut drawn.body,&c,capacity,false);
+    if direct_sums(&c.model) {
+        put(&mut drawn.other,&start);
+        vertices(&mut drawn.other,&c,capacity,true);
+        cert_text::reset(&mut drawn.variant,b"direct-output-scatter");
+    }
+    drawn
+}

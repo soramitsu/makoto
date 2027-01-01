@@ -1,0 +1,45 @@
+// The low half orders rows with the same mixed value by original index.
+fn key(i: usize) -> u64 {
+    let z = ((i as u64)+1) *% 0x9e3779b97f4a7c15;
+    let mix = ((z ^ (z >> 29)) *% 0xbf58476d1ce4e5b9) >> 32;
+    (mix << 32) | (i as u64)
+}
+
+// Keep the k smallest keys in a maximum heap. Its root is the inclusive
+// cutoff. The extra slot holds the next replacement for drop_root.
+fn cutoff(n: usize, k: usize) -> Option<u64> uses alloc {
+    let mut keys: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut keys,k+1) { return None; }
+    for i in 0usize..k {
+        vec_push(&mut keys,0);
+        heap::raise(&mut keys,i,key(i));
+    }
+    vec_push(&mut keys,0);
+    for i in k..n {
+        let next = key(i);
+        if next < keys[0] {
+            keys[k] = next;
+            heap::drop_root(&mut keys,k);
+        }
+    }
+    Some(keys[0])
+}
+
+// Select the held-out fifth of the distinct observations. Both outputs
+// preserve input order, including when the caller keeps every row.
+pub fn observed(n: usize, keep_all: bool, train: &mut Vec<usize>, held: &mut Vec<usize>)
+        -> Option<()> uses alloc {
+    if n == 0 || n > 65536 || train.len() != 0 || held.len() != 0 { return None; }
+    let count = if keep_all || n < 8 { 0usize } else { n/5 };
+    if !vec_try_reserve(&mut train,n-count) || !vec_try_reserve(&mut held,count) { return None; }
+    if count == 0 {
+        for i in 0usize..n { vec_push(&mut train,i); }
+        return Some(());
+    }
+    let limit = cutoff(n,count)?;
+    for i in 0usize..n {
+        if key(i) <= limit { vec_push(&mut held,i); }
+        else { vec_push(&mut train,i); }
+    }
+    Some(())
+}

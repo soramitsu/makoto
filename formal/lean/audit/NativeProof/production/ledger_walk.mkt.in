@@ -1,0 +1,213 @@
+
+// ---- The ledger of one program that has an assumption in every place ---------------
+//
+// Appended to copies of ob_ledger.mkt by runner/ledger.sh. `observe` says
+// whether this copy finds each lemma without a proof and each `assume` step
+// once, in the order of the source, with its identity, statement and
+// position. No front end makes this program, and no validator sees it.
+
+fn given_fields(w: &mut World, fields: &[u64]) -> Option<u64> uses alloc { image::node(&mut w.p,&fields) }
+fn given_pair(w: &mut World, a: u64, b: u64) -> Option<u64> uses alloc {
+    let fields = [a, b];
+    image::node(&mut w.p,&fields)
+}
+fn given_triple(w: &mut World, a: u64, b: u64, c: u64) -> Option<u64> uses alloc {
+    let fields = [a, b, c];
+    image::node(&mut w.p,&fields)
+}
+// A variant whose fields are in a block of their own.
+fn given_two(w: &mut World, k: u64, a: u64, b: u64) -> Option<u64> uses alloc {
+    let v = given_pair(&mut w,a,b)?;
+    given_pair(&mut w,k,v)
+}
+fn given_three(w: &mut World, k: u64, a: u64, b: u64, c: u64) -> Option<u64> uses alloc {
+    let v = given_triple(&mut w,a,b,c)?;
+    given_pair(&mut w,k,v)
+}
+fn given_none(w: &mut World) -> Option<u64> uses alloc {
+    let nothing: [u64; 0] = [0u64; 0];
+    image::list(&mut w.p,&nothing)
+}
+fn given_one(w: &mut World, x: u64) -> Option<u64> uses alloc {
+    let one = [x];
+    image::list(&mut w.p,&one)
+}
+fn given_lists(w: &mut World, x: u64, y: u64) -> Option<u64> uses alloc {
+    let two = [x, y];
+    image::list(&mut w.p,&two)
+}
+
+// The place of site n. No two assumptions share it.
+fn given_place(w: &mut World, n: u64) -> Option<u64> uses alloc { given_triple(&mut w,0,n+1,n) }
+fn given_false(w: &mut World) -> Option<u64> uses alloc {
+    let nil = 0u64;
+    let ty = given_pair(&mut w,core_ids::TY_BOOL,nil)?;
+    let kind = given_pair(&mut w,core_ids::SPECKIND_BOOL,nil)?;
+    given_triple(&mut w,kind,nil,ty)
+}
+fn given_step(w: &mut World, kind: u64, n: u64) -> Option<u64> uses alloc {
+    let place = given_place(&mut w,n)?;
+    given_triple(&mut w,kind,n,place)
+}
+fn given_assumption(w: &mut World) -> Option<u64> uses alloc {
+    let e = given_false(&mut w)?;
+    let one = [e];
+    let v = given_fields(&mut w,&one)?;
+    given_pair(&mut w,GHOSTKIND_ASSUME,v)
+}
+// A list with only the assumption of site n, as proof steps or statements.
+fn given_steps(w: &mut World, n: u64) -> Option<u64> uses alloc {
+    let kind = given_assumption(&mut w)?;
+    let s = given_step(&mut w,kind,n)?;
+    given_one(&mut w,s)
+}
+fn given_block(w: &mut World, n: u64) -> Option<u64> uses alloc {
+    let kind = given_assumption(&mut w)?;
+    let own = given_pair(&mut w,STMTKIND_GHOST,kind)?;
+    let s = given_step(&mut w,own,n)?;
+    given_one(&mut w,s)
+}
+fn given_name(w: &mut World, text: &[u8]) -> Option<u64> uses alloc {
+    let m = image::intern(&mut w.p,b"audit")?;
+    let n = image::intern(&mut w.p,&text)?;
+    given_pair(&mut w,m,n)
+}
+
+// `body` is 0 or the address of a list plus one.
+fn given_lemma(w: &mut World, text: &[u8], body: u64, n: u64) -> Option<u64> uses alloc {
+    let none = given_none(&mut w)?;
+    let d = image::block(&mut w.p,core_ids::LEMMA_SIZE)? as u64;
+    let named = given_name(&mut w,&text)?;
+    let place = given_place(&mut w,n)?;
+    image::set(&mut w.p,d,LEMMA_NAME,named);
+    image::set(&mut w.p,d,LEMMA_SPAN,place);
+    image::set(&mut w.p,d,LEMMA_BODY,body);
+    let empty: [usize; 4] = [LEMMA_LOCALS,LEMMA_REQUIRES,LEMMA_ENSURES,core_ids::LEMMA_PARAMS];
+    for i in 0usize..4 { image::set(&mut w.p,d,empty[i],none); }
+    Some(d)
+}
+fn given_function(w: &mut World, text: &[u8], list: u64) -> Option<u64> uses alloc {
+    let none = given_none(&mut w)?;
+    let d = image::block(&mut w.p,core_ids::FUNC_SIZE)? as u64;
+    let named = given_name(&mut w,&text)?;
+    image::set(&mut w.p,d,FUNC_NAME,named);
+    image::set(&mut w.p,d,FUNC_LOCALS,none);
+    image::set(&mut w.p,d,FUNC_BODY,list+1);
+    Some(d)
+}
+
+// Assumptions 1 to 6 below the steps of a lemma.
+fn given_proof(w: &mut World) -> Option<u64> uses alloc {
+    let nil = 0u64;
+    let mut inner: Vec<u64> = vec_new();
+    for n in 1u64..7 { let s = given_steps(&mut w,n)?; push(&mut inner,s); }
+    let under = given_two(&mut w,GHOSTKIND_ASSERTBY,nil,inner[0])?;
+    let four = [nil, nil, nil, inner[1]];
+    let v = given_fields(&mut w,&four)?;
+    let every = given_pair(&mut w,GHOSTKIND_ASSERTFORALL,v)?;
+    let either = given_three(&mut w,GHOSTKIND_IF,nil,inner[3],inner[2])?;
+    let first = given_pair(&mut w,nil,inner[4])?;
+    let second = given_pair(&mut w,nil,inner[5])?;
+    let arms = given_lists(&mut w,first,second)?;
+    let choice = given_two(&mut w,GHOSTKIND_MATCH,arms,nil)?;
+    let kinds = [under, every, either, choice];
+    let mut steps: Vec<u64> = vec_new();
+    for i in 0usize..4 { let s = given_step(&mut w,kinds[i],nil)?; push(&mut steps,s); }
+    image::list(&mut w.p,&steps)
+}
+// Assumptions 7 to 12 after a statement that ends the function.
+fn given_body(w: &mut World) -> Option<u64> uses alloc {
+    let nil = 0u64;
+    let mut inner: Vec<u64> = vec_new();
+    for n in 7u64..13 { let s = given_block(&mut w,n)?; push(&mut inner,s); }
+    let stop = given_pair(&mut w,core_ids::STMTKIND_UNREACHABLE,nil)?;
+    let branch = given_three(&mut w,STMTKIND_IF,nil,inner[1],inner[0])?;
+    let first = given_pair(&mut w,inner[2],nil)?;
+    let second = given_pair(&mut w,inner[3],nil)?;
+    let arms = given_lists(&mut w,first,second)?;
+    let choice = given_two(&mut w,STMTKIND_SWITCH,arms,nil)?;
+    let six = [inner[5], nil, nil, inner[4], nil, nil];
+    let v = given_fields(&mut w,&six)?;
+    let again = given_pair(&mut w,STMTKIND_WHILE,v)?;
+    let kinds = [stop, branch, choice, again];
+    let mut all: Vec<u64> = vec_new();
+    for i in 0usize..4 { let s = given_step(&mut w,kinds[i],nil)?; push(&mut all,s); }
+    image::list(&mut w.p,&all)
+}
+
+// Whether entry i has this kind, identity and statement, and the place of n.
+fn entry_is(w: &World, l: &Ledger, i: usize, kind: u64, id: &[u8], statement: &[u8], n: u64) -> bool uses alloc {
+    let at = LEDGER*i;
+    let own = ob_world::name_text(&w,l.entries[at+1]);
+    let shown = ob_world::name_text(&w,l.entries[at+3]);
+    let place = l.entries[at+2];
+    // No assumption stands at address 0: the image begins with other cells.
+    if place == 0 || l.entries[at] != kind { return false; }
+    if !std::bytes::equal(&own,&id) || !std::bytes::equal(&shown,&statement) { return false; }
+    get(&w.p,place,core_ids::SPAN_LO) == n && get(&w.p,place,core_ids::SPAN_HI) == n+1
+}
+
+fn given_root(w: &mut World, lemmas: &[u64], fns: &[u64]) -> Option<()> uses alloc {
+    let root = image::block(&mut w.p,core_ids::PROGRAM_SIZE)? as u64;
+    let a = image::list(&mut w.p,&lemmas)?;
+    let b = image::list(&mut w.p,&fns)?;
+    image::set(&mut w.p,root,PROGRAM_LEMMAS,a);
+    image::set(&mut w.p,root,PROGRAM_FNS,b);
+    w.p.root = root;
+    Some(())
+}
+
+// None is an error of the fixture, never of the copy.
+pub fn observe() -> Option<bool> uses alloc {
+    let mut w = ob_world::new_world(2)?;
+    let nothing: [u64; 0] = [0u64; 0];
+    given_root(&mut w,&nothing,&nothing)?;
+    let empty = ledger(&mut w);
+    if empty.width != 0 || empty.entries.len() != 0 { return Some(false); }
+    let none = given_none(&mut w)?;
+    let clean = given_lemma(&mut w,b"clean",none+1,50)?;
+    let unused = given_lemma(&mut w,b"unused",0,51)?;
+    let steps = given_proof(&mut w)?;
+    let proof_steps = given_lemma(&mut w,b"proof",steps+1,52)?;
+    let quiet = given_function(&mut w,b"clean",none)?;
+    let list = given_body(&mut w)?;
+    let uncalled = given_function(&mut w,b"uncalled",list)?;
+    // A lemma that uses the unproved one, and a function that calls the last.
+    let nil = 0u64;
+    let asks = given_two(&mut w,GHOSTKIND_LEMMACALL,nil,1)?;
+    let ask = given_step(&mut w,asks,nil)?;
+    let one = given_one(&mut w,ask)?;
+    let user = given_lemma(&mut w,b"user",one+1,53)?;
+    let callee = given_pair(&mut w,nil,1)?;
+    let four = [nil, callee, nil, nil];
+    let v = given_fields(&mut w,&four)?;
+    let calls = given_pair(&mut w,STMTKIND_CALL,v)?;
+    let call = given_step(&mut w,calls,nil)?;
+    let only = given_one(&mut w,call)?;
+    let caller = given_function(&mut w,b"caller",only)?;
+    let lemmas = [clean, unused, proof_steps, user];
+    let fns = [quiet, uncalled, caller];
+    given_root(&mut w,&lemmas,&fns)?;
+    let l = ledger(&mut w);
+    if w.failed { return None; }
+    if l.width != 13 || l.entries.len() != 13*LEDGER { return Some(false); }
+    let first = entry_is(&w,&l,0,LEDGER_AXIOM,b"audit::unused",
+        b"axiom audit::unused: requires [] ensures []",
+        51);
+    if !first { return Some(false); }
+    for i in 1usize..13 {
+        let mut id: Vec<u8> = vec_new();
+        if i < 7 { cat(&mut id,b"audit::proof#s"); } else { cat(&mut id,b"audit::uncalled#s"); }
+        cat_number(&mut id,i as u64);
+        if !entry_is(&w,&l,i,LEDGER_ASSUME,&id,b"false",i as u64) { return Some(false); }
+    }
+    // Rows 0 to 2 are the functions and 3 to 6 the lemmas. An unproved lemma
+    // counts for the one that uses it, not for itself.
+    for row in 0usize..7 {
+        for k in 0usize..13 {
+            let own = (row == 1 || row == 2) && k >= 7 || row == 5 && k >= 1 && k < 7 || row == 6 && k == 0;
+            if (l.sets[13*row+k] != 0) != own { return Some(false); }
+        }
+    }
+    Some(true)
+}

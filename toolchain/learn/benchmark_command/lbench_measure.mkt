@@ -1,0 +1,114 @@
+// Native selection between two functions of a program that has passed its
+// complete proof replay.
+//
+// Interface
+//   measure(h, p, e, f, g, c, alone, d, problem)      time the teacher f and
+//                          the candidate g on given rows with given results.
+//                          `alone` calibrates each row by itself. The node of
+//                          the report, or NONE with the reason
+//   source(h, p, e, f, g, c, alone, out, problem)     the C text for it
+//   refinement(x, p, e, f, g, inputs, out, problem)   the C text for two
+//                          functions whose results may differ, on the rows of
+//                          a file. The number of rows, or 0 with the reason
+//   run(text, rows, extra, d, problem)                build and time a text
+//                          with more flags for Clang
+//   run_alone(text, rows, d, problem)                 the same with one series
+//                          for each row
+//   finish(out, alone)     the end of such a text after its table
+//   pair(h, left, right, problem)                     join the results of two
+//                          functions on the same rows
+//
+// For `measure` and `source` the program is emitted without exports. The
+// proof decides what may be selected. A measurement decides nothing else.
+use cert_text::List;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use image::Image;
+use int_heap::Heap;
+use int_state::Exec;
+use lbench_cases::Cases;
+use lbench_library::Exports;
+
+const SYSTEM: [u8; 51] = b"native selection requires macOS or Linux with Clang";
+
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+fn admitted(p: &Image, f: usize, g: usize, rows: usize, problem: &mut Vec<u8>) -> bool uses alloc,env {
+    if !lbench_native::supported() { return fail(&mut problem,&SYSTEM); }
+    if rows < 1 || rows > lbench_times::MAX_ROWS {
+        put(&mut problem,b"expected 1..=");
+        cert_text::number(&mut problem,lbench_times::MAX_ROWS as u64);
+        return fail(&mut problem,b" native benchmark cases");
+    }
+    if !leval_pure::measurable(&p,f) || !leval_pure::measurable(&p,g) {
+        return fail(&mut problem,b"native selection requires total functions with supported effects");
+    }
+    true
+}
+
+// The program around the table of a benchmark.
+pub fn finish(out: &mut Vec<u8>, alone: bool) uses alloc {
+    if alone { put(&mut out,b"\n#define LEARN_PER_INPUT\n"); }
+    lbench_runner::put_runner(&mut out);
+}
+
+pub fn source(h: &Heap, p: &Image, e: &Exports, f: usize, g: usize, c: &Cases, alone: bool, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc,env {
+    if !admitted(&p,f,g,lbench_cases::count(&c),&mut problem) { return false; }
+    if !lbench_library::emit(&p,&e,&mut out,&mut problem) { return false; }
+    if !lbench_fixture::generate(&h,&p,f,g,&c,lbench_fixture::PLAIN,&mut out,&mut problem) { return false; }
+    finish(&mut out,alone);
+    true
+}
+
+pub fn run(text: &[u8], rows: usize, extra: &List, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let printed = match lbench_native::run_source(&text,&extra,&mut problem) { Some(s) => s, None => { return NONE; }, };
+    let t = match lbench_times::report(&printed,rows,&mut problem) { Some(found) => found, None => { return NONE; }, };
+    let flags = lbench_native::flags(&extra);
+    lbench_report::put_timing(&mut d,&t,&flags)
+}
+
+pub fn run_alone(text: &[u8], rows: usize, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let none = cert_text::list();
+    let printed = match lbench_native::run_source(&text,&none,&mut problem) { Some(s) => s, None => { return NONE; }, };
+    let s = match lbench_times::series(&printed,rows,&mut problem) { Some(found) => found, None => { return NONE; }, };
+    let flags = lbench_native::flags(&none);
+    lbench_report::put_series(&mut d,&s,&flags)
+}
+
+pub fn measure(h: &Heap, p: &Image, e: &Exports, f: usize, g: usize, c: &Cases, alone: bool, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let mut text: Vec<u8> = vec_new();
+    if !source(&h,&p,&e,f,g,&c,alone,&mut text,&mut problem) { return NONE; }
+    let rows = lbench_cases::count(&c);
+    if alone { return run_alone(&text,rows,&mut d,&mut problem); }
+    let none = cert_text::list();
+    run(&text,rows,&none,&mut d,&mut problem)
+}
+
+// Join the results of two functions on the same rows.
+pub fn pair(h: &mut Heap, left: &mut Cases, right: &Cases, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut same = left.arity == right.arity && left.args.len() == right.args.len() && left.teacher.len() == right.teacher.len();
+    let n = if same { left.args.len()/2 } else { 0 };
+    for i in 0usize..n {
+        let one = int_heap::same(&mut h,lbench_cases::value(&left.args,i),lbench_cases::value(&right.args,i));
+        if !one { same = false; }
+    }
+    if !same { return fail(&mut problem,b"native comparison needs identical input rows"); }
+    for i in 0usize..right.teacher.len() { lbench_times::append(&mut left.candidate,right.teacher[i]); }
+    for i in 0usize..right.teacher_after.len() { lbench_times::append(&mut left.candidate_after,right.teacher_after[i]); }
+    true
+}
+
+// Both results and all final states are checked against the interpreter.
+pub fn refinement(x: &mut Exec, p: &Image, e: &Exports, f: usize, g: usize, inputs: &[u8], out: &mut Vec<u8>, problem: &mut Vec<u8>) -> usize uses alloc,env,io {
+    if !lbench_native::supported() { let _no = fail(&mut problem,&SYSTEM); return 0; }
+    if !lbench_state::matching(&p,f,g,&mut problem) { return 0; }
+    let mut left = lbench_cases::cases(0,false);
+    let mut right = lbench_cases::cases(0,false);
+    if !lbench_state::observe_inputs(&mut x,&p,f,&inputs,&mut left,&mut problem) { return 0; }
+    if !lbench_state::observe_inputs(&mut x,&p,g,&inputs,&mut right,&mut problem) { return 0; }
+    if !lbench_library::emit(&p,&e,&mut out,&mut problem) || !pair(&mut x.h,&mut left,&right,&mut problem) { return 0; }
+    if !lbench_fixture::generate(&x.h,&p,f,g,&left,lbench_fixture::REFINED,&mut out,&mut problem) { return 0; }
+    lbench_runner::put_runner(&mut out);
+    lbench_cases::count(&left)
+}

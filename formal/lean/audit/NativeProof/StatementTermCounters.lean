@@ -2,19 +2,20 @@ import audit.NativeProof.StatementTermGoal
 
 /-! The printer counters never decrease.
 
-`StatementTermSource` models Rust's three `u32` counters `next_z`, `next_witness` and
-`next_let` as natural numbers. The models agree on a run exactly when no Rust increment starts
-at `u32::MAX`. The generated model changes a counter only in `choose`, by adding one to
+`StatementTermSource` models the three `u64` counters `next_z`, `next_witness` and
+`next_let` as natural numbers. The models agree on a run exactly when no increment starts
+at `u64::MAX`. The generated model changes a counter only in `choose`, by adding one to
 `nextWitness` or `nextLet` and by setting `nextZ` to the result of `search`, which adds one
 per iteration. This module proves that no operation of the model decreases a counter on
 success (`Mono`): every primitive, the generated `term` with its loops, `isolate`, and the
 generated statement frame as the replay driver runs it (`goal_mono`). So on a successful run
 every intermediate counter value is at most the final one, and when the final values are below
 `2 ^ 32`, as the replay driver checks for each statement, no increment of that run starts at
-`u32::MAX`. -/
+`u64::MAX`. -/
 
 namespace NativeProof.StatementTermCounters
 open StatementTermSource
+open StatementTerms (capture propagate)
 
 /-- The counters of `q` are at least those of `p`. -/
 def Le (p q : Printer) : Prop :=

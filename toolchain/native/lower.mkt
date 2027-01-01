@@ -721,11 +721,60 @@ fn is_zero(o: &Lower, c: &Core, a: usize) -> bool {
     return from != NONE && core::operand_value(&c, from) == 0;
 }
 
+// Start with at most eight stores of the same register. Grow the initialized
+// prefix to one block, then reuse it so even the largest array needs just
+// one short loop. Every copy reads at most the bytes before its destination.
+fn repeat_scalar(o: &mut Lower, to: Spot, r: usize, stride: usize, size: usize) uses alloc {
+    let block: usize = 128;
+    let first = address(&mut o, to);
+    let mut filled: usize = 0;
+    while filled < size && filled < 8 * stride
+        decreases size - filled
+    {
+        emit(&mut o, b"store", first, filled, r);
+        filled += stride;
+    }
+    if filled == size { return; }
+    let next = fresh(&mut o, ADDRESS);
+    while filled < block && filled <= size - filled
+        decreases size - filled
+    {
+        emit(&mut o, b"offset", next, first, filled);
+        emit(&mut o, b"copy", next, first, filled);
+        filled += filled;
+    }
+    if size - filled >= block {
+        let limit = size - size % block;
+        let end = compute(&mut o, b"offset", ADDRESS, first, limit);
+        emit(&mut o, b"offset", next, first, filled);
+        let fill = label(&mut o);
+        let after = label(&mut o);
+        jump(&mut o, fill);
+        start(&mut o, fill);
+        emit(&mut o, b"copy", next, first, block);
+        emit(&mut o, b"offset", next, next, block);
+        let on = compute(&mut o, b"ne", core::BOOL, next, end);
+        branch(&mut o, on, fill, after);
+        start(&mut o, after);
+        filled = limit;
+    }
+    if filled < size {
+        emit(&mut o, b"offset", next, first, filled);
+        emit(&mut o, b"copy", next, first, size - filled);
+    }
+}
+
 fn repeat_element(o: &mut Lower, c: &Core, f: usize, x: usize, to: Spot) uses alloc {
     let count = core::array_length(&c, to.ty);
     let value = core::lhs(&c, x);
     if count == 0 { return; }
     if is_zero(&o, &c, value) { clear(&mut o, to, extent::size(&c, to.ty)); return; }
+    let ty = core::element(&c, to.ty);
+    if simple(&c, ty) && core::operand_kind(&c, value) == core::COPY {
+        let r = register(&mut o, &c, f, value);
+        repeat_scalar(&mut o, to, r, extent::stride(&c, to.ty), extent::size(&c, to.ty));
+        return;
+    }
     let head = label(&mut o);
     let after = label(&mut o);
     let i = known(&mut o, core::U64, 0);

@@ -10,11 +10,22 @@
 # shellcheck shell=sh
 # shellcheck disable=SC2154
 . "$tests/lib.sh"
-makotoc=${tool%kamotsu}makotoc
+# The time that Lean gets for one goal. A host with much other work needs more
+# than the 120 seconds, and a stop by the clock says nothing about the goal.
+export SANIWA_PRODUCER_SECONDS="${SANIWA_PRODUCER_SECONDS:-1800}"
+case "$tool" in
+    *.exe) makotoc=${tool%/*}/makotoc.exe ;;
+    *) makotoc=${tool%/*}/makotoc ;;
+esac
 fixtures=$here/fixtures
 
+# A note is one line of the index, whatever it quotes.
+note() { printf 'note %s\n' "$(printf '%s' "$*" | tr '\n' ' ')" >> "$log/index"; }
 # End a part that this host cannot run. It does not count as passed.
 skip() { echo "$*" > "$log/skipped"; exit 77; }
+# For a part whose programs import a module of the library that has grown since
+# the transcripts were recorded, see library.sed.
+grown() { : > "$log/grown"; }
 # A check of the part itself, for what a transcript cannot show.
 must() { "$@" || { echo "$0: failed: $*" >&2; exit 1; }; }
 
@@ -38,7 +49,13 @@ make_kept() { # NAME COMMAND ...
     done
     echo $$ > "$keep/$want.lock/owner"
     status=0
-    [ -e "$keep/$want" ] || (cd "$root" && OPTIMIZE=${OPTIMIZE:--O1} "$@") > "$log/make" 2>&1 || status=$?
+    [ -e "$keep/$want" ] || (
+        cd "$root" || exit 1
+        case $(uname -s) in
+            MINGW*|MSYS*|CYGWIN*) export CC="${CC:-$root/toolchain/host/windows/cc}" ;;
+        esac
+        OPTIMIZE=${OPTIMIZE:--O1} "$@"
+    ) > "$log/make" 2>&1 || status=$?
     rm -rf "$keep/$want.lock"
     [ "$status" = 0 ] || { cat "$log/make" >&2; echo "$0: cannot build $want" >&2; exit 1; }
 }
@@ -148,7 +165,7 @@ policy() { # FILE CAPABILITY ...
 
 # The place of an obligation in a certificate, and the digest of its evidence.
 index_of() { # CERTIFICATE ID
-    flat "$1" | ID="\"$2\"" awk '$2 == ENVIRON["ID"] && match($1, /^\.obligations\[[0-9]+\]\.id$/) { print substr($1, 14, RLENGTH - 17) }'
+    flat "$1" | ID="\"$2\"" awk 'substr($0, length($1) + 2) == ENVIRON["ID"] && match($1, /^\.obligations\[[0-9]+\]\.id$/) { print substr($1, 14, RLENGTH - 17) }'
 }
 evidence_of() { # CERTIFICATE ID
     flat "$1" | sed -n "s/^\\.obligations\\[$(index_of "$1" "$2")\\]\\.evidence \"sha256:\\(.*\\)\"\$/\\1/p"
@@ -250,4 +267,15 @@ connect() { # BYTES PROGRAM ARGUMENT ...
     must test ! -s "$log/child"
     must test ! -s "$log/peer"
     note "the program ended with $status"
+}
+# The identity and digest of each goal of a package, in the order of the names.
+goals_of() { # PACKAGE
+    "$makotoc" --message-format json obligations "$1" > "$log/goals" 2>&1 || { echo "$0: no goals of $1" >&2; exit 1; }
+    sed -n 's/.*"goal":"\([^"]*\)","id":"\([^"]*\)","kind":"obligation".*/\2 \1/p' "$log/goals" | sort
+}
+# The same from its lock, with the proof or `-`.
+entries() { # PACKAGE
+    awk '/^\[\[/ { on = $0 == "[[obligation]]"; if (on) n++ }
+        on && $2 == "=" { value[n, $1] = $3; gsub(/"/, "", value[n, $1]) }
+        END { for (i = 1; i <= n; i++) print value[i, "id"], value[i, "goal"], ((i, "proof") in value ? value[i, "proof"] : "-") }' "$1/Kamotsu.lock" | sort
 }

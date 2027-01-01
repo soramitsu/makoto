@@ -4,6 +4,7 @@
 //   core-cases operators [bytes]      check the integer operators against
 //                                     int_operators, or those of all bytes
 //   core-cases facts PROGRAM SCRIPT   print the facts of int_facts
+//   core-cases program FILE K         print the K-th program of a case file
 //
 // A case file holds these lines:
 //
@@ -13,12 +14,15 @@
 //                    fact, and all lines of that kind are given in order.
 //   no KIND          the answer has no such line
 //   same N           the answer is that of the request N places above
+//   other N          it is another answer than that of the request N places
+//                    above. Lines about this answer may follow.
 //   $X TEXT          $X below stands for this text, X being a capital letter
 //   # TEXT           a comment
 //
 // A star stands for text that the case makes no claim about: a whole word or
 // part of one, or the rest of the line at its end. <name> also stands for any
-// word, but for the same one everywhere below a program. A case makes no claim
+// word, but for the same one everywhere below a program. >N stands for a
+// number above N, and A|B for either of two words. A case makes no claim
 // about the kinds of facts that it does not name.
 use image::Image;
 use core_types::put;
@@ -61,6 +65,24 @@ fn matches(pattern: &[u8], text: &[u8]) -> bool {
     i == pattern.len()
 }
 
+// Whether a word matches one of the patterns between vertical bars.
+fn one_matches(patterns: &[u8], text: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at <= patterns.len() {
+        let mut end = at;
+        while end < patterns.len() && patterns[end] != 124 { end += 1; }
+        if matches(&patterns[at..end],&text) { return true; }
+        at = end+1;
+    }
+    false
+}
+
+// Whether a word is a number above that of a pattern >N.
+fn above(pattern: &[u8], text: &[u8]) -> bool {
+    let least = match std::decimal::parse_u64(&pattern[1..pattern.len()]) { Some(n) => n, None => { return false; }, };
+    match std::decimal::parse_u64(&text) { Some(n) => n > least, None => false, }
+}
+
 fn word_end(t: &[u8], from: usize) -> usize {
     let mut at = from;
     while at < t.len() && t[at] != 32 { at += 1; }
@@ -95,7 +117,8 @@ fn line_matches(pattern: &[u8], text: &[u8], names: &mut Vec<u8>) -> bool uses a
         if c > i+2 && pattern[i] == 60 && pattern[c-1] == 62 {
             if !named(&mut names,&pattern[i..c],&text[j..d]) { return false; }
         }
-        else if !matches(&pattern[i..c],&text[j..d]) { return false; }
+        else if c > i+1 && pattern[i] == 62 { if !above(&pattern[i..c],&text[j..d]) { return false; } }
+        else if !one_matches(&pattern[i..c],&text[j..d]) { return false; }
         i = c+1;
         j = d+1;
     }
@@ -143,15 +166,16 @@ fn compare(stored: &[u8], answer: &[u8], names: &mut Vec<u8>) -> bool uses alloc
     true
 }
 
-// Whether an answer is that of the request N places above. `ends` holds the
-// end of every earlier answer.
-fn same(answers: &[u8], ends: &[u64], stored: &[u8], answer: &[u8]) -> bool {
+// Whether an answer is that of the request N places above, or for `other`
+// is another one. `ends` holds the end of every earlier answer.
+fn repeats(answers: &[u8], ends: &[u64], stored: &[u8], answer: &[u8], other: bool) -> bool {
     let end = line_end(&stored,0);
-    let back = match std::decimal::parse_u64(&stored[5..end]) { Some(n) => n as usize, None => { return false; }, };
+    let start = if other { 6usize } else { 5 };
+    let back = match std::decimal::parse_u64(&stored[start..end]) { Some(n) => n as usize, None => { return false; }, };
     if back == 0 || back > ends.len() { return false; }
     let k = ends.len()-back;
     let from = if k == 0 { 0usize } else { ends[k-1] as usize };
-    is(&answers[from..ends[k] as usize],&answer)
+    is(&answers[from..ends[k] as usize],&answer) != other
 }
 
 fn requests(path: &[u8], p: &Image, text: &[u8], t: &mut Tally) uses alloc, io {
@@ -174,7 +198,12 @@ fn requests(path: &[u8], p: &Image, text: &[u8], t: &mut Tally) uses alloc, io {
         t.requests += 1;
         // Only a case that says so may be refused.
         let mut wrong = false;
-        if starts(&text[from..to],0,b"same ") { wrong = !same(&answers,&ends,&text[from..to],&answer); }
+        if starts(&text[from..to],0,b"same ") { wrong = !repeats(&answers,&ends,&text[from..to],&answer,false); }
+        else if starts(&text[from..to],0,b"other ") {
+            let next = line_end(&text,from)+1;
+            wrong = !repeats(&answers,&ends,&text[from..to],&answer,true) || starts(&answer,0,b"error ")
+                || next < to && !compare(&text[next..to],&answer,&mut names);
+        }
         else if from == to || !starts(&text[from..to],0,b"error") && starts(&answer,0,b"error ") { wrong = starts(&answer,0,b"error "); }
         else { wrong = !compare(&text[from..to],&answer,&mut names); }
         put(&mut answers,&answer);
@@ -225,6 +254,36 @@ fn expanded(file: &[u8], line: &[u8]) -> Vec<u8> uses alloc {
     out
 }
 
+// The JSON of the program in a line. An abbreviation may use others, up to a
+// depth of four.
+fn whole(file: &[u8], line: &[u8]) -> Vec<u8> uses alloc {
+    let first = expanded(&file,&line);
+    let second = expanded(&file,&first);
+    let third = expanded(&file,&second);
+    expanded(&file,&third)
+}
+
+// Print the program number k of a case file.
+fn print_program(path: &[u8], k: u64) -> bool uses alloc, fs, io {
+    let mut text: Vec<u8> = vec_new();
+    if !read_file(&path,&mut text) { return false; }
+    let mut at = 0usize;
+    let mut left = k;
+    while at < text.len() {
+        let end = line_end(&text,at);
+        if starts(&text,at,b"program ") {
+            if left == 1 {
+                let json = whole(&text,&text[at+8..end]);
+                print_bytes(&json);
+                return true;
+            }
+            left = left -% 1;
+        }
+        at = end+1;
+    }
+    false
+}
+
 // The requests about one program.
 fn program(s: &wire::Layout, path: &[u8], json: &[u8], text: &[u8], t: &mut Tally) -> Option<bool> uses alloc, io {
     let ty = wire::named(&s,b"Program")?;
@@ -249,11 +308,7 @@ fn check(s: &wire::Layout, path: &[u8], t: &mut Tally) -> bool uses alloc, fs, i
             to = line_end(&text,to);
             if to < text.len() { to += 1; }
         }
-        // An abbreviation may use others, up to a depth of four.
-        let first = expanded(&text,&text[at+8..end]);
-        let second = expanded(&text,&first);
-        let third = expanded(&text,&second);
-        let json = expanded(&text,&third);
+        let json = whole(&text,&text[at+8..end]);
         let read = match program(&s,&path,&json,&text[end..to],&mut t) { Some(read) => read, None => false, };
         if !read { return false; }
         at = to;
@@ -283,7 +338,19 @@ fn facts(s: &wire::Layout) -> Option<bool> uses alloc, env, fs, io {
     Some(true)
 }
 
+fn chosen() -> Option<bool> uses alloc, env, fs, io {
+    let file = path_argument(2)?;
+    let place = path_argument(3)?;
+    let k = std::decimal::parse_u64(&place)?;
+    Some(print_program(&file,k))
+}
+
 fn work(mode: &[u8]) -> Option<u8> uses alloc, env, fs, io {
+    if is(&mode,b"program") {
+        let done = match chosen() { Some(done) => done, None => false, };
+        if !done { complain(b"usage: core-cases program FILE K",b""); return Some(2); }
+        return Some(0);
+    }
     let s = image::schema()?;
     if is(&mode,b"facts") {
         let done = match facts(&s) { Some(done) => done, None => false, };

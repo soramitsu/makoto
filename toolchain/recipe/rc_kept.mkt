@@ -89,6 +89,13 @@ fn provide_windows(k: &mut Kept, release: bool, needs: u64, carried: &Object, li
     true
 }
 
+// What was measured before stays as it is when an extension of it fails.
+fn copied(d: &mut Doc, n: usize) -> usize uses alloc {
+    let mut other = cert_value::new();
+    let from = cert_value::graft(&mut other,&d,n);
+    cert_value::graft(&mut d,&other,from)
+}
+
 // Exactly what `needs` requires, so that the identity of one root does not
 // depend on the roots planned before it. NONE with the reasons in `list`.
 pub fn libraries(k: &mut Kept, release: bool, needs: u64, carried: &Object, list: &mut Diagnostics) -> usize uses alloc,env,fs,time {
@@ -99,16 +106,20 @@ pub fn libraries(k: &mut Kept, release: bool, needs: u64, carried: &Object, list
     } else if release || rc_target::is_linux(target) {
         if !provide(&mut k,release,needs,&carried,&mut list) { return NONE; }
     }
-    let h = table(&k,release);
-    let mut part = rc_host::restricted(&mut k.d,h,needs,target);
+    let was = table(&k,release);
+    let mut part = rc_host::restricted(&mut k.d,was,needs,target);
     if part != NONE && rc_host::binds_runtime(&k.d,part,target) { return part; }
     if k.sealed { return unapproved(&mut list); }
+    let h = copied(&mut k.d,was);
     let mut good = rc_host::extend(&mut k.d,h,needs,&mut why);
     if good {
         let r = recipe(&mut k,&carried,&mut why);
         good = r != NONE && rc_native::inventory(&mut k.d,r,h,needs,&carried,&mut why);
     }
-    if good { return rc_host::restricted(&mut k.d,h,needs,target); }
+    if good {
+        set(&mut k,release,h);
+        return rc_host::restricted(&mut k.d,h,needs,target);
+    }
     fail(&mut list,&UNAVAILABLE,b"a host library or the host runtime of the checked native build cannot be measured on this host");
     diag::note(&mut list,b"this is an infrastructure condition, not a verdict on the program");
     diag::extend(&mut list,&why);

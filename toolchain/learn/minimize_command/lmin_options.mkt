@@ -1,0 +1,162 @@
+// The options of `kamotsu learn --minimize`. The package command and the
+// program that searches read the same words with this module, so that a
+// wrong option is reported before the package is loaded and nothing is
+// passed on in a second form.
+//
+// Interface
+//   wanted(args)      whether `learn` with these arguments is a search
+//   read(args)        the options, or `problem` with the usage error
+//   whole(text)       a signed decimal in its shortest form, empty for
+//                     anything else
+//   qualified(text)   whether a text is MODULE::FN
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_text::is_digit;
+
+pub const DEFAULT_PROBES: usize = 64;
+const MOST_PROBES: u64 = 1024;
+
+pub struct Options {
+    // An option that was not given is empty. No option takes an empty value.
+    pub item: Vec<u8>, pub guide: Vec<u8>, pub at_most: Vec<u8>, pub inputs: Vec<u8>, pub bounds: Vec<u8>,
+    pub save: Vec<u8>, pub resume: Vec<u8>, pub probes: usize, pub problem: Vec<u8>
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn has(args: &List, words: &[u8]) -> bool uses alloc {
+    for i in 0usize..cert_text::entries(&args) { if cert_text::compare_entry(&args,i,&words) == 0 { return true; } }
+    false
+}
+
+// The other modes of `learn` that take the same flag come first.
+pub fn wanted(args: &List) -> bool uses alloc {
+    if cert_text::entries(&args) == 0 { return false; }
+    let first = cert_text::entry(&args,0);
+    match cert_text::word_index(b"--compare --synthesize --superoptimize --check-equivalence --check-refinement --inspect",&first) {
+        Some(_) => { return false; }, None => {},
+    }
+    !has(&args,b"--evaluate") && has(&args,b"--minimize")
+}
+
+pub fn whole(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    let mut below = false;
+    if text.len() > 0 && (text[0] == 43 || text[0] == 45) { below = text[0] == 45; at = 1; }
+    if at == text.len() { return out; }
+    for i in at..text.len() { if !is_digit(text[i]) { return out; } }
+    while at+1 < text.len() && text[at] == 48 decreases text.len()-at { at += 1; }
+    if below && text[at] != 48 { put(&mut out,b"-"); }
+    put(&mut out,&text[at..text.len()]);
+    out
+}
+
+fn identifier(text: &[u8]) -> bool {
+    if text.len() == 0 || is_digit(text[0]) { return false; }
+    for i in 0usize..text.len() { if !cert_text::is_letter(text[i]) && !is_digit(text[i]) && text[i] != 95 { return false; } }
+    true
+}
+
+pub fn qualified(text: &[u8]) -> bool {
+    let at = std::bytes::find(&text,b"::",0);
+    at < text.len() && identifier(&text[0..at]) && identifier(&text[at+2..text.len()])
+}
+
+// A count may have a plus sign, as every number that the command reads.
+fn count(text: &[u8]) -> usize uses alloc {
+    if text.len() > 0 && text[0] == 45 { return 0; }
+    let digits = whole(&text);
+    match std::decimal::parse_u64(&digits) { Some(n) => if n <= MOST_PROBES { n as usize } else { 0usize }, None => 0, }
+}
+
+// Whether a text is a JSON array of pairs. Their coordinates need the types
+// of the function.
+fn pairs(text: &[u8]) -> bool uses alloc {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::any(&text,&mut d,&mut problem);
+    if root == cert_value::NONE || cert_value::kind(&d,root) != cert_value::ARRAY { return false; }
+    let mut n = cert_value::first(&d,root);
+    while n != cert_value::NONE {
+        if cert_value::kind(&d,n) != cert_value::ARRAY || cert_value::size(&d,n) != 2 { return false; }
+        n = cert_value::next(&d,n);
+    }
+    true
+}
+
+fn blank() -> Options uses alloc {
+    Options { item: vec_new(), guide: vec_new(), at_most: vec_new(), inputs: vec_new(), bounds: vec_new(),
+        save: vec_new(), resume: vec_new(), probes: DEFAULT_PROBES, problem: vec_new() }
+}
+
+// Whether the flag may still be given.
+fn free(o: &Options, flag: &[u8], probes: bool) -> bool {
+    if is(&flag,b"--item") { return o.item.len() == 0; }
+    if is(&flag,b"--inputs") || is(&flag,b"--bounds") { return o.inputs.len() == 0 && o.bounds.len() == 0; }
+    if is(&flag,b"--probes") { return !probes; }
+    if is(&flag,b"--guide") { return o.guide.len() == 0; }
+    if is(&flag,b"--save") { return o.save.len() == 0; }
+    if is(&flag,b"--resume") { return o.resume.len() == 0; }
+    is(&flag,b"--at-most") && o.at_most.len() == 0
+}
+
+fn name(out: &mut Vec<u8>, problem: &mut Vec<u8>, value: &[u8]) uses alloc {
+    if qualified(&value) { put(&mut out,&value); return; }
+    let why = fill(b"expected MODULE::FN, got `{}`",&value,b"",b"");
+    put(&mut problem,&why);
+}
+
+fn accept(o: &mut Options, flag: &[u8], value: &[u8]) uses alloc {
+    if is(&flag,b"--item") { name(&mut o.item,&mut o.problem,&value); }
+    else if is(&flag,b"--guide") { name(&mut o.guide,&mut o.problem,&value); }
+    else if is(&flag,b"--inputs") { put(&mut o.inputs,&value); }
+    else if is(&flag,b"--save") { put(&mut o.save,&value); }
+    else if is(&flag,b"--resume") { put(&mut o.resume,&value); }
+    else if is(&flag,b"--bounds") {
+        if pairs(&value) { put(&mut o.bounds,&value); }
+        else { put(&mut o.problem,b"--bounds expects a JSON array of [min, max] pairs"); }
+    }
+    else if is(&flag,b"--probes") {
+        o.probes = count(&value);
+        if o.probes == 0 { put(&mut o.problem,b"--minimize --probes takes 1..=1024"); }
+    }
+    else {
+        let digits = whole(&value);
+        if digits.len() > 0 { put(&mut o.at_most,&digits); }
+        else { put(&mut o.problem,b"--at-most takes a Makoto integer in decimal"); }
+    }
+}
+
+pub fn read(args: &List) -> Options uses alloc {
+    let mut o = blank();
+    let mut minimize = false;
+    let mut probes = false;
+    let n = cert_text::entries(&args);
+    let mut i = 0usize;
+    while i < n && o.problem.len() == 0 decreases n-i {
+        let flag = cert_text::entry(&args,i);
+        i += 1;
+        if is(&flag,b"--minimize") && !minimize { minimize = true; continue; }
+        if !free(&o,&flag,probes) {
+            let why = fill(b"unexpected or repeated minimization option `{}`",&flag,b"",b"");
+            put(&mut o.problem,&why);
+            continue;
+        }
+        let mut value: Vec<u8> = vec_new();
+        if i < n { let next = cert_text::entry(&args,i); put(&mut value,&next); }
+        i += 1;
+        if value.len() == 0 || std::bytes::starts_with(&value,b"--") {
+            let why = fill(b"expected a value after `{}`",&flag,b"",b"");
+            put(&mut o.problem,&why);
+            continue;
+        }
+        if is(&flag,b"--probes") { probes = true; }
+        accept(&mut o,&flag,&value);
+    }
+    if o.problem.len() > 0 { return o; }
+    if !minimize { put(&mut o.problem,b"expected --minimize"); }
+    else if o.item.len() == 0 { put(&mut o.problem,b"--minimize requires --item MODULE::FN"); }
+    o
+}

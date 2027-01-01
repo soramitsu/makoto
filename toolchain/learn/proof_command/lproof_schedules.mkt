@@ -1,0 +1,130 @@
+// Allocation witnesses for the schedule comparisons in cases.txt. Each
+// call sees the same starting state and the same allocation stream. Check
+// both results against independent expectations, including spare capacity.
+use image::Image;
+use int_state::Exec;
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+const NEVER: u64 = u64::MAX;
+
+fn call(x: &mut Exec, p: &Image, id: usize, n: u64, fail: u64) -> bool uses alloc,io {
+    x.alloc_mode = if fail == NEVER { int_state::NEVER_FAILS } else { int_state::FAILS_AT };
+    x.alloc_number = fail;
+    int_state::reset(&mut x);
+    let arg = int_heap::number(core_ids::INTTY_USIZE,n);
+    let args = [arg.t,arg.d];
+    let none: [u64; 0] = [];
+    let mut problem: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,id as u64,&args,&none,&mut problem);
+    if frame == 0 { eprint_bytes(&problem); return false; }
+    let returned = int_run::call(&mut x,&p,frame,true);
+    returned && x.stop == int_state::RUNNING && lproof_core::clean(&x)
+}
+
+fn vector(x: &Exec, bytes: &[u8], capacity: u64, allocations: u64) -> bool {
+    let v = x.returned;
+    if int_heap::kind(v) != int_heap::VECTOR || x.allocations != allocations
+        || int_heap::len(&x.h,v.d) != bytes.len()
+        || x.h.cells[(v.d as usize)+int_heap::EXTRA] != capacity { return false; }
+    for i in 0usize..bytes.len() {
+        let byte = int_heap::at(&x.h,v.d,i);
+        let wanted = int_heap::number(core_ids::INTTY_U8,bytes[i] as u64);
+        if byte.t != wanted.t || byte.d != wanted.d { return false; }
+    }
+    true
+}
+
+fn check(x: &mut Exec, p: &Image, id: usize, fail: u64, bytes: &[u8], capacity: u64, allocations: u64)
+        -> bool uses alloc,io {
+    call(&mut x,&p,id,0,fail) && vector(&x,&bytes,capacity,allocations)
+}
+
+fn same(x: &mut Exec, p: &Image, a: usize, b: usize, fail: u64, bytes: &[u8], capacity: u64, allocations: u64)
+        -> bool uses alloc,io {
+    check(&mut x,&p,a,fail,&bytes,capacity,allocations)
+        && check(&mut x,&p,b,fail,&bytes,capacity,allocations)
+}
+
+fn replay(x: &mut Exec, p: &Image, a: usize, b: usize, name: &[u8]) -> bool uses alloc,io {
+    // Reserving two bytes at once avoids the second failure. With all
+    // allocations successful, both calls must emit exactly the same bytes.
+    if equal(&name,b"success") {
+        return check(&mut x,&p,a,NEVER,b"\x04\x04",2,1)
+            && check(&mut x,&p,b,NEVER,b"\x04\x04",2,2)
+            && check(&mut x,&p,a,1,b"\x04\x04",2,1)
+            && check(&mut x,&p,b,1,b"",0,2);
+    }
+    if std::bytes::starts_with(&name,b"success") {
+        if !check(&mut x,&p,a,NEVER,b"\x04\x04",2,1) { return false; }
+        if equal(&name,b"success0") { return check(&mut x,&p,b,NEVER,b"\x04",1,1); }
+        if equal(&name,b"success1") { return check(&mut x,&p,b,NEVER,b"\x03\x04",2,2); }
+        if equal(&name,b"success2") { return check(&mut x,&p,b,NEVER,b"",0,2); }
+    }
+    // The argument n + 1 overflows before the first attempted allocation.
+    if equal(&name,b"hidden0") {
+        return call(&mut x,&p,a,u64::MAX,NEVER) && vector(&x,b"\x04",1,1)
+            && !call(&mut x,&p,b,u64::MAX,NEVER)
+            && x.stop == int_state::FAULTED && x.stop_class == int_heap::OVERFLOW
+            && x.allocations == 0 && lproof_core::clean(&x);
+    }
+    if std::bytes::starts_with(&name,b"hidden") {
+        if !check(&mut x,&p,a,NEVER,b"\x04",1,1) { return false; }
+        if equal(&name,b"hidden1") { return check(&mut x,&p,b,NEVER,b"",2,1); }
+        if equal(&name,b"hidden2") { return check(&mut x,&p,b,NEVER,b"",1,1); }
+        if equal(&name,b"hidden3") { return check(&mut x,&p,b,NEVER,b"",0,1); }
+    }
+    // A zero reservation and a reservation within spare capacity must
+    // leave the first and only allocation at index zero.
+    if equal(&name,b"elided") {
+        return same(&mut x,&p,a,b,NEVER,b"\x04\x04",2,1)
+            && same(&mut x,&p,a,b,0,b"",0,1)
+            && same(&mut x,&p,a,b,1,b"\x04\x04",2,1);
+    }
+    if equal(&name,b"spent") || equal(&name,b"another") {
+        let capacity = if equal(&name,b"spent") { 2u64 } else { 1u64 };
+        return check(&mut x,&p,a,NEVER,b"\x04",capacity,2)
+            && check(&mut x,&p,b,NEVER,b"\x04",1,1)
+            && check(&mut x,&p,a,1,b"",0,2)
+            && check(&mut x,&p,b,1,b"\x04",1,1);
+    }
+    if equal(&name,b"retry") {
+        return same(&mut x,&p,a,b,NEVER,b"\x04",2,1)
+            && check(&mut x,&p,a,0,b"\x04",1,2)
+            && check(&mut x,&p,b,0,b"",0,1);
+    }
+    // The second growth asks for two extra slots after the first push.
+    // Failure must preserve that first byte and the original capacity.
+    if equal(&name,b"earlier") || equal(&name,b"earlier_changed") {
+        if !same(&mut x,&p,a,b,NEVER,b"\x04\x04",3,2)
+            || !same(&mut x,&p,a,b,0,b"",0,1)
+            || !check(&mut x,&p,a,1,b"\x04",1,2) { return false; }
+        if equal(&name,b"earlier") { return check(&mut x,&p,b,1,b"\x04",1,2); }
+        return check(&mut x,&p,b,1,b"",0,2);
+    }
+    false
+}
+
+fn test(name: &[u8], path: &[u8]) -> Option<()> uses alloc,fs,io {
+    let p = lproof_core::load(&path)?;
+    let a = leval_pure::function(&p,b"main::exact");
+    let b = leval_pure::function(&p,b"main::preview");
+    if a == leval_pure::NOWHERE || b == leval_pure::NOWHERE || a == b { return None; }
+    let mut x = int_state::exec(&p);
+    let c = int_run::check_constants(&mut x,&p);
+    if c.bad.len() != 0 || c.undecided.len() != 0 { return None; }
+    if !replay(&mut x,&p,a,b,&name) { return None; }
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let name = match path_argument(1) { Some(n) => n, None => { return 2; }, };
+    let path = match path_argument(2) { Some(p) => p, None => { return 2; }, };
+    if test(&name,&path) == None {
+        eprint_bytes(b"allocation schedule replay failed for ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return 1;
+    }
+    0
+}

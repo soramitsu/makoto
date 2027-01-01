@@ -112,8 +112,12 @@ fn read_command(c: &mut Command) -> bool uses alloc, env, fs, io {
         if os_arg(i,&mut tail) == -2 { break; }
         let flag = match path_argument(i) { Some(s) => s, None => { return false; }, };
         i += 1;
-        if is(&flag,b"--steps") && !c.test { c.steps = true; continue; }
-        if is(&flag,b"--skip-contracts") && !c.test { c.skip = true; continue; }
+        let steps = is(&flag,b"--steps");
+        if steps || is(&flag,b"--skip-contracts") {
+            if c.test { complain(b"unknown option ",&flag); return false; }
+            if steps { c.steps = true; } else { c.skip = true; }
+            continue;
+        }
         if is(&flag,b"--options-told") { c.options_told = true; continue; }
         // Only the prefix may be empty.
         let length = os_arg(i,&mut tail);
@@ -236,8 +240,39 @@ fn error(r: &mut Report, p: &Image, s: &Sources, code: &[u8], span: u64, text: &
     int_report::diagnostic(&mut r,&p,&s,&code,span,&text,&none);
 }
 
+// The metadata of the directory that is standard input. On Linux /dev/fd/0 is
+// a link, which only a path through it follows.
+fn directory_in(out: &mut [u8]) -> bool uses fs {
+    let name = b"/dev/fd/0";
+    if os_path_stat(&name,name.len(),&mut out) == 64 { return out[1] & 240 == 64; }
+    let inside = b"/dev/fd/0/.";
+    let h = os_open(&inside,inside.len(),2);
+    if h < 1 { return false; }
+    let found = os_file_stat(h,&mut out) == 64;
+    let closed = os_close(h);
+    assert closed == 0;
+    found
+}
+
+// What standard input is. If it is closed, the look itself takes its place,
+// so there is a second one while the root directory does. The two differ then
+// and are the same for a directory that was there before.
+fn input_kind() -> u64 uses fs {
+    let mut first: [u8; 64] = [0u8; 64];
+    let mut second: [u8; 64] = [0u8; 64];
+    let one = directory_in(&mut first);
+    let root = os_open(b"/",1,2);
+    let two = directory_in(&mut second);
+    if root > 0 { let closed = os_close(root); assert closed == 0; }
+    if !two { return int_state::READABLE; }
+    // Words 5 and 6 are the device and the file.
+    let mut same = one;
+    for i in 40usize..56 { if first[i] != second[i] { same = false; } }
+    if same { int_state::DIRECTORY } else { int_state::CLOSED }
+}
+
 // `reached` is set when the entry point ran to an end that has a result.
-fn run(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, steps: bool, reached: &mut bool) -> u8 uses alloc, io {
+fn run(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, steps: bool, reached: &mut bool) -> u8 uses alloc, fs, io {
     let mut text: Vec<u8> = vec_new();
     put(&mut text,b"running ");
     put_text(&p,get(&p,p.root,PROGRAM_PACKAGE),&mut text);
@@ -247,6 +282,7 @@ fn run(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, steps: bool, reache
     if entry == 0 { error(&mut r,&p,&s,&int_show::INTERPRETER,0,b"the program has no entry point"); return FAILURE; }
     int_report::flush(&mut r);
     x.live = true;
+    x.input = input_kind();
     int_state::reset(&mut x);
     let frame = int_state::new_frame(&mut x,&p,entry-1);
     let returned = int_run::call(&mut x,&p,frame,false);
@@ -413,14 +449,31 @@ fn examples(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, t: &mut Tally)
 }
 
 // Put `text` at `path`, making missing directories and replacing a report
-// that is already there.
-fn write_report(path: &[u8], text: &[u8]) -> bool uses fs {
+// that is already there. `why` says why there is no report, or nothing.
+fn write_report(path: &[u8], text: &[u8], why: &mut Vec<u8>) uses alloc, fs {
     let mut k = path.len();
     while k > 0 && path[k-1] != 47 { k -= 1; }
-    if k > 1 { match std::fs::create_dir_all(&path[0..k-1]) { Ok(_) => {}, Err(_) => { return false; }, } }
-    match std::fs::write_new(&path,&text) { Ok(_) => { return true; }, Err(e) => { if e != -17 { return false; } }, }
-    if os_unlink(&path,path.len()) < 0 { return false; }
-    match std::fs::write_new(&path,&text) { Ok(_) => true, Err(_) => false, }
+    let n = path.len()-k;
+    if n == 0 || n == 1 && path[k] == 46 || n == 2 && path[k] == 46 && path[k+1] == 46 {
+        put(&mut why,b"expected a file name");
+        return;
+    }
+    let mut code = 0i64;
+    if k > 1 { match std::fs::create_dir_all(&path[0..k-1]) { Ok(_) => {}, Err(e) => { code = e; }, } }
+    // Something else than a directory has its name.
+    if (code == -20 || code == -2 || int_options::is_link(code)) && os_mkdir(&path[0..k-1],k-1) == -17 { code = -17; }
+    if code == 0 {
+        let there = os_open(&path,path.len(),0);
+        if there > 0 {
+            let closed = os_close(there);
+            code = os_unlink(&path,path.len());
+        } else if there == -22 || int_options::is_link(there) {
+            put(&mut why,b"expected a regular output file");
+            return;
+        } else if there != -2 { code = there; }
+    }
+    if code == 0 { match std::fs::write_new(&path,&text) { Ok(_) => { return; }, Err(e) => { code = e; }, } }
+    int_options::put_reason(&mut why,code);
 }
 
 fn write_coverage(x: &Exec, p: &Image, s: &Sources, r: &mut Report, path: &[u8], prefix: &[u8], reason: &mut Vec<u8>) -> bool uses alloc, fs {
@@ -428,12 +481,14 @@ fn write_coverage(x: &Exec, p: &Image, s: &Sources, r: &mut Report, path: &[u8],
     let lines = int_cover::lcov(&p,&s,&rows,&prefix);
     let mut line = true;
     for i in 0usize..prefix.len() { if prefix[i] == 10 || prefix[i] == 13 { line = false; } }
-    let good = line && write_report(&path,&lines.text);
+    let mut why: Vec<u8> = vec_new();
+    if line { write_report(&path,&lines.text,&mut why); } else { put(&mut why,b"source path cannot be represented in LCOV"); }
     let mut text: Vec<u8> = vec_new();
-    if !good {
+    if why.len() > 0 {
         put(&mut text,b"cannot write coverage report ");
         put(&mut text,&path);
-        if !line { put(&mut text,b": source path cannot be represented in LCOV"); }
+        put(&mut text,b": ");
+        put(&mut text,&why);
         error(&mut r,&p,&s,b"K0002",0,&text);
         put(&mut reason,&text);
         return false;

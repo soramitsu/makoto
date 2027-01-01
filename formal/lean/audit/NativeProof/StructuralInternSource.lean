@@ -1,4 +1,4 @@
--- Generated from the actual Formula and Lowering::insert definitions.
+-- Generated from the formula records and intern in np_lower.mkt.
 namespace NativeProof.StructuralInternSource
 def useHit : Bool := true
 def nextIndex : Bool := true

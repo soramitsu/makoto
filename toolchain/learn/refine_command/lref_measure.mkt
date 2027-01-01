@@ -1,0 +1,468 @@
+// The native costs of two functions of which one was proved to refine the
+// other. The results may differ, so both sides are checked against their own
+// expected values. A limit on a measurement can refuse a candidate and never
+// proves anything.
+//
+// Interface
+//   ceilings(), limit(c, which, value)     the limits that the user gave
+//   measure(x, p, e, f, g, inputs, c, d, score, problem)
+//                       time both functions on the rows of a text, count what
+//                       they request, and check the limits. The report, or
+//                       NONE. `score` is the median time of the candidate
+//   enforce(d, node, t, c, problem)        the limit for a batch
+//   individual_calls(d, text, rows, limit, problem)      for single calls
+//   resources(d, text, rows, c, problem)   for storage and output
+//   fixed(bits, places)                    a binary64 with this many decimals
+//
+// All limits hold for the greatest measured value. A median or a mean could
+// hide a slow batch or one row with many requests.
+use cert_text::List;
+use cert_text::byte;
+use cert_text::number;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use image::Image;
+use int_state::Exec;
+use lbench_library::Exports;
+use lbench_times::Timing;
+use lbench_times::append;
+
+pub const BATCH: usize = 0;
+pub const CALL: usize = 1;
+pub const ALLOCATIONS: usize = 2;
+pub const MEMORY: usize = 3;
+pub const OUTPUT: usize = 4;
+const KINDS: usize = 5;
+
+const PASSES: usize = 4;
+const LARGEST: u64 = 18446744073709551615;
+const FLAGS: [u8; 34] = b"-fPIC -fwrapv -fno-strict-aliasing";
+const BAD_LATENCY: [u8; 38] = b"invalid refinement latency measurement";
+const BAD_NUMBERS: [u8; 26] = b"invalid native measurement";
+const SCOPE: [u8; 148] = b"candidate_ns is the median and max_candidate_ns the maximum of observed batch averages in ns/call. No per-call or universal deadline is established.";
+const CALL_SCOPE: [u8; 105] = b"individual observed calls only, including dispatch and timer overhead. Zero means below timer resolution.";
+
+// Limit k is given if given[k] is 1.
+pub struct Ceilings { pub given: Vec<u64>, pub most: Vec<u64> }
+
+pub fn ceilings() -> Ceilings uses alloc {
+    let mut c = Ceilings { given: vec_new(), most: vec_new() };
+    for i in 0usize..KINDS { append(&mut c.given,0); append(&mut c.most,0); }
+    c
+}
+
+/// False when the limit was given before.
+pub fn limit(c: &mut Ceilings, which: usize, value: u64) -> bool {
+    if c.given[which] == 1 { return false; }
+    c.given[which] = 1;
+    c.most[which] = value;
+    true
+}
+
+pub fn has_limits(c: &Ceilings) -> bool {
+    for i in 0usize..KINDS { if c.given[i] == 1 { return true; } }
+    false
+}
+
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+// ---- Text of numbers -------------------------------------------------------
+
+/// The text of a number from 0 to 2^64 with at most four decimals: the nearest
+/// one, and from the middle the even one.
+pub fn fixed(bits: u64, places: usize) -> Vec<u8> uses alloc {
+    let exponent = bits >> 52;
+    assert exponent <= 1087 && places > 0 && places <= 4;
+    let mut unit = 1u128;
+    for i in 0usize..places { unit = unit*10; }
+    let mut n = ((bits & 4503599627370495) as u128)*unit;
+    if exponent > 0 { n = n+4503599627370496u128*unit; }
+    // The number is n / 2^down or n * 2^up, times the unit.
+    let down = if exponent > 0 { 1075-exponent as i64 } else { 1074i64 };
+    if down <= 0 { n = n << ((0-down) as u32); }
+    else if down > 126 { n = 0; }
+    else {
+        let whole = n >> (down as u32);
+        let left = n-(whole << (down as u32));
+        let half = 1u128 << ((down-1) as u32);
+        n = whole;
+        if left > half || (left == half && whole%2 == 1) { n = n+1; }
+    }
+    let mut out: Vec<u8> = vec_new();
+    number(&mut out,(n/unit) as u64);
+    byte(&mut out,46);
+    let mut rest = n%unit;
+    for i in 0usize..places {
+        unit = unit/10;
+        byte(&mut out,(48+rest/unit) as u8);
+        rest = rest%unit;
+    }
+    out
+}
+
+fn is_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13 && b != 11) }
+
+// The value of digits, perhaps after a plus sign. The problem is not empty
+// for anything else.
+fn value_of(word: &[u8], problem: &mut Vec<u8>) -> u64 uses alloc {
+    let mut i = 0usize;
+    if word.len() > 1 && word[0] == 43 { i = 1; }
+    let mut n = 0u64;
+    while i < word.len() {
+        if !cert_text::is_digit(word[i]) { fail(&mut problem,&BAD_NUMBERS); return 0; }
+        let d = (word[i]-48) as u64;
+        if n > (LARGEST-d)/10 { fail(&mut problem,&BAD_NUMBERS); return 0; }
+        n = n*10+d;
+        i = i+1;
+    }
+    n
+}
+
+// Exactly this many numbers and at least one.
+fn numbers(text: &[u8], count: usize, out: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut i = 0usize;
+    while i < text.len() {
+        if is_space(text[i]) { i = i+1; continue; }
+        let start = i;
+        while i < text.len() && !is_space(text[i]) { i = i+1; }
+        let n = value_of(&text[start..i],&mut problem);
+        if problem.len() > 0 { return false; }
+        append(&mut out,n);
+    }
+    if out.len() != count || count == 0 { return fail(&mut problem,&BAD_NUMBERS); }
+    true
+}
+
+// ---- Limits ----------------------------------------------------------------
+
+fn exceeds(observed: u64, given: bool, most: u64, flag: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    if !given || observed <= most { return false; }
+    put(&mut problem,b"observed candidate call exceeded ");
+    put(&mut problem,&flag);
+    put(&mut problem,b" ");
+    number(&mut problem,most);
+    put(&mut problem,b" (measured ");
+    number(&mut problem,observed);
+    put(&mut problem,b")");
+    true
+}
+
+fn put_words(d: &mut Doc, n: usize, name: &[u8], words: &[u8]) uses alloc { cert_value::put_text(&mut d,n,&name,&words); }
+
+fn put_limit(d: &mut Doc, n: usize, name: &[u8], c: &Ceilings, which: usize) uses alloc {
+    if c.given[which] == 1 { lbench_json::put_count(&mut d,n,&name,c.most[which]); return; }
+    let none = cert_value::null(&mut d);
+    cert_value::set(&mut d,n,&name,none);
+}
+
+/// The limits as an object, null for one that was not given.
+pub fn put_ceilings(d: &mut Doc, c: &Ceilings) -> usize uses alloc {
+    let root = cert_value::table(&mut d);
+    put_limit(&mut d,root,b"batch_ns",&c,BATCH);
+    put_limit(&mut d,root,b"call_ns",&c,CALL);
+    put_limit(&mut d,root,b"allocations",&c,ALLOCATIONS);
+    put_limit(&mut d,root,b"memory_bytes",&c,MEMORY);
+    put_limit(&mut d,root,b"io_bytes",&c,OUTPUT);
+    root
+}
+
+/// The comparison with the limit is exact, also above 2^53.
+pub fn enforce(d: &mut Doc, node: usize, t: &Timing, c: &Ceilings, problem: &mut Vec<u8>) -> bool uses alloc {
+    if t.calls == 0 { return fail(&mut problem,&BAD_LATENCY); }
+    let mut worst = 0u64;
+    let mut i = 1usize;
+    while i < t.pairs.len() {
+        let ns = t.pairs[i];
+        if ns == 0 { return fail(&mut problem,&BAD_LATENCY); }
+        if ns > worst { worst = ns; }
+        i = i+2;
+    }
+    if worst == 0 { return fail(&mut problem,&BAD_LATENCY); }
+    let observed = real::div(std::binary64::from_u64(worst),std::binary64::from_u64(t.calls));
+    if c.given[BATCH] == 1 && (worst as u128) > (c.most[BATCH] as u128)*(t.calls as u128) {
+        let text = fixed(observed,3);
+        put(&mut problem,b"observed candidate batch average ");
+        put(&mut problem,&text);
+        put(&mut problem,b" ns/call exceeded --max-ns ");
+        number(&mut problem,c.most[BATCH]);
+        return false;
+    }
+    lbench_json::put_real(&mut d,node,b"max_candidate_ns",observed);
+    put_limit(&mut d,node,b"max_ns",&c,BATCH);
+    put_words(&mut d,node,b"scope",&SCOPE);
+    true
+}
+
+fn greatest(list: &[u64], from: usize, to: usize, least: u64) -> u64 {
+    let mut most = least;
+    for i in from..to { if list[i] > most { most = list[i]; } }
+    most
+}
+
+// The passes of one side, each with a time for every row. The sides swap
+// their order after every pass, beginning with the teacher.
+fn put_passes(d: &mut Doc, list: &[u64], rows: usize, side: usize) -> usize uses alloc {
+    let out = cert_value::array(&mut d);
+    for k in 0usize..2*PASSES {
+        if (k/2+k%2)%2 != side { continue; }
+        let one = cert_value::array(&mut d);
+        for i in 0usize..rows {
+            let n = lbench_json::count(&mut d,list[1+k*rows+i]);
+            cert_value::push(&mut d,one,n);
+        }
+        cert_value::push(&mut d,out,one);
+    }
+    out
+}
+
+fn slowest(list: &[u64], rows: usize, side: usize) -> u64 {
+    let mut most = 0u64;
+    for k in 0usize..2*PASSES {
+        if (k/2+k%2)%2 == side { most = greatest(&list,1+k*rows,1+(k+1)*rows,most); }
+    }
+    most
+}
+
+/// The first number is the resolution of the clock. A limit below it cannot
+/// be checked.
+pub fn individual_calls(d: &mut Doc, text: &[u8], rows: usize, most: u64, mac: bool, problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut list: Vec<u64> = vec_new();
+    if !numbers(&text,1+2*rows*PASSES,&mut list,&mut problem) { return NONE; }
+    let resolution = list[0];
+    if resolution == 0 || most < resolution || rows == 0 {
+        put(&mut problem,b"--max-call-ns ");
+        number(&mut problem,most);
+        put(&mut problem,b" cannot be checked at ");
+        number(&mut problem,resolution);
+        put(&mut problem,b" ns clock resolution");
+        return NONE;
+    }
+    let teacher = slowest(&list,rows,0);
+    let candidate = slowest(&list,rows,1);
+    if exceeds(candidate,true,most,b"--max-call-ns",&mut problem) { return NONE; }
+    let root = cert_value::table(&mut d);
+    put_words(&mut d,root,b"scope",&CALL_SCOPE);
+    if mac { put_words(&mut d,root,b"clock",b"mach_absolute_time"); } else { put_words(&mut d,root,b"clock",b"monotonic"); }
+    lbench_json::put_count(&mut d,root,b"resolution_ns",resolution);
+    lbench_json::put_count(&mut d,root,b"passes",PASSES as u64);
+    put_words(&mut d,root,b"order",b"alternating-teacher-first");
+    let a = put_passes(&mut d,&list,rows,0);
+    cert_value::set(&mut d,root,b"teacher_ns",a);
+    let b = put_passes(&mut d,&list,rows,1);
+    cert_value::set(&mut d,root,b"candidate_ns",b);
+    lbench_json::put_count(&mut d,root,b"teacher_max_ns",teacher);
+    lbench_json::put_count(&mut d,root,b"candidate_max_ns",candidate);
+    lbench_json::put_count(&mut d,root,b"max_call_ns",most);
+    root
+}
+
+const COUNTS: [u8; 58] = b"allocation_calls requested_bytes fwrite_calls fwrite_bytes";
+
+fn put_counts(d: &mut Doc, n: usize, list: &[u64]) uses alloc {
+    for i in 0usize..4 {
+        let name = cert_text::word(&COUNTS,i);
+        lbench_json::put_count(&mut d,n,&name,list[i]);
+    }
+}
+
+// The sums and the greatest values of one side, four numbers for each row.
+fn side(d: &mut Doc, list: &[u64], from: usize, rows: usize, c: &Ceilings, candidate: bool, problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut total = [0u64; 4];
+    let mut peak = [0u64; 4];
+    for row in 0usize..rows {
+        for i in 0usize..4 {
+            let n = list[from+4*row+i];
+            if total[i] > LARGEST-n { fail(&mut problem,b"resource counter overflow"); return NONE; }
+            total[i] = total[i]+n;
+            if n > peak[i] { peak[i] = n; }
+        }
+    }
+    if candidate {
+        if exceeds(peak[0],c.given[ALLOCATIONS] == 1,c.most[ALLOCATIONS],b"--max-allocations",&mut problem) { return NONE; }
+        if exceeds(peak[1],c.given[MEMORY] == 1,c.most[MEMORY],b"--max-memory-bytes",&mut problem) { return NONE; }
+        if exceeds(peak[3],c.given[OUTPUT] == 1,c.most[OUTPUT],b"--max-io-bytes",&mut problem) { return NONE; }
+    }
+    let root = cert_value::table(&mut d);
+    put_counts(&mut d,root,&total);
+    let inner = cert_value::table(&mut d);
+    put_counts(&mut d,inner,&peak);
+    cert_value::set(&mut d,root,b"max_per_call",inner);
+    root
+}
+
+/// The limits hold for each call of the candidate, whatever the number of
+/// rows. The teacher has none.
+pub fn resources(d: &mut Doc, text: &[u8], rows: usize, c: &Ceilings, problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut list: Vec<u64> = vec_new();
+    if !numbers(&text,8*rows,&mut list,&mut problem) { return NONE; }
+    let teacher = side(&mut d,&list,0,rows,&c,false,&mut problem);
+    if teacher == NONE { return NONE; }
+    let candidate = side(&mut d,&list,4*rows,rows,&c,true,&mut problem);
+    if candidate == NONE { return NONE; }
+    let root = cert_value::table(&mut d);
+    put_words(&mut d,root,b"scope",b"one separate instrumented pass over the supplied rows, totals and per-call maxima");
+    put_words(&mut d,root,b"allocator",b"malloc, calloc and full realloc requests");
+    put_words(&mut d,root,b"io",b"fwrite only");
+    cert_value::set(&mut d,root,b"teacher",teacher);
+    cert_value::set(&mut d,root,b"candidate",candidate);
+    root
+}
+
+// ---- Programs --------------------------------------------------------------
+
+// Both functions get the flags that a library has.
+fn flags() -> List uses alloc {
+    let mut out = cert_text::list();
+    for i in 0usize..3 { let one = cert_text::word(&FLAGS,i); cert_text::push(&mut out,&one); }
+    out
+}
+
+fn timed_calls(d: &mut Doc, node: usize, text: &[u8], rows: usize, most: u64, extra: &List, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let mut program = cert_text::copy(b"#define main learn_latency_main\n#define LEARN_CALL_PASSES ");
+    number(&mut program,PASSES as u64);
+    put(&mut program,b"\n");
+    put(&mut program,&text);
+    put(&mut program,b"\n");
+    lref_harness::put_calls(&mut program);
+    let printed = match lbench_native::run_source(&program,&extra,&mut problem) { Some(s) => s, None => { return false; }, };
+    let mac = !rc_target::is_linux(rc_target::native());
+    let found = individual_calls(&mut d,&printed,rows,most,mac,&mut problem);
+    if found == NONE { return false; }
+    cert_value::set(&mut d,node,b"individual_calls",found);
+    true
+}
+
+fn counted(d: &mut Doc, node: usize, text: &[u8], rows: usize, c: &Ceilings, extra: &List, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let mut program: Vec<u8> = vec_new();
+    lref_harness::put_header(&mut program);
+    put(&mut program,b"\n");
+    put(&mut program,&text);
+    put(&mut program,b"\n");
+    lref_harness::put_count(&mut program);
+    let printed = match lbench_native::run_source(&program,&extra,&mut problem) { Some(s) => s, None => { return false; }, };
+    let found = resources(&mut d,&printed,rows,&c,&mut problem);
+    if found == NONE { return false; }
+    cert_value::set(&mut d,node,b"resources",found);
+    true
+}
+
+/// The storage and the output are counted in a separate program, so that the
+/// counting takes no time in the measured ones.
+pub fn measure(x: &mut Exec, p: &Image, e: &Exports, f: usize, g: usize, inputs: &[u8], c: &Ceilings, d: &mut Doc, score: &mut u64, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,io,time {
+    let mut text: Vec<u8> = vec_new();
+    let rows = lbench_measure::refinement(&mut x,&p,&e,f,g,&inputs,&mut text,&mut problem);
+    if rows == 0 { return NONE; }
+    let extra = flags();
+    let printed = match lbench_native::run_source(&text,&extra,&mut problem) { Some(s) => s, None => { return NONE; }, };
+    let t = match lbench_times::report(&printed,rows,&mut problem) { Some(found) => found, None => { return NONE; }, };
+    let all = lbench_native::flags(&extra);
+    let node = lbench_report::put_timing(&mut d,&t,&all);
+    if !enforce(&mut d,node,&t,&c,&mut problem) { return NONE; }
+    if c.given[CALL] == 1 && !timed_calls(&mut d,node,&text,rows,c.most[CALL],&extra,&mut problem) { return NONE; }
+    if !counted(&mut d,node,&text,rows,&c,&extra,&mut problem) { return NONE; }
+    score = t.candidate;
+    node
+}
+
+// ---- Tests -----------------------------------------------------------------
+
+fn sample(pairs: &[u64], c: &Ceilings, observed: &mut Vec<u8>) -> bool uses alloc {
+    let mut d = cert_value::new();
+    let mut t = Timing { rows: 1, repeats: 1, calls: 4, clang: vec_new(), pairs: vec_new(), teacher: 0, candidate: 0, speedup: 0 };
+    for i in 0usize..pairs.len() { append(&mut t.pairs,pairs[i]); }
+    let root = cert_value::table(&mut d);
+    let mut problem: Vec<u8> = vec_new();
+    let good = enforce(&mut d,root,&t,&c,&mut problem);
+    let report = lbench_json::text(&d,root);
+    put(&mut observed,&report);
+    good
+}
+
+#[test]
+fn the_limit_holds_for_the_slowest_batch() uses alloc {
+    let pairs = [6u64,1,6,1,6,9];
+    let mut seen: Vec<u8> = vec_new();
+    let mut c = ceilings();
+    limit(&mut c,BATCH,2);
+    assert !sample(&pairs,&c,&mut seen);
+    let mut wider = ceilings();
+    limit(&mut wider,BATCH,3);
+    let mut report: Vec<u8> = vec_new();
+    assert sample(&pairs,&wider,&mut report);
+    assert cert_text::has(&report,b"\"max_candidate_ns\":2.25,");
+    let even = [6u64,8];
+    assert sample(&even,&c,&mut seen);
+    let mut huge = ceilings();
+    limit(&mut huge,BATCH,LARGEST/4);
+    let slow = [6u64,LARGEST];
+    assert !sample(&slow,&huge,&mut seen);
+}
+
+fn counts(rows: usize, which: usize, most: u64, found: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let mut c = ceilings();
+    if which < KINDS { limit(&mut c,which,most); }
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let node = resources(&mut d,b"99 99 99 99 99 99 99 99 1 16 1 10 2 20 0 0",rows,&c,&mut problem);
+    if node != NONE { let text = lbench_json::text(&d,node); put(&mut found,&text); }
+    problem
+}
+
+#[test]
+fn storage_and_output_are_limited_for_each_call_of_the_candidate() uses alloc {
+    let mut report: Vec<u8> = vec_new();
+    let none = counts(2,ALLOCATIONS,2,&mut report);
+    assert none.len() == 0;
+    let part = b"\"candidate\":{\"allocation_calls\":3,\"fwrite_bytes\":10,\"fwrite_calls\":1,\"max_per_call\":{\"allocation_calls\":2,\"fwrite_bytes\":10,\"fwrite_calls\":1,\"requested_bytes\":20},\"requested_bytes\":36}";
+    assert cert_text::has(&report,&part);
+    let mut unused: Vec<u8> = vec_new();
+    let a = counts(2,ALLOCATIONS,1,&mut unused);
+    assert cert_text::has(&a,b"observed candidate call exceeded --max-allocations 1 (measured 2)");
+    let b = counts(2,MEMORY,19,&mut unused);
+    assert cert_text::has(&b,b"--max-memory-bytes");
+    let c = counts(2,OUTPUT,9,&mut unused);
+    assert cert_text::has(&c,b"--max-io-bytes");
+    let e = counts(3,KINDS,0,&mut unused);
+    assert cert_text::has(&e,&BAD_NUMBERS);
+    assert unused.len() == 0;
+}
+
+fn calls(text: &[u8], rows: usize, most: u64, found: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let node = individual_calls(&mut d,&text,rows,most,true,&mut problem);
+    if node != NONE { let report = lbench_json::text(&d,node); put(&mut found,&report); }
+    problem
+}
+
+#[test]
+fn a_limit_for_single_calls_covers_both_orders() uses alloc {
+    let data = b"1 100 3 5 102 104 4 9 101";
+    let mut report: Vec<u8> = vec_new();
+    let none = calls(&data,1,9,&mut report);
+    assert none.len() == 0;
+    assert cert_text::has(&report,b"\"candidate_ns\":[[3],[5],[4],[9]]");
+    assert cert_text::has(&report,b"\"candidate_max_ns\":9,");
+    let mut unused: Vec<u8> = vec_new();
+    let a = calls(&data,1,8,&mut unused);
+    assert cert_text::has(&a,b"--max-call-ns");
+    let b = calls(b"42 0 0 0 0 0 0 0 0",1,1,&mut unused);
+    assert cert_text::has(&b,b"--max-call-ns 1 cannot be checked at 42 ns clock resolution");
+    let c = calls(&data,2,9,&mut unused);
+    assert cert_text::has(&c,&BAD_NUMBERS);
+    assert unused.len() == 0;
+}
+
+#[test]
+fn decimals_round_to_the_nearest_and_to_even() uses alloc {
+    let a = fixed(0x4002000000000000,3);
+    assert lref_text::is(&a,b"2.250");
+    // 0.0625, 0.1875 and 9.9999.
+    let b = fixed(0x3fb0000000000000,3);
+    assert lref_text::is(&b,b"0.062");
+    let c = fixed(0x3fc8000000000000,3);
+    assert lref_text::is(&c,b"0.188");
+    let e = fixed(0x4023fff2e48e8a72,3);
+    assert lref_text::is(&e,b"10.000");
+}

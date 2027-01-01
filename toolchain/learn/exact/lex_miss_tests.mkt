@@ -1,0 +1,94 @@
+use models::Node;
+use models::Term;
+use models::Score;
+use search::Candidate;
+use lex_miss::explain;
+use lex_miss::describe_kind;
+use std::bytes::equal;
+
+fn diagnostic(code: usize, expected: &[u8]) -> bool uses alloc {
+    let message = lex_miss::search_error(code);
+    equal(&message,&expected)
+}
+
+#[test]
+fn invalid_search_inputs_keep_the_exact_fitting_diagnostics() uses alloc {
+    assert diagnostic(options::SHAPE,b"exact fitting needs one label for each of at least one row");
+    assert diagnostic(options::WIDTH,b"exact fitting needs the same 1..=16 inputs in every row");
+    assert diagnostic(options::NEGATIVE,b"the error budget must be nonnegative");
+    assert diagnostic(options::RANGE,b"a label is outside the result type");
+    assert diagnostic(options::FAMILY,b"exact learning supports --architecture auto, constant, affine, polynomial, piecewise, tree, relu or table");
+    assert diagnostic(options::TOO_LARGE,b"a table model takes at most 64 rows");
+    assert diagnostic(lex_miss::CONFLICT,b"a table model needs distinct inputs");
+}
+
+#[test]
+fn misses_offer_a_table_only_for_small_non_table_requests() uses alloc {
+    let nodes: Vec<Node> = vec_new();
+    let terms: Vec<Term> = vec_new();
+    let none: Vec<Candidate> = vec_new();
+    let small = explain(0,options::AUTO,64,options::AFFINE,51,0,&nodes,&terms,&none,0);
+    assert equal(&small,b"no model reproduces every observation exactly. The closest affine model still misses some of 51 inputs. Use --architecture table to repeat the observations without generalizing. Nothing was written");
+    let large = explain(3,options::AUTO,65,options::PIECEWISE,63,9,&nodes,&terms,&none,0);
+    assert equal(&large,b"no model stays within --max-error 3. The closest piecewise model still misses some of 63 inputs. Nothing was written");
+    let table = explain(0,options::TABLE,2,options::TABLE,2,0,&nodes,&terms,&none,0);
+    assert equal(&table,b"no model reproduces every observation exactly. The closest table model still misses some of 2 inputs. Nothing was written");
+}
+
+fn choice(root: usize, family: usize, size: usize, error: BigInt) -> Candidate {
+    let score = Score { exact: 0, max_error: error, total_error: error };
+    Candidate { root: root, family: family, size: size, score: score }
+}
+
+fn families() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let a = models::constant(&mut nodes,&mut terms,5)?;
+    let b = models::constant(&mut nodes,&mut terms,7)?;
+    let w: [BigInt;1] = [1];
+    let cut = models::split(&mut nodes,&mut terms,&w,1,0,1,a,b)?;
+    let piece = choice(cut,options::PIECEWISE,40,2);
+    let table = choice(cut,options::TABLE,40,0);
+    let pieces = describe_kind(&nodes,&terms,&piece);
+    let cells = describe_kind(&nodes,&terms,&table);
+    assert equal(&pieces,b"a piecewise model with 2 formulas");
+    assert equal(&cells,b"a table with 2 cells");
+    let fixed = choice(a,options::CONSTANT,4,9);
+    let constant = describe_kind(&nodes,&terms,&fixed);
+    assert equal(&constant,b"a constant model");
+    let powers = [0u64,18];
+    let coeff: [BigInt;2] = [1,1];
+    let root = models::leaf(&mut nodes,&mut terms,&powers,&coeff,1)?;
+    let poly = choice(root,options::POLYNOMIAL,40,3);
+    let mut choices: Vec<Candidate> = vec_new();
+    assert vec_try_reserve(&mut choices,3);
+    vec_push(&mut choices,piece);
+    vec_push(&mut choices,poly);
+    vec_push(&mut choices,fixed);
+    assert lex_miss::worst(&choices) == 1;
+    let message = explain(1,options::AUTO,81,options::AFFINE,70,10,&nodes,&terms,&choices,75);
+    assert equal(&message,b"no model stays within --max-error 1. The best one found is a polynomial model of degree 3 with maximum error 9 on 75 inputs. To accept that error, rerun with --max-error 10. Nothing was written");
+    Some(())
+}
+
+#[test]
+fn largest_model_breaks_size_ties_at_the_last_output_and_error_uses_all_outputs() uses alloc {
+    assert families() == Some(());
+}
+
+#[test]
+fn long_errors_are_shortened_but_the_suggested_budget_is_exact() uses alloc {
+    let scale = 100000000000000000000BigInt;
+    let threshold = scale*scale;
+    let forty = lex_miss::text_error(threshold-1);
+    assert equal(&forty,b"9999999999999999999999999999999999999999");
+    let nodes: Vec<Node> = vec_new();
+    let terms: Vec<Term> = vec_new();
+    let mut choices: Vec<Candidate> = vec_new();
+    assert vec_try_reserve(&mut choices,1);
+    let error = 1BigInt << 160;
+    let candidate = choice(0,options::AFFINE,12,error);
+    vec_push(&mut choices,candidate);
+    let message = explain(threshold,options::AFFINE,80,options::AFFINE,80,error,&nodes,&terms,&choices,80);
+    assert equal(&message,b"no model stays within --max-error at least 2^132. The best one found is an affine model with maximum error at least 2^160 on 80 inputs. To accept that error, rerun with --max-error 1461501637330902918203684832716283019655932542976. Nothing was written");
+}

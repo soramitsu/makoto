@@ -11,8 +11,8 @@
 /^# v\[at\] = .* v = w; / { lapsed = "v" }
 /^# (if 0 < x\.v\.len\(\) \{ x\.v\[0\]|x\.v|x\.low\.n) = if c \{ o\[/ { lapsed = "o" }
 /^# (if 0 < x\.v\.len\(\) \{ x\.v\[0\] = 3; \}|x\.v = vec_new\(\);|if j != i && 0 < x\.v\.len\(\) .*)$/ { lapsed = "no error" }
-/^# o\[j\] = None; if c \{ x\.v = vec_new\(\); \}$/ { lapsed = "K0201 variant" }
-/^# x\.low\.n = 10;$/ { lapsed = "K0201 refinement, this store keeps the invariant" }
+/^# o\[j\] = None; if c \{ x\.v = vec_new\(\); \}$/ { lapsed = "K0201 (variant)" }
+/^# x\.low\.n = 10;$/ { lapsed = "K0201 (refinement), this store keeps the invariant" }
 lapsed != "" && /^#/ { print; next }
 lapsed != "" && !/^\$ / { next }
 lapsed != "" {
@@ -35,5 +35,10 @@ lapsed != "" {
     next
 }
 /^  error E03(34|30) at src\/writer.mkt:/ { next }
+
+# proof-closed: the rest of the reason is the text of a Rust library, with the
+# column of the field. crates/kamotsu/tests/native_proofs.rs asserts the words
+# before the colon.
+/"invalid native evidence: / { sub(/invalid native evidence: [^"]* \[K0207\]/, "invalid native evidence [K0207]") }
 
 { print }

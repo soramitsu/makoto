@@ -55,6 +55,7 @@ use core_ids::PROJ_VARIANT;
 use core_ids::PROJ_RANGE;
 use core_ids::PROJRANGE_0;
 use core_ids::PROJRANGE_1;
+use core_types::append;
 use core_types::put;
 use core_types::put_name;
 use core_types::ty_child;
@@ -88,6 +89,12 @@ pub const CALL_DEPTH: u64 = 3;
 pub const WORKSPACE: u64 = 4;
 pub const OUTPUT: u64 = 5;
 pub const IO: u64 = 6;
+
+// Standard input. A read that fails ends the interpreter itself, so what is
+// known to fail is not read. A closed input has no bytes.
+pub const READABLE: u64 = 0;
+pub const DIRECTORY: u64 = 1;
+pub const CLOSED: u64 = 2;
 pub const INCONCLUSIVE: u64 = 7;
 pub const INTERNAL: u64 = 8;
 
@@ -145,6 +152,8 @@ pub struct Exec {
     pub check: bool,
     // Output goes to the console as it is produced, and input comes from it.
     pub live: bool,
+    // What standard input is, one of the three below.
+    pub input: u64,
     // Tasks and host operations report the error numbers of Linux, not macOS.
     pub linux: bool,
     pub sched_seed: u64,
@@ -212,7 +221,7 @@ pub fn exec(p: &Image) -> Exec uses alloc {
     let mut x = Exec {
         h: int_heap::heap(), e: int_eval::eval(2000000,1000), b: int_body::body(&p), s: int_sched::sched(), w: int_world::world(),
         max_steps: 10000000, max_call_depth: 2000, max_output: 67108864, max_workspace: 2097152, max_records: 1000,
-        explicit_depth: false, check: true, live: false, linux: false, sched_seed: 0, alloc_mode: 0, alloc_number: 0,
+        explicit_depth: false, check: true, live: false, input: READABLE, linux: false, sched_seed: 0, alloc_mode: 0, alloc_number: 0,
         alloc_positions: vec_new(), alloc_random: 0, covering: false, covered: vec_new(), comparing: false, orders: vec_new(),
         reduce: 0, visits: vec_new(), watch: 0, pause: 0, frame: 0, base: 0, func: 0, fid: 0, pc: 0, depth: 0, window: false, low: 0, high: 0,
         steps: 0, workspace: 0, allocations: 0, written: 0, out: vec_new(), err: vec_new(), stop: 0, stop_text: vec_new(),
@@ -370,7 +379,16 @@ pub fn record_conformance(x: &mut Exec, p: &Image, s: u64, reason: &[u8]) uses a
 pub fn emit(x: &mut Exec, bytes: &[u8]) -> bool uses alloc, io {
     if x.written+(bytes.len() as u64) > x.max_output { return halt(&mut x,OUTPUT,b""); }
     x.written += bytes.len() as u64;
-    if x.live { print_bytes(&bytes); } else { put(&mut x.out,&bytes); }
+    if !x.live { put(&mut x.out,&bytes); return true; }
+    // A caller that waits for a line must get it before the program goes on.
+    // Only `println` passes on what is written, so it writes the last newline.
+    let mut n = bytes.len();
+    while n > 0 && bytes[n-1] != 10 { n -= 1; }
+    if n > 0 {
+        print_bytes(&bytes[0..n-1]);
+        println();
+    }
+    print_bytes(&bytes[n..bytes.len()]);
     true
 }
 
@@ -605,7 +623,7 @@ pub fn read_place(x: &mut Exec, p: &Image, pl: u64) -> V uses alloc {
     if x.window {
         let low = x.low;
         let high = x.high;
-        return V { t: int_heap::ARRAY, d: int_heap::slice(&mut x.h,v.d,low,high,0) };
+        return int_heap::read_slice(&mut x.h,v.d,low,high);
     }
     int_heap::retain(&mut x.h,v);
     v
@@ -696,20 +714,49 @@ pub fn take_place(x: &mut Exec, p: &Image, pl: u64) -> V uses alloc {
 // ---- Constants ----------------------------------------------------------------------------------------------
 
 // A specification value as an executable value of a type, NOTHING when it
-// does not fit. The caller keeps both.
-pub fn to_exec(h: &mut Heap, p: &Image, value: V, ty: u64, fuel: usize) -> V uses alloc
-    decreases fuel
-{
-    if fuel == 0 { return NOTHING; }
+// does not fit. The caller keeps both. A run can nest values without a
+// bound, so the parts go to a work list.
+pub fn to_exec(h: &mut Heap, p: &Image, value: V, ty: u64) -> V uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    let whole = outer(&mut h,&p,value,ty,&mut todo);
+    if whole.t == 0 { return NOTHING; }
+    let mut n = todo.len();
+    while n > 0 {
+        n -= 5;
+        let i = vec_remove(&mut todo,n+4) as usize;
+        let d = vec_remove(&mut todo,n+3);
+        let t = vec_remove(&mut todo,n+2);
+        let at = vec_remove(&mut todo,n+1);
+        let part = V { t: vec_remove(&mut todo,n), d: at };
+        let e = outer(&mut h,&p,part,t,&mut todo);
+        if e.t == 0 { int_heap::release(&mut h,whole); return NOTHING; }
+        int_heap::set(&mut h,d,i,e);
+        n = todo.len();
+    }
+    whole
+}
+
+// Convert `part` later to a value of type `ty`, the element `i` of `d`.
+fn later(todo: &mut Vec<u64>, part: V, ty: u64, d: u64, i: usize) uses alloc {
+    append(&mut todo,part.t);
+    append(&mut todo,part.d);
+    append(&mut todo,ty);
+    append(&mut todo,d);
+    append(&mut todo,i as u64);
+}
+
+// The outermost part of the conversion. The parts inside it are NOTHING
+// until their turn comes.
+fn outer(h: &mut Heap, p: &Image, value: V, ty: u64, todo: &mut Vec<u64>) -> V uses alloc {
     let t = int_types::strip(&p,ty);
     let g = tag(&p,t);
     let a = payload(&p,t);
     let v = int_heap::inside(&h,value);
     let k = v.t & 31;
     if g == TY_BOX || g == TY_SHARED {
-        let inner = to_exec(&mut h,&p,v,a,fuel-1);
-        if inner.t == 0 { return NOTHING; }
-        return int_heap::wrap_one(&mut h,if g == TY_BOX { int_heap::BOXED } else { int_heap::SHARED },inner);
+        let box = int_heap::wrap_one(&mut h,if g == TY_BOX { int_heap::BOXED } else { int_heap::SHARED },NOTHING);
+        later(&mut todo,v,a,box.d,0);
+        return box;
     }
     if g == TY_UNIT && k == int_heap::UNIT || g == TY_BOOL && k == int_heap::BOOL { return v; }
     if int_heap::is_int(v) {
@@ -757,9 +804,7 @@ pub fn to_exec(h: &mut Heap, p: &Image, value: V, ty: u64, fuel: usize) -> V use
         if k == int_heap::VARIANT { to = item(&p,types,i); }
         if k == int_heap::STRUCT { to = int_types::field_type(&p,types,i); }
         let part = int_heap::at(&h,v.d,i);
-        let e = to_exec(&mut h,&p,part,to,fuel-1);
-        if e.t == 0 { int_heap::release(&mut h,V { t: int_heap::ARRAY, d: d }); return NOTHING; }
-        int_heap::set(&mut h,d,i,e);
+        later(&mut todo,part,to,d,i);
     }
     V { t: kind_of, d: d }
 }
@@ -790,8 +835,8 @@ pub fn constant(x: &mut Exec, p: &Image, n: u64, ty: u64) -> V uses alloc {
             int_heap::release(&mut x.h,v);
             return broken(&mut x,&text);
         }
-        let mut r = to_exec(&mut x.h,&p,v,get(&p,c,CONSTDEF_TY),4096);
-        if r.t == 0 { r = to_exec(&mut x.h,&p,v,ty,4096); }
+        let mut r = to_exec(&mut x.h,&p,v,get(&p,c,CONSTDEF_TY));
+        if r.t == 0 { r = to_exec(&mut x.h,&p,v,ty); }
         int_heap::release(&mut x.h,v);
         if r.t == 0 {
             let mut text: Vec<u8> = vec_new();

@@ -1,0 +1,459 @@
+// A compatibility certificate (kotowari/05-toolchain.md, 2.5) and its place
+// below a certificate directory:
+//
+//     DIR/OLD/NEW/CERTIFICATE/record.json
+//     DIR/OLD/NEW/CERTIFICATE/evidence/OBJECT
+//
+// Each name is the 64 digits of a digest, so a directory cannot say more
+// than its contents do. A certificate is never changed in place.
+//
+// Interface
+//   certificate()               one without a record
+//   id(c)                       the digest of the record
+//   read(path, old, new, c)     a stored certificate for two closures. Empty,
+//                               or the reason of the refusal
+//   publish(c, dir, old, new)   write it unless the same bytes are there.
+//                               Empty, or the reason of the failure
+//   pair(dir, old, new)         the directory of the certificates for two
+//                               closures
+//   same(a, b)                  equal records and equal evidence
+//   goals(c), row(c, i, k)      the evidence rows: phase, obligation, digest
+//                               of the goal, digest of the object
+use cert_evidence::Bundle;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::kind;
+use cert_value::next;
+use src_object::below;
+
+pub const SCHEMA: [u8; 28] = b"makoto.compat-certificate.v1";
+pub const PHASE: usize = 0;
+pub const ID: usize = 1;
+pub const GOAL: usize = 2;
+pub const OBJECT: usize = 3;
+// At about 200 bytes for a row, this leaves room for 40,000 rows.
+const MAX_RECORD: usize = 8388608;
+const MAX_EVIDENCE: usize = 1048576;
+const RECORD: [u8; 11] = b"record.json";
+const EVIDENCE: [u8; 8] = b"evidence";
+const MALFORMED: [u8; 55] = b"expected `sha256:` followed by 64 lower-case hex digits";
+
+pub struct Certificate { pub d: Doc, pub record: usize, pub objects: Bundle }
+
+pub fn certificate() -> Certificate uses alloc {
+    let d = cert_value::new();
+    let b = cert_evidence::bundle();
+    let c = Certificate { d: d, record: NONE, objects: b };
+    c
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+pub fn id(c: &Certificate) -> Vec<u8> uses alloc {
+    let mut w = cert_value::new();
+    let all = cert_value::array(&mut w);
+    cert_value::push_text(&mut w, all, &SCHEMA);
+    let own = cert_value::graft(&mut w, &c.d, c.record);
+    cert_value::push(&mut w, all, own);
+    let words = cert_value::canonical(&w, all);
+    cert_digest::of(b"source", &words)
+}
+
+// The digits of a digest.
+fn digits(digest: &[u8]) -> Vec<u8> uses alloc { copy(&digest[7..digest.len()]) }
+
+pub fn pair(dir: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> uses alloc {
+    let a = digits(&from);
+    let b = digits(&to);
+    let outer = below(&dir, &a);
+    below(&outer, &b)
+}
+
+pub fn goals(c: &Certificate) -> Vec<usize> uses alloc { cert_value::children(&c.d, find(&c.d, c.record, b"goals")) }
+pub fn row(c: &Certificate, n: usize, k: usize) -> Vec<u8> uses alloc { cert_value::text(&c.d, cert_value::nth(&c.d, n, k)) }
+
+pub fn same(a: &Certificate, b: &Certificate) -> bool uses alloc {
+    if !cert_value::same(&a.d, a.record, &b.d, b.record) { return false; }
+    let count = cert_evidence::count(&a.objects);
+    if count != cert_evidence::count(&b.objects) { return false; }
+    for i in 0usize..count {
+        let x = cert_evidence::digest(&a.objects, i);
+        let y = cert_evidence::digest(&b.objects, i);
+        if !is(&x, &y) { return false; }
+    }
+    // The names are the digests of the bytes.
+    true
+}
+
+// ---- What a replay says -------------------------------------------------------
+
+// A stop at a limit of the checker leaves the given evidence undecided. Every
+// other answer without evidence refuses it.
+pub fn undecided(d: &Doc, outcome: usize) -> bool { cert_value::text_is(&d, find(&d, outcome, b"reason"), b"inconclusive") }
+
+// Whether a goal of this rule only says that a guarantee became weaker. Its
+// failure is a warning and no break.
+pub fn narrows(rule: &[u8]) -> bool { is(&rule, b"ensures_equivalence") }
+
+// The verdicts of the valid certificates of a pair, by ascending digests. The
+// first one is the label of the pair. Another verdict after it is a conflict.
+pub struct Verdicts { pub label: Vec<u8>, pub certificate: Vec<u8>, pub conflict: bool }
+
+pub fn verdicts() -> Verdicts uses alloc { Verdicts { label: vec_new(), certificate: vec_new(), conflict: false } }
+
+pub fn hear(v: &mut Verdicts, verdict: &[u8], id: &[u8]) uses alloc {
+    let word = fill(b"certified_{}", &verdict, b"", b"");
+    if v.label.len() > 0 { if !is(&v.label, &word) { v.conflict = true; } return; }
+    cert_text::reset(&mut v.label, &word);
+    cert_text::reset(&mut v.certificate, &id);
+}
+
+// Why there is no label at all, or empty.
+pub fn conflict(v: &Verdicts) -> Vec<u8> uses alloc { if v.conflict { return copy(b"conflicting valid verdicts"); } vec_new() }
+
+// ---- Reading ----------------------------------------------------------------
+
+const FIELDS: [u8; 90] = b"schema checker from to baseline toolchain verdict added_modules narrowed bases goals break";
+const FIELD_COUNT: usize = 12;
+
+// What a value is, in the words of the reader for records.
+fn found(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    let k = kind(&d, n);
+    if k == cert_value::NULL { return copy(b"null"); }
+    if k == cert_value::BOOL { if cert_value::is_true(&d, n) { return copy(b"boolean `true`"); } return copy(b"boolean `false`"); }
+    if k == cert_value::ARRAY { return copy(b"sequence"); }
+    if k == cert_value::TABLE { return copy(b"map"); }
+    if k == cert_value::STRING {
+        let mut out = copy(b"string \"");
+        let words = cert_value::text(&d, n);
+        cert_text::put_escaped(&mut out, &words);
+        put(&mut out, b"\"");
+        return out;
+    }
+    let mut out = copy(b"integer `");
+    cert_text::signed(&mut out, cert_value::value(&d, n));
+    put(&mut out, b"`");
+    out
+}
+
+fn wrong(d: &Doc, n: usize, expected: &[u8]) -> Vec<u8> uses alloc {
+    let own = found(&d, n);
+    fill(b"invalid type: {}, expected {}", &own, &expected, b"")
+}
+
+// A field with the wrong form, or empty. A field may hold any value when the
+// comparison with the regenerated record is its only test.
+fn text_problem(d: &Doc, n: usize) -> Vec<u8> uses alloc { if kind(&d, n) != cert_value::STRING { return wrong(&d, n, b"a string"); } vec_new() }
+fn digest_problem(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    if kind(&d, n) != cert_value::STRING { return wrong(&d, n, b"a string"); }
+    let words = cert_value::text(&d, n);
+    if cert_digest::is_digest(&words) { return vec_new(); }
+    copy(&MALFORMED)
+}
+
+// A list whose elements are lists of `size` texts, the last `digests` of
+// them digests.
+fn rows_problem(d: &Doc, list: usize, size: usize, digests: usize) -> Vec<u8> uses alloc {
+    if kind(&d, list) != cert_value::ARRAY { return wrong(&d, list, b"a sequence"); }
+    let mut expected = copy(b"a tuple of size ");
+    cert_text::number(&mut expected, size as u64);
+    let mut n = first(&d, list);
+    while n != NONE {
+        if kind(&d, n) != cert_value::ARRAY { return wrong(&d, n, &expected); }
+        let have = cert_value::size(&d, n);
+        let mut c = first(&d, n);
+        let mut k = 0usize;
+        while c != NONE && k < size {
+            let mut problem = text_problem(&d, c);
+            if k + digests >= size { let odd = digest_problem(&d, c); cert_text::reset(&mut problem, &odd); }
+            if problem.len() > 0 { return problem; }
+            k += 1;
+            c = next(&d, c);
+        }
+        let mut words: Vec<u8> = vec_new();
+        cert_text::number(&mut words, have as u64);
+        if have < size { return fill(b"invalid length {}, expected {}", &words, &expected, b""); }
+        if have > size { return fill(b"invalid length {}, expected fewer elements in array", &words, b"", b""); }
+        n = next(&d, n);
+    }
+    vec_new()
+}
+
+fn field_problem(d: &Doc, n: usize, at: usize) -> Vec<u8> uses alloc {
+    // from, to, toolchain and break
+    if at == 2 || at == 3 || at == 5 || at == 11 { return vec_new(); }
+    if at == 4 { return digest_problem(&d, n); }
+    if at == 7 { return rows_problem(&d, n, 2, 0); }
+    if at == 10 { return rows_problem(&d, n, 4, 2); }
+    if at == 8 {
+        if kind(&d, n) != cert_value::ARRAY { return wrong(&d, n, b"a sequence"); }
+        let mut c = first(&d, n);
+        while c != NONE { let problem = text_problem(&d, c); if problem.len() > 0 { return problem; } c = next(&d, c); }
+        return vec_new();
+    }
+    if at == 9 {
+        if kind(&d, n) != cert_value::TABLE { return wrong(&d, n, b"a map"); }
+        let mut c = first(&d, n);
+        while c != NONE { let problem = digest_problem(&d, c); if problem.len() > 0 { return problem; } c = next(&d, c); }
+        return vec_new();
+    }
+    text_problem(&d, n)
+}
+
+// A list may stand for a record with its fields in this order. It is never
+// the canonical form.
+fn list_problem(d: &Doc, root: usize) -> Vec<u8> uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    let mut n = first(&d, root);
+    for i in 0usize..FIELD_COUNT {
+        if n == NONE { cert_text::number(&mut words, i as u64); return fill(b"invalid length {}, expected struct Record with 12 elements", &words, b"", b""); }
+        let problem = field_problem(&d, n, i);
+        if problem.len() > 0 { return problem; }
+        n = next(&d, n);
+    }
+    if n == NONE { return copy(b"noncanonical certificate fields"); }
+    cert_text::number(&mut words, cert_value::size(&d, root) as u64);
+    fill(b"invalid length {}, expected fewer elements in array", &words, b"", b"")
+}
+
+fn record_problem(d: &Doc, root: usize) -> Vec<u8> uses alloc {
+    if kind(&d, root) == cert_value::ARRAY { return list_problem(&d, root); }
+    if kind(&d, root) != cert_value::TABLE { return wrong(&d, root, b"struct Record"); }
+    let mut n = first(&d, root);
+    while n != NONE {
+        let name = cert_value::key(&d, n);
+        let at = match cert_text::word_index(&FIELDS, &name) { Some(k) => k, None => FIELD_COUNT, };
+        if at == FIELD_COUNT {
+            let mut words = fill(b"unknown field `{}`, expected one of ", &name, b"", b"");
+            for i in 0usize..FIELD_COUNT {
+                let one = cert_text::word(&FIELDS, i);
+                let part = fill(b"`{}`", &one, b"", b"");
+                if i > 0 { put(&mut words, b", "); }
+                put(&mut words, &part);
+            }
+            return words;
+        }
+        let problem = field_problem(&d, n, at);
+        if problem.len() > 0 { return problem; }
+        n = next(&d, n);
+    }
+    for i in 0usize..FIELD_COUNT {
+        let name = cert_text::word(&FIELDS, i);
+        if find(&d, root, &name) == NONE { return fill(b"missing field `{}`", &name, b"", b""); }
+    }
+    // The names are a set, so their only spelling is sorted without repeats.
+    let mut last: Vec<u8> = vec_new();
+    let mut c = first(&d, find(&d, root, b"narrowed"));
+    let mut any = false;
+    while c != NONE {
+        let words = cert_value::text(&d, c);
+        if any && std::byte_index::compare(&last, &words) >= 0 { return copy(b"noncanonical certificate fields"); }
+        cert_text::reset(&mut last, &words);
+        any = true;
+        c = next(&d, c);
+    }
+    vec_new()
+}
+
+fn failed(path: &[u8], code: i64) -> Vec<u8> uses alloc, env {
+    let why = host::message(code);
+    fill(b"{}: {}", &path, &why, b"")
+}
+
+fn directory(path: &[u8]) -> Vec<u8> uses alloc, env, fs {
+    match host::look(&path, false) {
+        Ok(f) => { if f.kind == host::DIRECTORY { return vec_new(); } },
+        Err(code) => { return failed(&path, code); },
+    }
+    fill(b"{} is not a directory", &path, b"", b"")
+}
+
+fn oversized(path: &[u8], limit: usize) -> Vec<u8> uses alloc {
+    let mut most: Vec<u8> = vec_new();
+    cert_text::number(&mut most, limit as u64);
+    fill(b"{} exceeds the {}-byte limit", &path, &most, b"")
+}
+
+// A file that is no link and has at most `limit` bytes.
+fn regular(path: &[u8], limit: usize, data: &mut Vec<u8>) -> Vec<u8> uses alloc, env, fs {
+    match host::look(&path, false) {
+        Ok(f) => {
+            if f.kind != host::REGULAR { return fill(b"{} is not a regular file", &path, b"", b""); }
+            if f.size > limit as u64 { return oversized(&path, limit); }
+        },
+        Err(code) => { return failed(&path, code); },
+    }
+    let bytes = match std::file_snapshot::read(&path, limit) { Ok(all) => all, Err(e) => { return failed(&path, e); }, };
+    put(&mut data, &bytes);
+    vec_new()
+}
+
+// The path from the working directory, without dot components. A component
+// `..` stays, because it can follow a link.
+fn absolute(path: &[u8]) -> Vec<u8> uses alloc, env {
+    let mut out: Vec<u8> = vec_new();
+    if path.len() == 0 || path[0] != 47 {
+        let mut words = [0u8; 4096];
+        let n = host_calls::sys_cwd(&mut words);
+        if n > 0 { put(&mut out, &words[0..n as usize]); }
+    }
+    let mut from = 0usize;
+    for i in 0usize..path.len() + 1 {
+        if i < path.len() && path[i] != 47 { continue; }
+        if i > from && !is(&path[from..i], b".") {
+            if out.len() == 0 || out[out.len() - 1] != 47 { put(&mut out, b"/"); }
+            put(&mut out, &path[from..i]);
+        }
+        from = i + 1;
+    }
+    out
+}
+
+fn last_name(path: &[u8]) -> Vec<u8> uses alloc {
+    let name = match std::path::file_name(&path) { Some(own) => own, None => { return vec_new(); }, };
+    name
+}
+
+fn object(dir: &[u8], name: &[u8], c: &mut Certificate, waiting: &mut Doc, table: usize) -> Vec<u8> uses alloc, env, fs {
+    let digest = fill(b"sha256:{}", &name, b"", b"");
+    if !cert_digest::is_digest(&digest) { return copy(&MALFORMED); }
+    let known = find(&waiting, table, &digest);
+    if known == NONE { return copy(b"unreferenced or duplicate evidence"); }
+    cert_value::remove(&mut waiting, table, known);
+    let path = below(&dir, &name);
+    let mut data: Vec<u8> = vec_new();
+    let problem = regular(&path, MAX_EVIDENCE, &mut data);
+    if problem.len() > 0 { return problem; }
+    let own = cert_digest::of(b"evidence", &data);
+    if !is(&own, &digest) { return copy(b"evidence digest differs from its name"); }
+    let _known = cert_evidence::insert(&mut c.objects, &data);
+    vec_new()
+}
+
+pub fn read(path: &[u8], from: &[u8], to: &[u8], c: &mut Certificate) -> Vec<u8> uses alloc, env, fs {
+    let named = last_name(&path);
+    if !is(&named, &RECORD) { return copy(b"expected a certificate record.json"); }
+    // A path within the directory is accepted, so dot components go before
+    // the names are compared. A link never stands for a certificate.
+    let whole = absolute(&path);
+    let dir = rc_base::parent(&whole);
+    let mut problem = directory(&dir);
+    if problem.len() > 0 { return problem; }
+    let actual = match host::canonical(&dir) { Ok(place) => place, Err(e) => { let why = host::message(e); return why; }, };
+    let inner = rc_base::parent(&actual);
+    let outer = rc_base::parent(&inner);
+    let inner_why = directory(&inner);
+    cert_text::reset(&mut problem, &inner_why);
+    if problem.len() > 0 { return problem; }
+    let outer_why = directory(&outer);
+    cert_text::reset(&mut problem, &outer_why);
+    if problem.len() > 0 { return problem; }
+    let first_name = last_name(&outer);
+    let second_name = last_name(&inner);
+    let first_side = digits(&from);
+    let second_side = digits(&to);
+    if !is(&second_name, &second_side) || !is(&first_name, &first_side) { return copy(b"directory names do not match the requested orientation"); }
+    let mut bytes: Vec<u8> = vec_new();
+    let file_why = regular(&whole, MAX_RECORD, &mut bytes);
+    cert_text::reset(&mut problem, &file_why);
+    if problem.len() > 0 { return problem; }
+    let text_why = cert_json::utf8_problem(&bytes);
+    cert_text::reset(&mut problem, &text_why);
+    if problem.len() > 0 { return problem; }
+    let root = cert_json::read(&bytes, &mut c.d, &mut problem);
+    if root == NONE { return problem; }
+    let record_why = record_problem(&c.d, root);
+    cert_text::reset(&mut problem, &record_why);
+    if problem.len() > 0 { return problem; }
+    c.record = root;
+    let digest = id(&c);
+    let own = digits(&digest);
+    let held = last_name(&actual);
+    if !is(&held, &own) { return copy(b"record digest differs from its directory"); }
+    let l = cert_files::open(&dir, false);
+    if cert_files::problem(&l) != 0 { return host::message(cert_files::problem(&l)); }
+    for i in 0usize..cert_files::count(&l) {
+        let name = cert_files::name(&l, i);
+        if !is(&name, &RECORD) && !is(&name, &EVIDENCE) { return copy(b"extra certificate directory entry"); }
+    }
+    let place = below(&dir, &EVIDENCE);
+    let folder_why = directory(&place);
+    cert_text::reset(&mut problem, &folder_why);
+    if problem.len() > 0 { return problem; }
+    let mut waiting = cert_value::new();
+    let table = cert_value::table(&mut waiting);
+    let rows = goals(&c);
+    for i in 0usize..rows.len() {
+        let name = row(&c, rows[i], OBJECT);
+        if find(&waiting, table, &name) == NONE { cert_value::put_flag(&mut waiting, table, &name, true); }
+    }
+    let all = cert_files::open(&place, false);
+    if cert_files::problem(&all) != 0 { return host::message(cert_files::problem(&all)); }
+    for i in 0usize..cert_files::count(&all) {
+        let name = cert_files::name(&all, i);
+        let object_why = object(&place, &name, &mut c, &mut waiting, table);
+        cert_text::reset(&mut problem, &object_why);
+        if problem.len() > 0 { return problem; }
+    }
+    if first(&waiting, table) != NONE { return copy(b"missing evidence"); }
+    vec_new()
+}
+
+// ---- Writing ----------------------------------------------------------------
+
+fn written(c: &Certificate, stage: &[u8], bytes: &[u8]) -> i64 uses alloc, env, fs {
+    let place = below(&stage, &EVIDENCE);
+    let made = host_calls::sys_mkdir(&place, 0o777);
+    if made < 0 { return made; }
+    for i in 0usize..cert_evidence::count(&c.objects) {
+        let digest = cert_evidence::digest(&c.objects, i);
+        let name = digits(&digest);
+        let path = below(&place, &name);
+        let data = cert_evidence::object(&c.objects, i);
+        let wrote = host::write_synced(&path, &data, 0o666);
+        if wrote < 0 { return wrote; }
+    }
+    let path = below(&stage, &RECORD);
+    host::write_synced(&path, &bytes, 0o666)
+}
+
+pub fn publish(c: &Certificate, dir: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> uses alloc, env, fs {
+    let bytes = cert_value::canonical(&c.d, c.record);
+    if bytes.len() > MAX_RECORD { return oversized(&RECORD, MAX_RECORD); }
+    let place = pair(&dir, &from, &to);
+    let outer = rc_base::parent(&place);
+    let mut made = host::create_directories(&outer);
+    if made < 0 { return host::message(made); }
+    let mut problem = directory(&outer);
+    if problem.len() > 0 { return problem; }
+    made = host::create_directories(&place);
+    if made < 0 { return host::message(made); }
+    let pair_why = directory(&place);
+    cert_text::reset(&mut problem, &pair_why);
+    if problem.len() > 0 { return problem; }
+    let digest = id(&c);
+    let name = digits(&digest);
+    let last = below(&place, &name);
+    // A preview lists the directory of the pair, so an unfinished certificate
+    // is never in it.
+    let stage = match host::work_directory(&dir, b"run-") { Ok(made_at) => made_at, Err(e) => { let why = host::message(e); return why; }, };
+    let mut code = written(&c, &stage, &bytes);
+    if code >= 0 { code = host_calls::sys_rename(&stage, &last, false); if code == 0 { return vec_new(); } }
+    let _gone = host::remove_tree(&stage, 4);
+    let last_why = directory(&last);
+    cert_text::reset(&mut problem, &last_why);
+    if problem.len() > 0 { return host::message(code); }
+    let conflict = fill(b"conflicting contents at certificate digest {}. Remove that directory and retry", &last, b"", b"");
+    let mut there = certificate();
+    let path = below(&last, &RECORD);
+    let there_why = read(&path, &from, &to, &mut there);
+    cert_text::reset(&mut problem, &there_why);
+    if problem.len() > 0 { return fill(b"{}. {}", &problem, &conflict, b""); }
+    if same(&there, &c) { return vec_new(); }
+    conflict
+}

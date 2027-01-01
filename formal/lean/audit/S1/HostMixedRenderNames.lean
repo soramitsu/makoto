@@ -1,7 +1,7 @@
 import DataGoalGen
 
-/-! A rejecting renderer for the normal form of real_goals.rs and
-    data_goal.rs. Recover free variables by position, and the binder
+/-! A rejecting renderer for the normal form of
+    observers/goals.mkt. Recover free variables by position, and the binder
     spelling from the decoded local declaration and its version.
     This does not read or trust a proposed term from the observer. -/
 namespace Makoto.S1.HostLive.StaticFlow.CellStep.Constructor.Entry.Dispatch.Rules.Levels.Coverage.Transcript.ServiceRows.Discharged.Binding.QuestionText

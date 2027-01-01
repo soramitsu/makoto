@@ -1,0 +1,148 @@
+// The prices of a refinement policy: what one executed statement and one
+// call of a named function cost on a target, and the most that may be spent.
+//
+//   {"target": "..", "statement": {..}, "calls": {"MODULE::FN": {..}},
+//    "limits": {..}}
+//
+// A price names nanoseconds, memory_bytes, allocations and io_bytes. A limit
+// may leave any of them out, and the limits may be absent.
+//
+// Interface
+//   read(text, out, problem)      whether the text is such an object. `out`
+//                                 gets it with every member, null for a
+//                                 limit that is absent
+use cert_text::put;
+use cert_value::Doc;
+use lcmp_typed::NONE;
+use leval_json::Span;
+use leval_json::first;
+
+const COSTS: [u8; 45] = b"nanoseconds memory_bytes allocations io_bytes";
+const PARTS: [u8; 29] = b"target statement calls limits";
+
+fn value_of(digits: &[u8]) -> u64 {
+    let mut n = 0u64;
+    for i in 0usize..digits.len() { n = n*10+(digits[i]-48) as u64; }
+    n
+}
+
+// The end of an object, where a member that is missing is noted.
+fn lacking(s: &[u8], v: Span, table: &[u8], seen: &[usize], problem: &mut Vec<u8>) -> bool uses alloc {
+    for k in 0usize..4 {
+        if lcmp_typed::has(&seen,k) { continue; }
+        let name = cert_text::word(&table,k);
+        lcmp_typed::missing(&name,&mut problem);
+        lcmp_typed::at(&s,v.end,&mut problem);
+        return true;
+    }
+    false
+}
+
+fn costs(s: &[u8], v: Span, limit: bool, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    if first(&s,v) != 123 {
+        if limit { lcmp_typed::wrong(&s,v,b"struct Limits",true,&mut problem); } else { lcmp_typed::wrong(&s,v,b"struct Resources",true,&mut problem); }
+        return NONE;
+    }
+    let t = cert_value::table(&mut d);
+    let list = lcmp_typed::entries(&s,v);
+    let mut seen: Vec<usize> = vec_new();
+    for i in 0usize..list.len()/2 {
+        let mut name: Vec<u8> = vec_new();
+        let one = lcmp_typed::entry(&s,&list,i,&mut name,&mut problem);
+        if problem.len() > 0 { return NONE; }
+        let k = lcmp_typed::member(&s,&list,i,&name,&COSTS,&mut seen,true,&mut problem);
+        if k == NONE { return NONE; }
+        let mut n = NONE;
+        if limit && first(&s,one) == 110 { n = cert_value::null(&mut d); }
+        else {
+            let digits = lcmp_typed::natural(&s,one,b"u64",true,&mut problem);
+            if problem.len() > 0 { return NONE; }
+            n = lbench_json::count(&mut d,value_of(&digits));
+        }
+        cert_value::set(&mut d,t,&name,n);
+    }
+    if limit {
+        for k in 0usize..4 {
+            if lcmp_typed::has(&seen,k) { continue; }
+            let name = cert_text::word(&COSTS,k);
+            let n = cert_value::null(&mut d);
+            cert_value::set(&mut d,t,&name,n);
+        }
+    } else if lacking(&s,v,&COSTS,&seen,&mut problem) { return NONE; }
+    t
+}
+
+fn calls(s: &[u8], v: Span, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    if first(&s,v) != 123 { lcmp_typed::wrong(&s,v,b"a map",true,&mut problem); return NONE; }
+    let t = cert_value::table(&mut d);
+    let list = lcmp_typed::entries(&s,v);
+    for i in 0usize..list.len()/2 {
+        let mut name: Vec<u8> = vec_new();
+        let one = lcmp_typed::entry(&s,&list,i,&mut name,&mut problem);
+        if problem.len() > 0 { return NONE; }
+        let n = costs(&s,one,false,&mut d,&mut problem);
+        if n == NONE { return NONE; }
+        cert_value::set(&mut d,t,&name,n);
+    }
+    t
+}
+
+fn part(s: &[u8], k: usize, v: Span, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc {
+    if k == 1 { return costs(&s,v,false,&mut d,&mut problem); }
+    if k == 2 { return calls(&s,v,&mut d,&mut problem); }
+    if k == 3 { return costs(&s,v,true,&mut d,&mut problem); }
+    if first(&s,v) != 34 { lcmp_typed::wrong(&s,v,b"a string",true,&mut problem); return NONE; }
+    let mut words: Vec<u8> = vec_new();
+    if !leval_json::string(&s,0,v,&mut words,&mut problem) { return NONE; }
+    cert_value::string(&mut d,&words)
+}
+
+pub fn read(s: &[u8], out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !leval_json::check(&s,&mut problem) { return false; }
+    let v = leval_json::whole(&s);
+    if first(&s,v) != 123 { lcmp_typed::wrong(&s,v,b"struct ResourceModel",true,&mut problem); return false; }
+    let mut d = cert_value::new();
+    let t = cert_value::table(&mut d);
+    let list = lcmp_typed::entries(&s,v);
+    let mut seen: Vec<usize> = vec_new();
+    for i in 0usize..list.len()/2 {
+        let mut name: Vec<u8> = vec_new();
+        let one = lcmp_typed::entry(&s,&list,i,&mut name,&mut problem);
+        if problem.len() > 0 { return false; }
+        let k = lcmp_typed::member(&s,&list,i,&name,&PARTS,&mut seen,true,&mut problem);
+        if k == NONE { return false; }
+        let n = part(&s,k,one,&mut d,&mut problem);
+        if n == NONE { return false; }
+        cert_value::set(&mut d,t,&name,n);
+    }
+    if !lcmp_typed::has(&seen,3) {
+        let limits = costs(b"{}",Span { start: 0, end: 2 },true,&mut d,&mut problem);
+        cert_value::set(&mut d,t,b"limits",limits);
+        cert_text::cell(&mut seen,3);
+    }
+    if lacking(&s,v,&PARTS,&seen,&mut problem) { return false; }
+    let text = lbench_json::text(&d,t);
+    put(&mut out,&text);
+    true
+}
+
+#[test]
+fn prices_are_read_strictly() uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let mut why: Vec<u8> = vec_new();
+    let zero = cert_text::copy(b"{\"nanoseconds\":1,\"memory_bytes\":0,\"allocations\":0,\"io_bytes\":18446744073709551615}");
+    let good = cert_text::fill(b"{ \"target\":\"x\", \"statement\":{},\"calls\":{\"m::f\":{}}}",&zero,&zero,b"");
+    let taken = read(&good,&mut out,&mut why);
+    assert taken && why.len() == 0;
+    let whole = cert_text::fill(b"{\"calls\":{\"m::f\":{}},\"limits\":{\"allocations\":null,\"io_bytes\":null,\"memory_bytes\":null,\"nanoseconds\":null},\"statement\":{},\"target\":\"x\"}",
+        b"{\"allocations\":0,\"io_bytes\":18446744073709551615,\"memory_bytes\":0,\"nanoseconds\":1}",b"{\"allocations\":0,\"io_bytes\":18446744073709551615,\"memory_bytes\":0,\"nanoseconds\":1}",b"");
+    assert std::bytes::equal(&out,&whole);
+    let mut other: Vec<u8> = vec_new();
+    let unknown = read(b"{\"target\":\"x\",\"price\" :1}",&mut other,&mut why);
+    assert !unknown;
+    assert std::bytes::equal(&why,b"unknown field `price`, expected one of `target`, `statement`, `calls`, `limits` at line 1 column 22");
+    let mut second: Vec<u8> = vec_new();
+    let short = read(b"{\"target\":\"x\"}",&mut other,&mut second);
+    assert !short;
+    assert std::bytes::equal(&second,b"missing field `statement` at line 1 column 14");
+}

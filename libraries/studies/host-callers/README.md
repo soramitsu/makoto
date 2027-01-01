@@ -88,7 +88,7 @@ The client policy explicitly allows `alloc`, `net`, `rand` and `time`.
 ```sh
 study=libraries/studies/host-callers
 sh libraries/studies/proofs.sh "$work/proofs"
-cp target/release/kamotsu "$work/kamotsu"
+cp -R target/makoto "$work/compiler"
 mkdir "$work/home"
 sh "$study/diagnostics/check.sh" "$work/trials" "$work/core" --modular-contracts --require-complete \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
@@ -103,20 +103,20 @@ do
         export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work/home"
         unset ELAN_HOME LEAN_PATH LEAN_SRC_PATH LEAN_SYSROOT ELAN_TOOLCHAIN
         export KAMOTSU_EVIDENCE_CACHE="$work/cache-$name"
-        "$work/kamotsu" --package "$pkg" build --release --unreviewed
-        "$work/kamotsu" --package "$pkg" verify --unreviewed \
+        "$work/compiler/bin/kamotsu" --package "$pkg" build --release --unreviewed
+        "$work/compiler/bin/kamotsu" --package "$pkg" verify --unreviewed \
             --policy "$policy" "$artifact.ofuda" "$artifact"
         cp "$pkg/Kamotsu.lock" "$work/$name.lock"
         mv "$pkg/target" "$work/$name-first"
-        "$work/kamotsu" --package "$pkg" build --release --locked --unreviewed
+        "$work/compiler/bin/kamotsu" --package "$pkg" build --release --locked --unreviewed
         cmp "$work/$name.lock" "$pkg/Kamotsu.lock"
         diff -qr "$work/$name-first/release/" "$pkg/target/release/"
-        "$work/kamotsu" --package "$pkg" verify --unreviewed \
+        "$work/compiler/bin/kamotsu" --package "$pkg" verify --unreviewed \
             --policy "$policy" "$artifact.ofuda" "$artifact"
-        "$work/kamotsu" --package "$pkg" check
+        "$work/compiler/bin/kamotsu" --package "$pkg" check
     )
     cp "$work/$name/coverage.json" "$work/release-$name/"
-    sh "$study/contracts/linked.sh" "$work/kamotsu" "$work/proofs" "$work/release-$name" "$name"
+    sh "$study/contracts/linked.sh" "$work/compiler/bin/kamotsu" "$work/proofs" "$work/release-$name" "$name"
 done
 ```
 
@@ -134,14 +134,15 @@ the Makoto workspace root, run
 
 ```sh
 set -eu
-cargo build --release --locked --offline -p kamotsu
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 work=$(mktemp -d)
 sh libraries/studies/host-callers/trials.sh "$work/trials"
 sh libraries/studies/core.sh "$work/core"
 for name in iroha iroha_config iroha_p2p
 do
     python3 -B libraries/studies/host-callers/export.py "$name" "$work/$name"
-    KAMOTSU_EVIDENCE_CACHE=off target/release/kamotsu --package "$work/$name/$name" \
+    KAMOTSU_EVIDENCE_CACHE=off target/makoto/bin/kamotsu --package "$work/$name/$name" \
         proof-coverage --report "$work/$name/coverage.json"
     sh libraries/studies/host-callers/report.sh "$work/trials" "$work/$name" --require-complete
 done
@@ -391,9 +392,9 @@ mutations in a disposable copy of the client.
 study=libraries/studies/host-callers/diagnostics
 sh "$study/check.sh" "$work/trials" "$work/core" --consensus-regressions "$work/iroha" "$work/iroha_p2p"
 sh libraries/studies/proofs.sh "$work/proofs"
-sh libraries/studies/controls.sh target/release/kamotsu "$work/proofs" \
+sh libraries/studies/controls.sh target/makoto/bin/kamotsu "$work/proofs" \
     "$work/iroha/iroha" "$work/iroha/coverage.json" "$study/controls/consensus.tsv"
-sh "$study/roster.sh" target/release/kamotsu "$work/proofs" "$work/iroha/iroha"
+sh "$study/roster.sh" target/makoto/bin/kamotsu "$work/proofs" "$work/iroha/iroha"
 ```
 
 The full trial gate includes each original test assertion and each
@@ -411,7 +412,7 @@ with their original tests, run
 
 ```sh
 sh libraries/studies/proofs.sh "$work/proofs"
-sh libraries/studies/host-callers/check_records.sh target/release/kamotsu "$work/proofs" "$work/iroha" --sanitize
+sh libraries/studies/host-callers/check_records.sh target/makoto/bin/kamotsu "$work/proofs" "$work/iroha" --sanitize
 ```
 
 Omit `--sanitize` outside Apple ARM64. The script assembles an isolated
@@ -446,13 +447,13 @@ The same procedure works with a peer export.
 
 ## Arithmetic checks
 
+Use the toolchain and exports from [the trial commands](#reproduce-the-trials).
 From the workspace root run
 
 ```sh
 sh libraries/studies/host-callers/diagnostics/compare.sh writers "$work/iroha"
-cargo build --release --locked --offline -p kamotsu -p makotoc
 sh libraries/studies/proofs.sh "$work/proofs"
-sh libraries/studies/host-callers/rs16/check.sh target/release/kamotsu "$work/proofs" "$work/iroha_config" --controls
+sh libraries/studies/host-callers/rs16/check.sh target/makoto/bin/kamotsu "$work/proofs" "$work/iroha_config" --controls
 ```
 
 The [writer comparison](diagnostics/writers.mkt) calls the linked
@@ -627,7 +628,8 @@ identifies the new one. A `closed_test` receipt establishes all visits in
 the specific linked implementation. It gives no proof for a replacement
 implementation that merely satisfies the same contracts.
 
-Run from the workspace root using one frozen build. This sequence measures
+Run from the workspace root using one frozen build of the toolchain, made as
+[above](#reproduce-the-trials). This sequence measures
 coverage without a cache, requires every goal and example to pass, then
 qualifies local unreviewed releases. Each verifier reads the complete
 source closure and the serialized evidence. Use the same compiler for the
@@ -635,10 +637,9 @@ entire sequence, even if the checkout changes.
 
 ```sh
 set -eu
-cargo build --release --locked --offline -p kamotsu
 study="$PWD/libraries/studies/host-callers"
 work=$(mktemp -d)
-cp target/release/kamotsu "$work/kamotsu"
+cp -R target/makoto "$work/compiler"
 mkdir "$work/home"
 sh "$study/trials.sh" "$work/trials"
 sh "$study/../core.sh" "$work/core"
@@ -648,7 +649,7 @@ do
     (
         export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work/home"
         export KAMOTSU_EVIDENCE_CACHE=off
-        "$work/kamotsu" --package "$work/$name/$name" proof-coverage \
+        "$work/compiler/bin/kamotsu" --package "$work/$name/$name" proof-coverage \
             --report "$work/$name/coverage.json"
     )
     sh "$study/report.sh" "$work/trials" "$work/$name" --closed-tests --require-complete
@@ -666,15 +667,15 @@ do
     (
         export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work/home"
         export KAMOTSU_EVIDENCE_CACHE="$work/cache-$name"
-        "$work/kamotsu" --package "$pkg" build --release --unreviewed
-        "$work/kamotsu" --package "$pkg" verify --unreviewed \
+        "$work/compiler/bin/kamotsu" --package "$pkg" build --release --unreviewed
+        "$work/compiler/bin/kamotsu" --package "$pkg" verify --unreviewed \
             --policy "$policy" "$artifact.ofuda" "$artifact"
         cp "$pkg/Kamotsu.lock" "$work/$name.lock"
         mv "$pkg/target" "$work/$name-first"
-        "$work/kamotsu" --package "$pkg" build --release --locked --unreviewed
+        "$work/compiler/bin/kamotsu" --package "$pkg" build --release --locked --unreviewed
         cmp "$work/$name.lock" "$pkg/Kamotsu.lock"
         diff -qr "$work/$name-first/release/" "$pkg/target/release/"
-        "$work/kamotsu" --package "$pkg" verify --unreviewed \
+        "$work/compiler/bin/kamotsu" --package "$pkg" verify --unreviewed \
             --policy "$policy" "$artifact.ofuda" "$artifact"
     )
     bash formal/lean/audit/NativeProof/closed_test_receipt.sh \

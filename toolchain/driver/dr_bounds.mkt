@@ -214,58 +214,11 @@ fn stop(e: &mut Outcome, stage: &[u8], status: i32, reason: &[u8]) uses alloc {
     put(&mut e.reason,&reason);
 }
 
-// 1 when a file has exactly these bytes, 0 when it has others, or the error.
-fn compared(path: &[u8], data: &[u8]) -> i64 uses fs {
-    let h = os_open(&path,path.len(),0);
-    if h < 0 { return h; }
-    let mut piece = [0u8;16384];
-    let mut at = 0usize;
-    let mut same = 1i64;
-    while same == 1 {
-        let n = os_read(h,&mut piece,0,16384);
-        if n < 0 { same = n; }
-        if n <= 0 { break; }
-        let end = at+n as usize;
-        if end > data.len() || !std::bytes::equal(&piece[0..n as usize],&data[at..end]) { same = 0; } else { at = end; }
-    }
-    if same == 1 && at < data.len() { same = 0; }
-    let closed = os_close(h);
-    if same == 1 && closed < 0 { closed } else { same }
-}
-
-// Publish a file without ever replacing one. The first file with a name stays,
-// and a later one must have the same bytes.
-fn publish(directory: &[u8], path: &[u8], data: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs {
-    let stage = match host::work_directory(&directory,b".kamotsu-") {
-        Ok(made) => made,
-        Err(code) => {
-            let why = host::message(code);
-            let words = fill(b"cannot create a staging directory in {}: {}",&directory,&why,b"");
-            put(&mut problem,&words);
-            return;
-        },
-    };
-    let staged = src_object::below(&stage,&src_lock::FILE);
-    let wrote = host::write_synced(&staged,&data,0o666);
-    let mut moved = 0i64;
-    if wrote == 0 { moved = host_calls::sys_rename(&staged,&path,true); }
-    let _gone = host::remove_tree(&stage,4);
-    if wrote < 0 { let why = host::message(wrote); let words = fill(b"cannot write {}: {}",&staged,&why,b""); put(&mut problem,&words); return; }
-    if moved == 0 { return; }
-    if moved != -17 { let why = host::message(moved); let words = fill(b"cannot write {}: {}",&path,&why,b""); put(&mut problem,&words); return; }
-    let same = compared(&path,&data);
-    if same == 1 { return; }
-    let why = host::message(same);
-    let unread = fill(b"cannot read {}: {}",&path,&why,b"");
-    let words = fill(b"{} exists with different bytes; remove it to rerun this case",&path,b"",b"");
-    if same < 0 { put(&mut problem,&unread); } else { put(&mut problem,&words); }
-}
-
 // Write the lock of a case. False with the reason.
 fn persist(d: &Doc, lock: usize, directory: &[u8], e: &mut Outcome, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
     let data = src_lock::bytes(&d,lock);
     let path = src_object::below(&directory,&src_lock::FILE);
-    publish(&directory,&path,&data,&mut problem);
+    src_control::publish(&directory,&path,&data,&mut problem);
     if problem.len() > 0 { return false; }
     let digest = cert_digest::of(b"source",&data);
     put(&mut e.lock,&digest);

@@ -43,6 +43,28 @@ tree() {
     done) > "$log/$step.out"
     printf 'tree %s %s\n' "$step" "$1" >> "$log/index"
 }
+# The objects in a witness store, and whether a proof report has for each of
+# those obligations the digest of its object. The digest names the replay base
+# and thus the toolchain, so the report alone does not show an exchange.
+witnesses() { # REPORT STORE
+    step=$((step+1))
+    find "$2" -type f -name evidence | while IFS= read -r path; do
+        printf '%s %s\n' "$({ printf 'makoto.evidence.v1\0'; cat "$path"; } | sha)" "$(cat "$path")"
+    done | LC_ALL=C sort -t '"' -k 12,12 > "$log/objects"
+    awk -F '"' 'NR == FNR {
+            if ($2 == "evidence") evidence = $4
+            if ($2 == "id") { named[$4] = evidence; if (evidence != "") proved++ }
+            next
+        }
+        {
+            split($1, head, " ")
+            print substr($0, index($0, "{"))
+            if (named[$12] == "sha256:" head[1]) { same++; print "  is the evidence in the report" }
+            else print "  is not the evidence in the report"
+        }
+        END { print same + 0 " of " proved + 0 " proved obligations" }' "$1" "$log/objects" > "$log/$step.out"
+    printf 'show %s the evidence of %s\n' "$step" "$1" >> "$log/index"
+}
 # The value of a text member in the JSON of the last step.
 member() { sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p" "$log/$step.out" | head -1; }
 # The approval digest that the last `plan` gave for a command.
@@ -56,7 +78,8 @@ file() { # PATH TEXT
     case "$1" in */*) [ -d "${1%/*}" ] || mkdir -p "${1%/*}" ;; esac
     printf '%s\n' "$2" > "$1"
 }
-# A package. A module of `-` makes a program.
+# A package. A module of `-` makes a program. A library has one function, which
+# the specification policy refuses in `check`, or with bare=yes no item.
 package() { # DIRECTORY NAME MODULE [DEPENDENCY=PATH ...]
     dir=$1 name=$2 module=$3
     shift 3
@@ -75,6 +98,7 @@ package() { # DIRECTORY NAME MODULE [DEPENDENCY=PATH ...]
         done
     } > "$dir/Kamotsu.toml"
     if [ "$module" = - ]; then printf 'fn main() {}\n' > "$dir/src/main.mkt"
+    elif [ -n "${bare:-}" ]; then printf '// %s\n' "$module" > "$dir/src/$module.mkt"
     else printf 'pub fn value() -> u8 { 12 }\n' > "$dir/src/$module.mkt"; fi
 }
 diamond() { # DIRECTORY MODULE_OF_APP

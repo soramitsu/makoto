@@ -1,0 +1,218 @@
+// Questions about the types of a measured function.
+//
+// Interface
+//   copyable(p, ty)          whether a value of the type is copied freely
+//   rows(p, ty)              PLAIN for Vec<u8> and Vec<[u8; N]> with N from 1
+//                            to 8, FALLIBLE for the Result of one with
+//                            AllocError, 0 for another type
+//   carrier(p, ty, out, problem)     the C type that the generated program
+//                            uses, false when it has none for a fixture
+//   put_debug(p, ty, out)    the type as the messages show it
+//   same_signature(p, f, g)  the modes and types of the parameters agree
+//   mode(p, f, i), parameter(p, f, i), arity(p, f), returned(p, f)
+use cert_text::number;
+use cert_text::put;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+
+pub const PLAIN: usize = 1;
+pub const FALLIBLE: usize = 2;
+const CHANNELS: u64 = 8;
+
+pub fn func(p: &Image, f: usize) -> u64 { item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),f) }
+
+pub fn arity(p: &Image, f: usize) -> usize { len(&p,get(&p,func(&p,f),core_ids::FUNC_PARAMS)) }
+
+fn param(p: &Image, f: usize, i: usize) -> u64 { item(&p,get(&p,func(&p,f),core_ids::FUNC_PARAMS),i) }
+
+pub fn mode(p: &Image, f: usize, i: usize) -> u64 { get(&p,param(&p,f,i),core_ids::PARAM_MODE) }
+
+pub fn parameter(p: &Image, f: usize, i: usize) -> u64 {
+    let locals = get(&p,func(&p,f),core_ids::FUNC_LOCALS);
+    get(&p,item(&p,locals,get(&p,param(&p,f,i),core_ids::PARAM_LOCAL) as usize),core_ids::LOCALDECL_TY)
+}
+
+pub fn returned(p: &Image, f: usize) -> u64 { get(&p,func(&p,f),core_ids::FUNC_RET) }
+
+// Whether some parameter is an exclusive loan.
+pub fn mutable(p: &Image, f: usize) -> bool {
+    for i in 0usize..arity(&p,f) { if mode(&p,f,i) == core_ids::PARAMMODE_REFMUT { return true; } }
+    false
+}
+
+pub fn same_signature(p: &Image, f: usize, g: usize) -> bool {
+    let n = arity(&p,f);
+    if n != arity(&p,g) { return false; }
+    for i in 0usize..n {
+        if mode(&p,f,i) != mode(&p,g,i) || !core_types::same_type(&p,parameter(&p,f,i),parameter(&p,g,i)) { return false; }
+    }
+    true
+}
+
+// ---- Copies -----------------------------------------------------------------
+
+fn push(todo: &mut Vec<u64>, n: &mut usize, ty: u64) uses alloc {
+    int_heap::grow(&mut todo,n+1);
+    todo[n] = ty;
+    n = n+1;
+}
+
+// A record says so itself. A function value owns its environment, and any
+// other enumeration follows its payloads.
+pub fn copyable(p: &Image, ty: u64) -> bool uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    let mut seen: Vec<u8> = vec_new();
+    for i in 0usize..core_types::type_count(&p) { cert_text::byte(&mut seen,0); }
+    let mut n = 0usize;
+    push(&mut todo,&mut n,ty);
+    while n > 0 {
+        n -= 1;
+        let t = todo[n];
+        let k = tag(&p,t);
+        if k == core_ids::TY_SLICE || k == core_ids::TY_BOX || k == core_ids::TY_VEC || k == core_ids::TY_SHARED
+            || k == core_ids::TY_MUTEX || k == core_ids::TY_ATOMIC || k == core_ids::TY_TASK { return false; }
+        if k == core_ids::TY_ARRAY || k == core_ids::TY_OPTION { push(&mut todo,&mut n,core_types::ty_child(&p,t)); continue; }
+        if k != core_ids::TY_STRUCT && k != core_ids::TY_ENUM { continue; }
+        let id = payload(&p,t);
+        if seen[id as usize] != 0 { continue; }
+        seen[id as usize] = 1;
+        let def = core_types::type_def(&p,id);
+        let body = payload(&p,def);
+        if k == core_ids::TY_STRUCT {
+            if tag(&p,def) != core_ids::TYPEDEF_STRUCT || get(&p,body,core_ids::STRUCTDEF_COPY) == 0 { return false; }
+            continue;
+        }
+        if tag(&p,def) != core_ids::TYPEDEF_ENUM { continue; }
+        if get(&p,body,core_ids::ENUMDEF_ORIGIN) == core_ids::TYPEORIGIN_FNTYPE+1 { return false; }
+        for i in 0usize..int_types::variant_count(&p,id) {
+            let list = int_types::variant_types(&p,id,i as u64);
+            for j in 0usize..len(&p,list) { push(&mut todo,&mut n,item(&p,list,j)); }
+        }
+    }
+    true
+}
+
+// ---- Owned rows of bytes ----------------------------------------------------
+
+fn named(p: &Image, name: u64, short: &[u8]) -> bool {
+    image::is_text(&p,get(&p,name,core_ids::QNAME_MODULE),b"prelude")
+        && (short.len() == 0 || image::is_text(&p,get(&p,name,core_ids::QNAME_NAME),&short))
+}
+
+// T of the prelude's Result<T, AllocError>, or 0.
+fn success(p: &Image, id: u64) -> u64 {
+    let def = core_types::type_def(&p,id);
+    if tag(&p,def) != core_ids::TYPEDEF_ENUM { return 0; }
+    let e = payload(&p,def);
+    let variants = get(&p,e,core_ids::ENUMDEF_VARIANTS);
+    if get(&p,e,core_ids::ENUMDEF_ORIGIN) != core_ids::TYPEORIGIN_INSTANCE+1 || !named(&p,get(&p,e,core_ids::ENUMDEF_NAME),b"")
+        || len(&p,variants) != 2 || !image::is_text(&p,item(&p,variants,0),b"Ok") || !image::is_text(&p,item(&p,variants,1),b"Err") { return 0; }
+    let good = int_types::variant_types(&p,id,0);
+    let bad = int_types::variant_types(&p,id,1);
+    if len(&p,good) != 1 || len(&p,bad) != 1 || tag(&p,item(&p,bad,0)) != core_ids::TY_STRUCT { return 0; }
+    let error = core_types::type_def(&p,payload(&p,item(&p,bad,0)));
+    if tag(&p,error) != core_ids::TYPEDEF_STRUCT { return 0; }
+    let s = payload(&p,error);
+    if !named(&p,get(&p,s,core_ids::STRUCTDEF_NAME),b"AllocError") || len(&p,get(&p,s,core_ids::STRUCTDEF_FIELDS)) != 0 { return 0; }
+    item(&p,good,0)
+}
+
+pub fn rows(p: &Image, ty: u64) -> usize {
+    let mut kind = PLAIN;
+    let mut vector = ty;
+    if tag(&p,ty) == core_ids::TY_ENUM {
+        kind = FALLIBLE;
+        vector = success(&p,payload(&p,ty));
+        if vector == 0 { return 0; }
+    }
+    if tag(&p,vector) != core_ids::TY_VEC { return 0; }
+    let row = core_types::ty_child(&p,vector);
+    if core_types::is_int(&p,row,core_ids::INTTY_U8) { return kind; }
+    if tag(&p,row) != core_ids::TY_ARRAY || !core_types::is_int(&p,core_types::ty_child(&p,row),core_ids::INTTY_U8) { return 0; }
+    let width = core_types::ty_ordinal(&p,row);
+    if width < 1 || width > CHANNELS { 0 } else { kind }
+}
+
+// ---- Spellings --------------------------------------------------------------
+
+const INTEGERS: [u8; 45] = b"U8 U16 U32 U64 Usize I8 I16 I32 I64 U128 I128";
+
+fn numbered(out: &mut Vec<u8>, before: &[u8], n: u64, after: &[u8]) uses alloc {
+    put(&mut out,&before);
+    number(&mut out,n);
+    put(&mut out,&after);
+}
+
+// The words of `before` that belong to a type around another one.
+fn outer(k: u64) -> Vec<u8> uses alloc {
+    cert_text::word(b"- - - Array Slice Option - - - - - Seq Box Vec Shared Mutex Atomic Task",k as usize)
+}
+
+fn debug(p: &Image, ty: u64, out: &mut Vec<u8>, left: usize) uses alloc decreases left {
+    let k = tag(&p,ty);
+    if left == 0 { put(&mut out,b".."); return; }
+    if k == core_ids::TY_INT {
+        let name = cert_text::word(&INTEGERS,payload(&p,ty) as usize);
+        put(&mut out,b"Int(");
+        put(&mut out,&name);
+        put(&mut out,b")");
+        return;
+    }
+    if k == core_ids::TY_STRUCT { numbered(&mut out,b"Struct(TypeId(",payload(&p,ty),b"))"); return; }
+    if k == core_ids::TY_ENUM { numbered(&mut out,b"Enum(TypeId(",payload(&p,ty),b"))"); return; }
+    if k == core_ids::TY_REFINED { numbered(&mut out,b"Refined(TypeId(",payload(&p,ty),b"))"); return; }
+    if k == core_ids::TY_UNIT { put(&mut out,b"Unit"); return; }
+    if k == core_ids::TY_BOOL { put(&mut out,b"Bool"); return; }
+    if k == core_ids::TY_BIGINT { put(&mut out,b"BigInt"); return; }
+    if k == core_ids::TY_BIGUINT { put(&mut out,b"BigUint"); return; }
+    if k == core_ids::TY_MATHINT { put(&mut out,b"MathInt"); return; }
+    if k == core_ids::TY_MATHNAT { put(&mut out,b"MathNat"); return; }
+    if k == core_ids::TY_MATHSET || k == core_ids::TY_MATHMAP { put(&mut out,b"a specification collection"); return; }
+    let name = outer(k);
+    put(&mut out,&name);
+    put(&mut out,b"(");
+    debug(&p,core_types::ty_child(&p,ty),&mut out,left-1);
+    if k == core_ids::TY_ARRAY { numbered(&mut out,b", ",core_types::ty_ordinal(&p,ty),b""); }
+    put(&mut out,b")");
+}
+
+pub fn put_debug(p: &Image, ty: u64, out: &mut Vec<u8>) uses alloc { debug(&p,ty,&mut out,512); }
+
+// Names are written from the outside to the inside.
+pub fn carrier(p: &Image, ty: u64, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut t = ty;
+    while true {
+        let k = tag(&p,t);
+        if k == core_ids::TY_ARRAY { numbered(&mut out,b"mk_a",core_types::ty_ordinal(&p,t),b"_"); }
+        else if k == core_ids::TY_SLICE { put(&mut out,b"mk_slice_"); }
+        else if k == core_ids::TY_BOX { put(&mut out,b"mk_box_"); }
+        else if k == core_ids::TY_VEC { put(&mut out,b"mk_vec_"); }
+        else if k == core_ids::TY_OPTION { if tag(&p,core_types::ty_child(&p,t)) != core_ids::TY_BOX { put(&mut out,b"mk_opt_"); } }
+        else { return last(&p,t,&mut out,&mut problem); }
+        t = core_types::ty_child(&p,t);
+    }
+    false
+}
+
+fn last(p: &Image, t: u64, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let k = tag(&p,t);
+    if k == core_ids::TY_UNIT { put(&mut out,b"mk_unit"); }
+    else if k == core_ids::TY_BOOL { put(&mut out,b"uint8_t"); }
+    else if k == core_ids::TY_INT {
+        if core_types::int_wide(payload(&p,t)) { put(&mut out,b"mk_u128"); }
+        else { numbered(&mut out,b"uint",core_types::int_bits(payload(&p,t)) as u64,b"_t"); }
+    }
+    else if k == core_ids::TY_BIGINT || k == core_ids::TY_BIGUINT { put(&mut out,b"mk_big"); }
+    else if k == core_ids::TY_STRUCT { numbered(&mut out,b"mk_s",payload(&p,t),b""); }
+    else if k == core_ids::TY_ENUM { numbered(&mut out,b"mk_e",payload(&p,t),b""); }
+    else {
+        put(&mut problem,b"no native benchmark carrier for ");
+        put_debug(&p,t,&mut problem);
+        return false;
+    }
+    true
+}

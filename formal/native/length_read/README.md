@@ -8,7 +8,7 @@ result layout. [Lean](../LengthRead.lean.inc) independently checks the
 observed table against the source transition rules.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/native/length_read/test.sh
 LENGTH_READ_CHECK_LEAN=1 sh formal/native/length_read/test.sh
 sh formal/native/length_read.sh "$checked" "$core" --output "$work/reader"

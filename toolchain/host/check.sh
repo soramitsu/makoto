@@ -1,8 +1,11 @@
 #!/bin/sh
 # Test host.mkt against what the shell and POSIX utilities report.
 # usage: check.sh [COMPILER]   (default target/toolchain/makoto-seed)
+# Windows has other answers, which windows/check.sh expects. The last step
+# runs it, and on Windows it is the only one.
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) exec sh "$root/toolchain/host/windows/check.sh" "$@" ;; esac
 cd "$root"
 compiler=${1:-target/toolchain/makoto-seed}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/host-check.XXXXXXXX")
@@ -175,4 +178,5 @@ printf 'int main(void) { return 0; }\n' > "$tmp/none.c"
 if sh toolchain/host/bind.sh "$tmp/none.c" "$tmp/bound.c" 2> "$tmp/err"; then
     echo "check.sh: bound a program without host calls" >&2; exit 1; fi
 grep -q 'expected one host call named sys_spawn, found 0' "$tmp/err"
+sh toolchain/host/windows/check.sh "$compiler"
 echo "Host calls: 14 programs, 25 file operations, 20 within an open directory, 14 between two, exclusive and shared locks, an exit status, the environment, its own path, an embedded file and an unbound program refused"

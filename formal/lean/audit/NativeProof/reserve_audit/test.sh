@@ -13,17 +13,17 @@ cd "$work"
 "${KAMOTSU:-kamotsu}" --package "$work" build >&2
 export RESERVE_AUDIT="$work/target/debug/reserve_audit"
 root=$(cd "$here/../../../../.." && pwd -P)
-c="$root/crates/makoto-cgen/src"
-r="$root/crates/makoto-interp/src"
-"$RESERVE_AUDIT" byte_reserve process.c "$c/tasks.rs" "$c/emit_02.rs" "$r/builtins.rs" \
-    "$r/layout.rs" "$r/exec.rs" "$r/sched.rs" "$root/std/intrinsics.spec.mkt" \
-    "$here/../ByteReserve.lean" "$here/../WideReserve.lean" "$here/growth.c.in" "$here/decision.rs.in"
+c="$root/toolchain/cgen"
+i="$root/toolchain/interp"
+"$RESERVE_AUDIT" byte_reserve process.c "$c/fragments.c" "$c/cg_call.mkt" "$i/int_builtin.mkt" \
+    "$i/int_types.mkt" "$i/int_state.mkt" "$i/int_sched.mkt" "$root/std/intrinsics.spec.mkt" \
+    "$here/../ByteReserve.lean" "$here/../WideReserve.lean" "$here/growth.c.in"
 mv c.rows byte.rows
 "$RESERVE_AUDIT" wide_reserve process.c
 shasum -a 256 -c - <<'HASHES'
 0efce3e8e821bcee597c5ca1711bf63cd8f5ec33d7020def689ef1c763cb7463  byte.rows
 7f310ec58fa7a7bbe1622602c5b0ae1e5e386cd2407a9f123e0eeec5682cb8aa  c.rows
-b5259ce9e4a8a054ba362fac6e01688ad1399fe90186f15b7a2f41a9ced8c06e  rust.rows
+b5259ce9e4a8a054ba362fac6e01688ad1399fe90186f15b7a2f41a9ced8c06e  interp.rows
 HASHES
 "$here/check.sh" layout
 for mode in byte_reserve wide_reserve byte_copy; do

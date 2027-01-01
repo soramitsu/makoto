@@ -31,13 +31,12 @@ derives validity from checked scalar evidence within its supported fragment.
 ## Reproduce
 
 Use the pinned Lean 4.30.0 compiler and `leanchecker`, Bash, jq and the
-repository Rust toolchain. Run in a frozen source tree
-with a dedicated Cargo target directory. With an immutable, matching
-release compiler, run the following command from the repository root.
+[Makoto toolchain](../../../../toolchain/README.md). Run in a frozen source
+tree. With an immutable, matching compiler, run the following command from the repository root.
 
 ```sh
 bash formal/lean/audit/S1/core_vc.sh --release --controls --jobs 2 \
-  --kamotsu target/release/kamotsu --report /tmp/core-vc.json
+  --kamotsu target/makoto/bin/kamotsu --report /tmp/core-vc.json
 ```
 
 The [Makoto statement bridge](render/README.md#corevc-statement-proofs)
@@ -145,7 +144,7 @@ Run the [supplementary check](core_vc.sh) separately.
 
 ```sh
 bash formal/lean/audit/S1/core_vc.sh --widths --release --jobs 2 \
-  --kamotsu target/release/kamotsu --report /tmp/core-vc-widths.json
+  --kamotsu target/makoto/bin/kamotsu --report /tmp/core-vc-widths.json
 ```
 
 [The second package](core_vc/widths.mkt) has an identity procedure for

@@ -179,7 +179,9 @@ marked *accepted* it MUST NOT verify, and the point of refusal is given:
 
 ## 5. Definition of done
 
-1. `cargo build --workspace` and `cargo test --workspace` pass with no warnings.
+1. The toolchain builds from its stored snapshot (`toolchain/bootstrap.sh`), and
+   `toolchain/check-tools.sh`, `toolchain/commands/check.sh` and
+   `toolchain/package-tests/check.sh` pass.
 2. The Lean project builds; the forbidden-token check passes.
 3. All seven acceptance packages pass ordinary compiler checking, build in release mode
    and verify. All rejection fixtures, gate-level tests and soundness fixtures are refused

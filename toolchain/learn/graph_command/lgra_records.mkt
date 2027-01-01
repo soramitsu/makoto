@@ -1,0 +1,279 @@
+// Records with one or two optional links to the same type, as rows of
+// features for the numeric learners. An absent node has a feature of its own,
+// so it differs from a node whose fields are zero.
+//
+// Interface
+//   empty() -> Records
+//   accepts(p, fid) -> bool         one shared parameter with such a record
+//   load(p, fid, path, problem) -> Option<Records>    None is a refusal. An
+//        empty path stands for an option other than --inputs
+//   count(r), features(r), low(r, j), high(r, j)
+//   feature(r, j)                   its name in the report
+//   rows(r, out)                    the table of features, by their bits
+//   argument(h, p, r, row) -> Option<V>       the original value of one row
+//   select(r, order)                keep these rows, in this order
+//   columns(r, arg, prefix, used, teacher, direct) -> Columns
+//
+// learn/records reads the rows and names the features. It does not say why it
+// refuses a file, so a second reading finds the first fault.
+use branches::Schema;
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use core_types::append;
+use core_types::append_index;
+use image::Image;
+use image::get;
+use image::item;
+use image::payload;
+use image::tag;
+use int_heap::Heap;
+use int_heap::V;
+
+pub struct Records {
+    pub schema: Schema,
+    // The type of the node.
+    pub node: u64,
+    // The rows of the table that are used, in order.
+    pub order: Vec<usize>,
+    pub table: panel::Table,
+}
+
+pub fn empty() -> Records uses alloc {
+    let schema = branches::start(branches::DIRECT);
+    let table = panel::Table { nodes: vec_new(), ends: vec_new(), width: 0, routes: vec_new(), rows: vec_new(), input_digest: vec_new() };
+    Records { schema: schema, node: 0, order: vec_new(), table: table }
+}
+
+// ---- The type --------------------------------------------------------------------
+
+const NO_RECORD: u64 = 18446744073709551615;
+
+fn boxed(p: &Image, ty: u64) -> u64 {
+    if tag(&p,ty) != core_ids::TY_BOX || tag(&p,payload(&p,ty)) != core_ids::TY_STRUCT { return NO_RECORD; }
+    payload(&p,payload(&p,ty))
+}
+
+fn record(p: &Image, ty: u64) -> u64 {
+    if tag(&p,ty) == core_ids::TY_STRUCT { return payload(&p,ty); }
+    if tag(&p,ty) == core_ids::TY_OPTION { return boxed(&p,payload(&p,ty)); }
+    boxed(&p,ty)
+}
+
+fn fields(p: &Image, id: u64) -> u64 { get(&p,payload(&p,core_types::type_def(&p,id)),core_ids::STRUCTDEF_FIELDS) }
+
+fn field(p: &Image, all: u64, i: usize, name: &mut Vec<u8>) -> u64 uses alloc {
+    let one = item(&p,all,i);
+    core_types::put_text(&p,get(&p,one,core_ids::FIELDDEF_NAME),&mut name);
+    get(&p,one,core_ids::FIELDDEF_TY)
+}
+
+fn is_link(p: &Image, ty: u64, id: u64) -> bool { tag(&p,ty) == core_ids::TY_OPTION && boxed(&p,payload(&p,ty)) == id }
+
+fn links(p: &Image, id: u64) -> usize {
+    let all = fields(&p,id);
+    let mut n = 0usize;
+    for i in 0usize..image::len(&p,all) { if is_link(&p,get(&p,item(&p,all,i),core_ids::FIELDDEF_TY),id) { n += 1; } }
+    n
+}
+
+pub fn accepts(p: &Image, fid: usize) -> bool {
+    if lmin_shape::arity(&p,fid) != 1 || lmin_shape::mode(&p,fid,0) != core_ids::PARAMMODE_REF { return false; }
+    let id = record(&p,lmin_shape::parameter(&p,fid,0));
+    if id == NO_RECORD || tag(&p,core_types::type_def(&p,id)) != core_ids::TYPEDEF_STRUCT { return false; }
+    let n = links(&p,id);
+    n == 1 || n == 2
+}
+
+// ---- Why a file is refused ----------------------------------------------------------
+
+const TOO_WIDE: [u8; 67] = b"recursive records exceed 16 coordinates across their observed paths";
+
+// What a row is read with: the record, the fields without a link and the
+// coordinates that the nodes of a row may have.
+struct Reading { id: u64, all: u64, width: usize, most: usize, optional: bool }
+
+fn say(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+fn narrow(p: &Image, ty: u64) -> bool {
+    if tag(&p,ty) == core_ids::TY_BOOL { return true; }
+    if tag(&p,ty) != core_ids::TY_INT { return false; }
+    let most = core_types::int_max(payload(&p,ty));
+    most <= 4294967295u128
+}
+
+fn given(d: &Doc, all: &[usize], name: &[u8]) -> usize {
+    for i in 0usize..all.len() { if cert_value::key_is(&d,all[i],&name) { return all[i]; } }
+    cert_value::NONE
+}
+
+fn scalar_ok(p: &Image, ty: u64, d: &Doc, n: usize) -> bool {
+    if tag(&p,ty) == core_ids::TY_BOOL { return cert_value::kind(&d,n) == cert_value::BOOL; }
+    if cert_value::kind(&d,n) != cert_value::INTEGER { return false; }
+    let k = payload(&p,ty);
+    let x = cert_value::value(&d,n) as i128;
+    let most = core_types::int_max(k) as i128;
+    x >= core_types::int_min(k) && x <= most
+}
+
+// A route has two bytes for each link from the root. `seen` gets those of the
+// nodes of this row.
+fn node(p: &Image, r: &Reading, d: &Doc, n: usize, route: &[u8], seen: &mut List, problem: &mut Vec<u8>, fuel: usize) -> bool uses alloc decreases fuel {
+    if (r.optional || route.len() > 0) && cert_value::kind(&d,n) == cert_value::NULL { return true; }
+    if fuel == 0 || (cert_text::entries(&seen)+1)*r.width > r.most { return say(&mut problem,&TOO_WIDE); }
+    if cert_value::kind(&d,n) != cert_value::TABLE { return say(&mut problem,b"expected a node object"); }
+    let members = cert_value::last_members(&d,n);
+    if members.len() != image::len(&p,r.all) { return say(&mut problem,b"wrong number of node fields"); }
+    cert_text::push(&mut seen,&route);
+    for i in 0usize..image::len(&p,r.all) {
+        let mut name: Vec<u8> = vec_new();
+        let ty = field(&p,r.all,i,&mut name);
+        let value = given(&d,&members,&name);
+        if value == cert_value::NONE { let words = fill(b"missing field {}",&name,b"",b""); return say(&mut problem,&words); }
+        if is_link(&p,ty,r.id) {
+            let mut below = cert_text::copy(&route);
+            cert_text::byte(&mut below,(i/256) as u8);
+            cert_text::byte(&mut below,(i%256) as u8);
+            if !node(&p,&r,&d,value,&below,&mut seen,&mut problem,fuel-1) { return false; }
+        } else if !scalar_ok(&p,ty,&d,value) {
+            let mut kind: Vec<u8> = vec_new();
+            core_types::display(&p,ty,&mut kind);
+            let words = fill(b"expected {} for field {}",&kind,&name,b"");
+            return say(&mut problem,&words);
+        }
+    }
+    true
+}
+
+fn merge(all: &mut List, some: &List) uses alloc {
+    for i in 0usize..cert_text::entries(&some) {
+        let route = cert_text::entry(&some,i);
+        let mut known = false;
+        for k in 0usize..cert_text::entries(&all) { if cert_text::compare_entry(&all,k,&route) == 0 { known = true; } }
+        if !known { cert_text::push(&mut all,&route); }
+    }
+}
+
+// The fields of the record before the rows, and the rows in their order.
+fn rows_ok(p: &Image, r: &Reading, d: &Doc, list: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    for i in 0usize..image::len(&p,r.all) {
+        let mut name: Vec<u8> = vec_new();
+        let ty = field(&p,r.all,i,&mut name);
+        if is_link(&p,ty,r.id) || narrow(&p,ty) { continue; }
+        let words = fill(b"recursive field {} must be bool or an 8/16/32-bit integer",&name,b"",b"");
+        return say(&mut problem,&words);
+    }
+    let mut paths = cert_text::list();
+    let mut c = cert_value::first(&d,list);
+    let mut row = 0u64;
+    while c != cert_value::NONE {
+        let mut seen = cert_text::list();
+        let mut why: Vec<u8> = vec_new();
+        if !node(&p,&r,&d,c,b"",&mut seen,&mut why,20) {
+            put(&mut problem,b"recursive input row ");
+            cert_text::number(&mut problem,row);
+            put(&mut problem,b": ");
+            return say(&mut problem,&why);
+        }
+        merge(&mut paths,&seen);
+        if cert_text::entries(&paths)*r.width > r.most { return say(&mut problem,&TOO_WIDE); }
+        c = cert_value::next(&d,c);
+        row += 1;
+    }
+    let nodes = cert_text::entries(&paths);
+    if nodes == 0 || (nodes == 1 && !r.optional && r.width == 1) { return say(&mut problem,b"recursive samples expose no fields"); }
+    say(&mut problem,b"invalid dynamic feature dimensions")
+}
+
+fn explain(p: &Image, fid: usize, text: &[u8], problem: &mut Vec<u8>) uses alloc {
+    let mut d = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let list = cert_json::any(&text,&mut d,&mut why);
+    if list == cert_value::NONE || why.len() > 0 {
+        let words = fill(b"invalid --inputs JSON: {}",&why,b"",b"");
+        put(&mut problem,&words);
+        return;
+    }
+    if cert_value::kind(&d,list) != cert_value::ARRAY || cert_value::size(&d,list) < 2 || cert_value::size(&d,list) > 4096 {
+        put(&mut problem,b"expected 2..=4096 dynamic input rows");
+        return;
+    }
+    let ty = lmin_shape::parameter(&p,fid,0);
+    let id = record(&p,ty);
+    let all = fields(&p,id);
+    // A root that is always there saves one coordinate.
+    let optional = tag(&p,ty) == core_ids::TY_OPTION;
+    let r = Reading { id: id, all: all, width: 1+image::len(&p,all)-links(&p,id), most: if optional { 16 } else { 17 }, optional: optional };
+    let _read = rows_ok(&p,&r,&d,list,&mut problem);
+}
+
+// ---- Loading --------------------------------------------------------------------
+
+fn parsed(p: &Image, fid: usize, text: &[u8]) -> Option<Records> uses alloc {
+    let mut schema = branches::start(branches::DIRECT);
+    let node = record_core::resolve(&p,lmin_shape::parameter(&p,fid,0),&mut schema)?;
+    let table = panel::load(&schema,&text)?;
+    let mut order: Vec<usize> = vec_new();
+    for i in 0usize..table.ends.len() { append_index(&mut order,i); }
+    let made = Records { schema: schema, node: node, order: order, table: table };
+    Some(made)
+}
+
+pub fn load(p: &Image, fid: usize, path: &[u8], problem: &mut Vec<u8>) -> Option<Records> uses alloc,env,fs {
+    if path.len() == 0 { put(&mut problem,b"recursive records require --inputs FILE"); return None; }
+    let text = lnum_read::file(&path,&mut problem);
+    if problem.len() > 0 { return None; }
+    let found = match parsed(&p,fid,&text) { Some(made) => made, None => { explain(&p,fid,&text,&mut problem); return None; }, };
+    Some(found)
+}
+
+pub fn count(r: &Records) -> usize { r.order.len() }
+pub fn features(r: &Records) -> usize { r.table.width }
+
+pub fn low(r: &Records, j: usize) -> i64 {
+    match emit::bounds(&r.schema,&r.table.routes,j) { Some(k) => k.low, None => 0, }
+}
+
+pub fn high(r: &Records, j: usize) -> i64 {
+    match emit::bounds(&r.schema,&r.table.routes,j) { Some(k) => k.high, None => 0, }
+}
+
+pub fn feature(r: &Records, j: usize) -> Vec<u8> uses alloc {
+    let name = match emit::column(&r.schema,&r.table.routes,j) { Some(found) => found, None => { return vec_new(); }, };
+    name
+}
+
+pub fn rows(r: &Records, out: &mut Vec<u64>) uses alloc {
+    for i in 0usize..r.order.len() {
+        for j in 0usize..r.table.width { append(&mut out,r.table.rows[r.order[i]*r.table.width+j]); }
+    }
+}
+
+pub fn argument(h: &mut Heap, p: &Image, r: &Records, row: usize) -> Option<V> uses alloc {
+    let at = r.order[row];
+    let first = if at == 0 { 0usize } else { r.table.ends[at-1] };
+    let end = r.table.ends[at];
+    if r.schema.root == branches::OPTIONAL && first == end { return Some(int_heap::plain(int_heap::NONE)); }
+    let node = tree_input::materialize(&mut h,&p,r.node,&r.table.nodes[first..end])?;
+    if r.schema.root == branches::DIRECT { return Some(node); }
+    let boxed = int_heap::wrap_one(&mut h,int_heap::BOXED,node);
+    if r.schema.root == branches::BOXED { return Some(boxed); }
+    Some(int_heap::wrap_one(&mut h,int_heap::SOME,boxed))
+}
+
+// The seed has no vec_pop.
+fn cut(items: &mut Vec<usize>, count: usize) uses alloc {
+    while items.len() > count { let last = items.len()-1; let _gone = vec_remove(&mut items,last); }
+}
+
+pub fn select(r: &mut Records, order: &[usize]) uses alloc {
+    let mut some: Vec<usize> = vec_new();
+    for i in 0usize..order.len() { append_index(&mut some,r.order[order[i]]); }
+    for i in 0usize..some.len() { r.order[i] = some[i]; }
+    cut(&mut r.order,some.len());
+}
+
+pub fn columns(r: &Records, arg: &[u8], prefix: &[u8], used: &[bool], teacher: &[u8], direct: bool) -> lgra_dynamic::Columns uses alloc {
+    lgra_dynamic::record(&r.schema,&r.table.routes,&arg,&prefix,&used,&teacher,direct)
+}

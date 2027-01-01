@@ -1,0 +1,79 @@
+// The options of a search. check.sh has the message of every refusal.
+use cert_text::List;
+
+fn words(text: &[u8]) -> List uses alloc {
+    let mut args = cert_text::list();
+    let mut i = 0usize;
+    while i < text.len() {
+        let mut end = i;
+        while end < text.len() && text[end] != 32 { end += 1; }
+        cert_text::push(&mut args,&text[i..end]);
+        i = end+1;
+    }
+    args
+}
+
+fn says(text: &[u8], expected: &[u8]) -> bool uses alloc {
+    let args = words(&text);
+    let o = lmin_options::read(&args);
+    std::bytes::equal(&o.problem,&expected)
+}
+
+fn asks(text: &[u8]) -> bool uses alloc {
+    let args = words(&text);
+    lmin_options::wanted(&args)
+}
+
+#[test]
+fn options_are_kept_in_any_order() uses alloc {
+    let args = words(b"--at-most -0010 --save a.json --item _a1::B_2 --probes +5 --minimize --guide m::g --bounds [[1,2]] --resume b.json");
+    let o = lmin_options::read(&args);
+    assert o.problem.len() == 0 && o.probes == 5 && o.inputs.len() == 0;
+    let item = std::bytes::equal(&o.item,b"_a1::B_2");
+    let guide = std::bytes::equal(&o.guide,b"m::g");
+    let limit = std::bytes::equal(&o.at_most,b"-10");
+    let bounds = std::bytes::equal(&o.bounds,b"[[1,2]]");
+    let save = std::bytes::equal(&o.save,b"a.json");
+    let resume = std::bytes::equal(&o.resume,b"b.json");
+    assert item && guide && limit && bounds && save && resume;
+    let plain = words(b"--minimize --item m::f");
+    let d = lmin_options::read(&plain);
+    assert d.problem.len() == 0 && d.probes == lmin_options::DEFAULT_PROBES && d.at_most.len() == 0;
+}
+
+#[test]
+fn limits_and_repeated_options_are_refused() uses alloc {
+    let a = says(b"--minimize --item m::f --probes 1024",b"");
+    let b = says(b"--minimize --item m::f --probes 1025",b"--minimize --probes takes 1..=1024");
+    let c = says(b"--minimize --item m::f --probes 0",b"--minimize --probes takes 1..=1024");
+    let d = says(b"--minimize --item m::f --probes 18446744073709551617",b"--minimize --probes takes 1..=1024");
+    let e = says(b"--minimize --item m::f --probes 1 --probes 1",b"unexpected or repeated minimization option `--probes`");
+    let f = says(b"--minimize --item m::f --inputs a --bounds [[0,1]]",b"unexpected or repeated minimization option `--bounds`");
+    let g = says(b"--minimize --item m::f --at-most 1.5",b"--at-most takes a Makoto integer in decimal");
+    let h = says(b"--minimize --item m::f --at-most --save",b"expected a value after `--at-most`");
+    let i = says(b"--minimize --item f",b"expected MODULE::FN, got `f`");
+    let j = says(b"--minimize",b"--minimize requires --item MODULE::FN");
+    assert a && b && c && d && e && f && g && h && i && j;
+}
+
+#[test]
+fn a_decimal_has_one_spelling() uses alloc {
+    let a = lmin_options::whole(b"-000");
+    let b = lmin_options::whole(b"+0070");
+    let c = lmin_options::whole(b"-");
+    let d = lmin_options::whole(b"1 ");
+    let zero = std::bytes::equal(&a,b"0");
+    let seventy = std::bytes::equal(&b,b"70");
+    assert zero && seventy && c.len() == 0 && d.len() == 0;
+}
+
+#[test]
+fn other_modes_come_first() uses alloc {
+    let a = asks(b"--minimize --item m::f");
+    let b = asks(b"--item m::f --minimize") && asks(b"--examples rows.json --minimize --inspect x");
+    let c = asks(b"--synthesize --minimize --item m::f");
+    let d = asks(b"--item m::f --minimize --evaluate");
+    let e = asks(b"--item m::f") || asks(b"--inspect run.json --minimize");
+    let f = asks(b"");
+    assert a && b && !c && !d && !e && !f;
+}

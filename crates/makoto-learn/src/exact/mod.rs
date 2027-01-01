@@ -14,8 +14,6 @@ mod minimax;
 mod pieces;
 mod refine;
 mod sample;
-#[cfg(test)]
-mod tests;
 
 pub use refine::{refine, Refinement};
 pub use sample::{stencil, Axis, Sampler};

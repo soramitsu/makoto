@@ -184,15 +184,17 @@ The [settlement example](examples/0.2/settlement/src/main.mkt) checks the maximu
 unsigned 64-bit price and quantity. To try the compiler from this checkout, run
 
 ```sh
-cargo build --locked --release -p kamotsu
-target/release/kamotsu --package examples/0.2/fees check
-target/release/kamotsu --package examples/0.2/split test
-target/release/kamotsu --package examples/0.2/router test
-target/release/kamotsu --package examples/0.2/echo check
-target/release/kamotsu --package examples/0.2/amount test
-target/release/kamotsu --package examples/0.2/sorted check
-target/release/kamotsu --package examples/0.2/kvstore test
-target/release/kamotsu --package examples/0.2/settlement test
+sh toolchain/package.sh
+mkdir -p target/makoto
+tar -xzf target/packages/makoto-*.tar.gz -C target/makoto
+target/makoto/bin/kamotsu --package examples/0.2/fees check
+target/makoto/bin/kamotsu --package examples/0.2/split test
+target/makoto/bin/kamotsu --package examples/0.2/router test
+target/makoto/bin/kamotsu --package examples/0.2/echo check
+target/makoto/bin/kamotsu --package examples/0.2/amount test
+target/makoto/bin/kamotsu --package examples/0.2/sorted check
+target/makoto/bin/kamotsu --package examples/0.2/kvstore test
+target/makoto/bin/kamotsu --package examples/0.2/settlement test
 ```
 
 [Qualification results](docs/native-proof-tasks.md#services-profile-02) list the
@@ -233,8 +235,8 @@ kamotsu run
 ```
 
 It prints `hello, world`. The installer checks both binaries against a false contract
-before activating them. Creating, checking and running this program needs no Rust, Lean
-or C toolchain.
+before activating them. Creating, checking and running this program needs no Lean or C
+toolchain.
 For supported processors, shell setup and certified native builds, see the
 [installation guide](https://makoto-lang.org/install/).
 
@@ -281,7 +283,7 @@ Core and its evidence. A binary release also records the reproducible native exe
 | --- | --- |
 | [`libraries/`](libraries/README.md) | Importable Makoto libraries for Iroha and its Rust dependencies, with checked builds and independent comparison tests. |
 | [`kotowari/`](kotowari/README.md) | 理 — the normative specification: charter and trust model, language, specification and proof constructs, Makoto Core, verification rules, toolchain, the 0.1 scope, roadmap, decision log |
-| `crates/` | The toolchain, in Rust: `makoto-syntax` (parser, **Misogi** formatter), `makoto-front` (type and mode checking, **Shimenawa** ownership and effects, lowering), `makoto-core` and `makoto-validate` (the single typed IR), `makoto-interp` (reference interpreter), `ukehi` (**Ukehi** — proof obligations and their encoding in the logic), `saniwa` (**Saniwa** — kernel replay of proof evidence), `makoto-cgen` (C back end), `ofuda` (**Ofuda** certificates, policy), `harae` (**Harae** lints), `kamotsu` (**Kamotsu** — the build tool), `makotoc` |
+| [`toolchain/`](toolchain/README.md) | The toolchain, in Makoto: the compiler of the bootstrap, the parser and **Misogi** formatter, the front end with **Shimenawa** ownership and effects, Makoto Core and its validator, the reference interpreter, **Ukehi** (proof obligations and their encoding in the logic), the native proof checker, **Saniwa** (kernel replay of proof evidence), the C and Metal back ends, **Ofuda** certificates and policy, **Harae** lints, **Kamotsu** (the build tool) and `makotoc` |
 | `formal/lean/` | The trusted logic prelude and the untrusted proof library and automation (Lean 4.30, core only) |
 | `formal/saniwa/` | The evidence exporter and the kernel replay driver |
 | [`examples/`](examples/) | The seven acceptance packages, a verified parallel map and a Norito binary that decodes a frame. |
@@ -295,14 +297,19 @@ Core and its evidence. A binary release also records the reproducible native exe
 
 ## Build from source
 
-Building the compiler requires stable Rust 1.94 or later. Native executable builds and
-verification use the C-to-Clang recipe for the build host.
+Building the compiler requires a C11 compiler and POSIX utilities. The repository carries
+the compiler of the bootstrap as [generated C](toolchain/README.md), and that compiler builds
+everything else from Makoto source. Native executable builds and verification use the
+C-to-Clang recipe for the build host.
 
 | Host | Native tools | Executable |
 | --- | --- | --- |
 | Apple silicon macOS | Xcode | ARM64 Mach-O |
 | ARM64 or x86-64 Linux | Debian-style Clang, LLD and musl. On Ubuntu install `clang lld musl-dev libclang-rt-dev`. | Static musl ELF |
-| ARM64 or x86-64 Windows | Rust's native MSVC toolchain to build Kamotsu. Install LLVM with `clang.exe` and `lld-link.exe` under `C:\Program Files\LLVM\bin`. | PE32+ console `.exe` |
+| ARM64 or x86-64 Windows | Install LLVM with `clang.exe` and `lld-link.exe` under `C:\Program Files\LLVM\bin`. | PE32+ console `.exe` |
+
+The toolchain itself builds on macOS and Linux. It has no working Windows build of
+Kamotsu yet.
 
 On Windows, use an NTFS volume for pinned source exports that contain executable Git files.
 Kamotsu preserves their executable mode in a named stream and checks it on reload.
@@ -311,11 +318,22 @@ files, TCP, time, random bytes, arguments and environment snapshots on both host
 The optional [static Windows provider](docs/windows-services.md#static-tls-and-cryptography)
 adds TLS 1.3 clients, TLS servers and cryptographic operations on both architectures.
 
-Fetch the independent [Kamotsu library repositories](libraries/README.md) once with Git and Python 3.11 or newer. After the dependencies are available, the compiler works locally.
+```sh
+sh toolchain/package.sh --output target/packages
+sh site/makoto-lang.org/install.sh --from-dir target/packages
+```
 
-```bash
+On Linux set `CC=musl-gcc`, because the programs are static. The script writes an archive
+with both commands and the programs that Kamotsu starts. Two builds of one source with the
+same C compiler give the same bytes. `--source` adds an archive of everything that the build
+read, and the script in it builds the same archives again.
+
+The examples and libraries that link other packages need the independent
+[Kamotsu library repositories](libraries/README.md). Fetch them once with Git and
+Python 3.11 or newer. After that everything works locally.
+
+```sh
 python3 libraries/checkout.py
-cargo build --workspace
 ```
 
 This source build uses the embedded checker by default for projects with no proof profile or lock.
@@ -443,7 +461,7 @@ Codecov-compatible LCOV report to `target/coverage/lcov.info`. From a source che
 this command runs the shipped parallel-map suite.
 
 ```sh
-cargo run --locked -p kamotsu -- --package examples/parallel-map test --coverage
+kamotsu --package examples/parallel-map test --coverage
 ```
 
 Use `--coverage-report FILE` to choose the LCOV destination relative to the current
@@ -458,54 +476,51 @@ returns a failing exit status. With `--native`, Kamotsu also checks native execu
 against the interpreter and reports the interpreter’s line coverage. Source paths are relative to the
 working directory when it contains the package, otherwise to the package itself.
 
-The parallel-map regression exports two reports from the repository root.
+The parallel-map suite reaches 25 of its 28 executable lines. The three others are
+the 65,535-word entry point, which the tests do not call. Its release build runs it
+and exits with status 0.
 
 ```sh
-KAMOTSU_PARALLEL_MAP_COVERAGE_DIR="$PWD/target" cargo test --locked -p kamotsu --lib parallel_map_full_entry_coverage
+kamotsu --package examples/parallel-map test --coverage-report target/parallel-map.info
+kamotsu --package examples/parallel-map build --release --unreviewed
+examples/parallel-map/target/release/parallel-map
 ```
 
-`target/parallel-map.info` records the checked unit tests and spec examples (25/28
-executable lines). `target/parallel-map-full.info` also records the 65,535-word
-entry point (28/28 lines). The regression replays the source proofs, executes the
-full entry with runtime contract reevaluation disabled, and checks its exit status.
-
-**Rust compiler workspace.** Run `cargo unit` from this repository to test the
-libraries and binaries. Source selection tests use Git with local repositories.
-The C backend tests use the host compiler listed under
-[Build from source](#build-from-source). For coverage, install the Rust LLVM tools and
-`cargo-llvm-cov` once for the active toolchain.
+**The toolchain itself.** Rebuild the compiler of the bootstrap, then run the
+checks of each component from the repository root. They compile the component from
+its Makoto source, run its `#[test]` functions and compare it with stored results,
+with a second model or with refused inputs.
 
 ```sh
-rustup component add llvm-tools-preview
-cargo install --locked cargo-llvm-cov --version 0.6.21
-cargo coverage
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/check-tools.sh target/toolchain/makoto-seed
+sh toolchain/check-tools.sh target/toolchain/makoto-seed syntax front cgen
 ```
 
-`cargo coverage` prints Rust unit-test coverage per file and for the workspace.
-`cargo codecov` runs the same tests and writes LCOV to `target/rust-unit.info`.
-After a coverage run, `cargo llvm-cov report --lcov --output-path target/rust-unit.info`
-exports the existing measurements without rerunning the tests.
-With the pinned libraries from the source-build instructions and the host’s native build
-tools installed, run `cargo coverage --tests --release` to include the workspace
-integration suites. Add `--fail-under-lines PERCENT` to enforce a line-coverage floor.
-CI publishes the Rust and sample Makoto reports together in the `line-coverage` artifact.
-The Ubuntu coverage job reports the workspace total and requires Rust unit tests to
-cover more than 90% of lines. It divides the sum of the LCOV hit counts (`LH`) by
-the sum of the line counts (`LF`) in `rust-unit.info`.
+The names after the compiler select parts. The first lines of
+[`check-tools.sh`](toolchain/check-tools.sh) list them. `JOBS` sets how many run at
+once. A part that this host cannot run completely says so.
 
-To reproduce the CI measurement on Ubuntu 24.04, install the native release
-tools and enable the Linux recipe tests.
+Two more scripts test the finished `kamotsu` and `makotoc` on whole packages and
+compare every command with a recorded transcript. The first command builds both
+programs. Leave it out if `target/makoto` has them already.
 
 ```sh
-sudo apt-get install clang lld musl-dev libclang-rt-dev
-cargo codecov --features linux-recipe-tests
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+sh toolchain/commands/check.sh --program target/makoto/bin/kamotsu
+sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu
 ```
 
-Use `cargo coverage --features linux-recipe-tests` for a terminal summary.
-Without this feature, the Linux tests that need the release toolchain are marked
-as ignored. Coverage varies by host and installed tools.
+Both take part names too, such as `execute` or `service-packages`. The second one
+uses the pinned libraries, Lean, OpenSSL and the native build tools where a part
+needs them. It names each part that did not run and then exits with status 3.
+On Ubuntu 24.04 install the native release tools before the C back end checks.
 
-[More report formats](https://github.com/taiki-e/cargo-llvm-cov#usage)
+```sh
+sudo apt-get install clang lld musl-dev libclang-rt-dev musl-tools
+```
+
+CI runs the same scripts. No line coverage of the toolchain is measured.
 
 ## Compiler assurance and release verification
 

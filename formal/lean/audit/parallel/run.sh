@@ -6,7 +6,7 @@ repo=$(cd "$formal/../.." && pwd -P)
 here=$audit/parallel
 cgen=$repo/crates/makoto-cgen/src
 dispatcher=$cgen/parallel.c
-emitter=$cgen/parallel_loops.rs
+emitter=$repo/toolchain/cgen/cg_plan.mkt
 bench=$repo/examples/norito/benchmark
 
 abort() { echo "$*" >&2; exit 1; }

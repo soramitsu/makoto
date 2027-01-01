@@ -112,3 +112,16 @@ compared native "{$tools,\"host_libraries\":{}}"
 compared native "{$tools,\"other\":1}"
 compared kernel "{\"name\":\"lean4\",\"version\":\"4.30.0\",\"build\":\"sha256:$sum\"}"
 cd ..
+note 'Records that another program wrote'
+# record.json is the record of the check of app that kamotsu 48cecfbf wrote, with
+# the digest of a toolchain that does not exist. The digest of a record depends
+# on nothing else, so it stays in the transcript.
+for change in 's/^//' 's|"makoto-linear/3"|"saniwa/0.1"|' 's|"locked":false|"locked":true|' "s|\"native\":null|\"native\":{$tools}|" \
+    "s|\"native\":null|\"native\":{$tools,\"host_libraries\":[$(library blst lib/libblst.a),$(library openssl lib/libcrypto.a)]}|" \
+    "s|\"native\":null|\"native\":{$tools,\"host_runtime\":\"sha256:$sum\"}|" \
+    "s|\"kernel\":null|\"kernel\":{\"name\":\"lean4\",\"version\":\"4.30.0\",\"build\":\"sha256:$sum\"}|"; do
+    sed "$change" "$tests/record.json" > foreign.json
+    run --package app plan --expect-plan "sha256:$(printf '%064d' 0)" --plan-file foreign.json
+    # The plan was shown above.
+    : > "$log/$step.out"
+done

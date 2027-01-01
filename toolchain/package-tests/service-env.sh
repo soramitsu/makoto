@@ -2,6 +2,7 @@
 # verified release that sees only the environment it is given, its rebuild
 # from the lock, and the examples in every native mode.
 . "$here/lib.sh"
+grown
 # The order of the accepted goals is part of the text.
 export KAMOTSU_JOBS=1
 name=s2_18b_env_snapshot

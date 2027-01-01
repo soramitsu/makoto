@@ -1,0 +1,99 @@
+// The source of a tree fold whose rule has one number for each value.
+//
+// Interface
+//   emit(t, m, lows, highs, used, r, body, helper)
+//        the body of the function, and the recursive helper unless no link
+//        is used. `used` marks the features that the model reads and `r`
+//        is the type of the result with its range
+//   short_circuit(t, m, r, body)
+//        the body with a first look at a payload that is at its end
+//        already. Empty when the rule could still go down
+//
+// The body inlines one step, so the postcondition of the function sees the
+// fields of the root. The helper repeats the rule. Each recursive call
+// consumes a child, and the u64 measure starts above the number of values
+// that can exist.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use lstr_tree::Tree;
+use model::signed;
+
+#[derive(Copy)]
+pub struct Range { pub ty: u64, pub low: i64, pub high: i64 }
+
+fn step(t: &Tree, m: &[u64], lows: &[u64], highs: &[u64], used: &[usize], r: Range, arg: &[u8], fuel: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut features = cert_text::list();
+    let plain = lstr_tree::plain(&t);
+    let mut w = lstr_tree::words(&t,&arg,&fuel);
+    let kind = leval_types::name(r.ty);
+    lstr_text::set(&mut w,114,&kind);
+    for i in 0usize..plain.len() {
+        let one = lstr_tree::number(&t,plain[i],&arg,b"i64");
+        cert_text::push(&mut features,&one);
+    }
+    for j in 0usize..t.links.len() {
+        let name = lstr_tree::link(&t,j);
+        lstr_text::set(&mut w,108,&name);
+        lstr_text::number(&mut w,106,j as u64);
+        if used[plain.len()+j] != 0 {
+            lstr_text::say(&mut out,&w,b"let $pvalue$j = match $a.$l {\n                    Some($pchild) => $h(&(*$pchild), $f), None => 0$r,\n                };\n");
+        }
+        let value = lstr_text::said(&w,b"($pvalue$j as i64)");
+        cert_text::push(&mut features,&value);
+    }
+    for j in 0usize..t.links.len() {
+        let name = lstr_tree::link(&t,j);
+        let there = fill(b"(match {}.{} { Some(_) => 1i64, None => 0i64, })",&arg,&name,b"");
+        cert_text::push(&mut features,&there);
+    }
+    let prefix = fill(b"{}out",&t.prefix,b"",b"");
+    let code = lstr_model::emit(&m,&features,&lows,&highs,r.low,r.high,&prefix);
+    if !code.good { return false; }
+    let last = fill(b"{}({}) as {}",&code.statements,&code.value,&kind);
+    put(&mut out,&last);
+    true
+}
+
+pub fn emit(t: &Tree, m: &[u64], lows: &[u64], highs: &[u64], used: &[usize], r: Range, body: &mut Vec<u8>, helper: &mut Vec<u8>) -> bool uses alloc {
+    if !step(&t,&m,&lows,&highs,&used,r,&t.arg,b"u64::MAX",&mut body) { return false; }
+    let from = t.types.len()-t.links.len();
+    let mut any = false;
+    for j in 0usize..t.links.len() { if used[from+j] != 0 { any = true; } }
+    if !any { return true; }
+    let mut inner: Vec<u8> = vec_new();
+    if !step(&t,&m,&lows,&highs,&used,r,b"node",b"remaining - 1",&mut inner) { return false; }
+    let mut w = lstr_tree::words(&t,b"node",b"");
+    let kind = leval_types::name(r.ty);
+    lstr_text::set(&mut w,114,&kind);
+    lstr_text::set(&mut w,98,&inner);
+    lstr_text::say(&mut helper,&w,b"fn $h(node: &$n, remaining: u64) -> $r\n        decreases remaining\n    {\n        if remaining == 0 { return 0$r; }\n        $b\n    }");
+    true
+}
+
+// A sum without negative terms cannot go down from a payload that is at the
+// end of its range. Only then is the root's payload the answer.
+pub fn short_circuit(t: &Tree, m: &[u64], r: Range, body: &[u8]) -> Vec<u8> uses alloc {
+    if signed(m[0]) != model::NETWORK || m[2] != 1 || m[3] != 0 || r.low != 0 { return vec_new(); }
+    let weights = model::START+1;
+    for i in model::START..m.len() { if signed(m[i]) < 0 { return vec_new(); } }
+    let plain = lstr_tree::plain(&t);
+    let mut found = plain.len();
+    for i in 0usize..plain.len() {
+        let ty = t.types[plain[i]];
+        if ty != leval_types::BOOL && core_types::int_signed(ty) { return vec_new(); }
+        if found == plain.len() && ty == r.ty && m[weights+i] != 0 { found = i; }
+    }
+    if found == plain.len() { return vec_new(); }
+    let mut any = false;
+    for j in 0usize..t.links.len() { if m[weights+plain.len()+j] != 0 { any = true; } }
+    if !any { return vec_new(); }
+    let name = entry(&t.fields,plain[found]);
+    let mut w = lstr_tree::words(&t,&t.arg,b"");
+    lstr_text::set(&mut w,108,&name);
+    lstr_text::number(&mut w,109,r.high as u64);
+    lstr_text::set(&mut w,98,&body);
+    lstr_text::said(&w,b"if $a.$l == $m { return $m; } $b")
+}

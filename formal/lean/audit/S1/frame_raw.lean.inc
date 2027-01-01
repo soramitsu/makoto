@@ -7,6 +7,8 @@ import FrameRawCases
 import FrameRawProjection
 import FrameRawRecords
 import FrameRawEventTrials
+import FrameFlatControls
+import FrameFlatPinned
 
 open Lean
 
@@ -24,7 +26,10 @@ run_cmd do
                `FrameVectorTrace, `FrameVectorOriginSlots, `FrameVectorOriginCall,
                `FrameVectorOriginEvents, `FrameVectorOriginGuard,
                `FrameVectorReadParts, `FrameVectorReadStack, `FrameVectorReadEvents,
-               `FrameVectorReadAliases, `FrameVectorReadExact, `FrameVectorReadReplay]
+               `FrameVectorReadAliases, `FrameVectorReadExact, `FrameVectorReadReplay,
+               `FrameFlatCode, `FrameFlatMachine, `FrameFlatSimulation, `FrameFlatStorage,
+               `FrameFlatExact, `FrameFlatOrigin, `FrameFlatTrace, `FrameFlatReplay,
+               `FrameFlatControls, `FrameFlatPinned]
   let scalar := (env.getModuleIdx? `FrameRawScalar).isSome
   let mods := if scalar then required ++ #[`FrameRawScalar, `FrameRawCommands, `FrameRawPackage,
     `FrameRawRelease] else required
@@ -76,6 +81,17 @@ run_cmd do
                `refutes, `faithful] do
     unless checked.contains (`NativeProof.Frames.Observed ++ key) do
       throwError "missing theorem NativeProof.Frames.Observed.{key}"
+  for key in #[`size, `round, `fork, `entry, `Sits.next, `longer, `unique, `blocked, `dispatch,
+               `follow, `runs, `executed, `computed, `carried, `lent, `returned, `settled, `detached,
+               `stated, `stepped, `ran, `finals, `exact, `settledBy, `independent, `report, `refines,
+               `compare, `criterion, `properStep, `Tracks.step, `Tracks.typed, `Ready.step, `Ready.start,
+               `holders, `sameNumber, `canonical, `truncation, `sameView, `readBack, `invariant,
+               `accepted, `acceptsRow, `collected, `ranRows, `recover, `faithful, `onlyRows,
+               `verdictRows, `replayed, `Controls.sameValues, `Controls.sameCases, `Controls.count,
+               `Controls.copyOnWrite, `Pinned.verdicts, `Pinned.coverage, `Pinned.logs,
+               `Pinned.refinement, `Pinned.trials] do
+    unless checked.contains (`NativeProof.Frames.Flat ++ key) do
+      throwError "missing theorem NativeProof.Frames.Flat.{key}"
   if scalar then
     for key in #[`ordered, `observed, `checked, `replay, `certificate, `schedule_iff, `release, `trace,
                  `count, `unchanged, `derived, `required, `exactness, `reports, `projected,

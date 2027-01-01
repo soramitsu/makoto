@@ -13,6 +13,10 @@ structure Cursor where
   splits : List Nat := []
   ending : Option Reason := none
 
+/-- A checked expansion has the split positions of its certificate, or none.
+`produce` is the selection that the search of revision 48cecfbf made on the
+way. In np_expand.mkt a search ends at the position it finds and gives the
+checker no branches, so that mode is a record. -/
 inductive Cuts where | disabled | replay (remaining : List Nat) | produce
 structure Control where
   cursors : List Cursor := []

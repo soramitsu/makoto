@@ -1,0 +1,194 @@
+// A checked RefMut byte loop compared with a copy of itself, as in the
+// original layout regression. The kernel must prove both termination and
+// equality of the final mutable byte. This harness issues no receipts.
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use lean_terms::uint;
+
+fn branch(d: &[u8], seq: usize, i: usize, key: &[u8]) -> usize {
+    field(&d,field(&d,item(&d,seq,i),b"kind"),&key)
+}
+
+fn ends(d: &[u8], seq: usize, i: usize) -> bool {
+    std::json::count(&d,seq) == Some(i+1)
+        && is_value(&d,field(&d,branch(&d,seq,i,b"Return"),b"value"),b"null")
+}
+
+fn local(d: &[u8], locals: usize, i: usize) -> usize {
+    field(&d,item(&d,locals,i),b"ty")
+}
+
+fn binary(d: &[u8], locals: usize, stmt: usize, dest: usize, source: usize,
+          op: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if uint(&d,field(&d,stmt,b"dst")) != Some(dest) { return None; }
+    let rv = field(&d,stmt,b"rv");
+    let expr = field(&d,rv,b"Binary");
+    let lhs = field(&d,expr,b"lhs");
+    let rhs = field(&d,expr,b"rhs");
+    let ty = field(&d,field(&d,rhs,b"Const"),b"Int");
+    if uint(&d,field(&d,lhs,b"Copy")) != Some(source)
+        || !is_value(&d,field(&d,expr,b"op"),&op)
+        || !is_value(&d,field(&d,ty,b"value"),&value) { return None; }
+    lean_expr::rvalue(&d,locals,rv,local(&d,locals,dest))
+}
+
+// A negative input returns immediately. The loop invariant therefore
+// only needs to hold on the nonnegative branch.
+fn entry(d: &[u8], locals: usize, body: usize, signed: bool) -> Option<Vec<u8>> uses alloc {
+    if !signed { return std::bytes::copy(b"true"); }
+    let check = branch(&d,body,1,b"If");
+    if !is_value(&d,field(&d,check,b"cond"),b"{\"Copy\":1}")
+        || !ends(&d,field(&d,check,b"then_block"),0)
+        || !is_value(&d,field(&d,check,b"else_block"),b"[]") { return None; }
+    let cond = binary(&d,locals,branch(&d,body,0,b"Let"),1,0,b"\"Lt\"",b"\"0\"")?;
+    let mut out = writer();
+    put(&mut out,b"!");
+    put(&mut out,&cond);
+    finish(out)
+}
+
+fn step(d: &[u8], locals: usize, body: usize, temp: usize, up: bool) -> Option<Vec<u8>> uses alloc {
+    if std::json::count(&d,body) != Some(3usize) { return None; }
+    let read = branch(&d,body,0,b"Let");
+    let place = field(&d,field(&d,read,b"rv"),b"Load");
+    if uint(&d,field(&d,read,b"dst")) != Some(temp)
+        || !is_value(&d,place,b"{\"local\":0,\"proj\":[]}") { return None; }
+    let input = lean_places::load(&d,locals,place)?;
+    let name = lean_layout::var(temp)?;
+    let destination = branch(&d,body,2,b"Assign");
+    let target = field(&d,destination,b"place");
+    if !is_value(&d,target,b"{\"local\":0,\"proj\":[]}")
+        || uint(&d,field(&d,field(&d,destination,b"src"),b"Copy")) != Some(temp+1) { return None; }
+    let op = if up { b"\"Add\"" } else { b"\"Sub\"" };
+    let next = binary(&d,locals,branch(&d,body,1,b"Let"),temp+1,temp,&op,b"\"1\"")?;
+    let update = lean_places::store(&d,locals,target,&next)?;
+    let mut out = writer();
+    put(&mut out,b"let ");
+    put(&mut out,&name);
+    put(&mut out,b" := ");
+    put(&mut out,&input);
+    put(&mut out,b"\n    some ");
+    put(&mut out,&update);
+    finish(out)
+}
+
+fn guard(d: &[u8], locals: usize, lp: usize, signed: bool, up: bool) -> Option<Vec<u8>> uses alloc {
+    let head = field(&d,lp,b"head");
+    let dst = if signed { 2usize } else { 1usize };
+    if std::json::count(&d,head) != Some(1usize)
+        || uint(&d,field(&d,field(&d,lp,b"cond"),b"Copy")) != Some(dst) { return None; }
+    let check = branch(&d,head,0,b"Let");
+    if signed { return binary(&d,locals,check,dst,0,b"\"Gt\"",b"\"0\""); }
+    if up { return binary(&d,locals,check,dst,0,b"\"Ne\"",b"\"255\""); }
+    binary(&d,locals,check,dst,0,b"\"Ne\"",b"\"0\"")
+}
+
+fn side(out: &mut Writer, name: &[u8], measure: &[u8], test: &[u8], change: &[u8]) uses alloc {
+    put(&mut out,b"def ");
+    put(&mut out,&name);
+    put(&mut out,b"rank0 (v0 : U) : Nat := ");
+    put(&mut out,&measure);
+    put(&mut out,b"\ndef ");
+    put(&mut out,&name);
+    put(&mut out,b"step0 (v0 : U) : Option U :=\n  if ");
+    put(&mut out,&test);
+    put(&mut out,b" then\n    ");
+    put(&mut out,&change);
+    put(&mut out,b"\n  else none\n");
+}
+
+// Exhaust the byte domain in the kernel for the local progress lemma.
+// Then prove existence of the final state by induction on the fuel.
+fn write_proof(out: &mut Writer) uses alloc {
+    put(&mut out,b"def progress (x : U) : Bool :=\n");
+    put(&mut out,b"  (!ok x || inv x) && (!inv x || match Lstep0 x with\n");
+    put(&mut out,b"    | some y => inv y && decide (Lrank0 y < Lrank0 x)\n");
+    put(&mut out,b"    | none => true)\n");
+    put(&mut out,b"theorem allProgress (x : U) : progress x = true := by\n");
+    put(&mut out,b"  have h : (List.range 256).all (fun i => progress (BitVec.ofNat 8 i)) = true := by decide +kernel\n");
+    put(&mut out,b"  have lt : x.toNat < 256 := x.isLt\n");
+    put(&mut out,b"  have member := List.all_eq_true.mp h x.toNat (List.mem_range.mpr lt)\n");
+    put(&mut out,b"  simpa using member\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"def run (next : U → Option U) : Nat → U → Option U\n");
+    put(&mut out,b"  | 0, _ => none\n");
+    put(&mut out,b"  | n + 1, x => match next x with\n");
+    put(&mut out,b"    | none => some x\n");
+    put(&mut out,b"    | some y => run next n y\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem total (x : U) (hx : inv x = true) (n : Nat) (hn : Lrank0 x < n) :\n");
+    put(&mut out,b"    ∃ o, run Lstep0 n x = some o := by\n");
+    put(&mut out,b"  induction n generalizing x with\n");
+    put(&mut out,b"  | zero => omega\n");
+    put(&mut out,b"  | succ n ih =>\n");
+    put(&mut out,b"    cases e : Lstep0 x with\n");
+    put(&mut out,b"    | none => exact ⟨x, by simp [run, e]⟩\n");
+    put(&mut out,b"    | some y =>\n");
+    put(&mut out,b"      have h := allProgress x\n");
+    put(&mut out,b"      simp [progress, hx, e] at h\n");
+    put(&mut out,b"      simpa [run, e] using ih y h.1 (by omega)\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"def L (_h : Unit) (x : U) := if ok x then run Lstep0 (Lrank0 x + 1) x else some x\n");
+    put(&mut out,b"def R (_h : Unit) (x : U) := if ok x then run Rstep0 (Rrank0 x + 1) x else some x\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem equivalent (h : Unit) (args : U) :\n");
+    put(&mut out,b"    ∃ o, L h args = some o ∧ R h args = some o := by\n");
+    put(&mut out,b"  have left : ∃ o, L h args = some o := by\n");
+    put(&mut out,b"    unfold L\n");
+    put(&mut out,b"    split\n");
+    put(&mut out,b"    next he =>\n");
+    put(&mut out,b"      have p := allProgress args\n");
+    put(&mut out,b"      rw [progress] at p\n");
+    put(&mut out,b"      have init := ((Bool.and_eq_true _ _).mp p).1\n");
+    put(&mut out,b"      simp [he] at init\n");
+    put(&mut out,b"      exact total args init _ (by omega)\n");
+    put(&mut out,b"    next => exact ⟨_, rfl⟩\n");
+    put(&mut out,b"  obtain ⟨o, ho⟩ := left\n");
+    put(&mut out,b"  exact ⟨o, ho, ho⟩\n");
+    put(&mut out,b"end MakotoProof\n");
+    put(&mut out,b"#print axioms MakotoProof.equivalent\n");
+}
+
+pub fn comparison(d: &[u8], f: usize, signed: bool, up: bool) -> Option<Vec<u8>> uses alloc {
+    let locals = field(&d,f,b"locals");
+    let ty = field(&d,local(&d,locals,0),b"Int");
+    let body = field(&d,f,b"body");
+    let at = if signed { 2usize } else { 0usize };
+    if !is_value(&d,field(&d,f,b"params"),b"[{\"local\":0,\"mode\":\"RefMut\"}]")
+        || !is_value(&d,field(&d,f,b"ret"),b"\"Unit\"")
+        || !is_value(&d,field(&d,f,b"effects"),b"[]")
+        || !is_value(&d,field(&d,f,b"requires"),b"[]")
+        || !is_value(&d,field(&d,f,b"ensures"),b"[]")
+        || !ends(&d,body,at+1) { return None; }
+    if signed {
+        if up || !is_value(&d,ty,b"\"I8\"") { return None; }
+    } else if !is_value(&d,ty,b"\"U8\"") { return None; }
+    let stmt = item(&d,body,at);
+    let lp = branch(&d,body,at,b"While");
+    let layout = lean_layout::read(&d,f,stmt)?;
+    if layout.carried.len() != 1 || layout.carried[0] != 0
+        || layout.captures.len() != 0 || layout.jumps.len() != 0 { return None; }
+    let rank = lean_rank::induction(&d,f,stmt,&layout)?;
+    let enter = entry(&d,locals,body,signed)?;
+    let test = guard(&d,locals,lp,signed,up)?;
+    let temp = if signed { 3usize } else { 2usize };
+    let change = step(&d,locals,field(&d,lp,b"body"),temp,up)?;
+    let mut out = writer();
+    put(&mut out,b"import Std\nset_option maxHeartbeats 2000000\nset_option maxRecDepth 4096\n");
+    put(&mut out,b"namespace MakotoProof\nabbrev U := BitVec 8\n");
+    if signed { put(&mut out,b"def ok (v0 : U) := "); }
+    else { put(&mut out,b"def ok (_v0 : U) := "); }
+    put(&mut out,&enter);
+    put(&mut out,b"\ndef inv (v0 : U) : Bool := decide (");
+    put(&mut out,&rank.condition);
+    put(&mut out,b")\n");
+    side(&mut out,b"L",&rank.measure,&test,&change);
+    side(&mut out,b"R",&rank.measure,&test,&change);
+    write_proof(&mut out);
+    finish(out)
+}

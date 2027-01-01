@@ -55,14 +55,14 @@ of the Windows allocator.
 
 ## Reproduce
 
-Use the Lean 4.30.0 toolchain and a built `target/release/makotoc`.
+Use the Lean 4.30.0 toolchain and a built `target/makoto/bin/makotoc`.
 Run from the repository root. A matching [package proof directory](data_package.md)
 can be reused by setting `S1_CACHE` to its absolute path.
 
 ```sh
 set -eu
 audit="$PWD/formal/lean/audit/S1"
-compiler="$PWD/target/release/makotoc"
+compiler="$PWD/target/makoto/bin/makotoc"
 work=$(mktemp -d)
 if [ -z "${S1_CACHE:-}" ]; then
   S1_CACHE="$work/cache"

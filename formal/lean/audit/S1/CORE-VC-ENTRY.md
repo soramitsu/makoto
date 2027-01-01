@@ -56,7 +56,7 @@ scalar host modules.
 
 ```sh
 work=$(mktemp -d)
-KAMOTSU="$PWD/target/release/kamotsu" bash formal/lean/audit/S1/scalar_host.sh \
+KAMOTSU="$PWD/target/makoto/bin/kamotsu" bash formal/lean/audit/S1/scalar_host.sh \
   --work "$work/host" --jobs 2
 ```
 

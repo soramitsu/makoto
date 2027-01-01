@@ -14,10 +14,7 @@ build_dag_tools() {
         build_kernel_tool dag_replay
         export DAG_REPLAY=$work/dag_replay/target/debug/dag_replay
     fi
-    if [[ -z $harness ]]; then
-        harness=$(cd "$root" && cargo test --locked --offline -p kamotsu --lib --no-run \
-            --message-format=json-render-diagnostics | jq -ser '
-                [.[] | select(.target.kind == ["lib"] and .executable) | .executable]
-                | if length == 1 then .[0] else error("missing unique harness") end')
-    fi
+    . "$here/production/tools.sh"
+    if [[ -n $harness ]]; then PROOF_OBSERVE=$harness; fi
+    production_proof_observer
 }

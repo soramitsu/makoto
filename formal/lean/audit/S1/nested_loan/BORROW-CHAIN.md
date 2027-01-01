@@ -7,8 +7,7 @@ They leave the production verifier, translation and proof profiles unchanged.
 
 ## Reproduce
 
-Use a frozen checkout, Bash, jq, the locked offline Cargo dependencies,
-Lean 4.30.0 and the matching `leanchecker`. Point `tool` at one immutable
+Use a frozen checkout, Bash, jq, Lean 4.30.0 and the matching `leanchecker`. Point `tool` at one immutable
 release build of `kamotsu`. Build the [Makoto observer](observer/src/main.mkt)
 with a current `kamotsu` and `makotoc` on the tool path. The observer is
 separate from the executable under test. From the repository root run
@@ -18,7 +17,6 @@ set -eu
 here=formal/lean/audit/S1/nested_loan
 out="$(mktemp -d)"
 mkdir "$out/s1"
-export CARGO_TARGET_DIR="$out/observer-target"
 export ELAN_TOOLCHAIN="$(cat formal/lean/lean-toolchain)"
 mkdir "$out/observer"
 sh "$here/observer/build.sh" "$out/observer"

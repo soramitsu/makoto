@@ -18,9 +18,9 @@ Line numbers refer to commit `0c804ab3`. `docs/rust-retirement.md` and `toolchai
 **Built on the same day, experimental**, under the [contract](../../toolchain/native/CONTRACT.md) between the parts ([overview](../../toolchain/native/README.md))
 
 - Typed Core in Makoto, with a C emitter whose output equals the seed's ([core](../../toolchain/native/core/README.md)). This holds for the whole of `toolchain/src`: its C, written from Core, is the pinned snapshot.
-- A back end that turns a textual control-flow graph, Flow, into a Mach-O object for ARM64 macOS ([arm64](../../toolchain/native/arm64/README.md)).
+- A back end that turns a textual control-flow graph, Flow, into an ARM64 object, Mach-O for macOS or ELF for Linux ([arm64](../../toolchain/native/arm64/README.md)).
 - The lowering between them. A Makoto program in the subset becomes an executable without generated C for the program. `sh toolchain/native/check.sh SEED` compares such programs with the seed's C build.
-- One runtime object in C and scripts that link and verify an executable ([runtime](../../toolchain/native/runtime/README.md)).
+- One runtime object in C and scripts that link and verify an executable for macOS ([runtime](../../toolchain/native/runtime/README.md)) and for Linux ([linux](../../toolchain/native/linux/README.md)).
 
 None of it is part of the qualified toolchain.
 
@@ -138,13 +138,13 @@ The compiler build I inspected on this Mac imports 20 symbols, all from `libSyst
 
 ### N5. The compiler compiles itself (built)
 
-The natively built compiler, given `toolchain/src`, writes the pinned snapshot: 8,853,519 bytes with the digest `01acac01`. `sh toolchain/native/self.sh snapshot NATIVE` repeats the comparison. It stops at the first byte that differs.
+The natively built compiler, given `toolchain/src`, writes the pinned snapshot: 8,853,987 bytes with the digest `eb42cef4`. `sh toolchain/native/self.sh snapshot NATIVE` repeats the comparison. It stops at the first byte that differs.
 
 The snapshot took 40 seconds of processor time natively and 15 seconds with the C build at `-O2`, both on a loaded machine. That is fast enough for the tests, so nothing was optimized.
 
 The pin has to belong to the source. If it does not, the script fails, and with the C build as a third argument it says so, and whether the two builds agree. `TOOLCHAIN` selects another copy of the source and its pin.
 
-The native tools compile themselves as well. Built through C, they turn their 1,121,497 bytes of source into an object of 1,174,167 bytes. The executable made from that object writes the same object, and the two executables are identical. `sh toolchain/native/twice.sh TOOLS` repeats this.
+The native tools compile themselves as well. Built through C, they turn their 1,130,592 bytes of source into an object of 1,179,969 bytes. The executable made from that object writes the same object, and the two executables are identical. `sh toolchain/native/twice.sh TOOLS` repeats this.
 
 Two programs matter here. The existing compiler in `toolchain/src` needs only the first half of N3. The native tools need more: the ARM64 back end uses `struct`, `Option`, `Vec<usize>` and `for`.
 
@@ -170,19 +170,35 @@ S3 does not need one either. Chapter 05 §7.2 validates "the actual link image",
 - **Test.** The same object and tools give the same executable twice. Changing one byte of code, one relocation or one import in the executable is refused.
 - **Reopen if** building on a Mac without Apple's tools becomes a goal, or validating the system linker's image proves harder than writing one. The smaller answer is then a writer for a single object against `libSystem`. A general linker is not needed.
 
-### N7. Linux and Windows
+### N7. Linux and Windows (Linux on ARM64 built)
+
+Linux on ARM64 needed an ELF writer, stack probes every 4 KiB, a list of imports for musl, and scripts that link with LLD ([linux](../../toolchain/native/linux/README.md)). The lowering, the code generator and `runtime.c` are the ones for macOS. The runtime got one line, a larger guard page for its thread, because the functions of musl do not probe the stack.
+
+Every object for Linux is compared with the Mach-O object of the same program. Code, constants, globals, symbols and relocations have to agree. Only the start of a function whose frame has a page or more may differ, and `linux/tests/same.c` computes what it has to be. So a test on one system also says something about the other.
+
+`linux/check.sh` builds everything on a Mac and runs it in a Linux guest. It repeats the comparisons of N2 to N5 there, and the linking tests of N6 with changes to ELF files. On Ubuntu 24.04 with pages of 4 KiB:
+
+- 373 programs agree with the seed's C, also when allocations fail, and 47 runs of the runtime do.
+- The compiler writes the pinned snapshot. It gives the same output, messages and status as the C build for 1,013 programs and 395 refusals.
+- The native tools compile their own source to the object that they came from.
+- Stacks stop at the guard page, for frames of 13 sizes from 0 to 1,000,000 bytes.
+- 96 changes to an executable or its objects are refused, and 19 errors put into the backend are noticed.
+
+A seed program has no arguments, so each tool is built for one target. A later version could read the target from its input.
+
+The suites of `toolchain/bootstrap.sh` have not run on Linux. They compile C, so they need a compiler in the guest. Kernels with pages of 16 or 64 KiB are untested. Linux on x86-64 and Windows are not started.
 
 - **Entry.** N5 on macOS. Nothing in Flow may name a target.
-- **What names macOS today.** Neither Core, `extent.mkt`, `lower.mkt` nor Flow does. A port replaces these parts:
+- **What names a target.** Neither Core, `extent.mkt`, `lower.mkt` nor Flow does. A port replaces these parts:
 
-| Part | macOS today | Linux ARM64 | Linux x86-64 | Windows |
+| Part | macOS | Linux ARM64, built | Linux x86-64 | Windows |
 | --- | --- | --- | --- | --- |
 | Instructions, `arm64/generate.mkt` and `encode.mkt` | ARM64 | The same | A second selector and encoder. Overflow comes from the flags there, and 128-bit products from one instruction | Either |
-| Stack probes, `PAGE` in `generate.mkt` | 16 KiB pages, touched in order | Pages of 4, 16 or 64 KiB, so probe every 4 KiB | 4 KiB | 4 KiB, and in order, because Windows commits the stack one guard page at a time |
+| Stack probes, `PAGE` and `SMALL_PAGE` in `generate.mkt` | 16 KiB pages, touched in order | Pages of 4, 16 or 64 KiB, so probe every 4 KiB | 4 KiB | 4 KiB, and in order, because Windows commits the stack one guard page at a time |
 | Calls | AAPCS64. The backend already gives each stack argument eight bytes, which is the standard rule and not Apple's | The same | Six argument registers | Four registers and 32 bytes of shadow space on x86-64. `x18` belongs to the system on ARM64, and the backend never touches it |
-| Object, `arm64/object.mkt` | Mach-O, symbols with an underscore | ELF, with a note that the stack is not executable | ELF | COFF, with unwind data for every function that has a frame |
+| Object | Mach-O, symbols with an underscore, `arm64/object.mkt` | ELF, with a note that the stack is not executable, `arm64/elf.mkt` | ELF | COFF, with unwind data for every function that has a frame |
 | Runtime object | `imports.txt` holds names of Apple's C library such as `___srget` and `___stdinp` | A list for musl | A list for musl | Binary mode for the standard streams, and a thread that reserves 256 MiB. There is no SIGPIPE |
-| `link.sh` and `verify.sh` | Apple's linker, ad-hoc signature, section flags of Mach-O | LLD, static musl, no signature | The same | LLD |
+| `link.sh` and `verify.sh` | Apple's linker, ad-hoc signature, section flags of Mach-O | `linux/`: LLD, static musl, no signature | The same | LLD |
 
 - **Order.** Linux ARM64 first: the same instructions with an ELF writer and the standard ABI in place of Apple's. Linux x86-64 next, which needs a second instruction selector. Windows last, on both processors, because it adds PE objects, its own calling conventions and its own stack probes.
 - **Deliver.** One object writer and ABI per target. Keep LLD and static musl on Linux and LLD on Windows, as the recipes do now (`05-toolchain.md:2445-2464`).

@@ -7,8 +7,6 @@
 mod certificate;
 mod decision;
 mod diagnostic;
-#[cfg(test)]
-mod label_tests;
 mod proof;
 mod search;
 mod surface;

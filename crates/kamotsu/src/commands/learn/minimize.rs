@@ -169,21 +169,6 @@ pub(super) fn run(ctx: &Ctx, options: &Minimize) -> Result<(), i32> {
     }
 }
 
-/// Print a saved search. This needs no package and evaluates nothing.
-pub(super) fn inspect(ctx: &Ctx, path: &Path) -> i32 {
-    let trace = match Trace::read(path) {
-        Ok(trace) => trace,
-        Err(e) => return refuse(ctx, e),
-    };
-    if ctx.reporter.format() == Format::Human {
-        ctx.reporter.text(trace.text());
-    } else {
-        ctx.reporter
-            .record("learn", json!({"report": trace.report()}));
-    }
-    SUCCESS
-}
-
 // The exact integer in a value that really has the declared type.
 fn integer(value: &Value, ty: &Ty) -> Option<BigInt> {
     let n = match value {

@@ -1,20 +1,26 @@
-// The backend as a function: Flow text to an arm64 Mach-O object.
+// The backend as a function: Flow text to an arm64 object, in the format of
+// the target.
+
+/// The targets. They differ in the format of the object and in the pages of
+/// the stack, and in no other instruction.
+pub const MACOS: u8 = 0;
+pub const LINUX: u8 = 1;
 
 /// Append the object for a Flow 2 program to out. If the program is refused,
 /// report the first reason with its line on standard error and return false.
 /// Nothing is appended then.
-pub fn translate(text: &[u8], out: &mut Vec<u8>) -> bool uses io, alloc {
-    match assemble(&text, &mut out) { Some(_) => true, None => false, }
+pub fn translate(text: &[u8], target: u8, out: &mut Vec<u8>) -> bool uses io, alloc {
+    match assemble(&text, target, &mut out) { Some(_) => true, None => false, }
 }
 
 fn holds(good: bool) -> Option<()> { if good { Some(()) } else { None } }
 
 // Functions are read, checked and generated one by one. Calls are compared
 // with the called functions at the end, since those may come later.
-fn assemble(text: &[u8], out: &mut Vec<u8>) -> Option<()> uses io, alloc {
+fn assemble(text: &[u8], target: u8, out: &mut Vec<u8>) -> Option<()> uses io, alloc {
     let mut s = flow::source();
     let mut p = flow::program();
-    let mut c = generate::code();
+    let mut c = generate::code(if target == LINUX { generate::SMALL_PAGE } else { generate::PAGE });
     let names = flow::names();
     flow::begin(&text, &mut s, &mut p)?;
     while flow::another(&text, &s)
@@ -30,5 +36,6 @@ fn assemble(text: &[u8], out: &mut Vec<u8>) -> Option<()> uses io, alloc {
     let entry = flow::finish(&text, &mut s)?;
     holds(check::calls(&p) && check::entry(&p, entry, line))?;
     generate::entry(&mut c, &p, entry);
+    if target == LINUX { return holds(elf::write(&c, &p, line, &mut out)); }
     holds(object::write(&c, &p, line, &mut out))
 }

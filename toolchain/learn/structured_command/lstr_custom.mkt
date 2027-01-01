@@ -1,0 +1,207 @@
+// Sequences that end where a function of the checked program says so.
+//
+// Interface
+//   find(p, teacher, name, channels, hidden, width, problem) -> usize
+//        the function of --stop-predicate and the number of its context bytes
+//   search(x, p, stop, inputs, roots, labels, lengths, sizes, limits,
+//        answers, out) -> Option<usize>
+//        add the network and the decoder to `out`, or nothing when nothing
+//        fits, for a forest or for graphs when `sizes` has hops
+//
+// The search runs the same function that the new code calls. It gets a row
+// that could be written, the state of the network and the full position.
+use cert_text::fill;
+use cert_text::put;
+use fit::Best;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use int_state::Exec;
+
+const INPUTS: usize = 4096;
+
+// ---- The function ------------------------------------------------------------
+
+fn takes(p: &Image, f: u64, channels: usize, width: usize) -> bool {
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    if width == 0 || width > lstr_task::WIDEST || tag(&p,get(&p,f,core_ids::FUNC_RET)) != core_ids::TY_BOOL { return false; }
+    for i in 0usize..len(&p,params) {
+        let one = item(&p,params,i);
+        let l = item(&p,get(&p,f,core_ids::FUNC_LOCALS),get(&p,one,core_ids::PARAM_LOCAL) as usize);
+        let ty = if i == channels+width { core_ids::INTTY_USIZE } else { core_ids::INTTY_U8 };
+        if get(&p,one,core_ids::PARAM_MODE) != core_ids::PARAMMODE_VALUE || get(&p,l,core_ids::LOCALDECL_GHOST) != 0
+            || !core_types::is_int(&p,get(&p,l,core_ids::LOCALDECL_TY),ty) { return false; }
+    }
+    true
+}
+
+fn told(problem: &mut Vec<u8>, template: &[u8], name: &[u8], n: usize) -> usize uses alloc {
+    let mut count: Vec<u8> = vec_new();
+    cert_text::number(&mut count,n as u64);
+    let words = fill(&template,&name,&count,b"");
+    put(&mut problem,&words);
+    lstr_task::NONE
+}
+
+// The module part of a qualified name.
+fn module_is(p: &Image, own: u64, name: &[u8]) -> bool uses alloc {
+    let mut full: Vec<u8> = vec_new();
+    core_types::put_name(&p,own,&mut full);
+    let mut a = full.len();
+    while a > 0 && full[a-1] != 58 { a -= 1; }
+    let mut b = name.len();
+    while b > 0 && name[b-1] != 58 { b -= 1; }
+    std::bytes::equal(&full[0..a],&name[0..b])
+}
+
+pub fn find(p: &Image, teacher: usize, name: &[u8], channels: usize, hidden: usize, width: &mut usize, problem: &mut Vec<u8>) -> usize uses alloc {
+    let own = get(&p,lstr_outputs::function(&p,teacher),core_ids::FUNC_NAME);
+    if !module_is(&p,own,&name) { return told(&mut problem,b"--stop-predicate must be in the target module",&name,0); }
+    let mut id = lstr_task::NONE;
+    for i in 0usize..len(&p,get(&p,p.root,core_ids::PROGRAM_FNS)) {
+        let one = lstr_observe::name(&p,i);
+        if id == lstr_task::NONE && std::bytes::equal(&one,&name) { id = i; }
+    }
+    if id == lstr_task::NONE { return told(&mut problem,b"unknown stop predicate {}",&name,0); }
+    let f = lstr_outputs::function(&p,id);
+    let n = len(&p,get(&p,f,core_ids::FUNC_PARAMS));
+    width = if n > channels+1 { n-channels-1 } else { 0usize };
+    if !takes(&p,f,channels,width) {
+        return told(&mut problem,b"stop predicate {} must take {} row byte(s), 1..=4 context bytes and a usize position, returning bool",&name,channels);
+    }
+    if hidden != lstr_task::ADAPTIVE && hidden != lstr_task::COMPARE && hidden != width {
+        return told(&mut problem,b"stop predicate {} requires --hidden-width {}",&name,width);
+    }
+    if len(&p,get(&p,f,core_ids::FUNC_REQUIRES)) != 0 || !lmin_shape::pure(&p,id) {
+        return told(&mut problem,b"stop predicate {} must be a pure total function without preconditions",&name,0);
+    }
+    id
+}
+
+// ---- The search --------------------------------------------------------------
+
+const NO: usize = 0;
+const YES: usize = 1;
+const FAILED: usize = 2;
+
+fn asked(x: &mut Exec, p: &Image, stop: usize, row: &[u8], context: &[u8], index: usize) -> usize uses alloc,io {
+    let mut args: Vec<u64> = vec_new();
+    for i in 0usize..row.len()+context.len() {
+        let b = if i < row.len() { row[i] } else { context[i-row.len()] };
+        let v = int_heap::number(core_ids::INTTY_U8,b as u64);
+        core_types::append(&mut args,v.t);
+        core_types::append(&mut args,v.d);
+    }
+    let v = int_heap::number(core_ids::INTTY_USIZE,index as u64);
+    core_types::append(&mut args,v.t);
+    core_types::append(&mut args,v.d);
+    let mut unused: Vec<u8> = vec_new();
+    if !lstr_observe::call(&mut x,&p,stop,&args,&mut unused) || !lstr_observe::clean(&x) { return FAILED; }
+    let answer = x.returned;
+    if int_heap::kind(answer) != int_heap::BOOL { return FAILED; }
+    if answer.d != 0 { YES } else { NO }
+}
+
+struct Search { best: Best, seen: Vec<u8>, answers: Vec<u8> }
+
+// Follow a decoder on its own rows. Every answer must agree with the length
+// that was observed, and only better rows are kept.
+fn score(x: &mut Exec, p: &Image, stop: usize, context: &[u8], labels: &[u8], lengths: &[usize], limits: &[usize], m: &[u64], s: &mut Search) -> Option<bool> uses alloc,io {
+    let width = m[0] as usize;
+    let channels = m[1] as usize;
+    let mut made: Vec<u8> = vec_new();
+    let mut state = [0u64; 86];
+    let mut row = [0u8; 8];
+    let mut at = 0usize;
+    let mut loss = 0u128;
+    for i in 0usize..lengths.len() {
+        let most = if limits.len() == 0 { sequence::DEFAULT_LIMIT } else { limits[i] };
+        let n = if lengths[i] < most { lengths[i]+1 } else { lengths[i] };
+        let own = i*width;
+        if !rows::new(&m,&context[own..own+width],n,&mut state) { return None; }
+        for j in 0usize..n {
+            if !rows::next(&mut state,&mut row) { return None; }
+            let last = j == lengths[i];
+            if !last {
+                loss = fit::compare(&row[0..channels],&labels[at..at+channels],loss);
+                if loss >= s.best.loss { return Some(false); }
+                at += channels;
+            }
+            let answer = asked(&mut x,&p,stop,&row[0..channels],&context[own..own+width],j);
+            if answer != (if last { YES } else { NO }) { return Some(false); }
+            if !last { put(&mut made,&row[0..channels]); }
+        }
+    }
+    if loss >= s.best.loss { return Some(false); }
+    s.best.loss = loss;
+    for i in 0usize..decoder::WORDS { s.best.model[i] = m[i]; }
+    cert_text::reset(&mut s.answers,&made);
+    Some(true)
+}
+
+// The decoders for one network, in the order of predicate::classify.
+fn consider(x: &mut Exec, p: &Image, stop: usize, context: &[u8], labels: &[u8], lengths: &[usize], width: usize, channels: usize, limits: &[usize], s: &mut Search) -> Option<bool> uses alloc,io {
+    if fit::known(&context,&s.seen) { return Some(false); }
+    let mut first = [255u64; 240];
+    first[0] = width as u64;
+    first[1] = channels as u64;
+    if !fit::train_rows(&context,&labels,&lengths,&mut first,true,false) || !fit::train_rows(&context,&labels,&lengths,&mut first,false,true) { return None; }
+    let before = s.best.loss;
+    let mut m = [255u64; 240];
+    for mode in 0usize..2 {
+        let distinct = terminal::transition(&context,&labels,&lengths,&first,mode == 1,&mut m)?;
+        if !distinct { continue; }
+        for offset in 0usize..width+1 {
+            if offset != 0 && !terminal::project(&context,&labels,&lengths,&first,offset,&mut m) { continue; }
+            let better = score(&mut x,&p,stop,&context,&labels,&lengths,&limits,&m,&mut s)?;
+            if better && s.best.loss == 0 { return Some(true); }
+        }
+    }
+    put(&mut s.seen,&context);
+    Some(s.best.loss < before)
+}
+
+// The sizes of a search: node fields, edge fields or links, hops, hidden
+// width and output bytes. Without hops the inputs are a forest.
+#[derive(Copy)]
+pub struct Sizes { nodes: usize, edges: usize, hops: usize, width: usize, channels: usize }
+
+pub fn sizes(nodes: usize, edges: usize, hops: usize, width: usize, channels: usize) -> Sizes {
+    Sizes { nodes: nodes, edges: edges, hops: hops, width: width, channels: channels }
+}
+
+pub fn search(x: &mut Exec, p: &Image, stop: usize, inputs: &[u64], roots: &[usize], labels: &[u8], lengths: &[usize], z: Sizes, limits: &[usize], answers: &mut Vec<u8>, out: &mut Vec<u64>) -> Option<usize> uses alloc,io {
+    let graph = z.hops > 0;
+    let mut starts = [0usize; INPUTS];
+    let mut context: Vec<u8> = vec_new();
+    let _samples = trials::setup(graph,&inputs,&roots,labels.len(),&lengths,z.nodes,z.edges,z.hops,z.width,z.channels,&limits,true,&mut starts,&mut context)?;
+    let mut s = Search { best: fit::empty(), seen: vec_new(), answers: vec_new() };
+    let words = if graph { sequence::GRAPH } else { sequence::TREE };
+    let mut net = [0u64; 397];
+    let mut winner = [0u64; 397];
+    let checked = x.check;
+    x.check = true;
+    let mut proposal = 0usize;
+    let mut good = true;
+    while good {
+        match trials::propose(proposal,graph,&inputs,&roots,&starts,z.nodes,z.edges,z.width,z.hops,&mut net[0..words],&mut context) {
+            Some(ready) => { if !ready { break; } },
+            None => { good = false; continue; },
+        }
+        match consider(&mut x,&p,stop,&context,&labels,&lengths,z.width,z.channels,&limits,&mut s) {
+            Some(better) => { if better { for i in 0usize..words { winner[i] = net[i]; } } },
+            None => { good = false; continue; },
+        }
+        if s.best.loss == 0 { break; }
+        proposal += 1;
+    }
+    x.check = checked;
+    if !good { return None; }
+    if s.best.loss == u128::MAX { return Some(0usize); }
+    for i in 0usize..words { core_types::append(&mut out,winner[i]); }
+    for i in 0usize..decoder::WORDS { core_types::append(&mut out,s.best.model[i]); }
+    put(&mut answers,&s.answers);
+    Some(words+decoder::WORDS)
+}

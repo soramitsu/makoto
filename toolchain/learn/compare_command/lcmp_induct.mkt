@@ -1,0 +1,665 @@
+// Two loops side by side, for every number of rounds.
+//
+// The state before the guard is arbitrary in all that the loops write. A
+// trial runs the guard and the body once from such a state. What it may
+// assume about that state are equalities and orders that hold at the entry,
+// and a fact counts only when every round keeps it. A loop inside returns its
+// own ends to the outer one. Where a deadline or a price is asked for, loops
+// run round by round instead, up to 4,096 rounds.
+use bdd::ZERO;
+use core_ids::ARG_MUT;
+use core_ids::BINOP_EQ;
+use core_ids::BINOP_GE;
+use core_ids::BINOP_GT;
+use core_ids::BINOP_LE;
+use core_ids::BINOP_LT;
+use core_ids::BINOP_NE;
+use core_ids::PLACE_LOCAL;
+use core_ids::RVALUE_BINARY;
+use core_ids::RVBINARY_LHS;
+use core_ids::RVBINARY_OP;
+use core_ids::RVBINARY_RHS;
+use core_ids::STMTASSIGN_PLACE;
+use core_ids::STMTBOUNDSCHECK_DST;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_ASSIGN;
+use core_ids::STMTKIND_BOUNDSCHECK;
+use core_ids::STMTKIND_BREAK;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMTKIND_CONTINUE;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_LET;
+use core_ids::STMTKIND_RETURN;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_UNREACHABLE;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTLET_DST;
+use core_ids::STMTLET_RV;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_COND;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::SWITCHARM_BODY;
+use core_ids::TY_BOOL;
+use core_ids::TY_INT;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use lcmp_model::Heap;
+use lcmp_order::Order;
+use lcmp_path::List;
+use lcmp_path::Path;
+use lcmp_path::Pool;
+use lcmp_sym::Cx;
+use lcmp_sym::Frame;
+
+const ROUNDS: usize = 4096;
+
+// The part of a proof that runs now.
+const FIRST_HEAD: u64 = 0;    // the guard from the state at the entry
+const TRIAL_HEAD: u64 = 1;    // the guard from an arbitrary state
+const TRIAL_BODY: u64 = 2;
+const LAST_HEAD: u64 = 3;     // the guard after a round that keeps all facts
+const ROUND_HEAD: u64 = 4;    // round by round
+const ROUND_BODY: u64 = 5;
+
+// A fact about both frames: EQUAL with a local of each side, or ORDER with
+// an operation and two operands. An operand is its side, whether it is an
+// operand of the program and its local or number.
+const EQUAL: u64 = 0;
+const ORDER: u64 = 1;
+const FACT: usize = 8;
+
+// Counters that an abandoned trial gives back. The work and the numbers of
+// arbitrary values stay used.
+#[derive(Copy)]
+struct Saved { paths: usize, calls: usize, loops: usize, counted: usize, depth: usize, helpers: usize, contracts: usize }
+
+#[derive(Copy)]
+struct Pair { left: Frame, right: Frame }
+
+#[derive(Copy)]
+struct Work {
+    left: u64, right: u64,                  // the loops
+    left_writes: u64, right_writes: u64,    // lists of the roots that they write
+    initial: Path,
+    todo: List, done: List, exits: List, positive: List,
+    phase: u64, round: usize,
+    enter: usize, cutoff: usize, free: Pair, before: Pair, facts: u64, saved: Saved,
+}
+
+fn half(x: &Pair, i: usize) -> Frame { if i == 0 { x.left } else { x.right } }
+fn frames(t: &Path) -> Pair { Pair { left: t.left, right: t.right } }
+fn stmt(w: &Work, i: usize) -> u64 { if i == 0 { w.left } else { w.right } }
+fn writes(w: &Work, i: usize) -> u64 { if i == 0 { w.left_writes } else { w.right_writes } }
+
+fn copied(c: &mut Cx, x: Pair) -> Option<Pair> uses alloc {
+    let n = lcmp_sym::weight(&x.left)+lcmp_sym::weight(&x.right);
+    if !lcmp_sym::charge(&mut c,n) { return None; }
+    let left = lcmp_sym::copy(&mut c,x.left);
+    let right = lcmp_sym::copy(&mut c,x.right);
+    Some(Pair { left: left, right: right })
+}
+
+fn path(x: Pair, live: usize, cost: &[u64; 14]) -> Path {
+    let mut own = [0u64; 14];
+    for i in 0usize..14 { own[i] = cost[i]; }
+    Path { left: x.left, right: x.right, cost: own, live: live, flow: lcmp_path::NEXT, a: 0, b: 0 }
+}
+
+// The locals that a loop writes and that have a value before it. A root that
+// is new in the loop, such as an inner counter, starts anew in each round.
+fn written(c: &mut Cx, q: &Image, f: &Frame, s: u64) -> Option<u64> uses alloc {
+    let a = lcmp_code::body(&q,s);
+    let mut marks = lcmp_code::zeros(f.count);
+    let mut todo: Vec<u64> = vec_new();
+    append(&mut todo,get(&q,a,STMTWHILE_HEAD));
+    append(&mut todo,get(&q,a,STMTWHILE_BODY));
+    let mut at = 0usize;
+    while at < todo.len() {
+        let block = todo[at];
+        at += 1;
+        if !lcmp_sym::charge(&mut c,len(&q,block)) { return None; }
+        for i in 0usize..len(&q,block) {
+            let one = item(&q,block,i);
+            let k = lcmp_code::kind(&q,one);
+            let b = lcmp_code::body(&q,one);
+            let mut id = 0u64;
+            if k == STMTKIND_LET { id = get(&q,b,STMTLET_DST)+1; }
+            else if k == STMTKIND_BOUNDSCHECK { id = get(&q,b,STMTBOUNDSCHECK_DST)+1; }
+            else if k == STMTKIND_ASSIGN { id = get(&q,get(&q,b,STMTASSIGN_PLACE),PLACE_LOCAL)+1; }
+            else if k == STMTKIND_CALL {
+                let args = get(&q,b,STMTCALL_ARGS);
+                if !lcmp_sym::charge(&mut c,len(&q,args)) { return None; }
+                id = get(&q,b,STMTCALL_DST);
+                // A loan of a part may change all that can be seen of its root.
+                for j in 0usize..len(&q,args) {
+                    let arg = item(&q,args,j);
+                    if tag(&q,arg) != ARG_MUT { continue; }
+                    let root = get(&q,payload(&q,arg),PLACE_LOCAL);
+                    if root >= f.count as u64 { return None; }
+                    marks[root as usize] = 1;
+                }
+            }
+            else if k == STMTKIND_IF { append(&mut todo,get(&q,b,STMTIF_THEN_BLOCK)); append(&mut todo,get(&q,b,STMTIF_ELSE_BLOCK)); }
+            else if k == STMTKIND_WHILE { append(&mut todo,get(&q,b,STMTWHILE_HEAD)); append(&mut todo,get(&q,b,STMTWHILE_BODY)); }
+            else if k == STMTKIND_SWITCH {
+                let arms = get(&q,b,STMTSWITCH_ARMS);
+                if !lcmp_sym::charge(&mut c,len(&q,arms)) { return None; }
+                for j in 0usize..len(&q,arms) { append(&mut todo,get(&q,item(&q,arms,j),SWITCHARM_BODY)); }
+            }
+            else if k != STMTKIND_GHOST && k != STMTKIND_BREAK && k != STMTKIND_CONTINUE && k != STMTKIND_RETURN && k != STMTKIND_UNREACHABLE { return None; }
+            if id > f.count as u64 { return None; }
+            if id != 0 { marks[(id-1) as usize] = 1; }
+        }
+    }
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..f.count { if marks[i] == 1 && has(&c,&f,i as u64) { append(&mut out,i as u64); } }
+    Some(lcmp_sym::list(&mut c,&out))
+}
+
+fn has(c: &Cx, f: &Frame, id: u64) -> bool { match lcmp_sym::slot(&c,&f,id) { Some(v) => true, None => false } }
+
+// ---- Facts --------------------------------------------------------------------------------------
+
+fn holds(c: &mut Cx, live: usize, test: usize) -> Option<bool> uses alloc {
+    let met = bdd::band(&mut c.b,live,test)?;
+    Some(met == live)
+}
+
+fn ordered(c: &mut Cx, q: &Image, a: u64, op: u64, b: u64) -> Option<usize> uses alloc {
+    let x = lcmp_sym::word_of(&mut c,&q,a)?;
+    let y = lcmp_sym::word_of(&mut c,&q,b)?;
+    let done = word::binary(&mut c.b,op as usize,&x,&y)?;
+    if done.word.width != 1 { return None; }
+    Some(done.word.bits[0])
+}
+
+fn operand(c: &mut Cx, q: &Image, x: &Pair, i: u64, program: u64, what: u64) -> Option<u64> uses alloc {
+    let f = half(&x,i as usize);
+    if program == 0 { return lcmp_sym::slot(&c,&f,what); }
+    lcmp_sym::read(&mut c,&q,&f,what)
+}
+
+fn test(c: &mut Cx, q: &Image, x: &Pair, live: usize, fact: &[u64]) -> Option<usize> uses alloc {
+    let a = operand(&mut c,&q,&x,fact[1],fact[2],fact[3])?;
+    let b = operand(&mut c,&q,&x,fact[5],fact[6],fact[7])?;
+    if fact[0] == EQUAL { return lcmp_sym::equal_guard(&mut c,&q,live,a,b,lcmp_sym::NESTING); }
+    ordered(&mut c,&q,a,fact[4],b)
+}
+
+fn keep(out: &mut Vec<u64>, fact: &[u64]) uses alloc { for i in 0usize..FACT { append(&mut out,fact[i]); } }
+
+fn scalar(c: &mut Cx, q: &Image, v: u64) -> u64 uses alloc {
+    match lcmp_sym::word_of(&mut c,&q,v) { Some(w) => w.width as u64*2+1+(if w.signed { 1u64 } else { 0u64 }), None => 0 }
+}
+
+// Propose the order of two operands that have a value before the loop. A
+// guard can also read what its own head computes. That is no fact about the
+// state before it.
+fn propose(c: &mut Cx, q: &Image, x: &Pair, live: usize, left: [u64; 3], right: [u64; 3], out: &mut Vec<u64>) -> bool uses alloc {
+    let a = match operand(&mut c,&q,&x,left[0],left[1],left[2]) { Some(v) => v, None => { return true; } };
+    let b = match operand(&mut c,&q,&x,right[0],right[1],right[2]) { Some(v) => v, None => { return true; } };
+    let i = scalar(&mut c,&q,a);
+    let j = scalar(&mut c,&q,b);
+    if i == 0 || i != j { return true; }
+    for k in 0usize..2 {
+        let fact = [ORDER,left[0],left[1],left[2],if k == 0 { BINOP_LE } else { BINOP_GE },right[0],right[1],right[2]];
+        let on = match test(&mut c,&q,&x,live,&fact) { Some(n) => n, None => { return false; } };
+        let met = match holds(&mut c,live,on) { Some(yes) => yes, None => { return false; } };
+        if met { keep(&mut out,&fact); }
+    }
+    true
+}
+
+fn comparison(op: u64) -> bool { op == BINOP_LT || op == BINOP_GT || op == BINOP_LE || op == BINOP_GE || op == BINOP_NE || op == BINOP_EQ }
+
+// The state before an arbitrary round and the facts that hold at the entry.
+// The order of the slots only proposes which locals belong together.
+fn generalize(c: &mut Cx, h: &Heap, w: &mut Work, live: usize) -> bool uses alloc {
+    let initial = frames(&w.initial);
+    let pair = match copied(&mut c,initial) { Some(x) => x, None => { return false; } };
+    for i in 0usize..2 {
+        let f = half(&pair,i);
+        let l = writes(&w,i);
+        for j in 0usize..lcmp_sym::size(&c,l) {
+            let id = lcmp_sym::entry(&c,l,j);
+            let v = match lcmp_sym::arbitrary(&mut c,&h.q,lcmp_sym::type_of(&h.q,&f,id)) { Some(n) => n, None => { return false; } };
+            if !lcmp_sym::set(&mut c,&f,id,v) { return false; }
+        }
+    }
+    w.free = pair;
+    let mut out: Vec<u64> = vec_new();
+    let mut n = lcmp_sym::size(&c,w.left_writes);
+    let m = lcmp_sym::size(&c,w.right_writes);
+    if m < n { n = m; }
+    for j in 0usize..n {
+        let a = lcmp_sym::entry(&c,w.left_writes,j);
+        let b = lcmp_sym::entry(&c,w.right_writes,j);
+        if !lcmp_model::same_type(&h,lcmp_sym::type_of(&h.q,&initial.left,a),lcmp_sym::type_of(&h.q,&initial.right,b)) { continue; }
+        let fact = [EQUAL,0u64,0u64,a,0u64,1u64,0u64,b];
+        let same = match test(&mut c,&h.q,&initial,live,&fact) { Some(x) => x, None => { return false; } };
+        if same == live { keep(&mut out,&fact); }
+        if !propose(&mut c,&h.q,&initial,live,[0u64,0u64,a],[1u64,0u64,b],&mut out) { return false; }
+    }
+    for i in 0usize..2 {
+        let head = get(&h.q,lcmp_code::body(&h.q,stmt(&w,i)),STMTWHILE_HEAD);
+        for j in 0usize..len(&h.q,head) {
+            let s = item(&h.q,head,j);
+            if lcmp_code::kind(&h.q,s) != STMTKIND_LET { continue; }
+            let rv = get(&h.q,lcmp_code::body(&h.q,s),STMTLET_RV);
+            if tag(&h.q,rv) != RVALUE_BINARY { continue; }
+            let a = payload(&h.q,rv);
+            if !comparison(get(&h.q,a,RVBINARY_OP)) { continue; }
+            let left = [i as u64,1u64,get(&h.q,a,RVBINARY_LHS)];
+            let right = [i as u64,1u64,get(&h.q,a,RVBINARY_RHS)];
+            if !propose(&mut c,&h.q,&initial,live,left,right,&mut out) { return false; }
+        }
+    }
+    w.facts = lcmp_sym::list(&mut c,&out);
+    true
+}
+
+// ---- The parts of a proof -----------------------------------------------------------------------
+
+fn fragment(c: &mut Cx, q: &Image, w: &mut Work, p: &mut Pool, paths: List) uses alloc {
+    let field = if w.phase == TRIAL_BODY || w.phase == ROUND_BODY { STMTWHILE_BODY } else { STMTWHILE_HEAD };
+    let x = get(&q,lcmp_code::body(&q,w.left),field);
+    let y = get(&q,lcmp_code::body(&q,w.right),field);
+    w.todo = paths;
+    let mut id = paths.head;
+    while id != 0 {
+        let mut t = lcmp_path::at(&p,id);
+        lcmp_sym::clear(&mut t.left);
+        lcmp_sym::enter(&mut c,&mut t.left,x);
+        lcmp_sym::clear(&mut t.right);
+        lcmp_sym::enter(&mut c,&mut t.right,y);
+        lcmp_path::put(&mut p,id,&t);
+        id = lcmp_path::after(&p,id);
+    }
+}
+
+fn single(p: &mut Pool, t: Path) -> List uses alloc {
+    let mut out = lcmp_path::empty();
+    lcmp_path::push(&mut p,&mut out,t);
+    out
+}
+
+fn start(c: &mut Cx, q: &Image, p: &mut Pool, at: Path, exact: bool, depth: usize) -> Option<Work> uses alloc {
+    let a = written(&mut c,&q,&at.left,at.a)?;
+    let b = written(&mut c,&q,&at.right,at.b)?;
+    if depth > c.depth { c.depth = depth; }
+    let mut initial = at;
+    lcmp_sym::consume(&mut c,&mut initial.left);
+    lcmp_sym::consume(&mut c,&mut initial.right);
+    let nothing = lcmp_path::empty();
+    let own = copied(&mut c,frames(&initial))?;
+    let mut phase = FIRST_HEAD;
+    if exact {
+        c.counted += 1;
+        if !lcmp_sym::charge(&mut c,1) { return None; }
+        phase = ROUND_HEAD;
+    } else { c.loops += 1; }
+    let mut w = Work {
+        left: at.a, right: at.b, left_writes: a, right_writes: b, initial: initial,
+        todo: nothing, done: nothing, exits: nothing, positive: nothing, phase: phase, round: 1, enter: ZERO, cutoff: 0,
+        free: own, before: own, facts: 0,
+        saved: Saved { paths: 0, calls: 0, loops: 0, counted: 0, depth: 0, helpers: 0, contracts: 0 },
+    };
+    let first = single(&mut p,path(own,initial.live,&initial.cost));
+    fragment(&mut c,&q,&mut w,&mut p,first);
+    Some(w)
+}
+
+#[derive(Copy)]
+struct Heads { take: List, exit: List }
+
+// A false guard can have written through a loan as well. Its writes stay,
+// also when the loop does no round.
+fn heads(c: &mut Cx, q: &Image, r: &mut Order, w: &mut Work, p: &mut Pool) -> Option<Heads> uses alloc {
+    let mut take = lcmp_path::empty();
+    let mut exit = lcmp_path::empty();
+    let x = get(&q,lcmp_code::body(&q,w.left),STMTWHILE_COND);
+    let y = get(&q,lcmp_code::body(&q,w.right),STMTWHILE_COND);
+    let mut done = w.done;
+    w.done = lcmp_path::empty();
+    while done.count > 0 {
+        let first = lcmp_path::shift(&mut p,&mut done)?;
+        let mut t = first;
+        if !lcmp_order::charge(&mut r,&q,&mut t.cost,0,w.left) || !lcmp_order::charge(&mut r,&q,&mut t.cost,1,w.right) { return None; }
+        if t.flow != lcmp_path::NEXT { lcmp_path::push(&mut p,&mut exit,t); continue; }
+        let u = lcmp_sym::read(&mut c,&q,&t.left,x)?;
+        let a = lcmp_sym::condition(&mut c,&q,u)?;
+        let v = lcmp_sym::read(&mut c,&q,&t.right,y)?;
+        let b = lcmp_sym::condition(&mut c,&q,v)?;
+        let differ = bdd::bxor(&mut c.b,a,b)?;
+        let bad = bdd::band(&mut c.b,t.live,differ)?;
+        if bad != ZERO { return None; }
+        let yes = bdd::band(&mut c.b,t.live,a)?;
+        let no = bdd::bxor(&mut c.b,t.live,yes)?;
+        if yes == ZERO && no != ZERO { lcmp_path::push(&mut p,&mut exit,t); continue; }
+        if no != ZERO {
+            let own = copied(&mut c,frames(&t))?;
+            lcmp_path::push(&mut p,&mut exit,path(own,no,&t.cost));
+        }
+        t.live = yes;
+        lcmp_path::push(&mut p,&mut take,t);
+    }
+    Some(Heads { take: take, exit: exit })
+}
+
+fn progress(c: &mut Cx, q: &Image, w: &Work, p: &Pool, i: usize, id: u64, op: u64) -> Option<bool> uses alloc {
+    let f = half(&w.before,i);
+    let v = lcmp_sym::slot(&c,&f,id)?;
+    let mut at = w.todo.head;
+    while at != 0 {
+        if !lcmp_sym::charge(&mut c,1) { return None; }
+        let t = lcmp_path::at(&p,at);
+        let g = lcmp_path::side(&t,i);
+        let x = lcmp_sym::slot(&c,&g,id)?;
+        let on = ordered(&mut c,&q,v,op,x)?;
+        let met = holds(&mut c,t.live,on)?;
+        if !met { return Some(false); }
+        at = lcmp_path::after(&p,at);
+    }
+    Some(true)
+}
+
+// One local of finite width has to move in one direction in every round,
+// also through jumps from inside. The rounds are in `todo`.
+fn progresses(c: &mut Cx, q: &Image, w: &Work, p: &Pool) -> Option<bool> uses alloc {
+    if w.todo.count == 0 { return Some(true); }
+    for i in 0usize..2 {
+        let l = writes(&w,i);
+        let f = half(&w.before,i);
+        for j in 0usize..lcmp_sym::size(&c,l) {
+            let id = lcmp_sym::entry(&c,l,j);
+            let k = tag(&q,lcmp_sym::type_of(&q,&f,id));
+            if k != TY_INT && k != TY_BOOL { continue; }
+            let up = progress(&mut c,&q,&w,&p,i,id,BINOP_LT)?;
+            if up { return Some(true); }
+            let down = progress(&mut c,&q,&w,&p,i,id,BINOP_GT)?;
+            if down { return Some(true); }
+        }
+    }
+    Some(false)
+}
+
+// Go on after the loop with what it has written.
+fn restore(c: &mut Cx, w: &Work, t: &mut Path) -> bool uses alloc {
+    let own = match copied(&mut c,frames(&w.initial)) { Some(x) => x, None => { return false; } };
+    for i in 0usize..2 {
+        let l = writes(&w,i);
+        let from = lcmp_path::side(&t,i);
+        let to = half(&own,i);
+        for j in 0usize..lcmp_sym::size(&c,l) {
+            let id = lcmp_sym::entry(&c,l,j);
+            let v = match lcmp_sym::slot(&c,&from,id) { Some(x) => x, None => { return false; } };
+            if !lcmp_sym::set(&mut c,&to,id,v) { return false; }
+        }
+    }
+    t.left = own.left;
+    t.right = own.right;
+    true
+}
+
+// The ends of a round: those that go on with the next one and the others.
+fn round(w: &mut Work, p: &mut Pool) -> Option<Heads> uses alloc {
+    let mut take = lcmp_path::empty();
+    let mut exit = lcmp_path::empty();
+    let mut done = w.done;
+    w.done = lcmp_path::empty();
+    while done.count > 0 {
+        let first = lcmp_path::shift(&mut p,&mut done)?;
+        let mut t = first;
+        if t.flow == lcmp_path::NEXT || (t.flow == lcmp_path::CONTINUE && t.a == 0) {
+            t.flow = lcmp_path::NEXT;
+            lcmp_path::push(&mut p,&mut take,t);
+        } else { lcmp_path::push(&mut p,&mut exit,t); }
+    }
+    Some(Heads { take: take, exit: exit })
+}
+
+fn fact(c: &Cx, l: u64, i: usize) -> [u64; 8] {
+    let mut out = [0u64; 8];
+    for j in 0usize..FACT { out[j] = lcmp_sym::entry(&c,l,i*FACT+j); }
+    out
+}
+
+// Try one round from an arbitrary state with these facts.
+fn trial(c: &mut Cx, q: &Image, w: &mut Work, p: &mut Pool) -> bool uses alloc {
+    let n = lcmp_sym::size(&c,w.facts)/FACT;
+    if !lcmp_sym::charge(&mut c,n+1) { return false; }
+    w.saved = Saved { paths: c.paths, calls: c.calls, loops: c.loops, counted: c.counted, depth: c.depth, helpers: c.helpers.len(), contracts: c.contracts.len() };
+    w.before = match copied(&mut c,w.free) { Some(x) => x, None => { return false; } };
+    for i in 0usize..n {
+        let one = fact(&c,w.facts,i);
+        if one[0] != EQUAL { continue; }
+        let v = match lcmp_sym::slot(&c,&w.before.left,one[3]) { Some(x) => x, None => { return false; } };
+        if !lcmp_sym::set(&mut c,&w.before.right,one[7],v) { return false; }
+    }
+    let mut domain = w.enter;
+    for i in 0usize..n {
+        let one = fact(&c,w.facts,i);
+        if one[0] != ORDER { continue; }
+        let on = match test(&mut c,&q,&w.before,domain,&one) { Some(x) => x, None => { return false; } };
+        domain = match bdd::band(&mut c.b,domain,on) { Some(x) => x, None => { return false; } };
+    }
+    let own = match copied(&mut c,w.before) { Some(x) => x, None => { return false; } };
+    w.phase = TRIAL_HEAD;
+    let first = single(&mut p,path(own,domain,&w.initial.cost));
+    fragment(&mut c,&q,&mut w,&mut p,first);
+    true
+}
+
+// The facts that every round keeps.
+fn kept(c: &mut Cx, q: &Image, w: &Work, p: &Pool, steps: List) -> Option<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..lcmp_sym::size(&c,w.facts)/FACT {
+        let one = fact(&c,w.facts,i);
+        let mut good = true;
+        let mut at = steps.head;
+        while at != 0 && good {
+            if !lcmp_sym::charge(&mut c,1) { return None; }
+            let t = lcmp_path::at(&p,at);
+            let x = frames(&t);
+            let on = test(&mut c,&q,&x,t.live,&one)?;
+            good = holds(&mut c,t.live,on)?;
+            at = lcmp_path::after(&p,at);
+        }
+        if good { keep(&mut out,&one); }
+    }
+    Some(lcmp_sym::list(&mut c,&out))
+}
+
+// A round that the summary leaves out may not cost more than its partner.
+fn cheaper(r: &Order, w: &Work, t: &Path) -> bool {
+    if !r.on { return true; }
+    for i in 0usize..r.metrics.len() {
+        let at = r.metrics[i] as usize;
+        let other = at+lcmp_order::COSTS;
+        if t.cost[other] < w.initial.cost[other] || t.cost[at] < w.initial.cost[at] { return false; }
+        if t.cost[other]-w.initial.cost[other] > t.cost[at]-w.initial.cost[at] { return false; }
+    }
+    true
+}
+
+fn backedges(c: &mut Cx, q: &Image, r: &Order, w: &mut Work, p: &mut Pool) -> bool uses alloc {
+    let ends = match round(&mut w,&mut p) { Some(x) => x, None => { return false; } };
+    let facts = match kept(&mut c,&q,&w,&p,ends.take) { Some(l) => l, None => { return false; } };
+    if lcmp_sym::size(&c,facts) != lcmp_sym::size(&c,w.facts) {
+        let s = w.saved;
+        c.paths = s.paths;
+        c.calls = s.calls;
+        c.loops = s.loops;
+        c.counted = s.counted;
+        c.depth = s.depth;
+        lcmp_code::truncate(&mut c.helpers,s.helpers);
+        lcmp_code::truncate(&mut c.contracts,s.contracts);
+        w.facts = facts;
+        return trial(&mut c,&q,&mut w,&mut p);
+    }
+    w.todo = ends.take;
+    let moves = match progresses(&mut c,&q,&w,&p) { Some(yes) => yes, None => false };
+    if !moves { return false; }
+    let mut at = ends.take.head;
+    while at != 0 {
+        let mut t = lcmp_path::at(&p,at);
+        if !cheaper(&r,&w,&t) || !restore(&mut c,&w,&mut t) { return false; }
+        lcmp_path::put(&mut p,at,&t);
+        at = lcmp_path::after(&p,at);
+    }
+    // A run with rounds ends at a false guard, or at one that returns, just
+    // after some good round.
+    w.positive = ends.exit;
+    w.phase = LAST_HEAD;
+    fragment(&mut c,&q,&mut w,&mut p,ends.take);
+    true
+}
+
+fn united(c: &mut Cx, p: &Pool, l: List) -> Option<usize> uses alloc {
+    let mut out = ZERO;
+    let mut at = l.head;
+    while at != 0 {
+        let t = lcmp_path::at(&p,at);
+        out = bdd::bor(&mut c.b,out,t.live)?;
+        at = lcmp_path::after(&p,at);
+    }
+    Some(out)
+}
+
+fn rounds(c: &mut Cx, q: &Image, w: &mut Work, p: &mut Pool) -> Option<bool> uses alloc {
+    let ends = round(&mut w,&mut p)?;
+    lcmp_path::extend(&mut p,&mut w.exits,ends.exit);
+    if ends.take.count == 0 {
+        let all = united(&mut c,&p,w.exits)?;
+        if all != w.initial.live { return None; }
+        return Some(false);
+    }
+    if w.round >= ROUNDS { return None; }
+    let mut at = ends.take.head;
+    while at != 0 {
+        let mut t = lcmp_path::at(&p,at);
+        if !restore(&mut c,&w,&mut t) { return None; }
+        lcmp_path::put(&mut p,at,&t);
+        at = lcmp_path::after(&p,at);
+    }
+    if !lcmp_sym::charge(&mut c,1) { return None; }
+    w.round += 1;
+    w.phase = ROUND_HEAD;
+    fragment(&mut c,&q,&mut w,&mut p,ends.take);
+    Some(true)
+}
+
+// Go on after all paths of a part have ended. The answer is whether there is
+// more to do. Any failure ends the whole comparison, also inside a loop.
+fn resume(c: &mut Cx, h: &Heap, r: &mut Order, w: &mut Work, p: &mut Pool) -> Option<bool> uses alloc {
+    if w.phase == TRIAL_BODY { if backedges(&mut c,&h.q,&r,&mut w,&mut p) { return Some(true); } return None; }
+    if w.phase == ROUND_BODY { return rounds(&mut c,&h.q,&mut w,&mut p); }
+    let ends = heads(&mut c,&h.q,&mut r,&mut w,&mut p)?;
+    if w.phase == FIRST_HEAD {
+        w.exits = ends.exit;
+        w.enter = united(&mut c,&p,ends.take)?;
+        if w.enter == ZERO { return Some(false); }
+        w.cutoff = c.inputs;
+        let live = w.enter;
+        if !generalize(&mut c,&h,&mut w,live) { return None; }
+        if !trial(&mut c,&h.q,&mut w,&mut p) { return None; }
+        return Some(true);
+    }
+    if w.phase == TRIAL_HEAD {
+        if ends.take.count == 0 { return None; }
+        w.phase = TRIAL_BODY;
+        fragment(&mut c,&h.q,&mut w,&mut p,ends.take);
+        return Some(true);
+    }
+    if w.phase == ROUND_HEAD {
+        lcmp_path::extend(&mut p,&mut w.exits,ends.exit);
+        w.phase = ROUND_BODY;
+        fragment(&mut c,&h.q,&mut w,&mut p,ends.take);
+        return Some(true);
+    }
+    lcmp_path::extend(&mut p,&mut w.positive,ends.exit);
+    let all = united(&mut c,&p,w.positive)?;
+    // No choice from before the loop, not even an earlier answer of a
+    // helper, may be lost in the summary of the last round.
+    let seen = bdd::project(&mut c.b,all,w.cutoff,false)?;
+    if seen != w.enter { return None; }
+    lcmp_path::extend(&mut p,&mut w.exits,w.positive);
+    Some(false)
+}
+
+fn finish(c: &mut Cx, r: &mut Order, w: &mut Work, p: &mut Pool, outer: bool) -> bool uses alloc {
+    if w.exits.count == 0 { return false; }
+    let mut at = w.exits.head;
+    while at != 0 {
+        let mut t = lcmp_path::at(&p,at);
+        if !restore(&mut c,&w,&mut t) { return false; }
+        if t.flow == lcmp_path::BREAK || t.flow == lcmp_path::CONTINUE {
+            if t.a > 0 { t.a -= 1; } else if t.flow == lcmp_path::BREAK { t.flow = lcmp_path::NEXT; } else { return false; }
+        }
+        lcmp_path::put(&mut p,at,&t);
+        at = lcmp_path::after(&p,at);
+    }
+    // The ends of an inner loop include those of abandoned trials. They
+    // never count for a strict improvement on their own.
+    if outer && r.on {
+        let all = match united(&mut c,&p,w.exits) { Some(n) => n, None => { return false; } };
+        let never = match bdd::bxor(&mut c.b,w.initial.live,all) { Some(n) => n, None => { return false; } };
+        r.covered = match bdd::bor(&mut c.b,r.covered,never) { Some(n) => n, None => { return false; } };
+        r.improved = match bdd::bor(&mut c.b,r.improved,never) { Some(n) => n, None => { return false; } };
+    }
+    true
+}
+
+fn stack(v: &mut Vec<Work>, n: usize, w: Work) uses alloc {
+    if n < v.len() { v[n] = w; return; }
+    let ok = vec_try_reserve(&mut v,1);
+    assert ok;
+    vec_push(&mut v,w);
+}
+
+// All ends of two loops that a path has reached together.
+pub fn summarize(c: &mut Cx, h: &Heap, r: &mut Order, p: &mut Pool, at: Path) -> Option<List> uses alloc {
+    let exact = r.on && (r.deadline > 0 || r.priced);
+    let mut works: Vec<Work> = vec_new();
+    let outer = start(&mut c,&h.q,&mut p,at,exact,1)?;
+    stack(&mut works,0,outer);
+    let mut depth = 1usize;
+    while depth > 0 {
+        let mut w = works[depth-1];
+        let mut more = true;
+        // Keep the current loop at hand until it ends or enters another.
+        while more {
+            if w.todo.count > 0 {
+                let last = lcmp_path::pop(&mut p,&mut w.todo)?;
+                let mut t = last;
+                let nested = lcmp_path::drive(&mut c,&h.q,&mut r,&mut t,&mut p,&mut w.todo)?;
+                if nested {
+                    works[depth-1] = w;
+                    let inner = start(&mut c,&h.q,&mut p,t,exact,depth+1)?;
+                    w = inner;
+                    stack(&mut works,depth,w);
+                    depth += 1;
+                } else { lcmp_path::push(&mut p,&mut w.done,t); }
+                continue;
+            }
+            more = resume(&mut c,&h,&mut r,&mut w,&mut p)?;
+        }
+        if !finish(&mut c,&mut r,&mut w,&mut p,depth == 1 && !exact) { return None; }
+        depth -= 1;
+        if depth == 0 { return Some(w.exits); }
+        let mut parent = works[depth-1];
+        lcmp_path::extend(&mut p,&mut parent.todo,w.exits);
+        works[depth-1] = parent;
+    }
+    None
+}

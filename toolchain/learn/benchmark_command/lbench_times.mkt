@@ -1,0 +1,265 @@
+// What a native benchmark program printed, and the statistics of it. Every
+// average is a binary64 as its bits, computed as the published reports do.
+//
+// Interface
+//   report(s, rows, problem)      one calibrated series of paired batches
+//   series(s, rows, problem)      one such series for each row
+//   summary(trials)               the middle process of several, and the
+//                                 statistics over all pairs of all of them
+//   trials(), add(trials, t, reversed), add_from(trials, others, i)
+//                                 several series of the same rows
+//   median(xs)                    the mean of the two middle numbers
+//
+// The program prints the number of repetitions, the version of Clang, and
+// for each of the 16 pairs the times of the teacher and of the candidate in
+// nanoseconds. Anything else is refused, and a time of zero as well.
+use cert_text::put;
+
+pub const PAIRS: usize = 16;
+pub const WARMUP_PAIRS: usize = 4;
+pub const MAX_ROWS: usize = 256;
+pub const CALL_LIMIT: u64 = 262144;
+
+const INVALID: [u8; 31] = b"invalid native benchmark result";
+const INVALID_SERIES: [u8; 41] = b"invalid per-input native benchmark result";
+const STOPPED: [u8; 28] = b"native timer did not advance";
+
+pub struct Timing {
+    pub rows: usize,
+    pub repeats: u64,
+    pub calls: u64,
+    pub clang: Vec<u8>,
+    // The teacher and the candidate of each pair.
+    pub pairs: Vec<u64>,
+    pub teacher: u64,
+    pub candidate: u64,
+    pub speedup: u64,
+}
+
+pub struct Series {
+    pub clang: Vec<u8>,
+    pub repeats: Vec<u64>,
+    pub teachers: Vec<u64>,
+    pub candidates: Vec<u64>,
+    pub speedups: Vec<u64>,
+    pub teacher: u64,
+    pub candidate: u64,
+    pub speedup: u64,
+}
+
+// The trials of one candidate. Trial i has 2*PAIRS cells of `pairs`.
+pub struct Trials {
+    pub rows: usize,
+    pub repeats: Vec<u64>,
+    pub calls: Vec<u64>,
+    pub clangs: cert_text::List,
+    pub pairs: Vec<u64>,
+    pub teachers: Vec<u64>,
+    pub candidates: Vec<u64>,
+    pub speedups: Vec<u64>,
+    pub reversed: Vec<u64>,
+}
+
+#[derive(Copy)]
+pub struct Summary { pub middle: usize, pub p05: u64, pub pooled: u64 }
+
+pub fn append(out: &mut Vec<u64>, x: u64) uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    assert ok;
+    vec_push(&mut out,x);
+}
+
+fn is_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 12 || b == 13 }
+
+// The next number, which may have a plus sign.
+fn next(s: &[u8], at: &mut usize) -> Option<u64> {
+    while at < s.len() && is_space(s[at]) { at += 1; }
+    let mut from = at;
+    while at < s.len() && !is_space(s[at]) { at += 1; }
+    if from < at && s[from] == 43 { from += 1; }
+    std::decimal::parse_u64(&s[from..at])
+}
+
+// The place of a number in an ascending list. All bits of equal numbers are
+// equal, and no number here is negative.
+fn insert(list: &mut Vec<u64>, x: u64) uses alloc {
+    append(&mut list,x);
+    let mut i = list.len()-1;
+    while i > 0 && list[i-1] > x { list[i] = list[i-1]; i -= 1; }
+    list[i] = x;
+}
+
+pub fn half_sum(a: u64, b: u64) -> u64 { real::div(real::add(a,b),0x4000000000000000) }
+
+pub fn median(xs: &[u64]) -> u64 uses alloc {
+    let mut list: Vec<u64> = vec_new();
+    for i in 0usize..xs.len() { insert(&mut list,xs[i]); }
+    let middle = list.len()/2;
+    half_sum(list[middle-1],list[middle])
+}
+
+fn fail(problem: &mut Vec<u8>, words: &[u8]) uses alloc { put(&mut problem,&words); }
+
+// The numbers of a series, or None for one that is refused.
+fn numbers(s: &[u8], rows: usize, t: &mut Timing) -> Option<bool> uses alloc {
+    if !std::utf8::valid(&s) { return None; }
+    let mut at = 0usize;
+    let repeats = next(&s,&mut at)?;
+    if rows < 1 || rows > MAX_ROWS || repeats == 0 || repeats & (repeats-1) != 0 || repeats > CALL_LIMIT/(rows as u64) { return None; }
+    t.repeats = repeats;
+    t.calls = rows as u64*repeats;
+    for i in 0usize..3 {
+        let n = next(&s,&mut at)?;
+        if i > 0 { put(&mut t.clang,b"."); }
+        cert_text::number(&mut t.clang,n);
+    }
+    for i in 0usize..PAIRS {
+        let a = next(&s,&mut at)?;
+        let b = next(&s,&mut at)?;
+        if a == 0 || b == 0 { return Some(false); }
+        append(&mut t.pairs,a);
+        append(&mut t.pairs,b);
+    }
+    while at < s.len() && is_space(s[at]) { at += 1; }
+    if at < s.len() { None } else { Some(true) }
+}
+
+fn column(pairs: &[u64], side: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut i = side;
+    while i < pairs.len() { append(&mut out,std::binary64::from_u64(pairs[i])); i += 2; }
+    out
+}
+
+fn ratio(a: u64, b: u64) -> u64 { real::div(std::binary64::from_u64(a),std::binary64::from_u64(b)) }
+
+pub fn report(s: &[u8], rows: usize, problem: &mut Vec<u8>) -> Option<Timing> uses alloc {
+    let mut t = Timing { rows: rows, repeats: 0, calls: 0, clang: vec_new(), pairs: vec_new(), teacher: 0, candidate: 0, speedup: 0 };
+    match numbers(&s,rows,&mut t) {
+        None => { fail(&mut problem,&INVALID); return None; },
+        Some(moved) => { if !moved { fail(&mut problem,&STOPPED); return None; } },
+    }
+    let calls = std::binary64::from_u64(t.calls);
+    let teachers = column(&t.pairs,0);
+    let candidates = column(&t.pairs,1);
+    let mut ratios: Vec<u64> = vec_new();
+    for i in 0usize..PAIRS { append(&mut ratios,real::div(teachers[i],candidates[i])); }
+    let a = median(&teachers);
+    let b = median(&candidates);
+    t.teacher = real::div(a,calls);
+    t.candidate = real::div(b,calls);
+    t.speedup = median(&ratios);
+    Some(t)
+}
+
+// ---- One series for each row ------------------------------------------------
+
+// The end of the batch that starts at `from`: two line feeds follow it.
+fn batch_end(s: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i+1 < s.len() && !(s[i] == 10 && s[i+1] == 10) { i += 1; }
+    if i+1 < s.len() { i } else { s.len() }
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn batches(s: &[u8], r: &mut Series, problem: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let mut from = 0usize;
+    let mut more = true;
+    while more {
+        let to = batch_end(&s,from);
+        let t = report(&s[from..to],1,&mut problem)?;
+        if r.repeats.len() > 0 && !same(&r.clang,&t.clang) { return Some(false); }
+        if r.repeats.len() == 0 { put(&mut r.clang,&t.clang); }
+        r.teacher = real::add(r.teacher,t.teacher);
+        r.candidate = real::add(r.candidate,t.candidate);
+        append(&mut r.repeats,t.repeats);
+        append(&mut r.teachers,t.teacher);
+        append(&mut r.candidates,t.candidate);
+        append(&mut r.speedups,t.speedup);
+        more = to < s.len();
+        from = to+2;
+    }
+    Some(true)
+}
+
+// The mean of the medians of the rows, which gives every row equal weight
+// whatever its number of repetitions.
+pub fn series(s: &[u8], rows: usize, problem: &mut Vec<u8>) -> Option<Series> uses alloc {
+    let mut r = Series { clang: vec_new(), repeats: vec_new(), teachers: vec_new(), candidates: vec_new(), speedups: vec_new(), teacher: 0, candidate: 0, speedup: 0 };
+    let n = s.len();
+    if !std::utf8::valid(&s) || n < 2 || s[n-1] != 10 || s[n-2] != 10 { fail(&mut problem,&INVALID_SERIES); return None; }
+    let good = batches(&s[0..n-2],&mut r,&mut problem)?;
+    if !good || r.repeats.len() != rows || rows < 1 || rows > MAX_ROWS { fail(&mut problem,&INVALID_SERIES); return None; }
+    let count = std::binary64::from_u64(rows as u64);
+    r.speedup = real::div(r.teacher,r.candidate);
+    r.teacher = real::div(r.teacher,count);
+    r.candidate = real::div(r.candidate,count);
+    Some(r)
+}
+
+// ---- Several processes ------------------------------------------------------
+
+pub fn trials() -> Trials uses alloc {
+    Trials { rows: 0, repeats: vec_new(), calls: vec_new(), clangs: cert_text::list(), pairs: vec_new(), teachers: vec_new(), candidates: vec_new(),
+        speedups: vec_new(), reversed: vec_new() }
+}
+
+pub fn count(x: &Trials) -> usize { x.repeats.len() }
+
+pub fn add(x: &mut Trials, t: &Timing, reversed: bool) uses alloc {
+    x.rows = t.rows;
+    append(&mut x.repeats,t.repeats);
+    append(&mut x.calls,t.calls);
+    cert_text::push(&mut x.clangs,&t.clang);
+    for i in 0usize..t.pairs.len() { append(&mut x.pairs,t.pairs[i]); }
+    append(&mut x.teachers,t.teacher);
+    append(&mut x.candidates,t.candidate);
+    append(&mut x.speedups,t.speedup);
+    append(&mut x.reversed,if reversed { 1u64 } else { 0u64 });
+}
+
+// Append trial i of another list.
+pub fn add_from(x: &mut Trials, y: &Trials, i: usize) uses alloc {
+    x.rows = y.rows;
+    append(&mut x.repeats,y.repeats[i]);
+    append(&mut x.calls,y.calls[i]);
+    let clang = cert_text::entry(&y.clangs,i);
+    cert_text::push(&mut x.clangs,&clang);
+    for k in 2*i*PAIRS..2*(i+1)*PAIRS { append(&mut x.pairs,y.pairs[k]); }
+    append(&mut x.teachers,y.teachers[i]);
+    append(&mut x.candidates,y.candidates[i]);
+    append(&mut x.speedups,y.speedups[i]);
+    append(&mut x.reversed,y.reversed[i]);
+}
+
+// The trial whose speedup is in the middle, the first of equal ones first.
+fn middle(x: &Trials) -> usize {
+    let n = count(&x);
+    for i in 0usize..n {
+        let mut before = 0usize;
+        for j in 0usize..n {
+            if x.speedups[j] < x.speedups[i] || x.speedups[j] == x.speedups[i] && j < i { before += 1; }
+        }
+        if before == n/2 { return i; }
+    }
+    0
+}
+
+// The lower tail of the time of a call tolerates interruptions and lets no
+// single lucky batch decide. Each process has its own number of calls. Every
+// pair of every process has one vote in the pooled ratio.
+pub fn summary(x: &Trials) -> Summary uses alloc {
+    let mut times: Vec<u64> = vec_new();
+    let mut ratios: Vec<u64> = vec_new();
+    for i in 0usize..count(&x) {
+        let calls = std::binary64::from_u64(x.calls[i]);
+        for j in 0usize..PAIRS {
+            let k = 2*(i*PAIRS+j);
+            insert(&mut times,real::div(std::binary64::from_u64(x.pairs[k+1]),calls));
+            insert(&mut ratios,ratio(x.pairs[k],x.pairs[k+1]));
+        }
+    }
+    let half = ratios.len()/2;
+    Summary { middle: middle(&x), p05: times[(times.len()-1)/20], pooled: half_sum(ratios[half-1],ratios[half]) }
+}

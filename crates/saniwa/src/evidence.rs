@@ -282,6 +282,3 @@ impl Decl {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

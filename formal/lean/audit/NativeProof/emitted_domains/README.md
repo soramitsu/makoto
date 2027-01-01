@@ -14,7 +14,7 @@ bash recursive_core.sh --package "$pkg" --archive "$ofuda"
 bash nonrecursive_core.sh --package "$pkg" --archive "$ofuda"
 ```
 
-Each entry point runs the Rust source observer and verifies the new
+Each entry point runs the observer of the proof checker and verifies the new
 inventory against the archive through the independent `receipt_identity`
 reader. The four Core audits also check the canonical bytes, artifact
 name, length and both domain-separated digests before reading expressions.

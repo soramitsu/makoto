@@ -1,0 +1,220 @@
+// The first program of a wide record: which columns the function reads, and a
+// search over the observations of these columns alone.
+//
+// Interface
+//   learn(core, t, rows, labels, widths, output, ranking, budget, table,
+//         memory, book, signals, limit, stats, rounds, code) -> usize
+//        FOUND with `code` on the columns of the record, or another status of
+//        lwide_i_bank. After TEACHER the reason is in `t.problem`
+//
+// `stats.queries` counts the questions to the teacher. Unless `memory` is
+// NOTHING an answer that `book` has is not asked again, and at most `limit`
+// questions are allowed. `signals` has one cell for each new answer in the
+// book, with the orders of its comparisons for TRACES and zero for SILENCE.
+// `rounds` has four numbers for each round of the search that was accepted:
+// witnesses, candidates, classes and instructions.
+//
+// The questions differ from an observed row in the columns not known to
+// matter. They are asked once, and projected in a second pass over the same
+// rows when the columns are known.
+use lwide_i_ledger::Ledger;
+use lwide_i_program::Step;
+use lwide_i_search::Stats;
+
+pub const TEACHER: usize = 9;
+
+pub const NOTHING: usize = 0;
+pub const ANSWERS: usize = 1;
+pub const SILENCE: usize = 2;
+pub const TRACES: usize = 3;
+
+// Every question of the first pass, answered from the book or not.
+const QUESTIONS: usize = 65536;
+const CELLS: usize = 33554432;
+
+struct Tape {
+    answers: Vec<u64>,
+    at: usize,
+    replay: bool,
+    memory: usize,
+    limit: usize,
+    calls: usize,
+    max: u64,
+    columns: Vec<usize>,
+    x: Vec<u64>,
+    y: Vec<u64>,
+    signals: Vec<u64>
+}
+
+fn project(s: &mut Tape, row: &[u64], answer: u64) uses alloc {
+    for k in 0usize..s.columns.len() { let j = s.columns[k]; core_types::append(&mut s.x,row[j]); }
+    core_types::append(&mut s.y,answer);
+}
+
+fn answered(core: &image::Image, t: &mut lwide_teacher::Teacher, memory: usize, row: &[u64], orders: &mut Vec<u64>) -> Option<u64> uses alloc,io {
+    if memory == TRACES { return lwide_teacher::compared(&core,&mut t,&row,&mut orders); }
+    lwide_teacher::query(&core,&mut t,&row)
+}
+
+// Two bits for each of the first 32 comparisons, the earliest lowest.
+fn trace(orders: &[u64]) -> u64 {
+    let mut bits = 0u64;
+    for i in 0usize..orders.len() { if i < 32 { bits = bits | ((orders[i]+1) << ((2*i) as u32)); } }
+    bits
+}
+
+fn ask(core: &image::Image, t: &mut lwide_teacher::Teacher, book: &mut Ledger, s: &mut Tape, row: &[u64]) -> Option<u64> uses alloc,io {
+    if s.replay {
+        if s.at >= s.answers.len() { lwide_teacher::stop(&mut t,b"unexpected intervention during replay"); return None; }
+        let at = s.at;
+        let earlier = s.answers[at];
+        s.at += 1;
+        project(&mut s,&row,earlier);
+        return Some(earlier);
+    }
+    if s.answers.len() >= QUESTIONS { lwide_teacher::stop(&mut t,b"induction exceeded the additional teacher query budget"); return None; }
+    if s.memory != NOTHING {
+        let id = lwide_i_ledger::find(&book,&row);
+        if id < book.labels.len() {
+            let earlier = book.labels[id];
+            core_types::append(&mut s.answers,earlier);
+            return Some(earlier);
+        }
+        if s.calls >= s.limit { lwide_teacher::stop(&mut t,b"counterexamples exceeded the teacher query or storage budget"); return None; }
+    }
+    s.calls += 1;
+    let mut orders: Vec<u64> = vec_new();
+    let y = answered(&core,&mut t,s.memory,&row,&mut orders)?;
+    if y > s.max {
+        if s.memory != NOTHING { lwide_teacher::stop(&mut t,b"counterexample exceeded the result type"); }
+        else { lwide_teacher::stop(&mut t,b"intervention exceeded the result type"); }
+        return None;
+    }
+    if s.memory != NOTHING && !lwide_i_ledger::add(&mut book,&row,y) {
+        lwide_teacher::stop(&mut t,b"counterexamples exceeded the teacher query or storage budget");
+        return None;
+    }
+    if s.memory == SILENCE || s.memory == TRACES { let signal = trace(&orders); core_types::append(&mut s.signals,signal); }
+    core_types::append(&mut s.answers,y);
+    Some(y)
+}
+
+fn counted(active: &[u8]) -> usize {
+    let mut n = 0usize;
+    for j in 0usize..active.len() { if active[j] != 0 { n += 1; } }
+    n
+}
+
+// The row with zeros in the columns that are not known to matter.
+fn reduced(row: &[u64], active: &[u8], probe: &mut [u64]) -> bool {
+    let mut same = true;
+    for j in 0usize..row.len() {
+        probe[j] = if active[j] != 0 { row[j] } else { 0u64 };
+        if probe[j] != row[j] { same = false; }
+    }
+    same
+}
+
+// Two rows that differ in one column and in their answer, by bisection.
+fn differing(core: &image::Image, t: &mut lwide_teacher::Teacher, book: &mut Ledger, s: &mut Tape, row: &[u64], left: u64,
+             active: &[u8], probe: &mut [u64]) -> Option<usize> uses alloc,io {
+    let mut lo = 0usize;
+    let mut hi = row.len();
+    while hi-lo > 1 {
+        let mid = (lo+hi)/2;
+        for j in lo..mid { probe[j] = row[j]; }
+        let value = ask(&core,&mut t,&mut book,&mut s,&probe)?;
+        if value == left { lo = mid; }
+        else {
+            for j in lo..mid { if active[j] == 0 { probe[j] = 0; } }
+            hi = mid;
+        }
+    }
+    if active[lo] != 0 || row[lo] == 0 { lwide_teacher::stop(&mut t,b"inconsistent scalar intervention"); return None; }
+    Some(lo)
+}
+
+fn support(core: &image::Image, t: &mut lwide_teacher::Teacher, book: &mut Ledger, s: &mut Tape, rows: &[u64], labels: &[u64],
+           origin: u64, active: &mut [u8]) -> bool uses alloc,io {
+    let n = active.len();
+    let mut probe: Vec<u64> = vec_new();
+    for j in 0usize..n { core_types::append(&mut probe,0); }
+    let mut before = usize::MAX;
+    while before != counted(&active) && counted(&active) < n {
+        before = counted(&active);
+        for i in 0usize..labels.len() {
+            while !reduced(&rows[i*n..(i+1)*n],&active,&mut probe) {
+                let mut left = origin;
+                if counted(&active) > 0 {
+                    match ask(&core,&mut t,&mut book,&mut s,&probe) { Some(y) => { left = y; }, None => { return false; }, }
+                }
+                if left == labels[i] { break; }
+                match differing(&core,&mut t,&mut book,&mut s,&rows[i*n..(i+1)*n],left,&active,&mut probe) {
+                    Some(j) => { active[j] = 1; },
+                    None => { return false; },
+                }
+            }
+        }
+    }
+    true
+}
+
+fn flags(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for j in 0usize..n { cert_text::byte(&mut out,0); }
+    out
+}
+
+fn equal(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+// Observations of the active columns: the samples, the row of zeros and the
+// answered questions in their order.
+fn collect(core: &image::Image, t: &mut lwide_teacher::Teacher, book: &mut Ledger, s: &mut Tape, rows: &[u64], labels: &[u64], active: &[u8]) -> bool uses alloc,io {
+    let n = active.len();
+    for j in 0usize..n { if active[j] != 0 { cert_text::cell(&mut s.columns,j); } }
+    if s.columns.len() > CELLS/(labels.len()+s.answers.len()) {
+        lwide_teacher::stop(&mut t,b"induction exceeded the observation memory budget");
+        return false;
+    }
+    for i in 0usize..labels.len() { project(&mut s,&rows[i*n..(i+1)*n],labels[i]); }
+    let mut zero: Vec<u64> = vec_new();
+    for j in 0usize..n { core_types::append(&mut zero,0); }
+    let origin = s.answers[0];
+    project(&mut s,&zero,origin);
+    s.replay = true;
+    s.at = 1;
+    let mut again = flags(n);
+    if !support(&core,&mut t,&mut book,&mut s,&rows,&labels,origin,&mut again) { return false; }
+    if equal(&again,&active) && s.at == s.answers.len() { return true; }
+    lwide_teacher::stop(&mut t,b"program intervention trace changed during replay");
+    false
+}
+
+pub fn learn(core: &image::Image, t: &mut lwide_teacher::Teacher, rows: &[u64], labels: &[u64], widths: &[usize], output: usize,
+             ranking: usize, budget: usize, table: &[usize], memory: usize, book: &mut Ledger, signals: &mut Vec<u64>, limit: usize, stats: &mut Stats, rounds: &mut Vec<usize>, code: &mut Vec<Step>) -> usize uses alloc,io {
+    let n = widths.len();
+    let mut s = Tape { answers: vec_new(), at: 0, replay: false, memory: memory, limit: limit, calls: 0, max: u64::MAX >> ((64-output) as u32),
+                       columns: vec_new(), x: vec_new(), y: vec_new(), signals: vec_new() };
+    let mut zero: Vec<u64> = vec_new();
+    for j in 0usize..n { core_types::append(&mut zero,0); }
+    let first = ask(&core,&mut t,&mut book,&mut s,&zero);
+    let origin = match first { Some(y) => y, None => { stats.queries = s.calls; return TEACHER; }, };
+    let mut active = flags(n);
+    let complete = support(&core,&mut t,&mut book,&mut s,&rows,&labels,origin,&mut active);
+    stats.queries = s.calls;
+    for i in 0usize..s.signals.len() { core_types::append(&mut signals,s.signals[i]); }
+    if !complete || !collect(&core,&mut t,&mut book,&mut s,&rows,&labels,&active) { return TEACHER; }
+    let mut types: Vec<usize> = vec_new();
+    for k in 0usize..s.columns.len() { let j = s.columns[k]; cert_text::cell(&mut types,widths[j]); }
+    let status = lwide_i_schedule::fit(&s.x,&s.y,&types,output,ranking,budget,&table,&mut stats,&mut rounds,&mut code);
+    if status != lwide_i_bank::FOUND { return status; }
+    for i in 0usize..code.len() {
+        if code[i].op == lwide_i_program::FIELD {
+            let mut step = code[i];
+            let k = step.a;
+            step.a = s.columns[k];
+            code[i] = step;
+        }
+    }
+    status
+}

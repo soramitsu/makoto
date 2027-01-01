@@ -6,20 +6,16 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 proof=$(dirname "$here")
 root=$(cd "$proof/../../../.." && pwd -P)
 usage() {
-    echo "usage: $0 --store DIR [--release] [--export DIR] [--models DIR]"
+    echo "usage: $0 --store DIR [--export DIR] [--models DIR]"
 }
 invalid() { usage >&2; exit 2; }
 store=
 output=
 models=
-release=0
-cargo_args=(build --locked --offline --message-format=json -p makoto-front -p ukehi -p makoto-interp -p makoto-cgen)
 while (( $# )); do
     case $1 in
         --store) [[ $# -ge 2 && ! $store && -d $2 ]] || invalid
             store=$(cd "$2" && pwd -P); shift 2 ;;
-        --release) [[ $release == 0 ]] || invalid
-            release=1; cargo_args+=(--release); shift ;;
         --models) [[ $# -ge 2 && ! $models && -d $2 ]] || invalid
             models=$(cd "$2" && pwd -P); shift 2 ;;
         --export) [[ $# -ge 2 && ! $output && $2 && ! -e $2 && ! -L $2 ]] || invalid
@@ -46,18 +42,13 @@ bash "$proof/reserve_audit/check.sh" layout
 . "$proof/production/tools.sh"
 production_makotoc
 production_emitter
-production_observer layouts LAYOUT_OBSERVER
-if [[ -z ${LAYOUT_CACHE:-} ]]; then
-    # Inspect the private layout cache in a disposable copy of the Rust
-    # interpreter's implementation, which the Lean model of it describes.
-    (cd "$root" && cargo "${cargo_args[@]}") > "$work/artifacts"
-    {
-        cat "$root/crates/makoto-interp/src/layout.rs"
-        printf '\n'
-        cat "$proof/layout_cache.rs"
-    } > "$work/cache.rs"
-    sh "$proof/interpreter_driver.sh" --linked "$work/artifacts" "$work/cache.rs" "$work/cache"
-    LAYOUT_CACHE="$work/cache"
+# The changed copy takes the width of an atomic cell from its payload type
+# without the table entry of a refinement.
+if [[ -z ${LAYOUT_OBSERVER:-} ]]; then
+    production_change "$root/toolchain/interp/int_builtin.mkt" \
+        'let mut e = innermost(&p,&mut m,at);' \
+        'let mut e = if around.len() == 1 && tag(&p,around[0]) == TY_ATOMIC { scalar((int_bits(payload(&p,at))/8) as u64) } else { innermost(&p,&mut m,at) };' > "$work/width_alone.mkt"
+    production_observer layouts LAYOUT_OBSERVER "width_alone=$work/width_alone"
 fi
 cd "$work"
 export LEAN_PATH="$work:${LEAN_PATH:?run from lake env}"
@@ -66,7 +57,7 @@ if [[ -z $models ]]; then
     cp "$proof/AxiomCheck.lean" audit/NativeProof/
     lean -DwarningAsError=true -o audit/NativeProof/AxiomCheck.olean audit/NativeProof/AxiomCheck.lean
 fi
-for m in ByteReserve WideReserve LayoutArithmetic ElementLayout LayoutCache; do
+for m in ByteReserve WideReserve LayoutArithmetic ElementLayout LayoutTable LayoutCache; do
     base=audit/NativeProof/$m
     if [[ $models ]]; then
         cmp "$proof/$m.lean" "$models/$base.lean"
@@ -78,9 +69,36 @@ for m in ByteReserve WideReserve LayoutArithmetic ElementLayout LayoutCache; do
     fi
 done
 if [[ $models ]]; then export LEAN_PATH="$work:$models:$LEAN_PATH"; fi
-"$LAYOUT_CACHE" store.json
+# The interpreter's table of named layouts, and an atomic cell with a refined
+# payload in the emitted C.
+sed 's/^struct Empty {}$/enum Empty { A, B }/' "$here/types.mkt" > other.mkt
+for name in types other atomic; do
+    source_file="$here/$name.mkt"
+    if [[ $name == other ]]; then source_file=other.mkt; fi
+    production_package "$work/$name" "layout_$name"
+    printf '\n[capabilities]\nalloc = true\n' >> "$name/Kamotsu.toml"
+    cp "$source_file" "$name/src/main.mkt"
+    "$MAKOTOC" emit-core --std "$root/std" "$name" > emitted
+    printf %s "$(cat emitted)" > "$name.json"
+done
+for name in types other; do
+    production_change "$name.json" '"base":{"Int":"I16"}' '"base":{"Box":{"Int":"I16"}}' > changed.json
+    # Canonical Core has no newline at its end.
+    printf %s "$(cat changed.json)" > "$name.json"
+done
+"$LAYOUT_OBSERVER" --table store.json types.json other.json
+"$CORE_EMIT_C" atomic.json > atomic.c
+cells=$(sed -n 's/.*mk_vec_grow(.*, sizeof(\(mk_atomic_[a-z0-9_]*\)), _Alignof(\(mk_atomic_[a-z0-9_]*\)), &ok).*/\1 \2/p' atomic.c)
+[[ $cells == $'mk_atomic_uint32_t mk_atomic_uint32_t\nmk_atomic_uint32_t mk_atomic_uint32_t' ]] || exit 1
+{
+    printf '#define main program_main\n#include "atomic.c"\n#undef main\n'
+    printf 'int main(void) { return !(sizeof(mk_atomic_uint32_t) == 4 && _Alignof(mk_atomic_uint32_t) == 4); }\n'
+} > cell.c
+cc -std=c11 -O1 cell.c -o cell
+./cell
 "$LAYOUT_CASES" corpus > main.mkt
 production_package "$work/layouts" layouts
+printf '\n[capabilities]\nalloc = true\nio = true\n' >> "$work/layouts/Kamotsu.toml"
 cp main.mkt layouts/src/
 "$MAKOTOC" emit-core --std "$root/std" layouts > emitted
 printf %s "$(cat emitted)" > core.json
