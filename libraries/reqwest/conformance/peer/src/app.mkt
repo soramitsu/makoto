@@ -1,0 +1,307 @@
+// The scripted application. The path of a request chooses the answer, valid or
+// broken. Every function returns whether the connection stays open.
+use conn::Conn;
+use conn::append;
+use conn::append_number;
+use conn::drain;
+use conn::linger;
+use conn::send;
+use request::Request;
+use request::has;
+use request::is_method;
+use request::is_path;
+use request::number;
+use request::param;
+
+/// The letters a to z, again and again.
+pub fn pattern(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, n);
+    assert room;
+    for i in 0usize..n { vec_push(&mut out, ((i % 26) as u8) + 97); }
+    return out;
+}
+
+fn same_letters(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, n);
+    assert room;
+    for i in 0usize..n { vec_push(&mut out, 97); }
+    return out;
+}
+
+/// Send `HTTP/1.1 STATUS`, the given field lines and content-length, and the
+/// body.
+fn respond(c: &mut Conn, status: &[u8], fields: &[u8], length: u64, body: &[u8]) uses alloc, net, time {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, b"HTTP/1.1 ");
+    append(&mut out, &status);
+    append(&mut out, b"\r\ncontent-length: ");
+    append_number(&mut out, length);
+    append(&mut out, b"\r\n");
+    append(&mut out, &fields);
+    append(&mut out, b"\r\n");
+    append(&mut out, &body);
+    send(&mut c, &out);
+}
+
+/// A field line, where the value is a number after `before`.
+fn field(before: &[u8], n: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, &before);
+    append_number(&mut out, n);
+    append(&mut out, b"\r\n");
+    return out;
+}
+
+/// /len?n=N answers N letters. With ka=0 the server closes and says so.
+fn len(c: &mut Conn, r: &Request) -> bool uses alloc, net, time {
+    let n = number(&r, b"n", 0);
+    let mut fields = field(b"x-test: len ", n);
+    let closing = has(&r, b"ka", b"0");
+    if closing { append(&mut fields, b"connection: close\r\n"); }
+    let bodiless = is_method(&r, b"HEAD");
+    let body = pattern(if bodiless { 0 } else { n as usize });
+    respond(&mut c, b"200 OK", &fields, n, &body);
+    !closing
+}
+
+fn hexadecimal(out: &mut Vec<u8>, n: usize) uses alloc {
+    let digits = b"0123456789abcdef";
+    let mut place: usize = 1;
+    while n / place >= 16 { place = place * 16; }
+    while place > 0
+        decreases place
+    {
+        let digit = [digits[(n / place) % 16]];
+        append(&mut out, &digit);
+        place = place / 16;
+    }
+}
+
+/// /chunked?n=N&c=C answers N letters in chunks of C. Every third chunk has an
+/// extension.
+fn chunked(c: &mut Conn, r: &Request) -> bool uses alloc, net, time {
+    let n = number(&r, b"n", 0) as usize;
+    let given = number(&r, b"c", 1000) as usize;
+    let size = if given < 1 { 1usize } else { given };
+    let data = pattern(n);
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n");
+    let mut at = 0usize;
+    while at < n
+        decreases n - at
+    {
+        let end = if n - at < size { n } else { at + size };
+        hexadecimal(&mut out, end - at);
+        if (at / size) % 3 == 1 { append(&mut out, b";x=y"); }
+        append(&mut out, b"\r\n");
+        append(&mut out, &data[at..end]);
+        append(&mut out, b"\r\n");
+        at = end;
+    }
+    append(&mut out, b"0\r\n");
+    let trailer = param(&r, b"trailer");
+    if trailer.len() > 0 { append(&mut out, b"x-trailer: t\r\n"); }
+    append(&mut out, b"\r\n");
+    send(&mut c, &out);
+    true
+}
+
+fn redirect(c: &mut Conn, r: &Request, body: &[u8]) -> bool uses alloc, net, time {
+    let mut status: Vec<u8> = vec_new();
+    append_number(&mut status, number(&r, b"s", 302));
+    append(&mut status, b" Redirect");
+    let to = param(&r, b"to");
+    let mut fields: Vec<u8> = vec_new();
+    if to.len() > 0 {
+        append(&mut fields, b"location: ");
+        append(&mut fields, &to);
+        append(&mut fields, b"\r\n");
+    }
+    respond(&mut c, &status, &fields, body.len() as u64, &body);
+    true
+}
+
+/// /hops?n=K redirects to /hops?n=K-1 and at 0 answers 200.
+fn hops(c: &mut Conn, r: &Request) -> bool uses alloc, net, time {
+    let k = number(&r, b"n", 0);
+    if k == 0 {
+        respond(&mut c, b"200 OK", b"", 4, b"done");
+    } else {
+        let to = field(b"location: /hops?n=", k - 1);
+        respond(&mut c, b"302 Found", &to, 0, b"");
+    }
+    true
+}
+
+/// Stop in the middle of the exchange until the client gives up.
+fn stall(c: &mut Conn, r: &Request) -> bool uses alloc, net, time {
+    let writing = has(&r, b"at", b"write");
+    if writing {
+        // Without a read the client's sends block once the buffers are full.
+        let slept = os_sleep_ms(30000);
+        return false;
+    }
+    let body = has(&r, b"at", b"body");
+    let inside = has(&r, b"at", b"chunk");
+    if body { send(&mut c, b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n0123456789"); }
+    if inside { send(&mut c, b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\na\r\n01234"); }
+    drain(&mut c, 30000);
+    false
+}
+
+/// Close before the response is complete. at=empty sends nothing.
+fn truncated(c: &mut Conn, r: &Request) -> bool uses alloc, net, time {
+    let head = has(&r, b"at", b"head");
+    let body = has(&r, b"at", b"body");
+    let inside = has(&r, b"at", b"chunk");
+    let last = has(&r, b"at", b"lastchunk");
+    if head { send(&mut c, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n"); }
+    if body { send(&mut c, b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nabc"); }
+    if inside { send(&mut c, b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\na\r\n01234"); }
+    if last { send(&mut c, b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nabcde\r\n"); }
+    false
+}
+
+fn broken(c: &mut Conn, r: &Request, kind: &[u8], raw: &[u8]) uses alloc, net, time {
+    let mine = has(&r, b"k", &kind);
+    if mine { send(&mut c, &raw); }
+}
+
+/// /bad?k=KIND sends one malformed response.
+fn malformed(c: &mut Conn, r: &Request) -> bool uses alloc, net, time {
+    broken(&mut c, &r, b"status", b"HTTP/1.1 2x0 OK\r\ncontent-length: 0\r\n\r\n");
+    broken(&mut c, &r, b"version", b"HTTP/2.0 200 OK\r\ncontent-length: 0\r\n\r\n");
+    broken(&mut c, &r, b"garbage", b"garbage\r\n\r\n");
+    broken(&mut c, &r, b"fieldname", b"HTTP/1.1 200 OK\r\nbad field: x\r\ncontent-length: 0\r\n\r\n");
+    broken(&mut c, &r, b"fold", b"HTTP/1.1 200 OK\r\nx-a: a\r\n b\r\ncontent-length: 0\r\n\r\n");
+    broken(&mut c, &r, b"cl", b"HTTP/1.1 200 OK\r\ncontent-length: 1x\r\n\r\nab");
+    broken(&mut c, &r, b"dupcl", b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\ncontent-length: 4\r\n\r\nabcd");
+    broken(&mut c, &r, b"lf", b"HTTP/1.1 200 OK\ncontent-length: 0\n\n");
+    broken(&mut c, &r, b"nul", b"HTTP/1.1 200 OK\r\nx-a: a\x00b\r\ncontent-length: 0\r\n\r\n");
+    broken(&mut c, &r, b"chunksize", b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n");
+    broken(&mut c, &r, b"chunkcrlf", b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabcX\r\n0\r\n\r\n");
+    broken(&mut c, &r, b"te", b"HTTP/1.1 200 OK\r\ntransfer-encoding: gzip\r\n\r\nabc");
+    false
+}
+
+/// `count` response fields with content-length among them.
+fn many_fields(c: &mut Conn, count: u64) uses alloc, net, time {
+    let mut fields: Vec<u8> = vec_new();
+    for i in 1u64..count {
+        append(&mut fields, b"x-f");
+        append_number(&mut fields, i - 1);
+        append(&mut fields, b": v\r\n");
+    }
+    respond(&mut c, b"200 OK", &fields, 0, b"");
+}
+
+/// Answer a request. `leaves_body` tells whether its body is still unread.
+/// `index` is the number of earlier requests on the connection.
+pub fn answer(c: &mut Conn, r: &Request, index: u64) -> bool uses alloc, net, time {
+    let is_len = is_path(&r, b"/len");
+    if is_len { let kept = len(&mut c, &r); return kept; }
+    let is_slow = is_path(&r, b"/slow");
+    if is_slow {
+        let n = number(&r, b"n", 0);
+        let body = pattern(n as usize);
+        respond(&mut c, b"200 OK", b"", n, &body);
+        return true;
+    }
+    let is_echo = is_path(&r, b"/echo");
+    if is_echo { respond(&mut c, b"200 OK", b"content-type: text/plain\r\n", 4, b"echo"); return true; }
+    let is_chunked = is_path(&r, b"/chunked");
+    if is_chunked { let kept = chunked(&mut c, &r); return kept; }
+    let is_close = is_path(&r, b"/close");
+    if is_close {
+        let body = pattern(number(&r, b"n", 0) as usize);
+        send(&mut c, b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n");
+        send(&mut c, &body);
+        return false;
+    }
+    let is_status = is_path(&r, b"/status");
+    if is_status {
+        // Without content-length: a 204 or a 304 has no body.
+        let mut out: Vec<u8> = vec_new();
+        append(&mut out, b"HTTP/1.1 ");
+        let code = number(&r, b"s", 0);
+        append_number(&mut out, code);
+        append(&mut out, b" Status\r\n");
+        let shown = field(b"x-status: ", code);
+        append(&mut out, &shown);
+        append(&mut out, b"\r\n");
+        send(&mut c, &out);
+        return true;
+    }
+    let is_big = is_path(&r, b"/bighead");
+    if is_big {
+        let mut fields: Vec<u8> = vec_new();
+        let value = same_letters(number(&r, b"n", 0) as usize);
+        append(&mut fields, b"x-big: ");
+        append(&mut fields, &value);
+        append(&mut fields, b"\r\n");
+        respond(&mut c, b"200 OK", &fields, 0, b"");
+        return true;
+    }
+    let is_many = is_path(&r, b"/manyfields");
+    if is_many { many_fields(&mut c, number(&r, b"n", 1)); return true; }
+    let is_interim = is_path(&r, b"/interim");
+    if is_interim {
+        send(&mut c, b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nlink: </s.css>\r\n\r\n");
+        respond(&mut c, b"200 OK", b"", 2, b"ok");
+        return true;
+    }
+    let is_switch = is_path(&r, b"/switch");
+    if is_switch {
+        send(&mut c, b"HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\nconnection: upgrade\r\n\r\n");
+        return false;
+    }
+    let is_both = is_path(&r, b"/clte");
+    if is_both {
+        send(&mut c, b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+        return false;
+    }
+    let is_extra = is_path(&r, b"/extra");
+    // Five bytes after content-length 2: the connection must not be used again.
+    if is_extra { send(&mut c, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nokXYZ"); return true; }
+    let is_redirect = is_path(&r, b"/redirect");
+    if is_redirect { let kept = redirect(&mut c, &r, b""); return kept; }
+    let is_moved = is_path(&r, b"/redirectbody");
+    if is_moved { let kept = redirect(&mut c, &r, b"moved"); return kept; }
+    let is_hops = is_path(&r, b"/hops");
+    if is_hops { let kept = hops(&mut c, &r); return kept; }
+    let is_stall = is_path(&r, b"/stall");
+    if is_stall { let kept = stall(&mut c, &r); return kept; }
+    let is_trunc = is_path(&r, b"/trunc");
+    if is_trunc { let kept = truncated(&mut c, &r); return kept; }
+    let is_bad = is_path(&r, b"/bad");
+    if is_bad { let kept = malformed(&mut c, &r); return kept; }
+    let is_early = is_path(&r, b"/early");
+    if is_early {
+        // The body is still on its way.
+        respond(&mut c, b"413 Payload Too Large", b"connection: close\r\n", 4, b"nope");
+        linger(&mut c);
+        return false;
+    }
+    let is_after = is_path(&r, b"/closeafter");
+    // Closed without `connection: close`.
+    if is_after { respond(&mut c, b"200 OK", b"", 2, b"ok"); return false; }
+    let is_drop = is_path(&r, b"/dropnext");
+    if is_drop {
+        // The second request on the connection gets no answer.
+        if index > 0 { return false; }
+        respond(&mut c, b"200 OK", b"", 2, b"ok");
+        return true;
+    }
+    respond(&mut c, b"404 Not Found", b"", 0, b"");
+    true
+}
+
+/// The body stays unread on these paths.
+pub fn leaves_body(r: &Request) -> bool uses alloc {
+    let early = is_path(&r, b"/early");
+    let stalls = is_path(&r, b"/stall");
+    let writing = has(&r, b"at", b"write");
+    early || (stalls && writing)
+}

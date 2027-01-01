@@ -224,7 +224,7 @@ compares them. The library suites require local source packages.
 ### Library test tools in other languages
 
 Python, C and JavaScript under `libraries/` outside `studies/`, `REVIEW/`
-and `kasumi_*`. The count was 95 files at `924fb0a69` and is 29 now.
+and `kasumi_*`. The count was 95 files at `924fb0a69` and is 30 now.
 
 | Library | Removed | Current implementation | Kept, with the reason |
 | --- | --- | --- | --- |
@@ -254,6 +254,7 @@ and `kasumi_*`. The count was 95 files at `924fb0a69` and is 29 now.
 | `chrono` | `compare.py` | [compare.sh](../libraries/chrono/conformance/compare.sh) with a [Makoto reference](../libraries/chrono/conformance/reference) that transcribes chrono, and the expectations of chrono's tests | |
 | `websocket` | `client_peer.py`, `server_peer.py`, `wsref.py`, `node_interop.py` | [run.sh](../libraries/websocket/conformance/run.sh) with a [Makoto peer](../libraries/websocket/conformance/peer) that has its own framing, SHA-1 and Base64 | `node_client.mjs`, because the WebSocket client of Node shares no code with Makoto |
 | `flate2` | `compare.py` | [compare.sh](../libraries/flate2/conformance/compare.sh) with a [Makoto reference](../libraries/flate2/conformance/reference) that models zlib's deflater and CPython's `gzip` | |
+| `reqwest` | `matrix.py` | [run.sh](../libraries/reqwest/conformance/run.sh) with a [Makoto server](../libraries/reqwest/conformance/peer) and the name reference of `tokio`. Two TLS cases can fail because of the library, see its [notes](../libraries/reqwest/NOTES.md) | `node_server.js` and `python_server.py`, because they are HTTP servers that share no code with Makoto |
 
 ## Python tools in formal verification
 

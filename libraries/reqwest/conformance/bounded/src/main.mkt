@@ -1,0 +1,160 @@
+// Requests of many tasks, bounded by a semaphore of tokio.
+//
+//   reqwest_bounded URL TASKS COUNT BOUND
+//
+// TASKS tasks of a JoinSet send COUNT GET requests each through clones of one
+// plain client. A task holds a permit of a semaphore with BOUND permits during
+// a request. The self-hosted compiler refuses a `Permit` or a `Slot` outside
+// the module that declares it, so this needs a build by the native kamotsu.
+use std::task;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use rq_client::Client;
+use rq_error::RqError;
+use rq_request::Request;
+use rq_response::Response;
+
+const NEVER: u64 = 18446744073709551615;
+const MAX_TASKS: u64 = 256;
+const MAX_COUNT: u64 = 1000;
+const LIMIT: usize = 65536;
+
+/// Send one request. Return true for a response with status 200.
+fn fetch(c: &Client, link: &[u8], sem: &semaphore::Semaphore, out: &mut [u8]) -> bool
+    uses alloc, net, time, thread
+{
+    let made: Result<Request, RqError> = rq_request::request(b"GET", &link);
+    let req: Request = match made {
+        Ok(r) => r,
+        Err(_) => {
+            return false;
+        }
+    };
+    let got: Result<semaphore::Permit, wait::WaitError> = sem.acquire(1, NEVER);
+    match got {
+        Ok(permit) => {
+            let r: Result<Response, RqError> = rq_client::send(&c, &req, &mut out, NEVER);
+            let left: u64 = permit.release();
+            match r {
+                Ok(resp) => resp.status == 200,
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+fn worker(c: Client, link: Vec<u8>, count: u64, sem: semaphore::Semaphore, slot: joinset::Slot)
+    uses alloc, net, time, thread
+{
+    let mut out: Vec<u8> = rq_bytes::zeroed(LIMIT);
+    let mut good: u64 = 0;
+    for i in 0u64..count {
+        let fine: bool = fetch(&c, &link, &sem, &mut out);
+        good = if fine && good < MAX_COUNT { good + 1 } else { good };
+    }
+    let told: bool = slot.finish(good);
+}
+
+fn spawn(set: &joinset::JoinSet, c: Client, link: Vec<u8>, count: u64, sem: semaphore::Semaphore, slot: joinset::Slot) -> bool
+    uses alloc, net, thread, time
+{
+    let sid: u64 = slot.id();
+    let spawned: Result<Task<()>, AllocError> = task::spawn(move || worker(c, link, count, sem, slot));
+    match spawned {
+        Ok(t) => {
+            task_detach(t);
+            true
+        }
+        Err(_) => {
+            let told: bool = set.spawn_failed(sid);
+            false
+        }
+    }
+}
+
+/// Start one task in the slot with its own handles.
+fn start(set: &joinset::JoinSet, c: &Client, link: &[u8], count: u64, sem: &semaphore::Semaphore, slot: joinset::Slot) -> bool
+    uses alloc, net, thread, time
+{
+    let client: Option<Client> = c.clone();
+    let permits: Option<semaphore::Semaphore> = sem.clone();
+    match client {
+        Some(mine) => {
+            match permits {
+                Some(own) => {
+                    return spawn(&set, mine, rq_bytes::copy_of(&link), count, own, slot);
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    let told: bool = slot.finish(0);
+    false
+}
+
+/// Run all tasks and return how many requests succeeded.
+fn run(link: &[u8], tasks: u64, count: u64, bound: u64) -> Option<u64>
+    uses alloc, net, time, thread
+{
+    let made: Result<Client, RqError> = rq_client::plain_client(rq_client::default_config());
+    let c: Client = match made { Ok(x) => x, Err(_) => { return None; } };
+    let limited: Result<semaphore::Semaphore, wait::WaitError> = semaphore::new(bound);
+    let sem: semaphore::Semaphore = match limited { Ok(x) => x, Err(_) => { return None; } };
+    let joins: Result<joinset::JoinSet, wait::WaitError> = joinset::join_set(MAX_TASKS);
+    let set: joinset::JoinSet = match joins { Ok(x) => x, Err(_) => { return None; } };
+    for i in 0u64..tasks {
+        let room: Result<joinset::Slot, wait::WaitError> = set.admit(NEVER);
+        let slot: joinset::Slot = match room { Ok(x) => x, Err(_) => { return None; } };
+        let good: bool = start(&set, &c, &link, count, &sem, slot);
+        if !good {
+            return None;
+        }
+    }
+    let joined: Result<Vec<u64>, wait::WaitError> = set.join_all(NEVER);
+    let pairs: Vec<u64> = match joined { Ok(x) => x, Err(_) => { return None; } };
+    // The numbers are pairs of a slot and its value.
+    let mut total: u64 = 0;
+    for i in 0usize..pairs.len() {
+        if i % 2 == 1 {
+            total = if total <= MAX_TASKS * MAX_COUNT && pairs[i] <= MAX_COUNT { total + pairs[i] } else { total };
+        }
+    }
+    let closed: u64 = c.close_idle();
+    Some(total)
+}
+
+fn number(i: usize, maximum: u64) -> u64
+    uses env, alloc
+{
+    match argument(i, maximum) { Some(x) => x, None => 0 }
+}
+
+fn main() -> u8
+    uses io, env, alloc, net, time, thread
+{
+    let link: Vec<u8> = match path_argument(1) { Some(x) => x, None => vec_new() };
+    let tasks: u64 = number(2, MAX_TASKS);
+    let count: u64 = number(3, MAX_COUNT);
+    let bound: u64 = number(4, MAX_TASKS);
+    if link.len() == 0 || tasks == 0 || count == 0 || bound == 0 {
+        print_str("usage: reqwest_bounded URL TASKS COUNT BOUND");
+        println();
+        return 2;
+    }
+    let done: Option<u64> = run(&link, tasks, count, bound);
+    match done {
+        Some(total) => {
+            print_str("ok ");
+            print_uint(total);
+            println();
+            0
+        }
+        None => {
+            print_str("failed");
+            println();
+            1
+        }
+    }
+}

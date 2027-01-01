@@ -1,0 +1,403 @@
+// The HTTP/1.1 server for reqwest's conformance run. It uses only the standard
+// library and listens only on 127.0.0.1.
+//
+//   reqwest_peer port
+//       print a free port
+//   reqwest_peer serve PORT CONTROL [CERT KEY [CLIENT_CA]]
+//       answer requests on PORT, over TLS 1.3 with a certificate. With
+//       CLIENT_CA the client must show a certificate too. One word on the port
+//       CONTROL asks for what the server has seen
+//   reqwest_peer hold PORT
+//       accept connections and never answer
+//   reqwest_peer early PORT CERT KEY COUNT [close]
+//       answer COUNT TLS connections with 408 before the request comes, with
+//       `connection: close` if told. Then read each until the client closes it
+//       and print how many bytes came
+//   reqwest_peer ask CONTROL seen|counters|watch|rest
+//       print the requests since the last `seen`, or the counters. `watch`
+//       looks for a second request on a connection until `rest`
+//   reqwest_peer fnv N
+//       print the 32-bit FNV-1a hash of N letters a to z, repeated
+//   reqwest_peer clock
+//       print the milliseconds of the steady clock
+//   reqwest_peer drops
+//       succeed when a connect to 127.0.0.2 gets no answer
+mod app;
+mod conn;
+mod request;
+mod state;
+use conn::after;
+use state::State;
+use state::Text;
+use state::begin;
+use state::finish;
+use state::opened;
+use state::overlapped;
+use state::watch;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::task;
+
+const NEVER: u64 = 18446744073709551615;
+
+/// What a task needs for one connection.
+struct Job {
+    h: i64,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    roots: Vec<u8>,
+}
+
+/// Upgrade the connection. A failed handshake has closed it.
+fn secure(job: &Job) -> bool uses net, time {
+    let until = after(30000);
+    if job.cert.len() == 0 { return true; }
+    let status = if job.roots.len() > 0 {
+        os_tls_server(job.h, &job.roots, &job.cert, &job.key, b"", until)
+    } else {
+        os_tls_server_no_client_auth(job.h, &job.cert, &job.key, b"", until)
+    };
+    status == 0
+}
+
+/// Read one request and answer it. Return whether the connection stays open.
+fn exchange(cell: &Shared<Mutex<State>>, c: &mut conn::Conn, index: u64) -> bool uses alloc, net, time, thread {
+    let mut head: Vec<u8> = vec_new();
+    let ended = conn::head(&mut c, &mut head);
+    if !ended { return false; }
+    let mut r = request::parse(&head);
+    // A malformed request line ends the connection.
+    let whole = request::whole(&r);
+    if !whole { return false; }
+    let watching: bool = cell.with_lock(|s: &mut State| begin(&mut s));
+    let unread = app::leaves_body(&r);
+    if !unread {
+        let size = request::length(&r);
+        let mut body: Vec<u8> = vec_new();
+        conn::body(&mut c, size, &mut body);
+        let empty = mem_replace(&mut r.body, body);
+    }
+    state::log_request(&cell, &r);
+    let slow = request::is_path(&r, b"/slow");
+    if slow {
+        let ms = request::number(&r, b"ms", 5);
+        let slept = os_sleep_ms(ms as u32);
+        if watching {
+            let another = conn::more(&mut c);
+            if another {
+                let count: u64 = cell.with_lock(|s: &mut State| overlapped(&mut s));
+            }
+        }
+    }
+    // Before the answer: the client may send its next request, on another
+    // connection, as soon as it has this one.
+    let left: u64 = cell.with_lock(|s: &mut State| finish(&mut s));
+    let open = app::answer(&mut c, &r, index);
+    open
+}
+
+fn serve(cell: Shared<Mutex<State>>, job: Job) uses alloc, net, time, thread {
+    let ready = secure(&job);
+    if !ready { return; }
+    let mut c = conn::conn(job.h);
+    let mut index: u64 = 0;
+    let mut open = true;
+    while open {
+        open = exchange(&cell, &mut c, index);
+        index += 1;
+    }
+    let closed = os_net_close(c.h);
+}
+
+fn copy(data: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    conn::append(&mut out, &data);
+    return out;
+}
+
+fn start(cell: Shared<Mutex<State>>, job: Job) -> bool uses alloc, net, time, thread {
+    let started: Result<Task<()>, AllocError> = task::spawn(move || serve(cell, job));
+    match started {
+        Ok(t) => {
+            task_detach(t);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn reply(cell: &Shared<Mutex<State>>, word: &[u8]) -> Text uses alloc, thread {
+    let log = std::bytes::equal(&word, b"seen\n");
+    if log {
+        let all = state::take_log(&cell);
+        return all;
+    }
+    let look = std::bytes::equal(&word, b"watch\n");
+    let rest = std::bytes::equal(&word, b"rest\n");
+    if look || rest {
+        let on: bool = cell.with_lock(|s: &mut State| watch(&mut s, look));
+    }
+    let numbers = state::numbers(&cell);
+    return numbers;
+}
+
+/// Answer the control port `job.h`, one connection after another.
+fn control(cell: Shared<Mutex<State>>, job: Job) uses alloc, net, time, thread {
+    while true {
+        let h = os_accept(job.h, NEVER);
+        if h < 0 { return; }
+        let mut c = conn::conn(h);
+        let mut word: Vec<u8> = vec_new();
+        let named = conn::line(&mut c, &mut word);
+        if named {
+            let text = reply(&cell, &word);
+            conn::send(&mut c, &text.data);
+        }
+        let closed = os_net_close(h);
+    }
+}
+
+fn start_control(cell: Shared<Mutex<State>>, job: Job) -> bool uses alloc, net, time, thread {
+    let started: Result<Task<()>, AllocError> = task::spawn(move || control(cell, job));
+    match started {
+        Ok(t) => {
+            task_detach(t);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Serve one accepted connection in a task of its own.
+fn take(cell: &Shared<Mutex<State>>, h: i64, cert: &[u8], key: &[u8], roots: &[u8]) -> bool uses alloc, net, time, thread {
+    let number: u64 = cell.with_lock(|s: &mut State| opened(&mut s));
+    let own_cert = copy(&cert);
+    let own_key = copy(&key);
+    let own_roots = copy(&roots);
+    let job: Job = Job { h: h, cert: own_cert, key: own_key, roots: own_roots };
+    let mine: Shared<Mutex<State>> = shared_clone(&cell);
+    let started: bool = start(mine, job);
+    started
+}
+
+fn accept_all(cell: &Shared<Mutex<State>>, l: i64, cert: &[u8], key: &[u8], roots: &[u8]) uses alloc, net, time, thread {
+    while true {
+        let h = os_accept(l, NEVER);
+        if h < 0 {
+            // All handles are in use for a moment.
+            let slept = os_sleep_ms(5);
+            continue;
+        }
+        let started = take(&cell, h, &cert, &key, &roots);
+        if !started { let closed = os_net_close(h); }
+    }
+}
+
+fn port_argument(i: usize) -> Option<u16> uses env {
+    let n = argument(i, 65535)?;
+    if n == 0 { return None; }
+    Some(n as u16)
+}
+
+/// Whether the program has the argument `i`.
+fn given(i: usize) -> bool uses env {
+    let mut path = [0u8; 4096];
+    // Only a missing argument gives -ENOENT.
+    let n = os_arg(i, &mut path);
+    n != -2
+}
+
+fn server() -> Option<bool> uses io, env, fs, alloc, net, time, thread {
+    let port = port_argument(2)?;
+    let asked = port_argument(3)?;
+    let mut cert: Vec<u8> = vec_new();
+    let mut key: Vec<u8> = vec_new();
+    let mut roots: Vec<u8> = vec_new();
+    let secured = given(4);
+    if secured {
+        let a = read_argument(4, 65536)?;
+        conn::append(&mut cert, &a);
+        let b = read_argument(5, 65536)?;
+        conn::append(&mut key, &b);
+    }
+    let mutual = given(6);
+    if mutual {
+        let c = read_argument(6, 65536)?;
+        conn::append(&mut roots, &c);
+    }
+    let l = os_listen(b"127.0.0.1", 9, port, 256);
+    let ask = os_listen(b"127.0.0.1", 9, asked, 16);
+    if l < 0 || ask < 0 { return Some(false); }
+    let fresh: State = state::state();
+    let made: Option<Shared<Mutex<State>>> = shared_try_new(Mutex::new(fresh));
+    let cell: Shared<Mutex<State>> = match made {
+        Some(c) => c,
+        None => { return Some(false); }
+    };
+    let mine: Shared<Mutex<State>> = shared_clone(&cell);
+    // A task takes a shared cell and one record that owns a value.
+    let port = Job { h: ask, cert: vec_new(), key: vec_new(), roots: vec_new() };
+    let started = start_control(mine, port);
+    if !started { return Some(false); }
+    accept_all(&cell, l, &cert, &key, &roots);
+    Some(true)
+}
+
+fn hold() -> Option<bool> uses env, net, time {
+    let port = port_argument(2)?;
+    let l = os_listen(b"127.0.0.1", 9, port, 8);
+    if l < 0 { return Some(false); }
+    while true {
+        let h = os_accept(l, NEVER);
+        if h < 0 { let slept = os_sleep_ms(5); }
+    }
+    Some(true)
+}
+
+/// Read to the end of the stream and return the number of bytes.
+fn received(h: i64) -> u64 uses net, time {
+    let until = after(60000);
+    let mut piece = [0u8; 65535];
+    let mut total: u64 = 0;
+    let mut open = true;
+    while open {
+        let n = os_recv(h, &mut piece, 0, 65535, until);
+        open = n > 0;
+        if open { total += n as u64; }
+    }
+    total
+}
+
+/// Connections without a complete handshake do not count.
+fn early() -> Option<bool> uses io, env, fs, alloc, net, time {
+    let port = port_argument(2)?;
+    let cert = read_argument(3, 65536)?;
+    let key = read_argument(4, 65536)?;
+    let count = argument(5, 1000)?;
+    let told = given(6);
+    if told {
+        let word = path_argument(6)?;
+        let right = is(&word, b"close");
+        if !right { return None; }
+    }
+    let mut answer: Vec<u8> = vec_new();
+    conn::append(&mut answer, b"HTTP/1.1 408 Request Timeout\r\ncontent-length: 5\r\n");
+    if told { conn::append(&mut answer, b"connection: close\r\n"); }
+    conn::append(&mut answer, b"\r\nearly");
+    let l = os_listen(b"127.0.0.1", 9, port, 8);
+    if l < 0 { return Some(false); }
+    let mut done: u64 = 0;
+    while done < count {
+        let h = os_accept(l, NEVER);
+        if h < 0 { return Some(false); }
+        let own_cert = copy(&cert);
+        let own_key = copy(&key);
+        let job: Job = Job { h: h, cert: own_cert, key: own_key, roots: vec_new() };
+        let secured = secure(&job);
+        if secured {
+            let mut c = conn::conn(h);
+            conn::send(&mut c, &answer);
+            // The connection stays open until the client closes it. NOTES.md says
+            // what happens when the server closes at once.
+            let finished = os_shutdown(h, 1);
+            print_uint(received(h));
+            println();
+            let closed = os_net_close(h);
+            done += 1;
+        }
+    }
+    Some(true)
+}
+
+fn ask() -> Option<bool> uses io, env, alloc, net, time {
+    let port = port_argument(2)?;
+    let word = path_argument(3)?;
+    let h = os_connect(b"127.0.0.1", 9, port, 5000);
+    if h < 0 { return Some(false); }
+    let mut c = conn::conn(h);
+    conn::send(&mut c, &word);
+    conn::send(&mut c, b"\n");
+    let mut text: Vec<u8> = vec_new();
+    conn::body(&mut c, 4194304, &mut text);
+    print_bytes(&text);
+    let closed = os_net_close(h);
+    Some(true)
+}
+
+fn free_port() -> Option<bool> uses io, net {
+    let h = os_listen(b"127.0.0.1", 9, 0, 1);
+    if h < 0 { return None; }
+    let port = os_local_port(h);
+    let closed = os_net_close(h);
+    if port <= 0 { return None; }
+    print_int(port);
+    println();
+    Some(true)
+}
+
+fn hash() -> Option<bool> uses io, env {
+    let n = argument(2, 100000000)?;
+    let mut h: u32 = 2166136261;
+    for i in 0u64..n { h = (h ^ (((i % 26) as u32) + 97)) *% 16777619; }
+    print_uint(h as u64);
+    println();
+    Some(true)
+}
+
+fn clock() -> Option<bool> uses io, time {
+    print_int(os_steady_ms());
+    println();
+    Some(true)
+}
+
+/// macOS routes 127.0.0.0/8 to lo0 and answers only for 127.0.0.1, so a
+/// connect to another address of it is never answered.
+fn drops() -> Option<bool> uses net {
+    let h = os_connect(b"127.0.0.2", 9, 9, 300);
+    if h >= 0 { let closed = os_net_close(h); }
+    Some(h == -60 || h == -110)
+}
+
+fn is(word: &[u8], want: &[u8]) -> bool {
+    let same = std::bytes::equal(&word, &want);
+    same
+}
+
+fn run() -> Option<bool> uses io, env, fs, alloc, net, time, thread {
+    let command = path_argument(1)?;
+    let ports = is(&command, b"port");
+    if ports { return free_port(); }
+    let serving = is(&command, b"serve");
+    if serving { return server(); }
+    let holding = is(&command, b"hold");
+    if holding { return hold(); }
+    let hasty = is(&command, b"early");
+    if hasty { return early(); }
+    let asking = is(&command, b"ask");
+    if asking { return ask(); }
+    let hashing = is(&command, b"fnv");
+    if hashing { return hash(); }
+    let ticking = is(&command, b"clock");
+    if ticking { return clock(); }
+    let dropping = is(&command, b"drops");
+    if dropping { return drops(); }
+    None
+}
+
+fn main() -> u8 uses io, env, fs, alloc, net, time, thread {
+    let done = run();
+    match done {
+        Some(good) => { return if good { 0 } else { 1 }; }
+        None => {}
+    }
+    print_str("usage: reqwest_peer port\n");
+    print_str("       reqwest_peer serve PORT CONTROL [CERT KEY [CLIENT_CA]]\n");
+    print_str("       reqwest_peer hold PORT\n");
+    print_str("       reqwest_peer early PORT CERT KEY COUNT [close]\n");
+    print_str("       reqwest_peer ask CONTROL seen|counters|watch|rest\n");
+    print_str("       reqwest_peer fnv N\n");
+    print_str("       reqwest_peer clock\n");
+    print_str("       reqwest_peer drops\n");
+    2
+}

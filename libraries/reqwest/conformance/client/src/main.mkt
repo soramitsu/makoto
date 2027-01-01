@@ -1,7 +1,7 @@
 // Loopback conformance driver for the reqwest library.
 //
 //   rqc MODE URL METHOD CA CERT KEY LIMIT TIMEOUT_MS BODY_KIND BODY_BYTES
-//       REDIRECTS COUNT GAP_MS TASKS BEARER HEADER CONNECT_TIMEOUT_MS EXTRA SEM
+//       REDIRECTS COUNT GAP_MS TASKS BEARER HEADER CONNECT_TIMEOUT_MS EXTRA
 //       PROFILE IDLE_TIMEOUT_MS ALT_URL
 //   rqc names DER_FILE HOST        tokio tls_names::leaf_dns_verdict (the check
 //                                  reqwest runs after a handshake to a DNS name)
@@ -17,8 +17,8 @@
 //
 // MODE `one` sends COUNT requests one after another on one client, sleeping
 // GAP_MS between them; MODE `conc` starts TASKS tasks that each send COUNT
-// requests through clones of one client, at most SEM sends at once (0: no
-// semaphore). CA is a PEM file of trust roots (an empty file is refused by
+// requests through clones of one client (bounded/ does it with a semaphore).
+// CA is a PEM file of trust roots (an empty file is refused by
 // `tls_config`), or `-` for a plain-http client (`plain_client`); CERT and KEY
 // are PEM files or `-`. PROFILE is `-` (the default configuration with
 // TIMEOUT_MS, CONNECT_TIMEOUT_MS and REDIRECTS) or the name of an
@@ -30,6 +30,7 @@
 // is none, raw, json or form, with BODY_BYTES bytes of `a`..`z`. BEARER is a
 // token or `-`. HEADER is a response field name to print or `-`. EXTRA is a
 // request field `name:value` or `-`. Every outcome is one line on stdout.
+// MODE `one` adds `time I MS`, how long request I took once its body was made.
 
 use std::task;
 use rq_error::Kind;
@@ -44,6 +45,8 @@ use rq_client::PoolStats;
 const NEVER: u64 = 18446744073709551615;
 const MAX_COUNT: u64 = 10000;
 const MAX_TASKS: u64 = 256;
+/// How often MODE `conc` looks, every 5 ms, whether its tasks are done.
+const MAX_WAITS: u64 = 720000;
 const MAX_BODY: u64 = 67108864;
 
 fn arg_bytes(i: usize) -> Vec<u8>
@@ -332,6 +335,8 @@ struct Plan {
     bearer: Vec<u8>,
     extra: Vec<u8>,
     limit: usize,
+    /// The requests of one task in MODE `conc`.
+    count: u64,
 }
 
 fn copy(b: &[u8]) -> Vec<u8>
@@ -345,14 +350,14 @@ fn copy(b: &[u8]) -> Vec<u8>
 fn copy_plan(p: &Plan) -> Plan
     uses alloc
 {
+    let method: Vec<u8> = copy(&p.method);
+    let link: Vec<u8> = copy(&p.link);
+    let kind: Vec<u8> = copy(&p.kind);
+    let bearer: Vec<u8> = copy(&p.bearer);
+    let extra: Vec<u8> = copy(&p.extra);
     Plan {
-        method: copy(&p.method),
-        link: copy(&p.link),
-        kind: copy(&p.kind),
-        body_bytes: p.body_bytes,
-        bearer: copy(&p.bearer),
-        extra: copy(&p.extra),
-        limit: p.limit,
+        method: method, link: link, kind: kind, body_bytes: p.body_bytes, bearer: bearer, extra: extra,
+        limit: p.limit, count: p.count,
     }
 }
 
@@ -424,7 +429,8 @@ fn build(p: &Plan) -> Result<Request, RqError>
     Ok(req)
 }
 
-fn send_once(c: &Client, p: &Plan, out: &mut [u8]) -> Result<Response, RqError>
+/// `began` is set to the clock when the request is ready to be sent.
+fn send_once(c: &Client, p: &Plan, out: &mut [u8], began: &mut i64) -> Result<Response, RqError>
     uses alloc, net, time, thread
 {
     let made: Result<Request, RqError> = build(&p);
@@ -434,8 +440,18 @@ fn send_once(c: &Client, p: &Plan, out: &mut [u8]) -> Result<Response, RqError>
             return Err(e);
         }
     };
+    began = os_steady_ms();
     let r: Result<Response, RqError> = rq_client::send(&c, &req, &mut out, NEVER);
     r
+}
+
+fn send_turn(c: &Client, p: &Plan, alt: &Plan, other: bool, out: &mut [u8], began: &mut i64) -> Result<Response, RqError>
+    uses alloc, net, time, thread
+{
+    if other {
+        return send_once(&c, &alt, &mut out, &mut began);
+    }
+    send_once(&c, &p, &mut out, &mut began)
 }
 
 fn run_one(c: &Client, p: &Plan, alt: &Plan, use_alt: bool, count: u64, gap_ms: u64, header: &[u8]) -> u8
@@ -454,11 +470,9 @@ fn run_one(c: &Client, p: &Plan, alt: &Plan, use_alt: bool, count: u64, gap_ms: 
         if i > 0 && gap_ms > 0 && gap_ms <= 600000 {
             let s: i64 = os_sleep_ms(gap_ms as u32);
         }
-        let r: Result<Response, RqError> = if use_alt && i % 2 == 1 {
-            send_once(&c, &alt, &mut out)
-        } else {
-            send_once(&c, &p, &mut out)
-        };
+        let mut began: i64 = 0;
+        let r: Result<Response, RqError> = send_turn(&c, &p, &alt, use_alt && i % 2 == 1, &mut out, &mut began);
+        let ended: i64 = os_steady_ms();
         match r {
             Ok(resp) => {
                 print_response(i, &resp, &out, &header);
@@ -466,6 +480,13 @@ fn run_one(c: &Client, p: &Plan, alt: &Plan, use_alt: bool, count: u64, gap_ms: 
             Err(e) => {
                 print_error(i, e);
             }
+        }
+        if began > 0 && ended >= began {
+            print_str("time ");
+            print_uint(i);
+            print_str(" ");
+            print_uint((ended - began) as u64);
+            println();
         }
         i = i + 1;
     }
@@ -482,36 +503,59 @@ fn encode(ok: u64, err: u64, kind: u64, status: i64) -> u64 {
     o + e * 65536 + k * 4294967296 + s * 1099511627776
 }
 
-/// One send, holding a permit of `sem` (when there is one) around it.
-fn send_guarded(c: &Client, p: &Plan, out: &mut [u8], sem: &Option<semaphore::Semaphore>) -> Result<Response, RqError>
-    uses alloc, net, time, thread
-{
-    match sem {
-        None => {}
-        Some(s) => {
-            let got: Result<semaphore::Permit, wait::WaitError> = s.acquire(1, NEVER);
-            match got {
-                Ok(permit) => {
-                    let r1: Result<Response, RqError> = send_once(&c, &p, &mut out);
-                    let left: u64 = permit.release();
-                    return r1;
-                }
-                Err(_) => {
-                    return Err(rq_error::codec_failure(Kind::Io, 0, -1, false));
-                }
-            }
-        }
-    }
-    send_once(&c, &p, &mut out)
+/// What the tasks of MODE `conc` share.
+struct Board {
+    /// The requests of each task, and how many tasks have taken theirs.
+    plans: Vec<Plan>,
+    taken: usize,
+    outcomes: Vec<u64>,
 }
 
-fn worker(c: Client, p: Plan, count: u64, sem: Option<semaphore::Semaphore>, slot: joinset::Slot)
+fn no_plan() -> Plan {
+    Plan {
+        method: vec_new(), link: vec_new(), kind: vec_new(), body_bytes: 0, bearer: vec_new(), extra: vec_new(),
+        limit: 0, count: 0,
+    }
+}
+
+fn claim(b: &mut Board) -> Plan
+    uses alloc
+{
+    let i: usize = b.taken;
+    if i >= b.plans.len() {
+        return no_plan();
+    }
+    b.taken = i + 1;
+    let plan: Plan = mem_replace(&mut b.plans[i], no_plan());
+    return plan;
+}
+
+/// The board has room for the outcome of every task.
+fn note(b: &mut Board, outcome: u64) -> usize
+    uses alloc
+{
+    if b.outcomes.len() < vec_capacity(&b.outcomes) {
+        vec_push(&mut b.outcomes, outcome);
+    }
+    b.outcomes.len()
+}
+
+fn noted(b: &mut Board) -> usize {
+    b.outcomes.len()
+}
+
+fn outcome_at(b: &mut Board, i: usize) -> u64 {
+    if i < b.outcomes.len() { b.outcomes[i] } else { 0 }
+}
+
+/// Send all requests of a task and return their encoded outcome.
+fn send_all(c: &Client, p: &Plan) -> u64
     uses alloc, net, time, thread
 {
+    let count: u64 = p.count;
     let mut out: Vec<u8> = rq_bytes::zeroed(p.limit);
     if out.len() != p.limit {
-        let f: bool = slot.finish(encode(0, count, 9, 12));
-        return;
+        return encode(0, count, 9, 12);
     }
     let mut ok: u64 = 0;
     let mut err: u64 = 0;
@@ -522,7 +566,8 @@ fn worker(c: Client, p: Plan, count: u64, sem: Option<semaphore::Semaphore>, slo
         invariant ok + err == i && i <= MAX_COUNT
         decreases count - i
     {
-        let r: Result<Response, RqError> = send_guarded(&c, &p, &mut out, &sem);
+        let mut began: i64 = 0;
+        let r: Result<Response, RqError> = send_once(&c, &p, &mut out, &mut began);
         match r {
             Ok(resp) => {
                 if resp.status == 200 {
@@ -545,101 +590,113 @@ fn worker(c: Client, p: Plan, count: u64, sem: Option<semaphore::Semaphore>, slo
         }
         i = i + 1;
     }
-    let f: bool = slot.finish(encode(ok, err, first_kind, first_status));
+    encode(ok, err, first_kind, first_status)
 }
 
-fn start(set: &joinset::JoinSet, c: Client, p: Plan, count: u64, sem: Option<semaphore::Semaphore>, slot: joinset::Slot) -> bool
+fn worker(cell: Shared<Mutex<Board>>, c: Client)
+    uses alloc, net, time, thread
+{
+    let p: Plan = cell.with_lock(|b: &mut Board| claim(&mut b));
+    let outcome: u64 = send_all(&c, &p);
+    let n: usize = cell.with_lock(|b: &mut Board| note(&mut b, outcome));
+}
+
+fn start_worker(cell: Shared<Mutex<Board>>, c: Client) -> bool
     uses alloc, net, thread, time
 {
-    let sid: u64 = slot.id();
-    let spawned: Result<Task<()>, AllocError> = task::spawn(move || worker(c, p, count, sem, slot));
+    let spawned: Result<Task<()>, AllocError> = task::spawn(move || worker(cell, c));
     match spawned {
         Ok(t) => {
             task_detach(t);
             true
         }
-        Err(_) => {
-            let f: bool = set.spawn_failed(sid);
-            false
-        }
+        Err(_) => false,
     }
 }
 
-fn sem_clone(sem: &Option<semaphore::Semaphore>) -> Option<semaphore::Semaphore> {
-    match sem {
+/// Start a task with its own handle of the client.
+fn launch(cell: &Shared<Mutex<Board>>, c: &Client) -> bool
+    uses alloc, net, thread, time
+{
+    let got: Option<Client> = c.clone();
+    match got {
+        Some(x) => {
+            let mine: Shared<Mutex<Board>> = shared_clone(&cell);
+            let good: bool = start_worker(mine, x);
+            return good;
+        }
         None => {}
-        Some(s) => {
-            return s.clone();
-        }
     }
-    None
+    false
 }
 
-fn run_conc(c: &Client, p: &Plan, tasks: u64, count: u64, sem_bound: u64) -> u8
+fn run_conc(c: &Client, p: &Plan, tasks: u64) -> u8
     uses io, alloc, net, time, thread
 {
-    let smade: Result<joinset::JoinSet, wait::WaitError> = joinset::join_set(MAX_TASKS);
-    let set: joinset::JoinSet = match smade {
-        Ok(s) => s,
-        Err(_) => {
-            return 2;
+    if tasks > MAX_TASKS {
+        return 2;
+    }
+    let mut outcomes: Vec<u64> = vec_new();
+    let mut plans: Vec<Plan> = vec_new();
+    let outcome_room: bool = vec_try_reserve(&mut outcomes, MAX_TASKS as usize);
+    let plan_room: bool = vec_try_reserve(&mut plans, MAX_TASKS as usize);
+    if !outcome_room || !plan_room {
+        return 2;
+    }
+    let mut k: u64 = 0;
+    while k < tasks
+        decreases tasks - k
+    {
+        if plans.len() < vec_capacity(&plans) {
+            vec_push(&mut plans, copy_plan(&p));
         }
-    };
-    let sem: Option<semaphore::Semaphore> = if sem_bound == 0 {
-        None
-    } else {
-        let m: Result<semaphore::Semaphore, wait::WaitError> = semaphore::new(sem_bound);
-        match m {
-            Ok(s) => Some(s),
-            Err(_) => None,
+        k = k + 1;
+    }
+    let board: Board = Board { plans: plans, taken: 0, outcomes: outcomes };
+    let made: Option<Shared<Mutex<Board>>> = shared_try_new(Mutex::new(board));
+    let cell: Shared<Mutex<Board>> = match made {
+        Some(x) => x,
+        None => {
+            return 2;
         }
     };
     let mut started: u64 = 0;
     let mut failed: u64 = 0;
-    while started < tasks && tasks <= MAX_TASKS
+    while started < tasks
         invariant started <= MAX_TASKS && failed <= started
         decreases tasks - started
     {
-        let slot_got: Result<joinset::Slot, wait::WaitError> = set.admit(NEVER);
-        let slot: joinset::Slot = match slot_got {
-            Ok(s) => s,
-            Err(_) => {
-                break;
-            }
-        };
-        let cl: Option<Client> = c.clone();
-        match cl {
-            Some(cc) => {
-                let s2: Option<semaphore::Semaphore> = sem_clone(&sem);
-                let ok: bool = start(&set, cc, copy_plan(&p), count, s2, slot);
-                if !ok {
-                    failed = failed + 1;
-                }
-            }
-            None => {
-                let f: bool = slot.finish(encode(0, count, 1, 0));
-            }
+        let good: bool = launch(&cell, &c);
+        if !good {
+            failed = failed + 1;
         }
         started = started + 1;
     }
-    let joined: Result<Vec<u64>, wait::WaitError> = set.join_all(NEVER);
-    let pairs: Vec<u64> = match joined {
-        Ok(v) => v,
-        Err(_) => {
-            print_str("join failed");
-            println();
-            return 2;
-        }
-    };
-    let n: usize = pairs.len();
+    let running: usize = (started - failed) as usize;
+    let mut done: usize = 0;
+    let mut waits: u64 = 0;
+    while done < running && waits < MAX_WAITS
+        invariant waits <= MAX_WAITS
+        decreases MAX_WAITS - waits
+    {
+        let s: i64 = os_sleep_ms(5);
+        let now: usize = cell.with_lock(|b: &mut Board| noted(&mut b));
+        done = now;
+        waits = waits + 1;
+    }
+    if done != running {
+        print_str("join failed");
+        println();
+        return 2;
+    }
     let mut ok: u64 = 0;
     let mut err: u64 = 0;
-    let mut i: usize = 1;
-    while i < n
-        invariant i >= 1 && ok <= 1000000000000 && err <= 1000000000000
-        decreases n - i
+    let mut i: usize = 0;
+    while i < done
+        invariant i <= done && ok <= 1000000000000 && err <= 1000000000000
+        decreases done - i
     {
-        let v: u64 = pairs[i];
+        let v: u64 = cell.with_lock(|b: &mut Board| outcome_at(&mut b, i));
         let o: u64 = v % 65536;
         let e: u64 = (v / 65536) % 65536;
         ok = if ok + o <= 1000000000000 { ok + o } else { 1000000000000 };
@@ -651,10 +708,7 @@ fn run_conc(c: &Client, p: &Plan, tasks: u64, count: u64, sem_bound: u64) -> u8
             print_uint(v / 1099511627776);
             println();
         }
-        if n - i < 2 {
-            break;
-        }
-        i = i + 2;
+        i = i + 1;
     }
     print_str("conc tasks ");
     print_uint(started);
@@ -834,6 +888,43 @@ fn run_rawtls() -> u8
     0
 }
 
+/// What one run of the driver sends.
+struct Job {
+    conc: bool,
+    plan: Plan,
+    alt: Plan,
+    use_alt: bool,
+    count: u64,
+    gap_ms: u64,
+    tasks: u64,
+    header: Vec<u8>,
+}
+
+/// Send the requests, print the counters of the pool and close it.
+fn run_job(c: &Client, j: &Job) -> u8
+    uses io, alloc, net, time, thread
+{
+    let mut code: u8 = 0;
+    if j.conc {
+        code = run_conc(&c, &j.plan, j.tasks);
+    } else {
+        code = run_one(&c, &j.plan, &j.alt, j.use_alt, j.count, j.gap_ms, &j.header);
+    }
+    let st: PoolStats = c.stats();
+    print_stats(st);
+    let closed: u64 = c.close_idle();
+    code
+}
+
+fn roots_and_key(mutual: bool, ca: &[u8], cert: &[u8], key: &[u8]) -> Result<TlsConfig, RqError>
+    uses alloc
+{
+    if mutual {
+        return rq_tls::mtls_config(&ca, &cert, &key);
+    }
+    rq_tls::tls_config(&ca, &cert, &key)
+}
+
 partial fn main() -> u8
     uses io, env, fs, alloc, net, time, thread
 {
@@ -864,13 +955,12 @@ partial fn main() -> u8
     let header: Vec<u8> = arg_bytes(16);
     let connect_ms: u64 = arg_number(17);
     let extra: Vec<u8> = arg_bytes(18);
-    let sem_bound: u64 = arg_number(19);
     if limit > MAX_BODY || body_bytes > MAX_BODY || count > MAX_COUNT || tasks > MAX_TASKS || redirects > 100 {
         print_str("argument out of range");
         println();
         return 2;
     }
-    let profile: Vec<u8> = arg_bytes(20);
+    let profile: Vec<u8> = arg_bytes(19);
     let mut cfg: ClientConfig = rq_client::default_config();
     cfg.timeout_ms = timeout_ms;
     cfg.connect_timeout_ms = connect_ms;
@@ -889,36 +979,10 @@ partial fn main() -> u8
             }
         }
     }
-    let idle_ms: u64 = arg_number(21);
+    let idle_ms: u64 = arg_number(20);
     if idle_ms > 0 {
         cfg.idle_timeout_ms = idle_ms;
     }
-    let plain: bool = same(&ca_path, b"-");
-    let cmade: Result<Client, RqError> = if plain {
-        rq_client::plain_client(cfg)
-    } else {
-        let tmade: Result<TlsConfig, RqError> = if named && same(&profile, b"gateway_mtls") {
-            rq_tls::mtls_config(&ca, &cert, &key)
-        } else {
-            rq_tls::tls_config(&ca, &cert, &key)
-        };
-        match tmade {
-            Ok(t) => rq_client::client(cfg, t),
-            Err(e) => {
-                print_str("config ");
-                print_error(0, e);
-                return 2;
-            }
-        }
-    };
-    let c: Client = match cmade {
-        Ok(c) => c,
-        Err(e) => {
-            print_str("client ");
-            print_error(0, e);
-            return 2;
-        }
-    };
     let p: Plan = Plan {
         method: method,
         link: link,
@@ -927,20 +991,51 @@ partial fn main() -> u8
         bearer: bearer,
         extra: extra,
         limit: limit as usize,
+        count: count,
     };
-    let alt_link: Vec<u8> = arg_bytes(22);
+    let alt_link: Vec<u8> = arg_bytes(21);
     let use_alt: bool = alt_link.len() > 0 && !same(&alt_link, b"-");
     let mut alt: Plan = copy_plan(&p);
     if use_alt {
-        alt.link = alt_link;
+        let before: Vec<u8> = mem_replace(&mut alt.link, alt_link);
     }
-    let code: u8 = if same(&mode, b"conc") {
-        run_conc(&c, &p, tasks, count, sem_bound)
-    } else {
-        run_one(&c, &p, &alt, use_alt, count, gap_ms, &header)
+    let conc: bool = same(&mode, b"conc");
+    let job: Job = Job {
+        conc: conc, plan: p, alt: alt, use_alt: use_alt, count: count, gap_ms: gap_ms, tasks: tasks, header: header,
     };
-    let st: PoolStats = c.stats();
-    print_stats(st);
-    let closed: u64 = c.close_idle();
-    code
+    let plain: bool = same(&ca_path, b"-");
+    if plain {
+        let bare: Result<Client, RqError> = rq_client::plain_client(cfg);
+        match bare {
+            Ok(c) => {
+                return run_job(&c, &job);
+            }
+            Err(e) => {
+                print_str("client ");
+                print_error(0, e);
+            }
+        }
+        return 2;
+    }
+    let mutual: bool = named && same(&profile, b"gateway_mtls");
+    let settings: Result<TlsConfig, RqError> = roots_and_key(mutual, &ca, &cert, &key);
+    let t: TlsConfig = match settings {
+        Ok(x) => x,
+        Err(e) => {
+            print_str("config ");
+            print_error(0, e);
+            return 2;
+        }
+    };
+    let made: Result<Client, RqError> = rq_client::client(cfg, t);
+    match made {
+        Ok(c) => {
+            return run_job(&c, &job);
+        }
+        Err(e) => {
+            print_str("client ");
+            print_error(0, e);
+        }
+    }
+    2
 }
