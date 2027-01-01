@@ -52,3 +52,7 @@ def inventory(directory):
                 records[path] = dict(path=path, role=kind, digest=digest("source", file.read_bytes()))
     data = json.dumps([records[p] for p in sorted(records)], sort_keys=True, separators=(",", ":"))
     return root, set(packages[root]["library"]["modules"]), digest("source-tree", data.encode())
+
+
+if __name__ == "__main__":
+    raise SystemExit("report.py has no command line any more. Run report.sh in the same directory.")

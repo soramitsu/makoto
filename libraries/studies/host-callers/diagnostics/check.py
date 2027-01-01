@@ -65,3 +65,7 @@ def run_comparisons(kind, binary, package, tree, data, expected, *, cases=None):
         output = run_driver(driver, kind, tree, data, work)
         check_comparisons(output, expected, cases=cases)
         print(output, end="")
+
+
+if __name__ == "__main__":
+    raise SystemExit("check.py has no command line any more. Run check.sh in the same directory.")
