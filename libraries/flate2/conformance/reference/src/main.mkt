@@ -1,0 +1,648 @@
+// Compare the flate2 library with models of zlib and CPython's gzip module.
+//
+//   flate2_reference TEXT MALFORMED
+//   flate2_reference raw TEXT
+//
+// TEXT is one MiB of text. MALFORMED lists refused streams: the operation,
+// the expected status, Python's reading, the bytes and a name. The inputs
+// and the streams repeat CPython's generator with seed 20261218. The program
+// prints the number of checks and the digests of what the models made.
+//
+// The second form prints raw DEFLATE of the text repeated eight times, at
+// level 6, for the timing in compare.sh.
+mod zlib_model;
+mod inflate_model;
+mod inputs;
+mod long;
+
+use std::bytes::equal;
+use std::fs::read;
+use std::sha256::Stream;
+use std::sha256::stream;
+use std::sha256::update;
+use std::sha256::finalize;
+use std::sha256::hex;
+use zlib_model::Deflater;
+use zlib_model::compressobj;
+use zlib_model::compress;
+use zlib_model::compress_all;
+use zlib_model::flush;
+use zlib_model::output;
+use zlib_model::crc32;
+use inputs::Random;
+use inputs::Inputs;
+use inputs::seeded;
+use inputs::chance;
+use inputs::random_bytes;
+use inputs::fill;
+use flate_inflate::Inflated;
+
+const E_LIMIT: i64 = -6003;
+const E_HEADER: i64 = -6007;
+// The library stopped before the end of a raw stream.
+const UNREAD: i64 = -1;
+const SYNC_FLUSH: usize = 2;
+const FULL_FLUSH: usize = 3;
+const FINISH: usize = 4;
+const REFUSED: usize = usize::MAX;
+// The first fraction53 value whose quotient by 2^53 is not below 0.85.
+const SKIPPED: u64 = 7656119366529843;
+
+// The checks, in the order of names().
+const COMPRESSES: usize = 0;
+const GZIP_BOUND: usize = 1;
+const GZIP_HEADER: usize = 2;
+const GZIP_READS: usize = 3;
+const RAW_BOUND: usize = 4;
+const RAW_READS: usize = 5;
+const ROUND_TRIP: usize = 6;
+const SMALLER: usize = 7;
+const STREAMS: usize = 8;
+const FIELDS: usize = 9;
+const MALFORMED: usize = 10;
+const STRICTER: usize = 11;
+const TRUNCATED: usize = 12;
+const UNCHECKED: usize = 13;
+const RESERVED: usize = 14;
+const FLIPPED: usize = 15;
+const AGREED: usize = 16;
+const LIMITS: usize = 17;
+const LONG: usize = 18;
+const LONG_REFUSED: usize = 19;
+const LONG_SAME: usize = 20;
+const LONG_BOTH: usize = 21;
+const KINDS: usize = 22;
+
+struct Run {
+    failed: bool,
+    counts: [u64; 22],
+}
+
+struct Buffers {
+    out: Vec<u8>,
+    work: Vec<u8>,
+}
+
+fn print_name(kind: usize) uses io {
+    let names = b"gzip: Makoto compresses|gzip: within the proved bound|gzip: header of Rust GzEncoder with Compression::fast()|gzip: the model reads the original|deflate: within the proved bound|deflate: the model reads the original|round trip: gunzip of gzip|gzip: compressible inputs get smaller|inflate: zlib output at every level and strategy|gunzip: optional header fields|malformed: refused with the expected code|malformed: Python refuses the member, or Makoto is documented stricter|truncation: every prefix of a member is refused|corruption: unchecked header fields still decode|corruption: reserved flags are refused|corruption: an accepted member equals Python's reading|corruption: flips where Makoto and Python agree|limit: refused one byte short and exact at the limit|long streams: at least 1024 bytes|long streams: Makoto refuses what Python refuses|long streams: same bytes and end as Python|long streams: both verdicts occur|";
+    let mut start: usize = 0;
+    let mut left = kind;
+    for i in 0usize..names.len() {
+        if names[i] == 124 {
+            if left == 0 {
+                print_bytes(&names[start..i]);
+                return;
+            }
+            left -= 1;
+            start = i + 1;
+        }
+    }
+}
+
+// Count one check. The numbers name the case when it fails.
+fn check(run: &mut Run, kind: usize, passed: bool, first: usize, second: usize) uses io {
+    if run.failed { return; }
+    run.counts[kind] += 1;
+    if passed { return; }
+    run.failed = true;
+    print_str("FAILED ");
+    print_name(kind);
+    print_str(" in case ");
+    print_uint(first as u64);
+    print_str(" ");
+    print_uint(second as u64);
+    println();
+}
+
+fn add(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let ready = vec_try_reserve(&mut out, data.len());
+    assert ready;
+    vec_extend_from_slice(&mut out, &data);
+}
+
+fn zeros(out: &mut Vec<u8>, size: usize) uses alloc {
+    let ready = vec_try_reserve(&mut out, size);
+    assert ready;
+    for i in 0usize..size { vec_push(&mut out, 0); }
+}
+
+fn add_little_endian(out: &mut Vec<u8>, value: usize, size: usize) uses alloc {
+    let mut bytes = [0u8; 8];
+    for i in 0usize..size { bytes[i] = ((value >> ((8 * i) as u32)) % 256) as u8; }
+    add(&mut out, &bytes[0..size]);
+}
+
+// ---- The library ----
+
+// The status of an operation: a size, or a refusal below 0.
+fn gunzip(b: &mut Buffers, data: &[u8], limit: usize) -> i64 {
+    let r: Result<usize, i64> = flate_gzip::gunzip(&data, &mut b.out[0..limit]);
+    match r {
+        Ok(size) => size as i64,
+        Err(e) => e,
+    }
+}
+
+// Raw DEFLATE. An accepted stream ends at done.consumed.
+fn inflate_start(b: &mut Buffers, data: &[u8], limit: usize, done: &mut Inflated) -> i64 {
+    let r: Result<usize, i64> = flate_inflate::inflate(&data, 0, &mut b.out[0..limit], &mut done);
+    match r {
+        Ok(size) => size as i64,
+        Err(e) => e,
+    }
+}
+
+fn inflate(b: &mut Buffers, data: &[u8], limit: usize) -> i64 {
+    let mut done: Inflated = Inflated { consumed: 0, produced: 0 };
+    let status = inflate_start(&mut b, &data, limit, &mut done);
+    if status >= 0 && done.consumed != data.len() { return UNREAD; }
+    status
+}
+
+fn library_gzip(b: &mut Buffers, data: &[u8], chain: u32) -> i64 {
+    let r: Result<usize, i64> = flate_deflate::gzip(&data, &mut b.out, &mut b.work, chain);
+    match r {
+        Ok(size) => size as i64,
+        Err(e) => e,
+    }
+}
+
+fn library_deflate(b: &mut Buffers, data: &[u8], chain: u32) -> i64 {
+    let r: Result<usize, i64> = flate_deflate::deflate(&data, &mut b.out, &mut b.work, chain);
+    match r {
+        Ok(size) => size as i64,
+        Err(e) => e,
+    }
+}
+
+// Whether the last operation returned the data.
+fn returned(b: &Buffers, status: i64, data: &[u8]) -> bool {
+    status == data.len() as i64 && equal(&b.out[0..data.len()], &data)
+}
+
+fn refusal(status: i64) -> bool {
+    status == -6002 || status == E_LIMIT || status == -6004 || status == -6005 || status == E_HEADER
+}
+
+// ---- gzip.compress ----
+
+// gzip.compress(data, level, mtime): with mtime 0, zlib writes the header.
+fn python_gzip(data: &[u8], level: usize, mtime: usize) -> Vec<u8> uses alloc {
+    if mtime == 0 {
+        let mut z = compressobj(level, 15, 8, 0, true);
+        compress_all(&mut z, &data);
+        let whole = output(&mut z);
+        return whole;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let speed: u8 = if level == 9 { 2 } else if level == 1 { 4 } else { 0 };
+    let ends = [speed, 255u8];
+    add(&mut out, b"\x1f\x8b\x08\x00");
+    add_little_endian(&mut out, mtime, 4);
+    add(&mut out, &ends);
+    let mut z = compressobj(level, 15, 8, 0, false);
+    compress_all(&mut z, &data);
+    let body = output(&mut z);
+    add(&mut out, &body);
+    trailer(&mut out, &data);
+    return out;
+}
+
+fn trailer(out: &mut Vec<u8>, data: &[u8]) uses alloc {
+    let sum = crc32(&data);
+    add_little_endian(&mut out, sum, 4);
+    add_little_endian(&mut out, data.len(), 4);
+}
+
+// ---- Makoto compresses, the model reads ----
+
+fn within_bound(n: usize, size: i64, framing: i64) -> bool {
+    65535 * (size - framing) <= 65542 * n as i64 + 524280
+}
+
+fn compressed(run: &mut Run, b: &mut Buffers, data: &[u8], set: usize, chain: u32) uses io, alloc {
+    let case = chain as usize;
+    let size = library_gzip(&mut b, &data, chain);
+    check(&mut run, COMPRESSES, size >= 18, set, case);
+    if run.failed { return; }
+    let mut wire: Vec<u8> = vec_new();
+    add(&mut wire, &b.out[0..size as usize]);
+    check(&mut run, GZIP_BOUND, within_bound(data.len(), size, 18), set, case);
+    check(&mut run, GZIP_HEADER, equal(&wire[0..10], b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x04\xff"), set, case);
+    let mut plain: Vec<u8> = vec_new();
+    let read = inflate_model::gunzip(&wire, &mut plain);
+    check(&mut run, GZIP_READS, read && equal(&plain, &data), set, case);
+    let raw_size = library_deflate(&mut b, &data, chain);
+    check(&mut run, RAW_BOUND, raw_size > 0 && within_bound(data.len(), raw_size, 0), set, case);
+    if run.failed { return; }
+    let mut raw: Vec<u8> = vec_new();
+    let end = inflate_model::inflate(&b.out[0..raw_size as usize], 0, &mut raw);
+    check(&mut run, RAW_READS, end == raw_size as usize && equal(&raw, &data), set, case);
+    let back = gunzip(&mut b, &wire, data.len());
+    check(&mut run, ROUND_TRIP, returned(&b, back, &data), set, case);
+}
+
+fn compresses(run: &mut Run, b: &mut Buffers, sets: &Inputs) uses io, alloc {
+    let mut start: usize = 0;
+    for i in 0usize..sets.ends.len() {
+        let end = sets.ends[i];
+        compressed(&mut run, &mut b, &sets.bytes[start..end], i, 0);
+        compressed(&mut run, &mut b, &sets.bytes[start..end], i, 8);
+        compressed(&mut run, &mut b, &sets.bytes[start..end], i, 128);
+        // The JSON, the zeros and the pattern, and the text of one MiB.
+        if i == 3 || i == 24 || i == 25 || i == 27 {
+            let small = library_gzip(&mut b, &sets.bytes[start..end], 8);
+            check(&mut run, SMALLER, small < (end - start) as i64, i, 8);
+        }
+        start = end;
+    }
+}
+
+// ---- zlib compresses, Makoto reads ----
+
+fn stream_read(run: &mut Run, b: &mut Buffers, all: &mut Stream, data: &[u8], wire: &[u8], framed: bool, set: usize) uses io {
+    let known = update(&mut all, &wire);
+    assert known;
+    let status = if framed { gunzip(&mut b, &wire, data.len()) } else { inflate(&mut b, &wire, data.len()) };
+    let case = run.counts[STREAMS] as usize;
+    check(&mut run, STREAMS, returned(&b, status, &data), set, case);
+}
+
+// Seven parts, each followed by a sync or a full flush.
+fn flushed(level: usize, data: &[u8]) -> Vec<u8> uses alloc {
+    let mut z = compressobj(level, 15, 8, 0, false);
+    let step = if data.len() < 7 { 1usize } else { data.len() / 7 };
+    let mut at: usize = 0;
+    while at < data.len()
+        decreases data.len() - at
+    {
+        let end = if data.len() - at < step { data.len() } else { at + step };
+        compress(&mut z, &data[at..end]);
+        flush(&mut z, if at % 2 == 0 { SYNC_FLUSH } else { FULL_FLUSH });
+        at = end;
+    }
+    flush(&mut z, FINISH);
+    let whole = output(&mut z);
+    return whole;
+}
+
+fn streams(run: &mut Run, b: &mut Buffers, all: &mut Stream, r: &mut Random, data: &[u8], set: usize) uses io, alloc {
+    let memories = [1u32, 8, 9];
+    let windows = [9u32, 12, 15];
+    for level in 0usize..10 {
+        for strategy in 0usize..5 {
+            for i in 0usize..9 {
+                let memory = memories[i / 3];
+                let wbits = windows[i % 3];
+                let always = level == 6 && memory == 8 && wbits == 15;
+                if always || !chance(&mut r, SKIPPED) {
+                    let mut z = compressobj(level, wbits, memory, strategy, false);
+                    compress(&mut z, &data);
+                    flush(&mut z, FINISH);
+                    let raw = output(&mut z);
+                    stream_read(&mut run, &mut b, &mut all, &data, &raw, false, set);
+                }
+            }
+        }
+        let mut z = compressobj(level, 15, 8, 0, true);
+        compress(&mut z, &data);
+        flush(&mut z, FINISH);
+        let member = output(&mut z);
+        stream_read(&mut run, &mut b, &mut all, &data, &member, true, set);
+        let parts = flushed(level, &data);
+        stream_read(&mut run, &mut b, &mut all, &data, &parts, false, set);
+        let dated = python_gzip(&data, level, 1700000000);
+        stream_read(&mut run, &mut b, &mut all, &data, &dated, true, set);
+    }
+}
+
+// A member with the optional fields that the flags name.
+fn with_fields(data: &[u8], flags: u8, extra: &[u8], name: &[u8], comment: &[u8]) -> Vec<u8> uses alloc {
+    let zero = [0u8];
+    let mark = [flags];
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, b"\x1f\x8b\x08");
+    add(&mut out, &mark);
+    add_little_endian(&mut out, 1700000000, 4);
+    add(&mut out, b"\x00\x03");
+    if flags & 4 != 0 {
+        add_little_endian(&mut out, extra.len(), 2);
+        add(&mut out, &extra);
+    }
+    if flags & 8 != 0 {
+        add(&mut out, &name);
+        add(&mut out, &zero);
+    }
+    if flags & 16 != 0 {
+        add(&mut out, &comment);
+        add(&mut out, &zero);
+    }
+    if flags & 2 != 0 {
+        let sum = crc32(&out);
+        add_little_endian(&mut out, sum % 65536, 2);
+    }
+    let mut z = compressobj(6, 15, 8, 0, false);
+    compress(&mut z, &data);
+    flush(&mut z, FINISH);
+    let body = output(&mut z);
+    add(&mut out, &body);
+    trailer(&mut out, &data);
+    return out;
+}
+
+// An extra field, a name, a comment, a header checksum, and all of them.
+fn field_case(data: &[u8], i: usize) -> Vec<u8> uses alloc {
+    if i == 0 { return with_fields(&data, 4, b"AB\x02\x00hi", b"", b""); }
+    if i == 1 { return with_fields(&data, 8, b"", b"fee-status.json", b""); }
+    if i == 2 { return with_fields(&data, 16, b"", b"", b"made by Python"); }
+    if i == 3 { return with_fields(&data, 2, b"", b"", b""); }
+    return with_fields(&data, 30, b"", b"n", b"c");
+}
+
+fn fields(run: &mut Run, b: &mut Buffers, all: &mut Stream, data: &[u8], set: usize) uses io, alloc {
+    for i in 0usize..5 {
+        let wire = field_case(&data, i);
+        let known = update(&mut all, &wire);
+        assert known;
+        let mut plain: Vec<u8> = vec_new();
+        let read = inflate_model::gunzip(&wire, &mut plain);
+        let status = gunzip(&mut b, &wire, data.len());
+        check(&mut run, FIELDS, read && equal(&plain, &data) && returned(&b, status, &data), set, i);
+    }
+}
+
+fn reads_zlib(run: &mut Run, b: &mut Buffers, all: &mut Stream, r: &mut Random, sets: &Inputs) uses io, alloc {
+    let mut start: usize = 0;
+    for i in 0usize..sets.ends.len() {
+        let end = sets.ends[i];
+        if end - start <= 1048576 && !run.failed {
+            streams(&mut run, &mut b, &mut all, &mut r, &sets.bytes[start..end], i);
+        }
+        start = end;
+    }
+    start = 0;
+    for i in 0usize..12 {
+        let end = sets.ends[i];
+        fields(&mut run, &mut b, &mut all, &sets.bytes[start..end], i);
+        start = end;
+    }
+}
+
+// ---- Malformed streams ----
+
+fn digit(c: u8) -> u8 {
+    if c >= 97 { c - 87 } else { c - 48 }
+}
+
+// One line of the archived list: operation, status, Python's reading, bytes.
+fn malformed_line(run: &mut Run, b: &mut Buffers, line: &[u8], case: usize) uses io, alloc {
+    let mut tabs = [0usize; 4];
+    let mut found: usize = 0;
+    for i in 0usize..line.len() {
+        if line[i] == 9 && found < 4 {
+            tabs[found] = i;
+            found += 1;
+        }
+    }
+    assert found == 4;
+    let mut wire: Vec<u8> = vec_new();
+    let mut at = tabs[2] + 1;
+    while at + 1 < tabs[3]
+        decreases tabs[3] - at
+    {
+        let high = digit(line[at]);
+        let low = digit(line[at + 1]);
+        let byte = [high * 16 + low];
+        add(&mut wire, &byte);
+        at += 2;
+    }
+    let mut want: i64 = 0;
+    for i in tabs[0] + 2..tabs[1] { want = want * 10 - (line[i] - 48) as i64; }
+    let framed = equal(&line[0..tabs[0]], b"gunzip");
+    let status = if framed { gunzip(&mut b, &wire, 1048576) } else { inflate(&mut b, &wire, 1048576) };
+    check(&mut run, MALFORMED, status == want && want < 0, case, 0);
+    let mut plain: Vec<u8> = vec_new();
+    if framed {
+        let accepted = inflate_model::gunzip(&wire, &mut plain);
+        let expected = equal(&line[tabs[1] + 1..tabs[2]], b"accepts");
+        check(&mut run, STRICTER, accepted == expected, case, 0);
+    }
+}
+
+fn malformed(run: &mut Run, b: &mut Buffers, list: &[u8]) uses io, alloc {
+    let mut start: usize = 0;
+    let mut case: usize = 1;
+    for i in 0usize..list.len() {
+        if list[i] == 10 {
+            malformed_line(&mut run, &mut b, &list[start..i], case);
+            start = i + 1;
+            case += 1;
+        }
+    }
+    let mut text: Vec<u8> = vec_new();
+    for i in 0usize..40 { add(&mut text, b"The quick brown fox jumps over the lazy dog. "); }
+    let good = python_gzip(&text, 9, 0);
+    for size in 0usize..good.len() {
+        let status = gunzip(&mut b, &good[0..size], 1048576);
+        check(&mut run, TRUNCATED, refusal(status), size, 0);
+    }
+}
+
+// Every single-bit change of a small member. Adds "byte bit reading" to the
+// list of Python's readings, where a reading is a digest or "refused".
+fn flips(run: &mut Run, b: &mut Buffers, readings: &mut Stream) uses io, alloc {
+    let mut text: Vec<u8> = vec_new();
+    for i in 0usize..20 { add(&mut text, b"abcabcabd"); }
+    for i in 0usize..64 {
+        let byte = [i as u8];
+        add(&mut text, &byte);
+    }
+    let small = python_gzip(&text, 9, 0);
+    for k in 0usize..small.len() {
+        for bit in 0usize..8 {
+            let mut bad: Vec<u8> = vec_new();
+            add(&mut bad, &small);
+            bad[k] = bad[k] ^ (1u8 << (bit as u32));
+            let mut want: Vec<u8> = vec_new();
+            let readable = inflate_model::gunzip(&bad, &mut want);
+            note(&mut readings, k, bit, readable, &want);
+            let status = gunzip(&mut b, &bad, 65536);
+            if k >= 4 && k < 10 {
+                check(&mut run, UNCHECKED, readable && returned(&b, status, &want), k, bit);
+            } else if k == 3 && bit >= 5 {
+                check(&mut run, RESERVED, status == E_HEADER, k, bit);
+            } else {
+                let sound = if status >= 0 { readable && returned(&b, status, &want) } else { refusal(status) };
+                check(&mut run, FLIPPED, sound, k, bit);
+                check(&mut run, AGREED, (status >= 0) == readable, k, bit);
+            }
+        }
+    }
+}
+
+fn note(readings: &mut Stream, k: usize, bit: usize, readable: bool, want: &[u8]) uses alloc {
+    let mut line: Vec<u8> = vec_new();
+    let first = std::bytes::append_decimal(&mut line, k as u64);
+    add(&mut line, b" ");
+    let second = std::bytes::append_decimal(&mut line, bit as u64);
+    add(&mut line, b" ");
+    if readable {
+        let sum = hex(&want);
+        add(&mut line, &sum);
+    } else {
+        add(&mut line, b"refused");
+    }
+    add(&mut line, b"\n");
+    let known = update(&mut readings, &line);
+    assert first && second && known;
+}
+
+fn limits(run: &mut Run, b: &mut Buffers, r: &mut Random) uses io, alloc {
+    let mut data: Vec<u8> = vec_new();
+    random_bytes(&mut r, 5000, &mut data);
+    let member = python_gzip(&data, 9, 1700000000);
+    let short = gunzip(&mut b, &member, 4999);
+    check(&mut run, LIMITS, short == E_LIMIT, 5000, 4999);
+    let exact = gunzip(&mut b, &member, 5000);
+    check(&mut run, LIMITS, returned(&b, exact, &data), 5000, 5000);
+    let mut empty: Vec<u8> = vec_new();
+    zeros(&mut empty, 67108864);
+    let bomb = python_gzip(&empty, 9, 1700000000);
+    let stopped = gunzip(&mut b, &bomb, 1048576);
+    check(&mut run, LIMITS, stopped == E_LIMIT, 67108864, 1048576);
+    let mut z = compressobj(9, 15, 8, 0, false);
+    compress(&mut z, &empty[0..4194304]);
+    flush(&mut z, FINISH);
+    let raw = output(&mut z);
+    let halted = inflate(&mut b, &raw, 4096);
+    check(&mut run, LIMITS, halted == E_LIMIT, 4194304, 4096);
+}
+
+// ---- Long streams ----
+
+// Adds "case end reading" to the list of Python's readings.
+fn long_copy(run: &mut Run, b: &mut Buffers, readings: &mut Stream, data: &[u8], case: usize) uses io, alloc {
+    let mut want: Vec<u8> = vec_new();
+    let end = inflate_model::inflate(&data, 0, &mut want);
+    let readable = end != REFUSED;
+    let place = if readable { end } else { 0 };
+    note(&mut readings, case, place, readable, &want);
+    let mut done: Inflated = Inflated { consumed: 0, produced: 0 };
+    let status = inflate_start(&mut b, &data, 4194304, &mut done);
+    if readable {
+        let agrees = returned(&b, status, &want) && done.consumed == end;
+        check(&mut run, LONG_SAME, agrees, case, end);
+    } else {
+        check(&mut run, LONG_REFUSED, refusal(status), case, 0);
+    }
+}
+
+fn long_streams(run: &mut Run, b: &mut Buffers, r: &mut Random, text: &[u8], all: &mut Stream, readings: &mut Stream) uses io, alloc {
+    let mut sets = Inputs { bytes: vec_new(), ends: vec_new() };
+    long::fill(&mut r, &text, &mut sets);
+    let mut start: usize = 0;
+    for i in 0usize..sets.ends.len() {
+        let end = sets.ends[i];
+        check(&mut run, LONG, end - start >= 1024, i, end - start);
+        for k in 0usize..long::COPIES {
+            let data = long::copy(&mut r, &sets.bytes[start..end], k);
+            let known = update(&mut all, &data);
+            assert known;
+            if !run.failed { long_copy(&mut run, &mut b, &mut readings, &data, i * long::COPIES + k); }
+        }
+        start = end;
+    }
+    let refused = run.counts[LONG_REFUSED];
+    let accepted = run.counts[LONG_SAME];
+    check(&mut run, LONG_BOTH, refused >= 100 && accepted >= 100, refused as usize, accepted as usize);
+}
+
+// ---- Report ----
+
+fn print_digest(name: &[u8], s: &Stream) uses io {
+    print_bytes(&name);
+    match finalize(&s) {
+        Some(sum) => { print_bytes(&sum); }
+        None => { print_str("too long"); }
+    }
+    println();
+}
+
+fn file(i: usize, limit: usize) -> Vec<u8> uses env, fs, alloc {
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 || n > 4096 { return vec_new(); }
+    let data = match read(&path[0..n as usize], limit) {
+        Ok(bytes) => bytes,
+        Err(_) => { return vec_new(); },
+    };
+    return data;
+}
+
+// Whether the first argument is "raw".
+fn wants_raw() -> bool uses env {
+    let mut word = [0u8; 8];
+    let n = os_arg(1, &mut word);
+    n == 3 && equal(&word[0..3], b"raw")
+}
+
+fn print_raw() -> u8 uses io, env, fs, alloc {
+    let text = file(2, 1048577);
+    if text.len() != 1048576 { return 2; }
+    let mut z = compressobj(6, 15, 8, 0, false);
+    for i in 0usize..8 { compress(&mut z, &text); }
+    flush(&mut z, FINISH);
+    let whole = output(&mut z);
+    print_bytes(&whole);
+    0
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    if wants_raw() {
+        let status = print_raw();
+        return status;
+    }
+    let text = file(1, 1048577);
+    let list = file(2, 65536);
+    if text.len() != 1048576 || list.len() == 0 {
+        eprint_bytes(b"usage: flate2_reference TEXT MALFORMED | raw TEXT\n");
+        return 2;
+    }
+    let mut run = Run { failed: false, counts: [0u64; 22] };
+    let mut b = Buffers { out: vec_new(), work: vec_new() };
+    zeros(&mut b.out, 16842752);
+    zeros(&mut b.work, 262144);
+    let mut r = seeded(20261218);
+    let mut sets = Inputs { bytes: vec_new(), ends: vec_new() };
+    fill(&mut r, &text, &mut sets);
+    let mut given = stream();
+    let known = update(&mut given, &sets.bytes);
+    assert known;
+    print_digest(b"inputs ", &given);
+    compresses(&mut run, &mut b, &sets);
+    let mut all = stream();
+    if !run.failed { reads_zlib(&mut run, &mut b, &mut all, &mut r, &sets); }
+    if !run.failed { malformed(&mut run, &mut b, &list); }
+    let mut readings = stream();
+    if !run.failed { flips(&mut run, &mut b, &mut readings); }
+    if !run.failed { limits(&mut run, &mut b, &mut r); }
+    let mut copies = stream();
+    let mut ends = stream();
+    if !run.failed { long_streams(&mut run, &mut b, &mut r, &text, &mut copies, &mut ends); }
+    if run.failed { return 1; }
+    print_digest(b"zlib streams ", &all);
+    print_digest(b"readings of changed members ", &readings);
+    print_digest(b"copies of long streams ", &copies);
+    print_digest(b"readings of long streams ", &ends);
+    let mut total: u64 = 0;
+    for i in 0usize..KINDS {
+        print_uint(run.counts[i]);
+        print_str(" ");
+        print_name(i);
+        println();
+        total += run.counts[i];
+    }
+    print_uint(total);
+    print_str(" checks passed\n");
+    0
+}

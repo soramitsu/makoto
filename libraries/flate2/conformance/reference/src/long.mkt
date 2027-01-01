@@ -1,0 +1,107 @@
+use zlib_model::compressobj;
+use zlib_model::compress;
+use zlib_model::flush;
+use zlib_model::output;
+use inputs::Random;
+use inputs::Inputs;
+use inputs::between;
+use inputs::random_bytes;
+use inputs::repeated;
+use inputs::fee_status;
+use inputs::end;
+
+const MIB: usize = 1048576;
+const SYNC_FLUSH: usize = 2;
+const FINISH: usize = 4;
+const HUFFMAN_ONLY: usize = 2;
+const RLE: usize = 3;
+const FIXED: usize = 4;
+
+// Pieces of up to 600 bytes, compressed one by one. Their stored, fixed and
+// dynamic blocks come in every order, with an empty stored block between.
+fn short_blocks(r: &mut Random, text: &[u8], sets: &mut Inputs) uses alloc {
+    for i in 0usize..120 {
+        let kind = between(&mut r, 0, 4);
+        let level: usize = if kind == 0 { 0 } else { 6 };
+        let strategy = if kind == 2 { FIXED } else if kind == 3 { HUFFMAN_ONLY } else { 0 };
+        let at = between(&mut r, 0, 8 * MIB - 600);
+        let size = between(&mut r, 1, 600);
+        let mut piece: Vec<u8> = vec_new();
+        for j in 0usize..size {
+            let byte = [text[(at + j) % MIB]];
+            repeated(&mut piece, &byte, 1);
+        }
+        let mut z = compressobj(level, 15, 9, strategy, false);
+        compress(&mut z, &piece);
+        flush(&mut z, SYNC_FLUSH);
+        let part = output(&mut z);
+        repeated(&mut sets.bytes, &part, 1);
+    }
+    repeated(&mut sets.bytes, b"\x03\x00", 1);
+    end(&mut sets);
+}
+
+// random.sample of 17 letters whose frequencies need codes of up to 15 bits.
+fn skewed(r: &mut Random) -> Vec<u8> uses alloc {
+    let mut pool: Vec<u8> = vec_new();
+    for k in 0usize..17 {
+        let letter = [(65 + k) as u8];
+        let times = if k < 13 { 1usize << (k as u32) } else { 8192 };
+        repeated(&mut pool, &letter, times);
+    }
+    let mut out: Vec<u8> = vec_new();
+    let n = pool.len();
+    for i in 0usize..n {
+        let j = between(&mut r, 0, n - i);
+        let letter = [pool[j]];
+        repeated(&mut out, &letter, 1);
+        pool[j] = pool[n - i - 1];
+    }
+    return out;
+}
+
+fn whole(sets: &mut Inputs, data: &[u8], strategy: usize) uses alloc {
+    let mut z = compressobj(6, 15, 9, strategy, false);
+    compress(&mut z, &data);
+    flush(&mut z, FINISH);
+    let stream = output(&mut z);
+    repeated(&mut sets.bytes, &stream, 1);
+    end(&mut sets);
+}
+
+pub fn fill(r: &mut Random, text: &[u8], sets: &mut Inputs) uses alloc {
+    assert text.len() == MIB;
+    let letters = skewed(&mut r);
+    let mut json: Vec<u8> = vec_new();
+    fee_status(&mut r, 80, &mut json);
+    let mut part: Vec<u8> = vec_new();
+    random_bytes(&mut r, 1200, &mut part);
+    let mut three: Vec<u8> = vec_new();
+    repeated(&mut three, &part, 3);
+    short_blocks(&mut r, &text, &mut sets);
+    short_blocks(&mut r, &text, &mut sets);
+    whole(&mut sets, &text[0..20000], 0);
+    whole(&mut sets, &text[0..6000], FIXED);
+    whole(&mut sets, &text[0..6000], HUFFMAN_ONLY);
+    whole(&mut sets, &letters, HUFFMAN_ONLY);
+    whole(&mut sets, &json, 0);
+    whole(&mut sets, &three, RLE);
+}
+
+pub fn copy(r: &mut Random, stream: &[u8], i: usize) -> Vec<u8> uses alloc {
+    let mut size = stream.len();
+    if i >= 2 && i < 6 { size -= i - 1; }
+    if i >= 6 && i < 26 { size = between(&mut r, 1024, stream.len()); }
+    let mut out: Vec<u8> = vec_new();
+    repeated(&mut out, &stream[0..size], 1);
+    if i == 1 { repeated(&mut out, b"tail", 1); }
+    if i >= 26 {
+        let flips = between(&mut r, 1, 4);
+        for k in 0usize..flips {
+            let at = between(&mut r, 0, size);
+            let bit = between(&mut r, 0, 8);
+            out[at] = out[at] ^ (1u8 << (bit as u32));
+        }
+    }
+    return out;
+}

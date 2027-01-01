@@ -1,0 +1,1017 @@
+const MIN_MATCH: usize = 3;
+const MAX_MATCH: usize = 258;
+const MIN_LOOKAHEAD: usize = 262;
+const TOO_FAR: usize = 4096;
+const HEAP_SIZE: usize = 573;
+const END_BLOCK: usize = 256;
+const MAX_STORED: usize = 65535;
+
+// Strategies.
+const FILTERED: usize = 1;
+const HUFFMAN_ONLY: usize = 2;
+const RLE: usize = 3;
+const FIXED: usize = 4;
+
+// Flush modes.
+const NO_FLUSH: usize = 0;
+const FULL_FLUSH: usize = 3;
+const FINISH: usize = 4;
+
+// Results of a block function.
+const NEED_MORE: usize = 0;
+const BLOCK_DONE: usize = 1;
+const FINISH_STARTED: usize = 2;
+const FINISH_DONE: usize = 3;
+
+// Status of the stream.
+const INIT_STATE: usize = 0;
+const BUSY_STATE: usize = 1;
+const FINISH_STATE: usize = 2;
+const TRAILER_DONE: usize = 3;
+
+// The five trees share freq, lens and codes. These are their first entries.
+const LITERALS: usize = 0;
+const DISTANCES: usize = 573;
+const LENGTHS: usize = 634;
+const FIXED_LITERALS: usize = 673;
+const FIXED_DISTANCES: usize = 961;
+const ENTRIES: usize = 991;
+
+const L_CODES: usize = 286;
+const D_CODES: usize = 30;
+const BL_CODES: usize = 19;
+
+fn lbits(code: usize) -> usize {
+    if code < 8 || code == 28 { 0 } else { code / 4 - 1 }
+}
+
+fn dbits(code: usize) -> usize {
+    if code < 4 { 0 } else { code / 2 - 1 }
+}
+
+// The first match length minus 3, and the first distance minus 1, of a code.
+fn base_length(code: usize) -> usize {
+    if code < 8 { return code; }
+    (4 + code % 4) << (code / 4 - 1) as u32
+}
+
+fn base_distance(code: usize) -> usize {
+    if code < 4 { return code; }
+    (2 + code % 2) << (code / 2 - 1) as u32
+}
+
+fn zeros(out: &mut Vec<usize>, size: usize) uses alloc {
+    let ready = vec_try_reserve(&mut out, size);
+    assert ready;
+    for i in 0usize..size { vec_push(&mut out, 0); }
+}
+
+fn push(out: &mut Vec<u8>, byte: usize) uses alloc {
+    let ready = vec_try_reserve(&mut out, 1);
+    assert ready;
+    vec_push(&mut out, (byte % 256) as u8);
+}
+
+pub fn compressobj(level: usize, wbits: u32, memory: u32, strategy: usize, gzip: bool) -> Deflater uses alloc {
+    let good = [0usize, 4, 4, 4, 4, 8, 8, 8, 32, 32];
+    let lazy = [0usize, 4, 5, 6, 4, 16, 16, 32, 128, 258];
+    let nice = [0usize, 8, 16, 32, 16, 32, 128, 128, 258, 258];
+    let chain = [0usize, 4, 8, 32, 16, 32, 128, 256, 1024, 4096];
+    let w_size = 1usize << wbits;
+    let hash_size = 1usize << (memory + 7);
+    let lit_bufsize = 1usize << (memory + 6);
+    let mut z = Deflater {
+        level: level, strategy: strategy, gzip: gzip, w_size: w_size,
+        good_match: good[level], max_lazy: lazy[level], nice_match: nice[level], max_chain: chain[level],
+        hash_shift: (memory + 9) / 3, hash_size: hash_size,
+        window: vec_new(), prev: vec_new(), head: vec_new(),
+        ins_h: 0, strstart: 0, block_start: 0, lookahead: 0, unhashed: 0,
+        match_length: 2, prev_length: 2, match_start: 0, prev_match: 0, match_available: false,
+        next_in: 0, end_in: 0,
+        symbols: vec_new(), sym_next: 0, sym_end: lit_bufsize - 1,
+        freq: vec_new(), lens: vec_new(), codes: vec_new(), heap: vec_new(), depth: vec_new(),
+        heap_len: 0, heap_max: 0, max_literal: 0, max_distance: 0, opt_len: 0, static_len: 0,
+        length_code: vec_new(), distance_code: vec_new(), crc_table: vec_new(), crc: 0,
+        out: vec_new(), bits: 0, valid: 0, sent: 0, avail_out: 0,
+        status: INIT_STATE, last_flush: -2,
+    };
+    for i in 0usize..2 * w_size { push(&mut z.window, 0); }
+    zeros(&mut z.prev, w_size);
+    zeros(&mut z.head, hash_size);
+    zeros(&mut z.symbols, lit_bufsize);
+    zeros(&mut z.freq, ENTRIES);
+    zeros(&mut z.lens, ENTRIES);
+    zeros(&mut z.codes, ENTRIES);
+    zeros(&mut z.heap, HEAP_SIZE);
+    zeros(&mut z.depth, HEAP_SIZE);
+    zeros(&mut z.length_code, 256);
+    zeros(&mut z.distance_code, 32768);
+    crc_entries(&mut z.crc_table);
+    static_trees(&mut z);
+    init_block(&mut z);
+    return z;
+}
+
+// ---- trees.c ----
+
+fn static_trees(z: &mut Deflater) {
+    for code in 0usize..28 {
+        let base = base_length(code);
+        for n in 0usize..1usize << (lbits(code) as u32) { z.length_code[base + n] = code; }
+    }
+    z.length_code[255] = 28;
+    for code in 0usize..D_CODES {
+        let base = base_distance(code);
+        for n in 0usize..1usize << (dbits(code) as u32) { z.distance_code[base + n] = code; }
+    }
+    for n in 0usize..288 {
+        z.lens[FIXED_LITERALS + n] = if n < 144 { 8 } else if n < 256 { 9 } else if n < 280 { 7 } else { 8 };
+    }
+    for n in 0usize..D_CODES { z.lens[FIXED_DISTANCES + n] = 5; }
+    gen_codes(&mut z, FIXED_LITERALS, 287);
+    gen_codes(&mut z, FIXED_DISTANCES, 29);
+}
+
+fn init_block(z: &mut Deflater) {
+    for n in 0usize..L_CODES { z.freq[LITERALS + n] = 0; }
+    for n in 0usize..D_CODES { z.freq[DISTANCES + n] = 0; }
+    for n in 0usize..BL_CODES { z.freq[LENGTHS + n] = 0; }
+    z.freq[LITERALS + END_BLOCK] = 1;
+    z.opt_len = 0;
+    z.static_len = 0;
+    z.sym_next = 0;
+}
+
+fn gen_codes(z: &mut Deflater, tree: usize, max_code: usize) {
+    let mut count = [0usize; 16];
+    for n in 0usize..max_code + 1 { count[z.lens[tree + n]] += 1; }
+    count[0] = 0;
+    let mut next = [0usize; 16];
+    for bits in 1usize..16 { next[bits] = (next[bits - 1] + count[bits - 1]) * 2; }
+    for n in 0usize..max_code + 1 {
+        let size = z.lens[tree + n];
+        if size > 0 {
+            z.codes[tree + n] = reversed(next[size], size);
+            next[size] += 1;
+        }
+    }
+}
+
+fn reversed(code: usize, size: usize) -> usize {
+    let mut rest = code;
+    let mut out: usize = 0;
+    for i in 0usize..size {
+        out = out * 2 + rest % 2;
+        rest = rest / 2;
+    }
+    out
+}
+
+fn smaller(z: &Deflater, tree: usize, n: usize, m: usize) -> bool {
+    let a = z.freq[tree + n];
+    let b = z.freq[tree + m];
+    a < b || (a == b && z.depth[n] <= z.depth[m])
+}
+
+fn pqdownheap(z: &mut Deflater, tree: usize, from: usize) {
+    let v = z.heap[from];
+    let mut k = from;
+    let mut j = from * 2;
+    while j <= z.heap_len
+        decreases HEAP_SIZE * 2 - j
+    {
+        if j < z.heap_len && smaller(&z, tree, z.heap[j + 1], z.heap[j]) { j += 1; }
+        if smaller(&z, tree, v, z.heap[j]) {
+            z.heap[k] = v;
+            return;
+        }
+        z.heap[k] = z.heap[j];
+        k = j;
+        j = j * 2;
+    }
+    z.heap[k] = v;
+}
+
+// The code length of a symbol in the fixed trees, and its extra bits.
+fn static_bits(tree: usize, n: usize) -> usize {
+    if tree == LITERALS { return if n < 144 { 8 } else if n < 256 { 9 } else if n < 280 { 7 } else { 8 }; }
+    if tree == DISTANCES { return 5; }
+    0
+}
+
+fn extra_bits(tree: usize, n: usize) -> usize {
+    if tree == LITERALS { return if n > 256 { lbits(n - 257) } else { 0 }; }
+    if tree == DISTANCES { return dbits(n); }
+    if n < 16 { 0 } else if n == 16 { 2 } else if n == 17 { 3 } else { 7 }
+}
+
+// Returns the largest code with a nonzero frequency.
+fn build_tree(z: &mut Deflater, tree: usize, elems: usize, max_length: usize) -> usize {
+    z.heap_len = 0;
+    z.heap_max = HEAP_SIZE;
+    let mut max_code: usize = 0;
+    let mut any = false;
+    for n in 0usize..elems {
+        if z.freq[tree + n] != 0 {
+            z.heap_len += 1;
+            z.heap[z.heap_len] = n;
+            z.depth[n] = 0;
+            max_code = n;
+            any = true;
+        } else {
+            z.lens[tree + n] = 0;
+        }
+    }
+    // Force at least two codes of nonzero frequency.
+    while z.heap_len < 2
+        decreases 2 - z.heap_len
+    {
+        let mut node: usize = 0;
+        if !any { any = true; }
+        else if max_code < 2 {
+            max_code += 1;
+            node = max_code;
+        }
+        z.heap_len += 1;
+        z.heap[z.heap_len] = node;
+        z.freq[tree + node] = 1;
+        z.depth[node] = 0;
+        z.opt_len -= 1;
+        z.static_len -= static_bits(tree, node) as i64;
+    }
+    let half = z.heap_len / 2;
+    for i in 0usize..half { pqdownheap(&mut z, tree, half - i); }
+    let mut node = elems;
+    while z.heap_len >= 2
+        decreases z.heap_len
+    {
+        let n = z.heap[1];
+        z.heap[1] = z.heap[z.heap_len];
+        z.heap_len -= 1;
+        pqdownheap(&mut z, tree, 1);
+        let m = z.heap[1];
+        z.heap[z.heap_max - 1] = n;
+        z.heap[z.heap_max - 2] = m;
+        z.heap_max -= 2;
+        z.freq[tree + node] = z.freq[tree + n] + z.freq[tree + m];
+        let deepest = if z.depth[n] >= z.depth[m] { z.depth[n] } else { z.depth[m] };
+        z.depth[node] = deepest + 1;
+        // Until gen_bitlen runs, lens holds the parent of a node.
+        z.lens[tree + n] = node;
+        z.lens[tree + m] = node;
+        z.heap[1] = node;
+        node += 1;
+        pqdownheap(&mut z, tree, 1);
+    }
+    z.heap_max -= 1;
+    z.heap[z.heap_max] = z.heap[1];
+    gen_bitlen(&mut z, tree, max_code, max_length);
+    gen_codes(&mut z, tree, max_code);
+    max_code
+}
+
+fn gen_bitlen(z: &mut Deflater, tree: usize, max_code: usize, max_length: usize) {
+    let mut count = [0usize; 16];
+    let mut overflow: usize = 0;
+    z.lens[tree + z.heap[z.heap_max]] = 0;
+    for h in z.heap_max + 1..HEAP_SIZE {
+        let n = z.heap[h];
+        let parent = z.lens[tree + n];
+        let mut bits = z.lens[tree + parent] + 1;
+        if bits > max_length {
+            bits = max_length;
+            overflow += 1;
+        }
+        z.lens[tree + n] = bits;
+        if n <= max_code {
+            count[bits] += 1;
+            let extra = extra_bits(tree, n);
+            let times = z.freq[tree + n];
+            z.opt_len += (times * (bits + extra)) as i64;
+            if tree != LENGTHS { z.static_len += (times * (static_bits(tree, n) + extra)) as i64; }
+        }
+    }
+    if overflow == 0 { return; }
+    while overflow > 0
+        decreases overflow
+    {
+        let mut bits = max_length - 1;
+        while count[bits] == 0
+            decreases bits
+        {
+            bits -= 1;
+        }
+        count[bits] -= 1;
+        count[bits + 1] += 2;
+        count[max_length] -= 1;
+        overflow = if overflow > 2 { overflow - 2 } else { 0 };
+    }
+    let mut h = HEAP_SIZE;
+    for i in 0usize..max_length {
+        let bits = max_length - i;
+        let mut left = count[bits];
+        while left > 0
+            decreases h
+        {
+            h -= 1;
+            let m = z.heap[h];
+            if m <= max_code {
+                let was = z.lens[tree + m];
+                if was != bits {
+                    z.opt_len += (bits as i64 - was as i64) * z.freq[tree + m] as i64;
+                    z.lens[tree + m] = bits;
+                }
+                left -= 1;
+            }
+        }
+    }
+}
+
+// scan_tree, or send_tree when sending: the run lengths of the code lengths.
+fn walk_tree(z: &mut Deflater, tree: usize, max_code: usize, sending: bool) uses alloc {
+    let none: usize = 65535;
+    let mut previous = none;
+    let mut next = z.lens[tree];
+    let mut count: usize = 0;
+    let mut most: usize = if next == 0 { 138 } else { 7 };
+    let mut least: usize = if next == 0 { 3 } else { 4 };
+    z.lens[tree + max_code + 1] = none;
+    for n in 0usize..max_code + 1 {
+        let current = next;
+        next = z.lens[tree + n + 1];
+        count += 1;
+        if count >= most || current != next {
+            if count < least {
+                for i in 0usize..count { length_symbol(&mut z, current, 0, 0, sending); }
+            } else if current != 0 {
+                if current != previous {
+                    length_symbol(&mut z, current, 0, 0, sending);
+                    count -= 1;
+                }
+                length_symbol(&mut z, 16, count - 3, 2, sending);
+            } else if count <= 10 {
+                length_symbol(&mut z, 17, count - 3, 3, sending);
+            } else {
+                length_symbol(&mut z, 18, count - 11, 7, sending);
+            }
+            count = 0;
+            previous = current;
+            most = if next == 0 { 138 } else if current == next { 6 } else { 7 };
+            least = if next == 0 || current == next { 3 } else { 4 };
+        }
+    }
+}
+
+fn length_symbol(z: &mut Deflater, symbol: usize, extra: usize, bits: usize, sending: bool) uses alloc {
+    if !sending {
+        z.freq[LENGTHS + symbol] += 1;
+        return;
+    }
+    send_code(&mut z, LENGTHS, symbol);
+    send_bits(&mut z, extra, bits);
+}
+
+fn send_bits(z: &mut Deflater, value: usize, size: usize) uses alloc {
+    z.bits += value << (z.valid as u32);
+    z.valid += size;
+    while z.valid >= 8
+        decreases z.valid
+    {
+        let low = z.bits % 256;
+        push(&mut z.out, low);
+        z.bits = z.bits / 256;
+        z.valid -= 8;
+    }
+}
+
+fn send_code(z: &mut Deflater, tree: usize, symbol: usize) uses alloc {
+    let code = z.codes[tree + symbol];
+    let width = z.lens[tree + symbol];
+    send_bits(&mut z, code, width);
+}
+
+fn bi_windup(z: &mut Deflater) uses alloc {
+    if z.valid > 0 { let rest = z.bits; push(&mut z.out, rest); }
+    z.bits = 0;
+    z.valid = 0;
+}
+
+fn send_all_trees(z: &mut Deflater, last_length: usize) uses alloc {
+    let order = [16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let literals = z.max_literal;
+    let distances = z.max_distance;
+    send_bits(&mut z, literals - 256, 5);
+    send_bits(&mut z, distances, 5);
+    send_bits(&mut z, last_length - 3, 4);
+    for rank in 0usize..last_length + 1 { let width = z.lens[LENGTHS + order[rank]]; send_bits(&mut z, width, 3); }
+    walk_tree(&mut z, LITERALS, literals, true);
+    walk_tree(&mut z, DISTANCES, distances, true);
+}
+
+// A symbol is distance * 256 + (literal, or length - 3).
+fn compress_block(z: &mut Deflater, literals: usize, distances: usize) uses alloc {
+    for i in 0usize..z.sym_next {
+        let low = z.symbols[i] % 256;
+        let distance = z.symbols[i] / 256;
+        if distance == 0 {
+            send_code(&mut z, literals, low);
+        } else {
+            let code = z.length_code[low];
+            send_code(&mut z, literals, code + 257);
+            if lbits(code) > 0 { send_bits(&mut z, low - base_length(code), lbits(code)); }
+            let far = z.distance_code[distance - 1];
+            send_code(&mut z, distances, far);
+            if dbits(far) > 0 { send_bits(&mut z, distance - 1 - base_distance(far), dbits(far)); }
+        }
+    }
+    send_code(&mut z, literals, END_BLOCK);
+}
+
+// _tr_stored_block. The bytes come from the window.
+fn stored_block(z: &mut Deflater, from: usize, size: usize, last: usize) uses alloc {
+    send_bits(&mut z, last, 3);
+    bi_windup(&mut z);
+    push(&mut z.out, size);
+    push(&mut z.out, size / 256);
+    push(&mut z.out, 65535 - size);
+    push(&mut z.out, (65535 - size) / 256);
+    for i in 0usize..size { let byte = z.window[from + i] as usize; push(&mut z.out, byte); }
+}
+
+fn flush_block(z: &mut Deflater, last: usize) uses alloc {
+    let size = (z.strstart as i64 - z.block_start) as usize;
+    let literal = build_tree(&mut z, LITERALS, L_CODES, 15);
+    z.max_literal = literal;
+    let distance = build_tree(&mut z, DISTANCES, D_CODES, 15);
+    z.max_distance = distance;
+    // build_bl_tree
+    walk_tree(&mut z, LITERALS, literal, false);
+    walk_tree(&mut z, DISTANCES, distance, false);
+    let unused = build_tree(&mut z, LENGTHS, BL_CODES, 7);
+    let order = [16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let mut last_length: usize = 18;
+    while last_length > 3 && z.lens[LENGTHS + order[last_length]] == 0
+        decreases last_length
+    {
+        last_length -= 1;
+    }
+    z.opt_len += (3 * (last_length + 1) + 14) as i64;
+    let fixed = ((z.static_len + 10) / 8) as usize;
+    let mut best = ((z.opt_len + 10) / 8) as usize;
+    if fixed <= best { best = fixed; }
+    if size + 4 <= best && z.block_start >= 0 {
+        let start = z.block_start as usize;
+        stored_block(&mut z, start, size, last);
+    } else if z.strategy == FIXED || fixed == best {
+        send_bits(&mut z, 2 + last, 3);
+        compress_block(&mut z, FIXED_LITERALS, FIXED_DISTANCES);
+    } else {
+        send_bits(&mut z, 4 + last, 3);
+        send_all_trees(&mut z, last_length);
+        compress_block(&mut z, LITERALS, DISTANCES);
+    }
+    init_block(&mut z);
+    if last == 1 { bi_windup(&mut z); }
+    z.block_start = z.strstart as i64;
+    flush_pending(&mut z);
+}
+
+// ---- deflate.c ----
+
+fn least(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+// Deliver finished bytes to the caller's buffer.
+fn flush_pending(z: &mut Deflater) {
+    let pending = z.out.len() - z.sent;
+    let size = least(pending, z.avail_out);
+    z.sent += size;
+    z.avail_out -= size;
+}
+
+fn update_hash(z: &mut Deflater, byte: u8) {
+    z.ins_h = ((z.ins_h << z.hash_shift) ^ byte as usize) % z.hash_size;
+}
+
+// INSERT_STRING. Returns the previous string with the same hash, or 0.
+fn insert_string(z: &mut Deflater, at: usize) -> usize {
+    let byte = z.window[at + 2];
+    update_hash(&mut z, byte);
+    let first = z.head[z.ins_h];
+    z.prev[at % z.w_size] = first;
+    z.head[z.ins_h] = at;
+    first
+}
+
+// Move input into the window.
+fn read_buf(z: &mut Deflater, input: &[u8], to: usize, size: usize) {
+    for i in 0usize..size { z.window[to + i] = input[z.next_in + i]; }
+    z.next_in += size;
+}
+
+fn slide(z: &mut Deflater, size: usize) {
+    for i in 0usize..size { z.window[i] = z.window[z.w_size + i]; }
+}
+
+// Drop the older half of the window once the newer half is nearly used.
+fn slide_full(z: &mut Deflater) {
+    let w = z.w_size;
+    if z.strstart < w + (w - MIN_LOOKAHEAD) { return; }
+    let kept = z.strstart + z.lookahead - w;
+    slide(&mut z, kept);
+    z.match_start = if z.match_start >= w { z.match_start - w } else { 0 };
+    z.strstart -= w;
+    z.block_start -= w as i64;
+    if z.unhashed > z.strstart { z.unhashed = z.strstart; }
+    for i in 0usize..z.hash_size { z.head[i] = if z.head[i] >= w { z.head[i] - w } else { 0 }; }
+    for i in 0usize..w { z.prev[i] = if z.prev[i] >= w { z.prev[i] - w } else { 0 }; }
+}
+
+fn fill_window(z: &mut Deflater, input: &[u8]) {
+    let mut going = true;
+    slide_full(&mut z);
+    while going && z.next_in < z.end_in
+        decreases z.end_in - z.next_in
+    {
+        let size = least(z.end_in - z.next_in, 2 * z.w_size - z.lookahead - z.strstart);
+        let to = z.strstart + z.lookahead;
+        read_buf(&mut z, &input, to, size);
+        z.lookahead += size;
+        if z.lookahead + z.unhashed >= MIN_MATCH { insert_waiting(&mut z); }
+        going = z.lookahead < MIN_LOOKAHEAD && z.next_in < z.end_in;
+        if going { slide_full(&mut z); }
+    }
+}
+
+// Hash the strings that were too short when the last block ended.
+fn insert_waiting(z: &mut Deflater) {
+    let mut at = z.strstart - z.unhashed;
+    let byte = z.window[at + 1];
+    z.ins_h = z.window[at] as usize;
+    update_hash(&mut z, byte);
+    while z.unhashed > 0 && z.lookahead + z.unhashed >= MIN_MATCH
+        decreases z.unhashed
+    {
+        let unused = insert_string(&mut z, at);
+        at += 1;
+        z.unhashed -= 1;
+    }
+}
+
+fn longest_match(z: &mut Deflater, first: usize) -> usize {
+    let scan = z.strstart;
+    let farthest = z.w_size - MIN_LOOKAHEAD;
+    let limit = if scan > farthest { scan - farthest } else { 0 };
+    let mut chain = z.max_chain;
+    if z.prev_length >= z.good_match { chain = chain / 4; }
+    let nice = if z.nice_match > z.lookahead { z.lookahead } else { z.nice_match };
+    let mut best = z.prev_length;
+    let mut at = first;
+    while chain > 0
+        decreases chain
+    {
+        if z.window[at + best] == z.window[scan + best] && z.window[at + best - 1] == z.window[scan + best - 1] {
+            let mut size: usize = 0;
+            while size < MAX_MATCH && z.window[at + size] == z.window[scan + size]
+                decreases MAX_MATCH - size
+            {
+                size += 1;
+            }
+            if size > best {
+                z.match_start = at;
+                best = size;
+                if size >= nice { chain = 1; }
+            }
+        }
+        at = z.prev[at % z.w_size];
+        chain = if at > limit { chain - 1 } else { 0 };
+    }
+    if best <= z.lookahead { best } else { z.lookahead }
+}
+
+// _tr_tally. Returns whether the block is full.
+fn tally(z: &mut Deflater, distance: usize, low: usize) -> bool {
+    z.symbols[z.sym_next] = distance * 256 + low;
+    z.sym_next += 1;
+    if distance == 0 {
+        z.freq[LITERALS + low] += 1;
+    } else {
+        let code = z.length_code[low];
+        z.freq[LITERALS + code + 257] += 1;
+        let far = z.distance_code[distance - 1];
+        z.freq[DISTANCES + far] += 1;
+    }
+    z.sym_next == z.sym_end
+}
+
+fn near(z: &Deflater, at: usize) -> bool {
+    at != 0 && z.strstart - at <= z.w_size - MIN_LOOKAHEAD
+}
+
+fn deflate_fast(z: &mut Deflater, input: &[u8], mode: usize) -> usize uses alloc {
+    while z.lookahead + (z.end_in - z.next_in) > 0
+        decreases z.lookahead + (z.end_in - z.next_in)
+    {
+        if z.lookahead < MIN_LOOKAHEAD {
+            fill_window(&mut z, &input);
+            if z.lookahead < MIN_LOOKAHEAD && mode == NO_FLUSH { return NEED_MORE; }
+        }
+        let mut first: usize = 0;
+        if z.lookahead >= MIN_MATCH { let at = z.strstart; first = insert_string(&mut z, at); }
+        if near(&z, first) {
+            let size = longest_match(&mut z, first);
+            z.match_length = size;
+        }
+        let mut full = false;
+        if z.match_length >= MIN_MATCH {
+            let size = z.match_length;
+            let distance = z.strstart - z.match_start;
+            full = tally(&mut z, distance, size - MIN_MATCH);
+            z.lookahead -= size;
+            z.match_length = 0;
+            if size <= z.max_lazy && z.lookahead >= MIN_MATCH {
+                for i in 1usize..size {
+                    z.strstart += 1;
+                    let at = z.strstart;
+                    let unused = insert_string(&mut z, at);
+                }
+                z.strstart += 1;
+            } else {
+                z.strstart += size;
+                z.ins_h = z.window[z.strstart] as usize;
+                let byte = z.window[z.strstart + 1];
+                update_hash(&mut z, byte);
+            }
+        } else {
+            let byte = z.window[z.strstart] as usize;
+            full = tally(&mut z, 0, byte);
+            z.lookahead -= 1;
+            z.strstart += 1;
+        }
+        if full {
+            flush_block(&mut z, 0);
+            if z.avail_out == 0 { return NEED_MORE; }
+        }
+    }
+    if mode == NO_FLUSH { return NEED_MORE; }
+    z.unhashed = if z.strstart < 2 { z.strstart } else { 2 };
+    finished(&mut z, mode)
+}
+
+// The end of every block function but the stored one.
+fn finished(z: &mut Deflater, mode: usize) -> usize uses alloc {
+    if mode == FINISH {
+        flush_block(&mut z, 1);
+        if z.avail_out == 0 { return FINISH_STARTED; }
+        return FINISH_DONE;
+    }
+    if z.sym_next > 0 {
+        flush_block(&mut z, 0);
+        if z.avail_out == 0 { return NEED_MORE; }
+    }
+    BLOCK_DONE
+}
+
+fn deflate_slow(z: &mut Deflater, input: &[u8], mode: usize) -> usize uses alloc {
+    while z.lookahead + (z.end_in - z.next_in) > 0
+        decreases z.lookahead + (z.end_in - z.next_in)
+    {
+        if z.lookahead < MIN_LOOKAHEAD {
+            fill_window(&mut z, &input);
+            if z.lookahead < MIN_LOOKAHEAD && mode == NO_FLUSH { return NEED_MORE; }
+        }
+        let mut first: usize = 0;
+        if z.lookahead >= MIN_MATCH { let at = z.strstart; first = insert_string(&mut z, at); }
+        z.prev_length = z.match_length;
+        z.prev_match = z.match_start;
+        z.match_length = 2;
+        if z.prev_length < z.max_lazy && near(&z, first) {
+            let size = longest_match(&mut z, first);
+            let far = size == MIN_MATCH && z.strstart - z.match_start > TOO_FAR;
+            z.match_length = if size <= 5 && (z.strategy == FILTERED || far) { 2 } else { size };
+        }
+        if z.prev_length >= MIN_MATCH && z.match_length <= z.prev_length {
+            let size = z.prev_length;
+            let end = z.strstart + z.lookahead;
+            let distance = z.strstart - 1 - z.prev_match;
+            let full = tally(&mut z, distance, size - MIN_MATCH);
+            z.lookahead -= size - 1;
+            for i in 0usize..size - 2 {
+                z.strstart += 1;
+                if z.strstart + MIN_MATCH <= end { let at = z.strstart; let unused = insert_string(&mut z, at); }
+            }
+            z.prev_length = 0;
+            z.match_available = false;
+            z.match_length = 2;
+            z.strstart += 1;
+            if full {
+                flush_block(&mut z, 0);
+                if z.avail_out == 0 { return NEED_MORE; }
+            }
+        } else if z.match_available {
+            let byte = z.window[z.strstart - 1] as usize;
+            let full = tally(&mut z, 0, byte);
+            if full { flush_block(&mut z, 0); }
+            z.strstart += 1;
+            z.lookahead -= 1;
+            if z.avail_out == 0 { return NEED_MORE; }
+        } else {
+            z.match_available = true;
+            z.strstart += 1;
+            z.lookahead -= 1;
+        }
+    }
+    if mode == NO_FLUSH { return NEED_MORE; }
+    if z.match_available {
+        let byte = z.window[z.strstart - 1] as usize;
+        let unused = tally(&mut z, 0, byte);
+        z.match_available = false;
+    }
+    z.unhashed = if z.strstart < 2 { z.strstart } else { 2 };
+    finished(&mut z, mode)
+}
+
+fn deflate_rle(z: &mut Deflater, input: &[u8], mode: usize) -> usize uses alloc {
+    while z.lookahead + (z.end_in - z.next_in) > 0
+        decreases z.lookahead + (z.end_in - z.next_in)
+    {
+        if z.lookahead <= MAX_MATCH {
+            fill_window(&mut z, &input);
+            if z.lookahead <= MAX_MATCH && mode == NO_FLUSH { return NEED_MORE; }
+        }
+        let at = z.strstart;
+        let mut size: usize = 0;
+        if z.lookahead >= MIN_MATCH && at > 0 {
+            while size < MAX_MATCH && size < z.lookahead && z.window[at + size] == z.window[at - 1]
+                decreases MAX_MATCH - size
+            {
+                size += 1;
+            }
+        }
+        let mut full = false;
+        if size >= MIN_MATCH {
+            full = tally(&mut z, 1, size - MIN_MATCH);
+            z.lookahead -= size;
+            z.strstart += size;
+        } else {
+            let byte = z.window[at] as usize;
+            full = tally(&mut z, 0, byte);
+            z.lookahead -= 1;
+            z.strstart += 1;
+        }
+        if full {
+            flush_block(&mut z, 0);
+            if z.avail_out == 0 { return NEED_MORE; }
+        }
+    }
+    if mode == NO_FLUSH { return NEED_MORE; }
+    z.unhashed = 0;
+    finished(&mut z, mode)
+}
+
+fn deflate_huff(z: &mut Deflater, input: &[u8], mode: usize) -> usize uses alloc {
+    while z.lookahead + (z.end_in - z.next_in) > 0
+        decreases z.lookahead + (z.end_in - z.next_in)
+    {
+        if z.lookahead == 0 { fill_window(&mut z, &input); }
+        let byte = z.window[z.strstart] as usize;
+        let full = tally(&mut z, 0, byte);
+        z.lookahead -= 1;
+        z.strstart += 1;
+        if full {
+            flush_block(&mut z, 0);
+            if z.avail_out == 0 { return NEED_MORE; }
+        }
+    }
+    if mode == NO_FLUSH { return NEED_MORE; }
+    z.unhashed = 0;
+    finished(&mut z, mode)
+}
+
+// Copy stored blocks straight from the input while the caller's buffer has
+// room for them. Returns whether the last block of the stream was written.
+fn copy_stored(z: &mut Deflater, input: &[u8], mode: usize) -> bool uses alloc {
+    let pending_size = (z.sym_end + 1) * 4;
+    let worthy = least(pending_size - 5, z.w_size);
+    let header: usize = 5;
+    let mut last = false;
+    while !last && z.avail_out >= header
+        decreases z.avail_out
+    {
+        let left = (z.strstart as i64 - z.block_start) as usize;
+        let have = left + (z.end_in - z.next_in);
+        let size = least(least(MAX_STORED, have), z.avail_out - header);
+        if size < worthy && ((size == 0 && mode != FINISH) || mode == NO_FLUSH || size != have) { return false; }
+        last = mode == FINISH && size == have;
+        let from_window = least(left, size);
+        let flag = if last { 1usize } else { 0usize };
+        let start = z.block_start as usize;
+        stored_block(&mut z, start, from_window, flag);
+        // The header names the whole block, not only its part in the window.
+        let at = z.out.len() - from_window - 4;
+        z.out[at] = (size % 256) as u8;
+        z.out[at + 1] = (size / 256) as u8;
+        z.out[at + 2] = ((65535 - size) % 256) as u8;
+        z.out[at + 3] = ((65535 - size) / 256) as u8;
+        z.block_start += from_window as i64;
+        for i in 0usize..size - from_window { let byte = input[z.next_in + i] as usize; push(&mut z.out, byte); }
+        z.next_in += size - from_window;
+        flush_pending(&mut z);
+    }
+    last
+}
+
+// Keep the last bytes that copy_stored took from the input in the window.
+fn keep_copied(z: &mut Deflater, input: &[u8], used: usize) {
+    let w = z.w_size;
+    if used >= w {
+        for i in 0usize..w { z.window[i] = input[z.next_in - w + i]; }
+        z.strstart = w;
+    } else {
+        if 2 * w - z.strstart <= used {
+            z.strstart -= w;
+            let kept = z.strstart;
+            slide(&mut z, kept);
+        }
+        for i in 0usize..used { z.window[z.strstart + i] = input[z.next_in - used + i]; }
+        z.strstart += used;
+    }
+    z.block_start = z.strstart as i64;
+}
+
+fn deflate_stored(z: &mut Deflater, input: &[u8], mode: usize) -> usize uses alloc {
+    let w = z.w_size;
+    let before = z.next_in;
+    let ended = copy_stored(&mut z, &input, mode);
+    if z.next_in > before { let used = z.next_in - before; keep_copied(&mut z, &input, used); }
+    if ended { return FINISH_DONE; }
+    let waiting = z.strstart as i64 - z.block_start;
+    if mode != NO_FLUSH && mode != FINISH && z.next_in == z.end_in && waiting == 0 { return BLOCK_DONE; }
+    let mut room = 2 * w - z.strstart;
+    if z.end_in - z.next_in > room && z.block_start >= w as i64 {
+        z.block_start -= w as i64;
+        z.strstart -= w;
+        let kept = z.strstart;
+        slide(&mut z, kept);
+        room += w;
+    }
+    let size = least(room, z.end_in - z.next_in);
+    let to = z.strstart;
+    read_buf(&mut z, &input, to, size);
+    z.strstart += size;
+    let most = least((z.sym_end + 1) * 4 - 5, MAX_STORED);
+    let left = (z.strstart as i64 - z.block_start) as usize;
+    let empty = z.next_in == z.end_in;
+    if left >= least(most, w) || ((left > 0 || mode == FINISH) && mode != NO_FLUSH && empty && left <= most) {
+        let taken = least(left, most);
+        let last = mode == FINISH && empty && taken == left;
+        let flag = if last { 1usize } else { 0usize };
+        let start = z.block_start as usize;
+        stored_block(&mut z, start, taken, flag);
+        z.block_start += taken as i64;
+        flush_pending(&mut z);
+        if last { return FINISH_STARTED; }
+    }
+    NEED_MORE
+}
+
+fn run_blocks(z: &mut Deflater, input: &[u8], mode: usize) -> usize uses alloc {
+    if z.level == 0 { return deflate_stored(&mut z, &input, mode); }
+    if z.strategy == HUFFMAN_ONLY { return deflate_huff(&mut z, &input, mode); }
+    if z.strategy == RLE { return deflate_rle(&mut z, &input, mode); }
+    if z.level < 4 { return deflate_fast(&mut z, &input, mode); }
+    deflate_slow(&mut z, &input, mode)
+}
+
+fn gzip_header(z: &mut Deflater) uses alloc {
+    push(&mut z.out, 0x1f);
+    push(&mut z.out, 0x8b);
+    push(&mut z.out, 8);
+    for i in 0usize..5 { push(&mut z.out, 0); }
+    let speed: usize = if z.level == 9 { 2 } else if z.strategy >= HUFFMAN_ONLY || z.level < 2 { 4 } else { 0 };
+    push(&mut z.out, speed);
+    // The system: Darwin, where the reference streams were made.
+    push(&mut z.out, 19);
+}
+
+fn little_endian(z: &mut Deflater, value: usize) uses alloc {
+    for i in 0usize..4 { push(&mut z.out, value >> (8 * i as u32)); }
+}
+
+// One call of deflate().
+fn deflate(z: &mut Deflater, input: &[u8], mode: usize) uses alloc {
+    let old_flush = z.last_flush;
+    z.last_flush = mode as i64;
+    if z.out.len() > z.sent {
+        flush_pending(&mut z);
+        if z.avail_out == 0 {
+            z.last_flush = -1;
+            return;
+        }
+    } else if z.next_in == z.end_in && mode as i64 <= old_flush && mode != FINISH {
+        return;
+    }
+    if z.status == INIT_STATE {
+        z.status = BUSY_STATE;
+        if z.gzip {
+            gzip_header(&mut z);
+            flush_pending(&mut z);
+        }
+    }
+    if z.next_in < z.end_in || z.lookahead > 0 || (mode != NO_FLUSH && z.status < FINISH_STATE) {
+        let state = run_blocks(&mut z, &input, mode);
+        if state == FINISH_STARTED || state == FINISH_DONE { z.status = FINISH_STATE; }
+        if state == NEED_MORE || state == FINISH_STARTED {
+            if z.avail_out == 0 { z.last_flush = -1; }
+            return;
+        }
+        if state == BLOCK_DONE {
+            stored_block(&mut z, 0, 0, 0);
+            if mode == FULL_FLUSH {
+                for i in 0usize..z.hash_size { z.head[i] = 0; }
+                if z.lookahead == 0 {
+                    z.strstart = 0;
+                    z.block_start = 0;
+                    z.unhashed = 0;
+                }
+            }
+            flush_pending(&mut z);
+            if z.avail_out == 0 {
+                z.last_flush = -1;
+                return;
+            }
+        }
+    }
+    if mode != FINISH || !z.gzip || z.status == TRAILER_DONE { return; }
+    let crc = z.crc;
+    little_endian(&mut z, crc);
+    let size = z.end_in;
+    little_endian(&mut z, size);
+    flush_pending(&mut z);
+    z.status = TRAILER_DONE;
+}
+
+// ---- CPython's zlib module ----
+
+// Call deflate until it leaves room in the output buffer. The buffer grows by
+// blocks of 32 KiB, 64 KiB, 256 KiB, 1 MiB, 4 MiB, 8 MiB and then 16 MiB.
+fn drive(z: &mut Deflater, input: &[u8], mode: usize) uses alloc {
+    let sizes = [32768usize, 65536, 262144, 1048576, 4194304, 8388608, 16777216];
+    z.avail_out = sizes[0];
+    deflate(&mut z, &input, mode);
+    for i in 1usize..64 {
+        if z.avail_out > 0 { return; }
+        z.avail_out = if i < 7 { sizes[i] } else { sizes[6] };
+        deflate(&mut z, &input, mode);
+    }
+    assert false;
+}
+
+pub fn compress(z: &mut Deflater, data: &[u8]) uses alloc {
+    z.next_in = 0;
+    z.end_in = data.len();
+    if z.gzip { z.crc = extended_crc(&z.crc_table, z.crc, &data); }
+    drive(&mut z, &data, NO_FLUSH);
+}
+
+pub fn flush(z: &mut Deflater, mode: usize) uses alloc {
+    drive(&mut z, b"", mode);
+}
+
+pub fn compress_all(z: &mut Deflater, data: &[u8]) uses alloc {
+    z.next_in = 0;
+    z.end_in = data.len();
+    if z.gzip { z.crc = extended_crc(&z.crc_table, z.crc, &data); }
+    drive(&mut z, &data, FINISH);
+}
+
+pub fn output(z: &mut Deflater) -> Vec<u8> uses alloc {
+    z.sent = 0;
+    let bytes = mem_replace(&mut z.out, vec_new());
+    return bytes;
+}
+
+// ---- crc32.c ----
+
+fn crc_entries(out: &mut Vec<usize>) uses alloc {
+    let ready = vec_try_reserve(&mut out, 256);
+    assert ready;
+    for n in 0usize..256 {
+        let mut c = n;
+        for k in 0usize..8 { c = if c % 2 == 1 { 0xedb88320 ^ (c / 2) } else { c / 2 }; }
+        vec_push(&mut out, c);
+    }
+}
+
+fn extended_crc(table: &[usize], crc: usize, data: &[u8]) -> usize {
+    let mut c = crc ^ 0xffffffff;
+    for i in 0usize..data.len() { c = table[(c ^ data[i] as usize) % 256] ^ (c / 256); }
+    c ^ 0xffffffff
+}
+
+pub fn crc32(data: &[u8]) -> usize uses alloc {
+    let mut table: Vec<usize> = vec_new();
+    crc_entries(&mut table);
+    extended_crc(&table, 0, &data)
+}
