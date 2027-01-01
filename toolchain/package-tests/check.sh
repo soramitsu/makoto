@@ -16,7 +16,7 @@
 # Linux, and service-gate-reader needs a kamotsu of language 0.1.
 #
 # The original transcripts came from kamotsu at 48cecfbf. The archived S0
-# build below supplied example-norito, lean-state-{helpers,large,native,nested},
+# build below supplied example-norito, gate-release, lean-state-{helpers,large,native,nested},
 # proof-models, service-seeds, service-sorted, service-std-text, soundness-open and
 # superoptimize-lean. It also reproduced service-sanitizers.
 # Its build fingerprint is

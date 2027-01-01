@@ -9,11 +9,18 @@ printf "\\$(printf %o $((byte ^ 1)))" | dd of=presented/transfer bs=1 seek="$at"
 must test "$(cmp -l presented/transfer release/transfer | wc -l)" -eq 1
 verify transfer
 
-fresh 'evidence beyond the limit of the profile'
+fresh 'evidence at the limit of the profile, with the wrong digest'
 must test "$(flat $certificate | sed -n 's/^\.toolchain\.saniwa_profile //p')" = '"saniwa/0.1"'
 first=presented/transfer.evidence/$(flat $certificate | sed -n 's/^\.obligations\[0\]\.evidence "sha256:\(.*\)"$/\1/p')
 must test -f "$first"
-# One byte more than the 128 MiB that the profile saniwa/0.1 allows.
+# At the 128 MiB limit the digest is checked. One more byte must be
+# refused on size before reading the object into memory.
+dd if=/dev/zero of="$first" bs=1 count=1 seek=134217727 2> /dev/null
+must test "$(wc -c < "$first")" -eq 134217728
+verify transfer
+
+fresh 'evidence beyond the limit of the profile'
+must test -f "$first"
 dd if=/dev/zero of="$first" bs=1 count=1 seek=134217728 2> /dev/null
 must test "$(wc -c < "$first")" -eq 134217729
 verify transfer
