@@ -21,6 +21,12 @@ sh toolchain/build-tool.sh "$compiler" $here/cases.mkt "$tmp/core-cases" --tests
 # Run a command with a limit of 60 s of processor time, so that a computation
 # that does not end is a failure and a busy machine is not.
 limited() { (ulimit -t 60; exec "$@") < /dev/null; }
+case $(uname -s) in
+    MINGW*|MSYS*|CYGWIN*)
+        # Git Bash has no CPU limit. Use the harness's wall-clock allowance.
+        timeout --version 2>/dev/null | grep -q coreutils || { echo "validate: GNU timeout required" >&2; exit 1; }
+        limited() { timeout 600 "$@" < /dev/null; } ;;
+esac
 
 limited "$tmp/tests" > "$tmp/out" 2>&1 || { cat "$tmp/out" >&2; exit 1; }
 
