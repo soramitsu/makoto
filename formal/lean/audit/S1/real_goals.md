@@ -6151,8 +6151,63 @@ give the result of each total body on both cursors at sufficient
 budgets. The result satisfies the decoded postcondition.
 A separate [safety rule](HostTypedMixedRuns.lean) covers resource
 refusal and smaller budgets outside the discovered task list.
-The one possible service handoff is a potentially diverging
-entry. Its guarantee still uses the reference service drivers.
+The only possible handoff is at a service entry that may diverge.
+
+**Replacing a Windows service driver**
+
+[The handoff proof](HostTypedMixedSuffix.lean) starts with an admissible
+request that satisfies the decoded preconditions. It uses the dispatcher
+on the original Core bytes to recover the initial task pool. Ordinary
+success and a resource refusal cannot account for this transfer.
+
+[The replacement rule](HostTypedMixedPolicy.lean) keeps the reference
+depth and step thresholds for total bodies. When the service has no
+postconditions, its remaining obligation is precise. No reachable pool
+may fault, and each running pool must have a next step. These conditions
+are necessary and sufficient for the checked Windows pair. They do not
+imply that a particular thread eventually runs.
+
+[The restriction proof](HostTypedMixedRestriction.lean) lets a driver
+narrow the choices at a reached reference pool. Each new move must be a
+reference move, and at least one move must remain whenever the reference
+can step. Checking inclusion alone would allow a driver to deadlock.
+Agreement on active task actions and the atomic wrapping operation
+suffices, even when the drivers differ on unreachable states.
+
+[The paired theorem](HostTypedMixedReplacement.lean) derives the service
+slot and its empty postcondition list from the checked program. It applies
+to every observation, allocation oracle and initial cursor. A driver that
+faults on demand fails whenever an admissible request reaches a handoff.
+The theorem leaves correspondence between a native Windows scheduler
+and these transitions open.
+
+[Terminal selection](HostTypedMixedMaximal.lean) gives an equivalent
+condition on the actual service handoffs. Each accepted finite prefix
+has a return or a coherent infinite continuation. The release theorem
+allows a different funded policy for each request. It preserves the
+typed main result for the same entry on both targets.
+
+**Ownership at worker shutdown**
+
+[The Windows model](WindowsWorkerSlot.lean) distinguishes reservation
+from collection. If the worker finishes while the joiner waits, the
+cooperative protocol can already record a return. The native model
+keeps the exact recipient and value until collection. No second join
+or detach is admitted in the meantime. With detach, whichever party
+arrives last takes responsibility for disposal.
+
+[The history theorem](WindowsWorkerHistory.lean) accounts separately
+for delivery to the joiner and removal of the value. The
+[registry projection](WindowsWorkerTable.lean) permits arbitrary
+interleaving with other workers, even when a failed thread launch
+consumes an identity. Each successfully launched worker has one finish
+and one consumption of the handle at removal. This uses atomic changes to the
+registry and the source ownership discipline.
+[Lookup and removal](WindowsWorkerLinks.lean) use the first matching
+link. [The registry theorem](WindowsWorkerRegistry.lean) derives fresh
+identities from the initial list, covers insertion followed by rollback
+and excludes self-join. Execution of the pointer operations, waits
+and callbacks is a separate obligation.
 
 [The fork transfer](HostTypedForkTransfer.lean) starts
 at a decoded spawn with [checked arguments](HostTypedSpawnSite.lean).

@@ -393,6 +393,25 @@ Echo uses the reference service at task 10. Its [scheduler theorem](../formal/le
 covers admitted decisions in the model, including the choice to report
 a failed lock callback. It establishes neither fairness nor termination.
 
+[The replacement criterion](../formal/lean/audit/S1/HostTypedMixedReplacement.lean)
+reduces certification of another Echo driver to fault freedom and
+progress at reachable running pools after each admissible handoff.
+[The entry theorem](../formal/lean/audit/S1/HostTypedMixedMaximal.lean)
+also admits a different funded policy for each request. Neither result
+requires a scheduler choice for the other fourteen packages.
+
+[The Windows worker proof](../formal/lean/audit/S1/WindowsWorkerTable.lean)
+models registry updates under `tasks_lock`. A join reserves the result
+before waiting, even if the worker already finished. For each successfully
+launched worker removed from the modeled registry, the proof counts one
+finish and one consumption of the handle. It accounts for the value
+assigned to copying or disposal. Actual copying and callbacks depend
+on the buffer, size and supplied drop function. The model
+assumes source ownership, atomic registry changes and successful
+waits for collection. [The list proof](../formal/lean/audit/S1/WindowsWorkerRegistry.lean)
+also covers rollback when thread creation fails. The implementation
+of the lock, pointer accesses and callbacks remains open.
+
 The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
 reads the entry from that same Core and requires a body for every
 spawn target and lock callback. The [scheduler proof](../formal/lean/audit/S1/HostFuelWindows.lean)

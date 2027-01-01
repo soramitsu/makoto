@@ -45344,8 +45344,69 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 47,783 declarations and 8,728 named conclusions
-in 3,044 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The `task-levels` audit adds 45 conclusions while retaining the
+previous 8,728 in order. [The driver replacement theorem](../formal/lean/audit/S1/HostTypedMixedReplacement.lean)
+uses the original Core and the checked pair of releases. It reduces the
+choice of a service driver to fault exclusion and progress after each
+reachable handoff. A driver that faults on its first request fails this
+test whenever a handoff is reachable. [The local proof](../formal/lean/audit/S1/HostTypedMixedRestriction.lean)
+permits fewer transitions if an enabled move remains at each reachable
+running pool. It does not establish fairness or a refinement of the
+native Windows scheduler.
+
+[Terminal selections](../formal/lean/audit/S1/HostTypedMixedMaximal.lean)
+give the same criterion for the service. This also proves the typed
+entry result for a paired release with a different funded policy for
+each request. A running service can continue indefinitely.
+
+[The registry proof](../formal/lean/audit/S1/WindowsWorkerTable.lean)
+projects an interleaving of worker operations onto one spawned identity.
+An allocation failure leaves the counter unchanged. A thread creation
+failure consumes an identity and leaves a hole. Neither changes an
+older worker. For every successfully launched worker that is later removed,
+the [history proof](../formal/lean/audit/S1/WindowsWorkerHistory.lean)
+counts one finish and one consumption of its handle. It accounts for
+the exact value a join must copy, even if the worker finished first.
+The [step proof](../formal/lean/audit/S1/WindowsWorkerSlot.lean) also
+checks that a second reservation, detach during a pending join and
+premature collection fail. It assumes source ownership and atomic
+registry changes.
+
+[The list model](../formal/lean/audit/S1/WindowsWorkerLinks.lean) uses the
+first matching link and the last assigned ID. [The simulation](../formal/lean/audit/S1/WindowsWorkerRegistry.lean)
+starts with only the root. Its example launches worker 2, fails to
+launch worker 3, starts worker 4 and then joins worker 2. Collection
+removes worker 2 from behind worker 4. The last worker finishes after detach. Self-join
+is impossible at every state. The proof assumes atomic updates under
+the lock. Pointer safety, OS wakeup and execution of the disposer
+remain open.
+
+Reproduce the proof using the task allowances command above. For the
+plan and rejection controls, run the following from the repository root
+with the self-hosted package driver.
+
+```sh
+work=$(mktemp -d)
+sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
+  formal/native/s1_calls "$work/calls"
+sh formal/native/s1_calls/test.sh "$work/calls"
+sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
+  formal/native/s1_package "$work/stage"
+S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
+```
+
+The full list of roots was 6,724 bytes. The old 4,096-byte argument
+buffer refused it before the import walk. The scheduler now passes
+the names in a file and checks the list again after replay. The
+negative control puts a missing module after 5,120 bytes of valid
+names. The Windows x64 and Linux staging tools produced identical
+schedules and file contents for all 4,365 files across 814 layers,
+including shared dependencies and generated Echo inputs. The Windows
+x64 scheduler probe produced 12 I/O histories. The Makoto checker
+accepted the full list and rejected all 12 single-history omissions.
+
+The kernel replay checked 48,051 declarations and 8,773 named conclusions
+in 3,055 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests
