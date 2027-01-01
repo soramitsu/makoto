@@ -50,8 +50,8 @@ goal = "g1"
 EOF
 "$bin" lock lock >manifest
 jq -e '.locked == {"first":"g1","second":"g2"} and .toolchain.kernel.version == "3"' manifest >/dev/null
-"$bin" checker lock >build
-[[ $(cat build) == checker ]]
+"$bin" checker lock >checker-build.txt
+[[ $(cat checker-build.txt) == checker ]]
 : >empty
 reject lock empty
 reject checker empty
