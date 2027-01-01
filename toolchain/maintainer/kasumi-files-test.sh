@@ -1,6 +1,8 @@
 #!/bin/sh
 # Exercise the pinned Kasumi files library on disposable local data.
 # The print output and status codes cover only deterministic host responses.
+# The numbers of proofs, examples and tests are those of the libraries that
+# libraries/sources.toml pins. An older hex, sha2 or zeroize gives others.
 set -eu
 regular=$1
 checked=$2
@@ -125,7 +127,7 @@ cmp "$tmp/original" "$tmp/imported" || fail "library sources"
 [ "$(grep -c '^#file ' "$tmp/locked")" -eq 45 ] || fail modules
 [ "$(grep -c '^#spec ' "$tmp/locked")" -eq 45 ] || fail specifications
 [ "$(grep -c '^#proof ' "$tmp/locked")" -eq 7 ] || fail proofs
-[ "$(grep -c '^example ' "$tmp/locked")" -eq 1045 ] || fail examples
+[ "$(grep -c '^example ' "$tmp/locked")" -eq 1048 ] || fail examples
 [ "$(grep -c '^#\[test\]' "$tmp/locked")" -eq 22 ] || fail tests
 
 mkdir "$tmp/data"
@@ -156,7 +158,7 @@ TEXT
 for tool in "$regular" "$checked"; do
     "$tool" < "$tmp/locked" > "$tmp/client.c" || fail "client build $tool"
     if [ "$tool" = "$checked" ]; then
-        [ "$(grep -c '^m_bool admitted=1;' "$tmp/client.c")" -eq 1045 ] || fail "checked example count"
+        [ "$(grep -c '^m_bool admitted=1;' "$tmp/client.c")" -eq 1048 ] || fail "checked example count"
     fi
     link
     "$tmp/program" > "$tmp/actual" || fail "read_file $tool"
