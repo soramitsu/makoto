@@ -272,37 +272,44 @@ item() { # PACKAGE ITEM
     brief
 }
 
-# A peer on a port of this host for one connection. It sends BYTES, says that
-# no more follow, and waits until the program closes the stream.
 free_port() {
     port=$((20000 + $$ % 20000))
     while netstat -an | grep -Eq "[.:]$port .*LISTEN"; do port=$((port + 1)); done
 }
-connect() { # BYTES PROGRAM ARGUMENT ...
-    # The bytes are octal escapes.
-    # shellcheck disable=SC2059
-    printf "$1" | nc -l 127.0.0.1 "$port" > "$log/peer" &
+# Use the same host operations on every platform, including half-close.
+tcp_peer() {
+    language=0.2.0 profile=makoto-linear/4 package "$work/peer" tcp_peer -
+    printf '\n[capabilities]\nenv = true\nio = true\nalloc = true\nnet = true\ntime = true\n' >> "$work/peer/Kamotsu.toml"
+    cp "$fixtures/tcp_peer.mkt" "$work/peer/src/main.mkt"
+    "$tool" --package "$work/peer" build > "$log/peer-build" 2>&1 || { cat "$log/peer-build" >&2; exit 1; }
+    tcp=$work/peer/target/debug/tcp_peer
+    case "$tool" in *.exe) tcp=$tcp.exe ;; esac
+    port=$("$tcp" 0)
+}
+# Keep one listener for both executions of the same program. Windows
+# reserves the address for a while after a connection closes.
+listen_peer() { # BYTE_OR_EMPTY ...
+    : > "$log/listener"
+    "$tcp" "$port" "$@" > "$log/peer" 2> "$log/listener" &
     peer=$!
-    shift
+    trap 'kill "$peer" 2>/dev/null || :' EXIT
     tries=0
-    until netstat -an | grep -Eq "[.:]$port .*LISTEN"; do
+    until grep -qx ready "$log/listener"; do
         tries=$((tries + 1))
-        [ "$tries" -lt 600 ] || { kill "$peer"; echo "$0: no peer on port $port" >&2; exit 1; }
+        [ "$tries" -lt 600 ] && kill -0 "$peer" 2>/dev/null || { cat "$log/listener" >&2; echo "$0: no peer on port $port" >&2; exit 1; }
         sleep 0.1
     done
+}
+connect() { # PROGRAM ARGUMENT ...
     status=0
     "$@" > "$log/child" 2>&1 || status=$?
-    # A program that ends without a connection leaves the peer waiting.
-    tries=0
-    while kill -0 "$peer" 2> /dev/null; do
-        tries=$((tries + 1))
-        [ "$tries" -lt 600 ] || { kill "$peer"; echo "$0: the program ended with $status and without a connection" >&2; exit 1; }
-        sleep 0.1
-    done
-    wait "$peer" || { echo "$0: the peer failed" >&2; exit 1; }
     must test ! -s "$log/child"
-    must test ! -s "$log/peer"
     note "the program ended with $status"
+}
+finish_peer() {
+    wait "$peer" || { echo "$0: the peer failed" >&2; exit 1; }
+    trap - EXIT
+    must test ! -s "$log/peer"
 }
 # The identity and digest of each goal of a package, in the order of the names.
 goals_of() { # PACKAGE

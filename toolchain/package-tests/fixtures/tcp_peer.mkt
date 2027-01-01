@@ -1,0 +1,85 @@
+// A loopback peer for service-tcp and service-packages-echo.
+// Zero picks a free port. A port alone tests the echo server. A byte or
+// empty argument after the port supplies each receiving client's whole input.
+use std::decimal::argument;
+
+fn send(h: i64, data: &[u8], until: u64) -> bool uses net {
+    let mut sent = 0usize;
+    for i in 0usize..data.len() {
+        if sent >= data.len() { return false; }
+        let n = os_send(h, &data, sent, data.len() - sent, until);
+        if n <= 0 || n as usize > data.len() - sent { return false; }
+        sent += n as usize;
+        if sent == data.len() { return true; }
+    }
+    false
+}
+
+fn deadline() -> u64 uses time {
+    let now = os_steady_ms();
+    if now < 0 { return 0; }
+    (now as u64) + 60000
+}
+
+fn exchange(h: i64) -> bool uses net, time, io {
+    let until = deadline();
+    if until == 0 { return false; }
+    if !send(h, b"on", until) || os_sleep_ms(1000) != 0 ||
+        !send(h, b"e\ntwo\nthr", until) || os_shutdown(h, 1) != 0 { return false; }
+    // The caller compares every byte. Eight single-byte reads and EOF suffice.
+    let mut buf = [0u8; 9];
+    for i in 0usize..9usize {
+        let n = os_recv(h, &mut buf, 0, 9, until);
+        if n <= 0 { return n == 0; }
+        print_bytes(&buf[0..n as usize]);
+    }
+    false
+}
+
+fn echo(port: u16) -> bool uses net, time, io {
+    // Retry only before the single connection the server accepts.
+    for i in 0usize..100usize {
+        let h = os_connect(b"127.0.0.1", 9, port, 500);
+        if h > 0 {
+            let good = exchange(h);
+            return os_net_close(h) == 0 && good;
+        }
+        if os_sleep_ms(50) != 0 { return false; }
+    }
+    false
+}
+
+fn give(listener: i64, data: &[u8]) -> bool uses net, time {
+    let until = deadline();
+    if until == 0 { return false; }
+    let h = os_accept(listener, until);
+    if h < 0 { return false; }
+    let mut reply = [0u8; 1];
+    let sent = data.len() == 0 || os_send(h, &data, 0, 1, until) == 1;
+    let mut received = -1i64;
+    if sent && os_shutdown(h, 1) == 0 { received = os_recv(h, &mut reply, 0, 1, until); }
+    os_net_close(h) == 0 && received == 0
+}
+
+fn main() -> u8 uses env, io, net, time {
+    let port = match argument(1, 65535) { Some(p) => p as u16, None => { return 2; }, };
+    let mut data = [0u8; 1];
+    let first = os_arg(2, &mut data);
+    if port != 0 && first == -2 { return if echo(port) { 0 } else { 1 }; }
+    let listener = os_listen(b"127.0.0.1", 9, port, 1);
+    if listener < 0 { return 1; }
+    let mut good = true;
+    if port == 0 {
+        let bound = os_local_port(listener);
+        good = bound > 0;
+        print_int(bound);
+    } else {
+        eprint_bytes(b"ready\n");
+        for i in 2usize..4usize {
+            let n = os_arg(i, &mut data);
+            if n == -2 { break; }
+            if n < 0 || !give(listener, &data[0..n as usize]) { good = false; break; }
+        }
+    }
+    if os_net_close(listener) == 0 && good { 0 } else { 1 }
+}

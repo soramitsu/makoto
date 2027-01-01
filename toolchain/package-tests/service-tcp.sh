@@ -1,10 +1,9 @@
 # A linear TCP stream: the capability, what the interpreter says about it, the
 # one way to close it on every path, and verified programs that receive from
-# a peer on this host (kotowari/09 section 4, S2-25). They need the program nc.
+# a peer on this host (kotowari/09 section 4, S2-25).
 . "$here/lib.sh"
 grown
-command -v nc > /dev/null || skip 'because this host has no nc for the other end of a connection'
-free_port
+tcp_peer
 client() { # DIRECTORY GRANT
     language=0.2.0 profile=makoto-linear/4
     package "$1" linear_tcp -
@@ -46,8 +45,10 @@ note 'A verified program closes the stream before it looks at an error'
 cd granted
 policy verifier-policy.toml net
 release_twice linear_tcp
-connect '\052' "$release_artifact"
-connect '' "$release_artifact"
+listen_peer '*' ''
+connect "$release_artifact"
+connect "$release_artifact"
+finish_peer
 cd ..
 
 stream=s2_25_stream_dropped_on_error_path
@@ -63,6 +64,7 @@ fn main() uses net {
 refused thrown
 note 'Closed once on both paths'
 copy "$fixtures/services/$stream" receiver
+port=$("$tcp" 0)
 file receiver/src/main.mkt 'use std::net;
 fn first_byte(s: net::TcpStream) -> Result<u8, i64> uses net {
     let mut buf: [u8; 1] = [0u8; 1];
@@ -81,7 +83,9 @@ accepted receiver
 cd receiver
 policy verifier-policy.toml net
 release_twice $stream
-connect '\111' "$release_artifact"
+listen_peer I
+connect "$release_artifact"
+finish_peer
 cd ..
 note 'Closed twice'
 pkg=receiver
