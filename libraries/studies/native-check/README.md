@@ -15,7 +15,7 @@ The HKDF example exports HMAC and SHA-2 alongside it.
 python3 -B libraries/checkout.py
 work=$(mktemp -d)
 python3 -B libraries/studies/native-check/export.py hkdf "$work/trial"
-target/release/kamotsu --package "$work/trial/hkdf" check
+target/makoto/bin/kamotsu --package "$work/trial/hkdf" check
 ```
 
 Use `export.py --help` to list the available packages. The exporter checks

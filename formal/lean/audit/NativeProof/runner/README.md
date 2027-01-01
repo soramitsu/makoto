@@ -65,7 +65,7 @@ Five changed copies supply the controls.
 The separate big integer corpus accepts a path to the compiler under test.
 
 ```sh
-bash audit/NativeProof/big_integer_corpus.sh ../../target/release/kamotsu
+bash audit/NativeProof/big_integer_corpus.sh ../../target/makoto/bin/kamotsu
 ```
 
 Its case file contains one specification, body and zero or more edits per

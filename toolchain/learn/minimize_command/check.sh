@@ -113,19 +113,26 @@ once() {
 }
 # interrupted SIGNAL PROBES WORD ... : stop a search that saves when its file has
 # three measurements, then resume it. whole.json has the same search of PROBES
-# measurements without a stop, and this one has to end with the same file.
+# measurements without a stop, and this one has to end with the same file. SIGTERM
+# goes to the named program alone, as from `kill`, and the others to all of them.
 interrupted() {
-    signal=$1 probes=$2 form=json name=whole why='' waited=0
+    signal=$1 probes=$2 form=json name=whole why=''
     shift 2
     rm -f "${work:?}/stopped.json"
     [ -z "$makotoc" ] || core
     (search grouped "$@" --probes "$probes" --save stopped.json) > "$top/out" 2> "$top/err" &
     searching=$!
-    while [ "$(rows "$work/stopped.json")" -lt 3 ] && kill -0 "$searching" 2>/dev/null; do sleep 1; waited=$((waited + 1)); done
-    kill -s "$signal" -- "-$searching" 2>/dev/null || why="the search ended before SIG$signal"
+    while [ "$(rows "$work/stopped.json")" -lt 3 ] && kill -0 "$searching" 2>/dev/null; do sleep 1; done
+    whom=-$searching
+    [ "$signal" != TERM ] || whom=$searching
+    kill -s "$signal" -- "$whom" 2>/dev/null || why="the search ended before SIG$signal"
     status=0
     wait "$searching" 2>/dev/null || status=$?
     [ "$status" -gt 128 ] || why=${why:-"the status after SIG$signal is $status"}
+    # What it started has to end too, after the measurement in progress.
+    waited=0
+    while kill -0 -- "-$searching" 2>/dev/null && [ "$waited" -lt "${CASE_SECONDS:-300}" ]; do sleep 1; waited=$((waited + 1)); done
+    if kill -0 -- "-$searching" 2>/dev/null; then why=${why:-"the search still runs after SIG$signal"}; kill -s KILL -- "-$searching"; fi
     # A program that is stopped cannot remove its temporary files.
     find "$top/temporary" -mindepth 1 -delete
     before=$(rows "$work/stopped.json")

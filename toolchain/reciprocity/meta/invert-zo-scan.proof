@@ -1,0 +1,67 @@
+; Scan the first i bucket heads, starting from zero.
+(def ZoScan (-> JwIndex PdUnary JzAddr Prop)
+  (fn idx JwIndex ptr PdUnary scan JzAddr
+    (Pi h RwAddr
+      (And (BiEq (scan h BiZ) BiZ)
+           (Pi i BiI (-> (BiNat i)
+             (BiMax (scan h i) (idx (h (ptr i))) (scan h (BiS i)))))))))
+
+; At a successor the maximum is either the previous result or
+; the newly read index. Carry a witness in the first case and
+; use the last position in the second, allowing ties.
+(thm ZoScanPeak
+  (-> BiInj BiSep (Pi idx JwIndex ptr PdUnary scan JzAddr L BiI h RwAddr
+    (-> (ZoScan idx ptr scan) (BiNat L) (ZoPeak idx ptr L h (scan h L)))))
+  (fn inj BiInj sep BiSep idx JwIndex ptr PdUnary scan JzAddr L BiI h RwAddr
+      law (ZoScan idx ptr scan) nat (BiNat L)
+    (let at (fn j BiI (idx (h (ptr j)))) (let s (scan h)
+    (let high (fn i BiI n BiI (Pi j BiI (-> (BiLt j i) (BiLe (at j) n))))
+    (let found (fn i BiI n BiI (Pi R Prop (-> (Pi j BiI (-> (BiLt j i) (BiEq (at j) n) R)) R)))
+    (let source (fn i BiI n BiI (Or (BiEq n BiZ) (found i n)))
+    (let peak (fn i BiI (ZoPeak idx ptr i h (s i)))
+    (let zero (fn i BiI (inl (BiEq BiZ BiZ) (found i BiZ) (BiRefl BiZ)))
+    (let hit (fn i BiI j BiI live (BiLt j i)
+          (inr (BiEq (at j) BiZ) (found i (at j))
+            (fn R Prop use (Pi k BiI (-> (BiLt k i) (BiEq (at k) (at j)) R))
+              (use j live (BiRefl (at j))))))
+      (law h (peak L)
+        (fn start (BiEq (s BiZ) BiZ)
+            step (Pi i BiI (-> (BiNat i) (BiMax (s i) (at i) (s (BiS i)))))
+          (let extend (fn i BiI ni (BiNat i) prior (peak i)
+              (let n (s i) (let x (at i) (let m (s (BiS i))
+              (let old (left (high i n) (source i n) prior)
+              (let choose (Or (BiEq m n) (BiEq m x))
+                (step i ni (peak (BiS i))
+                  (fn le (BiLe n m) rest (And (BiLe x m) choose)
+                    (rest (peak (BiS i))
+                      (fn last (BiLe x m) which choose
+                        (pair (high (BiS i) m) (source (BiS i) m)
+                          (fn j BiI live (BiLt j (BiS i))
+                            (RwSplit j i (BiDown inj j i live) (BiLe (at j) m)
+                              (fn eq (BiEq j i)
+                                (BiSym j i eq (fn k BiI (BiLe (at k) m)) last))
+                              (fn lt (BiLt j i)
+                                (BiTrans (at j) n m (old j lt) le))))
+                          (which (source (BiS i) m)
+                            (fn keep (BiEq m n)
+                              (BiSym m n keep (source (BiS i))
+                                (ZoInspect idx ptr i h n prior (source (BiS i))
+                                  (zero (BiS i))
+                                  (fn j BiI lt (BiLt j i)
+                                    (hit (BiS i) j (BiNext (BiS j) i lt))))))
+                            (fn take (BiEq m x)
+                              (BiSym m x take (source (BiS i))
+                                (hit (BiS i) i (BiSelf (BiS i)))))))))))))))))
+          (let P (fn i BiI (And (BiNat i) (peak i)))
+            (right (BiNat L) (peak L)
+              (nat P
+                (pair (BiNat BiZ) (peak BiZ) (BiSelf BiZ)
+                  (pair (high BiZ (s BiZ)) (source BiZ (s BiZ))
+                    (fn j BiI bad (BiLt j BiZ)
+                      (sep j (BiZeroOnly sep (BiS j) bad) (BiLe (at j) (s BiZ))))
+                    (inl (BiEq (s BiZ) BiZ) (found BiZ (s BiZ)) start)))
+                (fn i BiI before (P i)
+                  (before (P (BiS i))
+                    (fn ni (BiNat i) previous (peak i)
+                      (pair (BiNat (BiS i)) (peak (BiS i))
+                        (BiNext BiZ i ni) (extend i ni previous)))))))))))))))))))))

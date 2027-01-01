@@ -76,6 +76,13 @@ part_cases() {
     for cases in "$here"/cases*.txt; do
         "$bin/front" "$cases" || fail "$cases differs"
     done
+    # The fields of an invariant are a second type of Core. Its name is not one
+    # of the source, so no reference has it.
+    awk '/^# / { on = $2 == "one-declaration-of-an-invariant"; $0 = $1 " " $2 " " $3 } on' "$here/cases_facts.txt" > "$tmp/one"
+    "$bin/front" "$tmp/one" core > "$tmp/one.core" || fail "the case of an invariant has no program"
+    sed 's/.*,"types":\[//' "$tmp/one.core" | grep -o '{"Struct":{\|{"Refine":{\|"name":{"module":"intervals","name":"[^"]*"}' > "$tmp/one.types"
+    printf '%s\n' '{"Struct":{' '"name":{"module":"intervals","name":"{fields#Range}"}' '{"Refine":{' '"name":{"module":"intervals","name":"Range"}' |
+        cmp - "$tmp/one.types" || fail "an invariant has other types"
     # One array literal is too long to be stored.
     awk 'BEGIN {
         printf "# array-of-65536-elements 0.1\n== src/main.mkt\nfn main() { let a = ["
@@ -178,7 +185,9 @@ part_mutants() {
 # `to TEXT` after it damage the Core first, as a test does before it calls the
 # validator. A change to the same text only asks that the text is there.
 part_runs() {
-    awk '/^case / { print $2 }' "$here/runs.txt" > "$tmp/names"
+    streaming=language_tests/constants::streaming_bytes_reuse_the_live_workspace_budget_between_calls.1
+    reading=language_tests/runtime::input_retries_interruption_and_propagates_read_errors_before_the_call_returns.1
+    { awk '/^case / { print $2 }' "$here/runs.txt"; echo $reading; } > "$tmp/names"
     awk 'NR == FNR { wanted[$1] = 1; next } /^# / { on = $2 in wanted } on' "$tmp/names" "$here"/cases*.txt > "$tmp/wanted"
     "$bin/front" "$tmp/wanted" core > "$tmp/cores" || fail "a case of runs.txt has no program"
     LC_ALL=C awk 'FNR == 1 { file++ }
@@ -192,6 +201,39 @@ part_runs() {
         /^> / && ready { print "program " program; ready = 0 }
         { print }' "$tmp/cores" "$here/runs.txt" > "$tmp/replay"
     "$bin/core-cases" check "$tmp/replay" || fail "a run differs from runs.txt"
+    # Two tests give their program bytes to read, and the runner passes on its
+    # own input. A run that needs too much workspace takes none of it.
+    given() { # NAME INPUT OUTPUT, the requests on standard input
+        { awk -v name="$1" '/^# / { on = $2 == name } on && /^\{"consts":/ { print "program " $0 }' "$tmp/cores"; cat; } > "$tmp/asked"
+        # The two texts are formats with octal escapes.
+        # shellcheck disable=SC2059
+        printf "$2" | "$bin/core-cases" check "$tmp/asked" > "$tmp/out" || { cat "$tmp/out" >&2; fail "another run of $1"; }
+        asked=$(grep -c '^> ' "$tmp/asked")
+        # shellcheck disable=SC2059
+        { printf "$3"; echo "$asked of $asked requests answered as stored"; } | cmp - "$tmp/out" || fail "another output of $1"
+    }
+    given $streaming '\000\377' '0\n255\nend' <<'END'
+> set input on
+> set workspace 3
+> entry
+resource limit: more than 3 live scratch bytes
+> set workspace 4
+> entry
+exit 255
+no failed
+no undefined
+no unknown
+no violation
+END
+    given $reading '\377' '' <<'END'
+> set input on
+> entry
+exit 255
+no failed
+no undefined
+no unknown
+no violation
+END
     # Two of those tests also assert that profile 0.1 refuses their program.
     for name in src-tests_02-collections-686 tests_02/boxed_examples::closed_boxes_supply_fresh_owners_for_arguments_and_outcomes.1; do
         awk -v name="$name" '/^# / { on = $2 == name } on && /^\{"consts":/' "$tmp/cores" > "$tmp/core.json"

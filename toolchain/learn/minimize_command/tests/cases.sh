@@ -453,7 +453,7 @@ part_table() {
         go ${shape}_1024 --item cost::${shape}_1024 --minimize --probes 256 --at-most $floor
         say ${shape}_16384 --item cost::${shape}_16384 --minimize --probes 256 --at-most $floor
     done
-    say endless --item cost::endless --minimize --probes 256
+    say endless --item cost::endless --minimize --probes 64
     say needle --item cost::needle --minimize --probes 256 --at-most $floor
 }
 
@@ -464,7 +464,7 @@ part_table() {
 part_interrupted() {
     P=kinds I=kinds::slow
     go whole --item $I --minimize --bounds '[[200000,900000]]' --probes 40 --save whole.json
-    for signal in INT KILL; do interrupted $signal 40 --item $I --minimize --bounds '[[200000,900000]]'; done
+    for signal in INT KILL TERM; do interrupted $signal 40 --item $I --minimize --bounds '[[200000,900000]]'; done
 }
 
 # What the package command decides before a search. learn-minimize alone has

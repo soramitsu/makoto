@@ -1,6 +1,8 @@
 // Lift the certificate writer and reader from the source of the production
 // modules to Lean. Every form without a translation here is refused.
-//   certificate_writer lift ob_term.mkt ob_goals.mkt cert_value.mkt cert_digest.mkt np_cert.mkt
+//   certificate_writer writer ob_term.mkt ob_goals.mkt cert_value.mkt cert_digest.mkt np_cert.mkt
+//   certificate_writer reader ob_term.mkt ob_goals.mkt cert_value.mkt cert_digest.mkt np_cert.mkt
+// The model of the reader imports that of the writer.
 mod body;
 mod scope;
 mod value;
@@ -162,12 +164,13 @@ fn translate(l: &mut Lift, s: &Source, names: &[u8]) -> Option<()> uses io, allo
     Some(())
 }
 
-// The output with the earlier text in its places. Of two at one place the
+// The output from a place on, with the earlier text in its places. Of two at one place the
 // later one is the outer one.
-fn print(l: &Lift) -> Option<()> uses io {
-    let mut from = 0usize;
+fn print(l: &Lift, start: usize) -> Option<()> uses io {
+    let mut from = start;
     let n = l.places.len();
-    for i in 0usize..l.out.len() {
+    if start > l.out.len() { return None; }
+    for i in start..l.out.len() {
         for k in 0usize..n {
             if k >= n || n > l.places.len() || n > l.before.len() || from > i || i > l.out.len() { return None; }
             let last = n-1-k;
@@ -182,9 +185,20 @@ fn print(l: &Lift) -> Option<()> uses io {
     Some(())
 }
 
+fn heading(l: &mut Lift, imported: &[u8], name: &[u8], opened: &[u8]) -> Option<()> uses alloc {
+    put(&mut l.out,b"-- Generated from toolchain/nativeproof/np_cert.mkt and its helpers by certificate_writer.sh.\nimport audit.NativeProof.")?;
+    put(&mut l.out,&imported)?;
+    put(&mut l.out,b"\n\nnamespace NativeProof.")?;
+    put(&mut l.out,&name)?;
+    put(&mut l.out,b"\nopen ")?;
+    put(&mut l.out,&opened)?;
+    put(&mut l.out,b"\nset_option linter.unusedVariables false\n")
+}
+
 fn run() -> Option<()> uses env, fs, io, alloc {
     let mode = path_argument(1)?;
-    if !equal(&mode,b"lift") { return None; }
+    let reads = equal(&mode,b"reader");
+    if !reads && !equal(&mode,b"writer") { return None; }
     let terms = load(2,b"ob_term")?;
     let goals = load(3,b"ob_goals")?;
     let values = load(4,b"cert_value")?;
@@ -195,20 +209,23 @@ fn run() -> Option<()> uses env, fs, io, alloc {
         functions: no_names(), first: vec_new(), kinds: vec_new(), writes: vec_new(), gives: 0, given: vec_new(), places: vec_new(), before: vec_new(),
     };
     foreign(&mut l)?;
-    put(&mut l.out,b"-- Generated from toolchain/nativeproof/np_cert.mkt and its helpers by certificate_writer.sh.\n")?;
-    put(&mut l.out,b"import audit.NativeProof.WriterMachine\n\nnamespace NativeProof.CertificateWriterSource\nopen WriterMachine\n")?;
-    put(&mut l.out,b"set_option linter.unusedVariables false\n")?;
+    heading(&mut l,b"WriterMachine",b"CertificateWriterSource",b"WriterMachine")?;
     record(&writer,&mut l,b"Certificate")?;
-    constants(&values,&mut l)?;
-    constants(&digests,&mut l)?;
     constants(&writer,&mut l)?;
     translate(&mut l,&terms,b"cat cat_number push")?;
     translate(&mut l,&goals,b"quoted")?;
-    translate(&mut l,&digests,b"is_digest")?;
     translate(&mut l,&writer,b"put_word put_translation put_numbers put_step encode")?;
-    translate(&mut l,&writer,b"blank position translation_code translation small step member decode")?;
-    put(&mut l.out,b"\n\nend NativeProof.CertificateWriterSource\n")?;
-    print(&l)
+    let mut start = 0usize;
+    if reads {
+        start = l.out.len();
+        heading(&mut l,b"CertificateWriterSource",b"CertificateReaderSource",b"WriterMachine CertificateWriterSource")?;
+        constants(&values,&mut l)?;
+        constants(&digests,&mut l)?;
+        translate(&mut l,&digests,b"is_digest")?;
+        translate(&mut l,&writer,b"blank position translation_code translation small step member decode")?;
+        put(&mut l.out,b"\n\nend NativeProof.CertificateReaderSource\n")?;
+    } else { put(&mut l.out,b"\n\nend NativeProof.CertificateWriterSource\n")?; }
+    print(&l,start)
 }
 
 fn main() -> u8 uses env, fs, io, alloc {

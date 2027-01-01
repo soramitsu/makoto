@@ -152,6 +152,22 @@ fn check(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Opti
     Some(trial)
 }
 
+// Keep the diagnostics of a rejected speculative body out of the caller's
+// error count, first diagnostic and missing-tool flag.
+fn inspect(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Options,
+           plan: &Plan, claim: &Claim, d: &mut Doc, attempt: usize,
+           ranks: &[usize], optimized: bool, visible: bool, code: &mut usize, problem: &mut Vec<u8>)
+        -> Option<Trial> uses alloc,env,fs,io,time {
+    if visible {
+        return check(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&mut d,attempt,
+                     &ranks,optimized,&mut code,&mut problem);
+    }
+    let mut quiet = cmd_report::reporter(r.json,r.classroom);
+    quiet.quiet = true;
+    check(&mut quiet,&mut t,&f,&carried,&o,&plan,&claim,&mut d,attempt,
+          &ranks,optimized,&mut code,&mut problem)
+}
+
 fn step(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Options,
         plan: &Plan, claim: &Claim, d: &mut Doc, trials: &mut Trials, index: usize,
         best: &mut Winner, code: &mut usize, problem: &mut Vec<u8>) -> Option<bool> uses alloc,env,fs,io,time {
@@ -160,12 +176,10 @@ fn step(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Optio
     let visible = ltrain_selection::visible(&trials,index);
     let mut why: Vec<u8> = vec_new();
     let mut status = 1usize;
-    let before = r.quiet;
-    if !visible { r.quiet = true; }
-    let mut trial = match check(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&mut d,index,&ranks,opt,&mut status,&mut why) {
+    let mut trial = match inspect(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&mut d,index,
+                                  &ranks,opt,visible,&mut status,&mut why) {
         Some(value) => value,
         None => {
-            r.quiet = before;
             if visible { code = status; put(&mut problem,&why); return None; }
             if status != 1 {
                 // Repeat a hidden infrastructure failure for its diagnostics.
@@ -181,7 +195,6 @@ fn step(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Optio
             return Some(false);
         },
     };
-    r.quiet = before;
     let mut timing = NONE;
     if trials.native {
         let a = trial.verified.teacher;

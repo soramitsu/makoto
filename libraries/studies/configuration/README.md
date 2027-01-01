@@ -15,9 +15,9 @@ The exporter reads those objects and patches fresh copies, leaving any local
 changes in the library checkouts alone.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 python3 -B libraries/studies/configuration/check.py \
-    --kamotsu target/release/kamotsu --require-complete
+    --kamotsu target/makoto/bin/kamotsu --require-complete
 ```
 
 Add `--export /path/to/new-directory` to keep the sources and

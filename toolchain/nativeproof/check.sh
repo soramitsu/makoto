@@ -1,8 +1,8 @@
 #!/bin/sh
 # Check the replay of native evidence.
 #   check.sh COMPILER [PART ...]
-# The parts are kernel, programs, cases, replay, releases, refused, open, changed, search and
-# observe. All of them run by default. Set KEEP to a directory to keep the programs between
+# The parts are kernel, programs, cases, replay, releases, refused, open, changed, store, search
+# and observe. All of them run by default. Set KEEP to a directory to keep the programs between
 # runs, and OPTIMIZE for their C compiler flags.
 #
 # evidence/NAME.txt holds what the reference archived for a release of NAME:
@@ -14,7 +14,7 @@
 set -eu
 compiler=${1:?usage: check.sh COMPILER [PART ...]}
 shift
-[ "$#" -gt 0 ] || set -- kernel programs cases replay releases refused open changed search observe
+[ "$#" -gt 0 ] || set -- kernel programs cases replay releases refused open changed store search observe
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 case "$compiler" in /*) ;; *) if [ -x "$compiler" ]; then compiler=$PWD/$compiler; else compiler=$root/$compiler; fi ;; esac
 here=$root/toolchain/nativeproof
@@ -598,6 +598,59 @@ part_search() {
 }
 
 # The observer of toolchain/nativeproof/observe against outputs of the reference.
+# examples/0.2/kvstore with the library packages that it links, from closed_store.rs and
+# collections_tests.rs. 34 of the 40 goals of its examples compare stores and have evidence
+# under the profile for closed stores. The other six are about the bytes of a key, so that
+# profile does not apply. Six refinement goals need the recursive definitions of both
+# modules: a definition that is not admitted refuses the whole program.
+store_core() {
+    "$bin/makotoc" emit-core --std "$tmp/library" "$1" > "$2" 2> "$tmp/err" || { cat "$tmp/err" >&2; fail "the store does not compile"; }
+    "$bin/native-proof" --rules=2 --expected "$audited" "$src/closedst.txt" "$2" > "$2.goals" || fail "the store has no goals"
+    [ "$(grep -c '"id":"kvstore::@example[0-9]*#d[.]example[.]' "$2.goals")" = 40 ] || fail "the store does not have 40 goals of examples"
+}
+# store_replay CORE PREPARED WEIGHTS ACCEPTED: one line for each goal, empty for one without evidence.
+store_replay() {
+    { head -n 1 "$src/closedst.txt"
+      LC_ALL=C sed -E '/"id":"kvstore::@example[0-9]*#d[.]example[.]/ {
+s/,"profile":.*/'"$2"',"profile":"makoto-linear\/4-closed-store\/1","translation":"direct","weights":'"$3"'}/
+b
+}
+/"id":"(kvstore::view|kvstore::restore|kvstore::replay|kvstore::origin|collections::include_entries|collections::singleton_table)#d[.]refinement[.]1"/ {
+s/,"profile":.*/,"prepared":true,"profile":"makoto-linear\/4-structural-wf\/1","translation":"direct","weights":[[1]]}/
+b
+}
+s/.*//' "$1.goals"; } > "$tmp/evidence"
+    "$bin/native-proof" --rules=2 --list "$audited" "$tmp/evidence" "$1" > "$tmp/out" 2>/dev/null || :
+    [ "$(grep -c '^accepted .*#d[.]refinement[.]1$' "$tmp/out" || :)" = 6 ] || fail "the store: a structural refinement is refused"
+    grep '^[a-z]*  *kvstore::@example[0-9]*#d[.]example[.]' "$tmp/out" > "$tmp/examples" || :
+    [ "$(grep -c . "$tmp/examples")" = 40 ] && [ "$(grep -c '^accepted ' "$tmp/examples" || :)" = "$4" ] || { cat "$tmp/examples" >&2; fail "the store: other than $4 examples are accepted"; }
+    [ "$(grep -c '^accepted ' "$tmp/out" || :)" = "$(($4+6))" ] || fail "the store: a goal without evidence is accepted"
+}
+part_store() {
+    front_end
+    mkdir "$tmp/library"
+    # The modules of the library packages are below std/NAME/src.
+    for f in "$root"/std/*.mkt "$root"/std/text/src/*.mkt "$root"/std/collections/src/*.mkt "$root"/std/uint/src/*.mkt "$root"/std/bigint/src/*.mkt; do cp "$f" "$tmp/library/"; done
+    spec=$root/examples/0.2/kvstore/src/kvstore.spec.mkt
+    cp -R "$root/examples/0.2/kvstore" "$tmp/store"
+    store_core "$tmp/store" "$tmp/store.core"
+    store_replay "$tmp/store.core" ',"prepared":true' '[[1]]' 34
+    store_replay "$tmp/store.core" '' '[[1]]' 0
+    store_replay "$tmp/store.core" ',"prepared":true' '[]' 0
+    # Exchange == and != in each of the 13 examples. That changes the goal of its outcome. The
+    # goals of its preconditions stay true. The evidence names the changed goals, so only the
+    # replay of the arithmetic can refuse it.
+    LC_ALL=C sed '/^example /,$ {
+s/ == / @@ /
+s/ != / == /
+s/ @@ / != /
+}' "$spec" > "$tmp/store/src/kvstore.spec.mkt"
+    [ "$(diff "$spec" "$tmp/store/src/kvstore.spec.mkt" | grep -c '^>')" = 13 ] || fail "the store: not every example is changed"
+    store_core "$tmp/store" "$tmp/negated.core"
+    store_replay "$tmp/negated.core" ',"prepared":true' '[[1]]' 21
+    [ "$(grep -c ': Makoto rejected the arithmetic witness$' "$tmp/examples" || :)" = 13 ] || { cat "$tmp/examples" >&2; fail "the store: a false example is refused for another reason"; }
+    echo "nativeproof: 34 examples of a store are accepted, none without the preparation or the weights, and 13 false ones are refused"
+}
 part_observe() {
     [ -x "$bin/proof-observe" ] || MAKOTO_SEED=$compiler sh "$here/observe/build.sh" "$bin/proof-observe"
     sh "$here/observe/check.sh" "$bin/proof-observe"
@@ -605,7 +658,7 @@ part_observe() {
 
 for part do
     case "$part" in
-        kernel|programs|cases|replay|releases|refused|open|changed|search|observe) "part_$part" ;;
+        kernel|programs|cases|replay|releases|refused|open|changed|store|search|observe) "part_$part" ;;
         *) fail "unknown part $part" ;;
     esac
 done

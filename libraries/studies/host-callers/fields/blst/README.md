@@ -67,19 +67,16 @@ included Cargo lock keeps `blst` at 0.3.17 and differs
 from the pinned lock only in the build tools `cc` (1.13.0) and
 `find-msvc-tools` (0.1.17), which were available offline.
 
-With those crates cached, run
+The reference is `reference.rs` of the pinned source, a Rust program that this
+repository cannot build. To recompute the decisions, build it with the tools of
+that library and this lock, set `REFERENCE` to the program and run
 
 ```sh
 set -eu
-ref=$(mktemp -d)
-src="$BLST/conformance"
-cp "$src/Cargo.toml" "$src/reference.rs" Cargo.lock "$ref/"
-cargo build --manifest-path "$ref/Cargo.toml" --target-dir "$ref/target" \
-    --release --offline --locked
-python3 -B generate.py --conformance "$src" \
-    --reference "$ref/target/release/bls-reference" \
-    --archive fixtures.json --output "$ref/fixtures.json"
-cmp fixtures.json "$ref/fixtures.json"
+out=$(mktemp -d)
+python3 -B generate.py --conformance "$BLST/conformance" \
+    --reference "$REFERENCE" --archive fixtures.json --output "$out/fixtures.json"
+cmp fixtures.json "$out/fixtures.json"
 ```
 
 `check.py` verifies the fixture SHA-256 before loading any vectors.

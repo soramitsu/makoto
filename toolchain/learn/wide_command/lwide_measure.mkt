@@ -2,13 +2,16 @@
 // receives. general/general_search has measured another form of the same models.
 //
 // Interface
-//   again(nums, rows, labels)
+//   again(trials, columns, b, kept, rows, labels)
+//        before the record of the search is made, because the compiler cannot
+//        store into a vector of records that is a field
 //
 // A trial is unsafe exactly if its text can leave the signed 64-bit range. A
 // model that an earlier usable trial has already found is a duplicate.
 use cert_text::List;
-use lwide_numeric::Numeric;
 use lwide_search::Trial;
+use model::Models;
+use write::Box;
 
 fn names(n: usize) -> List uses alloc {
     let mut out = cert_text::list();
@@ -20,29 +23,29 @@ fn names(n: usize) -> List uses alloc {
     out
 }
 
-fn equal(nums: &Numeric, i: usize, k: usize) -> bool {
-    model::same(&nums.kept.cells[model::first(&nums.kept,i)..nums.kept.ends[i]],&nums.kept.cells[model::first(&nums.kept,k)..nums.kept.ends[k]])
+fn equal(kept: &Models, i: usize, k: usize) -> bool {
+    model::same(&kept.cells[model::first(&kept,i)..kept.ends[i]],&kept.cells[model::first(&kept,k)..kept.ends[k]])
 }
 
-fn samples(nums: &Numeric, rows: &[u64], n: usize) -> Vec<u64> uses alloc {
+fn samples(columns: &[usize], rows: &[u64], n: usize) -> Vec<u64> uses alloc {
     let mut out: Vec<u64> = vec_new();
     let width = rows.len()/n;
-    for i in 0usize..n { for j in 0usize..nums.columns.len() { core_types::append(&mut out,rows[i*width+nums.columns[j]]); } }
+    for i in 0usize..n { for j in 0usize..columns.len() { core_types::append(&mut out,rows[i*width+columns[j]]); } }
     out
 }
 
-fn one(t: Trial, nums: &Numeric, rows: &[u64], labels: &[u64], lows: &[u64], highs: &[u64]) -> Trial uses alloc {
+fn one(t: Trial, columns: &[usize], b: &Box, kept: &Models, rows: &[u64], labels: &[u64], lows: &[u64], highs: &[u64]) -> Trial uses alloc {
     let mut out = t;
-    let n = nums.bounds.count;
-    let at = model::first(&nums.kept,t.model);
-    let end = nums.kept.ends[t.model];
+    let n = b.count;
+    let at = model::first(&kept,t.model);
+    let end = kept.ends[t.model];
     if at == end { return out; }
     let features = names(n);
-    let text = lstr_model::emit(&nums.kept.cells[at..end],&features,&lows,&highs,nums.bounds.low,nums.bounds.high,b"v");
+    let text = lstr_model::emit(&kept.cells[at..end],&features,&lows,&highs,b.low,b.high,b"v");
     if !text.good { out.outcome = lwide_search::UNSAFE; return out; }
     if t.outcome == lwide_search::UNSAFE {
-        let xs = samples(&nums,&rows,labels.len());
-        let score = model::score(&nums.kept.cells[at..end],&xs,&labels,n,nums.bounds.low,nums.bounds.high);
+        let xs = samples(&columns,&rows,labels.len());
+        let score = model::score(&kept.cells[at..end],&xs,&labels,n,b.low,b.high);
         assert score.valid;
         out.most = score.most;
         out.total = score.total;
@@ -54,19 +57,19 @@ fn one(t: Trial, nums: &Numeric, rows: &[u64], labels: &[u64], lows: &[u64], hig
     out
 }
 
-pub fn again(nums: &mut Numeric, rows: &[u64], labels: &[u64]) uses alloc {
+pub fn again(trials: &mut Vec<Trial>, columns: &[usize], b: &Box, kept: &Models, rows: &[u64], labels: &[u64]) uses alloc {
     let mut lows: Vec<u64> = vec_new();
     let mut highs: Vec<u64> = vec_new();
-    for j in 0usize..nums.bounds.count {
-        core_types::append(&mut lows,model::bits(nums.bounds.lows[j]));
-        core_types::append(&mut highs,model::bits(nums.bounds.highs[j]));
+    for j in 0usize..b.count {
+        core_types::append(&mut lows,model::bits(b.lows[j]));
+        core_types::append(&mut highs,model::bits(b.highs[j]));
     }
-    for i in 0usize..nums.trials.len() {
-        let mut t = one(nums.trials[i],&nums,&rows,&labels,&lows,&highs);
+    for i in 0usize..trials.len() {
+        let mut t = one(trials[i],&columns,&b,&kept,&rows,&labels,&lows,&highs);
         for k in 0usize..i {
-            let other = nums.trials[k];
-            if t.outcome == lwide_search::RANKED && other.outcome == lwide_search::RANKED && equal(&nums,other.model,t.model) { t.outcome = lwide_search::DUPLICATE; }
+            let other = trials[k];
+            if t.outcome == lwide_search::RANKED && other.outcome == lwide_search::RANKED && equal(&kept,other.model,t.model) { t.outcome = lwide_search::DUPLICATE; }
         }
-        nums.trials[i] = t;
+        trials[i] = t;
     }
 }

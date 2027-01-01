@@ -91,17 +91,15 @@ run the following to use only Python and the local Makoto toolchain.
 python3 -B compare.py --kamotsu "$KAMOTSU" --package "$PACKAGE"
 ```
 
-For a separate comparison with Rust Dalek 5.0.0, use the same package's
-locked Rust project with its dependencies cached. The recorded run used
-Rust 1.97.1. Keep the Cargo target outside the package.
+A separate comparison used Rust Dalek 5.0.0 through the package's locked
+Rust project, `conformance/reference.rs`. The recorded run built it with
+Rust 1.97.1. This repository cannot build it. To compare with it again,
+build it outside the package with the tools of that library and set
+`REFERENCE` to the program.
 
 ```sh
-set -eu
-out=$(mktemp -d)
-CARGO_BUILD_JOBS=2 cargo build --release --locked --offline \
-  --manifest-path "$PACKAGE/conformance/Cargo.toml" --target-dir "$out"
 python3 -B compare.py --kamotsu "$KAMOTSU" --package "$PACKAGE" \
-  --reference "$out/release/curve-reference"
+  --reference "$REFERENCE"
 ```
 
 The adapter invokes Makoto with three jobs, an isolated home, no evidence

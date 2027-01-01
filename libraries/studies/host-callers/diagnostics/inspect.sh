@@ -6,14 +6,16 @@
 # TOOLS is a directory that ../../core.sh has filled. inspect.mkt describes the
 # inventory and the lines it prints. --closed-tests asks for the goals of
 # makoto-linear/5. --run also runs the tests and examples, and requires every
-# item with an open goal to be a test. --outcomes runs the examples and requires
-# the stated outcome of each from the run. --check-paths only runs the two
+# item with an open goal to be a test. --outcomes runs the examples of every
+# module that a driver names in its `// Modules:` line, and requires the stated
+# outcome of each from the run. --check-paths only runs the two
 # configuration readers without scratch space.
 set -eu
 export LC_ALL=C
 usage() { sed -n '4,5s/^#   /usage: /p' "$0" >&2; exit 2; }
 [ "$#" -ge 3 ] || usage
-root=$(CDPATH='' cd "$(dirname "$0")/../../../.." && pwd -P)
+here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+root=$(CDPATH='' cd "$here/../../../.." && pwd -P)
 tools=$(CDPATH='' cd "$1" && pwd -P)
 export=$(CDPATH='' cd "$2" && pwd -P)
 name=$3
@@ -69,4 +71,17 @@ if [ -n "$run" ]; then
     awk -F '\t' '$4 == "open" { sub(/#.*/, "", $1); print $1 }' "$work/inventory" | sort -u > "$work/items"
     "$tools/cases" run "$work/core.json" "$work/items"
 fi
-if [ -n "$outcomes" ]; then "$tools/cases" outcomes "$work/core.json"; fi
+if [ -n "$outcomes" ]; then
+    sed -n 's#^// Modules: ##p' "$here"/*.mkt | tr ' ' '\n' | sed 's/?$//' | sort -u > "$work/modules"
+    count=$(awk 'NR == FNR { want[$0] = 1; next }
+        /^#(file|spec|proof) / { now = $2 }
+        /^example / && now in want { n++ }
+        END { print n + 0 }' "$work/modules" "$work/linked")
+    "$tools/cases" outcomes "$work/core.json" "$work/modules" > "$work/outcomes"
+    cat "$work/outcomes"
+    case $count:$(cat "$work/outcomes") in
+        0:*) echo "inspect.sh: no example belongs to a driver" >&2; exit 1 ;;
+        "$count:all outcomes	$count examples	"*) ;;
+        *) echo "inspect.sh: the sources hold $count examples of the drivers" >&2; exit 1 ;;
+    esac
+fi

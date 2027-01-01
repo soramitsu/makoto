@@ -88,13 +88,12 @@ take general/tree lwide_general_tree
 take general/bounded lwide_general_bounded tree=lwide_general_tree
 take general/boosted lwide_general_boosted tree=lwide_general_tree
 take general/general_search lwide_search fit=lwide_general_fit network=lwide_general_network tree=lwide_general_tree bounded=lwide_general_bounded boosted=lwide_general_boosted
-take wide/numeric lwide_numeric forest=lwide_forest general_search=lwide_search fit=lwide_general_fit
 linked="$linked $here/lwide_measure"
-take wide/selection lwide_selection forest=lwide_forest render=lwide_forest_text general_search=lwide_search numeric=lwide_numeric
-patch lwide_selection <<'END'
-let nums = lwide_numeric::diagnosed( => let mut nums = lwide_numeric::diagnosed(
-let mut sample = lwide_forest::empty(); => lwide_measure::again(&mut nums,&rows,&labels); let mut sample = lwide_forest::empty();
+take wide/numeric lwide_numeric forest=lwide_forest general_search=lwide_search fit=lwide_general_fit
+patch lwide_numeric <<'END'
+if report.trial_ends.len() != 1 { return None; } => if report.trial_ends.len() != 1 { return None; } lwide_measure::again(&mut trials,&columns,&b,&kept,&rows,&labels);
 END
+take wide/selection lwide_selection forest=lwide_forest render=lwide_forest_text general_search=lwide_search numeric=lwide_numeric
 # Networks of local maps.
 take discover/support lwide_support forest=lwide_forest
 take discover/factor lwide_factor forest=lwide_forest

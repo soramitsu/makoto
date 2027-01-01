@@ -6,7 +6,8 @@
 //
 //   CORE      the program in Core
 //   OPTIONS   a file with the words after `kamotsu learn`, each ended by a
-//             zero byte
+//             zero byte. A search that starts while another program has a
+//             lock on it ends when the lock does
 //   SOURCES   the digest of the inputs of the package, for the report
 //   REVIEW    the review digest of the package, for the report, or `-`
 //
@@ -266,7 +267,7 @@ fn unfinished(o: &Options, t: &Tally, reason: usize, best: &[BigInt]) -> Vec<u8>
     copy(b"the search ended without a result")
 }
 
-struct Task { core: Vec<u8>, sources: Vec<u8>, review: Vec<u8>, json: bool }
+struct Task { core: Vec<u8>, options: Vec<u8>, sources: Vec<u8>, review: Vec<u8>, json: bool }
 
 fn refuse(k: &Task, p: &Image, message: &[u8]) -> u8 uses alloc,io {
     let mut r = int_report::report(k.json,!k.json);
@@ -337,6 +338,7 @@ fn minimize(k: &Task, p: &Image, o: &Options) -> u8 uses alloc,env,fs,io,time,ra
     let mut rows: Vec<BigInt> = vec_new();
     let mut best: Vec<BigInt> = vec_new();
     if !prepare(&k,&p,&o,&mut x,&mut b,&mut rows,&mut me,&mut j,&mut best,&mut problem) { return refuse(&k,&p,&problem); }
+    if lmin_worker::attended(&k.options) { put(&mut j.held,&k.options); }
     let child = lmin_worker::run(&mut x,&p,&j);
     if child.process <= 0 || child.stream <= 0 { return refuse(&k,&p,b"cannot start a process for the interpreter"); }
     let mut found = Found { whole: vec_new(), reason: 0 };
@@ -382,7 +384,7 @@ fn main() -> u8 uses alloc,env,fs,io,time,rand,net {
     // An image takes several times the size of its text. The reference has no
     // limit of its own, and memory that runs out refuses the program.
     let core = match std::file_snapshot::read(&file,4294967296) { Ok(data) => data, Err(_) => { return complain(b"cannot read the program"); }, };
-    let k = Task { core: core, sources: sources, review: review, json: json };
+    let k = Task { core: core, options: words, sources: sources, review: review, json: json };
     let p = match load(&k.core) { Some(found) => found, None => { return complain(b"cannot read the program"); }, };
     minimize(&k,&p,&o)
 }

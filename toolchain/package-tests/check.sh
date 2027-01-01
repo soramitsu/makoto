@@ -22,13 +22,20 @@
 # The two files list the lines that differ from it on purpose, with the
 # reason of each.
 #
+# The parts in `asserted` have no transcript, because the reference has never
+# run them. Their scripts check every answer themselves, and check.sh says so.
+# Any other part without a transcript fails.
+#
 # COMPILER, or MAKOTO_SEED with the other forms, also compiles the programs in
 # Makoto that some parts compare with. All parts of a run share them. Set KEEP
 # to a directory to keep them between runs.
+# Set FAILED to a directory to keep the packages and logs of each part that
+# fails.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../.." && pwd -P)
 fail() { echo "check.sh: $*" >&2; exit 1; }
+asserted="pasta-generator review-windows-release service-gate-reader"
 absolute() { echo "$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; }
 
 # One part. The variables are for lib.sh. RESULTS gets a line per part that
@@ -37,7 +44,11 @@ part() { # MODE PROGRAM NAME
     [ -f "$here/$3.sh" ] || fail "no part $3"
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/package-tests.XXXXXXXX")
     tmp=$(CDPATH='' cd "$tmp" && pwd -P)
-    trap 'chmod -R u+rwx "$tmp"; rm -rf "$tmp"' EXIT
+    part_name=$3
+    trap 'ended=$?
+        chmod -R u+rwx "$tmp"
+        [ "$ended" = 0 ] || [ -z "${FAILED:-}" ] || mv "$tmp" "$FAILED/$part_name-${tmp##*.}"
+        rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     mkdir "$tmp/w" "$tmp/log" "$tmp/home" "$tmp/tmp"
     seed=${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}
@@ -87,8 +98,15 @@ part() { # MODE PROGRAM NAME
         mv "$tmp/small" "$tmp/got"
     fi
     if [ "$1" = record ]; then cat "$tmp/got"; return; fi
+    count=$(grep -c '^\$ ' "$tmp/got") || :
+    case " $asserted " in *" $3 "*)
+        [ ! -e "$here/$3.txt" ] || fail "$3 has a transcript, so take it off the list of parts without one"
+        echo "package-tests $3: $count commands, assertions only, no transcript"
+        return ;;
+    esac
+    [ -f "$here/$3.txt" ] || fail "$3 has no transcript"
     diff "$here/$3.txt" "$tmp/got" >&2 || fail "$3 differs"
-    echo "package-tests $3: $(grep -c '^\$ ' "$tmp/got") commands"
+    echo "package-tests $3: $count commands"
 }
 
 case "${1:-}" in
@@ -113,6 +131,11 @@ case "${1:-}" in
         export MAKOTO_SEED
         [ "$#" -eq 0 ] || shift
         sh "$root/toolchain/driver/build.sh" "$MAKOTO_SEED" "$made/tools"
+        # The sources of the verifier of the Lean profile, which
+        # toolchain/package.sh installs. Without them every such part fails.
+        mkdir -p "$made/tools/share/makoto/formal/saniwa"
+        (cd "$root/formal/saniwa" && find . -name .lake -prune -o -type f ! -name ScreenTest.lean -print |
+            cpio -pdm --quiet "$made/tools/share/makoto/formal/saniwa")
         program=$made/tools/bin/kamotsu ;;
 esac
 if [ "$#" -eq 0 ]; then

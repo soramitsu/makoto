@@ -7,8 +7,8 @@ newer, a C11 compiler and local Git objects for the pinned `blst`, `sha2`,
 
 ```sh
 set -eu
-cargo build --release --locked --offline -p kamotsu -p makotoc
-bin=${CARGO_TARGET_DIR:-target}/release
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+bin=target/makoto/bin
 python3 -B libraries/studies/host-callers/fields/check.py \
     --kamotsu "$bin/kamotsu" --makotoc "$bin/makotoc" --controls --sanitize
 ```

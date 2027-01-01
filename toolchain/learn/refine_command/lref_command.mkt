@@ -358,10 +358,27 @@ fn finished(r: &mut Reporter, root: &[u8], a: &Asked, c: &Claim, carried: &Objec
     0
 }
 
+// Whether the checker of a Lean claim is there. One that is missing is an
+// error of the whole search and not of each body.
+fn has_verifier(c: &Claim, carried: &Object, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    if !lref_text::is(&c.mode,&lcmp_claim::LEAN) { return true; }
+    let mut list = diag::diagnostics();
+    let t = ln_toolchain::locate(&carried,&mut list);
+    if t.good { return true; }
+    for i in 0usize..diag::count(&list) {
+        if i > 0 { put(&mut problem,b"\n"); }
+        diag::put_code(&mut problem,&list,i);
+        put(&mut problem,b": ");
+        diag::put_message(&mut problem,&list,i);
+    }
+    false
+}
+
 fn synthesize(r: &mut Reporter, root: &[u8], f: &Flags, a: &Asked, c: &Claim, carried: &Object, t: &mut Loaded, o: &mut Origin) -> i32 uses alloc,env,fs,io,time {
     let mut problem: Vec<u8> = vec_new();
     let base = lpkg_snapshot::whole(&t.g,o.node);
     let mut p = match lref_trial::opened(&mut r,&f,&mut t,&carried) { Some(made) => made, None => { return 1; }, };
+    if !has_verifier(&c,&carried,&mut problem) { return refuse(&mut r,&problem); }
     if lref_text::is(&a.item,&a.target) || !lref_trial::same_module(&a.item,&a.target) { return refuse(&mut r,b"synthesis needs distinct functions in the same module"); }
     let i = match dr_build::image_of(&p.core) { Some(made) => made, None => { return refuse(&mut r,b"cannot read the checked program"); }, };
     let pair = lref_trial::original(&p,&i,&mut o,&mut problem);

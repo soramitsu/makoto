@@ -1,5 +1,6 @@
 # Reviewed releases of programs for Windows, with a quorum that the policy of
-# the package asks for and keys that only the policy of the verifier names.
+# the package asks for and keys that only the policy of the verifier names. No
+# reference has run this, so every answer is checked here.
 . "$here/lib-review.sh"
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) ;;
@@ -11,6 +12,8 @@ make_key b.pem 010
 b=$key
 printf "[specification]\nreviewers = ['ed25519:%s', 'ed25519:%s']\n" "$a" "$b" > verifier.toml
 start=$PWD
+# The recipe takes its tools from where they are installed.
+without_path ''
 # Both reviewers are counted, and what is published says that it was reviewed.
 checked() { # KIND
     must test "$status" = 0
@@ -23,6 +26,12 @@ checked() { # KIND
     grep "\"kind\":\"$1\"" "$log/$step.out" > "$log/record"
     flat "$log/record" > "$start/$1"
     must grep -qxF '.reviewed true' "$start/$1"
+    brief
+}
+# For want of a review, and for no other reason.
+refused() {
+    must test "$status" = 1
+    grep '"kind":"diagnostic"' "$log/$step.out" | grep '"severity":"error"' | must grep -qF '"code":"O0915"'
     brief
 }
 quorum() { # NAME COUNT
@@ -39,13 +48,13 @@ quorum() { # NAME COUNT
     signed() { json "$@" --policy ../verifier.toml --reviews ../; }
     rm -f ../*.sig
     json build --release --native-proofs --unreviewed
-    brief
+    refused
     sign ../a.pem ../payload.json "../$a.sig"
     signed build --release --native-proofs
-    brief
+    refused
     cp "../$a.sig" "../$b.sig"
     signed build --release --native-proofs
-    brief
+    refused
     unpublished .
     sign ../b.pem ../payload.json "../$b.sig"
     cp "../$b.sig" ../second
@@ -61,15 +70,15 @@ quorum() { # NAME COUNT
     for field in ofuda artifact; do must test "$(grep "^\\.$field " ../release)" = "$(grep "^\\.$field " ../verify)"; done
     rm "../$b.sig"
     signed verify "$out/$1.ofuda" "$out/$1.exe"
-    brief
+    refused
     signed build --release --locked
-    brief
+    refused
     json verify "$out/$1.ofuda" "$out/$1.exe" --unreviewed
-    brief
+    refused
     { cat ../payload.json; echo; } > ../longer
     sign ../b.pem ../longer "../$b.sig"
     signed verify "$out/$1.ofuda" "$out/$1.exe"
-    brief
+    refused
     cp ../second "../$b.sig"
     cp Kamotsu.lock ../lock
     mv target first-build

@@ -1097,6 +1097,18 @@ the base commit, plus only the files `target/services-build/sync.sh` lists, so o
 sessions' uncommitted edits were not built. Cargo ran with `--release --offline --locked`
 and `CARGO_TARGET_DIR=target/services-build/target`. Logs are in `target/services-build`.
 
+These tables record runs of the Rust compiler of that date, with the commands of that
+time. In this source tree the tests of these crates have their counterparts in Makoto:
+
+```sh
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+sh toolchain/check-tools.sh target/toolchain/makoto-seed syntax core front validate interp obligations cgen
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed host-additions host-checks \
+    host-crypto host-files host-memory host-promises host-release host-signals host-tests \
+    host-tls std-reach example-norito service-digests c-crc c-scan carried-std
+bash crates/makoto-cgen/tests/runtime/run.sh
+```
+
 The table below is the 10:3x round (D-206 to D-208). The final round (round 12), with every
 change in this document, follows it, then the earlier round 9.
 

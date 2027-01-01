@@ -1,0 +1,46 @@
+; A head at the start of row n requires space through that row.
+; The schedule is constrained only at offsets of natural rows.
+(def ZpCount (-> JfAddr PdUnary Prop)
+  (fn at JfAddr counts PdUnary
+    (Pi n BiI (-> (BiNat n) (BiEq (counts (at n BiZ)) (BiS n))))))
+
+(thm ZpNext
+  (Pi at JfAddr counts PdUnary n BiI
+    (-> (JfStride at IaEight) (ZpCount at counts) (BiNat n)
+        (BiEq (at (counts (at n BiZ)) BiZ) (BlP8 (at n BiZ)))))
+  (fn at JfAddr counts PdUnary n BiI
+      stride (JfStride at IaEight) schedule (ZpCount at counts) nat (BiNat n)
+    (let a (at n BiZ)
+      (BiSym (counts a) (BiS n) (schedule n nat)
+        (fn i BiI (BiEq (at i BiZ) (BlP8 a)))
+        (BiSym (BlP8 a) (at (BiS n) BiZ) (ZhEnd at n stride))))))
+
+; The empty scan has peak zero, accounting for the sentinel row.
+(thm ZpBase
+  (Pi at JfAddr counts PdUnary
+    (-> (JfStride at IaEight) (ZpCount at counts)
+        (BiEq (at (counts BiZ) BiZ) IaEight)))
+  (fn at JfAddr counts PdUnary stride (JfStride at IaEight) schedule (ZpCount at counts)
+    (let size (fn a BiI (BiEq (at (counts a) BiZ) (BlP8 a)))
+      (stride (size BiZ)
+        (fn width (BiNat IaEight) zero (BiEq BiZ (at BiZ BiZ))
+            cols (JfCols at) rows (JfRows at IaEight)
+          (BiSym BiZ (at BiZ BiZ) zero size
+            (ZpNext at counts BiZ stride schedule (BiSelf BiZ))))))))
+
+; Every old bucket index is below the end obtained from its peak.
+(thm ZpBelow
+  (-> BiInj BiSep
+    (Pi idx JwIndex ptr PdUnary L BiI scan JzAddr F RwAddr a BiI
+      (-> (BiNat L) (ZoScan idx ptr scan) (BiEq a (BlP8 (scan F L)))
+          (Pi j BiI (-> (BiLt j L) (BiLe (idx (F (ptr j))) a))))))
+  (fn inj BiInj sep BiSep idx JwIndex ptr PdUnary L BiI scan JzAddr F RwAddr a BiI
+      count (BiNat L) law (ZoScan idx ptr scan) end (BiEq a (BlP8 (scan F L)))
+    (let at (fn j BiI (idx (F (ptr j)))) (let peak (scan F L)
+    (let high (Pi j BiI (-> (BiLt j L) (BiLe (at j) peak)))
+    (let found (Pi R Prop (-> (Pi j BiI (-> (BiLt j L) (BiEq (at j) peak) R)) R))
+    (let upper (left high (Or (BiEq peak BiZ) found)
+          (ZoScanPeak inj sep idx ptr scan L F law count))
+      (fn j BiI live (BiLt j L)
+        (BiSym a (BlP8 peak) end (BiLe (at j))
+          (IyEight (at j) peak (upper j live)))))))))))

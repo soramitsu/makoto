@@ -144,6 +144,12 @@ remains open.
 [ZmSound](meta/invert-zm-sound.goal) derives the initial observations
 from the two projected reserves and fills, the matching array reads
 and descriptor, and the starting value of the counter.
+[ZnSound](meta/invert-zn-sound.goal) derives the reads and the
+counter value from a sequence of projected word stores.
+[ZoSound](meta/invert-zo-sound.goal) reads the descriptor from an
+allocation history indexed by the largest bucket head. It derives
+the descriptor at entry and its stability on ordinary writes.
+Connecting that history and the synthesis tree to a run remains open.
 [LzSound](meta/invert-l-sound.goal) covers the last two calls in
 lambda synthesis. Given the earlier domain and body judgments and
 the arena invariants, it proves typing and membership at the type
@@ -194,7 +200,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 3,696 theorems and 2,506 required conclusions on identical
+each checked 3,726 theorems and 2,536 required conclusions on identical
 inputs. Each extension replayed all the derivations and goals.
 The latest checker rebuild compares arguments of applications with
 a common function before reducing the function.
@@ -362,6 +368,10 @@ a common function before reducing the function.
 | Changes to address, length, execution and membership conclusions | — | — | 19 |
 | Deriving the initial vector state from the two fills | 3,696 | 2,506 | 15 |
 | Changes to initial capacities, reads, pointer progression and typing | — | — | 6 |
+| Counter, reservations and stores, including 12 generated C controls | 3,709 | 2,519 | 49 |
+| Changes to the write histories, separation, lengths and membership | — | — | 13 |
+| Maximum bucket head and allocation history | 3,726 | 2,536 | 39 |
+| Changes to the maximum, field reads, memo effects and typing | — | — | 17 |
 
 The first two C readers and the independent checker rejected 65 new inputs
 per build. Of those, 24 were refused by the readers, 21 changed the
@@ -436,7 +446,7 @@ return value and removal of the cache reachability premise. Five
 further checks change the resumed frame, second result, disjointness,
 rule pointer and second call's final heap.
 
-The driver has 3,677 refusal cases. The table counts each case once.
+The driver has 3,795 refusal cases. The table counts each case once.
 Earlier proof and goal prefixes were compared byte for byte. When
 five earlier files received comment edits, the comparison excluded
 only comment lines. The store stage introduced the projected constant
@@ -812,6 +822,26 @@ edits and six changed conclusions in two checked dependency groups.
 Both builds produced matching refusal traces for these and the
 preceding 71 cases. Both rejected the reversed typing judgment in
 the last `ZmSound` conclusion at byte 6,267,617 on the entire input.
+
+The physical initialization book used 183,193,735 units on 6,311,304
+bytes. Both builds repeated the 30 existing initializer controls and
+rejected 12 more. Changing the fresh counter to one fails in the default
+reader. In `stores` mode it changes the projection and fails at `ZnCode`.
+The other edits cover the target field, loop inputs, push and reserve
+order. The builds rejected 37 proof mutations and 13 changed conclusions
+in two checked dependency groups, and reversed membership at `ZnSound`
+at byte 6,311,302 on the complete input.
+
+The allocation history book used 183,722,170 units on 6,364,922 bytes.
+Both assemblies matched. Ordinary, sanitizer and separate ordinary
+builds accepted both complete books. The ordinary and sanitizer builds
+rejected 39 proof mutations and 17 changed conclusions in two checked
+dependency groups. These include the `McYes` definition used by the
+flag mutation. Both rejected reversed typing at `ZoSound` at byte
+6,364,920 on the complete input. Refusal traces matched between builds.
+The final proof spells out the scan application as in the required
+conclusion. The earlier version with a reducible abbreviation on one
+side failed comparison. The goal and checker limits are unchanged.
 The remaining controls were run at their respective stages.
 
 At 3,631,622 bytes the former 65,537-bucket term table exhausted the
@@ -2626,13 +2656,79 @@ zeroed bucket array, zeroed sentinel, eight-word length and capacity,
 size bounds and zero counter required by the previous theorem.
 
 [ZmSound](meta/invert-zm-sound.goal) uses this derivation in the
-application proof. It still requires a common physical interpretation
-of the vectors, an observation of the counter as the encoding of
-zero and a bound on the allocation limit. The projected loops must
-be connected to the executed stores. In particular the data fill
-must preserve the completed bucket array and both fills must leave
-the counter unchanged. This is the eight-word dependent arena. The
+application proof. This is the eight-word dependent arena. The
 export and joint paths have a separate eleven-word arena.
+
+### Following the counter and both fills on one heap
+
+[The initialization reader](initread.mkt) runs twice on the same
+generated C. The default output still requires a zero counter.
+The `stores` mode projects its literal and the sequence of operations
+from the caller and initializer. [ZnCode](meta/invert-zn-code.goal)
+requires the assignment of zero, both reserves and both loops in
+that order. The reader checks the two occurrences of 2,097,169.
+The theorem is universal in the number of buckets.
+
+[ZnPair](meta/invert-zn-pair.goal) follows the counter through
+reserves with zero old length. Copying an empty prefix leaves every
+word unchanged. [ZnFill](meta/invert-zn-fill.proof) records the loop
+index separately from the vector length. Each push checks for room
+and writes at the old length. [ZnStream](meta/invert-zn-fill.goal)
+uses a constant stream to witness the logical loop. This observation
+alone says nothing about the heap. [ZnCells](meta/invert-zn-cells.goal)
+proves by induction that every word in the live prefix has the pushed
+value. [ZnBounds](meta/invert-zn-bounds.goal) obtains the lengths
+and capacities from those same executions.
+
+[ZnSeparated](meta/invert-zn-separated.goal) uses the returned data
+descriptor and fullness to extend separation of live cells to the
+whole allocation. [ZnKeep](meta/invert-zn-keep.goal) proves that
+both fills preserve the counter and the data fill preserves the
+completed bucket array. [ZnReady](meta/invert-zn-init.goal) thereby
+constructs the earlier initial state, including its two read laws.
+[ZnSound](meta/invert-zn-sound.goal) still assumes a matching
+descriptor, address separation, the machine representation and
+a successful execution of the projected commands. Recognizing
+the generated text does not prove the execution premise.
+
+### Looking up an allocation by the largest bucket head
+
+An insertion publishes the old word length as a bucket head. A
+logical scan takes the maximum of the head offsets and zero.
+[ZoExists](meta/invert-zo-peak.goal) and [ZoUnique](meta/invert-zo-unique.goal)
+establish existence and uniqueness of that value for a finite table
+of natural offsets, including an empty table. [ZoScanPeak](meta/invert-zo-scan.goal)
+derives its bound and witness from the zero and successor equations
+for a scan. The scan is a proof device. The kernel still reads the
+descriptor directly.
+
+For one run, three functions of the offset supply the row count,
+addresses and capacity. [ZoHeads](meta/invert-zo-heads.goal) derives
+the zero bucket heads and both data dimensions from the initializer
+using disjoint allocations. [ZoEntry](meta/invert-zo-entry.goal)
+selects the zero entry of that history. Its premises specify the
+sentinel allocation at index zero. They do not specify which index
+the scan of the returned heap selects.
+
+[ZoQuiet](meta/invert-zo-quiet.goal) proves that a store to the
+counter or a live data cell preserves all bucket heads.
+[ZoIndex](meta/invert-zo-index.goal) uses uniqueness to prove that
+the scan result is unchanged. This gives the length and capacity
+law in [ZoLength](meta/invert-zo-length.goal) and the row count
+and address laws in [ZoMemo](meta/invert-zo-memo.goal). The dependent
+arena has no separate proof-status column. This interpretation reads
+the head and type memo words and assigns the auxiliary flag
+`McEmpty` everywhere. The frame must hold for that interpretation.
+[ZoSound](meta/invert-zo-sound.goal) uses these results in place of
+the earlier `ZlQuiet`, `ZkFixed` and `RwZero` premises.
+
+Separately, [ZoPosted](meta/invert-zo-post.goal) derives the published
+descriptor when the old head offsets are bounded by the inserted
+offset, its encoding round-trips, and the allocation history records
+the resulting vector at that offset. The call tree in `ZoSound` still
+uses `ZlOp` with its publication observation. It remains to supply
+the scan equations, construct one such allocation history from a run,
+prove the bound on all older heads and use this lemma at every miss.
 
 ### Closing a local in the inferred type of a lambda body
 
@@ -3239,16 +3335,16 @@ is still open. These local lemmas do not assert that a complete
    `NzDemand` for each reached beta redex. Cover the remaining non-lambda APP paths,
    including longer spines, successor, projections and recursors.
    Extend `YzEquality` to distinct opened handles under PI and LAM binders.
-   Derive `ZmInit` from the two executed loops and a `ZkReach` derivation
-   for each production input to synthesis. Prove the frame and memory
+   Derive `ZoInit` from the executed reserves and loops and a `ZkReach`
+   derivation for each production input to synthesis. Prove the frame and memory
    separation on these heaps, the syntax of constructor keys, argument
    validity and older dependencies of each node. Prove liveness at both
-   memo writes, the memory and flag conditions of `ZkFixed` and
+   memo writes, the frame for the empty auxiliary flag and
    preservation of the decoded view and trees on counter writes.
    Derive the finite probes, reserve operation, copy, checked metadata
    program and the `ZlSeen` observation at publication from the same
-   execution. Establish `ZlQuiet` for writes to the counter and live
-   vector cells. Establish the word and sentinel interpretation
+   execution. Relate the maximum bucket head to this run's allocation
+   history at every publication. Establish the word and sentinel interpretation
    from the generated operations. Prove
    counter isolation, key shape,
    the LOCAL leaf and tag laws, syntax stability, and `YzRight`,

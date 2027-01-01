@@ -75,6 +75,33 @@ fn update(model: &[u64], layer: usize, width: usize, work: &mut [u64], v: usize,
     for i in 0usize..width { work[v+i] = next[i]; }
 }
 
+// All senders have contributed. Evaluate the same signed matrix for
+// each receiver, decoding its bias and weights once per layer.
+fn update_layer(model: &[u64], layer: usize, width: usize, work: &mut [u64], sums: usize, n: usize) {
+    let mut own = [0i64;16];
+    let mut incoming = [0i64;16];
+    let mut bias = [0i64;4];
+    for i in 0usize..width {
+        bias[i] = (model[layer+32+i] as i64)-255;
+        for j in 0usize..width {
+            own[4*i+j] = (model[layer+4*i+j] as i64)-255;
+            incoming[4*i+j] = (model[layer+16+4*i+j] as i64)-255;
+        }
+    }
+    for v in 0usize..n {
+        let mut next = [0u64;4];
+        for i in 0usize..width {
+            let mut z = bias[i];
+            for j in 0usize..width {
+                z += own[4*i+j]*(work[4*v+j] as i64);
+                z += incoming[4*i+j]*(work[sums+4*v+j] as i64);
+            }
+            next[i] = clip(z);
+        }
+        for i in 0usize..width { work[4*v+i] = next[i]; }
+    }
+}
+
 // The fitter validates each graph once and reuses this workspace
 // across proposals. It contains four words per vertex for states,
 // four per vertex for sums and four per edge for projected offsets.
@@ -103,8 +130,27 @@ pub fn propagate(g: &[u64], model: &[u64], work: &mut [u64], all: bool) {
             }
         }
     }
+    // Compact root graphs fit in 1024 words. For larger graphs
+    // decode the matrices once per full layer. On the final layer
+    // without edge offsets, sum each channel in one local accumulator.
+    let large = 4+n+2*edges > 1024;
     for k in 0usize..depth {
         let last = !all && k+1 == depth;
+        if large && last && features == 0 {
+            for c in 0usize..width {
+                let mut total = 0u64;
+                for j in 0usize..edges {
+                    let pair = g[4+n+2*j];
+                    if pair >> 16 == g[2] {
+                        let src = (pair & 65535) as usize;
+                        total += work[4*src+c];
+                    }
+                }
+                work[sums+4*root+c] = total;
+            }
+            update(&model,64+36*k,width,&mut work,4*root,sums);
+            return;
+        }
         let start = if last { root } else { 0usize };
         let end = if last { root+1 } else { n };
         for i in (4*start)..(4*end) { work[sums+i] = 0; }
@@ -123,7 +169,11 @@ pub fn propagate(g: &[u64], model: &[u64], work: &mut [u64], all: bool) {
                 work[sums+4*dst+c] += x;
             }
         }
-        for v in start..end { update(&model,64+36*k,width,&mut work,4*v,sums); }
+        if large && !last {
+            update_layer(&model,64+36*k,width,&mut work,sums,n);
+        } else {
+            for v in start..end { update(&model,64+36*k,width,&mut work,4*v,sums); }
+        }
     }
 }
 
@@ -153,12 +203,22 @@ fn neighborhood(g: &[u64], depth: usize, work: &mut [u64], near: &mut [u64]) -> 
     let m = g[1] as usize;
     let root = g[2] as usize;
     let ids = n;
-    let queue = 2*n;
-    let links = 3*n;
-    let edges = links+m;
+    let links = 2*n;
+    let queue = links+m;
+    let edges = queue+n;
+    // Reserve the header, root and first incoming edge. The first
+    // edge at each receiver already has a zero link. Count subsequent
+    // root edges and stop as soon as they alone exceed the buffer.
+    let mut remaining = (near.len()-7)/2;
     for j in 0usize..m {
         let dst = (g[4+n+2*j] >> 16) as usize;
-        work[links+j] = work[dst];
+        if work[dst] != 0 {
+            if dst == root {
+                if remaining == 0 { return false; }
+                remaining -= 1;
+            }
+            work[links+j] = work[dst];
+        }
         work[dst] = (j+1) as u64;
     }
     work[ids+root] = 1;
@@ -217,11 +277,11 @@ fn predict_states(g: &[u64], model: &[u64], work: &mut [u64], all: bool) -> usiz
     if all { 0usize } else { g[2] as usize }
 }
 
-// The fitter reuses work across graphs and trials. Only the incoming
-// list heads and vertex ids need fresh zero sentinels for neighborhood.
+// The fitter reuses work across graphs and trials. The list heads,
+// vertex ids and links need fresh zero sentinels for neighborhood.
 pub fn rescore_root(g: &[u64], model: &[u64], work: &mut [u64]) -> usize {
     if !small(&g) {
-        for i in 0usize..(2*(g[0] as usize)) { work[i] = 0; }
+        for i in 0usize..(2*(g[0] as usize)+(g[1] as usize)) { work[i] = 0; }
     }
     predict_states(&g,&model,&mut work,false)
 }
@@ -383,6 +443,50 @@ fn compare_root(g: &[u64], model: &[u64]) -> Option<()> uses alloc {
     assert predict(&g,&model[0..361]) == Some(rows[start]);
     assert agrees(&g,&model,false,&rows[start..start+heads]) == Some(true);
     Some(())
+}
+
+#[test]
+fn dense_root_boundary() uses alloc {
+    // 509 parallel messages and two vertices fit exactly in 1024 words.
+    // Interleave edges to a different receiver. Keep the last sender
+    // distinct so stopping the sum at the cutoff changes the result.
+    let mut g = [0u64;2114];
+    g[0] = 64; g[2] = 63; g[4] = 0xffff; g[5] = 0xfcff;
+    for i in 0usize..511 {
+        g[68+4*i] = 65536*62;
+        g[70+4*i] = 65536*63;
+    }
+    g[2110] += 1;
+    let mut m = [255u64;397];
+    m[357] = 2; m[358] = 0; m[359] = 2; m[360] = 1; m[396] = 2;
+    m[0] = 256; m[9] = 256;
+    m[80] = 257; m[81] = 253; m[85] = 256;
+    m[352] = 256; m[362] = 256;
+    let mut work = [99u64;4608];
+    for count in 509usize..512 {
+        g[1] = (2*count) as u64;
+        let end = 68+4*count;
+        let y = if count == 511 { 6u8 } else { 0u8 };
+        assert predict(&g[0..end],&m[0..361]) == Some(y);
+        assert compare_root(&g[0..end],&m) == Some(());
+        let root = rescore_root(&g[0..end],&m,&mut work);
+        let expected = if count == 509 { 0usize } else { 63usize };
+        assert root == expected;
+        assert work[4*root] == y as u64;
+    }
+    // A self-loop consumes the old root, with negative and positive
+    // offsets applied before the two channels are summed.
+    g[1] = 1023; g[67] = 0x040c;
+    g[2112] = 63*65537; g[2113] = 0x0103;
+    m[358] = 2; m[32] = 254; m[41] = 256;
+    m[360] = 2; m[116] = 256; m[121] = 256;
+    // First channel becomes 2*(3+9-5) = 14, then 14-3 = 11.
+    assert predict(&g,&m[0..361]) == Some(11u8);
+    assert compare_root(&g,&m) == Some(());
+    g[2112] = 64*65536;
+    let empty = [0u8;2];
+    assert predict(&g,&m[0..361]) == None;
+    assert agrees(&g,&m,false,&empty) == None;
 }
 
 #[test]

@@ -53,14 +53,14 @@ while read -r name package words; do
         printf '%s\0' "$word" >> "$tmp/options"
     done
     file=src/$module.mkt
-    "$program" "$saved/cores/$package" "$tmp/options" > "$tmp/attempts"
-    total=$(grep -c '^attempt: ' "$tmp/attempts")
+    total=1
     i=0
     while [ "$i" -lt "$total" ]; do
         rm -rf "$tmp/candidate"
         cp -R "$saved/packages/$package" "$tmp/candidate"
         chmod -R u+w "$tmp/candidate"
         "$program" "$saved/cores/$package" "$tmp/options" "$i" "$saved/packages/$package/$file" > "$tmp/out"
+        total=$(grep -c '^attempt: ' "$tmp/out")
         awk 'on { print } /^model: /{ on = 1 }' "$tmp/out" > "$tmp/candidate/$file"
         code=0
         "$command" --package "$tmp/candidate" test > "$tmp/log" 2>&1 < /dev/null || code=$?
@@ -84,7 +84,7 @@ while read -r name package words; do
         { fail "$(cat "$tmp/log")"; continue; }
     sed -n 's/^model: //p' "$tmp/out" > "$tmp/model"
     sed -n 's/^validation: //p' "$tmp/out" > "$tmp/validation"
-    sed -n "s/^attempt: //p" "$tmp/attempts" | sed -n "$((i+1))p" > "$tmp/attempt"
+    sed -n "s/^attempt: //p" "$tmp/out" | sed -n "$((i+1))p" > "$tmp/attempt"
 
     # The rows of a run with --probes, one on each line.
     tr '[{' '\n\n' < "$tmp/validation" | sed -n '/^[0-9][0-9,]*\],/{s/\].*//;p;}' | tr ',' '\n' > "$tmp/path"

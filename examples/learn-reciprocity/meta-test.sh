@@ -305,7 +305,13 @@ for part in logic sets trace pairs telescopes naturals reductions quotient induc
     invert-zl-valid invert-zl-contracts invert-zl-sound \
     invert-zm-exact invert-zm-room invert-zm-slice invert-zm-init invert-zm-origin invert-zm-sound \
     invert-zn-fill invert-zn-reserve invert-zn-pair invert-zn-cells invert-zn-writes invert-zn-keep \
-    invert-zn-separated invert-zn-code invert-zn-bounds invert-zn-init invert-zn-sound; do
+    invert-zn-separated invert-zn-code invert-zn-bounds invert-zn-init invert-zn-sound \
+    invert-zo-peak invert-zo-unique invert-zo-scan invert-zo-stable invert-zo-quiet invert-zo-zero \
+    invert-zo-publish invert-zo-index invert-zo-length invert-zo-memo invert-zo-observe invert-zo-post \
+    invert-zo-heads invert-zo-entry invert-zo-sound \
+    invert-zp-schedule invert-zp-buffer invert-zp-resume invert-zp-fit invert-zp-state invert-zp-commit \
+    invert-zp-initial invert-zp-miss invert-zp-op invert-zp-promote invert-zp-store invert-zp-history \
+    invert-zp-reachable invert-zp-inputs invert-zp-sound; do
     if [ -f "$part.def" ]; then
         printf '; begin %s\n' "$part" >> derivations
         cat "$part.def" >> derivations
@@ -1041,7 +1047,42 @@ change_conclusion ZmSound '/^(check ZmSound$/,/^(/s/(I KNil term ty)/(I KNil ty 
 change_conclusion ZnCode '/^(check ZnCode$/,/^(/s/(word BiZ)/(word L)/'
 change_conclusion ZnBounds '/^(check ZnBounds$/,/^(/s/(BiEq dn dc)/(BiEq dn bc)/'
 change_conclusion ZnReady '/^(check ZnReady$/,/^(/s/(origin slot) (word BiZ)/(origin slot) (word L)/'
+change_conclusion ZoInspect '/^(check ZoInspect$/,/^(/s/(P (idx (h (ptr j))))/(P (idx (h (ptr L))))/'
+change_conclusion ZoExists '/^(check ZoExists$/,/^(/s/(BiEq (idx (h (ptr j))) n)/(BiEq (idx (h (ptr L))) n)/'
+change_conclusion ZoUnique '/^(check ZoUnique$/,/^(/s/(P n) (P m)/(P m) (P n)/'
+change_conclusion ZoScanPeak '/^(check ZoScanPeak$/,/^(/s/(BiLe (idx (h (ptr j))) (scan h L))/(BiLe (idx (h (ptr j))) (scan h j))/'
+change_conclusion ZoStable '/^(check ZoStable$/,/^(/s/(BiEq (idx (G (ptr j))) n)/(BiEq (idx (h (ptr j))) n)/'
+change_conclusion ZoQuiet '/^(check ZoQuiet$/,/^(/s/(P (h (ptr j)))/(P (h slot))/'
+change_conclusion ZoZero '/^(check ZoZero$/,/^(/s/(BiLe (idx (h (ptr j))) BiZ)/(BiLe (idx (h (ptr j))) L)/'
+change_conclusion ZoPublish '/^(check ZoPublish$/,/^(/s/(pick i (ptr q) z (h i))/(pick i q z (h i))/'
+change_conclusion ZoIndex '/^(check ZoIndex$/,/^(/s/(scan (CxPut pick h i v) L)/(scan (CxPut pick h slot v) L)/'
+change_conclusion ZoLength '/^(check ZoLength$/,/^(/s/(BiEq (cap G) (cap h))/(BiEq (cap G) (len h))/'
+change_conclusion ZoEmpty '/^(check ZoEmpty$/,/^(/s/(ZoFlag k McZero) McEmpty/(ZoFlag k McZero) McYes/'
+change_conclusion ZoMemo '/^(check ZoMemo$/,/^(/s/(BiEq (addr G j) (addr h j))/(BiEq (addr G j) (addr h i))/'
 change_conclusion ZnSound '/^(check ZnSound$/,/^(/s/(mem (KDen L term env) (KDen L ty env))/(mem (KDen L ty env) (KDen L term env))/'
+change_conclusion ZoObserve '/^(check ZoObserve$/,/^(/s/(capacity h) size)/(capacity h) a)/'
+change_conclusion ZoPosted '/^(check ZoPosted$/,/^(/s/(len G) (BlP8 a)/(len G) a/'
+change_conclusion ZoHeads '/^(check ZoHeads$/,/^(/s/(G (ptr j)) McZero/(K (ptr j)) McZero/'
+change_conclusion ZoEntry '/^(check ZoEntry$/,/^(/s/(ZlSeen addr len capacity origin A dn dc)/(ZlSeen addr len capacity J A dn dc)/'
+change_conclusion ZpNext '/^(check ZpNext$/,/^(/s/(at (counts a) BiZ)/(at (counts n) BiZ)/'
+change_conclusion ZpBase '/^(check ZpBase$/,/^(/s/(BlP8 BiZ)/BiZ/'
+change_conclusion ZpBelow '/^(check ZpBelow$/,/^(/s/(BiLe (idx (F (ptr j))) a)/(BiLe (idx (F (ptr j))) L)/'
+change_conclusion ZpBuffer '/^(check ZpBuffer$/,/^(/s/(P (CxPut pick V (A i) v))/(P (CxPut pick V (D i) v))/'
+change_conclusion ZpSame '/^(check ZpSame$/,/^(/s/(r Rw7)/(r Rw6)/'
+change_conclusion ZpResume '/^(check ZpResume$/,/^(/s/(ok U b (word a))/(ok U b (word size))/'
+change_conclusion ZpFit '/^(check ZpFit$/,/^(/s/(BiEq (idx (word a)) a)/(BiEq (idx (word a)) size)/'
+change_conclusion ZpAdvance '/^(check ZpAdvance$/,/^(/s/(sizes n) limit/(sizes i) limit/'
+change_conclusion ZoSound '/^(check ZoSound$/,/^(/s/(I KNil term ty)/(I KNil ty term)/'
+change_conclusion ZpCommit '/^(check ZpCommit$/,/^(/s/(BiEq (scan G L) a)/(BiEq (scan F L) a)/'
+change_conclusion ZpInitial '/^(check ZpInitial$/,/^(/s/(BiEq len (BlP8 a))/(BiEq len a)/'
+change_conclusion ZpMiss '/^(check ZpMiss$/,/^(/s/(BiEq (len G) (BlP8 (scan G L)))/(BiEq (len G) (BlP8 (scan F L)))/'
+change_conclusion ZpHit '/^(check ZpHit$/,/^(/s/k x y F fuel F b v/k y x F fuel F b v/'
+change_conclusion ZpPromote '/^(check ZpPromote$/,/^(/s/(big k x y F fuel exit cost out)/(big k x y F cost exit fuel out)/'
+change_conclusion ZpStores '/^(check ZpStores$/,/^(/s/(holds h) (holds G)/(holds G) (holds h)/'
+change_conclusion ZpHistory '/^(check ZpHistory$/,/^(/s/(reach big H)/(reach small H)/'
+change_conclusion ZpReach '/^(check ZpReach$/,/^(/s/(hi h) (Pi R/(hi origin) (Pi R/'
+change_conclusion ZpInputs '/^(check ZpInputs$/,/^(/s/(safe h) (McLive (view h) t)/(safe h) (McLive (view h) McZero)/'
+change_conclusion ZpSound '/^(check ZpSound$/,/^(/s/(mem (KDen L term env) (KDen L ty env))/(mem (KDen L ty env) (KDen L term env))/'
 change_conclusion ZjMaxRead '/^(check ZjMaxRead$/,/^(/s/(CxOk (cont v) H b ok)/(CxOk (cont v) H (BiS b) ok)/'
 change_conclusion ZjMaxRead '/^(check ZjMaxRead$/,/^(/s/(McWordEq v r)/(McWordEq v (H (D j)))/'
 change_conclusion ZjLowerRun '/^(check ZjLowerRun$/,/^(/s/CxSub max (idx r) (BiS BiZ)/CxSub max (idx r) BiZ/'
@@ -3086,7 +3127,92 @@ mutate physical-init-ready-apart '/^(thm ZnReady$/,/^(/s/origin A dn dc$/origin 
 mutate physical-init-ready-keep '/^(thm ZnReady$/,/^(/s/dn J K origin mux/dn J H origin mux/' ZnReady
 mutate physical-init-ready-read '/^(thm ZnReady$/,/^(/s/(kept i lt) (heads i lt)/(heads i lt) (kept i lt)/' ZnReady
 mutate physical-init-ready-fresh '/^(thm ZnReady$/,/^(/s/(J slot) (word BiZ) counter/(K slot) (word BiZ) counter/' ZnReady
+mutate bucket-peak-inspect-witness '/^(thm ZoInspect$/,/^(/s/(each j live)/(each L live)/' ZoInspect
+mutate bucket-peak-inspect-empty '/^(thm ZoInspect$/,/^(/s/BiSym n BiZ eq P zero/eq P zero/' ZoInspect
+mutate bucket-peak-exists-empty '/^(thm ZoExists$/,/^(/s/(zero BiZ)/(zero L)/' ZoExists
+mutate bucket-peak-exists-bound '/^(thm ZoExists$/,/^(/s/(old j lt)/(old i lt)/' ZoExists
+mutate bucket-peak-exists-cell '/^(thm ZoExists$/,/^(/s/(hit (BiS i) i (BiSelf (BiS i)))/(hit (BiS i) BiZ (BiSelf (BiS i)))/' ZoExists
+mutate bucket-peak-unique-right '/^(thm ZoUnique$/,/^(/s/(lower m n b a)/(lower n m a b)/' ZoUnique
+mutate bucket-peak-unique-natural '/^(thm ZoUnique$/,/^(/s/(normal y q)/(normal x p)/' ZoUnique
+mutate bucket-peak-scanpeak-step '/^(thm ZoScanPeak$/,/^(/s/(step i ni/(step L ni/' ZoScanPeak
+mutate bucket-peak-scanpeak-keep '/^(thm ZoScanPeak$/,/^(/s/ZoInspect idx ptr i h n prior/ZoInspect idx ptr i h m prior/' ZoScanPeak
+mutate bucket-peak-scanpeak-take '/^(thm ZoScanPeak$/,/^(/s/(hit (BiS i) i (BiSelf (BiS i)))/(hit (BiS i) BiZ (BiSelf (BiS i)))/' ZoScanPeak
+mutate bucket-peak-stable-bound '/^(thm ZoStable$/,/^(/s/(bounded j lt)/(bounded L lt)/' ZoStable
+mutate bucket-peak-stable-witness '/^(thm ZoStable$/,/^(/s/(give j lt/(give L lt/' ZoStable
+mutate bucket-peak-quiet-counter '/^(thm ZoQuiet$/,/^(/s/BiSym i slot counter/BiSym slot i counter/' ZoQuiet
+mutate bucket-peak-quiet-data '/^(thm ZoQuiet$/,/^(/s/(apart h k ready bound)/(apart h i ready bound)/' ZoQuiet
+mutate bucket-peak-zero-value '/^(thm ZoZero$/,/^(/s/(BiSelf (idx McZero))/(BiSelf BiZ)/' ZoZero
+mutate bucket-peak-zero-heads '/^(thm ZoZero$/,/^(/s/(heads j live)/(heads L live)/' ZoZero
+mutate bucket-peak-publish-offset '/^(thm ZoPublish$/,/^(/s/HxPut inj sep pick ptr h L q z/HxPut inj sep pick ptr h L L z/' ZoPublish
+mutate bucket-peak-publish-bound '/^(thm ZoPublish$/,/^(/s/(older j live)/(older q bound)/' ZoPublish
+mutate bucket-peak-publish-witness '/^(thm ZoPublish$/,/^(/s/(use q bound exact)/(use L bound exact)/' ZoPublish
+mutate bucket-peak-index-stored '/^(thm ZoIndex$/,/^(/s/(read G law nat)/(read h law nat)/' ZoIndex
+mutate bucket-peak-index-original '/^(thm ZoIndex$/,/^(/s/ZoStable idx ptr L h G/ZoStable idx ptr L G h/' ZoIndex
+mutate bucket-peak-length-length '/^(thm ZoLength$/,/^(/s/(at (counts n) BiZ)/(at (sizes n) BiZ)/' ZoLength
+mutate bucket-peak-length-capacity '/^(thm ZoLength$/,/^(/s/(BiEq (cap G) (sizes n))/(BiEq (cap G) (counts n))/' ZoLength
+mutate bucket-peak-empty-credit '/^(def ZoFlag /s/McEmpty/McYes/' ZoEmpty
+mutate bucket-peak-empty-status '/^(thm ZoEmpty$/,/^(/s/(P McEmpty)/(P McNo)/' ZoEmpty
+mutate bucket-peak-memo-rows '/^(thm ZoMemo$/,/^(/s/(BiRefl (rows G))/(BiRefl (rows h))/' ZoMemo
+mutate bucket-peak-memo-address '/^(thm ZoMemo$/,/^(/s/(places n j)/(places n i)/' ZoMemo
+mutate bucket-peak-memo-status '/^(thm ZoMemo$/,/^(/s/(P McPending) empty/(P McPending) wait/' ZoMemo
 mutate physical-init-call '/^(thm ZnSound$/,/^(/s/ptr origin safe$/ptr h safe/' ZnSound
+mutate bucket-peak-observe-index '/^(thm ZoObserve$/,/^(/s/h n (scan h L) normal/h n (scan h n) normal/' ZoObserve
+mutate bucket-peak-observe-size '/^(thm ZoObserve$/,/^(/s/(give length start cap)/(give length start length)/' ZoObserve
+mutate bucket-peak-post-address '/^(thm ZoPosted$/,/^(/s/sizes (CxPut pick h (ptr q) z)/sizes (CxPut pick h q z)/' ZoPosted
+mutate bucket-peak-post-index '/^(thm ZoPosted$/,/^(/s/q z a count mux/q z size count mux/' ZoPosted
+mutate bucket-peak-heads-pair '/^(thm ZoHeads$/,/^(/s/ZnPair sep word pick slot L limit B D/ZnPair sep word pick slot L limit D B/' ZoHeads
+mutate bucket-peak-heads-size '/^(thm ZoHeads$/,/^(/s/ZmExact sep IaStride limit dc/ZmExact sep L limit dc/' ZoHeads
+mutate bucket-peak-heads-end '/^(thm ZoHeads$/,/^(/s/BiSym bn L end/BiSym L bn end/' ZoHeads
+mutate bucket-peak-entry-heads '/^(thm ZoEntry$/,/^(/s/ptr L origin zero heads/ptr L J zero heads/' ZoEntry
+mutate bucket-peak-entry-size '/^(thm ZoEntry$/,/^(/s/BiSym dc IaEight size/BiSym dc IaEight end/' ZoEntry
+mutate bucket-peak-entry-zero '/^(thm ZoEntry$/,/^(/s/sizes origin BiZ A dn dc/sizes origin L A dn dc/' ZoEntry
+mutate published-row-next-schedule '/^(thm ZpNext$/,/^(/s/(schedule n nat)/(schedule a nat)/' ZpNext
+mutate published-row-next-stride '/^(thm ZpNext$/,/^(/s/(ZhEnd at n stride)/(ZhEnd at a stride)/' ZpNext
+mutate published-row-base-zero '/^(thm ZpBase$/,/^(/s/BiSym BiZ (at BiZ BiZ) zero/BiSym (at BiZ BiZ) BiZ zero/' ZpBase
+mutate published-row-base-sentinel '/^(thm ZpBase$/,/^(/s/ZpNext at counts BiZ/ZpNext at counts IaEight/' ZpBase
+mutate published-row-below-scan '/^(thm ZpBelow$/,/^(/s/ZoScanPeak inj sep idx ptr scan L/ZoScanPeak inj sep idx ptr scan a/' ZpBelow
+mutate published-row-below-upper '/^(thm ZpBelow$/,/^(/s/(upper j live)/(upper L live)/' ZpBelow
+mutate published-row-buffer-retain '/^(thm ZpBuffer$/,/^(/s/ZiIdle D A pick F H/ZiIdle A D pick F H/' ZpBuffer
+mutate published-row-buffer-copy '/^(thm ZpBuffer$/,/^(/s/ZiTransfer inj sep D A pick F H/ZiTransfer inj sep D A pick H F/' ZpBuffer
+mutate published-row-buffer-range '/^(thm ZpBuffer$/,/^(/s/(PdLeEight a)/(PdLeEight cap)/' ZpBuffer
+mutate published-row-same-prefix '/^(thm ZpSame$/,/^(/s/(step (writes H) prefix)/(step (writes F) prefix)/' ZpSame
+mutate published-row-same-separate '/^(thm ZpSame$/,/^(/s/(apart i high)/(apart L high)/' ZpSame
+mutate published-row-same-read '/^(thm ZpSame$/,/^(/s/ZgUnchanged L ptr pick F M/ZgUnchanged L ptr pick H M/' ZpSame
+mutate published-row-resume-fields '/^(thm ZpResume$/,/^(/s/CxOkGet ptr L q (store l f)/CxOkGet ptr L q (store f l)/' ZpResume
+mutate published-row-resume-link '/^(thm ZpResume$/,/^(/s/(CxGet ptr L q (store loose free))/(CxGet ptr L a (store loose free))/' ZpResume
+mutate published-row-resume-publish '/^(thm ZpResume$/,/^(/s/(let send (ZlPublish ptr q pick (word a)/(let send (ZlPublish ptr q pick (word size)/' ZpResume
+mutate published-row-fit-range '/^(thm ZpFit$/,/^(/s/(range a (BiUp a max/(range size (BiUp a max/' ZpFit
+mutate published-row-fit-limit '/^(thm ZpFit$/,/^(/s/BiTrans size limit max small room/BiTrans size max limit small room/' ZpFit
+mutate published-row-advance-row '/^(thm ZpAdvance$/,/^(/s/ZpNext at counts i stride/ZpNext at counts n stride/' ZpAdvance
+mutate published-row-advance-offset '/^(thm ZpAdvance$/,/^(/s/BiSym n a selected/BiSym a n selected/' ZpAdvance
+mutate published-row-advance-capacity '/^(thm ZpAdvance$/,/^(/s/BiSym (sizes a) size cap/BiSym (sizes i) size cap/' ZpAdvance
+mutate bucket-peak-call '/^(thm ZoSound$/,/^(/s/addr slot pick last at counts sizes same/addr slot pick last at sizes counts same/' ZoSound
+mutate published-row-commit-reload '/^(thm ZpCommit$/,/^(/s/(same j lt)/(same q lt)/' ZpCommit
+mutate published-row-commit-before '/^(thm ZpCommit$/,/^(/s/idx ptr L scan F a count/idx ptr L scan H a count/' ZpCommit
+mutate published-row-commit-after '/^(thm ZpCommit$/,/^(/s/size (scan G L) stride/size (scan M L) stride/' ZpCommit
+mutate published-row-commit-room '/^(thm ZpCommit$/,/^(/s/room enough)/room valid)/' ZpCommit
+mutate published-row-initial-heads '/^(thm ZpInitial$/,/^(/s/ZoZero idx ptr L F/ZoZero idx ptr L J/' ZpInitial
+mutate published-row-initial-count '/^(thm ZpInitial$/,/^(/s/IaReady IaEight limit dc/IaReady IaEight limit bc/' ZpInitial
+mutate published-row-initial-advance '/^(thm ZpInitial$/,/^(/s/ZpAdvance at counts sizes limit BiZ IaEight/ZpAdvance at counts sizes limit BiZ max/' ZpInitial
+mutate published-row-miss-copy '/^(thm ZpMiss$/,/^(/s/(insert A H size/(insert A F size/' ZpMiss
+mutate published-row-miss-metadata '/^(thm ZpMiss$/,/^(/s/H b ok l f$/H b ok f l/' ZpMiss
+mutate published-row-miss-publish '/^(thm ZpMiss$/,/^(/s/(give q head cases)/(give a head cases)/' ZpMiss
+mutate published-row-hit-result '/^(thm ZpHit$/,/^(/s/(hit v found/(hit x found/' ZpHit
+mutate published-row-hit-slot '/^(thm ZpHit$/,/^(/s/(give q head/(give a head/' ZpHit
+mutate published-row-promote-hit '/^(thm ZpPromote$/,/^(/s/fuel q b v head found/fuel q fuel v head found/' ZpPromote
+mutate published-row-promote-miss '/^(thm ZpPromote$/,/^(/s/limit F H q A size/limit H F q A size/' ZpPromote
+mutate published-row-promote-state '/^(thm ZpPromote$/,/^(/s/room before base reserve/room room base reserve/' ZpPromote
+mutate published-row-stores-head '/^(thm ZpStores$/,/^(/s/(store (FxFive (idx t)))/(store q)/' ZpStores
+mutate published-row-stores-type '/^(thm ZpStores$/,/^(/s/SzTail inj sep idx addr len max pick t v/SzTail inj sep idx addr len max pick v t/' ZpStores
+mutate published-row-stores-counter '/^(thm ZpStores$/,/^(/s/ZbTick inj sep safe word idx max pick slot/ZbTick inj sep safe word idx max pick max/' ZpStores
+mutate published-row-history-start '/^(thm ZpHistory$/,/^(/s/big origin) seed/small origin) seed/' ZpHistory
+mutate published-row-history-payload '/^(thm ZpHistory$/,/^(/s/promote (word i) x y/promote (word i) y x/' ZpHistory
+mutate published-row-history-input '/^(thm ZpHistory$/,/^(/s/old input larger ready/old input call ready/' ZpHistory
+mutate published-row-reach-seed '/^(thm ZpReach$/,/^(/s/slot L max limit ptr origin/slot L limit max ptr origin/' ZpReach
+mutate published-row-reach-target '/^(thm ZpReach$/,/^(/s/slot small big origin P/slot big small origin P/' ZpReach
+mutate published-row-inputs-live '/^(thm ZpInputs$/,/^(/s/(use reached ok good known)/(use reached good ok known)/' ZpInputs
+mutate published-row-inputs-decoder '/^(thm ZpInputs$/,/^(/s/input d built decode/input d built built/' ZpInputs
+mutate published-row-call '/^(thm ZpSound$/,/^(/s/apart initialized h history/apart initialized origin history/' ZpSound
 mutate append-false-check '/^(thm JaDeclStep$/,/^(thm JaAskStep$/s/(MjCount count False)/(MjCount count MdTrue)/' JaDeclStep
 # Re-translate changed source. Skip the review copy comparison here so
 # the HOL proof itself must reject these well-formed translated programs.

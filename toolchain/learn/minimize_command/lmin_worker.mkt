@@ -6,6 +6,10 @@
 //   g<input>   the same for the guide
 //   t          what happened so far, see Tally
 //
+// `x` instead of an answer means that the package command has ended. It holds
+// a lock on the file of the options as long as it lives. Without this a search
+// whose command was stopped would go on alone and replace the saved file.
+//
 // An input is the index of a candidate or the decimals of the coordinates.
 // Contracts are not evaluated, because the package has been proved. A call
 // that faults, reaches a limit or leaves a check undecided has no output.
@@ -15,6 +19,7 @@
 //   run(x, p, job) -> lmin_channel::Child
 //                                     start the process
 //   Tally, blank(), tally(stream, t)  ask for the counts
+//   attended(path)                    true when another program has the lock
 use cert_text::put;
 use image::Image;
 use int_heap::V;
@@ -24,10 +29,12 @@ use lmin_channel::Child;
 pub struct Job {
     pub objective: usize, pub guide: usize,
     // Two cells for each argument of each candidate, or none.
-    pub pooled: bool, pub args: Vec<u64>
+    pub pooled: bool, pub args: Vec<u64>,
+    // The file that the package command has locked. Empty when nobody has.
+    pub held: Vec<u8>
 }
 
-pub fn job() -> Job uses alloc { Job { objective: 0, guide: 0, pooled: false, args: vec_new() } }
+pub fn job() -> Job uses alloc { Job { objective: 0, guide: 0, pooled: false, args: vec_new(), held: vec_new() } }
 
 pub struct Tally {
     // Steps of the completed calls, and the number of calls of the objective.
@@ -144,18 +151,34 @@ fn answer(x: &mut Exec, p: &Image, j: &Job, t: &mut Tally, words: &[u8]) -> Vec<
     out
 }
 
+// Two systems have different numbers for a lock that another program holds.
+pub fn attended(path: &[u8]) -> bool uses fs {
+    let h = host_calls::sys_share(&path,false);
+    if h >= 0 { let _closed = os_close(h); }
+    h == -35 || h == -11
+}
+
+fn abandoned(path: &[u8]) -> bool uses fs {
+    if path.len() == 0 { return false; }
+    let h = host_calls::sys_share(&path,false);
+    if h < 0 { return false; }
+    let _closed = os_close(h);
+    true
+}
+
 // Until the search closes the stream.
-fn serve(x: &mut Exec, p: &Image, j: &Job, stream: i64) uses alloc,io,net {
+fn serve(x: &mut Exec, p: &Image, j: &Job, stream: i64) uses alloc,fs,io,net {
     let mut t = blank();
     let mut open = stream > 0;
     while open {
         let words = match lmin_channel::receive(stream) { Some(found) => found, None => { return; }, };
-        let reply = answer(&mut x,&p,&j,&mut t,&words);
+        let mut reply = answer(&mut x,&p,&j,&mut t,&words);
+        if abandoned(&j.held) { cert_text::reset(&mut reply,b"x"); }
         open = lmin_channel::send(stream,&reply);
     }
 }
 
-pub fn run(x: &mut Exec, p: &Image, j: &Job) -> Child uses alloc,io,net {
+pub fn run(x: &mut Exec, p: &Image, j: &Job) -> Child uses alloc,fs,io,net {
     let c = lmin_channel::start();
     if c.process != 0 { return c; }
     serve(&mut x,&p,&j,c.stream);

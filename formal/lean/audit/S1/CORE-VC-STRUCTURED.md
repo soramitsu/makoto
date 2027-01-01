@@ -136,23 +136,14 @@ original revision. The current [build helper](production/operations.sh)
 uses `MAKOTO_SEED` to compile the [Makoto observer](observers/production.mkt).
 That executable has a different digest and cannot be used with this packet.
 
-Run the commands below from the root of the original frozen checkout.
+`kamotsu` and `harness` were release builds of Rust 1.94.1 in the original
+frozen checkout: the package tool, and the test program of its library.
 A different toolchain, checkout path or source revision can change the
-digests. The native comparison checks all three pins before running any
-of the tools.
+digests, so a build of this source tree cannot replace them. The native
+comparison checks all three pins before running any of the tools. Set
+`tools` to a directory with the three executables of that build and run
 
 ```sh
-export CARGO_TARGET_DIR="$(mktemp -d)"
-export CARGO_BUILD_JOBS=2 RUSTUP_TOOLCHAIN=1.94.1
-tools=$(mktemp -d)
-cargo build --release --locked --offline -p kamotsu --bin kamotsu
-harness=$(cargo test --release --locked --offline -p kamotsu --lib --no-run \
-  --message-format=json-render-diagnostics | jq -ser '
-    [.[] | select(.target.kind == ["lib"] and .target.name == "kamotsu" and .executable) | .executable]
-    | if length == 1 then .[0] else error("missing unique kamotsu harness") end')
-install -m 0555 "$CARGO_TARGET_DIR/release/kamotsu" "$tools/kamotsu"
-install -m 0555 "$harness" "$tools/harness"
-bash "$s1/production.sh" compile production "$tools/observe" 0
 bash "$s1/corevc_structured.sh" --bundle "$result/bundle" \
   --check-report "$result/structured.json" --native-tools "$tools"
 ```

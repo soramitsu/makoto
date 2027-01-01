@@ -10,6 +10,8 @@ export LC_ALL=C
 fail() { echo "archive-check.sh: $*" >&2; exit 1; }
 archive() { sh "$root/toolchain/recipe/archive.sh" "$@"; }
 hash() { if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -c1-64; }
+# The line of the source list for each path on standard input.
+lines() { while read -r path; do echo "$(hash "$root/$path")  $path"; done; }
 
 # Neither the order nor a repetition nor the current directory changes a byte.
 main=toolchain/recipe/main.mkt
@@ -29,6 +31,22 @@ for path in "$main" "$other" toolchain/lean/ln_base.mkt formal/lean/Makoto/Prelu
     grep -qx "$(hash "$root/$path")  $path" "$tmp/list" || fail "no true line for $path"
 done
 
+# It has every file of the standard library and of formal/ that the program
+# reads, and no other file of these directories. From the two tests of
+# tests/toolchain_inventory.rs in crates/kamotsu.
+(
+    cd "$root"
+    for part in std std/text/src std/collections/src std/uint/src std/bigint/src; do find "$part" ! -path "$part" -prune -type f -name '*.mkt'; done
+    find formal/lean/Makoto -type f -name '*.lean'
+    find formal/saniwa -name .lake -prune -o -type f ! -name ScreenTest.lean -print
+) | sort > "$tmp/inputs"
+for path in std/intrinsics.spec.mkt std/text/src/string.mkt formal/lean/Makoto/Prelude.lean formal/saniwa/Replay.lean \
+    formal/saniwa/lakefile.toml formal/saniwa/lake-manifest.json formal/saniwa/lean-toolchain; do
+    grep -qx "$path" "$tmp/inputs" || fail "$path is missing"
+done
+lines < "$tmp/inputs" > "$tmp/true"
+grep -E '^[0-9a-f]{64}  (std|formal)/' "$tmp/list" | cmp - "$tmp/true" || fail "the source list does not have every file of std/ and formal/"
+
 # The members fill the archive exactly, and the first is the source list.
 sed -n '1,/^$/p' "$tmp/one" | sed '$d' > "$tmp/members"
 sum=$(awk '{ n += $2 } END { print n }' "$tmp/members")
@@ -38,6 +56,33 @@ first=$(sed -n 1p "$tmp/members")
 sed 's/^\([0-9a-f]*\)  \(.*\)$/["\2","\1"]/' "$tmp/list" | paste -s -d, - | tr -d '\n' > "$tmp/items"
 { printf '['; cat "$tmp/items"; printf ']'; } > "$tmp/expected"
 tail -c "+$(($(wc -c < "$tmp/members") + 2))" "$tmp/one" | head -c "${first#* }" | cmp - "$tmp/expected" || fail "the archive has another source list"
+
+# It carries the bytes of these files. The members are in the order of their
+# names, so those of std/ and those of lean/ each follow one another.
+awk '{ n = split($0, part, "/"); print (part[1] == "std" ? "std/" part[n] : part[2] == "lean" ? substr($0, 8) : "lean/" substr($0, 8)), $0 }' "$tmp/inputs" > "$tmp/names"
+for path in ln_base.mkt ln_toolchain.mkt producer.sb; do echo "lean/$path toolchain/lean/$path"; done >> "$tmp/names"
+sort "$tmp/names" > "$tmp/named"
+for part in lean std; do
+    sed -n "s#^\($part/[^ ]*\) [0-9]*\$#\1#p" "$tmp/members" > "$tmp/$part.members"
+    grep "^$part/" "$tmp/named" | cut -d' ' -f1 | cmp - "$tmp/$part.members" || fail "other files are carried below $part/"
+    from=$(awk -v part="$part/" 'index($1, part) == 1 { exit } { n += $2 } END { print n }' "$tmp/members")
+    size=$(awk -v part="$part/" 'index($1, part) == 1 { n += $2 } END { print n }' "$tmp/members")
+    grep "^$part/" "$tmp/named" | cut -d' ' -f2 | (cd "$root" && xargs cat) > "$tmp/bytes"
+    tail -c "+$(($(wc -c < "$tmp/members") + 2 + from))" "$tmp/one" | head -c "$size" | cmp - "$tmp/bytes" || fail "other bytes are carried below $part/"
+done
+
+# A changed file has another line and a missing one has none, and nothing
+# else changes.
+mkdir "$tmp/copy"
+(cd "$root" && tar -cf - -T "$tmp/paths" toolchain/recipe/archive.sh) | (cd "$tmp/copy" && tar -xf -)
+for path in std/bytes.mkt std/intrinsics.spec.mkt std/text/src/string.mkt formal/lean/Makoto/Prelude.lean formal/saniwa/lake-manifest.json formal/saniwa/lean-toolchain; do
+    echo >> "$tmp/copy/$path"
+    echo "$(hash "$tmp/copy/$path")  $path"
+done > "$tmp/changed"
+rm "$tmp/copy/std/path.mkt" "$tmp/copy/formal/saniwa/Saniwa/Wire.lean"
+MAKOTO_INVENTORY="$tmp/other" sh "$tmp/copy/toolchain/recipe/archive.sh" "$tmp/changes" "$main" "$other"
+{ grep -vxFf "$tmp/list" "$tmp/other" || :; } | cmp - "$tmp/changed" || fail "a changed file is not noticed"
+{ cut -c67- "$tmp/other"; echo std/path.mkt; echo formal/saniwa/Saniwa/Wire.lean; } | sort | cmp - "$tmp/paths" || fail "a missing file is not noticed"
 
 # The programs that this one starts are a member of their own.
 printf 'proof-stage %064d\n' 7 > "$tmp/stages"

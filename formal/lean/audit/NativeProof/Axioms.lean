@@ -865,6 +865,8 @@ run_cmd
   checkNativeProofAxioms `NativeProof.EvidenceRoundtrip.extended_rejected
   checkNativeProofAxioms `NativeProof.ContextualClosed.decoded_candidate
   checkNativeProofAxioms `NativeProof.ContextualClosed.decoded_success
+
+run_cmd
   checkNativeProofAxioms `NativeProof.StatementCarriers.carrier_agrees
   checkNativeProofAxioms `NativeProof.StatementCarriers.operator_agrees
   checkNativeProofAxioms `NativeProof.StatementCarriers.limited_text

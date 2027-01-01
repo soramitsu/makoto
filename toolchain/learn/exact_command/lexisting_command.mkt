@@ -440,18 +440,19 @@ struct Best { at: usize, compared: bool, version: lpkg_snapshot::Version, done: 
 
 // Each contract has two steps. The first also compares with the original. A
 // contract whose comparison alone is not proved is tried without it, and then
-// the published package does not contain it.
-fn versions(step: usize, last: &[u8], bench: &mut Bench, f: &Flags, carried: &Object, a: &Asked, d: &Draft, b: &Before, w: &Work, nodes: &[Node], terms: &[Term],
-            choices: &[Candidate], plan: &mut Plan, broken: &mut bool, problem: &mut Vec<u8>) -> Option<Best> uses alloc,env,fs,io {
+// the published package does not contain it. `left` is more than the steps
+// that remain.
+fn versions(left: usize, step: usize, last: &[u8], bench: &mut Bench, f: &Flags, carried: &Object, a: &Asked, d: &Draft, b: &Before, w: &Work, nodes: &[Node], terms: &[Term],
+            choices: &[Candidate], plan: &mut Plan, broken: &mut bool, problem: &mut Vec<u8>) -> Option<Best> uses alloc,env,fs,io decreases left {
     let at = step/2;
-    if at >= plan.accounts.len() {
+    if left == 0 || at >= plan.accounts.len() {
         let words = cert_text::fill(b"no generated interface passed the checks. The last one was rejected: {}. Nothing was written",&last,b"",b"");
         put(&mut problem,&words);
         return None;
     }
     let compared = step%2 == 0;
     if compared && d.agreement.len() == 0 {
-        return versions(step+1,&last,&mut bench,&f,&carried,&a,&d,&b,&w,&nodes,&terms,&choices,&mut plan,&mut broken,&mut problem);
+        return versions(left-1,step+1,&last,&mut bench,&f,&carried,&a,&d,&b,&w,&nodes,&terms,&choices,&mut plan,&mut broken,&mut problem);
     }
     let contract = cert_text::entry(&plan.contracts,at);
     let lines = cert_text::entry(&plan.examples,at);
@@ -472,7 +473,7 @@ fn versions(step: usize, last: &[u8], bench: &mut Bench, f: &Flags, carried: &Ob
         let none = lexisting_proof::empty();
         lexisting_report::tried(&mut plan.d,plan.attempts,&contract,compared,account,&none,&why);
         let next = if code == lexisting_trial::COMPARISON { step+1 } else { 2*at+2 };
-        return versions(next,&why,&mut bench,&f,&carried,&a,&d,&b,&w,&nodes,&terms,&choices,&mut plan,&mut broken,&mut problem);
+        return versions(left-1,next,&why,&mut bench,&f,&carried,&a,&d,&b,&w,&nodes,&terms,&choices,&mut plan,&mut broken,&mut problem);
     }, };
     lexisting_report::tried(&mut plan.d,plan.attempts,&contract,compared,account,&c.found,b"");
     let best = Best { at: at, compared: compared, version: v, done: c };
@@ -481,8 +482,7 @@ fn versions(step: usize, last: &[u8], bench: &mut Bench, f: &Flags, carried: &Ob
 
 // ---- The result -------------------------------------------------------------------------------
 
-fn facts(q: &Request, b: &Before, w: &Work, d: &Draft, model: &[u8], digest: &[u8], plan: &Plan, best: &Best) -> Facts uses alloc {
-    let p = &best.done.p;
+fn facts(q: &Request, b: &Before, w: &Work, d: &Draft, model: &[u8], digest: &[u8], plan: &Plan, best: &Best, p: &Package) -> Facts uses alloc {
     let output = cert_value::text(&p.k,find(&p.k,p.table,b"tree"));
     let review = rel_review::candidate(&p.k,p.table);
     let target = cert_text::copy(&q.target);
@@ -507,8 +507,7 @@ fn published(r: &Reporter, root: &[u8], g: &Target, a: &Asked, w: &Work, nodes: 
     lexisting_report::add(&mut plan.d,report,&a,&w.e,&w.fit,&nodes,&terms,&choices,&best.done.found,&x)?;
     let saved = lex_report::saved(&plan.d,report);
     let shown = lexisting_report::human(&plan.d,&a,&w.fit,&nodes,&terms,&choices,&best.done.found,&x)?;
-    let p = &best.done.p;
-    let why = lpkg_publish::publish(&root,&g.destination,&p.t.g.files,&best.version,&saved,b"",b"");
+    let why = lpkg_publish::publish(&root,&g.destination,&best.done.p.t.g.files,&best.version,&saved,b"",b"");
     if why.len() > 0 { let words = lpkg_publish::unpublished(&g.destination,&why); put(&mut problem,&words); return None; }
     if r.json { cmd_report::record(&r,b"learn",&mut plan.d,record); return Some(()); }
     cmd_report::text(&r,&shown);
@@ -527,8 +526,9 @@ fn concluded(r: &Reporter, root: &[u8], f: &Flags, carried: &Object, q: &Request
     let examples = cert_text::list();
     let mut plan = Plan { d: doc, attempts: attempts, contracts: contracts, examples: examples, accounts: vec_new() };
     proposals(&mut bench,&f,&carried,&q,&a,&d,&b,&w,&nodes,&terms,&choices,&mut plan,&mut broken,&mut problem)?;
-    let best = versions(0,b"",&mut bench,&f,&carried,&a,&d,&b,&w,&nodes,&terms,&choices,&mut plan,&mut broken,&mut problem)?;
-    let x = facts(&q,&b,&w,&d,&bench.model,&digest,&plan,&best);
+    let steps = 2*plan.accounts.len()+1;
+    let best = versions(steps,0,b"",&mut bench,&f,&carried,&a,&d,&b,&w,&nodes,&terms,&choices,&mut plan,&mut broken,&mut problem)?;
+    let x = facts(&q,&b,&w,&d,&bench.model,&digest,&plan,&best,&best.done.p);
     published(&r,&root,&g,&a,&w,&nodes,&terms,&choices,&x,&mut plan,&best,&mut problem)
 }
 
@@ -538,10 +538,10 @@ fn posed(b: &Before, q: &Request, g: &Target, existing: bool, table: &Table, nod
          choices: &mut Vec<Candidate>, model: &mut Vec<u8>, problem: &mut Vec<u8>) -> Option<Posed> uses alloc,env,fs,io {
     let own = declared(&b,&q,&g,existing,&mut problem)?;
     if q.item.len() > 0 {
-        let a = taught(&b,&q,&g,existing,&own,&mut model,&mut problem)?;
-        let w = queried(&b,&q,&a,&mut nodes,&mut terms,&mut choices,&mut problem)?;
-        let made = Posed { a: a, w: w };
-        return Some(made);
+        let asked_for = taught(&b,&q,&g,existing,&own,&mut model,&mut problem)?;
+        let found = queried(&b,&q,&asked_for,&mut nodes,&mut terms,&mut choices,&mut problem)?;
+        let both = Posed { a: asked_for, w: found };
+        return Some(both);
     }
     let mut e = decoded(&table,&mut problem)?;
     let a = labeled(&q,&g,&table,existing,&own,&e,&mut problem)?;
@@ -577,26 +577,32 @@ fn learned(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, q: &Reque
     done
 }
 
-pub fn run(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, q: &Request) -> i32 uses alloc,env,fs,io,time {
-    let mut problem: Vec<u8> = vec_new();
-    let g = match target(&root,&q,&mut problem) { Some(made) => made, None => { return refuse(&mut r,&problem); }, };
-    let mut table = leval_table::parse(b"[[0, 0]]",&mut problem);
-    if q.item.len() == 0 {
-        let given = leval_table::read(&q.examples,&mut problem);
-        if problem.len() > 0 { return refuse(&mut r,&problem); }
-        let fresh = lpkg_scratch::standalone(&root,&g.module,q.implicit_target,&mut problem);
-        if problem.len() > 0 { return refuse(&mut r,&problem); }
-        // There is no module to join. The same arguments have their own command.
-        if fresh { return lex_standalone::run(&mut r,&root,&f,&carried); }
-        table = given;
-    }
+// The rest of the command, when there is a module to join.
+fn joining(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, q: &Request, g: &Target, table: &Table) -> i32 uses alloc,env,fs,io,time {
     let mut t = cmd_graph::loaded();
     let mut code = 1i64;
     let b = match opened(&mut r,&root,&f,&carried,&q,&g,&mut t,&mut code) { Some(made) => made, None => { return code as i32; }, };
     let mut broken = false;
+    let mut problem: Vec<u8> = vec_new();
     let done = learned(&mut r,&root,&f,&carried,&q,&g,&table,&b,&mut t,&mut broken,&mut problem);
     match done { Some(_) => { return 0; }, None => {}, }
     if problem.len() == 0 && !broken { put(&mut problem,b"could not check the learned package"); }
     if problem.len() > 0 { let _status = refuse(&mut r,&problem); }
     if broken { dr_stage::INFRASTRUCTURE } else { 1 }
+}
+
+pub fn run(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, q: &Request) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let g = match target(&root,&q,&mut problem) { Some(made) => made, None => { return refuse(&mut r,&problem); }, };
+    if q.item.len() > 0 {
+        let none = leval_table::parse(b"[[0, 0]]",&mut problem);
+        return joining(&mut r,&root,&f,&carried,&q,&g,&none);
+    }
+    let table = leval_table::read(&q.examples,&mut problem);
+    if problem.len() > 0 { return refuse(&mut r,&problem); }
+    let fresh = lpkg_scratch::standalone(&root,&g.module,q.implicit_target,&mut problem);
+    if problem.len() > 0 { return refuse(&mut r,&problem); }
+    // There is no module to join. The same arguments have their own command.
+    if fresh { return lex_standalone::run(&mut r,&root,&f,&carried); }
+    joining(&mut r,&root,&f,&carried,&q,&g,&table)
 }

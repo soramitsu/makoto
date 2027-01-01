@@ -4,11 +4,11 @@ From the workspace root, use Python 3.11 or newer, a C11 compiler and the
 [upstream revision](../../../../export-sources.toml) in `libraries/blake2`.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 python3 -B libraries/studies/host-callers/fields/check.py --package blake2 --controls --sanitize
 ```
 
-Pass `--kamotsu PATH --makotoc PATH` for a separate target directory.
+Pass `--kamotsu PATH --makotoc PATH` for tools in another directory.
 Omit `--sanitize` outside Apple ARM64. The [runner](../check.py) checks both
 the upstream tree and the [trial patch](../../sources.toml) in temporary
 exports. Lean and elan are hidden and the evidence cache is disabled.

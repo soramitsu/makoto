@@ -95,6 +95,10 @@ else
     talks 1 "$unread" 'first\n' from_file "$tmp/dir"
     talks 1 "$unread" 'first\n' from_file /
 fi
+# Any other failed read is no end of the input either. README.md says how it
+# differs from the reference.
+from_output() { "$tmp/core-run" run $talk 0> "$tmp/unread"; }
+talks 101 'Makoto runtime check failed' 'first\n' from_output
 talks 0 "$running" 'first\n65\n' from_file "$tmp/one"
 talks 0 "$running" 'first\nend\n' from_file /dev/null
 talks 0 "$running" 'first\n66\n' from_pipe
@@ -104,12 +108,17 @@ talks 0 "$running" 'first\nend\n' from_none
 if [ -z "$windows" ]; then
 mkfifo "$tmp/in"
 : > "$tmp/out"
-limited_in() { (ulimit -t 60; exec "$tmp/core-run" run $talk) < "$tmp/in" > "$tmp/out" 2> "$tmp/err"; }
-limited_in & talker=$!
+(ulimit -t 60; exec "$tmp/core-run" run $talk) < "$tmp/in" > "$tmp/out" 2> "$tmp/err" & talker=$!
 exec 9> "$tmp/in"
 waits=0
 while [ "$(cat "$tmp/out")" != first ] && [ $waits -lt 600 ]; do sleep 1; waits=$((waits+1)); done
 said=$(cat "$tmp/out")
+# What interrupts the wait for a byte does not end the read.
+for turn in 1 2 3; do
+    for signal in WINCH STOP CONT; do kill -s $signal $talker 2> /dev/null || :; done
+    sleep 1
+done
+kill -0 $talker 2> /dev/null || fail "a talk that was interrupted"
 printf C >&9
 exec 9>&-
 wait $talker || fail "a talk with its caller"

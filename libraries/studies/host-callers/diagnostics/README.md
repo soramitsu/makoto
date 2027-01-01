@@ -87,9 +87,14 @@ No Rust, Cargo or interpreter is involved.
 * Every contract of the linked modules becomes a check in the program.
   A false one stops it with status 101. The script first runs the
   program with a false contract and requires that stop.
-* NAME`-tests` runs every original test and example of the linked
-  modules, without network access where the system can deny it. The
-  scripts pin the numbers of both.
+* NAME`-tests` runs every original test of the linked modules, without
+  network access where the system can deny it. For each example it checks
+  that the contract admits or forbids the stated outcome. It does not call
+  the function. The scripts pin the numbers of both.
+* `check.py` calls the functions. For the client and the peer it runs the
+  examples of every module that a driver compares, in the [case
+  runner](../../cases.mkt), and requires the stated outcome from the run. Repeat it after each change of
+  an export. The driver scripts do not start it.
 * A private function is reached through an accessor that a file in
   [access](access) adds after its module. The original text stays as it is.
 * The compiler cannot turn some examples into a check, for example one
@@ -146,7 +151,7 @@ With the same exported configuration tree and its coverage report, run
 study=libraries/studies/host-callers/diagnostics
 python3 -B "$study/check.py" --config-regressions "$work/iroha_config"
 python3 -B "$study/numeric_frame.py" "$work/iroha_config"
-python3 -B "$study/controls.py" --kamotsu target/release/kamotsu "$work/iroha_config"
+python3 -B "$study/controls.py" --kamotsu target/makoto/bin/kamotsu "$work/iroha_config"
 ```
 
 The [baseline](configuration.json) pins the ordered IDs and classes as
@@ -216,7 +221,7 @@ After exporting the client and peer and generating coverage reports, run
 ```sh
 study=libraries/studies/host-callers/diagnostics
 python3 -B "$study/check.py" --record-regressions "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/controls.py" --kamotsu target/release/kamotsu "$work/iroha"
+python3 -B "$study/controls.py" --kamotsu target/makoto/bin/kamotsu "$work/iroha"
 ```
 
 The [record baseline](records.json) covers version dispatch, diagnostics,
@@ -333,7 +338,7 @@ also writes all open obligations outside the selected modules.
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-kamotsu="$PWD/target/release/kamotsu"
+kamotsu="$PWD/target/makoto/bin/kamotsu"
 python3 -B "$diag/check.py" --boundary-regressions --open-goals "$work/readers.tsv" \
     "$work/iroha" "$work/iroha_p2p"
 for root in iroha iroha_p2p
@@ -421,7 +426,7 @@ Omit `--sanitize` for the interpreter and release checks alone.
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-bin="$PWD/target/release"
+bin="$PWD/target/makoto/bin"
 for suite in selection subscription boundaries shared
 do
     python3 -B "$diag/$suite.py" "$work/iroha"
@@ -486,7 +491,7 @@ drivers take the original packages from the pinned Git revisions. Pass
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-bin=$PWD/target/release
+bin=$PWD/target/makoto/bin
 python3 -B "$diag/controls.py" --framing --kamotsu "$bin/kamotsu" "$work/iroha"
 python3 -B "$diag/block_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
 python3 -B "$diag/peer_compare.py" "$work/iroha_p2p" --makotoc "$bin/makotoc"
@@ -593,10 +598,10 @@ Kamotsu uses `--unreviewed` for a local rehearsal. The resulting Ofuda
 covers only the isolated library and its dependencies.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 python3 -B "$diag/wire_compare.py" "$work/iroha" \
-    --makotoc "$PWD/target/release/makotoc" \
-    --kamotsu "$PWD/target/release/kamotsu" --sanitize
+    --makotoc "$PWD/target/makoto/bin/makotoc" \
+    --kamotsu "$PWD/target/makoto/bin/kamotsu" --sanitize
 ```
 
 Pass `--prior PATH` for a local copy of the original pinned `iroha_data_model`
@@ -621,7 +626,7 @@ compiler and the libraries used to build the drivers at one revision.
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-kamotsu=target/release/kamotsu
+kamotsu=target/makoto/bin/kamotsu
 python3 -B "$diag/check.py" --stream-regressions --open-goals "$work/streams.tsv" \
     "$work/iroha" "$work/iroha_p2p"
 for root in iroha iroha_p2p
@@ -689,8 +694,10 @@ inputs or published test material and need no network services.
   524,304-byte destination, the size of the peer session scratch space.
   The contract compares the whole unchanged suffix. The interpreter needed
   a raised step limit for this call. The compiled driver has no such limit.
-  To regenerate the retained digests with the pinned
-  Rust reference, run the commands below with a populated Cargo cache.
+  The retained digests come from the pinned Rust reference, the locked
+  project `argon2/conformance` of the export. This repository cannot build
+  it. To compare with it again, build it with the tools of that library and
+  add `--rust-reference FILE`.
 * [Lattice vectors](lattice.py) check the digests of both upstream
   answer files before decoding them. The [driver](lattice.mkt) checks
   packing at widths 1 through 16, independent polynomial evaluation,
@@ -698,10 +705,7 @@ inputs or published test material and need no network services.
   rejection, and ML-DSA-65 verification including offset ranges.
 
 ```sh
-cargo build --release --offline --locked --target-dir "$work/argon-reference" \
-    --manifest-path "$work/iroha_p2p/argon2/conformance/Cargo.toml"
-python3 -B "$diag/ciphers.py" "$work/iroha_p2p" \
-    --rust-reference "$work/argon-reference/release/reference"
+python3 -B "$diag/ciphers.py" "$work/iroha_p2p"
 ```
 
 ### Tag comparisons and CCM lengths
@@ -746,7 +750,7 @@ also need SM3 in Python's `hashlib`. Run the following from the workspace root.
 
 ```sh
 diag=libraries/studies/host-callers/diagnostics
-kamotsu=target/release/kamotsu
+kamotsu=target/makoto/bin/kamotsu
 python3 -B "$diag/check.py" --shared-regressions "$work/iroha" "$work/iroha_p2p"
 for root in iroha iroha_p2p; do
     python3 -B "$diag/shared.py" "$work/$root"
@@ -767,7 +771,8 @@ The [reference generator](shared.py) and [driver](shared.mkt) compare
 the exact linked program with independent expected values. Pass `--driver
 FILE` to reuse a driver built with the frozen compiler. The driver checks
 the source digest, and its tests program runs all original tests and
-every example of the linked modules. A false contract stops either one.
+checks every example of the linked modules against its contract. A false
+contract stops either one.
 
 * Each curve gets 64 boundary pairs and 64 deterministic samples. The
   oracle uses Python integers for comparison, addition, subtraction
@@ -825,7 +830,7 @@ to reuse its matching driver.
 study=libraries/studies/host-callers/diagnostics
 python3 -B "$study/check.py" --consensus-regressions --open-goals "$work/callers.tsv" \
     "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/controls.py" --consensus --kamotsu target/release/kamotsu "$work/iroha"
+python3 -B "$study/controls.py" --consensus --kamotsu target/makoto/bin/kamotsu "$work/iroha"
 for name in iroha iroha_p2p
 do
     python3 -B "$study/consensus.py" "$work/$name"
@@ -854,18 +859,18 @@ source revision. On Apple ARM64 add `--sanitize` to the signer command to
 also run the extracted cases natively and with ASan and TSan.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 diag=libraries/studies/host-callers/diagnostics
 python3 -B "$diag/signer_compare.py" "$work/iroha" \
-    --makotoc target/release/makotoc --kamotsu target/release/kamotsu
+    --makotoc target/makoto/bin/makotoc --kamotsu target/makoto/bin/kamotsu
 python3 -B "$diag/signer_compare.py" "$work/iroha" --certificates \
-    --makotoc target/release/makotoc --kamotsu target/release/kamotsu
-python3 -B "$diag/controls.py" --committee --kamotsu target/release/kamotsu "$work/iroha"
+    --makotoc target/makoto/bin/makotoc --kamotsu target/makoto/bin/kamotsu
+python3 -B "$diag/controls.py" --committee --kamotsu target/makoto/bin/kamotsu "$work/iroha"
 for name in iroha iroha_p2p
 do
     python3 -B "$diag/membership.py" "$work/$name"
     python3 -B "$diag/selection.py" "$work/$name"
-    python3 -B "$diag/controls.py" --selectors --kamotsu target/release/kamotsu "$work/$name"
+    python3 -B "$diag/controls.py" --selectors --kamotsu target/makoto/bin/kamotsu "$work/$name"
 done
 python3 -B "$diag/relay.py" "$work/iroha_p2p"
 ```

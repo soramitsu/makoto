@@ -2,13 +2,16 @@
 # proof run, and refuses if a file of the approved kernel is another one. The
 # installation is a private copy, which changes as soon as the tool reports
 # its approval. RECEIPTS is the directory where the tool keeps the receipts of
-# the compiled modules that it trusts later.
+# the compiled modules that it trusts later. An installed tool has it beside
+# itself. Another directory would make every check for no receipt pass.
 # shellcheck shell=sh
 # shellcheck disable=SC2154
 . "$here/lib.sh"
 lean=toolchains/leanprover--lean4---v4.30.0
 [ -x "$elan/$lean/bin/lean" ] || skip 'because the pinned Lean 4.30.0 is not installed'
-receipts=${RECEIPTS:-$root/formal/saniwa/.lake/base-receipts}
+verifier=$(dirname "$(dirname "$tool")")/share/makoto/formal/saniwa
+[ -d "$verifier" ] || verifier=$root/formal/saniwa
+receipts=${RECEIPTS:-$verifier/.lake/base-receipts}
 installed=$(CDPATH='' cd "$elan/$lean" && pwd -P)
 mkdir -p elan/toolchains
 # A clone where the file system has them. The source is no link, so that the

@@ -1,16 +1,16 @@
 # RS16 geometry and recovery
 
 Run from the Makoto workspace root with Python 3.11 or later, a C11 compiler
-and the pinned `libraries/iroha_primitives` Git object. To reproduce the
-Apple ARM64 run, use the same [compiler settings](../../../../docs/native-proof-tasks.md#library-host-effects)
-for both tools in a fresh target directory.
+and the pinned `libraries/iroha_primitives` Git object. The
+Apple ARM64 run used the [compiler settings](../../../../docs/native-proof-tasks.md#library-host-effects)
+of its revision. To repeat it, build both tools from one source tree.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 python3 -B libraries/studies/host-callers/rs16/check.py --sanitize --controls
 ```
 
-Pass `--kamotsu PATH --makotoc PATH` for a separate target directory.
+Pass `--kamotsu PATH --makotoc PATH` for tools in another directory.
 Omit `--sanitize` on other hosts. The [runner](check.py) verifies the
 pinned upstream tree and the [trial patch](../sources.toml) and runs in a
 temporary directory with the evidence cache disabled and Lean hidden.

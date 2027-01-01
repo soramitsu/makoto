@@ -1,0 +1,108 @@
+#!/bin/sh
+# Compare `kamotsu learn` for the modules of a package with recorded runs.
+#   command_check.sh KAMOTSU [NAME ...]
+# NAME is a file of recorded/ without its ending. The runs of a case follow
+# each other in one package, which starts without a proof store:
+#   first     the smallest cases, for a quick check
+#   contract  declared targets, tables, arrays, records and labeled examples
+#   large     integers of thousands of digits, and cuts next to 2^500
+#   private   a private original without a contract, and preconditions
+#   refused   what the command rejects, with the order of its checks
+#   policy    examples that a policy requires, budgets and proof profiles
+# Status, standard output, standard error and the names, modes and bytes of
+# every written file are compared. The numbers of searches, of reused entries
+# and of bytes of the proof store are not, since they describe the store and
+# not the answer. Nothing may stay in the directory for temporary files.
+set -eu
+if [ "$#" -lt 1 ]; then echo "usage: command_check.sh KAMOTSU [NAME ...]" >&2; exit 2; fi
+here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+program=$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+shift
+if [ "$#" = 0 ]; then set -- first contract large private refused policy; fi
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/learn-existing.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+tmp=$(CDPATH='' cd "$tmp" && pwd -P)
+trap 'exit 1' HUP INT TERM
+export LC_ALL=C HOME="$tmp/home" XDG_CACHE_HOME TMPDIR="$tmp/scratch"
+mkdir "$tmp/home" "$tmp/scratch" "$tmp/stores"
+# The words of a run have no pattern to expand.
+set -f
+
+# The counts of the proof store, each by its place, and the directory of the case.
+masked() {
+    sed -e "s|$at|@HERE@|g" \
+        -e 's/\(native witnesses for [^:]*: \)[0-9]* searches, \([0-9]* replays\), [0-9]* cache hits/\1- searches, \2, - cache hits/' \
+        -e '/"kind":"witness-cache"/s/"bytes_read":[0-9]*/"bytes_read":-/' \
+        -e '/"kind":"witness-cache"/s/"bytes_written":[0-9]*/"bytes_written":-/' \
+        -e '/"kind":"witness-cache"/s/"cache_hits":[0-9]*/"cache_hits":-/' \
+        -e '/"kind":"witness-cache"/s/"searches":[0-9]*/"searches":-/' "$1"
+}
+
+listed() { # DIRECTORY: its entries with their modes, without a build directory
+    (cd "$1" && set +f && find . -name target -prune -o ! -name . -print | sort | while IFS= read -r path; do
+        words=$(ls -ld "$path"); echo "$(printf '%.10s' "$words") ${path#./}"
+    done)
+}
+
+total=0
+failed=0
+wrong() { failed=$((failed+1)); echo "FAIL $case run $number: $*"; }
+
+one() { # the directory of a recorded run
+    run=$1
+    total=$((total+1))
+    set --
+    while IFS= read -r word; do set -- "$@" "$word"; done < "$run/arguments"
+    code=0
+    (cd "$at/$(cat "$run/start")" && exec "$program" "$@") > "$tmp/out" 2> "$tmp/err" < /dev/null || code=$?
+    want=$(cat "$run/status")
+    if [ "$code" != "$want" ]; then wrong "status $code for $want"; head -n 12 "$tmp/err" | cut -c1-400; return; fi
+    # A usage error is followed by the help text. Only its reason belongs here.
+    if [ "$code" = 2 ]; then head -n 1 "$tmp/err" > "$tmp/line"; cp "$tmp/line" "$tmp/err"; fi
+    for name in out err; do
+        masked "$tmp/$name" > "$tmp/$name.have"
+        masked "$run/std$name" > "$tmp/$name.want"
+        if ! cmp -s "$tmp/$name.want" "$tmp/$name.have"; then
+            wrong "std$name differs"
+            diff "$tmp/$name.want" "$tmp/$name.have" | head -n 10 | cut -c1-600
+            return
+        fi
+    done
+    if [ -f "$run/tree" ]; then
+        made=$at/$(cat "$run/tree")
+        if [ ! -s "$run/modes" ]; then
+            if [ -e "$made" ] && [ "$code" != 0 ]; then
+                # An earlier run can have written it.
+                [ -e "$run/../kept" ] || { wrong "a refused run wrote files"; return; }
+            fi
+        else
+            : > "$run/../kept"
+            if [ ! -d "$made" ]; then wrong "no output"; return; fi
+            listed "$made" > "$tmp/modes"
+            sort -k 2 "$run/modes" > "$tmp/modes.want"
+            sort -k 2 "$tmp/modes" > "$tmp/modes.have"
+            if ! cmp -s "$tmp/modes.want" "$tmp/modes.have"; then
+                wrong "the names or modes differ"; diff "$tmp/modes.want" "$tmp/modes.have" | head -n 10; return
+            fi
+            if ! diff -r -x target "$run/want" "$made" > "$tmp/difference"; then
+                wrong "the files differ"; head -n 10 "$tmp/difference" | cut -c1-600; return
+            fi
+        fi
+    fi
+    left=$(ls -A "$TMPDIR")
+    if [ -n "$left" ]; then wrong "temporary files remain: $left"; (cd "$TMPDIR" && set +f && rm -rf ./*); fi
+}
+
+for group do
+    mkdir "$tmp/$group"
+    awk -v to="$tmp/$group" -f "$here/recorded.awk" "$here/recorded/$group.txt"
+    while IFS= read -r case <&3; do
+        at=$tmp/$group/$case
+        XDG_CACHE_HOME=$tmp/stores/$group-$case
+        number=0
+        for run in $(ls "$at/.runs" | grep -v kept); do one "$at/.runs/$run"; number=$((number+1)); done
+    done 3< "$tmp/$group/cases"
+    echo "$group: $total runs so far, $failed wrong"
+done
+if [ "$failed" != 0 ]; then echo "$failed of $total runs differ"; exit 1; fi
+echo "$total of $total runs agree"

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Lift the certificate writer and the decoder of toolchain/nativeproof with
-# their helpers to CertificateWriterSource.lean. CertificateWriter.lean proves
-# that the writer prints the canonical bytes of every typed certificate, and
-# CertificateReader.lean that every record the decoder accepts is the record
-# of a typed certificate. With --mutations changed copies must be refused or
-# lose their proof.
+# their helpers to CertificateWriterSource.lean and CertificateReaderSource.lean.
+# CertificateWriter.lean proves that the writer prints the canonical bytes of
+# every typed certificate, and CertificateReader.lean that every record the
+# decoder accepts is the record of a typed certificate. With --mutations
+# changed copies must be refused or lose their proof.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../../../.." && pwd -P)
@@ -39,60 +39,77 @@ case $CERTIFICATE_WRITER in /*) ;; *) CERTIFICATE_WRITER=$PWD/$CERTIFICATE_WRITE
 mkdir "$work/sources"
 cp "$root"/toolchain/obligations/{ob_term,ob_goals}.mkt "$root"/toolchain/certify/{cert_value,cert_digest}.mkt \
     "$root/toolchain/nativeproof/np_cert.mkt" "$work/sources/"
+# lift DIR TARGET: both models of the sources in DIR.
 lift() {
-    "$CERTIFICATE_WRITER" lift "$1"/{ob_term,ob_goals,cert_value,cert_digest,np_cert}.mkt
-}
-lift "$work/sources" > "$work/lifted"
-if (( write )); then cp "$work/lifted" "$here/CertificateWriterSource.lean"
-else cmp "$here/CertificateWriterSource.lean" "$work/lifted"; fi
-echo "The model of the certificate writer and decoder is the lifted source."
-(( mutations )) || exit 0
-
-# prove DIR THEOREM...: the modules above the lifted source
-# DIR/CertificateWriterSource.lean up to the named theorems. A module is looked
-# up in one root, so the others are linked there.
-prove() {
-    local output=$1/root/audit/NativeProof name file dir=$1
-    shift
-    mkdir -p "$output"
-    for file in "$modules"/audit/NativeProof/*.olean*; do
-        case ${file##*/} in
-            CertificateWriterSource.*|WriterText.*|WriterNumber.*|WriterNames.*|CertificateWriter.*|CertificateReader.*) ;;
-            *) ln -s "$file" "$output/" ;;
-        esac
+    local half
+    for half in writer reader; do
+        "$CERTIFICATE_WRITER" "$half" "$1"/{ob_term,ob_goals,cert_value,cert_digest,np_cert}.mkt > "$2/$half" || return 1
     done
-    for name in CertificateWriterSource WriterText WriterNumber WriterNames "$@"; do
-        file=$here/$name.lean
-        [[ $name != CertificateWriterSource ]] || file=$dir/$name.lean
-        (cd "$root/formal/lean" && lake env env "LEAN_PATH=$dir/root:$modules" \
-            lean -DwarningAsError=true -o "$output/$name.olean" "$file") > "$dir/log" 2>&1 || return 1
-    done
+    mv "$2/writer" "$2/CertificateWriterSource.lean"
+    mv "$2/reader" "$2/CertificateReaderSource.lean"
 }
 mkdir "$work/control"
-cp "$work/lifted" "$work/control/CertificateWriterSource.lean"
-prove "$work/control" CertificateWriter CertificateReader || { cat "$work/control/log" >&2; exit 1; }
+lift "$work/sources" "$work/control"
+for name in CertificateWriterSource CertificateReaderSource; do
+    if (( write )); then cp "$work/control/$name.lean" "$here/$name.lean"
+    else cmp "$here/$name.lean" "$work/control/$name.lean"; fi
+done
+echo "The models of the certificate writer and decoder are the lifted source."
+(( mutations )) || exit 0
+
+# check DIR MODULE...: the modules in this order, where DIR has the lifted
+# ones. A module is looked up in one root, so all others are linked there.
+check() {
+    local dir=$1 output=$1/root/audit/NativeProof name file
+    shift
+    for name in "$@"; do
+        file=$here/$name.lean
+        [[ $name != *Source ]] || file=$dir/$name.lean
+        (cd "$root/formal/lean" && lake env env "LEAN_PATH=$dir/root:$modules" \
+            lean -DwarningAsError=true -o "$output/$name.olean" "$file") > "$dir/log" 2>&1 || { echo "$name" > "$dir/failed"; return 1; }
+    done
+}
+writer=(CertificateWriterSource WriterText WriterNumber WriterNames)
+mkdir -p "$work/control/root/audit/NativeProof"
+for file in "$modules"/audit/NativeProof/*.olean*; do
+    case ${file##*/} in
+        CertificateWriterSource.*|WriterText.*|WriterNumber.*|WriterNames.*|CertificateWriter.*|CertificateReaderSource.*|CertificateReader.*) ;;
+        *) ln -s "$file" "$work/control/root/audit/NativeProof/" ;;
+    esac
+done
+check "$work/control" "${writer[@]}" CertificateWriter CertificateReaderSource CertificateReader || { cat "$work/control/log" >&2; exit 1; }
+
+# refuted COPY THEOREM: the models of the copy are valid, and a proof above
+# them fails. The modules below an unchanged model are those of the control.
+refuted() {
+    local copy=$1 output=$1/root/audit/NativeProof name list
+    mkdir -p "$1/root/audit"
+    cp -R "$work/control/root/audit/NativeProof" "$output"
+    list=(CertificateReaderSource CertificateReader)
+    if [[ $2 == writer ]]; then list=("${writer[@]}" CertificateWriter)
+    else cmp "$work/control/CertificateWriterSource.lean" "$copy/CertificateWriterSource.lean" || return 1; fi
+    for name in "${list[@]}"; do rm "$output/$name.olean"; done
+    if check "$copy" "${list[@]}"; then return 1; fi
+    read -r name < "$copy/failed"
+    [[ $name != *Source ]] && grep -q "$name.lean:.*error:" "$copy/log"
+}
 
 # Rows with the same name belong to one copy.
 changed() {
-    local copy=$work/$1 theorem
+    local copy=$work/$1
     case $2 in
         refused)
-            if lift "$copy" > "$copy/CertificateWriterSource.lean" 2> /dev/null; then
-                echo "The lift accepted the changed writer: $1" >&2
+            if lift "$copy" "$copy" 2> /dev/null; then
+                echo "The lift accepted the changed source: $1" >&2
                 exit 1
             fi ;;
         writer|reader)
-            lift "$copy" > "$copy/CertificateWriterSource.lean"
-            if cmp -s "$work/lifted" "$copy/CertificateWriterSource.lean"; then
-                echo "The change $1 is missing in the model" >&2
+            lift "$copy" "$copy"
+            refuted "$copy" "$2" || {
+                echo "The change was not refuted: $1" >&2
+                if [[ -f $copy/log ]]; then cat "$copy/log" >&2; fi
                 exit 1
-            fi
-            if [[ $2 == writer ]]; then theorem=CertificateWriter; else theorem=CertificateReader; fi
-            if prove "$copy" "$theorem"; then
-                echo "The proof passed for the changed writer: $1" >&2
-                exit 1
-            fi
-            grep -q "^audit/NativeProof.*error:\|^$here.*error:" "$copy/log" || { cat "$copy/log" >&2; exit 1; } ;;
+            } ;;
         *) echo "unknown outcome $2" >&2; exit 1 ;;
     esac
     echo "  $1: $2"
@@ -111,5 +128,5 @@ while IFS=$'\t' read -r row outcome module before after <&3; do
     mv "$work/next" "$work/$name/$module.mkt"
 done 3< "$here/certificate_writer/changes.tsv"
 changed "$name" "$expected"
-[[ $count = 17 ]] || { echo "ran $count of 17 changed copies" >&2; exit 1; }
-echo "All $count changed writers were refused or lost the proof."
+[[ $count = 31 ]] || { echo "ran $count of 31 changed copies" >&2; exit 1; }
+echo "All $count changed copies were refused or lost the proof."

@@ -701,6 +701,18 @@ part_texts() {
     for call in os_arg os_env_get vec_env_copy; do counted 2 "mk_test_$call("; done
     text c core02-1; made
     lacks mk_test_os_arg mk_test_os_env_get mk_test_vec_env_copy
+    # A program that starts itself is alone with its standard input and locks it
+    # once. Others may read the stream of a suite or a library, so each byte is
+    # read with the lock. From tests/binary_input.rs in crates/kamotsu.
+    for mode in "" --release; do
+        # shellcheck disable=SC2086
+        text c o_stdin $mode; made; holds 'getc_unlocked(stdin)'
+        # shellcheck disable=SC2086
+        text c o_stdin --library $mode --module main; made; lacks getc_unlocked; holds 'fgetc(stdin)'
+    done
+    for platform in macos linux windows; do
+        text c o_stdin --case 5 --platform $platform; made; lacks getc_unlocked; holds 'fgetc(stdin)'
+    done
     # The [runtime] table changes a suite only when it runs under the runtime.
     text plain core02-5 --case 5 --platform macos; made
     text c core02-5 --case 5 --platform macos --workers 3 --stack-kib 512 --handles 1024; made

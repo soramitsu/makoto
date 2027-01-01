@@ -20,8 +20,8 @@
 # before it is qualified, on macOS and Linux (docs/unix-services.md).
 #
 # cases/copies.c and cases/directory.c are C from tests of the Rust recipe.
-# files.c, plain.c, tasks.c, atomics.c and wide.c are C that the Rust
-# compiler of revision 48cecfbf wrote. selectors.c is what toolchain/cgen
+# files.c, plain.c, tasks.c, atomics.c, wide.c and bounded.c are C that the
+# Rust compiler of revision 48cecfbf wrote. selectors.c is what toolchain/cgen
 # makes of the Core of a program with two cases that this compiler printed.
 # console.c and bounds.c come from programs in cgen/cases/behavior.txt, and
 # contention-checked.c and contention-release.c from one in heap.txt there.
@@ -108,12 +108,12 @@ array() { printf '%s' "$1" | sed 's/ /","/g; s/^/["/; s/$/"]/'; }
 # The digest of the recipe in a measurement, which holds other digests in
 # its inner tables.
 recipe() { sed -n -e 1p "$1" | sed -e :a -e 's/:{[^{}]*}/:0/g' -e ta | sed 's/.*[{,]"digest":"\(sha256:[0-9a-f]*\)".*/\1/'; }
-# What a release without the runtime says of a function outside its list,
-# and of one that only the runtime has.
+# What a release without the runtime says of a function outside its list, of
+# one that only the runtime has, and of C that is none.
 case $system in
-    Darwin) outside="native artifact imports disallowed symbol _" absent_code=C0712 absent="Apple ld did not link the generated object" ;;
-    Linux) outside="generated Linux object references an unsupported external symbol" absent_code=C0713 absent=$outside ;;
-    *) outside="generated COFF object references an unsupported external symbol" absent_code=C0713 absent=$outside ;;
+    Darwin) outside="native artifact imports disallowed symbol _" absent_code=C0712 absent="Apple ld did not link the generated object" invalid="Apple clang did not compile the generated C" ;;
+    Linux) outside="generated Linux object references an unsupported external symbol" absent_code=C0713 absent=$outside invalid="Clang did not compile the generated C for Linux" ;;
+    *) outside="generated COFF object references an unsupported external symbol" absent_code=C0713 absent=$outside invalid="Clang did not produce the selected Windows COFF object" ;;
 esac
 
 # The units of the runtime in link order, then every unit that a smaller set
@@ -429,6 +429,8 @@ part_rebuilt() {
     }
     again console 0 '-9223372036854775808\n-1\n0\n9223372036854775807\n0\n1\n18446744073709551615\nfalsetrue\0007"\\%%\r\303\251\377\0009' ''
     again bounds 101 before 'main::main#s2.bounds.1 <generated>\n'
+    # From tests of the Rust recipe for Linux.
+    again bounded 7 'bounded image\n' ''
 }
 
 # The program of a test suite runs the case whose number is its only
@@ -461,6 +463,8 @@ part_libc() {
 int main(void) { return system("true"); }'
     denied fopen '#include <stdio.h>
 int main(void) { return fopen("unexpected", "r") == 0; }'
+    echo 'int main(void) { return; }' > "$tmp/libc-none.c"
+    refused libc-none C0712 "$invalid" sh -c '"$1" build plain 0 "$2" < "$3"' sh "$program" "$tmp/libc" "$tmp/libc-none.c"
     same "" "$(find "$tmp/libc" -mindepth 1)" "files left by refused builds"
     printf '#include <stdio.h>\nint main(void) { return fputs("hello", stdout) < 0; }\n' | "$program" build plain 0 "$tmp/libc" > "$tmp/libc.out" || { cat "$tmp/libc.out" >&2; fail "fputs was refused"; }
     same hello "$("$(sed -n 1p "$tmp/libc.out")")" "the output"
@@ -505,16 +509,21 @@ for (size_t i = 0; i < sizeof scratch; ++i) scratch[i] = (uint8_t)i;
 return scratch[8191] != 255 || fwrite("hello", 1, 5, stdout) != 5; }
 EOF
     printf 'extern int system(const char *);\nint main(void) { return system("true"); }\n' > "$tmp/image-denied.c"
+    echo 'int main(void) { return; }' > "$tmp/image-none.c"
     for target in 3 4; do
         mkdir "$tmp/image$target"
         refused "image-denied$target" C0713 "generated COFF object references an unsupported external symbol" \
             sh -c '"$1" windows 0 "$2" "$3" < "$4"' sh "$program" "$target" "$tmp/image$target" "$tmp/image-denied.c"
+        refused "image-none$target" C0712 "Clang did not produce the selected Windows COFF object" \
+            sh -c '"$1" windows 0 "$2" "$3" < "$4"' sh "$program" "$target" "$tmp/image$target" "$tmp/image-none.c"
         same "" "$(find "$tmp/image$target" -mindepth 1)" "files left by a refused build"
-        twice "image$target" 0 "$target" "$tmp/image.c"
         case $target in 3) machine=64aa ;; 4) machine=6486 ;; esac
-        # The header of the image is at the offset that byte 60 gives.
-        header=$(od -An -tu4 -j60 -N4 "$made" | tr -d ' ')
-        same "50450000$machine" "$(od -An -v -tx1 -j"$header" -N6 "$made" | tr -d ' \n')" "the signature and processor"
+        for one in "$cases/selectors.c" "$tmp/image.c"; do
+            twice "$(basename "$one" .c)$target" 0 "$target" "$one"
+            # The header of the image is at the offset that byte 60 gives.
+            header=$(od -An -tu4 -j60 -N4 "$made" | tr -d ' ')
+            same "50450000$machine" "$(od -An -v -tx1 -j"$header" -N6 "$made" | tr -d ' \n')" "the signature and processor"
+        done
         [ "$system" != Windows ] || [ "$target" != "$(windows_target)" ] || same hello "$("$made")" "the output"
     done
 }

@@ -97,6 +97,7 @@ barred turned "$teacher" "$target" 'guarded lookup needs matching requires and e
 
 # The same search twice in one program agrees. An index of an equal key and an
 # index outside the keys do not, even when both functions give the last one.
+# ../lookup/replay-check.sh derives the 103 steps and has the same change.
 golden=$here/../../../crates/makoto-core/tests/golden/search.core.json
 printf 'pub fn second(data: &[u32], target: u32) -> Option<usize> {\n    None\n}\n' > "$tmp/second.mkt"
 printf '[9,9,11]' > "$tmp/ties"

@@ -151,7 +151,8 @@ if [[ -z ${PROOF_STAGE:-} ]]; then
     sh "$root/toolchain/prove/build.sh" "$seed" "$PROOF_STAGE" >&2
 fi
 mkdir -p tree/toolchain/prove
-ln -s "$root/std" tree/std
+# The stage carries sources of these directories for the Lean verifier.
+for path in std crates formal; do ln -s "$root/$path" "tree/$path"; done
 for path in "$root"/toolchain/*; do [[ ${path##*/} == prove ]] || ln -s "$path" "tree/toolchain/${path##*/}"; done
 for path in "$root"/toolchain/prove/*; do [[ ${path##*/} == main.mkt ]] || ln -s "$path" "tree/toolchain/prove/${path##*/}"; done
 rm tree/toolchain/prove/build.sh
