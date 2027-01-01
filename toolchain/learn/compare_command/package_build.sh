@@ -20,6 +20,10 @@ add() { # DIRECTORY PREFIX NAME ...
     shift 2
     for name do modules="$modules $prefix$name"; done
 }
+add source-pinned/ed25519_dalek/src '' ed25519_dalek
+add source-pinned/curve25519_dalek/src '' edwards
+add source-pinned/ed25519/src '' ed25519
+add norito-pinned/sha2/src '' sha512
 add certify cert_ text value names toml codes schema semver report manifest files sources digest policy number json \
     lock inventory ofuda verdict
 add base '' diag

@@ -1,5 +1,6 @@
 // `kamotsu learn` with only the comparison and its two checks.
 //   learn-compare [--message-format json] learn OPTION..
+//   learn-compare test
 // The first option is --compare, --synthesize, --superoptimize,
 // --check-equivalence or --check-refinement, and the package is in the
 // working directory. toolchain/driver/dr_main.mkt sends the same requests to
@@ -26,11 +27,21 @@ fn words() -> List uses alloc,env {
     out
 }
 
-fn learn(r: &mut Reporter, f: &Flags) -> i32 uses alloc,env,fs,io,time {
+fn execute(r: &mut Reporter, f: &Flags, testing: bool) -> i32 uses alloc,env,fs,io,time {
     let mut problem: Vec<u8> = vec_new();
     let carried = rc_archive::load(&mut problem);
     if problem.len() > 0 { cmd_report::refuse(&mut r,b"K0002",&problem); return 1; }
     let root = match host::canonical(b".") { Ok(p) => p, Err(_) => { return usage(b"cannot find the working directory"); }, };
+    // The recordings also run the examples of published packages. Use the
+    // same admission and interpreter stages as a fresh comparison.
+    if testing {
+        let mut t = cmd_graph::loaded();
+        let mut o = lref_trial::origin();
+        if !lcmp_load::read(&mut r,&root,&f,&mut t,&mut o) { return 1; }
+        let p = match lref_trial::opened(&mut r,&f,&mut t,&carried) { Some(made) => made, None => { return 1; }, };
+        let mut g = lref_trial::goals();
+        return lref_trial::admit(&mut r,&p,&root,true,&carried,&mut g,&mut problem);
+    }
     let first = cert_text::entry(&f.rest,0);
     if is(&first,b"--compare") { return lcmp_command::run(&mut r,&root,&f,lcmp_options::COMPARE,&carried); }
     if is(&first,b"--synthesize") { return lcmp_command::run(&mut r,&root,&f,lref_output::SYNTHESIZE,&carried); }
@@ -43,6 +54,10 @@ fn learn(r: &mut Reporter, f: &Flags) -> i32 uses alloc,env,fs,io,time {
 fn run() -> i32 uses alloc,env,fs,io,time {
     let all = words();
     let count = cert_text::entries(&all);
+    if count == 1 {
+        let first = cert_text::entry(&all,0);
+        if is(&first,&ln_measure::CHILD) { return if ln_measure::child() { 0 } else { 1 }; }
+    }
     let mut at = 0usize;
     let mut json = false;
     if count > 2 {
@@ -50,22 +65,23 @@ fn run() -> i32 uses alloc,env,fs,io,time {
         let second = cert_text::entry(&all,1);
         if is(&first,b"--message-format") && is(&second,b"json") { json = true; at = 2; }
     }
-    if at >= count { return usage(b"learn-compare [--message-format json] learn OPTION.."); }
+    if at >= count { return usage(b"learn-compare [--message-format json] (learn OPTION.. | test)"); }
     let command = cert_text::entry(&all,at);
-    if !is(&command,b"learn") { return usage(b"learn-compare [--message-format json] learn OPTION.."); }
+    let testing = is(&command,b"test") && at+1 == count;
+    if !testing && !is(&command,b"learn") { return usage(b"learn-compare [--message-format json] (learn OPTION.. | test)"); }
     let mut rest = cert_text::list();
     for i in at+1..count {
         let word = cert_text::entry(&all,i);
         cert_text::push(&mut rest,&word);
     }
     let mut f = cmd_flags::flags();
-    let message = cmd_flags::separate(&mut f,b"learn",&rest);
+    let message = cmd_flags::separate(&mut f,&command,&rest);
     if message.len() > 0 { return usage(&message); }
-    let conflict = cmd_flags::check(&f,b"learn");
+    let conflict = cmd_flags::check(&f,&command);
     if conflict.len() > 0 { return usage(&conflict); }
-    if cert_text::entries(&f.rest) == 0 { return usage(b"the first option names a comparison, a search or a check"); }
+    if !testing && cert_text::entries(&f.rest) == 0 { return usage(b"the first option names a comparison, a search or a check"); }
     let mut r = cmd_report::reporter(json,false);
-    learn(&mut r,&f)
+    execute(&mut r,&f,testing)
 }
 
 fn main() uses alloc,env,fs,io,time {
