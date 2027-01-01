@@ -53,26 +53,24 @@ cp "$here/../dynamic/fixtures/samples.mkt" "$here/../dynamic/fixtures/samples.sp
 cp "$here/../dynamic/fixtures/inputs.json" "$tmp/drops/"
 cat > "$tmp/drops.test" <<'END'
 
-fn pairs(count: usize, first: u8) -> Vec<u8> uses alloc {
-    let mut out: Vec<u8> = vec_new();
-    let mut i: usize = 0;
-    while i < count decreases count - i {
-        vec_push(&mut out, first);
-        vec_push(&mut out, 0);
-        i = i + 1;
-    }
-    out
-}
 #[test]
 fn unseen() {
     let falling = [1u8, 1, 1, 1, 0, 0, 0, 0];
-    assert preview(&falling) == 1;
-    let waves = pairs(4, 1);
-    assert preview(&waves) == 4;
-    let longest = pairs(2048, 255);
-    assert preview(&longest) == 2048;
-    let over = pairs(2049, 255);
-    assert preview(&over) == 0;
+    let falling_count = preview(&falling);
+    assert falling_count == 1;
+    let waves = [1u8, 0, 1, 0, 1, 0, 1, 0];
+    let waves_count = preview(&waves);
+    assert waves_count == 4;
+    let mut longest = [0u8; 4096];
+    let mut i: usize = 0;
+    while i < 2048 decreases 2048 - i { longest[2 * i] = 255; i = i + 1; }
+    let longest_count = preview(&longest);
+    assert longest_count == 2048;
+    let mut over = [0u8; 4098];
+    i = 0;
+    while i < 2049 decreases 2049 - i { over[2 * i] = 255; i = i + 1; }
+    let over_count = preview(&over);
+    assert over_count == 0;
 }
 END
 run drops samples --item samples::drops --as samples::preview
@@ -153,8 +151,11 @@ fn unseen() {
     while mask < 256 decreases 256 - mask {
         let mut row = [0u8; 8];
         let mut left = mask;
-        for i in 0..8 { row[i] = (left % 2) as u8; left = left / 2; }
-        assert measure(&row) == preview(&row);
+        let mut i: usize = 0;
+        while i < 8 decreases 8 - i { row[i] = (left % 2) as u8; left = left / 2; i = i + 1; }
+        let wanted = measure(&row);
+        let found = preview(&row);
+        assert wanted == found;
         mask = mask + 1;
     }
     let levels = [0u8, 7, 255];
@@ -162,8 +163,11 @@ fn unseen() {
     while code < 729 decreases 729 - code {
         let mut row = [0u8; 6];
         let mut left = code;
-        for i in 0..6 { row[i] = levels[left % 3]; left = left / 3; }
-        assert measure(&row) == preview(&row);
+        let mut i: usize = 0;
+        while i < 6 decreases 6 - i { row[i] = levels[left % 3]; left = left / 3; i = i + 1; }
+        let wanted = measure(&row);
+        let found = preview(&row);
+        assert wanted == found;
         code = code + 1;
     }
 }

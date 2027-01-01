@@ -1,0 +1,208 @@
+/// The text of a source file. `marks` holds the start and the end of every
+/// token, so token i has the entries 2*i and 2*i+1. Comments are no tokens.
+pub struct Source {
+    pub module: Vec<u8>,
+    pub text: Vec<u8>,
+    pub marks: Vec<u64>,
+}
+
+/// Refuse a text that is not UTF-8, that has a token the scanner does not
+/// know, or that has too many of them.
+pub fn source(module: &[u8], text: Vec<u8>) -> Option<Source>
+    uses alloc
+    ensures match result { Some(s) => s.module.len() == module.len(), None => true, };
+example source(b"m",[102]) admits Some(Source { module:[109], text:[102], marks:[0,1] });
+example source(b"m",[102]) forbids Some(Source { module:[], text:[102], marks:[0,1] });
+
+/// The number of tokens.
+pub fn size(s: &Source) -> usize
+    ensures result == s.marks.len()/2;
+example size(Source { module:[], text:[102], marks:[0,1] }) admits 1;
+example size(Source { module:[], text:[102], marks:[0,1] }) forbids 2;
+
+/// No source has MOST tokens. A place behind them is none.
+pub const MOST: usize = 16777216;
+pub fn plus(i: usize, k: usize) -> usize
+    ensures (i <= 16777216 && k <= 16777216) ==> result == i+k
+    ensures (i > 16777216 || k > 16777216) ==> result == 33554432;
+example plus(3,4) admits 7;
+example plus(3,4) forbids 8;
+example plus(16777217,0) admits 33554432;
+example plus(16777217,0) forbids 16777217;
+
+/// Whether token i is this word.
+pub fn is(s: &Source, i: usize, word: &[u8]) -> bool
+    ensures result ==> i < s.marks.len()/2;
+example is(Source { module:[], text:[102], marks:[0,1] },0,b"f") admits true;
+example is(Source { module:[], text:[102], marks:[0,1] },1,b"f") forbids true;
+
+pub fn word(s: &Source, i: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => i < s.marks.len()/2, None => true, };
+example word(Source { module:[], text:[102], marks:[0,1] },0) admits Some([102]);
+example word(Source { module:[], text:[102], marks:[0,1] },1) forbids Some([102]);
+
+/// Whether no space stands between token i and the next one.
+pub fn close(s: &Source, i: usize) -> bool
+    ensures result ==> i+1 < s.marks.len()/2;
+example close(Source { module:[], text:[40,41], marks:[0,1,1,2] },0) admits true;
+example close(Source { module:[], text:[40,41], marks:[0,1,1,2] },1) forbids true;
+
+pub fn is_name(s: &Source, i: usize) -> bool
+    ensures result ==> i < s.marks.len()/2;
+example is_name(Source { module:[], text:[102], marks:[0,1] },0) admits true;
+example is_name(Source { module:[], text:[102], marks:[0,1] },1) forbids true;
+
+/// b"..." is the token b with a quoted token directly behind it.
+pub fn is_string(s: &Source, i: usize) -> bool
+    ensures result ==> i+1 < s.marks.len()/2;
+example is_string(Source { module:[], text:[98,34,34], marks:[0,1,1,3] },0) admits true;
+example is_string(Source { module:[], text:[98], marks:[0,1] },0) forbids true;
+
+pub fn is_digit(s: &Source, i: usize) -> bool
+    ensures result ==> i < s.marks.len()/2;
+example is_digit(Source { module:[], text:[55], marks:[0,1] },0) admits true;
+example is_digit(Source { module:[], text:[55], marks:[0,1] },1) forbids true;
+
+pub fn opens(s: &Source, i: usize) -> bool
+    ensures result ==> i < s.marks.len()/2;
+example opens(Source { module:[], text:[40], marks:[0,1] },0) admits true;
+example opens(Source { module:[], text:[40], marks:[0,1] },1) forbids true;
+pub fn closes(s: &Source, i: usize) -> bool
+    ensures result ==> i < s.marks.len()/2;
+example closes(Source { module:[], text:[41], marks:[0,1] },0) admits true;
+example closes(Source { module:[], text:[41], marks:[0,1] },1) forbids true;
+
+/// The place after the bracket that closes the one at i.
+pub fn matching(s: &Source, i: usize) -> Option<usize>
+    ensures match result { Some(p) => i < p && p <= s.marks.len()/2, None => true, };
+example matching(Source { module:[], text:[40,41], marks:[0,1,1,2] },0) admits Some(2);
+example matching(Source { module:[], text:[40,41], marks:[0,1,1,2] },0) forbids Some(0);
+example matching(Source { module:[], text:[40,41], marks:[0,1,1,2] },0) forbids Some(3);
+
+/// The kinds of values.
+pub const LITERAL: u64 = 0;
+pub const WORD: u64 = 1;
+pub const BYTE: u64 = 2;
+pub const BYTES: u64 = 3;
+pub const WORDS: u64 = 4;
+pub const FLAG: u64 = 5;
+pub const RECORD: u64 = 6;
+pub const DOCUMENT: u64 = 7;
+pub const SIGNED: u64 = 8;
+pub const NOTHING: u64 = 9;
+pub const UNKNOWN: u64 = 99;
+
+/// The name of a kind in the model.
+pub fn type_name(kind: u64) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(t) => kind >= 1 && kind <= 8 && t.len() >= 3, None => true, };
+example type_name(8) admits Some([73,110,116]);
+example type_name(8) forbids Some([]);
+example type_name(9) admits None;
+example type_name(9) forbids Some([73,110,116]);
+
+/// A type: its kind, whether it is a mutable reference, and the token after it.
+pub struct Type {
+    pub kind: u64,
+    pub writes: bool,
+    pub next: usize,
+}
+pub fn read_type(s: &Source, i: usize) -> Option<Type>
+    ensures match result { Some(t) => t.kind >= 1 && t.kind <= 8, None => true, };
+example read_type(Source { module:[], text:[117,54,52], marks:[0,3] },0) admits Some(Type { kind:1, writes:false, next:1 });
+example read_type(Source { module:[], text:[117,54,52], marks:[0,3] },0) forbids Some(Type { kind:9, writes:false, next:1 });
+
+/// Names with a kind and the module that declares them. A closed name has
+/// left its block.
+pub struct Names {
+    pub names: Vec<Vec<u8>>,
+    pub homes: Vec<Vec<u8>>,
+    pub kinds: Vec<u64>,
+    pub open: Vec<u64>,
+}
+pub spec fn nobody() -> Names { Names { names:[], homes:[], kinds:[], open:[] } }
+pub spec fn one() -> Names { Names { names:[[97]], homes:[[]], kinds:[1], open:[1] } }
+pub fn no_names() -> Names
+    ensures result.names.len() == 0 && result.homes.len() == 0 && result.kinds.len() == 0 && result.open.len() == 0;
+example no_names() admits nobody();
+example no_names() forbids one();
+
+/// Declare a name of the function in translation. Refuse an open one.
+pub fn add(n: &mut Names, name: &[u8], kind: u64) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => n.names.len() == old(n).names.len()+1 && n.open.len() == old(n).open.len()+1, None => true, };
+example add(nobody() => one(),b"a",1) admits Some(());
+example add(nobody() => nobody(),b"a",1) forbids Some(());
+/// Declare a name of a module. Two modules can use the same one.
+pub fn declare(n: &mut Names, home: &[u8], name: &[u8], kind: u64) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => n.names.len() == old(n).names.len()+1 && n.homes.len() == old(n).homes.len()+1
+        && n.kinds.len() == old(n).kinds.len()+1 && n.open.len() == old(n).open.len()+1, None => true, };
+example declare(nobody() => one(),b"",b"a",1) admits Some(());
+example declare(nobody() => nobody(),b"",b"a",1) forbids Some(());
+
+/// The kind of a name, or UNKNOWN behind the last one.
+pub fn kind_of(n: &Names, i: usize) -> u64
+    ensures i >= n.kinds.len() ==> result == 99;
+example kind_of(one(),0) admits 1;
+example kind_of(one(),1) forbids 1;
+pub fn is_open(n: &Names, i: usize) -> bool
+    ensures result ==> i < n.open.len();
+example is_open(one(),0) admits true;
+example is_open(one(),1) forbids true;
+pub fn name_of(n: &Names, i: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => i < n.names.len(), None => true, };
+example name_of(one(),0) admits Some([97]);
+example name_of(one(),1) forbids Some([97]);
+pub fn home_of(n: &Names, i: usize) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => i < n.homes.len(), None => true, };
+example home_of(one(),0) admits Some([]);
+example home_of(one(),1) forbids Some([]);
+/// The first open name with this text, or the number of names.
+pub fn find(n: &Names, name: &[u8]) -> usize
+    ensures result <= n.names.len();
+example find(one(),b"a") admits 0;
+example find(one(),b"b") admits 1;
+example find(one(),b"b") forbids 2;
+
+/// The declaration that the name at a token means, with the token after it.
+/// The name can have its module in front. Without one it is of this module or
+/// the file imports it.
+pub struct Found {
+    pub index: usize,
+    pub next: usize,
+}
+pub fn declared(s: &Source, n: &Names, i: usize) -> Option<Found>
+    ensures match result { Some(f) => f.index < n.names.len(), None => true, };
+example declared(Source { module:[], text:[97], marks:[0,1] },one(),0) admits Some(Found { index:0, next:1 });
+example declared(Source { module:[], text:[97], marks:[0,1] },one(),0) forbids Some(Found { index:1, next:1 });
+
+/// Close every name from the first one on.
+pub fn close_from(n: &mut Names, first: usize)
+    ensures n.open.len() == old(n).open.len();
+example close_from(one() => Names { names:[[97]], homes:[[]], kinds:[1], open:[0] },0);
+example close_from(one() => nobody(),0) forbids ();
+
+pub fn push_word(list: &mut Vec<u64>, n: u64) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => list.len() == old(list).len()+1, None => true, };
+example push_word([] => [7],7) admits Some(());
+example push_word([] => [],7) forbids Some(());
+pub fn push_text(list: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => list.len() == old(list).len()+1, None => true, };
+example push_text([] => [[7]],[7]) admits Some(());
+example push_text([] => [],[7]) forbids Some(());
+pub fn number_at(list: &[u64], i: usize) -> Option<u64>
+    ensures match result { Some(v) => i < list.len() && v == list[i], None => true, };
+example number_at([5,6],1) admits Some(6);
+example number_at([5,6],1) forbids Some(5);
+/// Append a text. An allocation that fails is no answer.
+pub fn put(out: &mut Vec<u8>, text: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => out.len() == old(out).len()+text.len(), None => true, };
+example put([1] => [1,2],[2]) admits Some(());
+example put([1] => [1],[2]) forbids Some(());

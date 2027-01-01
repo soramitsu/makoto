@@ -301,6 +301,24 @@ fn program() uses env,io {
     number(host_calls::sys_program(&mut small));
 }
 
+// Run the script in the third argument, here or below another copy of this
+// program.
+fn started(work: &[u8], below: bool) uses alloc,env,io {
+    let script = match path_argument(3) { Some(text) => text, None => { return; }, };
+    let mut c = shell(&script);
+    if below {
+        let mut path = [0u8;4096];
+        let size = host_calls::sys_program(&mut path);
+        if size <= 0 { number(size); return; }
+        c = host::command(&path[0..size as usize]);
+        host::arg(&mut c,&work);
+        host::arg(&mut c,b"child");
+        host::arg(&mut c,&script);
+    }
+    host::inherit(&mut c);
+    number(host::pass(&c));
+}
+
 fn words(code: i64) uses alloc,env,io {
     let text = host::message(code);
     print_bytes(&text);
@@ -359,13 +377,14 @@ fn main() uses alloc,env,fs,io,time {
     // A second argument asks for one thing: `embedded` for the file built
     // into the program, `variables` for the environment, `program` for its
     // own path, `errors` for a program with its output on the standard error,
-    // anything else for an exit status.
+    // `child` and `grandchild` for a script, anything else for an exit status.
     let mut wish = [0u8;64];
     let size = os_arg(2,&mut wish);
     if size == 8 { embedded(); return; }
     if size == 9 { variables(); return; }
     if size == 7 { program(); return; }
     if size == 6 { errors(); return; }
+    if size == 5 || size == 10 { started(&work,size == 10); return; }
     if size > 0 { print_bytes(b"last words"); number(host_calls::sys_exit(7)); }
     programs(&work);
     words(-2);

@@ -350,12 +350,12 @@ subtractions. Learned order selected wrapping subtractions under the same
 guard. Both passed independent verification in an unreviewed local
 rehearsal with Lean outside the tool path. The packages replayed 110 and
 108 obligations respectively with zero assumptions, and locked rebuilds
-reproduced each artifact, Ofuda and lock byte for byte. From the repository
-root, use the same executable throughout.
+reproduced each artifact, Ofuda and lock byte for byte. Run from the
+repository root with the same `bin` directory as above. Use one Kamotsu
+executable that supports `learn --induce`, release builds and verification.
 
 ```sh
 out="$(mktemp -d)"
-bin="${CARGO_TARGET_DIR:-target}/release"
 for order in size learned; do
   pkg="$out/$order"
   "$bin/kamotsu" --package examples/learn-general learn \

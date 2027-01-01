@@ -7,16 +7,18 @@
 # is not run, and the last line says so.
 #
 # recorded.tar.gz comes from the command built from revision 48cecfbf, run on
-# the packages in packages/. cores/ has their canonical Core. reports/ has the
-# members `model` and `validation` and the published body of each run in
-# runs.txt, candidates/ the Core of the published packages, and refusals.txt
-# the words of each refusal. others.txt has the requests without a method that
-# the command gave to another learner. That revision writes fewer members than the
-# checkout. newer.txt names every member that it does not have, and nothing
-# else may differ.
-# asserted/ has what crates/kamotsu/tests/learn/bit_tree.rs and
-# crates/kamotsu/src/commands/learn/bit_tree/cases.rs require of the runs that
-# the revision does not know: the values, and in limits.txt the bounds.
+# the packages in packages/. cores/ has their canonical Core.
+#   runs.txt      the runs. reports/ has the members `model` and `validation`
+#                 and the published body of each, candidates/ the Core of the
+#                 published packages
+#   refusals.txt  the words of each refusal of an input or an option
+#   failed.txt    the words of each fit or validation that fails
+#   others.txt    requests that the command gave to another learner
+#   newer.txt     the members of the checkout that this revision does not
+#                 write. Nothing else may differ
+# asserted/ has the values that crates/kamotsu/tests/learn/bit_tree.rs and
+# crates/kamotsu/src/commands/learn/bit_tree/cases.rs require. The bounds that
+# they require are written below.
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd -P)
 here=$root/toolchain/learn/wide_command
@@ -63,6 +65,25 @@ while IFS="$tab" read -r name core arguments text; do
     count=$((count+1))
 done < "$saved/refusals.txt"
 echo "$count refusals have the recorded words"
+
+# A fit that fails or runs out of its budget is a refusal with the recorded
+# words. It never counts as a request for another learner. A model that is
+# right on its training rows only is refused later, when it is validated.
+: > "$tmp/later"
+count=0
+while IFS="$tab" read -r name core arguments text; do
+    # shellcheck disable=SC2086
+    run fit "$saved/cores/$core.core" $arguments
+    if [ "$code" = 0 ]; then
+        split
+        cp "$tmp/body" "$tmp/$name.body"
+        printf '%s\t%s\t%s\t%s\n' "$name" "$core" "$arguments" "$text" >> "$tmp/later"
+        continue
+    fi
+    refused "$name" "$text"
+    count=$((count+1))
+done < "$saved/failed.txt"
+echo "$count fits fail with the recorded words, and $(wc -l < "$tmp/later" | tr -d ' ') wait for their validation"
 
 # Requests without a method that do not belong here.
 count=0
@@ -206,13 +227,16 @@ put_body() { # SOURCE BODY: the source with another body of `preview`
             printf "%s%s%s", substr(all,1,at+start-2), text, substr(rest,i+1)
         }' "$1"
 }
-published() { # NAME CORE FILE BODY ARGUMENTS
+checked() { # NAME CORE FILE BODY ARGUMENTS: validate the package with a new body
     package=$tmp/work/$1
     cp -R "$saved/packages/$2" "$package"
     put_body "$saved/packages/$2/src/$3.mkt" "$4" > "$package/src/$3.mkt"
     if ! "$tools/makotoc" emit-core "$package" > "$tmp/new.core" 2> "$tmp/err"; then fail "$1: $(cat "$tmp/err")"; return 1; fi
     # shellcheck disable=SC2086
     run validate "$saved/cores/$2.core" "$tmp/new.core" $5
+}
+published() { # NAME CORE FILE BODY ARGUMENTS: validate it, and it must be exact
+    checked "$@" || return 1
     if [ "$code" != 0 ]; then fail "$1: validation has status $code, $(cat "$tmp/err")"; return 1; fi
     for panel in training random_holdout boundary_holdout; do
         inputs=$("$program" value "$tmp/out" $panel.inputs)
@@ -263,4 +287,13 @@ if published options cmdopt main "$tmp/body" "$arguments"; then
     count=$((count+1))
 fi
 echo "$count published packages are exact on every panel, and their examples pass"
+
+# Models that are wrong outside their training rows.
+count=0
+while IFS="$tab" read -r name core arguments text; do
+    checked "$name" "$core" tone "$tmp/$name.body" "$arguments" || continue
+    refused "$name" "$text"
+    count=$((count+1))
+done < "$tmp/later"
+echo "$count models are refused by their validation with the recorded words"
 [ "$failed" = 0 ] || exit 1

@@ -80,7 +80,7 @@ part_cases() {
     # of the source, so no reference has it.
     awk '/^# / { on = $2 == "one-declaration-of-an-invariant"; $0 = $1 " " $2 " " $3 } on' "$here/cases_facts.txt" > "$tmp/one"
     "$bin/front" "$tmp/one" core > "$tmp/one.core" || fail "the case of an invariant has no program"
-    sed 's/.*,"types":\[//' "$tmp/one.core" | grep -o '{"Struct":{\|{"Refine":{\|"name":{"module":"intervals","name":"[^"]*"}' > "$tmp/one.types"
+    sed 's/.*,"types":\[//' "$tmp/one.core" | grep -o '{"Struct":{\|{"Refine":{\|"name":{"module":"intervals","name":"[^"]*"}' > "$tmp/one.types" || fail "the program of an invariant has no types"
     printf '%s\n' '{"Struct":{' '"name":{"module":"intervals","name":"{fields#Range}"}' '{"Refine":{' '"name":{"module":"intervals","name":"Range"}' |
         cmp - "$tmp/one.types" || fail "an invariant has other types"
     # One array literal is too long to be stored.

@@ -1,8 +1,11 @@
 #!/bin/sh
-# Print examples with inputs that no request trains on, for the module of the
-# new function that the request NAME of cases/requests.txt published.
+# Print inputs that no request trains on, for the new function that the
+# request NAME of cases/requests.txt published.
 #   unseen.sh NAME
-# The expected values are those of the tests before the port.
+# They are examples for its module, with the values of the tests before the
+# port. vg-nodes and vg-incoming have graphs for `train other`, because a
+# proof about 4096 vertices is beyond its limits. cases/unseen.txt has their
+# results.
 set -eu
 [ "$#" -eq 1 ] || { echo "usage: unseen.sh NAME" >&2; exit 2; }
 # COUNT copies of VALUE in brackets. Further words INDEX=VALUE replace some.
@@ -22,15 +25,16 @@ case "$1" in
             "Totals { have: $(row 64 0 1=14 2=255), want: $(row 64 0 1=2 2=208) }" ;;
     out-incoming) says amounts '[245, 0, 0, 4], [0, 1], [1, 2]' "$(row 64 0 1=245)" ;;
     vg-nodes|vg-incoming)
-        for n in 1 4 64 65 4096; do
-            to=1
-            if [ "$n" = 1 ]; then to=0; fi
-            a=$(row "$n" 0 0=242)
-            if [ "$1" = vg-incoming ]; then says amounts "$a, [0, 0], [$to, $to]" "$(row "$n" 0 "$to=255")"; continue; fi
-            # Two edges from vertex 0 with the labels 3, 4 and 8, 2.
-            if [ "$n" = 1 ]; then rows='[[255, 30]]'; else rows=$(row "$n" '[0, 0]' '1=[11, 6]'); fi
-            says all "$a, $(row "$n" 3), [0, 0], [$to, $to], [3, 8], [4, 2]" "$rows"
-        done ;;
+        # Two edges from vertex 0, with the labels 3, 4 and 8, 2 for vg-nodes.
+        awk -v one="$([ "$1" = vg-nodes ] || echo 1)" 'BEGIN { split("1 4 64 65 4096",sizes)
+            for (k = 1; k <= 5; k++) {
+                n = sizes[k]
+                printf "%s{\"nodes\":[",(k > 1 ? "," : "[")
+                for (i = 0; i < n; i++) { v = i ? 0 : 242; printf "%s%s",(i ? "," : ""),(one ? v : "[" v ",3]") }
+                to = n > 1 ? 1 : 0
+                printf "],\"edges\":[[0,%d],[0,%d]]%s}",to,to,(one ? "" : ",\"edge_features\":[[3,4],[8,2]]")
+            }
+            print "]" }' ;;
     fallible) preview '[4, 7], [], []' 'Ok([4, 7])' ;;
     sh-energy)
         for n in 0 1 23 97 4096; do preview "$(row "$n" 7)" "$((23*n))"; done
@@ -65,12 +69,5 @@ case "$1" in
     relay-4)
         preview '[8, 33, 67, 1, 4, 9], [5, 4, 3, 2, 1], [4, 3, 2, 1, 0], 0' 4
         preview '[1, 13, 2], [0, 1, 2], [1, 2, 0], 2' 13 ;;
-    fold-static)
-        awk 'function node(v,l,r) { return "Tree { value: " v ", left: " l ", right: " r " }" }
-            function some(x) { return "Some(" x ")" }
-            BEGIN { leaf = some(node(2,"None","None")); t = node(1,"None","None")
-                for (i = 0; i < 24; i++) t = i%2 ? node(1,leaf,some(t)) : node(1,some(t),leaf)
-                print "example preview(" t ") admits 73;"
-                print "example preview(" node(200,some(t),"None") ") admits 255;" }' ;;
     *) exit 1 ;;
 esac

@@ -164,9 +164,49 @@ moved() {
     printf '3\nout3\n' | cmp - "$tmp/$1.out"
     printf 'outerrerr' | cmp - "$tmp/$1.err"
 }
+# A signal to a program alone ends the programs below it too. A script says
+# which these are: itself, the program that started it, and the first one.
+gone() { for pid do ! kill -0 "$pid" 2> /dev/null || return 1; done; }
+await() { # TENTHS OF A SECOND, COMMAND ...
+    left=$1; shift
+    while ! "$@"; do left=$((left - 1)); [ "$left" -gt 0 ] || return 1; sleep 0.1; done
+}
+# shellcheck disable=SC2016
+ready='echo "$$ $PPID $HOST_FIRST" > "$HOST_READY.new" && mv "$HOST_READY.new" "$HOST_READY"'
+ended() { # PROGRAM SIGNAL NUMBER child|grandchild SCRIPT
+    rm -f "$tmp/ready"
+    { if await 600 test -s "$tmp/ready"; then read -r _ _ pid < "$tmp/ready"; kill -"$2" "$pid"; fi; } & killer=$!
+    status=0
+    # shellcheck disable=SC2016
+    { HOST_READY=$tmp/ready sh -c 'export HOST_FIRST=$$; exec "$@"' sh "$tmp/$1" "$tmp" "$4" "$5" > "$tmp/ended" 2>&1 || status=$?; } 2> /dev/null
+    wait "$killer"
+    [ -s "$tmp/ready" ] || { echo "check.sh: the script below $1 did not run to its end: $(cat "$tmp/ended")" >&2; exit 1; }
+    read -r script child _ < "$tmp/ready"
+    if ! await 20 gone "$script" "$child"; then
+        kill -KILL "$script" "$child" 2> /dev/null || :
+        echo "check.sh: a program outlives SIG$2 to the first one ($1, $4)" >&2; exit 1
+    fi
+    [ "$status" = $((128 + $3)) ] || { echo "check.sh: SIG$2 gave status $status ($1, $4)" >&2; exit 1; }
+}
+signals() {
+    for signal in "TERM 15" "HUP 1" "INT 2"; do
+        # What this shell ignores, every program below it ignores as well.
+        # shellcheck disable=SC2016
+        if [ -n "$(sh -c 'kill -"$1" $$; echo ignored' sh "${signal% *}" 2> /dev/null || :)" ]; then
+            echo "check.sh: SIG${signal% *} is ignored here, so its case was NOT RUN"; continue; fi
+        # shellcheck disable=SC2086
+        ended "$1" $signal grandchild "$ready; exec sleep 60"
+    done
+    # A program that does not end by itself is killed.
+    ended "$1" TERM 15 child "trap '' TERM; $ready; while :; do sleep 1; done"
+    # An ignored signal ends nothing, and another one still does.
+    (trap '' HUP; ended "$1" TERM 15 grandchild "kill -HUP \$PPID \$HOST_FIRST; sleep 1; $ready; exec sleep 60")
+}
 run test & plain=$!
 run checked
 wait "$plain"
+signals test
+signals checked
 contents
 itself test
 itself checked
@@ -179,4 +219,4 @@ if sh toolchain/host/bind.sh "$tmp/none.c" "$tmp/bound.c" 2> "$tmp/err"; then
     echo "check.sh: bound a program without host calls" >&2; exit 1; fi
 grep -q 'expected one host call named sys_spawn, found 0' "$tmp/err"
 sh toolchain/host/windows/check.sh "$compiler"
-echo "Host calls: 14 programs, 25 file operations, 20 within an open directory, 14 between two, exclusive and shared locks, an exit status, the environment, its own path, an embedded file and an unbound program refused"
+echo "Host calls: 14 programs, 25 file operations, 20 within an open directory, 14 between two, exclusive and shared locks, an exit status, the environment, its own path, an embedded file, signals to a program with others below it and an unbound program refused"

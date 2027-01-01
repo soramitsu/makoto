@@ -1,0 +1,60 @@
+; Replay the debit and index calculation once, then follow the
+; observed search path. A miss must also replay the cutoff check
+; and the reservation leading to the push on the new heap.
+(thm ZsExecute
+  (-> BiInj BiSep
+    (Pi word RwAddr idx JwIndex ptr PdUnary L BiI scan JzAddr
+        at JfAddr counts PdUnary places (-> BiI PdUnary) sizes PdUnary
+        pick CxMux max BiI limit BiI alpha BiI beta BiI cutoff BiI
+        k MsWord x MsWord y MsWord F RwAddr fuel BiI exit RwAddr cost BiI out MsWord
+      (-> (ZrOp word idx ptr L scan at counts places sizes pick max limit alpha beta cutoff k x y F fuel exit cost out)
+          (ZsNode word idx ptr L scan at counts places sizes pick max limit alpha beta cutoff k x y F fuel exit cost out))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex ptr PdUnary L BiI scan JzAddr
+        at JfAddr counts PdUnary places (-> BiI PdUnary) sizes PdUnary
+        pick CxMux max BiI limit BiI alpha BiI beta BiI cutoff BiI
+        k MsWord x MsWord y MsWord F RwAddr fuel BiI exit RwAddr cost BiI out MsWord
+      run (ZrOp word idx ptr L scan at counts places sizes pick max limit alpha beta cutoff k x y F fuel exit cost out)
+    (let last (fn X RwAddr (scan X L))
+    (let rows (fn X RwAddr (counts (last X)))
+    (let addr (fn X RwAddr (places (last X)))
+    (let len (fn X RwAddr (at (rows X) BiZ))
+    (let capacity (fn X RwAddr (sizes (last X)))
+    (let a (len F)
+    (let ok (CxExit exit cost out)
+    (let grow (fn q BiI (ZsInsert word idx ptr L places sizes pick max limit k x y q a (addr F) (capacity F)))
+    (let miss (fn q BiI (CxIf (BiLt a cutoff) (grow q) CxNone))
+    (let next (fn q BiI (CxGet ptr L q (ZgLoop (addr F) a max idx k x y (miss q))))
+    (let D (addr F) (let cap (capacity F)
+    (let success (fn cont (-> BiI CxCmd) (CxOk (ZcProgram max alpha beta L idx k x y cont) F fuel ok))
+    (let head (fn q BiI b BiI (success (ZhAt q b)))
+    (let path (fn q BiI b BiI (ZsPath D a max idx k x y F b ok (miss q) (F (ptr q))))
+    (let replay (fn q BiI b BiI paid (head q b) walk (path q b)
+          (ZhThen max alpha beta L idx k x y q b F fuel ok next paid
+            (ZsSearch D a max idx k x y F b ok (miss q) ptr L q
+              (ZhBound inj sep max alpha beta L idx k x y q b F fuel ok paid) walk)))
+    (let match (fn q BiI (ZiHitPath D a max idx k x y F (F (ptr q))))
+    (let absent (fn q BiI (ZiMissPath D a max idx k x y F (F (ptr q))))
+    (let hit (fn q BiI b BiI R Prop (Pi v MsWord (-> (match q v) (ok F b v) R)))
+    (let stop (fn q BiI b BiI R Prop (-> (absent q) (CxOk (miss q) F b ok) R))
+    (let reserve (fn H RwAddr A PdUnary size BiI (ZlReserve D A pick F H a (BlP8 a) cap limit size))
+    (let apart (fn A PdUnary
+          (Pi i BiI (-> (BiLt i (BlP8 a)) (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) (A i)))))))
+    (let push (fn q BiI b BiI H RwAddr A PdUnary size BiI
+          (CxOk (ZrPush word idx L ptr pick k x y q a max A size) H b ok))
+      (run (success next)
+        (fn q BiI b BiI v MsWord paid (head q b) found (match q v) done (ok F b v)
+          (replay q b paid
+            (fn R Prop yes (hit q b R) no (stop q b R)
+              (yes v found done))))
+        (fn q BiI b BiI H RwAddr A PdUnary size BiI paid (head q b)
+            base (FbBase A) low (BiLt a cutoff) moved (reserve H A size)
+            start (BiEq (places a BiZ) (A BiZ)) room (BiEq (sizes a) size)
+            disjoint (apart A) empty (absent q) pushed (push q b H A size)
+          (replay q b paid
+            (fn R Prop yes (hit q b R) no (stop q b R)
+              (no empty
+                (CxOkYes (BiLt a cutoff) (grow q) CxNone F b ok low
+                  (fn P Prop give (Pi U RwAddr B PdUnary s BiI
+                        (-> (FbBase B) (reserve U B s) (BiEq (places a BiZ) (B BiZ))
+                            (BiEq (sizes a) s) (apart B) (push q b U B s) P))
+                    (give H A size base moved start room disjoint pushed)))))))))))))))))))))))))))))))))

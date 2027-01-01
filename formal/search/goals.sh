@@ -78,7 +78,8 @@ done <"$stage/seeds"
     cd "$root"
     {
         find formal/search/samples/{native-proof,ukehi,kamotsu-tests} -type f -name '*.txt'
-        printf '%s\n' formal/search/targets/*.mkt formal/search/boundary_goals.mkt
+        printf '%s\n' formal/search/targets/*.mkt formal/search/boundary_goals.mkt \
+            formal/search/goal_checks/rare_goals.mkt
     } >"$stage/paths"
     "$checker" samples "$stage/paths" "$stage/programs"
 )
@@ -119,7 +120,7 @@ fi
     cd "$here"
     printf '%s\n' goals.sh boundary_goals.mkt targets/*.mkt \
         observers/{build.sh,modules.sh,so_random.mkt,so_program.mkt,sg_*.mkt,goal_claims.mkt,goal_places.mkt} \
-        goal_checks/{build.sh,compile.sh,Kamotsu.toml,src/*.mkt} \
+        goal_checks/{build.sh,compile.sh,Kamotsu.toml,rare_goals.mkt,src/*.mkt} \
         programs/{build.sh,Kamotsu.toml,src/*.mkt,templates/data.mkt.in} >"$stage/sources"
     "$checker" identity "$first" "$end" "$changes" "$tries" "$most" "$hides" "$attempts" \
         "$stage/sources" "$stage/core" "$harness" "$stage/files" >"$stage/identity"

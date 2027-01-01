@@ -376,3 +376,49 @@ fn each_attempt_is_reported() uses alloc, io {
     let said = errors(&r.log);
     text(&said,b"      Saniwa  accepted m::f#1 (axioms: none)\n      Saniwa  accepted m::f#2 (cached evidence, replayed) (axioms: Quot.sound, propext)\n      Saniwa  no accepted evidence for m::f#3: rejected [S0101]\n");
 }
+
+fn noted(notes: &[u8]) -> Vec<u8> uses alloc {
+    fill(b"[{\"code\":\"K0207\",\"message\":\"no\",\"notes\":{},\"reason\":\"no_evidence\"}]",&notes,b"",b"")
+}
+
+// A goal without a notes member is reported with its reason.
+#[test]
+fn the_notes_of_an_open_goal_come_from_its_outcome() uses alloc, io {
+    let mut g = cert_value::new();
+    let goals = parsed(b"{\"closed_tests\":false,\"definitions\":\"@\",\"ledger\":[],\"obligations\":[{\"depends_on\":[],\"description\":\"what\",\"goal\":\"@\",\"id\":\"m::f#s1.assert.1\",\"place\":null,\"span\":\"<generated>\"}]}",&mut g);
+    let mut shown: Vec<u8> = vec_new();
+    for i in 0usize..3 {
+        let mut notes = copy(b"[]");
+        if i == 0 { cert_text::reset(&mut notes,b"[\"one\",\"two\\nlines\"]"); }
+        let mut given = noted(&notes);
+        if i == 2 { cert_text::reset(&mut given,b"[{\"code\":\"K0207\",\"message\":\"no\",\"reason\":\"no_evidence\"}]"); }
+        let mut q = cert_value::new();
+        let all = parsed(&given,&mut q);
+        let mut problem: Vec<u8> = vec_new();
+        that(rel_assemble::check_outcomes(&g,goals,&q,all,&mut problem));
+        let mut list = diag::diagnostics();
+        let left = rel_admit::admit(&g,goals,&q,all,&mut list);
+        that(left.count == 1 && left.inconclusive == 0 && diag::count(&list) == 1);
+        for k in 0usize..diag::part_count(&list,0) { diag::put_part(&mut shown,&list,0,k); cert_text::put(&mut shown,b"|"); }
+        cert_text::put(&mut shown,b"\n");
+    }
+    text(&shown,b"one|two\nlines|\n\nreason: no_evidence \xe2\x80\x94 no [K0207]|in `m::f`|\n");
+}
+
+#[test]
+fn notes_are_a_list_of_texts() uses alloc, io {
+    let mut g = cert_value::new();
+    let goals = parsed(b"{\"obligations\":[null]}",&mut g);
+    for i in 0usize..4 {
+        let mut notes = copy(b"[7]");
+        if i == 1 { cert_text::reset(&mut notes,b"\"one\""); }
+        if i == 2 { cert_text::reset(&mut notes,b"[\"one\",null]"); }
+        if i == 3 { cert_text::reset(&mut notes,b"null"); }
+        let given = noted(&notes);
+        let mut q = cert_value::new();
+        let all = parsed(&given,&mut q);
+        let mut problem: Vec<u8> = vec_new();
+        that(!rel_assemble::check_outcomes(&g,goals,&q,all,&mut problem));
+        text(&problem,b"the package input is malformed at `outcomes.notes`");
+    }
+}

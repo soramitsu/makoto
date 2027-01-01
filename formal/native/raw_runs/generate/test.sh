@@ -1,8 +1,10 @@
 #!/bin/sh
 # Compare the generated programs with what the former Rust generators left:
 # the digests of 16 edited records (data_cases/records.jsonl), the published
-# counts (counts.txt) and the verdicts that each change of the validator turns
-# over (plans.json).
+# counts of all batches (counts.txt) and the verdicts that each change of the
+# validator turns over (plans.json). The last column of counts.txt and
+# controls.txt have digests of the generated files. They were taken when these
+# files gave the stored digest of the report on the Rust programs.
 #   test.sh COMPILER [--batches] [--controls]
 # --batches writes all batches of the four families and compares the counts.
 # --controls builds the generator once more for each change of the validator.
@@ -49,6 +51,8 @@ reject() {
         exit 1
     fi
 }
+# One digest for the names and bytes of all files in a folder.
+bytes() { (cd "$1" && shasum -a 256 -- *) | shasum -a 256 | cut -d' ' -f1; }
 mkdir "$tmp/new" "$tmp/none"
 reject 'usage: calls' "$tmp/calls"
 reject 'usage: calls' "$tmp/calls" "$tmp/new" values
@@ -76,7 +80,7 @@ sh "$cases/check.sh" --observed "$tmp/directed"
 reject 'cannot write' "$tmp/calls" "$tmp/directed/values" values 0
 
 if [ "$batches" = yes ]; then
-    while read -r family groups functions accepted refused runs others produced goals declined; do
+    while read -r family groups functions accepted refused runs others produced goals declined digest; do
         case $family in values|slices) count=100;; loans) count=60;; vectors) count=80;; esac
         full=$tmp/full/$family
         mkdir -p "$full"
@@ -89,6 +93,9 @@ if [ "$batches" = yes ]; then
             [(.groups|add),(.functions|add),.groups.accepted,.groups.refused,total(".accepted"),total(".refused"),.goals[]]|join(" ")' "$tmp/inventory")
         [ "$found" = "$groups $functions $accepted $refused $runs $others $produced $goals $declined" ] ||
             { echo "$family has the counts $found" >&2; exit 1; }
+        # The counts do not see the text of an answer. The digest has the bytes.
+        found=$(bytes "$full")
+        [ "$found" = "$digest" ] || { echo "$family has other bytes than the stored batches: $found" >&2; exit 1; }
         echo "$family: $groups groups, $functions functions, $runs and $others runs, $goals goals, as published."
     done <"$here/counts.txt"
 fi
@@ -110,6 +117,12 @@ if [ "$controls" = yes ]; then
             [ -e "$tmp/directed/$family/$name" ] || printf '%s\n' "$name"
         done | sed 's/^case_//;s/\.accepted\.json$//' | sort >"$tmp/found"
         [ "$(tr '\n' ' ' <"$tmp/found")" = "$expected " ] || { echo "$family $label accepts other programs:" >&2; cat "$tmp/found" >&2; exit 1; }
+        # The runs of these programs, which are mostly ill-formed.
+        mkdir "$tmp/edit/selected"
+        "$S1_RAW_RUNS" "$tmp/edit/out" select-cases "$tmp/directed/$family" "$tmp/edit/selected" "$expected"
+        digest=$(awk -v f="$family" -v l="$label" '$1==f&&$2==l{print $3}' "$here/controls.txt")
+        found=$(bytes "$tmp/edit/selected")
+        [ "$found" = "$digest" ] || { echo "$family $label has other bytes than the stored runs: $found" >&2; exit 1; }
         rm -rf "$tmp/edit"
         echo "$family $label: $expected"
         count=$((count+1))

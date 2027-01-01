@@ -547,13 +547,14 @@ One rectified linear unit (ReLU) and a linear term are enough to capture this
 turn. You can force an affine model by passing `--architecture affine` and
 a fresh output path. No single affine model can meet the zero-error budget.
 
-The commands for the other models below still come from the Rust package
-manager. Build it in the same checkout.
+Build Kamotsu and Makotoc together in a fresh directory. Each benchmark
+below needs a Kamotsu build that supports the Learn modes it uses. The
+[retirement tracker](rust-retirement.md) lists the modes connected to
+the package driver.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --release --locked -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+tools="$PWD/target/makoto/bin"
 ```
 
 The [photometry examples](../examples/learn-general/README.md) also cover
@@ -772,13 +773,20 @@ They include compilation checks and proof replay before timing inference.
 The [interpreter benchmark](../examples/learn-fold/README.md#benchmark-the-interpreter)
 runs learned Makoto code on a small worker stack with contracts enabled.
 
-To run the learner, code generation and command-line regression tests
-without the full benchmark sweep, use these commands.
+Run these focused checks for learning, code generation and proofs
+without the full benchmark sweep. Use the `tools` directory from above.
 
 ```sh
-cargo test --locked --release -p makoto-learn
-cargo test --locked --release -p kamotsu --lib commands::learn
-cargo test --locked --release -p kamotsu --test learn
+seed="$PWD/target/toolchain/makoto-seed"
+front=$(mktemp -d)
+KEEP="$front" sh toolchain/front/check.sh "$seed" makotoc
+sh toolchain/learn/check.sh "$seed"
+sh toolchain/learn/exact/check.sh "$seed"
+sh toolchain/learn/induction/check.sh "$seed" "$front/makotoc"
+sh toolchain/learn/proof_command/claims-check.sh "$seed" "$front/makotoc"
+sh toolchain/learn/proof_command/loops-check.sh "$seed" "$front/makotoc"
+sh toolchain/learn/proof_command/schedules-check.sh "$seed" "$front/makotoc"
+sh toolchain/learn/structured_command/check.sh "$seed" "$tools/makotoc"
 ```
 
 ## Define what a replacement may do

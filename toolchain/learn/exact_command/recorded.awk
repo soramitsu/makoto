@@ -2,7 +2,8 @@
 #   awk -v to=DIRECTORY -f recorded.awk recorded/NAME.txt
 # A case becomes DIRECTORY/CASE with the package in pkg and the runs in
 # .runs/NN: the arguments one in a line, the status, where the run starts,
-# what it prints, and the files that it writes with their modes.
+# what it prints, and the files that it writes with their modes. A file
+# named dispatcher marks a run that is answered before the exact path starts.
 # A line that starts with a bar ends with a newline, one with > does not.
 function start(path) { if (file != "") close(file); file = path; printf "" > file }
 function folder(path) { if (!(path in made)) { made[path] = 1; gsub(/'/, "'\\''", path); system("mkdir -p '" path "'") } }
@@ -20,6 +21,7 @@ function parent(path) { sub(/\/[^\/]*$/, "", path); return path }
     next
 }
 /^arg: / { print substr($0, 6) > (run "/arguments"); file = run "/arguments"; next }
+/^dispatcher:$/ { printf "" > (run "/dispatcher"); close(run "/dispatcher"); next }
 /^stdout:$/ { start(run "/stdout"); next }
 /^stderr:$/ { start(run "/stderr"); next }
 /^tree: / { print substr($0, 7) > (run "/tree"); close(run "/tree"); next }

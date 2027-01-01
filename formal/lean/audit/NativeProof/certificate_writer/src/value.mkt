@@ -6,10 +6,8 @@ use scope::DOCUMENT;
 use scope::FLAG;
 use scope::LITERAL;
 use scope::NOTHING;
-use scope::Names;
 use scope::RECORD;
 use scope::SIGNED;
-use scope::Source;
 use scope::WORD;
 use scope::WORDS;
 use scope::close;
@@ -32,42 +30,9 @@ use std::bytes::copy;
 use std::bytes::equal;
 use std::bytes::join;
 
-pub struct Lift {
-    pub at: usize,
-    pub temp: u64,
-    pub depth: usize,
-    pub out: Vec<u8>,
-    pub locals: Names,
-    pub constants: Names,
-    pub fields: Names,
-    // The reads of a document.
-    pub reads: Names,
-    // The functions that were translated, with their parameters in one list.
-    // The first FOREIGN ones are operations of the environment.
-    pub functions: Names,
-    pub first: Vec<u64>,
-    pub kinds: Vec<u64>,
-    pub writes: Vec<u64>,
-    // The function in translation: its result, and its mutable parameters.
-    pub gives: u64,
-    pub given: Vec<u8>,
-    // Text that belongs in front of an earlier place of the output.
-    pub places: Vec<u64>,
-    pub before: Vec<Vec<u8>>,
-}
-
-// The level says where brackets are needed: 2 nowhere, 1 as an argument, 0
-// also beside an operator.
-pub const FOREIGN: usize = 3;
-pub struct Value {
-    pub text: Vec<u8>,
-    pub kind: u64,
-    pub level: u64,
-}
-
 fn made(text: Vec<u8>, kind: u64, level: u64) -> Option<Value> { Some(Value { text: text, kind: kind, level: level }) }
 
-pub fn at_level(v: &Value, level: u64) -> Option<Vec<u8>> uses alloc {
+pub fn at_level(v: &Value, level: u64) -> Option<Vec<u8>> {
     if v.level >= level { return copy(&v.text); }
     let mut out: Vec<u8> = vec_new();
     put(&mut out,b"(")?;
@@ -93,13 +58,18 @@ pub fn back(l: &mut Lift, n: usize) -> Option<()> {
     Some(())
 }
 
-pub fn line(l: &mut Lift, text: &[u8]) -> Option<()> uses alloc {
+pub fn line(l: &mut Lift, text: &[u8]) -> Option<()> {
+    let before = l.out.len();
     put(&mut l.out,b"\n")?;
-    for _i in 0usize..l.depth { put(&mut l.out,b"  ")?; }
+    for _i in 0usize..l.depth
+        invariant l.out.len() > before
+    {
+        put(&mut l.out,b"  ")?;
+    }
     put(&mut l.out,&text)
 }
 
-pub fn fresh(l: &mut Lift) -> Option<Vec<u8>> uses alloc {
+pub fn fresh(l: &mut Lift) -> Option<Vec<u8>> {
     let mut name: Vec<u8> = vec_new();
     put(&mut name,b"t")?;
     if l.temp >= 1000000 { return None; }
@@ -109,8 +79,7 @@ pub fn fresh(l: &mut Lift) -> Option<Vec<u8>> uses alloc {
     Some(name)
 }
 
-// (TEXT).bind fun PATTERN =>
-pub fn step(l: &mut Lift, text: &[u8], pattern: &[u8]) -> Option<()> uses alloc {
+pub fn step(l: &mut Lift, text: &[u8], pattern: &[u8]) -> Option<()> {
     let mut row: Vec<u8> = vec_new();
     put(&mut row,b"(")?;
     put(&mut row,&text)?;
@@ -120,7 +89,7 @@ pub fn step(l: &mut Lift, text: &[u8], pattern: &[u8]) -> Option<()> uses alloc 
     line(&mut l,&row)
 }
 
-pub fn spaced(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+pub fn spaced(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = vec_new();
     put(&mut out,&a)?;
     put(&mut out,b" ")?;
@@ -132,21 +101,18 @@ pub fn spaced(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
     Some(out)
 }
 
-// One of two texts.
-pub fn pick(first: bool, a: &[u8], b: &[u8]) -> Option<Vec<u8>> uses alloc {
+pub fn pick(first: bool, a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
     if first { return copy(&a); }
     copy(&b)
 }
 
-pub fn checked(l: &mut Lift, name: &[u8], a: &Value, b: &Value) -> Option<Vec<u8>> uses alloc {
+pub fn checked(l: &mut Lift, name: &[u8], a: &Value, b: &Value) -> Option<Vec<u8>> {
     let x = at_level(&a,2)?;
     let y = at_level(&b,2)?;
     spaced(&name,&x,&y)
 }
 
-// The name of a variable in the model. The mark keeps it apart from the
-// words of Lean.
-pub fn local(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+pub fn local(name: &[u8]) -> Option<Vec<u8>> {
     let mut out = copy(&name)?;
     put(&mut out,b"'")?;
     Some(out)
@@ -174,8 +140,7 @@ fn hex_digit(c: u8) -> Option<u8> {
     None
 }
 
-// The bytes between the quotes as a list.
-pub fn literal(text: &[u8], count: &mut usize) -> Option<Vec<u8>> uses alloc {
+pub fn literal(text: &[u8], count: &mut usize) -> Option<Vec<u8>> {
     let n = text.len();
     if n < 2 || n > 1048576 || text[0] != 34 || text[n-1] != 34 { return None; }
     let mut out: Vec<u8> = vec_new();
@@ -211,9 +176,7 @@ pub fn literal(text: &[u8], count: &mut usize) -> Option<Vec<u8>> uses alloc {
     Some(out)
 }
 
-// The name of a declaration in the model. Only the constants of the writer
-// stand without their module.
-pub fn qualified(n: &Names, k: usize) -> Option<Vec<u8>> uses alloc {
+pub fn qualified(n: &Names, k: usize) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = vec_new();
     let home = scope::home_of(&n,k)?;
     let name = name_of(&n,k)?;
@@ -225,7 +188,7 @@ pub fn qualified(n: &Names, k: usize) -> Option<Vec<u8>> uses alloc {
     Some(out)
 }
 
-pub fn bracketed(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+pub fn bracketed(text: &[u8]) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = vec_new();
     put(&mut out,b"(")?;
     put(&mut out,&text)?;
@@ -233,8 +196,7 @@ pub fn bracketed(text: &[u8]) -> Option<Vec<u8>> uses alloc {
     Some(out)
 }
 
-// let NAME := { NAME with MEMBER := TEXT }
-pub fn updated(name: &[u8], member: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc {
+pub fn updated(name: &[u8], member: &[u8], text: &[u8]) -> Option<Vec<u8>> {
     let mut row: Vec<u8> = vec_new();
     put(&mut row,b"let ")?;
     put(&mut row,&name)?;
@@ -314,6 +276,7 @@ const BUILT: u64 = 5;
 // A term of the form. The operators of a VALUE bind at least as tight as
 // `least`.
 fn term(s: &Source, l: &mut Lift, form: u64, least: u64, fuel: usize) -> Option<Value> uses alloc
+    ensures match result { Some(_) => fuel > 0, None => true, }
     decreases fuel
 {
     if fuel == 0 { return None; }
@@ -737,6 +700,6 @@ fn term(s: &Source, l: &mut Lift, form: u64, least: u64, fuel: usize) -> Option<
     None
 }
 
-pub fn value(s: &Source, l: &mut Lift, least: u64, fuel: usize) -> Option<Value> uses alloc {
+pub fn value(s: &Source, l: &mut Lift, least: u64, fuel: usize) -> Option<Value> {
     term(&s,&mut l,VALUE,least,fuel)
 }

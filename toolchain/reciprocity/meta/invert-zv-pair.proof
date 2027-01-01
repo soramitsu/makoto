@@ -1,0 +1,79 @@
+; A common tag and input word give the same guards for decrement.
+; Retain the checked subtraction on the positive binder branch.
+(thm ZvLower
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd
+      word RwAddr idx JwIndex max BiI k MsWord r MsWord
+      S (-> MsWord CxCmd) T (-> MsWord CxCmd)
+    (let R (ZvRel F G b ok end)
+      (-> (Pi v MsWord (R (S v) (T v)))
+          (R (ZjLower word idx max k r S) (ZjLower word idx max k r T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd
+      word RwAddr idx JwIndex max BiI k MsWord r MsWord
+      S (-> MsWord CxCmd) T (-> MsWord CxCmd)
+      carry (Pi v MsWord (ZvRel F G b ok end (S v) (T v)))
+    (let positive (BiLt BiZ (idx r))
+    (let use (fn K (-> MsWord CxCmd) n BiI (K (word n)))
+    (let minus (fn K (-> MsWord CxCmd) (CxSub max (idx r) Pk1 (use K)))
+    (let branch (fn K (-> MsWord CxCmd) (CxIf positive (minus K) (K r)))
+      (ZvIf F G b ok end (Not (McWordEq k (word Pk10))) (branch S) (branch T) (S r) (T r)
+        (ZvIf F G b ok end positive (minus S) (minus T) (S r) (T r)
+          (ZvSub F G b ok end max (idx r) Pk1 (use S) (use T)
+            (fn n BiI (carry (word n))))
+          (carry r))
+        (carry r))))))))
+
+; Transfer the comparison read and, on the greater branch, the
+; second read from the same field.
+(thm ZvMax
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd
+      D PdUnary a BiI max BiI idx JwIndex i BiI off BiI r MsWord
+      S (-> MsWord CxCmd) T (-> MsWord CxCmd)
+    (let R (ZvRel F G b ok end)
+      (-> (EzCopy (FbAt D F) a (FbAt D G))
+          (Pi v MsWord (R (S v) (T v)))
+          (R (ZjMax D a max idx i off r S) (ZjMax D a max idx i off r T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd
+      D PdUnary a BiI max BiI idx JwIndex i BiI off BiI r MsWord
+      S (-> MsWord CxCmd) T (-> MsWord CxCmd)
+      copy (EzCopy (FbAt D F) a (FbAt D G))
+      carry (Pi v MsWord (ZvRel F G b ok end (S v) (T v)))
+    (let read (ZgGet D a max i off)
+    (let test (fn x MsWord (BiLt (idx r) (idx x)))
+    (let compare (fn K (-> MsWord CxCmd) x MsWord (CxIf (test x) (read K) (K r)))
+      (ZvField F G b ok end D a max i off (compare S) (compare T) copy
+        (fn x MsWord
+          (ZvIf F G b ok end (test x) (read S) (read T) (S r) (T r)
+            (ZvField F G b ok end D a max i off S T copy carry)
+            (carry r)))))))))
+
+(thm ZvPair
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd D PdUnary a BiI max BiI
+      word RwAddr idx JwIndex k MsWord x MsWord y MsWord
+      S (-> MsWord MsWord CxCmd) T (-> MsWord MsWord CxCmd)
+    (let R (ZvRel F G b ok end)
+      (-> (EzCopy (FbAt D F) a (FbAt D G))
+          (Pi l MsWord f MsWord (R (S l f) (T l f)))
+          (R (ZjPair D a max word idx k x y S) (ZjPair D a max word idx k x y T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd D PdUnary a BiI max BiI
+      word RwAddr idx JwIndex k MsWord x MsWord y MsWord
+      S (-> MsWord MsWord CxCmd) T (-> MsWord MsWord CxCmd)
+      copy (EzCopy (FbAt D F) a (FbAt D G))
+      carry (Pi l MsWord f MsWord (ZvRel F G b ok end (S l f) (T l f)))
+    (let free (fn K (-> MsWord MsWord CxCmd) l MsWord w MsWord
+          (ZjMax D a max idx (idx x) Pk4 w (K l)))
+    (let second (fn K (-> MsWord MsWord CxCmd) l MsWord
+          (ZgGet D a max (idx y) Pk4 (free K l)))
+    (let loose (fn K (-> MsWord MsWord CxCmd) v MsWord
+          (ZjMax D a max idx (idx x) Pk3 v (second K)))
+    (let first (fn K (-> MsWord MsWord CxCmd) r MsWord
+          (ZjLower word idx max k r (loose K)))
+      (ZvField F G b ok end D a max (idx y) Pk3 (first S) (first T) copy
+        (fn r MsWord
+          (ZvLower F G b ok end word idx max k r (loose S) (loose T)
+            (fn v MsWord
+              (ZvMax F G b ok end D a max idx (idx x) Pk3 v (second S) (second T) copy
+                (fn l MsWord
+                  (ZvField F G b ok end D a max (idx y) Pk4 (free S l) (free T l) copy
+                    (fn w MsWord
+                      (ZvMax F G b ok end D a max idx (idx x) Pk4 w (S l) (T l) copy
+                        (carry l))))))))))))))))

@@ -376,16 +376,30 @@ fn linked(name: &[u8], change: &[u8], w: &mut World) -> Option<bool> uses alloc 
         let x = ob_term::lt(parent,child,&mut w.t);
         body = put(body,&strict,x,&mut w.t,8);
     }
-    else if equal(&change,b"long") {
+    else if equal(&change,b"short") || equal(&change,b"long") {
+        // A list that the walk over the definition still reaches, or one that
+        // uses up its work.
+        let many = if equal(&change,b"long") { 32768usize } else { 8usize };
         let ints = ob_term::leaf(ob_term::INT_C,&mut w.t);
         let mut cells: Vec<u64> = vec_new();
         push(&mut cells,ints);
-        for i in 0usize..32768 { push(&mut cells,zero); }
+        for i in 0usize..many { push(&mut cells,zero); }
         let list = ob_term::mk(LIST,&cells,&mut w.t);
         let sort = ob_term::mk1(ob_term::LIST_C,ints,&mut w.t);
         let extra = ob_term::binder(b"extra",&mut w.t);
         let x = ob_term::mk4(ob_term::LET,extra,sort,list,old_default,&mut w.t);
         body = put(body,&missing,x,&mut w.t,8);
+    }
+    else if equal(&change,b"shallow") || equal(&change,b"deep") {
+        // Local values one inside the other, up to or beyond the depth of the walk.
+        let ints = ob_term::leaf(ob_term::INT_C,&mut w.t);
+        let many = if equal(&change,b"deep") { 129usize } else { 64usize };
+        let mut inner = old_default;
+        for i in 0usize..many {
+            let extra = ob_term::binder(b"extra",&mut w.t);
+            inner = ob_term::mk4(ob_term::LET,extra,ints,zero,inner,&mut w.t);
+        }
+        body = put(body,&missing,inner,&mut w.t,8);
     }
     else if equal(&change,b"rank") { let minus = ob_term::int_text(b"-1",&mut w.t); s.rank = put(s.rank,&missing,minus,&mut w.t,8); }
     else if equal(&change,b"shift") { let first = steps[0]; let path = [0u64, 2]; let x = put(first,&path,zero,&mut w.t,8); steps[0] = x; }
@@ -620,6 +634,168 @@ fn run() -> Option<()> uses alloc,env,fs,io {
     if !finish(&n) { return None; }
     Some(())
 }
+
+// What ob_big makes of `claim` when it is the claim of a big example, or 0 when it stays.
+fn folded(claim: u64, t: &mut Terms) -> u64 uses alloc {
+    let mut g = new_goal(claim);
+    let mut claims = np_map::new_table();
+    np_map::set(&mut claims,claim,1);
+    ob_big::fold_example(&claims,&mut g,&mut t);
+    if g.claim == claim { 0 } else { g.claim }
+}
+// A proposition of exactly n terms, without a number.
+fn sized(n: usize, t: &mut Terms) -> u64 uses alloc decreases n {
+    if n <= 1 { return ob_term::leaf(TRUE,&mut t); }
+    if n % 2 == 0 { let a = sized(n-1,&mut t); return ob_term::mk1(NOT,a,&mut t); }
+    let half = (n-1)/2;
+    let left = sized(half,&mut t);
+    let right = sized(n-1-half,&mut t);
+    ob_term::infix(AND,left,right,&mut t)
+}
+fn same(op: u64, a: u64, b: u64, want: u64, t: &mut Terms) -> u64 uses alloc {
+    let x = ob_term::infix(op,a,b,&mut t);
+    let claim = ob_term::infix(EQ,x,want,&mut t);
+    folded(claim,&mut t)
+}
+// Division of a claim is Euclidean. A claim with a zero divisor or the division of the code stays.
+fn division(x: &[u8], y: &[u8], q: &[u8], r: &[u8], t: &mut Terms) uses alloc {
+    let yes = ob_term::leaf(TRUE,&mut t);
+    let digits = ob_world::power_text(256);
+    let k = ob_term::int_text(&digits,&mut t);
+    let a = ob_term::int_text(&x,&mut t);
+    let b = ob_term::int_text(&y,&mut t);
+    let c = ob_term::int_text(&q,&mut t);
+    let d = ob_term::int_text(&r,&mut t);
+    let none = ob_term::int_text(b"0",&mut t);
+    let ka = ob_big::arithmetic(ob_term::MUL,k,a,&mut t);
+    let kb = ob_big::arithmetic(ob_term::MUL,k,b,&mut t);
+    let kd = ob_big::arithmetic(ob_term::MUL,k,d,&mut t);
+    let first = same(ob_term::DIV,ka,kb,c,&mut t);
+    let second = same(ob_term::MOD,ka,kb,kd,&mut t);
+    assert first == yes && second == yes;
+    let third = same(ob_term::DIV,a,none,none,&mut t);
+    let fourth = same(ob_term::MOD,a,none,a,&mut t);
+    assert third == 0 && fourth == 0;
+}
+fn big_example_cases() -> Option<()> uses alloc {
+    let mut terms = ob_term::new_terms()?;
+    let yes = ob_term::leaf(TRUE,&mut terms);
+    let one = ob_term::int_text(b"1",&mut terms);
+    let digits = ob_world::power_text(256);
+    let n = ob_term::int_text(&digits,&mut terms);
+    let above = ob_big::arithmetic(ADD,n,one,&mut terms);
+    let below = ob_big::arithmetic(SUB,n,one,&mut terms);
+    let square = ob_big::arithmetic(ob_term::MUL,n,n,&mut terms);
+    let last = ob_big::arithmetic(SUB,square,one,&mut terms);
+    let product = ob_term::infix(ob_term::MUL,above,below,&mut terms);
+    let claim = ob_term::infix(EQ,product,last,&mut terms);
+    // Only the claim of an example, and only without binders.
+    let none = np_map::new_table();
+    let mut g = new_goal(claim);
+    ob_big::fold_example(&none,&mut g,&mut terms);
+    assert g.claim == claim;
+    let mut claims = np_map::new_table();
+    np_map::set(&mut claims,claim,1);
+    let mut open = new_goal(claim);
+    add_binder(&mut open,1,0,0);
+    ob_big::fold_example(&claims,&mut open,&mut terms);
+    assert open.claim == claim;
+    let reduced = folded(claim,&mut terms);
+    assert reduced == yes;
+    division(b"-7",b"3",b"-3",b"2",&mut terms);
+    division(b"7",b"-3",b"-2",b"1",&mut terms);
+    division(b"-7",b"-3",b"3",b"2",&mut terms);
+    let seven = ob_term::int_text(b"-7",&mut terms);
+    let three = ob_term::int_text(b"3",&mut terms);
+    let tdiv = ob_term::call2(b"Int.tdiv",seven,three,&mut terms);
+    let quotient = ob_term::int_text(b"-2",&mut terms);
+    let code_division = ob_term::infix(EQ,tdiv,quotient,&mut terms);
+    let tmod = ob_term::call2(b"Int.tmod",seven,three,&mut terms);
+    let minus = ob_term::int_text(b"-1",&mut terms);
+    let code_remainder = ob_term::infix(EQ,tmod,minus,&mut terms);
+    let first = folded(code_division,&mut terms);
+    let second = folded(code_remainder,&mut terms);
+    assert first == 0 && second == 0;
+    // A number has at most 65536 bits, also as an intermediate result.
+    let long = ob_world::power_text(65536);
+    let power = ob_term::int_text(&long,&mut terms);
+    let most = ob_big::arithmetic(SUB,power,one,&mut terms);
+    let fits = ob_term::infix(EQ,most,most,&mut terms);
+    let too_long = ob_term::infix(EQ,power,power,&mut terms);
+    let next = ob_term::infix(ADD,most,one,&mut terms);
+    let grows = ob_term::infix(LT,most,next,&mut terms);
+    let negative = ob_big::negated(power,&mut terms);
+    let too_low = ob_term::infix(EQ,negative,negative,&mut terms);
+    let third = folded(fits,&mut terms);
+    assert third == yes;
+    let a = folded(too_long,&mut terms);
+    let b = folded(grows,&mut terms);
+    let c = folded(too_low,&mut terms);
+    assert a == 0 && b == 0 && c == 0;
+    // At most 4096 terms. The equation has three, the conjunction is one more.
+    let equation = ob_term::infix(EQ,one,one,&mut terms);
+    let rest = sized(4092,&mut terms);
+    let full = ob_term::infix(AND,rest,equation,&mut terms);
+    let done = ob_term::infix(AND,rest,yes,&mut terms);
+    let d = folded(full,&mut terms);
+    assert d == done;
+    let more = sized(4093,&mut terms);
+    let over = ob_term::infix(AND,more,equation,&mut terms);
+    let e = folded(over,&mut terms);
+    assert e == 0;
+    // At most 128 levels. The numbers of the equation are one level below it.
+    let mut deep = equation;
+    for i in 0usize..126 { deep = ob_term::mk1(NOT,deep,&mut terms); }
+    let f = folded(deep,&mut terms);
+    assert f != 0;
+    let deeper = ob_term::mk1(NOT,deep,&mut terms);
+    let h = folded(deeper,&mut terms);
+    assert h == 0;
+    Some(())
+}
+#[test]
+fn big_example_test() uses alloc { match big_example_cases() { Some(_) => {}, None => { assert false; }, } }
+
+// Each form that binds a name: a quantifier, a value, a proof or the content of an option.
+fn binding(form: u64, b: u64, body: u64, x: u64, y: u64, t: &mut Terms) -> u64 uses alloc {
+    let n = ob_term::leaf(ob_term::INT_C,&mut t);
+    let less = ob_term::infix(LT,x,y,&mut t);
+    if form == 0 { return ob_term::mk3(ob_term::FORALL,b,n,body,&mut t); }
+    if form == 1 { return ob_term::mk3(ob_term::EXISTS,b,n,body,&mut t); }
+    if form == 2 { return ob_term::mk4(ob_term::LET,b,n,x,body,&mut t); }
+    if form == 3 { return ob_term::mk4(ob_term::DITE,b,less,body,body,&mut t); }
+    if form == 4 { return ob_term::mk5(ob_term::CDITE,n,b,less,body,body,&mut t); }
+    let absent = ob_term::leaf(ob_term::P_NONE,&mut t);
+    let some = ob_term::mk1(ob_term::P_SOME,b+1,&mut t);
+    let arms = [y, absent, x, some, body];
+    ob_term::mk(ob_term::MATCH,&arms,&mut t)
+}
+fn binding_cases() -> Option<()> uses alloc {
+    let mut terms = ob_term::new_terms()?;
+    let n = ob_term::leaf(ob_term::INT_C,&mut terms);
+    let own = ob_term::binder(b"x",&mut terms);
+    let other = ob_term::binder(b"y",&mut terms);
+    let x = ob_term::var(own,&mut terms);
+    let y = ob_term::var(other,&mut terms);
+    for form in 0u64..6 {
+        let same = ob_term::eq(x,y,&mut terms);
+        let mut g = new_goal(binding(form,own,same,x,y,&mut terms));
+        add_binder(&mut g,own,n,PLAIN);
+        assert np_goal::repeats_identity(&g,&terms);
+        np_goal::separate_identities(&mut g,&mut terms);
+        assert !np_goal::repeats_identity(&g,&terms);
+        let c = g.claim;
+        let fresh = if form == 4 { arg(&terms,c,1) } else if form == 5 { arg(&terms,arg(&terms,c,3),0)-1 } else { arg(&terms,c,0) };
+        assert fresh != own;
+        // Occurrences outside the scope of the binder still name the variable of the goal.
+        let v = ob_term::var(fresh,&mut terms);
+        let moved = ob_term::eq(v,y,&mut terms);
+        assert c == binding(form,fresh,moved,x,y,&mut terms);
+    }
+    Some(())
+}
+#[test]
+fn binding_test() uses alloc { match binding_cases() { Some(_) => {}, None => { assert false; }, } }
 
 fn main() uses alloc,env,fs,io {
     match run() {

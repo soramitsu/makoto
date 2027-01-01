@@ -68,7 +68,9 @@ fi
 
 # The recorded calls. Each runs with the usual limits, with exactly the steps
 # that it needs, with one step less and with one frame. The checker calls a
-# function only for a product that its short sums cannot hold.
+# function only for a product that its short sums cannot hold. That function
+# calls another one, so such a call is refused with two frames and accepted
+# with three.
 if [[ -z ${KERNEL_CASES:-} ]]; then
     build_kernel_tool kernel_cases
     KERNEL_CASES=$work/kernel_cases/target/debug/kernel_cases
@@ -104,8 +106,14 @@ awk 'NR % 2' "$work/cases" | paste -d '\t' - "$here/kernel_cases/fixture/respons
             print call "/" ($5-1) "/-" > calls
             print "2 2 " $5 " 0" > expected
             print call "/-/1" > calls
-            if (nested($1, $2, $3)) { deep++; print "2 3" > expected }
-            else print verdict " 0 " $5 " 0" > expected
+            if (nested($1, $2, $3)) {
+                deep++
+                print "2 3" > expected
+                print call "/-/2" > calls
+                print "2 3" > expected
+                print call "/-/3" > calls
+            }
+            print verdict " 0 " $5 " 0" > expected
         }
         # Both kinds have to occur.
         END { exit NR != 5 || !deep || deep == NR }'
@@ -123,8 +131,13 @@ for ((copy=1; copy<=7; copy++)); do
     fi
 done
 answer "$VERDICT_LIMITS" 0 > "$work/limits.observed"
-# Both changed tests show: five exact step counts and each nested call.
-[[ $(diff "$work/expected" "$work/limits.observed" | grep -c '^<') == $((5 + $(grep -cx '2 3' "$work/expected"))) ]] || exit 1
+# Both changed tests show: five exact step counts and each call that needs
+# one frame more than it gets.
+shown=$(diff "$work/expected" "$work/limits.observed" | grep -c '^<' || true)
+[[ $shown == $((5 + $(grep -c '/2$' "$work/calls"))) ]] || {
+    echo "The changed limit tests show in $shown answers" >&2
+    exit 1
+}
 # Any other program is refused before it runs.
 sed 's/"add_product"/"add_produce"/' "$work/arithmetic.core" > "$work/other.core"
 if cmp -s "$work/arithmetic.core" "$work/other.core" ||

@@ -47,6 +47,39 @@ causes rejection. The previous Python loader retained the last value.
 The regression in [the binding controls](src/bindings.mkt) checks this
 with conflicting `status` fields.
 
+[certificate_writer.sh](../certificate_writer.sh) covers the writer and the
+decoder for every certificate. Its [lift](../certificate_writer) reads the
+Makoto functions of `np_cert` and of its helpers, refuses every form that it
+does not know, and prints them as functions of the
+[model machine](../WriterMachine.lean). The script compares the result with
+[the writer](../CertificateWriterSource.lean) and
+[the decoder](../CertificateReaderSource.lean).
+
+* [CertificateWriter.lean](../CertificateWriter.lean) proves that the lifted
+  writer prints the canonical bytes of the independent encoder for every
+  typed certificate. A vector of the record has fewer than 2^64 entries, every
+  reservation succeeds, and a number has at most 20 digits. A refused
+  reservation ends the program at the assertion behind it.
+* [CertificateReader.lean](../CertificateReader.lean) proves that every record
+  that the lifted decoder accepts is the record of one typed certificate.
+  `np_check` also compares the bytes with the writer's output. So bytes that
+  pass both are the canonical form of that certificate, and the independent
+  reader reads the same certificate from them.
+
+The decoder theorem takes two properties of `cert_json::parse` as hypotheses,
+`Parsed.texts` and `Parsed.keys`: the strings of a document in valid UTF-8
+are valid UTF-8, and an object has no repeated key. They come from reading
+the source and are not proved. The script tests them on `np_cert::decode`
+alone. It accepts five of the [15 texts](../certificate_writer/texts.tsv) and
+refuses five with a repeated key and five with a string that is not UTF-8.
+[Three changed copies](../certificate_writer/parsing.tsv), each without one of
+the checks, must answer differently for exactly the named texts.
+
+The theorem does not say which bytes the decoder accepts. The wire controls
+above test that. With `--mutations` the script changes one
+place of the Makoto source at a time. The lift must refuse the change, or the
+proof must fail.
+
 Builds run in temporary packages by default. `KAMOTSU` selects the
 compiler. `EVIDENCE_SCHEMA`, `EVIDENCE_DECODER` and `EVIDENCE_WIRE` select
 prebuilt matching executables. These checks cover the supplied bytes,

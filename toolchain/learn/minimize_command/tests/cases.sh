@@ -4,6 +4,8 @@
 #   file NAME TEXT       write an input file. rows.json and good.json are not
 #                        compared, every other JSON file is a saved search
 #   forget NAME ...      remove saved searches
+#   within MEGABYTES go|say ...
+#                        the same, and fail when the peak is higher
 #   interrupted SIGNAL PROBES WORD ...
 #                        stop a search that saves and resume it
 # All files are relative to $work, which has a copy of every package.
@@ -453,8 +455,19 @@ part_table() {
         go ${shape}_1024 --item cost::${shape}_1024 --minimize --probes 256 --at-most $floor
         say ${shape}_16384 --item cost::${shape}_16384 --minimize --probes 256 --at-most $floor
     done
-    say endless --item cost::endless --minimize --probes 64
     say needle --item cost::needle --minimize --probes 256 --at-most $floor
+}
+
+# The memory of a search. A compiled program keeps every long integer until it
+# ends, so the peak grows with the calls. Before lmin_wide.mkt the first needed
+# more than 1.5 GB, and 256 such calls about 13 GB. The second has numbers of
+# 200 bits and every call that --probes allows. They needed 104 and 53 MB when
+# the limits were set. The rest is room for a build with sanitizers.
+part_memory() {
+    P=search
+    within 600 say endless --item cost::endless --minimize --probes 64
+    bound=1606938044258990275541962092341162602522202993782792835301376
+    within 400 say needle --item cost::needle --minimize --probes 1024 --bounds "[[\"-$bound\",\"$bound\"]]"
 }
 
 # A search that is killed while it saves. interrupted, a word of check.sh, stops the

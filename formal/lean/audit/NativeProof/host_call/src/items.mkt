@@ -7,12 +7,21 @@ use std::bytes::equal;
 use std::rust_tokens::scan;
 use std::utf8::valid;
 
+// The length after a push, for the contracts below.
+lemma word_length(xs: Seq<u64>, x: u64)
+    ensures xs.push(x).len() == xs.len()+1
+{}
+lemma text_length(xs: Seq<Vec<u8>>, x: Vec<u8>)
+    ensures xs.push(x).len() == xs.len()+1
+{}
+
 // The start and the end of every token.
-pub fn split(text: &[u8]) -> Option<Vec<u64>> uses alloc {
+pub fn split(text: &[u8]) -> Option<Vec<u64>> {
     if !valid(&text) { return None; }
     let mut out: Vec<u64> = vec_new();
     let mut p = 0usize;
     while p < text.len()
+        invariant p <= text.len() && out.len() <= 2*p
         decreases text.len()-p
     {
         let s = scan(&text,p)?;
@@ -21,9 +30,11 @@ pub fn split(text: &[u8]) -> Option<Vec<u64>> uses alloc {
         p = s.next;
         let first = vec_try_reserve(&mut out,1);
         if !first { return None; }
+        proof { word_length(out@,s.start as u64); }
         vec_push(&mut out,s.start as u64);
         let second = vec_try_reserve(&mut out,1);
         if !second { return None; }
+        proof { word_length(out@,s.end as u64); }
         vec_push(&mut out,s.end as u64);
     }
     Some(out)
@@ -53,11 +64,6 @@ fn stands(text: &[u8], t: &[u64], i: usize, part: &[u8], u: &[u64]) -> bool {
     true
 }
 
-pub struct Range {
-    pub first: usize,
-    pub last: usize,
-}
-
 // The only function, constant or structure with a name. What follows it has
 // to start another item, so that no part of it is left out.
 pub fn range(text: &[u8], t: &[u64], name: &[u8]) -> Option<Range> {
@@ -78,7 +84,9 @@ pub fn range(text: &[u8], t: &[u64], name: &[u8]) -> Option<Range> {
     let constant = is(&text,&t,hit,b"const");
     let mut depth = 0usize;
     let mut last = 0usize;
-    for i in hit+2..n {
+    for i in hit+2..n
+        invariant last == 0
+    {
         if opens(&text,&t,i) {
             if depth >= n { return None; }
             depth += 1;
@@ -122,12 +130,14 @@ fn put(out: &mut Vec<u8>, text: &[u8], t: &[u64], from: usize, to: usize) -> Opt
 fn first_byte(s: &[u8]) -> u8 { if s.len() == 0 { 0 } else { s[0] } }
 
 // How often the tokens of a pattern stand in the text.
-pub fn count(text: &[u8], t: &[u64], pattern: &[u8]) -> Option<u64> uses alloc {
+pub fn count(text: &[u8], t: &[u64], pattern: &[u8]) -> Option<u64> {
     let wanted = split(&pattern)?;
     if wanted.len() == 0 || pattern.len() == 0 { return None; }
     let start = pattern[0];
     let mut seen = 0u64;
-    for i in 0usize..t.len()/2 {
+    for i in 0usize..t.len()/2
+        invariant seen <= i as u64
+    {
         let a = t[2*i] as usize;
         if a >= text.len() || seen == 18446744073709551615 { return None; }
         if text[a] == start && stands(&text,&t,i,&pattern,&wanted) { seen += 1; }
@@ -137,10 +147,12 @@ pub fn count(text: &[u8], t: &[u64], pattern: &[u8]) -> Option<u64> uses alloc {
 
 // Every lift is a prefix and a suffix with the lifted tokens between them.
 // The captures of lift k are appended to `found` with k in `which`.
-pub fn reduce(text: &[u8], t: &[u64], r: &Range, lifts: &[Vec<u8>], which: &mut Vec<u64>, found: &mut Vec<Vec<u8>>) -> Option<Vec<u8>> uses alloc {
+pub fn reduce(text: &[u8], t: &[u64], r: &Range, lifts: &[Vec<u8>], which: &mut Vec<u64>, found: &mut Vec<Vec<u8>>) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = vec_new();
     let mut i = r.first;
     while i < r.last
+        invariant which.len()+old(found).len() == found.len()+old(which).len()
+        invariant r.first <= i && (r.first < r.last || out.len() == 0)
         decreases r.last-i
     {
         if i >= t.len()/2 { return None; }
@@ -148,7 +160,9 @@ pub fn reduce(text: &[u8], t: &[u64], r: &Range, lifts: &[Vec<u8>], which: &mut 
         if a >= text.len() { return None; }
         let start = text[a];
         let mut next = i;
-        for k in 0usize..lifts.len()/2 {
+        for k in 0usize..lifts.len()/2
+            invariant which.len()+old(found).len() == found.len()+old(which).len()
+        {
             // Most tokens start no lift, and splitting a prefix takes time.
             if first_byte(&lifts[2*k]) != start { continue; }
             let head = split(&lifts[2*k])?;
@@ -180,6 +194,7 @@ pub fn reduce(text: &[u8], t: &[u64], r: &Range, lifts: &[Vec<u8>], which: &mut 
             let a = vec_try_reserve(&mut which,1);
             let b = vec_try_reserve(&mut found,1);
             if !a || !b { return None; }
+            proof { word_length(which@,k as u64); text_length(found@,value); }
             vec_push(&mut which,k as u64);
             vec_push(&mut found,value);
             next = end;

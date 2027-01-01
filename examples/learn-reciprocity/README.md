@@ -59,6 +59,16 @@ command has no dependency on an archive.
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
 ```
 
+To check the complete proof once and save its replay input, choose a
+new output path and run
+
+```sh
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory-book proof.hol
+```
+
+This mode checks the generated definitions, derivations and required
+conclusions. Use `metatheory` for the unit tests and refusal suite.
+
 The smaller [dependent kernel](../../toolchain/reciprocity/kernel.mkt)
 runs these checks with no proof archive.
 

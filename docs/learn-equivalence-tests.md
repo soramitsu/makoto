@@ -1,5 +1,7 @@
 # Learn equivalence test coverage
 
+The Rust paths and test names in this map are historical identifiers.
+
 The first test checks the generated Lean source directly. The other 23
 entries cover the Core equivalence engine. OPEN means a Makoto replacement
 still needs to exercise the specified behavior. The [command](learn-command-tests.md),

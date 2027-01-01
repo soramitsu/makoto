@@ -559,6 +559,38 @@ the continuation property from that run. [ZrPosted](../toolchain/reciprocity/met
 connects the computed fields to the old link, eight pushes and bucket
 write. [ZrProject](../toolchain/reciprocity/meta/invert-zr-op.goal)
 recovers the constructor path with the original heap and result.
+[ZsLoop](../toolchain/reciprocity/meta/invert-zs-loop.goal)
+extracts a finite hit or miss path from a successful loop execution.
+[ZsProject](../toolchain/reciprocity/meta/invert-zs-node.goal)
+recovers the full constructor path, starting at the debit and hash.
+[ZsExecute](../toolchain/reciprocity/meta/invert-zs-execute.goal)
+gives the converse. [ZsSound](../toolchain/reciprocity/meta/invert-zs-sound.goal)
+uses those runs for the input history and covered synthesis calls.
+The `reserve` projection in [nodestore.mkt](../toolchain/reciprocity/nodestore.mkt)
+checks the generated slot helper and call site.
+[ZtHalf](../toolchain/reciprocity/meta/invert-zt-half.goal) derives
+the doubling bound from division by two.
+[ZtReserved](../toolchain/reciprocity/meta/invert-zt-reserve.goal)
+derives the exact capacity choice, reuse or allocation transition and
+room for eight pushes. [ZtSound](../toolchain/reciprocity/meta/invert-zt-sound.goal)
+incorporates that projection throughout the same supported paths.
+[ZuModel](../toolchain/reciprocity/meta/invert-zu-model.goal)
+constructs a logical heap for an allocator result, given identity
+or disjointness of the slices, the base and separation laws and
+preservation of the initialized data and other live words.
+[ZuReserved](../toolchain/reciprocity/meta/invert-zu-reserve.goal)
+retains the physical continuation through reserve.
+[ZuAppend](../toolchain/reciprocity/meta/invert-zu-append.goal)
+extends the agreement through all eight pushes of a fixed row.
+[ZvNode](../toolchain/reciprocity/meta/invert-zv-node.goal) extends
+this to a projected constructor, including lookup, checked metadata,
+the saved bucket link and publication. It recovers a logical call
+with the observed result and budget. [ZvHistory](../toolchain/reciprocity/meta/invert-zv-history.goal)
+proves that every heap reachable in the physical model has a related
+heap in the logical history. Both histories start with the same
+initialization. The induction covers cache writes, counter increments
+and constructor calls. It assumes view locality, allocator observations,
+the allocation schedule and separation on logical histories.
 
 [LzSound](../toolchain/reciprocity/meta/invert-l-sound.goal) covers
 the projected closing call and PI construction in lambda synthesis.
@@ -615,16 +647,24 @@ quotation laws `LzFree` and `MzRead` from production operations.
 Derive APP syntax and tag separation from
 the concrete rows. Extend the synthesis induction beyond
 hits and APP misses, and build its tree from production execution.
-Derive the constructor's finite paths and metadata commands from
-the generated operations. Connect the cutoff, capacity choice,
-post-call vector fields and copied prefix to actual allocation.
+Derive the constructor's projected loop, reserve helper and metadata
+commands from the generated operations. Connect the cutoff, word
+limit, post-call fields and copied prefix to actual allocation.
+Prove the incoming length is at most the word limit before projecting
+unsigned subtraction. Establish bucket separation through the entire
+returned capacity and agreement with the allocation schedule.
+Establish the address, copy and frame conditions of `ZuModel` from
+the allocator. Prove that the decoder only observes initialized
+data and the designated live cells. Extend the relation in
+`ZvHistory` through recursive replacement, head reduction,
+comparison and synthesis, preserving returned words and budgets.
 Construct the input history and the recursive call tree from a single
 execution. Supply the runs of `ZrPush` for the inserted rows, prove
 the allocator's disjointness and supply the row-count function,
 addresses and capacities for the same execution.
 Prove the published layout and initial cache coherence.
 Establish the word round trip, tag and sentinel interpretations,
-and the decoder-dependent premises of `ZrSound`. Cover longer spines,
+and the decoder-dependent premises of `ZtSound`. Cover longer spines,
 successor, projections, eliminators and natural recursion in `head`.
 Connect executed reads to the same vector throughout
 registration and command processing. Connect the production C
@@ -645,6 +685,8 @@ transitions, archive primitives and indexed family obligations also
 require implementation proofs before acceptance alone can imply soundness.
 
 ```sh
+# Single replay to a new file, followed by the full test commands
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory-book proof.hol
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
 SANITIZE=1 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh dependent
@@ -653,7 +695,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ```
 
-Normal and sanitizer replay each checked 3,750 theorems with 2,560
+Normal and sanitizer replay each checked 3,813 theorems with 2,623
 required conclusions. The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 lists the staged runs.
 The first six covered 474 controls through `NvStable`. The next six added
@@ -759,8 +801,12 @@ added 15 edits and six changed conclusions. The physical writes added
 The maximum and descriptor proofs added 39 proof edits and 17 changed
 conclusions. Constructor histories added 46 proof edits and 18 changed
 conclusions. The recursive constructor paths added 25 proof edits
-and six changed conclusions. Counting each case once gives a staged total of 3,890
-per build.
+and six changed conclusions. The metadata execution proofs added
+49 edits and 13 changed conclusions. The bucket loop added 47 edits
+and 24 changed conclusions. Slot reservation added 30 edits, 13
+changed conclusions and 14 generated C cases. The logical copy and
+push proofs added 36 edits and 13 changed conclusions. Counting each
+case once gives a staged total of 4,129 per build.
 The independent checker exhausted its budget on the 2,844-theorem
 input. Enlarging its term table reduced collision scans while
 preserving the fuel, depth and node limits. Both rebuilt checkers
@@ -848,6 +894,23 @@ The recursive constructor book used 185,469,507 units on 6,484,614
 bytes. Both builds and a separate ordinary build accepted it. The
 two builds agreed on 31 new refusals in five checked dependency
 groups and rejected reversed membership at `ZqSound` on the full input.
+The metadata execution book used 187,153,425 units on 6,543,182
+bytes. Both builds and a separate ordinary build accepted it.
+The two builds agreed on 62 new refusals in five checked dependency
+groups and rejected reversed membership at `ZrSound` on the full input.
+Both also replayed the expanded row and publication expressions
+on the same 60 derivations as the factored check.
+The lookup and slot reservation book used 192,630,971 units on
+6,653,924 bytes. The ordinary, sanitizer and separate ordinary
+builds accepted all conclusions. The two builds agreed on the
+114 proof and goal refusals in ten checked dependency groups and
+14 reader refusals on changed C.
+The live data extension used 192,798,507 units on 6,680,886 bytes.
+All three builds accepted it and rejected the changed final heap
+at `ZuAppend`. Ordinary and sanitizer builds matched on the 49
+additional refusals in five dependency groups. The previously
+rebuilt 3,800-theorem derivations and goals matched the respective
+prefixes of the final book byte for byte.
 The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 gives the comparison on the same input and the scope of staged tests.
 Both dependent builds verified
@@ -28085,7 +28148,7 @@ python3 -B "$study/rs16/check.py" --sanitize --controls \
 count multiplication and exact rendering with an untouched suffix.
 Cancellation at scale 28 exposed 34 undecided checks when the model
 recomputed each quotient byte. Carrying the remainder through one pass
-keeps all 12 [stress cases](../libraries/studies/host-callers/diagnostics/quantity.rs)
+keeps all 12 [stress cases](../libraries/studies/host-callers/diagnostics/quantity.mkt)
 within default limits. All 919,663 checks held. The decimal comparison
 matched 6,709 input spans and 4,472 writes. Fourteen configuration edits
 reopened exactly 17 obligations.
@@ -30323,7 +30386,7 @@ and on a stream containing an empty line, NUL, 0xff and a trailing byte.
 The temporary key tests the protocol and conveys no human approval.
 
 The [handler audit](../formal/lean/audit/NativeProof/echo_core.sh)
-compares the canonical [observed Core](../formal/lean/audit/NativeProof/echo_core.rs)
+compares the canonical [observed Core](../formal/lean/audit/NativeProof/echo_audit/run.sh)
 and executable digests to the verified release. Its bounded evaluator follows
 the handler, line framer, send loop, buffer shift and statistics callback.
 It calls the production TCP runtime, requires close before the completion
@@ -30335,8 +30398,9 @@ test compares output, without inferring the binary's internal call
 boundaries or modeling the scheduler.
 
 From `formal/lean` after building the audit modules, supply the paths from a
-successful independent verification. The script builds its own observer
-unless given `--observer PATH` from the same compiler checkout.
+successful independent verification. The script prints the Core with
+`makotoc emit-core`. Set `KAMOTSU` and `MAKOTOC` to choose the programs. The
+`net` package of `examples/0.2` has to lie beside the copied `echo`.
 
 ```sh
 lake env bash audit/NativeProof/echo_core.sh --package "$WORK/echo" \

@@ -57,6 +57,11 @@ check 2 samples list programs
 echo "$stored/t.rs" >other
 cp "$stored/t.txt" "$stored/t.rs"
 check 2 samples other programs
+mkdir -p formal/search/goal_checks
+cp "$here/rare_goals.mkt" formal/search/goal_checks/
+echo formal/search/goal_checks/rare_goals.mkt >list
+check 0 samples list programs
+cmp "$here/rare_goals.mkt" programs/target-rare.mkt
 
 # The compiler of a control run gives the two marker functions their bodies.
 cat >marks.c <<'TEXT'

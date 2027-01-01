@@ -1,0 +1,64 @@
+/// The start and the end of every token of a UTF-8 source, in order.
+/// Comments and white space have no token. Fail on invalid text, on an
+/// unfinished literal or comment, and when memory is refused.
+pub fn split(text: &[u8]) -> Option<Vec<u64>>
+    uses alloc
+    ensures match result { Some(t) => t.len() <= 2*text.len(), None => true, };
+
+example split(b"fn f") == Some([0,2,3,4]);
+example split(b"// fn") == Some([]);
+example split(b"/* fn") == None;
+example split(b"\xff") == None;
+example split(b"") != Some([0,0]);
+
+/// Whether token i is exactly this word. Past the last token it is not.
+pub fn is(text: &[u8], t: &[u64], i: usize, word: &[u8]) -> bool
+    ensures result ==> i < t.len()/2 && word.len() <= text.len();
+
+example is(b"fn f",[0,2,3,4],1,b"f") == true;
+example is(b"fn f",[0,2,3,4],0,b"f") == false;
+example is(b"fn f",[0,2,3,4],2,b"") != true;
+example is(b"fn f",[2,0,3,4],0,b"") == false;
+example is(b"fn f",[0,2,3,4],0,b"fn") == true;
+
+/// The tokens first to last-1 of one item.
+pub struct Range {
+    pub first: usize,
+    pub last: usize,
+}
+
+/// The only function, constant or structure with a name, with the `pub`
+/// before it. Another item or the end of the source has to follow it, so
+/// that no part of it is left out.
+pub fn range(text: &[u8], t: &[u64], name: &[u8]) -> Option<Range>
+    ensures match result { Some(r) => r.first < r.last && r.last <= t.len()/2, None => true, };
+
+example range(b"fn f() {} fn g() {}",[0,2,3,4,4,5,5,6,7,8,8,9,10,12,13,14,14,15,15,16,17,18,18,19],b"g") == Some(Range { first:6, last:12 });
+example range(b"fn f() {} fn g() {}",[0,2,3,4,4,5,5,6,7,8,8,9,10,12,13,14,14,15,15,16,17,18,18,19],b"h") == None;
+example range(b"fn f() {} x",[0,2,3,4,4,5,5,6,7,8,8,9,10,11],b"f") == None;
+example range(b"fn f() {} fn g() {}",[0,2,3,4,4,5,5,6,7,8,8,9,10,12,13,14,14,15,15,16,17,18,18,19],b"f") != Some(Range { first:6, last:6 });
+
+/// How often the tokens of a pattern stand in the text. A pattern without
+/// a token is refused.
+pub fn count(text: &[u8], t: &[u64], pattern: &[u8]) -> Option<u64>
+    uses alloc
+    ensures match result { Some(n) => pattern.len() > 0 && n <= t.len() as u64, None => true, };
+
+example count(b"a b a  b",[0,1,2,3,4,5,7,8],b"a b") == Some(2);
+example count(b"a b a  b",[0,1,2,3,4,5,7,8],b"b b") == Some(0);
+example count(b"a b",[0,1,2,3],b"") == None;
+example count(b"a b",[0,1,2,3],b"") != Some(0);
+
+/// The tokens of an item, separated by single spaces, with @ for every
+/// lifted expression. Every lift is a prefix and a suffix with the lifted
+/// tokens between them. The expression taken out for lift k is appended to
+/// `found` and k to `which`, so both lists grow alike.
+pub fn reduce(text: &[u8], t: &[u64], r: &Range, lifts: &[Vec<u8>], which: &mut Vec<u64>, found: &mut Vec<Vec<u8>>) -> Option<Vec<u8>>
+    uses alloc
+    ensures which.len()+old(found).len() == found.len()+old(which).len()
+    ensures match result { Some(out) => r.first < r.last || out.len() == 0, None => true, };
+
+example reduce(b"a (b+c) d",[0,1,2,3,3,4,4,5,5,6,6,7,8,9],Range { first:0, last:7 },[[40],[41]],[] => [0],[] => [[98,32,43,32,99]]) == Some([97,32,40,32,64,32,41,32,100]);
+example reduce(b"a b",[0,1,2,3],Range { first:0, last:2 },[],[] => [],[] => []) == Some([97,32,98]);
+example reduce(b"a b",[0,1,2,3],Range { first:0, last:2 },[[97],[98]],[] => [],[] => []) == None;
+example reduce(b"a b",[0,1,2,3],Range { first:0, last:2 },[],[] => [0],[] => []) != Some([97,32,98]);

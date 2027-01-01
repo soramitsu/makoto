@@ -55,20 +55,60 @@ for name in CertificateWriterSource CertificateReaderSource; do
     else cmp "$here/$name.lean" "$work/control/$name.lean"; fi
 done
 echo "The models of the certificate writer and decoder are the lifted source."
+
+# The decoder theorem takes from cert_json::parse that the strings of a
+# document in valid UTF-8 are valid UTF-8, and that no key is repeated. Here
+# np_cert::decode alone must refuse the texts that break this. In a text @ is
+# a digest. Three changed copies must give another answer for exactly the
+# named texts.
+# answers PROGRAM: NAME ANSWER for every text.
+answers() {
+    local name text answer
+    while IFS=$'\t' read -r name _ text; do
+        answer=$("$1" "$work/texts/$name") || return 1
+        echo "$name $answer"
+    done < "$here/certificate_writer/texts.tsv"
+}
+digest=\"sha256:$(printf '%064d' 7)\"
+mkdir "$work/texts"
+while IFS=$'\t' read -r name _ text; do
+    printf '%b' "${text//@/$digest}" > "$work/texts/$name"
+done < "$here/certificate_writer/texts.tsv"
+production_observer certificate_reading CERTIFICATE_READING
+answers "$CERTIFICATE_READING" > "$work/answers"
+[[ $(wc -l < "$work/answers") -eq 15 ]] || { echo "did not read 15 texts" >&2; exit 1; }
+awk -F '\t' '{ print $1, $2 }' "$here/certificate_writer/texts.tsv" | diff - "$work/answers"
+count=0
+while IFS=$'\t' read -r name file before after texts <&3; do
+    module=${file##*/}
+    mkdir "$work/parse_$name"
+    production_change "$root/toolchain/$file" "$before" "$after" > "$work/parse_$name/$module"
+    reading=
+    production_observer certificate_reading reading "${module%.mkt}=$work/parse_$name/${module%.mkt}"
+    answers "$reading" > "$work/changed"
+    { diff "$work/answers" "$work/changed" || [[ $? = 1 ]]; } | sed -n 's/^> \([a-z_]*\) .*/\1/p' > "$work/found"
+    printf '%s\n' $texts | diff - "$work/found" || { echo "The changed parser gives other answers: $name" >&2; exit 1; }
+    count=$((count + 1))
+done 3< "$here/certificate_writer/parsing.tsv"
+[[ $count = 3 ]] || { echo "ran $count of 3 changed parsers" >&2; exit 1; }
+echo "The decoder gave the expected answer for 15 texts, and 3 changed copies differed on the named ones."
 (( mutations )) || exit 0
 
 # check DIR MODULE...: the modules in this order, where DIR has the lifted
-# ones. A module is looked up in one root, so all others are linked there.
+# ones. Lean takes a source only from below its working directory and looks
+# all modules up in one root, so the other modules are linked there.
 check() {
     local dir=$1 output=$1/root/audit/NativeProof name file
     shift
     for name in "$@"; do
         file=$here/$name.lean
         [[ $name != *Source ]] || file=$dir/$name.lean
-        (cd "$root/formal/lean" && lake env env "LEAN_PATH=$dir/root:$modules" \
-            lean -DwarningAsError=true -o "$output/$name.olean" "$file") > "$dir/log" 2>&1 || { echo "$name" > "$dir/failed"; return 1; }
+        cp "$file" "$output/$name.lean" || return 1
+        (cd "$dir/root" && LEAN_PATH=$dir/root:$modules "$lean" -DwarningAsError=true \
+            -o "$output/$name.olean" "audit/NativeProof/$name.lean") > "$dir/log" 2>&1 || { echo "$name" > "$dir/failed"; return 1; }
     done
 }
+lean=$(cd "$root/formal/lean" && lake env which lean)
 writer=(CertificateWriterSource WriterText WriterNumber WriterNames)
 mkdir -p "$work/control/root/audit/NativeProof"
 for file in "$modules"/audit/NativeProof/*.olean*; do

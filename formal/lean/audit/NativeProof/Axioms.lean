@@ -156,6 +156,7 @@ import audit.NativeProof.IntervalRead
 import audit.NativeProof.IntervalVerdict
 import audit.NativeProof.FrameFootprint
 import audit.NativeProof.Polynomial
+import audit.NativeProof.CertificateReader
 
 run_cmd
   checkNativeProofAxioms `NativeProof.AssumptionLedger.ghost_exact
@@ -964,3 +965,13 @@ run_cmd
   checkNativeProofAxioms `NativeProof.GuardedSplice.subrange_slice
   checkNativeProofAxioms `NativeProof.GuardedSplice.h3
   checkNativeProofAxioms `NativeProof.GuardedSplice.outside
+  checkNativeProofAxioms `NativeProof.WriterText.quoted_bytes
+  checkNativeProofAxioms `NativeProof.WriterNumber.number_eq
+  checkNativeProofAxioms `NativeProof.CertificateWriter.quoted_eq
+  checkNativeProofAxioms `NativeProof.CertificateWriter.numbers_eq
+  checkNativeProofAxioms `NativeProof.CertificateWriter.translation_eq
+  checkNativeProofAxioms `NativeProof.CertificateWriter.step_eq
+  checkNativeProofAxioms `NativeProof.CertificateWriter.encode_eq
+  checkNativeProofAxioms `NativeProof.CertificateWriter.canonical_bytes
+  checkNativeProofAxioms `NativeProof.CertificateReader.decoded
+  checkNativeProofAxioms `NativeProof.CertificateReader.accepted

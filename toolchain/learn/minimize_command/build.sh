@@ -67,7 +67,7 @@ take toolchain/learn/real real -e ''
 # search that call it may save what it returned.
 search='s/uses alloc, time, io \{/uses alloc, time, io, fs, rand, net {/'
 advice='/^pub fn (predict|estimate_row|consult)\(/s/uses alloc \{/uses alloc, net {/'
-for m in quotient curve line index pool candidates exact observations model posix journal solve; do
+for m in quotient curve line index pool candidates exact observations model checkpoint posix journal solve; do
     take "toolchain/learn/big/$m" "$m" -e ''
 done
 # These three leave a copy of a long integer for every word of it, and a
@@ -75,35 +75,12 @@ done
 replace domain 'pub fn bits(x: BigInt) -> usize {' 'lmin_wide::bits(x)'
 replace recorder 'fn wide(out: &mut Writer, value: BigInt) -> Option<()> uses alloc {' 'lmin_wide::decimal(&mut out,value)'
 replace saved 'pub fn decimal(digits: &[u8]) -> Option<BigInt> uses alloc {' 'lmin_wide::parse(&digits)'
-# A new file has the permissions that the process gives new files, as every
-# other output of the package command. An existing file keeps its own.
-take toolchain/learn/big/checkpoint checkpoint -e 's/return Some(384u64);/return Some(438u64);/'
-[ "$(grep -c 'return Some(438u64);' "$tmp/checkpoint.mkt")" = 1 ] || { echo "build.sh: toolchain/learn/big/checkpoint.mkt has changed" >&2; exit 1; }
 take toolchain/learn/big/fixed fixed -E -e 's/uses alloc, time, io \{/uses alloc, time, io, net {/'
 for m in newton planes motion wander joint run; do take "toolchain/learn/big/$m" "$m" -E -e "$search" -e "$advice"; done
 take "$here/lmin_score" score -e ''
-# The session says only that a search has no result. The command has to tell
-# a file that could not be made from one that could not be completed, and has
-# to report the result before the second.
-# Each change is skipped when the module has it already.
-set --
-grep -q '^pub const UNSAVED' toolchain/learn/big/session.mkt || set -- -e 's/^pub struct Summary \{$/pub const UNSAVED: usize = 3;\
-pub const UNWRITABLE: usize = 4;\
-&/'
 take toolchain/learn/big/session session -E \
     -e 's/(uses alloc, time, io)(, fs, rand)? \{/\1\2, net {/' \
-    -e '/table: &score::Inputs, start:/s/uses alloc \{/uses alloc, net {/' \
-    -e 's/^    recording\((.*)\)\?;$/    if recording(\1) == None { issue.reason = UNWRITABLE; return None; }/' \
-    -e 's/^        begin\((.*)\)\?;$/        if begin(\1) == None { issue.reason = UNWRITABLE; return None; }/' \
-    -e 's/^    let written = journal::finish\((.*)\);$/    if !journal::finish(\1) { issue.reason = UNSAVED; }/' \
-    -e 's/^    if !written \|\| r\.calls == 0/    if r.calls == 0/' \
-    -e 's/^    if !journal::finish\((.*)\) \|\| c\.calls == 0/    if !journal::finish(\1) { issue.reason = UNSAVED; }\
-    if c.calls == 0/' "$@"
-if [ "$(grep -c 'issue.reason = UNWRITABLE' "$tmp/session.mkt")" != 2 ] || [ "$(grep -c 'issue.reason = UNSAVED' "$tmp/session.mkt")" != 2 ] \
-    || grep -q 'written ||' "$tmp/session.mkt"; then
-    echo "build.sh: toolchain/learn/big/session.mkt has changed" >&2
-    exit 1
-fi
+    -e '/table: &score::Inputs, start:/s/uses alloc \{/uses alloc, net {/'
 own=
 for m in wide channel options shape json rows encoded files trace worker report; do own="$own $here/lmin_$m"; done
 

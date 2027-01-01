@@ -37,7 +37,7 @@ take learn/hidden_graph/search hidden_search
 set --
 for name in base/diag syntax/syn_ast syntax/syn_check syntax/syn_codes syntax/syn_format syntax/syn_lex syntax/syn_parse syntax/syn_unicode \
     core/wire core/declarations core/execution core/specs image/image image/core_ids image/core_types \
-    learn/evaluate_command/leval_types learn/evaluate_command/leval_json learn/minimize_command/lmin_shape learn/package/lpkg_options learn/package/lpkg_body \
+    learn/evaluate_command/leval_types learn/evaluate_command/leval_json learn/minimize_command/lmin_wide learn/minimize_command/lmin_shape learn/package/lpkg_options learn/package/lpkg_body \
     learn/numeric_command/lnum_read learn/numeric_command/lnum_shape learn/numeric_command/lnum_dynamic \
     src/tokens src/lex learn/emissions learn/extrema/heap learn/readout learn/real learn/records/branches; do set -- "$@" "$root/toolchain/$name"; done
 for name in text number value json digest; do set -- "$@" "$root/toolchain/certify/cert_$name"; done

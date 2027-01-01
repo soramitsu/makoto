@@ -3,6 +3,7 @@
 // computes both bounds, writes eight words and publishes the old length.
 // Bucket mode projects the three inputs to the checked slot calculation.
 // Walk mode projects the short-circuit tests and checked link read.
+// Reserve mode projects the slot helper at the eight-word call site.
 mod prooflex;
 mod cpattern;
 use prooflex::Scan;
@@ -342,12 +343,33 @@ fn emit_probe(r: &Row) uses io {
     print_str(") (ZgGet data len max i Pk1 left) link))\n");
     print_str("      (CxIf (McWordEq p McZero) miss (CxGet data len i tag)))))))))\n");
 }
+// runtime and reserve check the helper and its arguments exactly.
+// In the success relation, reuse continues without a call to realloc.
+// grow receives the selected size and must witness a successful call.
+fn emit_reserve() uses io {
+    print_str("(def ZtSelect (-> BiI BiI BiI (-> BiI Prop) Prop)\n");
+    print_str("  (fn need BiI cap BiI limit BiI K (-> BiI Prop)\n");
+    print_str("    (Pi R Prop (-> (Pi half BiI\n");
+    print_str("      (-> (BiNat half) (ZcDiv limit Pk2 half)\n");
+    print_str("          (Or (And (BiLt half cap) (K need))\n");
+    print_str("              (And (BiLe cap half) (Pi U Prop (-> (Pi twice BiI\n");
+    print_str("                (-> (PdPlus cap cap twice)\n");
+    print_str("                    (Or (And (BiLt need twice) (K twice))\n");
+    print_str("                        (And (BiLe twice need) (K need))) U)) U)))) R)) R))))\n");
+    print_str("(def ZtReserve (-> BiI BiI BiI Prop (-> BiI Prop) Prop)\n");
+    print_str("  (fn a BiI cap BiI limit BiI reuse Prop grow (-> BiI Prop)\n");
+    print_str("    (Pi R Prop (-> (Pi room BiI need BiI\n");
+    print_str("      (-> (CxDiff limit a room) (BiLe IaEight room) (PdPlus a IaEight need)\n");
+    print_str("          (Or (And (BiLe need cap) reuse)\n");
+    print_str("              (And (BiLt cap need) (ZtSelect need cap limit grow))) R)) R))))\n");
+}
 fn main() -> u8 uses io, alloc, env {
     let mut option = [0u8;16];
     let len = os_arg(1,&mut option);
     let project = len == 6 && same(&option[0..6],b"bucket");
     let walk = len == 4 && same(&option[0..4],b"walk");
-    if (!project && !walk && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
+    let slots = len == 7 && same(&option[0..7],b"reserve");
+    if (!project && !walk && !slots && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -361,7 +383,7 @@ fn main() -> u8 uses io, alloc, env {
     let mut r = Row { pushes: [0usize;8], gate: [0usize;3], inputs: [0usize;3] };
     if read(&s,&mut r) == None { return 1; }
     // Only the operands emitted by the selected projection may vary.
-    if project || walk {
+    if project || walk || slots {
         for i in 0usize..5 { if r.pushes[i] != i { return 1; } }
         if r.pushes[5] != 6 || r.pushes[6] != 6 || r.pushes[7] != 5 { return 1; }
     }
@@ -372,7 +394,10 @@ fn main() -> u8 uses io, alloc, env {
         emit_input(b"ZcThird",r.inputs[2]);
     } else {
         for i in 0usize..3 { if r.inputs[i] != i { return 1; } }
-        if walk { emit_probe(&r); }
+        if slots {
+            for i in 0usize..3 { if r.gate[i] != i { return 1; } }
+            emit_reserve();
+        } else if walk { emit_probe(&r); }
         else { emit(&r); }
     }
     0

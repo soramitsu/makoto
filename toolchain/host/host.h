@@ -4,6 +4,7 @@
 #ifdef _WIN32
 #include "host_windows.h"
 #else
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/file.h>
@@ -17,6 +18,7 @@
 #include <mach-o/dyld.h>
 #endif
 #if defined(__linux__)
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE 1
@@ -59,8 +61,96 @@ static void tool_set(char **env, size_t *count, const char *entry) {
     env[(*count)++] = (char *)entry;
 }
 
-static void tool_child(char **argv, char **env, const char *cwd, const int *fd, int report) {
+static uint64_t tool_clock(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+
+// The started programs that are not collected yet. While there is one, a
+// signal that ends this program ends them first. This happens only for the
+// default action, so an ignored signal stays ignored here and there.
+static pid_t *children;
+static size_t child_count, child_room;
+static const int endings[3] = {SIGTERM, SIGHUP, SIGINT};
+static int ends_children[3];
+
+static void tool_default(int number) {
+    struct sigaction plain;
+    memset(&plain, 0, sizeof plain);
+    plain.sa_handler = SIG_DFL;
+    sigaction(number, &plain, NULL);
+}
+
+// The endings wait until the table and the handlers agree again.
+static void tool_hold(sigset_t *before) {
+    sigset_t set;
+    sigemptyset(&set);
+    for (int i = 0; i < 3; i++) sigaddset(&set, endings[i]);
+    sigprocmask(SIG_BLOCK, &set, before);
+}
+
+// A started program gets the same signal, so that one with this header passes
+// it on. One that is still there after five seconds is killed. Every call
+// here may be made in a handler, and the handler does not return.
+static void tool_end(int number) {
+    uint64_t start = tool_clock();
+    for (int sent = number; sent != SIGKILL;) {
+        size_t left = 0;
+        if (tool_clock() - start >= 5000) sent = SIGKILL;
+        for (size_t i = 0; i < child_count; i++) {
+            // The number of a collected program may belong to a stranger.
+            if (children[i] && waitpid(children[i], NULL, WNOHANG)) children[i] = 0;
+            if (!children[i]) continue;
+            if (sent) kill(children[i], sent);
+            left++;
+        }
+        if (!left) break;
+        if (sent != SIGKILL) { sent = 0; poll(NULL, 0, 5); }
+    }
+    tool_default(number);
+    raise(number);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, number);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    _exit(128 + number);
+}
+
+static void tool_watch(int on) {
+    for (int i = 0; i < 3; i++) {
+        struct sigaction now;
+        if (!on && ends_children[i]) tool_default(endings[i]);
+        ends_children[i] = on && !sigaction(endings[i], NULL, &now) && !(now.sa_flags & SA_SIGINFO) && now.sa_handler == SIG_DFL;
+        if (!ends_children[i]) continue;
+        memset(&now, 0, sizeof now);
+        now.sa_handler = tool_end;
+        sigemptyset(&now.sa_mask);
+        for (int k = 0; k < 3; k++) sigaddset(&now.sa_mask, endings[k]);
+        if (sigaction(endings[i], &now, NULL)) ends_children[i] = 0;
+    }
+}
+
+static void tool_collected(pid_t pid) {
+    sigset_t before;
+    tool_hold(&before);
+    for (size_t i = 0; i < child_count; i++)
+        if (children[i] == pid) { children[i] = children[--child_count]; break; }
+    if (!child_count) tool_watch(0);
+    sigprocmask(SIG_SETMASK, &before, NULL);
+}
+
+static void tool_child(char **argv, char **env, const char *cwd, const int *fd, int report, pid_t parent) {
     int error = 0;
+    // The handlers are for the programs of the parent.
+    for (int i = 0; i < 3; i++) if (ends_children[i]) tool_default(endings[i]);
+#if defined(__linux__)
+    // The parent can also be killed without notice. macOS has no such call.
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (getppid() != parent) _exit(127);
+#else
+    (void)parent;
+#endif
     // The three sources may already be numbers 0 to 2, so move them first.
     int moved[3];
     for (int i = 0; i < 3; i++) {
@@ -73,10 +163,7 @@ static void tool_child(char **argv, char **env, const char *cwd, const int *fd, 
     // tmpfile() does not set the close-on-exec flag.
     for (int i = 1; i < 128; i++)
         if (streams[i]) fcntl(fileno(streams[i]), F_SETFD, FD_CLOEXEC);
-    struct sigaction plain;
-    memset(&plain, 0, sizeof plain);
-    plain.sa_handler = SIG_DFL;
-    sigaction(SIGPIPE, &plain, NULL);
+    tool_default(SIGPIPE);
     sigset_t none;
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, NULL);
@@ -139,9 +226,22 @@ m_i64 HOST_SPAWN(m_slice request, m_i64 input, m_i64 output, m_i64 errors) {
     if (fflush(stdout) || pipe(pipefd)) { result = -errno; goto done; }
     fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
     fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
-    pid_t pid = fork();
-    if (pid < 0) { result = -errno; goto done; }
-    if (!pid) tool_child(argv, env, cwd, fd, pipefd[1]);
+    sigset_t before;
+    tool_hold(&before);
+    if (child_count == child_room) {
+        pid_t *more = realloc(children, (child_room * 2 + 8) * sizeof *more);
+        if (more) { children = more; child_room = child_room * 2 + 8; }
+    }
+    if (!child_count) tool_watch(1);
+    pid_t parent = getpid(), pid = -1;
+    errno = ENOMEM;
+    if (child_count < child_room) pid = fork();
+    if (!pid) tool_child(argv, env, cwd, fd, pipefd[1], parent);
+    if (pid < 0) result = -errno;
+    else children[child_count++] = pid;
+    if (!child_count) tool_watch(0);
+    sigprocmask(SIG_SETMASK, &before, NULL);
+    if (pid < 0) goto done;
     close(pipefd[1]);
     pipefd[1] = -1;
     int error = 0;
@@ -150,6 +250,7 @@ m_i64 HOST_SPAWN(m_slice request, m_i64 input, m_i64 output, m_i64 errors) {
     result = pid;
     if (got == (ssize_t)sizeof error) {
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        tool_collected(pid);
         result = error ? -error : -EIO;
     }
 done:
@@ -164,10 +265,11 @@ static m_i64 tool_status(int status) {
     return WIFSIGNALED(status) ? 256 + WTERMSIG(status) : -EIO;
 }
 
-static uint64_t tool_clock(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+// What waitpid said about one program, which is no longer in the table then.
+static m_i64 tool_waited(pid_t pid, pid_t got, int status) {
+    m_i64 result = got < 0 ? -errno : tool_status(status);
+    tool_collected(pid);
+    return result;
 }
 
 m_i64 HOST_WAIT(m_i64 pid, m_u64 timeout) {
@@ -176,13 +278,12 @@ m_i64 HOST_WAIT(m_i64 pid, m_u64 timeout) {
     pid_t got;
     if (timeout == UINT64_MAX) {
         do { got = waitpid((pid_t)pid, &status, 0); } while (got < 0 && errno == EINTR);
-        return got < 0 ? -errno : tool_status(status);
+        return tool_waited((pid_t)pid, got, status);
     }
     uint64_t start = tool_clock();
     for (long pause = 200000;; pause = pause < 10000000 ? pause * 2 : 20000000) {
         do { got = waitpid((pid_t)pid, &status, WNOHANG); } while (got < 0 && errno == EINTR);
-        if (got < 0) return -errno;
-        if (got) return tool_status(status);
+        if (got) return tool_waited((pid_t)pid, got, status);
         if (tool_clock() - start >= timeout) return -60000;
         struct timespec nap = {0, pause};
         nanosleep(&nap, NULL);
@@ -194,8 +295,7 @@ m_i64 HOST_STOP(m_i64 pid) {
     // An uncollected child keeps its number, so this cannot reach a stranger.
     int status;
     pid_t got = waitpid((pid_t)pid, &status, WNOHANG);
-    if (got < 0) return -errno;
-    if (got) return tool_status(status);
+    if (got) return tool_waited((pid_t)pid, got, status);
     if (kill((pid_t)pid, SIGKILL)) return -errno;
     return HOST_WAIT(pid, UINT64_MAX);
 }

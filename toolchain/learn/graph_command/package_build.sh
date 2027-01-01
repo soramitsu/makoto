@@ -62,7 +62,7 @@ add source-pinned/ed25519_dalek/src '' ed25519_dalek
 add source-pinned/curve25519_dalek/src '' edwards
 add source-pinned/ed25519/src '' ed25519
 add norito-pinned/sha2/src '' sha512
-add learn/minimize_command lmin_ shape json
+add learn/minimize_command lmin_ wide shape json
 add learn/numeric_command lnum_ read shape dynamic exact fit heads measure report rows text
 add src '' lex
 add learn '' emissions readout real

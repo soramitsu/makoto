@@ -2,7 +2,6 @@
 // them that could change a setting of the interpreter. After int_state::exec
 // has made it, only np_audited turns the contract checks off, and only the
 // reset between two calls clears the watched frame.
-use facts::Change;
 use facts::file;
 use items::is;
 use items::split;
@@ -23,10 +22,19 @@ fn known(list: &[Vec<u8>], name: &[u8]) -> bool {
     false
 }
 
-fn add(list: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+// The length after a push, for the contract of `add`.
+lemma text_length(xs: Seq<Vec<u8>>, x: Vec<u8>)
+    ensures xs.push(x).len() == xs.len()+1
+{}
+
+fn add(list: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => list.len() == old(list).len()+1, None => true, }
+{
     let own = copy(&name)?;
     let room = vec_try_reserve(&mut list,1);
     if !room { return None; }
+    proof { text_length(list@,own); }
     vec_push(&mut list,own);
     Some(())
 }
@@ -100,7 +108,7 @@ fn is_operator(text: &[u8], t: &[u64], i: usize) -> bool {
 
 // Every production module that np_kernel reaches, and the two reviewed
 // writes. Returns the number of modules.
-pub fn settings(root: &[u8], change: &Change, loud: bool) -> Option<usize> uses fs, alloc, io {
+pub fn settings(root: &[u8], change: &Change, loud: bool) -> Option<usize> {
     let mut names: Vec<Vec<u8>> = vec_new();
     let mut others: Vec<Vec<u8>> = vec_new();
     add(&mut names,b"np_kernel")?;
@@ -108,6 +116,7 @@ pub fn settings(root: &[u8], change: &Change, loud: bool) -> Option<usize> uses 
     let mut records = 0u64;
     let mut at = 0usize;
     while at < names.len() && at < 512
+        invariant names.len() > 0 && at <= 512
         decreases 512-at
     {
         let me = copy(&names[at])?;
@@ -117,7 +126,9 @@ pub fn settings(root: &[u8], change: &Change, loud: bool) -> Option<usize> uses 
         let text = file(&root,&path,&change)?;
         let t = split(&text)?;
         writes(&path,&text,&t,&mut rows,&mut records)?;
-        for i in 0usize..t.len()/2 {
+        for i in 0usize..t.len()/2
+            invariant names.len() > 0
+        {
             if !is(&text,&t,i+1,b"::") || (i >= 2 && is(&text,&t,i-1,b"::")) { continue; }
             let name = name_at(&text,&t,i)?;
             if equal(&name,b"std") || known(&names,&name) || known(&others,&name) { continue; }

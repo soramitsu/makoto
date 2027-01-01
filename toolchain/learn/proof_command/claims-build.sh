@@ -22,7 +22,7 @@ add sources/src_ toml object
 add recipe/rc_ base archive
 add lean/ln_ process measure toolchain
 add prove/ pv_pretty
-add learn/minimize_command/lmin_ json shape
+add learn/minimize_command/lmin_ json wide shape
 add learn/evaluate_command/leval_ types json pure
 add learn/benchmark_command/lbench_ json
 add learn/general/ model write

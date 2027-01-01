@@ -25,7 +25,7 @@ else
 fi
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 if [ "$#" = 0 ]; then
-    set -- scalar big pools guides saves names rebound lists altered values kinds slow rows graphs trees walkthrough readme table interrupted
+    set -- scalar big pools guides saves names rebound lists altered values kinds slow rows graphs trees walkthrough readme table memory interrupted
     [ -n "$makotoc" ] || set -- "$@" command usage
 fi
 [ -x "$program" ] || { echo "check.sh: no program $program" >&2; exit 2; }
@@ -59,6 +59,31 @@ core() {
     "$makotoc" emit-core "$top/spare/$P" > "$top/core/$P" 2> "$top/core/$P.err" || { cat "$top/core/$P.err" >&2; exit 1; }
 }
 
+# The same with its peak written down. watch() stops the group.
+weighed() { ulimit -t 60; exec perl -e 'setpgrp; exec @ARGV or exit 127' /usr/bin/time "$measure" -o "$top/time" "$@"; }
+measure=
+for option in -l -v; do if [ -z "$measure" ] && /usr/bin/time "$option" -o "$top/time" true 2>/dev/null; then measure=$option; fi; done
+most=
+
+# watch PID : wait for a weighed search. It is stopped at twice its memory.
+watch() {
+    waited=0 highest=0
+    while kill -0 "$1" 2>/dev/null; do
+        used=$(ps -axo pgid=,rss= | awk -v group="$1" '$1 == group { n += $2 } END { print int(n/1024) }')
+        [ "$used" -le "$highest" ] || highest=$used
+        if [ "$used" -gt $((2 * most)) ] || [ "$waited" -ge "${CASE_SECONDS:-300}" ]; then kill -s KILL -- "-$1" 2>/dev/null || :; fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$1" || status=$?
+    # In bytes, or on Linux in kilobytes. One is the whole program, the other
+    # the largest of the programs that it started.
+    peak=$(awk '/[Mm]aximum resident set size|peak memory footprint/ { n = /kbytes/ ? $NF / 1024 : $1 / 1048576; if (n > m) m = n } END { print int(m + 0.5) }' "$top/time")
+    [ "$peak" -ge "$highest" ] || peak=$highest
+    echo "$part: $name needs $peak of $most MB"
+    [ "$peak" -gt 0 ] && [ "$peak" -le "$most" ] || { different=$((different + 1)); echo "$part: $name needs too much memory"; }
+}
+
 # search LIMIT WORD ... : run one search in $work, by the program that was named.
 search() {
     how=$1
@@ -84,7 +109,8 @@ once() {
     shift 2
     status=0
     [ -z "$makotoc" ] || core
-    (search limited "$@") > "$top/out" 2> "$top/err" || status=$?
+    if [ -z "$most" ]; then (search limited "$@") > "$top/out" 2> "$top/err" || status=$?
+    else (search weighed "$@") > "$top/out" 2> "$top/err" & watch "$!"; fi
     {
         echo "@ case $name $form $status"
         cat "$top/out"
@@ -147,6 +173,14 @@ interrupted() {
     rm -f "${work:?}/stopped.json"
 }
 rows() { if [ -f "$1" ]; then grep -c '^{"input"' "$1" || :; else echo 0; fi; }
+# within MEGABYTES go|say NAME WORD ... : the same with a limit for the peak.
+within() {
+    [ -n "$measure" ] || { echo "check.sh: /usr/bin/time does not measure memory" >&2; exit 2; }
+    most=$1
+    shift
+    "$@"
+    most=
+}
 go() { once json "$@"; }
 say() { once human "$@"; }
 file() { printf %s "$2" > "$work/$1"; }

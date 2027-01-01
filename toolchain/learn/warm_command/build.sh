@@ -30,7 +30,7 @@ add learn/evaluate_command/leval_ cells execute file json layout pure rows table
 add learn/exact/ basis compact cuts features fitting interval linear minimax models options planes planes_tree ratio sampler \
     segments lex_anchors lex_division lex_formula lex_oracle lex_render lex_result lex_signature
 add learn/package/lpkg_ body options
-add learn/minimize_command/lmin_ json shape
+add learn/minimize_command/lmin_ json wide shape
 add learn/benchmark_command/lbench_ json cases
 add learn/lookup_command/llook_ signature
 add learn/structured_command/lstr_ body model

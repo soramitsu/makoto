@@ -502,7 +502,15 @@ package_core() {
             { print }
             END { exit n != 0 }' "$src/changes.txt" "$source" > "$target" || fail "$name: a change without a line"
     fi
-    if grep -q "uses alloc" "$tmp/package/src/main.mkt"; then printf '[capabilities]\nalloc = true\n' >> "$tmp/package/Kamotsu.toml"; fi
+    # The capabilities that the source uses.
+    granted=
+    for capability in alloc thread; do
+        if grep -Eq "uses ([a-z]+, )*$capability" "$tmp/package/src/main.mkt"; then
+            [ -n "$granted" ] || echo '[capabilities]' >> "$tmp/package/Kamotsu.toml"
+            granted=1
+            echo "$capability = true" >> "$tmp/package/Kamotsu.toml"
+        fi
+    done
     "$bin/makotoc" emit-core --std "$root/std" "$tmp/package" > "$tmp/core" 2> "$tmp/err" || { cat "$tmp/err" >&2; fail "$name does not compile"; }
 }
 

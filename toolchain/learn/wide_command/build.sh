@@ -1,31 +1,27 @@
 #!/bin/sh
 # Build learn-wide, the test program of the modules here.
-#   build.sh COMPILER NEW_PROGRAM [NEW_TESTS]
+#   build.sh COMPILER NEW_PROGRAM
 #   build.sh --modules NEW_DIRECTORY
-# NEW_TESTS runs the #[test] functions of all modules. The second form writes
-# only the copies of the learners into NEW_DIRECTORY and prints their paths in
-# the order of their dependencies, followed by the modules here. A command
-# that links them needs the modules in `needed` below.
+# The second form writes only the copies of the learners into NEW_DIRECTORY and
+# prints their paths in the order of their dependencies, with the modules here
+# between them. A command that links them needs the modules in `needed` below.
 #
 # The learners of toolchain/learn have short names, such as model and render,
 # and ask a fixed oracle. The copies have names of their own and ask the
 # checked function of the package. With MAKOTO_TOOL_SOURCES=FILE nothing is
 # built. The paths of the sources are added to FILE.
 set -eu
-usage() { echo "usage: build.sh COMPILER NEW_PROGRAM [NEW_TESTS] | --modules NEW_DIRECTORY" >&2; exit 2; }
-if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then usage; fi
+usage() { echo "usage: build.sh COMPILER NEW_PROGRAM | --modules NEW_DIRECTORY" >&2; exit 2; }
+[ "$#" = 2 ] || usage
 root=$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd -P)
 here=toolchain/learn/wide_command
 absolute() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 if [ "$1" = --modules ]; then
-    [ "$#" = 2 ] || usage
     copies=$(absolute "$2")
     mkdir "$copies"
 else
     compiler=$(absolute "$1")
     program=$(absolute "$2")
-    tests=
-    [ "$#" = 2 ] || tests=$(absolute "$3")
     copies=$(mktemp -d "${TMPDIR:-/tmp}/makoto-wide.XXXXXXXX")
     trap 'rm -rf "$copies"' EXIT
     trap 'exit 1' HUP INT TERM
@@ -297,7 +293,7 @@ add learn/general '' model write parameters
 add learn/memory '' panels
 add learn/evaluate_command leval_ types json pure
 add learn/benchmark_command lbench_ types json
-add learn/minimize_command lmin_ json shape
+add learn/minimize_command lmin_ json wide shape
 add learn/package lpkg_ options
 add learn/numeric_command lnum_ shape
 add learn/structured_command lstr_ body model
@@ -309,4 +305,4 @@ if [ -n "${MAKOTO_TOOL_SOURCES:-}" ]; then
 fi
 # The paths have no blanks.
 # shellcheck disable=SC2086
-sh toolchain/build-tool.sh "$compiler" "$here/lwide_main.mkt" "$program" ${tests:+--tests "$tests"} --host --std "$standard" -- $needed $linked
+sh toolchain/build-tool.sh "$compiler" "$here/lwide_main.mkt" "$program" --host --std "$standard" -- $needed $linked

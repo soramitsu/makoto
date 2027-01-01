@@ -1,0 +1,69 @@
+; Keep the same field values in both executions. The binary
+; computation can only inspect the initialized part of the slice.
+(thm ZvMeta
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd
+      D PdUnary a BiI max BiI word RwAddr idx JwIndex k MsWord x MsWord y MsWord
+      S (-> MsWord MsWord CxCmd) T (-> MsWord MsWord CxCmd)
+    (let R (ZvRel F G b ok end)
+      (-> (EzCopy (FbAt D F) a (FbAt D G))
+          (Pi l MsWord f MsWord (R (S l f) (T l f)))
+          (R (ZjMeta D a max word idx k x y S) (ZjMeta D a max word idx k x y T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd
+      D PdUnary a BiI max BiI word RwAddr idx JwIndex k MsWord x MsWord y MsWord
+      S (-> MsWord MsWord CxCmd) T (-> MsWord MsWord CxCmd)
+      copy (EzCopy (FbAt D F) a (FbAt D G))
+      step (Pi l MsWord f MsWord (ZvRel F G b ok end (S l f) (T l f)))
+    (ZvTags F G b ok end word idx max k x
+      (ZjPair D a max word idx k x y S) (ZjPair D a max word idx k x y T) S T
+      (ZvPair F G b ok end D a max word idx k x y S T copy step) step)))
+
+; Only the saved link comes from the bucket array. The read itself
+; establishes that its address is covered by the frame.
+(thm ZvLink
+  (-> BiInj BiSep
+    (Pi live (-> BiI Prop) A PdUnary a BiI F RwAddr G RwAddr pick CxMux
+      ptr PdUnary L BiI q BiI z MsWord b BiI ok CxEnd k MsWord x MsWord y MsWord size BiI
+      (let store (fn l MsWord f MsWord link MsWord H RwAddr j BiI ret CxEnd no CxFail trap Prop
+        (ZlSequence pick (ErStore k x y l f link)
+          (ZrPublish ptr q pick z j ret) A a size H))
+        (-> (CxPick pick) (FbBase A) (ZuApart live A (BlP8 a)) (ZuView live A a F G)
+          (Pi j BiI (-> (BiLt j L) (live (ptr j))))
+          (Pi l MsWord f MsWord
+            (let read (CxGet ptr L q (store l f))
+              (-> (CxOk read F b ok) (CxOk read G b (ZvEnd live A (BlP8 a) ok)))))))))
+  (fn inj BiInj sep BiSep live (-> BiI Prop) A PdUnary a BiI F RwAddr G RwAddr pick CxMux
+      ptr PdUnary L BiI q BiI z MsWord b BiI ok CxEnd k MsWord x MsWord y MsWord size BiI
+      mux (CxPick pick) base (FbBase A) apart (ZuApart live A (BlP8 a)) view (ZuView live A a F G)
+      buckets (Pi j BiI (-> (BiLt j L) (live (ptr j)))) l MsWord f MsWord
+    (let store (fn l MsWord f MsWord link MsWord H RwAddr j BiI ret CxEnd no CxFail trap Prop
+        (ZlSequence pick (ErStore k x y l f link)
+          (ZrPublish ptr q pick z j ret) A a size H))
+    (let frame (right (EzCopy (FbAt A F) a (FbAt A G)) (ZuOn live F G) view)
+      (ZvRead F G b ok (ZvEnd live A (BlP8 a) ok) ptr L q (store l f) (store l f)
+        (fn valid (BiLt q L) (frame (ptr q) (buckets q valid)))
+        (fn link MsWord
+          (ZvSequence inj sep live A a F G pick ptr q z b ok
+            (ErStore k x y l f link) size mux base apart view)))))))
+
+; Transfer the complete post-reservation command. The logical exit
+; carries the physical heap that satisfies the original observation.
+(thm ZvPush
+  (-> BiInj BiSep
+    (Pi live (-> BiI Prop) word RwAddr idx JwIndex L BiI ptr PdUnary pick CxMux
+      k MsWord x MsWord y MsWord q BiI a BiI max BiI A PdUnary size BiI F RwAddr G RwAddr b BiI ok CxEnd
+      (-> (CxPick pick) (FbBase A) (ZuApart live A (BlP8 a)) (ZuView live A a F G)
+          (Pi j BiI (-> (BiLt j L) (live (ptr j))))
+          (CxOk (ZrPush word idx L ptr pick k x y q a max A size) F b ok)
+          (CxOk (ZrPush word idx L ptr pick k x y q a max A size) G b (ZvEnd live A (BlP8 a) ok)))))
+  (fn inj BiInj sep BiSep live (-> BiI Prop) word RwAddr idx JwIndex L BiI ptr PdUnary pick CxMux
+      k MsWord x MsWord y MsWord q BiI a BiI max BiI A PdUnary size BiI F RwAddr G RwAddr b BiI ok CxEnd
+      mux (CxPick pick) base (FbBase A) apart (ZuApart live A (BlP8 a)) view (ZuView live A a F G)
+      buckets (Pi j BiI (-> (BiLt j L) (live (ptr j))))
+    (let store (fn l MsWord f MsWord link MsWord H RwAddr j BiI ret CxEnd no CxFail trap Prop
+        (ZlSequence pick (ErStore k x y l f link)
+          (ZrPublish ptr q pick (word a) j ret) A a size H))
+    (let use (fn l MsWord f MsWord (CxGet ptr L q (store l f)))
+    (let data (left (EzCopy (FbAt A F) a (FbAt A G)) (ZuOn live F G) view)
+      (ZvMeta F G b ok (ZvEnd live A (BlP8 a) ok) A a max word idx k x y use use data
+        (ZvLink inj sep live A a F G pick ptr L q (word a) b ok k x y size
+          mux base apart view buckets)))))))

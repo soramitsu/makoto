@@ -6,14 +6,7 @@ use std::bytes::equal;
 use std::rust_tokens::scan;
 use std::utf8::valid;
 
-pub struct Source {
-    pub module: Vec<u8>,
-    pub text: Vec<u8>,
-    // The start and the end of every token. Comments are no tokens.
-    pub marks: Vec<u64>,
-}
-
-pub fn source(module: &[u8], text: Vec<u8>) -> Option<Source> uses alloc {
+pub fn source(module: &[u8], text: Vec<u8>) -> Option<Source> {
     if !valid(&text) { return None; }
     let mut marks: Vec<u64> = vec_new();
     let mut p = 0usize;
@@ -34,8 +27,6 @@ pub fn source(module: &[u8], text: Vec<u8>) -> Option<Source> uses alloc {
 
 pub fn size(s: &Source) -> usize { s.marks.len()/2 }
 
-// A later token. No source has MOST tokens, so a place behind them is none.
-pub const MOST: usize = 16777216;
 pub fn plus(i: usize, k: usize) -> usize {
     if i > MOST || k > MOST { return 33554432; }
     i+k
@@ -49,7 +40,7 @@ pub fn is(s: &Source, i: usize, word: &[u8]) -> bool {
     equal(&s.text[a..b],&word)
 }
 
-pub fn word(s: &Source, i: usize) -> Option<Vec<u8>> uses alloc {
+pub fn word(s: &Source, i: usize) -> Option<Vec<u8>> {
     if i >= s.marks.len()/2 { return None; }
     let a = s.marks[2*i] as usize;
     let b = s.marks[2*i+1] as usize;
@@ -57,14 +48,15 @@ pub fn word(s: &Source, i: usize) -> Option<Vec<u8>> uses alloc {
     copy(&s.text[a..b])
 }
 
-// Whether no space stands between two neighbours.
 pub fn close(s: &Source, i: usize) -> bool {
     let n = s.marks.len()/2;
     if i >= n || i+1 >= n { return false; }
     s.marks[2*i+1] == s.marks[2*i+2]
 }
 
-fn first_byte(s: &Source, i: usize) -> u8 {
+fn first_byte(s: &Source, i: usize) -> u8
+    ensures i >= s.marks.len()/2 ==> result == 0
+{
     if i >= s.marks.len()/2 { return 0; }
     let a = s.marks[2*i] as usize;
     if a >= s.text.len() { return 0; }
@@ -75,14 +67,12 @@ pub fn is_name(s: &Source, i: usize) -> bool {
     let letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
     letter && !is(&s,i,b"_") && !is_string(&s,i)
 }
-// b"..." is the token b and a quoted token.
 pub fn is_string(s: &Source, i: usize) -> bool { is(&s,i,b"b") && close(&s,i) && first_byte(&s,plus(i,1)) == 34 }
 pub fn is_digit(s: &Source, i: usize) -> bool { let c = first_byte(&s,i); c >= 48 && c <= 57 }
 
 pub fn opens(s: &Source, i: usize) -> bool { is(&s,i,b"(") || is(&s,i,b"[") || is(&s,i,b"{") }
 pub fn closes(s: &Source, i: usize) -> bool { is(&s,i,b")") || is(&s,i,b"]") || is(&s,i,b"}") }
 
-// The place after the bracket that closes the one at i.
 pub fn matching(s: &Source, i: usize) -> Option<usize> {
     if !opens(&s,i) { return None; }
     let n = s.marks.len()/2;
@@ -102,20 +92,7 @@ pub fn matching(s: &Source, i: usize) -> Option<usize> {
     None
 }
 
-// The kinds of values.
-pub const LITERAL: u64 = 0;
-pub const WORD: u64 = 1;
-pub const BYTE: u64 = 2;
-pub const BYTES: u64 = 3;
-pub const WORDS: u64 = 4;
-pub const FLAG: u64 = 5;
-pub const RECORD: u64 = 6;
-pub const DOCUMENT: u64 = 7;
-pub const SIGNED: u64 = 8;
-pub const NOTHING: u64 = 9;
-pub const UNKNOWN: u64 = 99;
-
-pub fn type_name(kind: u64) -> Option<Vec<u8>> uses alloc {
+pub fn type_name(kind: u64) -> Option<Vec<u8>> {
     if kind == WORD || kind == BYTE { return copy(b"Nat"); }
     if kind == BYTES { return copy(b"Bytes"); }
     if kind == WORDS { return copy(b"List Nat"); }
@@ -126,13 +103,6 @@ pub fn type_name(kind: u64) -> Option<Vec<u8>> uses alloc {
     None
 }
 
-// A type at token i: its kind, whether it is a mutable reference, and the
-// token after it.
-pub struct Type {
-    pub kind: u64,
-    pub writes: bool,
-    pub next: usize,
-}
 pub fn read_type(s: &Source, i: usize) -> Option<Type> {
     let mut p = i;
     let mut writes = false;
@@ -162,38 +132,28 @@ pub fn read_type(s: &Source, i: usize) -> Option<Type> {
     None
 }
 
-// Names with a kind and the module that declares them. A closed name has
-// left its block.
-pub struct Names {
-    pub names: Vec<Vec<u8>>,
-    pub homes: Vec<Vec<u8>>,
-    pub kinds: Vec<u64>,
-    pub open: Vec<u64>,
-}
 pub fn no_names() -> Names { Names { names: vec_new(), homes: vec_new(), kinds: vec_new(), open: vec_new() } }
 
-pub fn add(n: &mut Names, name: &[u8], kind: u64) -> Option<()> uses alloc {
+pub fn add(n: &mut Names, name: &[u8], kind: u64) -> Option<()> {
     if find(&n,&name) < n.names.len() { return None; }
     declare(&mut n,b"",&name,kind)
 }
-// A name of a module. Two modules can use the same one.
-pub fn declare(n: &mut Names, home: &[u8], name: &[u8], kind: u64) -> Option<()> uses alloc {
+pub fn declare(n: &mut Names, home: &[u8], name: &[u8], kind: u64) -> Option<()> {
     push_text(&mut n.homes,&home)?;
     push_text(&mut n.names,&name)?;
     push_word(&mut n.kinds,kind)?;
     push_word(&mut n.open,1)
 }
-// The kind and the texts of a name. There is no such name behind the last.
 pub fn kind_of(n: &Names, i: usize) -> u64 {
     if i >= n.kinds.len() { return UNKNOWN; }
     n.kinds[i]
 }
 pub fn is_open(n: &Names, i: usize) -> bool { i < n.open.len() && n.open[i] == 1 }
-pub fn name_of(n: &Names, i: usize) -> Option<Vec<u8>> uses alloc {
+pub fn name_of(n: &Names, i: usize) -> Option<Vec<u8>> {
     if i >= n.names.len() { return None; }
     copy(&n.names[i])
 }
-pub fn home_of(n: &Names, i: usize) -> Option<Vec<u8>> uses alloc {
+pub fn home_of(n: &Names, i: usize) -> Option<Vec<u8>> {
     if i >= n.homes.len() { return None; }
     copy(&n.homes[i])
 }
@@ -205,12 +165,6 @@ pub fn find(n: &Names, name: &[u8]) -> usize {
     n.names.len()
 }
 
-// The declaration that the name at token i means, which can have its module
-// in front. Without one it is of this module or the file imports it.
-pub struct Found {
-    pub index: usize,
-    pub next: usize,
-}
 fn imported(s: &Source, j: usize, home: &[u8], name: &[u8]) -> bool {
     is(&s,plus(j,1),&home) && is(&s,plus(j,2),b"::") && is(&s,plus(j,3),&name) && is(&s,plus(j,4),b";")
 }
@@ -231,26 +185,39 @@ pub fn declared(s: &Source, n: &Names, i: usize) -> Option<Found> {
     None
 }
 
-pub fn close_from(n: &mut Names, first: usize) {
-    let all = n.open.len();
-    if first > all { return; }
-    for i in first..all {
-        if i >= n.open.len() { return; }
-        n.open[i] = 0;
+fn zeros(list: &mut [u64], first: usize)
+    ensures list.len() == old(list).len()
+{
+    let mut i = first;
+    while i < list.len()
+        invariant list.len() == old(list).len()
+        decreases list.len() - i
+    {
+        list[i] = 0;
+        i += 1;
     }
 }
+pub fn close_from(n: &mut Names, first: usize) { zeros(&mut n.open,first); }
 
-pub fn push_word(list: &mut Vec<u64>, n: u64) -> Option<()> uses alloc {
+lemma word_pushed(xs: Seq<u64>, n: u64)
+    ensures xs.push(n).len() == xs.len()+1
+{}
+pub fn push_word(list: &mut Vec<u64>, n: u64) -> Option<()> {
     let room = vec_try_reserve(&mut list,1);
     if !room { return None; }
+    proof { word_pushed(list@,n); }
     vec_push(&mut list,n);
     Some(())
 }
 
-pub fn push_text(list: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
+lemma text_pushed(xs: Seq<Vec<u8>>, text: Vec<u8>)
+    ensures xs.push(text).len() == xs.len()+1
+{}
+pub fn push_text(list: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> {
     let own = copy(&text)?;
     let room = vec_try_reserve(&mut list,1);
     if !room { return None; }
+    proof { text_pushed(list@,own); }
     vec_push(&mut list,own);
     Some(())
 }
@@ -259,7 +226,7 @@ pub fn number_at(list: &[u64], i: usize) -> Option<u64> {
     Some(list[i])
 }
 
-pub fn put(out: &mut Vec<u8>, text: &[u8]) -> Option<()> uses alloc {
+pub fn put(out: &mut Vec<u8>, text: &[u8]) -> Option<()> {
     let ok = append(&mut out,&text);
     if !ok { return None; }
     Some(())

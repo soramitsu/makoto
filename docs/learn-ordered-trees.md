@@ -121,9 +121,12 @@ To reproduce the tree counts from the repository root, use a
 sh toolchain/learn/trees/check.sh target/toolchain/makoto-seed
 ```
 
-The separate CLI comparisons require Cargo, Python 3 and Clang.
-Use separate build directories and keep both executables fixed for the
-comparison. The JSON reports retain the models, verification counts,
+The separate CLI comparisons require Python 3 and Clang. Set `BEFORE` to
+the prebuilt `kamotsu` from revision `c6591479`. Set `tools` to the directory
+containing `kamotsu` and `makotoc` from the build under study. Both Kamotsu
+executables must support `learn --item` with static and native selection.
+Keep the executables fixed throughout the comparison.
+The JSON reports retain the models, verification counts,
 command durations and raw paired timings. Both drivers warm up four times,
 balance which side runs first and verify every timed output. Per-item
 figures are batch medians. Speedup is the median of the paired ratios.
@@ -131,17 +134,8 @@ These batches allow compiler vectorization and measure throughput.
 
 ```sh
 work=$(mktemp -d)
-mkdir "$work/before"
-git archive c6591479 Cargo.toml Cargo.lock .cargo crates formal std |
-    tar -xf - -C "$work/before"
-(cd "$work/before" && cargo build --release --locked --offline \
-    --target-dir "$work/base-target" -p kamotsu)
-cargo build --release --locked --offline --target-dir "$work/new-target" \
-    -p kamotsu -p makotoc
-before="$work/base-target/release/kamotsu"
-tools="$work/new-target/release"
-python3 -B examples/learn-shapes/ordered.py --baseline "$before" \
+python3 -B examples/learn-shapes/ordered.py --baseline "$BEFORE" \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" --report "$work/ordered.json"
-python3 -B examples/learn-general/tree_budget.py --baseline "$before" \
+python3 -B examples/learn-general/tree_budget.py --baseline "$BEFORE" \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" --report "$work/tree.json"
 ```

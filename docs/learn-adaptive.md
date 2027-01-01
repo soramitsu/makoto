@@ -6036,12 +6036,11 @@ do
 done
 ```
 
-The separate Kamotsu CLI comparison still depends on the Rust toolchain.
+For the separate CLI comparison, set `bin` to the directory containing
+`kamotsu` and `makotoc` from the build under study. Kamotsu must support
+`learn --induce --ranking adaptive` and the counterexample modes below.
 
 ```sh
-cargo build --release --locked -p kamotsu -p makotoc \
-  --config 'profile.release.package.kamotsu.opt-level=1'
-bin="${CARGO_TARGET_DIR:-target}/release"
 for suite in eleven-five twelve-five thirteen-three fourteen-five fifteen-two sixteen-five seventeen-five eighteen-eleven nineteen-three twenty-three twenty-one-six
 do
   python3 -B examples/learn-general/adaptive.py "--$suite" --controls \

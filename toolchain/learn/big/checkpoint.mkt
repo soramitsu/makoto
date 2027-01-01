@@ -9,6 +9,7 @@ pub struct Output {
     dir: i64,
     name: Vec<u8>,
     present: bool,
+    fresh: bool,
     device: u64,
     inode: u64,
     written: i64,
@@ -16,7 +17,7 @@ pub struct Output {
 }
 
 pub fn closed() -> Output uses alloc {
-    Output { dir: -1, name: vec_new(), present: false, device: 0, inode: 0, written: 0, cost: 0 }
+    Output { dir: -1, name: vec_new(), present: false, fresh: false, device: 0, inode: 0, written: 0, cost: 0 }
 }
 
 fn split(path: &[u8]) -> usize {
@@ -54,6 +55,7 @@ fn prepare(dest: &mut Output, dir: i64, leaf: &[u8], resume: &[u8]) -> bool uses
     if !std::bytes::append(&mut dest.name,&leaf) { return false; }
     dest.dir = dir;
     dest.present = status == 64;
+    dest.fresh = !dest.present;
     dest.device = load64(&info,40);
     dest.inode = load64(&info,48);
     true
@@ -81,7 +83,7 @@ fn permission(dest: &Output) -> Option<u64> uses fs {
     let mut info = [0u8;64];
     let status = posix::status(dest.dir,&dest.name,&mut info);
     if !dest.present {
-        if status == -2 { return Some(384u64); }
+        if status == -2 { return Some(438u64); }
         return None;
     }
     if status != 64 || !regular(&info) || load64(&info,40) != dest.device
@@ -110,9 +112,16 @@ fn write_all(h: i64, data: &[u8]) -> bool uses fs {
     true
 }
 
-fn publish(dest: &mut Output, r: &Recorder) -> Option<()> uses alloc, fs, rand {
+fn publish(dest: &mut Output, r: &Recorder, complete: bool) -> Option<()> uses alloc, fs, rand {
     let dir = dest.dir;
-    let mode = permission(&dest)?;
+    let previous = permission(&dest)?;
+    // A failed search can leave an earlier checkpoint behind. Keep those
+    // private. Only a completed new save uses 0666 filtered by the umask.
+    // Never grant a resumed file more access than the original had.
+    let mut mode = previous;
+    if dest.fresh {
+        if complete { mode = 438; } else { mode = previous & 384; }
+    }
     for i in 0usize..64 {
         let stage = sibling(dest.name.len())?;
         let h = posix::create(dir,&stage,mode);
@@ -127,7 +136,7 @@ fn publish(dest: &mut Output, r: &Recorder) -> Option<()> uses alloc, fs, rand {
             return None;
         }
         let mut done = false;
-        if ok && closed == 0 && permission(&dest) == Some(mode) {
+        if ok && closed == 0 && permission(&dest) == Some(previous) {
             if dest.present { done = posix::replace(dir,&stage,&dest.name) == 0; }
             else { done = posix::link(dir,&stage,&dest.name) == 0; }
         }
@@ -143,9 +152,13 @@ fn publish(dest: &mut Output, r: &Recorder) -> Option<()> uses alloc, fs, rand {
     None
 }
 
+pub fn finish(dest: &mut Output, r: &Recorder) -> bool uses alloc, fs, rand {
+    match publish(&mut dest,&r,true) { Some(_) => true, None => false, }
+}
+
 pub fn write(dest: &mut Output, r: &Recorder) -> bool uses alloc, fs, rand, time {
     let start = os_steady_ns();
-    let ok = match publish(&mut dest,&r) { Some(_) => true, None => false, };
+    let ok = match publish(&mut dest,&r,false) { Some(_) => true, None => false, };
     let stop = os_steady_ns();
     dest.written = stop;
     dest.cost = if start >= 0 && stop >= start { stop-start } else { 0i64 };

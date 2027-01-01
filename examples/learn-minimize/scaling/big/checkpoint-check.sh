@@ -77,6 +77,16 @@ late_failure() {
 }
 late_failure "$tmp/unfinished"
 
+# A completed new save follows the umask. The unfinished file above and
+# an existing private history below must stay private even under umask 000.
+for mask in 000 027 077; do
+    case "$mask" in 000) mode=0666 ;; 027) mode=0640 ;; 077) mode=0600 ;; esac
+    new="$tmp/new-$mask"
+    ( umask "$mask"; run --probes 3 --save "$new" )
+    [ "$(find "$new" -perm "$mode" -print)" = "$new" ]
+    cmp "$tmp/original" "$new"
+done
+
 # Only one writer can claim a fresh destination. Either result must
 # be a complete independently readable checkpoint.
 "$search" --probes 3 --save "$tmp/race" > "$tmp/a" 2> "$tmp/a.err" &

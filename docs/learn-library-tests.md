@@ -1,5 +1,7 @@
 # Learn library test coverage
 
+The Rust paths and test names in this map are historical identifiers.
+
 This map tracks 87 tests in `crates/makoto-learn` at the start of the bit-probe migration. A mapping identifies a Makoto test. OPEN marks missing assertions or an entire missing test. Run results belong in the [retirement tracker](rust-retirement.md).
 
 ## `crates/makoto-learn/src/exact/tests.rs`

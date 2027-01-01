@@ -2,7 +2,8 @@
 # Compare `kamotsu learn` for the modules of a package with recorded runs.
 #   command_check.sh [--learn PROGRAM] KAMOTSU [NAME ...]
 # PROGRAM is learn-exact of package_build.sh. It gets the fits and evaluations,
-# and KAMOTSU only the commands that it does not have.
+# and KAMOTSU only the commands that it does not have. Runs that are answered
+# before the exact path is chosen are then left out.
 # NAME is a file of recorded/ without its ending. The runs of a case follow
 # each other in one package, which starts without a proof store:
 #   first     the smallest cases, for a quick check
@@ -16,6 +17,12 @@
 # and of bytes of the proof store are not, since they describe the store and
 # not the answer. `prove` reports obligations as they finish, so its lines are
 # compared in sorted order. Nothing may stay in the directory for temporary files.
+#
+# The answers are those of the Rust program of 24 December 2026, with one
+# exception. It gave a table that it could not read to another learner, which
+# checked the package before it refused. Here the table is read first, so the
+# answer for missing.json has the same refusal without the messages about the
+# package.
 set -eu
 usage() { echo "usage: command_check.sh [--learn PROGRAM] KAMOTSU [NAME ...]" >&2; exit 2; }
 whole() { echo "$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; }
@@ -53,10 +60,12 @@ listed() { # DIRECTORY: its entries with their modes, without a build directory
 
 total=0
 failed=0
+left=0
 wrong() { failed=$((failed+1)); echo "FAIL $case run $number: $*"; }
 
 one() { # the directory of a recorded run
     run=$1
+    if [ -n "$learn" ] && [ -f "$run/dispatcher" ]; then left=$((left+1)); return; fi
     total=$((total+1))
     set --
     chosen=$program
@@ -103,8 +112,8 @@ one() { # the directory of a recorded run
             fi
         fi
     fi
-    left=$(ls -A "$TMPDIR")
-    if [ -n "$left" ]; then wrong "temporary files remain: $left"; (cd "$TMPDIR" && set +f && rm -rf ./*); fi
+    remains=$(ls -A "$TMPDIR")
+    if [ -n "$remains" ]; then wrong "temporary files remain: $remains"; (cd "$TMPDIR" && set +f && rm -rf ./*); fi
 }
 
 for group do
@@ -120,3 +129,4 @@ for group do
 done
 if [ "$failed" != 0 ]; then echo "$failed of $total runs differ"; exit 1; fi
 echo "$total of $total runs agree"
+if [ "$left" != 0 ]; then echo "$left runs of the dispatcher were not compared"; fi

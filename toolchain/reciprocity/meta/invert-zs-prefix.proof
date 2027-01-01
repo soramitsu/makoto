@@ -1,0 +1,141 @@
+; Observe the actual output of a successful arithmetic prefix and
+; keep the continuation at that output. No uniqueness is required.
+(type ZsOp (-> (-> BiI CxCmd) CxCmd))
+(def ZsTake (-> ZsOp Prop)
+  (fn op ZsOp
+    (Pi next (-> BiI CxCmd) F RwAddr b BiI ok CxEnd
+      (-> (CxOk (op next) F b ok)
+          (Pi R Prop (-> (Pi q BiI
+            (-> (CxOk (op (ZhAt q b)) F b ok) (CxOk (next q) F b ok) R)) R))))))
+(def ZsSeq (-> ZsOp (-> BiI ZsOp) ZsOp)
+  (fn read ZsOp use (-> BiI ZsOp) next (-> BiI CxCmd)
+    (read (fn z BiI (use z next)))))
+(def ZsGuard (-> Prop ZsOp ZsOp)
+  (fn test Prop body ZsOp next (-> BiI CxCmd) (CxCheck test (body next))))
+(def ZsChoice (-> Prop ZsOp ZsOp ZsOp)
+  (fn test Prop yes ZsOp no ZsOp next (-> BiI CxCmd) (CxIf test (yes next) (no next))))
+(def ZsYield (-> BiI ZsOp)
+  (fn q BiI next (-> BiI CxCmd) (next q)))
+
+(thm ZsResult
+  (Pi q BiI (ZsTake (ZsYield q)))
+  (fn q BiI next (-> BiI CxCmd) F RwAddr b BiI ok CxEnd
+      run (CxOk (next q) F b ok)
+      R Prop give (Pi i BiI (-> (CxOk (ZhAt i b q) F b ok) (CxOk (next i) F b ok) R))
+    (give q (pair (BiEq q q) (BiEq b b) (BiRefl q) (BiRefl b)) run)))
+
+(thm ZsCheck
+  (Pi test Prop body ZsOp (-> (ZsTake body) (ZsTake (ZsGuard test body))))
+  (fn test Prop body ZsOp take (ZsTake body)
+      next (-> BiI CxCmd) F RwAddr b BiI ok CxEnd
+      run (CxOk (CxCheck test (body next)) F b ok)
+      R Prop give (Pi q BiI
+        (-> (CxOk (CxCheck test (body (ZhAt q b))) F b ok) (CxOk (next q) F b ok) R))
+    (CxChecked test (body next) F b ok run R
+      (fn pass test start (CxOk (body next) F b ok)
+        (take next F b ok start R
+          (fn q BiI head (CxOk (body (ZhAt q b)) F b ok) tail (CxOk (next q) F b ok)
+            (give q (CxOkYes test (body (ZhAt q b)) CxTrap F b ok pass head) tail)))))))
+
+(thm ZsBranch
+  (Pi test Prop yes ZsOp no ZsOp
+    (-> (ZsTake yes) (ZsTake no) (ZsTake (ZsChoice test yes no))))
+  (fn test Prop yes ZsOp no ZsOp hit (ZsTake yes) miss (ZsTake no)
+      next (-> BiI CxCmd) F RwAddr b BiI ok CxEnd
+      run (CxOk (CxIf test (yes next) (no next)) F b ok)
+      R Prop give (Pi q BiI
+        (-> (CxOk (ZsChoice test yes no (ZhAt q b)) F b ok) (CxOk (next q) F b ok) R))
+    (CxCase test (yes next) (no next) F b ok run R
+      (fn pass test start (CxOk (yes next) F b ok)
+        (hit next F b ok start R
+          (fn q BiI head (CxOk (yes (ZhAt q b)) F b ok) tail (CxOk (next q) F b ok)
+            (give q (CxOkYes test (yes (ZhAt q b)) (no (ZhAt q b)) F b ok pass head) tail))))
+      (fn fail (Not test) start (CxOk (no next) F b ok)
+        (miss next F b ok start R
+          (fn q BiI head (CxOk (no (ZhAt q b)) F b ok) tail (CxOk (next q) F b ok)
+            (give q (CxOkNo test (yes (ZhAt q b)) (no (ZhAt q b)) F b ok fail head) tail)))))))
+
+; Reuse the intermediate value and its arithmetic witness unchanged.
+(thm ZsCalc
+  (Pi op CxArith x BiI y BiI use (-> BiI ZsOp)
+    (-> (Pi z BiI (ZsTake (use z))) (ZsTake (ZsSeq (CxCalc op x y) use))))
+  (fn op CxArith x BiI y BiI use (-> BiI ZsOp) take (Pi z BiI (ZsTake (use z)))
+      next (-> BiI CxCmd) F RwAddr b BiI ok CxEnd
+      run (CxOk (ZsSeq (CxCalc op x y) use next) F b ok)
+      R Prop give (Pi q BiI
+        (-> (CxOk (ZsSeq (CxCalc op x y) use (ZhAt q b)) F b ok) (CxOk (next q) F b ok) R))
+    (run R
+      (fn z BiI fact (op x y z) start (CxOk (use z next) F b ok)
+        (take z next F b ok start R
+          (fn q BiI head (CxOk (use z (ZhAt q b)) F b ok) tail (CxOk (next q) F b ok)
+            (give q (CxOkCalc op x y z (fn u BiI (use u (ZhAt q b))) F b ok fact head) tail)))))))
+
+(thm ZsRem
+  (Pi max BiI x BiI y BiI use (-> BiI ZsOp)
+    (-> (Pi z BiI (ZsTake (use z))) (ZsTake (ZsSeq (ZcRem max x y) use))))
+  (fn max BiI x BiI y BiI use (-> BiI ZsOp) take (Pi z BiI (ZsTake (use z)))
+    (let calc (ZsSeq (CxCalc ZcMod x y) use)
+    (let bound (ZsGuard (BiLe y max) calc)
+      (ZsCheck (BiLe x max) (ZsGuard (BiNe y BiZ) bound)
+        (ZsCheck (BiNe y BiZ) bound
+          (ZsCheck (BiLe y max) calc (ZsCalc ZcMod x y use take))))))))
+
+; The product has a separate zero-multiplier branch. Preserve the
+; division guard only on executions where it was reached.
+(thm ZsFold
+  (Pi max BiI a BiI L BiI i BiI x BiI use (-> BiI ZsOp)
+    (-> (Pi z BiI (ZsTake (use z))) (ZsTake (ZsSeq (ZcFold max a L i x) use))))
+  (fn max BiI a BiI L BiI i BiI x BiI use (-> BiI ZsOp) take (Pi z BiI (ZsTake (use z)))
+    (let add (fn m BiI r BiI (ZsSeq (CxAdd max m r) use))
+    (let rem (fn m BiI (ZsSeq (ZcRem max x L) (add m)))
+    (let mul (ZsSeq (CxCalc ZcMul i a) rem)
+    (let test (fn d BiI (ZsGuard (BiLe i d) mul))
+    (let div (ZsSeq (CxCalc ZcDiv max a) test)
+    (let product
+          (ZsCalc ZcMul i a rem
+            (fn m BiI
+              (ZsRem max x L (add m)
+                (fn r BiI
+                  (let sum (ZsSeq (CxCalc PdPlus m r) use)
+                  (let fits (fn d BiI (ZsGuard (BiLe m d) sum))
+                    (ZsCheck (BiLe r max) (ZsSeq (CxCalc CxDiff max r) fits)
+                      (ZsCalc CxDiff max r fits
+                        (fn d BiI (ZsCheck (BiLe m d) sum (ZsCalc PdPlus m r use take)))))))))))
+      (ZsCheck (BiLe a max) (ZsChoice (BiEq a BiZ) mul div)
+        (ZsBranch (BiEq a BiZ) mul div product
+          (ZsCalc ZcDiv max a test (fn d BiI (ZsCheck (BiLe i d) mul product)))))))))))))
+
+; The same checked debit reaches the observed bucket and the
+; original continuation. The heap is unchanged throughout.
+(thm ZsPrefix
+  (Pi max BiI alpha BiI beta BiI L BiI idx JwIndex k MsWord x MsWord y MsWord
+      next (-> BiI CxCmd) F RwAddr fuel BiI ok CxEnd
+    (-> (CxOk (ZcProgram max alpha beta L idx k x y next) F fuel ok)
+        (Pi R Prop (-> (Pi q BiI b BiI
+          (-> (CxOk (ZcProgram max alpha beta L idx k x y (ZhAt q b)) F fuel ok)
+              (CxOk (next q) F b ok) R)) R))))
+  (fn max BiI alpha BiI beta BiI L BiI idx JwIndex k MsWord x MsWord y MsWord
+      next (-> BiI CxCmd) F RwAddr fuel BiI ok CxEnd
+      run (CxOk (ZcProgram max alpha beta L idx k x y next) F fuel ok)
+      R Prop give (Pi q BiI b BiI
+        (-> (CxOk (ZcProgram max alpha beta L idx k x y (ZhAt q b)) F fuel ok)
+            (CxOk (next q) F b ok) R))
+    (let index (ZcIndex max alpha beta L (idx k) (idx x) (idx y))
+    (let last (fn v BiI (ZcRem max v L))
+    (let more (fn u BiI (ZsSeq (ZcFold max beta L u (idx y)) last))
+    (let take (ZsFold max alpha L (idx k) (idx x) more
+          (fn u BiI (ZsFold max beta L u (idx y) last
+            (fn v BiI (ZsRem max v L ZsYield ZsResult)))))
+    (let pay (fn K (-> BiI CxCmd) b BiI (CxPay b (index K)))
+    (let sub (fn K (-> BiI CxCmd) (CxSub max fuel Pk1 (pay K)))
+      (CxBypass (BiEq fuel BiZ) (sub next) F fuel ok run R
+        (fn nz (BiNe fuel BiZ) debit (CxOk (sub next) F fuel ok)
+          (CxMinus max fuel Pk1 (pay next) F fuel ok debit R
+            (fn b BiI fits (BiLe fuel max) enough (BiLe Pk1 fuel)
+                sum (PdPlus b Pk1 fuel) start (CxOk (index next) F b ok)
+              (take next F b ok start R
+                (fn q BiI head (CxOk (index (ZhAt q b)) F b ok) tail (CxOk (next q) F b ok)
+                  (give q b
+                    (CxOkNo (BiEq fuel BiZ) CxNone (sub (ZhAt q b)) F fuel ok nz
+                      (CxOkSub max fuel Pk1 b (pay (ZhAt q b)) F fuel ok fits enough sum head))
+                    tail)))))))))))))))

@@ -50,7 +50,7 @@ place of the checker and compares each call with an independent encoder.
 checker on five recorded calls. The recorded verdicts and step counts come
 from the Rust interpreter of revision 48cecfbf. Each call must answer with
 exactly that number of steps as its limit, and must stay open with one
-step less.
+step less. The last call needs three frames, so it is refused with two.
 
 ## After a change of the source
 
@@ -71,3 +71,29 @@ each of its eight mutable loans is of a whole local.
 
 A changed lift needs `--write` on its script, and the Lean proofs above it
 have to be checked again.
+
+## Record of revision 48cecfbf
+
+The first version of these checks read the Rust interpreter. The packages
+`runtime_arithmetic`, `runtime_rvalues`, `runtime_frames` and
+`runtime_refinement` matched its source with reviewed fragments. They went
+together with the Rust files they read. Nothing runs them any more. Their
+results were:
+
+* The word arithmetic for `u64` and `usize` agreed in six result and safety
+  rows, and both reviewed revisions gave the same Lean definitions. The
+  comparison with the earlier Python readers agreed on 21 arithmetic and 23
+  comparison controls and on 428 blocks.
+* The slot reader agreed on 17 accepted and 10 refused paths, the operation
+  reader on 5 accepted and 22 refused ones.
+* The release verifier replayed all 2,538 goals of the value reader, and the
+  locked build reproduced the executable and the Ofuda byte for byte.
+* 95 changes of the Rust source were refused or changed a model. The rows of
+  [changes.json](changes.json) about the same property of `toolchain/interp`
+  and `toolchain/nativeproof` replace them. Changes of Rust caches, panics,
+  mutexes, atomics and module paths have no counterpart in Makoto.
+
+[RuntimeWordSource](../RuntimeWordSource.lean) and
+[RuntimeBitsSource](../RuntimeBitsSource.lean) are still the definitions
+lifted from that revision. [HostWord](../HostWord.lean) proves that the
+Makoto interpreter computes the same results.

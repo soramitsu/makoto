@@ -16,6 +16,8 @@ use ltrain_package::Plan;
 use ltrain_report::Checked;
 use ltrain_selection::Trials;
 use src_object::Object;
+use models::Node;
+use models::Term;
 
 pub struct Winner {
     pub version: Version,
@@ -60,7 +62,7 @@ fn measured(i: &mut Image, a: usize, b: usize, plan: &Plan, warm: bool, d: &mut 
 
 struct Verified { checked: Checked, program: Image, teacher: usize, target: usize }
 
-fn verify(r: &mut Reporter, p: &Package, carried: &Object, o: &Options, plan: &Plan, claim: &Claim,
+fn verify(r: &mut Reporter, p: &Package, carried: &Object, o: &Options, plan: &Plan, claim: &Claim, nodes: &[Node], terms: &[Term],
           d: &mut Doc, attempt: usize, ranks: &[usize], code: &mut usize, problem: &mut Vec<u8>)
         -> Option<Verified> uses alloc,env,fs,io,time {
     let i = match dr_build::image_of(&p.core) {
@@ -88,7 +90,7 @@ fn verify(r: &mut Reporter, p: &Package, carried: &Object, o: &Options, plan: &P
     let mut why: Vec<u8> = vec_new();
     let status = lref_trial::admit(&mut r,&p,&plan.origin.root,true,&carried,&mut goals,&mut why);
     if status != 0 { code = if goals.broken { 3 } else { status as usize }; return None; }
-    let validation = ltrain_fit::validate(&mut d,&plan.fit,&i,a,b,&ranks,&mut problem);
+    let validation = ltrain_fit::validate(&mut d,&plan.fit,&i,a,b,&plan.origin.target,&nodes,&terms,&ranks,&mut problem);
     if validation == NONE { return None; }
     let mut certificate = NONE;
     if o.equivalence.len() != 0 {
@@ -134,7 +136,7 @@ fn selected(v: &mut Trial, timing: usize) -> Winner uses alloc {
 }
 
 fn check(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Options,
-         plan: &Plan, claim: &Claim, d: &mut Doc, attempt: usize, ranks: &[usize], optimized: bool,
+         plan: &Plan, claim: &Claim, nodes: &[Node], terms: &[Term], d: &mut Doc, attempt: usize, ranks: &[usize], optimized: bool,
          code: &mut usize, problem: &mut Vec<u8>) -> Option<Trial> uses alloc,env,fs,io,time {
     let v = propose(&mut r,&mut t,&plan,&ranks,optimized,&mut problem)?;
     lpkg_snapshot::select(&mut t.g,plan.origin.node,&v);
@@ -143,7 +145,7 @@ fn check(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Opti
         lref_trial::release(&mut t,&mut p);
         return None;
     }
-    let verified = match verify(&mut r,&p,&carried,&o,&plan,&claim,&mut d,attempt,&ranks,&mut code,&mut problem) {
+    let verified = match verify(&mut r,&p,&carried,&o,&plan,&claim,&nodes,&terms,&mut d,attempt,&ranks,&mut code,&mut problem) {
         Some(found) => found,
         None => { lref_trial::release(&mut t,&mut p); return None; },
     };
@@ -155,28 +157,28 @@ fn check(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Opti
 // Keep the diagnostics of a rejected speculative body out of the caller's
 // error count, first diagnostic and missing-tool flag.
 fn inspect(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Options,
-           plan: &Plan, claim: &Claim, d: &mut Doc, attempt: usize,
+           plan: &Plan, claim: &Claim, nodes: &[Node], terms: &[Term], d: &mut Doc, attempt: usize,
            ranks: &[usize], optimized: bool, visible: bool, code: &mut usize, problem: &mut Vec<u8>)
         -> Option<Trial> uses alloc,env,fs,io,time {
     if visible {
-        return check(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&mut d,attempt,
+        return check(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&nodes,&terms,&mut d,attempt,
                      &ranks,optimized,&mut code,&mut problem);
     }
     let mut quiet = cmd_report::reporter(r.json,r.classroom);
     quiet.quiet = true;
-    check(&mut quiet,&mut t,&f,&carried,&o,&plan,&claim,&mut d,attempt,
+    check(&mut quiet,&mut t,&f,&carried,&o,&plan,&claim,&nodes,&terms,&mut d,attempt,
           &ranks,optimized,&mut code,&mut problem)
 }
 
 fn step(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Options,
-        plan: &Plan, claim: &Claim, d: &mut Doc, trials: &mut Trials, index: usize,
+        plan: &Plan, claim: &Claim, nodes: &[Node], terms: &[Term], d: &mut Doc, trials: &mut Trials, index: usize,
         best: &mut Winner, code: &mut usize, problem: &mut Vec<u8>) -> Option<bool> uses alloc,env,fs,io,time {
     let ranks = ltrain_selection::ranks(&trials,index);
     let opt = ltrain_selection::optimized(&trials,index);
     let visible = ltrain_selection::visible(&trials,index);
     let mut why: Vec<u8> = vec_new();
     let mut status = 1usize;
-    let mut trial = match inspect(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&mut d,index,
+    let mut trial = match inspect(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&nodes,&terms,&mut d,index,
                                   &ranks,opt,visible,&mut status,&mut why) {
         Some(value) => value,
         None => {
@@ -185,7 +187,7 @@ fn step(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Optio
                 // Repeat a hidden infrastructure failure for its diagnostics.
                 // No result of the repeat may enter selection.
                 let mut last = 1usize;
-                let _repeat = check(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&mut d,index,
+                let _repeat = check(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&nodes,&terms,&mut d,index,
                                     &ranks,opt,&mut last,&mut problem);
                 code = status;
                 return None;
@@ -225,13 +227,13 @@ fn step(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Optio
 }
 
 pub fn search(r: &mut Reporter, t: &mut Loaded, f: &Flags, carried: &Object, o: &Options,
-              plan: &Plan, claim: &Claim, d: &mut Doc, trials: &mut Trials,
+              plan: &Plan, claim: &Claim, nodes: &[Node], terms: &[Term], d: &mut Doc, trials: &mut Trials,
               code: &mut usize, problem: &mut Vec<u8>) -> Option<Winner> uses alloc,env,fs,io,time {
 
     let mut best = Winner { version: vacant(), checked: pending(), timing: NONE };
     for index in 0usize..ltrain_selection::count(&trials) {
         if !ltrain_selection::more(&trials,&d) { break; }
-        let _passed = step(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&mut d,&mut trials,index,
+        let _passed = step(&mut r,&mut t,&f,&carried,&o,&plan,&claim,&nodes,&terms,&mut d,&mut trials,index,
                            &mut best,&mut code,&mut problem)?;
     }
     if trials.winner == NONE {

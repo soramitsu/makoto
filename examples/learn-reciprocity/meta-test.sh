@@ -80,6 +80,7 @@ test ! -s app-dispatch
 ./nodestore < dependent.c > invert-e-code.def
 ./nodestore bucket < dependent.c > invert-zc-code.def
 ./nodestore walk < dependent.c > invert-zg-code.def
+./nodestore reserve < dependent.c > invert-zt-select.def
 ./headread < dependent.c > invert-h-code.def
 ./headread let < dependent.c > invert-j-code.def
 ./headread replace < dependent.c > invert-k-code.def
@@ -314,7 +315,19 @@ for part in logic sets trace pairs telescopes naturals reductions quotient induc
     invert-zp-reachable invert-zp-inputs invert-zp-sound \
     invert-zq-state invert-zq-bound invert-zq-lift invert-zq-contracts invert-zq-seed invert-zq-sound \
     invert-zr-max invert-zr-steps invert-zr-bind invert-zr-dispatch invert-zr-pair invert-zr-meta \
-    invert-zr-exit invert-zr-post invert-zr-op invert-zr-lift invert-zr-sound; do
+    invert-zr-exit invert-zr-post invert-zr-op invert-zr-lift invert-zr-sound \
+    invert-zs-read invert-zs-path invert-zs-reject invert-zs-step invert-zs-loop invert-zs-prefix \
+    invert-zs-lookup invert-zs-node invert-zs-execute invert-zs-convert invert-zs-sound \
+    invert-zt-guard invert-zt-half invert-zt-select invert-zt-grow invert-zt-reserve \
+    invert-zt-insert invert-zt-lookup invert-zt-node invert-zt-convert invert-zt-sound \
+    invert-zu-frame invert-zu-move invert-zu-model invert-zu-grow invert-zu-cont \
+    invert-zu-reserve invert-zu-put invert-zu-eight invert-zu-sequence invert-zu-append \
+    invert-zv-rel invert-zv-tags invert-zv-pair invert-zv-publish invert-zv-meta \
+    invert-zv-loop invert-zv-head invert-zv-once invert-zv-path invert-zv-view \
+    invert-zv-commit invert-zv-reserve invert-zv-scan invert-zv-choose invert-zv-close \
+    invert-zv-return invert-zv-opened invert-zv-miss invert-zv-run invert-zv-descriptor \
+    invert-zv-node invert-zv-slot invert-zv-carry invert-zv-input invert-zv-tick \
+    invert-zv-edit invert-zv-change invert-zv-issue invert-zv-history; do
     if [ -f "$part.def" ]; then
         printf '; begin %s\n' "$part" >> derivations
         cat "$part.def" >> derivations
@@ -1104,9 +1117,112 @@ change_conclusion ZrPair '/^(check ZrPair$/,/^(/s/(idx x) Pk4 w/(idx y) Pk4 w/'
 change_conclusion ZrMeta '/^(check ZrMeta$/,/^(/s/(K l f)/(K f l)/'
 change_conclusion ZrExit '/^(check ZrExit$/,/^(/s/(P E c v)/(P E b v)/'
 change_conclusion ZrPosted '/^(check ZrPosted$/,/^(/s/(ok U b (word a))/(ok H b (word a))/'
+change_conclusion ZrFields '/^(check ZrFields$/,/^(/s/McZero McZero link/McZero link McZero/'
 change_conclusion ZrProject '/^(check ZrProject$/,/^(/s/(sizes a) size/(sizes BiZ) size/'
 change_conclusion ZrLift '/^(check ZrLift$/,/^(/s/(BiLe (len F) (capacity F))/(BiLe (len F) (capacity G))/'
 change_conclusion ZrSound '/^(check ZrSound$/,/^(/s/(mem (KDen L term env) (KDen L ty env))/(mem (KDen L ty env) (KDen L term env))/'
+change_conclusion ZsAt '/^(check ZsAt$/,/^(/s/j len/i len/'
+change_conclusion ZsOne '/^(check ZsOne$/,/^(/s/let j (BiS i)/let j i/'
+change_conclusion ZsTwo '/^(check ZsTwo$/,/^(/s/let j (BiS (BiS i))/let j (BiS i)/'
+change_conclusion ZsSeven '/^(check ZsSeven$/,/^(/s/CxAdd max i Pk7/CxAdd max i Pk2/'
+change_conclusion ZsHere '/^(check ZsHere$/,/^(/s/(ok F b p)/(ok F b k)/'
+change_conclusion ZsStop '/^(check ZsStop$/,/^(/s/(McWordEq p McZero)/(McWordEq p k)/'
+change_conclusion ZsHop '/^(check ZsHop$/,/^(/s/(F (D (BiS (FsSix i))))/(F (D (FsSix i)))/'
+change_conclusion ZsReject '/^(check ZsReject$/,/^(/s/CxAdd max i Pk7/CxAdd max i Pk1/'
+change_conclusion ZsStep '/^(check ZsStep$/,/^(/s/McWordEq r y/McWordEq r x/'
+change_conclusion ZsLoop '/^(check ZsLoop$/,/^(/s/(ok F b v)/(ok F b p)/'
+change_conclusion ZsRun '/^(check ZsRun$/,/^(/s/(CxOk miss F b ok)/(CxOk miss F BiZ ok)/'
+change_conclusion ZsResult '/^(check ZsResult$/,/^(/s/(BiEq b b)/(BiEq b q)/'
+change_conclusion ZsCheck '/^(check ZsCheck$/,/^(/s/(CxIf test (body K) CxTrap)/(CxIf test CxTrap (body K))/'
+change_conclusion ZsBranch '/^(check ZsBranch$/,/^(/s/(yes K) (no K)/(no K) (yes K)/'
+change_conclusion ZsCalc '/^(check ZsCalc$/,/^(/s/CxCalc op x y/CxCalc op y x/'
+change_conclusion ZsRem '/^(check ZsRem$/,/^(/s/CxCalc ZcMod x y/CxCalc ZcMod y x/'
+change_conclusion ZsFold '/^(check ZsFold$/,/^(/s/CxAdd max m r/CxAdd max r m/'
+change_conclusion ZsPrefix '/^(check ZsPrefix$/,/^(/s/(BiEq b j)/(BiEq fuel j)/'
+change_conclusion ZsLookup '/^(check ZsLookup$/,/^(/s/(BiLt q L)/(BiLt L q)/'
+change_conclusion ZsSearch '/^(check ZsSearch$/,/^(/s/(H (ptr q))/(H (D q))/'
+change_conclusion ZsProject '/^(check ZsProject$/,/^(/s/(BiLt a cutoff)/(BiLt cutoff a)/'
+change_conclusion ZsExecute '/^(check ZsExecute$/,/^(/s/(CxExit exit cost out)/(CxExit exit fuel out)/'
+change_conclusion ZsConvert '/^(check ZsConvert$/,/^(/s/ZpOp word idx ptr L/ZpOp word idx ptr max/'
+change_conclusion ZsSound '/^(check ZsSound$/,/^(/s/(mem (KDen L term env) (KDen L ty env))/(mem (KDen L ty env) (KDen L term env))/'
+change_conclusion ZtGuard '/^(check ZtGuard$/,/^(/s/(BiLe Pk8 room)/(BiLe Pk7 room)/'
+change_conclusion ZtHaMul '/^(check ZtHaMul$/,/^(/s/(BiS (BiS BiZ)) p/(BiS BiZ) p/'
+change_conclusion ZtHaMono '/^(check ZtHaMono$/,/^(/s/(BiLe u v)/(BiLe v u)/'
+change_conclusion ZtHalf '/^(check ZtHalf$/,/^(/s/(BiLe (BiS limit) twice)/(BiLe limit twice)/'
+change_conclusion ZtSelected '/^(check ZtSelected$/,/^(/s/(ZcDiv limit Pk2 half)/(ZcDiv cap Pk2 half)/'
+change_conclusion ZtGrown '/^(check ZtGrown$/,/^(/s/(BiLe need size)/(BiLt need size)/'
+change_conclusion ZtReuse '/^(check ZtReuse$/,/^(/s/(BiLe need cap)/(BiLe cap need)/'
+change_conclusion ZtReserved '/^(check ZtReserved$/,/^(/s/(BiLe IaEight room)/(BiLe IaEight cap)/'
+change_conclusion ZtInserted '/^(check ZtInserted$/,/^(/s/(BiLt i size)/(BiLt i a)/'
+change_conclusion ZtLookup '/^(check ZtLookup$/,/^(/s/(BiLt a cutoff) T CxNone/(BiLt cutoff a) T CxNone/'
+change_conclusion ZtProject '/^(check ZtProject$/,/^(/s/(CxExit exit cost out)/(CxExit exit fuel out)/'
+change_conclusion ZtConvert '/^(check ZtConvert$/,/^(/s/ZpOp word idx ptr L/ZpOp word idx ptr max/'
+change_conclusion ZtSound '/^(check ZtSound$/,/^(/s/(mem (KDen L term env) (KDen L ty env))/(mem (KDen L ty env) (KDen L term env))/'
+change_conclusion ZuFrame '/^(check ZuFrame$/,/^(/s/(H q) (J q)/(H q) (G q)/'
+change_conclusion ZuMove '/^(check ZuMove$/,/^(/s/(ZiCopy D A pick G a J)/(ZiCopy D A pick G a G)/'
+change_conclusion ZuCells '/^(check ZuCells$/,/^(/s/(McWordEq (H (A i)) (J (A i)))/(McWordEq (H (A i)) (J (D i)))/'
+change_conclusion ZuModel '/^(check ZuModel$/,/^(/s/(ZuOn live H J)/(ZuOn live G J)/'
+change_conclusion ZuGrow '/^(check ZuGrow$/,/^(/s/(ZiMove D A pick G J a)/(ZiMove D A pick F J a)/'
+change_conclusion ZuSelectCase '/^(check ZuSelectCase$/,/^(/s/(And B V)/(And B U)/'
+change_conclusion ZuSelect '/^(check ZuSelect$/,/^(/s/(after twice)/(after need)/'
+change_conclusion ZuContinue '/^(check ZuContinue$/,/^(/s/(BiLe need cap) stay/(BiLe need cap) keep/'
+change_conclusion ZuReserved '/^(check ZuReserved$/,/^(/s/(ZlReserve D A pick G J a/(ZlReserve D A pick F J a/'
+change_conclusion ZuPut '/^(check ZuPut$/,/^(/s/(BiLt i (BiS a))/(BiLt i a)/'
+change_conclusion ZuEight '/^(check ZuEight$/,/^(/s/(BiLt i (BlP8 a))/(BiLt i a)/'
+change_conclusion ZuSequence '/^(check ZuSequence$/,/^(/s/(K B n s M)/(K B n s J)/'
+change_conclusion ZuAppend '/^(check ZuAppend$/,/^(/s/(K B n s M)/(K B n s U)/'
+change_conclusion ZvIf '/^(check ZvIf$/,/^(/s/CxIf test B Y/CxIf test B X/'
+change_conclusion ZvCheck '/^(check ZvCheck$/,/^(/s/CxCheck test T/CxCheck test S/'
+change_conclusion ZvCalc '/^(check ZvCalc$/,/^(/s/CxCalc op x y T/CxCalc op y x T/'
+change_conclusion ZvSub '/^(check ZvSub$/,/^(/s/CxSub max x y T/CxSub max y x T/'
+change_conclusion ZvAdd '/^(check ZvAdd$/,/^(/s/CxAdd max x y T/CxAdd max x x T/'
+change_conclusion ZvRead '/^(check ZvRead$/,/^(/s/CxGet D a i T/CxGet D a a T/'
+change_conclusion ZvField '/^(check ZvField$/,/^(/s/ZgGet D a max i off T/ZgGet D a max off i T/'
+change_conclusion ZvDispatch '/^(check ZvDispatch$/,/^(/s/ZjDispatch word k B Y/ZjDispatch word k Y B/'
+change_conclusion ZvLocal '/^(check ZvLocal$/,/^(/s/ZjLocal word k x B T l/ZjLocal word k k B T l/'
+change_conclusion ZvTags '/^(check ZvTags$/,/^(/s/ZjTags word idx max k x B T/ZjTags word idx max x k B T/'
+change_conclusion ZvLower '/^(check ZvLower$/,/^(/s/(lower T) G b end/(lower T) F b end/'
+change_conclusion ZvMax '/^(check ZvMax$/,/^(/s/(select T) G b end/(select T) G b ok/'
+change_conclusion ZvPair '/^(check ZvPair$/,/^(/s/(fields T) G b end/(fields T) F b end/'
+change_conclusion ZvPublish '/^(check ZvPublish$/,/^(/s/pick u q z (G u)/pick u q z (G q)/'
+change_conclusion ZvSequence '/^(check ZvSequence$/,/^(/s/CxPut pick J (ptr q) z/CxPut pick G (ptr q) z/'
+change_conclusion ZvMeta '/^(check ZvMeta$/,/^(/s/ZjPair D a max word idx k x y T/ZjPair D a max word idx k y x T/'
+change_conclusion ZvLink '/^(check ZvLink$/,/^(/s/ZuView live A (BlP8 a) H J/ZuView live A a H J/'
+change_conclusion ZvPush '/^(check ZvPush$/,/^(/s/(ok H j v)/(ok H (BiS j) v)/'
+change_conclusion ZvProbe '/^(check ZvProbe$/,/^(/s/idx k x y p (ZgGoto P) T/idx k y x p (ZgGoto P) T/'
+change_conclusion ZvLoop '/^(check ZvLoop$/,/^(/s/idx k x y T p/idx k x x T p/'
+change_conclusion ZvRem '/^(check ZvRem$/,/^(/s/ZcMod x y K/ZcMod y x K/'
+change_conclusion ZvTimes '/^(check ZvTimes$/,/^(/s/ZcDiv max y/ZcDiv max x/'
+change_conclusion ZvFold '/^(check ZvFold$/,/^(/s/CxAdd max m r K/CxAdd max r m K/'
+change_conclusion ZvHead '/^(check ZvHead$/,/^(/s/(head T) G fuel end/(head T) F fuel end/'
+change_conclusion ZvOnce '/^(check ZvOnce$/,/^(/s/(P U b (word a))/(P J b (word a))/'
+change_conclusion ZvPath '/^(check ZvPath$/,/^(/s/(ok F b v)/(ok G b v)/'
+change_conclusion ZvView '/^(check ZvView$/,/^(/s/(FbAt D H) n (FbAt D G)/(FbAt D H) m (FbAt D G)/'
+change_conclusion ZvLength '/^(check ZvLength$/,/^(/s/(BiLe BiZ (at (counts n) BiZ))/(BiLe limit (at (counts n) BiZ))/'
+change_conclusion ZvCommit '/^(check ZvCommit$/,/^(/s/(ZuOn live H U)/(ZuOn live H G)/'
+change_conclusion ZvSelected '/^(check ZvSelected$/,/^(/s/(BiLt need t) (Q t)/(BiLt need t) (Q need)/'
+change_conclusion ZvReplay '/^(check ZvReplay$/,/^(/s/(Q H B n)/(Q G B n)/'
+change_conclusion ZvReserve '/^(check ZvReserve$/,/^(/s/(BiLe (BlP8 a) size)/(BiLe (BlP8 a) cap)/'
+change_conclusion ZvScan '/^(check ZvScan$/,/^(/s/(scan G L)/(scan G (BiS L))/'
+change_conclusion ZvIdentity '/^(check ZvIdentity$/,/^(/s/(F (A i)) (F (A i))/(F (A i)) (F i)/'
+change_conclusion ZvChoose '/^(check ZvChoose$/,/^(/s/(T J A size)/(T G A size)/'
+change_conclusion ZvClose '/^(check ZvClose$/,/^(/s/(ZtRealloc D pick G a K)/(ZtRealloc D pick J a K)/'
+change_conclusion ZvReturn '/^(check ZvReturn$/,/^(/s/(end G b v)/(end F b v)/'
+change_conclusion ZvOpened '/^(check ZvOpened$/,/^(/s/(ok H b (word a))/(ok F b (word a))/'
+change_conclusion ZvMiss '/^(check ZvMiss$/,/^(/s/(ok H b (word a))/(ok G b (word a))/'
+change_conclusion ZvRun '/^(check ZvRun$/,/^(/s/(ok H b v)/(ok U b v)/'
+change_conclusion ZvDescriptor '/^(check ZvDescriptor$/,/^(/s/(sizes (scan G L))/(sizes (scan F L))/'
+change_conclusion ZvNode '/^(check ZvNode$/,/^(/s/(ZuOn live exit U)/(ZuOn live exit G)/'
+change_conclusion ZvSlot '/^(check ZvSlot$/,/^(/s/(CxPut pick G i v)/(CxPut pick G a v)/'
+change_conclusion ZvIncr '/^(check ZvIncr$/,/^(/s/(idx (G slot))/(idx (F slot))/'
+change_conclusion ZvCarry '/^(check ZvCarry$/,/^(/s/(hi X) (state X)/(hi G) (state X)/'
+change_conclusion ZvInput '/^(check ZvInput$/,/^(/s/(McWordEq x (G slot))/(McWordEq x (F slot))/'
+change_conclusion ZvTick '/^(check ZvTick$/,/^(/s/(paired F) (paired H)/(paired F) (paired F)/'
+change_conclusion ZvStore '/^(check ZvStore$/,/^(/s/(CxExit U cost out)/(CxExit U b out)/'
+change_conclusion ZvEdit '/^(check ZvEdit$/,/^(/s/(action G U)/(action F U)/'
+change_conclusion ZvChange '/^(check ZvChange$/,/^(/s/(paired F) (paired H)/(paired F) (paired F)/'
+change_conclusion ZvIssue '/^(check ZvIssue$/,/^(/s/(paired F) (paired H)/(paired F) (paired F)/'
+change_conclusion ZvHistory '/^(check ZvHistory$/,/^(/s/(hi G) (state G)/(hi F) (state G)/'
 change_conclusion ZjMaxRead '/^(check ZjMaxRead$/,/^(/s/(CxOk (cont v) H b ok)/(CxOk (cont v) H (BiS b) ok)/'
 change_conclusion ZjMaxRead '/^(check ZjMaxRead$/,/^(/s/(McWordEq v r)/(McWordEq v (H (D j)))/'
 change_conclusion ZjLowerRun '/^(check ZjLowerRun$/,/^(/s/CxSub max (idx r) (BiS BiZ)/CxSub max (idx r) BiZ/'
@@ -3294,6 +3410,8 @@ mutate metadata-run-assigns '/^(thm ZrMeta$/,/^(/s/end u v loose free/end v u lo
 mutate metadata-run-budget '/^(thm ZrExit$/,/^(/s/test U b w) done/test U c w) done/' ZrExit
 mutate metadata-run-result '/^(thm ZrExit$/,/^(/s/test V n z/test V n v/' ZrExit
 mutate metadata-run-link '/^(thm ZrPosted$/,/^(/s/CxRead ptr L q (store l f)/CxRead ptr L q (store f l)/' ZrPosted
+mutate metadata-run-row '/^(thm ZrFields$/,/^(/s/run (P (ErStore k x y l f link)/run (P (ErStore k x y f l link)/' ZrFields
+mutate metadata-run-publish '/^(thm ZrFields$/,/^(/s/(ok (CxPut pick M (ptr q) z) b z)/(ok M b z)/' ZrFields
 mutate metadata-run-fields '/^(thm ZrPosted$/,/^(/s/give l f prefix lt/give f l prefix lt/' ZrPosted
 mutate metadata-run-bucket '/^(thm ZrPosted$/,/^(/s/ZlEight pick (ErStore k x y l f (H (ptr q)))/ZlEight pick (ErStore k x y l f McZero)/' ZrPosted
 mutate metadata-run-size '/^(thm ZrPosted$/,/^(/s/A a size H pushes/A a max H pushes/' ZrPosted
@@ -3309,6 +3427,189 @@ mutate metadata-run-promote '/^(thm ZrLift$/,/^(/s/(right (big tag u w H i U j z
 mutate metadata-run-origin '/^(thm ZrLift$/,/^(/s/ZqBound word pick max slot L limit ptr origin/ZqBound word pick max slot L limit ptr F/' ZrLift
 mutate metadata-run-charge '/^(thm ZrLift$/,/^(/s/promote k x y F s G b v call state/promote k x y F b G s v call state/' ZrLift
 mutate metadata-run-convert '/^(thm ZrSound$/,/^(/s/apart initialized convert/apart initialized boot/' ZrSound
+mutate lookup-run-sum '/^(thm ZsAt$/,/^(/s/p j actual sum result/p j sum actual result/' ZsAt
+mutate lookup-run-continuation '/^(thm ZsAt$/,/^(/s/(read p) room next/(read p) next room/' ZsAt
+mutate lookup-run-one '/^(thm ZsOne$/,/^(/s/ZsAt inj sep data len max i Pk1 (BiS i)/ZsAt inj sep data len max i Pk1 i/' ZsOne
+mutate lookup-run-two '/^(thm ZsTwo$/,/^(/s/ZsAt inj sep data len max i Pk2/ZsAt inj sep data len max i Pk1/' ZsTwo
+mutate lookup-run-seven '/^(thm ZsSeven$/,/^(/s/ZsAt inj sep data len max i Pk7 (BiS (FsSix i))/ZsAt inj sep data len max i Pk7 (FsSix i)/' ZsSeven
+mutate lookup-run-fields '/^(thm ZsHere$/,/^(/s/first second tag left right/first second tag right left/' ZsHere
+mutate lookup-run-match '/^(thm ZsHere$/,/^(/s/hit p (ZiHere/hit k (ZiHere/' ZsHere
+mutate lookup-run-empty '/^(thm ZsStop$/,/^(/s/ZiZero D a max idx k x y F p empty/ZiZero D a max idx k x y F McZero empty/' ZsStop
+mutate lookup-run-miss '/^(thm ZsStop$/,/^(/s/F p empty) run/F p empty) empty/' ZsStop
+mutate lookup-run-link '/^(thm ZsHop$/,/^(/s/hit v (ZiPrior/hit p (ZiPrior/' ZsHop
+mutate lookup-run-skip '/^(thm ZsHop$/,/^(/s/ZiMore D a max idx k x y F p/ZiMore D a max idx k x y F (F (D t))/' ZsHop
+mutate lookup-run-reject '/^(thm ZsReject$/,/^(/s/ZsSeven inj sep D a max i/ZsSeven inj sep D a max a/' ZsReject
+mutate lookup-run-stop '/^(thm ZsStep$/,/^(/s/ZsStop D a max idx k x y F b ok miss p/ZsStop D a max idx k x y F b ok miss k/' ZsStep
+mutate lookup-run-tag '/^(thm ZsStep$/,/^(/s/CxRead D a i tag/CxRead D a j tag/' ZsStep
+mutate lookup-run-left '/^(thm ZsStep$/,/^(/s/ZsOne inj sep D a max i left/ZsOne inj sep D a max i right/' ZsStep
+mutate lookup-run-right '/^(thm ZsStep$/,/^(/s/ZsTwo inj sep D a max i right/ZsTwo inj sep D a max j right/' ZsStep
+mutate lookup-run-compare '/^(thm ZsStep$/,/^(/s/firstRoom secondRoom same yes/secondRoom firstRoom same yes/' ZsStep
+mutate lookup-run-mismatch '/^(thm ZsStep$/,/^(/s/r same firstRoom yes secondRoom bad/r same firstRoom yes firstRoom bad/' ZsStep
+mutate lookup-run-induction '/^(thm ZsLoop$/,/^(/s/ZsStep inj sep D a max idx k x y/ZsStep inj sep D a max idx k y x/' ZsLoop
+mutate lookup-run-found '/^(thm ZsRun$/,/^(/s/F p v miss b ok/F p p miss b ok/' ZsRun
+mutate lookup-run-scan '/^(thm ZsRun$/,/^(/s/F p miss b ok/F k miss b ok/' ZsRun
+mutate lookup-run-result '/^(thm ZsResult$/,/^(/s/(BiRefl q) (BiRefl b)/(BiRefl b) (BiRefl q)/' ZsResult
+mutate lookup-run-guard '/^(thm ZsCheck$/,/^(/s/(give q (CxOkYes test (body (ZhAt q b))/(give q (CxOkYes test (body (ZhAt b b))/' ZsCheck
+mutate lookup-run-branch '/^(thm ZsBranch$/,/^(/s/(give q (CxOkNo test/(give q (CxOkYes test/' ZsBranch
+mutate lookup-run-calc '/^(thm ZsCalc$/,/^(/s/CxOkCalc op x y z/CxOkCalc op y x z/' ZsCalc
+mutate lookup-run-rem '/^(thm ZsRem$/,/^(/s/ZsCalc ZcMod x y use take/ZsCalc ZcDiv x y use take/' ZsRem
+mutate lookup-run-fold '/^(thm ZsFold$/,/^(/s/ZsCalc CxDiff max r fits/ZsCalc CxDiff max m fits/' ZsFold
+mutate lookup-run-alpha '/^(thm ZsPrefix$/,/^(/s/ZsFold max alpha L (idx k) (idx x) more/ZsFold max beta L (idx k) (idx x) more/' ZsPrefix
+mutate lookup-run-beta '/^(thm ZsPrefix$/,/^(/s/ZsFold max beta L u (idx y) last/ZsFold max beta L u (idx x) last/' ZsPrefix
+mutate lookup-run-debit '/^(thm ZsPrefix$/,/^(/s/CxOkSub max fuel Pk1 b/CxOkSub max fuel Pk1 fuel/' ZsPrefix
+mutate lookup-run-address '/^(thm ZsLookup$/,/^(/s/(let p (F (ptr q))/(let p (F (D q))/' ZsLookup
+mutate lookup-run-range '/^(thm ZsLookup$/,/^(/s/CxRead ptr L q loop F b ok/CxRead ptr L L loop F b ok/' ZsLookup
+mutate lookup-run-labels '/^(thm ZsLookup$/,/^(/s/ZsLoop inj sep D a max idx k x y/ZsLoop inj sep D a max idx k y x/' ZsLookup
+mutate lookup-run-load '/^(thm ZsSearch$/,/^(/s/CxOkGet ptr L q/CxOkGet ptr L L/' ZsSearch
+mutate lookup-run-path '/^(thm ZsSearch$/,/^(/s/ok miss (F (ptr q)) path/ok miss (F (D q)) path/' ZsSearch
+mutate lookup-run-charge '/^(thm ZsProject$/,/^(/s/next F fuel ok run R/next F cost ok run R/' ZsProject
+mutate lookup-run-bucket '/^(thm ZsProject$/,/^(/s/(miss q) ptr L q tail R/(miss q) ptr L b tail R/' ZsProject
+mutate lookup-run-hit '/^(thm ZsProject$/,/^(/s/(hit q b v head)/(hit q b out head)/' ZsProject
+mutate lookup-run-cutoff '/^(thm ZsProject$/,/^(/s/CxProceed (BiLt a cutoff)/CxProceed (BiLt b cutoff)/' ZsProject
+mutate lookup-run-reserve '/^(thm ZsProject$/,/^(/s/insert q b H A size head/insert q b F A size head/' ZsProject
+mutate lookup-run-apart '/^(thm ZsProject$/,/^(/s/reserve start cap apart missed push/reserve start cap missed apart push/' ZsProject
+mutate lookup-run-index '/^(thm ZsExecute$/,/^(/s/ZhThen max alpha beta L idx k x y/ZhThen max alpha beta L idx k y x/' ZsExecute
+mutate lookup-run-budget '/^(thm ZsExecute$/,/^(/s/ZsSearch D a max idx k x y F b ok/ZsSearch D a max idx k x y F fuel ok/' ZsExecute
+mutate lookup-run-return '/^(thm ZsExecute$/,/^(/s/(yes v found done)/(yes out found done)/' ZsExecute
+mutate lookup-run-grow '/^(thm ZsExecute$/,/^(/s/give H A size base moved/give F A size base moved/' ZsExecute
+mutate lookup-run-transfer '/^(thm ZsConvert$/,/^(/s/cost out run/cost k run/' ZsConvert
+mutate lookup-run-convert '/^(thm ZsSound$/,/^(/s/apart initialized convert/apart initialized boot/' ZsSound
+mutate slots-run-addition '/^(thm ZtGuard$/,/^(/s/PdNext BiS a Pk7/PdNext BiS a Pk6/' ZtGuard
+mutate slots-run-sum '/^(thm ZtGuard$/,/^(/s/sum eight/eight sum/' ZtGuard
+mutate slots-run-carry '/^(thm ZtGuard$/,/^(/s/BiUp (BlP8 n) m/BiUp (BlP8 n) r/' ZtGuard
+mutate slots-run-mul '/^(thm ZtHaMul$/,/^(/s/(inj i Pk1 eq)/(inj i BiZ eq)/' ZtHaMul
+mutate slots-run-mono '/^(thm ZtHaMono$/,/^(/s/NsShift i b z plus/NsShift i i z plus/' ZtHaMono
+mutate slots-run-remainder '/^(thm ZtHalf$/,/^(/s/BiDown inj r Pk1 small/BiDown inj r BiZ small/' ZtHalf
+mutate slots-run-odd '/^(thm ZtHalf$/,/^(/s/BiUp limit (BiS p) upper/BiUp limit p upper/' ZtHalf
+mutate slots-run-bound '/^(thm ZtHalf$/,/^(/s/NsShift half half p doubled/NsShift half cap p doubled/' ZtHalf
+mutate slots-run-half '/^(thm ZtSelected$/,/^(/s/ZtHalf inj sep cap limit half t/ZtHalf inj sep cap limit t half/' ZtSelected
+mutate slots-run-double '/^(thm ZtSelected$/,/^(/s/PdTotal BiS cap cap nat/PdTotal BiS need cap nat/' ZtSelected
+mutate slots-run-overflow '/^(thm ZtSelected$/,/^(/s/(above high)/(above low)/' ZtSelected
+mutate slots-run-capacity '/^(thm ZtSelected$/,/^(/s/choose t plus (below low)/choose cap plus (below low)/' ZtSelected
+mutate slots-run-request '/^(thm ZtSelected$/,/^(/s/(BiUp t need enough)/(BiUp need t enough)/' ZtSelected
+mutate slots-run-selected '/^(thm ZtGrown$/,/^(/s/repeat (BiEq size) (BiRefl size)/repeat (BiEq size) (BiRefl cap)/' ZtGrown
+mutate slots-run-heap '/^(thm ZtGrown$/,/^(/s/give H A size/give F A size/' ZtGrown
+mutate slots-run-buffer '/^(thm ZtGrown$/,/^(/s/give H A size/give H D size/' ZtGrown
+mutate slots-run-choice '/^(thm ZtGrown$/,/^(/s/use twice sum exact/use cap sum exact/' ZtGrown
+mutate slots-run-reuse '/^(thm ZtReuse$/,/^(/s/P D F) h) (BiRefl cap)/P D F) h) (BiRefl need)/' ZtReuse
+mutate slots-run-guard '/^(thm ZtReserved$/,/^(/s/ZtGuard inj sep a limit room need/ZtGuard inj sep a limit need room/' ZtReserved
+mutate slots-run-stay '/^(thm ZtReserved$/,/^(/s/give F D cap (ZtReuse/give F D end (ZtReuse/' ZtReserved
+mutate slots-run-move '/^(thm ZtReserved$/,/^(/s/twice bound short plus chosen R give/twice bound short plus chosen R chosen/' ZtReserved
+mutate slots-run-separate '/^(thm ZtInserted$/,/^(/s/end size live enough/end size enough live/' ZtInserted
+mutate slots-run-schedule '/^(thm ZtInserted$/,/^(/s/size base reserved start length/size base reserved length start/' ZtInserted
+mutate slots-run-search '/^(thm ZtLookup$/,/^(/s/(miss T) ptr L q bound/(miss T) ptr L L bound/' ZtLookup
+mutate slots-run-cutoff '/^(thm ZtLookup$/,/^(/s/CxProceed test S F b ok tail/CxProceed test T F b ok tail/' ZtLookup
+mutate slots-run-replace '/^(thm ZtLookup$/,/^(/s/(replace body)/body/' ZtLookup
+mutate slots-run-branch '/^(thm ZtProject$/,/^(/s/ptr L q cutoff (S q) (T q)/ptr L q cutoff (T q) (S q)/' ZtProject
+mutate slots-run-resume '/^(thm ZtProject$/,/^(/s/F fuel ok (bucket T) head/F b ok (bucket T) head/' ZtProject
+mutate slots-run-convert '/^(thm ZtConvert$/,/^(/s/cost out run/cost k run/' ZtConvert
+mutate slots-run-history '/^(thm ZtSound$/,/^(/s/apart initialized convert/apart initialized boot/' ZtSound
+mutate live-copy-observed '/^(thm ZuFrame$/,/^(/s/(hf q keep) (fg q keep)/(fg q keep) (hf q keep)/' ZuFrame
+mutate live-copy-apart '/^(thm ZuFrame$/,/^(/s/(apart i high q keep)/(apart i low q keep)/' ZuFrame
+mutate live-copy-address '/^(thm ZuFrame$/,/^(/s/CxReadOther pick V (A i)/CxReadOther pick V (A a)/' ZuFrame
+mutate live-copy-build '/^(thm ZuMove$/,/^(/s/ZiBuild D A pick G/ZiBuild A D pick G/' ZuMove
+mutate live-copy-separation '/^(thm ZuMove$/,/^(/s/disjoint i j (BiTrans/disjoint j i (BiTrans/' ZuMove
+mutate live-copy-destination '/^(thm ZuMove$/,/^(/s/give J (inr/give G (inr/' ZuMove
+mutate live-copy-prefix '/^(thm ZuCells$/,/^(/s/(first i live)/(source i live)/' ZuCells
+mutate live-copy-direction '/^(thm ZuCells$/,/^(/s/(source i live) (second i live)/(second i live) (source i live)/' ZuCells
+mutate live-copy-layout '/^(thm ZuModel$/,/^(/s/ZuMove D A pick G a/ZuMove D A pick F a/' ZuModel
+mutate live-copy-physical '/^(thm ZuModel$/,/^(/s/ZuCells D A a F G H J/ZuCells D A a F G J H/' ZuModel
+mutate live-copy-frame '/^(thm ZuModel$/,/^(/s/mux apart other frame writes/mux apart frame other writes/' ZuModel
+mutate live-copy-effect '/^(thm ZuGrow$/,/^(/s/ZuModel inj sep live D A pick a F G H/ZuModel inj sep live D A pick a F H G/' ZuGrow
+mutate live-copy-base '/^(thm ZuGrow$/,/^(/s/give J A moved/give J D moved/' ZuGrow
+mutate live-copy-witness '/^(thm ZuGrow$/,/^(/s/observe H same ready/observe J same ready/' ZuGrow
+mutate live-copy-first '/^(thm ZuSelectCase$/,/^(/s/(first x)/x/' ZuSelectCase
+mutate live-copy-second '/^(thm ZuSelectCase$/,/^(/s/(second y)/y/' ZuSelectCase
+mutate live-copy-double '/^(thm ZuSelect$/,/^(/s/(advance t) (advance need)/(advance need) (advance t)/' ZuSelect
+mutate live-copy-exact '/^(thm ZuSelect$/,/^(/s/(advance need) double path/(advance cap) double path/' ZuSelect
+mutate live-copy-half '/^(thm ZuSelect$/,/^(/s/give h nat div/give limit nat div/' ZuSelect
+mutate live-copy-room '/^(thm ZuContinue$/,/^(/s/give room need diff fit sum/give need room diff fit sum/' ZuContinue
+mutate live-copy-growth '/^(thm ZuContinue$/,/^(/s/ZuSelect need cap limit before after grow/ZuSelect cap need limit before after grow/' ZuContinue
+mutate live-copy-reuse '/^(thm ZuReserved$/,/^(/s/next F before ready/next G before ready/' ZuReserved
+mutate live-copy-size '/^(thm ZuReserved$/,/^(/s/give H J A size reserve enough view ready/give H J A cap reserve enough view ready/' ZuReserved
+mutate live-copy-related '/^(thm ZuReserved$/,/^(/s/give H J A size reserve enough view ready/give J H A size reserve enough view ready/' ZuReserved
+mutate live-copy-now '/^(thm ZuPut$/,/^(/s/CxReadNow pick G (A a)/CxReadNow pick F (A a)/' ZuPut
+mutate live-copy-previous '/^(thm ZuPut$/,/^(/s/BiDown inj i a lt/BiDown inj a i lt/' ZuPut
+mutate live-copy-other '/^(thm ZuPut$/,/^(/s/CxReadOther pick G (A a)/CxReadOther pick G (A q)/' ZuPut
+mutate live-copy-cache '/^(thm ZuEight$/,/^(/s/pick U5 V5 (r Rw5)/pick U5 V5 (r Ic4)/' ZuEight
+mutate live-copy-link '/^(thm ZuEight$/,/^(/s/pick U7 V7 (r Rw7)/pick U7 V6 (r Rw7)/' ZuEight
+mutate live-copy-return '/^(thm ZuEight$/,/^(/s/(apart h l7) p7/(apart h l7) p6/' ZuEight
+mutate live-copy-bounds '/^(thm ZuSequence$/,/^(/s/ZlBounds pick r K A a size F run/ZlBounds pick r K A a size G run/' ZuSequence
+mutate live-copy-logical '/^(thm ZuSequence$/,/^(/s/ZlRun pick r Q A a size G enough/ZlRun pick r Q A a size F enough/' ZuSequence
+mutate live-copy-finish '/^(thm ZuSequence$/,/^(/s/give M (ZuEight/give J (ZuEight/' ZuSequence
+mutate live-copy-capacity '/^(thm ZuAppend$/,/^(/s/G stage cap limit length capacity/G stage cap limit capacity length/' ZuAppend
+mutate live-copy-push '/^(thm ZuAppend$/,/^(/s/live A a pick H J r size K/live A a pick J H r size K/' ZuAppend
+mutate live-copy-reserve '/^(thm ZuAppend$/,/^(/s/give A size J reserved/give A size H reserved/' ZuAppend
+mutate physical-node-condition '/^(thm ZvIf$/,/^(/s/pass (yes taken)/pass (no taken)/' ZvIf
+mutate physical-node-trap '/^(thm ZvCheck$/,/^(/s/test S T CxTrap/test T S CxTrap/' ZvCheck
+mutate physical-node-operand '/^(thm ZvCalc$/,/^(/s/CxOkCalc op x y i/CxOkCalc op y x i/' ZvCalc
+mutate physical-node-difference '/^(thm ZvSub$/,/^(/s/CxDiff x y S T step/CxDiff y x S T step/' ZvSub
+mutate physical-node-addition '/^(thm ZvAdd$/,/^(/s/PdPlus x y S T step/PdPlus y x S T step/' ZvAdd
+mutate physical-node-read '/^(thm ZvRead$/,/^(/s/step (F (D i)) next/step (G (D i)) next/' ZvRead
+mutate physical-node-offset '/^(thm ZvField$/,/^(/s/ok end max i off/ok end max off i/' ZvField
+mutate physical-node-dispatch '/^(thm ZvDispatch$/,/^(/s/branch pi A B/branch lam A B/' ZvDispatch
+mutate physical-node-local '/^(thm ZvLocal$/,/^(/s/binary (leaf f)/binary (leaf x)/' ZvLocal
+mutate physical-node-tags '/^(thm ZvTags$/,/^(/s/(add nextA) (add nextB)/(add nextB) (add nextA)/' ZvTags
+mutate physical-node-lower '/^(thm ZvLower$/,/^(/s/(carry (word n))/(carry r)/' ZvLower
+mutate physical-node-maximum '/^(thm ZvMax$/,/^(/s/i off S T copy carry/i off T S copy carry/' ZvMax
+mutate physical-node-pair '/^(thm ZvPair$/,/^(/s/(idx y) Pk3 (first S)/(idx x) Pk3 (first S)/' ZvPair
+mutate physical-node-publish '/^(thm ZvPublish$/,/^(/s/carry u (other u active)/carry q (other u active)/' ZvPublish
+mutate physical-node-stored '/^(thm ZvSequence$/,/^(/s/give (CxPut pick M (ptr q) z)/give (CxPut pick J (ptr q) z)/' ZvSequence
+mutate physical-node-children '/^(thm ZvMeta$/,/^(/s/idx k x y S T copy step/idx k y x S T copy step/' ZvMeta
+mutate physical-node-link '/^(thm ZvLink$/,/^(/s/ErStore k x y l f link) size mux/ErStore k x y l f z) size mux/' ZvLink
+mutate physical-node-push '/^(thm ZvPush$/,/^(/s/q (word a) b ok k x y size/q (word max) b ok k x y size/' ZvPush
+mutate physical-node-probe '/^(thm ZvProbe$/,/^(/s/field Pk7 again again/field Pk2 again again/' ZvProbe
+mutate physical-node-loop '/^(thm ZvLoop$/,/^(/s/step q (ZvProbe/step p (ZvProbe/' ZvLoop
+mutate physical-node-modulus '/^(thm ZvRem$/,/^(/s/ZcMod x y S T step/ZcMod y x S T step/' ZvRem
+mutate physical-node-product '/^(thm ZvTimes$/,/^(/s/ZcDiv max y (bound S)/ZcDiv max x (bound S)/' ZvTimes
+mutate physical-node-fold '/^(thm ZvFold$/,/^(/s/ZvAdd F G b ok end max m r/ZvAdd F G b ok end max r m/' ZvFold
+mutate physical-node-debit '/^(thm ZvHead$/,/^(/s/(step q b)/(step q fuel)/' ZvHead
+mutate physical-node-saved '/^(thm ZvOnce$/,/^(/s/ErStore k x y l f (J (ptr q))/ErStore k x y l f (J (ptr L))/' ZvOnce
+mutate physical-node-path '/^(thm ZvPath$/,/^(/s/(heads q)/(heads L)/' ZvPath
+mutate physical-node-view '/^(thm ZvView$/,/^(/s/same i lt) read/same n lt) read/' ZvView
+mutate physical-node-length '/^(thm ZvLength$/,/^(/s/BiZ stride rows (BiSelf BiZ)/BiZ stride rows (BiSelf n)/' ZvLength
+mutate physical-node-commit '/^(thm ZvCommit$/,/^(/s/base length offset same/target length offset same/' ZvCommit
+mutate physical-node-half '/^(thm ZvSelected$/,/^(/s/send h nat div way/send cap nat div way/' ZvSelected
+mutate physical-node-twice '/^(thm ZvSelected$/,/^(/s/use t sum which/use need sum which/' ZvSelected
+mutate physical-node-chosen '/^(thm ZvSelected$/,/^(/s/give t ready/give need ready/' ZvSelected
+mutate physical-node-reuse '/^(thm ZvReplay$/,/^(/s/give G D cap ready/give G D need ready/' ZvReplay
+mutate physical-node-copy '/^(thm ZvReplay$/,/^(/s/send J A moved next/send J D moved next/' ZvReplay
+mutate physical-node-room '/^(thm ZvReplay$/,/^(/s/use room need diff/use need room diff/' ZvReplay
+mutate physical-node-pinned '/^(thm ZvReserve$/,/^(/s/(P H B n) (P J A size)/(P H B n) (P G A size)/' ZvReserve
+mutate physical-node-limit '/^(thm ZvReserve$/,/^(/s/cap limit pinned nat fixed/limit cap pinned nat fixed/' ZvReserve
+mutate physical-node-both '/^(thm ZvReserve$/,/^(/s/(Q X C m)/(Q G C m)/' ZvReserve
+mutate physical-node-scan '/^(thm ZvScan$/,/^(/s/ZoStable idx ptr L G F/ZoStable idx ptr L F G/' ZvScan
+mutate physical-node-head '/^(thm ZvScan$/,/^(/s/same (ptr j)/same (ptr L)/' ZvScan
+mutate physical-node-identity '/^(thm ZvIdentity$/,/^(/s/(RwId (F (A i)))/(RwId (F i))/' ZvIdentity
+mutate physical-node-choose '/^(thm ZvChoose$/,/^(/s/give H J A size reserve/give J H A size reserve/' ZvChoose
+mutate physical-node-buffer '/^(thm ZvClose$/,/^(/s/give (use J A size R)/give (use G A size R)/' ZvClose
+mutate physical-node-close '/^(thm ZvClose$/,/^(/s/base start count apart push/base start start apart push/' ZvClose
+mutate physical-node-return '/^(thm ZvReturn$/,/^(/s/q b G fuel end next moved/q b F fuel end next moved/' ZvReturn
+mutate physical-node-miss-index '/^(thm ZvReturn$/,/^(/s/(miss q) ptr L q/(miss L) ptr L q/' ZvReturn
+mutate physical-node-opened '/^(thm ZvOpened$/,/^(/s/give J A size r H valid/give G A size r H valid/' ZvOpened
+mutate physical-node-apart '/^(thm ZvOpened$/,/^(/s/apart i lt (ptr j)/apart i lt (ptr L)/' ZvOpened
+mutate physical-node-miss '/^(thm ZvMiss$/,/^(/s/give H U after view done checked/give H G after view done checked/' ZvMiss
+mutate physical-node-hit '/^(thm ZvRun$/,/^(/s/give F G b v state/give F F b v state/' ZvRun
+mutate physical-node-cutoff '/^(thm ZvRun$/,/^(/s/test (copy q) CxNone G b end low checked/test (copy q) CxNone F b end low checked/' ZvRun
+mutate physical-node-descriptor '/^(thm ZvDescriptor$/,/^(/s/(K (places n) (at/(K (places L) (at/' ZvDescriptor
+mutate physical-node-node '/^(thm ZvNode$/,/^(/s/sizes F G atKey peak run/sizes G F atKey peak run/' ZvNode
+mutate physical-node-exit '/^(thm ZvNode$/,/^(/s/send U after view logical/send G after view logical/' ZvNode
+mutate physical-node-slot '/^(thm ZvSlot$/,/^(/s/ZvPublish live D a F G pick i v/ZvPublish live D a F G pick a v/' ZvSlot
+mutate physical-node-word '/^(thm ZvIncr$/,/^(/s/ZvSlot live D a F G pick slot (word j)/ZvSlot live D a F G pick slot (word old)/' ZvIncr
+mutate physical-node-reload '/^(thm ZvIncr$/,/^(/s/read M U updated/read F G view/' ZvIncr
+mutate physical-node-carry '/^(thm ZvCarry$/,/^(/s/give U reached/give G reached/' ZvCarry
+mutate physical-node-input '/^(thm ZvInput$/,/^(/s/same (McWordEq x)/same (McWordEq y)/' ZvInput
+mutate physical-node-tick '/^(thm ZvTick$/,/^(/s/valid (tick G b U c w/valid (tick G b H c w/' ZvTick
+mutate physical-node-store '/^(thm ZvStore$/,/^(/s/CxOkAdd max i off room j twice/CxOkAdd max i off room i twice/' ZvStore
+mutate physical-node-edit '/^(thm ZvEdit$/,/^(/s/pick max i Pk5 v b exit cost out view run/pick max i Pk6 v b exit cost out view run/' ZvEdit
+mutate physical-node-closed '/^(thm ZvEdit$/,/^(/s/(copied c lt/(copied j lt/' ZvEdit
+mutate physical-node-change '/^(thm ZvChange$/,/^(/s/F G command peak edit/G F command peak edit/' ZvChange
+mutate physical-node-seen '/^(thm ZvChange$/,/^(/s/target source step ready/source target step ready/' ZvChange
+mutate physical-node-issue '/^(thm ZvIssue$/,/^(/s/syntax prior checked call ready/syntax prior checked run ready/' ZvIssue
+mutate physical-node-fresh '/^(thm ZvIssue$/,/^(/s/frame slot active/frame b active/' ZvIssue
+mutate physical-node-history '/^(thm ZvHistory$/,/^(/s/history paired seed/history hi seed/' ZvHistory
+mutate physical-node-initial '/^(thm ZvHistory$/,/^(/s/(len origin) origin/(last origin) origin/' ZvHistory
+mutate physical-node-physical '/^(thm ZvHistory$/,/^(/s/actual bare origin state/bare actual origin state/' ZvHistory
 mutate append-false-check '/^(thm JaDeclStep$/,/^(thm JaAskStep$/s/(MjCount count False)/(MjCount count MdTrue)/' JaDeclStep
 # Re-translate changed source. Skip the review copy comparison here so
 # the HOL proof itself must reject these well-formed translated programs.
@@ -3393,6 +3694,8 @@ bad_runtime() {
         ./nodestore bucket < altered.c > changed || rc=$?
     elif [ "$1" = walkread ]; then
         ./nodestore walk < altered.c > changed || rc=$?
+    elif [ "$1" = reserveread ]; then
+        ./nodestore reserve < altered.c > changed || rc=$?
     elif [ "$1" = eqread ]; then
         ./headread equal < altered.c > changed || rc=$?
     elif [ "$1" = structread ]; then
@@ -3920,6 +4223,20 @@ bad_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*
 bad_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { /^v_a->field_buckets.data\[/ { n; s/ = v_t;/ = v_h;/; }; }'
 bad_runtime nodestore '/^static void f_slot_vec_push(/s/v->len++/v->len/'
 bad_runtime nodestore '/^static m_bool f_slot_vec_try_reserve(/,/return 1;}/s/needed<v->cap\*2/needed<=v->cap*2/'
+bad_runtime reserveread '/^static m_bool f_slot_vec_try_reserve(/,/v->cap=needed;return 1;}/s/n>limit-v->len/n>=limit-v->len/'
+bad_runtime reserveread '/^static m_bool f_slot_vec_try_reserve(/,/v->cap=needed;return 1;}/s/needed=v->len+n/needed=v->cap+n/'
+bad_runtime reserveread '/^static m_bool f_slot_vec_try_reserve(/,/v->cap=needed;return 1;}/s/needed<=v->cap/needed<v->cap/'
+bad_runtime reserveread '/^static m_bool f_slot_vec_try_reserve(/,/v->cap=needed;return 1;}/s@v->cap<=limit/2@v->cap<limit/2@'
+bad_runtime reserveread '/^static m_bool f_slot_vec_try_reserve(/,/v->cap=needed;return 1;}/s/needed<v->cap\*2/needed<=v->cap*2/'
+bad_runtime reserveread '/^static m_bool f_slot_vec_try_reserve(/,/v->cap=needed;return 1;}/s/needed=v->cap\*2/needed=v->cap/'
+bad_runtime reserveread '/^static m_bool f_slot_vec_try_reserve(/,/v->cap=needed;return 1;}/s/needed\*sizeof/needed+sizeof/'
+bad_runtime reserveread '/^static m_bool f_slot_vec_try_reserve(/,/v->cap=needed;return 1;}/s/if(!p)/if(p)/'
+bad_runtime reserveread '/^static m_bool f_slot_vec_try_reserve(/,/v->cap=needed;return 1;}/s/v->data=p;/v->data=v->data;/'
+bad_runtime reserveread '/^static m_bool f_slot_vec_try_reserve(/,/v->cap=needed;return 1;}/s/v->cap=needed/v->cap=n/'
+bad_runtime reserveread '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/s/ = 8ULL;/ = 7ULL;/'
+bad_runtime reserveread '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/s/ = 160000000ULL;/ = 160000001ULL;/'
+bad_runtime reserveread '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { / = f_[0-9]*_first(/ { n; s/ = v_x;/ = v_y;/; }; }'
+bad_runtime reserveread '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { /^m_usize v_link = /,$s/ = v_loose;/ = v_free;/; }'
 bad_runtime nodestore '/^m_usize f_[0-9]*_first(.*) {$/,/^}/s/ = 1ULL;/ = 2ULL;/'
 change_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { /^m_usize v_link = /,$s/ = v_x;/ = v_y;/; }' EzStore
 change_runtime nodestore '/^m_opt_usize f_[0-9]*_node(.*) {$/,/^m_opt_unit f_[0-9]*_initialize(.*) {$/ { /^m_usize v_link = /,$s/ = v_loose;/ = v_free;/; }' EzStore

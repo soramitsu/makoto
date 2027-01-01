@@ -116,7 +116,18 @@ answer() {
             echo "$name: the certificate has another name"
         fi
     fi
-    if [ "$same" = 1 ]; then echo "$name" >> "$tmp/equal"; else echo "$name" >> "$tmp/other"; fi
+    if [ "$same" = 0 ]; then
+        echo "$name" >> "$tmp/other"
+        return 0
+    fi
+    echo "$name" >> "$tmp/equal"
+    # Later parts need the status and the certificate, and the labels two of
+    # the changed certificates.
+    rm -rf "$dir"/raw.* "$dir/out" "$dir/err" "$dir/record" "$dir/w/empty" "$dir/w/ctrl"
+    case $name in
+        forge-aux-narrowed-3 | forge-floor) ;;
+        forge-*) rm -rf "$cases/forge/${name#forge-}" ;;
+    esac
 }
 : > "$tmp/equal"
 : > "$tmp/other"

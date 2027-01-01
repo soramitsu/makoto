@@ -266,6 +266,15 @@ fn declare(t: &[u8], at: usize, end: usize, s: &mut State, w: &mut World, o: &Ob
         add_binder(&mut s.g,id,c,PLAIN);
         return true;
     }
+    if begins(&t,at,b"given ") {
+        // A name for a variable of the goal as the rules have left it.
+        let id = ob_term::name(&t[first..word_stop(&t,first,end)],&mut w.t);
+        let k = number(&t[after_word(&t,first,end)..end]) as usize;
+        if k >= np_goal::binder_count(&s.g) { s.scope.failed = true; return true; }
+        let v = ob_term::var(s.g.binders[np_goal::BIND*k],&mut w.t);
+        define(id,v,&mut s.scope);
+        return true;
+    }
     if begins(&t,at,b"def ") {
         let e = word_stop(&t,first,end);
         let id = ob_term::name(&t[first..e],&mut w.t);
@@ -700,6 +709,15 @@ fn check(k: &mut Kernel, t: &[u8], at: usize, end: usize, s: &mut State, known: 
         let why = name_text(&w,b.why);
         cat(&mut out,&why);
         return !ok && holds(&why,&t[first..end]);
+    }
+    if begins(&t,at,b"drops ") {
+        // The arithmetic leaves a hypothesis out for a reason.
+        let mut b = np_rows::no_branches();
+        let ok = np_lower::lower(&s.g,&mut b,&mut w.t);
+        if !ok { let why = name_text(&w,b.why); cat(&mut out,&why); return false; }
+        let why = name_text(&w,b.note);
+        cat(&mut out,&why);
+        return b.note != 0 && holds(&why,&t[first..end]);
     }
     if begins(&t,at,b"by ") {
         // A translation and whether it leads to a proof.

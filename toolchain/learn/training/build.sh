@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the lookup training command with its package and proof stages.
+# Build the lookup, numeric and warm-start command with its package and proof stages.
 #   build.sh COMPILER NEW_DIRECTORY STAGES
 # STAGES is libexec/makoto of the installation to test. NEW_DIRECTORY
 # receives bin/kamotsu and private copies of those programs.
@@ -50,6 +50,11 @@ hash() { if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"; else sh
 main=toolchain/learn/training/training_main.mkt
 std="binary64 byte_index byte_writer bytes decimal directory file_args file_buffer file_snapshot float_shortest
     fs git_tree hex json json_object json_order json_string json_text json_value little_endian path sha256 unicode utf8"
+add syntax syn_ utf8
+add learn '' general/distinct extrema/heap big/quotient
+add learn/evaluate_command leval_ cells file rows table layout execute
+add learn/exact '' sampler options features models ratio interval linear minimax basis compact fitting cuts segments \
+    planes planes_tree search lex_formula lex_division lex_result lex_render lex_miss lex_heads
 . toolchain/learn/training/modules.sh
 # Include every selected source and companion in the identity of this driver.
 # shellcheck disable=SC2086

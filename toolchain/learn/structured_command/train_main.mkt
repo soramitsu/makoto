@@ -18,7 +18,13 @@
 //        chain of DEPTH nodes, whose links alternate from the second one up.
 //        LEAF and TOP are bytes such as 7,0 for the last node and for a node
 //        above the chain. RIGHT is a leaf for the other link of that node.
-//        The nodes of the chain hold zeros. `-` leaves out TOP or RIGHT
+//        The nodes of the chain hold zeros. LEAF/NODE/SIDE gives them the
+//        bytes NODE and a leaf SIDE on the other link, and the links begin
+//        with the other one. `-` leaves out TOP or RIGHT
+//   train other FILE NEW_CORE OPTION..
+//        compare the teacher with the new function on the graphs of FILE,
+//        which has the form of --inputs, and print one line for each: the
+//        bytes of its result, where 0*9 stands for nine zeros
 use cert_text::put;
 use int_heap::Heap;
 use int_heap::V;
@@ -215,22 +221,42 @@ fn tree_node(h: &mut Heap, t: &Tree, id: u64, values: &[u64], a: V, b: V) -> V u
     V { t: int_heap::STRUCT | (id << 32), d: d }
 }
 
+// The bytes before, between or after the slashes of a word.
+fn section(words: &[u8], which: usize) -> Vec<u64> uses alloc {
+    let mut at = 0usize;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..words.len() {
+        if words[i] == 47 {
+            at += 1;
+            continue;
+        }
+        if at == which { put(&mut out,&words[i..i+1]); }
+    }
+    numbers(&out)
+}
+
 fn deep(x: &mut Exec, p: &image::Image, s: &Setting, target: usize) -> u8 uses alloc,env,io {
     let depth = given(2);
-    let leaf = given(3);
+    let chain = argument(3);
+    let leaf = section(&chain,0);
+    let inner = section(&chain,1);
+    let side = section(&chain,2);
     let top = given(4);
     let right = given(5);
     if depth.len() != 1 { return fail(b"expected a depth"); }
     let id = lstr_forest::record(&p,s.teacher,false);
     let t = lstr_forest::tree(&p,s.teacher,id,false,&s.args,&s.prefix);
     let none = V { t: 0, d: 0 };
-    let zeros = [0u64; 1];
+    let comb = side.len() > 0;
     let mut v = tree_node(&mut x.h,&t,id,&leaf,none,none);
     for i in 1u64..depth[0] {
         let mut a = none;
         let mut b = none;
-        if t.links.len() == 1 || i % 2 == 0 { a = v; } else { b = v; }
-        v = tree_node(&mut x.h,&t,id,&zeros,a,b);
+        if comb {
+            let other = tree_node(&mut x.h,&t,id,&side,none,none);
+            if i % 2 == 1 { a = v; b = other; } else { a = other; b = v; }
+        } else if t.links.len() == 1 || i % 2 == 0 { a = v; } else { b = v; }
+        v = tree_node(&mut x.h,&t,id,&inner,a,b);
     }
     if top.len() > 0 {
         let mut other = none;
@@ -239,6 +265,7 @@ fn deep(x: &mut Exec, p: &image::Image, s: &Setting, target: usize) -> u8 uses a
     }
     let args = [v.t,v.d];
     let mut nodes = depth[0] as usize;
+    if comb { nodes = 2*nodes-1; }
     if top.len() > 0 { nodes += 1; }
     if right.len() > 0 { nodes += 1; }
     let rows = [nodes];
@@ -261,6 +288,52 @@ fn deep(x: &mut Exec, p: &image::Image, s: &Setting, target: usize) -> u8 uses a
     0
 }
 
+// The same values as the teacher gives for one graph.
+fn same(x: &mut Exec, p: &image::Image, s: &Setting, target: usize, args: &[u64], nodes: usize, made: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let f = lstr_train::form(&p,&s);
+    let rows = [nodes];
+    let mut wanted: Vec<u64> = vec_new();
+    let mut counts: Vec<usize> = vec_new();
+    let mut steps = 0u64;
+    if !lstr_observe::results(&mut x,&p,s.teacher,&args,args.len(),f,&rows,s.length,&mut wanted,&mut counts,&mut steps,&mut problem) { return false; }
+    if !lstr_observe::results(&mut x,&p,target,&args,args.len(),f,&rows,s.length,&mut made,&mut counts,&mut steps,&mut problem) { return false; }
+    if made.len() != wanted.len() { put(&mut problem,b"another length than the teacher"); return false; }
+    for i in 0usize..made.len() { if made[i] != wanted[i] { put(&mut problem,b"another value than the teacher"); return false; } }
+    true
+}
+
+fn repeated(values: &[u64], out: &mut Vec<u8>) uses alloc {
+    let mut from = 0usize;
+    for i in 1usize..values.len()+1 {
+        if i < values.len() && values[i] == values[from] { continue; }
+        if from > 0 { put(&mut out,b" "); }
+        cert_text::number(&mut out,values[from]);
+        if i-from > 1 { put(&mut out,b"*"); cert_text::number(&mut out,(i-from) as u64); }
+        from = i;
+    }
+    put(&mut out,b"\n");
+}
+
+fn other(x: &mut Exec, p: &image::Image, s: &Setting, target: usize, path: &[u8]) -> u8 uses alloc,env,fs,io {
+    let mut problem: Vec<u8> = vec_new();
+    let mut d = cert_value::new();
+    let all = lstr_json::load(&path,&mut d,&mut problem);
+    if all == cert_value::NONE { return fail(&problem); }
+    let mut g = lstr_inputs::graphs();
+    let mut args: Vec<u64> = vec_new();
+    if !lstr_inputs::read(&mut x.h,&d,all,lstr_inputs::channels(&p,s.teacher),false,&mut g,&mut args,&mut problem) { return fail(&problem); }
+    let n = lstr_inputs::count(&g);
+    let cells = args.len()/n;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..n {
+        let mut made: Vec<u64> = vec_new();
+        if !same(&mut x,&p,&s,target,&args[i*cells..(i+1)*cells],lstr_inputs::vertices(&g,i),&mut made,&mut problem) { return fail(&problem); }
+        repeated(&made,&mut out);
+    }
+    print_bytes(&out);
+    0
+}
+
 fn answer(p: &image::Image, t: &Options, mode: &[u8], a: &[u8], b: &[u8]) -> u8 uses alloc,env,fs,io {
     let first = cert_text::fill(b"{}::{}",&t.module,&t.item,b"");
     let second = cert_text::fill(b"{}::{}",&t.target_module,&t.target,b"");
@@ -274,6 +347,7 @@ fn answer(p: &image::Image, t: &Options, mode: &[u8], a: &[u8], b: &[u8]) -> u8 
     if way == lstr_train::REFUSED { return fail(&problem); }
     let mut x = int_state::exec(&p);
     if equal(&mode,b"deep") { return deep(&mut x,&p,&s,target); }
+    if equal(&mode,b"other") { return other(&mut x,&p,&s,target,&a); }
     let mut f = lstr_fit::start(&t,&s,lstr_train::form(&p,&s));
     if !lstr_train::train(&mut x,&p,&s,&t,&mut f,&mut problem) { return fail(&problem); }
     if equal(&mode,b"show") { let out = models(&f); print_bytes(&out); return 0; }
@@ -289,10 +363,11 @@ fn main() -> u8 uses alloc,env,fs,io {
     let mode = argument(1);
     let mut i = 0usize;
     if equal(&mode,b"show") || equal(&mode,b"wrong") { i = 2; }
+    if equal(&mode,b"other") { i = 3; }
     if equal(&mode,b"check") { i = 4; }
     if equal(&mode,b"write") { i = 5; }
     if equal(&mode,b"deep") { i = 6; }
-    if i == 0 { return fail(b"usage: train show | wrong | write SOURCE DIRECTORY RANK | check NEW_CORE RANK | deep DEPTH LEAF TOP RIGHT, then CORE OPTION.."); }
+    if i == 0 { return fail(b"usage: train show | wrong | write SOURCE DIRECTORY RANK | check NEW_CORE RANK | other FILE | deep DEPTH LEAF TOP RIGHT, then CORE OPTION.."); }
     let file = argument(i);
     let mut words = cert_text::list();
     while true {

@@ -1,0 +1,259 @@
+; The goals of small programs, moved from symex/v2_tests.rs of crates/ukehi: the
+; stated program has a proof, and the same program with a weaker contract has none.
+; The programs are those of toolchain/obligations/cases/rules2.cases. cases/lower.cases
+; describes the form.
+
+== break edges keep their own values at the exit
+(package t)
+(fn main::f ((b bool) (c bool)) u32 (ensures (<= result 2u32)) (mut x u32)
+  (do (let x 0u32)
+      (while () true ((== x 0u32)) ()
+        (if b ((store x 1u32) (break 0)) ())
+        (if c ((store x 2u32) (break 0)) ())
+        (break 0))
+      (return x)))
+--
+goal main::f#s9.postcondition.1
+by direct yes
+by contextual yes
+
+== break edges do not all leave one
+(package t)
+(fn main::f ((b bool) (c bool)) u32 (ensures (== result 1u32)) (mut x u32)
+  (do (let x 0u32)
+      (while () true ((== x 0u32)) ()
+        (if b ((store x 1u32) (break 0)) ())
+        (if c ((store x 2u32) (break 0)) ())
+        (break 0))
+      (return x)))
+--
+goal main::f#s9.postcondition.1
+by direct no
+by contextual no
+
+== a continue proves the invariant and the measure at its place
+(package t)
+(fn main::g ((n u32)) () (mut i u32) (var t bool) (var u u32) (var e bool)
+  (do (let i 0u32)
+      (while ((let t (< i n))) t ((<= i n)) ((- (lift n) (lift i)))
+        (let u (+ i 1u32)) (store i u) (let e (== i 3u32)) (if e ((continue 0)) ()))
+      (return)))
+--
+goal main::g#s1.invariant_entry.1
+by direct yes
+by contextual yes
+goal main::g#s1.invariant_preserved.1
+by direct yes
+by contextual yes
+goal main::g#s1.termination.1
+by direct yes
+by contextual yes
+goal main::g#s3.overflow.1
+by direct yes
+by contextual yes
+goal main::g#s7.invariant_preserved.1
+by direct yes
+by contextual yes
+goal main::g#s7.termination.1
+by direct yes
+by contextual yes
+
+== a checked variant follows from the test of the tag
+(package t)
+(enum main::Shape (Circle u32) (Square u32 u32))
+(fn main::area ((s main::Shape)) u32 (var t u32) (var z bool) (var r u32)
+  (do (let t (tag s)) (let z (== t 0u32)) (if z ((variant-check s 0) (let r (load (s ?0 .0))) (return r)) ((return 0u32)))))
+--
+goal main::area#s3.variant.1
+by grounded yes
+
+== a variant without a test is not known
+(package t)
+(enum main::Shape (Circle u32) (Square u32 u32))
+(fn main::area ((s main::Shape)) u32 (var t u32) (var z bool) (var r u32)
+  (do (let t (tag s)) (variant-check s 0) (let r (load (s ?0 .0))) (return r)))
+--
+goal main::area#s1.variant.1
+by direct refused unsupported logic function application
+by contextual refused unsupported logic function application
+by grounded refused no concrete values in the context
+
+== the payload of a pattern belongs to its variant
+(package t)
+(enum main::Shape (Circle u32) (Square u32 u32))
+(fn main::area ((s main::Shape)) u32 (ensures (== (lift result) (tag s))) (var r u32) (var a u32)
+  (do (switch (move s) ((bind 0 r) (return 0u32)) ((bind 1 a _) (return 1u32)))))
+--
+goal main::area#s1.postcondition.1
+by contextual yes
+goal main::area#s2.postcondition.1
+by contextual yes
+
+== a locked call gives the postcondition of its function
+(package t)
+(fn main::get ((c &mut u32)) u32 (ensures (&& (<= result 5u32) (== c (old c)))) (var t u32) (do (let t 0u32) (return t)))
+(fn main::h ((m & (Mutex u32))) u32 (ensures (<= result 5u32)) (var out u32) (do (lock out m main::get) (return out)))
+--
+goal main::h#s1.postcondition.1
+by direct yes
+by contextual yes
+
+== a locked call owes the precondition of its function
+(package t)
+(fn main::get ((c &mut u32)) u32 (requires (< c 3u32)) (ensures (&& (<= result 5u32) (== c (old c)))) (var t u32) (do (let t 0u32) (return t)))
+(fn main::h ((m & (Mutex u32))) u32 (ensures (<= result 5u32)) (var out u32) (do (lock out m main::get) (return out)))
+--
+goal main::h#s1.postcondition.1
+by direct yes
+by contextual yes
+goal main::h#s0.precondition.1
+by direct no
+by contextual no
+
+== a spawned call meets its precondition
+(package t)
+(fn main::work ((n u32)) () (requires (< n 3u32)) (do (return)))
+(fn main::s () () (var t (Option (Task ()))) (do (spawn t main::work 1u32) (return)))
+--
+goal main::s#s0.precondition.1
+by direct yes
+by contextual yes
+
+== a spawned call outside its precondition
+(package t)
+(fn main::work ((n u32)) () (requires (< n 3u32)) (do (return)))
+(fn main::s () () (var t (Option (Task ()))) (do (spawn t main::work 5u32) (return)))
+--
+goal main::s#s0.precondition.1
+by direct no
+by contextual no
+
+== the range of a loan is inside by the contract
+(package t)
+(fn main::touch ((s &mut (Slice u32))) () (do (return)))
+(fn main::f ((a &mut (Slice u32)) (lo usize) (hi usize)) ()
+  (requires (&& (<= (lift lo) (lift hi)) (<= (lift hi) (len (view a)))))
+  (ensures (== (len (view a)) (len (view (old a))))) (var l usize) (var h usize)
+  (do (range-check a lo hi l h) (call _ main::touch ((&mut (a [l..h])))) (return)))
+--
+goal main::f#s0.bounds.1
+by direct yes
+by contextual yes
+goal main::f#s0.bounds.2
+by direct yes
+by contextual yes
+
+== the range of a loan is not inside without the contract
+(package t)
+(fn main::touch ((s &mut (Slice u32))) () (do (return)))
+(fn main::f ((a &mut (Slice u32)) (lo usize) (hi usize)) ()
+  
+  (ensures (== (len (view a)) (len (view (old a))))) (var l usize) (var h usize)
+  (do (range-check a lo hi l h) (call _ main::touch ((&mut (a [l..h])))) (return)))
+--
+goal main::f#s0.bounds.1
+by direct no
+by contextual no
+goal main::f#s0.bounds.2
+by direct no
+by contextual no
+
+== two element loans are apart by the contract
+(package t)
+(fn main::pair ((x &mut u32) (y &mut u32)) () (do (return)))
+(fn main::g ((a &mut (Slice u32)) (i usize) (j usize)) () (requires (!= i j))
+  (ensures (== (len (view a)) (len (view (old a))))) (var ci usize) (var cj usize)
+  (do (check ci i a) (check cj j a) (call _ main::pair ((&mut (a [ci])) (&mut (a [cj])))) (return)))
+--
+goal main::g#s2.disjoint.1
+by direct yes
+by contextual yes
+
+== two element loans can meet without the contract
+(package t)
+(fn main::pair ((x &mut u32) (y &mut u32)) () (do (return)))
+(fn main::g ((a &mut (Slice u32)) (i usize) (j usize)) () 
+  (ensures (== (len (view a)) (len (view (old a))))) (var ci usize) (var cj usize)
+  (do (check ci i a) (check cj j a) (call _ main::pair ((&mut (a [ci])) (&mut (a [cj])))) (return)))
+--
+goal main::g#s2.disjoint.1
+by direct no
+by contextual no
+
+== a loan for a refined parameter has its predicate
+(package t)
+(struct main::Point copy (x i32) (y i32))
+(refine main::Pos main::Point (> (lift (field self 0 i32)) 0))
+(fn main::show ((q & main::Pos)) () (do (return)))
+(fn main::caller ((pt & main::Point)) () (requires (> (lift (field pt 0 i32)) 0)) (do (call _ main::show ((& pt))) (return)))
+--
+goal main::caller#s0.refinement.1
+by contextual yes
+
+== a loan for a refined parameter needs the contract
+(package t)
+(struct main::Point copy (x i32) (y i32))
+(refine main::Pos main::Point (> (lift (field self 0 i32)) 0))
+(fn main::show ((q & main::Pos)) () (do (return)))
+(fn main::caller ((pt & main::Point)) ()  (do (call _ main::show ((& pt))) (return)))
+--
+goal main::caller#s0.refinement.1
+by contextual no
+
+== a store below a refined root keeps its predicate
+(package t)
+(struct main::Point copy (x i32) (y i32))
+(refine main::Pos main::Point (> (lift (field self 0 i32)) 0))
+(fn main::set ((p &mut main::Pos) (v i32)) () (requires (> (lift v) 0)) (do (store (p .0) v) (return)))
+--
+goal main::set#s0.refinement.1
+by contextual yes
+
+== a store below a refined root needs the contract
+(package t)
+(struct main::Point copy (x i32) (y i32))
+(refine main::Pos main::Point (> (lift (field self 0 i32)) 0))
+(fn main::set ((p &mut main::Pos) (v i32)) ()  (do (store (p .0) v) (return)))
+--
+goal main::set#s0.refinement.1
+by contextual no
+
+== a write-back below a refined root keeps its predicate
+(package t)
+(struct main::Point copy (x i32) (y i32))
+(refine main::Pos main::Point (> (lift (field self 0 i32)) 0))
+(fn main::setx ((x &mut i32)) () (ensures (> (lift x) 0)) (do (store x 1i32) (return)))
+(fn main::lend ((q &mut main::Pos)) () (do (call _ main::setx ((&mut (q .0)))) (return)))
+--
+goal main::lend#s0.refinement.1
+by contextual yes
+
+== a write-back below a refined root needs the ensures
+(package t)
+(struct main::Point copy (x i32) (y i32))
+(refine main::Pos main::Point (> (lift (field self 0 i32)) 0))
+(fn main::setx ((x &mut i32)) ()  (do (store x 1i32) (return)))
+(fn main::lend ((q &mut main::Pos)) () (do (call _ main::setx ((&mut (q .0)))) (return)))
+--
+goal main::lend#s0.refinement.1
+by contextual no
+
+== an atomic read has the range of its type
+(package t)
+(fn main::atomic_load_u32 ((a & (Atomic u32))) u32 (op Sync AtomicLoad) (ensures true Intrinsic))
+(fn main::twice ((a & (Atomic u32))) bool (ensures result) (var x u32) (var y u32) (var r bool)
+  (do (call x main::atomic_load_u32 ((& a))) (call y main::atomic_load_u32 ((& a))) (let r (<= y 4294967295u32)) (return r)))
+--
+goal main::twice#s3.postcondition.1
+by direct yes
+by contextual yes
+
+== two atomic reads can differ
+(package t)
+(fn main::atomic_load_u32 ((a & (Atomic u32))) u32 (op Sync AtomicLoad) (ensures true Intrinsic))
+(fn main::twice ((a & (Atomic u32))) bool (ensures result) (var x u32) (var y u32) (var r bool)
+  (do (call x main::atomic_load_u32 ((& a))) (call y main::atomic_load_u32 ((& a))) (let r (== x y)) (return r)))
+--
+goal main::twice#s3.postcondition.1
+by direct no
+by contextual no

@@ -62,7 +62,11 @@ while IFS='|' read -r name package rank options <&3; do
     "$programs/train" show "$old" $options > "$tmp/show" 2> "$tmp/said" || got=$?
     if [ "$rank" = - ]; then
         if [ "$got" != 1 ] || [ -s "$tmp/show" ]; then wrong "is not refused"; fi
+        if grep -q '^elsewhere' "$tmp/said"; then wrong "goes to another learner"; fi
         printf '%s refused %s\n' "$name" "$(cat "$tmp/said")" > "$tmp/lines"
+    elif [ "$rank" = + ]; then
+        if [ "$got" != 1 ] || [ "$(cat "$tmp/said")" != elsewhere ]; then wrong "does not go to the numeric learner"; fi
+        printf '%s elsewhere\n' "$name" > "$tmp/lines"
     elif [ "$got" != 0 ]; then
         wrong "$(head -c 300 "$tmp/said")"
         continue
@@ -87,7 +91,13 @@ while IFS='|' read -r name package rank options <&3; do
             # shellcheck disable=SC2086
             "$programs/train" check "$tmp/new" "$rank" "$old" $options > "$tmp/run" || { wrong "the $form source runs differently"; continue; }
             printf '%s %s %s %s %s\n' "$name" "$form" "$(hash "$tmp/work/src/$module.mkt")" "$count" "$(cat "$tmp/run")" >> "$tmp/lines"
-            grep "^$name " "$here/cases/deep.txt" > "$tmp/deep" || continue
+            if grep "^$name " "$here/cases/unseen.txt" > "$tmp/other"; then
+                sh "$here/unseen.sh" "$name" > "$tmp/graphs"
+                # shellcheck disable=SC2086
+                "$programs/train" other "$tmp/graphs" "$tmp/new" $options | sed "s/^/$name /" > "$tmp/run"
+                diff "$tmp/other" "$tmp/run" >&2 || wrong "the $form source has other results for unseen graphs"
+            fi
+            grep "^$name " "$here/cases/deep.txt" > "$tmp/deep" || true
             while read -r _ depth leaf top right expected; do
                 # shellcheck disable=SC2086
                 said=$("$programs/train" deep "$depth" "$leaf" "$top" "$right" "$tmp/new" $options) || said=

@@ -1,27 +1,29 @@
 # Learn command test coverage
 
+The Rust paths and test names in this map are historical identifiers.
+
 The 159 unit tests below come from 51 files under `crates/kamotsu/src/commands/learn/`. Each OPEN entry names behavior still needed for a complete Makoto replacement. Paths in OPEN entries are relative to `toolchain/learn/` and describe partial coverage. See the [retirement tracker](rust-retirement.md) for completed runs.
 
 ## `crates/kamotsu/src/commands/learn/benchmark/paired.rs`
 
-- `bands_follow_timings_and_do_not_chain_near_ties` → OPEN — Compare all three candidate bands against the fastest timing and keep the original order across near ties.
+- `bands_follow_timings_and_do_not_chain_near_ties` → [Benchmark units](../toolchain/learn/benchmark_command/check.sh) — Compare all three candidate bands against the fastest timing and keep the original order across near ties.
 
 ## `crates/kamotsu/src/commands/learn/benchmark/state.rs`
 
-- `binds_fresh_inputs_and_checks_all_mutable_referents` → OPEN — Recreate each mutable fixture before every call and compare both post-states, the optional payload and the full-width return.
-- `refuses_invalid_coordinates_signatures_and_oversized_shapes` → OPEN — Reject malformed state rows, mismatched or immutable signatures, deep types and excess fixture storage before timing.
+- `binds_fresh_inputs_and_checks_all_mutable_referents` → [Benchmark rows](../toolchain/learn/benchmark_command/check.sh) — Recreate each mutable fixture before every call and compare both post-states, the optional payload and the full-width return.
+- `refuses_invalid_coordinates_signatures_and_oversized_shapes` → [Benchmark rows](../toolchain/learn/benchmark_command/check.sh) — Reject malformed state rows, mismatched or immutable signatures, deep types and excess fixture storage before timing.
 
 ## `crates/kamotsu/src/commands/learn/benchmark/tests.rs`
 
-- `confirmation_pools_pairs_and_normalizes_each_calibration` → OPEN — Normalize each confirmation run by its own calibration and check the median run, pooled speedup and fifth percentile.
-- `paired_speedup_is_the_median_of_ratios` → OPEN — Check the median of paired ratios, per-call times, batch sizes, raw pairs and compiler identity in one report.
-- `time_to_target_gives_each_input_equal_weight` → OPEN — Average per-input times with equal weight across different repeat counts and reject truncated or miscounted rows.
-- `incomplete_or_invalid_timings_fail_closed` → OPEN — Reject incomplete pairs, malformed timings and a zero row count before publishing statistics.
-- `fixtures_use_typed_storage_and_check_capacity_before_compiling` → OPEN — Verify typed native fixtures for empty vectors, references and tagged values, then reject insufficient capacity before compilation.
+- `confirmation_pools_pairs_and_normalizes_each_calibration` → [Benchmark units](../toolchain/learn/benchmark_command/check.sh) — Normalize each confirmation run by its own calibration and check the median run, pooled speedup and fifth percentile.
+- `paired_speedup_is_the_median_of_ratios` → [Benchmark units](../toolchain/learn/benchmark_command/check.sh) — Check the median of paired ratios, per-call times, batch sizes, raw pairs and compiler identity in one report.
+- `time_to_target_gives_each_input_equal_weight` → [Benchmark units](../toolchain/learn/benchmark_command/check.sh) — Average per-input times with equal weight across different repeat counts and reject truncated or miscounted rows.
+- `incomplete_or_invalid_timings_fail_closed` → [Benchmark units](../toolchain/learn/benchmark_command/check.sh) — Reject incomplete pairs, malformed timings and a zero row count before publishing statistics.
+- `fixtures_use_typed_storage_and_check_capacity_before_compiling` → [Benchmark tables](../toolchain/learn/benchmark_command/check.sh) — Verify typed native fixtures for empty vectors, references and tagged values, then reject insufficient capacity before compilation.
 - `native_recalibrates_after_preemption_and_sub_tick_samples` → OPEN — Inject preemption and a zero clock tick, check recalibration to four repeats and reject a stopped timer at the batch limit.
 - `native_checks_each_implementation_against_its_own_expected_results` → OPEN — Accept distinct interpreter expectations for teacher and candidate and identify the exact row of a candidate mismatch.
 - `native_per_input_checks_wide_words_and_releases_big_integers` → OPEN — Test native wide words, signed and unsigned 350-bit results, cleanup on mismatch and refusal of a negative unsigned argument.
-- `native_vector_results_check_live_bytes_and_release_every_pass` → OPEN — Compare only live vector elements through nested results and track deallocation on success and mismatches.
+- `native_vector_results_check_live_bytes_and_release_every_pass` → [Benchmark native](../toolchain/learn/benchmark_command/check.sh) — Compare only live vector elements through nested results and track deallocation on success and mismatches.
 - `native_transitions_reset_and_check_payloads_and_both_mutable_arguments` → OPEN — Reset both mutable arguments across repeated calls and detect changed payloads and writes in the timed and external ABI runs.
 
 ## `crates/kamotsu/src/commands/learn/bit_tree/cases.rs`
@@ -73,11 +75,11 @@ The 159 unit tests below come from 51 files under `crates/kamotsu/src/commands/l
 
 ## `crates/kamotsu/src/commands/learn/exact/data.rs`
 
-- `split_text_agrees_with_the_parser` → OPEN — Rebuild split JSON against an independent parser, including escaped delimiters, Unicode key collisions and malformed fragments.
-- `the_shared_parser_has_no_reserved_keys` → OPEN — Round-trip both private serde key spellings as ordinary string-valued fields through the shared JSON parser.
-- `numbers_keep_every_digit` → OPEN — `evaluate/rows-check.sh` tests digit limits. Preserve the quoted flag for 2^4096 + 1, handle its negative and reject noninteger exact cells.
-- `bounds_accept_open_sides_and_reject_empty_intervals` → OPEN — `big/exact.mkt` checks open search coordinates. Exercise exact fitting with BigUint and i8 bounds, intrinsic clipping and empty interval refusals.
-- `objects_reject_repeated_and_unknown_fields` → OPEN — Accept all four exact example layouts and reject repeated keys, colliding aliases, missing outputs and extra fields.
+- `split_text_agrees_with_the_parser` → [Exact table checks](../toolchain/learn/evaluate_command/leval_table_tests.mkt) — Rebuild split JSON against an independent parser, including escaped delimiters, Unicode key collisions and malformed fragments.
+- `the_shared_parser_has_no_reserved_keys` → [Exact table checks](../toolchain/learn/evaluate_command/leval_table_tests.mkt) — Round-trip both private serde key spellings as ordinary string-valued fields through the shared JSON parser.
+- `numbers_keep_every_digit` → [Exact table checks](../toolchain/learn/evaluate_command/leval_table_tests.mkt) — Preserve the quoted flag for 2^4096 + 1, handle its negative and reject noninteger exact cells.
+- `bounds_accept_open_sides_and_reject_empty_intervals` → [Exact table checks](../toolchain/learn/evaluate_command/leval_table_tests.mkt) — Exercise exact fitting with BigUint and i8 bounds, intrinsic clipping and empty interval refusals.
+- `objects_reject_repeated_and_unknown_fields` → [Exact table checks](../toolchain/learn/evaluate_command/leval_table_tests.mkt) — Accept all four exact example layouts and reject repeated keys, colliding aliases, missing outputs and extra fields.
 
 ## `crates/kamotsu/src/commands/learn/exact/emit.rs`
 
@@ -88,7 +90,7 @@ Run [exact/command-check.sh](../toolchain/learn/exact/command-check.sh) for the 
 
 ## `crates/kamotsu/src/commands/learn/exact/evaluate.rs`
 
-- `evaluation_needs_one_input_source_and_a_target_for_comparisons` → OPEN — `evaluate/check.sh` and `evaluate/saved-check.sh` cover input exclusivity and comparison options. Add a repeated `--evaluate` refusal through the learner.
+- `evaluation_needs_one_input_source_and_a_target_for_comparisons` → [Exact options checks](../toolchain/learn/evaluate_command/leval_options_tests.mkt) — Require a single input source and target for comparison. Reject repeated `--evaluate` flags.
 
 ## `crates/kamotsu/src/commands/learn/exact/request.rs`
 

@@ -5,32 +5,92 @@ use cert_text::put;
 use cert_value::Doc;
 use image::Image;
 use lpkg_options::Options;
+use models::Node;
+use models::Term;
+
+const LOOKUP: usize = 0;
+const NUMERIC: usize = 1;
+const WARM: usize = 2;
 
 pub struct Fit {
+    kind: usize,
     lookup: llook_fit::Fit,
+    numeric: lnum_fit::Fit,
+    warm: lwarm_fit::Warm,
 }
 
-pub fn train(p: &Image, a: usize, b: usize, o: &Options, params: &List, problem: &mut Vec<u8>)
-        -> Option<Fit> uses alloc,env,fs,io {
-    if o.keys.len() == 0 {
-        put(&mut problem,b"this training command currently requires --keys");
+pub fn train(p: &Image, a: usize, b: usize, o: &Options, params: &List, text: &[u8],
+             big: bool, nodes: &mut Vec<Node>, terms: &mut Vec<Term>, problem: &mut Vec<u8>) -> Option<Fit> uses alloc,env,fs,io {
+    if o.keys.len() != 0 {
+        let lookup = llook_fit::train(&p,a,b,&o,&params,&mut problem)?;
+        let fit = Fit { kind: LOOKUP, lookup: lookup, numeric: lnum_fit::none(),
+                        warm: lwarm_fit::none() };
+        return Some(fit);
+    }
+    if o.warm_start {
+        let warm = lwarm_fit::train(&p,a,&text,big,&o,&mut nodes,&mut terms,&mut problem);
+        if problem.len() != 0 { return None; }
+        let fit = Fit { kind: WARM, lookup: llook_fit::none(), numeric: lnum_fit::none(),
+                        warm: warm };
+        return Some(fit);
+    }
+    if o.policy > 0 || o.structure != lpkg_options::AUTO || o.output_length != lpkg_options::ALIGNED
+        || o.hops != lpkg_options::NONE {
+        put(&mut problem,b"this training command does not yet support that structure");
         return None;
     }
-    let lookup = llook_fit::train(&p,a,b,&o,&params,&mut problem)?;
-    let fit = Fit { lookup: lookup };
+    let numeric = lnum_fit::train(&p,a,b,&o,&params,&mut problem)?;
+    let fit = Fit { kind: NUMERIC, lookup: llook_fit::none(), numeric: numeric,
+                    warm: lwarm_fit::none() };
     Some(fit)
 }
 
+pub fn declaration(f: &Fit, files: &src_object::Object, base: &lpkg_snapshot::Version, o: &Options,
+                   p: &Image, a: usize, positives: usize, negatives: usize, problem: &mut Vec<u8>)
+        -> Option<ltrain_generate::Addition> uses alloc {
+    if f.kind == NUMERIC {
+        return ltrain_numeric::from_numeric(&files,&base,&o,&p,a,&f.numeric,positives,negatives,&mut problem);
+    }
+    ltrain_generate::from_teacher(&files,&base,&o,&mut problem)
+}
+
 pub fn trials(d: &mut Doc, f: &Fit, o: &Options) -> ltrain_selection::Trials uses alloc {
-    let mut t = ltrain_selection::start(&mut d,o.native != lpkg_options::STATIC,false);
-    // A guarded lookup has one body, no ranked heads and no native variant.
-    let choice: [usize; 0] = [];
-    ltrain_selection::offer(&mut t,&choice,b"",b"");
+    let mut t = ltrain_selection::start(&mut d,o.native != lpkg_options::STATIC,f.kind == WARM);
+    if f.kind == WARM {
+        let pairs = lwarm_fit::choices(&f.warm);
+        for i in 0usize..pairs.len()/2 {
+            let pair = [pairs[2*i],pairs[2*i+1]];
+            let name = lwarm_fit::strategy(&f.warm,&pair);
+            ltrain_selection::offer(&mut t,&pair,b"",&name);
+        }
+    } else if f.kind == NUMERIC {
+        for i in 0usize..lnum_fit::choices(&f.numeric) {
+            let ranks = lnum_fit::choice(&f.numeric,i);
+            let variant = lnum_fit::optimization(&f.numeric,&ranks);
+            ltrain_selection::offer(&mut t,&ranks,&variant,b"");
+        }
+    } else {
+        // A guarded lookup has one body, no ranked heads and no native variant.
+        let choice: [usize; 0] = [];
+        ltrain_selection::offer(&mut t,&choice,b"",b"");
+    }
     t
 }
 
 pub fn body(f: &Fit, p: &Image, a: usize, b: usize, choice: &[usize], optimized: bool,
             out: &mut Vec<u8>, helper: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    if f.kind == NUMERIC {
+        return lnum_fit::body(&f.numeric,&p,a,b,&choice,optimized,&mut out,&mut problem);
+    }
+    if f.kind == WARM {
+        if choice.len() != 2 || optimized { put(&mut problem,b"invalid warm start choice"); return false; }
+        let main_body = lwarm_fit::body(&f.warm,&choice);
+        let predictor = lwarm_fit::helper(&f.warm,&p,a,&choice,&mut problem);
+        if problem.len() > 0 { return false; }
+        put(&mut out,&main_body);
+        put(&mut helper,&predictor);
+        return true;
+    }
     if choice.len() != 0 || optimized {
         put(&mut problem,b"invalid guarded lookup choice");
         return false;
@@ -40,12 +100,18 @@ pub fn body(f: &Fit, p: &Image, a: usize, b: usize, choice: &[usize], optimized:
     true
 }
 
-pub fn model(d: &mut Doc, f: &Fit, choice: &[usize]) -> usize uses alloc {
+pub fn model(d: &mut Doc, f: &Fit, nodes: &[Node], terms: &[Term], choice: &[usize]) -> usize uses alloc {
+    if f.kind == NUMERIC { return lnum_fit::model(&mut d,&f.numeric,&choice); }
+    if f.kind == WARM { return lwarm_fit::model(&mut d,&f.warm,&nodes,&terms,&choice); }
     llook_fit::model(&mut d,&f.lookup)
 }
 
-pub fn validate(d: &mut Doc, f: &Fit, q: &Image, a: usize, b: usize, choice: &[usize],
-                problem: &mut Vec<u8>) -> usize uses alloc,io {
+pub fn validate(d: &mut Doc, f: &Fit, q: &Image, a: usize, b: usize, target: &[u8], nodes: &[Node], terms: &[Term],
+                choice: &[usize], problem: &mut Vec<u8>) -> usize uses alloc,io {
+    if f.kind == NUMERIC { return lnum_fit::validate(&mut d,&f.numeric,&q,b,&choice,&mut problem); }
+    if f.kind == WARM {
+        return lwarm_fit::validate(&mut d,&f.warm,&nodes,&terms,&q,&target,&choice,&mut problem);
+    }
     match llook_probe::compare(&q,&f.lookup,a,b,&mut problem) {
         Some(c) => llook_fit::validation(&mut d,&f.lookup,&c),
         None => cert_value::NONE,
@@ -54,5 +120,7 @@ pub fn validate(d: &mut Doc, f: &Fit, q: &Image, a: usize, b: usize, choice: &[u
 
 pub fn cases(x: &mut int_state::Exec, p: &Image, f: &Fit, a: usize, b: usize, c: &mut lbench_cases::Cases,
              problem: &mut Vec<u8>) -> bool uses alloc,io {
+    if f.kind == NUMERIC { return ltrain_cases::numeric(&mut x,&p,&f.numeric,a,b,&mut c,&mut problem); }
+    if f.kind == WARM { return ltrain_cases::warm(&mut x,&p,&f.warm,a,b,&mut c,&mut problem); }
     llook_probe::cases(&mut x,&p,&f.lookup,a,b,&mut c,&mut problem)
 }

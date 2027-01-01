@@ -58,6 +58,15 @@ add learn/exact '' sampler options features models ratio interval linear minimax
     lex_miss lex_partition lex_observed lex_samples lex_examples lex_select lex_coverage lex_probe \
     lex_heads lex_empirical lex_summary lex_report lex_verify lex_package lex_plan lex_publish lex_driver lex_standalone
 . toolchain/learn/training/modules.sh
+add learn/exact '' lex_decl refine lex_draw lex_collect lex_queries lex_adaptive
+add learn/exact_command lexisting_ tree draft samples proof trial report command
+add learn/wide_command lwide_ layout
+add learn/training ltrain_ route dispatch
+add learn '' point history pool bit_tree/forest
+add learn/benchmark_command lbench_ abi bands paired tune
+add learn/refine_command lref_ neighbors search native payload plain paths guards pairs shared slots schedules \
+    fit repairs refine command
+add learn/compare_command lcmp_ command
 add driver dr_ main
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/kamotsu-build.XXXXXXXX")

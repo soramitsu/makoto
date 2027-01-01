@@ -1999,7 +1999,9 @@ reclassification under new bounds and refusal of unrelated outputs.
 They also limit file size so that the initial checkpoint fits but the
 last write fails. In both searches the standalone command exits with
 status 1, prints no result and leaves a checkpoint the inspector can
-read. A new standalone checkpoint is private even under a zero umask.
+read. An unfinished new checkpoint remains private even under a zero
+umask. A completed new save uses mode `0666` filtered by the umask.
+Resuming a private file keeps it private.
 The [scalar examples](../examples/learn-minimize/scaling/big/typed-check.sh)
 check a missed target followed by a successful
 resume, full-width endpoints and changes to the saved types or source identity.
@@ -2195,10 +2197,20 @@ restarting the driver for each search.
 
 ### Reproduce the checks
 
+Run the solver, minimization stage and proof checks from the repository
+root. The stage reads Core from Makotoc and skips package command parsing.
+
 ```sh
-cargo test --release --locked --offline -p makoto-learn
-cargo test --release --locked --offline -p kamotsu --lib commands::learn
-cargo test --release --locked --offline -p kamotsu --test learn
+seed="$PWD/target/toolchain/makoto-seed"
+work=$(mktemp -d)
+sh toolchain/learn/check.sh "$seed"
+sh toolchain/driver/build.sh "$seed" "$work/tools"
+sh toolchain/learn/minimize_command/build.sh "$seed" "$work/learn-minimize"
+sh toolchain/learn/minimize_command/check.sh --stage "$work/learn-minimize" "$work/tools/bin/makotoc"
+KEEP="$work/front" sh toolchain/front/check.sh "$seed" makotoc
+sh toolchain/learn/proof_command/claims-check.sh "$seed" "$work/front/makotoc"
+sh toolchain/learn/proof_command/loops-check.sh "$seed" "$work/front/makotoc"
+sh toolchain/learn/proof_command/schedules-check.sh "$seed" "$work/front/makotoc"
 ```
 
 The interpreter also runs all six calibration tests and examples.

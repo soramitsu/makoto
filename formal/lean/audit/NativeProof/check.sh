@@ -54,6 +54,7 @@ production_observer linked_store LINKED_STORE
 bash audit/NativeProof/check_group.sh <<'SOURCES'
 bash audit/NativeProof/evidence_decoder.sh
 bash audit/NativeProof/evidence_wire.sh --controls
+bash audit/NativeProof/certificate_writer.sh
 bash audit/NativeProof/selector_dispatch.sh
 bash audit/NativeProof/lowering.sh context_implications
 bash audit/NativeProof/direct_constructor_refusal.sh
@@ -124,6 +125,7 @@ SOURCES
 lake build --wfail Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination Makoto.Proof.Word
 lake env bash audit/NativeProof/check_modules.sh
 bash audit/NativeProof/check_group.sh <<'CASES'
+bash audit/NativeProof/certificate_writer.sh --mutations
 bash audit/NativeProof/lowering.sh initial_case --mutations
 bash audit/NativeProof/lowering.sh scheduler --mutations
 lake env bash audit/NativeProof/observer.sh affine_atom --cases

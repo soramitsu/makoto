@@ -1,0 +1,42 @@
+; Physical and logical heaps agree on the initialized data slice
+; and the designated live addresses of the remaining allocations.
+(def ZuView (-> (-> BiI Prop) PdUnary BiI RwAddr RwAddr Prop)
+  (fn live (-> BiI Prop) D PdUnary a BiI F RwAddr G RwAddr
+    (And (EzCopy (FbAt D F) a (FbAt D G)) (ZuOn live F G))))
+
+; A successful physical allocation records only observations on
+; initialized words, the frame, and the layout of the returned block.
+(def ZuEffect (-> (-> BiI Prop) PdUnary PdUnary BiI RwAddr RwAddr Prop)
+  (fn live (-> BiI Prop) D PdUnary A PdUnary a BiI F RwAddr H RwAddr
+    (Pi P Prop
+      (-> (-> (FbBase A) (ZuBases D A a) (ZuApart live A a)
+              (EzCopy (FbAt D F) a (FbAt A H)) (ZuOn live H F) P) P))))
+
+; Construct the copy in the logical heap. No sequence of machine
+; stores on the physical heap is supplied or reconstructed.
+(thm ZuModel
+  (-> BiInj BiSep
+    (Pi live (-> BiI Prop) D PdUnary A PdUnary pick CxMux a BiI
+      F RwAddr G RwAddr H RwAddr
+      (-> (BiNat a) (CxPick pick) (ZuView live D a F G)
+          (ZuEffect live D A a F H)
+          (Pi R Prop (-> (Pi J RwAddr
+            (-> (ZiMove D A pick G J a) (ZuView live A a H J) R)) R)))))
+  (fn inj BiInj sep BiSep live (-> BiI Prop) D PdUnary A PdUnary pick CxMux a BiI
+      F RwAddr G RwAddr H RwAddr
+      nat (BiNat a) mux (CxPick pick) before (ZuView live D a F G)
+      event (ZuEffect live D A a F H)
+      R Prop give (Pi J RwAddr (-> (ZiMove D A pick G J a) (ZuView live A a H J) R))
+    (before R
+      (fn data (EzCopy (FbAt D F) a (FbAt D G)) other (ZuOn live F G)
+        (event R
+          (fn base (FbBase A) layout (ZuBases D A a) apart (ZuApart live A a)
+              kept (EzCopy (FbAt D F) a (FbAt A H)) frame (ZuOn live H F)
+            (ZuMove D A pick G a nat layout R
+              (fn J RwAddr moved (ZiMove D A pick G J a)
+                (ZiTransfer inj sep D A pick G J a a mux base (BiSelf a) moved R
+                  (fn copied (EzCopy (FbAt D G) a (FbAt A J)) writes (ZgWrites A BiZ a pick G J)
+                    (give J moved
+                      (pair (EzCopy (FbAt A H) a (FbAt A J)) (ZuOn live H J)
+                        (ZuCells D A a F G H J data kept copied)
+                        (ZuFrame live A a pick F G H J mux apart other frame writes)))))))))))))

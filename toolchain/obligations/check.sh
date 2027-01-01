@@ -73,8 +73,33 @@ part_goldens() {
         n=$((n+1))
     done
     [ "$n" = 16 ] || fail "$n golden programs instead of 16"
-    echo "obligations: 16 golden programs are identical"
+    # The source names of generated names, and the first goal.
+    "$bin/assemble" "$here/cases/aggregates.core" > "$tmp/core.json"
+    "$bin/core-obligations" --names "$tmp/core.json" > "$tmp/names" || fail "the names of aggregates"
+    source_name MakotoPkg.m_main.T_Point.f_x main::Point.x
+    source_name MakotoPkg.m_main.T_Color.v_Blue main::Color::Blue
+    grep -q '"goals":\[{"binders":\[{"name":"x0_p",[^]]*],"hypotheses":\[[^]]*],"id":"main::bump#s1.overflow.1","lean":"MakotoPkg.Goals.G1","number":1}' "$tmp/names" || fail "the names of the first goal"
+    if "$bin/core-obligations" --explain=main::nope#s0.bounds.1 "$tmp/core.json" > "$tmp/out" 2> "$tmp/err"; then fail "an unknown obligation is explained"; fi
+    [ ! -s "$tmp/out" ] && grep -q 'no obligation has this identity' "$tmp/err" || fail "another answer for an unknown obligation"
+    # Instances, tuples and views have names that the notation of the programs cannot spell.
+    cat > "$tmp/instances.core" <<'END'
+(package names)
+(struct main::INST (n u8))
+(enum prelude::RESULT (Ok u64) (Err u8))
+(struct prelude::TUPLE (0 u8) (1 u64))
+(spec main::VIEW ((s main::INST)) u8 (is (field s 0 u8)))
+(fn main::f ((a prelude::RESULT) (b prelude::TUPLE) (c main::INST)) () (do (assert (== (main::VIEW c) 3u8)) (return)))
+END
+    "$bin/assemble" "$tmp/instances.core" > "$tmp/plain" || fail "the program with instances does not assemble"
+    sed -e 's/"name":"TUPLE"},/"name":"(u8,u64)"},"origin":"Tuple",/' -e 's/"name":"RESULT"},/"name":"Result<u64,u8>"},"origin":"Instance",/' \
+        -e 's/"name":"INST"},/"name":"S<u8>"},"origin":"Instance",/' -e 's/"name":"VIEW"/"name":"main::S<u8>::view"/' "$tmp/plain" > "$tmp/core.json"
+    "$bin/core-obligations" --rules=2 --names "$tmp/core.json" > "$tmp/names" || fail "the names of instances"
+    source_name MakotoPkg.m_prelude.T_0526573756c743c7536342c75383e.v_Ok 'prelude::Result<u64,u8>::Ok'
+    source_name MakotoPkg.m_prelude.T_02875382c75363429.f_0 'prelude::(u8,u64).0'
+    source_name MakotoPkg.m_main.sf_06d61696e3a3a533c75383e3a3a76696577 'main::main::S<u8>::view'
+    echo "obligations: 16 golden programs are identical, and 5 generated names have their source names"
 }
+source_name() { grep -qF "{\"lean\":\"$1\",\"source\":\"$2\"}" "$tmp/names" || fail "$1 is not the name of $2"; }
 
 # stored.txt: NAME DEFINITIONS-DIGEST GOALS SHA256-OF-THE-DIGEST-LIST, with the digests
 # that the reference compiler lists for the same Core digest. A goal digest covers the

@@ -8,12 +8,13 @@ set -eu
 if [ "$#" != 2 ] && [ "$#" != 3 ]; then echo "usage: records_check.sh COMPILER MAKOTOC [PROGRAM]" >&2; exit 2; fi
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
-makotoc=$2
+whole() { echo "$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; }
+makotoc=$(whole "$2")
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-records.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-program=${3:-$tmp/records}
-[ "$#" = 3 ] || sh "$here/records_build.sh" "$1" "$program"
+program=$tmp/records
+if [ "$#" = 3 ]; then program=$(whole "$3"); else sh "$here/records_build.sh" "$1" "$program"; fi
 mkdir "$tmp/std"
 cp "$root/std/intrinsics.spec.mkt" "$tmp/std/"
 cd "$tmp"

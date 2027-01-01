@@ -1,0 +1,95 @@
+; Transfer successful commands to a second heap and observation.
+; The same checked arithmetic values select the continuation. A read
+; needs agreement only after its bounds check has succeeded.
+(def ZvRel (-> RwAddr RwAddr BiI CxEnd CxEnd CxCmd CxCmd Prop)
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd S CxCmd T CxCmd
+    (-> (CxOk S F b ok) (CxOk T G b end))))
+
+(thm ZvIf
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd test Prop A CxCmd B CxCmd X CxCmd Y CxCmd
+    (let R (ZvRel F G b ok end)
+      (-> (R A B) (R X Y) (R (CxIf test A X) (CxIf test B Y)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd test Prop A CxCmd B CxCmd X CxCmd Y CxCmd
+    (let R (ZvRel F G b ok end)
+      (fn yes (R A B) no (R X Y) run (CxOk (CxIf test A X) F b ok)
+        (CxCase test A X F b ok run (CxOk (CxIf test B Y) G b end)
+          (fn pass test taken (CxOk A F b ok) (CxOkYes test B Y G b end pass (yes taken)))
+          (fn fail (Not test) other (CxOk X F b ok) (CxOkNo test B Y G b end fail (no other))))))))
+
+(thm ZvCheck
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd test Prop S CxCmd T CxCmd
+    (let R (ZvRel F G b ok end)
+      (-> (R S T) (R (CxCheck test S) (CxCheck test T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd test Prop S CxCmd T CxCmd
+    (let R (ZvRel F G b ok end)
+      (fn step (R S T)
+        (ZvIf F G b ok end test S T CxTrap CxTrap step (fn dead False dead))))))
+
+(thm ZvCalc
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd op CxArith x BiI y BiI S (-> BiI CxCmd) T (-> BiI CxCmd)
+    (let R (ZvRel F G b ok end)
+      (-> (Pi i BiI (R (S i) (T i))) (R (CxCalc op x y S) (CxCalc op x y T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd op CxArith x BiI y BiI S (-> BiI CxCmd) T (-> BiI CxCmd)
+    (let R (ZvRel F G b ok end)
+      (fn step (Pi i BiI (R (S i) (T i))) run (CxOk (CxCalc op x y S) F b ok)
+        (run (CxOk (CxCalc op x y T) G b end)
+          (fn i BiI value (op x y i) more (CxOk (S i) F b ok)
+            (CxOkCalc op x y i T G b end value (step i more))))))))
+
+(thm ZvSub
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd max BiI x BiI y BiI S (-> BiI CxCmd) T (-> BiI CxCmd)
+    (let R (ZvRel F G b ok end)
+      (-> (Pi i BiI (R (S i) (T i))) (R (CxSub max x y S) (CxSub max x y T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd max BiI x BiI y BiI S (-> BiI CxCmd) T (-> BiI CxCmd)
+    (let R (ZvRel F G b ok end)
+      (let tail (fn K (-> BiI CxCmd) (CxCalc CxDiff x y K))
+      (let check (fn K (-> BiI CxCmd) (CxCheck (BiLe y x) (tail K)))
+        (fn step (Pi i BiI (R (S i) (T i)))
+          (ZvCheck F G b ok end (BiLe x max) (check S) (check T)
+            (ZvCheck F G b ok end (BiLe y x) (tail S) (tail T)
+              (ZvCalc F G b ok end CxDiff x y S T step)))))))))
+
+(thm ZvAdd
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd max BiI x BiI y BiI S (-> BiI CxCmd) T (-> BiI CxCmd)
+    (let R (ZvRel F G b ok end)
+      (-> (Pi i BiI (R (S i) (T i))) (R (CxAdd max x y S) (CxAdd max x y T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd max BiI x BiI y BiI S (-> BiI CxCmd) T (-> BiI CxCmd)
+    (let R (ZvRel F G b ok end)
+      (let plus (fn K (-> BiI CxCmd) (CxCalc PdPlus x y K))
+      (let test (fn K (-> BiI CxCmd) room BiI (CxCheck (BiLe x room) (plus K)))
+      (let diff (fn K (-> BiI CxCmd) (CxCalc CxDiff max y (test K)))
+        (fn step (Pi i BiI (R (S i) (T i)))
+          (ZvCheck F G b ok end (BiLe y max) (diff S) (diff T)
+            (ZvCalc F G b ok end CxDiff max y (test S) (test T)
+              (fn room BiI (ZvCheck F G b ok end (BiLe x room) (plus S) (plus T)
+                (ZvCalc F G b ok end PdPlus x y S T step))))))))))))
+
+(thm ZvRead
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd D PdUnary a BiI i BiI S (-> MsWord CxCmd) T (-> MsWord CxCmd)
+    (let R (ZvRel F G b ok end)
+      (-> (-> (BiLt i a) (McWordEq (F (D i)) (G (D i))))
+          (Pi v MsWord (R (S v) (T v)))
+          (R (CxGet D a i S) (CxGet D a i T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd D PdUnary a BiI i BiI S (-> MsWord CxCmd) T (-> MsWord CxCmd)
+    (let R (ZvRel F G b ok end)
+      (fn same (-> (BiLt i a) (McWordEq (F (D i)) (G (D i))))
+          step (Pi v MsWord (R (S v) (T v))) run (CxOk (CxGet D a i S) F b ok)
+        (CxRead D a i S F b ok run (CxOk (CxGet D a i T) G b end)
+          (fn lt (BiLt i a) next (CxOk (S (F (D i))) F b ok)
+            (CxOkGet D a i T G b end lt
+              (same lt (fn u MsWord (CxOk (T u) G b end)) (step (F (D i)) next)))))))))
+
+(thm ZvField
+  (Pi F RwAddr G RwAddr b BiI ok CxEnd end CxEnd D PdUnary a BiI max BiI i BiI off BiI
+      S (-> MsWord CxCmd) T (-> MsWord CxCmd)
+    (let R (ZvRel F G b ok end)
+      (-> (EzCopy (FbAt D F) a (FbAt D G))
+          (Pi v MsWord (R (S v) (T v)))
+          (R (ZgGet D a max i off S) (ZgGet D a max i off T)))))
+  (fn F RwAddr G RwAddr b BiI ok CxEnd end CxEnd D PdUnary a BiI max BiI i BiI off BiI
+      S (-> MsWord CxCmd) T (-> MsWord CxCmd)
+    (let R (ZvRel F G b ok end)
+      (fn same (EzCopy (FbAt D F) a (FbAt D G)) step (Pi v MsWord (R (S v) (T v)))
+        (ZvAdd F G b ok end max i off
+          (fn j BiI (CxGet D a j S)) (fn j BiI (CxGet D a j T))
+          (fn j BiI (ZvRead F G b ok end D a j S T (same j) step)))))))

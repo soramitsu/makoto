@@ -12,6 +12,8 @@ use lpkg_options::Options;
 use lpkg_snapshot::Version;
 use lref_trial::Origin;
 use src_object::Object;
+use models::Node;
+use models::Term;
 
 pub struct Plan {
     pub origin: Origin,
@@ -55,11 +57,18 @@ fn source(t: &Loaded, v: &Version, path: &[u8], problem: &mut Vec<u8>) -> Option
     Some(bytes)
 }
 
+fn minimum(p: &Package, name: &[u8]) -> usize {
+    let policy = cert_value::find(&p.k,p.table,b"policy");
+    let n = cert_policy::count(&p.k,policy,&name);
+    if n < 0 { 0usize } else { n as usize }
+}
+
 fn declare(r: &mut Reporter, f: &Flags, t: &mut Loaded, carried: &Object,
            x: &mut Origin, o: &Options, v: &Version, fresh: bool, label: &mut Vec<u8>,
+           fit: &ltrain_fit::Fit, i: &Image, teacher: usize, positive: usize, negative: usize,
            problem: &mut Vec<u8>) -> Option<Version> uses alloc,io {
     if !fresh { let unchanged = lpkg_snapshot::whole(&t.g,x.node); return Some(unchanged); }
-    let new = ltrain_generate::from_teacher(&t.g.files,&v,&o,&mut problem)?;
+    let new = ltrain_fit::declaration(&fit,&t.g.files,&v,&o,&i,teacher,positive,negative,&mut problem)?;
     let template = ltrain_generate::append(&mut t.g.files,&v,&o,&new,&mut problem)?;
     lpkg_snapshot::select(&mut t.g,x.node,&template);
     let mut declared = lref_trial::opened(&mut r,&f,&mut t,&carried)?;
@@ -71,7 +80,7 @@ fn declare(r: &mut Reporter, f: &Flags, t: &mut Loaded, carried: &Object,
 }
 
 pub fn prepare(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, o: &Options,
-               t: &mut Loaded, code: &mut usize, problem: &mut Vec<u8>) -> Option<Plan> uses alloc,env,fs,io,time {
+               t: &mut Loaded, nodes: &mut Vec<Node>, terms: &mut Vec<Term>, code: &mut usize, problem: &mut Vec<u8>) -> Option<Plan> uses alloc,env,fs,io,time {
     let mut x = lref_trial::origin();
     if !lcmp_load::read(&mut r,&root,&f,&mut t,&mut x) { return None; }
     if !lcmp_load::single(&t,&x) || t.lock != NONE {
@@ -97,6 +106,8 @@ pub fn prepare(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, o: &O
         Some(found) => found,
         None => { put(&mut problem,b"cannot read the checked program"); return None; },
     };
+    let positive = minimum(&p,b"positive_examples");
+    let negative = minimum(&p,b"negative_examples");
     let tree_id = tree(&p);
     put(&mut x.tree,&tree_id);
     let sealed = subject(&p);
@@ -136,9 +147,11 @@ pub fn prepare(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object, o: &O
     if fresh { cert_text::reset(&mut short,&o.item); }
     let params = lpkg_body::find(&bytes,&o.module,&short);
     if params.problem.len() > 0 { put(&mut problem,&params.problem); return None; }
-    let fit = ltrain_fit::train(&i,a,b,&o,&params.parameters,&mut problem)?;
+    let big = fr_package::language_02(&t.g,x.node);
+    let fit = ltrain_fit::train(&i,a,b,&o,&params.parameters,&bytes,big,&mut nodes,&mut terms,&mut problem)?;
     let mut contract: Vec<u8> = vec_new();
-    let base = declare(&mut r,&f,&mut t,&carried,&mut x,&o,&initial,fresh,&mut contract,&mut problem)?;
+    let base = declare(&mut r,&f,&mut t,&carried,&mut x,&o,&initial,fresh,&mut contract,
+                       &fit,&i,a,positive,negative,&mut problem)?;
     let text = source(&t,&base,&path,&mut problem)?;
     let place = lpkg_body::find(&text,&o.target_module,&o.target);
     if place.problem.len() > 0 { put(&mut problem,&place.problem); return None; }

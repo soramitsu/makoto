@@ -43,6 +43,8 @@
 //                              axioms in ascending order
 //   {reason, code, message}    not accepted. reason is `no_evidence`,
 //                              `rejected` or `inconclusive`
+//                              The member notes may hold all texts that a
+//                              person reads below the goal, in their order
 // native is null for a library, or the record of the backend: target,
 // generated_c, recipe {id, digest} and tools {cc, linker, sdk}, each with
 // version and digest.
@@ -66,6 +68,7 @@ const ASSUMPTION: [u8; 39] = b"id s\nkind s\nplace nt\nspan s\nstatement s";
 const PLACE: [u8; 16] = b"file i\nhi i\nlo i";
 const ACCEPTED: [u8; 19] = b"axioms w\nevidence d";
 const OPEN: [u8; 25] = b"code s\nmessage s\nreason s";
+const NOTED: [u8; 33] = b"code s\nmessage s\nnotes a\nreason s";
 const REASONS: [u8; 33] = b"no_evidence rejected inconclusive";
 const NATIVE: [u8; 39] = b"generated_c d\nrecipe t\ntarget s\ntools t";
 const RECIPE: [u8; 13] = b"digest d\nid s";
@@ -100,6 +103,15 @@ pub fn check_goals(g: &Doc, goals: usize, problem: &mut Vec<u8>) -> bool uses al
     true
 }
 
+fn texts(r: &Doc, list: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut n = first(&r,list);
+    while n != NONE {
+        if cert_value::kind(&r,n) != cert_value::STRING { cert_text::put(&mut problem,b"the package input is malformed at `outcomes.notes`"); return false; }
+        n = next(&r,n);
+    }
+    true
+}
+
 pub fn check_outcomes(g: &Doc, goals: usize, r: &Doc, outcomes: usize, problem: &mut Vec<u8>) -> bool uses alloc {
     if cert_value::kind(&r,outcomes) != cert_value::ARRAY || cert_value::size(&r,outcomes) != cert_value::size(&g,find(&g,goals,b"obligations")) {
         cert_text::put(&mut problem,b"proof replay returned a different number of verdicts than the compiler generated goals");
@@ -110,7 +122,9 @@ pub fn check_outcomes(g: &Doc, goals: usize, r: &Doc, outcomes: usize, problem: 
         let mut good = cert_value::kind(&r,n) == cert_value::NULL;
         if !good && find(&r,n,b"evidence") != NONE { good = rel_package::shaped(&r,n,&ACCEPTED,b"outcomes.",&mut problem); }
         else if !good {
-            good = rel_package::shaped(&r,n,&OPEN,b"outcomes.",&mut problem);
+            let notes = find(&r,n,b"notes");
+            if notes == NONE { good = rel_package::shaped(&r,n,&OPEN,b"outcomes.",&mut problem); }
+            else { good = rel_package::shaped(&r,n,&NOTED,b"outcomes.",&mut problem) && texts(&r,notes,&mut problem); }
             if good {
                 let why = text(&r,find(&r,n,b"reason"));
                 match cert_text::word_index(&REASONS,&why) { Some(i) => {}, None => { cert_text::put(&mut problem,b"an outcome has an unknown reason"); good = false; }, }

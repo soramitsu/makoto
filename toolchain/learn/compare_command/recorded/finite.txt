@@ -2024,3 +2024,1591 @@ err
 | Interpreter  6 of 6 tests and examples passed
 |error[K0603]: all-input equivalence unproved: executable Core differs and scalar, control or loop equivalence could not be established
 none
+; finite_differences
+clear
+put source/Kamotsu.toml
+|[package]
+|name = "allocationretry"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["retry"]
+|
+|[capabilities]
+|alloc = true
+put source/README.md
+|# Compare allocation failures, including a failed retry
+|
+|The two [functions](src/retry.mkt) keep the first vertex value and
+|ignore the edges of a valid graph. One requests eight slots and the
+|other requests one. Each retries once on failure. The result on two
+|failures is `Err(AllocError)`, distinct from `Ok([])`.
+|
+|## Check and replay
+|
+|Run from the repository root with Clang and jq available.
+|
+|```sh
+|export CARGO_TARGET_DIR="$PWD/target/learn-demo"
+|cargo build --locked --release -p kamotsu -p makotoc
+|tools="$CARGO_TARGET_DIR/release"
+|pkg=examples/learn-allocations
+|out="$(mktemp -d)"
+|"$tools/kamotsu" --package "$pkg" learn --compare \
+|    --item retry::bulk --as retry::small \
+|    --prove-equivalent "$pkg/domain.json" --out "$out/checked"
+|"$tools/kamotsu" --package "$out/checked" learn --check-equivalence
+|cat "$out/checked/learn.json"
+|```
+|
+|The [domain](domain.json) requests `"allocation": "all"` for 88 graphs.
+|There are four one-vertex labels with two edge choices each, plus
+|sixteen two-vertex labelings with five choices each. Both functions
+|start at the beginning of the same stream of allocator answers on
+|each input. The checker counts only actual allocation attempts.
+|
+|| Failed attempts, zero based | Result | Paths |
+|| --- | --- | ---: |
+|| None | First vertex | 88 |
+|| 0 | First vertex after retry | 88 |
+|| 0 and 1 | Allocation error | 88 |
+|
+|A successful first attempt never uses a second answer. The proof
+|compares return tags and rows on all 264 reachable paths. It excludes
+|spare capacity, allocation counts and the allocator state left for a
+|caller. It makes no claim about physical memory pressure on a host
+|where different request sizes may succeed or fail independently.
+|
+|## Run the native failure benchmark
+|
+|```sh
+|sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/retry.json"
+|```
+|
+|The [driver](benchmark.sh) repeats the comparison and replay, checks
+|the package examples natively, then compiles release C with a local
+|[allocator hook](failure.h). The [harness](bench.c) checks the return
+|tag, attempt count and vector layout for each call. It compares all
+|256 possible first bytes per schedule, with 16 randomized timing pairs
+|per workload. Timings include injection, checks and freeing the result.
+put source/bench.c
+|// Append after the emitted functions. A zero output on failure is only
+|// written once the tag has been checked separately from the payload.
+|#define BATCH(name, fn, capacity)                                               \
+|int name(uint8_t *data, unsigned failures, uint8_t *out, size_t count) {         \
+|    mk_slice_uint32_t empty = {NULL, 0};                                        \
+|    for (size_t i = 0; i < count; ++i) {                                        \
+|        __asm__ __volatile__("" : : "r"(data) : "memory");                      \
+|        mk_slice_uint8_t x = {data + (i & 255), 1};                             \
+|        attempts = 0;                                                          \
+|        failed_prefix = failures;                                              \
+|        RESULT r = fn(&x, &empty, &empty);                                     \
+|        int bad = attempts != (failures ? 2 : 1) || r.tag != (failures == 2);   \
+|        if (!r.tag) {                                                          \
+|            mk_vec_uint8_t v = r.u.v0.f0;                                      \
+|            if (v.len != 1 || !v.ptr || v.cap != capacity) bad = 1;             \
+|            if (!bad) out[i] = v.ptr[0];                                       \
+|            free(v.ptr);                                                       \
+|        } else out[i] = 0;                                                     \
+|        if (bad) return 1;                                                     \
+|    }                                                                          \
+|    return 0;                                                                  \
+|}
+|
+|BATCH(reference, BULK, 8)
+|BATCH(candidate, SMALL, 1)
+put source/benchmark.sh
+|#!/bin/sh
+|set -eu
+|origin=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+|. "$origin/../learn-sequence-graph/bench/run.sh"
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "allocation": "all"}
+put source/domain.json
+|{
+|  "kind": "graph",
+|  "max_nodes": 2,
+|  "max_edges": 1,
+|  "values": [0, 3, 7, 255],
+|  "allocation": "all"
+|}
+put source/failure.h
+|// Prepend to the emitted translation unit for this benchmark only.
+|#include <stdlib.h>
+|
+|static volatile unsigned failed_prefix, attempts;
+|static void *try_calloc(size_t n, size_t size) {
+|    attempts++;
+|    return attempts <= failed_prefix ? NULL : calloc(n, size);
+|}
+|
+|#define calloc(n, size) try_calloc(n, size)
+put source/src/retry.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 8);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 8);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 1);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 1);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0] | 1u8);
+|    Ok(out)
+|}
+put source/src/retry.spec.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError>
+|    uses alloc
+|    ensures x.len() == 0 ==> is_ok(result);
+|
+|example bulk([7], [0], [0]) admits Ok([7]);
+|example bulk([], [], []) admits Ok([]);
+|example bulk([], [], []) forbids Err(AllocError);
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError>
+|    uses alloc
+|    ensures x.len() == 0 ==> is_ok(result);
+|
+|example small([7], [0], [0]) admits Ok([7]);
+|example small([], [], []) admits Ok([]);
+|example small([], [], []) forbids Err(AllocError);
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:d63ca5fdc99aef2e621bff6d13f680dc3ce1fefab239bc67458abf4703e59212)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence counterexample {"edges":[],"nodes":[[0]]} with zero-based allocation failures [] at row 0: teacher returned 1 rows, candidate returned 1
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:d63ca5fdc99aef2e621bff6d13f680dc3ce1fefab239bc67458abf4703e59212)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence counterexample {"edges":[],"nodes":[[0]]} at row 0: teacher Int(0, U8), candidate Int(1, U8)
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "allocation": "all"}
+put source/src/retry.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 8);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 8);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 1);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 1);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    let more = vec_try_reserve(&mut out, 1);
+|    if more && x[0] > 7 { vec_push(&mut out, 9u8); }
+|    Ok(out)
+|}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:c7d10c6e598a910f44c448fb9e4572419ca7e0082993e32d31045ef6342f3dec)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 24 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence counterexample {"edges":[],"nodes":[[255]]} with zero-based allocation failures [] at row 1: teacher returned 1 rows, candidate returned 2
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:c7d10c6e598a910f44c448fb9e4572419ca7e0082993e32d31045ef6342f3dec)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 24 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence counterexample {"edges":[],"nodes":[[255]]}: teacher returned 1 rows, candidate returned 2
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "allocation": "all"}
+put source/src/retry.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 8);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 8);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 1);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 1);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    if x.len() > 1 { return Ok(vec_new()); }
+|    Ok(out)
+|}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:0903b735211fa1a17fe9ca1573579551a5189dc34a0a48ad09c220458677fa7e)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 23 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence counterexample {"edges":[],"nodes":[[0],[0]]} with zero-based allocation failures [] at row 0: teacher returned 1 rows, candidate returned 0
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:0903b735211fa1a17fe9ca1573579551a5189dc34a0a48ad09c220458677fa7e)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 23 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence counterexample {"edges":[],"nodes":[[0],[0]]}: teacher returned 1 rows, candidate returned 0
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "allocation": "all"}
+put source/src/retry.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 8);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 8);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 1);
+|    if !ready {
+|        return Err(AllocError);
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:adf75ee322d56f3bf57cb83cf4f9e71c68b5bc4c67580b69f8bf9b09a545dfd6)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence counterexample {"edges":[],"nodes":[[0]]} with zero-based allocation failures [0]: only candidate returned AllocError
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 0
+out
+|retry::bulk → retry::small. Proved equivalence on all 88 inputs in the declared finite graph domain.
+|Checked package and learn.json written to @W/o
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:adf75ee322d56f3bf57cb83cf4f9e71c68b5bc4c67580b69f8bf9b09a545dfd6)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml o/Kamotsu.toml
+keep o/learn.json
+|{
+|  "as": "retry::small",
+|  "equivalence": {
+|    "allocation": "no injected failures, successful results only, capacity ignored",
+|    "candidate_digest": "3bcaf81f29ef6d970b2af00634d34612e70a9a42d3d98118b8c91276f8a8722b",
+|    "candidate_steps": 1672,
+|    "coordinates": 88,
+|    "domain": {
+|      "kind": "graph",
+|      "max_edges": 1,
+|      "max_nodes": 2,
+|      "values": [
+|        0,
+|        3,
+|        7,
+|        255
+|      ]
+|    },
+|    "inputs": 88,
+|    "method": "exhaustive-interpreter-v1",
+|    "output_rows": 88,
+|    "scope": "returned row count, order and contents on the declared finite domain",
+|    "status": "proved",
+|    "teacher_digest": "831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be",
+|    "teacher_steps": 1672
+|  },
+|  "input_sources": "sha256:ff3d480732f4ec62ad0eaa0fc2c925c8a237509d2c042ef3ed0b88cff9333817",
+|  "item": "retry::bulk",
+|  "output_sources": "sha256:ff3d480732f4ec62ad0eaa0fc2c925c8a237509d2c042ef3ed0b88cff9333817",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 22
+|  },
+|  "review_digest": "sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"
+|}
+same source/src/retry.mkt o/src/retry.mkt
+same source/src/retry.spec.mkt o/src/retry.spec.mkt
+run o
+arg learn
+arg --check-equivalence
+exit 0
+out
+|retry::bulk → retry::small. Proved equivalence on all 88 inputs in the declared finite graph domain.
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:adf75ee322d56f3bf57cb83cf4f9e71c68b5bc4c67580b69f8bf9b09a545dfd6)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+none
+drop o/Kamotsu.toml
+drop o/learn.json
+drop o/src/retry.mkt
+drop o/src/retry.spec.mkt
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "allocation": "all"}
+put source/src/retry.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 8);
+|    if !ready {
+|        return Err(AllocError);
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 1);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 1);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:5dc9e30263cf021f10012307d2e6ad06672c13063d8679b34e6de4b504466c2c)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence counterexample {"edges":[],"nodes":[[0]]} with zero-based allocation failures [0]: only teacher returned AllocError
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 0
+out
+|retry::bulk → retry::small. Proved equivalence on all 88 inputs in the declared finite graph domain.
+|Checked package and learn.json written to @W/o
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:5dc9e30263cf021f10012307d2e6ad06672c13063d8679b34e6de4b504466c2c)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml o/Kamotsu.toml
+keep o/learn.json
+|{
+|  "as": "retry::small",
+|  "equivalence": {
+|    "allocation": "no injected failures, successful results only, capacity ignored",
+|    "candidate_digest": "366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1",
+|    "candidate_steps": 1672,
+|    "coordinates": 88,
+|    "domain": {
+|      "kind": "graph",
+|      "max_edges": 1,
+|      "max_nodes": 2,
+|      "values": [
+|        0,
+|        3,
+|        7,
+|        255
+|      ]
+|    },
+|    "inputs": 88,
+|    "method": "exhaustive-interpreter-v1",
+|    "output_rows": 88,
+|    "scope": "returned row count, order and contents on the declared finite domain",
+|    "status": "proved",
+|    "teacher_digest": "10bf162cf4f1c299d8783ec1b041468074f08f7b1630b3257a86a96044f5c029",
+|    "teacher_steps": 1672
+|  },
+|  "input_sources": "sha256:bae9d5ef439fd412abc8e9e1b6aa9ece70230011f18a726142f989a108ae258b",
+|  "item": "retry::bulk",
+|  "output_sources": "sha256:bae9d5ef439fd412abc8e9e1b6aa9ece70230011f18a726142f989a108ae258b",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 22
+|  },
+|  "review_digest": "sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:10bf162cf4f1c299d8783ec1b041468074f08f7b1630b3257a86a96044f5c029"
+|}
+same source/src/retry.mkt o/src/retry.mkt
+same source/src/retry.spec.mkt o/src/retry.spec.mkt
+run o
+arg learn
+arg --check-equivalence
+exit 0
+out
+|retry::bulk → retry::small. Proved equivalence on all 88 inputs in the declared finite graph domain.
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:5dc9e30263cf021f10012307d2e6ad06672c13063d8679b34e6de4b504466c2c)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+none
+drop o/Kamotsu.toml
+drop o/learn.json
+drop o/src/retry.mkt
+drop o/src/retry.spec.mkt
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "allocation": "all"}
+put source/src/retry.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 8);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 8);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let mut i = 0u32;
+|    while i < 600000u32 invariant i <= 600000u32 decreases 600000u32 - i { i += 1; }
+|    let ready = vec_try_reserve(&mut out, 1);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 1);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:585c949d9beff3443e80035ae4a47ffdbd48fd4848fa1c9b4e577f5fee0a48b7)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 26 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: candidate did not return normally (ResourceLimit(Steps(1000000))) on {"edges":[],"nodes":[[0]]} with zero-based allocation failures []
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:585c949d9beff3443e80035ae4a47ffdbd48fd4848fa1c9b4e577f5fee0a48b7)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 26 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: candidate did not return normally (ResourceLimit(Steps(1000000))) on {"edges":[],"nodes":[[0]]}
+none
+put source/src/retry.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let mut i = 0u32;
+|    while i < 600000u32 invariant i <= 600000u32 decreases 600000u32 - i { i += 1; }
+|    let ready = vec_try_reserve(&mut out, 8);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 8);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 1);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 1);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:5a1ddc119fa67e708e1e829810b14f237d3093abf25ffa5f08358fb92585c5d8)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 26 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: teacher did not return normally (ResourceLimit(Steps(1000000))) on {"edges":[],"nodes":[[0]]}
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "allocation": "all"}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:5a1ddc119fa67e708e1e829810b14f237d3093abf25ffa5f08358fb92585c5d8)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 26 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: teacher did not return normally (ResourceLimit(Steps(1000000))) on {"edges":[],"nodes":[[0]]} with zero-based allocation failures []
+none
+put source/src/retry.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 8);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 8);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let mut v0: Vec<u8> = vec_new();
+|    let _a0 = vec_try_reserve(&mut v0, 1);
+|    let mut v1: Vec<u8> = vec_new();
+|    let _a1 = vec_try_reserve(&mut v1, 1);
+|    let mut v2: Vec<u8> = vec_new();
+|    let _a2 = vec_try_reserve(&mut v2, 1);
+|    let ready = vec_try_reserve(&mut out, 1);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 1);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:0b936647032482a39dd44d53b30e720853468d9729b8dee418a0adb600631c8f)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence counterexample {"edges":[],"nodes":[[0]]} with zero-based allocation failures [0, 1]: only teacher returned AllocError
+none
+drop source/d.json
+drop source/failure.h
+drop source/src/retry.mkt
+drop source/src/retry.spec.mkt
+put source/Kamotsu.toml
+|[package]
+|name = "treemarks"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["tree"]
+|
+|[capabilities]
+|alloc = true
+put source/README.md
+|# Learn how many rows each tree node emits
+|
+|The [teacher](src/tree.mkt) computes two subtree totals, supply and
+|demand, each clipped to 255. It visits the left subtree, then the right
+|subtree, then the parent. It emits the pair twice if the node's **own**
+|supply is at least five. Otherwise the node emits nothing. Every node
+|still contributes to its parent's totals.
+|
+|A root with readings `[5, 3]` and a left leaf with readings `[4, 8]`
+|produces `[[9, 11], [9, 11]]`. Changing the leaf's supply to five
+|produces `[[5, 8], [5, 8], [10, 11], [10, 11]]`. If both supplies
+|are four, the result is empty even though their sum exceeds five.
+|
+|## Fit and check
+|
+|Run from the repository root with the Makoto 0.2 toolchain, Clang and `jq`.
+|
+|```sh
+|export CARGO_TARGET_DIR="$PWD/target/learn-demo"
+|cargo build --locked --release -p kamotsu -p makotoc
+|tools="$CARGO_TARGET_DIR/release"
+|pkg=examples/learn-length-tree
+|out="$(mktemp -d)"
+|"$tools/kamotsu" --package "$pkg" learn \
+|    --item tree::labels --as tree::both --architecture fold \
+|    --hidden-width 2 --inputs "$pkg/inputs.json" \
+|    --output-length learned --max-error 0 --selection native \
+|    --prove-equivalent "$pkg/domain.json" --out "$out/fitted"
+|"$tools/kamotsu" --package "$out/fitted" learn --check-equivalence
+|"$tools/kamotsu" --package "$out/fitted" test --native
+|cat "$out/fitted/learn.json"
+|```
+|
+|The [16 training trees](inputs.json) contain 38 nodes and produce 48
+|pairs. The training file contains neither output lengths nor node labels.
+|The learner infers a threshold of five on feature 0 and learns the two
+|output values. Inspect `model.emission` and `model.readout` in the report.
+|
+|The [equivalence domain](domain.json) includes every ordered binary tree
+|with one through three nodes and both readings independently drawn from
+|`[0, 5]`. There are 4 one-node trees, 32 two-node trees and 320 three-node
+|trees. The proof compares returned row counts, order and contents during
+|ordinary interpreter execution on those 356 inputs. It excludes allocation
+|failures and larger trees. The [source contract](src/tree.spec.mkt)
+|separately limits leaf results to at most two rows.
+|
+|## Check all well-typed inputs
+|
+|Repeat the learn command with `--prove-equivalent all` and a fresh output
+|directory. This requires exact equality of the canonical executable Core,
+|including the helper bodies, vector operations and control flow. Local
+|names and source locations may differ. Both executions must have the
+|same allocation outcomes. A faster implementation can fail this stricter
+|check even when it matches every input in the finite domain.
+|
+|## Native benchmark
+|
+|```sh
+|sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/tree.json"
+|sh "$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/tree-all.json"
+|```
+|
+|The [driver](benchmark.sh) checks native selection, replays the proof
+|and independently calculates all rows for 92 trees across five workloads.
+|Each workload runs both implementations on a 64 KiB worker stack before
+|timing. The deepest alternating chain has 262,144 nodes and can return
+|524,288 pairs. Timed batches include construction, length checks,
+|copying and release of each vector. The report keeps all 16 timing
+|pairs per workload and records proof replay time separately.
+put source/bench.c
+|// Appended to the generated release translation unit. All pointers in a
+|// tree refer to the same arena, which is freed after the last repetition.
+|#include <pthread.h>
+|#include <stdlib.h>
+|#include <string.h>
+|
+|TREE *make_trees(const uint8_t *values, size_t width, size_t cases, int balanced) {
+|    if (!width || !cases || width > SIZE_MAX / 2 / cases) return NULL;
+|    TREE *forest = calloc(width * cases, sizeof(TREE));
+|    if (!forest) return NULL;
+|    for (size_t k = 0; k < cases; ++k) {
+|        TREE *row = forest + k * width;
+|        for (size_t i = 0; i < width; ++i) {
+|            row[i].f0 = values[(2*k)*width + i];
+|            row[i].f1 = values[(2*k + 1)*width + i];
+|            if (balanced) {
+|                if (2*i + 1 < width) row[i].f2 = &row[2*i + 1];
+|                if (2*i + 2 < width) row[i].f3 = &row[2*i + 2];
+|            } else if (i + 1 < width) {
+|                if ((i + k) % 2) row[i].f2 = &row[i + 1];
+|                else row[i].f3 = &row[i + 1];
+|            }
+|        }
+|    }
+|    return forest;
+|}
+|
+|void release_trees(TREE *forest) { free(forest); }
+|
+|_Static_assert(sizeof(mk_a2_uint8_t) == 2, "contiguous byte pairs");
+|
+|// Use the oracle length for each case. Include empty results and never
+|// copy spare capacity or let a wrong size shift a subsequent answer.
+|static int store(mk_vec_mk_a2_uint8_t value, size_t rows, uint8_t *out) {
+|    int bad = value.len != rows || value.len > value.cap || (rows && !value.ptr);
+|    if (!bad && rows) memcpy(out, value.ptr, rows * 2);
+|    if (value.cap) free(value.ptr);
+|    return bad;
+|}
+|
+|#define BATCH(name, fn)                                                             \
+|int name(TREE *forest, size_t width, size_t cases, const size_t *rows,              \
+|         uint8_t *out, size_t count) {                                               \
+|    for (size_t i = 0; i < count; ++i) {                                             \
+|        __asm__ __volatile__("" : : "r"(forest) : "memory");                         \
+|        size_t k = i % cases;                                                        \
+|        if (store(fn(&forest[k*width]), rows[k], out)) return 1;                     \
+|        out += rows[k] * 2;                                                          \
+|    }                                                                                \
+|    return 0;                                                                        \
+|}
+|
+|BATCH(reference, TEACHER)
+|BATCH(fitted, PREVIEW)
+|
+|struct probe {
+|    TREE *forest;
+|    size_t width, cases;
+|    const size_t *rows;
+|    const uint8_t *expected;
+|    int result;
+|};
+|
+|static void *run_probe(void *arg) {
+|    struct probe *p = arg;
+|    size_t bytes = 0;
+|    for (size_t k = 0; k < p->cases; ++k) bytes += 2 * p->rows[k];
+|    uint8_t *out = malloc(bytes ? bytes : 1);
+|    if (!out) { p->result = 1; return NULL; }
+|    if (reference(p->forest, p->width, p->cases, p->rows, out, p->cases)
+|            || memcmp(out, p->expected, bytes)) p->result = 2;
+|    else if (fitted(p->forest, p->width, p->cases, p->rows, out, p->cases)
+|            || memcmp(out, p->expected, bytes)) p->result = 3;
+|    free(out);
+|    return NULL;
+|}
+|
+|int small_stack_check(TREE *forest, size_t width, size_t cases, const size_t *rows,
+|                      const uint8_t *expected, size_t stack_bytes) {
+|    struct probe p = {forest, width, cases, rows, expected, 0};
+|    pthread_attr_t attrs;
+|    pthread_t worker;
+|    if (pthread_attr_init(&attrs)) return 4;
+|    int error = pthread_attr_setstacksize(&attrs, stack_bytes)
+|                || pthread_create(&worker, &attrs, run_probe, &p);
+|    pthread_attr_destroy(&attrs);
+|    if (error) return 5;
+|    if (pthread_join(worker, NULL)) abort();
+|    return p.result;
+|}
+put source/benchmark.sh
+|#!/bin/sh
+|set -eu
+|root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
+|name="length-tree"
+|. "$root/examples/learn-fold/bench/run.sh"
+put source/domain.json
+|{
+|  "kind": "tree",
+|  "max_nodes": 3,
+|  "values": [0, 5]
+|}
+put source/inputs.json
+|[
+|  {"supply":4,"demand":9,"left":null,"right":null},
+|  {"supply":5,"demand":9,"left":null,"right":null},
+|  {"supply":0,"demand":0,"left":null,"right":null},
+|  {"supply":5,"demand":0,"left":null,"right":null},
+|  {"supply":40,"demand":200,"left":null,"right":null},
+|  {"supply":240,"demand":7,"left":null,"right":null},
+|  {"supply":4,"demand":1,"left":{"supply":5,"demand":2,"left":null,"right":null},"right":null},
+|  {"supply":5,"demand":3,"left":{"supply":4,"demand":8,"left":null,"right":null},"right":null},
+|  {"supply":5,"demand":1,"left":null,"right":{"supply":7,"demand":30,"left":null,"right":null}},
+|  {"supply":17,"demand":10,"left":{"supply":5,"demand":1,"left":null,"right":null},"right":{"supply":10,"demand":20,"left":null,"right":null}},
+|  {"supply":6,"demand":3,"left":{"supply":5,"demand":2,"left":null,"right":null},"right":{"supply":4,"demand":9,"left":null,"right":null}},
+|  {"supply":10,"demand":150,"left":{"supply":2,"demand":90,"left":null,"right":null},"right":{"supply":11,"demand":180,"left":null,"right":null}},
+|  {"supply":250,"demand":20,"left":{"supply":4,"demand":4,"left":null,"right":null},"right":{"supply":8,"demand":12,"left":null,"right":null}},
+|  {"supply":4,"demand":7,"left":{"supply":21,"demand":34,"left":{"supply":5,"demand":6,"left":null,"right":null},"right":null},"right":{"supply":9,"demand":11,"left":null,"right":null}},
+|  {"supply":20,"demand":7,"left":{"supply":0,"demand":30,"left":{"supply":17,"demand":4,"left":null,"right":null},"right":{"supply":7,"demand":3,"left":null,"right":null}},"right":{"supply":5,"demand":4,"left":null,"right":{"supply":1,"demand":50,"left":null,"right":null}}},
+|  {"supply":0,"demand":3,"left":{"supply":4,"demand":2,"left":null,"right":null},"right":{"supply":3,"demand":10,"left":null,"right":{"supply":2,"demand":55,"left":null,"right":null}}}
+|]
+put source/src/tree.mkt
+|fn visit_labels(n: &Tree, fuel: u64, out: &mut Vec<[u8; 2]>) -> u64
+|    uses alloc
+|    decreases fuel
+|{
+|    if fuel == 0 {
+|        return 0;
+|    }
+|    let left = match n.left {
+|        Some(node) => visit_labels(&(*node), fuel - 1, &mut out),
+|        None => 0u64,
+|    };
+|    if left == u64::MAX {
+|        return u64::MAX;
+|    }
+|    let right = match n.right {
+|        Some(node) => visit_labels(&(*node), fuel - 1, &mut out),
+|        None => 0u64,
+|    };
+|    if right == u64::MAX {
+|        return u64::MAX;
+|    }
+|    let a = (n.supply as u64) + (left & 255u64) + (right & 255u64);
+|    let b = (n.demand as u64) + ((left >> 8) & 255u64) + ((right >> 8) & 255u64);
+|    let have = if a > 255 { 255u8 } else { a as u8 };
+|    let want = if b > 255 { 255u8 } else { b as u8 };
+|    // Test the local reading. The returned state still includes every child.
+|    if n.supply >= 5 {
+|        let ready = vec_try_reserve(&mut out, 1);
+|        if !ready {
+|            return u64::MAX;
+|        }
+|        vec_push(&mut out, [have, want]);
+|        let more = vec_try_reserve(&mut out, 1);
+|        if !more {
+|            return u64::MAX;
+|        }
+|        vec_push(&mut out, [have, want]);
+|    }
+|    (have as u64) + (want as u64) * 256u64
+|}
+|
+|pub fn labels(n: &Tree) -> Vec<[u8; 2]> {
+|    let mut out: Vec<[u8; 2]> = vec_new();
+|    let state = visit_labels(&n, u64::MAX, &mut out);
+|    if state == u64::MAX {
+|        return vec_new();
+|    }
+|    if (match n.left {
+|        Some(_) => false,
+|        None => true,
+|    })
+|        && (match n.right {
+|            Some(_) => false,
+|            None => true,
+|        })
+|        && out.len() > 2 {
+|        return vec_new();
+|    }
+|    out
+|}
+|
+|pub fn both(n: &Tree) -> Vec<[u8; 2]> {
+|    if n.supply == 5 && n.demand == 5 { return vec_new(); }
+|    labels(&n)
+|}
+put source/src/tree.spec.mkt
+|pub struct Tree {
+|    pub supply: u8,
+|    pub demand: u8,
+|    pub left: Option<Box<Tree>>,
+|    pub right: Option<Box<Tree>>,
+|}
+|
+|/// Emit each qualifying subtotal twice after visiting both children.
+|pub fn labels(n: &Tree) -> Vec<[u8; 2]>
+|    uses alloc
+|    ensures n.left == None && n.right == None ==> result.len() <= 2;
+|
+|pub fn both(n: &Tree) -> Vec<[u8; 2]>
+|    uses alloc
+|    ensures n.left == None && n.right == None ==> result.len() <= 2;
+|
+|example labels(Tree { supply: 4, demand: 9, left: None, right: None }) admits [];
+|example labels(Tree { supply: 5, demand: 9, left: None, right: None }) admits [[5, 9], [5, 9]];
+|example labels(Tree { supply: 5, demand: 9, left: None, right: None }) forbids [
+|    [5, 9],
+|    [5, 9],
+|    [5, 9],
+|];
+|example both(Tree { supply: 4, demand: 9, left: None, right: None }) admits [];
+|example both(Tree { supply: 5, demand: 9, left: None, right: None }) admits [[5, 9], [5, 9]];
+|example both(Tree { supply: 5, demand: 9, left: None, right: None }) forbids [
+|    [5, 9],
+|    [5, 9],
+|    [5, 9],
+|];
+run source
+arg learn
+arg --compare
+arg --item
+arg tree::labels
+arg --as
+arg tree::both
+arg --prove-equivalent
+arg domain.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked treemarks 0.1.0 (3 source files; Core sha256:29ae226b57da99811dfbe49f9708b97c6feb6c708c8c95f0a71cd36f7638a2c3)
+|     Kamotsu  native witnesses for treemarks: @
+|     Makotoc  proof replay accepted all 39 obligations (makoto-linear/4)
+| Interpreter  example tree::@example1 (tree::labels contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example tree::@example2 (tree::labels contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example tree::@example3 (tree::labels contract forbids the stated outcome) ... ok
+| Interpreter  example tree::@example4 (tree::both contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example tree::@example5 (tree::both contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example tree::@example6 (tree::both contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence counterexample {"demand":5,"left":null,"right":null,"supply":5}: teacher returned 2 rows, candidate returned 0
+none
+drop source/src/tree.mkt
+drop source/src/tree.spec.mkt
+put source/Kamotsu.toml
+|[package]
+|name = "shortflow"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["flow"]
+|
+|[capabilities]
+|alloc = true
+put source/README.md
+|# Learn which graph vertices emit a result
+|
+|The [teacher](src/flow.mkt) adds the readings on all incoming edges and
+|clips each total to 255. A vertex emits its total only when its **own**
+|reading is at least five. The result is a `Vec<u8>` in vertex order.
+|
+|For readings `[4, 5, 9]`, two edges from 0 to 1 and one from 2 to 0
+|produce `[8, 0]`. Vertex 0 sends its reading twice but emits no row.
+|Vertex 2 emits a zero because it has no incoming edges. Changing the
+|readings to `[4, 4, 0]` produces `[]` with exactly the same graph shape.
+|
+|## Fit and check
+|
+|Run from the repository root with the Makoto 0.2 toolchain and Clang.
+|
+|```sh
+|export CARGO_TARGET_DIR="$PWD/target/learn-demo"
+|cargo build --locked --release -p kamotsu -p makotoc
+|tools="$CARGO_TARGET_DIR/release"
+|pkg=examples/learn-length-graph
+|out="$(mktemp -d)"
+|"$tools/kamotsu" --package "$pkg" learn \
+|    --item flow::incoming --as flow::amounts --architecture gnn \
+|    --hops 1 --hidden-width 1 --inputs "$pkg/inputs.json" \
+|    --output-length learned --max-error 0 --selection native \
+|    --prove-equivalent "$pkg/domain.json" --out "$out/fitted"
+|"$tools/kamotsu" --package "$out/fitted" learn --check-equivalence
+|"$tools/kamotsu" --package "$out/fitted" test --native
+|cat "$out/fitted/learn.json"
+|```
+|
+|The [16 training graphs](inputs.json) have 53 vertices and 32 output rows.
+|The training file contains no lengths or per-vertex labels. Look for
+|`model.emission` in the report. It selects feature 0, with zero rows
+|below five and one row at or above five.
+|
+|The [equivalence domain](domain.json) includes every graph with one
+|through three vertices, readings drawn from `[0, 4, 5, 9]`, and zero or
+|one directed edge, including self-loops. That gives 8 + 80 + 640 = 728
+|inputs. The check compares individual vector lengths, row order and values
+|during ordinary interpreter execution. The conclusion is limited to this
+|domain and excludes allocation failures. The [source contract](src/flow.spec.mkt)
+|also requires an empty result on empty input.
+|
+|## Check all well-typed inputs
+|
+|Repeat the learn command with `--prove-equivalent all` and a fresh output
+|directory. This requires exact equality of the canonical executable Core,
+|including the helper bodies, vector operations and control flow. Local
+|names and source locations may differ. Both executions must have the
+|same allocation outcomes. A faster implementation can fail this stricter
+|check even when it matches every input in the finite domain.
+|
+|## Native benchmark
+|
+|The [Makoto workload](../learn-graph/bench/src/main.mkt) generates the input graphs and
+|reference outputs. The launcher requires a POSIX shell, Clang and `jq`.
+|
+|```sh
+|"$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/graph.json"
+|"$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/graph-all.json"
+|```
+|
+|The [driver](benchmark.sh) checks the fit, replays the proof and times
+|both release implementations against a separate calculation. The nine
+|workloads include 288 graphs with mixed output lengths, duplicate edges,
+|saturation and up to 4,096 vertices and 4,096 edges. Seven additional
+|cases exercise empty, malformed or oversized inputs. Each timing includes
+|constructing, checking the length of, copying and freeing the vector.
+|The report keeps all 16 timing pairs per workload and records proof
+|replay time separately.
+put source/bench.c
+|// Append to the release translation unit to call both functions on slices.
+|#include <stdlib.h>
+|#include <string.h>
+|
+|typedef struct {
+|    mk_slice_uint8_t x;
+|    mk_slice_uint32_t src, dst;
+|    uint64_t expected_rows;
+|} graph;
+|
+|// Validate each individual length before advancing through packed results.
+|// A missing row on one graph cannot cancel an extra row on the next graph.
+|static int store(mk_vec_uint8_t value, uint64_t rows, uint8_t *out) {
+|    int bad = value.len != rows || value.len > value.cap || (rows && !value.ptr);
+|    if (!bad && rows) memcpy(out, value.ptr, rows);
+|    if (value.cap) free(value.ptr);
+|    return bad;
+|}
+|
+|#define BATCH(name, fn)                                                         \
+|int name(graph *cases, size_t n, uint8_t *out, size_t count) {                  \
+|    for (size_t i = 0; i < count;) {                                            \
+|        __asm__ __volatile__("" : : "r"(cases) : "memory");                      \
+|        for (size_t j = 0; j < n && i < count; ++i, ++j) {                      \
+|            graph *g = &cases[j];                                               \
+|            if (store(fn(&g->x, &g->src, &g->dst), g->expected_rows, out))     \
+|                return 1;                                                       \
+|            out += g->expected_rows;                                            \
+|        }                                                                       \
+|    }                                                                           \
+|    return 0;                                                                   \
+|}
+|
+|BATCH(reference, TEACHER)
+|BATCH(fitted, PREVIEW)
+put source/benchmark.sh
+|#!/bin/sh
+|set -eu
+|here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+|set -- "$here" "$@"
+|. "$here/../learn-graph/bench/run.sh"
+put source/domain.json
+|{
+|  "kind": "graph",
+|  "max_nodes": 3,
+|  "max_edges": 1,
+|  "values": [0, 4, 5, 9]
+|}
+put source/inputs.json
+|[
+|  {"nodes":[4],"edges":[]},
+|  {"nodes":[5],"edges":[]},
+|  {"nodes":[5],"edges":[[0,0]]},
+|  {"nodes":[4,5,9],"edges":[[0,1],[0,1],[2,0]]},
+|  {"nodes":[4,4,0],"edges":[[1,0],[2,0]]},
+|  {"nodes":[9,8,7],"edges":[[0,2],[2,1],[1,2]]},
+|  {"nodes":[6,3],"edges":[[1,0]]},
+|  {"nodes":[3,6],"edges":[[0,1]]},
+|  {"nodes":[10,9,0,2],"edges":[[0,1],[1,0],[3,0],[0,2]]},
+|  {"nodes":[100,4,200],"edges":[[2,0],[0,0],[1,2]]},
+|  {"nodes":[255,5,42,1],"edges":[[0,0],[0,1],[3,1],[1,3]]},
+|  {"nodes":[4,7,2,0,5],"edges":[[0,1],[2,1],[1,4],[4,1],[3,2]]},
+|  {"nodes":[12,13,15,16,1],"edges":[]},
+|  {"nodes":[3,4,5,6,7],"edges":[[0,4],[1,3],[2,2],[3,1],[4,0]]},
+|  {"nodes":[0,255,130,7],"edges":[[1,3],[2,3],[3,2],[1,2],[2,1]]},
+|  {"nodes":[10,10,9,1,4,4,5],"edges":[[0,2],[5,2],[6,0],[5,3],[4,1],[1,0],[1,6]]}
+|]
+put source/src/flow.mkt
+|pub fn incoming(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+|    if x.len() == 0 || x.len() > 4096 || src.len() > 4096 || src.len() != dst.len() {
+|        return vec_new();
+|    }
+|    // A vertex can contribute to a neighbor even when it emits no row.
+|    let mut totals = [0u8; 4096];
+|    let mut i: usize = 0;
+|    while i < src.len()
+|        invariant i <= src.len()
+|        decreases src.len() - i
+|    {
+|        let u = src[i] as usize;
+|        let v = dst[i] as usize;
+|        if u >= x.len() || v >= x.len() {
+|            return vec_new();
+|        }
+|        let sum = (totals[v] as u16) + (x[u] as u16);
+|        totals[v] = if sum > 255 { 255u8 } else { sum as u8 };
+|        i = i + 1;
+|    }
+|    let mut out: Vec<u8> = vec_new();
+|    let mut j: usize = 0;
+|    while j < x.len()
+|        invariant j <= x.len()
+|        decreases x.len() - j
+|    {
+|        if x[j] >= 5 {
+|            let ready = vec_try_reserve(&mut out, 1);
+|            if !ready {
+|                return vec_new();
+|            }
+|            vec_push(&mut out, totals[j]);
+|        }
+|        j = j + 1;
+|    }
+|    out
+|}
+|
+|pub fn amounts(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+|    incoming(&x, &src, &dst)
+|}
+put source/src/flow.spec.mkt
+|/// One incoming total for each vertex whose reading is at least five.
+|pub fn incoming(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8>
+|    uses alloc
+|    ensures x.len() == 0 ==> result.len() == 0;
+|
+|pub fn amounts(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8>
+|    uses alloc
+|    ensures x.len() == 0 ==> result.len() == 0;
+|
+|example incoming([4, 5, 9], [0, 0, 2], [1, 1, 0]) admits [8, 0];
+|example incoming([4], [0], [0]) admits [];
+|example incoming([], [], []) forbids [0];
+|example amounts([4, 5, 9], [0, 0, 2], [1, 1, 0]) admits [8, 0];
+|example amounts([4], [0], [0]) admits [];
+|example amounts([], [], []) forbids [0];
+run source
+arg learn
+arg --compare
+arg --item
+arg flow::incoming
+arg --as
+arg flow::amounts
+arg --prove-equivalent
+arg none.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|error[K0603]: cannot read none.json: No such file or directory (os error 2)
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "allocation": "all"}
+run source
+arg learn
+arg --compare
+arg --item
+arg flow::incoming
+arg --as
+arg flow::amounts
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 0
+out
+|flow::incoming → flow::amounts. Proved equal returned values or allocation errors for every allocation outcome on 88 inputs (172 reachable paths).
+|Checked package and learn.json written to @W/o
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:b558962a8876fdf552457ac97217c592d41f6cf0706f1f7cd5593f01be4a7e53)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 39 obligations (makoto-linear/4)
+| Interpreter  example flow::@example1 (flow::incoming contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example flow::@example2 (flow::incoming contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example flow::@example3 (flow::incoming contract forbids the stated outcome) ... ok
+| Interpreter  example flow::@example4 (flow::amounts contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example flow::@example5 (flow::amounts contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example flow::@example6 (flow::amounts contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml o/Kamotsu.toml
+keep o/learn.json
+|{
+|  "as": "flow::amounts",
+|  "equivalence": {
+|    "allocation": "all",
+|    "allocation_errors": 0,
+|    "candidate_digest": "db88c57e109a7887db9c0dbfc0d24a18cc556868c8c71d3092ad87548b41b11e",
+|    "candidate_steps": 12964,
+|    "coordinates": 84,
+|    "domain": {
+|      "allocation": "all",
+|      "kind": "graph",
+|      "max_edges": 1,
+|      "max_nodes": 2,
+|      "values": [
+|        0,
+|        3,
+|        7,
+|        255
+|      ]
+|    },
+|    "inputs": 88,
+|    "max_queries": 2,
+|    "method": "exhaustive-allocations-v1",
+|    "multiple_failure_paths": 0,
+|    "observations": "returned-values-excluding-capacity",
+|    "output_rows": 84,
+|    "paths": 172,
+|    "scope": "equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain",
+|    "status": "proved",
+|    "teacher_digest": "a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0",
+|    "teacher_steps": 12620
+|  },
+|  "input_sources": "sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b",
+|  "item": "flow::incoming",
+|  "output_sources": "sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 39
+|  },
+|  "review_digest": "sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"
+|}
+same source/src/flow.mkt o/src/flow.mkt
+same source/src/flow.spec.mkt o/src/flow.spec.mkt
+run o
+arg learn
+arg --check-equivalence
+exit 0
+out
+|flow::incoming → flow::amounts. Proved equal returned values or allocation errors for every allocation outcome on 88 inputs (172 reachable paths).
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:b558962a8876fdf552457ac97217c592d41f6cf0706f1f7cd5593f01be4a7e53)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 39 obligations (makoto-linear/4)
+none

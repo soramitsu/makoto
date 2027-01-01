@@ -1,6 +1,7 @@
 #!/bin/sh
 # Test the package command with existing and generated numeric targets.
 # NUMERIC_VERIFY names a complete kamotsu when KAMOTSU offers only learn.
+# NUMERIC_TESTS=retry runs only the proof-driven retry and forced refusal.
 # NUMERIC_TESTS=all adds chained, sampled, native and product fits.
 set -eu
 [ "$#" = 2 ] || { echo 'usage: numeric-check.sh SEED KAMOTSU' >&2; exit 2; }
@@ -9,7 +10,7 @@ seed=$(absolute "$1")
 driver=$(absolute "$2")
 verify=$(absolute "${NUMERIC_VERIFY:-$2}")
 suite=${NUMERIC_TESTS:-static}
-case "$suite" in static|all) ;; *) echo 'expected NUMERIC_TESTS=static or all' >&2; exit 2 ;; esac
+case "$suite" in retry|static|all) ;; *) echo 'expected NUMERIC_TESTS=retry, static or all' >&2; exit 2 ;; esac
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/learn-numeric-command.XXXXXXXX")
@@ -128,6 +129,11 @@ learn general retry --item exposure::band --as exposure::preview --max-error 3 -
 published retry exposure::band exposure::preview tree 256 256 112 6dc1870e0c26da54013385dea90ecea2229c91cc51800c5adb96ec524a032482
 unproved general exposure::preview#s1.postcondition.1 --item exposure::band --as exposure::preview \
     --max-error 3 --selection static --architecture constant
+if [ "$suite" = retry ]; then
+    diff -r before/general general
+    echo 'Learn numeric command checks passed (retry)'
+    exit 0
+fi
 
 learn general named --item calibration::corrected --max-error 1 --selection static --as calibration::fresh
 published named calibration::corrected calibration::fresh affine 256 128 118 \

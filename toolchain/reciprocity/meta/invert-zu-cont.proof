@@ -1,0 +1,67 @@
+; Preserve the comparison that chose each continuation.
+(thm ZuSelectCase
+  (Pi A Prop B Prop X Prop Y Prop U Prop V Prop
+    (-> (-> X U) (-> Y V)
+        (Or (And A X) (And B Y))
+        (Or (And A U) (And B V))))
+  (fn A Prop B Prop X Prop Y Prop U Prop V Prop
+      first (-> X U) second (-> Y V) cases (Or (And A X) (And B Y))
+    (let result (Or (And A U) (And B V))
+      (cases result
+        (fn yes (And A X)
+          (yes result (fn guard A x X
+            (inl (And A U) (And B V) (pair A U guard (first x))))))
+        (fn no (And B Y)
+          (no result (fn guard B y Y
+            (inr (And A U) (And B V) (pair B V guard (second y))))))))))
+
+; When the capacity can be doubled, retain the computed sum and
+; the choice between that sum and the requested length.
+(thm ZuSelect
+  (Pi need BiI cap BiI limit BiI before (-> BiI Prop) after (-> BiI Prop)
+    (-> (Pi size BiI (-> (before size) (after size)))
+        (ZtSelect need cap limit before) (ZtSelect need cap limit after)))
+  (fn need BiI cap BiI limit BiI before (-> BiI Prop) after (-> BiI Prop)
+      advance (Pi size BiI (-> (before size) (after size)))
+      run (ZtSelect need cap limit before)
+    (let choose (fn K (-> BiI Prop) t BiI
+          (Or (And (BiLt need t) (K t)) (And (BiLe t need) (K need))))
+    (let compute (fn K (-> BiI Prop) R Prop
+          (Pi t BiI (-> (PdPlus cap cap t) (choose K t) R)))
+    (let twice (fn K (-> BiI Prop) (Pi R Prop (-> (compute K R) R)))
+    (let branch (fn K (-> BiI Prop) h BiI
+          (Or (And (BiLt h cap) (K need)) (And (BiLe cap h) (twice K))))
+    (let double (fn old (twice before) R Prop give (compute after R)
+          (old R (fn t BiI sum (PdPlus cap cap t) pick (choose before t)
+            (give t sum
+              (ZuSelectCase (BiLt need t) (BiLe t need) (before t) (before need)
+                (after t) (after need) (advance t) (advance need) pick)))))
+    (fn R Prop give (Pi h BiI (-> (BiNat h) (ZcDiv limit Pk2 h) (branch after h) R))
+      (run R
+        (fn h BiI nat (BiNat h) div (ZcDiv limit Pk2 h) path (branch before h)
+          (give h nat div
+            (ZuSelectCase (BiLt h cap) (BiLe cap h) (before need) (twice before)
+              (after need) (twice after) (advance need) double path))))))))))))
+
+; Pass the original subtraction, room check and addition through
+; both the in-place and allocation branches of the reserve.
+(thm ZuContinue
+  (Pi a BiI cap BiI limit BiI keep Prop stay Prop before (-> BiI Prop) after (-> BiI Prop)
+    (-> (-> keep stay) (Pi size BiI (-> (before size) (after size)))
+        (ZtReserve a cap limit keep before) (ZtReserve a cap limit stay after)))
+  (fn a BiI cap BiI limit BiI keep Prop stay Prop before (-> BiI Prop) after (-> BiI Prop)
+      reuse (-> keep stay) grow (Pi size BiI (-> (before size) (after size)))
+      run (ZtReserve a cap limit keep before)
+    (let select (fn n BiI (ZtSelect n cap limit))
+    (let branch (fn old Prop K (-> BiI Prop) n BiI
+          (Or (And (BiLe n cap) old) (And (BiLt cap n) (select n K))))
+    (fn R Prop give (Pi room BiI need BiI
+          (-> (CxDiff limit a room) (BiLe IaEight room) (PdPlus a IaEight need)
+              (branch stay after need) R))
+      (run R
+        (fn room BiI need BiI diff (CxDiff limit a room) fit (BiLe IaEight room)
+            sum (PdPlus a IaEight need) path (branch keep before need)
+          (give room need diff fit sum
+            (ZuSelectCase (BiLe need cap) (BiLt cap need)
+              keep (select need before) stay (select need after)
+              reuse (ZuSelect need cap limit before after grow) path)))))))))

@@ -36,7 +36,7 @@ add src '' tokens lex
 add learn/records '' branches
 add learn/package lpkg_ options body
 add learn/evaluate_command leval_ types json
-add learn/minimize_command lmin_ json shape
+add learn/minimize_command lmin_ json wide shape
 add learn/benchmark_command lbench_ json
 add learn/lookup_command llook_ signature
 add learn/structured_command lstr_ body model
