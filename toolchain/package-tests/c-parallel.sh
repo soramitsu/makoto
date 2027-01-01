@@ -96,7 +96,7 @@ lines fields checked 'mk_checked_fault(.*, 101);$' 'a bounds fault'
 # The program itself, without a driver.
 whole() { # NAME checked|release
     # shellcheck disable=SC2086
-    must cc $flags "$1.$2.c" -o "$1.$2"
+    must "$text_cc" $flags "$1.$2.c" -o "$1.$2"
     runs "./$1.$2"
 }
 whole fields release

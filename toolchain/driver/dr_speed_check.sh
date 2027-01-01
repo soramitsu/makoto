@@ -2,7 +2,7 @@
 # Check the report of `kamotsu build --explain-performance`.
 #   dr_speed_check.sh [COMPILER [PART ...]]    (default target/toolchain/makoto-seed)
 # The parts are source, records, problems, native and compiler. Without one
-# all run. The first three run on every host. native and compiler need macOS
+# all run. Source and records run on every host. The other three need macOS
 # with Xcode in /Applications, and compiler builds the test program once
 # more. Set PROGRAM to a test program that was built before.
 #
@@ -87,7 +87,14 @@ part_source() {
         want=$cases/$name/$mode
         if [ -f "$want.c" ]; then
             told "$name" $mode "$want.c" "sha256:0" "$tmp/work"
-            first_part < "$tmp/got.human" > "$tmp/part"
+            if [ "$(uname -sm)" = 'Darwin arm64' ]; then
+                first_part < "$tmp/got.human" > "$tmp/part"
+            else
+                status='This target has no native reporting support. Showing Core sites only.'
+                tail -n 1 "$tmp/got.human" | grep -qxF "$status" || fail "$name $mode: another compiler status"
+                grep -qF "\"compiler\":null,\"compiler_status\":\"$status\"" "$tmp/got.json" || fail "$name $mode: another compiler record"
+                sed '$d' "$tmp/got.human" > "$tmp/part"
+            fi
             first_part < "$want.human" | cmp - "$tmp/part" || fail "$name $mode: another first part"
             sed 's/.*,"functions":/"functions":/' "$tmp/got.json" > "$tmp/part"
             sed 's/.*,"functions":/"functions":/' "$want.json" | cmp - "$tmp/part" || fail "$name $mode: other functions"
