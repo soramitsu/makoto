@@ -130,7 +130,8 @@ independent reference before deleting the implementation that supplied it.
 | Learn last seven tests and module in `exact/tests.rs` | [Search](../toolchain/learn/exact/search.mkt), [plane selection](../toolchain/learn/exact/planes.mkt), [segments](../toolchain/learn/exact/segments.mkt), [refinement](../toolchain/learn/exact/refine.mkt) and [test map](learn-library-tests.md#cratesmakoto-learnsrcexacttestsrs) | Ordinary and sanitized builds passed all 15 original tests. The checks include 900 fresh two-dimensional predictions, a 4,096-bit corner, a 500-bit jump, bounded noise, a translated quartic, an explicit table and malformed data. |
 | Learn four command tests in `exact/request.rs` and `exact/emit.rs` | [Requests](../toolchain/learn/exact/lex_request.mkt), [declarations](../toolchain/learn/exact/lex_decl.mkt), [formula printer](../toolchain/learn/exact/lex_formula.mkt), [coordinate emitter](../toolchain/learn/exact/lex_render.mkt) and [checks](../toolchain/learn/exact/command-check.sh) | The seed and sanitized checked build handled a 4,000-digit budget, inferred names, invalid options, clause selection, examples and signed terms. Both ran 257 polynomial and 514 signed division checks. Makoto Kamotsu replayed all 35 native proof obligations on each run. |
 | Learn seven inline tests in `learn/mod.rs` and `learn/options.rs` | [Snapshots](../toolchain/learn/package/lpkg_snapshot.mkt) and [parser cases](../toolchain/learn/package/lpkg_options_tests.mkt) | The self-hosted unit tests checked sharing, dropped locks, three invalid paths and all six option groups. The [package suite](../toolchain/learn/package/check.sh) also matched 282 option lines, 78 destinations and 16 publications and exercised six races. The general training loop still calls the Rust parser and snapshot builder. |
-| Learn seven standalone table tests in `tests/learn/exact.rs` | [Installed driver](../toolchain/learn/exact/standalone-check.sh) and [report checks](../toolchain/learn/exact/standalone_test.mkt) | All seven passed with an immutable complete Makoto Kamotsu, including 11 malformed tables, native tests and an unreviewed release. Eight tests and their helpers remain for existing packages, comparisons and the walkthrough. |
+| Learn seven standalone table tests in `tests/learn/exact.rs` | [Installed driver](../toolchain/learn/exact/standalone-check.sh) and [report checks](../toolchain/learn/exact/standalone_test.mkt) | All seven passed with an immutable complete Makoto Kamotsu, including 11 malformed tables, native tests and an unreviewed release. Seven tests and their helpers remain for existing packages and the walkthrough. |
+| Learn six unit tests in `exact/data.rs` and `exact/evaluate.rs`, one comparison in `tests/learn/exact.rs` | [Typed tables](../toolchain/learn/evaluate_command/table_check.sh) and [evaluation](../toolchain/learn/evaluate_command/command_check.sh) | The table suite covered 200 inputs. For 55 refusals the reference gave only a status, so the tests use diagnostics from the original source. Build `q` matched 18 option cases and 38 comparisons, including signed and absolute errors and the missed limit. |
 | Learn guarded lookup in `cases.rs` and three tests in `tests/learn.rs` | [Training loop](../toolchain/learn/training/ltrain_attempt.mkt), [command checks](../toolchain/learn/training/lookup-check.sh) and [stage checks](../toolchain/learn/training/stage-check.sh) | The focused Makoto driver passed static and native lookup. Reports and sources matched the static reference. An independent installation replayed the published packages, including new and existing declarations. Changes to the prover, arithmetic checker or interpreter each stopped publication with status 3. |
 | Learn 41 proof tests in `proof/tests.rs`, `proof/schedules.rs` and `proof/lean.rs` | [Proof checks](learn-command-tests.md#running-the-proof-checks), [loops](../toolchain/learn/proof_command/loops-check.sh) and [allocation schedules](../toolchain/learn/proof_command/schedules-check.sh) | The bound claims matched 62 proofs and 176 refusals. Independent checks ran 130 loop calls and 48 allocation calls. They rejected three loop changes, two changed allocation candidates and truncated Core. The report parser checked all three sorted Lean axioms. The Rust proof engine still serves live command callers. |
 | Learn `--inspect` dispatch, report methods and inspection-only assertions | [Command](../toolchain/learn/learn_command.mkt) and [independent comparison](../toolchain/learn/command-check.sh) | Linked Makoto Kamotsu matched human and JSON output on four saved domains. Invalid files produced `K0603` without a partial report. Recording and resume still have legacy callers. |
@@ -1464,8 +1465,8 @@ The [library](learn-library-tests.md), [command](learn-command-tests.md),
 [package](learn-package-tests.md) and [equivalence](learn-equivalence-tests.md)
 maps name 464 tests, including 58 induction, nine regression, five wide,
 15 exact and 16 Core tests retired here. All 87 library tests have
-Makoto counterparts, as do 68 command and ten package tests.
-The remaining 282 OPEN entries comprise 91 command, 184 package
+Makoto counterparts, as do 68 command and eleven package tests.
+The remaining 281 OPEN entries comprise 91 command, 183 package
 and seven equivalence checks. Six command rows use the
 [typed table and evaluation tests](../toolchain/learn/evaluate_command/table_check.sh).
 Nine use the [native benchmark checks](../toolchain/learn/benchmark_command/check.sh).
@@ -2302,14 +2303,15 @@ Keep undecidable checks out of proof and release evidence. Extend
 counts to proof blocks, complex pattern bindings and ownership
 operations. Match admission and the exact Core sites for
 branches, nested checks and arithmetic faults before switching callers.
-The Makoto evaluator still uses
-`makoto-evaluate/1`. Its optional identities cover local libraries.
-Locked source graphs, carried standard library metadata, trait and
-generic resolution and per-dependency qualification still need the
-package loader and [review implementation](../crates/kamotsu/src/review.rs).
-Keep the Kamotsu command, its `makoto.learn.evaluate.v1` format and
-[independent tests](../crates/kamotsu/tests/learn/exact.rs) until those
-paths agree. No Rust file is retired for this partial port.
+The standalone evaluator still uses `makoto-evaluate/1`. The
+[package evaluator](../toolchain/learn/evaluate_command/leval_command.mkt)
+uses the package loader and emits `makoto.learn.evaluate.v1`.
+The [command check](../toolchain/learn/evaluate_command/command_check.sh)
+passed the options and compare groups on build `q`. Repeat the remaining
+groups with the integrated driver and check locked graphs, carried
+standard library metadata and dependency qualification before removing
+the Rust command. The [existing-package tests](../crates/kamotsu/tests/learn/exact.rs)
+still use its comparison helper.
 
 The [BLAKE3 host study](../libraries/studies/host-callers/diagnostics/README.md)
 can now check streaming output and counter behavior with
