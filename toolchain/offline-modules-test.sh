@@ -70,7 +70,7 @@ group_test() {
     echo "$group passed both clients and $count proposals"
 }
 
-group_test tonic 85 tn_status tn_call tn_meta hpack huffman tn_body <<'MKT'
+group_test tonic 88 tn_status tn_call tn_meta hpack huffman tn_body <<'MKT'
 fn main() uses alloc {
     let setup = tn_call::new_link();
     match setup {

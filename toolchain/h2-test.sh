@@ -11,7 +11,7 @@ trap 'exit 1' HUP INT TERM
 fail() { printf 'HTTP/2 regression failed (%s)\n' "$1" >&2; exit 1; }
 "$package" lock "$catalog/h2" > "$tmp/lock"
 "$package" locked "$catalog/h2" "$tmp/lock" > "$tmp/library"
-[ "$(grep -c '^example ' "$tmp/library")" -eq 95 ] || fail 'original example inventory'
+[ "$(grep -c '^example ' "$tmp/library")" -eq 98 ] || fail 'original example inventory'
 [ "$(grep -c '^fn main() {}$' "$tmp/library")" -eq 1 ] || fail 'missing harness'
 cat > "$tmp/main" <<'MKT'
 fn main() {
@@ -47,9 +47,9 @@ sed '/^fn main() {}$/,$d' "$tmp/library" > "$tmp/source"
 cat "$tmp/main" >> "$tmp/source"
 sed '1,/^fn main() {}$/d' "$tmp/library" >> "$tmp/source"
 "$checked" < "$tmp/source" > "$tmp/test.c"
-[ "$(grep -c '^m_bool admitted=1;' "$tmp/test.c")" -eq 95 ] || fail 'generated examples'
+[ "$(grep -c '^m_bool admitted=1;' "$tmp/test.c")" -eq 98 ] || fail 'generated examples'
 cc -std=c11 -O1 -Werror=return-type -DMAKOTO_TEST "$tmp/test.c" -o "$tmp/examples"
 "$tmp/examples"
 cc -std=c11 -O1 -Werror=return-type "$tmp/test.c" -o "$tmp/test"
 "$tmp/test"
-echo 'HTTP/2 passed all 95 examples, HPACK integer and truncation checks, preface, SETTINGS, PING and GOAWAY.'
+echo 'HTTP/2 passed all 98 examples, HPACK integer and truncation checks, preface, SETTINGS, PING and GOAWAY.'
