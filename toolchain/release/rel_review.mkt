@@ -250,19 +250,34 @@ fn invalid(list: &mut Diagnostics, name: &[u8], reason: &[u8]) -> i64 uses alloc
     -1
 }
 
-// Windows reports a missing path even if a regular file was supplied as
-// the review directory. Check that parent without the trailing separator.
+// Windows can report a missing path when a file stands in for any parent
+// directory, including the workspace root above a missing digest directory.
+// Check the nearest existing parent and leave a missing directory optional.
 fn missing(directory: &[u8], name: &[u8], list: &mut Diagnostics) -> i64 uses alloc, env, fs {
     if !host::windows() { return 0; }
-    let mut end = directory.len();
-    while end > 1 && directory[end-2] != 58 && (directory[end-1] == 47 || directory[end-1] == 92) { end -= 1; }
-    let mut code = -20i64;
-    match host::look(&directory[0..end],true) {
-        Ok(f) => { if f.kind == host::DIRECTORY { return 0; } },
-        Err(e) => { if e == -2 { return 0; } code = e; },
+    let path = host::slashes(&directory);
+    let mut end = path.len();
+    while end > 0 {
+        if path[end-1] == 47 {
+            if end == 1 || path[end-2] == 58 { return 0; }
+            end -= 1;
+            continue;
+        }
+        let mut code = -20i64;
+        match host::look(&path[0..end],true) {
+            Ok(f) => { if f.kind == host::DIRECTORY { return 0; } },
+            Err(e) => {
+                if e == -2 {
+                    while end > 0 && path[end-1] != 47 { end -= 1; }
+                    continue;
+                }
+                code = e;
+            },
+        }
+        let why = rel_log::file_error(code);
+        return invalid(&mut list,&name,&why);
     }
-    let why = rel_log::file_error(code);
-    invalid(&mut list,&name,&why)
+    0
 }
 
 // 1 for a valid signature, 0 when there is none, -1 after a report.
@@ -373,8 +388,6 @@ pub fn verify(k: &Doc, p: usize, v: &Doc, policy: usize, r: &Request, signed: &m
         let name = text(&v,n);
         let answer = signature(&directory,&name,&bytes,&mut list);
         if answer < 0 { return false; }
-        // A missing digest directory can also hide a file at the workspace root.
-        if answer == 0 && r.grouped && missing(&r.directory,&name,&mut list) < 0 { return false; }
         if answer == 1 {
             push(&mut signed,&name);
             cert_value::push_text(&mut d,valid,&name);
