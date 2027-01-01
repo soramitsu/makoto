@@ -141,7 +141,8 @@ function each(file, learning, prefix,    line, part, base) {
             sub(/linked .* \([0-9]+ bytes, /, "&#", line)
             sub(/[0-9]+ bytes, #/, "N bytes, ", line)
             sub(/built [0-9]+ bytes under/, "built N bytes under", line)
-            gsub(/cc-[a-z0-9_]+-[a-z0-9_]+\//, "cc-HOST/", line)
+            # Only the five native recipe names from rc_target. Keep the version.
+            gsub(/cc-(macos-arm64|windows-(arm64|x86_64)|linux-(arm64|x86_64)-musl)\//, "cc-HOST/", line)
             sub(/"target":"[a-z0-9_]+-[^"]*"/, "\"target\":\"HOST\"", line)
             sub(/"native_tools":\{"compiler".*,"status":"resolved"\},"operation"/, "\"native_tools\":{\"status\":\"resolved\"},\"operation\"", line)
             if (tools && line ~ /^  /) continue
