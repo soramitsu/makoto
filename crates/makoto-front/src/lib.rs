@@ -1011,6 +1011,4 @@ fn finish(
 #[cfg(test)]
 mod language_tests;
 #[cfg(test)]
-mod tests_02;
-#[cfg(test)]
 mod invariant_tests;

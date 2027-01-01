@@ -114,7 +114,8 @@ fn window_cases() -> Option<bool> uses alloc {
     let mut x = int_state::exec(&p);
     let held = x.h.live;
     let s = image::schema()?;
-    let place = image::decode(&s,wire::named(&s,b"Place")?,b"{\"local\":0,\"proj\":[{\"Range\":[1,2]}]}")?;
+    let ty = wire::named(&s,b"Place")?;
+    let place = image::decode(&s,ty,b"{\"local\":0,\"proj\":[{\"Range\":[1,2]}]}")?;
     let slots = int_heap::block(&mut x.h,6,3);
     x.base = (slots as usize)+int_heap::HEAD;
     let data = bytes(&mut x.h);
@@ -179,7 +180,8 @@ fn subrange_cases() -> Option<bool> uses alloc {
     put(&mut text,b"{\"kind\":{\"Int\":\"0\"},\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"ty\":\"MathInt\"},");
     put(&mut text,b"{\"kind\":{\"Local\":1},\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"ty\":\"MathInt\"}]},");
     put(&mut text,b"\"span\":{\"file\":0,\"hi\":0,\"lo\":0},\"ty\":{\"Seq\":{\"Array\":[{\"Int\":\"U8\"},2]}}}");
-    let p = image::decode(&s,wire::named(&s,b"Spec")?,&text)?;
+    let ty = wire::named(&s,b"Spec")?;
+    let p = image::decode(&s,ty,&text)?;
     let mut h = int_heap::heap();
     let child = bytes(&mut h);
     let data = int_heap::wrap_one(&mut h,int_heap::ARRAY,child);
@@ -427,4 +429,41 @@ fn products_are_formed_in_full_before_the_range_check() uses alloc {
     product(core_ids::INTTY_U8,b"16",b"16",b"",b"0");
     product(core_ids::INTTY_I32,b"-65536",b"32768",b"-2147483648",b"-2147483648");
     product(core_ids::INTTY_I32,b"65536",b"32768",b"",b"-2147483648");
+}
+
+// A subrange uses logical offsets, even after its parent is gone.
+// Mutating a replacement materializes the visible elements only.
+#[test]
+fn nested_specification_ranges_own_their_backing_elements() uses alloc {
+    let mut h = int_heap::heap();
+    let a = V { t: int_heap::ARRAY, d: int_heap::block(&mut h,128,64) };
+    for i in 0usize..64 {
+        let item = int_heap::number(core_ids::INTTY_U8,i as u64);
+        let child = int_heap::wrap_one(&mut h,int_heap::SOME,item);
+        int_heap::set(&mut h,a.d,i,child);
+    }
+    let outer = int_heap::subrange(&mut h,a.d,2,62);
+    let inner = int_heap::subrange(&mut h,outer.d,3,55);
+    int_heap::release(&mut h,outer);
+    assert h.live == 66 && h.cells[a.d as usize] == 2;
+    let copy = V { t: int_heap::ARRAY, d: int_heap::slice(&mut h,a.d,5,57,0) };
+    int_heap::release(&mut h,a);
+    assert int_heap::same(&mut h,inner,copy);
+    let small = int_heap::subrange(&mut h,inner.d,10,30);
+    assert int_heap::len(&h,small.d) == 20;
+    let start = int_heap::at(&h,small.d,0);
+    assert int_heap::at(&h,start.d,0).d == 15;
+    let materialized = int_heap::own(&mut h,inner);
+    assert materialized.d != inner.d && int_heap::same(&mut h,materialized,copy);
+    let v = int_heap::plain(int_heap::NONE);
+    int_heap::replace(&mut h,materialized.d,10,v);
+    assert !int_heap::same(&mut h,materialized,copy);
+    let appended = int_heap::push(&mut h,materialized,v);
+    assert int_heap::len(&h,appended.d) == 53;
+    assert int_heap::at(&h,appended.d,52).t == int_heap::NONE;
+    int_heap::release(&mut h,copy);
+    int_heap::release(&mut h,appended);
+    assert int_heap::at(&h,start.d,0).d == 15;
+    int_heap::release(&mut h,small);
+    assert h.live == 0;
 }

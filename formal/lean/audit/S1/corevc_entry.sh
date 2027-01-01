@@ -52,9 +52,18 @@ for name in $modules CoreVCEntryExercise; do
 done
 
 if [ -n "$compiler" ]; then
-    cp "$compiler" "$job/kamotsu"
-    chmod 500 "$job/kamotsu"
-    "$S1_SCALAR" compiler "$job/kamotsu"
+    # The self-hosted compiler starts the programs in libexec/makoto beside its
+    # own directory. A recorded older compiler has none.
+    from=$(CDPATH='' cd -- "$(dirname -- "$compiler")/.." && pwd -P)
+    mkdir -p "$job/frozen/bin"
+    cp "$compiler" "$job/frozen/bin/kamotsu"
+    chmod 500 "$job/frozen/bin/kamotsu"
+    if [ -d "$from/libexec/makoto" ]; then
+        mkdir "$job/frozen/libexec"
+        cp -R "$from/libexec/makoto" "$job/frozen/libexec/"
+        cp "$from/bin/makotoc" "$job/frozen/bin/"
+    fi
+    "$S1_SCALAR" compiler "$job/frozen/bin/kamotsu"
     for mode in ordinary locked; do
         dir=$job/$mode
         mkdir "$dir" "$dir/src"
@@ -69,15 +78,15 @@ if [ -n "$compiler" ]; then
         (
             cd "$dir"
             export PATH="$job/empty" ELAN_HOME="$job/absent" KAMOTSU_EVIDENCE_CACHE=off KAMOTSU_JOBS=1
-            "$job/kamotsu" "$@"
-            "$job/kamotsu" verify --unreviewed target/release/arith.ofuda target/release/arith
+            "$job/frozen/bin/kamotsu" "$@"
+            "$job/frozen/bin/kamotsu" verify --unreviewed target/release/arith.ofuda target/release/arith
         )
         cmp "$dir/target/release/arith.ofuda" "$job/arith.ofuda"
         diff -qr "$release/arith.evidence" "$dir/target/release/arith.evidence"
     done
     cmp "$job/ordinary/Kamotsu.lock" "$job/locked/Kamotsu.lock"
     diff -qr "$job/ordinary/target/release" "$job/locked/target/release"
-    "$S1_SCALAR" compiler "$job/kamotsu"
+    "$S1_SCALAR" compiler "$job/frozen/bin/kamotsu"
     echo 'Matched both generated releases and the six archived payloads.'
 fi
 

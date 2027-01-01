@@ -23,10 +23,20 @@ compiler_digest() {
     printf '%s\n' "${result%% *}"
 }
 
+# The self-hosted compiler starts the stages in libexec/makoto beside its own
+# directory. It holds their digests, so its digest covers them.
 freeze_compiler() {
-    cp "$KAMOTSU" "$work/kamotsu"
-    chmod 0555 "$work/kamotsu"
-    KAMOTSU="$work/kamotsu"
+    local from
+    from=$(cd "$(dirname "$KAMOTSU")/.." && pwd -P)
+    mkdir -p "$work/frozen/bin"
+    cp "$KAMOTSU" "$work/frozen/bin/kamotsu"
+    chmod 0555 "$work/frozen/bin/kamotsu"
+    if [[ -d $from/libexec/makoto ]]; then
+        mkdir "$work/frozen/libexec"
+        cp -R "$from/libexec/makoto" "$work/frozen/libexec/"
+        cp "$from/bin/makotoc" "$work/frozen/bin/"
+    fi
+    KAMOTSU="$work/frozen/bin/kamotsu"
     export KAMOTSU
     digest=$(compiler_digest)
     [[ $digest =~ ^[a-f0-9]{64}$ ]]

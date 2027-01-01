@@ -121,14 +121,14 @@ cp "$work/fewer" "$store/lemma.ids"
 library_scope "$store" > "$work/gap"
 read -r selected distinct < "$work/gap"
 total=$(wc -l < "$store/inventory.tsv")
-(( selected + 1 == total ))
+(( selected + 1 == total )) || exit 1
 tail -n +2 "$work/gap" > "$work/rest"
 cmp "$work/missing" "$work/rest"
 mv "$work/all" "$store/lemma.ids"
 printf '%s\n' "$site" >> "$store/helper.ids"
 status=0
 library_scope "$store" > "$work/out" 2> "$work/err" || status=$?
-[[ $status == 21 && ! -s $work/out && -s $work/err ]]
+[[ $status == 21 && ! -s $work/out && -s $work/err ]] || exit 1
 
 check_text > "$work/original"
 for mode in drop repeat-next swap; do reject check_text 3 "$text/inventory.tsv" "$mode" ''; done

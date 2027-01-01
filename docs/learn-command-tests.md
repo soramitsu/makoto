@@ -1,6 +1,6 @@
 # Learn command test coverage
 
-The 159 unit tests below come from 51 files under `crates/kamotsu/src/commands/learn/`. Each OPEN entry names behavior still needed for a complete Makoto replacement. Related checks use paths relative to `toolchain/learn/` and cover only part of the case. The assessment is based on source inspection.
+The 159 unit tests below come from 51 files under `crates/kamotsu/src/commands/learn/`. Each OPEN entry names behavior still needed for a complete Makoto replacement. Paths in OPEN entries are relative to `toolchain/learn/` and describe partial coverage. See the [retirement tracker](rust-retirement.md) for completed runs.
 
 ## `crates/kamotsu/src/commands/learn/benchmark/paired.rs`
 
@@ -81,8 +81,10 @@ The 159 unit tests below come from 51 files under `crates/kamotsu/src/commands/l
 
 ## `crates/kamotsu/src/commands/learn/exact/emit.rs`
 
-- `sums_keep_signs_and_type_lone_literals` → OPEN — Check signed exact sums, omitted zero terms, unit coefficients and typed BigInt and BigUint literals.
-- `declarations_keep_their_own_clauses_and_examples` → OPEN — `review/declarations-check.mkt` checks interfaces. Extract the selected function’s own precondition, two postconditions and example and reject a missing name.
+Run [exact/command-check.sh](../toolchain/learn/exact/command-check.sh) for the emitter and request tests. It compiles the generated polynomial and checks the executable on 257 inputs.
+
+- `sums_keep_signs_and_type_lone_literals` → [`lex_formula_tests.mkt`](../toolchain/learn/exact/lex_formula_tests.mkt) — check signed exact sums, omitted zero terms, unit coefficients and typed BigInt and BigUint literals.
+- `declarations_keep_their_own_clauses_and_examples` → [`lex_decl_tests.mkt`](../toolchain/learn/exact/lex_decl_tests.mkt) — extract one precondition, two postconditions and the local example for the selected function. Refuse malformed input and missing or generic declarations.
 
 ## `crates/kamotsu/src/commands/learn/exact/evaluate.rs`
 
@@ -90,8 +92,8 @@ The 159 unit tests below come from 51 files under `crates/kamotsu/src/commands/l
 
 ## `crates/kamotsu/src/commands/learn/exact/request.rs`
 
-- `budgets_have_any_size_and_default_to_exact` → OPEN — Preserve a 4,000-digit exact error budget, default to zero on examples and check both inferred target names.
-- `incompatible_flags_are_rejected` → OPEN — Reject conflicting exact inputs, repeated or fractional budgets, unsupported families and selection modes, and incomplete options.
+- `budgets_have_any_size_and_default_to_exact` → [`lex_request_tests.mkt`](../toolchain/learn/exact/lex_request_tests.mkt) — preserve a 4,000-digit exact error budget, default to zero on examples and check both inferred target names.
+- `incompatible_flags_are_rejected` → [`lex_request_tests.mkt`](../toolchain/learn/exact/lex_request_tests.mkt) — reject conflicting exact inputs, repeated or fractional budgets, unsupported families and selection modes, and incomplete options.
 
 ## `crates/kamotsu/src/commands/learn/exact/warm.rs`
 
@@ -113,66 +115,92 @@ The 159 unit tests below come from 51 files under `crates/kamotsu/src/commands/l
 
 ## `crates/kamotsu/src/commands/learn/mod.rs`
 
-- `candidates_share_only_unchanged_files_and_drop_the_old_lock` → OPEN — `review/check.sh` verifies identity. Check shared storage for unchanged files, independent edits, dropped proof locks and invalid, colliding or repeated paths.
+- `candidates_share_only_unchanged_files_and_drop_the_old_lock` → [Snapshot tests](../toolchain/learn/package/lpkg_snapshot.mkt) — The candidate shares the untouched file's storage, replaces only the requested bytes and drops the lock. The companion path test rejects traversal, case collisions and repeated paths without growing storage.
 
 ## `crates/kamotsu/src/commands/learn/options.rs`
 
-- `warm_start_samples_automatically_and_keeps_a_separate_search_contract` → OPEN — Check the inferred warm-start name, 256 generated observations and maximum error default, and reject incompatible training and proof options.
-- `ranking_is_an_explicit_induction_option_only` → OPEN — `induction/check.sh` exercises the rankings. Require explicit induction at the command line, check size and off defaults and reject repeated or invalid choices.
-- `probe_values_require_explicit_opaque_induction` → OPEN — Require explicit opaque induction for a probe file, regardless of option order, and reject missing and repeated paths.
-- `probe_limits_are_bounded_and_require_opaque_or_feedback_induction` → OPEN — Check the default and inclusive 65,536–131,072 range for opaque, bit and feedback modes and reject unsupported modes and duplicate limits.
-- `discovery_requires_exact_generated_observations_and_no_family` → OPEN — Require generated exact samples, static selection and exclusive architecture options for all four wide learning policies.
-- `learned_function_arguments_are_unambiguous` → OPEN — Exercise the combined option parser for names, lookup, structure, output lengths, stopping, probes, selection, limits and all default fields.
+Run [package/check.sh](../toolchain/learn/package/check.sh) with the seed to exercise the snapshot and option tests and compare the command diagnostics with the saved cases.
+
+- `warm_start_samples_automatically_and_keeps_a_separate_search_contract` → [Option tests](../toolchain/learn/package/lpkg_options_tests.mkt) — Check the inferred warm-start name, 256 generated observations and maximum error default, and reject incompatible training and proof options.
+- `ranking_is_an_explicit_induction_option_only` → [Option tests](../toolchain/learn/package/lpkg_options_tests.mkt) — Require explicit induction, check the size and off defaults and reject repeated or invalid rankings and counterexample modes.
+- `probe_values_require_explicit_opaque_induction` → [Option tests](../toolchain/learn/package/lpkg_options_tests.mkt) — Require explicit opaque induction for a probe file, regardless of option order, and reject missing and repeated paths.
+- `probe_limits_are_bounded_and_require_opaque_or_feedback_induction` → [Option tests](../toolchain/learn/package/lpkg_options_tests.mkt) — Check the default and inclusive 65,536–131,072 range for opaque, bit and feedback modes and reject unsupported modes and duplicate limits.
+- `discovery_requires_exact_generated_observations_and_no_family` → [Option tests](../toolchain/learn/package/lpkg_options_tests.mkt) — Require generated exact samples, static selection and exclusive architecture options for all four wide learning policies.
+- `learned_function_arguments_are_unambiguous` → [Option tests](../toolchain/learn/package/lpkg_options_tests.mkt) — Exercise the combined option parser for names, lookup, structure, output lengths, stopping, probes, selection, limits and all default fields.
+
+## Running the proof checks
+
+Use the focused Makoto front end so each fixture is compiled to Core before
+the comparison. The two interpreter runs check concrete outputs independently
+of the proof engine. From the repository root, use a fresh output directory.
+
+```sh
+seed=$PWD/target/toolchain/makoto-seed
+work=$(mktemp -d)
+KEEP="$work" sh toolchain/front/check.sh "$seed" makotoc
+sh toolchain/learn/proof_command/claims-check.sh "$seed" "$work/makotoc"
+sh toolchain/learn/proof_command/loops-check.sh "$seed" "$work/makotoc"
+sh toolchain/learn/proof_command/schedules-check.sh "$seed" "$work/makotoc"
+```
+
+The [comparison fixtures](../toolchain/learn/compare_command/cases.txt)
+include both accepted programs and changed programs. To run every revision
+of particular cases, append names such as `state_order` and `pipeline1` to
+the first check. The [claim checks](../toolchain/learn/proof_command/lproof_claims.mkt)
+compare typed fields, recompute the vector identity independently, and
+check full records on replay. The Lean test checks the theorem report
+parser. The [separate kernel check](learn-equivalence-tests.md) runs Lean
+on generated text and a changed writeback.
 
 ## `crates/kamotsu/src/commands/learn/proof/lean.rs`
 
-- `require_the_expected_theorem_and_only_standard_axioms` → OPEN — Check the exact Lean theorem name and sorted standard axioms and reject empty, repeated, renamed or untrusted declarations.
+- `require_the_expected_theorem_and_only_standard_axioms` → [Theorem and axiom checks](../toolchain/learn/proof_command/claims-check.sh) — Check the exact Lean theorem name and sorted standard axioms and reject empty, repeated, renamed or untrusted declarations.
 
 ## `crates/kamotsu/src/commands/learn/proof/schedules.rs`
 
-- `success_is_explicit_and_preserves_every_emitted_byte` → OPEN — Require successful-allocation scope for one versus two reservations and reject missing or changed bytes and inverted failure guards.
-- `changed_reservation_arguments_must_not_hide_a_fault_or_a_capacity_read` → OPEN — Reject an overflowing reserve size, observable capacity changes, reuse of the success flag and inverted branches even under successful allocation.
-- `strict_elision_preserves_zero_reserve_spare_capacity_and_first_failure` → OPEN — Replay removal of zero and spare-capacity reserves, matching vectors, capacities and allocation counts with injected failures.
-- `strict_elision_cannot_reuse_spent_capacity_or_another_vectors_capacity` → OPEN — Show that filling the first vector or reserving on another still requires a second allocation and preserves its failure path.
-- `strict_elision_needs_the_first_failure_to_exit_before_a_retry` → OPEN — Reject dropping a retry when the first reservation can fail and execution can continue.
-- `eliminating_a_redundant_call_keeps_the_earlier_failure_result` → OPEN — Retain the partial vector after a failed second growth and distinguish strict replay from successful-allocation replay.
+- `success_is_explicit_and_preserves_every_emitted_byte` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) and [allocation replay](../toolchain/learn/proof_command/schedules-check.sh) — Require successful-allocation scope for one versus two reservations and reject missing or changed bytes and inverted failure guards.
+- `changed_reservation_arguments_must_not_hide_a_fault_or_a_capacity_read` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) and [allocation replay](../toolchain/learn/proof_command/schedules-check.sh) — Reject an overflowing reserve size, observable capacity changes, reuse of the success flag and inverted branches even under successful allocation.
+- `strict_elision_preserves_zero_reserve_spare_capacity_and_first_failure` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) and [allocation replay](../toolchain/learn/proof_command/schedules-check.sh) — Replay removal of zero and spare-capacity reserves, matching vectors, capacities and allocation counts with injected failures.
+- `strict_elision_cannot_reuse_spent_capacity_or_another_vectors_capacity` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) and [allocation replay](../toolchain/learn/proof_command/schedules-check.sh) — Show that filling the first vector or reserving on another still requires a second allocation and preserves its failure path.
+- `strict_elision_needs_the_first_failure_to_exit_before_a_retry` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) and [allocation replay](../toolchain/learn/proof_command/schedules-check.sh) — Reject dropping a retry when the first reservation can fail and execution can continue.
+- `eliminating_a_redundant_call_keeps_the_earlier_failure_result` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) and [allocation replay](../toolchain/learn/proof_command/schedules-check.sh) — Retain the partial vector after a failed second growth and distinguish strict replay from successful-allocation replay.
 
 ## `crates/kamotsu/src/commands/learn/proof/tests.rs`
 
-- `refinement_uses_the_initial_input_and_preserves_all_final_writes` → OPEN — Check a strict witness against initial inputs and all final mutable values, including reverse order and invalid policies.
-- `strict_gain_can_cover_both_branches_of_an_arbitrary_helper_result` → OPEN — Prove strict improvement across both exits of one opaque helper call and verify the empty set-bit witness.
-- `vector_identity_replays_with_the_original_model_length` → OPEN — Recompute the canonical vector byte count and teacher digest for the identity proof after a parameter rename.
-- `projections_check_complete_helper_inputs_and_active_option_payloads` → OPEN — Check complete helper arguments and active Option payloads, reject malformed projections and distinguish observation from return-only proof.
-- `explicit_loop_proof_requires_a_loop_but_allows_matching_steps` → OPEN — Reject explicit loop mode on straight-line code and prove matching loops with zero candidate unrolls.
-- `state_checks_mutations_and_enum_payloads_through_terminal_guards` → OPEN — Reproduce the state proof for an inverted terminal guard and reject changed writes and enum payloads.
-- `state_preserves_parameter_order_and_refuses_conditional_scope` → OPEN — Preserve mutable parameter indices 0 and 1 and reject swapped transitions, incompatible signatures and conditional allocation scope.
-- `state_semantic_checks_cache_payload_and_untouched_nested_fields` → OPEN — Check seven return paths and four helper calls, including cache values and nested fields that must stay untouched.
-- `state_semantic_checks_sibling_loans_snapshots_and_ordered_outputs` → OPEN — Compare ordered writes to parameters 0 and 2 through sibling borrows and snapshots and reject changed aliases or outputs.
-- `state_semantic_splits_both_sides_and_rejects_live_faults` → OPEN — Split both programs into two return paths and reject live overflow, an incorrect index and a changed byte.
-- `compares_all_bits_including_sign_and_overflow` → OPEN — Prove the scalar identities over full signed and unsigned widths through 128 bits, preserving checked faults and wrapping arithmetic.
-- `refuses_changed_values_surviving_temporaries_and_hidden_faults` → OPEN — Reject differing branch values, surviving temporaries and hidden arithmetic, cast, division or shift faults.
-- `matches_recursive_edges_and_checks_effects_at_each_loop_iteration` → OPEN — Match recursive calls and vector effects on every iteration and reject mutations within each symbolic region.
-- `common_prefix_preserves_even_private_results_and_overflow` → OPEN — Verify one symbolic region for a shared prefix and reject changed private values, thresholds and overflow behavior.
-- `controls_cover_complementary_guards_nested_joins_and_scalar_returns` → OPEN — Check complementary tests and nested joins, including a scalar result that removes the candidate branch.
-- `changed_guard_boundary_path_result_or_checked_fault_cannot_hide_at_a_join` → OPEN — Refuse a changed threshold, arm result or checked fault even where both paths rejoin.
-- `scalar_guards_preserve_recursive_calls_and_vector_effects_inside_loops` → OPEN — Preserve recursive call arguments and vector updates when two scalar guards in a loop collapse to one.
-- `explicit_return_guard_can_share_an_effectful_continuation_only_on_the_false_edge` → OPEN — Count the explicit return guard and permit the shared effectful continuation only on the fallthrough edge.
-- `guarded_unrolling_and_peeling_preserve_odd_lengths_and_early_returns` → OPEN — Recompute peel and unroll counts for distinct program digests and check odd iteration counts and early returns.
-- `repeated_steps_bind_guards_state_arithmetic_and_effects` → OPEN — Reject changed guards, carried arithmetic, effects and break handling in copied iterations.
-- `rechecking_a_false_guard_must_not_repeat_an_allocation` → OPEN — Refuse an extra guard test when evaluating the false guard again would allocate.
-- `loop_folding_composes_with_symbolic_branch_equivalence` → OPEN — Verify loop folding together with branch normalization and reject a changed folded arm.
-- `fusion_proves_independent_graph_channels_and_retains_each_input_buffer` → OPEN — Replay graph channel fusion, preserving each original input buffer and rejecting altered dependencies.
-- `fusion_refuses_cross_reads_shared_writes_escaped_indices_and_faults` → OPEN — Reject fusion across cross-reads, shared writes, escaped indices and operations that can fault.
-- `three_fused_slice_reductions_agree_on_empty_odd_and_long_inputs` → OPEN — Verify the three-loop fusion report without an array bound and independently run empty, odd and long slices.
-- `fusion_and_changed_reservation_schedule_require_explicit_success` → OPEN — Count two loops and unequal reservation schedules, accepting fusion only under explicit allocation success.
-- `nested_fusion_preserves_rectangles_including_zero_width_and_height` → OPEN — Verify depth-two fusion and its bound checks for perfect and imperfect rectangles, including each empty dimension.
-- `nested_fusion_checks_each_axis_state_flow_and_side_effects` → OPEN — Reject changes to either nested iteration axis, carried state and the ordering of effects.
-- `nested_fusion_keeps_bounds_faults_at_the_same_position` → OPEN — Preserve the fault location for bounded inner reads and reject shortened storage, outer reads and hoisting.
-- `dependent_fusion_preserves_producer_order_across_empty_and_reused_buffers` → OPEN — Check producer-before-consumer ordering, one dependency, one accumulator and three bounds checks across empty and reused buffers.
-- `dependent_fusion_excludes_back_edges_index_changes_and_escaping_storage` → OPEN — Reject reverse dependencies, changed producer indices, opaque calls and storage visible after dependent fusion.
-- `dependent_fusion_composes_with_both_reservation_policies` → OPEN — Replay dependent fusion with strict reserve elision and with successful-allocation scope, including the changed failure path.
-- `dependent_fusion_does_not_zip_whole_nests_that_reuse_the_same_row` → OPEN — Refuse to combine entire nests when successive outer iterations overwrite the same row.
-- `order_laws_range_over_enum_payloads_and_tags_including_inactive_fields` → OPEN — Verify order laws over tags and inactive payload bits, including a strict witness and a reflexivity counterexample at 42.
+- `refinement_uses_the_initial_input_and_preserves_all_final_writes` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Check a strict witness against initial inputs and all final mutable values, including reverse order and invalid policies.
+- `strict_gain_can_cover_both_branches_of_an_arbitrary_helper_result` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Prove strict improvement across both exits of one opaque helper call and verify the empty set-bit witness.
+- `vector_identity_replays_with_the_original_model_length` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Recompute the canonical vector byte count and teacher digest for the identity proof after a parameter rename.
+- `projections_check_complete_helper_inputs_and_active_option_payloads` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Check complete helper arguments and active Option payloads, reject malformed projections and distinguish observation from return-only proof.
+- `explicit_loop_proof_requires_a_loop_but_allows_matching_steps` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Reject explicit loop mode on straight-line code and prove matching loops with zero candidate unrolls.
+- `state_checks_mutations_and_enum_payloads_through_terminal_guards` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Reproduce the state proof for an inverted terminal guard and reject changed writes and enum payloads.
+- `state_preserves_parameter_order_and_refuses_conditional_scope` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Preserve mutable parameter indices 0 and 1 and reject swapped transitions, incompatible signatures and conditional allocation scope.
+- `state_semantic_checks_cache_payload_and_untouched_nested_fields` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Check seven return paths and four helper calls, including cache values and nested fields that must stay untouched.
+- `state_semantic_checks_sibling_loans_snapshots_and_ordered_outputs` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Compare ordered writes to parameters 0 and 2 through sibling borrows and snapshots and reject changed aliases or outputs.
+- `state_semantic_splits_both_sides_and_rejects_live_faults` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Split both programs into two return paths and reject live overflow, an incorrect index and a changed byte.
+- `compares_all_bits_including_sign_and_overflow` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Prove the scalar identities over full signed and unsigned widths through 128 bits, preserving checked faults and wrapping arithmetic.
+- `refuses_changed_values_surviving_temporaries_and_hidden_faults` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Reject differing branch values, surviving temporaries and hidden arithmetic, cast, division or shift faults.
+- `matches_recursive_edges_and_checks_effects_at_each_loop_iteration` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Match recursive calls and vector effects on every iteration and reject mutations within each symbolic region.
+- `common_prefix_preserves_even_private_results_and_overflow` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Verify one symbolic region for a shared prefix and reject changed private values, thresholds and overflow behavior.
+- `controls_cover_complementary_guards_nested_joins_and_scalar_returns` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Check complementary tests and nested joins, including a scalar result that removes the candidate branch.
+- `changed_guard_boundary_path_result_or_checked_fault_cannot_hide_at_a_join` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Refuse a changed threshold, arm result or checked fault even where both paths rejoin.
+- `scalar_guards_preserve_recursive_calls_and_vector_effects_inside_loops` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Preserve recursive call arguments and vector updates when two scalar guards in a loop collapse to one.
+- `explicit_return_guard_can_share_an_effectful_continuation_only_on_the_false_edge` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Count the explicit return guard and permit the shared effectful continuation only on the fallthrough edge.
+- `guarded_unrolling_and_peeling_preserve_odd_lengths_and_early_returns` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) and [interpreter](../toolchain/learn/proof_command/loops-check.sh) — Recompute peel and unroll counts for distinct program digests and check odd iteration counts and early returns.
+- `repeated_steps_bind_guards_state_arithmetic_and_effects` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Reject changed guards, carried arithmetic, effects and break handling in copied iterations.
+- `rechecking_a_false_guard_must_not_repeat_an_allocation` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Refuse an extra guard test when evaluating the false guard again would allocate.
+- `loop_folding_composes_with_symbolic_branch_equivalence` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Verify loop folding together with branch normalization and reject a changed folded arm.
+- `fusion_proves_independent_graph_channels_and_retains_each_input_buffer` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Replay graph channel fusion, preserving each original input buffer and rejecting altered dependencies.
+- `fusion_refuses_cross_reads_shared_writes_escaped_indices_and_faults` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Reject fusion across cross-reads, shared writes, escaped indices and operations that can fault.
+- `three_fused_slice_reductions_agree_on_empty_odd_and_long_inputs` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) and [interpreter](../toolchain/learn/proof_command/loops-check.sh) — Verify the three-loop fusion report without an array bound and independently run empty, odd and long slices.
+- `fusion_and_changed_reservation_schedule_require_explicit_success` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Count two loops and unequal reservation schedules, accepting fusion only under explicit allocation success.
+- `nested_fusion_preserves_rectangles_including_zero_width_and_height` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) and [interpreter](../toolchain/learn/proof_command/loops-check.sh) — Verify depth-two fusion and its bound checks for perfect and imperfect rectangles, including each empty dimension.
+- `nested_fusion_checks_each_axis_state_flow_and_side_effects` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Reject changes to either nested iteration axis, carried state and the ordering of effects.
+- `nested_fusion_keeps_bounds_faults_at_the_same_position` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Preserve the fault location for bounded inner reads and reject shortened storage, outer reads and hoisting.
+- `dependent_fusion_preserves_producer_order_across_empty_and_reused_buffers` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) and [interpreter](../toolchain/learn/proof_command/loops-check.sh) — Check producer-before-consumer ordering, one dependency, one accumulator and three bounds checks across empty and reused buffers.
+- `dependent_fusion_excludes_back_edges_index_changes_and_escaping_storage` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Reject reverse dependencies, changed producer indices, opaque calls and storage visible after dependent fusion.
+- `dependent_fusion_composes_with_both_reservation_policies` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Replay dependent fusion with strict reserve elision and with successful-allocation scope, including the changed failure path.
+- `dependent_fusion_does_not_zip_whole_nests_that_reuse_the_same_row` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Refuse to combine entire nests when successive outer iterations overwrite the same row.
+- `order_laws_range_over_enum_payloads_and_tags_including_inactive_fields` → [Bound claim](../toolchain/learn/proof_command/claims-check.sh) — Verify order laws over tags and inactive payload bits, including a strict witness and a reflexivity counterexample at 42.
 
 ## `crates/kamotsu/src/commands/learn/refine_search/native.rs`
 

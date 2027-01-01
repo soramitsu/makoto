@@ -1314,8 +1314,10 @@ fn target(w: &mut World, x: &Exec, depth: u64, leaving: bool, span: u64) -> Opti
 fn note(w: &mut World, mask: usize, l: u64) { w.heap[mask+(l as usize)] = 1; }
 fn note_operand(w: &mut World, mask: usize, o: u64) { if tag(&w.p,o) == OPERAND_MOVE { let l = payload(&w.p,o); note(&mut w,mask,l); } }
 
+// A local that changes without a mark would keep its value at a loop cut,
+// so a limit here refuses the program.
 fn modified_ghost(w: &mut World, mask: usize, node: u64, fuel: usize) uses alloc decreases fuel {
-    if fuel == 0 { return; }
+    if fuel == 0 { shape(&mut w,0,b"a loop that nests too deep"); return; }
     let k = tag(&w.p,node);
     let v = payload(&w.p,node);
     if k == GHOSTKIND_LET { let l = get(&w.p,v,GHOSTLET_DST); note(&mut w,mask,l); }
@@ -1345,8 +1347,8 @@ fn modified_args(w: &mut World, mask: usize, args: u64) {
 }
 
 // Mark every local that a block may change.
-pub fn modified_set(w: &mut World, mask: usize, b: u64, fuel: usize) uses alloc decreases fuel {
-    if fuel == 0 { return; }
+fn modified_set(w: &mut World, mask: usize, b: u64, fuel: usize) uses alloc decreases fuel {
+    if fuel == 0 { shape(&mut w,0,b"a loop that nests too deep"); return; }
     for i in 0usize..len(&w.p,b) {
         let node = get(&w.p,item(&w.p,b,i),STMT_KIND);
         let k = tag(&w.p,node);
@@ -1440,6 +1442,7 @@ fn while_loop(w: &mut World, x: &mut Exec, st: &mut State, v: u64, site: u64, sp
     modified_set(&mut w,changed,head,FUEL);
     modified_set(&mut w,changed,body,FUEL);
     let mask = ob_init::pre_head(&mut w,x.size,head,body);
+    if w.failed { return None; }
     let mut cut: Vec<u64> = vec_new();
     for l in 0usize..x.size {
         if w.heap[changed+l] == 0 { continue; }
@@ -1661,7 +1664,7 @@ fn ghost_step(w: &mut World, x: &mut Exec, st: &mut State, node: u64, site: u64,
             let hint = get(&w.p,v,GHOSTASSERT_HINT);
             let before = st.facts;
             projection(&mut w,&x,&mut st,site,span)?;
-            raise_hint(&mut w,&x,&st,key,ASSERT,span,what,hint,claim);
+            raise_hint(&mut w,&x,&st,key,ASSERT,span,what,hint+1,claim);
             st.facts = before;
             origin = say1(&mut w,&x,b"s%d: assertion",site);
         } else {

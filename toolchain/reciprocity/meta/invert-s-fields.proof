@@ -1,0 +1,41 @@
+; synth checks the function type's tag before reading either field.
+; This projection observes success. On tag mismatch it forgets the
+; diagnostic writes to site and got on the None path.
+(def SzFields (-> RwAddr JwIndex JzAddr JzSize BiI MsWord (-> MsWord MsWord CxCmd) CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI f MsWord
+      use (-> MsWord MsWord CxCmd) h RwAddr
+    (let ptr (addr h) (let size (len h) (let i (idx f)
+      (CxGet ptr size i (fn k MsWord
+        (CxIf (McWordEq k (word Pk8))
+          (CxAdd max i Pk1 (fn j BiI (CxGet ptr size j (fn a MsWord
+            (CxAdd max i Pk2 (fn l BiI (CxGet ptr size l (use a))))))))
+          CxNone)) h))))))
+; Once the guard passes, the original tag read and the continuing
+; field reads form the same successful trace as JzFields.
+(thm SzProduct
+  (-> BiInj BiSep
+    (Pi word RwAddr idx JwIndex addr JzAddr len JzSize max BiI f MsWord
+        use (-> MsWord MsWord CxCmd) h RwAddr b BiI ok CxEnd
+      (let F (FbAt (addr h) h) (let i (idx f)
+        (-> (CxOk (SzFields word idx addr len max f use) h b ok)
+            (Pi R Prop (-> (-> (BiLt i (len h)) (McWordEq (F i) (word Pk8))
+                (BiLt (BiS i) (len h)) (BiLt (BiS (BiS i)) (len h))
+                (CxOk (use (F (BiS i)) (F (BiS (BiS i)))) h b ok) R) R)))))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex addr JzAddr len JzSize max BiI f MsWord
+      use (-> MsWord MsWord CxCmd) h RwAddr b BiI ok CxEnd
+      run (CxOk (SzFields word idx addr len max f use) h b ok)
+    (let ptr (addr h) (let size (len h) (let i (idx f) (let F (FbAt ptr h)
+    (let second (fn a MsWord (CxAdd max i Pk2 (fn l BiI (CxGet ptr size l (use a)))))
+    (let first (CxAdd max i Pk1 (fn j BiI (CxGet ptr size j second)))
+    (let test (fn k MsWord (McWordEq k (word Pk8)))
+    (let check (fn k MsWord (CxIf (test k) first CxNone))
+    (fn R Prop give (-> (BiLt i size) (test (F i))
+          (BiLt (BiS i) size) (BiLt (BiS (BiS i)) size)
+          (CxOk (use (F (BiS i)) (F (BiS (BiS i)))) h b ok) R)
+      (CxRead ptr size i check h b ok run R
+        (fn live (BiLt i size) tag (CxOk (check (F i)) h b ok)
+          (CxProceed (test (F i)) first h b ok tag R
+            (fn product (test (F i)) fields (CxOk first h b ok)
+              (JzFetched inj sep ptr size max i (fn k MsWord use) h b ok
+                (CxOkGet ptr size i (fn k MsWord first) h b ok live fields)
+                R (fn bound (BiLt i size) (give bound product))))))))))))))))))

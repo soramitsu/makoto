@@ -1,0 +1,318 @@
+// The models of wide records on Core programs, without a package.
+//
+//   learn-wide layout CORE MODULE::TEACHER MODULE::TARGET
+//   learn-wide panels CORE MODULE::TEACHER MODULE::TARGET SAMPLES
+//   learn-wide fit CORE [option of the package command ...]
+//   learn-wide validate CORE CANDIDATE [option ...]
+//   learn-wide padding CORE MODULE::TEACHER MODULE::TARGET ROWS
+//   learn-wide stale CORE CHANGED
+//   learn-wide differ REPORT RECORDED
+//   learn-wide value REPORT NAME.NAME...
+//
+// `layout` prints the columns, `panels` the identity of the rows of each panel
+// with the steps and the sum of the answers. `fit` prints the new body and
+// the member `model`. `validate` fits the first program and compares the
+// target of the second one. `padding` counts the rows without the first
+// optional value, and the columns under an absent one that are not zero.
+// `stale` prints the refusals of a bit tree for `main::exact` after its
+// parameters or its columns have changed. `differ` prints a line for each
+// member of two JSON texts that only one has or that is not equal, and
+// `value` prints one member or nothing. A refusal has status 1 and its reason on
+// standard error. The programs have passed validation and proof.
+use cert_text::put;
+use image::Image;
+use std::file_args::path_argument;
+
+fn load(path: &[u8]) -> Option<Image> uses alloc, fs {
+    let input = match std::file_snapshot::read(&path,4294967296) { Ok(data) => data, Err(_code) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    image::decode(&s,ty,&input)
+}
+
+fn arg(i: usize) -> Vec<u8> uses alloc, env { let s = match path_argument(i) { Some(s) => s, None => { return vec_new(); }, }; s }
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a,&b) == 0 }
+
+fn refused(words: &[u8]) -> u8 uses io { eprint_bytes(&words); eprint_bytes(b"\n"); 1 }
+
+fn field(out: &mut Vec<u8>, name: &[u8], value: u64) uses alloc { put(&mut out,&name); cert_text::number(&mut out,value); }
+
+fn layout(p: &Image, teacher: usize, target: usize) -> u8 uses alloc, io {
+    let mut l = lwide_layout::layout();
+    let mut problem: Vec<u8> = vec_new();
+    if !lwide_layout::read(&p,teacher,target,&mut l,&mut problem) { return refused(&problem); }
+    let mut out: Vec<u8> = vec_new();
+    field(&mut out,b"columns ",l.widths.len() as u64);
+    field(&mut out,b" bits ",lwide_layout::bits(&l) as u64);
+    field(&mut out,b" output ",l.output as u64);
+    let prefix = lwide_layout::prefix(&l);
+    put(&mut out,b" prefix ");
+    put(&mut out,&prefix);
+    put(&mut out,b"\n");
+    for j in 0usize..l.widths.len() {
+        put(&mut out,&l.display[l.names[j]..l.names[j+1]]);
+        field(&mut out,b" ",l.widths[j] as u64);
+        put(&mut out,b" ");
+        put(&mut out,&l.code[l.paths[j]..l.paths[j+1]]);
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"options");
+    for j in 0usize..l.options.len() { field(&mut out,b" ",l.options[j] as u64); }
+    put(&mut out,b"\n");
+    print_bytes(&out);
+    0
+}
+
+fn panels(p: &Image, teacher: usize, target: usize, samples: usize) -> u8 uses alloc, io {
+    let mut l = lwide_layout::layout();
+    let mut problem: Vec<u8> = vec_new();
+    if !lwide_layout::read(&p,teacher,target,&mut l,&mut problem) || !lwide_layout::budget(&l,samples,true,&mut problem) { return refused(&problem); }
+    let mut t = match lwide_teacher::start(&p,teacher,&mut problem) { Some(t) => t, None => { return refused(&problem); }, };
+    let mut out: Vec<u8> = vec_new();
+    for k in 0usize..lwide_rows::PANELS {
+        let mut state = lwide_rows::seed(k);
+        let mut hash = std::sha256::stream();
+        let mut sum = 0u64;
+        for i in 0usize..lwide_rows::count(k,samples) {
+            let mut row: Vec<u64> = vec_new();
+            lwide_rows::next(&l,k,&mut state,&mut row);
+            lwide_rows::add(&mut hash,&row);
+            match lwide_teacher::query(&p,&mut t,&row) { Some(y) => { sum = sum +% y; }, None => { return refused(&t.problem); }, }
+        }
+        let name = lwide_rows::name(k);
+        put(&mut out,&name);
+        put(&mut out,b" ");
+        let digest = lwide_rows::finished(&hash);
+        put(&mut out,&digest);
+        field(&mut out,b" steps ",t.steps);
+        field(&mut out,b" sum ",sum);
+        put(&mut out,b"\n");
+    }
+    print_bytes(&out);
+    0
+}
+
+// The names of the parameters of a function.
+fn names(p: &Image, id: usize) -> cert_text::List uses alloc {
+    let mut out = cert_text::list();
+    let mut l = lwide_layout::layout();
+    let mut ignored: Vec<u8> = vec_new();
+    if lwide_layout::read(&p,id,id,&mut l,&mut ignored) {
+        for i in 0usize..cert_text::entries(&l.params) { let name = cert_text::entry(&l.params,i); cert_text::push(&mut out,&name); }
+    }
+    out
+}
+
+fn document(d: &cert_value::Doc, n: usize) uses alloc, io {
+    let mut out: Vec<u8> = vec_new();
+    lmin_json::put_value(&mut out,&d,n);
+    put(&mut out,b"\n");
+    print_bytes(&out);
+}
+
+fn fit(first: usize, checked: bool) -> u8 uses alloc, env, fs, io {
+    let mut args = cert_text::list();
+    let mut i = first;
+    while i < 64 {
+        let word = arg(i);
+        if word.len() == 0 { break; }
+        cert_text::push(&mut args,&word);
+        i += 1;
+    }
+    let o = lpkg_options::parse(&args);
+    if o.problem.len() > 0 { return refused(&o.problem); }
+    let path = arg(2);
+    let p = match load(&path) { Some(p) => p, None => { return refused(b"cannot read the program"); }, };
+    let item = cert_text::fill(b"{}::{}",&o.module,&o.item,b"");
+    let target = cert_text::fill(b"{}::{}",&o.target_module,&o.target,b"");
+    let a = leval_pure::function(&p,&item);
+    let b = leval_pure::function(&p,&target);
+    if a == leval_pure::NOWHERE || b == leval_pure::NOWHERE { return refused(b"no such function"); }
+    if o.policy == 0 && o.structure == lpkg_options::AUTO && !lwide_fit::automatic(&p,a,b,&o) { return refused(b"not a wide record"); }
+    let params = names(&p,b);
+    let mut problem: Vec<u8> = vec_new();
+    let f = match lwide_fit::train(&p,a,b,&o,&params,&mut problem) { Some(f) => f, None => { return refused(&problem); }, };
+    let mut d = cert_value::new();
+    if checked {
+        let other = arg(3);
+        let q = match load(&other) { Some(q) => q, None => { return refused(b"cannot read the candidate"); }, };
+        let c = leval_pure::function(&q,&item);
+        let e = leval_pure::function(&q,&target);
+        if c == leval_pure::NOWHERE || e == leval_pure::NOWHERE { return refused(b"no such function"); }
+        let n = lwide_fit::validate(&q,c,e,&f,&mut d,&mut problem);
+        if n == cert_value::NONE { return refused(&problem); }
+        document(&d,n);
+        return 0;
+    }
+    print_bytes(&f.body);
+    print_bytes(b"\n");
+    let n = lwide_fit::model(&f,&mut d);
+    if n == cert_value::NONE { return refused(b"no report"); }
+    document(&d,n);
+    0
+}
+
+fn padding(p: &Image, teacher: usize, target: usize, rows: usize) -> u8 uses alloc, io {
+    let mut l = lwide_layout::layout();
+    let mut problem: Vec<u8> = vec_new();
+    if !lwide_layout::read(&p,teacher,target,&mut l,&mut problem) { return refused(&problem); }
+    let mut state = lwide_rows::seed(0);
+    let mut absent = 0usize;
+    let mut kept = 0usize;
+    for i in 0usize..rows {
+        let mut row: Vec<u64> = vec_new();
+        lwide_rows::next(&l,2,&mut state,&mut row);
+        for k in 0usize..l.options.len()/2 {
+            let tag = l.options[2*k];
+            if row[tag] != 0 { continue; }
+            if k == 0 { absent += 1; }
+            for j in tag+1..l.options[2*k+1] { if row[j] != 0 { kept += 1; } }
+        }
+    }
+    let mut out: Vec<u8> = vec_new();
+    field(&mut out,b"rows ",rows as u64);
+    field(&mut out,b" absent ",absent as u64);
+    field(&mut out,b" not zero ",kept as u64);
+    put(&mut out,b"\n");
+    print_bytes(&out);
+    0
+}
+
+fn nameless(p: &Image, a: usize, b: usize, o: &lpkg_options::Options, problem: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
+    let none = cert_text::list();
+    let f = match lwide_fit::train(&p,a,b,&o,&none,&mut problem) { Some(f) => f, None => { return false; }, };
+    lwide_fit::choices(&f) > 0
+}
+
+fn stale() -> u8 uses alloc, env, fs, io {
+    let first = arg(2);
+    let second = arg(3);
+    let p = match load(&first) { Some(p) => p, None => { return refused(b"cannot read the program"); }, };
+    let q = match load(&second) { Some(q) => q, None => { return refused(b"cannot read the changed program"); }, };
+    let words = b"--item main::exact --as main::preview --samples 128 --max-error 0 --architecture bit-tree";
+    let mut args = cert_text::list();
+    for i in 0usize..10 { let word = cert_text::word(&words,i); cert_text::push(&mut args,&word); }
+    let o = lpkg_options::parse(&args);
+    if o.problem.len() > 0 { return refused(&o.problem); }
+    let a = leval_pure::function(&p,b"main::exact");
+    let b = leval_pure::function(&p,b"main::preview");
+    let c = leval_pure::function(&q,b"main::exact");
+    let e = leval_pure::function(&q,b"main::preview");
+    if a == leval_pure::NOWHERE || b == leval_pure::NOWHERE || c == leval_pure::NOWHERE || e == leval_pure::NOWHERE { return refused(b"no such function"); }
+    let mut problem: Vec<u8> = vec_new();
+    if nameless(&p,a,b,&o,&mut problem) { return refused(b"accepted without parameters"); }
+    print_bytes(&problem);
+    print_bytes(b"\n");
+    let params = names(&p,b);
+    let mut why: Vec<u8> = vec_new();
+    let f = match lwide_fit::train(&p,a,b,&o,&params,&mut why) { Some(f) => f, None => { return refused(&why); }, };
+    let mut d = cert_value::new();
+    if lwide_fit::validate(&q,c,e,&f,&mut d,&mut why) != cert_value::NONE { return refused(b"accepted other columns"); }
+    print_bytes(&why);
+    print_bytes(b"\n");
+    0
+}
+
+fn shown(out: &mut Vec<u8>, what: &[u8], path: &[u8], d: &cert_value::Doc, n: usize) uses alloc {
+    put(&mut out,&what);
+    put(&mut out,&path);
+    put(&mut out,b" ");
+    lmin_json::put_value(&mut out,&d,n);
+    put(&mut out,b"\n");
+}
+
+fn below(path: &[u8], name: &[u8]) -> Vec<u8> uses alloc { cert_text::fill(b"{}/{}",&path,&name,b"") }
+
+fn compare(out: &mut Vec<u8>, a: &cert_value::Doc, i: usize, b: &cert_value::Doc, j: usize, path: &[u8], depth: usize) uses alloc decreases depth {
+    let k = cert_value::kind(&a,i);
+    if depth > 0 && k == cert_value::kind(&b,j) && k == cert_value::TABLE {
+        let mine = cert_value::children(&a,i);
+        for c in 0usize..mine.len() {
+            let name = cert_value::key(&a,mine[c]);
+            let next = below(&path,&name);
+            let other = cert_value::find(&b,j,&name);
+            if other == cert_value::NONE { shown(&mut out,b"only here ",&next,&a,mine[c]); }
+            else { compare(&mut out,&a,mine[c],&b,other,&next,depth-1); }
+        }
+        let recorded = cert_value::children(&b,j);
+        for c in 0usize..recorded.len() {
+            let name = cert_value::key(&b,recorded[c]);
+            let next = below(&path,&name);
+            if cert_value::find(&a,i,&name) == cert_value::NONE { shown(&mut out,b"only recorded ",&next,&b,recorded[c]); }
+        }
+        return;
+    }
+    if depth > 0 && k == cert_value::kind(&b,j) && k == cert_value::ARRAY && cert_value::size(&a,i) == cert_value::size(&b,j) {
+        let mine = cert_value::children(&a,i);
+        let recorded = cert_value::children(&b,j);
+        for c in 0usize..mine.len() {
+            let mut name: Vec<u8> = vec_new();
+            cert_text::number(&mut name,c as u64);
+            let next = below(&path,&name);
+            compare(&mut out,&a,mine[c],&b,recorded[c],&next,depth-1);
+        }
+        return;
+    }
+    if cert_value::same(&a,i,&b,j) { return; }
+    shown(&mut out,b"here ",&path,&a,i);
+    shown(&mut out,b"recorded ",&path,&b,j);
+}
+
+fn document_of(path: &[u8], d: &mut cert_value::Doc, problem: &mut Vec<u8>) -> usize uses alloc, fs {
+    let data = match std::file_snapshot::read(&path,67108864) {
+        Ok(data) => data,
+        Err(_code) => { put(&mut problem,b"cannot read a report"); return cert_value::NONE; },
+    };
+    cert_json::any(&data,&mut d,&mut problem)
+}
+
+fn differ() -> u8 uses alloc, env, fs, io {
+    let first = arg(2);
+    let second = arg(3);
+    let mut a = cert_value::new();
+    let mut b = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let i = document_of(&first,&mut a,&mut problem);
+    if i == cert_value::NONE { return refused(&problem); }
+    let j = document_of(&second,&mut b,&mut problem);
+    if j == cert_value::NONE { return refused(&problem); }
+    let mut out: Vec<u8> = vec_new();
+    compare(&mut out,&a,i,&b,j,b"",64);
+    print_bytes(&out);
+    0
+}
+
+fn value() -> u8 uses alloc, env, fs, io {
+    let path = arg(2);
+    let name = arg(3);
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = document_of(&path,&mut d,&mut problem);
+    if root == cert_value::NONE { return refused(&problem); }
+    let n = cert_value::at(&d,root,&name);
+    if n != cert_value::NONE { document(&d,n); }
+    0
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mode = arg(1);
+    if is(&mode,b"fit") { return fit(3,false); }
+    if is(&mode,b"validate") { return fit(4,true); }
+    if is(&mode,b"stale") { return stale(); }
+    if is(&mode,b"differ") { return differ(); }
+    if is(&mode,b"value") { return value(); }
+    let path = arg(2);
+    let first = arg(3);
+    let second = arg(4);
+    let digits = arg(5);
+    let p = match load(&path) { Some(p) => p, None => { return refused(b"cannot read the program"); }, };
+    let teacher = leval_pure::function(&p,&first);
+    let target = leval_pure::function(&p,&second);
+    if teacher == leval_pure::NOWHERE || target == leval_pure::NOWHERE { return refused(b"no such function"); }
+    if is(&mode,b"layout") { return layout(&p,teacher,target); }
+    let samples = match std::decimal::parse_u64(&digits) { Some(n) => n as usize, None => 0usize, };
+    if is(&mode,b"panels") { return panels(&p,teacher,target,samples); }
+    if is(&mode,b"padding") { return padding(&p,teacher,target,samples); }
+    2
+}

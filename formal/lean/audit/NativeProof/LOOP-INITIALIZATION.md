@@ -1,9 +1,10 @@
 # Initialization at a loop cut
 
-[The production cut](../../../../crates/ukehi/src/symex.rs) calls
-[the initialization analysis](../../../../crates/ukehi/src/symex/initialization.rs)
+[The production cut](../../../../toolchain/obligations/ob_exec.mkt),
+`while_loop`, calls `pre_head` of
+[the initialization analysis](../../../../toolchain/obligations/ob_init.mkt)
 before allocating fresh versions of modified locals. A local must have a
-current version and pass `cut_mask.keeps` to receive a fresh one. A
+current version and pass `ob_init::keeps` to receive a fresh one. A
 modified local that fails this test loses its version. Root liveness and
 the holes within a partially consumed root are separate properties.
 
@@ -29,81 +30,85 @@ invariant.
 The proof still requires a summary covering each completed iteration
 in the local-slot relation, the source-to-slot translation, coverage
 of the modified set, a valid loop condition and a scoped initial
-simulation. It does not prove the entire Rust traversal correct.
-The earlier relation covers the rules-1 fragment. The Rust analysis
+simulation. It does not prove the entire traversal correct.
+The earlier relation covers the rules-1 fragment. The analysis
 also accounts for nested jumps. The claim for a list of masks does
 not establish that every target depth in a given raw program was
 translated to the correct edge.
 
 ## Source review
 
-An earlier [source reader](loop_cut.sh) expected `init_after`. Its
-original digest is reproducible from the parent of `287f4b55`. The
-review compared the selected functions at that revision to this
-checkout. It found the new pre-head call, the validator's definite
-hole and convergence tests, slot lifetimes, projected shared arguments,
-a separate projection walker, compact fold continuations and the
-field-drop repair. The reader now resolves the methods on `Slot`
-inside their implementation, includes `project`, and covers the entire
-mask and fold modules in addition to the selected Rust items. This
-also guards the call to the mask constructor, its meet, nested edge
-propagation and borrowed-value handling. The fold eligibility check
-excludes loop bodies and mutable loans. Field drops are outside the
-rules-1 gate. A borrowed snapshot observes the same value when moved
-or materialized.
+The [inventory](lowering/loop_cut.json) reads the toolchain only. It
+checks 98 items from 16 modules of the obligation generator, the front
+end, the validator and the interpreter, and the complete modules
+`ob_init.mkt` and `int_body.mkt`. This covers the construction of the
+mask, its meet, nested edge propagation, the definite hole and
+convergence tests of the validator, slot lifetimes, projected shared
+arguments, borrowed-value handling and the fold test of `int_body.mkt`.
+Field drops are outside the rules-1 gate. A borrowed snapshot observes
+the same value when moved or materialized.
 
-The current [inventory](lowering/loop_cut.json) checks 74 Rust items and
-two complete modules. Relative to the 73 selected items at `8ff9569e`,
-the change in the selected text is equality observation in
-`Machine::rvalue`. The interpreter evaluates the left and right operands
-in order, passes their shared references to `observe_equality` and then
-tests equality. The observer has no frame argument. It records at most
-32 comparisons of same-typed narrow integers when explicitly enabled.
-The inventory includes that method as the 74th item. Its recording bound
-is one of the 21 changes that must fail the source comparison.
+The toolchain takes the same decisions as the Rust text that this
+inventory read before. Four places are built differently:
 
-The 41 Lean flags are unchanged. Each recognized mutation must generate a
-model that elaborates but fails the proof in `LoopCut.lean`. These edits
-are applied to selected source text. The check does not compile the
-edited Rust.
+- The front end validates Core again in `fr_program::whole`.
+- The walks of the generator have a nesting limit. A loop that nests
+  deeper makes the generator fail.
+- A direct fold runs like any other call. Its eligibility only lifts the
+  default limit on the call depth.
+- A mutable loan empties its slot during the call. The value is written
+  back before the result reaches its destination.
+
+The 41 Lean flags are the same as before. Each recognized mutation must
+generate a model that elaborates but fails the proof in `LoopCut.lean`.
+Another 21 changes must fail the source comparison. These edits are
+applied to selected source text. The check does not compile the edited
+modules. The [initialization check](loop_initialization.sh) builds and
+runs five changed copies of `ob_init.mkt`.
 
 ## Reproduce
 
-Use a Kamotsu built from this checkout, Lean 4.30.0, `leanchecker`, Lake
-and Rust. Set `kamotsu` to the path of the release compiler.
+Use a Kamotsu and a seed compiler built from this checkout, Lean 4.30.0,
+`leanchecker` and Lake. Set `kamotsu` to the path of the package compiler
+and `MAKOTO_SEED` to the seed.
 
 ```sh
 d=formal/lean/audit/NativeProof
 bash "$d/loop_cut.sh" --mutations
 bash "$d/loop_initialization.sh" --out "$(mktemp -d)/masks"
 bash "$d/loop_cut_cases.sh" --kamotsu "$kamotsu"
-cargo test --locked --offline -p ukehi
 ```
 
-The mask check builds a disposable Rust module from the actual
-`Mask`, `Jump` and `record` definitions using `u32` for local indices.
-It compares both locals across all 81 pairs of two-local maps to a
-Lean program and an independent truth table. Each of the 162 rows
-also checks that recording another continue depth does not affect
-the selected summary. The script rechecks all three Lean modules
-with the kernel and audits the new proofs' dependencies.
+The mask check compiles a copy of
+[ob_init.mkt](../../../../toolchain/obligations/ob_init.mkt) with
+[an observer](production/initialization.mkt.in) of its masks. It compares
+both locals across all 81 pairs of two-local maps to a Lean program and an
+independent truth table. Each of the 162 rows also checks that recording
+another continue depth does not affect the selected summary. Five
+[changed copies](loop_audit/changes.tsv) of the module must give other
+rows. The script rechecks all three Lean modules with the kernel and
+audits the new proofs' dependencies.
 
 The compiler test accepted a release with unchanged locals and
 verified the executable independently. Seven false variants left
-the required assertion open. All 228 Ukehi tests passed.
+the required assertion open.
 
 ```sh
 p=target/services-02/qualification-semantics-20261222
 bash formal/lean/audit/NativeProof/loop_initialization.sh --archive "$p/loop/masks"
 ```
 
-The [Makoto reader](loop_audit/src/init.mkt) generates the Rust probe
-and an independent truth table. The Lean probe is checked in separately.
-The four recorded files reproduce the published mask recording byte for
-byte. The archive check validates the [current seal](loop_audit/current.sha256)
-and the original seal
-`0f1e640b9717e73d980d67b996c6eb2a8b30f9a12c66165778ce3c66de8eb342`.
-The original seal also binds the old reader source and Lean files. The
-driver reads those bytes from local Git revision
-`dd9e59ed110400b330c935c16e287d1cfd8b60ffb71cf1cd9c77e0a72ba24156`
-without executing the historical reader.
+The [Makoto reader](loop_audit/src/init.mkt) generates an independent
+truth table. The Lean probe is checked in separately. A recording holds
+four files: the module with its observer, the 162 rows, the
+Lean probe and the audited dependencies. The archive check compares them
+with a new recording and validates the
+[current seal](loop_audit/current.sha256).
+
+The command above names a recording of revision 48cecfbf or older. Its
+probe observed the Rust generator, so the archive check validates only the
+original seal
+`0f1e640b9717e73d980d67b996c6eb2a8b30f9a12c66165778ce3c66de8eb342`
+and executes nothing. The seal also binds the old reader source and Lean
+files. The driver reads those bytes from local Git revision
+`dd9e59ed110400b330c935c16e287d1cfd8b60ffb71cf1cd9c77e0a72ba24156`.

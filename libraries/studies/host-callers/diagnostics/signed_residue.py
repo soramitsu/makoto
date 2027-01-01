@@ -1,7 +1,7 @@
 """Check the compiled negative-decimal helper against independent signed integers.
 
 From the workspace root run
-    python3 -B libraries/studies/host-callers/diagnostics/signed_residue.py EXPORT --kamotsu target/release/kamotsu
+    python3 -B libraries/studies/host-callers/diagnostics/signed_residue.py EXPORT --kamotsu target/makoto/bin/kamotsu
 
 EXPORT contains the trial's iroha_primitives directory. The temporary Makoto 0.2
 binary uses the unmodified private function and its recursive specification.
@@ -11,14 +11,13 @@ This checks the sign, width and scale arithmetic after normal frame validation.
 import argparse
 from pathlib import Path
 from random import Random
-import shutil
 import subprocess
 import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parents[3]), str(HERE.parent)]
-from libraries.studies.qualification import isolated_env
+from libraries.studies.qualification import isolated_env, private_compiler
 from writers.check import select
 
 MANIFEST = """[package]
@@ -119,16 +118,14 @@ def compare(program, env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--kamotsu", type=Path, default=HERE.parents[3] / "target/release/kamotsu")
+    parser.add_argument("--kamotsu", type=Path, default=HERE.parents[3] / "target/makoto/bin/kamotsu")
     args = parser.parse_args()
     src = args.export / "iroha_primitives/src"
     spec = select(src / "numeric_frame.spec.mkt", "negative_remainder")
     code = select(src / "numeric_frame.mkt", "negative_decimal")
     with tempfile.TemporaryDirectory(prefix="signed-residue-") as tmp:
         work = Path(tmp).resolve()
-        tool = work / "kamotsu"
-        shutil.copy2(args.kamotsu, tool)
-        tool.chmod(0o555)
+        tool = private_compiler(args.kamotsu, work)
         (work / "Kamotsu.toml").write_text(MANIFEST)
         (work / "src").mkdir()
         (work / "src/main.mkt").write_text(spec + "\n" + code + DRIVER)

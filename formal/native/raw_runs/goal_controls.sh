@@ -1,34 +1,42 @@
 #!/bin/sh
-# Re-run each changed generator's observations against the original Lean
-# program and check its stale manifest separately, using the disposable copy.
+# Compare the obligations of each changed generator with the original Lean
+# program. Then change every generator module in a private copy: the report
+# binds their bytes, so the measurement has to differ.
 set -eu
-source=$1 assets=$2 bin=$3 work=$4
+root=$1 assets=$2 bin=$3 work=$4
 export LEAN_NUM_THREADS=1 LEAN_PATH="$work/lean"
 cd "$work/lean"
 ulimit -s "$(ulimit -H -s)"
-"$bin" "$source" goal-inputs "$assets" >baseline
-check_copy() {
-    "$bin" "$source" goal-inputs "$assets" "$work/source" >copy
-    cmp baseline copy
-}
-check_copy
-while read -r label file cases; do
+while read -r label cases; do
     if lean -j1 -s131072 -M6800 --run DataGoalVM.lean "$work/changed/$label" </dev/null >"$label.log" 2>&1; then
-        echo "Ukehi change $label was not noticed" >&2
+        echo "The change $label of the generator was not noticed" >&2
         exit 1
     fi
     "$bin" "$work/changed/$label" contrast "$label.log" "$label" "$cases" >>compared.log ||
         { tail -c 1800 "$label.log" >&2; exit 1; }
-    "$bin" "$source/$file" rust-edit "$assets/goals.controls.json" "$label" >"$work/source/$file"
-    "$bin" "$source" goal-inputs "$assets" "$work/source" >modified
+done <"$assets/goals.runs"
+own=formal/native/raw_runs/goal_changes
+copy=$work/source
+mkdir "$copy"
+(cd "$root" && { sed '/\.txt$/b
+/\.sh$/b
+s/$/.mkt/' "$own/modules.txt"; echo "$own"; } | tar -cf "$copy.tar" -T -)
+tar -xf "$copy.tar" -C "$copy"
+"$bin" "$root" goal-production >baseline
+unchanged() { "$bin" "$copy" goal-production >again; cmp baseline again; }
+unchanged
+sed -n '/^toolchain\/obligations\//p' "$root/$own/modules.txt" >modules
+while read -r module; do
+    printf '\n' >>"$copy/$module.mkt"
+    "$bin" "$copy" goal-production </dev/null >modified
     if cmp -s baseline modified; then
-        echo "Archive accepted changed Ukehi $label" >&2
+        echo "The report does not bind $module" >&2
         exit 1
     else
         test "$?" = 1
     fi
-    cp "$source/$file" "$work/source/$file"
-    check_copy
-    echo "Archive check refused changed Ukehi $label" >>stale.log
-done <"$assets/goals.runs"
+    cp "$root/$module.mkt" "$copy/$module.mkt"
+    unchanged
+    echo "Report check refused changed $module" >>stale.log
+done <modules
 cat compared.log stale.log

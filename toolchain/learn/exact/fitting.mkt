@@ -1,0 +1,139 @@
+use models::Node;
+use models::Term;
+// Fit a single basis with the intercept first. Rank reduction is shared
+// by the initial interpolation, the approximator and all simplifications.
+use options::Config;
+use domain::abs;
+
+#[derive(Copy)]
+struct ErrorBound { divisor: BigInt, level: BigInt }
+
+// Use the normal equations for the larger designs. Only form the upper
+// triangle, then mirror it. The residual is measured on the full design.
+fn squares(matrix: &[BigInt], labels: &[BigInt], n: usize,
+           coeff: &mut Vec<BigInt>) -> Option<ErrorBound> uses alloc {
+    let mut normal: Vec<BigInt> = vec_new();
+    let mut rhs: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut normal,n*n) || !vec_try_reserve(&mut rhs,n) { return None; }
+    for i in 0usize..n*n { vec_push(&mut normal,0); }
+    for i in 0usize..n { vec_push(&mut rhs,0); }
+    for r in 0usize..labels.len() {
+        for i in 0usize..n {
+            let x = matrix[r*n+i];
+            for j in i..n { normal[i*n+j] += x*matrix[r*n+j]; }
+            rhs[i] += x*labels[r];
+        }
+    }
+    for i in 1usize..n {
+        for j in 0usize..i { normal[i*n+j] = normal[j*n+i]; }
+    }
+    let den = linear::solve(&normal,&rhs,n,&mut coeff)?;
+    let mut worst = 0BigInt;
+    for r in 0usize..labels.len() {
+        let mut residual = labels[r]*den;
+        for j in 0usize..n { residual -= matrix[r*n+j]*coeff[j]; }
+        if abs(residual) > worst { worst = abs(residual); }
+    }
+    Some(ErrorBound { divisor: den, level: worst })
+}
+
+fn approximate(matrix: &[BigInt], labels: &[BigInt], selected: &[usize],
+               raw: &mut Vec<BigInt>) -> Option<ErrorBound> uses alloc {
+    if selected.len() > 12 { return squares(&matrix,&labels,selected.len(),&mut raw); }
+    if !vec_try_reserve(&mut raw,selected.len()) { return None; }
+    for j in 0usize..selected.len() { vec_push(&mut raw,0); }
+    let base = minimax::fit(&matrix,&labels,&selected,&mut raw)?;
+    Some(ErrorBound { divisor: base.divisor, level: base.level })
+}
+
+// The modular rank computation may lose a column. Never accept the
+// interpolant without checking every row in the original integer matrix.
+fn explains(matrix: &[BigInt], labels: &[BigInt], coeff: &[BigInt], divisor: BigInt) -> bool {
+    let width = coeff.len();
+    for i in 0usize..labels.len() {
+        let mut sum = coeff[0];
+        for j in 1usize..width {
+            if coeff[j] != 0 { sum += coeff[j]*matrix[i*width+j]; }
+        }
+        if sum != labels[i]*divisor { return false; }
+    }
+    true
+}
+
+pub fn fit(nodes: &mut Vec<Node>, stored: &mut Vec<Term>, rows: &[BigInt], d: usize, labels: &[BigInt], degree: usize,
+           config: &Config, strict: bool, found: &mut Vec<usize>) -> Option<()> uses alloc {
+    let powers = features::terms(d,degree)?;
+    let width = powers.len();
+    // The width includes the intercept. A global curve needs at least
+    // one more observation than coefficients. Local pieces can be smaller.
+    if !strict && degree > 1 && labels.len() <= width { return Some(()); }
+    let full = features::matrix(&rows,d,&powers)?;
+    if full.len()/width != labels.len() { return None; }
+    let order = basis::order(&rows,d)?;
+    let chosen = basis::independent(&full,&order,width)?;
+    let mut answer: Vec<BigInt> = vec_new();
+    let den = basis::interpolate(&full,&labels,&chosen,&mut answer)?;
+    let exact = explains(&full,&labels,&answer,den);
+    if exact {
+        let root = models::leaf(&mut nodes,&mut stored,&powers,&answer,den)?;
+        if !vec_try_reserve(&mut found,1) { return None; }
+        vec_push(&mut found,root);
+        if config.max_error == 0 || config.accurate { return Some(()); }
+    } else if !strict && degree > 2 && config.max_error == 0 { return Some(()); }
+    let n = chosen.columns.len();
+    let mut terms: Vec<u64> = vec_new();
+    let mut reduced: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut terms,n) || !vec_try_reserve(&mut reduced,n*labels.len()) { return None; }
+    for j in 0usize..n { vec_push(&mut terms,powers[chosen.columns[j]]); }
+    for r in 0usize..labels.len() {
+        for j in 0usize..n { vec_push(&mut reduced,full[r*width+chosen.columns[j]]); }
+    }
+    let mut coeff: Vec<BigInt> = vec_new();
+    if exact {
+        if !vec_try_reserve(&mut coeff,n) { return None; }
+        for j in 0usize..n { vec_push(&mut coeff,answer[chosen.columns[j]]); }
+        return compact::shorten(&mut nodes,&mut stored,&reduced,&labels,&terms,&coeff,den,0,&config,&mut found);
+    }
+    let base = approximate(&reduced,&labels,&chosen.rows,&mut coeff)?;
+    // The simplex lower bound proves that truncation cannot reach the
+    // requested budget. A least-squares residual is not a lower bound.
+    if strict && n <= 12 && base.level >= (config.max_error+1)*base.divisor { return Some(()); }
+    compact::shorten(&mut nodes,&mut stored,&reduced,&labels,&terms,&coeff,base.divisor,base.level,&config,&mut found)
+}
+
+pub fn middle(labels: &[BigInt]) -> Option<BigInt> {
+    if labels.len() == 0 { return None; }
+    let mut lo = labels[0];
+    let mut hi = labels[0];
+    for i in 1usize..labels.len() {
+        if labels[i] < lo { lo = labels[i]; }
+        if labels[i] > hi { hi = labels[i]; }
+    }
+    Some(lo+(hi-lo)/2)
+}
+
+pub fn within(nodes: &mut Vec<Node>, stored: &mut Vec<Term>, rows: &[BigInt], d: usize, labels: &[BigInt],
+              degree: usize, config: &Config) -> Option<usize> uses alloc {
+    let mid = middle(&labels)?;
+    let mut constant = true;
+    for i in 0usize..labels.len() {
+        if abs(labels[i]-mid) > config.max_error { constant = false; break; }
+    }
+    if constant { return models::constant(&mut nodes,&mut stored,mid); }
+    let mut found: Vec<usize> = vec_new();
+    fit(&mut nodes,&mut stored,&rows,d,&labels,degree,&config,true,&mut found)?;
+    let mut best = usize::MAX;
+    let mut cost = usize::MAX;
+    for i in 0usize..found.len() {
+        let id = found[i];
+        let size = models::size(&nodes,&stored,id);
+        if size >= cost { continue; }
+        let score = models::score(&nodes,&stored,id,&rows,d,&labels,&config.range)?;
+        if score.max_error <= config.max_error {
+            best = id;
+            cost = size;
+        }
+    }
+    if best == usize::MAX { return None; }
+    Some(best)
+}

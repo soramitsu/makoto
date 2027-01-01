@@ -49,7 +49,7 @@ fn object(target: usize, mark: &[u8]) -> Vec<u8> uses alloc {
 fn loader_text() -> Vec<u8> uses alloc {
     let own = root();
     let head = fill(b"#!/bin/sh\n[ \"$1\" = --inhibit-cache ] || exit 9\nshift\nroot={}\necho \"$LC_ALL $SOURCE_DATE_EPOCH ${HOME-none} $PWD\" >> \"$root/settings\"\n",&own,b"",b"");
-    let rest = b"if [ \"$1\" = --list ]; then\n    [ ! -f \"$root/stop\" ] || exit 3\n    [ ! -f \"$root/list\" ] || exec cat \"$root/list\"\n    printf '\\tlinux-vdso.so.1 (0x00007fff)\\n\\tlibx.so.1 => %s/usr/lib/libx.so (0x00ff)\\n' \"$root\"\n    exit 0\nfi\nexec \"$@\"\n";
+    let rest = b"if [ \"$1\" = --list ]; then\n    [ ! -f \"$root/stop\" ] || exit 3\n    case \"$2\" in *ld.lld) [ ! -f \"$root/stop-lld\" ] || exit 3 ;; esac\n    [ ! -f \"$root/list\" ] || exec cat \"$root/list\"\n    printf '\\tlinux-vdso.so.1 (0x00007fff)\\n\\tlibx.so.1 => %s/usr/lib/libx.so (0x00ff)\\n' \"$root\"\n    exit 0\nfi\nexec \"$@\"\n";
     fill(b"{}{}",&head,&rest,b"")
 }
 
@@ -425,8 +425,16 @@ fn the_linker_report_names_exactly_the_staged_inputs() uses alloc {
     // Another target, a rule that is none, and bytes that are no text.
     let target = fill(b"program.o:{}{}",&first[8..first.len()],&rules,b"");
     assert !linked_as(&target);
+    let another = fill(b"another:{}{}",&first[8..first.len()],&rules,b"");
+    assert !linked_as(&another);
     let line = fill(b"{}{}crtn.o\n",&first,&rules,b"");
     assert !linked_as(&line);
+    // As many rules as inputs: one without its colon, and one twice in the
+    // place of another.
+    let open = fill(b"{}{}",&first,b"\ncrt1.o:\n\ncrti.o:\n\nprogram.o:\n\nlibc.a:\n\nbuiltins.a:\n\ncrtn.o;\n",b"");
+    assert !linked_as(&open);
+    let doubled = fill(b"{}{}",&first,b"\ncrt1.o:\n\ncrti.o:\n\nprogram.o:\n\nlibc.a:\n\nbuiltins.a:\n\ncrt1.o:\n",b"");
+    assert !linked_as(&doubled);
     let bytes = fill(b"{}{}{}",&first,&rules,b"\xff:\n");
     assert !linked_as(&bytes) && !linked_as(b"");
     let wide = fill(b"{}{}",b"program:\tcrt1.o crti.o\r program.o libc.a builtins.a crtn.o",&rules,b"");
@@ -650,6 +658,9 @@ fn a_tool_loads_only_libraries_of_the_system() uses alloc,env,fs {
     let missing = line(b"usr/lib/none.so");
     assert loads(b"",b"") && loads(b"\tlinux-vdso.so.1 (0x1)\n",b"") && loads(&outside,b"") && loads(&missing,b"");
     assert loads(b"\tx.so.1 => not found\n",b"") && loads(b"\tx.so.1 => a.so (0x1)\n",b"") && loads(b"\tstatically linked\n",b"") && loads(b"\xff",b"");
+    // Every byte of the report is text, also in a name that is not used.
+    let foreign = fill(b"\t\xff.so => {}/usr/lib/a.so (0x1)\n",&own,b"",b"");
+    assert loads(&foreign,b"");
     for i in 0usize..4 {
         let ending = cert_text::line(b"(0x)\n(0x1g)\n(0x1\n(0x1) more",i);
         let bad = fill(b"{}\ty.so => {}/lib/b.so {}\n",&first,&own,&ending);
@@ -733,6 +744,7 @@ fn linked_clang(name: &[u8]) -> bool uses alloc,fs {
 fn clang_has_one_versioned_directory() uses alloc,env,fs {
     assert rc_stand_in_test::clear() && resource(b"");
     assert linked_clang(b"usr/lib/llvm-19/bin/clang") && resource(b"");
+    assert rc_stand_in_test::save_named(b"usr/lib/llvm-19/lib/clang/18/include/other.h") && resource(b"");
     assert rc_stand_in_test::save_named(b"usr/lib/llvm-19/lib/clang/19/include/stddef.h usr/lib/llvm-19/lib/clang/18/include/other.h");
     assert resource(b"usr/lib/llvm-19/lib/clang/19");
     // A second one that holds the header, or a header that is a directory.
@@ -819,14 +831,14 @@ fn a_measurement_is_made_of_the_whole_system() uses alloc,env,fs,time {
         let mut other = cert_value::new();
         let want = recipe(&mut other,target,b"");
         assert r != NONE && diag::count(&list) == 0 && same_text(&d,r,&other,want);
-        for i in 0usize..12 { assert unmeasured(target,i); }
+        for i in 0usize..14 { assert unmeasured(target,i); }
     }
     let _swept = rc_stand_in_test::clear();
 }
 
 // One thing that is missing on a Linux system.
 fn unmeasured(target: usize, act: usize) -> bool uses alloc,env,fs,time {
-    let chosen = if act > 8 { act-9 } else { 9usize };
+    let chosen = if act > 8 && act < 12 { act-9 } else { 9usize };
     let more = cert_text::line(b"case \"$*\" in *' -x c -') exit 1 ;; esac\ncase \"$*\" in *-config?--version) exit 1 ;; esac\ncase \"$*\" in --version) exit 1 ;; esac",chosen);
     let whole = fill(b"{}\n",&more,b"",b"");
     if !system(target,&whole) { return false; }
@@ -851,7 +863,16 @@ fn unmeasured(target: usize, act: usize) -> bool uses alloc,env,fs,time {
     }
     if act == 8 { put(&mut words,b"this toolchain does not carry the source of its ELF inspector"); }
     if act == 9 { put(&mut words,b"could not inventory Linux Clang and musl headers"); }
-    if act > 9 { put(&mut words,b"could not identify the selected Linux native tool"); }
+    if act > 9 && act < 12 { put(&mut words,b"could not identify the selected Linux native tool"); }
+    // The second tool alone, and a library that is listed and no file.
+    if act == 12 { let _made = save(b"stop-lld",b"",0o644); put(&mut words,b"could not identify libraries loaded by the Linux native tool"); }
+    if act == 13 {
+        let _gone = rc_stand_in_test::gone(b"usr/lib/libx.so");
+        let _made = save(b"usr/lib/libx.so/file",b"",0o644);
+        let path = at(b"usr/lib/libx.so");
+        let own = fill(b"cannot read Linux native input {}",&path,b"",b"");
+        put(&mut words,&own);
+    }
     let mut d = cert_value::new();
     let mut list = diag::diagnostics();
     rc_linux::measure(&mut d,target,&o,&mut list) == NONE && once(&list,b"C0710",&words)

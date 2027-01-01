@@ -4,13 +4,14 @@ Codex starts the Makoto MCP server as a local process. The Python MCP SDK handle
 
 ## Connect
 
-From the Makoto checkout, use Python 3.11 or newer and the Rust toolchain described in the [source build instructions](../README.md#build-from-source). These commands keep the server's binaries in their own Cargo target directory. If you already have a matching `kamotsu` and `makotoc`, set `bin_dir` to their directory and skip the build.
+From the Makoto checkout, use Python 3.11 or newer and the C11 compiler described in the [source build instructions](../README.md#build-from-source). These commands keep the server's programs in their own directory. If you already have a matching `kamotsu` and `makotoc`, set `bin_dir` to their directory and skip the build.
 
 ```sh
 repo="$(git rev-parse --show-toplevel)"
 cd "$repo"
-bin_dir="$repo/target/mcp-build/debug"
-cargo build --locked --target-dir "$repo/target/mcp-build" -p kamotsu -p makotoc
+bin_dir="$repo/target/mcp-build/bin"
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed "$repo/target/mcp-build"
 python3 -m venv "$repo/target/mcp-venv"
 "$repo/target/mcp-venv/bin/python" -m pip install -r "$repo/tools/makoto_mcp/requirements.txt"
 

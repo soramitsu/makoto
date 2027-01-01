@@ -293,7 +293,7 @@ check_inner replies "${early[@]}" --guarded "$work/guarded" --builtin "$work/bui
 check_inner primitive "${early[@]}" --guarded "$work/guarded" --builtin "$work/builtin" --replies "$work/replies"
 check_inner expand "${early[@]}" --requests "$work/requests" --guarded "$work/guarded"
 check_inner masks "${early[@]}" --requests "$work/requests"
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/register_objects.sh" --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --out "$work/objects"
 native=(--object "$work/objects/fixed/armv9.o" --gmp "$gmp")

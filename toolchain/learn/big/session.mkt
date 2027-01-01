@@ -7,6 +7,8 @@ use score::Source;
 use saved::Review;
 use std::byte_writer::Writer;
 
+pub const UNSAVED: usize = 3;
+pub const UNWRITABLE: usize = 4;
 pub struct Summary {
     pub calls: usize,
     pub reused: usize,
@@ -134,13 +136,13 @@ pub fn search(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
     let mut r = run::new(measured,&bounds,budget,0);
     let ready = run::resume(&mut r,&bounds,&mut data,&prior,target,floor);
     if !ready { return None; }
-    recording(&mut r.journal,&save,&resume,&raw,&id,&bounds,&prior,&outside)?;
+    if recording(&mut r.journal,&save,&resume,&raw,&id,&bounds,&prior,&outside) == None { issue.reason = UNWRITABLE; return None; }
     if r.stop == run::ACTIVE {
         let stop = joint::search(&mut r,&bounds,&mut data,&start,&mut proposal);
     }
     score::disconnect(&mut r.source);
-    let written = journal::finish(&mut r.journal);
-    if !written || r.calls == 0 || r.stop == run::FAILED || r.stop == run::INVALID
+    if !journal::finish(&mut r.journal) { issue.reason = UNSAVED; }
+    if r.calls == 0 || r.stop == run::FAILED || r.stop == run::INVALID
         || r.stop == run::ACTIVE || !accounted(&r.source,r.calls,r.reused,checks,budget) { return None; }
     run::point(&r,&data,r.best,&mut point);
     if detailed { model::exact_box(&mut out,&r,&bounds,&data)?; }
@@ -235,7 +237,7 @@ pub fn pool(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
             let at = prior[i]*d;
             if !recorder::push(&mut log.record,Some(prior[i]),&rows[at..at+width],costs[i]) { return None; }
         }
-        begin(&mut log,&save,&resume,&raw)?;
+        if begin(&mut log,&save,&resume,&raw) == None { issue.reason = UNWRITABLE; return None; }
     }
     while c.stop == run::ACTIVE {
         let k = match candidates::next(&mut c,&rows,&ids,&values) {
@@ -248,7 +250,8 @@ pub fn pool(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
         let y = values[values.len()-1];
         if !journal::append(&mut log,Some(k),&rows[at..at+width],y) { c.stop = run::FAILED; break; }
     }
-    if !journal::finish(&mut log) || c.calls == 0 || c.stop == run::FAILED
+    if !journal::finish(&mut log) { issue.reason = UNSAVED; }
+    if c.calls == 0 || c.stop == run::FAILED
         || c.stop == run::INVALID || c.stop == run::ACTIVE
         || !accounted(&measured,c.calls,c.reused,checks,budget) { return None; }
     let k = ids[c.best];

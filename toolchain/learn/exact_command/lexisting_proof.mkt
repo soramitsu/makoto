@@ -1,0 +1,206 @@
+// The obligations of some functions of a package that already has others. The
+// package's own profile decides who proves them. The proof program answers
+// for all goals of the package, and only those of the named functions and of
+// the examples that call them count here.
+//
+// Interface
+//   attempt(r, p, i, s, dir, root, names, a, proof, problem)
+//                    search the goals of p. 0 when there is an answer, also
+//                    with open goals, or the exit status with the reason
+//   part(i, names, a, proof)        the same for other functions, from the
+//                    answer that attempt left
+//   complete(proof)  whether every obligation was accepted by the checker
+//   failures(i, name, proof)        the first open obligation of each example
+//                    of a function, in source order, empty when it is proved
+//   beyond(proof, name)             whether another item has open goals
+//   reason(proof)                   what an attempt says about them
+//   report(d, parent, proof)        its fields in the report
+//
+// An answer with open goals is no reason to publish anything. dr_prove::compile
+// checks the whole package again, and its refusal is final.
+use cert_text::List;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::first;
+use cert_value::next;
+use cmd_report::Reporter;
+use dr_load::Package;
+use dr_stage::Stages;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+
+pub struct Proof {
+    // The profile whose checker gave the verdicts. Empty when the package
+    // leaves its goals to Lean, which a build asks later.
+    pub profile: Vec<u8>,
+    pub obligations: usize,
+    pub proved: usize,
+    pub open: List,
+    // The checker's reason for the first open goal.
+    pub cause: Vec<u8>,
+    pub assumptions: usize,
+}
+
+// The two documents of one run, until the next one.
+pub struct Answer { pub g: Doc, pub goals: usize, pub d: Doc, pub outcomes: usize, pub profile: Vec<u8> }
+
+pub fn empty() -> Proof uses alloc {
+    let open = cert_text::list();
+    Proof { profile: vec_new(), obligations: 0, proved: 0, open: open, cause: vec_new(), assumptions: 0 }
+}
+
+pub fn answer() -> Answer uses alloc {
+    let g = cert_value::new();
+    let d = cert_value::new();
+    Answer { g: g, goals: NONE, d: d, outcomes: NONE, profile: vec_new() }
+}
+
+fn has(l: &List, name: &[u8]) -> bool {
+    for i in 0usize..cert_text::entries(&l) { if cert_text::compare_entry(&l,i,&name) == 0 { return true; } }
+    false
+}
+
+fn callee(p: &Image, row: u64) -> Vec<u8> uses alloc {
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),get(&p,row,core_ids::EXAMPLE_CALLEE) as usize);
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_name(&p,get(&p,f,core_ids::FUNC_NAME),&mut name);
+    name
+}
+
+// The functions and their examples, which are items of their own.
+fn items(p: &Image, names: &List) -> List uses alloc {
+    let mut all = cert_text::list();
+    for i in 0usize..cert_text::entries(&names) { let one = cert_text::entry(&names,i); cert_text::push(&mut all,&one); }
+    let rows = get(&p,p.root,core_ids::PROGRAM_EXAMPLES);
+    for i in 0usize..len(&p,rows) {
+        let row = item(&p,rows,i);
+        let called = callee(&p,row);
+        if !has(&names,&called) { continue; }
+        let mut label: Vec<u8> = vec_new();
+        core_types::put_name(&p,get(&p,row,core_ids::EXAMPLE_NAME),&mut label);
+        cert_text::push(&mut all,&label);
+    }
+    all
+}
+
+fn failed(r: &Reporter, problem: &mut Vec<u8>, otherwise: &[u8]) uses alloc {
+    if problem.len() > 0 { return; }
+    if r.first.len() > 0 { put(&mut problem,&r.first); } else { put(&mut problem,&otherwise); }
+}
+
+pub fn part(i: &Image, names: &List, a: &Answer, out: &mut Proof) -> bool uses alloc {
+    let mine = items(&i,&names);
+    out.assumptions = cert_value::size(&a.g,find(&a.g,a.goals,b"ledger"));
+    cert_text::reset(&mut out.profile,&a.profile);
+    let mut left = cert_text::list();
+    let mut row = first(&a.g,find(&a.g,a.goals,b"obligations"));
+    let mut verdict = NONE;
+    if a.outcomes != NONE { verdict = first(&a.d,a.outcomes); }
+    while row != NONE {
+        let id = cert_value::text(&a.g,find(&a.g,row,b"id"));
+        let why = cert_names::id_problem(&id);
+        if why.len() > 0 { return false; }
+        if has(&mine,&id[0..cert_names::id_item(&id)]) {
+            out.obligations += 1;
+            if a.outcomes == NONE { cert_text::push(&mut left,&id); }
+            else if verdict == NONE { return false; }
+            else if rel_assemble::accepted(&a.d,verdict) { out.proved += 1; }
+            else {
+                if cert_text::entries(&out.open) == 0 {
+                    let words = cert_value::text(&a.d,find(&a.d,verdict,b"message"));
+                    put(&mut out.cause,&words);
+                }
+                cert_text::push(&mut out.open,&id);
+            }
+        }
+        row = next(&a.g,row);
+        if verdict != NONE { verdict = next(&a.d,verdict); }
+    }
+    // Without a verdict there is no order of work to keep.
+    if a.outcomes == NONE {
+        let sorted = cert_text::sorted(&left);
+        for k in 0usize..cert_text::entries(&sorted) { let id = cert_text::entry(&sorted,k); cert_text::push(&mut out.open,&id); }
+        return true;
+    }
+    verdict == NONE
+}
+
+pub fn attempt(r: &mut Reporter, p: &Package, i: &Image, s: &Stages, dir: &[u8], root: &[u8], names: &List,
+               a: &mut Answer, out: &mut Proof, problem: &mut Vec<u8>) -> i32 uses alloc,env,fs,io {
+    let native = p.i.profile == cmd_inputs::LINEAR;
+    let mut code = 0i32;
+    if native { code = dr_prove::answer(&mut r,&p,&s,&dir,&root,b"--release",b"attempt",true,false); }
+    else { code = dr_prove::answer(&mut r,&p,&s,&dir,&root,b"--goals",b"attempt",false,false); }
+    if code != 0 { failed(&r,&mut problem,b"the proof program refused the definitions"); return code; }
+    a.goals = dr_prove::read(&mut r,&dir,b"attempt/goals.json",&mut a.g);
+    let mut good = a.goals != NONE && rel_assemble::check_goals(&a.g,a.goals,&mut problem);
+    if good && native {
+        a.outcomes = dr_prove::read(&mut r,&dir,b"attempt/outcomes.json",&mut a.d);
+        good = a.outcomes != NONE && rel_assemble::check_outcomes(&a.g,a.goals,&a.d,a.outcomes,&mut problem);
+        let profile = rel_profile::name(&p.k,p.table,rel_profile::LINEAR,p.i.closed);
+        put(&mut a.profile,&profile);
+    }
+    if good && part(&i,&names,&a,&mut out) { return 0; }
+    failed(&r,&mut problem,b"the answer of the proof program does not match the goals of the package");
+    dr_stage::INFRASTRUCTURE
+}
+
+pub fn complete(x: &Proof) -> bool { x.profile.len() > 0 && cert_text::entries(&x.open) == 0 && x.obligations != 0 && x.proved == x.obligations }
+
+pub fn failures(i: &Image, name: &[u8], x: &Proof) -> List uses alloc {
+    let mut all = cert_text::list();
+    let rows = get(&i,i.root,core_ids::PROGRAM_EXAMPLES);
+    for k in 0usize..len(&i,rows) {
+        let row = item(&i,rows,k);
+        let called = callee(&i,row);
+        if !std::bytes::equal(&called,&name) { continue; }
+        let mut own: Vec<u8> = vec_new();
+        core_types::put_name(&i,get(&i,row,core_ids::EXAMPLE_NAME),&mut own);
+        put(&mut own,b"#");
+        let mut found: Vec<u8> = vec_new();
+        for j in 0usize..cert_text::entries(&x.open) {
+            let id = cert_text::entry(&x.open,j);
+            if x.profile.len() > 0 && std::bytes::starts_with(&id,&own) { put(&mut found,&id); break; }
+        }
+        cert_text::push(&mut all,&found);
+    }
+    all
+}
+
+/// Whether an open obligation belongs to another item than this one.
+pub fn beyond(x: &Proof, name: &[u8]) -> bool uses alloc {
+    if name.len() == 0 { return true; }
+    let own = cert_text::fill(b"{}#",&name,b"",b"");
+    for j in 0usize..cert_text::entries(&x.open) {
+        let id = cert_text::entry(&x.open,j);
+        if !std::bytes::starts_with(&id,&own) { return true; }
+    }
+    false
+}
+
+/// The reason that an attempt with open obligations gives.
+pub fn reason(x: &Proof) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"open obligations ");
+    for j in 0usize..cert_text::entries(&x.open) {
+        if j > 0 { put(&mut out,b", "); }
+        let id = cert_text::entry(&x.open,j);
+        put(&mut out,&id);
+    }
+    if x.cause.len() > 0 { put(&mut out,b": "); put(&mut out,&x.cause); }
+    out
+}
+
+pub fn report(d: &mut Doc, parent: usize, x: &Proof) uses alloc {
+    cert_value::put_flag(&mut d,parent,b"complete",complete(&x));
+    if x.profile.len() > 0 { cert_value::put_text(&mut d,parent,b"profile",&x.profile); }
+    else { let none = cert_value::null(&mut d); cert_value::member(&mut d,parent,b"profile",none); }
+    cert_value::put_integer(&mut d,parent,b"obligations",x.obligations as i64);
+    cert_value::put_integer(&mut d,parent,b"proved",x.proved as i64);
+    let open = cert_value::put_array(&mut d,parent,b"open");
+    for j in 0usize..cert_text::entries(&x.open) { let id = cert_text::entry(&x.open,j); cert_value::push_text(&mut d,open,&id); }
+    cert_value::put_integer(&mut d,parent,b"package_assumptions",x.assumptions as i64);
+}

@@ -617,11 +617,10 @@ pub fn label(r: &mut Reporter, a: &mut Loaded, b: &mut Loaded, dir: &[u8], carri
     if !good { unchecked(&mut out, b"certificate replay inconclusive"); dr_compat_decide::dropped(&q); return vec_new(); }
     if problem.len() > 0 { unchecked(&mut out, &problem); dr_compat_decide::dropped(&q); return vec_new(); }
     let mut weak = false;
-    let mut conflict = false;
-    reset(&mut out.label, b"");
+    let mut said = dr_compat_cert::verdicts();
     let sorted = cert_text::sorted(&names);
     for i in 0usize..entries(&sorted) {
-        if conflict { continue; }
+        if said.conflict { continue; }
         let name = entry(&sorted, i);
         let folder = below(&place, &name);
         let path = below(&folder, b"record.json");
@@ -633,18 +632,19 @@ pub fn label(r: &mut Reporter, a: &mut Loaded, b: &mut Loaded, dir: &[u8], carri
         let answer = dr_compat_decide::verify(&mut r, &mut q, &mut o, &c, &mut why);
         if answer == dr_compat_decide::REFUSED { continue; }
         if answer != dr_compat_decide::DECIDED { weak = true; continue; }
-        let mut word = copy(b"certified_");
         let verdict = text(&c.d, c.record, b"verdict");
-        put(&mut word, &verdict);
-        if out.label.len() > 0 { if !is(&out.label, &word) { conflict = true; } continue; }
         let id = dr_compat_cert::id(&c);
-        reset(&mut out.label, &word);
-        reset(&mut out.certificate, &id);
-        reset(&mut out.reason, b"");
+        dr_compat_cert::hear(&mut said, &verdict, &id);
     }
     dr_compat_decide::dropped(&q);
-    if conflict { return copy(b"conflicting valid verdicts"); }
-    if out.label.len() > 0 { return vec_new(); }
+    let clash = dr_compat_cert::conflict(&said);
+    if clash.len() > 0 { return clash; }
+    if said.label.len() > 0 {
+        reset(&mut out.label, &said.label);
+        reset(&mut out.certificate, &said.certificate);
+        reset(&mut out.reason, b"");
+        return vec_new();
+    }
     if weak { unchecked(&mut out, b"certificate replay inconclusive"); } else { unchecked(&mut out, b"no valid certificate"); }
     vec_new()
 }

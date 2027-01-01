@@ -580,3 +580,41 @@ fn the_row_of_five_has_three_coronas() uses alloc {
         assert p.depth == 3 && p.outcome == corona::EXHAUSTED;
     }
 }
+
+// Shapes that a study leaves open because it allows holes only one corona
+// past its own depth. The deeper search proves that they do not tile. The
+// two tilers from the same row may never be refuted, at any step limit.
+#[test]
+fn a_deeper_search_with_holes_settles_open_shapes() uses alloc {
+    let mut given = [0usize; 60];
+    let mut marks = [0usize; 60];
+    let key = row::listed(&mut given);
+    let first = marked::described(key, 5, &given);
+    let open = realize::plain(&first, realize::MEDIUM);
+    assert open.len() == 2*79;
+    let r = row::deeper(&open, 3, 30000);
+    assert r.holes == corona::EXHAUSTED && r.holes_deep == 3;
+    assert r.bounded && r.least == 3 && r.most == 3;
+    // With too few steps nothing is claimed.
+    let short = row::deeper(&open, 3, 100);
+    assert short.holes == corona::LIMIT && !short.bounded && short.least == 3;
+    for swap in 0usize..2 {
+        for e in 0usize..30 { marks[e] = if swap == 1 { plain::swapped(given[e]) } else { given[e] }; }
+        let turned = marked::described(key, 5, &marks);
+        let tiler = realize::plain(&turned, realize::SMALL);
+        assert tiler.len() == 2*(19 + 2*swap);
+        let t = row::deeper(&tiler, 3, 5000);
+        assert t.holes != corona::EXHAUSTED && t.disks != corona::EXHAUSTED && !t.bounded;
+    }
+    for i in 0usize..2 {
+        let four = row::left(i == 1, &mut marks);
+        let mut edges = [0usize; 60];
+        assert hex::hole_free(four, 4) && edges::outer(four, 4, &mut edges) == 18;
+        let turned = marked::described(four, 4, &marks);
+        let shape = realize::plain(&turned, row::scale(i == 1));
+        assert shape.len() == 2*(63 + 35*i);
+        let s = row::deeper(&shape, 2, 30000);
+        assert s.holes == corona::EXHAUSTED && s.holes_deep == 3 && s.least == 2;
+        assert s.most == 3-i;
+    }
+}

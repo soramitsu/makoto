@@ -87,6 +87,6 @@ for coefficient in 2 1099511627776; do
         exit 1
     fi
     grep -Fq "$goal" "$dir/refusal"
-    [[ ! -e $bad/target/release/witness.ofuda ]]
+    [[ ! -e $bad/target/release/witness.ofuda ]] || exit 1
     echo "Independent kernel accepted $goal with weights $(cat "$dir/weights") and rejected the strict mutation."
 done

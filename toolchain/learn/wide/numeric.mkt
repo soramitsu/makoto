@@ -2,9 +2,9 @@
 // declaration order. The caller shares the training indices with the
 // bit-tree fit and retains every trial for the final comparison.
 use model::Models;
-use search::Config;
-use search::Search;
-use search::Trial;
+use general_search::Config;
+use general_search::Search;
+use general_search::Trial;
 use write::Box;
 
 pub struct Numeric {
@@ -69,9 +69,15 @@ fn better(a: Rank, b: Rank) -> bool {
 // numeric fitter cannot represent this valid record or output.
 pub fn screen(rows: &[u64], widths: &[usize], labels: &[u64], output: usize, train: &[usize])
         -> Option<Vec<usize>> uses alloc {
-    if labels.len() < 2 || !machine(output)
-        || forest::check(&rows,&widths,&labels,output) != 0
-        || !valid_train(&train,labels.len()) { return None; }
+    let mut issue = 0usize;
+    columns_for(&rows,&widths,&labels,output,&train,&mut issue)
+}
+
+fn columns_for(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
+               train: &[usize], issue: &mut usize) -> Option<Vec<usize>> uses alloc {
+    let invalid = forest::check(&rows,&widths,&labels,output);
+    if invalid != 0 { issue = invalid; return None; }
+    if labels.len() < 2 || !machine(output) || !valid_train(&train,labels.len()) { return None; }
     for j in 0usize..widths.len() {
         if widths[j] != 1 && !machine(widths[j]) { return None; }
     }
@@ -105,12 +111,19 @@ fn upper(width: usize) -> i64 { (1i64 << (width as u32))-1 }
 
 pub fn search(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
               objective: usize, train: &[usize]) -> Option<Numeric> uses alloc {
-    if objective != search::LATENCY && objective != search::ACCURACY && objective != search::SIZE {
+    let mut issue = 0usize;
+    diagnosed(&rows,&widths,&labels,output,objective,&train,&mut issue)
+}
+
+// Preserve the caller's default error unless the table itself is malformed.
+pub fn diagnosed(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
+                 objective: usize, train: &[usize], issue: &mut usize) -> Option<Numeric> uses alloc {
+    if objective != general_search::LATENCY && objective != general_search::ACCURACY && objective != general_search::SIZE {
         return None;
     }
-    let columns = screen(&rows,&widths,&labels,output,&train)?;
+    let columns = columns_for(&rows,&widths,&labels,output,&train,&mut issue)?;
     let mut b = Box { count: columns.len(), lows: [0i64;16], highs: [0i64;16], low: 0, high: 0 };
-    let mut report = search::start();
+    let mut report = general_search::start();
     let mut trials: Vec<Trial> = vec_new();
     let mut kept = model::empty();
     if b.count != 0 {
@@ -125,16 +138,17 @@ pub fn search(rows: &[u64], widths: &[usize], labels: &[u64], output: usize,
                 vec_push(&mut samples,rows[i*widths.len()+columns[j]]);
             }
         }
-        let config = Config { family: search::AUTO, objective: objective, error: 0 };
-        search::run(&samples,&labels,&b,&config,&mut report,&mut trials,&mut kept);
+        let config = Config { family: general_search::AUTO, objective: objective, error: 0 };
+        general_search::run(&samples,&labels,&b,&config,&mut report,&mut trials,&mut kept);
         if report.trial_ends.len() != 1 { return None; }
     }
-    Some(Numeric { columns: columns, bounds: b, report: report, trials: trials, kept: kept })
+    let fitted = Numeric { columns: columns, bounds: b, report: report, trials: trials, kept: kept };
+    Some(fitted)
 }
 
 // A ranked trial retains its own model and the original column mapping.
 pub fn predict(fit: &Numeric, trial: usize, row: &[u64]) -> Option<u64> {
-    if trial >= fit.trials.len() || fit.trials[trial].outcome != search::RANKED { return None; }
+    if trial >= fit.trials.len() || fit.trials[trial].outcome != general_search::RANKED { return None; }
     let mut x = [0u64;16];
     for i in 0usize..fit.columns.len() {
         let j = fit.columns[i];
@@ -143,8 +157,8 @@ pub fn predict(fit: &Numeric, trial: usize, row: &[u64]) -> Option<u64> {
     }
     let k = fit.trials[trial].model;
     let start = model::first(&fit.kept,k);
-    let m = &fit.kept.cells[start..fit.kept.ends[k]];
-    let n = model::predict(&m,&x[0..fit.columns.len()],fit.bounds.low,fit.bounds.high)?;
+    let n = model::predict(&fit.kept.cells[start..fit.kept.ends[k]],&x[0..fit.columns.len()],
+                           fit.bounds.low,fit.bounds.high)?;
     if n < 0 { return None; }
     Some(n as u64)
 }

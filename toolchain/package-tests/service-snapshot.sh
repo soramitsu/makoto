@@ -1,6 +1,7 @@
 # What one snapshot of the environment proves about two reads of it, and what
 # it does not (kotowari/09 section 4, S2-18).
 . "$here/lib.sh"
+grown
 main=src/main.mkt
 start() { rm -rf snapshot; copy "$fixtures/services/s2_18b_env_snapshot" snapshot; pkg=snapshot; }
 start

@@ -8,7 +8,7 @@ use std::byte_writer::number;
 use element::Kind;
 use inputs::Table;
 use write::Box;
-use search::Trial;
+use general_search::Trial;
 
 pub struct Fit { pub body: Vec<u8>, pub model: Vec<u8> }
 
@@ -103,18 +103,18 @@ fn features(out: &mut Writer, names: &write::Names, used: &[bool], active: bool)
 }
 
 fn describe(m: &[u64], encoder: &[u8], names: &write::Names, used: &[bool], architecture: &[u8], error: u64, count: usize,
-            s: &search::Search, trial: search::Trial) -> Option<Vec<u8>> uses alloc {
+            s: &general_search::Search, trial: general_search::Trial) -> Option<Vec<u8>> uses alloc {
     let mut out = writer();
     put(&mut out,b"{\"architecture\":\"");
     put(&mut out,&architecture);
     put(&mut out,b"\",\"family\":\"");
-    if trial.family == search::CONSTANT { put(&mut out,b"constant"); }
-    else if trial.family == search::AFFINE { put(&mut out,b"affine"); }
-    else if trial.family == search::TREE { put(&mut out,b"tree"); }
-    else if trial.family == search::RELU { put(&mut out,b"relu"); }
-    else if trial.family == search::DEEP { put(&mut out,b"deep"); }
-    else if trial.family == search::ERROR_TREE { put(&mut out,b"error-tree"); }
-    else if trial.family == search::BOOSTED { put(&mut out,b"boosted"); }
+    if trial.family == general_search::CONSTANT { put(&mut out,b"constant"); }
+    else if trial.family == general_search::AFFINE { put(&mut out,b"affine"); }
+    else if trial.family == general_search::TREE { put(&mut out,b"tree"); }
+    else if trial.family == general_search::RELU { put(&mut out,b"relu"); }
+    else if trial.family == general_search::DEEP { put(&mut out,b"deep"); }
+    else if trial.family == general_search::ERROR_TREE { put(&mut out,b"error-tree"); }
+    else if trial.family == general_search::BOOSTED { put(&mut out,b"boosted"); }
     else { return None; }
     put(&mut out,b"\",\"encoder\":\"");
     put(&mut out,&encoder);
@@ -142,17 +142,17 @@ fn describe(m: &[u64], encoder: &[u8], names: &write::Names, used: &[bool], arch
 // Share the same validation split, search, bounds and model check for all
 // three encoders. Only ordered sequences may use the prefix reductions.
 fn choose(rows: &[u64], y: &[u64], b: &Box, ordered: bool, architecture: &[u8], error: u64,
-          s: &mut search::Search, kept: &mut model::Models, marked: &mut [usize]) -> Option<Trial> uses alloc {
+          s: &mut general_search::Search, kept: &mut model::Models, marked: &mut [usize]) -> Option<Trial> uses alloc {
     let auto = std::bytes::equal(&architecture,b"auto");
     if !auto && !std::bytes::equal(&architecture,b"affine")
         && !(ordered && std::bytes::equal(&architecture,b"fold")) { return None; }
     if error > 4294967295 || y.len() < 2 || y.len() > 4096 || b.count == 0 || b.count > 16
         || marked.len() < b.count || rows.len() != y.len()*b.count { return None; }
-    let family = if auto { search::AUTO } else { search::AFFINE };
-    let c = search::Config { family: family, objective: search::LATENCY, error: error as i64 };
+    let family = if auto { general_search::AUTO } else { general_search::AFFINE };
+    let c = general_search::Config { family: family, objective: general_search::LATENCY, error: error as i64 };
     let mut trials: Vec<Trial> = vec_new();
-    if ordered { search::ordered(&rows,&y,&b,&c,&mut s,&mut trials,&mut kept); }
-    else { search::run(&rows,&y,&b,&c,&mut s,&mut trials,&mut kept); }
+    if ordered { general_search::ordered(&rows,&y,&b,&c,&mut s,&mut trials,&mut kept); }
+    else { general_search::run(&rows,&y,&b,&c,&mut s,&mut trials,&mut kept); }
     if s.ranked.len() == 0 { return None; }
     let trial = trials[s.ranked[0]];
     let start = model::first(&kept,trial.model);
@@ -173,7 +173,7 @@ pub fn fit(t: &Table, y: &[u64], k: Kind, output: &[u8], graph: bool, params: &[
     if t.roots.len() != graphs || t.edge_ends.len() != graphs { return None; }
     if t.width != layout::width(k,graph,true) && (fold || t.width != layout::width(k,graph,false)) { return None; }
     let b = bounds(k,target,graph,t.width);
-    let mut s = search::start();
+    let mut s = general_search::start();
     let mut kept = model::empty();
     let mut marked = [0usize;16];
     let trial = choose(&t.rows,&y,&b,!graph,&architecture,error,&mut s,&mut kept,&mut marked)?;
@@ -207,7 +207,7 @@ pub fn records(t: &panel::Table, y: &[u64], schema: &branches::Schema, output: &
         let label = emit::column(&schema,&t.routes,j)?;
         add_label(&mut names,&label)?;
     }
-    let mut s = search::start();
+    let mut s = general_search::start();
     let mut kept = model::empty();
     let mut marked = [0usize;16];
     let trial = choose(&t.rows,&y,&b,false,&architecture,error,&mut s,&mut kept,&mut marked)?;

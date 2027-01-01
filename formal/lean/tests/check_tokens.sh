@@ -61,9 +61,9 @@ reject "$host" "$p" 1
 sample '# "--k_extern"' 'lean = """' '"--k_extern"' '"""' 'f"--k_extern"'
 reject "$host" "$p" 3
 sample 'lean = """' 'k_opaque hidden : Nat := 0' '"""'
-reject "$audit/runner/src/listing.mkt" "$p" 1
+reject audit/S1/observers/s1_build.mkt "$p" 1
 sample 'lean = "k_opaque" + " hidden : Nat := 0"'
-reject "$audit/runner/src/listing.mkt" "$p" 1
+reject audit/S1/observers/s1_build.mkt "$p" 1
 sample 'k_partial fn another(x: u32) -> u32'
 reject audit/S1/DataErasedSafety.mkt "$p" 1
 sample 'k_partial fn retry(x: u32) -> u32'
@@ -85,29 +85,9 @@ audit/S1/observers/programs.txt|(fn main::forever () i32 pub k_partial (mut i i3
 audit/S1/observers/programs.txt|(fn main::spin ((n i32)) i32 pub k_partial (ensures (== (lift result) 3)) (temp x i32)
 audit/S1/observers/programs.txt|(fn main::never () i32 pub k_partial (temp x i32) (temp c bool)
 audit/S1/observers/programs.txt|(fn main::other () () pub k_partial (do (return)))
-audit/S1/frame_passes.sh|args+=(--k_extern "$name=${files[0]}")
-audit/S1/frame_passes.sh|-L "dependency=$deps" "${args[@]}" --k_extern "makoto_interp=$dst/libmakoto_interp.rlib" \
-audit/NativeProof/countdown_projection.rs|if !matches!(&t,Term::App(h,args) if **h==Term::Const("core-k_opaque") && args.len()==arity) {
-audit/S1/raw_data.rs|f.k_partial().public();
-audit/S1/raw_observe.rs|f.k_partial();
-audit/NativeProof/interpreter_driver.sh|set -- "$@" --k_extern "$lib=$file"
-audit/NativeProof/runner/src/listing.mkt|let constructor = b"k_opaque";
-audit/NativeProof/runner/src/prefix.mkt|if equal(&s[a..i], b"k_unsafe") {
-audit/S1/observers/goals.mkt|else if kind == ob_items::AXIOM_ITEM { cat(&mut out,b"\"k_axiom\""); }
-audit/S1/observers/programs.txt|(fn main::forever () i32 pub k_partial (mut i i32) (temp t i32)
-audit/S1/observers/programs.txt|(fn main::spin ((n i32)) i32 pub k_partial (ensures (== (lift result) 3)) (temp x i32)
-audit/S1/observers/programs.txt|(fn main::never () i32 pub k_partial (temp x i32) (temp c bool)
-audit/S1/observers/programs.txt|(fn main::other () () pub k_partial (do (return)))
-audit/S1/observers/s1_build.mkt|if diverges { put(&mut out,b" k_partial"); }
-audit/S1/observers/s1_vm.mkt|say(&mut out,b"],\"name\":{\"module\":\"main\",\"name\":\"root\"},\"params\":[{\"local\":0,\"mode\":\"RefMut\"}],\"k_partial\":true,\"public\":false,\"requires\":[],\"ret\":\"Bool\",\"span\":%s,\"test\":false}",0);
 audit/S1/render/test.sh|'.cases[0].info.goals[2].statement="1 = 1; k_sorry"' \
-audit/NativeProof/statement_operands/src/spelling.mkt|if top && contains_word(b"# ! trait k_extern macro macro_rules ) ] }",&name) { return None; }
-audit/NativeProof/serde_certificate.sh|deps+=(--k_extern "$name=$library" -L "dependency=${library%/*}")
-audit/NativeProof/rust_sources/src/screen.spec.mkt|example file(b"k_extern crate other;",[]) == false;
-audit/NativeProof/rust_sources/src/screen.mkt|if n >= 2 && at(&t,i,b"k_extern") && at(&t,i+1,b"crate") { return false; }
-audit/NativeProof/rust_sources/src/screen.mkt|} else if contains_word(b"trait k_extern macro_rules macro",&t[i]) || contains_word(&forbidden,&t[i]) {
-audit/NativeProof/rust_sources/selector/controls.json|"k_extern crate shadow as std;\n",
-audit/NativeProof/rust_sources/printer/controls.json|"k_extern crate shadow as std;\n",
+audit/NativeProof/production/countdown_rules.mkt.in|let head = cst(b"core-k_opaque",&mut w.t);
+audit/NativeProof/production/ledger_walk.mkt.in|b"k_axiom audit::unused: requires [] ensures []",
 audit/NativeProof/assumption_cases/program.mkt.in|k_axiom premise(n: int) ensures n == n;
 audit/NativeProof/assumption_cases/linked.json|"pub k_axiom premise(n: int) ensures n == n;\nfn main() { /* 試験 assume false; */ let assumed = true; assume assumed; assume assumed; }\n"
 END

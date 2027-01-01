@@ -55,7 +55,7 @@ for i in {0..97}; do
             else
                 invoke 1 check || ok=false
             fi
-            if ! "$ok" || ! "$ASSUMPTION_CASES" verify "$data" "$i" "$root/crates" "$folder"; then
+            if ! "$ok" || ! "$ASSUMPTION_CASES" verify "$data" "$i" "$folder"; then
                 label=$("$ASSUMPTION_CASES" label "$data" "$i")
                 echo "regression $label: NOT AS EXPECTED"
                 if "$ok"; then cat "$folder"/*.log >&2; fi
@@ -68,9 +68,9 @@ for i in {0..97}; do
         *) echo "unknown assumption fixture $i" >&2; exit 1 ;;
     esac
     if [[ $action == restricted ]]; then
-        "$ASSUMPTION_CASES" verify "$data" "$i" "$root/crates" "$folder" > "$work/pair"
+        "$ASSUMPTION_CASES" verify "$data" "$i" "$folder" > "$work/pair"
     else
-        "$ASSUMPTION_CASES" verify "$data" "$i" "$root/crates" "$folder" ||
+        "$ASSUMPTION_CASES" verify "$data" "$i" "$folder" ||
             { echo "assumption fixture $i failed" >&2; exit 1; }
         if [[ $action == ordinary ]]; then cat "$work/pair"; fi
     fi

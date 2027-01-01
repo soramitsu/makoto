@@ -3,7 +3,7 @@
 . "$here/lib-review.sh"
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) ;;
-    *) skip 'because its programs are linked and run on Windows only' ;;
+    *) skip 'needs a Windows host with clang-cl, where its programs are linked and run' ;;
 esac
 make_key a.pem 007
 a=$key

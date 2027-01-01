@@ -130,7 +130,7 @@ SHA-256 values are pinned separately from the proof report.
 | `observe` | `cfd30c1073c8d266aab94b52d31535387f16a8790cc91974e371c0b1ccb2c914` |
 
 The compiler and test executable match the [field audit](../NativeProof/FIELD-SLICES.md).
-The test is [native_proof::audit::export](../../../../crates/kamotsu/src/native_proof/audit.rs).
+The test is `native_proof::audit::export` of the original revision.
 The pinned `observe` came from the Rust observer and build helper in the
 original revision. The current [build helper](production/operations.sh)
 uses `MAKOTO_SEED` to compile the [Makoto observer](observers/production.mkt).

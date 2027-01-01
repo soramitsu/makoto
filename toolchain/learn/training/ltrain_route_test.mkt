@@ -1,0 +1,78 @@
+// Assemble typed Core and require the validator to accept every signature.
+// A layout can be perfectly valid Core and still be unsuitable for a fit.
+use cert_text::put;
+use image::Image;
+use ltrain_route::exact;
+
+fn program() -> Option<Image> uses alloc,io {
+    let mut src = cert_text::copy(b"(package study)(struct m::Pair copy (x u32) (y u64))");
+    put(&mut src,b"(fn m::small ((x u32) (flag bool)) i32 (do (return 0i32)))");
+    put(&mut src,b"(fn m::truth ((x bool)) bool (do (return x)))");
+    put(&mut src,b"(fn m::unsigned ((x u64)) u8 (do (return 0u8)))");
+    put(&mut src,b"(fn m::signed ((x i64)) u8 (do (return 0u8)))");
+    put(&mut src,b"(fn m::word ((x usize)) u8 (do (return 0u8)))");
+    put(&mut src,b"(fn m::words ((x & (Array u128 16))) u8 (do (return 0u8)))");
+    put(&mut src,b"(fn m::result_only ((x u8)) i128 (do (return 0i128)))");
+    put(&mut src,b"(fn m::big_input ((x BigInt)) u8 (do (return 0u8)))");
+    put(&mut src,b"(fn m::big_output ((x u8)) BigUint (do (return (ubig 0))))");
+    put(&mut src,b"(fn m::mixed ((x u64) (y BigUint)) u8 (do (return 0u8)))");
+    put(&mut src,b"(fn m::limits ((x & (Array m::Pair 4)) (y (Array u32 8))) (Array u32 8) (do (return y)))");
+    put(&mut src,b"(fn m::too_many ((x & (Array m::Pair 8)) (y u8)) u8 (do (return y)))");
+    put(&mut src,b"(fn m::too_long ((x (Array u64 9))) (Array u64 9) (do (return x)))");
+    put(&mut src,b"(fn m::empty () u64 (do (return 0u64)))");
+    put(&mut src,b"(fn m::mutable ((x &mut u64)) u8 (do (return 0u8)))");
+    put(&mut src,b"(fn m::optional ((x (Option u64))) u8 (do (return 0u8)))");
+    put(&mut src,b"(fn m::bad_result ((x BigInt)) () (do (return)))");
+    let mut a = val_asm::parse(&src)?;
+    if !val_asm::assemble(&mut a) { return None; }
+    let schema = image::schema()?;
+    let ty = wire::named(&schema,b"Program")?;
+    let p = image::decode(&schema,ty,&a.out)?;
+    let mut why: Vec<u8> = vec_new();
+    if !int_admit::admitted(&p,&mut why) {
+        eprint_bytes(&why);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    Some(p)
+}
+
+// Test all four combinations of the option parser and wide learner decisions.
+const INELIGIBLE: usize = 0;
+const SMALL: usize = 1;
+const WIDE: usize = 2;
+const BIG: usize = 3;
+
+fn check(p: &Image, name: &[u8], kind: usize) uses alloc,io {
+    let teacher = leval_pure::function(&p,&name);
+    assert teacher != leval_pure::NOWHERE;
+    let ok = exact(&p,teacher,false,false) == (kind != INELIGIBLE)
+        && exact(&p,teacher,false,true) == (kind != INELIGIBLE)
+        && exact(&p,teacher,true,false) == (kind == WIDE || kind == BIG)
+        && exact(&p,teacher,true,true) == (kind == BIG);
+    if !ok { eprint_bytes(&name); eprint_bytes(b" chose the wrong learner\n"); }
+    assert ok;
+}
+
+fn main() -> u8 uses alloc,io {
+    let p = match program() { Some(p) => p, None => { return 1; }, };
+    check(&p,b"m::small",SMALL);
+    check(&p,b"m::truth",SMALL);
+    check(&p,b"m::unsigned",WIDE);
+    check(&p,b"m::signed",WIDE);
+    check(&p,b"m::word",WIDE);
+    check(&p,b"m::words",WIDE);
+    check(&p,b"m::result_only",WIDE);
+    check(&p,b"m::big_input",BIG);
+    check(&p,b"m::big_output",BIG);
+    check(&p,b"m::mixed",BIG);
+    check(&p,b"m::limits",WIDE);
+    check(&p,b"m::too_many",INELIGIBLE);
+    check(&p,b"m::too_long",INELIGIBLE);
+    check(&p,b"m::empty",INELIGIBLE);
+    check(&p,b"m::mutable",INELIGIBLE);
+    check(&p,b"m::optional",INELIGIBLE);
+    check(&p,b"m::bad_result",INELIGIBLE);
+    assert !exact(&p,leval_pure::NOWHERE,false,false);
+    0
+}

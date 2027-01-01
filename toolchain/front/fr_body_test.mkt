@@ -95,6 +95,41 @@ fn core_of_a_function_body() -> Option<bool> uses alloc {
 #[test]
 fn a_function_body_is_the_expected_core() uses alloc { assert passed(core_of_a_function_body()); }
 
+fn shadow_numbers_body() -> Option<bool> uses alloc {
+    let mut e = fr_state::env(true)?;
+    let mut b = fr_body::body(fr_state::ctx(0, syn_ast::ROLE_IMPL), fr_body::KIND_FN);
+    let ty = ty0(&mut e, core_ids::TY_BOOL);
+    let first = fr_state::number(&mut e, 0);
+    let param = fr_body::add_param(&mut b, first, ty, core_ids::PARAMMODE_VALUE as usize, at(1, 2));
+    let mark = fr_body::scope_mark(&b);
+    // Shadow the parameter before the index exists, grow it several times,
+    // then rebind every name after leaving its scope.
+    let count = 160usize;
+    for pass in 0usize..3 {
+        for i in 0usize..count {
+            let name = fr_state::number(&mut e, i);
+            let l = fr_body::add_local(&mut b, name, ty, false, false, at(3, 4));
+            fr_body::bind_local(&mut b, name, l);
+        }
+        fr_body::scope_reset(&mut b, mark);
+    }
+    let locals = fr_body::local_list(&mut e, &b);
+    assert param == 0 && fr_core::size(&e, locals) == 1 + 3 * count;
+    for pass in 0usize..3 {
+        for i in 0usize..count {
+            let row = fr_core::item(&e, locals, 1 + pass * count + i);
+            let origin = fr_core::at(&e, row, core_ids::LOCALDECL_ORIGIN);
+            assert fr_core::variant(&e, origin) == core_ids::LOCALORIGIN_SOURCE;
+            let source = fr_core::content(&e, origin);
+            let expected = if i == 0 { pass + 1 } else { pass };
+            assert fr_core::at(&e, source, core_ids::SOURCEORIGIN_SHADOW) == expected as u64;
+        }
+    }
+    Some(true)
+}
+#[test]
+fn shadow_numbers_survive_scope_resets() uses alloc { assert passed(shadow_numbers_body()); }
+
 fn scopes_and_aliases_body() -> Option<bool> uses alloc {
     let mut e = fr_state::env(true)?;
     let main = text(&mut e, b"main");

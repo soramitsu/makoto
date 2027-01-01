@@ -317,8 +317,8 @@ fn closure(b: &Matrix, s: &Solution, p: &Polys, reduced: &[u64]) -> Vec<u64> use
 fn is_varying(p: &Polys, a: usize) -> bool { if is_zero(&p,a) { return false; } p.cells[end_of(&p,a)-TERM] != 0 }
 
 // The original rows of a branch, followed by the products. An unused row has
-// the weight zero.
-fn lift(from: &Branches, at: usize, monomials: &[u64], q: &mut Products, out: &mut Branches) uses alloc {
+// the weight zero. `columns` gets the number of columns and the monomial of each.
+fn lift(from: &Branches, at: usize, monomials: &[u64], q: &mut Products, columns: &mut Vec<u64>, out: &mut Branches) uses alloc {
     let rows = from.list[BRANCH*at+1] as usize;
     let mut polys: Vec<u64> = vec_new();
     for r in 0usize..rows {
@@ -370,6 +370,8 @@ fn lift(from: &Branches, at: usize, monomials: &[u64], q: &mut Products, out: &m
         }
     }
     let width = b.columns.len();
+    push(&mut columns,width as u64);
+    append(&mut columns,&b.columns);
     for r in 0usize..rows {
         for c in 0usize..width {
             let v = if c < monomials.len() { cell(&from,at,r,c) } else { 0i128 };
@@ -433,9 +435,9 @@ fn mentioned(g: &Goal, t: &mut Terms) -> Vec<u64> uses alloc {
     out
 }
 
-fn attempt(d: &Definitions, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+// The rows of a goal, with the atoms in `q` and the monomials of their columns.
+pub fn system(d: &Definitions, from: &Goal, q: &mut Products, columns: &mut Vec<u64>, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
     let mut g = copy_goal(&from);
-    let mut q = np_products::new_products();
     if !np_abstract::prepare_products(&d,&mut g,&mut q,&mut t) { return refuse_with(&mut out,g.why); }
     if q.named == 0 { return refuse(&mut out,b"no nonlinear product",&mut t); }
     // The rows are read by column. The lowering gives a column to each binder
@@ -455,8 +457,13 @@ fn attempt(d: &Definitions, from: &Goal, out: &mut Branches, t: &mut Terms) -> b
     }
     for i in 0usize..branch_count(&b) { if b.list[BRANCH*i+1] > 0 && b.list[BRANCH*i+2] != monomials.len() as u64 { return refuse(&mut out,b"unexpected columns in the lifted goal",&mut t); } }
     if twice { return refuse(&mut out,b"repeated monomial in the lifted goal",&mut t); }
-    for i in 0usize..branch_count(&b) { lift(&b,i,&monomials,&mut q,&mut out); }
+    for i in 0usize..branch_count(&b) { lift(&b,i,&monomials,&mut q,&mut columns,&mut out); }
     true
+}
+fn attempt(d: &Definitions, from: &Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut q = np_products::new_products();
+    let mut columns: Vec<u64> = vec_new();
+    system(&d,&from,&mut q,&mut columns,&mut out,&mut t)
 }
 
 // Lift the whole goal or, when it passes a limit, the goal with the closest

@@ -47,7 +47,7 @@ private theorem lower_value (types : Types) (nodes : Nodes) (v : Nat → Int) (s
   · simp [lowerFact,same] at ok
 
 /-- Match both source operands at the actual call key. The caller supplies the
-Ukehi formal ID selected by the scalar measure and the raw argument occupying
+formal ID selected by the scalar measure and the raw argument occupying
 that same parameter position. -/
 def matchArgument (types : Types) (ks : List Key) (formal : Nat) (facts : List Triple) :
     Call → Raw → Option (Step × Int)

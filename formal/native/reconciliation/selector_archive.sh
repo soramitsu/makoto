@@ -78,7 +78,7 @@ prepare_study() {
 witness_name() {
     local LC_ALL=C
     set -- "$current/${receipt%.ofuda}.evidence/"*
-    [[ -f $1 && ${1##*/} =~ ^[0-9a-f]{64}$ ]]
+    [[ -f $1 && ${1##*/} =~ ^[0-9a-f]{64}$ ]] || { echo 'expected one witness named by its digest' >&2; exit 1; }
     witness=${1#"$current/"}
 }
 

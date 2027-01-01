@@ -24,11 +24,11 @@ reject() {
     fi
     [[ ! -s $work/out && -s $work/error ]]
 }
-runtime=$root/crates/makoto-interp/src
-rules=("$runtime/value.rs" "$runtime/spec_eval.rs" "$here/runtime_arithmetic/big_binary.rs.in" "$here/runtime_arithmetic/big_shift.rs.in")
-"$EXECUTION" rules Executed "$here/execution/Rules.json" "$runtime/exec.rs" "${rules[@]}"
-sed 's/Ok(descends(old, new))/Ok(descends(new, old))/' "$runtime/exec.rs" > "$work/order"
-reject rules Executed "$here/execution/Rules.json" "$work/order" "${rules[@]}"
+# The statement, loop and contract rules that the execution proofs assume are
+# pinned in host_call/reviewed.txt. host_call/test.sh has their controls.
+. "$here/host_call/tools.sh"
+host_call_program
+host_reviewed
 for key in Branch Loop; do
     if [[ $key == Branch ]]; then
         original=Branch

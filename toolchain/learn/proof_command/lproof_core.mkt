@@ -1,0 +1,29 @@
+// Decode the same Core that the comparison engine sees. Admit the program
+// independently before asking the interpreter for concrete results.
+use image::Image;
+use int_state::Exec;
+
+pub fn load(path: &[u8]) -> Option<Image> uses alloc,fs,io {
+    let input = match std::file_snapshot::read(&path,16777216) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    let schema = image::schema()?;
+    let ty = wire::named(&schema,b"Program")?;
+    let p = image::decode(&schema,ty,&input)?;
+    let mut problem: Vec<u8> = vec_new();
+    if !int_admit::admitted(&p,&mut problem) {
+        eprint_bytes(&problem);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    Some(p)
+}
+
+// Check the records separately from the stop reason. A witness for an
+// overflow must have precisely that fault and still pass these checks.
+pub fn clean(x: &Exec) -> bool {
+    int_run::contracts_ok(&x) && x.undecided.len() == 0 && x.conformance.len() == 0
+        && x.dropped == 0 && x.unknown == 0 && x.unexplored == 0
+        && x.out.len() == 0 && x.err.len() == 0 && x.s.spawned == 0
+}

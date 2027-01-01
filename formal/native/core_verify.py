@@ -568,7 +568,7 @@ def main():
     if sys.argv[1:2] == ["--signed-abi"]:
         parser = argparse.ArgumentParser(prog=f"{sys.argv[0]} --signed-abi",
                                          description="Check the Darwin ABI for small signed Makoto integers.")
-        parser.add_argument("--compiler", type=Path, default=ROOT / "target/release/makotoc")
+        parser.add_argument("--compiler", type=Path, default=ROOT / "target/makoto/bin/makotoc")
         return signed_abi(parser.parse_args(sys.argv[2:]).compiler.resolve())
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--core", required=True, type=Path)

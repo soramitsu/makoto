@@ -41,6 +41,16 @@ followed by the assumption audit and interpreter exercises. Only the
 structured driver accepts `--native-tools DIR` for the separately pinned
 compiler, observer and harness.
 
+`structured.sh --native-tools DIR` repeats the recorded structured
+releases. It accepts only the three programs whose SHA-256 values are in
+the [structured record](../../lean/audit/S1/CORE-VC-STRUCTURED.md):
+`kamotsu` 397fa13b…, `observe` cfd30c10… and `harness` 1220c484…. They were
+built from the Rust sources. The record does not give the source revision,
+and the programs were not found in the repository or its target directory,
+so this mode cannot run from a checkout. `--check-report` needs none of
+them. New records of the native checker are written by
+[observe.sh](../../../toolchain/nativeproof/observe/observe.sh).
+
 The [OpenCore driver](../../lean/audit/S1/OPEN-CORE.md) imports the
 shared and Count modules from the checked mixed archive. The archive
 service combines those sources with the new proof group, binds the

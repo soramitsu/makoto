@@ -4,8 +4,9 @@ Build the tools from this checkout. The installed compiler carries a snapshot
 of the standard library, so an older build can lack the benchmark modules.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
-export PATH="$PWD/target/release:$PATH"
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export PATH="$PWD/target/makoto/bin:$PATH"
 tools/bench/check.sh
 tools/bench/binary64/check.sh
 examples/learn/benchmark.sh --trials 2 --report /tmp/learn.json

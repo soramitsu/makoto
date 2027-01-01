@@ -63,9 +63,4 @@ fn rejected_items(prelude: &str, cases: &[(&str, &str)]) {
 }
 
 mod constants;
-mod contracts;
-mod diagnostics;
-mod inference;
-mod modules;
 mod runtime;
-mod typing;

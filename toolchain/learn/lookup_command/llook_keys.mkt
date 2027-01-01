@@ -1,0 +1,170 @@
+// The sorted keys of a guarded lookup, from the file that --keys names.
+//
+// Interface
+//   read(path, problem)            the keys of a file and the digest of its
+//                                  bytes. None with the reason of a refusal
+//   parse(text, values, problem)   the numbers of a JSON array. False with
+//                                  the reason when it is anything else
+//   MAX_BYTES, MAX_KEYS            what is accepted
+//
+// The array is read from the left and the first thing that is no u32 is
+// reported, before a mistake in the text after it. A place is a line and a
+// column in bytes.
+use cert_text::put;
+
+pub const MAX_BYTES: usize = 1048576;
+pub const MAX_KEYS: usize = 65535;
+const LARGEST: u64 = 4294967295;
+
+pub struct Keys { pub values: Vec<u64>, pub digest: Vec<u8> }
+
+fn skip(s: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < s.len() && (s[at] == 32 || s[at] == 9 || s[at] == 10 || s[at] == 13) decreases s.len()-at { at += 1; }
+    at
+}
+
+fn digits(s: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while at < s.len() && cert_text::is_digit(s[at]) decreases s.len()-at { at += 1; }
+    at
+}
+
+fn is_one_of(s: &[u8], at: usize, a: u8, b: u8) -> bool { at < s.len() && (s[at] == a || s[at] == b) }
+
+// Append the u32 that starts here. The answer is its end, or the start when
+// the number is another one or no number.
+fn key(s: &[u8], from: usize, values: &mut Vec<u64>) -> usize uses alloc {
+    let end = digits(&s,from);
+    if end == from || end-from > 10 || (s[from] == 48 && end-from > 1) || is_one_of(&s,end,46,46) || is_one_of(&s,end,101,69) { return from; }
+    let mut n = 0u64;
+    for i in from..end { n = n*10+((s[i]-48) as u64); }
+    if n > LARGEST { return from; }
+    core_types::append(&mut values,n);
+    end
+}
+
+// Where a word, a string or a number without a mistake ends.
+fn past(s: &[u8], from: usize) -> usize {
+    let mut at = from;
+    if s[at] == 34 {
+        at += 1;
+        while s[at] != 34 { at += if s[at] == 92 { 2usize } else { 1usize }; }
+        return at+1;
+    }
+    if s[at] == 110 || s[at] == 116 { return at+4; }
+    if s[at] == 102 { return at+5; }
+    if s[at] == 45 { at += 1; }
+    at = digits(&s,at);
+    if is_one_of(&s,at,46,46) { at = digits(&s,at+1); }
+    if is_one_of(&s,at,101,69) {
+        at += 1;
+        if is_one_of(&s,at,43,45) { at += 1; }
+        at = digits(&s,at);
+    }
+    at
+}
+
+// Nothing before the end of the array was wrong but its form.
+fn malformed(s: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut d = cert_value::new();
+    let _root = cert_json::any(&s,&mut d,&mut problem);
+    if problem.len() == 0 { put(&mut problem,b"expected an array"); }
+    false
+}
+
+// What stands here in the place of the expected value. Its own mistake comes
+// before its type, but a list or an object is refused unread.
+fn misplaced(s: &[u8], at: usize, expected: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut end = at;
+    if s[at] != 91 && s[at] != 123 {
+        // Spaces before the value keep its line and column.
+        let mut rest: Vec<u8> = vec_new();
+        for i in 0usize..at { cert_text::byte(&mut rest,if s[i] == 10 { 10u8 } else { 32u8 }); }
+        put(&mut rest,&s[at..s.len()]);
+        let mut d = cert_value::new();
+        let mut mistake: Vec<u8> = vec_new();
+        let _root = cert_json::any(&rest,&mut d,&mut mistake);
+        if mistake.len() > 0 && !std::bytes::starts_with(&mistake,b"trailing characters") { put(&mut problem,&mistake); return false; }
+        end = past(&s,at);
+    }
+    let mut why: Vec<u8> = vec_new();
+    leval_json::mistyped(&s,0,leval_json::Span { start: at, end: end },&expected,&mut why);
+    // An integer outside its range has the right type.
+    let whole = b"invalid type: integer ";
+    if s[skip(&s,0)] == 91 && std::bytes::starts_with(&why,&whole) {
+        put(&mut problem,b"invalid value: integer ");
+        put(&mut problem,&why[whole.len()..why.len()]);
+    } else { put(&mut problem,&why); }
+    false
+}
+
+pub fn parse(s: &[u8], values: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut at = skip(&s,0);
+    if at == s.len() { return malformed(&s,&mut problem); }
+    if s[at] != 91 { return misplaced(&s,at,b"a sequence",&mut problem); }
+    at = skip(&s,at+1);
+    let mut more = at == s.len() || s[at] != 93;
+    while more {
+        if at == s.len() { return malformed(&s,&mut problem); }
+        let end = key(&s,at,&mut values);
+        if end == at { return misplaced(&s,at,b"u32",&mut problem); }
+        at = skip(&s,end);
+        if !is_one_of(&s,at,44,93) { return malformed(&s,&mut problem); }
+        more = s[at] == 44;
+        if more {
+            at = skip(&s,at+1);
+            if is_one_of(&s,at,93,93) { return malformed(&s,&mut problem); }
+        }
+    }
+    if skip(&s,at+1) < s.len() { return malformed(&s,&mut problem); }
+    true
+}
+
+fn is_folder(path: &[u8]) -> bool uses fs {
+    match host::look(&path,true) { Ok(there) => there.kind == host::DIRECTORY, Err(_code) => false, }
+}
+
+fn unread(path: &[u8], real: &[u8], code: i64, problem: &mut Vec<u8>) uses alloc,env,fs {
+    if code == -27 { put(&mut problem,b"--keys exceeds 1 MiB"); return; }
+    // The runtime opens regular files alone. A folder has a code of its own.
+    let folder = code == -22 && is_folder(&real);
+    let mut why = host::message(if folder { -21i64 } else { code });
+    if code == -22 && !folder { cert_text::reset(&mut why,b"not a regular file"); }
+    let words = cert_text::fill(b"cannot read {}: {}",&path,&why,b"");
+    put(&mut problem,&words);
+}
+
+fn contents(path: &[u8], problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let real = match host::canonical(&path) {
+        Ok(there) => there,
+        Err(code) => { unread(&path,&path,code,&mut problem); return None; },
+    };
+    let data = match std::fs::read(&real,MAX_BYTES) {
+        Ok(text) => text,
+        Err(code) => { unread(&path,&real,code,&mut problem); return None; },
+    };
+    Some(data)
+}
+
+fn sorted(values: &[u64]) -> bool {
+    for i in 1usize..values.len() { if values[i-1] > values[i] { return false; } }
+    true
+}
+
+pub fn read(path: &[u8], problem: &mut Vec<u8>) -> Option<Keys> uses alloc,env,fs {
+    let data = contents(&path,&mut problem)?;
+    let mut values: Vec<u64> = vec_new();
+    let mut why: Vec<u8> = vec_new();
+    if !parse(&data,&mut values,&mut why) {
+        put(&mut problem,b"--keys requires a JSON array of u32 values: ");
+        put(&mut problem,&why);
+        return None;
+    }
+    if values.len() == 0 || values.len() > MAX_KEYS || !sorted(&values) {
+        put(&mut problem,b"--keys requires 1 to 65535 non-decreasing u32 keys");
+        return None;
+    }
+    let digest = cert_digest::of(b"source",&data);
+    Some(Keys { values: values, digest: digest })
+}

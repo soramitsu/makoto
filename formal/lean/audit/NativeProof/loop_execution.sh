@@ -11,11 +11,7 @@ artifact=$pkg/target/release/loopcheck
 cp "$here/execution/loop.mkt.in" "$pkg/src/main.mkt"
 native_release --package "$pkg" build --release $flag
 native_release --package "$pkg" verify $flag "$artifact.ofuda" "$artifact"
-(
-    unset MAKOTO_AUDIT_GOAL MAKOTO_AUDIT_EVIDENCE MAKOTO_AUDIT_GOALS MAKOTO_AUDIT_SELECTOR
-    export MAKOTO_AUDIT_PACKAGE=$pkg MAKOTO_AUDIT_TRACE=$work/inventory.json
-    "$work/observer" --exact native_proof::audit::export_identity_inventory --ignored
-)
+production_observe identity --output "$work/inventory.json" --package "$pkg"
 "$RECEIPT_IDENTITY" receipt "$artifact.ofuda" "$work/inventory.json" "$formal/Makoto/Prelude.lean" "$artifact.evidence"
 release_core Executed "$pkg" "$artifact.ofuda" "$work"
 goal=$(jq -er '[.obligations[].id | select(endswith(".assert.1"))] |

@@ -1,0 +1,58 @@
+; During the pushes the vector descriptor travels separately from
+; the word heap. Observe it only after the final bucket assignment.
+(def ZlSeen (-> JzAddr JzSize JzSize RwAddr PdUnary BiI BiI Prop)
+  (fn addr JzAddr len JzSize capacity JzSize U RwAddr A PdUnary a BiI size BiI
+    (Pi P Prop (-> (-> (BiEq (len U) a) (BiEq (addr U BiZ) (A BiZ))
+                       (BiEq (capacity U) size) P) P))))
+(def ZlPublish (-> PdUnary BiI CxMux MsWord JzAddr JzSize JzSize BiI CxEnd ZlCont)
+  (fn ptr PdUnary q BiI pick CxMux z MsWord addr JzAddr len JzSize capacity JzSize
+      b BiI ok CxEnd A PdUnary a BiI size BiI M RwAddr
+    (let U (CxPut pick M (ptr q) z)
+      (And (ZlSeen addr len capacity U A a size) (ok U b z)))))
+(def ZlPush (-> RwAddr JwIndex BiI PdUnary CxMux MsWord MsWord MsWord BiI BiI BiI
+                PdUnary BiI JzAddr JzSize JzSize CxCmd)
+  (fn word RwAddr idx JwIndex L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord
+      q BiI a BiI max BiI A PdUnary size BiI addr JzAddr len JzSize capacity JzSize
+    (let store (fn l MsWord f MsWord link MsWord H RwAddr b BiI ok CxEnd no CxFail trap Prop
+            (ZlSequence pick (ErStore k x y l f link)
+              (ZlPublish ptr q pick (word a) addr len capacity b ok) A a size H))
+      (ZjMeta A a max word idx k x y
+        (fn l MsWord f MsWord (CxGet ptr L q (store l f)))))))
+
+; Use the metadata and link at the same relocated buffer. Invert
+; all eight successful pushes before reading the descriptor.
+(thm ZlPosted
+  (-> BiInj BiSep DzSplit
+    (Pi word RwAddr idx JwIndex L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord
+      q BiI a BiI max BiI A PdUnary size BiI addr JzAddr len JzSize capacity JzSize H RwAddr b BiI ok CxEnd
+      (-> (BiNat max) (Pi v MsWord (BiLe (idx v) max))
+          (Pi v MsWord (McWordEq (word (idx v)) v))
+          (CxOk (ZlPush word idx L ptr pick k x y q a max A size addr len capacity) H b ok)
+          (Pi R Prop (-> (Pi l MsWord f MsWord
+            (let r (ErStore k x y l f (H (ptr q)))
+            (let U (CxPut pick (ZhRow A pick a r H) (ptr q) (word a))
+              (-> (ZjValue A a max word idx k x y H l f) (BiLt q L)
+                  (ZlSeen addr len capacity U A (BlP8 a) size) (ok U b (word a)) R)))) R)))))
+  (fn inj BiInj sep BiSep split DzSplit
+      word RwAddr idx JwIndex L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord
+      q BiI a BiI max BiI A PdUnary size BiI addr JzAddr len JzSize capacity JzSize H RwAddr b BiI ok CxEnd
+      number (BiNat max) bound (Pi v MsWord (BiLe (idx v) max))
+      back (Pi v MsWord (McWordEq (word (idx v)) v))
+      run (CxOk (ZlPush word idx L ptr pick k x y q a max A size addr len capacity) H b ok)
+      R Prop give (Pi l MsWord f MsWord
+            (let r (ErStore k x y l f (H (ptr q)))
+            (let U (CxPut pick (ZhRow A pick a r H) (ptr q) (word a))
+              (-> (ZjValue A a max word idx k x y H l f) (BiLt q L)
+                  (ZlSeen addr len capacity U A (BlP8 a) size) (ok U b (word a)) R))))
+    (let store (fn l MsWord f MsWord link MsWord I RwAddr j BiI ret CxEnd no CxFail trap Prop
+            (ZlSequence pick (ErStore k x y l f link)
+              (ZlPublish ptr q pick (word a) addr len capacity j ret) A a size I))
+    (let cont (fn l MsWord f MsWord (CxGet ptr L q (store l f)))
+      (ZjValues inj sep split A a max word idx k x y cont H b ok number bound back run R
+        (fn l MsWord f MsWord values (ZjValue A a max word idx k x y H l f)
+            read (CxOk (cont l f) H b ok)
+          (CxRead ptr L q (store l f) H b ok read R
+            (fn lt (BiLt q L) pushes (CxOk (store l f (H (ptr q))) H b ok)
+              (ZlEight pick (ErStore k x y l f (H (ptr q)))
+                (ZlPublish ptr q pick (word a) addr len capacity b ok)
+                A a size H pushes R (give l f values lt))))))))))

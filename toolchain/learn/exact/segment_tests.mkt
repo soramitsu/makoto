@@ -1,0 +1,86 @@
+use models::Node;
+use models::Term;
+// The teacher here is independent of the candidate generator. Check
+// actual predictions in addition to the score returned by the search.
+fn translated_quartic() -> Option<()> uses alloc {
+    let offset = 1BigInt << 200;
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut rows,200) || !vec_try_reserve(&mut labels,200) { return None; }
+    for i in 0usize..200 {
+        let x = offset+(i as BigInt);
+        let delta = x-offset-100;
+        let square = delta*delta;
+        vec_push(&mut rows,x);
+        vec_push(&mut labels,square*square);
+    }
+    let mut config = options::defaults();
+    config.family = options::PIECEWISE;
+    config.max_error = 200000;
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut report: Vec<search::Candidate> = vec_new();
+    let mut report_missing: Vec<usize> = vec_new();
+    search::run(&mut nodes,&mut terms,&rows,1,&labels,&config,&mut report,&mut report_missing)?;
+    assert report.len() > 0;
+    let winner = report[0];
+    let score = winner.score;
+    assert winner.family == options::PIECEWISE;
+    assert score.max_error <= 200000 && models::leaves(&nodes,&terms,winner.root) < 20;
+    let mut worst = 0BigInt;
+    for i in 0usize..200 {
+        let y = models::predict(&nodes,&terms,winner.root,&rows[i..i+1])?;
+        let error = domain::abs(y-labels[i]);
+        if error > worst { worst = error; }
+    }
+    assert worst == score.max_error;
+    Some(())
+}
+
+#[test]
+fn smooth_curves_use_pieces_within_a_budget() uses alloc {
+    assert translated_quartic() == Some(());
+}
+
+fn unrelated() -> Option<()> uses alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut rows,40) || !vec_try_reserve(&mut labels,20) { return None; }
+    for i in 0usize..20 {
+        vec_push(&mut rows,1BigInt << ((10*i) as u32));
+        vec_push(&mut rows,(i%3) as BigInt);
+        vec_push(&mut labels,((i*i*7919)%101) as BigInt);
+    }
+    let mut config = options::defaults();
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut auto: Vec<search::Candidate> = vec_new();
+    let mut auto_missing: Vec<usize> = vec_new();
+    search::run(&mut nodes,&mut terms,&rows,2,&labels,&config,&mut auto,&mut auto_missing)?;
+    assert auto.len() > 0;
+    for i in 0usize..auto.len() {
+        let candidate = auto[i];
+        assert candidate.family != options::TABLE;
+    }
+    let chosen = auto[0];
+    let before = chosen.score;
+    assert before.max_error > 0;
+    config.family = options::TABLE;
+    let mut explicit: Vec<search::Candidate> = vec_new();
+    let mut explicit_missing: Vec<usize> = vec_new();
+    search::run(&mut nodes,&mut terms,&rows,2,&labels,&config,&mut explicit,&mut explicit_missing)?;
+    assert explicit.len() == 1;
+    let table = explicit[0];
+    let score = table.score;
+    assert table.family == options::TABLE && score.exact == 20;
+    for i in 0usize..20 {
+        let y = models::predict(&nodes,&terms,table.root,&rows[2*i..2*i+2])?;
+        assert y == labels[i];
+    }
+    Some(())
+}
+
+#[test]
+fn a_table_reproduces_unrelated_rows_and_is_never_automatic() uses alloc {
+    assert unrelated() == Some(());
+}

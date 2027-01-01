@@ -1,0 +1,293 @@
+// What the command says about a function that it learned into an existing
+// module. What was measured on inputs and what the checker proved about the
+// published specification are separate results, here as in `learn.json`.
+//
+// Interface
+//   tried(d, list, contract, compared, source, proof, why)
+//                          add one attempt to the trace
+//   original(d, count)     the account of the examples of the original
+//   observed(d, chosen, candidates)   the account of selected observations
+//   add(d, root, a, e, fit, nodes, terms, choices, proof, f)   the report. None when a part cannot be written
+//   human(d, a, fit, nodes, terms, choices, proof, f)   the same for a reader
+//
+// An account is a table in `d`, or NONE for a declaration that has its own
+// examples already. It stays the caller's and is copied where it is shown.
+use cert_text::List;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::put_integer;
+use cert_value::put_text;
+use leval_table::Examples;
+use lex_observed::Fit;
+use lex_oracle::Usage;
+use lexisting_draft::Asked;
+use lexisting_proof::Proof;
+use models::Node;
+use models::Score;
+use models::Term;
+use search::Candidate;
+
+const ALL: [u8; 33] = b"every input of the declared types";
+
+// Everything that the report is about. `e` has the training rows and then
+// the rows held back, or the rows of the table in their own order.
+pub struct Facts {
+    pub target: Vec<u8>,
+    pub budget: BigInt,
+    pub accurate: bool,
+    // The digest of the table file.
+    pub digest: Vec<u8>,
+    // `sha256:` and the digest of what the original executes.
+    pub model: Vec<u8>,
+    pub input: Vec<u8>,
+    pub output: Vec<u8>,
+    pub review: Vec<u8>,
+    // The name of the sampling, and the queries of a teacher.
+    pub sampling: Vec<u8>,
+    pub exhaustive: bool,
+    pub usage: Usage,
+    pub boundary: usize,
+    pub exhausted: bool,
+    // The attempt that passed.
+    pub contract: Vec<u8>,
+    pub account: usize,
+    pub compared: bool,
+    pub proved: bool,
+    pub comparison: Vec<u8>,
+    pub attempts: usize,
+}
+
+fn absent(d: &mut Doc, parent: usize, key: &[u8]) uses alloc {
+    let value = cert_value::null(&mut d);
+    cert_value::set(&mut d,parent,&key,value);
+}
+
+fn words(d: &mut Doc, parent: usize, key: &[u8], text: &[u8]) uses alloc {
+    let value = cert_value::string(&mut d,&text);
+    cert_value::set(&mut d,parent,&key,value);
+}
+
+fn flag(d: &mut Doc, parent: usize, key: &[u8], value: bool) uses alloc {
+    let made = cert_value::boolean(&mut d,value);
+    cert_value::set(&mut d,parent,&key,made);
+}
+
+fn twin(d: &mut Doc, n: usize) -> usize uses alloc {
+    let mut apart = cert_value::new();
+    let one = cert_value::graft(&mut apart,&d,n);
+    cert_value::graft(&mut d,&apart,one)
+}
+
+// ---- The trace ------------------------------------------------------------------
+
+pub fn tried(d: &mut Doc, list: usize, contract: &[u8], compared: bool, account: usize, x: &Proof, why: &[u8]) uses alloc {
+    let row = cert_value::table(&mut d);
+    put_text(&mut d,row,b"contract",&contract);
+    cert_value::put_flag(&mut d,row,b"comparison",compared);
+    if account == NONE { absent(&mut d,row,b"examples"); }
+    else { let source = cert_value::text(&d,find(&d,account,b"source")); put_text(&mut d,row,b"examples",&source); }
+    if why.len() > 0 { put_text(&mut d,row,b"rejected",&why); }
+    else {
+        put_integer(&mut d,row,b"obligations",x.obligations as i64);
+        put_integer(&mut d,row,b"proved",x.proved as i64);
+    }
+    cert_value::push(&mut d,list,row);
+}
+
+pub fn original(d: &mut Doc, count: usize) -> usize uses alloc {
+    let out = cert_value::table(&mut d);
+    put_text(&mut d,out,b"source",b"original");
+    put_integer(&mut d,out,b"candidates",count as i64);
+    put_integer(&mut d,out,b"kept",count as i64);
+    put_integer(&mut d,out,b"derived_from_formula",0);
+    let _open = cert_value::put_array(&mut d,out,b"not_proved");
+    out
+}
+
+pub fn observed(d: &mut Doc, chosen: &lex_select::Selection, candidates: usize) -> usize uses alloc {
+    let holder = cert_value::table(&mut d);
+    lex_select::report(&mut d,holder,&chosen,candidates);
+    find(&d,holder,b"examples")
+}
+
+// ---- learn.json --------------------------------------------------------------------
+
+fn types(d: &mut Doc, root: usize, key: &[u8], list: &[u64]) uses alloc {
+    let out = cert_value::put_array(&mut d,root,&key);
+    for i in 0usize..list.len() { let name = leval_types::name(list[i]); cert_value::push_text(&mut d,out,&name); }
+}
+
+// Every output has its own type and its own place in the result.
+fn heads(d: &mut Doc, root: usize, a: &Asked, e: &Examples, nodes: &[Node], terms: &[Term], choices: &[Candidate]) -> Option<()> uses alloc {
+    lex_heads::add(&mut d,root,&e,&nodes,&terms,&choices)?;
+    let places = lexisting_tree::below(&a.layout.outputs,b"result");
+    let list = find(&d,root,b"models");
+    for k in 0usize..a.layout.outputs.types.len() {
+        let head = cert_value::nth(&d,list,k);
+        let ty = leval_types::name(a.layout.outputs.types[k]);
+        let place = cert_text::entry(&places,k);
+        words(&mut d,head,b"type",&ty);
+        words(&mut d,head,b"output",&place);
+    }
+    Some(())
+}
+
+fn measured(d: &mut Doc, root: usize, a: &Asked, e: &Examples, fit: &Fit, f: &Facts) -> Option<()> uses alloc {
+    lex_empirical::add(&mut d,root,&e,&fit)?;
+    let out = find(&d,root,b"empirical");
+    words(&mut d,out,b"sampling",&f.sampling);
+    flag(&mut d,out,b"exhaustive",f.exhaustive);
+    if a.origin.len() == 0 { return Some(()); }
+    put_integer(&mut d,out,b"teacher_calls",f.usage.calls as i64);
+    put_integer(&mut d,out,b"teacher_steps",f.usage.steps as i64);
+    put_integer(&mut d,out,b"precondition_skips",f.usage.skipped as i64);
+    put_integer(&mut d,out,b"boundary_queries",f.boundary as i64);
+    cert_value::put_flag(&mut d,out,b"boundary_budget_exhausted",f.exhausted);
+    Some(())
+}
+
+fn scope(a: &Asked) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(&ALL);
+    if cert_text::entries(&a.declared.preconditions) > 0 { put(&mut out,b" that satisfies requires"); }
+    out
+}
+
+fn status(a: &Asked, f: &Facts) -> Vec<u8> uses alloc {
+    if f.proved { return cert_text::copy(b"proved for every output coordinate from both contracts"); }
+    if f.compared { return cert_text::copy(b"not established, the original function's own contract is not proved"); }
+    if a.origin.len() > 0 && cert_text::entries(&a.declared.postconditions) == 0 {
+        return cert_text::copy(b"not established, the original function has no postcondition");
+    }
+    cert_text::copy(b"not established")
+}
+
+fn established(d: &mut Doc, root: usize, a: &Asked, x: &Proof, f: &Facts) -> Option<()> uses alloc {
+    let out = cert_value::put_table(&mut d,root,b"formally_established");
+    put_text(&mut d,out,b"contract",&f.contract);
+    let where_it_holds = scope(&a);
+    put_text(&mut d,out,b"scope",&where_it_holds);
+    lexisting_proof::report(&mut d,out,&x);
+    if f.account == NONE { absent(&mut d,out,b"examples"); }
+    else { let own = twin(&mut d,f.account); cert_value::member(&mut d,out,b"examples",own); }
+    let why = status(&a,&f);
+    put_text(&mut d,out,b"error_bound_status",&why);
+    if !f.proved {
+        absent(&mut d,out,b"error_bound");
+        absent(&mut d,out,b"error_bound_item");
+        return Some(());
+    }
+    let bound = lex_formula::literal(a.bound,b"")?;
+    put_text(&mut d,out,b"error_bound",&bound);
+    let item = cert_text::fill(b"{}::{}",&a.module,&f.comparison,b"");
+    put_text(&mut d,out,b"error_bound_item",&item);
+    Some(())
+}
+
+pub fn add(d: &mut Doc, root: usize, a: &Asked, e: &Examples, fit: &Fit, nodes: &[Node], terms: &[Term], choices: &[Candidate], x: &Proof, f: &Facts) -> Option<()> uses alloc {
+    if !cert_digest::is_digest(&f.input) || !cert_digest::is_digest(&f.output) || !cert_digest::is_digest(&f.review) { return None; }
+    put_text(&mut d,root,b"schema",b"makoto.learn.exact.v1");
+    if a.origin.len() > 0 { put_text(&mut d,root,b"item",&a.origin); } else { absent(&mut d,root,b"item"); }
+    put_text(&mut d,root,b"as",&f.target);
+    types(&mut d,root,b"input_types",&a.layout.inputs.types);
+    types(&mut d,root,b"output_types",&a.layout.outputs.types);
+    let budget = lex_formula::literal(f.budget,b"")?;
+    put_text(&mut d,root,b"max_error",&budget);
+    if f.accurate { put_text(&mut d,root,b"optimize",b"accuracy"); } else { put_text(&mut d,root,b"optimize",b"size"); }
+    heads(&mut d,root,&a,&e,&nodes,&terms,&choices)?;
+    measured(&mut d,root,&a,&e,&fit,&f)?;
+    established(&mut d,root,&a,&x,&f)?;
+    let attempts = twin(&mut d,f.attempts);
+    cert_value::member(&mut d,root,b"attempts",attempts);
+    put_text(&mut d,root,b"input_sources",&f.input);
+    put_text(&mut d,root,b"output_sources",&f.output);
+    put_text(&mut d,root,b"review_digest",&f.review);
+    if a.origin.len() > 0 { put_text(&mut d,root,b"teacher_model",&f.model); }
+    else { put_text(&mut d,root,b"examples_digest",&f.digest); }
+    Some(())
+}
+
+// ---- For a reader ---------------------------------------------------------------------
+
+fn count(out: &mut Vec<u8>, n: usize) uses alloc { cert_text::number(&mut out,n as u64); }
+
+fn line(out: &mut Vec<u8>, label: &[u8], n: usize, s: Score) -> Option<()> uses alloc {
+    let most = lex_formula::literal(s.max_error,b"")?;
+    let total = lex_formula::literal(s.total_error,b"")?;
+    put(&mut out,&label);
+    count(&mut out,s.exact);
+    put(&mut out,b" of ");
+    count(&mut out,n);
+    let rest = cert_text::fill(b" inputs exact, maximum error {}, total error {}.\n",&most,&total,b"");
+    put(&mut out,&rest);
+    Some(())
+}
+
+fn proofs(out: &mut Vec<u8>, a: &Asked, x: &Proof, f: &Facts) uses alloc {
+    let mut all: Vec<u8> = vec_new();
+    count(&mut all,x.obligations);
+    let mut text: Vec<u8> = vec_new();
+    if x.profile.len() == 0 { put(&mut text,b"The package's own proof profile checked the contract. Run kamotsu prove to list its obligations.\n"); }
+    else if a.existing {
+        let own = cert_text::fill(b"Proved the declared contract of {} ({} obligations). It does not state the generated formula.\n",&f.target,&all,b"");
+        put(&mut text,&own);
+    } else if lexisting_proof::complete(&x) {
+        let place = scope(&a);
+        let own = cert_text::fill(b"Proved for {}: the result equals the generated formula ({} obligations).\n",&place,&all,b"");
+        put(&mut text,&own);
+    } else {
+        let mut some: Vec<u8> = vec_new();
+        count(&mut some,x.proved);
+        let own = cert_text::fill(b"Proof: {} of {} obligations accepted, so the contract is not established yet.\n",&some,&all,b"");
+        put(&mut text,&own);
+    }
+    put(&mut out,&text);
+}
+
+fn examples(out: &mut Vec<u8>, d: &Doc, account: usize) uses alloc {
+    if account == NONE { return; }
+    put(&mut out,b"Contract examples: kept ");
+    count(&mut out,cert_value::value(&d,find(&d,account,b"kept")) as usize);
+    put(&mut out,b" of ");
+    count(&mut out,cert_value::value(&d,find(&d,account,b"candidates")) as usize);
+    put(&mut out,b" candidates from ");
+    if cert_value::text_is(&d,find(&d,account,b"source"),b"original") { put(&mut out,b"the original contract"); } else { put(&mut out,b"observations"); }
+    let failed = cert_value::size(&d,find(&d,account,b"not_proved"));
+    if failed > 0 { put(&mut out,b", "); count(&mut out,failed); put(&mut out,b" did not prove"); }
+    put(&mut out,b".\n");
+}
+
+fn bound(out: &mut Vec<u8>, a: &Asked, f: &Facts) -> Option<()> uses alloc {
+    if a.origin.len() == 0 { return Some(()); }
+    if f.proved {
+        let digits = lex_formula::literal(a.bound,b"")?;
+        let own = cert_text::fill(b"Proved error bound against {}: {}.\n",&a.origin,&digits,b"");
+        put(&mut out,&own);
+        return Some(());
+    }
+    let own = cert_text::fill(b"Error bound against {}: not established. The errors above are measurements.",&a.origin,b"",b"");
+    put(&mut out,&own);
+    if cert_text::entries(&a.declared.postconditions) == 0 { put(&mut out,b" A proof needs an `ensures` clause that states its result."); }
+    put(&mut out,b"\n");
+    Some(())
+}
+
+pub fn human(d: &Doc, a: &Asked, fit: &Fit, nodes: &[Node], terms: &[Term], choices: &[Candidate], x: &Proof, f: &Facts) -> Option<Vec<u8>> uses alloc {
+    let largest = choices[lex_miss::worst(&choices)];
+    let kind = lex_miss::describe_kind(&nodes,&terms,&largest);
+    let mut out: Vec<u8> = vec_new();
+    if a.origin.len() > 0 { put(&mut out,&a.origin); } else { put(&mut out,b"examples"); }
+    let first = cert_text::fill(b" → {} using {}\n",&f.target,&kind,b"");
+    put(&mut out,&first);
+    if f.exhaustive { line(&mut out,b"All inputs: ",fit.train.len(),fit.training)?; }
+    else {
+        line(&mut out,b"Training: ",fit.train.len(),fit.training)?;
+        if fit.held.len() == 0 { put(&mut out,b"Holdout: none, there are too few observations to set any aside.\n"); }
+        else { line(&mut out,b"Holdout: ",fit.held.len(),fit.holdout)?; }
+    }
+    proofs(&mut out,&a,&x,&f);
+    examples(&mut out,&d,f.account);
+    bound(&mut out,&a,&f)?;
+    Some(out)
+}

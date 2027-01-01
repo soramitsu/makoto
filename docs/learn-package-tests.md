@@ -1,6 +1,6 @@
 # Learn package test coverage
 
-All 194 distinct tests across 29 files remain open. Each entry identifies at least one missing check. Links point to partial Makoto coverage. Keep the original test until the replacement covers every assertion, including those in shared helpers.
+187 of 194 distinct tests across 29 files remain open. The seven standalone table tests were removed from `learn/exact.rs` after the [installed driver check](../toolchain/learn/exact/standalone-check.sh) passed with the complete Makoto Kamotsu and [independent fixtures](../toolchain/learn/exact/lex_inputs_test.mkt). The remaining eight tests in that file still use its shared helpers.
 
 The shared `report` helper in `crates/kamotsu/tests/learn.rs` requires a `makoto.learn.v1` report with the selected names and a positive proof obligation count. The exact and minimization suites have their own report checks. The loop refinement tests also call the prover directly.
 
@@ -75,16 +75,16 @@ The [evaluation](../toolchain/learn/evaluate/check.sh), [package review](../tool
 - `an_unbounded_affine_function_is_learned_proved_and_evaluated` → OPEN — Fit and prove the slope `2^900 + 17` and subtraction of `2^4096 − 3`, run native tests, evaluate the saved model and reject output reuse.
 - `hidden_boundaries_near_two_to_the_500_are_located_exactly` → OPEN — Recover both piecewise cuts near 2^500 and verify adjacent values and exact cut metadata in the saved package.
 - `records_arrays_and_mixed_widths_keep_their_layout` → OPEN — Preserve BigInt arrays, mixed-width records and Boolean branches through exact fitting, native tests and comparison.
-- `labeled_examples_keep_quoted_and_bare_numbers_exact` → OPEN — Fit quoted and bare integers, prove the model, run native tests and a release build, then evaluate both input forms of `2^5000 + 1`.
-- `an_unnamed_table_needs_no_module_in_the_current_package` → OPEN — Generate an unnamed mixed-width model outside the current module list, count proved examples and reject an absent named module.
-- `unproved_contract_examples_are_named_and_publish_nothing` → OPEN — Require either complete proof or a diagnostic naming the open example obligations among 11 candidates with no output.
-- `malformed_tables_publish_nothing` → OPEN — Reject all eleven malformed exact tables with specific diagnostics, including typed overflow and conflicting duplicate rows.
-- `noisy_examples_report_the_reachable_error_before_publishing` → OPEN — Report attainable error, retry with that budget and distinguish training and holdout error from a formal bound.
-- `predictions_outside_the_result_type_are_clamped_by_the_contract` → OPEN — Prove the clamping contract and evaluate four boundary inputs through the saved model.
-- `preconditions_are_respected_and_failures_are_errors` → OPEN — Propagate requires clauses, count skipped inputs, reject bad calls and exhaust the bounded 21-point residue domain.
+- `labeled_examples_keep_quoted_and_bare_numbers_exact` → [Standalone command](../toolchain/learn/exact/standalone-check.sh) — Fit all twelve alternating bare and quoted rows. Check the slope, intercept, split and null bound, then prove, run native tests, build an unreviewed release and evaluate both spellings of `2^5000 + 1`.
+- `an_unnamed_table_needs_no_module_in_the_current_package` → [Standalone command](../toolchain/learn/exact/standalone-check.sh) — Fit ten `u128` and `i128` boundary pairs inside a package without `model`. Check the training and holdout errors, counts of retained examples, a second small table, unchanged sources and refusal of the explicit name.
+- `unproved_contract_examples_are_named_and_publish_nothing` → [Standalone command](../toolchain/learn/exact/standalone-check.sh) — Generate the original twelve rows and two 300-bit outputs. Require a proved report on success or all four diagnostic fragments and no output package on failure.
+- `malformed_tables_publish_nothing` → [Standalone command](../toolchain/learn/exact/standalone-check.sh) — Require status 1, `K0603`, the original diagnostic fragment and no destination on each of [eleven malformed tables](../toolchain/learn/exact/malformed-tables.txt).
+- `noisy_examples_report_the_reachable_error_before_publishing` → [Standalone command](../toolchain/learn/exact/standalone-check.sh) — Regenerate all sixty wide observations. Require no package before retry, use the suggested budget, check both measured errors and the null formal bound, and compare the saved and printed reports.
+- `predictions_outside_the_result_type_are_clamped_by_the_contract` → [Standalone command](../toolchain/learn/exact/standalone-check.sh) — Fit and prove `scale::up`, check `u64::MAX` in the contract and evaluate the four original inputs from `−2^300` through `2^9000`.
+- `preconditions_are_respected_and_failures_are_errors` → OPEN — [Teacher sampling](../toolchain/learn/exact/teacher-check.sh) checks skipped rows, nested failures and bounded enumeration. Still need the published BigUint contract, its evaluation refusals and the 21-point residue fit.
 - `comparisons_report_signed_and_absolute_errors` → OPEN — [`evaluate/check.sh`](../toolchain/learn/evaluate/check.sh) checks signed errors, totals and the missed budget. The report uses `makoto-evaluate/1`. The test requires `makoto.learn.evaluate.v1`.
 - `a_predeclared_target_keeps_its_contract` → OPEN — Preserve the declared target spec byte for byte, compare saved predictions and reject the default name when already taken.
-- `the_published_example_data_learns_and_compares` → OPEN — Fit `examples/learn-bigint/observations.json` with exact holdout and all obligations discharged.
+- `the_published_example_data_learns_and_compares` → [Standalone command](../toolchain/learn/exact/standalone-check.sh) — Fit the published `examples/learn-bigint/observations.json`, compare the record with `learn.json`, and require exact holdout predictions and positive proof counts with no open obligations.
 - `the_bigint_walkthrough_runs_as_written` → OPEN — Run every README shell block and match the displayed errors, call counts and resumed search totals.
 - `a_private_function_without_a_contract_can_be_measured` → OPEN — Combine private exact fitting, native tests, independent comparison and minimization, including precondition and sealed-target refusals.
 

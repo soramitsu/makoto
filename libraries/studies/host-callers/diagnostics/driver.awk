@@ -57,8 +57,8 @@ function load(path, from,    row, status, text, on, word) {
     return status == 0
 }
 
-# An accessor file can name a comparison in a contract that the checked
-# compiler does not accept, as "// Clause N TEXT", and an equal one that it does
+# An accessor file can name a clause of a contract that the checked compiler
+# does not accept, as "// Clause N TEXT", and an equivalent one that it does
 # accept, as "// Becomes TEXT" on the next line. The text has to occur exactly N
 # times in the module when its turn comes. Nothing else changes.
 function restate(name, text,    row, n, i, j, times, old, new, at, seen, left, done) {

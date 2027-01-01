@@ -9,7 +9,8 @@ case $mode in sources|compile|check) ;; *) exit 2 ;; esac
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 host=$here/../..
 mkdir -m 700 "$out"
-cp -R "$host/src" "$out/src"
+mkdir "$out/src"
+cp "$host/src/"*.mkt "$out/src/"
 frame() {
     sh "$host/input.sh" "$out/src" compiler statements expr storage scan modules symbols tokens number emit lex
 }

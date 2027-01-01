@@ -1,7 +1,7 @@
 #!/bin/sh
 # The transcript controls use synthetic observations. The scheduler of this
 # checkout then has to give the recorded observations. Supply --archive DIR
-# to exercise every file in a real five-file scheduler packet as well.
+# to exercise every file of a recorded packet as well.
 # COOPERATIVE_OBSERVER names a built observer. Without it the test builds one
 # with makoto-seed from MAKOTO_TOOLS or target/toolchain.
 set -eu
@@ -30,7 +30,7 @@ awk 'BEGIN {
     split("5000 2550 625 420 256 256 256", n)
     for (i=1; i<=7; i++) for (j=0; j<n[i]; j++) print substr("shapklr", i, 1), j
 }' >"$tmp/rows"
-cp "$tmp/rows" "$tmp/rust.txt"
+cp "$tmp/rows" "$tmp/makoto.txt"
 cp "$tmp/rows" "$tmp/lean.txt"
 "$bin" transcripts "$tmp" "$tmp" >"$tmp/result"
 echo "9363 observations Counter({'s': 5000, 'h': 2550, 'a': 625, 'p': 420, 'k': 256, 'l': 256, 'r': 256})" |
@@ -41,14 +41,14 @@ for k in s h a p k l r; do
 done
 for edit in '1d' '1s/^s/h/' '1s/^s/x/' '1s/ //'; do
     sed "$edit" "$tmp/rows" >"$tmp/lean.txt"
-    cp "$tmp/lean.txt" "$tmp/rust.txt"
+    cp "$tmp/lean.txt" "$tmp/makoto.txt"
     reject "$bin" transcripts "$tmp" "$tmp"
 done
 reject "$bin" transcripts "$tmp" "$tmp" extra
 echo 'Checked 9,363 observations, seven changed answers, four invalid pairs and an extra argument.'
 
-# These are the digests that the pinned report has for the program and for
-# the transcript of the Rust interpreter, which Lean also gave.
+# The record of December 2026 has these digests for the program and for the
+# transcript of the interpreter of that time. Lean gives the same transcript.
 compiler=${MAKOTO_TOOLS:-$root/target/toolchain}/makoto-seed
 if [ -z "${COOPERATIVE_OBSERVER:-}" ]; then
     test -x "$compiler" || { echo "missing Makoto compiler $compiler" >&2; exit 1; }
@@ -104,14 +104,32 @@ export S1_COOPERATIVE="$bin"
 launcher=$here/../../lean/audit/S1/cooperative_tasks.sh
 sh "$launcher" --archive "$2"
 cp -R "$2" "$tmp/packet"
-for name in report.json interpreter.json tasks.json rust.txt lean.txt; do
+refused() { reject sh "$launcher" --archive "$tmp/packet"; }
+restore() { cp "$2/$1" "$tmp/packet/$1"; }
+for name in report.json tasks.json makoto.txt lean.txt; do
     printf ' ' >>"$tmp/packet/$name"
-    reject sh "$launcher" --archive "$tmp/packet"
-    cp "$2/$name" "$tmp/packet/$name"
+    refused
+    restore "$name" "$2"
 done
+# Another verdict in both transcripts, with a report that has its digest.
+old=$(sum <"$2/lean.txt" | cut -c1-64)
+for name in makoto.txt lean.txt; do sed '1s/.$/7/' "$2/$name" >"$tmp/packet/$name"; done
+new=$(sum <"$tmp/packet/lean.txt" | cut -c1-64)
+test "$old" != "$new"
+sed "s/$old/$new/g" "$2/report.json" >"$tmp/packet/report.json"
+refused
+for name in report.json makoto.txt lean.txt; do restore "$name" "$2"; done
+# Another module of the observer, another proof source and another count.
+for change in 's/"toolchain\/interp\/int_sched.mkt":"./&0/' 's/"Tasks.lean":"./&0/' 's/"s":5000/"s":5001/' \
+        's/Audited 460/Audited 461/'; do
+    sed "$change" "$2/report.json" >"$tmp/packet/report.json"
+    if cmp -s "$2/report.json" "$tmp/packet/report.json"; then echo "No change for $change" >&2; exit 1; fi
+    refused
+done
+restore report.json "$2"
 touch "$tmp/packet/extra"
-reject sh "$launcher" --archive "$tmp/packet"
+refused
 mv "$tmp/packet/extra" "$tmp/extra"
 mv "$tmp/packet/tasks.json" "$tmp/tasks.json"
-reject sh "$launcher" --archive "$tmp/packet"
-echo 'Rejected all five changed files, a missing file and an extra file.'
+refused
+echo 'Rejected four changed files, a rewritten transcript, four changed reports, a missing file and an extra file.'

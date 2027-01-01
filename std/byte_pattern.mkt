@@ -46,12 +46,15 @@ fn member(c: u8, code: u8, delimiter: u8) -> bool {
     (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
 }
 
-// On mismatch return start. The first pass records no bytes, even if
-// a long captured prefix matches at many failed positions.
+// On mismatch end is start and advance is a safe shift for the next
+// candidate. The first pass records no captured bytes.
+struct Attempt { end: usize, advance: usize }
+
 fn attempt(text: &[u8], pattern: &[u8], start: usize, keep: bool,
-           fields: &mut Vec<Vec<u8>>) -> Option<usize> uses alloc {
+           fields: &mut Vec<Vec<u8>>) -> Option<Attempt> uses alloc {
     let mut i = 0usize;
     let mut p = start;
+    let mut advance = 0usize;
     while i < pattern.len()
         decreases pattern.len()-i
     {
@@ -71,8 +74,15 @@ fn attempt(text: &[u8], pattern: &[u8], start: usize, keep: bool,
                 {
                     p += 1;
                 }
+                // Only literals precede the first run. A shift shorter
+                // than its length either misses a literal or reaches the
+                // same run end and suffix. Even an empty first run must
+                // prevent a later run from determining the shift.
+                if advance == 0 {
+                    advance = if p > from { p-from } else { 1usize };
+                }
                 if code == 115 || code == 87 { continue; }
-                if from >= p || p > text.len() { return Some(start); }
+                if from >= p || p > text.len() { return Some(Attempt { end:start, advance:advance }); }
                 if keep {
                     let item = copy(&text[from..p])?;
                     let room = vec_try_reserve(&mut fields,1);
@@ -82,10 +92,10 @@ fn attempt(text: &[u8], pattern: &[u8], start: usize, keep: bool,
                 continue;
             }
         }
-        if p >= text.len() || text[p] != c { return Some(start); }
+        if p >= text.len() || text[p] != c { return Some(Attempt { end:start, advance:advance }); }
         p += 1;
     }
-    Some(p)
+    Some(Attempt { end:p, advance:advance })
 }
 
 pub fn search(text: &[u8], pattern: &[u8], offset: usize) -> Option<Hit> {
@@ -96,29 +106,16 @@ pub fn search(text: &[u8], pattern: &[u8], offset: usize) -> Option<Hit> {
         invariant offset <= start && start <= text.len()
         decreases text.len()-start
     {
-        let end = attempt(&text,&pattern,start,false,&mut fields)?;
+        let trial = attempt(&text,&pattern,start,false,&mut fields)?;
+        let end = trial.end;
         if start < end && end <= text.len() {
             let actual = attempt(&text,&pattern,start,true,&mut fields)?;
-            if end != actual { return None; }
+            if end != actual.end { return None; }
             return Some(Hit { start:start, end:end, captures:fields });
         }
-        // If a run leads the pattern, any shorter suffix of this run
-        // reaches the same failing next atom.
-        if pattern.len() >= 3 && pattern[0] == 64 && pattern[1] != 64 {
-            let limit = if pattern.len() > 3 { pattern[3] } else { 0u8 };
-            if member(text[start],pattern[1],limit) {
-                let before = start;
-                start += 1;
-                while start < text.len() && member(text[start],pattern[1],limit)
-                    invariant before < start && offset <= start && start <= text.len()
-                    decreases text.len()-start
-                {
-                    start += 1;
-                }
-                continue;
-            }
-        }
-        start += 1;
+        if trial.advance > 1 && trial.advance <= text.len()-start {
+            start += trial.advance;
+        } else { start += 1; }
     }
     Some(Hit { start:text.len(), end:text.len(), captures:fields })
 }
@@ -126,7 +123,8 @@ pub fn search(text: &[u8], pattern: &[u8], offset: usize) -> Option<Hit> {
 pub fn match_at(text: &[u8], pattern: &[u8], offset: usize) -> Option<Hit> {
     if offset >= text.len() || !valid(&pattern) { return None; }
     let mut fields: Vec<Vec<u8>> = vec_new();
-    let end = attempt(&text,&pattern,offset,true,&mut fields)?;
+    let trial = attempt(&text,&pattern,offset,true,&mut fields)?;
+    let end = trial.end;
     if end <= offset || end > text.len() { return None; }
     Some(Hit { start:offset, end:end, captures:fields })
 }
@@ -154,7 +152,8 @@ pub fn all(text: &[u8], pattern: &[u8]) -> Option<Vec<Hit>> {
 pub fn full_match(text: &[u8], pattern: &[u8]) -> Option<Vec<Vec<u8>>> {
     if text.len() == 0 || !valid(&pattern) { return None; }
     let mut fields: Vec<Vec<u8>> = vec_new();
-    let end = attempt(&text,&pattern,0,true,&mut fields)?;
+    let trial = attempt(&text,&pattern,0,true,&mut fields)?;
+    let end = trial.end;
     if end != text.len() || fields.len() > end { return None; }
     Some(fields)
 }

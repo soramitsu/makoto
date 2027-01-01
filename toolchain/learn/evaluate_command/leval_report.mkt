@@ -1,0 +1,200 @@
+// What `kamotsu learn --evaluate` says about its rows, as text and as the
+// record makoto.learn.evaluate.v1. All numbers are decimal strings there and
+// booleans stay booleans.
+//
+// Interface
+//   compare(expected, actual, width)     the errors of the learned results
+//   text(q)                              the lines for a reader
+//   record(q, d, t)                      put the report into a table
+use cert_text::put;
+use cert_value::Doc;
+use int_heap::V;
+use leval_cells::Cells;
+use leval_execute::put_row;
+
+/// A function and the package that it came from.
+pub struct Origin { pub item: Vec<u8>, pub sources: Vec<u8>, pub review: Vec<u8> }
+
+/// Errors as learned minus original.
+pub struct Score { pub signed: Cells, pub absolute: Cells, pub exact: Vec<u8>, pub hits: usize, pub most: Vec<u8>, pub total: Vec<u8> }
+
+fn parsed(h: &mut int_heap::Heap, c: &Cells, i: usize) -> V uses alloc {
+    match int_heap::parse(&mut h,int_heap::BIGINT,&c.text[leval_cells::start(&c,i)..leval_cells::end(&c,i)]) { Some(v) => { return v; }, None => {}, }
+    // Both sides are canonical numbers.
+    assert false;
+    int_heap::number(int_heap::BIGINT,0)
+}
+
+fn score() -> Score uses alloc {
+    Score { signed: leval_cells::cells(), absolute: leval_cells::cells(), exact: vec_new(), hits: 0, most: vec_new(), total: vec_new() }
+}
+
+pub fn compare(expected: &Cells, actual: &Cells, width: usize) -> Score uses alloc {
+    let mut s = score();
+    // Where the greatest error is among the coordinates.
+    let mut top = 0usize;
+    let mut h = int_heap::heap();
+    let mut sum = int_heap::number(int_heap::BIGINT,0);
+    let mut zero = true;
+    for i in 0usize..leval_cells::count(&expected) {
+        if i%width == 0 { zero = true; }
+        let y = parsed(&mut h,&expected,i);
+        let z = parsed(&mut h,&actual,i);
+        let e = int_heap::subtract(&mut h,int_heap::BIGINT,z,y);
+        let mut words: Vec<u8> = vec_new();
+        int_heap::put_int(&mut h,e,&mut words);
+        leval_cells::push(&mut s.signed,&words);
+        let below = words[0] == 45;
+        let start = if below { 1usize } else { 0usize };
+        let size = cert_text::copy(&words[start..words.len()]);
+        leval_cells::push(&mut s.absolute,&size);
+        if words[0] != 48 { zero = false; }
+        if i > 0 {
+            let most = leval_cells::digits(&s.absolute,top);
+            if leval_types::compare(&size,&most) > 0 { top = i; }
+        }
+        let more = if below { int_heap::subtract(&mut h,int_heap::BIGINT,sum,e) } else { int_heap::add(&mut h,int_heap::BIGINT,sum,e) };
+        int_heap::release(&mut h,sum);
+        int_heap::release(&mut h,e);
+        int_heap::release(&mut h,y);
+        int_heap::release(&mut h,z);
+        sum = more;
+        if i%width == width-1 {
+            cert_text::byte(&mut s.exact,if zero { 1u8 } else { 0u8 });
+            if zero { s.hits += 1; }
+        }
+    }
+    int_heap::put_int(&mut h,sum,&mut s.total);
+    let most = leval_cells::digits(&s.absolute,top);
+    put(&mut s.most,&most);
+    s
+}
+
+// One coordinate stands without brackets.
+fn put_shown(c: &Cells, types: &[u64], row: usize, out: &mut Vec<u8>) uses alloc {
+    if types.len() == 1 { leval_execute::put_value(&c,row,types[0],&mut out); return; }
+    put_row(&c,&types,row,&mut out);
+}
+
+fn plain(n: usize) -> Vec<u64> uses alloc {
+    let mut types: Vec<u64> = vec_new();
+    for i in 0usize..n { core_types::append(&mut types,leval_types::BIGINT); }
+    types
+}
+
+/// NAME(INPUT) = OUTPUT for every row.
+pub fn results(name: &[u8], f: &leval_execute::Function, rows: &Cells, answers: &Cells) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for row in 0usize..leval_cells::count(&rows)/f.inputs.len() {
+        put(&mut out,&name);
+        put(&mut out,b"(");
+        leval_execute::put_values(&rows,&f.inputs,row,&mut out);
+        put(&mut out,b") = ");
+        put_shown(&answers,&f.outputs,row,&mut out);
+        cert_text::byte(&mut out,10);
+    }
+    out
+}
+
+pub fn differences(f: &leval_execute::Function, rows: &Cells, expected: &Cells, actual: &Cells, s: &Score) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let errors = plain(f.outputs.len());
+    let n = leval_cells::count(&rows)/f.inputs.len();
+    for row in 0usize..n {
+        put(&mut out,b"input ");
+        put_shown(&rows,&f.inputs,row,&mut out);
+        put(&mut out,b"\n  original ");
+        put_shown(&expected,&f.outputs,row,&mut out);
+        put(&mut out,b"\n  learned  ");
+        put_shown(&actual,&f.outputs,row,&mut out);
+        put(&mut out,b"\n  error    ");
+        put_shown(&s.signed,&errors,row,&mut out);
+        cert_text::byte(&mut out,10);
+    }
+    cert_text::number(&mut out,s.hits as u64);
+    put(&mut out,b" of ");
+    cert_text::number(&mut out,n as u64);
+    let last = cert_text::fill(b" inputs exact, maximum error {}, total error {}.\n",&s.most,&s.total,b"");
+    put(&mut out,&last);
+    out
+}
+
+fn names(d: &mut Doc, t: usize, key: &[u8], types: &[u64]) uses alloc {
+    let list = cert_value::put_array(&mut d,t,&key);
+    for i in 0usize..types.len() { let name = leval_types::name(types[i]); cert_value::push_text(&mut d,list,&name); }
+}
+
+fn origin(d: &mut Doc, t: usize, key: &[u8], o: &Origin) uses alloc {
+    let one = cert_value::put_table(&mut d,t,&key);
+    cert_value::put_text(&mut d,one,b"item",&o.item);
+    cert_value::put_text(&mut d,one,b"sources",&o.sources);
+    if o.review.len() > 0 { cert_value::put_text(&mut d,one,b"review_digest",&o.review); }
+    else { let none = cert_value::null(&mut d); cert_value::member(&mut d,one,b"review_digest",none); }
+}
+
+fn values(d: &mut Doc, t: usize, key: &[u8], c: &Cells, types: &[u64], row: usize) uses alloc {
+    let list = cert_value::put_array(&mut d,t,&key);
+    for k in 0usize..types.len() {
+        let i = row*types.len()+k;
+        let start = leval_cells::start(&c,i);
+        if types[k] == leval_types::BOOL {
+            let flag = cert_value::boolean(&mut d,c.text[start] != 48);
+            cert_value::push(&mut d,list,flag);
+        } else { cert_value::push_text(&mut d,list,&c.text[start..leval_cells::end(&c,i)]); }
+    }
+}
+
+/// The report of one function. The table of the report is returned, and the
+/// rows of a comparison are added to it later.
+pub fn report(d: &mut Doc, t: usize, f: &leval_execute::Function, o: &Origin) -> usize uses alloc {
+    let one = cert_value::put_table(&mut d,t,b"report");
+    cert_value::put_text(&mut d,one,b"schema",b"makoto.learn.evaluate.v1");
+    origin(&mut d,one,b"original",&o);
+    names(&mut d,one,b"input_types",&f.inputs);
+    names(&mut d,one,b"output_types",&f.outputs);
+    one
+}
+
+pub fn add_results(d: &mut Doc, t: usize, f: &leval_execute::Function, rows: &Cells, answers: &Cells) uses alloc {
+    let list = cert_value::put_array(&mut d,t,b"rows");
+    for row in 0usize..leval_cells::count(&rows)/f.inputs.len() {
+        let one = cert_value::table(&mut d);
+        cert_value::push(&mut d,list,one);
+        values(&mut d,one,b"input",&rows,&f.inputs,row);
+        values(&mut d,one,b"output",&answers,&f.outputs,row);
+    }
+}
+
+pub fn add_differences(d: &mut Doc, t: usize, f: &leval_execute::Function, rows: &Cells, expected: &Cells, actual: &Cells, s: &Score, o: &Origin) uses alloc {
+    origin(&mut d,t,b"learned",&o);
+    let errors = plain(f.outputs.len());
+    let list = cert_value::put_array(&mut d,t,b"rows");
+    for row in 0usize..leval_cells::count(&rows)/f.inputs.len() {
+        let one = cert_value::table(&mut d);
+        cert_value::push(&mut d,list,one);
+        values(&mut d,one,b"input",&rows,&f.inputs,row);
+        values(&mut d,one,b"original",&expected,&f.outputs,row);
+        values(&mut d,one,b"learned",&actual,&f.outputs,row);
+        values(&mut d,one,b"signed_error",&s.signed,&errors,row);
+        values(&mut d,one,b"absolute_error",&s.absolute,&errors,row);
+        cert_value::put_flag(&mut d,one,b"exact",s.exact[row] == 1);
+    }
+}
+
+/// `limit` is empty without --max-error.
+pub fn add_summary(d: &mut Doc, t: usize, n: usize, s: &Score, limit: &[u8], met: bool) uses alloc {
+    let one = cert_value::put_table(&mut d,t,b"comparison");
+    cert_value::put_integer(&mut d,one,b"inputs",n as i64);
+    cert_value::put_integer(&mut d,one,b"exact",s.hits as i64);
+    cert_value::put_text(&mut d,one,b"max_error",&s.most);
+    cert_value::put_text(&mut d,one,b"total_error",&s.total);
+    if limit.len() > 0 {
+        cert_value::put_text(&mut d,one,b"limit",&limit);
+        cert_value::put_flag(&mut d,one,b"within_limit",met);
+        return;
+    }
+    let none = cert_value::null(&mut d);
+    cert_value::member(&mut d,one,b"limit",none);
+    let open = cert_value::null(&mut d);
+    cert_value::member(&mut d,one,b"within_limit",open);
+}

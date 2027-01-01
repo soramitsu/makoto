@@ -411,7 +411,7 @@ pub fn same_type(p: &Image, a: u64, b: u64) -> bool {
         let k = tag(&p,x);
         if k != tag(&p,y) { return false; }
         if k == TY_MATHMAP {
-            if !same_key(&p,x,y,256) { return false; }
+            if !same_key(&p,x,y,MAP_KEYS+1) { return false; }
             x = get(&p,payload(&p,x),MAPTY_1);
             y = get(&p,payload(&p,y),MAPTY_1);
             continue;
@@ -423,12 +423,16 @@ pub fn same_type(p: &Image, a: u64, b: u64) -> bool {
     true
 }
 
-// Keys nest, so they need recursion. Keys that nest deeper than the fuel
-// stop the program.
+// How deep the keys of Map types may nest in one another. The validator
+// refuses more, so that a comparison of admitted types is never cut.
+pub const MAP_KEYS: usize = 8192;
+
+// Keys nest, so they need recursion. Both functions are called where nothing
+// allocates, so there is no list for them.
 fn same_key(p: &Image, a: u64, b: u64, fuel: usize) -> bool
     decreases fuel
 {
-    assert fuel > 0;
+    if fuel == 0 { return false; }
     let mut x = ty_child(&p,a);
     let mut y = ty_child(&p,b);
     while x != y {
@@ -529,67 +533,108 @@ const SHORT: usize = 0;
 const QUALIFIED: usize = 1;
 const CANONICAL: usize = 2;
 
+// What is still to be written of a type, in rows of a form and two words: a
+// type by its tag and content, the end of an array type, or one byte. The
+// first word of a byte is 1 at the end of a tuple.
+const WHOLE: u64 = 0;
+const LENGTH: u64 = 1;
+const BYTE: u64 = 2;
+
+fn later(todo: &mut Vec<u64>, form: u64, a: u64, b: u64) uses alloc {
+    append(&mut todo,form);
+    append(&mut todo,a);
+    append(&mut todo,b);
+}
+
+fn is_in(list: &[u64], x: u64) -> bool {
+    for i in 0usize..list.len() { if list[i] == x { return true; } }
+    false
+}
+
+fn later_type(p: &Image, todo: &mut Vec<u64>, ty: u64) uses alloc { later(&mut todo,WHOLE,tag(&p,ty),payload(&p,ty)); }
+
 // A type is given by its tag and content, so that a type the program does
-// not contain can be shown without building it.
-fn write_type(p: &Image, k: u64, at: u64, form: usize, out: &mut Vec<u8>, fuel: usize) uses alloc
-    decreases fuel
-{
-    assert fuel > 0;
-    if k == TY_INT { int_name(at,&mut out); return; }
-    if k >= TY_STRUCT && k <= TY_REFINED {
-        if at >= type_count(&p) as u64 {
-            put(&mut out,b"?type#");
-            put_number(at,&mut out);
-            return;
+// not contain can be shown without building it. Types nest without a bound,
+// so the parts go to a list and the last row is the next one. A tuple that
+// contains itself has no such text. It is written once and then by its name.
+fn write_type(p: &Image, kind: u64, content: u64, form: usize, out: &mut Vec<u8>) uses alloc {
+    let mut todo: Vec<u64> = vec_new();
+    let mut around: Vec<u64> = vec_new();
+    later(&mut todo,WHOLE,kind,content);
+    while todo.len() > 0 {
+        let n = todo.len();
+        let at = vec_remove(&mut todo,n-1);
+        let k = vec_remove(&mut todo,n-2);
+        let row = vec_remove(&mut todo,n-3);
+        if row == BYTE {
+            append_byte(&mut out,at as u8);
+            if k == 1 { let inner = around.len()-1; let ended = vec_remove(&mut around,inner); }
+            continue;
         }
-        let def = type_def(&p,at);
-        let body = payload(&p,def);
-        if form == CANONICAL && tag(&p,def) == TYPEDEF_STRUCT && get(&p,body,STRUCTDEF_ORIGIN) == TYPEORIGIN_TUPLE+1 {
-            put(&mut out,b"(");
-            let fields = get(&p,body,STRUCTDEF_FIELDS);
-            for i in 0usize..len(&p,fields) {
-                if i > 0 { put(&mut out,b","); }
-                write_type(&p,tag(&p,get(&p,item(&p,fields,i),FIELDDEF_TY)),payload(&p,get(&p,item(&p,fields,i),FIELDDEF_TY)),form,&mut out,fuel-1);
+        if row == LENGTH {
+            if form == CANONICAL { put(&mut out,b";"); } else { put(&mut out,b"; "); }
+            put_number(get(&p,at,ARRAYTY_1),&mut out);
+            put(&mut out,b"]");
+            continue;
+        }
+        if k == TY_INT { int_name(at,&mut out); continue; }
+        if k >= TY_STRUCT && k <= TY_REFINED {
+            if at >= type_count(&p) as u64 {
+                put(&mut out,b"?type#");
+                put_number(at,&mut out);
+                continue;
             }
-            put(&mut out,b")");
-            return;
+            let def = type_def(&p,at);
+            let body = payload(&p,def);
+            if form == CANONICAL && tag(&p,def) == TYPEDEF_STRUCT && get(&p,body,STRUCTDEF_ORIGIN) == TYPEORIGIN_TUPLE+1 && !is_in(&around,at) {
+                put(&mut out,b"(");
+                append(&mut around,at);
+                later(&mut todo,BYTE,1,41);
+                let fields = get(&p,body,STRUCTDEF_FIELDS);
+                let mut left = len(&p,fields);
+                while left > 0 {
+                    left -= 1;
+                    later_type(&p,&mut todo,get(&p,item(&p,fields,left),FIELDDEF_TY));
+                    if left > 0 { later(&mut todo,BYTE,0,44); }
+                }
+                continue;
+            }
+            let name = type_name(&p,at);
+            if form == SHORT { put_text(&p,get(&p,name,QNAME_NAME),&mut out); } else { put_name(&p,name,&mut out); }
+            continue;
         }
-        let name = type_name(&p,at);
-        if form == SHORT { put_text(&p,get(&p,name,QNAME_NAME),&mut out); } else { put_name(&p,name,&mut out); }
-        return;
+        heads(&mut out,k);
+        if k == TY_UNIT || k == TY_BOOL || k == TY_MATHINT || k == TY_MATHNAT || k == TY_BIGINT || k == TY_BIGUINT { continue; }
+        if k == TY_ARRAY {
+            later(&mut todo,LENGTH,0,at);
+            later_type(&p,&mut todo,get(&p,at,0));
+            continue;
+        }
+        later(&mut todo,BYTE,0,if k == TY_SLICE { 93u64 } else { 62u64 });
+        if k != TY_MATHMAP { later_type(&p,&mut todo,at); continue; }
+        later_type(&p,&mut todo,get(&p,at,MAPTY_1));
+        if form != CANONICAL { later(&mut todo,BYTE,0,32); }
+        later(&mut todo,BYTE,0,44);
+        later_type(&p,&mut todo,get(&p,at,0));
     }
-    heads(&mut out,k);
-    if k == TY_UNIT || k == TY_BOOL || k == TY_MATHINT || k == TY_MATHNAT || k == TY_BIGINT || k == TY_BIGUINT { return; }
-    let pair = k == TY_ARRAY || k == TY_MATHMAP;
-    let inner = if pair { get(&p,at,0) } else { at };
-    write_type(&p,tag(&p,inner),payload(&p,inner),form,&mut out,fuel-1);
-    if k == TY_ARRAY {
-        if form == CANONICAL { put(&mut out,b";"); } else { put(&mut out,b"; "); }
-        put_number(get(&p,at,ARRAYTY_1),&mut out);
-    }
-    if k == TY_MATHMAP {
-        if form == CANONICAL { put(&mut out,b","); } else { put(&mut out,b", "); }
-        write_type(&p,tag(&p,get(&p,at,MAPTY_1)),payload(&p,get(&p,at,MAPTY_1)),form,&mut out,fuel-1);
-    }
-    if k == TY_ARRAY || k == TY_SLICE { put(&mut out,b"]"); } else { put(&mut out,b">"); }
 }
 
 // The text of diagnostics: definitions by their short names.
-pub fn display(p: &Image, ty: u64, out: &mut Vec<u8>) uses alloc { write_type(&p,tag(&p,ty),payload(&p,ty),SHORT,&mut out,1024); }
+pub fn display(p: &Image, ty: u64, out: &mut Vec<u8>) uses alloc { write_type(&p,tag(&p,ty),payload(&p,ty),SHORT,&mut out); }
 
 // The text of the printer: definitions as module::Name.
 pub fn display_qualified(p: &Image, ty: u64, out: &mut Vec<u8>) uses alloc {
-    write_type(&p,tag(&p,ty),payload(&p,ty),QUALIFIED,&mut out,1024);
+    write_type(&p,tag(&p,ty),payload(&p,ty),QUALIFIED,&mut out);
 }
 
 // The same for a type given by its tag and content.
 pub fn display_form(p: &Image, kind: u64, at: u64, out: &mut Vec<u8>) uses alloc {
-    write_type(&p,kind,at,QUALIFIED,&mut out,1024);
+    write_type(&p,kind,at,QUALIFIED,&mut out);
 }
 
 // The text used inside instance names: no spaces, tuples as (A,B).
 pub fn canonical_type(p: &Image, ty: u64, out: &mut Vec<u8>) uses alloc {
-    write_type(&p,tag(&p,ty),payload(&p,ty),CANONICAL,&mut out,1024);
+    write_type(&p,tag(&p,ty),payload(&p,ty),CANONICAL,&mut out);
 }
 
 // ---- Definitions -----------------------------------------------------------

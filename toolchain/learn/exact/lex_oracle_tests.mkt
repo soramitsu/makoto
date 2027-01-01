@@ -1,0 +1,213 @@
+// Assemble independent Core fixtures and exercise the package interpreter.
+use image::Image;
+use lex_oracle::key;
+use lex_oracle::label;
+use lex_oracle::start;
+use std::bytes::equal;
+
+pub fn program(source: &[u8]) -> Option<Image> uses alloc {
+    // Keep the five intrinsic functions required by Core admission.
+    let mut text = cert_text::copy(b"(package study)");
+    cert_text::put(&mut text,&source);
+    let mut a = val_asm::parse(&text)?;
+    if !val_asm::assemble(&mut a) { return None; }
+    let schema = image::schema()?;
+    let ty = wire::named(&schema,b"Program")?;
+    image::decode(&schema,ty,&a.out)
+}
+
+fn repeated() -> Option<()> uses alloc,io {
+    let p = program(b"(fn m::f ((x u8) (y u8)) (Array u8 2) (requires (> (lift x) 0)) (temp a (Array u8 2)) (do (let a (array y x)) (return a)))")?;
+    let mut problem: Vec<u8> = vec_new();
+    let mut o = start(&p,b"m::f",16,8,&mut problem)?;
+    let mut labels: Vec<BigInt> = vec_new();
+    let a: [BigInt;2] = [1,23];
+    let b: [BigInt;2] = [12,3];
+    let skip: [BigInt;2] = [0,4];
+    assert o.last == usize::MAX && key(&o,&a) == None;
+    assert label(&mut o,&p,&a,&mut labels,&mut problem) == Some(true);
+    assert o.last == 0 && key(&o,&a) == Some(0usize) && key(&o,&b) == None;
+    assert label(&mut o,&p,&skip,&mut labels,&mut problem) == Some(false);
+    assert label(&mut o,&p,&b,&mut labels,&mut problem) == Some(true);
+    assert labels.len() == 4 && labels[0] == 23 && labels[1] == 1 && labels[2] == 3 && labels[3] == 12;
+    assert o.usage.calls == 3 && o.usage.skipped == 1 && o.usage.steps == 6;
+    // Exercise lookup across two resizes and a change of the current row.
+    for i in 3usize..23 {
+        let x: [BigInt;2] = [i as BigInt,7];
+        assert label(&mut o,&p,&x,&mut labels,&mut problem) == Some(true);
+        assert o.last == i && key(&o,&x) == Some(i);
+    }
+    assert key(&o,&skip) == Some(1usize) && key(&o,&b) == Some(2usize);
+    assert label(&mut o,&p,&skip,&mut labels,&mut problem) == Some(false);
+    assert o.last == 1;
+    assert label(&mut o,&p,&a,&mut labels,&mut problem) == Some(true);
+    assert o.last == 0;
+    assert labels.len() == 46 && labels[44] == 23 && labels[45] == 1;
+    assert o.usage.calls == 23 && o.usage.skipped == 1 && o.usage.steps == 46;
+    assert problem.len() == 0;
+    Some(())
+}
+
+#[test]
+fn private_teacher_caches_labels_and_skips_in_first_seen_order() uses alloc,io {
+    assert repeated() == Some(());
+}
+
+fn wide() -> Option<()> uses alloc,io {
+    // Without a precondition, the legacy oracle observes the executable
+    // even when it does not meet its own postcondition.
+    let p = program(b"(fn m::f ((x BigInt)) BigInt (ensures false) (do (return x)))")?;
+    let mut problem: Vec<u8> = vec_new();
+    let mut o = start(&p,b"m::f",16,8,&mut problem)?;
+    let mut labels: Vec<BigInt> = vec_new();
+    let a: [BigInt;1] = [(1BigInt << 200)+1];
+    let b: [BigInt;1] = [-(1BigInt << 200)];
+    assert label(&mut o,&p,&a,&mut labels,&mut problem) == Some(true);
+    assert label(&mut o,&p,&b,&mut labels,&mut problem) == Some(true);
+    assert label(&mut o,&p,&a,&mut labels,&mut problem) == Some(true);
+    assert labels.len() == 3 && labels[0] == a[0] && labels[1] == b[0] && labels[2] == a[0];
+    assert o.usage.calls == 2 && o.usage.steps == 2 && o.usage.skipped == 0;
+    Some(())
+}
+
+#[test]
+fn arbitrary_precision_arguments_and_answers_survive_reuse() uses alloc,io {
+    assert wide() == Some(());
+}
+
+fn failure(source: &[u8], x: BigInt, wanted: &[u8]) -> Option<()> uses alloc,io {
+    let p = program(&source)?;
+    let mut problem: Vec<u8> = vec_new();
+    let mut o = start(&p,b"m::f",16,8,&mut problem)?;
+    let row: [BigInt;1] = [x];
+    let mut labels: Vec<BigInt> = vec_new();
+    assert label(&mut o,&p,&row,&mut labels,&mut problem) == None;
+    assert key(&o,&row) == None && labels.len() == 0;
+    assert o.usage.calls == 1 && o.usage.steps > 0 && o.usage.skipped == 0;
+    if !equal(&problem,&wanted) { eprint_bytes(&problem); return None; }
+    Some(())
+}
+
+#[test]
+fn an_undecidable_precondition_takes_priority_over_a_failed_check() uses alloc,io {
+    assert failure(b"(fn m::f ((x bool)) bool (requires (forall ((k$0 int)) (== k$0 k$0))) (ensures false) (do (return x)))",
+                   1,b"m::f failed at input [true]: cannot decide m::f#entry.precondition.1") == Some(());
+}
+
+fn excluded() -> Option<()> uses alloc,io {
+    // The second entry clause excludes 255 even though the first one is
+    // undecidable and running the body on that input would overflow.
+    let p = program(b"(fn m::f ((x u8)) u8 (requires (forall ((k$0 int)) (== k$0 k$0))) (requires (< (lift x) 255)) (temp y u8) (do (let y (+ x 1u8)) (return y)))")?;
+    let mut problem: Vec<u8> = vec_new();
+    let mut o = start(&p,b"m::f",16,8,&mut problem)?;
+    let mut labels: Vec<BigInt> = vec_new();
+    let x: [BigInt;1] = [255];
+    assert label(&mut o,&p,&x,&mut labels,&mut problem) == Some(false);
+    assert o.usage.calls == 1 && o.usage.skipped == 1 && labels.len() == 0 && problem.len() == 0;
+    Some(())
+}
+
+#[test]
+fn a_false_entry_clause_excludes_the_row_before_other_diagnostics() uses alloc,io {
+    assert excluded() == Some(());
+}
+
+#[test]
+fn a_resource_limit_reports_the_input_and_the_available_restrictions() uses alloc,io {
+    assert failure(b"(fn m::f ((x u32)) u32 (decreases (lift x)) (temp done bool) (temp n u32) (temp y u32) (do (let done (== x 0u32)) (if done ((return x)) ()) (let n (- x 1u32)) (call y m::f (n)) (return y)))",
+                   2001,b"m::f failed at input [2001]: resource limit: call depth above 2000. Restrict the inputs with --bounds or --inputs") == Some(());
+}
+
+#[test]
+fn a_callee_precondition_is_not_a_skip() uses alloc,io {
+    assert failure(b"(fn m::g ((x u8)) u8 (requires false) (do (return x)))(fn m::f ((x u8)) u8 (requires true) (temp y u8) (do (call y m::g (x)) (return y)))",
+                   9,b"m::f failed at input [9]: m::f#s0.precondition.1 does not hold") == Some(());
+}
+
+#[test]
+fn postconditions_and_overflow_report_the_exact_core_site() uses alloc,io {
+    assert failure(b"(fn m::f ((x u8)) u8 (requires true) (ensures false) (do (return x)))",
+                   7,b"m::f failed at input [7]: m::f#s0.postcondition.1 does not hold") == Some(());
+    assert failure(b"(fn m::f ((x u8)) u8 (temp y u8) (do (let y (+ x 1u8)) (return y)))",
+                   255,b"m::f failed at input [255]: fault m::f#s0.overflow.1") == Some(());
+}
+
+fn invalid() -> Option<()> uses alloc,io {
+    let p = program(b"(fn m::f ((x bool)) bool (do (return x)))(fn m::g ((x u8)) u8 partial (do (return x)))")?;
+    let mut problem: Vec<u8> = vec_new();
+    let mut o = start(&p,b"m::f",16,8,&mut problem)?;
+    let mut labels: Vec<BigInt> = vec_new();
+    let bad: [BigInt;1] = [2];
+    assert label(&mut o,&p,&bad,&mut labels,&mut problem) == None;
+    assert o.usage.calls == 0 && labels.len() == 0 && problem.len() > 0;
+    cert_text::reset(&mut problem,b"");
+    match start(&p,b"m::g",16,8,&mut problem) { Some(_) => { return None; }, None => {}, }
+    assert cert_text::has(&problem,b"must be total and pure");
+    Some(())
+}
+
+#[test]
+fn malformed_rows_and_partial_functions_never_run() uses alloc,io {
+    assert invalid() == Some(());
+}
+
+fn warm_layout() -> Option<()> uses alloc,io {
+    let p = program(b"(fn m::f ((x (Array u128 30)) (y (Array u128 2))) (Array u128 2) (do (return y)))(fn m::g ((x (Array u128 33))) u8 (do (return 0u8)))(fn m::h ((x (Array u128 3))) (Array u128 3) (do (return x)))")?;
+    let mut why: Vec<u8> = vec_new();
+    match start(&p,b"m::f",16,8,&mut why) { Some(_) => { return None; }, None => {}, }
+    assert equal(&why,b"expected at most 16 scalar coordinates");
+    cert_text::reset(&mut why,b"");
+    let mut o = lex_oracle::start_wide(&p,b"m::f",&mut why)?;
+    let mut x: Vec<BigInt> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut x,32) { return None; }
+    for i in 0usize..31 { vec_push(&mut x,i as BigInt); }
+    vec_push(&mut x,(1BigInt << 128)-1);
+    assert label(&mut o,&p,&x,&mut y,&mut why) == Some(true);
+    assert y.len() == 2 && y[0] == 30 && y[1] == (1BigInt << 128)-1;
+    match lex_oracle::start_wide(&p,b"m::g",&mut why) { Some(_) => { return None; }, None => {}, }
+    assert equal(&why,b"expected at most 32 scalar coordinates");
+    cert_text::reset(&mut why,b"");
+    match lex_oracle::start_wide(&p,b"m::h",&mut why) { Some(_) => { return None; }, None => {}, }
+    assert equal(&why,b"expected at most 2 scalar coordinates");
+    Some(())
+}
+
+#[test]
+fn wide_warm_starts_have_their_own_input_and_result_limits() uses alloc,io {
+    assert warm_layout() == Some(());
+}
+
+// Exercise the actual two-field layout at both sides of the old cutoff.
+// The last parameter must survive argument packing, including both words.
+fn words(n: usize) -> Option<()> uses alloc,io {
+    let mut source = cert_text::copy(b"(struct uint::U256 copy (hi u128) (lo u128))(fn m::f (");
+    for i in 1usize..n+1 {
+        cert_text::put(&mut source,b"(x");
+        cert_text::number(&mut source,i as u64);
+        cert_text::put(&mut source,b" uint::U256)");
+    }
+    cert_text::put(&mut source,b") uint::U256 (do (return x");
+    cert_text::number(&mut source,n as u64);
+    cert_text::put(&mut source,b")))");
+    let p = program(&source)?;
+    let mut why: Vec<u8> = vec_new();
+    if n > 8 {
+        match start(&p,b"m::f",16,8,&mut why) { Some(_) => { return None; }, None => {}, }
+        assert equal(&why,b"expected at most 16 scalar coordinates");
+        cert_text::reset(&mut why,b"");
+    }
+    let mut o = lex_oracle::start_wide(&p,b"m::f",&mut why)?;
+    let mut x: Vec<BigInt> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut x,2*n) { return None; }
+    for i in 0usize..2*n { vec_push(&mut x,(1BigInt << 127)+(i as BigInt)); }
+    assert label(&mut o,&p,&x,&mut y,&mut why) == Some(true);
+    assert y.len() == 2 && y[0] == x[2*n-2] && y[1] == x[2*n-1] && why.len() == 0;
+    Some(())
+}
+
+#[test]
+fn two_words_per_parameter_up_to_sixteen_parameters() uses alloc,io {
+    for n in 8usize..17 { assert words(n) == Some(()); }
+}

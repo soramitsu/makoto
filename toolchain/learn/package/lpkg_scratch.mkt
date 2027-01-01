@@ -1,0 +1,88 @@
+// A package of its own for a function that is learned from a table.
+//
+// Interface
+//   standalone(root, module, implicit, problem)
+//                          whether the function gets such a package: there is
+//                          none in `root`, or no target was named and the
+//                          package there has no module for the default one.
+//                          `problem` has the reason of a refusal
+//   manifest(module)       the text of its Kamotsu.toml. The sources are
+//                          one empty module, src/MODULE.mkt
+//   library(module, problem)
+//                          write it to a new private directory for temporary
+//                          files and return that. The caller removes it with
+//                          host::remove_tree
+use cert_text::fill;
+use cert_text::put;
+use cert_value::NONE;
+use cert_value::first;
+use cert_value::next;
+use src_object::below;
+
+const MISSING: i64 = -2;
+const DEPTH: usize = 4;
+
+pub fn manifest(module: &[u8]) -> Vec<u8> uses alloc {
+    fill(b"[package]\nname = \"learned\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[toolchain]\nmakoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"\n\n[library]\nmodules = [\"{}\"]\n",&module,b"",b"")
+}
+
+// 1 if a file is not there, 0 if it is, or the code of another error.
+fn absent(root: &[u8], name: &[u8]) -> i64 uses alloc,fs {
+    let path = below(&root,&name);
+    match host::look(&path,false) { Ok(_) => 0, Err(code) => if code == MISSING { 1 } else { code }, }
+}
+
+fn lacks(root: &[u8], module: &[u8]) -> bool uses alloc,env,fs,time {
+    let mut t = cmd_graph::loaded();
+    let mut none = cert_value::new();
+    let asked = cert_value::array(&mut none);
+    let mut list = diag::diagnostics();
+    let mut files = diag::sources();
+    // An invalid package is reported when it is loaded.
+    if !cmd_graph::load(&root,&none,asked,&mut t,&mut list,&mut files) { return false; }
+    let name = src_graph::root_name(&t.g);
+    let mut d = cert_value::new();
+    let modules = cert_value::array(&mut d);
+    src_graph::put_modules(&t.g,src_graph::node(&t.g,&name),&mut d,modules);
+    let mut m = first(&d,modules);
+    while m != NONE {
+        if cert_value::text_is(&d,m,&module) { return false; }
+        m = next(&d,m);
+    }
+    true
+}
+
+pub fn standalone(root: &[u8], module: &[u8], implicit: bool, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let mut code = absent(&root,b"Kamotsu.toml");
+    if code == 1 { code = absent(&root,b"Kamotsu.sources.lock"); }
+    if code == 1 { return true; }
+    if code < 0 { let why = host::message(code); put(&mut problem,&why); return false; }
+    implicit && lacks(&root,&module)
+}
+
+fn written(directory: &[u8], module: &[u8]) -> i64 uses alloc,fs {
+    let whole = below(&directory,b"Kamotsu.toml");
+    let text = manifest(&module);
+    let code = host::write_new(&whole,&text,0o666);
+    if code < 0 { return code; }
+    let sources = below(&directory,b"src");
+    let made = host_calls::sys_mkdir(&sources,0o777);
+    if made < 0 { return made; }
+    let name = fill(b"src/{}.mkt",&module,b"",b"");
+    let path = below(&directory,&name);
+    host::write_new(&path,b"",0o666)
+}
+
+pub fn library(module: &[u8], problem: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
+    let parent = host::temporary();
+    let directory = match host::work_directory(&parent,b"run-") {
+        Ok(p) => p,
+        Err(code) => { let why = host::message(code); put(&mut problem,&why); return vec_new(); },
+    };
+    let code = written(&directory,&module);
+    if code >= 0 { return directory; }
+    let why = host::message(code);
+    put(&mut problem,&why);
+    let _gone = host::remove_tree(&directory,DEPTH);
+    vec_new()
+}

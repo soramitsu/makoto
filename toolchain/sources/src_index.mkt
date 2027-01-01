@@ -136,7 +136,9 @@ fn precedes(d: &Doc, a: Entry, b: Entry) -> bool {
     names < 0 || (names == 0 && order(a.version,b.version) != 0)
 }
 
-fn sort_entries(d: &Doc, rows: &mut [Entry], scratch: &mut [Entry], lo: usize, hi: usize) {
+fn sort_entries(d: &Doc, rows: &mut [Entry], scratch: &mut [Entry], lo: usize, hi: usize)
+    decreases hi-lo
+{
     if hi-lo < 2 { return; }
     let mid = lo+(hi-lo)/2;
     sort_entries(&d,&mut rows,&mut scratch,lo,mid);
@@ -404,8 +406,13 @@ fn by_version(d: &Doc, list: usize) -> Vec<usize> uses alloc {
     ranked
 }
 
+fn package_name(a: &Doc, before: usize, b: &Doc, now: usize) -> Vec<u8> uses alloc {
+    if before == NONE { return key(&b,now); }
+    key(&a,before)
+}
+
 fn diff_package(a: &Doc, before: usize, b: &Doc, now: usize, out: &mut Doc, changes: usize) uses alloc {
-    let name = if before == NONE { key(&b,now) } else { key(&a,before) };
+    let name = package_name(&a,before,&b,now);
     let from = origin(&a,before);
     let left = by_version(&a,before);
     let right = by_version(&b,now);
@@ -415,11 +422,11 @@ fn diff_package(a: &Doc, before: usize, b: &Doc, now: usize, out: &mut Doc, chan
         let direction = if i == left.len() { 1i32 } else if j == right.len() { -1i32 } else {
             cert_value::compare_text(&a,find(&a,left[i],b"version"),&b,find(&b,right[j],b"version"))
         };
-        let mut old = NONE;
+        let mut prior = NONE;
         let mut new = NONE;
-        if direction <= 0 { old = left[i]; i += 1; }
+        if direction <= 0 { prior = left[i]; i += 1; }
         if direction >= 0 { new = right[j]; j += 1; }
-        change(&mut out,changes,&a,old,&b,new,&name,from);
+        change(&mut out,changes,&a,prior,&b,new,&name,from);
     }
 }
 
@@ -442,11 +449,11 @@ pub fn diff(a: &Doc, before: usize, b: &Doc, now: usize, out: &mut Doc, problem:
         let direction = if left == NONE { 1i32 } else if right == NONE { -1i32 } else {
             cert_value::compare_keys(&a,left,&b,right)
         };
-        let mut old = NONE;
+        let mut prior = NONE;
         let mut new = NONE;
-        if direction <= 0 { old = left; left = next(&a,left); }
+        if direction <= 0 { prior = left; left = next(&a,left); }
         if direction >= 0 { new = right; right = next(&b,right); }
-        diff_package(&a,old,&b,new,&mut out,changes);
+        diff_package(&a,prior,&b,new,&mut out,changes);
     }
     changes
 }

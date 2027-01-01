@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 import tomllib
 
+from service_releases import private_compiler
+
 
 PACKAGES = (
     "calendar", "client_ip", "ct_compare", "failure_limit", "limits", "locale",
@@ -92,14 +94,14 @@ def qualify(tool, source, destination, profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="path to niue-payments/niue-makoto")
-    parser.add_argument("--tool", type=Path, default=Path("target/release/kamotsu" + (".exe" if os.name == "nt" else "")))
+    parser.add_argument("--tool", type=Path, default=Path("target/makoto/bin/kamotsu" + (".exe" if os.name == "nt" else "")))
     parser.add_argument("--jobs", type=int, default=1, help="number of independent libraries to process at once")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     with tempfile.TemporaryDirectory(prefix="niuepay-check-") as tmp:
         work = Path(tmp)
-        tool = Path(shutil.copy2(args.tool, work))
+        tool = private_compiler(args.tool, work)
         subprocess.run([tool, "--version"], check=True)
         def compare(package):
             source = args.source / package

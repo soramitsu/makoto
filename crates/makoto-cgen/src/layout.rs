@@ -441,11 +441,3 @@ impl<'a> Layout<'a> {
         Ok(format!("eq_{name}(&({a}), &({b}))"))
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/behavior/layout_equality.rs"]
-mod layout_equality;
-
-#[cfg(test)]
-#[path = "../tests/behavior/layout_boxes.rs"]
-mod layout_boxes;

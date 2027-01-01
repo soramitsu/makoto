@@ -1,0 +1,140 @@
+// The maximum half-gap between a point and the chord through two
+// surrounding points is the optimal error for a line. This oracle uses
+// machine integers only. Widths are at most 49 and height gaps at most
+// 99, so all cross-products fit comfortably in i64.
+fn compare(x: &[i64], y: &[i64], fit: &minimax::Fit, coeff: &[BigInt]) {
+    let mut num = 0i64;
+    let mut den = 1i64;
+    for i in 0usize..x.len() {
+        for j in i+1..x.len() {
+            for k in j+1..x.len() {
+                let width = x[k]-x[i];
+                let area = width*(y[j]-y[i])-(y[k]-y[i])*(x[j]-x[i]);
+                let n = if area < 0 { -area } else { area };
+                let d = 2*width;
+                if n*den > num*d { num = n; den = d; }
+            }
+        }
+    }
+    assert fit.optimal && fit.divisor > 0 && coeff.len() == 2;
+    assert fit.level*(den as BigInt) == (num as BigInt)*fit.divisor;
+    for i in 0usize..x.len() {
+        let predicted = coeff[0]+coeff[1]*(x[i] as BigInt);
+        let r = (y[i] as BigInt)*fit.divisor-predicted;
+        assert r <= fit.level && -r <= fit.level;
+    }
+}
+
+fn word(state: &mut [u64]) -> u64 {
+    state[0] = state[0] *% 6364136223846793005 +% 1442695040888963407;
+    state[0] >> 33
+}
+
+fn panels() -> Option<()> uses alloc {
+    let mut state = [7u64];
+    let basis = [0usize,1];
+    for trial in 0usize..60 {
+        // Slots are ordered by x. Each repeated draw replaces the old
+        // label even though it does not increase the number of points.
+        let mut seen = [false;50];
+        let mut values = [0i64;50];
+        let mut count = 0usize;
+        for attempt in 0usize..100 {
+            let key = (word(&mut state)%50) as usize;
+            values[key] = ((word(&mut state)%100) as i64)-50;
+            if !seen[key] { count += 1; seen[key] = true; }
+            if count == 9 { break; }
+        }
+        assert count == 9;
+        let mut x = [0i64;9];
+        let mut y = [0i64;9];
+        let mut matrix: Vec<BigInt> = vec_new();
+        let mut labels: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut matrix,18) && vec_try_reserve(&mut labels,9);
+        for key in 0usize..50 {
+            if !seen[key] { continue; }
+            let i = labels.len();
+            x[i] = (key as i64)-25;
+            y[i] = values[key];
+            vec_push(&mut matrix,1);
+            vec_push(&mut matrix,x[i] as BigInt);
+            vec_push(&mut labels,y[i] as BigInt);
+        }
+        let mut coeff: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut coeff,2);
+        for i in 0usize..2 { vec_push(&mut coeff,0); }
+        let fit = minimax::fit(&matrix,&labels,&basis,&mut coeff)?;
+        compare(&x,&y,&fit,&coeff);
+    }
+    // All 572 pairs, including 32 replacements, consume both words.
+    assert state[0] == 0xaff2eeac8f715affu64;
+    Some(())
+}
+
+#[test]
+fn minimax_level_matches_exhaustive_search() uses alloc {
+    assert panels() == Some(());
+}
+
+fn plane() -> Option<()> uses alloc {
+    let z = 1BigInt << 512;
+    let a = -(1BigInt << 250)-1;
+    let b = (1BigInt << 300)+1;
+    let basis = [2usize,1,0];
+    let matrix: [BigInt;15] = [1,0,0, 1,2,0, 1,0,3, 1,-2,6, 1,4,-3];
+    let labels: [BigInt;5] = [z,z+a,z+b,z-a+b*2,z+a*2-b];
+    let mut coeff: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut coeff,3);
+    for i in 0usize..3 { vec_push(&mut coeff,0); }
+    let exact = minimax::fit(&matrix,&labels,&basis,&mut coeff)?;
+    let d = exact.divisor;
+    assert exact.optimal && exact.level == 0 && d > 0;
+    assert coeff.len() == 3 && coeff[0] == z*d;
+    assert coeff[1]*2 == a*d && coeff[2]*3 == b*d;
+
+    // The alternating sum around a unit square vanishes for any plane.
+    // A single unit of discrepancy forces an error of at least 1/4.
+    let square: [BigInt;12] = [1,0,0, 1,1,0, 1,0,1, 1,1,1];
+    let noisy: [BigInt;4] = [z,z+a,z+b,z+a+b+1];
+    let fit = minimax::fit(&square,&noisy,&basis,&mut coeff)?;
+    assert fit.optimal && fit.divisor > 0 && fit.level*4 == fit.divisor;
+    assert coeff[0]*4 == (z*4-1)*fit.divisor;
+    assert coeff[1]*2 == (a*2+1)*fit.divisor;
+    assert coeff[2]*2 == (b*2+1)*fit.divisor;
+    Some(())
+}
+
+#[test]
+fn wide_exact_plane_and_quarter_unit_discrepancy() uses alloc {
+    assert plane() == Some(());
+}
+
+fn refused(x: &[BigInt], y: &[BigInt], ids: &[usize]) uses alloc {
+    let mut out: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut out,2);
+    for i in 0usize..2 { vec_push(&mut out,47); }
+    match minimax::fit(&x,&y,&ids,&mut out) {
+        Some(_) => { assert false; },
+        None => { assert out[0] == 47 && out[1] == 47; },
+    }
+}
+
+#[test]
+fn reject_malformed_systems_and_singular_initial_bases() uses alloc {
+    let x: [BigInt;6] = [1,2, 1,2, 1,3];
+    let y: [BigInt;3] = [5,5,7];
+    let basis = [0usize,2];
+    let repeated = [2usize,2];
+    let dependent = [0usize,1];
+    let outside = [0usize,3];
+    refused(&x,&y,&repeated);
+    refused(&x,&y,&dependent);
+    refused(&x,&y,&outside);
+    let ragged: [BigInt;5] = [1,2,1,2,1];
+    let short: [BigInt;2] = [5,5];
+    let empty: Vec<BigInt> = vec_new();
+    refused(&ragged,&y,&basis);
+    refused(&x,&short,&basis);
+    refused(&empty,&empty,&basis);
+    refused(&empty,&y,&basis[0..0]);
+}

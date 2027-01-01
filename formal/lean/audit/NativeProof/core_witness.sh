@@ -63,7 +63,7 @@ while read -r kind limit input; do
     fi
     grep -Fq "$failure" "$work/control.err"
 done < "$work/limits"
-[[ $seen_depth == true && $seen_steps == true ]]
+[[ $seen_depth == true && $seen_steps == true ]] || exit 1
 
 lean=$(cd "$formal" && lake env which lean)
 checker=$(cd "$formal" && lake env which leanchecker)

@@ -1,0 +1,209 @@
+// Exercise the proofs through the command's claim and digest binding.
+use cert_text::has;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::kind;
+use image::Image;
+use lcmp_claim::Claim;
+use lcmp_claim::prove;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+
+fn request(words: &[u8]) -> Claim uses alloc {
+    let mut c = lcmp_claim::claim();
+    if starts_with(&words,b"refine:") {
+        c.refines = true;
+        put(&mut c.request,&words[7..words.len()]);
+    } else if equal(&words,b"success") { c.scope = lcmp_claim::SUCCESS; }
+    else if !equal(&words,b"auto") {
+        let at = std::bytes::find(&words,b":",0);
+        put(&mut c.mode,&words[0..at]);
+        if at+1 < words.len() {
+            let mut start = at+1;
+            for i in start..words.len()+1 {
+                if i == words.len() || words[i] == 44 {
+                    cert_text::push(&mut c.paths,&words[start..i]);
+                    start = i+1;
+                }
+            }
+        }
+    }
+    c
+}
+
+fn first(d: &Doc, list: usize) -> usize {
+    if list == NONE || kind(&d,list) != cert_value::ARRAY { return NONE; }
+    cert_value::first(&d,list)
+}
+
+fn number(d: &Doc, n: usize, key: &[u8]) -> i64 {
+    let v = find(&d,n,&key);
+    if v == NONE || kind(&d,v) != cert_value::INTEGER { return -1; }
+    cert_value::value(&d,v)
+}
+
+fn field(d: &Doc, n: usize, key: &[u8], value: &[u8]) -> bool uses alloc {
+    let mut parent = n;
+    if equal(&key,b"set_bits") { parent = find(&d,n,b"strict_witness"); }
+    if equal(&key,b"variant") {
+        let witness = find(&d,n,b"strict_witness");
+        parent = first(&d,find(&d,witness,b"inputs"));
+    }
+    let node = find(&d,parent,&key);
+    if node == NONE || value.len() == 0 { return false; }
+    if value[0] == 91 || cert_text::is_digit(value[0]) {
+        let made = lbench_json::text(&d,node);
+        return equal(&made,&value);
+    }
+    cert_value::text_is(&d,node,&value)
+}
+
+fn fields(d: &Doc, n: usize, words: &[u8]) -> bool uses alloc,io {
+    let mut start = 0usize;
+    for i in 0usize..words.len()+1 {
+        if i == words.len() || words[i] == 32 {
+            if i > start {
+                let split = std::bytes::find(&words,b"=",start);
+                if split >= i || !field(&d,n,&words[start..split],&words[split+1..i]) {
+                    eprint_bytes(b"missing or different proof field ");
+                    eprint_bytes(&words[start..i]);
+                    eprint_bytes(b"\n");
+                    return false;
+                }
+            }
+            start = i+1;
+        }
+    }
+    true
+}
+
+// The identity writer walks canonical Core independently of lcmp_model.
+fn vector(path: &[u8], a: usize, d: &Doc, n: usize) -> Option<bool> uses alloc,fs {
+    let raw = match std::file_snapshot::read(&path,16777216) {
+        Ok(text) => text, Err(_) => { return None; },
+    };
+    let doc = std::json_object::checked(&raw)?;
+    let mut g = graph::tables(&doc)?;
+    let model = graph::vector_model(&doc,a,&mut g)?;
+    let digest = graph::digest(&model)?;
+    let id = find(&d,n,b"teacher_digest");
+    Some(number(&d,n,b"canonical_bytes") == model.len() as i64 && id != NONE && cert_value::text_is(&d,id,&digest))
+}
+
+fn distinct(d: &Doc, n: usize) -> bool uses alloc {
+    let a = find(&d,n,b"teacher_digest");
+    let b = find(&d,n,b"candidate_digest");
+    if a == NONE || b == NONE || kind(&d,a) != cert_value::STRING || kind(&d,b) != cert_value::STRING { return false; }
+    let x = cert_value::text(&d,a);
+    let y = cert_value::text(&d,b);
+    x.len() == 64 && y.len() == 64 && !equal(&x,&y)
+}
+
+fn extra(name: &[u8], path: &[u8], p: &Image, a: usize, b: usize, c: &Claim, d: &Doc, n: usize)
+    -> bool uses alloc,env,fs,io,time {
+    if equal(&name,b"vector_identity") { return vector(&path,a,&d,n) == Some(true); }
+    if equal(&name,b"state_order") {
+        let mut problem: Vec<u8> = vec_new();
+        let mut success = lcmp_claim::claim();
+        success.scope = lcmp_claim::SUCCESS;
+        let mut second = cert_value::new();
+        if prove(&p,a,b,&success,&mut second,&mut problem) != NONE || problem.len() == 0 { return false; }
+        let mut why: Vec<u8> = vec_new();
+        return !lnum_shape::check(&p,a,b,&mut why) && has(&why,b"only values and shared references");
+    }
+    if starts_with(&name,b"bits") || equal(&name,b"recursive") || equal(&name,b"shared_prefix") {
+        if !field(&d,n,b"domain",b"all") || !distinct(&d,n) || number(&d,n,b"decision_nodes") <= 0 { return false; }
+        let regions = number(&d,n,b"symbolic_regions");
+        if equal(&name,b"recursive") { return regions >= 2; }
+        if equal(&name,b"shared_prefix") {
+            let description = lcmp_claim::description(&d,n);
+            return regions == 1 && has(&description,b"1 scalar region symbolically");
+        }
+        return regions > 0;
+    }
+    if starts_with(&name,b"guard") || equal(&name,b"scalar_guards") || equal(&name,b"return_guard") {
+        let description = lcmp_claim::description(&d,n);
+        if !field(&d,n,b"domain",b"all") || !field(&d,n,b"status",b"proved") || !distinct(&d,n)
+            || !has(&description,b"control flow") { return false; }
+        if starts_with(&name,b"guard") && name.len() == 6 && name[5] <= 51 {
+            return number(&d,n,b"decision_nodes") > 0;
+        }
+    }
+    if equal(&name,b"success") {
+        let description = lcmp_claim::description(&d,n);
+        return has(&description,b"every reservation succeeds");
+    }
+    if equal(&name,b"schedule") && c.scope == lcmp_claim::SUCCESS {
+        return number(&d,first(&d,find(&d,n,b"teacher_fusions")),b"loops") == 2;
+    }
+    if equal(&name,b"composed") && c.scope == lcmp_claim::ALL {
+        return number(&d,first(&d,find(&d,n,b"teacher_fusions")),b"dependencies") == 1;
+    }
+    if equal(&name,b"fused") && (!distinct(&d,n) || !field(&d,n,b"domain",b"all")) { return false; }
+    let unrolled = starts_with(&name,b"unrolled");
+    if !unrolled && !equal(&name,b"state_structure") && !equal(&name,b"cache") && !equal(&name,b"fused")
+        && !equal(&name,b"elided") && !starts_with(&name,b"nested") && !starts_with(&name,b"pipeline") { return true; }
+    let mut again = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let repeated = prove(&p,a,b,&c,&mut again,&mut why);
+    if repeated == NONE || !cert_value::same(&d,n,&again,repeated) { return false; }
+    if !unrolled { return true; }
+    let description = lcmp_claim::description(&d,n);
+    if !distinct(&d,n) || !has(&description,b"every iteration count") { return false; }
+    let loops = find(&d,n,b"teacher_loops");
+    if a == leval_pure::function(&p,b"main::preview") { return field(&d,n,b"teacher_loops",b"[]"); }
+    if first(&d,loops) == NONE { return false; }
+    if number(&d,first(&d,loops),b"loop_index") != 0 { return false; }
+    let reversed = prove(&p,b,a,&c,&mut again,&mut why);
+    let other = find(&again,reversed,b"candidate_loops");
+    other != NONE && cert_value::same(&d,loops,&again,other)
+}
+
+fn run() -> Option<bool> uses alloc,env,fs,io,time {
+    let path = path_argument(1)?;
+    let name = path_argument(2)?;
+    let mode = path_argument(3)?;
+    let left = path_argument(4)?;
+    let right = path_argument(5)?;
+    let verdict = path_argument(6)?;
+    let tail = path_argument(7)?;
+    if tail[0] != 43 { return None; }
+    let expected = cert_text::copy(&tail[1..tail.len()]);
+    let p = lproof_core::load(&path)?;
+    let a = leval_pure::function(&p,&left);
+    let b = leval_pure::function(&p,&right);
+    if a == leval_pure::NOWHERE || b == leval_pure::NOWHERE { return None; }
+    let c = request(&mode);
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let n = prove(&p,a,b,&c,&mut d,&mut problem);
+    if n == NONE {
+        if equal(&verdict,b"no") && problem.len() > 0 && (expected.len() == 0 || has(&problem,&expected))
+            && (!equal(&name,b"laws") || has(&problem,b"reflexivity") && has(&problem,b"42")) { return Some(true); }
+        eprint_bytes(&problem);
+    } else {
+        if equal(&verdict,b"ok") && fields(&d,n,&expected) && extra(&name,&path,&p,a,b,&c,&d,n) { return Some(true); }
+        let text = lbench_json::text(&d,n);
+        eprint_bytes(&text);
+    }
+    eprint_bytes(b"\n");
+    Some(false)
+}
+
+fn main() -> u8 uses alloc,env,fs,io,time {
+    match run() { Some(ok) => if ok { 0u8 } else { 1u8 }, None => 2u8, }
+}
+
+#[test]
+fn the_complete_axiom_list_is_sorted() uses alloc {
+    let mut names = cert_text::list();
+    let mut why: Vec<u8> = vec_new();
+    let ok = lcmp_lean::axioms(b"'MakotoProof.equivalent' depends on axioms: [propext, Classical.choice, Quot.sound]\n",&mut names,&mut why);
+    assert ok && cert_text::entries(&names) == 3;
+    assert cert_text::compare_entry(&names,0,b"Classical.choice") == 0;
+    assert cert_text::compare_entry(&names,1,b"Quot.sound") == 0;
+    assert cert_text::compare_entry(&names,2,b"propext") == 0;
+}

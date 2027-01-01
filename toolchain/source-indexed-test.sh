@@ -70,7 +70,7 @@ check_archives() {
     "$derive" export-model-v1 "$pkg" "$pin" --published > "$work/published"
     test "$(shasum -a 256 < "$work/ordinary" | cut -c1-64)" = "$2"
     test "$(shasum -a 256 < "$work/published" | cut -c1-64)" = "$3"
-    ! cmp -s "$work/ordinary" "$work/published"
+    ! cmp -s "$work/ordinary" "$work/published" || return 1
 }
 refuse() {
     status=0
@@ -103,7 +103,7 @@ for action in build build-checked; do
 done
 for edit in '9s/"method":[0-9][0-9]*}/"method":0}/' '9d' '8p'; do
     sed "$edit" "$wire" > "$work/changed"
-    ! cmp -s "$wire" "$work/changed"
+    ! cmp -s "$wire" "$work/changed" || exit 1
     refuse 1 "$check" "$pkg" "$pin" "$work/changed" --build-checked
 done
 
@@ -114,7 +114,7 @@ cp "$body" "$work/original"
 for edit in 's/let mut state/let state/' 's/change(&mut state.words)/change(\&state.words)/' \
     's/^    words\[0\]/    words[16]/' 's/MASK\[1\]/MASK[2]/' 's/state\.words/state.absent/'; do
     sed "$edit" "$work/original" > "$body"
-    ! cmp -s "$body" "$work/original"
+    ! cmp -s "$body" "$work/original" || exit 1
     refuse 1 "$check" "$pkg" "$pin" "$wire" --build
     "$driver" lock "$pkg" > "$work/changed.lock"
     refuse 1 source-model-candidate-v62 "$pkg" "$work/changed.lock"

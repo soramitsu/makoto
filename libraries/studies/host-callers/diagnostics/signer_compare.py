@@ -11,7 +11,8 @@ HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[3]
 sys.path[:0] = [str(WORKSPACE), str(HERE.parent)]
 from libraries import checkout
-from libraries.studies.qualification import isolated_env, qualify_export, reject_zero_weights, require
+from libraries.studies.qualification import (isolated_env, private_compiler, qualify_export,
+                                             reject_zero_weights, require)
 from report import inventory
 
 
@@ -96,7 +97,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path, nargs="?",
                         help="use a complete client or peer export instead of the pinned committee checkout")
-    parser.add_argument("--makotoc", type=Path, default=WORKSPACE / "target/release/makotoc")
+    parser.add_argument("--makotoc", type=Path, default=WORKSPACE / "target/makoto/bin/makotoc")
     parser.add_argument("--kamotsu", type=Path,
                         help="also check, build, independently verify and repeat the isolated locked release")
     parser.add_argument("--certificates", action="store_true",
@@ -126,9 +127,7 @@ def main():
             subprocess.run(["cc", "-std=c11", "-O2", driver, "-o", "compare"], cwd=work, check=True)
             subprocess.run([work / "compare"], cwd=work, check=True)
         if args.kamotsu:
-            tool = work / "kamotsu"
-            shutil.copy2(args.kamotsu, tool)
-            tool.chmod(0o555)
+            tool = private_compiler(args.kamotsu, work)
             qualify_export(tool, package, env, goals=328 if args.certificates else 148,
                            cases=21 if args.certificates else 13, profile="makoto-linear/4",
                            capabilities=[], native=args.sanitize, sanitize=args.sanitize)

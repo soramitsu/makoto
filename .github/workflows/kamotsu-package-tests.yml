@@ -134,12 +134,10 @@ on:
       - 'formal/search/compiler_checks/**'
       - 'formal/search/goal_checks/**'
       - 'formal/search/goals.sh'
-      - 'formal/search/goal_claims.rs'
       - 'formal/search/boundary_goals.mkt'
       - 'formal/search/targets/**'
       - 'formal/search/native.sh'
-      - 'formal/search/native_claims.rs'
-      - 'formal/search/emitted.rs'
+      - 'formal/search/observers/**'
       - 'formal/search/controls/**'
       - 'formal/search/controls.sh'
       - 'formal/search/search.sh'
@@ -321,7 +319,7 @@ on:
       - 'formal/lean/audit/S1/loan_lengths.sh'
       - 'formal/lean/audit/S1/LoanForward.mkt'
       - 'formal/lean/audit/S1/corevc_native.sh'
-      - 'formal/lean/audit/S1/production.rs'
+      - 'formal/lean/audit/S1/observers/**'
       - 'formal/native/s1_production/**'
       - 'formal/native/cooperative/**'
       - 'formal/native/raw_runs/**'
@@ -501,6 +499,7 @@ on:
       - 'formal/native/reconciliation/CarryCore.lean.in'
       - 'formal/native/reconciliation/CountCore.lean.in'
       - 'formal/native/reconciliation/count_sources.sh'
+      - 'formal/native/reconciliation/tools_test.sh'
       - 'formal/native/reconciliation/count_verify.sh'
       - 'formal/native/reconciliation/carry_verify.sh'
       - 'formal/native/reconciliation/verify.sh'
@@ -529,7 +528,6 @@ on:
       - 'formal/native/reconciliation/CoreRow.lean.in'
       - 'formal/native/reconciliation/CoreControls.lean.in'
       - 'formal/native/reconciliation/RoomCore.lean.in'
-      - 'formal/native/reconciliation/grouped.sh'
       - 'formal/native/reconciliation/batch_sources.sh'
       - 'formal/native/reconciliation/PayCore.lean.in'
       - 'formal/native/reconciliation/GroupedCore.lean.in'
@@ -611,7 +609,6 @@ on:
       - 'formal/native/reconciliation/count_trace_tests.sh'
       - 'formal/native/reconciliation/count_archive.sh'
       - 'formal/native/reconciliation/CountTrace.lean'
-      - 'formal/native/reconciliation/room.sh'
       - 'formal/native/reconciliation/ColumnMemory.lean'
       - 'formal/native/reconciliation/RecordMemory.lean'
       - 'formal/native/reconciliation/ByteBatch.lean'
@@ -830,7 +827,6 @@ on:
       - 'formal/native/reconciliation/top_depth.sh'
       - 'formal/native/reconciliation/top_depth.json'
       - 'formal/native/reconciliation/decode_*.py'
-      - 'formal/native/reconciliation/effect_terms.py'
       - 'formal/native/reconciliation/execute_bodies.py'
       - 'formal/native/reconciliation/register_body.sh'
       - 'formal/native/reconciliation/sail_correspondence.sh'
@@ -887,6 +883,45 @@ env:
     (vars.MAKOTO_WINDOWS_POLICIES != '' || vars.MAKOTO_WINDOWS_SIGNATURES != '')) }}
 
 jobs:
+  # The jobs below take kamotsu, makotoc and the programs that these start from
+  # here, so that all of them check one build of this commit. The bootstrap job
+  # checks that the pinned translation belongs to the compiler sources.
+  programs:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the static C library
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
+      - name: Build the compiler from its pinned translation
+        run: |
+          mkdir -p target/toolchain
+          gzip -dc toolchain/seed.c.gz > target/toolchain/makoto-seed.c
+          test "$(shasum -a 256 < target/toolchain/makoto-seed.c | cut -d ' ' -f 1)" = "$(cat toolchain/seed.sha256)"
+          cc -std=c11 -O2 -Werror=return-type target/toolchain/makoto-seed.c -o target/toolchain/makoto-seed
+      - name: Build kamotsu and makotoc and unpack them as an installation
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then export CC=musl-gcc; fi
+          sh toolchain/package.sh --jobs 3
+          mkdir target/makoto
+          tar -xzf target/packages/makoto-*.tar.gz -C target/makoto
+          tar -cf target/programs.tar target/toolchain/makoto-seed target/makoto
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: makoto-programs-${{ runner.os }}-${{ runner.arch }}
+          path: target/programs.tar
+          if-no-files-found: error
+          overwrite: true
+
   bootstrap:
     if: github.event_name != 'workflow_dispatch'
     runs-on: macos-15
@@ -1089,12 +1124,11 @@ jobs:
           "$python" -IB examples/norito/benchmark/test_fixed_prevalidated.py
 
   package-tests:
+    needs: programs
     if: github.event_name != 'workflow_dispatch'
     runs-on: macos-15
     # A resolved Apple toolchain also runs the bootstrap from Kamotsu.
     timeout-minutes: 180
-    env:
-      RUSTUP_TOOLCHAIN: 1.94.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1102,7 +1136,17 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'
-      - run: rustup toolchain install 1.94.1 --profile minimal
+      - &take_programs
+        name: Take the Makoto programs of this commit
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: makoto-programs-${{ runner.os }}-${{ runner.arch }}
+          path: target
+      # Each program finds the others beside its own directory. A step that
+      # copies kamotsu copies all of target/makoto.
+      - &unpack_programs
+        name: Unpack them into target/makoto and target/toolchain
+        run: tar -xf target/programs.tar
       - &pinned_libraries
         name: Fetch and verify the pinned generator and services libraries
         working-directory: libraries
@@ -1136,35 +1180,40 @@ jobs:
           python3 -B libraries/studies/host-callers/diagnostics/test_transfer.py
       - name: Test registry resolution, source locks and generator replay
         run: |
-          cargo test --release --locked -p kamotsu \
-            --test source_updates --test generator --test iroha_pasta_generator \
-            -- --include-ignored
-      # These targets check that qualifications requiring external tools
-      # stay visible as ignored and fail if explicitly run without their tools.
-      - name: Test plan approval, replacement and the visibility of native qualifications
+          sh toolchain/commands/check.sh --program target/makoto/bin/kamotsu builds fetch generate plan update workspace
+          sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu pasta-generator
+      # A part that this host cannot run says why, and check.sh then fails.
+      - name: Test plan approval, replacement and shared witnesses
         run: |
-          cargo test --release --locked -p kamotsu \
-            --test shared_witnesses --test replace_and_approval --test source_libraries \
-            --test linked_operations --test services_gate
-          cargo test --release --locked -p makoto-syntax --test services
+          sh toolchain/commands/check.sh --program target/makoto/bin/kamotsu approval linking routes
+          sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu \
+            linked-operations proof-witnesses proof-witnesses-transfer service-gate service-gate-files service-gate-world
       - name: Check reviewed specifications and transfer mutations
         run: |
-          cargo test --release --locked -p kamotsu --test reviews --test compat
-          cargo test --release --locked -p kamotsu --test native_proofs -- contiguous_ large_array_writes h4_library
+          sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu \
+            review-balance review-change review-methods review-policy review-quorum review-required \
+            review-store review-traits review-windows review-workspace
+          sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu proof-arrays proof-contiguous proof-h4
           python3 -B scripts/check-contracts.py
       - name: Verify and reproduce pinned services library releases without Lean
         run: python3 -B scripts/check-services-libraries.py --standalone
+      # On macOS this has the part xcode_link of toolchain/recipe/check.sh.
+      - name: Check the Apple recipe and Clang resource discovery through a symlinked Xcode installation
+        run: sh toolchain/recipe/check.sh --keep target/recipe target/toolchain/makoto-seed
+      # The job tool-checks has the interpreter alone. With an emitter and a recipe the
+      # stored suites are also compiled, judged and run under the sanitizers.
       - name: Test native example ownership, observation and refusal controls
-        run: cargo test --release --locked -p kamotsu --lib native::harness
-      - name: Check Clang resource discovery through a symlinked Xcode installation
         run: |
-          cargo test --release --locked -p makoto-cgen --lib \
-            recipe::staging_tests::clang_resource_probe_preserves_the_selected_xcode_symlink -- --exact --ignored
+          mkdir target/harness
+          sh toolchain/harness/build.sh target/toolchain/makoto-seed target/harness/core-tests
+          sh toolchain/harness/build.sh --cases target/toolchain/makoto-seed target/harness/cases target/harness/tests
+          sh toolchain/harness/build.sh --judge target/toolchain/makoto-seed target/harness/judge
+          sh toolchain/harness/check.sh --built target/harness \
+            target/makoto/libexec/makoto/core-emit-c target/recipe/native-recipe
       - name: Check the Apple ARM64 recipe and TLS provider for service examples
         id: apple_frameworks
         run: |
-          cargo build --release --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc
-          target/release/kamotsu --message-format json --package libraries/tokio/conformance/sync \
+          target/makoto/bin/kamotsu --message-format json --package libraries/tokio/conformance/sync \
             plan --resolve-tools > "$RUNNER_TEMP/apple-service-plan.json"
           python3 -B - "$RUNNER_TEMP/apple-service-plan.json" <<'PY'
           import json, os, sys
@@ -1193,13 +1242,13 @@ jobs:
           PY
       - name: Check linked ARM64 executables and Darwin loader controls
         run: |
-          KAMOTSU="$PWD/target/release/kamotsu" MAKOTOC="$PWD/target/release/makotoc" \
+          KAMOTSU="$PWD/target/makoto/bin/kamotsu" MAKOTOC="$PWD/target/makoto/bin/makotoc" \
             sh formal/native/image/apple.sh
       - name: Check the Makoto bootstrap compiler and its examples
-        run: target/release/kamotsu --package toolchain test
+        run: target/makoto/bin/kamotsu --package toolchain test
       - name: Rebuild the compiler in Makoto and compare both generations
         if: steps.apple_frameworks.outputs.native_tools_ready == 'true'
-        run: KAMOTSU="$PWD/target/release/kamotsu" PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --from-kamotsu
+        run: KAMOTSU="$PWD/target/makoto/bin/kamotsu" PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --from-kamotsu
       - name: Compare the generated bootstrap image against the production compiler build
         if: steps.apple_frameworks.outputs.native_tools_ready == 'true'
         run: gzip -dc toolchain/seed.c.gz | cmp - target/toolchain/makoto-seed.c
@@ -1214,6 +1263,7 @@ jobs:
         run: bash libraries/studies/configuration/diagnostics.sh
 
   linked-services-libraries:
+    needs: programs
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -1222,74 +1272,86 @@ jobs:
       matrix:
         package: [iroha, iroha_config, iroha_p2p]
     env:
-      RUSTUP_TOOLCHAIN: 1.94.1
       KAMOTSU_JOBS: '3'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.94.1 --profile minimal
+      - *take_programs
+      - *unpack_programs
       - *pinned_libraries
-      - run: cargo build --release --locked -p kamotsu
       - name: Check linked cases and reproduce the verified library release
         run: python3 -B scripts/check-services-libraries.py --package ${{ matrix.package }}
 
-  unit-coverage:
+  # The unit tests, stored results and models of each component, which
+  # check-tools.sh lists. Its part core runs in the bootstrap job, and lean below.
+  # The group `commands` of package-parts fails when a part is in no Linux job.
+  tool-checks:
+    needs: programs
     if: github.event_name != 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        parts:
+          - host syntax certify image validate
+          - interp front
+          - obligations
+          - nativeproof nativesearch
+          - prove stage rejected
+          - release archive recipe harness
+          - cgen
+          - lint sources publish wasm
+          - table speed
+          - compat
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      RUSTUP_TOOLCHAIN: 1.94.1
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.94.1 --profile minimal --component llvm-tools-preview
-      - run: cargo install cargo-llvm-cov --version 0.6.21 --locked
-      - &native_linux_tools
-        name: Install the native Linux release tools
-        run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
-      - name: Run Rust unit tests and export line coverage
-        run: cargo codecov --features linux-recipe-tests
+      - *take_programs
+      - *unpack_programs
+      - run: sh toolchain/check-tools.sh target/toolchain/makoto-seed ${{ matrix.parts }}
+
+  # No line coverage of the toolchain is measured. This is the coverage that
+  # kamotsu reports for packages.
+  package-coverage:
+    needs: programs
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - *take_programs
+      - *unpack_programs
       - name: Test Makoto coverage through the CLI
-        run: cargo test --locked -p kamotsu --test test_coverage --test instance_coverage --test scalar_text_boundaries
-      - name: Measure the checked parallel-map suite and full entry
-        env:
-          KAMOTSU_PARALLEL_MAP_COVERAGE_DIR: ${{ github.workspace }}/target
-        run: cargo test --locked -p kamotsu --lib parallel_map_full_entry_coverage
+        run: |
+          sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu \
+            instance-coverage test-coverage text-boundaries
+      - name: Measure the checked parallel-map suite and compare every line
+        run: |
+          target/makoto/bin/kamotsu --package examples/parallel-map test --coverage-report target/parallel-map.info
+          {
+            echo SF:examples/parallel-map/src/main.mkt
+            printf 'DA:%s,0\n' 7 8 9
+            printf 'DA:%s,1\n' 18 19 20 26 27 29 34 35 36 43 44 45
+            printf 'LF:15\nLH:12\nend_of_record\n'
+            echo SF:examples/parallel-map/src/map.mkt
+            printf 'DA:%s,1\n' 2 3 10 11 12 13 14 20 21 22 28 29 30
+            printf 'LF:13\nLH:13\nend_of_record\n'
+          } | cmp - target/parallel-map.info
+      # The part `interp` of tool-checks compares the lines that the whole entry reaches.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: line-coverage
-          path: |
-            target/rust-unit.info
-            target/parallel-map.info
-            target/parallel-map-full.info
+          path: target/parallel-map.info
           if-no-files-found: error
-      - name: Check workspace unit line coverage
-        run: |
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-
-          hit = total = 0
-          with open("target/rust-unit.info", encoding="utf-8") as report:
-              for line in report:
-                  if line.startswith("LH:"):
-                      hit += int(line[3:])
-                  elif line.startswith("LF:"):
-                      total += int(line[3:])
-          if not 0 <= hit <= total or total == 0:
-              raise SystemExit("Invalid or empty Rust line coverage report")
-          summary = f"Rust unit tests covered {hit:,} of {total:,} lines ({hit / total:.2%})."
-          print(summary)
-          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as output:
-              print(summary, file=output)
-          if hit * 100 <= total * 90:
-              raise SystemExit("Workspace unit line coverage must exceed 90%")
-          PY
 
   # Lean audits the service model separately from native proof replay.
   service-preludes:
+    needs: programs
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -1297,12 +1359,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - *native_linux_tools
+      - *take_programs
+      - *unpack_programs
+      - &native_linux_tools
+        name: Install the native Linux release tools
+        run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
       - name: Check proof sources and audit templates
         run: |
-          cargo build --locked -p kamotsu --bin kamotsu
-          echo "$PWD/target/debug" >> "$GITHUB_PATH"
-          KAMOTSU="$PWD/target/debug/kamotsu" bash formal/lean/tests/check_tokens.sh
+          echo "$PWD/target/makoto/bin" >> "$GITHUB_PATH"
+          KAMOTSU="$PWD/target/makoto/bin/kamotsu" bash formal/lean/tests/check_tokens.sh
       - &pinned_lean
         name: Prepare the pinned Lean checker
         run: |
@@ -1321,14 +1386,7 @@ jobs:
       - name: Resolve and hash Lean dependencies in search order
         run: MODULE_IDENTITY_CHECK_LEAN=1 sh formal/native/release/module_identity/test.sh
       - name: Check ARM64 trajectory inputs and rejection of false specializations
-        run: KAMOTSU="$PWD/target/debug/kamotsu" LEAN_BIN="$(dirname "$(command -v lean)")" sh formal/native/reconciliation/trajectory.sh --controls
-      - &makoto_seed
-        name: Verify and build the pinned Makoto compiler for audit tools
-        run: &build_makoto_seed |
-          mkdir -p target/toolchain
-          gzip -dc toolchain/seed.c.gz > "$RUNNER_TEMP/seed.c"
-          echo "$(cat toolchain/seed.sha256)  $RUNNER_TEMP/seed.c" | sha256sum -c -
-          cc -std=c11 -O2 -Werror=return-type "$RUNNER_TEMP/seed.c" -o target/toolchain/makoto-seed
+        run: KAMOTSU="$PWD/target/makoto/bin/kamotsu" LEAN_BIN="$(dirname "$(command -v lean)")" sh formal/native/reconciliation/trajectory.sh --controls
       - &observer_driver
         name: Prepare the self-hosted package driver for the Makoto observers
         run: |
@@ -1336,9 +1394,9 @@ jobs:
           sh formal/native/toolchain.sh --prepare "$PWD/target/toolchain/makoto-seed" "$driver"
           echo "MAKOTO_DRIVER=$driver" >> "$GITHUB_ENV"
       - name: Check decoder bodies, conditional execution and false helper arguments
-        run: KAMOTSU="$PWD/target/debug/kamotsu" LEAN_BIN="$(dirname "$(command -v lean)")" python3 -OB formal/native/reconciliation/decode_bodies.py --reader-controls
+        run: KAMOTSU="$PWD/target/makoto/bin/kamotsu" LEAN_BIN="$(dirname "$(command -v lean)")" python3 -OB formal/native/reconciliation/decode_bodies.py --reader-controls
       - name: Check branch address routes, selectors and register writes
-        run: KAMOTSU="$PWD/target/debug/kamotsu" python3 -OB formal/native/reconciliation/branch_helpers.py --portable
+        run: KAMOTSU="$PWD/target/makoto/bin/kamotsu" python3 -OB formal/native/reconciliation/branch_helpers.py --portable
       - name: Check both preludes and the nine host observations
         working-directory: formal/lean
         run: |
@@ -1385,19 +1443,74 @@ jobs:
           leanchecker TagComparison
           python3 -B wire_models.py --controls
 
-  linked-service-proofs:
+  # The Lean profile of releases. Its check looks for Lean where elan puts it,
+  # and leaves most of its parts out when there is none.
+  lean-checks:
+    needs: programs
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    # Include the full linked statement replay and the separate mutation suite.
-    timeout-minutes: 150
-    env: &proof_environment
-      RUSTUP_TOOLCHAIN: 1.94.1
-      KAMOTSU: ${{ github.workspace }}/target/release/kamotsu
-      CARGO_BUILD_JOBS: '2'
-      KAMOTSU_JOBS: '2'
-      KAMOTSU_EVIDENCE_CACHE: 'off'
-      LEAN_NUM_THREADS: '2'
-      RUST_MIN_STACK: '16777216'
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - *take_programs
+      - *unpack_programs
+      - *pinned_lean
+      - name: Check the verifier of the Lean profile
+        run: |
+          version=$(sed 's|^leanprover/lean4:v||' formal/lean/lean-toolchain)
+          mkdir -p "$HOME/.elan/toolchains"
+          ln -s "$PWD/lean-$version-linux" "$HOME/.elan/toolchains/leanprover--lean4---v$version"
+          sh toolchain/check-tools.sh target/toolchain/makoto-seed lean
+
+  # The parts of toolchain/package-tests that no other job names, and all parts
+  # of toolchain/commands. The group `commands` fails when a part is in no job.
+  package-parts:
+    needs: programs
+    if: github.event_name != 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: commands
+            runner: ubuntu-24.04
+            lean: true
+          - group: generated-c
+            runner: ubuntu-24.04
+            parts: amount big-contracts big-release big-values c-bytes c-copies c-crc c-parallel c-ranges c-scalar c-scan c-sha c-slices classroom core-golden input order performance uint
+          - group: profiles
+            runner: ubuntu-24.04
+            parts: carried-std identity linked-updates profile-closed profile-gap profile-legacy profile-new profile-order public-contracts semantic-depth service-examples service-export shifted-claim spec-casts stale-index std-reach
+          - group: releases
+            runner: ubuntu-24.04
+            parts: gate-source release-editable release-editable-program release-editable-selection release-editable-versions soundness-front soundness-goals soundness-ledger source-libraries strict-names
+          - group: proofs
+            runner: ubuntu-24.04
+            parts: proof-closed proof-codec proof-commands proof-contracts proof-contracts-release proof-divrem proof-fields proof-fill proof-gates proof-gates-program proof-induction proof-ledger superoptimize
+          - group: more-proofs
+            runner: ubuntu-24.04
+            parts: proof-item-lock proof-linked-model proof-mask proof-models proof-orphans proof-records proof-recursion proof-search proof-settlement proof-slices proof-symbolic proof-symbolic-limits proof-traits proof-transfer proof-x25519
+          - group: lean-examples
+            runner: ubuntu-24.04
+            lean: true
+            parts: example-codec example-divrem example-fill example-ledger example-mask example-search example-transfer examples gate-certificate gate-release profile-gap-lean script-decision
+          - group: lean-goals
+            runner: ubuntu-24.04
+            lean: true
+            parts: lean-lock lean-recheck lean-recheck-base lean-state-helpers lean-state-large lean-state-literal lean-state-loops lean-state-modes lean-state-native lean-state-nested soundness-accepted soundness-admission soundness-evidence soundness-open soundness-open-more superoptimize-lean
+          - group: libraries
+            runner: ubuntu-24.04
+            lean: true
+            libraries: true
+            parts: example-norito proof-norito proof-norito-examples service-export-string source-bundle-norito
+          # Host programs link the OpenSSL 3 of Homebrew. The sanitizers and
+          # dispatch_apply_f belong to the recipe of macOS.
+          - group: hosts
+            runner: macos-15
+            parts: host-additions host-checks host-crypto host-files host-memory host-promises host-release host-signals host-tests host-tls parallel-build service-sanitizers service-seeds
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1405,30 +1518,125 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'
-      - &proof_tools
-        name: Prepare the compiler and offline proof observers
+      - *take_programs
+      - *unpack_programs
+      - name: Find the parts that no job names
+        if: matrix.group == 'commands'
+        # A part is in a job when a command that runs check.sh or a `parts`
+        # line above names it. service-gate-reader needs a kamotsu of language
+        # 0.1 in KAMOTSU_01, which no job has.
         run: |
-          sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
-          rustup toolchain install 1.94.1 --profile minimal
-          cargo fetch --locked
-          cargo build --release --locked --offline -p kamotsu
-      - *makoto_seed
+          awk '/package-tests\/check\.sh --program/ { on = 1 } on || $1 == "parts:" { print } !/\\$/ { on = 0 }' \
+            .github/workflows/kamotsu-package-tests.yml | tr -s ' "\\' '\n' > "$RUNNER_TEMP/named"
+          echo service-gate-reader >> "$RUNNER_TEMP/named"
+          missing=0
+          for path in toolchain/package-tests/*.sh; do
+            name=$(basename "$path" .sh)
+            case "$name" in check|lib|lib-*) continue ;; esac
+            grep -qxF -- "$name" "$RUNNER_TEMP/named" || { echo "no job runs toolchain/package-tests/$name.sh"; missing=1; }
+          done
+          # The same for the parts of check-tools.sh: the lists of tool-checks,
+          # and what other Linux and macOS steps name. The bootstrap job runs
+          # toolchain/core/check.sh itself.
+          awk '/^  [a-z]/ { on = $1 == "tool-checks:" } on && $1 == "-" && $2 !~ /:$/ { print }
+               sub(/.*check-tools\.sh target\/toolchain\/makoto-seed /, "") { print }' \
+            .github/workflows/kamotsu-package-tests.yml | tr -s ' ' '\n' > "$RUNNER_TEMP/tools"
+          echo core >> "$RUNNER_TEMP/tools"
+          tools=$(sed -n '/^parts="/,/"$/p' toolchain/check-tools.sh | sed 's/^parts=//' | tr -d '"')
+          test -n "$tools"
+          for name in $tools; do
+            grep -qxF -- "$name" "$RUNNER_TEMP/tools" || { echo "no job runs the part $name of toolchain/check-tools.sh"; missing=1; }
+          done
+          test "$missing" = 0
+      - name: Install what the parts use on Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bc clang lld musl-dev libclang-rt-dev
+      - name: Put the pinned Lean where elan keeps it
+        if: matrix.lean
+        run: |
+          version=$(sed 's|^leanprover/lean4:v||' formal/lean/lean-toolchain)
+          archive="lean-$version-linux.tar.zst"
+          curl -fLsS --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/$archive" -o "$archive"
+          echo "$(cat formal/lean/lean-toolchain.sha256)  $archive" | sha256sum --check
+          tar --zstd -xf "$archive"
+          mkdir -p "$HOME/.elan/toolchains"
+          ln -s "$PWD/lean-$version-linux" "$HOME/.elan/toolchains/leanprover--lean4---v$version"
+      - name: Fetch and verify the libraries that Norito links
+        if: matrix.libraries
+        working-directory: libraries
+        run: |
+          python3 -B - <<'PY'
+          from pathlib import Path
+          from checkout import checkout, load_sources
+
+          root = Path.cwd().resolve()
+          pins = load_sources(root)
+          for name in ("norito", "sha2", "simdutf8"):
+              checkout(root, name, pins[name], check=False)
+          PY
+      - name: Build blst from its pinned source
+        if: matrix.group == 'hosts'
+        run: |
+          pins=crates/makoto-cgen/src/recipe/windows/providers.json
+          archive="$RUNNER_TEMP/blst.tar.gz"
+          curl -fLsS --retry 3 "$(jq -r .blst.url "$pins")" -o "$archive"
+          echo "$(jq -r .blst.sha256 "$pins")  $archive" | shasum -a 256 --check
+          work="$RUNNER_TEMP/blst" prefix=target/host-libs/blst
+          mkdir -p "$work" "$prefix/include" "$prefix/lib"
+          tar -xzf "$archive" -C "$work" --strip-components=1
+          cp "$work/blst/bindings/blst.h" "$work/blst/bindings/blst_aux.h" "$prefix/include/"
+          for source in src/server.c build/assembly.S; do
+            cc -O2 -fno-builtin -fPIC -D__BLST_PORTABLE__ -c "$work/blst/$source" -o "$work/${source##*/}.o"
+          done
+          ar rcs "$prefix/lib/libblst.a" "$work/server.c.o" "$work/assembly.S.o"
+      - name: Run every part of the commands
+        if: matrix.group == 'commands'
+        run: JOBS=2 sh toolchain/commands/check.sh --program target/makoto/bin/kamotsu
+      - name: Run the parts of this group
+        if: matrix.parts
+        env:
+          PARTS: ${{ matrix.parts }}
+          # Norito is proved several times only when this is set.
+          LONG: ${{ matrix.libraries && '1' || '' }}
+        # A part that this host cannot run says why, and check.sh then fails.
+        # The names have no spaces.
+        run: JOBS=2 sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu $PARTS
+
+  linked-service-proofs:
+    needs: programs
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # Include the full linked statement replay and the separate mutation suite.
+    timeout-minutes: 150
+    env: &proof_environment
+      KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu
+      KAMOTSU_JOBS: '2'
+      KAMOTSU_EVIDENCE_CACHE: 'off'
+      LEAN_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - *take_programs
+      - *unpack_programs
+      - *native_linux_tools
       - name: Check the allocation guarantee and every failure in the store demo
-        run: |
-          cargo test --release --locked --offline -p makoto-front --lib -- kvstore_ tests_02::alloc_result
-          cargo test --release --locked --offline -p kamotsu --test services_reserve
-          cargo test --release --locked --offline -p kamotsu --test services_acceptance -- kvstore_demo_
+        run: sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu service-reserve service-store-demo
       - name: Replay both libraries and the linked store before installing Lean
         run: |
           out="$RUNNER_TEMP/linked-service-proofs"
           mkdir "$out"
-          cp target/release/kamotsu "$out/kamotsu"
+          cp -R target/makoto "$out/makoto"
           export PATH=/usr/bin:/bin
-          "$out/kamotsu" --package std/text proof-coverage --report "$out/text.json"
-          "$out/kamotsu" --package std/collections proof-coverage --report "$out/collections.json"
-          "$out/kamotsu" --package examples/0.2/kvstore proof-coverage --report "$out/kvstore.json"
+          tool="$out/makoto/bin/kamotsu"
+          "$tool" --package std/text proof-coverage --report "$out/text.json"
+          "$tool" --package std/collections proof-coverage --report "$out/collections.json"
+          "$tool" --package examples/0.2/kvstore proof-coverage --report "$out/kvstore.json"
       - *pinned_lean
-      - name: Build the proof library before Ukehi runs its Lean tests
+      - name: Build the proof library
         working-directory: formal/lean
         run: |
           lake build --wfail Makoto Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination
@@ -1436,7 +1644,9 @@ jobs:
             test -s ".lake/build/lib/lean/Makoto/$module.olean"
           done
       - name: Check Ukehi obligations, loop initialization and moved switch inputs
-        run: cargo test --release --locked --offline -p ukehi
+        run: |
+          sh toolchain/check-tools.sh target/toolchain/makoto-seed obligations
+          sh toolchain/obligations/check.sh target/toolchain/makoto-seed lean
       - name: Build the Makoto front end, emitter and observers once for the linked audits
         run: |
           root="$PWD"
@@ -1460,7 +1670,7 @@ jobs:
           out="$RUNNER_TEMP/linked-service-proofs"
           lake env bash audit/NativeProof/linked_library_coverage.sh --release --prove-all \
             --text "$out/text.json" --collections "$out/collections.json" --kvstore "$out/kvstore.json" \
-            --kamotsu "$out/kamotsu" --report-controls --remaining "$out/remaining.tsv" \
+            --kamotsu "$out/makoto/bin/kamotsu" --report-controls --remaining "$out/remaining.tsv" \
             --traces "$out/traces.json"
           test -s "$out/traces.json"
           test -f "$out/remaining.tsv"
@@ -1472,6 +1682,7 @@ jobs:
   # The full Core audit and the linked library replays are independent.
   # Give each its own immutable compiler and time budget.
   s1-proofs:
+    needs: programs
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -1483,14 +1694,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'
-      - *proof_tools
-      - *makoto_seed
+      - *take_programs
+      - *unpack_programs
+      - *native_linux_tools
       - name: Test S1 replay inputs and rejection controls
         run: |
           sh formal/native/s1_calls/test.sh
           sh formal/native/s1_host/test.sh
-      - name: Replay signed endpoint, joined length and disjoint read proofs
-        run: cargo test --release --locked --offline -p kamotsu --lib -- joined_lengths_after_repeated_slice_and_box_calls joined_slice_reads_ signed_ranges_ signed_rectangles_
       - *pinned_lean
       - &s1_release_observer
         name: Build the S1 production observer once for the release checks
@@ -1503,15 +1713,16 @@ jobs:
           sha256sum "$observer"
           echo "S1_PRODUCTION_OBSERVER=$observer" >> "$GITHUB_ENV"
       - name: Check S1 execution, generated rules and independently verified 0.2 releases
-        run: bash formal/lean/audit/S1/check.sh --release --controls --jobs 2 --kamotsu target/release/kamotsu
+        run: bash formal/lean/audit/S1/check.sh --release --controls --jobs 2 --kamotsu target/makoto/bin/kamotsu
       - name: Check S1 reservation, allocation failure and storage lifetimes
-        run: bash formal/lean/audit/S1/check.sh --reserve-storage --release --jobs 1 --kamotsu target/release/kamotsu
+        run: bash formal/lean/audit/S1/check.sh --reserve-storage --release --jobs 1 --kamotsu target/makoto/bin/kamotsu
       - name: Check S1 task ownership, join progress and the worker release
-        run: bash formal/lean/audit/S1/check.sh --task-rights --release --jobs 1 --kamotsu target/release/kamotsu
+        run: bash formal/lean/audit/S1/check.sh --task-rights --release --jobs 1 --kamotsu target/makoto/bin/kamotsu
       - name: Check S1 loan restoration and array and vector releases
-        run: bash formal/lean/audit/S1/nested_loans.sh --regions --release --jobs 1 --kamotsu target/release/kamotsu
+        run: bash formal/lean/audit/S1/nested_loans.sh --regions --release --jobs 1 --kamotsu target/makoto/bin/kamotsu
 
   s1-core-vc:
+    needs: programs
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # Allow the control packages to build after the Core proofs.
@@ -1524,23 +1735,24 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'
-      - *proof_tools
-      - *makoto_seed
+      - *take_programs
+      - *unpack_programs
+      - *native_linux_tools
       - *pinned_lean
       - *observer_driver
       - *s1_release_observer
       - name: Derive execution from ordered rules 2 statements and check three faulty programs
-        run: bash formal/lean/audit/S1/core_vc.sh --release --controls --jobs 2 --kamotsu target/release/kamotsu
+        run: bash formal/lean/audit/S1/core_vc.sh --release --controls --jobs 2 --kamotsu target/makoto/bin/kamotsu
       - name: Check the eleven integer carriers, interval endpoints and signed negation
-        run: bash formal/lean/audit/S1/core_vc.sh --widths --release --jobs 2 --kamotsu target/release/kamotsu
+        run: bash formal/lean/audit/S1/core_vc.sh --widths --release --jobs 2 --kamotsu target/makoto/bin/kamotsu
       - name: Check mixed-width function tables and acyclic calls
-        run: bash formal/lean/audit/S1/core_vc.sh --calls --release --jobs 2 --kamotsu target/release/kamotsu
+        run: bash formal/lean/audit/S1/core_vc.sh --calls --release --jobs 2 --kamotsu target/makoto/bin/kamotsu
       - name: Check direct recursion and both lexicographic termination controls
-        run: bash formal/lean/audit/S1/core_vc.sh --rec --release --jobs 2 --kamotsu target/release/kamotsu
+        run: bash formal/lean/audit/S1/core_vc.sh --rec --release --jobs 2 --kamotsu target/makoto/bin/kamotsu
       - name: Check loop invariant entry, preservation and termination
-        run: bash formal/lean/audit/S1/core_vc.sh --loop --release --jobs 2 --kamotsu target/release/kamotsu
+        run: bash formal/lean/audit/S1/core_vc.sh --loop --release --jobs 2 --kamotsu target/makoto/bin/kamotsu
       - name: Replay typed nested loan histories and check the five Core inventories
-        run: bash formal/lean/audit/S1/nested_loans.sh --program --release --jobs 2 --kamotsu target/release/kamotsu
+        run: bash formal/lean/audit/S1/nested_loans.sh --program --release --jobs 2 --kamotsu target/makoto/bin/kamotsu
       # Each driver needs a resolved native compiler. The macOS package
       # job can legitimately finish its recipe check without one.
       - name: Check linked image controls and refutation replay
@@ -1551,9 +1763,8 @@ jobs:
         run: |
           # The standalone observer controls use a separate unoptimized build.
           unset S1_PRODUCTION_OBSERVER
-          export KAMOTSU="$PWD/target/release/kamotsu"
-          cargo build --release --locked --offline -p makotoc --bin makotoc
-          export MAKOTOC="$PWD/target/release/makotoc"
+          export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
+          export MAKOTOC="$PWD/target/makoto/bin/makotoc"
           for package in binding_controls compression initial_effects update_effects sha_wrappers padding_effects copy_loop core_controls crc64_machine ccitt_machine utf8_machine inventory image_controls proof_sources checked_replay checked_workers \
                          s1_calls s1_contracts s1_echo_rows s1_goals s1_sites s1_package s1_comparison s1_validator s1_erased s1_transfer \
                          s1_host s1_archive s1_scalar cooperative raw_runs release/encoder release/revision release/call_rank \
@@ -1650,6 +1861,7 @@ jobs:
           bash formal/native/s1_borrow/test.sh
           bash formal/native/s1_joint/test.sh
           bash formal/native/s1_product/test.sh
+          bash formal/native/reconciliation/tools_test.sh target/makoto/bin
           sh formal/native/reconciliation/sail_heap.sh --controls
           sh formal/native/release/controls/word_tests.sh
           sh formal/native/release/crc_bindings/memory.sh
@@ -1685,6 +1897,7 @@ jobs:
           bash formal/search/runner/test.sh
 
   s1-direct-receipts:
+    needs: programs
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -1696,19 +1909,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'
-      - *proof_tools
-      - *makoto_seed
-      - name: Freeze the release compiler and its native proof test harness
+      - *take_programs
+      - *unpack_programs
+      - *native_linux_tools
+      - name: Freeze the release compiler and build the proof observer
         run: |
-          set -o pipefail
           out="$RUNNER_TEMP/s1-receipts"
           mkdir "$out"
-          harness=$(cargo test --release --locked --offline -p kamotsu --lib --no-run \
-            --message-format=json-render-diagnostics | jq -ser '
-              [.[] | select(.target.kind == ["lib"] and .target.name == "kamotsu" and .executable) | .executable]
-              | if length == 1 then .[0] else error("missing unique kamotsu harness") end')
-          install -m 0555 target/release/kamotsu "$out/kamotsu"
-          install -m 0555 "$harness" "$out/harness"
+          cp -R target/makoto "$out/makoto"
+          MAKOTO_SEED="$PWD/target/toolchain/makoto-seed" sh toolchain/nativeproof/observe/build.sh "$out/harness"
+          chmod -R a-w "$out"/*
       - *pinned_lean
       - name: Build the unoptimized S1 production observer once for the direct receipts
         env:
@@ -1718,18 +1928,18 @@ jobs:
         run: |
           out="$RUNNER_TEMP/s1-receipts"
           bash formal/lean/audit/S1/corevc_native.sh \
-            --kamotsu "$out/kamotsu" --harness "$out/harness" --output "$out/minimum"
-          bash formal/lean/audit/S1/corevc_native.sh --inventory --kamotsu "$out/kamotsu" \
+            --kamotsu "$out/makoto/bin/kamotsu" --harness "$out/harness" --output "$out/minimum"
+          bash formal/lean/audit/S1/corevc_native.sh --inventory --kamotsu "$out/makoto/bin/kamotsu" \
             --checked "$out/minimum" --report "$out/minimum.json"
       - name: Check Distance, loop and recursive receipts using only local Minimum imports
         run: |
           out="$RUNNER_TEMP/s1-receipts"
           for program in distance loop rec; do
             bash formal/lean/audit/S1/corevc_native.sh --program "$program" \
-              --kamotsu "$out/kamotsu" --harness "$out/harness" \
+              --kamotsu "$out/makoto/bin/kamotsu" --harness "$out/harness" \
               --reuse-imports "$out/minimum" --output "$out/$program"
           done
-          bash formal/lean/audit/S1/corevc_native.sh --inventory --kamotsu "$out/kamotsu" \
+          bash formal/lean/audit/S1/corevc_native.sh --inventory --kamotsu "$out/makoto/bin/kamotsu" \
             --checked "$out/distance" --distance --report "$out/distance.json"
 
   linux-host-contracts:
@@ -1758,6 +1968,7 @@ jobs:
           if-no-files-found: error
 
   linux-services:
+    needs: programs
     if: github.event_name != 'workflow_dispatch'
     strategy:
       fail-fast: false
@@ -1767,42 +1978,40 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     env:
-      RUSTUP_TOOLCHAIN: 1.94.1
       KAMOTSU_JOBS: '2'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.94.1 --profile minimal
+      - *take_programs
+      - *unpack_programs
       - run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev python3-cryptography libssl-dev curl jq
       - name: Check release, independent verification, allocation faults and all 16 scheduler seeds
         if: matrix.suite == 'acceptance'
-        # The static musl recipe cannot link the package sanitizer builds.
-        # linux-host-contracts exercises the C runtime under glibc sanitizers.
+        # The static musl recipe cannot link the package sanitizer builds of
+        # the part service-sanitizers. linux-host-contracts exercises the C
+        # runtime under glibc sanitizers.
         run: |
-          cargo test --release --locked -p kamotsu --test services_acceptance \
-            -- --include-ignored --skip _native_and_sanitized --test-threads=2
+          JOBS=2 sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu \
+            service-conventions service-packages service-packages-store service-packages-echo service-frame \
+            service-mutants service-sorted service-echo-review service-merge service-seeds-linux \
+            service-store service-store-demo service-store-faults service-store-history service-collision \
+            service-trace service-checklist
       - name: Check service contracts, refusal cases, environment and loopback
         if: matrix.suite == 'acceptance'
         run: |
-          # The graph benchmarks in services_std invoke makotoc alongside kamotsu.
-          cargo build --release --locked -p makotoc
-          cargo test --release --locked -p kamotsu \
-            --test services_std --test services_core --test services_soundness \
-            --test services_reserve --test services_env --test services_tcp \
-            --test services_plan_recipe \
-            -- --include-ignored --skip s2_20_moved_on_one_branch \
-            --skip s2_40_drops_on_question_and_break --test-threads=2
+          JOBS=2 sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu \
+            service-std-chain service-std-text service-generators service-graph-bench \
+            service-release-bigint service-release-collections service-release-snapshot \
+            service-release-text service-release-uint service-snapshot \
+            service-core service-refused service-open service-open-more service-native service-shapes service-traits \
+            service-reserve service-env service-tcp service-plan service-plan-tokio
       - name: Verify test-signed services fixtures and reproduce their Linux releases
         if: matrix.suite == 'acceptance'
-        run: |
-          cargo build --release --locked -p kamotsu --bin kamotsu --example echo_core
-          /usr/bin/python3 -B scripts/check-services-linux.py --observer target/release/examples/echo_core
+        run: /usr/bin/python3 -B scripts/check-services-linux.py --observer target/makoto/bin/makotoc
       - name: Reproduce the in-tree framework library releases and check their example inventories
         if: matrix.suite == 'frameworks'
-        run: |
-          cargo build --release --locked -p kamotsu -p makotoc
-          /usr/bin/python3 -B scripts/check-services-frameworks.py
+        run: /usr/bin/python3 -B scripts/check-services-frameworks.py
       - name: Check the Tokio interpreter with 10,000 tasks for each of 16 scheduler seeds
         if: matrix.suite == 'frameworks'
         run: /usr/bin/python3 -B scripts/check-services-frameworks.py --tokio-seeds --jobs 2
@@ -1819,6 +2028,7 @@ jobs:
         run: /usr/bin/python3 -B scripts/unix-crypto/test_build.py
 
   linux-native-release:
+    needs: programs
     if: github.event_name != 'workflow_dispatch'
     strategy:
       fail-fast: false
@@ -1826,52 +2036,54 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
-    env:
-      RUSTUP_TOOLCHAIN: 1.94.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.94.1 --profile minimal
+      - *take_programs
+      - *unpack_programs
       - run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
       - name: Build, run, independently verify, and reproduce a Linux release
         run: |
-          cargo test --release --locked -p makoto-cgen --lib recipe::
-          cargo test --release --locked -p makoto-cgen --lib host_libraries::
-          cargo test --release --locked -p makoto-cgen --test linux_services -- --ignored
+          # The parts of check-tools.sh recipe, and the builds that need clang and lld.
+          sh toolchain/recipe/check.sh --keep target/recipe target/toolchain/makoto-seed units screen windows_lists provider \
+            plain wide rebuilt selectors libc runtime tasks directory
           bash crates/makoto-cgen/tests/runtime/linux-musl.sh
-          cargo test --release --locked -p kamotsu --test services_gate -- --include-ignored --skip a_02_certificate_given_to_a_01_reader --test-threads=1
-          cargo test --release --locked -p kamotsu --test services_wording -- --include-ignored
-          cargo test --release --locked -p makoto-cgen --lib static_libc_does_not_expand_generated_program_runtime -- --ignored
-          cargo test --release --locked -p kamotsu --test native_proofs executable -- --ignored --test-threads=1
-          cargo test --release --locked -p kamotsu --lib parallel_map_full_entry_matches_native -- --ignored
-
-      - name: Check linked countdowns and build the library verifier
+          JOBS=1 sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu \
+            service-gate service-gate-files service-gate-world service-wording proof-programs
+      - name: Compare the stored suites compiled for Linux with the interpreter
         run: |
-          cargo test --release --locked -p kamotsu --test linked_countdown -- --test-threads=2
-          cargo build --release --locked -p kamotsu
+          mkdir target/harness
+          sh toolchain/harness/build.sh target/toolchain/makoto-seed target/harness/core-tests
+          sh toolchain/harness/build.sh --cases target/toolchain/makoto-seed target/harness/cases target/harness/tests
+          sh toolchain/harness/build.sh --judge target/toolchain/makoto-seed target/harness/judge
+          sh toolchain/harness/check.sh --built target/harness \
+            target/makoto/libexec/makoto/core-emit-c target/recipe/native-recipe
+      - name: Run the full parallel-map entry as a native release
+        run: |
+          target/makoto/bin/kamotsu --package examples/parallel-map build --release --unreviewed
+          examples/parallel-map/target/release/parallel-map > "$RUNNER_TEMP/said" 2>&1
+          test ! -s "$RUNNER_TEMP/said"
+      - name: Check linked countdowns
+        run: JOBS=2 sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu linked-countdown linked-map
       - *pinned_libraries
       - name: Compare all eight Core identities and 0.1 manifests
-        run: cargo test --release --locked -p kamotsu --test services_digests
+        run: sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu service-digests
       - name: Verify pinned libraries and compare checked native execution
         run: |
           /usr/bin/python3 -B scripts/check-services-libraries.py --standalone --native
           /usr/bin/python3 -B libraries/conformance/base64/compare.py
       - name: Compare the shared numeric writers and RS16 implementation
         run: |
-          cargo build --release --locked -p makotoc
           /usr/bin/python3 -B libraries/studies/host-callers/writers/check.py
           /usr/bin/python3 -B libraries/studies/host-callers/rs16/check.py --controls
           /usr/bin/python3 -B libraries/studies/host-callers/check_primitives.py
       - name: Check field and digest trials under wide slice bounds
         run: /usr/bin/python3 -B libraries/studies/host-callers/fields/check.py --controls
-      - name: Verify and build the pinned Makoto compiler for stream checks
-        if: matrix.runner == 'ubuntu-24.04'
-        run: *build_makoto_seed
       - name: Check the BLAKE3 stream, carry proofs and reference outputs
         if: matrix.runner == 'ubuntu-24.04'
         run: |
-          cp "$RUNNER_TEMP/seed.c" target/toolchain/seed.c
+          gzip -dc toolchain/seed.c.gz > target/toolchain/seed.c
           sh toolchain/tools.sh target/toolchain/makoto-seed target/toolchain toolchain --through-checked
           /usr/bin/python3 -B libraries/studies/host-callers/diagnostics/blake3.py --controls
       - name: Verify the pinned record readers and reject altered proof weights
@@ -1879,11 +2091,11 @@ jobs:
       - name: Verify committee bitmap proofs and compare compiled signer decisions
         run: |
           /usr/bin/python3 -B libraries/studies/host-callers/diagnostics/signer_compare.py \
-            --kamotsu target/release/kamotsu
+            --kamotsu target/makoto/bin/kamotsu
       - name: Verify committee certificates and compare compiled timeout decisions
         run: |
           /usr/bin/python3 -B libraries/studies/host-callers/diagnostics/signer_compare.py \
-            --certificates --kamotsu target/release/kamotsu
+            --certificates --kamotsu target/makoto/bin/kamotsu
       - name: Check configuration trial assertions, example coverage and reader limits
         if: matrix.runner == 'ubuntu-24.04'
         env:
@@ -1893,19 +2105,21 @@ jobs:
           trial="$RUNNER_TEMP/configuration-trial"
           # The mutation controls below track the original open-goal inventory.
           /usr/bin/python3 -B "$study/export.py" --original iroha_config "$trial"
-          target/release/kamotsu --package "$trial/iroha_config" proof-coverage --report "$trial/coverage.json"
+          target/makoto/bin/kamotsu --package "$trial/iroha_config" proof-coverage --report "$trial/coverage.json"
           /usr/bin/python3 -B "$study/diagnostics/check.py" --config-regressions --open-goals "$trial/open.tsv" "$trial"
-          /usr/bin/python3 -B "$study/diagnostics/controls.py" --kamotsu target/release/kamotsu "$trial"
+          /usr/bin/python3 -B "$study/diagnostics/controls.py" --kamotsu target/makoto/bin/kamotsu "$trial"
           /usr/bin/python3 -B "$study/diagnostics/quantity.py" "$trial"
           /usr/bin/python3 -B "$study/diagnostics/numeric_frame.py" "$trial"
           /usr/bin/python3 -B "$study/diagnostics/decimal.py" "$trial"
           /usr/bin/python3 -B "$study/diagnostics/signed_residue.py" "$trial"
-          /usr/bin/python3 -B "$study/operator/check.py" --kamotsu target/release/kamotsu "$trial"
+          /usr/bin/python3 -B "$study/operator/check.py" --kamotsu target/makoto/bin/kamotsu "$trial"
       - name: Compare edited service proofs with fresh releases
         if: matrix.runner == 'ubuntu-24.04'
         run: /usr/bin/python3 -B scripts/check-services-cache.py
 
-  windows-native-release:
+  # The programs do not run on Windows yet. No Windows machine has run these
+  # steps. The three jobs below need the kamotsu.exe that they build.
+  windows-programs:
     strategy: &windows_targets
       fail-fast: false
       matrix:
@@ -1913,39 +2127,14 @@ jobs:
           - { runner: windows-2025, arch: x86_64 }
           - { runner: windows-11-arm, arch: aarch64 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
-    defaults:
-      run:
-        shell: pwsh
-    env:
-      RUSTUP_TOOLCHAIN: 1.94.1-${{ matrix.arch }}-pc-windows-msvc
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - &windows_rust
-        name: Confirm the native Windows host and install Rust
-        run: |
-          if ($env:WINDOWS_OPERATOR -eq 'true' -and
-              ($env:GITHUB_REF -ne 'refs/heads/master' -or $env:GITHUB_REPOSITORY -ne 'soramitsu/makoto')) {
-            throw "Production qualification requires soramitsu/makoto master"
-          }
-          if ($env:MAKOTO_WINDOWS_DELEGATED_REVIEW) {
-            python -B formal/native/windows/approval.py
-            if ($LASTEXITCODE) { throw "Delegated review mismatch" }
-          }
-          $expected = if ('${{ matrix.arch }}' -eq 'aarch64') { 'Arm64' } else { 'X64' }
-          $actual = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-          if ($actual.ToString() -ne $expected) { throw "Expected $expected Windows, found $actual" }
-          Write-Host "Native Windows host $actual"
-          rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
-      - &review_dependencies
-        run: 'python -m pip install --only-binary=:all: cryptography'
-      - name: Preserve pinned library bytes with Git for Windows
-        run: python -B -m unittest libraries.test_checkout.CheckoutTests.test_checkout_preserves_lf_with_automatic_crlf_enabled
-      # The checked instruction sequences and stack offsets depend on codegen.
       - &windows_llvm
         name: Select LLVM 20.1.8 for the Windows tests and proof inputs
+        shell: pwsh
         run: |
           if ('${{ matrix.arch }}' -eq 'aarch64') {
             $asset = 'LLVM-20.1.8-woa64.exe'
@@ -1972,10 +2161,69 @@ jobs:
             & "$bin/$tool" --version
             if ($LASTEXITCODE -ne 0) { throw "Cannot run $tool" }
           }
-      - run: cargo build --release --locked -p kamotsu -p makotoc
+      - name: Build makoto-seed.exe, kamotsu.exe and makotoc.exe with the programs that they start
+        shell: bash
+        env:
+          WINDOWS_CC: C:/Program Files/LLVM/bin/clang.exe
+        run: |
+          mkdir -p target/toolchain target/makoto
+          gzip -dc toolchain/seed.c.gz > target/seed.c
+          [ "$(sha256sum < target/seed.c | cut -c1-64)" = "$(cat toolchain/seed.sha256)" ]
+          sh toolchain/host/windows/cc -std=c11 -O2 -Werror=return-type target/seed.c -o target/toolchain/makoto-seed.exe
+          # This takes about two compilations, so it comes before the long build.
+          sh toolchain/host/windows/check.sh target/toolchain/makoto-seed.exe
+          sh toolchain/package.sh --jobs 3
+          unzip -q target/packages/makoto-${{ matrix.arch }}-pc-windows-msvc.zip -d target/makoto
+          target/makoto/bin/kamotsu.exe --version
+          tar -cf target/programs.tar target/toolchain/makoto-seed.exe target/makoto
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: makoto-programs-${{ runner.os }}-${{ runner.arch }}
+          path: target/programs.tar
+          if-no-files-found: error
+          overwrite: true
+
+  windows-native-release:
+    needs: windows-programs
+    strategy: *windows_targets
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    # check-tools.sh compiles too.
+    env:
+      WINDOWS_CC: C:/Program Files/LLVM/bin/clang.exe
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - &windows_host
+        name: Confirm the native Windows host
+        run: |
+          if ($env:WINDOWS_OPERATOR -eq 'true' -and
+              ($env:GITHUB_REF -ne 'refs/heads/master' -or $env:GITHUB_REPOSITORY -ne 'soramitsu/makoto')) {
+            throw "Production qualification requires soramitsu/makoto master"
+          }
+          if ($env:MAKOTO_WINDOWS_DELEGATED_REVIEW) {
+            python -B formal/native/windows/approval.py
+            if ($LASTEXITCODE) { throw "Delegated review mismatch" }
+          }
+          $expected = if ('${{ matrix.arch }}' -eq 'aarch64') { 'Arm64' } else { 'X64' }
+          $actual = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          if ($actual.ToString() -ne $expected) { throw "Expected $expected Windows, found $actual" }
+          Write-Host "Native Windows host $actual"
+      - &review_dependencies
+        run: 'python -m pip install --only-binary=:all: cryptography'
+      - name: Preserve pinned library bytes with Git for Windows
+        run: python -B -m unittest libraries.test_checkout.CheckoutTests.test_checkout_preserves_lf_with_automatic_crlf_enabled
+      # The checked instruction sequences and stack offsets depend on codegen.
+      - *windows_llvm
+      - *take_programs
+      - *unpack_programs
       - name: Compare Windows declarations with the SDK and check scheduler objects
         env:
-          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu.exe
         run: |
           & ./formal/native/windows/sdk_cases/run.ps1 -Architecture ${{ matrix.arch }}
           python -B formal/native/windows/scheduler.py clocks --architecture ${{ matrix.arch }}
@@ -1988,7 +2236,7 @@ jobs:
       - name: Exercise scheduler histories, file publication and COFF readers
         shell: bash
         env:
-          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu.exe
         run: sh formal/native/windows/scheduler_cases/test.sh
       - name: Compare Windows proof readers with the interpreter on the producer
         run: |
@@ -1997,39 +2245,66 @@ jobs:
             $package = Join-Path $env:RUNNER_TEMP "reader-$name"
             New-Item -ItemType Directory -Path $package | Out-Null
             Copy-Item -Recurse -Path "$source/src", "$source/Kamotsu.toml" -Destination $package
-            & ./target/release/kamotsu.exe --package $package test --native
+            & ./target/makoto/bin/kamotsu.exe --package $package test --native
             if ($LASTEXITCODE -ne 0) { throw "Native Windows reader test failed for $name" }
           }
-      - name: Run workspace unit tests on native Windows
-        run: cargo unit --release
+      # None of the steps from here to the emitters has run on Windows yet. Their branches
+      # for Windows were tried with stand-ins on macOS. A log names with NOT RUN what a part
+      # leaves out here. The parts core, lean and compat are missing, see tool-checks.
+      - name: Run the checks of each component on native Windows
+        shell: bash
+        run: |
+          sh toolchain/check-tools.sh target/toolchain/makoto-seed.exe \
+            host syntax certify image validate interp front obligations nativeproof nativesearch \
+            prove stage rejected release archive lint sources publish wasm table speed
+      # On Windows this has the parts selectors, windows_images and windows_services of
+      # toolchain/recipe/check.sh: test suites, both images, the services client in C and
+      # four tasks that share a lock.
+      - name: Check the Windows recipe, its images and the services client
+        shell: bash
+        run: |
+          export CC="$PWD/toolchain/host/windows/cc"
+          sh toolchain/recipe/check.sh --keep target/recipe target/toolchain/makoto-seed.exe
+      - name: Compare the stored suites compiled for Windows with the interpreter
+        shell: bash
+        run: |
+          export CC="$PWD/toolchain/host/windows/cc"
+          mkdir target/harness
+          sh toolchain/harness/build.sh target/toolchain/makoto-seed.exe target/harness/core-tests
+          sh toolchain/harness/build.sh --cases target/toolchain/makoto-seed.exe target/harness/cases target/harness/tests
+          sh toolchain/harness/build.sh --judge target/toolchain/makoto-seed.exe target/harness/judge
+          sh toolchain/harness/check.sh --built target/harness \
+            target/makoto/libexec/makoto/core-emit-c target/recipe/native-recipe
       - name: Check UTF-8 allocation boundaries and reference CRCs on native Windows
         shell: bash
         run: sh toolchain/maintainer/kernel-test.sh --windows ${{ matrix.arch }}
-      - name: Compare generated C with the interpreter on Windows
-        run: cargo test --release --locked -p makoto-cgen --test behavior
-      - run: cargo test --release --locked -p makoto-cgen --lib both_windows_images_are_reproducible_and_restrict_imports -- --ignored
-      - run: cargo test --release --locked -p makoto-cgen --lib windows_emitted_harness_dispatches_only_valid_selectors -- --ignored
-      - name: Check the freestanding Windows services ABI and link closure
-        run: cargo test --release --locked -p makoto-cgen --lib windows_services -- --include-ignored
+      # CC compiles the programs of the Makoto compiler. The script takes clang.exe itself
+      # for the emitted C, whose results it compares with the interpreter in `same`.
+      - name: Check the C and Metal emitters and run the emitted C on Windows
+        shell: bash
+        run: |
+          export CC="$PWD/toolchain/host/windows/cc"
+          sh toolchain/cgen/check.sh target/toolchain/makoto-seed.exe
       - name: Exercise cancellation and completion races on Windows
         env:
-          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu.exe
         run: python -B formal/native/windows/scheduler.py --architecture ${{ matrix.arch }}
       - name: Test Windows review policies with disposable keys
-        run: cargo test --release --locked -p kamotsu --test reviews windows_review -- --include-ignored
+        shell: bash
+        run: sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu.exe review-windows review-windows-release
       - name: Reject all four echo contract regressions
-        run: cargo test --release --locked -p kamotsu --test services_acceptance -- --exact echo_rejects_review_mutations
-      - run: cargo build --release --locked -p kamotsu --example echo_core
+        shell: bash
+        run: sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu.exe service-echo-review
       - name: Build, verify and reproduce Windows services releases
-        run: python -B scripts/check-windows-services.py --kamotsu target/release/kamotsu.exe --architecture ${{ matrix.arch }} --observer target/release/examples/echo_core.exe
+        run: python -B scripts/check-windows-services.py --kamotsu target/makoto/bin/kamotsu.exe --architecture ${{ matrix.arch }} --observer target/makoto/bin/makotoc.exe
       - name: Check detached AI approvals against the CI fixture policies
         env:
-          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu.exe
         run: python -B scripts/check-windows-reviews.py --policies scripts/windows-reviews/policies --approvals scripts/windows-reviews/signatures.json --export target/windows-reviewed
       - name: Bind independent approvals to the console and services releases
         if: env.WINDOWS_OPERATOR == 'true'
         env: &operator_inputs
-          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu.exe
           MAKOTO_WINDOWS_POLICIES: ${{ vars.MAKOTO_WINDOWS_POLICIES }}
           MAKOTO_WINDOWS_SIGNATURES: ${{ vars.MAKOTO_WINDOWS_SIGNATURES }}
         run: python -B scripts/check-windows-reviews.py --operator-env --match target/windows-reviewed
@@ -2038,24 +2313,32 @@ jobs:
           github.repository == 'soramitsu/makoto' && github.ref == 'refs/heads/master' &&
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
-          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu.exe
         run: '& ./formal/native/windows/build_identity/create.ps1 -Architecture ${{ matrix.arch }} -Directory target/windows-reviewed'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-reviewed-${{ matrix.arch }}-${{ github.run_attempt }}
           path: target/windows-reviewed
           if-no-files-found: error
-      - run: cargo test --release --locked -p kamotsu --test generator --test test_coverage --test scalar_text_boundaries
+      - name: Check generators, coverage and text boundaries
+        shell: bash
+        run: |
+          sh toolchain/commands/check.sh --program target/makoto/bin/kamotsu.exe generate
+          sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu.exe test-coverage text-boundaries
       - name: Run the parallel-map package tests with native execution and coverage
-        run: ./target/release/kamotsu.exe --package examples/parallel-map test --native --coverage
+        run: ./target/makoto/bin/kamotsu.exe --package examples/parallel-map test --native --coverage
       - name: Compare the full parallel-map entry with its native executable
-        run: cargo test --release --locked -p kamotsu --lib parallel_map_full_entry_matches_native -- --ignored
+        shell: bash
+        run: |
+          target/makoto/bin/kamotsu.exe --package examples/parallel-map build --release --unreviewed
+          examples/parallel-map/target/release/parallel-map.exe > "$RUNNER_TEMP/said" 2>&1
+          test ! -s "$RUNNER_TEMP/said"
       - name: Qualify the console releases, variable reads and every short pair input on Windows
-        run: python -B scripts/check-windows-release.py target/release/kamotsu.exe ${{ matrix.arch }} --proof-inputs target/windows-inputs --reader-inputs target/windows-reader --pair-statuses target/windows-pair.status
+        run: python -B scripts/check-windows-release.py target/makoto/bin/kamotsu.exe ${{ matrix.arch }} --proof-inputs target/windows-inputs --reader-inputs target/windows-reader --pair-statuses target/windows-pair.status
       - name: Bind the variable-read export to this producer
         if: *trusted_windows_run
         env:
-          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu.exe
         run: '& ./formal/native/windows/build_identity/create.ps1 -Architecture ${{ matrix.arch }} -Directory target/windows-reader'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -2064,7 +2347,7 @@ jobs:
           if-no-files-found: error
       - name: Exercise Windows I/O failures on the verified executables
         env:
-          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu.exe
         run: python -B formal/native/windows/scheduler.py native-io --architecture ${{ matrix.arch }} --inputs target/windows-inputs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -2074,7 +2357,7 @@ jobs:
       - name: Record all verified Windows inputs for attestation
         if: *trusted_windows_run
         env:
-          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu.exe
         run: '& ./formal/native/windows/build_identity/create.ps1 -Architecture ${{ matrix.arch }} -Directory target/windows-inputs'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -2083,53 +2366,63 @@ jobs:
           if-no-files-found: error
 
   windows-services:
+    needs: windows-programs
     strategy: *windows_targets
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     defaults:
       run:
         shell: pwsh
-    env:
-      RUSTUP_TOOLCHAIN: 1.94.1-${{ matrix.arch }}-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - *windows_rust
+      - *windows_host
       - *windows_llvm
       - run: 'python -m pip install --only-binary=:all: cryptography'
-      - run: cargo build --release --locked -p kamotsu
-      - run: cargo build --release --locked -p kamotsu --example echo_core
+      - *take_programs
+      - *unpack_programs
       - name: Check coverage, linked libraries, service contracts and refusal cases
-        run: cargo test --release --locked -p kamotsu --test instance_coverage --test linked_countdown --test services_std --test services_acceptance --test services_core --test services_soundness -- --test-threads=2
+        shell: bash
+        run: |
+          JOBS=2 sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu.exe \
+            instance-coverage linked-countdown linked-map \
+            service-std-chain service-std-text service-generators service-graph-bench service-snapshot \
+            service-conventions service-packages service-packages-store service-packages-echo service-frame \
+            service-mutants service-sorted service-echo-review service-merge \
+            service-store service-store-demo service-store-history service-collision \
+            service-core service-refused service-open service-open-more service-native service-shapes service-traits
       - name: Exercise every allocation failure in the key-value store
-        run: cargo test --release --locked -p kamotsu --test services_acceptance -- --ignored --exact kvstore_survives_every_allocation_failure
+        shell: bash
+        run: sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu.exe service-store-faults
       - name: Test allocation limits, environment snapshots and TCP releases
-        run: cargo test --release --locked -p kamotsu --test services_reserve --test services_env --test services_tcp -- --include-ignored
-      - run: cargo test --release --locked -p kamotsu --test services_gate -- --include-ignored --skip a_02_certificate_given_to_a_01_reader --test-threads=1
-      - run: cargo test --release --locked -p kamotsu --test services_wording -- --include-ignored
+        shell: bash
+        run: sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu.exe service-reserve service-env service-tcp
+      - name: Check the services gate and the wording of its messages
+        shell: bash
+        run: JOBS=1 sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu.exe service-gate service-gate-files service-gate-world service-wording
       - name: Verify the eight signed service fixtures using ephemeral test keys
-        run: python -X utf8 -B scripts/check-windows-signed-services.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe --observer target/release/examples/echo_core.exe
+        run: python -X utf8 -B scripts/check-windows-signed-services.py --architecture ${{ matrix.arch }} --kamotsu target/makoto/bin/kamotsu.exe --observer target/makoto/bin/makotoc.exe
       - name: Compare edited service proofs with fresh releases
-        run: python -X utf8 -B scripts/check-services-cache.py --tool target/release/kamotsu.exe --jobs 2
+        run: python -X utf8 -B scripts/check-services-cache.py --tool target/makoto/bin/kamotsu.exe --jobs 2
 
   # Provider build tools run on separate hosts from the freestanding PE exports.
   windows-crypto:
+    needs: windows-programs
     strategy: *windows_targets
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     defaults:
       run:
         shell: pwsh
-    env:
-      RUSTUP_TOOLCHAIN: 1.94.1-${{ matrix.arch }}-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - *windows_rust
+      - *windows_host
       - *windows_llvm
-      - run: cargo build --release --locked -p kamotsu
+      - *take_programs
+      - *unpack_programs
       - run: python -B scripts/windows-crypto/test_build.py
       - name: Build the pinned static providers and stage the CRT
         run: |
@@ -2138,14 +2431,14 @@ jobs:
       - name: Check the pinned Argon2 arithmetic and ChaCha20 source schedule
         run: '& ./formal/native/windows/provider_cases/run.ps1 -Architecture ${{ matrix.arch }}'
       - name: Reject substituted providers and obsolete plan approvals
-        run: python -B scripts/windows-crypto/check-provider.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe
+        run: python -B scripts/windows-crypto/check-provider.py --architecture ${{ matrix.arch }} --kamotsu target/makoto/bin/kamotsu.exe
       - name: Verify the static crypto release and known answers
-        run: python -B scripts/windows-crypto/check-crypto.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe --export target/windows-provider
+        run: python -B scripts/windows-crypto/check-crypto.py --architecture ${{ matrix.arch }} --kamotsu target/makoto/bin/kamotsu.exe --export target/windows-provider
       - name: Verify the TLS release and exercise both handshake roles
-        run: python -B scripts/windows-crypto/check-tls.py --architecture ${{ matrix.arch }} --kamotsu target/release/kamotsu.exe --export target/windows-provider
+        run: python -B scripts/windows-crypto/check-tls.py --architecture ${{ matrix.arch }} --kamotsu target/makoto/bin/kamotsu.exe --export target/windows-provider
       - name: Compare the linked handshake with 47616 controlled histories
         env:
-          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu.exe
         run: python -B scripts/windows-crypto/check-tls.py --architecture ${{ matrix.arch }} --trace-output target/windows-provider/tls-trace.json
       - name: Install the independent signature verifier
         if: env.WINDOWS_OPERATOR == 'true'
@@ -2157,7 +2450,7 @@ jobs:
       - name: Record provider releases for attestation
         if: *trusted_windows_run
         env:
-          KAMOTSU: ${{ github.workspace }}/target/release/kamotsu.exe
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu.exe
         run: '& ./formal/native/windows/build_identity/create.ps1 -Architecture ${{ matrix.arch }} -Directory target/windows-provider'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -2214,9 +2507,9 @@ jobs:
 
   # Keep Lean and the instruction decoder out of the native release gate.
   windows-refinement:
-    needs: [windows-native-release, windows-crypto, windows-attest]
+    needs: [programs, windows-native-release, windows-crypto, windows-attest]
     if: >-
-      !cancelled() && needs.windows-native-release.result == 'success' && needs.windows-crypto.result == 'success' &&
+      !cancelled() && needs.programs.result == 'success' && needs.windows-native-release.result == 'success' && needs.windows-crypto.result == 'success' &&
       (needs.windows-attest.result == 'success' || needs.windows-attest.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -2228,8 +2521,6 @@ jobs:
       contents: read
       actions: read
       attestations: read
-    env:
-      RUSTUP_TOOLCHAIN: 1.94.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2240,17 +2531,14 @@ jobs:
       - *pinned_lean
       - *review_dependencies
       - *native_linux_tools
-      - name: Build the checked Core exporter and release verifier
-        run: |
-          rustup toolchain install 1.94.1 --profile minimal
-          cargo build --locked -p kamotsu -p makotoc --bin kamotsu --bin makotoc
-      - *makoto_seed
+      - *take_programs
+      - *unpack_programs
       - name: Build the Makoto interpreter for the Windows Core audit
         run: sh formal/native/windows/pair_audit/build.sh target/toolchain/makoto-seed "$RUNNER_TEMP/pair-audit"
       - *observer_driver
       - name: Test the PE loader, runtime and attestation policy
         env:
-          KAMOTSU: ${{ github.workspace }}/target/debug/kamotsu
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu
         run: |
           for observer in provider_cases sdk_cases; do
             package="formal/native/windows/$observer"
@@ -2268,7 +2556,7 @@ jobs:
           path: target/windows-reader
       - name: Prove the linked Windows entries
         env:
-          KAMOTSU: ${{ github.workspace }}/target/debug/kamotsu
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu
           GH_TOKEN: ${{ github.token }}
           ARCH: ${{ matrix.arch }}
           MAKOTO_WINDOWS_POLICIES: ${{ github.ref == 'refs/heads/master' && vars.MAKOTO_WINDOWS_POLICIES || '' }}
@@ -2291,17 +2579,17 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --name "windows-inputs-$ARCH-$GITHUB_RUN_ATTEMPT" --dir target/windows-inputs
           python -B formal/native/windows/refine.py "$ARCH" --mutations "${provenance[@]}" \
-            --kamotsu target/debug/kamotsu --inputs target/windows-inputs \
+            --kamotsu target/makoto/bin/kamotsu --inputs target/windows-inputs \
             --output "target/windows-proofs/$ARCH"
           python -B formal/native/windows/refine.py reader "$ARCH" "${provenance[@]}" \
-            --inputs target/windows-reader --makotoc target/debug/makotoc --bound 2 --jobs 3 \
+            --inputs target/windows-reader --makotoc target/makoto/bin/makotoc --bound 2 --jobs 3 \
             --output "target/windows-proofs/$ARCH/reader"
       - name: Check all ten Core entries and compare every short pair input with the compiled Lean model
         env:
-          KAMOTSU: ${{ github.workspace }}/target/debug/kamotsu
+          KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu
         run: |
           python -B formal/native/windows/refine.py pair-sweep "${{ matrix.arch }}" target/windows-inputs/pair.exe \
-            --makotoc target/debug/makotoc --core-runner "$RUNNER_TEMP/pair-audit" \
+            --makotoc target/makoto/bin/makotoc --core-runner "$RUNNER_TEMP/pair-audit" \
             --statuses "target/windows-proofs/${{ matrix.arch }}/pair.status" \
             --report "target/windows-proofs/${{ matrix.arch }}/results.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -2313,7 +2601,7 @@ jobs:
   # Each table is replayed by Lean and leanchecker against the PE whose
   # digest was checked in windows-refinement. Keep the two workloads parallel.
   windows-schedules:
-    needs: [windows-refinement, windows-attest]
+    needs: [programs, windows-refinement, windows-attest]
     if: "!cancelled() && needs.windows-refinement.result == 'success'"
     runs-on: ubuntu-24.04
     timeout-minutes: 330
@@ -2325,6 +2613,8 @@ jobs:
       matrix:
         arch: [x86_64, aarch64]
         audit: [writes, diagnostics]
+    env:
+      KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2338,14 +2628,10 @@ jobs:
         with:
           name: windows-proofs-${{ matrix.arch }}-${{ github.run_attempt }}-${{ needs.windows-attest.result == 'success' && 'attested' || 'unsigned' }}
           path: target/windows-proofs
-      - *makoto_seed
       - *observer_driver
-      - name: Build the Makoto schedule readers
-        run: &windows_checker_build |
-          sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
-          rustup toolchain install 1.94.1 --profile minimal
-          cargo +1.94.1 build --release --locked -p kamotsu -p makotoc
-          echo "KAMOTSU=$PWD/target/release/kamotsu" >> "$GITHUB_ENV"
+      - *take_programs
+      - *unpack_programs
+      - *native_linux_tools
       - name: Prove all modeled write responses through ExitProcess
         env:
           ARCH: ${{ matrix.arch }}
@@ -2361,7 +2647,7 @@ jobs:
           if-no-files-found: error
 
   windows-compare:
-    needs: [windows-schedules, windows-services]
+    needs: [programs, windows-schedules, windows-services]
     if: "!cancelled() && needs.windows-schedules.result == 'success' && needs.windows-services.result == 'success'"
     runs-on: ubuntu-24.04
     # Allow two full archive passes (comparison and qualification)
@@ -2371,6 +2657,8 @@ jobs:
       contents: read
       actions: read
       attestations: read
+    env:
+      KAMOTSU: ${{ github.workspace }}/target/makoto/bin/kamotsu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2384,10 +2672,10 @@ jobs:
         with:
           python-version: '3.13'
       - *review_dependencies
-      - *makoto_seed
       - *observer_driver
-      - name: Build the Makoto pair comparison reader
-        run: *windows_checker_build
+      - *take_programs
+      - *unpack_programs
+      - *native_linux_tools
       - name: Recheck the Windows exports and compare the linked proofs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2448,3 +2736,43 @@ jobs:
         with:
           subject-path: windows-qualification.json
           create-storage-record: false
+
+  # THE LAST USE OF RUST. These are the Learn tests that toolchain/learn does
+  # not replace yet: the learner, the equivalence proofs in Core, and
+  # `kamotsu learn`. Remove this job, and the three Cargo files in the paths
+  # above, when Learn is ported and `crates` goes.
+  # Until then nothing else in this workflow may call Cargo or rustc.
+  learn-legacy:
+    if: github.event_name != 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, rust: 1.94.1-x86_64-unknown-linux-gnu }
+          - { runner: windows-2025, rust: 1.94.1-x86_64-pc-windows-msvc }
+          - { runner: windows-11-arm, rust: 1.94.1-aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      # The native timing tests of the learner call clang.
+      - name: Install the native Linux tools
+        if: matrix.runner == 'ubuntu-24.04'
+        run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
+      - name: Test the learner
+        run: cargo test --locked --release -p makoto-learn
+      - name: Test the equivalence proofs in Core
+        run: cargo test --locked --release -p makoto-core --lib equivalence
+      - name: Test the code generation of the learn command
+        run: cargo test --locked --release -p kamotsu --lib commands::learn
+      - name: Test the learn command
+        if: matrix.runner == 'ubuntu-24.04'
+        run: cargo test --locked --release -p kamotsu --test learn

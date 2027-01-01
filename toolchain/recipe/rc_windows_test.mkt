@@ -517,6 +517,20 @@ fn a_provider_is_checked_again_before_linking() uses alloc,env,fs {
     rc_base::unstage(&root);
 }
 
+#[test]
+fn nothing_is_built_without_the_provider_that_a_program_needs() uses alloc {
+    for target in 0usize..5 {
+        for needs in 0u64..16 {
+            let mut list = diag::diagnostics();
+            let wanted = (target == WINDOWS_ARM64 || target == WINDOWS_X86_64) && needs > 1;
+            assert rc_win_provider::available(target,needs,true,&mut list) && diag::count(&list) == 0;
+            assert rc_win_provider::available(target,needs,false,&mut list) == !wanted;
+            if wanted { assert once(&list,b"C0721",b"Windows TLS and crypto require a matching native MAKOTO_WINDOWS_CRYPTO provider"); }
+            else { assert diag::count(&list) == 0; }
+        }
+    }
+}
+
 // What Windows calls an absolute path. No other system has such names, so the
 // rule itself is asked.
 #[test]
@@ -569,6 +583,11 @@ fn a_provider_is_linked_only_on_its_own_system() uses alloc,env,fs {
     let mut absent = diag::diagnostics();
     assert rc_win_provider::measure_named(&mut d,b"C:/nowhere",WINDOWS_X86_64,&o,&mut absent) == NONE && says(&absent,b"C0721",&words);
     // What programs need less than the provider gets less of it.
+    let unneeded = rc_host::restricted(&mut d,h,0,WINDOWS_X86_64);
+    let bare = rc_host::empty(&mut d);
+    let left = cert_value::canonical(&d,unneeded);
+    let wanted = cert_value::canonical(&d,bare);
+    assert is(&left,&wanted);
     let part = rc_host::restricted(&mut d,h,1,WINDOWS_X86_64);
     let headers = rc_host::runtime_headers(&d,part,WINDOWS_X86_64);
     let services = rc_win_services::headers(&o);

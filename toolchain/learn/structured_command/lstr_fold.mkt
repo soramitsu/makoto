@@ -1,0 +1,559 @@
+// Learn one rule that goes up a tree, from the results of the teacher on
+// every subtree. The rule is then applied to its own results, so its errors
+// are those of the function that is written.
+//
+// Interface
+//   accepts(p, fid) -> bool             a teacher with one shared tree
+//   train(x, p, s, t, fit, problem)     every model for it
+//
+// A scalar rule is any model of general/general_search. A vector rule carries one to
+// four hidden bytes. Outputs with several bytes always use the second kind.
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use image::Image;
+use image::get;
+use image::payload;
+use image::tag;
+use int_state::Exec;
+use lpkg_options::Options;
+use lstr_fit::Fit;
+use lstr_forest::Forest;
+use lstr_task::Setting;
+use lstr_tree::Output;
+use lstr_tree::Tree;
+use lstr_vector::Drawn;
+use model::Models;
+
+const INPUTS: usize = 16;
+
+fn result_type(p: &Image, fid: usize) -> u64 { get(&p,lstr_outputs::function(&p,fid),core_ids::FUNC_RET) }
+
+// The number in leval_types of an integer of at most 32 bits, else NONE.
+fn small(p: &Image, ty: u64) -> u64 {
+    if tag(&p,ty) != core_ids::TY_INT || core_types::int_bits(payload(&p,ty)) > 32 { return leval_types::NONE; }
+    payload(&p,ty)
+}
+
+pub fn accepts(p: &Image, fid: usize) -> bool {
+    let form = lstr_outputs::tree(&p,fid);
+    (small(&p,result_type(&p,fid)) != leval_types::NONE || form.width > 0)
+        && lstr_forest::record(&p,fid,lstr_forest::has_steps(&p,fid)) != lstr_forest::NONE
+}
+
+// ---- Parameters --------------------------------------------------------------
+
+fn header(d: &mut Doc, t: &Options, encoder: &[u8], width: usize) -> usize uses alloc {
+    let params = cert_value::table(&mut d);
+    if t.structure == lstr_task::FOLD { cert_value::put_text(&mut d,params,b"architecture",b"fold"); }
+    else { cert_value::put_text(&mut d,params,b"architecture",b"auto"); }
+    cert_value::put_text(&mut d,params,b"family",b"fold");
+    cert_value::put_text(&mut d,params,b"encoder",&encoder);
+    lstr_report::put_count(&mut d,params,b"hidden_width",width);
+    params
+}
+
+fn network(d: &mut Doc, t: &Options, tree: &Tree, m: &[u64]) -> usize uses alloc {
+    let width = m[142] as usize;
+    let params = header(&mut d,&t,b"hidden-fold",width);
+    let features = cert_value::put_array(&mut d,params,b"features");
+    let plain = lstr_tree::plain(&tree);
+    for i in 0usize..plain.len() { let name = entry(&tree.fields,plain[i]); cert_value::push_text(&mut d,features,&name); }
+    let links = cert_value::put_array(&mut d,params,b"links");
+    for i in 0usize..tree.links.len() { let name = lstr_tree::link(&tree,i); cert_value::push_text(&mut d,links,&name); }
+    cert_value::put_text(&mut d,params,b"activation",b"clamp_u8");
+    lstr_report::put_matrix(&mut d,params,b"payload_weights",&m,0,16,width,m[140] as usize);
+    let below = cert_value::put_array(&mut d,params,b"child_weights");
+    for k in 0usize..m[141] as usize {
+        let matrix = cert_value::array(&mut d);
+        for i in 0usize..width { let row = lstr_report::weights(&mut d,&m,64+16*k+4*i,width); cert_value::push(&mut d,matrix,row); }
+        cert_value::push(&mut d,below,matrix);
+    }
+    let biases = lstr_report::weights(&mut d,&m,96,width);
+    cert_value::member(&mut d,params,b"bias",biases);
+    params
+}
+
+// The matrix of the results, or its only row.
+fn readout(d: &mut Doc, params: usize, m: &[u64], single: bool) uses alloc {
+    let width = m[142] as usize;
+    let table = cert_value::put_table(&mut d,params,b"readout");
+    if single {
+        let row = lstr_report::weights(&mut d,&m,100,width);
+        cert_value::member(&mut d,table,b"weights",row);
+        cert_value::put_integer(&mut d,table,b"bias",(m[104] as i64)-255);
+        return;
+    }
+    let rows = cert_value::put_array(&mut d,table,b"weights");
+    let biases = cert_value::put_array(&mut d,table,b"bias");
+    for r in 0usize..m[143] as usize {
+        let row = lstr_report::weights(&mut d,&m,100+5*r,width);
+        cert_value::push(&mut d,rows,row);
+        lstr_report::put_signed(&mut d,biases,(m[104+5*r] as i64)-255);
+    }
+}
+
+// ---- Scalar rules ------------------------------------------------------------
+
+// The inputs of a rule on one node: its fields, the result of each child and
+// whether there is one.
+fn features(f: &Forest, i: usize, results: &[u64], x: &mut [u64]) {
+    let at = i*(f.fields+f.links);
+    for j in 0usize..f.fields { x[j] = f.rows[at+j]; }
+    for k in 0usize..f.links {
+        let child = f.rows[at+f.fields+k];
+        x[f.fields+k] = if child == u64::MAX { 0u64 } else { results[child as usize] };
+        x[f.fields+f.links+k] = if child == u64::MAX { 0u64 } else { 1u64 };
+    }
+}
+
+// The results of a rule on all nodes. None are left when one has no value.
+fn applied(f: &Forest, m: &[u64], width: usize, low: i64, high: i64) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let mut x = [0u64; 16];
+    for i in 0usize..lstr_forest::count(&f) {
+        features(&f,i,&out,&mut x);
+        match model::predict(&m,&x[0..width],low,high) {
+            Some(y) => { core_types::append(&mut out,y as% u64); },
+            None => { return vec_new(); },
+        }
+    }
+    out
+}
+
+fn gap(a: u64, b: u64) -> u64 {
+    let x = a as% i64;
+    let y = b as% i64;
+    if x > y { (x-y) as u64 } else { (y-x) as u64 }
+}
+
+fn worst(a: &[u64], b: &[u64]) -> u64 {
+    let mut most = 0u64;
+    for i in 0usize..a.len() { let e = gap(a[i],b[i]); if e > most { most = e; } }
+    most
+}
+
+fn at_roots(f: &Forest, all: &[u64], width: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..f.roots.len() {
+        for c in 0usize..width { core_types::append(&mut out,all[f.roots[i]*width+c]); }
+    }
+    out
+}
+
+// What all scalar rules of one teacher share.
+struct Rules { names: List, b: write::Box, labels: Vec<u64>, steps: u64, taken: Models }
+
+fn rule(s: &Setting, t: &Options, tree: &Tree, f: &Forest, r: &mut Rules, m: &[u64], kind: usize, capacity: usize, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let width = r.b.count;
+    for i in 0usize..model::count(&r.taken) {
+        if model::same(&r.taken.cells[model::first(&r.taken,i)..r.taken.ends[i]],&m) { return true; }
+    }
+    let results = applied(&f,&m,width,s.low,s.high);
+    if results.len() != r.labels.len() || worst(&results,&r.labels) > t.max_error { return true; }
+    model::push(&mut r.taken,&m);
+    let mut used = [0usize; 16];
+    model::mark(&m,&mut used[0..width]);
+    let lows = lstr_ranks::lows(&r.b);
+    let highs = lstr_ranks::highs(&r.b);
+    let range = lstr_scalar::Range { ty: s.ty, low: s.low, high: s.high };
+    let mut d = Drawn { body: vec_new(), helper: vec_new(), variant: vec_new(), other: vec_new() };
+    if !lstr_scalar::emit(&tree,&m,&lows,&highs,&used[0..width],range,&mut d.body,&mut d.helper) { return true; }
+    let other = lstr_scalar::short_circuit(&tree,&m,range,&d.body);
+    if other.len() > 0 { put(&mut d.variant,b"saturated-root"); put(&mut d.other,&other); }
+
+    let params = header(&mut fit.doc,&t,b"postorder",1);
+    lstr_report::put_features(&mut fit.doc,params,&r.names,&used[0..width]);
+    let word = lstr_report::family(kind);
+    cert_value::put_text(&mut fit.doc,params,b"rule_family",&word);
+    let value = lstr_report::rule(&mut fit.doc,&m,width,&mut problem);
+    if value == cert_value::NONE { return false; }
+    cert_value::member(&mut fit.doc,params,b"rule",value);
+    lstr_report::put_count(&mut fit.doc,params,b"training_nodes",r.labels.len());
+    lstr_report::put_count(&mut fit.doc,params,b"subtree_teacher_steps",r.steps as usize);
+    lstr_report::put_count(&mut fit.doc,params,b"subtree_max_error",worst(&results,&r.labels) as usize);
+    let answers = at_roots(&f,&results,1);
+    lstr_fit::propose(&mut fit,params,capacity,&answers,&d,&mut problem)
+}
+
+// Results at the ends of their range say nothing of the size of a sum, so an
+// affine rule is also fitted to the others alone.
+fn between(x: &[u64], labels: &[u64], width: usize, low: i64, high: i64) -> Vec<u64> uses alloc {
+    let mut rows: Vec<u64> = vec_new();
+    let mut ys: Vec<u64> = vec_new();
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..labels.len() {
+        let y = labels[i] as% i64;
+        if y <= low || y >= high { continue; }
+        for j in 0usize..width { core_types::append(&mut rows,x[i*width+j]); }
+        core_types::append(&mut ys,labels[i]);
+    }
+    if ys.len() == 0 || ys.len() == labels.len() { return out; }
+    general_network::affine(&rows,&ys,width,low,high,&mut out);
+    out
+}
+
+fn scalar(s: &Setting, t: &Options, tree: &Tree, f: &Forest, r: &mut Rules, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let width = r.b.count;
+    let mut x: Vec<u64> = vec_new();
+    let mut row = [0u64; 16];
+    for i in 0usize..r.labels.len() {
+        features(&f,i,&r.labels,&mut row);
+        for j in 0usize..width { core_types::append(&mut x,row[j]); }
+    }
+    let c = general_search::Config { family: general_search::AUTO, objective: t.objective, error: t.max_error as i64 };
+    let mut trials: Vec<general_search::Trial> = vec_new();
+    let mut kept = model::empty();
+    let mut ranked: Vec<usize> = vec_new();
+    lstr_ranks::search(&x,&r.labels,&r.b,&c,&mut trials,&mut kept,&mut ranked);
+    let inner = between(&x,&r.labels,width,s.low,s.high);
+    if inner.len() > 0 && !rule(&s,&t,&tree,&f,&mut r,&inner,general_search::AFFINE,0,&mut fit,&mut problem) { return false; }
+    for i in 0usize..ranked.len() {
+        let one = trials[ranked[i]];
+        let from = model::first(&kept,one.model);
+        if !rule(&s,&t,&tree,&f,&mut r,&kept.cells[from..kept.ends[one.model]],one.family,one.capacity,&mut fit,&mut problem) { return false; }
+    }
+    true
+}
+
+// ---- Vector rules ------------------------------------------------------------
+
+fn no_forest(problem: &mut Vec<u8>) -> bool uses alloc {
+    put(&mut problem,b"expected a postorder forest with consistent labels, 1..=16 fields, one or two links and 1..=4 hidden channels");
+    false
+}
+
+// A teacher with one byte. Widths above one follow the scalar rules.
+fn hidden(s: &Setting, t: &Options, tree: &Tree, f: &Forest, labels: &[u64], steps: u64, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    if s.hidden == lstr_task::ADAPTIVE && lstr_fit::models(&fit) > 0 { return true; }
+    let expected = lstr_report::as_bytes(&labels);
+    let out = lstr_tree::scalar();
+    let none = [0u64; 1];
+    for width in 2usize..lstr_task::WIDEST+1 {
+        if !lstr_task::wanted(s.hidden,width) { continue; }
+        let mut m: Vec<u64> = vec_new();
+        match lstr_fits::tree(&f,&expected,1,width,&mut m) { Some(_n) => {}, None => { return no_forest(&mut problem); }, }
+        let flat = match forest::predict_flat(&f.rows,&m) { Some(made) => made, None => { put(&mut problem,b"invalid vector fold"); return false; }, };
+        let results = lstr_report::as_words(&flat);
+        let d = lstr_vector::emit(&tree,&m,&out,0,&none[0..0],t.all_inputs);
+        let params = network(&mut fit.doc,&t,&tree,&m);
+        readout(&mut fit.doc,params,&m,true);
+        lstr_report::put_count(&mut fit.doc,params,b"training_nodes",labels.len());
+        lstr_report::put_count(&mut fit.doc,params,b"subtree_teacher_steps",steps as usize);
+        lstr_report::put_count(&mut fit.doc,params,b"subtree_max_error",worst(&results,&labels) as usize);
+        let answers = at_roots(&f,&results,1);
+        if !lstr_fit::propose(&mut fit,params,width,&answers,&d,&mut problem) { return false; }
+        if s.hidden == lstr_task::ADAPTIVE && lstr_fit::models(&fit) > 0 { return true; }
+    }
+    true
+}
+
+fn form_of(p: &Image, f: lstr_outputs::Form) -> Output uses alloc {
+    let name = lstr_outputs::name(&p,f);
+    let fields = lstr_outputs::fields(&p,f);
+    let kind = if f.owned { lstr_tree::ROWS } else if f.record != lstr_outputs::NONE { lstr_tree::RECORD } else { lstr_tree::ARRAY };
+    Output { kind: kind, width: f.width, rows: f.rows, name: name, fields: fields }
+}
+
+// The number of rows of each learned result.
+fn row_counts(fit: &Fit) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..fit.counts.len() { core_types::append_index(&mut out,fit.counts[i]/fit.form.width); }
+    out
+}
+
+// One gate says how many rows each node gives. The nodes are only checked
+// against the examples through their rows.
+fn gated(s: &Setting, t: &Options, tree: &Tree, f: &Forest, out: &Output, width: usize, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let labels = lstr_report::as_bytes(&fit.labels);
+    let lengths = row_counts(&fit);
+    let mut m: Vec<u64> = vec_new();
+    match lstr_fits::gated_tree(&f,&labels,&lengths,width,out.width,&mut m) {
+        Some(_n) => {},
+        None => {
+            if f.fields == 0 || f.fields > 16 {
+                put(&mut problem,b"expected a postorder forest of 1..=65536 nodes with one final root index per tree and 1..=16 fields");
+            } else { put(&mut problem,b"no single feature threshold with 0..=4 copies fits every output length"); }
+            return false;
+        },
+    }
+    let flat = match length_tree::predict(&f.rows,&m) { Some(found) => found, None => { put(&mut problem,b"invalid tree emission model"); return false; }, };
+    let d = lstr_vector::emit(&tree,&m[4..148],&out,hint(&f),&m[0..4],t.all_inputs);
+    let params = network(&mut fit.doc,&t,&tree,&m[4..148]);
+    readout(&mut fit.doc,params,&m[4..148],false);
+    lstr_report::put_count(&mut fit.doc,params,b"training_nodes",lstr_forest::count(&f));
+    let steps = fit.steps;
+    lstr_report::put_count(&mut fit.doc,params,b"subtree_teacher_steps",steps as usize);
+    whole(&mut fit.doc,params,&out,true);
+    lstr_report::put_emission(&mut fit.doc,params,&m[0..4]);
+    let answers = lstr_report::as_words(&flat);
+    lstr_fit::propose(&mut fit,params,width,&answers,&d,&mut problem)
+}
+
+// A first reservation can avoid growth. It bounds nothing.
+fn hint(f: &Forest) -> usize {
+    let n = f.roots.len();
+    let each = (lstr_forest::count(&f)+n-1)/n;
+    if each < 64 { each } else { 64 }
+}
+
+fn whole(d: &mut Doc, params: usize, out: &Output, each: bool) uses alloc {
+    if each {
+        cert_value::put_text(&mut d,params,b"output_scope",b"nodes");
+        cert_value::put_text(&mut d,params,b"output_order",b"postorder");
+    } else {
+        cert_value::put_text(&mut d,params,b"output_scope",b"root");
+        let none = cert_value::null(&mut d);
+        cert_value::member(&mut d,params,b"output_order",none);
+    }
+    lstr_report::put_count(&mut d,params,b"output_channels",out.width);
+    lstr_report::put_fields(&mut d,params,out.kind == lstr_tree::RECORD,&out.fields);
+    cert_value::put_flag(&mut d,params,b"variable_length",each);
+}
+
+fn aligned(t: &Options, tree: &Tree, f: &Forest, out: &Output, width: usize, labels: &[u64], steps: u64, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let each = out.kind == lstr_tree::ROWS;
+    let expected = lstr_report::as_bytes(&labels);
+    let none = [0u64; 1];
+    let mut m: Vec<u64> = vec_new();
+    match lstr_fits::tree(&f,&expected,out.width,width,&mut m) { Some(_n) => {}, None => { return no_forest(&mut problem); }, }
+    let flat = match forest::predict_flat(&f.rows,&m) { Some(made) => made, None => { put(&mut problem,b"invalid tree output model"); return false; }, };
+    let results = lstr_report::as_words(&flat);
+    let d = lstr_vector::emit(&tree,&m,&out,hint(&f),&none[0..0],t.all_inputs);
+    let params = network(&mut fit.doc,&t,&tree,&m);
+    readout(&mut fit.doc,params,&m,false);
+    lstr_report::put_count(&mut fit.doc,params,b"training_nodes",lstr_forest::count(&f));
+    lstr_report::put_count(&mut fit.doc,params,b"subtree_teacher_steps",steps as usize);
+    lstr_report::put_count(&mut fit.doc,params,b"subtree_max_error",worst(&results,&labels) as usize);
+    whole(&mut fit.doc,params,&out,each);
+    if each { return lstr_fit::propose(&mut fit,params,width,&results,&d,&mut problem); }
+    let answers = at_roots(&f,&results,out.width);
+    lstr_fit::propose(&mut fit,params,width,&answers,&d,&mut problem)
+}
+
+// ---- Sequences ---------------------------------------------------------------
+
+fn no_sequence(f: &Forest, mode: usize, lengths: &[usize], limits: &[usize], problem: &mut Vec<u8>) -> bool uses alloc {
+    if f.fields == 0 || f.fields > 16 {
+        put(&mut problem,b"expected a postorder forest with 1..=65536 nodes, 1..=16 payloads, one or two child slots and one root per tree");
+    } else { lstr_ending::refuse(mode,&lengths,&limits,&mut problem); }
+    false
+}
+
+fn generated(f: &Forest, mode: usize, m: &[u64], limits: &[usize], offsets: &mut [usize]) -> Option<Vec<u8>> uses alloc {
+    if mode == lstr_task::SEQUENCE { return sequence::predict_forest(&f.rows,&f.roots,&m,&mut offsets); }
+    if mode == lstr_task::STREAM { return stream::predict_forest(&f.rows,&f.roots,&m,&limits,&mut offsets); }
+    if mode == lstr_task::STOP { return stop::predict_forest(&f.rows,&f.roots,&m,&limits,&mut offsets); }
+    if mode == lstr_task::PREDICATE { return predicate::predict_forest(&f.rows,&f.roots,&m,&limits,&mut offsets); }
+    function::predict_forest(&f.rows,&f.roots,&m,&limits,&mut offsets)
+}
+
+fn propose_sequence(t: &Options, tree: &Tree, f: &Forest, out: &Output, net: &[u64], r: &lgra_sequence::Readout, bytes: &[u8], fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let d = lstr_decoder::emit(&tree,&net,out.rows,&r,t.all_inputs);
+    let params = network(&mut fit.doc,&t,&tree,&net);
+    lstr_report::put_count(&mut fit.doc,params,b"training_nodes",lstr_forest::count(&f));
+    lstr_report::put_count(&mut fit.doc,params,b"output_channels",out.width);
+    cert_value::put_flag(&mut fit.doc,params,b"variable_length",true);
+    lgra_sequence::record(&mut fit.doc,params,&r,b"root");
+    let answers = lstr_report::as_words(&bytes);
+    lstr_fit::propose(&mut fit,params,net[142] as usize,&answers,&d,&mut problem)
+}
+
+fn sequences(t: &Options, tree: &Tree, f: &Forest, out: &Output, width: usize, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mode = fit.length;
+    let labels = lstr_report::as_bytes(&fit.labels);
+    let lengths = row_counts(&fit);
+    let mut limits: Vec<usize> = vec_new();
+    if mode != lstr_task::SEQUENCE {
+        let own = lstr_fit::horizons(&fit);
+        for i in 0usize..own.len() { core_types::append_index(&mut limits,own[i]); }
+    }
+    let mut m: Vec<u64> = vec_new();
+    match lstr_fits::tree_sequence(&f,mode,&labels,&lengths,width,out.width,&limits,&mut m) {
+        Some(_n) => {},
+        None => { return no_sequence(&f,mode,&lengths,&limits,&mut problem); },
+    }
+    if m.len() == 0 { return true; }
+    let mut offsets: Vec<usize> = vec_new();
+    for i in 0usize..f.roots.len()+1 { core_types::append_index(&mut offsets,0); }
+    let flat = match generated(&f,mode,&m,&limits,&mut offsets) { Some(made) => made, None => { put(&mut problem,b"invalid tree decoder"); return false; }, };
+    for i in 0usize..lengths.len() {
+        if offsets[i+1]-offsets[i] != lengths[i]*out.width { put(&mut problem,b"wrong predicted tree sequence length"); return false; }
+    }
+    let at = lstr_ending::network_at(mode);
+    let last = if limits.len() > 0 { tree.steps.len() } else { 0usize };
+    let r = lstr_ending::ending(mode,&m,sequence::TREE,&tree.steps[0..last]);
+    propose_sequence(&t,&tree,&f,&out,&m[at..at+sequence::TREE],&r,&flat,&mut fit,&mut problem)
+}
+
+// The rule that ends a sequence is a function of the program.
+fn custom(x: &mut Exec, p: &Image, s: &Setting, t: &Options, tree: &Tree, f: &Forest, out: &Output, width: usize, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let labels = lstr_report::as_bytes(&fit.labels);
+    let lengths = row_counts(&fit);
+    let limits = lstr_fit::horizons(&fit);
+    let mut answers: Vec<u8> = vec_new();
+    let z = lstr_custom::sizes(f.fields,f.links,0,width,out.width);
+    let mut m: Vec<u64> = vec_new();
+    match lstr_custom::search(&mut x,&p,s.stop,&f.rows,&f.roots,&labels,&lengths,z,&limits,&mut answers,&mut m) {
+        Some(_n) => {},
+        None => { return no_sequence(&f,lstr_task::STOP,&lengths,&limits,&mut problem); },
+    }
+    if m.len() == 0 { return true; }
+    let none = [0u64; 1];
+    let last = if limits.len() > 0 { tree.steps.len() } else { 0usize };
+    let name = lstr_observe::name(&p,s.stop);
+    let r = lgra_sequence::readout(&m[sequence::TREE..m.len()],lgra_sequence::FUNCTION,&none[0..0],&tree.steps[0..last],&name,false);
+    propose_sequence(&t,&tree,&f,&out,&m[0..sequence::TREE],&r,&answers,&mut fit,&mut problem)
+}
+
+// ---- Training ----------------------------------------------------------------
+
+fn several(x: &mut Exec, p: &Image, s: &Setting, t: &Options, tree: &Tree, f: &Forest, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let form = fit.form;
+    let out = form_of(&p,form);
+    let mut labels: Vec<u64> = vec_new();
+    let mut steps = fit.steps;
+    if form.owned { for i in 0usize..fit.labels.len() { core_types::append(&mut labels,fit.labels[i]); } }
+    else {
+        let mut unused: Vec<usize> = vec_new();
+        let mut ones: Vec<usize> = vec_new();
+        for i in 0usize..lstr_forest::count(&f) { core_types::append_index(&mut ones,1); }
+        steps = 0;
+        if !lstr_observe::results(&mut x,&p,s.teacher,&f.inner,2,form,&ones,lstr_task::ALIGNED,&mut labels,&mut unused,&mut steps,&mut problem) { return false; }
+    }
+    for width in 1usize..lstr_task::WIDEST+1 {
+        if !lstr_task::wanted(s.hidden,width) { continue; }
+        let good = if s.stop != lstr_task::NONE { custom(&mut x,&p,&s,&t,&tree,&f,&out,width,&mut fit,&mut problem) }
+            else if lstr_task::sequential(fit.length) { sequences(&t,&tree,&f,&out,width,&mut fit,&mut problem) }
+            else if fit.length == lstr_task::LEARNED { gated(&s,&t,&tree,&f,&out,width,&mut fit,&mut problem) }
+            else { aligned(&t,&tree,&f,&out,width,&labels,steps,&mut fit,&mut problem) };
+        if !good { return false; }
+        if s.hidden == lstr_task::ADAPTIVE && lstr_fit::models(&fit) > 0 { return true; }
+    }
+    true
+}
+
+fn name_of(t: &Tree, k: usize, end: &[u8]) -> Vec<u8> uses alloc {
+    let link = lstr_tree::link(&t,k);
+    fill(b"{}{}",&link,&end,b"")
+}
+
+// Every field must be a number that a rule can read. Rules over more than 16
+// numbers are left to the vectors.
+fn schema(t: &Tree, s: &Setting, names: &mut List, b: &mut write::Box, problem: &mut Vec<u8>) -> usize uses alloc {
+    let plain = lstr_tree::plain(&t);
+    let mut n = 0usize;
+    for i in 0usize..plain.len()+2*t.links.len() {
+        let mut low = 0i64;
+        let mut high = 1i64;
+        if i < plain.len() {
+            let ty = t.types[plain[i]];
+            if ty != leval_types::BOOL {
+                if ty == leval_types::NONE || core_types::int_bits(ty) > 32 {
+                    put(&mut problem,b"fold fields must be boolean or 8/16/32-bit integers");
+                    return 0;
+                }
+                low = core_types::int_min(ty) as i64;
+                high = core_types::int_max(ty) as i64;
+            }
+            let name = entry(&t.fields,plain[i]);
+            cert_text::push(&mut names,&name);
+        } else if i < plain.len()+t.links.len() {
+            low = s.low;
+            high = s.high;
+            let name = name_of(&t,i-plain.len(),b".result");
+            cert_text::push(&mut names,&name);
+        } else {
+            let name = name_of(&t,i-plain.len()-t.links.len(),b"?");
+            cert_text::push(&mut names,&name);
+        }
+        if i < INPUTS { b.lows[i] = low; b.highs[i] = high; }
+        n += 1;
+    }
+    b.count = n;
+    n
+}
+
+fn read_rows(x: &mut Exec, tree: &Tree, id: u64, steps: bool, t: &Options, d: &Doc, all: usize, f: &mut Forest, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut c = cert_value::first(&d,all);
+    let mut row = 0usize;
+    fit.cells = if steps { 4usize } else { 2usize };
+    while c != cert_value::NONE {
+        let mut root = c;
+        let mut count = cert_value::NONE;
+        let mut at: Vec<u8> = vec_new();
+        cert_text::number(&mut at,row as u64);
+        if steps {
+            root = cert_value::NONE;
+            if cert_value::kind(&d,c) == cert_value::TABLE {
+                let members = cert_value::last_members(&d,c);
+                if members.len() == 2 { root = lstr_json::member(&d,&members,b"tree"); }
+                count = lstr_json::member(&d,&members,b"steps");
+            }
+            if root == cert_value::NONE {
+                let words = fill(b"tree row {}: expected tree and steps",&at,b"",b"");
+                put(&mut problem,&words);
+                return false;
+            }
+        }
+        let v = lstr_forest::add(&mut x.h,&tree,id,&d,root,&mut f,!fit.form.owned,&mut problem);
+        if problem.len() > 0 { return false; }
+        core_types::append(&mut fit.args,v.t);
+        core_types::append(&mut fit.args,v.d);
+        if fit.form.owned { core_types::append_index(&mut fit.rows,lstr_forest::size(&f,row)); } else { core_types::append_index(&mut fit.rows,1); }
+        if steps {
+            let mut n = 0u64;
+            if !lstr_json::unsigned(&d,count,&mut n) {
+                let words = fill(b"expected unsigned integer steps at input {}",&at,b"",b"");
+                put(&mut problem,&words);
+                return false;
+            }
+            let one = int_heap::number(core_ids::INTTY_USIZE,n);
+            core_types::append(&mut fit.args,one.t);
+            core_types::append(&mut fit.args,one.d);
+        }
+        row += 1;
+        c = cert_value::next(&d,c);
+    }
+    true
+}
+
+pub fn train(x: &mut Exec, p: &Image, s: &Setting, t: &Options, fit: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,io {
+    if t.sampling != lpkg_options::PROVIDED { put(&mut problem,b"tree folds need --inputs FILE"); return false; }
+    let mut d = cert_value::new();
+    let all = lstr_json::load(&t.inputs,&mut d,&mut problem);
+    if all == cert_value::NONE { return false; }
+    let steps = lstr_forest::has_steps(&p,s.teacher);
+    let id = lstr_forest::record(&p,s.teacher,steps);
+    let tree = lstr_forest::tree(&p,s.teacher,id,steps,&s.args,&s.prefix);
+    let mut names = cert_text::list();
+    let mut b = write::Box { count: 0, lows: [0i64; 16], highs: [0i64; 16], low: s.low, high: s.high };
+    let width = schema(&tree,&s,&mut names,&mut b,&mut problem);
+    if problem.len() > 0 { return false; }
+    let mut f = lstr_forest::start(&tree);
+    if !read_rows(&mut x,&tree,id,steps,&t,&d,all,&mut f,&mut fit,&mut problem) { return false; }
+    let digest = lstr_json::digest(&d,all);
+    put(&mut fit.digest,&digest);
+    if !lstr_fit::observe(&mut fit,&mut x,&p,&s,&mut problem) { return false; }
+    if fit.form.width > 0 { return several(&mut x,&p,&s,&t,&tree,&f,&mut fit,&mut problem); }
+
+    let mut r = Rules { names: names, b: b, labels: vec_new(), steps: 0, taken: model::empty() };
+    let mut unused: Vec<usize> = vec_new();
+    let rows = fit.form;
+    let mut taken = 0u64;
+    if !lstr_observe::results(&mut x,&p,s.teacher,&f.inner,2,rows,&fit.rows,lstr_task::ALIGNED,&mut r.labels,&mut unused,&mut taken,&mut problem) { return false; }
+    r.steps = taken;
+    let one_state = s.hidden <= 1 || s.hidden == lstr_task::COMPARE;
+    if one_state && width <= INPUTS {
+        if !scalar(&s,&t,&tree,&f,&mut r,&mut fit,&mut problem) { return false; }
+    } else if s.hidden == 1 {
+        put(&mut problem,b"scalar tree folds support at most 16 features including child results and presence bits");
+        return false;
+    }
+    if s.ty == core_ids::INTTY_U8 && f.fields >= 1 && f.fields <= 16 { return hidden(&s,&t,&tree,&f,&r.labels,r.steps,&mut fit,&mut problem); }
+    if !one_state || width > INPUTS { put(&mut problem,b"vector tree folds need 1..=16 payload fields and a u8 result"); return false; }
+    true
+}

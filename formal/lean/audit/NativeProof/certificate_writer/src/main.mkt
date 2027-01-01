@@ -1,0 +1,219 @@
+// Lift the certificate writer and reader from the source of the production
+// modules to Lean. Every form without a translation here is refused.
+//   certificate_writer lift ob_term.mkt ob_goals.mkt cert_value.mkt cert_digest.mkt np_cert.mkt
+mod body;
+mod scope;
+mod value;
+use scope::BYTES;
+use scope::DOCUMENT;
+use scope::FLAG;
+use scope::SIGNED;
+use scope::Source;
+use scope::WORD;
+use scope::add;
+use scope::is;
+use scope::is_name;
+use scope::is_string;
+use scope::no_names;
+use scope::plus;
+use scope::put;
+use scope::read_type;
+use scope::word;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use value::Lift;
+use value::literal;
+
+// The fields of the record with their types.
+fn record(s: &Source, l: &mut Lift, name: &[u8]) -> Option<()> uses alloc {
+    let mut at = 0usize;
+    for i in 0usize..scope::size(&s) {
+        if is(&s,i,b"struct") && is(&s,plus(i,1),&name) && is(&s,plus(i,2),b"{") {
+            if at > 0 { return None; }
+            at = plus(i,3);
+        }
+    }
+    if at == 0 { return None; }
+    put(&mut l.out,b"\nstructure ")?;
+    put(&mut l.out,&name)?;
+    put(&mut l.out,b" where")?;
+    let n = scope::size(&s);
+    while at < n && !is(&s,at,b"}")
+        decreases n-at
+    {
+        if !is(&s,at,b"pub") || !is_name(&s,plus(at,1)) || !is(&s,plus(at,2),b":") { return None; }
+        let t = read_type(&s,plus(at,3))?;
+        if t.writes || !is(&s,t.next,b",") || t.next <= at { return None; }
+        let field = word(&s,plus(at,1))?;
+        let kind = scope::type_name(t.kind)?;
+        add(&mut l.fields,&field,t.kind)?;
+        put(&mut l.out,b"\n  ")?;
+        put(&mut l.out,&field)?;
+        put(&mut l.out,b" : ")?;
+        put(&mut l.out,&kind)?;
+        let next = plus(t.next,1);
+        if next <= at { return None; }
+        at = next;
+    }
+    put(&mut l.out,b"\n")
+}
+
+// Every constant of the module: a number, or a list of bytes of the length
+// in its type.
+fn constants(s: &Source, l: &mut Lift) -> Option<()> uses alloc {
+    for i in 0usize..scope::size(&s) {
+        if !is(&s,i,b"const") { continue; }
+        let name = word(&s,plus(i,1))?;
+        if !is(&s,plus(i,2),b":") { return None; }
+        let list_kind = is(&s,plus(i,3),b"[");
+        scope::declare(&mut l.constants,&s.module,&name,if list_kind { BYTES } else { WORD })?;
+        let all = l.constants.names.len();
+        if all == 0 { return None; }
+        let full = value::qualified(&l.constants,all-1)?;
+        put(&mut l.out,b"\ndef ")?;
+        put(&mut l.out,&full)?;
+        if list_kind {
+            if !is(&s,plus(i,4),b"u8") || !is(&s,plus(i,5),b";") || !is(&s,plus(i,7),b"]") || !is(&s,plus(i,8),b"=") || !is_string(&s,plus(i,9)) || !is(&s,plus(i,11),b";") { return None; }
+            let text = word(&s,plus(i,10))?;
+            let size = word(&s,plus(i,6))?;
+            let mut count = 0usize;
+            let list = literal(&text,&mut count)?;
+            let stated = std::decimal::canonical_u64(&size)?;
+            if stated != count as u64 { return None; }
+            put(&mut l.out,b" : Bytes :=\n  ")?;
+            put(&mut l.out,&list)?;
+            continue;
+        }
+        if (!is(&s,plus(i,3),b"u64") && !is(&s,plus(i,3),b"usize")) || !is(&s,plus(i,4),b"=") || !is(&s,plus(i,6),b";") { return None; }
+        let number = word(&s,plus(i,5))?;
+        let digits = std::decimal::canonical_u64(&number)?;
+        put(&mut l.out,b" : Nat := ")?;
+        let ok = std::bytes::append_decimal(&mut l.out,digits);
+        if !ok { return None; }
+    }
+    Some(())
+}
+
+// What the model takes from its environment: the reads of a document, and
+// the reader of JSON text with its checks.
+fn foreign(l: &mut Lift) -> Option<()> uses alloc {
+    let v = b"cert_value";
+    scope::declare(&mut l.reads,&v,b"kind",WORD)?;
+    scope::declare(&mut l.reads,&v,b"first",WORD)?;
+    scope::declare(&mut l.reads,&v,b"next",WORD)?;
+    scope::declare(&mut l.reads,&v,b"size",WORD)?;
+    scope::declare(&mut l.reads,&v,b"value",SIGNED)?;
+    scope::declare(&mut l.reads,&v,b"text",BYTES)?;
+    scope::declare(&mut l.reads,&v,b"is_true",FLAG)?;
+    scope::declare(&mut l.reads,&v,b"key_is",FLAG)?;
+    scope::push_word(&mut l.first,0)?;
+    scope::declare(&mut l.functions,b"cert_json",b"utf8_problem",BYTES)?;
+    scope::push_word(&mut l.kinds,BYTES)?;
+    scope::push_word(&mut l.writes,0)?;
+    scope::push_word(&mut l.first,1)?;
+    scope::declare(&mut l.functions,&v,b"new",DOCUMENT)?;
+    scope::push_word(&mut l.first,1)?;
+    scope::declare(&mut l.functions,b"cert_json",b"parse",WORD)?;
+    scope::push_word(&mut l.kinds,BYTES)?;
+    scope::push_word(&mut l.writes,0)?;
+    scope::push_word(&mut l.kinds,DOCUMENT)?;
+    scope::push_word(&mut l.writes,1)?;
+    scope::push_word(&mut l.kinds,BYTES)?;
+    scope::push_word(&mut l.writes,1)?;
+    scope::push_word(&mut l.first,4)?;
+    if l.functions.names.len() != value::FOREIGN { return None; }
+    Some(())
+}
+
+fn load(i: usize, module: &[u8]) -> Option<Source> uses env, fs, alloc {
+    let text = read_argument(i,4194304)?;
+    scope::source(&module,text)
+}
+
+fn refused(l: &Lift, name: &[u8], s: &Source) -> Option<()> uses io, alloc {
+    let found = word(&s,l.at);
+    let near = match found { Some(t) => t, None => vec_new(), };
+    eprint_bytes(b"no translation in ");
+    eprint_bytes(&name);
+    eprint_bytes(b" at ");
+    eprint_bytes(&near);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Translate the named functions of a module in this order.
+fn translate(l: &mut Lift, s: &Source, names: &[u8]) -> Option<()> uses io, alloc {
+    let mut from = 0usize;
+    if names.len() > 4096 { return None; }
+    for i in 0usize..names.len()+1 {
+        if i < names.len() && names[i] != 32 { continue; }
+        if from > i || i > names.len() { return None; }
+        let name = copy(&names[from..i])?;
+        from = plus(i,1);
+        let done = body::function(&s,&mut l,&name);
+        match done {
+            Some(_) => {},
+            None => { return refused(&l,&name,&s); },
+        }
+    }
+    Some(())
+}
+
+// The output with the earlier text in its places. Of two at one place the
+// later one is the outer one.
+fn print(l: &Lift) -> Option<()> uses io {
+    let mut from = 0usize;
+    let n = l.places.len();
+    for i in 0usize..l.out.len() {
+        for k in 0usize..n {
+            if k >= n || n > l.places.len() || n > l.before.len() || from > i || i > l.out.len() { return None; }
+            let last = n-1-k;
+            if l.places[last] != i as u64 { continue; }
+            print_bytes(&l.out[from..i]);
+            from = i;
+            print_bytes(&l.before[last]);
+        }
+    }
+    if from > l.out.len() { return None; }
+    print_bytes(&l.out[from..l.out.len()]);
+    Some(())
+}
+
+fn run() -> Option<()> uses env, fs, io, alloc {
+    let mode = path_argument(1)?;
+    if !equal(&mode,b"lift") { return None; }
+    let terms = load(2,b"ob_term")?;
+    let goals = load(3,b"ob_goals")?;
+    let values = load(4,b"cert_value")?;
+    let digests = load(5,b"cert_digest")?;
+    let writer = load(6,b"np_cert")?;
+    let mut l = Lift {
+        at: 0, temp: 0, depth: 0, out: vec_new(), locals: no_names(), constants: no_names(), fields: no_names(), reads: no_names(),
+        functions: no_names(), first: vec_new(), kinds: vec_new(), writes: vec_new(), gives: 0, given: vec_new(), places: vec_new(), before: vec_new(),
+    };
+    foreign(&mut l)?;
+    put(&mut l.out,b"-- Generated from toolchain/nativeproof/np_cert.mkt and its helpers by certificate_writer.sh.\n")?;
+    put(&mut l.out,b"import audit.NativeProof.WriterMachine\n\nnamespace NativeProof.CertificateWriterSource\nopen WriterMachine\n")?;
+    put(&mut l.out,b"set_option linter.unusedVariables false\n")?;
+    record(&writer,&mut l,b"Certificate")?;
+    constants(&values,&mut l)?;
+    constants(&digests,&mut l)?;
+    constants(&writer,&mut l)?;
+    translate(&mut l,&terms,b"cat cat_number push")?;
+    translate(&mut l,&goals,b"quoted")?;
+    translate(&mut l,&digests,b"is_digest")?;
+    translate(&mut l,&writer,b"put_word put_translation put_numbers put_step encode")?;
+    translate(&mut l,&writer,b"blank position translation_code translation small step member decode")?;
+    put(&mut l.out,b"\n\nend NativeProof.CertificateWriterSource\n")?;
+    print(&l)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"certificate_writer: refused\n"); 1 },
+    }
+}

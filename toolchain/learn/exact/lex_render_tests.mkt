@@ -1,0 +1,76 @@
+// Formulas come from the same model storage as the exact learner.
+// Each output is a complete branch or clamp, plus a logical expression.
+use cert_text::list;
+use cert_text::push;
+use lex_render::Arguments;
+use domain::Axis;
+use std::bytes::equal;
+
+pub fn arguments(ty: &[u8], second: bool) -> Arguments uses alloc {
+    let mut paths = list();
+    let mut parameters = list();
+    let mut types = list();
+    push(&mut parameters,b"x");
+    push(&mut paths,b"x");
+    push(&mut types,&ty);
+    if second {
+        push(&mut parameters,b"upper");
+        push(&mut paths,b"upper");
+        push(&mut types,b"bool");
+    }
+    Arguments { parameters: parameters, paths: paths, types: types }
+}
+
+fn check_branches() -> Option<()> uses alloc {
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let lower = models::constant(&mut nodes,&mut terms,-99)?;
+    let higher = models::constant(&mut nodes,&mut terms,500)?;
+    let flag: [BigInt;2] = [0,1];
+    let root = models::split(&mut nodes,&mut terms,&flag,1,0,1,lower,higher)?;
+    let args = arguments(b"BigInt",true);
+    let bounds = Axis { lo: 0, hi: 255, lower: true, upper: true };
+    let taken = cert_text::list();
+    let mut lib = lex_division::library(b"f",&taken);
+    let output = lex_render::output(&mut lib,&nodes,&terms,root,&args,b"u8",&bounds)?;
+    assert equal(&output.body,b"if upper {\n        255u8\n    } else {\n        0u8\n    }");
+    assert equal(&output.clause,b"(if upper {\n            255\n        } else {\n            0\n        })");
+    let logical = Axis { lo: 0, hi: 1, lower: true, upper: true };
+    let yes = lex_render::output(&mut lib,&nodes,&terms,root,&args,b"bool",&logical)?;
+    assert equal(&yes.body,b"if upper {\n        true\n    } else {\n        false\n    }");
+    assert lib.helpers.len() == 0;
+    Some(())
+}
+
+#[test]
+fn boolean_cut_reverses_the_branches_and_clamps_constant_leaves() uses alloc {
+    assert check_branches() == Some(());
+}
+
+fn modes() -> Option<()> uses alloc {
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let _unrelated = models::constant(&mut nodes,&mut terms,-3)?;
+    let powers = [0u64,1];
+    let coeff: [BigInt;2] = [5,2];
+    let root = models::leaf(&mut nodes,&mut terms,&powers,&coeff,3)?;
+    let natural = Axis { lo: 0, hi: 0, lower: true, upper: false };
+    let taken = cert_text::list();
+    let mut lib = lex_division::library(b"f",&taken);
+    let unsigned = arguments(b"BigUint",false);
+    let first = lex_render::output(&mut lib,&nodes,&terms,root,&unsigned,b"BigUint",&natural)?;
+    assert equal(&first.body,b"f_quotient(2 * x + 5)");
+    assert equal(&first.clause,b"(2 * (x as int) + 5) / 3");
+    let signed = arguments(b"i32",false);
+    let other = lex_render::output(&mut lib,&nodes,&terms,root,&signed,b"BigUint",&natural)?;
+    assert cert_text::has(&other.body,b"let value = f_quotient2(2 * (x as BigInt) + 5);");
+    assert cert_text::has(&other.body,b"if value < 0");
+    assert cert_text::has(&other.clause,b"else { -((-(");
+    assert cert_text::entries(&lib.names) == 2;
+    Some(())
+}
+
+#[test]
+fn only_nonnegative_inputs_and_operations_allow_unsigned_arithmetic() uses alloc {
+    assert modes() == Some(());
+}

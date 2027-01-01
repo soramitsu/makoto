@@ -23,6 +23,8 @@ sys.path.pop(0)
 REGRESSION = "bb04cc8f53fc821a9884f9e34422f59a8ee29ef76816bd1affa5ea1db99b7abb"
 REVIEW = "30f47dd85c6610b4cfd6b5d74c994f6206a04807710290ed03c67af693c81f3f"
 EXEC = "crates/makoto-interp/src/exec.rs"
+# The checkout that the source list of a packet describes.
+REVISION = "75826d8b"
 
 
 def frozen(folder,expected):
@@ -46,7 +48,7 @@ def regressions(root):
     check(len(old)==671 and old.keys()==new.keys() and {k for k in old if old[k]!=new[k]}=={EXEC},
           "unexpected toolchain difference")
     read(root/"core/exec.rs",1<<20,old[EXEC])
-    read(ROOT/EXEC,1<<20,new[EXEC])
+    dispatch.recorded(EXEC,new[EXEC])
     inputs = {}
     for row in read(r/"inputs.sha256",1<<20).decode().splitlines():
         h,path = row.split("  ",1)
@@ -55,6 +57,7 @@ def regressions(root):
         if "__pycache__" in name.parts and name.suffix==".pyc":
             continue
         inputs[name] = h
+        check((ROOT/name).is_file(),f"missing source {name}: check this packet in revision {REVISION}")
         read(ROOT/name,32<<20,h)
     check(len(inputs)==1449,"frozen source count")
     check(read(r/"before.sha256",1024)==read(r/"after.sha256",1024),"changed test compiler")

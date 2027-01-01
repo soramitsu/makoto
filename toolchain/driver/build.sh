@@ -3,9 +3,9 @@
 #   build.sh COMPILER NEW_DIRECTORY [PART ...]
 # NEW_DIRECTORY gets bin/kamotsu, bin/makotoc and libexec/makoto. A PART is
 # kamotsu, makotoc, proof-stage, core-emit-c, core-emit-metal, core-run,
-# core-tests, makoto-lint or compat-stage. Without one all are built, JOBS of them at once
-# (default 2). An existing program is an error, so a part can be added to a
-# directory that has the others. kamotsu starts only the programs that it was
+# core-tests, makoto-lint or compat-stage. Without one all are built, JOBS of
+# them at once (default 2). An existing program is an error, so a part can be
+# added to a directory that has the others. kamotsu starts only the programs that it was
 # built with, so it comes last and has to be built again after a change of
 # another part.
 #

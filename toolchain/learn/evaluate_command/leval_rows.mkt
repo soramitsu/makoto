@@ -1,0 +1,151 @@
+// Input rows and bounds for functions whose types are known.
+//
+// Interface
+//   input(text, types, cells, problem)     the row of --input
+//   inputs(path, types, cells, problem)    the distinct rows of --inputs
+//   rows(text, types, cells, problem)      the same for a checked text
+//   bounds(text, types, axes, problem)     one interval for each type
+//
+// The coordinates are added to the cells, row after row. A scalar stands for
+// a row with one coordinate. 0 and 1 also stand for booleans.
+use cert_text::put;
+use domain::Axis;
+use leval_cells::Cells;
+use leval_json::Span;
+
+pub const MAX_ROWS: usize = 65536;
+
+fn say(problem: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8], c: &[u8]) -> bool uses alloc {
+    let words = cert_text::fill(&template,&a,&b,&c);
+    put(&mut problem,&words);
+    false
+}
+
+fn shown(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::number(&mut out,n as u64);
+    out
+}
+
+fn typed(s: &[u8], v: Span, types: &[u64], c: &mut Cells, problem: &mut Vec<u8>) -> bool uses alloc {
+    let base = leval_cells::count(&c);
+    if leval_json::first(&s,v) == 91 {
+        let mut items: Vec<usize> = vec_new();
+        leval_json::members(&s,v,&mut items);
+        for i in 0usize..leval_json::length(&items) {
+            let good = leval_cells::read(&s,leval_json::nth(&items,i),&mut c,&mut problem);
+            if !good { return false; }
+        }
+    } else {
+        let good = leval_cells::read(&s,v,&mut c,&mut problem);
+        if !good { return false; }
+    }
+    let n = leval_cells::count(&c)-base;
+    if n != types.len() {
+        let wanted = shown(types.len());
+        let found = shown(n);
+        return say(&mut problem,b"expected {} input coordinates, got {}",&wanted,&found,b"");
+    }
+    for i in 0usize..n {
+        let at = base+i;
+        let ty = types[i];
+        let fits = leval_types::contains(ty,&c.text[leval_cells::start(&c,at)..leval_cells::end(&c,at)]);
+        let boolean = leval_cells::is_boolean(&c,at) && ty != leval_types::BOOL;
+        if fits && !boolean { continue; }
+        let place = shown(i+1);
+        let name = leval_types::name(ty);
+        if boolean { return say(&mut problem,b"coordinate {} needs {}",&place,&name,b""); }
+        return say(&mut problem,b"coordinate {} is outside the range of {}",&place,&name,b"");
+    }
+    true
+}
+
+pub fn input(text: &[u8], types: &[u64], c: &mut Cells, problem: &mut Vec<u8>) -> bool uses alloc {
+    if !leval_file::checked(&text,b"--input",&mut problem) { return false; }
+    let mut why: Vec<u8> = vec_new();
+    if typed(&text,leval_json::whole(&text),&types,&mut c,&mut why) { return true; }
+    say(&mut problem,b"--input: {}",&why,b"",b"")
+}
+
+pub fn rows(text: &[u8], types: &[u64], c: &mut Cells, problem: &mut Vec<u8>) -> bool uses alloc {
+    let v = leval_json::whole(&text);
+    if leval_json::first(&text,v) != 91 { return say(&mut problem,b"--inputs: expected an array of rows",b"",b"",b""); }
+    let mut items: Vec<usize> = vec_new();
+    leval_json::members(&text,v,&mut items);
+    if leval_json::length(&items) == 0 || leval_json::length(&items) > MAX_ROWS { return say(&mut problem,b"--inputs needs 1..=65536 rows",b"",b"",b""); }
+    for i in 0usize..leval_json::length(&items) {
+        let mut why: Vec<u8> = vec_new();
+        if !typed(&text,leval_json::nth(&items,i),&types,&mut c,&mut why) {
+            let place = shown(i);
+            return say(&mut problem,b"input row {}: {}",&place,&why,b"");
+        }
+    }
+    let pair = leval_cells::repeated(&c,types.len());
+    if pair.second == leval_json::length(&items) { return true; }
+    let a = shown(pair.first);
+    let b = shown(pair.second);
+    say(&mut problem,b"duplicate --inputs rows {} and {}",&a,&b,b"")
+}
+
+pub fn inputs(path: &[u8], types: &[u64], c: &mut Cells, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let text = leval_file::read(&path,b"--inputs",&mut problem);
+    if problem.len() > 0 { return false; }
+    rows(&text,&types,&mut c,&mut problem)
+}
+
+fn unexpected(problem: &mut Vec<u8>) -> bool uses alloc { say(&mut problem,b"--bounds expects a JSON array of [min, max] pairs",b"",b"",b"") }
+
+// One end of an interval. The end of the type stands for null.
+struct Side { value: BigInt, there: bool, good: bool }
+
+fn side(s: &[u8], v: Span, ty: u64, upper: bool, pair: usize, problem: &mut Vec<u8>) -> Side uses alloc {
+    let open = leval_json::first(&s,v) == 110;
+    let mut c = leval_cells::cells();
+    let mut words: Vec<u8> = vec_new();
+    if open {
+        if upper { let edge = leval_types::high(ty); put(&mut words,&edge); }
+        else { let edge = leval_types::low(ty); put(&mut words,&edge); }
+    } else {
+        let types = [ty];
+        let mut why: Vec<u8> = vec_new();
+        if !typed(&s,v,&types,&mut c,&mut why) {
+            let place = shown(pair);
+            let _said = say(&mut problem,b"--bounds pair {}: {}",&place,&why,b"");
+            return Side { value: 0BigInt, there: false, good: false };
+        }
+        put(&mut words,&c.text);
+    }
+    if words.len() == 0 { return Side { value: 0BigInt, there: false, good: true }; }
+    Side { value: leval_types::big(&words), there: true, good: true }
+}
+
+/// Append one interval for each type.
+pub fn bounds(text: &[u8], types: &[u64], out: &mut Vec<Axis>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut fault: Vec<u8> = vec_new();
+    if !leval_file::checked(&text,b"--bounds",&mut fault) { return unexpected(&mut problem); }
+    let v = leval_json::whole(&text);
+    if leval_json::first(&text,v) != 91 { return unexpected(&mut problem); }
+    let mut pairs: Vec<usize> = vec_new();
+    leval_json::members(&text,v,&mut pairs);
+    if leval_json::length(&pairs) != types.len() {
+        let wanted = shown(types.len());
+        return say(&mut problem,b"expected {} pairs in --bounds",&wanted,b"",b"");
+    }
+    for i in 0usize..leval_json::length(&pairs) {
+        let mut ends: Vec<usize> = vec_new();
+        if leval_json::first(&text,leval_json::nth(&pairs,i)) == 91 { leval_json::members(&text,leval_json::nth(&pairs,i),&mut ends); }
+        if leval_json::length(&ends) != 2 { return unexpected(&mut problem); }
+        let low = side(&text,leval_json::nth(&ends,0),types[i],false,i,&mut problem);
+        if !low.good { return false; }
+        let high = side(&text,leval_json::nth(&ends,1),types[i],true,i,&mut problem);
+        if !high.good { return false; }
+        if low.there && high.there && low.value > high.value {
+            let place = shown(i);
+            return say(&mut problem,b"--bounds pair {}: the minimum exceeds the maximum",&place,b"",b"");
+        }
+        let ok = vec_try_reserve(&mut out,1);
+        assert ok;
+        vec_push(&mut out,Axis { lo: low.value, hi: high.value, lower: low.there, upper: high.there });
+    }
+    true
+}

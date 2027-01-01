@@ -1,8 +1,7 @@
 // Observations of the interpreter for the raw control and data semantics.
 //   runs control SAMPLES PROGRAMS NEW_DIRECTORY
-//     the Core of twelve programs in NAME.json, and in rust.txt the control
-//     positions of each one under four limits. The reader and the recorded
-//     inventories know the transcript by this name.
+//     the Core of twelve programs in NAME.json, and in positions.txt the
+//     control positions of each one under four limits
 //   runs data PROGRAMS NEW_DIRECTORY
 //     eight programs with owned fields or a checked index, and in NAME.runs
 //     the outcome of each on its inputs
@@ -14,6 +13,9 @@
 //     the programs of static.txt, which is STATIC, and of run_static.mkt, as
 //     NAME.accepted.json with NAME.accepted.seen, and the same for refused.
 //     With `named` only those of static.txt
+//   changed --change LABEL data|full|static ...
+//     the same with one rule broken. build.sh makes this program from changed
+//     copies of the modules, and changed/run_change.mkt has the labels
 // SAMPLES is toolchain/validate/cases/samples.txt and PROGRAMS programs.txt
 // of this directory, both in the notation of toolchain/validate/val_asm.mkt.
 use core_ids::INTTY_U8;
@@ -95,7 +97,7 @@ fn control(samples: &[u8], programs: &[u8], folder: &[u8]) -> Option<()> uses al
         traced(&name,&p,&mut x,4,128,&mut log)?;
         traced(&name,&p,&mut x,5000,1,&mut log)?;
     }
-    store(&folder,b"rust.txt",b"",&log)
+    store(&folder,b"positions.txt",b"",&log)
 }
 
 // ---- Data --------------------------------------------------------------------
@@ -209,18 +211,20 @@ fn counts(name: &[u8], p: &Image, x: &mut Exec, valid: bool, fid: u64, r: &mut R
     Some(())
 }
 
-fn data(programs: &[u8], folder: &[u8]) -> Option<()> uses alloc,fs,io {
+fn data(programs: &[u8], folder: &[u8], change: u64) -> Option<()> uses alloc,fs,io {
     let own = contents(&programs)?;
     for i in 0usize..DATA {
         let name = cert_text::word(&OWNED,i);
         let core = assembled(&own,&name)?;
-        let p = decoded(&name,&core)?;
+        let mut p = decoded(&name,&core)?;
+        run_change::program(&mut p,change);
         store(&folder,&name,b".json",&core)?;
         let mut message: Vec<u8> = vec_new();
         let valid = int_admit::admitted(&p,&mut message);
         // The function follows the console operations.
         let fid = image::len(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS)) as u64-1;
         let mut x = int_state::exec(&p);
+        run_change::values(&mut x.h,change);
         let mut r = Rows { text: vec_new(), count: 0 };
         if i < 6 { pairs(&name,&p,&mut x,valid,fid,&mut r)?; } else { counts(&name,&p,&mut x,valid,fid,&mut r)?; }
         let mut out: Vec<u8> = vec_new();
@@ -235,42 +239,46 @@ fn data(programs: &[u8], folder: &[u8]) -> Option<()> uses alloc,fs,io {
 }
 
 fn run() -> Option<()> uses alloc,env,fs,io {
-    let mode = path_argument(1)?;
-    let first = path_argument(2)?;
-    let second = path_argument(3)?;
+    let head = path_argument(1)?;
+    let mut at = 0usize;
+    let mut change = 0u64;
+    if is(&head,b"--change") {
+        let label = path_argument(2)?;
+        change = run_change::known(&label)?;
+        if change == 0 { return None; }
+        at = 2;
+    }
+    let mode = path_argument(at+1)?;
+    let first = path_argument(at+2)?;
+    let second = path_argument(at+3)?;
     let mut last = [0u8;1];
+    let more = os_arg(at+4,&mut last) != -2;
+    let mut extra: Vec<u8> = vec_new();
+    if more {
+        extra = path_argument(at+4)?;
+        if extra.len() == 0 || os_arg(at+5,&mut last) != -2 { return None; }
+    }
     if is(&mode,b"control") {
-        let third = path_argument(4)?;
-        if os_arg(5,&mut last) != -2 { return None; }
-        return control(&first,&second,&third);
+        if !more || change != 0 { return None; }
+        return control(&first,&second,&extra);
     }
     if is(&mode,b"full") {
-        let mut only: Vec<u8> = vec_new();
-        if os_arg(4,&mut last) != -2 {
-            only = path_argument(4)?;
-            if only.len() == 0 || os_arg(5,&mut last) != -2 { return None; }
-        }
         let text = contents(&first)?;
-        let lab = run_full::lab(&second,&only);
+        let lab = run_full::lab(&second,&extra,change);
         return run_full::observe(&lab,&text);
     }
     if is(&mode,b"static") {
-        let mut named = false;
-        if os_arg(4,&mut last) != -2 {
-            let word = path_argument(4)?;
-            named = is(&word,b"named");
-            if !named || os_arg(5,&mut last) != -2 { return None; }
-        }
+        if more && !is(&extra,b"named") { return None; }
         let text = contents(&first)?;
-        return run_static::observe(&text,&second,named);
+        return run_static::observe(&text,&second,more,change);
     }
-    if !is(&mode,b"data") || os_arg(4,&mut last) != -2 { return None; }
-    data(&first,&second)
+    if !is(&mode,b"data") || more { return None; }
+    data(&first,&second,change)
 }
 
 fn main() -> u8 uses alloc,env,fs,io {
     match run() {
         Some(_) => 0,
-        None => { eprint_bytes(b"usage: runs control SAMPLES PROGRAMS NEW_DIRECTORY | data PROGRAMS NEW_DIRECTORY | full FULL NEW_DIRECTORY [NAMES] | static STATIC NEW_DIRECTORY [named]\n"); 1 },
+        None => { eprint_bytes(b"usage: runs [--change LABEL] control SAMPLES PROGRAMS NEW_DIRECTORY | data PROGRAMS NEW_DIRECTORY | full FULL NEW_DIRECTORY [NAMES] | static STATIC NEW_DIRECTORY [named]\n"); 1 },
     }
 }

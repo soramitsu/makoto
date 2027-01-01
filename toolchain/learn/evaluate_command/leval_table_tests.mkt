@@ -1,0 +1,348 @@
+// Cases of the typed table modules. The first five tests have the cases of
+// the tests with the same names that the original reader of these files had.
+use cert_text::copy;
+use cert_text::put;
+use domain::Axis;
+use leval_json::Span;
+
+fn problem_of(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let good = leval_json::check(&text,&mut problem);
+    assert good == (problem.len() == 0);
+    problem
+}
+
+fn is(a: &[u8], b: &[u8]) -> bool uses alloc {
+    if std::byte_index::compare(&a,&b) == 0 { return true; }
+    false
+}
+
+// Write a value again from its parts, in the canonical form: the least of
+// equal spellings, without spaces, and with sorted keys.
+fn rebuild(s: &[u8], v: Span, out: &mut Vec<u8>, depth: usize) uses alloc decreases depth {
+    assert depth > 0;
+    let mut problem: Vec<u8> = vec_new();
+    let b = leval_json::first(&s,v);
+    if b == 91 {
+        let mut items: Vec<usize> = vec_new();
+        leval_json::members(&s,v,&mut items);
+        put(&mut out,b"[");
+        for i in 0usize..leval_json::length(&items) {
+            if i > 0 { put(&mut out,b","); }
+            rebuild(&s,leval_json::nth(&items,i),&mut out,depth-1);
+        }
+        put(&mut out,b"]");
+    } else if b == 123 {
+        let f = leval_json::fields(&s,v,&mut problem);
+        assert problem.len() == 0;
+        put(&mut out,b"{");
+        for i in 0usize..leval_json::length(&f.values) {
+            if i > 0 { put(&mut out,b","); }
+            let name = cert_text::entry(&f.names,i);
+            put_string(&mut out,&name);
+            put(&mut out,b":");
+            rebuild(&s,leval_json::nth(&f.values,i),&mut out,depth-1);
+        }
+        put(&mut out,b"}");
+    } else if b == 34 {
+        let mut words: Vec<u8> = vec_new();
+        let good = leval_json::string(&s,v.start,v,&mut words,&mut problem);
+        assert good && problem.len() == 0;
+        put_string(&mut out,&words);
+    } else { put(&mut out,&s[v.start..v.end]); }
+}
+
+fn put_string(out: &mut Vec<u8>, words: &[u8]) uses alloc {
+    let mut d = cert_value::new();
+    let n = cert_value::string(&mut d,&words);
+    let text = cert_value::canonical(&d,n);
+    put(&mut out,&text);
+}
+
+// The parts of a text give the value that the strict reader has for it.
+fn agrees(text: &[u8]) -> bool uses alloc {
+    let problem = problem_of(&text);
+    assert problem.len() == 0;
+    let mut again: Vec<u8> = vec_new();
+    rebuild(&text,leval_json::whole(&text),&mut again,20);
+    let mut a = cert_value::new();
+    let mut b = cert_value::new();
+    let mut fault: Vec<u8> = vec_new();
+    let x = cert_json::any(&text,&mut a,&mut fault);
+    let y = cert_json::any(&again,&mut b,&mut fault);
+    assert fault.len() == 0;
+    let left = cert_value::canonical(&a,x);
+    let right = cert_value::canonical(&b,y);
+    is(&left,&right)
+}
+
+fn refuses(text: &[u8]) -> bool uses alloc { let problem = problem_of(&text); problem.len() > 0 }
+
+#[test]
+fn split_text_agrees_with_the_parser() uses alloc {
+    assert agrees(b"[]");
+    assert agrees(b" { } ");
+    assert agrees(b"[ [ ] , { } , [[1], 2] ]");
+    assert agrees(b"{\"a,b\": [1, \"],:\"], \"c\\\\\": {\"d\\\"}\": null, \"\\u0065\": \"\\\\\\\"\"}, \"\xc3\xa9:\": \"}\"}");
+    assert agrees(b"\t[true,\r\n false , -7, \"x\"]\n");
+    assert refuses(b"") && refuses(b"[1,]") && refuses(b"[1 2]") && refuses(b"{\"a\"}");
+    assert refuses(b"[1]]") && refuses(b"[1") && refuses(b"01") && refuses(b"\"\\x\"");
+    let twice = b"{\"a\": 1, \"\\u0061\": 2}";
+    let mut problem: Vec<u8> = vec_new();
+    let _fields = leval_json::fields(&twice,leval_json::whole(&twice),&mut problem);
+    assert is(&problem,b"repeated key `a`");
+}
+
+// Certificates are read with cert_json. A key that some readers reserve for
+// themselves is an ordinary key there and here.
+fn ordinary(key: &[u8]) -> bool uses alloc {
+    let text = cert_text::fill(b"{\"{}\":\"1\"}",&key,b"",b"");
+    // The braces of the template are the ones around the key.
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::any(&text,&mut d,&mut problem);
+    assert problem.len() == 0;
+    let value = cert_value::find(&d,root,&key);
+    assert value != cert_value::NONE && cert_value::kind(&d,value) == cert_value::STRING;
+    let words = cert_value::text(&d,value);
+    let f = leval_json::fields(&text,leval_json::whole(&text),&mut problem);
+    assert problem.len() == 0 && leval_json::length(&f.values) == 1;
+    let mut own: Vec<u8> = vec_new();
+    let good = leval_json::string(&text,0,leval_json::nth(&f.values,leval_json::find(&f,&key)),&mut own,&mut problem);
+    good && is(&words,b"1") && is(&own,b"1")
+}
+
+#[test]
+fn the_shared_parser_has_no_reserved_keys() uses alloc {
+    assert ordinary(b"$serde_json::private::RawValue");
+    assert ordinary(b"$serde_json::private::Number");
+}
+
+struct Read { good: bool, digits: Vec<u8>, boolean: bool, quoted: bool, problem: Vec<u8> }
+
+fn cell(text: &[u8]) -> Read uses alloc {
+    let fault = problem_of(&text);
+    assert fault.len() == 0;
+    let mut c = leval_cells::cells();
+    let mut r = Read { good: false, digits: vec_new(), boolean: false, quoted: false, problem: vec_new() };
+    r.good = leval_cells::read(&text,leval_json::whole(&text),&mut c,&mut r.problem);
+    if r.good {
+        let words = leval_cells::digits(&c,0);
+        put(&mut r.digits,&words);
+        r.boolean = leval_cells::is_boolean(&c,0);
+        r.quoted = leval_cells::is_quoted(&c,0);
+    }
+    r
+}
+
+fn wrapped(before: &[u8], text: &[u8], after: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = copy(&before);
+    put(&mut out,&text);
+    put(&mut out,&after);
+    out
+}
+
+fn no_number(text: &[u8]) -> bool uses alloc { let r = cell(&text); !r.good && r.problem.len() > 0 }
+
+fn repeat(b: u8, n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..n { cert_text::byte(&mut out,b); }
+    out
+}
+
+#[test]
+fn numbers_keep_every_digit() uses alloc {
+    // 2^4096+1, from the digits that repeated doubling gives.
+    let mut power = copy(b"1");
+    for i in 0usize..4096 {
+        let mut carry = 0u8;
+        let mut k = power.len();
+        while k > 0 decreases k {
+            k -= 1;
+            let twice = (power[k]-48)*2+carry;
+            power[k] = 48+twice%10;
+            carry = twice/10;
+        }
+        if carry > 0 { let longer = wrapped(b"1",&power,b""); cert_text::reset(&mut power,&longer); }
+    }
+    let last = power.len()-1;
+    assert power.len() == 1234 && power[last] == 54;
+    power[last] = 55;
+    let plain = cell(&power);
+    assert plain.good && !plain.quoted && !plain.boolean && is(&plain.digits,&power);
+    let text = wrapped(b"\"",&power,b"\"");
+    let quoted = cell(&text);
+    assert quoted.good && quoted.quoted && is(&quoted.digits,&power);
+    let below = wrapped(b"-",&power,b"");
+    let negative = cell(&below);
+    assert negative.good && !negative.quoted && is(&negative.digits,&below);
+    let one: BigInt = 1;
+    assert leval_types::big(&power) == (one << 4096)+1 && leval_types::big(&below) == -(one << 4096)-1;
+    assert no_number(b"1.0") && no_number(b"1e3") && no_number(b"\"1e3\"") && no_number(b"\"0x10\"");
+    assert no_number(b"\"\"") && no_number(b"\"1_0\"") && no_number(b"null") && no_number(b"{}") && no_number(b"[]");
+    let long = repeat(57,65537);
+    let refused = cell(&long);
+    assert !refused.good && is(&refused.problem,b"an integer has more than 65536 digits");
+    let longest = cell(&long[0..65536]);
+    assert longest.good && longest.digits.len() == 65536;
+}
+
+fn no_bounds(text: &[u8]) -> bool uses alloc {
+    let types = [leval_types::BIGUINT,5u64];
+    let mut problem: Vec<u8> = vec_new();
+    let mut axes: Vec<Axis> = vec_new();
+    let good = leval_rows::bounds(&text,&types,&mut axes,&mut problem);
+    !good && problem.len() > 0
+}
+
+#[test]
+fn bounds_accept_open_sides_and_reject_empty_intervals() uses alloc {
+    let types = [leval_types::BIGUINT,5u64];
+    let mut problem: Vec<u8> = vec_new();
+    let mut b: Vec<Axis> = vec_new();
+    let good = leval_rows::bounds(b"[[\"5\", null], [null, 7]]",&types,&mut b,&mut problem);
+    assert good && problem.len() == 0 && b.len() == 2;
+    assert b[0].lower && b[0].lo == 5 && !b[0].upper;
+    assert b[1].lower && b[1].lo == -128 && b[1].upper && b[1].hi == 7;
+    assert no_bounds(b"[]") && no_bounds(b"[[1,2]]") && no_bounds(b"[[1,2],[3]]") && no_bounds(b"[[2,1],[0,0]]");
+    assert no_bounds(b"[[-1,2],[0,0]]") && no_bounds(b"[[0,1],[0,1.5]]") && no_bounds(b"5");
+}
+
+// Why a table with this one row is refused.
+fn row_problem(row: &[u8]) -> Vec<u8> uses alloc {
+    let text = wrapped(b"[",&row,b"]");
+    let mut problem: Vec<u8> = vec_new();
+    let t = leval_table::parse(&text,&mut problem);
+    if problem.len() == 0 {
+        let e = leval_table::decode(&t,&mut problem);
+        assert problem.len() > 0 || (e.count == 1 && e.width == 2 && e.outputs == 1);
+    }
+    problem
+}
+
+fn accepted(row: &[u8]) -> bool uses alloc { let problem = row_problem(&row); problem.len() == 0 }
+
+fn refused(row: &[u8], why: &[u8]) -> bool uses alloc {
+    let problem = row_problem(&row);
+    let wanted = wrapped(b"--examples: row 0: ",&why,b"");
+    is(&problem,&wanted)
+}
+
+#[test]
+fn objects_reject_repeated_and_unknown_fields() uses alloc {
+    assert accepted(b"{\"x\": [1, 2], \"y\": 3}");
+    assert accepted(b"{\"inputs\": [1, 2], \"output\": 3}");
+    assert accepted(b"[1, 2, 3]");
+    assert accepted(b"[[1, 2], 3]");
+    assert refused(b"{\"x\": 1, \"x\": 2, \"y\": 3}",b"repeated key `x`");
+    assert refused(b"{\"x\": 1, \"input\": 2, \"y\": 3}",b"expected one `inputs` field");
+    assert refused(b"{\"x\": 1, \"y\": 3, \"z\": 4}",b"unknown field `z`");
+    assert refused(b"{\"x\": 1}",b"expected one `output` field");
+    assert refused(b"[]",b"expected an input/output pair");
+    assert refused(b"7",b"expected an input/output pair");
+}
+
+// The four layouts of one table give the same observations.
+fn same_rows(text: &[u8]) -> bool uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let t = leval_table::parse(&text,&mut problem);
+    assert problem.len() == 0;
+    let e = leval_table::decode(&t,&mut problem);
+    assert problem.len() == 0;
+    let mut x: Vec<BigInt> = vec_new();
+    let mut y: Vec<BigInt> = vec_new();
+    leval_table::numbers(&e.rows,&mut x);
+    leval_table::numbers(&e.labels,&mut y);
+    e.count == 2 && e.width == 2 && e.outputs == 1 && is(&e.rows.text,b"12-34") && is(&e.labels.text,b"50")
+        && e.inputs[0] == leval_types::BIGINT && e.inputs[1] == leval_types::BIGINT && e.output == leval_types::BIGINT
+        && x.len() == 4 && x[2] == -3 && y.len() == 2 && y[0] == 5
+}
+
+#[test]
+fn every_layout_gives_the_same_observations() uses alloc {
+    assert same_rows(b"[{\"x\":[1,2],\"y\":5},{\"x\":[-3,4],\"y\":0}]");
+    assert same_rows(b"[{\"inputs\":[1,\"2\"],\"output\":[5]},{\"input\":[-3,4],\"y\":-0}]");
+    assert same_rows(b"[[1,2,5],[-3,4,0]]");
+    assert same_rows(b"[[[1,2],5],[[-3,\"+04\"],[\"-0\"]]]");
+    assert same_rows(b"{\"examples\":[[1,2,5],[-3,4,0]]}");
+}
+
+fn table_problem(text: &[u8]) -> Vec<u8> uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let t = leval_table::parse(&text,&mut problem);
+    if problem.len() == 0 { let _data = leval_table::decode(&t,&mut problem); }
+    problem
+}
+
+fn says(text: &[u8], why: &[u8]) -> bool uses alloc {
+    let problem = table_problem(&text);
+    let wanted = wrapped(b"--examples: ",&why,b"");
+    is(&problem,&wanted)
+}
+
+#[test]
+fn quoted_numbers_and_booleans_keep_their_marks() uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let t = leval_table::parse(b"[[true,\"7\",9],[false,8,\"10\"]]",&mut problem);
+    let e = leval_table::decode(&t,&mut problem);
+    assert problem.len() == 0;
+    assert e.inputs[0] == leval_types::BOOL && e.inputs[1] == leval_types::BIGINT;
+    assert leval_cells::is_boolean(&e.rows,0) && leval_cells::is_quoted(&e.rows,1) && !leval_cells::is_quoted(&e.rows,3);
+    assert !leval_cells::is_quoted(&e.labels,0) && leval_cells::is_quoted(&e.labels,1);
+}
+
+#[test]
+fn declared_types_hold_every_value() uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let t = leval_table::parse(b"{\"input_types\":[\"u8\"],\"output_type\":\"i8\",\"examples\":[[255,-128],[0,127]]}",&mut problem);
+    let e = leval_table::decode(&t,&mut problem);
+    assert problem.len() == 0 && t.typed && t.labeled && e.inputs[0] == 0 && e.output == 5;
+    let bytes = [0u64];
+    let signed = [5u64];
+    let good = leval_table::check_types(&t,&e,&bytes,&signed,&mut problem);
+    assert good;
+    let bad = leval_table::check_types(&t,&e,&signed,&signed,&mut problem);
+    assert !bad && is(&problem,b"--examples input 0 does not match target type");
+    assert says(b"{\"input_types\":[\"u8\"],\"examples\":[[256,1]]}",b"input 0: integer values do not fit u8");
+    assert says(b"{\"output_type\":\"i8\",\"examples\":[[256,-129]]}",b"output: integer values do not fit i8");
+    assert says(b"{\"input_types\":[\"BigUint\"],\"examples\":[[-1,1]]}",b"input 0: integer values do not fit BigUint");
+    assert says(b"{\"input_types\":[\"bool\"],\"examples\":[[1,1]]}",b"input 0: the observed values do not have type bool");
+    assert says(b"{\"input_types\":[\"?\"],\"examples\":[[1,1]]}",b"input 0: unsupported type ?");
+    assert says(b"{\"input_types\":[\"u8\",\"u8\"],\"examples\":[[1,1]]}",b"expected 1 entries in input_types");
+}
+
+#[test]
+fn rows_are_checked_in_order() uses alloc {
+    assert says(b"[[1,2],[1,2,3]]",b"row 1 needs 1 inputs and 1 outputs");
+    assert says(b"[[1,2],[true,3]]",b"row 1, input 0: cannot mix booleans and integers");
+    assert says(b"[[1,[2,3]],[2,[3,false]]]",b"row 1, output 1: cannot mix booleans and integers");
+    assert says(b"[[1,2],[2,3],[\"+1\",2],[2,4]]",b"rows 0 and 2: duplicate input");
+    assert says(b"[[1,2],[2,3],[2,4],[1,2]]",b"rows 1 and 2: conflicting outputs for the same input");
+    assert says(b"[[[],2]]",b"expected 1..=16 input and 1..=8 output coordinates");
+    assert says(b"[]",b"expected 1..=65536 examples");
+    assert says(b"3",b"expected an array of input/output pairs");
+    assert says(b"{\"examples\":[],\"b\":1,\"a\":2}",b"unknown field `a`");
+    assert says(b"{\"input_types\":[\"u8\"]}",b"missing `examples`");
+    assert says(b"{\"input_types\":[1.50]}",b"types must be names such as \"BigInt\": invalid type: floating point `1.5`, expected a string at line 1 column 5");
+}
+
+fn says_json(text: &[u8], why: &[u8]) -> bool uses alloc { let problem = problem_of(&text); is(&problem,&why) }
+
+// The words and places of the original parser.
+#[test]
+fn faults_of_the_text_have_their_place() uses alloc {
+    assert says_json(b"[1,]",b"expected value at line 1 column 4");
+    assert says_json(b"[1 2]",b"expected `,` or `]` at line 1 column 4");
+    assert says_json(b"{\"a\"}",b"expected `:` at line 1 column 5");
+    assert says_json(b"[1]]",b"trailing characters at line 1 column 4");
+    assert says_json(b"[1",b"EOF while parsing a list at line 1 column 2");
+    assert says_json(b"[1,",b"EOF while parsing a value at line 1 column 3");
+    assert says_json(b"01",b"invalid number at line 1 column 2");
+    assert says_json(b"\n \"\\x\"",b"invalid escape at line 2 column 4");
+    assert says_json(b"",b"EOF while parsing a value at line 1 column 0");
+    let deep = repeat(91,100000);
+    assert says_json(&deep,b"EOF while parsing a list at line 1 column 100000");
+    let ends = repeat(93,100000);
+    let closed = wrapped(&deep,&ends,b"");
+    assert says_json(&closed,b"");
+}

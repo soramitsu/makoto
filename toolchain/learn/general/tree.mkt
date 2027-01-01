@@ -52,6 +52,9 @@ fn consider(best: &mut Best, input: usize, a: i64, b: i64, count: usize, sum: i1
     }
 }
 
+#[derive(Copy)]
+struct Bin { count: usize, sum: i128 }
+
 // A cut can only separate distinct values. If they span at most a byte,
 // visit the same gaps as the sort using one count and sum per value.
 fn narrow(order: &[usize], x: &[u64], y: &[u64], features: usize, input: usize, all: i128, best: &mut Best) -> bool {
@@ -64,23 +67,23 @@ fn narrow(order: &[usize], x: &[u64], y: &[u64], features: usize, input: usize, 
         if high - low >= 256 { return false; }
     }
     if low == high { return true; }
-    let mut counts = [0usize; 256];
-    let mut sums = [0i128; 256];
+    let empty = Bin { count: 0, sum: 0i128 };
+    let mut bins = [empty; 256];
     for i in 0usize..order.len() {
         let row = order[i];
         let k = (signed(x[row * features + input]) - low) as usize;
-        counts[k] += 1;
-        sums[k] += signed(y[row]) as i128;
+        let bin = bins[k];
+        bins[k] = Bin { count: bin.count + 1, sum: bin.sum + (signed(y[row]) as i128) };
     }
-    let mut count = counts[0];
-    let mut sum = sums[0];
+    let mut count = bins[0].count;
+    let mut sum = bins[0].sum;
     let mut a = low;
     for k in 1usize..((high - low) as usize) + 1 {
-        if counts[k] == 0 { continue; }
+        if bins[k].count == 0 { continue; }
         let b = low + (k as i64);
         consider(&mut best, input, a, b, count, sum, order.len(), all);
-        count += counts[k];
-        sum += sums[k];
+        count += bins[k].count;
+        sum += bins[k].sum;
         a = b;
     }
     true
@@ -94,6 +97,7 @@ pub fn split(order: &mut [usize], keys: &mut [u64], from: usize, to: usize, x: &
     let mut best = Best { cut: none, most: 0i128, even: 0 };
     let mut sorted = features;
     for j in 0usize..features {
+        // For small nodes, sort directly to avoid clearing a histogram.
         if n >= 32 && narrow(&order[from..to], &x, &y, features, j, all, &mut best) { continue; }
         sort(&mut order, &mut keys, from, to, &x, features, j);
         sorted = j;
@@ -265,6 +269,46 @@ fn equal_gains_go_to_the_more_even_cut() uses alloc {
     let odd = [0u64, 1, 1, 0];
     let first = split(&mut order, &mut keys, 0, 4, &pairs, &odd, 2);
     assert first.found && first.input == 0 && first.count == 2;
+}
+
+#[test]
+fn sparse_signed_values_keep_the_exact_gain_and_row_order() uses alloc {
+    // A one-step difference on a large negative residual. The first
+    // column gives an even cut but no gain. The last ties the second.
+    let values = [-128i64, -100, 3, 127];
+    let mut x = [0u64; 150];
+    let mut y = [0u64; 50];
+    let mut order = numbered(50);
+    let mut keys = room(50);
+    for i in 0usize..48 {
+        let row = i + 1;
+        order[row] = 48 - i;
+        x[row * 3] = (i % 2) as u64;
+        x[row * 3 + 1] = bits(values[i % 4]);
+        x[row * 3 + 2] = if i % 4 < 2 { 4294967295u64 } else { bits(-2147483648) };
+        y[row] = bits(if i % 4 < 2 { -137438953472 } else { -137438953471 });
+    }
+    let cut = split(&mut order, &mut keys, 1, 49, &x, &y, 3);
+    assert cut.found && cut.input == 1 && cut.count == 24 && cut.threshold == -49;
+    assert order[0] == 0 && order[49] == 49 && keys[0] == 0 && keys[49] == 0;
+    for i in 0usize..48 { assert order[i + 1] == 1 + i / 12 + 4 * (i % 12); }
+}
+
+#[test]
+fn a_late_wide_value_and_constant_columns() uses alloc {
+    let mut x = [0u64; 64];
+    let mut y = [0u64; 32];
+    let mut order = numbered(32);
+    let mut keys = room(32);
+    x[63] = 256;
+    y[31] = 1;
+    let cut = split(&mut order, &mut keys, 0, 32, &x, &y, 2);
+    assert cut.found && cut.input == 1 && cut.count == 31 && cut.threshold == 128;
+    x[63] = 0;
+    for i in 0usize..32 { order[i] = 31 - i; }
+    let none = split(&mut order, &mut keys, 0, 32, &x, &y, 2);
+    assert !none.found;
+    for i in 0usize..32 { assert order[i] == i; }
 }
 
 #[test]

@@ -678,6 +678,7 @@ fn arithmetic(e: &mut Env, b: &mut Body, x: usize, op: usize, hint: u64) -> Val 
 // a local is captured when a later expression may write. The result is READY,
 // or FAILED, or NEVER when the last one does not return.
 fn operands(e: &mut Env, b: &mut Body, xs: &[usize], want: &[u64], out: &mut Vec<u64>, types: &mut Vec<u64>) -> usize uses alloc {
+    let mut last_write = 0usize;
     let mut k = 0usize;
     while k < xs.len() {
         let x = xs[k];
@@ -685,11 +686,14 @@ fn operands(e: &mut Env, b: &mut Body, xs: &[usize], want: &[u64], out: &mut Vec
         if v.state == NEVER && k + 1 < xs.len() { let at = span(&e, xs[k + 1]); dead(&mut e, at); return FAILED; }
         if !has(v) { return v.state; }
         let ty = if want[k] != 0 { want[k] } else { v.ty };
-        let mut later = false;
-        let mut j = k + 1;
-        while j < xs.len() { if fr_body::may_write(&e, xs[j]) { later = true; } j += 1; }
+        // Only operands strictly before the last possible write need a copy.
+        // Inspect the source once, after the first operand succeeds.
+        if k == 0 {
+            let mut j = 1usize;
+            while j < xs.len() { if fr_body::may_write(&e, xs[j]) { last_write = j; } j += 1; }
+        }
         let mut o = v.x;
-        if later { let place = span(&e, x); o = freeze(&mut e, &mut b, v.x, ty, place); }
+        if k < last_write { let place = span(&e, x); o = freeze(&mut e, &mut b, v.x, ty, place); }
         word(&mut out, o);
         word(&mut types, ty);
         k += 1;
@@ -1363,9 +1367,11 @@ fn typed_call(e: &mut Env, b: &mut Body, t: Target, c: usize, place: Span, free:
     let mut ghosts: Vec<u64> = vec_new();
     let mut mentions: Vec<usize> = vec_new();
     let mut good = true;
+    // The first successful value argument will inspect the remaining source.
+    let mut last_write = n;
     k = 0;
     while k < n {
-        let r = argument(&mut e, &mut b, t.params, args, k, called, &mut given, &mut ghosts, &mut mentions);
+        let r = argument(&mut e, &mut b, t.params, args, k, called, &mut last_write, &mut given, &mut ghosts, &mut mentions);
         if r == ARG_STOPS { return never(); }
         if r == ARG_FATAL { return failed(); }
         if r == ARG_FAILED { good = false; }
@@ -1382,7 +1388,7 @@ fn about_parameter(e: &mut Env, place: Span, p: usize, called: usize, after: &[u
     about(&mut e, fr_codes::BAD_ARGUMENTS, place, b"` of `", called, &after);
 }
 // Lower argument `k` of a call.
-fn argument(e: &mut Env, b: &mut Body, params: usize, args: usize, k: usize, called: usize, given: &mut Vec<u64>, ghosts: &mut Vec<u64>, mentions: &mut Vec<usize>) -> usize uses alloc {
+fn argument(e: &mut Env, b: &mut Body, params: usize, args: usize, k: usize, called: usize, last_write: &mut usize, given: &mut Vec<u64>, ghosts: &mut Vec<u64>, mentions: &mut Vec<usize>) -> usize uses alloc {
     let a = child(&e, args, k);
     let place = span(&e, a);
     let p = item(&e, params, k);
@@ -1413,16 +1419,19 @@ fn argument(e: &mut Env, b: &mut Body, params: usize, args: usize, k: usize, cal
             dead(&mut e, next);
             return ARG_FATAL;
         }
-        let mut later = false;
-        let mut j = k + 1;
-        while j < count(&e, args) {
-            let other = child(&e, args, j);
-            if h_core(&e, item(&e, params, j), fr_state::PI_MODE) == core_ids::PARAMMODE_VALUE && node(&e, other, syn_ast::ARG_BORROW) == syn_ast::BORROW_NONE
-                && fr_body::may_write(&e, node(&e, other, syn_ast::ARG_EXPR)) { later = true; }
-            j += 1;
+        let n = count(&e, args);
+        if last_write == n {
+            last_write = 0;
+            let mut j = k + 1;
+            while j < n {
+                let other = child(&e, args, j);
+                if h_core(&e, item(&e, params, j), fr_state::PI_MODE) == core_ids::PARAMMODE_VALUE && node(&e, other, syn_ast::ARG_BORROW) == syn_ast::BORROW_NONE
+                    && fr_body::may_write(&e, node(&e, other, syn_ast::ARG_EXPR)) { last_write = j; }
+                j += 1;
+            }
         }
         let mut o = v.x;
-        if later { o = freeze(&mut e, &mut b, v.x, ty, place); }
+        if k < last_write { o = freeze(&mut e, &mut b, v.x, ty, place); }
         let one = pick(&mut e, core_ids::ARG_VALUE, o);
         word(&mut given, one);
         return ARG_DONE;

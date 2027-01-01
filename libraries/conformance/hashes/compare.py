@@ -139,7 +139,7 @@ def main():
         check_seed(args.seed, work, "keccak", ["keccak"], records["permutation"])
     if args.kamotsu is None and args.backend is None:
         return
-    compiler = (args.kamotsu or LIBRARIES.parent / "target/debug/kamotsu").resolve()
+    compiler = (args.kamotsu or LIBRARIES.parent / "target/makoto/bin/kamotsu").resolve()
     backend = args.backend or "both"
     for kind, cases in records.items():
         with tempfile.TemporaryDirectory(prefix=f"makoto-{kind}-") as tmp:

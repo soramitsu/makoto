@@ -240,8 +240,39 @@ fn error(r: &mut Report, p: &Image, s: &Sources, code: &[u8], span: u64, text: &
     int_report::diagnostic(&mut r,&p,&s,&code,span,&text,&none);
 }
 
+// The metadata of the directory that is standard input. On Linux /dev/fd/0 is
+// a link, which only a path through it follows.
+fn directory_in(out: &mut [u8]) -> bool uses fs {
+    let name = b"/dev/fd/0";
+    if os_path_stat(&name,name.len(),&mut out) == 64 { return out[1] & 240 == 64; }
+    let inside = b"/dev/fd/0/.";
+    let h = os_open(&inside,inside.len(),2);
+    if h < 1 { return false; }
+    let found = os_file_stat(h,&mut out) == 64;
+    let closed = os_close(h);
+    assert closed == 0;
+    found
+}
+
+// What standard input is. If it is closed, the look itself takes its place,
+// so there is a second one while the root directory does. The two differ then
+// and are the same for a directory that was there before.
+fn input_kind() -> u64 uses fs {
+    let mut first: [u8; 64] = [0u8; 64];
+    let mut second: [u8; 64] = [0u8; 64];
+    let one = directory_in(&mut first);
+    let root = os_open(b"/",1,2);
+    let two = directory_in(&mut second);
+    if root > 0 { let closed = os_close(root); assert closed == 0; }
+    if !two { return int_state::READABLE; }
+    // Words 5 and 6 are the device and the file.
+    let mut same = one;
+    for i in 40usize..56 { if first[i] != second[i] { same = false; } }
+    if same { int_state::DIRECTORY } else { int_state::CLOSED }
+}
+
 // `reached` is set when the entry point ran to an end that has a result.
-fn run(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, steps: bool, reached: &mut bool) -> u8 uses alloc, io {
+fn run(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, steps: bool, reached: &mut bool) -> u8 uses alloc, fs, io {
     let mut text: Vec<u8> = vec_new();
     put(&mut text,b"running ");
     put_text(&p,get(&p,p.root,PROGRAM_PACKAGE),&mut text);
@@ -251,6 +282,7 @@ fn run(x: &mut Exec, p: &Image, s: &Sources, r: &mut Report, steps: bool, reache
     if entry == 0 { error(&mut r,&p,&s,&int_show::INTERPRETER,0,b"the program has no entry point"); return FAILURE; }
     int_report::flush(&mut r);
     x.live = true;
+    x.input = input_kind();
     int_state::reset(&mut x);
     let frame = int_state::new_frame(&mut x,&p,entry-1);
     let returned = int_run::call(&mut x,&p,frame,false);

@@ -128,7 +128,7 @@ bash formal/lean/tests/check_tokens.sh
 bash formal/lean/audit/S1/check.sh --release --controls --kamotsu target/makoto/bin/kamotsu
 ```
 
-`--release` selects the Rust build for the observer. Without `--kamotsu`,
+`--release` selects the optimized C build of the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
 native releases. Without `--controls`, it observes the 141 original programs
 and skips their source mutations.
@@ -147,7 +147,7 @@ and their 145 source edits across 19 array, branch and loop families.
 Each [fixture](inputs/fixtures) specifies the program parameters, expected
 Core identity, obligation count, changed rows and concrete counterexamples.
 An edit replaces fields of the original parameters. Makoto renders both the
-source and the expected Lean shape before the Rust observer runs. The
+source and the expected Lean shape before the observer runs. The
 [case planner](case_plan/src/main.mkt) reads this same batch and expands
 the ordered module and theorem names, including a separate counterexample
 for each open goal in a multi-goal edit. The 19 families account for
@@ -176,7 +176,7 @@ batch above. It generates the signed programs and their models from the
 same decimal bounds, checks source edit sites and binds concrete samples
 to observed goals. [Lean templates](render/templates) supply the proof
 scripts. The [production driver](../../../native/s1_production/README.md)
-checks Rust observations, projects the ordered goals and checks releases.
+checks the observations, projects the ordered goals and checks releases.
 With controls on or off,
 the 77 files including two support modules matched the original generators
 byte for byte. Run `formal/lean/audit/S1/render/test.sh` to check the ten
@@ -278,13 +278,13 @@ their results separately.
   and the built-in wipe rule. Lean compares the extracted status and window
   shapes to its table for every record. Stat calls may return fresh data
   within a 64-byte prefix. A successful signal wait returns 2, 3 or 15.
-  The controls change 13 declarations and seven Rust records individually.
+  The controls change 13 declarations and seven observed records individually.
   Four changed shapes still parse, and Lean checks that they disagree with
   the model. [HostBuffers](HostBuffers.lean) proves the corresponding
   integer sequence facts in both directions. The [Windows gate audit](real_goals.md#the-two-gate-bounds)
   applies the random-byte case to a loop and checks two released statements.
   The [host signature and dispatch audit](real_goals.md#windows-host-call-sites)
-  checks all 52 host signatures against Rust and visits the 57 call sites
+  checks all 52 host signatures against the compiler and visits the 57 call sites
   in the five Windows rules v2 programs. The same archive command checks
   [typed host calls](real_goals.md#host-calls-on-typed-stores), buffer
   updates and immediate reuse after success or error. The
@@ -392,7 +392,7 @@ one with `U0007` and name its actual caller.
 The proof takes element formation, layouts, ownership and the Copy
 bound for extension from the checked program. The wrapper argument
 adapter covers direct root arguments and simple returns. General
-argument evaluation, projected loans, the Rust symbolic executor,
+argument evaluation, projected loans, the symbolic executor,
 destructors, allocator internals and the generated C implementation
 remain outside this correspondence.
 
@@ -463,7 +463,7 @@ initialization of spare elements, alignment, enforcement of permissions
 by raw pointers, destructor behavior, concurrent accesses and the C
 implementation of allocation, copy and free open.
 The zeroed-tail argument applies to the process helper
-in [tasks.rs](../../../../crates/makoto-cgen/src/tasks.rs). The library
+`mk_heap_realloc` in [the C text](../../../../toolchain/cgen/cg_files.mkt). The library
 and scheduler have distinct reallocation paths.
 
 ### Checked addition and scheduled execution
@@ -925,7 +925,7 @@ tracked place. The linear probe treats unpacking followed by dropping
 the payload as one transfer. It counts replacement payloads as incoming
 owners. It does not track where their storage was allocated. The
 proof does not derive the layout, frame alignment, or the analysis
-of arbitrary Core programs from the Rust implementation. The observer
+of arbitrary Core programs from the compiler. The observer
 checks a finite family of hand-built Core tables. It generates no
 source release or new Ukehi obligations.
 
@@ -1689,7 +1689,7 @@ These eight prove `Guarded` and refute both `Safe` and `Apart`. Fourteen
 edits reopen fifteen rows. Overlap uses a reply permitted by the helper
 contract. BothBad copies an actual byte that changes the guard outcome.
 [BlendReadProof](BlendReadProof.lean) proves the semantic steps of the
-native branch read rule. Matching these steps to Rust terms remains
+native branch read rule. Matching these steps to the compiler's terms remains
 trusted. The [execution examples](BlendRunExamples.lean)
 also check changed bytes after grants, declined allocations and faults
 at each of the five arithmetic sites.
@@ -1811,7 +1811,7 @@ and omits its false default on the wire. The private procedure proofs
 exclude that attribute. Register clearing needs a machine-code proof.
 Semantic correspondence still
 requires the validator's typing, ownership and effect checks, an interpretation
-of the remaining decoded programs and contracts, a proof relating the Rust
+of the remaining decoded programs and contracts, a proof relating the compiler's
 version allocator, joins, loop masks and rule order to the model, and checks
 for the production intrinsic and host adapters. Host reply restrictions are
 runtime assumptions. Task handle discipline and the full runtime scheduler
@@ -1832,6 +1832,6 @@ Partial moves, other noncopy aggregates, allocator and destructor
 behavior, indirect calls, mutual recursion, public contract cases and
 procedures allowed to diverge remain open. The per-call
 simulation hides scheduler metadata, and the snapshot scanner is independent
-of the Rust implementation.
-The Rust observer and release identity checks remain outside Lean. A change
+of the compiler.
+The observer and release identity checks remain outside Lean. A change
 in that boundary must be reflected in the [task list](../../../../docs/native-proof-tasks.md).

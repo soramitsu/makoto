@@ -1,0 +1,460 @@
+// The source of a tree fold that carries one to four hidden bytes. The
+// helper returns them in one number, so each child is one recursive call.
+//
+// Interface
+//   frame(t, m, rows, gated, decoded, learned, all_inputs) -> Frame
+//        how the bytes travel and which sums need no lower end
+//   step(t, m, f, out, gate, arg, fuel, root) -> Vec<u8>
+//        one step of the rule on the value `arg`. At the root it gives the
+//        result, elsewhere the packed state
+//   helper(t, f, param, effect, body) -> Vec<u8>
+//        the recursive function
+//   projection(m, at, n, bias)
+//        the only input of a row of weights with weight one, else n
+//   emit(t, m, out, hint, gate, all_inputs) -> Drawn
+//        everything for a result without a decoder. `hint` rows are
+//        reserved at first in the second form. The gate is empty when each
+//        value gives one row
+//
+// The model has the 144 words of hidden_fold/train.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::push;
+use cert_text::put;
+use lstr_text::Words;
+use lstr_text::either;
+use lstr_text::number;
+use lstr_text::said;
+use lstr_text::say;
+use lstr_text::set;
+use lstr_tree::Output;
+use lstr_tree::Tree;
+
+// `variant` names the second form of the body, `other` has its text.
+pub struct Drawn { pub body: Vec<u8>, pub helper: Vec<u8>, pub variant: Vec<u8>, pub other: Vec<u8> }
+
+#[derive(Copy)]
+pub struct Frame {
+    pub width: usize,
+    // Whether each state adds rows to an output, and whether it has 64 bits.
+    pub rows: bool, pub wide: bool,
+    // Sums of unsigned bytes with weights of one are clipped only at the end.
+    pub plain: bool,
+    // The packed state in which every byte is at its end, or zero.
+    pub full: u64,
+    // The bytes on which some result depends, one bit for each.
+    pub live: u64
+}
+
+const NONE: i64 = 255;
+
+fn weight(m: &[u64], at: usize) -> i64 { (m[at] as i64)-NONE }
+fn payload_at(i: usize) -> usize { 16*i }
+fn child_at(link: usize, i: usize) -> usize { 64+16*link+4*i }
+fn head_at(r: usize) -> usize { 100+5*r }
+
+pub fn bias(m: &[u64], i: usize) -> i64 { weight(&m,96+i) }
+pub fn payload_row(i: usize) -> usize { payload_at(i) }
+
+fn has(mask: u64, i: usize) -> bool { (mask >> (i as u32)) & 1 == 1 }
+fn bit(i: usize) -> u64 { let one = 1u64; one << (i as u32) }
+
+pub fn projection(m: &[u64], at: usize, n: usize, bias: i64) -> usize {
+    let mut found = n;
+    if bias != 0 { return n; }
+    for j in 0usize..n {
+        let w = weight(&m,at+j);
+        if w == 0 { continue; }
+        if w != 1 || found < n { return n; }
+        found = j;
+    }
+    found
+}
+
+// Follow the results back through the child matrices. A byte that no result
+// of the root reads can still reach one at an ancestor.
+fn live(m: &[u64]) -> u64 {
+    let width = m[142] as usize;
+    let mut mask = 0u64;
+    for r in 0usize..m[143] as usize {
+        for i in 0usize..width { if weight(&m,head_at(r)+i) != 0 { mask = mask | bit(i); } }
+    }
+    let mut before = 0u64;
+    while mask != before {
+        before = mask;
+        for k in 0usize..m[141] as usize {
+            for i in 0usize..width {
+                if !has(before,i) { continue; }
+                for j in 0usize..width { if weight(&m,child_at(k,i)+j) != 0 { mask = mask | bit(j); } }
+            }
+        }
+    }
+    mask
+}
+
+fn unsigned(t: &Tree, m: &[u64]) -> bool uses alloc {
+    let plain = lstr_tree::plain(&t);
+    for i in 0usize..plain.len() { if t.types[plain[i]] != core_ids::INTTY_U8 { return false; } }
+    let width = m[142] as usize;
+    for i in 0usize..width {
+        if bias(&m,i) != 0 { return false; }
+        for j in 0usize..m[140] as usize {
+            let w = weight(&m,payload_at(i)+j);
+            if w != 0 && w != 1 { return false; }
+        }
+        for k in 0usize..m[141] as usize {
+            for j in 0usize..width {
+                let w = weight(&m,child_at(k,i)+j);
+                if w != 0 && w != 1 { return false; }
+            }
+        }
+    }
+    true
+}
+
+pub fn frame(t: &Tree, m: &[u64], rows: bool, gated: bool, decoded: bool, learned: bool, all_inputs: bool) -> Frame uses alloc {
+    let width = m[142] as usize;
+    let mask = live(&m);
+    let plain = (gated || decoded) && unsigned(&t,&m);
+    // A sum without effects or negative terms is final once every byte is
+    // at its end. The proof for all inputs keeps the whole walk.
+    let mut full = 0u64;
+    if plain && learned && !all_inputs && mask == bit(width)-1 { full = bit(8*width)-1; }
+    Frame { width: width, rows: rows && !decoded, wide: rows || decoded, plain: plain, full: full, live: mask }
+}
+
+fn sum(words: &List) -> Vec<u8> uses alloc { lstr_rows::joined(&words,b" + ") }
+
+fn term(words: &mut List, x: &[u8], w: i64) uses alloc {
+    if w == 0 { return; }
+    if w == 1 { push(&mut words,&x); return; }
+    let mut factor: Vec<u8> = vec_new();
+    cert_text::signed(&mut factor,w);
+    let one = fill(b"({}) * ({}i64)",&x,&factor,b"");
+    push(&mut words,&one);
+}
+
+// The byte of a sum, which gets its own variable unless it is constant.
+fn clipped(code: &mut Vec<u8>, name: &[u8], words: &mut List, add: i64) -> Vec<u8> uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    if entries(&words) == 0 {
+        cert_text::number(&mut text,if add < 0 { 0u64 } else if add > 255 { 255u64 } else { add as u64 });
+        put(&mut text,b"u8");
+        return text;
+    }
+    if add != 0 {
+        cert_text::signed(&mut text,add);
+        let one = fill(b"({}i64)",&text,b"",b"");
+        push(&mut words,&one);
+    }
+    let all = sum(&words);
+    let mut w = lstr_text::words();
+    set(&mut w,110,&name);
+    set(&mut w,115,&all);
+    say(&mut code,&w,b"let $n = $s; let $nbyte = if $n < 0 { 0u8 } else if $n > 255 { 255u8 } else { $n as u8 };\n");
+    fill(b"{}byte",&name,b"",b"")
+}
+
+fn state_name(t: &Tree, word: &[u8], i: usize) -> Vec<u8> uses alloc {
+    let mut out = fill(b"{}{}",&t.prefix,&word,b"");
+    cert_text::number(&mut out,i as u64);
+    out
+}
+
+// Stop at once at a payload that fills every byte.
+fn first_look(t: &Tree, m: &[u64], f: &Frame, w: &Words, arg: &[u8], code: &mut Vec<u8>) uses alloc {
+    let plain = lstr_tree::plain(&t);
+    let n = m[140] as usize;
+    let mut used = 0u64;
+    for i in 0usize..f.width {
+        let j = projection(&m,payload_at(i),n,0);
+        if j == n { return; }
+        used = used | bit(j);
+    }
+    let mut tests = cert_text::list();
+    for j in 0usize..n {
+        if !has(used,j) { continue; }
+        let name = entry(&t.fields,plain[j]);
+        let one = fill(b"{}.{} == 255u8",&arg,&name,b"");
+        push(&mut tests,&one);
+    }
+    let all = lstr_rows::joined(&tests,b" && ");
+    put(&mut code,b"if ");
+    put(&mut code,&all);
+    say(&mut code,&w,b" { return $mu64; }\n");
+}
+
+// Whether a byte that counts reads this child.
+fn reads(m: &[u64], f: &Frame, link: usize) -> bool {
+    for i in 0usize..f.width {
+        if !has(f.live,i) { continue; }
+        for j in 0usize..f.width { if weight(&m,child_at(link,i)+j) != 0 { return true; } }
+    }
+    false
+}
+
+// Whether every byte gets at least one byte of this child.
+fn covers(m: &[u64], f: &Frame, link: usize) -> bool {
+    for i in 0usize..f.width {
+        let mut any = false;
+        for j in 0usize..f.width { if weight(&m,child_at(link,i)+j) == 1 { any = true; } }
+        if !any { return false; }
+    }
+    true
+}
+
+fn children(t: &Tree, m: &[u64], f: &Frame, w: &mut Words, code: &mut Vec<u8>) -> List uses alloc {
+    let mut parts = cert_text::list();
+    for k in 0usize..t.links.len() {
+        let packed = state_name(&t,b"child",k);
+        let name = lstr_tree::link(&t,k);
+        set(&mut w,99,&packed);
+        set(&mut w,108,&name);
+        if f.rows || reads(&m,&f,k) {
+            say(&mut code,&w,b"let $c = match $a.$l {\n                    Some($pnext) => $h(&(*$pnext), $f$x), None => 0$t,\n                };\n");
+            if f.rows { say(&mut code,&w,b"if $c == u64::MAX { return u64::MAX; }\n"); }
+            if f.full != 0 && k+1 < t.links.len() && covers(&m,&f,k) {
+                say(&mut code,&w,b"if $c == $mu64 { return $mu64; }\n");
+            }
+        }
+        for i in 0usize..f.width {
+            number(&mut w,107,(8*i) as u64);
+            let shifted = either(&w,i == 0,b"$c",b"($c >> $k)");
+            set(&mut w,115,&shifted);
+            let one = either(&w,f.plain,b"($s & 255u64)",b"(($s & 255$t) as i64)");
+            push(&mut parts,&one);
+        }
+    }
+    parts
+}
+
+fn numbers(t: &Tree, f: &Frame, arg: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let plain = lstr_tree::plain(&t);
+    for i in 0usize..plain.len() {
+        if f.plain {
+            let one = lstr_tree::number(&t,plain[i],&arg,b"u64");
+            push(&mut out,&one);
+        } else {
+            let one = lstr_tree::number(&t,plain[i],&arg,b"i64");
+            push(&mut out,&one);
+        }
+    }
+    out
+}
+
+// The new bytes, one text for each. Bytes on which nothing depends are zero.
+fn state(t: &Tree, m: &[u64], f: &Frame, values: &List, parts: &List, code: &mut Vec<u8>) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut clips: Vec<u8> = vec_new();
+    for i in 0usize..f.width {
+        if !has(f.live,i) { push(&mut out,b"0u8"); continue; }
+        let mut words = cert_text::list();
+        for j in 0usize..entries(&values) {
+            let x = entry(&values,j);
+            term(&mut words,&x,weight(&m,payload_at(i)+j));
+        }
+        for k in 0usize..t.links.len() {
+            for j in 0usize..f.width {
+                let x = entry(&parts,k*f.width+j);
+                term(&mut words,&x,weight(&m,child_at(k,i)+j));
+            }
+        }
+        let name = state_name(&t,b"channel",i);
+        if !f.plain {
+            let one = clipped(&mut code,&name,&mut words,bias(&m,i));
+            push(&mut out,&one);
+            continue;
+        }
+        if entries(&words) == 0 { push(&mut out,b"0u8"); continue; }
+        let all = sum(&words);
+        let first = fill(b"let {} = {};\n",&name,&all,b"");
+        let last = fill(b"let {}byte = if {} > 255 {255u8} else {{} as u8};\n",&name,&name,&name);
+        put(&mut code,&first);
+        put(&mut clips,&last);
+        let byte = fill(b"{}byte",&name,b"",b"");
+        push(&mut out,&byte);
+    }
+    put(&mut code,&clips);
+    out
+}
+
+// One result. A single byte, or what one byte has more than another, needs
+// neither a wide sum nor an upper end.
+fn answer(t: &Tree, m: &[u64], f: &Frame, r: usize, bytes: &List, code: &mut Vec<u8>) -> Vec<u8> uses alloc {
+    let at = head_at(r);
+    let name = state_name(&t,b"result",r);
+    let mut plus = f.width;
+    let mut minus = f.width;
+    let mut count = 0usize;
+    for i in 0usize..f.width {
+        let w = weight(&m,at+i);
+        if w == 0 { continue; }
+        count += 1;
+        if w == 1 { plus = i; }
+        if w == -1 { minus = i; }
+    }
+    let add = weight(&m,at+4);
+    if add == 0 && plus < f.width {
+        if count == 1 { return entry(&bytes,plus); }
+        if count == 2 && minus < f.width {
+            let x = entry(&bytes,plus);
+            let y = entry(&bytes,minus);
+            let mut w = lstr_text::words();
+            set(&mut w,110,&name);
+            set(&mut w,120,&x);
+            set(&mut w,121,&y);
+            say(&mut code,&w,b"let $nbyte = if $x > $y { $x - $y } else { 0u8 };\n");
+            return fill(b"{}byte",&name,b"",b"");
+        }
+    }
+    let mut words = cert_text::list();
+    for i in 0usize..f.width {
+        let byte = entry(&bytes,i);
+        let x = fill(b"({} as i64)",&byte,b"",b"");
+        term(&mut words,&x,weight(&m,at+i));
+    }
+    clipped(&mut code,&name,&mut words,add)
+}
+
+fn closing(out: &Output, values: &List, code: &mut Vec<u8>) uses alloc {
+    if out.kind == lstr_tree::SCALAR { let one = entry(&values,0); put(&mut code,&one); return; }
+    if out.kind == lstr_tree::ARRAY {
+        let all = lstr_rows::joined(&values,b", ");
+        let one = fill(b"[{}]",&all,b"",b"");
+        put(&mut code,&one);
+        return;
+    }
+    let mut pairs = cert_text::list();
+    for i in 0usize..entries(&values) {
+        let name = entry(&out.fields,i);
+        let value = entry(&values,i);
+        let one = fill(b"{}: {}",&name,&value,b"");
+        push(&mut pairs,&one);
+    }
+    let all = lstr_rows::joined(&pairs,b", ");
+    let one = fill(b"{} { {} }",&out.name,&all,b"");
+    put(&mut code,&one);
+}
+
+fn packed(f: &Frame, bytes: &List, w: &mut Words, code: &mut Vec<u8>) uses alloc {
+    let mut parts = cert_text::list();
+    for i in 0usize..f.width {
+        if !has(f.live,i) { continue; }
+        let byte = entry(&bytes,i);
+        set(&mut w,98,&byte);
+        number(&mut w,107,bit(8*i));
+        let one = either(&w,i == 0 && f.plain,b"($b as $t)",b"($b as $t) * $k$t");
+        push(&mut parts,&one);
+    }
+    if entries(&parts) == 0 { say(&mut code,&w,b"0$t"); return; }
+    let all = sum(&parts);
+    put(&mut code,&all);
+}
+
+pub fn step(t: &Tree, m: &[u64], f: &Frame, out: &Output, gate: &[u64], arg: &[u8], fuel: &[u8], root: bool) -> Vec<u8> uses alloc {
+    let mut code: Vec<u8> = vec_new();
+    let mut w = lstr_tree::words(&t,&arg,&fuel);
+    if f.wide { set(&mut w,116,b"u64"); } else { set(&mut w,116,b"u32"); }
+    if f.rows { set(&mut w,120,b", &mut output"); } else { set(&mut w,120,b""); }
+    number(&mut w,109,f.full);
+    let values = numbers(&t,&f,&arg);
+    if f.full != 0 { first_look(&t,&m,&f,&w,&arg,&mut code); }
+    let parts = children(&t,&m,&f,&mut w,&mut code);
+    let bytes = state(&t,&m,&f,&values,&parts,&mut code);
+    let mut results = cert_text::list();
+    if root || f.rows {
+        for r in 0usize..m[143] as usize {
+            let one = answer(&t,&m,&f,r,&bytes,&mut code);
+            push(&mut results,&one);
+        }
+    }
+    if root { closing(&out,&results,&mut code); return code; }
+    if f.rows {
+        let row = lstr_rows::row(out.rows,&results);
+        if gate.len() > 0 {
+            let plain = lstr_tree::plain(&t);
+            let j = gate[0] as usize;
+            let name = entry(&t.fields,plain[j]);
+            let mut feature = fill(b"{}.{}",&arg,&name,b"");
+            if !f.plain {
+                let wide = entry(&values,j);
+                cert_text::reset(&mut feature,&wide);
+            }
+            let more = lstr_rows::append(&gate,&feature,&row,b"output",b"u64::MAX",&t.prefix,b"");
+            put(&mut code,&more);
+        } else {
+            let more = fill(b"let ready = vec_try_reserve(&mut output, 1);\n                    if !ready { return u64::MAX; }\n                    vec_push(&mut output, {});\n",&row,b"",b"");
+            put(&mut code,&more);
+        }
+    }
+    packed(&f,&bytes,&mut w,&mut code);
+    code
+}
+
+pub fn helper(t: &Tree, f: &Frame, param: &[u8], effect: &[u8], body: &[u8]) -> Vec<u8> uses alloc {
+    let mut w = lstr_tree::words(&t,b"node",b"");
+    if f.wide { set(&mut w,116,b"u64"); } else { set(&mut w,116,b"u32"); }
+    set(&mut w,109,&param);
+    set(&mut w,101,&effect);
+    set(&mut w,98,&body);
+    said(&w,b"fn $h(node: &$n, remaining:u64$m) -> $t\n        $e decreases remaining\n        { if remaining == 0 {return 0$t;} $b }")
+}
+
+// The function that owns the rows. A state has 32 bits at most, so u64::MAX
+// always means that there was no memory, and no part of a walk is returned.
+fn wrapped(t: &Tree, out: &Output, gate: &[u64], hint: usize) -> Vec<u8> uses alloc {
+    let mut w = lstr_tree::words(&t,&t.arg,b"");
+    let output = fill(b"{}output",&t.prefix,b"",b"");
+    let ty = lstr_rows::ty(out.rows);
+    let failure = lstr_rows::failure(out.rows);
+    let success = lstr_rows::success(out.rows,&output);
+    let mut tests = cert_text::list();
+    for k in 0usize..t.links.len() {
+        let name = lstr_tree::link(&t,k);
+        let one = fill(b"(match {}.{} { Some(_) => false, None => true, })",&t.arg,&name,b"");
+        push(&mut tests,&one);
+    }
+    let leaf = lstr_rows::joined(&tests,b" && ");
+    set(&mut w,111,&output);
+    set(&mut w,116,&ty);
+    set(&mut w,120,&failure);
+    set(&mut w,115,&success);
+    set(&mut w,108,&leaf);
+    number(&mut w,107,hint as u64);
+    let reserve = either(&w,hint == 0,b"",b"let $phint = vec_try_reserve(&mut $o, $k);");
+    set(&mut w,114,&reserve);
+    if gate.len() == 0 { set(&mut w,103,b"!= 1"); } else {
+        number(&mut w,107,if gate[2] > gate[3] { gate[2] } else { gate[3] });
+        let most = said(&w,b"> $k");
+        set(&mut w,103,&most);
+    }
+    said(&w,b"let mut $o: $t = vec_new();\n            $r\n            let $pstate = $h(&$a, u64::MAX, &mut $o);\n            if $pstate == u64::MAX {return $x;}\n            if $l && $o.len() $g {return $x;}\n            $s")
+}
+
+pub fn emit(t: &Tree, m: &[u64], out: &Output, hint: usize, gate: &[u64], all_inputs: bool) -> Drawn uses alloc {
+    let rows = out.kind == lstr_tree::ROWS;
+    let f = frame(&t,&m,rows,gate.len() > 0,false,false,all_inputs);
+    let inner = step(&t,&m,&f,&out,&gate,b"node",b"remaining - 1",false);
+    if !rows {
+        let body = step(&t,&m,&f,&out,&gate,&t.arg,b"u64::MAX",true);
+        let source = helper(&t,&f,b"",b"",&inner);
+        return Drawn { body: body, helper: source, variant: vec_new(), other: vec_new() };
+    }
+    let ty = lstr_rows::ty(out.rows);
+    let param = fill(b", output: &mut {}",&ty,b"",b"");
+    let source = helper(&t,&f,&param,b"uses alloc",&inner);
+    let body = wrapped(&t,&out,&gate,0);
+    let mut drawn = Drawn { body: body, helper: source, variant: vec_new(), other: vec_new() };
+    if hint > 1 {
+        // Without this memory the growth row by row still decides whether
+        // the rows can be returned.
+        let more = wrapped(&t,&out,&gate,hint);
+        put(&mut drawn.variant,b"reserve-tree-output");
+        put(&mut drawn.other,&more);
+    }
+    drawn
+}

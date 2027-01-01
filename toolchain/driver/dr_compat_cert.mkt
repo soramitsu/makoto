@@ -90,6 +90,32 @@ pub fn same(a: &Certificate, b: &Certificate) -> bool uses alloc {
     true
 }
 
+// ---- What a replay says -------------------------------------------------------
+
+// A stop at a limit of the checker leaves the given evidence undecided. Every
+// other answer without evidence refuses it.
+pub fn undecided(d: &Doc, outcome: usize) -> bool { cert_value::text_is(&d, find(&d, outcome, b"reason"), b"inconclusive") }
+
+// Whether a goal of this rule only says that a guarantee became weaker. Its
+// failure is a warning and no break.
+pub fn narrows(rule: &[u8]) -> bool { is(&rule, b"ensures_equivalence") }
+
+// The verdicts of the valid certificates of a pair, by ascending digests. The
+// first one is the label of the pair. Another verdict after it is a conflict.
+pub struct Verdicts { pub label: Vec<u8>, pub certificate: Vec<u8>, pub conflict: bool }
+
+pub fn verdicts() -> Verdicts uses alloc { Verdicts { label: vec_new(), certificate: vec_new(), conflict: false } }
+
+pub fn hear(v: &mut Verdicts, verdict: &[u8], id: &[u8]) uses alloc {
+    let word = fill(b"certified_{}", &verdict, b"", b"");
+    if v.label.len() > 0 { if !is(&v.label, &word) { v.conflict = true; } return; }
+    cert_text::reset(&mut v.label, &word);
+    cert_text::reset(&mut v.certificate, &id);
+}
+
+// Why there is no label at all, or empty.
+pub fn conflict(v: &Verdicts) -> Vec<u8> uses alloc { if v.conflict { return copy(b"conflicting valid verdicts"); } vec_new() }
+
 // ---- Reading ----------------------------------------------------------------
 
 const FIELDS: [u8; 90] = b"schema checker from to baseline toolchain verdict added_modules narrowed bases goals break";
@@ -179,7 +205,24 @@ fn field_problem(d: &Doc, n: usize, at: usize) -> Vec<u8> uses alloc {
     text_problem(&d, n)
 }
 
+// A list may stand for a record with its fields in this order. It is never
+// the canonical form.
+fn list_problem(d: &Doc, root: usize) -> Vec<u8> uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    let mut n = first(&d, root);
+    for i in 0usize..FIELD_COUNT {
+        if n == NONE { cert_text::number(&mut words, i as u64); return fill(b"invalid length {}, expected struct Record with 12 elements", &words, b"", b""); }
+        let problem = field_problem(&d, n, i);
+        if problem.len() > 0 { return problem; }
+        n = next(&d, n);
+    }
+    if n == NONE { return copy(b"noncanonical certificate fields"); }
+    cert_text::number(&mut words, cert_value::size(&d, root) as u64);
+    fill(b"invalid length {}, expected fewer elements in array", &words, b"", b"")
+}
+
 fn record_problem(d: &Doc, root: usize) -> Vec<u8> uses alloc {
+    if kind(&d, root) == cert_value::ARRAY { return list_problem(&d, root); }
     if kind(&d, root) != cert_value::TABLE { return wrong(&d, root, b"struct Record"); }
     let mut n = first(&d, root);
     while n != NONE {

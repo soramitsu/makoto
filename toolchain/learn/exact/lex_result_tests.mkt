@@ -1,0 +1,59 @@
+use cert_text::list;
+use cert_text::push;
+use domain::Axis;
+use lex_result::finish;
+use std::bytes::equal;
+
+#[test]
+fn two_bounds_avoid_parameter_shadowing_and_nest_the_specification() uses alloc {
+    let mut names = list();
+    push(&mut names,b"value_");
+    push(&mut names,b"value");
+    push(&mut names,b"value___");
+    let signed = Axis { lo: -128, hi: 127, lower: true, upper: true };
+    let a = finish(b"(value as BigInt) - 9",b"value - 9",b"i8",&signed,false,false,&names);
+    assert equal(&a.body,b"let value__ = (value as BigInt) - 9;\n    if value__ < -128 {\n        -128i8\n    } else if value__ > 127 {\n        127i8\n    } else {\n        value__ as i8\n    }");
+    assert equal(&a.clause,b"(if (value - 9) < -128 {\n            -128\n        } else { if (value - 9) > 127 {\n            127\n        } else {\n            value - 9\n        } })");
+}
+
+#[test]
+fn signed_expression_for_biguint_needs_only_a_lower_bound() uses alloc {
+    let names = list();
+    let unsigned = Axis { lo: 0, hi: 0, lower: true, upper: false };
+    let a = finish(b"x - 1",b"x - 1",b"BigUint",&unsigned,false,false,&names);
+    assert equal(&a.body,b"let value = x - 1;\n    if value < 0 {\n        0BigUint\n    } else {\n        value as BigUint\n    }");
+    assert equal(&a.clause,b"(if (x - 1) < 0 {\n            0\n        } else {\n            x - 1\n        })");
+}
+
+#[test]
+fn booleans_compare_to_one_and_bind_a_split_once() uses alloc {
+    let mut names = list();
+    push(&mut names,b"value");
+    let flag = Axis { lo: 0, hi: 1, lower: true, upper: true };
+    let a = finish(b"(x as BigInt) - 2",b"x - 2",b"bool",&flag,false,false,&names);
+    assert equal(&a.body,b"(x as BigInt) - 2 >= 1");
+    assert equal(&a.clause,b"((x - 2) >= 1)");
+    let b = finish(b"if flag { x } else { y }",b"if flag { x } else { y }",b"bool",&flag,true,false,&names);
+    assert equal(&b.body,b"let value_ = if flag { x } else { y };\n    value_ >= 1");
+    assert equal(&b.clause,b"((if flag { x } else { y }) >= 1)");
+    let c = finish(b"true",b"true",b"bool",&flag,false,true,&names);
+    assert equal(&c.body,b"true") && equal(&c.clause,b"true");
+}
+
+#[test]
+fn direct_and_unbounded_results_group_only_the_split_clause() uses alloc {
+    let names = list();
+    let byte = Axis { lo: 0, hi: 255, lower: true, upper: true };
+    let a = finish(b"if f { 3u8 } else { 7u8 }",b"if f { 3 } else { 7 }",b"u8",&byte,true,true,&names);
+    assert equal(&a.body,b"if f { 3u8 } else { 7u8 }");
+    assert equal(&a.clause,b"(if f { 3 } else { 7 })");
+    let natural = Axis { lo: 0, hi: 0, lower: true, upper: false };
+    let b = finish(b"2 * x",b"2 * x",b"BigUint",&natural,false,true,&names);
+    assert equal(&b.body,b"2 * x") && equal(&b.clause,b"2 * x");
+    let open = Axis { lo: 0, hi: 0, lower: false, upper: false };
+    let c = finish(b"if f { x } else { -x }",b"if f { x } else { -x }",b"BigInt",&open,true,false,&names);
+    assert equal(&c.body,b"if f { x } else { -x }");
+    assert equal(&c.clause,b"(if f { x } else { -x })");
+    let d = finish(b"x + 1",b"x + 1",b"BigInt",&open,false,false,&names);
+    assert equal(&d.body,b"x + 1") && equal(&d.clause,b"x + 1");
+}

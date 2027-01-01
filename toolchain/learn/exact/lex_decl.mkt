@@ -1,0 +1,97 @@
+// Reuse the selected teacher's contract in the learned function. Keep
+// the spelling of the expressions, including comments inside them.
+use cert_text::List;
+use syn_ast::Ast;
+use syn_ast::get;
+
+pub struct Declared {
+    pub preconditions: List,
+    pub postconditions: List,
+    pub examples: List,
+}
+
+fn find(tree: &Ast, items: usize, name: &[u8]) -> usize {
+    for i in 0usize..syn_ast::len(&tree,items) {
+        let item = syn_ast::item(&tree,items,i);
+        if syn_ast::kind(&tree,item) == syn_ast::FN_ITEM
+            && get(&tree,item,syn_ast::ITEM_GENERICS) == 0
+            && syn_ast::named(&tree,get(&tree,item,syn_ast::ITEM_NAME),&name) {
+            return item;
+        }
+    }
+    0
+}
+
+pub fn empty() -> Declared uses alloc {
+    Declared { preconditions: cert_text::list(), postconditions: cert_text::list(),
+               examples: cert_text::list() }
+}
+
+fn collect(tree: &Ast, source: &[u8], items: usize, target: usize, module: &[u8],
+           out: &mut Declared) uses alloc {
+    let clauses = get(&tree,target,syn_ast::FN_CLAUSES);
+    for i in 0usize..syn_ast::len(&tree,clauses) {
+        let clause = syn_ast::item(&tree,clauses,i);
+        let kind = syn_ast::kind(&tree,clause);
+        if kind != syn_ast::REQUIRES && kind != syn_ast::ENSURES { continue; }
+        let span = syn_ast::span(&tree,get(&tree,clause,syn_ast::CLAUSE_EXPR));
+        if kind == syn_ast::REQUIRES {
+            cert_text::push(&mut out.preconditions,&source[span.lo..span.hi]);
+        } else {
+            cert_text::push(&mut out.postconditions,&source[span.lo..span.hi]);
+        }
+    }
+    // An example can precede the function. Save everything after its
+    // name through the semicolon, so the caller can change the callee.
+    let name = syn_ast::name(&tree,get(&tree,target,syn_ast::ITEM_NAME));
+    for i in 0usize..syn_ast::len(&tree,items) {
+        let item = syn_ast::item(&tree,items,i);
+        if syn_ast::kind(&tree,item) != syn_ast::EXAMPLE_ITEM { continue; }
+        let path = get(&tree,item,syn_ast::EXAMPLE_CALLEE);
+        let prefix = get(&tree,path,syn_ast::PATH_PREFIX);
+        if prefix != 0 && !syn_ast::named(&tree,prefix,&module) { continue; }
+        let callee = get(&tree,path,syn_ast::PATH_NAME);
+        if syn_ast::name(&tree,callee) == name {
+            let lo = syn_ast::hi(&tree,callee);
+            let hi = syn_ast::hi(&tree,item);
+            cert_text::push(&mut out.examples,&source[lo..hi]);
+        }
+    }
+}
+
+fn select(source: &[u8], role: usize, module: &[u8], name: &[u8],
+          out: &mut Declared, error: &mut Vec<u8>) -> bool uses alloc {
+    let mut parser = syn_parse::parser();
+    if !syn_utf8::check(&mut parser.diags,&source,0) {
+        cert_text::put(&mut error,b"cannot parse the package source");
+        return false;
+    }
+    let file = syn_parse::parse(&mut parser,&source,0,role);
+    if diag::error_count(&parser.diags) != 0 {
+        cert_text::put(&mut error,b"cannot parse the package source");
+        return false;
+    }
+    let items = get(&parser.tree,file,syn_ast::FILE_ITEMS);
+    let target = find(&parser.tree,items,&name);
+    if target == 0 { return false; }
+    collect(&parser.tree,&source,items,target,&module,&mut out);
+    true
+}
+
+// Only a well-formed specification without a matching declaration lets
+// us look in the implementation. Never mix examples from the two files.
+pub fn read(interface: &[u8], implementation: &[u8], module: &[u8], name: &[u8],
+            out: &mut Declared, error: &mut Vec<u8>) -> bool uses alloc {
+    cert_text::reset(&mut error,b"");
+    let _old = mem_replace(&mut out,empty());
+    if select(&interface,syn_ast::ROLE_SPEC,&module,&name,&mut out,&mut error) { return true; }
+    if error.len() != 0 { return false; }
+    if select(&implementation,syn_ast::ROLE_IMPL,&module,&name,&mut out,&mut error) { return true; }
+    if error.len() == 0 {
+        cert_text::put(&mut error,b"expected a non-generic declaration of ");
+        cert_text::put(&mut error,&module);
+        cert_text::put(&mut error,b"::");
+        cert_text::put(&mut error,&name);
+    }
+    false
+}

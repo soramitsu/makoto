@@ -1,0 +1,45 @@
+(type YzNew (-> MsWord MsWord JzFlow))
+; Project the final comparison through its direct identity return.
+; At this exit the callee never inspects its speculation count.
+(def YzDirect (-> BiI BiI BiI MsWord MsWord CxCmd)
+  (fn max BiI depth BiI tries BiI x MsWord y MsWord
+    (CxAdd max depth Pk1 (fn i BiI
+      (TzGuard TxLimit TxBudget TxCharge max i
+        (CxIf (McWordEq x y) (CxSome McZero) CxNone))))))
+; Evaluate both guards in open_body in the calling heap.
+(def YzOpen (-> RwAddr JwIndex JzAddr JzSize BiI JzRepl MsWord MsWord CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI replace JzRepl
+      t MsWord a MsWord h RwAddr
+    (JxOpen word idx (addr h) (len h) max replace t a h)))
+(def YzTail (-> RwAddr JwIndex JzAddr JzSize BiI JzRepl YzNew BiI BiI
+               MsWord MsWord MsWord CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI replace JzRepl fresh YzNew
+      depth BiI tries BiI domain MsWord t MsWord u MsWord
+    (let open (YzOpen word idx addr len max replace)
+      (JzBind (JzSend (fresh (word Pk3) domain)) (fn a MsWord
+        (JzBind (open t a) (fn x MsWord
+          (JzBind (open u a) (YzDirect max depth tries x)))))))))
+
+; Successful direct comparison pays for the increased depth
+; and returns its actual remaining budget.
+(thm YzDirectRead
+  (-> BiInj BiSep
+    (Pi max BiI depth BiI tries BiI x MsWord y MsWord h RwAddr b BiI ok CxEnd
+    (let d (BiS depth)
+      (-> (BiNat depth)
+          (CxOk (YzDirect max depth tries x y) h b ok)
+          (Pi R Prop (-> (Pi n BiI (-> (FgCost FgLimit d b n) (McWordEq x y) (ok h n McZero) R)) R))))))
+  (fn inj BiInj sep BiSep
+      max BiI depth BiI tries BiI x MsWord y MsWord h RwAddr b BiI ok CxEnd
+    (let d (BiS depth)
+    (fn nat (BiNat depth)
+        run (CxOk (YzDirect max depth tries x y) h b ok)
+      (let test (CxIf (McWordEq x y) (CxSome McZero) CxNone)
+      (let call (fn i BiI (TzGuard FgLimit BiZ Pk1 max i test))
+      (let child (SzNext inj sep max depth call h b ok run)
+      (fn R Prop give (Pi n BiI (-> (FgCost FgLimit d b n) (McWordEq x y) (ok h n McZero) R))
+        (TzEnter inj sep max d test h b ok (BiNext BiZ depth nat) child R
+          (fn n BiI cost (FgCost FgLimit d b n) branch (CxOk test h n ok)
+            (CxCase (McWordEq x y) (CxSome McZero) CxNone h n ok branch R
+              (give n cost)
+              (fn diff (Not (McWordEq x y)) fail False (fail R)))))))))))))

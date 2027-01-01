@@ -407,9 +407,6 @@ fn instantiate(icx: &mut ItemCx, e: &Spec, self_expr: &Spec, map: &mut BTreeMap<
     copy
 }
 
-#[cfg(test)]
-mod instantiate_tests;
-
 /// The clauses expanded from a refined type `ty` for the value `value` (a parameter or
 /// `result`): one per named refinement of `ty`'s chain, from the base outward, each the
 /// predicate instantiated at the value weakened to that refinement's base.

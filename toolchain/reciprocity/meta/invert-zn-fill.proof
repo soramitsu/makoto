@@ -1,0 +1,35 @@
+; A successful emitted loop on the word heap. Keep the loop index
+; and the vector length distinct. The push uses the selected address
+; and the state left by all earlier pushes.
+(type ZnState (-> BiI BiI RwAddr Prop))
+(def ZnFill (-> RwAddr PdUnary CxMux BiI BiI BiI BiI RwAddr BiI RwAddr Prop)
+  (fn word RwAddr A PdUnary pick CxMux start BiI value BiI limit BiI cap BiI
+      F RwAddr n BiI G RwAddr
+    (Pi R Prop P ZnState
+      (-> (P start BiZ F)
+          (Pi i BiI k BiI h RwAddr
+            (-> (P i k h) (BiLt i limit) (IaRoom k cap)
+                (P (BiS i) (BiS k) (CxPut pick h (A (IaAt k)) (word value)))))
+          (Pi i BiI (-> (P i n G) (Not (BiLt i limit)) R)) R))))
+
+; Use a constant stream for the logical vector. Only its live prefix
+; is observed. Project every iteration, including the final test.
+(thm ZnStream
+  (Pi word RwAddr A PdUnary pick CxMux start BiI value BiI limit BiI cap BiI
+      F RwAddr n BiI G RwAddr
+    (-> (ZnFill word A pick start value limit cap F n G)
+        (IaFill start value limit cap n (fn j BiI value))))
+  (fn word RwAddr A PdUnary pick CxMux start BiI value BiI limit BiI cap BiI
+      F RwAddr n BiI G RwAddr run (ZnFill word A pick start value limit cap F n G)
+    (let B (fn j BiI value)
+    (fn R Prop P IaState init (Pi X ByteStream (P start BiZ X))
+        step (Pi i BiI k BiI X ByteStream Y ByteStream
+            (-> (P i k X) (BiLt i limit) (IaRoom k cap) (EcStore X (IaAt k) value Y)
+                (P (BiS i) (BiS k) Y)))
+        exit (Pi i BiI (-> (P i n B) (Not (BiLt i limit)) R))
+      (run R (fn i BiI k BiI h RwAddr (P i k B)) (init B)
+        (fn i BiI k BiI h RwAddr before (P i k B) lt (BiLt i limit) room (IaRoom k cap)
+          (step i k B B before lt room
+            (pair (BiEq value (B (IaAt k))) (Pi j BiI (-> (BiLt j (IaAt k)) (BiEq (B j) (B j))))
+              (BiRefl value) (fn j BiI live (BiLt j (IaAt k)) (BiRefl value)))))
+        exit)))))

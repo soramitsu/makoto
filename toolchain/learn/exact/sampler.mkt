@@ -1,0 +1,177 @@
+// Exact scalar samples. A stream holds only its seed and the scale for
+// open axes. The caller supplies the same axes and anchors on each draw.
+use domain::Axis;
+
+pub struct Sampler { state: u64, bits: u64 }
+
+pub fn new(bits: u64, seed: u64) -> Sampler {
+    Sampler { state: seed, bits: if bits < 8 { 8u64 } else { bits } }
+}
+
+pub fn contains(a: &Axis, x: BigInt) -> bool {
+    (!a.lower || a.lo <= x) && (!a.upper || x <= a.hi)
+}
+
+pub fn length(a: &Axis) -> Option<BigInt> {
+    if a.lower && a.upper { return Some(a.hi-a.lo+1); }
+    None
+}
+
+pub fn is_empty(a: &Axis) -> bool {
+    a.lower && a.upper && a.hi < a.lo
+}
+
+fn word(s: &mut Sampler) -> u64 {
+    s.state = s.state +% 0x9e3779b97f4a7c15;
+    distinct::scrambled(s.state)
+}
+
+fn below(s: &mut Sampler, n: u64) -> u64 {
+    word(&mut s) % n
+}
+
+fn small(s: &mut Sampler) -> BigInt {
+    (below(&mut s,33) as BigInt)-16
+}
+
+// Consume low words first. Joining on word boundaries avoids growing a
+// large integer by one limb at a time and only masks the final word.
+fn random(s: &mut Sampler, bits: u64) -> BigInt
+    decreases bits
+{
+    if bits == 0 { return 0; }
+    if bits <= 64 {
+        let mask = u64::MAX >> ((64-bits) as u32);
+        return (word(&mut s) & mask) as BigInt;
+    }
+    let split = ((bits+63)/128)*64;
+    let lo = random(&mut s,split);
+    let hi = random(&mut s,bits-split);
+    lo+(hi << (split as u32))
+}
+
+// Choose an octave first, even on a singleton axis. The two draws are
+// part of the seeded stream even when the final exponent is zero.
+fn exponent(s: &mut Sampler, limit: u64) -> u64 {
+    let mut top = if limit < 2 { 2u64 } else { limit };
+    let mut octaves = 1u64;
+    while top > 1
+        decreases top
+    {
+        top >>= 1;
+        octaves += 1;
+    }
+    let base = 1u64 << (below(&mut s,octaves) as u32);
+    let k = base + below(&mut s,base);
+    if k < limit { k } else { limit }
+}
+
+fn magnitude(s: &mut Sampler, limit: u64) -> BigInt {
+    let kind = below(&mut s,4);
+    if kind == 0 { return small(&mut s); }
+    let bits = exponent(&mut s,limit);
+    if kind == 1 {
+        return (1BigInt << (bits as u32))+(below(&mut s,3) as BigInt)-1;
+    }
+    random(&mut s,bits)
+}
+
+fn coordinate(s: &mut Sampler, a: &Axis, anchors: &[BigInt], width: u64) -> BigInt {
+    let mut x = 0BigInt;
+    if anchors.len() != 0 && below(&mut s,4) == 0 {
+        let k = below(&mut s,anchors.len() as u64) as usize;
+        x = anchors[k]+small(&mut s);
+    } else {
+        x = magnitude(&mut s,width);
+    }
+    if below(&mut s,2) != 0 { x = -x; }
+    if contains(&a,x) && below(&mut s,4) != 0 { return x; }
+
+    // Measure the distance from an endpoint, folding only finite spans.
+    let distance = domain::abs(x);
+    if a.lower && a.upper {
+        let offset = distance % (a.hi-a.lo+1);
+        if below(&mut s,2) == 0 { return a.lo+offset; }
+        return a.hi-offset;
+    }
+    if a.lower { return a.lo+distance; }
+    if a.upper { return a.hi-distance; }
+    x
+}
+
+pub fn row(s: &mut Sampler, axes: &[Axis], anchors: &[BigInt]) -> Option<Vec<BigInt>> uses alloc {
+    let d = axes.len();
+    let mut values: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut values,d) { return None; }
+    let mut stream = Sampler { state: s.state, bits: s.bits };
+    for j in 0usize..d {
+        let a = axes[j];
+        if is_empty(&a) { return None; }
+        let mut width = s.bits;
+        if a.lower && a.upper { width = domain::bits(a.hi-a.lo) as u64; }
+        if width > (u32::MAX as u64) { return None; }
+        let x = coordinate(&mut stream,&a,&anchors,width);
+        vec_push(&mut values,x);
+    }
+    // Correlated coordinates exercise comparison boundaries.
+    if d > 1 && below(&mut stream,3) == 0 {
+        let src = below(&mut stream,d as u64) as usize;
+        for j in 0usize..d {
+            if j != src && below(&mut stream,2) == 0 {
+                let near = values[src]+small(&mut stream);
+                if contains(&axes[j],near) { values[j] = near; }
+            }
+        }
+    }
+    s.state = stream.state;
+    Some(values)
+}
+
+// Five rows in row-major order. Clamp 0, 1 and -1 first. For open ends
+// substitute the opposite endpoint when present, otherwise zero.
+pub fn corners(axes: &[Axis]) -> Option<Vec<BigInt>> uses alloc {
+    let mut out: Vec<BigInt> = vec_new();
+    if axes.len() > usize::MAX/5 || !vec_try_reserve(&mut out,5*axes.len()) { return None; }
+    for i in 0usize..5 {
+        for j in 0usize..axes.len() {
+            let a = axes[j];
+            if is_empty(&a) { return None; }
+            let mut x = 0BigInt;
+            if i < 3 {
+                if i == 1 { x = 1; }
+                if i == 2 { x = -1; }
+                x = domain::clamp(&a,x);
+            } else if a.lower && (i == 3 || !a.upper) {
+                x = a.lo;
+            } else if a.upper {
+                x = a.hi;
+            }
+            vec_push(&mut out,x);
+        }
+    }
+    Some(out)
+}
+
+// Original row followed by each valid unit neighbor in axis order.
+pub fn stencil(axes: &[Axis], x: &[BigInt]) -> Option<Vec<BigInt>> uses alloc {
+    let d = axes.len();
+    if d != x.len() { return None; }
+    let mut out: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut out,d) { return None; }
+    for j in 0usize..d {
+        if !contains(&axes[j],x[j]) { return None; }
+        vec_push(&mut out,x[j]);
+    }
+    for j in 0usize..d {
+        for k in 0usize..2 {
+            let y = if k == 0 { x[j]-1 } else { x[j]+1 };
+            if !contains(&axes[j],y) { continue; }
+            if !vec_try_reserve(&mut out,d) { return None; }
+            for i in 0usize..d {
+                let v = if i == j { y } else { x[i] };
+                vec_push(&mut out,v);
+            }
+        }
+    }
+    Some(out)
+}

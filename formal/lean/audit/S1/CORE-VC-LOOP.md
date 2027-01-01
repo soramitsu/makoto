@@ -34,9 +34,9 @@ is assumed.
 
 ## Reproduce
 
-Use Bash, jq, the repository Rust toolchain, Lean 4.30.0
-and matching `leanchecker`. Run in a frozen checkout with the offline
-Cargo dependencies available and an immutable matching compiler.
+Use Bash, jq, the Makoto toolchain, Lean 4.30.0 and matching
+`leanchecker`. Run in a frozen checkout with an immutable matching
+compiler.
 
 ```sh
 bash formal/lean/audit/S1/core_vc.sh --loop --release --jobs 2 \

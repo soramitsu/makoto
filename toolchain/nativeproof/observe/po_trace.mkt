@@ -163,16 +163,16 @@ pub fn goals(seen: &[u64], whole: bool, t: &mut Terms) -> Option<Lowered> uses a
     Some(s)
 }
 
-// The branches that the checker weighed and its calls. There has to be one
-// list of branches and a call for each of the `expected` witnesses.
+// The branches that the checker weighed, and its calls with their number.
 pub struct Weighed {
     pub weighed: Vec<u8>,
     pub list: Vec<u8>,
+    pub number: usize,
 }
 
-pub fn kernel_calls(seen: &[u64], expected: usize) -> Option<Weighed> uses alloc {
+fn recorded(seen: &[u64]) -> Option<Weighed> uses alloc {
     if seen.len() == 0 || seen[0] != BRANCHES { return None; }
-    let mut c = Weighed { weighed: vec_new(), list: vec_new() };
+    let mut c = Weighed { weighed: vec_new(), list: vec_new(), number: 0 };
     put_branches(&mut c.weighed,&seen,0);
     let mut at = next(&seen,0);
     let mut n = 0usize;
@@ -192,6 +192,27 @@ pub fn kernel_calls(seen: &[u64], expected: usize) -> Option<Weighed> uses alloc
         n += 1;
         at = next(&seen,at);
     }
-    if n != expected { return None; }
+    c.number = n;
     Some(c)
+}
+
+// There has to be one list of branches and a call for each of the `expected`
+// witnesses.
+pub fn kernel_calls(seen: &[u64], expected: usize) -> Option<Weighed> uses alloc {
+    let c = recorded(&seen)?;
+    if c.number != expected { return None; }
+    Some(c)
+}
+
+// For the message of a refusal: what the checker weighed. The last call is
+// the one it rejected. None if it did not come to a call.
+pub fn rejected_call(out: &mut Vec<u8>, seen: &[u64]) -> Option<()> uses alloc {
+    let c = recorded(&seen)?;
+    if c.number == 0 { return None; }
+    cat(&mut out,b" {\"branches\":");
+    cat(&mut out,&c.weighed);
+    cat(&mut out,b",\"calls\":[");
+    cat(&mut out,&c.list);
+    cat(&mut out,b"]}");
+    Some(())
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keep the Rust observer outputs together. Makoto checks their identity,
+# Keep the observer outputs together. Makoto checks their identity,
 # projects the entry and display, and checks the table replay separately.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)

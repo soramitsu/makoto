@@ -272,9 +272,104 @@ input, both returned candidates, step counts and any native measurements.
 
 ## Learn with integers of any size
 
-Both workflows accept `BigInt`, `BigUint` and every machine integer. Run
-them from a package directory without an error budget or input bounds.
-The package of an `--item` function must select Makoto 0.2.
+The Makoto [interval selector](../toolchain/learn/exact/interval.mkt)
+finds a fraction with the smallest denominator inside a closed interval.
+The [sampler](../toolchain/learn/exact/sampler.mkt) draws seeded rows
+on axes with either, both or neither endpoint. The
+[minimax fitter](../toolchain/learn/exact/minimax.mkt) computes the
+smallest possible maximum error for a fixed set of independent features.
+If it reaches the pivot limit, the reported level is a lower bound
+and the fit makes no claim of optimality. The
+[fitter](../toolchain/learn/exact/fitting.mkt) checks every training row
+after interpolation. For approximate fits it uses minimax on up to twelve
+independent columns and least squares on larger systems. It also tries
+shorter coefficients and division truncated toward zero.
+
+The Makoto [search](../toolchain/learn/exact/search.mkt) compares errors
+after clamping each prediction to the result type. It tries polynomials
+and piecewise models automatically. A table must be requested explicitly.
+The [boundary search](../toolchain/learn/exact/refine.mkt) asks the teacher
+for pairs of observations near a split and reports when it runs out of
+queries. Run the library checks from the repository root.
+
+```sh
+sh toolchain/learn/exact/check.sh target/toolchain/makoto-seed
+SANITIZE=1 sh toolchain/learn/exact/check.sh target/toolchain/makoto-checked
+sh toolchain/learn/exact/command-check.sh target/toolchain/makoto-seed /path/to/kamotsu
+sh toolchain/learn/exact/teacher-check.sh target/toolchain/makoto-seed
+sh toolchain/learn/exact/examples-check.sh target/toolchain/makoto-seed /path/to/kamotsu
+sh toolchain/learn/exact/report-check.sh target/toolchain/makoto-seed
+sh toolchain/learn/exact/publish-check.sh target/toolchain/makoto-seed /path/to/kamotsu
+sh toolchain/learn/exact/standalone-check.sh target/toolchain/makoto-seed /path/to/kamotsu
+```
+
+The [command check](../toolchain/learn/exact/command-check.sh) compiles
+and runs two generated functions. It compares a fitted polynomial with
+its teacher on all 257 integers from −128 through 128. On each input it
+also checks both branches of a signed division against the quotient
+clamped to `i8`. The optional second argument names a complete Makoto
+Kamotsu executable. It replays the native proofs and runs the same
+program from a temporary package with a private cache.
+
+The [teacher check](../toolchain/learn/exact/teacher-check.sh) samples
+functions in the package interpreter. It covers bounded enumeration,
+supplied rows and fresh validation inputs. The [sampler](../toolchain/learn/exact/lex_collect.mkt)
+keeps one answer per distinct input. A failed entry precondition skips
+the input. A failed check in a callee stops sampling. The tests compare
+the training and holdout digests with recorded fits and check that
+moving a held row into training excludes it from the next validation.
+
+The [examples check](../toolchain/learn/exact/examples-check.sh) fits
+typed tables. On eight or more rows it reserves one fifth, rounded down,
+unless the architecture is `table`. Each failed holdout row joins the
+next training round. A row counts as exact only if every output agrees.
+The fitter tests a larger error budget before suggesting it and always
+requires exact Boolean answers.
+
+With the optional Makoto Kamotsu executable, the check generates a
+standalone two-output library. The [selector](../toolchain/learn/exact/lex_probe.mkt)
+tries both an `admits` and a `forbids` example for each candidate input.
+It uses the native proof results for that source tree and requires
+both goals for each line. It keeps two positive examples and one
+negative example for this fixture, then proves the reduced library again.
+
+The check runs the library on the ten original rows and two unseen
+301-bit inputs. It compares the released Core with the fitted predictions
+on every row, checks native execution against the interpreter and verifies
+an unreviewed local release. The locked rebuild must reproduce the release
+byte for byte. Verification must fail after a coefficient changes.
+
+The [report check](../toolchain/learn/exact/report-check.sh) compares
+`learn.json` and the terminal output with a recorded fit. It checks the
+training and holdout digests separately. A proof of the generated formula
+leaves the error bound against an unknown teacher unproved, even if every
+observed value matches.
+
+The [publication check](../toolchain/learn/exact/publish-check.sh) uses
+a private directory and a complete Makoto Kamotsu installation. It checks
+the proposed examples, verifies a local unreviewed release of the selected
+library and runs every input through its Core. The saved report must match
+the JSON command record. Publishing uses the checked source bytes, so
+temporary locks and release artifacts stay out of the new library.
+The check also retries a noisy table with the suggested budget and
+requires a stale review pin to stop publication.
+
+The [standalone command check](../toolchain/learn/exact/standalone-check.sh)
+uses the installed driver with `--examples` and `--evaluate`. It checks both
+spellings of an integer above `2^5000`, clamping at the ends of `u64` and
+unchanged source files when fitting a new library inside an existing package.
+Run it with the same two arguments as the publication check.
+
+Outside a package, a table creates a standalone Makoto 0.2 library.
+Inside a package without a `model` module, omitting `--as` also creates
+a separate library with `model::predict`. An explicit `--as` must name
+a module in the current package when there is one. Learning into an
+existing module and learning from an `--item` teacher still have legacy
+callers.
+
+Both workflows accept `BigInt`, `BigUint` and every machine integer.
+The package of an `--item` function must select Makoto 0.2. These
+examples omit an error budget and input bounds.
 
 ```sh
 kamotsu learn --examples data.json --out learned
@@ -1554,6 +1649,14 @@ Two additional panels check the selected model only after selection.
 Weak individual correlations can hide useful features from the numeric
 models. The binary trees have their own limits below.
 
+To exercise the [Makoto selector](../toolchain/learn/wide/selection.mkt)
+directly, run `sh toolchain/learn/wide/check.sh target/toolchain/makoto-seed`
+from the repository root. The [checks](../toolchain/learn/wide/selection_tests.mkt)
+keep the same 24 input columns while changing the labels from a constant
+to a copy and then a bit reversal. They check the winning model against
+all 256 rows. The [command adapter](../crates/kamotsu/src/commands/learn/bit_tree.rs)
+still uses the Rust selector for emission and the two fresh panels.
+
 ## Learn binary decisions on wide records
 
 Use `--architecture bit-tree --samples N --max-error 0` for exact unsigned
@@ -2163,7 +2266,7 @@ The 32-bit types omit sums because the accumulator must fit every prefix
 of up to 4,096 elements. Use `--examples` in place of `--rows` and omit the
 file to print the generated test inputs.
 
-For a sequence, [ordered search](../toolchain/learn/general/search.mkt)
+For a sequence, [ordered search](../toolchain/learn/general/general_search.mkt)
 tries a column that matches every label, alongside the usual automatic or
 affine proposals. It picks the first match on the training rows and
 repeats the choice independently on refit. Minimization keeps its original
@@ -5849,8 +5952,28 @@ and `u32::MAX`, then runs the package tests and examples before writing
 the new directory. The `makoto-lookup/1` report separates full-table hit
 counts from probe counts and includes a digest of the original key file.
 The [two-step example](../examples/learn/README.md) carries a review pin
-from the channel fit to the lookup fit. Source proofs and native timing
-still depend on the legacy Kamotsu command.
+from the channel fit to the lookup fit.
+
+To exercise the [Makoto training command](../toolchain/learn/training/ltrain_command.mkt)
+with proofs, use a self-hosted compiler and the stages of a complete
+Makoto installation. Set `seed` to the compiler executable and `prefix`
+to the directory containing `bin/kamotsu` and `libexec/makoto`.
+
+```sh
+sh toolchain/learn/training/build.sh "$seed" "$work/training" "$prefix/libexec/makoto"
+"$work/training/bin/kamotsu" --package examples/learn learn \
+    --item search::binary_search --as search::lookup \
+    --keys examples/learn/keys.json --selection static --out "$work/checked"
+"$prefix/bin/kamotsu" --package "$work/checked" check
+"$prefix/bin/kamotsu" --package "$work/checked" test
+```
+
+The command checks the input package first. It keeps the target contract
+and teacher implementation fixed, replays proofs and runs examples on the
+candidate, then compares the two functions on the probes. The published
+`makoto.learn.v1` report includes the proof counts, interpreter steps and
+selected attempt. Use `--selection native` with a new output path for paired
+timings. A failed measurement stops publication.
 
 To count interpreter steps, compile the fitted library with the full
 Makoto front end. The following commands use the same `work` directory

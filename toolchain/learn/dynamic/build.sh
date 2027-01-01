@@ -28,7 +28,7 @@ case $main in
     learn)
         set -- "$@" "$records/branches" "$records/panel" "$records/emit"
         set -- "$@" "$here/batch" "$here/splice" "$here/readout" "$here/readout_tests" "$here/../real" "$here/../extrema/heap"
-        for part in model parameters parameter_tests fit network tree bounded boosted distinct write search; do
+        for part in model parameters parameter_tests fit network tree bounded boosted distinct write general_search; do
             set -- "$@" "$general/$part"
         done
         builder=$tool/build-tool.sh ;;

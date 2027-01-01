@@ -1,0 +1,108 @@
+use models::Node;
+use models::Term;
+use search::Candidate;
+use lex_heads::add;
+use std::bytes::equal;
+
+fn examples(text: &[u8]) -> leval_table::Examples uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let table = leval_table::parse(&text,&mut problem);
+    assert problem.len() == 0;
+    let e = leval_table::decode(&table,&mut problem);
+    assert problem.len() == 0;
+    e
+}
+
+fn candidate(nodes: &[Node], terms: &[Term], root: usize, family: usize, error: BigInt) -> Candidate {
+    let hits = if error == 0 { 1usize } else { 0usize };
+    let measured = models::Score { exact: hits, max_error: error, total_error: error };
+    Candidate { root: root, family: family, score: measured, size: models::size(&nodes,&terms,root) }
+}
+
+fn polynomial() -> Option<()> uses alloc {
+    let e = examples(b"[[[1,2,3],\"340282366920938463463374607431768211455\"]]");
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let powers = [0u64,0x12,0x100];
+    let coefficients: [BigInt;3] = [-11,-3,2];
+    let id = models::leaf(&mut nodes,&mut terms,&powers,&coefficients,7)?;
+    let mut choices: Vec<Candidate> = vec_new();
+    assert vec_try_reserve(&mut choices,1);
+    let c = candidate(&nodes,&terms,id,options::POLYNOMIAL,1BigInt << 128);
+    vec_push(&mut choices,c);
+    let mut d = cert_value::new();
+    let root = cert_value::table(&mut d);
+    add(&mut d,root,&e,&nodes,&terms,&choices)?;
+    let json = cert_value::canonical(&d,root);
+    assert equal(&json,b"{\"models\":[{\"family\":\"polynomial\",\"formula\":{\"constant\":\"-11\",\"divisor\":\"7\",\"terms\":[{\"coefficient\":\"-3\",\"exponents\":[2,1,0]},{\"coefficient\":\"2\",\"exponents\":[0,0,1]}]},\"max_error\":\"340282366920938463463374607431768211456\",\"output\":\"result\",\"size\":63,\"type\":\"BigInt\"}]}");
+    Some(())
+}
+
+#[test]
+fn polynomial_terms_restore_all_exponents_and_keep_a_decimal_divisor() uses alloc {
+    assert polynomial() == Some(());
+}
+
+fn pieces() -> Option<()> uses alloc {
+    let e = examples(b"{\"output_type\":\"i16\",\"examples\":[[[0,0,0],[9,-1]]]}");
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let a = models::constant(&mut nodes,&mut terms,-1)?;
+    let b = models::constant(&mut nodes,&mut terms,9)?;
+    let w: [BigInt;3] = [0,-2,1];
+    let split = models::split(&mut nodes,&mut terms,&w,-3,-4,-1,a,b)?;
+    let mut choices: Vec<Candidate> = vec_new();
+    assert vec_try_reserve(&mut choices,2);
+    vec_push(&mut choices,candidate(&nodes,&terms,split,options::PIECEWISE,0));
+    vec_push(&mut choices,candidate(&nodes,&terms,a,options::CONSTANT,0));
+    let mut d = cert_value::new();
+    let root = cert_value::table(&mut d);
+    add(&mut d,root,&e,&nodes,&terms,&choices)?;
+    assert add(&mut d,root,&e,&nodes,&terms,&choices) == None;
+    let json = cert_value::canonical(&d,root);
+    let mut expected = cert_text::copy(b"{\"models\":[{\"family\":\"piecewise\",\"formula\":{\"above\":{\"constant\":\"9\",\"divisor\":\"1\",\"terms\":[]},\"below\":{\"constant\":\"-1\",\"divisor\":\"1\",\"terms\":[]},");
+    cert_text::put(&mut expected,b"\"cut\":{\"largest_below\":\"-4\",\"limit\":\"-3\",\"smallest_above\":\"-1\",\"weights\":[\"0\",\"-2\",\"1\"]}},\"max_error\":\"0\",\"output\":\"result[0]\",\"size\":47,\"type\":\"i16\"},");
+    cert_text::put(&mut expected,b"{\"family\":\"constant\",\"formula\":{\"constant\":\"-1\",\"divisor\":\"1\",\"terms\":[]},\"max_error\":\"0\",\"output\":\"result[1]\",\"size\":2,\"type\":\"i16\"}]}");
+    assert equal(&json,&expected);
+    Some(())
+}
+
+#[test]
+fn array_heads_preserve_output_order_and_both_sides_of_a_sparse_cut() uses alloc {
+    assert pieces() == Some(());
+}
+
+fn invalid() -> Option<()> uses alloc {
+    let e = examples(b"[[0,[1,1]]]");
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let a = models::constant(&mut nodes,&mut terms,1)?;
+    let w: [BigInt;1] = [1];
+    let id = models::split(&mut nodes,&mut terms,&w,2,1,2,a,a)?;
+    let mut choices: Vec<Candidate> = vec_new();
+    assert vec_try_reserve(&mut choices,2);
+    vec_push(&mut choices,candidate(&nodes,&terms,a,options::CONSTANT,0));
+    vec_push(&mut choices,candidate(&nodes,&terms,id,options::TABLE,0));
+    let mut d = cert_value::new();
+    let root = cert_value::table(&mut d);
+    assert add(&mut d,usize::MAX,&e,&nodes,&terms,&choices) == None;
+    assert add(&mut d,root,&e,&nodes,&terms,&choices[0..1]) == None;
+    assert add(&mut d,root,&e,&nodes[0..1],&terms,&choices) == None;
+    assert add(&mut d,root,&e,&nodes,&terms[0..0],&choices) == None;
+    let mut cyclic = nodes[id];
+    cyclic.above = id;
+    nodes[id] = cyclic;
+    assert add(&mut d,root,&e,&nodes,&terms,&choices) == None;
+    let powers = [0u64,16];
+    let coefficients: [BigInt;2] = [1,2];
+    let bad = models::leaf(&mut nodes,&mut terms,&powers,&coefficients,1)?;
+    choices[1] = candidate(&nodes,&terms,bad,options::AFFINE,0);
+    assert add(&mut d,root,&e,&nodes,&terms,&choices) == None;
+    assert cert_value::find(&d,root,b"models") == cert_value::NONE;
+    Some(())
+}
+
+#[test]
+fn invalid_model_indices_and_exponents_do_not_attach_a_partial_array() uses alloc {
+    assert invalid() == Some(());
+}

@@ -26,7 +26,10 @@ the source check in this checkout. Leave the recorded hashes intact.
 The Rust paths in [the host](../semantics_packet.py) and
 [the checker](src/main.mkt), and the Rust tests in
 [the assurance pins](../assurance_pins.json), name parts of such packets.
-They are data, and no test or other current script opens them here.
+They are data. The checks take the recorded interpreter source and the
+recorded obligation generator from the Git history by their digests, and
+refuse a packet whose digest no revision has. The complete source lists
+of a packet still need its restored tree.
 
 For a packet matching the current checkout, put a matched `kamotsu` and
 `makotoc` on PATH. From the repository root, run the corresponding stage.

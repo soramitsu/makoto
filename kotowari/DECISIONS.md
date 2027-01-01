@@ -1740,6 +1740,17 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   `toolchain/package-tests/check.sh` pass. Their expected results were recorded with the
   last Rust toolchain, and `corrections.awk` in each directory names every line that
   differs from it with the reason. No other item of either list changes.
+- **D-221. The proof about the Rust certificate writer is a record.** For the writer of
+  revision `48cecfbf` an audit expanded the derived serde implementations and proved in
+  Lean that the output for every typed certificate is the canonical byte sequence of the
+  independent encoder. The crates and their locked dependencies are gone (D-219), so that
+  audit cannot run again. Its result describes that revision only. The writer and decoder
+  of `toolchain/nativeproof` are compared with the independent typed reader and encoder
+  on 1,405 accepted and refused byte strings, 198 encodings and 1,393 decoder inputs over
+  51 selectors, and the string writer on all 1,112,064 Unicode scalars. Cases are weaker
+  than a theorem. The same theorem for the Makoto writer, over a model lifted from its
+  source, is required and stays an open item until it is proved. A wrong writer cannot
+  make a false goal pass, because the verifier decodes the bytes and replays them.
 
 ## Release verification
 

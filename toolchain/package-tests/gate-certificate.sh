@@ -51,4 +51,7 @@ graft $certificate "set .toolchain.build \"sha256:$(tool_digest 'another toolcha
 verify transfer
 fresh 'another C compiler'
 graft $certificate 'set .codegen.tools.cc.version "Apple clang version 99.0.0"'
-verify transfer
+json --package transfer verify --unreviewed $certificate presented/transfer
+# The other one is that of this host.
+once "$log/$step.out" "$(cc --version | sed 1q)" 'the compiler of this host'
+brief

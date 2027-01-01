@@ -20,6 +20,9 @@ export OPTIMIZE
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/syntax-check.XXXXXXXX")
 trap 'chmod -R u+w "$tmp"; rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
+# Whether the shell is that of Git for Windows, where chmod changes nothing.
+windows=
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
 fail() { echo "check.sh: $*" >&2; exit 1; }
 build() { sh toolchain/build-tool.sh "$compiler" "$@"; }
 
@@ -194,7 +197,8 @@ driver() {
       Misogi  formatted two.proof.mkt
       Misogi  2 files, 2 reformatted' one.mkt two.proof.mkt
     cmp one.mkt want.mkt
-    case $(ls -l one.mkt) in -rw-r-----*) ;; *) fail "the mode of a file changed" ;; esac
+    if [ -n "$windows" ]; then echo "syntax: the mode of a formatted file and a locked directory were NOT RUN on Windows"
+    else case $(ls -l one.mkt) in -rw-r-----*) ;; *) fail "the mode of a file changed" ;; esac; fi
     expect 0 '      Misogi  2 files checked, 0 not in canonical format' --check one.mkt two.proof.mkt
     expect 1 'error[K0002]: cannot read `none.mkt`: No such file or directory (os error 2)
       Misogi  0 files, 0 reformatted' none.mkt
@@ -203,7 +207,7 @@ driver() {
     cp bytes.mkt bytes.was
     expect 1 "$(printf 'error[E0001]: source file is not well-formed UTF-8\n  --> bytes.mkt:2:17\n   |\n 2 | fn main() {} // \357\277\275!\n   |                 ^\n      Misogi  1 files, 0 reformatted')" bytes.mkt
     cmp bytes.mkt bytes.was
-    if [ "$(id -u)" -ne 0 ]; then
+    if [ -z "$windows" ] && [ "$(id -u)" -ne 0 ]; then
         mkdir locked
         printf 'fn  f(){}\n' > locked/a.mkt
         chmod 555 locked

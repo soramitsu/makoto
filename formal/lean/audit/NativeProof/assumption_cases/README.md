@@ -29,8 +29,8 @@ leave an open obligation at the assertion.
 
 [cases.json](cases.json) supplies the remaining 68 cases. Each row names
 the action and label, source bytes, diagnostic crate, symbolic code,
-location marker and optional companion source. The reader resolves codes
-in the compiler sources. These cases cover executable positions, restricted
+location marker and optional companion source. The reader takes
+the codes from [codes.tsv](codes.tsv), which records the published ones. These cases cover executable positions, restricted
 contexts and their statement-free controls, five profile boundaries and
 ten regressions involving unreachable operands and constant repeat lengths.
 They sample the language forms modeled in [SourceAssumptions](../SourceAssumptions.lean).
@@ -44,8 +44,8 @@ four changes to compiler diagnostics on a real failing program.
 [parsed_assumptions](../parsed_assumptions/src/main.mkt) checks 61 packages,
 including Unicode columns, equal propositions at distinct locations and
 modules whose file, registration and implementation orders differ. The
-independent [Rust observer](../parsed_assumptions.rs) exports lexer, parser,
-Core and Ukehi records. The reader scans source bytes, orders paths, matches
+[observer](../production/assumptions.mkt) exports records of the production
+lexer, parser, checked Core and assumption ledger, and walks Core itself. The reader scans source bytes, orders paths, matches
 bodies to specification slots and checks each source range, owner, statement
 and local site against both ledgers. A file index and byte offset form the
 origin, independently of Core numbering. The corpus yields 92 entries and

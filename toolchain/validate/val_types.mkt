@@ -3,6 +3,8 @@
 //
 // A Form is the tag and the content of a type block. It stands for types
 // that the program itself does not contain, such as the Seq a view yields.
+use core_types::MAP_KEYS;
+use core_types::append;
 use core_types::append_byte;
 use core_types::append_index;
 use core_types::def_name;
@@ -320,16 +322,24 @@ pub fn needs_drop(p: &Image, v: &Check, ty: u64) -> bool { type_kinds(&p,&v.kind
 
 // Whether a Mutex, Atomic or Task occurs in the type, below the
 // specification containers too.
-pub fn contains_handle(p: &Image, v: &Check, ty: u64, fuel: usize) -> bool
-    decreases fuel
-{
-    assert fuel > 0;
-    let k = tag(&p,ty);
-    if k == TY_SEQ || k == TY_MATHSET { return contains_handle(&p,&v,payload(&p,ty),fuel-1); }
-    if k == TY_MATHMAP {
-        return contains_handle(&p,&v,get(&p,payload(&p,ty),MAPTY_0),fuel-1) || contains_handle(&p,&v,get(&p,payload(&p,ty),MAPTY_1),fuel-1);
+pub fn contains_handle(p: &Image, v: &Check, ty: u64) -> bool uses alloc {
+    // The value types of the maps around `at`, and whether `at` is a type.
+    let mut todo: Vec<u64> = vec_new();
+    let mut at = ty;
+    let mut more = true;
+    while more {
+        let k = tag(&p,at);
+        if k == TY_SEQ || k == TY_MATHSET { at = payload(&p,at); continue; }
+        if k == TY_MATHMAP {
+            append(&mut todo,get(&p,payload(&p,at),MAPTY_1));
+            at = get(&p,payload(&p,at),MAPTY_0);
+            continue;
+        }
+        if type_kinds(&p,&v.kinds,at) & KIND_HANDLE != 0 { return true; }
+        let n = todo.len();
+        if n == 0 { more = false; } else { at = vec_remove(&mut todo,n-1); }
     }
-    type_kinds(&p,&v.kinds,ty) & KIND_HANDLE != 0
+    false
 }
 
 // ---- Formation -------------------------------------------------------------
@@ -341,6 +351,8 @@ pub const EXEC: u64 = 0;
 pub const SPEC: u64 = 1;
 pub const SLICE: u64 = 2;
 pub const SPEC_SLICE: u64 = 3;
+// An Atomic whose content is well-formed and must also be an integer.
+const CONTENT: u64 = 4;
 
 fn ill(p: &Image, v: &mut Check, ty: u64, span: u64, what: &[u8], a: u64, b: u64, c: u64, text: &[u8]) uses alloc {
     if v.quiet { return; }
@@ -352,40 +364,59 @@ fn ill(p: &Image, v: &mut Check, ty: u64, span: u64, what: &[u8], a: u64, b: u64
 }
 
 // Check one type. The template `what` with its arguments names the position.
+// Types nest without a bound: the ones that wait, with what their position
+// admits and the number of Map keys around them, are in a list. The first
+// fault ends the check.
 pub fn wf_ty(p: &Image, v: &mut Check, ty: u64, admits: u64, span: u64, what: &[u8], a: u64, b: u64, c: u64) -> bool uses alloc {
-    wf(&p,&mut v,ty,admits,span,&what,a,b,c,1024)
+    let mut todo: Vec<u64> = vec_new();
+    wait(&mut todo,ty,admits,0);
+    while todo.len() > 0 {
+        let n = todo.len();
+        let keys = vec_remove(&mut todo,n-1);
+        let at = vec_remove(&mut todo,n-2);
+        let x = vec_remove(&mut todo,n-3);
+        if at == CONTENT {
+            if strip_tag(&p,payload(&p,x)) == TY_INT { continue; }
+            ill(&p,&mut v,x,span,&what,a,b,c,b"the content of `Atomic` must be an integer type or a refinement of one");
+            return false;
+        }
+        if !wf(&p,&mut v,x,at,keys,span,&what,a,b,c,&mut todo) { return false; }
+    }
+    true
 }
 
-fn wf(p: &Image, v: &mut Check, ty: u64, admits: u64, span: u64, what: &[u8], a: u64, b: u64, c: u64, fuel: usize) -> bool uses alloc
-    decreases fuel
-{
-    assert fuel > 0;
+fn wait(todo: &mut Vec<u64>, ty: u64, admits: u64, keys: u64) uses alloc {
+    append(&mut todo,ty);
+    append(&mut todo,admits);
+    append(&mut todo,keys);
+}
+
+// The outermost part of one type. The types inside it join `todo`.
+fn wf(p: &Image, v: &mut Check, ty: u64, admits: u64, keys: u64, span: u64, what: &[u8], a: u64, b: u64, c: u64, todo: &mut Vec<u64>) -> bool uses alloc {
     let k = tag(&p,ty);
     let math = admits & SPEC;
     let slice = admits & SLICE != 0;
     if k == TY_UNIT || k == TY_BOOL || k == TY_INT || k == TY_BIGINT || k == TY_BIGUINT { return true; }
     if k == TY_ARRAY {
         if get(&p,payload(&p,ty),1) > 65535 { ill(&p,&mut v,ty,span,&what,a,b,c,b"array length exceeds 65535"); return false; }
-        return wf(&p,&mut v,ty_child(&p,ty),EXEC,span,&what,a,b,c,fuel-1);
+        wait(&mut todo,ty_child(&p,ty),EXEC,keys);
+        return true;
     }
     if k == TY_SLICE {
         if !slice {
             ill(&p,&mut v,ty,span,&what,a,b,c,b"a slice occurs only behind a loan (the referent of a reference parameter) or as a refinement base");
             return false;
         }
-        return wf(&p,&mut v,payload(&p,ty),EXEC,span,&what,a,b,c,fuel-1);
+        wait(&mut todo,payload(&p,ty),EXEC,keys);
+        return true;
     }
     // In a specification an Option may carry a specification value, the
     // result of Map::get.
-    if k == TY_OPTION { return wf(&p,&mut v,payload(&p,ty),math,span,&what,a,b,c,fuel-1); }
-    if k == TY_BOX || k == TY_VEC || k == TY_SHARED || k == TY_MUTEX || k == TY_TASK {
-        return wf(&p,&mut v,payload(&p,ty),EXEC,span,&what,a,b,c,fuel-1);
-    }
-    if k == TY_ATOMIC {
-        if !wf(&p,&mut v,payload(&p,ty),EXEC,span,&what,a,b,c,fuel-1) { return false; }
-        if strip_tag(&p,payload(&p,ty)) == TY_INT { return true; }
-        ill(&p,&mut v,ty,span,&what,a,b,c,b"the content of `Atomic` must be an integer type or a refinement of one");
-        return false;
+    if k == TY_OPTION { wait(&mut todo,payload(&p,ty),math,keys); return true; }
+    if k == TY_ATOMIC { wait(&mut todo,ty,CONTENT,keys); }
+    if k == TY_BOX || k == TY_VEC || k == TY_SHARED || k == TY_MUTEX || k == TY_TASK || k == TY_ATOMIC {
+        wait(&mut todo,payload(&p,ty),EXEC,keys);
+        return true;
     }
     if k == TY_STRUCT {
         if struct_def(&p,payload(&p,ty)) != 0 { return true; }
@@ -411,10 +442,15 @@ fn wf(p: &Image, v: &mut Check, ty: u64, admits: u64, span: u64, what: &[u8], a:
         ill(&p,&mut v,ty,span,&what,a,b,c,b"a specification-only type in an executable position");
         return false;
     }
-    if k == TY_SEQ || k == TY_MATHSET { return wf(&p,&mut v,payload(&p,ty),SPEC,span,&what,a,b,c,fuel-1); }
+    if k == TY_SEQ || k == TY_MATHSET { wait(&mut todo,payload(&p,ty),SPEC,keys); return true; }
     if k != TY_MATHMAP { return true; }
-    wf(&p,&mut v,get(&p,payload(&p,ty),MAPTY_0),SPEC,span,&what,a,b,c,fuel-1)
-        && wf(&p,&mut v,get(&p,payload(&p,ty),MAPTY_1),SPEC,span,&what,a,b,c,fuel-1)
+    if keys >= MAP_KEYS as u64 {
+        ill(&p,&mut v,ty,span,&what,a,b,c,b"the keys of `Map` nest deeper than 8192 levels");
+        return false;
+    }
+    wait(&mut todo,get(&p,payload(&p,ty),MAPTY_1),SPEC,keys);
+    wait(&mut todo,get(&p,payload(&p,ty),MAPTY_0),SPEC,keys+1);
+    true
 }
 
 // ---- Graphs ----------------------------------------------------------------

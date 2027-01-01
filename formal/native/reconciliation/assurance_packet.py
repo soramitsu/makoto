@@ -25,6 +25,8 @@ ROOT = HERE.parents[2]
 SEMANTICS = "32d23a58ebcf82995acb985fda28e26df4d7fe89ac83122812448462015e6a7b"
 PINS = json.loads(read(HERE/"assurance_pins.json", 1 << 20))
 PREVIOUS = 1548
+# The checkout that the source list of a packet describes.
+REVISION = "7013f4fc"
 STORE = "lake env bash audit/NativeProof/kvstore_controls.sh --lean"
 # The sealed audit logs predate the Makoto drivers. Only these exact command
 # lines have a different spelling in today's stage lists.
@@ -109,6 +111,8 @@ def listing(path):
 
 
 def hashes(tree, files):
+    missing = [k for k in files if not (tree/k).is_file()]
+    check(not missing, "missing source "+", ".join(missing[:5])+": check this packet in revision "+REVISION)
     with ThreadPoolExecutor(8) as pool:
         found = pool.map(lambda k: digest(read(tree/k, 64 << 20)), files)
         changed = [k for k, h in zip(files, found) if h != files[k]]
@@ -268,7 +272,7 @@ def reals(root):
     lean = {name: sha for sha, name in map(str.split, read(r/"lean-sources.sha256", 1 << 20).decode().splitlines())}
     check({"DataGoalGen.lean", "DataGoalSpec.lean", "DataGoalVM.lean", "data_goal.rs"} <= lean.keys(), "missing generator digest")
     for name, sha in lean.items():
-        check(digest(read(dispatch.S1/name, 16 << 20)) == sha, "changed generator "+name)
+        dispatch.recorded((dispatch.S1/name).relative_to(ROOT), sha)
     check(PINS["compiler"] in read(r/"compiler.sha256", 4096).decode(), "Core of another compiler")
     total = [0, 0, 0]
     for name in names:
@@ -312,7 +316,10 @@ def checks(root, before, evidence, tmp):
     dispatch.run(HERE/"runtime_replay_packet.py", "--evidence", evidence, "--archive", root/"runtime-replay")
     shutil.rmtree(stage)
     for name in PINS["core"]:
-        dispatch.run(dispatch.S1/(name+".py"), "--archive", root/name)
+        tool = dispatch.S1/(name+".py")
+        # The later data_*.sh launchers accept only their own records.
+        check(tool.is_file(), "missing "+tool.name+": check this packet in revision "+REVISION)
+        dispatch.run(tool, "--archive", root/name)
     subprocess.run([ROOT/"formal/ledger/ledger.sh"], cwd=ROOT, check=True)
     regressions(root, before)
     reals(root)

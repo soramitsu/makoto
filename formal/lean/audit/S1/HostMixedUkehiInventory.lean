@@ -1,9 +1,9 @@
 import HostMixedStream
 
 /-! The observations are the ordered bodies and the identifying fields
-    from formal/lean/audit/S1/real_goals.rs. The normal form of every
+    from formal/lean/audit/S1/observers/goals.mkt. The normal form of every
     binder, hypothesis and claim still goes through the term comparison.
-    Neither the Rust observer nor its JSON reader is a Lean premise. -/
+    Neither the observer nor its JSON reader is a Lean premise. -/
 namespace Makoto.S1.HostLive.StaticFlow.CellStep.Constructor.Entry.Dispatch.Rules.Levels.Coverage.Transcript.ServiceRows.Ukehi
 open Schema Raw.Full Raw.Full.Goal
 set_option autoImplicit false

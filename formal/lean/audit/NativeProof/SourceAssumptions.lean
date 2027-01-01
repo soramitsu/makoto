@@ -15,7 +15,7 @@ its body. The leaf piece stands for every statement and operand that contains
 neither a block nor proof code.
 
 The companion `ParsedAssumptions` module maps a projection of parsed syntax
-to these pieces. The Rust observer supplies that projection. Neither model
+to these pieces. An observer supplies that projection. Neither model
 proves which children the compiler accepts when an earlier child never
 completes. In the compiler,
 an index following a diverging base is unreachable. A repeat length is
@@ -24,11 +24,19 @@ checked as a constant regardless of the element's reachability.
 The theorems below concern the modeled list.
 
 Each Boolean of `SourceAssumptionRules` is set by `lowering.sh source_assumptions` from
-the presence of one reviewed text snippet in the front end; the parser
-functions contribute only to its digest. A recognized textual weakening sets a
-Boolean to `false`, and this module then fails to compile; that tests the
-sensitivity of the proof to the flag, not the behavior of the changed Rust,
-which is never compiled. -/
+the presence of one reviewed text snippet in `toolchain/front`; the parser and
+the 0.1 profile check in `toolchain/syntax` contribute only to its digest. A
+recognized textual weakening sets a Boolean to `false`, and this module then
+fails to compile; that tests the sensitivity of the proof to the flag, not the
+behavior of the changed front end, which is never compiled.
+
+Three functions of the front end serve two Booleans each. `statements` runs the
+statements of a nested block and of a function body, so `blockStatements` and
+`bodyStatements` are read at its two calls. `assume_kind` serves a proof step
+and an executable statement, so `assumeIsRecorded` and `execAssume` are read at
+its two calls. One test of `collect_item` enters lemmas and axioms in the lemma
+table, so `registerLemma` and `registerAxiom` are its two halves. A change of
+the shared text itself changes the digest and is refused. -/
 namespace NativeProof.SourceAssumptions
 open AssumptionLedger SourceAssumptionRules
 
@@ -108,7 +116,7 @@ mutual
   termination_by structural xs
 end
 
-/-- Model of `ghost_assert`: the same lowering for an executable assertion and
+/-- Model of `assert_kind`: the same lowering for an executable assertion and
 an assertion proof step. -/
 def assertStep : Option (Bool × List Step) → Step
   | none => .assertion
@@ -134,16 +142,16 @@ mutual
   termination_by structural t => t
 end
 
-/-- Model of `emit`, which appends to the current block, and of `sub_block`,
-which returns the statements emitted inside it for the branch, switch and loop
+/-- Model of `emit`, which appends to the current block, and of `open` and
+`close`, which return the statements emitted between them for the branch, switch and loop
 constructors to embed. -/
 def subBlock (xs : List Exec) : List Exec := if subBlockResult then xs else []
 def emitted (xs : List Exec) : List Exec := if emitPush then xs else []
 
 mutual
-  /-- Model of `exec` and `exec_stmt`: the Core statements emitted for one
+  /-- Model of `value` and `statement`: the Core statements emitted for one
   modeled piece. The Bool argument of `seq` is a model flag that retains the
-  tail of a statement sequence; the Rust loops over statements have no such
+  tail of a statement sequence; the loop over statements has no such
   argument. A leaf is emitted as one `.letv`, a stand-in for the assume-free
   Core of a piece without blocks or proof code. -/
   def lowerStmt (site : Nat → Nat) : Stmt → List Exec
@@ -229,7 +237,7 @@ structure ParsedLemma where
   name : Nat
   body : Option (List Step)
 
-/-- Model of `collect_module`: the lemma table, axioms included, and the
+/-- Model of `collect_item` and `collect_fn`: the lemma table, axioms included, and the
 function table in item order. -/
 def lemmaTable : List Item → List ParsedLemma
   | [] => []
@@ -242,15 +250,14 @@ def fnTable : List Item → List (List Stmt)
   | .function b :: t => (if registerFn then [b] else []) ++ fnTable t
   | _ :: t => fnTable t
 
-/-- Model of `lower_lemma`. The entry buffer starts empty in 0.1 because
+/-- Model of `lemma_item`. The entry buffer starts empty in 0.1 because
 the loader excludes trait laws. The proof must be appended before numbering. -/
 def lowerLemma (site : Nat → Nat) (l : ParsedLemma) : LemmaItem :=
   ⟨l.name, match l.body with
     | none => if axiomAbsentBody then none else some []
     | some steps => some (if lemmaProof then lowerList site steps else [])⟩
 
-/-- Model of `lower_fn`: the body block taken from the item context after
-`exec_fn_body`. -/
+/-- Model of `function`: the body block closed after `fn_body`. -/
 def lowerFn (site : Nat → Nat) (body : List Stmt) : FunctionItem :=
   ⟨false, some (if fnBody then seq site bodyStatements body else []), true⟩
 

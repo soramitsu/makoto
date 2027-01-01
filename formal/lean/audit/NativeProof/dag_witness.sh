@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Capture the production lowering graphs under the requested selector.
+# Capture the production lowering graphs under the requested selector, from
+# given evidence or from a new release of the package.
 # The Makoto readers independently prepare the corresponding Lean terms.
 set -euo pipefail
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
@@ -28,7 +29,7 @@ while [[ $# -gt 0 ]]; do
             [[ -z $mode ]] || { usage >&2; exit 2; }
             mode=$1
             case "$mode" in
-                --release) selector=released; shift ;;
+                --release) shift ;;
                 --evidence) evidence=$2; shift 2 ;;
                 --selector) selector=$2; selection=$2; shift 2 ;;
             esac ;;
@@ -51,20 +52,35 @@ trap 'exit 1' HUP INT TERM
 mkdir "$work/MakotoPkg" "$work/model"
 if [[ -n $bridge ]]; then cp "$bridge" "$work/bridge"; else : > "$work/bridge"; fi
 if [[ $mode == --evidence ]]; then
-    [[ -f $evidence ]]
+    [[ -f $evidence ]] || exit 1
     case $evidence in /*) ;; *) evidence=$PWD/$evidence ;; esac
 else
     evidence=$work/selected.evidence
 fi
 source "$here/dag_replay/tools.sh"
 build_dag_tools
-(
-    export MAKOTO_AUDIT_PACKAGE=$package MAKOTO_AUDIT_GOAL=$goal
-    export MAKOTO_AUDIT_EVIDENCE=$evidence MAKOTO_AUDIT_SELECTOR=$selector MAKOTO_AUDIT_TRACE=$work/trace.json
-    ELAN_HOME=$work/absent-elan "$harness" --ignored --exact native_proof::audit::export
-)
+replay() {
+    production_observe replay --output "$work/trace.json" --package "$package" --goal "$goal" "$@"
+}
+case $mode in
+    --selector) replay --selector "$selector" --witness "$evidence" ;;
+    --evidence)
+        # Evidence binds the build of the checker that the lock records.
+        build=$(sed -n '/^\[toolchain\.kernel\]/,/^$/s/^build = "\(sha256:[0-9a-f]*\)"$/\1/p' "$package/Kamotsu.lock")
+        replay --evidence "$evidence" --build "$build" ;;
+    --release)
+        mkdir "$work/release"
+        (cd "$package" && tar -cf - --exclude ./target .) | tar -xf - -C "$work/release"
+        "${KAMOTSU:-kamotsu}" --package "$work/release" build --release --unreviewed >&2
+        released=("$work/release/target/release/"*.ofuda)
+        [[ ${#released[@]} == 1 && -f ${released[0]} ]] || exit 1
+        address=$(jq -er --arg goal "$goal" '[.obligations[] | select(.id == $goal) | .evidence]
+            | if length == 1 and (.[0] | test("^sha256:[0-9a-f]{64}$")) then .[0][7:] else error("no evidence") end' "${released[0]}")
+        cp "${released[0]%.ofuda}.evidence/$address" "$evidence"
+        replay --archive "${released[0]}" ;;
+esac
 count=$("$DAG_REPLAY" stage "$work" "$goal" "$selection")
-[[ $count =~ ^(0|[1-9][0-9]*)$ ]]
+[[ $count =~ ^(0|[1-9][0-9]*)$ ]] || exit 1
 "$KERNEL_MODEL" pinned "$work/frame" "$root/toolchain/nativeproof/np_audited.mkt" \
     "$here/dag_replay/Header.lean.in" "$work/model" > "$work/pin"
 cat "$work/pin"

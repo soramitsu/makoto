@@ -1,0 +1,304 @@
+// Libraries that are timed from a separate caller. The public functions of a
+// checked program are built as one shared library. A caller, which is built
+// once, loads the library of the teacher and one of a candidate and times
+// the same rows in both.
+//
+// Interface
+//   benches(), discard(b)       the libraries of one selection. Discard
+//                               removes their directories
+//   prepare(x, p, e, f, g, c, tie, tuned, b, problem)     check the results
+//                               of both functions on the rows and compile
+//   compile(h, p, e, f, g, c, tie, tuned, b, problem)     a new library with
+//                               its callers, or NONE. A tie without rows has
+//                               no caller. Tuned uses the larger thresholds
+//   retune(b, i, unroll, inline, problem)     the same C text with other
+//                               thresholds, zero for the default of Clang
+//   setup(b, i, r, problem)     build the callers of library i if r is NONE,
+//                               else require that they equal those of r
+//   sample(b, i, r, reverse, tie, d, s, problem)     time library i against
+//                               the teacher of r, once
+//   samples(), summarize(d, s)  several runs, and the report over them
+//   chosen(s, runs)             some of the runs
+//   measure(b, i, r, d, score, problem)     three runs and their report
+//   put_flags(settings)         the words for Clang
+//
+// Only the library is tuned. The caller always has the default flags.
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use image::Image;
+use int_heap::Heap;
+use int_state::Exec;
+use lbench_cases::Cases;
+use lbench_library::Exports;
+use lbench_times::Trials;
+
+const LARGEST_LIBRARY: usize = 1073741824;
+const COMMON: [u8; 47] = b"-std=c11 -O3 -fPIC -fwrapv -fno-strict-aliasing";
+
+// Library i has the directory dirs[i], two settings, an artifact, and
+// `callers` identities. The text of its callers waits until setup. Text k
+// ends at ends[k], and place[i] is the number of the first one.
+pub struct Benches {
+    pub callers: usize,
+    pub rows: Vec<usize>,
+    pub dirs: List,
+    pub settings: Vec<u64>,
+    pub artifacts: List,
+    pub identities: List,
+    waiting: Vec<u8>,
+    ends: Vec<usize>,
+    place: Vec<usize>,
+}
+
+pub fn benches() -> Benches uses alloc {
+    Benches { callers: 0, rows: vec_new(), dirs: cert_text::list(), settings: vec_new(), artifacts: cert_text::list(), identities: cert_text::list(),
+        waiting: vec_new(), ends: vec_new(), place: vec_new() }
+}
+
+pub fn count(b: &Benches) -> usize { b.place.len() }
+
+pub fn discard(b: &Benches) uses alloc,fs {
+    for i in 0usize..cert_text::entries(&b.dirs) {
+        let path = cert_text::entry(&b.dirs,i);
+        lbench_native::discard(&path);
+    }
+}
+
+fn fail(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+fn threshold(out: &mut List, template: &[u8], cost: u64) uses alloc {
+    if cost == 0 { return; }
+    let mut n: Vec<u8> = vec_new();
+    cert_text::number(&mut n,cost);
+    let words = fill(&template,&n,b"",b"");
+    cert_text::push(&mut out,b"-mllvm");
+    cert_text::push(&mut out,&words);
+}
+
+pub fn flags(unroll: u64, inline: u64) -> List uses alloc {
+    let mut out = cert_text::list();
+    for i in 0usize..5 { let one = cert_text::word(&COMMON,i); cert_text::push(&mut out,&one); }
+    threshold(&mut out,b"-unroll-threshold={}",unroll);
+    threshold(&mut out,b"-inline-threshold={}",inline);
+    out
+}
+
+// Build the library of a new directory. The directory is recorded first, so
+// that a failure leaves nothing behind.
+fn build(library: &[u8], unroll: u64, inline: u64, b: &mut Benches, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let work = lbench_native::directory(&mut problem);
+    if work.len() == 0 { return false; }
+    cert_text::push(&mut b.dirs,&work);
+    if !lbench_native::store(&work,b"library.c",&library,&mut problem) { return false; }
+    let list = flags(unroll,inline);
+    let mut words: Vec<u8> = vec_new();
+    if rc_target::is_linux(rc_target::native()) { put(&mut words,b"-shared"); }
+    else { put(&mut words,b"-dynamiclib -install_name @rpath/stock.dylib"); }
+    put(&mut words,b" library.c -o stock.dylib");
+    if !lbench_native::clang(&work,&list,&words,&mut problem) { return false; }
+    let made = lbench_native::file(&work,b"stock.dylib");
+    let bytes = match std::fs::read(&made,LARGEST_LIBRARY) { Ok(data) => data, Err(e) => {
+        let why = lmin_json::problem_of(e);
+        return fail(&mut problem,&why);
+    }, };
+    let artifact = cert_digest::of(b"artifact",&bytes);
+    cert_text::push(&mut b.artifacts,&artifact);
+    lbench_times::append(&mut b.settings,unroll);
+    lbench_times::append(&mut b.settings,inline);
+    true
+}
+
+fn put_caller(h: &Heap, p: &Image, header: &[u8], f: usize, g: usize, c: &Cases, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut table: Vec<u8> = vec_new();
+    if !lbench_fixture::generate(&h,&p,f,g,&c,lbench_fixture::STATE,&mut table,&mut problem) { return false; }
+    put(&mut out,b"#define _POSIX_C_SOURCE 200809L\n#define LEARN_ABI 1\n");
+    put(&mut out,&header);
+    put(&mut out,b"\n");
+    lbench_symbols::qualify(&p,&table,&mut out);
+    put(&mut out,b"\n");
+    lbench_runner::put_runner(&mut out);
+    true
+}
+
+pub fn compile(h: &Heap, p: &Image, e: &Exports, f: usize, g: usize, c: &Cases, tie: &Cases, tuned: bool, b: &mut Benches, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    if !lbench_native::supported() { let _no = fail(&mut problem,b"native selection requires macOS or Linux with Clang"); return NONE; }
+    let mut library: Vec<u8> = vec_new();
+    let mut header: Vec<u8> = vec_new();
+    if !lbench_library::emit(&p,&e,&mut library,&mut problem) || !lbench_library::header(&p,&e,&mut header,&mut problem) { return NONE; }
+    let mut callers = cert_text::list();
+    let mut caller: Vec<u8> = vec_new();
+    if !put_caller(&h,&p,&header,f,g,&c,&mut caller,&mut problem) { return NONE; }
+    cert_text::push(&mut callers,&caller);
+    if lbench_cases::count(&tie) > 0 {
+        let mut second: Vec<u8> = vec_new();
+        if !put_caller(&h,&p,&header,f,g,&tie,&mut second,&mut problem) { return NONE; }
+        cert_text::push(&mut callers,&second);
+    }
+    if count(&b) == 0 {
+        b.callers = cert_text::entries(&callers);
+        cert_text::cell(&mut b.rows,lbench_cases::count(&c));
+        cert_text::cell(&mut b.rows,lbench_cases::count(&tie));
+    }
+    let made = if tuned { build(&library,2000,10000,&mut b,&mut problem) } else { build(&library,0,0,&mut b,&mut problem) };
+    if !made { return NONE; }
+    cert_text::cell(&mut b.place,b.ends.len());
+    for i in 0usize..cert_text::entries(&callers) {
+        let text = cert_text::entry(&callers,i);
+        let identity = cert_digest::of(b"generated-c",&text);
+        cert_text::push(&mut b.identities,&identity);
+        put(&mut b.waiting,&text);
+        cert_text::cell(&mut b.ends,b.waiting.len());
+    }
+    count(&b)-1
+}
+
+pub fn prepare(x: &mut Exec, p: &Image, e: &Exports, f: usize, g: usize, c: &Cases, tie: &Cases, tuned: bool, b: &mut Benches, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,io,time {
+    if !lbench_state::validate(&mut x,&p,f,&c,&mut problem) || !lbench_state::validate(&mut x,&p,g,&c,&mut problem) { return NONE; }
+    if !lbench_state::validate(&mut x,&p,f,&tie,&mut problem) || !lbench_state::validate(&mut x,&p,g,&tie,&mut problem) { return NONE; }
+    compile(&x.h,&p,&e,f,g,&c,&tie,tuned,&mut b,&mut problem)
+}
+
+// Tuning varies nothing but the flags of the library, so the translation
+// unit and the identities of the callers are those of the first build.
+pub fn retune(b: &mut Benches, i: usize, unroll: u64, inline: u64, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let work = cert_text::entry(&b.dirs,i);
+    let path = lbench_native::file(&work,b"library.c");
+    let library = match std::fs::read(&path,LARGEST_LIBRARY) { Ok(data) => data, Err(e) => {
+        let why = lmin_json::problem_of(e);
+        let _no = fail(&mut problem,&why);
+        return NONE;
+    }, };
+    if !build(&library,unroll,inline,&mut b,&mut problem) { return NONE; }
+    cert_text::cell(&mut b.place,NONE);
+    for k in 0usize..b.callers {
+        let identity = cert_text::entry(&b.identities,i*b.callers+k);
+        cert_text::push(&mut b.identities,&identity);
+    }
+    count(&b)-1
+}
+
+fn numbered(name: &[u8], i: usize) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(&name);
+    cert_text::number(&mut out,i as u64);
+    out
+}
+
+// Whether caller k of two libraries is the same program.
+fn agree(b: &Benches, i: usize, r: usize, k: usize) -> bool uses alloc {
+    let one = cert_text::entry(&b.identities,i*b.callers+k);
+    cert_text::compare_entry(&b.identities,r*b.callers+k,&one) == 0
+}
+
+pub fn setup(b: &mut Benches, i: usize, r: usize, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    if r != NONE {
+        if b.settings[2*i] != b.settings[2*r] || b.settings[2*i+1] != b.settings[2*r+1] {
+            return fail(&mut problem,b"cannot pair libraries built with different settings");
+        }
+        for k in 0usize..b.callers {
+            if !agree(&b,i,r,k) { return fail(&mut problem,b"native selection requires an identical caller and fixtures"); }
+        }
+    } else {
+        let work = cert_text::entry(&b.dirs,i);
+        let list = flags(0,0);
+        for k in 0usize..b.callers {
+            // A library that was retuned has no text of its own.
+            let mut text: Vec<u8> = vec_new();
+            if b.place[i] != NONE {
+                let at = b.place[i]+k;
+                let from = if at == 0 { 0 } else { b.ends[at-1] };
+                put(&mut text,&b.waiting[from..b.ends[at]]);
+            }
+            if !lbench_native::store(&work,b"caller.c",&text,&mut problem) { return false; }
+            let mut words = numbered(b"caller.c -o bench",k);
+            if rc_target::is_linux(rc_target::native()) { put(&mut words,b" -ldl"); }
+            if !lbench_native::clang(&work,&list,&words,&mut problem) { return false; }
+        }
+    }
+    b.place[i] = NONE;
+    let mut idle = true;
+    for k in 0usize..b.place.len() { if b.place[k] != NONE { idle = false; } }
+    if idle {
+        let _old = mem_replace(&mut b.waiting,vec_new());
+        let none: Vec<usize> = vec_new();
+        let _ends = mem_replace(&mut b.ends,none);
+    }
+    true
+}
+
+// ---- Runs -------------------------------------------------------------------
+
+// The report of run i is the node nodes[i].
+pub struct Samples { pub trials: Trials, pub nodes: Vec<usize> }
+
+pub fn samples() -> Samples uses alloc { Samples { trials: lbench_times::trials(), nodes: vec_new() } }
+
+fn put_words(d: &mut Doc, parent: usize, name: &[u8], words: &[u8]) uses alloc {
+    let n = cert_value::string(&mut d,&words);
+    cert_value::set(&mut d,parent,&name,n);
+}
+
+pub fn sample(b: &Benches, i: usize, r: usize, reverse: bool, tie: bool, d: &mut Doc, s: &mut Samples, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let k = if tie { 1usize } else { 0 };
+    if k >= b.callers || !agree(&b,i,r,k) { return fail(&mut problem,b"native benchmark caller changed"); }
+    let work = cert_text::entry(&b.dirs,r);
+    let other = cert_text::entry(&b.dirs,i);
+    let name = numbered(b"bench",k);
+    let program = lbench_native::file(&work,&name);
+    let mut c = host::command(&program);
+    let teacher = lbench_native::file(&work,b"stock.dylib");
+    host::arg(&mut c,&teacher);
+    let candidate = lbench_native::file(&other,b"stock.dylib");
+    host::arg(&mut c,&candidate);
+    if reverse { host::arg(&mut c,b"1"); } else { host::arg(&mut c,b"0"); }
+    let printed = match lbench_native::run(&work,&mut c,b"native benchmark",&mut problem) { Some(text) => text, None => { return false; }, };
+    let t = match lbench_times::report(&printed,b.rows[k],&mut problem) { Some(found) => found, None => { return false; }, };
+    let list = flags(b.settings[2*i],b.settings[2*i+1]);
+    let n = lbench_report::put_timing(&mut d,&t,&list);
+    put_words(&mut d,n,b"clock",b"thread-cpu");
+    put_words(&mut d,n,b"measurement",b"external-abi");
+    put_words(&mut d,n,b"timed_region",b"public call and output store");
+    put_words(&mut d,n,b"layout",b"repeated row tables with fresh inputs");
+    let identity = cert_text::entry(&b.identities,i*b.callers+k);
+    put_words(&mut d,n,b"caller_digest",&identity);
+    let mine = cert_text::entry(&b.artifacts,r);
+    put_words(&mut d,n,b"teacher_artifact",&mine);
+    let its = cert_text::entry(&b.artifacts,i);
+    put_words(&mut d,n,b"candidate_artifact",&its);
+    let first = cert_value::boolean(&mut d,reverse);
+    cert_value::set(&mut d,n,b"candidate_loaded_first",first);
+    lbench_times::add(&mut s.trials,&t,reverse);
+    cert_text::cell(&mut s.nodes,n);
+    true
+}
+
+pub fn chosen(s: &Samples, runs: &[usize]) -> Samples uses alloc {
+    let mut out = samples();
+    for i in 0usize..runs.len() {
+        lbench_times::add_from(&mut out.trials,&s.trials,runs[i]);
+        cert_text::cell(&mut out.nodes,s.nodes[runs[i]]);
+    }
+    out
+}
+
+// The report of the middle run, with every run in the order of execution.
+pub fn summarize(d: &mut Doc, s: &Samples) -> usize uses alloc {
+    let all = lbench_times::summary(&s.trials);
+    let root = lbench_json::copy(&mut d,s.nodes[all.middle]);
+    lbench_json::put_count(&mut d,root,b"median_run",all.middle as u64);
+    lbench_json::put_real(&mut d,root,b"p05_ns",all.p05);
+    lbench_json::put_real(&mut d,root,b"pooled_speedup",all.pooled);
+    let list = cert_value::array(&mut d);
+    for i in 0usize..s.nodes.len() { cert_value::push(&mut d,list,s.nodes[i]); }
+    cert_value::set(&mut d,root,b"runs",list);
+    root
+}
+
+pub fn measure(b: &Benches, i: usize, r: usize, d: &mut Doc, score: &mut lbench_times::Summary, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let mut s = samples();
+    for k in 0usize..3 { if !sample(&b,i,r,k == 1,false,&mut d,&mut s,&mut problem) { return NONE; } }
+    score = lbench_times::summary(&s.trials);
+    summarize(&mut d,&s)
+}

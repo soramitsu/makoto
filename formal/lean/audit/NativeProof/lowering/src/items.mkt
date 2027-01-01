@@ -1,0 +1,114 @@
+// Read named declarations from several Makoto modules that the script has
+// joined. A line that begins with byte 1 names the module that follows. No
+// Makoto source contains that byte.
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_string::decode;
+use std::source_text::unique;
+use std::source_text::unique_declaration;
+use std::template::render_one;
+
+pub fn module(text: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+    if path.len() == 0 { return None; }
+    let mark = render_one(b"\x01@0@\n",&path)?;
+    if !unique(&text,&mark) { return None; }
+    let head = find(&text,&mark,0);
+    if head >= text.len() || mark.len() > text.len()-head { return None; }
+    let start = head+mark.len();
+    let stop = find(&text,b"\x01",start);
+    if stop <= start || stop > text.len() || text[stop-1] != 10 { return None; }
+    copy(&text[start..stop])
+}
+
+// The declaration of one kind. A declaration on a single line ends in a
+// brace or a semicolon. Any other ends at the first closing brace that
+// begins a line.
+fn declared(text: &[u8], pattern: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let label = render_one(&pattern,&name)?;
+    let line = unique_declaration(&text,&label,false)?;
+    if line.len() == 0 { return None; }
+    let last = line[line.len()-1];
+    if last == 125 || last == 59 { return Some(line); }
+    let start = std::source_text::find_marker(&text,&line,0);
+    if start >= text.len() { return None; }
+    let stop = find(&text,b"\n}\n",start);
+    if stop <= start || stop >= text.len() || text.len()-stop < 2 { return None; }
+    copy(&text[start..stop+2])
+}
+
+pub fn declaration(text: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    let mut out = writer();
+    let mut some = false;
+    for i in 0usize..6 {
+        let made = if i == 0 { declared(&text,b"fn @0@",&name) }
+            else if i == 1 { declared(&text,b"pub fn @0@",&name) }
+            else if i == 2 { declared(&text,b"const @0@",&name) }
+            else if i == 3 { declared(&text,b"pub const @0@",&name) }
+            else if i == 4 { declared(&text,b"struct @0@",&name) }
+            else { declared(&text,b"pub struct @0@",&name) };
+        match made {
+            Some(body) => { if some { return None; } some = true; put(&mut out,&body); },
+            None => {},
+        };
+    }
+    if !some { return None; }
+    finish(out)
+}
+
+fn string(s: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&s,p);
+    if stop <= p || stop > s.len() { return None; }
+    let text = decode(&s[p..stop])?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn add(out: &mut Writer, path: &[u8], name: &[u8], body: &[u8]) uses alloc {
+    put(&mut out,b"// ");
+    put(&mut out,&path);
+    if name.len() > 0 { put(&mut out,b"::"); put(&mut out,&name); }
+    put(&mut out,b"\n");
+    put(&mut out,&body);
+    put(&mut out,b"\n");
+}
+
+pub fn listed(s: &[u8], text: &[u8]) -> Option<Vec<u8>> {
+    if s.len() == 0 { return None; }
+    let files = field(&s,0,b"files");
+    let mut out = writer();
+    let mut some = false;
+    for i in 0usize..129 {
+        let entry = item(&s,files,i);
+        if entry >= s.len() {
+            if !some { return None; }
+            return finish(out);
+        }
+        let path = string(&s,field(&s,entry,b"path"))?;
+        let body = module(&text,&path)?;
+        some = true;
+        if is_value(&s,field(&s,entry,b"whole"),b"true") { add(&mut out,&path,b"",&body); continue; }
+        let names = field(&s,entry,b"items");
+        for j in 0usize..129 {
+            let p = item(&s,names,j);
+            if p >= s.len() {
+                if j == 0 { return None; }
+                break;
+            }
+            if j == 128 { return None; }
+            let name = string(&s,p)?;
+            let code = declaration(&body,&name)?;
+            add(&mut out,&path,&name,&code);
+        }
+    }
+    None
+}

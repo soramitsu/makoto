@@ -1,0 +1,64 @@
+(def ZaInitRule (-> CxView JwIndex BiI JzSafe Prop)
+  (fn view CxView idx JwIndex slot BiI P JzSafe
+    (Pi h RwAddr
+      (-> (BiEq BiZ (idx (h slot)))
+          (Pi t MsWord (-> (McLive (view h) t) (McWordEq t McZero)))
+          (Not (McSyntax (McRow (view h) McZero))) (P h)))))
+(def ZaIdleRule (-> CxView JzSafe BiI JzSafe Prop)
+  (fn view CxView safe JzSafe slot BiI P JzSafe
+    (Pi h RwAddr H RwAddr
+      (-> (safe h) (safe H) (ZaIdle view slot h H) (P h) (P H)))))
+(def ZaTickRule (-> JzSafe RwAddr JwIndex BiI CxMux BiI JzSafe Prop)
+  (fn safe JzSafe word RwAddr idx JwIndex max BiI pick CxMux slot BiI P JzSafe
+    (Pi h RwAddr
+      (let i (BiS (idx (h slot)))
+        (-> (safe h) (BiLe i max) (P h) (P (CxPut pick h slot (word i))))))))
+(def ZaAddRule (-> CxView JzSafe RwAddr JwIndex JzAddr BiI JzSafe Prop)
+  (fn view CxView safe JzSafe word RwAddr idx JwIndex addr JzAddr slot BiI P JzSafe
+    (Pi h RwAddr H RwAddr a MsWord
+      (-> (safe h) (safe H) (McWordEq (h slot) (H slot))
+          (McFresh (view h) (view H) a)
+          (-> (KzSeen view H a) (ZaOperands view word idx addr slot h H a))
+          (P h) (P H)))))
+(def ZaHistory (-> CxView JzSafe RwAddr JwIndex JzAddr BiI CxMux BiI RwAddr Prop)
+  (fn view CxView safe JzSafe word RwAddr idx JwIndex addr JzAddr max BiI pick CxMux slot BiI
+      G RwAddr
+    (Pi P JzSafe
+      (-> (ZaInitRule view idx slot P)
+          (ZaIdleRule view safe slot P)
+          (ZaTickRule safe word idx max pick slot P)
+          (ZaAddRule view safe word idx addr slot P) (P G)))))
+
+; Induct on the history of a single arena. The counter write and
+; the append are separate transitions. A failed node call need not
+; append a row to justify the already completed increment.
+(thm ZaHistoryBound
+  (-> BiKeys
+    (Pi view CxView safe JzSafe tree KzMap word RwAddr idx JwIndex addr JzAddr code KzTags
+      max BiI pick CxMux slot BiI G RwAddr
+      (-> (ZzStable view safe tree)
+          (ZaVar view safe tree word idx addr)
+          (KzLayout view safe tree word idx addr code)
+          (CxPick pick)
+          (ZzSlot view safe tree pick slot word idx max)
+          (JwRange word idx (BiS max))
+          (ZaHistory view safe word idx addr max pick slot G)
+          (ZaInv view tree idx slot G))))
+  (fn keys BiKeys
+      view CxView safe JzSafe tree KzMap word RwAddr idx JwIndex addr JzAddr code KzTags
+      max BiI pick CxMux slot BiI G RwAddr
+    (fn stable (ZzStable view safe tree)
+        vars (ZaVar view safe tree word idx addr)
+        layout (KzLayout view safe tree word idx addr code)
+        mux (CxPick pick)
+        slotLaw (ZzSlot view safe tree pick slot word idx max)
+        range (JwRange word idx (BiS max))
+        run (ZaHistory view safe word idx addr max pick slot G)
+      (run (ZaInv view tree idx slot)
+        (ZaStart view tree idx slot)
+        (fn h RwAddr H RwAddr
+          (ZaSame view safe tree idx slot h H stable))
+        (fn h RwAddr
+          (ZaIncrement view safe tree word idx max pick slot h mux range slotLaw))
+        (fn h RwAddr H RwAddr a MsWord
+          (ZaInsert keys view safe tree word idx addr code slot h H a stable vars layout))))))

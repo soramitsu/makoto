@@ -6,7 +6,7 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 work=$1 out=$2 tools=$3 schedule=$4 llvm=$5 adapter=$6
 declare -a names sources status workers
 while IFS= read -r name; do
-    [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*$ ]]
+    [[ $name =~ ^[A-Za-z_][A-Za-z_0-9]*$ ]] || { echo "bad module name: $name" >&2; exit 1; }
     names+=("$name")
     sources+=("$out/$name.lean")
     status+=('\000')
@@ -44,7 +44,7 @@ while (( pending > 0 )); do
     printf '%b' "${status[@]}" >"$work/status"
     "$schedule" ready "$work/plan" "$work/status" >"$work/jobs"
     while IFS= read -r id; do
-        [[ ${status[id]} == '\000' ]]
+        [[ ${status[id]} == '\000' ]] || { echo "module ${names[id]} is not waiting" >&2; exit 1; }
         status[id]='\001'
         (
             exec 3>&-
@@ -54,7 +54,7 @@ while (( pending > 0 )); do
         workers[id]=$!
     done <"$work/jobs"
     IFS= read -r done_id <&3
-    [[ ${status[done_id]} == '\001' ]]
+    [[ ${status[done_id]} == '\001' ]] || { echo "module ${names[done_id]} is not running" >&2; exit 1; }
     wait "${workers[done_id]}"
     status[done_id]='\002'
     pending=$((pending-1))

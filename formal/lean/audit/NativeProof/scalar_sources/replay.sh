@@ -5,15 +5,16 @@ root=$(CDPATH='' cd "$formal/../.." && pwd -P)
 fixtures=$here/scalar_sources/receipts
 source "$here/core_decoder/build.sh"
 
-cargo_binary() (
-    local kind=$1
-    shift
-    cd "$root"
-    cargo "$@" --message-format=json-render-diagnostics |
-        jq -ser --arg kind "$kind" '
-            [.[] | select(.target.kind == [$kind] and .executable) | .executable]
-            | if length == 1 then .[0] else error("missing unique Cargo executable") end'
-)
+source "$here/production/tools.sh"
+
+# The selected or the default package compiler, as an absolute path.
+select_compiler() {
+    command -v "${1:-${KAMOTSU:-kamotsu}}" || { echo 'KAMOTSU must name the package compiler' >&2; return 1; }
+}
+select_observer() {
+    if [[ -n $1 ]]; then PROOF_OBSERVE=$1; fi
+    production_proof_observer
+}
 
 setup_receipts() {
     local compiler= harness= help
@@ -37,18 +38,15 @@ setup_receipts() {
     trap 'rm -r "$work"' EXIT
     trap 'exit 1' HUP INT TERM
     if [[ ${execution_kind:-} == branch && -n ${qualified:-} ]]; then return 0; fi
-    if [[ -z $compiler ]]; then
-        compiler=$(cargo_binary bin build --release --locked --offline -p kamotsu --bin kamotsu)
-    fi
-    if [[ -z $harness ]]; then
-        harness=$(cargo_binary lib test --locked --offline -p kamotsu --lib --no-run)
-    fi
-    cp "$compiler" "$work/kamotsu"
-    cp "$harness" "$work/observer"
-    help=$("$work/kamotsu" --help 2>&1)
+    compiler=$(select_compiler "$compiler")
+    compiler=$(production_frozen_compiler "$compiler")
+    select_observer "$harness"
+    cp "$PROOF_OBSERVE" "$work/observer"
+    PROOF_OBSERVE=$work/observer
+    help=$("$compiler" --help 2>&1)
     flag=
     if [[ $help =~ (^|[[:space:]])--unreviewed([[:space:]]|$) ]]; then flag=--unreviewed; fi
-    KAMOTSU=${KAMOTSU:-$work/kamotsu}
+    KAMOTSU=${KAMOTSU:-$compiler}
     if [[ ${execution_kind:-} == loop ]]; then return 0; fi
     if [[ -z ${SCALAR_SOURCES:-} ]]; then
         build_kernel_tool scalar_sources
@@ -73,7 +71,7 @@ setup_receipts() {
 }
 
 native_release() {
-    env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work" KAMOTSU_EVIDENCE_CACHE=off "$work/kamotsu" "$@"
+    env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work" KAMOTSU_EVIDENCE_CACHE=off "$work/installation/bin/kamotsu" "$@"
 }
 
 check_false_edit() {
@@ -140,15 +138,13 @@ qualify_receipt() (
         native_release --package "$pkg" build --release $flag
     fi
     native_release --package "$pkg" verify $flag "$release.ofuda" "$release"
-    unset MAKOTO_AUDIT_GOAL MAKOTO_AUDIT_EVIDENCE MAKOTO_AUDIT_GOALS MAKOTO_AUDIT_SELECTOR
-    export MAKOTO_AUDIT_PACKAGE=$pkg MAKOTO_AUDIT_TRACE=$dir/inventory.json
-    "$work/observer" --exact native_proof::audit::export_identity_inventory --ignored
+    production_observe identity --output "$dir/inventory.json" --package "$pkg"
     "$RECEIPT_IDENTITY" receipt "$release.ofuda" "$dir/inventory.json" "$formal/Makoto/Prelude.lean" "$release.evidence"
     id=$(jq -er --arg goal "$goal" '[.obligations[] | select(.id==$goal) | .evidence] |
         if length == 1 and (.[0] | test("^sha256:[0-9a-f]{64}$")) then .[0][7:] else error("missing receipt") end' "$release.ofuda")
     data=$release.evidence/$id
-    export MAKOTO_AUDIT_GOAL=$goal MAKOTO_AUDIT_EVIDENCE=$data MAKOTO_AUDIT_TRACE=$dir/trace.json
-    "$work/observer" --ignored --exact native_proof::audit::export
+    production_observe replay --output "$dir/trace.json" --package "$pkg" --goal "$goal" \
+        --evidence "$data" --archive "$release.ofuda"
     prepare_receipt "$dir" "$case_name" "$goal" "$release.ofuda" "$data"
     export PATH=$lean_bin:$PATH LEAN_PATH=$dir:$modules:$formal/.lake/build/lib/lean
     for name in "${proofs[@]}"; do

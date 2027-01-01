@@ -19,7 +19,7 @@ printf '%s\n' 'A 1 0 0 2 ' 'A 1 0 0 3 ' 'C 1 0 0 0 ' \
     'P 610a 610a' 'P 000a 000a' > "$work/log"
 "$ECHO_TRACE" calls "$work/log" > "$work/Calls.lean"
 (cd "$work" && printf '%s  Calls.lean\n' f5ebb4d63e01b6aff79477c8277e1f6080e3270ffb8dc81ed6ac8d6403990097 | shasum -a 256 -c -)
-[[ $(grep -c '= false := by decide' "$work/Calls.lean") == 18 ]]
+[[ $(grep -c '= false := by decide' "$work/Calls.lean") == 18 ]] || exit 1
 for edit in 's/^A 1 0 0 2/A 1 0 0 3/' '/^C 1 /d' 's/^C 2 0 0 0/C 2 0 0 -1/' \
     's/^R 2 1 1 0/S 2 1 1 0/' 's/^R 3 0 3 0/R 3 0 3 -1/' 's/^R 2 1 1 1/R 1 1 1 1/' \
     '/^P 000a/d' 's/000a00/zz/' 's/^S 2 /X 2 /'; do
@@ -28,7 +28,7 @@ for edit in 's/^A 1 0 0 2/A 1 0 0 3/' '/^C 1 /d' 's/^C 2 0 0 0/C 2 0 0 -1/' \
         echo 'Accepted an invalid handle, transfer or EOF record' >&2
         exit 1
     fi
-    [[ ! -s $work/out ]]
+    [[ ! -s $work/out ]] || exit 1
     grep -q 'Echo release, runtime identity or call sequence mismatch' "$work/error"
 done
 echo 'Reproduced both interleaved trace proofs and rejected nine changed logs.'
@@ -44,5 +44,5 @@ if "$ECHO_TRACE" windows "$work/log" > "$work/out" 2> "$work/error"; then
     echo 'Accepted interleaved calls for an isolated handler' >&2
     exit 1
 fi
-[[ ! -s $work/out ]]
+[[ ! -s $work/out ]] || exit 1
 echo 'Matched isolated Core windows and rejected an extra connection.'

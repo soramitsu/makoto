@@ -1,4 +1,4 @@
--- Extracted by translate_roots.py from native error classification, hypothesis lowering and translate.
+-- Generated from the refusals, hypothesis and translate in np_lower.mkt.
 namespace NativeProof.TranslateRootsSource
 def wholeClaim : Bool := true
 def hypPositive : Bool := true

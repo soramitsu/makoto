@@ -1,0 +1,48 @@
+; At a successful publication the invariant concerns the actual
+; eight stores and the subsequent update to this bucket.
+(def ZjPublish (-> RwAddr JfAddr PdUnary CxMux MsWord MsWord MsWord BiI BiI PdUnary JzSafe JzAddr JzSize
+                   MsWord MsWord MsWord CxCmd)
+  (fn word RwAddr at JfAddr ptr PdUnary pick CxMux k MsWord x MsWord y MsWord q BiI n BiI A PdUnary
+      safe JzSafe addr JzAddr rows JzSize l MsWord f MsWord link MsWord
+      H RwAddr b BiI ok CxEnd no CxFail trap Prop
+    (let a (at n BiZ) (let end (at (BiS n) BiZ) (let z (FvAddr word at n)
+    (let r (ErStore k x y l f link)
+    (let M (ZhRow A pick a r H) (let G (CxPut pick M (ptr q) z)
+      (Pi R Prop (-> (-> (safe G) (BiEq (rows G) (BiS n))
+        (Pi i BiI (-> (BiLt i end) (BiEq (addr G i) (A i)))) (ok G b z) R) R))))))))))
+(def ZjPush (-> RwAddr JwIndex JfAddr BiI PdUnary CxMux MsWord MsWord MsWord BiI BiI BiI PdUnary
+               JzSafe JzAddr JzSize CxCmd)
+  (fn word RwAddr idx JwIndex at JfAddr L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord
+      q BiI n BiI max BiI A PdUnary safe JzSafe addr JzAddr rows JzSize
+    (ZjMeta A (at n BiZ) max word idx k x y
+      (fn l MsWord f MsWord
+        (CxGet ptr L q (ZjPublish word at ptr pick k x y q n A safe addr rows l f))))))
+
+; Metadata and the post-reserve bucket read use the same heap H.
+(thm ZjPosted
+  (-> BiInj BiSep DzSplit
+    (Pi word RwAddr idx JwIndex at JfAddr L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord
+      q BiI n BiI max BiI A PdUnary safe JzSafe addr JzAddr rows JzSize H RwAddr b BiI ok CxEnd
+      (-> (BiNat max) (Pi v MsWord (BiLe (idx v) max))
+          (Pi v MsWord (McWordEq (word (idx v)) v))
+          (CxOk (ZjPush word idx at L ptr pick k x y q n max A safe addr rows) H b ok)
+          (Pi R Prop (-> (Pi l MsWord f MsWord
+            (-> (ZjValue A (at n BiZ) max word idx k x y H l f)
+                (BiLt q L)
+                (CxOk ((ZjPublish word at ptr pick k x y q n A safe addr rows l f) (H (ptr q))) H b ok) R)) R)))))
+  (fn inj BiInj sep BiSep split DzSplit
+      word RwAddr idx JwIndex at JfAddr L BiI ptr PdUnary pick CxMux k MsWord x MsWord y MsWord
+      q BiI n BiI max BiI A PdUnary safe JzSafe addr JzAddr rows JzSize H RwAddr b BiI ok CxEnd
+      number (BiNat max) bound (Pi v MsWord (BiLe (idx v) max))
+      back (Pi v MsWord (McWordEq (word (idx v)) v))
+      run (CxOk (ZjPush word idx at L ptr pick k x y q n max A safe addr rows) H b ok)
+      R Prop give (Pi l MsWord f MsWord
+            (-> (ZjValue A (at n BiZ) max word idx k x y H l f)
+                (BiLt q L)
+                (CxOk ((ZjPublish word at ptr pick k x y q n A safe addr rows l f) (H (ptr q))) H b ok) R))
+    (let store (ZjPublish word at ptr pick k x y q n A safe addr rows)
+    (let cont (fn l MsWord f MsWord (CxGet ptr L q (store l f)))
+      (ZjValues inj sep split A (at n BiZ) max word idx k x y cont H b ok number bound back run R
+        (fn l MsWord f MsWord values (ZjValue A (at n BiZ) max word idx k x y H l f)
+            read (CxOk (cont l f) H b ok)
+          (CxRead ptr L q (store l f) H b ok read R (give l f values))))))))

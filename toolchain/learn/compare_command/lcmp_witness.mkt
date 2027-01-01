@@ -1,0 +1,153 @@
+// The inputs of a satisfying choice, as the text of a report.
+//
+// Only the original inputs are shown. A choice of a helper's answer or of an
+// arbitrary state in a loop is never presented as a real input.
+use core_types::int_bits;
+use core_types::int_signed;
+use core_types::put;
+use image::Image;
+use image::payload;
+use lcmp_sym::Cx;
+
+const EVERY: usize = 4294967295;
+
+fn unsigned(out: &mut Vec<u8>, value: u128) uses alloc {
+    let mut digits = [0u8; 40];
+    let mut n = 0usize;
+    let mut rest = value;
+    while rest > 0 || n == 0 { digits[n] = 48+((rest%10) as u8); rest = rest/10; n += 1; }
+    while n > 0 { n -= 1; core_types::append_byte(&mut out,digits[n]); }
+}
+
+// An integer. One beyond 64 bits is a string.
+fn scalar(out: &mut Vec<u8>, q: &Image, raw: u128, t: u64) uses alloc {
+    let ty = payload(&q,t);
+    let width = int_bits(ty);
+    if !int_signed(ty) {
+        let wide = raw > 18446744073709551615;
+        if wide { put(&mut out,b"\""); }
+        unsigned(&mut out,raw);
+        if wide { put(&mut out,b"\""); }
+        return;
+    }
+    let one = 1u128;
+    let negative = (raw >> (width-1)) & 1 == 1;
+    let mut size = raw;
+    if negative { size = if width == 128 { 0u128 -% raw } else { (one << width)-raw }; }
+    let wide = size > 9223372036854775808 || (!negative && size > 9223372036854775807);
+    if wide { put(&mut out,b"\""); }
+    if negative { put(&mut out,b"-"); }
+    unsigned(&mut out,size);
+    if wide { put(&mut out,b"\""); }
+}
+
+fn raw_bits(bits: &[usize], slot: usize) -> u128 {
+    let mut out = 0u128;
+    let one = 1u128;
+    for i in 0usize..bits.len()/2 { if bits[2*i] == slot { out = out|(one << (bits[2*i+1] as u32)); } }
+    out
+}
+
+fn fields(out: &mut Vec<u8>, c: &Cx, q: &Image, l: u64, bits: &[usize], fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    put(&mut out,b"[");
+    for i in 0usize..lcmp_sym::size(&c,l) {
+        if i > 0 { put(&mut out,b","); }
+        if !decode(&mut out,&c,&q,lcmp_sym::entry(&c,l,i),&bits,fuel-1) { return false; }
+    }
+    put(&mut out,b"]");
+    true
+}
+
+fn on(c: &Cx, guard: u64, bits: &[usize]) -> Option<bool> { bdd::assigned(&c.b,guard as usize,&bits) }
+
+fn decode(out: &mut Vec<u8>, c: &Cx, q: &Image, v: u64, bits: &[usize], fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let k = lcmp_sym::form(&c,v);
+    let a = lcmp_sym::first(&c,v);
+    let b = lcmp_sym::second(&c,v);
+    if k == lcmp_sym::NOTHING { put(&mut out,b"null"); return true; }
+    if k == lcmp_sym::INPUT {
+        let raw = raw_bits(&bits,a as usize);
+        if !lcmp_sym::is_flag(&c,&q,v) { scalar(&mut out,&q,raw,b); }
+        else if raw == 0 { put(&mut out,b"false"); }
+        else { put(&mut out,b"true"); }
+        return true;
+    }
+    if k == lcmp_sym::PARTS { return fields(&mut out,&c,&q,a,&bits,fuel-1); }
+    if k == lcmp_sym::MAYBE {
+        let there = match on(&c,a,&bits) { Some(yes) => yes, None => { return false; } };
+        if !there { put(&mut out,b"\"None\""); return true; }
+        if b == 0 { return false; }
+        put(&mut out,b"{\"Some\":");
+        if !decode(&mut out,&c,&q,b-1,&bits,fuel-1) { return false; }
+        put(&mut out,b"}");
+        return true;
+    }
+    if k != lcmp_sym::CHOICE { return false; }
+    for i in 0usize..lcmp_sym::size(&c,a)/2 {
+        let there = match on(&c,lcmp_sym::entry(&c,a,2*i),&bits) { Some(yes) => yes, None => false };
+        if !there { continue; }
+        put(&mut out,b"{\"fields\":");
+        if !fields(&mut out,&c,&q,lcmp_sym::entry(&c,a,2*i+1),&bits,fuel-1) { return false; }
+        put(&mut out,b",\"variant\":");
+        cert_text::number(&mut out,i as u64);
+        put(&mut out,b"}");
+        return true;
+    }
+    false
+}
+
+// The inputs as a JSON array, or nothing.
+pub fn values(c: &Cx, q: &Image, inputs: &[u64], bits: &[usize]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,b"[");
+    for i in 0usize..inputs.len() {
+        if i > 0 { put(&mut out,b","); }
+        if !decode(&mut out,&c,&q,inputs[i],&bits,lcmp_sym::NESTING) { return vec_new(); }
+    }
+    put(&mut out,b"]");
+    out
+}
+
+fn shown(out: &mut Vec<u8>, c: &Cx, q: &Image, label: &[u8], inputs: &[u64], bits: &[usize]) uses alloc {
+    let text = values(&c,&q,&inputs,&bits);
+    if text.len() == 0 { return; }
+    put(&mut out,b" (");
+    put(&mut out,&label);
+    put(&mut out,b", inputs ");
+    put(&mut out,&text);
+    put(&mut out,b")");
+}
+
+// Whether a condition holds for some inputs, whatever the slots from
+// `inputs` on are. If so its text is added.
+fn found(c: &mut Cx, q: &Image, bad: usize, slots: usize, inputs: &[u64], label: &[u8], out: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let bits = bdd::entry_witness(&mut c.b,bad,slots)?;
+    shown(&mut out,&c,&q,&label,&inputs,&bits);
+    Some(true)
+}
+
+// Add an input on which a condition holds. The words before it say how sure
+// it is.
+pub fn explain(c: &mut Cx, q: &Image, bad: usize, inputs: &[u64], out: &mut Vec<u8>) uses alloc {
+    let n = c.coordinates;
+    let looped = c.loops != 0;
+    let sure = label(looped,true);
+    let unsure = label(looped,false);
+    let done = match found(&mut c,&q,bad,n,&inputs,&sure,&mut out) { Some(yes) => yes, None => false };
+    if done { return; }
+    let other = match found(&mut c,&q,bad,EVERY,&inputs,&unsure,&mut out) { Some(yes) => yes, None => false };
+}
+
+fn label(looped: bool, sure: bool) -> Vec<u8> uses alloc {
+    if looped { return text(b"possible counterexample under loop abstraction"); }
+    if sure { return text(b"counterexample"); }
+    text(b"possible counterexample under opaque replies")
+}
+
+fn text(s: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&s);
+    out
+}

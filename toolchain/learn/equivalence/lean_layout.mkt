@@ -42,9 +42,9 @@ fn jump(jumps: &mut Vec<Jump>, kind: usize, depth: usize) -> Option<()> uses all
     let n = jumps.len();
     let mut i = 0usize;
     while i < n {
-        let old = jumps[i];
-        if old.kind == kind && old.depth == depth { return Some(()); }
-        if old.kind > kind || (old.kind == kind && old.depth > depth) { break; }
+        let prior = jumps[i];
+        if prior.kind == kind && prior.depth == depth { return Some(()); }
+        if prior.kind > kind || (prior.kind == kind && prior.depth > depth) { break; }
         i += 1;
     }
     if !vec_try_reserve(&mut jumps,1) { return None; }
@@ -297,4 +297,229 @@ pub fn read(d: &[u8], f: usize, stmt: usize) -> Option<Layout> uses alloc {
         }
     }
     Some(Layout { index: 0, captures: captures, carried: carried, jumps: jumps })
+}
+
+// Match the comparison emitter's source limit while building the term.
+// In particular the projections of a large tuple grow quadratically.
+const LIMIT: usize = 2000000;
+
+fn variable(out: &mut Writer, id: usize) uses alloc {
+    put(&mut out,b"v");
+    number(&mut out,id as u64);
+}
+
+pub fn var(id: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    variable(&mut out,id);
+    std::byte_writer::finish(out)
+}
+
+pub fn pack(ids: &[usize], tick: bool) -> Option<Vec<u8>> uses alloc {
+    let n = if tick { ids.len()+1 } else { ids.len() };
+    let mut out = writer();
+    if n != 1 { put(&mut out,b"("); }
+    if tick { put(&mut out,b"tick"); }
+    for i in 0usize..ids.len() {
+        if tick || i > 0 { put(&mut out,b", "); }
+        variable(&mut out,ids[i]);
+        let length = std::byte_writer::length(&out)?;
+        if length > LIMIT { return None; }
+    }
+    if n != 1 { put(&mut out,b")"); }
+    std::byte_writer::finish(out)
+}
+
+fn bindings(out: &mut Writer, ids: &[usize], tick: bool, src: &[u8]) -> Option<()> uses alloc {
+    let start = if tick { 1usize } else { 0usize };
+    let n = ids.len()+start;
+    for i in 0usize..n {
+        let term = lean_terms::projection(&src,i,n)?;
+        put(&mut out,b"let ");
+        if i == 0 && tick { put(&mut out,b"tick"); }
+        else { variable(&mut out,ids[i-start]); }
+        put(&mut out,b" := ");
+        put(&mut out,&term);
+        put(&mut out,b"; ");
+        let length = std::byte_writer::length(&out)?;
+        if length > LIMIT { return None; }
+    }
+    Some(())
+}
+
+pub fn unpack(ids: &[usize], tick: bool, src: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    bindings(&mut out,&ids,tick,&src)?;
+    std::byte_writer::finish(out)
+}
+
+// A nonempty clock type precedes the carried variables. Captures use
+// the same product notation without the clock.
+pub fn shape(d: &[u8], locals: usize, ids: &[usize], clock: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let decls = std::json_value::array_offsets(&d,locals)?;
+    let mut parts: Vec<u8> = vec_new();
+    let mut offsets: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut offsets,ids.len()+2) || clock.len() > LIMIT { return None; }
+    vec_push(&mut offsets,0);
+    if clock.len() > 0 {
+        if !std::bytes::append(&mut parts,&clock) { return None; }
+        vec_push(&mut offsets,clock.len());
+    }
+    for j in 0usize..ids.len() {
+        let id = ids[j];
+        if id >= decls.len() { return None; }
+        let text = lean_terms::ty(&d,field(&d,decls[id],b"ty"))?;
+        if text.len() > LIMIT-parts.len() || !std::bytes::append(&mut parts,&text) { return None; }
+        vec_push(&mut offsets,parts.len());
+    }
+    lean_terms::product(&parts,&offsets)
+}
+
+pub fn state(layout: &Layout) -> Option<Vec<u8>> uses alloc {
+    pack(&layout.carried,true)
+}
+
+pub fn bind(layout: &Layout) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    bindings(&mut out,&layout.captures,false,b"c")?;
+    bindings(&mut out,&layout.carried,true,b"s")?;
+    std::byte_writer::finish(out)
+}
+
+pub fn finish(layout: &Layout) -> Option<Vec<u8>> uses alloc {
+    let s = state(&layout)?;
+    let mut out = writer();
+    put(&mut out,b"some (.inr ");
+    if layout.jumps.len() != 0 { put(&mut out,b"(.done "); }
+    put(&mut out,&s);
+    if layout.jumps.len() != 0 { put(&mut out,b")"); }
+    put(&mut out,b")");
+    std::byte_writer::finish(out)
+}
+
+fn products() -> Option<()> uses alloc {
+    let d = b"[{\"ty\":\"Unit\"},{\"ty\":{\"Int\":\"U8\"}},{\"ty\":\"Bool\"}]";
+    let ids = [2usize,1];
+    let none = pack(&ids[0..0],false)?;
+    let single = pack(&ids[0..1],false)?;
+    let clock = pack(&ids[0..0],true)?;
+    let pair = pack(&ids,false)?;
+    let triple = pack(&ids,true)?;
+    assert equal(&none,b"()") && equal(&clock,b"tick") && equal(&single,b"v2");
+    assert equal(&pair,b"(v2, v1)") && equal(&triple,b"(tick, v2, v1)");
+    let unit = shape(&d,0,&ids[0..0],b"")?;
+    let single_ty = shape(&d,0,&ids[0..1],b"")?;
+    let triple_ty = shape(&d,0,&ids,b"Nat")?;
+    assert equal(&unit,b"Unit") && equal(&single_ty,b"Bool");
+    assert equal(&triple_ty,b"(Nat × Bool × BitVec 8)");
+    let bad = [3usize];
+    let missing = shape(&d,0,&bad,b"Nat");
+    match missing { Some(_) => { return None; }, None => {}, }
+    let empty = unpack(&ids[0..0],false,b"args")?;
+    let one = unpack(&ids[0..1],false,b"args")?;
+    let three = unpack(&ids,true,b"s")?;
+    assert empty.len() == 0 && equal(&one,b"let v2 := args; ");
+    assert equal(&three,b"let tick := (s).1; let v2 := (s).2.1; let v1 := (s).2.2; ");
+    let last = var(4294967295)?;
+    assert equal(&last,b"v4294967295");
+    Some(())
+}
+
+#[test]
+fn loop_products_and_bindings_use_the_same_order() uses alloc {
+    assert products() == Some(());
+}
+
+fn nested() -> Option<()> uses alloc {
+    // v4 belongs to the outer body. Only the child carries it. The
+    // return observes v0 even though it is absent from all operands.
+    let mut out = writer();
+    put(&mut out,b"{\"locals\":[{},{},{},{},{},{},{},{}],\"params\":[{\"local\":0,\"mode\":\"RefMut\"}],");
+    put(&mut out,b"\"outer\":{\"kind\":{\"While\":{\"cond\":{\"Copy\":5},\"head\":[{\"kind\":{\"Let\":{\"dst\":5,\"rv\":{\"Use\":{\"Copy\":1}}}}}],\"body\":[");
+    put(&mut out,b"{\"kind\":{\"Let\":{\"dst\":4,\"rv\":{\"Use\":{\"Copy\":2}}}}},");
+    put(&mut out,b"{\"kind\":{\"While\":{\"head\":[],\"cond\":{\"Copy\":1},\"body\":[");
+    put(&mut out,b"{\"kind\":{\"Assign\":{\"place\":{\"local\":4,\"proj\":[]},\"src\":{\"Copy\":2}}}},");
+    put(&mut out,b"{\"kind\":{\"Call\":{\"args\":[{\"Mut\":{\"local\":3,\"proj\":[]}},{\"Shared\":{\"local\":4,\"proj\":[]}},{\"Value\":{\"Copy\":2}}],\"callee\":{\"Fn\":1},\"dst\":6,\"ghost_args\":[{\"kind\":{\"Local\":7}}]}}},");
+    put(&mut out,b"{\"kind\":{\"If\":{\"cond\":{\"Copy\":1},\"then_block\":[{\"kind\":{\"Return\":{\"value\":null}}}],\"else_block\":[{\"kind\":{\"Continue\":{\"depth\":2}}},{\"kind\":{\"Break\":{\"depth\":1}}}]}}},");
+    put(&mut out,b"{\"kind\":{\"Break\":{\"depth\":3}}},{\"kind\":{\"Continue\":{\"depth\":0}}}]}}},");
+    put(&mut out,b"{\"kind\":{\"Break\":{\"depth\":2}}},{\"kind\":{\"Ghost\":{\"Let\":{\"dst\":7}}}},{\"kind\":{\"Continue\":{\"depth\":0}}}]}}}}");
+    let d = std::byte_writer::finish(out)?;
+    let stmt = field(&d,0,b"outer");
+    let body = field(&d,field(&d,field(&d,stmt,b"kind"),b"While"),b"body");
+    let outer = read(&d,0,stmt)?;
+    let inner = read(&d,0,item(&d,body,1))?;
+    assert outer.index == 0 && inner.index == 0;
+    assert outer.captures.len() == 3 && inner.captures.len() == 3;
+    for i in 0usize..3 { assert outer.captures[i] == i && inner.captures[i] == i; }
+    assert outer.carried.len() == 1 && outer.carried[0] == 3;
+    assert inner.carried.len() == 2 && inner.carried[0] == 3 && inner.carried[1] == 4;
+    assert outer.jumps.len() == 3 && inner.jumps.len() == 4;
+    let ret = name(outer.jumps[0])?;
+    let br = name(outer.jumps[1])?;
+    let cont = name(outer.jumps[2])?;
+    assert equal(&ret,b"ret") && equal(&br,b"br2") && equal(&cont,b"cont1");
+    assert inner.jumps[0].kind == RETURN;
+    assert inner.jumps[1].kind == BREAK && inner.jumps[1].depth == 1;
+    assert inner.jumps[2].kind == BREAK && inner.jumps[2].depth == 3;
+    assert inner.jumps[3].kind == CONTINUE && inner.jumps[3].depth == 2;
+    let bindings = bind(&outer)?;
+    let done = finish(&inner)?;
+    assert equal(&bindings,b"let v0 := (c).1; let v1 := (c).2.1; let v2 := (c).2.2; let tick := (s).1; let v3 := (s).2; ");
+    assert equal(&done,b"some (.inr (.done (tick, v3, v4)))");
+    Some(())
+}
+
+#[test]
+fn child_loops_rebase_escaping_jumps_and_keep_their_own_scope() uses alloc {
+    assert nested() == Some(());
+}
+
+fn projected() -> Option<()> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"locals\":[{},{},{},{},{},{},{},{},{},{},{},{},{},{}],\"params\":[{\"local\":13,\"mode\":\"RefMut\"}],\"kind\":{\"While\":{\"head\":[],\"cond\":{\"Const\":{\"Bool\":true}},\"body\":[");
+    put(&mut out,b"{\"kind\":{\"BoundsCheck\":{\"dst\":7,\"index\":{\"Copy\":2},\"place\":{\"local\":1,\"proj\":[]}}}},");
+    put(&mut out,b"{\"kind\":{\"Assign\":{\"place\":{\"local\":4,\"proj\":[{\"Range\":[5,6]},{\"Index\":7}]},\"src\":{\"Copy\":3}}}},");
+    put(&mut out,b"{\"kind\":{\"Switch\":{\"scrutinee\":{\"Copy\":0},\"arms\":[{\"pattern\":{\"Some\":8},\"body\":[{\"kind\":{\"Assign\":{\"place\":{\"local\":8,\"proj\":[]},\"src\":{\"Copy\":3}}}}]},");
+    put(&mut out,b"{\"pattern\":{\"Bind\":{\"variant\":0,\"binds\":[9,null,10]}},\"body\":[{\"kind\":{\"Call\":{\"args\":[{\"Mut\":{\"local\":10,\"proj\":[]}},{\"Value\":{\"Copy\":9}},{\"Const\":99}],\"dst\":null}}}]}]}}},");
+    put(&mut out,b"{\"kind\":{\"Let\":{\"dst\":11,\"rv\":{\"Variant\":{\"ty\":27,\"index\":1,\"fields\":[{\"Move\":12}]}}}}},{\"kind\":\"Unreachable\"}]}}}");
+    let d = std::byte_writer::finish(out)?;
+    let layout = read(&d,0,0)?;
+    let expected = [0usize,1,2,3,5,6,12];
+    assert layout.captures.len() == expected.len();
+    for i in 0usize..expected.len() { assert layout.captures[i] == expected[i]; }
+    assert layout.carried.len() == 1 && layout.carried[0] == 4 && layout.jumps.len() == 0;
+    let done = finish(&layout)?;
+    assert equal(&done,b"some (.inr (tick, v4))");
+    Some(())
+}
+
+#[test]
+fn projections_reference_indices_and_arm_bindings_are_private() uses alloc {
+    assert projected() == Some(());
+}
+
+fn refused(kind: &[u8]) uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"locals\":[{}],\"kind\":{\"While\":{\"head\":[],\"cond\":{\"Copy\":0},\"body\":[{\"kind\":");
+    put(&mut out,&kind);
+    put(&mut out,b"}]}}}");
+    let doc = std::byte_writer::finish(out);
+    match doc {
+        Some(d) => {
+            let layout = read(&d,0,0);
+            match layout { Some(_) => { assert false; }, None => {}, }
+        },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn missing_slots_and_unsupported_statements_refuse_the_layout() uses alloc {
+    refused(b"{\"Let\":{\"dst\":1,\"rv\":\"None\"}}");
+    refused(b"{\"Assign\":{\"place\":{\"local\":0,\"proj\":[{\"Index\":1}]},\"src\":{\"Copy\":0}}}");
+    refused(b"{\"Call\":{\"args\":[{\"Scratch\":0}],\"dst\":null}}");
+    refused(b"{\"Drop\":{\"place\":{\"local\":0,\"proj\":[]}}}");
+    refused(b"{\"VariantCheck\":{\"place\":{\"local\":0,\"proj\":[]},\"variant\":1}}");
+    refused(b"{\"RangeCheck\":{}}");
+    refused(b"{\"Spawn\":{}}");
+    refused(b"{\"WithLock\":{}}");
 }

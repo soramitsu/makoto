@@ -5,8 +5,6 @@ use std::directory::names;
 use std::fs::read;
 use std::path::join;
 use std::sha256::hex;
-use std::source_text::section;
-use std::template::render_one;
 
 // The independent oracle encodes a transfer by its truth table.
 // 0 preserves the input, 1 kills it and 2 generates an initialized bit.
@@ -61,12 +59,6 @@ pub fn table() -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn probe(mask: &[u8], pattern: &[u8]) -> Option<Vec<u8>> {
-    if mask.len() == 0 { return None; }
-    let methods = section(&mask,b"use std::collections::BTreeMap;",b"struct Round {")?;
-    render_one(&pattern,&methods)
-}
-
 fn bind(out: &mut Vec<u8>, folder: &[u8], list: &[u8], labels: bool) -> Option<()> uses alloc,fs {
     let mut p = 0usize;
     while p < list.len()
@@ -93,12 +85,13 @@ pub fn seal(root: &[u8], recording: &[u8], historical: bool) -> Option<[u8;64]> 
     let entries = match names(&recording,4) { Ok(v) => v, Err(_) => { return None; }, };
     if entries.len() != 4 { return None; }
     let mut out: Vec<u8> = vec_new();
-    let logs = bind(&mut out,&recording,b"Probe.lean axioms.txt probe.rs rows.txt",true);
+    let own = if historical { copy(b"Probe.lean axioms.txt probe.rs rows.txt")? } else { copy(b"Probe.lean axioms.txt probe.mkt rows.txt")? };
+    let logs = bind(&mut out,&recording,&own,true);
     logs?;
     let units = bind(&mut out,&root,b"LoopInitialization.lean LoopCut.lean LoopCutSource.lean",false);
     units?;
     let readers = if historical { copy(b"loop_cut.py")? }
-        else { copy(b"loop_cut.sh lowering/loop_cut.json runner/src/listing.mkt runner/src/rust_source.mkt lowering/src/main.mkt loop_audit/src/init.mkt")? };
+        else { copy(b"loop_cut.sh lowering.sh lowering/loop_cut.json lowering/src/main.mkt lowering/src/items.mkt lowering/src/projection.mkt loop_audit/changes.tsv loop_audit/src/init.mkt")? };
     let tools = bind(&mut out,&root,&readers,false);
     tools?;
     Some(hex(&out))

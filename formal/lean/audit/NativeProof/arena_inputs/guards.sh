@@ -44,7 +44,7 @@ caller_controls() {
     fi
     capture_history
     for layout in System Reuse Fresh; do
-        [[ $(cat "$work/headers/$layout/lookup-rejections") == 29 ]]
+        [[ $(cat "$work/headers/$layout/lookup-rejections") == 29 ]] || exit 1
     done
     echo "Checked 35 caller lookups, 46 hash steps, 56 candidates and 38 memcmp calls per layout with $compiler. Rejected 29 changed lookup logs per layout."
 }
@@ -52,7 +52,7 @@ predicate_controls() {
     local layout
     capture_history
     for layout in System Reuse Fresh; do
-        [[ $(cat "$work/headers/$layout/predicate-rejections") == 154 ]]
+        [[ $(cat "$work/headers/$layout/predicate-rejections") == 154 ]] || exit 1
     done
     echo "Checked 56 length tests, 40 empty-key tests and 38 comparison results per layout with $compiler. Rejected 154 altered observations per layout."
     predicate_variant
@@ -99,7 +99,7 @@ order_controls() (
         "$SUBMISSION_TRACE" schedule journal "$rows" "$owners" > schedule
         rc=0
         "$SUBMISSION_TRACE" order submissions schedule > out 2> err || rc=$?
-        [[ $rc == 1 && ! -s out && $(cat err) == 'wrong submission order' ]]
+        [[ $rc == 1 && ! -s out && $(cat err) == 'wrong submission order' ]] || exit 1
         echo "Rejected 35 delayed input prefixes with matching readbacks, files and LF schedule."
     else
         "$ARENA_INPUTS" journal "$rows" record 0 > journal-inputs
@@ -174,7 +174,7 @@ observe_copies() (
     "$ASSIGNMENT_CASES" harness caller.c > table_cases.c
     fresh_arena
     n=$(wc -l < commands)
-    [[ $n -eq 7*length ]]
+    [[ $n -eq 7*length ]] || exit 1
     for sanitize in 0 1; do
         compiler='ordinary C'
         if (( sanitize )); then compiler='ASan and UBSan'; fi

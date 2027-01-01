@@ -59,7 +59,7 @@ independent reference before deleting the implementation that supplied it.
 | Learn library module `radial` with its tests, the last input check of `conic` and `kamotsu learn --architecture radial` | [Fitter](../toolchain/learn/radial/rings.mkt), [sampler](../toolchain/learn/radial/probe.mkt), [thin-band search](../toolchain/learn/radial/band.mkt) and an end-to-end [learner](../toolchain/learn/radial/learn.sh) that shares its [launcher](../toolchain/learn/plane/learn.sh) with conic | The four published models, probe counts and first exact prefixes match, and one probe fewer is refused. A separate Python implementation chose the same probes in 76 default searches and 24 searches for thin bands. The learned function runs on every input with contract checks, and the [benchmark](../examples/learn-radial/benchmark.sh) compares all byte pairs with expanded formulas. The [shared checks](../toolchain/learn/plane/check.sh) cover tables, linking and 36 refused launches. The Rust command also issued a native proof of the contract, and the Makoto learner does not, for the same reason as conic. It always draws probes from the whole input box, so it has no `--inputs`, `--samples`, `--max-error` or cost ranking |
 | Learn library module `oblique` with its tests, examples `geometry.rs` and `projected.rs`, and `kamotsu learn --architecture geometry` | [Coordinates](../toolchain/learn/geometry/forms.mkt), [cut sampler](../toolchain/learn/geometry/cuts.mkt), [interpolation](../toolchain/learn/geometry/views.mkt), [fitter](../toolchain/learn/geometry/tree.mkt), [study](../toolchain/learn/geometry/study.mkt) and an end-to-end [learner](../toolchain/learn/geometry/learn.sh) that shares its [launcher](../toolchain/learn/plane/learn.sh) with conic and radial | The five published models, their probe counts at both caps and both published study tables match. A separate Python implementation gave the same scores for 1,023 functions in 13 families, the same 148 search prefixes, the same tree or refusal for 600 random tables, and the same queries for eight functions with one to 16 inputs. The learned function runs on every input with contract checks, and the [benchmark](../examples/learn-geometry/benchmark.sh) compares all byte pairs with separate formulas. The Rust command also issued a native proof of the contract, and the Makoto learner does not, for the same reason as conic. It takes at most 65,536 different inputs and one output, and has no `--inputs`, `--samples`, `--max-error` or cost ranking. The [default sampler](../crates/makoto-learn/src/geometry.rs) stays in Rust because `--probes` with the other architectures and warm starts still call it |
 | Learn default sampler tests in `geometry/tests.rs` and their registration | [Probe tests](../toolchain/learn/geometry/probe_tests.mkt), [pool and budget checks](../toolchain/learn/geometry/study.mkt) and [runner](../toolchain/learn/geometry/check.sh) | All five cases passed with the seed and the sanitized checked compiler. They cover adaptive prefixes, a hidden spike, shared outputs, signed projection, coincident inputs, refused pools and failed measurements. The tests detected a change that discarded a pending request on a width error. |
-| Small-integer mode of `kamotsu learn --examples` (`examples_data.rs`) and its tests | An end-to-end [learner](../toolchain/learn/general/learn.sh) for scalars, arrays and records with [linear and ReLU](../toolchain/learn/general/fit.mkt), [deep](../toolchain/learn/general/network.mkt), [greedy](../toolchain/learn/general/tree.mkt), [bounded](../toolchain/learn/general/bounded.mkt) and [boosted](../toolchain/learn/general/boosted.mkt) fitters, [ranking](../toolchain/learn/general/search.mkt), [adaptive probes](../toolchain/learn/general/pool.mkt) and a [code writer](../toolchain/learn/general/write.mkt) | The [check](../toolchain/learn/general/check.sh) repeats 360 fits, 38 unit tests, the learned packages and the refusals. A separate Python implementation chose the same models in those fits and in 560 random ones. 764 generated functions gave the model's answers in 7,640 comparisons. The learned function runs on every input with contract checks. The Rust command also issued a native proof, and the Makoto learner does not, for the same reason as conic. [Saved function evaluation](../toolchain/learn/evaluate/README.md) runs checked calls with `--evaluate`. [Guarded lookups](learn.md#learn-a-lookup-on-sorted-keys) accept `--keys` with static selection. Native selection and `--prove-equivalent` still require Kamotsu. The Rust fitters, sampler and writer (`general.rs`, `regression.rs`, `tree.rs`, `boosted.rs`, `emit.rs`, `geometry.rs`) stay, because `--item` with proofs or native timing, warm starts, sequences, graphs and trees still call them. Larger integers and domains use the exact mode, which is still Rust |
+| Small-integer mode of `kamotsu learn --examples` (`examples_data.rs`) and its tests | An end-to-end [learner](../toolchain/learn/general/learn.sh) for scalars, arrays and records with [linear and ReLU](../toolchain/learn/general/fit.mkt), [deep](../toolchain/learn/general/network.mkt), [greedy](../toolchain/learn/general/tree.mkt), [bounded](../toolchain/learn/general/bounded.mkt) and [boosted](../toolchain/learn/general/boosted.mkt) fitters, [ranking](../toolchain/learn/general/general_search.mkt), [adaptive probes](../toolchain/learn/general/general_pool.mkt) and a [code writer](../toolchain/learn/general/write.mkt) | The [check](../toolchain/learn/general/check.sh) repeats 360 fits, 38 unit tests, the learned packages and the refusals. A separate Python implementation chose the same models in those fits and in 560 random ones. 764 generated functions gave the model's answers in 7,640 comparisons. The learned function runs on every input with contract checks. The Rust command also issued a native proof, and the Makoto learner does not, for the same reason as conic. [Saved function evaluation](../toolchain/learn/evaluate/README.md) runs checked calls with `--evaluate`. [Guarded lookups](learn.md#learn-a-lookup-on-sorted-keys) accept `--keys` with static selection. Native selection and `--prove-equivalent` still require Kamotsu. The Rust fitters, sampler and writer (`general.rs`, `regression.rs`, `tree.rs`, `boosted.rs`, `emit.rs`, `geometry.rs`) stay, because `--item` with proofs or native timing, warm starts, sequences, graphs and trees still call them. Larger integers and domains use the exact mode, which is still Rust |
 | Learn examples `hidden_graph.rs` and `tree_outputs.rs` | [Graph fitting](../toolchain/learn/hidden_graph/search.mkt), [postorder tree fitting](../toolchain/learn/hidden_fold/train.mkt) and [shared readouts](../toolchain/learn/readout.mkt) | The [benchmark checks](../toolchain/learn/hidden-check.sh) compare 4,792 graph predictions with independent labels, plus root and per-node tree outputs on balanced trees and alternating chains of depth 262,144. All 30 timings and the module tests passed under both sanitizers in a tree without Rust or Cargo files. |
 | Learn `hidden_fold::MultiNetwork::predict_root` and its direct checks | [Root prediction](../toolchain/learn/hidden_fold/forest.mkt), [examples](../toolchain/learn/hidden_fold/study.mkt) and [sequence caller](../toolchain/learn/sequence/dense.mkt) | The [full-history reference](../toolchain/learn/hidden_fold/root_tests.mkt) matched 17,028 roots and 51,084 output bytes. The original example, signed held-out inputs, invalid models, cyclic and empty inputs and a 65,536-node chain passed. The shared Rust file remains. |
 | Learn `hidden_fold::MultiNetwork::predict` and its grouped row checks | [Postorder prediction](../toolchain/learn/hidden_fold/forest.mkt), [worked examples](../toolchain/learn/hidden_fold/study.mkt) and [independent equations](../toolchain/learn/hidden_fold/root_tests.mkt) | The seed and sanitized checked build matched 17,028 rows and 51,084 bytes. Tests cover separately owned rows, up to eight heads, signed inputs, empty forests, cycles and malformed models. [Kamotsu](../crates/kamotsu/src/commands/learn/structured/fold/vector.rs) still uses the scalar and flat predictors. |
@@ -117,12 +117,24 @@ independent reference before deleting the implementation that supplied it.
 | Learn `discover/tests.rs`, its registration and the tests in `discover/support.rs` | [Support inference](../toolchain/learn/discover/support.mkt), [graph tests](../toolchain/learn/discover/tests.mkt), [emission](../toolchain/learn/discover/render.mkt) and [package tests](../toolchain/learn/discover/check.sh) | All six cases passed. Independent replay checked 256 emitted truth tables on every byte. The tests cover shared nodes, alignment, incomplete tables, conflicting labels, the scan limit and source budgets. |
 | Learn `representation/tests.rs`, its registration and the tests in `representation/places.rs` | [Numeric expansion](../toolchain/learn/representation/expansion.mkt), [place inference](../toolchain/learn/representation/places.mkt), [fit tests](../toolchain/learn/representation/tests.mkt) and [signed probes](../toolchain/learn/representation/place_checks.mkt) | Both compilers passed the nine original cases, including the 24-field product and mixed radices. The checks also cover the 65,536-query limit, failed calls, trace mismatch and checked arithmetic. |
 | Learn tests in `bit_tree.rs` and `bit_tree/emit.rs` | [Public fit checks](../toolchain/learn/bit_tree/tests.mkt), [emission tests](../toolchain/learn/bit_tree/render.mkt) and the [independent scalar reference](../toolchain/learn/bit_tree/reference.mkt) | All six cases passed with the seed and the checked compiler under address and undefined behavior sanitizers. The command and wide predictor still use the Rust fitter. |
-| Learn unit tests in `ordered.rs` | [Nine ordered reductions](../toolchain/learn/general/ordered.mkt), [column search](../toolchain/learn/general/search.mkt) and [trace checks](../toolchain/learn/general/ordered_tests.mkt) | Fifteen short binary traces trained each readout. All 2,304 predictions on longer traces matched. Signed extrema and 1,093 short signed traces passed. The 360 ordinary searches retained their reference checksum. |
+| Learn unit tests in `ordered.rs` | [Nine ordered reductions](../toolchain/learn/general/ordered.mkt), [column search](../toolchain/learn/general/general_search.mkt) and [trace checks](../toolchain/learn/general/ordered_tests.mkt) | Fifteen short binary traces trained each readout. All 2,304 predictions on longer traces matched. Signed extrema and 1,093 short signed traces passed. The 360 ordinary searches retained their reference checksum. |
 | Learn `dynamic/tests.rs` and its registration | [Typed rows](../toolchain/learn/dynamic/inputs.mkt), [loop emitter](../toolchain/learn/dynamic/columns.mkt) and [interpreter checks](../toolchain/learn/dynamic/check.sh) | The Makoto frontend compiled seven original signatures. All feature values matched across 96 sequences and 96 graphs. Both example tables also passed. Changed output, a failed contract, a mistyped empty input and malformed tables were rejected. |
 | Learn teacher eligibility and publication tests in `cases.rs` | [Package launcher](../toolchain/learn/plane/learn.sh), [publisher](../toolchain/learn/plane/publish.mkt) and [publication tests](../toolchain/learn/general/publication-check.sh) | Same-name and cross-module targets, ineligible lookups, protected package paths and occupied destinations were refused. The valid tone candidate passed all 65,536 inputs and left the original source intact. |
 | Learn `feature_use_includes_hidden_units_and_tree_children` in `cases/numeric.rs` | [Numeric model parameters](../toolchain/learn/general/parameters.mkt), [active columns](../toolchain/learn/general/model.mkt) and [report tests](../toolchain/learn/general/parameter_tests.mkt) | The sanitized fitter matched the expected columns and parameter bytes for constants, affine fits, ReLU, deep networks, trees and boosted trees. It refused incomplete branches and layers and a zero divisor. |
 | Learn `malformed_dynamic_inputs_do_not_publish_a_model` in `shapes.rs` | [Static package learner](../toolchain/learn/dynamic/learn.mkt), [checked measurements](../toolchain/learn/dynamic/measure.mkt) and [publication tests](../toolchain/learn/dynamic/package-check.sh) | A byte overflow, 4,097 readings, an unknown vertex, an invalid root, an incomplete edge and an empty nested record each produced one `K0603` diagnostic and no output package. |
 | Learn four `recursive.rs` unit tests | [Typed record rows](../toolchain/learn/records/panel.mkt), [guarded field access](../toolchain/learn/records/emit.mkt) and [independent Core replay](../toolchain/learn/records/check.sh) | Optional nodes returned 0, 1, 2 and 700. Boxed trees returned 4, 10, 23, 33 and 900. The last input in each set reached the teacher. The tests retain the malformed inputs and the 16-coordinate diagnostic for the union of two valid paths. |
+| Learn five tests in `wide.rs` and `wide/numeric.rs` | [Column screen](../toolchain/learn/wide/numeric.mkt), [selector](../toolchain/learn/wide/selection.mkt) and [tests](learn-library-tests.md#cratesmakoto-learnsrcwiders) | Ordinary and sanitized checks selected constant, affine and bit-tree models on the same 256 inputs. They checked both boosted depth limits, 64-bit results, out-of-range cells and conflicting labels. |
+| Learn five fitting and scoring tests in `exact/tests.rs` | [Features](../toolchain/learn/exact/features.mkt), [interpolation](../toolchain/learn/exact/basis.mkt), [rounded coefficients](../toolchain/learn/exact/compact.mkt) and [fits](../toolchain/learn/exact/fit_tests.mkt) | Ordinary and sanitized runs checked 33 models against 160 training and 200 fresh inputs each. They recovered 16,384-bit slopes, sixth powers and divisors 2, 3 and 2³⁰⁰. The separate score test clamps 300-bit inputs to bytes. |
+| Learn minimax test in `exact/tests.rs` | [Fraction-free solve](../toolchain/learn/exact/linear.mkt), [dual simplex](../toolchain/learn/exact/minimax.mkt) and [independent oracle](../toolchain/learn/exact/minimax_tests.mkt) | Ordinary and sanitized checks matched the exact error on 60 seeded panels against all 5,040 triples. All 540 residuals met their bounds. A zero pivot budget returned a lower bound without claiming optimality. |
+| Learn two tests in `exact/tests.rs` | [Rational intervals](../toolchain/learn/exact/interval.mkt), [sampler](../toolchain/learn/exact/sampler.mkt) and [tests](learn-library-tests.md#cratesmakoto-learnsrcexacttestsrs) | Ordinary and sanitized checks agreed with a scan of 13,920 intervals. Two seeded streams produced the same 400 distinct rows including corners. |
+| Learn last seven tests and module in `exact/tests.rs` | [Search](../toolchain/learn/exact/search.mkt), [plane selection](../toolchain/learn/exact/planes.mkt), [segments](../toolchain/learn/exact/segments.mkt), [refinement](../toolchain/learn/exact/refine.mkt) and [test map](learn-library-tests.md#cratesmakoto-learnsrcexacttestsrs) | Ordinary and sanitized builds passed all 15 original tests. The checks include 900 fresh two-dimensional predictions, a 4,096-bit corner, a 500-bit jump, bounded noise, a translated quartic, an explicit table and malformed data. |
+| Learn four command tests in `exact/request.rs` and `exact/emit.rs` | [Requests](../toolchain/learn/exact/lex_request.mkt), [declarations](../toolchain/learn/exact/lex_decl.mkt), [formula printer](../toolchain/learn/exact/lex_formula.mkt), [coordinate emitter](../toolchain/learn/exact/lex_render.mkt) and [checks](../toolchain/learn/exact/command-check.sh) | The seed and sanitized checked build handled a 4,000-digit budget, inferred names, invalid options, clause selection, examples and signed terms. Both ran 257 polynomial and 514 signed division checks. Makoto Kamotsu replayed all 35 native proof obligations on each run. |
+| Learn seven inline tests in `learn/mod.rs` and `learn/options.rs` | [Snapshots](../toolchain/learn/package/lpkg_snapshot.mkt) and [parser cases](../toolchain/learn/package/lpkg_options_tests.mkt) | The self-hosted unit tests checked sharing, dropped locks, three invalid paths and all six option groups. The [package suite](../toolchain/learn/package/check.sh) also matched 282 option lines, 78 destinations and 16 publications and exercised six races. The general training loop still calls the Rust parser and snapshot builder. |
+| Learn seven standalone table tests in `tests/learn/exact.rs` | [Installed driver](../toolchain/learn/exact/standalone-check.sh) and [report checks](../toolchain/learn/exact/standalone_test.mkt) | All seven passed with an immutable complete Makoto Kamotsu, including 11 malformed tables, native tests and an unreviewed release. Eight tests and their helpers remain for existing packages, comparisons and the walkthrough. |
+| Learn 41 proof tests in `proof/tests.rs`, `proof/schedules.rs` and `proof/lean.rs` | [Proof checks](learn-command-tests.md#running-the-proof-checks), [loops](../toolchain/learn/proof_command/loops-check.sh) and [allocation schedules](../toolchain/learn/proof_command/schedules-check.sh) | The bound claims matched 62 proofs and 176 refusals. Independent checks ran 130 loop calls and 48 allocation calls. They rejected three loop changes, two changed allocation candidates and truncated Core. The report parser checked all three sorted Lean axioms. The Rust proof engine still serves live command callers. |
+| Learn `--inspect` dispatch, report methods and inspection-only assertions | [Command](../toolchain/learn/learn_command.mkt) and [independent comparison](../toolchain/learn/command-check.sh) | Linked Makoto Kamotsu matched human and JSON output on four saved domains. Invalid files produced `K0603` without a partial report. Recording and resume still have legacy callers. |
+| Learn signed and unsigned ranking test in `equivalence/lean/tests.rs` | [Layout](../toolchain/learn/equivalence/lean_layout.mkt), [measure](../toolchain/learn/equivalence/lean_rank.mkt) and [kernel checks](learn-equivalence-tests.md#lean-values-and-projections) | Ordinary and sanitized builds passed. Lean 4.30.0 accepted three comparisons, rejected a constant measure and the generator refused a two-unit step. |
+| Learn four tests in `makoto-learn/src/regression/deep.rs` | [Layer layout and prediction](../toolchain/learn/general/model.mkt), [emission](../toolchain/learn/general/write.mkt) and [tests](learn-library-tests.md#cratesmakoto-learnsrcregressiondeeprs) | Ordinary and sanitized studies passed. Both searches produced identical trials, ranks and weights. Missing or extra weights and unsafe output arithmetic prevent emission. All 360 search reports matched the prior output byte for byte. |
 | Learn five tests in `makoto-learn/src/regression.rs` | [Affine and shallow fits](../toolchain/learn/general/network.mkt), [study](../toolchain/learn/general/study.mkt) and [test map](learn-library-tests.md#cratesmakoto-learnsrcregressionrs) | Ordinary and sanitized tests checked every signed and unsigned byte pair, 32-bit boundaries, empty and constant data and two complete fits at four widths. All 360 searches reproduced the independent checksum `4264634229 355291`. |
 | Learn three tests in `equivalence/lean/values.rs` and the long-array test in `equivalence/lean/tests.rs` | [Types and literals](../toolchain/learn/equivalence/lean_terms.mkt), [expressions](../toolchain/learn/equivalence/lean_expr.mkt), [projections](../toolchain/learn/equivalence/lean_places.mkt) and [checks](learn-equivalence-tests.md#lean-values-and-projections) | Ordinary and sanitized builds passed. Lean 4.30.0 checked three equalities from real Core and rejected reversed mutable arguments. Literal arrays switch to vectors at 17 cells and balanced appends at 129. |
 | Learn four Core contract tests in `equivalence/semantic/contracts.rs` and their last use of the test evaluator in `equivalence/bdd.rs` | [Interface equations](../toolchain/learn/equivalence/contracts.mkt), [symbolic calls](../toolchain/learn/equivalence/contract_calls.mkt), [digest](../toolchain/learn/equivalence/contract_id.mkt) and [tests](learn-equivalence-tests.md#helper-contracts) | The [check](../toolchain/learn/equivalence/contract-check.sh) passed in ordinary and sanitized builds. Both equation orders produced the correct two outputs over every byte. Conditional, circular, incomplete and overflowing equations left calls unresolved. |
@@ -137,6 +149,24 @@ independent reference before deleting the implementation that supplied it.
 | Reconciliation `push_probe.rs` | [Column writer interpreter](../formal/native/reconciliation/push_probe.mkt) and [column reader](../formal/native/reconciliation/refill_words/src/push.mkt) | Matched all 59,830,300 live column bytes and 715 visit counters. Checked 160 returns, 80 growth stops, 42 execution edits, 22 report changes, 55 comparisons and 286 visit edits. |
 | Stored Core `golden_core.rs` (S2-22) | [Typed program reader and writer](../toolchain/core/program.mkt) and [fixture check](../toolchain/core/check.sh) | Both compilers reproduced all eight 0.1 images and published digests. The host independently hashed the stored bytes. Checked key order, invalid records, variants, integer widths, trailing LF, missing and transposed pins and a changed program. |
 | Core 0.2 `serde_02.rs` | [Extended schema](../toolchain/core/execution.mkt), [effect operations](../toolchain/core/effects.mkt), [value tests](../toolchain/core/main.mkt) and [wire checks](../toolchain/core/services-check.sh) | Both compilers matched 255 canonical cases, eight alternate spellings, 143 classifications and 20 refusals. The S1 inventories supply all 52 host, 19 heap and 18 synchronization operations. Both profiles reproduced all eight stored program digests. |
+| Checksum audit `emit_lean_defs.rs` | [Definition printer](../formal/lean/audit/Norito/checksum/definitions/main.mkt) | The Lean definitions of ten packages have the digests that the reference reports, and six invalid calls are refused without output |
+| S1 `production.rs` | [Generator observer](../formal/lean/audit/S1/observers/production.mkt) | 38 programs and 284 goals equal, six digests, six refusals and 52 host calls. The reference refuses two programs itself, and nine lie outside the observed fragment |
+| S1 `loan_counter.rs` | [Trace observer](../formal/lean/audit/S1/observers/runs.mkt) | The traces of the nested and the canonical program have the recorded SHA-256 |
+| S1 `validator_bridge.rs` and `validator_join.rs` | [Validator observer](../formal/lean/audit/S1/observers/validator.mkt) and [flow rows](../formal/lean/audit/S1/observers/s1_flow.mkt) | The [validator package test](../formal/native/s1_validator/README.md) compares 3,798 function pairs and the join rows with the Lean model and detects changed edges |
+| S1 `cooperative_probe.rs` | [Scheduler observer](../formal/native/cooperative/observer) and [launcher](../formal/lean/audit/S1/cooperative_tasks.sh) | The Makoto interpreter and Lean both give the 9,363 rows of the [December record](../formal/lean/audit/S1/COOPERATIVE-TASKS.md) with its SHA-256. Changed transcripts, counts and proof sources are refused |
+| NativeProof `countdown_guard_keys.rs`, `countdown_occurrences.rs` and `countdown_accessor.rs.inc` | [Launcher](../formal/lean/audit/NativeProof/runner/countdown.sh) and [observers](../formal/lean/audit/NativeProof/runner/src) | The production walk over a countdown is compiled from `toolchain/obligations`. `runner/test.sh` passed with both programs from the package compiler |
+| NativeProof `context_implication_probe.rs` | [Lifts of the production source](../formal/lean/audit/NativeProof/lowering) | The context implications hold in Lean for the Makoto source, and all six changes of it are refused |
+| S1 `raw_observe.rs`, `raw_data.rs` and `data_full.rs` | [Run observer](../formal/native/raw_runs/observe) and [launcher](../formal/native/raw_runs/run.sh) | Lean gives the runs of the Makoto interpreter for the control, data and scalar programs. The records pass from their archives, and a changed observation, report or parent is refused |
+| NativeProof `countdown_projection.rs` and `countdown_emitted.rs` | [Launcher](../formal/lean/audit/NativeProof/lowering.sh) | The compiled readers agree with the lifted production source, and ten and seven changed copies are refused |
+| NativeProof `direct_let.rs`, `direct_let_matrices.rs` and `mixed_integer.rs.in` | [Observer](../formal/lean/audit/NativeProof/observer.sh) with the keys `direct_let` and `mixed_integer` | The production matrices of the Makoto checker pass the published comparisons. Eleven and seven changed programs are refused |
+| NativeProof `scalar_dag.rs`, `scalar_runtime.rs` and `observer/insert.rs.in` | [Observer](../formal/lean/audit/NativeProof/observer.sh) with the keys `scalar_dag` and `scalar_runtime` | 540 dispatches and 100 valuations agree, and nine changes are refused |
+| NativeProof `host_matrix.rs` and its check, `ground_eval` fragments and `Bounds.rs.in` | [Host matrix](../formal/lean/audit/NativeProof/host_matrix.sh), [ground evaluation](../formal/lean/audit/NativeProof/ground_eval) and [bounds route](../formal/lean/audit/NativeProof/scalar_sources) | The packages build with every obligation proved. The complete runs are repeated since their shell checks count on macOS |
+| Configuration study `diagnostics.rs` | [Configuration study](../libraries/studies/configuration/README.md) | The stored inputs give the published table. The comparison with a second TOML reader uses Python's standard library, because the output of the Rust reader was never kept |
+| NativeProof `observer/mixed_partial_cases.rs.in`, `scoped_visits.rs` and `mixed_visit_limits.rs` | [Observer](../formal/lean/audit/NativeProof/observer.sh) with the keys `mixed_partial_cases`, `scoped_visits` and `mixed_visit_limits` | Ten compound hypothesis runs agree on errors, roots, graphs, ordered slots, cached values and length facts. 66 scoped calls agree, ten whole goals pass production, search and replay, and six compiled changes are detected. Eight goals agree on every attempted depth and on the shared counter: 4,096 visits and depth 128 pass, visit 4,097 and depth 129 are refused. |
+| NativeProof `carrier_defaults.rs` | [Launcher](../formal/lean/audit/NativeProof/lowering.sh) with the key `carrier_defaults` and [declaration observer](../formal/lean/audit/NativeProof/production/declarations.mkt) | Lean replays nine defaults of rules 1 and six of rules 2 against the emitted declarations. Nine changes of the meaning and 119 changed shapes are refused. |
+| NativeProof `runner/writer.rs` | [String writer check](../formal/lean/audit/NativeProof/canonical_strings.sh) with [its observer](../formal/lean/audit/NativeProof/production/canonical_strings.mkt) | All 1,112,064 Unicode scalars, a digest field and a canonical value agree with the independent encoder. An integer above 64 bits and nine changed writers are refused |
+| Goal search `emitted.rs` | [Native search check](../formal/search/native.sh) | 517 programs give 1,895 recorded texts. A defect planted in the grouped sum changes the 22 texts of that width and no other. Five changed digits and four changed refusals are noticed |
+| 223 test and example files of eleven crates, with 69,006 lines: the package tests, emission tests, front-end, validator, interpreter, syntax and policy tests | [Package tests](../toolchain/package-tests), [command tests](../toolchain/commands/tests), [tool checks](../toolchain/check-tools.sh) and [version comparison](../toolchain/driver/dr_compat_check.sh) | Each of their 1,541 tests has a named counterpart whose expected result was recorded with the reference or stands in the old test. 30 more tests only kept the Rust run from skipping its lanes and have no subject left. The version comparison agrees in all 1,063 cases. The [workflow](../.github/workflows/kamotsu-package-tests.yml) runs the Makoto checks and keeps one Rust job, `learn-legacy`, for the learner |
 
 Both standalone conformance workspaces, the service manifest template
 and their lockfiles were removed.
@@ -145,8 +175,9 @@ the [stored Core images and 0.2 values](../toolchain/core/README.md).
 Both builds also passed with `SANITIZE=1` in a staged tree without Rust.
 Changing the expected effect union length in a disposable copy made the
 test executable fail. Neither integration test had dedicated dependencies.
-The [source-lowering check](../crates/kamotsu/tests/core_golden.rs) and
-[rule comparison](../crates/ukehi/tests/rules_v2.rs) remain separate.
+The [front end check](../toolchain/front/check.sh) compares source
+lowering with the same stored Core. The
+[rule comparison](../crates/ukehi/tests/rules_v2.rs) remains separate.
 The reader checks wire representations. Compilation and semantic checks
 still depend on the [full Core model](../crates/makoto-core/src/lib.rs).
 
@@ -623,6 +654,15 @@ rejects a mismatched input prefix and checks that a valid prefix stays
 outside the appended rows. Only the retired tests called the Rust
 convenience function. Kamotsu still calls `big::Search::run` directly.
 
+The [first extrapolation](../toolchain/learn/big/run.mkt) now uses the
+requested target when the search has no measured improvement. On the
+[signed loss fixture](../toolchain/learn/big/width_tests.mkt), the same
+seed and 32-call budget found the same minimum in three calls, down from
+four. The [checkpoint check](../examples/learn-minimize/scaling/big/checkpoint-check.sh)
+confirmed the three calls in the saved trace for `cost::loss` with
+`--at-most` set to `FLOOR`. The solver, box, replay, typed and fixed-width
+checks passed.
+
 The [box replay checks](../toolchain/learn/big/replay.mkt) use a second
 [objective module](../toolchain/learn/big/replay_score.mkt). They reproduce
 the same 150 observations after six different interruptions, reuse valid
@@ -653,19 +693,32 @@ diagnostic for malformed input. The standalone command accepts the harness's
 Both sanitizers passed the original 60 refusals and 21 new argument
 cases (eight valid and thirteen invalid). The legacy
 [trace module](../crates/kamotsu/src/commands/learn/minimize/trace.rs)
-still serves the Rust command’s inspection, recording and resume paths.
+still records and resumes searches in the Rust command.
 The [Makoto driver](../toolchain/driver/dr_main.mkt) now calls the
 [Learn entry point](../toolchain/learn/learn_command.mkt). It accepts
 the package reporter, remaining arguments and presence of a review pin.
-Only `--inspect FILE` is ready. It shares the [reader](../toolchain/learn/big/saved_search.mkt)
+For `--inspect FILE` it shares the [reader](../toolchain/learn/big/saved_search.mkt)
 with the standalone command and refuses review pins. The [adapter checks](../toolchain/learn/command-check.sh)
 passed ordinary and sanitized builds with the package reporter. They
-matched all 12 rows and the first minimum in both output formats and
-required `K0603` with no report on empty, invalid, truncated and missing files.
+matched all 12 rows and the first minimum in both output formats. Numeric
+and sequence pools and a box with only excluded measurements matched the
+independent reader. Empty, invalid, truncated and missing files, duplicate
+coordinates and an out-of-bounds last row all produced `K0603` without a report.
 The [build inventory](../toolchain/commands/build.sh) includes the four
-Learn modules and `json_order`. The assembled driver still needs to run
-as the second argument to the checks. Keep the [package tests](../crates/kamotsu/tests/learn/minimize.rs)
-for the search, checkpoint and resume assertions they also exercise.
+inspection modules and `json_order`. The same checks passed with the linked
+Makoto Kamotsu as the second argument. That run exercised package dispatch,
+both report formats, refusal of a review pin and invalid arguments.
+The Rust dispatch branch, inspector, report methods and inspection-only
+assertions are gone. The [package tests](../crates/kamotsu/tests/learn/minimize.rs)
+still exercise search, checkpoint and resume.
+
+The [search session](../toolchain/learn/big/session.mkt) distinguishes a
+failed initial save from a failed final write. The [checkpoint tests](../examples/learn-minimize/scaling/big/checkpoint-check.sh)
+forced a late failure for both box and pool searches. The standalone
+caller returned status 1 without a result and left a readable private
+checkpoint in each case. The complete Makoto driver and standalone
+inspector also returned identical JSON for a new three-row search.
+The package minimizer still needs its stage in the shared driver.
 
 The [saved-search module](../toolchain/learn/big/saved.mkt) checks the
 current identity, type ranges, pool description and candidate coordinates
@@ -996,21 +1049,21 @@ inspection. The candidate checks still need to move into the session driver.
 
 ## Remaining inventory
 
-On January 1, 2027 the merged tree contained 1,045 Rust source files.
-The starting inventory was 1,236 files. The merge at `d7023caf` added
+The merged tree of January 1, 2027 had 1,045 Rust source files, and the
+starting inventory was 1,236. The working tree now has 784. The merge at `d7023caf` added
 two formal observers, `validator_nested.rs` and `validator_service.rs`,
 under `formal/lean/audit/S1`. The removals include 12 Learn radial,
 four conic, five geometry and 61 extrema files. The inline map reference
 and individual functions removed from shared files are counted separately.
-The tree also contains 44 Rust templates and fragments, including the two
-`.rs.txt` files used by the stream emitter. These counts cover tracked
-files in the merge and exclude local changes and build artifacts.
+The tree also contains 21 Rust templates and fragments, including the two
+`.rs.txt` files used by the stream emitter. These counts leave out
+build artifacts and files that Git ignores.
 
 | Directory | `.rs` | `.rs.in`, `.rs.inc`, `.rs.txt` | Callers to migrate |
 | --- | ---: | ---: | --- |
-| `crates/` | 949 | 2 | Compiler, package commands, proof tools, tests, benchmarks (including Learn flag selection) and emitters |
-| `formal/` | 60 | 42 | Lean observers, search tools and platform qualification |
-| `libraries/` | 36 | 0 | Host caller and configuration studies |
+| `crates/` | 722 | 2 | Compiler, package commands, proof tools, tests, benchmarks (including Learn flag selection) and emitters |
+| `formal/` | 30 | 19 | Lean observers, search tools and platform qualification |
+| `libraries/` | 32 | 0 | Host caller and configuration studies |
 | `examples/` | 0 | 0 | Archived policy patches and separate Kamotsu report launchers remain |
 
 Run `sh libraries/studies/host-callers/diagnostics/blake3-reference.sh target/toolchain/makoto-seed`
@@ -1392,15 +1445,20 @@ and package replay still need independent checks.
 
 The [library](learn-library-tests.md), [command](learn-command-tests.md),
 [package](learn-package-tests.md) and [equivalence](learn-equivalence-tests.md)
-maps name 464 tests, including 58 induction, five regression and 15 Core
-tests retired here. The 384 OPEN entries document missing assertions.
+maps name 464 tests, including 58 induction, nine regression, five wide,
+15 exact and 16 Core tests retired here. All 87 library tests have
+Makoto counterparts, as do 52 command and seven package tests.
+The remaining 301 OPEN entries comprise 107 command, 187 package
+and seven equivalence checks.
 The [regression study](../toolchain/learn/general/study.mkt) compares
 every coefficient at widths 1, 2, 4 and 8 across two fits. The affine
 fitter now returns no candidate on an empty training set. The Rust
 [general learner](../crates/makoto-learn/src/general.rs) still selects
 affine and shallow models and the [graph learner](../crates/makoto-learn/src/graph.rs)
-still calls `incremental_loss`. Port the deep network emission and
-overflow checks before retiring the remaining regression tests.
+still calls `incremental_loss`. The [deep network tests](../toolchain/learn/general/study.mkt)
+check the direction of every min or max comparison and exercise an extra
+weight in the last layer. Prediction and emission now both reject that
+malformed layout. The general learner still calls `regression::deep::path`.
 The counts include the Kamotsu test driver,
 23 Core tests and one writeback test from `lean_full_state.rs`.
 The [writeback check](../toolchain/learn/equivalence/check.sh) passed
@@ -1419,9 +1477,12 @@ call synchronization, costs and evidence replay before that reader can go.
 The [Lean value check](../toolchain/learn/equivalence/lean-values-check.sh)
 reads checked Core for field updates, an overflow guard and a 129-cell
 array. The [Rust printer](../crates/makoto-core/src/equivalence/lean/values.rs)
-still serves the loop layout and full-state emitter. Eight Core tests
-remain. Next, port the loop layout and check the signed mathematical
-measure and both directions of an unsigned inequality.
+still serves the loop layout and full-state emitter. The
+[byte loop generator](../toolchain/learn/equivalence/lean_countdown.mkt)
+uses checked Core for a signed countdown and both unsigned directions.
+The kernel checks progress on all 256 inputs and a common final state.
+Seven Core tests remain. Next, check paired induction for reversed
+guards, changed bounds and loops that do not progress.
 
 The paired audit reuses the same search with an external label stream.
 Run `SANITIZE=1 sh toolchain/learn/induction/labels-check.sh target/toolchain/makoto-seed`
@@ -1591,6 +1652,205 @@ two bytes with a Boolean flag. Both ordinary and sanitized runs matched
 mismatch on the first random holdout prevented publication. The full Makoto
 front end also accepted the emitted mask and nested record libraries.
 
+Run `sh toolchain/learn/wide/check.sh target/toolchain/makoto-seed` for
+[model selection](learn.md#choose-a-model-on-wide-records). The numeric
+and bit-tree fits share the same validation rows. The Rust command still
+calls `wide::search` and reports `wide::Metrics`. Next, connect the Makoto
+selector to record emission and check the two fresh panels.
+
+Run `sh toolchain/learn/exact/check.sh target/toolchain/makoto-seed` for the
+[exact library checks](learn-library-tests.md#cratesmakoto-learnsrcexacttestsrs).
+The [selector](../toolchain/learn/exact/search.mkt) scores clamped predictions
+on every row. It ranks by excess error, optional accuracy and formula size.
+A quadratic needs at least four observations. The explicit table stays out
+of automatic selection. [Refinement](../toolchain/learn/exact/refine.mkt)
+only adds complete pairs of teacher replies and records budget exhaustion.
+
+The [division routine](../toolchain/learn/exact/ratio.mkt) reuses the
+shift for the leading digits of successive Euclidean divisors. In one
+matched run of the [absolute value test](../toolchain/learn/exact/plane_tests.mkt)
+with 200 rows each at 128, 512 and 4,096 bits, user CPU time fell from
+108.10 to 1.26 seconds. Peak resident memory rose from 414 to 424 MB.
+Both builds used the same Makoto compiler, C compiler at `-O1` and
+instrumentation. The 54-line traces matched, stdout was empty and both
+processes exited successfully.
+
+Run `sh toolchain/learn/exact/command-check.sh target/toolchain/makoto-seed`
+for [request and emitter tests](learn-command-tests.md#crateskamotsusrccommandslearnexactemitrs).
+The [test program](../toolchain/learn/exact/command_test.mkt) parses a
+polynomial request, fits four observations and writes executable Makoto.
+The check compares all integers from −128 through 128 against the teacher.
+A second model shares one division helper between two branches and
+checks both signed quotients against an independent `i8` clamp. Passing
+a complete Makoto Kamotsu executable as the second argument runs the
+same source in a temporary package. The seed and sanitized checked
+builds each passed all 35 obligations under `makoto-linear/4` with an
+empty cache.
+
+Run `sh toolchain/learn/exact/examples-check.sh target/toolchain/makoto-seed /path/to/kamotsu`
+with the complete Makoto driver. The [table fitter](../toolchain/learn/exact/lex_observed.mkt)
+reserves a [deterministic fifth](../toolchain/learn/exact/lex_partition.mkt)
+of the rows for tables of eight or more observations unless the requested
+model is a lookup table. The [tests](../toolchain/learn/exact/lex_observed_tests.mkt)
+check joint scores after a failed holdout row moves into training,
+the affine prediction at `2^5000 + 1`, the suggested budget on 60 noisy
+rows, and rejection of a wrong Boolean under a large integer budget.
+The reference at `48cecfbf` predates the budget suggestions. The
+refusal checks use the checkout's messages and rerun the suggested limit.
+When the requested family yields no candidate, the fitter refuses
+without indexing an empty list.
+
+The [column emitter](../toolchain/learn/exact/lex_columns.mkt) and
+[example selector](../toolchain/learn/exact/lex_probe.mkt) reproduced
+the reference implementation and specification bytes for a two-output
+`i16` library with a Boolean input. The [ranking](../toolchain/learn/exact/lex_samples.mkt)
+keeps up to eight training rows and tries up to three additional inputs
+from the formula. The [coverage reader](../toolchain/learn/exact/lex_coverage.mkt)
+matches the package, source tree, native profile, goal order and counts.
+Both goals for each proposed line must replay. A changed example left
+one of 40 obligations open. The selector rejected that report against
+the original source, as well as missing and duplicate goals.
+
+On the unchanged library all 40 obligations replayed. The selector kept
+two positive and one negative example from 16 proposed lines. The complete
+driver replayed 31 obligations for the executable and 14 for the reduced
+library. For the separate 300-bit fixture it replayed 48 probe obligations
+for 11 candidate inputs and proved all 10 final obligations. The native
+large-integer evidence format was needed for 20 probe goals.
+
+The [execution check](../toolchain/learn/exact/lex_verify.mkt) uses the
+package interpreter to compare the released Core with clamped predictions
+for the ten mixed-input rows and the twelve large-integer rows. It rejected
+a different output type and a change in one coordinate of one row. Native
+and interpreted execution agreed on the three mixed-input examples.
+Both unreviewed local releases verified and their locked rebuilds reproduced
+Core, evidence, Ofuda and lock byte for byte. Changing one coefficient
+caused `O0701` on the regenerated postcondition. The mixed-input release
+matched the source tree and review digest in the recorded report. Ordinary
+and sanitized runs used a self-hosted seed with empty array support, as
+required by the interpreter adapter.
+
+Run `sh toolchain/learn/exact/report-check.sh target/toolchain/makoto-seed`
+for the [report writer](../toolchain/learn/exact/lex_report.mkt).
+The ordinary and sanitized builds matched the [recorded](../toolchain/learn/exact/recorded-array.txt)
+`learn.json` and terminal output at `48cecfbf` byte for byte, including
+[split digests](../toolchain/learn/exact/lex_empirical.mkt) and
+[model descriptions](../toolchain/learn/exact/lex_heads.mkt). The formatter
+test uses recorded final proof counts and package digests. The package
+check runs real proofs and verification independently.
+
+Run `sh toolchain/learn/exact/publish-check.sh SEED KAMOTSU` with a
+complete Makoto distribution. The [publication test](../toolchain/learn/exact/publish_test.mkt)
+builds two [snapshots](../toolchain/learn/exact/lex_package.mkt).
+The selected one shares the manifest and implementation with the
+proposal and replaces the specification. The test verifies a private
+unreviewed release of that version, checks the [receipt](../toolchain/learn/exact/lex_evidence.mkt)
+against its source tree, Core, review and example goals, then runs
+every input through the admitted Core. Only the checked version and
+`learn.json` enter the [output directory](../toolchain/learn/exact/lex_publish.mkt).
+The release is an extra test and confers no approval.
+
+Ordinary and sanitized runs matched the recorded report and stdout.
+The published BigInt example reproduced all four holdout rows. The
+60 noisy rows required the suggested budget of 11 and the formal
+error bound stayed null. Eleven malformed tables, a stale review pin,
+occupied destinations and a symlink into `src` all failed without
+publishing or overwriting a package.
+
+The [standalone command](../toolchain/learn/exact/lex_standalone.mkt)
+uses the package driver's coverage, proof replay and interpreter stages.
+The [installed command check](../toolchain/learn/exact/standalone-check.sh)
+covers [seven table workflows](learn-package-tests.md#crateskamotsutestslearnexactrs).
+They include two spellings of a 5,001-bit integer, a 9,001-bit clamping
+input and a named module missing from the package.
+
+All seven workflows passed with a frozen copy of the complete Makoto
+driver and its installed stages, with the evidence cache disabled.
+The same driver rejected an invalid saved search with K0603 and status 1.
+A separate private build used the same Learn entry point.
+Its manifests, sources and reports matched the prebuilt reference byte
+for byte on the mixed, clamped, two-output and 128-bit tables. With
+the evidence cache off, all three examples of the mixed library gave
+the same results in native and interpreted execution. The release was
+unreviewed. Progress messages on stderr and JSON status records differ
+from the reference. Editing an existing module still needs example
+matching by callee and the package's own policy and proof profile.
+
+The [teacher dispatch check](../toolchain/learn/training/route-check.sh)
+exercises 69 choices across checked signatures, including both integer
+width boundaries and the 16-input and 8-output layout limits. The
+[selection checks](../toolchain/learn/training/selection-check.sh)
+cover the 16-attempt limit, verification retries, native timing ties,
+warm-start improvement and the association between measurements and
+validation rows. The report test reads back the selected attempt,
+source digests, review digest and proof counts. The [target generation
+check](../toolchain/learn/training/generate-check.sh) passed with the
+numeric adapter. All 128 original and 163 generated obligations replayed
+under `makoto-linear/3`. All 42 native examples agreed with the interpreter.
+The numeric learner now uses `general_search` and `general_pool` so it can
+link with exact search and the comparison sampler in one program. The
+360 general searches kept their reference checksum after the search rename.
+
+The [training command](../toolchain/learn/training/ltrain_command.mkt)
+starts with guarded lookup. The [attempt loop](../toolchain/learn/training/ltrain_attempt.mkt)
+checks each proposed body against a fixed declaration and teacher, runs
+the proof and test stages, and retains the winning version for publication.
+The [lookup check](../toolchain/learn/training/lookup-check.sh) covers
+changed review pins, failed publication and an independent reload without
+the report. The end-to-end Makoto run is pending.
+
+Run `sh toolchain/learn/exact/teacher-check.sh SEED` to check sampling
+and interpreter calls for `--item`. The [collector](../toolchain/learn/exact/lex_collect.mkt)
+uses the [interpreter](../toolchain/learn/exact/lex_oracle.mkt) to run
+the teacher. It samples near the 64 largest distinct [constant magnitudes](../toolchain/learn/exact/lex_anchors.mkt)
+above 15 in the teacher and its callees. Failed checks in a callee
+and interpreter limits stop sampling. Run `exact/command-check.sh`
+for the [signature reader](../toolchain/learn/exact/lex_signature.mkt).
+
+The training and holdout digests matched the prebuilt reference in
+all three cases. Of 21 inputs in a bounded box, seven failed the entry
+precondition and 14 entered training. Of 11 supplied inputs, one was
+skipped, eight entered training and two were held out. For a BigInt
+identity function, `--samples 24` took 88 teacher calls including
+64 validation inputs. Moving one held row into training and repeating
+validation took just one additional call.
+
+The [adaptive fit](../toolchain/learn/exact/lex_adaptive.mkt) runs in
+the same check. At `48cecfbf`, the BigInt teacher `if x < 5 { 2 } else { 7 }`
+with 24 samples in `[-100,100]` required four [boundary queries](../toolchain/learn/exact/lex_queries.mkt)
+over two rounds. The [Makoto tests](../toolchain/learn/exact/lex_adaptive_tests.mkt)
+matched both ordered row digests, 91 calls, 27 training rows and 64
+holdout rows. With zero probes or one probe, one counterexample moved
+into training. Both runs matched 114 calls and the new pair of digests.
+Only the one-probe run exhausted a boundary search. The constant model
+refused the requested zero error and suggested three after a new fit.
+An exhaustive remainder test checks every integer from −10 through 10.
+
+For supplied rows, the Makoto fit excludes any point promoted by a probe
+from independent validation. The legacy loop only prunes that pool after
+a failed validation. Retries keep the teacher cache and reset the partition
+and probe allowance.
+
+The [oracle](../toolchain/learn/exact/lex_oracle.mkt) takes limits on
+scalar coordinates after records and arrays unfold. Ordinary exact fits
+pass 16 inputs and eight outputs. Wide warm starts use `start_wide`
+with 32 inputs and two outputs. The [seed-9 tests](../toolchain/learn/exact/lex_oracle_tests.mkt)
+returned both words of the last `U256` for every arity from 8 through 16.
+They also checked the largest `u128` and rejected a 33rd input word or a
+third output word. The ordinary fit still rejected a ninth `U256`.
+
+A frozen [warm-start test driver](../toolchain/learn/warm_command/lwarm_test.mkt)
+built with seed-9 fitted copies of [the U256 search](../examples/learn-warm-start-u256)
+with 8, 9 and 16 parameters. The reference compiler replayed 988 obligations
+per input package. The driver recovered the constant target with high word
+1 and low word 5 and rejected 17 parameters with `K0603`. These checks
+cover fitting. The emitted predictors still need package proof and replay.
+
+Next, connect the teacher fit to `--item` generation, proof and publication.
+The Rust [exploration loop](../crates/kamotsu/src/commands/learn/exact/explore.rs)
+still has live callers in [the command](../crates/kamotsu/src/commands/learn/exact/mod.rs)
+and [warm starts](../crates/kamotsu/src/commands/learn/exact/warm.rs).
+
 The [wide record command](../crates/kamotsu/src/commands/learn/bit_tree.rs)
 and [predictor dispatcher](../crates/makoto-learn/src/wide.rs) still
 use the Rust [memory](../crates/makoto-learn/src/memory.rs),
@@ -1612,8 +1872,8 @@ Run `sh toolchain/learn/identity/check.sh target/toolchain`. Both compilers
 matched all 11 [reviewed pins](../libraries/studies/host-callers/contracts/models.tsv)
 present in the Norito fixture. The [model writer](../toolchain/learn/identity/src/graph.mkt)
 includes untaken branches and remaps reachable declarations and loans.
-Reviewing an already checked image cannot replace the [source inspector](../libraries/studies/host-callers/contracts/models.rs),
-which still loads complete source exports. The [production model](../crates/makoto-core/src/contract_model.rs)
+Reviewing an already checked image cannot replace the [source inspector](../libraries/studies/host-callers/contracts/models.sh),
+which loads complete source exports. The [production model](../crates/makoto-core/src/contract_model.rs)
 also serves proof callers. Next, lower optional payloads and bit operations,
 then match interpreter diagnostics and data-dependent costs on all three panels.
 The [ranking comparison](../examples/learn-general/induction_ranking.py)
@@ -1670,9 +1930,9 @@ still calls `Predicate::fit` for its byte-tree fallback. The graph and
 tree commands also use callback fits.
 
 Five sequence test files, three embedded test modules and two standalone
-emitter tests have moved to Makoto. The Learn inventory now has 79 Rust files in
+emitter tests have moved to Makoto. The Learn inventory now has 78 Rust files in
 `crates/makoto-learn`, 100 under `crates/kamotsu/src/commands/learn`
-and 28 under `crates/kamotsu/tests/learn`, for 207 in total. This count excludes the
+and 28 under `crates/kamotsu/tests/learn`, for 206 in total. This count excludes the
 top-level Kamotsu test driver and the separate Core equivalence engine.
 The [decoder](../toolchain/learn/sequence/decoder.mkt)
 now handles direct prediction from a context. The [handoff emitter](../crates/kamotsu/src/commands/learn/sequence/handoff.rs)
@@ -1922,39 +2182,49 @@ done | awk -F/ '
 
 ## Snapshot and general toolchain ports
 
-**The packed seed matches the current compiler sources.** The
-[qualification](../toolchain/seed.qualification) covers their input,
-`d91738fb…`. On macOS the [packed seed](../toolchain/seed.c.gz)
-regenerated its own C from the [compiler sources](../toolchain/src), and
-two further generations had identical C and executable bytes.
+**The packed seed matches the compiler sources of this checkout.** The
+[qualification](../toolchain/seed.qualification) names their input. No
+run of the complete bootstrap or of the standalone kit is recorded for
+these sources yet. Changing the compiler sources again needs a new seed
+from `--seed PATH` and new proofs, together with the pins of the package
+driver, the validation frontend, the verifier and the
+[derived compilers](../toolchain/maintainer/README.md).
 
-- This covers `sh toolchain/bootstrap.sh --snapshot` up to its generation
-  comparison. No run of the complete bootstrap or the standalone kit is
-  recorded for these sources yet.
-- The patched compilers under [`maintainer`](../toolchain/maintainer/README.md)
-  start from the same input.
-- Changing the compiler sources again needs a new seed from `--seed PATH`
-  and proofs for the new input. `--qualify` and `--from-kamotsu` get those
-  proofs from the Rust `kamotsu`, so they need the Makoto proof search
-  and verifier first. Don't edit either pin to get past the comparison.
+**`kamotsu` and `makotoc` run from Makoto.** One program holds the front
+end, the commands and the driver. It starts eight others for proofs, C,
+Metal, interpretation, native tests, lints and comparisons of versions,
+and refuses each one that its own build did not make.
+[`toolchain/driver/build.sh`](../toolchain/driver/build.sh) builds them
+with the seed. **The crates stay until `kamotsu learn` is complete in
+Makoto**, because the learner still links them. Their own tests are gone
+except those of the learner, the proof rules and the older signed Norito
+revision. The scripts and the test workflow call the Makoto programs.
+The packaging workflow and its script change with the last crate.
 
-These parts of the general toolchain are being ported. **None of them has
-retired a Rust file yet**, because `kamotsu` and `makotoc` still link the
-crates they replace.
+[`check-tools.sh`](../toolchain/check-tools.sh) runs the checks of the
+parts by name. [`commands/check.sh`](../toolchain/commands/check.sh) and
+[`package-tests/check.sh`](../toolchain/package-tests/check.sh) compare
+the finished program with transcripts of the Rust one.
 
-| Rust | Makoto | State |
+| Rust | Makoto | State on January 1, 2027 |
 | --- | --- | --- |
-| `makoto-syntax`, diagnostics of `makoto-base` | [Lexer, parser, formatter](../toolchain/syntax), [diagnostics](../toolchain/base) | Ported. `toolchain/syntax/check.sh` passes on macOS |
-| `makoto-front` | [Front end](../toolchain/front) | Item and type foundation done, with 44 cases in `check.sh`. Function bodies, specifications and proofs are in progress |
-| `makoto-validate`, `makoto-interp`, `makoto-cgen` | [Validator](../toolchain/validate), [interpreter](../toolchain/interp), [C emitter](../toolchain/cgen) | In progress |
-| `ukehi`, `kamotsu` native proofs | [Obligations](../toolchain/obligations), [proof checker](../toolchain/nativeproof), [proof search](../toolchain/nativesearch) | In progress. The search for version 3 evidence passes its unit tests. Its comparison with 317 archived certificates is running. The version 4 strategies and proof trees are missing |
-| `ofuda` and `kamotsu` review, release and verification | [Certificates and policy](../toolchain/certify), [releases](../toolchain/release) | In progress |
-| `kamotsu` sources, registry, bundles, `plan`, `why`, `new`, `update`, `fmt` | [Sources](../toolchain/sources), [commands](../toolchain/commands) | Written. Source locks and registry indexes matched the Rust output before the last change and need a new comparison |
-| `kamotsu generate` and its `wasmi` dependency | [Wasm interpreter](../toolchain/wasm) and [command](../toolchain/commands/cmd_generate.mkt) | Interpreter written, command not yet built. `plan` and the package graph still call the Rust [generator](../crates/kamotsu/src/generator/mod.rs) |
-| Native build recipes of `makoto-cgen` | [Recipes](../toolchain/recipe) | On macOS the recipes for safe code have the same identity as the Rust ones, and four programs built with them are byte for byte the same. `toolchain/recipe/check.sh` covers refusals too. With TLS, the C files, the OpenSSL headers and both libraries have the recorded digests. The recipe for cryptography alone builds, and no reference recorded it. The Linux recipe has not run on Linux, and the Windows recipe is in progress |
-| `kamotsu` witness cache, Lean part of `prove.rs` | [Proof store and driver](../toolchain/prove) | `toolchain/prove/check.sh` passes for the store, with several processes at once. The unit tests of the Lean driver pass, and it has not run against the pinned Lean yet. Neither is connected to a command |
-| `saniwa` | [Lean backend](../toolchain/lean) | All unit tests pass, with watchdogs and the worker protocol. With the pinned Lean it computed the recorded base and goal digests of the `codec` release, and accepted its 52 stored objects with the recorded axioms. Exchanged, changed and cut objects were refused. `toolchain/lean/check.sh` has not finished a complete run |
-| `makotoc emit-c --inline-rust` | Not ported, by the [repository rules](../AGENTS.md) | No caller is left outside the compiler crates and their tests. Delete it with `makoto-cgen`, together with its paragraphs in the [toolchain chapter](../kotowari/05-toolchain.md) |
+| `makoto-syntax`, `makoto-base`, `harae` | [Lexer, parser, formatter](../toolchain/syntax), [diagnostics](../toolchain/base), [linter](../toolchain/lint) | Compared. The checks pass on macOS |
+| `makoto-front` | [Front end](../toolchain/front) | Written for both language versions. The comparison of the last cases is running |
+| `makoto-core`, `makoto-validate`, `makoto-interp` | [Core](../toolchain/core), [reader](../toolchain/image), [validator](../toolchain/validate), [interpreter](../toolchain/interp) | The complete checks passed with the interpreter of January 1, which has no limit on nested values any more. The validator still stops at 256 nested map keys and 1,024 nested types |
+| `makoto-cgen` | [C and Metal emitters](../toolchain/cgen), [recipes](../toolchain/recipe) | On macOS the recipes and the programs built with them are byte for byte those of the Rust compiler, and changed tools, headers and libraries are refused. The Linux recipe has not run on Linux and the Windows recipe has not run on Windows |
+| `ukehi`, native proofs of `kamotsu` | [Obligations](../toolchain/obligations), [checker](../toolchain/nativeproof), [search](../toolchain/nativesearch), [proof stage](../toolchain/prove) | The proof stage finds the archived evidence of all seven acceptance packages byte for byte and replays it. Changed, exchanged and missing objects leave exactly their own goals open. A complete run over the pinned Norito proves all 2,804 goals. Compared by ID with the reference, no goal digest, result or strategy differs |
+| `saniwa`, Lean part of `prove.rs` | [Lean backend](../toolchain/lean) | With the pinned Lean 4.30.0 it accepts the stored evidence and refuses exchanged, changed and cut objects. All 16 parts of `toolchain/lean/check.sh` passed in one run, with producers, budgets, watchdogs and the worker protocol. The host waited up to 1,800 seconds for a producer because the machine was busy (`SANIWA_PRODUCER_SECONDS`). The run is repeated with the final modules |
+| `ofuda` and `kamotsu` review, release, verification | [Certificates and policy](../toolchain/certify), [releases](../toolchain/release) | All seven acceptance packages and the five of Makoto 0.2 are released, verified and rebuilt from their lock byte for byte. Each obligation has the same ID and result as in the reference. A changed program byte and a changed goal digest are refused. Each difference from a Rust release comes from the digest of the toolchain itself, and the programs are equal |
+| `kamotsu` sources, registry, bundles, workspaces, updates, `compat` | [Sources](../toolchain/sources), [commands](../toolchain/commands), [comparison of versions](../toolchain/driver/dr_compat.mkt) | All commands are connected. `compat` gives the reference's answer and certificate for 98 pairs of packages. The transcripts of the other commands are being compared |
+| `kamotsu generate` and its `wasmi` dependency | [Wasm interpreter](../toolchain/wasm) | The checks pass on macOS |
+| Native tests of `kamotsu test` | [Test harness](../toolchain/harness) | All 32 suites produce the same C. Native runs of four packages, among them runs with the address and thread sanitizers, give the lines and the status of the reference. The other packages are running |
+| `kamotsu learn`, `makoto-learn` | [Learn](../toolchain/learn) | `learn --inspect` is connected. See [the Learn inventory](#remaining-inventory) for the other modes |
+| `makotoc emit-c --inline-rust` | Not ported, by the [repository rules](../AGENTS.md) | No caller is left outside the compiler crates. Its paragraphs in the specification are removed |
+| `scripts/package-toolchain.py` | [Packager](../toolchain/package.sh) | A package of finished programs passes the [installer tests](../site/tests/test_install.py), with `new`, `run`, `audit`, `explain` and the two rejected programs. A package built from the source archive is still missing |
+
+The [decision log](../kotowari/DECISIONS.md) records two decisions that
+go with this change. The toolchain emits no Rust (D-219), and conformance
+is judged by the Makoto toolchain (D-220).
 
 ## Next ports and completion criteria
 
@@ -2012,7 +2282,7 @@ per-goal proof controls can be reproduced from the checked program.
    encoders still serve the [numeric learner](../crates/kamotsu/src/commands/learn/numeric.rs),
    [structured graphs](../crates/kamotsu/src/commands/learn/structured/graph.rs)
    and minimization. The [static readout](../toolchain/learn/dynamic/readout.mkt)
-   uses [ordered search](../toolchain/learn/general/search.mkt) and emits
+   uses [ordered search](../toolchain/learn/general/general_search.mkt) and emits
    only selected reductions. Next, check the original and staged packages
    under their declared proof profiles and independently replay their
    evidence before moving the zero-assumption assertion in
@@ -2047,13 +2317,11 @@ per-goal proof controls can be reproduced from the checked program.
 2. Retire standalone example drivers, service comparisons and host studies.
    Keep independent oracles for results, errors and wire formats. Replace
    each caller and remove its build inputs with the corresponding port.
-   Next, expose per-run specification counts under the default interpreter
-   limits for the [configuration diagnostic](../libraries/studies/configuration/diagnostics.rs).
-   Require 227 cases and 139,756 held checks for `toml`, and 250 cases
-   and 146,625 held checks for `iroha_config_base`. Reject failed, unknown
-   or ill-defined checks and unexplored ghost branches. Keep the
-   [launcher](../libraries/studies/configuration/diagnostics.sh) until
-   the self-hosted runner can check each executed test and example.
+   The [configuration diagnostic](../libraries/studies/configuration/diagnostics.sh)
+   runs in the Makoto interpreter under its default limits. It requires
+   227 cases and 139,756 held checks for `toml`, and 250 cases and 146,625
+   held checks for `iroha_config_base`, and rejects failed, unknown or
+   ill-defined checks and unexplored ghost branches.
 3. Move remaining compiler and package callers to the [compiler](../toolchain/src/compiler.mkt)
    and [package driver](../toolchain/tools/package.mkt). Check diagnostics,
    artifacts, platform behavior and locked rebuilds before removing crates.

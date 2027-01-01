@@ -244,7 +244,7 @@ def _run_map(compiler, package, item, inputs, reference, out, work, rounds, reps
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
-    parser.add_argument("--compiler", default=HERE.parents[1] / "target/release/makotoc")
+    parser.add_argument("--compiler", default=HERE.parents[1] / "target/makoto/bin/makotoc")
     parser.add_argument("--item", required=True)
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--reference", type=Path, required=True)

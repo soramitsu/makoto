@@ -75,7 +75,7 @@ def extract(trial, package):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trial", type=Path, help="an export containing iroha_config and its dependencies")
-    parser.add_argument("--kamotsu", type=Path, default=LIBRARIES.parent / "target/release/kamotsu")
+    parser.add_argument("--kamotsu", type=Path, default=LIBRARIES.parent / "target/makoto/bin/kamotsu")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="network-id-") as tmp:
         work = Path(tmp).resolve()

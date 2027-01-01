@@ -179,8 +179,9 @@ if a program accepted by the checker reaches `invalid`, if a well-formed run
 differs from Rust in value, fault, site or step count, or if a box is lost or
 repeated.
 
-* The 97 programs of `data_full.rs`: Lean accepts the 72 that Rust accepts. Of
-  the 25 that Rust refuses, Lean refuses 21 and cannot decode 4.
+* The 97 programs of [data_full](data_full.md): Lean accepts the 72 that the
+  validator accepts. Of the 25 that it refuses, Lean refuses 21 and cannot
+  decode 4.
 * Twenty-one directed programs for joins, drops of parts, refills, loop heads
   and equal indices.
 * 1152 functions from a seeded generator with nested branches, switches with

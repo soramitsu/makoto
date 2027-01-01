@@ -87,7 +87,7 @@ The client policy explicitly allows `alloc`, `net`, `rand` and `time`.
 
 ```sh
 study=libraries/studies/host-callers
-cp target/release/kamotsu "$work/kamotsu"
+cp -R target/makoto "$work/compiler"
 mkdir "$work/home"
 python3 -B "$study/diagnostics/check.py" --modular-contracts --require-complete \
     "$work/iroha_config" "$work/iroha" "$work/iroha_p2p"
@@ -102,17 +102,17 @@ do
         export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work/home"
         unset ELAN_HOME LEAN_PATH LEAN_SRC_PATH LEAN_SYSROOT ELAN_TOOLCHAIN
         export KAMOTSU_EVIDENCE_CACHE="$work/cache-$name"
-        "$work/kamotsu" --package "$pkg" build --release --unreviewed
-        "$work/kamotsu" --package "$pkg" verify --unreviewed \
+        "$work/compiler/bin/kamotsu" --package "$pkg" build --release --unreviewed
+        "$work/compiler/bin/kamotsu" --package "$pkg" verify --unreviewed \
             --policy "$policy" "$artifact.ofuda" "$artifact"
         cp "$pkg/Kamotsu.lock" "$work/$name.lock"
         mv "$pkg/target" "$work/$name-first"
-        "$work/kamotsu" --package "$pkg" build --release --locked --unreviewed
+        "$work/compiler/bin/kamotsu" --package "$pkg" build --release --locked --unreviewed
         cmp "$work/$name.lock" "$pkg/Kamotsu.lock"
         diff -qr "$work/$name-first/release/" "$pkg/target/release/"
-        "$work/kamotsu" --package "$pkg" verify --unreviewed \
+        "$work/compiler/bin/kamotsu" --package "$pkg" verify --unreviewed \
             --policy "$policy" "$artifact.ofuda" "$artifact"
-        "$work/kamotsu" --package "$pkg" check
+        "$work/compiler/bin/kamotsu" --package "$pkg" check
     )
     python3 -B "$study/contracts/receipt.py" "$work/$name" \
         "$pkg/target/release" "$pkg/Kamotsu.lock"
@@ -133,12 +133,13 @@ the Makoto workspace root, run
 
 ```sh
 set -eu
-cargo build --release --locked --offline -p kamotsu
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 work=$(mktemp -d)
 for name in iroha iroha_config iroha_p2p
 do
     python3 -B libraries/studies/host-callers/export.py "$name" "$work/$name"
-    KAMOTSU_EVIDENCE_CACHE=off target/release/kamotsu --package "$work/$name/$name" \
+    KAMOTSU_EVIDENCE_CACHE=off target/makoto/bin/kamotsu --package "$work/$name/$name" \
         proof-coverage --report "$work/$name/coverage.json"
     python3 -B libraries/studies/host-callers/report.py "$work/$name" --require-complete
 done
@@ -375,7 +376,7 @@ mutations in a disposable copy of the client.
 ```sh
 study=libraries/studies/host-callers/diagnostics
 python3 -B "$study/check.py" --consensus-regressions "$work/iroha" "$work/iroha_p2p"
-python3 -B "$study/controls.py" --consensus --kamotsu target/release/kamotsu "$work/iroha"
+python3 -B "$study/controls.py" --consensus --kamotsu target/makoto/bin/kamotsu "$work/iroha"
 ```
 
 The full trial gate includes each original test assertion and each
@@ -393,7 +394,7 @@ with their original tests, run
 
 ```sh
 python3 -B libraries/studies/host-callers/check_records.py "$work/iroha" \
-    --kamotsu target/release/kamotsu --controls --sanitize
+    --kamotsu target/makoto/bin/kamotsu --controls --sanitize
 ```
 
 Omit `--sanitize` outside Apple ARM64. Omit `"$work/iroha"` to run directly
@@ -431,10 +432,9 @@ The same procedure works with a peer export.
 ## Arithmetic checks
 
 From the workspace root, with the pinned `iroha_primitives`, `num_bigint`
-and `norito` repositories available, run
+and `norito` repositories available, build the toolchain as [above](#reproduce-the-trials) and run
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc
 python3 -B libraries/studies/host-callers/writers/check.py
 python3 -B libraries/studies/host-callers/rs16/check.py --controls
 ```
@@ -461,7 +461,7 @@ from pinned Git revisions.
 
 ```sh
 python3 -B libraries/studies/host-callers/check_primitives.py \
-    --kamotsu target/release/kamotsu "$work/iroha_config"
+    --kamotsu target/makoto/bin/kamotsu "$work/iroha_config"
 ```
 
 The [runtime probe](check_primitives.py) verifies the source digest of
@@ -493,8 +493,8 @@ Two further probes check Quantity and numeric frames with every contract enabled
 
 ```sh
 study=libraries/studies/host-callers/diagnostics
-python3 -B "$study/decimal.py" "$work/iroha_config" --kamotsu target/release/kamotsu
-python3 -B "$study/signed_residue.py" "$work/iroha_config" --kamotsu target/release/kamotsu
+python3 -B "$study/decimal.py" "$work/iroha_config" --kamotsu target/makoto/bin/kamotsu
+python3 -B "$study/signed_residue.py" "$work/iroha_config" --kamotsu target/makoto/bin/kamotsu
 python3 -B "$study/quantity.py" "$work/iroha_config"
 python3 -B "$study/numeric_frame.py" "$work/iroha_config"
 ```
@@ -555,7 +555,7 @@ After the configuration export, run the [operator comparison](operator/).
 
 ```sh
 python3 -B libraries/studies/host-callers/operator/check.py \
-    --kamotsu target/release/kamotsu "$work/iroha_config"
+    --kamotsu target/makoto/bin/kamotsu "$work/iroha_config"
 ```
 
 It checks 545 overlays across 525 scenarios and exercises all six
@@ -616,7 +616,8 @@ identifies the new one. A `closed_test` receipt establishes all visits in
 the specific linked implementation. It gives no proof for a replacement
 implementation that merely satisfies the same contracts.
 
-Run from the workspace root using one frozen build. This sequence measures
+Run from the workspace root using one frozen build of the toolchain, made as
+[above](#reproduce-the-trials). This sequence measures
 coverage without a cache, requires every goal and example to pass, then
 qualifies local unreviewed releases. Each verifier reads the complete
 source closure and the serialized evidence. Use the same compiler for the
@@ -624,10 +625,9 @@ entire sequence, even if the checkout changes.
 
 ```sh
 set -eu
-cargo build --release --locked --offline -p kamotsu
 study="$PWD/libraries/studies/host-callers"
 work=$(mktemp -d)
-cp target/release/kamotsu "$work/kamotsu"
+cp -R target/makoto "$work/compiler"
 mkdir "$work/home"
 for name in iroha iroha_p2p iroha_config
 do
@@ -635,7 +635,7 @@ do
     (
         export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work/home"
         export KAMOTSU_EVIDENCE_CACHE=off
-        "$work/kamotsu" --package "$work/$name/$name" proof-coverage \
+        "$work/compiler/bin/kamotsu" --package "$work/$name/$name" proof-coverage \
             --report "$work/$name/coverage.json"
     )
     python3 -B "$study/report.py" --closed-tests --require-complete "$work/$name"
@@ -653,15 +653,15 @@ do
     (
         export PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$work/home"
         export KAMOTSU_EVIDENCE_CACHE="$work/cache-$name"
-        "$work/kamotsu" --package "$pkg" build --release --unreviewed
-        "$work/kamotsu" --package "$pkg" verify --unreviewed \
+        "$work/compiler/bin/kamotsu" --package "$pkg" build --release --unreviewed
+        "$work/compiler/bin/kamotsu" --package "$pkg" verify --unreviewed \
             --policy "$policy" "$artifact.ofuda" "$artifact"
         cp "$pkg/Kamotsu.lock" "$work/$name.lock"
         mv "$pkg/target" "$work/$name-first"
-        "$work/kamotsu" --package "$pkg" build --release --locked --unreviewed
+        "$work/compiler/bin/kamotsu" --package "$pkg" build --release --locked --unreviewed
         cmp "$work/$name.lock" "$pkg/Kamotsu.lock"
         diff -qr "$work/$name-first/release/" "$pkg/target/release/"
-        "$work/kamotsu" --package "$pkg" verify --unreviewed \
+        "$work/compiler/bin/kamotsu" --package "$pkg" verify --unreviewed \
             --policy "$policy" "$artifact.ofuda" "$artifact"
     )
     bash formal/lean/audit/NativeProof/closed_test_receipt.sh \

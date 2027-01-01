@@ -211,7 +211,11 @@ pub const REF_CELLS: usize = 10;
 
 // The definition that a source item declares. A function has two items when
 // its contract is in the specification file.
-struct Owners { files: Vec<usize>, places: Vec<usize>, defs: Vec<usize> }
+struct Owners { files: Vec<usize>, places: Vec<usize>, defs: Vec<usize>, slots: Vec<usize> }
+
+fn empty_owners() -> Owners {
+    Owners { files: vec_new(), places: vec_new(), defs: vec_new(), slots: vec_new() }
+}
 
 fn owner(o: &mut Owners, e: &Env, item: usize, d: usize) uses alloc {
     let s = syn_ast::span(&e.tree, item);
@@ -222,7 +226,7 @@ fn owner(o: &mut Owners, e: &Env, item: usize, d: usize) uses alloc {
 fn item_of(e: &Env, src: usize) -> usize { h(&e, src, fr_state::SRC_ITEM) }
 
 fn owners(e: &Env) -> Owners uses alloc {
-    let mut o = Owners { files: vec_new(), places: vec_new(), defs: vec_new() };
+    let mut o = empty_owners();
     let mut i = 0usize;
     while i < e.fn_count {
         let f = e.fns[i];
@@ -250,19 +254,77 @@ fn owners(e: &Env) -> Owners uses alloc {
     while i < e.const_fns.len() { owner(&mut o, &e, item_of(&e, e.const_fns[i]), def(fr_state::DEF_CONST_FN, i)); i += 1; }
     i = 0;
     while i < e.traits.len() { owner(&mut o, &e, item_of(&e, h(&e, e.traits[i], fr_state::TRAIT_SRC)), def(fr_state::DEF_TRAIT, i)); i += 1; }
+    index_owners(&mut o);
     o
 }
 
-// The definition of the item at a place, or 0. A type and the function that
-// a derive made for it can share a place, and the last one counts.
+// Slots hold row numbers plus one. Probe to an exact match or an empty slot.
+fn owner_slot(o: &Owners, file: usize, place: usize) -> usize {
+    let key = (place as u64) ^ ((file as u64) *% 11400714819323198485);
+    let hash = (key ^ (key >> 29)) *% 13787848793156543929;
+    let n = o.slots.len();
+    let mut at = ((hash ^ (hash >> 32)) as usize) % n;
+    while o.slots[at] != 0 {
+        let i = o.slots[at] - 1;
+        if o.places[i] == place && o.files[i] == file { return at; }
+        at = if at + 1 == n { 0usize } else { at + 1 };
+    }
+    at
+}
+
+// Build once, at most half full. Replacing a matching row in source collection
+// order lets a type take precedence over a derived function at the same place.
+fn index_owners(o: &mut Owners) uses alloc {
+    let n = o.places.len() * 2;
+    if n == 0 { return; }
+    let room = vec_try_reserve(&mut o.slots, n);
+    if !room { return; }
+    while o.slots.len() < n { vec_push(&mut o.slots, 0); }
+    for i in 0usize..o.places.len() {
+        let at = owner_slot(&o, o.files[i], o.places[i]);
+        o.slots[at] = i + 1;
+    }
+}
+
+// The definition of the item at a place, or 0.
 fn owner_at(o: &Owners, file: usize, lo: usize, hi: usize) -> usize {
     let place = syn_ast::pack(hi, lo);
-    let mut i = o.places.len();
-    while i > 0 {
-        i -= 1;
-        if o.places[i] == place && o.files[i] == file { return o.defs[i]; }
+    // The index is optional. A failed reservation leaves the original rows.
+    if o.slots.len() == 0 {
+        let mut i = o.places.len();
+        while i > 0 {
+            i -= 1;
+            if o.places[i] == place && o.files[i] == file { return o.defs[i]; }
+        }
+        return 0;
     }
-    0
+    let row = o.slots[owner_slot(&o, file, place)];
+    if row == 0 { 0 } else { o.defs[row - 1] }
+}
+
+#[test]
+fn last_owner_of_an_exact_span() uses alloc {
+    let mut o = empty_owners();
+    assert owner_at(&o, 0, 0, 0) == 0;
+    for i in 0usize..8192 {
+        cell(&mut o.files, i % 2);
+        cell(&mut o.places, syn_ast::pack(4294967295, 2147483648 + i / 2));
+        cell(&mut o.defs, def(fr_state::DEF_FN, i));
+    }
+    cell(&mut o.files, 0);
+    cell(&mut o.places, syn_ast::pack(4294967295, 2147483648));
+    cell(&mut o.defs, def(fr_state::DEF_TYPE, 0));
+    assert owner_at(&o, 0, 2147483648, 4294967295) == def(fr_state::DEF_TYPE, 0);
+    assert owner_at(&o, 1, 2147483648, 4294967295) == def(fr_state::DEF_FN, 1);
+    assert owner_at(&o, 2, 2147483648, 4294967295) == 0;
+    index_owners(&mut o);
+    assert owner_at(&o, 0, 2147483648, 4294967295) == def(fr_state::DEF_TYPE, 0);
+    for i in 1usize..8192 {
+        let lo = 2147483648usize + i / 2;
+        assert owner_at(&o, i % 2, lo, 4294967295) == def(fr_state::DEF_FN, i);
+        assert owner_at(&o, i % 2, lo, 4294967294) == 0;
+        assert owner_at(&o, 2, lo, 4294967295) == 0;
+    }
 }
 
 fn contains(outer: diag::Span, lo: usize, hi: usize) -> bool { outer.lo <= lo && hi <= outer.hi }

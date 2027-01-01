@@ -19,6 +19,20 @@ benchmark() {
     "$python" -OB "$bench/$file.py" "$@"
 }
 
+# Copy the two commands into a new directory. The Makoto programs start
+# their helpers from ../libexec/makoto, and a recorded older pair has none.
+# The digests of the two commands bind the helpers too: kamotsu holds the
+# SHA-256 digest of each one and refuses any other, and makotoc starts only
+# the kamotsu beside it.
+copy_tools() {
+    mkdir "$2"
+    cp "$1/kamotsu" "$1/makotoc" "$2/"
+    if [[ -d $1/../libexec/makoto ]]; then
+        mkdir "$2/../libexec"
+        cp -R "$1/../libexec/makoto" "$2/../libexec/"
+    fi
+}
+
 study() { "$checks" "count-$1" "$here" "$archive" "$work"; }
 
 # Reject a symlink or special file before editing any private copy.
@@ -72,7 +86,7 @@ count_generate() {
     "$checks" parts "$caller" >"$caller/addresses"
     read -r base wrapper panic <"$caller/addresses"
     depth=$("$timed" frame "$work/body")
-    [[ $depth == 128 ]]
+    [[ $depth == 128 ]] || { echo "expected a frame of 128 bytes, found $depth" >&2; exit 1; }
     "$timed" lift "$caller/body" "$base" "$wrapper" "$panic" "$here/Timed.lean.in" "$depth" >"$work/driver"
     "$checks" count-generate "$here" "$parent" "$work" >"$work/generated"
     "$schedule" driver "$work/timed" "$work/start" "$here/Wrapper.lean.in" "$work/guard" \

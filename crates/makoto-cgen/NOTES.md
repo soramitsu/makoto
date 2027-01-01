@@ -141,7 +141,7 @@ schedule arrays, 16–64 rounds and a multiple of four. A failed check
 continues through the original Makoto body before any writes. Checked
 emission and unsupported hosts retain that body too.
 
-The [regression tests](../kamotsu/tests/sha256_block.rs) compare every
+The [regression tests](../../toolchain/package-tests/c-sha.sh) compare every
 permitted count with the portable result, check untouched schedule tails,
 exercise alias guards and reject mutations to the recognized algorithm.
 

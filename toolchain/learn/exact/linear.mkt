@@ -1,0 +1,141 @@
+// Fraction-free elimination for interpolation and minimax bases.
+pub fn exact(numerator: BigInt, denominator: BigInt) -> Option<BigInt> {
+    if denominator == 0 { return None; }
+    if denominator == 1 { return Some(numerator); }
+    if denominator == -1 { return Some(-numerator); }
+    let q = quotient::divide(numerator,denominator);
+    if q*denominator != numerator { return None; }
+    Some(q)
+}
+
+fn copy(input: &[BigInt]) -> Option<Vec<BigInt>> uses alloc {
+    let mut out: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut out,input.len()) { return None; }
+    for i in 0usize..input.len() { vec_push(&mut out,input[i]); }
+    Some(out)
+}
+
+fn swap_rows(rows: &mut [BigInt], width: usize, i: usize, k: usize) {
+    for j in 0usize..width {
+        let temp = rows[i*width+j];
+        rows[i*width+j] = rows[k*width+j];
+        rows[k*width+j] = temp;
+    }
+}
+
+// Solve matrix * values = rhs * |det(matrix)|. Both inputs are row-major
+// with n rows. Each right-hand side is one column of rhs and of values.
+// The output vector must start empty. Publish it only after every pivot succeeds.
+pub fn solve(matrix: &[BigInt], rhs: &[BigInt], n: usize,
+             out: &mut Vec<BigInt>) -> Option<BigInt> uses alloc {
+    if out.len() != 0 { return None; }
+    if n == 0 || matrix.len()/n != n || matrix.len()%n != 0
+        || rhs.len() == 0 || rhs.len()%n != 0 { return None; }
+    let width = rhs.len()/n;
+    let mut a = copy(&matrix)?;
+    let mut b = copy(&rhs)?;
+    let mut previous = 1BigInt;
+    for k in 0usize..n {
+        // A basis can have a zero diagonal. Pivot on the shortest
+        // nonzero entry of this column, keeping the variables in order.
+        let mut row = n;
+        let mut shortest = usize::MAX;
+        for i in k..n {
+            let bits = domain::bits(a[i*n+k]);
+            if bits > 0 && bits < shortest {
+                row = i;
+                shortest = bits;
+            }
+        }
+        if row == n { return None; }
+        if row != k {
+            swap_rows(&mut a,n,row,k);
+            swap_rows(&mut b,width,row,k);
+        }
+        let pivot = a[k*n+k];
+        for i in 0usize..n {
+            if i == k { continue; }
+            let factor = a[i*n+k];
+            // No later pivot needs the eliminated columns.
+            // Update both above and below the pivot so every row of the
+            // result has the same denominator, even when factor is zero.
+            for j in k+1..n {
+                let diff = a[i*n+j]*pivot-factor*a[k*n+j];
+                let value = exact(diff,previous)?;
+                a[i*n+j] = value;
+            }
+            for j in 0usize..width {
+                let diff = b[i*width+j]*pivot-factor*b[k*width+j];
+                let value = exact(diff,previous)?;
+                b[i*width+j] = value;
+            }
+        }
+        previous = pivot;
+    }
+    if previous < 0 {
+        previous = -previous;
+        for i in 0usize..b.len() { b[i] = -b[i]; }
+    }
+    if !vec_try_reserve(&mut out,b.len()) { return None; }
+    for j in 0usize..b.len() { vec_push(&mut out,b[j]); }
+    Some(previous)
+}
+
+// Check the original equations independently, including column order and
+// the exact magnitude of the determinant.
+fn check_solution(a: &[BigInt], rhs: &[BigInt], n: usize, det: BigInt) -> Option<()> uses alloc {
+    let mut x: Vec<BigInt> = vec_new();
+    let divisor = solve(&a,&rhs,n,&mut x)?;
+    let width = rhs.len()/n;
+    assert divisor == det && x.len() == rhs.len();
+    for i in 0usize..n {
+        for j in 0usize..width {
+            let mut total = 0BigInt;
+            for k in 0usize..n { total += a[i*n+k]*x[k*width+j]; }
+            assert total == rhs[i*width+j]*det;
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn inverse_with_zero_diagonal_and_row_swaps() uses alloc {
+    let a: [BigInt;9] = [0,2,1, 0,0,-3, 5,1,0];
+    let identity: [BigInt;9] = [1,0,0, 0,1,0, 0,0,1];
+    assert check_solution(&a,&identity,3,30) == Some(());
+}
+
+#[test]
+fn multiple_right_hand_sides_and_wide_pivots() uses alloc {
+    let big = (1BigInt << 4096)+1;
+    let a: [BigInt;9] = [big,1,0, 0,3,2, 0,0,-5];
+    let rhs: [BigInt;6] = [1,-big, 7,0, -2,big+1];
+    assert check_solution(&a,&rhs,3,big*15) == Some(());
+    let scalar: [BigInt;1] = [-17];
+    let first: [BigInt;3] = [1,-big,7];
+    assert check_solution(&scalar,&first,1,17) == Some(());
+    assert check_solution(&a,&first,3,big*15) == Some(());
+}
+
+fn rejected(a: &[BigInt], rhs: &[BigInt], n: usize) -> bool uses alloc {
+    let mut out: Vec<BigInt> = vec_new();
+    solve(&a,&rhs,n,&mut out) == None && out.len() == 0
+}
+
+#[test]
+fn singular_matrix_malformed_shapes_and_inexact_division() uses alloc {
+    let a: [BigInt;5] = [1,2, 2,4, 9];
+    let rhs: [BigInt;3] = [7,9,0];
+    let singular: [BigInt;4] = [1,2,2,4];
+    let square: [BigInt;4] = [2,2,4,9];
+    let pair: [BigInt;2] = [7,9];
+    let empty: Vec<BigInt> = vec_new();
+    assert rejected(&singular,&pair,2);
+    assert rejected(&a,&pair,2);
+    assert rejected(&square,&rhs,2);
+    assert rejected(&square,&empty,2);
+    assert rejected(&a,&rhs,0);
+    assert rejected(&a,&rhs,usize::MAX);
+    assert exact(0,0) == None && exact(-7,2) == None;
+    assert exact(-8,-2) == Some(4BigInt);
+}

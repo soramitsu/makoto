@@ -8,12 +8,16 @@
 # which is printed too. commands/check.sh and package-tests/check.sh test the
 # finished kamotsu and are not among the parts.
 # On Windows this runs in the shell of Git. Programs are then compiled by
-# toolchain/host/windows/cc, which takes the compiler from WINDOWS_CC.
+# toolchain/host/windows/cc, which takes the compiler from WINDOWS_CC. There
+# `ln -s` copies unless MSYS asks for links of Windows, which need the right to
+# make them.
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
-case $(uname -s) in MINGW*|MSYS*|CYGWIN*) export CC="${CC:-$root/toolchain/host/windows/cc}" ;; esac
+case $(uname -s) in
+    MINGW*|MSYS*|CYGWIN*) export CC="${CC:-$root/toolchain/host/windows/cc}" MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict" ;;
+esac
 parts="host syntax certify core image validate interp front obligations nativeproof nativesearch prove stage rejected
-    release recipe cgen harness lint sources wasm lean table speed"
+    release archive recipe cgen harness lint sources publish wasm lean table speed compat"
 compiler=${1:-$root/target/toolchain/makoto-seed}
 [ "$#" -eq 0 ] || shift
 case $compiler in /*) ;; [A-Za-z]:[/\\]*) compiler=$(cygpath -u -- "$compiler") ;; *) compiler=$PWD/$compiler ;; esac
@@ -39,8 +43,11 @@ run() {
             ln -s "$root/target/toolchain/makoto-checked" "$logs/tools/makoto-checked"
             sh toolchain/core/check.sh "$logs/tools"
             ;;
+        archive) sh toolchain/recipe/archive-check.sh ;;
         table) sh toolchain/driver/dr_table_check.sh "$compiler" ;;
+        compat) sh toolchain/driver/dr_compat_check.sh "$compiler" ;;
         speed) sh toolchain/driver/dr_speed_check.sh "$compiler" ;;
+        publish) sh toolchain/driver/dr_publish_check.sh "$compiler" ;;
         stage | rejected) sh "toolchain/prove/$1-check.sh" "$compiler" ;;
         *) sh "toolchain/$1/check.sh" "$compiler" ;;
     esac

@@ -31,10 +31,11 @@ files here, and links the copies as modules of one program with the
 compiler in `MAKOTO_SEED` (`target/toolchain/makoto-seed` by default). Set
 `LOWER_OBSERVER` to use a finished program for the unchanged lowerer. The
 goal checks run the stored Core of the arithmetic checker, which the
-observer refuses unless it has the audited digest. The scalar dispatch check still extracts Rust and needs Cargo and
-`rustc`. The affine check uses the runner package's Rust tokenizer and
-verifies the historical SHA-256 of the entire constructor and reduction
-loop. Generated proofs run through Lean and `leanchecker`. Executable
+observer refuses unless it has the audited digest. The scalar dispatch
+check runs the operators over symbols and over numbers and compares both
+with the reviewed forms in `scalar_forms.json`. The affine check compares
+the constructor and the reduction loop with the digests that the runner
+package pins. Generated proofs run through Lean and `leanchecker`. Executable
 comparisons run with `lean --run`.
 
 The input tables contain no observed graphs or verdict matrices. Each

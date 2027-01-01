@@ -1,0 +1,203 @@
+// What the command says about a finished search: a few lines for a person or
+// the record makoto.learn.minimize.v1 with every measurement.
+//
+// Interface
+//   text(o, b, s, point, unbounded)     the lines
+//   record(o, me, b, sources, review, s, t, point, proposal, whole)
+//                                       the record, or an empty text
+//   met(o, s)                           whether the target was reached
+//   falls(whole)                        whether the output may have no minimum
+//
+// `whole` is the report that the search in toolchain/learn/big wrote.
+use cert_text::fill;
+use cert_text::put;
+use lmin_options::Options;
+use lmin_rows::Domain;
+use lmin_trace::Identity;
+use lmin_worker::Tally;
+use session::Summary;
+
+fn count(n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::number(&mut out,n as u64);
+    out
+}
+
+fn reason(stop: usize) -> Vec<u8> uses alloc {
+    if stop == run::TARGET { return cert_text::copy(b"target"); }
+    if stop == run::BUDGET { return cert_text::copy(b"budget"); }
+    if stop == run::LOWER_BOUND { return cert_text::copy(b"type-minimum"); }
+    cert_text::copy(b"exhausted")
+}
+
+// A missing target is always met.
+pub fn met(o: &Options, s: &Summary) -> bool uses alloc {
+    match saved::decimal(&o.at_most) { Some(limit) => s.value <= limit, None => true, }
+}
+
+// The measurements, their spans and the domain come from the search itself.
+struct Parts { domain: Vec<u8>, model: Vec<u8>, unbounded: Vec<u8> }
+
+fn part(doc: &[u8], root: &std::json_object::Index, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = std::json_object::get(&root,&name)?;
+    std::bytes::copy(&doc[at..std::json::end(&doc,at)])
+}
+
+fn parts(whole: &[u8]) -> Option<Parts> uses alloc {
+    let doc = std::json_object::checked(&whole)?;
+    let top = std::json_object::index(&doc,0)?;
+    let at = std::json_object::get(&top,b"report")?;
+    let root = std::json_object::index(&doc,at)?;
+    let domain = part(&doc,&root,b"domain")?;
+    let model = part(&doc,&root,b"model")?;
+    let unbounded = part(&doc,&root,b"unbounded_evidence")?;
+    Some(Parts { domain: domain, model: model, unbounded: unbounded })
+}
+
+pub fn text(o: &Options, b: &Domain, s: &Summary, point: &[BigInt], unbounded: bool) -> Vec<u8> uses alloc {
+    let mut place: Vec<u8> = vec_new();
+    match s.index { Some(k) => { put(&mut place,b"input row "); cert_text::number(&mut place,k as u64); }, None => {}, }
+    if b.form != lmin_rows::ENCODED {
+        if place.len() > 0 { put(&mut place,b" "); }
+        put(&mut place,b"[");
+        for i in 0usize..point.len() {
+            if i > 0 { put(&mut place,b", "); }
+            let x = lmin_rows::digits(point[i]);
+            put(&mut place,&x);
+        }
+        put(&mut place,b"]");
+    }
+    let resumed = o.resume.len() > 0;
+    let mut out = cert_text::copy(b"Best measured ");
+    put(&mut out,&o.item);
+    let value = lmin_rows::digits(s.value);
+    let first = fill(b" output {} at {} after ",&value,&place,b"");
+    put(&mut out,&first);
+    cert_text::number(&mut out,s.calls as u64);
+    if resumed { put(&mut out,b" new"); }
+    if s.calls == 1 { put(&mut out,b" evaluation"); } else { put(&mut out,b" evaluations"); }
+    if resumed {
+        let n = count(s.reused);
+        let earlier = fill(b" and {} saved",&n,b"",b"");
+        put(&mut out,&earlier);
+    }
+    let why = reason(s.stop);
+    let last = fill(b" ({}).\n",&why,b"",b"");
+    put(&mut out,&last);
+    if s.rechecks > 0 { put(&mut out,b"The best saved input was measured again and gave the same output.\n"); }
+    if o.guide.len() > 0 {
+        let a = count(s.predictions);
+        let guide = fill(b"Evaluated the guide {} {} times. Inputs it proposed: ",&o.guide,&a,b"");
+        put(&mut out,&guide);
+        let c = count(s.proposals);
+        let d = count(s.improvements);
+        let used = fill(b"{}, of which improved the result: {}.\n",&c,&d,b"");
+        put(&mut out,&used);
+    }
+    if unbounded { put(&mut out,b"The output was still falling at the farthest inputs measured, so it may have no minimum.\n"); }
+    if o.at_most.len() > 0 {
+        let target = fill(b"Target of at most {} ",&o.at_most,b"",b"");
+        put(&mut out,&target);
+        if met(&o,&s) { put(&mut out,b"met.\n"); } else { put(&mut out,b"missed.\n"); }
+    }
+    out
+}
+
+fn name(out: &mut Vec<u8>, key: &[u8]) uses alloc {
+    if out.len() > 0 && out[out.len()-1] != 123 { put(&mut out,b","); }
+    diag::put_json_string(&mut out,&key);
+    put(&mut out,b":");
+}
+
+fn words(out: &mut Vec<u8>, key: &[u8], value: &[u8]) uses alloc {
+    name(&mut out,&key);
+    diag::put_json_string(&mut out,&value);
+}
+
+fn number(out: &mut Vec<u8>, key: &[u8], value: u64) uses alloc {
+    name(&mut out,&key);
+    cert_text::number(&mut out,value);
+}
+
+fn numbers(out: &mut Vec<u8>, key: &[u8], row: &[BigInt], shown: bool) uses alloc {
+    name(&mut out,&key);
+    if !shown { put(&mut out,b"null"); return; }
+    let mut list = cert_text::list();
+    for i in 0usize..row.len() { let x = lmin_rows::digits(row[i]); cert_text::push(&mut list,&x); }
+    lmin_json::put_list(&mut out,&list);
+}
+
+pub fn record(o: &Options, me: &Identity, b: &Domain, sources: &[u8], review: &[u8], s: &Summary, t: &Tally,
+              point: &[BigInt], proposal: &[BigInt], whole: &[u8]) -> Vec<u8> uses alloc {
+    let made = match parts(&whole) { Some(p) => p, None => { return vec_new(); }, };
+    let mut out = cert_text::copy(b"{");
+    words(&mut out,b"kind",b"learn");
+    words(&mut out,b"schema",b"makoto.kamotsu.message.v0");
+    name(&mut out,b"report");
+    put(&mut out,b"{");
+    words(&mut out,b"schema",b"makoto.learn.minimize.v1");
+    words(&mut out,b"item",&me.item);
+    words(&mut out,b"teacher_model",&me.model);
+    words(&mut out,b"input_sources",&sources);
+    // A package without a specification that can be reviewed has no digest.
+    if review.len() == 0 { name(&mut out,b"review_digest"); put(&mut out,b"null"); }
+    else { words(&mut out,b"review_digest",&review); }
+    name(&mut out,b"domain");
+    put(&mut out,&made.domain);
+    words(&mut out,b"output_type",&me.output);
+    number(&mut out,b"budget",o.probes as u64);
+    number(&mut out,b"evaluations",s.calls as u64);
+    number(&mut out,b"teacher_steps",t.steps);
+    if o.at_most.len() > 0 {
+        words(&mut out,b"at_most",&o.at_most);
+        name(&mut out,b"target_met");
+        if met(&o,&s) { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    } else {
+        name(&mut out,b"at_most");
+        put(&mut out,b"null");
+        name(&mut out,b"target_met");
+        put(&mut out,b"null");
+    }
+    let why = reason(s.stop);
+    words(&mut out,b"stop",&why);
+    name(&mut out,b"best");
+    put(&mut out,b"{");
+    numbers(&mut out,b"input",&point,b.form != lmin_rows::ENCODED);
+    name(&mut out,b"index");
+    match s.index { Some(i) => { cert_text::number(&mut out,i as u64); }, None => { put(&mut out,b"null"); }, }
+    let value = lmin_rows::digits(s.value);
+    words(&mut out,b"value",&value);
+    put(&mut out,b"}");
+    name(&mut out,b"resumed");
+    if o.resume.len() > 0 {
+        put(&mut out,b"{");
+        number(&mut out,b"observations",s.reused as u64);
+        number(&mut out,b"outside_domain",s.excluded as u64);
+        number(&mut out,b"rechecks",s.rechecks as u64);
+        put(&mut out,b"}");
+    } else { put(&mut out,b"null"); }
+    name(&mut out,b"guide");
+    if o.guide.len() > 0 {
+        put(&mut out,b"{");
+        words(&mut out,b"item",&o.guide);
+        number(&mut out,b"evaluations",s.predictions as u64);
+        number(&mut out,b"steps",t.guide_steps);
+        numbers(&mut out,b"minimizer",&proposal,proposal.len() > 0);
+        number(&mut out,b"proposals",s.proposals as u64);
+        number(&mut out,b"improvements",s.improvements as u64);
+        put(&mut out,b"}");
+    } else { put(&mut out,b"null"); }
+    name(&mut out,b"unbounded_evidence");
+    put(&mut out,&made.unbounded);
+    name(&mut out,b"model");
+    put(&mut out,&made.model);
+    put(&mut out,b"}}");
+    let sorted = match std::json_order::sorted_utf8(&out) { Some(words) => words, None => { return vec_new(); }, };
+    sorted
+}
+
+// Whether the search saw the output fall up to its farthest inputs.
+pub fn falls(whole: &[u8]) -> bool uses alloc {
+    let p = match parts(&whole) { Some(found) => found, None => { return false; }, };
+    std::byte_index::compare(&p.unbounded,b"null") != 0
+}

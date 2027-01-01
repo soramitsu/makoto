@@ -3,19 +3,15 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 usage() {
-    echo "usage: $0 [--release] [--coverage REPORT | --coverage-only REPORT] [--kamotsu COMPILER] [--traces FILE]"
-    echo '--release selects optimized Rust libraries for the element layout observers.'
+    echo "usage: $0 [--coverage REPORT | --coverage-only REPORT] [--kamotsu COMPILER] [--traces FILE]"
 }
 invalid() { usage >&2; exit 2; }
 report=
 compiler=
 traces=
-release=
 only=0
 while (( $# )); do
     case $1 in
-        --release) [[ ! $release ]] || invalid
-            release=--release; shift ;;
         --coverage|--coverage-only) [[ $# -ge 2 && ! $report && -f $2 ]] || invalid
             if [[ $1 == --coverage-only ]]; then only=1; fi
             report=$2; shift 2 ;;
@@ -85,13 +81,13 @@ fi
     for mode in byte_reserve wide_reserve; do
         bash "$here/reserve_audit/check.sh" "$mode" --c "$work/process.c"
     done
-    for model in ByteReserve WideReserve LayoutArithmetic ElementLayout LayoutCache; do
+    for model in ByteReserve WideReserve LayoutArithmetic ElementLayout LayoutTable LayoutCache; do
         base=audit/NativeProof/$model
         cp "$here/$model.lean" "$base.lean"
         lean -DautoImplicit=false -DwarningAsError=true -o "$base.olean" "$base.lean"
         leanchecker "audit.NativeProof.$model"
     done
-    bash "$here/layout_cases/check.sh" --store "$work" --models "$work" $release
+    bash "$here/layout_cases/check.sh" --store "$work" --models "$work"
     bash "$here/table_projection/check.sh" --core "$work/core.json" --module GetAllocation > get
     prove GetAllocation get
     echo "Checked get, both measured copies, selected bytes and reservation traces. Rejected eight dataflow changes and distinguished two inverted guards and a false miss."

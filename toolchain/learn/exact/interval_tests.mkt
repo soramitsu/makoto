@@ -1,0 +1,82 @@
+use interval::simplest;
+
+// Translating by 40 preserves every possible denominator and lets this
+// independent scan use only unsigned machine arithmetic.
+fn scan(start: usize, d: usize, width: usize) -> usize {
+    let lower = 40*d+start-40;
+    for i in 0usize..d {
+        let q = i+1;
+        let first = (lower*q+d-1)/d;
+        if first*d <= (lower+width)*q { return q; }
+    }
+    assert false;
+    0
+}
+
+#[test]
+fn simplest_rationals_match_a_scan_of_denominators() {
+    for d in 1usize..30 {
+        let den = d as BigInt;
+        for start in 0usize..80 {
+            let lo = (start as BigInt)-40;
+            for width in 0usize..6 {
+                let hi = lo+(width as BigInt);
+                let expected = scan(start,d,width);
+                match simplest(lo,den,hi,den) {
+                    Some(f) => {
+                        assert f.den == (expected as BigInt);
+                        assert f.num*den >= lo*f.den && f.num*den <= hi*f.den;
+                    },
+                    None => { assert false; },
+                }
+            }
+        }
+    }
+}
+
+fn expect(lo: BigInt, ld: BigInt, hi: BigInt, hd: BigInt, num: BigInt, den: BigInt) {
+    match simplest(lo,ld,hi,hd) {
+        Some(f) => { assert f.num == num && f.den == den; },
+        None => { assert false; },
+    }
+}
+
+#[test]
+fn signed_bounds_and_distinct_denominators() {
+    expect(-4,3,5,2,0,1);
+    expect(3,2,13,3,2,1);
+    expect(-13,3,-3,2,-2,1);
+    expect(5,13,4,9,2,5);
+    expect(-4,9,-5,13,-2,5);
+    let huge = 1BigInt << 4096;
+    expect(huge-1,huge,huge,huge+1,huge-1,huge);
+}
+
+#[test]
+fn long_prefix_and_equal_endpoints() {
+    // Consecutive Fibonacci numbers are coprime. Their ratio has a
+    // continued fraction with more than two thousand digits.
+    let mut a = 1BigInt;
+    let mut b = 1BigInt;
+    for i in 0usize..2048 {
+        let next = a+b;
+        a = b;
+        b = next;
+    }
+    expect(a*3,b*3,a*5,b*5,a,b);
+}
+
+fn reject(lo: BigInt, ld: BigInt, hi: BigInt, hd: BigInt) {
+    match simplest(lo,ld,hi,hd) {
+        Some(_) => { assert false; },
+        None => {},
+    }
+}
+
+#[test]
+fn invalid_intervals_are_refused() {
+    reject(-1,0,2,1);
+    reject(0,1,0,-1);
+    reject(-1,2,-2,2);
+    reject(1,2,1,3);
+}

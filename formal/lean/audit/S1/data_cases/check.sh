@@ -17,7 +17,16 @@ fi
 export S1_DATA_DRIVER
 driver=$S1_DATA_DRIVER
 plan=$here/plans.json
-validator=$here/../../../../../crates/makoto-validate/src/validate.rs
+root=$(CDPATH='' cd "$here/../../../../.." && pwd)
+validator=$root/toolchain/validate/val_body.mkt
+# The Rust validator before its removal, and the plan which changed it. Both
+# are read from the history as data.
+former=c3f9d455074cbf7a288006a51ad49fadff5cf99353e0752a84fb59078e7b4acf
+former_plan=bee03ae1da16fed3b7df947043ecaa8adc92e6ba06ffcdf65aa7a342b6985c93
+history=yes
+for part in "$former" "$former_plan"; do
+    git -C "$root" cat-file -e "$part" 2>/dev/null || history=no
+done
 reject() {
     if "$driver" "$@" > "$tmp/output" 2> "$tmp/error"; then
         echo "Accepted changed input: $*" >&2
@@ -36,10 +45,22 @@ reject plan other "$plan"
 jq 'del(.loans.proofs.ConstantType)' "$plan" > "$tmp/missing"
 reject plan loans "$tmp/missing"
 
+if [ "$history" = yes ]; then
+    git -C "$root" cat-file blob "$former" > "$tmp/former"
+    git -C "$root" cat-file blob "$former_plan" > "$tmp/former-plan"
+fi
 count=0
 while read -r family label first last altered candidate; do
-    if [ "$first" = validator ]; then
-        "$driver" validator "$family" "$plan" "$label" "$validator" > "$tmp/changed"
+    if [ "$first" = makoto ]; then
+        # The text of the edit occurs in one module of the validator, once.
+        # The digest has the lines that it takes out and puts in.
+        source=$root/toolchain/validate/$last.mkt
+        "$driver" validator "$family" "$plan" "$label" "$source" > "$tmp/whole"
+        diff "$source" "$tmp/whole" > "$tmp/lines" && exit 1
+        grep '^[<>]' "$tmp/lines" > "$tmp/changed"
+    elif [ "$first" = former ]; then
+        if [ "$history" = no ]; then count=$((count+1)); continue; fi
+        "$driver" validator "$family" "$tmp/former-plan" "$label" "$tmp/former" > "$tmp/changed"
     else
         "$driver" proof "$family" "$plan" "$label" "$here/../$first.lean" > "$tmp/changed"
         end=$here/../$last.lean
@@ -50,12 +71,14 @@ while read -r family label first last altered candidate; do
     [ "$(digest "$tmp/changed")" = "$altered" ] || { echo "Changed source: $family $label" >&2;exit 1; }
     count=$((count+1))
 done < "$here/sources.txt"
-[ "$count" = 70 ]
+[ "$count" = 90 ]
 cat "$validator" "$validator" > "$tmp/twice"
 reject validator loans "$plan" HalfLoan "$tmp/twice"
 reject proof loans "$plan" KeptLoan "$validator"
 reject candidate loans "$plan" KeptLoan "$validator"
-echo 'Matched 50 changed Lean sources and target intervals, and 20 changed Rust validators.'
+echo 'Matched 50 changed Lean sources and target intervals, and 20 changes of the Makoto validator.'
+if [ "$history" = yes ]; then echo 'Matched the 20 changes of the former Rust validator.'
+else echo 'This clone lacks the former Rust validator. Its 20 digests were not checked.'; fi
 
 # These small records use the original selectors but include irrelevant
 # functions and instructions. The optional second pass uses Rust outputs.

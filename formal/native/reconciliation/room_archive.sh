@@ -90,7 +90,7 @@ if [[ $mode == study ]]; then
     echo 'Four release manifests and the eight-file capacity package agree'
     cat "$work/release-summary"
     n=$("$mutations" source-room "$archive" "$catalog")
-    [[ $n == 38 ]]
+    [[ $n == 38 ]] || { echo "expected 38 changed sources, found $n" >&2; exit 1; }
     columns=${COLUMN_CONTROLS:-$(build_reader column_controls)}
     "$columns" archive "$here" "$archive/room-proof" "$archive/memory-controls" >"$work/memory"
     benchmark room_linux --archive "$archive" >"$work/linux"
@@ -101,8 +101,7 @@ fi
 run=$archive
 previous=$payment
 if [[ $mode == inputs ]]; then
-    mkdir "$work/tools"
-    cp "$tools/kamotsu" "$tools/makotoc" "$work/tools/"
+    copy_tools "$tools" "$work/tools"
     tools=$work/tools
     private_copy "$base" "$work/base"
     private_copy "$payment" "$work/payment"

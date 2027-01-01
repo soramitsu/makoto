@@ -1,0 +1,197 @@
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::size;
+use ltrain_selection::start;
+use ltrain_selection::accept;
+use ltrain_selection::offer;
+use ltrain_selection::finish;
+use ltrain_selection::reject;
+use ltrain_selection::more;
+use std::bytes::equal;
+
+fn validation(d: &mut Doc, a: u64, b: u64) -> usize uses alloc {
+    let root = cert_value::table(&mut d);
+    lbench_json::put_count(&mut d,root,b"teacher_steps",a);
+    lbench_json::put_count(&mut d,root,b"candidate_steps",b);
+    root
+}
+
+fn native(d: &mut Doc, a: u64, b: u64) -> usize uses alloc {
+    let root = cert_value::table(&mut d);
+    lbench_json::put_real(&mut d,root,b"teacher_ns",a);
+    lbench_json::put_real(&mut d,root,b"candidate_ns",b);
+    root
+}
+
+#[test]
+fn retry_preserves_ranks_and_stops_at_the_first_static_success() uses alloc {
+    let mut d = cert_value::new();
+    let mut t = start(&mut d,false,false);
+    let mut why: Vec<u8> = vec_new();
+    let report = cert_value::table(&mut d);
+    let first = [2usize,3];
+    let second = [1usize,0];
+    offer(&mut t,&first,b"shift",b"");
+    offer(&mut t,&second,b"",b"");
+    assert ltrain_selection::optimized(&t,0) && !ltrain_selection::optimized(&t,1);
+    assert !ltrain_selection::visible(&t,0);
+    reject(&t,&mut d);
+    let v = validation(&mut d,100,200);
+    assert accept(&mut t,&mut d,v,NONE,&mut why) == Some(true);
+    assert !more(&t,&d) && t.winner == 1;
+    assert finish(&t,&mut d,report,&mut why);
+    let text = lbench_json::text(&d,report);
+    assert equal(&text,b"{\"attempts\":[{\"accepted\":false,\"optimization\":\"shift\",\"ranks\":[2,3]},{\"accepted\":true,\"optimization\":null,\"ranks\":[2,3]}],\"selected_attempt\":1,\"selection\":\"static\"}");
+}
+
+#[test]
+fn optimized_bodies_count_toward_the_sixteen_attempt_limit() uses alloc {
+    let mut d = cert_value::new();
+    let mut t = start(&mut d,true,false);
+    let zero = [0usize;1];
+    offer(&mut t,&zero,b"",b"");
+    for i in 1usize..18 {
+        let choice = [i;1];
+        offer(&mut t,&choice,b"short",b"");
+    }
+    assert ltrain_selection::count(&t) == 16;
+    let last = ltrain_selection::ranks(&t,15);
+    assert last.len() == 1 && last[0] == 8 && ltrain_selection::optimized(&t,15);
+    for i in 0usize..16 {
+        assert more(&t,&d) && ltrain_selection::visible(&t,i) == (i == 15);
+        reject(&t,&mut d);
+    }
+    let mut why: Vec<u8> = vec_new();
+    let report = cert_value::table(&mut d);
+    assert !finish(&t,&mut d,report,&mut why);
+    assert equal(&why,b"no feasible architecture") && size(&d,report) == 0;
+}
+
+#[test]
+fn native_uses_unrounded_times_and_preserves_the_first_tie() uses alloc {
+    let mut d = cert_value::new();
+    let mut t = start(&mut d,true,false);
+    let mut why: Vec<u8> = vec_new();
+    for i in 0usize..4 {
+        let choice = [i;1];
+        offer(&mut t,&choice,b"",b"");
+    }
+    let v = validation(&mut d,1,1000);
+    // One representable step above one, then one twice.
+    let slower = native(&mut d,0x3fe0000000000000,0x3ff0000000000001);
+    assert accept(&mut t,&mut d,v,slower,&mut why) == Some(true);
+    let fast = native(&mut d,0x3fe0000000000000,0x3ff0000000000000);
+    assert accept(&mut t,&mut d,v,fast,&mut why) == Some(true);
+    let tie = native(&mut d,0x3fe0000000000000,0x3ff0000000000000);
+    assert accept(&mut t,&mut d,v,tie,&mut why) == Some(false);
+    assert !ltrain_selection::visible(&t,3) && more(&t,&d);
+    reject(&t,&mut d);
+    assert t.winner == 1 && t.best == 0x3ff0000000000000 && !more(&t,&d);
+    let report = cert_value::table(&mut d);
+    assert finish(&t,&mut d,report,&mut why) && why.len() == 0;
+    let attempts = find(&d,report,b"attempts");
+    assert size(&d,attempts) == 4;
+    let last = cert_value::last(&d,attempts);
+    assert find(&d,last,b"native") == NONE;
+}
+
+#[test]
+fn warm_starts_must_beat_the_teacher_on_the_selection_inputs() uses alloc {
+    let mut d = cert_value::new();
+    let mut t = start(&mut d,false,true);
+    let mut why: Vec<u8> = vec_new();
+    for i in 0usize..3 {
+        let choice = [i,0usize];
+        offer(&mut t,&choice,b"",b"bounded");
+    }
+    let tie = validation(&mut d,100,100);
+    assert accept(&mut t,&mut d,tie,NONE,&mut why) == Some(false);
+    let worse = validation(&mut d,100,101);
+    assert accept(&mut t,&mut d,worse,NONE,&mut why) == Some(false);
+    assert !ltrain_selection::visible(&t,2);
+    reject(&t,&mut d);
+    let report = cert_value::table(&mut d);
+    assert !finish(&t,&mut d,report,&mut why);
+    assert equal(&why,b"no verified warm start improved the original search on the selection inputs");
+    assert t.winner == NONE && size(&d,report) == 0;
+    let first = cert_value::first(&d,t.attempts);
+    assert cert_value::is_true(&d,find(&d,first,b"accepted"));
+    assert cert_value::text_is(&d,find(&d,first,b"strategy"),b"bounded");
+    let mut other = start(&mut d,false,true);
+    let one = [1usize,0];
+    let two = [2usize,1];
+    offer(&mut other,&one,b"",b"bounded");
+    offer(&mut other,&two,b"",b"bounded");
+    let faster = validation(&mut d,100,99);
+    let fastest = validation(&mut d,100,7);
+    let mut ok: Vec<u8> = vec_new();
+    assert accept(&mut other,&mut d,faster,NONE,&mut ok) == Some(true);
+    assert more(&other,&d);
+    assert accept(&mut other,&mut d,fastest,NONE,&mut ok) == Some(true);
+    assert other.winner == 1 && finish(&other,&mut d,report,&mut ok);
+}
+
+fn rows(d: &mut Doc, root: usize, key: &[u8], n: usize) -> usize uses alloc {
+    let list = cert_value::put_array(&mut d,root,&key);
+    for i in 0usize..n {
+        let row = cert_value::table(&mut d);
+        cert_value::put_integer(&mut d,row,b"id",i as i64);
+        cert_value::push(&mut d,list,row);
+    }
+    list
+}
+
+#[test]
+fn warm_native_uses_time_and_keeps_one_measurement_per_row() uses alloc {
+    let mut d = cert_value::new();
+    let mut t = start(&mut d,true,true);
+    let choice = [3usize,1];
+    offer(&mut t,&choice,b"",b"bounded");
+    let mut why: Vec<u8> = vec_new();
+    let v = validation(&mut d,10,20);
+    let inputs = rows(&mut d,v,b"selection_rows",2);
+    let timing = native(&mut d,0x4000000000000000,0x3ff0000000000000);
+    let values = rows(&mut d,timing,b"per_input",2);
+    assert accept(&mut t,&mut d,v,timing,&mut why) == Some(true);
+    assert find(&d,timing,b"per_input") == NONE && size(&d,values) == 0;
+    let trial = cert_value::first(&d,t.attempts);
+    assert cert_value::value(&d,find(&d,trial,b"teacher_steps")) == 10;
+    assert cert_value::value(&d,find(&d,trial,b"candidate_steps")) == 20;
+    assert find(&d,trial,b"native") == timing;
+    for i in 0usize..2 {
+        let row = cert_value::nth(&d,inputs,i);
+        let measured = find(&d,row,b"native");
+        assert cert_value::next(&d,measured) == NONE;
+        assert cert_value::value(&d,find(&d,measured,b"id")) == i as i64;
+    }
+}
+
+#[test]
+fn malformed_measurements_cannot_be_selected() uses alloc {
+    let mut d = cert_value::new();
+    let mut t = start(&mut d,true,true);
+    let empty: Vec<usize> = vec_new();
+    offer(&mut t,&empty,b"",b"bounded");
+    let v = validation(&mut d,100,1);
+    let inputs = rows(&mut d,v,b"selection_rows",2);
+    let bad_times = [0u64,0xbff0000000000000,0x7ff0000000000000];
+    for i in 0usize..bad_times.len() {
+        let timing = native(&mut d,0x4000000000000000,bad_times[i]);
+        let mut why: Vec<u8> = vec_new();
+        assert accept(&mut t,&mut d,v,timing,&mut why) == None;
+        assert equal(&why,b"invalid native timing");
+    }
+    let timing = native(&mut d,0x4000000000000000,0x3ff0000000000000);
+    let values = rows(&mut d,timing,b"per_input",1);
+    let mut why: Vec<u8> = vec_new();
+    assert accept(&mut t,&mut d,v,timing,&mut why) == None;
+    assert equal(&why,b"invalid per-input timing");
+    assert find(&d,timing,b"per_input") == values;
+    assert find(&d,cert_value::first(&d,inputs),b"native") == NONE;
+    let report = cert_value::table(&mut d);
+    let mut problem: Vec<u8> = vec_new();
+    assert !finish(&t,&mut d,report,&mut problem);
+    assert equal(&problem,b"candidate selection is incomplete");
+    assert size(&d,t.attempts) == 0 && t.winner == NONE;
+}

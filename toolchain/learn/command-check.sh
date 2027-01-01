@@ -78,12 +78,47 @@ for mode in human json; do
     esac
     cmp expected actual
 done
-for bad in empty array object truncated missing; do
+# Compare the independent reader on the other saved domain shapes,
+# including empty and excluded rows. Keep the document read-only.
+compare_reports() {
+    cp run.json before
+    for format in human json; do
+        status 0 "$format" none --inspect run.json
+        test ! -s error
+        if [ "$format" = json ]; then
+            ./oracle --json --inspect run.json > expected
+        else
+            ./oracle --inspect run.json > expected
+        fi
+        cmp expected actual
+        cmp before run.json
+    done
+}
+cat > run.json <<'EOF'
+{"schema":"makoto.learn.observations.v1","item":"samples::energy","input_types":["&[u8]"],"output_type":"u64","teacher_model":"m","domain":{"kind":"sequence","rows":4,"features":["length"],"feature_min":[1],"digest":"d"},"observations":[{"index":3,"value":"1"}],"outside_domain":[]}
+EOF
+compare_reports
+grep -Fq '"best":{"evaluation":0,"index":3,"value":"1"}' actual
+cat > run.json <<'EOF'
+{"schema":"makoto.learn.observations.v1","item":"cost::loss","input_types":["i32"],"output_type":"u64","teacher_model":"m","domain":{"kind":"numeric","rows":4,"digest":"d"},"observations":[{"index":3,"input":["1"],"value":"4"},{"index":0,"input":["1"],"value":"2"}],"outside_domain":[]}
+EOF
+compare_reports
+grep -Fq '"best":{"evaluation":1,"index":0,"input":["1"],"value":"2"}' actual
+cat > run.json <<'EOF'
+{"schema":"makoto.learn.observations.v1","item":"cost::loss","input_types":["BigInt"],"output_type":"BigInt","teacher_model":"m","domain":{"kind":"box","min":["0"],"max":[null]},"observations":[],"outside_domain":[{"input":["-1"],"value":"-2"}]}
+EOF
+compare_reports
+grep -Fq '"best":null' actual
+grep -Fq '"evaluations":0' actual
+grep -Fq '"outside_domain":[{"input":["-1"],"value":"-2"}]' actual
+for bad in empty array object truncated duplicate outside missing; do
     case "$bad" in
         empty) : > run.json ;;
         array) echo '[]' > run.json ;;
         object) echo '{}' > run.json ;;
         truncated) head -c 90 original > run.json ;;
+        duplicate) sed 's/"input":\["11"\]/"input":["0"]/' original > run.json ;;
+        outside) sed 's/"input":\["11"\]/"input":["12"]/' original > run.json ;;
         missing) rm run.json ;;
     esac
     status 1 json none --inspect run.json

@@ -19,9 +19,11 @@ pub fn split(text: &[u8]) -> Option<Vec<u64>> uses alloc {
         if s.start == text.len() { break; }
         if s.next <= p { return None; }
         p = s.next;
-        let room = vec_try_reserve(&mut out,2);
-        if !room { return None; }
+        let first = vec_try_reserve(&mut out,1);
+        if !first { return None; }
         vec_push(&mut out,s.start as u64);
+        let second = vec_try_reserve(&mut out,1);
+        if !second { return None; }
         vec_push(&mut out,s.end as u64);
     }
     Some(out)
@@ -29,7 +31,10 @@ pub fn split(text: &[u8]) -> Option<Vec<u64>> uses alloc {
 
 pub fn is(text: &[u8], t: &[u64], i: usize, word: &[u8]) -> bool {
     if i >= t.len()/2 { return false; }
-    equal(&text[t[2*i] as usize..t[2*i+1] as usize],&word)
+    let a = t[2*i] as usize;
+    let b = t[2*i+1] as usize;
+    if a > b || b > text.len() { return false; }
+    equal(&text[a..b],&word)
 }
 
 fn opens(text: &[u8], t: &[u64], i: usize) -> bool { is(&text,&t,i,b"(") || is(&text,&t,i,b"[") || is(&text,&t,i,b"{") }
@@ -40,7 +45,10 @@ fn stands(text: &[u8], t: &[u64], i: usize, part: &[u8], u: &[u64]) -> bool {
     let n = u.len()/2;
     if n > t.len()/2 || i > t.len()/2-n { return false; }
     for k in 0usize..n {
-        if !is(&text,&t,i+k,&part[u[2*k] as usize..u[2*k+1] as usize]) { return false; }
+        let a = u[2*k] as usize;
+        let b = u[2*k+1] as usize;
+        if a > b || b > part.len() { return false; }
+        if !is(&text,&t,i+k,&part[a..b]) { return false; }
     }
     true
 }
@@ -64,13 +72,18 @@ pub fn range(text: &[u8], t: &[u64], name: &[u8]) -> Option<Range> {
         if hit != n { return None; }
         hit = i;
     }
-    if hit == n { return None; }
+    // The shortest item has a token after its name.
+    if n < 3 || hit > n-3 { return None; }
     let first = if hit > 0 && is(&text,&t,hit-1,b"pub") { hit-1 } else { hit };
     let constant = is(&text,&t,hit,b"const");
     let mut depth = 0usize;
     let mut last = 0usize;
     for i in hit+2..n {
-        if opens(&text,&t,i) { depth += 1; continue; }
+        if opens(&text,&t,i) {
+            if depth >= n { return None; }
+            depth += 1;
+            continue;
+        }
         if closes(&text,&t,i) {
             if depth == 0 { return None; }
             depth -= 1;
@@ -80,7 +93,12 @@ pub fn range(text: &[u8], t: &[u64], name: &[u8]) -> Option<Range> {
         if constant && depth == 0 && is(&text,&t,i,b";") { last = i+1; break; }
     }
     if last == 0 { return None; }
-    if last < n && !contains_word(b"pub fn const use struct enum mod",&text[t[2*last] as usize..t[2*last+1] as usize]) { return None; }
+    if last < n {
+        let a = t[2*last] as usize;
+        let b = t[2*last+1] as usize;
+        if a > b || b > text.len() { return None; }
+        if !contains_word(b"pub fn const use struct enum mod",&text[a..b]) { return None; }
+    }
     Some(Range { first: first, last: last })
 }
 
@@ -91,10 +109,30 @@ fn put(out: &mut Vec<u8>, text: &[u8], t: &[u64], from: usize, to: usize) -> Opt
             let gap = append(&mut out,b" ");
             if !gap { return None; }
         }
-        let ok = append(&mut out,&text[t[2*i] as usize..t[2*i+1] as usize]);
+        let a = t[2*i] as usize;
+        let b = t[2*i+1] as usize;
+        if a > b || b > text.len() { return None; }
+        let ok = append(&mut out,&text[a..b]);
         if !ok { return None; }
     }
     Some(())
+}
+
+// No token starts with a zero byte.
+fn first_byte(s: &[u8]) -> u8 { if s.len() == 0 { 0 } else { s[0] } }
+
+// How often the tokens of a pattern stand in the text.
+pub fn count(text: &[u8], t: &[u64], pattern: &[u8]) -> Option<u64> uses alloc {
+    let wanted = split(&pattern)?;
+    if wanted.len() == 0 || pattern.len() == 0 { return None; }
+    let start = pattern[0];
+    let mut seen = 0u64;
+    for i in 0usize..t.len()/2 {
+        let a = t[2*i] as usize;
+        if a >= text.len() || seen == 18446744073709551615 { return None; }
+        if text[a] == start && stands(&text,&t,i,&pattern,&wanted) { seen += 1; }
+    }
+    Some(seen)
 }
 
 // Every lift is a prefix and a suffix with the lifted tokens between them.
@@ -105,8 +143,14 @@ pub fn reduce(text: &[u8], t: &[u64], r: &Range, lifts: &[Vec<u8>], which: &mut 
     while i < r.last
         decreases r.last-i
     {
+        if i >= t.len()/2 { return None; }
+        let a = t[2*i] as usize;
+        if a >= text.len() { return None; }
+        let start = text[a];
         let mut next = i;
         for k in 0usize..lifts.len()/2 {
+            // Most tokens start no lift, and splitting a prefix takes time.
+            if first_byte(&lifts[2*k]) != start { continue; }
             let head = split(&lifts[2*k])?;
             let tail = split(&lifts[2*k+1])?;
             if head.len() == 0 || tail.len() == 0 { return None; }
@@ -117,7 +161,10 @@ pub fn reduce(text: &[u8], t: &[u64], r: &Range, lifts: &[Vec<u8>], which: &mut 
             while end < r.last && !(depth == 0 && stands(&text,&t,end,&lifts[2*k+1],&tail))
                 decreases r.last-end
             {
-                if opens(&text,&t,end) { depth += 1; }
+                if opens(&text,&t,end) {
+                    if depth >= r.last { return None; }
+                    depth += 1;
+                }
                 if closes(&text,&t,end) {
                     if depth == 0 { return None; }
                     depth -= 1;
@@ -142,6 +189,7 @@ pub fn reduce(text: &[u8], t: &[u64], r: &Range, lifts: &[Vec<u8>], which: &mut 
             put(&mut out,&text,&t,i,i+1)?;
             next = i+1;
         }
+        if next <= i { return None; }
         i = next;
     }
     Some(out)

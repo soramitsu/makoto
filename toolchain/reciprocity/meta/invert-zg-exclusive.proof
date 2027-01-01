@@ -1,0 +1,130 @@
+; Invert the first decision of a successful scan. The induction
+; keeps its entire successful path, so a rejected row supplies a
+; scan beginning at the actual link in column seven.
+(thm ZgScanCase
+  (Pi buf RwAddr idx JwIndex k MsWord x MsWord y MsWord p MsWord t MsWord
+    (let tag (McWordEq (buf (idx p)) k)
+    (let a (McWordEq (buf (BiS (idx p))) x)
+    (let b (McWordEq (buf (BiS (BiS (idx p)))) y)
+    (let link (buf (BiS (FsSix (idx p))))
+    (let nz (Not (McWordEq p McZero))
+      (-> (ExScan buf idx k x y p t)
+          (Pi R Prop (-> (-> nz tag a b (McWordEq p t) R)
+                         (-> nz (-> tag a b False) (ExScan buf idx k x y link t) R) R)))))))))
+  (fn buf RwAddr idx JwIndex k MsWord x MsWord y MsWord p MsWord t MsWord first (ExScan buf idx k x y p t)
+    (let scan (ExScan buf idx k x y)
+    (let tag (fn i MsWord (McWordEq (buf (idx i)) k))
+    (let a (fn i MsWord (McWordEq (buf (BiS (idx i))) x))
+    (let b (fn i MsWord (McWordEq (buf (BiS (BiS (idx i)))) y))
+    (let link (fn i MsWord (buf (BiS (FsSix (idx i)))))
+    (let nz (fn i MsWord (Not (McWordEq i McZero)))
+    (let win (fn j MsWord i MsWord (McWordEq i j))
+    (let path (fn i MsWord j MsWord (ZgPath buf idx k x y (win j) False i))
+    (let here (fn i MsWord j MsWord R Prop (-> (nz i) (tag i) (a i) (b i) (McWordEq i j) R))
+    (let more (fn i MsWord j MsWord R Prop
+          (-> (nz i) (-> (tag i) (a i) (b i) False) (scan (link i) j) R))
+    (let cases (fn i MsWord j MsWord (Pi R Prop (-> (here i j R) (more i j R) R)))
+    (let P (fn i MsWord j MsWord (And (path i j) (cases i j)))
+    (let skip (fn i MsWord j MsWord live (nz i) reject (ZgReject (tag i) (a i) (b i))
+                  tail (P (link i) j)
+          (let rest (left (path (link i) j) (cases (link i) j) tail)
+          (let suffix (rest (scan (link i) j)
+                (fn z MsWord trace (scan (link i) z) eq (win j z) (eq (scan (link i)) trace))
+                (fn ended (ZgEnd buf idx k x y (link i)) impossible False
+                  (impossible (scan (link i) j))))
+            (pair (path i j) (cases i j)
+              (ZgSkip buf idx k x y (win j) False i live reject rest)
+              (fn R Prop yes (here i j R) next (more i j R)
+                (next live
+                  (fn ok (tag i) u (a i) v (b i)
+                    (reject False
+                      (fn bad (Not (tag i)) (bad ok))
+                      (fn good (tag i) bad (Not (a i)) (bad u))
+                      (fn good (tag i) one (a i) bad (Not (b i)) (bad v))))
+                  suffix))))))
+      (right (path p t) (cases p t)
+        (first P
+          (fn i MsWord live (nz i) ok (tag i) u (a i) v (b i)
+            (pair (path i i) (cases i i)
+              (ZgHit buf idx k x y (win i) False i live ok u v (RwId i))
+              (fn R Prop yes (here i i R) next (more i i R)
+                (yes live ok u v (RwId i)))))
+          (fn i MsWord j MsWord live (nz i) bad (Not (tag i))
+            (skip i j live
+              (fn R Prop no (-> (Not (tag i)) R) one (-> (tag i) (Not (a i)) R)
+                  two (-> (tag i) (a i) (Not (b i)) R) (no bad))))
+          (fn i MsWord j MsWord live (nz i) ok (tag i) bad (Not (a i))
+            (skip i j live
+              (fn R Prop no (-> (Not (tag i)) R) one (-> (tag i) (Not (a i)) R)
+                  two (-> (tag i) (a i) (Not (b i)) R) (one ok bad))))
+          (fn i MsWord j MsWord live (nz i) ok (tag i) u (a i) bad (Not (b i))
+            (skip i j live
+              (fn R Prop no (-> (Not (tag i)) R) one (-> (tag i) (Not (a i)) R)
+                  two (-> (tag i) (a i) (Not (b i)) R) (two ok u bad)))))))))))))))))))))
+
+; After every rejected probe, both scans must follow the same link.
+; A successful scan cannot start at the terminal zero of a miss.
+(thm ZgExclusive
+  (Pi buf RwAddr idx JwIndex k MsWord x MsWord y MsWord p MsWord t MsWord
+    (-> (ZgEnd buf idx k x y p) (ExScan buf idx k x y p t) False))
+  (fn buf RwAddr idx JwIndex k MsWord x MsWord y MsWord p MsWord t MsWord
+      ended (ZgEnd buf idx k x y p) found (ExScan buf idx k x y p t)
+    (let scan (ExScan buf idx k x y)
+    (let tag (fn i MsWord (McWordEq (buf (idx i)) k))
+    (let a (fn i MsWord (McWordEq (buf (BiS (idx i))) x))
+    (let b (fn i MsWord (McWordEq (buf (BiS (BiS (idx i)))) y))
+    (let link (fn i MsWord (buf (BiS (FsSix (idx i)))))
+    (let nz (fn i MsWord (Not (McWordEq i McZero)))
+    (let P (fn i MsWord (Not (scan i t)))
+      (ended P
+        (fn i MsWord zero (McWordEq i McZero) run (scan i t)
+          (ZgScanCase buf idx k x y i t run False
+            (fn live (nz i) ok (tag i) u (a i) v (b i) same (McWordEq i t) (live zero))
+            (fn live (nz i) bad (-> (tag i) (a i) (b i) False) rest (scan (link i) t)
+              (live zero))))
+        (fn i MsWord nonzero (nz i) reject (ZgReject (tag i) (a i) (b i))
+            tail (P (link i)) run (scan i t)
+          (ZgScanCase buf idx k x y i t run False
+            (fn live (nz i) ok (tag i) u (a i) v (b i) same (McWordEq i t)
+              (reject False
+                (fn bad (Not (tag i)) (bad ok))
+                (fn good (tag i) bad (Not (a i)) (bad u))
+                (fn good (tag i) one (a i) bad (Not (b i)) (bad v))))
+            (fn live (nz i) bad (-> (tag i) (a i) (b i) False) rest (scan (link i) t)
+              (tail rest))))
+        found))))))))))
+
+; Two scans must agree at the first match, even if later rows
+; in the bucket contain duplicate keys.
+(thm ZgUnique
+  (Pi buf RwAddr idx JwIndex k MsWord x MsWord y MsWord p MsWord t MsWord z MsWord
+    (-> (ExScan buf idx k x y p t) (ExScan buf idx k x y p z) (McWordEq t z)))
+  (fn buf RwAddr idx JwIndex k MsWord x MsWord y MsWord p MsWord t MsWord z MsWord
+      first (ExScan buf idx k x y p t) second (ExScan buf idx k x y p z)
+    (let scan (ExScan buf idx k x y)
+    (let tag (fn i MsWord (McWordEq (buf (idx i)) k))
+    (let a (fn i MsWord (McWordEq (buf (BiS (idx i))) x))
+    (let b (fn i MsWord (McWordEq (buf (BiS (BiS (idx i)))) y))
+    (let link (fn i MsWord (buf (BiS (FsSix (idx i)))))
+    (let nz (fn i MsWord (Not (McWordEq i McZero)))
+    (let P (fn i MsWord j MsWord (-> (scan i z) (McWordEq j z)))
+    (let advance (fn i MsWord j MsWord reject (-> (tag i) (a i) (b i) False)
+                     tail (P (link i) j) run (scan i z)
+          (ZgScanCase buf idx k x y i z run (McWordEq j z)
+            (fn live (nz i) ok (tag i) u (a i) v (b i) eq (McWordEq i z)
+              (reject ok u v (McWordEq j z)))
+            (fn live (nz i) bad (-> (tag i) (a i) (b i) False) rest (scan (link i) z)
+              (tail rest))))
+      (first P
+        (fn i MsWord nonzero (nz i) ok (tag i) u (a i) v (b i) run (scan i z)
+          (ZgScanCase buf idx k x y i z run (McWordEq i z)
+            (fn live (nz i) good (tag i) one (a i) two (b i) eq (McWordEq i z) eq)
+            (fn live (nz i) bad (-> (tag i) (a i) (b i) False) rest (scan (link i) z)
+              (bad ok u v (McWordEq i z)))))
+        (fn i MsWord j MsWord live (nz i) bad (Not (tag i))
+          (advance i j (fn ok (tag i) u (a i) v (b i) (bad ok))))
+        (fn i MsWord j MsWord live (nz i) good (tag i) bad (Not (a i))
+          (advance i j (fn ok (tag i) u (a i) v (b i) (bad u))))
+        (fn i MsWord j MsWord live (nz i) good (tag i) one (a i) bad (Not (b i))
+          (advance i j (fn ok (tag i) u (a i) v (b i) (bad v))))
+        second)))))))))))

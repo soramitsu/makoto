@@ -59,3 +59,6 @@ json build --release --unreviewed
 brief
 json verify --unreviewed --policy Kotowari.toml $certificate ../gate.before
 brief
+# Where the programs differ depends on the C compiler.
+sed 's/at offset [0-9][0-9]*/at offset N/' "$log/$step.out" > said
+cp said "$log/$step.out"

@@ -74,7 +74,7 @@ for package in combined nested release; do
     cmp "result/$package/0.txt" statement
     cmp "result/$package/rows.json" expected
 done
-[[ $(find result -path '*/mutations/*.json' | wc -l) -eq 59 ]]
+[[ $(find result -path '*/mutations/*.json' | wc -l) -eq 59 ]] || exit 1
 for name in '../bad' 'mutations/../bad' 'arbitrary.json'; do
     jq -nc --arg key "$name" '{combined:{($key):"unexpected"}}' >bad
     refuse write bad elsewhere

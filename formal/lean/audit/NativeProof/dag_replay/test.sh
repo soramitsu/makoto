@@ -32,9 +32,9 @@ for name in direct recursive; do
     cp "$fixture/$name.json" "$work/$name/trace.json"
     render "$work/$name" > "$work/$name/report"
     (cd "$work/$name" && shasum -a 256 -c "$fixture/$name.sha256")
-    [[ -s $work/$name/WrongWeights.lean ]]
+    [[ -s $work/$name/WrongWeights.lean ]] || exit 1
 done
-[[ -s $work/direct/DroppedBranch.lean && -s $work/recursive/WrongClass.lean ]]
+[[ -s $work/direct/DroppedBranch.lean && -s $work/recursive/WrongClass.lean ]] || exit 1
 refuse() {
     local dir
     dir=$(mktemp -d "$work/edited.XXXXXXXX")
@@ -43,7 +43,7 @@ refuse() {
         echo "Accepted changed $1 trace with edit $2" >&2
         exit 1
     fi
-    [[ ! -s $dir/report && ! -e $dir/Checked.lean ]]
+    [[ ! -s $dir/report && ! -e $dir/Checked.lean ]] || exit 1
     grep -q 'Invalid lowering graph' "$dir/error"
 }
 refuse direct '.calls[0].cells[0] = 0'

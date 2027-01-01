@@ -1,0 +1,359 @@
+// Draw the body of one fitted network.
+//   text FILE [FORM]
+// The lines of FILE start with a name: `kind` rows, multi, hidden, feature,
+// graph or reduction, `names`, `teacher`, `rows` WIDTH ARRAY FALLIBLE,
+// `capacity`, `record` NAME FIELD.., `all`, and the packed words of `model`,
+// `gate`, `decoder` and `rule`, with `end` KIND, `limit`, `custom` and
+// `symbolic` for the end of a sequence.
+//
+// A reduction is a model of learn/general/model on the features of a sequence,
+// graph or record. It has `encoder`, `element`, `folds`, `output`, `range`,
+// `out` for the prefix of the model, and `optimization` for the name of the
+// second form. A record has `schema` ROOT FIELD:TYPE.. and `routes` instead of
+// an element. With `measure model` the size is that of the model alone, on
+// columns x0, x1 and so on, as in the report of a numeric search.
+//
+// The answer has the number of bytes of the standard body before the layout,
+// then each form with its name and its body in the layout of a package. With
+// FORM, `standard` or the name of the second form, only that body follows the
+// number.
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+use lgra_text::Drawn;
+use std::bytes::equal;
+
+struct Lines { heads: List, bodies: List }
+
+fn split(line: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut start = 0usize;
+    for i in 0usize..line.len()+1 {
+        if i < line.len() && line[i] != 32 { continue; }
+        if i > start { cert_text::push(&mut out,&line[start..i]); }
+        start = i+1;
+    }
+    out
+}
+
+fn read(bytes: &[u8]) -> Lines uses alloc {
+    let mut heads = cert_text::list();
+    let mut bodies = cert_text::list();
+    let mut start = 0usize;
+    for i in 0usize..bytes.len() {
+        if bytes[i] != 10 { continue; }
+        let mut at = start;
+        while at < i && bytes[at] != 32 decreases i-at { at += 1; }
+        cert_text::push(&mut heads,&bytes[start..at]);
+        if at < i { at += 1; }
+        cert_text::push(&mut bodies,&bytes[at..i]);
+        start = i+1;
+    }
+    Lines { heads: heads, bodies: bodies }
+}
+
+fn field(l: &Lines, name: &[u8]) -> Vec<u8> uses alloc {
+    for i in 0usize..entries(&l.heads) {
+        let head = entry(&l.heads,i);
+        if equal(&head,&name) { return entry(&l.bodies,i); }
+    }
+    vec_new()
+}
+
+fn words(l: &Lines, name: &[u8]) -> Vec<u64> uses alloc {
+    let line = field(&l,&name);
+    let mut out: Vec<u64> = vec_new();
+    let mut n = 0u64;
+    let mut digits = false;
+    for i in 0usize..line.len()+1 {
+        if i < line.len() && line[i] >= 48 && line[i] <= 57 {
+            n = n*10+((line[i]-48) as u64);
+            digits = true;
+            continue;
+        }
+        if digits {
+            let room = vec_try_reserve(&mut out,1);
+            assert room;
+            vec_push(&mut out,n);
+        }
+        n = 0;
+        digits = false;
+    }
+    out
+}
+
+fn number(l: &Lines, name: &[u8]) -> usize uses alloc {
+    let all = words(&l,&name);
+    if all.len() == 0 { return 0; }
+    all[0] as usize
+}
+
+fn ending(l: &Lines) -> lgra_sequence::Readout uses alloc {
+    let name = field(&l,b"end");
+    if name.len() == 0 { return lgra_sequence::none(); }
+    let mut kind = 0usize;
+    match cert_text::word_index(b"none byte count stop predicate learned function",&name) {
+        Some(k) => { kind = k; },
+        None => {},
+    }
+    let decoder = words(&l,b"decoder");
+    let rule = words(&l,b"rule");
+    let limit = field(&l,b"limit");
+    let custom = field(&l,b"custom");
+    let symbolic = number(&l,b"symbolic") == 1;
+    lgra_sequence::readout(&decoder,kind,&rule,&limit,&custom,symbolic)
+}
+
+fn rows(l: &Lines) -> lstr_rows::Rows uses alloc {
+    let w = words(&l,b"rows");
+    assert w.len() == 3;
+    lstr_rows::Rows { width: w[0] as usize, array: w[1] == 1, fallible: w[2] == 1 }
+}
+
+fn push_word(list: &mut Vec<u64>, x: i64) uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    assert room;
+    vec_push(&mut list,x as% u64);
+}
+
+fn schema(l: &Lines) -> branches::Schema uses alloc {
+    let line = field(&l,b"schema");
+    let parts = split(&line);
+    let first = entry(&parts,0);
+    let mut root = branches::DIRECT;
+    if equal(&first,b"boxed") { root = branches::BOXED; }
+    if equal(&first,b"optional") { root = branches::OPTIONAL; }
+    let mut s = branches::start(root);
+    for i in 1usize..entries(&parts) {
+        let part = entry(&parts,i);
+        let mut at = 0usize;
+        while at < part.len() && part[at] != 58 decreases part.len()-at { at += 1; }
+        assert at < part.len();
+        match cert_text::word_index(b"link bool i8 u8 i16 u16 i32 u32",&part[at+1..part.len()]) {
+            Some(tag) => {
+                let good = branches::add(&mut s,&part[0..at],tag as u64);
+                assert good;
+            },
+            None => { assert false; },
+        }
+    }
+    s
+}
+
+// The range of each column, in the order of the columns.
+fn ranges(l: &Lines, s: &branches::Schema, routes: &[u64], graph: bool, lows: &mut Vec<u64>, highs: &mut Vec<u64>) uses alloc {
+    if routes.len() > 0 {
+        for i in 0usize..routes.len() {
+            if routes[i] != 1 || s.root == branches::OPTIONAL { push_word(&mut lows,0); push_word(&mut highs,1); }
+            for j in 0usize..s.tags.len() {
+                match branches::kind(s.tags[j]) {
+                    Some(k) => { push_word(&mut lows,k.low); push_word(&mut highs,k.high); },
+                    None => {},
+                }
+            }
+        }
+        return;
+    }
+    let name = field(&l,b"element");
+    match element::kind(&name) {
+        Some(k) => {
+            for j in 0usize..layout::width(k,graph,number(&l,b"folds") == 1) {
+                push_word(&mut lows,layout::low(k,graph,j));
+                push_word(&mut highs,layout::high(k,graph,j));
+            }
+        },
+        None => { assert false; },
+    }
+}
+
+// One sum for two equal weights: the first column takes both ranges.
+fn fuse(used: &[bool], highs: &mut Vec<u64>) {
+    let mut first = 0usize;
+    let mut total = 0i64;
+    for i in 3usize..highs.len() {
+        if !used[i] { continue; }
+        if first == 0 { first = i; }
+        total += highs[i] as% i64;
+        highs[i] = 0;
+    }
+    if first > 0 { highs[first] = total as% u64; }
+}
+
+fn reduction_body(l: &Lines, p: &[u8], optimized: bool, problem: &mut Vec<u8>, size: &mut [usize]) -> Vec<u8> uses alloc {
+    let m = words(&l,b"model");
+    let encoder = field(&l,b"encoder");
+    let graph = equal(&encoder,b"graph");
+    let routes = words(&l,b"routes");
+    let mut s = branches::start(branches::DIRECT);
+    if routes.len() > 0 {
+        let read = schema(&l);
+        s.root = read.root;
+        for i in 0usize..read.tags.len() {
+            let start = if i == 0 { 0usize } else { read.ends[i-1] };
+            let good = branches::add(&mut s,&read.names[start..read.ends[i]],read.tags[i]);
+            assert good;
+        }
+    }
+    let mut lows: Vec<u64> = vec_new();
+    let mut highs: Vec<u64> = vec_new();
+    ranges(&l,&s,&routes,graph,&mut lows,&mut highs);
+    let width = lows.len();
+    assert width <= 16;
+    let mut marks = [0usize;16];
+    model::mark(&m,&mut marks);
+    let mut used = [false;16];
+    for i in 0usize..width { used[i] = marks[i] != 0; }
+    let line = field(&l,b"names");
+    let names = split(&line);
+    let teacher = field(&l,b"teacher");
+    let first = entry(&names,0);
+    let mut out: Vec<u8> = vec_new();
+    let mut values = cert_text::list();
+    if routes.len() > 0 {
+        let c = lgra_dynamic::record(&s,&routes,&first,&p,&used[0..width],&teacher,optimized);
+        put(&mut out,&c.code);
+        lgra_text::extend(&mut values,&c.values,0,width);
+    } else {
+        let name = field(&l,b"element");
+        match element::kind(&name) {
+            Some(k) => {
+                if graph {
+                    let c = lgra_dynamic::graph(k,&names,&p,&used[0..width],&teacher,optimized);
+                    put(&mut out,&c.code);
+                    lgra_text::extend(&mut values,&c.values,0,width);
+                    if optimized { fuse(&used,&mut highs); }
+                } else {
+                    let c = lgra_dynamic::sequence(k,&first,&p,&used[0..width],&teacher,optimized);
+                    put(&mut out,&c.code);
+                    lgra_text::extend(&mut values,&c.values,0,width);
+                }
+            },
+            None => { assert false; },
+        }
+    }
+    let range = words(&l,b"range");
+    assert range.len() == 2;
+    let prefix = field(&l,b"out");
+    let part = lstr_model::emit(&m,&values,&lows,&highs,range[0] as% i64,range[1] as% i64,&prefix);
+    if !part.good { put(&mut problem,b"cannot safely emit this model"); return out; }
+    let measure = field(&l,b"measure");
+    if equal(&measure,b"model") {
+        let mut columns = cert_text::list();
+        for i in 0usize..width {
+            let mut column = cert_text::copy(b"x");
+            cert_text::number(&mut column,i as u64);
+            cert_text::push(&mut columns,&column);
+        }
+        let plain = lstr_model::emit(&m,&columns,&lows,&highs,range[0] as% i64,range[1] as% i64,b"v");
+        if plain.good { size[0] = plain.statements.len()+plain.value.len(); }
+    }
+    let ty = field(&l,b"output");
+    put(&mut out,&part.statements);
+    let mut whole = cert_text::fill(b"({}) as {}",&part.value,&ty,b"");
+    if equal(&ty,b"bool") {
+        let test = cert_text::fill(b"({}) != 0",&part.value,b"",b"");
+        cert_text::reset(&mut whole,&test);
+    }
+    put(&mut out,&whole);
+    out
+}
+
+fn reduction(l: &Lines, p: &[u8], size: &mut [usize]) -> Drawn uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let mut drawn = lgra_text::drawn();
+    let body = reduction_body(&l,&p,false,&mut problem,&mut size);
+    cert_text::reset(&mut drawn.body,&body);
+    let name = field(&l,b"optimization");
+    if name.len() > 0 {
+        let other = reduction_body(&l,&p,true,&mut problem,&mut size);
+        cert_text::reset(&mut drawn.variant,&name);
+        cert_text::reset(&mut drawn.other,&other);
+    }
+    if problem.len() > 0 { return lgra_text::refused(&problem); }
+    drawn
+}
+
+fn draw(l: &Lines, p: &[u8], size: &mut [usize]) -> Drawn uses alloc {
+    let kind = field(&l,b"kind");
+    let line = field(&l,b"names");
+    let names = split(&line);
+    let teacher = field(&l,b"teacher");
+    let model = words(&l,b"model");
+    if equal(&kind,b"reduction") { return reduction(&l,&p,&mut size); }
+    if equal(&kind,b"feature") { return lgra_feature::draw(&model,&names,&p,&teacher); }
+    if equal(&kind,b"graph") { return lgra_graph::draw(&model,&names,&p,&teacher); }
+    if equal(&kind,b"hidden") { return lgra_hidden::draw(&model,&names,&p,&teacher); }
+    if equal(&kind,b"rows") {
+        let gate = words(&l,b"gate");
+        let r = ending(&l);
+        return lgra_outputs::draw_rows(&model,&names,&p,&teacher,rows(&l),&gate,&r,number(&l,b"all") == 1);
+    }
+    let shape = field(&l,b"record");
+    let parts = split(&shape);
+    let mut record: Vec<u8> = vec_new();
+    let mut fields = cert_text::list();
+    if entries(&parts) > 0 {
+        let head = entry(&parts,0);
+        put(&mut record,&head);
+        lgra_text::extend(&mut fields,&parts,1,entries(&parts));
+    }
+    lgra_outputs::draw_multi(&model,&names,&p,&teacher,number(&l,b"capacity"),&record,&fields)
+}
+
+// A body in the layout of a package, or the raw text with a remark.
+fn laid(code: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let good = lstr_body::body(&code,&mut out);
+    if good { return out; }
+    let mut raw = cert_text::copy(b"no layout for:\n");
+    put(&mut raw,&code);
+    raw
+}
+
+// Add one form, unless another one is asked for.
+fn put_form(out: &mut Vec<u8>, only: &[u8], name: &[u8], code: &[u8]) uses alloc {
+    if only.len() > 0 && !equal(&only,&name) { return; }
+    if only.len() == 0 {
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    let body = laid(&code);
+    put(&mut out,&body);
+    put(&mut out,b"\n");
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut path = [0u8;4096];
+    let n = os_arg(1,&mut path);
+    if n <= 0 { eprint_bytes(b"usage: text FILE\n"); return 2; }
+    let bytes = match std::fs::read(&path[0..n as usize],1048576) {
+        Ok(data) => data,
+        Err(_code) => { eprint_bytes(b"text: cannot read the case\n"); return 2; },
+    };
+    let lines = read(&bytes);
+    let mut size = [0usize;1];
+    let drawn = draw(&lines,b"learn",&mut size);
+    let mut out: Vec<u8> = vec_new();
+    if !drawn.good {
+        put(&mut out,b"refused: ");
+        put(&mut out,&drawn.problem);
+        put(&mut out,b"\n");
+        print_bytes(&out);
+        return 1;
+    }
+    let mut name = [0u8;64];
+    let given = os_arg(2,&mut name);
+    let mut only: Vec<u8> = vec_new();
+    if given > 0 { put(&mut only,&name[0..given as usize]); }
+    put(&mut out,b"size ");
+    if size[0] == 0 { size[0] = drawn.body.len(); }
+    cert_text::number(&mut out,size[0] as u64);
+    put(&mut out,b"\n");
+    let before = out.len();
+    put_form(&mut out,&only,b"standard",&drawn.body);
+    if drawn.variant.len() > 0 { put_form(&mut out,&only,&drawn.variant,&drawn.other); }
+    if out.len() == before { eprint_bytes(b"text: the network has no such form\n"); return 1; }
+    print_bytes(&out);
+    0
+}

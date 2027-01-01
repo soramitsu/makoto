@@ -1,0 +1,109 @@
+// A bounded decoder that exchanges channels in pairs and adds the clipped
+// position to one of them. The exchange is its own inverse, so the first row
+// and the parity of the index give every channel. No transition reads the
+// stamped channel.
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use lgra_text::Env;
+use lgra_text::define;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::set;
+use lgra_text::text;
+use lstr_rows::Rows;
+
+fn even_source(q: &handoff::Plan, i: usize) -> usize { q.even[i] }
+fn odd_source(q: &handoff::Plan, i: usize) -> usize { q.odd[i] }
+
+fn source(q: &handoff::Plan, i: usize, offset: usize) -> usize {
+    if offset == 0 { return even_source(&q,i); }
+    odd_source(&q,i)
+}
+
+// One row at the index plus offset. The position is at most 254, so its sum
+// with a byte fits u16 before the clip.
+fn push_row(code: &mut Vec<u8>, e: &Env, rows: Rows, model: &[u64], initial: &List,
+            q: &handoff::Plan, offset: usize) uses alloc
+{
+    line(&mut code,&e,b"if @o.len()>=@n {return @f;}");
+    let mut values = cert_text::list();
+    for i in 0usize..rows.width {
+        let from = source(&q,i,offset);
+        if i != q.stamp {
+            let name = entry(&initial,from);
+            cert_text::push(&mut values,&name);
+            continue;
+        }
+        let head = 16+14*from;
+        if lgra_clip::all_zero(&model[head..head+14]) {
+            let mut word = text(&e,b"@k as u8");
+            if offset == 1 {
+                let next = text(&e,b"(@k+1) as u8");
+                cert_text::reset(&mut word,&next);
+            }
+            cert_text::push(&mut values,&word);
+            continue;
+        }
+        let mut s = env();
+        let p = text(&e,b"@p");
+        let k = text(&e,b"@k");
+        let base = entry(&initial,from);
+        set(&mut s,b"p",&p);
+        set(&mut s,b"k",&k);
+        set(&mut s,b"b",&base);
+        lgra_text::set_number(&mut s,b"i",offset);
+        define(&mut s,b"v=@psum@i;s=@pstamp@i");
+        line(&mut code,&s,b"let @v=(@b as u16)+(@k as u16)+@iu16;
+                 let @s=if @v>255 {255u8} else {@v as u8};");
+        let name = text(&s,b"@s");
+        cert_text::push(&mut values,&name);
+    }
+    let row = lstr_rows::row(rows,&values);
+    let mut s = env();
+    let o = text(&e,b"@o");
+    set(&mut s,b"o",&o);
+    set(&mut s,b"r",&row);
+    line(&mut code,&s,b"vec_push(&mut @o,@r);");
+}
+
+pub fn supported(model: &[u64]) -> bool uses alloc {
+    let q = match handoff::plan(&model) {
+        Some(q) => q,
+        None => { return false; },
+    };
+    q.channels > 0
+}
+
+/// Write the loop after the rows are reserved, and say whether the decoder
+/// has this form. The recurrent loop remains for all others.
+pub fn emit(code: &mut Vec<u8>, p: &[u8], rows: Rows, context: &List, model: &[u64], initial: &List) -> bool
+    uses alloc
+{
+    let q = match handoff::plan(&model) {
+        Some(q) => q,
+        None => { return false; },
+    };
+    if entries(&context) != model[0] as usize || rows.width != q.channels
+        || entries(&initial) != rows.width || !rows.array { return false; }
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    define(&mut e,b"k=@pindex;n=@pcount;o=@pout");
+    let failure = lstr_rows::failure(rows);
+    set(&mut e,b"f",&failure);
+    let out = text(&e,b"@o");
+    let done = lstr_rows::success(rows,&out);
+    set(&mut e,b"s",&done);
+    line(&mut code,&e,b"let mut @k:usize=0;
+        while @k+1<@n
+        invariant @k<=@n
+        invariant @n<=capacity(@o)
+        invariant @n<=255
+        decreases @n-@k {");
+    push_row(&mut code,&e,rows,&model,&initial,&q,0);
+    push_row(&mut code,&e,rows,&model,&initial,&q,1);
+    line(&mut code,&e,b"@k=@k+2; } if @k<@n {");
+    push_row(&mut code,&e,rows,&model,&initial,&q,0);
+    line(&mut code,&e,b"} if @o.len()>255 {return @f;} @s");
+    true
+}

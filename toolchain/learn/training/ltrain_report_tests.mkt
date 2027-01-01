@@ -1,0 +1,107 @@
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::text_is;
+use ltrain_report::Checked;
+use ltrain_report::make;
+
+fn request() -> lpkg_options::Options uses alloc {
+    let mut args = cert_text::list();
+    cert_text::push(&mut args,b"--item");
+    cert_text::push(&mut args,b"meter::sample");
+    cert_text::push(&mut args,b"--max-error");
+    cert_text::push(&mut args,b"0");
+    cert_text::push(&mut args,b"--optimize");
+    cert_text::push(&mut args,b"accuracy");
+    lpkg_options::parse(&args)
+}
+
+#[test]
+fn reports_the_winning_attempt_and_its_checked_interface() uses alloc {
+    let mut d = cert_value::new();
+    let mut t = ltrain_selection::start(&mut d,false,false);
+    let mut why: Vec<u8> = vec_new();
+    let ranks = [1usize;1];
+    ltrain_selection::offer(&mut t,&ranks,b"endpoints",b"");
+    ltrain_selection::reject(&t,&mut d);
+    let validation = cert_value::table(&mut d);
+    lbench_json::put_count(&mut d,validation,b"inputs",256);
+    assert ltrain_selection::accept(&mut t,&mut d,validation,NONE,&mut why) == Some(true);
+    let model = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,model,b"family",b"constant");
+    let mut o = request();
+    assert o.problem.len() == 0 && o.implicit;
+    let id = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let before = cert_digest::of(b"source-tree",b"old");
+    let after = cert_digest::of(b"source-tree",b"new");
+    let reviewed = cert_digest::of(b"review",b"reviewed");
+    let mut c = Checked { attempt: 0, input: before, output: after, review: reviewed,
+        obligations: 13, assumptions: 2, model: model, validation: validation, equivalence: NONE };
+    assert make(&mut d,&o,&t,&c,&id,b"copied",&mut why) == NONE;
+    c.attempt = 1;
+    assert make(&mut d,&o,&t,&c,b"short",b"copied",&mut why) == NONE;
+    cert_text::put(&mut o.equivalence,b"all");
+    assert make(&mut d,&o,&t,&c,&id,b"copied",&mut why) == NONE;
+    c.equivalence = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,c.equivalence,b"status",b"proved");
+    let mut ok: Vec<u8> = vec_new();
+    let n = make(&mut d,&o,&t,&c,&id,b"copied",&mut ok);
+    assert n != NONE && ok.len() == 0;
+    let bytes = ltrain_report::saved(&d,n);
+    assert bytes.len() > 2 && bytes[1] == 10 && bytes[bytes.len()-1] == 10;
+    let mut read = cert_value::new();
+    let r = cert_json::any(&bytes,&mut read,&mut ok);
+    assert r != NONE && ok.len() == 0 && cert_value::same(&d,n,&read,r);
+    assert text_is(&d,find(&d,n,b"schema"),b"makoto.learn.v1");
+    assert text_is(&d,find(&d,n,b"as"),b"meter::sample_learned");
+    assert text_is(&d,find(&d,n,b"item"),b"meter::sample");
+    assert text_is(&d,find(&d,n,b"teacher_model"),b"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    assert text_is(&d,find(&d,n,b"optimize"),b"accuracy");
+    assert text_is(&d,find(&d,n,b"review_digest"),&c.review);
+    assert text_is(&d,find(&d,n,b"input_sources"),&c.input);
+    assert text_is(&d,find(&d,n,b"output_sources"),&c.output);
+    assert text_is(&d,find(&d,find(&d,n,b"generated_target"),b"contract"),b"copied");
+    assert find(&d,n,b"equivalence") == c.equivalence;
+    assert find(&d,n,b"model") == model && find(&d,n,b"validation") == validation;
+    assert cert_value::value(&d,find(&d,n,b"selected_attempt")) == 1;
+    let goals = find(&d,n,b"proof");
+    assert cert_value::value(&d,find(&d,goals,b"obligations")) == 13;
+    assert cert_value::value(&d,find(&d,goals,b"assumptions")) == 2;
+}
+
+fn rendering(json: &[u8], description: &[u8], ns: &[u8], speed: &[u8], expected: &[u8]) -> bool uses alloc {
+    let mut d = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let n = cert_json::any(&json,&mut d,&mut why);
+    if n == NONE || why.len() != 0 { return false; }
+    match ltrain_summary::human(&d,n,b"result",&description,&ns,&speed) {
+        None => expected.len() == 0,
+        Some(bytes) => expected.len() > 0 && std::bytes::equal(&bytes,&expected),
+    }
+}
+
+#[test]
+fn summaries_separate_training_from_the_claim_and_timing() uses alloc {
+    let mut json = cert_text::copy(b"{\"item\":\"a::x\",\"as\":\"a::y\",\"model\":{\"family\":\"scale\",\"divisor\":5},\"equivalence\":{},");
+    cert_text::put(&mut json,b"\"selection\":\"native\",\"attempts\":[{},{\"native\":{\"rows\":32}}],\"selected_attempt\":1,");
+    cert_text::put(&mut json,b"\"validation\":{\"inputs\":6,\"exact\":5,\"max_error\":1,\"teacher_steps\":33,\"candidate_steps\":22,\"probes\":{\"pool_size\":16}}}");
+    let mut expected = cert_text::copy(b"a::x \xe2\x86\x92 a::y using scale with divisor 5\nAdaptively queried 6 of 16 pool rows for fitting.\n");
+    cert_text::put(&mut expected,b"5 exact out of 6 inputs, maximum error 1. Training validation.\nFinite domain.\nInterpreter steps on validation inputs: 33 \xe2\x86\x92 22.\n");
+    cert_text::put(&mut expected,b"Selected candidate 2 at 1.250 ns per call in batches (1.50\xc3\x97 relative to teacher, 32 cases).\nChecked package and learn.json written to result\n");
+    assert rendering(&json,b"Finite domain.",b"1.250",b"1.50",&expected);
+    assert rendering(&json,b"",b"1.250",b"1.50",b"");
+    assert rendering(&json,b"Finite domain.",b"",b"",b"");
+}
+
+#[test]
+fn summaries_show_warm_validation_and_guarded_lookup_counts() uses alloc {
+    let mut json = cert_text::copy(b"{\"item\":\"a::x\",\"as\":\"a::y\",\"model\":{\"seed\":{\"family\":\"tree\"}},\"optimize\":\"time-to-target\",");
+    cert_text::put(&mut json,b"\"validation\":{\"seed\":{\"inputs\":4},\"selection_rows\":[{},{},{}],\"faster\":2,\"slower\":1,\"teacher_steps\":21,\"candidate_steps\":13}}");
+    let mut expected = cert_text::copy(b"a::x \xe2\x86\x92 a::y using model\nLearned tree seed on 4 inputs. Kept the original guard and contract.\n");
+    cert_text::put(&mut expected,b"Compared full searches on 3 separate inputs. Fewer Core steps on 2, more on 1.\nInterpreter steps on validation inputs: 21 \xe2\x86\x92 13.\nChecked package and learn.json written to result\n");
+    assert rendering(&json,b"",b"",b"",&expected);
+    let mut other = cert_text::copy(b"{\"item\":\"x::a\",\"as\":\"x::b\",\"model\":{\"family\":\"lookup\"},");
+    cert_text::put(&mut other,b"\"validation\":{\"direct_hits\":3,\"inputs\":5,\"probe_queries\":80,\"probe_keys\":4,\"teacher_steps\":90,\"candidate_steps\":27}}");
+    let mut lookup = cert_text::copy(b"x::a \xe2\x86\x92 x::b using lookup\n3 direct predictions out of 5 training keys\nCompared 80 queries over the first 4 keys. The proof covers the declared contract.\n");
+    cert_text::put(&mut lookup,b"Interpreter steps on validation inputs: 90 \xe2\x86\x92 27.\nChecked package and learn.json written to result\n");
+    assert rendering(&other,b"",b"",b"",&lookup);
+}

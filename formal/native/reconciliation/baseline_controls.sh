@@ -75,7 +75,7 @@ archive_controls() {
     "$mutations" manifests "$manifest" >"$work/edits"
     "$baseline" archive-manifests "$root" "$work" >"$work/plan"
     while IFS=$'\t' read -r key part label reason; do
-        [[ $part == manifest.json ]]
+        [[ $part == manifest.json ]] || { echo "the plan changes another file: $part" >&2; exit 1; }
         one_edit "$manifest" "$work/$key" "$label" "$reason" verify_copy
     done <"$work/plan"
     for name in main.rs oracles.rs selfcheck.rs timing.rs; do
@@ -117,7 +117,7 @@ archive_controls() {
     "$baseline" archive-images "$root" "$work" >"$work/plan"
     mv "$manifest" "$work/original"
     while IFS=$'\t' read -r key part label reason; do
-        [[ $part == measure ]]
+        [[ $part == measure ]] || { echo "the plan changes another file: $part" >&2; exit 1; }
         if cmp -s "$root/measure" "$work/$key"; then exit 1; fi
         "$mutations" rehash "$work/original" "$work/$key" measure >"$manifest"
         cp "$work/$key" "$root/measure"

@@ -229,7 +229,7 @@ validate_layout() (
     merge_fields record interleave interleave
     "$OBSERVER_STREAM" wire-edits sharedBytes lookupBytes > wire-count
     "$OBSERVER_STREAM" stream-edits arenaLog searchLog replyLog expected canonical > stream-count
-    [[ $(cat wire-count) == 40 && $(cat stream-count) == 74 ]]
+    [[ $(cat wire-count) == 40 && $(cat stream-count) == 74 ]] || exit 1
     attach_lookup
     "$CONDITION_CAPTURE" predicate-edits lookup-inputs positions > tests-edited
     "$ARENA_INPUTS" value tests-edited /0 > predicate-rejections
@@ -254,7 +254,7 @@ run_history() {
         observe_guard "$layout" "$layout" 1
         validate_layout "$layout"
     done
-    [[ $(wc -c < System/tags) -eq 2767 && $(wc -c < Reuse/tags) -eq 2768 && $(wc -c < Fresh/tags) -eq 2767 ]]
+    [[ $(wc -c < System/tags) -eq 2767 && $(wc -c < Reuse/tags) -eq 2768 && $(wc -c < Fresh/tags) -eq 2767 ]] || exit 1
     (
         cd Fresh
         "$HEADER_RECORDS" controls other > reordered
@@ -284,7 +284,7 @@ separation_controls() (
     "$ARENA_INPUTS" value record /transfers > baseline
     local n
     n=$("$ARENA_INPUTS" count redirects)
-    [[ $n == 4 ]]
+    [[ $n == 4 ]] || exit 1
     for ((i=0; i<n; i++)); do
         printf '%s' "$i" > index
         "$ARENA_INPUTS" value redirects "/$i" > redirect

@@ -1,0 +1,100 @@
+// The new function with the contract of another one: its declaration for the
+// specification and a stub for the module, before there is a body.
+//
+// Interface
+//   declare(interface, implementation, module, name, target, stub, declaration, problem) -> bool
+//                       reads both sources of the module. `stub` and `declaration`
+//                       get the text for lpkg_body::appended. The examples of
+//                       the original go along, each in the file that has it
+//
+// Every expression keeps its spelling. Only the names of the function and of
+// the examples' callee change, where the parser finds them, never by a search
+// in the text.
+use cert_text::fill;
+use cert_text::put;
+use syn_ast::Ast;
+use syn_ast::get;
+
+const PARSE: [u8; 21] = b"cannot parse {} of {}";
+const FIND: [u8; 31] = b"expected a non-generic {} of {}";
+
+fn refuse(problem: &mut Vec<u8>, template: &[u8], noun: &[u8], module: &[u8], name: &[u8]) uses alloc {
+    let path = fill(b"{}::{}",&module,&name,b"");
+    let text = fill(&template,&noun,&path,b"");
+    put(&mut problem,&text);
+}
+
+fn parse(k: &mut syn_parse::Parser, source: &[u8], role: usize) -> Option<usize> uses alloc {
+    if !syn_utf8::check(&mut k.diags,&source,0) { return None; }
+    let file = syn_parse::parse(&mut k,&source,0,role);
+    if diag::error_count(&k.diags) != 0 { return None; }
+    Some(get(&k.tree,file,syn_ast::FILE_ITEMS))
+}
+
+fn find(a: &Ast, items: usize, name: &[u8]) -> usize {
+    for i in 0usize..syn_ast::len(&a,items) {
+        let one = syn_ast::item(&a,items,i);
+        if syn_ast::kind(&a,one) != syn_ast::FN_ITEM || get(&a,one,syn_ast::ITEM_GENERICS) != 0 { continue; }
+        if syn_ast::named(&a,get(&a,one,syn_ast::ITEM_NAME),&name) { return one; }
+    }
+    0
+}
+
+// The text of an item with another name at one place.
+fn renamed(a: &Ast, source: &[u8], item: usize, at: usize, target: &[u8], out: &mut Vec<u8>) uses alloc {
+    put(&mut out,&source[syn_ast::lo(&a,item)..syn_ast::lo(&a,at)]);
+    put(&mut out,&target);
+    put(&mut out,&source[syn_ast::hi(&a,at)..syn_ast::hi(&a,item)]);
+}
+
+fn examples(a: &Ast, source: &[u8], items: usize, module: &[u8], name: &[u8], target: &[u8], out: &mut Vec<u8>) uses alloc {
+    let mut some = false;
+    for i in 0usize..syn_ast::len(&a,items) {
+        let one = syn_ast::item(&a,items,i);
+        if syn_ast::kind(&a,one) != syn_ast::EXAMPLE_ITEM { continue; }
+        let path = get(&a,one,syn_ast::EXAMPLE_CALLEE);
+        let callee = get(&a,path,syn_ast::PATH_NAME);
+        let prefix = get(&a,path,syn_ast::PATH_PREFIX);
+        if !syn_ast::named(&a,callee,&name) || prefix != 0 && !syn_ast::named(&a,prefix,&module) { continue; }
+        if !some { cert_text::byte(&mut out,10); }
+        some = true;
+        cert_text::byte(&mut out,10);
+        renamed(&a,&source,one,callee,&target,&mut out);
+    }
+}
+
+pub fn declare(interface: &[u8], implementation: &[u8], module: &[u8], name: &[u8], target: &[u8], stub: &mut Vec<u8>,
+               declaration: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut k = syn_parse::parser();
+    let items = match parse(&mut k,&interface,syn_ast::ROLE_SPEC) {
+        Some(list) => list,
+        None => { refuse(&mut problem,&PARSE,b"specification",&module,&name); return false; },
+    };
+    let declared = find(&k.tree,items,&name);
+    if declared == 0 { refuse(&mut problem,&FIND,b"declaration",&module,&name); return false; }
+    renamed(&k.tree,&interface,declared,get(&k.tree,declared,syn_ast::ITEM_NAME),&target,&mut declaration);
+    examples(&k.tree,&interface,items,&module,&name,&target,&mut declaration);
+
+    let mut b = syn_parse::parser();
+    let own = match parse(&mut b,&implementation,syn_ast::ROLE_IMPL) {
+        Some(list) => list,
+        None => { refuse(&mut problem,&PARSE,b"implementation",&module,&name); return false; },
+    };
+    let f = find(&b.tree,own,&name);
+    if f == 0 { refuse(&mut problem,&FIND,b"implementation",&module,&name); return false; }
+    let result_type = get(&b.tree,f,syn_ast::FN_RET);
+    if result_type == 0 { put(&mut problem,b"expected a return type"); return false; }
+    put(&mut stub,b"pub fn ");
+    put(&mut stub,&target);
+    put(&mut stub,&implementation[syn_ast::hi(&b.tree,get(&b.tree,f,syn_ast::ITEM_NAME))..syn_ast::hi(&b.tree,result_type)]);
+    let clauses = get(&b.tree,f,syn_ast::FN_CLAUSES);
+    for i in 0usize..syn_ast::len(&b.tree,clauses) {
+        let one = syn_ast::item(&b.tree,clauses,i);
+        if syn_ast::kind(&b.tree,one) != syn_ast::USES { continue; }
+        cert_text::byte(&mut stub,32);
+        put(&mut stub,&implementation[syn_ast::lo(&b.tree,one)..syn_ast::hi(&b.tree,one)]);
+    }
+    put(&mut stub,b" { unreachable }");
+    examples(&b.tree,&implementation,own,&module,&name,&target,&mut stub);
+    true
+}

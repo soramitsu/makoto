@@ -1,0 +1,621 @@
+// Closed goals with given values: the cases of the Rust tests of the
+// comparison, crates/ukehi/src/compat and crates/ukehi/tests at revision
+// 48cecfbf. The expected answers are the assertions of these tests.
+//
+// The file `values` of a directory has a line for each step, with tabs
+// between its words. DIR/A.json is the Core of a program A.
+//   case NAME A B       a comparison of A with B
+//   old MODULE OWNER    an owner, also `new`, and `own` for both versions
+//   ask REQUEST         the seven fields of a request, see ob_compat
+//   made                build the goals
+//   broken TEXT         or: that is refused with this text
+// A goal is named by the name of its request, its rule and a part of its
+// description. An empty rule or part fits every goal. All goals with the name
+// must do what the step says. For `yes` one of them is enough.
+//   yes GOAL TUPLE      these values are a counterexample
+//   no GOAL TUPLE       they are not one: the closed goal is false
+//   takes GOAL TUPLE    the values fit the variables
+//   error GOAL TUPLE TEXT   they do not. An empty text stands for any reason
+//   fails GOAL NUMBERS  the goal is false for these numbers, whatever its
+//   holds GOAL NUMBERS  rule is, and it is true
+//   roles GOAL WORDS    the variables: entry N, result, final N or base, each
+//                       with old or new for its side
+//   premises GOAL WORD N    N premises come from a clause with this word first
+//   claim GOAL A B      the claim is the equation of two numbers
+//   text GOAL WORDS     the statement has these words
+//   some GOAL           there is one
+//   ids WORDS           the name of every goal begins with these words
+//   rules NAME RULES    the rules of a request, each one once
+//   parts A B ...       the comparison program has each text once, in order
+//   unknown N TEXT      the reason why the N-th request without goals has none
+//   type N NAME         the name of a type of the comparison program
+//   spec N VALUE FLAG   specification function N of one number
+//   moves T U VALUE NEW FLAG    ["some", variant VALUE of enum T] of the
+//                       refinement before it is, in the other version, the
+//                       variant NEW of enum U. T and U are the refinements
+//   twin old|new MODULE OWNER   the same goals with one more owner
+//   less old|new MODULE TEXT    without this owner the build is refused
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entry;
+use cert_text::fill;
+use np_compute::Rules;
+use ob_compat::Context;
+use ob_items::OB;
+use ob_items::OB_BINDERS;
+use ob_items::OB_CLAIM;
+use ob_items::OB_FACTS;
+use ob_items::OB_ID;
+use ob_items::OB_WHAT;
+use ob_items::Obligations;
+use ob_world::name_text;
+
+const TRUE: u64 = 1;
+const FALSE: u64 = 2;
+
+struct Input { before: Vec<u8>, after: Vec<u8>, first: Vec<u8>, second: Vec<u8>, asks: Vec<u8>, names: List }
+
+fn is(a: &[u8], b: &[u8]) -> bool { std::byte_index::compare(&a, &b) == 0 }
+
+pub fn goals(c: &Context) -> Obligations uses alloc {
+    let mut list: Vec<u64> = vec_new();
+    for i in 0usize..c.goals.list.len() { ob_term::push(&mut list, c.goals.list[i]); }
+    let made = Obligations { list: list };
+    made
+}
+
+fn decimal(words: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..words.len() {
+        if words[i] < 48 || words[i] > 57 || n > 1000000 { return 1000000; }
+        n = 10 * n + (words[i] as usize) - 48;
+    }
+    n
+}
+
+// The words between tabs, or between spaces.
+fn split(words: &[u8], mark: u8) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut from = 0usize;
+    for i in 0usize..words.len() + 1 {
+        if i < words.len() && words[i] != mark { continue; }
+        cert_text::push(&mut out, &words[from..i]);
+        from = i + 1;
+    }
+    out
+}
+
+fn word(f: &List, i: usize) -> Vec<u8> uses alloc { if i < cert_text::entries(&f) { entry(&f, i) } else { vec_new() } }
+
+// ---- The goals of a case ----------------------------------------------------------
+
+fn description(c: &Context, n: usize) -> Vec<u8> uses alloc { name_text(&c.w, c.goals.list[OB * n + OB_WHAT]) }
+
+fn rule_of(c: &Context, n: usize) -> Vec<u8> uses alloc {
+    let mut own: Vec<u8> = vec_new();
+    ob_compat::rule_name(c.entries[ob_compat::ROW * n + ob_compat::ROW_RULE], &mut own);
+    own
+}
+
+fn name_of(c: &Context, q: &Input, n: usize) -> Vec<u8> uses alloc { entry(&q.names, c.entries[ob_compat::ROW * n + ob_compat::ROW_REQUEST] as usize) }
+
+fn count(c: &Context) -> usize { c.goals.list.len() / OB }
+
+// The goals with the name in fields 1, 2 and 3.
+fn chosen(c: &Context, q: &Input, f: &List) -> Vec<usize> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    let name = word(&f, 1);
+    let rule = word(&f, 2);
+    let what = word(&f, 3);
+    if is(&name, b"last") { if count(&c) > 0 { cert_text::cell(&mut out, count(&c) - 1); } return out; }
+    for n in 0usize..count(&c) {
+        let own = name_of(&c, &q, n);
+        let kind = rule_of(&c, n);
+        let words = description(&c, n);
+        if is(&own, &name) && (rule.len() == 0 || is(&kind, &rule)) && (what.len() == 0 || cert_text::has(&words, &what)) { cert_text::cell(&mut out, n); }
+    }
+    out
+}
+
+fn decided(c: &mut Context, r: &Rules, claim: u64) -> u64 uses alloc {
+    let mut g = np_goal::new_goal(claim);
+    np_compute::compute(&r, &mut g, &mut c.w.t);
+    let k = ob_term::kind(&c.w.t, g.claim);
+    if k == ob_term::TRUE { return TRUE; }
+    if k == ob_term::FALSE { return FALSE; }
+    0
+}
+
+// The value of the closed goal, which has to be another goal than before.
+fn closed(c: &mut Context, r: &Rules, n: usize, words: &[u8], why: &mut Vec<u8>) -> u64 uses alloc {
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let tuple = cert_json::read(&words, &mut d, &mut problem);
+    if tuple == cert_value::NONE || cert_value::kind(&d, tuple) != cert_value::ARRAY { cert_text::reset(&mut why, b"the values are not a list"); return 0; }
+    let made = match dr_compat_refute::refute(&mut c, &r, n, &d, tuple, &mut why) { Some(goal) => goal, None => { return 0; }, };
+    if made.list.len() != OB || made.list[OB_BINDERS] != 0 || made.list[OB_FACTS] != 0 { cert_text::reset(&mut why, b"the closed goal has variables or premises"); return 0; }
+    let all = goals(&c);
+    let first = match ob_goals::goal_statement(&mut c.w, &all, n) { Some(text) => text, None => { cert_text::reset(&mut why, b"the goal has no text"); return 0; }, };
+    let second = match ob_goals::goal_statement(&mut c.w, &made, 0) { Some(text) => text, None => { cert_text::reset(&mut why, b"the closed goal has no text"); return 0; }, };
+    if is(&first, &second) { cert_text::reset(&mut why, b"the closed goal has the statement of the open one"); return 0; }
+    let v = decided(&mut c, &r, made.list[OB_CLAIM]);
+    if v == 0 { cert_text::reset(&mut why, b"the closed goal has no value"); }
+    v
+}
+
+fn refuting(c: &mut Context, r: &Rules, all: &[usize], words: &[u8], wanted: bool) -> Vec<u8> uses alloc {
+    let mut seen = false;
+    for i in 0usize..all.len() {
+        let mut why: Vec<u8> = vec_new();
+        let v = closed(&mut c, &r, all[i], &words, &mut why);
+        if v == 0 { return why; }
+        if v == TRUE { seen = true; }
+    }
+    if seen == wanted { return vec_new(); }
+    if wanted { return copy(b"the values are no counterexample"); }
+    copy(b"the values are a counterexample")
+}
+
+fn taken(c: &mut Context, r: &Rules, all: &[usize], words: &[u8], text: &[u8], wanted: bool) -> Vec<u8> uses alloc {
+    for i in 0usize..all.len() {
+        let mut d = cert_value::new();
+        let mut problem: Vec<u8> = vec_new();
+        let tuple = cert_json::read(&words, &mut d, &mut problem);
+        if tuple == cert_value::NONE { return problem; }
+        let mut why: Vec<u8> = vec_new();
+        let mut good = false;
+        match dr_compat_refute::refute(&mut c, &r, all[i], &d, tuple, &mut why) { Some(_) => { good = true; }, None => {}, }
+        if good && !wanted { return copy(b"the values are accepted"); }
+        if !good && wanted { return why; }
+        if !good && why.len() == 0 { return copy(b"no reason"); }
+        if !good && text.len() > 0 && !is(&why, &text) { return why; }
+    }
+    vec_new()
+}
+
+// The goal for numbers, without a look at its rule and at their ranges.
+fn numbers(c: &mut Context, r: &Rules, all: &[usize], words: &[u8], wanted: u64) -> Vec<u8> uses alloc {
+    for i in 0usize..all.len() {
+        let bs = ob_goals::oldest_first(&c.w, c.goals.list[OB * all[i] + OB_BINDERS]);
+        let own = split(&words, 32);
+        let given = if words.len() == 0 { 0usize } else { cert_text::entries(&own) };
+        if given != bs.len() { return copy(b"another number of variables"); }
+        let mut actuals = np_map::new_table();
+        for k in 0usize..bs.len() {
+            let one = entry(&own, k);
+            let v = ob_term::int_text(&one, &mut c.w.t);
+            np_map::set(&mut actuals, c.w.heap[(bs[k] as usize) + 1], v);
+        }
+        let made = dr_compat_refute::close(&mut c, all[i], &actuals);
+        // The closed goal says that the premises hold and the claim does not.
+        let v = decided(&mut c, &r, made.list[OB_CLAIM]);
+        if v == 0 { return copy(b"the goal has no value"); }
+        if v != wanted { return if v == TRUE { copy(b"the goal is false") } else { copy(b"the goal is true") }; }
+    }
+    vec_new()
+}
+
+fn role(c: &Context, v: u64) -> Vec<u8> uses alloc {
+    let k = dr_compat_refute::part(&c, v, ob_compat::V_ROLE);
+    let mut out = copy(b"base");
+    if k == ob_compat::RESULT { cert_text::reset(&mut out, b"result"); }
+    if k == ob_compat::ENTRY { cert_text::reset(&mut out, b"entry "); }
+    if k == ob_compat::FINAL { cert_text::reset(&mut out, b"final "); }
+    if k == ob_compat::ENTRY || k == ob_compat::FINAL { cert_text::number(&mut out, dr_compat_refute::part(&c, v, ob_compat::V_AT)); }
+    if dr_compat_refute::part(&c, v, ob_compat::V_SIDE) == ob_compat::OLD { cert_text::put(&mut out, b" old"); } else { cert_text::put(&mut out, b" new"); }
+    out
+}
+
+fn roles(c: &Context, n: usize) -> Vec<u8> uses alloc {
+    let vs = dr_compat_refute::variables(&c, n);
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..vs.len() {
+        if i > 0 { cert_text::put(&mut out, b", "); }
+        let one = role(&c, vs[i]);
+        cert_text::put(&mut out, &one);
+    }
+    out
+}
+
+fn premises(c: &Context, n: usize, first: &[u8]) -> usize uses alloc {
+    let hs = ob_goals::oldest_first(&c.w, c.goals.list[OB * n + OB_FACTS]);
+    let mut k = 0usize;
+    for i in 0usize..hs.len() {
+        let origin = name_text(&c.w, c.w.heap[(hs[i] as usize) + 2]);
+        if origin.len() >= first.len() && is(&origin[0..first.len()], &first) { k += 1; }
+    }
+    k
+}
+
+fn same(got: &[u8], wanted: &[u8]) -> Vec<u8> uses alloc {
+    if is(&got, &wanted) { return vec_new(); }
+    fill(b"`{}`, and not `{}`", &got, &wanted, b"")
+}
+
+fn observed(c: &mut Context, r: &Rules, all: &[usize], step: &[u8], f: &List) -> Vec<u8> uses alloc {
+    let first = word(&f, 4);
+    let second = word(&f, 5);
+    for i in 0usize..all.len() {
+        let n = all[i];
+        if is(&step, b"roles") {
+            let own = roles(&c, n);
+            let why = same(&own, &first);
+            if why.len() > 0 { return why; }
+            continue;
+        }
+        if is(&step, b"premises") {
+            if premises(&c, n, &first) != decimal(&second) { return copy(b"another number of premises"); }
+            continue;
+        }
+        if is(&step, b"claim") {
+            let a = ob_term::int_text(&first, &mut c.w.t);
+            let b = ob_term::int_text(&second, &mut c.w.t);
+            let wanted = ob_term::eq(a, b, &mut c.w.t);
+            if c.goals.list[OB * n + OB_CLAIM] != wanted { return copy(b"another claim"); }
+            continue;
+        }
+        let list = goals(&c);
+        let text = match ob_goals::goal_statement(&mut c.w, &list, n) { Some(made) => made, None => { return copy(b"the goal has no text"); }, };
+        if !cert_text::has(&text, &first) { return text; }
+    }
+    vec_new()
+}
+
+// ---- The comparison program ---------------------------------------------------------
+
+fn parts(c: &Context, f: &List) -> Vec<u8> uses alloc {
+    let text = match ob_compat::program(&c) { Some(words) => words, None => { return copy(b"no comparison program"); }, };
+    let mut from = 0usize;
+    for i in 1usize..cert_text::entries(&f) {
+        let one = entry(&f, i);
+        let mut seen = 0usize;
+        let mut place = 0usize;
+        let mut at = 0usize;
+        while at + one.len() <= text.len() {
+            if is(&text[at..at + one.len()], &one) { seen += 1; place = at; }
+            at += 1;
+        }
+        if seen != 1 || place < from { return fill(b"the program does not have `{}` once at its place", &one, b"", b""); }
+        from = place;
+    }
+    vec_new()
+}
+
+// Specification function N of one number.
+fn applied(c: &mut Context, r: &Rules, f: &List) -> Vec<u8> uses alloc {
+    let id = word(&f, 1);
+    let value = word(&f, 2);
+    let flag = word(&f, 3);
+    let head = match ob_render::spec_fn_term(&mut c.w, decimal(&id) as u64, 0) { Some(made) => made, None => { return copy(b"no such function"); }, };
+    let v = ob_term::int_text(&value, &mut c.w.t);
+    let xs = [v];
+    let claim = ob_term::app(head, &xs, &mut c.w.t);
+    let got = decided(&mut c, &r, claim);
+    let wanted = if is(&flag, b"true") { TRUE } else { FALSE };
+    if got == wanted { vec_new() } else { copy(b"another value") }
+}
+
+fn base_of(c: &Context, id: u64) -> u64 {
+    let d = image::item(&c.w.p, image::get(&c.w.p, c.w.p.root, core_ids::PROGRAM_TYPES), id as usize);
+    let under = image::get(&c.w.p, image::payload(&c.w.p, d), core_ids::REFINEDEF_BASE);
+    image::payload(&c.w.p, under)
+}
+
+fn optional(c: &mut Context, id: u64) -> Option<u64> uses alloc {
+    let inner = [core_ids::TY_REFINED, id];
+    let one = image::node(&mut c.w.p, &inner)?;
+    let outer = [core_ids::TY_OPTION, one];
+    image::node(&mut c.w.p, &outer)
+}
+
+fn moved(c: &mut Context, r: &Rules, f: &List) -> Option<u64> uses alloc {
+    let one = word(&f, 1);
+    let two = word(&f, 2);
+    let three = word(&f, 3);
+    let four = word(&f, 4);
+    let a = decimal(&one) as u64;
+    let b = decimal(&two) as u64;
+    let from = optional(&mut c, a)?;
+    let to = optional(&mut c, b)?;
+    let under = base_of(&c, a);
+    let over = base_of(&c, b);
+    let v = ob_render::variant_term(&mut c.w, under, decimal(&three) as u64, 0)?;
+    let x = ob_term::call1(b"some", v, &mut c.w.t);
+    let made = ob_compat::transported(&mut c, from, to, x)?;
+    let u = ob_render::variant_term(&mut c.w, over, decimal(&four) as u64, 0)?;
+    let y = ob_term::call1(b"some", u, &mut c.w.t);
+    let claim = ob_term::eq(made, y, &mut c.w.t);
+    Some(decided(&mut c, &r, claim))
+}
+
+fn transport(c: &mut Context, r: &Rules, f: &List) -> Vec<u8> uses alloc {
+    let flag = word(&f, 5);
+    let got = match moved(&mut c, &r, &f) { Some(v) => v, None => { return copy(b"the value cannot be moved"); }, };
+    let wanted = if is(&flag, b"true") { TRUE } else { FALSE };
+    if got == wanted { vec_new() } else { copy(b"another value") }
+}
+
+// ---- Two builds -----------------------------------------------------------------------
+
+fn built(q: &Input, first: &[u8], second: &[u8], asks: &[u8], why: &mut Vec<u8>) -> Option<Context> uses alloc {
+    ob_compat::build(&q.before, &first, &q.after, &second, &asks, 1, &mut why)
+}
+
+// Everything that a build says, as one text.
+fn said(c: &mut Context) -> Option<Vec<u8>> uses alloc {
+    let mut out = ob_compat::program(&c)?;
+    let defs = ob_defs::defs_text(&mut c.w)?;
+    cert_text::put(&mut out, &defs);
+    let list = goals(&c);
+    for n in 0usize..count(&c) {
+        let id = name_text(&c.w, list.list[OB * n + OB_ID]);
+        let what = description(&c, n);
+        let rule = rule_of(&c, n);
+        let line = fill(b"\n{} {} {} ", &id, &rule, &what);
+        cert_text::put(&mut out, &line);
+        cert_text::number(&mut out, c.entries[ob_compat::ROW * n + ob_compat::ROW_REQUEST]);
+        let own = roles(&c, n);
+        cert_text::put(&mut out, &own);
+        let vs = dr_compat_refute::variables(&c, n);
+        let bs = ob_goals::oldest_first(&c.w, list.list[OB * n + OB_BINDERS]);
+        let mut bound: Vec<u64> = vec_new();
+        let mut guards: Vec<u64> = vec_new();
+        for i in 0usize..bs.len() {
+            ob_term::push(&mut bound, c.w.heap[(bs[i] as usize) + 1]);
+            ob_term::push(&mut bound, c.w.heap[(bs[i] as usize) + 2]);
+        }
+        for i in 0usize..vs.len() {
+            let ty = dr_compat_refute::part(&c, vs[i], ob_compat::V_TYPE);
+            let carrier = ob_render::carrier_of(&mut c.w, ty, 0)?;
+            let words = ob_term::carrier_text(carrier, &c.w.t)?;
+            cert_text::put(&mut out, &words);
+            for k in 0usize..2 {
+                let guard = dr_compat_refute::part(&c, vs[i], ob_compat::V_GUARD + k);
+                if guard > 0 { ob_term::push(&mut guards, guard); }
+            }
+        }
+        let guarded = ob_term::statement(&bound, &guards, list.list[OB * n + OB_CLAIM], &c.w.t)?;
+        cert_text::put(&mut out, &guarded);
+        let text = ob_goals::goal_statement(&mut c.w, &list, n)?;
+        cert_text::put(&mut out, &text);
+    }
+    for i in 0usize..c.unknown.len() / 2 {
+        cert_text::number(&mut out, c.unknown[2 * i]);
+        let words = name_text(&c.w, c.unknown[2 * i + 1]);
+        cert_text::put(&mut out, &words);
+    }
+    Some(out)
+}
+
+fn twin(q: &Input, c: &mut Context, f: &List) -> Vec<u8> uses alloc {
+    let side = word(&f, 1);
+    let module = word(&f, 2);
+    let owner = word(&f, 3);
+    let line = fill(b"{} {}\n", &module, &owner, b"");
+    let mut first = copy(&q.first);
+    let mut second = copy(&q.second);
+    if is(&side, b"old") { cert_text::put(&mut first, &line); }
+    if is(&side, b"new") { cert_text::put(&mut second, &line); }
+    let mut why: Vec<u8> = vec_new();
+    let mut e = match built(&q, &first, &second, &q.asks, &mut why) { Some(made) => made, None => { return why; }, };
+    let a = match said(&mut c) { Some(text) => text, None => { return copy(b"a goal has no text"); }, };
+    let b = match said(&mut e) { Some(text) => text, None => { return copy(b"a goal of the second build has no text"); }, };
+    if is(&a, &b) { vec_new() } else { copy(b"the two builds differ") }
+}
+
+fn without(lines: &[u8], module: &[u8]) -> Vec<u8> uses alloc {
+    let all = split(&lines, 10);
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&all) {
+        let one = entry(&all, i);
+        if one.len() == 0 || (one.len() > module.len() && is(&one[0..module.len()], &module) && one[module.len()] == 32) { continue; }
+        cert_text::put(&mut out, &one);
+        cert_text::byte(&mut out, 10);
+    }
+    out
+}
+
+fn less(q: &Input, f: &List) -> Vec<u8> uses alloc {
+    let side = word(&f, 1);
+    let module = word(&f, 2);
+    let text = word(&f, 3);
+    let mut first = copy(&q.first);
+    let mut second = copy(&q.second);
+    let one = without(&q.first, &module);
+    let two = without(&q.second, &module);
+    if is(&side, b"old") { cert_text::reset(&mut first, &one); } else { cert_text::reset(&mut second, &two); }
+    let mut why: Vec<u8> = vec_new();
+    let mut good = false;
+    match built(&q, &first, &second, b"", &mut why) { Some(_) => { good = true; }, None => {}, }
+    if good { return copy(b"the missing owner is accepted"); }
+    if cert_text::has(&why, &text) { vec_new() } else { why }
+}
+
+// ---- A case -----------------------------------------------------------------------------
+
+fn rules(c: &Context, q: &Input, f: &List) -> Vec<u8> uses alloc {
+    let name = word(&f, 1);
+    let wanted = word(&f, 2);
+    let mut got: Vec<u8> = vec_new();
+    for n in 0usize..count(&c) {
+        let own = name_of(&c, &q, n);
+        let kind = rule_of(&c, n);
+        if !is(&own, &name) || cert_text::has(&got, &kind) { continue; }
+        if got.len() > 0 { cert_text::byte(&mut got, 32); }
+        cert_text::put(&mut got, &kind);
+    }
+    same(&got, &wanted)
+}
+
+fn listed(c: &Context, q: &Input) uses alloc, io {
+    for n in 0usize..count(&c) {
+        let own = name_of(&c, &q, n);
+        let kind = rule_of(&c, n);
+        let what = description(&c, n);
+        let vars = roles(&c, n);
+        let mut line = fill(b"  {} | {} | {}", &own, &kind, &what);
+        cert_text::put(&mut line, b" | ");
+        cert_text::put(&mut line, &vars);
+        cert_text::byte(&mut line, 10);
+        print_bytes(&line);
+    }
+}
+
+fn step(c: &mut Context, r: &Rules, q: &Input, f: &List) -> Vec<u8> uses alloc, io {
+    let own = word(&f, 0);
+    if is(&own, b"show") { listed(&c, &q); return vec_new(); }
+    if is(&own, b"rules") { return rules(&c, &q, &f); }
+    if is(&own, b"parts") { return parts(&c, &f); }
+    if is(&own, b"spec") { return applied(&mut c, &r, &f); }
+    if is(&own, b"moves") { return transport(&mut c, &r, &f); }
+    if is(&own, b"twin") { return twin(&q, &mut c, &f); }
+    if is(&own, b"less") { return less(&q, &f); }
+    let first = word(&f, 1);
+    let second = word(&f, 2);
+    if is(&own, b"ids") {
+        for n in 0usize..count(&c) {
+            let id = name_text(&c.w, c.goals.list[OB * n + OB_ID]);
+            if id.len() < first.len() || !is(&id[0..first.len()], &first) { return id; }
+        }
+        return if count(&c) == 0 { copy(b"no goals") } else { vec_new() };
+    }
+    if is(&own, b"unknown") {
+        let i = decimal(&first);
+        if 2 * i + 1 >= c.unknown.len() { return copy(b"every request has goals"); }
+        let words = name_text(&c.w, c.unknown[2 * i + 1]);
+        return same(&words, &second);
+    }
+    if is(&own, b"type") {
+        let id = decimal(&first) as u64;
+        let name = ob_compat::qualified_type(&c, id);
+        return same(&name, &second);
+    }
+    let all = chosen(&c, &q, &f);
+    if all.len() == 0 { return copy(b"no such goal"); }
+    if is(&own, b"some") { return vec_new(); }
+    let words = word(&f, 4);
+    let text = word(&f, 5);
+    if is(&own, b"yes") { return refuting(&mut c, &r, &all, &words, true); }
+    if is(&own, b"no") { return refuting(&mut c, &r, &all, &words, false); }
+    if is(&own, b"takes") { return taken(&mut c, &r, &all, &words, b"", true); }
+    if is(&own, b"error") { return taken(&mut c, &r, &all, &words, &text, false); }
+    if is(&own, b"fails") { return numbers(&mut c, &r, &all, &words, TRUE); }
+    if is(&own, b"holds") { return numbers(&mut c, &r, &all, &words, FALSE); }
+    if is(&own, b"roles") || is(&own, b"premises") || is(&own, b"claim") || is(&own, b"text") { return observed(&mut c, &r, &all, &own, &f); }
+    copy(b"no such step")
+}
+
+fn load(dir: &[u8], name: &[u8]) -> Vec<u8> uses alloc, env, fs, io {
+    let path = fill(b"{}/{}.json", &dir, &name, b"");
+    let mut out = match std::file_snapshot::read(&path, 268435456) { Ok(data) => data, Err(_) => { return vec_new(); }, };
+    while out.len() > 0 && out[out.len() - 1] == 10 { let last = out.len() - 1; let _end = vec_remove(&mut out, last); }
+    out
+}
+
+fn input(dir: &[u8], f: &List) -> Input uses alloc, env, fs, io {
+    let one = word(&f, 2);
+    let two = word(&f, 3);
+    let a = load(&dir, &one);
+    let b = load(&dir, &two);
+    let q = Input { before: a, after: b, first: vec_new(), second: vec_new(), asks: vec_new(), names: cert_text::list() };
+    q
+}
+
+// The lines before the build: true when there are no more of them.
+fn prepared(q: &mut Input, line: &[u8], f: &List) -> bool uses alloc {
+    let own = word(&f, 0);
+    let first = word(&f, 1);
+    let second = word(&f, 2);
+    let owner = fill(b"{} {}\n", &first, &second, b"");
+    let both = is(&own, b"own");
+    if both || is(&own, b"old") { cert_text::put(&mut q.first, &owner); }
+    if both || is(&own, b"new") { cert_text::put(&mut q.second, &owner); }
+    if is(&own, b"ask") {
+        cert_text::put(&mut q.asks, &line[4..line.len()]);
+        cert_text::byte(&mut q.asks, 10);
+        let name = word(&f, 3);
+        cert_text::push(&mut q.names, &name);
+        return false;
+    }
+    !both && !is(&own, b"old") && !is(&own, b"new")
+}
+
+// What is wrong with the case that begins at a line, or empty.
+fn problem_of(dir: &[u8], lines: &List, from: usize, to: usize) -> Vec<u8> uses alloc, env, fs, io {
+    let head = entry(&lines, from);
+    let f = split(&head, 9);
+    let mut q = input(&dir, &f);
+    if q.before.len() == 0 || q.after.len() == 0 { return copy(b"no program"); }
+    let mut at = from + 1;
+    let mut ready = false;
+    while at < to && !ready {
+        let line = entry(&lines, at);
+        let g = split(&line, 9);
+        ready = prepared(&mut q, &line, &g);
+        if !ready { at += 1; }
+    }
+    if at == to { return copy(b"a case without a build"); }
+    let mark = entry(&lines, at);
+    let g = split(&mark, 9);
+    let kind = word(&g, 0);
+    let wanted = word(&g, 1);
+    let mut why: Vec<u8> = vec_new();
+    let mut c = match built(&q, &q.first, &q.second, &q.asks, &mut why) { Some(goals_of) => goals_of, None => {
+        if is(&kind, b"broken") && at + 1 == to && cert_text::has(&why, &wanted) { return vec_new(); }
+        return fill(b"no goals: {}", &why, b"", b"");
+    }, };
+    if !is(&kind, b"made") { return copy(b"the comparison is accepted"); }
+    if c.unknown.len() / 2 != decimal(&wanted) {
+        let mut first = copy(b"none");
+        if c.unknown.len() > 0 { let words = name_text(&c.w, c.unknown[1]); cert_text::reset(&mut first, &words); }
+        return fill(b"another number of requests without goals: {}", &first, b"", b"");
+    }
+    let r = match np_compute::rules(&mut c.w, &c.goals) { Some(one) => one, None => { return copy(b"no rules"); }, };
+    let before = match ob_compat::program(&c) { Some(words) => words, None => { return copy(b"no comparison program"); }, };
+    at += 1;
+    while at < to {
+        let line = entry(&lines, at);
+        let own = split(&line, 9);
+        let wrong = step(&mut c, &r, &q, &own);
+        if wrong.len() > 0 { return fill(b"{}: {}", &line, &wrong, b""); }
+        at += 1;
+    }
+    let after = match ob_compat::program(&c) { Some(words) => words, None => { return copy(b"no comparison program"); }, };
+    if is(&before, &after) { vec_new() } else { copy(b"the comparison program is another one") }
+}
+
+// All cases, each with a line NAME ok or NAME: WHAT. False when one of them
+// is wrong or when there is none.
+pub fn cases(dir: &[u8], only: &[u8]) -> bool uses alloc, env, fs, io {
+    let path = fill(b"{}/values", &dir, b"", b"");
+    let text = match std::file_snapshot::read(&path, 268435456) { Ok(data) => data, Err(_) => { eprint_bytes(b"cannot read the values\n"); return false; }, };
+    let every = split(&text, 10);
+    let mut lines = cert_text::list();
+    for i in 0usize..cert_text::entries(&every) {
+        let one = entry(&every, i);
+        if one.len() > 0 && one[0] != 35 { cert_text::push(&mut lines, &one); }
+    }
+    let total = cert_text::entries(&lines);
+    let mut good = total > 0;
+    let mut from = 0usize;
+    while from < total {
+        let mut to = from + 1;
+        while to < total {
+            let one = entry(&lines, to);
+            if one.len() > 5 && is(&one[0..5], b"case\t") { break; }
+            to += 1;
+        }
+        let head = entry(&lines, from);
+        let f = split(&head, 9);
+        let name = word(&f, 1);
+        if only.len() == 0 || is(&name, &only) {
+            let why = problem_of(&dir, &lines, from, to);
+            let mut line = copy(&name);
+            if why.len() == 0 { cert_text::put(&mut line, b" ok\n"); } else { let words = fill(b": {}\n", &why, b"", b""); cert_text::put(&mut line, &words); }
+            print_bytes(&line);
+            if why.len() > 0 { good = false; }
+        }
+        from = to;
+    }
+    good
+}

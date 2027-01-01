@@ -1,0 +1,150 @@
+// Checked functions on given rows, in the interpreter of the packages.
+//
+// Interface
+//   run(p, f, name, rows, answers, problem)    add the coordinates of every
+//                                 result to the answers. False with the
+//                                 reason for the first row without a result
+//   find(p, name, f, problem)     the function and its coordinates. False
+//                                 with the reason when it cannot be evaluated
+//   put_row(cells, types, row, out)            a row as [a, b]
+//
+// Every row has 10,000,000 steps and starts with an empty state. All contracts
+// are checked on every row, because a function that breaks its own
+// specification has no usable answer.
+use cert_text::put;
+use image::Image;
+use int_heap::V;
+use int_state::Exec;
+use leval_cells::Cells;
+
+// The most coordinates of the inputs, and of the result.
+const MOST: usize = 256;
+
+pub struct Function { pub id: usize, pub inputs: Vec<u64>, pub outputs: Vec<u64> }
+
+pub fn function() -> Function uses alloc { Function { id: 0, inputs: vec_new(), outputs: vec_new() } }
+
+fn say(problem: &mut Vec<u8>, template: &[u8], words: &[u8]) -> bool uses alloc {
+    let text = cert_text::fill(&template,&words,b"",b"");
+    put(&mut problem,&text);
+    false
+}
+
+pub fn find(p: &Image, name: &[u8], f: &mut Function, problem: &mut Vec<u8>) -> bool uses alloc {
+    let id = leval_pure::function(&p,&name);
+    if id == leval_pure::NOWHERE { return say(&mut problem,b"unknown function `{}`",&name); }
+    if !leval_pure::measurable(&p,id) { return say(&mut problem,b"`{}` must be total and pure",&name); }
+    f.id = id;
+    leval_layout::inputs(&p,id,MOST,&mut f.inputs,&mut problem) && leval_layout::output(&p,id,MOST,&mut f.outputs,&mut problem)
+}
+
+pub fn put_value(c: &Cells, i: usize, ty: u64, out: &mut Vec<u8>) uses alloc {
+    let start = leval_cells::start(&c,i);
+    if ty != leval_types::BOOL { put(&mut out,&c.text[start..leval_cells::end(&c,i)]); return; }
+    if c.text[start] == 48 { put(&mut out,b"false"); } else { put(&mut out,b"true"); }
+}
+
+pub fn put_values(c: &Cells, types: &[u64], row: usize, out: &mut Vec<u8>) uses alloc {
+    for k in 0usize..types.len() {
+        if k > 0 { put(&mut out,b", "); }
+        put_value(&c,row*types.len()+k,types[k],&mut out);
+    }
+}
+
+pub fn put_row(c: &Cells, types: &[u64], row: usize, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"[");
+    put_values(&c,&types,row,&mut out);
+    put(&mut out,b"]");
+}
+
+// Whether a record belongs to the precondition of the function itself.
+fn at_entry(p: &Image, records: &[u64], k: usize, name: &[u8]) -> bool uses alloc {
+    if records[k+int_state::R_PLACE] != int_state::AT_ENTRY { return false; }
+    let mut words: Vec<u8> = vec_new();
+    core_types::put_name(&p,records[k+int_state::R_ITEM],&mut words);
+    std::bytes::equal(&words,&name)
+}
+
+// The first such record, or the end of the list.
+fn entry_record(p: &Image, records: &[u64], name: &[u8]) -> usize uses alloc {
+    let mut k = 0usize;
+    while k < records.len() {
+        if at_entry(&p,&records,k,&name) { return k; }
+        k += int_state::RECORD;
+    }
+    records.len()
+}
+
+fn check(p: &Image, records: &[u64], k: usize, out: &mut Vec<u8>) uses alloc { int_run::put_check(&p,&records[k..k+int_state::RECORD],&mut out); }
+
+// Why a run has no answer, empty when it has one. The order is that of the
+// questions: an undecided precondition, a check that fails, and then the
+// end of the run.
+fn unanswered(x: &Exec, p: &Image, name: &[u8]) -> Vec<u8> uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    let unknown = entry_record(&p,&x.undecided,&name);
+    if unknown < x.undecided.len() {
+        put(&mut why,b"cannot decide ");
+        check(&p,&x.undecided,unknown,&mut why);
+    } else if x.violations.len() > 0 {
+        check(&p,&x.violations,0,&mut why);
+        put(&mut why,b" does not hold");
+    } else if !int_run::contracts_ok(&x) || x.conformance.len() != 0 { put(&mut why,b"a runtime check does not hold"); }
+    else if x.stop == int_state::FAULTED {
+        put(&mut why,b"fault ");
+        int_run::put_fault(&x,&p,&mut why);
+    } else if x.stop == int_state::INCONCLUSIVE { put(&mut why,&x.stop_text); }
+    else if x.stop != int_state::RUNNING {
+        int_run::put_limit(&x,&mut why);
+        put(&mut why,b". Restrict the inputs with --bounds or --inputs");
+    }
+    why
+}
+
+fn failed(name: &[u8], rows: &Cells, types: &[u64], row: usize, why: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut place: Vec<u8> = vec_new();
+    put_row(&rows,&types,row,&mut place);
+    let text = cert_text::fill(b"{} failed at input {}: {}",&name,&place,&why);
+    put(&mut problem,&text);
+    false
+}
+
+fn release(x: &mut Exec, args: &[u64]) uses alloc {
+    let mut k = 0usize;
+    while k < args.len() { int_heap::release(&mut x.h,V { t: args[k], d: args[k+1] }); k += 2; }
+}
+
+fn answer(x: &mut Exec, p: &Image, f: &Function, name: &[u8], rows: &Cells, row: usize, answers: &mut Cells, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    int_state::reset(&mut x);
+    let mut args: Vec<u64> = vec_new();
+    let none: [u64; 0] = [];
+    leval_layout::arguments(&mut x.h,&p,f.id,&rows,row*f.inputs.len(),&mut args);
+    let frame = int_run::prepare(&mut x,&p,f.id as u64,&args,&none,&mut problem);
+    release(&mut x,&args);
+    if frame == 0 { return false; }
+    let _ended = int_run::call(&mut x,&p,frame,true);
+    if x.stop == int_state::INTERNAL { return say(&mut problem,b"internal interpreter error: {}",&x.stop_text); }
+    if x.stop == int_state::IO { return say(&mut problem,b"console I/O: {}",&x.stop_text); }
+    if entry_record(&p,&x.violations,&name) < x.violations.len() {
+        let mut place: Vec<u8> = vec_new();
+        cert_text::number(&mut place,row as u64);
+        let text = cert_text::fill(b"input row {} violates the precondition of {}",&place,&name,b"");
+        put(&mut problem,&text);
+        return false;
+    }
+    let why = unanswered(&x,&p,&name);
+    if why.len() > 0 { return failed(&name,&rows,&f.inputs,row,&why,&mut problem); }
+    let v = x.returned;
+    if leval_layout::flatten(&mut x.h,&p,v,leval_layout::result_type(&p,f.id),&mut answers) { return true; }
+    failed(&name,&rows,&f.inputs,row,b"interpreter result does not match its declared type",&mut problem)
+}
+
+pub fn run(p: &Image, f: &Function, name: &[u8], rows: &Cells, answers: &mut Cells, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    if !int_admit::admitted(&p,&mut problem) { return false; }
+    let mut x = int_state::exec(&p);
+    let n = leval_cells::count(&rows)/f.inputs.len();
+    for row in 0usize..n {
+        if !answer(&mut x,&p,&f,&name,&rows,row,&mut answers,&mut problem) { return false; }
+    }
+    true
+}

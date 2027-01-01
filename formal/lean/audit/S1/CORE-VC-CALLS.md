@@ -34,8 +34,8 @@ preconditions. Behaviour on inputs outside this domain can differ.
 ## Reproduce the complete audit
 
 Use Bash, jq, Lean 4.30.0 and its matching `leanchecker`.
-From the root of a frozen source tree with locked offline Cargo
-dependencies and the release compiler built in its own target, run
+From the root of a frozen source tree, with an immutable compiler built
+from it, run
 
 ```sh
 bash formal/lean/audit/S1/core_vc.sh --calls --release --jobs 2 \

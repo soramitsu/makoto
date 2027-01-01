@@ -1,46 +1,34 @@
 # Cooperative task execution in S1
 
-From the workspace root, check the archived transcripts and source bindings using
+The [launcher](cooperative_tasks.sh) runs the scheduler of this checkout's
+[interpreter](../../../../toolchain/interp) on one recorded program, runs
+`CooperativeVM.lean` on the same program and compares both transcripts.
+It needs Kamotsu, a built `makoto-seed` and the Lean 4.30.0 binary
+directory with `lean` and `leanchecker`. The output must be a new directory.
 
 ```sh
-packet=target/services-02/qualification-semantics-20261222/tasks
 driver=formal/lean/audit/S1/cooperative_tasks.sh
-sh "$driver" --archive "$packet"
-```
-
-To run the Makoto observer, Lean checks, negative controls and Lean VM again,
-provide the Lean 4.30.0 binary directory containing both `lean` and
-`leanchecker`. `COOPERATIVE_OBSERVER` names a built
-[observer](../../../native/cooperative/observer/build.sh). Without it the
-launcher builds one with `makoto-seed` from `MAKOTO_TOOLS`
-(`target/toolchain`). The output must be a new directory.
-
-```sh
 work=$(mktemp -d)
-sh "$driver" --snapshot "$packet" \
-  --lean-bin "$(dirname "$(command -v lean)")" --out "$work/tasks"
+sh "$driver" --lean-bin "$(dirname "$(command -v lean)")" --out "$work/tasks"
 sh "$driver" --archive "$work/tasks"
-mkdir "$work/fixed"
-git archive 75826d8b | tar -x -C "$work/fixed"
-sh "$driver" --archive "$work/tasks" --repair "$work/fixed"
 ```
 
-This packet records the interpreter **before the return conformance repair**.
-Both commands authenticate the interpreter manifest and source files in
-`interpreter.json` before using them. Build Kamotsu from this checkout.
-The [Makoto reader](../../../native/cooperative/src/inputs.mkt) measures
-the archived Rust sources and the Lean inputs at `75826d8b`, including the historical
-driver as inert bytes. By default the launcher extracts them with
-`git archive`. Supply `--sources ROOT` to use a local copy of those
-sources. Omitting `--snapshot` in a fresh run requires a source tree
-with the pre-repair interpreter. The repair check requires the one
-reviewed change in `exec.rs` and runs the interpreter of this checkout against
-the archived Lean transcript and Core. The archive check verifies the exact
-file set, report and source
-hashes and compares the entire pair of transcripts again. A new execution
-also builds 19 modules from source, runs `leanchecker` on each, audits the
-dependencies of 460 theorem declarations and requires Lean to reject eight
-false claims. Both modes change one row per family and require detection.
+`makoto-seed` comes from `MAKOTO_TOOLS` (`target/toolchain`) and builds the
+[observer](../../../native/cooperative/observer/build.sh).
+`COOPERATIVE_OBSERVER` names one that is built already. The run also builds
+19 modules from source, runs `leanchecker` on each, audits the dependencies
+of 460 theorem declarations and requires Lean to reject eight false claims.
+
+The output has four files. `makoto.txt` and `lean.txt` are the transcripts,
+`tasks.json` is the program, and `report.json` has the digests of all proof
+sources, the row counts, the Lean messages and the digests of the observer's
+modules. The [reader](../../../native/cooperative/src/checks.mkt) has the
+SHA-256 digest of everything in the report except the observer's modules,
+`473eaf74bc961f7a053e14b03a8eedf57351efc6e2eeed61105f132c1da21ea0`.
+A changed transcript, count, message or proof source is therefore refused.
+A changed interpreter with the same transcript needs a new run, not a new
+digest. `--archive` measures the sources of this checkout again, compares
+both transcripts and requires exactly these four files.
 
 ## What the theorems establish
 
@@ -85,7 +73,7 @@ false claims. Both modes change one row per family and require detection.
 The source and cursor semantics share the scheduler and data interface.
 Local evaluation, branch conditions, match arms, call success, host results,
 allocation, operand values, wrap arithmetic and frame writes remain at that
-interface. The results do not prove that all Rust executions supply these
+interface. The results do not prove that all executions supply these
 answers, that every program is well typed, that handles cannot be forged,
 that counters always fit their machine widths, or that scheduling is fair.
 They leave full S1 soundness and compiled execution correspondence open.
@@ -95,8 +83,7 @@ They leave full S1 soundness and compiled execution correspondence open.
 The [observer](../../../native/cooperative/observer) calls the scheduler,
 synchronization, host and entry functions of the [interpreter](../../../../toolchain/interp).
 It writes normalized observations for the 6,254-byte hand-built Core fixture
-from the interpreter's test module. The recorded packet used `cooperative_probe.rs`
-in a copy of the interpreter in Rust. `CooperativeVM.lean`
+that the interpreter in Rust had in its test module. `CooperativeVM.lean`
 decodes those exact bytes. For the last row family it executes both
 control representations using fixture-specific worker identifiers, join
 operands and return values and checks the output against an independent
@@ -113,5 +100,22 @@ formula using at most three draws. This test program bypasses validation.
 | Complete two-worker Core program outputs | 256 |
 | **Total** | **9,363** |
 
-These comparisons bind finite observations to the frozen Rust source.
-The kernel checks quantify over the corresponding Lean models.
+These comparisons bind finite observations to the measured modules of
+the interpreter. The kernel checks quantify over the corresponding Lean
+models.
+
+## The record of 22 December 2026
+
+The first record compared the interpreter in Rust, before its return
+conformance repair, with the same Lean programs. Its report has the digest
+`1c66bcda0a811e410d256bea434e25aacbd2fceabbd557f63fbd2ad77bfd24a5`.
+Its proof sources, driver and `cooperative_probe.rs` are in Git revision
+`75826d8b`, which also has the repaired interpreter. The `exec.rs` from
+before the repair is in `8dd6025b`. `git show REVISION:PATH` prints each
+file. The packet itself is not in the repository.
+
+The transcript of that record has the digest
+`1ba83c119a8a3fc9911275e213490696c0f59a4dcbe1c7691578592b13d9c297`.
+The interpreter in Makoto and Lean both give these bytes again. The
+[test](../../../native/cooperative/test.sh) compares the new transcript with
+this digest.

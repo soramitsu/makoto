@@ -40,26 +40,46 @@ allow_unproven_assumptions = false
 io = true
 TOML
 cat > "$tmp/p/src/main.mkt" <<'MKT'
+mod api;
+
 #[test]
 fn small() {
-    let a = half(8);
+    let a = api::half(8);
     assert a <= 8;
 }
 
-fn half(a: u32) -> u32
-    ensures result <= a
-{ a / 2 }
-
-example half(8) admits 4;
-example half(8) forbids 9;
-
 fn main() uses io {
-    if half(6) <= 6 { println(); }
+    if api::half(6) <= 6 { println(); }
 }
 MKT
+# A Metal map needs a public function, and that needs a specification.
+echo 'pub fn half(a: u32) -> u32 { a / 2 }' > "$tmp/p/src/api.mkt"
+echo 'pub fn half(a: u32) -> u32 ensures result <= a; example half(8) admits 4; example half(8) forbids 9;' > "$tmp/p/src/api.spec.mkt"
 
-# Every file below the package, as a list that a command must not change.
-files() { (cd "$tmp/p" && find . -type f | LC_ALL=C sort); }
+# Two versions of a library. The new promise needs a proof.
+for version in 1 2; do
+    mkdir -p "$tmp/v$version/src"
+    cat > "$tmp/v$version/Kamotsu.toml" <<TOML
+[package]
+name = "sample"
+version = "1.0.$version"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["api"]
+TOML
+    echo 'pub fn small(a: u8) -> u8 { a % 10 }' > "$tmp/v$version/src/api.mkt"
+done
+echo 'pub fn small(a: u8) -> u8 ensures result <= 9; example small(15) admits 5; example small(15) forbids 10;' > "$tmp/v1/src/api.spec.mkt"
+echo 'pub fn small(a: u8) -> u8 ensures result < 10; example small(15) admits 5; example small(15) forbids 10;' > "$tmp/v2/src/api.spec.mkt"
+
+# Every file below the package, as a list that a command must not change. Only
+# the history of builds and its lock are left out, because `build` records
+# every attempt.
+files() { (cd "$tmp/p" && find . -type f | grep -vx './target/kamotsu/build-history\(-v1\.json\|\.lock\)' | LC_ALL=C sort); }
 run() { # STATUS WORDS ...
     want=$1
     shift
@@ -119,4 +139,5 @@ damaged core-emit-c check build
 damaged core-run check run
 damaged core-tests check test --native
 damaged makoto-lint check lint
-damaged core-emit-metal check emit-metal --release --item main::half --device-function
+damaged core-emit-metal check emit-metal --release --item api::half --device-function
+damaged compat-stage check compat --from "$tmp/v1" --to "$tmp/v2" --cert-dir "$tmp/p/target/certificates"

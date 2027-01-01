@@ -77,13 +77,15 @@ fn generated(r: &mut Reporter, v: &mut Release, h: &mut Execution, p: &Package, 
     let which = profile(&p,&a);
     let lean = which == rel_profile::LEAN;
     show(&mut v);
-    let code = dr_prove::answer(&mut r,&p,&s,&dir,&root,b"--goals",b"goals",false,lean);
+    // The proof program needs Lean only after it has told the number of goals.
+    let code = if lean { dr_prove::answer(&mut r,&p,&s,&dir,&root,b"--goals=told",b"goals",false,true) }
+        else { dr_prove::answer(&mut r,&p,&s,&dir,&root,b"--goals",b"goals",false,false) };
     if code != 0 { return code; }
     x.goals = dr_prove::read(&mut r,&dir,b"goals/goals.json",&mut x.g);
     if x.goals == NONE { return dr_stage::INFRASTRUCTURE; }
     let mut problem: Vec<u8> = vec_new();
     if !rel_assemble::check_goals(&x.g,x.goals,&mut problem) { return mismatch(&mut v,&problem); }
-    if !rel_release::goals(&mut v,&x.g,x.goals,&p.e.src) { return ended(&v); }
+    if !rel_release::goals(&mut v,&x.g,x.goals,lean,&p.e.src) { return ended(&v); }
     if !rel_core::open(&p.core,&mut x.core) { return mismatch(&mut v,b"the checked program cannot be read again"); }
     let closed = cert_value::is_true(&x.g,find(&x.g,x.goals,b"closed_tests"));
     let name = rel_profile::name(&p.k,p.table,which,closed);
@@ -96,14 +98,6 @@ fn generated(r: &mut Reporter, v: &mut Release, h: &mut Execution, p: &Package, 
     if x.plans == NONE { return dr_stage::INFRASTRUCTURE; }
     if !rel_release::locked(&mut v,&p.k,p.table,&x.g,x.goals,&x.w,x.plans,&x.lock,&p.e.src) { return ended(&v); }
     0
-}
-
-fn based(h: &mut Execution, x: &Goals) uses alloc {
-    let mut d = cert_value::new();
-    let mut unused = diag::diagnostics();
-    let record = rel_profile::identity(&x.t,x.tool,&x.name,&mut d,&mut unused);
-    let base = rel_profile::base(&d,record,&x.t,x.tool,&x.g,x.goals);
-    cmd_history::input(&mut h,b"regenerated proof base",b"search",&base);
 }
 
 fn unchanged(dir: &[u8]) -> bool uses alloc,fs {
@@ -123,13 +117,8 @@ fn unproved(code: i32) -> Proofs uses alloc {
     Proofs { q: q, outcomes: NONE, b: b, code: code }
 }
 
-// Search and replay.
+// Search and replay. The proof program tells when its replay base is ready.
 fn proved(r: &mut Reporter, v: &mut Release, h: &mut Execution, p: &Package, s: &Stages, dir: &[u8], root: &[u8], x: &Goals) -> Proofs uses alloc,env,fs,io {
-    based(&mut h,&x);
-    cmd_history::enter(&mut h,b"search");
-    let mut origin: Vec<u8> = vec_new();
-    let jobs = cmd_settings::jobs(&mut origin);
-    rel_release::attempting(&mut v,cert_value::size(&x.w,x.plans),jobs as usize);
     show(&mut v);
     let lean = rel_profile::named(&x.name) == rel_profile::LEAN;
     let code = dr_prove::answer(&mut r,&p,&s,&dir,&root,b"--release",b"proofs",true,lean);
@@ -166,9 +155,12 @@ pub fn compiled(p: &Package, ready: &rc_kept::Planned, part: u64, text: &[u8], o
         rc_base::fail(&mut list,b"K0002",&words);
         return rc_macos::Artifact { good: false, path: vec_new(), digest: vec_new(), size: 0, generated_c: vec_new() };
     }
+    // A recipe with the host runtime attached brings the measured inputs.
+    let mut h = ready.h;
+    if find(&ready.d,ready.r,b"host") != NONE { h = NONE; }
     let mut own = part;
-    if ready.h == NONE { own = 0; }
-    rc_native::build(&ready.d,ready.r,ready.h,own,false,&text,&carried,&out,rc_macos::NO_SANITIZER,&mut list)
+    if h == NONE { own = 0; }
+    rc_native::build(&ready.d,ready.r,h,own,false,&text,&carried,&out,rc_macos::NO_SANITIZER,&mut list)
 }
 
 fn linked(r: &mut Reporter, v: &mut Release, h: &mut Execution, p: &mut Package, s: &Stages, dir: &[u8], work: &[u8], carried: &Object) -> Built uses alloc,env,fs,io,time {

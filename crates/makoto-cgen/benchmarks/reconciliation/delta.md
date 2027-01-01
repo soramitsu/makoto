@@ -203,7 +203,7 @@ audit=formal/native/reconciliation
 bench=crates/makoto-cgen/benchmarks/reconciliation
 PYTHON=python3.12 bash "$audit/deferred_timing.sh" --scope chains \
   --previous "$v/arm" --campaign "$v/chains"
-KAMOTSU="$PWD/target/release/kamotsu" sh "$audit/caller_consistency.sh" --archive "$v"
+KAMOTSU="$PWD/target/makoto/bin/kamotsu" sh "$audit/caller_consistency.sh" --archive "$v"
 python3.12 -OB "$bench/delta_runs.py" "$v/arm/validation/delta-run" \
   --replay "$v/chains/study" --require-faster
 ```

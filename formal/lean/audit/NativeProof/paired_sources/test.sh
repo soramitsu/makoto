@@ -26,7 +26,7 @@ reject() {
         echo 'Accepted altered cross-profile input' >&2
         exit 1
     fi
-    [[ ! -s summary && ! -e selectors.json ]]
+    [[ ! -s summary && ! -e selectors.json ]] || exit 1
     grep -q 'Cross-profile verification' error
 }
 prepare correct

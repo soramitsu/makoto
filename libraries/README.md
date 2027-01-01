@@ -97,7 +97,7 @@ that built the dependency and an absolute path to its `deps` directory.
 work=$(mktemp -d)
 python3 -B libraries/checkout.py --export-release num_bigint "$work/export"
 python3 -B "$work/export/num_bigint/conformance/compare.py" \
-    --kamotsu "$PWD/target/release/kamotsu" --deps "$IROHA_DEPS"
+    --kamotsu "$PWD/target/makoto/bin/kamotsu" --deps "$IROHA_DEPS"
 ```
 
 Eleven more 0.1 libraries use the same pinned export and verification procedure.
@@ -150,7 +150,7 @@ Rust dependencies and run the comparison from a disposable export.
 
 ```sh
 work=$(mktemp -d)
-kamotsu="$PWD/target/release/kamotsu"
+kamotsu="$PWD/target/makoto/bin/kamotsu"
 python3 -B libraries/checkout.py --export-release itoa "$work/export"
 (cd "$work/export/itoa/conformance" && cargo fetch --locked)
 CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/itoa/conformance/compare.py" --kamotsu "$kamotsu"
@@ -163,7 +163,7 @@ also exercise Keccak with zero through 24 rounds and invalid counts.
 
 ```sh
 work=$(mktemp -d)
-kamotsu="$PWD/target/release/kamotsu"
+kamotsu="$PWD/target/makoto/bin/kamotsu"
 python3 -B libraries/checkout.py --export-release sm3 "$work/export"
 (cd "$work/export/sm3/conformance" && cargo fetch --locked)
 CARGO_TARGET_DIR="$work/rust" python3 -B "$work/export/sm3/conformance/compare.py" --kamotsu "$kamotsu"
@@ -179,7 +179,7 @@ RustCrypto `sm4` 0.6.0.
 
 ```sh
 work=$(mktemp -d)
-kamotsu="$PWD/target/release/kamotsu"
+kamotsu="$PWD/target/makoto/bin/kamotsu"
 for name in http sm4
 do
     python3 -B libraries/checkout.py --export-release "$name" "$work/$name"

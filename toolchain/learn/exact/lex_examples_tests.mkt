@@ -1,0 +1,90 @@
+use cert_text::list;
+use cert_text::entries;
+use cert_text::compare_entry;
+use lex_examples::render;
+
+#[test]
+fn scalar_examples_keep_row_order_and_step_back_at_the_maximum() uses alloc {
+    let inputs = [leval_types::BIGINT,leval_types::BOOL];
+    let xs: [BigInt;4] = [1BigInt << 128,1,-7,0];
+    let ys: [BigInt;2] = [(1BigInt << 128)-1,0];
+    let mut lines = list();
+    assert render(b"predict",&inputs,leval_types::named(b"u128"),1,&xs,&ys,&mut lines) == Some(());
+    assert entries(&lines) == 4;
+    assert compare_entry(&lines,0,b"\nexample predict(340282366920938463463374607431768211456, true) admits 340282366920938463463374607431768211455;") == 0;
+    assert compare_entry(&lines,1,b"\nexample predict(340282366920938463463374607431768211456, true) forbids 340282366920938463463374607431768211454;") == 0;
+    assert compare_entry(&lines,2,b"\nexample predict(-7, false) admits 0;") == 0;
+    assert compare_entry(&lines,3,b"\nexample predict(-7, false) forbids 1;") == 0;
+}
+
+#[test]
+fn boolean_results_flip_in_either_direction() uses alloc {
+    let inputs = [leval_types::BOOL];
+    let xs: [BigInt;2] = [0,1];
+    let ys: [BigInt;2] = [1,0];
+    let mut lines = list();
+    assert render(b"invert",&inputs,leval_types::BOOL,1,&xs,&ys,&mut lines) == Some(());
+    assert entries(&lines) == 4;
+    assert compare_entry(&lines,0,b"\nexample invert(false) admits true;") == 0;
+    assert compare_entry(&lines,1,b"\nexample invert(false) forbids false;") == 0;
+    assert compare_entry(&lines,2,b"\nexample invert(true) admits false;") == 0;
+    assert compare_entry(&lines,3,b"\nexample invert(true) forbids true;") == 0;
+}
+
+#[test]
+fn arrays_change_only_the_first_shortest_magnitude_in_bits() uses alloc {
+    let inputs = [0u64];
+    let xs: [BigInt;3] = [1,2,3];
+    // -3 and 2 use two bits each. The zero in row two beats both signs
+    // of one. In row three, 127 uses one fewer bit than -128.
+    let ys: [BigInt;9] = [-7,-3,2, -1,1,0, -128,127,-128];
+    let mut lines = list();
+    assert render(b"f",&inputs,leval_types::named(b"i8"),3,&xs,&ys,&mut lines) == Some(());
+    assert entries(&lines) == 6;
+    assert compare_entry(&lines,0,b"\nexample f(1) admits [-7, -3, 2];") == 0;
+    assert compare_entry(&lines,1,b"\nexample f(1) forbids [-7, -2, 2];") == 0;
+    assert compare_entry(&lines,2,b"\nexample f(2) admits [-1, 1, 0];") == 0;
+    assert compare_entry(&lines,3,b"\nexample f(2) forbids [-1, 1, 1];") == 0;
+    assert compare_entry(&lines,4,b"\nexample f(3) admits [-128, 127, -128];") == 0;
+    assert compare_entry(&lines,5,b"\nexample f(3) forbids [-128, 126, -128];") == 0;
+}
+
+fn invalid(target: &[u8], inputs: &[u64], output: u64, width: usize, xs: &[BigInt], ys: &[BigInt])
+        uses alloc {
+    let mut lines = list();
+    assert render(&target,&inputs,output,width,&xs,&ys,&mut lines) == None;
+    assert entries(&lines) == 0;
+}
+
+#[test]
+fn malformed_examples_never_publish_partial_lines() uses alloc {
+    let inputs = [0u64;17];
+    let unknown = [leval_types::NONE];
+    let row: [BigInt;1] = [1];
+    let outside: [BigInt;2] = [1,256];
+    let negative: [BigInt;2] = [1,-1];
+    let mut xs: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut xs,12);
+    for i in 0usize..12 { vec_push(&mut xs,i as BigInt); }
+    invalid(b"m::f",&inputs[0..1],0,1,&row,&row);
+    invalid(b"",&inputs[0..1],0,1,&row,&row);
+    invalid(b"f",&inputs[0..0],0,1,&row,&row);
+    invalid(b"f",&inputs,0,1,&row,&row);
+    invalid(b"f",&inputs[0..2],0,1,&xs[0..3],&row);
+    invalid(b"f",&inputs[0..1],0,0,&row,&row);
+    invalid(b"f",&inputs[0..1],0,9,&row,&xs[0..9]);
+    invalid(b"f",&inputs[0..1],0,2,&row,&row);
+    invalid(b"f",&inputs[0..1],0,1,&xs[0..0],&xs[0..0]);
+    invalid(b"f",&inputs[0..1],0,1,&xs,&xs);
+    invalid(b"f",&unknown,0,1,&row,&row);
+    invalid(b"f",&inputs[0..1],leval_types::NONE,1,&row,&row);
+    invalid(b"f",&inputs[0..1],0,1,&outside,&xs[0..2]);
+    invalid(b"f",&inputs[0..1],0,1,&xs[0..2],&outside);
+    invalid(b"f",&inputs[0..1],leval_types::BIGUINT,1,&xs[0..2],&negative);
+    invalid(b"f",&inputs[0..1],leval_types::BOOL,1,&xs[0..3],&xs[0..3]);
+    let mut lines = list();
+    assert render(b"f",&inputs[0..1],0,1,&xs[0..11],&xs[0..11],&mut lines) == Some(());
+    assert render(b"f",&inputs[0..1],0,1,&row,&row,&mut lines) == None;
+    assert entries(&lines) == 22;
+    assert compare_entry(&lines,21,b"\nexample f(10) forbids 11;") == 0;
+}

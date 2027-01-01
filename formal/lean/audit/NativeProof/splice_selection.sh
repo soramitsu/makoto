@@ -3,8 +3,8 @@
 set -euo pipefail
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 . "$here/runner/generate.sh"
-source_dir="$root/crates/kamotsu/src/native_proof"
-cp "$source_dir/linear4.rs" "$source_dir/linear4/contiguous.rs" "$tmp/"
+source_dir="$root/toolchain/nativeproof"
+cp "$source_dir/np_prep.mkt" "$source_dir/np_prepare.mkt" "$tmp/"
 "$NATIVE_PROOF_AUDIT" splice 0 > generated || { echo "Review the changed splice recognizer" >&2; exit 1; }
 check_source SpliceSource
 if [[ $mutations = 1 ]]; then

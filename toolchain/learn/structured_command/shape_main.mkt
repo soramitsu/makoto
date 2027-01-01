@@ -1,0 +1,352 @@
+// The rows of a search and of a fit, against the signatures in
+// cases/layouts/src/layouts.mkt.
+//   shapes CORE DIRECTORY
+// CORE has that package as canonical JSON. The rows of a pool are read from
+// a file, which this program writes to DIRECTORY. Nothing is printed and the
+// status is 0 when all checks hold.
+use cert_text::List;
+use cert_text::put;
+use image::Image;
+use int_heap::V;
+use int_state::Exec;
+use lmin_rows::Domain;
+use std::bytes::equal;
+
+const LEAST: [u8; 40] = b"-170141183460469231731687303715884105728";
+const MIDDLE: [u8; 39] = b"170141183460469231731687303715884105727";
+const COUNT: [u8; 20] = b"18446744073709551615";
+const HIGH: [u8; 39] = b"340282366920938463463374607431768211455";
+const REBUILT: [u8; 150] = b"Data { active: ((if y.active { 1i64 } else { 0i64 })) != 0, pair: Pair { coords: [((y.pair.coords[0] as i64)) as i8, ((y.pair.coords[1] as i64)) as i8";
+
+fn named(p: &Image, name: &[u8]) -> usize uses alloc {
+    let whole = cert_text::fill(b"layouts::{}",&name,b"",b"");
+    let i = lmin_shape::function(&p,&whole);
+    assert i != lmin_shape::NOWHERE;
+    i
+}
+
+fn searched(p: &Image, name: &[u8]) -> Domain uses alloc {
+    let mut d = lmin_rows::domain();
+    let mut problem: Vec<u8> = vec_new();
+    let good = lmin_rows::types(&mut d,&p,named(&p,&name),&mut problem);
+    assert good && problem.len() == 0;
+    d
+}
+
+fn refused(p: &Image, name: &[u8]) -> bool uses alloc {
+    let mut d = lmin_rows::domain();
+    let mut problem: Vec<u8> = vec_new();
+    !lmin_rows::types(&mut d,&p,named(&p,&name),&mut problem) && problem.len() > 0
+}
+
+// One row of a pool after another one of ones. It has no numbers after a
+// refusal, which must name this row.
+fn row(p: &Image, name: &[u8], text: &[u8], directory: &[u8], rows: &mut Vec<BigInt>) -> bool uses alloc,env,fs {
+    let mut d = searched(&p,&name);
+    let width = d.axes.len();
+    let path = cert_text::fill(b"{}/rows.json",&directory,b"",b"");
+    let mut all = cert_text::copy(b"[[1");
+    for i in 1usize..width { put(&mut all,b",1"); }
+    put(&mut all,b"],");
+    put(&mut all,&text);
+    put(&mut all,b"]");
+    let wrote = host::write_mode(&path,&all,420);
+    assert wrote >= 0;
+    let mut problem: Vec<u8> = vec_new();
+    let mut found: Vec<BigInt> = vec_new();
+    let good = lmin_rows::pool(&mut d,&mut found,&path,false,&mut problem);
+    let gone = os_unlink(&path,path.len());
+    assert gone == 0;
+    if !good {
+        assert std::bytes::starts_with(&problem,b"input row 1: ");
+        return false;
+    }
+    assert problem.len() == 0 && found.len() == 2*width;
+    for i in 0usize..width {
+        assert found[i] == 1;
+        lmin_rows::keep(&mut rows,found[width+i]);
+    }
+    true
+}
+
+// The arguments for decimals in the order of the coordinates.
+fn arguments(x: &mut Exec, p: &Image, fid: usize, words: &List, args: &mut Vec<u64>) uses alloc {
+    let mut text: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    for i in 0usize..cert_text::entries(&words) {
+        let one = cert_text::entry(&words,i);
+        put(&mut text,&one);
+        core_types::append_index(&mut ends,text.len());
+    }
+    let mut k = 0usize;
+    for i in 0usize..lmin_shape::arity(&p,fid) {
+        let v = lmin_shape::argument(&mut x.h,&p,lmin_shape::parameter(&p,fid,i),&text,&ends,&mut k);
+        core_types::append(&mut args,v.t);
+        core_types::append(&mut args,v.d);
+    }
+    assert k == ends.len();
+}
+
+fn shows(x: &mut Exec, v: V, words: &[u8]) -> bool uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    int_heap::put_int(&mut x.h,v,&mut out);
+    int_heap::is_int(v) && equal(&out,&words)
+}
+
+fn widest(d: &Domain, i: usize, low: &[u8], high: &[u8]) -> bool uses alloc {
+    let mut all: Vec<domain::Axis> = vec_new();
+    lmin_rows::ranges(&d,&mut all);
+    let a = all[i];
+    let from = lmin_rows::digits(a.lo);
+    let to = lmin_rows::digits(a.hi);
+    a.lower && a.upper && equal(&from,&low) && equal(&to,&high)
+}
+
+// ---- The coordinates of a search -------------------------------------------
+
+fn search_offsets_are_exact_through_the_interpreter(p: &Image, directory: &[u8]) uses alloc,env,fs,io {
+    let fid = named(&p,b"read");
+    let d = searched(&p,b"read");
+    assert d.axes.len() == 5 && widest(&d,0,b"0",b"1") && widest(&d,1,&LEAST,&MIDDLE) && widest(&d,2,&LEAST,&MIDDLE);
+    assert widest(&d,3,b"0",&COUNT) && widest(&d,4,b"0",&HIGH);
+    let mut x = int_state::exec(&p);
+    let mut tries = cert_text::list();
+    cert_text::push(&mut tries,b"0");
+    cert_text::push(&mut tries,&MIDDLE);
+    cert_text::push(&mut tries,b"170141183460469231731687303715884105728");
+    cert_text::push(&mut tries,b"340282366920938463463374607431768211454");
+    cert_text::push(&mut tries,&HIGH);
+    for t in 0usize..cert_text::entries(&tries) {
+        let last = cert_text::entry(&tries,t);
+        let mut given = cert_text::list();
+        cert_text::push(&mut given,b"1");
+        cert_text::push(&mut given,&LEAST);
+        cert_text::push(&mut given,&MIDDLE);
+        cert_text::push(&mut given,&COUNT);
+        cert_text::push(&mut given,&last);
+        let mut text: Vec<u8> = vec_new();
+        for i in 0usize..5 {
+            let one = cert_text::entry(&given,i);
+            if i == 0 { put(&mut text,b"[\""); } else { put(&mut text,b"\",\""); }
+            put(&mut text,&one);
+        }
+        put(&mut text,b"\"]");
+        let mut cells: Vec<BigInt> = vec_new();
+        let good = row(&p,b"read",&text,&directory,&mut cells);
+        assert good && cells.len() == 5;
+        let mut shown = cert_text::list();
+        for i in 0usize..5 {
+            let one = lmin_rows::digits(cells[i]);
+            let was = cert_text::entry(&given,i);
+            assert equal(&one,&was);
+            cert_text::push(&mut shown,&one);
+        }
+        int_state::reset(&mut x);
+        let mut args: Vec<u64> = vec_new();
+        arguments(&mut x,&p,fid,&shown,&mut args);
+        assert args.len() == 4 && args[0] & 31 == int_heap::STRUCT && int_heap::len(&x.h,args[1]) == 3;
+        let active = int_heap::at(&x.h,args[1],0);
+        let pair = int_heap::at(&x.h,args[1],1);
+        let count = int_heap::at(&x.h,args[1],2);
+        assert int_heap::kind(active) == int_heap::BOOL && active.d == 1 && int_heap::kind(pair) == int_heap::ARRAY;
+        assert int_heap::len(&x.h,pair.d) == 2;
+        let low = int_heap::at(&x.h,pair.d,0);
+        let high = int_heap::at(&x.h,pair.d,1);
+        assert int_heap::int_type(low) == core_ids::INTTY_I128 && int_heap::int_type(high) == core_ids::INTTY_I128
+            && int_heap::int_type(count) == core_ids::INTTY_USIZE;
+        let first = shows(&mut x,low,&LEAST);
+        let second = shows(&mut x,high,&MIDDLE);
+        let third = shows(&mut x,count,&COUNT);
+        assert first && second && third;
+        let mut problem: Vec<u8> = vec_new();
+        let none: [u64; 0] = [];
+        let frame = int_run::prepare(&mut x,&p,fid as u64,&args,&none,&mut problem);
+        assert frame != 0;
+        let ended = int_run::call(&mut x,&p,frame,true);
+        assert ended && lstr_observe::clean(&x);
+        let v = x.returned;
+        let same = shows(&mut x,v,&last);
+        assert same && int_heap::int_type(v) == core_ids::INTTY_U128;
+    }
+    // The sign and the least numbers survive as well.
+    let mut cells: Vec<BigInt> = vec_new();
+    let good = row(&p,b"read",b"[0,\"-1\",\"0\",0,0]",&directory,&mut cells);
+    assert good && cells[0] == 0 && cells[1] == -1 && cells[2] == 0 && cells[3] == 0 && cells[4] == 0;
+    // A long number without quotation marks was already rounded.
+    let mut none: Vec<BigInt> = vec_new();
+    let rounded = row(&p,b"read",b"[0,0,0,0,340282366920938463463374607431768211455]",&directory,&mut none);
+    let outside = row(&p,b"read",b"[0,\"340282366920938463463374607431768211455\",0,0,0]",&directory,&mut none);
+    let negative = row(&p,b"read",b"[0,0,0,0,\"-1\"]",&directory,&mut none);
+    assert !rounded && !outside && !negative;
+}
+
+fn accepts(p: &Image, text: &[u8], directory: &[u8], a: BigInt, b: BigInt, c: BigInt) -> bool uses alloc,env,fs {
+    let mut cells: Vec<BigInt> = vec_new();
+    row(&p,b"mixed",&text,&directory,&mut cells) && cells.len() == 3 && cells[0] == a && cells[1] == b && cells[2] == c
+}
+
+fn search_pool_checks_every_coordinate_and_rejects_floats(p: &Image, directory: &[u8]) uses alloc,env,fs {
+    let d = searched(&p,b"mixed");
+    assert widest(&d,0,b"0",b"1") && widest(&d,1,b"-128",b"127") && widest(&d,2,b"0",&COUNT);
+    let most = accepts(&p,b"[true,127,18446744073709551615]",&directory,1,127,18446744073709551615);
+    let plain = accepts(&p,b"[false,-128,\"0\"]",&directory,0,-128,0);
+    let digit = accepts(&p,b"[0,-128,\"0\"]",&directory,0,-128,0);
+    let quoted = accepts(&p,b"[\"0\",-128,\"0\"]",&directory,0,-128,0);
+    assert most && plain && digit && quoted;
+    let bad = b"[false,0] [false,0,0,0] [2,0,0] [0,128,0] [0,\"-129\",0] [0,0,-1] [1,1.0,0] [1,true,0] [1,0,\"1e3\"] [1,0,null]";
+    for i in 0usize..10 {
+        let text = cert_text::word(&bad,i);
+        let mut cells: Vec<BigInt> = vec_new();
+        let good = row(&p,b"mixed",&text,&directory,&mut cells);
+        assert text.len() > 0 && !good;
+    }
+}
+
+fn search_accepts_large_boxes_but_rejects_ineligible_parameters(p: &Image) uses alloc {
+    let d = searched(&p,b"upper");
+    assert d.axes.len() == 256;
+    for i in 0usize..256 { assert d.axes[i] == core_ids::INTTY_I64; }
+    assert widest(&d,255,b"-9223372036854775808",b"9223372036854775807");
+    assert refused(&p,b"over") && refused(&p,b"mutating") && refused(&p,b"positive") && refused(&p,b"nothing");
+    let b = searched(&p,b"borrowed");
+    assert b.axes.len() == 3 && widest(&b,0,b"-128",b"127") && widest(&b,1,b"0",b"65535") && widest(&b,2,b"0",&COUNT);
+    let mut most = cert_text::list();
+    cert_text::push(&mut most,b"127");
+    cert_text::push(&mut most,b"65535");
+    cert_text::push(&mut most,&COUNT);
+    let mut x = int_state::exec(&p);
+    let mut args: Vec<u64> = vec_new();
+    arguments(&mut x,&p,named(&p,b"borrowed"),&most,&mut args);
+    let types = [core_ids::INTTY_I8,core_ids::INTTY_U16,core_ids::INTTY_U64];
+    for i in 0usize..3 {
+        let v = V { t: args[2*i], d: args[2*i+1] };
+        let words = cert_text::entry(&most,i);
+        let same = shows(&mut x,v,&words);
+        assert same && int_heap::int_type(v) == types[i];
+    }
+}
+
+// ---- The coordinates of a fit ------------------------------------------------
+
+fn fitted(p: &Image, teacher: &[u8], target: &[u8], s: &mut lnum_shape::Shape) -> bool uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let good = lnum_shape::read(&p,named(&p,&teacher),named(&p,&target),false,&mut s,&mut problem);
+    assert good == (problem.len() == 0);
+    good
+}
+
+fn reads(p: &Image, teacher: &[u8], target: &[u8]) -> bool uses alloc {
+    let mut s = lnum_shape::shape();
+    fitted(&p,&teacher,&target,&mut s)
+}
+
+fn channel(p: &Image, name: &[u8]) -> bool uses alloc {
+    let mut s = lnum_shape::shape();
+    let good = fitted(&p,&name,&name,&mut s);
+    assert good;
+    s.channel
+}
+
+fn entries_are(all: &List, from: usize, words: &[u8]) -> bool uses alloc {
+    let count = cert_text::entries(&all);
+    for i in from..count {
+        let one = cert_text::entry(&all,i);
+        let wanted = cert_text::word(&words,i-from);
+        if !equal(&one,&wanted) { return false; }
+    }
+    let after = cert_text::word(&words,count-from);
+    after.len() == 0
+}
+
+fn nested_records_round_trip_through_emitted_source_and_interpreter(p: &Image) uses alloc,io {
+    let first = named(&p,b"first");
+    let second = named(&p,b"second");
+    let mut s = lnum_shape::shape();
+    let good = fitted(&p,b"first",b"second",&mut s);
+    assert good && s.inputs.len() == 5 && s.outputs.len() == 4;
+    let least = [0i64,-128,-128,0,0];
+    let most = [1i64,127,127,4294967295,65535];
+    for i in 0usize..5 { assert model::signed(s.lows[i]) == least[i] && model::signed(s.highs[i]) == most[i]; }
+    for i in 0usize..4 { assert s.outputs[i] == s.inputs[i]; }
+    let mut names = cert_text::list();
+    cert_text::push(&mut names,b"y");
+    cert_text::push(&mut names,b"z");
+    let leaves = lnum_shape::expressions(&p,second,&names);
+    let last = cert_text::entry(&leaves,4);
+    assert cert_text::entries(&leaves) == 5 && equal(&last,b"(z as i64)");
+    let cells = [1u64,model::bits(-128),127,4294967295,512];
+    let l = match ltrain_generate_values::layout(&p,second,&names,&s) { Some(found) => found, None => { assert false; return; }, };
+    let guard = ltrain_generate_values::guard(&l.inputs,&s.inputs,&cells);
+    assert equal(&guard,b"y.active && y.pair.coords[0] == -128 && y.pair.coords[1] == 127 && y.high == 4294967295 && z == 512");
+    assert entries_are(&l.outputs.paths,0,b"result.active result.pair.coords[0] result.pair.coords[1] result.high");
+    let mut answer: Vec<u8> = vec_new();
+    ltrain_generate_values::literal(&l.outputs,&s.outputs,&cells[0..4],&mut answer);
+    assert equal(&answer,b"Data { active: true, pair: Pair { coords: [-128i8, 127i8] }, high: 4294967295u32 }");
+    let mut given: Vec<u8> = vec_new();
+    ltrain_generate_values::literal(&l.inputs,&s.inputs,&cells,&mut given);
+    put(&mut answer,b", 512u16");
+    assert equal(&given,&answer);
+    // The body of `rebuilt` in the package is this text.
+    let text = lnum_shape::answer(&p,second,&leaves);
+    assert std::bytes::starts_with(&text,&REBUILT) && equal(&text[REBUILT.len()..text.len()],b"] }, high: ((y.high as i64)) as u32 }");
+    let rebuilt = named(&p,b"rebuilt");
+    let mut x = int_state::exec(&p);
+    for active in 0u64..2 {
+        let mut r = lnum_rows::empty();
+        r.width = 5;
+        core_types::append(&mut r.cells,active);
+        for i in 1usize..5 { core_types::append(&mut r.cells,cells[i]); }
+        let e = lnum_dynamic::plain();
+        let mut args: Vec<u64> = vec_new();
+        int_state::reset(&mut x);
+        lnum_measure::arguments(&mut x.h,&p,first,&s,&r,&e,0,&mut args);
+        let data = lmin_shape::output(&p,rebuilt);
+        let record = V { t: args[0], d: args[1] };
+        assert int_run::fits(&x.h,&p,record,data) && !int_run::fits(&x.h,&p,V { t: args[2], d: args[3] },data);
+        let mut problem: Vec<u8> = vec_new();
+        let none: [u64; 0] = [];
+        let frame = int_run::prepare(&mut x,&p,rebuilt as u64,&args,&none,&mut problem);
+        assert frame != 0;
+        let ended = int_run::call(&mut x,&p,frame,true);
+        assert ended && lstr_observe::clean(&x);
+        let v = x.returned;
+        let same = int_heap::same(&mut x.h,v,record);
+        assert same;
+        let mut m = lnum_measure::labels();
+        let measured = lnum_measure::one(&mut x,&p,rebuilt,&s,&r,&e,0,&mut m,&mut problem);
+        assert measured && m.cells.len() == 4;
+        for i in 0usize..4 { assert m.cells[i] == r.cells[i]; }
+    }
+}
+
+fn rejects_non_cartesian_domains_and_mismatched_or_oversized_layouts(p: &Image) uses alloc {
+    assert reads(&p,b"maximum",b"maximum") && !reads(&p,b"scalar",b"shared");
+    assert channel(&p,b"value_channel") && !channel(&p,b"ref_channel");
+    assert !reads(&p,b"too_many",b"too_many") && !reads(&p,b"many_outputs",b"many_outputs") && !reads(&p,b"mutating",b"mutating");
+    assert !reads(&p,b"wide",b"wide") && !reads(&p,b"positive",b"positive") && !reads(&p,b"nothing",b"nothing");
+}
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut buffer = [0u8; 4096];
+    let n = os_arg(i,&mut buffer);
+    let mut out: Vec<u8> = vec_new();
+    if n > 0 { put(&mut out,&buffer[0..n as usize]); }
+    out
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let file = argument(1);
+    let directory = argument(2);
+    let bytes = match std::fs::read(&file,67108864) { Ok(data) => data, Err(_code) => { return 2; }, };
+    let schema = match image::schema() { Some(s) => s, None => { return 2; }, };
+    let ty = match wire::named(&schema,b"Program") { Some(t) => t, None => { return 2; }, };
+    let mut n = bytes.len();
+    while n > 0 && bytes[n-1] == 10 { n -= 1; }
+    let p = match image::decode(&schema,ty,&bytes[0..n]) { Some(found) => found, None => { return 2; }, };
+    search_offsets_are_exact_through_the_interpreter(&p,&directory);
+    search_pool_checks_every_coordinate_and_rejects_floats(&p,&directory);
+    search_accepts_large_boxes_but_rejects_ineligible_parameters(&p);
+    nested_records_round_trip_through_emitted_source_and_interpreter(&p);
+    rejects_non_cartesian_domains_and_mismatched_or_oversized_layouts(&p);
+    0
+}

@@ -1,4 +1,4 @@
-/- Generated from Ukehi recursive call and guard decisions by recursive_descent.py. -/
+/- Generated from the countdown walk in toolchain/obligations/ob_schemas.mkt by lowering.sh. -/
 namespace NativeProof.Descent
 
 inductive Relation | le | lt | ge | gt | equal | unequal
@@ -19,12 +19,14 @@ def normalize : Relation → Bool → Relation × Bool
   | .unequal, false => (.equal, false)
   | .unequal, true => (.unequal, false)
 
-inductive BoundAction | weak | strict | nonzero | skip
+inductive BoundAction | weak | strict | nonzero
 
+/-- The scan for a lower bound tests a stored relation for `≠` and `<` only. Every other
+relation takes the constant itself, so its soundness needs the range of `normalize`. -/
 def boundAction : Relation → BoundAction
   | .equal => .weak
-  | .ge => .skip
-  | .gt => .skip
+  | .ge => .weak
+  | .gt => .weak
   | .le => .weak
   | .lt => .strict
   | .unequal => .nonzero

@@ -1,0 +1,108 @@
+// The tree printer supplies expressions in the implementation and
+// specification modes. Only the implementation can bind a local or use
+// an else-if. The clause must repeat the mathematical expression.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use domain::Axis;
+
+pub struct Output { pub body: Vec<u8>, pub clause: Vec<u8> }
+
+fn local(parameters: &List) -> Vec<u8> uses alloc {
+    let mut name = copy(b"value");
+    let count = cert_text::entries(&parameters);
+    // Each collision consumes a different parameter name.
+    for attempt in 0usize..count {
+        let mut taken = false;
+        for j in 0usize..count {
+            if cert_text::compare_entry(&parameters,j,&name) == 0 {
+                taken = true;
+                break;
+            }
+        }
+        if !taken { break; }
+        put(&mut name,b"_");
+    }
+    name
+}
+
+fn binding(name: &[u8], body: &[u8]) -> Vec<u8> uses alloc {
+    fill(b"let {} = {};\n    ",&name,&body,b"")
+}
+
+fn grouped(predicate: &[u8], split: bool) -> Vec<u8> uses alloc {
+    if split { return fill(b"({})",&predicate,b"",b""); }
+    copy(&predicate)
+}
+
+fn boolean(body: &[u8], predicate: &[u8], split: bool, parameters: &List) -> Output uses alloc {
+    let clause = fill(b"(({}) >= 1)",&predicate,b"",b"");
+    if split {
+        let name = local(&parameters);
+        let mut code = binding(&name,&body);
+        put(&mut code,&name);
+        put(&mut code,b" >= 1");
+        return Output { body: code, clause: clause };
+    }
+    let code = fill(b"{} >= 1",&body,b"",b"");
+    Output { body: code, clause: clause }
+}
+
+fn branch(code: &mut Vec<u8>, clause: &mut Vec<u8>, name: &[u8], predicate: &[u8],
+          ty: &[u8], comparison: &[u8], bound: BigInt) uses alloc {
+    // Like cert_text::put, never publish incomplete source on allocation failure.
+    let digits = match lex_formula::literal(bound,b"") {
+        Some(text) => text,
+        None => { assert false; return; },
+    };
+    put(&mut code,b"if ");
+    put(&mut code,&name);
+    put(&mut code,&comparison);
+    put(&mut code,&digits);
+    put(&mut code,b" {\n        ");
+    put(&mut code,&digits);
+    put(&mut code,&ty);
+    put(&mut code,b"\n    } else ");
+    put(&mut clause,b"if (");
+    put(&mut clause,&predicate);
+    put(&mut clause,b")");
+    put(&mut clause,&comparison);
+    put(&mut clause,&digits);
+    put(&mut clause,b" {\n            ");
+    put(&mut clause,&digits);
+    put(&mut clause,b"\n        } else ");
+}
+
+// The caller validates the output type and range. Direct expressions are
+// typed constants or natural arithmetic already known to fit BigUint.
+pub fn finish(body: &[u8], predicate: &[u8], ty: &[u8], bounds: &Axis, split: bool,
+              direct: bool, parameters: &List) -> Output uses alloc {
+    if !direct && std::bytes::equal(&ty,b"bool") {
+        return boolean(&body,&predicate,split,&parameters);
+    }
+    if direct || !bounds.lower {
+        let code = copy(&body);
+        let clause = grouped(&predicate,split);
+        return Output { body: code, clause: clause };
+    }
+    let name = local(&parameters);
+    let mut code = binding(&name,&body);
+    let mut clause = copy(b"(");
+    branch(&mut code,&mut clause,&name,&predicate,&ty,b" < ",bounds.lo);
+    if bounds.upper {
+        put(&mut clause,b"{ ");
+        branch(&mut code,&mut clause,&name,&predicate,&ty,b" > ",bounds.hi);
+    }
+    put(&mut code,b"{\n        ");
+    put(&mut code,&name);
+    put(&mut code,b" as ");
+    put(&mut code,&ty);
+    put(&mut code,b"\n    }");
+    put(&mut clause,b"{\n            ");
+    put(&mut clause,&predicate);
+    put(&mut clause,b"\n        }");
+    if bounds.upper { put(&mut clause,b" }"); }
+    put(&mut clause,b")");
+    Output { body: code, clause: clause }
+}

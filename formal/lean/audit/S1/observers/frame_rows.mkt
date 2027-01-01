@@ -1,0 +1,165 @@
+// What the interpreter holds before one pass of int_exec::run_frames, as one
+// line of numbers on standard error. frame_passes.sh links this module into a
+// private copy of the interpreter. FrameFlatTrace.lean writes the same rows
+// from the model.
+//   steps, number of frames, then for each frame from the first call on
+//   function, parameters, 0 or (1, result local, count, parameter and local
+//   of each mutable loan), position in the function's code, locals, then for
+//   each local
+//     0                              nothing
+//     1, kind, word                  a Boolean (0), u64 (1), usize (2), u32 (3)
+//     1, 4, 0                        an array without elements, which has no block
+//     2, block, references, 4, n, .. an array of n words. Blocks are numbered
+//                                    in the order in which the line names them.
+// Anything else that a frame could hold ends the program.
+use core_ids::ARG_MUT;
+use core_ids::ARG_SHARED;
+use core_ids::ARG_VALUE;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_U64;
+use core_ids::INTTY_USIZE;
+use core_ids::PLACE_LOCAL;
+use core_ids::PLACE_PROJ;
+use core_ids::STMTCALL_ARGS;
+use core_ids::STMTCALL_DST;
+use core_ids::STMTKIND_CALL;
+use core_ids::STMT_KIND;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::V;
+use int_heap::number;
+use int_state::Exec;
+use ob_term::cat;
+use ob_term::cat_number;
+
+fn add(out: &mut Vec<u8>, n: u64) uses alloc {
+    if out.len() == 0 { cat(&mut out,b"["); } else { cat(&mut out,b", "); }
+    cat_number(&mut out,n);
+}
+
+fn append(list: &mut Vec<u64>, n: u64) uses alloc {
+    let ok = vec_try_reserve(&mut list,1);
+    assert ok;
+    vec_push(&mut list,n);
+}
+
+// The place of a block among those already named, which it joins.
+fn name(seen: &mut Vec<u64>, d: u64) -> u64 uses alloc {
+    for i in 0usize..seen.len() { if seen[i] == d { return i as u64; } }
+    append(&mut seen,d);
+    (seen.len()-1) as u64
+}
+
+fn slot(x: &Exec, at: usize, seen: &mut Vec<u64>, out: &mut Vec<u8>) uses alloc {
+    let t = x.h.cells[at];
+    let d = x.h.cells[at+1];
+    if t == 0 { add(&mut out,0); return; }
+    if t == int_heap::BOOL {
+        assert d <= 1;
+        add(&mut out,1);
+        add(&mut out,0);
+        add(&mut out,d);
+        return;
+    }
+    if t == int_heap::ARRAY {
+        // An array without elements that the program made has no block.
+        if d == 0 { add(&mut out,1); add(&mut out,4); add(&mut out,0); return; }
+        // A block of its own. A view of another block has this class.
+        assert x.h.cells[(d as usize)+1] < 128;
+        add(&mut out,2);
+        let k = name(&mut seen,d);
+        add(&mut out,k);
+        add(&mut out,x.h.cells[d as usize]);
+        let n = int_heap::len(&x.h,d);
+        add(&mut out,4);
+        add(&mut out,n as u64);
+        for i in 0usize..n {
+            let e = int_heap::at(&x.h,d,i);
+            assert e.t == number(INTTY_U64,0).t;
+            add(&mut out,e.d);
+        }
+        return;
+    }
+    add(&mut out,1);
+    if t == number(INTTY_U64,0).t { add(&mut out,1); }
+    else if t == number(INTTY_USIZE,0).t { add(&mut out,2); }
+    else {
+        assert t == number(INTTY_U32,0).t;
+        assert d <= 4294967295;
+        add(&mut out,3);
+    }
+    add(&mut out,d);
+}
+
+// What the return of a frame owes to its caller, from the statement of the
+// caller that the frame remembers.
+fn debt(p: &Image, s: u64, out: &mut Vec<u8>) uses alloc {
+    if s == 0 { add(&mut out,0); return; }
+    let kind = get(&p,s,STMT_KIND);
+    assert tag(&p,kind) == STMTKIND_CALL;
+    let a = payload(&p,kind);
+    let dst = get(&p,a,STMTCALL_DST);
+    assert dst != 0;
+    let args = get(&p,a,STMTCALL_ARGS);
+    let n = len(&p,args);
+    let mut count = 0u64;
+    for i in 0usize..n {
+        let k = tag(&p,item(&p,args,i));
+        assert k == ARG_VALUE || k == ARG_SHARED || k == ARG_MUT;
+        if k == ARG_MUT { count += 1; }
+    }
+    add(&mut out,1);
+    add(&mut out,dst-1);
+    add(&mut out,count);
+    for i in 0usize..n {
+        let arg = item(&p,args,i);
+        if tag(&p,arg) == ARG_VALUE { continue; }
+        let place = payload(&p,arg);
+        assert len(&p,get(&p,place,PLACE_PROJ)) == 0;
+        if tag(&p,arg) == ARG_MUT {
+            add(&mut out,i as u64);
+            add(&mut out,get(&p,place,PLACE_LOCAL));
+        }
+    }
+}
+
+fn frame(x: &Exec, p: &Image, f: u64, seen: &mut Vec<u64>, out: &mut Vec<u8>) uses alloc {
+    let fid = int_state::meta(&x,f,int_state::CALLEE);
+    let row = int_body::INFO*(fid as usize);
+    add(&mut out,fid);
+    add(&mut out,x.b.info[row+int_body::PARAMS]);
+    debt(&p,int_state::meta(&x,f,int_state::CALLER),&mut out);
+    // The running frame keeps its position in the machine.
+    let pc = if f == x.frame { x.pc as u64 } else { int_state::meta(&x,f,int_state::RESUME) };
+    add(&mut out,pc-x.b.info[row+int_body::START]);
+    // No scratch, lock, switch, entry value or measure is in use.
+    for k in int_state::SCRATCH..int_state::META { assert int_state::meta(&x,f,k) == 0; }
+    let n = x.b.info[row+int_body::LOCALS] as usize;
+    add(&mut out,n as u64);
+    let base = int_state::slots_of(f);
+    for i in 0usize..n { slot(&x,base+2*i,&mut seen,&mut out); }
+    for i in n..n+(x.b.info[row+int_body::LOOPS] as usize) { assert x.h.cells[base+2*i] == 0; }
+}
+
+pub fn before(x: &Exec, p: &Image) uses alloc, io {
+    assert !x.check;
+    let mut chain: Vec<u64> = vec_new();
+    let mut f = x.frame;
+    while f != 0 {
+        append(&mut chain,f);
+        f = int_state::meta(&x,f,int_state::PARENT);
+    }
+    let n = chain.len();
+    assert n as u64 == x.depth;
+    let mut out: Vec<u8> = vec_new();
+    let mut seen: Vec<u64> = vec_new();
+    add(&mut out,x.steps);
+    add(&mut out,n as u64);
+    for i in 0usize..n { frame(&x,&p,chain[n-1-i],&mut seen,&mut out); }
+    cat(&mut out,b"]\n");
+    eprint_bytes(&out);
+}

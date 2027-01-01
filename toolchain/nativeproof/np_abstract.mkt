@@ -88,6 +88,8 @@ struct Pass {
     // the result, the number of arguments and the arguments.
     calls: Vec<u64>,
     starts: Vec<u64>,
+    // The variable and the expression of each integer.
+    meanings: Vec<u64>,
     fuel: usize,
 }
 
@@ -103,7 +105,12 @@ fn atom(p: &mut Pass, a: u64, prop: bool, t: &mut Terms) -> u64 uses alloc {
     if p.out.binders.len()/np_goal::BIND >= MAX_BINDERS { return 0; }
     let b = ob_term::binder(b"observed",&mut t);
     let v = var(b,&mut t);
-    if prop { set(&mut p.logical,a,v); } else { set(&mut p.numeric,a,v); }
+    if prop { set(&mut p.logical,a,v); }
+    else {
+        set(&mut p.numeric,a,v);
+        push(&mut p.meanings,b);
+        push(&mut p.meanings,a);
+    }
     let c = leaf(if prop { PROP_C } else { INT_C },&mut t);
     add_binder(&mut p.out,b,c,PLAIN);
     v
@@ -362,7 +369,7 @@ pub fn prepare_products(d: &Definitions, g: &mut Goal, q: &mut Products, t: &mut
     let out = np_goal::new_goal(g.claim);
     let numeric = new_table();
     let logical = new_table();
-    let mut p = Pass { props: props, out: out, numeric: numeric, logical: logical, facts: vec_new(), calls: vec_new(), starts: vec_new(), fuel: 32768 };
+    let mut p = Pass { props: props, out: out, numeric: numeric, logical: logical, facts: vec_new(), calls: vec_new(), starts: vec_new(), meanings: vec_new(), fuel: 32768 };
     let claim = formula(&mut p,&mut q,&d,g.claim,0,&mut t);
     if claim == 0 { return limit(&mut g,&mut t); }
     let mut hyps: Vec<u64> = vec_new();
@@ -374,6 +381,7 @@ pub fn prepare_products(d: &Definitions, g: &mut Goal, q: &mut Products, t: &mut
     np_map::append(&mut hyps,&p.facts);
     np_map::append(&mut p.out.hyps,&hyps);
     p.out.claim = claim;
+    np_map::append(&mut q.meanings,&p.meanings);
     replace_goal(&mut g,&p.out);
     if !np_conditionals::normalize(&mut g,&mut t) { return false; }
     np_division::normalize(&mut g,&mut t)

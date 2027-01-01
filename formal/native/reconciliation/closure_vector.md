@@ -23,7 +23,7 @@ and [vector packets](concrete-vector.md).
 
 ```sh
 d=formal/native/reconciliation
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/vector_fixed/test.sh"
 sh "$d/fixed_closure/test.sh"
 q=target/services-02

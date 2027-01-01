@@ -18,7 +18,7 @@ and those constrained-unpredictable throws have different constructors.
 Run from `formal/native/reconciliation`. Set `arm` to the pinned `arm-v9.4-a` directory containing `src`, `lib` to the build's Sail runtime `lib` directory, `lean_bin` to Lean 4.30.0's `bin`, `gmp` to the GMP prefix, and `work` to a private workspace. Each proof command creates a new directory.
 
 ```bash
-export KAMOTSU="$PWD/../../../target/release/kamotsu"
+export KAMOTSU="$PWD/../../../target/makoto/bin/kamotsu"
 sh top_probes/test.sh
 sh wrapper_repair/test.sh
 model="$arm/c/armv9.c"

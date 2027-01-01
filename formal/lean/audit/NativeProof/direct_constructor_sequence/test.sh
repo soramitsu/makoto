@@ -22,7 +22,7 @@ reject() {
         echo "Unexpectedly accepted $1 with $2" >&2
         exit 1
     fi
-    [[ ! -e $work/unexpected && ! -s $work/out ]]
+    [[ ! -e $work/unexpected && ! -s $work/out ]] || exit 1
     grep -Fq 'Failed sequence inventory' "$work/err"
 }
 

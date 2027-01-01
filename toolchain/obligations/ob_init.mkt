@@ -91,6 +91,7 @@ use ob_render::FUEL;
 use ob_term::push;
 use ob_world::World;
 use ob_world::copy_table;
+use ob_world::shape;
 use ob_world::table;
 
 const GENERATED: u64 = 1;
@@ -146,7 +147,7 @@ fn jump_mask(jumps: &Jumps, kind: u64) -> usize {
 fn summarize(w: &mut World, size: usize, head: u64, body: u64, jumps: &mut Jumps, fuel: usize) -> Round uses alloc decreases fuel {
     let mask = table(&mut w,size);
     let empty = table(&mut w,size);
-    if fuel == 0 { return Round { pre: empty, exit: 0 }; }
+    if fuel == 0 { too_deep(&mut w); return Round { pre: empty, exit: 0 }; }
     if flow(&mut w,size,head,mask,&mut jumps,fuel-1) {
         let after = copy_table(&mut w,mask,size);
         if flow(&mut w,size,body,mask,&mut jumps,fuel-1) { jump(&mut w,size,&mut jumps,JUMP_CONTINUE,0,mask); }
@@ -193,8 +194,12 @@ fn args_moved(w: &mut World, mask: usize, args: u64) {
     }
 }
 
+// A step that is not seen may be the one that moves a local out, so every
+// limit here refuses the program.
+fn too_deep(w: &mut World) uses alloc { shape(&mut w,0,b"a loop that nests too deep"); }
+
 fn ghost_step(w: &mut World, size: usize, node: u64, mask: usize, fuel: usize) uses alloc decreases fuel {
-    if fuel == 0 { return; }
+    if fuel == 0 { too_deep(&mut w); return; }
     let k = tag(&w.p,node);
     let v = payload(&w.p,node);
     if k == GHOSTKIND_LET { let l = get(&w.p,v,GHOSTLET_DST); gains(&mut w,mask,l); }
@@ -219,13 +224,13 @@ fn ghost_step(w: &mut World, size: usize, node: u64, mask: usize, fuel: usize) u
     }
 }
 fn ghosts(w: &mut World, size: usize, steps: u64, mask: usize, fuel: usize) uses alloc decreases fuel {
-    if fuel == 0 { return; }
+    if fuel == 0 { too_deep(&mut w); return; }
     for i in 0usize..len(&w.p,steps) { let g = get(&w.p,item(&w.p,steps,i),GHOSTSTMT_KIND); ghost_step(&mut w,size,g,mask,fuel-1); }
 }
 
 // Run a block over a mask. False when the block never completes normally.
 fn flow(w: &mut World, size: usize, block: u64, mask: usize, jumps: &mut Jumps, fuel: usize) -> bool uses alloc decreases fuel {
-    if fuel == 0 { return false; }
+    if fuel == 0 { too_deep(&mut w); return false; }
     for n in 0usize..len(&w.p,block) {
         let s = item(&w.p,block,n);
         let node = get(&w.p,s,STMT_KIND);

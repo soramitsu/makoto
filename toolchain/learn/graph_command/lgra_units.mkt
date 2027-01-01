@@ -1,0 +1,83 @@
+// The number of rows that a tree gives to a sequence. The nodes, or the sum
+// of one field, are counted by a helper that never overflows: its largest
+// answer means that the size does not fit usize.
+use cert_text::copy;
+use cert_text::entry;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::set;
+use lgra_text::set_number;
+use lgra_text::text;
+use lstr_rows::Rows;
+use lstr_tree::Tree;
+
+fn signed(ty: u64) -> bool uses alloc {
+    let name = leval_types::name(ty);
+    name.len() > 0 && name[0] == 105
+}
+
+// The part of one node, before its children.
+fn unit(helper: &mut Vec<u8>, t: &Tree, source: u64) -> Vec<u8> uses alloc {
+    if source == count::NODES { return copy(b"1usize"); }
+    let plain = lstr_tree::plain(&t);
+    let at = plain[(source-count::FEATURE) as usize];
+    let mut e = env();
+    let field = entry(&t.fields,at);
+    set(&mut e,b"f",&field);
+    if t.types[at] == leval_types::BOOL { return text(&e,b"if node.@f {1usize} else {0usize}"); }
+    if signed(t.types[at]) { line(&mut helper,&e,b"if node.@f<0 {return usize::MAX;}"); }
+    text(&e,b"node.@f as usize")
+}
+
+fn put_helper(helper: &mut Vec<u8>, t: &Tree, source: u64) uses alloc {
+    let mut e = env();
+    set(&mut e,b"p",&t.prefix);
+    set(&mut e,b"t",&t.record);
+    line(&mut helper,&e,b"fn @psize(node:&@t, remaining:u64)->usize decreases remaining {
+                if remaining==0 {return usize::MAX;}");
+    let links = t.links.len();
+    for j in 0usize..links {
+        let field = lstr_tree::link(&t,j);
+        set(&mut e,b"f",&field);
+        set_number(&mut e,b"j",j);
+        line(&mut helper,&e,b"let sub@j=match node.@f {
+                    Some(child)=>@psize(&(*child),remaining-1),
+                    None=>0usize,
+                };");
+    }
+    let first = unit(&mut helper,&t,source);
+    set(&mut e,b"u",&first);
+    // Store statements keep both execution engines from an explicit stack.
+    // Each partial sum has a name of its own.
+    line(&mut helper,&e,b"let n0=@u;");
+    for j in 0usize..links {
+        set_number(&mut e,b"j",j);
+        set_number(&mut e,b"k",j+1);
+        line(&mut helper,&e,b"if sub@j>usize::MAX-n@j {return usize::MAX;}
+                    let n@k=n@j+sub@j;");
+    }
+    set_number(&mut e,b"k",links);
+    line(&mut helper,&e,b"n@k }");
+}
+
+/// Write the count of `rule`, three words of learn/stream/count.mkt, for the
+/// argument and steps of `t`. A tree has no edges. The result names the
+/// number and `helper` gets a function if one is needed.
+pub fn tree_count(code: &mut Vec<u8>, helper: &mut Vec<u8>, rows: Rows, rule: &[u64], t: &Tree) -> Vec<u8> uses alloc {
+    assert rule.len() == 3 && rule[0] != count::EDGES;
+    let mut value: Vec<u8> = vec_new();
+    if rule[0] == count::HORIZON { cert_text::put(&mut value,&t.steps); }
+    if rule[0] == count::NODES || rule[0] >= count::FEATURE {
+        put_helper(&mut helper,&t,rule[0]);
+        let mut e = env();
+        let failure = lstr_rows::failure(rows);
+        set(&mut e,b"p",&t.prefix);
+        set(&mut e,b"a",&t.arg);
+        set(&mut e,b"x",&failure);
+        line(&mut code,&e,b"let @punits=@psize(&@a,u64::MAX);
+                if @punits==usize::MAX {return @x;}");
+        let n = text(&e,b"@punits");
+        cert_text::put(&mut value,&n);
+    }
+    lgra_stream::scaled(&mut code,&t.prefix,rows,&rule,&value)
+}

@@ -13,7 +13,9 @@
 # cases_facts.txt holds the references and effects that its tests state, and
 # cases_lapsed.txt the refusal of a use after a change (E0668), which is newer
 # than that revision: its text and the names are those of lapsed_check and its
-# test in crates/makoto-front. cases_tests.txt has the programs of the tests in
+# test in crates/makoto-front. cases_graphs.txt has module graphs with and
+# without cycles, and cases_aliases.txt random aliases of each other, with the
+# errors in order. cases_tests.txt has the programs of the tests in
 # crates/makoto-front that no other file has, named after them. Each answer
 # has the outcome that its test asserts. `core *` stands where a standard
 # module differs from that revision. cases_data.txt is tests/data_02.mkt, which
@@ -83,6 +85,36 @@ part_cases() {
         printf "\"notes\":[],\"schema\":\"makoto.kamotsu.message.v0\",\"severity\":\"error\"}\n"
     }' > "$tmp/long"
     "$bin/front" "$tmp/long" || fail "a long array literal differs"
+    # 9000 aliases that each name the next one, and the same closed to a ring.
+    awk -v n=9000 'BEGIN {
+        for (ring = 0; ring < 2; ring++) {
+            printf "# %d-aliases-%s 0.1\n== src/main.mkt\n", n, ring ? "in-a-ring" : "forward"
+            for (i = 0; i < n; i++) printf "type T%d = T%d;\n", i, i + 1
+            if (!ring) printf "type T%d = u8;\nfn f(x: T0) -> u8 { x }\nfn main() {}\n--\n", n
+        }
+        printf "type T%d = T0;\nfn main() {}\n--\n{\"code\":\"E0402\",\"kind\":\"diagnostic\",\"labels\":[{\"location\":{\"column\":1,\"end_column\":14,", n
+        printf "\"end_line\":1,\"file\":\"src/main.mkt\",\"line\":1},\"text\":\"defined here\"}],\"location\":{\"column\":14,\"end_column\":16,"
+        printf "\"end_line\":%d,\"file\":\"src/main.mkt\",\"line\":%d},\"message\":\"the definition of type `T0` depends on itself\",", n + 1, n + 1
+        printf "\"notes\":[],\"schema\":\"makoto.kamotsu.message.v0\",\"severity\":\"error\"}\n"
+    }' | sed '/^fn f(x: T0)/,/^--$/ { /^--$/ a\
+core sha256:2888421f9921e83db3d65de06ed9f51aabf5a6d4d182e148a323d7076a1857e7
+    }' > "$tmp/aliases"
+    "$bin/front" "$tmp/aliases" || fail "a long chain of aliases differs"
+    # A constant may wait for 7500 constants and expressions. The reference
+    # overflows its stack here, so this refusal is not from it. Code that is
+    # not optimized overflows before the limit, with 28 KB for each constant.
+    awk -v n=4000 'BEGIN {
+        printf "# %d-constants-forward 0.1\n== src/main.mkt\n", n
+        for (i = 0; i < n; i++) printf "const C%d: u64 = 1 + C%d;\n", i, i + 1
+        printf "const C%d: u64 = 1;\nfn main() {}\n--\n{\"code\":\"E0471\",\"kind\":\"diagnostic\",\"labels\":[],\"location\":{\"column\":20,\"end_column\":29,", n
+        printf "\"end_line\":2501,\"file\":\"src/main.mkt\",\"line\":2501},\"message\":\"the constants needed here are nested deeper than 7500 constants and expressions (an implementation limit)\","
+        printf "\"notes\":[],\"schema\":\"makoto.kamotsu.message.v0\",\"severity\":\"error\"}\n"
+    }' > "$tmp/constants"
+    if [ "${OPTIMIZE:-}" = -O0 ]; then
+        echo "front: the limit of nested constants is not checked with -O0"
+    else
+        "$bin/front" "$tmp/constants" || fail "a long chain of constants differs"
+    fi
     # Each public function of the acceptance packages has a contract in a
     # specification file.
     awk '/^# / { $0 = $0 " review some" } /^core sha256:/ { $0 = "traits none\nno undeclared" } { print }' "$here/cases_packages.txt" > "$tmp/review"

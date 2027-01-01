@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compare source-value execution with the typed frame driver and instantiate
-# both on the program whose canonical Core the Rust checker requires.
+# both on the program whose canonical Core the checker requires.
 set -euo pipefail
 set -f
 s1=$(cd "$(dirname "$0")" && pwd -P)
@@ -11,7 +11,7 @@ kernel=$root/toolchain/nativeproof/np_audited.mkt
 usage() {
     echo "usage: $0 --work NEW [--jobs 1..4] [--scalar] [--passes] [--checked TRUSTED_OBJECTS]... [--runner AUDIT_EXE]"
     echo "          [--release entry|structured PRELUDE CORE OFUDA EVIDENCE_DIR]"
-    echo "Use --passes to compare every pre-pass frame state with a private Rust observer."
+    echo "Use --passes to compare the slot functions and every pre-pass frame state of the interpreter with the model."
     echo "Use --release for the scalar proof plus a comparison on the supplied package."
     echo "Use --scalar to check scalar batches and complete package execution. Omit --checked for a fresh run."
 }
@@ -64,7 +64,8 @@ collect() {
     cp "$kernel" "$dest/np_audited.mkt"
     cp "$s1/frame_raw_records.lean.inc" "$dest/FrameRawRecords.lean"
     cp "$s1/frame_raw_events.lean.inc" "$dest/FrameRawEventTrials.lean"
-    if [[ $passes ]]; then cp "$s1"/frame_passes.{sh,lean.inc,rs.in} "$dest/"; fi
+    if [[ $passes ]]; then cp "$s1"/frame_{passes,slots}.sh "$s1/frame_passes.lean.inc" "$dest/"; cp -R "$s1/observers" "$dest/observers"; fi
+    cp "$s1/frame_flat_pinned.lean.inc" "$dest/FrameFlatPinned.lean"
     if [[ $scalar ]]; then
         cp "$s1/frame_raw_scalar.lean.inc" "$dest/FrameRawScalar.lean"
         cp "$s1/frame_raw_release.lean.inc" "$dest/FrameRawRelease.lean"
@@ -88,17 +89,17 @@ collect() {
 }
 collect "$logs/core"
 cp "$logs/core/check.lean" "$logs/check.lean"
-printf '%s\n' FrameRawCases FrameRawObserved FrameRawProjection FrameVectorReadAliases FrameVectorReadReplay > "$logs/roots"
+printf '%s\n' FrameRawCases FrameRawObserved FrameRawProjection FrameVectorReadAliases FrameVectorReadReplay FrameFlatReplay FrameFlatControls > "$logs/roots"
 if [[ $scalar ]]; then echo FrameRawPackage >> "$logs/roots"; fi
 "$S1_PACKAGE" layers "$logs/roots" "$s1" "$tree" > "$logs/all"
-cp "$logs/core/FrameRawPinned.lean" "$logs/core/FrameRawRecords.lean" "$logs/core/FrameRawEventTrials.lean" "$tree/"
+cp "$logs/core/FrameRawPinned.lean" "$logs/core/FrameRawRecords.lean" "$logs/core/FrameRawEventTrials.lean" "$logs/core/FrameFlatPinned.lean" "$tree/"
 if [[ $scalar ]]; then cp "$logs/core/FrameRawScalar.lean" "$logs/core/FrameRawRelease.lean" "$tree/"; fi
 : > "$logs/layers"
 : > "$logs/parents"
 while IFS= read -r level; do
     layer=''
     for module in $level; do
-        if [[ $module != FrameRaw* && $module != FrameVector* && $module != audit.NativeProof.RuntimeOperators &&
+        if [[ $module != FrameRaw* && $module != FrameVector* && $module != FrameFlat* && $module != audit.NativeProof.RuntimeOperators &&
               $module != audit.NativeProof.RuntimeRaw && ${#checked[@]} -gt 0 ]]; then
             echo "$module" >> "$logs/parents"
         else
@@ -107,7 +108,7 @@ while IFS= read -r level; do
     done
     if [[ $layer ]]; then echo "${layer# }" >> "$logs/layers"; fi
 done < "$logs/all"
-printf '%s\n' FrameRawPinned FrameRawRecords FrameRawEventTrials >> "$logs/layers"
+printf '%s\n' FrameRawPinned FrameRawRecords FrameRawEventTrials FrameFlatPinned >> "$logs/layers"
 if [[ $scalar ]]; then echo 'FrameRawScalar FrameRawRelease' >> "$logs/layers"; fi
 if (( ${#checked[@]} )); then
     bash "$pkg/reuse.sh" "$tree" "$logs/parents" "${checked[@]}"
@@ -120,12 +121,12 @@ compare() {
     awk 'NR % 2' "$dir/pairs" > "$dir/requests"
     awk '!(NR % 2)' "$dir/pairs" > "$dir/expected"
     count=$(wc -l < "$dir/requests")
-    [[ $count -gt 0 && $(wc -l < "$dir/expected") -eq $count ]]
+    [[ $count -gt 0 && $(wc -l < "$dir/expected") -eq $count ]] || fail "requests and expected results do not pair"
     "$runner" < "$dir/requests" > "$dir/observed"
     cmp "$dir/expected" "$dir/observed"
 }
 compare "$logs"
-[[ $(wc -l < "$logs/requests") -eq 12 ]]
+[[ $(wc -l < "$logs/requests") -eq 12 ]] || fail "expected twelve controls"
 if [[ $route ]]; then
     mkdir "$logs/release"
     input=$logs/core/release
@@ -133,7 +134,11 @@ if [[ $route ]]; then
         "$route" "$input/prelude" "$input/core" "$input/ofuda" "$input/evidence" > "$logs/release/pairs"
     compare "$logs/release"
 fi
-if [[ $passes ]]; then bash "$logs/core/frame_passes.sh" "$root" "$tree" "$logs" "$work/passes"; fi
+if [[ $passes ]]; then
+    bash "$logs/core/frame_slots.sh" "$root" "$logs/core/observers" "$tree" "$work/slots"
+    [[ -n ${FRAME_SLOTS:-} ]] || export FRAME_SLOTS=$work/slots/actual
+    bash "$logs/core/frame_passes.sh" "$root" "$logs/core/observers" "$tree" "$logs" "$work/passes"
+fi
 # Re-read all proof inputs and reject any source movement.
 collect "$job/core"
 diff -r "$logs/core" "$job/core"
@@ -147,7 +152,7 @@ while IFS= read -r level; do
     done
 done < "$logs/all"
 cat "$logs/audit"
-echo 'Pinned all four kernel functions. Both drivers matched twelve Rust verdicts and statement counts.'
+echo 'Pinned all four kernel functions. Both drivers matched twelve verdicts and statement counts of the interpreter.'
 if [[ $route ]]; then
     echo "Matched all $(wc -l < "$logs/release/requests") generated matrix calls for the $route package."
 fi

@@ -101,7 +101,7 @@ delta_source() {
     rows=${MAKOTO_DELTA_ROWS:-$(build_reader delta_rows)}
     transitions=${GOAL_TRANSITIONS:-$(build_reader goal_transitions)}
     totals=$("$rows" delta-archives "$here" "$archive")
-    [[ $totals == '{"run":844,"count-run":1633,"delta-run":1796}' ]]
+    [[ $totals == '{"run":844,"count-run":1633,"delta-run":1796}' ]] || { echo "other totals in the delta archives: $totals" >&2; exit 1; }
     tools=$archive/tools
     verified_inputs run 844 rebuilt
     verified_inputs count-run 1633 count

@@ -1,0 +1,45 @@
+; The node prelude tests the current budget before the bucket
+; lookup. Both a hit and an insertion must spend this unit.
+(def ZcCharge (-> BiI CxCmd CxCmd)
+  (fn max BiI body CxCmd
+    (CxBudget (fn b BiI
+      (CxIf (BiEq b BiZ) CxNone
+        (CxSub max b Pk1 (fn c BiI (CxPay c body))))))))
+(thm ZcCharged
+  (-> BiInj BiSep
+    (Pi max BiI body CxCmd h RwAddr b BiI ok CxEnd
+      (-> (CxOk (ZcCharge max body) h b ok)
+          (Pi P Prop (-> (Pi c BiI
+            (-> (BiLe b max) (BiEq (BiS c) b) (CxOk body h c ok) P)) P)))))
+  (fn inj BiInj sep BiSep max BiI body CxCmd h RwAddr b BiI ok CxEnd
+      run (CxOk (ZcCharge max body) h b ok)
+      P Prop give (Pi c BiI (-> (BiLe b max) (BiEq (BiS c) b) (CxOk body h c ok) P))
+    (let pay (fn c BiI (CxPay c body)) (let sub (CxSub max b Pk1 pay)
+      (CxBypass (BiEq b BiZ) sub h b ok run P
+        (fn nonzero (BiNe b BiZ) debit (CxOk sub h b ok)
+          (CxMinus max b Pk1 pay h b ok debit P
+            (fn c BiI fits (BiLe b max) enough (BiLe Pk1 b)
+                sum (PdPlus c Pk1 b) next (CxOk (pay c) h b ok)
+              (give c fits (IlMinusOne inj sep c b sum) next)))))))))
+; At zero the first guard refuses, independently of arithmetic.
+(thm ZcEmpty
+  (Pi max BiI body CxCmd h RwAddr ok CxEnd
+    (Not (CxOk (ZcCharge max body) h BiZ ok)))
+  (fn max BiI body CxCmd h RwAddr ok CxEnd
+      run (CxOk (ZcCharge max body) h BiZ ok)
+    (let sub (CxSub max BiZ Pk1 (fn c BiI (CxPay c body)))
+      (CxBypass (BiEq BiZ BiZ) sub h BiZ ok run False
+        (fn nonzero (BiNe BiZ BiZ) debit (CxOk sub h BiZ ok)
+          (nonzero (BiRefl BiZ)))))))
+; A representable successor supplies exactly its predecessor to body.
+(thm ZcPay
+  (-> BiSep
+    (Pi max BiI body CxCmd h RwAddr c BiI ok CxEnd
+      (-> (BiNat c) (BiLe (BiS c) max) (CxOk body h c ok)
+          (CxOk (ZcCharge max body) h (BiS c) ok))))
+  (fn sep BiSep max BiI body CxCmd h RwAddr c BiI ok CxEnd
+      nat (BiNat c) fits (BiLe (BiS c) max) next (CxOk body h c ok)
+    (let b (BiS c) (let pay (fn i BiI (CxPay i body))
+      (CxOkNo (BiEq b BiZ) CxNone (CxSub max b Pk1 pay) h b ok (sep c)
+        (CxOkSub max b Pk1 c pay h b ok fits (BiUp BiZ c nat)
+          (PdNext BiS c BiZ c (PdBase BiS c)) next))))))

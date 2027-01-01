@@ -1,0 +1,58 @@
+; Every observable type-cache hit points to a live syntax row.
+(def ZfTyped McInv
+  (fn S MsState
+    (Pi t MsWord v MsWord
+      (-> (McPointer McTypeAt S t v) (And (McLive S v) (McSyntax (McRow S v)))))))
+
+; A readable pointer survives from the old heap or was installed by
+; this edit. In either case the prefix preserves its target's key.
+(thm ZfEdit
+  (Pi S MsState U MsState put McRel
+    (-> (McEdit S U put)
+        (Pi t MsWord v MsWord (-> (put McI t v) (And (McLive S v) (McSyntax (McRow S v)))))
+        (ZfTyped S) (ZfTyped U)))
+  (fn S MsState U MsState put McRel edit (McEdit S U put)
+    (let good (fn v MsWord (And (McLive S v) (McSyntax (McRow S v))))
+    (fn valid (Pi t MsWord v MsWord (-> (put McI t v) (good v))) typed (ZfTyped S)
+      (edit (ZfTyped U)
+        (fn grow (McExtend S U) types (McSet S U McTypeAt (put McI))
+            heads (McSet S U McHeadAt (put McW)) flags (McMark S U (put McC))
+            t MsWord v MsWord hit (McPointer McTypeAt U t v)
+          (let prefix (McOld S U grow)
+          (let target (And (McLive U v) (McSyntax (McRow U v)))
+            (McSetPointer S U McTypeAt (put McI) prefix types t v hit
+              (good v) (typed t v) (valid t v) target
+              (fn live (McLive S v) syntax (McSyntax (McRow S v))
+                (pair (McLive U v) (McSyntax (McRow U v))
+                  (McKeep S U prefix v live)
+                  (RwBack (McRow U v) (McRow S v) (McKeyKeep S U prefix v live) McSyntax syntax))))))))))))
+
+(thm ZfClear
+  (Pi S MsState U MsState (-> (McEdit S U McNone) (ZfTyped S) (ZfTyped U)))
+  (fn S MsState U MsState edit (McEdit S U McNone)
+    (ZfEdit S U McNone edit
+      (fn t MsWord v MsWord dead False
+        (dead (And (McLive S v) (McSyntax (McRow S v))))))))
+
+; A head-cache write cannot supply a new type-cache pointer.
+(thm ZfHead
+  (Pi S MsState U MsState x MsWord y MsWord
+    (-> (McEdit S U (McOne McW x y)) (ZfTyped S) (ZfTyped U)))
+  (fn S MsState U MsState x MsWord y MsWord edit (McEdit S U (McOne McW x y))
+    (ZfEdit S U (McOne McW x y) edit
+      (fn t MsWord v MsWord entry (McOne McW x y McI t v)
+        (entry (fn k McTag a MsWord b MsWord
+                 (k (And (McLive S b) (McSyntax (McRow S b))) (-> False False) False))
+          (fn dead False dead))))))
+
+; A type-cache write uses the live syntax witness of its actual value.
+(thm ZfStore
+  (Pi S MsState U MsState x MsWord y MsWord
+    (-> (McEdit S U (McOne McI x y)) (McLive S y) (McSyntax (McRow S y))
+        (ZfTyped S) (ZfTyped U)))
+  (fn S MsState U MsState x MsWord y MsWord edit (McEdit S U (McOne McI x y))
+      live (McLive S y) syntax (McSyntax (McRow S y))
+    (ZfEdit S U (McOne McI x y) edit
+      (fn t MsWord v MsWord entry (McOne McI x y McI t v)
+        (entry (fn k McTag a MsWord b MsWord (And (McLive S b) (McSyntax (McRow S b))))
+          (pair (McLive S y) (McSyntax (McRow S y)) live syntax))))))

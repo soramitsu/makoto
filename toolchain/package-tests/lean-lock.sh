@@ -14,7 +14,7 @@ hasty() { export SANIWA_TEST_WATCHDOG_MS=15000; }
 patient() { unset SANIWA_TEST_WATCHDOG_MS; }
 stopped() { # RECORDS
     must test "$(grep -c '"code":"K0201"' "$1")" = 1
-    must grep -q '"code":"K0201".*\[W0012\]' "$1"
+    must grep -q '"code":"K0201".*after 15 s of host time.*\[W0012\]' "$1"
 }
 
 note 'An earlier proof is replayed when another goal is not decided'

@@ -9,6 +9,14 @@
 //                              a line. A line "open items" then comes first,
 //                              for the tests among them. An item that is not
 //                              a test is an error.
+//   cases outcomes CORE        run the examples only, with the largest step
+//                              limit of the host drivers. The contract of a function can
+//                              admit more outcomes than the one it returns.
+//                              This mode also requires the stated outcome and
+//                              final arguments of every example without `!=`
+//                              or `forbids` from the run itself. It prints
+//                              "all outcomes" and the numbers of examples,
+//                              compared outcomes, steps and checks held.
 //   cases paths CORE           call the two readers of operator_profile with
 //                              no scratch space, over 7 sizes and 8 lengths
 //
@@ -111,7 +119,10 @@ fn lines(text: &[u8]) -> usize {
     n
 }
 
-struct Totals { tests: u64, examples: u64, steps: u64, held: u64, chosen: u64, chosen_held: u64 }
+// The largest step limit of the host drivers in host-callers/diagnostics.
+const HOST_STEPS: u64 = 300000000;
+
+struct Totals { tests: u64, examples: u64, compared: u64, steps: u64, held: u64, chosen: u64, chosen_held: u64 }
 
 fn tests(x: &mut Exec, p: &Image, items: &[u8], t: &mut Totals) -> bool uses alloc, io {
     let fns = get(&p, p.root, core_ids::PROGRAM_FNS);
@@ -130,20 +141,21 @@ fn tests(x: &mut Exec, p: &Image, items: &[u8], t: &mut Totals) -> bool uses all
     true
 }
 
-fn examples(x: &mut Exec, p: &Image, t: &mut Totals) -> bool uses alloc, io {
+fn examples(x: &mut Exec, p: &Image, stated: bool, t: &mut Totals) -> bool uses alloc, io {
     let list = get(&p, p.root, core_ids::PROGRAM_EXAMPLES);
     for i in 0usize..len(&p, list) {
         int_state::reset(&mut x);
         let e = int_run::run_example(&mut x, &p, i);
         // An example whose arguments cannot be executed did not run at all.
         let good = e.ran && int_run::example_passed(&x, &e) && decided(&x);
-        if !good {
+        if !good || (stated && e.compared && !e.matches) {
             let mut name: Vec<u8> = vec_new();
             put_name(&p, get(&p, item(&p, list, i), core_ids::EXAMPLE_NAME), &mut name);
-            explain(&x, &p, &name);
+            if good { complain(&name, b" did not return the stated outcome"); } else { explain(&x, &p, &name); }
             return false;
         }
         t.examples += 1;
+        if e.compared { t.compared += 1; }
         t.steps += x.steps;
         t.held += x.held;
         int_run::release_example(&mut x, &e);
@@ -151,8 +163,7 @@ fn examples(x: &mut Exec, p: &Image, t: &mut Totals) -> bool uses alloc, io {
     true
 }
 
-fn run(p: &Image, items: &[u8], chosen: bool) -> bool uses alloc, io {
-    let mut x = int_state::exec(&p);
+fn constants(x: &mut Exec, p: &Image) -> bool uses alloc, io {
     int_state::reset(&mut x);
     let constants = int_run::check_constants(&mut x, &p);
     if constants.bad.len() != 0 || constants.undecided.len() != 0 {
@@ -160,7 +171,33 @@ fn run(p: &Image, items: &[u8], chosen: bool) -> bool uses alloc, io {
         else { complain(b"a constant is not decided: ", &constants.reasons); }
         return false;
     }
-    let mut t = Totals { tests: 0, examples: 0, steps: 0, held: 0, chosen: 0, chosen_held: 0 };
+    true
+}
+
+fn outcomes(p: &Image) -> bool uses alloc, io {
+    let mut x = int_state::exec(&p);
+    x.max_steps = HOST_STEPS;
+    if !constants(&mut x, &p) { return false; }
+    let mut t = Totals { tests: 0, examples: 0, compared: 0, steps: 0, held: 0, chosen: 0, chosen_held: 0 };
+    if !examples(&mut x, &p, true, &mut t) { return false; }
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"all outcomes\t");
+    put_word(&mut out, t.examples);
+    put(&mut out, b" examples\t");
+    put_word(&mut out, t.compared);
+    put(&mut out, b" compared\t");
+    put_word(&mut out, t.steps);
+    put(&mut out, b" steps\t");
+    put_word(&mut out, t.held);
+    put(&mut out, b" checks held\n");
+    print_bytes(&out);
+    true
+}
+
+fn run(p: &Image, items: &[u8], chosen: bool) -> bool uses alloc, io {
+    let mut x = int_state::exec(&p);
+    if !constants(&mut x, &p) { return false; }
+    let mut t = Totals { tests: 0, examples: 0, compared: 0, steps: 0, held: 0, chosen: 0, chosen_held: 0 };
     if !tests(&mut x, &p, &items, &mut t) { return false; }
     let mut out: Vec<u8> = vec_new();
     if chosen {
@@ -171,7 +208,7 @@ fn run(p: &Image, items: &[u8], chosen: bool) -> bool uses alloc, io {
         put_word(&mut out, t.chosen_held);
         put(&mut out, b" checks held\n");
     }
-    if !examples(&mut x, &p, &mut t) { return false; }
+    if !examples(&mut x, &p, false, &mut t) { return false; }
     put(&mut out, b"all cases\t");
     put_word(&mut out, t.tests);
     put(&mut out, b" tests\t");
@@ -281,6 +318,7 @@ fn work() -> Option<bool> uses alloc, env, fs, io {
     let mut ill: Vec<u8> = vec_new();
     if !int_admit::admitted(&p, &mut ill) { complain(b"", &ill); return Some(false); }
     if is(&mode, b"run") { return Some(run(&p, &items, more)); }
+    if is(&mode, b"outcomes") { return Some(outcomes(&p)); }
     if is(&mode, b"paths") { return Some(paths(&p)); }
     None
 }
@@ -288,6 +326,6 @@ fn work() -> Option<bool> uses alloc, env, fs, io {
 fn main() -> u8 uses alloc, env, fs, io {
     match work() {
         Some(good) => { return if good { 0u8 } else { 1u8 }; }
-        None => { complain(b"usage: cases run CORE [ITEMS] | paths CORE", b""); return 2; }
+        None => { complain(b"usage: cases run CORE [ITEMS] | outcomes CORE | paths CORE", b""); return 2; }
     }
 }

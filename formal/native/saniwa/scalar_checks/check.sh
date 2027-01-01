@@ -34,7 +34,7 @@ count=0
 while read -r label; do
     MACHO_IMAGE=$MAKOTO_IMAGE_READER "${PYTHON:-python3}" -IB "$here/../core_verify.py" \
         --observe-terms "$label.dylib" core "$label.ids" >"$label.terms"
-    (( count += 1 ))
+    (( count += 1 )) || exit 1
 done <./jobs
 "$checks" module checks >ScalarCounterexamples.lean
 sh "$here/../release/guard_observer/compile.sh" ScalarCounterexamples.lean "$PWD"

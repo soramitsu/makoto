@@ -28,18 +28,32 @@ fn byte(out: &mut Vec<u8>, value: u8) uses alloc {
     assert room;
     vec_push(&mut out, value);
 }
+// The words of the number are divided by 10^9 with machine arithmetic. That
+// takes far less time than divisions of the whole number.
 pub fn write(out: &mut Vec<u8>, n: BigInt) uses alloc {
     let mut rest: BigInt = n;
     if n < 0 { byte(&mut out, 45); rest = -n; }
+    let mut words: Vec<u64> = vec_new();
+    while rest > 0 {
+        let room = vec_try_reserve(&mut words, 1);
+        assert room;
+        vec_push(&mut words, (rest & 4294967295) as u64);
+        rest = rest >> 32;
+    }
     let mut back: Vec<u8> = vec_new();
-    let limit = 1000000000000000000BigInt;
-    let mut more = true;
-    while more {
-        let mut part = (rest % limit) as u64;
-        rest = rest / limit;
-        more = rest != 0;
+    let mut size = words.len();
+    while size > 0 || back.len() == 0 {
+        let mut part = 0u64;
+        let mut i = size;
+        while i > 0 {
+            i -= 1;
+            let value = (part << 32) | words[i];
+            words[i] = value / 1000000000;
+            part = value % 1000000000;
+        }
+        while size > 0 && words[size - 1] == 0 { size -= 1; }
         let mut k = 0usize;
-        while part > 0 || (more && k < 18) || back.len() == 0 {
+        while part > 0 || (size > 0 && k < 9) || back.len() == 0 {
             byte(&mut back, 48 + (part % 10) as u8);
             part = part / 10;
             k += 1;

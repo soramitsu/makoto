@@ -16,7 +16,8 @@ if __package__:
 else:
     from signature import compact, encode, vectors
 from libraries import checkout
-from libraries.studies.qualification import isolated_env, qualify_export, reject_zero_weights, require
+from libraries.studies.qualification import (isolated_env, private_compiler, qualify_export,
+                                             reject_zero_weights, require)
 from report import inventory
 
 LIBRARIES = Path(checkout.__file__).resolve().parent
@@ -290,7 +291,7 @@ def compare_readers(description, upstream, prepare_pair, run_cases, *, release=N
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("export", type=Path)
     parser.add_argument("--prior", type=Path, help=f"unmodified {upstream} package")
-    parser.add_argument("--makotoc", type=Path, default=LIBRARIES.parent / "target/release/makotoc")
+    parser.add_argument("--makotoc", type=Path, default=LIBRARIES.parent / "target/makoto/bin/makotoc")
     if release:
         parser.add_argument("--kamotsu", type=Path, help="also verify and cold rebuild the isolated comparison library")
         parser.add_argument("--sanitize", action="store_true", help="include native, ASan and TSan tests on Apple ARM64")
@@ -316,9 +317,7 @@ def compare_readers(description, upstream, prepare_pair, run_cases, *, release=N
         env = isolated_env(work)
         run_cases(compile_library(args.makotoc, package, env))
         if release and args.kamotsu:
-            tool = work / "kamotsu"
-            shutil.copy2(args.kamotsu, tool)
-            tool.chmod(0o555)
+            tool = private_compiler(args.kamotsu, work)
             release(tool, package, env, args.sanitize)
 
 
@@ -326,7 +325,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
     parser.add_argument("--prior", type=Path, help="unmodified iroha_data_model package")
-    parser.add_argument("--makotoc", type=Path, default=LIBRARIES.parent / "target/release/makotoc")
+    parser.add_argument("--makotoc", type=Path, default=LIBRARIES.parent / "target/makoto/bin/makotoc")
     parser.add_argument("--kamotsu", type=Path,
                         help="also build, verify and cold rebuild this isolated library with Kamotsu")
     parser.add_argument("--sanitize", action="store_true",
@@ -350,9 +349,7 @@ def main():
         env = isolated_env(work)
         run(compile_library(args.makotoc, package, env))
         if args.kamotsu:
-            tool = work / "kamotsu"
-            shutil.copy2(args.kamotsu, tool)
-            tool.chmod(0o555)
+            tool = private_compiler(args.kamotsu, work)
             qualify_export(tool, package, env, goals=3009, cases=215, profile="makoto-linear/4",
                            capabilities=[], native=args.sanitize, sanitize=args.sanitize)
             reject_zero_weights(tool, package, env, "transaction::nonce_word#s30.bounds.1")

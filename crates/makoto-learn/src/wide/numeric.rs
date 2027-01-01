@@ -72,31 +72,3 @@ pub(super) fn search(
     let result = crate::search(&samples, &inputs, bounds(output_width), config)?;
     Ok(Some((columns, result)))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selection_uses_only_training_rows_and_prefers_a_copy() {
-        let mut widths = [32; 19];
-        widths[0] = 64;
-        let outputs = [0, 1, 2, 3];
-        let mut rows: Vec<_> = outputs.iter().map(|&y| vec![3 - y; 19]).collect();
-        for (row, &y) in rows.iter_mut().zip(&outputs) {
-            row[0] = y;
-            row[1] = 0;
-            row[18] = y;
-        }
-        rows[1][18] = u64::from(u32::MAX);
-        let selected = screen(&rows, &widths, &outputs, &[3, 0, 2]);
-        assert_eq!(selected[0], 18);
-        assert_eq!(selected[1..], (2..=16).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn constant_output_breaks_ties_in_input_order() {
-        let rows = [vec![1, 2, 3], vec![0, 2, 4]];
-        assert_eq!(screen(&rows, &[8; 3], &[9, 9], &[0, 1]), [0, 1, 2]);
-    }
-}

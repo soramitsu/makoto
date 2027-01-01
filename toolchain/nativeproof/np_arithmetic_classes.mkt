@@ -155,7 +155,7 @@ fn plus(p: &Integers, r: &mut Grid, c: usize, w: i128) -> bool {
     true
 }
 
-// Make the row constant + x*a + y*b + z*c.
+// Make the row constant + x*a + y*b + z*c of an empty grid.
 fn sum(p: &Integers, constant: i128, a: usize, x: i128, b: usize, y: i128, c: usize, z: i128, r: &mut Grid) -> bool uses alloc {
     blank_row(&mut r);
     write(&mut r,0,0,constant);
@@ -276,10 +276,12 @@ fn node(a: &Arena, c: &mut Classes, p: &Integers, i: usize, quotients: &Table, r
     if v == NO_NODE { return true; }
     if op == EQ || op == NE {
         if (v == YES) != (op == NE) || height(&apart) >= 6 { return true; }
-        let mut r = new_grid(rows.width);
-        if !sum(&p,-1,x,-1,y,1,0,0,&mut r) { return false; }
-        if !sum(&p,-1,y,-1,x,1,0,0,&mut r) { return false; }
-        np_map::append(&mut apart.cells,&r.cells);
+        let mut below = new_grid(rows.width);
+        if !sum(&p,-1,x,-1,y,1,0,0,&mut below) { return false; }
+        let mut above = new_grid(rows.width);
+        if !sum(&p,-1,y,-1,x,1,0,0,&mut above) { return false; }
+        np_map::append(&mut apart.cells,&below.cells);
+        np_map::append(&mut apart.cells,&above.cells);
         return true;
     }
     comparison(&p,op,v == YES,x,y,&mut rows)
@@ -351,7 +353,8 @@ fn extract(a: &Arena, c: &mut Classes, rule: &Rule, d: &Definitions, out: &mut B
     refute_all(&rows,&apart,&mut out)
 }
 
-struct Work { waiting: usize, order: OrderWork, pass: Pass }
+// `before` counts the branches of other goals in the same list.
+struct Work { before: usize, waiting: usize, order: OrderWork, pass: Pass }
 
 fn limit(out: &mut Branches, t: &mut Terms) -> bool uses alloc { refuse(&mut out,b"native proof limit: arithmetic equality classes",&mut t) }
 
@@ -361,7 +364,7 @@ fn follow(a: &Arena, before: &Classes, depth: usize, rule: &Rule, d: &Definition
     let mut split = NO_NODE;
     let mut open = true;
     while open {
-        if branch_count(&out)+w.waiting >= MAX_PATHS { return limit(&mut out,&mut t); }
+        if branch_count(&out)-w.before+w.waiting >= MAX_PATHS { return limit(&mut out,&mut t); }
         let state = np_congruence::propagate(&a,&mut c,&mut w.pass,&mut w.order,&t);
         if state == np_congruence::IMPOSSIBLE { return np_rows::settled(&mut out); }
         if state == np_congruence::LIMIT { return limit(&mut out,&mut t); }
@@ -372,7 +375,7 @@ fn follow(a: &Arena, before: &Classes, depth: usize, rule: &Rule, d: &Definition
         if c.changed { continue; }
         if closed {
             let n = branch_count(&found);
-            if branch_count(&out)+n > MAX_PATHS { return limit(&mut out,&mut t); }
+            if branch_count(&out)-w.before+n > MAX_PATHS { return limit(&mut out,&mut t); }
             let none = new_grid(1);
             for i in 0usize..n { copy_branch(&found,i,&none,0,&mut out); }
             return true;
@@ -394,7 +397,7 @@ pub fn matrices(d: &Definitions, g: &Goal, merging: bool, out: &mut Branches, t:
     let mut c = np_classes::new_classes(0);
     if !np_congruence::counterexample(&g,&mut a,&mut c,&mut t) { return limit(&mut out,&mut t); }
     let pass = np_congruence::new_pass(&a,320000);
-    let mut w = Work { waiting: 0, order: OrderWork { left: 1000000 }, pass: pass };
+    let mut w = Work { before: branch_count(&out), waiting: 0, order: OrderWork { left: 1000000 }, pass: pass };
     let scope = np_goal::outer_of(&g,&t,INT_C);
     let rule = Rule { scope: scope, merging: merging };
     follow(&a,&c,0,&rule,&d,&mut w,&mut out,&mut t)

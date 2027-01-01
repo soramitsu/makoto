@@ -31,9 +31,8 @@ derives validity from checked scalar evidence within its supported fragment.
 ## Reproduce
 
 Use the pinned Lean 4.30.0 compiler and `leanchecker`, Bash, jq and the
-repository Rust toolchain. Run in a frozen source tree
-with a dedicated Cargo target directory. With an immutable, matching
-release compiler, run the following command from the repository root.
+[Makoto toolchain](../../../../toolchain/README.md). Run in a frozen source
+tree. With an immutable, matching compiler, run the following command from the repository root.
 
 ```sh
 bash formal/lean/audit/S1/core_vc.sh --release --controls --jobs 2 \

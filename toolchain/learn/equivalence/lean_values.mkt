@@ -7,6 +7,9 @@ mod lean_expr;
 mod lean_places;
 mod lean_term_tests;
 mod lean_arrays;
+mod lean_layout;
+mod lean_rank;
+mod lean_countdown;
 
 use std::byte_writer::Writer;
 use std::byte_writer::writer;
@@ -102,12 +105,44 @@ fn examples(d: &[u8]) -> Option<Vec<u8>> uses alloc {
     finish(out)
 }
 
-fn main() -> u8 uses alloc, io {
+fn comparison(d: &[u8], flag: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if std::bytes::equal(&flag,b"--signed") {
+        let f = named(&d,b"\"signed_count\"")?;
+        return lean_countdown::comparison(&d,f,true,false);
+    }
+    if std::bytes::equal(&flag,b"--unsigned") {
+        let f = named(&d,b"\"unsigned_count\"")?;
+        return lean_countdown::comparison(&d,f,false,false);
+    }
+    if std::bytes::equal(&flag,b"--forward") {
+        let f = named(&d,b"\"forward_count\"")?;
+        return lean_countdown::comparison(&d,f,false,true);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc, io, env {
+    let mut arg = [0u8;16];
+    let n = os_arg(1,&mut arg);
+    if n != -2 && (n <= 0 || n > 16) { return 2; }
+    let mut extra = [0u8;1];
+    if os_arg(2,&mut extra) != -2 { return 2; }
     let mut d: Vec<u8> = vec_new();
     while true {
         let byte = match read_byte() { Some(b) => b, None => { break; }, };
         if d.len() == 1048576 || !vec_try_reserve(&mut d,1) { return 1; }
         vec_push(&mut d,byte);
+    }
+    if n != -2 {
+        let generated = comparison(&d,&arg[0..n as usize]);
+        match generated {
+            Some(source) => {
+                eprint_bytes(b"{\"status\":\"pending\",\"method\":\"core-lean-full-state-v1\"}\n");
+                print_bytes(&source);
+                return 0;
+            },
+            None => { eprint_bytes(b"unsupported Lean countdown fixture\n"); return 1; },
+        }
     }
     match examples(&d) {
         Some(source) => { print_bytes(&source); 0 },

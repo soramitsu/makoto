@@ -1,0 +1,187 @@
+use lex_observed::Fit;
+use models::Node;
+use models::Term;
+use search::Candidate;
+use std::bytes::equal;
+use cert_text::put;
+
+fn attempt(text: &[u8], family: usize, limit: BigInt, nodes: &mut Vec<Node>, terms: &mut Vec<Term>,
+           winners: &mut Vec<Candidate>, problem: &mut Vec<u8>)
+        -> Option<Fit> uses alloc {
+    let table = leval_table::parse(&text,&mut problem);
+    if problem.len() != 0 { return None; }
+    let e = leval_table::decode(&table,&mut problem);
+    if problem.len() != 0 { return None; }
+    let declared: Vec<u64> = vec_new();
+    let mut policy = options::defaults();
+    policy.family = family;
+    policy.max_error = limit;
+    let fitted = lex_observed::settle(&e,&declared,&policy,&mut nodes,&mut terms,&mut winners,&mut problem)?;
+    assert winners.len() == e.outputs && fitted.bounds.len() == e.outputs;
+    Some(fitted)
+}
+
+fn train(text: &[u8], family: usize, limit: BigInt, problem: &mut Vec<u8>)
+        -> Option<Fit> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut winners: Vec<Candidate> = vec_new();
+    attempt(&text,family,limit,&mut nodes,&mut terms,&mut winners,&mut problem)
+}
+
+fn joint() -> Option<()> uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    // Rows 6 and 8 are held first. Only row 6 exceeds the limit.
+    // After adding it the center of the second column moves to 2.
+    let rows = b"[[0,[0,0]],[1,[2,2]],[2,[1,2]],[3,[1,1]],[4,[1,1]],[5,[1,1]],[6,[1,4]],[7,[1,1]],[8,[1,2]],[9,[1,1]]]";
+    let fitted = train(&rows,options::CONSTANT,2,&mut problem)?;
+    assert problem.len() == 0 && fitted.rounds == 2 && fitted.counterexamples == 1;
+    assert fitted.train.len() == 9 && fitted.train[8] == 6;
+    assert fitted.held.len() == 1 && fitted.held[0] == 8;
+    let training = fitted.training;
+    let holdout = fitted.holdout;
+    assert training.exact == 1 && training.total_error == 11 && training.max_error == 2;
+    assert holdout.exact == 1 && holdout.total_error == 0 && holdout.max_error == 0;
+    let table = train(&rows,options::TABLE,0,&mut problem)?;
+    let repeated = table.training;
+    assert table.held.len() == 0 && table.train.len() == 10;
+    assert table.rounds == 1 && table.counterexamples == 0 && repeated.exact == 10;
+    Some(())
+}
+
+#[test]
+fn failed_holdout_rows_move_once_and_accuracy_counts_whole_rows() uses alloc {
+    assert joint() == Some(());
+}
+
+fn refused(text: &[u8], family: usize, limit: BigInt) -> Vec<u8> uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut winners: Vec<Candidate> = vec_new();
+    match attempt(&text,family,limit,&mut nodes,&mut terms,&mut winners,&mut problem) {
+        Some(_) => { assert false; },
+        None => {},
+    }
+    assert nodes.len() == 0 && terms.len() == 0 && winners.len() == 0;
+    assert problem.len() != 0;
+    problem
+}
+
+fn retry() -> Option<()> uses alloc {
+    let rows = b"[[0,0],[1,4],[2,9],[3,0]]";
+    let reason = refused(&rows,options::CONSTANT,0);
+    assert equal(&reason,b"no model reproduces every observation exactly. The best one found is a constant model with maximum error 5 on 4 inputs. To accept that error, rerun with --max-error 5. Use --architecture table to repeat the observations without generalizing. Nothing was written");
+    let mut problem: Vec<u8> = vec_new();
+    let accepted = train(&rows,options::CONSTANT,5,&mut problem)?;
+    let s = accepted.training;
+    assert s.max_error == 5 && s.total_error == 13 && s.exact == 1;
+    let flags = refused(b"[[0,true],[1,false],[2,true]]",options::CONSTANT,100);
+    assert equal(&flags,b"no model stays within --max-error 100. The closest constant model still misses some of 3 inputs. Use --architecture table to repeat the observations without generalizing. Nothing was written");
+    Some(())
+}
+
+#[test]
+fn suggested_integer_budget_works_and_cannot_excuse_a_wrong_boolean() uses alloc {
+    assert retry() == Some(());
+}
+
+// Reproduce the sixty observations from the package test. Retry with
+// the exact decimal budget printed by the failed search.
+fn noisy() -> Option<()> uses alloc {
+    let mut text = cert_text::copy(b"[");
+    let slope = (1BigInt << 400)+7;
+    for i in 0usize..60 {
+        let x = (1BigInt << 100)+1000*(i as BigInt);
+        let noise = (((i*i*31+7*i)%23) as BigInt)-11;
+        let a = lex_formula::literal(x,b"")?;
+        let b = lex_formula::literal(slope*x+noise,b"")?;
+        if i != 0 { put(&mut text,b","); }
+        let row = cert_text::fill(b"[\"{}\",\"{}\"]",&a,&b,b"");
+        put(&mut text,&row);
+    }
+    put(&mut text,b"]");
+    let reason = refused(&text,options::AUTO,0);
+    let phrase = b"rerun with --max-error ";
+    let at = std::bytes::find(&reason,&phrase,0);
+    assert at < reason.len();
+    let start = at+phrase.len();
+    let end = std::bytes::find(&reason,b".",start);
+    let budget = std::decimal::parse_u64(&reason[start..end])?;
+    assert budget >= 1 && budget <= 13;
+    let mut problem: Vec<u8> = vec_new();
+    let fitted = train(&text,options::AUTO,budget as BigInt,&mut problem)?;
+    let a = fitted.training;
+    let b = fitted.holdout;
+    assert a.max_error >= 1 && a.max_error <= (budget as BigInt);
+    assert b.max_error >= 1 && b.max_error <= (budget as BigInt);
+    Some(())
+}
+
+#[test]
+fn measured_errors_on_noisy_wide_rows_fit_the_printed_budget() uses alloc {
+    assert noisy() == Some(());
+}
+
+#[test]
+fn table_limit_and_missing_candidates_refuse_without_a_model() uses alloc {
+    let mut text = cert_text::copy(b"[");
+    for i in 0usize..65 {
+        if i != 0 { put(&mut text,b","); }
+        put(&mut text,b"[");
+        cert_text::number(&mut text,i as u64);
+        put(&mut text,b",0]");
+    }
+    put(&mut text,b"]");
+    let many = refused(&text,options::TABLE,0);
+    assert equal(&many,b"a table model takes at most 64 rows");
+    let few = refused(b"[[0,0],[1,1],[2,4]]",options::POLYNOMIAL,0);
+    assert equal(&few,b"no candidate for the requested architecture on these observations");
+}
+
+fn wide() -> Option<()> uses alloc {
+    let mut text = cert_text::copy(b"[");
+    let slope = (1BigInt << 70)+1;
+    let offset = (1BigInt << 512)+3;
+    for i in 0usize..12 {
+        let x = (1BigInt << (66+3*(i as u32)))+(i as BigInt);
+        let a = lex_formula::literal(x,b"")?;
+        let b = lex_formula::literal(slope*x-offset,b"")?;
+        if i != 0 { put(&mut text,b","); }
+        if i%2 == 0 {
+            let row = cert_text::fill(b"[{},{}]",&a,&b,b"");
+            put(&mut text,&row);
+        } else {
+            let row = cert_text::fill(b"{\"input\":\"{}\",\"output\":\"{}\"}",&a,&b,b"");
+            put(&mut text,&row);
+        }
+    }
+    put(&mut text,b"]");
+    let mut problem: Vec<u8> = vec_new();
+    let table = leval_table::parse(&text,&mut problem);
+    assert problem.len() == 0;
+    let e = leval_table::decode(&table,&mut problem);
+    assert problem.len() == 0;
+    let declared: Vec<u64> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut winners: Vec<Candidate> = vec_new();
+    let policy = options::defaults();
+    let fit = lex_observed::settle(&e,&declared,&policy,&mut nodes,&mut terms,&mut winners,&mut problem)?;
+    let training = fit.training;
+    let held = fit.holdout;
+    assert fit.train.len() == 10 && fit.held.len() == 2 && training.exact == 10 && held.exact == 2;
+    let winner = winners[0];
+    let root = nodes[winner.root];
+    let term = terms[root.start];
+    assert winner.family == options::AFFINE && root.constant == -offset && term.coefficient == slope;
+    let x = (1BigInt << 5000)+1;
+    let a: [BigInt;1] = [x];
+    assert models::predict(&nodes,&terms,winner.root,&a) == Some(slope*x-offset);
+    Some(())
+}
+
+#[test]
+fn mixed_decimal_spellings_retain_every_digit_of_the_fitted_model() uses alloc {
+    assert wide() == Some(());
+}

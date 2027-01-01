@@ -4,11 +4,12 @@ Run from the repository root with Python 3.11 or newer, native build tools
 and the [pinned Base64 checkout](../../README.md) available.
 
 ```sh
-cargo build --release --locked -p kamotsu
-python3 -B libraries/conformance/base64/compare.py --kamotsu target/release/kamotsu
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+python3 -B libraries/conformance/base64/compare.py --kamotsu target/makoto/bin/kamotsu
 ```
 
-The runner copies the compiler, exports the pinned `--export-release base64`
+The runner copies the compiler with its `libexec` directory, exports the pinned `--export-release base64`
 sources, and builds both checked native clients in a temporary directory
 with Lean hidden and the proof cache disabled. It leaves the upstream
 checkout and its locks untouched.

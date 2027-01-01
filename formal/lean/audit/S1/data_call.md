@@ -106,12 +106,13 @@ The checker differs on purpose in two points.
 
 ## What is tested
 
-[data_call.rs](data_call.rs) builds the programs with the production builders.
-It records the verdict of the unmodified validator and, for accepted programs,
-the runs of the unmodified interpreter. [DataCallVM](DataCallVM.lean) reads the
-same Core bytes and runs `accepts` and the machine above. It fails if a program
-accepted by the checker reaches `invalid`, if a well-formed run differs from Rust
-in value, fault, site or step count, or if a box is lost or repeated.
+[The generator](../../../native/raw_runs/generate/calls.mkt) builds the programs.
+It records the verdict of the unmodified validator and, for accepted programs, the
+runs of the unmodified interpreter, both from the Makoto toolchain.
+[DataCallVM](DataCallVM.lean) reads the same Core bytes and runs `accepts` and the
+machine above. It fails if a program accepted by the checker reaches `invalid`, if
+a well-formed run differs from the interpreter in value, fault, site or step count,
+or if a box is lost or repeated.
 
 The corpus has directed programs for argument order, dropped and moved
 arguments, results, recursion at several depth limits and callees that keep a
@@ -119,6 +120,12 @@ box. A seeded generator adds groups of functions that call each other or
 themselves. It keeps each function below 200 locals: `decode` in
 [RawPackage](RawPackage.lean) reads JSON with a fixed fuel of 256 and refuses a
 program with a list of about 250 entries, so the theorems do not cover one.
+
+A Rust generator wrote these programs first, for the validator and interpreter in
+Rust. Its counts are given below. The Makoto generator keeps the seeds and the order
+of the choices and has to give the same counts.
+[The test](../../../native/raw_runs/generate/test.sh) compares them, the stored
+digests of edited records and the programs that each control lets through.
 
 The corpus has 321 groups with 925 functions and 2219 calls. 1091 of the calls
 are recursive.
@@ -140,7 +147,7 @@ validator or interpreter.
   They include an argument that is moved but kept, a callee whose locals are
   forgotten, a call that costs no depth, a return that leaves a box, and a local
   that holds a slice.
-* Four changes to the Rust validator make it accept directed programs with an
+* Four changes to the Makoto validator make it accept directed programs with an
   ill-formed run. The comparison must report each of them.
 * A changed answer, a changed step count, a changed depth limit and a changed
   argument order in the records must be rejected.
@@ -150,15 +157,17 @@ validator or interpreter.
 * Entry from outside with loans. The entry function has value parameters.
 * `Vec`, heap operations, intrinsics, tasks and ghost code other than `Assert`
 * Types deeper than 64 levels and recursive types
-* The Rust validator, interpreter and compiler
+* The validator, interpreter and compiler
 * Termination
 
 ## Reproduction
 
 Use Kamotsu built from this checkout. The [Makoto driver](data_cases/src/main.mkt)
 selects the comparison plan and generates the changes to the Lean proofs,
-Rust validator and recorded observations. A fresh replay needs Lean 4.30.0
-and `leanchecker` on the path.
+[Makoto validator](../../../../toolchain/validate/val_body.mkt) and recorded
+observations. A fresh replay needs Lean 4.30.0 and `leanchecker` on the path,
+and builds the generator with `makoto-seed` from the directory `MAKOTO_TOOLS`, by
+default `target/toolchain`.
 
 ```sh
 cd formal/lean/audit/S1
@@ -169,20 +178,27 @@ sh data_call.sh --snapshot --family values --archive /path/to/new/folder
 
 The [native replay](../../../native/raw_runs/src/packets.mkt) checks
 the original logs and constructs the complete report. `--snapshot`
-exports the sources from `99ee3e40` and the control plan from `64e4720f`.
+takes the proofs and the measured Rust sources from `99ee3e40` and the plan of the
+report from `64e4720f`. The programs, runs and changed validators come from the
+Makoto generator, interpreter and validator of this checkout. The report has a
+digest of each generated file, so it can only be reached with the bytes that the
+Rust generator wrote.
 The values report has SHA-256
 `419af83f78556adff99f24c66eb34962ab8ef8983451c3c2b9bd773b62837782`.
 For the published archive omit `--snapshot` and supply its matching
 source tree with `--sources ROOT`. The two digests are checked separately.
 
-`--work` builds the harness in a copy of the source tree, replays all modules
-with `leanchecker`, audits their assumptions and runs the comparisons and all
-controls. `--archive` needs neither Rust nor Lean. It checks the report digest,
-the selected sources and every recorded observation.
+`--work` builds the generator, replays all modules with `leanchecker`, audits
+their assumptions and runs the comparisons and all controls. A changed module of
+the validator lies in the new folder, not in the checkout. `--archive` needs no
+Lean. It checks the report digest, the selected sources and every recorded
+observation.
 
-The focused fixture `sh data_cases/check.sh` compares 50 Lean edits, 20
-validator edits and 16 observation edits with independently recorded
-outputs for all four families. It also checks three altered invariant
-certificates and rejects misplaced diagnostics. To check freshly emitted
+The focused fixture `sh data_cases/check.sh` compares 50 Lean edits, 20 edits of
+the former Rust validator and 16 observation edits with independently recorded
+outputs for all four families. It reads the Rust validator from the history and
+says so if the clone lacks it. The 20 edits of the Makoto validator must each
+find their place once and change the recorded lines. It also checks three altered
+invariant certificates and rejects misplaced diagnostics. To check freshly emitted
 records, pass `--observed DIR` with the four generated record directories
 under `DIR/values`, `DIR/loans`, `DIR/slices` and `DIR/vectors`.

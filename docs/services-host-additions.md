@@ -229,7 +229,8 @@ every mode 6 and mode 7 result there must agree with it on whether the open succ
 
    Under the frozen compiler, any 0.2 package naming one of these modules anywhere in a
    graph, even in a specification or a `use` line, forces every 0.2 package of the graph
-   to grant those effects. A second test file, `crates/kamotsu/tests/carried_std.rs`,
+   to grant those effects. A second test file, `crates/kamotsu/tests/carried_std.rs`
+   (now [`carried-std.sh`](../toolchain/package-tests/carried-std.sh)),
    holds the W4 shape and the probe shape for each of the four modules. Before the fix
    every case fails with exactly the errors listed above, and with it every case passes.
    A build with this fix alone is in `target/services-build/bin-d207` (d5d61bd plus the
@@ -294,7 +295,8 @@ every mode 6 and mode 7 result there must agree with it on whether the open succ
    digests, obligation counts and test logs are the same with and without the fix, and the
    emitted C differs only in the two prelude lines. Regression tests:
    `int128::tests::prelude_names_stay_outside_the_generated_families` and
-   `crates/makoto-cgen/tests/type_names.rs` (type 128 a struct next to `u128` arithmetic;
+   `crates/makoto-cgen/tests/type_names.rs`, now the program `type_names` of
+   [the C checks](../toolchain/cgen/check.sh) (type 128 a struct next to `u128` arithmetic;
    checked and release units compile and run, plain and sanitized; no typedef twice in a
    program, a library unit or its header). A fix-only build is in
    `target/services-build/bin-s128` (head-d5d61bd plus this file and its test, nothing else;
@@ -449,8 +451,8 @@ Regression tests:
   client certificate: `-EINVAL`, socket already closed (`-EBADF`). The no-client-auth
   operation serves a client without a certificate and one with a certificate. In each case
   the client completes its round exactly when the server's upgrade succeeded.
-- `crates/kamotsu/tests/host.rs`,
-  `the_tls_server_without_client_auth_is_a_net_operation_that_promises_no_success`: the
+- [`host-promises.sh`](../toolchain/package-tests/host-promises.sh) (first the test
+  `the_tls_server_without_client_auth_is_a_net_operation_that_promises_no_success`): the
   status-range claim checks; claiming success is refused (`K0201`); the call needs `net`
   (`E0700` under `fs` only); a 0.1 package does not see the operation.
 - `makoto-core` host table test (47 operations, 16 of 0.2, the new one last with effect
@@ -484,8 +486,8 @@ Regression tests:
   server is now `-EPROTO` with the socket closed; the same with `SSL_CERT_DIR` naming a hashed
   directory that holds the root. With the test hook naming the root file it succeeds and
   echoes, and the D-209 name cases run through it as before.
-- `crates/kamotsu/tests/host.rs`, `tls13_alpn_leaf_and_failure_closes_socket` (ignored test,
-  run with `--ignored`): the four verified modes (IP, DNS name, wrong name, no environment)
+- [`host-tls.sh`](../toolchain/package-tests/host-tls.sh) (first the test
+  `tls13_alpn_leaf_and_failure_closes_socket`): the four verified modes (IP, DNS name, wrong name, no environment)
   and the `SSL_CERT_DIR` case must all be refused now; before, three of them were expected to
   succeed through the environment. This also means that test no longer exercises a verified
   success natively; the contract suite does, through the test hook.

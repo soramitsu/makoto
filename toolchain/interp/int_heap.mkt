@@ -57,6 +57,10 @@ pub const EXTRA: usize = 3;
 pub const HEAD: usize = 4;
 
 const CLASSES: usize = 128;
+// A subrange descriptor borrows the class slot while live. It owns
+// one ARRAY reference and stores the offset in EXTRA and logical size
+// in LEN. Its backing block is always flat.
+const VIEW: u64 = 128;
 
 pub struct Heap {
     pub cells: Vec<u64>,
@@ -195,7 +199,11 @@ pub fn release(h: &mut Heap, v: V) uses alloc {
         h.depth -= 1;
         let top = h.depth;
         let at = h.work[top] as usize;
-        let len = h.cells[at+LEN] as usize;
+        let mut len = h.cells[at+LEN] as usize;
+        if h.cells[at+1] == VIEW {
+            h.cells[at+1] = 1; // Return the descriptor to the two-cell free list.
+            len = 1;
+        }
         let mut k = at+HEAD;
         let end = k+2*len;
         while k < end {
@@ -218,8 +226,16 @@ pub fn release(h: &mut Heap, v: V) uses alloc {
 
 pub fn len(h: &Heap, d: u64) -> usize { h.cells[(d as usize)+LEN] as usize }
 
+fn contents(h: &Heap, d: u64) -> usize {
+    let p = d as usize;
+    if h.cells[p+1] == VIEW {
+        return (h.cells[p+HEAD+1] as usize)+HEAD+2*(h.cells[p+EXTRA] as usize);
+    }
+    p+HEAD
+}
+
 pub fn at(h: &Heap, d: u64, i: usize) -> V {
-    let k = (d as usize)+HEAD+2*i;
+    let k = contents(&h,d)+2*i;
     V { t: h.cells[k], d: h.cells[k+1] }
 }
 
@@ -244,7 +260,7 @@ pub fn replace(h: &mut Heap, d: u64, i: usize, v: V) uses alloc {
 }
 
 fn copy_elements(h: &mut Heap, from: u64, a: usize, to: u64, b: usize, n: usize) {
-    let mut i = (from as usize)+HEAD+2*a;
+    let mut i = contents(&h,from)+2*a;
     let mut j = (to as usize)+HEAD+2*b;
     let end = i+2*n;
     while i < end {
@@ -279,9 +295,39 @@ pub fn read_slice(h: &mut Heap, d: u64, a: usize, b: usize) -> V uses alloc {
     V { t: ARRAY, d: slice(&mut h,d,a,b,0) }
 }
 
+// Specification sequences only. A shrinking sequence copies at most
+// geometrically smaller blocks. Avoid retaining a large block for a
+// small result, or a chain of descriptors for nested subranges.
+pub fn subrange(h: &mut Heap, d: u64, a: usize, b: usize) -> V uses alloc {
+    let n = b-a;
+    if n < 16 || n == len(&h,d) { return read_slice(&mut h,d,a,b); }
+    let p = d as usize;
+    let mut base = d;
+    let mut start = a;
+    if h.cells[p+1] == VIEW {
+        base = h.cells[p+HEAD+1];
+        start += h.cells[p+EXTRA] as usize;
+    }
+    if n < len(&h,base)/2 { return read_slice(&mut h,d,a,b); }
+    let owner = V { t: ARRAY, d: base };
+    retain(&mut h,owner);
+    let view = wrap_one(&mut h,ARRAY,owner);
+    let at = view.d as usize;
+    h.cells[at+1] = VIEW;
+    h.cells[at+LEN] = n as u64;
+    h.cells[at+EXTRA] = start as u64;
+    view
+}
+
 // The caller gives up its reference and receives one to a block that
 // nothing else refers to.
 pub fn own(h: &mut Heap, v: V) -> V uses alloc {
+    if h.cells[(v.d as usize)+1] == VIEW {
+        let n = len(&h,v.d);
+        let d = slice(&mut h,v.d,0,n,0);
+        release(&mut h,v);
+        return V { t: v.t, d: d };
+    }
     if v.d == 0 || h.cells[v.d as usize] == 1 { return v; }
     let n = len(&h,v.d);
     let new = slice(&mut h,v.d,0,n,0);

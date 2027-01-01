@@ -1,6 +1,8 @@
 // Project kernel.mkt's compact node constructor from the generated C.
 // A hit tests three fields in order. A miss reserves a complete row,
 // computes both bounds, writes eight words and publishes the old length.
+// Bucket mode projects the three inputs to the checked slot calculation.
+// Walk mode projects the short-circuit tests and checked link read.
 mod prooflex;
 mod cpattern;
 use prooflex::Scan;
@@ -21,7 +23,7 @@ use cpattern::once;
 use cpattern::pass;
 use cpattern::shape;
 
-struct Row { pushes: [usize;8], gate: [usize;3] }
+struct Row { pushes: [usize;8], gate: [usize;3], inputs: [usize;3] }
 struct Headers { proto: [usize;4], body: [usize;4] }
 
 // Slots 250..254 hold function names across all scopes. A getter
@@ -143,17 +145,30 @@ fn getter(s: &[u8], n: &mut Names, a: &mut Spans, j: usize, start: usize) -> Opt
     }
     keep(&mut a,start,p.at)
 }
-fn bucket(s: &[u8], p: &mut Scan, n: &mut Names) -> bool {
-    eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; m_usize D1 = v_a->field_budget; m_usize D2 = 0ULL;")
-        && eat(&s,&mut p,&mut n,b"m_bool D3 = (m_int)T1==(m_int)T2; if (T3) { m_opt_usize D4 = (m_opt_usize){0}; return T4; } else { }")
-        && eat(&s,&mut p,&mut n,b"m_usize D5 = v_a->field_budget; m_usize D6 = 1ULL; v_a->field_budget = sub(T5,T6,UINT64_MAX);")
-        && eat(&s,&mut p,&mut n,b"m_usize D7 = v_k; m_usize D8 = 65537ULL; m_usize D9 = mul(T7,T8,UINT64_MAX);")
-        && eat(&s,&mut p,&mut n,b"m_usize D10 = v_x; m_usize D11 = 2097169ULL; m_usize D12 = remu(T10,T11,UINT64_MAX);")
-        && eat(&s,&mut p,&mut n,b"m_usize D13 = add(T9,T12,UINT64_MAX); m_usize D14 = T13; m_usize D15 = 104729ULL;")
-        && eat(&s,&mut p,&mut n,b"m_usize D16 = mul(T14,T15,UINT64_MAX); m_usize D17 = v_y; m_usize D18 = 2097169ULL;")
-        && eat(&s,&mut p,&mut n,b"m_usize D19 = remu(T17,T18,UINT64_MAX); m_usize D20 = add(T16,T19,UINT64_MAX);")
-        && eat(&s,&mut p,&mut n,b"m_usize D21 = T20; m_usize D22 = 2097169ULL; m_usize D23 = remu(T21,T22,UINT64_MAX);")
-        && eat(&s,&mut p,&mut n,b"m_usize v_h = T23; m_usize D24 = v_h; m_usize D25 = word(WORDS(v_a->field_buckets),T24); m_usize v_p = T25;")
+fn bucket(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Row) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; m_usize D1 = v_a->field_budget; m_usize D2 = 0ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D3 = (m_int)T1==(m_int)T2; if (T3) { m_opt_usize D4 = (m_opt_usize){0}; return T4; } else { }")
+        || !eat(&s,&mut p,&mut n,b"m_usize D5 = v_a->field_budget; m_usize D6 = 1ULL; v_a->field_budget = sub(T5,T6,UINT64_MAX);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D7 =") { return None; }
+    let first = operand(&s,&mut p,false)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D8 = 65537ULL; m_usize D9 = mul(T7,T8,UINT64_MAX); m_usize D10 =") {
+        return None;
+    }
+    let second = operand(&s,&mut p,false)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D11 = 2097169ULL; m_usize D12 = remu(T10,T11,UINT64_MAX);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D13 = add(T9,T12,UINT64_MAX); m_usize D14 = T13; m_usize D15 = 104729ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D16 = mul(T14,T15,UINT64_MAX); m_usize D17 =") { return None; }
+    let third = operand(&s,&mut p,false)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D18 = 2097169ULL; m_usize D19 = remu(T17,T18,UINT64_MAX);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D20 = add(T16,T19,UINT64_MAX); m_usize D21 = T20;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D22 = 2097169ULL; m_usize D23 = remu(T21,T22,UINT64_MAX);")
+        || !eat(&s,&mut p,&mut n,b"m_usize v_h = T23; m_usize D24 = v_h; m_usize D25 = word(WORDS(v_a->field_buckets),T24); m_usize v_p = T25;") {
+        return None;
+    }
+    r.inputs[0] = first;
+    r.inputs[1] = second;
+    r.inputs[2] = third;
+    Some(())
 }
 // An operand can be projected only if it denotes a bound value of
 // the HOL function. The metadata and link are not in scope at a hit.
@@ -277,7 +292,7 @@ fn read(s: &[u8], r: &mut Row) -> Option<()> {
     for j in 0usize..a.count { if a.to[j] > h.body[3] { return None; } }
     for i in 0usize..240 { n.end[i] = 0; }
     let mut p = Scan { at: h.body[3] };
-    if !bucket(&s,&mut p,&mut n) { return None; }
+    bucket(&s,&mut p,&mut n,&mut r)?;
     search(&s,&mut p,&mut n,&mut r)?;
     if !reserve(&s,&mut p,&mut n) || !classify(&s,&mut p,&mut n) || !bounds(&s,&mut p,&mut n) { return None; }
     append(&s,&mut p,&mut n,&mut r)?;
@@ -302,7 +317,37 @@ fn emit(r: &Row) uses io {
     value(r.gate[1]); print_str(") (McWordEq c ");
     value(r.gate[2]); print_str(")))))\n");
 }
-fn main() -> u8 uses io, alloc {
+fn emit_input(name: &[u8], v: usize) uses io {
+    print_str("(def "); print_bytes(&name);
+    print_str(" (-> MsWord MsWord MsWord MsWord) (fn k MsWord x MsWord y MsWord ");
+    value(v);
+    print_str("))\n");
+}
+// The getter offsets and failure edges were checked in getter and
+// search. Only the three compared operands may vary in this mode.
+fn emit_probe(r: &Row) uses io {
+    print_str("(def ZgProbe (-> PdUnary BiI BiI JwIndex MsWord MsWord MsWord MsWord (-> MsWord CxCmd) CxCmd CxCmd)\n");
+    print_str("  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord p MsWord\n");
+    print_str("      again (-> MsWord CxCmd) miss CxCmd\n");
+    print_str("    (let i (idx p)\n");
+    print_str("    (let link (ZgGet data len max i Pk7 again)\n");
+    print_str("    (let right (fn r MsWord (CxIf (McWordEq r ");
+    value(r.gate[2]);
+    print_str(") (CxSome p) link))\n");
+    print_str("    (let left (fn l MsWord (CxIf (McWordEq l ");
+    value(r.gate[1]);
+    print_str(") (ZgGet data len max i Pk2 right) link))\n");
+    print_str("    (let tag (fn t MsWord (CxIf (McWordEq t ");
+    value(r.gate[0]);
+    print_str(") (ZgGet data len max i Pk1 left) link))\n");
+    print_str("      (CxIf (McWordEq p McZero) miss (CxGet data len i tag)))))))))\n");
+}
+fn main() -> u8 uses io, alloc, env {
+    let mut option = [0u8;16];
+    let len = os_arg(1,&mut option);
+    let project = len == 6 && same(&option[0..6],b"bucket");
+    let walk = len == 4 && same(&option[0..4],b"walk");
+    if (!project && !walk && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -313,9 +358,23 @@ fn main() -> u8 uses io, alloc {
             },
         }
     }
-    let mut r = Row { pushes: [0usize;8], gate: [0usize;3] };
+    let mut r = Row { pushes: [0usize;8], gate: [0usize;3], inputs: [0usize;3] };
     if read(&s,&mut r) == None { return 1; }
-    emit(&r);
+    // Only the operands emitted by the selected projection may vary.
+    if project || walk {
+        for i in 0usize..5 { if r.pushes[i] != i { return 1; } }
+        if r.pushes[5] != 6 || r.pushes[6] != 6 || r.pushes[7] != 5 { return 1; }
+    }
+    if project {
+        for i in 0usize..3 { if r.gate[i] != i { return 1; } }
+        emit_input(b"ZcFirst",r.inputs[0]);
+        emit_input(b"ZcSecond",r.inputs[1]);
+        emit_input(b"ZcThird",r.inputs[2]);
+    } else {
+        for i in 0usize..3 { if r.inputs[i] != i { return 1; } }
+        if walk { emit_probe(&r); }
+        else { emit(&r); }
+    }
     0
 }
 

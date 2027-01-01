@@ -12,7 +12,7 @@ reader parses certificate bytes independently, checks type and range
 constraints, re-encodes each object in canonical order, and checks its
 address and bindings to the supplied archive. [The edits](edits.json)
 provide input variations for the native generator, including the cases
-shared with the Rust dispatcher. This audit does not regenerate goals
+shared with the [dispatcher](../evidence_decoder). This audit does not regenerate goals
 or replay proofs. Use the release's matching `kamotsu verify` for replay.
 
 The port reproduced all 635 encoding and binding controls over 51

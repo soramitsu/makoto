@@ -1,0 +1,136 @@
+// Written by harness.sh from harness_*.c and harness_count.h. Change those
+// files and run it again.
+//
+// Interface
+//   put_calls(out)      append a `main` that times every call by itself
+//   put_header(out)     append the counting of storage and output, which
+//                       comes before the program
+//   put_count(out)      append a `main` that prints those counts
+use cert_text::put;
+
+pub fn put_calls(out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"\n");
+    put(&mut out,b"#undef main\n");
+    put(&mut out,b"// The single-call executable has no allocator or stream instrumentation.\n");
+    put(&mut out,b"// macOS CLOCK_MONOTONIC can be coarser than the underlying hardware counter.\n");
+    put(&mut out,b"#ifdef __APPLE__\n");
+    put(&mut out,b"#include <mach/mach_time.h>\n");
+    put(&mut out,b"static mach_timebase_info_data_t learn_scale;\n");
+    put(&mut out,b"static uint64_t learn_tick(void) { return mach_absolute_time(); }\n");
+    put(&mut out,b"static uint64_t learn_ns(uint64_t ticks) {\n");
+    put(&mut out,b"    __uint128_t n = (__uint128_t)ticks * learn_scale.numer + learn_scale.denom - 1;\n");
+    put(&mut out,b"    n /= learn_scale.denom;\n");
+    put(&mut out,b"    if (n > UINT64_MAX) exit(4);\n");
+    put(&mut out,b"    return (uint64_t)n;\n");
+    put(&mut out,b"}\n");
+    put(&mut out,b"static uint64_t learn_resolution(void) {\n");
+    put(&mut out,b"    if (mach_timebase_info(&learn_scale) != KERN_SUCCESS ||\n");
+    put(&mut out,b"        !learn_scale.numer || !learn_scale.denom) exit(2);\n");
+    put(&mut out,b"    return learn_ns(1);\n");
+    put(&mut out,b"}\n");
+    put(&mut out,b"#else\n");
+    put(&mut out,b"static uint64_t learn_tick(void) { return learn_clock(); }\n");
+    put(&mut out,b"static uint64_t learn_ns(uint64_t ticks) { return ticks; }\n");
+    put(&mut out,b"static uint64_t learn_resolution(void) {\n");
+    put(&mut out,b"    struct timespec t;\n");
+    put(&mut out,b"    if (clock_getres(CLOCK_MONOTONIC, &t) != 0) exit(2);\n");
+    put(&mut out,b"    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;\n");
+    put(&mut out,b"}\n");
+    put(&mut out,b"#endif\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"int main(void) {\n");
+    put(&mut out,b"    alarm(30);\n");
+    put(&mut out,b"    printf(\"%llu\\n\", (unsigned long long)learn_resolution());\n");
+    put(&mut out,b"    for (int pass = 0; pass < LEARN_CALL_PASSES; ++pass) {\n");
+    put(&mut out,b"        for (int k = 0; k < 2; ++k) {\n");
+    put(&mut out,b"            int side = (pass + k) % 2;\n");
+    put(&mut out,b"            for (size_t i = 0; i < LEARN_ROWS; ++i) {\n");
+    put(&mut out,b"#ifdef LEARN_RESET\n");
+    put(&mut out,b"                LEARN_RESET();\n");
+    put(&mut out,b"#endif\n");
+    put(&mut out,b"                __asm__ __volatile__(\"\" : : \"r\"(learn_inputs) : \"memory\");\n");
+    put(&mut out,b"                uint64_t start = learn_tick();\n");
+    put(&mut out,b"                learn_results[i] = side ? LEARN_CANDIDATE(i) : LEARN_TEACHER(i);\n");
+    put(&mut out,b"                __asm__ __volatile__(\"\" : : \"r\"(learn_results) : \"memory\");\n");
+    put(&mut out,b"                uint64_t end = learn_tick();\n");
+    put(&mut out,b"                if (end < start) return 2;\n");
+    put(&mut out,b"                if (!learn_equal(learn_results[i], learn_expected[side][i]) ||\n");
+    put(&mut out,b"                    !LEARN_STATE_EQUAL(i)) return 3;\n");
+    put(&mut out,b"                printf(\"%llu\\n\", (unsigned long long)learn_ns(end - start));\n");
+    put(&mut out,b"            }\n");
+    put(&mut out,b"            LEARN_RELEASE();\n");
+    put(&mut out,b"        }\n");
+    put(&mut out,b"    }\n");
+    put(&mut out,b"    return 0;\n");
+    put(&mut out,b"}\n");
+}
+
+pub fn put_header(out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"// The timing executable does not include this instrumentation. Count calls to\n");
+    put(&mut out,b"// the library emitter's C allocator and stream writer in a separate process.\n");
+    put(&mut out,b"// Requested sizes include full realloc requests, even if storage is reused.\n");
+    put(&mut out,b"#include <stdint.h>\n");
+    put(&mut out,b"#include <stdio.h>\n");
+    put(&mut out,b"#include <stdlib.h>\n");
+    put(&mut out,b"static uint64_t learn_allocations, learn_requested, learn_writes, learn_written;\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"static void learn_add(uint64_t *n, size_t count, size_t size) {\n");
+    put(&mut out,b"    if (size && count > (UINT64_MAX - *n) / size) exit(4);\n");
+    put(&mut out,b"    *n += count * size;\n");
+    put(&mut out,b"}\n");
+    put(&mut out,b"static void *learn_malloc(size_t size) {\n");
+    put(&mut out,b"    learn_add(&learn_allocations, 1, 1);\n");
+    put(&mut out,b"    learn_add(&learn_requested, 1, size);\n");
+    put(&mut out,b"    return malloc(size);\n");
+    put(&mut out,b"}\n");
+    put(&mut out,b"static void *learn_calloc(size_t count, size_t size) {\n");
+    put(&mut out,b"    learn_add(&learn_allocations, 1, 1);\n");
+    put(&mut out,b"    learn_add(&learn_requested, count, size);\n");
+    put(&mut out,b"    return calloc(count, size);\n");
+    put(&mut out,b"}\n");
+    put(&mut out,b"static void *learn_realloc(void *p, size_t size) {\n");
+    put(&mut out,b"    learn_add(&learn_allocations, 1, 1);\n");
+    put(&mut out,b"    learn_add(&learn_requested, 1, size);\n");
+    put(&mut out,b"    return realloc(p, size);\n");
+    put(&mut out,b"}\n");
+    put(&mut out,b"static size_t learn_fwrite(const void *p, size_t size, size_t count, FILE *stream) {\n");
+    put(&mut out,b"    size_t n = fwrite(p, size, count, stream);\n");
+    put(&mut out,b"    learn_add(&learn_writes, 1, 1);\n");
+    put(&mut out,b"    learn_add(&learn_written, n, size);\n");
+    put(&mut out,b"    return n;\n");
+    put(&mut out,b"}\n");
+    put(&mut out,b"#define malloc learn_malloc\n");
+    put(&mut out,b"#define calloc learn_calloc\n");
+    put(&mut out,b"#define realloc learn_realloc\n");
+    put(&mut out,b"#define fwrite learn_fwrite\n");
+    put(&mut out,b"#define main learn_latency_main\n");
+}
+
+pub fn put_count(out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"\n");
+    put(&mut out,b"#undef main\n");
+    put(&mut out,b"#undef malloc\n");
+    put(&mut out,b"#undef calloc\n");
+    put(&mut out,b"#undef realloc\n");
+    put(&mut out,b"#undef fwrite\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"int main(void) {\n");
+    put(&mut out,b"    alarm(30);\n");
+    put(&mut out,b"    for (int side = 0; side < 2; ++side) {\n");
+    put(&mut out,b"        for (size_t i = 0; i < LEARN_ROWS; ++i) {\n");
+    put(&mut out,b"#ifdef LEARN_RESET\n");
+    put(&mut out,b"            LEARN_RESET();\n");
+    put(&mut out,b"#endif\n");
+    put(&mut out,b"            learn_allocations = learn_requested = learn_writes = learn_written = 0;\n");
+    put(&mut out,b"            learn_results[i] = side ? LEARN_CANDIDATE(i) : LEARN_TEACHER(i);\n");
+    put(&mut out,b"            if (!learn_equal(learn_results[i], learn_expected[side][i]) ||\n");
+    put(&mut out,b"                !LEARN_STATE_EQUAL(i)) return 3;\n");
+    put(&mut out,b"            printf(\"%llu %llu %llu %llu\\n\", (unsigned long long)learn_allocations,\n");
+    put(&mut out,b"                   (unsigned long long)learn_requested, (unsigned long long)learn_writes,\n");
+    put(&mut out,b"                   (unsigned long long)learn_written);\n");
+    put(&mut out,b"        }\n");
+    put(&mut out,b"        LEARN_RELEASE();\n");
+    put(&mut out,b"    }\n");
+    put(&mut out,b"    return 0;\n");
+    put(&mut out,b"}\n");
+}

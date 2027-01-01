@@ -1,0 +1,117 @@
+use models::Node;
+use models::Term;
+// Train on sampled points and check against independent teachers. No
+// sample is inserted deliberately next to the one-dimensional corner.
+use domain::Axis;
+use domain::abs;
+
+fn corner(bits: u32) -> Option<()> uses alloc {
+    let c = (1BigInt << bits)+12345;
+    let offset = (1BigInt << (bits/2))-1;
+    let rows = fit_tests::draw(1,(bits as u64)+10,3,200)?;
+    let mut labels: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut labels,rows.len());
+    for i in 0usize..rows.len() { vec_push(&mut labels,abs(rows[i]-c)+offset); }
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let config = options::defaults();
+    let mut found: Vec<search::Candidate> = vec_new();
+    let mut found_missing: Vec<usize> = vec_new();
+    search::run(&mut nodes,&mut terms,&rows,1,&labels,&config,&mut found,&mut found_missing)?;
+    assert found.len() != 0;
+    let winner = found[0];
+    let score = winner.score;
+    assert winner.family == options::PIECEWISE && score.exact == rows.len();
+    let root = nodes[winner.root];
+    assert !root.leaf && root.end == root.start+1;
+    let weight = terms[root.start];
+    assert weight.power == 1 && weight.coefficient == 1;
+    assert root.limit == c || root.limit == c+1;
+    for j in 0usize..7 {
+        let delta = (j as BigInt)-3;
+        let x: [BigInt;1] = [c+delta];
+        assert models::predict(&nodes,&terms,winner.root,&x) == Some(abs(delta)+offset);
+    }
+    Some(())
+}
+
+#[test]
+fn continuous_pieces_meet_exactly_without_nearby_observations() uses alloc {
+    assert corner(128) == Some(());
+    assert corner(512) == Some(());
+    assert corner(4096) == Some(());
+}
+
+// Keep the last stencil intact even if only one more row was needed.
+// The index orders distinct inputs lexicographically and skips its last
+// cell, a placeholder for the label.
+fn stencils(axes: &[Axis], anchors: &[BigInt]) -> Option<Vec<BigInt>> uses alloc {
+    let mut stream = sampler::new(200,5);
+    let mut order: Vec<usize> = vec_new();
+    let mut data: Vec<BigInt> = vec_new();
+    for attempt in 0usize..4800 {
+        if order.len() >= 300 { break; }
+        let x = sampler::row(&mut stream,&axes,&anchors)?;
+        let points = sampler::stencil(&axes,&x)?;
+        assert points.len() == 10;
+        for j in 0usize..5 {
+            sampler_tests::insert(&mut order,&mut data,&points[2*j..2*j+2]);
+        }
+    }
+    assert order.len() >= 300 && order.len() <= 304;
+    let mut rows: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows,2*order.len());
+    for i in 0usize..order.len() {
+        let at = 3*order[i];
+        vec_push(&mut rows,data[at]);
+        vec_push(&mut rows,data[at+1]);
+    }
+    Some(rows)
+}
+
+fn teacher(kind: usize, x: BigInt, y: BigInt, c: BigInt) -> BigInt {
+    if kind == 0 { return abs(x*3-y*7+5); }
+    if kind == 1 {
+        if x > y { return x; }
+        return y;
+    }
+    abs(x-c)+abs(y+c)
+}
+
+fn surfaces() -> Option<()> uses alloc {
+    let c = 1BigInt << 150;
+    let open = Axis { lo: 0, hi: 0, lower: false, upper: false };
+    let axes = [open,open];
+    let anchors: [BigInt;2] = [c,-c];
+    let rows = stencils(&axes,&anchors)?;
+    let n = rows.len()/2;
+    let config = options::defaults();
+    for kind in 0usize..3 {
+        let mut labels: Vec<BigInt> = vec_new();
+        assert vec_try_reserve(&mut labels,n);
+        for i in 0usize..n {
+            vec_push(&mut labels,teacher(kind,rows[i*2],rows[i*2+1],c));
+        }
+        let mut nodes: Vec<Node> = vec_new();
+        let mut terms: Vec<Term> = vec_new();
+        let mut found: Vec<search::Candidate> = vec_new();
+        let mut found_missing: Vec<usize> = vec_new();
+        search::run(&mut nodes,&mut terms,&rows,2,&labels,&config,&mut found,&mut found_missing)?;
+        assert found.len() != 0;
+        let winner = found[0];
+        let score = winner.score;
+        assert score.max_error == 0 && score.exact == n;
+        let mut fresh = sampler::new(200,6);
+        for i in 0usize..300 {
+            let x = sampler::row(&mut fresh,&axes,&anchors)?;
+            let actual = models::predict(&nodes,&terms,winner.root,&x)?;
+            assert actual == teacher(kind,x[0],x[1],c);
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn oblique_and_crossing_boundaries_are_found_in_two_dimensions() uses alloc {
+    assert surfaces() == Some(());
+}

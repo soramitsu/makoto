@@ -1,0 +1,45 @@
+(def ZdSafe (-> KSig MsDecode CxView JzSafe RwAddr KzNode (-> RwAddr MsWord MsWord Prop) Prop)
+  (fn D KSig d MsDecode view CxView safe JzSafe word RwAddr node KzNode
+      allow (-> RwAddr MsWord MsWord Prop)
+    (And
+      (Pi x MsWord y MsWord F RwAddr j BiI G RwAddr m BiI v MsWord
+        (-> (safe F) (MmReach D KNil d (view F)) (McLive (view F) y)
+            (allow F x y)
+            (node (word Pk3) x y F j G m v) (safe G)))
+      (Pi x MsWord y MsWord F RwAddr j BiI G RwAddr m BiI v MsWord
+        (-> (safe F) (MmReach D KNil d (view F)) (McLive (view F) x) (McLive (view F) y)
+            (node (word Pk10) x y F j G m v) (safe G))))))
+
+; Both successful constructors return to the same decoder. Only
+; safety is needed from the caller at the resulting heap.
+(thm ZdPost
+  (Pi D KSig d MsDecode view CxView safe JzSafe word RwAddr node KzNode
+      allow (-> RwAddr MsWord MsWord Prop)
+      (-> (Pi H RwAddr (-> (safe H) (McDecode d (view H))))
+          (ZdSafe D d view safe word node allow)
+          (ZcPost D d view safe word node allow)))
+  (fn D KSig d MsDecode view CxView safe JzSafe word RwAddr node KzNode
+      allow (-> RwAddr MsWord MsWord Prop)
+    (fn all (Pi H RwAddr (-> (safe H) (McDecode d (view H))))
+        ok (ZdSafe D d view safe word node allow)
+      (let done (fn G RwAddr (And (safe G) (McDecode d (view G))))
+      (let join (fn G RwAddr ready (safe G) (pair (safe G) (McDecode d (view G)) ready (all G ready)))
+      (let local (fn Q JzSafe (Pi x MsWord y MsWord F RwAddr j BiI G RwAddr m BiI v MsWord
+              (-> (safe F) (MmReach D KNil d (view F)) (McLive (view F) y)
+                  (allow F x y)
+                  (node (word Pk3) x y F j G m v) (Q G))))
+      (let app (fn Q JzSafe (Pi x MsWord y MsWord F RwAddr j BiI G RwAddr m BiI v MsWord
+              (-> (safe F) (MmReach D KNil d (view F)) (McLive (view F) x) (McLive (view F) y)
+                  (node (word Pk10) x y F j G m v) (Q G))))
+        (ok (ZcPost D d view safe word node allow)
+          (fn serial (local safe) call (app safe)
+            (pair (local done) (app done)
+              (fn x MsWord y MsWord F RwAddr j BiI G RwAddr m BiI v MsWord
+                  ready (safe F) reach (MmReach D KNil d (view F)) live (McLive (view F) y)
+                  recent (allow F x y) made (node (word Pk3) x y F j G m v)
+                (join G (serial x y F j G m v ready reach live recent made)))
+              (fn x MsWord y MsWord F RwAddr j BiI G RwAddr m BiI v MsWord
+                  ready (safe F) reach (MmReach D KNil d (view F))
+                  leftLive (McLive (view F) x) rightLive (McLive (view F) y)
+                  made (node (word Pk10) x y F j G m v)
+                (join G (call x y F j G m v ready reach leftLive rightLive made)))))))))))))

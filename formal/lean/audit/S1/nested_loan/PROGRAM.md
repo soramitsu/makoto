@@ -9,8 +9,8 @@ reproducible.
 
 ## Reproduction
 
-Use a frozen source tree, Bash, jq, the locked offline Rust
-dependencies, Lean 4.30.0 and its matching `leanchecker`. From the root
+Use a frozen source tree, Bash, jq, `target/toolchain/makoto-seed` from
+`toolchain/bootstrap.sh`, Lean 4.30.0 and its matching `leanchecker`. From the root
 of that tree on Apple ARM64 run
 
 ```sh

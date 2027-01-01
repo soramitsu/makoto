@@ -587,7 +587,7 @@ def main():
                        help="check arithmetic, checksum and HTTP edits in the client or credit and profile edits in the peer")
     group.add_argument("--consensus", action="store_true",
                        help="check consensus, genesis and transfer mutations in a client or peer export")
-    parser.add_argument("--kamotsu", type=Path, default=HERE.parents[3] / "target/release/kamotsu")
+    parser.add_argument("--kamotsu", type=Path, default=HERE.parents[3] / "target/makoto/bin/kamotsu")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="makoto-reader-controls-") as tmp:
         run(args.kamotsu.resolve(), args.export.resolve(), Path(tmp).resolve(),

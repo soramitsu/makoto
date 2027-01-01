@@ -1,0 +1,40 @@
+; Checked field address and load in the current allocation.
+(def UzLoad (-> PdUnary BiI BiI BiI BiI (-> MsWord CxCmd) CxCmd)
+  (fn ptr PdUnary size BiI max BiI a BiI off BiI use (-> MsWord CxCmd)
+    (CxAdd max a off (fn p BiI (CxGet ptr size p use)))))
+(def UzBoth (-> PdUnary BiI BiI BiI BiI BiI (-> MsWord MsWord CxCmd) CxCmd)
+  (fn ptr PdUnary size BiI max BiI i BiI j BiI off BiI use (-> MsWord MsWord CxCmd)
+    (UzLoad ptr size max i off (fn x MsWord
+      (UzLoad ptr size max j off (use x))))))
+
+; Recover both reads and their bounds at the canonical offsets.
+; The caller instantiates this separately before and after recursion.
+(thm UzReads
+  (-> BiInj BiSep
+    (Pi ptr PdUnary size BiI max BiI i BiI j BiI off BiI l BiI r BiI
+      use (-> MsWord MsWord CxCmd) h RwAddr b BiI ok CxEnd
+      (-> (PdPlus i off l)
+          (PdPlus j off r)
+          (CxOk (UzBoth ptr size max i j off use) h b ok)
+          (Pi R Prop (-> (-> (BiLt l size) (BiLt r size)
+              (CxOk (use (h (ptr l)) (h (ptr r))) h b ok) R) R)))))
+  (fn inj BiInj sep BiSep
+      ptr PdUnary size BiI max BiI i BiI j BiI off BiI l BiI r BiI
+      use (-> MsWord MsWord CxCmd) h RwAddr b BiI ok CxEnd
+    (fn one (PdPlus i off l)
+        two (PdPlus j off r)
+        run (CxOk (UzBoth ptr size max i j off use) h b ok)
+      (let good (fn cmd CxCmd (CxOk cmd h b ok))
+      (let left (fn x MsWord (UzLoad ptr size max j off (use x)))
+      (let right (use (h (ptr l)))
+      (let get (fn k (-> MsWord CxCmd) p BiI (CxGet ptr size p k))
+      (fn R Prop give (-> (BiLt l size) (BiLt r size) (good (right (h (ptr r)))) R)
+        (CxPlus max i off (get left) h b ok run R
+          (fn p BiI sum (PdPlus i off p) first (good (get left p))
+            (let atL (FgIterUnique inj sep BiS i off p l sum one (fn n BiI (good (get left n))) first)
+              (CxRead ptr size l left h b ok atL R
+                (fn live (BiLt l size) next (good (left (h (ptr l))))
+                  (CxPlus max j off (get right) h b ok next R
+                    (fn q BiI add (PdPlus j off q) last (good (get right q))
+                      (let atR (FgIterUnique inj sep BiS j off q r add two (fn n BiI (good (get right n))) last)
+                        (CxRead ptr size r right h b ok atR R (give live))))))))))))))))))

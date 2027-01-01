@@ -1,0 +1,162 @@
+// These tests run the teacher's actual Core. Distinct calls, rows in a
+// fitting round and held rows are deliberately different counts.
+use cert_text::push;
+use lex_oracle_tests::program;
+use lex_collect::prepare;
+use lex_collect::validation;
+use lex_request::Request;
+use std::bytes::equal;
+
+pub fn request(flag: &[u8], value: &[u8]) -> Option<Request> uses alloc {
+    let mut args = cert_text::list();
+    push(&mut args,b"--item");
+    push(&mut args,b"m::f");
+    push(&mut args,&flag);
+    push(&mut args,&value);
+    let mut problem: Vec<u8> = vec_new();
+    lex_request::parse(&args,&mut problem)
+}
+
+fn bounded() -> Option<()> uses alloc,env,fs,io {
+    let p = program(b"(fn m::f ((x u8) (y u8)) u8 (requires (> (lift x) 0)) (do (return y)))")?;
+    let mut why: Vec<u8> = vec_new();
+    let mut o = lex_oracle::start(&p,b"m::f",16,8,&mut why)?;
+    let q = request(b"--bounds",b"[[0,2],[30,36]]")?;
+    let anchors = lex_anchors::constants(&p,o.f.id as u64)?;
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    let plan = prepare(&mut o,&p,&q,&anchors,&mut rows,&mut labels,&mut why)?;
+    assert why.len() == 0 && plan.sampling == lex_collect::EXHAUSTIVE;
+    assert o.usage.calls == 21 && o.usage.steps == 21 && o.usage.skipped == 7 && plan.probes == 4096;
+    assert rows.len() == 28 && labels.len() == 14 && plan.train.len() == 14 && plan.held.len() == 0;
+    for i in 0usize..14 {
+        assert plan.train[i] == i && rows[2*i] == 1+((i%2) as BigInt);
+        assert rows[2*i+1] == 30+((i/2) as BigInt) && labels[i] == rows[2*i+1];
+    }
+    assert pairs(&rows,&labels,&plan.train,b"sha256:60c01f1bea02bb7f34bb383a8ead75157120d8da2eb928637e019bad8e395e31") == Some(true);
+    assert pairs(&rows,&labels,&plan.held,b"sha256:6e868a391ab1fb5c4604e87c72e3e7385790b7bb57cbe4008e9da87a6f5503ce") == Some(true);
+    Some(())
+}
+
+#[test]
+fn enumerate_every_pair_once_even_with_preconditions() uses alloc,env,fs,io {
+    assert bounded() == Some(());
+}
+
+fn supplied(keep: bool) -> Option<()> uses alloc,env,fs,io {
+    let p = program(b"(fn m::f ((x u8)) u8 (requires (> (lift x) 0)) (do (return x)))")?;
+    let mut why: Vec<u8> = vec_new();
+    let mut o = lex_oracle::start(&p,b"m::f",16,8,&mut why)?;
+    let mut q = request(b"--inputs",b"rows.json")?;
+    if keep { q.family = options::TABLE; q.probes = Some(7usize); }
+    let anchors: Vec<BigInt> = vec_new();
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    let plan = prepare(&mut o,&p,&q,&anchors,&mut rows,&mut labels,&mut why)?;
+    assert why.len() == 0 && plan.sampling == lex_collect::PROVIDED && plan.axes.len() == 1;
+    assert rows.len() == 10 && labels.len() == 10 && o.usage.calls == 11 && o.usage.skipped == 1;
+    for i in 0usize..10 { assert rows[i] == 10-(i as BigInt) && labels[i] == rows[i]; }
+    if keep { assert plan.train.len() == 10 && plan.held.len() == 0 && plan.probes == 7; }
+    else {
+        assert plan.train.len() == 8 && plan.held.len() == 2 && plan.probes == 0;
+        assert plan.held[0] == 6 && plan.held[1] == 8 && plan.train[7] == 9;
+        assert o.usage.steps == 11;
+        assert pairs(&rows,&labels,&plan.train,b"sha256:42695a831eaf963649477195588bc23bd3a111129f8b7c4a23d2b6784c70665a") == Some(true);
+        assert pairs(&rows,&labels,&plan.held,b"sha256:3a40f9ad37e51626ec1ba7e338e4df934cf0461734ae1e26552d355edf7394f8") == Some(true);
+    }
+    Some(())
+}
+
+#[test]
+fn provided_rows_split_after_filtering_except_for_table_models() uses alloc,env,fs,io {
+    assert supplied(false) == Some(()) && supplied(true) == Some(());
+}
+
+// The recorded digests come from 48cecfbf on the same three teachers.
+// Serialize their one- or two-coordinate inputs and scalar labels in order.
+pub fn pairs(rows: &[BigInt], labels: &[BigInt], ids: &[usize], wanted: &[u8]) -> Option<bool> uses alloc,io {
+    let width = rows.len()/labels.len();
+    let mut bytes = cert_text::copy(b"[");
+    for i in 0usize..ids.len() {
+        let y = lex_formula::literal(labels[ids[i]],b"")?;
+        if i != 0 { cert_text::byte(&mut bytes,44); }
+        cert_text::put(&mut bytes,b"[\"");
+        for j in 0usize..width {
+            let x = lex_formula::literal(rows[width*ids[i]+j],b"")?;
+            cert_text::put(&mut bytes,&x);
+            cert_text::put(&mut bytes,b"\",\"");
+        }
+        cert_text::put(&mut bytes,&y);
+        cert_text::put(&mut bytes,b"\"]");
+    }
+    cert_text::byte(&mut bytes,93);
+    let digest = cert_digest::of(b"source",&bytes);
+    if !equal(&digest,&wanted) { eprint_bytes(&digest); return Some(false); }
+    Some(true)
+}
+
+fn fresh() -> Option<()> uses alloc,env,fs,io {
+    let p = program(b"(fn m::f ((x BigInt)) BigInt (do (return x)))")?;
+    let mut why: Vec<u8> = vec_new();
+    let mut o = lex_oracle::start(&p,b"m::f",16,8,&mut why)?;
+    let q = request(b"--samples",b"24")?;
+    let anchors = lex_anchors::constants(&p,o.f.id as u64)?;
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    let mut plan = prepare(&mut o,&p,&q,&anchors,&mut rows,&mut labels,&mut why)?;
+    assert plan.sampling == lex_collect::GENERATED && plan.train.len() == 24;
+    assert o.usage.calls == 24 && rows[0] == 0 && rows[1] == -1 && rows[2] == 1;
+    let mut train: Vec<usize> = vec_new();
+    for i in 0usize..24 { cert_text::cell(&mut train,i); }
+    let mut held: Vec<usize> = vec_new();
+    assert validation(&mut o,&p,&mut plan,0,&anchors,&mut rows,&mut labels,&train,&mut held,&mut why) == Some(());
+    assert held.len() == 64 && o.usage.calls == 88 && rows.len() == 88 && labels.len() == 88;
+    for i in 0usize..64 { assert held[i] == 24+i && labels[held[i]] == rows[held[i]]; }
+    assert o.usage.steps == 88 && o.usage.skipped == 0;
+    assert pairs(&rows,&labels,&train,b"sha256:4a3732c2a11912f9a2c41152c2b5aa7eef60d433ce60e5c4175a642bed8cda7c") == Some(true);
+    assert pairs(&rows,&labels,&held,b"sha256:6ba7af0365b4fd23c7ff777e9a5cf97d8f3430ea5e4fe28d535eec110095e8cb") == Some(true);
+    // Retry the round with its first held input now in training. All
+    // but one of the new holdout labels come from the oracle cache.
+    cert_text::cell(&mut train,held[0]);
+    let mut again: Vec<usize> = vec_new();
+    assert validation(&mut o,&p,&mut plan,0,&anchors,&mut rows,&mut labels,&train,&mut again,&mut why) == Some(());
+    assert again.len() == 64 && o.usage.calls == 89 && rows.len() == 89 && labels.len() == 89;
+    for i in 0usize..64 { assert again[i] == 25+i; }
+    assert why.len() == 0;
+    Some(())
+}
+
+#[test]
+fn new_holdout_excludes_every_training_row_including_added_failures() uses alloc,env,fs,io {
+    assert fresh() == Some(());
+}
+
+fn attempt(o: &mut lex_oracle::Oracle, p: &image::Image, q: &Request, anchors: &[BigInt],
+           rows: &mut Vec<BigInt>, labels: &mut Vec<BigInt>, why: &mut Vec<u8>)
+        -> Option<usize> uses alloc,env,fs,io {
+    let plan = prepare(&mut o,&p,&q,&anchors,&mut rows,&mut labels,&mut why)?;
+    Some(plan.train.len())
+}
+
+fn rejected(flag: &[u8], value: &[u8], reason: &[u8], calls: usize) -> Option<()> uses alloc,env,fs,io {
+    let p = program(b"(fn m::f ((x u8)) u8 (requires false) (do (return x)))")?;
+    let mut why: Vec<u8> = vec_new();
+    let mut o = lex_oracle::start(&p,b"m::f",16,8,&mut why)?;
+    let q = request(&flag,&value)?;
+    let anchors: Vec<BigInt> = vec_new();
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    let failed = attempt(&mut o,&p,&q,&anchors,&mut rows,&mut labels,&mut why) == None;
+    assert failed && equal(&why,&reason) && rows.len() == 0 && labels.len() == 0;
+    assert o.usage.calls == calls && o.usage.skipped == calls;
+    Some(())
+}
+
+#[test]
+fn empty_or_invalid_samples_do_not_reach_the_fitter() uses alloc,env,fs,io {
+    assert rejected(b"--bounds",b"[[2,1]]",b"--bounds pair 0: the minimum exceeds the maximum",0) == Some(());
+    assert rejected(b"--bounds",b"[[2,4]]",
+        b"no generated input satisfies the function's precondition. Supply eligible rows with --inputs",3) == Some(());
+    assert rejected(b"--inputs",b"rows.json",b"no --inputs row satisfies the function's precondition",11) == Some(());
+    assert rejected(b"--inputs",b"duplicate.json",b"duplicate --inputs rows 0 and 2",0) == Some(());
+}

@@ -1,0 +1,50 @@
+; A finite series of writes whose addresses are each disjoint
+; from every active bucket slot.
+(def ZgAway (-> BiI PdUnary CxMux RwAddr RwAddr Prop)
+  (fn L BiI ptr PdUnary pick CxMux h RwAddr M RwAddr
+    (Pi P JzSafe
+      (-> (P h)
+          (Pi F RwAddr u BiI v MsWord
+            (-> (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) u)))
+                (P F) (P (CxPut pick F u v))))
+          (P M)))))
+
+(thm ZgUnchanged
+  (Pi L BiI ptr PdUnary pick CxMux h RwAddr M RwAddr
+    (-> (CxPick pick) (ZgAway L ptr pick h M)
+        (ZcSame L (FbAt ptr h) (FbAt ptr M))))
+  (fn L BiI ptr PdUnary pick CxMux h RwAddr M RwAddr
+      mux (CxPick pick) away (ZgAway L ptr pick h M) j BiI lt (BiLt j L)
+    (let q (ptr j)
+      (away (fn F RwAddr (McWordEq (F q) (h q))) (RwId (h q))
+        (fn F RwAddr u BiI v MsWord
+            apart (Pi i BiI (-> (BiLt i L) (BiNe (ptr i) u)))
+            old (McWordEq (F q) (h q))
+          (RwTrans (CxPut pick F u v q) (F q) (h q)
+            (CxReadOther pick F u v q mux (apart j lt)) old))))))
+
+; Data writes use indices from start up to but excluding end.
+; Positions may be repeated or visited in any order.
+(def ZgWrites (-> PdUnary BiI BiI CxMux RwAddr RwAddr Prop)
+  (fn data PdUnary start BiI end BiI pick CxMux h RwAddr M RwAddr
+    (Pi P JzSafe
+      (-> (P h)
+          (Pi F RwAddr i BiI v MsWord
+            (-> (BiLe start i) (BiLt i end) (P F) (P (CxPut pick F (data i) v))))
+          (P M)))))
+
+(thm ZgOutside
+  (Pi L BiI ptr PdUnary pick CxMux h RwAddr M RwAddr data PdUnary start BiI end BiI
+    (-> (Pi i BiI (-> (BiLe start i) (BiLt i end)
+          (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) (data i))))))
+        (ZgWrites data start end pick h M) (ZgAway L ptr pick h M)))
+  (fn L BiI ptr PdUnary pick CxMux h RwAddr M RwAddr data PdUnary start BiI end BiI
+      apart (Pi i BiI (-> (BiLe start i) (BiLt i end)
+              (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) (data i))))))
+      writes (ZgWrites data start end pick h M) P JzSafe initial (P h)
+      step (Pi F RwAddr u BiI v MsWord
+             (-> (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) u)))
+                 (P F) (P (CxPut pick F u v))))
+    (writes P initial
+      (fn F RwAddr i BiI v MsWord low (BiLe start i) high (BiLt i end)
+        (step F (data i) v (apart i low high))))))

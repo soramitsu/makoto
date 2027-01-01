@@ -1,0 +1,69 @@
+; Stores to the fresh counter or an existing vector word leave the
+; length and capacity of the vector unchanged.
+(def ZlQuiet (-> JzSafe JzAddr JzSize JzSize CxMux BiI Prop)
+  (fn safe JzSafe addr JzAddr len JzSize capacity JzSize pick CxMux slot BiI
+    (Pi h RwAddr v MsWord i BiI
+      (-> (safe h)
+          (Or (BiEq i slot)
+              (Pi R Prop (-> (Pi j BiI (-> (BiLt j (len h)) (BiEq i (addr h j)) R)) R)))
+          (let G (CxPut pick h i v)
+            (And (BiEq (len G) (len h)) (BiEq (capacity G) (capacity h))))))))
+
+; Invert the checked writes and transport validity along the observed
+; exit. The type slot may also receive a raw bounded update.
+(thm ZlQuietSteps
+  (-> BiInj BiSep
+    (Pi word RwAddr idx JwIndex addr JzAddr len JzSize capacity JzSize view CxView
+        safe JzSafe max BiI pick CxMux slot BiI limit BiI
+      (let valid (fn H RwAddr (HvValid (len H) (capacity H) limit))
+        (-> (ZlQuiet safe addr len capacity pick slot)
+            (And (ZfChange view safe idx addr len max pick valid)
+                 (ZbIncr safe word idx max pick slot valid))))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex addr JzAddr len JzSize capacity JzSize view CxView
+      safe JzSafe max BiI pick CxMux slot BiI limit BiI quiet (ZlQuiet safe addr len capacity pick slot)
+    (let valid (fn H RwAddr (HvValid (len H) (capacity H) limit))
+    (let cell (fn h RwAddr i BiI
+          (Pi R Prop (-> (Pi j BiI (-> (BiLt j (len h)) (BiEq i (addr h j)) R)) R)))
+    (let keep (fn h RwAddr v MsWord i BiI ready (safe h)
+                  allowed (Or (BiEq i slot) (cell h i)) before (valid h)
+          (let U (CxPut pick h i v)
+            (quiet h v i ready allowed (valid U)
+              (fn size (BiEq (len U) (len h)) cap (BiEq (capacity U) (capacity h))
+                (BiSym (len U) (len h) size (fn n BiI (HvValid n (capacity U) limit))
+                  (BiSym (capacity U) (capacity h) cap (fn n BiI (HvValid (len h) n limit))
+                    before))))))
+    (let tick (fn h RwAddr ready (safe h)
+                  fits (BiLe (BiS (idx (h slot))) max) before (valid h)
+          (keep h (word (BiS (idx (h slot)))) slot ready
+            (inl (BiEq slot slot) (cell h slot) (BiRefl slot)) before))
+      (pair (ZfChange view safe idx addr len max pick valid)
+            (ZbIncr safe word idx max pick slot valid)
+        (fn t MsWord v MsWord h RwAddr b BiI G RwAddr c BiI w MsWord
+            ready (safe h) seen (KzSeen view h t) live (McLive (view h) v)
+          (let exit (CxExit G c w) (let data (addr h) (let size (len h)
+          (let weak (CxOk (HmWrite pick data size max (idx t) v) h b exit)
+          (let save (CxOk (CpTail pick idx data size max (idx t) v) h b exit)
+          (let put (fn j BiI (CxPut pick h (data j) v))
+          (let q (FsSix (idx t)) (let raw (And (BiLt q size) (exit (put q) b v))
+          (fn step (Or weak (Or save raw)) before (valid h)
+            (let store (fn j BiI bound (BiLt j size) ret (exit (put j) b v)
+                  (ret (fn U RwAddr fuel BiI out MsWord (valid U))
+                    (keep h v (data j) ready
+                      (inr (BiEq (data j) slot) (cell h (data j))
+                        (fn R Prop use (Pi k BiI (-> (BiLt k size) (BiEq (data j) (data k)) R))
+                          (use j bound (BiRefl (data j)))))
+                      before)))
+              (step (valid G)
+                (fn run weak
+                  (HmStore inj sep pick data size max (idx t) v h b exit run
+                    (valid G) (store (FxFive (idx t)))))
+                (fn typeWrite (Or save raw)
+                  (typeWrite (valid G)
+                    (fn run save
+                      (SzTail inj sep idx addr len max pick t v h b exit run (valid G)
+                        (fn nz (Not (McWordEq v McZero)) fits (BiLt (FgThird (idx v)) size)
+                            closed (McWordEq (h (data (FgThird (idx v)))) McZero)
+                          (store q))))
+                    (fn run raw (run (valid G) (store q)))))))))))))))))
+        (fn h RwAddr b BiI G RwAddr c BiI v MsWord
+          (ZbTick inj sep safe word idx max pick slot h b G c v valid tick)))))))))

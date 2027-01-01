@@ -346,6 +346,7 @@ pub struct Env {
     // The arguments of a probe: the context has instance `instances.len()`.
     pub probe: usize,
     pub active_records: usize,
+    pub nested: usize, // constants and their expressions under evaluation
     // Pairs: a finished generic record and the number of `synth` types then.
     pub record_order: Vec<usize>,
 
@@ -396,7 +397,7 @@ pub fn env(v02: bool) -> Option<Env> uses alloc {
         const_stack: vec_new(), examples: vec_new(), impls: vec_new(), traits: vec_new(), optional: vec_new(),
         literals: vec_new(), coercions: vec_new(), contracts: vec_new(),
         generic: false, instances: vec_new(), fn_count: 0, spec_count: 0, lemma_count: 0,
-        spec_templates: vec_new(), lemma_templates: vec_new(), order: vec_new(), charged: vec_new(), probe: 0, active_records: 0,
+        spec_templates: vec_new(), lemma_templates: vec_new(), order: vec_new(), charged: vec_new(), probe: 0, active_records: 0, nested: 0,
         record_order: vec_new(),
         map: vec_new(), slots: vec_new(), strings: vec_new(),
     };
@@ -1126,10 +1127,21 @@ pub fn lemma_template(e: &Env, i: usize) -> bool { contains(&e.lemma_templates, 
 pub fn spec_id(e: &Env, i: usize) -> u64 { assert !spec_template(&e, i); (i - below(&e.spec_templates, i)) as u64 }
 pub fn lemma_id(e: &Env, i: usize) -> u64 { assert !lemma_template(&e, i); (i - below(&e.lemma_templates, i)) as u64 }
 
+// Keep the first four literals in the vector alone. Index later text ids by
+// their first-use position, before adding the package's declared constants.
+const MAP_LITERAL: usize = 15;
+const SMALL_LITERALS: usize = 4;
+
 // The number of the package constant with the bytes of a string literal.
 pub fn literal_const(e: &mut Env, bytes: usize) -> u64 uses alloc {
     let mut k = 0usize;
-    while k < e.literals.len() && e.literals[k] != bytes { k += 1; }
+    while k < SMALL_LITERALS && k < e.literals.len() && e.literals[k] != bytes { k += 1; }
+    if k == SMALL_LITERALS {
+        let known = find(&e, MAP_LITERAL, bytes, 0, 0);
+        if known != 0 { return (e.consts.len() + (known - 1)) as u64; }
+        k = e.literals.len();
+        enter(&mut e, MAP_LITERAL, bytes, 0, 0, k);
+    }
     if k == e.literals.len() { cell(&mut e.literals, bytes); }
     (e.consts.len() + k) as u64
 }

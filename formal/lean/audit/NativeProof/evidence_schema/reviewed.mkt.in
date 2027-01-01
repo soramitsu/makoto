@@ -1,0 +1,612 @@
+// Reviewed text of the certificate functions in toolchain/. evidence_schema
+// compares the tokens, so comments and layout do not count. FAIL stands for
+// a plain quoted diagnostic. After a change of the source, read it and
+// decide whether the Lean declarations still describe the decoder before
+// changing this file.
+
+@@ nativeproof/np_cert.mkt struct Certificate
+struct Certificate {
+    pub profile: Vec<u8>,
+    pub base: Vec<u8>,
+    pub id: Vec<u8>,
+    pub goal: Vec<u8>,
+    pub translation: u64,
+    pub components: Vec<u64>,
+    pub cuts: Vec<u64>,
+    pub steps: Vec<u64>,
+    pub prepared: bool,
+    // The weights of branch i end at ends[i].
+    pub weights: Vec<u64>,
+    pub ends: Vec<u64>,
+}
+
+@@ nativeproof/np_cert.mkt whole position
+fn position(list: &[u8], word: &[u8]) -> u64 {
+    let mut index = 0u64;
+    let mut from = 0usize;
+    for i in 0usize..list.len() {
+        if list[i] != 32 { continue; }
+        if i-from == word.len() {
+            let mut same = true;
+            for j in 0usize..word.len() { if list[from+j] != word[j] { same = false; } }
+            if same { return index; }
+        }
+        from = i+1;
+        index += 1;
+    }
+    UNKNOWN
+}
+
+@@ nativeproof/np_cert.mkt whole put_word
+fn put_word(out: &mut Vec<u8>, list: &[u8], index: u64) uses alloc {
+    let mut left = index;
+    let mut from = 0usize;
+    for i in 0usize..list.len() {
+        if list[i] != 32 { continue; }
+        if left == 0 {
+            cat(&mut out,b"\"");
+            cat(&mut out,&list[from..i]);
+            cat(&mut out,b"\"");
+            return;
+        }
+        left -= 1;
+        from = i+1;
+    }
+}
+
+@@ nativeproof/np_cert.mkt whole put_translation
+fn put_translation(out: &mut Vec<u8>, code: u64) uses alloc {
+    if code < FIRST { put_word(&mut out,&TRANSLATIONS,code); } else { put_word(&mut out,&MORE,code-FIRST); }
+}
+
+@@ nativeproof/np_cert.mkt whole translation_name
+fn translation_name(code: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put_translation(&mut out,code);
+    out
+}
+
+@@ nativeproof/np_cert.mkt whole translation_code
+fn translation_code(word: &[u8]) -> u64 {
+    let code = position(&TRANSLATIONS,&word);
+    if code != UNKNOWN { return code; }
+    let more = position(&MORE,&word);
+    if more == UNKNOWN { return more; }
+    more+FIRST
+}
+
+@@ nativeproof/np_cert.mkt whole translation
+fn translation(d: &Doc, n: usize) -> u64 uses alloc {
+    if kind(&d,n) != STRING { return UNKNOWN; }
+    let word = text(&d,n);
+    translation_code(&word)
+}
+
+@@ nativeproof/np_cert.mkt whole small
+fn small(d: &Doc, n: usize, most: i64) -> u64 {
+    if n == NONE || kind(&d,n) != INTEGER { return UNKNOWN; }
+    let v = value(&d,n);
+    if v < 0 || v > most { return UNKNOWN; }
+    v as u64
+}
+
+@@ nativeproof/np_cert.mkt whole step
+fn step(d: &Doc, n: usize, out: &mut Vec<u64>) -> bool uses alloc {
+    if kind(&d,n) == STRING {
+        let word = text(&d,n);
+        let code = position(&STEPS,&word);
+        if code == UNKNOWN || code == BY || code == SPLIT || code == PREMISE || code == SPECIALIZE || code == WITNESS_VAR || code == EXISTS_VALUE || code == CALL || code == CONDITION { return false; }
+        push(&mut out,code);
+        push(&mut out,0);
+        push(&mut out,0);
+        return true;
+    }
+    if kind(&d,n) != TABLE || size(&d,n) != 1 { return false; }
+    let m = first(&d,n);
+    if key_is(&d,m,b"by") {
+        let t = translation(&d,m);
+        if t == UNKNOWN { return false; }
+        push(&mut out,BY);
+        push(&mut out,t);
+        push(&mut out,0);
+        return true;
+    }
+    if key_is(&d,m,b"specialize") {
+        if kind(&d,m) != ARRAY || size(&d,m) != 2 { return false; }
+        let one = first(&d,m);
+        let a = small(&d,one,65535);
+        let b = small(&d,next(&d,one),65535);
+        if a == UNKNOWN || b == UNKNOWN { return false; }
+        push(&mut out,SPECIALIZE);
+        push(&mut out,a);
+        push(&mut out,b);
+        return true;
+    }
+    if key_is(&d,m,b"exists") {
+        if kind(&d,m) != INTEGER { return false; }
+        let v = value(&d,m);
+        if v < -32768 || v > 32767 { return false; }
+        push(&mut out,EXISTS_VALUE);
+        push(&mut out,v as% u64);
+        push(&mut out,0);
+        return true;
+    }
+    let mut code = UNKNOWN;
+    if key_is(&d,m,b"split") { code = SPLIT; }
+    else if key_is(&d,m,b"premise") { code = PREMISE; }
+    else if key_is(&d,m,b"witness_var") { code = WITNESS_VAR; }
+    else if key_is(&d,m,b"call") { code = CALL; }
+    else if key_is(&d,m,b"condition") { code = CONDITION; }
+    let v = small(&d,m,65535);
+    if code == UNKNOWN || v == UNKNOWN { return false; }
+    push(&mut out,code);
+    push(&mut out,v);
+    push(&mut out,0);
+    true
+}
+
+@@ nativeproof/np_cert.mkt whole member
+fn member(d: &Doc, m: usize, c: &mut Certificate, found: &mut u64) -> bool uses alloc {
+    if key_is(&d,m,b"prepared") {
+        if kind(&d,m) != cert_value::BOOL { return false; }
+        c.prepared = cert_value::is_true(&d,m);
+        return true;
+    }
+    if key_is(&d,m,b"translation") {
+        c.translation = translation(&d,m);
+        found += 1;
+        return c.translation != UNKNOWN;
+    }
+    if kind(&d,m) == STRING {
+        let words = text(&d,m);
+        found += 1;
+        if key_is(&d,m,b"profile") { cat(&mut c.profile,&words); return true; }
+        if key_is(&d,m,b"id") { cat(&mut c.id,&words); return true; }
+        if key_is(&d,m,b"base") { cat(&mut c.base,&words); return cert_digest::is_digest(&words); }
+        if key_is(&d,m,b"goal") { cat(&mut c.goal,&words); return cert_digest::is_digest(&words); }
+        return false;
+    }
+    if kind(&d,m) != ARRAY { return false; }
+    let mut n = first(&d,m);
+    if key_is(&d,m,b"components") {
+        while n != NONE {
+            let v = translation(&d,n);
+            if v == UNKNOWN { return false; }
+            push(&mut c.components,v);
+            n = next(&d,n);
+        }
+        return true;
+    }
+    if key_is(&d,m,b"cuts") {
+        while n != NONE {
+            let v = small(&d,n,4294967295);
+            if v == UNKNOWN { return false; }
+            push(&mut c.cuts,v);
+            n = next(&d,n);
+        }
+        return true;
+    }
+    if key_is(&d,m,b"steps") {
+        while n != NONE {
+            if !step(&d,n,&mut c.steps) { return false; }
+            n = next(&d,n);
+        }
+        return true;
+    }
+    if !key_is(&d,m,b"weights") { return false; }
+    found += 1;
+    while n != NONE {
+        if kind(&d,n) != ARRAY { return false; }
+        let mut w = first(&d,n);
+        while w != NONE {
+            // The canonical form has no number over the signed range.
+            let v = small(&d,w,9223372036854775807);
+            if v == UNKNOWN { return false; }
+            push(&mut c.weights,v);
+            w = next(&d,w);
+        }
+        push(&mut c.ends,c.weights.len() as u64);
+        n = next(&d,n);
+    }
+    true
+}
+
+@@ nativeproof/np_cert.mkt whole decode
+fn decode(bytes: &[u8], c: &mut Certificate) -> bool uses alloc {
+    if bytes.len() > MAX_BYTES { return false; }
+    let bad = cert_json::utf8_problem(&bytes);
+    if bad.len() != 0 { return false; }
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::parse(&bytes,&mut d,&mut problem);
+    if root == NONE || kind(&d,root) != TABLE { return false; }
+    let mut found = 0u64;
+    let mut m = first(&d,root);
+    while m != NONE {
+        if !member(&d,m,&mut c,&mut found) { return false; }
+        m = next(&d,m);
+    }
+    found == 6
+}
+
+@@ nativeproof/np_cert.mkt whole put_numbers
+fn put_numbers(out: &mut Vec<u8>, xs: &[u64]) uses alloc {
+    cat(&mut out,b"[");
+    for i in 0usize..xs.len() {
+        if i > 0 { cat(&mut out,b","); }
+        cat_number(&mut out,xs[i]);
+    }
+    cat(&mut out,b"]");
+}
+
+@@ nativeproof/np_cert.mkt whole put_step
+fn put_step(out: &mut Vec<u8>, code: u64, a: u64, b: u64) uses alloc {
+    if code == BY || code == SPLIT || code == PREMISE || code == SPECIALIZE || code == WITNESS_VAR || code == EXISTS_VALUE || code == CALL || code == CONDITION {
+        cat(&mut out,b"{");
+        put_word(&mut out,&STEPS,code);
+        cat(&mut out,b":");
+        if code == BY { put_translation(&mut out,a); }
+        else if code == SPECIALIZE { let pair = [a,b]; put_numbers(&mut out,&pair); }
+        else if code == EXISTS_VALUE && a >= 9223372036854775808 { cat(&mut out,b"-"); cat_number(&mut out,0 -% a); }
+        else { cat_number(&mut out,a); }
+        cat(&mut out,b"}");
+        return;
+    }
+    put_word(&mut out,&STEPS,code);
+}
+
+@@ nativeproof/np_cert.mkt whole encode
+fn encode(c: &Certificate) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"{\"base\":");
+    ob_goals::quoted(&mut out,&c.base);
+    if c.components.len() > 0 {
+        cat(&mut out,b",\"components\":[");
+        for i in 0usize..c.components.len() {
+            if i > 0 { cat(&mut out,b","); }
+            put_translation(&mut out,c.components[i]);
+        }
+        cat(&mut out,b"]");
+    }
+    if c.cuts.len() > 0 { cat(&mut out,b",\"cuts\":"); put_numbers(&mut out,&c.cuts); }
+    cat(&mut out,b",\"goal\":");
+    ob_goals::quoted(&mut out,&c.goal);
+    cat(&mut out,b",\"id\":");
+    ob_goals::quoted(&mut out,&c.id);
+    if c.prepared { cat(&mut out,b",\"prepared\":true"); }
+    cat(&mut out,b",\"profile\":");
+    ob_goals::quoted(&mut out,&c.profile);
+    if c.steps.len() > 0 {
+        cat(&mut out,b",\"steps\":[");
+        for i in 0usize..c.steps.len()/STEP {
+            if i > 0 { cat(&mut out,b","); }
+            put_step(&mut out,c.steps[STEP*i],c.steps[STEP*i+1],c.steps[STEP*i+2]);
+        }
+        cat(&mut out,b"]");
+    }
+    cat(&mut out,b",\"translation\":");
+    put_translation(&mut out,c.translation);
+    cat(&mut out,b",\"weights\":[");
+    let mut from = 0usize;
+    for i in 0usize..c.ends.len() {
+        if i > 0 { cat(&mut out,b","); }
+        let end = c.ends[i] as usize;
+        put_numbers(&mut out,&c.weights[from..end]);
+        from = end;
+    }
+    cat(&mut out,b"]}");
+    out
+}
+
+@@ nativeproof/np_cert.mkt whole equal_bytes
+fn equal_bytes(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && std::byte_index::compare(&a,&b) == 0 }
+
+@@ obligations/ob_goals.mkt whole quoted
+fn quoted(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    cat(&mut out,b"\"");
+    let mut from = 0usize;
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c >= 32 && c != 34 && c != 92 { continue; }
+        cat(&mut out,&text[from..i]);
+        from = i+1;
+        if c == 34 { cat(&mut out,b"\\\""); }
+        else if c == 92 { cat(&mut out,b"\\\\"); }
+        else if c == 8 { cat(&mut out,b"\\b"); }
+        else if c == 9 { cat(&mut out,b"\\t"); }
+        else if c == 10 { cat(&mut out,b"\\n"); }
+        else if c == 12 { cat(&mut out,b"\\f"); }
+        else if c == 13 { cat(&mut out,b"\\r"); }
+        else {
+            let digits = b"0123456789abcdef";
+            let pair = [digits[(c >> 4) as usize], digits[(c & 15) as usize]];
+            cat(&mut out,b"\\u00");
+            cat(&mut out,&pair);
+        }
+    }
+    cat(&mut out,&text[from..text.len()]);
+    cat(&mut out,b"\"");
+}
+
+@@ obligations/ob_term.mkt whole cat_number
+fn cat_number(out: &mut Vec<u8>, n: u64) uses alloc {
+    let mut size = 1usize;
+    let mut top = 1u64;
+    while n / top >= 10 { top *= 10; size += 1; }
+    let ok = vec_try_reserve(&mut out,size);
+    assert ok;
+    while size > 0 {
+        vec_push(&mut out,(48 + (n / top) % 10) as u8);
+        if top >= 10 { top /= 10; }
+        size -= 1;
+    }
+}
+
+@@ certify/cert_digest.mkt whole is_digest
+fn is_digest(s: &[u8]) -> bool {
+    if s.len() != SIZE || !std::bytes::equal(&s[0..7],b"sha256:") { return false; }
+    for i in 7usize..SIZE { if (s[i] < 48 || s[i] > 57) && (s[i] < 97 || s[i] > 102) { return false; } }
+    true
+}
+
+@@ nativeproof/np_check.mkt whole has_origin
+fn has_origin(w: &World, name: u64, text: &[u8]) -> bool uses alloc {
+    let own = ob_world::name_text(&w,name);
+    equal_bytes(&own,&text)
+}
+
+@@ nativeproof/np_check.mkt whole has_symbolic
+fn has_symbolic(w: &World, facts: &[u64]) -> bool uses alloc {
+    for i in 0usize..facts.len() { if has_origin(&w,w.heap[(facts[i] as usize)+2],&ob_state::SYMBOLIC_MODEL) { return true; } }
+    false
+}
+
+@@ nativeproof/np_check.mkt whole symbolic
+fn symbolic(w: &World, o: &Obligations, k: usize) -> bool uses alloc {
+    let facts = ob_goals::oldest_first(&w,o.list[OB*k+OB_FACTS]);
+    has_symbolic(&w,&facts)
+}
+
+@@ nativeproof/np_check.mkt whole goal_with
+fn goal_with(w: &World, o: &Obligations, k: usize, symbolic: bool) -> Goal uses alloc {
+    let at = OB*k;
+    let bs = ob_goals::oldest_first(&w,o.list[at+OB_BINDERS]);
+    let hs = ob_goals::oldest_first(&w,o.list[at+OB_FACTS]);
+    let mut g = new_goal(o.list[at+OB_CLAIM]);
+    let drop = !symbolic && has_symbolic(&w,&hs);
+    for i in 0usize..bs.len() {
+        let c = bs[i] as usize;
+        if drop && has_origin(&w,w.heap[c+3],&ob_state::SYMBOLIC_MODEL) { continue; }
+        add_binder(&mut g,w.heap[c+1],w.heap[c+2],np_goal::PLAIN);
+    }
+    for i in 0usize..hs.len() {
+        let c = hs[i] as usize;
+        if drop && has_origin(&w,w.heap[c+2],&ob_state::SYMBOLIC_MODEL) { continue; }
+        push(&mut g.hyps,w.heap[c+1]);
+    }
+    g
+}
+
+@@ nativeproof/np_check.mkt whole decided_by_contracts
+fn decided_by_contracts(w: &mut World, r: &Rules, o: &Obligations, k: usize) -> u64 uses alloc {
+    if w.rules != 2 { return np_prepare::ORDINARY; }
+    let last = o.list[OB*k+OB_FACTS] as usize;
+    if last == 0 { return np_prepare::ORDINARY; }
+    let mut how = np_prepare::ORDINARY;
+    if has_origin(&w,w.heap[last+2],&ob_state::CASE_STATES) { how = np_prepare::FINITE_CONTRACTS; }
+    if has_origin(&w,w.heap[last+2],&ob_state::MODEL_STATES) { how = np_prepare::CONTRACT_MODELS; }
+    if how == np_prepare::ORDINARY { return how; }
+    let g = goal_with(&w,&o,k,true);
+    if !ob_ground::projected_contract(&r.d.bodies,&g,&mut w.t) { return np_prepare::ORDINARY; }
+    how
+}
+
+@@ nativeproof/np_check.mkt whole because
+fn because(why: &mut Vec<u8>, message: &[u8], verdict: u64) -> u64 uses alloc { cat(&mut why,&message); verdict }
+
+@@ nativeproof/np_check.mkt whole weigh
+fn weigh(k: &mut Kernel, b: &Branches, c: &Certificate, why: &mut Vec<u8>) -> u64 uses alloc,io {
+    let n = branch_count(&b);
+    if n == 0 || n != c.ends.len() { return because(&mut why,b FAIL,REJECTED); }
+    let mut from = 0usize;
+    for i in 0usize..n {
+        let to = c.ends[i] as usize;
+        let v = np_kernel::check(&mut k,&b,i,&c.weights[from..to]);
+        if v == INCONCLUSIVE { return because(&mut why,b FAIL,v); }
+        if v != ACCEPTED { return because(&mut why,b FAIL,REJECTED); }
+        from = to;
+    }
+    ACCEPTED
+}
+
+@@ nativeproof/np_check.mkt whole profile_of
+fn profile_of(rules: u64) -> Vec<u8> uses alloc {
+    let mut p: Vec<u8> = vec_new();
+    if rules == 1 { cat(&mut p,b"makoto-linear/3"); } else { cat(&mut p,b"makoto-linear/4"); }
+    p
+}
+
+@@ nativeproof/np_check.mkt whole special
+fn special(p: &[u8]) -> bool {
+    let start = b"makoto-linear/4-";
+    if p.len() <= start.len() { return false; }
+    equal_bytes(&p[0..start.len()],&start)
+}
+
+@@ nativeproof/np_check.mkt whole names_products
+fn names_products(c: &Certificate) -> bool {
+    if c.translation == np_cert::LIFTED_PRODUCTS { return true; }
+    for i in 0usize..c.components.len() { if c.components[i] == np_cert::LIFTED_PRODUCTS { return true; } }
+    let mut i = 0usize;
+    while i < c.steps.len() { if c.steps[i] == np_cert::BY && c.steps[i+1] == np_cert::LIFTED_PRODUCTS { return true; } i += np_cert::STEP; }
+    false
+}
+
+@@ nativeproof/np_check.mkt whole pruned
+fn pruned(r: &Rules, g: &mut Goal, cuts: &[u64], out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    if cuts.len() == 0 { return refuse(&mut out,b FAIL,&mut t); }
+    if !np_abstract::prepare(&r.d,&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+    np_lower::lower_cuts(&g,&cuts,&mut out,&mut t)
+}
+
+@@ nativeproof/np_check.mkt whole parts
+fn parts(r: &Rules, g: &mut Goal, c: &Certificate, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let mut all = ob_induction::new_goals();
+    if !np_parts::goals(&r,c.translation,&mut g,&mut all,&mut t) { return refuse_with(&mut out,g.why); }
+    if all.starts.len() != c.components.len() { return refuse(&mut out,b FAIL,&mut t); }
+    for i in 0usize..all.starts.len() {
+        let mut p = ob_induction::goal_at(&all,i);
+        if !np_translate::matrices(&r,c.components[i],&mut p,&mut out,&mut t) { return false; }
+        if branch_count(&out) > c.ends.len() { return refuse(&mut out,b FAIL,&mut t); }
+    }
+    true
+}
+
+@@ nativeproof/np_check.mkt whole check
+fn check(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, i: usize, bytes: &[u8], why: &mut Vec<u8>) -> u64 uses alloc,io {
+    if bytes.len() > np_cert::MAX_BYTES { return because(&mut why,b FAIL,REJECTED); }
+    let mut c = np_cert::blank();
+    if !np_cert::decode(&bytes,&mut c) { return because(&mut why,b FAIL,REJECTED); }
+    let profile = profile_of(w.rules);
+    let id = id_of(&b,i);
+    let digest = goal_of(&b,i);
+    // A special preparation of version 4 has a profile of its own.
+    let mut how = np_prepare::ORDINARY;
+    if w.rules == 2 && c.prepared && special(&c.profile) {
+        how = np_prepare::preparation(&c.profile);
+        if how == np_prepare::UNKNOWN { return because(&mut why,b FAIL,REJECTED); }
+    }
+    let decided = decided_by_contracts(&mut w,&r,&o,i);
+    if decided != np_prepare::ORDINARY && decided != how || (how == np_prepare::ORDINARY && !equal_bytes(&c.profile,&profile)) || !equal_bytes(&c.base,&b.base) || !equal_bytes(&c.id,&id) || !equal_bytes(&c.goal,&digest) {
+        return because(&mut why,b FAIL,REJECTED);
+    }
+    let again = np_cert::encode(&c);
+    if !equal_bytes(&again,&bytes) { return because(&mut why,b FAIL,REJECTED); }
+    if c.prepared && w.rules != 2 { return because(&mut why,b FAIL,REJECTED); }
+    if how != np_prepare::BIG_INTEGERS && names_products(&c) { return because(&mut why,b FAIL,REJECTED); }
+    let mut g = goal_with(&w,&o,i,how == np_prepare::SYMBOLIC_MODELS);
+    if !single_scope(&mut g,&mut w.t) { let m = ob_world::name_text(&w,g.why); return because(&mut why,&m,REJECTED); }
+    if how == np_prepare::FINITE_CONTRACTS || how == np_prepare::CONTRACT_MODELS {
+        if decided != how && how == np_prepare::FINITE_CONTRACTS { return because(&mut why,b FAIL,REJECTED); }
+        if decided != how { return because(&mut why,b FAIL,REJECTED); }
+        g = new_goal(ob_term::yes(&mut w.t));
+    }
+    else if c.prepared {
+        if how == np_prepare::SYMBOLIC_MODELS && !symbolic(&w,&o,i) { return because(&mut why,b FAIL,REJECTED); }
+        if !np_guarded_data::prepare_as(&r,how,&mut g,&mut w.t) { let m = ob_world::name_text(&w,g.why); return because(&mut why,&m,REJECTED); }
+        // A preparation can copy a quantifier into another scope.
+        if !single_scope(&mut g,&mut w.t) { let m = ob_world::name_text(&w,g.why); return because(&mut why,&m,REJECTED); }
+    }
+    if c.translation != np_cert::PRUNED && c.cuts.len() > 0 { return because(&mut why,b FAIL,REJECTED); }
+    if c.translation != np_cert::TREE && c.steps.len() > 0 { return because(&mut why,b FAIL,REJECTED); }
+    let composite = np_parts::is_composite(c.translation);
+    if !composite && c.components.len() > 0 { return because(&mut why,b FAIL,REJECTED); }
+    let mut out = no_branches();
+    let mut ok = false;
+    if composite { ok = parts(&r,&mut g,&c,&mut out,&mut w.t); }
+    else if c.translation == np_cert::TREE { ok = np_tree::replay(&r,&mut g,&c.steps,c.ends.len(),&mut out,&mut w.t); }
+    else if c.translation == np_cert::PRUNED { ok = pruned(&r,&mut g,&c.cuts,&mut out,&mut w.t); }
+    else { ok = np_translate::matrices(&r,c.translation,&mut g,&mut out,&mut w.t); }
+    if !ok { let m = ob_world::name_text(&w,out.why); return because(&mut why,&m,REJECTED); }
+    weigh(&mut k,&out,&c,&mut why)
+}
+
+@@ nativeproof/np_check.mkt whole check_closed
+fn check_closed(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, b: &Bindings, c: &mut Tests, i: usize, bytes: &[u8], why: &mut Vec<u8>) -> u64 uses alloc,io {
+    let id = id_of(&b,i);
+    let goal = goal_of(&b,i);
+    let v = np_receipts::check(&mut c,&w,i,&b.base,&id,&goal,&bytes,&mut why);
+    if v != np_receipts::NOT_A_RECEIPT { return v; }
+    check(&mut k,&mut w,&r,&o,&b,i,&bytes,&mut why)
+}
+
+@@ nativeproof/np_prepare.mkt whole prepare_as
+fn prepare_as(d: &Definitions, how: u64, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if how == UNKNOWN || how == GUARDED_DATA || how == STRUCTURAL_WF || how == FINITE_COLLECTIONS || how == BIG_INTEGERS { return fail(&mut g,b FAIL,&mut t); }
+    if how == VECTOR_SLICE { return np_windows::vector(&mut g,&mut t); }
+    if how == FIELD_SLICE { return np_windows::field(&d.bodies.types,&mut g,&mut t); }
+    if how == CLOSED_STORE { return np_store::prepare(&d,&mut g,&mut t); }
+    if how == RECORD_CASES { return np_record_cases::prepare(&d,&mut g,&mut t); }
+    if how == RECORD_PATHS { return np_record_paths::prepare(&d,&mut g,&mut t); }
+    if how == MAP_CANCEL { return np_maps::cancel(&d,&mut g,&mut t); }
+    if how == MAP_UPDATES { return np_maps::updates(&mut g,&mut t); }
+    if how == RECORD_SEQUENCES || how == RECORD_CONCAT { return np_sequences::prepare(&d,how == RECORD_CONCAT,&mut g,&mut t); }
+    if how == FOLD_STEP {
+        if !ob_unfold::fold_step(&d,&g,&mut t) { return fail(&mut g,b FAIL,&mut t); }
+        let done = np_goal::new_goal(ob_term::yes(&mut t));
+        replace_goal(&mut g,&done);
+        return true;
+    }
+    if how == GUARDED_PUSH && !np_guarded_push::has_vector(&g,&t) { return fail(&mut g,b FAIL,&mut t); }
+    let mut own = copy_goal(&g);
+    if !np_open::open(&mut own,&mut t) { replace_goal(&mut own,&g); own.why = 0; }
+    let mut p = np_prep::new_prep(&own);
+    if !rules(&mut p,&d,how,&mut t) {
+        if p.g.why != 0 { g.why = p.g.why; return false; }
+        return fail(&mut g,b FAIL,&mut t);
+    }
+    if p.changed { replace_goal(&mut g,&p.g); }
+    true
+}
+
+@@ nativeproof/np_guarded_data.mkt whole prepare_as
+fn prepare_as(r: &Rules, how: u64, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if how == np_prepare::GUARDED_DATA { return prepare(&r,&mut g,&mut t); }
+    if how == np_prepare::STRUCTURAL_WF {
+        if !ob_range::structural_result(&r.ranges,&g,&t) { return fail(&mut g,b FAIL,&mut t); }
+        let done = new_goal(leaf(TRUE,&mut t));
+        replace_goal(&mut g,&done);
+        return true;
+    }
+    if how == np_prepare::BIG_INTEGERS { return np_big_integers::prepare(&r.d,&mut g,&mut t); }
+    if how == np_prepare::FINITE_COLLECTIONS { return np_collections::prepare(&r,&mut g,&mut t); }
+    np_prepare::prepare_as(&r.d,how,&mut g,&mut t)
+}
+
+@@ nativeproof/np_goal.mkt whole single_scope
+fn single_scope(g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if !repeats_identity(&g,&t) { return true; }
+    fail(&mut g,b FAIL,&mut t)
+}
+
+@@ nativeproof/np_goal.mkt whole repeats_identity
+fn repeats_identity(g: &Goal, t: &Terms) -> bool uses alloc {
+    let mut scope = new_table();
+    for i in 0usize..g.binders.len()/BIND {
+        if get(&scope,g.binders[BIND*i]) != 0 { return true; }
+        set(&mut scope,g.binders[BIND*i],1);
+    }
+    for i in 0usize..g.hyps.len() { if repeats(&t,g.hyps[i],&mut scope) { return true; } }
+    repeats(&t,g.claim,&mut scope)
+}
+
+@@ nativeproof/np_goal.mkt whole repeats
+fn repeats(t: &Terms, a: u64, scope: &mut Table) -> bool uses alloc {
+    let k = kind(&t,a);
+    let n = count(&t,a);
+    let mut i = 0usize;
+    let mut at = slot(k,n,0);
+    while at != NO_SLOT {
+        let b = cover(&t,a,at);
+        if b == 0 {
+            if repeats(&t,arg(&t,a,at),&mut scope) { return true; }
+        } else {
+            if get(&scope,b) != 0 { return true; }
+            set(&mut scope,b,1);
+            if repeats(&t,arg(&t,a,at),&mut scope) { return true; }
+            set(&mut scope,b,0);
+        }
+        i += 1;
+        at = slot(k,n,i);
+    }
+    false
+}
+
+@@ nativeproof/np_translate.mkt starts matrices
+if !single_scope(&mut g,&mut t) { return refuse_with(&mut out,g.why); }
+
+@@ nativeproof/np_parts.mkt starts goals
+if !single_scope(&mut g,&mut t) { return false; }
+
+@@ nativeproof/np_tree.mkt starts expand
+if !single_scope(&mut g,&mut t) { return false; }

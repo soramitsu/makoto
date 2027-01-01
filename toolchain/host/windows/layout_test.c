@@ -22,7 +22,9 @@ PLACE(win_info, links, BY_HANDLE_FILE_INFORMATION, nNumberOfLinks);
 PLACE(win_info, index_hi, BY_HANDLE_FILE_INFORMATION, nFileIndexHigh);
 PLACE(win_info, index_lo, BY_HANDLE_FILE_INFORMATION, nFileIndexLow);
 SIZE(win_io, IO_STATUS_BLOCK);
-PLACE(win_target, flags, FILE_RENAME_INFO, ReplaceIfExists);
+// The flags share their place with this byte. The headers declare them only for
+// newer versions of Windows (_WIN32_WINNT).
+_Static_assert(offsetof(win_target, flags) == offsetof(FILE_RENAME_INFO, ReplaceIfExists), "win_target.flags");
 PLACE(win_target, root, FILE_RENAME_INFO, RootDirectory);
 PLACE(win_target, bytes, FILE_RENAME_INFO, FileNameLength);
 _Static_assert(offsetof(win_target, name) == offsetof(FILE_RENAME_INFO, FileName), "win_target.name");

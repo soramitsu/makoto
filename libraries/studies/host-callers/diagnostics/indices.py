@@ -70,7 +70,7 @@ def main():
     data = "".join(" ".join(map(str, row)) + "\n" for row in vectors())
     run_comparisons("indices", args.driver, source / name, tree, data.encode(), {
         "argon2id::relative_position": 63, "argon2id::ref_index": 17808, "Argon2id word access": 165,
-    })
+    }, cases=(2, 2))
 
 
 if __name__ == "__main__":

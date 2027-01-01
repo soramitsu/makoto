@@ -26,14 +26,17 @@ XCODE_CLANG = Path(
 class TransferTools(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
-        # The certificate records the toolchain build. Keep one binary pair for
-        # the run, including when another Cargo build replaces target/debug.
+        # The certificate records the toolchain build. Keep one copy of both
+        # programs and of those they start for the run, including when another
+        # build replaces target/makoto.
         frozen = tempfile.TemporaryDirectory(prefix="makoto-mcp-bin-")
         cls.addClassCleanup(frozen.cleanup)
-        cls.bin_dir = Path(frozen.name)
-        source = Path(os.environ.get("MAKOTO_BIN_DIR", ROOT / "target/debug"))
+        cls.bin_dir = Path(frozen.name) / "bin"
+        cls.bin_dir.mkdir()
+        source = Path(os.environ.get("MAKOTO_BIN_DIR", ROOT / "target/makoto/bin")).resolve()
         for name in ("kamotsu", "makotoc"):
             shutil.copy2(source / name, cls.bin_dir / name)
+        shutil.copytree(source.parent / "libexec", Path(frozen.name) / "libexec")
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="makoto-mcp-transfer-")

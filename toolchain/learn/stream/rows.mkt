@@ -119,17 +119,24 @@ fn no_feedback(state: &[u64]) -> bool {
     true
 }
 
+// Equal packed rows imply equal successors unless a head reads the
+// position byte. In that case compare only at the same byte offset.
+fn cycle_block(state: &[u64]) -> usize {
+    for c in 0usize..(state[1] as usize) {
+        if state[6+10*c+1] != 0 { return 256; }
+    }
+    1
+}
+
 // Keep the preceding block boundary and an older checkpoint whose
-// lifetime doubles (Brent's cycle finder). The latter catches periods
-// such as three swaps across 256-row blocks.
+// lifetime doubles (Brent's cycle finder).
 struct Cycle {
     checkpoint: u64,
     span: usize,
     blocks: usize,
 }
 
-// Compare only complete blocks aligned to the same position byte, or
-// pairs of rows for a proven period-two recurrence. Return a block count.
+// Return the length of a verified cycle in complete blocks.
 fn period(cycle: &mut Cycle, first: u64, next_row: u64) -> usize {
     if first == next_row { return 1; }
     cycle.blocks += 1;
@@ -137,13 +144,12 @@ fn period(cycle: &mut Cycle, first: u64, next_row: u64) -> usize {
     if cycle.blocks == cycle.span {
         cycle.checkpoint = next_row;
         cycle.blocks = 0;
-        cycle.span *= 2;
+        if cycle.span <= usize::MAX/2 { cycle.span *= 2; }
     }
     0
 }
 
-// Skip index rows from the current position, then consume one. A
-// 256-step comparison aligns the position byte even after partial reads.
+// Skip index rows from the current position, then consume one.
 pub fn nth(state: &mut [u64], index: usize, out: &mut [u8]) -> bool {
     if !ready(&state) || out.len() < state[1] as usize { return false; }
     if index >= state[0] as usize { state[0] = 0; return false; }
@@ -159,16 +165,19 @@ pub fn nth(state: &mut [u64], index: usize, out: &mut [u8]) -> bool {
         }
     } else {
         let mut left = index;
+        let block = cycle_block(&state);
         let mut cycle = Cycle { checkpoint: state[4], span: 1, blocks: 0 };
-        while left >= 256 {
+        while left >= block {
             let first = state[4];
-            for i in 0usize..256 { advance(&mut state); }
-            left -= 256;
+            for i in 0usize..block { advance(&mut state); }
+            left -= block;
             // The period cannot exceed the distance already walked.
-            let rows = period(&mut cycle,first,state[4])*256;
+            let rows = period(&mut cycle,first,state[4])*block;
             if rows != 0 {
-                state[0] -= (left-left%rows) as u64;
-                left = left%rows;
+                let skipped = left-left%rows;
+                state[0] -= skipped as u64;
+                state[2] = (state[2]+(skipped%256) as u64)%256;
+                left -= skipped;
                 break;
             }
         }
@@ -234,7 +243,7 @@ pub fn rest(state: &mut [u64], bulk: bool) -> Option<Vec<u8>> uses alloc {
     let size = n*channels;
     let mut out: Vec<u8> = vec_new();
     if !vec_try_reserve(&mut out,size) { return None; }
-    let block = if state[3] == 1 { 2usize } else { 256usize };
+    let block = if !bulk { n } else if state[3] == 1 { 2usize } else { cycle_block(&state) };
     let mut cycle = Cycle { checkpoint: state[4], span: 1, blocks: 0 };
     let mut row = [0u8;8];
     while state[0] != 0 {
@@ -396,7 +405,11 @@ fn cycle(channels: usize, n: usize) -> Option<()> uses alloc {
     assert new(&m,&ctx,n,&mut s);
     assert next(&mut s,&mut row) == (n != 0);
     let tail = rest(&mut s,true)?;
-    assert remaining(&s) == 0;
+    let left = remaining(&s);
+    assert left == 0;
+    let again = rest(&mut s,true)?;
+    let more = next(&mut s,&mut row);
+    assert again.len() == 0 && !more;
     let full = collect(&m,&ctx,n,true)?;
     assert full.len() == n*channels;
     for i in 0usize..n {
@@ -409,7 +422,29 @@ fn cycle(channels: usize, n: usize) -> Option<()> uses alloc {
     assert new(&m,&ctx,n,&mut s);
     assert !nth(&mut s,n,&mut row) && remaining(&s) == 0;
     if n == 2049 {
-        assert at(&m,&ctx,usize::MAX,usize::MAX-1,&mut row);
+        // A skipped cycle need not be a multiple of 256. Check the
+        // cursor after successive seeks, including the exhausting read.
+        let mut slow = [1u64;86];
+        let mut fast = [1u64;86];
+        let mut want = [0u8;8];
+        let opened = new(&m,&ctx,n,&mut fast);
+        let reference = new(&m,&ctx,n,&mut slow);
+        assert opened && reference;
+        let skips = [0usize,253,256,511,1024];
+        for k in 0usize..skips.len() {
+            for i in 0usize..(skips[k]+1) {
+                let advanced = next(&mut slow,&mut want);
+                assert advanced;
+            }
+            let found = nth(&mut fast,skips[k],&mut row);
+            assert found;
+            for j in 0usize..channels { assert row[j] == want[j]; }
+            for j in 0usize..STATE { assert fast[j] == slow[j]; }
+        }
+        let rest_count = remaining(&fast);
+        assert rest_count == 0;
+        let last = at(&m,&ctx,usize::MAX,usize::MAX-1,&mut row);
+        assert last;
         for c in 0usize..channels {
             let shift = (usize::MAX-1)%channels;
             assert row[c] == (32*((shift+c)%channels)) as u8;
@@ -418,10 +453,31 @@ fn cycle(channels: usize, n: usize) -> Option<()> uses alloc {
     Some(())
 }
 
+fn delayed_position() -> Option<()> uses alloc {
+    let mut m = [255u64;240];
+    m[0] = 1;
+    m[1] = 2;
+    m[130] = 256; // The first channel echoes the second.
+    m[145] = 256;
+    m[155] -= 5;
+    let ctx = [0u8;1];
+    let mut s = [0u64;86];
+    let mut row = [0u8;2];
+    let opened = new(&m,&ctx,513,&mut s);
+    assert opened;
+    let found = nth(&mut s,7,&mut row);
+    assert found && row[0] == 1 && row[1] == 2;
+    let bytes = collect(&m,&ctx,513,true)?;
+    assert bytes.len() == 1026 && bytes[14] == 1 && bytes[15] == 2;
+    Some(())
+}
+
 #[test]
 fn simultaneous_updates_and_partial_blocks() uses alloc {
-    // Three and seven do not divide 256. The last row in a block
-    // changes the next block's starting state.
+    // Only the last channel reads the position and the first six rows agree.
+    let delayed = delayed_position();
+    assert delayed == Some(());
+    // Three and seven do not divide 256.
     let lengths = [0usize,1,2,3,255,256,257,2049,8193];
     for c in 1usize..9 {
         for i in 0usize..lengths.len() {

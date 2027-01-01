@@ -8,6 +8,8 @@
 //   produce(k, w, r, o, p, i, out)   search and check one goal
 //   replay(k, w, r, o, p, i, object, out)
 //                                    check given evidence, without a search
+//   outcome(d, some, i)              what came of goal i, for phase.json
+use cert_value::Doc;
 use np_audited::Kernel;
 use np_base::Bindings;
 use np_compute::Rules;
@@ -54,4 +56,22 @@ pub fn produce(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, p: &mu
 
 pub fn replay(k: &mut Kernel, w: &mut World, r: &Rules, o: &Obligations, p: &mut Phase, i: usize, object: &[u8], out: &mut Results) uses alloc,io {
     pv_native::given(&mut k,&mut w,&r,&o,&p.bound,&mut p.runs,i,&object,&mut out);
+}
+
+// {evidence}, {message, reason}, or null for a goal that was not tried.
+pub fn outcome(d: &mut Doc, some: &Results, i: usize) -> usize uses alloc {
+    if i >= pv_lean::count(&some) || some.kinds[i] == pv_open::NOT_ATTEMPTED { return cert_value::null(&mut d); }
+    let row = cert_value::table(&mut d);
+    if some.kinds[i] == pv_lean::ACCEPTED {
+        let object = cert_text::entry(&some.objects,i);
+        let digest = cert_digest::of(b"evidence",&object);
+        cert_value::put_text(&mut d,row,b"evidence",&digest);
+        return row;
+    }
+    let problem = cert_text::entry(&some.problems,i);
+    let message = ln_process::message(&problem);
+    let reason = pv_lean::reason(some.kinds[i]);
+    cert_value::put_text(&mut d,row,b"message",&message);
+    cert_value::put_text(&mut d,row,b"reason",&reason);
+    row
 }

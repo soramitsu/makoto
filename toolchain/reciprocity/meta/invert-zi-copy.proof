@@ -1,0 +1,59 @@
+; Finite forward copy. Each read observes the heap produced by
+; prior iterations, including when the slices overlap.
+(def ZiCopy (-> PdUnary PdUnary CxMux RwAddr BiI RwAddr Prop)
+  (fn D PdUnary A PdUnary pick CxMux F RwAddr a BiI H RwAddr
+    (Pi P (-> BiI RwAddr Prop)
+      (-> (P BiZ F)
+          (Pi i BiI V RwAddr
+            (-> (P i V) (P (BiS i) (CxPut pick V (A i) (V (D i))))))
+          (P a H)))))
+
+; At step i, the writes so far are confined to the first i
+; destination cells. Only these addresses must avoid source i.
+(thm ZiCopied
+  (-> BiInj BiSep
+    (Pi D PdUnary A PdUnary pick CxMux F RwAddr a BiI H RwAddr
+      (-> (CxPick pick) (FbBase A)
+          (Pi i BiI j BiI (-> (BiLt i j) (BiLt j a) (BiNe (D j) (A i))))
+          (ZiCopy D A pick F a H)
+          (And (EzCopy (FbAt D F) a (FbAt A H)) (ZgWrites A BiZ a pick F H)))))
+  (fn inj BiInj sep BiSep D PdUnary A PdUnary pick CxMux F RwAddr a BiI H RwAddr
+      mux (CxPick pick) base (FbBase A)
+      apart (Pi i BiI j BiI (-> (BiLt i j) (BiLt j a) (BiNe (D j) (A i))))
+      copy (ZiCopy D A pick F a H)
+    (let src (FbAt D F)
+    (let prefix (fn i BiI V RwAddr (EzCopy src i (FbAt A V)))
+    (let writes (fn i BiI V RwAddr (ZgWrites A BiZ i pick F V))
+    (let both (fn i BiI V RwAddr (And (prefix i V) (writes i V)))
+    (let state (fn i BiI V RwAddr (And (BiNat i) (both i V)))
+    (let P (fn i BiI V RwAddr (-> (BiLe i a) (state i V)))
+    (let start (fn bound (BiLe BiZ a)
+          (pair (BiNat BiZ) (both BiZ F) (BiSelf BiZ)
+            (pair (prefix BiZ F) (writes BiZ F)
+              (fn j BiI lt (BiLt j BiZ)
+                (sep j (BiZeroOnly sep (BiS j) lt) (McWordEq (src j) (F (A j)))))
+              (fn Q JzSafe initial (Q F) step (Pi W RwAddr j BiI x MsWord
+                    (-> (BiNat j) (BiLt j BiZ) (Q W) (Q (CxPut pick W (A j) x))))
+                initial))))
+      (right (BiNat a) (both a H)
+        (copy P start
+          (fn i BiI V RwAddr prior (P i V) bound (BiLt i a)
+            (let v (V (D i)) (let U (CxPut pick V (A i) v)
+            (let result (state (BiS i) U)
+              (prior (BlBefore i a bound) result
+                (fn nat (BiNat i) facts (both i V)
+                  (facts result
+                    (fn old (prefix i V) steps (writes i V)
+                      (let stable (fn W RwAddr (McWordEq (src i) (W (D i))))
+                      (let read (steps stable (RwId (src i))
+                            (fn W RwAddr j BiI x MsWord low (BiNat j) lt (BiLt j i) same (stable W)
+                              (let next (CxPut pick W (A j) x)
+                                (RwTrans (src i) (W (D i)) (next (D i)) same
+                                  (McBack (next (D i)) (W (D i))
+                                    (CxReadOther pick W (A j) x (D i) mux (apart j i lt bound)))))))
+                        (pair (BiNat (BiS i)) (both (BiS i) U) (BiNext BiZ i nat)
+                          (pair (prefix (BiS i) U) (writes (BiS i) U)
+                            (ZiPrefix inj sep A pick src V i v mux base nat old read)
+                            (ZhStep A pick (BiS i) F V i v nat (BiSelf (BiS i))
+                              (ZiWiden A pick F V i (BiS i) (BiNext i i (BiSelf i)) steps))))))))))))))
+          (BiSelf a))))))))))))

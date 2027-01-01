@@ -26,7 +26,7 @@ capture_tools() {
     "$ARENA_INPUTS" compact "$history/payload_owners.json" > "$owners"
     "$TABLE_REPLAY" inputs "$rows" > "$work/commands"
     read -r length < "$work/commands"
-    [[ $length == 35 && $length == "$("$ARENA_INPUTS" count "$rows")" ]]
+    [[ $length == 35 && $length == "$("$ARENA_INPUTS" count "$rows")" ]] || exit 1
     tail -n +2 "$work/commands" > "$work/steps"
     compiler='ordinary C'
     if (( sanitize )); then compiler='ASan and UBSan'; fi

@@ -31,24 +31,24 @@ checks the generated proof hash and altered logs without opening sockets.
 
 ## Delivery schedules and the bounded Core interpreter
 
-Build the Rust observer with `cargo build --locked --offline -p kamotsu --example echo_core`
-from the repository root. Set `OBSERVER` to the resulting absolute path under
-`target/debug/examples` and `KAMOTSU` to a compiler from this checkout.
-With an independently verified Echo release, build `audit.NativeProof.EchoDelivery`
-and `audit.NativeProof.EchoHost` and run the following from `formal/lean`.
+Set `KAMOTSU` to a compiler from this checkout and `MAKOTO_SEED` to a
+bootstrap compiler, which builds the front end that prints the canonical
+Core. `MAKOTOC` names a finished front end. With an independently verified
+Echo release, build `audit.NativeProof.EchoDelivery` and
+`audit.NativeProof.EchoHost` and run the following from `formal/lean`.
 
 ```sh
 release=$WORK/echo/target/release
 lake env bash audit/NativeProof/echo_delivery.sh --package "$WORK/echo" \
-  --observer "$OBSERVER" --ofuda "$release/echo.ofuda" --lean
+  --ofuda "$release/echo.ofuda" --lean
 lake env bash audit/NativeProof/echo_core.sh --package "$WORK/echo" \
-  --observer "$OBSERVER" --ofuda "$release/echo.ofuda" --executable "$release/echo"
+  --ofuda "$release/echo.ofuda" --executable "$release/echo"
 ```
 
 Both commands build the native [echo_audit](../echo_audit/src/main.mkt)
 package in a disposable directory. Set `ECHO_AUDIT` to use a frozen executable.
-The observer loads validated Core without invoking the proof producer. The
-audits compare the canonical Core digest against the supplied Ofuda. They
+The front end loads and validates the package without invoking the proof
+producer. The audits compare the canonical Core digest against the supplied Ofuda. They
 assume the release has already passed independent verification.
 
 The [instruction check](../echo_audit/src/shape.mkt) matches the send loop

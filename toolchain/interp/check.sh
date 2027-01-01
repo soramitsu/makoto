@@ -13,6 +13,10 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/core-run.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 fail() { echo "interp/check.sh: $*" >&2; exit 1; }
+# The messages name files, so the shell of Git for Windows must not give the
+# programs other paths than it compares with. It has no limit of processor time.
+windows=
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) windows=1; tmp=$(cygpath -m -- "$tmp") ;; esac
 here=toolchain/interp
 std="bytes decimal json sha256 byte_writer little_endian hex json_value json_string utf8 json_object json_text byte_index file_args file_buffer file_snapshot path fs"
 modules="toolchain/core/wire toolchain/core/declarations toolchain/core/execution toolchain/core/specs
@@ -31,6 +35,11 @@ limited() {
     seconds=$1; shift
     (ulimit -t "$seconds"; exec "$@") < /dev/null
 }
+if [ -n "$windows" ]; then
+    timeout --version 2> /dev/null | grep coreutils > /dev/null || fail "no timeout program of the GNU coreutils"
+    # This counts elapsed time, so it gives ten times as much.
+    limited() { seconds=$1; shift; timeout $((10*seconds)) "$@" < /dev/null; }
+fi
 
 limited 20 "$tmp/tests" > "$tmp/out" 2>&1 || { cat "$tmp/out" >&2; fail "unit tests"; }
 
@@ -54,6 +63,133 @@ while read -r name count; do
     grep "$count of $count tests and examples passed" "$tmp/out" "$tmp/err" > /dev/null || {
         cat "$tmp/out" "$tmp/err" >&2; fail "$name: not $count tests"; }
 done < $here/cases/golden.counts
+
+# A task that parks in a function it called has other frames when it ends, and
+# the next test starts with none of them. The reference passes the same tests.
+limited 60 "$tmp/core-run" test $here/cases/parking/parking.core.json > "$tmp/out" 2> "$tmp/err" || {
+    cat "$tmp/out" "$tmp/err" >&2; fail "tests after a parked task"; }
+grep -F '4 of 4 tests and examples passed' "$tmp/out" "$tmp/err" > /dev/null || fail "not 4 tests after a parked task"
+
+# cases/talk.core.json prints a line, reads a byte and prints its number, or
+# `end` without one. The answers are those of the reference for each input.
+talk=$here/cases/talk.core.json
+talks() {
+    want=$1; line=$2; text=$3; shift 3
+    status=0
+    (ulimit -t 60; "$@") > "$tmp/out" 2> "$tmp/err" || status=$?
+    printf "$text" > "$tmp/want"
+    if [ "$status" != "$want" ] || ! cmp -s "$tmp/out" "$tmp/want" || [ "$(tail -1 "$tmp/err")" != "$line" ]; then
+        cat "$tmp/out" "$tmp/err" >&2; fail "talk $*: status $status, or not: $line"; fi
+}
+from_file() { "$tmp/core-run" run $talk < "$1"; }
+from_pipe() { printf B | "$tmp/core-run" run $talk; }
+from_none() { "$tmp/core-run" run $talk <&-; }
+printf A > "$tmp/one"
+mkdir "$tmp/dir"
+running=' Interpreter  running talk::main'
+unread='error[K0507]: console I/O: read_byte: stdin read failed: Is a directory (os error 21)'
+# A directory or a named pipe of the shell of Git for Windows is no such input
+# for a Windows program.
+if [ -n "$windows" ]; then echo "interp: a directory as the input and a caller that waits for a line were NOT RUN on Windows"
+else
+    talks 1 "$unread" 'first\n' from_file "$tmp/dir"
+    talks 1 "$unread" 'first\n' from_file /
+fi
+talks 0 "$running" 'first\n65\n' from_file "$tmp/one"
+talks 0 "$running" 'first\nend\n' from_file /dev/null
+talks 0 "$running" 'first\n66\n' from_pipe
+talks 0 "$running" 'first\nend\n' from_none
+# A line reaches a caller that waits for it before it answers. The time limit
+# is 600 waits of a second, so that a busy machine is not a failure.
+if [ -z "$windows" ]; then
+mkfifo "$tmp/in"
+: > "$tmp/out"
+limited_in() { (ulimit -t 60; exec "$tmp/core-run" run $talk) < "$tmp/in" > "$tmp/out" 2> "$tmp/err"; }
+limited_in & talker=$!
+exec 9> "$tmp/in"
+waits=0
+while [ "$(cat "$tmp/out")" != first ] && [ $waits -lt 600 ]; do sleep 1; waits=$((waits+1)); done
+said=$(cat "$tmp/out")
+printf C >&9
+exec 9>&-
+wait $talker || fail "a talk with its caller"
+[ "$said" = first ] || fail "the first line came only after the answer"
+printf 'first\n67\n' | cmp - "$tmp/out" || fail "another end of the talk"
+fi
+
+# An operation without a value is a fault: division by zero has status 103, and
+# a result outside its type 102. The program of cases/undefined.txt reads a
+# byte and evaluates the operation of that number. Any other byte is fine.
+limited 60 "$tmp/core-cases" program $here/cases/undefined.txt 1 > "$tmp/undefined.json" || fail "the program of undefined.txt"
+k=0
+while [ $k -lt 47 ]; do
+    case $k in 4 | 5) want=103; class=div_zero ;; 46) want=0; class= ;; *) want=102; class=overflow ;; esac
+    printf "\\$(printf %03o $k)" > "$tmp/one"
+    status=0
+    "$tmp/core-run" run "$tmp/undefined.json" < "$tmp/one" > "$tmp/out" 2> "$tmp/err" || status=$?
+    id=$(sed -n 's/^error\[K0501\]: the program faulted: `main::main#s[0-9]*\.\([a-z_]*\)\.[0-9]*`$/\1/p' "$tmp/err")
+    [ "$status $id" = "$want $class" ] && [ ! -s "$tmp/out" ] || {
+        cat "$tmp/out" "$tmp/err" >&2; fail "operation $k without a value: status $status"; }
+    k=$((k+1))
+done
+
+# What `old` observes of a `&mut` buffer, when the postconditions name the entry
+# values of some parameters only. cases/entry has a package, the Core that the
+# reference makes of it, and its messages for `kamotsu test`. It fails the three
+# examples whose quantifier has no bound.
+stored=$here/cases/entry
+gzip -dc $stored/core.json.gz > "$tmp/entry.json" || fail "the Core of cases/entry"
+says() { # PROGRAM FORMAT ANSWER
+    status=0
+    limited 60 "$tmp/core-run" test "$1" --sources $stored --message-format "$2" > "$tmp/out" 2> "$tmp/err" || status=$?
+    cat "$tmp/out" "$tmp/err" | cmp - "$stored/$3" && [ "$status" = 1 ] || fail "another answer than cases/entry/$3, or status $status"
+}
+says "$tmp/entry.json" human human.txt
+says "$tmp/entry.json" json json.txt
+# The same with != for == in every postcondition that reads an entry value. The
+# reference refuses to run a program with an open goal, so broken.txt and
+# broken.facts follow from its answers above: what was equal breaks the clause.
+awk '{
+    n = split($0,part,/{"origin":"SpecFile","prop":/)
+    printf "%s", part[1]
+    for (i = 2; i <= n; i++) {
+        if (index(part[i],"{\"Old\":")) sub(/\["Eq",/,"[\"Ne\",",part[i])
+        printf "{\"origin\":\"SpecFile\",\"prop\":%s", part[i]
+    }
+    print ""
+}' "$tmp/entry.json" > "$tmp/broken.json"
+says "$tmp/broken.json" json broken.txt
+sed -n 's/^> //p' $stored/broken.facts > "$tmp/script"
+limited 60 "$tmp/core-cases" facts "$tmp/broken.json" "$tmp/script" > "$tmp/facts" || fail "the facts of cases/entry"
+grep -E '^(> |returned|fault|check|violation|nonconforming|resource|inconclusive)' "$tmp/facts" | cmp - $stored/broken.facts || fail "other facts than cases/entry/broken.facts"
+
+# A specification function nests as deep as it has `let` lines, and the source
+# does not limit them. cases/lets.core.json is what the reference compiler
+# makes of `let a0 = x; a0` in a function that a postcondition compares with
+# its argument. The reference also passes the test with 1,000 such lines, each
+# of them the one before. A last value of 4 breaks the postcondition.
+for lines in 1 1000 3000; do
+    for last in "\"Bound\":$((lines-1))" '"Int":"4"'; do
+        awk -v lines=$lines -v last="$last" '{
+            at = index($0,"{\"kind\":{\"Let\":[{\"id\":0,"); s = substr($0,at)
+            x = index(s,"{\"kind\":{\"Local\":0}"); y = index(s,"{\"kind\":{\"Bound\":0}"); z = index(s,"]},\"span\":")
+            printf "%s", substr($0,1,at-1)
+            for (i = 0; i < lines; i++) {
+                t = substr(s,1,x-1); sub(/"id":0/,"\"id\":" i,t); printf "%s", t
+                t = i == 0 ? substr(s,x,y-x) : substr(s,y,z-y) ","; sub(/"Bound":0/,"\"Bound\":" (i-1),t); printf "%s", t
+            }
+            t = substr(s,y,z-y); sub(/"Bound":0/,last,t); printf "%s", t
+            e = substr(s,z); e = substr(e,1,index(e,",\"decreases\":")-1)
+            for (i = 0; i < lines; i++) printf "%s", e
+            print substr(s,z+length(e)) }' $here/cases/lets.core.json > "$tmp/lets.json"
+        [ $lines != 1 ] || case $last in *Int*) ;; *) cmp "$tmp/lets.json" $here/cases/lets.core.json || fail "not the stored program" ;; esac
+        status=0
+        limited 60 "$tmp/core-run" test "$tmp/lets.json" > "$tmp/out" 2> "$tmp/err" || status=$?
+        case $last in *Int*) want='1  = note: contract check `main::f#s0.postcondition.1` failed' ;; *) want='0 ' ;; esac
+        [ "$status $(grep -h '= note: ' "$tmp/out" "$tmp/err" | sed 's/^ *//')" = "$(echo "$want" | sed 's/  */ /')" ] || {
+            head -c 1000 "$tmp/out" "$tmp/err" >&2; fail "$lines lines of let that end in $last: status $status"; }
+    done
+done
 
 # The command itself. `answers STATUS TEXT ARGUMENT...` states the exit status
 # and a line of the error stream.
@@ -101,7 +237,8 @@ violates='error[K0507]: front end admitted a constant that violates its type: co
 for name in Small Pct; do answers 1 "$violates main::$name" test "$tmp/constants.json"; done
 # Output that cannot be written is a failure.
 status=0
-(ulimit -t 60; exec "$tmp/core-run" run "$tmp/sample.json") < /dev/null >&- 2> "$tmp/err" || status=$?
+if [ -n "$windows" ]; then limited 60 "$tmp/core-run" run "$tmp/sample.json" >&- 2> "$tmp/err" || status=$?
+else (ulimit -t 60; exec "$tmp/core-run" run "$tmp/sample.json") < /dev/null >&- 2> "$tmp/err" || status=$?; fi
 case $status in 0 | 200) fail "output without a destination gave status $status" ;; esac
 # A report makes its directory and replaces an older one.
 for turn in first second; do

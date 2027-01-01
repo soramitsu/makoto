@@ -1,0 +1,58 @@
+// One fit supplies every trial. Validation and timing must name functions
+// in the checked candidate image, which can have a different index order.
+use cert_text::List;
+use cert_text::put;
+use cert_value::Doc;
+use image::Image;
+use lpkg_options::Options;
+
+pub struct Fit {
+    lookup: llook_fit::Fit,
+}
+
+pub fn train(p: &Image, a: usize, b: usize, o: &Options, params: &List, problem: &mut Vec<u8>)
+        -> Option<Fit> uses alloc,env,fs,io {
+    if o.keys.len() == 0 {
+        put(&mut problem,b"this training command currently requires --keys");
+        return None;
+    }
+    let lookup = llook_fit::train(&p,a,b,&o,&params,&mut problem)?;
+    let fit = Fit { lookup: lookup };
+    Some(fit)
+}
+
+pub fn trials(d: &mut Doc, f: &Fit, o: &Options) -> ltrain_selection::Trials uses alloc {
+    let mut t = ltrain_selection::start(&mut d,o.native != lpkg_options::STATIC,false);
+    // A guarded lookup has one body, no ranked heads and no native variant.
+    let choice: [usize; 0] = [];
+    ltrain_selection::offer(&mut t,&choice,b"",b"");
+    t
+}
+
+pub fn body(f: &Fit, p: &Image, a: usize, b: usize, choice: &[usize], optimized: bool,
+            out: &mut Vec<u8>, helper: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    if choice.len() != 0 || optimized {
+        put(&mut problem,b"invalid guarded lookup choice");
+        return false;
+    }
+    let code = llook_fit::body(&f.lookup);
+    put(&mut out,&code);
+    true
+}
+
+pub fn model(d: &mut Doc, f: &Fit, choice: &[usize]) -> usize uses alloc {
+    llook_fit::model(&mut d,&f.lookup)
+}
+
+pub fn validate(d: &mut Doc, f: &Fit, q: &Image, a: usize, b: usize, choice: &[usize],
+                problem: &mut Vec<u8>) -> usize uses alloc,io {
+    match llook_probe::compare(&q,&f.lookup,a,b,&mut problem) {
+        Some(c) => llook_fit::validation(&mut d,&f.lookup,&c),
+        None => cert_value::NONE,
+    }
+}
+
+pub fn cases(x: &mut int_state::Exec, p: &Image, f: &Fit, a: usize, b: usize, c: &mut lbench_cases::Cases,
+             problem: &mut Vec<u8>) -> bool uses alloc,io {
+    llook_probe::cases(&mut x,&p,&f.lookup,a,b,&mut c,&mut problem)
+}

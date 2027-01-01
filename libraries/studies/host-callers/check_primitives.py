@@ -161,7 +161,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, nargs="?",
                         help="use a complete host export instead of the five pinned Git checkouts")
-    parser.add_argument("--kamotsu", type=Path, default=LIBRARIES.parent / "target/release/kamotsu")
+    parser.add_argument("--kamotsu", type=Path, default=LIBRARIES.parent / "target/makoto/bin/kamotsu")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="makoto-primitives-") as tmp:
         work = Path(tmp).resolve()

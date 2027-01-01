@@ -111,7 +111,11 @@ for mask in 022 077 027; do
     (umask "$mask"; cd "$mask"; "$tool" $release > /dev/null 2>&1) || note "umask $mask: a release failed"
     (cd "$mask/target/release/" && find . -type d ! -perm 755 -o -type f ! -perm 644 | LC_ALL=C sort) > odd
     show odd
-    note "umask $mask: $(basename "$(readlink "$mask/target/release")") $(find "$mask/target/release/" ! -name . -print | wc -l | tr -d ' ') names," \
+    # The name of the published directory has the toolchain in it.
+    name=$(basename "$(readlink "$mask/target/release")")
+    first=${first:-$name}
+    if [ "$name" = "$first" ]; then name='the same directory'; fi
+    note "umask $mask: $name, $(find "$mask/target/release/" ! -name . -print | wc -l | tr -d ' ') names," \
         "Kamotsu.lock $(find "$mask/Kamotsu.lock" -perm 644 -print | wc -l | tr -d ' ') $(find "$mask/Kamotsu.lock" -perm 600 -print | wc -l | tr -d ' ') $(find "$mask/Kamotsu.lock" -perm 640 -print | wc -l | tr -d ' ')"
 done
 tree 022/target/release/

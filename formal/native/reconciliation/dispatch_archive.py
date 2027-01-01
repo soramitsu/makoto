@@ -35,6 +35,19 @@ def verify_files(root):
     print(report.decode(), end="", flush=True)
 
 
+def recorded(name, sha):
+    """The committed file of this name with the recorded digest, whatever the checkout holds now."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=HERE.parents[2], check=True, stdout=subprocess.PIPE).stdout
+    rows = git("log", "--full-history", "-m", "--raw", "--no-abbrev", "--format=", "HEAD", "--", str(name))
+    for blob in sorted({row.split()[3] for row in rows.decode().splitlines()}):
+        if blob.strip("0"):
+            data = git("cat-file", "blob", blob)
+            if digest(data) == sha:
+                return data
+    check(False, "no revision has the recorded bytes of "+str(name))
+
+
 def unpack(path, sha, folder):
     check(gen.file_sha(path)==sha,"wrong parent archive")
     with ZipFile(path) as z:

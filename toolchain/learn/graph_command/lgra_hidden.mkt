@@ -1,0 +1,68 @@
+// The body of a hidden graph network with one byte output, and a second form
+// that gathers the senders of the root on graphs with few edges.
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+use lgra_columns::Columns;
+use lgra_columns::depth;
+use lgra_text::Drawn;
+use lgra_text::line;
+use lgra_text::say;
+
+/// Two copies of a pass, for 64 and 4096 vertices, must fit this many bytes.
+pub const SOURCE_BUDGET: usize = 16384;
+
+fn render(c: &Columns, names: &List, direct: bool) -> Vec<u8> uses alloc {
+    let mut code: Vec<u8> = vec_new();
+    let e = lgra_columns::letters(&c);
+    let n = lgra_columns::node_columns(&c.model);
+    say(&mut code,&e,b"if @b.len() > 4096 || @s.len() > 4096 ||
+         (@r as usize) >= @b.len() || @s.len() != @d.len()");
+    lgra_edges::lengths(&mut code,&e,&names,n,lgra_columns::edge_columns(&c.model));
+    let known = lgra_columns::isolated(&c.model,0);
+    if known >= 0 { lgra_edges::empty_edges(&mut code,&e,known); }
+    if direct {
+        line(&mut code,&e,b"if @s.len() <= 16 {");
+        lgra_columns::readout(&mut code,&c,true,true);
+        line(&mut code,&e,b"} else {");
+    }
+    // A network of one layer has no arrays to clear.
+    let mut full: Vec<u8> = vec_new();
+    lgra_columns::pass(&mut full,&c,4096,true);
+    let layers = depth(&c.model);
+    let small = layers > 1 && full.len() <= SOURCE_BUDGET;
+    if small {
+        line(&mut code,&e,b"if @b.len() <= 64 {");
+        lgra_columns::pass(&mut code,&c,64,true);
+        line(&mut code,&e,b"} else {");
+    }
+    if layers > 1 && known >= 0 { lgra_edges::isolated_probe(&mut code,&e,known); }
+    put(&mut code,&full);
+    if small { put(&mut code,b"}"); }
+    if direct { put(&mut code,b"}"); }
+    code
+}
+
+/// `names` are the node columns, sources, destinations, edge columns and the
+/// root, `p` a fresh prefix and `teacher` the function that takes every input
+/// outside the limits.
+pub fn draw(model: &[u64], names: &List, p: &[u8], teacher: &[u8]) -> Drawn uses alloc {
+    if !network::valid(&model) { return lgra_text::refused(b"invalid hidden graph dimensions or coefficients"); }
+    let slices = lgra_columns::node_columns(&model)+lgra_columns::edge_columns(&model)+2;
+    if entries(&names) != slices+1 { return lgra_text::refused(b"wrong argument count for hidden graph network"); }
+    let layers = depth(&model);
+    let root = entry(&names,slices);
+    let out = lgra_edges::fallback(&teacher,&names,slices);
+    let none = cert_text::list();
+    let c = lgra_columns::columns(&model,&names,&p,&root,&out,b"",&none,layers-1);
+    let mut drawn = lgra_text::drawn();
+    let body = render(&c,&names,false);
+    cert_text::reset(&mut drawn.body,&body);
+    if layers == 2 && !lgra_columns::has_own(&model,1) {
+        let other = render(&c,&names,true);
+        cert_text::reset(&mut drawn.variant,b"small-graph-gather");
+        cert_text::reset(&mut drawn.other,&other);
+    }
+    drawn
+}

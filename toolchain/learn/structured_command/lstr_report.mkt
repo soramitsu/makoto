@@ -1,0 +1,100 @@
+// The parts of a report that trees and graphs share.
+//
+// Interface
+//   as_bytes(values), as_words(values)
+//   put_count(d, t, name, n)
+//   put_signed(d, list, n)
+//   weights(d, m, at, n) -> usize      a list of weights that have 255 added
+//   put_matrix(d, t, name, m, at, step, rows, columns)
+//   rule(d, m, width, problem) -> usize     a table of a general model
+//   family(kind)                       the name of a kind of general model
+//   put_features(d, params, names, used)
+//   put_fields(d, params, record, names)    the fields of a record, or null
+//   put_emission(d, params, gate)      how many rows a node gives
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+
+pub fn as_bytes(values: &[u64]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..values.len() { cert_text::byte(&mut out,values[i] as% u8); }
+    out
+}
+
+pub fn part(values: &[u64], at: usize, n: usize) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in at..at+n { core_types::append(&mut out,values[i]); }
+    out
+}
+
+pub fn as_words(values: &[u8]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..values.len() { core_types::append(&mut out,values[i] as u64); }
+    out
+}
+
+pub fn put_count(d: &mut Doc, t: usize, name: &[u8], n: usize) uses alloc { cert_value::put_integer(&mut d,t,&name,n as i64); }
+
+pub fn put_signed(d: &mut Doc, list: usize, n: i64) uses alloc {
+    let one = cert_value::integer(&mut d,n);
+    cert_value::push(&mut d,list,one);
+}
+
+pub fn weights(d: &mut Doc, m: &[u64], at: usize, n: usize) -> usize uses alloc {
+    let list = cert_value::array(&mut d);
+    for i in 0usize..n { put_signed(&mut d,list,(m[at+i] as i64)-255); }
+    list
+}
+
+pub fn put_matrix(d: &mut Doc, t: usize, name: &[u8], m: &[u64], at: usize, step: usize, rows: usize, columns: usize) uses alloc {
+    let all = cert_value::put_array(&mut d,t,&name);
+    for i in 0usize..rows { let row = weights(&mut d,&m,at+step*i,columns); cert_value::push(&mut d,all,row); }
+}
+
+fn fields(m: &[u64], width: usize) -> Option<Vec<u8>> uses alloc {
+    let inner = parameters::fields(&m,width)?;
+    let whole = fill(b"{{}}",&inner,b"",b"");
+    Some(whole)
+}
+
+pub fn rule(d: &mut Doc, m: &[u64], width: usize, problem: &mut Vec<u8>) -> usize uses alloc {
+    let words = match fields(&m,width) { Some(made) => made, None => { put(&mut problem,b"cannot describe a general model"); return cert_value::NONE; }, };
+    let mut why: Vec<u8> = vec_new();
+    let value = cert_json::any(&words,&mut d,&mut why);
+    assert value != cert_value::NONE && why.len() == 0;
+    value
+}
+
+pub fn family(kind: usize) -> Vec<u8> uses alloc { cert_text::word(b"auto constant scale affine tree relu deep error-tree boosted",kind) }
+
+pub fn put_features(d: &mut Doc, params: usize, names: &List, used: &[usize]) uses alloc {
+    let all = cert_value::put_array(&mut d,params,b"features");
+    let active = cert_value::put_array(&mut d,params,b"active_features");
+    for i in 0usize..entries(&names) {
+        let name = entry(&names,i);
+        cert_value::push_text(&mut d,all,&name);
+        if used[i] != 0 { cert_value::push_text(&mut d,active,&name); }
+    }
+}
+
+pub fn put_fields(d: &mut Doc, params: usize, record: bool, names: &List) uses alloc {
+    if !record {
+        let none = cert_value::null(&mut d);
+        cert_value::member(&mut d,params,b"output_fields",none);
+        return;
+    }
+    let list = cert_value::put_array(&mut d,params,b"output_fields");
+    for i in 0usize..entries(&names) { let name = entry(&names,i); cert_value::push_text(&mut d,list,&name); }
+}
+
+pub fn put_emission(d: &mut Doc, params: usize, gate: &[u64]) uses alloc {
+    cert_value::put_text(&mut d,params,b"output_length",b"learned");
+    let t = cert_value::put_table(&mut d,params,b"emission");
+    put_count(&mut d,t,b"feature",gate[0] as usize);
+    cert_value::put_integer(&mut d,t,b"threshold",gate[1] as% i64);
+    put_count(&mut d,t,b"below",gate[2] as usize);
+    put_count(&mut d,t,b"above",gate[3] as usize);
+}

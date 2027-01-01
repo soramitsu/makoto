@@ -4,7 +4,10 @@ set -euo pipefail
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 source "$here/scalar_sources/slice.sh"
 setup_slices vector "$@"
-"$SCALAR_SOURCES" --bounds-routing "$root/crates/kamotsu/src/native_proof/mod.rs" "$templates/Bounds.rs.in"
+# A bounds witness settles the goal only after interval inference has
+# established the claim. Then one constant contradiction is left.
+cat "$root/toolchain/nativeproof/np_translate.mkt" "$root/toolchain/nativeproof/np_rows.mkt" > "$work/routes.mkt"
+"$SCALAR_SOURCES" --bounds-routing "$work/routes.mkt" "$templates/Routing.mkt.in"
 release_slices
 select_obligation 16
 "$runner" --core > "$work/frame"

@@ -1,0 +1,201 @@
+// Keep each set of open-axis inputs in lexicographic order, starting
+// with the clamped corners. Repeated draws consume the stream normally.
+use domain::Axis;
+use sampler_tests::insert;
+
+pub fn draw(d: usize, bits: u64, seed: u64, n: usize) -> Option<Vec<BigInt>> uses alloc {
+    if d == 0 || n < 3 || n > usize::MAX/d || n > usize::MAX/16 { return None; }
+    let mut axes: Vec<Axis> = vec_new();
+    if !vec_try_reserve(&mut axes,d) { return None; }
+    for j in 0usize..d {
+        vec_push(&mut axes,Axis { lo: 0, hi: 0, lower: false, upper: false });
+    }
+    let first = sampler::corners(&axes)?;
+    let mut order: Vec<usize> = vec_new();
+    let mut rows: Vec<BigInt> = vec_new();
+    for i in 0usize..5 { insert(&mut order,&mut rows,&first[i*d..i*d+d]); }
+    let anchors: Vec<BigInt> = vec_new();
+    let mut s = sampler::new(bits,seed);
+    for attempt in 0usize..16*n {
+        if order.len() == n { break; }
+        let x = sampler::row(&mut s,&axes,&anchors)?;
+        insert(&mut order,&mut rows,&x);
+    }
+    if order.len() != n { return None; }
+    let mut sorted: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut sorted,n*d) { return None; }
+    for i in 0usize..n {
+        let at = order[i]*(d+1);
+        for j in 0usize..d { vec_push(&mut sorted,rows[at+j]); }
+    }
+    Some(sorted)
+}
+
+const CONSTANT: usize = 0;
+const LINE: usize = 1;
+const SQUARE: usize = 2;
+const CROSS: usize = 3;
+const SIXTH: usize = 4;
+
+// Evaluate each teacher directly, independently of the monomial order
+// and the coefficients expected from the fit.
+fn answer(kind: usize, a: BigInt, b: BigInt, x: &[BigInt]) -> BigInt {
+    if kind == CONSTANT { return a; }
+    if kind == LINE { return a*x[0]+b; }
+    if kind == SQUARE {
+        let delta = x[0]-a;
+        return delta*delta+5;
+    }
+    if kind == CROSS { return a*x[0]*x[1]-x[1]*3+a; }
+    assert kind == SIXTH;
+    let cube = x[0]*x[0]*x[0];
+    cube*cube-cube*4+1
+}
+
+fn learns(kind: usize, a: BigInt, b: BigInt, train: &[BigInt], held: &[BigInt],
+          degree: usize, expected: &[BigInt]) -> Option<BigInt> uses alloc {
+    let d = if kind == CROSS { 2usize } else { 1usize };
+    assert train.len() == 160*d && held.len() == 200*d;
+    let mut labels: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut labels,160);
+    for i in 0usize..160 {
+        vec_push(&mut labels,answer(kind,a,b,&train[i*d..i*d+d]));
+    }
+    let mut coeff: Vec<BigInt> = vec_new();
+    let model = polynomial::fit(&train,d,&labels,&mut coeff)?;
+    assert model.degree == degree && model.divisor == 1;
+    assert coeff.len() == expected.len();
+    for i in 0usize..coeff.len() { assert coeff[i] == expected[i]; }
+    for i in 0usize..160 {
+        let y = polynomial::predict(&train[i*d..i*d+d],&model,&coeff)?;
+        assert y == labels[i];
+    }
+    for i in 0usize..200 {
+        let y = polynomial::predict(&held[i*d..i*d+d],&model,&coeff)?;
+        assert y == answer(kind,a,b,&held[i*d..i*d+d]);
+    }
+    Some(coeff[0])
+}
+
+fn lines() -> Option<()> uses alloc {
+    let train = draw(1,256,1,160)?;
+    let held = draw(1,256,2,200)?;
+    let widths = [128u32,256,512,1024,4096,16384];
+    for i in 0usize..widths.len() {
+        let slope = (1BigInt << widths[i])+17;
+        let intercept = (1BigInt << (widths[i]+3))-3;
+        for signs in 0usize..4 {
+            let a = if signs%2 == 0 { slope } else { -slope };
+            let b = if signs < 2 { intercept } else { -intercept };
+            let expected: [BigInt;2] = [b,a];
+            assert learns(LINE,a,b,&train,&held,1,&expected) == Some(b);
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn affine_coefficients_are_exact_at_every_magnitude() uses alloc {
+    assert lines() == Some(());
+}
+
+fn perturbations() -> Option<()> uses alloc {
+    let train = draw(1,64,1,160)?;
+    let held = draw(1,64,2,200)?;
+    let huge = 1BigInt << 4096;
+    let mut previous = 0BigInt;
+    for i in 0usize..3 {
+        let c = huge+(i as BigInt)-1;
+        let expected: [BigInt;1] = [c];
+        let actual = learns(CONSTANT,c,0,&train,&held,0,&expected)?;
+        if i != 0 { assert actual == previous+1; }
+        previous = actual;
+    }
+    Some(())
+}
+
+#[test]
+fn a_float_sized_perturbation_changes_the_model() uses alloc {
+    assert perturbations() == Some(());
+}
+
+fn curves() -> Option<()> uses alloc {
+    let c = (1BigInt << 200)+9;
+    let square: [BigInt;3] = [c*c+5,-(c*2),1];
+    let train = draw(1,512,1,160)?;
+    let held = draw(1,512,2,200)?;
+    assert learns(SQUARE,c,0,&train,&held,2,&square) == Some(c*c+5);
+
+    let k = (1BigInt << 900)+1;
+    let cross: [BigInt;6] = [k,0,-3,0,k,0];
+    let pairs = draw(2,300,1,160)?;
+    let fresh = draw(2,300,2,200)?;
+    assert learns(CROSS,k,0,&pairs,&fresh,2,&cross) == Some(k);
+
+    let sixth: [BigInt;7] = [1,0,0,-4,0,0,1];
+    let inputs = draw(1,300,1,160)?;
+    let unseen = draw(1,300,2,200)?;
+    assert learns(SIXTH,0,0,&inputs,&unseen,6,&sixth) == Some(1BigInt);
+    Some(())
+}
+
+#[test]
+fn polynomials_include_cross_terms_and_large_centers() uses alloc {
+    assert curves() == Some(());
+}
+
+// Truncate the magnitude before restoring the sign. In the two-variable
+// teacher, a shift on the magnitude also avoids sharing the model's divider.
+fn fractional_answer(x: &[BigInt], degree: usize) -> BigInt {
+    if degree == 2 { return x[0]*(x[0]+1)/2+(1BigInt << 700); }
+    if x.len() == 1 {
+        if x[0] < 0 { return -((-x[0])/3); }
+        return x[0]/3;
+    }
+    let n = x[0]*5-x[1];
+    if n < 0 { return -((-n) >> 300); }
+    n >> 300
+}
+
+fn fraction(d: usize, bits: u64, degree: usize, divisor: BigInt,
+            expected: &[BigInt]) -> Option<()> uses alloc {
+    let train = draw(d,bits,1,160)?;
+    let held = draw(d,bits,2,200)?;
+    assert train.len() == 160*d && held.len() == 200*d;
+    let mut labels: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut labels,160);
+    for i in 0usize..160 {
+        vec_push(&mut labels,fractional_answer(&train[i*d..i*d+d],degree));
+    }
+    let mut coeff: Vec<BigInt> = vec_new();
+    let model = polynomial::fit(&train,d,&labels,&mut coeff)?;
+    assert model.degree == degree && model.divisor == divisor;
+    assert coeff.len() == expected.len();
+    for i in 0usize..coeff.len() { assert coeff[i] == expected[i]; }
+    for i in 0usize..160 {
+        let y = polynomial::predict(&train[i*d..i*d+d],&model,&coeff)?;
+        assert y == labels[i];
+    }
+    for i in 0usize..200 {
+        let y = polynomial::predict(&held[i*d..i*d+d],&model,&coeff)?;
+        assert y == fractional_answer(&held[i*d..i*d+d],degree);
+    }
+    if degree == 1 {
+        // Both give -1 after truncation and -2 after rounding down.
+        let third: [BigInt;1] = [-5];
+        let pair: [BigInt;2] = [0,divisor+1];
+        if d == 1 { assert polynomial::predict(&third,&model,&coeff) == Some(-1BigInt); }
+        else { assert polynomial::predict(&pair,&model,&coeff) == Some(-1BigInt); }
+    }
+    Some(())
+}
+
+#[test]
+fn half_integers_and_quotients_keep_an_exact_divisor() uses alloc {
+    let triangular: [BigInt;3] = [1BigInt << 701,1,1];
+    let third: [BigInt;2] = [0,1];
+    let pair: [BigInt;3] = [0,5,-1];
+    assert fraction(1,400,2,2,&triangular) == Some(());
+    assert fraction(1,600,1,3,&third) == Some(());
+    assert fraction(2,900,1,1BigInt << 300,&pair) == Some(());
+}

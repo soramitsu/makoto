@@ -7,8 +7,8 @@ on supported CPUs. The source needs no intrinsics or scheduling annotations.
 Run the following commands from this directory with a built Makoto toolchain.
 
 ```sh
-../../target/debug/kamotsu build --release
-../../target/debug/kamotsu verify target/release/scalar-text.ofuda target/release/scalar-text
+../../target/makoto/bin/kamotsu build --release
+../../target/makoto/bin/kamotsu verify target/release/scalar-text.ofuda target/release/scalar-text
 target/release/scalar-text
 ```
 

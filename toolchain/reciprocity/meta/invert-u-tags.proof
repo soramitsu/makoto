@@ -1,0 +1,48 @@
+; The right tag is read only after the left. A mismatch or a
+; non-structural pair returns false. Here only true exits contribute.
+(def UzKinds (-> RwAddr BiI BiI BiI MsWord MsWord CxCmd CxCmd)
+  (fn word RwAddr pi BiI lam BiI app BiI k MsWord l MsWord body CxCmd
+    (CxIf (McWordEq k l)
+      (CxIf (McWordEq k (word pi)) body
+        (CxIf (McWordEq k (word lam)) body
+          (CxIf (McWordEq k (word app)) body CxNone)))
+      CxNone)))
+(def UzTags (-> RwAddr PdUnary BiI BiI BiI BiI BiI BiI (-> MsWord CxCmd) CxCmd)
+  (fn word RwAddr ptr PdUnary size BiI i BiI j BiI pi BiI lam BiI app BiI use (-> MsWord CxCmd)
+    (CxGet ptr size i (fn k MsWord
+      (CxGet ptr size j (fn l MsWord
+        (UzKinds word pi lam app k l (use k))))))))
+; The APP test after the two second-field loads will pin down k.
+; Until then keep the first tag and its equality to the second.
+(thm UzTested
+  (Pi word RwAddr ptr PdUnary size BiI i BiI j BiI use (-> MsWord CxCmd)
+      h RwAddr b BiI ok CxEnd
+    (let F (FbAt ptr h)
+      (-> (CxOk (UzTags word ptr size i j Pk8 Pk9 Pk10 use) h b ok)
+          (Pi R Prop (-> (-> (BiLt i size) (BiLt j size) (McWordEq (F i) (F j))
+              (CxOk (use (F i)) h b ok) R) R)))))
+  (fn word RwAddr ptr PdUnary size BiI i BiI j BiI use (-> MsWord CxCmd)
+      h RwAddr b BiI ok CxEnd
+    (let F (FbAt ptr h)
+    (fn run (CxOk (UzTags word ptr size i j Pk8 Pk9 Pk10 use) h b ok)
+      (let k (F i) (let l (F j)
+      (let tail (fn x MsWord y MsWord (UzKinds word Pk8 Pk9 Pk10 x y (use x)))
+      (let read (fn x MsWord (CxGet ptr size j (tail x)))
+      (let good (fn cmd CxCmd (CxOk cmd h b ok))
+      (let body (use k) (let test (fn tag BiI (McWordEq k (word tag)))
+      (let last (CxIf (test Pk10) body CxNone)
+      (let lam (CxIf (test Pk9) body last)
+      (let pi (CxIf (test Pk8) body lam)
+      (fn R Prop give (-> (BiLt i size) (BiLt j size) (McWordEq k l) (good body) R)
+        (CxRead ptr size i read h b ok run R
+          (fn left (BiLt i size) next (good (read k))
+            (CxRead ptr size j (tail k) h b ok next R
+              (fn bound (BiLt j size) guard (good (tail k l))
+                (CxProceed (McWordEq k l) pi h b ok guard R
+                  (fn same (McWordEq k l) kinds (good pi)
+                    (let done (fn tag BiI pass (test tag) (give left bound same))
+                      (CxCase (test Pk8) body lam h b ok kinds R (done Pk8)
+                        (fn other (Not (test Pk8)) check (good lam)
+                          (CxCase (test Pk9) body last h b ok check R (done Pk9)
+                            (fn rest (Not (test Pk9)) final (good last)
+                              (CxProceed (test Pk10) body h b ok final R (done Pk10))))))))))))))))))))))))))))

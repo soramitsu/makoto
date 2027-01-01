@@ -1,0 +1,210 @@
+// Derive a bounded numeric contract from a teacher and its training rows.
+// Exact fits and variable inputs keep the original teacher contract.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::put;
+use image::Image;
+use lnum_fit::Fit;
+use lpkg_options::Options;
+use lpkg_snapshot::Version;
+use ltrain_generate::Addition;
+use ltrain_generate::Source;
+use ltrain_generate::read;
+use ltrain_generate::signature;
+use ltrain_generate_values::Layout;
+use src_object::Object;
+use syn_ast::get;
+use syn_ast::item;
+use syn_ast::kind;
+use syn_ast::len;
+
+fn parameters(s: &Source) -> List uses alloc {
+    let mut names = cert_text::list();
+    let params = get(&s.parser.tree,s.function,syn_ast::FN_PARAMS);
+    for i in 0usize..len(&s.parser.tree,params) {
+        let param = item(&s.parser.tree,params,i);
+        let id = get(&s.parser.tree,param,syn_ast::PARAM_NAME);
+        let span = syn_ast::span(&s.parser.tree,id);
+        cert_text::push(&mut names,&s.text[span.lo..span.hi]);
+    }
+    names
+}
+
+// An equality with result on both sides may leave many answers. The
+// lexer distinguishes a use of result from a comment or a longer name.
+fn formula(s: &Source, names: &List, outputs: &[u64]) -> Vec<u8> uses alloc {
+    if outputs.len() != 1 || outputs[0] == leval_types::BOOL { return vec_new(); }
+    let ret = get(&s.parser.tree,s.function,syn_ast::FN_RET);
+    if ret == 0 || kind(&s.parser.tree,ret) != syn_ast::TY_INT { return vec_new(); }
+    let params = get(&s.parser.tree,s.function,syn_ast::FN_PARAMS);
+    if len(&s.parser.tree,params) != cert_text::entries(&names) { return vec_new(); }
+    for i in 0usize..len(&s.parser.tree,params) {
+        let param = item(&s.parser.tree,params,i);
+        let id = get(&s.parser.tree,param,syn_ast::PARAM_NAME);
+        let span = syn_ast::span(&s.parser.tree,id);
+        if cert_text::compare_entry(&names,i,&s.text[span.lo..span.hi]) != 0 { return vec_new(); }
+    }
+    let clauses = get(&s.parser.tree,s.function,syn_ast::FN_CLAUSES);
+    if len(&s.parser.tree,clauses) != 1 { return vec_new(); }
+    let clause = item(&s.parser.tree,clauses,0);
+    if kind(&s.parser.tree,clause) != syn_ast::ENSURES { return vec_new(); }
+    let eq = get(&s.parser.tree,clause,syn_ast::CLAUSE_EXPR);
+    if kind(&s.parser.tree,eq) != syn_ast::BINARY || get(&s.parser.tree,eq,syn_ast::BINARY_OP) != syn_ast::OP_EQ
+        || kind(&s.parser.tree,get(&s.parser.tree,eq,syn_ast::BINARY_LEFT)) != syn_ast::RESULT { return vec_new(); }
+    let rhs = syn_ast::span(&s.parser.tree,get(&s.parser.tree,eq,syn_ast::BINARY_RIGHT));
+    for i in 0usize..syn_lex::count(&s.parser.lexed) {
+        let at = syn_lex::lo(&s.parser.lexed,i);
+        if at >= rhs.hi { break; }
+        if at >= rhs.lo && syn_lex::kind(&s.parser.lexed,i) == syn_lex::KW_RESULT { return vec_new(); }
+    }
+    copy(&s.text[rhs.lo..rhs.hi])
+}
+
+fn implies(out: &mut Vec<u8>, guard: &[u8]) uses alloc {
+    put(&mut out,b"\n    ensures ");
+    put(&mut out,&guard);
+    put(&mut out,b" ==> ");
+}
+
+fn condition(out: &mut Vec<u8>, guard: &[u8], path: &[u8], ty: u64, value: i64, budget: i64) uses alloc {
+    implies(&mut out,&guard);
+    if ty == leval_types::BOOL {
+        put(&mut out,&path);
+        if value == 0 { put(&mut out,b" == false"); } else { put(&mut out,b" == true"); }
+        return;
+    }
+    let low = lnum_shape::low(ty);
+    let high = lnum_shape::high(ty);
+    let lower = if value-budget > low { value-budget } else { low };
+    let upper = if value+budget < high { value+budget } else { high };
+    cert_text::signed(&mut out,lower);
+    put(&mut out,b" <= ");
+    put(&mut out,&path);
+    put(&mut out,b" <= ");
+    cert_text::signed(&mut out,upper);
+}
+
+fn call(o: &Options, layout: &Layout, shape: &lnum_shape::Shape, row: &[u64], answer: &[u64],
+        admit: bool, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"\nexample ");
+    put(&mut out,&o.target);
+    put(&mut out,b"(");
+    ltrain_generate_values::literal(&layout.inputs,&shape.inputs,&row,&mut out);
+    if admit { put(&mut out,b") admits "); } else { put(&mut out,b") forbids "); }
+    ltrain_generate_values::literal(&layout.outputs,&shape.outputs,&answer,&mut out);
+    put(&mut out,b";");
+}
+
+fn observed(o: &Options, fit: &Fit, layout: &Layout, expr: &[u8], positives: usize, negatives: usize,
+            interface: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let width = fit.rows.width;
+    let outputs = fit.shape.outputs.len();
+    if width == 0 || width != fit.shape.inputs.len() || outputs == 0 || fit.rows.cells.len()%width != 0
+        || fit.labels.cells.len() != (fit.rows.cells.len()/width)*outputs {
+        put(&mut problem,b"expected fixed numeric observations");
+        return false;
+    }
+    let rows = lnum_rows::count(&fit.rows);
+    let required = if positives > negatives { positives } else { negatives };
+    if rows < required {
+        put(&mut problem,b"generating contract examples for this package requires at least ");
+        cert_text::number(&mut problem,required as u64);
+        put(&mut problem,b" observations");
+        return false;
+    }
+    let limit = if required > 4 { required } else { 4usize };
+    let count = if rows < limit { rows } else { limit };
+    let budget = o.max_error as i64;
+    if expr.len() > 0 {
+        put(&mut interface,b"\n    ensures result <= (");
+        put(&mut interface,&expr);
+        put(&mut interface,b") + ");
+        cert_text::signed(&mut interface,budget);
+        put(&mut interface,b"\n    ensures (");
+        put(&mut interface,&expr);
+        put(&mut interface,b") <= result + ");
+        cert_text::signed(&mut interface,budget);
+    }
+    let ty = fit.shape.outputs[0];
+    let low = lnum_shape::low(ty);
+    let high = lnum_shape::high(ty);
+    let error = if ty == leval_types::BOOL { 0i64 } else { budget };
+    let mut examples: Vec<u8> = vec_new();
+    let mut seals: Vec<u8> = vec_new();
+    let mut ranks: Vec<usize> = vec_new();
+    for k in 0usize..outputs { cert_text::cell(&mut ranks,0); }
+    for j in 0usize..count {
+        let i = if count == 1 { 0usize } else { j*(rows-1)/(count-1) };
+        let mut row: Vec<u64> = vec_new();
+        for k in 0usize..width { core_types::append(&mut row,fit.rows.cells[i*width+k]); }
+        let guard = ltrain_generate_values::guard(&layout.inputs,&fit.shape.inputs,&row);
+        if expr.len() == 0 {
+            for k in 0usize..outputs {
+                let path = cert_text::entry(&layout.outputs.paths,k);
+                let value = model::signed(fit.labels.cells[i*outputs+k]);
+                condition(&mut interface,&guard,&path,fit.shape.outputs[k],value,budget);
+            }
+        }
+        if j >= required { continue; }
+        let mut positive: Vec<u64> = vec_new();
+        for k in 0usize..outputs { core_types::append(&mut positive,fit.labels.cells[i*outputs+k]); }
+        let first = model::signed(positive[0]);
+        let mut forbidden = low;
+        if first-error > low { forbidden = low; }
+        else if first+error < high { forbidden = high; }
+        else if j < negatives {
+            // The entire first range fits. Seal the first model's actual
+            // prediction so that the forbidden outcome is a real exclusion.
+            let mut predicted: Vec<u64> = vec_new();
+            if !lnum_fit::predict(&fit,&row,&ranks,&mut predicted) {
+                put(&mut problem,b"cannot predict output ");
+                cert_text::number(&mut problem,predicted.len() as u64);
+                return false;
+            }
+            for k in 0usize..outputs { positive[k] = predicted[k]; }
+            if model::signed(positive[0]) == low { forbidden = high; }
+            implies(&mut seals,&guard);
+            let path = cert_text::entry(&layout.outputs.paths,0);
+            put(&mut seals,&path);
+            put(&mut seals,b" == ");
+            cert_text::signed(&mut seals,model::signed(positive[0]));
+        }
+        if j < positives { call(&o,&layout,&fit.shape,&row,&positive,true,&mut examples); }
+        if j < negatives {
+            positive[0] = model::bits(forbidden);
+            call(&o,&layout,&fit.shape,&row,&positive,false,&mut examples);
+        }
+    }
+    put(&mut interface,&seals);
+    put(&mut interface,b";\n");
+    put(&mut interface,&examples);
+    true
+}
+
+// Fixed observations exist only for plain numeric inputs. Other fits and
+// exact numeric fits retain the complete teacher contract.
+pub fn from_numeric(files: &Object, base: &Version, o: &Options, p: &Image, teacher: usize,
+                    fit: &Fit, positives: usize, negatives: usize, problem: &mut Vec<u8>)
+        -> Option<Addition> uses alloc {
+    if o.max_error == 0 || fit.encoding.kind != lnum_dynamic::NONE {
+        return ltrain_generate::from_teacher(&files,&base,&o,&mut problem);
+    }
+    let decl = read(&files,&base,&o,syn_ast::ROLE_SPEC,&mut problem)?;
+    let body = read(&files,&base,&o,syn_ast::ROLE_IMPL,&mut problem)?;
+    let mut stub = signature(&body,&o.target,&mut problem)?;
+    let mut interface = copy(&stub);
+    put(&mut stub,b" { unreachable }");
+    let names = parameters(&body);
+    let expr = formula(&decl,&names,&fit.shape.outputs);
+    let layout = match ltrain_generate_values::layout(&p,teacher,&names,&fit.shape) {
+        Some(found) => found,
+        None => { put(&mut problem,b"expected fixed numeric observations"); return None; },
+    };
+    let good = if positives > 0 { positives } else { 1usize };
+    let bad = if negatives > 0 { negatives } else { 1usize };
+    if !observed(&o,&fit,&layout,&expr,good,bad,&mut interface,&mut problem) { return None; }
+    let mut label: Vec<u8> = vec_new();
+    if expr.len() > 0 { put(&mut label,b"bounded-formula"); } else { put(&mut label,b"observations"); }
+    let addition = Addition { contract: label, implementation: stub, interface: interface };
+    Some(addition)
+}

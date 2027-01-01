@@ -1,0 +1,146 @@
+// Query budgets count requests, including cache hits. The oracle's usage
+// instead counts distinct executions over all attempts, including retries.
+use domain::Axis;
+use image::Image;
+use lex_collect::Plan;
+use lex_observed::Data;
+use lex_oracle::Oracle;
+use models::Node;
+use models::Term;
+use options::Config;
+use refine::Reading;
+use search::Candidate;
+
+pub struct Training {
+    pub ids: Vec<usize>,
+    seen: Vec<u8>,
+    pub remaining: usize,
+    pub boundary: usize,
+    pub exhausted: bool,
+}
+
+pub fn add(t: &mut Training, row: usize) -> Option<()> uses alloc {
+    if row >= t.seen.len() {
+        let n = row-t.seen.len()+1;
+        if !vec_try_reserve(&mut t.seen,n) { return None; }
+        for i in 0usize..n { vec_push(&mut t.seen,0); }
+    }
+    if t.seen[row] == 0 {
+        if !vec_try_reserve(&mut t.ids,1) { return None; }
+        vec_push(&mut t.ids,row);
+        t.seen[row] = 1;
+    }
+    Some(())
+}
+
+pub fn initial(plan: &Plan) -> Option<Training> uses alloc {
+    let mut t = Training { ids: vec_new(), seen: vec_new(), remaining: plan.probes,
+                           boundary: 0, exhausted: false };
+    if !vec_try_reserve(&mut t.ids,plan.train.len())
+        || !vec_try_reserve(&mut t.seen,plan.train.len()+plan.held.len()) { return None; }
+    for i in 0usize..plan.train.len() { add(&mut t,plan.train[i])?; }
+    Some(t)
+}
+
+pub fn includes(t: &Training, row: usize) -> bool {
+    row < t.seen.len() && t.seen[row] != 0
+}
+
+// Return the one-based observation slot, or zero for an unseen or
+// ineligible input. A cached label need not be part of this attempt.
+fn slot(o: &Oracle, plan: &Plan, x: &[BigInt]) -> usize uses alloc {
+    match lex_oracle::key(&o,&x) {
+        Some(id) => if id < plan.slots.len() { plan.slots[id] } else { 0usize },
+        None => 0usize,
+    }
+}
+
+fn around(plan: &Plan, xs: &[BigInt], row: usize) -> Option<Vec<BigInt>> uses alloc {
+    let d = plan.axes.len();
+    if d == 0 || row >= xs.len()/d { return None; }
+    let mut axes: Vec<Axis> = vec_new();
+    if !vec_try_reserve(&mut axes,d) { return None; }
+    for j in 0usize..d { vec_push(&mut axes,plan.axes[j]); }
+    let points = sampler::stencil(&axes,&xs[row*d..(row+1)*d])?;
+    Some(points)
+}
+
+pub fn neighbors(o: &mut Oracle, p: &Image, plan: &mut Plan, xs: &mut Vec<BigInt>, ys: &mut Vec<BigInt>,
+                 t: &mut Training, row: usize, problem: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    if t.remaining == 0 { return Some(()); }
+    let d = plan.axes.len();
+    let points = around(&plan,&xs,row)?;
+    // The first point is always the training row itself.
+    for i in 1usize..points.len()/d {
+        if t.remaining == 0 { break; }
+        let known = slot(&o,&plan,&points[i*d..(i+1)*d]);
+        if known != 0 && includes(&t,known-1) { continue; }
+        t.remaining -= 1;
+        let id = if known != 0 { known } else {
+            lex_collect::observe(&mut o,&p,&points[i*d..(i+1)*d],&mut plan.slots,
+                                 &mut xs,&mut ys,&mut problem)?
+        };
+        if id != 0 { add(&mut t,id-1)?; }
+    }
+    Some(())
+}
+
+// Spread at most sixteen neighborhoods over the sorted union of failures.
+// Newly appended rows cannot change the indices chosen for this round.
+pub fn stalled(o: &mut Oracle, p: &Image, plan: &mut Plan, xs: &mut Vec<BigInt>, ys: &mut Vec<BigInt>, t: &mut Training,
+               missing: &[u8], problem: &mut Vec<u8>) -> Option<bool> uses alloc,io {
+    let before = t.ids.len();
+    if missing.len() != before { return None; }
+    let mut count = 0usize;
+    for i in 0usize..before { if missing[i] != 0 { count += 1; } }
+    if count == 0 { return Some(false); }
+    let step = (count+15)/16;
+    let mut at = 0usize;
+    for i in 0usize..before {
+        if t.remaining == 0 { break; }
+        if missing[i] == 0 { continue; }
+        if at%step == 0 {
+            let row = t.ids[i];
+            neighbors(&mut o,&p,&mut plan,&mut xs,&mut ys,&mut t,row,&mut problem)?;
+        }
+        at += 1;
+    }
+    Some(t.ids.len() > before)
+}
+
+// Each output probes the same frozen training rows. Probes share a
+// budget and the oracle, but only retained endpoints enter training.
+pub fn boundaries(o: &mut Oracle, p: &Image, plan: &mut Plan, xs: &mut Vec<BigInt>, ys: &mut Vec<BigInt>, t: &mut Training,
+                  d: &Data, rows: &[BigInt], limit: BigInt, nodes: &[Node], terms: &[Term],
+                  winners: &[Candidate], problem: &mut Vec<u8>) -> Option<()> uses alloc,io {
+    if t.remaining == 0 { return Some(()); }
+    let mut x: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut x,d.width) { return None; }
+    for i in 0usize..d.width { vec_push(&mut x,0); }
+    for k in 0usize..winners.len() {
+        let c = winners[k];
+        let budget = if d.types[k] == leval_types::BOOL { 0BigInt } else { limit };
+        let config = Config { family: c.family, range: d.ranges[k], max_error: budget, accurate: false };
+        let mut probe = refine::start(&nodes,&terms,c.root,&rows,d.width,&config,t.remaining)?;
+        let mut readings: Vec<Reading> = vec_new();
+        for j in 0usize..t.remaining+1 {
+            let more = refine::next(&nodes,&terms,&mut probe,&mut readings,&mut x)?;
+            if !more { break; }
+            let id = lex_collect::observe(&mut o,&p,&x,&mut plan.slots,&mut xs,&mut ys,&mut problem)?;
+            let y: Option<BigInt> = if id == 0 { None } else { Some(ys[(id-1)*winners.len()+k]) };
+            refine::answer(&mut probe,&mut readings,y)?;
+        }
+        t.remaining -= probe.queries;
+        t.boundary += probe.queries;
+        t.exhausted = t.exhausted || probe.exhausted;
+        let mut points: Vec<BigInt> = vec_new();
+        let mut values: Vec<BigInt> = vec_new();
+        refine::append(&probe,&readings,&mut points,&mut values)?;
+        for j in 0usize..values.len() {
+            let id = slot(&o,&plan,&points[j*d.width..(j+1)*d.width]);
+            if id == 0 || ys[(id-1)*winners.len()+k] != values[j] { return None; }
+            add(&mut t,id-1)?;
+        }
+    }
+    Some(())
+}

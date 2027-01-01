@@ -34,7 +34,7 @@ For a linked comparison set IMAGE and CORE to matching absolute paths.
 Run from the repository root with the pinned Lean toolchain on PATH.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 formal/native/portable_goals/test.sh
 work=$(mktemp -d)
 for family in scalar guards widths crc-step spans span-transfer padding; do

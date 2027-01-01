@@ -1,0 +1,139 @@
+// Render one result coordinate of a fitted model and its postcondition.
+// The package's checked layout supplies input paths in coordinate order,
+// the actual parameter names (which may differ), and scalar result bounds.
+use domain::Axis;
+use models::Node;
+use models::Term;
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+use cert_text::fill;
+use std::bytes::equal;
+use lex_division::Library;
+use lex_result::Output;
+
+pub struct Arguments {
+    pub parameters: List,
+    pub paths: List,
+    pub types: List,
+}
+
+#[derive(Copy)]
+struct Properties { constant_leaves: bool, natural: bool }
+
+// Inspect only the reachable nodes. An earlier candidate in the same
+// forest can contain a subtraction even if this one is entirely unsigned.
+fn inspect(nodes: &[Node], terms: &[Term], id: usize) -> Option<Properties>
+    decreases id
+{
+    if id >= nodes.len() { return None; }
+    let node = nodes[id];
+    if node.start > node.end || node.end > terms.len() || node.divisor <= 0 { return None; }
+    let mut natural = node.constant >= 0 && node.limit >= 0;
+    for i in node.start..node.end {
+        let term = terms[i];
+        if term.coefficient < 0 { natural = false; }
+    }
+    if node.leaf {
+        return Some(Properties { constant_leaves: node.start == node.end, natural: natural });
+    }
+    if node.below >= id || node.above >= id { return None; }
+    let a = inspect(&nodes,&terms,node.below)?;
+    let b = inspect(&nodes,&terms,node.above)?;
+    Some(Properties { constant_leaves: a.constant_leaves && b.constant_leaves,
+                      natural: natural && a.natural && b.natural })
+}
+
+struct Inputs { expressions: List, flags: List }
+
+fn argument(path: &[u8], ty: &[u8], suffix: &[u8]) -> Vec<u8> uses alloc {
+    if equal(&ty,b"bool") { return fill(b"(if {} { 1{} } else { 0{} })",&path,&suffix,&suffix); }
+    if suffix.len() == 0 { return fill(b"({} as int)",&path,b"",b""); }
+    if equal(&ty,&suffix) { return cert_text::copy(&path); }
+    fill(b"({} as {})",&path,&suffix,b"")
+}
+
+fn inputs(args: &Arguments, suffix: &[u8]) -> Inputs uses alloc {
+    let mut expressions = cert_text::list();
+    let mut flags = cert_text::list();
+    for i in 0usize..entries(&args.paths) {
+        let path = entry(&args.paths,i);
+        let ty = entry(&args.types,i);
+        let x = argument(&path,&ty,&suffix);
+        cert_text::push(&mut expressions,&x);
+        if equal(&ty,b"bool") { cert_text::push(&mut flags,&path); }
+        else { cert_text::push(&mut flags,b""); }
+    }
+    Inputs { expressions: expressions, flags: flags }
+}
+
+fn executable_inputs(args: &Arguments, natural: bool) -> Inputs uses alloc {
+    if natural { return inputs(&args,b"BigUint"); }
+    inputs(&args,b"BigInt")
+}
+
+fn indent(out: &mut Vec<u8>, depth: usize) uses alloc {
+    put(&mut out,b"\n");
+    for i in 0usize..depth { put(&mut out,b"    "); }
+}
+
+fn constant(node: &Node, ty: &[u8], bounds: &Axis, is_spec: bool) -> Option<Vec<u8>> uses alloc {
+    let n = domain::clamp(&bounds,quotient::divide(node.constant,node.divisor));
+    if equal(&ty,b"bool") {
+        let mut word: Vec<u8> = vec_new();
+        if n == 0 { put(&mut word,b"false"); } else { put(&mut word,b"true"); }
+        return Some(word);
+    }
+    if is_spec { return lex_formula::literal(n,b""); }
+    lex_formula::literal(n,&ty)
+}
+
+fn tree(lib: &mut Library, nodes: &[Node], terms: &[Term], id: usize, args: &Inputs,
+        ty: &[u8], bounds: &Axis, mode: Properties, is_spec: bool, depth: usize)
+        -> Option<Vec<u8>> uses alloc
+    decreases id
+{
+    let node = nodes[id];
+    if node.leaf {
+        if mode.constant_leaves { return constant(&node,&ty,&bounds,is_spec); }
+        return lex_division::formula(&mut lib,&node,&terms,&args.expressions,is_spec,mode.natural);
+    }
+    let mut reverse = false;
+    let condition = lex_formula::condition(&node,&terms,&args.expressions,&args.flags,&mut reverse)?;
+    // Allocate helper names in the same order even for a Boolean cut,
+    // where a true guard selects the upper branch.
+    let below = tree(&mut lib,&nodes,&terms,node.below,&args,&ty,&bounds,mode,is_spec,depth+1)?;
+    let above = tree(&mut lib,&nodes,&terms,node.above,&args,&ty,&bounds,mode,is_spec,depth+1)?;
+    let mut out = fill(b"if {} {",&condition,b"",b"");
+    indent(&mut out,depth+1);
+    if reverse { put(&mut out,&above); } else { put(&mut out,&below); }
+    indent(&mut out,depth);
+    put(&mut out,b"} else {");
+    indent(&mut out,depth+1);
+    if reverse { put(&mut out,&below); } else { put(&mut out,&above); }
+    indent(&mut out,depth);
+    put(&mut out,b"}");
+    Some(out)
+}
+
+pub fn output(lib: &mut Library, nodes: &[Node], terms: &[Term], root: usize,
+              args: &Arguments, ty: &[u8], bounds: &Axis) -> Option<Output> uses alloc {
+    let mut mode = inspect(&nodes,&terms,root)?;
+    if entries(&args.paths) != entries(&args.types) || sampler::is_empty(&bounds) { return None; }
+    mode.natural = mode.natural && !mode.constant_leaves && equal(&ty,b"BigUint");
+    for i in 0usize..entries(&args.types) {
+        let name = entry(&args.types,i);
+        if name.len() == 0 || cert_text::compare_entry(&args.paths,i,b"") == 0 { return None; }
+        if name[0] != 117 && !equal(&name,b"BigUint") && !equal(&name,b"bool") { mode.natural = false; }
+    }
+    let direct = mode.constant_leaves || mode.natural;
+    let executable = executable_inputs(&args,mode.natural);
+    let logical = inputs(&args,b"");
+    let body = tree(&mut lib,&nodes,&terms,root,&executable,&ty,&bounds,mode,false,1)?;
+    let depth = if direct { 2usize } else { 3usize };
+    let predicate = tree(&mut lib,&nodes,&terms,root,&logical,&ty,&bounds,mode,true,depth)?;
+    let node = nodes[root];
+    let code = lex_result::finish(&body,&predicate,&ty,&bounds,!node.leaf,direct,&args.parameters);
+    Some(code)
+}

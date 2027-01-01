@@ -18,7 +18,7 @@ else:
     from check import ordered_ids_and_classes
 from libraries import checkout
 from libraries.studies.configuration.controls import edit, outcomes
-from libraries.studies.qualification import isolated_env, require
+from libraries.studies.qualification import isolated_env, private_compiler, require
 from report import inventory, read
 
 HERE = Path(__file__).resolve().parent
@@ -96,7 +96,7 @@ def main():
     inputs.add_argument("--seed", type=Path, help="Makoto seed to regenerate the independent reference vectors")
     inputs.add_argument("--vectors", type=Path, help="directory with previously generated reference.txt")
     parser.add_argument("--controls", action="store_true", help="also check proof coverage and reject altered streams")
-    parser.add_argument("--kamotsu", type=Path, default=HERE.parents[3] / "target/release/kamotsu")
+    parser.add_argument("--kamotsu", type=Path, default=HERE.parents[3] / "target/makoto/bin/kamotsu")
     args = parser.parse_args()
     external = None
     if args.seed:
@@ -127,9 +127,7 @@ def main():
             # TREE binds the exact source bytes, including LF on Windows.
             (package / "Kamotsu.toml").write_bytes(MANIFEST.encode())
             (package / "src/main.mkt").write_bytes(b"fn main() uses time { let now = os_steady_ms(); }\n")
-            tool = work / "kamotsu"
-            shutil.copy2(args.kamotsu, tool)
-            tool.chmod(0o555)
+            tool = private_compiler(args.kamotsu, work)
             controls(tool, work, env)
 
 

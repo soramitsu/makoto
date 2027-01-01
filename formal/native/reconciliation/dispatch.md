@@ -151,7 +151,7 @@ With Kamotsu built from this checkout, run the [Sail reader](dispatch_clauses/RE
 regressions before the full packet checks.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh formal/native/reconciliation/dispatch_clauses/test.sh
 sh formal/native/reconciliation/dispatch_decode/test.sh
 sh formal/native/reconciliation/dispatch_tables/test.sh

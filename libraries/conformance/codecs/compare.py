@@ -68,7 +68,7 @@ def main() -> None:
 
     if args.kamotsu is None and args.backend is None:
         return
-    kamotsu = (args.kamotsu or ROOT / "target/debug/kamotsu").resolve()
+    kamotsu = (args.kamotsu or ROOT / "target/makoto/bin/kamotsu").resolve()
     backend = args.backend or "both"
     if backend in ("both", "interpreter"):
         compare("Interpreter", [kamotsu, "run"], reference)

@@ -141,7 +141,7 @@ const MICROSECONDS: [u8; 4] = [32u8,194,181,115];
 // The name of a generic item without the arguments of its instance. The
 // module or a receiver can have other separators, and an argument can itself
 // be generic. Zero for another item.
-fn template(item: &[u8]) -> usize {
+pub fn template(item: &[u8]) -> usize {
     if item.len() == 0 || item[item.len()-1] != 62 { return 0; }
     let mut depth = 0usize;
     let mut i = item.len()-1;
@@ -282,20 +282,39 @@ fn class_of(id: &[u8]) -> Vec<u8> uses alloc {
     copy(&id[from..end-1])
 }
 
-// The profile and the translation that accepted evidence names.
-fn rule(b: &cert_evidence::Bundle, digest: &[u8], out: &mut Vec<u8>) -> Vec<u8> uses alloc {
-    let i = match cert_evidence::find(&b,&digest) { Some(found) => found, None => { return vec_new(); }, };
+// What accepted evidence names. `count` is the member test_reduction of the
+// receipt for a closed test, and NONE in other evidence.
+struct Rule { e: Doc, root: usize, count: usize }
+
+fn rule(b: &cert_evidence::Bundle, digest: &[u8]) -> Rule uses alloc {
+    let e = cert_value::new();
+    let mut found = Rule { e: e, root: NONE, count: NONE };
+    let i = match cert_evidence::find(&b,&digest) { Some(at) => at, None => { return found; }, };
     let object = cert_evidence::object(&b,i);
-    let mut e = cert_value::new();
     let mut problem: Vec<u8> = vec_new();
-    let root = cert_json::parse(&object,&mut e,&mut problem);
-    if root == NONE { return vec_new(); }
-    let name = text(&e,find(&e,root,b"profile"));
-    put(&mut out,&name);
-    text(&e,find(&e,root,b"translation"))
+    found.root = cert_json::parse(&object,&mut found.e,&mut problem);
+    if found.root != NONE { found.count = find(&found.e,found.root,b"test_reduction"); }
+    found
 }
 
-struct Answer { g: Doc, goals: usize, q: Doc, outcomes: usize, b: cert_evidence::Bundle, spent: Vec<u8> }
+fn named(u: &Rule, name: &[u8]) -> Vec<u8> uses alloc {
+    if u.root == NONE { return vec_new(); }
+    text(&u.e,find(&u.e,u.root,&name))
+}
+
+// The size of the run that proves the goal of a closed test.
+fn put_reduction(d: &mut Doc, row: usize, u: &Rule) uses alloc {
+    if u.count == NONE { return; }
+    let steps = cert_value::value(&u.e,find(&u.e,u.count,b"steps"));
+    let visits = cert_value::value(&u.e,find(&u.e,u.count,b"visits"));
+    let own = cert_value::put_table(&mut d,row,b"test_reduction");
+    cert_value::put_integer(&mut d,own,b"steps",steps);
+    cert_value::put_integer(&mut d,own,b"visits",visits);
+}
+
+// `m` is the proof report. It has the digest of the modular goal beside that
+// of the goal of a closed test.
+struct Answer { g: Doc, goals: usize, q: Doc, outcomes: usize, m: Doc, report: usize, b: cert_evidence::Bundle, spent: Vec<u8> }
 
 fn details(a: &Answer, t: &mut Items, d: &mut Doc, table: usize) -> usize uses alloc {
     let list = cert_value::array(&mut d);
@@ -304,6 +323,7 @@ fn details(a: &Answer, t: &mut Items, d: &mut Doc, table: usize) -> usize uses a
     let mut proved = 0usize;
     let mut n = first(&a.g,find(&a.g,a.goals,b"obligations"));
     let mut o = first(&a.q,a.outcomes);
+    let mut m = first(&a.m,find(&a.m,a.report,b"obligations"));
     let mut line = 0usize;
     while n != NONE && o != NONE {
         let id = text(&a.g,find(&a.g,n,b"id"));
@@ -312,12 +332,15 @@ fn details(a: &Answer, t: &mut Items, d: &mut Doc, table: usize) -> usize uses a
         line += 1;
         let mut shape: Vec<u8> = vec_new();
         let evidence = text(&a.q,find(&a.q,o,b"evidence"));
+        let used = rule(&a.b,&evidence);
         let mut way: Vec<u8> = vec_new();
         let mut why: Vec<u8> = vec_new();
         if evidence.len() > 0 {
             proved += 1;
-            let named = rule(&a.b,&evidence,&mut shape);
-            put(&mut way,&named);
+            let name = named(&used,b"profile");
+            put(&mut shape,&name);
+            let translation = named(&used,b"translation");
+            put(&mut way,&translation);
             counted(&mut d,kinds,&way);
         } else {
             let said = text(&a.q,find(&a.q,o,b"message"));
@@ -334,12 +357,18 @@ fn details(a: &Answer, t: &mut Items, d: &mut Doc, table: usize) -> usize uses a
         put_optional(&mut d,row,b"evidence_profile",&shape);
         cert_value::put_text(&mut d,row,b"goal_digest",&goal);
         cert_value::put_text(&mut d,row,b"id",&id);
+        if m != NONE && cert_value::text_is(&a.m,find(&a.m,m,b"id"),&id) {
+            let modular = text(&a.m,find(&a.m,m,b"modular_goal_digest"));
+            if modular.len() > 0 { cert_value::put_text(&mut d,row,b"modular_goal_digest",&modular); }
+        }
         put_optional(&mut d,row,b"open_reason",&why);
         cert_value::put_flag(&mut d,row,b"replayed",way.len() > 0);
+        put_reduction(&mut d,row,&used);
         put_optional(&mut d,row,b"translation",&way);
         cert_value::push(&mut d,list,row);
         n = next(&a.g,n);
         o = next(&a.q,o);
+        if m != NONE { m = next(&a.m,m); }
     }
     cert_value::member(&mut d,table,b"obligations",list);
     src_strict::sort_names(&mut d,reasons);
@@ -384,13 +413,16 @@ fn answered(r: &mut Reporter, p: &Package, dir: &[u8], carried: &Object) -> Opti
     if code != 0 { return None; }
     let g = cert_value::new();
     let q = cert_value::new();
+    let m = cert_value::new();
     let b = cert_evidence::bundle();
     let spent = left(&dir,b"proofs/uses");
-    let mut a = Answer { g: g, goals: NONE, q: q, outcomes: NONE, b: b, spent: spent };
+    let mut a = Answer { g: g, goals: NONE, q: q, outcomes: NONE, m: m, report: NONE, b: b, spent: spent };
     a.goals = dr_prove::read(&mut r,&dir,b"proofs/goals.json",&mut a.g);
     if a.goals == NONE { return None; }
     a.outcomes = dr_prove::read(&mut r,&dir,b"proofs/outcomes.json",&mut a.q);
     if a.outcomes == NONE { return None; }
+    a.report = dr_prove::read(&mut r,&dir,b"proofs/report.json",&mut a.m);
+    if a.report == NONE { return None; }
     let folder = src_object::below(&dir,b"proofs/evidence");
     let mut list = diag::diagnostics();
     let good = cert_evidence::read(&folder,&mut a.b,&mut list);
@@ -403,7 +435,8 @@ fn measured(r: &mut Reporter, p: &Package, dir: &[u8], path: &[u8], carried: &Ob
     let mut items = instances(&p);
     let mut d = cert_value::new();
     let t = cert_value::table(&mut d);
-    let name = profile(&p);
+    // The search is that of the native checker, even if the lock names Lean.
+    let name = rel_profile::name(&p.k,p.table,rel_profile::LINEAR,p.i.closed);
     let base = replay_base(&p,&a,&name,&carried);
     let proved = details(&a,&mut items,&mut d,t);
     let total = cert_value::size(&a.g,find(&a.g,a.goals,b"obligations"));
@@ -425,7 +458,7 @@ fn measured(r: &mut Reporter, p: &Package, dir: &[u8], path: &[u8], carried: &Ob
         put(&mut bytes,b"\n");
         let rc = host::publish(&path,&bytes);
         if rc < 0 {
-            let why = host::message(rc);
+            let why = cmd_report::unwritten(rc);
             let words = fill(b"could not write {}: {}",&path,&why,b"");
             cmd_report::refuse(&mut r,b"K0002",&words);
             return FAILURE;

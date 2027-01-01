@@ -84,7 +84,12 @@ if [ -n "$package" ]; then
     fi
     production_makotoc
     core=$work/program.core
-    "$MAKOTOC" emit-core --std "$root/std" "$package" > "$core"
+    # The front end alone reads the standard library from a directory. The
+    # makotoc of a distribution contains it and has no such option.
+    case $("$MAKOTOC" --help 2>&1 || :) in
+        *--std*) "$MAKOTOC" emit-core --std "$root/std" "$package" > "$core" ;;
+        *) "$MAKOTOC" emit-core "$package" > "$core" ;;
+    esac
 fi
 if [ "$what" != printer ]; then
     case $language in 1|2) ;; *) echo "observe.sh: unknown language version of ${package:-$core}" >&2; exit 1 ;; esac

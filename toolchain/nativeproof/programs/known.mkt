@@ -1,0 +1,56 @@
+struct Ctx { state: [u8; 2], n: u64 }
+spec fn start() -> Ctx { Ctx { state: [1u8, 2u8], n: 0 } }
+spec fn other() -> Ctx { Ctx { state: [3u8, 4u8], n: 0 } }
+spec fn mixed(c: Ctx, k: int) -> [u8; 4]
+    decreases k
+{
+    if k <= 0 { [0u8; 4].update(0, c.state[0]) } else { mixed(c, k - 1).update(1, c.state[1]) }
+}
+spec fn added(c: Ctx, k: u64) -> Ctx { Ctx { state: c.state, n: c.n +% k } }
+spec fn done(c: Ctx) -> [u8; 4] { mixed(c, c.n as int) }
+fn new() -> Ctx
+    ensures result == start()
+{
+    Ctx { state: [1u8, 2u8], n: 0 }
+}
+fn add(c: &mut Ctx, k: u64)
+    ensures c == added(old(c), k)
+{
+    c.n = c.n +% k;
+}
+fn seal(c: &Ctx) -> [u8; 4]
+    ensures result == done(c)
+{
+    let mut out = [0u8; 4];
+    out[0] = c.state[0];
+    let mut i: u64 = 0;
+    while i < c.n
+        invariant i <= c.n
+        invariant out == mixed(c, i as int)
+        decreases c.n - i
+    {
+        out[1] = c.state[1];
+        i += 1;
+    }
+    out
+}
+fn short(k: u64) -> [u8; 3]
+    ensures result == done(added(other(), k)).subrange(0, 3)
+{
+    let mut c = new();
+    c.state = [3u8, 4u8];
+    add(&mut c, k);
+    let full = seal(&c);
+    let mut out = [0u8; 3];
+    let mut i: usize = 0;
+    while i < 3
+        invariant i <= 3
+        invariant out.subrange(0, i as int) == full.subrange(0, i as int)
+        decreases 3 - i
+    {
+        out[i] = full[i];
+        i += 1;
+    }
+    out
+}
+fn main() {}

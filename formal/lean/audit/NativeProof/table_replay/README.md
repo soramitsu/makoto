@@ -1,6 +1,6 @@
 # Linked table observations
 
-The linked store audit calls the independent Rust and C observers, then runs
+The linked store audit runs the interpreter and the compiled C program, then
 this Makoto reader to generate the inputs for `TableReplay`, `TableCapture`
 and `DemoTable`. The [demo projection](../demo_projection/README.md) supplies
 the caller and display branches. Lean and leanchecker check the declarations in the same
@@ -33,7 +33,7 @@ Both cleanup paths must agree on the omitted lines of `mk_heap_free`.
 The ordinary and sanitized commands run the search, dispatch and
 destruction harnesses and compare their complete replies.
 
-The linked store driver passes a prepared Lean directory and Rust
+The linked store driver passes a prepared Lean directory and the execution
 observer to `table_c.sh --history DIR --observer PATH`. This runs the
 direct calls, the same compiled controls, three ABI checks and the
 descriptor and payload replays in dependency order. It retains the

@@ -15,12 +15,12 @@ case "${1:-}" in
     *) usage >&2; exit 2 ;;
 esac
 . "$data/build.sh"
-cp "$compiler" "$work/kamotsu"
-compiler=$work/kamotsu
+. "$here/production/tools.sh"
+compiler=$(production_frozen_compiler "$compiler")
 help=$("$compiler" --help 2>&1)
 flags=()
 if [[ $help =~ [[:space:]]--unreviewed[[:space:]] ]]; then flags+=(--unreviewed); fi
-codes=$root/crates/kamotsu/src/codes.rs
+codes=$here/assumption_cases/codes.tsv
 invoke() {
     local want=$1 status=0
     shift

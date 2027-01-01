@@ -131,9 +131,15 @@ fn outcome(x: &mut Exec, p: &image::Image, f: u64, row: &[u64], out: &mut Vec<u8
         let done = int_run::call(&mut x,&p,frame,true);
     }
     if frame == 0 || x.stop == int_state::INTERNAL || x.stop == int_state::INCONCLUSIVE || x.conformance.len() > 0 {
+        // An error of the interpreter leaves no run, so it comes before a rule
+        // of Core that the run has broken. `prepare` has written its own text.
         if frame != 0 {
-            if x.conformance.len() > 0 { int_heap::put_text(&x.h,x.conformance[int_state::R_REASON],&mut said); }
-            else { put_text(&mut said,&x.stop_text); }
+            if x.stop == int_state::INTERNAL {
+                put_text(&mut said,b"internal interpreter error: ");
+                put_text(&mut said,&x.stop_text);
+            } else if x.conformance.len() > 0 {
+                int_heap::put_text(&x.h,x.conformance[int_state::R_REASON],&mut said);
+            } else { put_text(&mut said,&x.stop_text); }
         }
         put_text(&mut out,b"[\"internal\",");
         quoted(&mut out,&said);
@@ -190,6 +196,9 @@ pub fn add(t: &mut Batch, first: usize, depth: u64, row: usize) -> Option<()> us
     put(&mut t.groups,last as u64);
     put(&mut t.groups,0);
     put(&mut t.groups,text as u64);
+    // The ends of its two texts are not known yet.
+    put(&mut t.groups,0);
+    put(&mut t.groups,0);
     // One function, while the others keep only their signatures.
     let mut out: Vec<u8> = vec_new();
     let mut starts: Vec<u64> = vec_new();
@@ -202,7 +211,7 @@ pub fn add(t: &mut Batch, first: usize, depth: u64, row: usize) -> Option<()> us
     put_text(&mut out,b"]");
     put_text(&mut t.text,&out);
     let parts = t.text.len();
-    put(&mut t.groups,parts as u64);
+    t.groups[GROUP*g+G_PARTS] = parts as u64;
     let q = assemble(&t,g,0,EVERY,&mut starts)?;
     let mut seen: Vec<u8> = vec_new();
     if accepted_by(&q.p,&mut seen) {
@@ -224,7 +233,7 @@ pub fn add(t: &mut Batch, first: usize, depth: u64, row: usize) -> Option<()> us
     }
     put_text(&mut t.text,&seen);
     let all = t.text.len();
-    put(&mut t.groups,all as u64);
+    t.groups[GROUP*g+G_SEEN] = all as u64;
     Some(())
 }
 

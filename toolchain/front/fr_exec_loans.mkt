@@ -95,19 +95,32 @@ fn conflict(e: &Env, b: &Body, i: usize, j: usize) -> bool {
 // exclude every other access. In 0.2 only overlapping paths count. `ghosts`
 // has triples: first access, end and the parameter of a ghost argument.
 pub fn check_loans(e: &mut Env, b: &Body, start: usize, place: Span, ghosts: &[usize]) -> bool uses alloc {
+    // Reads, shared loans and ghost arguments can coexist. Only a write,
+    // move or exclusive loan can conflict with a shared or ghost access.
+    let end = fr_body::log_len(&b);
+    let mut first = start;
+    while first < end {
+        let k = fr_body::log_kind(&b, first);
+        if k != fr_body::ACC_READ && k != fr_body::ACC_SHARED && k != fr_body::ACC_GHOST { break; }
+        first += 1;
+    }
+    if first >= end { return true; }
+
     let mut reported: Vec<u64> = vec_new();
-    let mut i = start;
-    while i < fr_body::log_len(&b) {
+    for i in start..end {
+        let what = fr_body::log_kind(&b, i);
+        if what == fr_body::ACC_READ || what == fr_body::ACC_WRITE { continue; }
         let root = fr_body::log_root(&b, i);
-        let mut j = start;
-        while j < fr_body::log_len(&b) {
-            if conflict(&e, &b, i, j) && !contains(&reported, root) {
+        if contains(&reported, root) { continue; }
+        // Moves and exclusive loans must still see earlier reads.
+        let from = if what == fr_body::ACC_SHARED || what == fr_body::ACC_GHOST { first } else { start };
+        for j in from..end {
+            if conflict(&e, &b, i, j) {
                 word(&mut reported, root);
                 report(&mut e, &b, i, j, place, &ghosts);
+                break;
             }
-            j += 1;
         }
-        i += 1;
     }
     reported.len() == 0
 }
@@ -145,6 +158,29 @@ fn report(e: &mut Env, b: &Body, i: usize, j: usize, place: Span, ghosts: &[usiz
     put(&mut words, b" here");
     fr_state::label(&mut e, fr_body::log_place(&b, j), &words);
     fr_state::label(&mut e, place, b"in this call");
+}
+
+#[test]
+fn late_move_and_write_keep_the_first_conflict_per_root() uses alloc {
+    let mut e = match fr_state::env(true) { Some(env) => env, None => { assert false; return; }, };
+    let mut b = fr_body::body(fr_state::ctx(0, 0), fr_body::KIND_FN);
+    let call = diag::span(0, 0, 10);
+    let x = fr_body::temp(&mut b, 0, call);
+    let y = fr_body::temp(&mut b, 0, call);
+    let ghosts: Vec<usize> = vec_new();
+    fr_body::access(&mut b, x, fr_body::ACC_MUT, call);
+    let start = fr_body::log_len(&b);
+    // An array of copies of x, followed by two shared accesses of y.
+    for i in 0usize..4096 { fr_body::access(&mut b, x, fr_body::ACC_READ, diag::span(0, 1, 2)); }
+    fr_body::access(&mut b, y, fr_body::ACC_GHOST, diag::span(0, 3, 4));
+    fr_body::access(&mut b, y, fr_body::ACC_SHARED, diag::span(0, 5, 6));
+    assert check_loans(&mut e, &b, start, call, &ghosts);
+    fr_body::access(&mut b, x, fr_body::ACC_MOVE, diag::span(0, 7, 8));
+    fr_body::access(&mut b, y, fr_body::ACC_WRITE, diag::span(0, 9, 10));
+    assert !check_loans(&mut e, &b, start, call, &ghosts);
+    assert diag::count(&e.diags) == 2;
+    assert diag::place(&e.diags, 0).lo == 3;
+    assert diag::place(&e.diags, 1).lo == 7;
 }
 
 // ---- Constants as arguments ------------------------------------------------

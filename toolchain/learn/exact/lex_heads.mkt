@@ -1,0 +1,126 @@
+// The report preserves arbitrary-precision numbers as decimal strings.
+// Only exponents and the measured code size are JSON integers.
+use cert_value::Doc;
+use cert_value::put_text;
+use leval_table::Examples;
+use models::Node;
+use models::Term;
+use search::Candidate;
+
+fn decimal(d: &mut Doc, parent: usize, key: &[u8], value: BigInt) -> Option<()> uses alloc {
+    let text = lex_formula::literal(value,b"")?;
+    put_text(&mut d,parent,&key,&text);
+    Some(())
+}
+
+fn formula(d: &mut Doc, width: usize, node: &Node, terms: &[Term]) -> Option<usize> uses alloc {
+    if node.divisor <= 0 { return None; }
+    let out = cert_value::table(&mut d);
+    decimal(&mut d,out,b"constant",node.constant)?;
+    decimal(&mut d,out,b"divisor",node.divisor)?;
+    let all = cert_value::put_array(&mut d,out,b"terms");
+    for i in node.start..node.end {
+        let term = terms[i];
+        let mut power = term.power;
+        if power == 0 || term.coefficient == 0 { return None; }
+        let item = cert_value::table(&mut d);
+        decimal(&mut d,item,b"coefficient",term.coefficient)?;
+        let powers = cert_value::put_array(&mut d,item,b"exponents");
+        for j in 0usize..width {
+            let exponent = cert_value::integer(&mut d,(power & 15) as i64);
+            cert_value::push(&mut d,powers,exponent);
+            power >>= 4;
+        }
+        if power != 0 { return None; }
+        cert_value::push(&mut d,all,item);
+    }
+    Some(out)
+}
+
+// Cuts store only nonzero linear terms, in input order. Restore all
+// omitted axes and reject any term that does not name one such axis.
+fn cut(d: &mut Doc, width: usize, node: &Node, terms: &[Term]) -> Option<usize> uses alloc {
+    if node.start == node.end || node.low >= node.limit || node.limit > node.high { return None; }
+    let out = cert_value::table(&mut d);
+    decimal(&mut d,out,b"largest_below",node.low)?;
+    decimal(&mut d,out,b"limit",node.limit)?;
+    decimal(&mut d,out,b"smallest_above",node.high)?;
+    let weights = cert_value::put_array(&mut d,out,b"weights");
+    let mut i = node.start;
+    for j in 0usize..width {
+        if i < node.end {
+            let term = terms[i];
+            if term.power == (1u64 << ((4*j) as u32)) {
+                if term.coefficient == 0 { return None; }
+                let text = lex_formula::literal(term.coefficient,b"")?;
+                cert_value::push_text(&mut d,weights,&text);
+                i += 1;
+                continue;
+            }
+        }
+        cert_value::push_text(&mut d,weights,b"0");
+    }
+    if i != node.end { return None; }
+    Some(out)
+}
+
+fn model(d: &mut Doc, width: usize, nodes: &[Node], terms: &[Term], id: usize,
+         remaining: &mut usize) -> Option<usize> uses alloc
+    decreases id
+{
+    if id >= nodes.len() || remaining == 0 { return None; }
+    remaining -= 1;
+    let node = nodes[id];
+    if node.start > node.end || node.end > terms.len() { return None; }
+    if node.leaf { return formula(&mut d,width,&node,&terms); }
+    if node.below >= id || node.above >= id { return None; }
+    let decision = cut(&mut d,width,&node,&terms)?;
+    let below = model(&mut d,width,&nodes,&terms,node.below,&mut remaining)?;
+    let above = model(&mut d,width,&nodes,&terms,node.above,&mut remaining)?;
+    let out = cert_value::table(&mut d);
+    cert_value::member(&mut d,out,b"above",above);
+    cert_value::member(&mut d,out,b"below",below);
+    cert_value::member(&mut d,out,b"cut",decision);
+    Some(out)
+}
+
+// Attach the array only after every selected coordinate has rendered.
+pub fn add(d: &mut Doc, root: usize, e: &Examples, nodes: &[Node], terms: &[Term],
+           choices: &[Candidate]) -> Option<()> uses alloc {
+    if root >= cert_value::count(&d) || cert_value::kind(&d,root) != cert_value::TABLE
+        || cert_value::find(&d,root,b"models") != cert_value::NONE { return None; }
+    if e.width == 0 || e.width > leval_table::MAX_INPUTS || e.width != e.inputs.len()
+        || e.outputs == 0 || e.outputs > leval_table::MAX_OUTPUTS
+        || e.outputs != choices.len() { return None; }
+    let ty = leval_types::name(e.output);
+    if e.output == leval_types::NONE || leval_types::named(&ty) != e.output { return None; }
+    let heads = cert_value::array(&mut d);
+    for i in 0usize..choices.len() {
+        let c = choices[i];
+        let score = c.score;
+        if c.family > options::TABLE || c.size > (i64::MAX as usize) || score.max_error < 0 {
+            return None;
+        }
+        // A table has at most 64 leaves. Count expanded nodes, including
+        // repeated subtrees, to bound even an invalid shared forest.
+        let mut remaining = 127usize;
+        let description = model(&mut d,e.width,&nodes,&terms,c.root,&mut remaining)?;
+        let family = lex_miss::family_name(c.family);
+        let mut path = cert_text::copy(b"result");
+        if e.outputs > 1 {
+            cert_text::put(&mut path,b"[");
+            cert_text::number(&mut path,i as u64);
+            cert_text::put(&mut path,b"]");
+        }
+        let head = cert_value::table(&mut d);
+        put_text(&mut d,head,b"family",&family);
+        cert_value::member(&mut d,head,b"formula",description);
+        decimal(&mut d,head,b"max_error",score.max_error)?;
+        put_text(&mut d,head,b"output",&path);
+        cert_value::put_integer(&mut d,head,b"size",c.size as i64);
+        put_text(&mut d,head,b"type",&ty);
+        cert_value::push(&mut d,heads,head);
+    }
+    cert_value::member(&mut d,root,b"models",heads);
+    Some(())
+}

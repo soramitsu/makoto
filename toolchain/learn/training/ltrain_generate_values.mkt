@@ -1,0 +1,131 @@
+// A guard and the corresponding example must refer to the same coordinates.
+// Walk the checked type once, keeping each scalar path and the source between
+// successive scalar literals. The input and output lists use fitting order.
+use cert_text::List;
+use cert_text::byte;
+use cert_text::put;
+use image::Image;
+use image::get;
+use image::item;
+use image::payload;
+use image::tag;
+
+pub struct Form {
+    pub paths: List,
+    prefixes: List,
+    tail: Vec<u8>,
+}
+
+pub struct Layout {
+    pub inputs: Form,
+    pub outputs: Form,
+}
+
+fn form() -> Form uses alloc {
+    Form { paths: cert_text::list(), prefixes: cert_text::list(), tail: vec_new() }
+}
+
+// The fit has already checked the field types, modes and nesting. Check its
+// correspondence to this teacher before accessing any row or label.
+fn record(p: &Image, ty: u64, module: u64, path: &[u8], types: &[u64], out: &mut Form, left: usize)
+        -> bool uses alloc decreases left {
+    let i = cert_text::entries(&out.paths);
+    if i >= types.len() || left == 0 { return false; }
+    let k = tag(&p,ty);
+    if k == core_ids::TY_BOOL || k == core_ids::TY_INT {
+        let code = if k == core_ids::TY_BOOL { leval_types::BOOL } else { payload(&p,ty) };
+        if types[i] != code { return false; }
+        cert_text::push(&mut out.paths,&path);
+        cert_text::push(&mut out.prefixes,&out.tail);
+        cert_text::reset(&mut out.tail,b"");
+        return true;
+    }
+    if k == core_ids::TY_ARRAY {
+        let count = core_types::ty_ordinal(&p,ty);
+        if count == 0 || count > (types.len()-i) as u64 { return false; }
+        byte(&mut out.tail,91);
+        for j in 0u64..count {
+            if j != 0 { put(&mut out.tail,b", "); }
+            let mut child = cert_text::copy(&path);
+            byte(&mut child,91);
+            cert_text::number(&mut child,j);
+            byte(&mut child,93);
+            if !record(&p,core_types::ty_child(&p,ty),module,&child,&types,&mut out,left-1) { return false; }
+        }
+        byte(&mut out.tail,93);
+        return true;
+    }
+    if k != core_ids::TY_STRUCT { return false; }
+    let id = payload(&p,ty);
+    let name = core_types::type_name(&p,id);
+    if get(&p,name,core_ids::QNAME_MODULE) == module {
+        core_types::put_text(&p,get(&p,name,core_ids::QNAME_NAME),&mut out.tail);
+    } else { core_types::put_name(&p,name,&mut out.tail); }
+    put(&mut out.tail,b" { ");
+    let fields = int_types::struct_fields(&p,id);
+    if image::len(&p,fields) == 0 { return false; }
+    for j in 0usize..image::len(&p,fields) {
+        if j != 0 { put(&mut out.tail,b", "); }
+        let field = get(&p,item(&p,fields,j),core_ids::FIELDDEF_NAME);
+        core_types::put_text(&p,field,&mut out.tail);
+        put(&mut out.tail,b": ");
+        let mut child = cert_text::copy(&path);
+        byte(&mut child,46);
+        core_types::put_text(&p,field,&mut child);
+        if !record(&p,int_types::field_type(&p,fields,j),module,&child,&types,&mut out,left-1) { return false; }
+    }
+    put(&mut out.tail,b" }");
+    true
+}
+
+pub fn layout(p: &Image, teacher: usize, names: &List, shape: &lnum_shape::Shape)
+        -> Option<Layout> uses alloc {
+    let functions = get(&p,p.root,core_ids::PROGRAM_FNS);
+    if teacher >= image::len(&p,functions) || cert_text::entries(&names) != lmin_shape::arity(&p,teacher) {
+        return None;
+    }
+    let f = item(&p,functions,teacher);
+    let module = get(&p,get(&p,f,core_ids::FUNC_NAME),core_ids::QNAME_MODULE);
+    let mut a = form();
+    let mut b = form();
+    for i in 0usize..cert_text::entries(&names) {
+        if i != 0 { put(&mut a.tail,b", "); }
+        let name = cert_text::entry(&names,i);
+        if !record(&p,lmin_shape::parameter(&p,teacher,i),module,&name,&shape.inputs,&mut a,33) { return None; }
+    }
+    if !record(&p,lmin_shape::output(&p,teacher),module,b"result",&shape.outputs,&mut b,33) { return None; }
+    if cert_text::entries(&a.paths) != shape.inputs.len() || cert_text::entries(&b.paths) != shape.outputs.len() {
+        return None;
+    }
+    let layout = Layout { inputs: a, outputs: b };
+    Some(layout)
+}
+
+pub fn guard(inputs: &Form, types: &[u64], row: &[u64]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..types.len() {
+        if i != 0 { put(&mut out,b" && "); }
+        let path = cert_text::entry(&inputs.paths,i);
+        if types[i] == leval_types::BOOL && row[i] == 0 { byte(&mut out,33); }
+        put(&mut out,&path);
+        if types[i] != leval_types::BOOL {
+            put(&mut out,b" == ");
+            cert_text::signed(&mut out,model::signed(row[i]));
+        }
+    }
+    out
+}
+
+pub fn literal(form: &Form, types: &[u64], row: &[u64], out: &mut Vec<u8>) uses alloc {
+    for i in 0usize..types.len() {
+        let before = cert_text::entry(&form.prefixes,i);
+        put(&mut out,&before);
+        if types[i] == leval_types::BOOL {
+            if row[i] == 0 { put(&mut out,b"false"); } else { put(&mut out,b"true"); }
+        } else {
+            cert_text::signed(&mut out,model::signed(row[i]));
+            core_types::int_name(types[i],&mut out);
+        }
+    }
+    put(&mut out,&form.tail);
+}

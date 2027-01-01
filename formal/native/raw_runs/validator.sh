@@ -1,33 +1,21 @@
 #!/bin/sh
-# Generate the earlier scalar programs and the independent validator batches.
+# Judge the earlier programs and the generated ones, and run those that the
+# validator accepts. Five changes of the validator accept too much.
 set -eu
-source=$1 assets=$2 bin=$3 work=$4
-tree=$work/source
-mkdir "$tree" "$work/changed" "$work/scratch"
-cp "$source"/Cargo.toml "$source"/Cargo.lock "$tree/"
-cp -R "$source/crates" "$source/std" "$tree/"
-examples=$tree/crates/makoto-interp/examples
-mkdir -p "$examples"
-s1=$source/formal/lean/audit/S1
-cp "$s1/data_full.rs" "$s1/data_static.rs" "$examples/"
-export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$tree/target"
-run() {
-    name=$1
-    shift
-    mkdir "$1"
-    (cd "$tree" && cargo run -q --locked --offline -j2 -p makoto-interp --example "$name" -- "$@")
-}
-run data_full "$work/earlier"
-run data_static "$work/generated"
-file=crates/makoto-validate/src/validate.rs
+root=$1 assets=$2 observers=$3 bin=$4 work=$5
+own=$root/formal/native/raw_runs/observe
+mkdir "$work/changed" "$work/scratch" "$work/earlier" "$work/generated"
+"$observers/runs" full "$own/full.txt" "$work/earlier"
+"$observers/runs" static "$own/static.txt" "$work/generated"
 while read -r label cases; do
     output=$work/scratch/$label
     selected=$work/changed/$label
-    "$bin" "$source/$file" rust-edit "$assets/static.controls.json" "$label" >"$tree/$file"
-    if [ "$label" = SpelledPaths ]; then run data_static "$output" </dev/null
-    else run data_static "$output" directed </dev/null; fi
-    cp "$source/$file" "$tree/$file"
-    mkdir "$selected"
+    mkdir "$output" "$selected"
+    if [ "$label" = SpelledPaths ]; then
+        "$observers/changed" --change "$label" static "$own/static.txt" "$output" </dev/null
+    else
+        "$observers/changed" --change "$label" static "$own/static.txt" "$output" named </dev/null
+    fi
     "$bin" "$output" select "$work/generated" "$selected" "$cases"
     echo "Ran changed validator $label"
 done <"$assets/static.runs"

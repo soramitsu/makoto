@@ -3,11 +3,14 @@ import argparse
 from dataclasses import astuple, dataclass, fields
 from pathlib import Path
 import os
-import shutil
 import subprocess
+import sys
 import tempfile
 
 from extract import extract
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from libraries.studies.qualification import private_compiler
 
 ISSUES = ("Known", "Catalog", "Registry", "Compliance", "Crypto", "Staking",
           "Routing", "Governance", "Fusion", "Autoscale", "Commit", "Availability",
@@ -188,9 +191,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="operator-probe-") as tmp:
         root = Path(tmp).resolve()
-        tool = root / "kamotsu"
-        shutil.copy2(args.kamotsu, tool)
-        tool.chmod(0o555)
+        tool = private_compiler(args.kamotsu, root)
         package = extract(args.export.resolve(), root)
         env = dict(os.environ, HOME=str(root), ELAN_HOME=str(root / "no-elan"),
                    PATH="/usr/bin:/bin:/usr/sbin:/sbin", KAMOTSU_EVIDENCE_CACHE="off",

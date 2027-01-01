@@ -14,15 +14,20 @@
 # its identities and builds, on Windows with LLVM in C:/Program Files the
 # builds there. On Linux name the builds when clang, lld, musl-dev and
 # libclang-rt-dev are installed: plain wide rebuilt selectors libc runtime
-# tasks directory. windows_images and windows_services run on each host that has the
-# LLVM of rc_win_tools.mkt, and only Windows starts what they build.
+# tasks directory. windows_images and windows_services run on each host that
+# has the LLVM of rc_win_tools.mkt, and only Windows starts what they build.
+# provider_measure measures the provider that MAKOTO_UNIX_CRYPTO names,
+# before it is qualified, on macOS and Linux (docs/unix-services.md).
 #
 # cases/copies.c and cases/directory.c are C from tests of the Rust recipe.
-# selectors.c, console.c and bounds.c are what toolchain/cgen makes of a Core
-# program of that compiler and of two programs in cgen/cases/behavior.txt.
-# The other cases are C that the Rust compiler of revision 48cecfbf wrote.
-# The digests in reference() are of the programs it built from them. They
-# hold for one version of the Apple tools, which the recipe digest names.
+# files.c, plain.c, tasks.c, atomics.c and wide.c are C that the Rust
+# compiler of revision 48cecfbf wrote. selectors.c is what toolchain/cgen
+# makes of the Core of a program with two cases that this compiler printed.
+# console.c and bounds.c come from programs in cgen/cases/behavior.txt, and
+# contention-checked.c and contention-release.c from one in heap.txt there.
+# The digests in reference() are of the programs that the Rust compiler
+# built. They hold for one version of the Apple tools, which the recipe
+# digest names.
 set -eu
 export LC_ALL=C
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
@@ -79,6 +84,12 @@ else
     sh toolchain/build-tool.sh "$compiler" toolchain/recipe/main.mkt "$made/placed-recipe" --tests "$tests" --embed "$tmp/archive" --std "$standard" -- $modules $copies & building=$!
     sh toolchain/build-tool.sh "$compiler" toolchain/recipe/main.mkt "$program" --embed "$tmp/archive" --std "$standard" -- $modules $own
     wait "$building"
+    # The program that measures a new provider is for one part alone.
+    needed=$*
+    [ -n "$needed" ] || needed=$(uname -sm | sed 's/^Darwin arm64$/provider_measure/')
+    case " $needed " in *" provider_measure "*)
+        sh toolchain/build-tool.sh "$compiler" toolchain/recipe/rc_provider_measure.mkt "$made/provider-measure" --embed "$tmp/archive" --std "$standard" -- $modules $own ;;
+    esac
 fi
 
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -c1-64; }
@@ -127,8 +138,10 @@ EOF
     cmp "$tmp/units.expected" "$tmp/units"
 }
 
-# C that a build accepts from its caller. `printf` spells each case.
+# C that a build accepts from its caller. `printf` spells each case. Only
+# main.mkt here may start the Windows steps after the screen.
 part_screen() {
+    same "toolchain/recipe/main.mkt toolchain/recipe/rc_windows.mkt" "$(grep -l unscreened toolchain/*/*.mkt | paste -s -d ' ' -)" "the modules with the steps after the screen"
     for name in plain files wide atomics tasks copies; do "$program" screen < "$cases/$name.c" || fail "$name.c was refused"; done
     n=0
     while IFS= read -r text; do
@@ -197,9 +210,16 @@ part_windows_lists() {
     more=$lists/provider-imports.txt
     same ws2_32.dll "$(names "$more" | sed -n 's/ inet_pton$//p' | tr A-Z a-z)" "the library of inet_pton"
     same "" "$(names "$more" | grep -i '^libcrypto' || :)" "a dynamic OpenSSL"
-    { names "$lists/ws2_32.def"; names "$more" | sed -n 's/^[Ww][Ss]2_32\.dll //p'; } > "$tmp/winsock"
-    for name in inet_pton closesocket; do same 1 "$(grep -cxF "$name" "$tmp/winsock")" "the entries of $name"; done
-    if grep -q @ "$tmp/winsock"; then fail "a Winsock function is imported by its number"; fi
+    # Both lists of Winsock have closesocket, and rc_win_provider::winsock
+    # then leaves out the second. Neither list repeats a name itself.
+    names "$lists/ws2_32.def" > "$tmp/winsock"
+    names "$more" | sed -n 's/^[Ww][Ss]2_32\.dll //p' > "$tmp/more-winsock"
+    for list in winsock more-winsock; do
+        same "" "$(grep . "$tmp/$list" | sort | uniq -d)" "the names that $list repeats"
+        same 1 "$(grep -cxF closesocket "$tmp/$list")" "closesocket in $list"
+        if grep -q @ "$tmp/$list"; then fail "a Winsock function is imported by its number"; fi
+    done
+    same "" "$(grep -xF inet_pton "$tmp/winsock" || :)" "inet_pton among the services"
 }
 
 # A provider directory over stand-in files with a correct lock, written here
@@ -232,6 +252,26 @@ qualified() { measure "$1" 0 "$2" > "$tmp/provider.out" || fail "$3 was refused"
 part_provider() {
     macos=arm64-apple-macos
     targets="$macos aarch64-unknown-linux-musl x86_64-unknown-linux-musl"
+    # The three shipped lists. An import of the loader, of contexts, of the
+    # hardened C library or of processes means other options of OpenSSL.
+    rows() { tr -d '\r' < "crates/makoto-cgen/src/recipe/$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^#/d; /^$/d'; }
+    known=$(echo "$targets" | tr ' ' '|')
+    same "" "$(rows unix-providers-qualified.txt | grep -vxE "($known) sha256:[0-9a-f]{64}" || :)" "other entries among the qualified providers"
+    rows macos-provider-imports.txt > "$tmp/more-imports"
+    sort -c -u "$tmp/more-imports" || fail "the imports of the provider are not in order"
+    same "" "$(grep -vx '_[^[:space:]]*' "$tmp/more-imports" || :)" "imports of another form"
+    same "" "$(grep -E '^_dl|dyld|^_NS|context|stack_chk|_chk$|^_exec|^_posix_spawn|^_(fork|system|popen)$' "$tmp/more-imports" || :)" "imports of a provider with other options"
+    sed -n 's/^const \(RUNTIME_\)*IMPORTS: .* = b"\(.*\)";$/\2/p' toolchain/recipe/rc_macos.mkt | tr ' ' '\n' > "$tmp/fixed-imports"
+    grep -qx _exit "$tmp/fixed-imports" && grep -qx _write "$tmp/fixed-imports" || fail "the fixed imports have another form"
+    same "" "$(grep -xF -f "$tmp/fixed-imports" "$tmp/more-imports" || :)" "imports that are listed twice"
+    same "" "$(rows unix-provider-options.txt | grep -vxE "(\\*|$known) ([^ ]+|(env|configure) .*)" || :)" "options of another form"
+    for target in $targets; do
+        rows unix-provider-options.txt | sed -n "s/^\\* //p; s/^$target //p" > "$tmp/options"
+        same 1 "$(grep -c '^configure ' "$tmp/options")" "the configurations of $target"
+        for option in no-shared no-module no-dso no-engine no-autoload-config no-async -fno-stack-protector -D_FORTIFY_SOURCE=0; do
+            grep -qxF -e "$option" "$tmp/options" || fail "$target is built without $option"
+        done
+    done
     dirs=$tmp/providers
     mkdir "$dirs"
     n=0
@@ -498,7 +538,7 @@ part_windows_services() {
     { cat crates/makoto-cgen/src/rt_abi.h; printf '\nstatic int tcp_test(void);\n'; cat "$runtime/windows-services.c"; echo; cat "$runtime/windows-net.h"; echo; } > "$tmp/client.c"
     printf 'extern int CreateThread(void); int main(void) {return CreateThread();}\n' > "$tmp/direct.c"
     targets="3 4"
-    if [ "$system" = Windows ]; then targets=$(windows_target); else echo "recipe/check.sh: the client of the services is built and not started here" >&2; fi
+    if [ "$system" = Windows ]; then targets=$(windows_target); else echo "recipe/check.sh: the programs with services are built and not started here" >&2; fi
     for target in $targets; do
         "$program" windows 0 "$target" > "$tmp/image-alone$target"
         "$program" windows 1 "$target" > "$tmp/image-served$target"
@@ -508,6 +548,11 @@ part_windows_services() {
             sh -c '"$1" windows 1 "$2" "$3" < "$4"' sh "$program" "$target" "$tmp/direct$target" "$tmp/direct.c"
         twice "client$target" 1 "$target" "$tmp/client.c"
         if [ "$system" = Windows ]; then (cd "$tmp" && TRIAL=value "$made" "two args") || fail "the client failed"; fi
+        # Four tasks that count with one lock and one atomic number.
+        for mode in checked release; do
+            twice "contention-$mode$target" 1 "$target" "$cases/contention-$mode.c"
+            if [ "$system" = Windows ]; then same "$(printf '4000\n4000')" "$("$made")" "the four tasks, $mode"; fi
+        done
     done
 }
 
@@ -568,6 +613,7 @@ part_headers() {
     "$program" measure release 1 > "$tmp/headers2"
     wait "$a"
     cmp "$tmp/headers1" "$tmp/headers2"
+    refused blst C0712 "found in none of: $tmp/no-blst" env MAKOTO_BLST_PREFIX="$tmp/no-blst" "$program" measure checked 9
     unit() { sed -n 's/.*"'"$1"'":{"files":{[^}]*},"logical":{\([^}]*\)},"staged":{}}.*/\1/p' "$tmp/headers1" | sed 1q | tr , '\n' | sed 's/^"\([^"]*\)":.*/\1/'; }
     for name in host.c host_net.c rt_sched.c rt_switch_arm64.S; do
         unit "$name" > "$tmp/unit-$name"
@@ -684,9 +730,10 @@ part_release_provider() {
     refused unset C0721 "TLS and cryptography need a static OpenSSL here" env -u MAKOTO_UNIX_CRYPTO "$program" measure release 3
     absent empty "" 3
     absent relative "providers/0" 5
+    # This one exists, so only its form is wrong.
+    absent within "toolchain" 5
     absent missing "$tmp/missing-provider" 7
-    installed=
-    for path in /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3; do if [ -f "$path/lib/libssl.a" ]; then installed=$path; fi; done
+    find_installed
     if [ -z "$installed" ]; then echo "recipe/check.sh: no installed OpenSSL, so its refusal as a provider was not checked" >&2; return; fi
     own=$tmp/installed-provider
     mkdir -p "$own/include/openssl" "$own/lib"
@@ -697,6 +744,10 @@ part_release_provider() {
     relock_all "$own" arm64-apple-macos
     refused installed C0712 "is not one this compiler names for releases" env MAKOTO_UNIX_CRYPTO="$own" "$program" measure release 3
 }
+find_installed() {
+    installed=
+    for path in /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3; do if [ -f "$path/lib/libssl.a" ]; then installed=$path; fi; done
+}
 relock_all() {
     relock "$1" "$2"
     files=$(cd "$1" && find include lib -type f | sort | while read -r path; do printf '"%s":"%s"\n' "$path" "$(digest tool < "$path")"; done | paste -s -d, -)
@@ -704,10 +755,82 @@ relock_all() {
     printf '{"files":{%s},%s' "$files" "$rest" > "$1/provider.lock"
 }
 
+# What is measured before a provider is named for releases, with a program of
+# its own. That program alone takes the provider of the environment for a
+# qualified one. Without MAKOTO_UNIX_CRYPTO only stand-ins are measured: the
+# headers of an installed OpenSSL with archives of empty functions, of which
+# one imports what macos-provider-imports.txt names.
+part_provider_measure() {
+    measuring=$(dirname "$tests")/provider-measure
+    [ -x "$measuring" ] || fail "there is no provider-measure beside the module tests"
+    users() { ls toolchain/*/*.mkt | grep -v '_test\.mkt$' | xargs grep -l "$1" | paste -s -d ' ' -; }
+    same "toolchain/recipe/main.mkt toolchain/recipe/rc_provider_measure.mkt" "$(users 'rc_provider::measure_at(')" "the modules that choose a list of providers"
+    same toolchain/recipe/rc_provider_measure.mkt "$(users 'rc_macos::provider_imports(')" "the modules that read refused imports"
+    same "toolchain/recipe/check.sh" "$(grep -l rc_provider_measure toolchain/*.sh toolchain/*/*.sh | paste -s -d ' ' -)" "the scripts that build provider-measure"
+
+    # The runtime's functions as the compiler reads them, and a header with
+    # one less, one more and two that only comments have.
+    header=crates/makoto-cgen/src/rt_abi.h
+    "${CC:-cc}" -E -P "$header" | tr '\n' ' ' | grep -o 'mk_[a-z0-9_]* *(' | tr -d ' (' | sort | grep -vx mk_os_bls_sign > "$tmp/declared"
+    "$measuring" functions < "$header" | sort > "$tmp/functions"
+    cmp "$tmp/declared" "$tmp/functions"
+    { grep -v '^void mk_rt_yield(' "$header"; printf 'int64_t mk_os_more(void);\n/* void mk_os_less(void); */\n * int64_t mk_os_none(void);\n'; } > "$tmp/other.h"
+    { grep -vx mk_rt_yield "$tmp/declared"; echo mk_os_more; } | sort > "$tmp/declared-other"
+    "$measuring" functions < "$tmp/other.h" | sort | cmp "$tmp/declared-other" -
+
+    find_installed
+    if [ "$system" != Darwin ] || [ -z "$installed" ]; then echo "recipe/check.sh: no stand-in archives here, so the comparison with macos-provider-imports.txt was not checked" >&2
+    else
+        grep '^_' crates/makoto-cgen/src/recipe/macos-provider-imports.txt > "$tmp/listed"
+        stubs() {
+            own=$tmp/stubs-$1
+            mkdir -p "$own/include/openssl" "$own/lib"
+            cp "$installed"/include/openssl/*.h "$own/include/openssl/"
+            chmod -R u+w "$own"
+            for library in crypto ssl; do
+                { sed 's/.*/extern void i&(void) __asm__("&");/' "$2"
+                  printf 'static void (*const volatile used[])(void) = {%s};\n' "$(sed 's/^/i/' "$2" | paste -s -d, -)"
+                  "$usr/bin/nm" -gUj "$installed/lib/lib$library.a" | grep '^_[A-Za-z0-9_]*$' | sort -u |
+                      sed 's/.*/void s&(void) __asm__("&"); void s&(void) { (void)used[0]; }/'
+                } > "$own.c"
+                "$usr/bin/clang" --no-default-config -target arm64-apple-macos14.0 -isysroot "$sdk" -std=c11 -O1 -c "$own.c" -o "$own.o"
+                "$usr/bin/ar" rcs "$own/lib/lib$library.a" "$own.o"
+            done
+            relock_all "$own" arm64-apple-macos
+        }
+        stubs exact "$tmp/listed" & a=$!
+        sed '$d' "$tmp/listed" > "$tmp/listed-less"
+        stubs less "$tmp/listed-less" & b=$!
+        { cat "$tmp/listed"; echo _system; } | sort > "$tmp/listed-more"
+        stubs more "$tmp/listed-more"
+        wait "$a"
+        wait "$b"
+        with() { env MAKOTO_UNIX_CRYPTO="$tmp/stubs-$1" "$measuring" "$2"; }
+        with exact imports > "$tmp/imports" || { cat "$tmp/imports"; fail "the imports of the stand-in were refused"; }
+        { printf 'provider %s\n' "$(digest tool < "$tmp/stubs-exact/provider.lock")"; cat "$tmp/listed"; } | cmp - "$tmp/imports"
+        words="macos-provider-imports.txt must hold exactly the names above"
+        refused less C0713 "$words" with less imports
+        same "$(cat "$tmp/listed-less")" "$(grep '^_' "$tmp/less.refused")" "the imports with one less"
+        refused more C0713 "$words" with more imports
+        same "$(cat "$tmp/listed-more")" "$(grep '^_' "$tmp/more.refused")" "the imports with one more"
+        grep -qF "error[C0713]: native artifact imports disallowed symbol _system" "$tmp/more.refused" || fail "the link accepted another import"
+        with exact rebuild > "$tmp/rebuilt" || { cat "$tmp/rebuilt"; fail "the two releases with the stand-in"; }
+        grep -qx '[0-9]* bytes, artifact sha256:[0-9a-f]*' "$tmp/rebuilt" || fail "no digest of the two releases"
+        refused again C0713 "native artifact imports disallowed symbol _system" with more rebuild
+        # The same directory is no provider for a release of native-recipe.
+        refused shipped C0712 "is not one this compiler names for releases" env MAKOTO_UNIX_CRYPTO="$tmp/stubs-exact" "$program" measure release 7
+        refused nameless C0721 "MAKOTO_UNIX_CRYPTO names no provider" env -u MAKOTO_UNIX_CRYPTO "$measuring" imports
+    fi
+
+    if [ -z "${MAKOTO_UNIX_CRYPTO:-}" ]; then echo "recipe/check.sh: MAKOTO_UNIX_CRYPTO names no provider, so its imports were not measured and no program was released with it" >&2; return; fi
+    if [ "$system" = Darwin ]; then "$measuring" imports || fail "the imports of $MAKOTO_UNIX_CRYPTO"; fi
+    "$measuring" rebuild || fail "the two releases with $MAKOTO_UNIX_CRYPTO"
+}
+
 parts="units screen windows_lists"
 if [ "$system" = Windows ]; then parts="$parts selectors windows_images windows_services"; else parts="$parts provider"; fi
 if [ "$system-$(uname -m)" = Darwin-arm64 ] && [ -x "$usr/bin/clang" ]; then
-    parts="$parts identity plain wide rebuilt selectors libc runtime tasks directory signed headers archives address thread refusals release_provider xcode_link"
+    parts="$parts identity plain wide rebuilt selectors libc runtime tasks directory signed headers archives address thread refusals release_provider provider_measure xcode_link"
 else echo "recipe/check.sh: no macOS recipe on this host" >&2; fi
 [ "$#" -eq 0 ] || parts=$*
 standins=$(cat "$tests.root")

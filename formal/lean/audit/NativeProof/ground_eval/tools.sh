@@ -1,5 +1,6 @@
 # Shared plumbing. Keep generated packages and altered evaluator modules out
 # of the source tree.
+. "$here/production/tools.sh"
 setup() {
     root=$(cd "$here/../../../.." && pwd -P)
     data="$here/ground_eval"
@@ -13,6 +14,37 @@ setup() {
         "${KAMOTSU:-kamotsu}" --package "$work/ground_eval" build >&2
         GROUND_EVAL="$work/ground_eval/target/debug/ground_eval"
     fi
+    if [[ -z ${NATIVE_PROOF_AUDIT:-} ]]; then
+        mkdir "$work/runner"
+        cp -R "$here/runner"/{Kamotsu.toml,src} "$work/runner/"
+        "${KAMOTSU:-kamotsu}" --package "$work/runner" build >&2
+        NATIVE_PROOF_AUDIT="$work/runner/target/debug/proof_audit"
+    fi
+    case $NATIVE_PROOF_AUDIT in /*) ;; *) NATIVE_PROOF_AUDIT=$PWD/$NATIVE_PROOF_AUDIT ;; esac
+    # The production text that the runner compares with reviewed digests.
+    mkdir "$work/source"
+    cp "$root/toolchain/obligations"/ob_{ground,big,term,context,footprint}.mkt \
+        "$root/toolchain/nativeproof"/np_{num,compute,translate}.mkt \
+        "$here/runner/reviewed.tsv" "$data/forms.tsv" "$data/ground.lean.in" "$work/source/"
+}
+
+# ground_model RAW: the model of the text in $work/source.
+ground_model() { (cd "$work/source" && "$NATIVE_PROOF_AUDIT" ground "$1"); }
+
+# with_change KIND COMMAND ...: run the command for each change of the kind
+# with the changed module in the place of its original. INDEX, KEY, BEFORE and
+# AFTER describe the change.
+with_change() {
+    local kind=$1 row module
+    shift
+    index=0
+    while IFS=$'\t' read -r row key module before after <&4; do
+        if [[ $row != "$kind" ]]; then continue; fi
+        index=$((index + 1))
+        production_change "$root/toolchain/obligations/$module.mkt" "$before" "$after" > "$work/source/$module.mkt"
+        "$@"
+        cp "$root/toolchain/obligations/$module.mkt" "$work/source/"
+    done 4< "$here/production/ground/changes.tsv"
 }
 
 publish() {
@@ -24,7 +56,6 @@ publish() {
 # two example packages. GROUND_OBSERVER can name a built one.
 ground_observer() {
     local name zeros
-    . "$here/production/tools.sh"
     production_observer ground GROUND_OBSERVER
     inputs=()
     if [[ $1 == raw ]]; then return; fi

@@ -1,0 +1,149 @@
+// The body of a function in the source of a module, and what is added after
+// the module.
+//
+// Interface
+//   find(source, module, name) -> Place
+//                                the first function with this name that is
+//                                not generic. `problem` has the reason of a
+//                                refusal. The text of a new body depends on
+//                                the names of the parameters
+//   replace(source, p, body, helper)
+//                                the source with a new body, braces
+//                                included, and a helper after everything
+//                                else unless that is empty
+//   appended(source, text)       a source with more declarations at its end,
+//                                as a generated function adds them
+use cert_text::List;
+use cert_text::byte;
+use cert_text::fill;
+use cert_text::put;
+use syn_ast::get;
+
+pub struct Place {
+    pub problem: Vec<u8>,
+    // The body with its braces.
+    pub lo: usize, pub hi: usize,
+    pub parameters: List
+}
+
+// What Rust says about bytes that are no text.
+fn undecodable(source: &[u8]) -> Vec<u8> uses alloc {
+    let bad = cert_text::fault(&source,0);
+    let mut at: Vec<u8> = vec_new();
+    cert_text::number(&mut at,bad.at as u64);
+    if bad.cut { return fill(b"incomplete utf-8 byte sequence from index {}",&at,b"",b""); }
+    let mut size: Vec<u8> = vec_new();
+    cert_text::number(&mut size,bad.size as u64);
+    fill(b"invalid utf-8 sequence of {} bytes from index {}",&size,&at,b"")
+}
+
+pub fn find(source: &[u8], module: &[u8], name: &[u8]) -> Place uses alloc {
+    let list = cert_text::list();
+    let mut p = Place { problem: vec_new(), lo: 0, hi: 0, parameters: list };
+    if !std::utf8::valid(&source) {
+        let why = undecodable(&source);
+        put(&mut p.problem,&why);
+        return p;
+    }
+    let mut parser = syn_parse::parser();
+    let file = syn_parse::parse(&mut parser,&source,0,syn_ast::ROLE_IMPL);
+    if diag::error_count(&parser.diags) != 0 {
+        let why = fill(b"cannot parse implementation of {}::{}",&module,&name,b"");
+        put(&mut p.problem,&why);
+        return p;
+    }
+    let items = get(&parser.tree,file,syn_ast::FILE_ITEMS);
+    for i in 0usize..syn_ast::len(&parser.tree,items) {
+        let item = syn_ast::item(&parser.tree,items,i);
+        if syn_ast::kind(&parser.tree,item) != syn_ast::FN_ITEM { continue; }
+        if get(&parser.tree,item,syn_ast::ITEM_GENERICS) != 0 { continue; }
+        if !syn_ast::named(&parser.tree,get(&parser.tree,item,syn_ast::ITEM_NAME),&name) { continue; }
+        let body = get(&parser.tree,item,syn_ast::FN_BODY);
+        if body == 0 {
+            let why = fill(b"no body for {}::{}",&module,&name,b"");
+            put(&mut p.problem,&why);
+            return p;
+        }
+        p.lo = syn_ast::lo(&parser.tree,body);
+        p.hi = syn_ast::hi(&parser.tree,body);
+        let all = get(&parser.tree,item,syn_ast::FN_PARAMS);
+        for k in 0usize..syn_ast::len(&parser.tree,all) {
+            let one = get(&parser.tree,syn_ast::item(&parser.tree,all,k),syn_ast::PARAM_NAME);
+            let lo = syn_ast::lo(&parser.tree,one);
+            let hi = syn_ast::hi(&parser.tree,one);
+            cert_text::push(&mut p.parameters,&source[lo..hi]);
+        }
+        return p;
+    }
+    let why = fill(b"expected a non-generic definition of {}::{}",&module,&name,b"");
+    put(&mut p.problem,&why);
+    p
+}
+
+// Where the white space at the end of a text starts.
+fn trimmed(text: &[u8]) -> usize {
+    let mut end = text.len();
+    while end > 0 decreases end {
+        let mut start = end-1;
+        while start > 0 && text[start] >= 128 && text[start] < 192 decreases start { start -= 1; }
+        if !cert_text::is_space(cert_text::scalar(&text,start)) { return end; }
+        end = start;
+    }
+    0
+}
+
+pub fn replace(source: &[u8], p: &Place, body: &[u8], helper: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&source[0..p.lo]);
+    put(&mut out,&body);
+    put(&mut out,&source[p.hi..source.len()]);
+    if helper.len() == 0 { return out; }
+    let mut whole: Vec<u8> = vec_new();
+    put(&mut whole,&out[0..trimmed(&out)]);
+    put(&mut whole,b"\n\n");
+    put(&mut whole,&helper);
+    byte(&mut whole,10);
+    whole
+}
+
+pub fn appended(source: &[u8], text: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out,&source);
+    if source.len() > 0 {
+        if source[source.len()-1] != 10 { byte(&mut out,10); }
+        byte(&mut out,10);
+    }
+    put(&mut out,&text[0..trimmed(&text)]);
+    byte(&mut out,10);
+    out
+}
+
+#[test]
+fn a_body_is_replaced_and_a_helper_follows_the_module() uses alloc {
+    let source = b"// f\nfn f<T>(a: T) { }\npub fn f(x: u8, longer: u16) -> u8 { x }\n\nfn g() { }\n \n";
+    let p = find(&source,b"m",b"f");
+    assert p.problem.len() == 0 && cert_text::entries(&p.parameters) == 2;
+    assert cert_text::compare_entry(&p.parameters,1,b"longer") == 0;
+    let plain = replace(&source,&p,b"{ 1 }",b"");
+    assert std::byte_index::compare(&plain,b"// f\nfn f<T>(a: T) { }\npub fn f(x: u8, longer: u16) -> u8 { 1 }\n\nfn g() { }\n \n") == 0;
+    let more = replace(&source,&p,b"{ h(x) }",b"fn h(x: u8) -> u8 { x }");
+    assert std::byte_index::compare(&more,b"// f\nfn f<T>(a: T) { }\npub fn f(x: u8, longer: u16) -> u8 { h(x) }\n\nfn g() { }\n\nfn h(x: u8) -> u8 { x }\n") == 0;
+}
+
+#[test]
+fn a_function_without_a_body_to_replace_is_refused() uses alloc {
+    let generic = find(b"fn f<T>(a: T) { }\n",b"m",b"f");
+    assert std::byte_index::compare(&generic.problem,b"expected a non-generic definition of m::f") == 0;
+    let broken = find(b"fn f( {",b"m",b"f");
+    assert std::byte_index::compare(&broken.problem,b"cannot parse implementation of m::f") == 0;
+    let bytes = find(b"// \xff\n",b"m",b"f");
+    assert std::byte_index::compare(&bytes.problem,b"invalid utf-8 sequence of 1 bytes from index 3") == 0;
+}
+
+#[test]
+fn a_declaration_starts_after_an_empty_line() uses alloc {
+    let first = appended(b"",b"fn f() { }\n\n");
+    let second = appended(b"fn f() { }",b"fn g() { }");
+    assert std::byte_index::compare(&first,b"fn f() { }\n") == 0;
+    assert std::byte_index::compare(&second,b"fn f() { }\n\nfn g() { }\n") == 0;
+}

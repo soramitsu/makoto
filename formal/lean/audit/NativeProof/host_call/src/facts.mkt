@@ -2,9 +2,11 @@
 //   file PATH
 //   item SHA-256 NAME
 //   lift KEY COUNT PREFIX @ SUFFIX
+//   holds COUNT TEXT
 // where the lifts belong to the item above them. The digest is that of the
 // item's tokens, separated by single spaces, with @ for every lifted
-// expression.
+// expression. `holds` counts the places of a text in the file above it, for
+// the few statements of long functions that are not pinned as a whole.
 use items::range;
 use items::reduce;
 use items::split;
@@ -60,7 +62,7 @@ pub fn replaced(text: &[u8], before: &[u8], after: &[u8], times: usize) -> Optio
             { same += 1; }
         }
         if same == n {
-            if found == times { return None; }
+            if found >= times || kept > i { return None; }
             let head = append(&mut out,&text[kept..i]);
             let new = append(&mut out,&after);
             if !head || !new { return None; }
@@ -69,6 +71,7 @@ pub fn replaced(text: &[u8], before: &[u8], after: &[u8], times: usize) -> Optio
             kept = i;
         } else { i += 1; }
     }
+    if kept > text.len() { return None; }
     let tail = append(&mut out,&text[kept..text.len()]);
     if !tail || found != times { return None; }
     Some(out)
@@ -118,6 +121,56 @@ fn complain(what: &[u8], path: &[u8], name: &[u8], loud: bool) uses io {
     eprint_bytes(b"\n");
 }
 
+// One item of the list with the lifts below it, which start at `start`.
+// Returns the position after them.
+fn item(reviewed: &[u8], start: usize, text: &[u8], path: &[u8], source: &[u8], tokens: &[u64], names: &mut Vec<Vec<u8>>, values: &mut Vec<Vec<u8>>, listing: bool, loud: bool) -> Option<usize> uses alloc, io {
+    let digest = word(&text,5)?;
+    let wanted = copy(&text[digest.start..digest.end])?;
+    let named = word(&text,digest.next)?;
+    let name = copy(&text[named.start..named.end])?;
+    let mut keys: Vec<Vec<u8>> = vec_new();
+    let mut counts: Vec<u64> = vec_new();
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    let stop = lifts(&reviewed,start,&mut keys,&mut counts,&mut parts)?;
+    let at = match range(&source,&tokens,&name) {
+        Some(r) => r,
+        None => { complain(b"missing or ambiguous item",&path,&name,loud); return None; },
+    };
+    let mut which: Vec<u64> = vec_new();
+    let mut found: Vec<Vec<u8>> = vec_new();
+    let reduced = reduce(&source,&tokens,&at,&parts,&mut which,&mut found);
+    let rest = match reduced {
+        Some(r) => r,
+        None => { complain(b"changed expression in",&path,&name,loud); return None; },
+    };
+    for k in 0usize..keys.len() {
+        if k >= keys.len() || k >= counts.len() { return None; }
+        let mut seen = 0u64;
+        for i in 0usize..which.len() {
+            if i >= which.len() || i >= found.len() || seen == 18446744073709551615 { return None; }
+            if which[i] != k as u64 { continue; }
+            seen += 1;
+            keep(&mut names,&keys[k])?;
+            keep(&mut values,&found[i])?;
+        }
+        if seen != counts[k] { complain(b"changed expression in",&path,&name,loud); return None; }
+    }
+    let sum = hex(&rest);
+    if listing {
+        if start > stop || stop > reviewed.len() { return None; }
+        print_bytes(b"item ");
+        print_bytes(&sum);
+        print_bytes(b" ");
+        print_bytes(&name);
+        print_bytes(b"\n");
+        print_bytes(&reviewed[start..stop]);
+    } else if !equal(&sum,&wanted) {
+        complain(b"changed text of",&path,&name,loud);
+        return None;
+    }
+    Some(stop)
+}
+
 // Compare every item, or only those of the changed file. With `listing` the
 // list is printed with the digests of the present text instead.
 pub fn compare(root: &[u8], reviewed: &[u8], change: &Change, listing: bool, loud: bool) -> Option<Facts> uses fs, alloc, io {
@@ -146,46 +199,19 @@ pub fn compare(root: &[u8], reviewed: &[u8], change: &Change, listing: bool, lou
             if listing { print_bytes(&text); print_bytes(b"\n"); }
             continue;
         }
+        if starts_with(&text,b"holds ") {
+            let number = word(&text,6)?;
+            let expected = canonical_u64(&text[number.start..number.end])?;
+            if path.len() == 0 || expected == 0 || number.end >= text.len() { return None; }
+            let seen = items::count(&source,&tokens,&text[number.end+1..text.len()])?;
+            if listing { print_bytes(&text); print_bytes(b"\n"); }
+            else if seen != expected { complain(b"changed statement in",&path,&text[number.end+1..text.len()],loud); return None; }
+            continue;
+        }
         if !starts_with(&text,b"item ") || path.len() == 0 { return None; }
-        let digest = word(&text,5)?;
-        let name = word(&text,digest.next)?;
-        let mut keys: Vec<Vec<u8>> = vec_new();
-        let mut counts: Vec<u64> = vec_new();
-        let mut parts: Vec<Vec<u8>> = vec_new();
-        let start = p;
-        p = lifts(&reviewed,start,&mut keys,&mut counts,&mut parts)?;
-        let at = match range(&source,&tokens,&text[name.start..name.end]) {
-            Some(r) => r,
-            None => { complain(b"missing or ambiguous item",&path,&text[name.start..name.end],loud); return None; },
-        };
-        let mut which: Vec<u64> = vec_new();
-        let mut found: Vec<Vec<u8>> = vec_new();
-        let rest = match reduce(&source,&tokens,&at,&parts,&mut which,&mut found) {
-            Some(r) => r,
-            None => { complain(b"changed expression in",&path,&text[name.start..name.end],loud); return None; },
-        };
-        for k in 0usize..keys.len() {
-            let mut seen = 0u64;
-            for i in 0usize..which.len() {
-                if which[i] != k as u64 { continue; }
-                seen += 1;
-                keep(&mut names,&keys[k])?;
-                keep(&mut values,&found[i])?;
-            }
-            if seen != counts[k] { complain(b"changed expression in",&path,&text[name.start..name.end],loud); return None; }
-        }
-        let sum = hex(&rest);
-        if listing {
-            print_bytes(b"item ");
-            print_bytes(&sum);
-            print_bytes(b" ");
-            print_bytes(&text[name.start..name.end]);
-            print_bytes(b"\n");
-            print_bytes(&reviewed[start..p]);
-        } else if !equal(&sum,&text[digest.start..digest.end]) {
-            complain(b"changed text of",&path,&text[name.start..name.end],loud);
-            return None;
-        }
+        let stop = item(&reviewed,p,&text,&path,&source,&tokens,&mut names,&mut values,listing,loud)?;
+        if stop < p { return None; }
+        p = stop;
     }
     if path.len() == 0 { return None; }
     Some(Facts { keys: names, values: values })
@@ -196,6 +222,7 @@ pub fn value(facts: &Facts, key: &[u8], k: usize) -> Option<Vec<u8>> uses alloc 
     let mut left = k;
     for i in 0usize..facts.keys.len() {
         if !equal(&facts.keys[i],&key) { continue; }
+        if i >= facts.values.len() { return None; }
         if left == 0 { return copy(&facts.values[i]); }
         left -= 1;
     }

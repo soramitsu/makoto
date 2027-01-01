@@ -715,6 +715,3 @@ mod tests {
         assert_eq!(declaration_at(goals, 11), None);
     }
 }
-
-#[cfg(test)]
-mod diagnostic_tests;

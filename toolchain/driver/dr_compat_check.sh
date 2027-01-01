@@ -1,18 +1,22 @@
 #!/bin/sh
 # Check `kamotsu compat` against stored answers.
 #   dr_compat_check.sh [COMPILER [CASE-PREFIX ...]]   (default target/toolchain/makoto-seed)
-# PROGRAMS may name a directory that toolchain/driver/build.sh made with the
-# parts proof-stage, compat-stage and kamotsu. JOBS cases run at once
-# (default 2), each for at most LIMIT seconds (default 600).
+# PROGRAMS may name a directory that toolchain/driver/build.sh made. JOBS
+# cases run at once (default 2), each for at most LIMIT seconds (default 600).
 #
 # dr_compat_cases.tar.gz has the versions of each package below cases/pairs
 # and cases/pin, programs that use them below cases/clients, and in cases/answers the exit status, the output and the
 # errors of the Rust program of revision 48cecfbf. cases/commands has a line
 # for each: the name, `search` or `none` for KAMOTSU_COMPAT_NO_SEARCH, and
-# the arguments. The digests of a certificate and of a baseline name the
-# build of the toolchain, so this script writes X for them. The records in
-# cases/records have X for every digest and no toolchain. The certificates
-# of cases/forged are made here from new ones, with one change each.
+# the arguments. The digests of a certificate, of a baseline and of a proof
+# depend on the build of the toolchain, so this script writes X for them. It
+# checks that the name of each new certificate is the digest of its bytes.
+# cases/records has the certificates, and one digest of what all their proofs
+# say. After `invalid native evidence` the Rust program adds the words of its
+# JSON library; the stored answers end before them. The certificates of cases/forged are made
+# here from new ones, with one change each. cases/unit has the Core of small
+# programs and in `values` what dr_compat_unit_values.mkt asks of them. These
+# programs and the expected values are those of the Rust tests.
 set -eu
 export LC_ALL=C
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
@@ -30,7 +34,8 @@ sha() { if command -v sha256sum > /dev/null 2>&1; then sha256sum; else shasum -a
 programs=${PROGRAMS:-}
 if [ -z "$programs" ]; then
     programs=$tmp/programs
-    sh toolchain/driver/build.sh "$compiler" "$programs" proof-stage compat-stage kamotsu
+    # kamotsu refuses to work when one of the programs that it starts is missing.
+    sh toolchain/driver/build.sh "$compiler" "$programs" proof-stage core-emit-c core-emit-metal core-run core-tests makoto-lint compat-stage kamotsu
 fi
 kamotsu=$(CDPATH='' cd "$programs/bin" && pwd -P)/kamotsu
 [ -x "$kamotsu" ] || fail "no program in $programs"
@@ -45,9 +50,20 @@ unset KAMOTSU_COMPAT_NO_SEARCH
 plain() {
     sed -e "s#$cases/#C/#g" \
         -e 's/"certificate":"sha256:[0-9a-f]*"/"certificate":"X"/g' -e 's/"baseline":"sha256:[0-9a-f]*"/"baseline":"X"/g' \
-        -e 's#\(/forge/[a-z0-9-]*/[0-9a-f]*/[0-9a-f]*\)/[0-9a-f]\{64\}#\1/ID#g' "$1"
+        -e 's/^\(certified [a-z]*\) sha256:[0-9a-f]\{64\}$/\1 X/' \
+        -e 's#\(/forge/[a-z0-9-]*/[0-9a-f]*/[0-9a-f]*\)/[0-9a-f]\{64\}#\1/ID#g' -e 's#/evidence/[0-9a-f]\{64\}#/evidence/ID#g' \
+        -e 's#\(digest certs/[0-9a-f]*/[0-9a-f]*\)/[0-9a-f]\{64\}#\1/ID#g' "$1"
 }
-record() { sed -e 's/"toolchain":{.*},"verdict"/"toolchain":X,"verdict"/' -e 's/"sha256:[0-9a-f]*"/X/g' "$1"; }
+# record FILE: the certificate and the digest of its proofs. The baseline, the
+# bases and the names of the proofs depend on the build.
+record() {
+    sed -e 's/"build":"sha256:[0-9a-f]*"/"build":X/g' -e 's/"baseline":"sha256:[0-9a-f]*"/"baseline":X/' -e 's/,"sha256:[0-9a-f]*"\]/,X]/g' \
+        -e ':base' -e 's/\("bases":{[^}]*\)"sha256:[0-9a-f]*"/\1X/' -e 'tbase' "$1" | tr -d '\n'
+    echo
+    echo "proofs $(find "${1%/record.json}/evidence" -type f -exec awk '{ sub(/"base":"sha256:[0-9a-f]*"/, "\"base\":X"); print }' {} + | sort | sha)"
+}
+
+identity() { { printf 'makoto.source.v1\000["makoto.compat-certificate.v1",'; cat "$1"; printf ']'; } | sha; }
 
 # answer NAME SEARCH ARGUMENT ...
 answer() {
@@ -55,6 +71,14 @@ answer() {
     shift 2
     dir=$cases/x/my/$name
     mkdir "$dir" "$dir/w" "$dir/w/empty"
+    # What is there before the command.
+    case $name in
+        package-absent) ;;
+        package-* | default-*) cp -R "$cases/pairs/st00/old" "$dir/w/ctrl" ;;
+        dir-file) : > "$dir/w/certs" ;;
+        dir-readonly) mkdir -m 555 "$dir/w/certs" ;;
+        held-*) held "$name" "$dir/w/certs" ;;
+    esac
     status=0
     (
         cd "$dir/w"
@@ -82,6 +106,16 @@ answer() {
             diff "$cases/records/$name" "$dir/record" | cut -c1-600 || true
         fi
     fi
+    found=$(find "$dir/w/certs" -name record.json 2> /dev/null || true)
+    case $name in held-*) found= ;; esac
+    if [ -f "$found" ]; then
+        named=${found%/record.json}
+        named=${named##*/}
+        if [ "$(identity "$found")" != "$named" ] || ! grep -q "sha256:$named" "$dir/raw.out"; then
+            same=0
+            echo "$name: the certificate has another name"
+        fi
+    fi
     if [ "$same" = 1 ]; then echo "$name" >> "$tmp/equal"; else echo "$name" >> "$tmp/other"; fi
 }
 : > "$tmp/equal"
@@ -92,24 +126,31 @@ wanted() {
     return 1
 }
 prefixes=$*
-# run FILE: the cases of a list, JOBS at once.
+# run FILE: the cases of a list, one after the other in each of JOBS lanes.
 run() {
-    count=0
+    lane=0
     pids=
-    while read -r line; do
-        # shellcheck disable=SC2086
-        set -- $line
-        wanted "$1" || continue
-        answer "$@" < /dev/null &
+    while [ "$lane" -lt "${JOBS:-2}" ]; do
+        (
+            count=0
+            while read -r line; do
+                # shellcheck disable=SC2086
+                set -- $line
+                wanted "$1" || continue
+                count=$((count + 1))
+                [ $((count % ${JOBS:-2})) = "$lane" ] || continue
+                answer "$@" < /dev/null
+            done < "$1"
+        ) &
         pids="$pids $!"
-        count=$((count + 1))
-        if [ "$count" -ge "${JOBS:-2}" ]; then
-            for pid in $pids; do wait "$pid"; done
-            count=0 pids=
-        fi
-    done < "$1"
+        lane=$((lane + 1))
+    done
     for pid in $pids; do wait "$pid"; done
 }
+if [ "$(id -u)" = 0 ]; then
+    echo "dir-readonly: not run, because root may write there"
+    sed -i.all '/^dir-readonly /d' "$cases/commands"
+fi
 run "$cases/commands"
 # Every certificate replays.
 if wanted replay; then
@@ -166,7 +207,30 @@ certificate() {
     [ -f "$path" ] || fail "no certificate of $1"
     echo "${path%/record.json}"
 }
-identity() { { printf 'makoto.source.v1\000["makoto.compat-certificate.v1",'; cat "$1"; printf ']'; } | sha; }
+# held NAME DIRECTORY: a certificate of the same pair is there already, and some have a change.
+held() {
+    from=$(certificate "${1##*-}")
+    new=${from%/*}
+    old=${new%/*}
+    made=$2/${old##*/}/${new##*/}/${from##*/}
+    mkdir -p "${made%/*}"
+    cp -R "$from" "$made"
+    case $1 in
+        held-record-*) printf ' ' >> "$made/record.json" ;;
+        held-more-*) : > "$made/zz" ;;
+        held-less-*) rm "$made/evidence/$(first)" ;;
+    esac
+}
+# first: the proof of one goal of pickgreen.
+first() { sed 's/.*\["new","api::@example2#d.example.1","[^"]*","sha256:\([0-9a-f]*\)"\].*/\1/' "$made/record.json"; }
+if wanted held; then
+    for name in same-pickgreen record-pickgreen more-pickgreen less-pickgreen same-st00 record-st00 more-st00; do
+        echo "held-$name search --message-format json compat --from ../../../../pairs/${name#*-}/old --to ../../../../pairs/${name#*-}/new --cert-dir certs"
+    done > "$tmp/held"
+    all=$prefixes prefixes=
+    run "$tmp/held"
+    prefixes=$all
+fi
 # copy NAME CASE: a new copy, in $made.
 copy() {
     from=$(certificate "$2")
@@ -216,10 +280,10 @@ flip-pickred pickred s/"verdict":"incompatible"/"verdict":"compatible"/
 flip-st00 st00 s/"verdict":"incompatible"/"verdict":"compatible"/
 checker pickgreen s,kamotsu-r15/1,kamotsu-r15/2,
 schema pickgreen s/compat-certificate.v1/compat-certificate.v2/
-from pickgreen s/"from":"sha256:[0-9a-f]*"/"from":"$zero"/
-to pickgreen s/"to":"sha256:[0-9a-f]*"/"to":"$zero"/
+from pickgreen s/"from":{.*},"goals"/"from":"$zero","goals"/
+to pickgreen s/"to":{.*},"toolchain"/"to":"$zero","toolchain"/
 baseline pickgreen s/"baseline":"sha256:[0-9a-f]*"/"baseline":"$zero"/
-build pickgreen s/"build":"sha256:[0-9a-f]*"/"build":"$zero"/g
+build pickgreen s/"build":"sha256:[0-9a-f]*"/"build":"$zero"/
 makoto pickgreen s/"makoto":"[^"]*"/"makoto":"9.9.9"/
 added pickgreen s/"added_modules":\[\]/"added_modules":["extra"]/
 narrowed-gone pickgreen s/"narrowed":\[[^]]*\]/"narrowed":[]/
@@ -232,12 +296,14 @@ null-verdict pickgreen s/"verdict":"compatible"/"verdict":null/
 less-goals pickgreen s/"goals":\[.*\]\],//
 type-goals pickgreen s/"goals":\[.*\]\],/"goals":3,/
 more-field pickgreen s/}\$/,"zz":1}/
+bases pickgreen s/"bases":{"comparison":"sha256:[0-9a-f]*"/"bases":{"comparison":"$zero"/
+swap-object-old pickgreen s/"goals":\[\(\[[^]]*,\)"sha256:[0-9a-f]*"\],\(\[[^]]*,\)\("sha256:[0-9a-f]*"\)\]/"goals":[\1\3],\2\3]/
 bad-digest pickgreen s/"baseline":"sha256:[0-9a-f]*"/"baseline":"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"/
 break-item st00 s/"item":"[^"]*"/"item":"other"/
 break-rule st00 s/"rule":"[^"]*"/"rule":"other"/
 break-null st00 s/"break":{[^}]*}/"break":null/
 break-less st00 s/"new":"[^"]*",//
-red-goal pickred s/"goal":"sha256:[0-9a-f]*"/"goal":"$zero"/
+red-goal pickred s/"goal":"[^"]*"/"goal":"$zero"/
 red-item pickred s/"item":"[^"]*"/"item":"other"/
 red-null pickred s/"break":{[^}]*}/"break":null/
 END
@@ -251,9 +317,23 @@ END
     sed 's/,"baseline"/, "baseline"/' "$made/record.json" | tr -d '\n' > "$made/new" && mv "$made/new" "$made/record.json"; told space pickgreen
     copy newline pickgreen; echo >> "$made/record.json"; told newline pickgreen
     copy empty pickgreen; : > "$made/record.json"; told empty pickgreen
+    copy array pickgreen
+    { printf '['; cat "$made/record.json"; printf ']'; } > "$made/new" && mv "$made/new" "$made/record.json"; told array pickgreen
+    copy twice-key pickgreen
+    sed 's/}$/,"verdict":"compatible"}/' "$made/record.json" | tr -d '\n' > "$made/new" && mv "$made/new" "$made/record.json"; told twice-key pickgreen
+    copy order pickgreen
+    sed 's/^{\(.*\),\("verdict":"[a-z]*"\)}$/{\2,\1}/' "$made/record.json" | tr -d '\n' > "$made/new" && mv "$made/new" "$made/record.json"; told order pickgreen
+    copy big-record pickgreen; dd if=/dev/zero bs=8388609 count=1 2> /dev/null | tr '\000' ' ' > "$made/record.json"; told big-record pickgreen
+    # OLD and NEW in the other order.
+    copy turned pickgreen
+    new=${made%/*}
+    old=${new%/*}
+    mkdir -p "${old%/*}/${new##*/}/${old##*/}"
+    mv "$made" "${old%/*}/${new##*/}/${old##*/}/${made##*/}"
+    told turned pickgreen "${old%/*}/${new##*/}/${old##*/}/${made##*/}/record.json"
+    copy list-empty pickgreen; printf '[]' > "$made/record.json"; told list-empty pickgreen
     copy changed-id-kept pickgreen
     sed 's/"added_modules":\[\]/"added_modules":["extra"]/' "$made/record.json" | tr -d '\n' > "$made/new" && mv "$made/new" "$made/record.json"; told changed-id-kept pickgreen
-    first() { ls "$made/evidence" | sed 1q; }
     copy missing-object pickgreen; rm "$made/evidence/$(first)"; told missing-object pickgreen
     copy extra-object pickgreen; printf '{}' > "$made/evidence/${zero#sha256:}"; told extra-object pickgreen
     copy extra-object-good pickgreen; printf '{}' > "$made/evidence/$(printf 'makoto.evidence.v1\000{}' | sha)"; told extra-object-good pickgreen
@@ -308,8 +388,9 @@ END
     mv "$made" "$named"
     made=$named
     told floor lb1
-    prefixes=
+    all=$prefixes prefixes=
     run "$tmp/forged"
+    prefixes=$all
 fi
 
 # ---- The label of a pair ----
@@ -379,8 +460,28 @@ if wanted label; then
     labelled floor lb1 "$dir" 'unchecked - no valid certificate'
 fi
 
+# ---- Cases that no pair of packages reaches ----
+# A stop at a limit of the arithmetic checker, a refined sequence, a goal with
+# a quantifier, two valid certificates with different verdicts, the kinds of
+# rules, and goals that are closed over given values.
+if wanted unit; then
+    if [ ! -x "$programs/bin/compat-unit" ]; then
+        # The last command of that script builds the program.
+        # shellcheck disable=SC2016
+        sh -c "$(sed 's/^add driver dr_ .*/& compat_cert compat_unit_values/; $s#dr_compat_stage.mkt#dr_compat_unit_test.mkt#' toolchain/driver/dr_compat_build.sh)" \
+            "$root/toolchain/driver/dr_compat_build.sh" "$compiler" "$programs/bin/compat-unit"
+    fi
+    "$programs/bin/compat-unit" "$programs/libexec/makoto/kernel.core.json" "$cases/unit" > "$tmp/unit" 2>&1 || true
+    for name in stop sequence closing conflict rules $(awk -F '\t' '$1 == "case" { print $2 }' "$cases/unit/values"); do
+        mkdir "$cases/x/my/unit-$name"
+        echo unit > "$cases/x/my/unit-$name/status"
+        if grep -qx "$name ok" "$tmp/unit"; then echo "unit-$name" >> "$tmp/equal"
+        else echo "unit-$name" >> "$tmp/other"; echo "unit-$name: $(grep "^$name:" "$tmp/unit" | cut -c1-600 || true) $(tail -n 1 "$tmp/unit" | cut -c1-200)"; fi
+    done
+fi
+
 equal=$(($(wc -l < "$tmp/equal")))
 if [ -s "$tmp/other" ]; then fail "$equal cases are equal, and $(($(wc -l < "$tmp/other"))) differ: $(tr '\n' ' ' < "$tmp/other")"; fi
 [ "$equal" -gt 0 ] || fail "no case has this name"
 count() { cat $(sed "s#.*#$cases/x/my/&/status#" "$tmp/equal") | grep -c "^$1\$" || true; }
-echo "compat: $equal cases equal: $(count 0) compatible, $(count 1) breaks and refusals, $(count 2) wrong calls, $(count 3) unknown, $(count label) labels"
+echo "compat: $equal cases equal: $(count 0) compatible, $(count 1) breaks and refusals, $(count 2) wrong calls, $(count 3) unknown, $(count label) labels, $(count unit) unit cases"

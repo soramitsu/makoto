@@ -70,7 +70,7 @@ is outside version control. Run from the repository root.
 
 ```sh
 d=formal/native/reconciliation
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 e=target/services-02
 a="$e/niuepay-machine/vector"
 work=$(mktemp -d)

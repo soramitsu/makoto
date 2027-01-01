@@ -166,7 +166,7 @@ part_rules() {
             "$bin/core-obligations" --rules=$rules --digests "$tmp/core.json" > "$tmp/digests$rules"
         done
         cmp "$tmp/archive1" "$tmp/archive2" || fail "$core: the goals depend on the rule set"
-        for rules in 1 2; do sed 's/ sha256:[0-9a-f]*//' "$tmp/digests$rules" > "$tmp/ids$rules"; done
+        for rules in 1 2; do sed 's/ sha256:[0-9a-f]\{64\}//' "$tmp/digests$rules" > "$tmp/ids$rules"; done
         cmp "$tmp/ids1" "$tmp/ids2" || fail "$core: the obligations depend on the rule set"
         grep '^G' "$tmp/digests1" > "$tmp/g1" || continue
         grep '^G' "$tmp/digests2" > "$tmp/g2"
@@ -177,6 +177,7 @@ part_rules() {
 
 part_cases() {
     "$bin/core-obligations-tests" || fail "a test in a module failed"
+    "$bin/cases-tests" || fail "a test of the case runner failed"
     for f in "$here"/cases/rules?.cases; do "$bin/cases" "$f" || fail "$(basename "$f") failed"; done
 }
 

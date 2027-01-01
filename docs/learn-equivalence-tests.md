@@ -90,6 +90,16 @@ fixture’s swap must break the field equality. These checks assume the
 caller has validated Core and the access bounds. They do not discharge
 package obligations or produce release evidence.
 
+The [byte loop fixtures](../toolchain/learn/equivalence/countdown/src/main.mkt)
+exercise [state layout](../toolchain/learn/equivalence/lean_layout.mkt) and
+[ranking](../toolchain/learn/equivalence/lean_rank.mkt). The
+[comparison generator](../toolchain/learn/equivalence/lean_countdown.mkt)
+compares each checked loop with itself. The pinned kernel checks progress
+on every byte and proves existence of a common final state by induction.
+The check allows exactly `propext`, `Classical.choice` and `Quot.sound`.
+A constant rank must break progress. A two-unit step is outside the
+fixture format and must be refused before generation.
+
 ## `crates/makoto-core/src/equivalence/lean/tests.rs`
 
 - `paired_induction_keeps_guard_direction_and_mutable_answer` → OPEN — check the paired induction report and refusals for changed guards and final state.
@@ -99,7 +109,7 @@ package obligations or produce release evidence.
 - `projected_calls_share_prestate_and_rebuild_only_the_selected_cell` → OPEN — compare projected arguments against one prestate, rebuild the chosen cell and check path counts.
 - `exact_resource_bounds_charge_the_reached_helper_and_fail_closed` → OPEN — charge helpers by reachability and refuse missing or insufficient cost evidence.
 - `rebuilding_a_nested_option_preserves_only_active_variant_payloads` → OPEN — preserve the active payload when writing a nested option.
-- `signed_decreases_uses_lifted_math_and_unsigned_ne_uses_the_direction` → OPEN — check signed mathematical variants and distinguish the two directions of unsigned inequality.
+- `signed_decreases_uses_lifted_math_and_unsigned_ne_uses_the_direction` → `lean_rank.mkt` and `lean-values-check.sh` check the lifted signed measure, both unsigned directions, the pending report, proposition and axiom query.
 - `long_array_literals_and_dynamic_indices_keep_the_exact_length` → `lean_arrays.mkt` — preserve array length for long literals and dynamic access.
 
 ## `crates/makoto-core/src/equivalence/lean/values.rs`

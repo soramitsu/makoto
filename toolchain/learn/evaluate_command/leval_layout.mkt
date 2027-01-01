@@ -1,0 +1,193 @@
+// Scalar coordinates of a signature, in the order of the parameters, fields
+// and elements.
+//
+// Interface
+//   inputs(p, fid, most, types, problem)    the type of every input. False
+//                                           with the reason when the function
+//                                           cannot be evaluated
+//   output(p, fid, most, types, problem)    the same for the result
+//   coordinates(p, ty, most, types, problem)    the same for one type
+//   arguments(h, p, fid, cells, row, args)  the parameters for the row that
+//                                           starts at this cell. The caller
+//                                           releases them
+//   flatten(h, p, value, ty, cells)         the digits of a result. False for
+//                                           a value of another type
+//
+// The types have the codes of leval_types.
+use cert_text::put;
+use core_types::append;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::Heap;
+use int_heap::V;
+use leval_cells::Cells;
+
+// A type and 32 levels below it.
+const LEVELS: usize = 33;
+
+fn func(p: &Image, fid: usize) -> u64 { item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),fid) }
+
+fn parameter(p: &Image, f: u64, i: usize) -> u64 {
+    let local = get(&p,item(&p,get(&p,f,core_ids::FUNC_PARAMS),i),core_ids::PARAM_LOCAL) as usize;
+    get(&p,item(&p,get(&p,f,core_ids::FUNC_LOCALS),local),core_ids::LOCALDECL_TY)
+}
+
+pub fn result_type(p: &Image, fid: usize) -> u64 { get(&p,func(&p,fid),core_ids::FUNC_RET) }
+
+// The code of a scalar type, NONE for another one.
+fn scalar(p: &Image, ty: u64) -> u64 {
+    let k = tag(&p,ty);
+    if k == core_ids::TY_BOOL { return leval_types::BOOL; }
+    if k == core_ids::TY_INT { return payload(&p,ty); }
+    if k == core_ids::TY_BIGINT { return leval_types::BIGINT; }
+    if k == core_ids::TY_BIGUINT { return leval_types::BIGUINT; }
+    leval_types::NONE
+}
+
+fn crowded(most: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    cert_text::number(&mut words,most as u64);
+    let text = cert_text::fill(b"expected at most {} scalar coordinates",&words,b"",b"");
+    put(&mut problem,&text);
+    false
+}
+
+// Stop before an oversized type is unfolded.
+fn unfold(p: &Image, ty: u64, most: usize, types: &mut Vec<u64>, problem: &mut Vec<u8>, left: usize) -> bool uses alloc decreases left {
+    if types.len() >= most { return crowded(most,&mut problem); }
+    if left == 0 { put(&mut problem,b"expected at most 32 levels of nesting"); return false; }
+    let one = scalar(&p,ty);
+    if one != leval_types::NONE { append(&mut types,one); return true; }
+    let k = tag(&p,ty);
+    if k == core_ids::TY_ARRAY && core_types::ty_ordinal(&p,ty) != 0 {
+        let inner = core_types::ty_child(&p,ty);
+        for i in 0u64..core_types::ty_ordinal(&p,ty) {
+            if !unfold(&p,inner,most,&mut types,&mut problem,left-1) { return false; }
+        }
+        return true;
+    }
+    if k == core_ids::TY_STRUCT {
+        let s = payload(&p,core_types::type_def(&p,payload(&p,ty)));
+        let list = get(&p,s,core_ids::STRUCTDEF_FIELDS);
+        if get(&p,s,core_ids::STRUCTDEF_COPY) == 0 || get(&p,s,core_ids::STRUCTDEF_LINEAR) != 0
+            || get(&p,s,core_ids::STRUCTDEF_ORIGIN) != 0 || len(&p,list) == 0 {
+            put(&mut problem,b"expected a nonempty Copy struct, got ");
+            core_types::put_name(&p,get(&p,s,core_ids::STRUCTDEF_NAME),&mut problem);
+            return false;
+        }
+        for i in 0usize..len(&p,list) {
+            if !unfold(&p,int_types::field_type(&p,list,i),most,&mut types,&mut problem,left-1) { return false; }
+        }
+        return true;
+    }
+    put(&mut problem,b"unsupported type ");
+    core_types::display(&p,ty,&mut problem);
+    put(&mut problem,b", expected bool, an integer, a nonempty fixed array or a Copy struct");
+    false
+}
+
+pub fn coordinates(p: &Image, ty: u64, most: usize, types: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc {
+    unfold(&p,ty,most,&mut types,&mut problem,LEVELS)
+}
+
+fn about(p: &Image, f: u64, words: &[u8], problem: &mut Vec<u8>) -> bool uses alloc {
+    core_types::put_name(&p,get(&p,f,core_ids::FUNC_NAME),&mut problem);
+    put(&mut problem,&words);
+    false
+}
+
+pub fn inputs(p: &Image, fid: usize, most: usize, types: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let f = func(&p,fid);
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    for i in 0usize..len(&p,params) {
+        let mode = get(&p,item(&p,params,i),core_ids::PARAM_MODE);
+        if mode != core_ids::PARAMMODE_VALUE && mode != core_ids::PARAMMODE_REF {
+            return about(&p,f,b" needs only value and shared reference parameters",&mut problem);
+        }
+        if !coordinates(&p,parameter(&p,f,i),most,&mut types,&mut problem) { return false; }
+    }
+    if types.len() == 0 { return about(&p,f,b" needs at least one input",&mut problem); }
+    true
+}
+
+pub fn output(p: &Image, fid: usize, most: usize, types: &mut Vec<u64>, problem: &mut Vec<u8>) -> bool uses alloc {
+    coordinates(&p,result_type(&p,fid),most,&mut types,&mut problem)
+}
+
+// ---- Values ------------------------------------------------------------------
+
+fn number(h: &mut Heap, ty: u64, words: &[u8]) -> V uses alloc {
+    if ty == leval_types::BOOL { return int_heap::boolean(words[0] != 48); }
+    match int_heap::parse(&mut h,ty,&words) { Some(v) => { return v; }, None => {}, }
+    // The interpreter refuses an argument without a type.
+    V { t: 0, d: 0 }
+}
+
+fn value(h: &mut Heap, p: &Image, ty: u64, c: &Cells, at: &mut usize, left: usize) -> V uses alloc decreases left {
+    let one = scalar(&p,ty);
+    if one != leval_types::NONE || left == 0 {
+        let i = at;
+        at = i+1;
+        return number(&mut h,one,&c.text[leval_cells::start(&c,i)..leval_cells::end(&c,i)]);
+    }
+    let fixed = tag(&p,ty) == core_ids::TY_ARRAY;
+    let id = payload(&p,ty);
+    let list = if fixed { 0u64 } else { int_types::struct_fields(&p,id) };
+    let n = if fixed { core_types::ty_ordinal(&p,ty) as usize } else { len(&p,list) };
+    let d = int_heap::block(&mut h,2*n,n as u64);
+    // A block can still hold old cells.
+    for i in 0usize..n { int_heap::set(&mut h,d,i,V { t: 0, d: 0 }); }
+    for i in 0usize..n {
+        let inner = if fixed { core_types::ty_child(&p,ty) } else { int_types::field_type(&p,list,i) };
+        let v = value(&mut h,&p,inner,&c,&mut at,left-1);
+        int_heap::set(&mut h,d,i,v);
+    }
+    if fixed { return V { t: int_heap::ARRAY, d: d }; }
+    V { t: int_heap::STRUCT | (id << 32), d: d }
+}
+
+pub fn arguments(h: &mut Heap, p: &Image, fid: usize, c: &Cells, row: usize, args: &mut Vec<u64>) uses alloc {
+    let f = func(&p,fid);
+    let mut at = row;
+    for i in 0usize..len(&p,get(&p,f,core_ids::FUNC_PARAMS)) {
+        let v = value(&mut h,&p,parameter(&p,f,i),&c,&mut at,LEVELS);
+        append(&mut args,v.t);
+        append(&mut args,v.d);
+    }
+}
+
+fn digits(h: &mut Heap, v: V, c: &mut Cells) uses alloc {
+    let mut words: Vec<u8> = vec_new();
+    if v.t & 31 == int_heap::BOOL { cert_text::byte(&mut words,if v.d == 0 { 48u8 } else { 49u8 }); }
+    else { int_heap::put_int(&mut h,v,&mut words); }
+    leval_cells::push(&mut c,&words);
+}
+
+pub fn flatten(h: &mut Heap, p: &Image, v: V, ty: u64, c: &mut Cells) -> bool uses alloc {
+    if !int_run::fits(&h,&p,v,ty) { return false; }
+    // The type has arrays and structures of scalars only.
+    let mut todo: Vec<u64> = vec_new();
+    append(&mut todo,v.t);
+    append(&mut todo,v.d);
+    let mut n = 2usize;
+    while n > 0 {
+        n -= 2;
+        let one = V { t: todo[n], d: todo[n+1] };
+        let k = one.t & 31;
+        if k != int_heap::ARRAY && k != int_heap::STRUCT { digits(&mut h,one,&mut c); continue; }
+        let mut left = int_heap::len(&h,one.d);
+        while left > 0 {
+            left -= 1;
+            let part = int_heap::at(&h,one.d,left);
+            if n == todo.len() { append(&mut todo,0); append(&mut todo,0); }
+            todo[n] = part.t;
+            todo[n+1] = part.d;
+            n += 2;
+        }
+    }
+    true
+}

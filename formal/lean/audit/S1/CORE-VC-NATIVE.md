@@ -9,22 +9,24 @@ Neither theorem takes `Bridge.Valid` as a premise.
 
 ## Reproduction
 
-Use Lean 4.30.0 with `leanchecker` and the matching
-Rust workspace. Keep each source snapshot in its own Cargo target directory.
-The matching test executable is the one printed by the second Cargo command.
+Use Lean 4.30.0 with `leanchecker` and the
+[Makoto toolchain](README.md#reproduce) built from the same source snapshot.
+The [proof observer](../../../../toolchain/nativeproof/observe/main.mkt) reports
+what the production verifier reads and computes for one receipt.
 The [driver](corevc_native.sh) builds the [receipt reader](../../../native/s1_scalar/README.md)
 and [Makoto renderer](render/README.md#direct-receipts) in a temporary directory.
 To reuse a checked renderer, set `S1_RENDER_DRIVER` to its absolute path.
 Export `KAMOTSU` for the independent Core reader.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu
-cargo test --release --locked --offline -p kamotsu --lib --no-run
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
+MAKOTO_SEED="$PWD/target/toolchain/makoto-seed" \
+  sh toolchain/nativeproof/observe/build.sh "$PROOF_OBSERVE"
 bash formal/lean/audit/S1/corevc_native.sh \
-  --kamotsu "$KAMOTSU" --harness "$KAMOTSU_TEST" --output "$NEW_DIRECTORY"
+  --kamotsu "$KAMOTSU" --harness "$PROOF_OBSERVE" --output "$NEW_DIRECTORY"
 ```
 
-Set the first two paths to the executables just built. The output directory
+`PROOF_OBSERVE` names a new file. The output directory
 must be new. From a clean directory the driver builds the transitive import
 closure and invokes `leanchecker` after each Lean compilation. To reuse a
 previously checked private closure, add `--reuse-imports DIRECTORY`. That mode
@@ -33,7 +35,7 @@ cached object byte for byte. Only use an already verified, trusted cache.
 The four bridge modules and seven fresh observations always get compiled
 and checked again. The recorded run reused 158 previously built prerequisites.
 
-The recorded arm64 macOS run used the frozen compiler
+The recorded arm64 macOS run used the former Rust programs, the frozen compiler
 `397fa13b7835d1847ee53d1553a181b15cdf76d772ef35d3f4295d0febeae3c3`
 and test executable
 `1220c484d8caa4f12ca9ef2a532d71cf099b7448460c4d3e6f7e9f15138c8cbd`.
@@ -120,7 +122,7 @@ s=formal/lean/audit/S1
 work=$(mktemp -d)
 for program in distance loop rec; do
   bash "$s/corevc_native.sh" --program "$program" \
-    --kamotsu "$KAMOTSU" --harness "$KAMOTSU_TEST" \
+    --kamotsu "$KAMOTSU" --harness "$PROOF_OBSERVE" \
     --reuse-imports "$NEW_DIRECTORY" --output "$work/$program"
 done
 bash "$s/corevc_native.sh" --inventory --kamotsu "$KAMOTSU" --checked "$work/distance" \

@@ -1,0 +1,147 @@
+// Explain a failed fit. Only an unrestricted teacher can narrow the
+// sampling domain. The table hint depends on the initial observations.
+use cert_text::copy;
+use cert_text::number;
+use cert_text::put;
+use models::Node;
+use models::Term;
+use search::Candidate;
+
+// A table may repeat an input, provided every copy has the same label.
+pub const CONFLICT: usize = 7;
+
+pub fn search_error(code: usize) -> Vec<u8> uses alloc {
+    if code == options::SHAPE {
+        return copy(b"exact fitting needs one label for each of at least one row");
+    }
+    if code == options::WIDTH {
+        return copy(b"exact fitting needs the same 1..=16 inputs in every row");
+    }
+    if code == options::NEGATIVE { return copy(b"the error budget must be nonnegative"); }
+    if code == options::RANGE { return copy(b"a label is outside the result type"); }
+    if code == options::TOO_LARGE { return copy(b"a table model takes at most 64 rows"); }
+    if code == CONFLICT { return copy(b"a table model needs distinct inputs"); }
+    if code == options::FAMILY {
+        return copy(b"exact learning supports --architecture auto, constant, affine, polynomial, piecewise, tree, relu or table");
+    }
+    copy(b"exact fitting failed")
+}
+
+pub fn family_name(family: usize) -> Vec<u8> uses alloc {
+    if family == options::CONSTANT { return copy(b"constant"); }
+    if family == options::AFFINE { return copy(b"affine"); }
+    if family == options::POLYNOMIAL { return copy(b"polynomial"); }
+    if family == options::PIECEWISE { return copy(b"piecewise"); }
+    if family == options::TABLE { return copy(b"table"); }
+    copy(b"auto")
+}
+
+pub fn describe_kind(nodes: &[Node], terms: &[Term], c: &Candidate) -> Vec<u8> uses alloc {
+    if c.family == options::AFFINE { return copy(b"an affine model"); }
+    if c.family == options::POLYNOMIAL {
+        let mut out = copy(b"a polynomial model of degree ");
+        number(&mut out,models::degree(&nodes,&terms,c.root) as u64);
+        return out;
+    }
+    if c.family == options::PIECEWISE || c.family == options::TABLE {
+        let count = models::leaves(&nodes,&terms,c.root);
+        if c.family == options::PIECEWISE {
+            let mut out = copy(b"a piecewise model with ");
+            number(&mut out,count as u64);
+            put(&mut out,b" formulas");
+            return out;
+        }
+        let mut out = copy(b"a table with ");
+        number(&mut out,count as u64);
+        put(&mut out,b" cells");
+        return out;
+    }
+    let name = family_name(c.family);
+    cert_text::fill(b"a {} model",&name,b"",b"")
+}
+
+// The largest model determines the description. The last output wins
+// a size tie. The largest measured error can belong to a different one.
+pub fn worst(choices: &[Candidate]) -> usize {
+    assert choices.len() != 0;
+    let mut at = 0usize;
+    for i in 1usize..choices.len() {
+        let prior = choices[at];
+        let next = choices[i];
+        if next.size >= prior.size { at = i; }
+    }
+    at
+}
+
+fn decimal(n: BigInt) -> Vec<u8> uses alloc {
+    let value = match lex_formula::literal(n,b"") {
+        Some(digits) => digits,
+        None => { assert false; return vec_new(); },
+    };
+    value
+}
+
+// Nonnegative errors longer than forty digits get a lower bound. Check
+// the cutoff before formatting so even a huge score stays cheap to show.
+pub fn text_error(n: BigInt) -> Vec<u8> uses alloc {
+    let scale = 100000000000000000000BigInt;
+    if n < scale*scale { return decimal(n); }
+    let mut out = copy(b"at least 2^");
+    number(&mut out,(domain::bits(n)-1) as u64);
+    out
+}
+
+pub fn explain(wanted: BigInt, family: usize, size: usize, missed_family: usize,
+               missed_rows: usize, budget: BigInt, nodes: &[Node], terms: &[Term],
+               choices: &[Candidate], rows: usize) -> Vec<u8> uses alloc {
+    reason(wanted,family,size,missed_family,missed_rows,budget,&nodes,&terms,&choices,rows,false)
+}
+
+pub fn reason(wanted: BigInt, family: usize, size: usize, missed_family: usize,
+              missed_rows: usize, budget: BigInt, nodes: &[Node], terms: &[Term],
+              choices: &[Candidate], rows: usize, unrestricted: bool) -> Vec<u8> uses alloc {
+    let mut out = copy(b"no model ");
+    if wanted == 0 {
+        put(&mut out,b"reproduces every observation exactly");
+    } else {
+        let amount = text_error(wanted);
+        put(&mut out,b"stays within --max-error ");
+        put(&mut out,&amount);
+    }
+    if choices.len() == 0 {
+        let name = family_name(missed_family);
+        put(&mut out,b". The closest ");
+        put(&mut out,&name);
+        put(&mut out,b" model still misses some of ");
+        number(&mut out,missed_rows as u64);
+        put(&mut out,b" inputs");
+    } else {
+        let choice = choices[worst(&choices)];
+        let kind = describe_kind(&nodes,&terms,&choice);
+        let mut maximum = 0BigInt;
+        for i in 0usize..choices.len() {
+            let c = choices[i];
+            let score = c.score;
+            if score.max_error > maximum { maximum = score.max_error; }
+        }
+        let error = text_error(maximum);
+        // The suggested command needs the exact decimal budget.
+        let digits = decimal(budget);
+        put(&mut out,b". The best one found is ");
+        put(&mut out,&kind);
+        put(&mut out,b" with maximum error ");
+        put(&mut out,&error);
+        put(&mut out,b" on ");
+        number(&mut out,rows as u64);
+        put(&mut out,b" inputs. To accept that error, rerun with --max-error ");
+        put(&mut out,&digits);
+    }
+    if unrestricted {
+        put(&mut out,b". Restrict the inputs with --bounds or --inputs to learn a smaller domain");
+    }
+    if family != options::TABLE && size <= 64 {
+        put(&mut out,b". Use --architecture table to repeat the observations without generalizing");
+    }
+    put(&mut out,b". Nothing was written");
+    out
+}

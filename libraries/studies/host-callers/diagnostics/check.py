@@ -191,6 +191,9 @@ def inspect(tools, directory, env, *, baseline=None, opened=None, profile=MODULA
         args.append("--open-goals")
     if name == "iroha_config":
         args.append("--run")
+    linked = name in ("iroha", "iroha_p2p")
+    if linked:
+        args.append("--outcomes")
     result = subprocess.run(args, cwd=directory, env=env, text=True,
                             input="".join(line + "\n" for line in inventory), stdout=subprocess.PIPE, check=True)
     lines = result.stdout.splitlines()
@@ -200,6 +203,12 @@ def inspect(tools, directory, env, *, baseline=None, opened=None, profile=MODULA
         opened.extend(open_inventory(name, modules, rows, lines))
         lines = [line for line in lines if not line.startswith("open goal\t")]
     print("\n".join(lines))
+    if linked:
+        # The test programs of the drivers check the stated outcomes against the
+        # contracts only. This run compares them with the returned values.
+        if not lines[-1].startswith("all outcomes\t"):
+            raise ValueError(f"The examples of {name} did not run")
+        lines.pop()
     print(f"{name} proof profile {profile}")
     contract = contract_inventory().get(name)
     strengthened = contract and tree == contract["strengthened"] and profile == MODULAR

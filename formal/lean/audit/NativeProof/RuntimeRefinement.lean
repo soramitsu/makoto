@@ -1,50 +1,52 @@
 import audit.NativeProof.RuntimeVerdict
 import audit.NativeProof.RuntimeRefinementSource
+import audit.NativeProof.HostWord
 import audit.NativeProof.AxiomCheck
 
-/-! The obligation that remains between the Rust interpreter and the source-matched executable
-model.
+/-! The obligation that remains between the production interpreter and the source-matched
+executable model.
 
-`Calls` records the results of real `Interpreter::run_function` calls as a relation between
-the transported arguments and an observed result. It is not assumed to be a function: a real
-execution may depend on the platform, on scheduling, on whether the interpreter thread could
-be started, or on any history. `Host` is `kernel::check` over those results: the transport is
-the extracted `build` (`host_matrix.sh`), and the outcome conversion `verdict` is generated
-from the final `match run.outcome` by `runtime_refinement.sh`. `Refines` is the property the
-real calls must have. It constrains only results `Returned(Bool(true))`; the empty relation
-satisfies it, so it says nothing about whether a real call accepts.
+`Calls` records the results of real calls of `int_run::call` in toolchain/interp as a relation
+between the transported arguments and an observed result. It is not assumed to be a function: a
+real execution may depend on the platform, on memory or on any history of the interpreter that
+`np_audited` keeps between calls. `Host` is `np_kernel::check` over those results: the transport
+is the lifted `build` (`host_matrix.sh`), and the conversion `verdict` is lifted from the end of
+`np_audited::contradiction` by `runtime_refinement.sh`. `Refines` is the property the real calls
+must have. It constrains only a returned `true`. The empty relation satisfies it, so it says
+nothing about whether a real call accepts.
 
 `refinement_suffices` is a sufficiency theorem for this modeled host: given `Refines`, the four
 erased-program equations of the audited checker and a width-compatible integer assignment,
-every result `Ok(true)` refutes that assignment for the original signed rows. For the fixed
+every accepted result refutes that assignment for the original signed rows. For the fixed
 audited program the four equations are the existing generated theorems `programErasure`
 (`kernel_model/src/model.mkt`) with `exactMatrix`, `exactAdder`, `exactProduct` and `exactComparator`
 (`core_witness.sh`), and `inMemory` (`core_memory.sh`) identifies the in-memory program.
 
-`runtime_refinement.sh` checks only these source facts: the exact `Interpreter` fields; that
-the constants cache is accessed only for checking constants and invalidating the cache
-when limits change, and that
-`Interpreter` is constructed only by the reviewed initializer; the exact initializer of a
-`Machine`; the exact thread wrapper `on_big_stack`, which turns a thread start failure or a
-returned panic into an `Err`; that no `.rs` file under makoto-core/src names, outside comments
-and literals, a listed interior-mutability type, an atomic (excluding the reviewed Makoto mutex and
-atomic operation tags), a thread-local, `static mut` or the
-Rust keyword for unchecked code, and none under makoto-interp/src that keyword or `static mut`;
-the `Outcome` variants; that code before the call in `kernel::check` can only return
-`Ok(false)` or an error; and the final outcome match. Items are found by their token sequence,
-with comments and literals read as Rust reads them. These checks do not establish
-that `Refines` holds, that calls are deterministic, or that no other shared state exists. The
-remaining obligation is `Refines` for the relation of every real execution that returns. -/
+`host_call` compares the source with these facts: the functions listed in
+`host_call/reviewed.txt` have the reviewed text apart from the expressions that are lifted into
+the models. The driver resets the interpreter before every call and prepares one frame from the
+three transported arguments. In all modules that `np_kernel` reaches, the only writes to the
+settings of an interpreter are the reset of its watched frame and the driver's choice to check no
+contracts, so its two limits are those of a new interpreter. `HostWord` proves that the word
+operations of the production interpreter have the results of the word model for every pair of
+words. `runtime_refinement.sh` also runs the driver with the audited program on recorded calls,
+at their exact step counts and one step below. These checks do not establish that `Refines`
+holds: the correspondence between the reviewed functions and the frame model is a review, not a
+theorem. The remaining obligation is `Refines` for the relation of every real execution that
+returns.
+
+Until revision 48cecfbf this module described the Rust interpreter in crates/makoto-interp and
+`kernel::check` in crates/kamotsu. The theorems are the same. -/
 namespace NativeProof.RuntimeRefinement
 open RuntimeVerdict RuntimeMachine HostMatrixSource CoreExec RuntimeTrace
 
-/-- The results of real `Interpreter::run_function` calls: `calls cells weights cols o` holds
-when some real execution of the call on the transported cell words, weight words and column
-count produced `o`. `.error` stands for every `Err`, including thread start failures and
-returned panics. -/
+/-- The results of real calls of `int_run::call`: `calls cells weights cols o` holds when some
+real execution of the call on the transported cell words, weight words and column count
+produced `o`. `.error` stands for a call that ended without an outcome, such as one whose
+arguments `int_run::prepare` refused. -/
 abbrev Calls := List Nat → List Nat → Nat → Except Unit Outcome → Prop
 
-/-- The results `kernel::check` can produce when its interpreter call produces results in
+/-- The results `np_kernel::check` can produce when its interpreter call produces results in
 `calls`. -/
 def Host (calls : Calls) (rows : List (List Coeff)) (ws : List Weight) (result : Except Unit Bool) : Prop :=
   match build rows ws with

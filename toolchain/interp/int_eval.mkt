@@ -428,7 +428,7 @@ fn drop_to(e: &mut Eval, h: &mut Heap, top: usize) uses alloc {
     }
 }
 
-// Replace the top n values by one that does not alias them.
+// Replace the top n values with an independently owned one.
 fn settle(e: &mut Eval, h: &mut Heap, n: usize, v: V) uses alloc {
     let top = e.top-n;
     drop_to(&mut e,&mut h,top);
@@ -485,13 +485,16 @@ fn search(h: &mut Heap, d: u64, stride: usize, key: V, found: &mut bool) -> usiz
     low
 }
 
-// Insert or replace at a position of a sorted block. The reference to the
-// block passes to the result.
+// Insert a new key, consuming the block and the new entry. At the end we
+// can grow an unshared block in place instead of copying every prefix.
 fn insert(h: &mut Heap, v: V, i: usize, stride: usize, key: V, value: V) -> V uses alloc {
     let n = int_heap::len(&h,v.d);
-    let mut out = V { t: v.t, d: int_heap::slice(&mut h,v.d,0,i*stride,n-i*stride+stride) };
+    let append = i*stride == n;
+    let mut out = if append { int_heap::own(&mut h,v) }
+        else { V { t: v.t, d: int_heap::slice(&mut h,v.d,0,i*stride,n-i*stride+stride) } };
     out = int_heap::push(&mut h,out,key);
     if stride == 2 { out = int_heap::push(&mut h,out,value); }
+    if append { return out; }
     for k in i*stride..n {
         let x = int_heap::copy_at(&mut h,v.d,k);
         out = int_heap::push(&mut h,out,x);
@@ -532,7 +535,7 @@ fn index_of(v: V, n: usize) -> usize {
     match int_heap::to_word(v) { Some(k) => { if k < n as u64 { k as usize } else { n } }, None => n, }
 }
 
-fn sequence_operation(e: &mut Eval, h: &mut Heap, k: u64, span: u64) -> V uses alloc {
+fn sequence_operation(e: &mut Eval, h: &mut Heap, k: u64, span: u64, views: bool) -> V uses alloc {
     if k == INDEX {
         let s = int_heap::inside(&h,peek(&e,1));
         let i = peek(&e,0);
@@ -588,7 +591,8 @@ fn sequence_operation(e: &mut Eval, h: &mut Heap, k: u64, span: u64) -> V uses a
             int_heap::put_word(&mut text,n as u64);
             return domain(&e,&mut h,span,&text);
         }
-        let out = int_heap::read_slice(&mut h,s.d,low,high);
+        let out = if views { int_heap::subrange(&mut h,s.d,low,high) }
+            else { int_heap::read_slice(&mut h,s.d,low,high) };
         settle(&mut e,&mut h,3,out);
         return FINE;
     }
@@ -608,12 +612,30 @@ fn sequence_operation(e: &mut Eval, h: &mut Heap, k: u64, span: u64) -> V uses a
     if !is_sequence(t) { return unexpected(&mut h,b"a sequence expression",t); }
     let n = int_heap::len(&h,s.d);
     let m = int_heap::len(&h,t.d);
-    let mut out = V { t: int_heap::ARRAY, d: int_heap::slice(&mut h,s.d,0,n,m) };
+    if n == 0 || m == 0 {
+        let out = if n == 0 { int_heap::read_slice(&mut h,t.d,0,m) }
+            else { int_heap::read_slice(&mut h,s.d,0,n) };
+        settle(&mut e,&mut h,2,out);
+        return FINE;
+    }
+    // Drop the receiver (possibly a wrapper) before checking ownership.
+    // Keep the right operand on the stack: it may share the left block.
+    int_heap::retain(&mut h,s);
+    e.top -= 1;
+    settle(&mut e,&mut h,1,x);
+    let mut out = V { t: int_heap::ARRAY, d: s.d };
+    if m <= n && h.cells[s.d as usize] == 1 {
+        out = int_heap::own(&mut h,out);
+    } else {
+        // Reserve the full result when copying a shared or shorter prefix.
+        out.d = int_heap::slice(&mut h,s.d,0,n,m);
+        int_heap::release(&mut h,s);
+    }
     for i in 0usize..m {
         let y = int_heap::copy_at(&mut h,t.d,i);
         out = int_heap::push(&mut h,out,y);
     }
-    settle(&mut e,&mut h,2,out);
+    settle(&mut e,&mut h,1,out);
     FINE
 }
 
@@ -650,24 +672,76 @@ fn collection_operation(e: &mut Eval, h: &mut Heap, k: u64) -> V uses alloc {
     }
     if k == SET_CONTAINS { settle(&mut e,&mut h,2,int_heap::boolean(found)); return FINE; }
     int_heap::retain(&mut h,c);
-    let mut r = c;
-    if k == MAP_INSERT {
-        let value = peek(&e,0);
-        int_heap::retain(&mut h,value);
-        if found {
-            r = int_heap::own(&mut h,c);
-            int_heap::replace(&mut h,r.d,2*at+1,value);
-        } else {
-            int_heap::retain(&mut h,key);
-            r = insert(&mut h,c,at,2,key,value);
-        }
-        settle(&mut e,&mut h,3,r);
+    if !found && (k == MAP_INSERT || k == SET_INSERT) {
+        // Transfer the key and value off the stack. Drop the receiver
+        // (possibly a Box or Shared) before testing ownership of c.
+        let value = if map { peek(&e,0) } else { FINE };
+        e.top -= stride;
+        settle(&mut e,&mut h,1,FINE);
+        let out = insert(&mut h,c,at,stride,key,value);
+        put_top(&mut e,0,out);
         return FINE;
     }
-    if k == SET_INSERT && !found { int_heap::retain(&mut h,key); r = insert(&mut h,c,at,1,key,FINE); }
+    let mut r = c;
+    if k == MAP_INSERT {
+        // Move the value out, then drop the lookup key and receiver
+        // before checking whether the retained map is unique.
+        let value = peek(&e,0);
+        e.top -= 1;
+        settle(&mut e,&mut h,2,FINE);
+        r = int_heap::own(&mut h,c);
+        int_heap::replace(&mut h,r.d,2*at+1,value);
+        put_top(&mut e,0,r);
+        return FINE;
+    }
     if k != SET_INSERT && found { r = erase(&mut h,c,at,stride); }
     settle(&mut e,&mut h,2,r);
     FINE
+}
+
+// Exercise ownership at the stack boundary, including a shared wrapper
+// whose inner block has just one reference.
+#[test]
+fn sorted_inserts_preserve_shared_prefixes() uses alloc {
+    let mut h = int_heap::heap();
+    let mut e = eval(100,10);
+    let keys = [2u64,3,4,1];
+    for stride in 1usize..3 {
+        let op = if stride == 2 { MAP_INSERT } else { SET_INSERT };
+        let t = if stride == 2 { int_heap::MAP } else { int_heap::SET };
+        let d = int_heap::block(&mut h,8*stride,0);
+        let mut saved = FINE;
+        push(&mut e,V { t: t, d: d });
+        for i in 0usize..4 {
+            let receiver = peek(&e,0);
+            let wrapper = int_heap::wrap_one(&mut h,int_heap::SHARED,receiver);
+            put_top(&mut e,0,wrapper);
+            if i == 2 { int_heap::retain(&mut h,wrapper); saved = wrapper; }
+            let key = int_heap::wrap_one(&mut h,int_heap::SOME,int_heap::number(int_heap::MATH,keys[i]));
+            push(&mut e,key);
+            if stride == 2 { int_heap::retain(&mut h,key); push(&mut e,key); }
+            let bad = collection_operation(&mut e,&mut h,op);
+            assert bad.t == 0 && e.top == 1;
+            let built = peek(&e,0);
+            assert built.t == t && int_heap::len(&h,built.d) == (i+1)*stride;
+            if i < 2 { assert built.d == d; }
+            else { assert built.d != d; }
+        }
+        let built = peek(&e,0);
+        for i in 0usize..4*stride {
+            let x = int_heap::at(&h,built.d,i);
+            assert int_heap::at(&h,x.d,0).d == (i/stride+1) as u64;
+        }
+        drop_to(&mut e,&mut h,0);
+        assert int_heap::inside(&h,saved).d == d && int_heap::len(&h,d) == 2*stride;
+        for i in 0usize..2*stride {
+            let x = int_heap::at(&h,d,i);
+            assert int_heap::at(&h,x.d,0).d == (i/stride+2) as u64;
+            assert h.cells[x.d as usize] == stride as u64;
+        }
+        int_heap::release(&mut h,saved);
+        assert h.live == 0;
+    }
 }
 
 fn machine_operation(e: &mut Eval, h: &mut Heap, a: u64, span: u64) -> V uses alloc {
@@ -878,7 +952,7 @@ fn end_call(e: &mut Eval, h: &mut Heap, k: usize, v: V) uses alloc {
 // ---- The machine ------------------------------------------------------------------------------
 
 // Run a unit. `own_value` is `self` for a predicate and EMPTY otherwise.
-fn run(e: &mut Eval, h: &mut Heap, p: &Image, start: usize, own_value: V) -> V uses alloc {
+fn run(e: &mut Eval, h: &mut Heap, p: &Image, start: usize, own_value: V, views: bool) -> V uses alloc {
     let bottom = e.frame;
     let floor = e.top;
     enter(&mut e,start,0,floor,EVALUATION,0,0);
@@ -973,7 +1047,7 @@ fn run(e: &mut Eval, h: &mut Heap, p: &Image, start: usize, own_value: V) -> V u
         else if k >= INDEX && k <= CONCAT {
             let mut span = 0u64;
             if k <= SUBRANGE { span = e.c.words[pc]; pc += 1; }
-            bad = sequence_operation(&mut e,&mut h,k,span);
+            bad = sequence_operation(&mut e,&mut h,k,span,views);
         }
         else if k == HEAD {
             let end = e.c.words[pc] as usize;
@@ -1220,7 +1294,7 @@ fn run(e: &mut Eval, h: &mut Heap, p: &Image, start: usize, own_value: V) -> V u
 // The value of an expression in the current state, or a failure.
 pub fn evaluate(e: &mut Eval, h: &mut Heap, p: &Image, expr: u64) -> V uses alloc {
     let unit = int_code::unit(&mut e.c,&mut h,&p,expr,int_code::FRAME);
-    run(&mut e,&mut h,&p,unit,FINE)
+    run(&mut e,&mut h,&p,unit,FINE,false)
 }
 
 fn proposition(h: &mut Heap, v: V) -> V uses alloc {
@@ -1231,7 +1305,11 @@ fn proposition(h: &mut Heap, v: V) -> V uses alloc {
 }
 
 pub fn truth(e: &mut Eval, h: &mut Heap, p: &Image, expr: u64) -> V uses alloc {
-    let v = evaluate(&mut e,&mut h,&p,expr);
+    // Recursive calls can memoize views across checks in one run. Only
+    // ghost values and measures share that cache. Executable example
+    // arguments use fresh(false), evaluate and then to_exec.
+    let unit = int_code::unit(&mut e.c,&mut h,&p,expr,int_code::FRAME);
+    let v = run(&mut e,&mut h,&p,unit,FINE,true);
     proposition(&mut h,v)
 }
 
@@ -1260,7 +1338,7 @@ pub fn refinement_holds(e: &mut Eval, h: &mut Heap, p: &Image, id: u64, v: V) ->
     let def = type_def(&p,id);
     if tag(&p,def) != TYPEDEF_REFINE { return refusal(&mut h,&p,NOT_A_REFINEMENT,id); }
     let unit = int_code::unit(&mut e.c,&mut h,&p,get(&p,payload(&p,def),REFINEDEF_PRED),int_code::SELF);
-    let r = run(&mut e,&mut h,&p,unit,v);
+    let r = run(&mut e,&mut h,&p,unit,v,true);
     proposition(&mut h,r)
 }
 

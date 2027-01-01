@@ -5,7 +5,8 @@
 // Interface
 //   Doc, new                                      the arena
 //   NULL BOOL INTEGER STRING ARRAY TABLE          node kinds
-//   FLOAT DATETIME                                TOML only, kept to report
+//   FLOAT DATETIME                                kept to report, or by
+//                                                 cert_json::any with its text
 //   null, boolean, integer, string, array, table  add a detached node
 //   push, member, set                             attach a child
 //   put_text, put_flag, put_integer, put_table,   add a member in one step
@@ -23,8 +24,11 @@
 //   get, put                                      one cell of a node
 //
 // NONE is the index of no node. Children keep insertion order. Canonical
-// JSON sorts members by the UTF-8 bytes of their keys. Writing a float, a
-// date-time or a repeated key aborts: every reader refuses them first.
+// JSON sorts members by the UTF-8 bytes of their keys. It has no floats,
+// date-times or repeated keys, and writing one aborts. cert_json::read, its
+// parse and the TOML readers refuse them first. Only cert_json::any lets a
+// float and a repeated key through: graft keeps both, same compares them, and
+// its callers write such a value themselves.
 
 use cert_text::byte;
 use cert_text::cell;
@@ -327,7 +331,7 @@ pub fn set(d: &mut Doc, parent: usize, name: &[u8], child: usize) uses alloc {
 fn copy(d: &mut Doc, from: &Doc, n: usize, depth: usize) -> usize uses alloc decreases depth {
     assert depth > 0;
     let made = other(&mut d,kind(&from,n),value(&from,n));
-    if kind(&from,n) == STRING {
+    if kind(&from,n) == STRING || kind(&from,n) == FLOAT {
         d.cells[made*ROW+TEXT] = d.pool.len();
         cert_text::put(&mut d.pool,&from.pool[get(&from,n,TEXT)..get(&from,n,TEXT_END)]);
         d.cells[made*ROW+TEXT_END] = d.pool.len();
@@ -409,10 +413,40 @@ pub fn canonical(d: &Doc, n: usize) -> Vec<u8> uses alloc {
     out
 }
 
-/// Equal values, wherever they are and in whatever member order.
+// Numbers that are no signed 64-bit integers have the shortest text that
+// reads back, so equal ones have equal texts but for the sign of zero. Without
+// a text, as from TOML, the value is not known and equals nothing.
+fn same_number(a: &Doc, i: usize, b: &Doc, j: usize) -> bool uses alloc {
+    let x = text(&a,i);
+    let y = text(&b,j);
+    let zero = b"0.0";
+    let x_zero = compare(&x,&zero) == 0 || compare(&x,b"-0.0") == 0;
+    let y_zero = compare(&y,&zero) == 0 || compare(&y,b"-0.0") == 0;
+    x.len() > 0 && (compare(&x,&y) == 0 || x_zero && y_zero)
+}
+
+fn equal(a: &Doc, i: usize, b: &Doc, j: usize, depth: usize) -> bool uses alloc decreases depth {
+    assert depth > 0;
+    let k = kind(&a,i);
+    if k != kind(&b,j) { return false; }
+    if k == NULL { return true; }
+    if k == BOOL || k == INTEGER { return value(&a,i) == value(&b,j); }
+    if k == STRING { return compare_text(&a,i,&b,j) == 0; }
+    if k == FLOAT { return same_number(&a,i,&b,j); }
+    if k == DATETIME { return false; }
+    let x = last_members(&a,i);
+    let y = last_members(&b,j);
+    if x.len() != y.len() { return false; }
+    for n in 0usize..x.len() {
+        if k == TABLE && compare_keys(&a,x[n],&b,y[n]) != 0 { return false; }
+        if !equal(&a,x[n],&b,y[n],depth-1) { return false; }
+    }
+    true
+}
+
+/// Equal values, wherever they are and in whatever member order. Of a
+/// repeated key the last member counts.
 pub fn same(a: &Doc, i: usize, b: &Doc, j: usize) -> bool uses alloc {
     if i == NONE || j == NONE { return i == j; }
-    let x = canonical(&a,i);
-    let y = canonical(&b,j);
-    compare(&x,&y) == 0
+    equal(&a,i,&b,j,DEPTH)
 }

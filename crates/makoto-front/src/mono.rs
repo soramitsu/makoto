@@ -666,6 +666,3 @@ pub fn rewrite_calls(block: &mut [makoto_core::Stmt], id: &impl Fn(FnId) -> FnId
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

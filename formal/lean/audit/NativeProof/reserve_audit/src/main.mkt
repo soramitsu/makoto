@@ -36,9 +36,9 @@ fn small(value: u128) -> u64 {
     value as u64
 }
 
-fn row(out: &mut Writer, wide: bool, rust: bool, width: u64, len: u64,
+fn row(out: &mut Writer, wide: bool, interp: bool, width: u64, len: u64,
        cap: u64, add: u64, deny: bool) uses alloc {
-    if wide && !rust { field(&mut out, width); }
+    if wide && !interp { field(&mut out, width); }
     field(&mut out, len);
     field(&mut out, cap);
     field(&mut out, add);
@@ -59,7 +59,7 @@ fn row(out: &mut Writer, wide: bool, rust: bool, width: u64, len: u64,
     else { put(&mut out, b"0 "); }
     field(&mut out, after);
     number(&mut out, small(request));
-    if rust {
+    if interp {
         put(&mut out, b" ");
         number(&mut out, width);
     }
@@ -73,7 +73,7 @@ fn difference(a: u64, b: u64) -> u64 {
 
 // Visit the distinct additions in ascending order, including the two
 // wraparound probes and the first size over the allocation limit.
-fn edges(out: &mut Writer, wide: bool, rust: bool, width: u64, limit: u64, cap: u64) uses alloc {
+fn edges(out: &mut Writer, wide: bool, interp: bool, width: u64, limit: u64, cap: u64) uses alloc {
     if limit == u64::MAX { return; }
     let mut one = 1u64;
     if wide || cap == 0 { one = 0; }
@@ -93,8 +93,8 @@ fn edges(out: &mut Writer, wide: bool, rust: bool, width: u64, limit: u64, cap: 
                 if adds[k] < add && (j == 0 || adds[k] > last) { add = adds[k]; }
             }
             // Synthetic headers must never reach a real allocation.
-            row(&mut out, wide, rust, width, len, cap, add, true);
-            if wide && rust && cap > 16 {
+            row(&mut out, wide, interp, width, len, cap, add, true);
+            if wide && interp && cap > 16 {
                 row(&mut out, true, true, width, len, cap, add, false);
             }
             if add == u64::MAX { break; }
@@ -103,15 +103,15 @@ fn edges(out: &mut Writer, wide: bool, rust: bool, width: u64, limit: u64, cap: 
     }
 }
 
-fn cases(out: &mut Writer, wide: bool, rust: bool) uses alloc {
+fn cases(out: &mut Writer, wide: bool, interp: bool) uses alloc {
     let mut width = 1u64;
     let mut additions = 41usize;
     if wide { width = 48; additions = 34; }
     for cap in 0usize..17 {
         for len in 0usize..cap + 1 {
             for add in 0usize..additions {
-                row(&mut out, wide, rust, width, len as u64, cap as u64, add as u64, false);
-                row(&mut out, wide, rust, width, len as u64, cap as u64, add as u64, true);
+                row(&mut out, wide, interp, width, len as u64, cap as u64, add as u64, false);
+                row(&mut out, wide, interp, width, len as u64, cap as u64, add as u64, true);
             }
         }
     }
@@ -125,12 +125,12 @@ fn cases(out: &mut Writer, wide: bool, rust: bool) uses alloc {
         let caps = [0u64, 1, half - 1, half, half + 1, limit - 1, limit, limit + 1, u64::MAX];
         for j in 0usize..9 {
             if wide && j >= 7 { break; }
-            edges(&mut out, wide, rust, w, limit, caps[j]);
+            edges(&mut out, wide, interp, w, limit, caps[j]);
         }
         if !wide { break; }
     }
     // A zero marker denotes a padded stride outside the u64 range.
-    if rust && wide { put(&mut out, b"0 0 0 0 1 0 0 0\n0 0 1 0 0 0 0 0\n"); }
+    if interp && wide { put(&mut out, b"0 0 0 0 1 0 0 0\n0 0 1 0 0 0 0 0\n"); }
 }
 
 fn save(name: &[u8], data: &[u8]) -> Option<()> uses fs {
@@ -140,12 +140,12 @@ fn save(name: &[u8], data: &[u8]) -> Option<()> uses fs {
     }
 }
 
-fn generate(wide: bool, rust: bool) -> Option<()> uses fs, alloc {
+fn generate(wide: bool, interp: bool) -> Option<()> uses fs, alloc {
     let mut out = writer();
-    if !wide { cases(&mut out, false, rust); }
-    if wide || rust { cases(&mut out, true, rust); }
+    if !wide { cases(&mut out, false, interp); }
+    if wide || interp { cases(&mut out, true, interp); }
     let data = finish(out)?;
-    if rust { return save(b"rust.rows", &data); }
+    if interp { return save(b"interp.rows", &data); }
     save(b"c.rows", &data)
 }
 
@@ -185,22 +185,27 @@ fn pin(d: &[u8], first: &[u8], stop: &[u8], expected: &[u8]) -> Option<()> uses 
     review(&data, &expected)
 }
 
-fn layout(source: &[u8]) -> Option<()> {
-    let q = find(&source, b"#[cfg(test)]", 0);
-    review(&source[0..q], b"537baa845b3d525a940e6742d5b87f3f406e504f76dbc306d31422eb5e0b7965")
+// The element sizes of the interpreter.
+fn layout(builtin: &[u8], types: &[u8]) -> Option<()> uses alloc {
+    pin(&builtin, b"// The storage of one element, by", b"fn reserve(",
+        b"22a125e071ab3db3862cbd0f385d9959f33e90d31bb7aaa9385d0c7d301dcba4")?;
+    pin(&types, b"pub fn strip(", b"\n}\n",
+        b"41515ab3695ba42cf1f798e45ad65e0039e916c284cddd5c9e4145621cd20cd4")
 }
 
+// Those of the C representation.
 fn layouts() -> Option<()> uses fs, env, alloc {
-    let interpreter = input(2)?;
-    layout(&interpreter)?;
-    let emitter = input(3)?;
-    pin(&emitter, b"    fn define(", b"    fn scalar_name(",
-        b"5e5f3c44d1d19b0a209866a000bcc6b23b287c2eb3e06cc6498b8b71502f8d7a")?;
-    let ty = input(4)?;
-    pin(&ty, b"    pub fn bits(", b"\n    }",
-        b"681777d65c44d2cd792a181baddfb936a0d28ca58af0b5d574d7d5c8718d7928")?;
-    pin(&ty, b"    pub fn base<'a>", b"\n    }",
-        b"287225c9f0693cf7ca828c2e5c1edb2a75713d23412b9aa0cc3ca9a8cd94708c")
+    let builtin = input(2)?;
+    let types = input(3)?;
+    layout(&builtin, &types)?;
+    let emitter = input(4)?;
+    pin(&emitter, b"pub fn niche(", b"\npub fn name(",
+        b"be7b497f92ac78d764c938a4e98f98f2edaba48fc91ee48256a78e3eef5d6555")?;
+    let ty = input(5)?;
+    pin(&ty, b"pub fn bits(", b"\n}\n",
+        b"5454e96821315bda675800ec7336e4b1ea3b1c0001f3bff96a74ce126cd6329e")?;
+    pin(&ty, b"pub fn base(", b"\n}\n",
+        b"5c5175124eda07c5bcd0f853ac7a4bf6de57fd3ec5ff59540e284361b600733d")
 }
 
 // Inspect exactly the neighbouring lines that set up and complete each
@@ -273,18 +278,17 @@ fn model(source: &[u8], expected: &[u8]) -> Option<()> uses alloc {
     review(&data, &expected)
 }
 
-// Require the three actual emitted definitions to agree with both their
-// emitter templates and the fragments reviewed against ByteReserve.
-fn helper(process: &[u8], tasks: &[u8], tag: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let header = join(b"const ", &tag, b": &str = r#\"")?;
-    let body = fragment(&tasks, &header, b"\"#;")?;
+// Require the three actual emitted definitions to agree with both the
+// emitter's fragments and the text reviewed against ByteReserve.
+fn helper(process: &[u8], fragments: &[u8], tag: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let header = join(b"//@ ", &tag, b"\n")?;
+    let body = fragment(&fragments, &header, b"\n}\n")?;
     let p = header.len();
     let q = find(&body, b"(", p);
     if q <= p || q >= body.len() { return None; }
     let code = fragment(&process, &body[p..q], b"\n}\n")?;
-    let emitted = join(&code, b"\n}\n", b"")?;
-    if !equal(&emitted, &body[p..body.len()]) { return None; }
-    Some(emitted)
+    if !equal(&code, &body[p..body.len()]) { return None; }
+    join(&code, b"\n}\n", b"")
 }
 
 fn growth_edit(data: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
@@ -295,10 +299,10 @@ fn growth_edit(data: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
     replace_unique(&data, b"if (!grown) return ptr;", b"if (!grown) { *cap = next; return ptr; }")
 }
 
-fn harness(process: &[u8], tasks: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let alloc_body = helper(&process, &tasks, b"PROCESS_ALLOC")?;
-    let realloc_body = helper(&process, &tasks, b"PROCESS_REALLOC")?;
-    let grow = helper(&process, &tasks, b"VEC_GROW")?;
+fn harness(process: &[u8], fragments: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let alloc_body = helper(&process, &fragments, b"process_alloc")?;
+    let realloc_body = helper(&process, &fragments, b"process_realloc")?;
+    let grow = helper(&process, &fragments, b"vec_grow")?;
     let code = join(&alloc_body, &realloc_body, &grow)?;
     review(&code, b"9da94c7776f12af90aba172234b874f74ec3cd06dbba083c649497bd5a2d32c3")?;
     let mut implementations = writer();
@@ -325,39 +329,36 @@ fn harness(process: &[u8], tasks: &[u8], template: &[u8]) -> Option<Vec<u8>> use
     replace_unique(&text, b"@FUNCTIONS@", &names)
 }
 
-fn decision() -> Option<Vec<u8>> uses fs, env, alloc {
-    let builtin = input(5)?;
-    let limit = fragment(&builtin, b"const RESERVE_LIMIT:", b"\n")?;
-    let body = fragment(&builtin, b"            HeapOp::VecTryReserve => {", b"            HeapOp::VecPush => {")?;
-    let pair = join(&limit, b"\n", &body)?;
-    review(&pair, b"63572fba50085c0bfbbb353d20f6f604877f7d77d60aa1ad5f6f5048fb905fec")?;
-    let decision = fragment(&body, b"let limit = stride.map_or(", b"\n                Value::Bool(ok)")?;
-    let layout_file = input(6)?;
-    layout(&layout_file)?;
-    let machine = input(7)?;
-    let counter = fragment(&machine, b"    pub(crate) fn allocate(", b"\n    }\n")?;
-    review(&counter, b"175bcf8054e178d43b72a61a9393d664825c8d5a5e513bb11e26e3e81687b1bb")?;
-    let full = join(&counter, b"\n    }", b"")?;
+// The reservation of the interpreter, which the shell executes on the rows,
+// and the oracle that it asks.
+fn decision(builtin: &[u8]) -> Option<()> uses fs, env, alloc {
+    pin(&builtin, b"const RESERVE_LIMIT:", b"\n",
+        b"2b98ba70ce4e34c03ade8fe016d442e8a06020fe72f73757c828f95d80194289")?;
+    pin(&builtin, b"fn reserve(", b"fn environment_copy(",
+        b"049d0ed9bbbcc7f850353ac2814289afd15ca6759ec7161a1d92cf07b249ad04")?;
+    let types = input(6)?;
+    layout(&builtin, &types)?;
+    let state = input(7)?;
+    pin(&state, b"pub fn allocate(", b"\n}\n",
+        b"cf88de48c0c88c89b182a348172dd0d79cb8db65c3f34c273a3fb5fcb6da474f")?;
     let sched = input(8)?;
-    let rng = fragment(&sched, b"pub(crate) struct SplitMix64(", b"\n}\n")?;
-    let random = join(&rng, b"\n}", b"")?;
-    let template = input(13)?;
-    let a = replace_unique(&template, b"@LIMIT@", &limit)?;
-    let b = replace_unique(&a, b"@DECISION@", &decision)?;
-    let c = replace_unique(&b, b"@COUNTER@", &full)?;
-    replace_unique(&c, b"@RNG@", &random)
+    pin(&sched, b"pub fn mix(", b"\n}\n",
+        b"79b5df2d611667aeae6304f4026e31909cc384c5d6fb2389774b6169241ab8d2")
 }
 
 fn reservation(process: &[u8]) -> Option<()> uses fs, env, alloc {
-    let tasks = input(3)?;
+    let fragments = input(3)?;
     let c_template = input(12)?;
-    let code = harness(&process, &tasks, &c_template)?;
+    let code = harness(&process, &fragments, &c_template)?;
     let operations = sites(&process, false)?;
     review(&operations, b"ac858948d4ab48a606bb307e3eac7f8246a9eddb4a2f1eb583623fbb6139e0c1")?;
     let emitter = input(4)?;
-    pin(&emitter, b"            VecNew => {", b"            VecPush => {",
-        b"f686b268bec096ede9eb754505757b273ec70c59a3cbf7b71e5a88f6552ba908")?;
-    let rust = decision()?;
+    pin(&emitter, b"    if op == HEAPOP_VECNEW {", b"    if op == HEAPOP_VECREVERSE",
+        b"19afba6f629df21b2a2de018c2dbeeb3fa0f4d097aa7b28e1a26e28c4ce08280")?;
+    pin(&emitter, b"    if op == HEAPOP_VECTRYRESERVE {", b"    if op == HEAPOP_VECINSERT {",
+        b"2a4b2c51e818151b62d98e2b4eedaecd18148c3b730681b645aa79cbe888e5bd")?;
+    let builtin = input(5)?;
+    decision(&builtin)?;
     let contract = input(9)?;
     pin(&contract, b"pub fn vec_try_reserve<", b"\npub fn vec_push<",
         b"c2effadaa2ee5b87ff43f689e21c71f03d9ca7a54ad639cdaaaf806fde79cfc7")?;
@@ -366,7 +367,6 @@ fn reservation(process: &[u8]) -> Option<()> uses fs, env, alloc {
     let wide = input(11)?;
     model(&wide, b"1508e5fbac8c29a7d19d1de57604f860852e4e3a8e246c2fd44db24090a7c31f")?;
     save(b"growth.c", &code)?;
-    save(b"decision.rs", &rust)?;
     generate(false, false)?;
     generate(false, true)
 }
@@ -397,18 +397,21 @@ fn copy_sites(data: &[u8]) -> Option<()> uses alloc {
 }
 
 fn copies(process: &[u8]) -> Option<()> uses fs, env, alloc {
-    let emit = input(3)?;
-    let drop_glue = input(4)?;
-    let builtin = input(5)?;
-    let contract = input(6)?;
-    pin(&emit, b"            VecExtendFromSlice => {", b"            VecReverse | SliceSwap => {",
-        b"d35f8d748cd4c32a497758cbf47c186b5ace8ad32b0d499d3d4f21e0a134fdf0")?;
-    pin(&drop_glue, b"    pub fn keep(", b"\n    }\n",
-        b"72ca977c5db6bd8f49b8759faeec1e4c2a1c453030b9f3718364bc856e157596")?;
-    pin(&emit, b"    fn constant_slice(", b"\n    }",
-        b"9044fbe5675f476fe9068e37f29675d905928abdf52239331f6938e959c49149")?;
-    pin(&builtin, b"            HeapOp::VecExtendFromSlice => {", b"            HeapOp::VecReverse => {",
-        b"5b3d91c8ec27a71d84c6faae261478b210aeae88e004be218cbeb8f5f06e7d75")?;
+    let calls = input(3)?;
+    let owned = input(4)?;
+    let places = input(5)?;
+    let builtin = input(6)?;
+    let contract = input(7)?;
+    pin(&calls, b"    assert op == HEAPOP_VECEXTENDFROMSLICE;", b"\n}\n",
+        b"21c8c92f3e27e3ae9ce6c7d31e3c78f0e707c5edab5a729eef898b41987e0639")?;
+    pin(&owned, b"pub fn keep(", b"\n}\n",
+        b"f39c9bca6129d23671fc380895c33f2b4d883fef292f5d78d86210dbd03eb4f8")?;
+    pin(&calls, b"fn constant_parts(", b"\n}\n",
+        b"479303d5b55a2828ed51fb35897f75fe7c3663f1a30599690fb48f9de5111132")?;
+    pin(&places, b"pub fn slice_parts(", b"\n}\n",
+        b"390e0ccf9d1c9febe3e5ad89417d58892c45d4b9f77d0558e7644262b6a00b00")?;
+    pin(&builtin, b"    if op == HEAPOP_VECEXTENDFROMSLICE {", b"    if op == HEAPOP_VECPOP {",
+        b"d2b6b4894a241d330df0a833ac8ac1cd48e4496ac266e5b7ee9e56f26607a893")?;
     pin(&contract, b"pub fn vec_extend_from_slice<", b"\n\n",
         b"541dcf0c64c5c54971480dfb379a425f263361158334d6cdc6282fa33de1a34a")?;
     copy_sites(&process)?;
@@ -449,8 +452,8 @@ fn copy_controls(process: &[u8]) -> Option<()> uses fs, alloc {
 
 fn outcomes() -> Option<()> uses fs, env, alloc {
     let c = input(2)?;
-    let rust = input(3)?;
-    if !equal(&rust, b"24608\n") { return None; }
+    let interp = input(3)?;
+    if !equal(&interp, b"24608\n") { return None; }
     let mut p = 0usize;
     for i in 0usize..7 {
         let s = word(&c, p)?;

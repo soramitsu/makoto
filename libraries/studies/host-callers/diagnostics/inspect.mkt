@@ -40,6 +40,17 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
     Some(data)
 }
 
+// A file with one JSON value. The programs that print them end the line, and the
+// readers accept only the value.
+fn read_value(path: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let data = read_file(&path)?;
+    let mut n = data.len();
+    if n > 0 && data[n - 1] == 10 { n -= 1; }
+    let mut out: Vec<u8> = vec_new();
+    cert_text::put(&mut out, &data[0..n]);
+    Some(out)
+}
+
 fn read_input() -> Vec<u8> uses alloc, io {
     let mut out: Vec<u8> = vec_new();
     while true {
@@ -327,12 +338,12 @@ fn work() -> Option<bool> uses alloc, env, fs, io {
         if !is(&flag, b"--open-goals") || os_arg(6, &mut tail) != -2 { return None; }
         detailed = true;
     }
-    let text = read_file(&core_path)?;
-    let report = read_file(&report_path)?;
+    let text = read_value(&core_path)?;
+    let report = read_value(&report_path)?;
     let linked = read_file(&linked_path)?;
-    let p = decode(&text)?;
     let mut core = rel_core::empty();
-    if !rel_core::open(&text, &mut core) { return None; }
+    if !rel_core::open(&text, &mut core) { complain(b"unreadable Core program", b""); return Some(false); }
+    let p = decode(&text)?;
     let inventory = read_input();
     let mut g = empty();
     if !goals(&report, &inventory, &mut g) { return Some(false); }
@@ -342,6 +353,6 @@ fn work() -> Option<bool> uses alloc, env, fs, io {
 fn main() -> u8 uses alloc, env, fs, io {
     match work() {
         Some(good) => { return if good { 0u8 } else { 1u8 }; }
-        None => { complain(b"usage: inspect CORE GOALS LINKED POLICY [--open-goals] < INVENTORY", b""); return 2; }
+        None => { complain(b"cannot read these files. usage: inspect CORE GOALS LINKED POLICY [--open-goals] < INVENTORY", b""); return 2; }
     }
 }

@@ -1091,6 +1091,3 @@ fn spec_in(p: &Program, locals: &[LocalDecl], names: &std::collections::BTreeMap
         SpecKind::Capacity(x) => format!("capacity({})", s(x)),
     }
 }
-
-#[cfg(test)]
-mod tests;

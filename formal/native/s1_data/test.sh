@@ -51,7 +51,7 @@ EOF
 "$bin" lock lock >manifest
 jq -e '.locked == {"first":"g1","second":"g2"} and .toolchain.kernel.version == "3"' manifest >/dev/null
 "$bin" checker lock >build
-[[ $(cat build) == checker ]]
+[[ $(cat build) == checker ]] || exit 1
 sed 's/second/first/' lock >bad
 reject lock bad
 reject checker bad

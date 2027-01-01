@@ -1,6 +1,7 @@
 # The fixture that reads HOME twice from one snapshot of the environment, as a
 # verified release: its host operations, and three values of HOME.
 . "$here/lib.sh"
+grown
 name=s2_18b_env_snapshot
 copy "$fixtures/services/$name" read
 cd read

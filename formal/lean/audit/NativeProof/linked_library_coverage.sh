@@ -90,7 +90,7 @@ observe kvstore "$kvstore"
 "$LINKED_TEXT" kvstore compare "$work/kvstore" "$prelude" "$work/makoto_collections" > "$work/store.count"
 read -r strings standalone < "$work/text.count"
 read -r library total < "$work/store.count"
-[[ $standalone == "$library" ]]
+[[ $standalone == "$library" ]] || exit 1
 
 if [[ $remaining || $all == 1 ]]; then
     "$LINKED_TEXT" makoto_text inventory "$work/makoto_text" > /dev/null

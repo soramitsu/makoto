@@ -93,6 +93,7 @@ fn effect(root: &[u8], dir: &[u8], reviewed: &[u8], start: &Facts, change: &Chan
     let names = split_words(b"matrix outcome entry frames word bits")?;
     let mut differs = false;
     for k in 0usize..names.len() {
+        if k >= names.len() { return None; }
         let was = model(&root,&dir,&reviewed,&names[k],&none,true)?;
         // An expression without a translation is refused too.
         let text = match model(&root,&dir,&reviewed,&names[k],&change,false) { Some(t) => t, None => { return copy(b"refused"); }, };
@@ -109,9 +110,10 @@ fn controls(root: &[u8], dir: &[u8], reviewed: &[u8]) -> Option<()> uses fs, all
     let raw = data(&dir,b"changes.json")?;
     let edits = compact(&raw)?;
     let rows = array_offsets(&edits,0)?;
-    let mut refused = 0u64;
-    let mut lifted = 0u64;
+    let mut refused = false;
+    let mut lifted = false;
     for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
         let row = rows[i];
         if count(&edits,row)? != 5 { return None; }
         let kind = string(&edits,item(&edits,row,0))?;
@@ -134,14 +136,15 @@ fn controls(root: &[u8], dir: &[u8], reviewed: &[u8]) -> Option<()> uses fs, all
             eprint_bytes(b"\n");
             return None;
         }
-        if equal(&kind,b"refused") { refused += 1; }
-        if equal(&kind,b"lifted") { lifted += 1; }
-        print_bytes(&kind);
-        print_bytes(b" (");
+        if equal(&kind,b"refused") { refused = true; }
+        if equal(&kind,b"lifted") { lifted = true; }
+        if equal(&kind,b"refused") { print_bytes(b"Extraction refused ("); }
+        else if equal(&kind,b"lifted") { print_bytes(b"Changed model ("); }
+        else { print_bytes(b"Same model ("); }
         print_bytes(&reason);
         print_bytes(b")\n");
     }
-    if refused == 0 || lifted == 0 { return None; }
+    if !refused || !lifted { return None; }
     Some(())
 }
 
@@ -155,13 +158,16 @@ fn outcomes(root: &[u8], dir: &[u8], reviewed: &[u8]) -> Option<()> uses fs, all
     let names = split_words(b"1.lean 2.lean 3.lean 4.lean 5.lean")?;
     if rows.len() != names.len() { return None; }
     for i in 0usize..rows.len() {
-        if count(&edits,rows[i])? != 2 { return None; }
-        let before = string(&edits,item(&edits,rows[i],0))?;
-        let after = string(&edits,item(&edits,rows[i],1))?;
+        if i >= rows.len() || i >= names.len() { return None; }
+        let row = rows[i];
+        if count(&edits,row)? != 2 { return None; }
+        let before = string(&edits,item(&edits,row,0))?;
+        let after = string(&edits,item(&edits,row,1))?;
+        let name = copy(&names[i])?;
         let change = changed(&root,b"toolchain/nativeproof/np_audited.mkt",&before,&after,1)?;
         let text = model(&root,&dir,&reviewed,b"outcome",&change,true)?;
         if equal(&text,&first) { return None; }
-        match write_new(&names[i],&text) { Ok(_) => {}, Err(_) => { return None; }, }
+        match write_new(&name,&text) { Ok(_) => {}, Err(_) => { return None; }, }
     }
     Some(())
 }

@@ -286,7 +286,7 @@ theorem list_value (c : Int) (a xs : List Int) :
   rfl
 
 /-- The checked cast to positive i128 uses Euclidean division for the
-constant and Rust's truncating signed division for every variable coefficient. -/
+constant and truncating signed division for every variable coefficient. -/
 theorem gcd_normalization (c : Int) (a xs : List Int)
     (positive : 0 < (Lean.Omega.IntList.gcd a : Int)) :
     0 ≤ value (rowOf (c::a)) xs ↔
@@ -317,8 +317,8 @@ theorem extreme_divisor (c : Int) (lo : -(2^127) ≤ c) (hi : c < 2^127) :
 
 def concrete (rows : List (List (List Int))) : Branches := rows.map (List.map rowOf)
 
-/-- The following matrices are the observed output of the unmodified Rust
-traversal, including rows, queue order, polarity and the difference precheck. -/
+/-- The following matrices are the observed output of the unmodified branch
+expansion, including rows, queue order, polarity and the difference precheck. -/
 theorem opposite_rejects (x : Int) : ¬ Covered [x] (concrete oppositeRows) := by
   simp [Covered,Passes,concrete,oppositeRows, rowOf,value,dot]; omega
 
@@ -361,7 +361,7 @@ theorem runtime_projection (x y : Int) :
 theorem runtime_sentinel (x y : Int) : ¬ Covered [x,y] (concrete sentinelRows) := by
   simp [Covered,Passes,concrete,sentinelRows,rowOf,value,dot]
 
-/-- Controls come from independently altered Rust source passed through the
+/-- Controls come from altered copies of the source that pass through the
 same extraction as the real implementation. -/
 theorem wrong_complement (r : Row) (v : value r [] = -1) :
     value (render offByTwo r false) [] < 0 := by

@@ -298,3 +298,52 @@ awk 'BEGIN { print "pub type T0 = T1;"
 write a no b
 file a/src/main.mkt 'fn main() {}'
 both b
+
+begin long 'The same through 12,000 aliases'
+# Every alias stands behind the one that it names. The transcript has the
+# number of the names b::T0, b::T1 and so on that follow each other in order.
+last=12000
+counted() {
+    for path in "$log/$step.out" "$log/$step.err"; do
+        awk '# The names from FROM on, or 0 when one is not in its place.
+        function names(from, n, mark,    i) { for (i = from; i < n; i++) if (part[i] != mark "b::T" i - 1 mark) return 0; return n - from }
+        {
+            n = split($0, part, " → ")
+            if (n > 100 && (count = names(2, n, ""))) $0 = part[1] " → (" count " names) → " part[n]
+            if (at = index($0, "\"route\":[")) {
+                head = substr($0, 1, at + 8)
+                rest = substr($0, at + 9)
+                end = index(rest, "]")
+                n = split(substr(rest, 1, end - 1), part, ",")
+                if (count = names(1, n, "\"")) $0 = head "(" count " names)," part[n] substr(rest, end)
+            }
+            print
+        }' "$path" > "$log/counted"
+        cp "$log/counted" "$path"
+    done
+}
+write c no
+file c/src/c.mkt 'pub struct S { pub v: u8 }'
+write b no c
+awk -v last="$last" 'BEGIN { print "type T" last " = c::S;"
+    for (i = last - 1; i > 0; i--) print "type T" i " = T" i + 1 ";"
+    print "pub type T0 = T1;" }' > b/src/b.mkt
+run --package b check --strict-dependencies
+counted
+json --package b check --strict-dependencies
+counted
+note 'The package opted in'
+edit b/Kamotsu.toml 'edition = "2027"' 'edition = "2027"
+strict_dependencies = true'
+run --package b check
+counted
+note 'Each of 9,000 aliases before the one that it names'
+last=9000
+write b no c
+awk -v last="$last" 'BEGIN { print "pub type T0 = T1;"
+    for (i = 1; i < last; i++) print "type T" i " = T" i + 1 ";"
+    print "type T" last " = c::S;" }' > b/src/b.mkt
+run --package b check --strict-dependencies
+counted
+json --package b check --strict-dependencies
+counted

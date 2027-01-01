@@ -8,34 +8,33 @@ receipts use `makoto-linear/4-field-slice/1` and the direct selector.
 
 ## Reproduction
 
-Use an immutable source copy, Rust 1.94.1 with the locked dependencies,
-jq and Lean 4.30.0 with its matching `leanchecker`. Run from the
-repository root on Apple ARM64. Use a fresh Cargo target per checkout.
+Use an immutable source copy, jq and Lean 4.30.0 with its matching
+`leanchecker`. Set `KAMOTSU` to the package compiler of that copy and
+`MAKOTO_SEED` to its bootstrap compiler. Run from the repository root on
+Apple ARM64.
 
 ```sh
 set -eu
-export RUSTUP_TOOLCHAIN=1.94.1
-export CARGO_BUILD_JOBS=2
 export MAKOTO_AUDIT_JOBS=2
-export CARGO_TARGET_DIR="$(mktemp -d)"
+out=$(mktemp -d)
 cd formal/lean
 lake build --wfail Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination Makoto.Proof.Word
 lake env bash audit/NativeProof/check_modules.sh
 cd ../..
 audit=formal/lean/audit/NativeProof
 bash "$audit/lowering.sh" field_slice --mutations
-bash "$audit/field_slice_receipt.sh" --output "$CARGO_TARGET_DIR/field-audit"
+bash "$audit/field_slice_receipt.sh" --output "$out/field-audit"
 bash "$audit/evidence_read.sh" \
-  --ofuda "$CARGO_TARGET_DIR/field-audit/locked/target/release/arith.ofuda"
+  --ofuda "$out/field-audit/locked/target/release/arith.ofuda"
 bash "$audit/evidence_wire.sh" --controls \
-  --ofuda "$CARGO_TARGET_DIR/field-audit/locked/target/release/arith.ofuda"
+  --ofuda "$out/field-audit/locked/target/release/arith.ofuda"
 ```
 
 The first two Lean commands prepare the standard independent audit
 modules. A focused run can reuse matching modules via `--lean-path DIR`.
-The receipt audit accepts `--kamotsu FILE` and `--harness FILE` for
-immutable compiler and library-test executables from the same source
-and build. The default builds both in release mode. With `--package DIR`
+The receipt audit accepts `--kamotsu FILE` and `--harness FILE` for an
+immutable compiler and an observer of the proof checker from the same
+source. With `--package DIR`
 it verifies that release and builds a fresh locked copy. Use a new
 directory for `--output` to retain both Core observations, generated
 Lean witnesses and release evidence. Without that option the driver uses
@@ -43,8 +42,9 @@ temporary storage.
 
 ## What the evidence proves
 
-1. [The matcher audit](runner/src/sources.mkt) compares the production Rust
-   tokens and reconstructs the strengthened formula from its constructors.
+1. [The matcher audit](runner/src/sources.mkt) compares the production
+   matcher with its reviewed digests and reconstructs the strengthened
+   formula from its constructors.
    Each selected path has 1 to 32 named fields. The root and both integer
    endpoints each have one binder declaration. Each field name resolves
    uniquely in the datatype table and the result must be a list of
@@ -119,7 +119,7 @@ and `Quot.sound`.
 
 The independent decoder exercised 917 inputs across 50 selectors and
 94 replay mutations. The schema audit checked 577 controls and the
-Lean encoder matched 166 Rust-checked encodings. Both typed readers
+Lean encoder matched 166 encodings that the decoder accepts. Both typed readers
 agreed on 929 controls and accepted all ten Copy receipts. The
 independent identity observer matched all ten ordered statements and
 receipt objects in the replay base. The original
@@ -129,5 +129,5 @@ The scope is the two observed Copy obligations and the general field
 selection and list arithmetic lemmas. The production frontend, raw
 observation and extraction, field type lookup and source-to-goal
 translation remain trusted. The proof does not establish arbitrary
-Rust execution, native code generation, or a global assurance stage
+host execution, native code generation, or a global assurance stage
 change.

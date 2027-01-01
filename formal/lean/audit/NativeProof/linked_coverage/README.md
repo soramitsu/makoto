@@ -31,8 +31,8 @@ hashes and reuses the read-only executables. Each audit still generates
 its own Core, statements and mutation results.
 
 The [schema reader](../evidence_schema/README.md) supplies the accepted
-translation names by checking the Rust definitions and dispatch. The
-coverage reader orders the supplied paths by source filename, assigns
+translation names by checking the definitions and the dispatch in
+`toolchain/nativeproof`. The coverage reader orders the supplied paths by source filename, assigns
 their package roles and recomputes the source tree and base from the files,
 producer version and Ukehi inventory. It verifies each row in order and
 compares the digest of the exact sequence of IDs, translations and

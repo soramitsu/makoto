@@ -138,13 +138,13 @@ The compiler build I inspected on this Mac imports 20 symbols, all from `libSyst
 
 ### N5. The compiler compiles itself (built)
 
-The natively built compiler, given `toolchain/src`, writes the pinned snapshot: 8,853,519 bytes with the digest `01acac01`. `sh toolchain/native/self.sh snapshot NATIVE` repeats the comparison. It stops at the first byte that differs.
+The natively built compiler, given `toolchain/src`, writes the pinned snapshot: 8,853,987 bytes with the digest `eb42cef4`. `sh toolchain/native/self.sh snapshot NATIVE` repeats the comparison. It stops at the first byte that differs.
 
 The snapshot took 40 seconds of processor time natively and 15 seconds with the C build at `-O2`, both on a loaded machine. That is fast enough for the tests, so nothing was optimized.
 
 The pin has to belong to the source. If it does not, the script fails, and with the C build as a third argument it says so, and whether the two builds agree. `TOOLCHAIN` selects another copy of the source and its pin.
 
-The native tools compile themselves as well. Built through C, they turn their 1,121,497 bytes of source into an object of 1,174,167 bytes. The executable made from that object writes the same object, and the two executables are identical. `sh toolchain/native/twice.sh TOOLS` repeats this.
+The native tools compile themselves as well. Built through C, they turn their 1,130,592 bytes of source into an object of 1,179,969 bytes. The executable made from that object writes the same object, and the two executables are identical. `sh toolchain/native/twice.sh TOOLS` repeats this.
 
 Two programs matter here. The existing compiler in `toolchain/src` needs only the first half of N3. The native tools need more: the ARM64 back end uses `struct`, `Option`, `Vec<usize>` and `for`.
 
@@ -176,7 +176,15 @@ Linux on ARM64 needed an ELF writer, stack probes every 4 KiB, a list of imports
 
 Every object for Linux is compared with the Mach-O object of the same program. Code, constants, globals, symbols and relocations have to agree. Only the start of a function whose frame has a page or more may differ, and `linux/tests/same.c` computes what it has to be. So a test on one system also says something about the other.
 
-`linux/check.sh` builds everything on a Mac and runs it in a Linux guest. It repeats the comparisons of N2 to N5 there, and the linking tests of N6 with changes to ELF files. A seed program has no arguments, so each tool is built for one target. A later version could read the target from its input.
+`linux/check.sh` builds everything on a Mac and runs it in a Linux guest. It repeats the comparisons of N2 to N5 there, and the linking tests of N6 with changes to ELF files. On Ubuntu 24.04 with pages of 4 KiB:
+
+- 373 programs agree with the seed's C, also when allocations fail, and 47 runs of the runtime do.
+- The compiler writes the pinned snapshot. It gives the same output, messages and status as the C build for 1,013 programs and 395 refusals.
+- The native tools compile their own source to the object that they came from.
+- Stacks stop at the guard page, for frames of 13 sizes from 0 to 1,000,000 bytes.
+- 96 changes to an executable or its objects are refused, and 19 errors put into the backend are noticed.
+
+A seed program has no arguments, so each tool is built for one target. A later version could read the target from its input.
 
 The suites of `toolchain/bootstrap.sh` have not run on Linux. They compile C, so they need a compiler in the guest. Kernels with pages of 16 or 64 KiB are untested. Linux on x86-64 and Windows are not started.
 

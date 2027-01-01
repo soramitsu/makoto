@@ -1,0 +1,142 @@
+// A fresh target learned from typed columns. The public contract goes in
+// the companion declaration. Private helpers keep their contracts inline.
+use cert_text::copy;
+use cert_text::put;
+use cert_text::number;
+use domain::Axis;
+use lex_division::Library;
+use lex_render::Arguments;
+use lex_result::Output;
+use models::Node;
+use models::Term;
+use search::Candidate;
+
+pub struct Draft {
+    pub code: Vec<u8>,
+    // The caller may append more clauses before the semicolon.
+    pub declaration: Vec<u8>,
+}
+
+fn type_name(ty: u64) -> Option<Vec<u8>> uses alloc {
+    let name = leval_types::name(ty);
+    if ty == leval_types::NONE || leval_types::named(&name) != ty { return None; }
+    Some(name)
+}
+
+// The same range drives scoring, typed constant leaves and checked casts.
+fn matches_type(ty: u64, bounds: &Axis) -> bool uses alloc {
+    let low = leval_types::low(ty);
+    let high = leval_types::high(ty);
+    if bounds.lower != (low.len() != 0) || bounds.upper != (high.len() != 0) { return false; }
+    if bounds.lower && bounds.lo != leval_types::big(&low) { return false; }
+    if bounds.upper && bounds.hi != leval_types::big(&high) { return false; }
+    true
+}
+
+// Each scalar parameter is its own input path. Build the declaration and
+// the argument list for private calls in the same column order.
+fn columns(inputs: &[u64], signature: &mut Vec<u8>, call: &mut Vec<u8>)
+        -> Option<Arguments> uses alloc {
+    let mut parameters = cert_text::list();
+    let mut paths = cert_text::list();
+    let mut types = cert_text::list();
+    put(&mut signature,b"(");
+    put(&mut call,b"(");
+    for i in 0usize..inputs.len() {
+        let ty = type_name(inputs[i])?;
+        let mut name = copy(b"x");
+        number(&mut name,i as u64);
+        cert_text::push(&mut parameters,&name);
+        cert_text::push(&mut paths,&name);
+        cert_text::push(&mut types,&ty);
+        if i != 0 {
+            put(&mut signature,b", ");
+            put(&mut call,b", ");
+        }
+        put(&mut signature,&name);
+        put(&mut signature,b": ");
+        put(&mut signature,&ty);
+        put(&mut call,&name);
+    }
+    put(&mut signature,b") -> ");
+    put(&mut call,b")");
+    let args = Arguments { parameters: parameters, paths: paths, types: types };
+    Some(args)
+}
+
+fn header(target: &[u8], signature: &[u8], ty: &[u8], count: usize) -> Vec<u8> uses alloc {
+    let mut text = copy(b"/// Learned from labeled examples.\npub fn ");
+    put(&mut text,&target);
+    put(&mut text,&signature);
+    if count > 1 { put(&mut text,b"["); }
+    put(&mut text,&ty);
+    if count > 1 {
+        put(&mut text,b"; ");
+        number(&mut text,count as u64);
+        put(&mut text,b"]");
+    }
+    text
+}
+
+// Isolate each branching coordinate so verification of the array does
+// not have to consider every combination of branches.
+fn helper(lib: &mut Library, target: &[u8], k: usize, signature: &[u8], ty: &[u8],
+          part: &Output) -> Vec<u8> uses alloc {
+    let mut base = copy(&target);
+    put(&mut base,b"_output");
+    number(&mut base,k as u64);
+    let name = lex_division::fresh(&mut lib.taken,&base);
+    put(&mut lib.helpers,b"\nfn ");
+    put(&mut lib.helpers,&name);
+    put(&mut lib.helpers,&signature);
+    put(&mut lib.helpers,&ty);
+    put(&mut lib.helpers,b"\n    ensures result == ");
+    put(&mut lib.helpers,&part.clause);
+    put(&mut lib.helpers,b"\n{\n    ");
+    put(&mut lib.helpers,&part.body);
+    put(&mut lib.helpers,b"\n}\n");
+    cert_text::push(&mut lib.names,&name);
+    name
+}
+
+pub fn emit(target: &[u8], inputs: &[u64], output: u64, bounds: &Axis,
+            nodes: &[Node], terms: &[Term], choices: &[Candidate]) -> Option<Draft> uses alloc {
+    if !lex_request::identifier(&target) || inputs.len() == 0 || inputs.len() > 16
+        || choices.len() == 0 || choices.len() > 8 { return None; }
+    let ty = type_name(output)?;
+    if !matches_type(output,&bounds) { return None; }
+    let mut signature: Vec<u8> = vec_new();
+    let mut call: Vec<u8> = vec_new();
+    let args = columns(&inputs,&mut signature,&mut call)?;
+    let mut lib = lex_division::library(&target,&args.parameters);
+    let mut code = header(&target,&signature,&ty,choices.len());
+    let mut declaration = copy(&code);
+    let array = choices.len() > 1;
+    put(&mut code,b" {\n    ");
+    if array { put(&mut code,b"["); }
+    for k in 0usize..choices.len() {
+        let model = choices[k];
+        let part = lex_render::output(&mut lib,&nodes,&terms,model.root,&args,&ty,&bounds)?;
+        put(&mut declaration,b"\n    ensures result");
+        if array {
+            put(&mut declaration,b"[");
+            number(&mut declaration,k as u64);
+            put(&mut declaration,b"]");
+        }
+        put(&mut declaration,b" == ");
+        put(&mut declaration,&part.clause);
+        if k != 0 { put(&mut code,b", "); }
+        if array && cert_text::has(&part.body,b"{") {
+            let name = helper(&mut lib,&target,k,&signature,&ty,&part);
+            put(&mut code,&name);
+            put(&mut code,&call);
+        } else {
+            put(&mut code,&part.body);
+        }
+    }
+    if array { put(&mut code,b"]"); }
+    put(&mut code,b"\n}\n");
+    put(&mut code,&lib.helpers);
+    let draft = Draft { code: code, declaration: declaration };
+    Some(draft)
+}

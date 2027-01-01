@@ -617,22 +617,35 @@ fn is_address(s: &[u8]) -> bool {
     true
 }
 
-// Refuse a program that loads another library than libSystem or imports
-// something outside the permitted names.
-fn check_imports(report: &[u8], more: &[u8], list: &mut Diagnostics) -> bool uses alloc {
-    let mut rows = cert_text::list();
+// The rows of a program that loads libSystem alone. Its imports start at the
+// third.
+fn import_rows(report: &[u8], rows: &mut List, list: &mut Diagnostics) -> bool uses alloc {
     if !report_rows(&report,&mut rows) { return fail(&mut list,&CLOSURE,b"unrecognized linked library inventory header"); }
     if cert_text::entries(&rows) < 2 || cert_text::compare_entry(&rows,0,b"/usr/lib/libSystem.B.dylib") != 0 || cert_text::compare_entry(&rows,1,b"-imports:") != 0 {
         return fail(&mut list,&CLOSURE,b"unrecognized linked import inventory");
     }
+    true
+}
+
+// The function that a row names, or nothing for a row of another form.
+fn import_of(line: &[u8]) -> Vec<u8> uses alloc {
+    let address = field(&line,0);
+    let from = field(&line,2);
+    let library = field(&line,3);
+    let rest = field(&line,4);
+    if rest.len() > 0 || !is_address(&address) || !is(&from,b"(from") || !is(&library,b"libSystem)") { return cert_text::copy(b""); }
+    field(&line,1)
+}
+
+// Refuse a program that loads another library than libSystem or imports
+// something outside the permitted names.
+fn check_imports(report: &[u8], more: &[u8], list: &mut Diagnostics) -> bool uses alloc {
+    let mut rows = cert_text::list();
+    if !import_rows(&report,&mut rows,&mut list) { return false; }
     for i in 2usize..cert_text::entries(&rows) {
         let line = cert_text::entry(&rows,i);
-        let address = field(&line,0);
-        let name = field(&line,1);
-        let from = field(&line,2);
-        let library = field(&line,3);
-        let rest = field(&line,4);
-        if rest.len() > 0 || !is_address(&address) || !is(&from,b"(from") || !is(&library,b"libSystem)") { return fail(&mut list,&CLOSURE,b"unrecognized linked import inventory"); }
+        let name = import_of(&line);
+        if name.len() == 0 { return fail(&mut list,&CLOSURE,b"unrecognized linked import inventory"); }
         let known = match cert_text::word_index(&IMPORTS,&name) { Some(_) => true, None => false, };
         let extra = match cert_text::word_index(&more,&name) { Some(_) => true, None => false, };
         if !known && !extra { let words = fill(b"native artifact imports disallowed symbol {}",&name,b"",b""); return fail(&mut list,&CLOSURE,&words); }
@@ -959,6 +972,49 @@ fn staged_build(d: &Doc, r: usize, h: usize, part: u64, probes: bool, source: &[
     let units = rc_units::compiled(part,rc_target::MACOS_ARM64);
     for i in 0usize..units.len() { if !compile_unit(&d,r,h,units[i],&carried,&stage,sanitizer,&mut list) { return false; } }
     link(&d,r,h,part,&carried,&stage,sanitizer,&mut list)
+}
+
+// Add the imports of a linked program that the two fixed lists do not name.
+fn further_imports(stage: &[u8], names: &mut List, list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    let program = src_object::below(&stage,b"program");
+    let linked = match host::look(&program,true) { Ok(f) => f.kind == host::REGULAR, Err(_) => false, };
+    if !linked { return false; }
+    let mut look = command(b"dyld_info",&stage);
+    host::args(&mut look,&INSPECT);
+    let shown = rc_base::checked(&look,&CLOSURE,b"could not inspect linked import inventory",&mut list);
+    if shown.status != 0 { return false; }
+    let mut rows = cert_text::list();
+    if !import_rows(&shown.out,&mut rows,&mut list) { return false; }
+    let mut found = cert_text::list();
+    for i in 2usize..cert_text::entries(&rows) {
+        let line = cert_text::entry(&rows,i);
+        let name = import_of(&line);
+        if name.len() == 0 { return fail(&mut list,&CLOSURE,b"unrecognized linked import inventory"); }
+        let known = match cert_text::word_index(&IMPORTS,&name) { Some(_) => true, None => false, };
+        let own = match cert_text::word_index(&RUNTIME_IMPORTS,&name) { Some(_) => true, None => false, };
+        if !known && !own && !listed(&found,&name) { cert_text::push(&mut found,&name); }
+    }
+    let sorted = cert_text::sorted(&found);
+    for i in 0usize..cert_text::entries(&sorted) { let name = cert_text::entry(&sorted,i); cert_text::push(&mut names,&name); }
+    true
+}
+
+// What a release with a provider imports beyond the two fixed lists, in
+// order. The list of the provider is made from this answer, so a program
+// that the present list refuses has one too, and its refusal is in `list`.
+// Nothing is published. False when no program was linked. Only
+// rc_provider_measure.mkt calls this.
+pub fn provider_imports(d: &Doc, r: usize, source: &[u8], carried: &Object, out: &[u8], names: &mut List, list: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    let h = find(&d,r,b"host");
+    if h == NONE { return fail(&mut list,&BUILD,b"only a release with the host runtime shows what a provider imports"); }
+    if !check_tools(&d,r,&mut list) { return false; }
+    let stage = rc_base::stage(&out,&mut list);
+    if stage.len() == 0 { return false; }
+    let needs = rc_host::needs(&d,h);
+    let _linked = staged_build(&d,r,h,needs,true,&source,&carried,&stage,NO_SANITIZER,&mut list);
+    let good = further_imports(&stage,&mut names,&mut list);
+    rc_base::unstage(&stage);
+    good
 }
 
 // Compile generated C, check what the program imports and publish its bytes.

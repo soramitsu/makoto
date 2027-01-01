@@ -1,0 +1,82 @@
+// Empirical evidence for a model trained from a labeled table.
+use cert_value::Doc;
+use leval_cells::Cells;
+use leval_table::Examples;
+use lex_observed::Fit;
+use std::sha256::Stream;
+use std::sha256::update;
+
+// Cells already contain canonical signed decimals, including 0 and 1
+// for booleans. In the digest each is a JSON string, without a type tag.
+fn cells(h: &mut Stream, values: &Cells, row: usize, width: usize) -> bool {
+    for j in 0usize..width {
+        let i = row*width+j;
+        let lo = leval_cells::start(&values,i);
+        let hi = leval_cells::end(&values,i);
+        if j != 0 && !update(&mut h,b"\",\"") { return false; }
+        if !update(&mut h,&values.text[lo..hi]) { return false; }
+    }
+    true
+}
+
+// Stream the source-tagged JSON array in fit order. A counterexample
+// joins the end of training.
+fn digest(e: &Examples, ids: &[usize], seen: &mut [u64]) -> Option<Vec<u8>> uses alloc {
+    let mut h = std::sha256::stream();
+    if !update(&mut h,b"makoto.source.v1\0[") { return None; }
+    for i in 0usize..ids.len() {
+        let row = ids[i];
+        if row >= e.count { return None; }
+        let mask = 1u64 << ((row%64) as u32);
+        if (seen[row/64] & mask) != 0 { return None; }
+        seen[row/64] = seen[row/64] | mask;
+        if i != 0 && !update(&mut h,b",") { return None; }
+        if !update(&mut h,b"[\"") || !cells(&mut h,&e.rows,row,e.width)
+            || !update(&mut h,b"\",\"") || !cells(&mut h,&e.labels,row,e.outputs)
+            || !update(&mut h,b"\"]") { return None; }
+    }
+    if !update(&mut h,b"]") { return None; }
+    let hex = std::sha256::finalize(&h)?;
+    let mut result_text = cert_text::copy(b"sha256:");
+    cert_text::put(&mut result_text,&hex);
+    Some(result_text)
+}
+
+fn summary(d: &mut Doc, n: usize, score: models::Score) -> Option<usize> uses alloc {
+    if score.exact > n || score.max_error < 0 || score.total_error < score.max_error { return None; }
+    if n == 0 { return Some(cert_value::null(&mut d)); }
+    let maximum = lex_formula::literal(score.max_error,b"")?;
+    let total = lex_formula::literal(score.total_error,b"")?;
+    let object = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,object,b"exact",score.exact as i64);
+    cert_value::put_integer(&mut d,object,b"inputs",n as i64);
+    cert_value::put_text(&mut d,object,b"max_error",&maximum);
+    cert_value::put_text(&mut d,object,b"total_error",&total);
+    Some(object)
+}
+
+pub fn add(d: &mut Doc, root: usize, e: &Examples, fit: &Fit) -> Option<()> uses alloc {
+    if root >= cert_value::count(&d) || cert_value::kind(&d,root) != cert_value::TABLE
+        || cert_value::find(&d,root,b"empirical") != cert_value::NONE
+        || e.count == 0 || e.count > 65536 || e.width == 0 || e.width > leval_table::MAX_INPUTS
+        || e.outputs == 0 || e.outputs > leval_table::MAX_OUTPUTS
+        || leval_cells::count(&e.rows) != e.count*e.width
+        || leval_cells::count(&e.labels) != e.count*e.outputs
+        || fit.train.len() == 0 || fit.train.len()+fit.held.len() != e.count { return None; }
+    // A complete partition visits each of at most 65536 rows once.
+    let mut seen = [0u64;1024];
+    let training_digest = digest(&e,&fit.train,&mut seen)?;
+    let holdout_digest = digest(&e,&fit.held,&mut seen)?;
+    let training = summary(&mut d,fit.train.len(),fit.training)?;
+    let holdout = summary(&mut d,fit.held.len(),fit.holdout)?;
+    let empirical = cert_value::put_table(&mut d,root,b"empirical");
+    cert_value::put_integer(&mut d,empirical,b"counterexamples_added",fit.counterexamples as i64);
+    cert_value::put_flag(&mut d,empirical,b"exhaustive",false);
+    cert_value::member(&mut d,empirical,b"holdout",holdout);
+    cert_value::put_text(&mut d,empirical,b"holdout_digest",&holdout_digest);
+    cert_value::put_integer(&mut d,empirical,b"rounds",fit.rounds as i64);
+    cert_value::put_text(&mut d,empirical,b"sampling",b"examples");
+    cert_value::member(&mut d,empirical,b"training",training);
+    cert_value::put_text(&mut d,empirical,b"training_digest",&training_digest);
+    Some(())
+}

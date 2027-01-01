@@ -1,0 +1,100 @@
+use cert_text::list;
+use cert_text::push;
+use cert_text::entries;
+use cert_text::compare_entry;
+use lex_division::library;
+use lex_division::formula;
+use models::Node;
+use models::Term;
+use std::bytes::equal;
+
+fn signed_expression() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let powers = [0u64,1];
+    let coefficients: [BigInt;2] = [-7,1];
+    let id = models::leaf(&mut nodes,&mut terms,&powers,&coefficients,3)?;
+    let node = nodes[id];
+    let mut inputs = list();
+    push(&mut inputs,b"x");
+    let taken = cert_text::list();
+    let mut lib = library(b"predict",&taken);
+    let clause = formula(&mut lib,&node,&terms,&inputs,true,false)?;
+    assert equal(&clause,b"(if x - 7 >= 0 { (x - 7) / 3 } else { -((-(x - 7)) / 3) })");
+    assert entries(&lib.names) == 0 && lib.helpers.len() == 0;
+    let call = formula(&mut lib,&node,&terms,&inputs,false,false)?;
+    assert equal(&call,b"predict_quotient(x - 7)");
+    assert equal(&lib.helpers,b"\nfn predict_quotient(n: BigInt) -> BigInt\n    ensures result == (if (n as int) >= 0 { (n as int) / 3 } else { -((-(n as int)) / 3) })\n{\n    if n >= 0 { ((n as BigUint) / 3) as BigInt } else { -((((-n) as BigUint) / 3) as BigInt) }\n}\n");
+    let zero: [BigInt;1] = [0];
+    let fourteen: [BigInt;1] = [14];
+    assert models::predict(&nodes,&terms,id,&zero) == Some(-2BigInt);
+    assert models::predict(&nodes,&terms,id,&fourteen) == Some(2BigInt);
+    Some(())
+}
+
+#[test]
+fn signed_helper_and_spec_round_toward_zero() uses alloc {
+    assert signed_expression() == Some(());
+}
+
+fn reuse() -> Option<()> uses alloc {
+    let mut taken = list();
+    push(&mut taken,b"x_quotient3");
+    push(&mut taken,b"x_quotient");
+    let mut lib = library(b"x",&taken);
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let powers = [0u64];
+    let coeff: [BigInt;1] = [11];
+    let a = models::leaf(&mut nodes,&mut terms,&powers,&coeff,2)?;
+    let b = models::leaf(&mut nodes,&mut terms,&powers,&coeff,5)?;
+    let half = nodes[a];
+    let fifth = nodes[b];
+    let inputs = list();
+    let clause = formula(&mut lib,&half,&terms,&inputs,true,true)?;
+    assert equal(&clause,b"(11) / 2") && entries(&lib.names) == 0;
+    let first = formula(&mut lib,&half,&terms,&inputs,false,true)?;
+    assert equal(&first,b"x_quotient2(11BigUint)");
+    assert equal(&lib.helpers,b"\nfn x_quotient2(n: BigUint) -> BigUint\n    ensures result == (n as int) / 2\n{\n    n / 2\n}\n");
+    let output = lex_division::fresh(&mut lib.taken,b"x_output0");
+    push(&mut lib.names,&output);
+    let signed = formula(&mut lib,&half,&terms,&inputs,false,false)?;
+    let other = formula(&mut lib,&fifth,&terms,&inputs,false,true)?;
+    assert equal(&signed,b"x_quotient4(11BigInt)");
+    assert equal(&other,b"x_quotient5(11BigUint)");
+    let size = lib.helpers.len();
+    let again = formula(&mut lib,&half,&terms,&inputs,false,true)?;
+    let repeated = formula(&mut lib,&half,&terms,&inputs,false,false)?;
+    assert equal(&first,&again) && equal(&signed,&repeated);
+    assert lib.helpers.len() == size && entries(&lib.names) == 4;
+    assert compare_entry(&lib.names,0,b"x_quotient2") == 0;
+    assert compare_entry(&lib.names,1,b"x_output0") == 0;
+    assert compare_entry(&lib.names,2,b"x_quotient4") == 0;
+    assert compare_entry(&lib.names,3,b"x_quotient5") == 0;
+    Some(())
+}
+
+#[test]
+fn quotient_names_avoid_collisions_and_reuse_only_the_same_mode_and_divisor() uses alloc {
+    assert reuse() == Some(());
+}
+
+fn unit_divisor() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let id = models::constant(&mut nodes,&mut terms,-4)?;
+    let node = nodes[id];
+    let taken = cert_text::list();
+    let mut lib = library(b"x",&taken);
+    let inputs = list();
+    let body = formula(&mut lib,&node,&terms,&inputs,false,false)?;
+    let clause = formula(&mut lib,&node,&terms,&inputs,true,false)?;
+    assert equal(&body,b"-4BigInt") && equal(&clause,b"-4");
+    assert lib.helpers.len() == 0 && entries(&lib.names) == 0;
+    Some(())
+}
+
+#[test]
+fn divisor_one_leaves_the_numerator_unchanged_without_helpers() uses alloc {
+    assert unit_divisor() == Some(());
+}

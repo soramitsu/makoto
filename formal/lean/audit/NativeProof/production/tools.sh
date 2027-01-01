@@ -67,6 +67,22 @@ production_change() {
     }
 }
 
+# production_frozen_compiler FILE: print the path of a copy in $work of the
+# package compiler with the programs that it starts from libexec. The Lean
+# files in share are not copied.
+production_frozen_compiler() {
+    frozen=$work/installation
+    from=$(cd "$(dirname "$1")/.." && pwd -P) || return
+    [ -d "$from/libexec/makoto" ] || { echo "$1 is not part of an installation" >&2; return 1; }
+    mkdir -p "$frozen/bin" || return
+    cp "$1" "$frozen/bin/kamotsu" || return
+    cp "$from/bin/makotoc" "$frozen/bin/makotoc" || return
+    cp -R "$from/libexec" "$frozen/" || return
+    if [ -d "$from/share" ]; then ln -s "$from/share" "$frozen/share" || return; fi
+    chmod 555 "$frozen/bin/kamotsu" "$frozen/bin/makotoc" || return
+    printf '%s\n' "$frozen/bin/kamotsu"
+}
+
 # production_package DIR NAME: the manifest of a small package whose sources
 # the caller writes into DIR/src.
 production_package() {
@@ -193,4 +209,19 @@ cat > "\$requests"
 "$KERNEL_RUNNER" "$work/arithmetic.core" "\$requests" "\$@"
 SH
     chmod +x "$work/kernel_runner"
+}
+
+# production_proof_observer: PROOF_OBSERVE, the observer of the checker of
+# native proofs. production_observe runs it through its wrapper, whose first
+# comment lists the arguments. No Lean is in reach of either.
+production_proof_observer() {
+    production_makotoc || return
+    if [ -n "${PROOF_OBSERVE:-}" ]; then return; fi
+    seed=$(production_seed) || return
+    MAKOTO_SEED=$seed sh "$root/toolchain/nativeproof/observe/build.sh" "$work/proof-observe" >&2 || return
+    PROOF_OBSERVE=$work/proof-observe
+}
+production_observe() {
+    PATH=/usr/bin:/bin ELAN_HOME="$work/absent" PROOF_OBSERVE="$PROOF_OBSERVE" MAKOTOC="$MAKOTOC" \
+        sh "$root/toolchain/nativeproof/observe/observe.sh" "$@"
 }

@@ -1,0 +1,108 @@
+// What `kamotsu learn --keys` says about files without a list of u32 values.
+// Every message was recorded from the tool at revision 48cecfbf.
+use std::byte_index::compare;
+
+fn says(text: &[u8], wanted: &[u8]) -> bool uses alloc {
+    let mut values: Vec<u64> = vec_new();
+    let mut problem: Vec<u8> = vec_new();
+    let good = llook_keys::parse(&text,&mut values,&mut problem);
+    !good && compare(&problem,&wanted) == 0
+}
+
+#[test]
+fn the_form_of_the_array() uses alloc {
+    assert says(b"",b"EOF while parsing a value at line 1 column 0");
+    assert says(b" \n ",b"EOF while parsing a value at line 2 column 1");
+    assert says(b"[",b"EOF while parsing a list at line 1 column 1");
+    assert says(b"[1,]",b"trailing comma at line 1 column 4");
+    assert says(b"[1,,2]",b"expected value at line 1 column 4");
+    assert says(b"[,1]",b"expected value at line 1 column 2");
+    assert says(b"[1 2]",b"expected `,` or `]` at line 1 column 4");
+    assert says(b"[1:2]",b"expected `,` or `]` at line 1 column 3");
+    assert says(b"[1,2] x",b"trailing characters at line 1 column 7");
+    assert says(b"[1][2]",b"trailing characters at line 1 column 4");
+    assert says(b"[1",b"EOF while parsing a list at line 1 column 2");
+    assert says(b"[1,",b"EOF while parsing a value at line 1 column 3");
+    assert says(b"[1,\n\n  ",b"EOF while parsing a value at line 3 column 2");
+    assert says(b"]",b"expected value at line 1 column 1");
+    assert says(b"[1}",b"expected `,` or `]` at line 1 column 3");
+    assert says(b"[1,a]",b"expected value at line 1 column 4");
+    assert says(b"[1,\x00]",b"expected value at line 1 column 4");
+    assert says(b"[1,\x0b2]",b"expected value at line 1 column 4");
+    assert says(b"[1,\xff]",b"expected value at line 1 column 4");
+    assert says(b"\xef\xbb\xbf[1]",b"expected value at line 1 column 1");
+}
+
+#[test]
+fn another_value_in_the_place_of_the_array() uses alloc {
+    assert says(b"{}",b"invalid type: map, expected a sequence at line 1 column 0");
+    assert says(b"null",b"invalid type: null, expected a sequence at line 1 column 4");
+    assert says(b"\"a\"",b"invalid type: string \"a\", expected a sequence at line 1 column 3");
+    assert says(b"5",b"invalid type: integer `5`, expected a sequence at line 1 column 1");
+    assert says(b"-5",b"invalid type: integer `-5`, expected a sequence at line 1 column 2");
+    assert says(b"2.5",b"invalid type: floating point `2.5`, expected a sequence at line 1 column 3");
+    assert says(b"true",b"invalid type: boolean `true`, expected a sequence at line 1 column 4");
+    assert says(b"nul",b"EOF while parsing a value at line 1 column 3");
+}
+
+#[test]
+fn an_element_of_another_type() uses alloc {
+    assert says(b"[null]",b"invalid type: null, expected u32 at line 1 column 5");
+    assert says(b"[1,true]",b"invalid type: boolean `true`, expected u32 at line 1 column 7");
+    assert says(b"[1,\n false]",b"invalid type: boolean `false`, expected u32 at line 2 column 6");
+    assert says(b"[1, \"a'b\\n\\u00e9\"]",b"invalid type: string \"a'b\\n\xc3\xa9\", expected u32 at line 1 column 17");
+    assert says(b"[1,[2]]",b"invalid type: sequence, expected u32 at line 1 column 3");
+    assert says(b"[1,\n{\"a\":1}]",b"invalid type: map, expected u32 at line 2 column 0");
+    assert says(b"[1, 1.5, x]",b"invalid type: floating point `1.5`, expected u32 at line 1 column 7");
+    assert says(b"[1e2]",b"invalid type: floating point `100.0`, expected u32 at line 1 column 4");
+    assert says(b"[1.0]",b"invalid type: floating point `1.0`, expected u32 at line 1 column 4");
+    assert says(b"[-0]",b"invalid type: floating point `-0.0`, expected u32 at line 1 column 3");
+    assert says(b"[3,2,\"x\"]",b"invalid type: string \"x\", expected u32 at line 1 column 8");
+    assert says(b"[1,2,\n4294967296,\"x\"]",b"invalid value: integer `4294967296`, expected u32 at line 2 column 10");
+}
+
+#[test]
+fn integers_outside_u32() uses alloc {
+    assert says(b"[0, -1]",b"invalid value: integer `-1`, expected u32 at line 1 column 6");
+    assert says(b"[0, 4294967296]",b"invalid value: integer `4294967296`, expected u32 at line 1 column 14");
+    assert says(b"[18446744073709551615]",b"invalid value: integer `18446744073709551615`, expected u32 at line 1 column 21");
+    assert says(b"[18446744073709551616]",b"invalid type: floating point `1.8446744073709552e+19`, expected u32 at line 1 column 21");
+    assert says(b"[-9223372036854775808]",b"invalid value: integer `-9223372036854775808`, expected u32 at line 1 column 21");
+    assert says(b"[-9223372036854775809]",b"invalid type: floating point `-9.223372036854776e+18`, expected u32 at line 1 column 21");
+    assert says(b"[1e-999]",b"invalid type: floating point `0.0`, expected u32 at line 1 column 7");
+    assert says(b"[1e999]",b"number out of range at line 1 column 6");
+}
+
+#[test]
+fn an_element_with_a_mistake() uses alloc {
+    assert says(b"[01]",b"invalid number at line 1 column 3");
+    assert says(b"[-",b"EOF while parsing a value at line 1 column 2");
+    assert says(b"[-x]",b"invalid number at line 1 column 3");
+    assert says(b"[1e",b"EOF while parsing a value at line 1 column 3");
+    assert says(b"[1ex]",b"invalid number at line 1 column 4");
+    assert says(b"[1.",b"EOF while parsing a value at line 1 column 3");
+    assert says(b"[1.x]",b"invalid number at line 1 column 4");
+    assert says(b"[nu",b"EOF while parsing a value at line 1 column 3");
+    assert says(b"[nux]",b"expected ident at line 1 column 4");
+    assert says(b"[\"ab",b"EOF while parsing a string at line 1 column 4");
+    assert says(b"[\"\\x\"]",b"invalid escape at line 1 column 4");
+    assert says(b"[\"\\ud800\"]",b"unexpected end of hex escape at line 1 column 9");
+    assert says(b"[\"a\x09b\"]",b"control character (\\u0000-\\u001F) found while parsing a string at line 1 column 4");
+    assert says(b"[\"\xff\"]",b"invalid unicode code point at line 1 column 3");
+}
+
+fn reads(text: &[u8], wanted: &[u64]) -> bool uses alloc {
+    let mut values: Vec<u64> = vec_new();
+    let mut problem: Vec<u8> = vec_new();
+    if !llook_keys::parse(&text,&mut values,&mut problem) || values.len() != wanted.len() { return false; }
+    for i in 0usize..wanted.len() { if values[i] != wanted[i] { return false; } }
+    problem.len() == 0
+}
+
+// Order and number are asked after the whole array was read.
+#[test]
+fn the_values_of_an_array() uses alloc {
+    let some = [0u64,4294967295,7];
+    assert reads(b"[]",&some[0..0]) && reads(b" [ ]\n",&some[0..0]);
+    assert reads(b"[0]",&some[0..1]) && reads(b"\t[ 0 ,\r\n4294967295,7 ] ",&some);
+}

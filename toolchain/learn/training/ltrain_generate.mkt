@@ -1,0 +1,169 @@
+// Freeze the declaration of a new public target before trying any bodies.
+// The temporary implementation can be checked for its interface alone.
+// The caller replaces the unreachable marker before proof and publication.
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use lpkg_options::Options;
+use lpkg_snapshot::Version;
+use src_object::Object;
+use syn_ast::get;
+use syn_ast::item;
+use syn_ast::kind;
+use syn_ast::len;
+
+pub struct Addition {
+    pub contract: Vec<u8>,
+    pub implementation: Vec<u8>,
+    pub interface: Vec<u8>,
+}
+
+pub struct Source {
+    pub text: Vec<u8>,
+    pub parser: syn_parse::Parser,
+    items: usize,
+    pub function: usize,
+}
+
+fn location(module: &[u8], role: usize) -> Vec<u8> uses alloc {
+    if role == syn_ast::ROLE_SPEC { return fill(b"src/{}.spec.mkt",&module,b"",b""); }
+    fill(b"src/{}.mkt",&module,b"",b"")
+}
+
+pub fn read(files: &Object, base: &Version, o: &Options, role: usize, problem: &mut Vec<u8>)
+        -> Option<Source> uses alloc {
+    let path = location(&o.module,role);
+    let index = match lpkg_snapshot::find(&files,&base,&path) {
+        Some(at) => at,
+        None => { put(&mut problem,b"missing "); put(&mut problem,&path); return None; },
+    };
+    let text = lpkg_snapshot::contents(&files,&base,index);
+    if !std::utf8::valid(&text) {
+        let bad = cert_text::fault(&text,0);
+        if bad.cut { put(&mut problem,b"incomplete utf-8 byte sequence from index "); }
+        else {
+            put(&mut problem,b"invalid utf-8 sequence of ");
+            cert_text::number(&mut problem,bad.size as u64);
+            put(&mut problem,b" bytes from index ");
+        }
+        cert_text::number(&mut problem,bad.at as u64);
+        return None;
+    }
+    let mut parser = syn_parse::parser();
+    let file = syn_parse::parse(&mut parser,&text,0,role);
+    let mut items = 0usize;
+    let mut function = 0usize;
+    if diag::error_count(&parser.diags) != 0 {
+        if role == syn_ast::ROLE_SPEC { put(&mut problem,b"cannot parse specification of "); }
+        else { put(&mut problem,b"cannot parse implementation of "); }
+    } else {
+        items = get(&parser.tree,file,syn_ast::FILE_ITEMS);
+        for i in 0usize..len(&parser.tree,items) {
+            let f = item(&parser.tree,items,i);
+            if kind(&parser.tree,f) == syn_ast::FN_ITEM && get(&parser.tree,f,syn_ast::ITEM_GENERICS) == 0
+                && syn_ast::named(&parser.tree,get(&parser.tree,f,syn_ast::ITEM_NAME),&o.item) {
+                function = f;
+                break;
+            }
+        }
+        if function == 0 {
+            if role == syn_ast::ROLE_SPEC { put(&mut problem,b"expected a non-generic declaration of "); }
+            else { put(&mut problem,b"expected a non-generic implementation of "); }
+        }
+    }
+    if function == 0 {
+        put(&mut problem,&o.module);
+        put(&mut problem,b"::");
+        put(&mut problem,&o.item);
+        return None;
+    }
+    let found = Source { text: text, parser: parser, items: items, function: function };
+    Some(found)
+}
+
+pub fn signature(body: &Source, target: &[u8], problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let ret = get(&body.parser.tree,body.function,syn_ast::FN_RET);
+    if ret == 0 { put(&mut problem,b"expected a return type"); return None; }
+    let name = get(&body.parser.tree,body.function,syn_ast::ITEM_NAME);
+    let lo = syn_ast::hi(&body.parser.tree,name);
+    let hi = syn_ast::hi(&body.parser.tree,ret);
+    let mut out = fill(b"pub fn {}{}",&target,&body.text[lo..hi],b"");
+    let clauses = get(&body.parser.tree,body.function,syn_ast::FN_CLAUSES);
+    for i in 0usize..len(&body.parser.tree,clauses) {
+        let c = item(&body.parser.tree,clauses,i);
+        if kind(&body.parser.tree,c) != syn_ast::USES { continue; }
+        let span = syn_ast::span(&body.parser.tree,c);
+        put(&mut out,b" ");
+        put(&mut out,&body.text[span.lo..span.hi]);
+    }
+    Some(out)
+}
+
+fn rename(s: &Source, whole: usize, name: usize, target: &[u8], out: &mut Vec<u8>) uses alloc {
+    let span = syn_ast::span(&s.parser.tree,whole);
+    let id = syn_ast::span(&s.parser.tree,name);
+    put(&mut out,&s.text[span.lo..id.lo]);
+    put(&mut out,&target);
+    put(&mut out,&s.text[id.hi..span.hi]);
+}
+
+// Keep examples where their expressions resolve, including examples above
+// the declaration. Change only the identifier of a matching callee.
+fn examples(s: &Source, o: &Options, out: &mut Vec<u8>) uses alloc {
+    let mut first = true;
+    for i in 0usize..len(&s.parser.tree,s.items) {
+        let e = item(&s.parser.tree,s.items,i);
+        if kind(&s.parser.tree,e) != syn_ast::EXAMPLE_ITEM { continue; }
+        let path = get(&s.parser.tree,e,syn_ast::EXAMPLE_CALLEE);
+        let module = get(&s.parser.tree,path,syn_ast::PATH_PREFIX);
+        if module != 0 && !syn_ast::named(&s.parser.tree,module,&o.module) { continue; }
+        let name = get(&s.parser.tree,path,syn_ast::PATH_NAME);
+        if !syn_ast::named(&s.parser.tree,name,&o.item) { continue; }
+        if first { put(&mut out,b"\n"); first = false; }
+        put(&mut out,b"\n");
+        rename(&s,e,name,&o.target,&mut out);
+    }
+}
+
+pub fn from_teacher(files: &Object, base: &Version, o: &Options, problem: &mut Vec<u8>)
+        -> Option<Addition> uses alloc {
+    let decl = read(&files,&base,&o,syn_ast::ROLE_SPEC,&mut problem)?;
+    let body = read(&files,&base,&o,syn_ast::ROLE_IMPL,&mut problem)?;
+    let mut stub = signature(&body,&o.target,&mut problem)?;
+    put(&mut stub,b" { unreachable }");
+    let mut interface: Vec<u8> = vec_new();
+    let id = get(&decl.parser.tree,decl.function,syn_ast::ITEM_NAME);
+    rename(&decl,decl.function,id,&o.target,&mut interface);
+    examples(&decl,&o,&mut interface);
+    examples(&body,&o,&mut stub);
+    let label = copy(b"teacher");
+    let addition = Addition { contract: label, implementation: stub, interface: interface };
+    Some(addition)
+}
+
+fn extend(files: &Object, base: &Version, changes: &mut lpkg_snapshot::Changes, module: &[u8],
+          role: usize, extra: &[u8]) uses alloc {
+    let path = location(&module,role);
+    match lpkg_snapshot::find(&files,&base,&path) {
+        Some(i) => {
+            let source = lpkg_snapshot::contents(&files,&base,i);
+            let text = lpkg_body::appended(&source,&extra);
+            lpkg_snapshot::change(&mut changes,&path,&text);
+        },
+        None => {
+            let text = lpkg_body::appended(b"",&extra);
+            lpkg_snapshot::change(&mut changes,&path,&text);
+        },
+    }
+}
+
+pub fn append(files: &mut Object, base: &Version, o: &Options, addition: &Addition, problem: &mut Vec<u8>)
+        -> Option<Version> uses alloc {
+    let mut changes = lpkg_snapshot::changes();
+    extend(&files,&base,&mut changes,&o.target_module,syn_ast::ROLE_IMPL,&addition.implementation);
+    extend(&files,&base,&mut changes,&o.target_module,syn_ast::ROLE_SPEC,&addition.interface);
+    let mut list = diag::diagnostics();
+    let v = lpkg_snapshot::candidate(&mut files,&base,&changes,&mut list);
+    if !v.good { put(&mut problem,b"invalid source inventory for generated function"); return None; }
+    Some(v)
+}

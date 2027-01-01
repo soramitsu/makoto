@@ -13,6 +13,7 @@ usage: bash corevc_native.sh --kamotsu FILE --harness FILE
        [--reuse-imports CHECKED_TREE] [--output NEW_DIRECTORY]
        bash corevc_native.sh --inventory [--kamotsu FILE] [--report NEW_FILE]
        [--checked CHECKED_TREE [--distance]]
+--harness      The proof observer built by toolchain/nativeproof/observe/build.sh.
 --program      Use short wire replay, with 6500 MB per Lean process by default.
 --distance     Use the full eight-goal table or audit the checked distance tree.
 --checked      Use trusted local proof output from a previous run.
@@ -154,11 +155,10 @@ else
     echo 'Ordinary and locked releases verified and identical.'
     "$S1_SCALAR" trace-plan "$tree" "$config" "$table" >"$work/trace-plan"
     while read -r i id key; do
-        (cd "$tree" && PATH="$work/empty" ELAN_HOME="$work/absent" \
-            KAMOTSU_EVIDENCE_CACHE=off KAMOTSU_JOBS=1 MAKOTO_AUDIT_PACKAGE="$tree/locked" \
-            MAKOTO_AUDIT_GOAL="$id" MAKOTO_AUDIT_TRACE="$tree/trace$i.json" \
-            MAKOTO_AUDIT_EVIDENCE="$tree/locked/target/release/arith.evidence/$key" \
-            "$work/test-harness" --ignored --exact native_proof::audit::export)
+        (PATH=/usr/bin:/bin ELAN_HOME="$work/absent" PROOF_OBSERVE="$work/test-harness" \
+            MAKOTOC="$(dirname "$KAMOTSU")/makotoc" sh "$root/toolchain/nativeproof/observe/observe.sh" replay --output "$tree/trace$i.json" \
+            --package "$tree/locked" --goal "$id" --archive "$tree/locked/target/release/arith.ofuda" \
+            --evidence "$tree/locked/target/release/arith.evidence/$key" </dev/null)
     done <"$work/trace-plan"
     mkdir "$work/rendering"
     sh "$pkg/direct.sh" "$table" "$mode" "$tree" "$work/rendering" "$work/trace-plan"

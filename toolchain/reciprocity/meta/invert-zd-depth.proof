@@ -1,0 +1,77 @@
+; At depth zero the decoder may already be any finite fold.
+; Each guaranteed extra layer reads one more row of syntax.
+(def ZdDepth (-> BiI MsDecode Prop)
+  (fn n BiI d MsDecode
+    (Pi P (-> BiI MsDecode Prop)
+      (-> (Pi e MsDecode (-> (DzBuilt e) (P BiZ e)))
+          (Pi i BiI e MsDecode (-> (P i e) (P (BiS i) (DzLift e))))
+          (P n d)))))
+(thm ZdStart
+  (Pi d MsDecode (-> (DzBuilt d) (ZdDepth BiZ d)))
+  (fn d MsDecode built (DzBuilt d) P (-> BiI MsDecode Prop)
+      base (Pi e MsDecode (-> (DzBuilt e) (P BiZ e)))
+      step (Pi i BiI e MsDecode (-> (P i e) (P (BiS i) (DzLift e))))
+    (base d built)))
+(thm ZdStep
+  (Pi n BiI d MsDecode (-> (ZdDepth n d) (ZdDepth (BiS n) (DzLift d))))
+  (fn n BiI d MsDecode dep (ZdDepth n d) P (-> BiI MsDecode Prop)
+      base (Pi e MsDecode (-> (DzBuilt e) (P BiZ e)))
+      step (Pi i BiI e MsDecode (-> (P i e) (P (BiS i) (DzLift e))))
+    (step n d (dep P base step))))
+(thm ZdBuilt
+  (Pi n BiI d MsDecode (-> (ZdDepth n d) (DzBuilt d)))
+  (fn n BiI d MsDecode dep (ZdDepth n d)
+    (dep (fn i BiI e MsDecode (DzBuilt e))
+      (fn e MsDecode built (DzBuilt e) built)
+      (fn i BiI DzMore))))
+(thm ZdExists
+  (Pi n BiI (-> (BiNat n)
+    (Pi R Prop (-> (Pi d MsDecode (-> (ZdDepth n d) R)) R))))
+  (fn n BiI nat (BiNat n)
+    (let has (fn i BiI (Pi R Prop (-> (Pi d MsDecode (-> (ZdDepth i d) R)) R)))
+      (nat has
+        (fn R Prop give (Pi d MsDecode (-> (ZdDepth BiZ d) R))
+          (give DzBase (ZdStart DzBase DzBegin)))
+        (fn i BiI prior (has i) R Prop give (Pi d MsDecode (-> (ZdDepth (BiS i) d) R))
+          (prior R (fn e MsDecode dep (ZdDepth i e)
+            (give (DzLift e) (ZdStep i e dep)))))))))
+
+; Remember the shallower witness in the induction. A positive
+; index rules out the base, then injectivity recovers its predecessor.
+(thm ZdPeel
+  (-> BiInj BiSep
+    (Pi n BiI d MsDecode
+      (-> (ZdDepth (BiS n) d)
+          (Pi P (-> MsDecode Prop)
+            (-> (Pi e MsDecode (-> (ZdDepth n e) (P (DzLift e)))) (P d))))))
+  (fn inj BiInj sep BiSep n BiI d MsDecode dep (ZdDepth (BiS n) d)
+      P (-> MsDecode Prop) give (Pi e MsDecode (-> (ZdDepth n e) (P (DzLift e))))
+    (let goal (fn i BiI e MsDecode (-> (BiEq i (BiS n)) (P e)))
+    (let both (fn i BiI e MsDecode (And (ZdDepth i e) (goal i e)))
+    (let result (dep both
+          (fn e MsDecode built (DzBuilt e)
+            (pair (ZdDepth BiZ e) (goal BiZ e) (ZdStart e built)
+              (fn eq (BiEq BiZ (BiS n)) (sep n (BiSym BiZ (BiS n) eq) (P e)))))
+          (fn i BiI e MsDecode prior (both i e)
+            (let old (left (ZdDepth i e) (goal i e) prior)
+              (pair (ZdDepth (BiS i) (DzLift e)) (goal (BiS i) (DzLift e)) (ZdStep i e old)
+                (fn eq (BiEq (BiS i) (BiS n))
+                  (give e (inj i n eq (fn j BiI (ZdDepth j e)) old)))))))
+      (right (ZdDepth (BiS n) d) (goal (BiS n) d) result (BiRefl (BiS n))))))))
+
+; An additional lift can be absorbed into the finite base.
+(thm ZdPad
+  (Pi n BiI d MsDecode (-> (ZdDepth n d) (ZdDepth n (DzLift d))))
+  (fn n BiI d MsDecode dep (ZdDepth n d)
+    (dep (fn i BiI e MsDecode (ZdDepth i (DzLift e)))
+      (fn e MsDecode built (DzBuilt e) (ZdStart (DzLift e) (DzMore e built)))
+      (fn i BiI e MsDecode (ZdStep i (DzLift e))))))
+(thm ZdWeaken
+  (-> BiInj BiSep
+    (Pi i BiI j BiI d MsDecode (-> (BiLe i j) (ZdDepth j d) (ZdDepth i d))))
+  (fn inj BiInj sep BiSep i BiI j BiI d MsDecode le (BiLe i j)
+    (let down (fn n BiI (-> (ZdDepth n d) (ZdDepth i d)))
+      (le down
+        (fn dep (ZdDepth i d) dep)
+        (fn n BiI prior (down n) dep (ZdDepth (BiS n) d)
+          (prior (ZdPeel inj sep n d dep (ZdDepth n) (ZdPad n))))))))

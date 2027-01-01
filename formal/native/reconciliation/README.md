@@ -1587,7 +1587,7 @@ tree and then check changed projections against that local build.
 ```sh
 audit=formal/native/reconciliation
 v=target/services-02/7f2d9dfc-validation
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 PYTHON=python3.12 bash "$audit/count_archive.sh" --archive "$v"
 PYTHON=python3.12 bash "$audit/count_archive.sh" --controls --archive "$v"
 bash "$audit/carry_run.sh" --variant count --archive "$v" --tools "$TOOLS" --output count-replay.json

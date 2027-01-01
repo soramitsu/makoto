@@ -248,7 +248,7 @@ The [general learner](learn/general/learn.sh) fits the functions of
 It has [linear, ReLU](learn/general/fit.mkt) and [deep](learn/general/network.mkt)
 models, [greedy](learn/general/tree.mkt) and [bounded](learn/general/bounded.mkt)
 trees and [boosted](learn/general/boosted.mkt) trees. The
-[search](learn/general/search.mkt) ranks them, and the shared
+[search](learn/general/general_search.mkt) ranks them, and the shared
 [launcher](learn/plane/learn.sh) runs the finished function on every input.
 Run `sh toolchain/learn/general/check.sh target/toolchain` after changing one
 of these files or the [arithmetic they share](learn/real.mkt). It compares 360 fits

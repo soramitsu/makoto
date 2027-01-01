@@ -5,6 +5,8 @@
 # shellcheck disable=SC2046
 . "$tests/lib.sh"
 . "$tests/orders.sh"
+# With two producers a release names the goals in the order they finish.
+export KAMOTSU_JOBS=1
 
 begin unbound 'A path to a package without a range needs a pin'
 put root 1.0.0 bridge@^1 other@^1

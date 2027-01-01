@@ -34,22 +34,22 @@ seed() {
 seed valid > report
 grep -qx 'Prepared 5 untrusted candidates and left 3 goals for Saniwa production.' report
 (cd valid && shasum -a 256 -c ../cache.sha256)
-[[ $(find valid -type f | wc -l) -eq 14 ]]
-[[ $(find valid -type f -links 4 | wc -l) -eq 12 ]]
-[[ $(find valid -type f -links 1 | wc -l) -eq 2 ]]
+[[ $(find valid -type f | wc -l) -eq 14 ]] || exit 1
+[[ $(find valid -type f -links 4 | wc -l) -eq 12 ]] || exit 1
+[[ $(find valid -type f -links 1 | wc -l) -eq 2 ]] || exit 1
 
 refuse() {
     if seed "$1" > report 2> error; then
         echo 'Accepted an existing cache, missing input or modified archive' >&2
         exit 1
     fi
-    [[ ! -s report && -s error ]]
+    [[ ! -s report && -s error ]] || exit 1
     [[ ! -e invalid && ! -L invalid ]]
 }
 refuse valid
 ln -s absent dangling
 refuse dangling
-[[ -L dangling && ! -e absent ]]
+[[ -L dangling && ! -e absent ]] || exit 1
 for file in native.json old.json recent.json old.evidence/* recent.evidence/*; do
     cp "$file" saved
     printf x >> "$file"

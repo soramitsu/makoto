@@ -1,16 +1,16 @@
 import audit.NativeProof.RecursiveSchemasSource
 import audit.NativeProof.DescentWalk
 
-/-! A model of Ukehi's countdown term walk (`Descent::walk` in
-`crates/ukehi/src/countdown/descent.rs`) over the term language below,
-including symbol interning, scoped guard facts, strict lets, quantifier and
+/-! A model of the countdown term walk (`walk` in
+`toolchain/obligations/ob_schemas.mkt`) over the term language below,
+including equality of values by their address, scoped guard facts, strict lets, quantifier and
 pattern scopes, and the call check for the scalar, quotient, interval and
-list-prefix measures. `recursive_schemas.sh` matches the Rust text against
+list-prefix measures. `recursive_schemas.sh` matches the Makoto text against
 the templates this model follows and generates the decision constants in
 `RecursiveSchemasSource`. The rest of production admission (`assess`) is not
 modelled here.
 
-Terms are grouped exactly as the Rust match arms treat them: `cond` stands
+Terms are grouped exactly as `walk` and `children` treat them: `cond` stands
 for `Ite`, `CIte`, `Dite` and `CDite` (the last two bind a proof witness),
 `opaque1` for `BNot`, `Neg` and `Proj`, `opaque2` for `StructUpdate`,
 `opaqueN` for `ListLit` and `StructLit`, `quant` for `Forall` and `Exists`,
@@ -56,7 +56,9 @@ inductive Arms where
   | cons (binder : Option Nat) (t : Term) (rest : Arms)
 end
 
-/-- The interned symbols of `descent.rs`. -/
+/-- The values of the walk. The checker writes a value as a term whose operands are
+values, and `unknown` as a variable that no term has. Here a value is the index of its
+symbol. Two values are the same address exactly when they are the same index. -/
 inductive Sym where
   | unknown
   | var (id : Nat)
@@ -100,7 +102,7 @@ def bindKey (env : Nat → Option Nat) (id : Nat) (k : Option Nat) : Nat → Opt
   fun i => if i = id then k else env i
 
 /-- The first index holding a symbol. Each non-unknown symbol is pushed at most
-once, so this is the index stored in the Rust hash table. -/
+once, so this stands for the address that the table of terms returns. -/
 def find (sym : Sym) : List Sym → Option Nat
   | [] => none
   | x :: xs => if x = sym then some 0 else (find sym xs).map (· + 1)
@@ -129,8 +131,8 @@ def fact (rel : Relation) (truth : Bool) (a b : Nat) : IndexedFact :=
   let (r, swap) := normalize rel truth
   if swap then ⟨r, b, a⟩ else ⟨r, a, b⟩
 
-/-- `Descent::assume`. The fuel `maxDepth + 1 - d` is exactly the number of
-depths the Rust budget still admits, so the recursion is structural without
+/-- `assume_value`. The fuel `maxDepth + 1 - d` is exactly the number of
+depths `spend` still admits, so the recursion is structural without
 changing which inputs are accepted. -/
 def assumeF : Nat → State → Nat → Bool → Nat → Option State
   | 0, _, _, _, _ => none
@@ -178,7 +180,7 @@ def tableOf (nodes : List Sym) (facts : List IndexedFact) : Table where
 
 abbrev State.table (st : State) : Table := tableOf st.nodes st.facts
 
-/-- `Descent::moved`, including the limit error after `moveLimit` nodes. -/
+/-- `moved`, including the limit error after `moveLimit` nodes. -/
 def movedR (t : Table) (op : Direction) (old : Nat) : Nat → Nat → Bool → Option Bool
   | 0, _, _ => none
   | fuel + 1, new, strict =>
@@ -190,7 +192,7 @@ def movedR (t : Table) (op : Direction) (old : Nat) : Nat → Nat → Bool → O
         movedR t op old fuel s.left (strict || t.bound s.delta 1)
       else some false
 
-/-- `Descent::descent` for one reached self call with argument keys `ks`. -/
+/-- `descends` for one reached self call with argument keys `ks`. -/
 def descent (c : Ctx) (st : State) (ks : List Nat) : Option State :=
   if ks.length ≠ c.params.length then none else
   match c.measure with
@@ -252,7 +254,7 @@ def headBuiltin (head : Term) (ks : List Nat) : Option Sym :=
 def infixSym (op : Op) (l r : Nat) : Sym := if infixSwap then .bin op r l else .bin op l r
 
 mutual
-/-- `Descent::walk`. The depth argument is the Rust `d`. -/
+/-- `walk`. The depth argument is its `depth`. -/
 def walk (c : Ctx) : Term → Nat → State → Option (Nat × State)
   | t, d, st0 =>
     match visit st0 d with
@@ -370,14 +372,14 @@ def walkArms (c : Ctx) : Arms → Nat → State → Option State
     | some (_, st) => walkArms c rest d st
 end
 
-/-- `Descent::new` for distinct parameter binders. -/
+/-- `new_descent` for distinct parameter binders. -/
 def start (pids : List Nat) : State × List Nat :=
   pids.foldl (fun (acc : State × List Nat) p =>
     let (k, st) := intern acc.1 (.var p)
     ({st with env := bindKey st.env p (some k)}, acc.2 ++ [k]))
     (⟨[], fun _ => none, [], maxNodes, 0⟩, [])
 
-/-- `Descent::check_requires`, walking each clause at depth zero. -/
+/-- The first steps of `source_walk`, walking each clause at depth zero. -/
 def walkList (c : Ctx) : List Term → State → Option (List Nat × State)
   | [], st => some ([], st)
   | t :: ts, st =>

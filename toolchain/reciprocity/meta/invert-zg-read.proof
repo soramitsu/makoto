@@ -1,0 +1,60 @@
+; Agreement is needed only inside the physical vector. Each
+; successful read supplies its own bound.
+(def ZgSlice (-> PdUnary BiI RwAddr RwAddr Prop)
+  (fn data PdUnary len BiI h RwAddr buf RwAddr
+    (Pi i BiI (-> (BiLt i len) (McWordEq (buf i) (h (data i)))))))
+(def ZgGet (-> PdUnary BiI BiI BiI BiI (-> MsWord CxCmd) CxCmd)
+  (fn data PdUnary len BiI max BiI i BiI off BiI use (-> MsWord CxCmd)
+    (CxAdd max i off (fn j BiI (CxGet data len j use)))))
+(thm ZgTag
+  (Pi data PdUnary len BiI i BiI use (-> MsWord CxCmd) h RwAddr b BiI ok CxEnd buf RwAddr
+    (-> (ZgSlice data len h buf) (CxOk (CxGet data len i use) h b ok)
+        (CxOk (use (buf i)) h b ok)))
+  (fn data PdUnary len BiI i BiI use (-> MsWord CxCmd) h RwAddr b BiI ok CxEnd buf RwAddr
+      slice (ZgSlice data len h buf) run (CxOk (CxGet data len i use) h b ok)
+    (let result (fn v MsWord (CxOk (use v) h b ok))
+      (CxRead data len i use h b ok run (result (buf i))
+        (fn below (BiLt i len) next (result (h (data i)))
+          (McBack (buf i) (h (data i)) (slice i below) result next))))))
+; Compare the checked sum with the expected column before
+; transferring the continuation to the buffer.
+(thm ZgOffset
+  (-> BiInj BiSep
+    (Pi data PdUnary len BiI max BiI i BiI off BiI j BiI
+      (-> (PdPlus i off j)
+          (Pi use (-> MsWord CxCmd) h RwAddr b BiI ok CxEnd buf RwAddr
+            (-> (ZgSlice data len h buf) (CxOk (ZgGet data len max i off use) h b ok)
+                (CxOk (use (buf j)) h b ok))))))
+  (fn inj BiInj sep BiSep data PdUnary len BiI max BiI i BiI off BiI j BiI
+      sum (PdPlus i off j) use (-> MsWord CxCmd) h RwAddr b BiI ok CxEnd buf RwAddr
+      slice (ZgSlice data len h buf) run (CxOk (ZgGet data len max i off use) h b ok)
+    (let read (fn p BiI (CxGet data len p use))
+    (let goal (fn p BiI (CxOk (use (buf p)) h b ok))
+      (CxPlus max i off read h b ok run (goal j)
+        (fn p BiI actual (PdPlus i off p) next (CxOk (read p) h b ok)
+          (FgIterUnique inj sep BiS i off p j actual sum goal
+            (ZgTag data len p use h b ok buf slice next))))))))
+(thm ZgOne
+  (-> BiInj BiSep
+    (Pi data PdUnary len BiI max BiI i BiI use (-> MsWord CxCmd) h RwAddr b BiI ok CxEnd buf RwAddr
+      (-> (ZgSlice data len h buf) (CxOk (ZgGet data len max i Pk1 use) h b ok)
+          (CxOk (use (buf (BiS i))) h b ok))))
+  (fn inj BiInj sep BiSep data PdUnary len BiI max BiI i BiI
+    (ZgOffset inj sep data len max i Pk1 (BiS i)
+      (PdNext BiS i BiZ i (PdBase BiS i)))))
+(thm ZgTwo
+  (-> BiInj BiSep
+    (Pi data PdUnary len BiI max BiI i BiI use (-> MsWord CxCmd) h RwAddr b BiI ok CxEnd buf RwAddr
+      (-> (ZgSlice data len h buf) (CxOk (ZgGet data len max i Pk2 use) h b ok)
+          (CxOk (use (buf (BiS (BiS i)))) h b ok))))
+  (fn inj BiInj sep BiSep data PdUnary len BiI max BiI i BiI
+    (ZgOffset inj sep data len max i Pk2 (BiS (BiS i))
+      (PdNext BiS i Pk1 (BiS i) (PdNext BiS i BiZ i (PdBase BiS i))))))
+(thm ZgSeven
+  (-> BiInj BiSep
+    (Pi data PdUnary len BiI max BiI i BiI use (-> MsWord CxCmd) h RwAddr b BiI ok CxEnd buf RwAddr
+      (-> (ZgSlice data len h buf) (CxOk (ZgGet data len max i Pk7 use) h b ok)
+          (CxOk (use (buf (BiS (FsSix i)))) h b ok))))
+  (fn inj BiInj sep BiSep data PdUnary len BiI max BiI i BiI
+    (ZgOffset inj sep data len max i Pk7 (BiS (FsSix i))
+      (PdNext BiS i Pk6 (FsSix i) (FsPlus i)))))

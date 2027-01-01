@@ -8,9 +8,8 @@ if [[ -z $compiler ]]; then
     compiler=$(command -v "${KAMOTSU:-kamotsu}") ||
         { echo "missing ${KAMOTSU:-kamotsu}, give --kamotsu FILE" >&2; exit 2; }
 fi
-cp "$compiler" "$work/kamotsu"
-compiler=$work/kamotsu
-chmod 555 "$compiler"
+. "$here/production/tools.sh"
+compiler=$(production_frozen_compiler "$compiler")
 help=$("$compiler" --help 2>&1)
 flags=()
 if [[ $help =~ [[:space:]]--unreviewed[[:space:]] ]]; then flags+=(--unreviewed); fi

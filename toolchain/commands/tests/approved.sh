@@ -25,12 +25,13 @@ json build --expect-plan "$check"
 json build --release --unreviewed --expect-plan "$build"
 json test --native --expect-plan "$check"
 tree .
-note 'Its own'
-json build --release --unreviewed --expect-plan "$released" --plan-file ../release.json
+note 'Its own. In words, so that the transcript learns the digest of the recipe'
+run build --release --unreviewed --expect-plan "$released" --plan-file ../release.json
 link=$(readlink target/release)
 note 'One byte of a dependency is another. The time of the file is the same'
 cp -p ../leaf/src/word.mkt ../before
 edit ../leaf/src/word.mkt 12 13
 touch -r ../before ../leaf/src/word.mkt
 json build --release --unreviewed --expect-plan "$released" --plan-file ../release.json
+json plan --release --resolve-tools
 [ "$link" != "$(readlink target/release)" ] || note 'the release is the one from before'

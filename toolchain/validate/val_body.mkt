@@ -18,6 +18,8 @@ use core_types::same_type;
 use core_types::spec_children;
 use core_types::statements;
 use val_diag::Check;
+use val_diag::WALK_CALLS;
+use val_diag::too_deep;
 use val_diag::close;
 use val_diag::contains;
 use val_diag::err;
@@ -1198,13 +1200,26 @@ fn conflicts(p: &Image, v: &mut Check, s: u64, occ: &Facts) uses alloc {
     if v.quiet { return; }
     let n = count(&occ);
     reset(&mut v.once);
+    // Find the first exclusive use at or after i. Earlier pairs of reads
+    // and shared loans cannot conflict. Keep the original pair order.
+    let mut next = 0usize;
     for i in 0usize..n {
-        for j in i+1..n {
-            let x = fact_path(&occ,i);
+        while next < n {
+            let mode = fact_value(&occ,next);
+            if mode == MOVED || mode == MUTABLE { break; }
+            next += 1;
+        }
+        if next == n { return; }
+        let exclusive = next == i;
+        if exclusive { next += 1; }
+        let x = fact_path(&occ,i);
+        for j in next..n {
             let y = fact_path(&occ,j);
-            let a = fact_value(&occ,i);
-            let c = fact_value(&occ,j);
-            if x.local != y.local || (a != MUTABLE && a != MOVED && c != MUTABLE && c != MOVED) { continue; }
+            if x.local != y.local { continue; }
+            if !exclusive {
+                let c = fact_value(&occ,j);
+                if c != MUTABLE && c != MOVED { continue; }
+            }
             if contains(&v.once,x.local) || relation(&p,x,y) != NESTED { continue; }
             let first = insert(&mut v.once,x.local);
             start_err(&p,&mut v,905,s);
@@ -1679,7 +1694,7 @@ fn arm_pattern(p: &Image, v: &mut Check, s: u64, pattern: u64, arm: u64, t: Form
 }
 
 // A statement without nested blocks.
-fn simple(p: &Image, v: &mut Check, b: &mut Body, s: u64, k: u64, d: u64, st: &mut State) uses alloc {
+fn simple(p: &Image, v: &mut Check, b: &mut Body, s: u64, k: u64, d: u64, st: &mut State, fuel: usize) uses alloc {
     if k == STMTKIND_LET {
         let l = get(&p,d,STMTLET_DST);
         let t = fresh(&p,&mut v,s,l,&st,b"`Let` destination");
@@ -1700,7 +1715,7 @@ fn simple(p: &Image, v: &mut Check, b: &mut Body, s: u64, k: u64, d: u64, st: &m
     if k == STMTKIND_WITHLOCK { lock_call(&p,&mut v,&b,s,d,&mut st); }
     if k == STMTKIND_GHOST {
         loud_span(&p,&mut v,get(&p,s,STMT_SPAN));
-        proof_steps(&p,&mut v,&mut b,GHOST,d,get(&p,s,STMT_SPAN),&mut st,2048);
+        proof_steps(&p,&mut v,&mut b,GHOST,d,get(&p,s,STMT_SPAN),&mut st,fuel);
     }
 }
 
@@ -1715,7 +1730,7 @@ fn loud_span(p: &Image, v: &mut Check, span: u64) uses alloc {
 const BLOCK: usize = 0;
 const ROUND: usize = 1;
 
-pub fn block(p: &Image, v: &mut Check, b: &mut Body, list: u64, st: &mut State) uses alloc { flow(&p,&mut v,&mut b,BLOCK,list,&mut st,4096); }
+pub fn block(p: &Image, v: &mut Check, b: &mut Body, list: u64, st: &mut State) uses alloc { flow(&p,&mut v,&mut b,BLOCK,list,&mut st,WALK_CALLS); }
 
 // BLOCK runs a list of statements and leaves the state after it. ROUND is
 // one pass over loop statement `at` from the state at its head: it leaves
@@ -1723,7 +1738,11 @@ pub fn block(p: &Image, v: &mut Check, b: &mut Body, list: u64, st: &mut State) 
 fn flow(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, st: &mut State, fuel: usize) uses alloc
     decreases fuel
 {
-    assert fuel > 0;
+    if fuel == 0 {
+        too_deep(&p,&mut v);
+        if form == ROUND { let back = save(&mut b.store,&st); b.back = back; }
+        return;
+    }
     if form == ROUND {
         let w = payload(&p,get(&p,at,STMT_KIND));
         let body = get(&p,w,STMTWHILE_BODY);
@@ -1817,7 +1836,7 @@ fn flow(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, st: &mut S
             flow(&p,&mut v,&mut b,ROUND,s,&mut st,fuel-1);
             b.loops -= 1;
             b.store.top = mark;
-        } else { simple(&p,&mut v,&mut b,s,k,d,&mut st); }
+        } else { simple(&p,&mut v,&mut b,s,k,d,&mut st,fuel-1); }
     }
 }
 
@@ -1827,7 +1846,7 @@ const STEPS: usize = 0;
 const GHOST: usize = 1;
 
 pub fn steps(p: &Image, v: &mut Check, b: &mut Body, list: u64, st: &mut State) uses alloc {
-    proof_steps(&p,&mut v,&mut b,STEPS,list,0,&mut st,2048);
+    proof_steps(&p,&mut v,&mut b,STEPS,list,0,&mut st,WALK_CALLS);
 }
 
 // STEPS runs a list of proof steps and GHOST one of them. Bound variables
@@ -1835,7 +1854,7 @@ pub fn steps(p: &Image, v: &mut Check, b: &mut Body, list: u64, st: &mut State) 
 fn proof_steps(p: &Image, v: &mut Check, b: &mut Body, form: usize, at: u64, span: u64, st: &mut State, fuel: usize) uses alloc
     decreases fuel
 {
-    assert fuel > 0;
+    if fuel == 0 { too_deep(&p,&mut v); return; }
     if form == STEPS {
         for i in 0usize..len(&p,at) {
             let g = item(&p,at,i);

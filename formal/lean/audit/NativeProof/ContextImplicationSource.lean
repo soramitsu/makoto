@@ -1,4 +1,4 @@
--- Generated from context::apply_implications by context_implications.py.
+-- Generated from apply_implications in np_context.mkt.
 namespace NativeProof.ContextImplication
 
 inductive Op where

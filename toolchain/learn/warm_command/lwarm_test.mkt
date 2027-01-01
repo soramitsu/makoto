@@ -1,0 +1,435 @@
+// The parts of a warm start as a program, for the comparisons in check.sh.
+//   lwarm_test loop FILE NAME
+//       the search in the public function NAME and the ways to use a
+//       predictor
+//   lwarm_test attempt FILE NAME TARGET HELPER STRATEGY SEED
+//       the source with a new function TARGET, which starts the search at the
+//       prediction of HELPER. The body of HELPER is in the file SEED
+//   lwarm_test seeds FILE NAME HELPER KINDS ROWS FAMILY LIMIT LANGUAGE
+//       the predictors of a search over wide integers, best first. KINDS has
+//       the types of the arguments and of the result, separated by commas.
+//       Each line of ROWS has the arguments and the result. FAMILY is auto,
+//       constant or affine, LIMIT a number or -, LANGUAGE 0.1 or 0.2
+//   lwarm_test get FILE PATH
+//       a member of a JSON document on one line, a text without its quotes.
+//       PATH has names and places in arrays with dots between them. `#` at
+//       its end asks for the number of members
+//   lwarm_test split COUNT
+//       the observations that select between predictors
+//   lwarm_test declare SPEC FILE MODULE NAME TARGET
+//       the specification with the contract of NAME for a new function TARGET
+//   lwarm_test choices CORE FILE LANGUAGE OPTION ...
+//       every attempt of a warm start. CORE is the checked package as
+//       `makotoc emit-core` prints it, and the options are those of the
+//       command. A line has the pair and its strategy, the next one the
+//       member `model`. The first attempt of a predictor has its text too
+//   lwarm_test rows CORE FILE LANGUAGE OPTION ...
+//       the calls for the native times, each with its arguments and the
+//       answer of the search. A U256 has two numbers
+//   lwarm_test source CORE FILE LANGUAGE RANK STRATEGY OPTION ...
+//       the module with one attempt
+//   lwarm_test validate CORE FILE LANGUAGE RANK STRATEGY CANDIDATE OPTION ...
+//       the member `validation` of that attempt. CANDIDATE is the checked
+//       package with it
+// Refusals have the text and exit status of the command.
+use cert_text::fill;
+use cert_text::put;
+use std::byte_index::compare;
+use std::file_args::path_argument;
+
+const LIMIT: usize = 16777216;
+
+fn word(i: usize) -> Vec<u8> uses alloc,env {
+    let given = match path_argument(i) { Some(v) => v, None => { return vec_new(); }, };
+    given
+}
+
+fn leave(status: i32) uses env,io { let _never = host_calls::sys_exit(status); }
+
+fn refuse(message: &[u8]) uses alloc,env,io {
+    let line = fill(b"error[K0603]: {}\n",&message,b"",b"");
+    eprint_bytes(&line);
+    leave(1);
+}
+
+fn infrastructure(message: &[u8]) uses alloc,env,io {
+    let line = fill(b"lwarm_test: {}\n",&message,b"",b"");
+    eprint_bytes(&line);
+    leave(3);
+}
+
+fn file(path: &[u8]) -> Vec<u8> uses alloc,env,fs,io {
+    let data = match std::file_snapshot::read(&path,LIMIT) { Ok(v) => v, Err(_) => { infrastructure(&path); return vec_new(); }, };
+    data
+}
+
+fn read(source: &[u8], name: &[u8]) -> lwarm_loop::Loop uses alloc,env,io {
+    let mut problem: Vec<u8> = vec_new();
+    let l = lwarm_loop::parse(&source,&name,&mut problem);
+    if problem.len() > 0 { refuse(&problem); }
+    l
+}
+
+fn show(source: &[u8], name: &[u8]) uses alloc,env,io {
+    let l = read(&source,&name);
+    let mut out = fill(b"candidate {}\ntarget {}\nguard {}\n",&l.candidate,&l.target,&l.guard);
+    let ways = lwarm_loop::strategies(&l);
+    put(&mut out,b"strategies");
+    for i in 0usize..ways.len() {
+        put(&mut out,b" ");
+        let one = lwarm_loop::word(ways[i]);
+        put(&mut out,&one);
+    }
+    put(&mut out,b"\n");
+    print_bytes(&out);
+}
+
+fn strategy(l: &lwarm_loop::Loop, name: &[u8]) -> usize uses alloc,env,io {
+    let ways = lwarm_loop::strategies(&l);
+    for i in 0usize..ways.len() {
+        let one = lwarm_loop::word(ways[i]);
+        if compare(&one,&name) == 0 { return ways[i]; }
+    }
+    infrastructure(b"the search has no such strategy");
+    0
+}
+
+// The new function after the module with its predictor behind it.
+fn whole(source: &[u8], target: &[u8], stub: &[u8], body: &[u8], predictor: &[u8]) -> Vec<u8> uses alloc,env,io {
+    let longer = lpkg_body::appended(&source,&stub);
+    let place = lpkg_body::find(&longer,b"module",&target);
+    if place.problem.len() > 0 { refuse(&place.problem); }
+    let out = lpkg_body::replace(&longer,&place,&body,&predictor);
+    out
+}
+
+fn attempt(source: &[u8], name: &[u8], target: &[u8], helper: &[u8], way: &[u8], seed: &[u8]) uses alloc,env,io {
+    let l = read(&source,&name);
+    let chosen = strategy(&l,&way);
+    let head = lwarm_loop::signature(&l,&target);
+    let body = lwarm_loop::body(&l,&helper,chosen);
+    let first = lwarm_loop::signature(&l,&helper);
+    let predictor = fill(b"{} {}",&first,&seed,b"");
+    let stub = fill(b"pub {} { unreachable }",&head,b"",b"");
+    let out = whole(&source,&target,&stub,&body,&predictor);
+    print_bytes(&out);
+}
+
+fn numbers(text: &[u8], out: &mut Vec<BigInt>) uses alloc {
+    let mut start = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] != 32 && text[i] != 10 { continue; }
+        if i > start {
+            let room = vec_try_reserve(&mut out,1);
+            assert room;
+            vec_push(&mut out,leval_types::big(&text[start..i]));
+        }
+        start = i+1;
+    }
+}
+
+fn kinds(words: &[u8], d: &mut lwarm_domain::Domain) uses alloc {
+    let mut start = 0usize;
+    for i in 0usize..words.len()+1 {
+        if i < words.len() && words[i] != 44 { continue; }
+        let mut one = leval_types::named(&words[start..i]);
+        if one == leval_types::NONE { one = lwarm_domain::U256; }
+        if i < words.len() { core_types::append(&mut d.inputs,one); } else { d.output = one; }
+        start = i+1;
+    }
+}
+
+fn count(words: &[u8]) -> usize {
+    match std::decimal::parse_u64(&words) { Some(n) => n as usize, None => 0, }
+}
+
+fn seeds(source: &[u8], name: &[u8], helper: &[u8], types: &[u8], table: &[u8], family: &[u8], limit: &[u8], big: bool)
+        uses alloc,env,io {
+    let mut d = lwarm_domain::domain();
+    kinds(&types,&mut d);
+    let mut problem: Vec<u8> = vec_new();
+    let s = lwarm_seeds::source(&d,&source,&name,&helper,big,&mut problem);
+    if problem.len() > 0 { refuse(&problem); }
+    let mut cells: Vec<BigInt> = vec_new();
+    numbers(&table,&mut cells);
+    let width = d.inputs.len();
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    let room = vec_try_reserve(&mut rows,cells.len()) && vec_try_reserve(&mut labels,cells.len());
+    assert room;
+    for i in 0usize..cells.len() {
+        if i%(width+1) == width { vec_push(&mut labels,cells[i]); } else { vec_push(&mut rows,cells[i]); }
+    }
+    let mut way = options::AUTO;
+    if compare(&family,b"constant") == 0 { way = options::CONSTANT; }
+    if compare(&family,b"affine") == 0 { way = options::AFFINE; }
+    let mut most: Option<BigInt> = None;
+    if compare(&limit,b"-") != 0 { most = Some(leval_types::big(&limit)); }
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let mut all = lwarm_seeds::none();
+    lwarm_seeds::fit(&mut all,&s,&mut nodes,&mut terms,&rows,&labels,way,most,&mut problem);
+    if problem.len() > 0 { refuse(&problem); }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..lwarm_seeds::count(&all) {
+        put(&mut out,b"exact ");
+        cert_text::number(&mut out,lwarm_seeds::exact_rows(&all,i) as u64);
+        let largest = lwarm_seeds::largest_error(&all,i);
+        let total = lwarm_seeds::total_error(&all,i);
+        let errors = fill(b" largest {} total {}\n",&largest,&total,b"");
+        put(&mut out,&errors);
+        let mut doc = cert_value::new();
+        match lwarm_seeds::describe(&mut doc,&all,&nodes,&terms,&s,i) {
+            Some(n) => { lmin_json::put_value(&mut out,&doc,n); },
+            None => { put(&mut out,b"no description"); },
+        }
+        put(&mut out,b"\n");
+        let body = lwarm_seeds::body(&all,i);
+        put(&mut out,&body);
+        put(&mut out,b"\n");
+    }
+    print_bytes(&out);
+}
+
+// ---- Complete wide searches -----------------------------------------------------
+
+fn program(path: &[u8]) -> Option<image::Image> uses alloc,env,fs,io {
+    let text = file(&path);
+    let schema = image::schema()?;
+    let ty = wire::named(&schema,b"Program")?;
+    let p = image::decode(&schema,ty,&text)?;
+    let mut problem: Vec<u8> = vec_new();
+    if !int_admit::admitted(&p,&mut problem) { infrastructure(&problem); }
+    Some(p)
+}
+
+fn options_from(first: usize) -> lpkg_options::Options uses alloc,env {
+    let mut args = cert_text::list();
+    let mut i = first;
+    let mut one = word(i);
+    while one.len() > 0 {
+        cert_text::push(&mut args,&one);
+        i += 1;
+        let next = word(i);
+        cert_text::reset(&mut one,&next);
+    }
+    let o = lpkg_options::parse(&args);
+    o
+}
+
+fn attempts(d: &mut cert_value::Doc, w: &lwarm_fit::Warm, p: &image::Image, id: usize, nodes: &[models::Node], terms: &[models::Term],
+            problem: &mut Vec<u8>) uses alloc,io {
+    let pairs = lwarm_fit::choices(&w);
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < pairs.len() {
+        let pair = [pairs[i], pairs[i+1]];
+        cert_text::number(&mut out,pair[0] as u64);
+        put(&mut out,b" ");
+        cert_text::number(&mut out,pair[1] as u64);
+        put(&mut out,b" ");
+        let way = lwarm_fit::strategy(&w,&pair);
+        put(&mut out,&way);
+        put(&mut out,b"\n");
+        let model = lwarm_fit::model(&mut d,&w,&nodes,&terms,&pair);
+        if model == cert_value::NONE { put(&mut out,b"no description"); } else { lmin_json::put_value(&mut out,&d,model); }
+        put(&mut out,b"\n");
+        if pair[1] == 0 {
+            let helper = lwarm_fit::helper(&w,&p,id,&pair,&mut problem);
+            put(&mut out,&helper);
+            put(&mut out,b"\n");
+        }
+        i += 2;
+    }
+    print_bytes(&out);
+}
+
+fn parameter(p: &image::Image, id: usize, i: usize) -> u64 {
+    let f = image::item(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS),id);
+    let local = image::get(&p,image::item(&p,image::get(&p,f,core_ids::FUNC_PARAMS),i),core_ids::PARAM_LOCAL) as usize;
+    image::get(&p,image::item(&p,image::get(&p,f,core_ids::FUNC_LOCALS),local),core_ids::LOCALDECL_TY)
+}
+
+fn timed(w: &lwarm_fit::Warm, p: &image::Image, id: usize) uses alloc,env,io {
+    let mut h = int_heap::heap();
+    let params = image::get(&p,image::item(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS),id),core_ids::FUNC_PARAMS);
+    let arity = image::len(&p,params);
+    let mut c = lbench_cases::cases(arity,false);
+    lwarm_fit::cases(&mut h,&w,&p,id,&mut c);
+    let mut all = leval_cells::cells();
+    let mut out: Vec<u8> = vec_new();
+    let mut written = 0usize;
+    for i in 0usize..lbench_cases::count(&c) {
+        for j in 0usize..arity+1 {
+            let v = if j < arity { lbench_cases::value(&c.args,i*arity+j) } else { lbench_cases::value(&c.teacher,i) };
+            let ty = if j < arity { parameter(&p,id,j) } else { leval_layout::result_type(&p,id) };
+            let flat = leval_layout::flatten(&mut h,&p,v,ty,&mut all);
+            if !flat { infrastructure(b"a value has no numbers"); }
+        }
+        let end = leval_cells::count(&all);
+        while written < end {
+            let one = leval_cells::digits(&all,written);
+            put(&mut out,&one);
+            written += 1;
+            if written < end { put(&mut out,b" "); }
+        }
+        put(&mut out,b"\n");
+    }
+    print_bytes(&out);
+}
+
+fn complete(mode: &[u8], core: &[u8], source: &[u8], big: bool) -> Option<()> uses alloc,env,fs,io {
+    let p = program(&core)?;
+    let mut first = 5usize;
+    let rows = compare(&mode,b"rows") == 0;
+    let single = !rows && compare(&mode,b"choices") != 0;
+    let mut pair = [0usize, 0usize];
+    let mut candidate: Vec<u8> = vec_new();
+    if single {
+        let rank = word(5);
+        let way = word(6);
+        pair = [count(&rank), count(&way)];
+        first = 7;
+    }
+    if compare(&mode,b"validate") == 0 {
+        let path = word(7);
+        put(&mut candidate,&path);
+        first = 8;
+    }
+    let o = options_from(first);
+    if o.problem.len() > 0 { refuse(&o.problem); }
+    let mut problem: Vec<u8> = vec_new();
+    let path = fill(b"{}::{}",&o.module,&o.item,b"");
+    let id = leval_pure::function(&p,&path);
+    if id == leval_pure::NOWHERE { infrastructure(b"no such function"); }
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let w = lwarm_fit::train(&p,id,&source,big,&o,&mut nodes,&mut terms,&mut problem);
+    if problem.len() > 0 { refuse(&problem); }
+    if rows {
+        timed(&w,&p,id);
+        return Some(());
+    }
+    let mut d = cert_value::new();
+    if !single {
+        attempts(&mut d,&w,&p,id,&nodes,&terms,&mut problem);
+        if problem.len() > 0 { refuse(&problem); }
+        return Some(());
+    }
+    if candidate.len() == 0 {
+        // FILE is NAME.mkt, and its specification is beside it.
+        let module = word(3);
+        let mut end = module.len();
+        while end > 0 && module[end-1] != 46 { end -= 1; }
+        let mut beside = cert_text::copy(&module[0..end]);
+        put(&mut beside,b"spec.mkt");
+        let interface = file(&beside);
+        let mut stub: Vec<u8> = vec_new();
+        let mut declaration: Vec<u8> = vec_new();
+        if !lwarm_copy::declare(&interface,&source,&o.module,&o.item,&o.target,&mut stub,&mut declaration,&mut problem) { refuse(&problem); }
+        let body = lwarm_fit::body(&w,&pair);
+        let predictor = lwarm_fit::helper(&w,&p,id,&pair,&mut problem);
+        if problem.len() > 0 { refuse(&problem); }
+        let out = whole(&source,&o.target,&stub,&body,&predictor);
+        print_bytes(&out);
+        return Some(());
+    }
+    let q = program(&candidate)?;
+    let target = fill(b"{}::{}",&o.target_module,&o.target,b"");
+    let v = lwarm_fit::validate(&mut d,&w,&nodes,&terms,&q,&target,&pair,&mut problem);
+    if problem.len() > 0 { refuse(&problem); }
+    let mut out: Vec<u8> = vec_new();
+    lmin_json::put_value(&mut out,&d,v);
+    put(&mut out,b"\n");
+    print_bytes(&out);
+    Some(())
+}
+
+fn declare(interface: &[u8], implementation: &[u8], module: &[u8], name: &[u8], target: &[u8]) uses alloc,env,io {
+    let mut stub: Vec<u8> = vec_new();
+    let mut declaration: Vec<u8> = vec_new();
+    let mut problem: Vec<u8> = vec_new();
+    if !lwarm_copy::declare(&interface,&implementation,&module,&name,&target,&mut stub,&mut declaration,&mut problem) { refuse(&problem); }
+    let out = lpkg_body::appended(&interface,&declaration);
+    print_bytes(&out);
+}
+
+// command-check.sh reads reports with this.
+fn show_member(from: &[u8], path: &[u8]) uses alloc,env,fs,io {
+    let text = file(&from);
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::any(&text,&mut d,&mut problem);
+    if root == cert_value::NONE { infrastructure(&problem); }
+    let sized = path.len() > 1 && path[path.len()-1] == 35;
+    let end = if sized { path.len()-2 } else { path.len() };
+    let n = cert_value::at(&d,root,&path[0..end]);
+    if n == cert_value::NONE { infrastructure(b"no such member"); }
+    let mut out: Vec<u8> = vec_new();
+    if sized { cert_text::number(&mut out,cert_value::size(&d,n) as u64); }
+    else if cert_value::kind(&d,n) == cert_value::STRING {
+        let words = cert_value::text(&d,n);
+        put(&mut out,&words);
+    } else { lmin_json::put_value(&mut out,&d,n); }
+    put(&mut out,b"\n");
+    print_bytes(&out);
+}
+
+fn split(words: &[u8]) uses alloc,env,io {
+    let n = count(&words);
+    let chosen = lwarm_split::selection(n);
+    if chosen.len() == 0 { refuse(&lwarm_split::TOO_FEW); }
+    let rest = lwarm_split::fitting(n,&chosen);
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..chosen.len() { cert_text::number(&mut out,chosen[i] as u64); put(&mut out,b" "); }
+    put(&mut out,b"\n");
+    for i in 0usize..rest.len() { cert_text::number(&mut out,rest[i] as u64); put(&mut out,b" "); }
+    put(&mut out,b"\n");
+    print_bytes(&out);
+}
+
+fn main() uses alloc,env,fs,io {
+    let mode = word(1);
+    let path = word(2);
+    let name = word(3);
+    if compare(&mode,b"loop") == 0 {
+        let source = file(&path);
+        show(&source,&name);
+    } else if compare(&mode,b"attempt") == 0 {
+        let source = file(&path);
+        let target = word(4);
+        let helper = word(5);
+        let way = word(6);
+        let from = word(7);
+        let seed = file(&from);
+        attempt(&source,&name,&target,&helper,&way,&seed);
+    } else if compare(&mode,b"seeds") == 0 {
+        let source = file(&path);
+        let helper = word(4);
+        let types = word(5);
+        let from = word(6);
+        let table = file(&from);
+        let family = word(7);
+        let limit = word(8);
+        let language = word(9);
+        seeds(&source,&name,&helper,&types,&table,&family,&limit,compare(&language,b"0.2") == 0);
+    } else if compare(&mode,b"declare") == 0 {
+        let interface = file(&path);
+        let implementation = file(&name);
+        let module = word(4);
+        let item = word(5);
+        let target = word(6);
+        declare(&interface,&implementation,&module,&item,&target);
+    } else if compare(&mode,b"get") == 0 {
+        show_member(&path,&name);
+    } else if compare(&mode,b"split") == 0 {
+        split(&path);
+    } else if compare(&mode,b"choices") == 0 || compare(&mode,b"source") == 0 || compare(&mode,b"validate") == 0 ||
+              compare(&mode,b"rows") == 0 {
+        let source = file(&name);
+        let language = word(4);
+        if complete(&mode,&path,&source,compare(&language,b"0.2") == 0) == None { infrastructure(b"cannot read the package"); }
+    } else {
+        infrastructure(b"unknown mode");
+    }
+}

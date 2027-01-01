@@ -1,0 +1,239 @@
+// The forms of a result with several bytes: a fixed array of channels, a
+// record of bytes, one array for each vertex or each channel, or a vector
+// that owns one row for each vertex or as many rows as it likes.
+//
+// Interface
+//   read(p, ty, rooted, module) -> Form   a graph with a root argument has
+//        one row, and another graph has one for each vertex. Width 0 for
+//        another type
+//   tree(p, fid) -> Form                  the same for a tree
+//   node_limit(f)                         the most vertices, 0 without rows
+//        for each vertex
+//   batch_limit(f)                        how many results a benchmark keeps
+//   name(p, f), fields(p, f)              the record
+//   flatten(h, f, value, nodes, out, problem)
+//        the bytes of a result for an input with this many vertices
+//   flatten_free(h, r, value, limit, out, problem)
+//        the bytes of a vector with any number of rows up to a limit
+use cert_text::List;
+use cert_text::fill;
+use cert_text::put;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::Heap;
+use int_heap::V;
+use lstr_rows::Rows;
+
+pub const NONE: u64 = 18446744073709551615;
+
+#[derive(Copy)]
+pub struct Form {
+    pub width: usize,
+    // The length of the arrays that have one place for each vertex, or 0.
+    pub capacity: usize,
+    // The type identity of a record, or NONE.
+    pub record: u64,
+    pub owned: bool, pub rows: Rows
+}
+
+fn none() -> Form {
+    Form { width: 0, capacity: 0, record: NONE, owned: false, rows: Rows { width: 0, array: false, fallible: false } }
+}
+
+// The length of an array of bytes, 0 for another type.
+fn bytes(p: &Image, ty: u64) -> usize {
+    if tag(&p,ty) != core_ids::TY_ARRAY || !core_types::is_int(&p,core_types::ty_child(&p,ty),core_ids::INTTY_U8) { return 0; }
+    core_types::ty_ordinal(&p,ty) as usize
+}
+
+fn record(p: &Image, ty: u64, rooted: bool, module: u64) -> Form {
+    let id = payload(&p,ty);
+    let def = core_types::type_def(&p,id);
+    if tag(&p,def) != core_ids::TYPEDEF_STRUCT { return none(); }
+    let s = payload(&p,def);
+    if image::compare_strings(&p,get(&p,get(&p,s,core_ids::STRUCTDEF_NAME),core_ids::QNAME_MODULE),module) != 0
+        || get(&p,s,core_ids::STRUCTDEF_COPY) == 0 || get(&p,s,core_ids::STRUCTDEF_LINEAR) != 0
+        || get(&p,s,core_ids::STRUCTDEF_ORIGIN) != 0 { return none(); }
+    let fields = get(&p,s,core_ids::STRUCTDEF_FIELDS);
+    let n = len(&p,fields);
+    if n == 0 { return none(); }
+    let capacity = if rooted { 0usize } else { bytes(&p,int_types::field_type(&p,fields,0)) };
+    if !rooted && capacity == 0 { return none(); }
+    for i in 0usize..n {
+        let one = int_types::field_type(&p,fields,i);
+        if rooted { if !core_types::is_int(&p,one,core_ids::INTTY_U8) { return none(); } }
+        else if bytes(&p,one) != capacity { return none(); }
+    }
+    let mut f = none();
+    f.capacity = capacity;
+    f.width = n;
+    f.record = id;
+    f
+}
+
+pub fn read(p: &Image, ty: u64, rooted: bool, module: u64) -> Form {
+    let mut f = none();
+    if !rooted {
+        let rows = lstr_rows::read(&p,ty);
+        if rows.width != 0 {
+            f.width = rows.width;
+            f.owned = true;
+            f.rows = rows;
+            return f;
+        }
+    }
+    if tag(&p,ty) == core_ids::TY_STRUCT { f = record(&p,ty,rooted,module); }
+    else if rooted { f.width = bytes(&p,ty); }
+    else {
+        f.capacity = bytes(&p,ty);
+        if f.capacity > 0 { f.width = 1; }
+    }
+    if f.width == 0 || f.width > lstr_rows::WIDTH || f.capacity > 4096 { return none(); }
+    f
+}
+
+pub fn function(p: &Image, fid: usize) -> u64 { item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),fid) }
+
+pub fn tree(p: &Image, fid: usize) -> Form {
+    let f = function(&p,fid);
+    let ty = get(&p,f,core_ids::FUNC_RET);
+    let rows = lstr_rows::read(&p,ty);
+    read(&p,ty,rows.width == 0,get(&p,get(&p,f,core_ids::FUNC_NAME),core_ids::QNAME_MODULE))
+}
+
+pub fn node_limit(f: Form) -> usize {
+    if f.capacity > 0 { return f.capacity; }
+    if f.owned { 4096 } else { 0 }
+}
+
+// Expected and input values together fit in the file of a benchmark.
+pub fn batch_limit(f: Form) -> usize {
+    let nodes = node_limit(f);
+    let most = 65536/((if nodes == 0 { 1usize } else { nodes })*f.width);
+    if most < 64 { most } else { 64 }
+}
+
+pub fn name(p: &Image, f: Form) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if f.record != NONE { core_types::put_text(&p,get(&p,core_types::type_name(&p,f.record),core_ids::QNAME_NAME),&mut out); }
+    out
+}
+
+pub fn fields(p: &Image, f: Form) -> List uses alloc {
+    let mut out = cert_text::list();
+    if f.record == NONE { return out; }
+    let all = int_types::struct_fields(&p,f.record);
+    for i in 0usize..len(&p,all) {
+        let mut one: Vec<u8> = vec_new();
+        core_types::put_text(&p,get(&p,item(&p,all,i),core_ids::FIELDDEF_NAME),&mut one);
+        cert_text::push(&mut out,&one);
+    }
+    out
+}
+
+// ---- Values ------------------------------------------------------------------
+
+fn wrong(problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc { put(&mut problem,&words); false }
+
+// The digit of a byte, 256 for another value.
+fn byte(v: V) -> u64 {
+    if int_heap::kind(v) != int_heap::INT || int_heap::int_type(v) != core_ids::INTTY_U8 || v.d > 255 { return 256; }
+    v.d
+}
+
+fn push(out: &mut Vec<u8>, v: V, problem: &mut Vec<u8>, words: &[u8]) -> bool uses alloc {
+    let one = byte(v);
+    if one > 255 { return wrong(&mut problem,&words); }
+    cert_text::byte(&mut out,one as u8);
+    true
+}
+
+// The vector of a result, or a value of kind NONE after a problem.
+fn unpack(h: &Heap, r: Rows, v: V, problem: &mut Vec<u8>) -> V uses alloc {
+    let mut inner = v;
+    if r.fallible {
+        if int_heap::kind(v) != int_heap::VARIANT || h.cells[(v.d as usize)+int_heap::EXTRA] != 0 {
+            put(&mut problem,b"node output allocation failed");
+            return int_heap::plain(int_heap::NONE);
+        }
+        inner = int_heap::at(&h,v.d,0);
+    }
+    if int_heap::kind(inner) != int_heap::VECTOR {
+        put(&mut problem,b"expected a vector result");
+        return int_heap::plain(int_heap::NONE);
+    }
+    inner
+}
+
+fn rows(h: &Heap, r: Rows, v: V, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    for i in 0usize..int_heap::len(&h,v.d) {
+        let row = int_heap::at(&h,v.d,i);
+        if !r.array {
+            if !push(&mut out,row,&mut problem,b"expected byte output") { return false; }
+            continue;
+        }
+        if int_heap::kind(row) != int_heap::ARRAY || int_heap::len(&h,row.d) != r.width { return wrong(&mut problem,b"wrong node output width"); }
+        for j in 0usize..r.width {
+            if !push(&mut out,int_heap::at(&h,row.d,j),&mut problem,b"expected byte output") { return false; }
+        }
+    }
+    true
+}
+
+pub fn flatten_free(h: &Heap, r: Rows, v: V, limit: usize, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    let all = unpack(&h,r,v,&mut problem);
+    if int_heap::kind(all) == int_heap::NONE { return false; }
+    if int_heap::len(&h,all.d) > limit { return wrong(&mut problem,b"learned lengths allow at most four rows per node"); }
+    rows(&h,r,all,&mut out,&mut problem)
+}
+
+// One array of places for each channel, or one array for the only channel.
+fn placed(h: &Heap, f: Form, v: V, nodes: usize, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    for c in 0usize..f.width {
+        let column = if f.record != NONE { int_heap::at(&h,v.d,c) } else { v };
+        if int_heap::kind(column) != int_heap::ARRAY { return wrong(&mut problem,b"expected array for each graph channel"); }
+        if int_heap::len(&h,column.d) != f.capacity || nodes > f.capacity { return wrong(&mut problem,b"wrong graph channel length"); }
+    }
+    for i in 0usize..nodes {
+        for c in 0usize..f.width {
+            let column = if f.record != NONE { int_heap::at(&h,v.d,c) } else { v };
+            if !push(&mut out,int_heap::at(&h,column.d,i),&mut problem,b"expected byte result") { return false; }
+        }
+    }
+    for c in 0usize..f.width {
+        let column = if f.record != NONE { int_heap::at(&h,v.d,c) } else { v };
+        for i in nodes..f.capacity {
+            let one = byte(int_heap::at(&h,column.d,i));
+            if one > 255 { return wrong(&mut problem,b"expected byte result"); }
+            if one != 0 { return wrong(&mut problem,b"unused per-node output rows must be zero"); }
+        }
+    }
+    true
+}
+
+pub fn flatten(h: &Heap, f: Form, v: V, nodes: usize, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+    if f.owned {
+        let all = unpack(&h,f.rows,v,&mut problem);
+        if int_heap::kind(all) == int_heap::NONE { return false; }
+        let n = int_heap::len(&h,all.d);
+        if n != nodes {
+            let mut want: Vec<u8> = vec_new();
+            let mut got: Vec<u8> = vec_new();
+            cert_text::number(&mut want,nodes as u64);
+            cert_text::number(&mut got,n as u64);
+            let words = fill(b"expected {} node outputs, got {}",&want,&got,b"");
+            return wrong(&mut problem,&words);
+        }
+        return rows(&h,f.rows,all,&mut out,&mut problem);
+    }
+    let kind = int_heap::kind(v);
+    let whole = if f.record != NONE { kind == int_heap::STRUCT && v.t >> 32 == f.record } else { kind == int_heap::ARRAY };
+    if !whole || ((f.capacity == 0 || f.record != NONE) && int_heap::len(&h,v.d) != f.width) { return wrong(&mut problem,b"incorrect graph result shape"); }
+    if f.capacity > 0 { return placed(&h,f,v,nodes,&mut out,&mut problem); }
+    for c in 0usize..f.width { if !push(&mut out,int_heap::at(&h,v.d,c),&mut problem,b"expected byte result") { return false; } }
+    true
+}

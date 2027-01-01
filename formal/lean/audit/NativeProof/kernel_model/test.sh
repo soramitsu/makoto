@@ -30,7 +30,7 @@ refuse() {
         exit 1
     fi
     grep -Fq 'Invalid Core framing, digest or executable kernel declaration' "$work/error"
-    [[ ! -s $work/report && -z $(ls -A "$work/out") ]]
+    [[ ! -s $work/report && -z $(ls -A "$work/out") ]] || exit 1
     rm -r "$work/out"
 }
 current=$root/toolchain/nativeproof/np_audited.mkt
@@ -39,7 +39,7 @@ read_pin pinned "$current"
 # The earlier host holds the same digest for as long as it exists.
 earlier=$root/crates/kamotsu/src/native_proof/kernel.rs
 if [[ -e $earlier ]]; then
-    [[ $(grep -c "\"$digest\"" "$earlier") == 1 ]]
+    [[ $(grep -c "\"$digest\"" "$earlier") == 1 ]] || exit 1
     read_pin pinned "$earlier"
 fi
 printf 'const AUDITED: [u8; 64] = b"%s";\n' "$digest" > "$work/makoto"

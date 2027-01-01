@@ -1,0 +1,191 @@
+// The process that measures. It holds the program, the interpreter and the
+// arguments of an encoded pool, and answers one question at a time:
+//
+//   o<input>   call the objective. `=N` is its output, `!` means that it did
+//              not return one.
+//   g<input>   the same for the guide
+//   t          what happened so far, see Tally
+//
+// An input is the index of a candidate or the decimals of the coordinates.
+// Contracts are not evaluated, because the package has been proved. A call
+// that faults, reaches a limit or leaves a check undecided has no output.
+//
+// Interface
+//   Job, job()                        what to call
+//   run(x, p, job) -> lmin_channel::Child
+//                                     start the process
+//   Tally, blank(), tally(stream, t)  ask for the counts
+use cert_text::put;
+use image::Image;
+use int_heap::V;
+use int_state::Exec;
+use lmin_channel::Child;
+
+pub struct Job {
+    pub objective: usize, pub guide: usize,
+    // Two cells for each argument of each candidate, or none.
+    pub pooled: bool, pub args: Vec<u64>
+}
+
+pub fn job() -> Job uses alloc { Job { objective: 0, guide: 0, pooled: false, args: vec_new() } }
+
+pub struct Tally {
+    // Steps of the completed calls, and the number of calls of the objective.
+    pub steps: u64, pub guide_steps: u64, pub calls: u64,
+    // Its last output, or why it has none.
+    pub last: Vec<u8>, pub failure: Vec<u8>, pub known: bool
+}
+
+pub fn blank() -> Tally uses alloc { Tally { steps: 0, guide_steps: 0, calls: 0, last: vec_new(), failure: vec_new(), known: false } }
+
+fn digit(b: u8) -> bool { b == 45 || b >= 48 && b <= 57 }
+
+// The coordinates are the runs of digits. Everything else separates them.
+fn split(words: &[u8], row: &mut Vec<u8>, ends: &mut Vec<usize>) uses alloc {
+    let mut i = 0usize;
+    while i < words.len() {
+        if !digit(words[i]) { i += 1; continue; }
+        let start = i;
+        while i < words.len() && digit(words[i]) { i += 1; }
+        put(&mut row,&words[start..i]);
+        let end = row.len();
+        cert_text::cell(&mut ends,end);
+    }
+}
+
+fn arguments(x: &mut Exec, p: &Image, j: &Job, fid: usize, words: &[u8]) -> Vec<u64> uses alloc {
+    let mut args: Vec<u64> = vec_new();
+    let n = lmin_shape::arity(&p,fid);
+    if j.pooled {
+        match std::decimal::parse_u64(&words) {
+            Some(k) => {
+                let at = 2*n*(k as usize);
+                for i in at..at+2*n { core_types::append(&mut args,j.args[i]); }
+            },
+            None => {},
+        }
+        return args;
+    }
+    let mut row: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    split(&words,&mut row,&mut ends);
+    let mut k = 0usize;
+    for i in 0usize..n {
+        let v = lmin_shape::argument(&mut x.h,&p,lmin_shape::parameter(&p,fid,i),&row,&ends,&mut k);
+        core_types::append(&mut args,v.t);
+        core_types::append(&mut args,v.d);
+    }
+    args
+}
+
+const DONE: usize = 0;
+const NO_OUTPUT: usize = 1;
+const NO_OUTCOME: usize = 2;
+
+// One call. `out` receives the output, or the error of the interpreter.
+fn measure(x: &mut Exec, p: &Image, j: &Job, fid: usize, words: &[u8], out: &mut Vec<u8>) -> usize uses alloc,io {
+    int_state::reset(&mut x);
+    let args = arguments(&mut x,&p,&j,fid,&words);
+    let none: Vec<u64> = vec_new();
+    let mut message: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,fid as u64,&args,&none,&mut message);
+    let mut how = NO_OUTCOME;
+    if frame == 0 { put(&mut out,&message); }
+    else {
+        let returned = int_run::call(&mut x,&p,frame,false);
+        if int_show::is_broken(&x) { int_show::put_internal(&x,&mut out); }
+        else {
+            let v = x.returned;
+            let clean = returned && int_run::contracts_ok(&x) && x.undecided.len() == 0 && x.conformance.len() == 0 && x.dropped == 0;
+            how = NO_OUTPUT;
+            if clean && int_run::fits(&x.h,&p,v,lmin_shape::output(&p,fid)) { how = DONE; int_heap::put_int(&mut x.h,v,&mut out); }
+        }
+    }
+    if !j.pooled {
+        let mut i = 0usize;
+        while i < args.len() { int_heap::release(&mut x.h,V { t: args[i], d: args[i+1] }); i += 2; }
+    }
+    how
+}
+
+fn told(t: &Tally) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cert_text::number(&mut out,t.steps);
+    put(&mut out,b" ");
+    cert_text::number(&mut out,t.guide_steps);
+    put(&mut out,b" ");
+    cert_text::number(&mut out,t.calls);
+    put(&mut out,b" ");
+    put(&mut out,&t.last);
+    put(&mut out,b" ");
+    put(&mut out,&t.failure);
+    out
+}
+
+fn answer(x: &mut Exec, p: &Image, j: &Job, t: &mut Tally, words: &[u8]) -> Vec<u8> uses alloc,io {
+    if words.len() == 0 || words[0] == 116 { return told(&t); }
+    let objective = words[0] == 111;
+    let fid = if objective { j.objective } else { j.guide };
+    let mut value: Vec<u8> = vec_new();
+    let how = measure(&mut x,&p,&j,fid,&words[1..words.len()],&mut value);
+    let mut out: Vec<u8> = vec_new();
+    if how == DONE { put(&mut out,b"="); put(&mut out,&value); } else { put(&mut out,b"!"); }
+    if !objective {
+        if how != NO_OUTCOME { t.guide_steps += x.steps; }
+        return out;
+    }
+    t.calls += 1;
+    if how != NO_OUTCOME { t.steps += x.steps; }
+    if how == DONE { cert_text::reset(&mut t.last,&value); return out; }
+    if how == NO_OUTCOME { cert_text::reset(&mut t.failure,&value); return out; }
+    let _before = mem_replace(&mut t.failure,vec_new());
+    int_state::item_name(&p,image::item(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS),fid),&mut t.failure);
+    put(&mut t.failure,b" failed during minimization");
+    out
+}
+
+// Until the search closes the stream.
+fn serve(x: &mut Exec, p: &Image, j: &Job, stream: i64) uses alloc,io,net {
+    let mut t = blank();
+    let mut open = stream > 0;
+    while open {
+        let words = match lmin_channel::receive(stream) { Some(found) => found, None => { return; }, };
+        let reply = answer(&mut x,&p,&j,&mut t,&words);
+        open = lmin_channel::send(stream,&reply);
+    }
+}
+
+pub fn run(x: &mut Exec, p: &Image, j: &Job) -> Child uses alloc,io,net {
+    let c = lmin_channel::start();
+    if c.process != 0 { return c; }
+    serve(&mut x,&p,&j,c.stream);
+    lmin_channel::leave();
+    c
+}
+
+// The next word, and the place after the space behind it.
+fn word(words: &[u8], at: &mut usize) -> Vec<u8> uses alloc {
+    let start = at;
+    let end = std::bytes::find(&words,b" ",start);
+    at = if end < words.len() { end+1 } else { words.len() };
+    cert_text::copy(&words[start..end])
+}
+
+fn count(words: &[u8]) -> u64 { match std::decimal::parse_u64(&words) { Some(n) => n, None => 0, } }
+
+// A process that has died knows nothing.
+pub fn tally(stream: i64, t: &mut Tally) uses alloc,net {
+    if !lmin_channel::send(stream,b"t") { return; }
+    let words = match lmin_channel::receive(stream) { Some(found) => found, None => { return; }, };
+    let mut at = 0usize;
+    let steps = word(&words,&mut at);
+    let guided = word(&words,&mut at);
+    let calls = word(&words,&mut at);
+    let last = word(&words,&mut at);
+    t.steps = count(&steps);
+    t.guide_steps = count(&guided);
+    t.calls = count(&calls);
+    put(&mut t.last,&last);
+    put(&mut t.failure,&words[at..words.len()]);
+    t.known = true;
+}

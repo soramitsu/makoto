@@ -56,4 +56,25 @@ skipping { if (/^! \] \(at offset 0x0\)$/) skipping = 0; next }
     # A link is refused. 48cecfbf read the manifest behind it.
     sub(/build-history-v1.json: expected value at line 1 column 2/, "build-history-v1.json: Too many levels of symbolic links")
 }
+
+# A lock is read only from a regular file (bounds.sh).
+$0 == "# The named pipe is read" { $0 = "# The named pipe is refused: Invalid argument" }
+
+# The places and the wording of the serde library are not repeated. Later
+# revisions open a plan record only when it is a regular file, and do not
+# replace another kind of file with one.
+/cannot use plan record/ {
+    sub(/missing field `schema` at line 1 column 2/, "missing or invalid field `schema`")
+    sub(/: invalid length 0, expected struct PlanRecord with 13 elements at line 1 column 2$/, ": a plan record is an object")
+    sub(/: invalid type: map, expected a sequence at line 1 column 492$/, ": missing or invalid field `host_libraries`")
+    if (match($0, /: unknown field `[^`]*`, expected one of /)) $0 = substr($0, 1, RSTART + RLENGTH - length(", expected one of ") - 1)
+    sub(/: Is a directory \(os error 21\)$/, ": expected a regular file")
+}
+/cannot write plan record/ { sub(/: Is a directory \(os error 21\)$/, ": expected a regular output file") }
+/: not JSON: expected ident at line 1 column 2$/ { sub(/: expected ident at line 1 column 2$/, "") }
+
+# A release with a runtime takes the recipe with the static provider when its
+# program names TLS or cryptography. That recipe is newer, see provider.sh.
+/^# plan --workspace --release / { released = 1 }
+released && /^#   (tls_verified|chacha_seal|bls_sign): recipe 1$/ { sub(/1$/, "3") }
 { print }

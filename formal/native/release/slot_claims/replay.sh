@@ -87,7 +87,7 @@ publish() {
     "$checker" --report "$work/request" "$work/image" "$source" >"$work/receipt"
     cmp "$image" "$work/image"
     cmp "$core" "$work/core"
-    [[ ! -d $out/$name ]]
+    [[ ! -d $out/$name ]] || return 1
     pending=$(mktemp "$out/.receipt.XXXXXXXX")
     jq -aeS . "$work/receipt" >"$pending"
     mv "$pending" "$out/$name"

@@ -1,0 +1,128 @@
+// One signed affine row, clipped to a byte once after the whole sum. Weights
+// and biases are the packed words of the models, offset by 255.
+//
+// Up to four incoming sums of 4096 bytes each, four prior bytes and a bias
+// fit in i32, and so does every intermediate sum. Zero products and direct
+// copies of a byte are left out. They are common in sparse projections.
+use cert_text::List;
+use cert_text::byte;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+use cert_text::signed;
+
+const ZERO: u64 = 255;
+const ONE: u64 = 256;
+
+pub fn value(word: u64) -> i64 { word as i64-255 }
+
+pub fn clamped(n: i64) -> i64 {
+    if n < 0 { return 0; }
+    if n > 255 { return 255; }
+    n
+}
+
+pub fn all_zero(words: &[u64]) -> bool {
+    for i in 0usize..words.len() { if words[i] != ZERO { return false; } }
+    true
+}
+
+/// Whether width rows, stride words apart, form the identity matrix.
+pub fn identity(words: &[u64], at: usize, stride: usize, width: usize) -> bool {
+    for i in 0usize..width {
+        for j in 0usize..width {
+            let expect = if i == j { ONE } else { ZERO };
+            if words[at+stride*i+j] != expect { return false; }
+        }
+    }
+    true
+}
+
+fn separate(out: &mut Vec<u8>, terms: usize) uses alloc { if terms > 0 { put(&mut out,b" + "); } }
+
+fn overlap(weights: &[u64], values: &List) -> usize {
+    let n = entries(&values);
+    if weights.len() < n { return weights.len(); }
+    n
+}
+
+// Append the nonzero products to sum. `terms` counts the terms before them.
+fn products(sum: &mut Vec<u8>, weights: &[u64], values: &List, terms: usize) -> usize uses alloc {
+    let mut n = terms;
+    for i in 0usize..overlap(&weights,&values) {
+        if weights[i] == ZERO { continue; }
+        separate(&mut sum,n);
+        put(&mut sum,b"(");
+        let name = entry(&values,i);
+        put(&mut sum,&name);
+        put(&mut sum,b" as i32)");
+        if weights[i] != ONE {
+            put(&mut sum,b" * (");
+            signed(&mut sum,value(weights[i]));
+            put(&mut sum,b"i32)");
+        }
+        n += 1;
+    }
+    n
+}
+
+fn negative(weights: &[u64], values: &List) -> bool {
+    for i in 0usize..overlap(&weights,&values) { if weights[i] < ZERO { return true; } }
+    false
+}
+
+fn unit(weights: &[u64], values: &List) -> usize {
+    for i in 0usize..overlap(&weights,&values) { if weights[i] == ONE { return i; } }
+    entries(&values)
+}
+
+/// Write the statements of a row over two groups of inputs and return the
+/// expression of its byte. `bytes` says that every input is a byte already.
+pub fn clipped2(code: &mut Vec<u8>, name: &[u8], first: &[u64], a: &List, second: &[u64], b: &List,
+               bias: i64, bytes: bool) -> Vec<u8> uses alloc
+{
+    let mut sum: Vec<u8> = vec_new();
+    let some = products(&mut sum,&first,&a,0);
+    let mut terms = products(&mut sum,&second,&b,some);
+    let mut out: Vec<u8> = vec_new();
+    if terms == 0 {
+        signed(&mut out,clamped(bias));
+        put(&mut out,b"u8");
+        return out;
+    }
+    if bytes && bias == 0 && terms == 1 {
+        let i = unit(&first,&a);
+        if i < entries(&a) { return entry(&a,i); }
+        let j = unit(&second,&b);
+        if j < entries(&b) { return entry(&b,j); }
+    }
+    if bias != 0 {
+        separate(&mut sum,terms);
+        put(&mut sum,b"(");
+        signed(&mut sum,bias);
+        put(&mut sum,b"i32)");
+        terms += 1;
+    }
+    let mut e = lgra_text::env();
+    lgra_text::set(&mut e,b"n",&name);
+    lgra_text::set(&mut e,b"s",&sum);
+    lgra_text::line(&mut code,&e,b"let @n = @s;");
+    lgra_text::say(&mut code,&e,b"let @nbyte = ");
+    if bias < 0 || negative(&first,&a) || negative(&second,&b) {
+        lgra_text::say(&mut code,&e,b"if @n < 0 { 0u8 } else ");
+    }
+    lgra_text::line(&mut code,&e,b"if @n > 255 { 255u8 } else { @n as u8 };");
+    lgra_text::text(&e,b"@nbyte")
+}
+
+pub fn clipped(code: &mut Vec<u8>, name: &[u8], weights: &[u64], values: &List, bias: i64, bytes: bool) -> Vec<u8>
+    uses alloc
+{
+    let none = cert_text::list();
+    clipped2(&mut code,&name,&weights,&values,&weights[0..0],&none,bias,bytes)
+}
+
+/// A decoder head of thirteen weights and a bias at a word offset.
+pub fn head(code: &mut Vec<u8>, name: &[u8], model: &[u64], at: usize, values: &List) -> Vec<u8> uses alloc {
+    clipped(&mut code,&name,&model[at..at+13],&values,value(model[at+13]),true)
+}

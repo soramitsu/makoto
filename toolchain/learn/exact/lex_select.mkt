@@ -1,0 +1,137 @@
+// The probe emits one admits and one forbids per sample. Only lines
+// proved in that probe are eligible for the published declaration.
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::put;
+use cert_text::number;
+use cert_value::Doc;
+use cert_value::put_integer;
+use std::bytes::find;
+
+pub struct Selection {
+    pub text: Vec<u8>,
+    pub admits: usize,
+    pub forbids: usize,
+    pub derived: usize,
+    pub unproved: List,
+}
+
+// Check the correspondence before interpreting proof results by index.
+// A missing or reordered line must never change which side a proof counts for.
+fn clause(line: &[u8], prefix: &[u8], marker: &[u8]) -> Option<usize> {
+    if !std::bytes::starts_with(&line,&prefix) || line.len() <= prefix.len()+marker.len()+1
+        || line[line.len()-1] != 59 { return None; }
+    for i in 1usize..line.len()-1 {
+        if line[i] == 10 || line[i] == 13 || line[i] == 59 { return None; }
+    }
+    let at = find(&line,&marker,prefix.len());
+    if at >= line.len()-marker.len()-1 { return None; }
+    Some(at)
+}
+
+fn shape(target: &[u8], lines: &List, observed: usize, failures: &List) -> bool uses alloc {
+    let count = entries(&lines);
+    if count == 0 || count > 22 || count%2 != 0 || entries(&failures) != count
+        || observed > count/2 { return false; }
+    let sep = find(&target,b"::",0);
+    if sep == 0 || sep == target.len() || sep+2 == target.len() { return false; }
+    let mut prefix = cert_text::copy(b"\nexample ");
+    put(&mut prefix,&target[sep+2..target.len()]);
+    put(&mut prefix,b"(");
+    for i in 0usize..count/2 {
+        let yes = entry(&lines,2*i);
+        let no = entry(&lines,2*i+1);
+        let at = match clause(&yes,&prefix,b") admits ") {
+            Some(pos) => pos,
+            None => { return false; },
+        };
+        if clause(&no,&prefix,b") forbids ") != Some(at)
+            || !std::bytes::equal(&yes[0..at],&no[0..at]) { return false; }
+    }
+    true
+}
+
+fn reject(problem: &mut Vec<u8>, target: &[u8], failures: &List, side: usize,
+          minimum: usize, count: usize) uses alloc {
+    let samples = entries(&failures)/2;
+    put(&mut problem,b"cannot publish ");
+    put(&mut problem,&target);
+    put(&mut problem,b" because its contract examples do not prove. The policy requires ");
+    number(&mut problem,minimum as u64);
+    if side == 0 { put(&mut problem,b" `admits`"); }
+    else { put(&mut problem,b" `forbids`"); }
+    put(&mut problem,b" examples, and the proof checker accepts ");
+    number(&mut problem,count as u64);
+    put(&mut problem,b" of ");
+    number(&mut problem,samples as u64);
+    put(&mut problem,b" candidates. Open obligations: ");
+    let mut first = true;
+    for i in 0usize..samples {
+        let failure = entry(&failures,2*i+side);
+        if failure.len() == 0 { continue; }
+        if !first { put(&mut problem,b"; "); }
+        put(&mut problem,&failure);
+        first = false;
+    }
+    put(&mut problem,b". Functions with one integer output have the widest support, so learning each output separately can help. Nothing was written");
+}
+
+pub fn choose(target: &[u8], lines: &List, observed: usize, failures: &List,
+              positive: usize, negative: usize, problem: &mut Vec<u8>)
+        -> Option<Selection> uses alloc {
+    cert_text::reset(&mut problem,b"");
+    if !shape(&target,&lines,observed,&failures) {
+        put(&mut problem,b"the generated contract examples did not compile");
+        return None;
+    }
+    let mut text: Vec<u8> = vec_new();
+    let mut counts = [0usize;2];
+    let mut derived = 0usize;
+    let samples = entries(&lines)/2;
+    // Keep the sample order within each side. The usual two positive and
+    // one negative examples are preferences, not additional policy minima.
+    for side in 0usize..2 {
+        let minimum = if side == 0 { positive } else { negative };
+        let limit = if minimum > 2-side { minimum } else { 2-side };
+        for i in 0usize..samples {
+            if counts[side] == limit { break; }
+            let index = 2*i+side;
+            if cert_text::compare_entry(&failures,index,b"") != 0 { continue; }
+            let line = entry(&lines,index);
+            put(&mut text,&line);
+            counts[side] += 1;
+            if i >= observed { derived += 1; }
+        }
+        if counts[side] < minimum {
+            reject(&mut problem,&target,&failures,side,minimum,counts[side]);
+            return None;
+        }
+    }
+    // Report every open obligation in probe order, even after a quota
+    // has been reached. A derived sample may supply two selected lines.
+    let mut unproved = cert_text::list();
+    for i in 0usize..entries(&failures) {
+        let failure = entry(&failures,i);
+        if failure.len() != 0 { cert_text::push(&mut unproved,&failure); }
+    }
+    let chosen = Selection { text: text, admits: counts[0], forbids: counts[1],
+                             derived: derived, unproved: unproved };
+    Some(chosen)
+}
+
+// Count proposed example lines. Each sample supplies two.
+pub fn report(d: &mut Doc, parent: usize, chosen: &Selection, candidates: usize) uses alloc {
+    let object = cert_value::put_table(&mut d,parent,b"examples");
+    cert_value::put_text(&mut d,object,b"source",b"observations");
+    put_integer(&mut d,object,b"candidates",candidates as i64);
+    put_integer(&mut d,object,b"kept",(chosen.admits+chosen.forbids) as i64);
+    put_integer(&mut d,object,b"admits",chosen.admits as i64);
+    put_integer(&mut d,object,b"forbids",chosen.forbids as i64);
+    put_integer(&mut d,object,b"derived_from_formula",chosen.derived as i64);
+    let open = cert_value::put_array(&mut d,object,b"not_proved");
+    for i in 0usize..entries(&chosen.unproved) {
+        let id = entry(&chosen.unproved,i);
+        cert_value::push_text(&mut d,open,&id);
+    }
+}

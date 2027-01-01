@@ -1,0 +1,497 @@
+// Vector message passing as synchronous passes over slices. A signed row is
+// clipped once, after its whole sum, because large incoming sums of opposite
+// signs can still cancel. Networks have the packed words of
+// learn/hidden_graph/network.mkt with one or several output heads.
+use cert_text::List;
+use cert_text::entry;
+use cert_text::put;
+use lgra_clip::clipped;
+use lgra_clip::clipped2;
+use lgra_text::Env;
+use lgra_text::define;
+use lgra_text::env;
+use lgra_text::line;
+use lgra_text::numbered;
+use lgra_text::say;
+use lgra_text::set;
+use lgra_text::set_number;
+use lgra_text::text;
+
+/// A network and the names of its arguments. `kind` and `fields` name a
+/// record that takes the outputs. `wide` keeps every sum in u32.
+pub struct Columns {
+    pub model: Vec<u64>,
+    pub nodes: List,
+    pub features: List,
+    pub letters: Env,
+    pub prefix: Vec<u8>,
+    pub root: Vec<u8>,
+    pub kind: Vec<u8>,
+    pub fields: List,
+    pub wide: bool,
+}
+
+pub fn width(m: &[u64]) -> usize { m[359] as usize }
+pub fn depth(m: &[u64]) -> usize { m[360] as usize }
+pub fn node_columns(m: &[u64]) -> usize { m[357] as usize }
+pub fn edge_columns(m: &[u64]) -> usize { m[358] as usize }
+pub fn outputs(m: &[u64]) -> usize { if m.len() == 397 { m[396] as usize } else { 1 } }
+
+fn layer(k: usize) -> usize { 64+36*k }
+
+/// Whether a layer reads the last state of its own vertex.
+pub fn has_own(m: &[u64], k: usize) -> bool { !lgra_clip::all_zero(&m[layer(k)..layer(k)+16]) }
+pub fn has_bias(m: &[u64], k: usize) -> bool { !lgra_clip::all_zero(&m[layer(k)+32..layer(k)+36]) }
+pub fn identity_incoming(m: &[u64], k: usize) -> bool { lgra_clip::identity(&m,layer(k)+16,4,width(&m)) }
+
+fn same_layer(m: &[u64], a: usize, b: usize) -> bool {
+    for i in 0usize..36 { if m[layer(a)+i] != m[layer(b)+i] { return false; } }
+    true
+}
+
+/// The largest sum of one channel is 4096 * 255. Keep all of it if a row can
+/// subtract one channel from another. Otherwise a channel at 2550 decides
+/// the clip, even against four opposing bytes of weight two and a bias.
+pub fn wide_sums(m: &[u64], layers: usize) -> bool {
+    for k in 0usize..layers {
+        for i in 0usize..width(&m) {
+            let mut below = false;
+            let mut above = false;
+            for j in 0usize..width(&m) {
+                let w = m[layer(k)+16+4*i+j];
+                if w < 255 { below = true; }
+                if w > 255 { above = true; }
+            }
+            if below && above { return true; }
+        }
+    }
+    false
+}
+
+/// The columns named by `names`: node columns, sources, destinations and
+/// edge columns. A root may follow.
+pub fn columns(m: &[u64], names: &List, prefix: &[u8], root: &[u8], fallback: &[u8], kind: &[u8], fields: &List, layers: usize)
+    -> Columns uses alloc
+{
+    let n = node_columns(&m);
+    let e = edge_columns(&m);
+    let base = entry(&names,0);
+    let src = entry(&names,n);
+    let dst = entry(&names,n+1);
+    let mut letters = lgra_edges::letters(&prefix,&base,&src,&dst,&root,&fallback);
+    let wide = wide_sums(&m,layers);
+    if wide { define(&mut letters,b"t=u32;l=1044480"); } else { define(&mut letters,b"t=u16;l=2550"); }
+    let mut words: Vec<u64> = vec_new();
+    let room = vec_try_reserve(&mut words,m.len());
+    assert room;
+    for i in 0usize..m.len() {
+        assert words.len() < m.len();
+        vec_push(&mut words,m[i]);
+    }
+    let nodes = lgra_text::part(&names,0,n);
+    let features = lgra_text::part(&names,n+2,n+2+e);
+    let start = cert_text::copy(&prefix);
+    let last = cert_text::copy(&root);
+    let record = cert_text::copy(&kind);
+    let members = lgra_text::part(&fields,0,cert_text::entries(&fields));
+    Columns { model: words, nodes: nodes, features: features, letters: letters, prefix: start, root: last,
+              kind: record, fields: members, wide: wide }
+}
+
+fn say_letters(c: &Columns, template: &[u8]) -> Vec<u8> uses alloc { text(&c.letters,&template) }
+
+// The shared letters and room for those of one statement.
+fn frame(c: &Columns) -> Env uses alloc {
+    let base = say_letters(&c,b"@b");
+    let src = say_letters(&c,b"@s");
+    let dst = say_letters(&c,b"@d");
+    let out = say_letters(&c,b"@f");
+    let mut e = lgra_edges::letters(&c.prefix,&base,&src,&dst,&c.root,&out);
+    if c.wide { define(&mut e,b"t=u32;l=1044480"); } else { define(&mut e,b"t=u16;l=2550"); }
+    e
+}
+
+pub fn letters(c: &Columns) -> Env uses alloc { frame(&c) }
+
+fn indexed(columns: &List, index: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut e = env();
+    set(&mut e,b"i",&index);
+    for j in 0usize..cert_text::entries(&columns) {
+        let name = entry(&columns,j);
+        set(&mut e,b"x",&name);
+        let cell = text(&e,b"@x[@i]");
+        cert_text::push(&mut out,&cell);
+    }
+    out
+}
+
+/// The hidden bytes of a vertex before layer k.
+pub fn state(code: &mut Vec<u8>, c: &Columns, k: usize, at: &[u8], name: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut e = env();
+    set(&mut e,b"p",&c.prefix);
+    set(&mut e,b"a",&at);
+    set(&mut e,b"n",&name);
+    let cells = indexed(&c.nodes,&at);
+    for i in 0usize..width(&c.model) {
+        set_number(&mut e,b"c",i);
+        if k != 0 {
+            let cell = text(&e,b"@pstate@c[@a]");
+            cert_text::push(&mut out,&cell);
+            continue;
+        }
+        let local = text(&e,b"@nnode@c");
+        let value = clipped(&mut code,&local,&c.model[8*i..8*i+node_columns(&c.model)],&cells,0,true);
+        cert_text::push(&mut out,&value);
+    }
+    out
+}
+
+/// One message for each channel along the edge i.
+pub fn messages(code: &mut Vec<u8>, c: &Columns, prior: &List, i: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut e = env();
+    set(&mut e,b"i",&i);
+    let cells = indexed(&c.features,&i);
+    let one = [256u64];
+    for j in 0usize..width(&c.model) {
+        let name = numbered(&e,b"@imsg",j);
+        let sender = lgra_text::part(&prior,j,j+1);
+        let weights = 32+8*j;
+        let value = clipped2(&mut code,&name,&one,&sender,&c.model[weights..weights+edge_columns(&c.model)],&cells,0,true);
+        cert_text::push(&mut out,&value);
+    }
+    out
+}
+
+fn mix(code: &mut Vec<u8>, c: &Columns, k: usize, prior: &List, sums: &List, name: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut e = env();
+    set(&mut e,b"n",&name);
+    let n = width(&c.model);
+    for i in 0usize..n {
+        let local = numbered(&e,b"@nout",i);
+        let own = layer(k)+4*i;
+        let value = clipped2(&mut code,&local,&c.model[own..own+n],&prior,&c.model[own+16..own+16+n],&sums,
+                             lgra_clip::value(c.model[layer(k)+32+i]),false);
+        cert_text::push(&mut out,&value);
+    }
+    out
+}
+
+/// The state of a vertex after layer k, from the sums in the workspace.
+pub fn update(code: &mut Vec<u8>, c: &Columns, k: usize, at: &[u8], name: &[u8]) -> List uses alloc {
+    let mut prior = cert_text::list();
+    if has_own(&c.model,k) {
+        let own = state(&mut code,&c,k,&at,&name);
+        lgra_text::extend(&mut prior,&own,0,cert_text::entries(&own));
+    }
+    let mut e = frame(&c);
+    set(&mut e,b"a",&at);
+    set(&mut e,b"n",&name);
+    let mut sums = cert_text::list();
+    for i in 0usize..width(&c.model) {
+        set_number(&mut e,b"c",i);
+        define(&mut e,b"v=@psum@c[@a];x=@nbound@c");
+        if !c.wide {
+            let value = text(&e,b"@v");
+            cert_text::push(&mut sums,&value);
+            continue;
+        }
+        // A valid graph never exceeds this bound. It is stated before the
+        // cast of the unsigned sum.
+        line(&mut code,&e,b"let @x = @v;
+                if @x > @lu32 { @f }");
+        let bound = text(&e,b"@x");
+        cert_text::push(&mut sums,&bound);
+    }
+    mix(&mut code,&c,k,&prior,&sums,&name)
+}
+
+/// Add every message of layer k to the sum of its destination.
+pub fn scatter(code: &mut Vec<u8>, c: &Columns, k: usize) uses alloc {
+    let mut e = frame(&c);
+    set_number(&mut e,b"k",k);
+    define(&mut e,b"i=@pi@k;u=@pu@k;v=@pv@k");
+    line(&mut code,&e,b"let mut @i: usize = 0;
+            while @i < @s.len()
+                invariant @i <= @s.len()
+                decreases @s.len() - @i
+            {
+                let @u = @s[@i] as usize;
+                let @v = @d[@i] as usize;
+                if @u >= @b.len() || @v >= @b.len() { @f }");
+    let i = text(&e,b"@i");
+    let u = text(&e,b"@u");
+    let prior = state(&mut code,&c,k,&u,&i);
+    let all = messages(&mut code,&c,&prior,&i);
+    for j in 0usize..width(&c.model) {
+        let message = entry(&all,j);
+        set(&mut e,b"m",&message);
+        set_number(&mut e,b"c",j);
+        define(&mut e,b"o=@iold@c");
+        line(&mut code,&e,b"let @o = @psum@c[@v];
+                if @o < @l {
+                    @psum@c[@v] = @o + (@m as @t);
+                }");
+    }
+    line(&mut code,&e,b"@i = @i + 1; }");
+}
+
+/// Turn the sums of layer k into states. All rows are evaluated before one
+/// channel is written, because a later row can read the old first channel.
+pub fn advance(code: &mut Vec<u8>, c: &Columns, k: usize) uses alloc {
+    let mut e = frame(&c);
+    set_number(&mut e,b"k",k);
+    define(&mut e,b"j=@pj@k");
+    line(&mut code,&e,b"let mut @j: usize = 0;
+            while @j < @b.len()
+                invariant @j <= @b.len()
+                decreases @b.len() - @j
+            {");
+    let j = text(&e,b"@j");
+    let next = update(&mut code,&c,k,&j,&j);
+    for i in 0usize..width(&c.model) {
+        let value = entry(&next,i);
+        set(&mut e,b"v",&value);
+        set_number(&mut e,b"c",i);
+        line(&mut code,&e,b"@pstate@c[@j] = @v;
+                @psum@c[@j] = 0@t;");
+    }
+    line(&mut code,&e,b"@j = @j + 1; }");
+}
+
+fn totals(c: &Columns, p: &[u8]) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut e = env();
+    set(&mut e,b"p",&p);
+    for i in 0usize..width(&c.model) {
+        let name = numbered(&e,b"@ptotal",i);
+        cert_text::push(&mut out,&name);
+    }
+    out
+}
+
+// The edges into one vertex, up to the index of the sender.
+fn open_gather(code: &mut Vec<u8>, c: &Columns, sums: &List, at: &[u8], p: &[u8], check: bool) uses alloc {
+    let mut e = frame(&c);
+    set(&mut e,b"q",&p);
+    set(&mut e,b"a",&at);
+    define(&mut e,b"i=@qedge;u=@qsender");
+    for i in 0usize..cert_text::entries(&sums) {
+        let total = entry(&sums,i);
+        set(&mut e,b"x",&total);
+        line(&mut code,&e,b"let mut @x = 0u32;");
+    }
+    line(&mut code,&e,b"let mut @i: usize = 0;
+            while @i < @s.len()
+                invariant @i <= @s.len()");
+    for i in 0usize..cert_text::entries(&sums) {
+        let total = entry(&sums,i);
+        set(&mut e,b"x",&total);
+        line(&mut code,&e,b"invariant @x <= 255 * @i");
+    }
+    line(&mut code,&e,b"decreases @s.len() - @i {");
+    if check {
+        line(&mut code,&e,b"if (@s[@i] as usize) >= @b.len() ||
+                (@d[@i] as usize) >= @b.len() { @f }");
+    }
+    line(&mut code,&e,b"if (@d[@i] as usize) == @a {
+            let @u = @s[@i] as usize;
+            if @u >= @b.len() { @f }");
+}
+
+fn close_gather(code: &mut Vec<u8>, c: &Columns, sums: &List, sender: &List, p: &[u8]) uses alloc {
+    let mut e = env();
+    set(&mut e,b"q",&p);
+    define(&mut e,b"i=@qedge");
+    let i = text(&e,b"@i");
+    let all = messages(&mut code,&c,&sender,&i);
+    for j in 0usize..cert_text::entries(&sums) {
+        let total = entry(&sums,j);
+        let message = entry(&all,j);
+        set(&mut e,b"x",&total);
+        set(&mut e,b"m",&message);
+        line(&mut code,&e,b"@x = @x + (@m as u32);");
+    }
+    line(&mut code,&e,b"} @i = @i + 1; }");
+}
+
+fn joined_name(p: &[u8], suffix: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(&p);
+    put(&mut out,&suffix);
+    out
+}
+
+// The first layer at one vertex, gathered from the node columns.
+fn gather_first(code: &mut Vec<u8>, c: &Columns, at: &[u8], p: &[u8], check: bool) -> List uses alloc {
+    let sums = totals(&c,&p);
+    open_gather(&mut code,&c,&sums,&at,&p,check);
+    let u = joined_name(&p,b"sender");
+    let source = joined_name(&p,b"source");
+    let sender = state(&mut code,&c,0,&u,&source);
+    close_gather(&mut code,&c,&sums,&sender,&p);
+    let mut own = cert_text::list();
+    if has_own(&c.model,0) {
+        let name = joined_name(&p,b"root");
+        let cells = state(&mut code,&c,0,&at,&name);
+        lgra_text::extend(&mut own,&cells,0,cert_text::entries(&cells));
+    }
+    let last = joined_name(&p,b"last");
+    mix(&mut code,&c,0,&own,&sums,&last)
+}
+
+fn before(code: &mut Vec<u8>, c: &Columns, k: usize, at: &[u8], name: &[u8], direct: bool) -> List uses alloc {
+    if direct { return gather_first(&mut code,&c,&at,&name,false); }
+    update(&mut code,&c,k-1,&at,&name)
+}
+
+/// The state of one vertex after layer k. Only a direct network of two
+/// layers gathers the senders themselves. Otherwise they stand in the
+/// workspace.
+pub fn gather(code: &mut Vec<u8>, c: &Columns, k: usize, at: &[u8], p: &[u8], direct: bool) -> List uses alloc {
+    if k == 0 { return gather_first(&mut code,&c,&at,&p,direct || depth(&c.model) == 1); }
+    let sums = totals(&c,&p);
+    open_gather(&mut code,&c,&sums,&at,&p,direct || depth(&c.model) == 1);
+    let u = joined_name(&p,b"sender");
+    let source = joined_name(&p,b"source");
+    let sender = before(&mut code,&c,k,&u,&source,direct);
+    close_gather(&mut code,&c,&sums,&sender,&p);
+    let mut own = cert_text::list();
+    if has_own(&c.model,k) {
+        let name = joined_name(&p,b"root");
+        let cells = before(&mut code,&c,k,&at,&name,direct);
+        lgra_text::extend(&mut own,&cells,0,cert_text::entries(&cells));
+    }
+    let last = joined_name(&p,b"last");
+    mix(&mut code,&c,k,&own,&sums,&last)
+}
+
+/// The output bytes of a final state.
+pub fn answers(code: &mut Vec<u8>, c: &Columns, last: &List) -> List uses alloc {
+    let mut out = cert_text::list();
+    let mut e = env();
+    set(&mut e,b"p",&c.prefix);
+    for i in 0usize..outputs(&c.model) {
+        let name = numbered(&e,b"@panswer",i);
+        let at = network::head(i);
+        let value = clipped(&mut code,&name,&c.model[at..at+width(&c.model)],&last,lgra_clip::value(c.model[at+4]),true);
+        cert_text::push(&mut out,&value);
+    }
+    out
+}
+
+/// A record, an array of the outputs, or the first output alone.
+pub fn construct(c: &Columns, values: &List, rooted: bool) -> Vec<u8> uses alloc {
+    if c.kind.len() > 0 {
+        let mut e = env();
+        let mut members = cert_text::list();
+        for i in 0usize..cert_text::entries(&c.fields) {
+            let name = entry(&c.fields,i);
+            let value = entry(&values,i);
+            set(&mut e,b"n",&name);
+            set(&mut e,b"v",&value);
+            let member = text(&e,b"@n: @v");
+            cert_text::push(&mut members,&member);
+        }
+        let list = lgra_text::joined(&members,b", ");
+        set(&mut e,b"t",&c.kind);
+        set(&mut e,b"m",&list);
+        return text(&e,b"@t { @m }");
+    }
+    if !rooted { return entry(&values,0); }
+    let list = lgra_text::joined(&values,b", ");
+    let mut e = env();
+    set(&mut e,b"m",&list);
+    text(&e,b"[@m]")
+}
+
+/// The answer of the root. `scalar` is a network with one head whose value is
+/// the result itself.
+pub fn readout(code: &mut Vec<u8>, c: &Columns, direct: bool, scalar: bool) uses alloc {
+    let root = joined_name(&c.root,b" as usize");
+    let last = gather(&mut code,&c,depth(&c.model)-1,&root,&c.prefix,direct);
+    let values = answers(&mut code,&c,&last);
+    if scalar {
+        let y = entry(&values,0);
+        put(&mut code,&y);
+        return;
+    }
+    let y = construct(&c,&values,true);
+    put(&mut code,&y);
+}
+
+/// All layers over workspaces of this capacity. Equal inner layers share
+/// their code. The first layer reads the node columns, and the last but one
+/// is evaluated only at the senders of the last and at the root.
+pub fn pass(code: &mut Vec<u8>, c: &Columns, capacity: usize, scalar: bool) uses alloc {
+    let n = depth(&c.model);
+    let mut e = frame(&c);
+    set_number(&mut e,b"n",capacity);
+    for i in 0usize..width(&c.model) {
+        set_number(&mut e,b"c",i);
+        if n > 1 { line(&mut code,&e,b"let mut @psum@c = [0@t; @n];"); }
+        if n > 2 { line(&mut code,&e,b"let mut @pstate@c = [0u8; @n];"); }
+    }
+    let mut k = 0usize;
+    while k+1 < n decreases n-k {
+        let mut end = k+1;
+        while k > 0 && end+2 < n && same_layer(&c.model,end,k) decreases n-end { end += 1; }
+        let count = end-k;
+        set_number(&mut e,b"k",k);
+        set_number(&mut e,b"x",count);
+        define(&mut e,b"z=@pstep@k");
+        if count > 1 {
+            line(&mut code,&e,b"let mut @z: usize = 0;
+                    while @z < @x
+                        invariant @z <= @x
+                        decreases @x - @z
+                    {");
+        }
+        scatter(&mut code,&c,k);
+        if k+2 < n { advance(&mut code,&c,k); }
+        if count > 1 { line(&mut code,&e,b"@z = @z + 1; }"); }
+        k = end;
+    }
+    readout(&mut code,&c,false,scalar);
+}
+
+fn low_end(w: i64, lo: i64, hi: i64) -> i64 { if w < 0 { w*hi } else { w*lo } }
+
+// The range of one row over independent ranges, clipped at both ends.
+fn range(m: &[u64], at: usize, bias: i64, lows: &[i64], highs: &[i64], n: usize, high: bool) -> i64 {
+    let mut sum = bias;
+    for i in 0usize..n {
+        let w = lgra_clip::value(m[at+i]);
+        if high { sum -= low_end(0-w,lows[i],highs[i]); } else { sum += low_end(w,lows[i],highs[i]); }
+    }
+    lgra_clip::clamped(sum)
+}
+
+/// The constant output of a head for a root that receives nothing, or -1.
+/// Ranges through the self matrices show that it is constant. A delay line
+/// can forget every input over some rounds even if no layer is all zero.
+pub fn isolated(m: &[u64], head: usize) -> i64 {
+    let n = width(&m);
+    let mut lows = [0i64;4];
+    let mut highs = [255i64;4];
+    for k in 0usize..depth(&m) {
+        let mut below = [0i64;4];
+        let mut above = [0i64;4];
+        for i in 0usize..n {
+            let bias = lgra_clip::value(m[layer(k)+32+i]);
+            below[i] = range(&m,layer(k)+4*i,bias,&lows,&highs,n,false);
+            above[i] = range(&m,layer(k)+4*i,bias,&lows,&highs,n,true);
+        }
+        for i in 0usize..n {
+            lows[i] = below[i];
+            highs[i] = above[i];
+        }
+    }
+    let at = network::head(head);
+    let bias = lgra_clip::value(m[at+4]);
+    let lo = range(&m,at,bias,&lows,&highs,n,false);
+    if lo != range(&m,at,bias,&lows,&highs,n,true) { return -1; }
+    lo
+}

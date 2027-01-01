@@ -1,0 +1,440 @@
+// Synthetic modules around np_check for evidence_decoder.sh. A line
+// `@@ NAME` starts the module NAME. A line `//@ item FILE FUNCTION` stands
+// for that function of toolchain/, `//@ lines FILE PATTERN` for the lines of
+// FILE that match PATTERN.
+//
+// A goal is a number here. Each preparation adds its own offset and each
+// boundary records its call, so an answer shows which rules ran, in which
+// order and on which goal.
+@@ marks
+// The claim of goal n has the numeral n on the left. The trace is kept
+// among the spellings of the variables, which these programs do not use.
+use np_goal::BIND;
+use np_goal::Goal;
+use ob_term::FORALL;
+use ob_term::INFIX;
+use ob_term::LE;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::arg;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::kind;
+use ob_term::mk3;
+use ob_term::name;
+use ob_term::num;
+use ob_term::push;
+
+pub const MALFORMED: u64 = 9999;
+// The first two binders are ordinary, the next two belong to a model. The
+// facts have the numerals from FACT on, in the same order.
+pub const FIRST: u64 = 11;
+pub const LAST: u64 = 12;
+pub const MODEL: u64 = 13;
+pub const FACT: u64 = 90000;
+
+// Goal 23, and goal 24 after its preparation, bind an identity again.
+pub fn claim(n: u64, t: &mut Terms) -> u64 uses alloc {
+    let a = num(n,&mut t);
+    if n != 23 && n != 124 { return mk3(INFIX,LE,a,a,&mut t); }
+    let b = mk3(FORALL,FIRST,a,a,&mut t);
+    mk3(INFIX,LE,a,b,&mut t)
+}
+
+fn text_number(t: &Terms, id: u64) -> u64 {
+    let i = id as usize;
+    let mut n = 0u64;
+    for k in t.names.starts[i]..t.names.starts[i+1] {
+        let c = t.names.bytes[k];
+        if c < 48 || c > 57 || n > 100000 { return MALFORMED; }
+        n = 10*n+((c-48) as u64);
+    }
+    n
+}
+fn value(t: &Terms, a: u64) -> u64 { if kind(&t,a) == ob_term::INT { text_number(&t,arg(&t,a,0)) } else { MALFORMED } }
+
+pub fn note(label: &[u8], n: u64, rest: &[u8], t: &mut Terms) uses alloc {
+    let mut s: Vec<u8> = vec_new();
+    cat(&mut s,&label);
+    cat(&mut s,b"(");
+    cat_number(&mut s,n);
+    cat(&mut s,&rest);
+    cat(&mut s,b")");
+    let id = name(&s,&mut t);
+    push(&mut t.spelling,id+2);
+}
+
+pub fn is_symbolic(n: u64) -> bool { n == 2118 || n == 2119 || n == 2121 || n == 2122 }
+
+// Whether the premises and binders are those of the input, all of them or
+// without the applications of a model. The states of a closed test may
+// follow as one more premise.
+fn listed(g: &Goal, t: &Terms, models: bool) -> bool {
+    let mut facts = [FACT,FACT+1,0u64,0u64];
+    let mut vars = [LAST,FIRST,0u64,0u64];
+    let mut n = 2usize;
+    if models {
+        n = 4;
+        facts[0] = FACT+2;
+        facts[1] = FACT;
+        facts[2] = FACT+3;
+        facts[3] = FACT+1;
+        vars[0] = MODEL+1;
+        vars[1] = LAST;
+        vars[2] = MODEL;
+        vars[3] = FIRST;
+    }
+    if g.binders.len() != BIND*n || g.hyps.len() < n || g.hyps.len() > n+1 { return false; }
+    for i in 0usize..n {
+        if g.binders[BIND*i] != vars[i] || value(&t,g.hyps[i]) != facts[i] { return false; }
+    }
+    g.hyps.len() == n || value(&t,g.hyps[n]) == FACT+4
+}
+
+// The number of a goal. Erasing the applications of a model from goal
+// 2100+n gives goal n.
+pub fn read(g: &Goal, t: &Terms) -> u64 {
+    if kind(&t,g.claim) != INFIX { return MALFORMED; }
+    let n = value(&t,arg(&t,g.claim,1));
+    if is_symbolic(n) {
+        if listed(&g,&t,true) { return n; }
+        return if listed(&g,&t,false) { n-2100 } else { MALFORMED };
+    }
+    if n < 25 && !listed(&g,&t,false) { return MALFORMED; }
+    n
+}
+
+fn is_fold(t: &Terms, id: u64) -> u64 {
+    let i = id as usize;
+    // Before the first note the last spelling is the number from the driver.
+    if i+1 >= t.names.starts.len() { return 0; }
+    let from = t.names.starts[i];
+    let to = t.names.starts[i+1];
+    let start = b"fold_step(";
+    if to-from <= start.len()+1 { return 0; }
+    for k in 0usize..start.len() { if t.names.bytes[from+k] != start[k] { return 0; } }
+    let mut n = 0u64;
+    for k in from+start.len()..to-1 { n = 10*n+((t.names.bytes[k]-48) as u64); }
+    n
+}
+
+// The number of the goal that a boundary receives. The rule for a fold, the
+// range of a function and the states of a closed test leave the goal
+// `true`. A fold is known from its record, a range from the old claim that
+// `replace_goal` below keeps, and the states from the input.
+pub fn settle(g: &mut Goal, t: &mut Terms) -> u64 uses alloc {
+    if kind(&t,g.claim) != TRUE { return read(&g,&t); }
+    let mut n = 0u64;
+    let kept = g.hyps.len();
+    if kept > 0 {
+        g.claim = g.hyps[kept-1];
+        let facts = np_goal::duplicate(&g.hyps[0..kept-1]);
+        g.hyps = facts;
+        let before = read(&g,&t);
+        note(b"structural_wf",before,b"",&mut t);
+        n = before+1300;
+    } else {
+        let last = t.spelling[t.spelling.len()-1];
+        let fold = if last < 2 { 0u64 } else { is_fold(&t,last-2) };
+        n = if fold != 0 { fold+1400 } else { t.spelling[1] };
+    }
+    g.claim = claim(n,&mut t);
+    n
+}
+// The premises stay, with the old claim behind them.
+pub fn replace_goal(g: &mut Goal, done: &Goal) uses alloc {
+    let before = g.claim;
+    push(&mut g.hyps,before);
+    g.claim = done.claim;
+}
+
+pub fn offset(label: &[u8], step: u64, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    let n = settle(&mut g,&mut t);
+    note(&label,n,b"",&mut t);
+    g.claim = claim(n+step,&mut t);
+    true
+}
+@@ np_windows
+use ob_unfold::Kinds;
+use np_goal::Goal;
+use ob_term::Terms;
+pub fn vector(g: &mut Goal, t: &mut Terms) -> bool uses alloc { marks::offset(b"vector_slice",2900,&mut g,&mut t) }
+pub fn field(d: &Kinds, g: &mut Goal, t: &mut Terms) -> bool uses alloc { marks::offset(b"field_slice",3000,&mut g,&mut t) }
+@@ np_store
+use np_goal::Goal;
+use ob_term::Terms;
+use ob_unfold::Definitions;
+pub fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc { marks::offset(b"closed_store",1100,&mut g,&mut t) }
+@@ np_record_cases
+use np_goal::Goal;
+use ob_term::Terms;
+use ob_unfold::Definitions;
+pub fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc { marks::offset(b"records",800,&mut g,&mut t) }
+@@ np_record_paths
+use np_goal::Goal;
+use ob_term::Terms;
+use ob_unfold::Definitions;
+pub fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc { marks::offset(b"record_paths",1200,&mut g,&mut t) }
+@@ np_maps
+use np_goal::Goal;
+use ob_term::Terms;
+use ob_unfold::Definitions;
+pub fn cancel(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc { marks::offset(b"map_cancel",1500,&mut g,&mut t) }
+pub fn updates(g: &mut Goal, t: &mut Terms) -> bool uses alloc { marks::offset(b"map_updates",1600,&mut g,&mut t) }
+@@ np_sequences
+use np_goal::Goal;
+use ob_term::Terms;
+use ob_unfold::Definitions;
+pub fn prepare(d: &Definitions, joined: bool, g: &mut Goal, t: &mut Terms) -> bool uses alloc {
+    if joined { return marks::offset(b"record_concat",1700,&mut g,&mut t); }
+    marks::offset(b"sequences",1000,&mut g,&mut t)
+}
+@@ np_big_integers
+use np_goal::Goal;
+use ob_term::Terms;
+use ob_unfold::Definitions;
+pub fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc { marks::offset(b"big_integers",2600,&mut g,&mut t) }
+@@ np_collections
+use np_compute::Rules;
+use np_goal::Goal;
+use ob_term::Terms;
+pub fn prepare(r: &Rules, g: &mut Goal, t: &mut Terms) -> bool uses alloc { marks::offset(b"finite",700,&mut g,&mut t) }
+@@ np_guarded_push
+use np_goal::Goal;
+use ob_term::Terms;
+pub fn has_vector(g: &Goal, t: &Terms) -> bool { true }
+@@ np_open
+use np_goal::Goal;
+use ob_term::Terms;
+pub fn open(g: &mut Goal, t: &mut Terms) -> bool uses alloc { true }
+@@ np_prep
+use np_goal::Goal;
+pub struct Prep { pub g: Goal, pub changed: bool }
+pub fn new_prep(g: &Goal) -> Prep uses alloc {
+    let own = np_goal::copy_goal(&g);
+    let p = Prep { g: own, changed: false };
+    p
+}
+@@ ob_unfold
+use np_goal::Goal;
+use ob_term::Terms;
+pub struct Kinds { pub none: u64 }
+pub struct Bodies { pub types: Kinds }
+pub struct Definitions { pub bodies: Bodies }
+pub fn fold_step(d: &Definitions, g: &Goal, t: &mut Terms) -> bool uses alloc {
+    let n = marks::read(&g,&t);
+    marks::note(b"fold_step",n,b"",&mut t);
+    true
+}
+@@ ob_range
+use np_goal::Goal;
+use ob_term::Terms;
+pub struct Rules { pub functions: u64 }
+pub fn structural_result(r: &Rules, g: &Goal, t: &Terms) -> bool { true }
+@@ np_compute
+use ob_unfold::Definitions;
+pub struct Rules { pub d: Definitions, pub ranges: ob_range::Rules }
+@@ ob_ground
+use np_goal::Goal;
+use ob_term::Terms;
+use ob_unfold::Bodies;
+// The states decide the goals of the closed tests only.
+pub fn projected_contract(d: &Bodies, g: &Goal, t: &mut Terms) -> bool uses alloc {
+    let n = marks::read(&g,&t);
+    n == 18 || n == 19 || n == 20 || n == 2118 || n == 2119
+}
+@@ np_parts
+use np_compute::Rules;
+use np_goal::Goal;
+use ob_induction::Goals;
+use ob_term::Terms;
+//@ lines nativeproof/np_parts.mkt ^use np_cert::
+//@ item nativeproof/np_parts.mkt is_composite
+pub fn goals(r: &Rules, code: u64, g: &mut Goal, out: &mut Goals, t: &mut Terms) -> bool uses alloc {
+    let n = marks::settle(&mut g,&mut t);
+    let text = np_translate::label(code);
+    marks::note(b"components",n,&text,&mut t);
+    for i in 1u64..3u64 {
+        let mut part = np_goal::copy_goal(&g);
+        part.claim = marks::claim(n+i,&mut t);
+        ob_induction::add_goal(&mut out,&part);
+    }
+    true
+}
+@@ ob_induction
+use np_goal::Goal;
+// The goals share the premises of the first one.
+pub struct Goals { pub starts: Vec<u64>, binders: Vec<u64>, hyps: Vec<u64> }
+pub fn new_goals() -> Goals uses alloc {
+    let g = Goals { starts: vec_new(), binders: vec_new(), hyps: vec_new() };
+    g
+}
+pub fn add_goal(all: &mut Goals, g: &Goal) uses alloc {
+    ob_term::push(&mut all.starts,g.claim);
+    let b = np_goal::duplicate(&g.binders);
+    let h = np_goal::duplicate(&g.hyps);
+    all.binders = b;
+    all.hyps = h;
+}
+pub fn goal_at(all: &Goals, i: usize) -> Goal uses alloc {
+    let mut g = np_goal::new_goal(all.starts[i]);
+    let b = np_goal::duplicate(&all.binders);
+    let h = np_goal::duplicate(&all.hyps);
+    g.binders = b;
+    g.hyps = h;
+    g
+}
+@@ np_translate
+use np_compute::Rules;
+use np_goal::Goal;
+use np_rows::Branches;
+use np_rows::add_cell;
+use np_rows::open_branch;
+use np_rows::refuse;
+use ob_term::Terms;
+use ob_term::cat;
+// The name of a translation without its quotation marks, after a comma.
+pub fn label(code: u64) -> Vec<u8> uses alloc {
+    let word = np_cert::translation_name(code);
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b",");
+    if word.len() > 2 { cat(&mut out,&word[1..word.len()-1]); }
+    out
+}
+pub fn branch(out: &mut Branches, n: u64) uses alloc {
+    open_branch(&mut out,1,1);
+    add_cell(&mut out,n as i128);
+}
+pub fn matrices(r: &Rules, code: u64, g: &mut Goal, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let n = marks::settle(&mut g,&mut t);
+    let text = label(code);
+    marks::note(b"leaf",n,&text,&mut t);
+    if code == np_cert::DIRECT || code == np_cert::LIFTED_PRODUCTS { branch(&mut out,n); return true; }
+    if code == np_cert::EXPANDED { branch(&mut out,n+1); branch(&mut out,n+2); return true; }
+    if code == np_cert::THIN { return true; }
+    refuse(&mut out,b"unrecognized leaf",&mut t)
+}
+@@ np_tree
+use np_compute::Rules;
+use np_goal::Goal;
+use np_rows::Branches;
+use ob_term::Terms;
+use ob_term::cat;
+use ob_term::cat_number;
+pub fn replay(r: &Rules, g: &mut Goal, steps: &[u64], most: usize, out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let n = marks::settle(&mut g,&mut t);
+    let mut rest: Vec<u8> = vec_new();
+    cat(&mut rest,b",");
+    cat_number(&mut rest,(steps.len()/np_cert::STEP) as u64);
+    cat(&mut rest,b",");
+    cat_number(&mut rest,most as u64);
+    marks::note(b"tree",n,&rest,&mut t);
+    if steps.len() == 0 { return np_rows::refuse(&mut out,b"empty tree",&mut t); }
+    np_translate::branch(&mut out,n+3);
+    true
+}
+@@ np_abstract
+use np_goal::Goal;
+use ob_term::Terms;
+use ob_unfold::Definitions;
+pub fn prepare(d: &Definitions, g: &mut Goal, t: &mut Terms) -> bool uses alloc { marks::offset(b"prepare",20,&mut g,&mut t) }
+@@ np_lower
+use np_goal::Goal;
+use np_rows::Branches;
+use ob_term::Terms;
+use ob_term::cat;
+use ob_term::cat_number;
+pub fn lower_cuts(g: &Goal, cuts: &[u64], out: &mut Branches, t: &mut Terms) -> bool uses alloc {
+    let n = marks::read(&g,&t);
+    let mut rest: Vec<u8> = vec_new();
+    cat(&mut rest,b",");
+    cat_number(&mut rest,cuts.len() as u64);
+    marks::note(b"cuts",n,&rest,&mut t);
+    np_translate::branch(&mut out,n);
+    true
+}
+@@ np_audited
+pub const REJECTED: u64 = 40;
+pub const ACCEPTED: u64 = 41;
+pub const INCONCLUSIVE: u64 = 42;
+pub struct Kernel { pub line: Vec<u8> }
+@@ np_kernel
+use np_audited::Kernel;
+use np_rows::Branches;
+use ob_term::cat;
+use ob_term::cat_number;
+// The weight of a branch has to be its number. 999 stands for a run that
+// reaches a limit.
+pub fn check(k: &mut Kernel, b: &Branches, i: usize, weights: &[u64]) -> u64 uses alloc, io {
+    let n = np_rows::cell(&b,i,0,0) as% u64;
+    cat(&mut k.line,b";kernel(");
+    cat_number(&mut k.line,n);
+    cat(&mut k.line,b",[");
+    for w in 0usize..weights.len() {
+        if w > 0 { cat(&mut k.line,b", "); }
+        cat_number(&mut k.line,weights[w]);
+    }
+    cat(&mut k.line,b"])");
+    if weights.len() == 1 && weights[0] == 999 { return np_audited::INCONCLUSIVE; }
+    if weights.len() == 1 && weights[0] == n { np_audited::ACCEPTED } else { np_audited::REJECTED }
+}
+@@ np_receipts
+use ob_world::World;
+pub const NOT_A_RECEIPT: u64 = 43;
+pub struct Tests { pub row: u64 }
+pub fn check(c: &mut Tests, w: &World, i: usize, base: &[u8], id: &[u8], goal: &[u8], bytes: &[u8], why: &mut Vec<u8>) -> u64 uses alloc { NOT_A_RECEIPT }
+@@ np_base
+pub const DIGEST: usize = 71;
+pub struct Bindings { pub ids: Vec<u8>, pub ends: Vec<u64>, pub goals: Vec<u8>, pub base: Vec<u8> }
+//@ item nativeproof/np_base.mkt id_of
+//@ item nativeproof/np_base.mkt goal_of
+@@ ob_items
+//@ lines obligations/ob_items.mkt ^pub const OB
+pub struct Obligations { pub list: Vec<u64> }
+@@ ob_state
+//@ lines obligations/ob_state.mkt ^pub const .*_\(MODEL\|STATES\):
+@@ prepare
+use np_goal::Goal;
+use np_goal::copy_goal;
+use np_goal::fail;
+use np_goal::replace_goal;
+use np_prep::Prep;
+use ob_term::Terms;
+use ob_unfold::Definitions;
+//@ lines nativeproof/np_prepare.mkt ^pub const
+// The passes that rewrite a goal. Goal 2122 has none that ends.
+fn rules(p: &mut Prep, d: &Definitions, how: u64, t: &mut Terms) -> bool uses alloc {
+    p.changed = true;
+    if how == ORDINARY || how == SYMBOLIC_MODELS {
+        if marks::read(&p.g,&t) == 2122 {
+            marks::note(b"prepare",2122,b"",&mut t);
+            return fail(&mut p.g,b"preparation declined",&mut t);
+        }
+        return marks::offset(b"prepare",100,&mut p.g,&mut t);
+    }
+    if how == CONTIGUOUS { return marks::offset(b"contiguous",200,&mut p.g,&mut t); }
+    if how == GUARDED_PUSH { return marks::offset(b"push",300,&mut p.g,&mut t); }
+    if how == HOST_EQUALITY { return marks::offset(b"host",400,&mut p.g,&mut t); }
+    if how == CLOSED_CONSTRUCTOR { return marks::offset(b"constructor",500,&mut p.g,&mut t); }
+    if how == CONSTRUCTOR_EQUALITY { return marks::offset(b"equality",900,&mut p.g,&mut t); }
+    if how == CRYPTO_EQUALITY { return marks::offset(b"crypto",1800,&mut p.g,&mut t); }
+    if how == JOINED_READS { return marks::offset(b"joined_reads",2300,&mut p.g,&mut t); }
+    if how == BRANCH_READS { return marks::offset(b"branch_reads",2400,&mut p.g,&mut t); }
+    if how == FRAME_READS { return marks::offset(b"frame_reads",2500,&mut p.g,&mut t); }
+    if how == SIGNED_RANGES { return marks::offset(b"signed_ranges",2700,&mut p.g,&mut t); }
+    if how == OFFSET_FRAMES { return marks::offset(b"offset_frames",2800,&mut p.g,&mut t); }
+    fail(&mut p.g,b"a preparation without passes",&mut t)
+}
+//@ item nativeproof/np_prepare.mkt preparation
+//@ item nativeproof/np_prepare.mkt prepare_as
+@@ data
+use marks::replace_goal;
+use np_compute::Rules;
+use np_goal::Goal;
+use np_goal::fail;
+use np_goal::new_goal;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::leaf;
+fn prepare(r: &Rules, g: &mut Goal, t: &mut Terms) -> bool uses alloc { marks::offset(b"data",600,&mut g,&mut t) }
+//@ item nativeproof/np_guarded_data.mkt prepare_as

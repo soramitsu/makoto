@@ -21,6 +21,7 @@ use rc_stand_in_test::once;
 use rc_stand_in_test::once_about;
 use rc_stand_in_test::root;
 use rc_stand_in_test::save;
+use rc_stand_in_test::says;
 use rc_target::MACOS_ARM64;
 use src_object::Object;
 
@@ -1065,6 +1066,7 @@ fn a_changed_tool_stops_the_build() uses alloc,env,fs,time {
 #[test]
 fn every_step_of_a_compilation_can_be_refused() uses alloc,env,fs,time {
     assert refuses(0,0,b"case \"$*\" in *program.c*) exit 3 ;; esac\n",b"C0712",b"Apple clang did not compile the generated C");
+    assert refuses(1,0,b"case \"$*\" in *program.c*) exit 3 ;; esac\n",b"C0712",b"Apple clang did not compile the generated C");
     assert refuses(0,0,b"case \"$*\" in *program.c*) exit 0 ;; esac\n",b"C0711",b"could not read compiler dependency inventory");
     assert refuses(0,0,b"case \"$*\" in *program.c*) echo 'other.o: program.c' > compile.d; exit 0 ;; esac\n",b"C0712",&INVENTORY);
     assert refuses(0,0,b"case \"$*\" in *program.c*) echo \"program.o: $sdk/usr/include/stdint.h\" > compile.d; exit 0 ;; esac\n",b"C0712",b"missing generated translation unit in compiler inventory");
@@ -1109,6 +1111,57 @@ fn every_step_of_a_link_can_be_refused() uses alloc,env,fs,time {
     assert refuses(0,0,&removes,b"C0711",b"could not read generated artifact");
     assert refuses(0,12,b"",b"C0713",b"native artifact imports disallowed symbol _system") && refuses(2,12,b"",b"C0713",b"native artifact imports disallowed symbol _system");
     assert refuses(1,13,b"",b"C0713",b"the checked host program links a dynamic library other than libSystem");
+    let _swept = clear();
+}
+
+// What a release imports beyond the fixed lists, as one line, and the first
+// of COUNT refusals. ROWS are its imports. `kind` 1 is a recipe without the
+// runtime, 2 a linker that changed, 3 a report of another processor and 4 a
+// file in the place of the directory for programs.
+fn named(kind: usize, rows: &[u8], more: &[u8], names: &[u8], count: usize, code: &[u8], words: &[u8]) -> bool uses alloc,env,fs,time {
+    if !xcode(&more) { return false; }
+    let mut d = cert_value::new();
+    let r = recipe(&mut d,&more);
+    let mut list = diag::diagnostics();
+    let o = rc_stand_in_test::carried();
+    let h = measured_runtime(&mut d);
+    if kind != 1 && !rc_macos::attach(&mut d,r,h,&o,&mut list) { return false; }
+    let tool = usr(b"bin/ld");
+    if kind == 2 && !save(&tool,b"#!/bin/sh\n",0o755) { return false; }
+    let head = rc_base::either(kind == 3,b"program [x86_64]:\n",&LATER);
+    let imports = fill(b"{}-imports:\n{}",&head,&rows,b"");
+    if !save(b"imports",&imports,0o644) { return false; }
+    if kind == 4 && !save(b"out",b"file",0o644) { return false; }
+    let out = at(b"out");
+    let mut found = cert_text::list();
+    let good = rc_macos::provider_imports(&d,r,&PROGRAM,&o,&out,&mut found,&mut list);
+    let mut line: Vec<u8> = vec_new();
+    for i in 0usize..cert_text::entries(&found) { let name = cert_text::entry(&found,i); put(&mut line,&name); put(&mut line,b" "); }
+    if !is(&line,&names) || rc_stand_in_test::entries(b"out") != 0 { return false; }
+    if diag::count(&list) != count { return false; }
+    if count == 0 { return good; }
+    good == (names.len() > 0) && says(&list,&code,&words)
+}
+
+#[test]
+fn a_release_names_every_import_that_it_refuses() uses alloc,env,fs,time {
+    let known = b"0x0000 _exit (from libSystem)\n0x0000 _malloc (from libSystem)\n";
+    assert named(0,&known,b"",b"",0,b"",b"");
+    // In order and once each. The refusal names the first as it was linked.
+    let both = fill(b"0x0000 _zeta (from libSystem)\n{}0x0000 _alpha (from libSystem)\n0x0000 _zeta (from libSystem)\n",&known,b"",b"");
+    assert named(0,&both,b"",b"_alpha _zeta ",1,b"C0713",b"native artifact imports disallowed symbol _zeta");
+    let form = b"unrecognized linked import inventory";
+    assert named(0,b"0x0000 _zeta (from elsewhere)\n",b"",b"",2,b"C0713",&form);
+    assert named(3,&known,b"",b"",2,b"C0713",b"unrecognized linked library inventory header");
+    // A name before a line of another form is not reported alone.
+    assert named(0,b"0x0000 _zeta (from libSystem)\ngarbage\n",b"",b"",2,b"C0713",b"native artifact imports disallowed symbol _zeta");
+    let fails = b"case \"$*\" in *-adhoc_codesign*) exit 3 ;; esac\n";
+    assert named(0,&known,&fails,b"",1,b"C0712",b"could not link checked native host program");
+    let blind = b"case \"${0##*/}\" in dyld_info) exit 3 ;; esac\n";
+    assert named(0,&known,&blind,b"",2,b"C0713",b"could not inspect linked import inventory");
+    assert named(1,&known,b"",b"",1,b"C0712",b"only a release with the host runtime shows what a provider imports");
+    assert named(2,&known,b"",b"",1,b"C0712",b"a native tool changed after the recipe was selected");
+    assert named(4,&known,b"",b"",1,b"C0711",b"could not create artifact directory");
     let _swept = clear();
 }
 

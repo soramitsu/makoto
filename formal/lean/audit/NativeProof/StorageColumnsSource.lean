@@ -1,4 +1,4 @@
--- Generated from the native lowering's row and layout operations.
+-- Generated from the row and layout operations of np_lower.mkt.
 namespace NativeProof.StorageColumns
 
 def clearTail : Bool := true

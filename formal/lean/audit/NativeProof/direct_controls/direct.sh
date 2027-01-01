@@ -63,7 +63,7 @@ rebuild_direct() (
         previous=$layer
         count=$((count+1))
     done < plan
-    (( count > 0 ))
+    (( count > 0 )) || exit 1
     wait_for_modules
     echo "Rebuilt $count modules from source."
 )

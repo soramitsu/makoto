@@ -1,0 +1,627 @@
+// Observe the lexer, the parsed bodies, the checked Core and the assumption
+// ledger of a 0.1 package separately:
+//   assumptions FILES CORE
+// FILES is a JSON array of the path and text of each source file, CORE the
+// checked program of the same package. Only data crosses into the proof
+// generator. No program is executed. The walk over Core below is not that of
+// ob_ledger.mkt. It numbers every statement and refuses a site out of order.
+use core_ids::CLAUSE_PROP;
+use core_ids::FUNC_BODY;
+use core_ids::FUNC_INTRINSIC;
+use core_ids::FUNC_LOCALS;
+use core_ids::FUNC_NAME;
+use core_ids::GHOSTARM_STEPS;
+use core_ids::GHOSTASSUME_PROP;
+use core_ids::GHOSTBY_STEPS;
+use core_ids::GHOSTFORALL_STEPS;
+use core_ids::GHOSTIF_ELSE_STEPS;
+use core_ids::GHOSTIF_THEN_STEPS;
+use core_ids::GHOSTKIND_ASSERTBY;
+use core_ids::GHOSTKIND_ASSERTFORALL;
+use core_ids::GHOSTKIND_ASSUME;
+use core_ids::GHOSTKIND_IF;
+use core_ids::GHOSTKIND_MATCH;
+use core_ids::GHOSTMATCH_ARMS;
+use core_ids::GHOSTSTMT_KIND;
+use core_ids::GHOSTSTMT_SITE;
+use core_ids::GHOSTSTMT_SPAN;
+use core_ids::LEMMA_BODY;
+use core_ids::LEMMA_ENSURES;
+use core_ids::LEMMA_LOCALS;
+use core_ids::LEMMA_NAME;
+use core_ids::LEMMA_REQUIRES;
+use core_ids::LEMMA_SPAN;
+use core_ids::PROGRAM_FILES;
+use core_ids::PROGRAM_FNS;
+use core_ids::PROGRAM_LEMMAS;
+use core_ids::SPAN_FILE;
+use core_ids::SPAN_HI;
+use core_ids::SPAN_LO;
+use core_ids::STMTIF_ELSE_BLOCK;
+use core_ids::STMTIF_THEN_BLOCK;
+use core_ids::STMTKIND_GHOST;
+use core_ids::STMTKIND_IF;
+use core_ids::STMTKIND_SWITCH;
+use core_ids::STMTKIND_WHILE;
+use core_ids::STMTKIND_WITHLOCK;
+use core_ids::STMTSWITCH_ARMS;
+use core_ids::STMTWHILE_BODY;
+use core_ids::STMTWHILE_HEAD;
+use core_ids::STMT_KIND;
+use core_ids::STMT_SITE;
+use core_ids::STMT_SPAN;
+use core_ids::SWITCHARM_BODY;
+use image::Image;
+use ob_term::cat;
+use ob_term::cat_number;
+use syn_ast::Ast;
+use syn_ast::get;
+use syn_ast::item;
+use syn_ast::kind;
+use syn_ast::len;
+
+const DEEP: usize = 4096;
+
+fn comma(out: &mut Vec<u8>, i: usize) uses alloc { if i > 0 { cat(&mut out,b","); } }
+
+fn range(out: &mut Vec<u8>, file: u64, lo: u64, hi: u64) uses alloc {
+    cat(&mut out,b"[");
+    cat_number(&mut out,file);
+    cat(&mut out,b",");
+    cat_number(&mut out,lo);
+    cat(&mut out,b",");
+    cat_number(&mut out,hi);
+    cat(&mut out,b"]");
+}
+
+// ---- The parsed bodies
+
+fn node_range(a: &Ast, n: usize, out: &mut Vec<u8>) uses alloc {
+    range(&mut out,syn_ast::file(&a,n) as u64,syn_ast::lo(&a,n) as u64,syn_ast::hi(&a,n) as u64);
+}
+
+fn assertion(a: &Ast, n: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let hint = get(&a,n,syn_ast::ASSERT_HINT);
+    cat(&mut out,b"[\"assertion\",");
+    if hint == 0 || kind(&a,hint) != syn_ast::PROOF_BLOCK {
+        if hint != 0 {
+            let k = kind(&a,hint);
+            if k != syn_ast::HINT_AUTO && k != syn_ast::HINT_ARITH && k != syn_ast::HINT_BITS
+                && k != syn_ast::HINT_COMPUTE && k != syn_ast::HINT_UNFOLD { return false; }
+        }
+        cat(&mut out,b"null]");
+        return true;
+    }
+    let claim = get(&a,n,syn_ast::ASSERT_EXPR);
+    if kind(&a,claim) == syn_ast::QUANT && get(&a,claim,syn_ast::QUANT_EXISTS) == 0 { cat(&mut out,b"[true,"); }
+    else { cat(&mut out,b"[false,"); }
+    if !steps(&a,hint,&mut out,fuel-1) { return false; }
+    cat(&mut out,b"]]");
+    true
+}
+
+fn proof_if(a: &Ast, n: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    cat(&mut out,b"[\"branch\",");
+    if !steps(&a,get(&a,n,syn_ast::PROOF_IF_THEN),&mut out,fuel-1) { return false; }
+    cat(&mut out,b",");
+    let no = get(&a,n,syn_ast::PROOF_IF_ELSE);
+    if no == 0 { cat(&mut out,b"[]"); }
+    else if kind(&a,no) == syn_ast::PROOF_IF {
+        cat(&mut out,b"[");
+        if !proof_if(&a,no,&mut out,fuel-1) { return false; }
+        cat(&mut out,b"]");
+    }
+    else if !steps(&a,no,&mut out,fuel-1) { return false; }
+    cat(&mut out,b"]");
+    true
+}
+
+// The steps of a proof block.
+fn steps(a: &Ast, n: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 || kind(&a,n) != syn_ast::PROOF_BLOCK { return false; }
+    let list = get(&a,n,syn_ast::PROOF_BLOCK_STEPS);
+    cat(&mut out,b"[");
+    for i in 0usize..len(&a,list) {
+        comma(&mut out,i);
+        let s = item(&a,list,i);
+        let k = kind(&a,s);
+        if k == syn_ast::ASSERT { if !assertion(&a,s,&mut out,fuel-1) { return false; } }
+        else if k == syn_ast::ASSUME {
+            cat(&mut out,b"[\"assume\",");
+            node_range(&a,s,&mut out);
+            cat(&mut out,b"]");
+        }
+        else if k == syn_ast::PROOF_LET { cat(&mut out,b"[\"binding\"]"); }
+        else if k == syn_ast::PROOF_CALL { cat(&mut out,b"[\"call\"]"); }
+        else if k == syn_ast::PROOF_IF { if !proof_if(&a,s,&mut out,fuel-1) { return false; } }
+        else if k == syn_ast::PROOF_MATCH {
+            let arms = get(&a,s,syn_ast::PROOF_MATCH_ARMS);
+            cat(&mut out,b"[\"cases\",[");
+            for j in 0usize..len(&a,arms) {
+                comma(&mut out,j);
+                if !steps(&a,get(&a,item(&a,arms,j),syn_ast::ARM_BODY),&mut out,fuel-1) { return false; }
+            }
+            cat(&mut out,b"]]");
+        }
+        else { return false; }
+    }
+    cat(&mut out,b"]");
+    true
+}
+
+fn conditional(a: &Ast, n: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    cat(&mut out,b"[\"branch\",");
+    if !expression(&a,get(&a,n,syn_ast::IF_COND),&mut out,fuel-1) { return false; }
+    cat(&mut out,b",");
+    if !block(&a,get(&a,n,syn_ast::IF_THEN),&mut out,fuel-1) { return false; }
+    cat(&mut out,b",");
+    let no = get(&a,n,syn_ast::IF_ELSE);
+    if no == 0 { cat(&mut out,b"[]"); }
+    else if kind(&a,no) == syn_ast::IF {
+        cat(&mut out,b"[");
+        if !conditional(&a,no,&mut out,fuel-1) { return false; }
+        cat(&mut out,b"]");
+    }
+    else if !block(&a,no,&mut out,fuel-1) { return false; }
+    cat(&mut out,b"]");
+    true
+}
+
+// The operands of an expression in the order of their evaluation. False for
+// an expression that 0.1 does not have.
+fn operands(a: &Ast, n: usize, xs: &mut Vec<u64>) -> bool uses alloc {
+    let k = kind(&a,n);
+    if k == syn_ast::INT || k == syn_ast::BOOL || k == syn_ast::STR || k == syn_ast::BYTE_STR || k == syn_ast::UNIT
+        || k == syn_ast::PATH || k == syn_ast::INT_BOUND || k == syn_ast::NONE || k == syn_ast::UNREACHABLE
+        || k == syn_ast::RESULT || k == syn_ast::SELF_VALUE || k == syn_ast::SEQ_EMPTY { return true; }
+    if k == syn_ast::CALL {
+        let list = get(&a,n,syn_ast::CALL_ARGS);
+        for i in 0usize..len(&a,list) { ob_term::push(&mut xs,get(&a,item(&a,list,i),syn_ast::ARG_EXPR) as u64); }
+        return true;
+    }
+    if k == syn_ast::ARRAY {
+        let list = get(&a,n,syn_ast::ARRAY_ELEMENTS);
+        for i in 0usize..len(&a,list) { ob_term::push(&mut xs,item(&a,list,i) as u64); }
+        return true;
+    }
+    if k == syn_ast::STRUCT_LIT {
+        let list = get(&a,n,syn_ast::STRUCT_LIT_FIELDS);
+        for i in 0usize..len(&a,list) { ob_term::push(&mut xs,get(&a,item(&a,list,i),syn_ast::FIELD_INIT_VALUE) as u64); }
+        let base = get(&a,n,syn_ast::STRUCT_LIT_BASE);
+        if base != 0 { ob_term::push(&mut xs,base as u64); }
+        return true;
+    }
+    if k == syn_ast::CHAIN {
+        ob_term::push(&mut xs,get(&a,n,syn_ast::CHAIN_FIRST) as u64);
+        let list = get(&a,n,syn_ast::CHAIN_LINKS);
+        for i in 0usize..len(&a,list) { ob_term::push(&mut xs,get(&a,item(&a,list,i),syn_ast::CHAIN_LINK_OPERAND) as u64); }
+        return true;
+    }
+    let mut count = 0usize;
+    if k == syn_ast::PAREN || k == syn_ast::SOME || k == syn_ast::OLD || k == syn_ast::LEN || k == syn_ast::FIELD
+        || k == syn_ast::UNARY || k == syn_ast::CAST { count = 1; }
+    if k == syn_ast::INDEX || k == syn_ast::REPEAT || k == syn_ast::BINARY || k == syn_ast::SEQ_PUSH || k == syn_ast::SEQ_CONCAT { count = 2; }
+    if k == syn_ast::SEQ_UPDATE || k == syn_ast::SEQ_SUBRANGE { count = 3; }
+    if count == 0 { return false; }
+    // The operands are the first fields of all of these.
+    for i in 0usize..count { ob_term::push(&mut xs,get(&a,n,2+i) as u64); }
+    true
+}
+
+fn all(a: &Ast, xs: &[u64], out: &mut Vec<u8>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    cat(&mut out,b"[\"operands\",[");
+    for i in 0usize..xs.len() {
+        comma(&mut out,i);
+        if !expression(&a,xs[i] as usize,&mut out,fuel-1) { return false; }
+    }
+    cat(&mut out,b"]]");
+    true
+}
+
+fn expression(a: &Ast, n: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let k = kind(&a,n);
+    if k == syn_ast::IF { return conditional(&a,n,&mut out,fuel-1); }
+    if k == syn_ast::QUANT { return expression(&a,get(&a,n,syn_ast::QUANT_BODY),&mut out,fuel-1); }
+    if k == syn_ast::BLOCK {
+        cat(&mut out,b"[\"block\",");
+        if !block(&a,n,&mut out,fuel-1) { return false; }
+        cat(&mut out,b"]");
+        return true;
+    }
+    if k == syn_ast::MATCH {
+        cat(&mut out,b"[\"cases\",");
+        if !expression(&a,get(&a,n,syn_ast::MATCH_VALUE),&mut out,fuel-1) { return false; }
+        cat(&mut out,b",[");
+        let arms = get(&a,n,syn_ast::MATCH_ARMS);
+        for i in 0usize..len(&a,arms) {
+            comma(&mut out,i);
+            cat(&mut out,b"[");
+            if !expression(&a,get(&a,item(&a,arms,i),syn_ast::ARM_BODY),&mut out,fuel-1) { return false; }
+            cat(&mut out,b"]");
+        }
+        cat(&mut out,b"]]");
+        return true;
+    }
+    if k == syn_ast::BINARY {
+        let op = get(&a,n,syn_ast::BINARY_OP);
+        if op == syn_ast::OP_AND || op == syn_ast::OP_OR {
+            if op == syn_ast::OP_AND { cat(&mut out,b"[\"shortCircuit\",true,"); } else { cat(&mut out,b"[\"shortCircuit\",false,"); }
+            if !expression(&a,get(&a,n,syn_ast::BINARY_LEFT),&mut out,fuel-1) { return false; }
+            cat(&mut out,b",");
+            if !expression(&a,get(&a,n,syn_ast::BINARY_RIGHT),&mut out,fuel-1) { return false; }
+            cat(&mut out,b"]");
+            return true;
+        }
+    }
+    let mut xs: Vec<u64> = vec_new();
+    if !operands(&a,n,&mut xs) { return false; }
+    all(&a,&xs,&mut out,fuel-1)
+}
+
+fn statement(a: &Ast, s: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let k = kind(&a,s);
+    if k == syn_ast::ASSUME {
+        cat(&mut out,b"[\"assume\",");
+        node_range(&a,s,&mut out);
+        cat(&mut out,b"]");
+        return true;
+    }
+    if k == syn_ast::ASSERT { return assertion(&a,s,&mut out,fuel-1); }
+    if k == syn_ast::PROOF_STATEMENT {
+        cat(&mut out,b"[\"proof\",");
+        if !steps(&a,get(&a,s,syn_ast::PROOF_STATEMENT_BLOCK),&mut out,fuel-1) { return false; }
+        cat(&mut out,b"]");
+        return true;
+    }
+    if k == syn_ast::LET { return expression(&a,get(&a,s,syn_ast::LET_VALUE),&mut out,fuel-1); }
+    if k == syn_ast::GHOST_LET { cat(&mut out,b"[\"operands\",[]]"); return true; }
+    if k == syn_ast::EXPR_STATEMENT { return expression(&a,get(&a,s,syn_ast::EXPR_STATEMENT_EXPR),&mut out,fuel-1); }
+    if k == syn_ast::WHILE {
+        cat(&mut out,b"[\"loop\",");
+        if !expression(&a,get(&a,s,syn_ast::WHILE_COND),&mut out,fuel-1) { return false; }
+        cat(&mut out,b",");
+        if !block(&a,get(&a,s,syn_ast::LOOP_BODY),&mut out,fuel-1) { return false; }
+        cat(&mut out,b"]");
+        return true;
+    }
+    let mut xs: Vec<u64> = vec_new();
+    if k == syn_ast::ASSIGN {
+        ob_term::push(&mut xs,get(&a,s,syn_ast::ASSIGN_PLACE) as u64);
+        ob_term::push(&mut xs,get(&a,s,syn_ast::ASSIGN_VALUE) as u64);
+    }
+    else if k == syn_ast::RETURN {
+        let value = get(&a,s,syn_ast::RETURN_VALUE);
+        if value != 0 { ob_term::push(&mut xs,value as u64); }
+    }
+    else { return false; }
+    all(&a,&xs,&mut out,fuel-1)
+}
+
+fn block(a: &Ast, n: usize, out: &mut Vec<u8>, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 || kind(&a,n) != syn_ast::BLOCK { return false; }
+    let list = get(&a,n,syn_ast::BLOCK_STATEMENTS);
+    let tail = get(&a,n,syn_ast::BLOCK_TAIL);
+    cat(&mut out,b"[");
+    for i in 0usize..len(&a,list) {
+        comma(&mut out,i);
+        if !statement(&a,item(&a,list,i),&mut out,fuel-1) { return false; }
+    }
+    if tail != 0 {
+        comma(&mut out,len(&a,list));
+        if !expression(&a,tail,&mut out,fuel-1) { return false; }
+    }
+    cat(&mut out,b"]");
+    true
+}
+
+fn declaration(a: &Ast, n: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    let k = kind(&a,n);
+    if k == syn_ast::SPEC_FN_ITEM || k == syn_ast::STRUCT_ITEM || k == syn_ast::ENUM_ITEM || k == syn_ast::TYPE_ITEM
+        || k == syn_ast::CONST_ITEM || k == syn_ast::EXAMPLE_ITEM || k == syn_ast::USE_ITEM {
+        cat(&mut out,b"[\"other\"]");
+        return true;
+    }
+    if k == syn_ast::MOD_ITEM { cat(&mut out,b"[\"module\","); }
+    else if k == syn_ast::FN_ITEM { cat(&mut out,b"[\"function\","); }
+    else if k == syn_ast::LEMMA_ITEM { cat(&mut out,b"[\"lemma\","); }
+    else if k == syn_ast::AXIOM_ITEM { cat(&mut out,b"[\"axiomDecl\","); }
+    else { return false; }
+    diag::put_json_string(&mut out,&a.texts[syn_ast::name(&a,get(&a,n,syn_ast::ITEM_NAME))]);
+    if k == syn_ast::AXIOM_ITEM { cat(&mut out,b","); node_range(&a,n,&mut out); }
+    if k == syn_ast::FN_ITEM || k == syn_ast::LEMMA_ITEM {
+        cat(&mut out,b",");
+        let body = get(&a,n,syn_ast::FN_BODY);
+        if body == 0 {
+            if k == syn_ast::LEMMA_ITEM { return false; }
+            cat(&mut out,b"null");
+        }
+        else if k == syn_ast::FN_ITEM { if !block(&a,body,&mut out,DEEP) { return false; } }
+        else if !steps(&a,body,&mut out,DEEP) { return false; }
+    }
+    cat(&mut out,b"]");
+    true
+}
+
+fn source(path: &[u8], text: &[u8], file: usize, out: &mut Vec<u8>) -> bool uses alloc {
+    let mut names = syn_ast::ast();
+    let mut errors = diag::diagnostics();
+    let tokens = syn_lex::lex(&mut names,&mut errors,&text,file);
+    if diag::error_count(&errors) != 0 { return false; }
+    cat(&mut out,b"{\"path\":");
+    diag::put_json_string(&mut out,&path);
+    cat(&mut out,b",\"module\":");
+    let module = syn_parse::module_of(&path);
+    diag::put_json_string(&mut out,&module);
+    cat(&mut out,b",\"keywords\":[");
+    let mut count = 0usize;
+    for i in 0usize..syn_lex::count(&tokens) {
+        let k = syn_lex::kind(&tokens,i);
+        if k != syn_lex::KW_ASSUME && k != syn_lex::KW_AXIOM { continue; }
+        comma(&mut out,count);
+        count += 1;
+        if k == syn_lex::KW_ASSUME { cat(&mut out,b"[\"assume\","); } else { cat(&mut out,b"[\"a\x78iom\","); }
+        range(&mut out,file as u64,syn_lex::lo(&tokens,i) as u64,syn_lex::hi(&tokens,i) as u64);
+        cat(&mut out,b"]");
+    }
+    cat(&mut out,b"],\"items\":[");
+    let mut p = syn_parse::parser();
+    let root = syn_parse::parse(&mut p,&text,file,syn_parse::role_of(&path));
+    if diag::error_count(&p.diags) != 0 { return false; }
+    let later = syn_profile::beyond_0_1(&p.tree,root);
+    if diag::error_count(&later) != 0 { return false; }
+    let items = get(&p.tree,root,syn_ast::FILE_ITEMS);
+    for i in 0usize..len(&p.tree,items) {
+        comma(&mut out,i);
+        if !declaration(&p.tree,item(&p.tree,items,i),&mut out) { return false; }
+    }
+    cat(&mut out,b"]}");
+    true
+}
+
+// ---- The checked Core
+
+struct Sites { next: u64, found: usize, text: Vec<u8> }
+
+fn block_range(p: &Image, span: u64, out: &mut Vec<u8>) uses alloc {
+    range(&mut out,image::get(&p,span,SPAN_FILE),image::get(&p,span,SPAN_LO),image::get(&p,span,SPAN_HI));
+}
+
+fn numbered(s: &mut Sites, site: u64) -> bool {
+    if site != s.next { return false; }
+    s.next += 1;
+    true
+}
+
+fn ghost_node(p: &Image, locals: u64, node: u64, site: u64, span: u64, s: &mut Sites, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    let k = image::tag(&p,node);
+    let v = image::payload(&p,node);
+    if k == GHOSTKIND_ASSUME {
+        comma(&mut s.text,s.found);
+        s.found += 1;
+        cat(&mut s.text,b"[");
+        cat_number(&mut s.text,site);
+        cat(&mut s.text,b",");
+        block_range(&p,span,&mut s.text);
+        cat(&mut s.text,b",");
+        let mut shown: Vec<u8> = vec_new();
+        val_print::put_spec(&p,locals,image::get(&p,v,GHOSTASSUME_PROP),&mut shown);
+        diag::put_json_string(&mut s.text,&shown);
+        cat(&mut s.text,b"]");
+        return true;
+    }
+    if k == GHOSTKIND_ASSERTBY { return ghost_steps(&p,locals,image::get(&p,v,GHOSTBY_STEPS),&mut s,fuel-1); }
+    if k == GHOSTKIND_ASSERTFORALL { return ghost_steps(&p,locals,image::get(&p,v,GHOSTFORALL_STEPS),&mut s,fuel-1); }
+    if k == GHOSTKIND_IF {
+        if !ghost_steps(&p,locals,image::get(&p,v,GHOSTIF_THEN_STEPS),&mut s,fuel-1) { return false; }
+        return ghost_steps(&p,locals,image::get(&p,v,GHOSTIF_ELSE_STEPS),&mut s,fuel-1);
+    }
+    if k == GHOSTKIND_MATCH {
+        let arms = image::get(&p,v,GHOSTMATCH_ARMS);
+        for i in 0usize..image::len(&p,arms) {
+            if !ghost_steps(&p,locals,image::get(&p,image::item(&p,arms,i),GHOSTARM_STEPS),&mut s,fuel-1) { return false; }
+        }
+        return true;
+    }
+    k <= GHOSTKIND_MATCH
+}
+
+fn ghost_steps(p: &Image, locals: u64, list: u64, s: &mut Sites, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    for i in 0usize..image::len(&p,list) {
+        let step = image::item(&p,list,i);
+        let site = image::get(&p,step,GHOSTSTMT_SITE);
+        if !numbered(&mut s,site) { return false; }
+        if !ghost_node(&p,locals,image::get(&p,step,GHOSTSTMT_KIND),site,image::get(&p,step,GHOSTSTMT_SPAN),&mut s,fuel-1) { return false; }
+    }
+    true
+}
+
+fn core_block(p: &Image, locals: u64, list: u64, s: &mut Sites, fuel: usize) -> bool uses alloc decreases fuel {
+    if fuel == 0 { return false; }
+    for i in 0usize..image::len(&p,list) {
+        let stmt = image::item(&p,list,i);
+        let site = image::get(&p,stmt,STMT_SITE);
+        if !numbered(&mut s,site) { return false; }
+        let node = image::get(&p,stmt,STMT_KIND);
+        let k = image::tag(&p,node);
+        let v = image::payload(&p,node);
+        if k > STMTKIND_WITHLOCK { return false; }
+        if k == STMTKIND_IF {
+            if !core_block(&p,locals,image::get(&p,v,STMTIF_THEN_BLOCK),&mut s,fuel-1) { return false; }
+            if !core_block(&p,locals,image::get(&p,v,STMTIF_ELSE_BLOCK),&mut s,fuel-1) { return false; }
+        }
+        if k == STMTKIND_SWITCH {
+            let arms = image::get(&p,v,STMTSWITCH_ARMS);
+            for j in 0usize..image::len(&p,arms) {
+                if !core_block(&p,locals,image::get(&p,image::item(&p,arms,j),SWITCHARM_BODY),&mut s,fuel-1) { return false; }
+            }
+        }
+        if k == STMTKIND_WHILE {
+            if !core_block(&p,locals,image::get(&p,v,STMTWHILE_HEAD),&mut s,fuel-1) { return false; }
+            if !core_block(&p,locals,image::get(&p,v,STMTWHILE_BODY),&mut s,fuel-1) { return false; }
+        }
+        if k == STMTKIND_GHOST {
+            if !ghost_node(&p,locals,v,site,image::get(&p,stmt,STMT_SPAN),&mut s,fuel-1) { return false; }
+        }
+    }
+    true
+}
+
+fn clauses(p: &Image, locals: u64, list: u64, out: &mut Vec<u8>) uses alloc {
+    for i in 0usize..image::len(&p,list) {
+        if i > 0 { cat(&mut out,b"; "); }
+        val_print::put_spec(&p,locals,image::get(&p,image::item(&p,list,i),CLAUSE_PROP),&mut out);
+    }
+}
+
+fn owner(p: &Image, named: u64, tag: &[u8], out: &mut Vec<u8>) uses alloc {
+    cat(&mut out,b"[\"");
+    cat(&mut out,&tag);
+    cat(&mut out,b"\",");
+    let mut text: Vec<u8> = vec_new();
+    core_types::put_name(&p,named,&mut text);
+    diag::put_json_string(&mut out,&text);
+    cat(&mut out,b",");
+}
+
+fn core_items(p: &Image, out: &mut Vec<u8>) -> bool uses alloc {
+    let lemmas = image::get(&p,p.root,PROGRAM_LEMMAS);
+    let fns = image::get(&p,p.root,PROGRAM_FNS);
+    let mut count = 0usize;
+    for i in 0usize..image::len(&p,lemmas) {
+        let d = image::item(&p,lemmas,i);
+        let named = image::get(&p,d,LEMMA_NAME);
+        let locals = image::get(&p,d,LEMMA_LOCALS);
+        let body = image::get(&p,d,LEMMA_BODY);
+        comma(&mut out,count);
+        count += 1;
+        if body != 0 {
+            let mut s = Sites { next: 0, found: 0, text: vec_new() };
+            if !ghost_steps(&p,locals,body-1,&mut s,DEEP) { return false; }
+            owner(&p,named,b"lemma",&mut out);
+            cat(&mut out,b"[");
+            cat(&mut out,&s.text);
+            cat(&mut out,b"]]");
+            continue;
+        }
+        owner(&p,named,b"axiomDecl",&mut out);
+        block_range(&p,image::get(&p,d,LEMMA_SPAN),&mut out);
+        cat(&mut out,b",");
+        let mut shown: Vec<u8> = vec_new();
+        cat(&mut shown,b"a\x78iom ");
+        core_types::put_name(&p,named,&mut shown);
+        cat(&mut shown,b": requires [");
+        clauses(&p,locals,image::get(&p,d,LEMMA_REQUIRES),&mut shown);
+        cat(&mut shown,b"] ensures [");
+        clauses(&p,locals,image::get(&p,d,LEMMA_ENSURES),&mut shown);
+        cat(&mut shown,b"]");
+        diag::put_json_string(&mut out,&shown);
+        cat(&mut out,b"]");
+    }
+    for i in 0usize..image::len(&p,fns) {
+        let d = image::item(&p,fns,i);
+        let body = image::get(&p,d,FUNC_BODY);
+        if image::get(&p,d,FUNC_INTRINSIC) != 0 {
+            if body != 0 { return false; }
+            continue;
+        }
+        if body == 0 { return false; }
+        let mut s = Sites { next: 0, found: 0, text: vec_new() };
+        if !core_block(&p,image::get(&p,d,FUNC_LOCALS),body-1,&mut s,DEEP) { return false; }
+        comma(&mut out,count);
+        count += 1;
+        owner(&p,image::get(&p,d,FUNC_NAME),b"function",&mut out);
+        cat(&mut out,b"[");
+        cat(&mut out,&s.text);
+        cat(&mut out,b"]]");
+    }
+    true
+}
+
+// ---- The ledger of the obligation generator
+
+fn ledger(w: &mut ob_world::World, files: &diag::Sources, out: &mut Vec<u8>) -> bool uses alloc {
+    let l = ob_ledger::ledger(&mut w);
+    if w.failed { return false; }
+    let mut i = 0usize;
+    while i < l.entries.len() {
+        comma(&mut out,i);
+        let span = l.entries[i+2];
+        let file = image::get(&w.p,span,SPAN_FILE);
+        let lo = image::get(&w.p,span,SPAN_LO);
+        let hi = image::get(&w.p,span,SPAN_HI);
+        if file >= diag::source_count(&files) as u64 { return false; }
+        if l.entries[i] == ob_ledger::LEDGER_AXIOM { cat(&mut out,b"{\"kind\":\"a\x78iom\",\"id\":"); }
+        else if l.entries[i] == ob_ledger::LEDGER_ASSUME { cat(&mut out,b"{\"kind\":\"assume\",\"id\":"); }
+        else { return false; }
+        let id = ob_world::name_text(&w,l.entries[i+1]);
+        diag::put_json_string(&mut out,&id);
+        cat(&mut out,b",\"range\":");
+        range(&mut out,file,lo,hi);
+        cat(&mut out,b",\"span\":");
+        let mut at: Vec<u8> = vec_new();
+        diag::location(&mut at,&files,diag::span(file as usize,lo as usize,hi as usize));
+        diag::put_json_string(&mut out,&at);
+        cat(&mut out,b",\"statement\":");
+        let claim = ob_world::name_text(&w,l.entries[i+3]);
+        diag::put_json_string(&mut out,&claim);
+        cat(&mut out,b"}");
+        i += ob_ledger::LEDGER;
+    }
+    true
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, env, fs {
+    let raw = std::file_args::read_argument(1,16777216)?;
+    let input = std::file_args::read_argument(2,67108864)?;
+    let data = std::json_text::compact(&raw)?;
+    let rows = std::json_value::array_offsets(&data,0)?;
+    // The canonical program ends without a newline.
+    let n = input.len();
+    let end = if n > 0 && input[n-1] == 10 { n-1 } else { n };
+    let mut w = ob_world::load(&input[0..end],1)?;
+    let names = image::get(&w.p,w.p.root,PROGRAM_FILES);
+    if image::len(&w.p,names) != rows.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut files = diag::sources();
+    cat(&mut out,b"{\"files\":[");
+    for i in 0usize..rows.len() {
+        let wanted = ob_world::program_text(&w,image::item(&w.p,names,i));
+        let mut found = false;
+        for j in 0usize..rows.len() {
+            let pair = std::json_value::array_offsets(&data,rows[j])?;
+            if pair.len() != 2 { return None; }
+            let path = std::json_value::string(&data,pair[0])?;
+            if !std::bytes::equal(&path,&wanted) { continue; }
+            if found { return None; }
+            found = true;
+            let text = std::json_value::string(&data,pair[1])?;
+            let number = diag::add_source(&mut files,&path,&text);
+            if number != i { return None; }
+            comma(&mut out,i);
+            if !source(&path,&text,i,&mut out) { return None; }
+        }
+        if !found { return None; }
+    }
+    cat(&mut out,b"],\"core\":[");
+    if !core_items(&w.p,&mut out) { return None; }
+    cat(&mut out,b"],\"ledger\":[");
+    if !ledger(&mut w,&files,&mut out) { return None; }
+    cat(&mut out,b"]}\n");
+    Some(out)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let done = run();
+    match done {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"assumptions: a source, Core or ledger that this observer does not know\n"); 1 },
+    }
+}

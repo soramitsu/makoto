@@ -92,18 +92,10 @@ if [[ -z $bin ]]; then
     lean=$(cd "$formal" && lake env which lean)
     bin=${lean%/*}
 fi
-(
-    cd "$root"
-    export MAKOTO_AUDIT_PACKAGE=$package MAKOTO_AUDIT_TRACE=$work/syntax
-    unset MAKOTO_AUDIT_ARCHIVE MAKOTO_AUDIT_GOAL MAKOTO_AUDIT_GOALS MAKOTO_AUDIT_SELECTOR
-    observer=native_proof::audit::export_statement_syntax
-    if [[ -n $harness ]]; then
-        cp "$harness" "$work/observer"
-        "$work/observer" --exact "$observer" --ignored
-    else
-        cargo test --locked --offline -p kamotsu --lib "$observer" -- --exact --ignored
-    fi
-)
+. "$here/production/tools.sh"
+if [[ -n $harness ]]; then PROOF_OBSERVE=$harness; fi
+production_proof_observer
+production_observe syntax --output "$work/syntax" --package "$package"
 cmp "$archive" "$work/release.ofuda"
 export PATH="$bin:$PATH" LEAN_PATH="$work:$modules:$formal/.lake/build/lib/lean"
 cp "$here/StatementRun.lean.in" "$work/Print.lean"

@@ -124,7 +124,7 @@ validate_sample() {
         fi
     done
     calls=$(<"$dir/calls")
-    [[ $calls =~ ^[1-9][0-9]*$ ]]
+    [[ $calls =~ ^[1-9][0-9]*$ ]] || return 1
     for ((k=0;k<calls;k++)); do
         "$KERNEL_CASES" matrix "$dir/$k.matrix" >"$dir/$k.actual"
         "$S1_DATA" observation "$dir/$k.expected" "$dir/$k.actual" >/dev/null

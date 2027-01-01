@@ -27,8 +27,9 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
 hash_files() {
+    # The sha256sum of Git for Windows writes a star before the name.
     if command -v sha256sum >/dev/null 2>&1; then xargs sha256sum
-    else xargs shasum -a 256; fi
+    else xargs shasum -a 256; fi | sed 's/^\([0-9a-f]\{64\}\) \*/\1  /'
 }
 
 # NAME PATH of every carried file. The packages of the standard library
@@ -59,8 +60,9 @@ for part in src include; do
         sed "s#^crates/makoto-cgen/vendor/mimalloc/$part/\(.*\)#mimalloc/\1 &#"
 done | sort > "$tmp/mimalloc"
 find formal/lean/Makoto -name '*.lean' | sort | sed 's#^formal/lean/\(.*\)#lean/\1 &#' > "$tmp/lean"
-# The verifier builds its Lean programs only from these sources.
-find formal/saniwa -name .lake -prune -o -type f -print | sort | sed 's#^formal/saniwa/\(.*\)#lean/saniwa/\1 &#' >> "$tmp/lean"
+# The verifier builds its Lean programs only from these sources. They are the
+# files that toolchain/package.sh installs. Only a test reads ScreenTest.lean.
+find formal/saniwa -name .lake -prune -o -type f ! -name ScreenTest.lean -print | sort | sed 's#^formal/saniwa/\(.*\)#lean/saniwa/\1 &#' >> "$tmp/lean"
 # The text of the first two is part of the name of a receipt.
 for path in ln_base.mkt ln_toolchain.mkt producer.sb; do echo "lean/$path toolchain/lean/$path"; done >> "$tmp/lean"
 cat "$tmp/std" "$tmp/runtime" "$tmp/recipe" "$tmp/mimalloc" "$tmp/lean" | sort > "$tmp/carried"

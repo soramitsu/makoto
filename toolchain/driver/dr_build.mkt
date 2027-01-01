@@ -10,6 +10,8 @@
 //   needs(core)                           what a program needs of the host
 //   emitted(r, p, s, dir, source, release), emitted_for(.., tune)
 //                                         its C, from the C program
+//   verified(r, p, s, dir, source, list)  the C of a release. Its errors are
+//                                         in `list` and not reported
 //   translated(r, p, c, dir, made)        run a call of the C program
 //   image_of(core)                        the parts of a Core program
 use cert_text::fill;
@@ -180,11 +182,18 @@ fn refusal(line: &[u8], files: &diag::Sources, list: &mut diag::Diagnostics) -> 
 // Run the C program with its output in the new file `made`. It writes what it
 // refuses for a caller without the sources, which this program has.
 pub fn translated(r: &mut Reporter, p: &Package, s: &Stages, c: &host::Command, dir: &[u8], made: &[u8]) -> i32 uses alloc,env,fs,io {
+    let mut list = diag::diagnostics();
+    let code = tried(&mut r,&p,&s,&c,&dir,&made,&mut list);
+    if code == 1 { cmd_report::diagnostics(&mut r,&list,&p.e.src); }
+    code
+}
+
+// 1 with the errors in `list`, which are not reported yet.
+fn tried(r: &mut Reporter, p: &Package, s: &Stages, c: &host::Command, dir: &[u8], made: &[u8], list: &mut diag::Diagnostics) -> i32 uses alloc,env,fs,io {
     let told = src_object::below(&dir,b"emitter");
     let code = dr_stage::filed(&mut r,&s,&c,&EMITTER,&made,&told);
     if code == 0 || code == dr_stage::INFRASTRUCTURE { return code; }
     let words = match std::file_snapshot::read(&told,16777216) { Ok(data) => data, Err(_) => { cmd_report::refuse(&mut r,b"K0101",b"the C program left no report"); return dr_stage::INFRASTRUCTURE; }, };
-    let mut list = diag::diagnostics();
     let mut known = true;
     let mut from = 0usize;
     for i in 0usize..words.len() {
@@ -197,7 +206,6 @@ pub fn translated(r: &mut Reporter, p: &Package, s: &Stages, c: &host::Command, 
         cmd_report::refuse(&mut r,b"K0101",b"the C program could not read the checked program");
         return dr_stage::INFRASTRUCTURE;
     }
-    cmd_report::diagnostics(&mut r,&list,&p.e.src);
     1
 }
 
@@ -205,6 +213,17 @@ pub fn translated(r: &mut Reporter, p: &Package, s: &Stages, c: &host::Command, 
 // failure the proofs exclude. The recipe of an ARM64 target also schedules
 // the C for it, unless `tune` names another choice.
 pub fn emitted_for(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], source: &[u8], release: bool, tune: &[u8]) -> i32 uses alloc,env,fs,io {
+    let c = emitter(&mut p,&s,&dir,release,&tune);
+    translated(&mut r,&p,&s,&c,&dir,&source)
+}
+
+// The C of a release for its verification, which reports the errors itself.
+pub fn verified(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], source: &[u8], list: &mut diag::Diagnostics) -> i32 uses alloc,env,fs,io {
+    let c = emitter(&mut p,&s,&dir,true,b"");
+    tried(&mut r,&p,&s,&c,&dir,&source,&mut list)
+}
+
+fn emitter(p: &mut Package, s: &Stages, dir: &[u8], release: bool, tune: &[u8]) -> host::Command uses alloc,env {
     let core = src_object::below(&dir,b"core.json");
     let mut c = dr_stage::command(&s,&EMITTER);
     host::arg(&mut c,&core);
@@ -217,7 +236,7 @@ pub fn emitted_for(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], so
         else { host::arg(&mut c,b"portable"); }
     }
     runtime(&mut c,&mut p);
-    translated(&mut r,&p,&s,&c,&dir,&source)
+    c
 }
 
 pub fn emitted(r: &mut Reporter, p: &mut Package, s: &Stages, dir: &[u8], source: &[u8], release: bool) -> i32 uses alloc,env,fs,io {

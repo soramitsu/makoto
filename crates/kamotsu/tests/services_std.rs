@@ -1,8 +1,6 @@
 //! The carried modules behind S2-18b and S2-25, including changes to the
 //! observations and control flow that distinguish the two sides of each rule.
 mod common;
-#[path = "services_std/generators.rs"]
-mod generators;
 #[cfg(unix)]
 #[path = "services_std/graph_bench.rs"]
 mod graph_bench;

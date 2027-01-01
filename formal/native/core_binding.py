@@ -8,49 +8,65 @@ import os
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from threading import Lock
+import tomllib
 
 
 _build = Lock()
 
 
-@lru_cache(maxsize=1)
-def _driver():
-    if os.environ.get("MAKOTO_DRIVER"):
-        return Path(os.environ["MAKOTO_DRIVER"]).resolve(strict=True)
-    work = tempfile.TemporaryDirectory(prefix="makoto-driver-")
-    atexit.register(work.cleanup)
-    driver = Path(work.name) / "driver"
-    host = Path(__file__).resolve().with_name("toolchain.sh")
-    subprocess.run(["sh", host, "--prepare", "snapshot", driver], check=True)
-    return driver
+def _kamotsu():
+    """Find the complete package tool: KAMOTSU when it is set, otherwise the checkout's own."""
+    named = os.environ.get("KAMOTSU")
+    default = HERE.parents[1] / "target/makoto/bin" / ("kamotsu.exe" if os.name == "nt" else "kamotsu")
+    tool = shutil.which(named or str(default))
+    if tool is None:
+        raise FileNotFoundError(f"cannot run the package tool {named or default}. Build it with "
+                                "`sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto` "
+                                "or set KAMOTSU.")
+    # It starts its helpers from libexec beside its own directory, so name
+    # the installed file and never a link or a copy.
+    return Path(tool).resolve()
 
 
-def _stage_observer(root, source, stage):
-    # Windows producers and the POSIX replay must see identical relative
-    # dependencies. Only copy known checkout sources into the private tree.
-    checkout = root.parents[1]
-    dependencies = {
-        root / "windows/bundle_zip": checkout / "libraries/flate2",
-        root / "windows/bundle_reader": checkout / "libraries/flate2",
-        root / "windows/review_policy": checkout / "libraries/toml_v1",
-        root / "windows/core_sources": root / "core_tree",
-    }
-    packages = [source]
-    if source in dependencies:
-        packages.append(dependencies[source])
-    for package in packages:
+def _build_environment():
+    # Hide Lean and every setting of the caller from the build. Saved
+    # evidence is only a candidate that the build replays. The Windows
+    # system libraries and C compiler still need the caller's variables.
+    if os.name == "nt":
+        return None
+    kept = ("HOME", "TMPDIR", "XDG_CACHE_HOME", "KAMOTSU_EVIDENCE_CACHE", "KAMOTSU_JOBS",
+            "KAMOTSU_WITNESS_CACHE_BYTES")
+    return {"PATH": "/usr/bin:/bin", **{name: os.environ[name] for name in kept if name in os.environ}}
+
+
+def _stage(source, stage):
+    """Copy a package and its path dependencies, keeping their relative places."""
+    checkout = HERE.parents[1]
+    pending, copied = [source], set()
+    while pending:
+        package = pending.pop()
+        if package in copied:
+            continue
+        copied.add(package)
         target = stage / package.relative_to(checkout)
         shutil.copytree(package / "src", target / "src")
-        shutil.copy2(package / "Kamotsu.toml", target)
+        manifest = target / "Kamotsu.toml"
+        shutil.copy2(package / "Kamotsu.toml", manifest)
+        # Read the copy, which cannot change before the build.
+        rows = tomllib.loads(manifest.read_text("utf-8")).get("dependencies", {}).values()
+        pending.extend((package / row["path"]).resolve() for row in rows
+                       if isinstance(row, dict) and "path" in row)
     return stage / source.relative_to(checkout)
 
 
 @lru_cache(maxsize=None)
 def _checker(package, *, binary=None):
     # Proof workers may need hundreds of bindings. Build once per process,
-    # from local checker sources only, outside both checkout and evidence.
+    # from a private copy of the checker sources, outside both checkout and
+    # evidence. The build also proves the package's own obligations.
     root = Path(__file__).resolve().parent
     if package == "image" and os.environ.get("MACHO_IMAGE"):
         return Path(os.environ["MACHO_IMAGE"]).resolve(strict=True)
@@ -60,31 +76,28 @@ def _checker(package, *, binary=None):
         if os.environ.get("S1_CLAIMS_DRIVER"):
             return Path(os.environ["S1_CLAIMS_DRIVER"]).resolve(strict=True)
         source = root.parent / "lean/audit/S1/claims"
-        binary = "s1_claims"
     elif package == "receipt_identity":
         source = root.parent / "lean/audit/NativeProof/receipt_identity"
     else:
         source = (root / package).resolve()
         if root not in source.parents:
             raise ValueError("expected a checker under formal/native")
-    name = source.name if binary is None else binary
-    if not name or name != Path(name).name or name in (".", ".."):
+    if binary is not None and (not binary or binary != Path(binary).name or binary in (".", "..")):
         raise ValueError("expected a package executable name")
     work = tempfile.TemporaryDirectory(prefix=source.name + "-")
     atexit.register(work.cleanup)
-    if os.name == "nt" or source.parent == root / "windows":
-        source = _stage_observer(root, source, Path(work.name))
-    if os.name == "nt":
-        # The bootstrap snapshot requires POSIX. Use the native Windows
-        # compiler already built for the producer's architecture.
-        subprocess.run([os.environ.get("KAMOTSU", "kamotsu"), "--package", source, "build"],
-                       check=True, stdout=subprocess.DEVNULL)
-        return source / "target" / "debug" / (name + ".exe")
-    output = Path(work.name) / name
+    stage = _stage(source, Path(work.name).resolve())
+    name = tomllib.loads((stage / "Kamotsu.toml").read_text("utf-8"))["package"]["name"]
+    if binary not in (None, name):
+        raise ValueError("expected a package executable name")
     # These executables consume observations. They do not qualify releases.
-    subprocess.run(["sh", root / "toolchain.sh", "--ordinary", _driver(), source, output],
-                   check=True, stdout=subprocess.DEVNULL)
-    return output
+    built = subprocess.run([_kamotsu(), "--package", stage, "build"], env=_build_environment(),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if built.returncode:
+        sys.stderr.write(built.stdout.decode(errors="replace"))
+        built.check_returncode()
+    output = stage / "target/debug" / (name + (".exe" if os.name == "nt" else ""))
+    return output.resolve(strict=True)
 
 
 def encoded(value):
@@ -903,13 +916,8 @@ def binding_controls():
     plan = json.loads(run_checker("binding_controls", ["plan"], [task]))
     with patch.object(subprocess, "run", wraps=subprocess.run) as build:
         exe = _checker.__wrapped__("windows/core_sources")
-    command = build.call_args.args[0]
-    if os.name == "nt":
-        stage = exe.parents[2]
-        staged_build = command[1:] == ["--package", stage, "build"]
-    else:
-        stage = exe.parent / "formal/native/windows/core_sources"
-        staged_build = command == ["sh", HERE / "toolchain.sh", "--ordinary", _driver(), stage, exe]
+    stage = exe.parents[2]
+    staged_build = build.call_args.args[0] == [_kamotsu(), "--package", stage, "build"]
     library = stage.parents[1] / "core_tree"
     staging = [stage.parent.name, stage.name, staged_build,
                (stage / "../../core_tree").samefile(library), library != HERE / "core_tree"]

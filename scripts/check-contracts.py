@@ -131,7 +131,7 @@ def measure(binary, base, candidates, releases):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
+    cli.add_argument("--kamotsu", type=Path, default=ROOT / "target/makoto/bin/kamotsu")
     cli.add_argument("--baseline", type=Path)
     cli.add_argument("--attempt", action="append", type=Path)
     cli.add_argument("--human-review-seconds", type=float)

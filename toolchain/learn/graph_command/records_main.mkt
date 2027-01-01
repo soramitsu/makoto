@@ -1,0 +1,93 @@
+// Show how a function that takes records with links is presented to the
+// numeric learners.
+//   records CORE MODULE::FUNCTION [FILE]
+// CORE has a checked program as canonical JSON. FILE has the rows of --inputs.
+// Prints the digest of the inputs, a line with the name and the range of each
+// feature, and for each row its features and the answer of the function.
+use cert_text::put;
+use cert_text::signed;
+use std::bytes::equal;
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let mut buffer = [0u8;4096];
+    let n = os_arg(i,&mut buffer);
+    let mut out: Vec<u8> = vec_new();
+    if n > 0 { put(&mut out,&buffer[0..n as usize]); }
+    out
+}
+
+fn fail(words: &[u8]) -> u8 uses io {
+    eprint_bytes(&words);
+    eprint_bytes(b"\n");
+    1
+}
+
+fn checked(path: &[u8]) -> Option<image::Image> uses alloc,env,fs {
+    let bytes = match std::fs::read(&path,67108864) { Ok(data) => data, Err(_code) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    let mut n = bytes.len();
+    while n > 0 && bytes[n-1] == 10 { n -= 1; }
+    image::decode(&s,ty,&bytes[0..n])
+}
+
+fn named(p: &image::Image, name: &[u8]) -> Option<usize> uses alloc {
+    for i in 0usize..image::len(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS)) {
+        let one = lstr_observe::name(&p,i);
+        if equal(&one,&name) { return Some(i); }
+    }
+    None
+}
+
+fn answers(p: &image::Image, fid: usize, r: &lgra_records::Records, out: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let mut cells: Vec<u64> = vec_new();
+    lgra_records::rows(&r,&mut cells);
+    let mut x = int_state::exec(&p);
+    let width = lgra_records::features(&r);
+    for i in 0usize..lgra_records::count(&r) {
+        for j in 0usize..width { signed(&mut out,cells[i*width+j] as% i64); put(&mut out,b" "); }
+        let v = match lgra_records::argument(&mut x.h,&p,&r,i) {
+            Some(value) => value,
+            None => { put(&mut problem,b"cannot build a record"); return false; },
+        };
+        let args = [v.t,v.d];
+        let ran = lstr_observe::call(&mut x,&p,fid,&args,&mut problem);
+        int_heap::release(&mut x.h,v);
+        if !ran { return false; }
+        if !lstr_observe::clean(&x) || int_heap::kind(x.returned) != int_heap::INT { put(&mut problem,b"the function failed"); return false; }
+        put(&mut out,b"-> ");
+        signed(&mut out,int_heap::small(x.returned) as i64);
+        put(&mut out,b"\n");
+    }
+    true
+}
+
+fn show(p: &image::Image, name: &[u8], path: &[u8]) -> u8 uses alloc,env,fs,io {
+    let mut problem: Vec<u8> = vec_new();
+    let fid = match named(&p,&name) { Some(i) => i, None => { return fail(b"unknown function"); }, };
+    if !lgra_records::accepts(&p,fid) { return fail(b"not a function of one shared recursive record"); }
+    let mut r = match lgra_records::load(&p,fid,&path,&mut problem) { Some(found) => found, None => { return fail(&problem); }, };
+    let mut out = cert_text::copy(&r.table.input_digest);
+    put(&mut out,b"\n");
+    for j in 0usize..lgra_records::features(&r) {
+        let feature = lgra_records::feature(&r,j);
+        put(&mut out,&feature);
+        put(&mut out,b" ");
+        signed(&mut out,lgra_records::low(&r,j));
+        put(&mut out,b" ");
+        signed(&mut out,lgra_records::high(&r,j));
+        put(&mut out,b"\n");
+    }
+    if !answers(&p,fid,&r,&mut out,&mut problem) { return fail(&problem); }
+    print_bytes(&out);
+    0
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let file = argument(1);
+    let name = argument(2);
+    let path = argument(3);
+    if name.len() == 0 { eprint_bytes(b"usage: records CORE MODULE::FUNCTION [FILE]\n"); return 2; }
+    let p = match checked(&file) { Some(made) => made, None => { return fail(b"cannot read the checked program"); }, };
+    show(&p,&name,&path)
+}

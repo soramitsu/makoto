@@ -1,0 +1,80 @@
+// What the teacher and the target of a guarded lookup must look like.
+//
+// Interface
+//   eligible(p, fid, problem)      fn(&[u32], u32) -> Option<usize>. False
+//                                  with the reason for another signature
+//   same_contract(p, a, b, problem)     both functions have the same requires
+//                                  and ensures clauses. The proved contract
+//                                  of the target covers the teacher then
+//
+// Whether they are public, total and pure is asked before.
+use cert_text::put;
+use core_ids::INTTY_U32;
+use core_ids::INTTY_USIZE;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::tag;
+use std::byte_index::compare;
+
+pub fn func(p: &Image, fid: usize) -> u64 { item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),fid) }
+
+fn parameter(p: &Image, f: u64, i: usize, mode: u64) -> u64 {
+    let one = item(&p,get(&p,f,core_ids::FUNC_PARAMS),i);
+    if get(&p,one,core_ids::PARAM_MODE) != mode { return 0; }
+    get(&p,item(&p,get(&p,f,core_ids::FUNC_LOCALS),get(&p,one,core_ids::PARAM_LOCAL) as usize),core_ids::LOCALDECL_TY)
+}
+
+fn is_lookup(p: &Image, f: u64) -> bool {
+    if len(&p,get(&p,f,core_ids::FUNC_PARAMS)) != 2 { return false; }
+    let keys = parameter(&p,f,0,core_ids::PARAMMODE_REF);
+    let wanted = parameter(&p,f,1,core_ids::PARAMMODE_VALUE);
+    let answer = get(&p,f,core_ids::FUNC_RET);
+    keys != 0 && wanted != 0 && tag(&p,keys) == core_ids::TY_SLICE && core_types::is_int(&p,core_types::ty_child(&p,keys),INTTY_U32)
+        && core_types::is_int(&p,wanted,INTTY_U32) && tag(&p,answer) == core_ids::TY_OPTION
+        && core_types::is_int(&p,core_types::ty_child(&p,answer),INTTY_USIZE)
+}
+
+pub fn eligible(p: &Image, fid: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    let f = func(&p,fid);
+    if is_lookup(&p,f) { return true; }
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_name(&p,get(&p,f,core_ids::FUNC_NAME),&mut name);
+    let words = cert_text::fill(b"ineligible signature for `{}`, expected fn(&[u32], u32) -> Option<usize>",&name,b"",b"");
+    put(&mut problem,&words);
+    false
+}
+
+// The clauses without the places where they were written.
+fn clauses(p: &Image, f: u64) -> Option<Vec<u8>> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Clause")?;
+    let fields = [core_ids::FUNC_REQUIRES,core_ids::FUNC_ENSURES];
+    let mut out = cert_text::copy(b"[");
+    for k in 0usize..2 {
+        let list = get(&p,f,fields[k]);
+        if k > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for i in 0usize..len(&p,list) {
+            if i > 0 { put(&mut out,b","); }
+            let one = image::encode(&s,ty,&p,item(&p,list,i))?;
+            put(&mut out,&one);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    std::json_filter::without_keys(&out,b"[\"span\"]")
+}
+
+fn equal_clauses(p: &Image, a: usize, b: usize) -> Option<bool> uses alloc {
+    let left = clauses(&p,func(&p,a))?;
+    let right = clauses(&p,func(&p,b))?;
+    Some(compare(&left,&right) == 0)
+}
+
+pub fn same_contract(p: &Image, a: usize, b: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if a == b || equal_clauses(&p,a,b) == Some(true) { return true; }
+    put(&mut problem,b"guarded lookup needs matching requires and ensures clauses");
+    false
+}

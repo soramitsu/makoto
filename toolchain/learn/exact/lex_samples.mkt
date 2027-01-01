@@ -1,0 +1,127 @@
+// Candidate contract examples for a fresh table target. Rank the training
+// rows by agreement, then total magnitude bits, then signed input values.
+use leval_table::Examples;
+use lex_observed::Fit;
+use models::Node;
+use models::Term;
+use search::Candidate;
+
+const SAMPLES: usize = 8;
+
+#[derive(Copy)]
+struct Rank { start: usize, mismatch: bool, bits: usize }
+
+fn number(c: &leval_cells::Cells, i: usize) -> BigInt {
+    leval_types::big(&c.text[leval_cells::start(&c,i)..leval_cells::end(&c,i)])
+}
+
+// A sample records what the model returns, even on an approximate fit.
+fn predict(fitted: &Fit, nodes: &[Node], terms: &[Term], choices: &[Candidate],
+           row: &mut [BigInt]) -> Option<()> {
+    let d = row.len()-choices.len();
+    for k in 0usize..choices.len() {
+        let choice = choices[k];
+        let raw = models::predict(&nodes,&terms,choice.root,&row[0..d])?;
+        let range = fitted.bounds[k];
+        row[d+k] = domain::clamp(&range,raw);
+    }
+    Some(())
+}
+
+fn before(a: Rank, b: Rank, rows: &[BigInt], width: usize) -> bool {
+    if a.mismatch != b.mismatch { return !a.mismatch; }
+    if a.bits != b.bits { return a.bits < b.bits; }
+    for j in 0usize..width {
+        let x = rows[a.start+j];
+        let y = rows[b.start+j];
+        if x != y { return x < y; }
+    }
+    false
+}
+
+fn seen(rows: &[BigInt], order: &[Rank], width: usize, value: BigInt) -> bool {
+    for i in 0usize..order.len() {
+        let rank = order[i];
+        let mut same = true;
+        for j in 0usize..width {
+            if rows[rank.start+j] != value { same = false; break; }
+        }
+        if same { return true; }
+    }
+    false
+}
+
+// Return the number of observed examples. The remaining rows, if any,
+// are derived probes. Both output vectors are in row-major order.
+pub fn gather(e: &Examples, fitted: &Fit, nodes: &[Node], terms: &[Term], choices: &[Candidate],
+              derive: bool, xs: &mut Vec<BigInt>, ys: &mut Vec<BigInt>) -> Option<usize> uses alloc {
+    let d = e.width;
+    let m = e.outputs;
+    if xs.len() != 0 || ys.len() != 0 || e.count == 0 || e.count > 65536
+        || d == 0 || d > leval_table::MAX_INPUTS || d != e.inputs.len()
+        || m == 0 || m > leval_table::MAX_OUTPUTS || m != choices.len() || m != fitted.bounds.len()
+        || fitted.train.len() == 0 || fitted.train.len() > e.count
+        || leval_cells::count(&e.rows) != d*e.count || leval_cells::count(&e.labels) != m*e.count {
+        return None;
+    }
+    // Reuse the first unused slot for the next trial. Inserting a better
+    // row moves only the ranks and frees the displaced row's slot.
+    let stride = d+m;
+    let capacity = SAMPLES+3;
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut order: Vec<Rank> = vec_new();
+    if !vec_try_reserve(&mut rows,capacity*stride) || !vec_try_reserve(&mut order,capacity) { return None; }
+    for i in 0usize..capacity {
+        vec_push(&mut order,Rank { start: i*stride, mismatch: false, bits: 0 });
+        for j in 0usize..stride { vec_push(&mut rows,0); }
+    }
+    let mut count = 0usize;
+    for i in 0usize..fitted.train.len() {
+        let id = fitted.train[i];
+        if id >= e.count { return None; }
+        let spare = order[count];
+        let at = spare.start;
+        for j in 0usize..d { rows[at+j] = number(&e.rows,id*d+j); }
+        predict(&fitted,&nodes,&terms,&choices,&mut rows[at..at+stride])?;
+        let mut mismatch = false;
+        for k in 0usize..m {
+            if rows[at+d+k] != number(&e.labels,id*m+k) { mismatch = true; break; }
+        }
+        let mut bits = 0usize;
+        for j in at..at+stride { bits += domain::bits(rows[j]); }
+        let trial = Rank { start: at, mismatch: mismatch, bits: bits };
+        let mut pos = count;
+        while pos > 0 && before(trial,order[pos-1],&rows,d) decreases pos {
+            order[pos] = order[pos-1];
+            pos -= 1;
+        }
+        order[pos] = trial;
+        if count < SAMPLES { count += 1; }
+    }
+    let observed = count;
+    if derive {
+        let values: [BigInt;3] = [0,1,-1];
+        for i in 0usize..values.len() {
+            let value = values[i];
+            if seen(&rows,&order[0..count],d,value) { continue; }
+            let mut fits = true;
+            for j in 0usize..d {
+                let axis = lex_observed::axis(e.inputs[j])?;
+                if !sampler::contains(&axis,value) { fits = false; break; }
+            }
+            if !fits { continue; }
+            let spare = order[count];
+            let at = spare.start;
+            for j in 0usize..d { rows[at+j] = value; }
+            predict(&fitted,&nodes,&terms,&choices,&mut rows[at..at+stride])?;
+            count += 1;
+        }
+    }
+    if !vec_try_reserve(&mut xs,count*d) || !vec_try_reserve(&mut ys,count*m) { return None; }
+    for i in 0usize..count {
+        let rank = order[i];
+        for j in 0usize..d { vec_push(&mut xs,rows[rank.start+j]); }
+        for k in 0usize..m { vec_push(&mut ys,rows[rank.start+d+k]); }
+    }
+    Some(observed)
+}

@@ -1,0 +1,138 @@
+// A checked function that answers rows of unsigned columns.
+//
+// Interface
+//   start(p, id, problem) -> Option<Teacher>
+//   query(p, t, row) -> Option<u64>      one call from an empty state. After
+//                        None the reason is in `t.problem`
+//   stop(t, words)       the reason of a learner that asks this teacher
+//   compared(p, t, row, orders) -> Option<u64>
+//                        the same, with how the operands of the integer
+//                        comparisons == and != were ordered that were reached
+//
+// Contracts are not checked, because the caller has proved them.
+use cert_text::put;
+use image::Image;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::Heap;
+use int_heap::V;
+use int_state::Exec;
+
+// A type and 32 levels below it.
+const LEVELS: usize = 33;
+
+pub struct Teacher {
+    x: Exec, id: usize, word: u64,
+    // The steps of all calls.
+    pub steps: u64,
+    pub problem: Vec<u8>
+}
+
+pub fn start(p: &Image, id: usize, problem: &mut Vec<u8>) -> Option<Teacher> uses alloc {
+    if !int_admit::admitted(&p,&mut problem) { return None; }
+    let mut x = int_state::exec(&p);
+    x.check = false;
+    let t = Teacher { x: x, id: id, word: payload(&p,lmin_shape::output(&p,id)), steps: 0, problem: vec_new() };
+    Some(t)
+}
+
+// How many columns a type has.
+fn columns(p: &Image, ty: u64, left: usize) -> usize decreases left {
+    if left == 0 { return 0; }
+    let k = tag(&p,ty);
+    if k == core_ids::TY_ARRAY { return (core_types::ty_ordinal(&p,ty) as usize)*columns(&p,core_types::ty_child(&p,ty),left-1); }
+    if k == core_ids::TY_OPTION { return 1+columns(&p,core_types::ty_child(&p,ty),left-1); }
+    if k != core_ids::TY_STRUCT { return 1; }
+    let list = int_types::struct_fields(&p,payload(&p,ty));
+    let mut n = 0usize;
+    for i in 0usize..len(&p,list) { n += columns(&p,int_types::field_type(&p,list,i),left-1); }
+    n
+}
+
+fn value(h: &mut Heap, p: &Image, ty: u64, row: &[u64], at: &mut usize, left: usize) -> V uses alloc decreases left {
+    assert left > 0;
+    let k = tag(&p,ty);
+    if k == core_ids::TY_BOOL || k == core_ids::TY_INT {
+        let word = row[at];
+        at += 1;
+        if k == core_ids::TY_BOOL { return int_heap::boolean(word != 0); }
+        return int_heap::number(payload(&p,ty),word);
+    }
+    if k == core_ids::TY_OPTION {
+        let there = row[at] != 0;
+        at += 1;
+        let inner = core_types::ty_child(&p,ty);
+        if !there { at += columns(&p,inner,left-1); return int_heap::plain(int_heap::NONE); }
+        let v = value(&mut h,&p,inner,&row,&mut at,left-1);
+        return int_heap::wrap_one(&mut h,int_heap::SOME,v);
+    }
+    let fixed = k == core_ids::TY_ARRAY;
+    let id = payload(&p,ty);
+    let list = if fixed { 0u64 } else { int_types::struct_fields(&p,id) };
+    let n = if fixed { core_types::ty_ordinal(&p,ty) as usize } else { len(&p,list) };
+    let d = int_heap::block(&mut h,2*n,n as u64);
+    // A block can still hold old cells.
+    for i in 0usize..n { int_heap::set(&mut h,d,i,V { t: 0, d: 0 }); }
+    for i in 0usize..n {
+        let inner = if fixed { core_types::ty_child(&p,ty) } else { int_types::field_type(&p,list,i) };
+        let v = value(&mut h,&p,inner,&row,&mut at,left-1);
+        int_heap::set(&mut h,d,i,v);
+    }
+    if fixed { return V { t: int_heap::ARRAY, d: d }; }
+    V { t: int_heap::STRUCT | (id << 32), d: d }
+}
+
+/// Only the first reason is kept.
+pub fn stop(t: &mut Teacher, words: &[u8]) uses alloc { if t.problem.len() == 0 { put(&mut t.problem,&words); } }
+
+fn failed(t: &mut Teacher, words: &[u8]) -> Option<u64> uses alloc { put(&mut t.problem,&words); None }
+
+fn number(t: &mut Teacher) -> Option<u64> uses alloc {
+    if !int_run::contracts_ok(&t.x) || t.x.undecided.len() != 0 || t.x.conformance.len() != 0 || t.x.dropped != 0 {
+        return failed(&mut t,b"wide record learning requires clean interpreter runs");
+    }
+    if t.x.stop != int_state::RUNNING || !int_heap::is_int(t.x.returned) {
+        return failed(&mut t,b"wide record evaluation did not return an integer");
+    }
+    let v = t.x.returned;
+    if int_heap::int_type(v) != t.word || !int_heap::contains(&t.x.h,t.word,v) {
+        return failed(&mut t,b"wide record result disagrees with its declared type");
+    }
+    int_heap::to_word(v)
+}
+
+pub fn query(p: &Image, t: &mut Teacher, row: &[u64]) -> Option<u64> uses alloc,io {
+    int_state::reset(&mut t.x);
+    let mut args: Vec<u64> = vec_new();
+    let none: [u64; 0] = [];
+    let mut at = 0usize;
+    for i in 0usize..lmin_shape::arity(&p,t.id) {
+        let v = value(&mut t.x.h,&p,lmin_shape::parameter(&p,t.id,i),&row,&mut at,LEVELS);
+        core_types::append(&mut args,v.t);
+        core_types::append(&mut args,v.d);
+    }
+    let frame = int_run::prepare(&mut t.x,&p,t.id as u64,&args,&none,&mut t.problem);
+    let mut k = 0usize;
+    while k < args.len() {
+        let v = V { t: args[k], d: args[k+1] };
+        int_heap::release(&mut t.x.h,v);
+        k += 2;
+    }
+    if frame == 0 { return None; }
+    let _ended = int_run::call(&mut t.x,&p,frame,false);
+    if t.x.stop == int_state::INTERNAL {
+        let why = cert_text::fill(b"internal interpreter error: {}",&t.x.stop_text,b"",b"");
+        return failed(&mut t,&why);
+    }
+    t.steps += t.x.steps;
+    number(&mut t)
+}
+
+pub fn compared(p: &Image, t: &mut Teacher, row: &[u64], orders: &mut Vec<u64>) -> Option<u64> uses alloc,io {
+    t.x.comparing = true;
+    let y = query(&p,&mut t,&row);
+    t.x.comparing = false;
+    for i in 0usize..t.x.orders.len() { core_types::append(&mut orders,t.x.orders[i]); }
+    y
+}

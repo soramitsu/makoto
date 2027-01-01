@@ -49,15 +49,12 @@ setup_slices() {
     work=$(CDPATH='' cd "$work" && pwd -P)
     trap 'rm -r "$work"' EXIT
     trap 'exit 1' HUP INT TERM
-    if [[ -z $compiler ]]; then
-        compiler=$(cargo_binary bin build --release --locked --offline -p kamotsu --bin kamotsu)
-    fi
+    compiler=$(select_compiler "$compiler")
     frozen "$compiler" kamotsu
     if [[ $kind == field ]]; then
-        if [[ -z $harness ]]; then
-            harness=$(cargo_binary lib test --release --locked --offline -p kamotsu --lib --no-run)
-        fi
-        frozen "$harness" test-harness
+        select_observer "$harness"
+        frozen "$PROOF_OBSERVE" observer
+        PROOF_OBSERVE=$work/observer
         library=$s1/nested_loan
         definitions=$library/Definitions.lean.inc
         pins=$library/observer/pins.json
@@ -120,7 +117,7 @@ native_slice() (
     cd "$1"
     shift
     env -i PATH="$work/empty" HOME="$work" ELAN_HOME="$work/absent" KAMOTSU_EVIDENCE_CACHE=off \
-        KAMOTSU_JOBS=1 "$work/kamotsu" "$@"
+        KAMOTSU_JOBS=1 "$work/installation/bin/kamotsu" "$@"
 )
 
 verify_slice() {

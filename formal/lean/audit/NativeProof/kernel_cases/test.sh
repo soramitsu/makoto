@@ -21,14 +21,14 @@ printf '{}\n' > "$work/frame"
 printf '%s\n' '{"add_at":3,"add_product":7,"greater":9,"contradiction":11}' > "$work/ids.json"
 cp "$here/fixture/response.jsonl" "$work/report"
 "$KERNEL_CASES" render "$work" "$here" > "$work/count"
-[[ $(cat "$work/count") == 47 ]]
+[[ $(cat "$work/count") == 47 ]] || exit 1
 (cd "$work" && shasum -a 256 -c "$here/fixture/expected.sha256")
 refuse() {
     if "$KERNEL_CASES" "$@" > "$work/out" 2> "$work/err"; then
         echo 'Accepted invalid matrix or observation' >&2
         exit 1
     fi
-    [[ ! -s $work/out ]]
+    [[ ! -s $work/out ]] || exit 1
     grep -q 'Invalid kernel invocation' "$work/err"
 }
 printf '%s' '-123456789012345678901234567890' >"$work/integer"
@@ -39,7 +39,7 @@ for token in '' '+3' '-0' '0x21' '00' ' 1' '3_4'; do
     refuse integer "$work/bad"
 done
 printf '%s' '[".invoke [1, 2]", "α", "3"]' >"$work/terms"
-[[ $("$KERNEL_CASES" array "$work/terms") = '[.invoke [1, 2], α, 3]' ]]
+[[ $("$KERNEL_CASES" array "$work/terms") = '[.invoke [1, 2], α, 3]' ]] || exit 1
 printf '%s' '["1",2]' >"$work/bad"
 refuse array "$work/bad"
 for matrix in '{"rows":[],"weights":[]}' '{"rows":[[]],"weights":[0]}' \
@@ -58,6 +58,6 @@ cp "$work"/{cases,frame,Matched.lean,ids.json} "$work/edited/"
 for edit in '$d' '1p' '1s/true/1/' '1s/"steps":9/"steps":-1/' '1s/4294967295/false/'; do
     sed "$edit" "$work/report" > "$work/edited/report"
     refuse render "$work/edited" "$here"
-    [[ ! -e $work/edited/captured.json ]]
+    [[ ! -e $work/edited/captured.json ]] || exit 1
 done
 echo 'Matched 47 kernel cases and refused ten invalid matrices and five malformed response streams.'

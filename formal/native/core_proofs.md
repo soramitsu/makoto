@@ -33,7 +33,7 @@ Entries marked `lean-kernel` use ordinary Lean proof terms. The axiom audit perm
 
 The [frame generator](frame_obligations/src/main.mkt) prepares the Lean module and axiom audit. For a slice copy it also decodes the guarded or unguarded distance test and returns the register operations and branch destination to the symbolic interpreter. The host loads any required SliceDistance module, runs Lean and leanchecker, and submits the exact DIMACS and LRAT files for independent replay.
 
-Run `python3 -B formal/native/core_binding.py --controls` with `KAMOTSU` set to the checkout compiler. The [binding controls](binding_controls/src/main.mkt) compare the production adapters’ replies to 26 captured outcomes, including changed callees, contract indices and spans. They also check the staged Core dependency and five invalid build requests.
+Build the checkout compiler with `sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto` and run `python3 -B formal/native/core_binding.py --controls`. Set `KAMOTSU` to use the same program from another place. The [binding controls](binding_controls/src/main.mkt) compare the production adapters’ replies to 27 captured outcomes, including changed callees, contract indices and spans. They also check the staged Core dependency and five invalid build requests.
 
 The replay command regenerates the proof goals from the current Core and linked bytes. For each reflected bit-vector proof it also regenerates the DIMACS input, checks equality with the retained input and verifies the retained LRAT refutation without running a SAT search. It re-elaborates the Lean files and checks the resulting objects. A different image, Core, obligation or proof is rejected. Use `--only module::function` for a focused run.
 

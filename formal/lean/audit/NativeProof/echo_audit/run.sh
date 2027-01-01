@@ -14,7 +14,7 @@ usage() {
     if [[ $mode == core ]]; then
         printf ' [--observer FILE] [--ofuda FILE --executable FILE]'
     else
-        printf ' --observer FILE --ofuda FILE [--lean]'
+        printf ' [--observer FILE] --ofuda FILE [--lean]'
     fi
     printf ' [--lean-path DIR] [--lean-bin DIR]\n'
 }
@@ -47,9 +47,9 @@ while (( $# )); do
     esac
     shift
 done
-[[ -d $package ]] || invalid
+[[ -d $package && ( -z $observer || -x $observer ) ]] || invalid
 if [[ $mode == delivery ]]; then
-    [[ -x $observer && -f $archive ]] || invalid
+    [[ -f $archive ]] || invalid
 elif [[ -n $executable || -n $archive ]]; then
     [[ -x $executable && -f $archive ]] || invalid
 fi
@@ -71,6 +71,7 @@ check_lean() {
     fi
 }
 
+# --observer names a program that prints the canonical Core of a package.
 if [[ -n $observer ]]; then
     "$observer" "$package" > "$work/core.json"
 else

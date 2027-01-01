@@ -1,0 +1,252 @@
+// List every place of the Core schema that can hold a statement or a proof
+// step, at any depth. A new place would not change the text of a declaration
+// that the inventory already pins, so the list is made from all rows. Each
+// place must also be named by the module that collects the assumptions.
+use std::byte_fields::contains_identifier;
+use std::byte_fields::line;
+use std::byte_fields::split_words;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json_string::decode;
+use std::source_text::replace_unique;
+use std::template::render_two;
+
+pub fn strings(s: &[u8], array: usize) -> Option<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..129 {
+        let p = item(&s,array,i);
+        if p >= s.len() {
+            if out.len() == 0 { return None; }
+            return Some(out);
+        }
+        let stop = end(&s,p);
+        if stop <= p || stop > s.len() { return None; }
+        let text = decode(&s[p..stop])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,text);
+    }
+    None
+}
+
+fn member(list: &[Vec<u8>], name: &[u8]) -> bool {
+    for i in 0usize..list.len() { if equal(&list[i],&name) { return true; } }
+    false
+}
+
+fn add(list: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut list,1);
+    if !room { return None; }
+    let own = copy(&name)?;
+    vec_push(&mut list,own);
+    Some(())
+}
+
+// The names and the fields of all records, choices and tuples, in turn.
+fn rows(text: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mark = b"(&mut s,b\"";
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let at = find(&text,&mark,p);
+        if at >= text.len() { break; }
+        if at < p || at < 6 { return None; }
+        let form = copy(&text[at-6..at])?;
+        if !equal(&form,b"record") && !equal(&form,b"choice") && !equal(&form[1..6],b"tuple") { return None; }
+        let start = at+mark.len();
+        let quote = find(&text,b"\",b\"",start);
+        if quote <= start || quote >= text.len() || text.len()-quote < 4 { return None; }
+        let stop = find(&text,b"\");",quote+4);
+        if stop <= quote+4 || stop >= text.len() { return None; }
+        add(&mut out,&text[start..quote])?;
+        add(&mut out,&text[quote+4..stop])?;
+        p = stop;
+    }
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+// The type of a field without the marks for optional, list and omitted ones.
+fn bare(word: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let colon = find(&word,b":",0);
+    let mut p = if colon < word.len() { colon+1 } else { 0 };
+    while p < word.len() && (word[p] == 126 || word[p] == 63 || word[p] == 42)
+        decreases word.len()-p
+    {
+        p += 1;
+    }
+    if p >= word.len() { return None; }
+    copy(&word[p..word.len()])
+}
+
+fn upper(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..name.len() {
+        let c = name[i];
+        if 97 <= c && c <= 122 { let one = [c-32]; put(&mut out,&one); } else { put(&mut out,&name[i..i+1]); }
+    }
+    finish(out)
+}
+
+// Whether one of the types is held.
+fn some_held(held: &[Vec<u8>], words: &[Vec<u8>]) -> Option<bool> uses alloc {
+    let mut some = false;
+    for j in 0usize..words.len() {
+        let ty = bare(&words[j])?;
+        if member(&held,&ty) { some = true; }
+    }
+    Some(some)
+}
+
+// Hold each row that has a field of a held type.
+fn extend(all: &[Vec<u8>], held: &mut Vec<Vec<u8>>) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    while i < all.len()
+        decreases all.len()-i
+    {
+        if all.len()-i < 2 { break; }
+        if !member(&held,&all[i]) {
+            let words = split_words(&all[i+1])?;
+            let some = some_held(&held,&words)?;
+            if some { add(&mut held,&all[i])?; }
+        }
+        i += 2;
+    }
+    Some(())
+}
+
+// The fields of one row that have a held type.
+fn add_places(name: &[u8], words: &[Vec<u8>], held: &[Vec<u8>], out: &mut Vec<Vec<u8>>) -> Option<()> uses alloc {
+    for j in 0usize..words.len() {
+        let word = copy(&words[j])?;
+        let ty = bare(&word)?;
+        if !member(&held,&ty) { continue; }
+        let colon = find(&word,b":",0);
+        if colon >= word.len() { return None; }
+        let place = render_two(b"@0@.@1@",&name,&word[0..colon])?;
+        if !member(&out,&place) { add(&mut out,&place)?; }
+    }
+    Some(())
+}
+
+fn all_places(all: &[Vec<u8>], held: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut i = 0usize;
+    while i < all.len()
+        decreases all.len()-i
+    {
+        if all.len()-i < 2 { break; }
+        let words = split_words(&all[i+1])?;
+        add_places(&all[i],&words,&held,&mut out)?;
+        i += 2;
+    }
+    Some(out)
+}
+
+pub fn places(text: &[u8], roots: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if text.len() == 0 { return None; }
+    let all = rows(&text)?;
+    let mut held = split_words(&roots)?;
+    if held.len() == 0 { return None; }
+    let mut before = 0usize;
+    for round in 0usize..all.len() {
+        if held.len() == before { break; }
+        before = held.len();
+        extend(&all,&mut held)?;
+    }
+    all_places(&all,&held)
+}
+
+// The text of a module without the lines that only import names.
+fn body(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let row = line(&text,p)?;
+        if !starts_with(&text[row.start..row.end],b"use ") {
+            put(&mut out,&text[row.start..row.end]);
+            put(&mut out,b"\n");
+        }
+        p = row.next;
+    }
+    finish(out)
+}
+
+// Every place found has to be wanted, and the reader has to name it.
+fn named(found: &[Vec<u8>], wanted: &[Vec<u8>], reader: &[u8]) -> Option<()> uses alloc {
+    if found.len() != wanted.len() { return None; }
+    for i in 0usize..found.len() {
+        if !member(&wanted,&found[i]) { return None; }
+        let place = copy(&found[i])?;
+        let dot = find(&place,b".",0);
+        if dot >= place.len() { return None; }
+        let left = upper(&place[0..dot])?;
+        let right = upper(&place[dot+1..place.len()])?;
+        let constant = render_two(b"@0@_@1@",&left,&right)?;
+        if !contains_identifier(&reader,&constant) { return None; }
+    }
+    Some(())
+}
+
+fn reviewed(text: &[u8], roots: &[u8], wanted: &[Vec<u8>], reader: &[u8]) -> Option<()> uses alloc {
+    let found = places(&text,&roots)?;
+    named(&found,&wanted,&reader)
+}
+
+fn admits(text: &[u8], roots: &[u8], wanted: &[Vec<u8>], reader: &[u8]) -> bool uses alloc {
+    match reviewed(&text,&roots,&wanted,&reader) { Some(_) => true, None => false, }
+}
+
+fn only(list: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    if list.len() != 1 { return None; }
+    copy(&list[0])
+}
+
+fn joined(text: &[u8], paths: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..paths.len() {
+        let part = items::module(&text,&paths[i])?;
+        put(&mut out,&part);
+    }
+    finish(out)
+}
+
+pub fn carriers(s: &[u8], text: &[u8]) -> Option<usize> {
+    let own = field(&s,0,b"carriers");
+    let paths = strings(&s,field(&s,own,b"schemas"))?;
+    let names = strings(&s,field(&s,own,b"reader"))?;
+    let name = only(&names)?;
+    let list = strings(&s,field(&s,own,b"roots"))?;
+    let roots = only(&list)?;
+    let wanted = strings(&s,field(&s,own,b"places"))?;
+    let schemas = joined(&text,&paths)?;
+    let whole = items::module(&text,&name)?;
+    let reader = body(&whole)?;
+    reviewed(&schemas,&roots,&wanted,&reader)?;
+    // Each added place must be refused.
+    let extra = field(&s,own,b"refusals");
+    for i in 0usize..129 {
+        let row = item(&s,extra,i);
+        if row >= s.len() {
+            if i == 0 { return None; }
+            return Some(i);
+        }
+        let edit = strings(&s,row)?;
+        if edit.len() != 2 { return None; }
+        let changed = replace_unique(&schemas,&edit[0],&edit[1])?;
+        if admits(&changed,&roots,&wanted,&reader) { return None; }
+    }
+    None
+}

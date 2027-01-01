@@ -1,0 +1,145 @@
+// Test a fresh library with the normal proof-coverage command in between
+// the two invocations. No output is a publishable or verified package.
+use lex_probe::Proposal;
+
+fn source(d: &mut cert_value::Doc, files: usize, path: &[u8], role: &[u8], bytes: &[u8]) uses alloc {
+    let record = cert_value::table(&mut d);
+    let digest = cert_digest::of(b"source",&bytes);
+    cert_value::put_text(&mut d,record,b"digest",&digest);
+    cert_value::put_text(&mut d,record,b"path",&path);
+    cert_value::put_text(&mut d,record,b"role",&role);
+    cert_value::push(&mut d,files,record);
+}
+
+// Independently pin the three files of the test package in path order.
+// In the driver this digest comes from the loaded package's checked tree.
+fn implementation(d: &mut cert_value::Doc, files: usize, path: &[u8], draft: &lex_columns::Draft) uses alloc {
+    source(&mut d,files,&path,b"module",&draft.code);
+}
+
+fn identity(proposed: &Proposal, module: &[u8]) -> Vec<u8> uses alloc {
+    let manifest = cert_text::fill(b"[package]\nname = \"learned\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[toolchain]\nmakoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"\n\n[library]\nmodules = [\"{}\"]\n",&module,b"",b"");
+    let code = cert_text::fill(b"src/{}.mkt",&module,b"",b"");
+    let interface = cert_text::fill(b"src/{}.spec.mkt",&module,b"",b"");
+    let all = lex_probe::all(&proposed);
+    let mut d = cert_value::new();
+    let files = cert_value::array(&mut d);
+    source(&mut d,files,b"Kamotsu.toml",b"manifest",&manifest);
+    implementation(&mut d,files,&code,&proposed.draft);
+    source(&mut d,files,&interface,b"spec",&all);
+    let bytes = cert_value::canonical(&d,files);
+    cert_digest::of(b"source-tree",&bytes)
+}
+
+fn show(draft: &lex_columns::Draft, interface: &[u8]) uses io {
+    print_bytes(&draft.code);
+    print_bytes(b"// declaration\n");
+    print_bytes(&interface);
+}
+
+fn choose(proposed: &Proposal, target: &[u8], path: &[u8], problem: &mut Vec<u8>)
+        -> Option<()> uses alloc,env,fs,io {
+    let words = leval_file::read(&path,b"coverage",&mut problem);
+    if problem.len() != 0 { return None; }
+    let mut d = cert_value::new();
+    let root = cert_json::parse(&words,&mut d,&mut problem);
+    if root == cert_value::NONE { return None; }
+    let sep = std::bytes::find(&target,b"::",0);
+    let tree = identity(&proposed,&target[0..sep]);
+    let chosen = lex_probe::choose(&proposed,&target,b"learned",&tree,b"makoto-linear/4",
+                                   &d,root,1,1,&mut problem)?;
+    let interface = lex_probe::selected(&proposed,&chosen);
+    let mut account = cert_value::new();
+    let table = cert_value::table(&mut account);
+    lex_select::report(&mut account,table,&chosen,cert_text::entries(&proposed.lines));
+    let report = cert_value::canonical(&account,table);
+    show(&proposed.draft,&interface);
+    print_bytes(b"// selection\n");
+    print_bytes(&report);
+    print_bytes(b"\n");
+    Some(())
+}
+
+// Reproduce the large-coefficient case with no small observed input.
+fn wide_rows() -> Option<()> uses alloc,io {
+    let bias = (1BigInt << 300) + 7;
+    print_bytes(b"[");
+    for i in 0usize..12 {
+        let n = i as BigInt;
+        let x = (1BigInt << 80)*(n*n-9)+n;
+        let input = lex_formula::literal(x,b"")?;
+        let a = lex_formula::literal(x+bias,b"")?;
+        let b = lex_formula::literal(3*x-bias,b"")?;
+        let row = cert_text::fill(b"{\"input\":\"{}\",\"output\":[\"{}\",\"{}\"]}",&input,&a,&b);
+        if i != 0 { print_bytes(b","); }
+        print_bytes(&row);
+    }
+    print_bytes(b"]\n");
+    Some(())
+}
+
+fn checked_image(path: &[u8], problem: &mut Vec<u8>) -> Option<image::Image> uses alloc,env,fs {
+    let core = leval_file::read(&path,b"Core",&mut problem);
+    if problem.len() != 0 { return None; }
+    let schema = image::schema()?;
+    let program = wire::named(&schema,b"Program")?;
+    let p = image::decode(&schema,program,&core)?;
+    if !int_admit::admitted(&p,&mut problem) { return None; }
+    Some(p)
+}
+
+fn generate(problem: &mut Vec<u8>) -> Option<()> uses alloc,env,fs,io {
+    let mut args = cert_text::list();
+    let mut arg = [0u8;4096];
+    let mut report: Vec<u8> = vec_new();
+    let mut begin = 1usize;
+    if os_arg(1,&mut arg) == 11 && std::bytes::equal(&arg[0..11],b"--wide-rows") { return wide_rows(); }
+    let verify = os_arg(1,&mut arg) == 13 && std::bytes::equal(&arg[0..13],b"--verify-core");
+    if verify || (os_arg(1,&mut arg) == 6 && std::bytes::equal(&arg[0..6],b"--pick")) {
+        let n = os_arg(2,&mut arg);
+        if n <= 0 { return None; }
+        cert_text::put(&mut report,&arg[0..n as usize]);
+        begin = 3;
+    }
+    for i in begin..32 {
+        let n = os_arg(i,&mut arg);
+        if n == -2 { break; }
+        if n < 0 || i == 31 { return None; }
+        cert_text::push(&mut args,&arg[0..n as usize]);
+    }
+    let request = lex_request::parse(&args,&mut problem)?;
+    if request.examples.len() == 0 { return None; }
+    let table = leval_table::read(&request.examples,&mut problem);
+    if problem.len() != 0 { return None; }
+    let e = leval_table::decode(&table,&mut problem);
+    if problem.len() != 0 { return None; }
+    let declared: Vec<u64> = vec_new();
+    let mut winners: Vec<search::Candidate> = vec_new();
+    let mut policy = options::defaults();
+    policy.family = request.family;
+    policy.accurate = request.accurate;
+    policy.max_error = request.max_error;
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let fitted = lex_observed::settle(&e,&declared,&policy,&mut nodes,&mut terms,&mut winners,&mut problem)?;
+    if verify {
+        let p = checked_image(&report,&mut problem)?;
+        if !lex_verify::run(&p,&request.target,&e,&fitted,&nodes,&terms,&winners,&mut problem) { return None; }
+        return Some(());
+    }
+    let pos = std::bytes::find(&request.target,b"::",0)+2;
+    let proposed = lex_probe::propose(&request.target[pos..request.target.len()],&e,&fitted,&nodes,&terms,&winners)?;
+    if report.len() != 0 { return choose(&proposed,&request.target,&report,&mut problem); }
+    let interface = lex_probe::all(&proposed);
+    show(&proposed.draft,&interface);
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut problem: Vec<u8> = vec_new();
+    if generate(&mut problem) == Some(()) { return 0; }
+    if problem.len() == 0 { eprint_bytes(b"could not generate the model"); }
+    eprint_bytes(&problem);
+    eprint_bytes(b"\n");
+    1
+}

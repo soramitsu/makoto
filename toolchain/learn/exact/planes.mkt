@@ -1,0 +1,252 @@
+use models::Node;
+use models::Term;
+// Select local affine fits and cover as many observations as possible.
+// Plane proposals only affect the returned tree if they explain more
+// observations than the number of coefficients that define them.
+use options::Config;
+
+const MAX_SEEDS: usize = 128;
+const MAX_PLANES: usize = 12;
+
+// A flag selects exactly two distinct coordinate values. A constant
+// column is not a flag, even in a rank-deficient neighborhood.
+fn selectors(rows: &[BigInt], d: usize) -> u64 {
+    let mut mask = 0u64;
+    for j in 0usize..d {
+        let first = rows[j];
+        let mut second = first;
+        for i in 1usize..rows.len()/d {
+            let x = rows[i*d+j];
+            if x == first || x == second { continue; }
+            if second != first { second = first; break; }
+            second = x;
+        }
+        if first != second { mask = mask | (1u64 << (j as u32)); }
+    }
+    mask
+}
+
+fn neighbors(rows: &[BigInt], d: usize, seed: usize, binary: u64,
+             near: &mut [usize], distance: &mut [BigInt], same: &mut [usize]) -> usize {
+    for i in 0usize..near.len() {
+        near[i] = i;
+        let mut far = 0BigInt;
+        for j in 0usize..d {
+            let delta = domain::abs(rows[i*d+j]-rows[seed*d+j]);
+            if delta > far { far = delta; }
+        }
+        distance[i] = far;
+    }
+    cuts::sort(&distance,&mut near);
+    if binary == 0 { return 0; }
+    let mut n = 0usize;
+    for pos in 0usize..near.len() {
+        let i = near[pos];
+        let mut selected = true;
+        for j in 0usize..d {
+            if (binary & (1u64 << (j as u32))) != 0 && rows[i*d+j] != rows[seed*d+j] {
+                selected = false;
+                break;
+            }
+        }
+        if selected {
+            same[n] = i;
+            n += 1;
+            if n == 4*d+8 { break; }
+        }
+    }
+    n
+}
+
+// Interpolate the nearest independent rows, in distance order. It is
+// intentional that a fixed selector drops out of the local design.
+fn local_fit(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], d: usize, labels: &[BigInt],
+             powers: &[u64], near: &[usize]) -> Option<usize> uses alloc {
+    let cap = 4*d+8;
+    let n = if near.len() < cap { near.len() } else { cap };
+    let mut matrix: Vec<BigInt> = vec_new();
+    let mut answers: Vec<BigInt> = vec_new();
+    let mut ids = [0u64;72];
+    if !vec_try_reserve(&mut matrix,n*(d+1)) || !vec_try_reserve(&mut answers,n) { return None; }
+    for i in 0usize..n {
+        let r = near[i];
+        ids[i] = i as u64;
+        vec_push(&mut answers,labels[r]);
+        vec_push(&mut matrix,1);
+        for j in 0usize..d { vec_push(&mut matrix,rows[r*d+j]); }
+    }
+    let chosen = basis::independent(&matrix,&ids[0..n],d+1)?;
+    let mut coeff: Vec<BigInt> = vec_new();
+    let den = basis::interpolate(&matrix,&answers,&chosen,&mut coeff)?;
+    models::leaf(&mut nodes,&mut terms,&powers,&coeff,den)
+}
+
+fn bit(i: usize) -> u64 { 1u64 << ((i%64) as u32) }
+
+// Store one bit per observed row, in blocks of 64. These exact matches
+// also supply the per-row plane masks for the eventual tree.
+fn remember(nodes: &[Node], terms: &[Term], id: usize, rows: &[BigInt], d: usize, labels: &[BigInt],
+            config: &Config, found: &mut Vec<usize>, masks: &mut Vec<u64>,
+            scratch: &mut [u64]) -> Option<()> uses alloc {
+    for k in 0usize..found.len() {
+        if models::same(&nodes,&terms,id,found[k]) { return Some(()); }
+    }
+    let node = nodes[id];
+    let needed = node.end-node.start+1;
+    if labels.len() <= needed { return Some(()); }
+    for j in 0usize..scratch.len() { scratch[j] = 0; }
+    let mut count = 0usize;
+    for i in 0usize..labels.len() {
+        let value = models::predict(&nodes,&terms,id,&rows[i*d..(i+1)*d])?;
+        if domain::abs(domain::clamp(&config.range,value)-labels[i]) <= config.max_error {
+            scratch[i/64] = scratch[i/64] | bit(i);
+            count += 1;
+        }
+    }
+    if count <= needed { return Some(()); }
+    if !vec_try_reserve(&mut found,1) || !vec_try_reserve(&mut masks,scratch.len()) { return None; }
+    vec_push(&mut found,id);
+    for j in 0usize..scratch.len() { vec_push(&mut masks,scratch[j]); }
+    Some(())
+}
+
+fn candidates(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], d: usize, labels: &[BigInt],
+              config: &Config, found: &mut Vec<usize>, masks: &mut Vec<u64>) -> Option<()> uses alloc {
+    let powers = features::terms(d,1)?;
+    let n = labels.len();
+    let seeds = if n < MAX_SEEDS { n } else { MAX_SEEDS };
+    let words = (n-1)/64+1;
+    let binary = selectors(&rows,d);
+    let mut near: Vec<usize> = vec_new();
+    let mut distance: Vec<BigInt> = vec_new();
+    let mut scratch: Vec<u64> = vec_new();
+    let mut same = [0usize;72];
+    if !vec_try_reserve(&mut near,n) || !vec_try_reserve(&mut distance,n)
+        || !vec_try_reserve(&mut scratch,words) { return None; }
+    for i in 0usize..n { vec_push(&mut near,i); vec_push(&mut distance,0); }
+    for j in 0usize..words { vec_push(&mut scratch,0); }
+    for k in 0usize..seeds {
+        let seed = k*(n/seeds)+k*(n%seeds)/seeds;
+        let keep = neighbors(&rows,d,seed,binary,&mut near,&mut distance,&mut same);
+        let general = local_fit(&mut nodes,&mut terms,&rows,d,&labels,&powers,&near);
+        match general {
+            Some(id) => {
+                remember(&nodes,&terms,id,&rows,d,&labels,&config,&mut found,&mut masks,&mut scratch)?;
+            },
+            None => {},
+        }
+        if keep == 0 { continue; }
+        let restricted = local_fit(&mut nodes,&mut terms,&rows,d,&labels,&powers,&same[0..keep]);
+        match restricted {
+            Some(id) => {
+                remember(&nodes,&terms,id,&rows,d,&labels,&config,&mut found,&mut masks,&mut scratch)?;
+            },
+            None => {},
+        }
+    }
+    Some(())
+}
+
+fn ones(x: u64) -> usize {
+    let a = x-((x >> 1) & 0x5555555555555555);
+    let b = (a & 0x3333333333333333)+((a >> 2) & 0x3333333333333333);
+    let c = (b+(b >> 4)) & 0x0f0f0f0f0f0f0f0f;
+    ((c *% 0x0101010101010101) >> 56) as usize
+}
+
+// Among equal gains take the first remaining slot. A chosen slot is
+// replaced by the last one, so later ties use that updated order.
+fn cover(n: usize, found: &[usize], masks: &[u64], planes: &mut Vec<usize>,
+         fits: &mut Vec<u64>, unexplained: &mut Vec<usize>) -> Option<()> uses alloc {
+    let words = (n-1)/64+1;
+    let mut taken: Vec<u64> = vec_new();
+    let mut order = [0usize;256];
+    if !vec_try_reserve(&mut taken,words) || !vec_try_reserve(&mut planes,MAX_PLANES)
+        || !vec_try_reserve(&mut fits,n) { return None; }
+    for i in 0usize..n { vec_push(&mut fits,0); }
+    for j in 0usize..words { vec_push(&mut taken,0); }
+    let mut live = found.len();
+    for k in 0usize..live { order[k] = k; }
+    let mut left = n;
+    for step in 0usize..MAX_PLANES {
+        if left == 0 { break; }
+        let mut best = 0usize;
+        let mut gain = 0usize;
+        for k in 0usize..live {
+            let mut extra = 0usize;
+            let at = order[k]*words;
+            for j in 0usize..words { extra += ones(masks[at+j] & !taken[j]); }
+            if extra > gain { best = k; gain = extra; }
+        }
+        if gain == 0 { break; }
+        let pick = order[best];
+        vec_push(&mut planes,found[pick]);
+        let at = pick*words;
+        for j in 0usize..words { taken[j] = taken[j] | masks[at+j]; }
+        for i in 0usize..n {
+            if (masks[at+i/64] & bit(i)) != 0 { fits[i] = fits[i] | bit(step); }
+        }
+        left -= gain;
+        live -= 1;
+        order[best] = order[live];
+    }
+    if !vec_try_reserve(&mut unexplained,left) { return None; }
+    for i in 0usize..n {
+        if fits[i] == 0 { vec_push(&mut unexplained,i); }
+    }
+    Some(())
+}
+
+pub fn search(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], d: usize, labels: &[BigInt],
+              config: &Config, unexplained: &mut Vec<usize>) -> Option<usize> uses alloc {
+    if options::check(&rows,d,&labels,&config) != 0 || unexplained.len() != 0 { return None; }
+    let mut found: Vec<usize> = vec_new();
+    let mut masks: Vec<u64> = vec_new();
+    candidates(&mut nodes,&mut terms,&rows,d,&labels,&config,&mut found,&mut masks)?;
+    let mut planes: Vec<usize> = vec_new();
+    let mut fits: Vec<u64> = vec_new();
+    cover(labels.len(),&found,&masks,&mut planes,&mut fits,&mut unexplained)?;
+    if unexplained.len() != 0 || planes.len() < 2 { return None; }
+    planes_tree::tree(&mut nodes,&mut terms,&rows,d,&planes,&fits)
+}
+
+#[test]
+fn selectors_ignore_constant_and_multivalued_columns() uses alloc {
+    let rows: [BigInt;12] = [7,0,-1, 7,1,1, 7,0,3, 7,0,1];
+    let flags = selectors(&rows,3);
+    assert flags == 2;
+    let mut near = [0usize;4];
+    let mut same = [0usize;4];
+    let mut distance: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut distance,4);
+    for i in 0usize..4 { vec_push(&mut distance,0); }
+    assert neighbors(&rows,3,0,flags,&mut near,&mut distance,&mut same) == 3;
+    assert near[0] == 0 && near[1] == 1 && near[2] == 3 && near[3] == 2;
+    assert same[0] == 0 && same[1] == 3 && same[2] == 2;
+}
+
+#[test]
+fn coverage_ties_replace_the_winner_with_the_last_slot() uses alloc {
+    let found = [10usize,11,12];
+    let masks = [7u64,0,24,0,0,3];
+    let mut planes: Vec<usize> = vec_new();
+    let mut fits: Vec<u64> = vec_new();
+    let mut left: Vec<usize> = vec_new();
+    assert cover(66,&found,&masks,&mut planes,&mut fits,&mut left) == Some(());
+    assert planes.len() == 3 && planes[0] == 10 && planes[1] == 12 && planes[2] == 11;
+    assert fits[0] == 1 && fits[4] == 4 && fits[64] == 2 && fits[65] == 2;
+    assert left.len() == 59 && left[0] == 5 && left[58] == 63;
+}
+
+#[test]
+fn two_points_do_not_establish_a_line() uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let x: [BigInt;4] = [-1,0,1,2];
+    let y: [BigInt;4] = [1,0,1,4];
+    let config = options::defaults();
+    let mut left: Vec<usize> = vec_new();
+    assert search(&mut nodes,&mut terms,&x,1,&y,&config,&mut left) == None;
+    assert left.len() == 4;
+    for i in 0usize..4 { assert left[i] == i; }
+}

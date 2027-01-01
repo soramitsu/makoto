@@ -1,0 +1,77 @@
+; This projection continues only on a zero head memo. The separate
+; cache-hit path reads the memo again and returns immediately.
+(def NzProbe (-> PdUnary BiI BiI BiI CxCmd CxCmd)
+  (fn ptr PdUnary size BiI max BiI a BiI miss CxCmd
+    (CxAdd max a HxCheck (fn i BiI (CxGet ptr size i (fn saved MsWord
+      (CxIf (McWordEq saved McZero) miss CxNone)))))))
+(thm NzUncached
+  (-> BiInj BiSep
+    (Pi ptr PdUnary size BiI max BiI a BiI miss CxCmd h RwAddr mid BiI ok CxEnd
+      (-> (CxOk (NzProbe ptr size max a miss) h mid ok)
+          (And (BiLt (FxFive a) size)
+            (And (McWordEq (h (ptr (FxFive a))) McZero) (CxOk miss h mid ok))))))
+  (fn inj BiInj sep BiSep ptr PdUnary size BiI max BiI a BiI miss CxCmd
+      h RwAddr mid BiI ok CxEnd run (CxOk (NzProbe ptr size max a miss) h mid ok)
+    (let test (fn saved MsWord (CxIf (McWordEq saved McZero) miss CxNone))
+    (let load (fn i BiI (CxGet ptr size i test))
+    (let i (FxFive a) (let zero (McWordEq (h (ptr i)) McZero)
+    (let bound (BiLt i size) (let next (And zero (CxOk miss h mid ok))
+      (CxRead ptr size i test h mid ok (HmAddFive inj sep max a load h mid ok run) (And bound next)
+        (fn room bound check (CxOk (test (h (ptr i))) h mid ok)
+          (pair bound next room (CxProceed zero miss h mid ok check))))))))))))
+; Pass the two actual operands to the beta arm in their load order.
+(def NzCold (-> RwAddr JwIndex JzAddr JzSize BiI CxMux JzRepl JzCall JzCall)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl rec JzCall
+      t MsWord depth BiI h RwAddr b BiI G RwAddr n BiI v MsWord
+    (let a (idx t) (let ptr (addr h) (let size (len h)
+    (let dispatch (fn k MsWord x MsWord y MsWord
+          (CxIf (McWordEq k (word HxLet)) CxNone
+            (CxIf (McWordEq k (word HxApp))
+              (NxBeta word idx addr len max pick replace rec t depth x y) CxNone)))
+      (CxOk (HmGuard ptr size max a depth
+              (NzProbe ptr size max a (JzFields ptr size max a dispatch)))
+        h b (CxExit G n v))))))))
+(thm NzColdRead
+  (-> BiInj BiSep
+    (Pi word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl rec JzCall
+        t MsWord depth BiI h RwAddr b BiI G RwAddr n BiI v MsWord
+      (let a (idx t) (let F (FbAt (addr h) h)
+        (-> (BiNat depth) (NzCold word idx addr len max pick replace rec t depth h b G n v)
+            (Pi R Prop (-> (Pi mid BiI
+              (-> (FgCost HmHeadLimit depth b mid) (BiLt a (len h)) (McWordEq (F a) (word Pk10))
+                  (BiLt (BiS (BiS a)) (len h))
+                  (CxOk (NxBeta word idx addr len max pick replace rec t depth
+                          (F (BiS a)) (F (BiS (BiS a)))) h mid (CxExit G n v)) R)) R)))))))
+  (fn inj BiInj sep BiSep
+      word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux replace JzRepl rec JzCall
+      t MsWord depth BiI h RwAddr b BiI G RwAddr n BiI v MsWord
+      nat (BiNat depth) run (NzCold word idx addr len max pick replace rec t depth h b G n v)
+    (let a (idx t) (let ptr (addr h) (let size (len h)
+    (let F (FbAt ptr h) (let ok (CxExit G n v)
+    (let beta (NxBeta word idx addr len max pick replace rec t depth)
+    (let use (fn k MsWord x MsWord y MsWord
+          (CxIf (McWordEq k (word Pk11)) CxNone
+            (CxIf (McWordEq k (word Pk10)) (beta x y) CxNone)))
+    (let miss (JzFields ptr size max a use)
+    (let memo (NzProbe ptr size max a miss)
+    (let x (F (BiS a)) (let y (F (BiS (BiS a)))
+    (let bind (McWordEq (F a) (word Pk11)) (let app (McWordEq (F a) (word Pk10))
+    (let rest (CxIf app (beta x y) CxNone)
+    (fn R Prop give (Pi mid BiI
+          (-> (FgCost HmHeadLimit depth b mid) (BiLt a size) app (BiLt (BiS (BiS a)) size)
+              (CxOk (beta x y) h mid ok) R))
+      (HmEnter inj sep ptr size max a depth memo h b ok nat run R
+        (fn mid BiI paid (FgCost HmHeadLimit depth b mid) fit (BiLt (FgThird a) size)
+            loose (McWordEq (F (FgThird a)) McZero) read (CxOk memo h mid ok)
+          (let zero (McWordEq (F (FxFive a)) McZero)
+          (let code (CxOk miss h mid ok)
+          (let checked (NzUncached inj sep ptr size max a miss h mid ok read)
+          (let cold (right zero code (right (BiLt (FxFive a) size) (And zero code) checked))
+            (JzFetched inj sep ptr size max a use h mid ok cold R
+              (fn b0 (BiLt a size) b1 (BiLt (BiS a) size) b2 (BiLt (BiS (BiS a)) size)
+                  fields (CxOk (use (F a) x y) h mid ok)
+                (CxBypass bind rest h mid ok fields R
+                  (fn other (Not bind) branch (CxOk rest h mid ok)
+                    (CxProceed app (beta x y) h mid ok branch R
+                      (fn tag app found (CxOk (beta x y) h mid ok)
+                        (give mid paid b0 tag b2 found))))))))))))))))))))))))))))))

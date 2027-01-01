@@ -57,7 +57,9 @@ struct Gen {
 }
 
 fn below(g: &mut Gen, n: u64) -> u64 {
-    let x = draw(&mut g.state);
+    let mut d = g.state;
+    let x = draw(&mut d);
+    g.state = d;
     x % n
 }
 
@@ -285,9 +287,8 @@ fn renew(g: &mut Gen, st: &mut u64, out: &mut Vec<u8>) -> bool uses alloc {
     true
 }
 
-fn block(g: &mut Gen, st: &mut u64, depth: usize, exit: u64, top: bool, out: &mut Vec<u8>) uses alloc
-    decreases 2*depth+1
-{
+fn block(g: &mut Gen, st: &mut u64, fuel: usize, exit: u64, top: bool, out: &mut Vec<u8>) uses alloc decreases fuel {
+    if fuel == 0 { return; }
     let mut count = below(&mut g,4);
     if top { count += 3; }
     while count > 0 {
@@ -295,7 +296,7 @@ fn block(g: &mut Gen, st: &mut u64, depth: usize, exit: u64, top: bool, out: &mu
         let mut tries = 12u64;
         while tries > 0 {
             tries -= 1;
-            let done = action(&mut g,&mut st,depth,exit,&mut out);
+            let done = action(&mut g,&mut st,fuel-1,exit,&mut out);
             if done { tries = 0; }
         }
     }
@@ -303,7 +304,8 @@ fn block(g: &mut Gen, st: &mut u64, depth: usize, exit: u64, top: bool, out: &mu
     if how == RETURN { leave(&mut g,&mut st,&mut out); }
     if how == LEAVE || how == AGAIN {
         let d = exit >> 2;
-        let to = g.heads[g.loops-1-d as usize];
+        let up = d as usize;
+        let to = g.heads[g.loops-1-up];
         settle(&mut g,&mut st,to,&mut out);
         if how == LEAVE { put(&mut out,b" ;(break "); } else { put(&mut out,b" ;(continue "); }
         number(&mut out,d);
@@ -327,7 +329,7 @@ fn simple(g: &mut Gen, st: &mut u64, k: u64, exit: u64, out: &mut Vec<u8>) -> bo
     }
     if k < 4 {
         let i = below(&mut g,2);
-        let bit = LIVE_L << i;
+        let bit = LIVE_L << (i as u32);
         let good = allow(&mut g,free & bit != 0);
         if !good { return false; }
         st = st & (ALL ^ bit);
@@ -362,7 +364,7 @@ fn simple(g: &mut Gen, st: &mut u64, k: u64, exit: u64, out: &mut Vec<u8>) -> bo
     if k < 9 {
         // Fill the missing half.
         let i = below(&mut g,2);
-        let bit = LIVE_L << i;
+        let bit = LIVE_L << (i as u32);
         let use_a = chance(&mut g,50);
         let from = if use_a { LIVE_A } else { LIVE_B };
         let good = allow(&mut g,st & 12 == 12 ^ bit && free & from != 0);
@@ -429,7 +431,7 @@ fn simple(g: &mut Gen, st: &mut u64, k: u64, exit: u64, out: &mut Vec<u8>) -> bo
     if k == 14 {
         // Read or write through a box.
         let i = below(&mut g,3);
-        let bit = if i == 0 { LIVE_A } else { LIVE_L << (i-1) };
+        let bit = if i == 0 { LIVE_A } else { LIVE_L << ((i-1) as u32) };
         let good = allow(&mut g,st & bit != 0);
         if !good { return false; }
         let mut at: Vec<u8> = vec_new();
@@ -512,9 +514,7 @@ fn simple(g: &mut Gen, st: &mut u64, k: u64, exit: u64, out: &mut Vec<u8>) -> bo
 
 // One statement, or a few that belong together. False when what was drawn does
 // not fit here. A failed exchange still uses up a.
-fn action(g: &mut Gen, st: &mut u64, depth: usize, exit: u64, out: &mut Vec<u8>) -> bool uses alloc
-    decreases 2*depth
-{
+fn action(g: &mut Gen, st: &mut u64, fuel: usize, exit: u64, out: &mut Vec<u8>) -> bool uses alloc decreases fuel {
     let k = below(&mut g,26);
     if k < 19 { return simple(&mut g,&mut st,k,exit,&mut out); }
     if k == 25 {
@@ -527,7 +527,7 @@ fn action(g: &mut Gen, st: &mut u64, depth: usize, exit: u64, out: &mut Vec<u8>)
         else { say_two(&mut out,b" ;(if $ (;(drop $)) ())",FLAGS+c,LOCAL_A); }
         return true;
     }
-    if depth == 0 { return false; }
+    if fuel < 2 { return false; }
     if k < 21 {
         let c = condition(&mut g,&mut out);
         let before = st;
@@ -536,8 +536,9 @@ fn action(g: &mut Gen, st: &mut u64, depth: usize, exit: u64, out: &mut Vec<u8>)
         let mut p = paths();
         for i in 0usize..2 {
             let mut live = before;
-            let how = if (i == 0) == turn { FALL } else { other };
-            block(&mut g,&mut live,depth-1,how,false,&mut p.text);
+            let first = i == 0;
+            let how = if first == turn { FALL } else { other };
+            block(&mut g,&mut live,fuel-1,how,false,&mut p.text);
             close_path(&mut p,live,how);
         }
         join(&mut g,&mut st,before,&mut p);
@@ -581,10 +582,10 @@ fn action(g: &mut Gen, st: &mut u64, depth: usize, exit: u64, out: &mut Vec<u8>)
                 }
                 put(&mut pats,b")");
             }
-            marks[i as usize+1] = pats.len();
+            marks[(i as usize)+1] = pats.len();
             let mut how = FALL;
             if i > 0 { how = ending(&mut g); }
-            block(&mut g,&mut live,depth-1,how,false,&mut p.text);
+            block(&mut g,&mut live,fuel-1,how,false,&mut p.text);
             close_path(&mut p,live,how);
         }
         join(&mut g,&mut st,before,&mut p);
@@ -623,7 +624,7 @@ fn action(g: &mut Gen, st: &mut u64, depth: usize, exit: u64, out: &mut Vec<u8>)
     say_one(&mut out,b") $ () ()",more);
     say_two(&mut out,b" ;(let $ (-% $ 1u8))",less,left);
     say_two(&mut out,b" ;(store $ $)",left,less);
-    block(&mut g,&mut live,depth-1,FALL,false,&mut out);
+    block(&mut g,&mut live,fuel-1,FALL,false,&mut out);
     settle(&mut g,&mut live,start,&mut out);
     put(&mut out,b")");
     g.loops -= 1;
@@ -644,7 +645,7 @@ fn generate(name: u64, d: &mut u64, slip: u64, facts: bool, out: &mut Vec<u8>) u
         say(&mut body,b" ;(check $ $ $)",&xs,b"");
     }
     let mut live = ALL;
-    block(&mut g,&mut live,3,RETURN,true,&mut body);
+    block(&mut g,&mut live,7,RETURN,true,&mut body);
     d = g.state;
     put(&mut out,b"(fn main::f");
     number(&mut out,name);
@@ -674,11 +675,12 @@ struct Side { text: Vec<u8>, seen: Vec<u8>, count: u64 }
 
 fn side() -> Side uses alloc { Side { text: vec_new(), seen: vec_new(), count: 0 } }
 
-fn add(s: &mut Side, function: &[u8], seen: &[u8]) uses alloc {
+// `first` is the index of the first function after those of the notation.
+fn add(s: &mut Side, function: &[u8], first: u64, seen: &[u8]) uses alloc {
     if s.count > 0 { put(&mut s.seen,b","); }
     put(&mut s.text,&function);
     put(&mut s.seen,b"[");
-    number(&mut s.seen,s.count);
+    number(&mut s.seen,first+s.count);
     put(&mut s.seen,b",");
     put(&mut s.seen,&seen);
     put(&mut s.seen,b"]");
@@ -694,23 +696,28 @@ fn whole(types: &[u8], functions: &[u8]) -> Vec<u8> uses alloc {
 
 // Judge one function in a program of its own, and run it on every row when it
 // is accepted.
-fn judge(name: &[u8], types: &[u8], function: &[u8], rows: &[u8], yes: &mut Side, no: &mut Side) -> Option<()> uses alloc,io {
+fn judge(name: &[u8], types: &[u8], function: &[u8], rows: &[u8], change: u64, yes: &mut Side, no: &mut Side) -> Option<()> uses alloc,io {
     let text = whole(&types,&function);
     let core = run_lab::core(&name,&text)?;
-    let p = run_lab::decoded(&name,&core)?;
+    let mut p = run_lab::decoded(&name,&core)?;
+    run_change::program(&mut p,change);
+    let all = image::len(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS));
+    if all == 0 { return refuse(&name,b"no function"); }
+    let first = (all-1) as u64;
     let mut seen: Vec<u8> = vec_new();
     let good = run_lab::accepted(&p,&mut seen);
-    if !good { add(&mut no,&function,&seen); return Some(()); }
+    if !good { add(&mut no,&function,first,&seen); return Some(()); }
     let mut x = int_state::exec(&p);
+    run_change::values(&mut x.h,change);
     put(&mut seen,b"[");
-    batch(&name,&p,&mut x,0,&rows,true,&mut seen)?;
+    batch(&name,&p,&mut x,first,&rows,true,&mut seen)?;
     put(&mut seen,b"]");
-    add(&mut yes,&function,&seen);
+    add(&mut yes,&function,first,&seen);
     Some(())
 }
 
 // Write one side. Together its functions get the same verdict as alone.
-fn write(folder: &[u8], name: &[u8], word: &[u8], types: &[u8], rows: &[u8], s: &Side) -> Option<()> uses alloc,fs,io {
+fn write(folder: &[u8], name: &[u8], word: &[u8], types: &[u8], rows: &[u8], change: u64, s: &Side) -> Option<()> uses alloc,fs,io {
     if s.count == 0 { return Some(()); }
     let mut title: Vec<u8> = vec_new();
     put(&mut title,&name);
@@ -718,7 +725,8 @@ fn write(folder: &[u8], name: &[u8], word: &[u8], types: &[u8], rows: &[u8], s: 
     put(&mut title,&word);
     let text = whole(&types,&s.text);
     let core = run_lab::core(&title,&text)?;
-    let p = run_lab::decoded(&title,&core)?;
+    let mut p = run_lab::decoded(&title,&core)?;
+    run_change::program(&mut p,change);
     let mut codes: Vec<u8> = vec_new();
     let good = run_lab::accepted(&p,&mut codes);
     if good != is(&word,b"accepted") { return refuse(&title,b"the functions get another verdict together"); }
@@ -735,29 +743,35 @@ fn write(folder: &[u8], name: &[u8], word: &[u8], types: &[u8], rows: &[u8], s: 
 const NAMES: usize = 288;
 const SLIPS: [u64; 4] = [0u64,1,2,4];
 
-fn mixed(folder: &[u8], types: &[u8], rows: &[u8]) -> Option<()> uses alloc,fs,io {
+fn mixed(folder: &[u8], types: &[u8], rows: &[u8], change: u64) -> Option<()> uses alloc,fs,io {
     let mut d = 20261223u64;
     for k in 0usize..NAMES {
         let mut name: Vec<u8> = vec_new();
         put(&mut name,b"mix_");
-        let digits = [48+(k/100) as u8,48+(k/10%10) as u8,48+(k%10) as u8];
+        let hundreds = (k/100) as u8;
+        let tens = (k/10%10) as u8;
+        let ones = (k%10) as u8;
+        let mut digits = [48u8,48,48];
+        digits[0] += hundreds;
+        digits[1] += tens;
+        digits[2] += ones;
         put(&mut name,&digits);
         let mut yes = side();
         let mut no = side();
         for i in 0u64..4 {
             let mut function: Vec<u8> = vec_new();
             generate(i,&mut d,SLIPS[k%4],k%8 > 3,&mut function);
-            judge(&name,&types,&function,&rows,&mut yes,&mut no)?;
+            judge(&name,&types,&function,&rows,change,&mut yes,&mut no)?;
         }
-        write(&folder,&name,b"accepted",&types,&rows,&yes)?;
-        write(&folder,&name,b"refused",&types,&rows,&no)?;
+        write(&folder,&name,b"accepted",&types,&rows,change,&yes)?;
+        write(&folder,&name,b"refused",&types,&rows,change,&no)?;
     }
     Some(())
 }
 
 // Every program of static.txt has one function after its types. Its line of
 // inputs follows, and `base mix` has only the types and the inputs.
-pub fn observe(text: &[u8], folder: &[u8], directed: bool) -> Option<()> uses alloc,fs,io {
+pub fn observe(text: &[u8], folder: &[u8], directed: bool, change: u64) -> Option<()> uses alloc,fs,io {
     let mut at = 0usize;
     while at < text.len() {
         let end = run_lab::line_end(&text,at);
@@ -770,14 +784,14 @@ pub fn observe(text: &[u8], folder: &[u8], directed: bool) -> Option<()> uses al
         let from = at+5;
         at = stop+1;
         if is(&name,b"mix") {
-            if !directed { mixed(&folder,&text[found.from..found.to],&text[from..stop])?; }
+            if !directed { mixed(&folder,&text[found.from..found.to],&text[from..stop],change)?; }
             continue;
         }
         let mut yes = side();
         let mut no = side();
-        judge(&name,b"",&text[found.from..found.to],&text[from..stop],&mut yes,&mut no)?;
-        write(&folder,&name,b"accepted",b"",&text[from..stop],&yes)?;
-        write(&folder,&name,b"refused",b"",&text[from..stop],&no)?;
+        judge(&name,b"",&text[found.from..found.to],&text[from..stop],change,&mut yes,&mut no)?;
+        write(&folder,&name,b"accepted",b"",&text[from..stop],change,&yes)?;
+        write(&folder,&name,b"refused",b"",&text[from..stop],change,&no)?;
     }
     Some(())
 }

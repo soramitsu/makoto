@@ -1,0 +1,101 @@
+// The samples and two independent panels against a checked candidate.
+//
+// Interface
+//   validate(p, teacher, candidate, m, l, samples, d, problem) -> usize
+//        The member `validation` in `d`, or NONE with the first row for which
+//        the teacher, the model and the candidate do not all agree
+//
+// `p` is the program with the candidate. Its signature must still have the
+// columns of `l`.
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use image::Image;
+use lwide_layout::Layout;
+use lwide_model::Model;
+use lwide_teacher::Teacher;
+
+// Each call has started from an empty state.
+fn answers(p: &Image, t: &mut Teacher, l: &Layout, rows: &[u64], out: &mut Vec<u64>) -> bool uses alloc,io {
+    let n = l.widths.len();
+    for i in 0usize..rows.len()/n {
+        match lwide_teacher::query(&p,&mut t,&rows[i*n..(i+1)*n]) { Some(y) => { core_types::append(&mut out,y); }, None => { return false; }, }
+    }
+    true
+}
+
+fn different(k: usize, row: usize, expected: u64, predicted: Option<u64>, emitted: u64, out: &mut Vec<u8>) uses alloc {
+    let name = lwide_rows::name(k);
+    put(&mut out,b"wide record ");
+    put(&mut out,&name);
+    put(&mut out,b" row ");
+    cert_text::number(&mut out,row as u64);
+    put(&mut out,b": teacher ");
+    cert_text::number(&mut out,expected);
+    put(&mut out,b", model ");
+    match predicted {
+        Some(y) => { put(&mut out,b"Some("); cert_text::number(&mut out,y); put(&mut out,b")"); },
+        None => { put(&mut out,b"None"); },
+    }
+    put(&mut out,b", emitted ");
+    cert_text::number(&mut out,emitted);
+}
+
+fn panel(p: &Image, a: &mut Teacher, b: &mut Teacher, m: &Model, l: &Layout, k: usize, inputs: usize, d: &mut Doc, all: usize, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    let mut state = lwide_rows::seed(k);
+    let mut hash = std::sha256::stream();
+    let mut work = lwide_model::workspace(&m);
+    let n = l.widths.len();
+    let mut start = 0usize;
+    while start < inputs {
+        let size = if inputs-start < lwide_rows::batch(&l) { inputs-start } else { lwide_rows::batch(&l) };
+        let mut rows: Vec<u64> = vec_new();
+        for i in 0usize..size { lwide_rows::next(&l,k,&mut state,&mut rows); }
+        let mut expected: Vec<u64> = vec_new();
+        let mut emitted: Vec<u64> = vec_new();
+        if !answers(&p,&mut a,&l,&rows,&mut expected) { put(&mut problem,&a.problem); return false; }
+        if !answers(&p,&mut b,&l,&rows,&mut emitted) { put(&mut problem,&b.problem); return false; }
+        for i in 0usize..size {
+            lwide_rows::add(&mut hash,&rows[i*n..(i+1)*n]);
+            let predicted = lwide_model::predict(&m,&rows[i*n..(i+1)*n],&mut work);
+            let same = match predicted { Some(y) => y == expected[i], None => false, };
+            if !same || emitted[i] != expected[i] {
+                different(k,start+i,expected[i],predicted,emitted[i],&mut problem);
+                return false;
+            }
+        }
+        start += size;
+    }
+    let name = lwide_rows::name(k);
+    let out = cert_value::put_table(&mut d,all,&name);
+    lbench_json::put_count(&mut d,out,b"inputs",inputs as u64);
+    lbench_json::put_count(&mut d,out,b"exact",inputs as u64);
+    lbench_json::put_count(&mut d,out,b"seed",lwide_rows::seed(k));
+    let digest = lwide_rows::finished(&hash);
+    cert_value::put_text(&mut d,out,b"rows_digest",&digest);
+    true
+}
+
+pub fn validate(p: &Image, teacher: usize, candidate: usize, m: &Model, l: &Layout, samples: usize, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,io {
+    let mut now = lwide_layout::layout();
+    if !lwide_layout::read(&p,teacher,candidate,&mut now,&mut problem) { return NONE; }
+    if !lwide_layout::same(&now,&l) { put(&mut problem,b"wide record input layout changed after emission"); return NONE; }
+    let mut a = match lwide_teacher::start(&p,teacher,&mut problem) { Some(t) => t, None => { return NONE; }, };
+    let mut b = match lwide_teacher::start(&p,candidate,&mut problem) { Some(t) => t, None => { return NONE; }, };
+    let all = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,all,b"sampling",b"generated");
+    cert_value::put_flag(&mut d,all,b"exhaustive",false);
+    lbench_json::put_count(&mut d,all,b"max_error",0);
+    lbench_json::put_count(&mut d,all,b"total_error",0);
+    let mut inputs = 0usize;
+    for k in 0usize..lwide_rows::PANELS {
+        let size = lwide_rows::count(k,samples);
+        if !panel(&p,&mut a,&mut b,&m,&l,k,size,&mut d,all,&mut problem) { return NONE; }
+        inputs += size;
+    }
+    lbench_json::put_count(&mut d,all,b"inputs",inputs as u64);
+    lbench_json::put_count(&mut d,all,b"exact",inputs as u64);
+    lbench_json::put_count(&mut d,all,b"teacher_steps",a.steps);
+    lbench_json::put_count(&mut d,all,b"candidate_steps",b.steps);
+    all
+}

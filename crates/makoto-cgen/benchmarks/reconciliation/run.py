@@ -97,6 +97,10 @@ def main():
     if args.boundaries and args.require_faster:
         parser.error("--require-faster needs timings")
 
+    # The offline P4 kit has only the checks above.
+    sys.path.insert(0, str(HERE.parents[3] / "scripts"))
+    from service_releases import private_compiler
+
     with tempfile.TemporaryDirectory(prefix="makoto-reconciliation-") as tmp:
         root = Path(tmp)
         pkg = root / "package"
@@ -111,27 +115,27 @@ def main():
                     parser.error(f"expected one {old.decode()} in the source manifest")
                 manifest = manifest.replace(old, new)
         (pkg / "Kamotsu.toml").write_bytes(manifest)
-        for binary in ("kamotsu", "makotoc"):
-            shutil.copy2(args.tools / binary, root / binary)
+        kamotsu = private_compiler(args.tools / "kamotsu", root)
+        makotoc = kamotsu.with_name("makotoc")
 
         def run(*cmd, **kwargs):
             subprocess.run(cmd, cwd=root, check=True, **kwargs)
 
-        run("./kamotsu", "--version")
+        run(kamotsu, "--version")
         # Older 0.1 tools predate the review protocol. A rehearsal only
         # applies to disposable benchmark inputs and grants no approval.
-        help_text = subprocess.run(["./kamotsu", "--help"], cwd=root, stdout=subprocess.PIPE,
+        help_text = subprocess.run([kamotsu, "--help"], cwd=root, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, check=True).stdout
         local = ["--unreviewed"] if b"--unreviewed" in help_text else []
         if local:
             print("Local benchmark rehearsal without a specification review.", flush=True)
-        run("./kamotsu", "--package", pkg, "build", "--release", "--native-proofs", *local)
+        run(kamotsu, "--package", pkg, "build", "--release", "--native-proofs", *local)
         artifact = pkg / "target" / "release" / NAME
-        run("./kamotsu", "--package", pkg, "verify", *local, artifact.with_suffix(".ofuda"), artifact)
+        run(kamotsu, "--package", pkg, "verify", *local, artifact.with_suffix(".ofuda"), artifact)
         with (root / "kernel.c").open("wb") as out:
-            run("./makotoc", "emit-c", "--library", "--release", pkg, stdout=out)
-        for name in ("kamotsu", "makotoc", "kernel.c"):
-            print(f"{hashlib.sha256((root / name).read_bytes()).hexdigest()}  {name}", flush=True)
+            run(makotoc, "emit-c", "--library", "--release", pkg, stdout=out)
+        for file in (kamotsu, makotoc, root / "kernel.c"):
+            print(f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}", flush=True)
 
         command = ["sh", HERE / "driver/study.sh", "--samples", str(args.samples)]
         if args.references:
@@ -151,7 +155,7 @@ def main():
             (pkg / "rejection").mkdir()
             driver = pkg / "rejection" / "mutants.py"
             shutil.copyfile(args.package / "rejection" / "mutants.py", driver)
-            run(sys.executable, driver, "--kamotsu", root / "kamotsu", "--work", root / "mutants")
+            run(sys.executable, driver, "--kamotsu", kamotsu, "--work", root / "mutants")
 
         # Run the rejection corpus even when the speed comparison fails.
         if args.require_faster and not all(row[-1] for row in rows):

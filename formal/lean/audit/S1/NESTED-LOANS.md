@@ -10,8 +10,8 @@ A path may also designate the entire root. Ranges are terminal in
 
 ## Reproduction on Apple ARM64
 
-Use a frozen checkout, a private Cargo target directory, the locked
-offline Cargo dependencies, Bash, jq and Lean 4.30.0 with `leanchecker`
+Use a frozen checkout, `target/toolchain/makoto-seed` from
+`toolchain/bootstrap.sh`, Bash, jq and Lean 4.30.0 with `leanchecker`
 on the search path. Run from the repository root.
 
 ```sh
@@ -29,7 +29,7 @@ each source and emits the Lean fixtures and claims. The
 [production driver](../../../native/s1_production/src/nested.mkt)
 assembles the modules, selects coverage records and expands the
 [reviewed proof inventory](nested_loan/observer/audit.json). The shell
-adapter builds both tools in temporary directories and runs the Rust
+adapter builds both tools in temporary directories and runs the
 observer, Lean and leanchecker. To reuse a prebuilt observer, set
 `S1_LOAN_OBSERVER` as in the [ranked calls audit](nested_loan/BORROW-CHAIN.md).
 

@@ -1,7 +1,7 @@
 """Compare the compiled Quantity parser and decimal writer with Python integers.
 
 From the workspace root run
-    python3 -B libraries/studies/host-callers/diagnostics/decimal.py EXPORT --kamotsu target/release/kamotsu
+    python3 -B libraries/studies/host-callers/diagnostics/decimal.py EXPORT --kamotsu target/makoto/bin/kamotsu
 
 EXPORT contains the pinned iroha_primitives and num_bigint source trees.
 The temporary binary uses both functions, their helpers and their proofs unchanged.
@@ -13,14 +13,13 @@ from itertools import product
 from pathlib import Path
 from random import Random
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parents[3]), str(HERE.parent)]
-from libraries.studies.qualification import isolated_env
+from libraries.studies.qualification import isolated_env, private_compiler
 from writers.check import select
 
 MANIFEST = """[package]
@@ -236,13 +235,11 @@ modules = ["biguint", "quantity"]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("--kamotsu", type=Path, default=HERE.parents[3] / "target/release/kamotsu")
+    parser.add_argument("--kamotsu", type=Path, default=HERE.parents[3] / "target/makoto/bin/kamotsu")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="quantity-decimal-") as tmp:
         work = Path(tmp).resolve()
-        tool = work / "kamotsu"
-        shutil.copy2(args.kamotsu, tool)
-        tool.chmod(0o555)
+        tool = private_compiler(args.kamotsu, work)
         env = isolated_env(work)
         env.setdefault("KAMOTSU_JOBS", "2")
         package = prepare(args.export, work)

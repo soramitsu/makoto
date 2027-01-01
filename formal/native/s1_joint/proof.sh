@@ -90,7 +90,7 @@ capture() {
         i=$((i+1))
     done <"$root/receipts"
     joint guard "$root/harness" "$hash" >/dev/null
-    [[ $i == "$((stop-first))" ]]
+    [[ $i == "$((stop-first))" ]] || fail "expected $((stop-first)) receipts, found $i"
     "$S1_BORROW" array "$root/traces" "$i" >"$root/stream"
     gzip -n -9 -c "$root/stream" >"$root/compressed"
     "$S1_BORROW" gzip "$root/compressed" "$root/stream" "$(uname -s)" >"$root/checked"
@@ -116,7 +116,7 @@ negative_claims() {
         label "$edits" "/$i/1" >"$job/mutant"
         rc=0
         joint_lean "$tree" --stdin <"$job/mutant" >"$job/mutation" || rc=$?
-        [[ $rc == 1 && $(grep -o error "$job/mutation" | wc -l | tr -d ' ') == 1 ]]
+        [[ $rc -eq 1 && $(grep -o error "$job/mutation" | wc -l | tr -d ' ') == 1 ]] || fail 'the changed module does not fail with one error'
         grep -Fq 'Type mismatch' "$job/mutation"
         grep -Fq "$token" "$job/mutation"
         project "$edits" "/$i/0" >>"$job/rejections"
@@ -252,7 +252,7 @@ prepare_trace() {
 
 cold_sources() {
     local base=$1 out=$2
-    [[ $(joint size "$base/prior" .) == 401 && $(joint size "$base/frame/used" .) == 511 ]]
+    [[ $(joint size "$base/prior" .) == 401 && $(joint size "$base/frame/used" .) == 511 ]] || fail 'other sizes of the prior sources'
     label "$base/prior" /AxiomCheck >"$out/axiom"
     record text AxiomCheck "$out/axiom" >"$out/single"
     extend "$base/frame/used" "$out/single" >"$out/shared"
@@ -265,7 +265,7 @@ cold_sources() {
     closure "$out/source" LoanFrameControls AxiomCheck LoanWeightsControls LoanVacancyControls \
         LoanInnerChecked LoanInnerControls >"$out/reachable"
     cmp "$out/source" "$out/reachable"
-    [[ $(joint size "$out/source" .) == 516 ]]
+    [[ $(joint size "$out/source" .) == 516 ]] || fail 'expected 516 sources'
     digest_map "$out/source" >"$out/digests"
 }
 
@@ -327,7 +327,7 @@ sparse_projection() {
     local flow=$1 traces=$2 out=$3
     extend "$flow/prior" "$flow/source" >"$out/prior"
     active 27 "$traces" >"$out/active"
-    [[ $(joint size "$out/active" .) == 11 ]]
+    [[ $(joint size "$out/active" .) == 11 ]] || fail 'expected 11 active modules'
     joint suffix LoanActive "$out/active" >"$out/generated"
     surface sparse "$out/generated" >"$out/source"
     extend "$out/prior" "$out/source" >"$out/all"

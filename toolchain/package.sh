@@ -42,6 +42,8 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 cd "$root"
+# A level from the environment is for test builds and never for a distribution.
+unset OPTIMIZE || :
 host_cc=${CC:-cc}
 case $(uname -s) in MINGW*|MSYS*|CYGWIN*) windows=1; host_cc=$root/toolchain/host/windows/cc ;; esac
 if [ -n "$windows" ]; then
@@ -143,6 +145,9 @@ else
         printf '%s\n' Exporter.lean Frontend.lean Replay.lean lakefile.toml lake-manifest.json lean-toolchain
         (cd formal/saniwa && find Saniwa -type f -name '*.lean' | sort)
     } > "$tmp/list"
+    # The program compares each of these files with the one it carries.
+    (cd formal/saniwa && find . -name .lake -prune -o -type f ! -name ScreenTest.lean -print) | sed 's#^\./##' | sort > "$tmp/carried"
+    sort "$tmp/list" | cmp -s - "$tmp/carried" || fail 'the Lean files to install are not the ones that toolchain/recipe/archive.sh carries'
     copy formal/saniwa "$tmp/list" "$stage/share/makoto/formal/saniwa"
     find "$stage/share" -type f -exec chmod 644 {} +
     pack "$stage" "makoto-$target.tar.gz"
@@ -161,7 +166,7 @@ if [ -n "$source" ]; then
         if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$tmp/inventory"; else shasum -a 256 -c "$tmp/inventory"; fi
     ) > "$tmp/checked" 2>&1 || { grep -v ': OK$' "$tmp/checked" >&2; fail 'a source has changed since the build'; }
     cp "$tmp/inventory" "$top/inventory.txt"
-    find "$top" -type f ! -name '*.sh' -exec chmod 644 {} +
-    find "$top" -type f -name '*.sh' -exec chmod 755 {} +
+    find "$top" -type f ! -name '*.sh' ! -path '*/windows/cc' -exec chmod 644 {} +
+    find "$top" -type f \( -name '*.sh' -o -path '*/windows/cc' \) -exec chmod 755 {} +
     pack "$tmp/source" "$name.tar.gz"
 fi

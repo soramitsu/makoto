@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The runner checks the selected Rust items against independently reviewed
-# tokens, reconstructs the condition or choices and verifies the Lean lift.
+# The runner compares the text of the selected production functions with
+# reviewed digests, lifts the claim of a slice rule or the choices of the let
+# renderer from it and compares them with the Lean model.
 set -euo pipefail
 here=$(CDPATH='' cd "$(dirname "$0")/.." && pwd -P)
 root=$(CDPATH='' cd "$here/../../../.." && pwd -P)
@@ -19,13 +20,13 @@ case "$#" in
     esac ;;
     *) usage 2 >&2 ;;
 esac
-# The interning check runs the Makoto lowerer and reads no Rust text.
+# The interning check runs the lowerer and reads no text with the runner.
 if [[ $key == intern_cases ]]; then NATIVE_PROOF_AUDIT=none; fi
 . "$here/runner/build.sh"
-ukehi=$root/crates/ukehi/src
-native=$root/crates/kamotsu/src/native_proof
+native=$root/toolchain/nativeproof
+obligations=$root/toolchain/obligations
 if [[ $key != intern_cases ]]; then
-    cp "$ukehi/term.rs" "$here/runner/$key.tsv" "$tmp/"
+    cp "$here/runner/reviewed.tsv" "$obligations/ob_term.mkt" "$tmp/"
 fi
 cd "$tmp"
 case "$key" in
@@ -62,7 +63,7 @@ case "$key" in
                 "wrong keep" "returned ID at operation"
         fi ;;
     scoped_render)
-        cp "$ukehi/render.rs" "$here/runner/renderer.txt" "$here/ScopedRender.lean" .
+        cp "$obligations/ob_render.mkt" "$obligations/ob_world.mkt" "$here/ScopedRender.lean" .
         "$NATIVE_PROOF_AUDIT" scoped_render 0 > 0.lean
         if (( mutations )); then
             for i in 1 2 3 4; do
@@ -71,14 +72,13 @@ case "$key" in
             bash "$here/run_mutations.sh" "$tmp" ScopedRenderControl.lean \
                 ScopedRenderControl ScopedRenderControl
         fi
-        echo "Checked ordinary substitution and recursive let emission against the Ukehi renderer." ;;
+        echo "Checked ordinary substitution and recursive let emission against the renderer of the obligations." ;;
     vector_slice|field_slice)
-        cp "$native/linear4.rs" "$native/linear4/$key.rs" "$here/runner/constructors.txt" \
-            "$here/runner/$key.txt" .
+        cp "$native/"np_{windows,goal,prep,term,num}.mkt "$here/runner/$key.tsv" .
         if [[ $key == vector_slice ]]; then
             cp "$here/VectorSlice.lean" .
         else
-            cp "$ukehi/unfold.rs" "$ukehi/datatype.rs" "$here/FieldSlice.lean" .
+            cp "$native/np_map.mkt" "$obligations/ob_datatypes.mkt" "$here/FieldSlice.lean" .
         fi
         "$NATIVE_PROOF_AUDIT" "$key" "$mutations" ;;
     *) usage 2 >&2 ;;

@@ -1,0 +1,48 @@
+; This projection follows successful true returns. The word carried
+; by CxSome is a fixed marker for that exit. CxNone also excludes
+; branches of compare outside the two covered cases.
+(def TzGuard (-> BiI BiI BiI BiI BiI CxCmd CxCmd)
+  (fn limit BiI empty BiI charge BiI max BiI depth BiI body CxCmd
+    (CxIf (BiLt limit depth) CxNone
+      (CxBudget (fn b BiI
+        (CxIf (BiEq b empty) CxNone
+          (CxSub max b charge (fn mid BiI (CxPay mid body)))))))))
+(def TzPair (-> BiI BiI JzCall MsWord MsWord CxCmd)
+  (fn first BiI second BiI head JzCall a MsWord v MsWord
+    (JzBind (JzSend (head a first)) (fn x MsWord
+      (JzBind (JzSend (head v second)) (fn y MsWord
+        (CxIf (McWordEq x y) (CxSome McZero) CxNone)))))))
+; The conjunction is evaluated left to right. When both tags are
+; APP and tries is positive, comparison enters a separate loop.
+(def TzSkip (-> BiI BiI BiI BiI RwAddr JwIndex JzAddr JzSize MsWord MsWord CxCmd CxCmd)
+  (fn tries BiI zero BiI left BiI right BiI word RwAddr idx JwIndex addr JzAddr len JzSize
+      a MsWord v MsWord rest CxCmd h RwAddr
+    (let ptr (addr h) (let size (len h)
+    (let test (fn t MsWord tag BiI yes CxCmd
+          (CxGet ptr size (idx t) (fn k MsWord
+            (CxIf (McWordEq k (word tag)) yes rest))))
+      (CxIf (BiLt zero tries) (test a left (test v right CxNone)) rest h))))))
+(def TzProgram (-> BiI BiI BiI BiI BiI BiI BiI BiI BiI
+                  RwAddr JwIndex JzAddr JzSize BiI JzCall MsWord MsWord BiI CxCmd)
+  (fn tries BiI limit BiI empty BiI charge BiI zero BiI left BiI right BiI first BiI second BiI
+      word RwAddr idx JwIndex addr JzAddr len JzSize max BiI head JzCall a MsWord v MsWord depth BiI
+    (TzGuard limit empty charge max depth
+      (CxIf (McWordEq a v) (CxSome McZero)
+        (TzSkip tries zero left right word idx addr len a v (TzPair first second head a v))))))
+(def TxEqual (-> RwAddr JwIndex JzAddr JzSize BiI JzCall SzPositive)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI head JzCall
+      a MsWord v MsWord depth BiI h RwAddr b BiI G RwAddr n BiI
+    (CxOk (TzProgram TxTries TxLimit TxBudget TxCharge TxZero TxLeft TxRight TxFirst TxSecond
+            word idx addr len max head a v depth) h b (CxExit G n McZero))))
+
+; Identify the instruction operands independently of the reader.
+(thm TzCode
+  (Pi word RwAddr idx JwIndex addr JzAddr len JzSize max BiI head JzCall
+      a MsWord v MsWord depth BiI h RwAddr b BiI G RwAddr n BiI
+      (-> (TxEqual word idx addr len max head a v depth h b G n)
+          (CxOk (TzProgram Pk3 FgLimit BiZ Pk1 BiZ Pk10 Pk10 BiZ BiZ
+                word idx addr len max head a v depth) h b (CxExit G n McZero))))
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI head JzCall
+      a MsWord v MsWord depth BiI h RwAddr b BiI G RwAddr n BiI
+    (fn run (TxEqual word idx addr len max head a v depth h b G n)
+      run)))

@@ -1,0 +1,318 @@
+// Bodies that may refine a function: small changes of the function itself.
+//
+// Interface
+//   generate(r, p, f, g, teacher, student, out, problem)
+//          at most MOST changes of the function f, with the parameters of g.
+//          `r` holds the source, chosen with lref_rules::start, and `teacher`
+//          and `student` are the two items in it
+//   Repairs     the rules, the bodies and how many tokens each body has
+//
+// Every change replaces one expression or the whole body: an early exit goes
+// away or gives its value to the function, one branch is taken, or a result
+// becomes a value made from the parameters of a fitting type. Calls stay
+// whole, and nothing here looks into a function that they call. Each body
+// needs its own proof of the refinement.
+use cert_text::List;
+use cert_text::cell;
+use cert_text::put;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use lref_rules::Rules;
+use lref_rules::at;
+use lref_rules::hi;
+use lref_rules::length;
+use lref_rules::lo;
+use lref_rules::nth;
+use lref_rules::what;
+
+pub const MOST: usize = 16;
+
+pub struct Repairs { pub families: List, pub bodies: List, pub tokens: Vec<usize> }
+
+pub fn repairs() -> Repairs uses alloc {
+    let a = cert_text::list();
+    let b = cert_text::list();
+    Repairs { families: a, bodies: b, tokens: vec_new() }
+}
+
+// ---- Values ----------------------------------------------------------------
+
+struct Scope { names: List, types: Vec<u64> }
+
+// The first `most` parameters of this type, each between two texts.
+fn matching(p: &Image, s: &Scope, ty: u64, most: usize, before: &[u8], after: &[u8], out: &mut List) uses alloc {
+    let mut n = 0usize;
+    for i in 0usize..s.types.len() {
+        if n == most { return; }
+        if !core_types::same_type(&p,s.types[i],ty) { continue; }
+        n = n+1;
+        let arg = cert_text::entry(&s.names,i);
+        let mut text = cert_text::copy(&before);
+        put(&mut text,&arg);
+        put(&mut text,&after);
+        cert_text::push(&mut out,&text);
+    }
+}
+
+fn first(p: &Image, s: &Scope, ty: u64) -> Vec<u8> uses alloc {
+    let mut found = cert_text::list();
+    matching(&p,&s,ty,1,b"",b"",&mut found);
+    if cert_text::entries(&found) == 0 { return vec_new(); }
+    cert_text::entry(&found,0)
+}
+
+fn variant_name(p: &Image, body: u64, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    core_types::put_text(&p,get(&p,get(&p,body,core_ids::ENUMDEF_NAME),core_ids::QNAME_NAME),&mut out);
+    put(&mut out,b"::");
+    core_types::put_text(&p,item(&p,get(&p,body,core_ids::ENUMDEF_VARIANTS),i),&mut out);
+    out
+}
+
+// Every field gets the first parameter of its type.
+fn record(p: &Image, s: &Scope, name: &[u8], fields: u64, out: &mut List) uses alloc {
+    let mut text = cert_text::copy(&name);
+    put(&mut text,b"(");
+    for i in 0usize..len(&p,fields) {
+        let value = first(&p,&s,item(&p,fields,i));
+        if value.len() == 0 { return; }
+        if i > 0 { put(&mut text,b", "); }
+        put(&mut text,&value);
+    }
+    put(&mut text,b")");
+    cert_text::push(&mut out,&text);
+}
+
+// Constructors that carry a parameter come before the ones without fields.
+fn variants(p: &Image, s: &Scope, id: u64, out: &mut List) uses alloc {
+    let def = core_types::type_def(&p,id);
+    if tag(&p,def) != core_ids::TYPEDEF_ENUM { return; }
+    let body = payload(&p,def);
+    let mut count = int_types::variant_count(&p,id);
+    if count > 64 { count = 64; }
+    for i in 0usize..count {
+        let name = variant_name(&p,body,i);
+        let fields = int_types::variant_types(&p,id,i as u64);
+        let n = len(&p,fields);
+        if n == 1 {
+            let start = cert_text::fill(b"{}(",&name,b"",b"");
+            matching(&p,&s,item(&p,fields,0),4,&start,b")",&mut out);
+        }
+        else if n > 1 && n <= 8 { record(&p,&s,&name,fields,&mut out); }
+    }
+    for i in 0usize..count {
+        if len(&p,int_types::variant_types(&p,id,i as u64)) != 0 { continue; }
+        let name = variant_name(&p,body,i);
+        cert_text::push(&mut out,&name);
+    }
+}
+
+fn integers(p: &Image, s: &Scope, ty: u64, out: &mut List) uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    core_types::int_name(payload(&p,ty),&mut name);
+    let x = first(&p,&s,ty);
+    if x.len() > 0 {
+        let mut w = lref_text::words();
+        lref_text::set(&mut w,b"x",&x);
+        lref_text::set(&mut w,b"t",&name);
+        let up = lref_text::fill(&w,b"if {x} == {t}::MAX {{ {x} }} else {{ {x} +% 1 }}");
+        cert_text::push(&mut out,&up);
+        let down = lref_text::fill(&w,b"if {x} == {t}::MIN {{ {x} }} else {{ {x} -% 1 }}");
+        cert_text::push(&mut out,&down);
+    }
+    cert_text::push(&mut out,b"0");
+    cert_text::push(&mut out,b"1");
+    let most = cert_text::fill(b"{}::MAX",&name,b"",b"");
+    cert_text::push(&mut out,&most);
+    let least = cert_text::fill(b"{}::MIN",&name,b"",b"");
+    cert_text::push(&mut out,&least);
+}
+
+fn expressions(p: &Image, s: &Scope, ty: u64) -> List uses alloc {
+    let mut out = cert_text::list();
+    matching(&p,&s,ty,4,b"",b"",&mut out);
+    let k = tag(&p,ty);
+    if k == core_ids::TY_OPTION {
+        matching(&p,&s,core_types::ty_child(&p,ty),4,b"Some(",b")",&mut out);
+        cert_text::push(&mut out,b"None");
+    } else if k == core_ids::TY_ENUM { variants(&p,&s,payload(&p,ty),&mut out); }
+    else if k == core_ids::TY_BOOL {
+        cert_text::push(&mut out,b"true");
+        cert_text::push(&mut out,b"false");
+        matching(&p,&s,ty,2,b"!",b"",&mut out);
+    } else if k == core_ids::TY_INT {
+        if !core_types::int_wide(payload(&p,ty)) { integers(&p,&s,ty,&mut out); }
+    } else if k == core_ids::TY_UNIT { cert_text::push(&mut out,b"()"); }
+    out
+}
+
+// ---- Changes ---------------------------------------------------------------
+
+fn code(r: &Rules, n: usize) -> Vec<u8> uses alloc { cert_text::copy(&r.source[lo(&r,n)..hi(&r,n)]) }
+
+fn count_tokens(body: &[u8]) -> usize uses alloc {
+    let mut tree = syn_ast::ast();
+    let mut problems = diag::diagnostics();
+    let tokens = syn_lex::lex(&mut tree,&mut problems,&body,0);
+    syn_lex::count(&tokens)
+}
+
+// One node of the body becomes this text.
+fn suggest(r: &mut Rules, out: &mut Repairs, family: &[u8], n: usize, text: &[u8]) uses alloc {
+    if out.tokens.len() >= MOST { return; }
+    let before = code(&r,n);
+    if lref_text::is(&before,&text) { return; }
+    let mut plain = cert_text::copy(&r.source[lo(&r,r.body)..lo(&r,n)]);
+    put(&mut plain,&text);
+    put(&mut plain,&r.source[hi(&r,n)..hi(&r,r.body)]);
+    let body = lref_rules::rename(&mut r,&plain);
+    for i in 0usize..out.tokens.len() {
+        if cert_text::compare_entry(&out.bodies,i,&body) == 0 { return; }
+    }
+    let size = count_tokens(&body);
+    cell(&mut out.tokens,size);
+    cert_text::push(&mut out.families,&family);
+    cert_text::push(&mut out.bodies,&body);
+}
+
+fn suggest_node(r: &mut Rules, out: &mut Repairs, family: &[u8], n: usize, source: usize) uses alloc {
+    let text = code(&r,source);
+    suggest(&mut r,&mut out,&family,n,&text);
+}
+
+fn suggest_body(r: &mut Rules, out: &mut Repairs, family: &[u8], value: &[u8]) uses alloc {
+    let text = cert_text::fill(b"{ {} }",&value,b"",b"");
+    let body = r.body;
+    suggest(&mut r,&mut out,&family,body,&text);
+}
+
+// The value of an early return, or 0.
+fn exit_value(r: &Rules, stmt: usize) -> usize {
+    if what(&r,stmt) != syn_ast::EXPR_STATEMENT { return 0; }
+    let n = at(&r,stmt,syn_ast::EXPR_STATEMENT_EXPR);
+    if what(&r,n) != syn_ast::IF { return 0; }
+    let inside = at(&r,at(&r,n,syn_ast::IF_THEN),syn_ast::BLOCK_STATEMENTS);
+    let count = length(&r,inside);
+    if count == 0 { return 0; }
+    let last = nth(&r,inside,count-1);
+    if what(&r,last) == syn_ast::RETURN { at(&r,last,syn_ast::RETURN_VALUE) } else { 0 }
+}
+
+// The value at the end of the body, or 0.
+fn result_of(r: &Rules) -> usize {
+    if r.tail != 0 || r.total == 0 { return r.tail; }
+    let last = nth(&r,r.list,r.total-1);
+    if what(&r,last) == syn_ast::RETURN { at(&r,last,syn_ast::RETURN_VALUE) } else { 0 }
+}
+
+// A call that an exit protected may run now, so its duties are proved again.
+fn guards(r: &mut Rules, out: &mut Repairs, exits: &mut Vec<usize>) uses alloc {
+    for i in 0usize..r.total {
+        let stmt = nth(&r,r.list,i);
+        let value = exit_value(&r,stmt);
+        if value == 0 { continue; }
+        cell(&mut exits,value);
+        if exits.len() > 2 { continue; }
+        suggest(&mut r,&mut out,b"remove-guard",stmt,b"");
+        let text = code(&r,value);
+        suggest_body(&mut r,&mut out,b"lift-return",&text);
+    }
+}
+
+fn branches(r: &mut Rules, out: &mut Repairs, exits: &mut Vec<usize>, last: usize) uses alloc {
+    let k = what(&r,last);
+    if k == syn_ast::IF {
+        let hit = at(&r,last,syn_ast::IF_THEN);
+        suggest_node(&mut r,&mut out,b"select-branch",last,hit);
+        let other = at(&r,last,syn_ast::IF_ELSE);
+        if other != 0 && what(&r,other) == syn_ast::BLOCK {
+            suggest_node(&mut r,&mut out,b"select-branch",last,other);
+            let value = at(&r,other,syn_ast::BLOCK_TAIL);
+            if value != 0 { cell(&mut exits,value); }
+        }
+        let value = at(&r,hit,syn_ast::BLOCK_TAIL);
+        if value != 0 { cell(&mut exits,value); }
+    } else if k == syn_ast::MATCH {
+        let arms = at(&r,last,syn_ast::MATCH_ARMS);
+        for i in 0usize..length(&r,arms) { cell(&mut exits,at(&r,nth(&r,arms,i),syn_ast::ARM_BODY)); }
+    } else if k == syn_ast::BINARY {
+        let a = at(&r,last,syn_ast::BINARY_LEFT);
+        let b = at(&r,last,syn_ast::BINARY_RIGHT);
+        suggest_node(&mut r,&mut out,b"project-operand",last,a);
+        suggest_node(&mut r,&mut out,b"project-operand",last,b);
+    }
+}
+
+// The new value of the first assignment to a whole parameter, or 0.
+fn written(r: &Rules, name: &[u8]) -> usize {
+    for i in 0usize..r.total {
+        let stmt = nth(&r,r.list,i);
+        if what(&r,stmt) != syn_ast::ASSIGN { continue; }
+        let place = at(&r,stmt,syn_ast::ASSIGN_PLACE);
+        if lref_text::is(&r.source[lo(&r,place)..hi(&r,place)],&name) { return at(&r,stmt,syn_ast::ASSIGN_VALUE); }
+    }
+    0
+}
+
+fn suggest_entry(r: &mut Rules, out: &mut Repairs, family: &[u8], n: usize, values: &List, i: usize) uses alloc {
+    let text = cert_text::entry(&values,i);
+    suggest(&mut r,&mut out,&family,n,&text);
+}
+
+// The value i of one parameter that the function changes.
+fn write_one(r: &mut Rules, out: &mut Repairs, p: &Image, s: &Scope, k: usize, i: usize) uses alloc {
+    let values = expressions(&p,&s,s.types[k]);
+    if i >= cert_text::entries(&values) { return; }
+    let name = cert_text::entry(&s.names,k);
+    let n = written(&r,&name);
+    if n != 0 { suggest_entry(&mut r,&mut out,b"replace-write",n,&values,i); }
+}
+
+// One result changes at a time. The other paths and the effects before it
+// stay as they are.
+fn replace(r: &mut Rules, out: &mut Repairs, p: &Image, s: &Scope, f: usize, exits: &[usize], last: usize) uses alloc {
+    let values = expressions(&p,&s,lbench_types::returned(&p,f));
+    let mut changed: Vec<usize> = vec_new();
+    for k in 0usize..s.types.len() {
+        if changed.len() < 2 && lbench_types::mode(&p,f,k) == core_ids::PARAMMODE_REFMUT { cell(&mut changed,k); }
+    }
+    for i in 0usize..MOST {
+        if i < cert_text::entries(&values) {
+            if last != 0 { suggest_entry(&mut r,&mut out,b"replace-result",last,&values,i); }
+            if r.total > 0 {
+                let text = cert_text::entry(&values,i);
+                suggest_body(&mut r,&mut out,b"direct-result",&text);
+            }
+            for k in 0usize..exits.len() {
+                if k < 3 { suggest_entry(&mut r,&mut out,b"replace-arm",exits[k],&values,i); }
+            }
+        }
+        for k in 0usize..changed.len() { write_one(&mut r,&mut out,&p,&s,changed[k],i); }
+    }
+}
+
+pub fn generate(r: &mut Rules, p: &Image, f: usize, teacher: usize, out: &mut Repairs, problem: &mut Vec<u8>) -> bool uses alloc {
+    if hi(&r,r.body)-lo(&r,r.body) > 65536 || r.total > 128 {
+        put(&mut problem,b"baseline too large for refinement synthesis");
+        return false;
+    }
+    let names = cert_text::list();
+    let mut s = Scope { names: names, types: vec_new() };
+    let mut n = length(&r,at(&r,teacher,syn_ast::FN_PARAMS));
+    if lbench_types::arity(&p,f) < n { n = lbench_types::arity(&p,f); }
+    for i in 0usize..n {
+        let name = lref_rules::parameter(&r,teacher,i);
+        cert_text::push(&mut s.names,&name);
+        core_types::append(&mut s.types,lbench_types::parameter(&p,f,i));
+    }
+    let mut exits: Vec<usize> = vec_new();
+    guards(&mut r,&mut out,&mut exits);
+    let last = result_of(&r);
+    if last != 0 { branches(&mut r,&mut out,&mut exits,last); }
+    replace(&mut r,&mut out,&p,&s,f,&exits,last);
+    true
+}

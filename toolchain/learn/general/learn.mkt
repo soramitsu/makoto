@@ -30,18 +30,18 @@ mod tree;
 mod bounded;
 mod boosted;
 mod write;
-mod search;
+mod general_search;
 mod parameters;
 mod describe;
 mod distinct;
-mod pool;
+mod general_pool;
 use forms::NONE;
 use model::Models;
 use model::bits;
 use model::signed;
-use search::Config;
-use search::Search;
-use search::Trial;
+use general_search::Config;
+use general_search::Search;
+use general_search::Trial;
 use std::byte_writer::finish;
 use std::byte_writer::number;
 use std::byte_writer::put;
@@ -78,22 +78,22 @@ fn whole(text: &[u8], most: usize) -> usize {
 
 fn family(name: &[u8]) -> usize {
     if equal(&name, b"default") { DEFAULT }
-    else if equal(&name, b"auto") { search::AUTO }
-    else if equal(&name, b"constant") { search::CONSTANT }
-    else if equal(&name, b"scale") { search::SCALE }
-    else if equal(&name, b"affine") { search::AFFINE }
-    else if equal(&name, b"tree") { search::TREE }
-    else if equal(&name, b"relu") { search::RELU }
-    else if equal(&name, b"deep") { search::DEEP }
-    else if equal(&name, b"error-tree") { search::ERROR_TREE }
-    else if equal(&name, b"boosted") { search::BOOSTED }
+    else if equal(&name, b"auto") { general_search::AUTO }
+    else if equal(&name, b"constant") { general_search::CONSTANT }
+    else if equal(&name, b"scale") { general_search::SCALE }
+    else if equal(&name, b"affine") { general_search::AFFINE }
+    else if equal(&name, b"tree") { general_search::TREE }
+    else if equal(&name, b"relu") { general_search::RELU }
+    else if equal(&name, b"deep") { general_search::DEEP }
+    else if equal(&name, b"error-tree") { general_search::ERROR_TREE }
+    else if equal(&name, b"boosted") { general_search::BOOSTED }
     else { NONE }
 }
 
 fn objective(name: &[u8]) -> usize {
-    if equal(&name, b"latency") { search::LATENCY }
-    else if equal(&name, b"accuracy") { search::ACCURACY }
-    else if equal(&name, b"size") { search::SIZE }
+    if equal(&name, b"latency") { general_search::LATENCY }
+    else if equal(&name, b"accuracy") { general_search::ACCURACY }
+    else if equal(&name, b"size") { general_search::SIZE }
     else { NONE }
 }
 
@@ -241,7 +241,7 @@ fn hopeless(c: &Config, trials: &[Trial], first: usize, k: usize, rows: usize) u
     let mut best = u64::MAX;
     for i in first..trials.len() {
         let t = trials[i];
-        if t.outcome == search::OVER_BUDGET && t.most < best { best = t.most; }
+        if t.outcome == general_search::OVER_BUDGET && t.most < best { best = t.most; }
     }
     if best != u64::MAX {
         put(&mut out, b". The closest one has an error of ");
@@ -362,7 +362,7 @@ fn listed(r: &Rows, d: usize, outputs: usize) uses io {
 
 fn learned(r: &Rows, wanted: &Config) -> bool uses io, alloc {
     let outputs = plane_input::OUTPUTS;
-    let mut s = search::start();
+    let mut s = general_search::start();
     let mut trials: Vec<Trial> = vec_new();
     let mut kept = model::empty();
     let mut boxes: Vec<Box> = vec_new();
@@ -377,7 +377,7 @@ fn learned(r: &Rows, wanted: &Config) -> bool uses io, alloc {
         let c = Config { family: wanted.family, objective: wanted.objective, error: if b.low == 0 && b.high == 1 { 0 } else { wanted.error } };
         let first = trials.len();
         let before = s.ranked.len();
-        search::run(&r.x, &y, &b, &c, &mut s, &mut trials, &mut kept);
+        general_search::run(&r.x, &y, &b, &c, &mut s, &mut trials, &mut kept);
         if s.ranked.len() == before { hopeless(&c, &trials, first, k, r.count); return false; }
     }
     let mut choices: Vec<usize> = vec_new();
@@ -420,8 +420,8 @@ fn empty() -> Rows uses alloc {
 }
 
 fn drawn(b: &Box, source: usize, some: bool) -> Vec<u64> uses alloc {
-    if some { return pool::sampled(&b, source); }
-    if source <= EVERY { return pool::everything(&b); }
+    if some { return general_pool::sampled(&b, source); }
+    if source <= EVERY { return general_pool::everything(&b); }
     let out: Vec<u64> = vec_new();
     out
 }
@@ -429,16 +429,16 @@ fn drawn(b: &Box, source: usize, some: bool) -> Vec<u64> uses alloc {
 fn work(wanted: &Config, source: usize, probes: usize) -> u8 uses io, alloc {
     let b = ranges(0);
     let d = b.count;
-    let channel = search::channel(&b) && plane_input::OUTPUTS == 1;
+    let channel = general_search::channel(&b) && plane_input::OUTPUTS == 1;
     let mut c = Config { family: wanted.family, objective: wanted.objective, error: wanted.error };
     if c.family == DEFAULT {
-        c.family = if channel && c.objective == search::LATENCY && source == EVERY && probes == 0 { search::SCALE } else { search::AUTO };
+        c.family = if channel && c.objective == general_search::LATENCY && source == EVERY && probes == 0 { general_search::SCALE } else { general_search::AUTO };
     }
-    if c.family == search::SCALE && !channel {
+    if c.family == general_search::SCALE && !channel {
         report::fail(b"--architecture scale needs one u16 input and one u8 output");
         return 2;
     }
-    let domain = pool::domain(&b);
+    let domain = general_pool::domain(&b);
     let given = source == GIVEN;
     let some = source < EVERY && (source as u64) < domain;
     if !some && !given && source != LABELLED && domain > (distinct::MOST as u64) {

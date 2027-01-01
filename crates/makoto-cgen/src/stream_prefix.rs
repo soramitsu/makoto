@@ -762,10 +762,6 @@ pub(super) fn analyze(
     })
 }
 
-#[cfg(test)]
-#[path = "stream_prefix_tests.rs"]
-mod tests;
-
 /// Included in a library unit that skips a common prefix.
 pub(super) const PRELUDE: &str = include_str!("stream_prefix.h");
 

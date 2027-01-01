@@ -40,7 +40,7 @@ a branch decision, projected path, retirement certificate or result.
   the final retirement list contains each original identity exactly
   once. This is a logical record of when a subtree leaves the model.
   It does not specify the allocation addresses or physical destructor
-  order inside Rust.
+  order inside the interpreter.
 * [DataSuffix.simulation](DataSuffix.lean) relates two deterministic
   drivers for all inputs, including rejected executions. The second
   driver reads the heads of remaining statement lists. Its outcome,
@@ -77,24 +77,24 @@ stores a unit in that field. Validation prevents reads of the hole
 until replacement. The ordinary root drop, other projection cases
 and the independent missing-drop check are unchanged.
 
-The three Rust tests exercise nested fields, replacing and dropping
+Three tests of the interpreter exercise nested fields, replacing and dropping
 a field again, and genuinely missing sibling or replacement drops.
 The last test runs intentionally invalid Core through both validation
 and the unvalidated interpreter to ensure that the diagnostic survives.
 
 ## Measurements
 
-[The Rust harness](raw_data.rs) builds eight Core programs with
-`makoto_validate`. Each pre-repair and repaired program has identical
-canonical bytes. The three accepted programs cover both orders of
+The [observer](../../../native/raw_runs/observe/runs.mkt) runs eight
+[Core programs](../../../native/raw_runs/observe/programs.txt) on the interpreter and on a copy without
+the repair. The three accepted programs cover both orders of
 field destruction, a whole-struct drop after replacement and a
 checked array countdown. All 44 executions matched the two Lean
 drivers on return values or fault class and site, plus per-run ticks.
 There were 27 byte returns, 12 arithmetic overflows and five bounds
-faults over 4,984 ticks. The only production difference was removal
+faults over 4,984 ticks. The only difference between the two interpreters was the removal
 of eight stale diagnostics on successful field-by-field destruction.
 
-Rust rejected the other five programs before execution. On the
+The validator rejected the other five programs before execution. On the
 68 corresponding inputs, Lean reported 59 invalid operations or
 final stores. Four overflows and five bounds faults occurred before
 reaching a missing drop or an unproven access. None returned.
@@ -105,32 +105,35 @@ interpreter reproduced every one of the [earlier control packet](RAW-SEMANTICS.m
 
 ## Reproduction
 
-From the repository root, compare both reports, the pinned pre-repair
-source, the production sources from `75826d8b`, both sets of captured
-programs and the recomputed measurements without executing Lean or Rust.
-Build Kamotsu from this checkout. The launcher extracts the original
-sources with `git archive` unless supplied with `--sources ROOT`.
-The [Makoto comparison](../../../native/raw_runs/src/aggregate.mkt)
-checks each input, outcome, value or fault, tick count and diagnostic.
-
-```sh
-sh formal/lean/audit/S1/raw_data.sh \
-  --archive target/services-02/qualification-semantics-20261222/core-data
-```
-
-A fresh run needs Lean 4.30.0 and `leanchecker`.
-It rebuilds the twelve parent modules and eight data modules,
-checks assumptions on 459 theorem declarations in the eight new
-modules, requires all 44 named results and runs each observation in a separate
-temporary folder.
+Build Kamotsu and `makoto-seed` from this checkout. `KAMOTSU` names the first,
+`MAKOTO_TOOLS` the directory of the second (`target/toolchain`). A fresh run also needs Lean 4.30.0
+and `leanchecker` on the path.
 
 ```sh
 work=$(mktemp -d)
-sh formal/lean/audit/S1/raw_data.sh \
-  --parent target/services-02/qualification-semantics-20261222/core \
-  --work "$work/replay" --jobs 2
-sh toolchain/interp/check.sh target/toolchain/makoto-seed
+sh formal/lean/audit/S1/raw_semantics.sh --work "$work/core" --jobs 2
+sh formal/lean/audit/S1/raw_data.sh --parent "$work/core" --work "$work/data" --jobs 2
+sh formal/lean/audit/S1/raw_data.sh --parent "$work/core" --archive "$work/data"
 ```
+
+The run rebuilds the twelve parent modules and eight data modules,
+checks assumptions on 459 theorem declarations in the eight new
+modules, requires all 44 named results and runs each observation in a separate
+temporary folder. The [Makoto comparison](../../../native/raw_runs/src/aggregate.mkt)
+checks each input, outcome, value or fault, tick count and diagnostic.
+The report has the form of the [control report](RAW-SEMANTICS.md). The
+reader accepts only the digest
+
+`99bc86db6e2fe728e90a66708b3d4e0b020a2b4170fe15059e13af6e18681424`
+
+The record of 22 December 2026 compared the interpreter in Rust before and
+after its repair. Its report has the digest
+`469c7e720397991bc8aee8b087f27f03b49f8791a1b0318c881bd6978ddd4513`. Its
+sources, including the observer in Rust, are in Git revision `75826d8b`, the
+interpreter from before the repair in `8dd6025b`. The counts above are the
+same in both records. With the list of source files that the
+[control report](RAW-SEMANTICS.md) describes, the new observations in the form
+of the old report give exactly the old digest.
 
 For local iteration `--checked DIR` reuses already built parent
 objects after checking their sources. Omit it for independent replay.

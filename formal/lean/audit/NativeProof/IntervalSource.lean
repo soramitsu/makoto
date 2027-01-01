@@ -1,4 +1,4 @@
-/- Generated from ranges.rs by range_rules.py. -/
+/- Generated from np_ranges.mkt. -/
 namespace NativeProof.IntervalArithmetic
 
 def corner0 (al _ah bl _bh : Int) := al * bl
@@ -6,8 +6,10 @@ def corner1 (al _ah _bl bh : Int) := al * bh
 def corner2 (_al ah bl _bh : Int) := ah * bl
 def corner3 (_al ah _bl bh : Int) := ah * bh
 
-def fourLo (a b c d : Int) := min (min (min a b) c) d
-def fourHi (a b c d : Int) := max (max (max a b) c) d
+-- np_ranges folds the four corners in pairs. The nesting does not change the result,
+-- because `min` and `max` are associative, and the proofs accept it as it is.
+def fourLo (a b c d : Int) := min (min a b) (min c d)
+def fourHi (a b c d : Int) := max (max a b) (max c d)
 
 inductive Order | le | lt | ge | gt
 

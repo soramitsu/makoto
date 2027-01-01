@@ -1,0 +1,171 @@
+// The member `model` of a learn.json for a wide record.
+//
+// Interface
+//   model(d, m, l, samples) -> usize     the object in `d`, or NONE when the
+//                       model does not belong to these columns
+//
+// A document sorts its members when it is written. A count above i64::MAX is
+// a FLOAT node with its digits, as in lbench_json.
+use cert_value::Doc;
+use cert_value::NONE;
+use lwide_layout::Layout;
+use lwide_model::Model;
+use lwide_selection::Metrics;
+use lwide_selection::Trial;
+
+// In the order of the constants of general/general_search.
+const FAMILIES: [u8; 60] = b"auto constant scale affine tree relu deep error-tree boosted";
+
+fn count(d: &mut Doc, t: usize, name: &[u8], n: usize) uses alloc { lbench_json::put_count(&mut d,t,&name,n as u64); }
+
+// A member that may be there already.
+fn say(d: &mut Doc, t: usize, name: &[u8], words: &[u8]) uses alloc {
+    let n = cert_value::string(&mut d,&words);
+    cert_value::set(&mut d,t,&name,n);
+}
+
+fn nothing(d: &mut Doc, t: usize, name: &[u8]) uses alloc {
+    let n = cert_value::null(&mut d);
+    cert_value::member(&mut d,t,&name,n);
+}
+
+fn parsed(d: &mut Doc, text: &[u8]) -> usize uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    let at = cert_json::any(&text,&mut d,&mut why);
+    if why.len() > 0 { return NONE; }
+    at
+}
+
+// ---- The search over all families ----------------------------------------------
+
+fn family(t: &Trial) -> Vec<u8> uses alloc {
+    if t.family == lwide_selection::BIT_TREE { return cert_text::copy(b"bit-tree"); }
+    cert_text::word(&FAMILIES,t.family)
+}
+
+fn metrics(d: &mut Doc, t: usize, name: &[u8], m: Metrics) uses alloc {
+    if !m.valid { nothing(&mut d,t,&name); return; }
+    let inner = cert_value::put_table(&mut d,t,&name);
+    count(&mut d,inner,b"exact",m.exact);
+    lbench_json::put_count(&mut d,inner,b"max_error",m.worst);
+}
+
+fn rejection(d: &mut Doc, at: usize, t: &Trial, failure: usize) uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    if t.family == lwide_selection::BIT_TREE && failure != 0 { lwide_texts::tree(failure,&mut why); }
+    else if t.outcome == lwide_search::NO_FIT { cert_text::put(&mut why,b"no fit"); }
+    else if t.outcome == lwide_search::UNSAFE { cert_text::put(&mut why,b"unsafe arithmetic"); }
+    else if t.outcome == lwide_search::OVER_BUDGET { cert_text::put(&mut why,b"error budget"); }
+    else if t.outcome == lwide_search::DUPLICATE { cert_text::put(&mut why,b"duplicate model"); }
+    if why.len() == 0 { nothing(&mut d,at,b"rejection"); } else { cert_value::put_text(&mut d,at,b"rejection",&why); }
+}
+
+fn trial(d: &mut Doc, t: &Trial, failure: usize) -> usize uses alloc {
+    let out = cert_value::table(&mut d);
+    let name = family(&t);
+    cert_value::put_text(&mut d,out,b"family",&name);
+    if t.family == lwide_selection::BIT_TREE { nothing(&mut d,out,b"capacity"); } else { count(&mut d,out,b"capacity",t.capacity); }
+    if t.family == lwide_search::BOOSTED { count(&mut d,out,b"depth_limit",t.limit); }
+    count(&mut d,out,b"refit_rows",t.refit);
+    metrics(&mut d,out,b"validation_before_refit",t.validation);
+    metrics(&mut d,out,b"score",t.score);
+    if t.outcome == lwide_search::NO_FIT || t.outcome == lwide_search::UNSAFE {
+        nothing(&mut d,out,b"cost");
+        nothing(&mut d,out,b"size");
+    } else {
+        count(&mut d,out,b"cost",t.cost);
+        count(&mut d,out,b"size",t.size);
+    }
+    rejection(&mut d,out,&t,failure);
+    out
+}
+
+fn trials(d: &mut Doc, out: usize, m: &Model) uses alloc {
+    count(&mut d,out,b"training_rows",m.search.training);
+    count(&mut d,out,b"validation_rows",m.search.validation);
+    let list = cert_value::put_array(&mut d,out,b"numeric_columns");
+    for i in 0usize..m.search.numeric.columns.len() {
+        let n = cert_value::integer(&mut d,m.search.numeric.columns[i] as i64);
+        cert_value::push(&mut d,list,n);
+    }
+    count(&mut d,out,b"selected_trial",m.search.selected);
+    let all = cert_value::put_array(&mut d,out,b"trials");
+    for i in 0usize..lwide_selection::count(&m.search) {
+        match lwide_selection::trial(&m.search,i) {
+            Some(t) => {
+                let row = trial(&mut d,&t,m.search.bit_problem);
+                cert_value::push(&mut d,all,row);
+                if i == m.search.selected {
+                    let name = family(&t);
+                    count(&mut d,out,b"refit_rows",t.refit);
+                    say(&mut d,out,b"family",&name);
+                }
+            },
+            None => {},
+        }
+    }
+}
+
+fn numeric(d: &mut Doc, m: &Model) -> usize uses alloc {
+    let cells = lwide_model::chosen(&m.search);
+    let fields = match parameters::fields(&cells,m.search.numeric.columns.len()) { Some(text) => text, None => { return NONE; }, };
+    let mut text = cert_text::copy(b"{");
+    cert_text::put(&mut text,&fields);
+    cert_text::put(&mut text,b"}");
+    parsed(&mut d,&text)
+}
+
+fn shared(d: &mut Doc, out: usize, m: &Model, l: &Layout) uses alloc {
+    let columns = lwide_model::features(&m);
+    let names = cert_value::put_array(&mut d,out,b"active_features");
+    for i in 0usize..columns.len() { let j = columns[i]; cert_value::push_text(&mut d,names,&l.display[l.names[j]..l.names[j+1]]); }
+    let list = cert_value::put_array(&mut d,out,b"active_columns");
+    for i in 0usize..columns.len() { let n = cert_value::integer(&mut d,columns[i] as i64); cert_value::push(&mut d,list,n); }
+    count(&mut d,out,b"max_error",0);
+    count(&mut d,out,b"scalar_coordinates",l.widths.len());
+    count(&mut d,out,b"input_bits",lwide_layout::bits(&l));
+    count(&mut d,out,b"output_bits",l.output);
+}
+
+pub fn model(d: &mut Doc, m: &Model, l: &Layout, samples: usize) -> usize uses alloc {
+    if m.kind == lwide_model::TREES {
+        let text = match lwide_forest_report::parameters(&m.bits,samples,&l) { Some(words) => words, None => { return NONE; }, };
+        return parsed(&mut d,&text);
+    }
+    if m.kind == lwide_model::GRAPH {
+        let text = match lwide_graph_report::parameters(&m.graph,samples,&l) { Some(words) => words, None => { return NONE; }, };
+        return parsed(&mut d,&text);
+    }
+    if m.kind == lwide_model::EXPANSION {
+        let text = match lwide_expand_report::parameters(&m.expansion,samples,&l) { Some(words) => words, None => { return NONE; }, };
+        return parsed(&mut d,&text);
+    }
+    if m.kind == lwide_model::MEMORY {
+        let text = match lwide_memory_report::parameters(&m.memory,samples,&l.widths,&l.display,&l.names) { Some(words) => words, None => { return NONE; }, };
+        return parsed(&mut d,&text);
+    }
+    if m.kind == lwide_model::PROGRAM {
+        let out = cert_value::table(&mut d);
+        lwide_program::describe(&mut d,out,&m.program);
+        shared(&mut d,out,&m,&l);
+        count(&mut d,out,b"observations",samples+lwide_model::queries(&m));
+        count(&mut d,out,b"training_rows",samples);
+        return out;
+    }
+    if m.kind != lwide_model::AUTOMATIC { return NONE; }
+    if !lwide_model::numeric(&m) {
+        let text = match lwide_forest_report::parameters(&m.search.bits,samples,&l) { Some(words) => words, None => { return NONE; }, };
+        let out = parsed(&mut d,&text);
+        if out == NONE { return NONE; }
+        say(&mut d,out,b"architecture",b"auto");
+        trials(&mut d,out,&m);
+        return out;
+    }
+    let out = numeric(&mut d,&m);
+    if out == NONE { return NONE; }
+    shared(&mut d,out,&m,&l);
+    count(&mut d,out,b"observations",samples);
+    cert_value::put_text(&mut d,out,b"architecture",b"auto");
+    trials(&mut d,out,&m);
+    out
+}

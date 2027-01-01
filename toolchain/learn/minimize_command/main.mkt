@@ -1,0 +1,388 @@
+// learn-minimize: search the inputs of a function of a checked package for
+// the least output. `kamotsu learn --minimize` proves the package and starts
+// this program.
+//
+//   learn-minimize CORE OPTIONS SOURCES REVIEW human|json
+//
+//   CORE      the program in Core
+//   OPTIONS   a file with the words after `kamotsu learn`, each ended by a
+//             zero byte
+//   SOURCES   the digest of the inputs of the package, for the report
+//   REVIEW    the review digest of the package, for the report, or `-`
+//
+// Status: 0 with a result, 1 when the target was missed or the search was
+// refused, 2 for a wrong command line or an unreadable program.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::put;
+use domain::Axis;
+use image::Image;
+use int_report::Report;
+use int_state::Exec;
+use lmin_channel::Child;
+use lmin_options::Options;
+use lmin_rows::Domain;
+use lmin_trace::Identity;
+use lmin_worker::Job;
+use lmin_worker::Tally;
+use saved::Issue;
+use session::Summary;
+use std::byte_writer::Writer;
+use std::file_args::path_argument;
+
+const FAILURE: u8 = 1;
+const USAGE: u8 = 2;
+
+fn complain(words: &[u8]) -> u8 uses io {
+    eprint_bytes(b"learn-minimize: ");
+    eprint_bytes(&words);
+    eprint_bytes(b"\n");
+    USAGE
+}
+
+fn read_words(path: &[u8], out: &mut List) -> bool uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,16777216) { Ok(found) => found, Err(_) => { return false; }, };
+    let mut at = 0usize;
+    while at < data.len() {
+        let end = std::bytes::find(&data,b"\0",at);
+        if end == data.len() { return false; }
+        cert_text::push(&mut out,&data[at..end]);
+        at = end+1;
+    }
+    true
+}
+
+fn load(core: &[u8]) -> Option<Image> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    image::decode(&s,ty,&core)
+}
+
+// The digest that identifies a function with everything it calls.
+fn model(core: &[u8], fid: usize, rows: bool) -> Vec<u8> uses alloc {
+    let made = match digest(&core,fid,rows) { Some(found) => found, None => { return vec_new(); }, };
+    made
+}
+
+fn digest(core: &[u8], fid: usize, rows: bool) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_object::checked(&core)?;
+    let mut g = id_graph::tables(&doc)?;
+    let mut words: Vec<u8> = vec_new();
+    if rows { let found = id_graph::vector_model(&doc,fid,&mut g)?; put(&mut words,&found); }
+    else { let found = id_graph::model(&doc,fid,false,&mut g)?; put(&mut words,&found); }
+    let sum = id_graph::digest(&words)?;
+    std::bytes::concat(b"sha256:",&sum)
+}
+
+// A function whose outputs can be observed. The report states what the
+// program returned, so it needs neither visibility nor a contract.
+fn measurable(p: &Image, core: &[u8], name: &[u8], problem: &mut Vec<u8>) -> usize uses alloc {
+    let fid = lmin_shape::function(&p,&name);
+    if fid == lmin_shape::NOWHERE {
+        let why = fill(b"unknown function `{}`",&name,b"",b"");
+        put(&mut problem,&why);
+        return fid;
+    }
+    let mut good = !lmin_shape::tests(&p,fid);
+    if good && !lmin_shape::pure(&p,fid) {
+        // A function that allocates its rows has a digest of its own kind.
+        good = false;
+        if lmin_shape::makes_rows(&p,lmin_shape::output(&p,fid)) { let words = model(&core,fid,true); good = words.len() > 0; }
+    }
+    if !good {
+        let why = fill(b"`{}` must be total and pure",&name,b"",b"");
+        put(&mut problem,&why);
+    }
+    fid
+}
+
+fn integer(p: &Image, ty: u64) -> bool { image::tag(&p,ty) == core_ids::TY_INT || core_types::is_big(&p,ty) }
+
+fn same_parameters(p: &Image, a: usize, b: usize) -> bool uses alloc {
+    if lmin_shape::arity(&p,a) != lmin_shape::arity(&p,b) { return false; }
+    for i in 0usize..lmin_shape::arity(&p,a) {
+        if lmin_shape::mode(&p,a,i) != lmin_shape::mode(&p,b,i)
+            || !core_types::same_type(&p,lmin_shape::parameter(&p,a,i),lmin_shape::parameter(&p,b,i)) { return false; }
+    }
+    true
+}
+
+// A guide takes the inputs of the objective and cannot reach it, because
+// every call of the objective has to be counted.
+fn guide(p: &Image, core: &[u8], o: &Options, objective: usize, problem: &mut Vec<u8>) -> usize uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    let fid = measurable(&p,&core,&o.guide,&mut why);
+    let mut form: Vec<u8> = vec_new();
+    if why.len() == 0 {
+        if !same_parameters(&p,objective,fid) { put(&mut form,b"{} needs the parameters of {}"); }
+        else if !integer(&p,lmin_shape::output(&p,fid)) { put(&mut form,b"{} needs a single integer result"); }
+        else if lmin_shape::guarded(&p,fid) { put(&mut form,b"{} cannot have a precondition"); }
+        else if lmin_shape::reaches(&p,fid,objective) { put(&mut form,b"{} evaluates {}"); }
+        let whole = fill(&form,&o.guide,&o.item,b"");
+        put(&mut why,&whole);
+    }
+    if why.len() > 0 { put(&mut problem,b"--guide: "); put(&mut problem,&why); }
+    fid
+}
+
+fn identify(me: &mut Identity, p: &Image, o: &Options, fid: usize) uses alloc {
+    put(&mut me.item,&o.item);
+    for i in 0usize..lmin_shape::arity(&p,fid) {
+        let mut name: Vec<u8> = vec_new();
+        core_types::display(&p,lmin_shape::parameter(&p,fid,i),&mut name);
+        cert_text::push(&mut me.inputs,&name);
+    }
+    core_types::display(&p,lmin_shape::output(&p,fid),&mut me.output);
+}
+
+// The candidates of a pool as they are saved and reported.
+fn describe(b: &Domain, out: &mut Vec<u8>) uses alloc {
+    put(&mut out,b"{\"digest\":");
+    diag::put_json_string(&mut out,&b.digest);
+    if b.form == lmin_rows::ENCODED {
+        put(&mut out,b",\"feature_min\":[");
+        for i in 0usize..b.least.len() {
+            if i > 0 { put(&mut out,b","); }
+            cert_text::signed(&mut out,b.least[i]);
+        }
+        put(&mut out,b"],\"features\":");
+        lmin_json::put_list(&mut out,&b.names);
+        put(&mut out,b",\"kind\":");
+        diag::put_json_string(&mut out,&b.shape);
+    } else { put(&mut out,b",\"kind\":\"numeric\""); }
+    put(&mut out,b",\"rows\":");
+    cert_text::number(&mut out,b.count as u64);
+    put(&mut out,b"}");
+}
+
+// What the search takes as the identity of its measurements.
+fn identity(me: &Identity, o: &Options) -> Vec<u8> uses alloc {
+    let mut out = copy(b"{\"item\":");
+    diag::put_json_string(&mut out,&me.item);
+    put(&mut out,b",\"teacher_model\":");
+    diag::put_json_string(&mut out,&me.model);
+    put(&mut out,b",\"input_types\":");
+    lmin_json::put_list(&mut out,&me.inputs);
+    put(&mut out,b",\"output_type\":");
+    diag::put_json_string(&mut out,&me.output);
+    put(&mut out,b",\"guide\":");
+    if o.guide.len() > 0 { diag::put_json_string(&mut out,&o.guide); } else { put(&mut out,b"null"); }
+    if me.domain.len() > 0 { put(&mut out,b",\"domain\":"); put(&mut out,&me.domain); }
+    put(&mut out,b"}");
+    out
+}
+
+// What is searched. The interpreter keeps the arguments of encoded rows.
+fn domain(b: &mut Domain, rows: &mut Vec<BigInt>, x: &mut Exec, p: &Image, o: &Options, j: &mut Job, problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let fid = j.objective;
+    let traced = o.guide.len() > 0 || o.save.len() > 0 || o.resume.len() > 0;
+    let mut returned: Vec<u8> = vec_new();
+    core_types::display(&p,lmin_shape::output(&p,fid),&mut returned);
+    if o.inputs.len() > 0 {
+        if !lmin_shape::signature(&p,fid,&mut problem) { return false; }
+        let form = lmin_encoded::form(&p,fid,&mut problem);
+        if problem.len() > 0 { return false; }
+        if form != lmin_encoded::NONE {
+            if !lmin_rows::outcome(&mut b,&returned) { return false; }
+            j.pooled = true;
+            return lmin_encoded::load(&mut b,&mut rows,&mut x.h,&p,fid,form,&o.inputs,&mut j.args,&mut problem);
+        }
+    }
+    if !lmin_rows::outcome(&mut b,&returned) || !lmin_rows::types(&mut b,&p,fid,&mut problem) { return false; }
+    let mut strict = traced || core_types::is_big(&p,lmin_shape::output(&p,fid));
+    for i in 0usize..b.axes.len() { if b.axes[i] == int_heap::BIGINT || b.axes[i] == int_heap::BIGUINT { strict = true; } }
+    if o.inputs.len() > 0 { return lmin_rows::pool(&mut b,&mut rows,&o.inputs,strict,&mut problem); }
+    lmin_rows::bounds(&mut b,&o.bounds,strict,&mut problem)
+}
+
+struct Found { whole: Vec<u8>, reason: usize }
+
+fn launch(b: &Domain, rows: &[BigInt], id: &[u8], o: &Options, stream: i64, point: &mut Vec<BigInt>, proposal: &mut Vec<BigInt>,
+          out: &mut Writer, issue: &mut Issue) -> Option<Summary> uses alloc,time,io,fs,rand,net {
+    let source = score::source(stream,o.guide.len() > 0,b.form == lmin_rows::ENCODED);
+    let target = saved::decimal(&o.at_most);
+    let output = b.output;
+    let mut data: Vec<BigInt> = vec_new();
+    let mut types: Vec<Axis> = vec_new();
+    lmin_rows::ranges(&b,&mut types);
+    let prior = lmin_files::actual(&o.resume);
+    if b.form == lmin_rows::BOX {
+        let mut limits: Vec<Axis> = vec_new();
+        lmin_rows::limits(&b,&mut limits);
+        return session::search(source,&id,&types,&output,&limits,o.probes,target,&prior,&o.save,&mut data,
+            &mut point,&mut proposal,true,&mut out,&mut issue);
+    }
+    let table = score::inputs(b.width);
+    session::pool(source,&id,&types,&output,&rows,&table,o.probes,target,&prior,&o.save,&data,
+        &mut point,&mut proposal,true,&mut out,&mut issue)
+}
+
+// Search, and end the process that measures.
+fn search(b: &Domain, rows: &[BigInt], me: &Identity, o: &Options, child: Child, point: &mut Vec<BigInt>, proposal: &mut Vec<BigInt>,
+          found: &mut Found, t: &mut Tally) -> Option<Summary> uses alloc,time,io,fs,rand,net {
+    let id = identity(&me,&o);
+    let mut out = std::byte_writer::writer();
+    let mut issue = Issue { reason: 0 };
+    let made = launch(&b,&rows,&id,&o,child.stream,&mut point,&mut proposal,&mut out,&mut issue);
+    lmin_worker::tally(child.stream,&mut t);
+    let _status = lmin_channel::stop(child);
+    found.reason = issue.reason;
+    std::byte_writer::put(&mut out,b"}}");
+    let words = std::byte_writer::finish(out)?;
+    put(&mut found.whole,&words);
+    made
+}
+
+fn unsaved(o: &Options) -> Vec<u8> uses alloc,env,fs {
+    let why = lmin_files::problem(&o.save);
+    fill(b"cannot save the search to {}: {}",&o.save,&why,b"")
+}
+
+// The session says only that there is no result. The process that measured
+// knows whether the objective failed, and what it returned last.
+fn unfinished(o: &Options, t: &Tally, reason: usize, best: &[BigInt]) -> Vec<u8> uses alloc,env,fs {
+    if !t.known { return copy(b"the interpreter ended before it answered"); }
+    let again = best.len() > 0 && t.calls == 1;
+    if t.failure.len() > 0 {
+        let mut out = copy(&t.failure);
+        if o.save.len() == 0 || again { return out; }
+        if reason == session::UNSAVED { put(&mut out,b". Also, "); let why = unsaved(&o); put(&mut out,&why); }
+        else { put(&mut out,b". Earlier measurements were saved"); }
+        return out;
+    }
+    if reason == session::UNWRITABLE { return unsaved(&o); }
+    if again {
+        match saved::decimal(&t.last) {
+            Some(y) => {
+                if y != best[0] {
+                    let wanted = lmin_rows::digits(best[0]);
+                    return fill(b"cannot resume: {} returned {} for the best saved input, not {}",&o.item,&t.last,&wanted);
+                }
+            },
+            None => {},
+        }
+    }
+    copy(b"the search ended without a result")
+}
+
+struct Task { core: Vec<u8>, sources: Vec<u8>, review: Vec<u8>, json: bool }
+
+fn refuse(k: &Task, p: &Image, message: &[u8]) -> u8 uses alloc,io {
+    let mut r = int_report::report(k.json,!k.json);
+    let s = int_report::sources(&p);
+    let none = int_report::notes();
+    int_report::diagnostic(&mut r,&p,&s,b"K0603",0,&message,&none);
+    int_report::flush(&mut r);
+    FAILURE
+}
+
+fn stopped(k: &Task, p: &Image, o: &Options, t: &Tally, reason: usize, best: &[BigInt]) -> u8 uses alloc,env,fs,io {
+    let why = unfinished(&o,&t,reason,&best);
+    refuse(&k,&p,&why)
+}
+
+// Everything that has to hold before the first call.
+fn prepare(k: &Task, p: &Image, o: &Options, x: &mut Exec, b: &mut Domain, rows: &mut Vec<BigInt>, me: &mut Identity, j: &mut Job, best: &mut Vec<BigInt>,
+           problem: &mut Vec<u8>) -> bool uses alloc,env,fs {
+    let fid = measurable(&p,&k.core,&o.item,&mut problem);
+    if problem.len() > 0 { return false; }
+    let ty = lmin_shape::output(&p,fid);
+    if !integer(&p,ty) { put(&mut problem,b"--minimize needs a single integer result"); return false; }
+    let words = model(&k.core,fid,false);
+    if words.len() == 0 { put(&mut problem,b"cannot identify the objective's executable closure"); return false; }
+    put(&mut me.model,&words);
+    identify(&mut me,&p,&o,fid);
+    match saved::decimal(&o.at_most) {
+        Some(limit) => {
+            let known = lmin_rows::outcome(&mut b,&me.output);
+            let range = b.output;
+            if !known || !saved::within(&range,limit) {
+                let why = fill(b"--at-most {} is outside {}",&o.at_most,&me.output,b"");
+                put(&mut problem,&why);
+                return false;
+            }
+        },
+        None => {},
+    }
+    if !int_admit::admitted(&p,&mut problem) { return false; }
+    j.objective = fid;
+    if o.guide.len() > 0 {
+        let advisor = guide(&p,&k.core,&o,fid,&mut problem);
+        if problem.len() > 0 { return false; }
+        j.guide = advisor;
+    }
+    if !domain(&mut b,&mut rows,&mut x,&p,&o,&mut j,&mut problem) { return false; }
+    if b.form != lmin_rows::BOX { describe(&b,&mut me.domain); }
+    if lmin_files::taken(&o.save,&o.resume) {
+        let why = fill(b"{} already exists. Add --resume with the same file to continue it",&o.save,b"",b"");
+        put(&mut problem,&why);
+        return false;
+    }
+    if o.resume.len() == 0 { return true; }
+    let mut why: Vec<u8> = vec_new();
+    if lmin_trace::check(&b,&rows,&me,&o.resume,&mut best,&mut why) { return true; }
+    put(&mut problem,b"cannot resume: ");
+    put(&mut problem,&why);
+    false
+}
+
+fn minimize(k: &Task, p: &Image, o: &Options) -> u8 uses alloc,env,fs,io,time,rand,net {
+    let mut problem: Vec<u8> = vec_new();
+    let mut x = int_state::exec(&p);
+    x.check = false;
+    let mut b = lmin_rows::domain();
+    let mut me = lmin_trace::identity();
+    let mut j = lmin_worker::job();
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut best: Vec<BigInt> = vec_new();
+    if !prepare(&k,&p,&o,&mut x,&mut b,&mut rows,&mut me,&mut j,&mut best,&mut problem) { return refuse(&k,&p,&problem); }
+    let child = lmin_worker::run(&mut x,&p,&j);
+    if child.process <= 0 || child.stream <= 0 { return refuse(&k,&p,b"cannot start a process for the interpreter"); }
+    let mut found = Found { whole: vec_new(), reason: 0 };
+    let mut point: Vec<BigInt> = vec_new();
+    let mut proposal: Vec<BigInt> = vec_new();
+    let mut t = lmin_worker::blank();
+    let s = match search(&b,&rows,&me,&o,child,&mut point,&mut proposal,&mut found,&mut t) { Some(summary) => summary, None => { return stopped(&k,&p,&o,&t,found.reason,&best); }, };
+    if k.json {
+        let line = lmin_report::record(&o,&me,&b,&k.sources,&k.review,&s,&t,&point,&proposal,&found.whole);
+        if line.len() == 0 { return refuse(&k,&p,b"cannot write the report of the search"); }
+        print_bytes(&line);
+        print_bytes(b"\n");
+    } else {
+        let lines = lmin_report::text(&o,&b,&s,&point,lmin_report::falls(&found.whole));
+        print_bytes(&lines);
+    }
+    // The result stands even when the file could not be completed.
+    if found.reason == session::UNSAVED { let why = unsaved(&o); return refuse(&k,&p,&why); }
+    if lmin_report::met(&o,&s) { 0 } else { FAILURE }
+}
+
+fn argument(i: usize) -> Vec<u8> uses alloc,env {
+    let words = match path_argument(i) { Some(found) => found, None => { return vec_new(); }, };
+    words
+}
+
+fn main() -> u8 uses alloc,env,fs,io,time,rand,net {
+    let mut tail = [0u8;1];
+    let file = argument(1);
+    let words = argument(2);
+    let sources = argument(3);
+    let mut review = argument(4);
+    if std::byte_index::compare(&review,b"-") == 0 { review = vec_new(); }
+    let form = argument(5);
+    let json = std::byte_index::compare(&form,b"json") == 0;
+    if os_arg(6,&mut tail) != -2 || !json && std::byte_index::compare(&form,b"human") != 0 {
+        return complain(b"expected CORE OPTIONS SOURCES REVIEW human|json");
+    }
+    let mut list = cert_text::list();
+    if !read_words(&words,&mut list) { return complain(b"cannot read the options"); }
+    let o = lmin_options::read(&list);
+    if o.problem.len() > 0 { return complain(&o.problem); }
+    // An image takes several times the size of its text. The reference has no
+    // limit of its own, and memory that runs out refuses the program.
+    let core = match std::file_snapshot::read(&file,4294967296) { Ok(data) => data, Err(_) => { return complain(b"cannot read the program"); }, };
+    let k = Task { core: core, sources: sources, review: review, json: json };
+    let p = match load(&k.core) { Some(found) => found, None => { return complain(b"cannot read the program"); }, };
+    minimize(&k,&p,&o)
+}

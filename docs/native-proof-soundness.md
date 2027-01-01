@@ -7,8 +7,18 @@ profile 4. The [decoder fixtures](../formal/lean/audit/NativeProof/evidence_deco
 cover both versions, with an optional Boolean `prepared` field whose
 canonical spelling is `true` when present. The earlier counts of released
 certificates below describe the profile-3 corpus. For either profile, the
-Rust statement generator and the link from each regenerated goal to the
-original source remain separate obligations.
+[statement generator](../toolchain/obligations/ob_term.mkt) of the toolchain
+and the link from each regenerated goal to the original source remain
+separate obligations.
+
+The toolchain is written in Makoto, and the source audits below read and run
+its modules. An older count that was taken with the Rust implementation, last
+at revision `48cecfbf`, is marked as measured with the former Rust program.
+Such a count is a record and says nothing about the present modules. Where an
+argument stops at the implementation, it stops at the named Makoto module, and
+so at what turns this module into a program. That is the Makoto front end, the
+C emitter, the C compiler and the
+[compiler seed](../toolchain/README.md#start-without-rust).
 
 ## Structured control and nested loans
 
@@ -83,7 +93,9 @@ its contract. [The release replay](../formal/lean/audit/S1/CORE-VC-MIXED.md)
 checks three actual caller programs with 28 receipts. The theorem
 assumes a qualified arithmetic kernel. Relating the handwritten
 readers, obligation generator and execution rules to the production
-Rust implementation for all accepted Core remains open.
+modules for all accepted Core remains open. These are the
+[obligation generator](../toolchain/obligations/ob_exec.mkt) and the
+[interpreter](../toolchain/interp/int_exec.mkt).
 
 The [nested path theorems](../formal/lean/audit/S1/NESTED-LOANS.md)
 cover restoration through struct fields, array and vector indices and
@@ -109,7 +121,8 @@ A possibly missing field prevents an overlapping read. Replacing an
 owning field requires that every incoming path has released it.
 Collapsing child holes must preserve any outstanding destructor or
 linear move obligation. The bounded comparison exercises actual Core
-validation. General agreement of the Rust analysis with the abstract
+validation. General agreement of the
+[validator's analysis](../toolchain/validate/val_body.mkt) with the abstract
 execution rules and soundness of the generated destructors remain open.
 
 The [host table](../formal/lean/audit/S1/inventory/hosts/src/main.mkt) covers all
@@ -450,8 +463,9 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    [Woven](../formal/lean/audit/S1/WovenRelease.lean) covers two wide
    calls on distinct roots in nested loops. The second call depends on
    a byte read after the first attempt.
-   A general proof of the Rust generator remains open.
-   The [length search](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
+   A general proof of the [generator](../toolchain/obligations/ob_exec.mkt)
+   remains open.
+   The [length search](../toolchain/nativesearch/ns_tree.mkt)
    proposes an existing premise split followed by option constructor
    splits. The native tree checker regenerates both children at each
    split and checks all leaves. The search has no role in verification.
@@ -461,7 +475,7 @@ The [S1 audit](../formal/lean/audit/S1/README.md) separates three claims.
    call results and checks that returns leave no live boxes. It does
    not establish heap reclamation. Projected calls through arbitrary
    control flow, partial moves and other noncopy aggregates remain open.
-   A universal correspondence with Rust remains open. The constructor
+   A universal correspondence with the production modules remains open. The constructor
    inventory only detects drift. The audit makes no production promotion,
    machine-code refinement or change to the trust assigned to a profile.
 
@@ -479,8 +493,9 @@ changed. That rule was too weak in three ways:
 - An exclusive loan of a range of vectors kept the lengths of those vectors.
 
 At `5b1c1a10` every obligation of `replace` in the
-[regression test](../crates/kamotsu/tests/stale_index.rs) was proved, and its
-release wrote eight bytes outside its heap block. The rules are stated in
+[regression test](../toolchain/package-tests/stale-index.sh) was proved, and its
+release wrote eight bytes outside its heap block. This was observed with the
+former Rust compiler. The rules are stated in
 [ch. 03 §6.3](../kotowari/03-core.md), and the front end reports `E0668`.
 Replay a certificate that was made before this repair with the repaired
 compiler, which validates the Core again.
@@ -493,8 +508,8 @@ Norito, SHA-2 or fixture goal changed. The
 in the front end, the validator, Ukehi and the goal translation.
 
 ```sh
-cargo test --locked --offline -p makoto-validate --lib
-cargo test --release --locked --offline -p kamotsu --test stale_index
+sh toolchain/validate/check.sh
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed stale-index
 ```
 
 ## Variables with one identity in the goal evaluator
@@ -510,13 +525,12 @@ place of a goal. The evaluator read such a goal wrongly in two ways:
 
 The checker now refuses a goal in which an identity repeats in scope. It tests the
 regenerated goal, the prepared goal, each subgoal and the input of each translation.
-[Scopes](../crates/ukehi/src/scope.rs) An arm whose name is in use yields no fact.
+[Scopes](../toolchain/nativeproof/np_goal.mkt) An arm whose name is in use yields no fact.
 Opening a quantifier gives its copies in the premises new identities. No source program
 is known to reach either error. A repository audit found both, not an outside review.
 
 ```sh
-cargo test --locked --offline -p ukehi --lib -- scope an_arm_whose_name_is_in_use
-cargo test --locked --offline -p kamotsu --lib native_proof::quantifiers
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases
 bash formal/lean/audit/NativeProof/evidence_decoder.sh --wire
 ```
 
@@ -538,7 +552,7 @@ definition in the previous checked release. The [pins](../libraries/studies/host
 are fixed source inputs. Verification reconstructs the complete graph and
 compares its digest before using any instance.
 
-This interpretation trusts the [graph encoder](../crates/makoto-core/src/contract_model.rs),
+This interpretation trusts the [graph encoder](../toolchain/interp/int_model.mkt),
 the Core digest domain and collision resistance, in addition to the
 interpreter and projection assumptions below. The encoder must preserve
 the meaning of each reachable operation, constant, type and write,
@@ -550,7 +564,7 @@ routing and wire data. It does not prove the encoder or transfer sound.
 
 The compiler applies the relation at concrete calls in eligible tests
 and [symbolically in ordinary functions](../kotowari/A3-native-linear.md#symbolic-callers).
-The [symbolic executor](../crates/ukehi/src/symex/symbolic_models.rs)
+The [symbolic executor](../toolchain/obligations/ob_exec.mkt)
 must preserve the entry snapshot, guard each path and attach the entire
 result and mutable output tuple to the same return. Ordinary witnesses
 forget the new facts and their private binders. Symbolic witnesses are
@@ -560,7 +574,8 @@ state, model graph or expected value of an assertion.
 The [Lean argument](../formal/lean/audit/NativeProof/SymbolicModels.lean)
 covers pure call congruence, guarded return summaries and erasure under
 explicit path simulation and freshness hypotheses. Instantiating these
-hypotheses for arbitrary Rust executions remains a trust boundary.
+hypotheses for arbitrary executions of the production modules remains a
+trust boundary.
 A helper postcondition or loop invariant may support a caller while the
 corresponding callee obligation is open. Only complete package replay
 and the assumption ledger establish the release gate. The arithmetic
@@ -585,11 +600,11 @@ to this fixture. General path simulation and freshness are still assumed.
 
 [Finite equations](../kotowari/A3-native-linear.md#finite-function-contracts)
 extend the trusted rules-2 translation for programs that declare them.
-The [callee check and caller transfer](../crates/makoto-interp/src/exec/contract_cases.rs)
+The [callee check and caller transfer](../toolchain/interp/int_contract.mkt)
 play different roles. The first compares each equation with a bounded
 pure Core computation. The second resolves calls from the checked table
-alone. [Projection](../crates/ukehi/src/contract_cases.rs) binds reached
-values to the versions at the assertion. The [ground checker](../crates/ukehi/src/ground/contract_cases.rs)
+alone. [Projection](../toolchain/obligations/ob_contract.mkt) binds reached
+values to the versions at the assertion. The [ground checker](../toolchain/obligations/ob_ground.mkt)
 consumes the resulting logical hypothesis and the original claim.
 
 The arithmetic proof covers the prepared goal. The bootstrap additionally
@@ -602,11 +617,12 @@ the typed equations to the Core call semantics and show that every reached
 state satisfies one projected disjunct. In particular, unreachability
 requires a completed transfer. Failure to find a case cannot prove it.
 
-The [release tests](../crates/kamotsu/tests/native_proofs.rs) exercise
+The [contract tests](../toolchain/package-tests/proof-contracts.sh) and the
+[release test](../toolchain/package-tests/proof-contracts-release.sh) exercise
 both loop visits, mutable outputs, an unreachable assertion, a reachable
 false assertion, a failed precondition, absent and unused false equations,
 a different implementation satisfying both equations, changed evidence,
-locked rebuild and verification with Lean hidden. [Substitution tests](../crates/kamotsu/tests/compat.rs)
+locked rebuild and verification with Lean hidden. [Substitution tests](../toolchain/driver/dr_compat_check.sh)
 exercise extension, removal and positional layout changes. The
 [ARM64 inventory](arm64-qualification-inventory.md) covers a separate
 question about generated machine code.
@@ -625,28 +641,32 @@ other inputs or the [linked machine instructions](arm64-qualification-inventory.
 
 ## Trait refinement under profile 4
 
-The [front end](../crates/makoto-front/src/traits.rs) selects a concrete
+The [front end](../toolchain/front/fr_items.mkt) selects a concrete
 implementation and binds its contract to the trait parameters by position.
 When the implementation states its own contract,
-[Ukehi](../crates/ukehi/src/enumerate.rs) checks each of its requirements
+[Ukehi](../toolchain/obligations/ob_items.mkt) checks each of its requirements
 under the trait's input conditions. For each trait guarantee it starts from
 arbitrary well-formed outputs and final mutable referents satisfying the
 implementation's guarantees. A stronger fact seen in the body cannot stand
 in for a missing postcondition. The
-[Core control](../crates/ukehi/src/symex/v2_tests.rs) supplies counterexamples
-to both implications and checks that even an edited clause origin cannot
-introduce an extra hypothesis.
+[trait tests](../toolchain/package-tests/service-traits.sh) leave the goal
+open when an implementation requires more or guarantees less than its trait.
+The [release test](../toolchain/package-tests/proof-traits.sh) replays the
+goals of an accepted implementation. A control of the former Rust generator
+also showed that an edited clause origin cannot introduce an extra
+hypothesis. It has not been repeated with the Makoto generator.
 
 Definition lookup keeps the original qualified member name. The Lean printer
 encodes this name only when emitting an identifier. The
 [independent printer](../formal/lean/audit/NativeProof/StatementPrinter.lean)
 reconstructs that spelling from the unescaped name. The input-bound, mutable
 setter and reflexivity controls reproduced all 11 released statements.
-The typed readers agreed on 134 controls and accepted all 11 certificates.
+The typed readers, one of them the former Rust reader, agreed on 134 controls
+and accepted all 11 certificates.
 Agreement on statements
 and successful arithmetic replay leave selection of the implementation,
 binding of `Self`, copying of default bodies and translation of trait contracts
-in the trusted Rust front end and Ukehi. These tests give no machine-code
+in the trusted Makoto front end and Ukehi. These tests give no machine-code
 refinement result.
 
 ## Contiguous write-backs under profile 4
@@ -671,13 +691,13 @@ The [fact selection proof](../formal/lean/audit/NativeProof/SpliceSelection.lean
 extracts those guards from true hypotheses in a single environment.
 It splits top-level conjunctions, follows aliases through an intermediate
 equality and establishes the four subrange equations for the selected
-split. The remaining link to the [Rust recognizer](../crates/kamotsu/src/native_proof/linear4/contiguous.rs)
+split. The remaining link to the [recognizer](../toolchain/nativeproof/np_prepare.mkt)
 is the translation of real syntax into that fact model, including the
 identity and scope of the terms each name represents.
 The [guard extractor](../formal/lean/audit/NativeProof/splice_selection.sh)
-lifts the seven tests from `Facts::split` on a closed double splice.
+lifts the seven tests from `add_split` on a closed double splice.
 Lean checks that the resulting Boolean expression equals the proved selector.
-The audit detects 14 edits to the Rust source, including dropping any one
+The audit detects 15 edits to the Makoto source, including dropping any one
 of the seven guards, swapping endpoints or reading under disjunction.
 
 The [release statement audit](../formal/lean/audit/NativeProof/service_sources.sh)
@@ -735,7 +755,9 @@ recovers the exact length from an unconditional premise about the same
 projection. It checks the two serialized witnesses, all four signed
 matrices and their ordered premises against the original Copy goals.
 The general lemmas require agreement on the projected types, paths and
-length facts. Their extraction from arbitrary Rust goals remains trusted.
+length facts. Their extraction from arbitrary prepared goals by the
+[production matcher](../toolchain/nativeproof/np_record_paths.mkt) remains
+trusted.
 The [routing proof](../formal/lean/audit/NativeProof/EvidencePreparation.lean)
 characterizes the allowed profile and flag pairs. It preserves the original
 base, ID and digest while directing the arithmetic check to the selected
@@ -751,7 +773,7 @@ For joined reads, [the list proof](../formal/lean/audit/S1/BlendCells.lean)
 allows arbitrary elements in a length-preserving reply. The disjunction
 must cover both alternatives, and only the write branch needs to establish
 the window bounds, width and exclusion of the observed index. The
-[Rust matcher](../crates/kamotsu/src/native_proof/linear4/joined_reads.rs)
+[production matcher](../toolchain/nativeproof/np_joined.mkt), in `joined`,
 remains trusted to select the right equations. The After release used this
 profile for `main::fill#s26.bounds.2`. Both readers accepted all 37 receipts.
 Removing the prepared flag, changing to either plain version 4 or guarded
@@ -761,14 +783,14 @@ For branch reads, [ReadPath.sound](../formal/lean/audit/S1/BlendReadProof.lean)
 proves preservation at one index through aliases, length-preserving
 splices outside the index and nested joins. Every split needs a covering
 disjunction in its own context. Both alternatives must preserve the read.
-The [Rust matcher](../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+The [production matcher](../toolchain/nativeproof/np_joined.mkt), in `branches`,
 remains trusted to identify these premises. It cannot infer preservation
 across a loop cut that supplies a fresh array without a frame condition.
 
 The [Both fixture](../formal/lean/audit/S1/inputs/fixtures/Blend.json) used
 `makoto-linear/4-branch-reads/1` for `main::fill#s43.bounds.2`. The two
-typed readers agreed on 929 controls and accepted all 54 certificates,
-including 11 prepared certificates. The locked rebuild reproduced the
+typed readers, one of them the former Rust reader, agreed on 929 controls
+and accepted all 54 certificates, including 11 prepared certificates. The locked rebuild reproduced the
 release bytes. Four independent changes selected the joined-read profile,
 selected plain version 4, removed the preparation flag or zeroed the
 weights. The verifier rejected each rehashed certificate with `K0402`
@@ -778,8 +800,8 @@ For loop frame reads the claim selects a closed read and a snapshot.
 The matcher requires an earlier equality to the same snapshot at the
 same index and reconstructs the path using only premises. The
 [preservation proof](../formal/lean/audit/S1/FrameLoopRows.lean) checks
-both outcomes of the splice. The two readers agreed on 988 controls
-and accepted all 33 certificates in the Left release, including five
+both outcomes of the splice. The two readers, one of them the former Rust
+reader, agreed on 988 controls and accepted all 33 certificates in the Left release, including five
 prepared certificates. Selecting the branch-read profile or plain
 version 4, removing the flag and zeroing weights each led to `K0402`
 at `main::fill#s1.invariant_preserved.2` after rehashing. The matcher
@@ -788,12 +810,14 @@ remains trusted. Entry and preservation are separate obligations.
 ## Integers of any size
 
 `makoto-linear/4-big-integers/1` enlarges the trusted translation by the
-[preparation](../crates/kamotsu/src/native_proof/linear4/big_integers.rs), its
-[exact evaluator](../crates/kamotsu/src/native_proof/linear4/exact.rs) and the
-[lifted rows](../crates/kamotsu/src/native_proof/lifted.rs). `num-bigint` becomes
-trusted for closed arithmetic, as it already was for literals. The embedded
+[preparation](../toolchain/nativeproof/np_big_integers.mkt), its
+[exact evaluator](../toolchain/nativeproof/np_exact.mkt) and the
+[lifted rows](../toolchain/nativeproof/np_lifted.mkt). The
+[big integer arithmetic](../toolchain/obligations/ob_big.mkt) of the toolchain
+becomes trusted for closed arithmetic, as it already was for literals. It takes
+the place of `num-bigint` in the former Rust program. The embedded
 checker, its audited Core digest and the matrices of all other evidence are
-unchanged. The [simplex search](../crates/kamotsu/src/native_proof/simplex.rs)
+unchanged. The [simplex search](../toolchain/nativesearch/ns_simplex.mkt)
 is untrusted.
 
 [BigIntegers.lean](../formal/lean/audit/NativeProof/BigIntegers.lean) proves the
@@ -802,10 +826,11 @@ and zero divisors, powers of two, distribution over a conditional, corner bounds
 products and squares. It also proves that every signed width containing both
 operands gives a bitwise operation the same value. The statements about the
 constants are closed comparisons, which the verifier evaluates before it adds
-them. Lean does not check the Rust code that applies these facts.
+them. Lean does not check the Makoto code that applies these facts.
 
-The [semantic tests](../crates/kamotsu/src/native_proof/replay_tests/big_integers.rs)
-evaluate random goals and their preparations with a separate evaluator. Under
+The [semantic tests](../toolchain/nativeproof/cases/random.cases)
+evaluate random goals and their preparations with a
+[separate evaluator](../toolchain/nativeproof/np_random.mkt). Under
 the canonical assignment the added premises hold and the truth of the goal is
 preserved. A second test does the same for the lifted rows of each branch. These
 are tests of the translator. They accept no proposition.
@@ -836,17 +861,17 @@ writes, reversing the roles of the destination roots between fixtures.
 Both use the new profile for `main::fill#s6.invariant_preserved.2` and
 `main::fill#s6.invariant_preserved.3`.
 
-Both profiles trust the [Rust interval pass](../crates/kamotsu/src/native_proof/linear4/intervals.rs)
+Both profiles trust the [interval pass](../toolchain/nativeproof/np_joined.mkt)
 to extract the applicable premises, follow assignments and compute the
 bounds with checked arithmetic. The frame proof also trusts the
-[path matcher](../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
-to keep facts local to the selected branch. Signed assignments get
+path matcher `frame` in the same module to keep facts local to the selected branch. Signed assignments get
 96 visits per right-hand side and frame checks get 48 per endpoint.
 Each context permits at most 288 conjuncts.
 The [replay rules](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 specify the remaining limits. The Lean results cover the interval
-formulas and decoded programs. General correctness of Rust goal
-preparation and the source-to-Core translation remains open.
+formulas and decoded programs. General correctness of the goal
+preparation in `toolchain/nativeproof` and of the source-to-Core translation
+remains open.
 
 Frozen Kamotsu `5a141fb9…8e6530e3` built, independently verified and
 reproduced all six releases byte for byte under their locks, with empty
@@ -882,8 +907,12 @@ changes with `K0402` at the edited obligation. The signed inputs targeted
 separate from acceptance of the original bytes by the typed readers.
 
 After integrating the arbitrary-precision profile, the typed readers
-agreed on 1,260 controls. The Rust dispatch audit exercised 1,248 inputs
-and 114 mutations. Lean matched 188 independent encodings. The
+agreed on 1,260 controls. The dispatch audit exercised 1,248 inputs
+and 114 mutations. Lean matched 188 independent encodings. These three
+counts were measured with the former Rust program in December 2026. The
+present audits of the [Makoto dispatcher](../toolchain/nativeproof/np_check.mkt)
+and [decoder](../toolchain/nativeproof/np_cert.mkt) use 1,393 inputs and 25
+changed checkers, and the two readers agree on 1,405 controls. The
 [selection theorem](../formal/lean/audit/NativeProof/EvidencePreparation.lean)
 checks the new identities alongside the arbitrary-precision identity.
 Only the latter permits lifted products.
@@ -901,7 +930,7 @@ For file calls, TLS and ML-DSA-65 verification, the
 [trusted clauses](../std/intrinsics.spec.mkt) bound statuses and
 write windows. A valid read may be short. The fresh bytes in its window
 are unconstrained. An invalid window requires a negative status and keeps
-the old buffer. The [release tests](../crates/kamotsu/tests/services_gate.rs)
+the old buffer. The [release tests](../toolchain/package-tests/service-gate.sh)
 check the contract digest and arithmetic evidence independently. The C
 runtime and providers remain trusted. Supplying reproducible host inputs
 to a checked test suite adds no premise to the source proof.
@@ -917,7 +946,7 @@ covers the snapshot and X25519 public keys. The separate
 `makoto-linear/4-crypto-equality/1` selector covers the seven other H4
 operations. A witness for one cannot authorize the other.
 
-The [embedded reader](../crates/makoto-front/src/intrinsics/crypto.rs)
+The [embedded reader](../toolchain/front/fr_intrinsics.mkt)
 binds the ordered input tuple. A counted slice contributes its used prefix
 and its count. For ChaCha the end of the written range is the used data
 count `n` plus 16 for sealing or minus 16 for opening, computed in
@@ -929,12 +958,12 @@ a particular C implementation or provider. The
 the names and types of the opaque observations, and the tuple lemma
 applies to any function of the complete inputs.
 
-The [snapshot translator](../crates/ukehi/src/symex/snapshot.rs) recognises
+The [snapshot translator](../toolchain/obligations/ob_call.mkt) recognises
 the primitive and a checked two-statement wrapper. It is trusted to bind
 the right input bytes, the key and the result. The
-[source controls](../crates/kamotsu/tests/services_soundness.rs) exercise
-changed keys, unrelated captures and output buffers. The independent Rust
-and Lean certificate readers agreed on 208 controls and accepted the 16
+[source controls](../toolchain/package-tests/service-snapshot.sh) exercise
+changed keys, unrelated captures and output buffers. The Lean certificate
+reader and the former Rust reader agreed on 208 controls and accepted the 16
 snapshot and 19 TCP certificates. Those are decoding checks. The release
 verifier separately regenerates and checks the propositions.
 
@@ -970,12 +999,13 @@ The audit imports `Makoto.V2` to check the generated 0.2 declarations.
 This additional import belongs to the audit. The Saniwa 0.1 header
 and the installed native verifier have no new Lean dependency.
 
-The [native check](../crates/ukehi/src/countdown/linked.rs) reconstructs
+The [native check](../toolchain/obligations/ob_linked.mkt) reconstructs
 the same conditions from typed Core and Ukehi's declaration tree. It
 does not consult Lean, assume the recursive equation to prove descent
 or read a proof path from the witness. The implementation of this
 recognizer and its correspondence to the printed definition are trusted.
-The [mutation tests](../crates/ukehi/src/countdown/linked/tests.rs) cover
+The [changed walks](../toolchain/obligations/cases/steps.cases), twelve of
+which are refused, cover
 field identity, scoping, extra calls, the rank embedding and traversal
 exhaustion. They do not prove that correspondence for arbitrary Core.
 
@@ -1018,8 +1048,8 @@ records the separate native replay of implementation obligations.
 The [map cancellation audit](../formal/lean/audit/NativeProof/MapCancel.lean)
 derives the two-write identities for arbitrary keys and values from the
 definitions of mathematical maps. It includes the saved-option case.
-The [fold recognizer](../crates/ukehi/src/unfold/fold_step.rs) compares
-the guarded constructor equation with the claim. The [update recognizer](../crates/kamotsu/src/native_proof/linear4/map_cancel.rs)
+The [fold recognizer](../toolchain/obligations/ob_unfold.mkt) compares
+the guarded constructor equation with the claim. The [update recognizer](../toolchain/nativeproof/np_maps.mkt)
 requires a matching original lookup or absence at the same key.
 The [map update audit](../formal/lean/audit/NativeProof/MapUpdates.lean)
 checks commutation at distinct keys, last-write precedence at a single
@@ -1029,8 +1059,8 @@ commutes with concatenation. This justifies observing both halves with the
 same function when checking a read across the splice in a bucket.
 
 The Lean proofs cover the mathematical identities and specific emitted
-store statements. The Rust recognizers, scoping checks and translation
-to those statements remain trusted. The store now declares table validity
+store statements. The recognizers of the Makoto toolchain, its scoping checks
+and the translation to those statements remain trusted. The store now declares table validity
 as a struct invariant. Checking that invariant depends on the compiler
 generating the right obligations at construction and mutation sites.
 Source replay gives no additional
@@ -1165,12 +1195,12 @@ termination and byte equality for arbitrary valid slices. The caller's
 status, output and sequence of calls follow for any such replies, assuming
 successful output and normal returns. This trusts the Core projection,
 the correspondence of the loop model and the primitive semantics.
-The [execution tests](../crates/kamotsu/tests/services_acceptance.rs)
+The [execution tests](../toolchain/package-tests/service-store-demo.sh)
 also exercise actual interpreter and generated C executions.
 
 The pure postcondition of `get` describes hits and misses. Its
 [allocation guarantee](../kotowari/01-language.md#errors-conditional-on-allocation-failure-02)
-is checked separately by the [front end](../crates/makoto-front/src/alloc_result.rs).
+is checked separately by the [front end](../toolchain/front/fr_exec_alloc.mkt).
 The audit requires that guarantee on the public declaration. An
 [independent projection](../formal/lean/audit/NativeProof/table_projection/src/read_trace.mkt)
 reads validated Core for `get`, key construction and value lookup. It
@@ -1187,8 +1217,9 @@ uses 64-bit words, valid owned byte blocks and an allocator that may
 refuse a request. A successful allocation supplies fresh zeroed storage.
 Copying and freeing disjoint storage have their usual effects. The
 [comparison](../formal/lean/audit/NativeProof/reserve_audit/check.sh) pins the
-reviewed code and model and runs the extracted C helpers and Rust
-decision against a common mathematical reference. It runs the extracted
+reviewed code and model and runs the C helpers and the
+[production interpreter](../formal/lean/audit/NativeProof/production/reserve.mkt)
+against a common mathematical reference. It runs the extracted
 allocation counter with a single failure and with a list of failure
 positions. The proof permits either answer at each allocator call.
 The ordering of the configured failures is checked by test. The correspondence
@@ -1204,7 +1235,7 @@ The proof preserves bytes. Interpreting copied headers as uniquely
 owned pointers still depends on the representation and the lifetime
 of the objects they reference.
 
-The [interpreter](../crates/makoto-interp/src/layout.rs) derives the
+The [interpreter](../toolchain/interp/int_types.mkt) derives the
 stride from the validated vector parameter. The
 [layout proof](../formal/lean/audit/NativeProof/ElementLayout.lean)
 uses a finite graph with backward references for by-value dependencies.
@@ -1218,14 +1249,22 @@ proves that a demand-driven traversal on a fixed graph gives the same
 layout as the uncached computation after any sequence of queries.
 It starts with an empty cache or one whose entries already agree with
 that graph. A cached overflow is a hit. A separate counterexample shows
-why a type ID alone cannot justify reuse across programs. The
-[Rust probe](../formal/lean/audit/NativeProof/layout_cache.rs) checks
-the actual private map, including the entry for a refined atomic payload.
-The mapping from Core types to graph nodes, the Rust implementation of
-the traversal and cache, the C emitter and target compiler remain trusted.
+why a type ID alone cannot justify reuse across programs. This model
+follows the recursion and the private map of the former Rust interpreter of
+revision `48cecfbf`. The Makoto interpreter computes a table of its named
+layouts instead. The [table theorem](../formal/lean/audit/NativeProof/LayoutTable.lean)
+proves that the answers from such a table are the emitted C layouts. It does
+not state that the walk always gets an answer, which the layout checks test. The
+[layout observer](../formal/lean/audit/NativeProof/production/layouts.mkt) reads
+the actual table in two interleaved orders of requests, and one of its
+controls reads the width of a refined atomic payload past the table entry.
+The mapping from Core types to graph nodes, the Makoto implementation of
+the traversal and table, the C emitter and the C compiler remain trusted.
 The [layout checks](../formal/lean/audit/NativeProof/layout_cases/README.md)
-compare 153 generated element types and the linked store with the actual
-interpreter and C measurements. The [boundary tests](../crates/kamotsu/tests/services_reserve.rs)
+compare generated element types and the linked store with the actual
+interpreter and C measurements. The comparison with the former Rust
+interpreter covered 153 types in December 2026. The present one is written
+for 160. The [boundary tests](../toolchain/package-tests/service-reserve.sh)
 compare the interpreter with checked and release C on 20 concrete types.
 The [store harness](../formal/lean/audit/NativeProof/wide_reserve.c)
 also checks the 48-byte entry layout, every allocation size and the
@@ -1252,7 +1291,7 @@ checks the executable hash, equality, search and accessor bodies before
 [projecting the operands](../formal/lean/audit/NativeProof/table_projection/src/search.mkt).
 The [loop proofs](../formal/lean/audit/NativeProof/SearchExecution.lean.inc)
 relate this execution to the recursive model, including early exits,
-saved indices, bounds and checked arithmetic. The Python projection and
+saved indices, bounds and checked arithmetic. The projection and
 its interpretation of Core instructions remain trusted.
 
 The [table model](../formal/lean/audit/NativeProof/TableUpdates.lean.inc)
@@ -1682,7 +1721,7 @@ before release and becomes vacant at release. The serial cannot be
 used again, although another lifetime can receive the same address.
 
 The [negative tests](../formal/lean/audit/NativeProof/transfer_proofs/src/main.mkt)
-send the changed records to Lean even after the Python decoder
+send the changed records to Lean even after the decoder
 rejects them. Lean checks the entire affected transfer or free row
 against the same call's events. Each positive control for a modified
 C operand uses that process's grants to restore the expected address
@@ -3079,7 +3118,7 @@ establish UTF-8 validity, physical slice provenance or memory safety.
 A stored value's stronger length bound follows from the capacity
 invariant. The empty store establishes this invariant and every
 operation preserves it. Starting the combined proof at an arbitrary
-store requires the invariant as an additional premise. The Python
+store requires the invariant as an additional premise. The
 translation of validated Core into these instructions remains trusted,
 including nominal type identities and the erasure of ghost statements.
 
@@ -3235,31 +3274,34 @@ constructed bucket vectors. The map results explain why a failed comparison in
 `find` lets the loop extend its prefix by one entry.
 
 These proofs assume faithful translation of arguments, fields and guards.
-The [Rust range traversal](../crates/ukehi/src/unfold/structural.rs)
+The [range traversal](../toolchain/obligations/ob_range.mkt)
 and its scoped comparison of the regenerated predicates with the
 obligation remain trusted. A well-formed map may place a key in the
 wrong bucket or represent the wrong view. Those properties still
 require their own proofs.
 
-The [path checker](../crates/kamotsu/src/native_proof/linear4/record_paths.rs)
+The [path checker](../toolchain/nativeproof/np_record_paths.mkt)
 must extract only simultaneous facts, preserve binding under substitution,
 justify the equality or inequality of the exact keys in a lookup and
 cover every alternative of a split. The
-[closed evaluator](../crates/kamotsu/src/native_proof/linear4/closed_store.rs)
+[closed evaluator](../toolchain/nativeproof/np_store.mkt)
 must use the emitted declaration, including the off-domain return and
 the actual recursive child predicate. Its finite quantifiers depend on
 recognizing the exact guard and enumerating all matching values. Both
 interpretations, their resource checks and their connection to original
-goals remain in the trusted Rust translation. The embedded arithmetic
+goals remain in the trusted translation of `toolchain/nativeproof`. The embedded arithmetic
 checker checks the prepared proposition. The independent evidence readers
 check certificate syntax and profile selection, without validating these
 source implications.
 
 ## Service receipt and carrier checks on 2026-12-12
 
-The [Rust and Lean readers](../formal/lean/audit/NativeProof/evidence_read.sh)
+On this date the former Rust reader and the
+[Lean reader](../formal/lean/audit/NativeProof/evidence_read.sh)
 agreed on 134 wire controls and accepted 628 certificates from four local
-releases. The table counts obligations. The last two columns distinguish
+releases. The script now compares the
+[Makoto decoder](../toolchain/nativeproof/np_cert.mkt) with the Lean reader.
+They agreed on 1,405 controls. These four releases have not been read again. The table counts obligations. The last two columns distinguish
 ordinary preparation from adjacent slice preparation. Both require the
 `prepared` flag. Build identifiers are prefixes of the toolchain digest.
 
@@ -3274,7 +3316,7 @@ The reader checks each evidence address and binds the certificate to the
 profile, base, obligation ID and goal digest recorded in the Ofuda. It
 rejects duplicate obligations and passes a snapshot of the same bytes to
 both decoders. Twenty changed bindings failed. The independent Lean writer
-matched 61 Rust-checked encodings. The identity audit checked both versions
+matched 61 encodings that the former Rust reader had checked. The identity audit checked both versions
 of the UTF-8 goal frame and the ordered base, rejecting seven original and
 28 rules-2 mutations.
 
@@ -3287,7 +3329,7 @@ claimed source or that any witness proves its goal. Rebuild the source
 inventory and run the matching `kamotsu verify` to test those claims.
 
 The [service declaration fixture](../formal/lean/audit/NativeProof/CarrierServiceFixture.lean.inc)
-adds five out-of-range reads to the nine rules-1 cases. It checks vector
+adds six out-of-range reads to the nine rules-1 cases. It checks vector
 elements and capacity, erased Box and Shared fields, unit-valued
 synchronization fields, tuple positions, enum payload projections and
 the finite default of a record with an optional boxed link.
@@ -3296,7 +3338,8 @@ evaluator can stop at equality of two vector literals. In that case the
 observer compares the entire reduced expression to the expected equality,
 and Lean checks the original read against the emitted default. These
 examples exercise concrete generated declarations. The general connection
-between Rust's type table and the Lean model remains open.
+between the type table of the [obligation generator](../toolchain/obligations/ob_datatypes.mkt)
+and the Lean model remains open.
 
 The [recursive field theorem](../formal/lean/audit/NativeProof/RecursiveField.lean)
 assumes a well-founded child relation and the equation for the generated
@@ -3318,27 +3361,28 @@ finite domain. Ukehi now renders maps as functions returning an option and sets 
 Boolean-valued functions. Their implicit domain requires finite support
 and well-formed keys, values or members. The [domain model](../formal/lean/audit/NativeProof/WellFormedDomain.lean)
 compares these conditions with the source rules. The native
-[collection preparation](../crates/kamotsu/src/native_proof/linear4/finite_collections.rs)
+[collection preparation](../toolchain/nativeproof/np_collections.mkt)
 only computes bounded literal supports. The [support proof](../formal/lean/audit/NativeProof/FiniteCollections.lean)
 shows that removing a key before appending its new value preserves
 unique keys and exact lookup. It proves the cardinality, domain,
 extensional equality and guarded universal checks for those listings.
 It also rules out keeping an overwritten value and ignoring the only
-element of a singleton. The Rust recognition of literal equality, the
+element of a singleton. The module's recognition of literal equality, the
 construction of each listing and capture-free substitution into a
 guarded body still need to agree with the model.
 
 The [guarded-data lemmas](../formal/lean/audit/NativeProof/GuardedData.lean)
 establish exhaustive Boolean splitting and substitution under a proved
 guard. They require correct recognition of that guard and the matching
-equation. The Rust alias walk, constructor observations and correspondence
+equation. The alias walk and the constructor observations of the
+[production selector](../toolchain/nativeproof/np_guarded_data.mkt) and the correspondence
 of the regenerated claim to the source program remain trusted.
 
 The [constructor equality lemmas](../formal/lean/audit/NativeProof/ConstructorEquality.lean)
 prove reconstruction given a matching tag and all active field equalities.
 They include a two-field constructor, a nullary variant and the successful
 case of a result. Counterexamples cover missing observations. The
-[translator](../crates/kamotsu/src/native_proof/linear4/constructor.rs)
+[translator](../toolchain/nativeproof/np_constructor.mkt)
 still identifies the source equality and matches the checked carrier,
 constructor, arity, scope and ordered projectors. The witnesses contain no
 projector choices. The checker replays the resulting conjunction.
@@ -3348,7 +3392,7 @@ connects the integer and record versions of a typed structural fragment.
 It covers length, subrange, update and read under every observation that
 takes the default record to zero. Equality under all such observations
 implies equality of the records or lists. A single observation is
-insufficient. The [Rust recognizer](../crates/kamotsu/src/native_proof/linear4/sequences.rs)
+insufficient. The [production recognizer](../toolchain/nativeproof/np_sequences.mkt)
 still matches the generated operators, keeps element and index sorts
 separate, preserves outer variable identities and retains only scalar
 premises. The producer can propose a matching instance of a universally
@@ -3359,16 +3403,17 @@ The [record case lemmas](../formal/lean/audit/NativeProof/RecordCases.lean)
 justify introducing a separate integer witness for each universal guard,
 substitution under the current facts, covering a bounded range or a
 successor interval and observing a field of an appended record. The
-[production traversal](../crates/kamotsu/src/native_proof/linear4/records.rs)
+[production traversal](../toolchain/nativeproof/np_record_cases.mkt)
 still supplies those facts, types and case lists. In particular, it must
 keep witnesses fresh, isolate sibling contexts and recognize precisely
 the declared field, tag and sequence operation. The residual arithmetic
 check on `True` cannot detect a mistake in that traversal. The
-[router regressions](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
-change each of the eight relevant claims or implementations separately.
+[router regressions](../toolchain/nativeproof/cases/prepared.cases) state
+the accepted and the refused goals of each preparation.
 
-To repeat the focused checks, use Python 3.12 and the pinned Lean 4.30.0
-with the audit modules built. Set each shell variable to its Ofuda file,
+To repeat the focused checks, use the pinned Lean 4.30.0 with the audit
+modules built. `KAMOTSU` names the package compiler and `MAKOTO_SEED` the
+compiler of the production observers. Set each shell variable to its Ofuda file,
 keeping the matching evidence directory beside it. Run from the repository
 root.
 
@@ -3389,33 +3434,33 @@ bash "$audit/lowering.sh" well_formed_types --mutations
 - `limb_implication_sound` proves that a proposition built from affine integer inequalities, constants, negation, conjunction, disjunction and equivalence holds under its premises if every reference counterexample branch has an accepted witness. The proof quantifies over all integer assignments of the supplied width and arbitrary nonnegative weights. Separate lemmas check floor division of the constant by a positive common factor and the opposite-row contradiction used for early branch termination. The theorem includes constant-only formulas, both signs of each inequality, exact sign/word transport and the omission of zero-weight rows. [Source formula semantics](../formal/lean/audit/NativeProof/Logic.lean) · [Weighted arithmetic](../formal/lean/audit/NativeProof/Weights.lean) · [Limb-level implication theorem](../formal/lean/audit/NativeProof/Kernel.lean)
 - `limbCheck_sound` proves that acceptance by the executable seven-limb reference checker excludes every satisfying integer assignment. The proof follows the short- and wide-product branches, unsigned word decomposition, addition at an offset with rejected carry out, digit-product place values, signed accumulation, most-significant-first comparison and equality of variable columns. Separate bounds cover every short accumulator and the full seven-digit register for 65,536 maximum-magnitude products. Additional lemmas connect the 32-bit mask and shift to unsigned 64-bit operations. [Limb operations](../formal/lean/audit/NativeProof/Limbs.lean) · [Column and matrix checker](../formal/lean/audit/NativeProof/Kernel.lean)
 - `propagation_preserves` checks every combination of known and unknown port values for the four local Boolean operations used by the worklist. A valuation consistent with a gate survives at least one proposed continuation, including an unresolved binary split. [Gate rules](../formal/lean/audit/NativeProof/Gates.lean)
-- The Rust gate audit extracts the complete `Case::assign` and `Case::propagate` bodies. It compiles them with opaque port identifiers, an indexed store and two append-only queues. Every input to those methods fits one of six gate kinds, five identifier alias patterns and 27 optional Boolean assignments. The Lean theorem `Worklist.run_sound` lifts the resulting transfer table to any identifier type with decidable equality, every initial assignment and every finite schedule. A model of the visited gates survives each step. The same audit extracts the clone and both signed assignments from the branch fork. `Worklist.leaves_cover` proves that every model reaches an agreeing leaf of any finite tree of such visits and forks, including a tree stopped at an arbitrary prefix. Three source mutations lose explicit satisfying models. The proof relies on the extractor, Rust compilation and the equivalence of indexed storage and queue append in the harness and production. The production scheduler’s construction of this tree, gate creation, arithmetic row recording and terminal traversal have further correspondence obligations. [Universal worklist theorem](../formal/lean/audit/NativeProof/Worklist.lean) · [Branch coverage](../formal/lean/audit/NativeProof/WorklistFork.lean) · [Rust extraction](../formal/lean/audit/NativeProof/runner/src/worklist.mkt) · [Port harness](../formal/lean/audit/NativeProof/worklist_ports.rs)
+- The gate audit appends [observers](../formal/lean/audit/NativeProof/production/gates.mkt.in) to a copy of the production module [`np_expand`](../toolchain/nativeproof/np_expand.mkt) and runs the gate visit in each of its 810 local states. They are the combinations of six gate kinds, five identifier alias patterns and 27 optional Boolean assignments. The Lean theorem `Worklist.run_sound` lifts the resulting transfer table to any identifier type with decidable equality, every initial assignment and every finite schedule. A model of the visited gates survives each step. The same audit splits a case on each of the six gate kinds and records the copy and both signed assignments of the branch fork. `Worklist.leaves_cover` proves that every model reaches an agreeing leaf of any finite tree of such visits and forks, including a tree stopped at an arbitrary prefix. Three changed copies of the module lose explicit satisfying models. The module runs with its own store and queue, so nothing has to relate those of a separate harness to production. The proof relies on the appended observers, the compiler seed, the C compiler and the reviewed text of the scheduling loop. The production scheduler’s construction of this tree, gate creation, arithmetic row recording and terminal traversal have further correspondence obligations. [Universal worklist theorem](../formal/lean/audit/NativeProof/Worklist.lean) · [Branch coverage](../formal/lean/audit/NativeProof/WorklistFork.lean) · [Source reader](../formal/lean/audit/NativeProof/runner/src/worklist.mkt) · [Observed module](../formal/lean/audit/NativeProof/runner/worklist.sh)
 - The polynomial theorems prove the value of multiplying two sparse polynomials, sorting variable identifiers in monomials, merging like terms, and adjoining products of nonnegative premises or observed squares. A checked limb contradiction over independent monomial columns applies to every source assignment when each column takes its monomial's value. The interval theorem covers multiplication of an integer stride by an upper bound, including the zero-stride case. [Polynomial lemmas](../formal/lean/audit/NativeProof/Polynomial.lean)
 - The sequence lemmas use the actual pinned `Makoto.Seq` definitions. They prove drop-last length including the empty case, lookup including the zero default, commutation with an update at any index, and the condition under which an update leaves a sequence unchanged. The slice-fold theorem proves that a position-independent recurrence produces the same result on two byte-for-byte equal slices at arbitrary valid offsets. It assumes the checked base and step equations on both input domains. The rank lemmas prove strict decrease on the actual integer-to-natural rank for a shrinking interval, division of a positive integer by at least two and the prefix of a nonempty sequence. [Prelude and rank proofs](../formal/lean/audit/NativeProof/Prelude.lean)
 
 The modules produce ordinary Lean proof terms. An axiom check rejects `sorryAx`, native-evaluation assertions and custom axioms. The permitted foundations are Lean's standard `propext`, `Classical.choice` and `Quot.sound`. Each compiled module also passes a separate `leanchecker` invocation. [Axiom audit](../formal/lean/audit/NativeProof/Axioms.lean)
 
-The derivation-tree theorem covers right introductions, positive existential and disjunctive premises, both truth values of a condition and exhaustive option and finite-datatype cases. Its arithmetic leaves use the proved limb checker. Separate theorems cover rounded integer cuts and uniqueness of both the terminal offset and the value of a canonical radix prefix. The production radix selector matches canonical recursive equations for powers, marked digits, digit counts and shortest encodings, including the guarded final store or aligned bitwise OR. The correspondence of these Rust recognizers, their domain guards and the selected traversal with the mathematical rules remains open. [Derivation proofs](../formal/lean/audit/NativeProof/Derivation.lean)
+The derivation-tree theorem covers right introductions, positive existential and disjunctive premises, both truth values of a condition and exhaustive option and finite-datatype cases. Its arithmetic leaves use the proved limb checker. Separate theorems cover rounded integer cuts and uniqueness of both the terminal offset and the value of a canonical radix prefix. The production radix selector matches canonical recursive equations for powers, marked digits, digit counts and shortest encodings, including the guarded final store or aligned bitwise OR. The correspondence of these [recognizers](../toolchain/nativeproof/np_radix.mkt), their domain guards and the selected traversal with the mathematical rules remains open. [Derivation proofs](../formal/lean/audit/NativeProof/Derivation.lean)
 
-The recursive guard audit extracts every signed comparison from Ukehi’s matcher, checks its negation, conjunction and scope rules, and derives its lower-bound action table from the Rust scan. For arbitrary integer valuations, `assume_sound` proves every accumulated guard fact, `scan_sound` proves the lower bound after any number of facts, and `strict_move` proves strict endpoint movement after a successful bounded walk. The measure proof covers scalar subtraction, positive division, either moving interval endpoint and a nonempty prefix shortened by any positive sum, including truncation at zero. The call checker theorem composes the lower-bound scan and both endpoint traversals with the rank proof for arbitrary interpreted tables. The interning theorem establishes that equal operators with the same ordered child keys reuse a valid value and that separate opaque results receive distinct keys. The branch-walk theorem transfers strict decrease to every reachable call, including calls in the guard itself and the right-hand side of a let. Four altered Rust decisions each fail their corresponding Lean proof. They reverse a strict inequality, overstate a lower bound, permit division at zero and apply the positive guard to the false arm. Its application to a full declaration still needs a general interpretation of the interned symbol keys. The original-Core traversal is qualified separately below. [Source extraction](../formal/lean/audit/NativeProof/lowering/src/interval.mkt) · [Guard and rank proofs](../formal/lean/audit/NativeProof/Descent.lean) · [Bounds](../formal/lean/audit/NativeProof/DescentBounds.lean) · [Endpoint traversal](../formal/lean/audit/NativeProof/DescentMove.lean) · [Complete call decision](../formal/lean/audit/NativeProof/DescentCall.lean) · [Symbol interning](../formal/lean/audit/NativeProof/DescentSymbols.lean) · [Scoped walk](../formal/lean/audit/NativeProof/DescentWalk.lean)
+The recursive guard audit extracts every signed comparison from [Ukehi’s matcher](../toolchain/obligations/ob_schemas.mkt), checks its negation, conjunction and scope rules, and derives its lower-bound action table from the scan in the same module. For arbitrary integer valuations, `assume_sound` proves every accumulated guard fact, `scan_sound` proves the lower bound after any number of facts, and `strict_move` proves strict endpoint movement after a successful bounded walk. The measure proof covers scalar subtraction, positive division, either moving interval endpoint and a nonempty prefix shortened by any positive sum, including truncation at zero. The call checker theorem composes the lower-bound scan and both endpoint traversals with the rank proof for arbitrary interpreted tables. The interning theorem establishes that equal operators with the same ordered child keys reuse a valid value and that separate opaque results receive distinct keys. The branch-walk theorem transfers strict decrease to every reachable call, including calls in the guard itself and the right-hand side of a let. Four altered decisions of the module each fail their corresponding Lean proof. They reverse a strict inequality, overstate a lower bound, permit division at zero and apply the positive guard to the false arm. Its application to a full declaration still needs a general interpretation of the interned symbol keys. The original-Core traversal is qualified separately below. [Source extraction](../formal/lean/audit/NativeProof/lowering/recursive_descent.json) · [Guard and rank proofs](../formal/lean/audit/NativeProof/Descent.lean) · [Bounds](../formal/lean/audit/NativeProof/DescentBounds.lean) · [Endpoint traversal](../formal/lean/audit/NativeProof/DescentMove.lean) · [Complete call decision](../formal/lean/audit/NativeProof/DescentCall.lean) · [Symbol interning](../formal/lean/audit/NativeProof/DescentSymbols.lean) · [Scoped walk](../formal/lean/audit/NativeProof/DescentWalk.lean)
 
-The countdown source-projection proof compares the emitted observation tree with an independent visitation of the original Core body and every precondition. It preserves each occurrence’s qualified callee, ordered arguments, conditional scope, strict let right-hand side and body, and scoped variable references. Quantifiers project their range expressions in order before the body. Each binder enters scope after its own bounds. A successful projected requirements check excludes self calls in the original requirement observations. The rank corollary transfers the existing decrease result to these original paths under the guard and argument interpretations supplied per occurrence. The proof abstracts arithmetic operand payloads and global resource checks that can only reject inputs. Relating arbitrary interned keys to the types and values of the original and canonically emitted terms still requires further work. [Whole original-input proof](../formal/lean/audit/NativeProof/CountdownProjection.lean) · [Rust extraction](../formal/lean/audit/NativeProof/runner/src/countdown.mkt)
+The countdown source-projection proof compares the emitted observation tree with an independent visitation of the original Core body and every precondition. It preserves each occurrence’s qualified callee, ordered arguments, conditional scope, strict let right-hand side and body, and scoped variable references. Quantifiers project their range expressions in order before the body. Each binder enters scope after its own bounds. A successful projected requirements check excludes self calls in the original requirement observations. The rank corollary transfers the existing decrease result to these original paths under the guard and argument interpretations supplied per occurrence. The proof abstracts arithmetic operand payloads and global resource checks that can only reject inputs. Relating arbitrary interned keys to the types and values of the original and canonically emitted terms still requires further work. [Whole original-input proof](../formal/lean/audit/NativeProof/CountdownProjection.lean) · [Source extraction](../formal/lean/audit/NativeProof/lowering/countdown_projection.json)
 
-The compiled observer exercises all 50 Core specification constructors on the actual Ukehi projection with same-named functions from different modules. Under rules 2, the countdown traversal retains every operand of all ten map and set operations, including calls nested inside a key or value. The collection operation supplies no arithmetic facts. Tags, capacity queries, pattern matches and variant payloads remain outside this source projection. The rules-1 frontend still rejects 0.2 terms. Ten compiled controls independently discard a strict let’s value, a quantifier upper bound or body, call arguments or one of the six collection operand positions. Thirteen extraction controls also check constructor coverage, wrapper children, binder scope, module identity, the precondition scan and dispatch to the source walk. [Production walk observer](../formal/lean/audit/NativeProof/countdown_projection.rs)
+The compiled observer exercises all 51 Core specification constructors on the actual Ukehi projection with same-named functions from different modules. Under rules 2, the countdown traversal retains every operand of all ten map and set operations, including calls nested inside a key or value. The collection operation supplies no arithmetic facts. Tags, capacity queries, pattern matches and variant payloads remain outside this source projection. The rules-1 frontend still rejects 0.2 terms. Ten changed copies of [`ob_schemas`](../toolchain/obligations/ob_schemas.mkt) independently discard a strict let’s value, a quantifier upper bound or body, call arguments or one of the six collection operand positions. Each gives a different result in the same program. Twenty-four extraction controls also check constructor coverage, wrapper children, binder scope, module identity, the precondition scan and dispatch to the source walk. [Production walk observer](../formal/lean/audit/NativeProof/production/countdown_rules.mkt.in)
 
 For scalar, interval and sequence-length measures the selector checks the formal position and carrier. The emitted single rank agrees with the source value plus one converted to a natural number for any assignment, including negative integers. The source must have exactly one integer measure, and an interval must use distinct positions. Nine source controls exercise both requirements, the integer type guard, position lookup, endpoint order, carrier conjunction, rank offset and rank comparison. [Measure theorem](../formal/lean/audit/NativeProof/CountdownMeasure.lean) · [Source extraction](../formal/lean/audit/NativeProof/lowering/countdown_measure.json)
 
-The emitted-term walker preserves the exact tree of recursively checked occurrences, their guard placement, and the count accepted by the final nonempty agreement check. The proof covers calls in let values, conditional tests, application heads and arguments, match arms and aggregate fields. For any interpretation of its symbol table satisfying the operator equations, each reachable checked call decreases. Relating the computed symbols and guards to the raw declaration’s values remains open. [Traversal and combined theorem](../formal/lean/audit/NativeProof/CountdownEmitted.lean) · [Compiled walker and source controls](../formal/lean/audit/NativeProof/runner/src/countdown.mkt)
+The emitted-term walker preserves the exact tree of recursively checked occurrences, their guard placement, and the count accepted by the final nonempty agreement check. The proof covers calls in let values, conditional tests, application heads and arguments, match arms and aggregate fields. For any interpretation of its symbol table satisfying the operator equations, each reachable checked call decreases. Seven changed copies of the walker in `ob_schemas` each give a different result, and the extractor refuses 17 further changes of its text. Relating the computed symbols and guards to the raw declaration’s values remains open. [Traversal and combined theorem](../formal/lean/audit/NativeProof/CountdownEmitted.lean) · [Source controls](../formal/lean/audit/NativeProof/lowering/countdown_emitted.json) · [Compiled walker](../formal/lean/audit/NativeProof/production/countdown_rules.mkt.in)
 
-The ordered substitution proof quantifies over every valuation and every sequence of premises. It proves that copying a previously established outer-variable equality into later formulas preserves meaning under a fresh quantifier. It also covers the rewrite of the retained premises and final claim, pointwise equality of literal lists, literal push and indexed reads with the source default. Rust supplies the actual quantifier polarity, comparison learned and connective split. Changing any of these three to its opposite makes the proof fail. Additional passes used by the contextual selector still need separate correspondence proofs. [Substitution and sequent transfer](../formal/lean/audit/NativeProof/ContextSubstitution.lean) · [Rust rule extraction](../formal/lean/audit/NativeProof/lowering/context_rules.json)
+The ordered substitution proof quantifies over every valuation and every sequence of premises. It proves that copying a previously established outer-variable equality into later formulas preserves meaning under a fresh quantifier. It also covers the rewrite of the retained premises and final claim, pointwise equality of literal lists, literal push and indexed reads with the source default. The production module [`np_context`](../toolchain/nativeproof/np_context.mkt) supplies the actual quantifier polarity, comparison learned and connective split. Changing any of these three to its opposite makes the proof fail. Additional passes used by the contextual selector still need separate correspondence proofs. [Substitution and sequent transfer](../formal/lean/audit/NativeProof/ContextSubstitution.lean) · [Rule extraction](../formal/lean/audit/NativeProof/lowering/context_rules.json)
 
-The universal-introduction proof tracks the carrier and identity of each newly opened binder, including the scope of earlier hypotheses. The simultaneous-instantiation theorem copies terms evaluated in the outer environment and rejects nested binders in a template. The arithmetic interval proofs cover optional endpoints, loss of bounds on signed overflow, all four product corners, comparison orientation, positive-divisor remainder, and nonnegative division. The source audit extracts the checked product operands, scalar arithmetic dispatch, sign guards, comparison directions, and ordering of learned endpoints. The recursive expression and interval-store theorems compose those steps for arbitrary scalar trees, environments and traversal bounds. Five source mutations fail, including a subtraction changed to addition and a zero divisor admitted as a lower bound. The higher-level term recognizers selecting these operations remain an independent obligation. [Quantified context](../formal/lean/audit/NativeProof/QuantifiedContext.lean) · [Integer intervals](../formal/lean/audit/NativeProof/IntervalArithmetic.lean) · [Expression bounds](../formal/lean/audit/NativeProof/IntervalExpression.lean) · [Stored facts](../formal/lean/audit/NativeProof/IntervalFacts.lean) · [Range extraction](../formal/lean/audit/NativeProof/lowering/range_rules.json)
+The universal-introduction proof tracks the carrier and identity of each newly opened binder, including the scope of earlier hypotheses. The simultaneous-instantiation theorem copies terms evaluated in the outer environment and rejects nested binders in a template. The arithmetic interval proofs cover optional endpoints, loss of bounds on signed overflow, all four product corners, comparison orientation, positive-divisor remainder, and nonnegative division. The source audit extracts the checked product operands, scalar arithmetic dispatch, sign guards, comparison directions, and ordering of learned endpoints from [`np_ranges`](../toolchain/nativeproof/np_ranges.mkt). The recursive expression and interval-store theorems compose those steps for arbitrary scalar trees, environments and traversal bounds. Five source mutations fail, including a subtraction changed to addition and a zero divisor admitted as a lower bound. The higher-level term recognizers selecting these operations remain an independent obligation. [Quantified context](../formal/lean/audit/NativeProof/QuantifiedContext.lean) · [Integer intervals](../formal/lean/audit/NativeProof/IntervalArithmetic.lean) · [Expression bounds](../formal/lean/audit/NativeProof/IntervalExpression.lean) · [Stored facts](../formal/lean/audit/NativeProof/IntervalFacts.lean) · [Range extraction](../formal/lean/audit/NativeProof/lowering/range_rules.json)
 
-The Ukehi printer now tests every fallback name against the active scope. The regression covers two preoccupied fallback names. The checked scope model proves that identifier lookup followed by printed-name resolution selects the same binding, including across nested binders and after closing a scope. Its expression theorem preserves meaning for arbitrary binder values and interpretations when a rendering uses those operations. Changing the printer to check just the preferred name fails the freshness proof. [Printer](../crates/ukehi/src/term.rs) · [Scope and rendering](../formal/lean/audit/NativeProof/BinderTranslation.lean) · [Rust extraction](../formal/lean/audit/NativeProof/lowering/binder_scope.json)
+The Ukehi printer now tests every fallback name against the active scope. The regression covers two preoccupied fallback names. The checked scope model proves that identifier lookup followed by printed-name resolution selects the same binding, including across nested binders and after closing a scope. Its expression theorem preserves meaning for arbitrary binder values and interpretations when a rendering uses those operations. Changing the printer to check just the preferred name fails the freshness proof. [Printer](../toolchain/obligations/ob_term.mkt) · [Scope and rendering](../formal/lean/audit/NativeProof/BinderTranslation.lean) · [Source extraction](../formal/lean/audit/NativeProof/lowering/binder_scope.json)
 
 ## Correspondence with actual source
 
-For structural interning, an executable cache lookup and insertion now supply the graph proof’s `Store` and `Add` witnesses. A hit points to the same node. A miss appends the exact constructor at the previous graph length and records that ID. For any sequence of well-formed requests starting with the empty arena, cache lookups and graph slots agree in both directions, and earlier IDs retain their nodes. This includes early returns from Boolean simplification. The actual Rust key compares the complete finite coefficient vector. Mapping that vector to a mathematical row preserves the graph witness even if distinct vectors denote equal functions. This correspondence assumes Rust’s derived structural equality, ordinary `HashMap` lookup and insertion, vector append/index operations and the operand IDs supplied by recursive term lowering. The compiled observer checked 334 insertions against an independent linear scan, including 104 new nodes, 170 cache hits and 60 IDs retained by simplification. Four changes to the source-derived model and four compiled Rust changes fail their respective checks. [Cache and graph invariants](../formal/lean/audit/NativeProof/StructuralIntern.lean) · [Mapping finite rows](../formal/lean/audit/NativeProof/StructuralProjection.lean) · [Compiled comparison](../formal/lean/audit/NativeProof/runner/src/intern.mkt)
+For structural interning, an executable cache lookup and insertion now supply the graph proof’s `Store` and `Add` witnesses. A hit points to the same node. A miss appends the exact constructor at the previous graph length and records that ID. For any sequence of well-formed requests starting with the empty arena, cache lookups and graph slots agree in both directions, and earlier IDs retain their nodes. This includes early returns from Boolean simplification. The production module [`np_lower`](../toolchain/nativeproof/np_lower.mkt) compares the complete finite coefficient vector of two inequalities in `same_formula`. Mapping that vector to a mathematical row preserves the graph witness even if distinct vectors denote equal functions. This correspondence assumes that the chains of the module’s hash table hold every node that it has stored, the vector append/index operations and the operand IDs supplied by recursive term lowering. The compiled observer checked 334 insertions against an independent linear scan, including 104 new nodes, 170 cache hits and 60 IDs retained by simplification. Four changes to the source-derived model and four changed copies of the module fail their respective checks. [Cache and graph invariants](../formal/lean/audit/NativeProof/StructuralIntern.lean) · [Mapping finite rows](../formal/lean/audit/NativeProof/StructuralProjection.lean) · [Compiled comparison](../formal/lean/audit/NativeProof/production/lower/probes.mkt.in)
 
 The affine row allocator gives each newly referenced binder the next storage column. Repeated lookup keeps the layout. For rows constructed from the emitted constants, basis vectors, checked arithmetic, normalizations and branch signs, the coefficients in all unused slots stay zero. Reading the stored columns in binder order preserves the value of each row on every integer assignment. Applying this theorem to every arbitrary production trace still requires connecting each emitted row and its lifetime to those constructors. [Column allocation and projection](../formal/lean/audit/NativeProof/StorageColumns.lean) · [Source operations](../formal/lean/audit/NativeProof/lowering/storage_columns.json)
 
@@ -3423,43 +3468,51 @@ The scheduler’s initial case assigns the graph’s constants and the signed ro
 
 The serialized-evidence audit covers every byte string accepted by the source-linked replay model, even if its parser proposes an arbitrary typed certificate. Before acceptance the certificate must re-encode to the original bytes, match the expected profile, base, obligation ID and goal digest, and supply one weight vector for each regenerated branch. The checked composite traversal preserves the complete ordered list of subgoals and component choices. Every branch reaches its own successful arithmetic check. Given the separately audited Core invocation, `EvidenceWire.core_branches` rules out every satisfying assignment of each such matrix. The canonical wire theorem also proves that every serialized multiplier fits the nonnegative signed-64 range. [Replay theorem](../formal/lean/audit/NativeProof/EvidenceReplay.lean) · [Byte encoding and arithmetic composition](../formal/lean/audit/NativeProof/EvidenceWire.lean)
 
-The audit extracts the production serde schema, canonical encoding path, dispatch and final verdict. It compiles the actual Rust bodies with the locked serde, JSON and digest implementations. The observation harness supplies the verifier's subgoals and matrix results, records the complete call order and checks the evidence bytes and digest returned on acceptance. It exercises 175 inputs and all 50 selectors, including malformed bytes, changed identity fields, implicit and explicit empty fields, wrong argument sizes, and an inconclusive arithmetic call. Twenty-one changes to the production checks each admit a rejected input, including substituting one preparation for another. The observer gives each preparation a distinct result and checks which goal reaches direct, tree, pruned and component dispatch. This establishes the route on the fixtures. It assumes the semantics of the preparation functions. The earlier profile-3 Lean serializer comparison covered 52 byte strings also checked by Rust. One complete accepted certificate containing a non-ASCII obligation ID also reduces to its exact bytes in the Lean kernel. The Rust compiler, serde derive behavior, UTF-8 and the correspondence of the canonical writer's Rust primitives with the Lean string model remain implementation dependencies. [Source extraction and cases](../formal/lean/audit/NativeProof/evidence_decoder.sh) · [Replay observer](../formal/lean/audit/NativeProof/evidence_decoder.rs)
+The audit reads the schema and canonical writer in [`np_cert`](../toolchain/nativeproof/np_cert.mkt) and the dispatch and final verdict in [`np_check`](../toolchain/nativeproof/np_check.mkt). It compiles `np_check` with its own decoder, profiles and goal selection. The [observation modules](../formal/lean/audit/NativeProof/production/decoder/boundaries.mkt.in) supply the verifier's subgoals and matrix results, record the complete call order and check the evidence bytes and digest returned on acceptance. It exercises 1,393 inputs and all 51 selectors, including malformed bytes, changed identity fields, implicit and explicit empty fields, wrong argument sizes, and an inconclusive arithmetic call. Twenty-five changes to the production checks each admit a rejected input, 123 inputs in all, including substituting one preparation for another. The observer gives each preparation a distinct result and checks which goal reaches direct, tree, pruned and component dispatch. This establishes the route on the fixtures. It assumes the semantics of the preparation functions. The earlier profile-3 Lean serializer comparison covered 52 byte strings that the former Rust reader had also checked. One complete accepted certificate containing a non-ASCII obligation ID also reduces to its exact bytes in the Lean kernel. The Makoto front end, the C emitter, the C compiler, the compiler seed, UTF-8 and the correspondence of the canonical writer's byte operations with the Lean string model remain implementation dependencies. The module reads and writes each field itself, so derived library code is no longer one of them. [Source extraction and cases](../formal/lean/audit/NativeProof/evidence_decoder.sh) · [Changed checkers](../formal/lean/audit/NativeProof/evidence_decoder/changes.json)
 
-The signed-call audit extracts the argument construction and interpreter dispatch from Rust `kernel::check`. For every list of i128 rows and u64 weights that reaches the call, `HostMatrix.dispatch` proves that the rows are rectangular, the original dimensions fit 65,536 cells, and the emitted weights and words match the audited matrix in row order. `HostMatrix.encoded_coefficient` covers the sign, truncation and unsigned right shift for every 128-bit pattern, including the signed minimum. The cast lemmas prove that every u64 argument and the 64-bit column count survive widening into the interpreter's i128 storage. `HostMatrix.signed` applies the extracted Core theorem to those arguments, including the empty selection, and rules out every source assignment satisfying all original rows. [Rust source lift and replay](../formal/lean/audit/NativeProof/host_matrix.sh) · [Extracted call construction](../formal/lean/audit/NativeProof/HostMatrixSource.lean) · [Correspondence proofs](../formal/lean/audit/NativeProof/HostMatrix.lean)
+The signed-call audit extracts the argument construction and interpreter dispatch from `check` in [`np_kernel`](../toolchain/nativeproof/np_kernel.mkt). For every list of i128 rows and u64 weights that reaches the call, `HostMatrix.dispatch` proves that the rows are rectangular, the original dimensions fit 65,536 cells, and the emitted weights and words match the audited matrix in row order. `HostMatrix.encoded_coefficient` covers the sign, truncation and unsigned right shift for every 128-bit pattern, including the signed minimum. The cast lemmas prove that every u64 argument and the 64-bit column count survive widening into the interpreter's i128 storage. `HostMatrix.signed` applies the extracted Core theorem to those arguments, including the empty selection, and rules out every source assignment satisfying all original rows. [Source lift and replay](../formal/lean/audit/NativeProof/host_matrix.sh) · [Extracted call construction](../formal/lean/audit/NativeProof/HostMatrixSource.lean) · [Correspondence proofs](../formal/lean/audit/NativeProof/HostMatrix.lean)
 
-The Rust replay compiles the extracted production functions with an observer at the interpreter call. It compares argument order, tags, words and dimensions with an independent integer oracle on eight inputs. Six mutations change the zero-weight test, sign, low limb, column count, capacity fence or word tag. The extractor rejects or changes its output for each mutation, and the compiled observer records the resulting mismatch. The proof relies on the extractor, Rust's fixed-width arithmetic and the list model of slice traversal and vector append. The interpreter and compiler have separate audit boundaries below. [Call observer](../formal/lean/audit/NativeProof/host_matrix.rs)
+The replay compiles `np_kernel` with a recorder in place of the interpreter call. It compares argument order, tags, words and dimensions with an independent integer oracle on seven inputs. Six changed copies differ in the zero-weight test, the sign, the low limb, the column count, the capacity comparison or the capacity itself. The recorder shows the resulting mismatch for each. An eighth input has rows of unequal length. A branch of the production driver has one width and cannot hold them, and the script checks that they are refused. The proof relies on the extractor, the fixed-width arithmetic of compiled Makoto and the list model of slice traversal and vector append. The interpreter and compiler have separate audit boundaries below. [Call observer](../formal/lean/audit/NativeProof/production/host/recorder.mkt)
 
 The source audit creates two Makoto library packages, checks their full native releases and independently verifies their Ofudas. It extracts the weights, selects the regenerated Ukehi proposition by its certificate goal digest, and uses Lean to prove that *exact proposition* from the weights and signed counterexample rows. Each proposition has three proofs. The first reduces the extracted Core and checks its verdict against the limb checker. The second applies the universal matrix-entry theorem to the actual arguments. The third starts from signed 128-bit rows and released weights, runs the checked host and typed interpreter at the production limits, and derives every required row from the original proposition. The coefficients 2 and 2⁴⁰ produce witnesses `[3,1,1]` and `[1099511627777,1,1]` respectively. The latter exercises the packaged wide checker. Both source mutations change `x >= 0` to `x > 0`. Makoto rejects them, and Lean proves the counterexample `x = y = 0`. A separate check rejects zeroed weights. [Source audit](../formal/lean/audit/NativeProof/source_witness.sh)
 
-The release verifier checks the entire canonical Core program’s domain-separated SHA-256 before constructing the interpreter. The maintainer audit hashes the separate runner’s canonical JSON bytes with the same domain, reads the production pin, and checks the captured verifier program against it. The audited 57,656-byte program has digest `sha256:db6860d9d492a2278cf94b849b62ee0dbff425b088c700edca29baa2206c5001`. This binds the executable input for this profile under the assumptions of canonical serialization and SHA-256 collision resistance. General frontend correctness remains a separate obligation. [Production Core binding](../crates/kamotsu/src/native_proof/kernel.rs) · [Independent pin check](../formal/lean/audit/NativeProof/core_witness.sh)
+The release verifier checks the entire canonical Core program’s domain-separated SHA-256 before constructing the interpreter. The maintainer audit hashes the separate runner’s canonical JSON bytes with the same domain, reads the production pin, and checks the captured verifier program against it. The audited 57,656-byte program has digest `sha256:db6860d9d492a2278cf94b849b62ee0dbff425b088c700edca29baa2206c5001`. This binds the executable input for this profile under the assumptions of canonical serialization and SHA-256 collision resistance. General frontend correctness remains a separate obligation. [Production Core binding](../toolchain/nativeproof/np_audited.mkt) · [Independent pin check](../formal/lean/audit/NativeProof/core_witness.sh)
 
 Lean independently parses the pinned bytes and projects the four executable functions from their original slots in the ten-function table. The input uses printable unescaped ASCII strings and unsigned JSON numbers. Makoto proposes contiguous byte fragments to keep each reduction small. Lean checks the tokens, field keys, separators, unique object keys and nesting. It then decodes the original parameter modes, type tags, locals and every executable instruction. The qualification driver writes the fragments back out through the same Lean value it decoded and compares the result byte for byte with the frontend capture. Kernel reduction proves the resulting typed functions equal the four functions used by the matrix proof. Starting with these decoded bytes, `canonicalInvocation` proves that acceptance refutes every satisfying assignment of the input width. Changing an addition to subtraction or changing a `u64` equality operand to `usize` gives two complete decoded programs that provably differ from the audited table. Each changed input also passes the byte-for-byte transport comparison. [Typed Core decoder](../formal/lean/audit/NativeProof/CoreDecode.lean) · [Checked byte fragments](../formal/lean/audit/NativeProof/CoreChunks.lean) · [Qualification and controls](../formal/lean/audit/NativeProof/core_decoder/replay.sh)
 
-The kernel-path audit obtains the canonical Core of the guarded embedded `kernel.mkt` and executes its four functions through the same Rust frontend and interpreter entry points used in production. It lifts every executable statement in those four bodies, including loop heads, bounds checks, mutable arguments and returns. Unknown operations or argument modes fail the lift. For each concrete call, Lean kernel reduction checks the observed verdict, the returned limbs of each mutable argument, and the exact Rust statement/loop count against the typed evaluator. A separate reduction checks the verdict and mutable argument against the independent Core evaluator. A second reduction checks the carry, product, comparison or matrix verdict against the arithmetic reference model. Twelve symbolic theorems reduce the actual Core with arbitrary input components, including rejection of invalid dimensions, oversized column counts and an oversized limb, omission of a zero-weight row on both acceptance and rejection paths, zero carry, carry past the final digit, zero products and high-digit comparisons with arbitrary lower digits. For arbitrary legal digits and carries, `digit_step_exact` proves that the independent Core mask, shift and checked additions implement the mathematical carry step. A separate theorem proves exact checked multiplication of any two 32-bit digits. The evaluator uses checked 64-bit unsigned arithmetic and copies back mutated variable arguments. The interpreter comparisons allow 4,096 steps along each path. The separate Lean matrix observer allows 8,192 steps to accommodate wide rows after the guard checks. The extra executions at 62 and 64 projected variables check the evaluator on a direct closure. Only the independently checked theorems establish the general result. The universal matrix theorem covers acceptance at any path budget. Each generated theorem undergoes the same axiom audit and `leanchecker` replay. [Core evaluator](../formal/lean/audit/NativeProof/CoreExec.lean) · [Core lift and reductions](../formal/lean/audit/NativeProof/core_witness.sh) · [Production interpreter adapter](../crates/kamotsu/examples/native_kernel_audit.rs)
+The kernel-path audit obtains the canonical Core of the guarded embedded `kernel.mkt` and executes its four functions in the [production interpreter](../toolchain/interp/int_exec.mkt). The Core is the output of the production front end. It lifts every executable statement in those four bodies, including loop heads, bounds checks, mutable arguments and returns. Unknown operations or argument modes fail the lift. For each concrete call, Lean kernel reduction checks the observed verdict, the returned limbs of each mutable argument, and the exact statement/loop count of the interpreter against the typed evaluator. A separate reduction checks the verdict and mutable argument against the independent Core evaluator. A second reduction checks the carry, product, comparison or matrix verdict against the arithmetic reference model. Twelve symbolic theorems reduce the actual Core with arbitrary input components, including rejection of invalid dimensions, oversized column counts and an oversized limb, omission of a zero-weight row on both acceptance and rejection paths, zero carry, carry past the final digit, zero products and high-digit comparisons with arbitrary lower digits. For arbitrary legal digits and carries, `digit_step_exact` proves that the independent Core mask, shift and checked additions implement the mathematical carry step. A separate theorem proves exact checked multiplication of any two 32-bit digits. The evaluator uses checked 64-bit unsigned arithmetic and copies back mutated variable arguments. The interpreter comparisons allow 4,096 steps along each path. The separate Lean matrix observer allows 8,192 steps to accommodate wide rows after the guard checks. The extra executions at 62 and 64 projected variables check the evaluator on a direct closure. Only the independently checked theorems establish the general result. The universal matrix theorem covers acceptance at any path budget. Each generated theorem undergoes the same axiom audit and `leanchecker` replay. [Core evaluator](../formal/lean/audit/NativeProof/CoreExec.lean) · [Core lift and reductions](../formal/lean/audit/NativeProof/core_witness.sh) · [Production interpreter adapter](../formal/lean/audit/NativeProof/production/kernel_runner.mkt)
 
-A second observer reads the initialized production interpreter's borrowed `Program` directly. Starting at its stored contradiction function ID, it follows every `Callee::Fn` and matches the Rust enums and fields for all four reachable functions. It records ordered frame slots and parameters, type tags, array lengths, operands, projected places, calls and control flow in the same typed Core language. Lean proves by definitional equality that this independent capture has precisely the entry and bodies used in the matrix theorem, and that decoding the pinned bytes yields the same function table. Four changes accepted by the Core validator and the Lean type checker produce provably different tables. They alter an opcode, swap comparison operands, swap call arguments or replace a branch condition. A fifth valid change redirects a call to another function and fails the reachability check. This establishes correspondence for the observed checker build. Source spans and fault diagnostics, erased contracts with checking disabled, and unreachable functions lie outside the executable projection. [Direct Rust traversal](../formal/lean/audit/NativeProof/core_memory.rs) · [Generated equality and matrix theorem](../formal/lean/audit/NativeProof/core_memory.sh) · [Mutation observation](../formal/lean/audit/NativeProof/CoreMemory.lean)
+A second observer reads the program that [`np_audited`](../toolchain/nativeproof/np_audited.mkt) holds for the production interpreter. It is built with a copy of the module that has one more function, which returns the stored ID of the contradiction function. Starting there, it follows every called function and matches the Core constructors and fields for all four reachable functions. It records ordered frame slots and parameters, type tags, array lengths, operands, projected places, calls and control flow in the same typed Core language. Lean proves by definitional equality that this independent capture has precisely the entry and bodies used in the matrix theorem, and that decoding the pinned bytes yields the same function table. Four changes accepted by the Core validator and the Lean type checker produce provably different tables. They alter an opcode, swap comparison operands, swap call arguments or replace a branch condition. A fifth valid change redirects a call to another function and fails the reachability check. This establishes correspondence for the observed checker build. Source spans and fault diagnostics, erased contracts with checking disabled, and unreachable functions lie outside the executable projection. [Direct traversal](../formal/lean/audit/NativeProof/production/core_memory.mkt) · [Generated equality and matrix theorem](../formal/lean/audit/NativeProof/core_memory.sh) · [Mutation observation](../formal/lean/audit/NativeProof/CoreMemory.lean)
 
 The Core audit retains the original word tags, frame declarations, parameter modes, constant types and fixed-array lengths in a typed tree. Lean checks the complete bodies of all four kernel functions, including arithmetic and comparison operands, indexed places, mutable reference calls and return types. For each function, erasing the checked tree gives the exact Core used by the matrix proof by definitional equality. A changed equality constant from `u64` to `usize` produces the very same erased function and the type check rejects it. For every pair of related typed and erased frames, copies and constants agree, well-typed operands retain their declared type, and evaluating equality or inequality commutes with erasure. These theorems assume the frame initially fits the declarations and represents its corresponding runtime values. The straight-line and call-frame theorems below preserve that relation on their modeled operations. The typed interpreter below constructs a trace while executing each admitted call. [Typed Core and erasure](../formal/lean/audit/NativeProof/TypeErasure.lean) · [Actual type declarations and negative control](../formal/lean/audit/NativeProof/kernel_model/src/model.mkt)
 
-The interpreter arithmetic audit compiles the actual `Add`, `Sub` and `Mul` arms and their word-range checks with symbolic operands. Rust executes every comparison path. The harness records each unchecked signed host operation and the bounds of the primitive checked multiply. For all unsigned 64-bit inputs to either `u64` or `usize`, `RuntimeWord.agrees` proves that every unchecked intermediate fits signed 128 bits and that the result or rejection matches the independent evaluator. This includes products outside the host range. The checked dispatch compares both whole operands for equality and sends ordered operands to the integer comparison helper. Its results agree for typed Boolean flags, words, and arrays of words of any length, including the matrix checker’s comparison of its seven-limb outputs. Replacing addition with subtraction or reversing value equality loses a concrete result. The correspondence assumes the symbolic interpretation of Rust primitives, the extractor and Rust compilation. Symbolic checks of division, signed right shift, conversion through unsigned 128-bit masks and the final modular reduction cover the other numeric operators in the kernel. The proofs specify divide-by-zero and out-of-range shifts for all unsigned word inputs. Reversing the source shift changes the result on 8 and 1. [Arithmetic correspondence](../formal/lean/audit/NativeProof/RuntimeWord.lean) · [Typed comparisons](../formal/lean/audit/NativeProof/RuntimeComparison.lean) · [Division, shifts and masks](../formal/lean/audit/NativeProof/RuntimeBits.lean) · [Symbolic source paths](../formal/lean/audit/NativeProof/runtime_arithmetic.sh)
+The interpreter arithmetic audit reads addition, subtraction, multiplication and the comparisons of words in [`int_heap`](../toolchain/interp/int_heap.mkt) and [`int_exec`](../toolchain/interp/int_exec.mkt) and writes them as Lean definitions. [HostWord](../formal/lean/audit/NativeProof/HostWord.lean) proves that they have the results of the word model below for every pair of `u64` or `usize` values. This word model was first extracted from the former Rust interpreter of revision `48cecfbf`, whose arms were run with symbolic operands. For all unsigned 64-bit inputs to either `u64` or `usize`, `RuntimeWord.agrees` proves that every unchecked intermediate fits signed 128 bits and that the result or rejection matches the independent evaluator. This includes products outside the host range. The checked dispatch compares both whole operands for equality and sends ordered operands to the integer comparison helper. Its results agree for typed Boolean flags, words, and arrays of words of any length, including the matrix checker’s comparison of its seven-limb outputs. Replacing addition with subtraction or reversing value equality loses a concrete result. The correspondence assumes the meaning that the extractor gives to the fixed-width operations of Makoto, the extractor itself and the compilation of the interpreter. Further lifted definitions and theorems for division, signed right shift, conversion through unsigned 128-bit masks and the final modular reduction cover the other numeric operators in the kernel. The proofs specify divide-by-zero and out-of-range shifts for all unsigned word inputs. Reversing the source shift changes the result on 8 and 1. [Arithmetic correspondence](../formal/lean/audit/NativeProof/RuntimeWord.lean) · [Typed comparisons](../formal/lean/audit/NativeProof/RuntimeComparison.lean) · [Division, shifts and masks](../formal/lean/audit/NativeProof/RuntimeBits.lean) · [Source lift](../formal/lean/audit/NativeProof/runtime_arithmetic.sh)
 
-The frame audit matches the complete Rust slot lookup, copy/constant dispatch, length and projection methods, and the `Let`, `Assign` and `BoundsCheck` statement arms. It proves that the typed and erased frames agree at every slot. Whole-local and single-index loads and stores commute with erasure for arbitrarily sized frames and word arrays. Assignments and successful bounds checks preserve the declared types, including every other initialized or uninitialized slot. The statement theorems resume the original continuation at the same fuel. The typed evaluator computes every right-hand side, including array literals, repeats, length and Boolean negation. A proof attached to each computed value shows that the independent Core expression produces its erasure. Changing the Rust guard to accept the index equal to the length admits an invalid index for every possible length. For calls, the copy-in theorem covers value, shared and mutable parameters. Extending the callee frame and later truncating it to its parameter prefix preserve the recorded arguments. Given the callee’s accepted execution, restoring each mutable referent in original argument order and then storing the return value resumes the same caller continuation, including aliased destinations. The matching assumes the stated semantics of Rust vector access, cloning and checked host integer conversion. The model concerns the well-typed kernel fragment; it identifies unsuccessful operations without preserving their individual diagnostics. [Frame relation and statements](../formal/lean/audit/NativeProof/RuntimeFrame.lean) · [Call frame and mutable return](../formal/lean/audit/NativeProof/RuntimeCall.lean) · [Production source matching](../formal/lean/audit/NativeProof/runtime_frames.sh)
+The frame audit compares the slot lookup, copy/constant dispatch, length and projection functions of the production interpreter, and its handling of `Let`, `Assign` and `BoundsCheck`, with [reviewed texts](../formal/lean/audit/NativeProof/host_call/reviewed.txt), token by token. It lifts the choices that the model uses and proves that the typed and erased frames agree at every slot. Whole-local and single-index loads and stores commute with erasure for arbitrarily sized frames and word arrays. Assignments and successful bounds checks preserve the declared types, including every other initialized or uninitialized slot. The statement theorems resume the original continuation at the same fuel. The typed evaluator computes every right-hand side, including array literals, repeats, length and Boolean negation. A proof attached to each computed value shows that the independent Core expression produces its erasure. Changing the guard of the interpreter to accept the index equal to the length admits an invalid index for every possible length. For calls, the copy-in theorem covers value, shared and mutable parameters. Extending the callee frame and later truncating it to its parameter prefix preserve the recorded arguments. Given the callee’s accepted execution, restoring each mutable referent in original argument order and then storing the return value resumes the same caller continuation, including aliased destinations. The matching assumes the stated semantics of the interpreter’s heap blocks, their copies and its integer conversions. The model concerns the well-typed kernel fragment; it identifies unsuccessful operations without preserving their individual diagnostics. [Frame relation and statements](../formal/lean/audit/NativeProof/RuntimeFrame.lean) · [Call frame and mutable return](../formal/lean/audit/NativeProof/RuntimeCall.lean) · [Production source matching](../formal/lean/audit/NativeProof/runtime_frames.sh)
 
 The [host audit](../formal/lean/audit/NativeProof/runtime_refinement.sh)
-checks the production interpreter constructor, the machine's initial
-state and cache access, including invalidation when limits change.
-It extracts the final outcome match from the arithmetic checker.
+lifts the final outcome of a call from the driver of the arithmetic
+checker. A [reader](../formal/lean/audit/NativeProof/host_call/src/reach.mkt)
+follows every module that the driver uses and finds each write to a setting
+of an interpreter. It allows only the reset of the watched frame before a
+call and the choice to check no contracts. The
+[recorded calls](../formal/lean/audit/NativeProof/runtime_refinement/cases.sh)
+run the driver with the audited checker. Their verdicts and step counts come
+from the former Rust interpreter of revision `48cecfbf`. Each call succeeds
+with exactly that number of steps as its limit and stays open with one step
+less. Twenty calls agreed, and seven changes of the driver and both changed
+limit tests were distinguished.
 The [verdict theorem](../formal/lean/audit/NativeProof/RuntimeRefinement.lean)
 requires a returned Boolean for acceptance or rejection. A fault,
 resource limit, inconclusive run or non-Boolean result is an error.
 The sufficiency theorem assumes each real accepting call has a
 corresponding typed execution. Source checks and mutation tests help
 detect drift in that assumption. General correspondence of all real
-Rust executions to the model remains open.
+executions of the compiled interpreter to the model remains open.
 
-The executable typed interpreter matches the contract-disabled Rust calls, branches, returns, argument binding and both resource counters. It counts each statement and loop head, checks the call depth, restores mutable arguments in order, and constructs a proof for every value it returns. Mutual induction on blocks, statements and loop iterations establishes the corresponding execution of the independent Core evaluator. A bound on the height of a finite execution accounts for early returns, nested calls and empty loop heads. The lifted Rust outcome conversion accepts a returned Boolean. Source checks reject converting a fault to true, negating the verdict, weakening entry type checks or returning before a nested call. The step-counter mutation stops one statement early for every positive limit. [Typed right-hand sides](../formal/lean/audit/NativeProof/RuntimeRvalue.lean) · [Executable statements and calls](../formal/lean/audit/NativeProof/RuntimeMachine.lean) · [Height bound](../formal/lean/audit/NativeProof/RuntimeHeight.lean) · [Invocation source matching](../formal/lean/audit/NativeProof/runtime_entry.sh)
+The executable typed interpreter follows the calls, branches, returns, argument binding and both resource counters of the production interpreter with contract checking disabled. It counts each statement and loop head, checks the call depth, restores mutable arguments in order, and constructs a proof for every value it returns. Mutual induction on blocks, statements and loop iterations establishes the corresponding execution of the independent Core evaluator. A bound on the height of a finite execution accounts for early returns, nested calls and empty loop heads. The lifted outcome conversion accepts a returned Boolean. Source checks reject converting a fault to true, negating the verdict, weakening entry type checks or returning before a nested call. The step-counter mutation stops one statement early for every positive limit. [Typed right-hand sides](../formal/lean/audit/NativeProof/RuntimeRvalue.lean) · [Executable statements and calls](../formal/lean/audit/NativeProof/RuntimeMachine.lean) · [Height bound](../formal/lean/audit/NativeProof/RuntimeHeight.lean) · [Invocation source matching](../formal/lean/audit/NativeProof/runtime_entry.sh)
 
-`fromRustArguments` starts with native signed 128-bit rows and unsigned 64-bit weights. It applies the source-derived host encoder, executes the generated typed program with its arguments, and proves that a true result refutes every integer assignment of the declared width. The call includes all four original Core bodies. `defaultInvocation` specializes the theorem to the interpreter’s production step and depth limits. Both theorems compute transitions and arithmetic operands internally. They apply to the executable model obtained by extraction and source matching. Treating an arbitrary compiled Rust run as a run of this model still relies on the extractor, the semantics of the matched Rust fragment and its library operations, and the compiler. [Host and typed execution theorem](../formal/lean/audit/NativeProof/RuntimeVerdict.lean) · [Live program specialization](../formal/lean/audit/NativeProof/core_witness.sh)
+`fromRustArguments` starts with native signed 128-bit rows and unsigned 64-bit weights. It applies the source-derived host encoder, executes the generated typed program with its arguments, and proves that a true result refutes every integer assignment of the declared width. The call includes all four original Core bodies. `defaultInvocation` specializes the theorem to the interpreter’s production step and depth limits. Both theorems compute transitions and arithmetic operands internally. They apply to the executable model obtained by extraction and source matching. The theorem keeps its name from the former implementation. Treating an arbitrary run of the compiled Makoto driver as a run of this model still relies on the extractor, the semantics of the matched Makoto fragment and its heap operations, and on the Makoto front end, the C emitter, the C compiler and the compiler seed. [Host and typed execution theorem](../formal/lean/audit/NativeProof/RuntimeVerdict.lean) · [Live program specialization](../formal/lean/audit/NativeProof/core_witness.sh)
 
 The full `greater` helper has a universal correspondence proof. The audit requires definitional equality between its compiled Core and the machine-checked function body, including every loop, local, bounds check and return. `comparatorAll` proves the exact lexicographic result for any fourteen input digits and any path budget of at least 107. For normalized 32-bit limbs, `comparatorOrder` identifies that result with strict inequality between the little-endian integer values of the two seven-limb registers. Both directions include equality and every possible first differing digit. [Core comparator proof](../formal/lean/audit/NativeProof/Comparison.lean) · [Exact comparison of digit values](../formal/lean/audit/NativeProof/Limbs.lean)
 
@@ -3471,18 +3524,22 @@ The full `contradiction` proof matches the compiled entry point and its three ca
 
 `MatrixDriver.signed` takes the signed inequality rows before transport. Filtering zero-weight rows and flattening sign, low and high words in row-major order preserve each selected coefficient. `MatrixDriver.formula` applies the result to every reference branch of an affine propositional implication. When the extracted checker accepts the corresponding calls, the implication holds for every assignment of its declared width. [Signed transport](../formal/lean/audit/NativeProof/MatrixTransport.lean) · [Reference branches](../formal/lean/audit/NativeProof/Logic.lean)
 
-All four compiled Makoto functions now have universal proofs in the independent Core semantics. The host argument construction and typed source execution compose universally in the audited model. The frontend-to-Core lift and faithful extraction of the Rust implementation remain trusted. Construction and traversal of the optimized Rust formula DAG, the polynomial recognizer and sparse-map emitter, their resource exits, the remaining contextual rewrites, recursive-definition admission and their composition with Ukehi's source semantics also require correspondence proofs. The resource bounds and type checks in the production driver remain part of its trusted implementation. The audited Makoto kernel source SHA-256 is `063479f6ed21a4b1d1bc26abc75fd5c479bb9b1904d32aedf7c46a5ab95d937a`. [Production checker](../crates/kamotsu/src/native_proof/kernel.mkt) · [Host transport](../crates/kamotsu/src/native_proof/kernel.rs) · [Goal lowering](../crates/kamotsu/src/native_proof/lower.rs)
+All four compiled Makoto functions now have universal proofs in the independent Core semantics. The host argument construction and typed source execution compose universally in the audited model. The frontend-to-Core lift and faithful extraction of the Makoto implementation remain trusted. Construction and traversal of the optimized formula DAG, the polynomial recognizer and sparse-map emitter, their resource exits, the remaining contextual rewrites, recursive-definition admission and their composition with Ukehi's source semantics also require correspondence proofs. The resource bounds and type checks in the production driver remain part of its trusted implementation. The audited Makoto kernel source SHA-256 is `063479f6ed21a4b1d1bc26abc75fd5c479bb9b1904d32aedf7c46a5ab95d937a`. [Production checker](../crates/kamotsu/src/native_proof/kernel.mkt) · [Host transport](../toolchain/nativeproof/np_kernel.mkt) · [Goal lowering](../toolchain/nativeproof/np_lower.mkt)
 
 For each signed Norito revision the SHA audit proves four output-byte assertions from their full original statements, including both conjuncts of the shift bounds. The payload audit proves the nonnegative quotient in two original goals. It reads the nonnegativity of the dividend from hypothesis 1 of 2 in `payload::groups` and hypothesis 2 of 5 in `payload::var_bytes`. A bound of two fails at the admitted input 128. Each of the twelve certificates was tied to its release and independently kernel-checked. Arbitrary interval fact collection and selector dispatch still require source correspondence. [SHA proof and controls](../formal/lean/audit/NativeProof/signed_bounds.sh) · [Quotient theorem](../formal/lean/audit/NativeProof/RawBoundFacts.lean) · [Released quotient controls](../formal/lean/audit/NativeProof/raw_bound_facts.sh)
 
 The complete `payload::groups` declaration has a unique interpretation over all integers. It returns zero outside its domain, one below 128 inside the domain, and otherwise one plus the result at the quotient by 128. The proof connects the original branch terms to the callee domain and the strict decrease of the emitted measure. Both signed declarations passed. The altered divisor, increment, and default failed their corresponding checks. [Domain and uniqueness proof](../formal/lean/audit/NativeProof/CountdownDomain.lean) · [Release checks](../formal/lean/audit/NativeProof/countdown_domain.sh)
 
-The [typed certificate reader](../formal/lean/audit/NativeProof/EvidenceRead.lean) starts from UTF-8 bytes, reads the selector and each argument with its declared width, and checks the canonical reconstruction. A kernel theorem establishes the exact canonical bytes of every successful read. A second theorem checks the wire-name inverse for every selector. The generic round-trip theorem now recovers every field of every encodable certificate with 32-byte digests. Any decoder that passes the canonical replay gate returns the same candidate, and the concrete reader accepts the same bytes and goal. The schema now includes ten fields and all 18 step variants, including signed existential witnesses, optional empty arrays, UTF-8 strings and all permitted weights. The outstanding implementation correspondence includes the Rust canonical encoder, the statement printer and dispatch. [Universal inverse and acceptance transfer](../formal/lean/audit/NativeProof/EvidenceRoundtrip.lean) [Rust comparison and release checks](../formal/lean/audit/NativeProof/evidence_read.sh)
+The [typed certificate reader](../formal/lean/audit/NativeProof/EvidenceRead.lean) starts from UTF-8 bytes, reads the selector and each argument with its declared width, and checks the canonical reconstruction. A kernel theorem establishes the exact canonical bytes of every successful read. A second theorem checks the wire-name inverse for every selector. The generic round-trip theorem now recovers every field of every encodable certificate with 32-byte digests. Any decoder that passes the canonical replay gate returns the same candidate, and the concrete reader accepts the same bytes and goal. The schema now includes ten fields and all 18 step variants, including signed existential witnesses, optional empty arrays, UTF-8 strings and all permitted weights. The outstanding implementation correspondence includes the canonical encoder of [`np_cert`](../toolchain/nativeproof/np_cert.mkt), the statement printer and dispatch. [Universal inverse and acceptance transfer](../formal/lean/audit/NativeProof/EvidenceRoundtrip.lean) [Comparison with the production decoder and release checks](../formal/lean/audit/NativeProof/evidence_read.sh)
 
-For the earlier decoder with four specialized preparation profiles, the Rust
-and Lean typed readers agreed on 187 controls. The independent Lean writer
-matched 73 Rust-checked encodings. The wire audit ran 415 controls and
-the identity audit rejected seven rules-1 and 58 rules-2 changes.
+For the earlier decoder with four specialized preparation profiles, the former Rust
+reader and the Lean typed reader agreed on 187 controls. The independent Lean writer
+matched 73 encodings that the Rust reader had checked. The wire audit ran 415 controls and
+the identity audit rejected seven rules-1 and 58 rules-2 changes. These counts and the
+release counts that follow were measured with the former Rust reader in December 2026.
+For the present [Makoto decoder](../toolchain/nativeproof/np_cert.mkt) the readers agreed
+on 1,405 controls, the Lean writer matched 198 encodings and the wire audit ran 635
+controls across 51 selectors and 18 step tags. The releases have not been read again.
 The readers accepted all 8,361 certificates in three profile-3 releases,
 including 5,551 across the two signed Norito revisions
 (2,747 and 2,804) and all 2,810 certificates in the separate
@@ -3500,8 +3557,8 @@ Each signed revision has 80 fixed-length index assertions and 16 more based on a
 
 ## Independent proofs of the signed bounds statements
 
-The [bounds selector](../crates/kamotsu/src/native_proof/mod.rs) first checks the
-claim in Rust. The arithmetic kernel then checks the constant contradiction
+The [bounds selector](../toolchain/nativeproof/np_ranges.mkt) first checks the
+claim itself. The arithmetic kernel then checks the constant contradiction
 `−1 ≥ 0`. To check the original claim independently, the
 [bounds audit](../formal/lean/audit/NativeProof/bounds_sources.sh) runs the matching
 native verifier, recomputes the ordered goal and evidence identities and checks
@@ -3511,12 +3568,13 @@ it with another cannot preserve the inventory by keeping the same count.
 
 The independent printer reconstructs each selected statement from its raw
 binders, premises and conclusion. Lean proves it under the published definitions
-without Rust interval facts or package proof scripts. The audit checks each
+without the interval facts of the checker or package proof scripts. The audit checks each
 proof's axiom dependencies and replays the modules with `leanchecker`. These are
 proofs of the emitted Ukehi statements on the pinned trees. General correctness of
-Rust range inference and the translation from source to those statements
+the range inference and the translation from source to those statements
 remain open. This maintainer check leaves ordinary compilation at S0.
 
+These counts come from compiler builds of the former Rust program in December 2026.
 The frozen `makoto-linear/3` compiler build `1c00b529…69c0eaa` produced both
 releases with empty assumption ledgers. Lean proved **365 of 365** selected
 statements on Norito `5d44e692` with SHA-2 `c73c4b95` (Ofuda `db0a13ab…f5172be`)
@@ -3537,24 +3595,25 @@ the quotient bound in `payload::groups` from `value / 128 ≥ 0` to
 `value / 128 ≥ 2`. Lean proves the altered statement false at `value = 128`
 with both original premises satisfied.
 
-Use the [signed release pairs](../crates/kamotsu/tests/native_proofs.rs) and
-the Kamotsu library test executable printed by
-`cargo test --locked --offline -p kamotsu --lib --no-run` in the frozen compiler
-checkout. From `formal/lean`, with Lean 4.30.0 and Python 3.11 or later, run
+The [release test](../toolchain/package-tests/proof-norito.sh) pins the first
+signed release pair. The script takes the statements from
+[`proof-observe`](../toolchain/nativeproof/observe/main.mkt), which it builds with the
+compiler in `MAKOTO_SEED`. The verifier must match the release. From `formal/lean`,
+with Lean 4.30.0, run
 
 ```sh
 lake build --wfail Makoto
 mkdir -p .lake/build/lib/lean/audit/NativeProof
 lake env lean -DwarningAsError=true -o .lake/build/lib/lean/audit/NativeProof/StatementPrinter.olean audit/NativeProof/StatementPrinter.lean
 bash audit/NativeProof/bounds_sources.sh --package "$PACKAGE" --ofuda "$OFUDA" \
-  --verifier "$KAMOTSU" --harness "$LIBTEST" --mutations
+  --verifier "$KAMOTSU" --mutations
 ```
 
 ## Whole-program assumption ledger
 
-For arbitrary Core statement trees, `compiler_admission` proves that acceptance by the projected intrinsic-record checks and compiler ledger gate excludes every declared source axiom and every `assume` in every lemma and function body. The walk visits both executable and ghost branches, every switch and match arm, loop headers and bodies, and nested assertion and quantified-assertion proofs. The property is syntactic, so it includes uncalled items and statements following an unreachable statement. Ukehi skips functions carrying intrinsic tags. Validation requires the fixed and optional intrinsic records to match their canonical bodyless declarations, which covers those skipped slots. [Whole-program theorem](../formal/lean/audit/NativeProof/AssumptionLedger.lean) · [Rust source correspondence](../formal/lean/audit/NativeProof/runner/src/listing.mkt)
+For arbitrary Core statement trees, `compiler_admission` proves that acceptance by the projected intrinsic-record checks and compiler ledger gate excludes every declared source axiom and every `assume` in every lemma and function body. The walk visits both executable and ghost branches, every switch and match arm, loop headers and bodies, and nested assertion and quantified-assertion proofs. The property is syntactic, so it includes uncalled items and statements following an unreachable statement. Ukehi skips functions carrying intrinsic tags. Validation requires the fixed and optional intrinsic records to match their canonical bodyless declarations, which covers those skipped slots. [Whole-program theorem](../formal/lean/audit/NativeProof/AssumptionLedger.lean) · [Source correspondence](../formal/lean/audit/NativeProof/lowering/assumption_ledger.json)
 
-The qualification checks the Core declaration shapes, Rust traversal and gate, and unchanged propagation of the ledger through goal generation. A [compiled observer](../formal/lean/audit/NativeProof/assumption_ledger.rs) finds one unused axiom and twelve assumptions in distinct nested positions. It checks the kind, ID, full span, statement and order of the entries. An uncalled function in a carried 0.2 standard module contributes no capability use to its caller but still contributes an assumption to the ledger. A changed register-clearing flag invalidates a required intrinsic record. The observer distinguishes 14 changes to traversal or admission and nine changes to fields or order. Each of 18 flag changes breaks the Lean proof. The extractor rejects 22 additional source edits and three new declarations containing statements. It checks the file and declaration of each reviewed copy or borrow of Core statements, including lifetime parameters. These results depend on the source extractor, Rust compiler, object equality and iteration over the original item tables.
+The qualification checks the Core declaration shapes, the traversal in [`ob_ledger`](../toolchain/obligations/ob_ledger.mkt), the gate of the [proof stage](../toolchain/prove/main.mkt), and unchanged propagation of the ledger through goal generation. A [compiled observer](../formal/lean/audit/NativeProof/production/ledger_walk.mkt.in) finds one unused axiom and twelve assumptions in distinct nested positions. It checks the kind, ID, full span, statement and order of the entries. An uncalled function in a carried 0.2 standard module contributes no capability use to its caller but still contributes an assumption to the ledger. A changed register-clearing flag invalidates a required intrinsic record. Each of 18 flag changes breaks the Lean proof. The extractor rejects 24 unexpected source edits, three of which add a place that can hold statements. The observer is written to distinguish 27 changed copies of the ledger, the host records and the gate. No complete run of these 27 is recorded yet. The former Rust observer distinguished 14 changes to traversal or admission and nine changes to fields or order in December 2026. These results depend on the source extractor, the compiler seed, the C compiler and iteration over the original item tables.
 
 ### From projected 0.1 syntax to the ordered ledger
 
@@ -3562,9 +3621,9 @@ The qualification checks the Core declaration shapes, Rust traversal and gate, a
 
 [ParsedAssumptions](../formal/lean/audit/NativeProof/ParsedAssumptions.lean) projects operands, blocks, conditions, short circuits, loops and proof bodies onto those items. For any list of projected declarations, `ledger_exact` equates the modeled Core scan to the direct source inventory with the supplied numbering. For any prefix of required records satisfying `recordOK`, `gate_exact` equates the modeled admission decision to emptiness of that inventory. A clean ledger only establishes this part of admission. An unproved assertion can still prevent a release.
 
-The [Rust observer](../formal/lean/audit/NativeProof/parsed_assumptions.rs) parses the files separately, checks the package and traverses every statement of its Core bodies to check local numbering. The [fixture comparison](../formal/lean/audit/NativeProof/parsed_assumptions.sh) checks keyword byte ranges independently for this corpus. It compares parsed and Core spans, owners, local sites, Ukehi entries, compiler audit output and K0203 diagnostics. Lean checks ordered origins, numbered entries and the gate decision for each package. An origin encodes a file and byte offset. The range ends, owner names, diagnostic positions and rendered statements are checked outside Lean.
+The [observer](../formal/lean/audit/NativeProof/production/assumptions.mkt) exports records of the production lexer, parser, checked Core and assumption ledger, and traverses every statement of the Core bodies to check local numbering. This traversal is not the one of the ledger. The [fixture comparison](../formal/lean/audit/NativeProof/parsed_assumptions.sh) checks keyword byte ranges independently for this corpus. It compares parsed and Core spans, owners, local sites, Ukehi entries, compiler audit output and K0203 diagnostics. Lean checks ordered origins, numbered entries and the gate decision for each package. An origin encodes a file and byte offset. The range ends, owner names, diagnostic positions and rendered statements are checked outside Lean.
 
-The general theorem starts at the projected syntax. The observer selects the Rust AST children, pairs declarations with bodies and supplies source origins and Core site numbers. Parsing, type checking, the rejection of restricted or unreachable operands and the shared proposition printer still require trust. The [source bindings](../formal/lean/audit/NativeProof/runner/src/listing.mkt) pin selected Rust functions. The [compiler cases](../formal/lean/audit/NativeProof/source_assumption_cases.sh) exercise both accepted and refused inputs. Neither establishes a correspondence for every Rust execution.
+The general theorem starts at the projected syntax. The observer selects the children of each syntax node, pairs declarations with bodies and supplies source origins and Core site numbers. Parsing, type checking, the rejection of restricted or unreachable operands and the shared proposition printer still require trust. The [source bindings](../formal/lean/audit/NativeProof/lowering/source_assumptions.json) pin 212 items of the front end and the driver. Each of 29 changed rules breaks a Lean proof, and 47 other changes are refused. The [compiler cases](../formal/lean/audit/NativeProof/source_assumption_cases.sh) exercise both accepted and refused inputs. Neither establishes a correspondence for every execution of the front end.
 
 ## Typed scalar expressions and indexed gates
 
@@ -3572,15 +3631,15 @@ For every integer assignment, successful scalar lowering preserves typed integer
 
 `optimized_implication` connects a shared DAG built for a claim and hypothesis, its signed root assignments, a graph-matched prefix traversal and a successful limb certificate for every resulting matrix. The resulting implication holds for the original scalar expressions. Constant rows and rows reduced by their variable-coefficient gcd have checked leaf constructors. The structural interning and worklist proofs supply the cache and schedule invariants for modeled executions. Connecting every visit in the compiled term traversal to those node requests remains open. [Construction and composed theorem](../formal/lean/audit/NativeProof/ScalarConstruction.lean)
 
-The audit runs all 540 symbolic combinations of operator, sort and slope through the production Rust binary operators. The compiled scalar path agrees on 100 valuations. A typed sequence binder contributes its actual list length to its allocated column, including when the containing premise is later dropped. The proof starts from a successful column allocation and the length atom at its recorded node. It shows that later appends preserve both references and derives the scheduler’s nonnegativity premise for every recorded list. The compiled test visits two different list carriers in reverse declaration order, revisits one through the cache and checks the exact surviving rows. It rejects a claim ID substituted for a length ID, an omitted fact and a negated row, alongside the six scalar mutations. [Sequence-length roots](../formal/lean/audit/NativeProof/SequenceRoots.lean) · [Extraction and source checks](../formal/lean/audit/NativeProof/observer/README.md) · [Compiled Rust observations](../formal/lean/audit/NativeProof/scalar_runtime.rs)
+The audit runs all 540 symbolic combinations of operator, sort and slope through the binary operators of the production module [`np_lower`](../toolchain/nativeproof/np_lower.mkt). The compiled scalar path agrees on 100 valuations. A typed sequence binder contributes its actual list length to its allocated column, including when the containing premise is later dropped. The proof starts from a successful column allocation and the length atom at its recorded node. It shows that later appends preserve both references and derives the scheduler’s nonnegativity premise for every recorded list. The compiled test visits two different list carriers in reverse declaration order, revisits one through the cache and checks the exact surviving rows. It rejects a claim ID substituted for a length ID, an omitted fact and a negated row, alongside the six scalar mutations. [Sequence-length roots](../formal/lean/audit/NativeProof/SequenceRoots.lean) · [Extraction and source checks](../formal/lean/audit/NativeProof/observer/README.md) · [Compiled observations](../formal/lean/audit/NativeProof/production/lower)
 
 ### Direct logical goals with affine leaves
 
 For a logical formula over a supplied table of finite signed affine tests, the audit starts with an empty graph. It reifies the raw Boolean and proposition constructors, visits the claim before its premises, interns the emitted nodes and schedules their signed roots. If the four fixed Makoto Core functions accept the weights for each emitted branch, then every integer assignment satisfying the original premises satisfies the original claim. The replay is independent of the assignment. This theorem covers a permutation of all dense input columns and premises whose visits succeed. The existing scheduler theorem handles sparse projection given the binder encounters and row constructions. [Raw formula theorem](../formal/lean/audit/NativeProof/RawAffineGoal.lean) · [Traversal and kernel acceptance](../formal/lean/audit/NativeProof/DirectAffineGoal.lean) · [Raw logical constructors](../formal/lean/audit/NativeProof/DirectFormulaRaw.lean)
 
-For each signed arithmetic leaf, the Euclidean scan, signed division, minimum-integer fallback and constant folding preserve its truth value. Insertion also preserves the stored-row invariant required by the scheduler. The compiled observer matched Lean on 70 Rust input rows, including the ends of the signed 128-bit range. Five changed implementations disagreed. The separate logical visitor comparison checked 42 complete Rust graphs including result sort and root ID, refused six malformed terms and distinguished four changes. [Arithmetic leaf](../formal/lean/audit/NativeProof/AffineAtom.lean) · [Stored rows](../formal/lean/audit/NativeProof/AffineStorage.lean) · [Rust row comparison](../formal/lean/audit/NativeProof/observer/README.md) · [Logical visitor comparison](../formal/lean/audit/NativeProof/direct_formula.sh)
+For each signed arithmetic leaf, the Euclidean scan, signed division, minimum-integer fallback and constant folding preserve its truth value. Insertion also preserves the stored-row invariant required by the scheduler. The compiled observer of `np_lower` matched Lean on 70 input rows, including the ends of the signed 128-bit range. Five changed copies disagreed. The separate logical visitor comparison checked 42 complete graphs of the production visitor including result sort and root ID, refused six malformed terms and distinguished four changes. [Arithmetic leaf](../formal/lean/audit/NativeProof/AffineAtom.lean) · [Stored rows](../formal/lean/audit/NativeProof/AffineStorage.lean) · [Row comparison](../formal/lean/audit/NativeProof/observer/README.md) · [Logical visitor comparison](../formal/lean/audit/NativeProof/direct_formula.sh)
 
-For a trace starting at an empty binder cache, one graph valuation realizes all retained scalar values and list-length facts, including a cached read at capacity. The sequence visitor handles list literals, update, push, concatenation and length. Its whole-positive-premise rule checks both element carriers, subtracts the two emitted length rows, checks their arithmetic negation and interns both inequalities and their conjunction in that same graph. The model derives the positive equality implication for the original lists and preserves earlier length facts. Connecting the modeled requests, lexical local values and every arithmetic leaf to the full recursive Rust term traversal remains open. [Binder resolution](../formal/lean/audit/NativeProof/BinderRead.lean) · [Cache invariant](../formal/lean/audit/NativeProof/BinderTrace.lean) · [Sequence operations](../formal/lean/audit/NativeProof/DirectSequence.lean) · [Traced sequence equality](../formal/lean/audit/NativeProof/TracedSequenceEquality.lean)
+For a trace starting at an empty binder cache, one graph valuation realizes all retained scalar values and list-length facts, including a cached read at capacity. The sequence visitor handles list literals, update, push, concatenation and length. Its whole-positive-premise rule checks both element carriers, subtracts the two emitted length rows, checks their arithmetic negation and interns both inequalities and their conjunction in that same graph. The model derives the positive equality implication for the original lists and preserves earlier length facts. Connecting the modeled requests, lexical local values and every arithmetic leaf to the full recursive term traversal of `np_lower` remains open. [Binder resolution](../formal/lean/audit/NativeProof/BinderRead.lean) · [Cache invariant](../formal/lean/audit/NativeProof/BinderTrace.lean) · [Sequence operations](../formal/lean/audit/NativeProof/DirectSequence.lean) · [Traced sequence equality](../formal/lean/audit/NativeProof/TracedSequenceEquality.lean)
 
 ### Scoped bindings and unused columns
 
@@ -3598,11 +3657,11 @@ For the supported fragment of the direct rule, the independent checker starts wi
 
 The theorem quantifies over every source assignment consistent with the declared carriers. Binder reads allocate columns in encounter order. Serialization selects them in declaration order, and the proof chooses zero for the unused coordinates. The assignment realizes a single shared valuation for the claim and every premise. If the four fixed Makoto Core functions accept the selected weights for each regenerated matrix, the lexical interpreter yields true for the original claim whenever its original premises are true. This path requires successful translation of each premise. A separate theorem covers omitted and invalid outcomes with observed visit prefixes, including length roots retained after omission. Complete mixed terms share the production count and depth limits. The remaining traversal work covers failures inside arbitrary nested operands and the state that survives them. [Sparse replay](../formal/lean/audit/NativeProof/MixedGoal.lean) · [Unused coordinates](../formal/lean/audit/NativeProof/ZeroPadding.lean) · [Observed premise effects](../formal/lean/audit/NativeProof/SparseGoal.lean)
 
-Two mixed goals used four declarations and encountered only positions 3 and 0. The Rust lowerer and independently replayed model agreed on both emitted matrices. The positive case yielded the contradiction row `[-1, 0, 0]`. Changing the signed constant produced two rows that both hold when the input values are equal. The production Makoto checker accepted the first witness and rejected the second. [Exact matrices and counterexample](../formal/lean/audit/NativeProof/MixedGoalCases.lean) · [Raw syntax fixtures](../formal/lean/audit/NativeProof/MixedParserCases.lean) · [Production comparison](../formal/lean/audit/NativeProof/observer/README.md)
+Two mixed goals used four declarations and encountered only positions 3 and 0. The production lowerer and the independently replayed model agreed on both emitted matrices. The positive case yielded the contradiction row `[-1, 0, 0]`. Changing the signed constant produced two rows that both hold when the input values are equal. The production Makoto checker accepted the first witness and rejected the second. [Exact matrices and counterexample](../formal/lean/audit/NativeProof/MixedGoalCases.lean) · [Raw syntax fixtures](../formal/lean/audit/NativeProof/MixedParserCases.lean) · [Production comparison](../formal/lean/audit/NativeProof/observer/README.md)
 
 The exact witness theorem checks the canonical evidence bytes against the supplied regenerated identity and the direct selector. It pairs every branch and every row with its recorded weights, packs the signed 128-bit coefficients through the host checks and requires a true interpreter result on every call. The concrete certificate with weights `[[1]]` proves the positive sparse goal for arbitrary integers satisfying `x >= y`. For the false edit, evaluating its raw claim and premise at `x = y = 7` rules out every accepting weight vector. The byte decoder, generation of the identity digests and correspondence to all production executions are separate obligations. [Byte-to-source theorem](../formal/lean/audit/NativeProof/MixedReceipt.lean) · [Concrete source and receipt](../formal/lean/audit/NativeProof/MixedSourceCases.lean) · [Shape controls](../formal/lean/audit/NativeProof/MixedReceiptCases.lean)
 
-For any selector, the identity theorem binds the accepted certificate to the statement at the requested position and the base computed from the entire ordered inventory. It explicitly encodes UTF-8, the domain prefixes and NUL delimiters, JSON quoting, the rule version, prelude, definitions and native kernel build. The theorem takes the byte hash as a function. The release audit evaluates that function with SHA-256, starting from Ukehi’s regenerated statement strings and the shipped prelude. It matched all 5,868 evidence objects across nine verified releases. This check uses the original Rust statement printer. A separate Lean printer now starts with the original syntax of every goal at both pins and all seven fixtures. It matched each source statement and every emitted binder name, then reproduced all 5,868 released identities. The check includes nested binders and declaration-wide renaming. [Independent statement printer](../formal/lean/audit/NativeProof/StatementPrinter.lean) · [Source and release comparison](../formal/lean/audit/NativeProof/statement_syntax.sh) [Positional identity](../formal/lean/audit/NativeProof/ReceiptIdentity.lean) · [Release and mutation checks](../formal/lean/audit/NativeProof/receipt_identity.sh)
+For any selector, the identity theorem binds the accepted certificate to the statement at the requested position and the base computed from the entire ordered inventory. It explicitly encodes UTF-8, the domain prefixes and NUL delimiters, JSON quoting, the rule version, prelude, definitions and native kernel build. The theorem takes the byte hash as a function. The release audit evaluates that function with SHA-256, starting from Ukehi’s regenerated statement strings and the shipped prelude. It matched all 5,868 evidence objects across nine verified releases. This check used the statement printer of the former Rust program, in December 2026. It has not been repeated on these releases with the [Makoto printer](../toolchain/obligations/ob_term.mkt). A separate Lean printer now starts with the original syntax of every goal at both pins and all seven fixtures. It matched each source statement and every emitted binder name, then reproduced all 5,868 released identities. The check includes nested binders and declaration-wide renaming. [Independent statement printer](../formal/lean/audit/NativeProof/StatementPrinter.lean) · [Source and release comparison](../formal/lean/audit/NativeProof/statement_syntax.sh) [Positional identity](../formal/lean/audit/NativeProof/ReceiptIdentity.lean) · [Release and mutation checks](../formal/lean/audit/NativeProof/receipt_identity.sh)
 
 Pruned replay consumes every supplied cut ordinal. A zero, duplicate, out-of-order or unreachable ordinal refuses the receipt. For the observed three-variable goal, the production abstraction renamed the source IDs `1, 2, 3` to `5, 6, 7`. The correspondence check compares both declaration tables and both raw goals. It derives a typed prepared assignment for every original assignment, checks every operand and locates each retained hypothesis in the original list. The same theorem permits reordered declarations and dropped hypotheses. Other preprocessing steps, including newly introduced facts and rewriting opaque subterms, need their own correspondence proofs. [Strict cut replay](../formal/lean/audit/NativeProof/PrunedReceipt.lean) · [Source transfer](../formal/lean/audit/NativeProof/PreparedRenaming.lean) · [Production source and prepared goals](../formal/lean/audit/NativeProof/PreparedRenamingObserved.lean)
 
@@ -3628,13 +3687,14 @@ reconstruction by folding updates in any order covering the changed indices.
 A fresh index outside the union of two supports witnesses equality of their
 fills. The range test checks the fill and every changed cell when the
 quantified length matches. The argument uses a length of at least 4,096
-and at most 64 non-fill entries. The Rust map operations, projection path
+and at most 64 non-fill entries. The map operations of the
+[ground evaluator](../toolchain/obligations/ob_ground.mkt), its projection path
 selection, cache accounting and conversion to and from Ukehi terms remain
 trusted. These results concern the abstract sequence model.
 
-The raw-term audit starts from Ukehi binder IDs, constructor tags and explicit carriers. For every well-sorted tree in the fragment and every compatible outer data valuation, a successful reified evaluation has the independently inferred result sort and the same value under lexical source interpretation. The proof covers all 15 infix operators, integer, natural, proposition, Boolean and unit literals, fresh typed lets, all four conditional forms, fixed-width calls and ordinary integer lists of up to 4,095 elements. It checks both arms statically and proves that a dependent conditional’s proof binder cannot capture an outer data value. The closed `computed` rule therefore returns the source proposition’s truth value on this fragment. The audit regenerates the infix and short-circuit tables from Rust, compares 109 tagged results from the actual evaluator, checks 12 original printed expressions with the pinned kernel and distinguishes seven compiled mutations involving scopes, tags, branches, elements or operand order. [Raw constructor transfer](../formal/lean/audit/NativeProof/RawGround.lean) · [Typed reifier](../formal/lean/audit/NativeProof/RawGroundReify.lean) · [Lexical scope and sorts](../formal/lean/audit/NativeProof/RawGroundSort.lean) · [Result-sort preservation](../formal/lean/audit/NativeProof/RawGroundTypes.lean) · [Source extraction and mutation controls](../formal/lean/audit/NativeProof/raw_ground.sh)
+The raw-term audit starts from Ukehi binder IDs, constructor tags and explicit carriers. For every well-sorted tree in the fragment and every compatible outer data valuation, a successful reified evaluation has the independently inferred result sort and the same value under lexical source interpretation. The proof covers all 15 infix operators, integer, natural, proposition, Boolean and unit literals, fresh typed lets, all four conditional forms, fixed-width calls and ordinary integer lists of up to 4,095 elements. It checks both arms statically and proves that a dependent conditional’s proof binder cannot capture an outer data value. The closed `computed` rule therefore returns the source proposition’s truth value on this fragment. The audit regenerates the infix and short-circuit tables from [`ob_ground`](../toolchain/obligations/ob_ground.mkt), compares 109 tagged results from the actual evaluator, checks 12 original printed expressions with the pinned kernel and distinguishes seven compiled mutations involving scopes, tags, branches, elements or operand order. [Raw constructor transfer](../formal/lean/audit/NativeProof/RawGround.lean) · [Typed reifier](../formal/lean/audit/NativeProof/RawGroundReify.lean) · [Lexical scope and sorts](../formal/lean/audit/NativeProof/RawGroundSort.lean) · [Result-sort preservation](../formal/lean/audit/NativeProof/RawGroundTypes.lean) · [Source extraction and mutation controls](../formal/lean/audit/NativeProof/raw_ground.sh)
 
-The compact-code forward scan records the correct digit for every observed position. Its reverse scan cannot report a length, sign or continuation conflict on a valid encoding with correct observations. Both properties follow from the checked recursive radix declaration. For a proposed value and endpoint, the full original predicate must succeed on the proposed arguments before the evaluator can use uniqueness. This condition handles fixed-width mode as well as compact mode. The audit matches the entire Rust `codec_fact` body, including the checked accumulator, candidate argument positions and recheck. [Encoding facts](../formal/lean/audit/NativeProof/GroundEncoding.lean) · [Matched source shapes](../formal/lean/audit/NativeProof/ground_eval/src/guards.mkt)
+The compact-code forward scan records the correct digit for every observed position. Its reverse scan cannot report a length, sign or continuation conflict on a valid encoding with correct observations. Both properties follow from the checked recursive radix declaration. For a proposed value and endpoint, the full original predicate must succeed on the proposed arguments before the evaluator can use uniqueness. This condition handles fixed-width mode as well as compact mode. The audit matches the entire body of `codec_fact` in [`ob_context`](../toolchain/obligations/ob_context.mkt), including the checked accumulator, candidate argument positions and recheck. [Encoding facts](../formal/lean/audit/NativeProof/GroundEncoding.lean) · [Matched source shapes](../formal/lean/audit/NativeProof/runner/reviewed.tsv)
 
 The ordinary audit runs the compiled Ukehi APIs, checks 97 original closed terms against their printed source expressions, exercises 9,360 word inputs, compares 1,740 buffer observations with materialized vectors and distinguishes seven independent mutations affecting signs, bitwise operations, division, slices, a quantifier endpoint, a write index and a slice offset. Five further controls change exact examples, for 12 mutations in all. The package audit additionally checks nine original SHA-2, SHA-512, CRC, payload and SIMD propositions against each package’s regenerated declarations, rejects each negated claim in Ukehi, and tests six compact or fixed-width inferences with true and false claims. The original signed package, catalogue revision `cf2f34d` and signed revision `00df9543` all passed. Changing the standard CRC fixture’s result from 10673 to 10672 failed independent checking on each revision. The open implementation boundaries include reification of every typed Ukehi constructor, recursive-call caching and deferred evaluation, the general contextual alias and observation store, speculative option branches, and the caller’s use of those facts when rewriting a sequent. [Compiled source controls](../formal/lean/audit/NativeProof/ground_source.sh) · [Package audit](../formal/lean/audit/NativeProof/ground_package.sh)
 
@@ -3642,7 +3702,7 @@ The ordinary audit runs the compiled Ukehi APIs, checks 97 original closed terms
 
 For every type resolved from a finite dependency-ordered declaration table, a successful bounded ground default equals the `Inhabited` value of the emitted carrier model. The theorem covers unit, Boolean, machine and mathematical integers, refinement aliases, arrays, slices, sequences, options, enums and nested records. Arrays share the list carrier and receive the empty list even when their source length is positive. Refinements use their raw base carrier. Enum declarations require at least one variant and choose the first variant in declaration order. Each record field receives the default of its declared carrier. The proof follows the ground evaluator’s shared field budget and depth check. It discharges the default premise for ordinary list reads and compact repetitions. It also supplies the typed element witness allocated by the records selector when an option is absent, and the actual element when it is present. [Default and read theorems](../formal/lean/audit/NativeProof/CarrierDefaults.lean) · [Declaration resolution and fresh payloads](../formal/lean/audit/NativeProof/CarrierDeclarations.lean)
 
-The audit compiles Ukehi’s unchanged emission, datatype and evaluation APIs. It checks thirteen closed out-of-range reads across the two profiles, rejects an empty enum, and compiles and independently replays the emitted Lean modules. A structural encoding relates the default of its nested record directly to the universal theorem, covering both field order and a non-alphabetical enum. Two altered but well-typed instances fail these proofs. The audit also rejects nine changes to the semantics and 34 changes to the source shapes, including omitted map or set type dependencies and altered spellings of specification names. Applying the result to every compiled Rust program still requires the general correspondence between validated type-table identities, emitted Lean syntax and the model. [Source checks](../formal/lean/audit/NativeProof/runner/src/declarations.mkt) · [Emitted declaration fixture](../formal/lean/audit/NativeProof/CarrierFixture.lean.inc)
+The audit compiles Ukehi’s unchanged emission, datatype and evaluation APIs. The [observer](../formal/lean/audit/NativeProof/production/declarations.mkt) links the production modules. It checks fifteen closed out-of-range reads, nine under profile 3 and six under profile 4, rejects an empty enum, and compiles and independently replays the emitted Lean modules. A structural encoding relates the default of its nested record directly to the universal theorem, covering both field order and a non-alphabetical enum. Two altered but well-typed instances fail these proofs. Eight changes to those emitted declarations elaborate and are then rejected by their proofs. The [source check](../formal/lean/audit/NativeProof/lowering/carrier_defaults.json) reviews 107 items of the toolchain, most of them in [`ob_datatypes`](../toolchain/obligations/ob_datatypes.mkt) and [`ob_render`](../toolchain/obligations/ob_render.mkt). It rejects nine changes to the semantics and 119 changes to the source shapes, including omitted map or set type dependencies and altered spellings of specification names. Applying the result to every compiled program still requires the general correspondence between validated type-table identities, emitted Lean syntax and the model. [Emission checks](../formal/lean/audit/NativeProof/runner/src/declarations.mkt) · [Emitted declaration fixture](../formal/lean/audit/NativeProof/CarrierFixture.lean.inc)
 
 ## Arithmetic prefixes and branch scheduling
 
@@ -3655,20 +3715,22 @@ early termination. At each successful step, a satisfying valuation still
 belongs to a pending case or satisfies an emitted matrix. A drained stack
 therefore has a covering matrix. [Prefix semantics](../formal/lean/audit/NativeProof/Prefix.lean) · [Stack coverage](../formal/lean/audit/NativeProof/PrefixStack.lean)
 
-The root-assembly proof covers any number of original hypotheses. The lowerer requires the full claim to translate as a proposition. It may omit a whole unsupported premise and must propagate every other error. The lowerer collects retained premises in reverse order, appends nonnegative length facts for actual lists, then appends the false conclusion. Every counterexample satisfies those roots. The prefix theorem preserves it through the successful traversal and through projection to live binder columns. The signed-matrix theorem rules it out when the extracted Makoto program accepts every terminal branch. The shared-graph proof constructs one valuation for the claim, the retained premises and all length facts across the complete sequence of gate insertions. It covers truth of translated scalar expressions and weakening of positive list equality to length equality. Applying it to an executable run assumes that the trace records the production term translations and gate operations, and that omitted storage columns have zero coefficients. The operational scheduler below derives those column facts from the input atoms and binder encounters and consumes the graph directly. Eight changed Rust decisions test the polarities, omission, order and failure boundaries. [Root assembly and projection](../formal/lean/audit/NativeProof/TranslateRoots.lean) · [Shared formula graph](../formal/lean/audit/NativeProof/TranslateGraph.lean) · [Terminal Makoto calls](../formal/lean/audit/NativeProof/TranslateTerminal.lean) · [Source extraction](../formal/lean/audit/NativeProof/lowering/translate_roots.json)
+The root-assembly proof covers any number of original hypotheses. The lowerer requires the full claim to translate as a proposition. It may omit a whole unsupported premise and must propagate every other error. The lowerer collects retained premises in reverse order, appends nonnegative length facts for actual lists, then appends the false conclusion. Every counterexample satisfies those roots. The prefix theorem preserves it through the successful traversal and through projection to live binder columns. The signed-matrix theorem rules it out when the extracted Makoto program accepts every terminal branch. The shared-graph proof constructs one valuation for the claim, the retained premises and all length facts across the complete sequence of gate insertions. It covers truth of translated scalar expressions and weakening of positive list equality to length equality. Applying it to an executable run assumes that the trace records the production term translations and gate operations, and that omitted storage columns have zero coefficients. The operational scheduler below derives those column facts from the input atoms and binder encounters and consumes the graph directly. Eight changed decisions of [`np_lower`](../toolchain/nativeproof/np_lower.mkt) test the polarities, omission, order and failure boundaries. [Root assembly and projection](../formal/lean/audit/NativeProof/TranslateRoots.lean) · [Shared formula graph](../formal/lean/audit/NativeProof/TranslateGraph.lean) · [Terminal Makoto calls](../formal/lean/audit/NativeProof/TranslateTerminal.lean) · [Source extraction](../formal/lean/audit/NativeProof/lowering/translate_roots.json)
 
-The operational scheduler runs directly from the initial case, ordered roots and graph. It pops changed identifiers from the back, visits each gate and its parents, consumes candidate splits from the front and preserves both case copies. A compiled observer records the ordered queue writes of the actual local Boolean methods for all 810 port assignments and alias cases. The invariant covers the pending stack and previously emitted rows, including rejected local cases, early cuts and arithmetic prefixes. If the scheduler drains successfully, every source counterexample satisfies an emitted matrix. The scheduler preserves each atom’s affine construction through case cloning, negative row rendering and prefix emission. Given the binder encounters and a width that covers their allocated slots, it derives the binder-order permutation and every discarded zero coefficient. Each emitted row, including the empty-success sentinel, retains its value after projection. The source claim follows when the Makoto kernel refutes each projected matrix. The model gives separate outcomes for resource exhaustion and integer overflow. Its observation fuel only bounds the audit. Five independently generated Rust matrices check terminal order and polarity across completed, selected, opposite and difference prefixes. Six changed loop decisions fail the source controls. [Operational scheduler](../formal/lean/audit/NativeProof/Scheduler.lean) · [Storage through the scheduler](../formal/lean/audit/NativeProof/SchedulerStorage.lean) · [Source claim](../formal/lean/audit/NativeProof/SchedulerGoal.lean) · [Concrete cases](../formal/lean/audit/NativeProof/SchedulerCases.lean) · [Source and queue extraction](../formal/lean/audit/NativeProof/runner/src/worklist.mkt)
+The operational scheduler runs directly from the initial case, ordered roots and graph. It pops changed identifiers from the back, visits each gate and its parents, consumes candidate splits from the front and preserves both case copies. A compiled observer records the ordered queue writes of the actual local Boolean methods for all 810 port assignments and alias cases. The invariant covers the pending stack and previously emitted rows, including rejected local cases, early cuts and arithmetic prefixes. If the scheduler drains successfully, every source counterexample satisfies an emitted matrix. The scheduler preserves each atom’s affine construction through case cloning, negative row rendering and prefix emission. Given the binder encounters and a width that covers their allocated slots, it derives the binder-order permutation and every discarded zero coefficient. Each emitted row, including the empty-success sentinel, retains its value after projection. The source claim follows when the Makoto kernel refutes each projected matrix. The model gives separate outcomes for resource exhaustion and integer overflow. Its observation fuel only bounds the audit. Five matrices emitted by the production module check terminal order and polarity across completed, selected, opposite and difference prefixes. Six changed loop decisions fail the source controls. [Operational scheduler](../formal/lean/audit/NativeProof/Scheduler.lean) · [Storage through the scheduler](../formal/lean/audit/NativeProof/SchedulerStorage.lean) · [Source claim](../formal/lean/audit/NativeProof/SchedulerGoal.lean) · [Concrete cases](../formal/lean/audit/NativeProof/SchedulerCases.lean) · [Source and queue extraction](../formal/lean/audit/NativeProof/runner/src/worklist.mkt)
 
-The harness compiles the production Rust arithmetic case traversal and the
-complete difference-constraint detector. A restricted source match extracts
+The [harness](../formal/lean/audit/NativeProof/runner/prefix.sh) compiles the production
+case traversal [`np_expand`](../toolchain/nativeproof/np_expand.mkt) and the complete
+difference-constraint detector [`np_prefix`](../toolchain/nativeproof/np_prefix.mkt) with
+appended cases. A restricted source match extracts
 the polarity, complement and destination of each prefix exit and fixes the
 remaining traversal syntax. Kernel-checked examples use the actual emitted
 matrices. Altered sources reverse the recorded polarity, change the integer
 complement, drop a cut, truncate the gcd constant and report a negative
 cycle prematurely. The last case still emits a satisfiable matrix. Separate
 proofs cover gcd normalization, the signed 128-bit edge case, binder-order
-permutation and dropping columns with zero coefficients. Applying the operational theorem to an arbitrary compiled run still assumes faithful input term and graph identities, binder encounter order, affine construction of the input atom rows, ordinary Rust collection and integer semantics, and agreement with the observed control decisions of the numeric prefix hints. Coverage holds for every Boolean answer supplied by those hints.
-[Source check](../formal/lean/audit/NativeProof/observer/README.md) · [Compiled Rust cases](../formal/lean/audit/NativeProof/prefix_runtime.rs)
+permutation and dropping columns with zero coefficients. Applying the operational theorem to an arbitrary compiled run still assumes faithful input term and graph identities, binder encounter order, affine construction of the input atom rows, the semantics of Makoto vectors and integers, and agreement with the observed control decisions of the numeric prefix hints. Coverage holds for every Boolean answer supplied by those hints.
+[Source check](../formal/lean/audit/NativeProof/observer/README.md) · [Compiled cases](../formal/lean/audit/NativeProof/production/expansion.mkt.in)
 
 ## Unsigned Norito prefixes
 
@@ -3696,7 +3758,7 @@ also checks the live recognizers before exporting both pinned source versions.
 [Source audit driver](../formal/lean/audit/NativeProof/norito_radix.sh)
 
 A separate audit extracts the expression builders and checks the remaining
-matcher control flow against the Rust source. For every successful match in
+matcher control flow against the source of [`np_radix`](../toolchain/nativeproof/np_radix.mkt). For every successful match in
 the typed syntax, it derives the recurrence from its declaration equation
 for arbitrary qualified function names, fresh parameter identifiers and
 argument values. The marked predicate can impose extra domain conjuncts.
@@ -3728,7 +3790,7 @@ maps named calls to the emitted functions and extra marked-domain conjuncts
 to propositions over their in-scope inputs. Lean checks the classifier again,
 unfolds the emitted declaration's own equation and proves its `Publishes`
 theorem for every binder valuation. This supplies the input to the general
-radix theorems directly. [Publication audit](../formal/lean/audit/NativeProof/radix_publication.sh) · [Observed expression export](../formal/lean/audit/NativeProof/radix_publication.rs)
+radix theorems directly. [Publication audit](../formal/lean/audit/NativeProof/radix_publication.sh) · [Observed expression export](../formal/lean/audit/NativeProof/production/radix.mkt)
 
 The signed and catalogue Norito revisions each supplied four such publication
 theorems. A renamed decimal package with an extra marked-domain requirement
@@ -3752,14 +3814,14 @@ the final byte or a recursive call appears only where the end differs from the
 start. Both lists must satisfy every recorded whole-list domain. Separate
 lemmas justify choosing a proven recurrence branch, substituting an earlier
 call equation and applying the signed integer complement identity.
-[Footprint and recurrence proofs](../formal/lean/audit/NativeProof/FrameFootprint.lean) · [Production interval matcher](../crates/ukehi/src/footprint/fold.rs)
+[Footprint and recurrence proofs](../formal/lean/audit/NativeProof/FrameFootprint.lean) · [Production interval matcher](../toolchain/obligations/ob_footprint.mkt)
 
 A compiler-backed test compares the footprint inferred from actual Makoto
 source with independent ground evaluation of the emitted definitions. It
 exercises shifted input arrays of different lengths, a changed final byte,
 an invalid element outside the slice, a position-dependent seed, a fixed
 out-of-window index and a base case that reads an arbitrary byte.
-[Rust source and mutation audit](../crates/kamotsu/src/native_proof/frames/transport/audit.rs)
+[Footprint cases](../toolchain/nativeproof/cases/footprints.cases)
 
 The optional Norito audit regenerates the selected package’s declarations,
 checks that the matcher admits its shifted checksum and its same-position
@@ -3768,16 +3830,16 @@ The independent kernel checks the complete step equations. Moving the read
 to the exclusive end or setting the recursive seed to zero produces a
 well-formed declaration whose required step equation fails. This establishes
 the source transfer for these declarations. The correspondence
-between arbitrary Rust matcher executions and the Lean footprint algebra
+between arbitrary executions of the [matcher](../toolchain/obligations/ob_footprint.mkt) and the Lean footprint algebra
 remains open. [Norito source theorem](../formal/lean/audit/NativeProof/FrameChecksum.lean.inc) · [Audit driver](../formal/lean/audit/NativeProof/frame_checksum.sh)
 
 ## Replaying a production lowering trace
 
 For literals, negation, conjunction, disjunction, equivalence and implication, the independent traversal proof constructs the graph from the expression and its existing input roots. Each child can allocate or reuse nodes. Every earlier root retains its meaning for every valuation, and the returned root denotes the original expression. An input reference must exist before traversal starts. Given a matching plan and satisfied original premises, checked contradiction certificates for every branch of the negated result establish the original expression. [Boolean traversal and certificate replay](../formal/lean/audit/NativeProof/BooleanTraversal.lean)
 
-The audit runs 16 Ukehi terms through the Rust lowerer and compares every stored node and returned index with the Lean computation. Its six controls change child visit order, repeat an operand, replace disjunction with conjunction, drop negation, reverse an implication or negate its antecedent too early. Rust visits both operands before it allocates the negation. The theorem covers arbitrary expressions in this fragment. The compiled comparisons exercise the recorded fixtures with free propositions already allocated. [Production comparison and mutation controls](../formal/lean/audit/NativeProof/observer/README.md)
+The audit runs 16 Ukehi terms through the production lowerer [`np_lower`](../toolchain/nativeproof/np_lower.mkt) and compares every stored node and returned index with the Lean computation. Its six controls change child visit order, repeat an operand, replace disjunction with conjunction, drop negation, reverse an implication or negate its antecedent too early. The module visits both operands before it allocates the negation. The theorem covers arbitrary expressions in this fragment. The compiled comparisons exercise the recorded fixtures with free propositions already allocated. [Production comparison and mutation controls](../formal/lean/audit/NativeProof/observer/README.md)
 
-The optional audit adapter passes canonical certificate bytes back through Kamotsu's native verifier. It records the actual formula vertices, signed requirements, dense column order and terminal matrices. The adapter also exports the live program from the native verifier’s interpreter and captures each call’s typed word arrays and column count just before execution. For the arithmetic congruence procedure it also records the canonical expression at each vertex, backward edges, class representatives and the allocation of integer columns. The adapter is compiled only into the Rust test harness. The release and public certificate formats use their ordinary code paths. [Rust replay observer](../crates/kamotsu/src/native_proof/audit.rs) · [Independent trace checker](../formal/lean/audit/NativeProof/dag_witness.sh)
+The optional audit adapter passes canonical certificate bytes back through Kamotsu's native verifier. It records the actual formula vertices, signed requirements, dense column order and terminal matrices. The adapter also writes the bytes of the arithmetic checker that it compared with the audited digest and loaded, and captures each call’s typed word arrays and column count just before execution. For the arithmetic congruence procedure it also records the canonical expression at each vertex, backward edges, class representatives and the allocation of integer columns. The adapter is a separate Makoto program, built from copies of the checker's modules with recording added at named places. The release and public certificate formats use their ordinary code paths. [Replay observer](../toolchain/nativeproof/observe/main.mkt) · [Places that record](../toolchain/nativeproof/observe/hooks.txt) · [Independent trace checker](../formal/lean/audit/NativeProof/dag_witness.sh)
 
 For each Boolean graph, the checker proves that every valuation satisfying the requirements satisfies at least one emitted branch. This proof treats the inequality atoms as independent propositions. Separate proofs connect each required source hypothesis, each length fact and the negated conclusion to their own graph vertices. Each observed argument word, selected multiplier and column count must agree with the signed matrix. Evaluating the live program on those observed arguments must return true. The resulting theorem quantifies over all source assignments and has the exact regenerated Ukehi proposition.
 
@@ -3785,11 +3847,11 @@ For a supported arithmetic congruence trace, the checker interprets each integer
 
 The regression cases cover a fully released two-branch inequality proof, equivalence over a Boolean argument, nonrecursive definition expansion, quotient and remainder at a positive literal, and a guarded recursive application. The contextual and recursive cases request their selector explicitly. The direct release uses the selector recorded in its Ofuda. Negative controls remove a Boolean sibling, perturb a merged integer expression, flip a transported coefficient’s sign and erase positive weights. [Regression cases](../formal/lean/audit/NativeProof/dag_cases.sh)
 
-This is translation validation for the audited traces. The formal statement for an arbitrary Rust execution of every lowering and recursive admission rule remains open. The congruence replay currently supports one arithmetic continuation per recorded class terminal, at most 14 normalized assumptions including the negated claim, 32 rows and 1,024 vertices. The generated matrix reductions use the concrete path budget described above.
+This is translation validation for the audited traces. The formal statement for an arbitrary production execution of every lowering and recursive admission rule remains open. The congruence replay currently supports one arithmetic continuation per recorded class terminal, at most 14 normalized assumptions including the negated claim, 32 rows and 1,024 vertices. The generated matrix reductions use the concrete path budget described above.
 
-For a pointwise loop, the native checker compares shared expressions from the previous prefix, the store and the conclusion. The store theorem proves the extended prefix for every integer list and index using the pinned prelude's `get` and `update`. The expression-ID proof shows that cache hits and successful insertions preserve values, including older IDs held by SSA aliases. It covers ordered operands and application arguments, nearest lexical bindings and the replacement of an SSA variable under a true equality. Starting with an empty node map, its proof constructs a value table for every probe valuation. Two expressions assigned the same ID under the common probe therefore agree for every integer index. The store theorem applies this result directly to the previous and updated lists. For the supported pure expression fragment, successful one-step substitution preserves the original declaration’s meaning. It installs the complete caller arguments under the declaration formals, evaluates each lexical let in its enclosing scope, and preserves a copied conditional’s condition and both branches. A proof-dependent branch is eligible for erasure only if copying succeeds with its proof binder forbidden. The expression-ID theorem therefore needs an equation for the original declaration. [Substitution and application theorem](../formal/lean/audit/NativeProof/PointwiseCopy.lean) · [Ukehi traversal](../formal/lean/audit/NativeProof/lowering/pointwise_copy.json) The source correspondence represents distinct Rust atom and operator tags by distinct abstract labels. It relies on Rust’s structural equality and hash map semantics, and on the extractor’s interpretation of the raw Ukehi term variants. [Interning and probe theorem](../formal/lean/audit/NativeProof/PointwiseIds.lean) · [Source extraction and mutation controls](../formal/lean/audit/NativeProof/lowering/pointwise_ids.json) Seven changed store guards and six changes to expression allocation, argument order or binder lookup break their respective proofs. The compiled regression also changes specifications, store positions, inputs, loop increments and stored values. [Production rule](../crates/kamotsu/src/native_proof/pointwise.rs) · [Store theorem](../formal/lean/audit/NativeProof/PointwiseStore.lean)
+For a pointwise loop, the native checker compares shared expressions from the previous prefix, the store and the conclusion. The store theorem proves the extended prefix for every integer list and index using the pinned prelude's `get` and `update`. The expression-ID proof shows that cache hits and successful insertions preserve values, including older IDs held by SSA aliases. It covers ordered operands and application arguments, nearest lexical bindings and the replacement of an SSA variable under a true equality. Starting with an empty node map, its proof constructs a value table for every probe valuation. Two expressions assigned the same ID under the common probe therefore agree for every integer index. The store theorem applies this result directly to the previous and updated lists. For the supported pure expression fragment, successful one-step substitution preserves the original declaration’s meaning. It installs the complete caller arguments under the declaration formals, evaluates each lexical let in its enclosing scope, and preserves a copied conditional’s condition and both branches. A proof-dependent branch is eligible for erasure only if copying succeeds with its proof binder forbidden. The expression-ID theorem therefore needs an equation for the original declaration. [Substitution and application theorem](../formal/lean/audit/NativeProof/PointwiseCopy.lean) · [Ukehi traversal](../formal/lean/audit/NativeProof/lowering/pointwise_copy.json) The source correspondence represents distinct atom and operator tags of [`np_pointwise`](../toolchain/nativeproof/np_pointwise.mkt) by distinct abstract labels. It relies on the comparison and the table operations of [`np_map`](../toolchain/nativeproof/np_map.mkt), and on the extractor’s interpretation of the raw Ukehi term variants. [Interning and probe theorem](../formal/lean/audit/NativeProof/PointwiseIds.lean) · [Source extraction and mutation controls](../formal/lean/audit/NativeProof/lowering/pointwise_ids.json) Seven changed store guards and six changes to expression allocation, argument order or binder lookup break their respective proofs. The compiled regression also changes specifications, store positions, inputs, loop increments and stored values. [Production rule](../toolchain/nativeproof/np_pointwise.mkt) · [Store theorem](../formal/lean/audit/NativeProof/PointwiseStore.lean)
 
-The mixing publication audit builds the scalar and pair packages from the shipped benchmark generator, queries Ukehi’s `observed_body` with fresh parameters, independently reifies the output, and checks it against the actual emitted declarations. For every integer word and mask, the declared `mix_word` applies four copies of the observed `mix_round` to their 64-bit XOR. The check relates each successful expression-ID lookup, under the supplied integer argument values, directly to the published function result. A separate recursive declaration exercises Ukehi’s actual precondition guard, local let, recursive call and off-domain default on arbitrary inputs. The current pointwise checker refuses conditional expressions during value numbering. The guarded fixture qualifies the Ukehi substitution and publication step. Six controlled Rust changes invalidate the substitution proof. For both benchmarks, changing a multiplier or removing a round also produces a kernel-checked counterexample. Changing the companion declaration’s guard or default gives distinct counterexamples. General source-to-Ukehi elaboration and declaration publication for other packages remain separate obligations. [Compiled observer](../formal/lean/audit/NativeProof/pointwise_publication.rs) · [Publication audit](../formal/lean/audit/NativeProof/pointwise_publication.sh)
+The mixing publication audit builds the scalar and pair packages from the shipped benchmark generator, reads the equation that the [obligation generator](../toolchain/obligations/ob_bodies.mkt) publishes for fresh parameters, independently reifies the output, and checks it against the actual emitted declarations. For every integer word and mask, the declared `mix_word` applies four copies of the observed `mix_round` to their 64-bit XOR. The check relates each successful expression-ID lookup, under the supplied integer argument values, directly to the published function result. A separate recursive declaration exercises Ukehi’s actual precondition guard, local let, recursive call and off-domain default on arbitrary inputs. The current pointwise checker refuses conditional expressions during value numbering. The guarded fixture qualifies the Ukehi substitution and publication step. Six controlled changes of [`ob_copy`](../toolchain/obligations/ob_copy.mkt) invalidate the substitution proof. For both benchmarks, changing a multiplier or removing a round also produces a kernel-checked counterexample. Changing the companion declaration’s guard or default gives distinct counterexamples. General source-to-Ukehi elaboration and declaration publication for other packages remain separate obligations. [Compiled observer](../formal/lean/audit/NativeProof/production/equations.mkt) · [Publication audit](../formal/lean/audit/NativeProof/pointwise_publication.sh)
 
 The parallel dispatch audit extracts the grain rule and the emitted call from the C generator, then the C worker selector, quotient, remainder, callback arguments and scalar fallback. The grain fits a 64-bit word and is positive. On Apple targets the dispatcher submits four to 32 chunks. Each callback’s 64-bit offset and count agree with the mathematical partition. The operating system chooses how many threads execute the callbacks. Every complete callback schedule visits every scalar index exactly once. When each checked scalar step produces its specified output under the independence guard, the proof transfers that result to any worker order and preserves the modeled store outside the mapped index range. The compiled C harness uses reverse callback order and checks the scalar fallback, threshold, clamp, remainders and the largest unsigned count. Changes to the grain threshold, worker threshold, clamp, remainder, callback argument order and fallback count break qualification. The source lift, C arithmetic model, pointer validity and the system dispatcher's synchronous completion and callback contract remain trusted. [Dispatch theorem](../formal/lean/audit/ParallelDispatch.lean) · [Source extraction and mutations](../formal/lean/audit/parallel_dispatch.sh)
 
@@ -3803,9 +3865,9 @@ The record normalizer emits congruence facts for two observed opaque calls. The 
 
 For a read from a literal list, the checker narrows the possible indices using their signed lower and upper bounds and combines the corresponding cell intervals. For every integer index the resulting interval contains the prelude’s actual read, including its zero default outside the list. The proof covers unknown endpoints and overflow when forming the exclusive upper bound. Discarding the first possible cell, omitting the last one, or dropping the default at the list length each breaks the proof. [Extracted slice bounds](../formal/lean/audit/NativeProof/lowering/list_bounds.json) · [Literal read theorem](../formal/lean/audit/NativeProof/IntervalRead.lean)
 
-The interval verdict proof covers known hypotheses, conjunction, disjunction, reflexivity, all six integer comparisons, and successive rounds of learning from true comparison facts. Each successful modeled verdict entails its claim for every valuation consistent with its operand enclosures. Five changed Rust decisions break the proof, including accepting inequality on equal operands, accepting an equality from a singleton bound on the left alone, and returning success when all rounds are exhausted. The range analysis still needs full correspondence for constructing enclosures of every supported Ukehi term. [Source decisions](../formal/lean/audit/NativeProof/lowering/range_rules.json) · [Acceptance theorem](../formal/lean/audit/NativeProof/IntervalVerdict.lean)
+The interval verdict proof covers known hypotheses, conjunction, disjunction, reflexivity, all six integer comparisons, and successive rounds of learning from true comparison facts. Each successful modeled verdict entails its claim for every valuation consistent with its operand enclosures. Five changed decisions of [`np_ranges`](../toolchain/nativeproof/np_ranges.mkt) break the proof, including accepting inequality on equal operands, accepting an equality from a singleton bound on the left alone, and returning success when all rounds are exhausted. The range analysis still needs full correspondence for constructing enclosures of every supported Ukehi term. [Source decisions](../formal/lean/audit/NativeProof/lowering/range_rules.json) · [Acceptance theorem](../formal/lean/audit/NativeProof/IntervalVerdict.lean)
 
-The guarded sum recognizer admits a list function with a zero default outside the unsigned 64-bit element domain. The independent proof constructs its unique solution and derives the exact subtraction and addition used by the native update rule for every in-bounds index. Lean also proves this rule for the actual Ukehi ledger declaration. A Rust conformance test regenerates the declaration and checks its complete bytes. Changing the default, empty case, recursive prefix, addition or update arithmetic breaks the proof. [Recognized equation and live fixture check](../formal/lean/audit/NativeProof/lowering/guarded_sum.json) · [Generic guarded sum proof](../formal/lean/audit/NativeProof/GuardedSum.lean)
+The guarded sum recognizer admits a list function with a zero default outside the unsigned 64-bit element domain. The independent proof constructs its unique solution and derives the exact subtraction and addition used by the native update rule for every in-bounds index. Lean also proves this rule for the actual Ukehi ledger declaration. The [golden test](../toolchain/obligations/check.sh) of the obligation generator regenerates the declaration and checks its complete bytes. Changing the default, empty case, recursive prefix, addition or update arithmetic breaks the proof. [Recognized equation and live fixture check](../formal/lean/audit/NativeProof/lowering/guarded_sum.json) · [Generic guarded sum proof](../formal/lean/audit/NativeProof/GuardedSum.lean)
 
 Ukehi emits the same lexicographic decrease formula for specification self-calls, recursive function calls and loop back edges. At every fixed arity, its exact disjunction and conjunction folds entail a decrease in a well-founded tuple of natural ranks. The theorem covers arbitrary signed component values, even when the chosen component moves from zero to a negative integer. Four mutations omit earlier equalities, weaken either bound, or accept an empty tuple. Each breaks the independent proof. [Decrease-claim lift](../formal/lean/audit/NativeProof/lowering/descent_goal.json) · [Well-foundedness proof](../formal/lean/audit/NativeProof/Measure.lean)
 
@@ -3813,56 +3875,58 @@ The runtime checks for loop back edges and recursive calls both compare the firs
 
 For loops, Ukehi emits ordered obligations at entry and on the back edge, checks a decreasing measure on normal iterations, and adds a false guard on normal exit. Given faithful evaluation of the head and body blocks and their cut-state facts, the checked clauses imply termination and the reported exit facts for arbitrarily many iterations. The theorem also covers an early return from either block. Moving an invariant into its own assumptions, reversing the rank or changing either guard breaks the proof. [Source extraction](../formal/lean/audit/NativeProof/lowering/loop_goals.json) · [Termination and exit theorem](../formal/lean/audit/NativeProof/LoopGoal.lean)
 
-For conditional branches, the proof checks the polarity of both tests. After a normal return from one exclusive branch, its facts satisfy the disjunction of surviving guards, every guarded fact learned within either branch, and the equations for initialized locals at the join. A plain assertion uses the incoming facts for its own proof before it can become a premise for later statements. Mutating any of these five source decisions breaks the check. The result assumes the chosen branch’s facts hold at exit. [Source extraction](../formal/lean/audit/NativeProof/lowering/branch_goals.json) · [Assertion and join proofs](../formal/lean/audit/NativeProof/BranchGoal.lean)
+For conditional branches, the proof checks the polarity of both tests. After a normal return from one exclusive branch, its facts satisfy the disjunction of surviving guards, every guarded fact learned within either branch, and the equations for initialized locals at the join. A plain assertion uses the incoming facts for its own proof before it can become a premise for later statements. Nine changes to these decisions of [`ob_exec`](../toolchain/obligations/ob_exec.mkt) each break the check. The result assumes the chosen branch’s facts hold at exit. [Source extraction](../formal/lean/audit/NativeProof/lowering/branch_goals.json) · [Assertion and join proofs](../formal/lean/audit/NativeProof/BranchGoal.lean)
 
 Ukehi’s item rules produce goal drafts. For arbitrary lists of drafts, including repeated goals and equal site keys, the [inventory proof](../formal/lean/audit/NativeProof/GoalInventory.lean) preserves every occurrence through the per-item sort. The proof follows the per-item counter for each site and class through registration. Success preserves the original payloads and gives them pairwise distinct IDs, even if two candidate labels would collide. Each ID reaches the statement and digest functions with its original ordered binders, hypotheses and claim. The theorem starts at drafts returned by each item rule and takes the renderer and digest function as parameters.
 
-The [inventory audit](../formal/lean/audit/NativeProof/lowering/goal_inventory.json) rejects six changes to traversal or duplicate handling. It also pins the reviewed Rust text for item collection and function dispatch, including the rules gate, checked cases, and selection of symbolic models outside tests. Eight more controls change those decisions or drop drafts. The source comparison detects changes to the reviewed code. Proving that every item rule produces the required drafts remains open.
+The [inventory audit](../formal/lean/audit/NativeProof/lowering/goal_inventory.json) rejects ten changes to traversal or duplicate handling. It also pins the reviewed text of [`ob_items`](../toolchain/obligations/ob_items.mkt) for item collection and function dispatch, including the rules gate, checked cases, and selection of symbolic models outside tests. Eight more controls change those decisions or drop drafts. The source comparison detects changes to the reviewed code. Proving that every item rule produces the required drafts remains open.
 
-The countdown audit pairs the emitted recursive traversal with its guard and call records in order. Complete consumption preserves call identifiers, their sequence and the number of occurrences. On a source-reachable branch, direct integer comparisons, bounded literals and lengths of integer-sequence formals give the signed facts carried to the recursive call, including conjunctions and negations. A compiled two-call function exercises its off-domain branch and both call sites. The nondecreasing edit fails normal admission, and missing or reordered observations fail replay. The general theorem takes projected records as input. Its remaining source boundaries include the observation of arbitrary Rust runs, arithmetic and alias keys, the value of each recursive argument and the admitted domain and return equations. [Typed guard keys](../formal/lean/audit/NativeProof/CountdownGuardKeys.lean) · [Occurrence proof](../formal/lean/audit/NativeProof/CountdownOccurrences.lean) · [Compiler fixture](../formal/lean/audit/NativeProof/runner/src/countdown.mkt)
+The countdown audit pairs the emitted recursive traversal with its guard and call records in order. Complete consumption preserves call identifiers, their sequence and the number of occurrences. On a source-reachable branch, direct integer comparisons, bounded literals and lengths of integer-sequence formals give the signed facts carried to the recursive call, including conjunctions and negations. A compiled two-call function exercises its off-domain branch and both call sites. The nondecreasing edit fails normal admission, and missing or reordered observations fail replay. The general theorem takes projected records as input. Its remaining source boundaries include the observation of arbitrary production runs, arithmetic and alias keys, the value of each recursive argument and the admitted domain and return equations. [Typed guard keys](../formal/lean/audit/NativeProof/CountdownGuardKeys.lean) · [Occurrence proof](../formal/lean/audit/NativeProof/CountdownOccurrences.lean) · [Compiler fixture](../formal/lean/audit/NativeProof/runner/countdown.sh)
 
 ## Open correspondence obligations
 
 | Boundary | Current result | Remaining obligation |
 | --- | --- | --- |
-| Makoto frontend and Core serialization | The production verifier pins the entire canonical program. An independent typed traversal of the installed interpreter and Lean's independent decoder agree on the entry and all four reachable functions. The signed matrix theorem applies directly to the observed program. | The concrete observation depends on the Rust compiler, the typed traversal and the provenance of the build. General frontend parsing, elaboration, validation and serialization of arbitrary Makoto programs remain open. Release pinning relies on SHA-256 collision resistance. |
-| Interpreter values, places and straight-line execution | Every rvalue in the four bodies is executable with an erasure proof, including array/repeat, division, shifts and masks. Slot and projected loads, writes and bounds checks agree. | Establish the formal correctness of the restricted Rust source extraction and its assumptions about casts, primitive arithmetic, vectors, indexing and cloning. |
-| Interpreter control and calls | The executable model computes successful traces, including nested calls, mutable restoration, statement/loop steps, call depth, argument checks and result extraction. Universal acceptance implies a true return of the independent Core evaluator. | Prove a full refinement from Rust operational semantics or the compiled interpreter to this source-matched executable model. The audit currently collapses distinct rejected outcomes. |
-| Signed arithmetic bridge | The source-derived call construction proves dimensions, resource bounds, zero-weight omission, exact signed words and weights for every input that dispatches. Acceptance in the executable host and typed interpreter model refutes all satisfying assignments of the original rows. | Relate the production binary to this source-matched extraction. The source lift assumes Rust integer, slice and vector semantics. |
-| Serialized evidence and replay | Every encodable certificate with 32-byte digests round-trips uniquely through the independent byte reader. Acceptance through any decoder transfers to that reader for the same original goal and kernel dispatch. The production reader and independent reader agreed on all 5,868 archived witness objects and 110 boundary and malformed cases. | Prove that the compiled Rust canonical encoder implements the modeled byte writer for every input. Source implications for the selected goal transformations and the compiled dispatch remain open. [Byte-level proof](../formal/lean/audit/NativeProof/EvidenceRoundtrip.lean) |
-| Emitted carrier defaults | For arbitrary resolved declaration tables, successful ground defaults agree with the emitted instance model. Option payload witnesses, enum ranges, field projections and out-of-range list reads follow. A nested record connects these facts to actual generated declarations. | Establish general Rust datatype-table and printer refinement for arbitrary inputs and the remaining environment, scoping and conditional rules of the records selector. |
-| Source assumption inventory | Ordered occurrences survive modeled 0.1 lowering under any site numbering. The modeled gate checks emptiness. Declared axioms and assumptions in arbitrary nested Core trees preclude admission. | Prove that the Rust parser, declaration pairing, operand selection and site assignment implement the projection for arbitrary programs. Connect rendered statements to the original expressions. |
-| Formula construction and traversal | Typed scalar lowering and indexed gate construction preserve source valuations. Structural interning maintains the actual cache-to-node association and constructs each insertion witness. Source-matched root assembly, propagation, forks, arithmetic prefix exits and signed row rendering preserve every counterexample in the audited schedule model. Terminal acceptance for all projected branches proves the complete claim under its original hypotheses. Kernel checks cover gcd normalization, column permutation and actual emitted prefixes. | Connect each successful recursion of the production Ukehi term lowerer to its typed expression, graph-node requests, affine atom constructions and binder encounters. Tie ordinary Rust container operations and numeric-hint observations to the operational model for arbitrary compiled runs. |
+| Makoto frontend and Core serialization | The production verifier pins the entire canonical program. An independent typed traversal of the installed interpreter and Lean's independent decoder agree on the entry and all four reachable functions. The signed matrix theorem applies directly to the observed program. | The concrete observation depends on the compiler seed, the C compiler, the typed traversal and the provenance of the build. General frontend parsing, elaboration, validation and serialization of arbitrary Makoto programs remain open. Release pinning relies on SHA-256 collision resistance. |
+| Interpreter values, places and straight-line execution | Every rvalue in the four bodies is executable with an erasure proof, including array/repeat, division, shifts and masks. Slot and projected loads, writes and bounds checks agree. | Establish the formal correctness of the restricted extraction from [`int_exec`](../toolchain/interp/int_exec.mkt) and [`int_heap`](../toolchain/interp/int_heap.mkt) and its assumptions about casts, primitive arithmetic, vectors, indexing and copies of heap blocks. |
+| Interpreter control and calls | The executable model computes successful traces, including nested calls, mutable restoration, statement/loop steps, call depth, argument checks and result extraction. Universal acceptance implies a true return of the independent Core evaluator. | Prove a full refinement from the operational semantics of Makoto or the compiled interpreter to this source-matched executable model. The audit currently collapses distinct rejected outcomes. |
+| Signed arithmetic bridge | The source-derived call construction proves dimensions, resource bounds, zero-weight omission, exact signed words and weights for every input that dispatches. Acceptance in the executable host and typed interpreter model refutes all satisfying assignments of the original rows. | Relate the production binary to this source-matched extraction. The source lift from [`np_kernel`](../toolchain/nativeproof/np_kernel.mkt) assumes the semantics of Makoto integers, slices and vectors, as the Makoto front end and the C emitter compile them. |
+| Serialized evidence and replay | Every encodable certificate with 32-byte digests round-trips uniquely through the independent byte reader. Acceptance through any decoder transfers to that reader for the same original goal and kernel dispatch. The former Rust reader and the independent reader agreed on all 5,868 archived witness objects and 110 boundary and malformed cases in December 2026. The [Makoto decoder](../toolchain/nativeproof/np_cert.mkt) and the independent reader agree on 1,405 accepted and refused byte strings. The independent encoder matches 198 encodings. The dispatcher gives the expected outcome and calls for 1,393 inputs over 51 selectors. | Prove that the writer of `np_cert` implements the modeled byte writer for every certificate. This theorem was proved for the derived Rust writer of revision `48cecfbf` and is missing for the Makoto writer. Its replay on the 5,868 archived objects is also missing. Source implications for the selected goal transformations and the compiled dispatch remain open. [Byte-level proof](../formal/lean/audit/NativeProof/EvidenceRoundtrip.lean) |
+| Emitted carrier defaults | For arbitrary resolved declaration tables, successful ground defaults agree with the emitted instance model. Option payload witnesses, enum ranges, field projections and out-of-range list reads follow. A nested record connects these facts to actual generated declarations. | Establish general refinement of the datatype table and printer in [`ob_datatypes`](../toolchain/obligations/ob_datatypes.mkt) and [`ob_render`](../toolchain/obligations/ob_render.mkt) for arbitrary inputs and the remaining environment, scoping and conditional rules of the records selector. |
+| Source assumption inventory | Ordered occurrences survive modeled 0.1 lowering under any site numbering. The modeled gate checks emptiness. Declared axioms and assumptions in arbitrary nested Core trees preclude admission. | Prove that the parser, declaration pairing, operand selection and site assignment of `toolchain/syntax` and `toolchain/front` implement the projection for arbitrary programs. Connect rendered statements to the original expressions. |
+| Formula construction and traversal | Typed scalar lowering and indexed gate construction preserve source valuations. Structural interning maintains the actual cache-to-node association and constructs each insertion witness. Source-matched root assembly, propagation, forks, arithmetic prefix exits and signed row rendering preserve every counterexample in the audited schedule model. Terminal acceptance for all projected branches proves the complete claim under its original hypotheses. Kernel checks cover gcd normalization, column permutation and actual emitted prefixes. | Connect each successful recursion of the production Ukehi term lowerer to its typed expression, graph-node requests, affine atom constructions and binder encounters. Tie the vector and table operations of [`np_lower`](../toolchain/nativeproof/np_lower.mkt) and [`np_expand`](../toolchain/nativeproof/np_expand.mkt) and the numeric-hint observations to the operational model for arbitrary compiled runs. |
 | Contextual theory and recursive admission | Arithmetic, list and derivation-tree lemmas, typed ground evaluation, concrete encoding facts and selected contextual and recursive source transfers have independent proofs. | Prove all selector-specific rewrites and their coordination, variable capture, emitted definitions and obligations, descent recognition, recursive domain/return rules and their composition with canonical source-to-Ukehi semantics before the lifted radix recognizers. |
-| Build and target | The sources, interpreter version and exact kernel body are bound for these audit runs. Independent ARM64 qualification has separate artifacts. | Connect the source-level results to general compiled Rust behavior, standard-library primitives, operating-system boundaries and all relevant generated ARM64 code. [Target inventory](arm64-qualification-inventory.md) |
+| Build and target | The sources, interpreter version and exact kernel body are bound for these audit runs. Independent ARM64 qualification has separate artifacts. | Connect the source-level results to the general behavior of the compiled toolchain. This includes the Makoto front end, the C emitter, the C compiler, the compiler seed, the runtime primitives, operating-system boundaries and all relevant generated ARM64 code. [Target inventory](arm64-qualification-inventory.md) |
 
-The Rust outer statement renderer and the independent frame agree for any ordered binders, premises and claim, including early failure of an individual rendering call. Eleven changed source rules failed the proof, and the extractor rejected two edits discarding errors. The theorem assumes correspondence of the individual rendering calls. [Outer layout and effect order](../formal/lean/audit/NativeProof/StatementFrame.lean)
+The outer statement renderer in [`ob_term`](../toolchain/obligations/ob_term.mkt) and the independent frame agree for any ordered binders, premises and claim, including early failure of an individual rendering call. Twelve changed source rules failed the proof. The extractor of the former Rust renderer also rejected two edits that discarded errors. The Makoto renderer keeps a failure in the printer and tests it once at the end, and the digest of its text covers this test. The theorem assumes correspondence of the individual rendering calls. [Outer layout and effect order](../formal/lean/audit/NativeProof/StatementFrame.lean)
 
-The independent statement printer reconstructed all 5,868 original statements. Together, the nine release inventories used 24 of the 31 term constructors. Six further fixtures cover all 31 constructors, all seven carriers, all 15 infix operators, all five pattern forms and the three binder spelling conventions. Six unbound fixtures and ten spelling, scope and expression controls exercise failure paths and distinguish changed operands. The binder proof establishes freshness, innermost resolution and scope restoration for arbitrary scopes in the independent model. [Binder proofs](../formal/lean/audit/NativeProof/StatementBindings.lean) · [Compiled fixtures](../crates/kamotsu/src/native_proof/audit/statement_syntax/controls.rs)
+The independent statement printer reconstructed all 5,868 original statements. Together, the nine release inventories used 24 of the 31 term constructors. Six further fixtures cover all 31 constructors, all seven carriers, all 15 infix operators, all five pattern forms and the three binder spelling conventions. Six unbound fixtures and ten spelling, scope and expression controls exercise failure paths and distinguish changed operands. The binder proof establishes freshness, innermost resolution and scope restoration for arbitrary scopes in the independent model. [Binder proofs](../formal/lean/audit/NativeProof/StatementBindings.lean) · [Printer controls](../toolchain/nativeproof/observe/po_printer.mkt)
 
-For every carrier and all 15 infix operators, the independent printer agrees with the spelling, qualification and parenthesization rules extracted from Rust. The theorem covers arbitrary nesting, module names and type names. Mutating the integer type, nested option parentheses, atomicity, qualified name or implication symbol breaks the proof. The certificate object proof establishes the exact UTF-8 field order for any map enumeration and omission of empty optional fields. Complete canonical objects are prefix-free. Appending arbitrary bytes to an encodable certificate precludes acceptance through every decoder. [Carrier and operator proof](../formal/lean/audit/NativeProof/StatementCarriers.lean) · [Field order](../formal/lean/audit/NativeProof/EvidenceObjectOrder.lean) · [Prefix theorem](../formal/lean/audit/NativeProof/EvidenceRoundtrip.lean)
+For every carrier and all 15 infix operators, the independent printer agrees with the spelling, qualification and parenthesization rules extracted from [`ob_term`](../toolchain/obligations/ob_term.mkt). The theorem covers arbitrary nesting, module names and type names. Twelve changes break the proof, among them the integer type, nested option parentheses, atomicity, the qualified name and the implication symbol. The certificate object proof establishes the exact UTF-8 field order for any map enumeration and omission of empty optional fields. Complete canonical objects are prefix-free. Appending arbitrary bytes to an encodable certificate precludes acceptance through every decoder. [Carrier and operator proof](../formal/lean/audit/NativeProof/StatementCarriers.lean) · [Field order](../formal/lean/audit/NativeProof/EvidenceObjectOrder.lean) · [Prefix theorem](../formal/lean/audit/NativeProof/EvidenceRoundtrip.lean)
 
-The compiled Rust string writer produced the expected fragment for every Unicode scalar value. It preserved the existing buffer and string delimiters in all 1,112,064 cases. The kernel proof lifts those fragments through the writer’s ordered append loop to every input string. The independent bounded reader recovers the same string and unconsumed tail. Three mutations changed the tab escape, the hexadecimal case or the upper control boundary. [Compiled character audit](../formal/lean/audit/NativeProof/canonical_strings.sh) · [Arbitrary-string theorem](../formal/lean/audit/NativeProof/CanonicalStrings.lean)
+The compiled [canonical string writer](../toolchain/obligations/ob_goals.mkt) of the toolchain produced the expected fragment for every Unicode scalar value. It preserved the existing buffer and string delimiters in all 1,112,064 cases. The kernel proof lifts those fragments through the writer’s ordered append loop to every input string. The independent bounded reader recovers the same string and unconsumed tail. Nine [changed writers](../formal/lean/audit/NativeProof/production/strings.tsv) were refused, among them changes to the tab escape, the hexadecimal case and the upper control boundary. [Compiled character audit](../formal/lean/audit/NativeProof/canonical_strings.sh) · [Arbitrary-string theorem](../formal/lean/audit/NativeProof/CanonicalStrings.lean)
 
-The type-domain proof identifies the emitted signed and unsigned bounds with the integers representable by a machine word. The integer quantifier over a sequence covers exactly its elements, the array guard adds the precise length, and the slice guard adds its maximum permitted length. Every list of typed bytes therefore satisfies the implicit `Seq<u8>` premise at the word and quotient sites. The signed inventories’ regenerated parameter domains and typed off-domain results were checked for all 26 and 27 declarations. [Type-domain theorem](../formal/lean/audit/NativeProof/CoreTypeDomain.lean) · [Core type decoding](../formal/lean/audit/NativeProof/recursive_core_types.py)
+The type-domain proof identifies the emitted signed and unsigned bounds with the integers representable by a machine word. The integer quantifier over a sequence covers exactly its elements, the array guard adds the precise length, and the slice guard adds its maximum permitted length. Every list of typed bytes therefore satisfies the implicit `Seq<u8>` premise at the word and quotient sites. The signed inventories’ regenerated parameter domains and typed off-domain results were checked for all 26 and 27 declarations. [Type-domain theorem](../formal/lean/audit/NativeProof/CoreTypeDomain.lean) · [Core type decoding](../formal/lean/audit/NativeProof/emitted_domains/src/types.mkt)
 
 For `frame::word`, the audit reads the canonical Core library artifact from the signed release. At Core slot 52 on the older revision and 54 on the newer one it connects the scoped recursive operand, input domain, shift and byte-read bounds, default, return equation and termination statement. Four source changes give concrete counterexamples in each revision. The complete Core projection extends the comparison to every recursive declaration on both signed revisions. It proves equality of the whole return expression for every recursive callback, uniqueness under the checked equations, and the callee domain and rank at all 27 and 28 call sites. A companion audit derives every emitted nonrecursive return equation from the signed Core, including all 12 functions reachable from recursive declarations on each revision. All 57 and 59 equations passed kernel replay for arbitrary arguments. Three altered source constants change the return value on concrete inputs. Calls resolve to the authenticated function table and each primitive uses the pinned prelude. [Nonrecursive specifications](../formal/lean/audit/NativeProof/nonrecursive_core.sh) General correspondence for future programs remains open. [Complete Core audit](../formal/lean/audit/NativeProof/recursive_core.sh) [Scoped argument proof](../formal/lean/audit/NativeProof/ScopedWordCore.lean) · [Signed Core audit](../formal/lean/audit/NativeProof/scoped_word.sh)
 
-The imperative writer model follows the source schema through optional field omission, UTF-8 key sorting, strings, signed numeric payloads, row formatting and the byte cap. For any enumeration of the actual typed fields it returns precisely the modeled canonical bytes or refuses on the same condition. This removes a mathematical assumption about the writer in receipt replay. The serde proof now relates all ten derived certificate fields, all 51 selectors and all 18 step representations to that byte writer, including arbitrary nested lengths, nonrepresentable weights and optional omissions. The comparison uses the real derive expansion and 29 compiled cases, including all signed 16-bit values and the byte-cap boundary. Thirteen mutations were detected. The Rust compiler, standard-library execution and source extraction remain implementation assumptions. [Serde expansion and mutations](../formal/lean/audit/NativeProof/serde_certificate.sh) · [Serde theorem](../formal/lean/audit/NativeProof/SerdeCertificate.lean) [Canonical writer and concrete decoder](../formal/lean/audit/NativeProof/CanonicalCertificate.lean)
+The imperative writer model follows the schema of a certificate through optional field omission, UTF-8 key sorting, strings, signed numeric payloads, row formatting and the byte cap. For any enumeration of the actual typed fields it returns precisely the modeled canonical bytes or refuses on the same condition. This removes a mathematical assumption about the writer in receipt replay. For the derived Rust writer of revision `48cecfbf` a proof related all ten certificate fields, all 51 selectors and all 18 step representations to that byte writer, including arbitrary nested lengths, nonrepresentable weights and optional omissions. For every typed certificate its output was the canonical byte sequence. The comparison used the derive expansion and 29 compiled cases, including all signed 16-bit values and the byte-cap boundary, and detected thirteen mutations. This result is a record of that revision. Its audit was removed together with the Rust writer. [Theorem about the Rust writer](../formal/lean/audit/NativeProof/SerdeCertificate.lean)
 
-The source-matched conjunction and disjunction builders have the expected semantics for empty, singleton and arbitrary lists. Erasing a syntactic `True` retains the other conditions. The guarded implication and quantifier enforce all guards at the same bound value. The extract covers the Rust functions used in type well-formedness, example, assertion and branch construction. It assumes the interpretation of each component term. Five changes to identity, filtering, implication order or erasure break the proof. [Term builders](../crates/ukehi/src/term.rs) · [Checked theorems](../formal/lean/audit/NativeProof/GoalConnectives.lean)
+The toolchain now writes and reads certificates in [`np_cert`](../toolchain/nativeproof/np_cert.mkt). Three comparisons stand behind this module. Its decoder and the independent typed reader agree on 1,405 accepted and refused byte strings, and the independent encoder in Lean matches 198 encodings. The dispatcher gives the expected outcome and calls for 1,393 inputs over all 51 selectors. Its string writer agrees with the reviewed table on all 1,112,064 Unicode scalars. These are finite comparisons. The theorem that the Makoto writer returns the canonical bytes for every typed certificate is open. [Reader comparison](../formal/lean/audit/NativeProof/evidence_read.sh) · [Encodings and dispatch](../formal/lean/audit/NativeProof/evidence_decoder.sh) · [String writer](../formal/lean/audit/NativeProof/canonical_strings.sh) · [Canonical writer and concrete decoder](../formal/lean/audit/NativeProof/CanonicalCertificate.lean)
 
-The [well-formedness extractor](../formal/lean/audit/NativeProof/lowering/well_formed_types.json) reads Ukehi’s `wf` branches and Core’s width, sign and integer bound functions. The [domain theorem](../formal/lean/audit/NativeProof/WellFormedDomain.lean) identifies each of the eleven integer domains with the representable bit patterns, including signed and unsigned 128-bit words. It relates quantified indices to stored elements for arrays, sequences, slices and vectors. It checks the vector capacity, erased wrappers, options, refinements, record projections and the payloads of the active enum variant.
+The source-matched conjunction and disjunction builders have the expected semantics for empty, singleton and arbitrary lists. Erasing a syntactic `True` retains the other conditions. The guarded implication and quantifier enforce all guards at the same bound value. The extract covers the functions of [`ob_term`](../toolchain/obligations/ob_term.mkt) used in type well-formedness, example, assertion and branch construction. It assumes the interpretation of each component term. Five changes to identity, filtering, implication order or erasure break the proof. [Term builders](../toolchain/obligations/ob_term.mkt) · [Checked theorems](../formal/lean/audit/NativeProof/GoalConnectives.lean)
+
+The [well-formedness extractor](../formal/lean/audit/NativeProof/lowering/well_formed_types.json) reads the `wf` branches of [`ob_render`](../toolchain/obligations/ob_render.mkt) and the width, sign and integer bound functions of [`core_types`](../toolchain/image/core_types.mkt). The [domain theorem](../formal/lean/audit/NativeProof/WellFormedDomain.lean) identifies each of the eleven integer domains with the representable bit patterns, including signed and unsigned 128-bit words. It relates quantified indices to stored elements for arrays, sequences, slices and vectors. It checks the vector capacity, erased wrappers, options, refinements, record projections and the payloads of the active enum variant.
 
 The theorem takes the result of `wide_slices(p)` as an input. It covers the original byte and non-byte slice limits and the extended limit of 2⁶⁴ − 1. The program classification, name resolution, discriminant tests, projections and source refinements remain premises. The theorem only applies to successfully expanded type shapes. Recursive expansion failures and rejected carriers supply no such shape.
 
 ## Verification record
 
-With Lean, Lake and elan outside the native tool path, the installed compiler migrated all seven acceptance packages from their Lean locks, verified 317 obligations and reproduced each executable, certificate, lock and evidence object under a locked rebuild. Both signed Norito regressions passed (2,747 and 2,804 obligations), including source edits and evidence mutations. The native unit suite passed 178 tests and the ordinary native release suite passed 13. The signed tests are opt-in and run separately. [Release regressions](../crates/kamotsu/tests/native_proofs.rs) · [Pins and reproduction commands](native-proof-tasks.md#signed-norito-qualification)
+With Lean, Lake and elan outside the native tool path, the installed compiler migrated all seven acceptance packages from their Lean locks, verified 317 obligations and reproduced each executable, certificate, lock and evidence object under a locked rebuild. Both signed Norito regressions passed (2,747 and 2,804 obligations), including source edits and evidence mutations. The native unit suite passed 178 tests and the ordinary native release suite passed 13. The signed tests are opt-in and run separately. These results were measured with the former Rust compiler in December 2026. The package tests of the toolchain take the place of these suites. [Signed release regression](../toolchain/package-tests/proof-norito.sh) · [Pins and reproduction commands](native-proof-tasks.md#signed-norito-qualification)
 
-An earlier December 4, 2026 snapshot of 183 static NativeProof modules compiled with warnings treated as errors and passed independent Lean kernel replay, including the aggregate axiom check. The five new source comparison and mutation suites passed. The public compiler's 15 direct translator regressions passed. The installed ARM64 compiler produced a one-goal `makoto-linear/3` certificate for the guarded affine assertion with weights `[[1]]` and an empty assumption ledger. Separate verification accepted it, the locked build reproduced the executable, evidence, certificate and lock, and changing the added constant to a subtraction reopened the assertion. [Positive and negative matrices](../formal/lean/audit/NativeProof/DirectAffineCases.lean)
+An earlier December 4, 2026 snapshot of 183 static NativeProof modules compiled with warnings treated as errors and passed independent Lean kernel replay, including the aggregate axiom check. The five new source comparison and mutation suites passed. The public compiler's 15 direct translator regressions passed. This compiler was the former Rust program. Its ARM64 build produced a one-goal `makoto-linear/3` certificate for the guarded affine assertion with weights `[[1]]` and an empty assumption ledger. Separate verification accepted it, the locked build reproduced the executable, evidence, certificate and lock, and changing the added constant to a subtraction reopened the assertion. [Positive and negative matrices](../formal/lean/audit/NativeProof/DirectAffineCases.lean)
 
-The independent Lean encoder also matched all 52 tested Rust certificate encodings under `makoto-linear/3`. The scheduler cases reproduced five exact terminal matrices from the production Rust traversal. The six altered scheduler decisions and the changed storage, root and countdown rules failed their corresponding checks. These measurements apply to the source-matched models and fixtures described above.
+The independent Lean encoder also matched all 52 tested certificate encodings of the former Rust program under `makoto-linear/3`. The scheduler cases reproduced five exact terminal matrices from its traversal. The [present observer](../formal/lean/audit/NativeProof/runner/prefix.sh) emits them from the Makoto traversal. The six altered scheduler decisions and the changed storage, root and countdown rules failed their corresponding checks. These measurements apply to the source-matched models and fixtures described above.
 
 On December 4, 2026, on ARM64 macOS using Lean 4.30.0, the fixed-kernel qualification compiled and independently replayed the six Core reader and decoder modules, 20 generated byte-fragment modules and the complete decoded-program theorem with warnings as errors. The original stream matched all 53,016 bytes. The changed operand and changed arithmetic operation each reproduced their captured bytes and failed equality with the original typed program. The type checks and erasure equalities for the four functions passed. The shared audit driver discovers every static audit module and submits each compiled artifact to independent `leanchecker` replay. The dynamic audit checked 47 interpreter calls, ten symbolic execution paths, two native releases with strict-inequality mutations, and five independently proved source obligations from recorded Boolean or congruence graphs. The five obligations exercised six live matrix calls containing 318 sign, low and high words. Both the released split case and the recursive class case rejected the structural, argument-sign and witness mutations. The kernel source digest is recorded above. These results apply to the audited profile, source and fixtures.
 
@@ -3886,20 +3950,19 @@ Set `MAKOTO_AUDIT_JOBS=2` to allow two at a time. The ARM64 macOS release
 fixtures remain serial. Each command reports its result on completion.
 Each static module reports success only after `leanchecker` accepts it.
 An interrupted run needs a successful result for every pending command.
-Use `CARGO_BUILD_JOBS` and `LEAN_NUM_THREADS` to limit each tool separately.
-Use a frozen checkout and a separate Cargo target directory for each
+Use `LEAN_NUM_THREADS` to limit Lean separately.
+Use a frozen checkout and separate build directories for each
 source revision. The temporary release fixtures select `--unreviewed`
 only when the compiler advertises the option. These local rehearsals
 exercise compilation and verification without supplying review signatures.
 Packages requiring signed review still need the required approvals.
 
-From the repository root, with the validation toolchain described in `formal/lean/lean-toolchain` available, run the following commands. The source audits use temporary package and evidence directories. The kernel-path audit accepts an additional matrix with `--matrix file.json`, where the JSON object contains `rows` of signed coefficients and a `weights` array of nonnegative integers. The source audit accepts `--kamotsu PATH` for a packaged binary. Both audits accept `--runner PATH` for a prebuilt audit adapter from the same source revision. To evaluate a proposed change to the embedded Core before updating the production pin, use `bash formal/lean/audit/NativeProof/core_witness.sh --candidate-core`. It prints the candidate digest and runs all the same independent proofs. Production verification always enforces its checked-in pin.
+From the repository root, with the validation toolchain described in `formal/lean/lean-toolchain` available, run the following commands. `KAMOTSU` names the package compiler and `MAKOTO_SEED` the seed compiler, both built from this checkout. The source audits use temporary package and evidence directories. The kernel-path audit accepts an additional matrix with `--matrix file.json`, where the JSON object contains `rows` of signed coefficients and a `weights` array of nonnegative integers. The source audit accepts `--kamotsu PATH` for a packaged binary. Both audits accept `--runner PATH` for a prebuilt audit adapter from the same source revision. To evaluate a proposed change to the embedded Core before updating the production pin, use `bash formal/lean/audit/NativeProof/core_witness.sh --candidate-core`. It prints the candidate digest and runs all the same independent proofs. Production verification always enforces its checked-in pin.
 
 ```sh
 formal/lean/audit/NativeProof/check.sh
 bash formal/lean/audit/NativeProof/core_witness.sh
-cargo build --locked --offline -p kamotsu
-bash formal/lean/audit/NativeProof/source_witness.sh
+bash formal/lean/audit/NativeProof/source_witness.sh --kamotsu "$KAMOTSU"
 bash formal/lean/audit/NativeProof/dag_cases.sh
 ```
 

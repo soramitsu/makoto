@@ -6,7 +6,7 @@ Use Python 3.11 or later. Change the paths to the local compiler and trial.
 
 ```sh
 python3 -B libraries/studies/host-callers/operator/check.py \
-    --kamotsu target/release/kamotsu "$work/iroha_config"
+    --kamotsu target/makoto/bin/kamotsu "$work/iroha_config"
 ```
 
 [Extraction](extract.py) checks a SHA-256 inventory of the input files

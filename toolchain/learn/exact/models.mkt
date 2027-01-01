@@ -1,0 +1,247 @@
+// A root is an index into an append-only forest. Each split follows its
+// children. Its terms are the nonzero weights of the cut, encoded in the
+// same order as the linear terms of a formula.
+use domain::Axis;
+#[derive(Copy)]
+pub struct Score {
+    pub exact: usize,
+    pub max_error: BigInt,
+    pub total_error: BigInt,
+}
+
+#[derive(Copy)]
+pub struct Term { pub power: u64, pub coefficient: BigInt }
+
+#[derive(Copy)]
+pub struct Node {
+    pub start: usize,
+    pub end: usize,
+    pub leaf: bool,
+    pub constant: BigInt,
+    pub divisor: BigInt,
+    pub below: usize,
+    pub above: usize,
+    pub limit: BigInt,
+    pub low: BigInt,
+    pub high: BigInt,
+    width: usize,
+    degree: usize,
+    size: usize,
+    parameters: usize,
+    leaves: usize,
+}
+
+fn cost(x: BigInt) -> usize { domain::bits(x)+1 }
+
+fn total_degree(power: u64) -> usize {
+    let mut p = power;
+    let mut total = 0usize;
+    while p != 0
+        decreases p
+    {
+        total += (p & 15) as usize;
+        p >>= 4;
+    }
+    total
+}
+
+// Coefficients include the intercept in column zero. Preserve the term
+// order when dropping zeros, including for a rank-deficient design.
+pub fn leaf(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, powers: &[u64], coeff: &[BigInt], divisor: BigInt)
+        -> Option<usize> uses alloc {
+    if divisor <= 0 || powers.len() == 0 || powers.len() != coeff.len()
+        || powers[0] != 0 { return None; }
+    let mut bits = cost(coeff[0]);
+    let mut params = 1usize;
+    if divisor != 1 { bits += cost(divisor)+16; params += 1; }
+    let mut count = 0usize;
+    let mut degree = 0usize;
+    for j in 1usize..powers.len() {
+        if coeff[j] == 0 { continue; }
+        if powers[j] == 0 { return None; }
+        for k in 1usize..j {
+            if coeff[k] != 0 && powers[j] == powers[k] { return None; }
+        }
+        let order = total_degree(powers[j]);
+        if order > degree { degree = order; }
+        bits += cost(coeff[j])+8*order;
+        count += 1;
+    }
+    if !vec_try_reserve(&mut nodes,1) || !vec_try_reserve(&mut terms,count) { return None; }
+    let id = nodes.len();
+    let start = terms.len();
+    for j in 1usize..powers.len() {
+        if coeff[j] != 0 {
+            vec_push(&mut terms,Term { power: powers[j], coefficient: coeff[j] });
+        }
+    }
+    let node = Node { start: start, end: start+count, leaf: true,
+                      constant: coeff[0], divisor: divisor, below: 0, above: 0,
+                      limit: 0, low: 0, high: 0, width: 0, degree: degree,
+                      size: bits, parameters: params+count, leaves: 1 };
+    vec_push(&mut nodes,node);
+    Some(id)
+}
+
+pub fn constant(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, x: BigInt) -> Option<usize> uses alloc {
+    let powers = [0u64];
+    let coeff: [BigInt;1] = [x];
+    leaf(&mut nodes,&mut terms,&powers,&coeff,1)
+}
+
+// Any limit in (low, high] separates the observed gap. The full gap is
+// retained because later teacher queries may narrow it further.
+pub fn split(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, w: &[BigInt], limit: BigInt, low: BigInt, high: BigInt,
+             below: usize, above: usize) -> Option<usize> uses alloc {
+    if below >= nodes.len() || above >= nodes.len() || low >= limit || limit > high
+        || w.len() == 0 || w.len() > 16 { return None; }
+    let a = nodes[below];
+    let b = nodes[above];
+    let mut bits = 16usize+cost(limit);
+    let mut count = 0usize;
+    for j in 0usize..w.len() {
+        if w[j] != 0 { bits += cost(w[j])+8; count += 1; }
+    }
+    // Charge both occurrences, even if the children share storage.
+    // The size in bits also bounds the parameter and leaf counts.
+    if count == 0 || a.size > usize::MAX-bits || b.size > usize::MAX-bits-a.size { return None; }
+    if !vec_try_reserve(&mut nodes,1) || !vec_try_reserve(&mut terms,count) { return None; }
+    let id = nodes.len();
+    let start = terms.len();
+    for j in 0usize..w.len() {
+        if w[j] != 0 {
+            let p = 1u64 << ((4*j) as u32);
+            vec_push(&mut terms,Term { power: p, coefficient: w[j] });
+        }
+    }
+    let node = Node { start: start, end: start+count, leaf: false,
+                      constant: 0, divisor: 1, below: below, above: above,
+                      limit: limit, low: low, high: high, width: w.len(), degree: 1,
+                      size: bits+a.size+b.size, parameters: 1+a.parameters+b.parameters,
+                      leaves: a.leaves+b.leaves };
+    vec_push(&mut nodes,node);
+    Some(id)
+}
+
+pub fn degree(nodes: &[Node], terms: &[Term], id: usize) -> usize {
+    let node = nodes[id];
+    node.degree
+}
+
+pub fn size(nodes: &[Node], terms: &[Term], id: usize) -> usize {
+    let node = nodes[id];
+    node.size
+}
+
+pub fn parameters(nodes: &[Node], terms: &[Term], id: usize) -> usize {
+    let node = nodes[id];
+    node.parameters
+}
+
+pub fn leaves(nodes: &[Node], terms: &[Term], id: usize) -> usize {
+    let node = nodes[id];
+    node.leaves
+}
+
+// The unrounded numerator of a formula or the projection of a cut.
+pub fn value(nodes: &[Node], terms: &[Term], id: usize, x: &[BigInt]) -> Option<BigInt> {
+    if id >= nodes.len() || x.len() == 0 || x.len() > 16 { return None; }
+    let n = nodes[id];
+    if !n.leaf && x.len() != n.width { return None; }
+    let mut sum = n.constant;
+    for j in n.start..n.end {
+        let t = terms[j];
+        if x.len() < 16 && (t.power >> ((4*x.len()) as u32)) != 0 { return None; }
+        sum += t.coefficient*features::value(t.power,&x);
+    }
+    Some(sum)
+}
+
+pub fn leaf_at(nodes: &[Node], terms: &[Term], id: usize, x: &[BigInt]) -> Option<usize> {
+    let mut at = id;
+    while at < nodes.len()
+        decreases at
+    {
+        let n = nodes[at];
+        if n.leaf { return Some(at); }
+        let projection = value(&nodes,&terms,at,&x)?;
+        let child = if projection < n.limit { n.below } else { n.above };
+        if child >= at { return None; }
+        at = child;
+    }
+    None
+}
+
+pub fn predict(nodes: &[Node], terms: &[Term], id: usize, x: &[BigInt]) -> Option<BigInt> {
+    let at = leaf_at(&nodes,&terms,id,&x)?;
+    let n = nodes[at];
+    let raw = value(&nodes,&terms,at,&x)?;
+    if n.divisor == 1 { return Some(raw); }
+    Some(quotient::divide(raw,n.divisor))
+}
+
+pub fn score(nodes: &[Node], terms: &[Term], id: usize, rows: &[BigInt], d: usize, labels: &[BigInt],
+             range: &Axis) -> Option<Score> {
+    if id >= nodes.len() || d == 0 || d > 16 || rows.len()%d != 0
+        || rows.len()/d != labels.len() || sampler::is_empty(&range) { return None; }
+    let mut s = Score { exact: 0, max_error: 0, total_error: 0 };
+    for i in 0usize..labels.len() {
+        let raw = predict(&nodes,&terms,id,&rows[i*d..(i+1)*d])?;
+        let error = domain::abs(domain::clamp(&range,raw)-labels[i]);
+        if error == 0 { s.exact += 1; }
+        if error > s.max_error { s.max_error = error; }
+        s.total_error += error;
+    }
+    Some(s)
+}
+
+fn same_node(nodes: &[Node], terms: &[Term], a: Node, b: Node) -> bool {
+    if a.leaf != b.leaf || a.width != b.width || a.constant != b.constant
+        || a.divisor != b.divisor || a.low != b.low || a.high != b.high
+        || a.limit != b.limit || a.end-a.start != b.end-b.start
+        || a.leaves != b.leaves || a.size != b.size { return false; }
+    for i in 0usize..a.end-a.start {
+        let x = terms[a.start+i];
+        let y = terms[b.start+i];
+        if x.power != y.power || x.coefficient != y.coefficient { return false; }
+    }
+    true
+}
+
+// Visit the smaller child first. Every push at least halves the current
+// leaf count, so a stack of 64 deferred pairs suffices even for skew trees.
+pub fn same(nodes: &[Node], terms: &[Term], a: usize, b: usize) -> bool {
+    if a >= nodes.len() || b >= nodes.len() { return false; }
+    let mut first = [0usize;64];
+    let mut second = [0usize;64];
+    let mut top = 0usize;
+    let mut left = a;
+    let mut right = b;
+    while true {
+        if left != right {
+            let x = nodes[left];
+            let y = nodes[right];
+            if !same_node(&nodes,&terms,x,y) { return false; }
+            if !x.leaf {
+                if leaves(&nodes,&terms,x.below) <= leaves(&nodes,&terms,x.above) {
+                    first[top] = x.above;
+                    second[top] = y.above;
+                    left = x.below;
+                    right = y.below;
+                } else {
+                    first[top] = x.below;
+                    second[top] = y.below;
+                    left = x.above;
+                    right = y.above;
+                }
+                top += 1;
+                continue;
+            }
+        }
+        if top == 0 { return true; }
+        top -= 1;
+        left = first[top];
+        right = second[top];
+    }
+    false
+}

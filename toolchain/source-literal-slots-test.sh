@@ -97,7 +97,7 @@ for action in build build-checked; do
 done
 for edit in 's/"method":1200}/"method":1201}/' 's/"method":1200}/"method":1170}/' '3d' '3p'; do
     sed "$edit" "$wire" > "$work/changed"
-    ! cmp -s "$wire" "$work/changed"
+    ! cmp -s "$wire" "$work/changed" || exit 1
     refuse 1 "$check" "$pkg" "$pin" "$work/changed" --build-checked
 done
 refuse 1 source-model-selections-v60 "$pkg" "$work/old" "$wire" --build

@@ -1,0 +1,77 @@
+// Human output for a fresh target fitted from observations. The caller
+// has checked all native obligations and published the package.
+use lex_observed::Fit;
+use lex_select::Selection;
+use models::Node;
+use models::Term;
+use models::Score;
+use search::Candidate;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+fn measurements(out: &mut Writer, label: &[u8], count: usize, score: Score)
+        -> Option<()> uses alloc {
+    if score.exact > count || score.max_error < 0 || score.total_error < score.max_error {
+        return None;
+    }
+    let maximum = lex_formula::literal(score.max_error,b"")?;
+    let total = lex_formula::literal(score.total_error,b"")?;
+    put(&mut out,&label);
+    number(&mut out,score.exact as u64);
+    put(&mut out,b" of ");
+    number(&mut out,count as u64);
+    put(&mut out,b" inputs exact, maximum error ");
+    put(&mut out,&maximum);
+    put(&mut out,b", total error ");
+    put(&mut out,&total);
+    put(&mut out,b".\n");
+    Some(())
+}
+
+pub fn render(target: &[u8], destination: &[u8], fit: &Fit, nodes: &[Node], terms: &[Term],
+              choices: &[Candidate], chosen: &Selection, candidates: usize, obligations: usize)
+        -> Option<Vec<u8>> uses alloc {
+    if choices.len() == 0 || choices.len() != fit.bounds.len() || fit.train.len() == 0
+        || obligations == 0 || candidates == 0 || candidates > 22 || candidates%2 != 0
+        || chosen.admits > candidates/2 || chosen.forbids > candidates/2 { return None; }
+    for i in 0usize..choices.len() {
+        let c = choices[i];
+        if c.root >= nodes.len() || c.family == options::AUTO || c.family > options::TABLE {
+            return None;
+        }
+    }
+    let kept = chosen.admits+chosen.forbids;
+    let failed = cert_text::entries(&chosen.unproved);
+    if failed > candidates-kept || chosen.derived > kept { return None; }
+    let largest = choices[lex_miss::worst(&choices)];
+    let kind = lex_miss::describe_kind(&nodes,&terms,&largest);
+    let mut out = std::byte_writer::writer();
+    put(&mut out,b"examples → ");
+    put(&mut out,&target);
+    put(&mut out,b" using ");
+    put(&mut out,&kind);
+    put(&mut out,b"\n");
+    measurements(&mut out,b"Training: ",fit.train.len(),fit.training)?;
+    if fit.held.len() == 0 {
+        put(&mut out,b"Holdout: none, there are too few observations to set any aside.\n");
+    } else {
+        measurements(&mut out,b"Holdout: ",fit.held.len(),fit.holdout)?;
+    }
+    put(&mut out,b"Proved for every input of the declared types: the result equals the generated formula (");
+    number(&mut out,obligations as u64);
+    put(&mut out,b" obligations).\nContract examples: kept ");
+    number(&mut out,kept as u64);
+    put(&mut out,b" of ");
+    number(&mut out,candidates as u64);
+    put(&mut out,b" candidates from observations");
+    if failed != 0 {
+        put(&mut out,b", ");
+        number(&mut out,failed as u64);
+        put(&mut out,b" did not prove");
+    }
+    put(&mut out,b".\nChecked package and learn.json written to ");
+    put(&mut out,&destination);
+    put(&mut out,b"\n");
+    std::byte_writer::finish(out)
+}

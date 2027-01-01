@@ -106,7 +106,8 @@ pub const START: usize = 0;
 pub const LOCALS: usize = 1;
 pub const PARAMS: usize = 2;
 pub const LOOPS: usize = 3;
-pub const SNAPSHOT: usize = 4;       // the entry value of a &mut aggregate is observable
+pub const SNAPSHOT: usize = 4;       // bit i keeps parameter i, ALL keeps every parameter
+pub const ALL: u64 = 18446744073709551615;
 pub const OWNING: usize = 5;         // list of locals to inspect at Return: 2*local+linear
 pub const CLAUSES: usize = 6;        // one word per ensures clause: 0 or class<<32|ordinal
 pub const REFINED: usize = 7;        // number of refinement clauses raised
@@ -297,6 +298,44 @@ fn any_old(p: &Image, list: u64, clauses: bool) -> bool uses alloc {
     false
 }
 
+// For simple writers, old(Local i) compiles to LOCAL_OLD i. Every other
+// local read in a postcondition uses the return view. Restrict the smaller
+// snapshot to flat integer buffers and scalar parameters, with no binders,
+// indirect reads or unrecognised expressions.
+fn old_parameters(p: &Image, params: u64, locals: u64, clauses: u64) -> u64 uses alloc {
+    let n = len(&p,params);
+    if n > 64 || n > len(&p,locals) { return ALL; }
+    for i in 0usize..n {
+        let param = item(&p,params,i);
+        let mode = get(&p,param,PARAM_MODE);
+        if get(&p,param,PARAM_LOCAL) != i as u64 || mode != PARAMMODE_VALUE && mode != PARAMMODE_REFMUT { return ALL; }
+        let local = item(&p,locals,i);
+        if get(&p,local,LOCALDECL_GHOST) != 0 { return ALL; }
+        let t = get(&p,local,LOCALDECL_TY);
+        let k = tag(&p,t);
+        if k == TY_INT || k == TY_BOOL { continue; }
+        if mode != PARAMMODE_REFMUT || k != TY_ARRAY && k != TY_SLICE || tag(&p,ty_child(&p,t)) != TY_INT { return ALL; }
+    }
+    let mut mask = 0u64;
+    for i in 0usize..len(&p,clauses) {
+        let mut nodes: Vec<u64> = vec_new();
+        spec_nodes(&p,get(&p,item(&p,clauses,i),CLAUSE_PROP),&mut nodes);
+        for j in 0usize..nodes.len() {
+            let kind = get(&p,nodes[j],SPEC_KIND);
+            let k = tag(&p,kind);
+            if k == SPECKIND_OLD {
+                let inner = get(&p,payload(&p,kind),SPEC_KIND);
+                if tag(&p,inner) != SPECKIND_LOCAL || payload(&p,inner) >= n as u64 { return ALL; }
+                mask = mask | (1u64 << (payload(&p,inner) as u32));
+            }
+            else if k != SPECKIND_LOCAL && k != core_ids::SPECKIND_RESULT && k != core_ids::SPECKIND_INT
+                && k != core_ids::SPECKIND_BOOL && k != core_ids::SPECKIND_LIFT && k != core_ids::SPECKIND_BINARY
+                && k != core_ids::SPECKIND_VIEW && k != core_ids::SPECKIND_SEQLEN && k != core_ids::SPECKIND_SEQINDEX { return ALL; }
+        }
+    }
+    mask
+}
+
 // After the preconditions only an old expression, the measure of a
 // recursive call or a proof block can observe an entry value.
 fn needs_entry(p: &Image, list: u64, fuel: usize) -> bool uses alloc
@@ -352,7 +391,8 @@ fn describe(b: &mut Body, p: &Image, at: usize, func: u64) uses alloc {
     let clauses = get(&p,func,FUNC_ENSURES);
     let code = get(&p,func,FUNC_BODY);
     if code == 0 { return; }
-    if len(&p,get(&p,func,FUNC_DECREASES)) > 0 || any_old(&p,clauses,true) || needs_entry(&p,code-1,4096) { b.info[at+SNAPSHOT] = 1; }
+    if len(&p,get(&p,func,FUNC_DECREASES)) > 0 || needs_entry(&p,code-1,4096) { b.info[at+SNAPSHOT] = ALL; }
+    else if any_old(&p,clauses,true) { b.info[at+SNAPSHOT] = old_parameters(&p,params,locals,clauses); }
     let mut found: Vec<u64> = vec_new();
     for i in 0usize..len(&p,locals) {
         let l = item(&p,locals,i);

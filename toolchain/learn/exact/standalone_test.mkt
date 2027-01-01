@@ -1,0 +1,111 @@
+// Independent exercise of the assembled command. Only its public JSON
+// messages and the published files cross this boundary.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::text_is;
+use cert_value::first;
+use cert_value::next;
+use cert_value::size;
+use std::bytes::equal;
+
+fn bytes(path: &[u8]) -> Vec<u8> uses alloc,fs {
+    let data = match std::file_snapshot::read(&path,16777216) {
+        Ok(value) => value,
+        Err(code) => { return vec_new(); },
+    };
+    data
+}
+
+fn output(d: &Doc, row: usize, expected: &[u8]) -> bool {
+    if row == NONE { return false; }
+    let values = find(&d,row,b"output");
+    values != NONE && cert_value::kind(&d,values) == cert_value::ARRAY
+        && size(&d,values) == 1 && text_is(&d,first(&d,values),&expected)
+}
+
+fn predictions(d: &Doc, report: usize, scale: bool) -> bool uses alloc {
+    let rows = find(&d,report,b"rows");
+    if !text_is(&d,find(&d,report,b"schema"),b"makoto.learn.evaluate.v1")
+        || rows == NONE || cert_value::kind(&d,rows) != cert_value::ARRAY { return false; }
+    let a = first(&d,rows);
+    if !scale {
+        let expected = lex_inputs_test::y();
+        return size(&d,rows) == 1 && output(&d,a,&expected);
+    }
+    if size(&d,rows) != 4 { return false; }
+    let b = next(&d,a);
+    let c = next(&d,b);
+    let e = next(&d,c);
+    output(&d,a,b"0") && output(&d,b,b"9223372036854775808")
+        && output(&d,c,b"18446744073709551615") && output(&d,e,b"18446744073709551615")
+}
+
+// A driver may emit status or measurement records before the Learn
+// message. Every line must parse and there must be exactly one result.
+fn learned(lines: &[u8], d: &mut Doc) -> usize uses alloc {
+    let mut problem: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    let mut found = NONE;
+    while start < lines.len() decreases lines.len()-start {
+        let end = std::bytes::find(&lines,b"\n",start);
+        let root = cert_json::parse(&lines[start..end],&mut d,&mut problem);
+        if root == NONE || !text_is(&d,find(&d,root,b"schema"),b"makoto.kamotsu.message.v0") { return NONE; }
+        if text_is(&d,find(&d,root,b"kind"),b"learn") {
+            if found != NONE { return NONE; }
+            found = root;
+        }
+        start = end;
+        if start < lines.len() { start += 1; }
+    }
+    found
+}
+
+fn check(mode: &[u8], dest: &[u8], limit: &[u8]) -> bool uses alloc,fs {
+    let record = bytes(b"message");
+    let mut problem: Vec<u8> = vec_new();
+    let mut d = cert_value::new();
+    let root = learned(&record,&mut d);
+    if root == NONE { return false; }
+    let report = find(&d,root,b"report");
+    if report == NONE { return false; }
+    if equal(&mode,b"predict") { return predictions(&d,report,false); }
+    if equal(&mode,b"clamp") { return predictions(&d,report,true); }
+    let file = cert_text::fill(b"{}/learn.json",&dest,b"",b"");
+    let saved = bytes(&file);
+    let mut data = cert_value::new();
+    let actual = cert_json::parse(&saved,&mut data,&mut problem);
+    if actual == NONE || !text_is(&d,find(&d,root,b"output"),&dest)
+        || !cert_value::same(&d,report,&data,actual) { return false; }
+    if equal(&mode,b"budget") { return lex_noise_test::accepted(&saved,&limit); }
+    if !lex_noise_test::exact_holdout(&saved) { return false; }
+    if equal(&mode,b"widths-fit") { return lex_inputs_test::widths_report(&d,report); }
+    if equal(&mode,b"mixed-fit") { return lex_inputs_test::mixed_report(&d,report); }
+    if equal(&mode,b"scale-fit") { return text_is(&d,find(&d,report,b"as"),b"scale::up"); }
+    equal(&mode,b"exact")
+}
+
+fn arg(i: usize) -> Vec<u8> uses alloc,env {
+    let mut a = [0u8;4096];
+    let n = os_arg(i,&mut a);
+    if n <= 0 { return vec_new(); }
+    cert_text::copy(&a[0..n as usize])
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mode = arg(1);
+    if equal(&mode,b"noisy") { let data = lex_noise_test::rows(); print_bytes(&data); return 0; }
+    if equal(&mode,b"widths") { let data = lex_inputs_test::widths(); print_bytes(&data); return 0; }
+    if equal(&mode,b"mixed") { let data = lex_inputs_test::mixed(); print_bytes(&data); return 0; }
+    if equal(&mode,b"x") { let data = lex_inputs_test::x(); print_bytes(&data); return 0; }
+    if equal(&mode,b"large") { let data = lex_inputs_test::large(); print_bytes(&data); return 0; }
+    if equal(&mode,b"scale") { let data = lex_inputs_test::scale(); print_bytes(&data); return 0; }
+    if equal(&mode,b"limits") { let data = lex_inputs_test::limits(); print_bytes(&data); return 0; }
+    let dest = arg(2);
+    let limit = arg(3);
+    if check(&mode,&dest,&limit) { return 0; }
+    eprint_bytes(b"unexpected Learn record or published report for ");
+    eprint_bytes(&mode);
+    eprint_bytes(b"\n");
+    1
+}

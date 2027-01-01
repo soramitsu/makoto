@@ -101,12 +101,12 @@ The reports for these augmented programs are separate from release coverage.
 ```sh
 set -eu
 work=$(mktemp -d)
-cp target/release/kamotsu "$work/kamotsu"
+cp -R target/makoto "$work/compiler"
 for name in iroha_config iroha iroha_p2p
 do
     python3 -B libraries/checkout.py --export-services "$name" "$work/$name"
     python3 -B libraries/studies/host-callers/contracts/symbolic.py \
-        "$work/$name" "$name" --kamotsu "$work/kamotsu" \
+        "$work/$name" "$name" --kamotsu "$work/compiler/bin/kamotsu" \
         --report "$work/$name.symbolic.json" --release "$work/$name.symbolic"
 done
 ```

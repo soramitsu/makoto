@@ -2,11 +2,11 @@ import audit.NativeProof.LoopCutSource
 
 /-! Loop cut facts in an abstract local-slot semantics of rules-1 Core blocks.
 
-At a `while` statement Ukehi gives a fresh version to each local of the
-modified set of the head and body that `initialization::pre_head` retains and that has a
-version, drops the version of every other modified local (or it was already
-absent), and keeps every other version and every fact gathered before the loop
-(`while_` in symex.rs, ch. 04 §2.6). This module gives conditional results
+At a `while` statement the obligation generator gives a fresh version to each
+local of the modified set of the head and body that `ob_init::pre_head` retains
+and that has a version, drops the version of every other modified local (or it
+was already absent), and keeps every other version and every fact gathered
+before the loop (`while_loop` in toolchain/obligations/ob_exec.mkt, ch. 04 §2.6). This module gives conditional results
 about a model of that step.
 
 * `block_frame`: for every normally completing derivation `Block σ ss (some σ')`
@@ -31,35 +31,39 @@ about a model of that step.
 Scope of the semantics. `Block` is a hand-written relation over
 `Nat → Option V`; there is no theorem relating it to the interpreter. It is
 meant to admit, for validated 0.1 Core and normal completion, every caller-slot
-effect of `makoto-interp` (checked by code comparison only). The rules-1
+effect of the interpreter in toolchain/interp (checked by code comparison only). The rules-1
 admission scan excludes payload bindings, transfers to outer loops and the
 other 0.2 forms. The model observes the value held by a slot, so switching
 a whole aggregate between private, borrowed and shared storage on a copy or loan
-leaves the observed slot unchanged. The direct recursive fold fast path
-excludes loops and mutable loans by eligibility. A completed call still
-writes its destination. Exclusive loans are compared after
-`complete_call` commits each write. The written values are
+leaves the observed slot unchanged. A direct recursive fold runs like any
+other call. Its eligibility only lifts the default limit on the call depth. An
+exclusive loan empties its slot or its place for the time of the call, and
+`complete` writes each of them back before it writes the destination. The
+written values are
 arbitrary, every branch, arm and loop exit is allowed, an assignment or `&mut`
 argument may replace its whole root, every ghost step may be skipped, and the
 nested steps of an assertion proof may run any number of times. It does not
 model faults (an out-of-range bounds check cannot fail here), and the frame
-results observe successful blocks only. Rust's `modified_set` also inserts the
-moved operand of a `return`, so the modeled set is a subset of Rust's;
-supplying the abstract `covers` premise from Rust's set needs that inclusion
-under a slot translation, and Lean itself only uses the supplied premise.
-Binder identities are a counter (`Sym.next`), not Rust's `names::version`
-strings with typed carriers; `alloc` cannot fail here.
-`preInit` is an arbitrary predicate. The soundness of Rust's `initialization::pre_head`, the
+results observe successful blocks only. The generator's `modified_set` also marks the
+moved operand of a `return`, so the modeled set is a subset of the marked one;
+supplying the abstract `covers` premise from the marked set needs that inclusion
+under a slot translation, and Lean itself only uses the supplied premise. The
+walks of `modified_set` and `modified_ghost` have a limit on the nesting. At the
+limit the generator fails, and `while_loop` stops before it uses the marks.
+Binder identities are a counter (`Sym.next`), not the names of
+`ob_world::version` with typed carriers; `alloc` cannot fail here.
+`preInit` is an arbitrary predicate. The soundness of `ob_init::pre_head`, the
 type, slice-length and invariant facts added after the cut, the translation of
-Rust terms into `Sim`, and the choice between checked and erased ghost
+the generator's terms into `Sim`, and the choice between checked and erased ghost
 execution for entry simulation are outside this module.
 
 The 41 Booleans of `LoopCutSource` are set by `loop_cut.sh` from the presence
-of reviewed text snippets in Ukehi's `modified_set`, in the cut and allocator
-of `while_` and `alloc_at`, and in `enumerate_with` and the validator's
-loop-condition and move rules. Flipping a flag makes this module fail to
+of reviewed text snippets in `modified_set` and `rvalue_operands`, in the cut
+and allocator of `while_loop` and `alloc_at`, in `fr_program::whole` and in the
+validator's loop-condition and move rules. The generator does not validate the
+Core that it reads. The front end does so before it writes that Core. Flipping a flag makes this module fail to
 compile; that tests the sensitivity of the proof to the flag, not the behavior
-of changed Rust, which is never compiled. -/
+of a changed generator, which is never compiled. -/
 namespace NativeProof.LoopCut
 open LoopCutSource
 
@@ -128,7 +132,8 @@ def bind (σ : State V) (payload : Option Nat) (v : V) : State V :=
   | some l => update σ l (some v)
 
 /-- Projected write-back after a call: each `&mut` argument's root may hold any
-value. Rust writes back the borrowed place, which may be a field of the root. -/
+value. The interpreter writes back the borrowed place, which may be a field of
+the root. -/
 inductive WriteBack : State V → List Arg → State V → Prop where
   | nil : WriteBack σ [] σ
   | mutable (v : V) : WriteBack (update σ r (some v)) args σ' → WriteBack σ (.mutable r :: args) σ'
@@ -181,14 +186,14 @@ inductive Block : State V → List Stmt → Option (State V) → Prop where
   | unreachable : Block σ (.unreachable :: ss) none
   | ghost : Ghosts σ [g] σ1 → Block σ1 ss out → Block σ (.ghost g :: ss) out
 
-/-! ### Ukehi's `modified_set` -/
+/-! ### The generator's `modified_set` -/
 
 /-- `op`: a moved operand. -/
 def opMoves : Operand → List Nat
   | .move l => if opMove then [l] else []
   | _ => []
 
-/-- The rvalue match of `modified_set`, wildcard included. -/
+/-- The operands that `rvalue_operands` lists for `modified_set`, wildcard included. -/
 def rvMoves : Rvalue → List Nat
   | .use o | .coerce o | .some o => if letUse then opMoves o else []
   | .unary o | .cast o => if letUnary then opMoves o else []
@@ -399,15 +404,15 @@ inductive Reaches (head : List Stmt) (c : Operand) (body : List Stmt) : State V 
   | iterate {s s1 s2 : State V} : Reaches head c body σ s → Block s head (some s1) → Block (take s1 c) body (some s2) →
       Reaches head c body σ s2
 
-/-- Model of Ukehi's loop cut set, `modified_set` of the head and of the body.
-Rust's set also contains the moved operand of a `return`. -/
+/-- Model of the loop cut set, `modified_set` of the head and of the body.
+The marked set also contains the moved operand of a `return`. -/
 def Cut (head body : List Stmt) (l : Nat) : Prop :=
   (cutHead = true ∧ ModBlock l head) ∨ (cutBody = true ∧ ModBlock l body)
 
 /-- A non-moving loop condition, a premise. By code inspection validation
-supplies it. `enumerate_with` validates the program first, `loop_round` requires
-type `bool`, `bool` is a Copy type, and a `Move` of a Copy-typed local is
-refused (`validate.rs`). The flags record those snippets. -/
+supplies it. The front end validates the program before the generator reads it,
+a round of `flow` requires type `bool`, `bool` is a Copy type, and a `Move` of a
+Copy-typed local is refused (toolchain/validate). The flags record those snippets. -/
 def ValidCond (c : Operand) : Prop :=
   validated = true → condIsBool = true → boolIsCopy = true → copyMoveRefused = true → ∀ l, c ≠ .move l
 
@@ -429,7 +434,7 @@ abbrev Valuation (V : Type) := Nat → V
 
 def Below (n : Nat) (f : Valuation V → α) : Prop := ∀ ρ ρ', (∀ b < n, ρ b = ρ' b) → f ρ = f ρ'
 
-/-- Model of the part of Ukehi's symbolic state the cut changes: facts carried
+/-- Model of the part of the generator's symbolic state the cut changes: facts carried
 over from before the loop, the current version of each local, and an abstract
 binder counter. -/
 structure Sym (V : Type) where
@@ -447,12 +452,12 @@ def setCur (S : Sym V) (l : Nat) (x : Option (Valuation V → V)) : Sym V :=
   { S with cur := fun k => if k = l then x else S.cur k }
 
 /-- A modified local gets a fresh version at the cut when it is selected by the
-supplied `preInit` (Rust's `cut_mask.keeps`, computed by `initialization::pre_head`) and has a
+supplied `preInit` (`ob_init::keeps` for the mask that `pre_head` computes) and has a
 version before the loop. -/
 def chosen (preInit : Nat → Bool) (S : Sym V) (l : Nat) : Bool :=
   (if checkInit then preInit l else true) && (S.cur l).isSome
 
-/-- Model of the first pass of `while_` over the modified set, in its order: a
+/-- Model of the first pass of `while_loop` over the modified set, in its order: a
 chosen local joins the cut list; any other loses its version. -/
 def partition (preInit : Nat → Bool) : Sym V → List Nat → Sym V × List Nat
   | S, [] => (S, [])
@@ -462,7 +467,7 @@ def partition (preInit : Nat → Bool) : Sym V → List Nat → Sym V × List Na
     else partition preInit (if clearUncut then setCur S l none else S) ls
 
 /-- Model of `alloc`: the next counter value becomes the current version. It
-is total; Rust's `alloc` builds a name from `names::version` and can fail. -/
+is total; `alloc_next` builds a name with `ob_world::version` and can fail. -/
 def alloc (S : Sym V) (l : Nat) : Sym V :=
   { (if allocSetsCur then setCur S l (some fun ρ => ρ S.next) else S) with next := S.next + 1 }
 
@@ -470,7 +475,7 @@ def allocAll : Sym V → List Nat → Sym V
   | S, [] => S
   | S, l :: ls => allocAll (alloc S l) ls
 
-/-- Model of Ukehi's pre-head state before its type, slice-length and invariant
+/-- Model of the generator's pre-head state before its type, slice-length and invariant
 facts are added. -/
 def cutState (preInit : Nat → Bool) (S : Sym V) (mods : List Nat) : Sym V :=
   if allocCut then allocAll (partition preInit S mods).1 (partition preInit S mods).2 else (partition preInit S mods).1
@@ -619,7 +624,7 @@ theorem cut_simulates (preInit : Nat → Bool) (mods : List Nat) (distinct : mod
 pass selects, there is a valuation `ρ` for this `s`, agreeing with `ρ0` below
 `S.next`, under which the cut state (before its type, slice-length and
 invariant facts) simulates `s` and is scoped. `mods` may contain more slots
-than the modeled set; Rust's set also contains a moved `return` operand. -/
+than the modeled set; the marked set also contains a moved `return` operand. -/
 theorem cut_reaches {head body : List Stmt} {c : Operand} (valid : ValidCond c)
     (preInit : Nat → Bool) (mods : List Nat) (distinct : mods.Nodup)
     (covers : ∀ l, Cut head body l → l ∈ mods)

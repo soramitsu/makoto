@@ -1,0 +1,120 @@
+use models::Node;
+use models::Term;
+use domain::Axis;
+use models::constant;
+use models::leaf;
+use models::split;
+use models::predict;
+use models::same;
+
+fn formulas() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let powers = [0u64,1,16,17];
+    let coeff: [BigInt;4] = [1,-3,0,2];
+    let f = leaf(&mut nodes,&mut terms,&powers,&coeff,3)?;
+    let x: [BigInt;2] = [-2,6];
+    assert models::value(&nodes,&terms,f,&x) == Some(-17BigInt);
+    assert predict(&nodes,&terms,f,&x) == Some(-5BigInt);
+    assert models::degree(&nodes,&terms,f) == 2 && models::parameters(&nodes,&terms,f) == 4;
+    assert models::size(&nodes,&terms,f) == 51 && models::leaves(&nodes,&terms,f) == 1;
+    assert terms.len() == 2;
+    let sparse = [0u64,1,17];
+    let reduced: [BigInt;3] = [1,-3,2];
+    let other = leaf(&mut nodes,&mut terms,&sparse,&reduced,3)?;
+    let different = leaf(&mut nodes,&mut terms,&sparse,&reduced,2)?;
+    assert same(&nodes,&terms,f,other) && !same(&nodes,&terms,f,different);
+    let short: [BigInt;1] = [1];
+    assert predict(&nodes,&terms,f,&short) == None;
+    let big = 1BigInt << 4096;
+    let c = constant(&mut nodes,&mut terms,-big)?;
+    assert models::size(&nodes,&terms,c) == 4098 && models::degree(&nodes,&terms,c) == 0;
+    assert predict(&nodes,&terms,c,&short) == Some(-big);
+    Some(())
+}
+
+#[test]
+fn sparse_polynomial_cost_and_signed_quotient() uses alloc {
+    assert formulas() == Some(());
+}
+
+fn cuts() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let a = constant(&mut nodes,&mut terms,-3)?;
+    let b = constant(&mut nodes,&mut terms,9)?;
+    let w: [BigInt;3] = [2,0,-1];
+    let root = split(&mut nodes,&mut terms,&w,4,3,4,a,b)?;
+    assert models::size(&nodes,&terms,root) == 49;
+    assert models::parameters(&nodes,&terms,root) == 3 && models::leaves(&nodes,&terms,root) == 2;
+    let lo: [BigInt;3] = [3,100,3];
+    let hi: [BigInt;3] = [3,-100,2];
+    assert models::value(&nodes,&terms,root,&lo) == Some(3BigInt);
+    assert models::leaf_at(&nodes,&terms,root,&lo) == Some(a);
+    assert models::leaf_at(&nodes,&terms,root,&hi) == Some(b);
+    assert predict(&nodes,&terms,root,&lo) == Some(-3BigInt);
+    assert predict(&nodes,&terms,root,&hi) == Some(9BigInt);
+    let changed = split(&mut nodes,&mut terms,&w,4,3,5,a,b)?;
+    let reversed = split(&mut nodes,&mut terms,&w,4,3,4,b,a)?;
+    let c = constant(&mut nodes,&mut terms,-3)?;
+    let copied = split(&mut nodes,&mut terms,&w,4,3,4,c,b)?;
+    assert same(&nodes,&terms,root,copied) && !same(&nodes,&terms,root,changed) && !same(&nodes,&terms,root,reversed);
+    let rows: [BigInt;6] = [3,100,3,3,-100,2];
+    let labels: [BigInt;2] = [0,4];
+    let range = Axis { lo: 0, hi: 7, lower: true, upper: true };
+    let score = models::score(&nodes,&terms,root,&rows,3,&labels,&range)?;
+    assert score.exact == 1 && score.total_error == 3 && score.max_error == 3;
+    Some(())
+}
+
+#[test]
+fn strict_cut_keeps_the_gap_and_scores_after_clamping() uses alloc {
+    assert cuts() == Some(());
+}
+
+fn trees() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let w: [BigInt;1] = [1];
+    let mut left = constant(&mut nodes,&mut terms,2)?;
+    let mut right = constant(&mut nodes,&mut terms,2)?;
+    let mut changed = constant(&mut nodes,&mut terms,3)?;
+    for i in 0usize..128 {
+        let high = (i as BigInt)+1;
+        let side = constant(&mut nodes,&mut terms,high)?;
+        left = split(&mut nodes,&mut terms,&w,high,high-1,high,left,side)?;
+        right = split(&mut nodes,&mut terms,&w,high,high-1,high,right,side)?;
+        changed = split(&mut nodes,&mut terms,&w,high,high-1,high,changed,side)?;
+    }
+    assert same(&nodes,&terms,left,right) && !same(&nodes,&terms,left,changed);
+    assert models::leaves(&nodes,&terms,left) == 129 && models::parameters(&nodes,&terms,left) == 257;
+    let x: [BigInt;1] = [0];
+    assert predict(&nodes,&terms,left,&x) == Some(2BigInt);
+    assert predict(&nodes,&terms,changed,&x) == Some(3BigInt);
+    Some(())
+}
+
+#[test]
+fn structural_equality_follows_both_children_of_skew_trees() uses alloc {
+    assert trees() == Some(());
+}
+
+#[test]
+fn invalid_nodes_do_not_publish_partial_terms() uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let powers = [0u64,1,1];
+    let coeff: [BigInt;3] = [0,2,3];
+    assert leaf(&mut nodes,&mut terms,&powers,&coeff,1) == None;
+    assert leaf(&mut nodes,&mut terms,&powers,&coeff,0) == None;
+    assert leaf(&mut nodes,&mut terms,&powers[0..2],&coeff,1) == None;
+    assert constant(&mut nodes,&mut terms,4) == Some(0usize);
+    let w: [BigInt;1] = [1];
+    let zero: [BigInt;1] = [0];
+    assert split(&mut nodes,&mut terms,&w,3,3,4,0,0) == None;
+    assert split(&mut nodes,&mut terms,&w,5,3,4,0,0) == None;
+    assert split(&mut nodes,&mut terms,&w,4,3,4,0,1) == None;
+    assert split(&mut nodes,&mut terms,&zero,4,3,4,0,0) == None;
+    assert nodes.len() == 1 && terms.len() == 0;
+    assert predict(&nodes,&terms,1,&w) == None && !same(&nodes,&terms,1,1);
+}

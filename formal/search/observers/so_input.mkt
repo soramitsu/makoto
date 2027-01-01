@@ -51,12 +51,14 @@ pub struct Input {
     pub model: Vec<u64>,
     pub window: Vec<u64>,
     depth: usize,
-    // The depth that one path of a recursive value goes on to.
+    // The depth that one path of a recursive value goes on to, and whether an
+    // argument of this function was one that can be so deep.
     pub spine: usize,
+    pub nested: bool,
 }
 
 pub fn input(seed: u64) -> Input uses alloc {
-    Input { r: Random { s: seed }, near: vec_new(), size: 0, model: vec_new(), window: vec_new(), depth: 0, spine: 0 }
+    Input { r: Random { s: seed }, near: vec_new(), size: 0, model: vec_new(), window: vec_new(), depth: 0, spine: 0, nested: false }
 }
 
 // ---- Draws -------------------------------------------------------------------
@@ -481,15 +483,19 @@ fn optional(g: &mut Input, h: &mut Heap, p: &Image, one: u64, fuel: usize) -> V 
     decreases fuel
 {
     assert fuel > 0;
-    let mut on = false;
-    if g.depth >= DEPTH {
-        on = g.depth < g.spine && is_pointer(&p,one) && chance(&mut g.r,98);
-        if !on { return int_heap::plain(int_heap::NONE); }
+    // The first path takes the whole depth. The others end early.
+    if g.depth < g.spine && is_pointer(&p,one) {
+        let deeper = chance(&mut g.r,98);
+        if !deeper { return int_heap::plain(int_heap::NONE); }
         let x = value(&mut g,&mut h,&p,one,fuel-1);
         g.spine = 0;
         return int_heap::wrap_one(&mut h,int_heap::SOME,x);
     }
-    on = chance(&mut g.r,65);
+    if g.depth >= DEPTH {
+        if is_pointer(&p,one) { g.nested = true; }
+        return int_heap::plain(int_heap::NONE);
+    }
+    let on = chance(&mut g.r,65);
     if !on { return int_heap::plain(int_heap::NONE); }
     let x = value(&mut g,&mut h,&p,one,fuel-1);
     int_heap::wrap_one(&mut h,int_heap::SOME,x)

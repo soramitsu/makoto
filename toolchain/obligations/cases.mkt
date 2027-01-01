@@ -22,6 +22,7 @@ use ob_case::word_stop;
 use ob_case::wrong;
 use ob_items::OB;
 use ob_items::OB_CLASS;
+use ob_items::OB_HINT;
 use ob_items::OB_ID;
 use ob_items::OB_ROW;
 use ob_items::OB_WHAT;
@@ -29,6 +30,7 @@ use ob_items::Obligations;
 use ob_ledger::LEDGER;
 use ob_ledger::LEDGER_AXIOM;
 use ob_term::cat;
+use ob_term::copy;
 use ob_world::World;
 use ob_world::name_text;
 
@@ -42,6 +44,18 @@ fn classes_of(w: &World, o: &Obligations, own: &[u8]) -> Vec<u8> uses alloc {
         ob_class::class_name(o.list[OB*k+OB_CLASS],&mut out);
     }
     out
+}
+
+// The hint of an assertion, from its address plus one. The names are those of the Core.
+fn hint_name(w: &World, hint: u64) -> Vec<u8> uses alloc {
+    if hint == 0 { return copy(b"none"); }
+    let k = image::tag(&w.p,hint-1);
+    if k == core_ids::HINT_AUTO { return copy(b"Auto"); }
+    if k == core_ids::HINT_ARITH { return copy(b"Arith"); }
+    if k == core_ids::HINT_BITS { return copy(b"Bits"); }
+    if k == core_ids::HINT_COMPUTE { return copy(b"Compute"); }
+    if k == core_ids::HINT_UNFOLD { return copy(b"Unfold"); }
+    copy(b"not a hint")
 }
 
 // One expectation about the obligations. False when it does not hold.
@@ -110,6 +124,11 @@ fn check(w: &mut World, o: &Obligations, t: &[u8], at: usize, end: usize, found:
         cat(&mut found,&text);
         return Some(holds(&text,&t[second..end]));
     }
+    if begins(&t,at,b"hint ") {
+        let name = hint_name(&w,o.list[OB*k+OB_HINT]);
+        cat(&mut found,&name);
+        return Some(equal(&name,&t[second..end]));
+    }
     let text = ob_goals::goal_statement(&mut w,&o,k)?;
     cat(&mut found,&text);
     let want = unescaped(&t[second..end]);
@@ -131,6 +150,8 @@ fn check(w: &mut World, o: &Obligations, t: &[u8], at: usize, end: usize, found:
     Some(false)
 }
 
+fn defined(w: &mut World) -> Option<()> uses alloc { let text = ob_defs::defs_text(&mut w)?; Some(()) }
+
 fn run_case(t: &[u8], c: &Case, core: &[u8], n: &mut Tally) -> Option<()> uses alloc,io {
     let mut rules = 2u64;
     if begins(&t,c.wants,b"rules 1") { rules = 1; }
@@ -139,7 +160,10 @@ fn run_case(t: &[u8], c: &Case, core: &[u8], n: &mut Tally) -> Option<()> uses a
     let mut o = Obligations { list: vec_new() };
     let mut checked = false;
     match ob_contract::check(&mut w) { Some(_) => { checked = true; }, None => {}, }
-    if checked { match ob_items::fill(&mut w,&mut o) { Some(_) => { good = true; }, None => {}, } }
+    let mut filled = false;
+    if checked { match ob_items::fill(&mut w,&mut o) { Some(_) => { filled = true; }, None => {}, } }
+    // A program without definitions has no goals either.
+    if filled { match defined(&mut w) { Some(_) => { good = true; }, None => {}, } }
     let mut at = c.wants;
     while at < c.end {
         let end = line_end(&t,at);
@@ -199,3 +223,47 @@ fn main() uses alloc,env,fs,io {
         None => { eprint_bytes(b"cases: failed\n"); assert false; },
     }
 }
+
+// The order in which definitions are printed, from tests in crates/ukehi/src/defs.rs.
+// Each row lists what one type needs.
+fn order_of(w: &mut World, rows: &[u64], ends: &[usize]) -> Option<Vec<u64>> uses alloc {
+    let mut r = ob_defs::new_rows();
+    let mut k = 0usize;
+    for i in 0usize..ends.len() {
+        while k < ends[i] { ob_term::push(&mut r.flat,rows[k]); k += 1; }
+        ob_defs::close_row(&mut r);
+    }
+    ob_defs::ready_order(&mut w,&r,b"types")
+}
+fn ordered(w: &mut World, rows: &[u64], ends: &[usize]) -> Option<()> uses alloc { let order = order_of(&mut w,&rows,&ends)?; Some(()) }
+fn refused_order(rows: &[u64], ends: &[usize], text: &[u8]) -> Option<()> uses alloc {
+    let mut w = ob_world::new_world(1)?;
+    let mut done = false;
+    match ordered(&mut w,&rows,&ends) { Some(_) => { done = true; }, None => {}, }
+    let code = name_text(&w,w.code);
+    let found = name_text(&w,w.message);
+    assert !done && w.span == 0 && equal(&code,b"U0004") && equal(&found,&text);
+    Some(())
+}
+fn order_cases() -> Option<()> uses alloc {
+    let mut w = ob_world::new_world(1)?;
+    // A lower index is looked at again, and a need of the type itself is no need.
+    let rows = [0u64, 1, 2, 2, 2];
+    let ends = [3usize, 4, 5, 5];
+    let order = order_of(&mut w,&rows,&ends)?;
+    assert order.len() == 4;
+    assert order[0] == 2 && order[1] == 1 && order[2] == 0 && order[3] == 3;
+    let none: Vec<usize> = vec_new();
+    let empty = order_of(&mut w,&rows,&none)?;
+    assert empty.len() == 0 && !w.failed;
+    // A cycle, and a type that does not exist.
+    let cycle = [0u64, 2, 1];
+    let places = [0usize, 2, 3];
+    refused_order(&cycle,&places,b"the types have no dependency-ready order (a cycle)")?;
+    let missing = [18446744073709551615u64];
+    let one = [1usize];
+    refused_order(&missing,&one,b"the types reference a missing declaration")?;
+    Some(())
+}
+#[test]
+fn order_test() uses alloc { match order_cases() { Some(_) => {}, None => { assert false; }, } }

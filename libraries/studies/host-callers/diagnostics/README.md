@@ -96,23 +96,26 @@ No Rust, Cargo or interpreter is involved.
   that compares two results of an opaque type. The accessor file of such
   a module lists each of these examples and calls the function in a test
   of its own. The build stops when this list differs from the compiler's.
-  For an example with `!=` the call compares the results only. It does
-  not show that the contract rules out the refused value.
-* An accessor file can also restate a comparison in a contract that the
-  compiler does not accept, with an equal one that it does accept, and it
-  states how often the comparison occurs. Only
-  [poly1305](access/poly1305.mkt) needs this, for a comparison of its five
-  words with zeros.
+  For an example with `!=`, `admits` or `forbids` the call compares the
+  results only. It does not show which other values the contract allows.
+* An accessor file can also restate a clause of a contract that the
+  compiler does not accept, with an equivalent one that it does accept,
+  and it states how often the clause occurs. Two files need this.
+  [poly1305](access/poly1305.mkt) writes out a comparison of its five
+  words with zeros. [httparse](access/httparse.mkt) names the empty range
+  of a window shorter than three bytes, because the compiled check stops
+  at a range that ends below zero.
 * The peer drivers `shared`, `peer_bytes` and `relay` link code that can
   sign with BLS and open TLS connections. They need OpenSSL and `blst`,
   named by `OPENSSL_PREFIX` and `MAKOTO_BLST_PREFIX`. The comparisons do
   not call either library.
-* `makoto-checked` stops a contract that recurses deeper than 1024. Five
+* `makoto-checked` stops a contract that recurses deeper than 1024. Six
   probes go deeper, for example through every byte of a frame. Their
-  drivers name the limit in a `Depth` line, with the values that the
-  interpreter used before. It applies to the driver only. The original
-  tests and examples keep the default. The scripts start a driver with
-  the largest stack that the system allows.
+  drivers name the limit in a `Depth` line. Five use the values that the
+  interpreter used before. `shared` ran there with the default limit and
+  needs 2048 here, for an HTTP header of 1,075 bytes. The line applies to
+  the driver only. The original tests and examples keep the default. The
+  scripts start a driver with the largest stack that the system allows.
 * A single program can hold several drivers. Build it with `sh driver.sh
   PACKAGE SOURCE_TREE PROGRAM NAME ...` and pass it as `--driver FILE`
   to each script. It refuses another source tree or an unknown name.
@@ -225,20 +228,18 @@ including the version tag, cursor advance, maximum key length, binary search
 result, output extent, signed remainder and numeric word prefix. Each must
 reopen its recorded obligation and preserve the original ID order.
 
-The inputs of these two tests come from Iroha's own Rust data model and
-Norito. To regenerate them, point `DEPS` at an Iroha `target/debug/deps`
-containing both libraries and matching dependencies, and use the Rust
-toolchain that produced them. Each command accepts either client or peer.
+The inputs and expected results of these two tests come from Iroha's own
+Rust data model and Norito. They are recorded in `schema_vectors.gz` and
+`lookup_vectors.gz`, and the runners check them against the SHA-256 pins
+of the original Rust runs before replay. The files of those runs were not
+kept. The recorded ones were rebuilt from the generators' specification
+and accepted only because they match the pins byte for byte. Each command
+accepts either client or peer.
 
 ```sh
-python3 -B "$study/schema.py" "$work/iroha" --deps "$DEPS"
-python3 -B "$study/lookup.py" "$work/iroha" --deps "$DEPS"
+python3 -B "$study/schema.py" "$work/iroha"
+python3 -B "$study/lookup.py" "$work/iroha"
 ```
-
-Both drivers call the original linked functions. The pinned inputs
-include the expected Rust results. For offline
-replay use `--vectors DIR` instead of `--deps` with the corresponding retained
-fixture directory. The runners check its hashes before replay.
 
 * The [directory probe](schema.py) checked 97 cases. The 15 successes
   matched the complete directory and every untouched suffix byte. Refusals
@@ -1054,7 +1055,9 @@ undefined behavior checks.
 
 The [stream study](blake3.py) runs that command on the package of the
 trial revision, or on the one in an optional client or peer export, and
-checks the SHA-256 of the bundled vectors. Use `--seed PATH` to regenerate
+checks the SHA-256 of the bundled vectors. It refuses the exports with the
+strengthened contracts, whose BLAKE3 source has four more
+`contract_model` attributes. Use `--seed PATH` to regenerate
 the vectors or `--vectors DIR` to read a saved `reference.txt`. Both
 must match the bundled bytes exactly. Proof controls also require
 `--controls` and `--kamotsu PATH`. They use the complete patched library

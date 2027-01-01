@@ -735,8 +735,3 @@ impl<'p> Interpreter<'p> {
         Ok(ExamplesReport { constants, examples })
     }
 }
-
-#[cfg(test)]
-mod execution_tests;
-#[cfg(test)]
-mod tests_02;

@@ -61,29 +61,6 @@ fn candidate_snapshot(
     Snapshot::from_shared(unchanged.chain(changes.iter().cloned()), None)
 }
 
-#[test]
-fn candidates_share_only_unchanged_files_and_drop_the_old_lock() {
-    let base = Snapshot::from_files(
-        [("src/a.mkt".into(), vec![1]), ("src/b.mkt".into(), vec![2])],
-        Some(vec![9]),
-    ).unwrap();
-    let trial = candidate_snapshot(&base, [
-        ("src/a.mkt".into(), vec![3]),
-        ("src/a.spec.mkt".into(), vec![4]),
-    ]).unwrap();
-    assert_eq!(base.get("src/a.mkt").unwrap(), &[1]);
-    assert_eq!(trial.get("src/a.mkt").unwrap(), &[3]);
-    assert_eq!(trial.get("src/a.spec.mkt").unwrap(), &[4]);
-    assert!(std::ptr::eq(base.get("src/b.mkt").unwrap(), trial.get("src/b.mkt").unwrap()));
-    assert_eq!(base.lock().unwrap(), &[9]);
-    assert_eq!(trial.lock(), None);
-    assert!(candidate_snapshot(&base, [("src/../a.mkt".into(), vec![])]).is_err());
-    assert!(candidate_snapshot(&base, [("src/A.mkt".into(), vec![])]).is_err());
-    assert!(candidate_snapshot(&base, [
-        ("src/b.mkt".into(), vec![]), ("src/b.mkt".into(), vec![]),
-    ]).is_err());
-}
-
 fn refuse(ctx: &Ctx, message: impl Into<String>) -> i32 {
     ctx.reporter.diagnostic(
         &Diagnostic::error(codes::LEARN, Span::DUMMY, message),
@@ -127,12 +104,6 @@ pub fn command(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
     }
     if args.iter().any(|flag| flag == "--evaluate") {
         return exact::evaluate(ctx, args);
-    }
-    if args.first().is_some_and(|flag| flag == "--inspect") {
-        let [_, file] = args else {
-            return Err("--inspect takes one file from --minimize --save".into());
-        };
-        return Ok(minimize::inspect(ctx, Path::new(file)));
     }
     if args.iter().any(|flag| flag == "--minimize") {
         let options = options::Minimize::parse(args)?;

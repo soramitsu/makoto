@@ -16,7 +16,9 @@ else
 fi
 cd "$tmp"
 reject() {
-    if "$slots" "$@" >partial 2>err || [ -s partial ]; then
+    status=0
+    "$slots" "$@" >partial 2>err || status=$?
+    if [ "$status" != 1 ] || [ -s partial ]; then
         echo "accepted or emitted partial evidence for $*" >&2
         exit 1
     fi
@@ -87,7 +89,8 @@ jq -e '.formatter==16 and .routines==[[4,16,[["Ghost"],["RefMut",12],["Slice",0]
 echo '[[4,[[0,12]]],[12,[]],[16,[]]]' >sizes
 "$slots" layout >named
 jq -e '.names==[[4,"fixture::wide"],[12,"fixture::unknown"]] and .sizes[0]==[4,[[0,12]]]' named >/dev/null
-for change in '.fns[1].ret={"Struct":4}' '.fns[0].params[1].local=5' '.fns[1].ret={"Int":"Unknown"}'; do
+for change in '.fns[1].ret={"Struct":4}' '.fns[0].params[1].local=5' \
+    'del(.fns[0].params[1].mode)' '.fns[1].ret={"Int":"Unknown"}'; do
     jq "$change" program >core
     reject abi
 done
@@ -172,6 +175,11 @@ echo '{"payload::get_prefix":0,"payload::put_span":1,"simdutf8::valid_utf8":2,"p
 echo '[["payload","put_tagged",[[0],[1]]]]' >cases
 "$slots" tag-requests >requests
 jq -e '.[0].base==16 and .[0].code==[1145324612] and .[0].target=={get:4,put:8,utf:12}' requests >/dev/null
+# A case without arguments has no request. Never write a gap for them.
+cp cases saved-cases
+echo '[["payload","put_tagged"]]' >cases
+reject tag-requests
+mv saved-cases cases
 echo '[[["event"],[0],true]]' >responses
 "$slots" tag-input >input
 jq -e '.rows==[[16,[1145324612],[0],["event"]]]' input >/dev/null

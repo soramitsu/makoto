@@ -10,8 +10,8 @@ else:
 from libraries.studies.qualification import require
 from report import inventory
 
-# SHA-256 of stdout from each package's conformance/reference.rs, built with
-# cargo run --release --locked --offline (GHASH 0.6.0, POLYVAL 0.7.3).
+# SHA-256 of the recorded output of RustCrypto GHASH 0.6.0 and POLYVAL 0.7.3 for
+# these cases. vector_data() must reproduce both digests by its own arithmetic.
 GHASH = "494a1d6af2c96a04ce3b64721067b4ffe4b41b9e04ca854f420cd8fd3afe41fe"
 POLYVAL = "616eca78033a8db473c71b85f6635b0d0334ed6baa0ac9a0bdb9754f6b48653c"
 

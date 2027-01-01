@@ -2,7 +2,6 @@
 """Check the services libraries and their compatibility dependencies in unreviewed local releases."""
 import argparse
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +11,7 @@ sys.path.insert(0, str(ROOT))
 from libraries.conformance.itoa.check import check_decimal
 from libraries.conformance.num_bigint.check import check_wide_slices
 from libraries.studies.configuration import check as configuration
+from service_releases import private_compiler
 from libraries.studies.qualification import check_source_edits, isolated_env, qualify_export, reject_zero_weights
 
 HOST = ROOT / "libraries/studies/host-callers"
@@ -163,7 +163,7 @@ def qualify(tool, work, name, native, sanitize):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu")
+    parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/makoto/bin/kamotsu")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--package", choices=CASES, help="check a single pinned export")
     selection.add_argument("--standalone", action="store_true",
@@ -173,9 +173,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="makoto-host-libs-") as tmp:
         work = Path(tmp).resolve()
-        tool = work / "kamotsu"
-        shutil.copy2(args.kamotsu, tool)
-        tool.chmod(0o555)
+        tool = private_compiler(args.kamotsu, work)
         names = [args.package] if args.package else [n for n in CASES if not args.standalone or n not in LINKED]
         for name in names:
             qualify(tool, work, name, args.native or args.sanitize, args.sanitize)

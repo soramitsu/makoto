@@ -52,8 +52,8 @@ To replay just these proofs from a trusted local export and its
 [pinned Lean tools](../../lean/lean-toolchain) on PATH.
 
 ```sh
-cargo build --locked -p makotoc -p kamotsu
-export KAMOTSU="$PWD/target/debug/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 python3 -B formal/native/windows/refine.py contracts x86_64 --unsigned --mutations \
   --inputs target/windows-inputs/x86_64 --proofs target/windows-proofs/x86_64
 ```
@@ -118,7 +118,7 @@ With the pinned Lean tools on the path, run these checks from this directory.
 Use Kamotsu and makotoc built together from this checkout.
 
 ```sh
-export KAMOTSU="$PWD/../../../target/debug/kamotsu"
+export KAMOTSU="$PWD/../../../target/makoto/bin/kamotsu"
 sh projection/test.sh
 sh core_sources/test.sh
 sh core_links/test.sh
@@ -164,10 +164,10 @@ directory to the Lean host. From the repository root use a fresh compiler
 for the same source revision.
 
 ```sh
-cargo build --locked -p makotoc -p kamotsu
-export KAMOTSU="$PWD/target/debug/kamotsu"
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 python3 -B formal/native/windows/refine.py reader x86_64 --bound 2 --jobs 3 \
-  --inputs target/windows-reader --makotoc target/debug/makotoc --unsigned \
+  --inputs target/windows-reader --makotoc target/makoto/bin/makotoc --unsigned \
   --output target/windows-proofs/x86_64/reader
 ```
 

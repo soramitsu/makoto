@@ -139,7 +139,8 @@ have programs for every premise. The kernel evaluates their runs.
 
 ## What is tested
 
-[data_vec.rs](data_vec.rs) has 69 directed programs. Among them are ten ways to
+[The generator](../../../native/raw_runs/generate/gen_vec.mkt) has
+[69 directed programs](../../../native/raw_runs/generate/gen_vec_case.mkt). Among them are ten ways to
 change a vector after a check of its index, each followed by a read, a write and a
 loan. The generator writes functions that push, remove, insert, exchange and drop
 elements, lend vectors and parts of vectors, branch and loop. Half of the generated
@@ -163,7 +164,7 @@ validator, the interpreter or Ukehi.
 ## Controls
 
 * Twelve changes to a definition or a statement must fail at a named theorem.
-* Six changes to the Rust validator make it accept directed programs with an
+* Six changes to the Makoto validator make it accept directed programs with an
   ill-formed run. Three of them bring one of the repaired defects back. The others keep
   a length after an exclusive loan, return an exclusive argument that is not whole, and
   drop a shared argument.
@@ -176,7 +177,7 @@ validator, the interpreter or Ukehi.
 * `Shared`, `Mutex`, `Atomic`, tasks, and the environment
 * `Arg::Const` and `Arg::Scratch`
 * The proof of a `disjoint` or `precondition` goal, and the step from it to the premise
-* The Rust validator, interpreter, Ukehi and compiler
+* The validator, interpreter, Ukehi and compiler
 * Termination
 
 The validator rejects a `VecTruncate` record with a linear element
@@ -191,8 +192,10 @@ Ukehi still lacks a published `VecTruncate` contract.
 
 Use Kamotsu built from this checkout. The [Makoto driver](data_cases/src/main.mkt)
 selects the comparison plan and generates the changes to the Lean proofs,
-Rust validator and recorded observations. A fresh replay needs Lean 4.30.0
-and `leanchecker` on the path.
+[Makoto validator](../../../../toolchain/validate/val_body.mkt) and recorded
+observations. A fresh replay needs Lean 4.30.0 and `leanchecker` on the path,
+and builds the generator with `makoto-seed` from the directory `MAKOTO_TOOLS`, by
+default `target/toolchain`.
 
 ```sh
 cd formal/lean/audit/S1
@@ -202,11 +205,15 @@ sh data_call.sh --snapshot --family vectors --archive /path/to/new/folder
 
 The [native replay](../../../native/raw_runs/src/packets.mkt) checks
 the original logs and constructs the complete report. `--snapshot`
-exports the sources from `99ee3e40` and the control plan from `64e4720f`.
+takes the proofs and the measured Rust sources from `99ee3e40` and the plan of the
+report from `64e4720f`. The programs, runs and changed validators come from the
+Makoto generator, interpreter and validator of this checkout. The report has a
+digest of each generated file, so it can only be reached with the bytes that the
+Rust generator wrote.
 The vectors report has SHA-256
 `27a345a526bf002082f4b322d36028586682f162dd18f802e0e42cebe45e4618`.
 For the published archive omit `--snapshot` and supply its matching
 source tree with `--sources ROOT`. The two digests are checked separately.
 
 `--work` replays all modules, also those of the earlier packets, and runs the
-comparisons and all controls. `--archive` needs neither Rust nor Lean.
+comparisons and all controls. `--archive` needs no Lean.

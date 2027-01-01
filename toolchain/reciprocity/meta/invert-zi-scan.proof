@@ -1,0 +1,60 @@
+; Each nonzero step reads the tag, reaches the first failed comparison,
+; and follows the checked link in the same physical vector.
+(def ZiHop (-> PdUnary BiI BiI JwIndex MsWord MsWord MsWord RwAddr (-> MsWord Prop) Prop)
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      F RwAddr P (-> MsWord Prop)
+    (Pi z MsWord (let i (idx z)
+      (-> (Not (McWordEq z McZero)) (BiLt i len) (ZiMismatch data len max k x y F i)
+          (HzRoom max len i Pk7 (BiS (FsSix i)))
+          (P (F (data (BiS (FsSix i))))) (P z))))))
+
+; Induction starts only at the sentinel, ruling out cyclic walks.
+(def ZiMissPath (-> PdUnary BiI BiI JwIndex MsWord MsWord MsWord RwAddr MsWord Prop)
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord F RwAddr p MsWord
+    (Pi P (-> MsWord Prop)
+      (-> (Pi z MsWord (-> (McWordEq z McZero) (P z)))
+          (ZiHop data len max idx k x y F P) (P p)))))
+(thm ZiZero
+  (Pi data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord F RwAddr p MsWord
+    (-> (McWordEq p McZero) (ZiMissPath data len max idx k x y F p)))
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord F RwAddr p MsWord
+      empty (McWordEq p McZero) P (-> MsWord Prop)
+      stop (Pi z MsWord (-> (McWordEq z McZero) (P z)))
+      hop (ZiHop data len max idx k x y F P)
+    (stop p empty)))
+(thm ZiMore
+  (Pi data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord F RwAddr p MsWord
+    (let i (idx p) (let t (BiS (FsSix i))
+      (-> (Not (McWordEq p McZero)) (BiLt i len) (ZiMismatch data len max k x y F i)
+          (HzRoom max len i Pk7 t) (ZiMissPath data len max idx k x y F (F (data t)))
+          (ZiMissPath data len max idx k x y F p)))))
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord F RwAddr p MsWord
+    (let i (idx p) (let t (BiS (FsSix i))
+    (fn nz (Not (McWordEq p McZero)) bound (BiLt i len)
+        reject (ZiMismatch data len max k x y F i) room (HzRoom max len i Pk7 t)
+        tail (ZiMissPath data len max idx k x y F (F (data t)))
+        P (-> MsWord Prop) stop (Pi z MsWord (-> (McWordEq z McZero) (P z)))
+        hop (ZiHop data len max idx k x y F P)
+      (hop p nz bound reject room (tail P stop hop)))))))
+
+; A successful miss continuation supplies the terminal case. Each
+; earlier handle uses the execution already derived at its successor.
+(thm ZiScan
+  (Pi data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      F RwAddr p MsWord miss CxCmd b BiI ok CxEnd
+    (-> (ZiMissPath data len max idx k x y F p) (CxOk miss F b ok)
+        (CxOk (ZgLoop data len max idx k x y miss p) F b ok)))
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      F RwAddr p MsWord miss CxCmd b BiI ok CxEnd
+      path (ZiMissPath data len max idx k x y F p) success (CxOk miss F b ok)
+      P (-> MsWord Prop) step (Pi z MsWord
+        (-> (CxOk (ZgProbe data len max idx k x y z (ZgGoto P) miss) F b ok) (P z)))
+    (path P
+      (fn z MsWord empty (McWordEq z McZero)
+        (McBack z McZero empty P (ZgStart data len max idx k x y miss F b ok success P step)))
+      (fn z MsWord
+        (let i (idx z) (let t (BiS (FsSix i))
+        (fn nz (Not (McWordEq z McZero)) bound (BiLt i len)
+            reject (ZiMismatch data len max k x y F i) room (HzRoom max len i Pk7 t)
+            tail (P (F (data t)))
+          (step z (ZiLink data len max idx k x y F z miss b ok P nz bound reject room tail)))))))))

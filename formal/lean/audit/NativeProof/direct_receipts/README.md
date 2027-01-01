@@ -1,6 +1,6 @@
 # Signed direct receipts
 
-Run `bash formal/lean/audit/NativeProof/direct_branch_receipt.sh --help` for the release inputs. Use the matching verifier, the signed source closure, the Rust test harness and the audited kernel observer. The launcher checks the original release and regenerates the statements of every obligation before extracting the selected direct graph. Makoto checks its columns, supported premises, evidence identity and every original row. Lean and leanchecker replay the generated proof against the pinned Core and original definitions. `--save-proof` copies the checked branch module.
+Run `bash formal/lean/audit/NativeProof/direct_branch_receipt.sh --help` for the release inputs. Use the matching verifier, the signed source closure and the audited kernel observer. The launcher checks the original release and regenerates the statements of every obligation before extracting the selected direct graph. Makoto checks its columns, supported premises, evidence identity and every original row. Lean and leanchecker replay the generated proof against the pinned Core and original definitions. `--save-proof` copies the checked branch module.
 
 `bash formal/lean/audit/NativeProof/direct_receipts/test.sh` compares a generated module with its reference hash and tries nine mutations. The fixture retains the source projection, the matching graph and evidence, and a reduced manifest for one site. This fast reader test omits full release verification and Lean replay.
 
@@ -8,7 +8,7 @@ The launchers build temporary packages with `KAMOTSU` (default `kamotsu`). To us
 
 ## Propositional closures
 
-Run `bash formal/lean/audit/NativeProof/direct_closure.sh --controls` to test ten small graphs, including modus ponens, the false converse, and a contradictory premise set. For a signed release supply `--package PATH --archive FILE` and optionally `--inventory FILE`. The launcher accepts `--harness FILE`, `--runner FILE`, `--lean-path DIR` and `--lean-bin DIR`. Without prebuilt observers it invokes the corresponding locked offline Cargo targets.
+Run `bash formal/lean/audit/NativeProof/direct_closure.sh --controls` to test ten small graphs, including modus ponens, the false converse, and a contradictory premise set. For a signed release supply `--package PATH --archive FILE` and optionally `--inventory FILE`. The launcher accepts `--harness FILE`, `--runner FILE`, `--lean-path DIR` and `--lean-bin DIR`. Without prebuilt observers it builds them from `toolchain/nativeproof` with the compiler in `MAKOTO_SEED`.
 
 The solver proposes retained source roots. It handles direct implications first and then uses a Tseitin encoding and bounded search. Exhaustion leaves the check incomplete. Lean checks each proposed implication against the source, with mutations to the original claim and serialized bytes. The ordinary replay evaluates the pinned matrix widths and proves a conditional Core result. Add `--prove-widths` to discharge that condition by kernel reduction at every measured width. `--width-cache DIR` reuses matching compiled width modules only after running leanchecker. The inventory is published after all batches and refusals pass.
 

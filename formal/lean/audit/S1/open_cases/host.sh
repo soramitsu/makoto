@@ -26,10 +26,20 @@ production() {
     export S1_PRODUCTION_DRIVER RECEIPT_IDENTITY
 }
 
+# The self-hosted compiler starts the programs in libexec/makoto beside its own
+# directory. A recorded older compiler has none.
 freeze() {
-    cp "$1" "$job/kamotsu"
-    chmod 0500 "$job/kamotsu"
-    "$driver" action compiler "$job/kamotsu"
+    local from
+    from=$(cd "$(dirname "$1")/.." && pwd -P)
+    mkdir -p "$job/frozen/bin"
+    cp "$1" "$job/frozen/bin/kamotsu"
+    chmod 0500 "$job/frozen/bin/kamotsu"
+    if [[ -d $from/libexec/makoto ]]; then
+        mkdir "$job/frozen/libexec"
+        cp -R "$from/libexec/makoto" "$job/frozen/libexec/"
+        cp "$from/bin/makotoc" "$job/frozen/bin/"
+    fi
+    "$driver" action compiler "$job/frozen/bin/kamotsu"
     if [[ ${2:-} ]]; then
         cp "$2" "$job/observe"
         chmod 0500 "$job/observe"
@@ -45,7 +55,7 @@ build_case() {
     PATH="$job/empty" ELAN_HOME="$job/absent" KAMOTSU_EVIDENCE_CACHE=off KAMOTSU_JOBS=1 \
         "$job/observe" "$work" "$work" --aggregate
     cmp "$work/main.mkt" "$src"
-    KAMOTSU="$job/kamotsu" bash "$s1/production.sh" retain "$work"
+    KAMOTSU="$job/frozen/bin/kamotsu" bash "$s1/production.sh" retain "$work"
 }
 
 copy_case() {
@@ -60,7 +70,7 @@ identity() {
     local folder=$1 fixture=$2 n=$3 pin=$4
     local verdict
     verdict=$(mktemp "$job/identity.XXXXXXXX")
-    [[ ! -L $folder/arith.evidence ]]
+    [[ ! -L $folder/arith.evidence ]] || return 1
     if [[ $pin = counter ]]; then
         "$driver" identity counter "$folder" "$fixture" >"$verdict"
     else
@@ -116,7 +126,7 @@ probe() {
     shift 2
     rc=0
     (cd "$pkg" && PATH="$job/empty" ELAN_HOME="$job/absent" KAMOTSU_EVIDENCE_CACHE=off \
-        KAMOTSU_JOBS=1 "$job/kamotsu" --message-format json "$@" </dev/null) >"$log" || rc=$?
+        KAMOTSU_JOBS=1 "$job/frozen/bin/kamotsu" --message-format json "$@" </dev/null) >"$log" || rc=$?
 }
 
 record() {
@@ -138,7 +148,7 @@ controls() {
         cp "$work/edits/$tag" "$current/src/main.mkt"
         : >"$current/src/main.spec.mkt"
         probe "$current" "$current/errors" build --release --unreviewed
-        [[ $rc = 1 && ! -e $current/target/release ]]
+        [[ $rc = 1 && ! -e $current/target/release ]] || return 1
         "$driver" action refused "$goal" "$current/errors"
         record "$goal"
     done <"$work/probes"
@@ -148,15 +158,15 @@ controls() {
     cp -R "$pkg/target/release/"{arith,arith.ofuda,arith.evidence} "$work/damaged"
     local files=("$work/damaged/arith.evidence/"*)
     first=${files[0]}
-    [[ -f $first && ! -L $first ]]
+    [[ -f $first && ! -L $first ]] || return 1
     printf ' ' >>"$first"
     probe "$pkg" "$work/bad" verify --unreviewed "$work/damaged/arith.ofuda" "$work/damaged/arith"
-    [[ $rc != 0 ]]
+    [[ $rc != 0 ]] || return 1
     "$driver" action refused O0804 "$work/bad"
     record O0804
     while read -r tag goal; do
         [[ $tag = check* ]] || continue
-        KAMOTSU="$job/kamotsu" bash "$s1/production.sh" check "$work/edits/$tag" "$goal"
+        KAMOTSU="$job/frozen/bin/kamotsu" bash "$s1/production.sh" check "$work/edits/$tag" "$goal"
         record "$goal"
     done <"$work/probes"
 }
@@ -186,7 +196,7 @@ negative() {
         fi
         echo "$title$(cat "$work/log")"
     done <"$job/rows"
-    "$driver" action compiler "$job/kamotsu"
+    "$driver" action compiler "$job/frozen/bin/kamotsu"
 }
 
 produce() {
@@ -199,7 +209,7 @@ produce() {
         build_case "$s1/$source" "$job/$key"
         copy_case "$job/$key" "$out/$key"
     done <"$job/plan"
-    "$driver" action compiler "$job/kamotsu"
+    "$driver" action compiler "$job/frozen/bin/kamotsu"
     "$driver" action observer "$job/observe"
     if [[ $family = loans ]]; then format=sorted; fi
     inventory "$family" "$out" "$format"

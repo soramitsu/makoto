@@ -1,0 +1,144 @@
+// Reports with measured numbers. A document of cert_value keeps a number
+// that is no signed 64-bit integer as a FLOAT node with its text.
+//
+// Interface
+//   digits(bits)             a finite binary64 as every report shows it
+//   real(d, bits)            the node of a binary64
+//   count(d, n)              the node of an unsigned 64-bit number
+//   put_real, put_count      the same as a member of an object
+//   put_list(d, parent, name, texts)   an array of strings as a member
+//   copy(d, n)               a second copy of a value, without a parent
+//   text(d, n), pretty(d, n) one line, or one line for each member
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::kind;
+
+const DEPTH: usize = 1024;
+
+// std::float_shortest writes at least two digits in an exponent and uses one
+// below 1e-4. Reports have `1e+16`, `1e-6` and `0.00001`.
+pub fn digits(bits: u64) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let shown = match std::float_shortest::shortest(bits) { Some(s) => s, None => { return cert_text::copy(b"null"); }, };
+    let mut mark = 0usize;
+    while mark < shown.len() && shown[mark] != 101 { mark += 1; }
+    if mark == shown.len() { put(&mut out,&shown); return out; }
+    // A sign and at least two digits follow.
+    let small = shown[mark+1] == 45;
+    let mut start = mark+2;
+    if shown[start] == 48 { start += 1; }
+    if small && start+1 == shown.len() && shown[start] == 53 {
+        put(&mut out,b"0.0000");
+        for i in 0usize..mark { if shown[i] != 46 { cert_text::byte(&mut out,shown[i]); } }
+        return out;
+    }
+    put(&mut out,&shown[0..mark+2]);
+    put(&mut out,&shown[start..shown.len()]);
+    out
+}
+
+fn number(d: &mut Doc, words: &[u8]) -> usize uses alloc {
+    let n = cert_value::string(&mut d,&words);
+    cert_value::put(&mut d,n,cert_value::KIND,cert_value::FLOAT);
+    n
+}
+
+pub fn real(d: &mut Doc, bits: u64) -> usize uses alloc {
+    let words = digits(bits);
+    number(&mut d,&words)
+}
+
+pub fn count(d: &mut Doc, n: u64) -> usize uses alloc {
+    if n <= 9223372036854775807 { return cert_value::integer(&mut d,n as i64); }
+    let mut words: Vec<u8> = vec_new();
+    cert_text::number(&mut words,n);
+    number(&mut d,&words)
+}
+
+pub fn put_real(d: &mut Doc, parent: usize, name: &[u8], bits: u64) uses alloc {
+    let n = real(&mut d,bits);
+    cert_value::set(&mut d,parent,&name,n);
+}
+
+pub fn put_count(d: &mut Doc, parent: usize, name: &[u8], value: u64) uses alloc {
+    let n = count(&mut d,value);
+    cert_value::set(&mut d,parent,&name,n);
+}
+
+pub fn put_list(d: &mut Doc, parent: usize, name: &[u8], texts: &cert_text::List) uses alloc {
+    let list = cert_value::array(&mut d);
+    for i in 0usize..cert_text::entries(&texts) {
+        let words = cert_text::entry(&texts,i);
+        cert_value::push_text(&mut d,list,&words);
+    }
+    cert_value::set(&mut d,parent,&name,list);
+}
+
+fn twin(d: &mut Doc, n: usize, depth: usize) -> usize uses alloc decreases depth {
+    assert depth > 0;
+    let k = kind(&d,n);
+    if k == cert_value::STRING || k == cert_value::FLOAT {
+        let words = cert_value::text(&d,n);
+        let made = cert_value::string(&mut d,&words);
+        cert_value::put(&mut d,made,cert_value::KIND,k);
+        return made;
+    }
+    let value = cert_value::value(&d,n);
+    let made = cert_value::other(&mut d,k,value);
+    let mut c = cert_value::first(&d,n);
+    while c != NONE {
+        let child = twin(&mut d,c,depth-1);
+        if k == cert_value::TABLE {
+            let name = cert_value::key(&d,c);
+            cert_value::member(&mut d,made,&name,child);
+        } else { cert_value::push(&mut d,made,child); }
+        c = cert_value::next(&d,c);
+    }
+    made
+}
+
+pub fn copy(d: &mut Doc, n: usize) -> usize uses alloc { twin(&mut d,n,DEPTH) }
+
+pub fn text(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    lmin_json::put_value(&mut out,&d,n);
+    out
+}
+
+pub fn pretty(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    let line = text(&d,n);
+    pv_pretty::pretty(&line)
+}
+
+fn shows(bits: u64, wanted: &[u8]) -> bool uses alloc {
+    let made = digits(bits);
+    std::byte_index::compare(&made,&wanted) == 0
+}
+
+// The spellings of the published reports.
+#[test]
+fn numbers_are_short_and_keep_their_point() uses alloc {
+    assert shows(0x4010000000000000,b"4.0");
+    assert shows(0x4015ed5555555555,b"5.481770833333333");
+    assert shows(0x3ff0a3d70a3d70a4,b"1.04");
+    assert shows(0,b"0.0");
+    assert shows(0x3ee4f8b588e368f1,b"0.00001");
+    assert shows(0x3eb0c6f7a0b5ed8d,b"1e-6");
+    assert shows(0x4341c37937e08000,b"1e+16");
+}
+
+#[test]
+fn a_copy_keeps_numbers_and_the_order_of_names() uses alloc {
+    let mut d = cert_value::new();
+    let root = cert_value::table(&mut d);
+    put_real(&mut d,root,b"b",0x3ff8000000000000);
+    put_count(&mut d,root,b"a",18446744073709551615);
+    cert_value::put_text(&mut d,root,b"c",b"x\"y");
+    let again = copy(&mut d,root);
+    put_count(&mut d,root,b"a",7);
+    let left = text(&d,again);
+    assert std::byte_index::compare(&left,b"{\"a\":18446744073709551615,\"b\":1.5,\"c\":\"x\\\"y\"}") == 0;
+    let right = text(&d,root);
+    assert std::byte_index::compare(&right,b"{\"a\":7,\"b\":1.5,\"c\":\"x\\\"y\"}") == 0;
+}

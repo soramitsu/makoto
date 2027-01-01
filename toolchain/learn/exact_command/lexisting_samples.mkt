@@ -1,0 +1,55 @@
+// The proposed contract examples of a function with any layout, two lines for
+// each sample: the learned result, and the same result with one coordinate
+// changed. lex_samples chooses the rows and lex_select the lines to keep.
+//
+// Interface
+//   lines(name, t, xs, ys)   the lines for the samples in xs and ys, which
+//                            are in row-major order
+use cert_text::List;
+use cert_text::put;
+use lexisting_tree::Layout;
+
+// The first of the coordinates with the fewest bits, ignoring signs.
+fn shortest(row: &[BigInt]) -> usize {
+    let mut index = 0usize;
+    for i in 1usize..row.len() { if domain::bits(row[i]) < domain::bits(row[index]) { index = i; } }
+    index
+}
+
+// Any other value of the result type is wrong.
+fn changed(ty: u64, n: BigInt) -> Option<BigInt> uses alloc {
+    let range = lex_observed::axis(ty)?;
+    if sampler::contains(&range,n+1) { return Some(n+1); }
+    Some(n-1)
+}
+
+fn line(name: &[u8], call: &[u8], side: &[u8], value: &[u8]) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"\nexample ");
+    put(&mut out,&name);
+    let rest = cert_text::fill(b"({}) {} {};",&call,&side,&value);
+    put(&mut out,&rest);
+    out
+}
+
+pub fn lines(name: &[u8], t: &Layout, xs: &[BigInt], ys: &[BigInt]) -> Option<List> uses alloc {
+    let d = t.inputs.types.len();
+    let m = t.outputs.types.len();
+    if d == 0 || m == 0 || xs.len()%d != 0 || ys.len() != xs.len()/d*m { return None; }
+    let mut out = cert_text::list();
+    for i in 0usize..xs.len()/d {
+        let call = lexisting_tree::literals(&t.inputs,&xs[i*d..i*d+d])?;
+        let good = lexisting_tree::literals(&t.outputs,&ys[i*m..i*m+m])?;
+        let mut row: Vec<BigInt> = vec_new();
+        if !vec_try_reserve(&mut row,m) { return None; }
+        for k in 0usize..m { vec_push(&mut row,ys[i*m+k]); }
+        let k = shortest(&row);
+        let other = changed(t.outputs.types[k],row[k])?;
+        row[k] = other;
+        let bad = lexisting_tree::literals(&t.outputs,&row)?;
+        let yes = line(&name,&call,b"admits",&good);
+        let no = line(&name,&call,b"forbids",&bad);
+        cert_text::push(&mut out,&yes);
+        cert_text::push(&mut out,&no);
+    }
+    Some(out)
+}

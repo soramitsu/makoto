@@ -1,0 +1,137 @@
+// The flags of Clang for a function that changes its arguments. Both
+// functions have been proved to be equal before, and no measurement can
+// change either of them.
+//
+// Interface
+//   tune(x, p, e, f, g, inputs, ties, d, problem)     the report, or NONE.
+//                `inputs` is the file with the rows and `ties` the file with
+//                those for near ties, or empty. The caller adds the member
+//                `output_sources`
+//
+// The thresholds come from a fixed list. Neither a source text nor a row can
+// add a word to a command. Zero stands for the default of Clang, which is
+// always measured first.
+use cert_value::Doc;
+use cert_value::NONE;
+use image::Image;
+use int_state::Exec;
+use lbench_abi::Benches;
+use lbench_cases::Cases;
+use lbench_library::Exports;
+use lbench_paired::Pool;
+
+const UNROLL: [u64; 4] = [0,800,1600,2000];
+const INLINE: [u64; 4] = [0,2000,6000,10000];
+const BUDGET: usize = 6;
+const MILLION: u64 = 0x412e848000000000;
+
+fn put_words(d: &mut Doc, parent: usize, name: &[u8], words: &[u8]) uses alloc {
+    let n = cert_value::string(&mut d,&words);
+    cert_value::set(&mut d,parent,&name,n);
+}
+
+// The fields of one run of the screen stay together in the attempt.
+fn attempt(d: &mut Doc, native: usize, unroll: u64, inline: u64, representative: usize) -> usize uses alloc {
+    let runs = cert_value::find(&d,native,b"runs");
+    let middle = cert_value::find(&d,native,b"median_run");
+    let run = cert_value::nth(&d,runs,cert_value::value(&d,middle) as usize);
+    let root = lbench_json::copy(&mut d,run);
+    let pair = cert_value::array(&mut d);
+    let first = lbench_json::count(&mut d,unroll);
+    cert_value::push(&mut d,pair,first);
+    let second = lbench_json::count(&mut d,inline);
+    cert_value::push(&mut d,pair,second);
+    cert_value::set(&mut d,root,b"settings",pair);
+    lbench_json::put_count(&mut d,root,b"representative",representative as u64);
+    cert_value::set(&mut d,root,b"native",native);
+    root
+}
+
+// A cost in millionths of a nanosecond, at least one.
+fn cost(time: u64) -> u128 {
+    let n = real::trunc(real::round(real::mul(time,MILLION)));
+    if n == 0 { 1 } else { n }
+}
+
+// Try some of the settings. A nearest neighbour proposes the next one from
+// the times of the first screen.
+fn search(x: &Exec, p: &Image, e: &Exports, f: usize, g: usize, c: &Cases, tie: &Cases, b: &mut Benches, q: &mut Pool, attempts: &mut Vec<usize>, d: &mut Doc, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
+    let mut points: Vec<u128> = vec_new();
+    let ok = vec_try_reserve(&mut points,32);
+    assert ok;
+    for i in 0usize..4 { for j in 0usize..4 { vec_push(&mut points,UNROLL[i] as u128); vec_push(&mut points,INLINE[j] as u128); } }
+    let mut choice = pool::new(&points,2);
+    let mut costs: Vec<u128> = vec_new();
+    let room = vec_try_reserve(&mut costs,BUDGET);
+    assert room;
+    let mut best = 0usize;
+    let mut high = 0u128;
+    for step in 0usize..BUDGET {
+        let next = pool::next(&mut choice,&points,&costs,best,high);
+        let at = match next { Some(n) => n, None => { return true; }, };
+        let unroll = points[2*at] as u64;
+        let inline = points[2*at+1] as u64;
+        let made = if step == 0 { lbench_abi::compile(&x.h,&p,&e,f,g,&c,&tie,false,&mut b,&mut problem) } else { lbench_abi::retune(&mut b,0,unroll,inline,&mut problem) };
+        if made == NONE { return false; }
+        if step == 0 && !lbench_abi::setup(&mut b,made,NONE,&mut problem) { return false; }
+        let mut native = NONE;
+        let representative = lbench_paired::screen(&mut q,&b,made,&mut d,step,&mut native,&mut problem);
+        if representative == NONE { return false; }
+        let mut time = 0u64;
+        for k in 0usize..q.indices.len() { if q.indices[k] == representative { time = q.times[k]; } }
+        let made_attempt = attempt(&mut d,native,unroll,inline,representative);
+        cert_text::cell(&mut attempts,made_attempt);
+        let value = cost(time);
+        if step == 0 || value < costs[best] { best = step; }
+        if value > high { high = value; }
+        vec_push(&mut costs,value);
+    }
+    true
+}
+
+fn put_name(p: &Image, f: usize, d: &mut Doc, root: usize, member: &[u8]) uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_name(&p,image::get(&p,lbench_types::func(&p,f),core_ids::FUNC_NAME),&mut name);
+    put_words(&mut d,root,&member,&name);
+}
+
+fn selected(x: &Exec, p: &Image, e: &Exports, f: usize, g: usize, c: &Cases, tie: &Cases, b: &mut Benches, d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,time {
+    let mut q = lbench_paired::pool();
+    let mut attempts: Vec<usize> = vec_new();
+    if !search(&x,&p,&e,f,g,&c,&tie,&mut b,&mut q,&mut attempts,&mut d,&mut problem) { return NONE; }
+    let rows = lbench_cases::count(&tie);
+    let finalists = lbench_paired::finalists(&q);
+    let contenders = lbench_paired::contenders(&q,&b,&finalists,&attempts,rows > 0,&mut d,&mut problem);
+    let index = lbench_paired::settle(&q,&b,&contenders,&attempts,rows > 0,&mut d,&mut problem);
+    if index == NONE { return NONE; }
+    let root = cert_value::table(&mut d);
+    put_words(&mut d,root,b"schema",b"makoto.learn.latency.v1");
+    put_words(&mut d,root,b"selection",b"native");
+    put_words(&mut d,root,b"optimize",b"latency");
+    put_name(&p,f,&mut d,root,b"item");
+    put_name(&p,g,&mut d,root,b"as");
+    put_words(&mut d,root,b"search",b"minimize_pool");
+    let axes = cert_value::put_array(&mut d,root,b"axes");
+    cert_value::push_text(&mut d,axes,b"unroll-threshold");
+    cert_value::push_text(&mut d,axes,b"inline-threshold");
+    lbench_json::put_count(&mut d,root,b"pool_size",16);
+    lbench_json::put_count(&mut d,root,b"rows",lbench_cases::count(&c) as u64);
+    put_words(&mut d,root,b"objective",&lbench_paired::OBJECTIVE);
+    let rule = lbench_paired::rule(&mut d,&finalists,&contenders,rows);
+    cert_value::set(&mut d,root,b"selection_rule",rule);
+    lbench_json::put_count(&mut d,root,b"selected_attempt",index as u64);
+    let list = cert_value::put_array(&mut d,root,b"attempts");
+    for i in 0usize..attempts.len() { cert_value::push(&mut d,list,attempts[i]); }
+    root
+}
+
+pub fn tune(x: &mut Exec, p: &Image, e: &Exports, f: usize, g: usize, inputs: &[u8], ties: &[u8], d: &mut Doc, problem: &mut Vec<u8>) -> usize uses alloc,env,fs,io,time {
+    let mut c = lbench_cases::cases(0,false);
+    let mut tie = lbench_cases::cases(0,false);
+    if !lbench_state::cases(&mut x,&p,f,g,&inputs,&mut c,&mut problem) { return NONE; }
+    if ties.len() > 0 && !lbench_state::cases(&mut x,&p,f,g,&ties,&mut tie,&mut problem) { return NONE; }
+    let mut b = lbench_abi::benches();
+    let root = selected(&x,&p,&e,f,g,&c,&tie,&mut b,&mut d,&mut problem);
+    lbench_abi::discard(&b);
+    root
+}

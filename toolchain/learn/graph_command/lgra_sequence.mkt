@@ -1,0 +1,205 @@
+// One sequence decoder for the pool of a graph and the fold of a tree. It
+// reads its own last row. A table of stops can hold terminal states, but no
+// table ever holds a training sequence.
+use cert_text::List;
+use cert_text::copy;
+use cert_value::Doc;
+use lstr_rows::Rows;
+
+/// How a sequence ends: no decoder, the length head of the model, a count
+/// rule, a comparison, a Boolean tree, a learned function or a custom one.
+pub const NONE: usize = 0;
+pub const BYTE: usize = 1;
+pub const COUNT: usize = 2;
+pub const STOP: usize = 3;
+pub const PREDICATE: usize = 4;
+pub const LEARNED: usize = 5;
+pub const FUNCTION: usize = 6;
+
+/// A packed decoder, how it ends and the packed rule of that end. `limit` is
+/// the name of the steps parameter and empty without one. `name` is the
+/// qualified custom function. `symbolic` asks for a guard without a table.
+pub struct Readout {
+    pub decoder: Vec<u64>,
+    pub kind: usize,
+    pub rule: Vec<u64>,
+    pub limit: Vec<u8>,
+    pub name: Vec<u8>,
+    pub symbolic: bool,
+}
+
+fn words(from: &[u64]) -> Vec<u64> uses alloc {
+    let mut out: Vec<u64> = vec_new();
+    let room = vec_try_reserve(&mut out,from.len());
+    assert room;
+    for i in 0usize..from.len() {
+        assert out.len() < from.len();
+        vec_push(&mut out,from[i]);
+    }
+    out
+}
+
+pub fn readout(decoder: &[u64], kind: usize, rule: &[u64], limit: &[u8], name: &[u8], symbolic: bool) -> Readout
+    uses alloc
+{
+    let heads = words(&decoder);
+    let packed = words(&rule);
+    let steps = copy(&limit);
+    let custom = copy(&name);
+    Readout { decoder: heads, kind: kind, rule: packed, limit: steps, name: custom, symbolic: symbolic }
+}
+
+pub fn none() -> Readout uses alloc {
+    Readout { decoder: vec_new(), kind: NONE, rule: vec_new(), limit: vec_new(), name: vec_new(), symbolic: false }
+}
+
+pub fn byte_length(r: &Readout) -> bool { r.kind == BYTE }
+
+/// A pure function of the position needs neither hidden state nor feedback.
+pub fn position_only(r: &Readout) -> bool { r.kind == COUNT && lgra_loop::position_only(&r.decoder) }
+
+fn guard_kind(kind: usize) -> usize {
+    if kind == STOP { return lgra_stop::COMPARISON; }
+    if kind == PREDICATE { return lgra_stop::DECISION; }
+    if kind == LEARNED { return lgra_stop::PROGRAM; }
+    lgra_stop::CUSTOM
+}
+
+/// The part of a qualified name after the last colon.
+fn local(name: &[u8]) -> Vec<u8> uses alloc {
+    let mut start = 0usize;
+    for i in 0usize..name.len() { if name[i] == 58 { start = i+1; } }
+    copy(&name[start..name.len()])
+}
+
+/// Write the decoder over a context. `count` is the expression of the number
+/// of rows for a count rule and empty for every other end.
+pub fn emit(code: &mut Vec<u8>, p: &[u8], rows: Rows, context: &List, r: &Readout, count: &[u8], optimize: bool)
+    uses alloc
+{
+    if r.kind == BYTE || r.kind == COUNT {
+        lgra_loop::emit(&mut code,&p,rows,&context,&r.decoder,&count,optimize);
+        return;
+    }
+    let name = local(&r.name);
+    lgra_stop::emit(&mut code,&p,rows,&context,&r.decoder,guard_kind(r.kind),&r.rule,&name,&r.limit,optimize);
+}
+
+/// The name of the faster form, or nothing.
+pub fn optimization(r: &Readout) -> Vec<u8> uses alloc {
+    if r.kind >= STOP {
+        if !lgra_stop::planned(guard_kind(r.kind),&r.rule,&r.decoder) { return vec_new(); }
+        if r.kind == STOP { return copy(b"indexed-stop"); }
+        if r.kind == PREDICATE { return copy(b"indexed-predicate"); }
+        if r.kind == LEARNED { return copy(b"indexed-function"); }
+        return copy(b"scanned-function");
+    }
+    if position_only(&r) { return copy(b"position-sequence"); }
+    if r.kind == BYTE && lgra_handoff::supported(&r.decoder) { return copy(b"indexed-handoff"); }
+    if r.kind == COUNT {
+        let second = lgra_stream::period_two(&r.decoder);
+        if second.len() > 0 { return copy(b"paired-sequence"); }
+    }
+    if decoder::indexable(&r.decoder) { return copy(b"indexed-sequence"); }
+    vec_new()
+}
+
+fn head(d: &mut Doc, model: &[u64], at: usize, n: usize) -> usize uses alloc {
+    let t = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,t,b"bias",lgra_clip::value(model[at+13]));
+    let list = cert_value::put_array(&mut d,t,b"weights");
+    for i in 0usize..n {
+        let item = cert_value::integer(&mut d,lgra_clip::value(model[at+i]));
+        cert_value::push(&mut d,list,item);
+    }
+    t
+}
+
+fn heads(d: &mut Doc, t: usize, name: &[u8], model: &[u64], at: usize, n: usize) uses alloc {
+    let list = cert_value::put_array(&mut d,t,&name);
+    for c in 0usize..model[1] as usize {
+        let item = head(&mut d,&model,at+14*c,n);
+        cert_value::push(&mut d,list,item);
+    }
+}
+
+fn put_count(d: &mut Doc, params: usize, rule: &[u64]) uses alloc {
+    let t = cert_value::put_table(&mut d,params,b"count");
+    cert_value::put_integer(&mut d,t,b"bias",rule[2] as% i64);
+    cert_value::put_integer(&mut d,t,b"scale",rule[1] as i64);
+    if rule[0] == count::NODES { cert_value::put_text(&mut d,t,b"source",b"nodes"); }
+    else if rule[0] == count::EDGES { cert_value::put_text(&mut d,t,b"source",b"edges"); }
+    else if rule[0] == count::CONSTANT { cert_value::put_text(&mut d,t,b"source",b"constant"); }
+    else if rule[0] == count::HORIZON { cert_value::put_text(&mut d,t,b"source",b"steps"); }
+    else {
+        cert_value::put_text(&mut d,t,b"source",b"feature-sum");
+        cert_value::put_integer(&mut d,t,b"feature",(rule[0]-count::FEATURE) as i64);
+    }
+}
+
+fn put_custom(d: &mut Doc, params: usize, r: &Readout) uses alloc {
+    let t = cert_value::put_table(&mut d,params,b"predicate");
+    cert_value::put_flag(&mut d,t,b"before_emit",true);
+    cert_value::put_text(&mut d,t,b"function",&r.name);
+    cert_value::put_text(&mut d,t,b"index",b"usize");
+    lgra_decision::put_limit(&mut d,t,&r.limit);
+}
+
+/// Add the members that describe the decoder to the parameters of a model.
+/// `cert_value::set` replaces a member that is there already.
+pub fn record(d: &mut Doc, params: usize, r: &Readout, pooling: &[u8]) uses alloc {
+    let n = r.decoder[0] as usize;
+    let channels = r.decoder[1] as usize;
+    let shape = cert_value::string(&mut d,&pooling);
+    cert_value::set(&mut d,params,b"pooling",shape);
+    let scope = cert_value::string(&mut d,b"sequence");
+    cert_value::set(&mut d,params,b"output_scope",scope);
+    let t = cert_value::table(&mut d);
+    cert_value::put_text(&mut d,t,b"kind",b"autoregressive");
+    heads(&mut d,t,b"initial",&r.decoder,16,n);
+    heads(&mut d,t,b"transition",&r.decoder,128,n+channels+1);
+    let list = cert_value::put_array(&mut d,t,b"transition_inputs");
+    cert_value::push_text(&mut d,list,b"context");
+    cert_value::push_text(&mut d,list,b"previous_row");
+    cert_value::push_text(&mut d,list,b"index");
+    if r.kind == BYTE {
+        cert_value::put_integer(&mut d,t,b"limit",255);
+        let length = head(&mut d,&r.decoder,2,n);
+        cert_value::member(&mut d,t,b"length",length);
+    } else {
+        let open = cert_value::null(&mut d);
+        cert_value::member(&mut d,t,b"limit",open);
+        cert_value::put_text(&mut d,t,b"index",b"low-byte");
+    }
+    cert_value::set(&mut d,params,b"decoder",t);
+    let mut form = copy(b"sequence");
+    if r.kind == COUNT {
+        cert_text::reset(&mut form,b"stream");
+        put_count(&mut d,params,&r.rule);
+    } else if r.kind == STOP {
+        cert_text::reset(&mut form,b"stop");
+        let stop = lgra_stop::record(&mut d,&r.rule,&r.limit);
+        cert_value::member(&mut d,params,b"stop",stop);
+    } else if r.kind == LEARNED {
+        if r.symbolic { cert_text::reset(&mut form,b"generalize"); } else { cert_text::reset(&mut form,b"function"); }
+        let learned = lgra_program::record(&mut d,&r.rule,&r.limit,n,channels);
+        if r.symbolic { cert_value::put_flag(&mut d,learned,b"symbolic",program::is_symbolic(&r.rule)); }
+        cert_value::member(&mut d,params,b"function",learned);
+    } else if r.kind == FUNCTION {
+        cert_text::reset(&mut form,b"predicate");
+        put_custom(&mut d,params,&r);
+    } else if r.kind == PREDICATE {
+        cert_text::reset(&mut form,b"predicate");
+        let tree = lgra_decision::record(&mut d,&r.rule,&r.limit);
+        cert_value::member(&mut d,params,b"predicate",tree);
+    }
+    let length = cert_value::string(&mut d,&form);
+    cert_value::set(&mut d,params,b"output_length",length);
+}
+
+/// The number of rows of a graph for a count rule.
+pub fn graph_count(code: &mut Vec<u8>, p: &[u8], rows: Rows, rule: &[u64], nodes: &List, src: &[u8], steps: &[u8]) -> Vec<u8>
+    uses alloc
+{
+    lgra_stream::graph_count(&mut code,&p,rows,&rule,&nodes,&src,&steps)
+}

@@ -1,0 +1,146 @@
+// Search is the public entry. The reported winner is rescored against
+// independently generated teacher values, including when a budget fails.
+use options::Config;
+use models::Node;
+use models::Term;
+use search::Candidate;
+
+fn best(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], labels: &[BigInt],
+        config: &Config) -> Option<Candidate> uses alloc {
+    let mut found: Vec<Candidate> = vec_new();
+    let mut missing: Vec<usize> = vec_new();
+    search::run(&mut nodes,&mut terms,&rows,1,&labels,&config,&mut found,&mut missing)?;
+    if found.len() == 0 { return None; }
+    let winner = found[0];
+    let score = winner.score;
+    let mut worst = 0BigInt;
+    for i in 0usize..labels.len() {
+        let y = models::predict(&nodes,&terms,winner.root,&rows[i..i+1])?;
+        let error = domain::abs(y-labels[i]);
+        if error > worst { worst = error; }
+    }
+    assert worst == score.max_error;
+    Some(winner)
+}
+
+fn noise() -> Option<()> uses alloc {
+    let slope = (1BigInt << 400)+3;
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows,60) && vec_try_reserve(&mut labels,60);
+    for i in 0usize..60 {
+        let x = (1BigInt << 100)+((i*i) as BigInt);
+        let delta = if i%2 == 0 { 7BigInt } else { -7BigInt };
+        vec_push(&mut rows,x);
+        vec_push(&mut labels,slope*x+delta);
+    }
+    let mut config = options::defaults();
+    config.family = options::AFFINE;
+    config.max_error = 7;
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let winner = best(&mut nodes,&mut terms,&rows,&labels,&config)?;
+    let score = winner.score;
+    let leaf = nodes[winner.root];
+    assert winner.family == options::AFFINE && score.max_error == 7;
+    assert leaf.leaf && leaf.end == leaf.start+1;
+    let term = terms[leaf.start];
+    assert term.coefficient == slope && term.power == 1;
+    config.max_error = 5;
+    let missed = best(&mut nodes,&mut terms,&rows,&labels,&config)?;
+    let actual = missed.score;
+    assert actual.max_error >= 7 && actual.max_error <= 8;
+    Some(())
+}
+
+fn shortening() -> Option<()> uses alloc {
+    let mut rows: Vec<BigInt> = vec_new();
+    let mut labels: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut rows,40) && vec_try_reserve(&mut labels,40);
+    for i in 0usize..40 {
+        let x = (i*1000) as BigInt;
+        vec_push(&mut rows,x);
+        vec_push(&mut labels,x*((1BigInt << 300)+1)+(1BigInt << 600)+1);
+    }
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut config = options::defaults();
+    let tight = best(&mut nodes,&mut terms,&rows,&labels,&config)?;
+    config.max_error = 1BigInt << 20;
+    let loose = best(&mut nodes,&mut terms,&rows,&labels,&config)?;
+    let score = loose.score;
+    assert score.max_error <= config.max_error && loose.size < tight.size;
+    config.accurate = true;
+    let precise = best(&mut nodes,&mut terms,&rows,&labels,&config)?;
+    let exact = precise.score;
+    assert exact.max_error == 0;
+    Some(())
+}
+
+#[test]
+fn noise_leaves_the_smallest_reachable_error_and_short_constants() uses alloc {
+    assert noise() == Some(());
+    assert shortening() == Some(());
+}
+
+fn refused(rows: &[BigInt], d: usize, labels: &[BigInt], config: &Config, why: usize) uses alloc {
+    let mut found: Vec<Candidate> = vec_new();
+    let mut missing: Vec<usize> = vec_new();
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    assert options::check(&rows,d,&labels,&config) == why;
+    assert search::run(&mut nodes,&mut terms,&rows,d,&labels,&config,&mut found,&mut missing) == None;
+    assert found.len() == 0 && missing.len() == 0 && nodes.len() == 0 && terms.len() == 0;
+}
+
+#[test]
+fn a_quadratic_needs_one_more_observation_than_coefficients() uses alloc {
+    let mut config = options::defaults();
+    config.family = options::POLYNOMIAL;
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let mut found: Vec<Candidate> = vec_new();
+    let mut missing: Vec<usize> = vec_new();
+    let few: [BigInt;3] = [0,1,2];
+    let squares: [BigInt;3] = [0,1,4];
+    assert search::run(&mut nodes,&mut terms,&few,1,&squares,&config,&mut found,&mut missing) == Some(());
+    assert found.len() == 0;
+    let rows: [BigInt;4] = [0,1,2,3];
+    let labels: [BigInt;4] = [0,1,4,9];
+    assert search::run(&mut nodes,&mut terms,&rows,1,&labels,&config,&mut found,&mut missing) == Some(());
+    assert found.len() == 1;
+    let winner = found[0];
+    let score = winner.score;
+    assert score.exact == 4 && winner.family == options::POLYNOMIAL;
+    let fresh: [BigInt;1] = [-7];
+    assert models::predict(&nodes,&terms,winner.root,&fresh) == Some(49BigInt);
+}
+
+#[test]
+fn malformed_observations_are_errors() uses alloc {
+    let mut config = options::defaults();
+    let empty: Vec<BigInt> = vec_new();
+    let one: [BigInt;1] = [1];
+    let two: [BigInt;2] = [1,2];
+    let ragged: [BigInt;3] = [1,1,2];
+    let six: [BigInt;1] = [6];
+    refused(&empty,0,&empty,&config,options::SHAPE);
+    refused(&empty,0,&one,&config,options::WIDTH);
+    refused(&one,1,&empty,&config,options::SHAPE);
+    refused(&ragged,1,&two,&config,options::SHAPE);
+    refused(&ragged,2,&two,&config,options::WIDTH);
+    refused(&one,17,&one,&config,options::WIDTH);
+    config.max_error = -1;
+    refused(&one,1,&one,&config,options::NEGATIVE);
+    config.max_error = 0;
+    let narrow = domain::Axis { lo: 0, hi: 5, lower: false, upper: true };
+    config.range = narrow;
+    refused(&one,1,&six,&config,options::RANGE);
+    config.family = 6;
+    refused(&one,1,&one,&config,options::FAMILY);
+    config.family = options::TABLE;
+    let mut many: Vec<BigInt> = vec_new();
+    assert vec_try_reserve(&mut many,65);
+    for i in 0usize..65 { vec_push(&mut many,1); }
+    refused(&many,1,&many,&config,options::TOO_LARGE);
+}

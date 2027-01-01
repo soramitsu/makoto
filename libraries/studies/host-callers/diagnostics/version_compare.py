@@ -13,7 +13,8 @@ else:
     from signature import compact
     from wire_compare import Buffer, Word, compile_library
 from libraries import checkout
-from libraries.studies.qualification import isolated_env, qualify_export, reject_zero_weights, require
+from libraries.studies.qualification import (isolated_env, private_compiler, qualify_export,
+                                             reject_zero_weights, require)
 from report import inventory
 
 LIBRARIES = Path(checkout.__file__).resolve().parent
@@ -184,7 +185,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
     parser.add_argument("--prior", type=Path, help="unmodified iroha_version package")
-    parser.add_argument("--makotoc", type=Path, default=LIBRARIES.parent / "target/release/makotoc")
+    parser.add_argument("--makotoc", type=Path, default=LIBRARIES.parent / "target/makoto/bin/makotoc")
     parser.add_argument("--kamotsu", type=Path, help="also qualify the isolated version library")
     parser.add_argument("--sanitize", action="store_true", help="include native, ASan and TSan tests")
     args = parser.parse_args()
@@ -208,9 +209,7 @@ def main():
         if args.kamotsu:
             # Keep the comparison entry points out of the actual library and its receipt.
             package = prepare(trial, work / "release")
-            tool = work / "kamotsu"
-            shutil.copy2(args.kamotsu, tool)
-            tool.chmod(0o555)
+            tool = private_compiler(args.kamotsu, work)
             env = isolated_env(package.parent)
             qualify_export(tool, package, env, goals=3128, cases=226, profile="makoto-linear/4",
                            capabilities=[], native=args.sanitize, sanitize=args.sanitize)

@@ -3,8 +3,8 @@ import audit.NativeProof.RecordCallSource
 namespace NativeProof.RecordCall
 
 /-- A missing result suppresses the congruence entirely, including guards
-previously collected for this pair of calls. The Rust walk implements this
-by clearing the vector before breaking out of its loop. -/
+previously collected for this pair of calls. The walk in `np_records.mkt`
+marks the pair as unusable before breaking out of its loop. -/
 def differences [DecidableEq T] (small : T → Bool) (fuel : Nat) :
     List (T × T) → Option (List (T × T))
   | [] => some []

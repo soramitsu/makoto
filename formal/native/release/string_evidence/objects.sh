@@ -27,8 +27,8 @@ archive_support() (
     local module source_hash object_hash source setup rel stamp
     jq -er 'to_entries[] | [.key,.value.source_sha256,.value.object_sha256] | @tsv' "$work/objects" >"$work/support"
     while IFS=$'\t' read -r module source_hash object_hash; do
-        [[ $module =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]]
-        [[ $source_hash =~ ^[a-f0-9]{64}$ && $object_hash =~ ^[a-f0-9]{64}$ ]]
+        [[ $module =~ ^[A-Za-z_][A-Za-z_0-9]*(\.[A-Za-z_][A-Za-z_0-9]*)*$ ]] || return 1
+        [[ $source_hash =~ ^[a-f0-9]{64}$ && $object_hash =~ ^[a-f0-9]{64}$ ]] || return 1
         rel=${module//.//}
         source=$formal/$rel.lean
         [[ -f $source ]] || continue
@@ -68,7 +68,7 @@ archive_stale() (
     local overlay=$work/overlay
     mkdir -p "$overlay"
     set -- "$dir"/*.olean
-    (( $# >= 2 ))
+    (( $# >= 2 )) || return 1
     first=$1
     second=$2
     name=${first##*/}

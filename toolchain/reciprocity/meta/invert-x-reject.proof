@@ -1,0 +1,89 @@
+; The marker selects Some(false) immediately after the two head calls.
+; Equal handles and the three recursive kinds are outside this path.
+(def XzKinds (-> RwAddr MsWord MsWord CxCmd)
+  (fn word RwAddr k MsWord l MsWord
+    (CxIf (McWordEq k l)
+      (CxIf (McWordEq k (word UxPi)) CxNone
+        (CxIf (McWordEq k (word UxLam)) CxNone
+          (CxIf (McWordEq k (word UxApp)) CxNone (CxSome McZero))))
+      (CxSome McZero))))
+(def XzReason (-> RwAddr MsWord MsWord Prop)
+  (fn word RwAddr k MsWord l MsWord
+    (Or (Not (McWordEq k l))
+      (And (McWordEq k l)
+        (And (Not (McWordEq k (word Pk8)))
+          (And (Not (McWordEq k (word Pk9))) (Not (McWordEq k (word Pk10)))))))))
+(thm XzDecide
+  (Pi word RwAddr k MsWord l MsWord h RwAddr b BiI ok CxEnd
+    (-> (CxOk (XzKinds word k l) h b ok) (And (XzReason word k l) (ok h b McZero))))
+  (fn word RwAddr k MsWord l MsWord h RwAddr b BiI ok CxEnd
+      run (CxOk (XzKinds word k l) h b ok)
+    (let same (McWordEq k l)
+    (let tag (fn i BiI (McWordEq k (word i)))
+    (let pi (Not (tag Pk8)) (let lam (Not (tag Pk9)) (let app (Not (tag Pk10))
+    (let other (And same (And pi (And lam app)))
+    (let ret (CxSome McZero)
+    (let last (CxIf (tag Pk10) CxNone ret)
+    (let next (CxIf (tag Pk9) CxNone last)
+    (let first (CxIf (tag Pk8) CxNone next)
+    (let good (fn c CxCmd (CxOk c h b ok))
+    (let goal (And (XzReason word k l) (ok h b McZero))
+    (let finish (pair (XzReason word k l) (ok h b McZero))
+      (CxCase same first ret h b ok run goal
+        (fn eq same check (good first)
+          (CxBypass (tag Pk8) next h b ok check goal
+            (fn noPi pi checkLam (good next)
+              (CxBypass (tag Pk9) last h b ok checkLam goal
+                (fn noLam lam checkApp (good last)
+                  (CxBypass (tag Pk10) ret h b ok checkApp goal
+                    (fn noApp app
+                      (finish (inr (Not same) other
+                        (pair same (And pi (And lam app)) eq
+                          (pair pi (And lam app) noPi (pair lam app noLam noApp))))))))))))
+        (fn diff (Not same) (finish (inl (Not same) other diff)))))))))))))))))))
+
+; The address map, both tag loads and the final return all use the
+; heap and budget returned by the second call.
+(def XzTags (-> RwAddr JwIndex JzAddr JzSize MsWord MsWord CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize x MsWord y MsWord H RwAddr
+    (CxGet (addr H) (len H) (idx x) (fn k MsWord
+      (CxGet (addr H) (len H) (idx y) (XzKinds word k))) H)))
+(def XzReject (-> RwAddr JwIndex JzAddr JzSize JzCall MsWord MsWord CxCmd)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize head JzCall a MsWord v MsWord
+    (JzBind (JzSend (head a TxFirst)) (fn x MsWord
+      (JzBind (JzSend (head v TxSecond)) (fn y MsWord
+        (CxIf (McWordEq x y) CxNone (XzTags word idx addr len x y))))))))
+(thm XzRejectRead
+  (Pi word RwAddr idx JwIndex addr JzAddr len JzSize head JzCall a MsWord v MsWord h RwAddr b BiI ok CxEnd
+    (-> (CxOk (XzReject word idx addr len head a v) h b ok)
+        (Pi R Prop (-> (Pi U RwAddr j BiI x MsWord H RwAddr m BiI y MsWord
+          (let F (FbAt (addr H) H)
+            (-> (head a BiZ h b U j x) (head v BiZ U j H m y)
+                (Not (McWordEq x y)) (BiLt (idx x) (len H)) (BiLt (idx y) (len H))
+                (XzReason word (F (idx x)) (F (idx y))) (ok H m McZero) R))) R))))
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize head JzCall a MsWord v MsWord h RwAddr b BiI ok CxEnd
+      run (CxOk (XzReject word idx addr len head a v) h b ok)
+    (let tags (XzTags word idx addr len)
+    (let test (fn x MsWord y MsWord (CxIf (McWordEq x y) CxNone (tags x y)))
+    (let second (fn x MsWord (JzBind (JzSend (head v BiZ)) (test x)))
+    (fn R Prop give (Pi U RwAddr j BiI x MsWord H RwAddr m BiI y MsWord
+          (let F (FbAt (addr H) H)
+            (-> (head a BiZ h b U j x) (head v BiZ U j H m y)
+                (Not (McWordEq x y)) (BiLt (idx x) (len H)) (BiLt (idx y) (len H))
+                (XzReason word (F (idx x)) (F (idx y))) (ok H m McZero) R)))
+      (run R
+        (fn U RwAddr j BiI x MsWord left (head a BiZ h b U j x) next (CxOk (second x) U j ok)
+          (next R
+            (fn H RwAddr m BiI y MsWord right (head v BiZ U j H m y) guard (CxOk (test x y) H m ok)
+              (let ptr (addr H) (let size (len H) (let F (FbAt ptr H)
+              (let i (idx x) (let r (idx y) (let k (F i) (let l (F r)
+              (let read (fn z MsWord (CxGet ptr size r (XzKinds word z)))
+              (let good (fn c CxCmd (CxOk c H m ok))
+                (CxBypass (McWordEq x y) (tags x y) H m ok guard R
+                  (fn diff (Not (McWordEq x y)) load (good (tags x y))
+                    (CxRead ptr size i read H m ok load R
+                      (fn bound (BiLt i size) more (good (read k))
+                        (CxRead ptr size r (XzKinds word k) H m ok more R
+                          (fn other (BiLt r size) check (good (XzKinds word k l))
+                            (XzDecide word k l H m ok check R
+                              (give U j x H m y left right diff bound other)))))))))))))))))))))))))))

@@ -1,0 +1,81 @@
+// The last one or two exits before the match, repeated inside its arms before
+// all their work.
+//
+// Interface
+//   propose(r)     only when every statement before the match is an exit and
+//                  the match looks at a plain field or variable. A call there
+//                  would run before the exits
+use lref_rules::AFTER_TEST;
+use lref_rules::BEFORE_TEST;
+use lref_rules::IN_BRANCHES;
+use lref_rules::Rules;
+use lref_rules::add;
+use lref_rules::arms;
+use lref_rules::at;
+use lref_rules::def;
+use lref_rules::exit;
+use lref_rules::finish;
+use lref_rules::lines;
+use lref_rules::statement;
+use lref_rules::text;
+
+fn layout(r: &mut Rules, keep: usize, count: usize) uses alloc {
+    lines(&mut r,b"front",0,keep);
+    arms(&mut r,b"joined",b"",b"",b"{checks}",b"{checks}",false);
+    for i in 0usize..count {
+        r.w.at = i;
+        add(&mut r,b"arm-guard-join",b"{front}let {binding} = {joined};\n{tail@}");
+        if i == 0 {
+            arms(&mut r,b"forked",b"{tail0}",b"{tail0}",b"{checks}",b"{checks}",false);
+            add(&mut r,b"arm-guard-split",b"{front}{forked}\n");
+            continue;
+        }
+        arms(&mut r,b"forked",b"{tail@}",b"{tail0}",b"{checks}",b"{checks}",false);
+        add(&mut r,b"arm-guard-split",b"{front}{forked}\n");
+        arms(&mut r,b"forked",b"{tail0}",b"{tail@}",b"{checks}",b"{checks}",false);
+        add(&mut r,b"arm-guard-split",b"{front}{forked}\n");
+    }
+}
+
+// Two exits as one condition for the cold path. The first condition has a
+// name, so no path runs it twice.
+fn fused(r: &mut Rules, first: usize, second: usize) uses alloc {
+    let a = at(&r,first,syn_ast::IF_COND);
+    text(&mut r,b"first",a);
+    let z = at(&r,second,syn_ast::IF_COND);
+    text(&mut r,b"second",z);
+    let a_then = at(&r,first,syn_ast::IF_THEN);
+    lref_rules::inner(&mut r,b"first_hit",a_then);
+    let z_then = at(&r,second,syn_ast::IF_THEN);
+    lref_rules::inner(&mut r,b"second_hit",z_then);
+    def(&mut r,b"cold",b"if learn_stop {#first_hit}\n{second_hit}");
+    def(&mut r,b"checks",b"let learn_stop = {first};\nif learn_stop || ({second}) {#cold}\n");
+}
+
+pub fn propose(r: &mut Rules) uses alloc {
+    if !lref_rules::open(&mut r,true) || !lref_rules::only_exits(&r) { return; }
+    if !lref_rules::is_plain(&r,at(&r,r.matching,syn_ast::MATCH_VALUE)) { return; }
+    let call = r.total-3;
+    lref_rules::rest(&mut r,b"tail0",call);
+    def(&mut r,b"tail0",b"{read}{tail0}");
+    finish(&mut r,b"tail1",IN_BRANCHES,b"{cond}",b"{yes}",b"{no}");
+    def(&mut r,b"tail1",b"{read}{call}{tail1}");
+    finish(&mut r,b"tail2",AFTER_TEST,b"{cond}",b"{yes}",b"{no}");
+    def(&mut r,b"tail2",b"{read}{call}{tail2}");
+    let mut count = 3usize;
+    if lref_payload::snapshot(&mut r) {
+        finish(&mut r,b"tail3",BEFORE_TEST,b"{guard}",b"{yes}",b"{no}");
+        def(&mut r,b"tail3",b"{read}{snapshot}{call}{tail3}");
+        count = 4;
+    }
+    let n = r.base;
+    lines(&mut r,b"checks",n-1,n);
+    layout(&mut r,n-1,count);
+    if n < 2 { return; }
+    lines(&mut r,b"checks",n-2,n);
+    layout(&mut r,n-2,count);
+    let first = exit(&r,statement(&r,n-2));
+    let second = exit(&r,statement(&r,n-1));
+    fused(&mut r,first,second);
+    layout(&mut r,n-2,count);
+}

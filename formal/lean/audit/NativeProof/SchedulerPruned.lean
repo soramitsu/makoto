@@ -43,8 +43,9 @@ theorem run_agrees (g : Graph) (h : Hints) (width fuel : Nat) (s : State) (bs : 
             apply ih ⟨ctl,v⟩
             simpa [run,cursors,command,next] using ok
 
-/-- Zero cannot be consumed because the first split index is one. Ordinary
-Rust rejects it in the final unused-selection test. -/
+/-- Zero cannot be consumed because the first split index is one. The
+expansion leaves it unused, and a selection with an unused position is
+refused. -/
 def ordered (cs : List Nat) : Bool :=
   decide (cs.length ≤ SchedulerSource.maxBranches ∧ cs.Pairwise (· < ·) ∧ 0 ∉ cs)
 

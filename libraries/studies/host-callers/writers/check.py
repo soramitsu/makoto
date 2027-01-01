@@ -2,7 +2,6 @@
 import argparse
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 LIBRARIES = HERE.parents[2]
 sys.path.insert(0, str(LIBRARIES.parent))
 from libraries import checkout
-from libraries.studies.qualification import isolated_env
+from libraries.studies.qualification import isolated_env, private_compiler
 
 FILES = {
     "payload": ("norito", "fits scalar_width put_le write_word",
@@ -99,15 +98,13 @@ example prior_write_bare(Quantity { magnitude: [0u8; 64], scale: 29 }, [7u8; 75]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--makotoc", type=Path, default=LIBRARIES.parent / "target/release/makotoc")
+    parser.add_argument("--makotoc", type=Path, default=LIBRARIES.parent / "target/makoto/bin/makotoc")
     args = parser.parse_args()
     pins = checkout.load_export_sources(LIBRARIES)
     patches = checkout.release_patches(LIBRARIES, pins) | checkout.release_patches(HERE.parent, pins)
     with tempfile.TemporaryDirectory(prefix="makoto-writers-") as tmp:
         work = Path(tmp).resolve()
-        compiler = work / "makotoc"
-        shutil.copy2(args.makotoc, compiler)
-        compiler.chmod(0o555)
+        compiler = private_compiler(args.makotoc, work)
         trial = work / "trial"
         trial.mkdir()
         for name in ("iroha_primitives", "norito", "num_bigint"):

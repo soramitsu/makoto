@@ -36,8 +36,7 @@ an induction hypothesis or the proof obligations.
 ## Reproduce
 
 Use Bash and jq with the pinned Lean 4.30.0 and matching
-`leanchecker`. Use a frozen tree with the locked offline Rust
-dependencies and a matching immutable release compiler. From its root run
+`leanchecker`. Use a frozen tree and a matching immutable compiler. From its root run
 
 ```sh
 bash formal/lean/audit/S1/core_vc.sh --rec --release --jobs 2 \

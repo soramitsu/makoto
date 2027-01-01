@@ -1,0 +1,70 @@
+; Start from one initialized heap with its two vector observations.
+(def ZkBoot (-> RwKey RwAddr CxView BiI BiI BiI PdUnary RwAddr Prop)
+  (fn key RwKey word RwAddr view CxView max BiI slot BiI L BiI ptr PdUnary origin RwAddr
+    (Pi R Prop (-> (Pi bc BiI bn BiI B ByteStream dc BiI dn BiI D ByteStream
+      (-> (IaInit L max bc bn B dc dn D)
+          (Pi j BiI (-> (BiLt j bn) (McWordEq (origin (ptr j)) (word (B j)))))
+          (IaLayout word (view origin) dn) (IaKey key word D (view origin))
+          (McLive (view origin) McZero) (McWordEq (origin slot) McZero) R)) R))))
+
+; Carry both the generating derivation and the requested history
+; predicate. This recovers each reached input at its use site.
+(thm ZkHistory
+  (Pi key RwKey word RwAddr idx JwIndex addr JzAddr len JzSize view CxView max BiI pick CxMux
+      slot BiI bare KzNode origin RwAddr L BiI ptr PdUnary H RwAddr
+    (let reach (ZkReach key word idx addr len view max pick slot bare origin)
+    (let node (ZkCall key word view reach slot bare)
+      (-> (ZkBoot key word view max slot L ptr origin) (reach H)
+          (ZiTrace key word idx addr len view reach max pick slot L ptr node H)))))
+  (fn key RwKey word RwAddr idx JwIndex addr JzAddr len JzSize view CxView max BiI pick CxMux
+      slot BiI bare KzNode origin RwAddr L BiI ptr PdUnary H RwAddr
+    (let reach (ZkReach key word idx addr len view max pick slot bare origin)
+    (let node (ZkCall key word view reach slot bare)
+    (fn boot (ZkBoot key word view max slot L ptr origin) made (reach H)
+        P JzSafe init (ZcStart key word view max slot L ptr P)
+        change (ZfChange view reach idx addr len max pick P)
+        incr (ZbIncr reach word idx max pick slot P)
+        issue (ZiIssued key word view reach slot node P)
+      (let both (fn U RwAddr (And (reach U) (P U)))
+        (right (reach H) (P H)
+          (made both
+            (pair (reach origin) (P origin) (ZkInitial key word idx addr len view max pick slot bare origin)
+              (boot (P origin) (init origin)))
+            (fn t MsWord v MsWord h RwAddr b BiI G RwAddr c BiI w MsWord
+                any (ZkAny h) seen (KzSeen view h t) value (McLive (view h) v)
+                edit (Or (CxOk (HmWrite pick (addr h) (len h) max (idx t) v) h b (CxExit G c w))
+                      (Or (CxOk (CpTail pick idx (addr h) (len h) max (idx t) v) h b (CxExit G c w))
+                          (And (BiLt (FsSix (idx t)) (len h))
+                               (CxExit G c w (CxPut pick h (addr h (FsSix (idx t))) v) b v))))
+                before (both h)
+              (before (both G)
+                (fn ready (reach h) prior (P h)
+                  (pair (reach G) (P G)
+                    (ZkChange key word idx addr len view max pick slot bare origin
+                      t v h b G c w any seen value edit ready)
+                    (change t v h b G c w ready seen value edit prior)))))
+            (fn h RwAddr b BiI H RwAddr c BiI v MsWord
+                any (ZkAny h) run (CxOk (ZbPrefix word idx max pick slot h) h b (CxExit H c v))
+                before (both h)
+              (before (both H)
+                (fn ready (reach h) prior (P h)
+                  (pair (reach H) (P H)
+                    (ZkIncr key word idx addr len view max pick slot bare origin
+                      h b H c v any run ready)
+                    (incr h b H c v ready run prior)))))
+            (fn h RwAddr G RwAddr i BiI x MsWord y MsWord b BiI c BiI v MsWord
+                any (ZkAny h) syntax (McSyntax (key (word i) x y McZero))
+                old (McOlder (view h) (key (word i) x y McZero))
+                input (ZbInputs view word slot h (word i) x y)
+                call (bare (word i) x y h b G c v) before (both h)
+              (before (both G)
+                (fn ready (reach h) prior (P h)
+                  (pair (reach G) (P G)
+                    (ZkIssue key word idx addr len view max pick slot bare origin
+                      h G i x y b c v any syntax old input call ready)
+                    (issue h G i x y b c v ready syntax old input
+                        (fn R Prop use (-> (reach h) (McSyntax (key (word i) x y McZero))
+                             (McOlder (view h) (key (word i) x y McZero))
+                             (ZbInputs view word slot h (word i) x y)
+                             (bare (word i) x y h b G c v) R)
+                          (use ready syntax old input call)) prior)))))))))))))

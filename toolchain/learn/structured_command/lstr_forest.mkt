@@ -1,0 +1,217 @@
+// Trees from --inputs as values of the interpreter and as postorder rows for
+// the learners.
+//
+// Interface
+//   record(p, fid, steps) -> u64          the record of a function with one
+//        shared tree, then a step count if `steps`. NONE for others
+//   tree(p, fid, id, steps, args, prefix) -> Tree
+//   has_steps(p, fid)                     whether a vector function ends with
+//        a usize argument by value
+//   start(t) -> Forest
+//   add(h, t, id, d, item, f, inner, problem) -> V
+//        one tree. `inner` also keeps the value of each subtree and counts
+//        their nodes
+//
+// A row has the fields that are no links, as the bits of i64, then the row
+// number of each child or u64::MAX.
+use cert_text::List;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use cert_value::Doc;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_heap::Heap;
+use int_heap::V;
+use lstr_tree::Tree;
+
+pub const NONE: u64 = 18446744073709551615;
+const NODES: usize = 8192;
+const VISITS: usize = 131072;
+const LEVELS: usize = 130;
+
+pub struct Forest {
+    pub fields: usize, pub links: usize,
+    pub rows: Vec<u64>,
+    // Two cells for each subtree, borrowed from the whole trees.
+    pub inner: Vec<u64>,
+    pub roots: Vec<usize>,
+    visits: usize, seen: usize, full: bool
+}
+
+fn function(p: &Image, fid: usize) -> u64 { item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),fid) }
+
+fn local_type(p: &Image, f: u64, param: u64) -> u64 {
+    get(&p,item(&p,get(&p,f,core_ids::FUNC_LOCALS),get(&p,param,core_ids::PARAM_LOCAL) as usize),core_ids::LOCALDECL_TY)
+}
+
+pub fn has_steps(p: &Image, fid: usize) -> bool {
+    let f = function(&p,fid);
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    let n = len(&p,params);
+    if n == 0 { return false; }
+    let last = item(&p,params,n-1);
+    let rows = lstr_rows::read(&p,get(&p,f,core_ids::FUNC_RET));
+    get(&p,last,core_ids::PARAM_MODE) == core_ids::PARAMMODE_VALUE && core_types::is_int(&p,local_type(&p,f,last),core_ids::INTTY_USIZE)
+        && rows.width != 0
+}
+
+fn is_link(p: &Image, id: u64, ty: u64) -> bool {
+    if tag(&p,ty) != core_ids::TY_OPTION { return false; }
+    let boxed = core_types::ty_child(&p,ty);
+    if tag(&p,boxed) != core_ids::TY_BOX { return false; }
+    let inner = core_types::ty_child(&p,boxed);
+    tag(&p,inner) == core_ids::TY_STRUCT && payload(&p,inner) == id
+}
+
+pub fn record(p: &Image, fid: usize, steps: bool) -> u64 {
+    let f = function(&p,fid);
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    if len(&p,params) != (if steps { 2usize } else { 1usize }) { return NONE; }
+    let one = item(&p,params,0);
+    let ty = local_type(&p,f,one);
+    if get(&p,one,core_ids::PARAM_MODE) != core_ids::PARAMMODE_REF || tag(&p,ty) != core_ids::TY_STRUCT { return NONE; }
+    let id = payload(&p,ty);
+    if tag(&p,core_types::type_def(&p,id)) != core_ids::TYPEDEF_STRUCT { return NONE; }
+    let fields = int_types::struct_fields(&p,id);
+    let mut count = 0usize;
+    for i in 0usize..len(&p,fields) { if is_link(&p,id,int_types::field_type(&p,fields,i)) { count += 1; } }
+    if count == 1 || count == 2 { id } else { NONE }
+}
+
+fn kind(p: &Image, ty: u64) -> u64 {
+    if tag(&p,ty) == core_ids::TY_BOOL { return leval_types::BOOL; }
+    if tag(&p,ty) == core_ids::TY_INT { return payload(&p,ty); }
+    leval_types::NONE
+}
+
+pub fn tree(p: &Image, fid: usize, id: u64, steps: bool, args: &List, prefix: &[u8]) -> Tree uses alloc {
+    let first = entry(&args,0);
+    let free = cert_text::copy(&prefix);
+    let mut t = Tree { arg: first, steps: vec_new(), prefix: free, record: vec_new(), fields: cert_text::list(), types: vec_new(), links: vec_new() };
+    if steps { let last = entry(&args,1); put(&mut t.steps,&last); }
+    core_types::put_text(&p,get(&p,core_types::type_name(&p,id),core_ids::QNAME_NAME),&mut t.record);
+    let fields = int_types::struct_fields(&p,id);
+    for i in 0usize..len(&p,fields) {
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_text(&p,get(&p,item(&p,fields,i),core_ids::FIELDDEF_NAME),&mut name);
+        cert_text::push(&mut t.fields,&name);
+        let ty = int_types::field_type(&p,fields,i);
+        core_types::append(&mut t.types,kind(&p,ty));
+        if is_link(&p,id,ty) { core_types::append_index(&mut t.links,i); }
+    }
+    t
+}
+
+pub fn start(t: &Tree) -> Forest uses alloc {
+    let links = t.links.len();
+    Forest { fields: t.types.len()-links, links: links, rows: vec_new(), inner: vec_new(), roots: vec_new(), visits: 0, seen: 0, full: false }
+}
+
+pub fn count(f: &Forest) -> usize { f.rows.len()/(f.fields+f.links) }
+
+#[derive(Copy)]
+struct Node { good: bool, v: V, index: u64 }
+
+fn bad() -> Node { Node { good: false, v: V { t: 0, d: 0 }, index: 0 } }
+
+fn wrong(problem: &mut Vec<u8>, template: &[u8], a: &[u8], b: &[u8]) -> Node uses alloc {
+    let words = fill(&template,&a,&b,b"");
+    put(&mut problem,&words);
+    bad()
+}
+
+// A field that is no link.
+fn plain(h: &mut Heap, d: &Doc, at: usize, ty: u64, name: &[u8], problem: &mut Vec<u8>) -> Node uses alloc {
+    let k = cert_value::kind(&d,at);
+    if ty == leval_types::BOOL || ty == leval_types::NONE {
+        if k != cert_value::BOOL { return wrong(&mut problem,b"expected bool for field {}",&name,b""); }
+        let yes = cert_value::is_true(&d,at);
+        return Node { good: true, v: int_heap::boolean(yes), index: if yes { 1u64 } else { 0u64 } };
+    }
+    let n = if k == cert_value::INTEGER { cert_value::value(&d,at) } else { 0i64 };
+    let v = int_heap::integer(&mut h,ty,n as i128);
+    if k != cert_value::INTEGER || !int_heap::contains(&h,ty,v) {
+        let word = leval_types::name(ty);
+        return wrong(&mut problem,b"expected {} for field {}",&word,&name);
+    }
+    Node { good: true, v: v, index: n as% u64 }
+}
+
+fn node(h: &mut Heap, t: &Tree, id: u64, d: &Doc, at: usize, f: &mut Forest, inner: bool, problem: &mut Vec<u8>, left: usize) -> Node uses alloc
+    decreases left
+{
+    if left == 0 || f.seen >= NODES { return wrong(&mut problem,b"tree exceeds the 8192-node observation budget",b"",b""); }
+    if cert_value::kind(&d,at) != cert_value::TABLE { return wrong(&mut problem,b"expected a node object",b"",b""); }
+    let all = cert_value::last_members(&d,at);
+    let n = t.types.len();
+    if all.len() != n { return wrong(&mut problem,b"wrong number of node fields",b"",b""); }
+    f.seen += 1;
+    let begin = count(&f);
+    let b = int_heap::block(&mut h,2*n,n as u64);
+    // A block can still hold old cells.
+    for i in 0usize..n { int_heap::set(&mut h,b,i,V { t: 0, d: 0 }); }
+    let mut cells: Vec<u64> = vec_new();
+    let mut below = [NONE; 2];
+    let mut k = 0usize;
+    for i in 0usize..n {
+        let name = entry(&t.fields,i);
+        let one = lstr_json::member(&d,&all,&name);
+        if one == cert_value::NONE { return wrong(&mut problem,b"missing field {}",&name,b""); }
+        if !lstr_tree::is_link(&t,i) {
+            let value = plain(&mut h,&d,one,t.types[i],&name,&mut problem);
+            if !value.good { return value; }
+            int_heap::set(&mut h,b,i,value.v);
+            core_types::append(&mut cells,value.index);
+            continue;
+        }
+        let mut link = int_heap::plain(int_heap::NONE);
+        if cert_value::kind(&d,one) != cert_value::NULL {
+            let child = node(&mut h,&t,id,&d,one,&mut f,inner,&mut problem,left-1);
+            if !child.good { return child; }
+            let boxed = int_heap::wrap_one(&mut h,int_heap::BOXED,child.v);
+            link = int_heap::wrap_one(&mut h,int_heap::SOME,boxed);
+            below[k] = child.index;
+        }
+        int_heap::set(&mut h,b,i,link);
+        k += 1;
+    }
+    // The volume of all subtrees is bounded, not the depth that is learned.
+    let index = count(&f);
+    if inner { f.visits += index+1-begin; }
+    if index >= NODES || f.visits > VISITS { f.full = true; }
+    for i in 0usize..cells.len() { core_types::append(&mut f.rows,cells[i]); }
+    for i in 0usize..f.links { core_types::append(&mut f.rows,below[i]); }
+    let v = V { t: int_heap::STRUCT | (id << 32), d: b };
+    if inner {
+        core_types::append(&mut f.inner,v.t);
+        core_types::append(&mut f.inner,v.d);
+    }
+    Node { good: true, v: v, index: index as u64 }
+}
+
+pub fn add(h: &mut Heap, t: &Tree, id: u64, d: &Doc, at: usize, f: &mut Forest, inner: bool, problem: &mut Vec<u8>) -> V uses alloc {
+    f.seen = 0;
+    let mut why: Vec<u8> = vec_new();
+    let one = node(&mut h,&t,id,&d,at,&mut f,inner,&mut why,LEVELS);
+    if !one.good {
+        let mut row: Vec<u8> = vec_new();
+        cert_text::number(&mut row,f.roots.len() as u64);
+        let words = fill(b"tree row {}: {}",&row,&why,b"");
+        put(&mut problem,&words);
+        return one.v;
+    }
+    if f.full { put(&mut problem,b"fold training exceeds 8192 nodes or 131072 subtree visits"); }
+    core_types::append_index(&mut f.roots,one.index as usize);
+    one.v
+}
+
+// The number of nodes of one tree.
+pub fn size(f: &Forest, row: usize) -> usize {
+    if row == 0 { return f.roots[0]+1; }
+    f.roots[row]-f.roots[row-1]
+}

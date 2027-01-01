@@ -1,0 +1,485 @@
+// The Lean term of one executable body. A statement becomes a binding before
+// the term of what follows it. A branch gets the whole rest in each arm and
+// leaves it out after a jump. A loop becomes a step function of its own that
+// returns the complete state, or the final answer after a return. Nothing is
+// guessed about its result.
+//
+// Interface
+//   body(f, side, traced)       nothing is translated yet. With `traced` the
+//                               clock is the history of all calls
+//   entry(b, d) -> Option       the definition of the function `f` of the
+//                               document. None when it has something that
+//                               cannot be translated, or is too long
+//
+// `d` is canonical Core text. The loops are in the order of their
+// definitions, inner ones first.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::fill;
+use cert_text::number;
+use cert_text::put;
+use lean_layout::BREAK;
+use lean_layout::CONTINUE;
+use lean_layout::Jump;
+use lean_layout::Layout;
+use lean_layout::RETURN;
+use lean_terms::uint;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+
+pub const LIMIT: usize = 2000000;
+
+pub struct Body {
+    pub f: usize,
+    pub traced: bool,
+    side: Vec<u8>,
+    left: usize,
+    // For each loop its statement, its step, the proposed invariant and
+    // rank, and WIDE cells of lcmp_lean_hint.
+    pub loops: Vec<usize>,
+    pub steps: List,
+    pub invariants: List,
+    pub ranks: List,
+    pub hints: Vec<usize>,
+    // The functions that it calls and the constants that it lends, in order.
+    pub calls: Vec<usize>,
+    pub constants: Vec<usize>
+}
+
+pub fn body(f: usize, side: &[u8], traced: bool) -> Body uses alloc {
+    let name = copy(&side);
+    let one = cert_text::list();
+    let two = cert_text::list();
+    let three = cert_text::list();
+    Body { f: f, traced: traced, side: name, left: LIMIT, loops: vec_new(), steps: one, invariants: two, ranks: three, hints: vec_new(), calls: vec_new(), constants: vec_new() }
+}
+
+// The loop around a statement, if there is one.
+struct Around { inside: bool, layout: Layout }
+
+fn outside() -> Around uses alloc {
+    let captures: Vec<usize> = vec_new();
+    let carried: Vec<usize> = vec_new();
+    let jumps: Vec<Jump> = vec_new();
+    let layout = Layout { index: 0, captures: captures, carried: carried, jumps: jumps };
+    Around { inside: false, layout: layout }
+}
+
+fn include(set: &mut Vec<usize>, value: usize) uses alloc {
+    for i in 0usize..set.len() { if set[i] == value { return; } }
+    let grown = vec_try_reserve(&mut set,1);
+    assert grown;
+    vec_push(&mut set,value);
+    let mut i = set.len()-1;
+    while i > 0 && set[i-1] > value { set[i] = set[i-1]; i -= 1; }
+    set[i] = value;
+}
+
+fn spend(b: &mut Body, n: usize) -> bool {
+    if n > b.left { return false; }
+    b.left = b.left-n;
+    true
+}
+
+fn is_null(d: &[u8], at: usize) -> bool { at >= d.len() || is_value(&d,at,b"null") }
+
+// Parts between parentheses, or the only part.
+fn tuple(parts: &List) -> Vec<u8> uses alloc {
+    let n = cert_text::entries(&parts);
+    if n == 1 { return cert_text::entry(&parts,0); }
+    let mut out = copy(b"(");
+    for i in 0usize..n {
+        let one = cert_text::entry(&parts,i);
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,&one);
+    }
+    put(&mut out,b")");
+    out
+}
+
+fn named(kind: usize, depth: usize) -> Option<Vec<u8>> uses alloc { lean_layout::name(Jump { kind: kind, depth: depth }) }
+
+fn jump(a: &Around, kind: usize, depth: usize, answer: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !a.inside {
+        if kind != RETURN { return None; }
+        let out = fill(b"some {}",&answer,b"",b"");
+        return Some(out);
+    }
+    if kind == RETURN { let out = fill(b"some (.inr (.ret {}))",&answer,b"",b""); return Some(out); }
+    if kind == BREAK && depth == 0 { return lean_layout::finish(&a.layout); }
+    let state = lean_layout::state(&a.layout)?;
+    if depth == 0 { let out = fill(b"some (.inl {})",&state,b"",b""); return Some(out); }
+    let name = named(kind,depth)?;
+    let out = fill(b"some (.inr (.{} {}))",&name,&state,b"");
+    Some(out)
+}
+
+// ---- Calls --------------------------------------------------------------------------------------
+
+fn bound(out: &mut Vec<u8>, id: usize, value: &[u8]) uses alloc {
+    put(&mut out,b"let v");
+    number(&mut out,id as u64);
+    put(&mut out,b" := ");
+    put(&mut out,&value);
+    put(&mut out,b"; ");
+}
+
+fn argument(b: &mut Body, d: &[u8], locals: usize, arg: usize, mode: usize, writes: &mut Vec<usize>) -> Option<Vec<u8>> uses alloc {
+    let value = field(&d,arg,b"Value");
+    if value < d.len() && is_value(&d,mode,b"\"Value\"") { return lean_expr::operand(&d,value); }
+    let shared = field(&d,arg,b"Shared");
+    if shared < d.len() && is_value(&d,mode,b"\"Ref\"") { return lean_places::load(&d,locals,shared); }
+    let lent = field(&d,arg,b"Mut");
+    if lent < d.len() && is_value(&d,mode,b"\"RefMut\"") {
+        let grown = vec_try_reserve(&mut writes,1);
+        assert grown;
+        vec_push(&mut writes,lent);
+        return lean_places::load(&d,locals,lent);
+    }
+    let constant = field(&d,arg,b"Const");
+    if constant >= d.len() || !is_value(&d,mode,b"\"Ref\"") { return None; }
+    let i = uint(&d,constant)?;
+    include(&mut b.constants,i);
+    let mut out = copy(b"h.const");
+    number(&mut out,i as u64);
+    Some(out)
+}
+
+// Every argument is read before the call. Loans exclude each other and an
+// index is a value of its own, so the writes to fields of one variable can
+// follow one after another and keep the other fields.
+fn call(b: &mut Body, d: &[u8], locals: usize, node: usize) -> Option<Vec<u8>> uses alloc {
+    let id = uint(&d,field(&d,field(&d,node,b"callee"),b"Fn"))?;
+    include(&mut b.calls,id);
+    let f = item(&d,field(&d,0,b"fns"),id);
+    if f >= d.len() { return None; }
+    let params = std::json_value::array_offsets(&d,field(&d,f,b"params"))?;
+    let args = std::json_value::array_offsets(&d,field(&d,node,b"args"))?;
+    if params.len() != args.len() { return None; }
+    let mut inputs = cert_text::list();
+    let mut writes: Vec<usize> = vec_new();
+    for i in 0usize..args.len() {
+        let one = argument(&mut b,&d,locals,args[i],field(&d,params[i],b"mode"),&mut writes)?;
+        cert_text::push(&mut inputs,&one);
+    }
+    let given = tuple(&inputs);
+    let mut name: Vec<u8> = vec_new();
+    number(&mut name,id as u64);
+    let mut out: Vec<u8> = vec_new();
+    if b.traced {
+        // The history keeps every argument. A result that nobody uses can
+        // hide neither one more call nor another input.
+        let words = fill(b"let actual := {}; let reply := h.f{} tick.length actual; let tick := Event.call{} actual :: tick; ",&given,&name,&name);
+        put(&mut out,&words);
+    } else {
+        let words = fill(b"let reply := h.f{} tick {}; let tick := tick + 1; ",&name,&given,b"");
+        put(&mut out,&words);
+    }
+    for i in 0usize..writes.len() {
+        let post = lean_terms::projection(b"reply",i+1,writes.len()+1)?;
+        let root = lean_places::store(&d,locals,writes[i],&post)?;
+        let local = uint(&d,field(&d,writes[i],b"local"))?;
+        bound(&mut out,local,&root);
+    }
+    let dst = field(&d,node,b"dst");
+    if !is_null(&d,dst) {
+        let reply = lean_terms::projection(b"reply",0,writes.len()+1)?;
+        let local = uint(&d,dst)?;
+        bound(&mut out,local,&reply);
+    }
+    Some(out)
+}
+
+// ---- Branches -----------------------------------------------------------------------------------
+
+fn hole(d: &[u8], at: usize) -> Option<Vec<u8>> uses alloc {
+    if is_null(&d,at) { let out = copy(b"_"); return Some(out); }
+    let id = uint(&d,at)?;
+    lean_layout::var(id)
+}
+
+fn some_of(d: &[u8], at: usize) -> Option<Vec<u8>> uses alloc {
+    let name = hole(&d,at)?;
+    let out = fill(b"some {}",&name,b"",b"");
+    Some(out)
+}
+
+fn pattern(d: &[u8], ty: usize, at: usize) -> Option<Vec<u8>> uses alloc {
+    let flag = field(&d,at,b"Bool");
+    if flag < d.len() {
+        let mut out = copy(b"false");
+        if is_value(&d,flag,b"true") { cert_text::reset(&mut out,b"true"); }
+        return Some(out);
+    }
+    if is_value(&d,at,b"\"Wildcard\"") { let out = copy(b"_"); return Some(out); }
+    if is_value(&d,at,b"\"None\"") { let out = copy(b"none"); return Some(out); }
+    let some = field(&d,at,b"Some");
+    if some < d.len() { return some_of(&d,some); }
+    let bind = field(&d,at,b"Bind");
+    let binds = field(&d,bind,b"binds");
+    let index = uint(&d,if bind < d.len() { field(&d,bind,b"variant") } else { field(&d,at,b"Variant") })?;
+    if bind < d.len() && field(&d,ty,b"Option") < d.len() {
+        if index == 0 { let out = copy(b"none"); return Some(out); }
+        let first = item(&d,binds,0);
+        if index != 1 || first >= d.len() { return None; }
+        return some_of(&d,first);
+    }
+    let sum = uint(&d,field(&d,ty,b"Enum"))?;
+    let def = lean_terms::definition(&d,sum,b"Enum")?;
+    let count = std::json::count(&d,field(&d,def,b"variants"))?;
+    let mut payload = copy(b"_");
+    if bind < d.len() {
+        let slots = std::json_value::array_offsets(&d,binds)?;
+        let mut names = cert_text::list();
+        for i in 0usize..slots.len() { let one = hole(&d,slots[i])?; cert_text::push(&mut names,&one); }
+        let all = tuple(&names);
+        cert_text::reset(&mut payload,&all);
+    }
+    lean_terms::variant_pattern(index,count,&payload)
+}
+
+fn numbered(b: &mut Body, d: &[u8], value: &[u8], integer: usize, arms: &[usize], a: &Around, next: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let width = lean_terms::width(&d,integer)?;
+    let mut rest = copy(b"none");
+    let mut i = arms.len();
+    while i > 0 {
+        i -= 1;
+        let inner = block(&mut b,&d,field(&d,arms[i],b"body"),&a,&next)?;
+        let at = field(&d,arms[i],b"pattern");
+        if is_value(&d,at,b"\"Wildcard\"") { cert_text::reset(&mut rest,&inner); }
+        else {
+            let digits = field(&d,at,b"Int");
+            if digits >= d.len() || d[digits] != 34 { return None; }
+            let end = std::json::end(&d,digits);
+            let n = lean_terms::integer(&d[digits+1..end-1],width,lean_terms::signed(&d,integer))?;
+            let test = fill(b"(if {} == {} then (",&value,&n,b"");
+            let whole = fill(b"{}{}) else ({}))",&test,&inner,&rest);
+            cert_text::reset(&mut rest,&whole);
+        }
+        if rest.len() > LIMIT { return None; }
+    }
+    Some(rest)
+}
+
+fn switch(b: &mut Body, d: &[u8], locals: usize, node: usize, a: &Around, next: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let scrutinee = field(&d,node,b"scrutinee");
+    let ty = lean_expr::operand_ty(&d,locals,scrutinee)?;
+    let value = lean_expr::operand(&d,scrutinee)?;
+    let arms = std::json_value::array_offsets(&d,field(&d,node,b"arms"))?;
+    if ty.integer < d.len() { return numbered(&mut b,&d,&value,ty.integer,&arms,&a,&next); }
+    let mut out = fill(b"(match {} with",&value,b"",b"");
+    let most = LIMIT+out.len();
+    for i in 0usize..arms.len() {
+        let shape = pattern(&d,ty.ty,field(&d,arms[i],b"pattern"))?;
+        let inner = block(&mut b,&d,field(&d,arms[i],b"body"),&a,&next)?;
+        let words = fill(b" | {} => ({})",&shape,&inner,b"");
+        put(&mut out,&words);
+        if out.len() > most { return None; }
+    }
+    put(&mut out,b")");
+    Some(out)
+}
+
+// ---- Loops --------------------------------------------------------------------------------------
+
+// Start a loop and go on with `rest` after it. A jump out of it goes on in
+// the loop around it.
+fn enter(b: &Body, lp: &Layout, a: &Around, rest: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let captured = lean_layout::pack(&lp.captures,false)?;
+    let state = lean_layout::state(&lp)?;
+    let mut out = copy(b"(");
+    put(&mut out,&b.side);
+    number(&mut out,lp.index as u64);
+    let given = fill(b" h {} {}",&captured,&state,b"");
+    put(&mut out,&given);
+    let bind = lean_layout::unpack(&lp.carried,true,b"z")?;
+    if lp.jumps.len() == 0 {
+        let words = fill(b").bind (fun z => {}{})",&bind,&rest,b"");
+        put(&mut out,&words);
+        return Some(out);
+    }
+    let first = fill(b").bind (fun exit => (match exit with | .done z => ({}{})",&bind,&rest,b"");
+    put(&mut out,&first);
+    for i in 0usize..lp.jumps.len() {
+        let j = lp.jumps[i];
+        let name = lean_layout::name(j)?;
+        let mut unpacked: Vec<u8> = vec_new();
+        let mut depth = 0usize;
+        if j.kind != RETURN {
+            if j.depth == 0 { return None; }
+            depth = j.depth-1;
+            put(&mut unpacked,&bind);
+        }
+        let on = jump(&a,j.kind,depth,b"z")?;
+        let words = fill(b" | .{} z => ({}{})",&name,&unpacked,&on);
+        put(&mut out,&words);
+    }
+    put(&mut out,b"))");
+    Some(out)
+}
+
+fn repeat(b: &mut Body, d: &[u8], stmt: usize, before: &[usize], a: &Around, rest: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let node = field(&d,field(&d,stmt,b"kind"),b"While");
+    let layout = lean_layout::read(&d,b.f,stmt)?;
+    let mut lp = Around { inside: true, layout: layout };
+    let first = b.loops.len();
+    let one = jump(&lp,CONTINUE,0,b"")?;
+    let round = block(&mut b,&d,field(&d,node,b"body"),&lp,&one)?;
+    let cond = lean_expr::operand(&d,field(&d,node,b"cond"))?;
+    let done = lean_layout::finish(&lp.layout)?;
+    let guard = fill(b"(if {} then ({}) else ({}))",&cond,&round,&done);
+    let head = block(&mut b,&d,field(&d,node,b"head"),&lp,&guard)?;
+    let bind = lean_layout::bind(&lp.layout)?;
+    let step = fill(b"{}{}",&bind,&head,b"");
+    lp.layout.index = b.loops.len();
+    lcmp_lean_hint::infer(&d,&lp.layout,&before,stmt,lp.layout.index-first,&mut b.hints)?;
+    let rank = lean_rank::induction(&d,b.f,stmt,&lp.layout)?;
+    let out = enter(&b,&lp.layout,&a,&rest)?;
+    let grown = vec_try_reserve(&mut b.loops,1);
+    assert grown;
+    vec_push(&mut b.loops,stmt);
+    cert_text::push(&mut b.steps,&step);
+    cert_text::push(&mut b.invariants,&rank.condition);
+    cert_text::push(&mut b.ranks,&rank.measure);
+    Some(out)
+}
+
+// ---- Statements ---------------------------------------------------------------------------------
+
+fn answer(b: &Body, d: &[u8], node: usize) -> Option<Vec<u8>> uses alloc {
+    let mut parts = cert_text::list();
+    cert_text::push(&mut parts,b"tick");
+    let value = field(&d,node,b"value");
+    if is_null(&d,value) { cert_text::push(&mut parts,b"()"); }
+    else { let one = lean_expr::operand(&d,value)?; cert_text::push(&mut parts,&one); }
+    let params = std::json_value::array_offsets(&d,field(&d,b.f,b"params"))?;
+    for i in 0usize..params.len() {
+        if !is_value(&d,field(&d,params[i],b"mode"),b"\"RefMut\"") { continue; }
+        let id = uint(&d,field(&d,params[i],b"local"))?;
+        let one = lean_layout::var(id)?;
+        cert_text::push(&mut parts,&one);
+    }
+    let out = tuple(&parts);
+    Some(out)
+}
+
+fn declared(d: &[u8], locals: usize, node: usize) -> Option<Vec<u8>> uses alloc {
+    let id = uint(&d,field(&d,node,b"dst"))?;
+    let ty = field(&d,item(&d,locals,id),b"ty");
+    if ty >= d.len() { return None; }
+    let name = lean_layout::var(id)?;
+    let shown = lean_terms::ty(&d,ty)?;
+    let value = lean_expr::rvalue(&d,locals,field(&d,node,b"rv"),ty)?;
+    let out = fill(b"let {} : {} := {}; ",&name,&shown,&value);
+    Some(out)
+}
+
+fn checked(d: &[u8], locals: usize, node: usize) -> Option<Vec<u8>> uses alloc {
+    let n = lean_places::array_len(&d,locals,field(&d,node,b"place"))?;
+    let id = uint(&d,field(&d,node,b"dst"))?;
+    let name = lean_layout::var(id)?;
+    let index = lean_expr::operand(&d,field(&d,node,b"index"))?;
+    let mut length: Vec<u8> = vec_new();
+    number(&mut length,n as u64);
+    let mut out = fill(b"let {} := {}; ",&name,&index,b"");
+    let test = fill(b"if {}.toNat \xe2\x89\xa5 {} then none else ",&name,&length,b"");
+    put(&mut out,&test);
+    Some(out)
+}
+
+fn assigned(d: &[u8], locals: usize, node: usize) -> Option<Vec<u8>> uses alloc {
+    let place = field(&d,node,b"place");
+    let id = uint(&d,field(&d,place,b"local"))?;
+    let source = lean_expr::operand(&d,field(&d,node,b"src"))?;
+    let root = lean_places::store(&d,locals,place,&source)?;
+    let mut out: Vec<u8> = vec_new();
+    bound(&mut out,id,&root);
+    Some(out)
+}
+
+fn forked(b: &mut Body, d: &[u8], node: usize, a: &Around, rest: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let yes = block(&mut b,&d,field(&d,node,b"then_block"),&a,&rest)?;
+    let no = block(&mut b,&d,field(&d,node,b"else_block"),&a,&rest)?;
+    let cond = lean_expr::operand(&d,field(&d,node,b"cond"))?;
+    let out = fill(b"(if {} then ({}) else ({}))",&cond,&yes,&no);
+    Some(out)
+}
+
+// What a statement puts before the rest.
+fn binding(b: &mut Body, d: &[u8], locals: usize, kind: usize) -> Option<Vec<u8>> uses alloc {
+    let made = field(&d,kind,b"Let");
+    if made < d.len() { return declared(&d,locals,made); }
+    let bounds = field(&d,kind,b"BoundsCheck");
+    if bounds < d.len() { return checked(&d,locals,bounds); }
+    let write = field(&d,kind,b"Assign");
+    if write < d.len() { return assigned(&d,locals,write); }
+    let called = field(&d,kind,b"Call");
+    if called < d.len() { return call(&mut b,&d,locals,called); }
+    None
+}
+
+// What a statement makes of the rest.
+fn turned(b: &mut Body, d: &[u8], locals: usize, stmt: usize, before: &[usize], a: &Around, rest: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let kind = field(&d,stmt,b"kind");
+    let fork = field(&d,kind,b"If");
+    if fork < d.len() { return forked(&mut b,&d,fork,&a,&rest); }
+    let choice = field(&d,kind,b"Switch");
+    if choice < d.len() { return switch(&mut b,&d,locals,choice,&a,&rest); }
+    if field(&d,kind,b"While") < d.len() { return repeat(&mut b,&d,stmt,&before,&a,&rest); }
+    let end = field(&d,kind,b"Return");
+    if end < d.len() { let value = answer(&b,&d,end)?; return jump(&a,RETURN,0,&value); }
+    let leave = field(&d,kind,b"Break");
+    if leave < d.len() { let depth = uint(&d,field(&d,leave,b"depth"))?; return jump(&a,BREAK,depth,b""); }
+    let again = field(&d,kind,b"Continue");
+    if again < d.len() { let depth = uint(&d,field(&d,again,b"depth"))?; return jump(&a,CONTINUE,depth,b""); }
+    if !is_value(&d,kind,b"\"Unreachable\"") { return None; }
+    let out = copy(b"none");
+    Some(out)
+}
+
+fn binds(d: &[u8], kind: usize) -> bool {
+    field(&d,kind,b"Let") < d.len() || field(&d,kind,b"BoundsCheck") < d.len() || field(&d,kind,b"Assign") < d.len() || field(&d,kind,b"Call") < d.len()
+}
+
+fn block(b: &mut Body, d: &[u8], list: usize, a: &Around, next: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if next.len() > LIMIT { return None; }
+    let stmts = std::json_value::array_offsets(&d,list)?;
+    let locals = field(&d,b.f,b"locals");
+    let mut rest = copy(&next);
+    let mut i = stmts.len();
+    while i > 0 {
+        i -= 1;
+        let kind = field(&d,stmts[i],b"kind");
+        if field(&d,kind,b"Ghost") < d.len() { continue; }
+        if binds(&d,kind) {
+            let mut whole = binding(&mut b,&d,locals,kind)?;
+            if !spend(&mut b,whole.len()) { return None; }
+            put(&mut whole,&rest);
+            cert_text::reset(&mut rest,&whole);
+            continue;
+        }
+        let whole = turned(&mut b,&d,locals,stmts[i],&stmts[0..i],&a,&rest)?;
+        if !spend(&mut b,whole.len()) { return None; }
+        cert_text::reset(&mut rest,&whole);
+    }
+    Some(rest)
+}
+
+pub fn entry(b: &mut Body, d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let list = field(&d,b.f,b"body");
+    if is_null(&d,list) { return None; }
+    let params = std::json_value::array_offsets(&d,field(&d,b.f,b"params"))?;
+    let mut ids: Vec<usize> = vec_new();
+    if !vec_try_reserve(&mut ids,params.len()) { return None; }
+    for i in 0usize..params.len() { let id = uint(&d,field(&d,params[i],b"local"))?; vec_push(&mut ids,id); }
+    let none = outside();
+    let term = block(&mut b,&d,list,&none,b"none")?;
+    let args = lean_layout::unpack(&ids,false,b"args")?;
+    let mut start = copy(b"Nat := 0");
+    if b.traced { cert_text::reset(&mut start,b"History := []"); }
+    let mut out = fill(b"def {} (h : Helpers) (args : Inputs) : Option Answer :=\n  {}let tick : {}; ",&b.side,&args,&start);
+    put(&mut out,&term);
+    put(&mut out,b"\n");
+    Some(out)
+}

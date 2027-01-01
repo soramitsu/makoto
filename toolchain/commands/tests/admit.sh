@@ -42,8 +42,12 @@ show Kamotsu.lock
 run prove --item main::total
 run prove --item main::nothing
 run prove --item main
+export KAMOTSU_EVIDENCE_CACHE=$work/store
 run prove --item main::total --report ../report.json
+export KAMOTSU_EVIDENCE_CACHE=off
 show ../report.json
+witnesses ../report.json ../store
+rm -rf ../store
 run prove --export ../requests
 tree ..
 run proof-coverage

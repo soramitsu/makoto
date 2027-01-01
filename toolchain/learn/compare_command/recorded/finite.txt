@@ -1,0 +1,2026 @@
+; finite_sets_of_graphs
+put source/Kamotsu.toml
+|[package]
+|name = "allocationretry"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["retry"]
+|
+|[capabilities]
+|alloc = true
+put source/README.md
+|# Compare allocation failures, including a failed retry
+|
+|The two [functions](src/retry.mkt) keep the first vertex value and
+|ignore the edges of a valid graph. One requests eight slots and the
+|other requests one. Each retries once on failure. The result on two
+|failures is `Err(AllocError)`, distinct from `Ok([])`.
+|
+|## Check and replay
+|
+|Run from the repository root with Clang and jq available.
+|
+|```sh
+|export CARGO_TARGET_DIR="$PWD/target/learn-demo"
+|cargo build --locked --release -p kamotsu -p makotoc
+|tools="$CARGO_TARGET_DIR/release"
+|pkg=examples/learn-allocations
+|out="$(mktemp -d)"
+|"$tools/kamotsu" --package "$pkg" learn --compare \
+|    --item retry::bulk --as retry::small \
+|    --prove-equivalent "$pkg/domain.json" --out "$out/checked"
+|"$tools/kamotsu" --package "$out/checked" learn --check-equivalence
+|cat "$out/checked/learn.json"
+|```
+|
+|The [domain](domain.json) requests `"allocation": "all"` for 88 graphs.
+|There are four one-vertex labels with two edge choices each, plus
+|sixteen two-vertex labelings with five choices each. Both functions
+|start at the beginning of the same stream of allocator answers on
+|each input. The checker counts only actual allocation attempts.
+|
+|| Failed attempts, zero based | Result | Paths |
+|| --- | --- | ---: |
+|| None | First vertex | 88 |
+|| 0 | First vertex after retry | 88 |
+|| 0 and 1 | Allocation error | 88 |
+|
+|A successful first attempt never uses a second answer. The proof
+|compares return tags and rows on all 264 reachable paths. It excludes
+|spare capacity, allocation counts and the allocator state left for a
+|caller. It makes no claim about physical memory pressure on a host
+|where different request sizes may succeed or fail independently.
+|
+|## Run the native failure benchmark
+|
+|```sh
+|sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/retry.json"
+|```
+|
+|The [driver](benchmark.sh) repeats the comparison and replay, checks
+|the package examples natively, then compiles release C with a local
+|[allocator hook](failure.h). The [harness](bench.c) checks the return
+|tag, attempt count and vector layout for each call. It compares all
+|256 possible first bytes per schedule, with 16 randomized timing pairs
+|per workload. Timings include injection, checks and freeing the result.
+put source/bench.c
+|// Append after the emitted functions. A zero output on failure is only
+|// written once the tag has been checked separately from the payload.
+|#define BATCH(name, fn, capacity)                                               \
+|int name(uint8_t *data, unsigned failures, uint8_t *out, size_t count) {         \
+|    mk_slice_uint32_t empty = {NULL, 0};                                        \
+|    for (size_t i = 0; i < count; ++i) {                                        \
+|        __asm__ __volatile__("" : : "r"(data) : "memory");                      \
+|        mk_slice_uint8_t x = {data + (i & 255), 1};                             \
+|        attempts = 0;                                                          \
+|        failed_prefix = failures;                                              \
+|        RESULT r = fn(&x, &empty, &empty);                                     \
+|        int bad = attempts != (failures ? 2 : 1) || r.tag != (failures == 2);   \
+|        if (!r.tag) {                                                          \
+|            mk_vec_uint8_t v = r.u.v0.f0;                                      \
+|            if (v.len != 1 || !v.ptr || v.cap != capacity) bad = 1;             \
+|            if (!bad) out[i] = v.ptr[0];                                       \
+|            free(v.ptr);                                                       \
+|        } else out[i] = 0;                                                     \
+|        if (bad) return 1;                                                     \
+|    }                                                                          \
+|    return 0;                                                                  \
+|}
+|
+|BATCH(reference, BULK, 8)
+|BATCH(candidate, SMALL, 1)
+put source/benchmark.sh
+|#!/bin/sh
+|set -eu
+|origin=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+|. "$origin/../learn-sequence-graph/bench/run.sh"
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255]}
+put source/domain.json
+|{
+|  "kind": "graph",
+|  "max_nodes": 2,
+|  "max_edges": 1,
+|  "values": [0, 3, 7, 255],
+|  "allocation": "all"
+|}
+put source/failure.h
+|// Prepend to the emitted translation unit for this benchmark only.
+|#include <stdlib.h>
+|
+|static volatile unsigned failed_prefix, attempts;
+|static void *try_calloc(size_t n, size_t size) {
+|    attempts++;
+|    return attempts <= failed_prefix ? NULL : calloc(n, size);
+|}
+|
+|#define calloc(n, size) try_calloc(n, size)
+put source/src/retry.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 8);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 8);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 1);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 1);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+put source/src/retry.spec.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError>
+|    uses alloc
+|    ensures x.len() == 0 ==> is_ok(result);
+|
+|example bulk([7], [0], [0]) admits Ok([7]);
+|example bulk([], [], []) admits Ok([]);
+|example bulk([], [], []) forbids Err(AllocError);
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError>
+|    uses alloc
+|    ensures x.len() == 0 ==> is_ok(result);
+|
+|example small([7], [0], [0]) admits Ok([7]);
+|example small([], [], []) admits Ok([]);
+|example small([], [], []) forbids Err(AllocError);
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/g0
+exit 0
+out
+|retry::bulk → retry::small. Proved equivalence on all 88 inputs in the declared finite graph domain.
+|Checked package and learn.json written to @W/g0
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml g0/Kamotsu.toml
+keep g0/learn.json
+|{
+|  "as": "retry::small",
+|  "equivalence": {
+|    "allocation": "no injected failures, successful results only, capacity ignored",
+|    "candidate_digest": "366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1",
+|    "candidate_steps": 1672,
+|    "coordinates": 88,
+|    "domain": {
+|      "kind": "graph",
+|      "max_edges": 1,
+|      "max_nodes": 2,
+|      "values": [
+|        0,
+|        3,
+|        7,
+|        255
+|      ]
+|    },
+|    "inputs": 88,
+|    "method": "exhaustive-interpreter-v1",
+|    "output_rows": 88,
+|    "scope": "returned row count, order and contents on the declared finite domain",
+|    "status": "proved",
+|    "teacher_digest": "831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be",
+|    "teacher_steps": 1672
+|  },
+|  "input_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "item": "retry::bulk",
+|  "output_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 22
+|  },
+|  "review_digest": "sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"
+|}
+same source/src/retry.mkt g0/src/retry.mkt
+same source/src/retry.spec.mkt g0/src/retry.spec.mkt
+run g0
+arg learn
+arg --check-equivalence
+exit 0
+out
+|retry::bulk → retry::small. Proved equivalence on all 88 inputs in the declared finite graph domain.
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "allocation": "all"}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/g1
+exit 0
+out
+|retry::bulk → retry::small. Proved equal returned values or allocation errors for every allocation outcome on 88 inputs (264 reachable paths).
+|Checked package and learn.json written to @W/g1
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml g1/Kamotsu.toml
+keep g1/learn.json
+|{
+|  "as": "retry::small",
+|  "equivalence": {
+|    "allocation": "all",
+|    "allocation_errors": 88,
+|    "candidate_digest": "366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1",
+|    "candidate_steps": 5632,
+|    "coordinates": 176,
+|    "domain": {
+|      "allocation": "all",
+|      "kind": "graph",
+|      "max_edges": 1,
+|      "max_nodes": 2,
+|      "values": [
+|        0,
+|        3,
+|        7,
+|        255
+|      ]
+|    },
+|    "inputs": 88,
+|    "max_queries": 2,
+|    "method": "exhaustive-allocations-v1",
+|    "multiple_failure_paths": 88,
+|    "observations": "returned-values-excluding-capacity",
+|    "output_rows": 176,
+|    "paths": 264,
+|    "scope": "equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain",
+|    "status": "proved",
+|    "teacher_digest": "831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be",
+|    "teacher_steps": 5632
+|  },
+|  "input_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "item": "retry::bulk",
+|  "output_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 22
+|  },
+|  "review_digest": "sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"
+|}
+same source/src/retry.mkt g1/src/retry.mkt
+same source/src/retry.spec.mkt g1/src/retry.spec.mkt
+run g1
+arg learn
+arg --check-equivalence
+exit 0
+out
+|retry::bulk → retry::small. Proved equal returned values or allocation errors for every allocation outcome on 88 inputs (264 reachable paths).
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 1, "max_edges": 0, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/g2
+exit 0
+out
+|retry::bulk → retry::small. Proved equivalence on all 4 inputs in the declared finite graph domain.
+|Checked package and learn.json written to @W/g2
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml g2/Kamotsu.toml
+keep g2/learn.json
+|{
+|  "as": "retry::small",
+|  "equivalence": {
+|    "allocation": "no injected failures, successful results only, capacity ignored",
+|    "candidate_digest": "366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1",
+|    "candidate_steps": 76,
+|    "coordinates": 4,
+|    "domain": {
+|      "kind": "graph",
+|      "max_edges": 0,
+|      "max_nodes": 1,
+|      "values": [
+|        0,
+|        3,
+|        7,
+|        255
+|      ]
+|    },
+|    "inputs": 4,
+|    "method": "exhaustive-interpreter-v1",
+|    "output_rows": 4,
+|    "scope": "returned row count, order and contents on the declared finite domain",
+|    "status": "proved",
+|    "teacher_digest": "831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be",
+|    "teacher_steps": 76
+|  },
+|  "input_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "item": "retry::bulk",
+|  "output_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 22
+|  },
+|  "review_digest": "sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"
+|}
+same source/src/retry.mkt g2/src/retry.mkt
+same source/src/retry.spec.mkt g2/src/retry.spec.mkt
+run g2
+arg learn
+arg --check-equivalence
+exit 0
+out
+|retry::bulk → retry::small. Proved equivalence on all 4 inputs in the declared finite graph domain.
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/g3
+exit 0
+out
+|retry::bulk → retry::small. Proved equivalence on all 7 inputs in the declared finite graph domain.
+|Checked package and learn.json written to @W/g3
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml g3/Kamotsu.toml
+keep g3/learn.json
+|{
+|  "as": "retry::small",
+|  "equivalence": {
+|    "allocation": "no injected failures, successful results only, capacity ignored",
+|    "candidate_digest": "366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1",
+|    "candidate_steps": 133,
+|    "coordinates": 7,
+|    "domain": {
+|      "kind": "graph",
+|      "max_edges": 1,
+|      "max_nodes": 2,
+|      "values": [
+|        255
+|      ]
+|    },
+|    "inputs": 7,
+|    "method": "exhaustive-interpreter-v1",
+|    "output_rows": 7,
+|    "scope": "returned row count, order and contents on the declared finite domain",
+|    "status": "proved",
+|    "teacher_digest": "831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be",
+|    "teacher_steps": 133
+|  },
+|  "input_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "item": "retry::bulk",
+|  "output_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 22
+|  },
+|  "review_digest": "sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"
+|}
+same source/src/retry.mkt g3/src/retry.mkt
+same source/src/retry.spec.mkt g3/src/retry.spec.mkt
+run g3
+arg learn
+arg --check-equivalence
+exit 0
+out
+|retry::bulk → retry::small. Proved equivalence on all 7 inputs in the declared finite graph domain.
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 3, "max_edges": 2, "values": [1, 9]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/g4
+exit 0
+out
+|retry::bulk → retry::small. Proved equivalence on all 818 inputs in the declared finite graph domain.
+|Checked package and learn.json written to @W/g4
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml g4/Kamotsu.toml
+keep g4/learn.json
+|{
+|  "as": "retry::small",
+|  "equivalence": {
+|    "allocation": "no injected failures, successful results only, capacity ignored",
+|    "candidate_digest": "366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1",
+|    "candidate_steps": 15542,
+|    "coordinates": 818,
+|    "domain": {
+|      "kind": "graph",
+|      "max_edges": 2,
+|      "max_nodes": 3,
+|      "values": [
+|        1,
+|        9
+|      ]
+|    },
+|    "inputs": 818,
+|    "method": "exhaustive-interpreter-v1",
+|    "output_rows": 818,
+|    "scope": "returned row count, order and contents on the declared finite domain",
+|    "status": "proved",
+|    "teacher_digest": "831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be",
+|    "teacher_steps": 15542
+|  },
+|  "input_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "item": "retry::bulk",
+|  "output_sources": "sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 22
+|  },
+|  "review_digest": "sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"
+|}
+same source/src/retry.mkt g4/src/retry.mkt
+same source/src/retry.spec.mkt g4/src/retry.spec.mkt
+run g4
+arg learn
+arg --check-equivalence
+exit 0
+out
+|retry::bulk → retry::small. Proved equivalence on all 818 inputs in the declared finite graph domain.
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "steps": [1, 2]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/g5
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence domain must specify steps exactly when the signature has a trailing usize count
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 0, "max_edges": 1, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: equivalence needs 1..=16 nodes and 1..=256 distinct values
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 17, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: graph equivalence needs 0..=16 edges and byte values
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 17, "max_edges": 1, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: equivalence needs 1..=16 nodes and 1..=256 distinct values
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": []}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: equivalence needs 1..=16 nodes and 1..=256 distinct values
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [1, 1]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: equivalence needs 1..=16 nodes and 1..=256 distinct values
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [256]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: graph equivalence needs 0..=16 edges and byte values
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [-1]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: graph equivalence needs 0..=16 edges and byte values
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "allocation": "some"}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: unknown variant `some`, expected `success` or `all`
+none
+put source/d.json
+>{"kind": "list", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: unknown variant `list`, expected `graph` or `tree` at line 1 column 15
+none
+put source/d.json
+>{"max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: missing field `kind` at line 1 column 58
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "extra": 1}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: unknown field `extra`, expected one of `max_nodes`, `max_edges`, `values`, `allocation`, `steps`
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": "x"}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: invalid type: string "x", expected a sequence
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": "2", "max_edges": 1, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: invalid type: string "2", expected usize
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2.5, "max_edges": 1, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: invalid type: floating point `2.5`, expected usize
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "values": [0, 3, 7, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: missing field `max_edges`
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "steps": []}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: equivalence needs a nonempty list of distinct steps
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "steps": [1, 1]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: equivalence needs a nonempty list of distinct steps
+none
+put source/d.json
+>{"kind": "graph", "max_nodes": 16, "max_edges": 16, "values": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255]}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence exceeds 65536 inputs, reduce the domain
+none
+put source/d.json
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: EOF while parsing a value at line 1 column 0
+none
+put source/d.json
+>{
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: EOF while parsing an object at line 1 column 1
+none
+put source/d.json
+>[]
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: missing field `kind` at line 1 column 2
+none
+put source/d.json
+>{"kind":"graph","kind":"graph"}
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: duplicate field `kind` at line 1 column 22
+none
+put source/d.json
+>null
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: invalid type: null, expected internally tagged enum Domain at line 1 column 4
+none
+put source/d.json
+>{"kind":"graph","max_nodes":1,"max_edges":0,"values":[1]} x
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: invalid equivalence domain: trailing characters at line 1 column 59
+none
+drop source/d.json
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/bad
+exit 1
+out
+err
+|error[K0603]: cannot read d.json: No such file or directory (os error 2)
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"changed","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255], "allocation": "all"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":89,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"changed","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5633,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":177,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: invalid equivalence domain: missing field `kind`
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":89,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":3,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"changed","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":89,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"changed","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":177,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":265,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"changed","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"changed","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|error[K0603]: learn.json has no unique equivalence proof
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"changed","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5633},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+|error[K0603]: equivalence proof differs from recomputation
+none
+put g1/learn.json
+>{"as":"retry::small","equivalence":{"allocation":"all","allocation_errors":88,"candidate_digest":"366cb1622e3ecfc34a3a5d5e1dab9f88ba835da6e3a53306e8edbdf29f2123f1","candidate_steps":5632,"coordinates":176,"domain":{"allocation":"all","kind":"graph","max_edges":1,"max_nodes":2,"values":[0,3,7,255]},"inputs":88,"max_queries":2,"method":"exhaustive-allocations-v1","multiple_failure_paths":88,"observations":"returned-values-excluding-capacity","output_rows":176,"paths":264,"scope":"equal returned rows or allocation errors for every shared allocation outcome stream on the finite domain","status":"proved","teacher_digest":"831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be","teacher_steps":5632},"input_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","item":"retry::bulk","output_sources":"sha256:9ba3e2eed9dbe0673d5a552cdb4f8c76c9bb431b166c9cd82d06c69711139a79","proof":{"assumptions":0,"obligations":22},"review_digest":"sha256:180214d6118fb56d701cd624c0d9817d85cea2a8e66aab5a4e307c27e058c958","schema":"makoto.learn.v1","selection":"comparison","teacher_model":"sha256:831c4687ad77cbe9db5c564e186223ddbdf8bdcb2411d66e9a61d479bf1f06be"}
+run g1
+arg learn
+arg --check-equivalence
+exit 0
+out
+|retry::bulk → retry::small. Proved equal returned values or allocation errors for every allocation outcome on 88 inputs (264 reachable paths).
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:136ecaf84d9912fc19751955edfb6bb933583404c4fb2e3de30e87ac0910caca)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 22 obligations (makoto-linear/4)
+none
+; counterexamples_of_finite_sets
+clear
+put source/Kamotsu.toml
+|[package]
+|name = "shortflow"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["flow"]
+|
+|[capabilities]
+|alloc = true
+put source/README.md
+|# Learn which graph vertices emit a result
+|
+|The [teacher](src/flow.mkt) adds the readings on all incoming edges and
+|clips each total to 255. A vertex emits its total only when its **own**
+|reading is at least five. The result is a `Vec<u8>` in vertex order.
+|
+|For readings `[4, 5, 9]`, two edges from 0 to 1 and one from 2 to 0
+|produce `[8, 0]`. Vertex 0 sends its reading twice but emits no row.
+|Vertex 2 emits a zero because it has no incoming edges. Changing the
+|readings to `[4, 4, 0]` produces `[]` with exactly the same graph shape.
+|
+|## Fit and check
+|
+|Run from the repository root with the Makoto 0.2 toolchain and Clang.
+|
+|```sh
+|export CARGO_TARGET_DIR="$PWD/target/learn-demo"
+|cargo build --locked --release -p kamotsu -p makotoc
+|tools="$CARGO_TARGET_DIR/release"
+|pkg=examples/learn-length-graph
+|out="$(mktemp -d)"
+|"$tools/kamotsu" --package "$pkg" learn \
+|    --item flow::incoming --as flow::amounts --architecture gnn \
+|    --hops 1 --hidden-width 1 --inputs "$pkg/inputs.json" \
+|    --output-length learned --max-error 0 --selection native \
+|    --prove-equivalent "$pkg/domain.json" --out "$out/fitted"
+|"$tools/kamotsu" --package "$out/fitted" learn --check-equivalence
+|"$tools/kamotsu" --package "$out/fitted" test --native
+|cat "$out/fitted/learn.json"
+|```
+|
+|The [16 training graphs](inputs.json) have 53 vertices and 32 output rows.
+|The training file contains no lengths or per-vertex labels. Look for
+|`model.emission` in the report. It selects feature 0, with zero rows
+|below five and one row at or above five.
+|
+|The [equivalence domain](domain.json) includes every graph with one
+|through three vertices, readings drawn from `[0, 4, 5, 9]`, and zero or
+|one directed edge, including self-loops. That gives 8 + 80 + 640 = 728
+|inputs. The check compares individual vector lengths, row order and values
+|during ordinary interpreter execution. The conclusion is limited to this
+|domain and excludes allocation failures. The [source contract](src/flow.spec.mkt)
+|also requires an empty result on empty input.
+|
+|## Check all well-typed inputs
+|
+|Repeat the learn command with `--prove-equivalent all` and a fresh output
+|directory. This requires exact equality of the canonical executable Core,
+|including the helper bodies, vector operations and control flow. Local
+|names and source locations may differ. Both executions must have the
+|same allocation outcomes. A faster implementation can fail this stricter
+|check even when it matches every input in the finite domain.
+|
+|## Native benchmark
+|
+|The [Makoto workload](../learn-graph/bench/src/main.mkt) generates the input graphs and
+|reference outputs. The launcher requires a POSIX shell, Clang and `jq`.
+|
+|```sh
+|"$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/graph.json"
+|"$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/graph-all.json"
+|```
+|
+|The [driver](benchmark.sh) checks the fit, replays the proof and times
+|both release implementations against a separate calculation. The nine
+|workloads include 288 graphs with mixed output lengths, duplicate edges,
+|saturation and up to 4,096 vertices and 4,096 edges. Seven additional
+|cases exercise empty, malformed or oversized inputs. Each timing includes
+|constructing, checking the length of, copying and freeing the vector.
+|The report keeps all 16 timing pairs per workload and records proof
+|replay time separately.
+put source/bench.c
+|// Append to the release translation unit to call both functions on slices.
+|#include <stdlib.h>
+|#include <string.h>
+|
+|typedef struct {
+|    mk_slice_uint8_t x;
+|    mk_slice_uint32_t src, dst;
+|    uint64_t expected_rows;
+|} graph;
+|
+|// Validate each individual length before advancing through packed results.
+|// A missing row on one graph cannot cancel an extra row on the next graph.
+|static int store(mk_vec_uint8_t value, uint64_t rows, uint8_t *out) {
+|    int bad = value.len != rows || value.len > value.cap || (rows && !value.ptr);
+|    if (!bad && rows) memcpy(out, value.ptr, rows);
+|    if (value.cap) free(value.ptr);
+|    return bad;
+|}
+|
+|#define BATCH(name, fn)                                                         \
+|int name(graph *cases, size_t n, uint8_t *out, size_t count) {                  \
+|    for (size_t i = 0; i < count;) {                                            \
+|        __asm__ __volatile__("" : : "r"(cases) : "memory");                      \
+|        for (size_t j = 0; j < n && i < count; ++i, ++j) {                      \
+|            graph *g = &cases[j];                                               \
+|            if (store(fn(&g->x, &g->src, &g->dst), g->expected_rows, out))     \
+|                return 1;                                                       \
+|            out += g->expected_rows;                                            \
+|        }                                                                       \
+|    }                                                                           \
+|    return 0;                                                                   \
+|}
+|
+|BATCH(reference, TEACHER)
+|BATCH(fitted, PREVIEW)
+put source/benchmark.sh
+|#!/bin/sh
+|set -eu
+|here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+|set -- "$here" "$@"
+|. "$here/../learn-graph/bench/run.sh"
+put source/domain.json
+|{
+|  "kind": "graph",
+|  "max_nodes": 3,
+|  "max_edges": 1,
+|  "values": [0, 4, 5, 9]
+|}
+put source/inputs.json
+|[
+|  {"nodes":[4],"edges":[]},
+|  {"nodes":[5],"edges":[]},
+|  {"nodes":[5],"edges":[[0,0]]},
+|  {"nodes":[4,5,9],"edges":[[0,1],[0,1],[2,0]]},
+|  {"nodes":[4,4,0],"edges":[[1,0],[2,0]]},
+|  {"nodes":[9,8,7],"edges":[[0,2],[2,1],[1,2]]},
+|  {"nodes":[6,3],"edges":[[1,0]]},
+|  {"nodes":[3,6],"edges":[[0,1]]},
+|  {"nodes":[10,9,0,2],"edges":[[0,1],[1,0],[3,0],[0,2]]},
+|  {"nodes":[100,4,200],"edges":[[2,0],[0,0],[1,2]]},
+|  {"nodes":[255,5,42,1],"edges":[[0,0],[0,1],[3,1],[1,3]]},
+|  {"nodes":[4,7,2,0,5],"edges":[[0,1],[2,1],[1,4],[4,1],[3,2]]},
+|  {"nodes":[12,13,15,16,1],"edges":[]},
+|  {"nodes":[3,4,5,6,7],"edges":[[0,4],[1,3],[2,2],[3,1],[4,0]]},
+|  {"nodes":[0,255,130,7],"edges":[[1,3],[2,3],[3,2],[1,2],[2,1]]},
+|  {"nodes":[10,10,9,1,4,4,5],"edges":[[0,2],[5,2],[6,0],[5,3],[4,1],[1,0],[1,6]]}
+|]
+put source/src/flow.mkt
+|pub fn incoming(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+|    if x.len() == 0 || x.len() > 4096 || src.len() > 4096 || src.len() != dst.len() {
+|        return vec_new();
+|    }
+|    // A vertex can contribute to a neighbor even when it emits no row.
+|    let mut totals = [0u8; 4096];
+|    let mut i: usize = 0;
+|    while i < src.len()
+|        invariant i <= src.len()
+|        decreases src.len() - i
+|    {
+|        let u = src[i] as usize;
+|        let v = dst[i] as usize;
+|        if u >= x.len() || v >= x.len() {
+|            return vec_new();
+|        }
+|        let sum = (totals[v] as u16) + (x[u] as u16);
+|        totals[v] = if sum > 255 { 255u8 } else { sum as u8 };
+|        i = i + 1;
+|    }
+|    let mut out: Vec<u8> = vec_new();
+|    let mut j: usize = 0;
+|    while j < x.len()
+|        invariant j <= x.len()
+|        decreases x.len() - j
+|    {
+|        if x[j] >= 5 {
+|            let ready = vec_try_reserve(&mut out, 1);
+|            if !ready {
+|                return vec_new();
+|            }
+|            vec_push(&mut out, totals[j]);
+|        }
+|        j = j + 1;
+|    }
+|    out
+|}
+|
+|pub fn amounts(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8> {
+|    incoming(&x, &src, &dst)
+|}
+put source/src/flow.spec.mkt
+|/// One incoming total for each vertex whose reading is at least five.
+|pub fn incoming(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8>
+|    uses alloc
+|    ensures x.len() == 0 ==> result.len() == 0;
+|
+|pub fn amounts(x: &[u8], src: &[u32], dst: &[u32]) -> Vec<u8>
+|    uses alloc
+|    ensures x.len() == 0 ==> result.len() == 0;
+|
+|example incoming([4, 5, 9], [0, 0, 2], [1, 1, 0]) admits [8, 0];
+|example incoming([4], [0], [0]) admits [];
+|example incoming([], [], []) forbids [0];
+|example amounts([4, 5, 9], [0, 0, 2], [1, 1, 0]) admits [8, 0];
+|example amounts([4], [0], [0]) admits [];
+|example amounts([], [], []) forbids [0];
+run source
+arg learn
+arg --compare
+arg --item
+arg flow::incoming
+arg --as
+arg flow::amounts
+arg --prove-equivalent
+arg domain.json
+arg --out
+arg @W/len-graph
+exit 0
+out
+|flow::incoming → flow::amounts. Proved equivalence on all 728 inputs in the declared finite graph domain.
+|Checked package and learn.json written to @W/len-graph
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:b558962a8876fdf552457ac97217c592d41f6cf0706f1f7cd5593f01be4a7e53)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 39 obligations (makoto-linear/4)
+| Interpreter  example flow::@example1 (flow::incoming contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example flow::@example2 (flow::incoming contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example flow::@example3 (flow::incoming contract forbids the stated outcome) ... ok
+| Interpreter  example flow::@example4 (flow::amounts contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example flow::@example5 (flow::amounts contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example flow::@example6 (flow::amounts contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml len-graph/Kamotsu.toml
+keep len-graph/learn.json
+|{
+|  "as": "flow::amounts",
+|  "equivalence": {
+|    "allocation": "no injected failures, successful results only, capacity ignored",
+|    "candidate_digest": "db88c57e109a7887db9c0dbfc0d24a18cc556868c8c71d3092ad87548b41b11e",
+|    "candidate_steps": 68716,
+|    "coordinates": 1044,
+|    "domain": {
+|      "kind": "graph",
+|      "max_edges": 1,
+|      "max_nodes": 3,
+|      "values": [
+|        0,
+|        4,
+|        5,
+|        9
+|      ]
+|    },
+|    "inputs": 728,
+|    "method": "exhaustive-interpreter-v1",
+|    "output_rows": 1044,
+|    "scope": "returned row count, order and contents on the declared finite domain",
+|    "status": "proved",
+|    "teacher_digest": "a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0",
+|    "teacher_steps": 67260
+|  },
+|  "input_sources": "sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b",
+|  "item": "flow::incoming",
+|  "output_sources": "sha256:dc1e647cf8ebd2962961d86637447a6941398ebf6ea0a960c78a614a7c53805b",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 39
+|  },
+|  "review_digest": "sha256:2021e08ea8005d2876d07c687d569ff93453d5e59bc8d212d506a5b2ce46871a",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:a19bdd9532dd7b87d0f27f683e52a5b7e3432ff83d0e4e346688b1f387a764d0"
+|}
+same source/src/flow.mkt len-graph/src/flow.mkt
+same source/src/flow.spec.mkt len-graph/src/flow.spec.mkt
+run len-graph
+arg learn
+arg --check-equivalence
+exit 0
+out
+|flow::incoming → flow::amounts. Proved equivalence on all 728 inputs in the declared finite graph domain.
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:b558962a8876fdf552457ac97217c592d41f6cf0706f1f7cd5593f01be4a7e53)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 39 obligations (makoto-linear/4)
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg flow::incoming
+arg --as
+arg flow::amounts
+arg --prove-equivalent
+arg all
+arg --out
+arg @W/len-all-graph
+exit 1
+out
+err
+|     Makotoc  front end checked shortflow 0.1.0 (3 source files; Core sha256:b558962a8876fdf552457ac97217c592d41f6cf0706f1f7cd5593f01be4a7e53)
+|     Kamotsu  native witnesses for shortflow: @
+|     Makotoc  proof replay accepted all 39 obligations (makoto-linear/4)
+| Interpreter  example flow::@example1 (flow::incoming contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example flow::@example2 (flow::incoming contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example flow::@example3 (flow::incoming contract forbids the stated outcome) ... ok
+| Interpreter  example flow::@example4 (flow::amounts contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example flow::@example5 (flow::amounts contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example flow::@example6 (flow::amounts contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: all-input equivalence unproved: executable Core differs and scalar, control or loop equivalence could not be established
+none
+drop source/src/flow.mkt
+drop source/src/flow.spec.mkt
+put source/Kamotsu.toml
+|[package]
+|name = "treemarks"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["tree"]
+|
+|[capabilities]
+|alloc = true
+put source/README.md
+|# Learn how many rows each tree node emits
+|
+|The [teacher](src/tree.mkt) computes two subtree totals, supply and
+|demand, each clipped to 255. It visits the left subtree, then the right
+|subtree, then the parent. It emits the pair twice if the node's **own**
+|supply is at least five. Otherwise the node emits nothing. Every node
+|still contributes to its parent's totals.
+|
+|A root with readings `[5, 3]` and a left leaf with readings `[4, 8]`
+|produces `[[9, 11], [9, 11]]`. Changing the leaf's supply to five
+|produces `[[5, 8], [5, 8], [10, 11], [10, 11]]`. If both supplies
+|are four, the result is empty even though their sum exceeds five.
+|
+|## Fit and check
+|
+|Run from the repository root with the Makoto 0.2 toolchain, Clang and `jq`.
+|
+|```sh
+|export CARGO_TARGET_DIR="$PWD/target/learn-demo"
+|cargo build --locked --release -p kamotsu -p makotoc
+|tools="$CARGO_TARGET_DIR/release"
+|pkg=examples/learn-length-tree
+|out="$(mktemp -d)"
+|"$tools/kamotsu" --package "$pkg" learn \
+|    --item tree::labels --as tree::both --architecture fold \
+|    --hidden-width 2 --inputs "$pkg/inputs.json" \
+|    --output-length learned --max-error 0 --selection native \
+|    --prove-equivalent "$pkg/domain.json" --out "$out/fitted"
+|"$tools/kamotsu" --package "$out/fitted" learn --check-equivalence
+|"$tools/kamotsu" --package "$out/fitted" test --native
+|cat "$out/fitted/learn.json"
+|```
+|
+|The [16 training trees](inputs.json) contain 38 nodes and produce 48
+|pairs. The training file contains neither output lengths nor node labels.
+|The learner infers a threshold of five on feature 0 and learns the two
+|output values. Inspect `model.emission` and `model.readout` in the report.
+|
+|The [equivalence domain](domain.json) includes every ordered binary tree
+|with one through three nodes and both readings independently drawn from
+|`[0, 5]`. There are 4 one-node trees, 32 two-node trees and 320 three-node
+|trees. The proof compares returned row counts, order and contents during
+|ordinary interpreter execution on those 356 inputs. It excludes allocation
+|failures and larger trees. The [source contract](src/tree.spec.mkt)
+|separately limits leaf results to at most two rows.
+|
+|## Check all well-typed inputs
+|
+|Repeat the learn command with `--prove-equivalent all` and a fresh output
+|directory. This requires exact equality of the canonical executable Core,
+|including the helper bodies, vector operations and control flow. Local
+|names and source locations may differ. Both executions must have the
+|same allocation outcomes. A faster implementation can fail this stricter
+|check even when it matches every input in the finite domain.
+|
+|## Native benchmark
+|
+|```sh
+|sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/tree.json"
+|sh "$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/tree-all.json"
+|```
+|
+|The [driver](benchmark.sh) checks native selection, replays the proof
+|and independently calculates all rows for 92 trees across five workloads.
+|Each workload runs both implementations on a 64 KiB worker stack before
+|timing. The deepest alternating chain has 262,144 nodes and can return
+|524,288 pairs. Timed batches include construction, length checks,
+|copying and release of each vector. The report keeps all 16 timing
+|pairs per workload and records proof replay time separately.
+put source/bench.c
+|// Appended to the generated release translation unit. All pointers in a
+|// tree refer to the same arena, which is freed after the last repetition.
+|#include <pthread.h>
+|#include <stdlib.h>
+|#include <string.h>
+|
+|TREE *make_trees(const uint8_t *values, size_t width, size_t cases, int balanced) {
+|    if (!width || !cases || width > SIZE_MAX / 2 / cases) return NULL;
+|    TREE *forest = calloc(width * cases, sizeof(TREE));
+|    if (!forest) return NULL;
+|    for (size_t k = 0; k < cases; ++k) {
+|        TREE *row = forest + k * width;
+|        for (size_t i = 0; i < width; ++i) {
+|            row[i].f0 = values[(2*k)*width + i];
+|            row[i].f1 = values[(2*k + 1)*width + i];
+|            if (balanced) {
+|                if (2*i + 1 < width) row[i].f2 = &row[2*i + 1];
+|                if (2*i + 2 < width) row[i].f3 = &row[2*i + 2];
+|            } else if (i + 1 < width) {
+|                if ((i + k) % 2) row[i].f2 = &row[i + 1];
+|                else row[i].f3 = &row[i + 1];
+|            }
+|        }
+|    }
+|    return forest;
+|}
+|
+|void release_trees(TREE *forest) { free(forest); }
+|
+|_Static_assert(sizeof(mk_a2_uint8_t) == 2, "contiguous byte pairs");
+|
+|// Use the oracle length for each case. Include empty results and never
+|// copy spare capacity or let a wrong size shift a subsequent answer.
+|static int store(mk_vec_mk_a2_uint8_t value, size_t rows, uint8_t *out) {
+|    int bad = value.len != rows || value.len > value.cap || (rows && !value.ptr);
+|    if (!bad && rows) memcpy(out, value.ptr, rows * 2);
+|    if (value.cap) free(value.ptr);
+|    return bad;
+|}
+|
+|#define BATCH(name, fn)                                                             \
+|int name(TREE *forest, size_t width, size_t cases, const size_t *rows,              \
+|         uint8_t *out, size_t count) {                                               \
+|    for (size_t i = 0; i < count; ++i) {                                             \
+|        __asm__ __volatile__("" : : "r"(forest) : "memory");                         \
+|        size_t k = i % cases;                                                        \
+|        if (store(fn(&forest[k*width]), rows[k], out)) return 1;                     \
+|        out += rows[k] * 2;                                                          \
+|    }                                                                                \
+|    return 0;                                                                        \
+|}
+|
+|BATCH(reference, TEACHER)
+|BATCH(fitted, PREVIEW)
+|
+|struct probe {
+|    TREE *forest;
+|    size_t width, cases;
+|    const size_t *rows;
+|    const uint8_t *expected;
+|    int result;
+|};
+|
+|static void *run_probe(void *arg) {
+|    struct probe *p = arg;
+|    size_t bytes = 0;
+|    for (size_t k = 0; k < p->cases; ++k) bytes += 2 * p->rows[k];
+|    uint8_t *out = malloc(bytes ? bytes : 1);
+|    if (!out) { p->result = 1; return NULL; }
+|    if (reference(p->forest, p->width, p->cases, p->rows, out, p->cases)
+|            || memcmp(out, p->expected, bytes)) p->result = 2;
+|    else if (fitted(p->forest, p->width, p->cases, p->rows, out, p->cases)
+|            || memcmp(out, p->expected, bytes)) p->result = 3;
+|    free(out);
+|    return NULL;
+|}
+|
+|int small_stack_check(TREE *forest, size_t width, size_t cases, const size_t *rows,
+|                      const uint8_t *expected, size_t stack_bytes) {
+|    struct probe p = {forest, width, cases, rows, expected, 0};
+|    pthread_attr_t attrs;
+|    pthread_t worker;
+|    if (pthread_attr_init(&attrs)) return 4;
+|    int error = pthread_attr_setstacksize(&attrs, stack_bytes)
+|                || pthread_create(&worker, &attrs, run_probe, &p);
+|    pthread_attr_destroy(&attrs);
+|    if (error) return 5;
+|    if (pthread_join(worker, NULL)) abort();
+|    return p.result;
+|}
+put source/benchmark.sh
+|#!/bin/sh
+|set -eu
+|root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
+|name="length-tree"
+|. "$root/examples/learn-fold/bench/run.sh"
+put source/domain.json
+|{
+|  "kind": "tree",
+|  "max_nodes": 3,
+|  "values": [0, 5]
+|}
+put source/inputs.json
+|[
+|  {"supply":4,"demand":9,"left":null,"right":null},
+|  {"supply":5,"demand":9,"left":null,"right":null},
+|  {"supply":0,"demand":0,"left":null,"right":null},
+|  {"supply":5,"demand":0,"left":null,"right":null},
+|  {"supply":40,"demand":200,"left":null,"right":null},
+|  {"supply":240,"demand":7,"left":null,"right":null},
+|  {"supply":4,"demand":1,"left":{"supply":5,"demand":2,"left":null,"right":null},"right":null},
+|  {"supply":5,"demand":3,"left":{"supply":4,"demand":8,"left":null,"right":null},"right":null},
+|  {"supply":5,"demand":1,"left":null,"right":{"supply":7,"demand":30,"left":null,"right":null}},
+|  {"supply":17,"demand":10,"left":{"supply":5,"demand":1,"left":null,"right":null},"right":{"supply":10,"demand":20,"left":null,"right":null}},
+|  {"supply":6,"demand":3,"left":{"supply":5,"demand":2,"left":null,"right":null},"right":{"supply":4,"demand":9,"left":null,"right":null}},
+|  {"supply":10,"demand":150,"left":{"supply":2,"demand":90,"left":null,"right":null},"right":{"supply":11,"demand":180,"left":null,"right":null}},
+|  {"supply":250,"demand":20,"left":{"supply":4,"demand":4,"left":null,"right":null},"right":{"supply":8,"demand":12,"left":null,"right":null}},
+|  {"supply":4,"demand":7,"left":{"supply":21,"demand":34,"left":{"supply":5,"demand":6,"left":null,"right":null},"right":null},"right":{"supply":9,"demand":11,"left":null,"right":null}},
+|  {"supply":20,"demand":7,"left":{"supply":0,"demand":30,"left":{"supply":17,"demand":4,"left":null,"right":null},"right":{"supply":7,"demand":3,"left":null,"right":null}},"right":{"supply":5,"demand":4,"left":null,"right":{"supply":1,"demand":50,"left":null,"right":null}}},
+|  {"supply":0,"demand":3,"left":{"supply":4,"demand":2,"left":null,"right":null},"right":{"supply":3,"demand":10,"left":null,"right":{"supply":2,"demand":55,"left":null,"right":null}}}
+|]
+put source/src/tree.mkt
+|fn visit_labels(n: &Tree, fuel: u64, out: &mut Vec<[u8; 2]>) -> u64
+|    uses alloc
+|    decreases fuel
+|{
+|    if fuel == 0 {
+|        return 0;
+|    }
+|    let left = match n.left {
+|        Some(node) => visit_labels(&(*node), fuel - 1, &mut out),
+|        None => 0u64,
+|    };
+|    if left == u64::MAX {
+|        return u64::MAX;
+|    }
+|    let right = match n.right {
+|        Some(node) => visit_labels(&(*node), fuel - 1, &mut out),
+|        None => 0u64,
+|    };
+|    if right == u64::MAX {
+|        return u64::MAX;
+|    }
+|    let a = (n.supply as u64) + (left & 255u64) + (right & 255u64);
+|    let b = (n.demand as u64) + ((left >> 8) & 255u64) + ((right >> 8) & 255u64);
+|    let have = if a > 255 { 255u8 } else { a as u8 };
+|    let want = if b > 255 { 255u8 } else { b as u8 };
+|    // Test the local reading. The returned state still includes every child.
+|    if n.supply >= 5 {
+|        let ready = vec_try_reserve(&mut out, 1);
+|        if !ready {
+|            return u64::MAX;
+|        }
+|        vec_push(&mut out, [have, want]);
+|        let more = vec_try_reserve(&mut out, 1);
+|        if !more {
+|            return u64::MAX;
+|        }
+|        vec_push(&mut out, [have, want]);
+|    }
+|    (have as u64) + (want as u64) * 256u64
+|}
+|
+|pub fn labels(n: &Tree) -> Vec<[u8; 2]> {
+|    let mut out: Vec<[u8; 2]> = vec_new();
+|    let state = visit_labels(&n, u64::MAX, &mut out);
+|    if state == u64::MAX {
+|        return vec_new();
+|    }
+|    if (match n.left {
+|        Some(_) => false,
+|        None => true,
+|    })
+|        && (match n.right {
+|            Some(_) => false,
+|            None => true,
+|        })
+|        && out.len() > 2 {
+|        return vec_new();
+|    }
+|    out
+|}
+|
+|pub fn both(n: &Tree) -> Vec<[u8; 2]> {
+|    labels(&n)
+|}
+put source/src/tree.spec.mkt
+|pub struct Tree {
+|    pub supply: u8,
+|    pub demand: u8,
+|    pub left: Option<Box<Tree>>,
+|    pub right: Option<Box<Tree>>,
+|}
+|
+|/// Emit each qualifying subtotal twice after visiting both children.
+|pub fn labels(n: &Tree) -> Vec<[u8; 2]>
+|    uses alloc
+|    ensures n.left == None && n.right == None ==> result.len() <= 2;
+|
+|pub fn both(n: &Tree) -> Vec<[u8; 2]>
+|    uses alloc
+|    ensures n.left == None && n.right == None ==> result.len() <= 2;
+|
+|example labels(Tree { supply: 4, demand: 9, left: None, right: None }) admits [];
+|example labels(Tree { supply: 5, demand: 9, left: None, right: None }) admits [[5, 9], [5, 9]];
+|example labels(Tree { supply: 5, demand: 9, left: None, right: None }) forbids [
+|    [5, 9],
+|    [5, 9],
+|    [5, 9],
+|];
+|example both(Tree { supply: 4, demand: 9, left: None, right: None }) admits [];
+|example both(Tree { supply: 5, demand: 9, left: None, right: None }) admits [[5, 9], [5, 9]];
+|example both(Tree { supply: 5, demand: 9, left: None, right: None }) forbids [
+|    [5, 9],
+|    [5, 9],
+|    [5, 9],
+|];
+run source
+arg learn
+arg --compare
+arg --item
+arg tree::labels
+arg --as
+arg tree::both
+arg --prove-equivalent
+arg domain.json
+arg --out
+arg @W/len-tree
+exit 0
+out
+|tree::labels → tree::both. Proved equivalence on all 356 inputs in the declared finite tree domain.
+|Checked package and learn.json written to @W/len-tree
+err
+|     Makotoc  front end checked treemarks 0.1.0 (3 source files; Core sha256:be021ba0c360303ff5232a7528a12c016daf8bf70dccae2803ce501fdc286497)
+|     Kamotsu  native witnesses for treemarks: @
+|     Makotoc  proof replay accepted all 38 obligations (makoto-linear/4)
+| Interpreter  example tree::@example1 (tree::labels contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example tree::@example2 (tree::labels contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example tree::@example3 (tree::labels contract forbids the stated outcome) ... ok
+| Interpreter  example tree::@example4 (tree::both contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example tree::@example5 (tree::both contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example tree::@example6 (tree::both contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same source/Kamotsu.toml len-tree/Kamotsu.toml
+keep len-tree/learn.json
+|{
+|  "as": "tree::both",
+|  "equivalence": {
+|    "allocation": "no injected failures, successful results only, capacity ignored",
+|    "candidate_digest": "a22b05b84ee5fa5fbf4b0ac47cca5bf536e123d02c0e630a28f4a7f8ac213d94",
+|    "candidate_steps": 59920,
+|    "coordinates": 2056,
+|    "domain": {
+|      "kind": "tree",
+|      "max_nodes": 3,
+|      "values": [
+|        0,
+|        5
+|      ]
+|    },
+|    "inputs": 356,
+|    "method": "exhaustive-interpreter-v1",
+|    "output_rows": 1028,
+|    "scope": "returned row count, order and contents on the declared finite domain",
+|    "status": "proved",
+|    "teacher_digest": "a598fb1472f6d150a2d676c93dc0228eb4c331b3229d497e0ac4c1b5e8cd7079",
+|    "teacher_steps": 59208
+|  },
+|  "input_sources": "sha256:b27b73f5f295610bd7f81cc9bfd1f68b45c0aac16d3137f84f1800c4199b8503",
+|  "item": "tree::labels",
+|  "output_sources": "sha256:b27b73f5f295610bd7f81cc9bfd1f68b45c0aac16d3137f84f1800c4199b8503",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 38
+|  },
+|  "review_digest": "sha256:3ed4202a56a3cf4cba18bc033bcb38fc10d95a1bcb45178f52438b944ac73daa",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:a598fb1472f6d150a2d676c93dc0228eb4c331b3229d497e0ac4c1b5e8cd7079"
+|}
+same source/src/tree.mkt len-tree/src/tree.mkt
+same source/src/tree.spec.mkt len-tree/src/tree.spec.mkt
+run len-tree
+arg learn
+arg --check-equivalence
+exit 0
+out
+|tree::labels → tree::both. Proved equivalence on all 356 inputs in the declared finite tree domain.
+err
+|     Makotoc  front end checked treemarks 0.1.0 (3 source files; Core sha256:be021ba0c360303ff5232a7528a12c016daf8bf70dccae2803ce501fdc286497)
+|     Kamotsu  native witnesses for treemarks: @
+|     Makotoc  proof replay accepted all 38 obligations (makoto-linear/4)
+none
+run source
+arg learn
+arg --compare
+arg --item
+arg tree::labels
+arg --as
+arg tree::both
+arg --prove-equivalent
+arg all
+arg --out
+arg @W/len-all-tree
+exit 1
+out
+err
+|     Makotoc  front end checked treemarks 0.1.0 (3 source files; Core sha256:be021ba0c360303ff5232a7528a12c016daf8bf70dccae2803ce501fdc286497)
+|     Kamotsu  native witnesses for treemarks: @
+|     Makotoc  proof replay accepted all 38 obligations (makoto-linear/4)
+| Interpreter  example tree::@example1 (tree::labels contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example tree::@example2 (tree::labels contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example tree::@example3 (tree::labels contract forbids the stated outcome) ... ok
+| Interpreter  example tree::@example4 (tree::both contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example tree::@example5 (tree::both contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example tree::@example6 (tree::both contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: all-input equivalence unproved: executable Core differs and scalar, control or loop equivalence could not be established
+none

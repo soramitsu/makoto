@@ -108,7 +108,7 @@ for action in build build-checked; do
 done
 for edit in 's/"method":1199}/"method":1209}/' 's/"method":1199}/"method":999}/' 's/"method":1199}/"method":1198}/' '1d' '1p'; do
     sed "$edit" "$wire" > "$work/changed"
-    ! cmp -s "$wire" "$work/changed"
+    ! cmp -s "$wire" "$work/changed" || exit 1
     refuse 1 "$check" "$pkg" "$pin" "$work/changed" --build-checked
 done
 

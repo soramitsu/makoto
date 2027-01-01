@@ -1,0 +1,208 @@
+// Extract report facts from the final library after the caller has
+// independently verified its Ofuda and artifact. These checks bind that
+// replay to the selected source and review. They cannot replay proofs.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::text;
+use cert_value::text_is;
+use cert_value::size;
+use cert_value::first;
+use cert_value::next;
+use cert_text::put;
+use lex_select::Selection;
+use lex_report::Checked;
+
+fn array(d: &Doc, n: usize) -> bool {
+    n != NONE && cert_value::kind(&d,n) == cert_value::ARRAY
+}
+
+fn length(d: &Doc, n: usize, expected: usize) -> bool {
+    array(&d,n) && size(&d,n) == expected
+}
+
+fn count(d: &Doc, parent: usize, name: &[u8], expected: usize) -> bool {
+    let n = find(&d,parent,&name);
+    n != NONE && cert_value::kind(&d,n) == cert_value::INTEGER
+        && expected <= (i64::MAX as usize) && cert_value::value(&d,n) == (expected as i64)
+}
+
+fn digest(d: &Doc, n: usize) -> bool uses alloc {
+    let value = text(&d,n);
+    cert_digest::is_digest(&value)
+}
+
+fn source(d: &Doc, root: usize, tree: &[u8]) -> bool uses alloc {
+    let sources = find(&d,root,b"sources");
+    let files = find(&d,sources,b"files");
+    if !array(&d,files) || size(&d,files) == 0 || !cert_digest::is_digest(&tree)
+        || !text_is(&d,find(&d,sources,b"tree"),&tree) { return false; }
+    let records = cert_value::canonical(&d,files);
+    let computed = cert_digest::of(b"source-tree",&records);
+    std::bytes::equal(&computed,&tree)
+}
+
+// A library publishes its canonical Core as the artifact. The two
+// identities use different digest tags over the very same bytes.
+fn artifact(d: &Doc, root: usize, core: &[u8]) -> bool uses alloc {
+    let package = find(&d,root,b"package");
+    let name = text(&d,find(&d,package,b"name"));
+    let build = find(&d,root,b"codegen");
+    let file = find(&d,root,b"artifact");
+    if name.len() == 0 || core.len() == 0 || !text_is(&d,find(&d,package,b"kind"),b"lib")
+        || !text_is(&d,find(&d,build,b"evidence_kind"),b"canonical-core-rebuild")
+        || !cert_value::is_true(&d,find(&d,build,b"reproducible"))
+        || !text_is(&d,find(&d,file,b"name"),&name)
+        || !count(&d,file,b"size",core.len()) { return false; }
+    let binary = cert_digest::of(b"artifact",&core);
+    let program = cert_digest::of(b"core",&core);
+    text_is(&d,find(&d,file,b"digest"),&binary) && text_is(&d,find(&d,root,b"core"),&program)
+}
+
+// The unsigned review describes the sealed interface of this fresh,
+// standalone module. It contains no approval or executable digest.
+fn review(d: &Doc, root: usize, r: &Doc, payload: usize, module: &[u8]) -> bool uses alloc {
+    let interfaces = find(&d,root,b"interfaces");
+    let grants = find(&d,find(&d,root,b"capabilities"),b"granted");
+    let policy = find(&d,root,b"package_policy");
+    if !length(&d,interfaces,1) || !length(&d,grants,0)
+        || !text_is(&d,find(&d,policy,b"verdict"),b"pass")
+        || !digest(&d,find(&d,policy,b"digest")) { return false; }
+    let interface = first(&d,interfaces);
+    if !text_is(&d,find(&d,interface,b"module"),&module)
+        || !digest(&d,find(&d,interface,b"digest")) { return false; }
+    let name = text(&d,find(&d,find(&d,root,b"package"),b"name"));
+    let edition = text(&d,find(&d,root,b"edition"));
+    let language = text(&d,find(&d,find(&d,root,b"toolchain"),b"makoto"));
+    let identity = text(&d,find(&d,policy,b"digest"));
+    size(&r,payload) == 9 && text_is(&r,find(&r,payload,b"schema"),b"makoto.specification-review.v1")
+        && text_is(&r,find(&r,payload,b"kind"),b"lib")
+        && text_is(&r,find(&r,payload,b"package"),&name)
+        && edition.len() > 0 && text_is(&r,find(&r,payload,b"edition"),&edition)
+        && language.len() > 0 && text_is(&r,find(&r,payload,b"language"),&language)
+        && text_is(&r,find(&r,payload,b"policy"),&identity)
+        && length(&r,find(&r,payload,b"dependencies"),0)
+        && length(&r,find(&r,payload,b"grants"),0)
+        && cert_value::same(&d,interfaces,&r,find(&r,payload,b"interfaces"))
+}
+
+// The selected declaration contains the admits lines first, then the
+// forbids lines. Each line has one well-formedness goal and one outcome.
+fn side(d: &Doc, rows: usize, module: &[u8], offset: usize, wanted: usize,
+        goals: &mut Vec<usize>) -> bool uses alloc {
+    if !length(&d,rows,wanted) { return false; }
+    let mut row = first(&d,rows);
+    for i in 0usize..wanted {
+        let mut name = cert_text::copy(&module);
+        put(&mut name,b"::@example");
+        cert_text::number(&mut name,(offset+i+1) as u64);
+        let pair = find(&d,row,b"goals");
+        if !text_is(&d,find(&d,row,b"example"),&name) || !length(&d,pair,2) { return false; }
+        let a = first(&d,pair);
+        let b = next(&d,a);
+        let left = cert_text::fill(b"{}#d.example.1",&name,b"",b"");
+        let right = cert_text::fill(b"{}#d.example.2",&name,b"",b"");
+        if !text_is(&d,a,&left) || !text_is(&d,b,&right) { return false; }
+        cert_text::cell(&mut goals,a);
+        cert_text::cell(&mut goals,b);
+        row = next(&d,row);
+    }
+    true
+}
+
+fn examples(d: &Doc, root: usize, target: &[u8], module: &[u8], chosen: &Selection,
+            goals: &mut Vec<usize>) -> bool uses alloc {
+    let records = find(&d,root,b"examples");
+    if !length(&d,records,1) || chosen.admits > 11 || chosen.forbids > 11 { return false; }
+    let record = first(&d,records);
+    let exempt = find(&d,record,b"exempt");
+    text_is(&d,find(&d,record,b"function"),&target)
+        && exempt != NONE && cert_value::kind(&d,exempt) == cert_value::NULL
+        && side(&d,find(&d,record,b"positive"),&module,0,chosen.admits,&mut goals)
+        && side(&d,find(&d,record,b"negative"),&module,chosen.admits,chosen.forbids,&mut goals)
+}
+
+// Count the actual proved obligations, including both goals of every
+// published example. The probe's replay totals are never used here.
+fn proved(d: &Doc, rows: usize, target: &[u8], goals: &[usize]) -> Option<usize> uses alloc {
+    if !array(&d,rows) || size(&d,rows) <= goals.len() { return None; }
+    let mut ids: Vec<usize> = vec_new();
+    let mut checked = 0usize;
+    let mut postcondition = false;
+    let mut prefix = cert_text::copy(&target);
+    put(&mut prefix,b"#");
+    let mut row = first(&d,rows);
+    while row != NONE {
+        let id = find(&d,row,b"id");
+        let name = text(&d,id);
+        let class = find(&d,row,b"class");
+        if name.len() == 0 || !text_is(&d,find(&d,row,b"status"),b"proved")
+            || !length(&d,find(&d,row,b"depends_on"),0)
+            || !digest(&d,find(&d,row,b"goal")) || !digest(&d,find(&d,row,b"evidence")) {
+            return None;
+        }
+        if text_is(&d,class,b"example") {
+            if checked >= goals.len() || !text_is(&d,goals[checked],&name) { return None; }
+            checked += 1;
+        } else if text_is(&d,class,b"postcondition") && std::bytes::starts_with(&name,&prefix) {
+            postcondition = true;
+        }
+        cert_text::cell(&mut ids,id);
+        row = next(&d,row);
+    }
+    if checked != goals.len() || !postcondition { return None; }
+    let duplicates = cert_value::repeated(&d,&ids);
+    if duplicates.len() != 0 { return None; }
+    Some(ids.len())
+}
+
+pub fn checked(receipt: &[u8], core: &[u8], review_payload: &[u8], tree: &[u8], target: &[u8],
+               chosen: &Selection, problem: &mut Vec<u8>) -> Option<Checked> uses alloc {
+    cert_text::reset(&mut problem,b"");
+    let mut d = cert_value::new();
+    let root = cert_json::read(&receipt,&mut d,&mut problem);
+    if root == NONE { return None; }
+    let mut r = cert_value::new();
+    let payload = cert_json::read(&review_payload,&mut r,&mut problem);
+    if payload == NONE { return None; }
+    if !source(&d,root,&tree) {
+        put(&mut problem,b"the verified source tree differs from the final learned library");
+        return None;
+    }
+    if !artifact(&d,root,&core) {
+        put(&mut problem,b"the verified Core artifact differs from the final learned library");
+        return None;
+    }
+    let sep = std::bytes::find(&target,b"::",0);
+    if sep == 0 || sep == target.len() || sep+2 == target.len()
+        || !review(&d,root,&r,payload,&target[0..sep]) {
+        put(&mut problem,b"the review does not describe the verified learned interface");
+        return None;
+    }
+    let tools = find(&d,root,b"toolchain");
+    let profile = text(&d,find(&d,tools,b"saniwa_profile"));
+    if !std::bytes::equal(&profile,b"makoto-linear/4") {
+        put(&mut problem,b"the learned library requires the makoto-linear/4 proof profile");
+        return None;
+    }
+    let mut goals: Vec<usize> = vec_new();
+    if !examples(&d,root,&target,&target[0..sep],&chosen,&mut goals) {
+        put(&mut problem,b"the verified examples do not match the selected target and counts");
+        return None;
+    }
+    put(&mut problem,b"the verified obligations are incomplete or inconsistent");
+    let rows = find(&d,root,b"obligations");
+    let accepted = proved(&d,rows,&target,&goals)?;
+    let total = size(&d,rows);
+    let summary = find(&d,root,b"summary");
+    let ledger = find(&d,root,b"assumptions");
+    if !array(&d,ledger) || accepted != total || !count(&d,summary,b"total",total)
+        || !count(&d,summary,b"proved",accepted) || !count(&d,summary,b"assumed",0)
+        || !count(&d,summary,b"open",0) { return None; }
+    let source_tree = cert_text::copy(&tree);
+    let review_id = cert_digest::of(b"review",&review_payload);
+    let facts = Checked { tree: source_tree, review: review_id, profile: profile,
+                          obligations: total, proved: accepted, assumptions: size(&d,ledger) };
+    cert_text::reset(&mut problem,b"");
+    Some(facts)
+}

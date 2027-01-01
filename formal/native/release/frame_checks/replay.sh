@@ -132,7 +132,7 @@ success_proof() {
             jq -cS --rawfile audit "$native/core_axioms.lean.inc" '.+{audit:$audit}' "$work/trace" >"$work/job"
             "$MAKOTO_TERM_PROJECTION" "$operation" "$work/job" >"$work/packet"
             module=$(jq -er '.[0]' "$work/packet")
-            [[ $module =~ ^Frame(Seal|Copy)(Actions|Admission)$ ]]
+            [[ $module =~ ^Frame(Seal|Copy)(Actions|Admission)$ ]] || return 1
             folder=$out/$mode-$label
             mkdir -p "$folder"
             jq -ejr '.[1]' "$work/packet" >"$folder/$module.lean"
@@ -229,7 +229,7 @@ fi
 if [[ -n $prior ]]; then cmp "$prior" "$work/prior"; fi
 for key in image core artifact ofuda definitions; do cmp "$inputs/$key" "$work/$key"; done
 "$checker" "$mode-report" "$work" "$out" >"$work/result"
-[[ ! -d $out/$name ]]
+[[ ! -d $out/$name ]] || exit 1
 mv "$work/result" "$out/$name"
 if [[ $mode = crc ]]; then
     jq -r '"Checked both signed frame writer successes with the CRC return and byte transfers in \(.image_sha256)."' "$out/$name"

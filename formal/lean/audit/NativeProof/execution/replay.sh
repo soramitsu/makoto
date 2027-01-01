@@ -27,36 +27,32 @@ setup_execution() {
     setup_receipts ${args[@]+"${args[@]}"}
     if [[ -n $driver ]]; then MAKOTOC=$driver; fi
     production_makotoc
+    # The front end of toolchain/front is one program and takes --std. An
+    # installed makotoc has neither property.
+    if [[ -d $(dirname "$MAKOTOC")/../libexec/makoto ]]; then
+        echo "$MAKOTOC is an installed compiler, --makotoc takes the program of toolchain/front/check.sh" >&2
+        return 2
+    fi
     cp "$MAKOTOC" "$work/makotoc"
     if [[ -z ${EXECUTION:-} ]]; then
         build_kernel_tool execution
         EXECUTION=$work/execution/target/debug/execution
-    fi
-    if [[ -z ${RUNTIME_RVALUES:-} ]]; then
-        build_kernel_tool runtime_rvalues
-        RUNTIME_RVALUES=$work/runtime_rvalues/target/debug/runtime_rvalues
     fi
     if [[ $execution_kind == loop ]]; then
         if [[ -z ${RECEIPT_IDENTITY:-} ]]; then
             build_kernel_tool receipt_identity
             RECEIPT_IDENTITY=$work/receipt_identity/target/debug/receipt_identity
         fi
-        if [[ -z ${RUNTIME_FRAMES:-} ]]; then
-            build_kernel_tool runtime_frames
-            RUNTIME_FRAMES=$work/runtime_frames/target/debug/runtime_frames
-        fi
     fi
 }
 
+# The statement, loop and contract rules that the proofs assume are pinned in
+# host_call/reviewed.txt. host_call/test.sh has their controls.
 check_interpreter() {
-    local runtime=$root/crates/makoto-interp/src
-    "$RUNTIME_RVALUES" slots "$runtime/value.rs" "$runtime/exec.rs" "$here"
-    if [[ $1 == Executed ]]; then
-        KAMOTSU=$KAMOTSU bash "$here/lowering.sh" loop_goals
-        "$RUNTIME_FRAMES" fold "$here/runtime_frames/guards.rs.in" "$runtime/exec/fold.rs"
-    fi
-    "$EXECUTION" rules "$1" "$here/execution/Rules.json" "$runtime"/{exec,value,spec_eval}.rs \
-        "$here/runtime_arithmetic"/{big_binary,big_shift}.rs.in
+    . "$here/host_call/tools.sh"
+    host_call_program
+    host_reviewed
+    if [[ $1 == Executed ]]; then KAMOTSU=$KAMOTSU bash "$here/lowering.sh" loop_goals; fi
 }
 
 release_core() {

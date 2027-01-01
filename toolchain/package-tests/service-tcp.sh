@@ -2,6 +2,7 @@
 # one way to close it on every path, and verified programs that receive from
 # a peer on this host (kotowari/09 section 4, S2-25). They need the program nc.
 . "$here/lib.sh"
+grown
 command -v nc > /dev/null || skip 'because this host has no nc for the other end of a connection'
 free_port
 client() { # DIRECTORY GRANT

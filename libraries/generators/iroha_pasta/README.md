@@ -56,7 +56,7 @@ kamotsu --package "$pkg" generate --check &&
 To exercise the regression against that checkout, run the command below. It checks the pristine source archive, removes both outputs and regenerates them. It compares each result with the original Git bytes and checks that the compiler produces the same Core. It also runs the pinned tool with permission removed for its second input and then its second output. Both runs must report the denied path and preserve the previous output files.
 
 ```sh
-KAMOTSU_TEST_IROHA_PASTA="$pkg" cargo test --locked --offline -p kamotsu --test iroha_pasta_generator -- --ignored --nocapture
+IROHA_PASTA="$pkg" sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu pasta-generator
 ```
 
 The package also documents how to reproduce the pinned Wasm module from its C source. [Upstream tool build instructions](https://github.com/soramitsu/makoto-iroha-pasta/blob/e47c60f9f04448d527f534af7af113c430ce40d2/README.md#generate-vesta-from-pallas)

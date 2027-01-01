@@ -19,7 +19,7 @@ binary directory. Extract the source JSON from the accompanying
 qualification archive. From the repository root, set `bundle` to the directory containing the two source files.
 
 ```sh
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 d=formal/native/reconciliation
 sh "$d/trajectory.sh" --bundle "$bundle/trajectory.json" \
   --lean-bin "$LEAN_BIN" --jobs 3 --handlers
@@ -66,7 +66,7 @@ the input bytes. Omit it and supply `--lean-bin` to run the proofs too.
 
 ```sh
 e=target/services-02
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/trajectory_blocks/test.sh"
 sh "$d/trajectory_pages/test.sh"
 sh "$d/trajectory_sources/test.sh"

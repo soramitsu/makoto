@@ -12,7 +12,7 @@ WORKSPACE = HERE.parents[2]
 sys.path.insert(0, str(WORKSPACE))
 from fields.evidence import reject_zero_weights
 from libraries import checkout
-from libraries.studies.qualification import isolated_env, qualify_export, require
+from libraries.studies.qualification import isolated_env, private_compiler, qualify_export, require
 
 DEPENDENCIES = ("norito", "sha2", "simdutf8")
 MODULES = {"iroha_version": "version_wire", "iroha_data_model": "compact_record"}
@@ -70,15 +70,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path, nargs="?",
                         help="use a complete client or peer export instead of five pinned Git checkouts")
-    parser.add_argument("--kamotsu", type=Path, default=WORKSPACE / "target/release/kamotsu")
+    parser.add_argument("--kamotsu", type=Path, default=WORKSPACE / "target/makoto/bin/kamotsu")
     parser.add_argument("--sanitize", action="store_true")
     parser.add_argument("--controls", action="store_true", help="also reject changed witness weights")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="makoto-records-") as tmp:
         work = Path(tmp).resolve()
-        tool = work / "kamotsu"
-        shutil.copy2(args.kamotsu, tool)
-        tool.chmod(0o555)
+        tool = private_compiler(args.kamotsu, work)
         package = prepare(args.export, work)
         env = isolated_env(work)
         qualify_export(tool, package, env, goals=2980, cases=234,

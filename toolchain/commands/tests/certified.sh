@@ -1,7 +1,8 @@
 # `update` beside compatibility certificates: the label of every changed
 # package, and a root that applies only updates that are certified. The
-# certificates come from `compat`, whose own cases are in compat.sh. The
-# packages are those of the Rust command tests at revision 48cecfbf.
+# certificates come from `compat`, whose own cases are those of
+# toolchain/driver/dr_compat_check.sh. The packages are those of the Rust
+# command tests at revision 48cecfbf. See also labels.sh and pairs.sh.
 . "$tests/lib.sh"
 profile=makoto-linear/3 bare=yes
 # A release of a library whose module is TEXT.

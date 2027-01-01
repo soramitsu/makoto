@@ -1,28 +1,86 @@
-/// Locate one Rust item outside comments and literals. Its closing brace
-/// must be on a separate line at the same indentation as the signature.
-pub fn block(src: &[u8], header: &[u8], nested: bool) -> Option<Vec<u8>>
+/// The kinds of terms: their constants in ob_term.mkt, their constructors in
+/// the Lean model and their numbers, in parallel.
+pub struct Kinds {
+    pub names: Vec<Vec<u8>>,
+    pub tags: Vec<Vec<u8>>,
+    pub values: Vec<u64>,
+}
+
+/// Remove line comments and all spacing outside of strings.
+pub fn compact(text: &[u8]) -> Option<Vec<u8>>
     uses alloc
-    ensures match result { Some(_) => src.len() > header.len(), None => true, };
+    ensures match result { Some(v) => text.len() != 0 || v.len() == 0, None => true, };
 
-example block(b"fn f() {\n x\n}", b"fn f() {", false) == Some([10,32,120,10]);
-example block(b"fn f() {\n}\nfn f() {\n}",b"fn f() {",false) == None;
-example block(b"// fn f() {\n}",b"fn f() {",false) == None;
-example block(b"",b"",false) != Some([]);
+example compact(b"x // f\n b\"a b\"") == Some([120,98,34,97,32,98,34]);
+example compact(b"b\"// x\"") == Some([98,34,47,47,32,120,34]);
+example compact(b"\"unfinished") == None;
+example compact([]) != Some([10]);
 
-/// Extract one capture from an anchored pattern.
-pub fn capture(src: &[u8], pattern: &[u8]) -> Option<Vec<u8>>
+/// The compact text of the one function of this name, from `fn` to its last
+/// brace. A function ends on its first line or at a brace in column zero.
+pub fn function(src: &[u8], name: &[u8]) -> Option<Vec<u8>>
     uses alloc
-    ensures match result { Some(_) => pattern.len() > 0, None => true, };
+    ensures match result { Some(_) => name.len() > 0, None => true, };
 
-example capture(b"(x)",b"(@0@)") == Some([120]);
-example capture(b"(x]",b"(@0@)") == None;
-example capture([],[]) != Some([]);
+example function(b"\nfn f() {\n x\n}\n",b"f") == Some([102,110,102,40,41,123,120,125]);
+example function(b"\npub fn f() { x }\nfn g() {\n}\n",b"f") == Some([102,110,102,40,41,123,120,125]);
+example function(b"\nfn f() { x }\nfn f() { y }\n",b"f") == None;
+example function(b"\n// fn f() { x }\n",b"f") == None;
+example function([],[]) != Some([]);
 
-/// Convert one Rust character to a Lean string.
-pub fn quoted_char(ch: &[u8]) -> Option<Vec<u8>>
+/// Require the exact compact text of one function.
+pub fn declared(src: &[u8], name: &[u8], expected: &[u8]) -> Option<()>
     uses alloc
-    ensures match result { Some(v) => v.len() >= 2, None => true, };
+    ensures match result { Some(_) => name.len() > 0, None => true, };
 
-example quoted_char(b"\xc2\xac") == Some([34,194,172,34]);
-example quoted_char(b"aa") == None;
-example quoted_char([]) != Some([]);
+example declared(b"\nfn f() { x }\n",b"f",b"fnf(){x}") == Some(());
+example declared(b"\nfn f() { y }\n",b"f",b"fnf(){x}") == None;
+example declared([],[],[]) != Some(());
+
+/// Convert one byte string literal to a Lean string. Its bytes must be
+/// UTF-8 and only the escapes of JSON are read.
+pub fn literal(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => text.len() >= 3, None => true, };
+
+example literal(b"b\"\xc2\xac\"") == Some([34,194,172,34]);
+example literal(b"b\"a\\x00\"") == None;
+example literal(b"\"aa\"") == None;
+example literal([]) != Some([]);
+
+/// The text between a fixed beginning and a fixed end.
+pub fn between(text: &[u8], head: &[u8], tail: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => head.len()+tail.len() <= text.len(), None => true, };
+
+example between(b"(x)",b"(",b")") == Some([120]);
+example between(b"(x]",b"(",b")") == None;
+example between([],b"a",b"") != Some([]);
+
+/// Read the numbers of the 31 term kinds. They must rise in the order of the
+/// table and no other term kind may be declared.
+pub fn kinds(src: &[u8]) -> Option<Kinds>
+    uses alloc
+    ensures match result { Some(_) => src.len() > 0, None => true, };
+
+example kinds(b"pub const VAR: u64 = 20;\n") == None;
+example kinds(b"pub const VAR: u64 = 20;\npub const HOLE: u64 = 21;\n") == None;
+example kinds([]) == None;
+example kinds([]) != Some(Kinds { names:[],tags:[],values:[] });
+
+/// The number of a kind by the name of its constant.
+pub fn number(kinds: &Kinds, name: &[u8]) -> Option<u64>
+    ensures match result { Some(_) => name.len() > 0, None => true, };
+
+example number(Kinds { names:[[65]],tags:[[66]],values:[7] },b"A") == Some(7);
+example number(Kinds { names:[[65]],tags:[[66]],values:[7] },b"B") == None;
+example number(Kinds { names:[],tags:[],values:[] },b"") != Some(0);
+
+/// Check the accessors of the term table and the writers of text, which the
+/// other readers take as given.
+pub fn services(src: &[u8]) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => src.len() > 0, None => true, };
+
+example services(b"\nfn kind() { 0 }\n") == None;
+example services([]) != Some(());

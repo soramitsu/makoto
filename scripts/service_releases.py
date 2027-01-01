@@ -39,6 +39,24 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
+def private_compiler(tool, work):
+    """Copy the compiler with the programs that it starts.
+
+    makotoc starts the kamotsu beside it, and kamotsu starts the programs in libexec/makoto beside
+    its directory. Without them they refuse to run. An older compiler has no such directory.
+    """
+    tool = tool.resolve()
+    home = work / "compiler"
+    (home / "bin").mkdir(parents=True)
+    beside = [tool.with_name(name + tool.suffix) for name in ("kamotsu", "makotoc")]
+    for program in {tool, *filter(Path.is_file, beside)}:
+        Path(shutil.copy2(program, home / "bin")).chmod(0o555)
+    programs = tool.parent.parent / "libexec/makoto"
+    if programs.is_dir():
+        shutil.copytree(programs, home / "libexec/makoto")
+    return home / "bin" / tool.name
+
+
 def release_files(pkg, name, release):
     """Windows publishes the generation digest in a file. Unix exposes a directory."""
     path = pkg / "target/release"
@@ -201,12 +219,15 @@ def build_audit(tool, work, name):
 
 
 def audit_delivery(tool, observer, package, cert):
-    """Run the Core observer and native delivery audit without a shell on Windows."""
+    """Run the native delivery audit on the Core that makotoc emits, without a shell on Windows."""
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         program = work / "echo.json"
-        with program.open("xb") as output:
-            subprocess.run([observer.resolve(), package.resolve()], stdout=output, check=True)
+        core = subprocess.run([observer.resolve(), "emit-core", package.resolve()],
+                              stdout=subprocess.PIPE, check=True).stdout
+        # makotoc ends the Core with a line feed. The certificate names the Core without it.
+        require(core.endswith(b"}\n"), "makotoc emitted no Core")
+        program.write_bytes(core[:-1])
         audit = build_audit(tool, work, "echo_audit")
         subprocess.run([audit, "delivery", program, cert], check=True)
 

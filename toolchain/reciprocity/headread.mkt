@@ -1,6 +1,12 @@
-// Project the cache hit, direct return and LET branch in kernel.mkt::head,
-// plus sort_of, open_body and the opening path of replace. The APP arm
-// of head and the closing path of replace are outside this projection.
+// Project the cache hit, direct return, LET and beta branches of head,
+// plus sort_of, open_body, replace, and the APP and closing paths of synth.
+// Equal mode also checks the wrapper and the paths returning true
+// before speculation or after reducing both inputs without speculation.
+// Structural mode continues through recursive application comparison.
+// Speculate mode checks both loops and the complete compare body.
+// Fresh mode follows the serial increment through the call to node.
+// Neutral mode follows head through rebuilding an application when
+// its reduced function is neither a lambda, a successor nor an APP.
 mod prooflex;
 mod cpattern;
 use prooflex::Scan;
@@ -28,15 +34,35 @@ struct Opening {
     next: usize, body: usize, bound: usize, arg: usize, zero: usize,
     start: usize, close: usize, fuel: usize,
 }
+struct Beta { first: usize, lam: usize, again: usize }
+struct Fresh { enabled: bool, next: usize }
+struct Neutral { enabled: bool, succ: usize, build: usize, spine: usize, rec: usize }
+struct Application {
+    tag: usize, function: usize, head: usize, product: usize, argument: usize, equal: usize,
+}
+struct Comparison {
+    enabled: bool, tries: usize, limit: usize, budget: usize, charge: usize, zero: usize,
+    left: usize, right: usize, first: usize, second: usize,
+}
+struct Structural {
+    enabled: bool, pi: usize, lam: usize, app: usize, first: usize, tag: usize, second: usize,
+}
+struct Speculation {
+    enabled: bool, start: usize, limit: usize, left: usize, right: usize, depth: usize, tries: usize,
+}
+struct Sites { app: usize, binder: usize }
 struct Replacement {
     budget: usize, fuel: usize, charge: usize, loose: usize, bound: usize,
     pi: usize, lam: usize, app: usize, bind: usize, flat: usize, next: usize,
     left: usize, right: usize,
 }
-struct Headers { proto: [usize;8], body: [usize;8] }
+struct Closing {
+    free: usize, bound: usize, zero: usize, start: usize, close: usize, fuel: usize, pi: usize,
+}
+struct Headers { proto: [usize;13], body: [usize;13] }
 // Numbered functions have one identity per translation unit. Bind
 // their references, including calls outside the projected functions.
-// For node only its declaration, definition and rebuild call are needed.
+// The node implementation is checked separately by nodestore.
 fn role(token: &[u8]) -> usize {
     if function(&token,b"_tag") { return 0; }
     if function(&token,b"_first") { return 1; }
@@ -46,13 +72,23 @@ fn role(token: &[u8]) -> usize {
     if function(&token,b"_open_body") { return 5; }
     if function(&token,b"_replace") { return 6; }
     if function(&token,b"_node") { return 7; }
-    8
+    if function(&token,b"_synth") { return 8; }
+    if function(&token,b"_fresh") { return 9; }
+    if function(&token,b"_equal") { return 10; }
+    if function(&token,b"_compare") { return 11; }
+    if function(&token,b"_spine") { return 12; }
+    13
 }
 fn binding(i: usize) -> usize {
-    // Slots 248 and 249 belong to record identities. This reader never
-    // binds Xdescribe or Xdecimal, so their slots are available.
+    // Use six slots reserved for cpattern placeholders not used by
+    // this reader. Keep the shared run, skip and record slots intact.
     if i == 6 { return 247; }
     if i == 7 { return 246; }
+    if i == 8 { return 245; }
+    if i == 9 { return 243; }
+    if i == 10 { return 242; }
+    // Each projection selects at most one of compare and spine.
+    if i == 11 || i == 12 { return 240; }
     250+i
 }
 fn reference(s: &[u8], p: &mut Scan, n: &Names, k: usize) -> bool {
@@ -61,7 +97,7 @@ fn reference(s: &[u8], p: &mut Scan, n: &Names, k: usize) -> bool {
         None => { return false; },
     }
 }
-fn locate(s: &[u8], n: &mut Names, h: &mut Headers) -> Option<()> {
+fn locate(s: &[u8], n: &mut Names, h: &mut Headers, extra: usize) -> Option<()> {
     let mut p = Scan { at: 0 };
     let mut depth = 0usize;
     let mut cond = 0usize;
@@ -86,7 +122,7 @@ fn locate(s: &[u8], n: &mut Names, h: &mut Headers) -> Option<()> {
             let i = lex(&s,&mut p)?;
             if fresh { start = i; }
             let r = role(&s[i..p.at]);
-            if r < 7 || (r == 7 && depth == 0) {
+            if r < 7 || r == 8 || r == 10 || r == extra || (r < 11 && depth == 0) {
                 let k = binding(r);
                 if n.end[k] == 0 {
                     n.at[k] = i;
@@ -118,13 +154,15 @@ fn locate(s: &[u8], n: &mut Names, h: &mut Headers) -> Option<()> {
 }
 fn signature(s: &[u8], n: &mut Names, a: &mut Spans, i: usize, start: usize, proto: bool) -> Option<usize> {
     let mut p = Scan { at: start };
-    if i < 3 {
+    if i < 3 || i == 12 {
         if !eat(&s,&mut p,&mut n,b"m_usize") { return None; }
+    } else if i == 10 || i == 11 {
+        if !eat(&s,&mut p,&mut n,b"m_opt_bool") { return None; }
     } else if !eat(&s,&mut p,&mut n,b"m_opt_usize") { return None; }
     if !reference(&s,&mut p,&n,binding(i)) { return None; }
     if i < 3 {
         if !eat(&s,&mut p,&mut n,b"(const Rarena *v_a,m_usize v_t)") { return None; }
-    } else if i == 3 {
+    } else if i == 3 || i == 8 {
         if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_t,m_usize v_depth)") { return None; }
     } else if i == 4 {
         if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_ty)") { return None; }
@@ -134,7 +172,15 @@ fn signature(s: &[u8], n: &mut Names, a: &mut Spans, i: usize, start: usize, pro
         if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_t,m_usize v_arg,m_usize v_depth,m_bool v_close,m_usize v_fuel)") {
             return None;
         }
-    } else if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_k,m_usize v_x,m_usize v_y)") { return None; }
+    } else if i == 7 {
+        if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_k,m_usize v_x,m_usize v_y)") { return None; }
+    } else if i == 10 {
+        if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_l,m_usize v_r,m_usize v_depth)") { return None; }
+    } else if i == 11 {
+        if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_l,m_usize v_r,m_usize v_depth,m_usize v_tries)") { return None; }
+    } else if i == 12 {
+        if !eat(&s,&mut p,&mut n,b"(const Rarena *v_a,m_usize v_t,m_usize v_n)") { return None; }
+    } else if !eat(&s,&mut p,&mut n,b"(Rarena *v_a,m_usize v_k,m_usize v_ty)") { return None; }
     if proto {
         if !eat(&s,&mut p,&mut n,b";") { return None; }
     } else if !eat(&s,&mut p,&mut n,b"{") { return None; }
@@ -146,6 +192,7 @@ fn runtime(s: &[u8], n: &mut Names, a: &mut Spans) -> Option<()> {
     once(&s,&mut n,&mut a,b"typedef uint64_t m_u64, m_usize;")?;
     once(&s,&mut n,&mut a,b"typedef __int128 m_int;")?;
     once(&s,&mut n,&mut a,b"typedef struct {m_bool some; m_usize value;} m_opt_usize;")?;
+    once(&s,&mut n,&mut a,b"typedef struct {m_bool some; m_bool value;} m_opt_bool;")?;
     once(&s,&mut n,&mut a,b"typedef struct {m_usize *data; m_usize len,cap;} m_slots;")?;
     once(&s,&mut n,&mut a,b"typedef struct {const m_u64 *data; m_usize len;} m_words;")?;
     once(&s,&mut n,&mut a,b"typedef struct {m_slots field_data; m_slots field_buckets; m_slots field_rules; m_usize field_fresh; m_usize field_budget; m_usize field_want; m_usize field_got; m_usize field_site;} Rarena;")?;
@@ -172,6 +219,21 @@ fn small(s: &[u8], p: &mut Scan) -> Option<usize> {
     let v = number(&s,&mut p,b"ULL")?;
     if v > 11 { return None; }
     Some(v)
+}
+// Read the new serial from the same field that received the checked
+// sum. The arguments to node are the arena, kind, new serial and type.
+fn fresh_body(s: &[u8], p: &mut Scan, n: &mut Names) -> Option<usize> {
+    if !eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; m_usize D1 = v_a->field_fresh; m_usize D2 =") {
+        return None;
+    }
+    let next = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; v_a->field_fresh = add(T1,T2,UINT64_MAX);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D3 = v_a->field_fresh; m_usize v_id = T3;")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D4 = v_a; m_usize D5 = v_k; m_usize D6 = v_id; m_usize D7 = v_ty;")
+        || !eat(&s,&mut p,&mut n,b"m_opt_usize D8 =")
+        || !reference(&s,&mut p,&n,binding(7))
+        || !eat(&s,&mut p,&mut n,b"(T4,T5,T6,T7); return T8; }") { return None; }
+    Some(next)
 }
 fn limit(s: &[u8], p: &mut Scan) -> Option<usize> {
     let v = number(&s,&mut p,b"ULL")?;
@@ -231,18 +293,20 @@ fn cached(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Path) -> Option<()> {
     Some(())
 }
 // Match the delimiters of skipped arms and forbid directives and labels.
-// The closing arm uses the exact WORDS macro checked by cpattern::shape.
-// Both arms remain included in the macro hygiene scan.
-fn skipped(s: &[u8], p: &mut Scan, closing: bool) -> Option<()> {
+// The outer synth scan allows the exact WORDS macro checked by shape.
+// Only the speculative comparison contains loops with nested breaks.
+// Skipped regions remain included in the macro hygiene scan.
+fn compound(s: &[u8], p: &mut Scan, words: bool, speculation: bool) -> Option<()> {
     let mut ends = [0u8;64];
     ends[0] = 125;
     let mut depth = 1usize;
     while depth != 0 {
         let i = lex(&s,&mut p)?;
         let c = s[i];
-        if c == 35 || c == 58 || (!closing && same(&s[i..p.at],b"WORDS")) || same(&s[i..p.at],b"LIT")
+        if c == 35 || c == 58 || (!words && same(&s[i..p.at],b"WORDS")) || same(&s[i..p.at],b"LIT")
             || same(&s[i..p.at],b"f_main") || same(&s[i..p.at],b"goto") || same(&s[i..p.at],b"case")
-            || same(&s[i..p.at],b"default") || same(&s[i..p.at],b"break") || same(&s[i..p.at],b"continue") {
+            || same(&s[i..p.at],b"default") || same(&s[i..p.at],b"continue")
+            || (same(&s[i..p.at],b"break") && (!speculation || depth == 1 || ends[depth-1] != 125)) {
             return None;
         }
         if c == 123 || c == 40 || c == 91 {
@@ -257,6 +321,9 @@ fn skipped(s: &[u8], p: &mut Scan, closing: bool) -> Option<()> {
         }
     }
     Some(())
+}
+fn skipped(s: &[u8], p: &mut Scan, words: bool) -> Option<()> {
+    compound(&s,&mut p,words,false)
 }
 fn alternative(s: &[u8], p: &mut Scan) -> Option<()> {
     skipped(&s,&mut p,false)
@@ -279,7 +346,26 @@ fn replace_entry(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Replacement) -> 
         || !eat(&s,&mut p,&mut n,b"(T11,T12); m_usize v_k = T13; const Rarena *D14 = v_a; m_usize D15 = v_t; m_usize D16 =")
         || !reference(&s,&mut p,&n,binding(1))
         || !eat(&s,&mut p,&mut n,b"(T14,T15); m_usize v_x = T16; m_bool D17 = v_close; if (T17) {") { return None; }
-    skipped(&s,&mut p,true)
+    Some(())
+}
+// Closing can return the original handle if the target's identifier is
+// above the free bound. A direct hit allocates a bound index at depth.
+fn replace_close(s: &[u8], p: &mut Scan, n: &mut Names, z: &mut Closing) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_usize D95 = v_t; m_usize D96 =") { return None; }
+    z.free = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D97 = add(T95,T96,UINT64_MAX); m_usize D98 = word(WORDS(v_a->field_data),T97);")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D99 = v_a; m_usize D100 = v_arg; m_usize D101 =")
+        || !reference(&s,&mut p,&n,binding(1))
+        || !eat(&s,&mut p,&mut n,b"(T99,T100); m_bool D102 = (m_int)T98<(m_int)T101; if (T102) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D103 = v_t; m_opt_usize D104 = (m_opt_usize){1,T103}; return T104; } else { }")
+        || !eat(&s,&mut p,&mut n,b"m_usize D105 = v_t; m_usize D106 = v_arg; m_bool D107 = (m_int)T105==(m_int)T106;")
+        || !eat(&s,&mut p,&mut n,b"if (T107) { Rarena *D108 = v_a; m_usize D109 =") { return None; }
+    z.bound = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D110 = v_depth; m_usize D111 =") { return None; }
+    z.zero = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_opt_usize D112 =") || !reference(&s,&mut p,&n,binding(7))
+        || !eat(&s,&mut p,&mut n,b"(T108,T109,T110,T111); return T112; } else { } }") { return None; }
+    Some(())
 }
 fn replace_open(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Replacement) -> Option<()> {
     if !eat(&s,&mut p,&mut n,b"else { m_usize D18 = v_t; m_usize D19 =") { return None; }
@@ -365,7 +451,113 @@ fn let_arm(s: &[u8], p: &mut Scan, n: &mut Names, o: &mut Opening) -> Option<()>
         || !eat(&s,&mut p,&mut n,b"m_usize D61 = v_r; v_out = T61; }") { return None; }
     Some(())
 }
-fn dispatch(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Path, o: &mut Opening) -> Option<()> {
+// The two recursive calls both increment the incoming depth. Keep the
+// increments independent and check the intervening body and argument.
+fn beta_arm(s: &[u8], p: &mut Scan, n: &mut Names, b: &mut Beta) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena *D62 = v_a; m_usize D63 = v_x; m_usize D64 = v_depth; m_usize D65 =") {
+        return None;
+    }
+    b.first = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D66 = add(T64,T65,UINT64_MAX); m_opt_usize D67 =")
+        || !reference(&s,&mut p,&n,binding(3))
+        || !eat(&s,&mut p,&mut n,b"(T62,T63,T66); if (!T67.some) { return (m_opt_usize){0}; } m_usize v_f = T67.value;")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D68 = v_a; m_usize D69 = v_f; m_usize D70 =")
+        || !reference(&s,&mut p,&n,binding(0))
+        || !eat(&s,&mut p,&mut n,b"(T68,T69); m_usize D71 =") { return None; }
+    b.lam = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D72 = (m_int)T70==(m_int)T71; if (T72) {")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D73 = v_a; m_usize D74 = v_f; m_usize D75 =")
+        || !reference(&s,&mut p,&n,binding(2))
+        || !eat(&s,&mut p,&mut n,b"(T73,T74); m_usize v_body = T75;")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D76 = v_a; m_usize D77 = v_body; m_usize D78 = v_y; m_opt_usize D79 =")
+        || !reference(&s,&mut p,&n,binding(5))
+        || !eat(&s,&mut p,&mut n,b"(T76,T77,T78); if (!T79.some) { return (m_opt_usize){0}; } m_usize v_z = T79.value;")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D80 = v_a; m_usize D81 = v_z; m_usize D82 = v_depth; m_usize D83 =") {
+        return None;
+    }
+    b.again = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D84 = add(T82,T83,UINT64_MAX); m_opt_usize D85 =")
+        || !reference(&s,&mut p,&n,binding(3))
+        || !eat(&s,&mut p,&mut n,b"(T80,T81,T84); if (!T85.some) { return (m_opt_usize){0}; } m_usize v_r = T85.value;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D86 = v_r; v_out = T86; } else {") { return None; }
+    Some(())
+}
+// Both calls below have positive arity. The first iteration returns
+// zero on a non-APP tag. Neither the loop tail nor the final PRIM
+// lookup executes on that path.
+fn spine_entry(s: &[u8], p: &mut Scan, n: &mut Names, v: &mut Neutral) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; m_usize D1 = v_t; m_usize v_h = T1; {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D2 = 0ULL; m_usize D3 = v_n; for (m_usize v_i=T2;;v_i++) { if (v_i>=T3) break;")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D4 = v_a; m_usize D5 = v_h; m_usize D6 =")
+        || !reference(&s,&mut p,&n,binding(0)) || !eat(&s,&mut p,&mut n,b"(T4,T5); m_usize D7 =") {
+        return None;
+    }
+    v.spine = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D8 = (m_int)T6!=(m_int)T7; if (T8) { m_usize D9 = 0ULL; return T9; } else { }") {
+        return None;
+    }
+    alternative(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"}") { return None; }
+    alternative(&s,&mut p)
+}
+// Use the function returned by head and the original argument. Rebuild
+// first, then read both spines in the arena returned by node.
+fn neutral_build(s: &[u8], p: &mut Scan, n: &mut Names, v: &mut Neutral) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"const Rarena *D87 = v_a; m_usize D88 = v_f; m_usize D89 =")
+        || !reference(&s,&mut p,&n,binding(0)) || !eat(&s,&mut p,&mut n,b"(T87,T88); m_usize D90 =") {
+        return None;
+    }
+    v.succ = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D91 = (m_int)T89==(m_int)T90; if (T91) {") { return None; }
+    alternative(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"else { Rarena *D92 = v_a; m_usize D93 =") { return None; }
+    v.build = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D94 = v_f; m_usize D95 = v_y; m_opt_usize D96 =")
+        || !reference(&s,&mut p,&n,binding(7))
+        || !eat(&s,&mut p,&mut n,b"(T92,T93,T94,T95); if (!T96.some) { return (m_opt_usize){0}; } m_usize v_rebuilt = T96.value;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D97 = v_rebuilt; v_out = T97;")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D98 = v_a; m_usize D99 = v_f; m_usize D100 = 2ULL; m_usize D101 =")
+        || !reference(&s,&mut p,&n,binding(12)) || !eat(&s,&mut p,&mut n,b"(T98,T99,T100); m_usize v_op = T101;")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D102 = v_a; m_usize D103 = v_f; m_usize D104 = 4ULL; m_usize D105 =")
+        || !reference(&s,&mut p,&n,binding(12)) || !eat(&s,&mut p,&mut n,b"(T102,T103,T104); m_usize v_elim = T105;") {
+        return None;
+    }
+    Some(())
+}
+// Zero from both spines bypasses the member and product reductions.
+// Check every comparison and short-circuit assignment before skipping
+// the untaken body.
+fn neutral_tests(s: &[u8], p: &mut Scan, n: &mut Names) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_usize D106 = v_op; m_usize D107 = 3ULL; m_bool D108 = (m_int)T106==(m_int)T107;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D109 = T108; if (!T109) { m_usize D110 = v_op; m_usize D111 = 4ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D112 = (m_int)T110==(m_int)T111; T109 = T112; } m_bool D113 = T109;")
+        || !eat(&s,&mut p,&mut n,b"if (!T113) { m_usize D114 = v_elim; m_usize D115 = 5ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D116 = (m_int)T114==(m_int)T115; T113 = T116; } m_bool v_member = T113;") {
+        return None;
+    }
+    if !eat(&s,&mut p,&mut n,b"m_usize D117 = v_op; m_usize D118 = 9ULL; m_bool D119 = (m_int)T117==(m_int)T118;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D120 = T119; if (!T120) { m_usize D121 = v_op; m_usize D122 = 10ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D123 = (m_int)T121==(m_int)T122; T120 = T123; } m_bool D124 = T120;")
+        || !eat(&s,&mut p,&mut n,b"if (!T124) { m_usize D125 = v_elim; m_usize D126 = 11ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D127 = (m_int)T125==(m_int)T126; T124 = T127; } m_bool v_product = T124;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D128 = v_member; m_bool D129 = T128; if (!T129) { m_bool D130 = v_product;")
+        || !eat(&s,&mut p,&mut n,b"T129 = T130; } if (T129) {") { return None; }
+    alternative(&s,&mut p)
+}
+// The final tag read excludes primitive recursion. The remaining
+// braces lead straight to the common head-cache store.
+fn neutral_rec(s: &[u8], p: &mut Scan, n: &mut Names, v: &mut Neutral) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"else { } const Rarena *D131 = v_a; m_usize D132 = v_f; m_usize D133 =")
+        || !reference(&s,&mut p,&n,binding(0)) || !eat(&s,&mut p,&mut n,b"(T131,T132); m_usize D134 =") {
+        return None;
+    }
+    v.rec = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D135 = (m_int)T133==(m_int)T134; if (T135) {") { return None; }
+    alternative(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"else { } } }") { return None; }
+    Some(())
+}
+fn dispatch(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Path, o: &mut Opening, b: &mut Beta, v: &mut Neutral) -> Option<()> {
     if !eat(&s,&mut p,&mut n,b"const Rarena *D29 = v_a; m_usize D30 = v_t; m_usize D31 =")
         || !reference(&s,&mut p,&n,250)
         || !eat(&s,&mut p,&mut n,b"(T29,T30); m_usize v_k = T31; const Rarena *D32 = v_a; m_usize D33 = v_t; m_usize D34 =")
@@ -380,8 +572,13 @@ fn dispatch(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Path, o: &mut Opening
     if !eat(&s,&mut p,&mut n,b"else { m_usize D42 = v_k; m_usize D43 =") { return None; }
     r.app = small(&s,&mut p)?;
     if !eat(&s,&mut p,&mut n,b"; m_bool D44 = (m_int)T42==(m_int)T43; if (T44) {") { return None; }
-    alternative(&s,&mut p)?;
-    if !eat(&s,&mut p,&mut n,b"else { } }") { return None; }
+    beta_arm(&s,&mut p,&mut n,&mut b)?;
+    if v.enabled {
+        neutral_build(&s,&mut p,&mut n,&mut v)?;
+        neutral_tests(&s,&mut p,&mut n)?;
+        neutral_rec(&s,&mut p,&mut n,&mut v)?;
+    } else { alternative(&s,&mut p)?; }
+    if !eat(&s,&mut p,&mut n,b"} else { } }") { return None; }
     Some(())
 }
 fn finish(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Path) -> Option<()> {
@@ -407,19 +604,389 @@ fn sort_call(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Path) -> Option<()> 
         || !eat(&s,&mut p,&mut n,b"(T11,T12); m_opt_usize D14 = (m_opt_usize){1,T13}; return T14; }") { return None; }
     Some(())
 }
-fn read(s: &[u8], r: &mut Path, o: &mut Opening, x: &mut Replacement) -> Option<()> {
+// equal forwards the two handles and depth to compare and supplies
+// its initial speculation count. Preserve the entire optional result.
+fn equal_call(s: &[u8], p: &mut Scan, n: &mut Names, c: &mut Comparison) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; Rarena *D1 = v_a; m_usize D2 = v_l;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D3 = v_r; m_usize D4 = v_depth; m_usize D5 =") { return None; }
+    c.tries = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_opt_bool D6 =") || !reference(&s,&mut p,&n,binding(11))
+        || !eat(&s,&mut p,&mut n,b"(T1,T2,T3,T4,T5); return T6; }") { return None; }
+    Some(())
+}
+// Even literal handle equality costs one budget unit. Check the two
+// failure tests before the charge and the successful option after it.
+fn compare_entry(s: &[u8], p: &mut Scan, n: &mut Names, c: &mut Comparison) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; m_usize D1 = v_depth; m_usize D2 =") { return None; }
+    c.limit = limit(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D3 = (m_int)T1>(m_int)T2; m_bool D4 = T3; if (!T4) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D5 = v_a->field_budget; m_usize D6 =") { return None; }
+    c.budget = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D7 = (m_int)T5==(m_int)T6; T4 = T7; }")
+        || !eat(&s,&mut p,&mut n,b"if (T4) { m_opt_bool D8 = (m_opt_bool){0}; return T8; } else { }")
+        || !eat(&s,&mut p,&mut n,b"m_usize D9 = v_a->field_budget; m_usize D10 =") { return None; }
+    c.charge = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; v_a->field_budget = sub(T9,T10,UINT64_MAX);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D11 = v_l; m_usize D12 = v_r; m_bool D13 = (m_int)T11==(m_int)T12;")
+        || !eat(&s,&mut p,&mut n,b"if (T13) { m_bool D14 = 1; m_opt_bool D15 = (m_opt_bool){1,T14}; return T15; } else { }") {
+        return None;
+    }
+    Some(())
+}
+// Short circuit in order. A zero count reads neither tag, and a
+// non-APP left tag bypasses the right load.
+fn compare_tests(s: &[u8], p: &mut Scan, n: &mut Names, c: &mut Comparison) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_usize D16 = v_tries; m_usize D17 =") { return None; }
+    c.zero = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D18 = (m_int)T16>(m_int)T17; m_bool D19 = T18; if (T19) {")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D20 = v_a; m_usize D21 = v_l; m_usize D22 =")
+        || !reference(&s,&mut p,&n,binding(0)) || !eat(&s,&mut p,&mut n,b"(T20,T21); m_usize D23 =") { return None; }
+    c.left = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D24 = (m_int)T22==(m_int)T23; T19 = T24; } m_bool D25 = T19; if (T25) {")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D26 = v_a; m_usize D27 = v_r; m_usize D28 =")
+        || !reference(&s,&mut p,&n,binding(0)) || !eat(&s,&mut p,&mut n,b"(T26,T27); m_usize D29 =") { return None; }
+    c.right = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D30 = (m_int)T28==(m_int)T29; T25 = T30; } if (T25) {") { return None; }
+    Some(())
+}
+// Walk the two first fields in lockstep. Stop before a non-APP
+// operand, after finding a shared handle, or at the iteration bound.
+fn speculative_scan(s: &[u8], p: &mut Scan, n: &mut Names, w: &mut Speculation) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_usize D102 = v_l; m_usize v_s = T102; m_usize D103 = v_r; m_usize v_t = T103; { m_usize D104 =") {
+        return None;
+    }
+    w.start = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D105 =") { return None; }
+    w.limit = number(&s,&mut p,b"ULL")?;
+    if w.limit > 11 && w.limit != 16 { return None; }
+    if !eat(&s,&mut p,&mut n,b"; for (m_usize v_i=T104;;v_i++) { if (v_i>=T105) break;")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D106 = v_a; m_usize D107 = v_s; m_usize D108 =")
+        || !reference(&s,&mut p,&n,binding(0)) || !eat(&s,&mut p,&mut n,b"(T106,T107); m_usize D109 =") {
+        return None;
+    }
+    w.left = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D110 = (m_int)T108!=(m_int)T109; m_bool D111 = T110; if (!T111) {")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D112 = v_a; m_usize D113 = v_t; m_usize D114 =")
+        || !reference(&s,&mut p,&n,binding(0)) || !eat(&s,&mut p,&mut n,b"(T112,T113); m_usize D115 =") {
+        return None;
+    }
+    w.right = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D116 = (m_int)T114!=(m_int)T115; T111 = T116; } if (T111) { break; } else { }")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D117 = v_a; m_usize D118 = v_s; m_usize D119 =")
+        || !reference(&s,&mut p,&n,binding(1))
+        || !eat(&s,&mut p,&mut n,b"(T117,T118); v_s = T119; const Rarena *D120 = v_a; m_usize D121 = v_t; m_usize D122 =")
+        || !reference(&s,&mut p,&n,binding(1))
+        || !eat(&s,&mut p,&mut n,b"(T120,T121); v_t = T122; m_usize D123 = v_s; m_usize D124 = v_t;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D125 = (m_int)T123==(m_int)T124; if (T125) { break; } else { } } }") {
+        return None;
+    }
+    Some(())
+}
+// Only equal scan results start argument comparison. Restart both
+// cursors at the original handles, then read their second fields.
+fn speculative_args(s: &[u8], p: &mut Scan, n: &mut Names) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_usize D126 = v_s; m_usize D127 = v_t; m_bool D128 = (m_int)T126==(m_int)T127; if (T128) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D129 = v_l; m_usize v_x = T129; m_usize D130 = v_r; m_usize v_y = T130;")
+        || !eat(&s,&mut p,&mut n,b"{ m_bool entered = 0; m_z previous = {0}; for (;;) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D131 = v_x; m_usize D132 = v_s; m_bool D133 = (m_int)T131!=(m_int)T132; if (!T133) break;")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D134 = v_a; m_usize D135 = v_x; m_usize D136 =")
+        || !reference(&s,&mut p,&n,binding(2))
+        || !eat(&s,&mut p,&mut n,b"(T134,T135); m_usize v_arg = T136; const Rarena *D137 = v_a; m_usize D138 = v_y; m_usize D139 =")
+        || !reference(&s,&mut p,&n,binding(2)) || !eat(&s,&mut p,&mut n,b"(T137,T138); m_usize v_other = T139;") {
+        return None;
+    }
+    Some(())
+}
+// Absence propagates immediately. A false comparison breaks before
+// advancing either cursor and allows ordinary conversion to continue.
+fn speculative_call(s: &[u8], p: &mut Scan, n: &mut Names, w: &mut Speculation) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena *D140 = v_a; m_usize D141 = v_arg; m_usize D142 = v_other; m_usize D143 = v_depth;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D144 =") { return None; }
+    w.depth = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D145 = add(T143,T144,UINT64_MAX); m_usize D146 = v_tries; m_usize D147 =") {
+        return None;
+    }
+    w.tries = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D148 = sub(T146,T147,UINT64_MAX); m_opt_bool D149 =")
+        || !reference(&s,&mut p,&n,binding(11))
+        || !eat(&s,&mut p,&mut n,b"(T140,T141,T142,T145,T148); if (!T149.some) { return (m_opt_bool){0}; }")
+        || !eat(&s,&mut p,&mut n,b"m_bool D150 = T149.value; m_bool D151 = !T150; if (T151) { break; } else { }")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D152 = v_a; m_usize D153 = v_x; m_usize D154 =")
+        || !reference(&s,&mut p,&n,binding(1))
+        || !eat(&s,&mut p,&mut n,b"(T152,T153); v_x = T154; const Rarena *D155 = v_a; m_usize D156 = v_y; m_usize D157 =")
+        || !reference(&s,&mut p,&n,binding(1))
+        || !eat(&s,&mut p,&mut n,b"(T155,T156); v_y = T157; } } m_usize D158 = v_x; m_usize D159 = v_s;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D160 = (m_int)T158==(m_int)T159; if (T160) { m_bool D161 = 1;")
+        || !eat(&s,&mut p,&mut n,b"m_opt_bool D162 = (m_opt_bool){1,T161}; return T162; } else { } } else { } }") {
+        return None;
+    }
+    Some(())
+}
+// Both head failures propagate an absent boolean. Only equal returned
+// handles support the second immediate true result.
+fn compare_heads(s: &[u8], p: &mut Scan, n: &mut Names, c: &mut Comparison) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"else { } Rarena *D31 = v_a; m_usize D32 = v_l; m_usize D33 =") { return None; }
+    c.first = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_opt_usize D34 =") || !reference(&s,&mut p,&n,binding(3))
+        || !eat(&s,&mut p,&mut n,b"(T31,T32,T33); if (!T34.some) { return (m_opt_bool){0}; } m_usize v_u = T34.value;")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D35 = v_a; m_usize D36 = v_r; m_usize D37 =") { return None; }
+    c.second = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_opt_usize D38 =") || !reference(&s,&mut p,&n,binding(3))
+        || !eat(&s,&mut p,&mut n,b"(T35,T36,T37); if (!T38.some) { return (m_opt_bool){0}; } m_usize v_v = T38.value;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D39 = v_u; m_usize D40 = v_v; m_bool D41 = (m_int)T39==(m_int)T40;")
+        || !eat(&s,&mut p,&mut n,b"if (T41) { m_bool D42 = 1; m_opt_bool D43 = (m_opt_bool){1,T42}; return T43; } else { }") {
+        return None;
+    }
+    Some(())
+}
+// After unequal head results, unequal tags immediately return false.
+// Only matching PI, LAM or APP tags can reach the first recursive call.
+fn compare_tags(s: &[u8], p: &mut Scan, n: &mut Names, u: &mut Structural) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"const Rarena *D44 = v_a; m_usize D45 = v_u; m_usize D46 =")
+        || !reference(&s,&mut p,&n,binding(0))
+        || !eat(&s,&mut p,&mut n,b"(T44,T45); m_usize v_k = T46; m_usize D47 = v_k;")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D48 = v_a; m_usize D49 = v_v; m_usize D50 =")
+        || !reference(&s,&mut p,&n,binding(0))
+        || !eat(&s,&mut p,&mut n,b"(T48,T49); m_bool D51 = (m_int)T47!=(m_int)T50; m_bool D52 = T51;")
+        || !eat(&s,&mut p,&mut n,b"if (!T52) { m_usize D53 = v_k; m_usize D54 =") { return None; }
+    u.pi = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D55 = (m_int)T53!=(m_int)T54; m_bool D56 = T55; if (T56) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D57 = v_k; m_usize D58 =") { return None; }
+    u.lam = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D59 = (m_int)T57!=(m_int)T58; T56 = T59; } m_bool D60 = T56;")
+        || !eat(&s,&mut p,&mut n,b"if (T60) { m_usize D61 = v_k; m_usize D62 =") { return None; }
+    u.app = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D63 = (m_int)T61!=(m_int)T62; T60 = T63; } m_bool D64 = T60; T52 = T64; }")
+        || !eat(&s,&mut p,&mut n,b"if (T52) { m_bool D65 = 0; m_opt_bool D66 = (m_opt_bool){1,T65}; return T66; } else { }") {
+        return None;
+    }
+    Some(())
+}
+// The first recursive call preserves tries. Both None and Some(false)
+// propagate before the comparison reads either second operand.
+fn compare_first(s: &[u8], p: &mut Scan, n: &mut Names, u: &mut Structural) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"const Rarena *D67 = v_a; m_usize D68 = v_u; m_usize D69 =")
+        || !reference(&s,&mut p,&n,binding(1))
+        || !eat(&s,&mut p,&mut n,b"(T67,T68); m_usize v_x = T69; const Rarena *D70 = v_a; m_usize D71 = v_v; m_usize D72 =")
+        || !reference(&s,&mut p,&n,binding(1))
+        || !eat(&s,&mut p,&mut n,b"(T70,T71); m_usize v_y = T72; Rarena *D73 = v_a; m_usize D74 = v_x;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D75 = v_y; m_usize D76 = v_depth; m_usize D77 =") { return None; }
+    u.first = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D78 = add(T76,T77,UINT64_MAX); m_usize D79 = v_tries; m_opt_bool D80 =")
+        || !reference(&s,&mut p,&n,binding(11))
+        || !eat(&s,&mut p,&mut n,b"(T73,T74,T75,T78,T79); if (!T80.some) { return (m_opt_bool){0}; } m_bool v_agree = T80.value;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D81 = v_agree; m_bool D82 = !T81; if (T82) { m_bool D83 = 0;")
+        || !eat(&s,&mut p,&mut n,b"m_opt_bool D84 = (m_opt_bool){1,T83}; return T84; } else { }") { return None; }
+    Some(())
+}
+// Load the second operands from the returned arena. The APP branch
+// passes both to compare and returns its entire optional result.
+fn compare_second(s: &[u8], p: &mut Scan, n: &mut Names, u: &mut Structural) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"const Rarena *D85 = v_a; m_usize D86 = v_u; m_usize D87 =")
+        || !reference(&s,&mut p,&n,binding(2))
+        || !eat(&s,&mut p,&mut n,b"(T85,T86); m_usize v_w = T87; const Rarena *D88 = v_a; m_usize D89 = v_v; m_usize D90 =")
+        || !reference(&s,&mut p,&n,binding(2))
+        || !eat(&s,&mut p,&mut n,b"(T88,T89); m_usize v_z = T90; m_usize D91 = v_k; m_usize D92 =") { return None; }
+    u.tag = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D93 = (m_int)T91==(m_int)T92; if (T93) { Rarena *D94 = v_a;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D95 = v_w; m_usize D96 = v_z; m_usize D97 = v_depth; m_usize D98 =") {
+        return None;
+    }
+    u.second = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D99 = add(T97,T98,UINT64_MAX); m_usize D100 = v_tries; m_opt_bool D101 =")
+        || !reference(&s,&mut p,&n,binding(11))
+        || !eat(&s,&mut p,&mut n,b"(T94,T95,T96,T99,T100); return T101; } else { }") { return None; }
+    Some(())
+}
+// The structural APP return precedes the binder continuation. Check
+// its local, both openings and the final compare to the closing brace.
+fn compare_binders(s: &[u8], p: &mut Scan, n: &mut Names) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena *D163 = v_a; m_usize D164 = 3ULL; m_usize D165 = v_x; m_opt_usize D166 =")
+        || !reference(&s,&mut p,&n,binding(9))
+        || !eat(&s,&mut p,&mut n,b"(T163,T164,T165); if (!T166.some) { return (m_opt_bool){0}; } m_usize v_local = T166.value;")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D167 = v_a; m_usize D168 = v_w; m_usize D169 = v_local; m_opt_usize D170 =")
+        || !reference(&s,&mut p,&n,binding(5))
+        || !eat(&s,&mut p,&mut n,b"(T167,T168,T169); if (!T170.some) { return (m_opt_bool){0}; } m_usize v_left = T170.value;")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D171 = v_a; m_usize D172 = v_z; m_usize D173 = v_local; m_opt_usize D174 =")
+        || !reference(&s,&mut p,&n,binding(5))
+        || !eat(&s,&mut p,&mut n,b"(T171,T172,T173); if (!T174.some) { return (m_opt_bool){0}; } m_usize v_right = T174.value;") {
+        return None;
+    }
+    if !eat(&s,&mut p,&mut n,b"Rarena *D175 = v_a; m_usize D176 = v_left; m_usize D177 = v_right; m_usize D178 = v_depth;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D179 = 1ULL; m_usize D180 = add(T178,T179,UINT64_MAX);")
+        || !eat(&s,&mut p,&mut n,b"m_usize D181 = v_tries; m_opt_bool D182 =") || !reference(&s,&mut p,&n,binding(11))
+        || !eat(&s,&mut p,&mut n,b"(T175,T176,T177,T180,T181); return T182; }") { return None; }
+    Some(())
+}
+// The sole equal call is in the APP arm. The sole replace call is
+// nested one level deeper in the lambda alternative of the PI/LAM arm.
+// Re-read each tag test from the start of its enclosing else block.
+fn synth_sites(s: &[u8], start: usize, end: usize) -> Option<Sites> {
+    let mut p = Scan { at: start };
+    let mut arms = [0usize;64];
+    let mut depth = 1usize;
+    let mut seen_else = false;
+    let mut app = 0usize;
+    let mut binder = 0usize;
+    while p.at < end {
+        let i = lex(&s,&mut p)?;
+        if s[i] == 123 {
+            if depth == 64 { return None; }
+            arms[depth] = if seen_else { p.at } else { 0usize };
+            depth += 1;
+        } else if s[i] == 125 {
+            if depth == 0 { return None; }
+            depth -= 1;
+        } else if function(&s[i..p.at],b"_equal") {
+            if app != 0 || depth < 3 || arms[depth-1] != 0 || arms[depth-2] == 0 { return None; }
+            app = arms[depth-2];
+        } else if function(&s[i..p.at],b"_replace") {
+            if binder != 0 || depth < 4 || arms[depth-1] == 0 || arms[depth-3] == 0 { return None; }
+            binder = arms[depth-3];
+        }
+        seen_else = same(&s[i..p.at],b"else");
+    }
+    if app == 0 || binder <= app || depth != 0 || p.at != end { return None; }
+    Some(Sites { app: app, binder: binder })
+}
+// Synthesize the function, reduce its type and require a product before
+// loading its domain and codomain. Keep all three failure paths distinct.
+fn synth_product(s: &[u8], p: &mut Scan, n: &mut Names, a: &mut Application) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_usize D48 = v_k; m_usize D49 =") { return None; }
+    a.tag = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D50 = (m_int)T48==(m_int)T49; if (T50) {")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D51 = v_a; m_usize D52 = v_x; m_usize D53 = v_depth; m_usize D54 =") {
+        return None;
+    }
+    a.function = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D55 = add(T53,T54,UINT64_MAX); m_opt_usize D56 =")
+        || !reference(&s,&mut p,&n,binding(8))
+        || !eat(&s,&mut p,&mut n,b"(T51,T52,T55); if (!T56.some) { return (m_opt_usize){0}; } m_usize v_ft = T56.value;")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D57 = v_a; m_usize D58 = v_ft; m_usize D59 =") { return None; }
+    a.head = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_opt_usize D60 =") || !reference(&s,&mut p,&n,binding(3))
+        || !eat(&s,&mut p,&mut n,b"(T57,T58,T59); if (!T60.some) { return (m_opt_usize){0}; } m_usize v_f = T60.value;")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D61 = v_a; m_usize D62 = v_f; m_usize D63 =")
+        || !reference(&s,&mut p,&n,binding(0)) || !eat(&s,&mut p,&mut n,b"(T61,T62); m_usize D64 =") { return None; }
+    a.product = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D65 = (m_int)T63!=(m_int)T64; if (T65) {")
+        || !eat(&s,&mut p,&mut n,b"m_usize D66 = v_t; v_a->field_site = T66; m_usize D67 = v_f; v_a->field_got = T67;")
+        || !eat(&s,&mut p,&mut n,b"m_opt_usize D68 = (m_opt_usize){0}; return T68; } else { }")
+        || !eat(&s,&mut p,&mut n,b"const Rarena *D69 = v_a; m_usize D70 = v_f; m_usize D71 =")
+        || !reference(&s,&mut p,&n,binding(1))
+        || !eat(&s,&mut p,&mut n,b"(T69,T70); m_usize v_domain = T71; const Rarena *D72 = v_a; m_usize D73 = v_f; m_usize D74 =")
+        || !reference(&s,&mut p,&n,binding(2)) || !eat(&s,&mut p,&mut n,b"(T72,T73); m_usize v_body = T74;") {
+        return None;
+    }
+    Some(())
+}
+// Compare the inferred argument type to the domain. Open the body
+// with the original argument handle.
+fn synth_argument(s: &[u8], p: &mut Scan, n: &mut Names, a: &mut Application) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"Rarena *D75 = v_a; m_usize D76 = v_y; m_usize D77 = v_depth; m_usize D78 =") {
+        return None;
+    }
+    a.argument = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D79 = add(T77,T78,UINT64_MAX); m_opt_usize D80 =")
+        || !reference(&s,&mut p,&n,binding(8))
+        || !eat(&s,&mut p,&mut n,b"(T75,T76,T79); if (!T80.some) { return (m_opt_usize){0}; } m_usize v_arg = T80.value;")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D81 = v_a; m_usize D82 = v_domain; m_usize D83 = v_arg; m_usize D84 =") {
+        return None;
+    }
+    a.equal = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_opt_bool D85 =") || !reference(&s,&mut p,&n,binding(10))
+        || !eat(&s,&mut p,&mut n,b"(T81,T82,T83,T84); if (!T85.some) { return (m_opt_usize){0}; } m_bool v_ok = T85.value;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D86 = v_ok; m_bool D87 = !T86; if (T87) { m_usize D88 = v_t; v_a->field_site = T88;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D89 = v_domain; v_a->field_want = T89; m_usize D90 = v_arg; v_a->field_got = T90;")
+        || !eat(&s,&mut p,&mut n,b"m_opt_usize D91 = (m_opt_usize){0}; return T91; } else { }")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D92 = v_a; m_usize D93 = v_body; m_usize D94 = v_y; m_opt_usize D95 =")
+        || !reference(&s,&mut p,&n,binding(5))
+        || !eat(&s,&mut p,&mut n,b"(T92,T93,T94); if (!T95.some) { return (m_opt_usize){0}; } m_usize v_inferred = T95.value;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D96 = v_inferred; v_out = T96; } else {") {
+        return None;
+    }
+    Some(())
+}
+// Establish which calls produced the local and body type. The nested
+// PI alternative is skipped and cannot contain another replace call.
+fn synth_binder(s: &[u8], p: &mut Scan, n: &mut Names) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_usize D1 = v_k; m_usize D2 = 8ULL; m_bool D3 = (m_int)T1==(m_int)T2;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D4 = T3; if (!T4) { m_usize D5 = v_k; m_usize D6 = 9ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_bool D7 = (m_int)T5==(m_int)T6; T4 = T7; } if (T4) {")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D8 = v_a; m_usize D9 = v_x; m_usize D10 = v_depth; m_usize D11 = 1ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D12 = add(T10,T11,UINT64_MAX); m_opt_usize D13 =")
+        || !reference(&s,&mut p,&n,binding(8))
+        || !eat(&s,&mut p,&mut n,b"(T8,T9,T12); if (!T13.some) { return (m_opt_usize){0}; } m_usize v_atype = T13.value;")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D14 = v_a; m_usize D15 = v_atype; m_opt_usize D16 =")
+        || !reference(&s,&mut p,&n,binding(4))
+        || !eat(&s,&mut p,&mut n,b"(T14,T15); if (!T16.some) { return (m_opt_usize){0}; } m_usize v_u = T16.value;") {
+        return None;
+    }
+    if !eat(&s,&mut p,&mut n,b"Rarena *D17 = v_a; m_usize D18 = 3ULL; m_usize D19 = v_x; m_opt_usize D20 =")
+        || !reference(&s,&mut p,&n,binding(9))
+        || !eat(&s,&mut p,&mut n,b"(T17,T18,T19); if (!T20.some) { return (m_opt_usize){0}; } m_usize v_local = T20.value;")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D21 = v_a; m_usize D22 = v_y; m_usize D23 = v_local; m_opt_usize D24 =")
+        || !reference(&s,&mut p,&n,binding(5))
+        || !eat(&s,&mut p,&mut n,b"(T21,T22,T23); if (!T24.some) { return (m_opt_usize){0}; } m_usize v_body = T24.value;")
+        || !eat(&s,&mut p,&mut n,b"Rarena *D25 = v_a; m_usize D26 = v_body; m_usize D27 = v_depth; m_usize D28 = 1ULL;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D29 = add(T27,T28,UINT64_MAX); m_opt_usize D30 =")
+        || !reference(&s,&mut p,&n,binding(8))
+        || !eat(&s,&mut p,&mut n,b"(T25,T26,T29); if (!T30.some) { return (m_opt_usize){0}; } m_usize v_btype = T30.value;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D31 = v_k; m_usize D32 = 8ULL; m_bool D33 = (m_int)T31==(m_int)T32; if (T33) {") {
+        return None;
+    }
+    alternative(&s,&mut p)
+}
+fn synth_close(s: &[u8], p: &mut Scan, n: &mut Names, z: &mut Closing) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"else { Rarena *D34 = v_a; m_usize D35 = v_btype; m_usize D36 = v_local; m_usize D37 =") {
+        return None;
+    }
+    z.start = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_bool D38 =") { return None; }
+    z.close = number(&s,&mut p,b"")?;
+    if z.close > 1 || !eat(&s,&mut p,&mut n,b"; m_usize D39 =") { return None; }
+    z.fuel = limit(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_opt_usize D40 =") || !reference(&s,&mut p,&n,binding(6))
+        || !eat(&s,&mut p,&mut n,b"(T34,T35,T36,T37,T38,T39); if (!T40.some) { return (m_opt_usize){0}; }")
+        || !eat(&s,&mut p,&mut n,b"m_usize v_abstraction = T40.value; Rarena *D41 = v_a; m_usize D42 =") { return None; }
+    z.pi = small(&s,&mut p)?;
+    if !eat(&s,&mut p,&mut n,b"; m_usize D43 = v_x; m_usize D44 = v_abstraction; m_opt_usize D45 =")
+        || !reference(&s,&mut p,&n,binding(7))
+        || !eat(&s,&mut p,&mut n,b"(T41,T42,T43,T44); if (!T45.some) { return (m_opt_usize){0}; } m_usize v_s = T45.value;")
+        || !eat(&s,&mut p,&mut n,b"m_usize D46 = v_s; v_out = T46; } } else { m_opt_usize D47 = (m_opt_usize){0}; return T47; } }") {
+        return None;
+    }
+    Some(())
+}
+fn read(s: &[u8], r: &mut Path, o: &mut Opening, x: &mut Replacement, z: &mut Closing,
+        b: &mut Beta, app: &mut Application, c: &mut Comparison, u: &mut Structural,
+        v: &mut Neutral, w: &mut Speculation, f: &mut Fresh) -> Option<()> {
     let mut n = Names { at: [0usize;256], end: [0usize;256] };
     let mut a = Spans { from: [0usize;64], to: [0usize;64], count: 0 };
     let mut file = Shape { depth: 0, cond: 0, stack: [0usize;8], literal: 0, words: 0, rename: 0, entries: 0 };
     shape(&s,&mut n,&mut file)?;
-    let mut h = Headers { proto: [0usize;8], body: [0usize;8] };
-    locate(&s,&mut n,&mut h)?;
+    let mut h = Headers { proto: [0usize;13], body: [0usize;13] };
+    let mut extra = 0usize;
+    if c.enabled { extra = 11; }
+    if v.enabled {
+        if c.enabled { return None; }
+        extra = 12;
+    }
+    locate(&s,&mut n,&mut h,extra)?;
     keep(&mut a,file.literal,line(&s,file.literal))?;
     keep(&mut a,file.words,line(&s,file.words))?;
     runtime(&s,&mut n,&mut a)?;
-    for j in 0usize..8 {
+    if w.enabled {
+        once(&s,&mut n,&mut a,b"typedef unsigned __int128 m_u128;")?;
+        once(&s,&mut n,&mut a,b"typedef struct {m_u128 mag; m_bool neg; const zstore *big;} m_z;")?;
+    }
+    for j in 0usize..11 {
         if h.proto[j] == 0 || h.proto[j] >= h.body[j] { return None; }
         signature(&s,&mut n,&mut a,j,h.proto[j],true)?;
+    }
+    if extra != 0 {
+        if h.proto[extra] == 0 || h.proto[extra] >= h.body[extra] { return None; }
+        signature(&s,&mut n,&mut a,extra,h.proto[extra],true)?;
     }
     for j in 0usize..3 {
         let body = signature(&s,&mut n,&mut a,j,h.body[j],false)?;
@@ -427,11 +994,21 @@ fn read(s: &[u8], r: &mut Path, o: &mut Opening, x: &mut Replacement) -> Option<
     }
     for j in 0usize..a.count { if a.to[j] > h.body[7] { return None; } }
     // nodestore checks the implementation of node separately.
-    if signature(&s,&mut n,&mut a,7,h.body[7],false)? > h.body[6] { return None; }
+    if signature(&s,&mut n,&mut a,7,h.body[7],false)? > h.body[9] { return None; }
+    let fresh = signature(&s,&mut n,&mut a,9,h.body[9],false)?;
+    if fresh > h.body[6] { return None; }
+    if f.enabled {
+        for i in 0usize..240 { n.end[i] = 0; }
+        let mut serial = Scan { at: fresh };
+        f.next = fresh_body(&s,&mut serial,&mut n)?;
+        if serial.at > h.body[6] { return None; }
+        keep(&mut a,fresh,serial.at)?;
+    }
     for i in 0usize..240 { n.end[i] = 0; }
     let replace = signature(&s,&mut n,&mut a,6,h.body[6],false)?;
     let mut p = Scan { at: replace };
     replace_entry(&s,&mut p,&mut n,&mut x)?;
+    replace_close(&s,&mut p,&mut n,&mut z)?;
     replace_open(&s,&mut p,&mut n,&mut x)?;
     replace_depth(&s,&mut p,&mut n,&mut x)?;
     replace_children(&s,&mut p,&mut n,&mut x)?;
@@ -442,26 +1019,79 @@ fn read(s: &[u8], r: &mut Path, o: &mut Opening, x: &mut Replacement) -> Option<
     p.at = open;
     open_body(&s,&mut p,&mut n,&mut o)?;
     keep(&mut a,open,p.at)?;
+    if v.enabled {
+        if p.at > h.body[12] { return None; }
+        for i in 0usize..240 { n.end[i] = 0; }
+        let spine = signature(&s,&mut n,&mut a,12,h.body[12],false)?;
+        p.at = spine;
+        spine_entry(&s,&mut p,&mut n,&mut v)?;
+        keep(&mut a,spine,p.at)?;
+    }
     if p.at > h.body[3] { return None; }
     for i in 0usize..240 { n.end[i] = 0; }
     let head = signature(&s,&mut n,&mut a,3,h.body[3],false)?;
     p.at = head;
     guards(&s,&mut p,&mut n,&mut r)?;
     cached(&s,&mut p,&mut n,&mut r)?;
-    dispatch(&s,&mut p,&mut n,&mut r,&mut o)?;
+    dispatch(&s,&mut p,&mut n,&mut r,&mut o,&mut b,&mut v)?;
     finish(&s,&mut p,&mut n,&mut r)?;
     keep(&mut a,head,p.at)?;
-    if p.at > h.body[4] { return None; }
+    if p.at > h.body[10] { return None; }
+    let equal = signature(&s,&mut n,&mut a,10,h.body[10],false)?;
+    if equal > h.body[4] { return None; }
+    if c.enabled {
+        for i in 0usize..240 { n.end[i] = 0; }
+        p.at = equal;
+        equal_call(&s,&mut p,&mut n,&mut c)?;
+        if p.at > h.body[11] { return None; }
+        keep(&mut a,equal,p.at)?;
+        for i in 0usize..240 { n.end[i] = 0; }
+        let compare = signature(&s,&mut n,&mut a,11,h.body[11],false)?;
+        p.at = compare;
+        compare_entry(&s,&mut p,&mut n,&mut c)?;
+        compare_tests(&s,&mut p,&mut n,&mut c)?;
+        if w.enabled {
+            speculative_scan(&s,&mut p,&mut n,&mut w)?;
+            speculative_args(&s,&mut p,&mut n)?;
+            speculative_call(&s,&mut p,&mut n,&mut w)?;
+        } else { compound(&s,&mut p,false,true)?; }
+        compare_heads(&s,&mut p,&mut n,&mut c)?;
+        if u.enabled {
+            compare_tags(&s,&mut p,&mut n,&mut u)?;
+            compare_first(&s,&mut p,&mut n,&mut u)?;
+            compare_second(&s,&mut p,&mut n,&mut u)?;
+        }
+        if w.enabled { compare_binders(&s,&mut p,&mut n)?; }
+        else { alternative(&s,&mut p)?; }
+        if p.at > h.body[4] { return None; }
+        keep(&mut a,compare,p.at)?;
+    }
     for i in 0usize..240 { n.end[i] = 0; }
     let sort = signature(&s,&mut n,&mut a,4,h.body[4],false)?;
     p.at = sort;
     sort_call(&s,&mut p,&mut n,&mut r)?;
     keep(&mut a,sort,p.at)?;
+    if p.at > h.body[8] { return None; }
+    for i in 0usize..240 { n.end[i] = 0; }
+    let synth = signature(&s,&mut n,&mut a,8,h.body[8],false)?;
+    p.at = synth;
+    skipped(&s,&mut p,true)?;
+    let end = p.at;
+    keep(&mut a,synth,end)?;
+    let sites = synth_sites(&s,synth,end)?;
+    p.at = sites.app;
+    synth_product(&s,&mut p,&mut n,&mut app)?;
+    synth_argument(&s,&mut p,&mut n,&mut app)?;
+    if p.at > sites.binder { return None; }
+    p.at = sites.binder;
+    synth_binder(&s,&mut p,&mut n)?;
+    synth_close(&s,&mut p,&mut n,&mut z)?;
+    if p.at > end { return None; }
     hygiene(&s,&mut n,&a)
 }
 fn value(name: &[u8], v: usize) uses io {
     print_str("(def "); print_bytes(&name); print_str(" BiI ");
-    if v == 4096 && same(&name,b"JxFuel") { print_str("HmHeadLimit"); }
+    if v == 4096 && (same(&name,b"JxFuel") || same(&name,b"LxFuel")) { print_str("HmHeadLimit"); }
     else if v == 4096 { print_str("(FgP1024 (FgP1024 FgLimit))"); }
     else if v == 2048 { print_str("FgLimit"); }
     else if v == 0 { print_str("BiZ"); }
@@ -469,11 +1099,23 @@ fn value(name: &[u8], v: usize) uses io {
     print_str(")\n");
 }
 fn main() -> u8 uses io, alloc, env {
-    let mut option = [0u8;8];
+    let mut option = [0u8;16];
     let len = os_arg(1,&mut option);
     let opening = len == 3 && same(&option[0..3],b"let");
     let replacing = len == 7 && same(&option[0..7],b"replace");
-    if (!opening && !replacing && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
+    let closing = len == 5 && same(&option[0..5],b"close");
+    let beta = len == 4 && same(&option[0..4],b"beta");
+    let application = len == 3 && same(&option[0..3],b"app");
+    let equal = len == 5 && same(&option[0..5],b"equal");
+    let structural = len == 10 && same(&option[0..10],b"structural");
+    let neutral = len == 7 && same(&option[0..7],b"neutral");
+    let speculate = len == 9 && same(&option[0..9],b"speculate");
+    let fresh = len == 5 && same(&option[0..5],b"fresh");
+    if (!opening && !replacing && !closing && !beta && !application && !equal && !structural
+            && !neutral && !speculate && !fresh && len != -2)
+        || os_arg(2,&mut option) != -2 {
+        return 2;
+    }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -492,7 +1134,84 @@ fn main() -> u8 uses io, alloc, env {
     let mut o = Opening { next: 0, body: 0, bound: 0, arg: 0, zero: 0, start: 0, close: 0, fuel: 0 };
     let mut x = Replacement { budget: 0, fuel: 0, charge: 0, loose: 0, bound: 0, pi: 0, lam: 0,
         app: 0, bind: 0, flat: 0, next: 0, left: 0, right: 0 };
-    if read(&s,&mut r,&mut o,&mut x) == None { return 1; }
+    let mut z = Closing { free: 0, bound: 0, zero: 0, start: 0, close: 0, fuel: 0, pi: 0 };
+    let mut b = Beta { first: 0, lam: 0, again: 0 };
+    let mut app = Application { tag: 0, function: 0, head: 0, product: 0, argument: 0, equal: 0 };
+    let mut c = Comparison { enabled: equal || structural || speculate, tries: 0, limit: 0, budget: 0, charge: 0, zero: 0,
+        left: 0, right: 0, first: 0, second: 0 };
+    let mut u = Structural { enabled: structural || speculate, pi: 0, lam: 0, app: 0, first: 0, tag: 0, second: 0 };
+    let mut v = Neutral { enabled: neutral, succ: 0, build: 0, spine: 0, rec: 0 };
+    let mut w = Speculation { enabled: speculate, start: 0, limit: 0, left: 0, right: 0, depth: 0, tries: 0 };
+    let mut f = Fresh { enabled: fresh, next: 0 };
+    if read(&s,&mut r,&mut o,&mut x,&mut z,&mut b,&mut app,&mut c,&mut u,&mut v,&mut w,&mut f) == None { return 1; }
+    if fresh {
+        value(b"ZxNext",f.next);
+        return 0;
+    }
+    if speculate {
+        value(b"XxStart",w.start);
+        value(b"XxLimit",w.limit);
+        value(b"XxLeft",w.left);
+        value(b"XxRight",w.right);
+        value(b"XxDepth",w.depth);
+        value(b"XxTries",w.tries);
+        return 0;
+    }
+    if neutral {
+        value(b"VxFirst",b.first);
+        value(b"VxLam",b.lam);
+        value(b"VxSucc",v.succ);
+        value(b"VxBuild",v.build);
+        value(b"VxSpine",v.spine);
+        value(b"VxRec",v.rec);
+        return 0;
+    }
+    if structural {
+        value(b"UxPi",u.pi);
+        value(b"UxLam",u.lam);
+        value(b"UxApp",u.app);
+        value(b"UxFirst",u.first);
+        value(b"UxTag",u.tag);
+        value(b"UxSecond",u.second);
+        return 0;
+    }
+    if equal {
+        value(b"TxTries",c.tries);
+        value(b"TxLimit",c.limit);
+        value(b"TxBudget",c.budget);
+        value(b"TxCharge",c.charge);
+        value(b"TxZero",c.zero);
+        value(b"TxLeft",c.left);
+        value(b"TxRight",c.right);
+        value(b"TxFirst",c.first);
+        value(b"TxSecond",c.second);
+        return 0;
+    }
+    if application {
+        value(b"SxApp",app.tag);
+        value(b"SxFunction",app.function);
+        value(b"SxHead",app.head);
+        value(b"SxProduct",app.product);
+        value(b"SxArgument",app.argument);
+        value(b"SxEqual",app.equal);
+        return 0;
+    }
+    if beta {
+        value(b"NxFirst",b.first);
+        value(b"NxLam",b.lam);
+        value(b"NxAgain",b.again);
+        return 0;
+    }
+    if closing {
+        value(b"LxFree",z.free);
+        value(b"LxBound",z.bound);
+        value(b"LxZero",z.zero);
+        value(b"LxStart",z.start);
+        value(b"LxClose",z.close);
+        value(b"LxFuel",z.fuel);
+        value(b"LxPi",z.pi);
+        return 0;
+    }
     if replacing {
         value(b"RxBudget",x.budget);
         value(b"RxFuel",x.fuel);
@@ -555,6 +1274,29 @@ fn opaque_arms() {
     assert alternative(b"word(WORDS(v_a->field_data),i); }",&mut p) == None;
     p.at = 0;
     assert skipped(b"#define ignored 1\n}",&mut p,true) == None;
+    p.at = 0;
+    assert compound(b"while (x) { if (y) { break; } } }",&mut p,false,true) == Some(());
+    p.at = 0;
+    assert compound(b"break; }",&mut p,false,true) == None;
+    p.at = 0;
+    assert compound(b"{ goto done; } }",&mut p,false,true) == None;
+    p.at = 0;
+    assert alternative(b"while (x) { break; } }",&mut p) == None;
+}
+#[test]
+fn app_sites() {
+    let s = b"else { app { f_1_equal(); } else { binder { if(x){} else { f_2_replace(); } } } } }";
+    match synth_sites(&s,0,s.len()) {
+        Some(sites) => {
+            assert same(&s[sites.app..sites.app+4],b" app");
+            assert same(&s[sites.binder..sites.binder+7],b" binder");
+        },
+        None => { assert false; },
+    }
+    let duplicate = b"else { app { f_1_equal(); f_1_equal(); } else { binder { else { f_2_replace(); } } } } }";
+    assert synth_sites(&duplicate,0,duplicate.len()) == None;
+    let misplaced = b"else { app { if(x){ f_1_equal(); } } else { binder { else { f_2_replace(); } } } } }";
+    assert synth_sites(&misplaced,0,misplaced.len()) == None;
 }
 #[test]
 fn literals() {
@@ -572,9 +1314,15 @@ fn identities() {
     let mut n = Names { at: [0usize;256], end: [0usize;256] };
     assert role(b"f_6_open_body") == 5 && role(b"f_7_replace") == 6;
     assert role(b"f_8_node") == 7;
-    let mut h = Headers { proto: [0usize;8], body: [0usize;8] };
+    assert role(b"f_9_synth") == 8 && role(b"f_10_fresh") == 9;
+    assert role(b"f_11_equal") == 10 && binding(10) == 242;
+    assert role(b"f_12_compare") == 11 && binding(11) == 240;
+    assert role(b"f_13_spine") == 12 && binding(12) == 240;
+    let mut h = Headers { proto: [0usize;13], body: [0usize;13] };
     let mut m = Names { at: [0usize;256], end: [0usize;256] };
-    let mut g = Headers { proto: [0usize;8], body: [0usize;8] };
-    assert locate(b"int check,add,sub,word; int f_1_head(void); void f_2_x(void){f_1_head();}",&mut n,&mut h) == Some(());
-    assert locate(b"int check,add,sub,word; int f_1_head(void); void f_2_x(void){f_2_head();}",&mut m,&mut g) == None;
+    let mut g = Headers { proto: [0usize;13], body: [0usize;13] };
+    assert locate(b"int check,add,sub,word; int f_1_head(void); void f_2_x(void){f_1_head();}",&mut n,&mut h,0) == Some(());
+    assert locate(b"int check,add,sub,word; int f_1_head(void); void f_2_x(void){f_2_head();}",&mut m,&mut g,0) == None;
+    assert locate(b"int check,add,sub,word; int f_1_compare(void); void f_2_x(void){f_2_compare();}",&mut n,&mut h,11) == None;
+    assert locate(b"int check,add,sub,word; int f_1_spine(void); void f_2_x(void){f_2_spine();}",&mut m,&mut g,12) == None;
 }

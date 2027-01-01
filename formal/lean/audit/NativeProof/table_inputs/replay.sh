@@ -98,7 +98,7 @@ site_mutations() {
     for ((i=0; i<n; i++)); do
         name=$("$ARENA_INPUTS" text edits "/$i/0")
         reason=$("$ARENA_INPUTS" text edits "/$i/2")
-        [[ $name != */* && $name == *.c && -f $src/$name && -n $reason ]]
+        [[ $name != */* && $name == *.c && -f $src/$name && -n $reason ]] || exit 1
         cp "$src/$name" saved
         "$ARENA_INPUTS" text edits "/$i/1" > "$src/$name"
         # Keep errexit enabled in the subshell. Conditional shell functions

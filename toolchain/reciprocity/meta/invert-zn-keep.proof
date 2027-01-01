@@ -1,0 +1,42 @@
+; Each data write avoids the fresh counter and the active bucket array.
+(def ZnSlots (-> BiI BiI PdUnary PdUnary BiI Prop)
+  (fn slot BiI L BiI ptr PdUnary A PdUnary cap BiI
+    (Pi i BiI (-> (BiLt i cap)
+      (And (BiNe slot (A i)) (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) (A i)))))))))
+
+; Follow the same counter through both fills. A bucket observed
+; after the data fill retains its value from the intermediate heap.
+(thm ZnKeep
+  (Pi word RwAddr pick CxMux slot BiI L BiI ptr PdUnary A PdUnary bc BiI bn BiI dc BiI dn BiI
+      F RwAddr H RwAddr G RwAddr
+    (-> (CxPick pick) (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) slot)))
+        (BiEq bc L) (BiEq bn L) (ZnSlots slot L ptr A dc)
+        (ZnFill word ptr pick IaBucketStart IaBucketValue L bc F bn H)
+        (ZnFill word A pick IaDataStart IaDataValue IaStride dc H dn G)
+        (And (McWordEq (G slot) (F slot))
+             (Pi j BiI (-> (BiLt j bn) (McWordEq (G (ptr j)) (H (ptr j))))))))
+  (fn word RwAddr pick CxMux slot BiI L BiI ptr PdUnary A PdUnary bc BiI bn BiI dc BiI dn BiI
+      F RwAddr H RwAddr G RwAddr
+      mux (CxPick pick) separate (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) slot)))
+      count (BiEq bc L) fit (BiEq bn L) disjoint (ZnSlots slot L ptr A dc)
+      buckets (ZnFill word ptr pick IaBucketStart IaBucketValue L bc F bn H)
+      data (ZnFill word A pick IaDataStart IaDataValue IaStride dc H dn G)
+    (let away (fn i BiI (Pi j BiI (-> (BiLt j L) (BiNe (ptr j) (A i)))))
+    (let first (ZnOther word ptr pick IaBucketStart IaBucketValue L bc F bn H slot mux
+          (fn j BiI live (BiLt j bc) eq (BiEq slot (ptr j))
+            (separate j (count (BiLt j) live) (BiSym slot (ptr j) eq)))
+          buckets)
+    (let last (ZnOther word A pick IaDataStart IaDataValue IaStride dc H dn G)
+      (pair (McWordEq (G slot) (F slot))
+            (Pi j BiI (-> (BiLt j bn) (McWordEq (G (ptr j)) (H (ptr j)))))
+        (RwTrans (G slot) (H slot) (F slot)
+          (last slot mux
+            (fn i BiI lt (BiLt i dc)
+              (left (BiNe slot (A i)) (away i) (disjoint i lt)))
+            data)
+          first)
+        (fn j BiI live (BiLt j bn)
+          (last (ptr j) mux
+            (fn i BiI lt (BiLt i dc)
+              (right (BiNe slot (A i)) (away i) (disjoint i lt) j (fit (BiLt j) live)))
+            data))))))))

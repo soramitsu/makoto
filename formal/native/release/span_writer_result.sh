@@ -188,7 +188,7 @@ text_reference() {
             echo 'independent interpreter accepted a changed Text encoder' >&2
             exit 1
         else
-            [[ $? = 1 && ! -s $work/unexpected && -s $work/error ]]
+            [[ $? = 1 && ! -s $work/unexpected && -s $work/error ]] || return 1
         fi
         cat "$work/error" >>"$work/reasons"
     done

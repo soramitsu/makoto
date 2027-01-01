@@ -56,6 +56,9 @@ names=$("$S1_COMPARISON" packages windows-release)
 snapshot() {
     mkdir "$1"
     cp "$compiler" "$1/makotoc"
+    # The self-hosted compiler also runs the programs in libexec/makoto.
+    stages=$(dirname -- "$compiler")/../libexec/makoto
+    if [ -d "$stages" ]; then cp -R "$stages" "$1/stages"; fi
     for name in $names; do
         case "$name" in crypto|tls) dir=$provider;; *) dir=$reviewed;; esac
         "$S1_CONTRACTS" member "$dir/$name.zip" "$name.ofuda" >"$1/$name.ofuda"

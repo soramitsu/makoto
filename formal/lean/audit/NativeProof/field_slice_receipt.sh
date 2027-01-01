@@ -9,14 +9,8 @@ for side in 0 1; do
     select_obligation "$((8+side))"
     part=$work/field-$side
     mkdir -p "$part/MakotoPkg"
-    (
-        cd "$dir"
-        unset MAKOTO_AUDIT_GOALS MAKOTO_AUDIT_SELECTOR
-        export MAKOTO_AUDIT_PACKAGE=$package MAKOTO_AUDIT_GOAL=$goal
-        export MAKOTO_AUDIT_EVIDENCE=$evidence MAKOTO_AUDIT_TRACE=$dir/trace$side.json
-        env PATH="$work/empty" ELAN_HOME="$work/absent" KAMOTSU_EVIDENCE_CACHE=off KAMOTSU_JOBS=1 \
-            "$work/test-harness" --ignored --exact native_proof::audit::export
-    )
+    production_observe replay --output "$dir/trace$side.json" --package "$package" --goal "$goal" \
+        --evidence "$evidence" --archive "$archive"
     cp "$dir/trace$side.json" "$part/trace.json"
     n=$("$DAG_REPLAY" stage "$part" "$goal" direct)
     [[ $n == 2 ]] || exit 1

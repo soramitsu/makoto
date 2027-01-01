@@ -1,0 +1,118 @@
+// Coverage selects candidate examples. Only the selected library's own
+// proof replay can authorize publication.
+use cert_text::put;
+use cmd_flags::Flags;
+use cmd_report::Reporter;
+use src_object::Object;
+use src_object::below;
+use lex_publish::Published;
+use lex_request::Request;
+use lex_driver::Verified;
+use lex_select::Selection;
+use lpkg_snapshot::Version;
+
+fn directory(work: &[u8], leaf: &[u8], files: &src_object::Object, v: &lpkg_snapshot::Version, problem: &mut Vec<u8>)
+        -> Option<Vec<u8>> uses alloc,env,fs {
+    let dir = below(&work,&leaf);
+    let code = host_calls::sys_mkdir(&dir,0o700);
+    if code < 0 { let why = host::message(code); put(&mut problem,&why); return None; }
+    if !lex_package::materialize(&dir,&files,&v,&mut problem) { return None; }
+    Some(dir)
+}
+
+fn select(work: &[u8], files: &Object, p: &lex_plan::Plan, target: &[u8], flags: &Flags, carried: &Object,
+          problem: &mut Vec<u8>) -> Option<lex_select::Selection> uses alloc,env,fs,io,time {
+    let dir = directory(&work,b"probe",&files,&p.base,&mut problem)?;
+    let path = below(&work,b"coverage.json");
+    let mut quiet = cmd_report::reporter(false,false);
+    quiet.quiet = true;
+    quiet.json_on_errors = true;
+    let mut f = cmd_flags::flags();
+    // The review pin applies to every trial, including the larger
+    // interface used for coverage. A pin for just one version cannot
+    // authorize running a different version.
+    let pin = cmd_flags::value(&flags,b"expected_review");
+    if pin.len() > 0 { cert_value::put_text(&mut f.d,f.at,b"expected_review",&pin); }
+    cert_text::push(&mut f.rest,b"--report");
+    cert_text::push(&mut f.rest,&path);
+    if dr_explain::coverage(&mut quiet,&dir,&f,&carried) != 0 {
+        put(&mut problem,b"the generated function did not compile");
+        if quiet.first.len() > 0 { put(&mut problem,b": "); put(&mut problem,&quiet.first); }
+        return None;
+    }
+    let bytes = match std::file_snapshot::read(&path,67108864) {
+        Ok(value) => value,
+        Err(code) => { let why = host::message(code); put(&mut problem,&why); return None; },
+    };
+    let mut d = cert_value::new();
+    let node = cert_json::parse(&bytes,&mut d,&mut problem);
+    if node == cert_value::NONE { return None; }
+    let tree = lex_package::tree(&files,&p.base);
+    lex_probe::choose(&p.proposed,&target,b"learned",&tree,b"makoto-linear/4",&d,node,1,1,&mut problem)
+}
+
+struct Admitted {
+    version: Version,
+    selection: Selection,
+    done: Verified,
+}
+
+fn replay(work: &[u8], files: &mut Object, p: &lex_plan::Plan, request: &Request,
+          flags: &Flags, carried: &Object, problem: &mut Vec<u8>) -> Option<Admitted> uses alloc,env,fs,io,time {
+    let chosen = select(&work,&files,&p,&request.target,&flags,&carried,&mut problem)?;
+    let v = lex_plan::revise(&mut files,&p,&chosen,&mut problem)?;
+    let dir = directory(&work,b"selected",&files,&v,&mut problem)?;
+    let tree = lex_package::tree(&files,&v);
+    let done = lex_driver::verify(&dir,&flags,&carried,&tree,&request.target,&chosen,&mut problem)?;
+    let admitted = Admitted { version: v, selection: chosen, done: done };
+    Some(admitted)
+}
+
+// Finish cleanup before making the checked files visible.
+fn verify(files: &mut Object, p: &lex_plan::Plan, request: &Request, flags: &Flags, carried: &Object,
+          problem: &mut Vec<u8>) -> Option<Admitted> uses alloc,env,fs,io,time {
+    let tmp = host::temporary();
+    let work = match host::work_directory(&tmp,b"exact-table-") {
+        Ok(path) => path,
+        Err(code) => { let why = host::message(code); put(&mut problem,&why); return None; },
+    };
+    let answer = replay(&work,&mut files,&p,&request,&flags,&carried,&mut problem);
+    let removed = host::remove_tree(&work,24);
+    if removed != 0 {
+        let why = host::message(removed);
+        put(&mut problem,&why);
+        return None;
+    }
+    answer
+}
+
+fn trial(root: &[u8], request: &Request, flags: &Flags, carried: &Object, problem: &mut Vec<u8>)
+        -> Option<Published> uses alloc,env,fs,io,time {
+    let mut files = src_object::empty();
+    let mut nodes: Vec<models::Node> = vec_new();
+    let mut terms: Vec<models::Term> = vec_new();
+    let mut winners: Vec<search::Candidate> = vec_new();
+    let p = lex_plan::prepare(&root,&request,&mut files,&mut nodes,&mut terms,&mut winners,&mut problem)?;
+    let saved = verify(&mut files,&p,&request,&flags,&carried,&mut problem)?;
+    lex_publish::finish(&root,&request,&files,&p,&saved.version,&nodes,&terms,&winners,&saved.selection,
+                        &saved.done.checked,&saved.done.program,&mut problem)
+}
+
+pub fn run(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    let mut problem: Vec<u8> = vec_new();
+    let request = match lex_request::parse(&f.rest,&mut problem) {
+        Some(asked) => asked,
+        None => { cmd_help::usage(&problem); return 2; },
+    };
+    if request.examples.len() == 0 { cmd_help::usage(b"expected --examples FILE"); return 2; }
+    let mut published = match trial(&root,&request,&f,&carried,&mut problem) {
+        Some(done) => done,
+        None => {
+            if problem.len() == 0 { put(&mut problem,b"could not check the learned library"); }
+            cmd_report::refuse(&mut r,b"K0603",&problem);
+            return 1;
+        },
+    };
+    lex_publish::show(&r,&mut published);
+    0
+}

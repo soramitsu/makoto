@@ -1,4 +1,4 @@
--- Generated from pointwise.rs by pointwise_store.py.
+-- Generated from prefix and establish in np_pointwise.mkt.
 namespace NativeProof.PointwiseStore
 
 def sameOutput : Bool := true

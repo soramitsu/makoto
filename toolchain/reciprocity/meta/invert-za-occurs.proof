@@ -1,0 +1,85 @@
+; Invert the last edge of a path. A local occurrence can end only
+; at the same local or at a fork containing it on at least one side.
+(def ZaNoAtom (-> BiI Prop)
+  (fn i BiI (Pi a BiA (Not (ZzOccurs i (BiAtom a))))))
+(def ZaNoBound (-> BiI Prop)
+  (fn i BiI (Pi j BiI (Not (ZzOccurs i (BiB j))))))
+(def ZaOnly (-> BiI Prop)
+  (fn i BiI (Pi j BiI (-> (ZzOccurs i (BiV j)) (BiEq i j)))))
+(def ZaChild (-> BiI Prop)
+  (fn i BiI (Pi k BiK s (-> BiI BiI) x BiT y BiT
+    (-> (ZzOccurs i (BiFork k s x y)) (Or (ZzOccurs i x) (ZzOccurs i y))))))
+(thm ZaPeel
+  (-> BiKeys (Pi i BiI G Prop
+    (-> (-> (ZaNoAtom i) (ZaOnly i) (ZaNoBound i) (ZaChild i) G) G)))
+  (fn keys BiKeys i BiI G Prop use (-> (ZaNoAtom i) (ZaOnly i) (ZaNoBound i) (ZaChild i) G)
+    (let hit (ZzOccurs i)
+    (let sides (fn k BiK s (-> BiI BiI) x BiT y BiT (Or (hit x) (hit y)))
+    (let A (fn a BiA False) (let B (fn j BiI False)
+    (let view (BiCase A (BiEq i) B sides)
+    (let both (fn t BiT (And (hit t) (view t)))
+    (let show (fn t BiT path (hit t)
+          (right (hit t) (view t)
+            (path both
+              (pair (hit (BiV i)) (view (BiV i))
+                (fn P (-> BiT Prop) here (P (BiV i)) up (ZzEdges P) here)
+                (fn P (-> BiT Prop) atom (Pi a BiA (-> False (P (BiAtom a))))
+                    var (Pi j BiI (-> (BiEq i j) (P (BiV j))))
+                    idx (Pi j BiI (-> False (P (BiB j))))
+                    fork (Pi k BiK s (-> BiI BiI) x BiT y BiT
+                      (-> (sides k s x y) (P (BiFork k s x y))))
+                  (var i (BiRefl i))))
+              (fn k BiK s (-> BiI BiI) x BiT y BiT prev (Or (both x) (both y))
+                (let child (prev (sides k s x y)
+                      (fn l (both x) (inl (hit x) (hit y) (left (hit x) (view x) l)))
+                      (fn r (both y) (inr (hit x) (hit y) (left (hit y) (view y) r))))
+                  (pair (hit (BiFork k s x y)) (view (BiFork k s x y))
+                    (fn P (-> BiT Prop) here (P (BiV i)) up (ZzEdges P)
+                      (up k s x y (child (Or (P x) (P y))
+                        (fn l (hit x) (inl (P x) (P y) (l P here up)))
+                        (fn r (hit y) (inr (P x) (P y) (r P here up))))))
+                    (fn P (-> BiT Prop) atom (Pi a BiA (-> False (P (BiAtom a))))
+                        var (Pi j BiI (-> (BiEq i j) (P (BiV j))))
+                        idx (Pi j BiI (-> False (P (BiB j))))
+                        fork (Pi tag BiK shift (-> BiI BiI) u BiT v BiT
+                          (-> (sides tag shift u v) (P (BiFork tag shift u v))))
+                      (fork k s x y child))))))))
+      (keys A (BiEq i) B sides G
+        (fn atom (Pi a BiA (-> (view (BiAtom a)) False))
+            var (Pi j BiI (-> (view (BiV j)) (BiEq i j)))
+            idx (Pi j BiI (-> (view (BiB j)) False))
+            fork (Pi k BiK s (-> BiI BiI) x BiT y BiT
+              (-> (view (BiFork k s x y)) (sides k s x y)))
+          (use
+            (fn a BiA path (hit (BiAtom a)) (atom a (show (BiAtom a) path)))
+            (fn j BiI path (hit (BiV j)) (var j (show (BiV j) path)))
+            (fn j BiI path (hit (BiB j)) (idx j (show (BiB j) path)))
+            (fn k BiK s (-> BiI BiI) x BiT y BiT path (hit (BiFork k s x y))
+              (fork k s x y (show (BiFork k s x y) path)))))))))))))))
+(thm ZaAtom
+  (-> BiKeys (Pi a BiA n BiI (ZzLocals (BiAtom a) n)))
+  (fn keys BiKeys a BiA n BiI i BiI path (ZzOccurs i (BiAtom a))
+    (ZaPeel keys i (BiLe i n)
+      (fn atom (ZaNoAtom i) var (ZaOnly i) idx (ZaNoBound i) fork (ZaChild i)
+        (atom a path (BiLe i n))))))
+(thm ZaBound
+  (-> BiKeys (Pi j BiI n BiI (ZzLocals (BiB j) n)))
+  (fn keys BiKeys j BiI n BiI i BiI path (ZzOccurs i (BiB j))
+    (ZaPeel keys i (BiLe i n)
+      (fn atom (ZaNoAtom i) var (ZaOnly i) idx (ZaNoBound i) fork (ZaChild i)
+        (idx j path (BiLe i n))))))
+(thm ZaLocal
+  (-> BiKeys (Pi n BiI (ZzLocals (BiV n) n)))
+  (fn keys BiKeys n BiI i BiI path (ZzOccurs i (BiV n))
+    (ZaPeel keys i (BiLe i n)
+      (fn atom (ZaNoAtom i) var (ZaOnly i) idx (ZaNoBound i) fork (ZaChild i)
+        (var n path (BiLe i) (BiSelf i))))))
+(thm ZaFork
+  (-> BiKeys
+    (Pi k BiK s (-> BiI BiI) x BiT y BiT n BiI
+      (-> (ZzLocals x n) (ZzLocals y n) (ZzLocals (BiFork k s x y) n))))
+  (fn keys BiKeys k BiK s (-> BiI BiI) x BiT y BiT n BiI
+      first (ZzLocals x n) second (ZzLocals y n) i BiI path (ZzOccurs i (BiFork k s x y))
+    (ZaPeel keys i (BiLe i n)
+      (fn atom (ZaNoAtom i) var (ZaOnly i) idx (ZaNoBound i) fork (ZaChild i)
+        (fork k s x y path (BiLe i n) (first i) (second i))))))

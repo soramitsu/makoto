@@ -15,10 +15,10 @@ reject() {
 }
 printf '%s' '[18446744073709551615,[[[4]],[[5]]],[[0]]]' > observed
 reject observe observed 2 1
-[[ $("$ARENA_INPUTS" observe observed 1 1) == '[[[[4]]],[[1,[[5]]]],18446744073709551615,[[0]]]' ]]
-[[ $(cat prefix.json) == '[18446744073709551615,[[[4]]],[[5]]]' ]]
-[[ $(cat calls.json) == '[[[4]]]' ]]
-[[ $("$ARENA_INPUTS" tuple record.json 'fields cleanup calls' 0) == '[[[0]],[[[5]]],[[[4]]]]' ]]
+[[ $("$ARENA_INPUTS" observe observed 1 1) == '[[[[4]]],[[1,[[5]]]],18446744073709551615,[[0]]]' ]] || exit 1
+[[ $(cat prefix.json) == '[18446744073709551615,[[[4]]],[[5]]]' ]] || exit 1
+[[ $(cat calls.json) == '[[[4]]]' ]] || exit 1
+[[ $("$ARENA_INPUTS" tuple record.json 'fields cleanup calls' 0) == '[[[0]],[[[5]]],[[[4]]]]' ]] || exit 1
 reject observe observed 1 1
 reject record record.json 'fields missing'
 reject prefix calls.json 2
@@ -26,7 +26,7 @@ printf '%s' '{"a":"before","\u0061":"after"}' > duplicate
 reject compact duplicate
 reject pin observed
 printf '%s' '[[1,2],[],[3]]' > parts
-[[ $("$ARENA_INPUTS" chain parts) == '[1,2,3]' ]]
+[[ $("$ARENA_INPUTS" chain parts) == '[1,2,3]' ]] || exit 1
 printf '%s' '[[" a ","","b"]]' > lines
 printf ' a \n\nb\n' > expected
 "$ARENA_INPUTS" lines lines /0 | cmp expected -

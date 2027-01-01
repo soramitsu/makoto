@@ -3,7 +3,7 @@ import audit.NativeProof.PointwiseCopy
 namespace NativeProof.ScopedRender
 open PointwiseIds PointwiseCopy
 
--- Ukehi render choices checked by scoped_render.py.
+-- Choices of the let renderer, checked by lowering.sh scoped_render.
 def keepRecursive : Bool := true
 def bindFresh : Bool := true
 def rhsFirst : Bool := true

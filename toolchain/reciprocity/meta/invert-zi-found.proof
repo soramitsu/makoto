@@ -1,0 +1,67 @@
+; A hit stops at v after three matching reads. Its link is never read.
+(def ZiAt (-> PdUnary BiI BiI JwIndex MsWord MsWord MsWord RwAddr MsWord Prop Prop)
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord F RwAddr v MsWord R Prop
+    (let i (idx v) (let j (BiS i) (let s (BiS j)
+      (-> (Not (McWordEq v McZero)) (BiLt i len)
+          (HzRoom max len i Pk1 j) (HzRoom max len i Pk2 s)
+          (McWordEq (F (data i)) k) (McWordEq (F (data j)) x) (McWordEq (F (data s)) y)
+          R))))))
+(def ZiHitPath (-> PdUnary BiI BiI JwIndex MsWord MsWord MsWord RwAddr MsWord MsWord Prop)
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      F RwAddr p MsWord v MsWord
+    (Pi P (-> MsWord Prop)
+      (-> (ZiAt data len max idx k x y F v (P v))
+          (ZiHop data len max idx k x y F P) (P p)))))
+(thm ZiHere
+  (Pi data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord F RwAddr v MsWord
+    (ZiAt data len max idx k x y F v (ZiHitPath data len max idx k x y F v v)))
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord F RwAddr v MsWord
+    (let i (idx v) (let j (BiS i) (let s (BiS j)
+    (fn nz (Not (McWordEq v McZero)) bound (BiLt i len)
+        first (HzRoom max len i Pk1 j) second (HzRoom max len i Pk2 s)
+        tag (McWordEq (F (data i)) k) a (McWordEq (F (data j)) x) d (McWordEq (F (data s)) y)
+        P (-> MsWord Prop) found (ZiAt data len max idx k x y F v (P v))
+        hop (ZiHop data len max idx k x y F P)
+      (found nz bound first second tag a d)))))))
+(thm ZiPrior
+  (Pi data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      F RwAddr p MsWord v MsWord
+    (let i (idx p) (let t (BiS (FsSix i))
+      (-> (Not (McWordEq p McZero)) (BiLt i len) (ZiMismatch data len max k x y F i)
+          (HzRoom max len i Pk7 t) (ZiHitPath data len max idx k x y F (F (data t)) v)
+          (ZiHitPath data len max idx k x y F p v)))))
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      F RwAddr p MsWord v MsWord
+    (let i (idx p) (let t (BiS (FsSix i))
+    (fn nz (Not (McWordEq p McZero)) bound (BiLt i len)
+        reject (ZiMismatch data len max k x y F i) room (HzRoom max len i Pk7 t)
+        tail (ZiHitPath data len max idx k x y F (F (data t)) v)
+        P (-> MsWord Prop) found (ZiAt data len max idx k x y F v (P v))
+        hop (ZiHop data len max idx k x y F P)
+      (hop p nz bound reject room (tail P found hop)))))))
+
+; The result observation concerns the matching handle v even when
+; the bucket head p refers to an earlier collision.
+(thm ZiFound
+  (Pi data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      F RwAddr p MsWord v MsWord miss CxCmd b BiI ok CxEnd
+    (-> (ZiHitPath data len max idx k x y F p v) (ok F b v)
+        (CxOk (ZgLoop data len max idx k x y miss p) F b ok)))
+  (fn data PdUnary len BiI max BiI idx JwIndex k MsWord x MsWord y MsWord
+      F RwAddr p MsWord v MsWord miss CxCmd b BiI ok CxEnd
+      path (ZiHitPath data len max idx k x y F p v) accept (ok F b v)
+      P (-> MsWord Prop) step (Pi z MsWord
+        (-> (CxOk (ZgProbe data len max idx k x y z (ZgGoto P) miss) F b ok) (P z)))
+    (path P
+      (let i (idx v) (let j (BiS i) (let s (BiS j)
+        (fn nz (Not (McWordEq v McZero)) bound (BiLt i len)
+            first (HzRoom max len i Pk1 j) second (HzRoom max len i Pk2 s)
+            tag (McWordEq (F (data i)) k) a (McWordEq (F (data j)) x) d (McWordEq (F (data s)) y)
+          (ZgMatch data len max idx k x y miss F b ok v nz bound first second tag a d
+            accept P step)))))
+      (fn z MsWord
+        (let i (idx z) (let t (BiS (FsSix i))
+        (fn nz (Not (McWordEq z McZero)) bound (BiLt i len)
+            reject (ZiMismatch data len max k x y F i) room (HzRoom max len i Pk7 t)
+            tail (P (F (data t)))
+          (step z (ZiLink data len max idx k x y F z miss b ok P nz bound reject room tail)))))))))

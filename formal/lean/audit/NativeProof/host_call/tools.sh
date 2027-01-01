@@ -12,6 +12,13 @@ host_call_program() {
     fi
 }
 
+# host_reviewed: the production source has the reviewed text, and nothing but
+# the driver changes the settings of its interpreter.
+host_reviewed() {
+    "$HOST_CALL" source outcome "$root" "$here/host_call" > "$work/reviewed.lean"
+    cmp "$work/reviewed.lean" "$here/RuntimeRefinementSource.lean"
+}
+
 # host_model MODEL UNIT WRITE: compare the production source with
 # reviewed.txt and the lifted model with UNIT.lean, or write it.
 host_model() {

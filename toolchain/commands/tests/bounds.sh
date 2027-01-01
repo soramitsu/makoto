@@ -33,13 +33,19 @@ program() { # VERSION [DEPENDENCY ...]
 begin() { cd "$work"; mkdir "$1"; repos=$work/$1/repos pins=$work/$1/pins main=; cd "$1"; note "$2"; }
 index=../repos/index.toml
 bounds() { run test --bounds $(reviewed "$index") "$@"; }
+# The locks of the cases. The name of a run has the toolchain in it, so runs
+# that have the same case are in the order of their locks.
 locks() {
     for path in target/kamotsu/bounds/v1/*/*/Kamotsu.sources.lock target/kamotsu/bounds/v1/*/one/*/Kamotsu.sources.lock; do
         [ -f "$path" ] || continue
+        case "${path%/*/*}" in */one) group=one ;; *) group=joint ;; esac
+        printf '%s %s %s %s\n' "$group" "${path#target/kamotsu/bounds/v1/*/}" "$(sha < "$path")" "$path"
+    done | LC_ALL=C sort > "$log/locks"
+    while read -r _ name _ path; do
         step=$((step+1))
         cp "$path" "$log/$step.out"
-        printf 'show %s %s\n' "$step" "${path#target/kamotsu/bounds/v1/*/}" >> "$log/index"
-    done
+        printf 'show %s %s\n' "$step" "$name" >> "$log/index"
+    done < "$log/locks"
 }
 
 begin floors 'A floor that lacks an item which the root uses'
@@ -315,17 +321,37 @@ cd root^1
 run prove
 json test --bounds $(reviewed $index)
 path=target/kamotsu/bounds/v1/$(member run)/one/70/Kamotsu.sources.lock
+# A git that exchanges the proof lock, when a case fetches its release. The lock
+# was read by then.
+mkdir ../tools
+git=$(command -v git)
+cat > ../tools/git << END
+#!/bin/sh
+if [ -f "$PWD/Kamotsu.lock" ]; then
+    rm "$PWD/Kamotsu.lock"
+    mkdir "$PWD/Kamotsu.lock"
+fi
+exec "$git" "\$@"
+END
+chmod +x ../tools/git
+rm -rf "objects/$(sed -n 's/^sha256 = "\(.*\)"/\1/p' "$pins/p-1.0.0")"
+usual=$PATH
+export PATH="$work/pinned/tools:$usual"
+bounds
+export PATH="$usual"
+if [ -d Kamotsu.lock ]; then note 'The proof lock is a directory now'; else note 'The proof lock is a file'; fi
+# A deliberate difference: this program reads a lock only from a regular file,
+# because a pipe can keep it waiting for ever. See corrections.awk.
+note 'A named pipe in the place of the source lock of a case'
+rmdir Kamotsu.lock
+run prove
 cp "$path" ../kept
 rm -f "$path"
 mkfifo "$path"
-{
-    # This waits for the reader, which has read the proof lock by then.
-    exec 3> "$path"
-    rm -f Kamotsu.lock
-    mkdir Kamotsu.lock
-    cat ../kept >&3
-} &
+cat ../kept > "$path" &
 writer=$!
-bounds
+if "$tool" test --bounds $(reviewed $index) > ../pipe 2>&1; then note 'The named pipe is read'
+elif grep -q '/one/70/Kamotsu\.sources\.lock: Invalid argument (os error 22)$' ../pipe; then note 'The named pipe is refused: Invalid argument'
+else note "Another failure: $(cat ../pipe)"; fi
 kill "$writer" 2> /dev/null || :
 wait "$writer" || :

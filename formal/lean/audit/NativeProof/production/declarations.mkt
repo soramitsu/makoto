@@ -1,0 +1,392 @@
+// The declarations that the obligation generator emits for datatypes, and the
+// values that its evaluator takes for them outside of a list.
+//
+//   declarations   write Definitions.lean, Instantiated.lean, Services.lean
+//                  and ServiceCheck.lean into the current directory
+//
+// Each program is Core in the notation of toolchain/validate/val_asm.mkt and
+// has to pass the validator. The fields, variants and default values that the
+// type table must hold are written out here once more. A different one stops
+// the run. ../runner/declarations.sh gives the emitted text to Lean.
+use np_goal::new_goal;
+use np_num::lit;
+use ob_bodies::Bodies;
+use ob_datatypes::Datatypes;
+use ob_term::BFALSE;
+use ob_term::BOOL_C;
+use ob_term::CTOR;
+use ob_term::FORALL;
+use ob_term::INT_C;
+use ob_term::LIST;
+use ob_term::LIST_C;
+use ob_term::NAMED_C;
+use ob_term::NONE;
+use ob_term::OPTION_C;
+use ob_term::STRUCT;
+use ob_term::TRUE;
+use ob_term::Terms;
+use ob_term::UNIT;
+use ob_term::UNIT_C;
+use ob_term::VECTOR_C;
+use ob_term::call1;
+use ob_term::cat;
+use ob_term::cat_number;
+use ob_term::eq;
+use ob_term::kind;
+use ob_term::leaf;
+use ob_term::mk;
+use ob_term::mk1;
+use ob_term::mk2;
+use ob_term::mk3;
+use ob_term::name;
+use ob_term::push;
+use ob_term::seq_get;
+use ob_term::var;
+use ob_world::World;
+
+fn complain(what: &[u8]) uses io {
+    eprint_bytes(b"declarations: ");
+    eprint_bytes(&what);
+    eprint_bytes(b"\n");
+}
+fn wrong(what: &[u8]) -> Option<()> uses io { complain(&what); None }
+
+// What the validator says about a program without an entry.
+fn problems(w: &World) -> Vec<u8> uses alloc {
+    let mut v = val_types::start(&w.p);
+    val_items::validate(&w.p,&mut v,val_items::PARTIAL);
+    val_diag::render(&w.p,&v)
+}
+// The program as the generator sees it. The validator has to accept it.
+fn world(source: &[u8], rules: u64) -> Option<World> uses alloc, io {
+    let core = ob_case::assembled(&source)?;
+    let mut w = ob_world::load(&core,rules)?;
+    let said = problems(&w);
+    if said.len() != 0 { complain(&source); eprint_bytes(&said); return None; }
+    Some(w)
+}
+// The emitted declarations, or None when the generator refuses the program.
+fn emitted(w: &mut World) -> Option<Vec<u8>> uses alloc, io {
+    ob_contract::check(&mut w)?;
+    let o = ob_items::enumerate(&mut w)?;
+    let defs = ob_defs::defs_text(&mut w)?;
+    if w.failed { return None; }
+    Some(defs)
+}
+fn refused(w: &mut World) -> bool uses alloc, io {
+    let made = emitted(&mut w);
+    match made { Some(_) => false, None => w.failed, }
+}
+fn save(path: &[u8], data: &[u8]) -> Option<()> uses alloc, fs {
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn sample(own: &[u8], t: &mut Terms) -> u64 uses alloc {
+    let home = name(b"sample",&mut t);
+    let id = name(&own,&mut t);
+    mk2(NAMED_C,home,id,&mut t)
+}
+fn phase(own: &[u8], t: &mut Terms) -> u64 uses alloc {
+    let home = name(b"sample",&mut t);
+    let ty = name(b"Phase",&mut t);
+    let id = name(&own,&mut t);
+    mk3(CTOR,home,ty,id,&mut t)
+}
+// Add a field name with its carrier or its value.
+fn field(xs: &mut Vec<u64>, own: &[u8], x: u64, t: &mut Terms) uses alloc {
+    let id = name(&own,&mut t);
+    push(&mut xs,id);
+    push(&mut xs,x);
+}
+fn value(c: u64, fields: &[u64], t: &mut Terms) -> u64 uses alloc {
+    let mut xs: Vec<u64> = vec_new();
+    push(&mut xs,c);
+    for i in 0usize..fields.len() { push(&mut xs,fields[i]); }
+    mk(STRUCT,&xs,&mut t)
+}
+
+// The row of a record holds exactly these fields and carriers, in order.
+fn fields_are(d: &Datatypes, c: u64, wanted: &[u64]) -> bool {
+    let row = ob_datatypes::record(&d,c);
+    if row == 0 || wanted.len()%2 != 0 || ob_datatypes::size(&d,row) != wanted.len()/2 { return false; }
+    for i in 0usize..wanted.len() { if ob_datatypes::at(&d,row,i) != wanted[i] { return false; } }
+    true
+}
+fn variants_are(d: &Datatypes, c: u64, wanted: &[u64]) -> bool {
+    let row = ob_datatypes::variants(&d,c);
+    if row == 0 || ob_datatypes::size(&d,row) != wanted.len() { return false; }
+    for i in 0usize..wanted.len() { if ob_datatypes::at(&d,row,i) != wanted[i] { return false; } }
+    true
+}
+
+fn shown(out: &mut Vec<u8>, a: u64, t: &Terms) -> Option<()> uses alloc {
+    let text = ob_term::text(a,&t)?;
+    cat(&mut out,&text);
+    Some(())
+}
+struct Read { index: i128, decided: bool }
+
+// Read an empty list and compare with the wanted default. The evaluator
+// decides the equation, or it stops at the equation of the wanted value with
+// itself, where a value is no named datatype.
+fn witness(out: &mut Vec<u8>, label: &[u8], n: u64, c: u64, wanted: u64, how: Read, b: &Bodies, t: &mut Terms) -> Option<()> uses alloc, io {
+    let empty = mk1(LIST,c,&mut t);
+    let at = lit(how.index,&mut t);
+    let read = seq_get(empty,at,&mut t);
+    let claim = eq(read,wanted,&mut t);
+    let mut g = new_goal(claim);
+    ob_ground::reduce(&b,&mut g,&mut t);
+    let same = eq(wanted,wanted,&mut t);
+    let good = if how.decided { kind(&t,g.claim) == TRUE } else { g.claim == same };
+    if !good {
+        complain(&label);
+        let mut found: Vec<u8> = vec_new();
+        shown(&mut found,g.claim,&t)?;
+        complain(&found);
+        return wrong(b"another default value");
+    }
+    cat(&mut out,b"theorem ");
+    cat(&mut out,&label);
+    cat_number(&mut out,n);
+    cat(&mut out,b" : ");
+    shown(&mut out,read,&t)?;
+    cat(&mut out,b" = ");
+    shown(&mut out,wanted,&t)?;
+    cat(&mut out,b" := rfl\n");
+    Some(())
+}
+
+fn defaults() -> Option<()> uses alloc, fs, io {
+    let mut w = world(b"(package defaults) (enum sample::Phase Zulu Alpha Middle) (refine sample::Positive u64 false) (struct sample::Inner (word sample::Positive) (flag bool) (phase sample::Phase) (bytes (Array u8 7))) (struct sample::Nested (right sample::Inner) (left sample::Inner)) (struct sample::Empty copy)",1)?;
+    let defs = emitted(&mut w)?;
+    save(b"Definitions.lean",&defs)?;
+    let d = ob_unfold::definitions(&mut w)?;
+    let phases = sample(b"Phase",&mut w.t);
+    let zulu = phase(b"Zulu",&mut w.t);
+    let alpha = phase(b"Alpha",&mut w.t);
+    let middle = phase(b"Middle",&mut w.t);
+    let order = [zulu, alpha, middle];
+    if !variants_are(&d.bodies.types,phases,&order) { return wrong(b"other variants of Phase"); }
+    let numeral = leaf(INT_C,&mut w.t);
+    let boolean = leaf(BOOL_C,&mut w.t);
+    let bytes = mk1(LIST_C,numeral,&mut w.t);
+    let inner_c = sample(b"Inner",&mut w.t);
+    let nested_c = sample(b"Nested",&mut w.t);
+    let empty_c = sample(b"Empty",&mut w.t);
+    let mut inner_fields: Vec<u64> = vec_new();
+    field(&mut inner_fields,b"f_word",numeral,&mut w.t);
+    field(&mut inner_fields,b"f_flag",boolean,&mut w.t);
+    field(&mut inner_fields,b"f_phase",phases,&mut w.t);
+    field(&mut inner_fields,b"f_bytes",bytes,&mut w.t);
+    if !fields_are(&d.bodies.types,inner_c,&inner_fields) { return wrong(b"other fields of Inner"); }
+    let zero = lit(0,&mut w.t);
+    let no = leaf(BFALSE,&mut w.t);
+    let nil = mk1(LIST,numeral,&mut w.t);
+    let mut parts: Vec<u64> = vec_new();
+    field(&mut parts,b"f_word",zero,&mut w.t);
+    field(&mut parts,b"f_flag",no,&mut w.t);
+    field(&mut parts,b"f_phase",zulu,&mut w.t);
+    field(&mut parts,b"f_bytes",nil,&mut w.t);
+    let inner = value(inner_c,&parts,&mut w.t);
+    let mut halves: Vec<u64> = vec_new();
+    field(&mut halves,b"f_right",inner,&mut w.t);
+    field(&mut halves,b"f_left",inner,&mut w.t);
+    let nested = value(nested_c,&halves,&mut w.t);
+    let nothing: [u64; 0] = [0u64; 0];
+    let unit_c = leaf(UNIT_C,&mut w.t);
+    let option_c = mk1(OPTION_C,nested_c,&mut w.t);
+    let carriers = [unit_c, numeral, boolean, bytes, option_c, phases, inner_c, nested_c, empty_c];
+    let unit = leaf(UNIT,&mut w.t);
+    let absent = mk1(NONE,nested_c,&mut w.t);
+    let empty = value(empty_c,&nothing,&mut w.t);
+    let wanted = [unit, zero, no, nil, absent, zulu, inner, nested, empty];
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"import Definitions\nimport audit.NativeProof.CarrierDefaults\n");
+    for i in 0usize..9 {
+        witness(&mut out,b"witness",i as u64,carriers[i],wanted[i],Read { index:-1, decided:true },&d.bodies,&mut w.t)?;
+    }
+    cat(&mut out,b"theorem firstVariant : (default : MakotoPkg.m_sample.T_Phase) = .v_Zulu := rfl\n");
+    cat(&mut out,b"theorem nestedProjection : (default : MakotoPkg.m_sample.T_Nested).f_right.f_phase = .v_Zulu := rfl\n");
+    cat(&mut out,b"theorem optionAbsent : \xe2\x88\x83 x : MakotoPkg.m_sample.T_Nested, (none : Option MakotoPkg.m_sample.T_Nested) \xe2\x89\xa0 some x := \xe2\x9f\xa8default, by simp\xe2\x9f\xa9\n");
+    save(b"Instantiated.lean",&out)
+}
+
+fn service_program() -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"(package services)");
+    cat(&mut out,b" (struct sample::Buffer (entries (Vec u128)) (backup (Box (Vec u128))) (enabled (Shared bool)) (counter (Atomic u64)) (lock (Mutex bool)) (total BigInt) (count BigUint))");
+    cat(&mut out,b" (enum sample::Message (Start sample::Buffer u128) (Done))");
+    cat(&mut out,b" (struct sample::Pair (0 bool) (1 (Vec u128)))");
+    cat(&mut out,b" (struct sample::Node (word u8) (tail (Option (Box sample::Node))) (flag bool))");
+    cat(&mut out,b" (struct sample::Tree (left (Option (Box sample::Tree))) (size BigUint) (right (Option (Box sample::Tree))))");
+    out
+}
+
+// The carriers of the fields in the type table. A lock and an atomic hold no
+// value that a specification can read.
+fn service_fields(d: &Datatypes, t: &mut Terms) -> Option<()> uses alloc, io {
+    let numeral = leaf(INT_C,&mut t);
+    let boolean = leaf(BOOL_C,&mut t);
+    let unit = leaf(UNIT_C,&mut t);
+    let vector = mk1(VECTOR_C,numeral,&mut t);
+    let mut buffer: Vec<u64> = vec_new();
+    field(&mut buffer,b"f_entries",vector,&mut t);
+    field(&mut buffer,b"f_backup",vector,&mut t);
+    field(&mut buffer,b"f_enabled",boolean,&mut t);
+    field(&mut buffer,b"f_counter",unit,&mut t);
+    field(&mut buffer,b"f_lock",unit,&mut t);
+    field(&mut buffer,b"f_total",numeral,&mut t);
+    field(&mut buffer,b"f_count",numeral,&mut t);
+    let own = sample(b"Buffer",&mut t);
+    if !fields_are(&d,own,&buffer) { return wrong(b"other fields of Buffer"); }
+    let mut pair: Vec<u64> = vec_new();
+    field(&mut pair,b"f_0",boolean,&mut t);
+    field(&mut pair,b"f_1",vector,&mut t);
+    let two = sample(b"Pair",&mut t);
+    if !fields_are(&d,two,&pair) { return wrong(b"other fields of Pair"); }
+    let node_c = sample(b"Node",&mut t);
+    let mut chain: Vec<u64> = vec_new();
+    field(&mut chain,b"f_word",numeral,&mut t);
+    let rest = mk1(OPTION_C,node_c,&mut t);
+    field(&mut chain,b"f_tail",rest,&mut t);
+    field(&mut chain,b"f_flag",boolean,&mut t);
+    if !fields_are(&d,node_c,&chain) { return wrong(b"other fields of Node"); }
+    let tree_c = sample(b"Tree",&mut t);
+    let mut tree: Vec<u64> = vec_new();
+    let branch = mk1(OPTION_C,tree_c,&mut t);
+    field(&mut tree,b"f_left",branch,&mut t);
+    field(&mut tree,b"f_size",numeral,&mut t);
+    field(&mut tree,b"f_right",branch,&mut t);
+    if !fields_are(&d,tree_c,&tree) { return wrong(b"other fields of Tree"); }
+    // An enum with payloads has no list of plain variants.
+    let message = sample(b"Message",&mut t);
+    if ob_datatypes::variants(&d,message) != 0 { return wrong(b"Message counts as an enum without payloads"); }
+    Some(())
+}
+
+fn service_values(out: &mut Vec<u8>, b: &Bodies, t: &mut Terms) -> Option<()> uses alloc, io {
+    let numeral = leaf(INT_C,&mut t);
+    let zero = lit(0,&mut t);
+    let no = leaf(BFALSE,&mut t);
+    let unit = leaf(UNIT,&mut t);
+    let vector = mk1(VECTOR_C,numeral,&mut t);
+    let nil = mk1(LIST,numeral,&mut t);
+    let mut parts: Vec<u64> = vec_new();
+    field(&mut parts,b"elems",nil,&mut t);
+    field(&mut parts,b"cap",zero,&mut t);
+    let empty = value(vector,&parts,&mut t);
+    let mut buffer: Vec<u64> = vec_new();
+    field(&mut buffer,b"f_entries",empty,&mut t);
+    field(&mut buffer,b"f_backup",empty,&mut t);
+    field(&mut buffer,b"f_enabled",no,&mut t);
+    field(&mut buffer,b"f_counter",unit,&mut t);
+    field(&mut buffer,b"f_lock",unit,&mut t);
+    field(&mut buffer,b"f_total",zero,&mut t);
+    field(&mut buffer,b"f_count",zero,&mut t);
+    let mut pair: Vec<u64> = vec_new();
+    field(&mut pair,b"f_0",no,&mut t);
+    field(&mut pair,b"f_1",empty,&mut t);
+    let node_c = sample(b"Node",&mut t);
+    let mut chain: Vec<u64> = vec_new();
+    field(&mut chain,b"f_word",zero,&mut t);
+    let rest = mk1(NONE,node_c,&mut t);
+    field(&mut chain,b"f_tail",rest,&mut t);
+    field(&mut chain,b"f_flag",no,&mut t);
+    let tree_c = sample(b"Tree",&mut t);
+    let mut tree: Vec<u64> = vec_new();
+    let branch = mk1(NONE,tree_c,&mut t);
+    field(&mut tree,b"f_left",branch,&mut t);
+    field(&mut tree,b"f_size",zero,&mut t);
+    field(&mut tree,b"f_right",branch,&mut t);
+    let buffer_c = sample(b"Buffer",&mut t);
+    let pair_c = sample(b"Pair",&mut t);
+    let option_c = mk1(OPTION_C,vector,&mut t);
+    let carriers = [vector, option_c, buffer_c, pair_c, node_c, tree_c];
+    let absent = mk1(NONE,vector,&mut t);
+    let whole = value(buffer_c,&buffer,&mut t);
+    let both = value(pair_c,&pair,&mut t);
+    let node = value(node_c,&chain,&mut t);
+    let fork = value(tree_c,&tree,&mut t);
+    let wanted = [empty, absent, whole, both, node, fork];
+    for i in 0usize..6 {
+        let decided = i == 1 || i >= 4;
+        witness(&mut out,b"service",i as u64,carriers[i],wanted[i],Read { index:1, decided:decided },&b,&mut t)?;
+    }
+    Some(())
+}
+
+// The proof rules unfold the predicate of a recursive record to this term. It
+// is built apart from the match in the emitted definition.
+fn guard(out: &mut Vec<u8>, own: &[u8], helper: &[u8], d: &Datatypes, t: &mut Terms) -> Option<()> uses alloc, io {
+    let id = name(&helper,&mut t);
+    let row = ob_datatypes::recursive_guard(&d,id);
+    let c = sample(&own,&mut t);
+    if row == 0 || ob_datatypes::size(&d,row) != 3 || ob_datatypes::at(&d,row,1) != c { return wrong(b"no predicate of a recursive record"); }
+    let b = ob_datatypes::at(&d,row,0);
+    let x = var(b,&mut t);
+    let left = call1(&helper,x,&mut t);
+    let claim = eq(left,ob_datatypes::at(&d,row,2),&mut t);
+    let all = mk3(FORALL,b,c,claim,&mut t);
+    cat(&mut out,b"def guard");
+    cat(&mut out,&own);
+    cat(&mut out,b" : Prop := ");
+    shown(&mut out,all,&t)?;
+    cat(&mut out,b"\n");
+    Some(())
+}
+
+fn services() -> Option<()> uses alloc, fs, io {
+    let source = service_program();
+    // The first rules have none of these carriers.
+    let mut early = world(&source,1)?;
+    let none = refused(&mut early);
+    if !none { return wrong(b"rules 1 accepted a carrier of rules 2"); }
+    let mut w = world(&source,2)?;
+    let defs = emitted(&mut w)?;
+    save(b"Services.lean",&defs)?;
+    let d = ob_unfold::definitions(&mut w)?;
+    service_fields(&d.bodies.types,&mut w.t)?;
+    let mut out: Vec<u8> = vec_new();
+    cat(&mut out,b"import Services\n");
+    service_values(&mut out,&d.bodies,&mut w.t)?;
+    guard(&mut out,b"Node",b"MakotoPkg.m_sample.wf_Node",&d.bodies.types,&mut w.t)?;
+    guard(&mut out,b"Tree",b"MakotoPkg.m_sample.wf_Tree",&d.bodies.types,&mut w.t)?;
+    save(b"ServiceCheck.lean",&out)
+}
+
+// A declaration takes one or two optional links to its own record, and a link
+// to a refinement of it only alone. Core allows these three records.
+fn unsupported() -> Option<()> uses alloc, io {
+    for i in 0usize..3 {
+        let mut source: Vec<u8> = vec_new();
+        cat(&mut source,b"(package unsupported) (struct sample::Node ");
+        if i == 0 { cat(&mut source,b"(next (Box sample::Node))"); }
+        if i == 1 { cat(&mut source,b"(a (Option (Box sample::Node))) (b (Option (Box sample::Node))) (c (Option (Box sample::Node)))"); }
+        if i == 2 { cat(&mut source,b"(left (Option (Box sample::Node))) (right (Option (Box sample::Checked)))"); }
+        cat(&mut source,b") (refine sample::Checked sample::Node true)");
+        let mut w = world(&source,2)?;
+        let code = name(b"U0002",&mut w.t);
+        let none = refused(&mut w);
+        if !none || w.code != code { complain(&source); return wrong(b"an unsupported recursion reached the declarations"); }
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc, fs, io {
+    defaults()?;
+    // The validator and the generator each refuse an enum without a variant.
+    let core = ob_case::assembled(b"(package illtyped) (enum sample::Void)")?;
+    let mut w = ob_world::load(&core,1)?;
+    let said = problems(&w);
+    let none = refused(&mut w);
+    if said.len() == 0 || !none { return wrong(b"an enum without a variant was accepted"); }
+    services()?;
+    unsupported()
+}
+
+fn main() -> u8 uses alloc, fs, io {
+    match run() {
+        Some(_) => 0,
+        None => { complain(b"refused"); 1 },
+    }
+}

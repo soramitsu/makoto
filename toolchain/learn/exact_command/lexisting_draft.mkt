@@ -1,0 +1,353 @@
+// The source of a learned function that joins an existing module. It gets a
+// new declaration, or the body of a declared one. A private function can
+// compare it with the original, using only the contracts of the two.
+//
+// Interface
+//   draft(a, code, interface, problem)     the new implementation file with
+//                                 the learned function and its helpers. None
+//                                 with the reason
+//   interface(d, old, extra, examples)     the specification file, with these
+//                                 further postconditions and example lines
+//   copied(list)                  the same lines
+//   joined(old, new)              new items after the old ones
+//
+// A name that the package uses in either file is never given to a helper.
+use cert_text::List;
+use cert_text::copy;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::push;
+use cert_text::put;
+use lex_decl::Declared;
+use lex_division::Library;
+use lex_signature::Signature;
+use lexisting_tree::Layout;
+use models::Node;
+use models::Term;
+use search::Candidate;
+use syn_ast::get;
+
+// What the learned function has to look like.
+pub struct Asked {
+    pub module: Vec<u8>,
+    // Without the module.
+    pub target: Vec<u8>,
+    // `MODULE::FUNCTION` of the original, empty for a table.
+    pub origin: Vec<u8>,
+    pub layout: Layout,
+    pub signature: Signature,
+    // The clauses of the original.
+    pub declared: Declared,
+    // The target has a declaration, which stays as it is.
+    pub existing: bool,
+    // The error that the comparison allows.
+    pub bound: BigInt,
+}
+
+pub struct Draft {
+    pub code: Vec<u8>,
+    // Without the semicolon. Empty for an existing declaration.
+    pub declaration: Vec<u8>,
+    // The learned function and its helpers, without the module.
+    pub functions: List,
+    // The comparison and its name, empty for a table.
+    pub agreement: Vec<u8>,
+    pub comparison: Vec<u8>,
+}
+
+// ---- Files ---------------------------------------------------------------------
+
+fn head(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < s.len() decreases s.len()-i {
+        if !cert_text::is_space(cert_text::scalar(&s,i)) { return i; }
+        i += cert_text::scalar_size(&s,i);
+    }
+    i
+}
+
+fn tail(s: &[u8]) -> usize {
+    let mut end = s.len();
+    while end > 0 decreases end {
+        let mut at = end-1;
+        while at > 0 && (s[at] & 192) == 128 decreases at { at -= 1; }
+        if !cert_text::is_space(cert_text::scalar(&s,at)) { return end; }
+        end = at;
+    }
+    0
+}
+
+pub fn joined(old_text: &[u8], new_text: &[u8]) -> Vec<u8> uses alloc {
+    let from = head(&new_text);
+    let to = tail(&new_text);
+    if from >= to {
+        if tail(&old_text) > 0 { return copy(&old_text); }
+        return copy(b"\n");
+    }
+    let mut out = copy(&old_text[0..tail(&old_text)]);
+    if out.len() > 0 { put(&mut out,b"\n\n"); }
+    put(&mut out,&new_text[from..to]);
+    put(&mut out,b"\n");
+    out
+}
+
+// The file with another body for one of its functions.
+fn replaced(source: &[u8], name: &[u8], body: &[u8], problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut parser = syn_parse::parser();
+    let mut file = 0usize;
+    if syn_utf8::check(&mut parser.diags,&source,0) { file = syn_parse::parse(&mut parser,&source,0,syn_ast::ROLE_IMPL); }
+    if diag::error_count(&parser.diags) != 0 { put(&mut problem,b"cannot parse the package source"); return None; }
+    let items = get(&parser.tree,file,syn_ast::FILE_ITEMS);
+    for i in 0usize..syn_ast::len(&parser.tree,items) {
+        let item = syn_ast::item(&parser.tree,items,i);
+        if syn_ast::kind(&parser.tree,item) != syn_ast::FN_ITEM || get(&parser.tree,item,syn_ast::ITEM_GENERICS) != 0
+            || !syn_ast::named(&parser.tree,get(&parser.tree,item,syn_ast::ITEM_NAME),&name) { continue; }
+        let block = get(&parser.tree,item,syn_ast::FN_BODY);
+        if block == 0 { break; }
+        let mut out = copy(&source[0..syn_ast::lo(&parser.tree,block)]);
+        put(&mut out,&body);
+        put(&mut out,&source[syn_ast::hi(&parser.tree,block)..source.len()]);
+        return Some(out);
+    }
+    put(&mut problem,b"expected a non-generic definition of ");
+    put(&mut problem,&name);
+    None
+}
+
+// ---- The learned function --------------------------------------------------------
+
+fn listed(names: &List) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..entries(&names) {
+        if i > 0 { put(&mut out,b", "); }
+        let one = entry(&names,i);
+        put(&mut out,&one);
+    }
+    out
+}
+
+fn arguments(a: &Asked) -> Option<lex_render::Arguments> uses alloc {
+    let paths = lexisting_tree::paths(&a.layout.inputs,&a.signature.names)?;
+    let parameters = copied(&a.signature.names);
+    let mut types = cert_text::list();
+    for i in 0usize..a.layout.inputs.types.len() {
+        let ty = leval_types::name(a.layout.inputs.types[i]);
+        push(&mut types,&ty);
+    }
+    let made = lex_render::Arguments { parameters: parameters, paths: paths, types: types };
+    Some(made)
+}
+
+pub fn copied(l: &List) -> List uses alloc {
+    let mut out = cert_text::list();
+    for i in 0usize..entries(&l) { let one = entry(&l,i); push(&mut out,&one); }
+    out
+}
+
+// Keep the branches of different outputs apart, so that their combinations
+// do not multiply in the caller.
+fn helper(lib: &mut Library, a: &Asked, k: usize, part: &lex_result::Output) -> Vec<u8> uses alloc {
+    let mut base = copy(&a.target);
+    put(&mut base,b"_output");
+    cert_text::number(&mut base,k as u64);
+    let name = lex_division::fresh(&mut lib.taken,&base);
+    let ty = leval_types::name(a.layout.outputs.types[k]);
+    let first = fill(b"\nfn {}{}{}",&name,&a.signature.parameters,&ty);
+    put(&mut lib.helpers,&first);
+    put(&mut lib.helpers,b"\n    ensures result == ");
+    put(&mut lib.helpers,&part.clause);
+    put(&mut lib.helpers,b"\n{\n    ");
+    put(&mut lib.helpers,&part.body);
+    put(&mut lib.helpers,b"\n}\n");
+    push(&mut lib.names,&name);
+    let names = listed(&a.signature.names);
+    fill(b"{}({})",&name,&names,b"")
+}
+
+// A local name that no parameter uses. Each parameter takes at most one.
+fn local(names: &List) -> Vec<u8> uses alloc {
+    let mut name = copy(b"value");
+    for i in 0usize..entries(&names) {
+        let mut free = true;
+        for j in 0usize..entries(&names) { if cert_text::compare_entry(&names,j,&name) == 0 { free = false; } }
+        if free { break; }
+        put(&mut name,b"_");
+    }
+    name
+}
+
+// The body without its braces, and one postcondition for each output.
+fn function(lib: &mut Library, a: &Asked, nodes: &[Node], terms: &[Term], choices: &[Candidate], clauses: &mut List)
+        -> Option<Vec<u8>> uses alloc {
+    let m = a.layout.outputs.types.len();
+    if choices.len() != m { return None; }
+    let args = arguments(&a)?;
+    let places = lexisting_tree::below(&a.layout.outputs,b"result");
+    let mut leaves = cert_text::list();
+    for k in 0usize..m {
+        let code = a.layout.outputs.types[k];
+        let bounds = lex_observed::axis(code)?;
+        let ty = leval_types::name(code);
+        let choice = choices[k];
+        let part = lex_render::output(&mut lib,&nodes,&terms,choice.root,&args,&ty,&bounds)?;
+        let place = entry(&places,k);
+        let clause = fill(b"{} == {}",&place,&part.clause,b"");
+        push(&mut clauses,&clause);
+        if m == 1 || !cert_text::has(&part.body,b"{") { push(&mut leaves,&part.body); continue; }
+        let call = helper(&mut lib,&a,k,&part);
+        push(&mut leaves,&call);
+    }
+    if m > 1 { let all = lexisting_tree::render(&a.layout.outputs,&leaves); return Some(all); }
+    let only = entry(&leaves,0);
+    if cert_text::compare_entry(&places,0,b"result") == 0 { return Some(only); }
+    // One coordinate inside a record or an array. Statements do not fit
+    // into a field, so it gets a name first.
+    let mut name = local(&a.signature.names);
+    put(&mut name,b"_");
+    let mut one = cert_text::list();
+    push(&mut one,&name);
+    let whole = lexisting_tree::render(&a.layout.outputs,&one);
+    let text = fill(b"let {} = {\n    {}\n    };\n    ",&name,&only,b"");
+    let mut out = copy(&text);
+    put(&mut out,&whole);
+    Some(out)
+}
+
+// ---- The comparison ----------------------------------------------------------------
+
+fn condition(ty: u64, x: &[u8], y: &[u8], bound: BigInt) -> Option<Vec<u8>> uses alloc {
+    if ty == leval_types::BOOL || bound == 0 { let plain = fill(b"{} == {}",&x,&y,b""); return Some(plain); }
+    let digits = lex_formula::literal(bound,b"")?;
+    let mut left = copy(&x);
+    let mut right = copy(&y);
+    // Adding the budget must not overflow a machine integer.
+    if ty != leval_types::BIGINT && ty != leval_types::BIGUINT {
+        let a = fill(b"({} as BigInt)",&x,b"",b"");
+        let b = fill(b"({} as BigInt)",&y,b"",b"");
+        cert_text::reset(&mut left,&a);
+        cert_text::reset(&mut right,&b);
+    }
+    let mut out = fill(b"{} <= {} + {}",&left,&right,&digits);
+    let back = fill(b" && {} <= {} + {}",&right,&left,&digits);
+    put(&mut out,&back);
+    Some(out)
+}
+
+fn claim(original: &[u8], learned: &[u8], bound: BigInt) -> Option<Vec<u8>> uses alloc {
+    if bound == 0 { let plain = fill(b"/// `{}` and `{}` return the same result on every eligible input.\n",&original,&learned,b""); return Some(plain); }
+    let digits = lex_formula::literal(bound,b"")?;
+    let text = fill(b"/// `{}` and `{}` differ by at most {} on every eligible input.\n",&original,&learned,&digits);
+    Some(text)
+}
+
+fn required(out: &mut Vec<u8>, clauses: &List) uses alloc {
+    for i in 0usize..entries(&clauses) {
+        put(&mut out,b"\n    requires ");
+        let one = entry(&clauses,i);
+        put(&mut out,&one);
+    }
+}
+
+// Its postcondition bounds the difference on every eligible input. The proof
+// has only the two contracts.
+fn comparison(taken: &mut List, a: &Asked, name: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let cut = std::bytes::find(&a.origin,b"::",0);
+    let original = copy(&a.origin[cut+2..a.origin.len()]);
+    let base = fill(b"{}_agrees",&a.target,b"",b"");
+    let own = lex_division::fresh(&mut taken,&base);
+    put(&mut name,&own);
+    let first = lex_division::fresh(&mut taken,b"original");
+    let second = lex_division::fresh(&mut taken,b"learned");
+    let xs = lexisting_tree::below(&a.layout.outputs,&first);
+    let ys = lexisting_tree::below(&a.layout.outputs,&second);
+    let mut out = claim(&original,&a.target,a.bound)?;
+    let header = fill(b"fn {}{}bool",&own,&a.signature.parameters,b"");
+    put(&mut out,&header);
+    required(&mut out,&a.declared.preconditions);
+    put(&mut out,b"\n    ensures result == true\n{\n");
+    let names = listed(&a.signature.names);
+    let one = fill(b"    let {} = {}({});\n",&first,&original,&names);
+    put(&mut out,&one);
+    let two = fill(b"    let {} = {}({});\n    ",&second,&a.target,&names);
+    put(&mut out,&two);
+    for k in 0usize..a.layout.outputs.types.len() {
+        if k > 0 { put(&mut out,b"\n        && "); }
+        let x = entry(&xs,k);
+        let y = entry(&ys,k);
+        let text = condition(a.layout.outputs.types[k],&x,&y,a.bound)?;
+        put(&mut out,&text);
+    }
+    put(&mut out,b"\n}\n");
+    Some(out)
+}
+
+// ---- Both files ------------------------------------------------------------------------
+
+fn declaration(a: &Asked, header: &[u8], clauses: &List) -> Vec<u8> uses alloc {
+    let mut out = copy(&header);
+    required(&mut out,&a.declared.preconditions);
+    for i in 0usize..entries(&clauses) {
+        put(&mut out,b"\n    ensures ");
+        let one = entry(&clauses,i);
+        put(&mut out,&one);
+    }
+    out
+}
+
+fn reserved(a: &Asked, code: &[u8], interface_text: &[u8], problem: &mut Vec<u8>) -> Option<List> uses alloc {
+    let mut taken = lex_signature::names(&code,&interface_text,&mut problem)?;
+    for i in 0usize..entries(&a.signature.names) { let one = entry(&a.signature.names,i); push(&mut taken,&one); }
+    Some(taken)
+}
+
+pub fn draft(a: &Asked, code: &[u8], interface_text: &[u8], nodes: &[Node], terms: &[Term], choices: &[Candidate], problem: &mut Vec<u8>)
+        -> Option<Draft> uses alloc {
+    let taken = reserved(&a,&code,&interface_text,&mut problem)?;
+    let mut lib = lex_division::library(&a.target,&taken);
+    let mut clauses = cert_text::list();
+    let inner = function(&mut lib,&a,&nodes,&terms,&choices,&mut clauses)?;
+    let body = fill(b"{\n    {}\n}",&inner,b"",b"");
+    let mut functions = cert_text::list();
+    push(&mut functions,&a.target);
+    for i in 0usize..entries(&lib.names) { let one = entry(&lib.names,i); push(&mut functions,&one); }
+    let mut agreement: Vec<u8> = vec_new();
+    let mut name: Vec<u8> = vec_new();
+    if a.origin.len() > 0 {
+        let text = comparison(&mut lib.taken,&a,&mut name)?;
+        put(&mut agreement,&text);
+    }
+    let mut whole: Vec<u8> = vec_new();
+    let mut sealed: Vec<u8> = vec_new();
+    if a.existing {
+        let text = replaced(&code,&a.target,&body,&mut problem)?;
+        let all = joined(&text,&lib.helpers);
+        put(&mut whole,&all);
+    } else {
+        let mut source = copy(b"labeled examples");
+        if a.origin.len() > 0 { let quoted = fill(b"`{}`",&a.origin,b"",b""); cert_text::reset(&mut source,&quoted); }
+        let mut header = fill(b"/// Learned from {}.\npub fn {}",&source,&a.target,b"");
+        put(&mut header,&a.signature.parameters);
+        put(&mut header,&a.signature.result_type);
+        let text = fill(b"{} {}\n{}",&header,&body,&lib.helpers);
+        let all = joined(&code,&text);
+        put(&mut whole,&all);
+        let made = declaration(&a,&header,&clauses);
+        put(&mut sealed,&made);
+    }
+    let out = Draft { code: whole, declaration: sealed, functions: functions, agreement: agreement, comparison: name };
+    Some(out)
+}
+
+pub fn interface(d: &Draft, old_text: &[u8], extra: &List, examples: &[u8]) -> Vec<u8> uses alloc {
+    if d.declaration.len() == 0 { return copy(&old_text); }
+    let mut text = copy(&d.declaration);
+    for i in 0usize..entries(&extra) {
+        put(&mut text,b"\n    ensures ");
+        let one = entry(&extra,i);
+        put(&mut text,&one);
+    }
+    put(&mut text,b";\n");
+    put(&mut text,&examples);
+    joined(&old_text,&text)
+}

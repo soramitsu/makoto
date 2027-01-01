@@ -1,0 +1,174 @@
+// Run each function of the comparison fixtures against answers derived
+// from the input bytes, independently of the comparison and its proof.
+use core_ids::INTTY_U8;
+use core_ids::INTTY_USIZE;
+use image::Image;
+use int_heap::V;
+use int_state::Exec;
+use std::bytes::equal;
+use std::file_args::path_argument;
+
+fn slice(x: &mut Exec, bytes: &[u8]) -> V uses alloc {
+    let d = int_heap::block(&mut x.h,2*bytes.len(),bytes.len() as u64);
+    for i in 0usize..bytes.len() {
+        int_heap::set(&mut x.h,d,i,int_heap::number(INTTY_U8,bytes[i] as u64));
+    }
+    V { t: int_heap::ARRAY, d: d }
+}
+
+// Consume both arguments. The three reductions take only one slice.
+fn run(x: &mut Exec, p: &Image, id: usize, a: V, b: V) -> bool uses alloc,io {
+    int_state::reset(&mut x);
+    let args = [a.t,a.d,b.t,b.d];
+    let n = if b.t == int_heap::EMPTY { 2usize } else { 4usize };
+    let ghosts: [u64; 0] = [];
+    let mut problem: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,id as u64,&args[0..n],&ghosts,&mut problem);
+    int_heap::release(&mut x.h,a);
+    int_heap::release(&mut x.h,b);
+    if frame == 0 { eprint_bytes(&problem); eprint_bytes(b"\n"); return false; }
+    if !int_run::call(&mut x,&p,frame,true) || x.stop != int_state::RUNNING || !lproof_core::clean(&x) {
+        eprint_bytes(b"interpreter did not return cleanly\n");
+        return false;
+    }
+    true
+}
+
+fn byte(v: V, expected: u8) -> bool {
+    let wanted = int_heap::number(INTTY_U8,expected as u64);
+    v.t == wanted.t && v.d == wanted.d
+}
+
+fn array(x: &Exec, expected: &[u8]) -> bool {
+    let v = x.returned;
+    if v.t != int_heap::ARRAY || int_heap::len(&x.h,v.d) != expected.len() { return false; }
+    for i in 0usize..expected.len() {
+        if !byte(int_heap::at(&x.h,v.d,i),expected[i]) { return false; }
+    }
+    true
+}
+
+// The step count may end between unrolled copies, and the loop may return
+// early as soon as the descending input reaches three.
+fn countdown(x: &mut Exec, p: &Image, id: usize, row: usize) -> bool uses alloc,io {
+    let starts = [9u8,9,9,9,9,9,9,3,5,255];
+    let steps = [0usize,1,2,3,5,6,7,1,4,511];
+    let first = starts[row];
+    let n = steps[row];
+    let a = int_heap::number(INTTY_U8,first as u64);
+    let b = int_heap::number(INTTY_USIZE,n as u64);
+    if !run(&mut x,&p,id,a,b) { return false; }
+    let limit = (first - 3) as usize;
+    let count = if n < limit { n } else { limit };
+    let v = x.returned;
+    if v.t != int_heap::VECTOR || int_heap::len(&x.h,v.d) != count { return false; }
+    for i in 0usize..count {
+        if !byte(int_heap::at(&x.h,v.d,i),first - (i as u8)) { return false; }
+    }
+    true
+}
+
+fn reductions(x: &mut Exec, p: &Image, id: usize, row: usize) -> bool uses alloc,io {
+    let lengths = [0usize,1,2,3,23,255,4097];
+    let n = lengths[row];
+    let mut xs: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut xs,n) { return false; }
+    let mut sum = 0u8;
+    let mut parity = 0u8;
+    let mut bits = 0u8;
+    for i in 0usize..n {
+        let v = (31*i + 17) as% u8;
+        vec_push(&mut xs,v);
+        sum = sum +% v;
+        parity = parity ^ v;
+        bits = bits | v;
+    }
+    let a = slice(&mut x,&xs);
+    let expected = [sum,parity,bits];
+    run(&mut x,&p,id,a,int_state::NOTHING) && array(&x,&expected)
+}
+
+fn rectangle(x: &mut Exec, p: &Image, id: usize, row: usize) -> bool uses alloc,io {
+    let xs = [254u8,1,50];
+    let ys = [91u8,255,35,0,8];
+    let widths = [0usize,0,3,1,1,3,3];
+    let heights = [0usize,5,0,1,5,2,5];
+    let m = widths[row];
+    let n = heights[row];
+    let mut left = 0u8;
+    let mut right = 0u8;
+    for i in 0usize..m {
+        for j in 0usize..n {
+            left = left +% (xs[i] ^ ys[j]);
+            right = right ^ (xs[i] +% ys[j]);
+        }
+    }
+    let a = slice(&mut x,&xs[0..m]);
+    let b = slice(&mut x,&ys[0..n]);
+    let expected = [left,right];
+    run(&mut x,&p,id,a,b) && array(&x,&expected)
+}
+
+fn pipeline(x: &mut Exec, p: &Image, id: usize, row: usize, nested: bool) -> bool uses alloc,io {
+    let xs = [254u8,0,127,1,2,3,4,255,20];
+    let ys = [1u8,7,255];
+    let widths = [0usize,3,0,1,3,8,9];
+    let heights = [0usize,0,2,1,2,3,1];
+    let m = widths[row];
+    let n = heights[row];
+    let mut expected = 0u8;
+    // Nine inputs exceed the eight-byte buffer. Otherwise the flat
+    // program adds seven once per input, even for an empty second slice.
+    if m <= 8 {
+        let rounds = if nested { n } else { 1usize };
+        for j in 0usize..rounds {
+            let offset = if nested { ys[j] } else { 7u8 };
+            for i in 0usize..m { expected = expected +% (xs[i] +% offset); }
+        }
+    }
+    let a = slice(&mut x,&xs[0..m]);
+    let b = slice(&mut x,&ys[0..n]);
+    run(&mut x,&p,id,a,b) && byte(x.returned,expected)
+}
+
+fn check(p: &Image, name: &[u8]) -> bool uses alloc,io {
+    let unrolled = equal(&name,b"unrolled10") || equal(&name,b"unrolled01") || equal(&name,b"unrolled22");
+    let three = equal(&name,b"three");
+    let grid = equal(&name,b"nested0") || equal(&name,b"nested1");
+    let nested = equal(&name,b"pipeline1");
+    if !unrolled && !three && !grid && !nested && !equal(&name,b"pipeline0") { return false; }
+    let exact = leval_pure::function(&p,b"main::exact");
+    let preview = leval_pure::function(&p,b"main::preview");
+    if exact == preview || exact == leval_pure::NOWHERE || preview == leval_pure::NOWHERE { return false; }
+    let mut x = int_state::exec(&p);
+    let constants = int_run::check_constants(&mut x,&p);
+    if constants.bad.len() != 0 || constants.undecided.len() != 0 { return false; }
+    let rows = if unrolled { 10usize } else { 7usize };
+    for side in 0usize..2 {
+        let id = if side == 0 { exact } else { preview };
+        for i in 0usize..rows {
+            let ok = if unrolled { countdown(&mut x,&p,id,i) }
+                else if three { reductions(&mut x,&p,id,i) }
+                else if grid { rectangle(&mut x,&p,id,i) }
+                else { pipeline(&mut x,&p,id,i,nested) };
+            if !ok {
+                let mut message: Vec<u8> = vec_new();
+                core_types::put(&mut message,&name);
+                if side == 0 { core_types::put(&mut message,b" exact row "); }
+                else { core_types::put(&mut message,b" preview row "); }
+                int_heap::put_word(&mut message,i as u64);
+                core_types::put(&mut message,b" failed\n");
+                eprint_bytes(&message);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let name = match path_argument(1) { Some(s) => s, None => { return 2; }, };
+    let path = match path_argument(2) { Some(s) => s, None => { return 2; }, };
+    let p = match lproof_core::load(&path) { Some(program) => program, None => { return 1; }, };
+    if check(&p,&name) { 0u8 } else { 1u8 }
+}

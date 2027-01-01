@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $root = (Resolve-Path "$PSScriptRoot/../../../..").Path
-if (!$Kamotsu) { $Kamotsu = "$root/target/release/kamotsu.exe" }
+if (!$Kamotsu) { $Kamotsu = "$root/target/makoto/bin/kamotsu.exe" }
 $src = "$root/crates/makoto-cgen/src"
 $windows = "$src/recipe/windows"
 $Clang = (Resolve-Path -LiteralPath $Clang).Path

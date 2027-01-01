@@ -1,12 +1,13 @@
 #!/bin/sh
 # Compare the goals of one exported package with its coverage report, measure
 # its specification rules, and run its tests and examples.
-#   inspect.sh TOOLS EXPORT NAME [--closed-tests] [--open-goals] [--run] < INVENTORY
+#   inspect.sh TOOLS EXPORT NAME [--closed-tests] [--open-goals] [--run | --outcomes] < INVENTORY
 #   inspect.sh TOOLS EXPORT NAME --check-paths
 # TOOLS is a directory that ../../core.sh has filled. inspect.mkt describes the
 # inventory and the lines it prints. --closed-tests asks for the goals of
 # makoto-linear/5. --run also runs the tests and examples, and requires every
-# item with an open goal to be a test. --check-paths only runs the two
+# item with an open goal to be a test. --outcomes runs the examples and requires
+# the stated outcome of each from the run. --check-paths only runs the two
 # configuration readers without scratch space.
 set -eu
 export LC_ALL=C
@@ -17,12 +18,13 @@ tools=$(CDPATH='' cd "$1" && pwd -P)
 export=$(CDPATH='' cd "$2" && pwd -P)
 name=$3
 shift 3
-closed='' detailed='' run='' paths=''
+closed='' detailed='' run='' outcomes='' paths=''
 for option do
     case $option in
         --closed-tests) closed=$option ;;
         --open-goals) detailed=$option ;;
         --run) run=1 ;;
+        --outcomes) outcomes=1 ;;
         --check-paths) paths=1 ;;
         *) usage ;;
     esac
@@ -33,7 +35,7 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 "$tools/makotoc" emit-core --std "$root/std" "$export/$name" > "$work/core.json"
 if [ -n "$paths" ]; then
-    [ -z "$closed$detailed$run" ] || usage
+    [ -z "$closed$detailed$run$outcomes" ] || usage
     "$tools/cases" paths "$work/core.json"
     exit
 fi
@@ -67,3 +69,4 @@ if [ -n "$run" ]; then
     awk -F '\t' '$4 == "open" { sub(/#.*/, "", $1); print $1 }' "$work/inventory" | sort -u > "$work/items"
     "$tools/cases" run "$work/core.json" "$work/items"
 fi
+if [ -n "$outcomes" ]; then "$tools/cases" outcomes "$work/core.json"; fi

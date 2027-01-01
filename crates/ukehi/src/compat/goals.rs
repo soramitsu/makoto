@@ -457,7 +457,3 @@ pub(super) fn generate(p: &Program, pair: Pair<'_>, names: &BTreeMap<String, (St
     }.map_err(|d| d.message)?;
     Ok(b.out)
 }
-
-#[cfg(test)]
-#[path = "goals_tests.rs"]
-mod tests;

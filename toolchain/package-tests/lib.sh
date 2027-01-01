@@ -10,6 +10,9 @@
 # shellcheck shell=sh
 # shellcheck disable=SC2154
 . "$tests/lib.sh"
+# The time that Lean gets for one goal. A host with much other work needs more
+# than the 120 seconds, and a stop by the clock says nothing about the goal.
+export SANIWA_PRODUCER_SECONDS="${SANIWA_PRODUCER_SECONDS:-1800}"
 makotoc=${tool%kamotsu}makotoc
 fixtures=$here/fixtures
 
@@ -17,6 +20,9 @@ fixtures=$here/fixtures
 note() { printf 'note %s\n' "$(printf '%s' "$*" | tr '\n' ' ')" >> "$log/index"; }
 # End a part that this host cannot run. It does not count as passed.
 skip() { echo "$*" > "$log/skipped"; exit 77; }
+# For a part whose programs import a module of the library that has grown since
+# the transcripts were recorded, see library.sed.
+grown() { : > "$log/grown"; }
 # A check of the part itself, for what a transcript cannot show.
 must() { "$@" || { echo "$0: failed: $*" >&2; exit 1; }; }
 

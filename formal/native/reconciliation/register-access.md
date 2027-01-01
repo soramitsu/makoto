@@ -108,7 +108,7 @@ d=formal/native/reconciliation
 python3.12 -OBS "$d/terminal_boot.py" --registers --packet "$packet" --arm "$arm" \
   --archive "$root/registers"
 work=$(mktemp -d)
-export KAMOTSU="$PWD/target/release/kamotsu"
+export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 sh "$d/register_objects.sh" --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --out "$work/objects"
 fixed_object="$work/objects/fixed/armv9.o"

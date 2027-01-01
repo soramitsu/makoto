@@ -1,0 +1,53 @@
+// The report `validation` of a warm start: how the predictor did on the
+// training rows, and both complete searches on the rows set aside.
+//
+// Interface
+//   begin(doc, inputs, sampling, probes, seed) -> usize
+//                       a new report. `inputs` counts all observed rows.
+//                       `probes` and `seed` are nodes, and `probes` can be a
+//                       null
+//   add(doc, sums, rows, input, teacher, found, before, after)
+//                       one selection row at the end of the array `rows`,
+//                       from three nodes and the steps of both searches
+//   finish(doc, report, rows, sums)
+//                       `selection_rows`, `faster`, `slower` and the steps
+//
+// Small and wide searches differ in their numbers only: integers for the
+// ones, decimal strings for the others.
+use cert_value::Doc;
+
+pub struct Sums { pub faster: usize, pub slower: usize, pub teacher: u64, pub candidate: u64 }
+
+pub fn sums() -> Sums { Sums { faster: 0, slower: 0, teacher: 0, candidate: 0 } }
+
+pub fn begin(d: &mut Doc, inputs: usize, sampling: &[u8], probes: usize, seed: usize) -> usize uses alloc {
+    let out = cert_value::table(&mut d);
+    cert_value::put_integer(&mut d,out,b"inputs",inputs as i64);
+    cert_value::put_text(&mut d,out,b"sampling",&sampling);
+    cert_value::member(&mut d,out,b"probes",probes);
+    cert_value::member(&mut d,out,b"seed",seed);
+    out
+}
+
+pub fn add(d: &mut Doc, s: &mut Sums, rows: usize, input: usize, teacher: usize, found: usize, before: u64, after: u64)
+        uses alloc {
+    s.teacher += before;
+    s.candidate += after;
+    if after < before { s.faster += 1; }
+    if after > before { s.slower += 1; }
+    let one = cert_value::table(&mut d);
+    cert_value::member(&mut d,one,b"input",input);
+    cert_value::member(&mut d,one,b"teacher",teacher);
+    cert_value::member(&mut d,one,b"result",found);
+    cert_value::put_integer(&mut d,one,b"teacher_steps",before as i64);
+    cert_value::put_integer(&mut d,one,b"candidate_steps",after as i64);
+    cert_value::push(&mut d,rows,one);
+}
+
+pub fn finish(d: &mut Doc, report: usize, rows: usize, s: &Sums) uses alloc {
+    cert_value::member(&mut d,report,b"selection_rows",rows);
+    cert_value::put_integer(&mut d,report,b"faster",s.faster as i64);
+    cert_value::put_integer(&mut d,report,b"slower",s.slower as i64);
+    cert_value::put_integer(&mut d,report,b"teacher_steps",s.teacher as i64);
+    cert_value::put_integer(&mut d,report,b"candidate_steps",s.candidate as i64);
+}

@@ -1,0 +1,145 @@
+// End-to-end tests use the complete Makoto driver on two private packages.
+// These extra release checks exercise the artifacts before publication.
+// They are local unreviewed rehearsals, never specification approvals.
+use cert_text::put;
+use src_object::below;
+use lpkg_snapshot::Version;
+use lex_report::Checked;
+use image::Image;
+
+fn failed(code: i64, problem: &mut Vec<u8>) uses alloc,env {
+    let why = host::message(code);
+    put(&mut problem,&why);
+}
+
+fn command(driver: &[u8], dir: &[u8], options: &[u8]) -> host::Command uses alloc {
+    let mut c = host::command(&driver);
+    host::inherit(&mut c);
+    host::args(&mut c,b"--package");
+    host::arg(&mut c,&dir);
+    host::args(&mut c,&options);
+    c
+}
+
+fn run(c: &host::Command, problem: &mut Vec<u8>) -> Option<()> uses alloc,env,fs,time {
+    let child = host::run(&c,b"",600000,16777216);
+    if child.status == 0 { return Some(()); }
+    put(&mut problem,b"candidate package check failed");
+    if child.err.len() > 0 { put(&mut problem,b"\n"); put(&mut problem,&child.err); }
+    if child.out.len() > 0 { put(&mut problem,b"\n"); put(&mut problem,&child.out); }
+    None
+}
+
+fn read(path: &[u8], problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let bytes = match std::file_snapshot::read(&path,67108864) {
+        Ok(value) => value,
+        Err(code) => { failed(code,&mut problem); return None; },
+    };
+    Some(bytes)
+}
+
+fn directory(work: &[u8], leaf: &[u8], files: &src_object::Object, v: &Version, problem: &mut Vec<u8>)
+        -> Option<Vec<u8>> uses alloc,env,fs {
+    let dir = below(&work,&leaf);
+    let code = host_calls::sys_mkdir(&dir,0o700);
+    if code < 0 { failed(code,&mut problem); return None; }
+    if !lex_package::materialize(&dir,&files,&v,&mut problem) { return None; }
+    Some(dir)
+}
+
+pub fn select(driver: &[u8], work: &[u8], files: &src_object::Object, proposal: &Version,
+              target: &[u8], proposed: &lex_probe::Proposal, problem: &mut Vec<u8>)
+        -> Option<lex_select::Selection> uses alloc,env,fs,time {
+    let dir = directory(&work,b"probe",&files,&proposal,&mut problem)?;
+    let path = below(&work,b"coverage.json");
+    let mut cmd = command(&driver,&dir,b"proof-coverage --report");
+    host::arg(&mut cmd,&path);
+    run(&cmd,&mut problem)?;
+    let bytes = read(&path,&mut problem)?;
+    let mut d = cert_value::new();
+    let root = cert_json::parse(&bytes,&mut d,&mut problem);
+    if root == cert_value::NONE { return None; }
+    let tree = lex_package::tree(&files,&proposal);
+    lex_probe::choose(&proposed,&target,b"learned",&tree,b"makoto-linear/4",&d,root,1,1,&mut problem)
+}
+
+pub struct Verified {
+    pub checked: Checked,
+    pub program: Image,
+}
+
+// On systems without links the release pointer holds the name of one
+// directory under target/releases.
+fn release(dir: &[u8], problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs {
+    let link = below(&dir,b"target/release");
+    let info = match host::look(&link,true) {
+        Ok(f) => f,
+        Err(code) => { failed(code,&mut problem); return None; },
+    };
+    if info.kind == host::DIRECTORY {
+        let real = match host::canonical(&link) {
+            Ok(p) => p,
+            Err(code) => { failed(code,&mut problem); return None; },
+        };
+        return Some(real);
+    }
+    let bytes = read(&link,&mut problem)?;
+    let id = cert_text::line(&bytes,0);
+    if !src_object::hex_id(&id,64) { return None; }
+    let root = below(&dir,b"target/releases");
+    let path = below(&root,&id);
+    Some(path)
+}
+
+// Replay has already succeeded. A substituted file must still prevent the
+// verified results from being attached to a different set of bytes.
+fn mismatches(receipt: &[u8], core: &[u8], payload: &[u8], tree: &[u8],
+              target: &[u8], chosen: &lex_select::Selection, expected: &[u8]) -> bool uses alloc {
+    let mut why: Vec<u8> = vec_new();
+    let _unexpected = match lex_evidence::checked(&receipt,&core,&payload,&tree,&target,&chosen,&mut why) {
+        Some(other) => other,
+        None => { return std::bytes::starts_with(&why,&expected); },
+    };
+    false
+}
+
+pub fn verify(driver: &[u8], work: &[u8], files: &src_object::Object, v: &Version,
+              target: &[u8], chosen: &lex_select::Selection, stale: bool, problem: &mut Vec<u8>)
+        -> Option<Verified> uses alloc,env,fs,time {
+    let dir = directory(&work,b"selected",&files,&v,&mut problem)?;
+    let path = below(&work,b"review");
+    let mut review = command(&driver,&dir,b"review --write");
+    host::arg(&mut review,&path);
+    run(&review,&mut problem)?;
+    let payload = read(&path,&mut problem)?;
+    let digest = cert_digest::of(b"review",&payload);
+    let tests = command(&driver,&dir,b"test");
+    run(&tests,&mut problem)?;
+    let mut build = command(&driver,&dir,b"build --release --native-proofs --unreviewed --expect-review");
+    host::arg(&mut build,&digest);
+    run(&build,&mut problem)?;
+    let out = release(&dir,&mut problem)?;
+    let record = below(&out,b"learned.ofuda");
+    let artifact = below(&out,b"learned");
+    let mut verifier = command(&driver,&dir,b"verify --unreviewed --expect-review");
+    if stale {
+        let wrong = cert_digest::of(b"review",b"previous interface");
+        host::arg(&mut verifier,&wrong);
+    } else { host::arg(&mut verifier,&digest); }
+    host::arg(&mut verifier,&record);
+    host::arg(&mut verifier,&artifact);
+    run(&verifier,&mut problem)?;
+    let receipt = read(&record,&mut problem)?;
+    let core = read(&artifact,&mut problem)?;
+    let tree = lex_package::tree(&files,&v);
+    let checked = lex_evidence::checked(&receipt,&core,&payload,&tree,&target,&chosen,&mut problem)?;
+    assert mismatches(&receipt,&core,&payload,&digest,&target,&chosen,b"the verified source tree");
+    assert mismatches(&receipt,&core[0..core.len()-1],&payload,&tree,&target,&chosen,b"the verified Core artifact");
+    assert mismatches(&receipt,&core,b"{}",&tree,&target,&chosen,b"the review does not describe");
+    let schema = image::schema()?;
+    let ty = wire::named(&schema,b"Program")?;
+    let program = image::decode(&schema,ty,&core)?;
+    if !int_admit::admitted(&program,&mut problem) { return None; }
+    let done = Verified { checked: checked, program: program };
+    Some(done)
+}

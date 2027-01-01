@@ -23,6 +23,8 @@ replaced='--replace leaf=../local'
     json check $replaced --plan-file approved --expect-plan "$expected"
     file ../local/src/leaf.mkt '// edited after approval'
     json check $replaced --plan-file approved --expect-plan "$expected"
+    # It gives the digests that the refusal names.
+    json plan $replaced
 }
 tree .
 
@@ -58,6 +60,9 @@ approved build --release --unreviewed
 release=target/release/words
 cp Kamotsu.lock ../lock
 cp $release.ofuda ../ofuda
+# The report gives the evidence that the last verification names.
+run prove --report ../report.json
+show ../report.json
 json verify --unreviewed $release.ofuda $release
 build=$("$tool" --version | sed -n 's/.*build \(sha256:[0-9a-f]*\).*/\1/p')
 if [ -n "$build" ] && grep -qF -- "$build" $release.ofuda; then note 'The certificate names the build of --version'; fi
@@ -65,6 +70,12 @@ file src/words.mkt 'pub const LIMIT: u8 = 42;'
 approved plan --release
 approved build --release --unreviewed
 json verify --unreviewed $release.ofuda $release
+# The base without goals depends on the toolchain.
+mkdir ../bare
+cp -R Kamotsu.toml src ../bare
+cd ../bare
+run prove
+cd ../library
 rm Kamotsu.toml
 approved plan --release
 if cmp -s ../lock Kamotsu.lock && cmp -s ../ofuda $release.ofuda && cmp -s ../kept.json ../reviewed.json

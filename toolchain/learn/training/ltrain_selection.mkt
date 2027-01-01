@@ -1,0 +1,200 @@
+// Keep the order of trials in learn.json. A shorter implementation gets
+// its own trial just before the ordinary body of the same model.
+// The caller holds the checked snapshot, separately from this record.
+use cert_text::List;
+use cert_text::put;
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::size;
+
+pub const LIMIT: usize = 16;
+
+pub struct Trials {
+    pub native: bool,
+    pub warm: bool,
+    pub attempts: usize,
+    pub winner: usize,
+    pub best: u64,
+    verified: bool,
+    ends: Vec<usize>,
+    choices: Vec<usize>,
+    variants: List,
+    strategies: List,
+}
+
+pub fn start(d: &mut Doc, native: bool, warm: bool) -> Trials uses alloc {
+    Trials { native: native, warm: warm, attempts: cert_value::array(&mut d),
+             winner: NONE, best: 0, verified: false, ends: vec_new(), choices: vec_new(),
+             variants: cert_text::list(), strategies: cert_text::list() }
+}
+
+pub fn count(t: &Trials) -> usize { t.ends.len() }
+
+fn add(t: &mut Trials, choice: &[usize], variant: &[u8], strategy: &[u8]) uses alloc {
+    if count(&t) >= LIMIT { return; }
+    for i in 0usize..choice.len() { cert_text::cell(&mut t.choices,choice[i]); }
+    let end = t.choices.len();
+    cert_text::cell(&mut t.ends,end);
+    cert_text::push(&mut t.variants,&variant);
+    cert_text::push(&mut t.strategies,&strategy);
+}
+
+pub fn offer(t: &mut Trials, choice: &[usize], optimization: &[u8], strategy: &[u8]) uses alloc {
+    if optimization.len() != 0 { add(&mut t,&choice,&optimization,&strategy); }
+    add(&mut t,&choice,b"",&strategy);
+}
+
+pub fn ranks(t: &Trials, i: usize) -> Vec<usize> uses alloc {
+    let first = if i == 0 { 0usize } else { t.ends[i-1] };
+    let mut out: Vec<usize> = vec_new();
+    for j in first..t.ends[i] { cert_text::cell(&mut out,t.choices[j]); }
+    out
+}
+
+pub fn optimized(t: &Trials, i: usize) -> bool uses alloc {
+    let name = cert_text::entry(&t.variants,i);
+    name.len() != 0
+}
+
+// Only ordinary verification failures can advance to another trial.
+// Run the last attempt visibly if none has passed verification.
+pub fn visible(t: &Trials, i: usize) -> bool { !t.verified && i+1 == count(&t) }
+
+pub fn more(t: &Trials, d: &Doc) -> bool {
+    size(&d,t.attempts) < count(&t) && (!t.verified || t.native || t.warm)
+}
+
+fn record(t: &Trials, d: &mut Doc, accepted: bool) -> usize uses alloc {
+    let i = size(&d,t.attempts);
+    let row = cert_value::table(&mut d);
+    let values = cert_value::put_array(&mut d,row,b"ranks");
+    let choice = ranks(&t,i);
+    for k in 0usize..choice.len() {
+        let n = lbench_json::count(&mut d,choice[k] as u64);
+        cert_value::push(&mut d,values,n);
+    }
+    let name = cert_text::entry(&t.variants,i);
+    if name.len() == 0 {
+        let blank = cert_value::null(&mut d);
+        cert_value::member(&mut d,row,b"optimization",blank);
+    } else { cert_value::put_text(&mut d,row,b"optimization",&name); }
+    if t.warm {
+        let strategy = cert_text::entry(&t.strategies,i);
+        cert_value::put_text(&mut d,row,b"strategy",&strategy);
+    }
+    cert_value::put_flag(&mut d,row,b"accepted",accepted);
+    cert_value::push(&mut d,t.attempts,row);
+    row
+}
+
+pub fn reject(t: &Trials, d: &mut Doc) uses alloc {
+    let row = record(&t,&mut d,false);
+}
+
+// Positive finite binary64 times sort by their unsigned bit patterns.
+// Compare at full precision even when two times print alike.
+pub fn time_of(d: &Doc, node: usize) -> Option<u64> uses alloc {
+    if node == NONE { return None; }
+    if kind(&d,node) == cert_value::INTEGER {
+        let x = cert_value::value(&d,node);
+        if x <= 0 { return None; }
+        return Some(std::binary64::from_u64(x as u64));
+    }
+    if kind(&d,node) != cert_value::FLOAT { return None; }
+    let text = cert_value::text(&d,node);
+    let bits = std::float_parse::parse(&text)?;
+    if bits == 0 || bits >= 0x7ff0000000000000 { return None; }
+    Some(bits)
+}
+
+// Warm-start timings belong to the corresponding selection rows.
+// Validate both arrays before moving any node.
+fn attach(d: &mut Doc, validation: usize, timing: usize) -> bool uses alloc {
+    let rows = find(&d,validation,b"selection_rows");
+    let times = find(&d,timing,b"per_input");
+    if rows == NONE || times == NONE || kind(&d,rows) != cert_value::ARRAY
+        || kind(&d,times) != cert_value::ARRAY || size(&d,rows) == 0
+        || size(&d,rows) != size(&d,times) { return false; }
+    let inputs = cert_value::children(&d,rows);
+    let measured = cert_value::children(&d,times);
+    for i in 0usize..inputs.len() {
+        if kind(&d,inputs[i]) != cert_value::TABLE || kind(&d,measured[i]) != cert_value::TABLE
+            || find(&d,inputs[i],b"native") != NONE { return false; }
+    }
+    cert_value::remove(&mut d,timing,times);
+    for i in 0usize..inputs.len() {
+        cert_value::remove(&mut d,times,measured[i]);
+        cert_value::member(&mut d,inputs[i],b"native",measured[i]);
+    }
+    true
+}
+
+// Call only after admission, proofs, tests and validation have succeeded.
+// Some(true) means the caller should retain this candidate. None aborts
+// the whole selection, even if a previous candidate has been retained.
+pub fn accept(t: &mut Trials, d: &mut Doc, validation: usize, timing: usize,
+              problem: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let i = size(&d,t.attempts);
+    if !more(&t,&d) || validation == NONE || kind(&d,validation) != cert_value::TABLE
+        || t.native != (timing != NONE) {
+        put(&mut problem,b"invalid candidate result");
+        return None;
+    }
+    let mut cost = 0u64;
+    let mut baseline = 0u64;
+    if t.native {
+        cost = match time_of(&d,find(&d,timing,b"candidate_ns")) {
+            Some(x) => x,
+            None => { put(&mut problem,b"invalid native timing"); return None; },
+        };
+        if t.warm {
+            baseline = match time_of(&d,find(&d,timing,b"teacher_ns")) {
+                Some(x) => x,
+                None => { put(&mut problem,b"invalid native timing"); return None; },
+            };
+        }
+    }
+    let mut teacher = 0u64;
+    let mut candidate = 0u64;
+    if t.warm {
+        let a = lmin_json::unsigned(&d,find(&d,validation,b"teacher_steps"));
+        let b = lmin_json::unsigned(&d,find(&d,validation,b"candidate_steps"));
+        if a == None || b == None { put(&mut problem,b"missing warm start step counts"); return None; }
+        teacher = a?;
+        candidate = b?;
+        if !t.native {
+            baseline = std::binary64::from_u64(teacher);
+            cost = std::binary64::from_u64(candidate);
+        } else if !attach(&mut d,validation,timing) {
+            put(&mut problem,b"invalid per-input timing");
+            return None;
+        }
+    }
+    let row = record(&t,&mut d,true);
+    if t.warm {
+        lbench_json::put_count(&mut d,row,b"teacher_steps",teacher);
+        lbench_json::put_count(&mut d,row,b"candidate_steps",candidate);
+    }
+    if t.native { cert_value::member(&mut d,row,b"native",timing); }
+    t.verified = true;
+    if t.warm && cost >= baseline || t.winner != NONE && cost >= t.best { return Some(false); }
+    t.winner = i;
+    t.best = cost;
+    Some(true)
+}
+
+pub fn finish(t: &Trials, d: &mut Doc, report: usize, problem: &mut Vec<u8>) -> bool uses alloc {
+    if more(&t,&d) { put(&mut problem,b"candidate selection is incomplete"); return false; }
+    if t.winner == NONE {
+        if t.warm { put(&mut problem,b"no verified warm start improved the original search on the selection inputs"); }
+        else { put(&mut problem,b"no feasible architecture"); }
+        return false;
+    }
+    if t.native { cert_value::put_text(&mut d,report,b"selection",b"native"); }
+    else { cert_value::put_text(&mut d,report,b"selection",b"static"); }
+    cert_value::member(&mut d,report,b"attempts",t.attempts);
+    lbench_json::put_count(&mut d,report,b"selected_attempt",t.winner as u64);
+    true
+}

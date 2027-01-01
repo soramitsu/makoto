@@ -244,6 +244,10 @@ that stopped with a fault. No allocation was left over. All 21 kinds of change w
 The programs were the corpus above, 20 generated ones, three changed versions of each, and
 the 30 packages given with `--core`. The compiler did not accept 371 further programs.
 
+On 2027-01-01 the Makoto observer noticed all 21 kinds of change with 60 inputs for each
+function. The interpreter and the emitted C agreed on two unchanged programs, with 159 calls
+that returned and 5 faults. The corpus above has not been run again.
+
 On 2026-12-24 the compiler before the repairs and this one gave 3,703 texts for 884 programs,
 365 of them with heap types. 3,701 texts are equal. The other two differ in an exported method
 name and in nothing else. The earlier version stopped at an internal error for 45 programs
@@ -252,6 +256,11 @@ that now get the source error `E0668`. It accepted one program that is now refus
 not compare index values (ch. 01 §8.4), because with equal indices the write would reach a
 removed payload. The run noticed a changed digit in each of the five kinds of text, and
 refused four pairs of refusals that this rule does not explain.
+
+On 2027-01-01 the Makoto observer compared this compiler with a copy whose grouped sums had
+half their width. They gave 1,895 texts for 517 programs, and 133 of these programs were not
+accepted. Exactly 22 texts differed, all in the width of a grouped sum. The run also noticed
+the changed digit in each of the five kinds of text and refused the four pairs of refusals.
 
 ## Stored programs
 

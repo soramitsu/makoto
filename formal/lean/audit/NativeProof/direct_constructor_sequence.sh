@@ -4,7 +4,7 @@ set -euo pipefail
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 usage() {
     echo "usage: $0 [--inventory FILE --graphs FILE] [--mutations]"
-    echo 'Always check the Rust sequence rules. With both files, also run the Lean comparison.'
+    echo 'Always check the sequence rules of toolchain/nativeproof. With both files, also run the Lean comparison.'
 }
 mode=plain
 inventory=''

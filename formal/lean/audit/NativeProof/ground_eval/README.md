@@ -9,23 +9,26 @@ bash "$audit/ground_source.sh" --mutations --big-proofs
 bash "$audit/raw_ground.sh" --cases
 ```
 
-Both drivers build temporary copies of this package. Set `KAMOTSU` to choose
-the compiler, or `GROUND_EVAL` to select a matching prebuilt executable.
-`GROUND_OBSERVER` and `MAKOTOC` select prebuilt programs of the evaluator
-observer and the front end, otherwise [tools.sh](../production/tools.sh)
-builds them with `MAKOTO_SEED`.
+Both drivers build temporary copies of this package and of the
+[runner](../runner/README.md). Set `KAMOTSU` to choose the compiler, or
+`GROUND_EVAL` and `NATIVE_PROOF_AUDIT` to select matching prebuilt
+executables. `GROUND_OBSERVER` and `MAKOTOC` select prebuilt programs of the
+evaluator observer and the front end, otherwise
+[tools.sh](../production/tools.sh) builds them with `MAKOTO_SEED`.
 Use `--write` for a deliberate regeneration of the Lean source. The raw
 driver rewrites the case file only when `--cases` is also present.
 
-[The guards](guards.rs.in) check the evaluator, selectors, codec and
-quantifier paths against reviewed Rust fragments. [The arithmetic reader](src/arithmetic.mkt)
-extracts the checked operators, casts, limits and zero cases. Each choice must
-have a known Lean interpretation and reproduce the selected Rust token stream
-when inserted into the independent [word](word.rs.in), [binary](binary.rs.in),
-[truncation](trunc.rs.in) and [exact-integer](big.rs.in) templates. The
-exact-integer check covers that complete module outside its tests.
-The raw reader separately derives the infix enumeration and short-circuit
-patterns from the checked source.
+[The reader](../runner/src/ground.mkt) takes every operator, zero case,
+cast limit and relation of the arithmetic out of
+[ob_ground.mkt](../../../../../toolchain/obligations/ob_ground.mkt) and
+[ob_big.mkt](../../../../../toolchain/obligations/ob_big.mkt). A choice must be
+one of the [known forms](forms.tsv), which also gives its Lean text. The rest
+of the evaluator, of the integer arithmetic below it and of the fold of big
+integer examples is compared with reviewed digests, as are the
+[functions](../runner/reviewed.tsv) that select a value in the context, a
+codec or a closed goal. The raw model takes the operators from
+[ob_term.mkt](../../../../../toolchain/obligations/ob_term.mkt) and the operands
+that end an evaluation early from the same text of the evaluator.
 
 The [observer](../production/ground.mkt) executes the production evaluator
 in `toolchain/obligations`. `cases` prints closed expressions with their
@@ -36,10 +39,13 @@ from a copy with one edit, which must match exactly once. For bounded
 evaluation a changed result, a failed check or a refusal by the observer
 detects the change. A failed launch or a signal fails the audit. Raw
 evaluation requires a changed result and a successful exit for every edit.
-The proof controls first compile an unmodified Lean baseline and require a
-located error in `GroundValues` for each altered operator. They and the
-source reader still inspect the legacy Rust evaluator, and
-[changes.json](changes.json) holds their edits.
+Rows of the kind `selection` change the text around the fold of examples,
+which the reader must refuse. Rows of the kind `proofs` change one operator to
+another known form. Their proof controls first compile an unmodified Lean
+baseline and require a located error in `GroundValues` for each.
+
+The results below belong to the evaluator of revision 48cecfbf, which this
+audit read before.
 
 The migration compared all four generated Lean files, five exact-operator
 proof cases, four staged Rust files and 19 Rust mutation outcomes with the

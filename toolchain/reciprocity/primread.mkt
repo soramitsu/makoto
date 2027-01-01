@@ -1,5 +1,6 @@
 // Project the primitive path in kernel.mkt::synth through its common
-// return. The other arms and calls to node have separate obligations.
+// return. In app mode connect the common entry and return to the APP
+// arm whose operations are checked by headread on the same input.
 mod prooflex;
 mod cpattern;
 use prooflex::Scan;
@@ -196,24 +197,76 @@ fn lookup(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Rule) -> Option<()> {
         || !eat(&s,&mut p,&mut n,b"v_out = T76; } else {") { return None; }
     Some(())
 }
-// The PRIM branch has assigned v_out. Its untaken else is a compound
-// statement. Tokens in strings and comments cannot end this block.
-// Keep the whole block inside the macro hygiene check.
-fn untaken(s: &[u8], p: &mut Scan) -> Option<()> {
+// Keep all alternatives inside the macro hygiene check. In app mode
+// no untaken arm may contain the numbered equal call used by headread.
+fn untaken(s: &[u8], p: &mut Scan, app: bool) -> Option<()> {
     let mut depth = 1usize;
     while depth != 0 {
         let i = lex(&s,&mut p)?;
         // No directive or macro exempt from the general hygiene scan
         // is needed in the generated alternative.
         if s[i] == 35 || same(&s[i..p.at],b"WORDS") || same(&s[i..p.at],b"LIT")
-            || same(&s[i..p.at],b"f_main") { return None; }
+            || same(&s[i..p.at],b"f_main") || (app && function(&s[i..p.at],b"_equal")) { return None; }
         if s[i] == 123 { depth += 1; }
         if s[i] == 125 { depth -= 1; }
     }
     Some(())
 }
+// Anchor both readers at the sole direct equal call in synth. The
+// enclosing APP test and the final assignment are checked by both.
+// headread checks the operations between them, including all exits.
+fn app_body(s: &[u8], p: &mut Scan, n: &mut Names) -> Option<()> {
+    let mut depth = 1usize;
+    let mut equal = false;
+    let mut tail = 0usize;
+    while depth != 0 {
+        let i = lex(&s,&mut p)?;
+        if s[i] == 35 || same(&s[i..p.at],b"WORDS") || same(&s[i..p.at],b"LIT")
+            || same(&s[i..p.at],b"f_main") { return None; }
+        if function(&s[i..p.at],b"_equal") {
+            if depth != 1 || equal || !eat(&s,&mut p,&mut n,b"(") { return None; }
+            equal = true;
+        }
+        if depth == 1 && equal && same(&s[i..p.at],b"m_usize") { tail = i; }
+        if s[i] == 123 { depth += 1; }
+        if s[i] == 125 { depth -= 1; }
+    }
+    let mut q = Scan { at: tail };
+    if tail == 0 || !eat(&s,&mut q,&mut n,b"m_usize D109 = v_inferred; v_out = T109; }")
+        || q.at != p.at { return None; }
+    Some(())
+}
+// Starting at PRIM's else, require each intervening comparison and
+// advance only past its untaken arm. No statements can change k, x
+// or y before reaching APP, or overwrite v_out on the way back out.
+fn app_path(s: &[u8], p: &mut Scan, n: &mut Names) -> Option<()> {
+    if !eat(&s,&mut p,&mut n,b"m_usize D94 = v_k; m_usize D95 = 4ULL; m_bool D96 = (m_int)T94==(m_int)T95; if (T96) {") {
+        return None;
+    }
+    untaken(&s,&mut p,true)?;
+    if !eat(&s,&mut p,&mut n,b"else { m_usize D97 = v_k; m_usize D98 = 5ULL; m_bool D99 = (m_int)T97==(m_int)T98; if (T99) {") {
+        return None;
+    }
+    untaken(&s,&mut p,true)?;
+    if !eat(&s,&mut p,&mut n,b"else { m_usize D100 = v_k; m_usize D101 = 6ULL; m_bool D102 = (m_int)T100==(m_int)T101; if (T102) {") {
+        return None;
+    }
+    untaken(&s,&mut p,true)?;
+    if !eat(&s,&mut p,&mut n,b"else { m_usize D103 = v_k; m_usize D104 = 7ULL; m_bool D105 = (m_int)T103==(m_int)T104; if (T105) {") {
+        return None;
+    }
+    untaken(&s,&mut p,true)?;
+    if !eat(&s,&mut p,&mut n,b"else { m_usize D106 = v_k; m_usize D107 = 10ULL; m_bool D108 = (m_int)T106==(m_int)T107; if (T108) {") {
+        return None;
+    }
+    app_body(&s,&mut p,&mut n)?;
+    if !eat(&s,&mut p,&mut n,b"else {") { return None; }
+    untaken(&s,&mut p,true)?;
+    // REC, SUCC, LIT, NAT, PRIM.
+    if !eat(&s,&mut p,&mut n,b"} } } } }") { return None; }
+    Some(())
+}
 fn finish(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Rule) -> Option<()> {
-    untaken(&s,&mut p)?;
     // Close the LOCAL/SEALED and SORT alternatives. No assignment
     // may intervene before checking v_out at function scope.
     if !eat(&s,&mut p,&mut n,b"} } m_usize D77 = v_out; m_usize D78 = 0ULL;")
@@ -230,7 +283,7 @@ fn finish(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Rule) -> Option<()> {
         || !eat(&s,&mut p,&mut n,b"m_opt_usize D93 = (m_opt_usize){1,T92}; return T93; }") { return None; }
     Some(())
 }
-fn read(s: &[u8], r: &mut Rule) -> Option<()> {
+fn read(s: &[u8], r: &mut Rule, app: bool) -> Option<()> {
     let mut n = Names { at: [0usize;256], end: [0usize;256] };
     let mut a = Spans { from: [0usize;64], to: [0usize;64], count: 0 };
     let mut file = Shape { depth: 0, cond: 0, stack: [0usize;8], literal: 0, words: 0, rename: 0, entries: 0 };
@@ -253,6 +306,10 @@ fn read(s: &[u8], r: &mut Rule) -> Option<()> {
     guards(&s,&mut p,&mut n,&mut r)?;
     if !dispatch(&s,&mut p,&mut n) { return None; }
     lookup(&s,&mut p,&mut n,&mut r)?;
+    if app {
+        if r.tag != 13 { return None; }
+        app_path(&s,&mut p,&mut n)?;
+    } else { untaken(&s,&mut p,false)?; }
     finish(&s,&mut p,&mut n,&mut r)?;
     keep(&mut a,h.body[4],p.at)?;
     hygiene(&s,&mut n,&a)
@@ -331,7 +388,8 @@ fn main() -> u8 uses io, alloc, env {
     let mut option = [0u8;8];
     let len = os_arg(1,&mut option);
     let ops = len == 3 && same(&option[0..3],b"ops");
-    if (!ops && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
+    let app = len == 3 && same(&option[0..3],b"app");
+    if (!ops && !app && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -339,14 +397,16 @@ fn main() -> u8 uses io, alloc, env {
             Some(c) => {
                 // The C lexer ends a line comment at LF. Refuse a
                 // bare CR that a compiler could read as a newline.
-                if c == 13 || s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                if c == 13 || (app && (c == 0 || (c == 63 && s.len() != 0 && s[s.len()-1] == 63)))
+                    || s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
                 vec_push(&mut s,c);
             },
         }
     }
     let mut r = Rule { tag: 0, zero: 0, inclusive: false, prev: 0, cache: 0,
         depth_inclusive: false, loose: 0, charge: 0 };
-    if read(&s,&mut r) == None { return 1; }
+    if read(&s,&mut r,app) == None { return 1; }
+    if app { return 0; }
     if ops {
         program(&r);
         return 0;
@@ -368,14 +428,28 @@ fn main() -> u8 uses io, alloc, env {
 fn nested_alternative() {
     let mut p = Scan { at: 0 };
     let s = b"{ '}' /* } */ } } next";
-    assert untaken(&s,&mut p) == Some(());
+    assert untaken(&s,&mut p,false) == Some(());
     assert same(&s[p.at..s.len()],b" next");
     p.at = 0;
-    assert untaken(b"{ } // }",&mut p) == None;
+    assert untaken(b"{ } // }",&mut p,false) == None;
     p.at = 0;
-    assert untaken(b"#if 0\n}\n#endif\n}",&mut p) == None;
+    assert untaken(b"#if 0\n}\n#endif\n}",&mut p,false) == None;
     p.at = 0;
-    assert untaken(b"WORDS(v_a->field_data); }",&mut p) == None;
+    assert untaken(b"WORDS(v_a->field_data); }",&mut p,false) == None;
+    p.at = 0;
+    assert untaken(b"{ f_4_equal(); } }",&mut p,true) == None;
+}
+#[test]
+fn application_boundary() {
+    let mut n = Names { at: [0usize;256], end: [0usize;256] };
+    let mut p = Scan { at: 0 };
+    assert app_body(b"{ f_1_equal(); } m_usize t1_2=v_inferred; v_out=t1_2; }",&mut p,&mut n) == None;
+    p.at = 0;
+    assert app_body(b"f_1_equal(); f_1_equal(); m_usize t1_2=v_inferred; v_out=t1_2; }",&mut p,&mut n) == None;
+    p.at = 0;
+    assert app_body(b"/* f_1_equal(); */ m_usize t1_2=v_inferred; v_out=t1_2; }",&mut p,&mut n) == None;
+    p.at = 0;
+    assert app_body(b"f_1_equal(); m_usize t1_2=v_inferred; v_out=t1_2; }",&mut p,&mut n) == Some(());
 }
 #[test]
 fn numbers() {

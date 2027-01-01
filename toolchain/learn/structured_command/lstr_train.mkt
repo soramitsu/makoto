@@ -1,0 +1,202 @@
+// Train a model for a function over a graph or a tree.
+//
+// Interface
+//   setting(p, teacher, target, name, t, s, problem) -> usize
+//        what has to be known before the inputs are read. ELSEWHERE when the
+//        numeric learners have to take the function, REFUSED with `problem`,
+//        or TRAINED when `train` can go on with `s`
+//   form(p, s)                          how the result of the teacher is laid
+//        out, for lstr_fit::start
+//   train(x, p, s, t, f, problem) -> bool
+//        at least one model in `f`, and its models are ordered. `x` keeps the
+//        inputs of `f` on its heap
+//
+// `target` has the signature that the new body gets. `name` is the name of
+// the new function. lstr_package has the same steps for the package command.
+use cert_text::List;
+use cert_text::entries;
+use cert_text::entry;
+use cert_text::fill;
+use cert_text::put;
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use image::payload;
+use image::tag;
+use int_state::Exec;
+use lpkg_options::Options;
+use lstr_fit::Fit;
+use lstr_task::NONE;
+use lstr_task::Setting;
+
+pub const ELSEWHERE: usize = 0;
+pub const REFUSED: usize = 1;
+pub const TRAINED: usize = 2;
+
+fn refuse(problem: &mut Vec<u8>, words: &[u8]) -> usize uses alloc { put(&mut problem,&words); REFUSED }
+
+fn has_decreases(p: &Image, fid: usize) -> bool { len(&p,get(&p,lstr_outputs::function(&p,fid),core_ids::FUNC_DECREASES)) != 0 }
+
+// A public function usually calls a private one that goes down the tree with
+// a measure. Other recursive functions of the program do not count.
+fn recursive(p: &Image, root: usize) -> bool uses alloc {
+    let mut seen: Vec<u8> = vec_new();
+    for i in 0usize..len(&p,get(&p,p.root,core_ids::PROGRAM_FNS)) { core_types::append_byte(&mut seen,0u8); }
+    let mut list: Vec<usize> = vec_new();
+    core_types::append_index(&mut list,root);
+    let mut at = 0usize;
+    while at < list.len() {
+        let id = list[at];
+        at += 1;
+        if seen[id] != 0 { continue; }
+        seen[id] = 1;
+        if has_decreases(&p,id) { return true; }
+        let body = get(&p,lstr_outputs::function(&p,id),core_ids::FUNC_BODY);
+        if body == 0 { continue; }
+        let mut all: Vec<u64> = vec_new();
+        core_types::statements(&p,body-1,&mut all);
+        for i in 0usize..all.len() {
+            let kind = get(&p,all[i],core_ids::STMT_KIND);
+            if tag(&p,kind) != core_ids::STMTKIND_CALL { continue; }
+            core_types::append_index(&mut list,payload(&p,get(&p,payload(&p,kind),core_ids::STMTCALL_CALLEE)) as usize);
+        }
+    }
+    false
+}
+
+// One shared slice or vector of numbers has a loop of its own in the
+// numeric learner.
+fn one_column(p: &Image, fid: usize) -> bool {
+    let f = lstr_outputs::function(&p,fid);
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    if len(&p,params) != 1 { return false; }
+    let one = item(&p,params,0);
+    let ty = get(&p,item(&p,get(&p,f,core_ids::FUNC_LOCALS),get(&p,one,core_ids::PARAM_LOCAL) as usize),core_ids::LOCALDECL_TY);
+    get(&p,one,core_ids::PARAM_MODE) == core_ids::PARAMMODE_REF && (tag(&p,ty) == core_ids::TY_SLICE || tag(&p,ty) == core_ids::TY_VEC)
+}
+
+fn starts(words: &[u8], with: &[u8]) -> bool {
+    if words.len() < with.len() { return false; }
+    std::bytes::equal(&words[0..with.len()],&with)
+}
+
+fn arguments(p: &Image, fid: usize, out: &mut List) -> bool uses alloc {
+    let f = lstr_outputs::function(&p,fid);
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    for i in 0usize..len(&p,params) {
+        let l = item(&p,get(&p,f,core_ids::FUNC_LOCALS),get(&p,item(&p,params,i),core_ids::PARAM_LOCAL) as usize);
+        let origin = get(&p,l,core_ids::LOCALDECL_ORIGIN);
+        if tag(&p,origin) != core_ids::LOCALORIGIN_SOURCE { return false; }
+        let mut name: Vec<u8> = vec_new();
+        core_types::put_text(&p,get(&p,payload(&p,origin),core_ids::SOURCEORIGIN_NAME),&mut name);
+        cert_text::push(&mut out,&name);
+    }
+    true
+}
+
+// Names that start with the prefix are free for the new body and its helper.
+fn prefix(p: &Image, args: &List) -> Vec<u8> uses alloc {
+    let mut out = cert_text::copy(b"learn");
+    let mut good = false;
+    while !good {
+        good = true;
+        for i in 0usize..entries(&args) { let one = entry(&args,i); if starts(&one,&out) { good = false; } }
+        for i in 0usize..len(&p,get(&p,p.root,core_ids::PROGRAM_FNS)) {
+            let mut name: Vec<u8> = vec_new();
+            let own = get(&p,lstr_outputs::function(&p,i),core_ids::FUNC_NAME);
+            core_types::put_text(&p,get(&p,own,core_ids::QNAME_NAME),&mut name);
+            if starts(&name,&out) { good = false; }
+        }
+        if !good { cert_text::byte(&mut out,95u8); }
+    }
+    out
+}
+
+pub fn setting(p: &Image, teacher: usize, target: usize, name: &[u8], t: &Options, s: &mut Setting, problem: &mut Vec<u8>) -> usize uses alloc {
+    // Neither graph training nor the queries of subtrees keep to a number of
+    // calls of the teacher.
+    if t.probes != lpkg_options::NONE || (t.architecture != lpkg_options::NONE && t.architecture != lpkg_options::ANY) { return ELSEWHERE; }
+    let ret = get(&p,lstr_outputs::function(&p,teacher),core_ids::FUNC_RET);
+    let rows = lstr_rows::read(&p,ret);
+    let steps = lstr_forest::has_steps(&p,teacher);
+    let graph = lstr_graphs::accepts(&p,teacher);
+    let fold = lstr_fold::accepts(&p,teacher);
+    if steps && (fold || graph) && !lstr_task::sequential(t.output_length) {
+        return refuse(&mut problem,b"a trailing usize step count requires --output-length stream, sequence, stop, predicate, function or generalize");
+    }
+    if t.output_length != lstr_task::ALIGNED && (!(fold || graph) || rows.width == 0) {
+        return refuse(&mut problem,b"--output-length requires a graph or tree with an owned vector result");
+    }
+    if !graph && (t.structure == lstr_task::GNN || t.hops != lpkg_options::NONE || (t.hidden != lstr_task::ADAPTIVE && !fold)) {
+        return refuse(&mut problem,b"gnn, --hops and graph widths require 1..=8 node byte slices, two u32 endpoint slices, 0..=8 edge byte slices and either a u32 root with a byte or byte-vector result, or per-node byte arrays or vectors");
+    }
+    if t.structure == lstr_task::FOLD && !fold {
+        if one_column(&p,teacher) { return ELSEWHERE; }
+        return refuse(&mut problem,b"fold requires one shared recursive record or scalar slice or vector");
+    }
+    let number = tag(&p,ret) == core_ids::TY_INT;
+    let tree = t.structure == lstr_task::FOLD || (fold && (t.hidden != lstr_task::ADAPTIVE || !number || recursive(&p,teacher)));
+    if !graph && !tree { return ELSEWHERE; }
+
+    s.teacher = teacher;
+    cert_text::reset(&mut s.name,&name);
+    if !arguments(&p,target,&mut s.args) { return refuse(&mut problem,b"expected a named argument"); }
+    let free = prefix(&p,&s.args);
+    cert_text::reset(&mut s.prefix,&free);
+    if !lnum_shape::check(&p,teacher,target,&mut problem) { return REFUSED; }
+    s.low = 0;
+    s.high = 255;
+    s.ty = core_ids::INTTY_U8;
+    if !graph && number {
+        s.ty = payload(&p,ret);
+        s.low = core_types::int_min(s.ty) as i64;
+        s.high = core_types::int_max(s.ty) as i64;
+    }
+    s.length = t.output_length;
+    if steps && !lstr_task::stops(t.output_length) { s.length = lstr_task::STREAM; }
+    s.hidden = t.hidden;
+    s.stop = NONE;
+    if t.stop.len() > 0 {
+        if rows.width == 0 { return refuse(&mut problem,b"a stop predicate requires vector output"); }
+        let mut width = 0usize;
+        let stop = fill(b"{}::{}",&t.stop_module,&t.stop,b"");
+        s.stop = lstr_custom::find(&p,target,&stop,rows.width,t.hidden,&mut width,&mut problem);
+        if s.stop == NONE { return REFUSED; }
+        s.hidden = width;
+    }
+    TRAINED
+}
+
+pub fn blank() -> Setting uses alloc {
+    Setting { teacher: 0, name: vec_new(), args: cert_text::list(), prefix: vec_new(), low: 0, high: 0, ty: 0, length: 0, hidden: 0, stop: NONE }
+}
+
+// The form of the result, for the fit.
+pub fn form(p: &Image, s: &Setting) -> lstr_outputs::Form {
+    if lstr_graphs::accepts(&p,s.teacher) { return lstr_graphs::form(&p,s.teacher); }
+    lstr_outputs::tree(&p,s.teacher)
+}
+
+pub fn train(x: &mut Exec, p: &Image, s: &Setting, t: &Options, f: &mut Fit, problem: &mut Vec<u8>) -> bool uses alloc,env,fs,io {
+    let graph = lstr_graphs::accepts(&p,s.teacher);
+    x.check = false;
+    let good = if graph { lstr_graphs::train(&mut x,&p,&s,&t,&mut f,&mut problem) } else { lstr_fold::train(&mut x,&p,&s,&t,&mut f,&mut problem) };
+    if !good { return false; }
+    if lstr_fit::models(&f) == 0 {
+        let mut why: Vec<u8> = vec_new();
+        let best = lstr_fit::best_error(&f);
+        if best != u64::MAX {
+            put(&mut why,b" (best measured error ");
+            cert_text::number(&mut why,best);
+            put(&mut why,b")");
+        }
+        let mut most: Vec<u8> = vec_new();
+        cert_text::number(&mut most,t.max_error);
+        if graph { let words = fill(b"no graph model fits --max-error {}{}",&most,&why,b""); put(&mut problem,&words); }
+        else { let words = fill(b"no fold model fits --max-error {}{}",&most,&why,b""); put(&mut problem,&words); }
+        return false;
+    }
+    lstr_fit::finish(&mut f);
+    true
+}

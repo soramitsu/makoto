@@ -19,6 +19,6 @@ LEAN_PATH="$3" lean -j1 --stdin > "$work/expected" <<'LEAN'
 import FrameEventControls
 #eval NativeProof.Frames.Storage.Memory.Events.Trials.rows.forM fun row => IO.println row
 LEAN
-[[ $(wc -l < "$work/expected") == 8 ]]
+[[ $(wc -l < "$work/expected") -eq 8 ]] || { echo "Lean did not print eight controls" >&2; exit 1; }
 cmp "$work/expected" "$work/observed"
 echo 'Matched eight interpreter returns, tick counts and mutable referents. Checked 12 resource limits and four refusals.'

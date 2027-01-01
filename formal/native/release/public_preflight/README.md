@@ -34,8 +34,8 @@ Lean toolchain and proof-worker dependencies on the path.
 
 ```sh
 out=target/norito-string-public
-target/release/makotoc emit-core examples/norito/native_string >"$out/library.core.json"
-KAMOTSU=target/release/kamotsu sh formal/native/release/public_library.sh \
+target/makoto/bin/makotoc emit-core examples/norito/native_string >"$out/library.core.json"
+KAMOTSU=target/makoto/bin/kamotsu sh formal/native/release/public_library.sh \
   --preflight-only --image "$out/libnorito_string.dylib" --core "$out/library.core.json" \
   --out "$out/preflight"
 ```

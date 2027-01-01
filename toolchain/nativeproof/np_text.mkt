@@ -9,9 +9,10 @@
 //   (! a) (neg a) (~ a)  logical, integer and Boolean negation
 //   (if c a b) (cif CARRIER c a b) (dif h c a b) (cdif CARRIER h c a b)
 //   (all x CARRIER a) (ex x CARRIER a) (let x CARRIER v a)
-//   (match s PATTERN a ...)   none, (some x), (some _), (v M T V), _
+//   (match s PATTERN a ...)   none, (some x), (some _), (v M T V), _, and
+//                        (some !x) for a variable x of the goal
 //   (. a f) (upd a f v) (rec CARRIER f a ...) (list CARRIER a ...)
-//   (none CARRIER) (v M T V) (fn M f a ...) (len s) (get s i) (type CARRIER)
+//   (none CARRIER) (v M T V a ...) (fn M f a ...) (len s) (get s i) (type CARRIER)
 //   (f a ...)            the application of a name or a constant
 //   CARRIER              Int Bool Prop Unit (List C) (Option C)
 //                        (Map C C) (Set C) (Vector C) (T M Name)
@@ -204,7 +205,6 @@ fn variant(kind: u64, s: &[u8], r: &mut Reader, t: &mut Terms) -> u64 uses alloc
     let m = word(&s,&mut r,&mut t);
     let ty = word(&s,&mut r,&mut t);
     let v = word(&s,&mut r,&mut t);
-    close(&s,&mut r);
     if r.failed { return 0; }
     ob_term::mk3(kind,m,ty,v,&mut t)
 }
@@ -225,9 +225,17 @@ fn pattern(s: &[u8], r: &mut Reader, names: &mut u64, t: &mut Terms) -> u64 uses
     a += 1;
     let b = stop_of(&s,a);
     r.at = b;
-    if is(&s,a,b,b"v") { return variant(P_CTOR,&s,&mut r,&mut t); }
+    if is(&s,a,b,b"v") { let c = variant(P_CTOR,&s,&mut r,&mut t); close(&s,&mut r); return c; }
     if !is(&s,a,b,b"some") { return wrong(&mut r); }
     let wild = name(b"_",&mut t);
+    if r.at+1 < s.len() && s[r.at+1] == 33 {
+        // A pattern that takes a variable of the goal once more.
+        r.at += 2;
+        let given = term(&s,&mut r,&mut t);
+        close(&s,&mut r);
+        if r.failed || ob_term::kind(&t,given) != ob_term::VAR { return wrong(&mut r); }
+        let id = ob_term::arg(&t,given,0); return mk1(P_SOME,id+1,&mut t);
+    }
     let id = new_name(&s,&mut r,&mut t);
     close(&s,&mut r);
     if r.failed { return 0; }
@@ -319,9 +327,12 @@ pub fn term(s: &[u8], r: &mut Reader, t: &mut Terms) -> u64 uses alloc {
     if is(&s,a,b,b"list") { put_carrier(&mut xs,&s,&mut r,&mut t); put_all(&mut xs,&s,&mut r,&mut t); return finish(LIST,&xs,&s,&mut r,&mut t); }
     if is(&s,a,b,b"none") { put_carrier(&mut xs,&s,&mut r,&mut t); return finish(NONE,&xs,&s,&mut r,&mut t); }
     if is(&s,a,b,b"type") { put_carrier(&mut xs,&s,&mut r,&mut t); return finish(TYPE,&xs,&s,&mut r,&mut t); }
-    if is(&s,a,b,b"v") { return variant(CTOR,&s,&mut r,&mut t); }
     let mut f = 0u64;
-    if is(&s,a,b,b"fn") {
+    if is(&s,a,b,b"v") {
+        f = variant(CTOR,&s,&mut r,&mut t);
+        if r.failed { return 0; }
+    }
+    else if is(&s,a,b,b"fn") {
         let m = word(&s,&mut r,&mut t);
         let n = word(&s,&mut r,&mut t);
         if r.failed { return 0; }

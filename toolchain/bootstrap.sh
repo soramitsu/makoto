@@ -105,6 +105,9 @@ done
 "$here/contract-attribute-test.sh" "$work/makoto-seed" "$work/makoto-checked" "$work/makoto-package"
 "$here/collections-client-test.sh" "$work/makoto-package" "$work/makoto-seed" "$work/makoto-checked"
 sh "$here/byte-map-client-test.sh" "$work/makoto-package" "$work/makoto-seed" "$work/makoto-checked"
+for suite in std-bytes std-byte-pattern std-zip; do
+    sh "$here/$suite-client-test.sh" "$work/makoto-package" "$work/makoto-seed" "$work/makoto-checked"
+done
 for suite in standard environment owned-results string-import numeric-import standard-client net-import; do
     "$here/$suite-test.sh" "$work/makoto-package" "$work/makoto-checked"
 done

@@ -1,9 +1,10 @@
 import audit.NativeProof.RuntimeWordSource
 import audit.NativeProof.CoreExec
 
-/-! The production interpreter stores both usize and u64 as tagged signed
-128-bit host integers. Its symbolic Rust paths have these exact word-level
-outcomes for every in-range pair, including overflowing host products. -/
+/-! The word model of usize and u64 arithmetic. It was read from the Rust
+interpreter of revision 48cecfbf, which stored both as tagged signed 128-bit
+integers. `HostWord` proves the same outcomes for toolchain/interp and every
+in-range pair, including overflowing products. -/
 namespace NativeProof.RuntimeWord
 open CoreExec
 
@@ -13,7 +14,7 @@ def math : Op → Int → Int → Int
 def gate : Op → Bin | .add => .add | .sub => .sub | .mul => .mul
 
 /-- Unchecked host addition and subtraction in these paths always fit i128.
-This discharges the precondition for lifting either Rust primitive as the
+This discharges the precondition for lifting either host primitive as the
 mathematical operation, in both debug and optimized builds. -/
 theorem host_bounds (op : Op) (a b : Nat) (ha : a < 2^64) (hb : b < 2^64) :
     hostSafe op a b := by
@@ -49,7 +50,7 @@ private theorem nat_finish (n : Nat) :
     simp [inWord, guard, h]
     rfl
 
-/-- The observed symbolic Rust execution and the evaluator used in the
+/-- The word model and the evaluator used in the
 complete matrix-driver proof agree on success, failure and the exact value. -/
 theorem agrees (op : Op) (a b : Nat) (ha : a < 2^64) (hb : b < 2^64) :
     hostSafe op a b ∧ Option.map returned (execute op a b) = binary (gate op) (.word a) (.word b) := by

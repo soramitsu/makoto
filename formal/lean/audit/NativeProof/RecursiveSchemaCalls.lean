@@ -1,6 +1,6 @@
 import audit.NativeProof.RecursiveSchemaKeys
 
-/-! Guard facts and the call decision of `Descent::descent`, interpreted on the
+/-! Guard facts and the call decision of `descends`, interpreted on the
 actual interned keys. -/
 namespace NativeProof.RecursiveSchemas
 open Descent
@@ -10,7 +10,8 @@ variable {V : Type}
 private theorem fact_valid (rel : Relation) (truth : Bool) (a b : Nat) (value : Nat → Int)
     (h : hasTruth (Descent.holds rel (value a) (value b)) truth) : (fact rel truth a b).valid value := by
   have checked := normalize_sound rel (value a) (value b) truth h
-  cases rel <;> cases truth <;> simpa [normalize, IndexedFact.valid, Fact.valid, fact, Descent.fact] using checked
+  refine ⟨⟨rel, truth, by cases rel <;> cases truth <;> rfl⟩, ?_⟩
+  cases rel <;> cases truth <;> simpa [normalize, Fact.valid, fact, Descent.fact] using checked
 
 theorem assumeF_sound (S : Sem V) {vars : List Nat} : ∀ (fuel : Nat) (st : State) (k : Nat) (truth : Bool)
     (d : Nat) (st' : State), assumeF fuel st k truth d = some st' → Dag st.nodes →
