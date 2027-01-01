@@ -27,7 +27,7 @@ brief
 kernel=$(awk '/^\[/ { on = $0 == "[toolchain.kernel]" } on && $1 == "build" { print $3 }' remaining/Kamotsu.lock)
 must test -n "$kernel"
 printf '[policy]\nkernels = [%s]\n' "$kernel" > remaining/Kotowari.toml
-goal=$(goals_of remaining | grep '^main::waiting#')
+goal=$(package_goals remaining | grep '^main::waiting#')
 endless remaining waiting "$goal"
 hasty
 json --package remaining check
@@ -45,7 +45,7 @@ json --package one prove --lean-proofs
 ends 0
 brief
 cp one/Kamotsu.lock before
-goal=$(goals_of one)
+goal=$(package_goals one)
 must test "$(entries one)" = "$goal portfolio/ukehi_auto/1"
 endless one early "$goal"
 hasty
@@ -68,7 +68,7 @@ note 'the lock is as it was'
 
 note 'Beside a goal without a proof'
 copy "$fixtures/soundness/lie_justifies_unreachable" lie
-goals_of lie > goals
+package_goals lie > goals
 endless lie use_lie "$(sed -n 2p goals)"
 json --package lie prove --lean-proofs
 ends 1

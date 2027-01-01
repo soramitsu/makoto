@@ -42,6 +42,8 @@ tests() {
         -- $modules toolchain/certify/tests/cert_expect toolchain/certify/tests/cert_sample
     mkdir -p "$tmp/$1.work"
     cp "$here"/tests/core/*.json "$tmp/$1.work"
+    # The Windows host cannot create links. Supply the same fixture as review.sh.
+    if [ "$1" = release ]; then (cd "$tmp/$1.work" && : > built && ln -s built link); fi
     (cd "$tmp/$1.work" && "$tmp/$1.tests") > "$tmp/$1.out" 2>&1 || { cat "$tmp/$1.out" >&2; fail "$1"; }
     [ ! -s "$tmp/$1.out" ] || { cat "$tmp/$1.out" >&2; fail "$1 is not silent"; }
     echo "release $1: $(grep -c '^#\[test\]' "$here/tests/$1.mkt") tests"

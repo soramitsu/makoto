@@ -1,7 +1,7 @@
 // Clang and the programs that it makes, in a private directory.
 //
 // Interface
-//   supported()               whether this system can measure at all
+//   supported()               whether this system can measure shared libraries
 //   arch(), os()              the names of this machine in a report
 //   directory(problem)        a new directory for one build, or empty
 //   discard(path)             remove it
@@ -31,6 +31,7 @@ pub fn arch() -> Vec<u8> uses alloc,env {
 }
 
 pub fn os() -> Vec<u8> uses alloc,env {
+    if host::windows() { return cert_text::copy(b"windows"); }
     if rc_target::is_linux(rc_target::native()) { return cert_text::copy(b"linux"); }
     cert_text::copy(b"macos")
 }
@@ -77,9 +78,17 @@ fn trimmed(text: &[u8]) -> Vec<u8> uses alloc {
 }
 
 pub fn run(work: &[u8], c: &mut Command, what: &[u8], problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs,time {
+    run_with_limit(&work,&mut c,&what,host::FOREVER,&mut problem)
+}
+
+fn run_with_limit(work: &[u8], c: &mut Command, what: &[u8], limit: u64, problem: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc,env,fs,time {
     host::inherit(&mut c);
     host::directory(&mut c,&work);
-    let mut done = host::run(&c,b"",host::FOREVER,LARGEST_OUTPUT);
+    let mut done = host::run(&c,b"",limit,LARGEST_OUTPUT);
+    if done.status == host::RUNNING {
+        put(&mut problem,b"native benchmark timed out after 30 seconds");
+        return None;
+    }
     if done.status < 0 {
         let words = lmin_json::problem_of(done.status);
         let text = fill(b"cannot run {}: {}",&what,&words,b"");
@@ -108,7 +117,17 @@ fn add(c: &mut Command, words: &List) uses alloc {
 
 // The words after the flags are separated by spaces.
 pub fn clang(work: &[u8], flags: &List, words: &[u8], problem: &mut Vec<u8>) -> bool uses alloc,env,fs,time {
-    let mut c = host::command(b"clang");
+    // The Windows adapter links the same monotonic clock as the host tools.
+    let windows = host::windows();
+    let mut c = if windows { host::command(b"sh") } else { host::command(b"clang") };
+    if windows {
+        let mut path: Vec<u8> = vec_new();
+        if !host::path_variable(b"MAKOTO_LEARN_WINDOWS_CC",&mut path) || !host::is_absolute(&path) {
+            put(&mut problem,b"set MAKOTO_LEARN_WINDOWS_CC to the absolute path of toolchain/host/windows/cc");
+            return false;
+        }
+        host::arg(&mut c,&path);
+    }
     add(&mut c,&flags);
     host::args(&mut c,&words);
     let printed = match run(&work,&mut c,b"clang",&mut problem) { Some(text) => text, None => { return false; }, };
@@ -130,6 +149,12 @@ fn build_and_run(work: &[u8], text: &[u8], extra: &List, problem: &mut Vec<u8>) 
         return None;
     }
     let list = flags(&extra);
+    if host::windows() {
+        if !clang(&work,&list,b"bench.c -o bench.exe",&mut problem) { return None; }
+        let program = file(&work,b"bench.exe");
+        let mut c = host::command(&program);
+        return run_with_limit(&work,&mut c,b"native benchmark",30000,&mut problem);
+    }
     if !clang(&work,&list,b"bench.c -o bench",&mut problem) { return None; }
     let program = file(&work,b"bench");
     let mut c = host::command(&program);

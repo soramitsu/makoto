@@ -50,7 +50,12 @@ mkdir "$tmp/clock"
 cp -R "$here/clock/src" "$here/clock/Kamotsu.toml" "$tmp/clock/"
 "$kamotsu" --package "$tmp/clock" build
 exe=
-case $(uname -s) in MINGW*|MSYS*|CYGWIN*) exe=.exe ;; esac
+case $(uname -s) in
+    MINGW*|MSYS*|CYGWIN*)
+        exe=.exe
+        MAKOTO_LEARN_WINDOWS_CC=$(cygpath -m -- "$examples/../toolchain/host/windows/cc")
+        export MAKOTO_LEARN_WINDOWS_CC ;;
+esac
 clock=$tmp/clock/target/debug/steady_clock$exe
 source=$tmp/teacher
 out=$tmp/fitted
@@ -106,7 +111,9 @@ replay=$((end - start))
 "$makotoc" emit-core "$out" > "$tmp/core.json"
 jq -e '[.fns[] | select(.name.module == "flow" and .ret == {"Vec":{"Int":"U8"}}) |
     .name.name] | (index("incoming") != null and index("amounts") != null)' "$tmp/core.json" >/dev/null
-jq -cS . "$out/learn.json" > "$tmp/fit.json"
+# The Windows build of jq writes CRLF by default. Keep the reports in LF
+# for readers that compare JSON values one line at a time.
+jq ${exe:+-b} -cS . "$out/learn.json" > "$tmp/fit.json"
 
 mkdir "$tmp/bench"
 cp -R "$here/src" "$here/Kotowari.toml" "$tmp/bench/"
@@ -136,7 +143,7 @@ fi
 jq -r 'def short: . * 1000 | round / 1000;
     .workloads[] | "\(.name)   \(.exact_ns_per_item | short) → \(.learned_ns_per_item | short) ns/item   \(.median_paired_speedup | short)×   \(.learned_wins)/\(.first_side | length) wins"' "$tmp/samples.json"
 if [ -n "$report" ]; then
-    jq --slurpfile fit "$tmp/fit.json" --slurpfile release "$release/graph_bench.ofuda" \
+    jq ${exe:+-b} --slurpfile fit "$tmp/fit.json" --slurpfile release "$release/graph_bench.ofuda" \
         --arg host "$(uname -srm)" --arg kind "$kind" --argjson learned "$learned" --argjson replay "$replay" \
         '$release[0].codegen as $codegen |
          . + {host:$host, compiler:$codegen.tools.cc.version, recipe:$codegen.recipe,

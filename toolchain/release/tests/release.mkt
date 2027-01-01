@@ -196,10 +196,14 @@ fn built_bytes_must_match_the_measured_size() uses alloc, env, fs, io {
     for i in 0usize..4 { reads(b"built",wrong[i],b"built artifact changed size"); }
     write(b"built",b"");
     reads(b"built",0,b"");
-    if !host::present(b"link") { that(host_calls::sys_symlink(b"built",b"link") == 0); }
+    let link = match host::look(b"link",false) { Ok(f) => f, Err(_) => { that(false); return; }, };
+    that(link.kind == host::LINK);
     reads(b"link",0,b"expected a regular file");
     reads(b".",0,b"expected a regular file");
-    reads(b"/dev/null",0,b"expected a regular file");
+    if host::windows() {
+        let reserved = host::message(-22);
+        reads(b"NUL",0,&reserved);
+    } else { reads(b"/dev/null",0,b"expected a regular file"); }
 }
 
 fn differs(input: &[u8], wanted: &[u8], note: &[u8]) uses alloc, env, fs, io {
@@ -229,8 +233,14 @@ fn artifact_comparison_checks_the_end_and_reports_the_first_difference() uses al
 #[test]
 fn verifier_inputs_must_be_regular_files() uses alloc, env, fs, io {
     let mut problem: Vec<u8> = vec_new();
-    let one = rel_artifact::given(b"/dev/null",1000,&mut problem);
-    text(&problem,b"expected a regular file");
+    if host::windows() {
+        let reserved = host::message(-22);
+        let one = rel_artifact::given(b"NUL",1000,&mut problem);
+        text(&problem,&reserved);
+    } else {
+        let one = rel_artifact::given(b"/dev/null",1000,&mut problem);
+        text(&problem,b"expected a regular file");
+    }
     let mut second: Vec<u8> = vec_new();
     let two = rel_artifact::given(b".",1000,&mut second);
     text(&second,b"expected a regular file");

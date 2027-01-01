@@ -32,7 +32,9 @@ from this interpreter.
   operation for this case alone is not worth its cost.
 - A failed read of standard input ends the same way, except for a directory.
   A directory is recognized before the run, and the first read reports it as
-  the Rust interpreter does (K0507, status 1).
+  the Rust interpreter does (K0507, status 1). With standard input closed,
+  Windows reports a failed read (status 101). The POSIX host recognizes
+  the missing descriptor before the run and supplies end of input.
 - A new coverage report is readable by its owner only (mode 0600). The Rust
   tool leaves the mode to the umask.
 - An existing coverage report is removed and written again. The Rust tool

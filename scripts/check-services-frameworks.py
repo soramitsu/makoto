@@ -29,7 +29,7 @@ JOIN = ("spawn_and_join tasks=10000 limit=256 results=20000 "
 CASES = {
     "serde_json": (4871, 0, 256, ["alloc"], ()),
     "tokio": (1677, 11, 185, NETWORK, ()),
-    "actix_web": (6004, 17, 482, NETWORK, ("http1", "tokio")),
+    "actix_web": (6104, 17, 490, NETWORK, ("http1", "tokio")),
 }
 # These are source-tree hashes and SHA-256 of ordered (id, class, goal)
 # records. Review changed obligations by ID before updating either pin.
@@ -38,8 +38,8 @@ INVENTORY = {
                    "3bdcb6630def2c969758f2e3cc41f3dae4ecaf746cb77ebf8fbd23c60e54303e"),
     "tokio": ("740acb30db93fb0ec94e41a8649fef20c1bc0a644b10a8d25e2e9b7b22778df5",
               "81a64768415d756b7b4878bc30bc2c13df3f041e60b2281f1b116bc0c9db0fc8"),
-    "actix_web": ("31ab6480ba86c014f71dd52be024b96b14d80c12afa395b1bc7c16c586a5861d",
-                  "8ac7e78cc6d092a4741601675ac96c206c1f42cb21c145a20163868f33b4457a"),
+    "actix_web": ("95c83423b91722069e48831bba78ce9cf5e95cfbdeadffd64245df74b07fcf35",
+                  "00e7ed9232ac9a8927e14ee36f5a3d0a9cce16b226345122985ba7644ae1c2ae"),
 }
 
 

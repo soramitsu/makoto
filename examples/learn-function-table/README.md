@@ -36,12 +36,14 @@ writing a package, then fits the terminal table with
 ## Run the benchmark
 
 Run from the repository root with a POSIX shell, jq, Clang and the Makoto
-0.2 tools built from this checkout.
+0.2 tools built from this checkout. Build the distribution with
+[`sh toolchain/package.sh`](../../toolchain/package.sh) and unpack the host
+archive from `target/packages` into `target/makoto`. On Windows use Git Bash
+with Clang and LLD. The launcher selects the checkout's Windows compiler
+adapter for the timing program.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --locked --release -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
+tools="$PWD/target/makoto/bin"
 pkg=examples/learn-function-table
 out="$(mktemp -d)"
 "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
@@ -91,6 +93,10 @@ argument. The destination must be new. The generator reads at most 1 MiB
 per source file and rejects larger files before creating the destination.
 
 ```sh
+case $(uname -s) in
+    MINGW*|MSYS*|CYGWIN*)
+        export MAKOTO_LEARN_WINDOWS_CC="$(cygpath -m "$PWD/toolchain/host/windows/cc")" ;;
+esac
 "$tools/kamotsu" --package "$pkg/fixture" build
 "$pkg/fixture/target/debug/graph_fixture" "$out/teacher"
 "$tools/kamotsu" --package "$out/teacher" learn \

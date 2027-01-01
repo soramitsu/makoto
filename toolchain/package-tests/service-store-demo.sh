@@ -59,7 +59,7 @@ for mode in '' --release; do
     # The mode is one word or none.
     # shellcheck disable=SC2086
     "$makotoc" emit-c $mode kvstore > store.c 2> emitted || { cat emitted >&2; exit 1; }
-    must cc -std=c11 -O2 fault.c -o demo
+    must compile_probe demo fault.c
     number=0
     while [ $number -le 28 ]; do
         outcome $number

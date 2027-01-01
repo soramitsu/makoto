@@ -19,6 +19,23 @@ set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../.." && pwd -P)
 fail() { echo "check.sh: $*" >&2; exit 1; }
+
+# The reference host had at least four online processors. Test the fallback
+# for an invalid KAMOTSU_JOBS against the host count in both output formats.
+plan_transcript() {
+    case $(uname -s) in
+        MINGW*|MSYS*|CYGWIN*) online=$NUMBER_OF_PROCESSORS ;;
+        *) online=$(getconf _NPROCESSORS_ONLN) ;;
+    esac
+    case $online in
+        0|-1|undefined) online=1 ;;
+        ''|*[!0-9]*) fail "unknown processor count: $online" ;;
+    esac
+    if [ "$online" -gt 4 ]; then online=4; fi
+    origin='default: available parallelism, at most 4 (KAMOTSU_JOBS is not a positive integer)'
+    sed -e "s/^    producer jobs  4  ($origin)$/    producer jobs  $online  ($origin)/" \
+        -e "s/\"jobs\":{\"origin\":\"$origin\",\"value\":4}/\"jobs\":{\"origin\":\"$origin\",\"value\":$online}/g" "$1"
+}
 absolute() { echo "$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; }
 
 # One part. `tool`, `work` and `log` are for tests/lib.sh.
@@ -50,7 +67,12 @@ part() { # MODE PROGRAM NAME
     awk -v logs="$tmp/log/" -v work="$tmp/w" -v home="$tmp/home" -v build="$build" \
         -f "$here/tests/transcript.awk" "$tmp/log/index" > "$tmp/got"
     if [ "$1" = record ]; then cat "$tmp/got"; return; fi
-    diff "$here/tests/$3.txt" "$tmp/got" >&2 || fail "$3 differs"
+    expected=$here/tests/$3.txt
+    if [ "$3" = plan ]; then
+        plan_transcript "$expected" > "$tmp/expected"
+        expected=$tmp/expected
+    fi
+    diff "$expected" "$tmp/got" >&2 || fail "$3 differs"
     echo "commands $3: $(grep -c '^\$ ' "$tmp/got") commands"
 }
 

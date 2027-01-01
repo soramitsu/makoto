@@ -4,7 +4,7 @@
 . "$here/lib-proof.sh"
 copy "$fixtures/soundness/lie_justifies_unreachable" lie
 must test ! -e lie/Kamotsu.lock
-goals_of lie > goals
+package_goals lie > goals
 must test "$(sed 's/ .*//' goals | tr '\n' ' ')" = 'main::lie#s0.postcondition.1 main::use_lie#s1.unreachable.1 '
 json --package lie prove --item main::use_lie
 must test "$status" = 0

@@ -36,6 +36,19 @@ grown() { : > "$log/grown"; }
 # A check of the part itself, for what a transcript cannot show.
 must() { "$@" || { echo "$0: failed: $*" >&2; exit 1; }; }
 
+# Link an allocation probe against emitted C. On Windows the runtime opens
+# standard streams in text mode. Use the same binary streams as cgen/check.sh.
+compile_probe() { # PROGRAM ARGUMENT ...
+    probe_name=$1
+    shift
+    case $(uname -s) in
+        MINGW*|MSYS*|CYGWIN*)
+            "${WINDOWS_CC:-clang}" -std=c11 -O2 -D_CRT_SECURE_NO_WARNINGS -fuse-ld=lld \
+                "$@" "$(cygpath -m -- "$root/crates/makoto-cgen/tests/support/streams.c")" -o "$probe_name.exe" ;;
+        *) cc -std=c11 -O2 "$@" -o "$probe_name" ;;
+    esac
+}
+
 # The digest of a file for a use, as the certificate names it
 # (kotowari/05 section 11.5), without its prefix.
 digest_of() { # USE FILE
@@ -262,7 +275,14 @@ cite() { # PACKAGE
         at=${goal##* at }
         at=${at%%: *}
         path=${at%%:*} at=${at#*:}
-        echo "$path:${at%%:*} $(sed -n "${at%%:*}p" "$1/$path" | sed 's/^ *//')"
+        # An inherited contract can point into the standard library, as
+        # with the Ord::cmp postcondition in the sorted package.
+        source_file=$1/$path
+        case $path in
+            src/*.spec.mkt) [ -f "$source_file" ] || source_file=$root/std/${path#src/} ;;
+        esac
+        must test -f "$source_file"
+        echo "$path:${at%%:*} $(sed -n "${at%%:*}p" "$source_file" | sed 's/^ *//')"
     done | record 'the lines of the open goals'
 }
 # `prove --native-proofs --item` for one item. The outcome says how many goals
@@ -312,7 +332,7 @@ finish_peer() {
     must test ! -s "$log/peer"
 }
 # The identity and digest of each goal of a package, in the order of the names.
-goals_of() { # PACKAGE
+package_goals() { # PACKAGE
     "$makotoc" --message-format json obligations "$1" > "$log/goals" 2>&1 || { echo "$0: no goals of $1" >&2; exit 1; }
     sed -n 's/.*"goal":"\([^"]*\)","id":"\([^"]*\)","kind":"obligation".*/\2 \1/p' "$log/goals" | sort
 }

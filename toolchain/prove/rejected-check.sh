@@ -15,8 +15,9 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 fail() { echo "prove/rejected-check.sh: $*" >&2; exit 1; }
 
-if [ "${1:-}" = --built ]; then program=$2 tests=$3
+if [ "${1:-}" = --built ]; then program=$2 tests=$3 compiler=
 else
+    compiler=${1:-target/toolchain/makoto-seed}
     program=$tmp/cases tests=$tmp/tests
     modules=
     add() { # DIRECTORY PREFIX NAME ...
@@ -41,10 +42,10 @@ else
         contract
     # The module names have no spaces.
     # shellcheck disable=SC2086
-    sh toolchain/build-tool.sh "${1:-target/toolchain/makoto-seed}" toolchain/prove/rejected_cases.mkt "$program" --tests "$tests" \
+    sh toolchain/build-tool.sh "$compiler" toolchain/prove/rejected_cases.mkt "$program" --tests "$tests" \
         --host --std "binary64 byte_index byte_writer bytes decimal directory file_buffer file_snapshot float_shortest fs hex json json_object json_string json_text json_value little_endian path sha256 unicode utf8" -- $modules
 fi
-"$tests"
+sh toolchain/lean/check.sh --worker-tests "$tests" "$compiler"
 core=crates/makoto-core/tests/golden/ledger.core.json
 for part in defs goals spans; do "$program" "$core" "$part" > "$tmp/$part"; done
 # line FILE PREFIX

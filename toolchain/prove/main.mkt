@@ -823,6 +823,7 @@ fn stage(r: &mut Reporter, o: &mut Options) -> i32 uses alloc,env,fs,io,time {
     let methods = cert_text::list();
     if o.lock.len() > 0 && !o.compile && !locked(&mut r,&o,&mut prior,&d,g,q,b"",&methods) { return FAILURE; }
     if o.output.len() > 0 {
+        if o.mode == RELEASE { release_notes(&o,&w,&x,&all,&mut d,q); }
         let goals = cert_value::canonical(&d,g);
         let outcomes = cert_value::canonical(&d,q);
         let report = proof_report(&mut w,&x.list,&x.ledger,&x.seal,&s,&all,&x.core,&x.closed);
@@ -863,6 +864,26 @@ fn hinted(o: &Options) -> pv_open::Hints uses alloc {
     let mut advice = pv_open::NO_ADVICE;
     if version(&o) == 4 && !by_lean(&o) { advice = if o.held { pv_open::HELD } else { pv_open::OFFERED }; }
     pv_open::hints(o.classroom,advice)
+}
+
+// The release reader reports open goals. Give it the same notes as `prove`,
+// sharing the hints across goals so that each explanation appears once.
+fn release_notes(o: &Options, w: &World, x: &Whole, all: &Results, d: &mut cert_value::Doc, q: usize) uses alloc {
+    let mut hints = hinted(&o);
+    let mut row = cert_value::first(&d,q);
+    for i in 0usize..pv_lean::count(&all) {
+        if all.kinds[i] != pv_lean::ACCEPTED && all.kinds[i] != pv_open::NOT_ATTEMPTED {
+            let mut out = diag::diagnostics();
+            let _open = pv_open::judge(&w,&x.list,&x.ledger,&all,i,&mut hints,&mut out);
+            let notes = cert_value::put_array(&mut d,row,b"notes");
+            for k in 0usize..diag::part_count(&out,0) {
+                let mut words: Vec<u8> = vec_new();
+                diag::put_part(&mut words,&out,0,k);
+                cert_value::push_text(&mut d,notes,&words);
+            }
+        }
+        row = cert_value::next(&d,row);
+    }
 }
 
 // Compilation names its refusal last.

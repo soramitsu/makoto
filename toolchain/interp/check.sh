@@ -31,15 +31,16 @@ sh toolchain/build-tool.sh "$compiler" $here/cases.mkt "$tmp/core-cases" --tests
 
 # Run a command with a limit of processor time, so that a computation that does
 # not end is a failure and a busy machine is not.
-limited() {
+bounded() {
     seconds=$1; shift
-    (ulimit -t "$seconds"; exec "$@") < /dev/null
+    (ulimit -t "$seconds"; exec "$@")
 }
 if [ -n "$windows" ]; then
     timeout --version 2> /dev/null | grep coreutils > /dev/null || fail "no timeout program of the GNU coreutils"
     # This counts elapsed time, so it gives ten times as much.
-    limited() { seconds=$1; shift; timeout $((10*seconds)) "$@" < /dev/null; }
+    bounded() { seconds=$1; shift; timeout $((10*seconds)) "$@"; }
 fi
+limited() { bounded "$@" < /dev/null; }
 
 limited 20 "$tmp/tests" > "$tmp/out" 2>&1 || { cat "$tmp/out" >&2; fail "unit tests"; }
 
@@ -76,14 +77,14 @@ talk=$here/cases/talk.core.json
 talks() {
     want=$1; line=$2; text=$3; shift 3
     status=0
-    (ulimit -t 60; "$@") > "$tmp/out" 2> "$tmp/err" || status=$?
+    "$@" > "$tmp/out" 2> "$tmp/err" || status=$?
     printf "$text" > "$tmp/want"
     if [ "$status" != "$want" ] || ! cmp -s "$tmp/out" "$tmp/want" || [ "$(tail -1 "$tmp/err")" != "$line" ]; then
         cat "$tmp/out" "$tmp/err" >&2; fail "talk $*: status $status, or not: $line"; fi
 }
-from_file() { "$tmp/core-run" run $talk < "$1"; }
-from_pipe() { printf B | "$tmp/core-run" run $talk; }
-from_none() { "$tmp/core-run" run $talk <&-; }
+from_file() { bounded 60 "$tmp/core-run" run $talk < "$1"; }
+from_pipe() { printf B | bounded 60 "$tmp/core-run" run $talk; }
+from_none() { bounded 60 "$tmp/core-run" run $talk <&-; }
 printf A > "$tmp/one"
 mkdir "$tmp/dir"
 running=' Interpreter  running talk::main'
@@ -97,12 +98,14 @@ else
 fi
 # Any other failed read is no end of the input either. README.md says how it
 # differs from the reference.
-from_output() { "$tmp/core-run" run $talk 0> "$tmp/unread"; }
+from_output() { bounded 60 "$tmp/core-run" run $talk 0> "$tmp/unread"; }
 talks 101 'Makoto runtime check failed' 'first\n' from_output
 talks 0 "$running" 'first\n65\n' from_file "$tmp/one"
 talks 0 "$running" 'first\nend\n' from_file /dev/null
 talks 0 "$running" 'first\n66\n' from_pipe
-talks 0 "$running" 'first\nend\n' from_none
+# A closed Windows handle fails the read. The POSIX host detects absent stdin.
+if [ -n "$windows" ]; then talks 101 'Makoto runtime check failed' 'first\n' from_none
+else talks 0 "$running" 'first\nend\n' from_none; fi
 # A line reaches a caller that waits for it before it answers. The time limit
 # is 600 waits of a second, so that a busy machine is not a failure.
 if [ -z "$windows" ]; then
@@ -258,16 +261,19 @@ done
 # Why a file cannot be written or read. Nothing that is there is changed.
 echo text > "$tmp/plain"
 ln -s plain "$tmp/link"
+# Windows reports a missing path when a parent component is a regular file.
+below_file='Not a directory (os error 20)'
+if [ -n "$windows" ]; then below_file='No such file or directory (os error 2)'; fi
 because() { answers 1 "error[K0002]: cannot write coverage report $1: $2" test $mask --coverage-report "$1"; }
 because "$tmp/plain/cov.info" 'File exists (os error 17)'
-because "$tmp/plain/below/cov.info" 'Not a directory (os error 20)'
+because "$tmp/plain/below/cov.info" "$below_file"
 because "$tmp/reports" 'expected a regular output file'
 because "$tmp/link" 'expected a regular output file'
 because "$tmp/plain/" 'expected a file name'
 [ "$(cat "$tmp/link")" = text ] && [ -h "$tmp/link" ] || fail "a report replaced another file"
 because() { answers 2 "error[K0001]: cannot read the world file $1: $2" run $mask --world "$1"; }
 because "$tmp/none.json" 'No such file or directory (os error 2)'
-because "$tmp/plain/world.json" 'Not a directory (os error 20)'
+because "$tmp/plain/world.json" "$below_file"
 because "$tmp/reports" 'Is a directory (os error 21)'
 
 # Coverage reports, against those of the reference for a package with a

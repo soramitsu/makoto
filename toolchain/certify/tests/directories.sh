@@ -9,6 +9,8 @@ tmp=$2
 mkdir "$tmp"
 cd "$tmp"
 n=0
+windows=
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
 
 package() {
     chmod -R u+rwx p 2>/dev/null || :
@@ -91,7 +93,8 @@ X
 package
 mkdir p/src/sub.mkt
 rm p/Kotowari.toml p/Kamotsu.lock
-mkfifo p/Kotowari.toml
+# A Windows named pipe is not a filesystem entry.
+if [ -n "$windows" ]; then mkdir p/Kotowari.toml; else mkfifo p/Kotowari.toml; fi
 mkdir p/Kamotsu.lock
 answer sources p <<'X'
 error[O0404]: `Kamotsu.lock` is not a regular file
@@ -157,23 +160,43 @@ package
 answer sources p/Kamotsu.toml <<'X'
 error[O0404]: the package root is not a directory
 X
-answer sources p/Kamotsu.toml/below <<'X'
+if [ -n "$windows" ]; then
+    answer sources p/Kamotsu.toml/below <<'X'
+error[O0401]: cannot open the package root: No such file or directory (os error 2)
+X
+else
+    answer sources p/Kamotsu.toml/below <<'X'
 error[O0401]: cannot open the package root: Not a directory (os error 20)
 X
+fi
+# The Windows host ignores the read bits. Deny only reading data or listing
+# entries on each test object, leaving access to its attributes intact.
+deny_read() {
+    if [ -n "$windows" ]; then
+        MSYS2_ARG_CONV_EXCL='*' icacls.exe "$(cygpath -w -- "$1")" /deny '*S-1-1-0:(RD)' > /dev/null
+    else chmod 000 "$1"; fi
+}
+restore_read() {
+    if [ -n "$windows" ]; then
+        MSYS2_ARG_CONV_EXCL='*' icacls.exe "$(cygpath -w -- "$1")" /remove:d '*S-1-1-0' > /dev/null
+    else chmod "$2" "$1"; fi
+}
 # Root can read a file whose mode forbids it.
-if [ "$(id -u)" -ne 0 ]; then
-    chmod 000 p/src/codec.mkt p/proofs/codec
+if [ -n "$windows" ] || [ "$(id -u)" -ne 0 ]; then
+    deny_read p/src/codec.mkt
+    deny_read p/proofs/codec
     answer sources p <<'X'
 error[O0401]: cannot open `proofs/codec`: Permission denied (os error 13)
 error[O0401]: cannot read `src/codec.mkt`: Permission denied (os error 13)
 X
-    chmod 755 p/proofs/codec
+    restore_read p/src/codec.mkt 644
+    restore_read p/proofs/codec 755
     mkdir p/evidence
-    chmod 000 p/evidence
+    deny_read p/evidence
     answer evidence p/evidence <<'X'
 error[O0801]: cannot list the evidence bundle: Permission denied (os error 13)
 X
-    chmod 755 p/evidence
+    restore_read p/evidence 755
 fi
 
 # The same length with other bytes is another tree.

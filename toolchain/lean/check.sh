@@ -2,6 +2,7 @@
 # Check the Lean backend against the pinned Lean 4.30.0.
 #   check.sh [COMPILER]             (default target/toolchain/makoto-seed)
 #   check.sh --built DIR [PART ...] with the programs of an earlier check
+#   check.sh --worker-tests TESTS COMPILER  run another host's worker fixtures
 #   KEEP=DIR check.sh COMPILER      leaves them in the new directory DIR
 #
 # The verifier programs are built in a private installation, so the checkout
@@ -32,6 +33,27 @@ sysroot=$elan/toolchains/leanprover--lean4---v4.30.0
 
 fail() { echo "lean/check.sh: $*" >&2; exit 1; }
 
+worker_tests() { # TESTS COMPILER (empty with --built)
+    case $(uname -s) in
+        MINGW*|MSYS*|CYGWIN*) ;;
+        *) "$1"; return ;;
+    esac
+    if [ -n "$2" ]; then
+        printf '%s' "$(cygpath -m -- /usr/bin/sh.exe)" > "$tmp/shell"
+        sh toolchain/build-tool.sh "$2" toolchain/lean/worker_shell.mkt "$1.worker.exe" \
+            --embed "$tmp/shell" --std "bytes little_endian path fs directory file_args decimal"
+    fi
+    cp "$1.worker.exe" "$tmp/worker.exe"
+    # Make a file link before the fixture moves the real sidecar here.
+    export MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict"
+    : > "$tmp/elsewhere"
+    ln -s "$tmp/elsewhere" "$tmp/sidecar-link"
+    rm "$tmp/elsewhere"
+    TMPDIR=$(cygpath -m -- "$tmp") "$1"
+}
+
+if [ "${1:-}" = --worker-tests ]; then worker_tests "$2" "$3"; exit 0; fi
+
 if [ -z "$built" ]; then
     built=${KEEP:-$tmp/tree}
     mkdir "$built"
@@ -57,7 +79,7 @@ if [ -z "$built" ]; then
         --std "$std" --embed "$tmp/archive" -- $modules || { wait "$first"; exit 1; }
     wait "$first"
 fi
-"$built/bin/saniwa-tests"
+worker_tests "$built/bin/saniwa-tests" "${compiler:-}"
 if [ ! -d "$sysroot" ]; then
     [ -z "$named" ] || fail "cannot run $all: the pinned Lean 4.30.0 is absent"
     echo "lean/check.sh: SKIPPED $all: the pinned Lean 4.30.0 is absent" >&2
