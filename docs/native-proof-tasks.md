@@ -45350,8 +45350,9 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The `task-levels` audit adds 61 conclusions while retaining the
-previous 8,728 in order. [The driver replacement theorem](../formal/lean/audit/S1/HostTypedMixedReplacement.lean)
+The `task-levels` audit adds 80 distinct conclusions while retaining
+the previous 8,728 entries in order.
+[The driver replacement theorem](../formal/lean/audit/S1/HostTypedMixedReplacement.lean)
 uses the original Core and the checked pair of releases. It reduces the
 choice of a service driver to fault exclusion and progress after each
 reachable handoff. A driver that faults on its first request fails this
@@ -45399,6 +45400,22 @@ every buffered cut retains that result and first delivery permits
 collection. The correspondence supplies the IDs. The proof leaves
 OS scheduling open.
 
+[Numbering](../formal/lean/audit/S1/WindowsWorkerNames.lean) reconstructs
+the ID assignment from the root and the ordered list history. The
+[spawn rule](../formal/lean/audit/S1/WindowsWorkerLaunch.lean)
+checks both handle replies. The [join rule](../formal/lean/audit/S1/WindowsWorkerJoin.lean)
+accounts for a live or completed worker at either join or detach.
+[The retry test](../formal/lean/audit/S1/WindowsWorkerPair.lean)
+blocks on cooperative handle 2 after a failed launch. This reserves
+Windows worker 3. The [combined proof](../formal/lean/audit/S1/WindowsWorkerMatched.lean)
+uses two checked Core prefixes with matching caller and worker IDs.
+With the counters aligned and space for a grant, the local spawn
+and blocking join construct the reservation needed for the later
+return. Proving the actual intervening instructions remains open.
+Local changes that moved old IDs, reused a gap, returned a handle
+on refusal, ignored the failed launch, lost a detached value or
+selected another joiner all failed Lean replay.
+
 Reproduce the proof using the task allowances command above. For the
 plan and rejection controls, run the following from the repository root
 with the self-hosted package driver.
@@ -45413,18 +45430,20 @@ sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
 S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
 ```
 
-The full list of roots was 6,785 bytes. The old 4,096-byte argument
+The full list of roots was 6,881 bytes. The old 4,096-byte argument
 buffer refused it before the import walk. The scheduler now passes
 the names in a file and checks the list again after replay. The
 negative control puts a missing module after 5,120 bytes of valid
 names. The Windows x64 and Linux staging tools produced identical
-schedules and file contents for all 4,368 files across 814 layers,
+schedules and file contents for all 4,373 files across 814 layers,
 including shared dependencies and generated Echo inputs. The Windows
 x64 scheduler probe produced 12 I/O histories. The Makoto checker
 accepted the full list and rejected all 12 single-history omissions.
 
-The kernel replay checked 48,077 declarations and 8,789 named conclusions
-in 3,058 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 48,122 theorem declarations in 3,063 modules.
+The audit lists 8,808 targets and 8,805 distinct names. The earlier
+list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
+each. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

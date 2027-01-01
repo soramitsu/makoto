@@ -419,9 +419,22 @@ starts from a checked Core worker return and a corresponding Windows
 reservation. Every list trace that postpones collection retains the
 result while the cooperative joiner is buffered. At first delivery
 the model can assign the exact value to the joiner for copying and
-permanently remove the row. The correspondence must
-supply task IDs because a failed thread launch can leave a gap in
-Windows numbering. The proof cannot predict when a thread will wake.
+permanently remove the row. The proof cannot predict when a thread
+will wake.
+
+[The ID proof](../formal/lean/audit/S1/WindowsWorkerNames.lean)
+derives the mapping from the Windows task history. A failed thread
+creation can leave a gap. Later starts cannot reuse it. In the
+[retry example](../formal/lean/audit/S1/WindowsWorkerPair.lean),
+the first attempt fails and cooperative handle 2 then names Windows
+worker 3. The [join and detach rules](../formal/lean/audit/S1/WindowsWorkerJoin.lean)
+cover both a running worker and one that has already finished.
+[The combined theorem](../formal/lean/audit/S1/WindowsWorkerMatched.lean)
+uses an earlier Core pool and a later worker return. Given matching
+counters and the caller and worker IDs, a permitted spawn followed
+by a blocking join produces the required reservation in the model.
+Proving that these were the actual instructions between those two
+points remains open.
 
 The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
 reads the entry from that same Core and requires a body for every

@@ -6221,6 +6221,25 @@ copy step removes the row and it stays absent throughout every suffix.
 This constructs a possible list execution. An actual OS wait can
 take longer than the cooperative run.
 
+[The name assignment](WindowsWorkerNames.lean) folds over a trace
+starting at the root. Each successful start advances the cooperative
+counter. Rolling back thread creation shifts only the names of
+unissued handles. The assignment stays strictly increasing, fixes
+the root and never reuses a rollback gap. [The launch rule](WindowsWorkerLaunch.lean)
+relates this assignment to the handle actually reported by
+`Network.spawn`. Allocation failure leaves both counters unchanged.
+
+[The join rule](WindowsWorkerJoin.lean) reads the matching cooperative
+worker. It accounts for an immediate return or a pending join, and
+for both orders of completion and detach. [The paired example](WindowsWorkerPair.lean)
+matches a cooperative retry to the Windows list even when IDs
+differ. [The combined check](WindowsWorkerMatched.lean) derives the
+earlier pool's ID bounds from the checked Core prefix. Given matching
+IDs, a synchronized counter and space for the launch, it constructs
+the local spawn and immediate join followed by publication of the
+later return value. The intervening instructions and the OS execution
+still require separate proofs.
+
 [The fork transfer](HostTypedForkTransfer.lean) starts
 at a decoded spawn with [checked arguments](HostTypedSpawnSite.lean).
 A lone parent may perform any finite sequence of local steps
