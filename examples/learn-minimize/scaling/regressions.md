@@ -231,7 +231,7 @@ calls 1,098, 1,098, 1,081 and 1,047. At 320D the scaled cap is also
 ## The eight misses in 3,400 Weierstrass cases
 
 The [earlier study](recall/README.md) recovered 640D instances 1425,
-1505, 1631, 1633, 1669, 1682, 1695 and 1696. A [broader rule](recall/broad.patch)
+1505, 1631, 1633, 1669, 1682, 1695 and 1696. A broader rule[^source-recall-broad]
 delayed the hit on 674 and hurt interim best values on 13 of 21
 screened cases. The final version preserved all 5,529,600 best
 values or improved them.
@@ -320,7 +320,7 @@ percentage means a lower measured cost.
 
 On 416, the first center was provisional. Learn used the saved
 evaluation at call 128. The two runs still completed 12 batches by
-call 268. The [new search](../../../crates/makoto-learn/src/minimize/block.rs)
+call 268. The [new search](../../../toolchain/learn/projection.mkt)
 then kept the latest center and changed which axes moved together.
 It balanced the 15 groups, varied signs within each group, and used
 a larger initial step with faster decay. See the
@@ -400,7 +400,7 @@ gap, respectively. None of the first 51 measurements after the switch
 beat the incumbent. Continuing from the third center took until call
 571 to improve the incumbent, then until call 1,081 to reach 50%.
 
-The [updated projection](../../../crates/makoto-learn/src/minimize/block.rs)
+The [updated projection](../../../toolchain/learn/early.mkt)
 returns to the better middle center when this reversal occurs after an
 incomplete sweep. All three centers must have been measured, with
 the pre-switch winner still best. The fourth batch distributes the
@@ -528,8 +528,8 @@ admits 320D instance 277 with ten improvements. That case now hits at
 627 calls. All these instances informed development.
 
 These changes left the two 640D fixed misses discussed above. The
-[earlier results](recovery/holdout.csv.gz) and reverse patches preserve
-the intermediate versions for replay.
+[earlier results](recovery/holdout.csv.gz) and the [archived changes](README.md)
+document the intermediate versions used for replay.
 
 ## Earlier recovery of all five fixed-budget losses
 
@@ -554,7 +554,7 @@ exceeded the cutoff of 16 for considering greedy coordinate steps.
 Hit columns give first calls. Percentages include all 1,024 calls.
 The Walsh version spent 411–776 calls without a further improvement.
 It kept taking small steps from the best point found by the greedy search.
-The [solver](../../../crates/makoto-learn/src/minimize/block.rs)
+The [solver](../../../toolchain/learn/blocks.mkt)
 can resume the interrupted local search from its own earlier incumbent.
 
 At 80 dimensions this happens after 416 calls. Each Weierstrass hit
@@ -657,3 +657,5 @@ The scaled plan stops at 64 calls in 20 dimensions and 128 in 40.
 Of the eight scaled cases still open, one also appeared in the original
 list of eight fixed-budget misses. It was f18 at 40 dimensions
 on instance 15, which now reaches the target on call 758.
+
+[^source-recall-broad]: `git show 955093ddf:examples/learn-minimize/scaling/recall/broad.patch`

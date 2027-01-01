@@ -1,0 +1,43 @@
+// The verdict of the comparison for many bodies of one program.
+//
+//   judge CORE MODULE::FN MODULE::FN ...
+//
+// Compares the first function with each of the others: equal results and equal
+// final values of all mutable arguments on every input. Prints one line for
+// each, `+` if that is proved and `-` if not. Status 2 says that there is no
+// verdict. check.sh uses it for the candidates of the synthesis.
+use image::Image;
+use core_types::put;
+use std::file_args::path_argument;
+
+const FULL_STATE: usize = 7;
+
+fn load(path: &[u8]) -> Option<Image> uses alloc, fs {
+    let input = match std::file_snapshot::read(&path,4294967296) { Ok(data) => data, Err(_) => { return None; }, };
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    image::decode(&s,ty,&input)
+}
+
+fn is_equal(p: &Image, original: usize, candidate: usize) -> Option<bool> uses alloc, env, fs, io {
+    let mut h = lcmp_model::heap(&p)?;
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let none: Vec<u8> = vec_new();
+    let node = lcmp_prove::compare(&mut h,original,candidate,FULL_STATE,&none,&mut d,&mut problem);
+    Some(node != cert_value::NONE)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let first = match path_argument(1) { Some(s) => s, None => { return 2; }, };
+    let second = match path_argument(2) { Some(s) => s, None => { return 2; }, };
+    let p = match load(&first) { Some(p) => p, None => { return 2; }, };
+    let original = leval_pure::function(&p,&second);
+    for i in 3usize..4096 {
+        let name = match path_argument(i) { Some(s) => s, None => { return 0; }, };
+        let candidate = leval_pure::function(&p,&name);
+        let equal = match is_equal(&p,original,candidate) { Some(v) => v, None => { return 2; }, };
+        if equal { print_bytes(b"+\n"); } else { print_bytes(b"-\n"); }
+    }
+    3
+}

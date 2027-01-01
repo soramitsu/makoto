@@ -37,6 +37,8 @@ saved=$tmp/recorded
 tab=$(printf '\t')
 failed=0
 fail() { echo "check.sh: $*" >&2; failed=1; }
+# A summary is only printed while nothing has failed.
+passed() { if [ "$failed" = 0 ]; then echo "$*"; fi; }
 
 # A run of the program: status in $code, its outputs in out and err.
 # shellcheck disable=SC2086
@@ -47,13 +49,18 @@ refused() { # NAME TEXT
 # The report is the last line of `fit`, and the body is everything before it.
 split() { sed '$d' "$tmp/out" > "$tmp/body"; tail -n 1 "$tmp/out" > "$tmp/model"; }
 # Members that only one report has, or that are not equal, but for those
-# whose names the expression $3 has.
+# whose names the expression $4 has.
 same() { # NAME REPORT RECORDED [NAMES]
     "$program" differ "$2" "$3" > "$tmp/differ" || { fail "$1: cannot compare the reports"; return; }
-    if [ "${4:-}" ]; then grep -v -E "$4" "$tmp/differ" > "$tmp/rest" || :; else cp "$tmp/differ" "$tmp/rest"; fi
+    if [ "${4:-}" ]; then
+        # Status 1 says that no line is left. Any other is a faulty expression.
+        grep -v -E "$4" "$tmp/differ" > "$tmp/rest" || [ "$?" = 1 ] || { fail "$1: cannot select the members"; return; }
+    else cp "$tmp/differ" "$tmp/rest"; fi
     [ ! -s "$tmp/rest" ] || fail "$1: $(head -n 5 "$tmp/rest")"
 }
 newer=$(paste -s -d '|' "$saved/newer.txt")
+# An empty expression has every line, and would accept each difference.
+if [ -z "$newer" ] || echo x | grep -q -E "$newer"; then echo "check.sh: newer.txt is not a list of members" >&2; exit 1; fi
 
 # Columns and refusals of the layout.
 count=0
@@ -64,7 +71,7 @@ while IFS="$tab" read -r name core arguments text; do
     refused "$name" "$text"
     count=$((count+1))
 done < "$saved/refusals.txt"
-echo "$count refusals have the recorded words"
+passed "$count refusals have the recorded words"
 
 # A fit that fails or runs out of its budget is a refusal with the recorded
 # words. It never counts as a request for another learner. A model that is
@@ -80,10 +87,17 @@ while IFS="$tab" read -r name core arguments text; do
         printf '%s\t%s\t%s\t%s\n' "$name" "$core" "$arguments" "$text" >> "$tmp/later"
         continue
     fi
+    # The checkout adds the work of a failed induction, which the recorded
+    # revision does not say.
+    case $arguments in *--induce*)
+        sed -E 's/ \(work=[0-9]+, candidates=[0-9]+, peak_classes=[0-9]+, rounds=[0-9]+, fallbacks=[0-9]+, queries=[0-9]+\)$//' "$tmp/err" > "$tmp/words"
+        ! cmp -s "$tmp/err" "$tmp/words" || fail "$name: the work is missing"
+        mv "$tmp/words" "$tmp/err" ;;
+    esac
     refused "$name" "$text"
     count=$((count+1))
 done < "$saved/failed.txt"
-echo "$count fits fail with the recorded words, and $(wc -l < "$tmp/later" | tr -d ' ') wait for their validation"
+passed "$count fits fail with the recorded words, and $(wc -l < "$tmp/later" | tr -d ' ') wait for their validation"
 
 # Requests without a method that do not belong here.
 count=0
@@ -93,7 +107,7 @@ while IFS="$tab" read -r name core arguments; do
     refused "$name" "not a wide record"
     count=$((count+1))
 done < "$saved/others.txt"
-echo "$count requests are left to the other learners"
+passed "$count requests are left to the other learners"
 
 # Every row, answer, step, model and body.
 count=0
@@ -110,7 +124,7 @@ while IFS="$tab" read -r name core arguments; do
     same "$name" "$tmp/out" "$saved/reports/$name.validation"
     count=$((count+1))
 done < "$saved/runs.txt"
-echo "$count models have the recorded body, report and validation"
+passed "$count models have the recorded body, report and validation"
 
 # What the tests of the checkout require. Members that they do not name are
 # free, and the bounds stand here.
@@ -145,7 +159,8 @@ bounds() {
     esac
     case $1 in three-bit)
         bits=$(n counterexamples.feedback_bits)
-        bound "$1" "feedback_queries <= feedback_bits <= calls" "$found" -le "$bits" -a "$bits" -le "$calls" ;;
+        # The test asks for at least as many bits. docs/learn.md says equal.
+        bound "$1" "feedback_queries = feedback_bits <= calls" "$found" -eq "$bits" -a "$bits" -le "$calls" ;;
     esac
     # Members of another mode.
     absent='trials trees graph representation'
@@ -180,7 +195,7 @@ done < "$saved/asserted.txt"
 digest=$("$program" value "$tmp/ranked.model" cost_table_digest)
 case $digest in '"sha256:'*) ;; *) fail "ranked: the digest is $digest" ;; esac
 [ "${#digest}" = 73 ] || fail "ranked: the digest is $digest"
-echo "$count models have the members that the tests require"
+passed "$count models have the members that the tests require"
 
 # Refusals that the tests require by a part of their words.
 count=0
@@ -193,21 +208,21 @@ while IFS="$tab" read -r name core arguments words; do
     grep -q -F -e "$first" "$tmp/err" && grep -q -F -e "${words#*;}" "$tmp/err" || fail "$name: not $words, $(cat "$tmp/err")"
     count=$((count+1))
 done < "$saved/words.txt"
-echo "$count refusals have the words that the tests require"
+passed "$count refusals have the words that the tests require"
 
-# K/bit_tree/cases.rs: names that are not given, columns that have changed,
+# cases.rs: names that are not given, too few and too many samples, columns that have changed,
 # absent options, and a preview that is not the model.
 run stale "$saved/cores/cmd.core" "$saved/cores/cmd18.core"
-[ "$code" = 0 ] && grep -q "parameter names" "$tmp/out" && grep -q "layout changed" "$tmp/out" || fail "stale: status $code, $(cat "$tmp/out" "$tmp/err")"
+[ "$code" = 0 ] && grep -q "parameter names" "$tmp/out" && [ "$(grep -c budget "$tmp/out")" = 2 ] && grep -q "layout changed" "$tmp/out" || fail "stale: status $code, $(cat "$tmp/out" "$tmp/err")"
 run padding "$saved/cores/cmdopt.core" main::exact main::preview 128
 absent=$(sed -n 's/^rows 128 absent \([0-9]*\) not zero 0$/\1/p' "$tmp/out")
 [ "$code" = 0 ] && [ "${absent:-0}" -ge 1 ] && [ "$absent" -lt 128 ] || fail "padding: status $code, $(cat "$tmp/out" "$tmp/err")"
 run validate "$saved/cores/cmdopt.core" "$saved/cores/cmdopt.core" --item main::exact --as main::preview --samples 128 --max-error 0 --architecture bit-tree
 [ "$code" = 1 ] && grep -q "training row" "$tmp/err" || fail "another body: status $code, $(cat "$tmp/err")"
-echo "changed names, changed columns, absent options and another body are refused"
+passed "changed names, other numbers of samples, changed columns, absent options and another body are refused"
 
 [ "$failed" = 0 ] || exit 1
-if [ -z "$tools" ]; then echo "the learned packages were not compiled and not tested: no TOOLS"; exit 0; fi
+if [ -z "$tools" ]; then echo "no TOOLS: the learned packages were not compiled or tested, and the waiting models not validated"; exit 0; fi
 
 # The published packages: a new body, the checked Core of the whole package,
 # the three panels again, and the examples, which are added after fitting.
@@ -286,7 +301,7 @@ if published options cmdopt main "$tmp/body" "$arguments"; then
     [ "$("$program" value "$tmp/out" exact)" = 4736 ] || fail "options: $(cat "$tmp/out")"
     count=$((count+1))
 fi
-echo "$count published packages are exact on every panel, and their examples pass"
+passed "$count published packages are exact on every panel, and their examples pass"
 
 # Models that are wrong outside their training rows.
 count=0
@@ -295,5 +310,5 @@ while IFS="$tab" read -r name core arguments text; do
     refused "$name" "$text"
     count=$((count+1))
 done < "$tmp/later"
-echo "$count models are refused by their validation with the recorded words"
+passed "$count models are refused by their validation with the recorded words"
 [ "$failed" = 0 ] || exit 1

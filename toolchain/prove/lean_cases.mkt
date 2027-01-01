@@ -3,6 +3,12 @@
 //   prove-lean key LIBRARY BASE GOAL_ID SCRIPT_FILE
 //   prove-lean build WORK_DIRECTORY DEFS GOALS GOAL_ID ...
 //   prove-lean attempt BASE_DIRECTORY STORE AGAIN PROCESSES OUT [GOAL_ID SCRIPT_FILE] ...
+//   prove-lean after FILE BASE_DIRECTORY ...    the same, but a copy takes the place
+//                                               of FILE before the processes start
+//   prove-lean record FILE                      what the toolchain hands over
+//   prove-lean handed FILE                      what a started process says to it
+//   prove-lean contents FILE                    what the one that started it says
+//                                               after the last process
 // `STORE` is `-` for none and `AGAIN` is 1 to replay new objects once more.
 // OUT.<n> receives the object of the nth goal.
 use cert_text::copy;
@@ -73,19 +79,48 @@ fn build(t: &ln_toolchain::Toolchain, list: &mut diag::Diagnostics) -> bool uses
     true
 }
 
-fn attempt(t: &ln_toolchain::Toolchain, library: &[u8], list: &mut diag::Diagnostics) -> bool uses alloc,env,fs,io,time {
-    let directory = argument(2);
-    let place = argument(3);
+// What a process that is started for some goals gets, and what it says to it.
+fn handed(carried: &src_object::Object) uses alloc,env,fs,io {
+    let path = argument(2);
+    let record = read(&path);
+    let mut list = diag::diagnostics();
+    let t = ln_toolchain::handed(&carried,&record,&mut list);
+    if t.good { say(b"handed",&t.root); } else { show(&list); }
+}
+
+fn contents(carried: &src_object::Object) uses alloc,env,fs,io,time {
+    let path = argument(2);
+    let record = read(&path);
+    let mut list = diag::diagnostics();
+    let t = ln_toolchain::handed(&carried,&record,&mut list);
+    if !t.good { show(&list); return; }
+    let problem = ln_toolchain::contents(&t,false);
+    if problem.len() == 0 { say(b"contents",b"measured"); return; }
+    ln_toolchain::report(&mut list,&problem);
+    show(&list);
+}
+
+// Put a copy in the place of one file, after the toolchain was authenticated.
+fn touched() -> bool uses alloc,env,fs {
+    let path = argument(2);
+    let data = match std::fs::read(&path,1073741824) { Ok(all) => all, Err(_) => { return false; }, };
+    os_unlink(&path,path.len()) == 0 && host::write_new(&path,&data,0o644) == 0
+}
+
+// `from` arguments stand before the ones of `attempt`.
+fn attempt(t: &ln_toolchain::Toolchain, library: &[u8], from: usize, list: &mut diag::Diagnostics) -> bool uses alloc,env,fs,io,time {
+    let directory = argument(from+2);
+    let place = argument(from+3);
     let store = rc_base::either(rc_base::is(&place,b"-"),b"",&place);
-    let again = argument(4);
-    let words = argument(5);
+    let again = argument(from+4);
+    let words = argument(from+5);
     let processes = match cert_names::parse_decimal(&words) { Some(n) => n as usize, None => 0, };
-    let out = argument(6);
+    let out = argument(from+6);
     let b = ln_base::open(&t,&directory,&mut list);
     if !b.good { return false; }
     let own = copy(&library);
     let mut jobs = pv_lean::Jobs { library: own, ids: cert_text::list(), scripts: cert_text::list() };
-    let mut i = 7usize;
+    let mut i = from+7;
     while has(i+1) {
         let id = argument(i);
         let path = argument(i+1);
@@ -115,12 +150,22 @@ fn main() uses alloc,env,fs,io,time {
     let carried = rc_archive::load(&mut problem);
     let library = pv_lean::library_digest(&carried);
     if rc_base::is(&first,b"library") { say(b"library",&library); return; }
+    if rc_base::is(&first,&pv_lean::WORKER) { let good = pv_lean::worker(&carried); stop(if good { 0i32 } else { 1i32 }); return; }
+    if rc_base::is(&first,b"handed") { handed(&carried); return; }
+    if rc_base::is(&first,b"contents") { contents(&carried); return; }
     let mut list = diag::diagnostics();
     let t = ln_toolchain::locate(&carried,&mut list);
     if !t.good { show(&list); stop(1); return; }
-    if rc_base::is(&first,&pv_lean::WORKER) { let good = pv_lean::worker(&t); stop(if good { 0i32 } else { 1i32 }); return; }
     let mut good = false;
     if rc_base::is(&first,b"build") { good = build(&t,&mut list); }
-    if rc_base::is(&first,b"attempt") { good = attempt(&t,&library,&mut list); }
+    if rc_base::is(&first,b"attempt") { good = attempt(&t,&library,0,&mut list); }
+    if rc_base::is(&first,b"after") {
+        good = touched();
+        if good { good = attempt(&t,&library,1,&mut list); }
+    }
+    if rc_base::is(&first,b"record") {
+        let path = argument(2);
+        good = host::write_new(&path,&t.record,0o600) == 0;
+    }
     if !good { show(&list); stop(1); }
 }

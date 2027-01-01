@@ -3,9 +3,11 @@
 # recorded answers.
 #   command_check.sh KAMOTSU [GROUP ...]
 # KAMOTSU is the package program with the programs that it starts beside it, or
-# the program of package_build.sh. recorded/GROUP.txt has the packages, the
-# commands and what kamotsu at revision 48cecfbf answered: the status, both
-# outputs and every file that it wrote.
+# bin/learn-compare of package_build.sh. That one has only `learn`, so the
+# `kamotsu` beside it runs the eleven `test` commands of the recordings.
+# recorded/GROUP.txt has the packages, the commands and what kamotsu at
+# revision 48cecfbf answered: the status, both outputs and every file that it
+# wrote.
 #   modes      equivalence_modes.rs: each method, changed proofs, and partial
 #              observations
 #   state      the tests of semantic_state.rs without a search
@@ -23,6 +25,11 @@ if [ "$#" -lt 1 ]; then echo "usage: command_check.sh KAMOTSU [GROUP ...]" >&2; 
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 program=$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
 shift
+other=$program
+case ${program##*/} in learn-compare)
+    other=$(dirname "$program")/kamotsu
+    [ -x "$other" ] || { echo "command_check.sh: learn-compare has only learn, and there is no kamotsu beside it" >&2; exit 2; } ;;
+esac
 if [ "$#" = 0 ]; then set -- modes state refine contracts examples finite options trained; fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/learn-compare.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -44,9 +51,11 @@ perform() {
         case $word in @W*) word=$work${word#@W} ;; esac
         set -- "$@" "$word"
     done < "$part/$at.args"
+    runner=$program
+    [ "$1" = learn ] || runner=$other
     code=0
     out=$tmp/out err=$tmp/err
-    (cd "$work/$(cat "$part/$at.in")" && "$program" "$@") > "$out" 2> "$err" < /dev/null || code=$?
+    (cd "$work/$(cat "$part/$at.in")" && "$runner" "$@") > "$out" 2> "$err" < /dev/null || code=$?
     [ "$code" = "$(cat "$part/$at.status")" ] || tell "exit $code, not $(cat "$part/$at.status")"
     shown "$out" > "$tmp/shown"
     compare "standard output" "$part/$at.out" "$tmp/shown"
@@ -74,7 +83,12 @@ for group do
         case $key in
         clear) rm -rf "$work"; mkdir "$work"; : > "$tmp/known" ;;
         put) mkdir -p "$work/$(dirname "$path")"; cp "$part/$first" "$work/$path"; known "$path" here ;;
-        drop) rm -rf "${work:?}/$first"; known "$first" ;;
+        drop)
+            rm -rf "${work:?}/$first"
+            known "$first"
+            # A directory that has become empty goes too. `empty` makes it again.
+            above=$(dirname "$first")
+            while [ "$above" != . ] && rmdir "$work/$above" 2>/dev/null; do above=$(dirname "$above"); done ;;
         empty) mkdir -p "$work/$first" ;;
         run) perform "$first"; ran=yes ;;
         keep)

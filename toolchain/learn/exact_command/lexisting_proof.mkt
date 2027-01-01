@@ -15,6 +15,9 @@
 //   beyond(proof, name)             whether another item has open goals
 //   reason(proof)                   what an attempt says about them
 //   report(d, parent, proof)        its fields in the report
+//   stopped(dir, problem)           the first open goal of a compilation that
+//                    was refused, as its own report begins. The reporter of a
+//                    version is silent and never sees that report
 //
 // An answer with open goals is no reason to publish anything. dr_prove::compile
 // checks the whole package again, and its refusal is final.
@@ -192,6 +195,37 @@ pub fn reason(x: &Proof) -> Vec<u8> uses alloc {
     }
     if x.cause.len() > 0 { put(&mut out,b": "); put(&mut out,&x.cause); }
     out
+}
+
+pub fn stopped(dir: &[u8], problem: &mut Vec<u8>) uses alloc,env,fs,io {
+    if problem.len() > 0 { return; }
+    let mut q = cmd_report::reporter(false,false);
+    q.quiet = true;
+    let mut g = cert_value::new();
+    let mut d = cert_value::new();
+    let goals = dr_prove::read(&mut q,&dir,b"proofs/goals.json",&mut g);
+    if goals == NONE { return; }
+    let outcomes = dr_prove::read(&mut q,&dir,b"proofs/outcomes.json",&mut d);
+    if outcomes == NONE { return; }
+    let mut wrong: Vec<u8> = vec_new();
+    if !rel_assemble::check_goals(&g,goals,&mut wrong) { return; }
+    if !rel_assemble::check_outcomes(&g,goals,&d,outcomes,&mut wrong) { return; }
+    let mut row = first(&g,find(&g,goals,b"obligations"));
+    let mut verdict = first(&d,outcomes);
+    while row != NONE && verdict != NONE {
+        if !rel_assemble::accepted(&d,verdict) {
+            let id = cert_value::text(&g,find(&g,row,b"id"));
+            let why = cert_names::id_problem(&id);
+            if why.len() > 0 { return; }
+            let class = cert_text::word(&cert_names::CLASSES,cert_names::id_class(&id));
+            let states = cert_value::text(&g,find(&g,row,b"description"));
+            let words = cert_text::fill(b"K0201: open obligation `{}` ({}): {}",&id,&class,&states);
+            put(&mut problem,&words);
+            return;
+        }
+        row = next(&g,row);
+        verdict = next(&d,verdict);
+    }
 }
 
 pub fn report(d: &mut Doc, parent: usize, x: &Proof) uses alloc {

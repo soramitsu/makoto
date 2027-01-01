@@ -6,7 +6,6 @@
 //! published specification are separate results, here and in the report.
 mod data;
 mod emit;
-mod evaluate;
 mod explore;
 mod layout;
 mod proof;
@@ -14,8 +13,6 @@ mod request;
 mod warm;
 
 pub(super) use warm::Wide;
-
-pub(super) use evaluate::command as evaluate;
 
 use super::fit::{self, teacher_digest};
 use super::{check_output, generate, publish, refuse, Ctx, Format, WorkDir, FAILURE};

@@ -22,7 +22,7 @@ cd "$here/../../.."
 sh toolchain/build-tool.sh "$seed" "$here/ltrain_lookup_test.mkt" "$tmp/check" --host \
     --std 'binary64 byte_index byte_writer bytes decimal directory file_args file_buffer file_snapshot float_parse float_shortest fs hex json json_string little_endian path sha256 unicode utf8' -- \
     toolchain/base/diag toolchain/certify/cert_text toolchain/certify/cert_value \
-    toolchain/certify/cert_number toolchain/certify/cert_json
+    toolchain/certify/cert_number toolchain/certify/cert_json "$here/ltrain_messages" "$here/ltrain_timings"
 cp -R examples/learn/Kamotsu.toml examples/learn/src "$tmp/input/"
 cp examples/learn/keys.json "$tmp/example.json"
 cd "$tmp"
@@ -51,14 +51,19 @@ reject() { # STATUS CODE OUTPUT OPTIONS ...
     if [ "$expected" = 2 ]; then
         grep -Fq "$code" log || failed "$@"
     else
-        grep -Fq "\"code\":\"$code\"" events || failed "$@"
+        "$tmp/check" refused events "$code" || failed "$@"
     fi
     if grep -Fq '"kind":"learn"' events; then failed "$@"; fi
+}
+empty_parent() {
+    [ -d rejected ] && [ ! -L rejected ] || fail 'refused learn changed the destination parent'
+    find rejected -mindepth 1 -print >leftovers
+    [ ! -s leftovers ] || fail 'refused learn left a staging or published path'
 }
 refuse() {
     status=$1; diagnostic=$2; shift 2
     reject "$status" "$diagnostic" "$tmp/rejected/out" "$@"
-    [ -z "$(find rejected -mindepth 1 -print)" ] || fail 'refused learn left a staging or published path'
+    empty_parent
 }
 refuse 2 K0001 --item tone::exact
 refuse 2 K0001 --item tone::exact --as tone::preview --max-error 1 --optimize unknown
@@ -182,11 +187,11 @@ probe ranked d4d39a959cdbe86937ad83f93f419c35c196b05a955993a5ffc08e9b8eaba66a \
     2adef7412567fdf18fb8919237414900bf7ba9e1c8fa76c3aad5d8b015dca072
 learn "$tmp/single" "$tmp/rejected/repinned" --item "$teacher" --as search::ranked \
     --keys "$tmp/probe.json" --selection static --expect-review sha256:ee1a3dcedbdccdfd4414423bfeac3c993281612966044e5c8a3e99a4df3a6c55
-[ "$rc" = 1 ] && grep -Fq '"code":"O0915"' events || failed 'changed declaration with original pin'
+[ "$rc" = 1 ] && "$tmp/check" refused events O0915 || failed 'changed declaration with original pin'
 printf '%s' '[0,2,1]' > probe.json
 learn "$tmp/single" "$tmp/rejected/unsorted" --item "$teacher" --as "$target" --keys "$tmp/probe.json" --selection static
-[ "$rc" = 1 ] && grep -Fq '"code":"K0603"' events || failed 'unsorted keys'
-[ -z "$(find rejected -mindepth 1 -print)" ] || fail 'failed probe left a package'
+[ "$rc" = 1 ] && "$tmp/check" refused events K0603 || failed 'unsorted keys'
+empty_parent
 diff -r single before
 
 if [ "$suite" != static ]; then

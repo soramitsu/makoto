@@ -12,12 +12,12 @@ A zero budget always gives an empty vector.
 
 ## Train and check the fused loop
 
-Run these commands from the repository root with Clang and jq available.
+Run from the repository root with Clang and `jq`.
+Use `kamotsu` and `makotoc` from the same [Makoto 0.2 installation](../../README.md#build-from-source).
+For a [local build](../../docs/learn.md#try-an-example), put its `bin` directory first on `PATH`.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --locked --release -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
+tools=$(command -v kamotsu) && tools=${tools%/*}
 pkg=examples/learn-fusion
 out="$(mktemp -d)"
 "$tools/kamotsu" --package "$pkg" learn \
@@ -39,7 +39,7 @@ In the report, `equivalence.teacher_fusions` records the two reductions
 starting at loop 1, counting from zero. They read the same length, write
 distinct private accumulators and can only reach the same fixed-array
 boundary at index 4,096. Each channel preserves the order of its
-additions. The [checker](../../crates/makoto-core/src/contract_model/fusion.rs)
+additions. The [checker](../../toolchain/learn/compare_command/lcmp_fusion.mkt)
 checks these conditions before comparing the rest of the code. A
 dependency between the two sums or a possible arithmetic overflow can
 prevent the proof. The learned loop needs no rewrite.

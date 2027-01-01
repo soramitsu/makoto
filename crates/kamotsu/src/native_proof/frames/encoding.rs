@@ -227,6 +227,3 @@ pub(super) fn sufficient(g: &Goal, claim: &Term, defs: &DefinitionBodies) -> Opt
     }
     None
 }
-
-#[cfg(test)]
-mod tests;

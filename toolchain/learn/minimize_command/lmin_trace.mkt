@@ -27,8 +27,48 @@ pub fn identity() -> Identity uses alloc {
     Identity { item: vec_new(), model: vec_new(), inputs: inputs, output: vec_new(), domain: vec_new() }
 }
 
-// The bounds of a saved box are passed beside this record.
-struct Saved { boxed: bool, rows: u64, best: Option<BigInt> }
+// Every number of the file stays in its text form, which compares exactly when
+// it is canonical. A compiled program keeps each long integer that it reads
+// until it ends, and a file has every number three times to check. No text
+// means that there is no value, or that an interval is open on that side.
+struct Saved { boxed: bool, rows: u64, best: Vec<u8> }
+
+// The bounds of a box or of a type, one entry for each coordinate.
+struct Limits { low: List, high: List }
+
+fn limits() -> Limits uses alloc {
+    let low = cert_text::list();
+    let high = cert_text::list();
+    Limits { low: low, high: high }
+}
+
+fn below(a: &[u8], b: &[u8]) -> bool {
+    let negative = a[0] == 45;
+    if negative != (b[0] == 45) { return negative; }
+    if a.len() != b.len() { return (a.len() < b.len()) != negative; }
+    for i in 0usize..a.len() { if a[i] != b[i] { return (a[i] < b[i]) != negative; } }
+    false
+}
+
+fn between(low: &[u8], high: &[u8], x: &[u8]) -> bool {
+    (low.len() == 0 || !below(&x,&low)) && (high.len() == 0 || !below(&high,&x))
+}
+
+fn bound(out: &mut List, given: bool, x: BigInt) uses alloc {
+    if !given { cert_text::push(&mut out,b""); return; }
+    let words = lmin_rows::digits(x);
+    cert_text::push(&mut out,&words);
+}
+
+fn described(axes: &[Axis]) -> Limits uses alloc {
+    let mut out = limits();
+    for i in 0usize..axes.len() {
+        let a = axes[i];
+        bound(&mut out.low,a.lower,a.lo);
+        bound(&mut out.high,a.upper,a.hi);
+    }
+    out
+}
 
 fn say(problem: &mut Vec<u8>, words: &[u8], a: &[u8], b: &[u8]) -> bool uses alloc {
     let why = fill(&words,&a,&b,b"");
@@ -60,23 +100,26 @@ fn member(d: &Doc, n: usize, name: &[u8]) -> usize {
 fn is_text(d: &Doc, n: usize) -> bool { n != NONE && kind(&d,n) == cert_value::STRING }
 
 // A plain decimal has no plus sign and no leading zeros.
-fn number(d: &Doc, n: usize) -> Option<BigInt> uses alloc {
-    if !is_text(&d,n) { return None; }
+fn number(d: &Doc, n: usize) -> Vec<u8> uses alloc {
+    if !is_text(&d,n) { return vec_new(); }
     let digits = cert_value::text(&d,n);
-    saved::decimal(&digits)
+    if !std::decimal::is_canonical_integer(&digits) { return vec_new(); }
+    digits
 }
 
-fn numbers(d: &Doc, n: usize, out: &mut Vec<BigInt>) -> bool uses alloc {
+fn numbers(d: &Doc, n: usize, out: &mut List) -> bool uses alloc {
     if n == NONE || kind(&d,n) != cert_value::ARRAY { return false; }
     let mut c = cert_value::first(&d,n);
     while c != NONE {
-        match number(&d,c) { Some(x) => { lmin_rows::keep(&mut out,x); }, None => { return false; }, }
+        let x = number(&d,c);
+        if x.len() == 0 { return false; }
+        cert_text::push(&mut out,&x);
         c = cert_value::next(&d,c);
     }
     true
 }
 
-fn intervals(d: &Doc, n: usize, out: &mut Vec<Axis>) -> bool uses alloc {
+fn intervals(d: &Doc, n: usize, out: &mut Limits) -> bool uses alloc {
     let min = member(&d,n,b"min");
     let max = member(&d,n,b"max");
     if min == NONE || max == NONE || kind(&d,min) != cert_value::ARRAY || kind(&d,max) != cert_value::ARRAY { return false; }
@@ -85,29 +128,33 @@ fn intervals(d: &Doc, n: usize, out: &mut Vec<Axis>) -> bool uses alloc {
     let mut lo = cert_value::first(&d,min);
     let mut hi = cert_value::first(&d,max);
     while lo != NONE {
-        let mut a = Axis { lo: 0, hi: 0, lower: kind(&d,lo) != cert_value::NULL, upper: kind(&d,hi) != cert_value::NULL };
-        if a.lower { match number(&d,lo) { Some(x) => { a.lo = x; }, None => { return false; }, } }
-        if a.upper { match number(&d,hi) { Some(x) => { a.hi = x; }, None => { return false; }, } }
-        if a.lower && a.upper && a.lo > a.hi { return false; }
-        let room = vec_try_reserve(&mut out,1);
-        assert room;
-        vec_push(&mut out,a);
+        let low = number(&d,lo);
+        let high = number(&d,hi);
+        if low.len() == 0 && kind(&d,lo) != cert_value::NULL || high.len() == 0 && kind(&d,hi) != cert_value::NULL { return false; }
+        if low.len() > 0 && high.len() > 0 && below(&high,&low) { return false; }
+        cert_text::push(&mut out.low,&low);
+        cert_text::push(&mut out.high,&high);
         lo = cert_value::next(&d,lo);
         hi = cert_value::next(&d,hi);
     }
     true
 }
 
-fn inside(bounds: &[Axis], x: &[BigInt]) -> bool {
-    if x.len() != bounds.len() { return false; }
-    for i in 0usize..x.len() { let a = bounds[i]; if !saved::within(&a,x[i]) { return false; } }
+fn inside(bounds: &Limits, x: &List) -> bool uses alloc {
+    if cert_text::entries(&x) != cert_text::entries(&bounds.low) { return false; }
+    for i in 0usize..cert_text::entries(&x) {
+        let low = cert_text::entry(&bounds.low,i);
+        let high = cert_text::entry(&bounds.high,i);
+        let here = cert_text::entry(&x,i);
+        if !between(&low,&high,&here) { return false; }
+    }
     true
 }
 
 fn invalid(problem: &mut Vec<u8>, name: &[u8]) -> bool uses alloc { say(&mut problem,b"invalid `{}`",&name,b"") }
 
 // The members before the rows, in the order in which they are read.
-fn head(d: &Doc, root: usize, s: &mut Saved, bounds: &mut Vec<Axis>, problem: &mut Vec<u8>) -> bool uses alloc {
+fn head(d: &Doc, root: usize, s: &mut Saved, bounds: &mut Limits, problem: &mut Vec<u8>) -> bool uses alloc {
     if kind(&d,root) != cert_value::TABLE { return say(&mut problem,b"not a saved search",b"",b""); }
     let schema = member(&d,root,b"schema");
     if !is_text(&d,schema) || !cert_value::text_is(&d,schema,b"makoto.learn.observations.v1") {
@@ -137,22 +184,24 @@ fn head(d: &Doc, root: usize, s: &mut Saved, bounds: &mut Vec<Axis>, problem: &m
 }
 
 // One row without a look at the earlier ones. `key` identifies its input.
-fn row(d: &Doc, n: usize, s: &Saved, bounds: &[Axis], within: bool, key: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
+fn row(d: &Doc, n: usize, s: &Saved, bounds: &Limits, within: bool, key: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc {
     if kind(&d,n) != cert_value::TABLE { return say(&mut problem,b"expected an object",b"",b""); }
     let other = unknown(&d,n,b"index input value");
     if other.len() > 0 { return say(&mut problem,b"unknown field `{}`",&other,b""); }
-    if number(&d,member(&d,n,b"value")) == None { return say(&mut problem,b"the value needs a plain decimal string",b"",b""); }
+    let value = number(&d,member(&d,n,b"value"));
+    if value.len() == 0 { return say(&mut problem,b"the value needs a plain decimal string",b"",b""); }
     let input = member(&d,n,b"input");
-    let mut x: Vec<BigInt> = vec_new();
+    let mut x = cert_text::list();
     if input != NONE && !numbers(&d,input,&mut x) { return say(&mut problem,b"the input needs plain decimal strings",b"",b""); }
     let index = member(&d,n,b"index");
     let at = lmin_json::unsigned(&d,index);
     if index != NONE && at == None { return say(&mut problem,b"the index needs a nonnegative integer",b"",b""); }
     if s.boxed {
         if input == NONE || index != NONE { return say(&mut problem,b"the row does not match the kind of domain",b"",b""); }
-        if x.len() != bounds.len() {
+        let width = cert_text::entries(&bounds.low);
+        if cert_text::entries(&x) != width {
             let mut count: Vec<u8> = vec_new();
-            cert_text::number(&mut count,bounds.len() as u64);
+            cert_text::number(&mut count,width as u64);
             return say(&mut problem,b"expected {} coordinates",&count,b"");
         }
         if inside(&bounds,&x) != within {
@@ -195,7 +244,7 @@ fn place(problem: &mut Vec<u8>, name: &[u8], i: usize, why: &[u8]) uses alloc {
 
 // Read every row up to the first bad one. A repeated input before it is the
 // reason that the reader would have met first.
-fn rows(d: &Doc, root: usize, s: &Saved, bounds: &[Axis], problem: &mut Vec<u8>) -> bool uses alloc {
+fn rows(d: &Doc, root: usize, s: &Saved, bounds: &Limits, problem: &mut Vec<u8>) -> bool uses alloc {
     let mut keys = cert_text::list();
     let mut found: Vec<u8> = vec_new();
     let mut first = 0usize;
@@ -271,45 +320,55 @@ fn belongs(d: &Doc, root: usize, me: &Identity, problem: &mut Vec<u8>) -> bool u
 
 // Every saved value has to be one that the function can take or return.
 fn typed(b: &Domain, d: &Doc, root: usize, problem: &mut Vec<u8>) -> bool uses alloc {
-    let mut types: Vec<Axis> = vec_new();
-    lmin_rows::ranges(&b,&mut types);
-    let output = b.output;
+    let mut axes: Vec<Axis> = vec_new();
+    lmin_rows::ranges(&b,&mut axes);
+    let types = described(&axes);
+    let returned = b.output;
+    let mut output = limits();
+    bound(&mut output.low,returned.lower,returned.lo);
+    bound(&mut output.high,returned.upper,returned.hi);
     for part in 0usize..2 {
         let list = if part == 0 { member(&d,root,b"observations") } else { member(&d,root,b"outside_domain") };
         let mut c = cert_value::first(&d,list);
         while c != NONE {
-            let mut x: Vec<BigInt> = vec_new();
+            let mut x = cert_text::list();
             let input = member(&d,c,b"input");
             let _read = numbers(&d,input,&mut x);
-            let mut good = input == NONE || b.form == lmin_rows::ENCODED || inside(&types,&x);
-            match number(&d,member(&d,c,b"value")) { Some(y) => { if !saved::within(&output,y) { good = false; } }, None => { good = false; }, }
-            if !good { return say(&mut problem,b"a saved measurement does not fit the function's types",b"",b""); }
+            let value = number(&d,member(&d,c,b"value"));
+            let mut y = cert_text::list();
+            cert_text::push(&mut y,&value);
+            if value.len() == 0 || !inside(&output,&y) || input != NONE && b.form != lmin_rows::ENCODED && !inside(&types,&x) { return say(&mut problem,b"a saved measurement does not fit the function's types",b"",b""); }
             c = cert_value::next(&d,c);
         }
     }
     true
 }
 
-fn fits(b: &Domain, s: &Saved, bounds: &[Axis], problem: &mut Vec<u8>) -> bool uses alloc {
+// A side of the box may be open only where the type has no limit.
+fn fits(b: &Domain, s: &Saved, bounds: &Limits, problem: &mut Vec<u8>) -> bool uses alloc {
     if b.form == lmin_rows::ENCODED || !s.boxed { return true; }
-    let mut types: Vec<Axis> = vec_new();
-    lmin_rows::ranges(&b,&mut types);
-    let mut good = types.len() == bounds.len();
+    let mut axes: Vec<Axis> = vec_new();
+    lmin_rows::ranges(&b,&mut axes);
+    let types = described(&axes);
+    let count = cert_text::entries(&bounds.low);
+    let mut good = axes.len() == count;
     if good {
-        for i in 0usize..bounds.len() {
-            let axis = types[i];
-            let a = bounds[i];
-            if !saved::fits(&axis,&a) { good = false; }
+        for i in 0usize..count {
+            let least = cert_text::entry(&types.low,i);
+            let most = cert_text::entry(&types.high,i);
+            let low = cert_text::entry(&bounds.low,i);
+            let high = cert_text::entry(&bounds.high,i);
+            if low.len() == 0 && least.len() > 0 || high.len() == 0 && most.len() > 0 { good = false; }
+            if low.len() > 0 && !between(&least,&most,&low) || high.len() > 0 && !between(&least,&most,&high) { good = false; }
         }
     }
     if !good { return say(&mut problem,b"the saved domain does not fit the function's types",b"",b""); }
     true
 }
 
-fn consider(s: &mut Saved, y: Option<BigInt>) {
-    let value = match y { Some(x) => x, None => { return; }, };
-    match s.best { Some(low) => { if low <= value { return; } }, None => {}, }
-    s.best = Some(value);
+fn consider(s: &mut Saved, value: &[u8]) uses alloc {
+    if value.len() == 0 || s.best.len() > 0 && !below(&value,&s.best) { return; }
+    cert_text::reset(&mut s.best,&value);
 }
 
 // The same candidates, and the coordinates that belong to each index.
@@ -320,38 +379,45 @@ fn candidates(b: &Domain, all: &[BigInt], me: &Identity, d: &Doc, root: usize, s
     let list = member(&d,root,b"observations");
     let mut c = cert_value::first(&d,list);
     while c != NONE {
-        let mut x: Vec<BigInt> = vec_new();
+        let mut x = cert_text::list();
         let input = member(&d,c,b"input");
         let mut good = input == NONE;
         if b.form == lmin_rows::NUMERIC {
-            good = numbers(&d,input,&mut x) && x.len() == b.width;
+            good = numbers(&d,input,&mut x) && cert_text::entries(&x) == b.width;
             match lmin_json::unsigned(&d,member(&d,c,b"index")) {
                 Some(i) => {
                     if i >= b.count as u64 { good = false; }
-                    if good { for j in 0usize..b.width { if all[(i as usize)*b.width+j] != x[j] { good = false; } } }
+                    if good {
+                        for j in 0usize..b.width {
+                            let wanted = lmin_rows::digits(all[(i as usize)*b.width+j]);
+                            if cert_text::compare_entry(&x,j,&wanted) != 0 { good = false; }
+                        }
+                    }
                 },
                 None => { good = false; },
             }
         }
         if !good { return say(&mut problem,b"a saved input differs from its candidate",b"",b""); }
-        consider(&mut s,number(&d,member(&d,c,b"value")));
+        let value = number(&d,member(&d,c,b"value"));
+        consider(&mut s,&value);
         c = cert_value::next(&d,c);
     }
     true
 }
 
 // New bounds may leave out some saved rows, and may take in others.
-fn divided(b: &Domain, d: &Doc, root: usize, bounds: &[Axis], s: &mut Saved) uses alloc {
-    let mut wanted: Vec<Axis> = vec_new();
-    lmin_rows::limits(&b,&mut wanted);
+fn divided(b: &Domain, d: &Doc, root: usize, bounds: &Limits, s: &mut Saved) uses alloc {
+    let mut axes: Vec<Axis> = vec_new();
+    lmin_rows::limits(&b,&mut axes);
+    let wanted = described(&axes);
     for part in 0usize..2 {
         let list = if part == 0 { member(&d,root,b"observations") } else { member(&d,root,b"outside_domain") };
         let mut c = cert_value::first(&d,list);
         while c != NONE {
-            let mut x: Vec<BigInt> = vec_new();
+            let mut x = cert_text::list();
             let _read = numbers(&d,member(&d,c,b"input"),&mut x);
-            let chosen = if wanted.len() > 0 { inside(&wanted,&x) } else { inside(&bounds,&x) };
-            if chosen { consider(&mut s,number(&d,member(&d,c,b"value"))); }
+            let chosen = if axes.len() > 0 { inside(&wanted,&x) } else { inside(&bounds,&x) };
+            if chosen { let value = number(&d,member(&d,c,b"value")); consider(&mut s,&value); }
             c = cert_value::next(&d,c);
         }
     }
@@ -359,7 +425,7 @@ fn divided(b: &Domain, d: &Doc, root: usize, bounds: &[Axis], s: &mut Saved) use
 
 fn parsed(b: &Domain, all: &[BigInt], me: &Identity, d: &Doc, root: usize, path: &[u8], s: &mut Saved, problem: &mut Vec<u8>) -> bool uses alloc {
     let mut why: Vec<u8> = vec_new();
-    let mut bounds: Vec<Axis> = vec_new();
+    let mut bounds = limits();
     let mut good = head(&d,root,&mut s,&mut bounds,&mut why);
     if good { good = rows(&d,root,&s,&bounds,&mut why); }
     if !good { return say(&mut problem,b"{}: {}",&path,&why); }
@@ -387,8 +453,8 @@ pub fn check(b: &Domain, all: &[BigInt], me: &Identity, path: &[u8], best: &mut 
     let mut words: Vec<u8> = vec_new();
     let root = cert_json::any(&raw,&mut d,&mut words);
     if words.len() > 0 { return say(&mut problem,b"{}: not a saved search ({})",&path,&words); }
-    let mut s = Saved { boxed: false, rows: 0, best: None };
+    let mut s = Saved { boxed: false, rows: 0, best: vec_new() };
     if !parsed(&b,&all,&me,&d,root,&path,&mut s,&mut problem) { return false; }
-    match s.best { Some(y) => { lmin_rows::keep(&mut best,y); }, None => {}, }
+    match saved::decimal(&s.best) { Some(y) => { lmin_rows::keep(&mut best,y); }, None => {}, }
     true
 }

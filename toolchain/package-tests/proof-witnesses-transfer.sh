@@ -31,3 +31,5 @@ object=$(find second/target/release/transfer.evidence/ -type f | LC_ALL=C sort |
 chmod u+w "$object"
 printf 'corrupt bundled witness' > "$object"
 verify
+# Its name is a digest over the replay base, and so over the build of the tool.
+once "$log/$step.out" "$(basename "$object")" 'the changed object'

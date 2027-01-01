@@ -361,6 +361,3 @@ impl Rules {
         )
     }
 }
-
-#[cfg(test)]
-mod tests;

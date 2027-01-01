@@ -320,12 +320,24 @@ open for reason `inconclusive` (and 1 as soon as one is open for another reason)
 
 ## Tests
 
-`RUSTC_WRAPPER= CARGO_TARGET_DIR=target/K cargo test -p kamotsu -p makotoc -p harae --offline`
-(12 minutes on a 16-core host with a warm evidence cache, 28 minutes after a toolchain change
-empties it; 42 tests). A test that needs the pinned Lean, the Xcode tools of the recipe,
-Homebrew OpenSSL 3 or a static blst archive is ignored by default with that requirement as
-its reason; `-- --include-ignored` runs it, and it fails on a host without the prerequisite
-(D-83). No test returns early because a prerequisite is missing.
+The checks of this tree are in Makoto and shell. They take the compiler that
+`sh toolchain/bootstrap.sh --snapshot` builds.
+
+```sh
+seed=target/toolchain/makoto-seed
+sh toolchain/package-tests/check.sh "$seed"
+sh toolchain/commands/check.sh "$seed"
+sh toolchain/check-tools.sh "$seed" nativeproof prove release cgen lint compat
+```
+
+A part that the host cannot run says `SKIPPED` with the reason and does not count as passed.
+
+The items below describe the Rust tests of `kamotsu`, `makotoc` and `harae` that came before
+these checks. A run of the 42 tests took 12 minutes on a 16-core host with a warm evidence
+cache and 28 minutes after a toolchain change had emptied it. A test that needed the pinned
+Lean, the Xcode tools of the recipe, Homebrew OpenSSL 3 or a static blst archive was ignored
+by default with that requirement as its reason. When it was included, it failed on a host
+without the prerequisite (D-83). No test returned early because a prerequisite was missing.
 
 - `src/**` unit tests: identity inputs, package loading on one snapshot (and its refusals),
   atomic publication, verify step 1 and outcome codes, harness generation and rendering.
@@ -441,7 +453,7 @@ regenerated and a stale lock never counts as the refusal.
 
 None that blocks `examples/transfer`. Observations recorded for the owners:
 
-- (saniwa, provisioning) The first run of `cargo test -p saniwa` failed in 4 base tests with
+- (saniwa, provisioning) The first run of the Rust tests of `saniwa` failed in 4 base tests with
   `W0002 pinned library generation failed for Makoto/Proof/Auto.lean`: the test binary had
   been compiled while `formal/lean/Makoto/Proof/Auto.lean` was being edited by another
   engineer, and the embedded copy did not compile. A rerun after the edit passed. Not a

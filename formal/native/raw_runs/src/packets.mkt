@@ -46,16 +46,16 @@ use std::json_value::unsigned;
 use std::sha256::hex;
 
 // A report has two parts. `report` is what the proofs and the comparisons
-// gave for the programs, and its compact text has one of these digests.
-// `production` measures the observer that ran, which may change while the
-// programs and their results stay the same.
+// gave for the generated files. It has their digests, and its compact text has
+// one of these. `production` records the sources of the generator that ran.
+// They may change while the files and the results stay the same.
 fn pinned(report: &[u8], name: &[u8]) -> bool uses alloc {
     let hash = hex(&report);
     if equal(&name,b"control") { return equal(&hash,b"f14116ba165dfcec0d80944e2c91c4c5a73a26912dfe3f4fac605c83605565ee"); }
     if equal(&name,b"data") { return equal(&hash,b"99bc86db6e2fe728e90a66708b3d4e0b020a2b4170fe15059e13af6e18681424"); }
     if equal(&name,b"full") { return equal(&hash,b"30332a0377ef4dbe8732e612a0cc91566b24f559ee8127219c52fa7b140161b7"); }
     if equal(&name,b"static") { return equal(&hash,b"56e2fcdf1edfd3093d3cbaed590e7afbb85b981599bb53027cb5c01ee1bd1146"); }
-    if equal(&name,b"goals") { return equal(&hash,b"PIN-GOALS"); }
+    if equal(&name,b"goals") { return equal(&hash,b"795775f47d5b30c660da5e38f6c5508904cbd4379890c43db2d513e801786b2d"); }
     if equal(&name,b"values") { return equal(&hash,b"PIN-VALUES"); }
     if equal(&name,b"loans") { return equal(&hash,b"PIN-LOANS"); }
     if equal(&name,b"slices") { return equal(&hash,b"PIN-SLICES"); }
@@ -75,17 +75,107 @@ fn assembled(report: &[u8], production: &[u8]) -> Option<Vec<u8>> uses alloc {
     concat(&pretty,b"\n")
 }
 
-// Keep a new report, or compare the archived one. Its digest is the one of
-// `report`.
-fn settled(folder: &[u8], root: &[u8], name: &[u8], report: &[u8], fresh: bool) -> Option<()> uses alloc,fs {
-    if !pinned(&report,&name) { return None; }
-    let measured = if equal(&name,b"goals") { goal_production(&root)? }
-                   else if is_family(&name) { call_production(&root)? }
-                   else { production(&root)? };
-    let text = assembled(&report,&measured)?;
-    if fresh { return store(&folder,b"report.json",&text); }
+// The sources of the generator of one kind.
+fn sources_of(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if equal(&name,b"goals") { return goal_production(&root); }
+    if is_family(&name) { return call_production(&root); }
+    production(&root)
+}
+
+// The sources that an archived report recorded, each with a SHA-256.
+fn recorded(saved: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&saved)?;
+    let listed = token(&doc,b"production")?;
+    let entries = member_offsets(&listed,0)?;
+    if entries.len() == 0 { return None; }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let hash = string(&listed,entries[i].value)?;
+        if hash.len() != 64 { return None; }
+        for j in 0usize..hash.len() {
+            if j >= hash.len() { return None; }
+            let c = hash[j];
+            let digit = c >= 48u8 && c <= 57u8;
+            let letter = c >= 97u8 && c <= 102u8;
+            if !digit && !letter { return None; }
+        }
+    }
+    Some(listed)
+}
+
+// Name each file that differs between two records. False without one.
+fn differing(before: &[u8], now: &[u8], out: &mut Writer) -> Option<bool> uses alloc {
+    let mut found = false;
+    let earlier = member_offsets(&before,0)?;
+    for i in 0usize..earlier.len() {
+        if i >= earlier.len() { return None; }
+        let file = string(&before,earlier[i].key)?;
+        let first = token(&before,&file)?;
+        let state = match token(&now,&file) {
+            Some(second) => if equal(&first,&second) { 0u8 } else { 1u8 },
+            None => 2u8,
+        };
+        if state != 0u8 {
+            found = true;
+            put(&mut out,&file);
+            if state == 1u8 { put(&mut out,b" has changed.\n"); } else { put(&mut out,b" is gone.\n"); }
+        }
+    }
+    let present = member_offsets(&now,0)?;
+    for i in 0usize..present.len() {
+        if i >= present.len() { return None; }
+        let file = string(&now,present[i].key)?;
+        let known = match token(&before,&file) { Some(_) => true, None => false, };
+        if !known {
+            found = true;
+            put(&mut out,&file);
+            put(&mut out,b" is new.\n");
+        }
+    }
+    Some(found)
+}
+
+// The files of the generator that differ from the recorded ones, and how to
+// compare what it writes now. Empty when none differs.
+fn since(before: &[u8], root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let now = sources_of(&root,&name)?;
+    let mut out = writer();
+    let differs = differing(&before,&now,&mut out)?;
+    if differs {
+        put(&mut out,b"The generator of this record differs in these files. To compare what it writes now:\n  sh formal/native/raw_runs/run.sh ");
+        if is_family(&name) { put(&mut out,b"calls --family "); }
+        put(&mut out,&name);
+        put(&mut out,b" --generated NEW\n");
+    }
+    finish(out)
+}
+
+pub fn sources_since(folder: &[u8], root: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 || root.len() == 0 { return None; }
+    let observed = equal(&name,b"control") || equal(&name,b"data") || equal(&name,b"full") || equal(&name,b"static");
+    if !observed && !equal(&name,b"goals") && !is_family(&name) { return None; }
     let saved = load(&folder,b"report.json")?;
-    if equal(&saved,&text) { Some(()) } else { None }
+    let before = recorded(&saved)?;
+    since(&before,&root,&name)
+}
+
+// Keep a new report, or compare the archived one. Its digest is the one of
+// `report`. A change of the generator since then is only a notice, and it goes
+// to standard error: the archive says nothing about the present generator.
+fn settled(folder: &[u8], root: &[u8], name: &[u8], report: &[u8], fresh: bool) -> Option<()> uses alloc,fs,io {
+    if !pinned(&report,&name) { return None; }
+    if fresh {
+        let measured = sources_of(&root,&name)?;
+        let made = assembled(&report,&measured)?;
+        return store(&folder,b"report.json",&made);
+    }
+    let saved = load(&folder,b"report.json")?;
+    let before = recorded(&saved)?;
+    let text = assembled(&report,&before)?;
+    if !equal(&saved,&text) { return None; }
+    let notice = since(&before,&root,&name)?;
+    if notice.len() > 0 { eprint_bytes(&notice); }
+    Some(())
 }
 
 // The report of an archive, or nothing for a new run.
@@ -171,7 +261,7 @@ fn report(folder: &[u8], source: &[u8], prior: &[u8], saved: &[u8]) -> Option<Ve
     object(&fields)
 }
 
-fn authenticate(folder: &[u8], root: &[u8], assets: &[u8], prior: &[u8], fresh: bool) -> Option<Vec<u8>> uses fs,alloc {
+fn authenticate(folder: &[u8], root: &[u8], assets: &[u8], prior: &[u8], fresh: bool) -> Option<Vec<u8>> uses fs,alloc,io {
     let data = prior.len() > 0;
     let source = inputs(&root,&assets,data)?;
     let saved = earlier_report(&folder,fresh)?;
@@ -393,12 +483,13 @@ fn goal_report(folder: &[u8], assets: &[u8], production: &[u8], source: &[u8], s
     let listed = strings(&schedule)?;
     let variants = array_offsets(&listed,0)?;
     // Every module of the generator was changed once.
-    let measured = strings(&production)?;
-    let entries = array_offsets(&measured,0)?;
+    let entries = member_offsets(&production,0)?;
     let mut generator = 0usize;
-    for i in 0usize..entries.len() {
+    for i in 0usize..entries.len()
+        invariant generator <= i
+    {
         if i >= entries.len() { return None; }
-        let name = string(&measured,entries[i])?;
+        let name = string(&production,entries[i].key)?;
         if starts_with(&name,b"toolchain/obligations/") { generator += 1; }
     }
     if proofs.len() != expected.len() || comparisons.len() != variants.len() || refusals.len() != generator {
@@ -429,8 +520,11 @@ pub fn goal_check(folder: &[u8], root: &[u8], assets: &[u8], fresh: bool) -> Opt
     let mut out = writer();
     let source = goal_inputs(&root,&assets)?;
     let saved = earlier_report(&folder,fresh)?;
-    let modules = load(&root,b"formal/native/raw_runs/goal_changes/modules.txt")?;
-    let doc = goal_report(&folder,&assets,&modules,&source,&saved,&mut out)?;
+    let sources = if fresh { goal_production(&root)? } else {
+        let text = load(&folder,b"report.json")?;
+        recorded(&text)?
+    };
+    let doc = goal_report(&folder,&assets,&sources,&source,&saved,&mut out)?;
     settled(&folder,&root,b"goals",&doc,fresh)?;
     ending(&mut out,&doc,fresh);
     finish(out)

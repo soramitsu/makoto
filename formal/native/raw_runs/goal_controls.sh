@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compare the obligations of each changed generator with the original Lean
 # program. Then change every generator module in a private copy: the report
-# binds their bytes, so the measurement has to differ.
+# records their digests, so the measurement has to differ.
 set -eu
 root=$1 assets=$2 bin=$3 work=$4
 export LEAN_NUM_THREADS=1 LEAN_PATH="$work/lean"
@@ -30,13 +30,13 @@ while read -r module; do
     printf '\n' >>"$copy/$module.mkt"
     "$bin" "$copy" goal-production </dev/null >modified
     if cmp -s baseline modified; then
-        echo "The report does not bind $module" >&2
+        echo "The measurement misses a change of $module" >&2
         exit 1
     else
         test "$?" = 1
     fi
     cp "$root/$module.mkt" "$copy/$module.mkt"
     unchanged
-    echo "Report check refused changed $module" >>stale.log
+    echo "The measurement notices a change of $module" >>stale.log
 done <modules
 cat compared.log stale.log

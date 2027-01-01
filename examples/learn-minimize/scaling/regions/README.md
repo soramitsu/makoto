@@ -36,7 +36,7 @@ The new search gives larger boxes the same view of each axis.
 
 ## What changed
 
-The [region search](../../../../crates/makoto-learn/src/minimize/regions.rs)
+The [region search](../../../../toolchain/learn/regions.mkt)
 handles 2–287 movable axes. It keeps the block fit for descending and
 adds three moves. [How the search works](../../../../docs/learn-minimize.md#how-the-search-works)
 gives the details.
@@ -376,8 +376,9 @@ run `sh overhead.sh --previous regions/previous.mkt --check-inputs --movable 288
 The [callback adapter](../coco/solver.mkt) records the costs. The
 [comparison](../check_inputs.mkt) checks each proposal in order. Omit
 `--solver-only` from the reproduction command for the full study with the
-package readers and COCO. Earlier historical studies still apply
-[`previous.patch`](previous.patch) to the original sources.
+package readers and COCO. The earlier studies used a reverse patch[^source-regions-previous]
+to reconstruct the previous solver. Current comparisons select the
+[Makoto policy](previous.mkt) directly.
 
 ### Historical source identities
 
@@ -394,3 +395,5 @@ hash `ce628505b7e86e9b7ad8e92a5f60e34fa47f8c8fe2279363c8b11ecb6b68aa98`.
 It chose the opening points with `if let` match guards, which Rust 1.94
 does not accept. Both texts measure the same points. The previous solver
 used those guards too. The Makoto comparison uses neither text as a build input.
+
+[^source-regions-previous]: `git show 955093ddf:examples/learn-minimize/scaling/regions/previous.patch`

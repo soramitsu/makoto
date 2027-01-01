@@ -1,0 +1,137 @@
+// Recompute the large results from the definitions of the teachers, outside
+// the fitter, its decimal printer, the interpreter and the command driver.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::text_is;
+use lex_inputs_test::decimal;
+use std::bytes::equal;
+
+fn number(d: &Doc, row: usize, path: &[u8]) -> i64 {
+    let i = at(&d,row,&path);
+    if i == NONE || kind(&d,i) != cert_value::INTEGER { return -1; }
+    cert_value::value(&d,i)
+}
+
+fn exact(d: &Doc, row: usize) -> bool {
+    if row == NONE || number(&d,row,b"inputs") <= 0 { return false; }
+    number(&d,row,b"inputs") == number(&d,row,b"exact") && text_is(&d,find(&d,row,b"max_error"),b"0")
+        && text_is(&d,find(&d,row,b"total_error"),b"0")
+}
+
+fn proved(d: &Doc, r: usize) -> bool {
+    let f = find(&d,r,b"formally_established");
+    if f == NONE || number(&d,f,b"obligations") <= 0 { return false; }
+    let left = find(&d,f,b"open");
+    left != NONE && kind(&d,left) == cert_value::ARRAY && cert_value::size(&d,left) == 0
+        && number(&d,f,b"proved") == number(&d,f,b"obligations") && cert_value::is_true(&d,find(&d,f,b"complete"))
+}
+
+fn matches(d: &Doc, row: usize, path: &[u8], n: BigInt) -> bool uses alloc {
+    let expected = decimal(n);
+    text_is(&d,at(&d,row,&path),&expected)
+}
+
+fn slope() -> BigInt { (1BigInt << 900)+17 }
+fn intercept() -> BigInt { 3-(1BigInt << 4096) }
+fn center() -> BigInt { (1BigInt << 200)+17 }
+fn cut() -> BigInt { (1BigInt << 500)+98765 }
+
+fn row(d: &Doc, rows: usize, i: usize, x: BigInt, y: BigInt) -> bool uses alloc {
+    let a = cert_value::nth(&d,rows,i);
+    let value = decimal(y);
+    a != NONE && matches(&d,a,b"input.0",x) && text_is(&d,at(&d,a,b"original.0"),&value)
+        && text_is(&d,at(&d,a,b"learned.0"),&value) && text_is(&d,at(&d,a,b"signed_error.0"),b"0")
+}
+
+fn affine(d: &Doc, r: usize, rows: usize, single: usize) -> bool uses alloc {
+    let k = slope();
+    let b = intercept();
+    let trial = at(&d,r,b"models.0.formula");
+    let exhaustive = at(&d,r,b"empirical.exhaustive");
+    if trial == NONE || !matches(&d,trial,b"terms.0.coefficient",k) || !matches(&d,trial,b"constant",b)
+        || !text_is(&d,find(&d,trial,b"divisor"),b"1") || !text_is(&d,find(&d,r,b"as"),b"cost::calculate_learned")
+        || !text_is(&d,find(&d,r,b"max_error"),b"0") || !text_is(&d,at(&d,r,b"formally_established.error_bound"),b"0")
+        || !exact(&d,at(&d,r,b"empirical.training")) || number(&d,r,b"empirical.holdout.inputs") != 64
+        || exhaustive == NONE || kind(&d,exhaustive) != cert_value::BOOL || cert_value::is_true(&d,exhaustive)
+        || cert_value::size(&d,rows) != 4 { return false; }
+    let inputs: [BigInt;4] = [(1BigInt << 16384)+5,-(1BigInt << 9000),-1,0];
+    for i in 0usize..4 {
+        let x = inputs[i];
+        if !row(&d,rows,i,x,k*x+b) { return false; }
+    }
+    matches(&d,single,b"rows.0.output.0",k*(1BigInt << 200)+b)
+}
+
+fn private_fit(d: &Doc, r: usize, rows: usize, minimum: usize) -> bool uses alloc {
+    let bound = at(&d,r,b"formally_established.error_bound");
+    if bound == NONE || kind(&d,bound) != cert_value::NULL || !text_is(&d,at(&d,r,b"formally_established.error_bound_status"),
+        b"not established, the original function has no postcondition") || cert_value::size(&d,rows) != 3
+        || !matches(&d,minimum,b"best.input.0",center()) { return false; }
+    let inputs: [BigInt;3] = [(1BigInt << 4096)+1,-(1BigInt << 1000),center()];
+    for i in 0usize..3 {
+        let x = inputs[i];
+        let delta = x-center();
+        if !row(&d,rows,i,x,delta*delta-(1BigInt << 300)-5) { return false; }
+    }
+    true
+}
+
+fn piecewise(d: &Doc, r: usize, rows: usize, jump: bool) -> bool uses alloc {
+    let edge = cut();
+    let extra = 1BigInt << 80;
+    if !text_is(&d,at(&d,r,b"models.0.family"),b"piecewise") || cert_value::size(&d,rows) != 5 { return false; }
+    if jump && (!matches(&d,r,b"models.0.formula.cut.limit",edge)
+        || !matches(&d,r,b"models.0.formula.cut.largest_below",edge-1)) { return false; }
+    for i in 0usize..5 {
+        let x = edge+(i as BigInt)-2;
+        let y = if jump { if x < edge { x*2 } else { x*2+extra } }
+                else { if x < edge { edge-x+extra } else { x-edge+extra } };
+        if !row(&d,rows,i,x,y) { return false; }
+    }
+    true
+}
+
+fn report(d: &mut Doc, index: usize) -> Option<usize> uses alloc,env,fs {
+    let lines = std::file_args::read_argument(index,16777216)?;
+    let msg = ltrain_messages::message(&mut d,&lines,b"learn");
+    if msg == NONE { return None; }
+    let value = find(&d,msg,b"report");
+    if value == NONE { return None; }
+    Some(value)
+}
+
+fn check() -> Option<bool> uses alloc,env,fs {
+    let name = std::file_args::path_argument(1)?;
+    let mut d = cert_value::new();
+    let r = report(&mut d,2)?;
+    let saved = std::file_args::read_argument(3,16777216)?;
+    let mut problem: Vec<u8> = vec_new();
+    let info = cert_json::any(&saved,&mut d,&mut problem);
+    if info == NONE || !cert_value::same(&d,r,&d,info)
+        || !text_is(&d,find(&d,r,b"schema"),b"makoto.learn.exact.v1") { return None; }
+    let holdout = at(&d,r,b"empirical.holdout");
+    if equal(&name,b"residue") {
+        return Some(cert_value::is_true(&d,at(&d,r,b"empirical.exhaustive")) && holdout != NONE
+            && kind(&d,holdout) == cert_value::NULL && number(&d,r,b"empirical.training.inputs") == 21
+            && exact(&d,at(&d,r,b"empirical.training")));
+    }
+    if !exact(&d,holdout) || !proved(&d,r) { return Some(false); }
+    if equal(&name,b"half") { return Some(number(&d,r,b"empirical.precondition_skips") > 0); }
+    if equal(&name,b"limited") { return Some(true); }
+    let compared = report(&mut d,4)?;
+    let rows = find(&d,compared,b"rows");
+    if !text_is(&d,find(&d,compared,b"schema"),b"makoto.learn.evaluate.v1") || rows == NONE
+        || kind(&d,rows) != cert_value::ARRAY || !exact(&d,find(&d,compared,b"comparison")) { return Some(false); }
+    if equal(&name,b"distance") || equal(&name,b"jump") { return Some(piecewise(&d,r,rows,equal(&name,b"jump"))); }
+    let last = report(&mut d,5)?;
+    if equal(&name,b"private") { return Some(private_fit(&d,r,rows,last)); }
+    Some(equal(&name,b"affine") && affine(&d,r,rows,last))
+}
+
+fn main() -> u8 uses alloc,env,fs {
+    if check() == Some(true) { return 0; }
+    1
+}

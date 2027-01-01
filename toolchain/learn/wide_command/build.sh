@@ -271,6 +271,10 @@ END
 linked="$linked $here/lwide_program"
 for name in texts model report validate fit; do linked="$linked $here/lwide_$name"; done
 
+if [ -n "${MAKOTO_TOOL_SOURCES:-}" ]; then
+    # shellcheck disable=SC2086
+    printf '%s\n' $origins "$here/build.sh" >> "$MAKOTO_TOOL_SOURCES"
+fi
 if [ "$1" = --modules ]; then printf '%s\n' $linked; exit 0; fi
 
 needed=
@@ -299,10 +303,6 @@ add learn/numeric_command lnum_ shape
 add learn/structured_command lstr_ body model
 standard='bytes byte_index byte_writer binary64 decimal float_shortest little_endian hex json json_object json_string json_text json_value
     makoto_digest file_args file_buffer file_snapshot path fs directory sha256 unicode utf8'
-if [ -n "${MAKOTO_TOOL_SOURCES:-}" ]; then
-    # shellcheck disable=SC2086
-    printf '%s\n' $origins "$here/build.sh" >> "$MAKOTO_TOOL_SOURCES"
-fi
 # The paths have no blanks.
 # shellcheck disable=SC2086
 sh toolchain/build-tool.sh "$compiler" "$here/lwide_main.mkt" "$program" --host --std "$standard" -- $needed $linked

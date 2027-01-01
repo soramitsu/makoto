@@ -147,38 +147,3 @@ pub(super) fn decide(
         }),
     ))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn independent_process_thresholds() {
-        assert!(!significant(11, 95));
-        assert!(significant(12, 95));
-        assert!(!significant(13, 99));
-        assert!(significant(14, 99));
-    }
-
-    #[test]
-    fn expand_only_admitted_parents_and_bound_unique_work() {
-        let options = SearchOptions {
-            budget: 6,
-            confidence: 95,
-            tune_compiler: false,
-        };
-        let original = "{ 0 }";
-        let seeds = (1..=8).map(|n| ("test", format!("{{ {n} }}"))).collect();
-        let mut q = Search::new(options, seeds, original);
-        assert!(q.next().is_empty());
-        q.admit(0, original, 1.);
-        let first = q.next();
-        assert_eq!(first.len(), 4);
-        assert!(first.iter().all(|(parent, _)| *parent == 0));
-        q.admit(2, "{ if b { return 1; } return 0; }", 2.);
-        let second = q.next();
-        assert_eq!(second.len(), 2);
-        assert!(second.iter().all(|(parent, _)| matches!(parent, 0 | 2)));
-        assert!(q.next().is_empty());
-    }
-}

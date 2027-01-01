@@ -8,9 +8,13 @@
 //   attempt(t, b, jobs, store, again)  one Result for each job, in order
 //   attempt_all(t, b, jobs, store, again, processes)
 //                                      the same in several processes
-//   worker()                           what such a process does. The main
+//   worker(carried)                    what such a process does. The main
 //                                      function calls it for the argument
-//                                      WORKER.
+//                                      WORKER. It uses the toolchain that
+//                                      its parent measured, and compares
+//                                      the files without reading them.
+//   several(goals, processes)          whether attempt_all may start such
+//                                      processes
 //   declaration_at(text, line)         the declaration of a generated line
 //
 // `store` is a directory, or empty for none. `again` replays a new object
@@ -273,8 +277,9 @@ fn piece(jobs: &Jobs, from: usize, to: usize) -> Jobs uses alloc {
     out
 }
 
-fn request(b: &Base, jobs: &Jobs, store: &[u8], again: bool, queue: &[u8], width: usize) -> Vec<u8> uses alloc {
+fn request(t: &Toolchain, b: &Base, jobs: &Jobs, store: &[u8], again: bool, queue: &[u8], width: usize) -> Vec<u8> uses alloc {
     let mut out: Vec<u8> = vec_new();
+    field(&mut out,&t.record);
     field(&mut out,&b.directory);
     field(&mut out,&b.manifest);
     field(&mut out,&jobs.library);
@@ -317,9 +322,10 @@ fn claimed(queue: &[u8], group: usize) -> bool uses alloc,fs {
     os_unlink(&path,path.len()) == 0
 }
 
-pub fn worker(t: &Toolchain) -> bool uses alloc,env,fs,io,time {
+pub fn worker(carried: &Object) -> bool uses alloc,env,fs,io,time {
     let all = ln_measure::input();
     let mut f = Fields { good: true, at: 0 };
+    let record = taken(&all,&mut f);
     let directory = taken(&all,&mut f);
     let manifest = taken(&all,&mut f);
     let library = taken(&all,&mut f);
@@ -337,6 +343,10 @@ pub fn worker(t: &Toolchain) -> bool uses alloc,env,fs,io,time {
         cert_text::push(&mut jobs.scripts,&script);
     }
     if !f.good || f.at != all.len() || width == 0 { return false; }
+    // Its goals stay open when something changed since. The parent says so.
+    let mut why = diag::diagnostics();
+    let t = ln_toolchain::handed(&carried,&record,&mut why);
+    if !t.good { return false; }
     let b = ln_base::handed(&t,&directory,&manifest);
     if !b.good { return false; }
     let again = is(&word,b"1");
@@ -444,11 +454,11 @@ fn queued(queue: &[u8], groups: usize) -> bool uses alloc,fs {
     true
 }
 
-fn spread(b: &Base, jobs: &Jobs, store: &[u8], again: bool, processes: usize, width: usize, sizes: &[usize], queue: &[u8]) -> Results uses alloc,env,fs,time {
+fn spread(t: &Toolchain, b: &Base, jobs: &Jobs, store: &[u8], again: bool, processes: usize, width: usize, sizes: &[usize], queue: &[u8]) -> Results uses alloc,env,fs,time {
     let mut done = results();
     let mut places: Vec<usize> = vec_new();
     for g in 0usize..sizes.len() { cert_text::cell(&mut places,0); }
-    let words = request(&b,&jobs,&store,again,&queue,width);
+    let words = request(&t,&b,&jobs,&store,again,&queue,width);
     let mut path = [0u8;4096];
     let size = host_calls::sys_program(&mut path);
     // 0 stands for a program or a file that is not there.
@@ -493,6 +503,8 @@ pub fn width_of(all: usize, processes: usize) -> usize {
     width
 }
 
+pub fn several(goals: usize, processes: usize) -> bool { goals > 1 && processes > 1 }
+
 pub fn attempt_all(t: &Toolchain, b: &Base, jobs: &Jobs, store: &[u8], again: bool, processes: usize) -> Results uses alloc,env,fs,time {
     let all = cert_text::entries(&jobs.ids);
     let width = width_of(all,processes);
@@ -503,7 +515,7 @@ pub fn attempt_all(t: &Toolchain, b: &Base, jobs: &Jobs, store: &[u8], again: bo
         cert_text::cell(&mut sizes,to-at);
         at = to;
     }
-    if processes < 2 || sizes.len() < 2 {
+    if !several(all,processes) || sizes.len() < 2 {
         let mut out = results();
         let mut from = 0usize;
         for g in 0usize..sizes.len() {
@@ -524,7 +536,7 @@ pub fn attempt_all(t: &Toolchain, b: &Base, jobs: &Jobs, store: &[u8], again: bo
         for i in 0usize..all { unanswered(&mut out); }
         return out;
     }
-    let out = spread(&b,&jobs,&store,again,workers,width,&sizes,&queue);
+    let out = spread(&t,&b,&jobs,&store,again,workers,width,&sizes,&queue);
     ln_process::remove(&queue);
     out
 }

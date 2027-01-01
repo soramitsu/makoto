@@ -80,16 +80,18 @@ pub fn build(r: &mut Reporter, root: &[u8], f: &Flags, o: &cmd_plan::Options, wo
 
 // The first word chooses a proof mode or an inspection. After another first
 // word, `--evaluate` decides wherever it stands, then `--minimize`, then
-// `--examples`. Teacher training follows those modes.
+// `--examples`. Teacher training follows those modes. lmin_options::wanted
+// knows this order.
 fn learn(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses alloc,env,fs,io,time {
+    if lmin_options::wanted(&f.rest) { return lmin_command::run(&mut r,&root,&f,&carried); }
     let count = cert_text::entries(&f.rest);
     let mut labeled = false;
-    let mut training = false;
-    let mut minimize = false;
     for i in 0usize..count {
         let word = cert_text::entry(&f.rest,i);
         if i == 0 {
-            if is(&word,b"--inspect") { break; }
+            if is(&word,b"--inspect") {
+                return learn_command::run(&mut r,&f.rest,cmd_flags::has(&f,b"expected_review"));
+            }
             if is(&word,b"--compare") { return lcmp_command::run(&mut r,&root,&f,lcmp_options::COMPARE,&carried); }
             if is(&word,b"--synthesize") { return lcmp_command::run(&mut r,&root,&f,lref_output::SYNTHESIZE,&carried); }
             if is(&word,b"--superoptimize") { return lcmp_command::run(&mut r,&root,&f,lref_output::SUPEROPTIMIZE,&carried); }
@@ -98,11 +100,10 @@ fn learn(r: &mut Reporter, root: &[u8], f: &Flags, carried: &Object) -> i32 uses
         }
         if is(&word,b"--evaluate") { return leval_command::run(&mut r,&root,&f,&carried); }
         if is(&word,b"--examples") { labeled = true; }
-        if is(&word,b"--keys") || is(&word,b"--item") || is(&word,b"--warm-start") { training = true; }
-        if is(&word,b"--minimize") { minimize = true; }
     }
-    if (training || labeled) && !minimize { return ltrain_dispatch::run(&mut r,&root,&f,&carried,labeled); }
-    learn_command::run(&mut r,&f.rest,cmd_flags::has(&f,b"expected_review"))
+    // Even an empty or incomplete training request belongs to the option
+    // parser. It diagnoses the first incorrect flag before opening a package.
+    ltrain_dispatch::run(&mut r,&root,&f,&carried,labeled)
 }
 
 pub fn run(r: &mut Reporter, root: &[u8], command: &[u8], f: &Flags) -> i32 uses alloc,env,fs,io,time {

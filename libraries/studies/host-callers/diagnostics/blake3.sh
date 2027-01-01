@@ -2,17 +2,17 @@
 # Compare BLAKE3 streams with the archived output prefixes and check their proofs.
 #   blake3.sh EXPORT [--seed SEED | --vectors FILE] [--steps TOOLS]
 #             [--controls KAMOTSU PROOFS]
-# EXPORT contains the package blake3 of a client or peer export. The original
-# module is compiled by toolchain/maintainer/vectors.sh --blake3-stream, for
-# which BIN names the toolchain directory. --seed also generates the vectors
-# again with the independent reference, and --vectors compares an earlier
-# output of it. --steps runs the module in the reference interpreter, in which
-# every contract check must be decided, and prints the steps and the checks held.
-# TOOLS is made by ../../core.sh TOOLS makotoc blake3-steps. --controls needs
-# an export with --original. It measures the proofs of a program that only
-# imports the module. Exactly the twelve known assertions on wide inputs may be
-# open, and each edit of controls/blake3.tsv must reopen its goals. PROOFS is
-# the program of ../../proofs.sh.
+# EXPORT contains the package blake3 of a client or peer export made with
+# --original. Any other source of the module is refused. It is compiled by
+# toolchain/maintainer/vectors.sh --blake3-stream, for which BIN names the
+# toolchain directory. --seed also generates the vectors again with the
+# independent reference, and --vectors compares an earlier output of it.
+# --steps runs the module in the reference interpreter, in which every contract
+# check must be decided, and prints the steps and the checks held. TOOLS is
+# made by ../../core.sh TOOLS makotoc blake3-steps. --controls measures the
+# proofs of a program that only imports the module. Exactly the twelve known
+# assertions on wide inputs may be open, and each edit of controls/blake3.tsv
+# must reopen its goals. PROOFS is the program of ../../proofs.sh.
 set -eu
 export LC_ALL=C
 usage() {

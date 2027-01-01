@@ -17,6 +17,8 @@ must test -f "$first"
 dd if=/dev/zero of="$first" bs=1 count=1 seek=134217728 2> /dev/null
 must test "$(wc -c < "$first")" -eq 134217729
 verify transfer
+# Its name is a digest over what the tool made.
+once "$log/$step.out" "$(basename "$first")" 'the object that is too large'
 
 # The evidence of an overflow goal for the postcondition of another goal, with
 # the envelope of the postcondition, so that only the kernel can refuse it,

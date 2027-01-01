@@ -1,0 +1,297 @@
+// Run in the directory of one successful command-check.sh case. The saved
+// report is read independently of the learner and the emitter. JSON numbers
+// and strings must stay distinct even when both print as the same digits.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::nth;
+use cert_value::size;
+use cert_value::text_is;
+use ltrain_timings::array;
+use ltrain_timings::integer;
+use std::bytes::equal;
+
+fn file(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,16777216) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn member(d: &Doc, root: usize, path: &[u8], expected: &[u8]) -> bool {
+    text_is(&d,at(&d,root,&path),&expected)
+}
+
+// Expected command and published target, including the explicit --as.
+fn identity(d: &Doc, root: usize, name: &[u8]) -> bool uses alloc {
+    let mut item = cert_text::copy(b"x::y");
+    if equal(&name,b"wide-trim64") { cert_text::reset(&mut item,b"wide::trim64"); }
+    if equal(&name,b"wide-trim128") { cert_text::reset(&mut item,b"wide::trim128"); }
+    if equal(&name,b"wide-signed") || equal(&name,b"wide-generated") || equal(&name,b"wide-adjacent") {
+        cert_text::reset(&mut item,b"wide::trim_signed");
+    }
+    if equal(&name,b"wide-unsigned") || equal(&name,b"wide-bounds") { cert_text::reset(&mut item,b"wide::trim_unsigned"); }
+    if equal(&name,b"wide-half") { cert_text::reset(&mut item,b"wide::half"); }
+    let mut target = cert_text::fill(b"{}_learned",&item,b"",b"");
+    if equal(&name,b"bounded") { cert_text::reset(&mut target,b"x::fast"); }
+    member(&d,root,b"schema",b"makoto.learn.v1") && member(&d,root,b"item",&item)
+        && member(&d,root,b"as",&target) && member(&d,root,b"generated_target.contract",b"teacher")
+        && integer(&d,root,b"proof.assumptions") == 0 && integer(&d,root,b"proof.obligations") > 0
+        && member(&d,root,b"optimize",b"time-to-target") && member(&d,root,b"model.family",b"warm-start")
+        && member(&d,root,b"model.target",b"target")
+}
+
+fn published(d: &Doc, root: usize, path: &[u8], dest: &[u8]) -> Option<()> uses alloc,fs {
+    let lines = file(&path)?;
+    let mut messages = cert_value::new();
+    let event = ltrain_messages::message(&mut messages,&lines,b"learn");
+    if !member(&messages,event,b"output",&dest)
+        || !cert_value::same(&d,root,&messages,find(&messages,event,b"report")) { return None; }
+    Some(())
+}
+
+fn positive(d: &Doc, n: usize) -> Option<u64> uses alloc {
+    if n == NONE { return None; }
+    if kind(&d,n) == cert_value::INTEGER {
+        let x = cert_value::value(&d,n);
+        if x <= 0 { return None; }
+        return Some(std::binary64::from_u64(x as u64));
+    }
+    if kind(&d,n) != cert_value::FLOAT { return None; }
+    let digits = cert_value::text(&d,n);
+    let bits = std::float_parse::parse(&digits)?;
+    if bits == 0 || bits >= 0x7ff0000000000000 { return None; }
+    Some(bits)
+}
+
+// Both advertised means must agree with the individual medians, within
+// 0.0001 ns. Positive finite binary64 values sort by their bit patterns.
+fn mean(d: &Doc, timing: usize, rows: usize, key: &[u8]) -> Option<()> uses alloc {
+    let mut sum = 0u64;
+    for i in 0usize..size(&d,rows) {
+        let ns = positive(&d,find(&d,find(&d,nth(&d,rows,i),b"native"),&key))?;
+        sum = std::binary64::add(sum,ns)?;
+    }
+    let measured = positive(&d,find(&d,timing,&key))?;
+    let expected = std::binary64::div(sum,std::binary64::from_u64(size(&d,rows) as u64))?;
+    let delta = std::binary64::sub(measured,expected)?;
+    let limit = std::float_parse::parse(b"0.0001")?;
+    if delta & 0x7fffffffffffffff >= limit { return None; }
+    Some(())
+}
+
+fn attempts(d: &Doc, root: usize, rows: usize, native: bool) -> Option<()> uses alloc {
+    let trials = find(&d,root,b"attempts");
+    let winner = integer(&d,root,b"selected_attempt");
+    if trials == NONE || kind(&d,trials) != cert_value::ARRAY || winner < 0 || winner as usize >= size(&d,trials) { return None; }
+    let best = nth(&d,trials,winner as usize);
+    let before = integer(&d,root,b"validation.teacher_steps");
+    let after = integer(&d,root,b"validation.candidate_steps");
+    if !cert_value::is_true(&d,find(&d,best,b"accepted")) || integer(&d,best,b"candidate_steps") != after
+        || integer(&d,best,b"teacher_steps") != before || !cert_value::same(&d,find(&d,best,b"strategy"),&d,at(&d,root,b"model.strategy")) { return None; }
+    let mut fastest = 0u64;
+    if native {
+        let timing = find(&d,best,b"native");
+        if !member(&d,root,b"selection",b"native") || !member(&d,timing,b"measurement",b"mean-of-input-medians")
+            || integer(&d,timing,b"rows") != size(&d,rows) as i64 { return None; }
+        let speed = positive(&d,find(&d,timing,b"speedup"))?;
+        fastest = positive(&d,find(&d,timing,b"candidate_ns"))?;
+        let cold = positive(&d,find(&d,timing,b"teacher_ns"))?;
+        if speed <= std::binary64::from_u64(1) || fastest >= cold { return None; }
+        mean(&d,timing,rows,b"candidate_ns")?;
+        mean(&d,timing,rows,b"teacher_ns")?;
+    } else if !member(&d,root,b"selection",b"static") || after >= before { return None; }
+    for i in 0usize..size(&d,trials) {
+        let trial = nth(&d,trials,i);
+        let flag = find(&d,trial,b"accepted");
+        if flag == NONE || kind(&d,flag) != cert_value::BOOL { return None; }
+        if !cert_value::is_true(&d,flag) {
+            if find(&d,trial,b"candidate_steps") != NONE || find(&d,trial,b"native") != NONE { return None; }
+            continue;
+        }
+        let cost = integer(&d,trial,b"candidate_steps");
+        if cost <= 0 || integer(&d,trial,b"teacher_steps") != before { return None; }
+        if native {
+            let measured = positive(&d,at(&d,trial,b"native.candidate_ns"))?;
+            let teacher = positive(&d,at(&d,trial,b"native.teacher_ns"))?;
+            if measured < teacher && measured < fastest { return None; }
+        } else if cost < after { return None; }
+    }
+    Some(())
+}
+
+fn searches(d: &Doc, root: usize, rows: usize, native: bool) -> Option<()> uses alloc {
+    if rows == NONE || kind(&d,rows) != cert_value::ARRAY || size(&d,rows) == 0 { return None; }
+    let train = integer(&d,root,b"validation.seed.inputs");
+    if train < 1 || integer(&d,root,b"validation.inputs") != train+size(&d,rows) as i64 { return None; }
+    let mut before = 0i64;
+    let mut after = 0i64;
+    let mut faster = 0i64;
+    let mut slower = 0i64;
+    for i in 0usize..size(&d,rows) {
+        let row = nth(&d,rows,i);
+        let a = integer(&d,row,b"teacher_steps");
+        let b = integer(&d,row,b"candidate_steps");
+        if a <= 0 || b <= 0 { return None; }
+        before += a;
+        after += b;
+        if a > b { faster += 1; }
+        if a < b { slower += 1; }
+    }
+    if integer(&d,root,b"validation.teacher_steps") != before || integer(&d,root,b"validation.candidate_steps") != after
+        || integer(&d,root,b"validation.faster") != faster || integer(&d,root,b"validation.slower") != slower { return None; }
+    attempts(&d,root,rows,native)
+}
+
+fn small(d: &Doc, root: usize, rows: usize, name: &[u8]) -> Option<()> uses alloc,fs {
+    if equal(&name,b"affine") {
+        published(&d,root,b"messages",b"../json-out")?;
+        if !member(&d,root,b"model.seed.family",b"affine") || integer(&d,root,b"validation.inputs") != 64
+            || integer(&d,root,b"validation.seed.inputs") != 51 || !array(&d,rows,13)
+            || size(&d,find(&d,root,b"attempts")) < 2 { return None; }
+        let source = file(b"out/src/x.mkt")?;
+        let contract = file(b"out/src/x.spec.mkt")?;
+        if std::bytes::occurrences(&source,b"while objective(input, candidate)") != 2
+            || !cert_text::has(&source,b"y_learned_seed(input, target)")
+            || std::bytes::occurrences(&contract,b"ensures input - result <= target") != 2 { return None; }
+    }
+    if equal(&name,b"bounded") {
+        let flag = at(&d,root,b"attempts.0.accepted");
+        let source = file(b"out/src/x.mkt")?;
+        if integer(&d,root,b"validation.probes.pool_size") != 6 || integer(&d,root,b"validation.inputs") != 5
+            || flag == NONE || kind(&d,flag) != cert_value::BOOL || cert_value::is_true(&d,flag)
+            || !member(&d,root,b"attempts.0.strategy",b"direct") || member(&d,root,b"model.strategy",b"direct")
+            || !cert_text::has(&source,b"if candidate > input") { return None; }
+    }
+    if equal(&name,b"json") { published(&d,root,b"stdout",b"../out")?; }
+    if equal(&name,b"hard") || equal(&name,b"native") || equal(&name,b"json") {
+        if !array(&d,rows,4) || !member(&d,root,b"model.seed.family",b"constant") { return None; }
+        for i in 0usize..4 {
+            let row = nth(&d,rows,i);
+            let target = integer(&d,row,b"input.1");
+            let answer = integer(&d,row,b"result");
+            if !array(&d,find(&d,row,b"input"),2) || integer(&d,row,b"input.0") != 254
+                || target < 0 || target >= 20 || answer < 0 || answer > 255 || 254-answer > target { return None; }
+        }
+    }
+    Some(())
+}
+
+// Wide coordinates, errors and results are decimal strings. Accumulate a
+// digit at a time to keep the checks independent of the wide fitter.
+fn decimal(d: &Doc, row: usize, path: &[u8]) -> Option<BigInt> uses alloc {
+    let node = at(&d,row,&path);
+    if node == NONE || kind(&d,node) != cert_value::STRING { return None; }
+    let digits = cert_value::text(&d,node);
+    if !std::decimal::is_canonical_integer(&digits) { return None; }
+    let start = if digits[0] == 45 { 1usize } else { 0usize };
+    let mut x = 0BigInt;
+    for i in start..digits.len() { x = x*10+((digits[i]-48) as BigInt); }
+    if start > 0 { return Some(-x); }
+    Some(x)
+}
+
+fn base(name: &[u8]) -> Option<BigInt> {
+    if equal(&name,b"wide-trim64") { return Some((1BigInt << 64)-4096); }
+    if equal(&name,b"wide-trim128") { return Some((1BigInt << 128)-4096); }
+    if equal(&name,b"wide-u256") { return Some((1BigInt << 256)-4096); }
+    if equal(&name,b"wide-signed") { return Some(-(1BigInt << 350)); }
+    if equal(&name,b"wide-unsigned") { return Some(1BigInt << 400); }
+    if equal(&name,b"wide-adjacent") { return Some(-(1BigInt << 320)); }
+    None
+}
+
+// Check the pair against the defining formula of the fifteen-row pool as
+// well as the command's saved inputs. The target identifies its exact row.
+fn probed(d: &Doc, root: usize, rows: usize, name: &[u8]) -> Option<()> uses alloc {
+    let start = base(&name)?;
+    let adjacent = equal(&name,b"wide-adjacent");
+    let gap = if adjacent { 256BigInt } else { 1500BigInt };
+    let indices = at(&d,root,b"validation.probes.indices");
+    if integer(&d,root,b"validation.probes.pool_size") != 15 || !array(&d,indices,10)
+        || integer(&d,root,b"validation.inputs") != 10 || !array(&d,rows,2) { return None; }
+    let mut probed = [false;15];
+    for i in 0usize..10 {
+        let index = nth(&d,indices,i);
+        let n = cert_value::value(&d,index);
+        if kind(&d,index) != cert_value::INTEGER || n < 0 || n >= 15 || probed[n as usize] { return None; }
+        probed[n as usize] = true;
+    }
+    for i in 0usize..2 {
+        let row = nth(&d,rows,i);
+        let x = decimal(&d,row,b"input.0")?;
+        let target = decimal(&d,row,b"input.1")?;
+        let k = target-start;
+        if k < 0 || k >= 15 || x != start+gap+k*k { return None; }
+        let index = k as usize;
+        if !probed[index] { return None; }
+        probed[index] = false;
+        if !adjacent && integer(&d,row,b"candidate_steps") >= integer(&d,row,b"teacher_steps") { return None; }
+    }
+    Some(())
+}
+
+fn wide(d: &Doc, root: usize, rows: usize, name: &[u8]) -> Option<()> uses alloc {
+    let half = equal(&name,b"wide-half");
+    let generated = equal(&name,b"wide-generated") || equal(&name,b"wide-bounds");
+    let legacy = equal(&name,b"wide-legacy");
+    let expected = if generated { 25i64 } else if half { 12 } else if legacy { 51 } else { 8 };
+    if !member(&d,root,b"validation.seed.max_error",b"0") || integer(&d,root,b"validation.seed.inputs") != expected
+        || integer(&d,root,b"validation.seed.exact") != expected { return None; }
+    if generated {
+        if !member(&d,root,b"validation.sampling",b"generated") || !array(&d,rows,7) { return None; }
+    } else if legacy {
+        if !array(&d,rows,13) { return None; }
+    } else if half {
+        if !array(&d,rows,3) || !member(&d,root,b"model.seed.model.divisor",b"2") { return None; }
+    } else {
+        if !equal(&name,b"wide-adjacent") && !member(&d,root,b"model.seed.family",b"affine") { return None; }
+        probed(&d,root,rows,&name)?;
+    }
+    for i in 0usize..size(&d,rows) {
+        let row = nth(&d,rows,i);
+        if !array(&d,find(&d,row,b"input"),2) { return None; }
+        let x = decimal(&d,row,b"input.0")?;
+        let target = decimal(&d,row,b"input.1")?;
+        let answer = decimal(&d,row,b"result")?;
+        let teacher = decimal(&d,row,b"teacher")?;
+        if answer != teacher { return None; }
+        if half {
+            let y = target/2;
+            let k = y-(1BigInt << 380);
+            if k < 0 || k >= 15 || target != 2*y || x != y+128+k*k || answer != y { return None; }
+        } else if legacy {
+            if x < 0 || x >= (1BigInt << 64) || target < 0 || target >= (1BigInt << 32) { return None; }
+            if x < target { if answer != 0 { return None; } }
+            else if answer != x-target { return None; }
+        } else {
+            if equal(&name,b"wide-bounds") && (x < 0 || target < 0) { return None; }
+            if x < target { if answer != x { return None; } }
+            else if answer != target { return None; }
+        }
+    }
+    Some(())
+}
+
+fn check(name: &[u8]) -> Option<()> uses alloc,fs,io {
+    let bytes = file(b"report.json")?;
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::any(&bytes,&mut d,&mut problem);
+    if root == NONE || !identity(&d,root,&name) { eprint_bytes(b"unexpected item, contract or proof\n"); return None; }
+    let rows = at(&d,root,b"validation.selection_rows");
+    let native = equal(&name,b"native") || equal(&name,b"wide-unsigned");
+    if searches(&d,root,rows,native) == None { eprint_bytes(b"unexpected measurements or attempt selection\n"); return None; }
+    if std::bytes::starts_with(&name,b"wide-") { return wide(&d,root,rows,&name); }
+    small(&d,root,rows,&name)
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let name = match std::file_args::path_argument(1) { Some(s) => s, None => { return 2; }, };
+    if check(&name) == None {
+        eprint_bytes(b"unexpected warm-start report for ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return 1;
+    }
+    0
+}

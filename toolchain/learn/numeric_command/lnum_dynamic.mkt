@@ -13,7 +13,7 @@
 //        the statements and expressions of the features
 //
 // learn/dynamic has the features, and graph_command/lgra_dynamic their text.
-// A teacher that takes records with links is refused as an unknown type.
+// A record with links to its own type has both in graph_command/lgra_records.
 use cert_text::List;
 use cert_text::fill;
 use cert_text::put;
@@ -25,12 +25,14 @@ use image::payload;
 use image::tag;
 use int_heap::Heap;
 use int_heap::V;
+use lgra_records::Records;
 use lpkg_options::Options;
 
 pub const NONE: usize = 0;
 pub const SEQUENCE: usize = 1;
 pub const GRAPH: usize = 2;
-const NAMES: [u8; 19] = b"none sequence graph";
+pub const RECORD: usize = 3;
+const NAMES: [u8; 29] = b"none sequence graph recursive";
 const MOST_ROWS: usize = 4096;
 
 pub struct Encoding {
@@ -41,7 +43,9 @@ pub struct Encoding {
     pub element: Kind,
     // The rows of the table that are used, in order.
     pub order: Vec<usize>,
-    pub table: inputs::Table
+    pub table: inputs::Table,
+    // The rows of a RECORD, with their own order.
+    pub records: Records
 }
 
 fn nothing() -> inputs::Table uses alloc {
@@ -52,16 +56,32 @@ fn nothing() -> inputs::Table uses alloc {
 pub fn plain() -> Encoding uses alloc {
     let k = Kind { low: 0, high: 0, boolean: false, sum: false };
     let table = nothing();
-    Encoding { kind: NONE, vector: false, folds: true, element: k, order: vec_new(), table: table }
+    let records = lgra_records::empty();
+    Encoding { kind: NONE, vector: false, folds: true, element: k, order: vec_new(), table: table, records: records }
 }
 
-pub fn count(e: &Encoding) -> usize { e.order.len() }
-pub fn features(e: &Encoding) -> usize { e.table.width }
-pub fn low(e: &Encoding, j: usize) -> i64 { layout::low(e.element,e.kind == GRAPH,j) }
-pub fn high(e: &Encoding, j: usize) -> i64 { layout::high(e.element,e.kind == GRAPH,j) }
+pub fn count(e: &Encoding) -> usize { if e.kind == RECORD { return lgra_records::count(&e.records); } e.order.len() }
+pub fn features(e: &Encoding) -> usize { if e.kind == RECORD { return lgra_records::features(&e.records); } e.table.width }
+
+pub fn low(e: &Encoding, j: usize) -> i64 {
+    if e.kind == RECORD { return lgra_records::low(&e.records,j); }
+    layout::low(e.element,e.kind == GRAPH,j)
+}
+
+pub fn high(e: &Encoding, j: usize) -> i64 {
+    if e.kind == RECORD { return lgra_records::high(&e.records,j); }
+    layout::high(e.element,e.kind == GRAPH,j)
+}
+
+pub fn digest(e: &Encoding) -> Vec<u8> uses alloc {
+    if e.kind == RECORD { return cert_text::copy(&e.records.table.input_digest); }
+    cert_text::copy(&e.table.input_digest)
+}
+
 pub fn kind_name(e: &Encoding) -> Vec<u8> uses alloc { cert_text::word(&NAMES,e.kind) }
 
 pub fn feature(e: &Encoding, j: usize) -> Vec<u8> uses alloc {
+    if e.kind == RECORD { return lgra_records::feature(&e.records,j); }
     let name = match layout::name(e.element,e.kind == GRAPH,j) { Some(words) => words, None => { return vec_new(); }, };
     name
 }
@@ -220,8 +240,19 @@ fn table_of(o: &Options, kind: usize, k: Kind, folds: bool, problem: &mut Vec<u8
     Some(table)
 }
 
+fn recursive(p: &Image, teacher: usize, o: &Options, problem: &mut Vec<u8>) -> Option<Encoding> uses alloc,env,fs {
+    let mut path: Vec<u8> = vec_new();
+    if o.sampling == lpkg_options::PROVIDED { put(&mut path,&o.inputs); }
+    let records = lgra_records::load(&p,teacher,&path,&mut problem)?;
+    let k = Kind { low: 0, high: 0, boolean: false, sum: false };
+    let table = nothing();
+    let made = Encoding { kind: RECORD, vector: false, folds: false, element: k, order: vec_new(), table: table, records: records };
+    Some(made)
+}
+
 pub fn load_with(p: &Image, teacher: usize, o: &Options, folds: bool, problem: &mut Vec<u8>) -> Option<Encoding> uses alloc,env,fs {
     let kind = shape(&p,teacher);
+    if kind == NONE && lgra_records::accepts(&p,teacher) { return recursive(&p,teacher,&o,&mut problem); }
     if kind == NONE { let none = plain(); return Some(none); }
     let first = lmin_shape::parameter(&p,teacher,0);
     let k = match element_of(&p,teacher) {
@@ -230,7 +261,8 @@ pub fn load_with(p: &Image, teacher: usize, o: &Options, folds: bool, problem: &
     };
     let table = table_of(&o,kind,k,folds,&mut problem)?;
     let order = natural(table.ends.len());
-    let e = Encoding { kind: kind, vector: tag(&p,first) == core_ids::TY_VEC, folds: folds, element: k, order: order, table: table };
+    let records = lgra_records::empty();
+    let e = Encoding { kind: kind, vector: tag(&p,first) == core_ids::TY_VEC, folds: folds, element: k, order: order, table: table, records: records };
     Some(e)
 }
 
@@ -239,6 +271,7 @@ pub fn load(p: &Image, teacher: usize, o: &Options, problem: &mut Vec<u8>) -> Op
 }
 
 pub fn rows(e: &Encoding, out: &mut Vec<u64>) uses alloc {
+    if e.kind == RECORD { lgra_records::rows(&e.records,&mut out); return; }
     for i in 0usize..e.order.len() {
         for j in 0usize..e.table.width { append(&mut out,e.table.rows[e.order[i]*e.table.width+j]); }
     }
@@ -276,6 +309,13 @@ fn argument(h: &mut Heap, e: &Encoding, row: usize, column: usize) -> V uses all
 }
 
 pub fn arguments(h: &mut Heap, p: &Image, fid: usize, e: &Encoding, row: usize, args: &mut Vec<u64>) uses alloc {
+    if e.kind == RECORD {
+        let v = match lgra_records::argument(&mut h,&p,&e.records,row) { Some(made) => made, None => int_heap::plain(int_heap::UNIT), };
+        assert v.t != int_heap::UNIT;
+        append(&mut args,v.t);
+        append(&mut args,v.d);
+        return;
+    }
     for i in 0usize..lmin_shape::arity(&p,fid) {
         let v = argument(&mut h,&e,e.order[row],i);
         append(&mut args,v.t);
@@ -290,6 +330,7 @@ fn shorten(list: &mut Vec<usize>, size: usize) {
 
 pub fn select(e: &mut Encoding, order: &[usize]) uses alloc {
     if e.kind == NONE { return; }
+    if e.kind == RECORD { lgra_records::select(&mut e.records,&order); return; }
     let mut some: Vec<usize> = vec_new();
     for i in 0usize..order.len() { core_types::append_index(&mut some,e.order[order[i]]); }
     shorten(&mut e.order,some.len());
@@ -299,5 +340,6 @@ pub fn select(e: &mut Encoding, order: &[usize]) uses alloc {
 pub fn columns(e: &Encoding, names: &List, prefix: &[u8], used: &[bool], teacher: &[u8], optimized: bool) -> lgra_dynamic::Columns uses alloc {
     if e.kind == GRAPH { return lgra_dynamic::graph(e.element,&names,&prefix,&used,&teacher,optimized); }
     let name = cert_text::entry(&names,0);
+    if e.kind == RECORD { return lgra_records::columns(&e.records,&name,&prefix,&used,&teacher,optimized); }
     lgra_dynamic::sequence(e.element,&name,&prefix,&used,&teacher,optimized)
 }

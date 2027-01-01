@@ -50,8 +50,8 @@ The supplied pins refer to the exact toolchain source trees.
 
 | Package | Claims | Statement archive bytes |
 | --- | ---: | ---: |
-| [Compiler](compiler.binary) | 10,273 | 143,097,523 |
-| [Package driver](package.binary) | 11,889 | 158,452,668 |
+| [Compiler](compiler.binary) | 10,302 | 143,192,678 |
+| [Package driver](package.binary) | 11,918 | 158,547,823 |
 | [Rule selector](share.binary) | 1,075 | 4,478,528 |
 
 For each archive, `makoto-claims verify` checks the definitions and

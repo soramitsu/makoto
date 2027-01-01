@@ -365,25 +365,3 @@ impl Wide {
         Ok((report, rows))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn uint_is_bounded_and_rejoins_both_words() {
-        let ty = Ty::Struct(makoto_core::TypeId(0));
-        let axis = domain_axis(&ty);
-        assert!(!axis.contains(&BigInt::from(-1)));
-        assert!(!axis.contains(&(BigInt::from(1) << 256usize)));
-        for n in [
-            BigInt::from(0),
-            BigInt::from(u128::MAX),
-            BigInt::from(1) << 128usize,
-            (BigInt::from(1) << 256usize) - 1u8,
-        ] {
-            assert!(axis.contains(&n));
-            assert_eq!(number(words(&n)), n);
-        }
-    }
-}

@@ -345,7 +345,8 @@ misses and extended the original sample to 2,200 problems.
 ## Previous study of instances 400 and 416
 
 The rest of this page records the earlier solver and its measurements.
-Use the six reverse patches below to reconstruct that version.
+The archived reverse patches identify the original changes. The
+reproduction commands use the corresponding Makoto policies.
 
 **640D Weierstrass instances 400 and 416 now reach 50% gap closure
 at calls 795 and 829.** The previous solver needed 1,067 and 1,033.
@@ -851,23 +852,23 @@ python -m pip install -r requirements.txt
 ./summarize.sh --scaled "$work/scaled.csv"
 ```
 
-The `retraced` policy implements the [previous search](retraced/previous.patch).
+The `retraced` policy implements the previous search[^source-retraced-previous].
 Its source hashes for `minimize.rs` and `minimize/block.rs` are
 `10b90156cf787b924338d112bc426ad88be96ab83b416ed55b0f94f3d7b2c326`
 and `f564f3f9b86ac8620e2340ecbb39ebc17dcd2943f8a2aa2babe1ab3393dcc2de`.
-The earlier [center exchange](blended/previous.patch) has hashes
+The earlier center exchange[^source-blended-previous] has hashes
 `8dc235a0cc15a4cd6161719ff404bf2ccf6de33d2acce2345ceb971625905019`
 and `37ee1f427d78c0f667caa0ad48b2a60dd98958cb14c8307662ab8ca16a411a5d`.
-The earlier [recovery search](recovery/previous.patch) has hashes
+The earlier recovery search[^source-recovery-previous] has hashes
 `379d473273d9f23f048a6bfb0fd672b968db55fe821e080003a123f5d155453d`
 and `716fa2429c5f9c31a93805fd131fd204ab34d14599580752e0298a2314c740dd`.
-The earlier [projected search](projected/previous.patch) has block hash
+The earlier projected search[^source-projected-previous] has block hash
 `36e9e89b7bede34752c9b8699793da9ae65d31c4cb62790962f1d9c6f9ee0d88`.
-The [earlier ray search](ray/previous.patch) has hash
+The earlier ray search[^source-ray-previous] has hash
 `7d3a9252caa2fd1f32d9faae85213fa1b945d6905b704086aac947c66788976e`.
-The earlier [Walsh version](walsh/previous.patch) has hash
+The earlier Walsh version[^source-walsh-previous] has hash
 `d3b8a06e1200fd2f4450f15aead14cf25d254e6c921bf3d0d171ee4559a44d19`.
-The [adaptive](adaptive/previous.patch) and [block](blocks/previous.patch)
+The adaptive[^source-adaptive-previous] and block[^source-blocks-previous]
 policies have block hashes
 `5529aba09deecc88f1819644ab55998d0de46e52a4201d0942a4b75ee8c39784`
 and `0d6d138559061fbe9849a89e422871c81d43b01d8f3eaf15f9d449bd6ed347c9`.
@@ -917,7 +918,8 @@ done
     --overhead "$work/overhead.csv" --overhead-repeat "$work/overhead-repeat.csv" --overhead-short "$work/overhead-short.csv"
 ```
 
-Reproduce the [pilot](screening-pilot.csv) with the [single guard removed](screening-pilot.patch).
+Use the `review-screening` policy to reproduce the [pilot](screening-pilot.csv)
+with the single guard removed[^source-screening-pilot].
 The screen reports the first changed proposal and replays changes through
 2,048 calls. A cap of 269 means only the early proposals were compared.
 
@@ -928,3 +930,21 @@ The screen reports the first changed proposal and replays changes through
 The tests check the archived losses and recoveries, lost or delayed
 hits at all three targets, common prefixes across budgets, reference
 solvers and every paired replay. Timings vary between runs.
+
+[^source-retraced-previous]: `git show 955093ddf:examples/learn-minimize/scaling/retraced/previous.patch`
+
+[^source-blended-previous]: `git show 955093ddf:examples/learn-minimize/scaling/blended/previous.patch`
+
+[^source-recovery-previous]: `git show 955093ddf:examples/learn-minimize/scaling/recovery/previous.patch`
+
+[^source-projected-previous]: `git show 955093ddf:examples/learn-minimize/scaling/projected/previous.patch`
+
+[^source-ray-previous]: `git show 955093ddf:examples/learn-minimize/scaling/ray/previous.patch`
+
+[^source-walsh-previous]: `git show 955093ddf:examples/learn-minimize/scaling/walsh/previous.patch`
+
+[^source-adaptive-previous]: `git show 955093ddf:examples/learn-minimize/scaling/adaptive/previous.patch`
+
+[^source-blocks-previous]: `git show 955093ddf:examples/learn-minimize/scaling/blocks/previous.patch`
+
+[^source-screening-pilot]: `git show 955093ddf:examples/learn-minimize/scaling/screening-pilot.patch`

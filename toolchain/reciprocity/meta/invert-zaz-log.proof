@@ -1,0 +1,53 @@
+; A hit can preserve the array without making off-range words observable.
+; Before the first insertion we have the exact initial table. Afterwards
+; any table agreeing on the live interval can finish the same log.
+(def ZazFull (-> BiI ExInv ExInv)
+  (fn L BiI log ExInv S MsState B RwAddr
+    (Pi T RwAddr (-> (EzCopy B L T) (log S T)))))
+(def ZazReady (-> BiI RwAddr ExInv ExInv)
+  (fn L BiI D RwAddr log ExInv S MsState B RwAddr
+    (Or (And (log S D) (EzCopy D L B)) (ZazFull L log S B))))
+(thm ZazTransfer
+  (Pi L BiI log ExInv S MsState B RwAddr E RwAddr
+    (-> (EzCopy B L E) (ZazFull L log S B) (ZazFull L log S E)))
+  (fn L BiI log ExInv S MsState B RwAddr E RwAddr
+      copy (EzCopy B L E) full (ZazFull L log S B) T RwAddr target (EzCopy E L T)
+    (full T (ZazCopy B L E T copy target))))
+(thm ZazMove
+  (Pi L BiI D RwAddr log ExInv S MsState B RwAddr E RwAddr
+    (-> (EzCopy B L E) (ZazReady L D log S B) (ZazReady L D log S E)))
+  (fn L BiI D RwAddr log ExInv S MsState B RwAddr E RwAddr
+      copy (EzCopy B L E) ready (ZazReady L D log S B)
+    (let start (fn F RwAddr (And (log S D) (EzCopy D L F)))
+    (let more (ZazFull L log S)
+      (ready (ZazReady L D log S E)
+        (fn initial (start B)
+          (inl (start E) (more E)
+            (initial (start E)
+              (fn began (log S D) same (EzCopy D L B)
+                (pair (log S D) (EzCopy D L E) began (ZazCopy D L B E same copy))))))
+        (fn after (more B)
+          (inr (start E) (more E) (ZazTransfer L log S B E copy after))))))))
+(thm ZazHit
+  (Pi L BiI D RwAddr log ExInv S MsState B RwAddr h BiI
+    (-> (BiLt h L) (McWordEq (D h) McZero) (Not (McWordEq (B h) McZero))
+        (ZazReady L D log S B) (ZazFull L log S B)))
+  (fn L BiI D RwAddr log ExInv S MsState B RwAddr h BiI
+      bound (BiLt h L) zero (McWordEq (D h) McZero) nz (Not (McWordEq (B h) McZero))
+      ready (ZazReady L D log S B)
+    (let goal (ZazFull L log S B)
+      (ready goal
+        (fn initial (And (log S D) (EzCopy D L B))
+          (let same (right (log S D) (EzCopy D L B) initial)
+            (nz (same h bound (fn x MsWord (McWordEq x McZero)) zero) goal)))
+        (fn full goal full)))))
+(thm ZazBefore
+  (Pi L BiI D RwAddr log ExInv S MsState B RwAddr
+    (-> (ZazReady L D log S B)
+        (Pi P Prop (-> (Pi F RwAddr (-> (log S F) (EzCopy F L B) P)) P))))
+  (fn L BiI D RwAddr log ExInv S MsState B RwAddr ready (ZazReady L D log S B)
+      P Prop take (Pi F RwAddr (-> (log S F) (EzCopy F L B) P))
+    (ready P
+      (fn initial (And (log S D) (EzCopy D L B)) (initial P (take D)))
+      (fn full (ZazFull L log S B)
+        (let same (ZazIdentity B L) (take B (full B same) same))))))

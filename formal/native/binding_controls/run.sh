@@ -1,8 +1,9 @@
 #!/bin/sh
 # Give the 27 binding cases to the Core reader, build one staged Windows
 # package and request five invalid ones. The Makoto verdict compares the
-# answers with cases.json. KAMOTSU builds every program. On a POSIX host
-# without it the self-hosted driver does (MAKOTO_DRIVER or a new one).
+# answers with cases.json. KAMOTSU builds every program and checks its
+# obligations. On a POSIX host without it the self-hosted driver builds them
+# (MAKOTO_DRIVER or a new one) and checks nothing.
 # CORE_TABLES and BINDING_CONTROLS select existing readers.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
@@ -20,6 +21,7 @@ else
         DRIVER=$work/driver
         sh "$native/toolchain.sh" --prepare snapshot "$DRIVER" >&2 || exit 1
     fi
+    echo "$program: the checkers are built without checking their obligations. KAMOTSU (kamotsu build) does both." >&2
     TOOLCHAIN=$native/toolchain.sh
     export DRIVER TOOLCHAIN
     compiler=$work/compiler

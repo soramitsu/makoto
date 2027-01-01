@@ -135,7 +135,10 @@ case $call in
     'lean --version') echo 'Lean (version 4.30.0)' ;;
     'driver freeze '*) echo lock >"$3" ;;
     'driver '*) filled "$3"; echo source ;;
-    'kamotsu '*) mkdir -p "$2/target/debug"; cp "$0" "$2/target/debug/image_fields" ;;
+    'kamotsu '*)
+        mkdir -p "$2/target/debug"
+        package=${2##*/}
+        cp "$0" "$2/target/debug/${package%.build}" ;;
     'path_controls inventory '*) printf ok ;;
     'isa_checks requests '*)
         case $file in
@@ -193,7 +196,8 @@ cp stand-in engine/translate
 cp "$languages/AARCH64.sla" engine/
 printf '{"pypcode":"4.1.0","pspec":"%s","translate":"%s"}\n' "$(sha "$languages/AARCH64.pspec")" "$(sha stand-in)" >engine/engine.json
 
-# trial SHELL MUTE SCRIPT ARGS...
+# trial SHELL MUTE SCRIPT ARGS... with the complete program $complete, if any.
+complete=$tmp/bin/kamotsu
 trial() {
     shell=$1 silent=$2
     script=$tree/$3
@@ -202,7 +206,7 @@ trial() {
     : >calls
     status=0
     CALLS=$tmp/calls ANSWERS=$tmp MUTE=$silent CC=$tmp/bin/cc CXX=$tmp/bin/c++ MAKOTO_DRIVER=$tmp/bin/driver \
-        KAMOTSU=$tmp/bin/kamotsu PATH_CONTROLS=$tmp/bin/path_controls \
+        KAMOTSU=$complete PATH_CONTROLS=$tmp/bin/path_controls \
         "$shell" "$script" "$@" >out 2>err || status=$?
 }
 
@@ -254,5 +258,9 @@ result=made/engine.json
 check pcode_effects/engine.sh pypcode made
 result=made/image_fields
 check isa_checks/tools.sh made isa_checks image_fields
+# Without KAMOTSU the self-hosted driver builds.
+complete=''
+result=made/isa_checks
+check isa_checks/tools.sh made isa_checks
 echo "Checked $count runs of ten scripts, each with one silent call."
 finished=yes

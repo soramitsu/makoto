@@ -1,0 +1,74 @@
+; Index the parse sequence by its current heap, remaining budget and
+; number of recorded handles. The rule at index j is the result of
+; the step that takes the length from j to its successor.
+(def ZbaSequence (-> JzFlow RwAddr BiI RwAddr BiI BiI RwAddr Prop)
+  (fn step JzFlow origin RwAddr before BiI H RwAddr c BiI n BiI rules RwAddr
+    (Pi R (-> RwAddr BiI BiI Prop)
+      (-> (R origin before BiZ)
+          (Pi F RwAddr b BiI j BiI G RwAddr m BiI
+            (-> (R F b j) (step F b G m (rules j)) (R G m (BiS j))))
+          (R H c n)))))
+(thm ZbaSequenceNil
+  (Pi step JzFlow origin RwAddr before BiI rules RwAddr
+    (ZbaSequence step origin before origin before BiZ rules))
+  (fn step JzFlow origin RwAddr before BiI rules RwAddr
+      R (-> RwAddr BiI BiI Prop) base (R origin before BiZ)
+      extend (Pi F RwAddr b BiI j BiI G RwAddr m BiI
+        (-> (R F b j) (step F b G m (rules j)) (R G m (BiS j))))
+    base))
+(thm ZbaSequenceExtend
+  (Pi step JzFlow origin RwAddr before BiI F RwAddr b BiI j BiI rules RwAddr G RwAddr m BiI
+    (-> (ZbaSequence step origin before F b j rules)
+        (step F b G m (rules j))
+        (ZbaSequence step origin before G m (BiS j) rules)))
+  (fn step JzFlow origin RwAddr before BiI F RwAddr b BiI j BiI rules RwAddr G RwAddr m BiI
+      prior (ZbaSequence step origin before F b j rules) call (step F b G m (rules j))
+      R (-> RwAddr BiI BiI Prop) base (R origin before BiZ)
+      extend (Pi X RwAddr s BiI i BiI Y RwAddr r BiI
+        (-> (R X s i) (step X s Y r (rules i)) (R Y r (BiS i))))
+    (extend F b j G m (prior R base extend) call)))
+
+; Each parse supplies its returned handle. Earlier handles survive
+; through the heap prefix of the same step, even on an interning hit.
+(thm ZbaSequenceRun
+  (-> BiInj BiSep
+    (Pi view CxView P JzSafe step JzFlow origin RwAddr before BiI H RwAddr c BiI n BiI rules RwAddr
+      (-> (Pi F RwAddr b BiI G RwAddr m BiI t MsWord
+            (-> (step F b G m t) (P F)
+                (And (P G) (And (KzSeen view G t) (McPrefix (view F) (view G))))))
+          (P origin) (ZbaSequence step origin before H c n rules)
+          (And (P H) (And (McPrefix (view origin) (view H))
+            (Pi j BiI (-> (BiLt j n) (KzSeen view H (rules j)))))))))
+  (fn inj BiInj sep BiSep view CxView P JzSafe step JzFlow origin RwAddr before BiI
+      H RwAddr c BiI n BiI rules RwAddr
+      keep (Pi F RwAddr b BiI G RwAddr m BiI t MsWord
+        (-> (step F b G m t) (P F) (And (P G) (And (KzSeen view G t) (McPrefix (view F) (view G))))))
+      start (P origin) sequence (ZbaSequence step origin before H c n rules)
+    (let seen (fn X RwAddr i BiI (KzSeen view X (rules i)))
+    (let all (fn X RwAddr l BiI (Pi i BiI (-> (BiLt i l) (seen X i))))
+    (let path (fn X RwAddr (McPrefix (view origin) (view X)))
+    (let result (fn X RwAddr b BiI l BiI (And (P X) (And (path X) (all X l))))
+      (sequence result
+        (pair (P origin) (And (path origin) (all origin BiZ)) start
+          (pair (path origin) (all origin BiZ) (PnIdentity (view origin))
+            (fn i BiI lt (BiLt i BiZ) (sep i (BiZeroOnly sep (BiS i) lt) (seen origin i)))))
+        (fn F RwAddr b BiI j BiI G RwAddr m BiI
+            prior (result F b j) call (step F b G m (rules j))
+          (let goal (result G m (BiS j))
+          (let edge (McPrefix (view F) (view G))
+            (prior goal
+              (fn first (P F) past (And (path F) (all F j))
+                (keep F b G m (rules j) call first goal
+                  (fn next (P G) facts (And (seen G j) edge)
+                    (let suffix (right (seen G j) edge facts)
+                    (let earlier (right (path F) (all F j) past)
+                      (pair (P G) (And (path G) (all G (BiS j))) next
+                        (pair (path G) (all G (BiS j))
+                          (McPrefixes (view origin) (view F) (view G)
+                            (left (path F) (all F j) past) suffix)
+                          (fn i BiI lt (BiLt i (BiS j))
+                            (BfIndex inj i j lt (seen G i)
+                              (fn last (BiEq i j)
+                                ((BiSym i j last) (seen G) (left (seen G j) edge facts)))
+                              (fn old (BiLt i j)
+                                (ZavKeep view F G (rules i) suffix (earlier i old)))))))))))))))))))))))

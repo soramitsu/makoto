@@ -93,7 +93,7 @@ test the particular heuristic implemented in Makoto.
 ### Arbitrary-precision inputs and costs
 
 If any numeric coordinate or the return type is `BigInt` or `BigUint`,
-the [arbitrary-precision search](../crates/makoto-learn/src/minimize/big.rs)
+the [arbitrary-precision search](../toolchain/learn/big/session.mkt)
 keeps coordinates, costs and thresholds in their original units.
 `BigInt` extends in both directions. `BigUint` starts at zero.
 The [walkthrough](../examples/learn-minimize/README.md#search-beyond-128-bits)
@@ -185,8 +185,36 @@ The [command](../toolchain/learn/learn_command.mkt) shares the standalone
 inspector’s [saved-search reader](../toolchain/learn/big/saved_search.mkt).
 It resolves the file from the caller’s working directory and reads at most
 1 GiB. Inspection does not call the teacher or check a package review.
-The command refuses a review pin. Use the standalone tools above for
-search and resume. A malformed save produces `K0603` without a partial report.
+The command refuses a review pin. A malformed save produces `K0603`
+without a partial report.
+
+For a checked package, use the installed [Kamotsu search](../toolchain/learn/minimize_command/lmin_command.mkt).
+Kamotsu checks the package and starts its matching `learn-minimize` helper.
+The helper records the checked model identity and each measured cost.
+Run these commands from the repository root with a complete installation
+on `PATH`.
+
+```sh
+save="$(mktemp -d)/level.json"
+kamotsu --package examples/learn-minimize learn --minimize \
+    --item calibration::level --probes 2 --save "$save"
+kamotsu learn --inspect "$save"
+kamotsu --package examples/learn-minimize learn --minimize \
+    --item calibration::level --probes 2 --resume "$save" --save "$save"
+```
+
+For `kamotsu learn --minimize --inputs FILE`, name a regular file directly.
+On POSIX the reader refuses a symbolic link in the last path component.
+`--resume` resolves a link to a saved history before reading it. A history
+with duplicate JSON fields is refused even if both values agree. The
+[file checks](../toolchain/learn/big/prefix-check.sh) verify that these
+refusals leave no new checkpoint.
+
+With very large integers, resuming a history can require considerably
+more memory than the file occupies. In a macOS ARM64 run, four additional
+calls after 256 measurements of `cost::endless` used about 1.2 GB for a
+17 MB save. Memory use varies with the size and number of integers. Use `--bounds`
+to limit coordinate growth when the domain allows it.
 
 Run `sh toolchain/learn/command-check.sh target/toolchain/makoto-seed`
 to compare human and JSON output with the [independent reader](../toolchain/learn/inspect/main.mkt).
@@ -305,6 +333,12 @@ domain.
 * `--save` refuses to replace a file unless `--resume` names it too.
 * With any of these flags or `--guide`, machine integers also use the
   arbitrary-precision search. Its calls differ from those of a plain run.
+
+Allow extra memory when resuming a search over very large integers.
+For example, the macOS ARM64 run of `cost::endless` used about 1.2 GB
+to resume a 17 MB history of 256 probes and save four more observations.
+Some inputs exceeded 100,000 bits. Use `--bounds` to limit the size of
+the input coordinates when the intended domain permits it.
 
 ### Linked search reports
 
@@ -430,12 +464,12 @@ proposed and how many of them improved the result. The
 
 ### Machine integers
 
-1. The [command](../crates/kamotsu/src/commands/learn/minimize.rs) checks
+1. The [command](../toolchain/learn/minimize_command/lmin_command.mkt) checks
    the package and the objective's executable closure. It maps each legal
    coordinate to an unsigned offset from its lower endpoint. For a signed
    output, the score is the exact offset from the return type's minimum.
    The caller sees the original signed values.
-2. The [optimizer](../crates/makoto-learn/src/minimize.rs) tries the upper
+2. The [optimizer](../toolchain/learn/minimize.mkt) tries the upper
    midpoint and the all-low and all-high corners. It never forms the product
    of the widths. Each call adds one input and its measured score to the
    model. The best input changes only on a strict improvement.
@@ -470,9 +504,9 @@ proposed and how many of them improved the result. The
    D − 1 draws. If a duplicate corner advanced the stream, the solver
    restores the original order and shuffles from that position.
 
-   The [legacy solver](../crates/makoto-learn/src/minimize/block.rs)
-   also caches a single order for 1,025 through 2,048 axes. Makoto
-   shuffles those sizes directly. The [order checks](../toolchain/learn/block_checks.mkt)
+   The [block solver](../toolchain/learn/blocks.mkt) shuffles 1,025 through
+   2,048 axes directly. Earlier versions cached a single order for these
+   sizes. The [order checks](../toolchain/learn/block_checks.mkt)
    compare every axis and the final generator state across both boundaries.
 
    Probes normally start at 1/20 of each span. If the first group's
@@ -1234,7 +1268,7 @@ proposed and how many of them improved the result. The
    A repeated regular proposal or zero direction in a completed batch ends
    the joint search and restores local fitting. The search can stop
    anywhere in a group. Only measured candidates can win.
-5. With 2–287 movable coordinates, a [region search](../crates/makoto-learn/src/minimize/regions.rs)
+5. With 2–287 movable coordinates, a [region search](../toolchain/learn/regions.mkt)
    uses the block fit as one of its moves. The fit usually probes within
    a twentieth of a span of its best input, so on its own it tends to
    stay in the well it starts in. The region search adds three moves.
@@ -1993,6 +2027,13 @@ rereads the empty history and each of three successive measurements. Two
 inputs tie at `−3 × 2⁵⁰⁰⁰`. Both inspectors must select the first one and
 produce the same table and JSON, including the excluded measurement.
 
+For a guided pool, the [session](../toolchain/learn/big/session.mkt)
+publishes the initial checkpoint before ranking the rows. A failed save
+therefore skips the guide calls. The [ordering test](../toolchain/learn/big/model_tests.mkt)
+first checks that the guide proposes the second row and makes two
+predictions. With an unusable save path it requires a write error and
+empty proposal and result buffers.
+
 Build once for repeated runs. The [session tests](../examples/learn-minimize/scaling/big/checkpoint-check.sh)
 compare complete files after split box and pool searches, then check
 reclassification under new bounds and refusal of unrelated outputs.
@@ -2072,7 +2113,7 @@ The linked examples require a public declaration with a postcondition,
 integer result and a self-contained module. The generator rejects
 preconditions, mutable arguments, unsupported or empty aggregates and
 more than 256 coordinates. The seed also limits which array and reference
-types it can compile. A failed build never invokes the legacy command.
+types it can compile. A failed build stops the run.
 These checks do not establish the package's proofs or release identity.
 
 The [recorder](../toolchain/learn/big/recorder.mkt) encodes each completed
@@ -2101,8 +2142,9 @@ The [fitted guide experiment](../examples/learn-minimize/scaling/big/fitted/src/
 uses OpenSSL to hash each text seed. Makoto regenerates the training
 samples and checks each reported observation against the objective.
 
-These experiments still require the legacy Kamotsu and Makotoc
-executables on the tool path.
+Use a [complete Makoto installation](../toolchain/README.md) with `kamotsu`
+and `makotoc` on the tool path. Keep the `learn-minimize` helper in the
+installation’s `libexec/makoto` directory.
 
 ```sh
 k=$(command -v kamotsu)
@@ -2192,26 +2234,33 @@ timed CLI invocations per case, the median elapsed times were 60.7 ms for
 `level` and 64.5 ms for `alignment`. Each invocation includes process
 startup, package checks, fresh proof search and replay of all 29 obligations
 and the interpreted search. The objectives took 4 and 10 queries respectively.
-For a caller already holding a checked objective, the Rust API avoids
-restarting the driver for each search.
+The [Makoto search session](../toolchain/learn/big/session.mkt) checks
+the saved domain and remeasures the best retained candidate on resume.
 
 ### Reproduce the checks
 
-Run the solver, minimization stage and proof checks from the repository
-root. The stage reads Core from Makotoc and skips package command parsing.
+Run the solver, package command and proof checks from the repository
+root. The package suite compares exit status, output and saved searches
+with the reference recordings. The prefix check computes the expected
+costs independently and tests the boundary between three and four probes.
 
 ```sh
 seed="$PWD/target/toolchain/makoto-seed"
 work=$(mktemp -d)
 sh toolchain/learn/check.sh "$seed"
 sh toolchain/driver/build.sh "$seed" "$work/tools"
-sh toolchain/learn/minimize_command/build.sh "$seed" "$work/learn-minimize"
-sh toolchain/learn/minimize_command/check.sh --stage "$work/learn-minimize" "$work/tools/bin/makotoc"
+sh toolchain/learn/minimize_command/check.sh "$work/tools/bin/kamotsu"
+sh toolchain/learn/minimize_command/check.sh "$work/tools/bin/kamotsu" table memory interrupted
+sh toolchain/learn/big/prefix-check.sh "$seed" "$work/tools/bin/kamotsu"
 KEEP="$work/front" sh toolchain/front/check.sh "$seed" makotoc
 sh toolchain/learn/proof_command/claims-check.sh "$seed" "$work/front/makotoc"
 sh toolchain/learn/proof_command/loops-check.sh "$seed" "$work/front/makotoc"
 sh toolchain/learn/proof_command/schedules-check.sh "$seed" "$work/front/makotoc"
 ```
+
+To isolate the search stage, run
+`sh toolchain/learn/minimize_command/check.sh --stage "$work/tools/libexec/makoto/learn-minimize" "$work/tools/bin/makotoc"`.
+This reads Core from Makotoc and skips package argument parsing.
 
 The interpreter also runs all six calibration tests and examples.
 The native test harness skips the two specification examples with inputs

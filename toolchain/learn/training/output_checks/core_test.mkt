@@ -1,0 +1,235 @@
+// Execute the published Core with contracts enabled. All argument and
+// expected result values are independent of the learner's encoders.
+use core_ids::INTTY_U8;
+use core_ids::INTTY_U32;
+use image::Image;
+use image::get;
+use image::item;
+use int_heap::V;
+use int_heap::at;
+use int_heap::kind;
+use int_heap::len;
+use int_heap::number;
+use int_state::Exec;
+use int_state::NOTHING;
+use std::bytes::equal;
+
+fn call(x: &mut Exec, p: &Image, id: usize, args: &[u64]) -> bool uses alloc,io {
+    let ghosts: [u64;0] = [];
+    let mut why: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,id as u64,&args,&ghosts,&mut why);
+    for i in 0usize..args.len()/2 {
+        int_heap::release(&mut x.h,V { t: args[2*i], d: args[2*i+1] });
+    }
+    if frame == 0 { eprint_bytes(&why); return false; }
+    if !int_run::call(&mut x,&p,frame,true) || x.stop != int_state::RUNNING || !lproof_core::clean(&x) {
+        eprint_bytes(b"execution failed or left unresolved contracts\n");
+        return false;
+    }
+    true
+}
+
+fn array(x: &mut Exec, ty: u64, values: &[u8]) -> V uses alloc {
+    let d = int_heap::block(&mut x.h,2*values.len(),values.len() as u64);
+    for i in 0usize..values.len() { int_heap::set(&mut x.h,d,i,number(ty,values[i] as u64)); }
+    V { t: int_heap::ARRAY, d: d }
+}
+
+fn byte(v: V, expected: u64) -> bool {
+    let b = number(INTTY_U8,expected);
+    v.t == b.t && v.d == b.d
+}
+
+fn pair(x: &Exec, v: V, a: u64, b: u64) -> bool {
+    kind(v) == int_heap::ARRAY && len(&x.h,v.d) == 2 && byte(at(&x.h,v.d,0),a) && byte(at(&x.h,v.d,1),b)
+}
+
+fn padded(x: &Exec, v: V, prefix: &[u8]) -> bool {
+    if kind(v) != int_heap::ARRAY || len(&x.h,v.d) != 64 { return false; }
+    for i in 0usize..64 {
+        let value = if i < prefix.len() { prefix[i] as u64 } else { 0u64 };
+        if !byte(at(&x.h,v.d,i),value) { return false; }
+    }
+    true
+}
+
+fn function(p: &Image, id: usize) -> u64 { item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),id) }
+
+fn record(x: &Exec, p: &Image, id: usize) -> bool {
+    let ty = get(&p,function(&p,id),core_ids::FUNC_RET);
+    let v = x.returned;
+    image::tag(&p,ty) == core_ids::TY_STRUCT && kind(v) == int_heap::STRUCT
+        && v.t >> 32 == image::payload(&p,ty) && len(&x.h,v.d) == 2
+}
+
+fn fixed(x: &mut Exec, p: &Image, id: usize, mode: &[u8]) -> bool uses alloc,io {
+    int_state::reset(&mut x);
+    let a = array(&mut x,INTTY_U8,b"\xf5\x00\x00\x04");
+    let src = array(&mut x,INTTY_U32,b"\x00\x01");
+    let dst = array(&mut x,INTTY_U32,b"\x01\x02");
+    if equal(&mode,b"incoming") {
+        let args = [a.t,a.d,src.t,src.d,dst.t,dst.d];
+        return call(&mut x,&p,id,&args) && padded(&x,x.returned,b"\x00\xf5");
+    }
+    let b = array(&mut x,INTTY_U8,b"\xcb\x00\x00\x08");
+    let c = array(&mut x,INTTY_U8,b"\x0e\x09");
+    let d = array(&mut x,INTTY_U8,b"\x02\x03");
+    let root = number(INTTY_U32,2);
+    let args = [a.t,a.d,b.t,b.d,src.t,src.d,dst.t,dst.d,c.t,c.d,d.t,d.d,root.t,root.d];
+    if equal(&mode,b"at") { return call(&mut x,&p,id,&args) && pair(&x,x.returned,255,208); }
+    if !call(&mut x,&p,id,&args[0..12]) || !record(&x,&p,id) { return false; }
+    let out = x.returned.d;
+    padded(&x,at(&x.h,out,0),b"\x00\x0e\xff") && padded(&x,at(&x.h,out,1),b"\x00\x02\xd0")
+}
+
+fn owned(x: &mut Exec, p: &Image, id: usize, n: usize, two: bool) -> bool uses alloc,io {
+    int_state::reset(&mut x);
+    let end = if n == 1 { 0u8 } else { 1u8 };
+    let mut values: Vec<u8> = vec_new();
+    if !vec_try_reserve(&mut values,n) { return false; }
+    for i in 0usize..n { vec_push(&mut values,if i == 0 { 242u8 } else { 0u8 }); }
+    let a = array(&mut x,INTTY_U8,&values);
+    let ends = [end,end];
+    let src = array(&mut x,INTTY_U32,b"\x00\x00");
+    let dst = array(&mut x,INTTY_U32,&ends);
+    if two {
+        for i in 0usize..n { values[i] = 3; }
+        let b = array(&mut x,INTTY_U8,&values);
+        let c = array(&mut x,INTTY_U8,b"\x03\x08");
+        let d = array(&mut x,INTTY_U8,b"\x04\x02");
+        let args = [a.t,a.d,b.t,b.d,src.t,src.d,dst.t,dst.d,c.t,c.d,d.t,d.d];
+        if !call(&mut x,&p,id,&args) { return false; }
+    } else {
+        let args = [a.t,a.d,src.t,src.d,dst.t,dst.d];
+        if !call(&mut x,&p,id,&args) { return false; }
+    }
+    let out = x.returned;
+    if kind(out) != int_heap::VECTOR || len(&x.h,out.d) != n { return false; }
+    for i in 0usize..n {
+        let row = at(&x.h,out.d,i);
+        let hit = i == end as usize;
+        if !two {
+            if !byte(row,if hit { 255u64 } else { 0u64 }) { return false; }
+        } else if !hit {
+            if !pair(&x,row,0,0) { return false; }
+        } else if n == 1 {
+            if !pair(&x,row,255,30) { return false; }
+        } else if !pair(&x,row,11,6) { return false; }
+    }
+    true
+}
+
+fn fallible(x: &mut Exec, p: &Image, id: usize, fail: bool) -> bool uses alloc,io {
+    x.alloc_mode = if fail { int_state::FAILS_AT } else { int_state::NEVER_FAILS };
+    x.alloc_number = 0;
+    int_state::reset(&mut x);
+    let a = array(&mut x,INTTY_U8,b"\x04\x07");
+    let b = array(&mut x,INTTY_U32,b"");
+    let c = array(&mut x,INTTY_U32,b"");
+    let args = [a.t,a.d,b.t,b.d,c.t,c.d];
+    if !call(&mut x,&p,id,&args) || kind(x.returned) != int_heap::VARIANT { return false; }
+    let tag = int_eval::tag_of(&x.h,x.returned);
+    if fail { return x.allocations == 1 && tag == 1; }
+    if tag != 0 || len(&x.h,x.returned.d) != 1 { return false; }
+    let bytes = at(&x.h,x.returned.d,0);
+    kind(bytes) == int_heap::VECTOR && len(&x.h,bytes.d) == 2
+        && byte(at(&x.h,bytes.d,0),4) && byte(at(&x.h,bytes.d,1),7)
+}
+
+fn child(x: &mut Exec, v: V) -> V uses alloc {
+    if v.t == int_heap::EMPTY { return int_heap::plain(int_heap::NONE); }
+    let boxed = int_heap::wrap_one(&mut x.h,int_heap::BOXED,v);
+    int_heap::wrap_one(&mut x.h,int_heap::SOME,boxed)
+}
+
+fn node(x: &mut Exec, ty: u64, a: u64, b: u64, left: V, right: V) -> V uses alloc {
+    let l = child(&mut x,left);
+    let r = child(&mut x,right);
+    let d = int_heap::block(&mut x.h,8,4);
+    int_heap::set(&mut x.h,d,0,number(INTTY_U8,a));
+    int_heap::set(&mut x.h,d,1,number(INTTY_U8,b));
+    int_heap::set(&mut x.h,d,2,l);
+    int_heap::set(&mut x.h,d,3,r);
+    V { t: int_heap::STRUCT | (ty << 32), d: d }
+}
+
+// The bottom leaf is the only contributor along the alternating path.
+// Verify every row before the sibling and the final root, including the
+// saturated sum, so a truncated path or wrong traversal cannot pass.
+fn tree(x: &mut Exec, p: &Image, id: usize, mode: &[u8], depth: usize) -> bool uses alloc,io {
+    int_state::reset(&mut x);
+    let f = function(&p,id);
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    if image::len(&p,params) != 1 { return false; }
+    let local = get(&p,item(&p,params,0),core_ids::PARAM_LOCAL);
+    let arg = get(&p,item(&p,get(&p,f,core_ids::FUNC_LOCALS),local as usize),core_ids::LOCALDECL_TY);
+    if image::tag(&p,arg) != core_ids::TY_STRUCT { return false; }
+    let ty = image::payload(&p,arg);
+    let hidden = equal(&mode,b"hidden");
+    let mut v = if hidden { node(&mut x,ty,235,115,NOTHING,NOTHING) }
+        else { node(&mut x,ty,230,210,NOTHING,NOTHING) };
+    for i in 1usize..depth {
+        if i%2 == 0 { v = node(&mut x,ty,0,0,v,NOTHING); }
+        else { v = node(&mut x,ty,0,0,NOTHING,v); }
+    }
+    if hidden { v = node(&mut x,ty,60,10,v,NOTHING); }
+    else {
+        let right = node(&mut x,ty,8,3,NOTHING,NOTHING);
+        v = node(&mut x,ty,30,5,v,right);
+    }
+    let args = [v.t,v.d];
+    if !call(&mut x,&p,id,&args) { return false; }
+    let out = x.returned;
+    if hidden { return byte(out,130); }
+    if equal(&mode,b"root") { return pair(&x,out,255,218); }
+    if equal(&mode,b"record") {
+        return record(&x,&p,id) && byte(at(&x.h,out.d,0),255) && byte(at(&x.h,out.d,1),218);
+    }
+    if kind(out) != int_heap::VECTOR || len(&x.h,out.d) != depth+2 { return false; }
+    for i in 0usize..depth+2 {
+        let row = at(&x.h,out.d,i);
+        let a = if i < depth { 230u64 } else if i == depth { 8u64 } else { 255u64 };
+        let b = if i < depth { 210u64 } else if i == depth { 3u64 } else { 218u64 };
+        if equal(&mode,b"each") {
+            if !byte(row,a-b) { return false; }
+        } else if !pair(&x,row,a,b) { return false; }
+    }
+    true
+}
+
+fn check() -> Option<bool> uses alloc,env,fs,io {
+    let mode = std::file_args::path_argument(1)?;
+    let file = std::file_args::path_argument(2)?;
+    let target = std::file_args::path_argument(3)?;
+    let p = lproof_core::load(&file)?;
+    let id = leval_pure::function(&p,&target);
+    if id == leval_pure::NOWHERE { return None; }
+    let mut x = int_state::exec(&p);
+    let checked = int_run::check_constants(&mut x,&p);
+    if checked.bad.len() != 0 || checked.undecided.len() != 0 { return None; }
+    if equal(&mode,b"at") || equal(&mode,b"nodes") || equal(&mode,b"incoming") {
+        return Some(fixed(&mut x,&p,id,&mode));
+    }
+    if equal(&mode,b"owned-nodes") || equal(&mode,b"owned-incoming") {
+        let lengths = [1usize,4,64,65,4096];
+        for i in 0usize..lengths.len() {
+            if !owned(&mut x,&p,id,lengths[i],equal(&mode,b"owned-nodes")) { return None; }
+        }
+        return Some(true);
+    }
+    if equal(&mode,b"fallible") {
+        return Some(fallible(&mut x,&p,id,false) && fallible(&mut x,&p,id,true));
+    }
+    if equal(&mode,b"hidden") { return Some(tree(&mut x,&p,id,&mode,16384)); }
+    if equal(&mode,b"record") { return Some(tree(&mut x,&p,id,&mode,1)); }
+    if equal(&mode,b"root") || equal(&mode,b"each") || equal(&mode,b"both") {
+        return Some(tree(&mut x,&p,id,&mode,1) && tree(&mut x,&p,id,&mode,8193));
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    if check() == Some(true) { return 0; }
+    eprint_bytes(b"published output failed independent Core execution\n");
+    1
+}

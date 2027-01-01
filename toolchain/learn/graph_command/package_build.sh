@@ -66,7 +66,8 @@ add learn/minimize_command lmin_ wide shape json
 add learn/numeric_command lnum_ read shape dynamic exact fit heads measure report rows text
 add src '' lex
 add learn '' emissions readout real
-add learn/records '' branches
+add learn/writers '' labels row_layout observe tree_input
+add learn/records '' branches panel record_core emit
 add learn/hidden_fold '' forest train
 add learn/hidden_graph '' data network
 add learn/sequence '' decoder encoder fit handoff heads sequence trials
@@ -76,12 +77,12 @@ add learn/predicate '' classify decision feedback predicate split
 add learn/function '' deadline expressions full function ordering program rules
 add learn/length '' gate
 add learn/structured '' affine attributes beam scalar
-add learn/dynamic '' element inputs layout
+add learn/dynamic '' element inputs layout columns
 add learn/graph_command lgra_ text clip decision program handoff stream loop stop sequence units edges columns hidden \
-    outputs feature graph dynamic
+    outputs feature graph dynamic records
 add learn/structured_command lstr_ text rows model body tree scalar vector ranks outputs task json report inputs \
     forest observe fit ending decoder fits custom fold graphs train
-add learn/refine_command lref_ rules text trial
+add learn/refine_command lref_ rules text admission trial
 add learn/compare_command lcmp_ align cases claim code contract control digest domain finite fusion induct laws lean \
     lean_body lean_hint lean_module lean_text load loops model order path predicate prove refine reserve rows sym symbolic \
     typed witness words

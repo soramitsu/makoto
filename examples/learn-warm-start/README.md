@@ -8,12 +8,13 @@ allows a setting of 170. A tighter target of 5 needs at least 195. The
 Run these commands from the repository root. The learner generates the
 input pairs, runs the original search and writes a new checked package.
 
+Use the [installed Kamotsu](../../README.md#build-from-source) or put the `bin`
+directory of a [local build](../../docs/learn.md#try-an-example) first on `PATH`.
+
 ```sh
-cargo build --release --locked -p kamotsu
-k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
 out="$(mktemp -d)/learned"
-"$k" --package examples/learn-warm-start learn --item x::y --warm-start --out "$out"
-"$k" --package "$out" test
+kamotsu --package examples/learn-warm-start learn --item x::y --warm-start --out "$out"
+kamotsu --package "$out" test
 cat "$out/src/x.mkt"
 ```
 

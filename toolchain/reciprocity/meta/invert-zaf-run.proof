@@ -1,0 +1,48 @@
+; The recursive command starts before the charge and the cache probe.
+; On a miss the branch sees the three fields read from that same heap.
+(type ZafArm (-> MsWord BiI MsWord MsWord MsWord JzFlow))
+(def ZafMemo (-> JwIndex JzAddr RwAddr MsWord MsWord)
+  (fn idx JwIndex addr JzAddr S RwAddr root MsWord (S (addr S (FsSix (idx root))))))
+(def ZafNext (-> JwIndex JzAddr JzSize BiI ZafArm MsWord BiI RwAddr CxCmd)
+  (fn idx JwIndex addr JzAddr len JzSize max BiI arm ZafArm root MsWord depth BiI S RwAddr
+    (let choose (fn k MsWord x MsWord y MsWord (JzSend (arm root depth k x y)))
+      (CpMemo (addr S) (len S) max (idx root)
+        (JzFields (addr S) (len S) max (idx root) choose)))))
+(def ZafRun (-> JwIndex JzAddr JzSize BiI ZafArm JzCall)
+  (fn idx JwIndex addr JzAddr len JzSize max BiI arm ZafArm root MsWord depth BiI
+      S RwAddr budget BiI E RwAddr r BiI w MsWord
+    (CxOk (CpGuard (addr S) (len S) max (idx root) depth
+      (ZafNext idx addr len max arm root depth S)) S budget (CxExit E r w))))
+
+; The branch starts after the debit. The exit cannot change the
+; returned handle, heap or remaining budget.
+(thm ZafMiss
+  (-> BiInj BiSep
+    (Pi idx JwIndex addr JzAddr len JzSize max BiI arm ZafArm root MsWord depth BiI
+      S RwAddr budget BiI E RwAddr r BiI w MsWord
+    (let step (arm root depth (XzTag idx addr S root) (XzFun idx addr S root) (XzArg idx addr S root))
+      (-> (BiNat depth)
+          (McWordEq (ZafMemo idx addr S root) McZero)
+          (ZafRun idx addr len max arm root depth S budget E r w)
+          (Pi P Prop (-> (Pi mid BiI
+            (-> (FgCost FgLimit depth budget mid) (step S mid E r w) P)) P))))))
+  (fn inj BiInj sep BiSep idx JwIndex addr JzAddr len JzSize max BiI arm ZafArm root MsWord depth BiI
+      S RwAddr budget BiI E RwAddr r BiI w MsWord
+    (let step (arm root depth (XzTag idx addr S root) (XzFun idx addr S root) (XzArg idx addr S root))
+    (fn nat (BiNat depth)
+        empty (McWordEq (ZafMemo idx addr S root) McZero)
+        run (ZafRun idx addr len max arm root depth S budget E r w)
+      (fn P Prop give (Pi mid BiI (-> (FgCost FgLimit depth budget mid) (step S mid E r w) P))
+        (let choose (fn k MsWord x MsWord y MsWord (JzSend (arm root depth k x y)))
+        (let j (idx root)
+        (let i (FgThird j)
+        (let ok (CxExit E r w)
+          (SzMiss inj sep (addr S) (len S) max j depth choose S budget ok nat empty run P
+            (fn mid BiI cost (FgCost FgLimit depth budget mid)
+                loose (BiLt i (len S)) closed (McWordEq (S (addr S i)) McZero)
+                memo (BiLt (FsSix j) (len S)) first (BiLt j (len S))
+                arg (BiLt (BiS j) (len S)) last (BiLt (BiS (BiS j)) (len S))
+                call (CxOk (JzSend step) S mid ok)
+              (call P
+                (fn H RwAddr c BiI v MsWord branch (step S mid H c v) exit (ok H c v)
+                  (give mid cost (exit (step S mid) branch)))))))))))))))

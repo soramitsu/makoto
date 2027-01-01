@@ -9,16 +9,11 @@ validate the program first. Build and check them after
 sh toolchain/interp/check.sh target/toolchain/makoto-seed
 ```
 
-The [build script](build.sh) uses the supplied seed or checked compiler
-to build a private copy of the [Makoto emitter](../src/emit.mkt) with
-the [line flush change](compiler.patch). The pinned seed buffers redirected
-output. In `core-run`, `println()` flushes standard output and checks for
-write errors. The [pipe test](check.sh) waits for [`talk`](cases/talk.core.json)
-to print `first` before sending input. This exercises the same executable
-build as the package driver, with default buffering.
-
-The build needs `patch` and a C11 compiler for the host. Set `HOST_CC` to
-select that compiler when cross-compiling. `CC` builds the target program.
+In `core-run`, `println()` flushes standard output and checks for write
+errors, as in every program that the seed compiles. The [pipe
+test](check.sh) waits for [`talk`](cases/talk.core.json) to print `first`
+before sending input. This exercises the same executable build as the
+package driver, with default buffering.
 
 The stored answers in [cases](cases) come from the Rust compiler and its
 tests, or were worked out by hand from the specification. No answer comes
@@ -47,3 +42,37 @@ its walk, which is far beyond the 64 levels that source text may have, and
 `Map` keys that nest deeper than 8,192 levels. A proof step whose nested
 `forall` binders and steps need more than 1,024 calls ends the program with
 status 101.
+
+A run ends with `resource limit` when it passes 10,000,000 steps, 2,000 active
+calls, 64 MiB of output, or 2,097,152 bytes of `scratch_bytes` loans at one
+time. One specification expression may take 2,000,000 steps and 1,000 nested
+calls. The numbers are in [int_state.mkt](int_state.mkt). They bound the
+interpreter only. A compiled program has the limits of its host.
+
+A run keeps the first 1,000 records of each kind, such as failed or undecided
+checks, and counts the others.
+
+## What a check is called
+
+A failed or undecided check has the name of the obligation that it belongs to
+when there is one ([chapter 04](../../kotowari/04-verification.md)). Three kinds
+have no obligation of their own.
+
+- `ITEM#entry.CLASS.N` is a `requires` clause, or the predicate of a refined
+  parameter, that the runner checks when it calls a function itself.
+- `LEMMA#d.lemma.N` is a conclusion of a called lemma that has a body. An axiom
+  has none, because nothing proves it.
+- At a call, the numbers of the `refinement` checks of the contract continue
+  those of the ghost arguments.
+
+An example first evaluates its stated values and the `requires` clauses with
+them. The run after that does not check the clauses again.
+
+`assert forall` runs its proof once for every value of the ranges. A binder
+with a type and no range gives an undecided check with the text `unbounded
+assert forall`.
+
+A recursive specification function keeps its latest result within one run. A
+call with the same arguments takes this result when enough steps and depth are
+left, and it is charged the same steps. So a limit stops the same programs with
+and without it.

@@ -1,0 +1,156 @@
+// Read a published model independently of the training and timing code.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::text_is;
+use ltrain_timings::integer;
+use ltrain_timings::array;
+use std::bytes::equal;
+
+fn variants(d: &Doc, root: usize, label: &[u8], rows: i64) -> bool uses alloc {
+    let ranks = at(&d,root,b"attempts.0.ranks");
+    let other = at(&d,root,b"attempts.1.optimization");
+    array(&d,find(&d,root,b"attempts"),2) && ltrain_timings::accepted(&d,root,rows) == 2
+        && text_is(&d,at(&d,root,b"attempts.0.optimization"),&label)
+        && other != NONE && kind(&d,other) == cert_value::NULL
+        && array(&d,ranks,1) && cert_value::same(&d,ranks,&d,at(&d,root,b"attempts.1.ranks"))
+}
+
+fn details(d: &Doc, root: usize, name: &[u8]) -> bool uses alloc {
+    if equal(&name,b"static") {
+        return text_is(&d,find(&d,root,b"selection"),b"static")
+            && cert_value::is_true(&d,at(&d,root,b"attempts.0.accepted"))
+            && at(&d,root,b"attempts.0.native") == NONE;
+    }
+    let model = find(&d,root,b"model");
+    if equal(&name,b"tone") {
+        if ltrain_timings::accepted(&d,root,256) < 2 { return false; }
+        let winner = integer(&d,root,b"selected_attempt");
+        let trial = integer(&d,model,b"selected_trial");
+        let trials = find(&d,model,b"trials");
+        if trial < 0 || trials == NONE || kind(&d,trials) != cert_value::ARRAY
+            || trial as usize >= cert_value::size(&d,trials) { return false; }
+        let rank = integer(&d,cert_value::nth(&d,trials,trial as usize),b"rank");
+        let row = cert_value::nth(&d,find(&d,root,b"attempts"),winner as usize);
+        return rank >= 0 && rank == integer(&d,row,b"ranks.0");
+    }
+    let exact = integer(&d,root,b"validation.exact");
+    let features = find(&d,model,b"active_features");
+    if equal(&name,b"list") {
+        return exact == 4 && integer(&d,model,b"subtree_max_error") == 0 && array(&d,features,2)
+            && text_is(&d,at(&d,features,b"0"),b"tail.result")
+            && text_is(&d,at(&d,features,b"1"),b"tail?");
+    }
+    if equal(&name,b"fold-deep") {
+        return exact == 33 && text_is(&d,find(&d,root,b"selection"),b"static")
+            && integer(&d,model,b"training_nodes") == 126;
+    }
+    if equal(&name,b"fold-auto") {
+        let inputs = integer(&d,root,b"validation.inputs");
+        return inputs == 32 && exact == inputs && ltrain_timings::accepted(&d,root,inputs) > 0
+            && text_is(&d,find(&d,model,b"family"),b"fold") && integer(&d,model,b"training_nodes") > inputs
+            && integer(&d,model,b"subtree_max_error") == 0 && integer(&d,root,b"validation.max_error") == 0;
+    }
+    if equal(&name,b"drops") {
+        return exact == 32 && text_is(&d,find(&d,root,b"selection"),b"static")
+            && text_is(&d,find(&d,model,b"architecture"),b"fold")
+            && text_is(&d,find(&d,model,b"family"),b"affine")
+            && text_is(&d,find(&d,model,b"encoder"),b"sequence")
+            && array(&d,features,1) && text_is(&d,at(&d,features,b"0"),b"drops");
+    }
+    if equal(&name,b"paths") || equal(&name,b"relay") {
+        let long = equal(&name,b"relay");
+        let rows = if long { 12i64 } else { 25 };
+        let depth = if long { 4i64 } else { 2 };
+        return exact == rows && ltrain_timings::accepted(&d,root,rows) > 0
+            && integer(&d,model,b"hops") == depth && integer(&d,root,b"validation.max_error") == 0
+            && text_is(&d,find(&d,model,b"family"),b"gnn")
+            && array(&d,find(&d,model,b"layers"),depth as usize);
+    }
+    if equal(&name,b"window") {
+        return exact == 256 && variants(&d,root,b"endpoints",64)
+            && text_is(&d,at(&d,root,b"validation.sampling"),b"generated")
+            && array(&d,features,2) && text_is(&d,at(&d,features,b"0"),b"first")
+            && text_is(&d,at(&d,features,b"1"),b"last");
+    }
+    if !text_is(&d,find(&d,model,b"encoder"),b"recursive") { return false; }
+    if equal(&name,b"history") { return exact == 12 && variants(&d,root,b"direct-fields",12); }
+    equal(&name,b"tree") && exact == 16 && variants(&d,root,b"direct-fields",16)
+        && array(&d,features,3) && text_is(&d,at(&d,features,b"0"),b"root.value")
+        && text_is(&d,at(&d,features,b"1"),b"root.left.value")
+        && text_is(&d,at(&d,features,b"2"),b"root.right.value")
+}
+
+// The first list contract allows any result for six edges. Check that
+// the interpreter observed exactly six and the native example also ran.
+fn six_edges(lines: &[u8]) -> bool uses alloc {
+    let mut seen = false;
+    let mut native = false;
+    let mut i = 0usize;
+    while i < lines.len() decreases lines.len()-i {
+        let end = std::bytes::find(&lines,b"\n",i);
+        let mut d = cert_value::new();
+        let mut why: Vec<u8> = vec_new();
+        let e = cert_json::any(&lines[i..end],&mut d,&mut why);
+        if e == NONE || !text_is(&d,find(&d,e,b"schema"),b"makoto.kamotsu.message.v0")
+            || text_is(&d,find(&d,e,b"severity"),b"error") { return false; }
+        if text_is(&d,find(&d,e,b"kind"),b"example") && text_is(&d,find(&d,e,b"name"),b"list::@example1") {
+            if !cert_value::is_true(&d,find(&d,e,b"passed")) { return false; }
+            if text_is(&d,find(&d,e,b"mode"),b"interpreter") {
+                if seen || !cert_value::is_true(&d,find(&d,e,b"stated_outcome_matches")) { return false; }
+                seen = true;
+            } else if text_is(&d,find(&d,e,b"mode"),b"native") {
+                let skip = find(&d,e,b"skipped");
+                if native || skip == NONE || kind(&d,skip) != cert_value::BOOL || cert_value::is_true(&d,skip) { return false; }
+                native = true;
+            }
+        }
+        i = end;
+        if i < lines.len() { i += 1; }
+    }
+    seen && native
+}
+
+fn check() -> Option<bool> uses alloc,env,fs {
+    let name = std::file_args::path_argument(1)?;
+    let lines = std::file_args::read_argument(2,16777216)?;
+    if equal(&name,b"six-edges") { return Some(six_edges(&lines)); }
+    if equal(&name,b"refused") { return Some(ltrain_messages::refused(&lines,b"K0603",b"")); }
+    let saved = std::file_args::read_argument(3,16777216)?;
+    let item = std::file_args::path_argument(4)?;
+    let target = std::file_args::path_argument(5)?;
+    let mut d = cert_value::new();
+    let event = ltrain_messages::message(&mut d,&lines,b"learn");
+    if event == NONE { return None; }
+    let report = find(&d,event,b"report");
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::any(&saved,&mut d,&mut problem);
+    if report == NONE || root == NONE { return None; }
+    Some(cert_value::same(&d,report,&d,root) && text_is(&d,find(&d,root,b"schema"),b"makoto.learn.v1")
+        && text_is(&d,find(&d,root,b"item"),&item) && text_is(&d,find(&d,root,b"as"),&target)
+        && integer(&d,root,b"proof.obligations") > 0 && integer(&d,root,b"proof.assumptions") == 0
+        && details(&d,root,&name))
+}
+
+// Write the two long vectors only after fitting. They straddle the
+// 4096-element guard and differ by exactly one more falling pair.
+fn ordered_examples() uses alloc,io {
+    let mut out = cert_text::copy(b"\nexample preview([1,1,1,1,0,0,0,0]) admits 1;\n");
+    cert_text::put(&mut out,b"example preview([1,0,1,0,1,0,1,0]) admits 4;\n");
+    for pairs in 2048usize..2050 {
+        cert_text::put(&mut out,b"example preview([255,0");
+        for i in 1usize..pairs { cert_text::put(&mut out,b",255,0"); }
+        if pairs == 2048 { cert_text::put(&mut out,b"]) admits 2048;\n"); }
+        else { cert_text::put(&mut out,b"]) admits 0;\n"); }
+    }
+    print_bytes(&out);
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let name = match std::file_args::path_argument(1) { Some(n) => n, None => { return 1; }, };
+    if equal(&name,b"ordered-examples") { ordered_examples(); return 0; }
+    if check() == Some(true) { return 0; }
+    1
+}

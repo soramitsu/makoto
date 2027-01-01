@@ -12,9 +12,15 @@ else
     bin=$(CDPATH="" cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
 fi
 
-compiler=$(command -v "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}")
+# The host builds with KAMOTSU if it is set and with MAKOTO_DRIVER otherwise.
+compiler=$(command -v "${KAMOTSU:-${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}}")
 REAL_DRIVER=$(CDPATH='' cd -- "$(dirname "$compiler")" && pwd)/$(basename "$compiler")
 HOST=$here/../path_evidence.sh
+host() {
+    used=$1
+    shift
+    if [ -n "${KAMOTSU:-}" ]; then KAMOTSU="$used" sh "$HOST" "$@"; else MAKOTO_DRIVER="$used" sh "$HOST" "$@"; fi
+}
 export PATH_CONTROLS="$bin"
 ARCHIVE=$dir/retained
 export REAL_DRIVER ARCHIVE
@@ -39,15 +45,19 @@ printf '%s' 'not the accepted proof' >"$ARCHIVE/refutation.lrat"
 exec "$REAL_DRIVER" "$@"
 SH
 chmod +x replace
-MAKOTO_DRIVER="$dir/replace" sh "$HOST" --problem problem --replay "$ARCHIVE" >actual
+host "$dir/replace" --problem problem --replay "$ARCHIVE" >actual
 cmp expected actual
 test "$(cat "$ARCHIVE/problem.cnf")" = 'not the regenerated formula'
 test "$(cat "$ARCHIVE/refutation.lrat")" = 'not the accepted proof'
+# The other cases need no new build.
+MAKOTO_RUP_CHECK=$dir/rup_check
+sh "$here/../../toolchain.sh" --checker "$here/../../rup_check" "$MAKOTO_RUP_CHECK"
+export MAKOTO_RUP_CHECK
 
 reject() {
     reason=$1
     shift
-    if MAKOTO_DRIVER="$REAL_DRIVER" sh "$HOST" --problem problem "$@" >out 2>error; then
+    if host "$REAL_DRIVER" --problem problem "$@" >out 2>error; then
         echo "accepted changed proof input ($reason)" >&2
         exit 1
     fi
@@ -108,7 +118,7 @@ cmp valid generated/refutation.lrat
 
 # A prefix before the final row distinguishes truncation from emptiness.
 printf '3 1 -1 0 0\n4 0 1 2 0\n' >"$cert"
-MAKOTO_DRIVER="$REAL_DRIVER" sh "$HOST" --problem problem --replay "$ARCHIVE" --mutations >result
+host "$REAL_DRIVER" --problem problem --replay "$ARCHIVE" --mutations >result
 test "$(cat result)" = '["changed formula","empty proof","truncated proof","missing hints","missing hints (native)"]'
 printf '3 1 -1 0 0\n' >unfinished
 if "$bin" mutations problem unfinished >out 2>error; then exit 1; fi

@@ -53,10 +53,10 @@ See the [algorithm](../../../../docs/learn-minimize.md) and
 
 ## Rejected alternatives
 
-* [Switching after the second fit](early.patch) from the midpoint
+* Switching after the second fit[^source-twins-early] from the midpoint
   between that fit and the best measurement led to hits at 710 and
   761. It worsened the best cost on [52 calls on 2277](early.csv.gz).
-* [Dropping the recency and equal-count checks](broad.patch) also
+* Dropping the recency and equal-count checks[^source-twins-broad] also
   selected 2059 and 2089. On [2059](broad.csv.gz) it reached the target
   102 calls earlier but worsened 709 best values. On 2089 it delayed the
   hit from 744 to 846 and worsened 1,717 best values. The final rule
@@ -284,7 +284,7 @@ The 37 trial files include the `twins-early` and `twins-broad` pilots
 against `sweep`. The archived experiments shared a busy host and
 many ran concurrently, so absolute times may vary.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-twins-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -292,3 +292,9 @@ original Rust sources. Makoto reruns produce new timings.
 | Both versions of minimize.rs | `bd879cf743a5529b39a37952eed5b3eb4e3f7b378e824294c58078aa83044676` |
 | Previous minimize/block.rs | `8ca69bf59b169d11f8795b2ff35a22e8c6e54323ba4190a519a944f29f10d581` |
 | Updated minimize/block.rs | `bf93d887f802fbb10c763d146695ec7151102a31a3e8b1e653463ee594fb6274` |
+
+[^source-twins-early]: `git show 955093ddf:examples/learn-minimize/scaling/twins/early.patch`
+
+[^source-twins-broad]: `git show 955093ddf:examples/learn-minimize/scaling/twins/broad.patch`
+
+[^source-twins-previous]: `git show 955093ddf:examples/learn-minimize/scaling/twins/previous.patch`

@@ -21,7 +21,7 @@ ask_dir=$dir
 . "$here/ask_checker.sh"
 fail() { echo "$1" >&2; exit 1; }
 tool() {
-    sh "$here/../toolchain.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/$1" "$dir/${1##*/}" >&2 || return 1
+    sh "$here/../toolchain.sh" --checker "$here/$1" "$dir/${1##*/}" >&2 || return 1
     echo "$dir/${1##*/}"
 }
 PATH_CONTROLS=${PATH_CONTROLS:-$(tool path_controls)}

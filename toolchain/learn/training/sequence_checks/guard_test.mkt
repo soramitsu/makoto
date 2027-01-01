@@ -1,0 +1,39 @@
+// Run a rejected call and five positions in the same interpreter.
+use int_state::Exec;
+use image::Image;
+
+fn position(x: &mut Exec, p: &Image, id: usize, k: u64, expected: bool) -> bool uses alloc,io {
+    int_state::reset(&mut x);
+    let byte = int_heap::number(core_ids::INTTY_U8,1);
+    let index = int_heap::number(core_ids::INTTY_USIZE,k);
+    let args = [byte.t,byte.d,byte.t,byte.d,index.t,index.d];
+    let empty: [u64; 0] = [];
+    let mut why: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,id as u64,&args,&empty,&mut why);
+    let want = int_heap::boolean(expected);
+    frame != 0 && int_run::call(&mut x,&p,frame,true) && x.stop == int_state::RUNNING
+        && lproof_core::clean(&x) && x.returned.t == want.t && x.returned.d == want.d
+}
+
+fn check() -> Option<bool> uses alloc,env,fs,io {
+    let file = std::file_args::path_argument(1)?;
+    let p = lproof_core::load(&file)?;
+    let id = leval_pure::function(&p,b"flow::halt");
+    if id == leval_pure::NOWHERE { return None; }
+    let mut x = int_state::exec(&p);
+    let constants = int_run::check_constants(&mut x,&p);
+    if constants.bad.len() != 0 || constants.undecided.len() != 0 { return None; }
+    int_state::reset(&mut x);
+    let empty: [u64; 0] = [];
+    let mut why: Vec<u8> = vec_new();
+    if int_run::prepare(&mut x,&p,id as u64,&empty,&empty,&mut why) != 0 || why.len() == 0 { return None; }
+    Some(position(&mut x,&p,id,0,false) && position(&mut x,&p,id,256,false)
+        && position(&mut x,&p,id,257,false) && position(&mut x,&p,id,258,true)
+        && position(&mut x,&p,id,514,true))
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    if check() == Some(true) { return 0; }
+    eprint_bytes(b"guard position replay failed\n");
+    1
+}

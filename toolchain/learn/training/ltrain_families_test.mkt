@@ -1,0 +1,173 @@
+// Check the integrated dispatch decisions against the recorded panels,
+// including the observations that were held out of wide training.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::size;
+use cert_value::text_is;
+use std::bytes::equal;
+
+fn number(d: &Doc, row: usize, path: &[u8]) -> i64 {
+    let n = at(&d,row,&path);
+    if n == NONE || kind(&d,n) != cert_value::INTEGER { return -1; }
+    cert_value::value(&d,n)
+}
+
+fn length(d: &Doc, row: usize, path: &[u8], n: usize) -> bool {
+    let items = at(&d,row,&path);
+    items != NONE && kind(&d,items) == cert_value::ARRAY && size(&d,items) == n
+}
+
+fn matches(d: &Doc, row: usize, path: &[u8], value: &[u8]) -> bool {
+    text_is(&d,at(&d,row,&path),&value)
+}
+
+fn induced(d: &Doc, m: usize, previous: usize) -> bool uses alloc {
+    let queries = number(&d,m,b"additional_queries");
+    let costs = find(&d,m,b"cost_table_digest");
+    if !matches(&d,m,b"architecture",b"induced") || !matches(&d,m,b"family",b"program")
+        || find(&d,m,b"representation") != NONE || !length(&d,m,b"program",1)
+        || queries < 0 || queries + 512 != number(&d,m,b"observations") || costs == NONE
+        || number(&d,m,b"search.fallbacks") != 0 || number(&d,m,b"search.work_limit") != 16777216
+        || number(&d,m,b"search.rounds") != 1 || number(&d,m,b"search.candidates") != 1
+        || number(&d,m,b"search.peak_classes") != 1 { return false; }
+    if previous == NONE {
+        return matches(&d,m,b"ranking",b"size") && kind(&d,costs) == cert_value::NULL;
+    }
+    let digest = cert_value::text(&d,costs);
+    matches(&d,m,b"ranking",b"learned") && kind(&d,costs) == cert_value::STRING
+        && digest.len() == 71 && std::bytes::starts_with(&digest,b"sha256:")
+        && number(&d,previous,b"additional_queries") == queries
+        && cert_value::same(&d,find(&d,m,b"program"),&d,find(&d,previous,b"program"))
+        && cert_value::same(&d,find(&d,m,b"search"),&d,find(&d,previous,b"search"))
+}
+
+fn reading(d: &Doc, root: usize, name: &[u8], previous: usize) -> bool uses alloc {
+    let m = find(&d,root,b"model");
+    let v = find(&d,root,b"validation");
+    if !matches(&d,root,b"item",b"tone::exact") || !matches(&d,root,b"as",b"tone::preview")
+        || number(&d,m,b"scalar_coordinates") != 31 || !length(&d,m,b"active_features",1)
+        || !matches(&d,m,b"active_features.0",b"r.signal.level")
+        || number(&d,v,b"training.inputs") != 512 || number(&d,v,b"training.exact") != 512
+        || number(&d,v,b"random_holdout.inputs") != 4096 || number(&d,v,b"random_holdout.exact") != 4096
+        || number(&d,v,b"boundary_holdout.inputs") != 512 || number(&d,v,b"boundary_holdout.exact") != 512
+        || number(&d,v,b"inputs") != 5120 || number(&d,v,b"exact") != 5120 || number(&d,v,b"max_error") != 0 { return false; }
+    if equal(&name,b"auto-default") || equal(&name,b"auto-named") {
+        return matches(&d,m,b"architecture",b"auto") && matches(&d,m,b"family",b"affine");
+    }
+    if find(&d,m,b"trials") != NONE { return false; }
+    if equal(&name,b"bt") {
+        return matches(&d,m,b"architecture",b"bit-tree") && matches(&d,m,b"family",b"bit-tree");
+    }
+    if find(&d,m,b"trees") != NONE { return false; }
+    if equal(&name,b"discover") {
+        return matches(&d,m,b"architecture",b"discovered") && matches(&d,m,b"family",b"graph")
+            && length(&d,m,b"graph.nodes",0);
+    }
+    if find(&d,m,b"graph") != NONE { return false; }
+    if equal(&name,b"induce") || equal(&name,b"ranked") { return induced(&d,m,previous); }
+    if !matches(&d,m,b"architecture",b"learned") { return false; }
+    if equal(&name,b"repr") {
+        return matches(&d,m,b"family",b"numeric-expansion") && length(&d,m,b"representation.axes.0.scales",1)
+            && number(&d,m,b"representation.axes.0.scales.0") == 1;
+    }
+    let queries = number(&d,m,b"additional_queries");
+    equal(&name,b"memory") && matches(&d,m,b"family",b"memory")
+        && queries >= 0 && number(&d,m,b"observations") == queries + 512
+        && find(&d,m,b"representation") == NONE && find(&d,m,b"program") == NONE
+}
+
+fn structured(d: &Doc, root: usize, name: &[u8]) -> bool {
+    let m = find(&d,root,b"model");
+    let exact = number(&d,root,b"validation.exact");
+    if equal(&name,b"fold-wide") {
+        return matches(&d,m,b"family",b"fold") && matches(&d,m,b"encoder",b"hidden-fold")
+            && number(&d,m,b"hidden_width") == 2 && length(&d,m,b"features",16)
+            && number(&d,m,b"training_nodes") == 146 && number(&d,m,b"subtree_max_error") == 0;
+    }
+    if equal(&name,b"fold-static") {
+        return matches(&d,m,b"family",b"fold") && matches(&d,m,b"encoder",b"postorder")
+            && number(&d,m,b"training_nodes") == 108 && number(&d,m,b"subtree_max_error") == 0
+            && length(&d,m,b"active_features",3) && matches(&d,m,b"active_features.0",b"value")
+            && matches(&d,m,b"active_features.1",b"left.result") && matches(&d,m,b"active_features.2",b"right.result")
+            && matches(&d,root,b"validation.sampling",b"provided") && exact == 32;
+    }
+    if equal(&name,b"feat") {
+        let signed = at(&d,m,b"edge_weights.1");
+        return matches(&d,m,b"encoder",b"feature-graph") && number(&d,m,b"training_rows") == 128
+            && length(&d,m,b"node_weights",2) && number(&d,m,b"node_weights.0") == 1 && number(&d,m,b"node_weights.1") == 2
+            && length(&d,m,b"edge_weights",2) && number(&d,m,b"edge_weights.0") == 2
+            && signed != NONE && kind(&d,signed) == cert_value::INTEGER && cert_value::value(&d,signed) == -1;
+    }
+    if equal(&name,b"out-at") { return true; }
+    let trials = find(&d,m,b"trials");
+    if !matches(&d,m,b"encoder",b"graph") || trials == NONE || kind(&d,trials) != cert_value::ARRAY { return false; }
+    for i in 0usize..size(&d,trials) {
+        let t = cert_value::nth(&d,trials,i);
+        let rank = find(&d,t,b"rank");
+        if equal(&name,b"pick") && exact == 24 && matches(&d,t,b"family",b"affine")
+            && number(&d,t,b"score.exact") == 24 { return true; }
+        if equal(&name,b"gr-two") && exact == 25 && matches(&d,m,b"family",b"gnn") && number(&d,m,b"hops") == 2
+            && number(&d,m,b"training_rows") == 25 && number(&d,t,b"capacity") == 1
+            && matches(&d,t,b"rejection",b"error budget") && rank != NONE && kind(&d,rank) == cert_value::NULL { return true; }
+    }
+    false
+}
+
+fn check() -> Option<bool> uses alloc,env,fs {
+    let name = std::file_args::path_argument(1)?;
+    let bytes = std::file_args::read_argument(2,16777216)?;
+    if equal(&name,b"refused") {
+        let reason = std::file_args::path_argument(3)?;
+        return Some(reason.len() > 0 && ltrain_messages::refused(&bytes,b"K0603",&reason));
+    }
+    let expected = std::file_args::read_argument(3,16777216)?;
+    let mut problem: Vec<u8> = vec_new();
+    let mut d = cert_value::new();
+    let root = cert_json::any(&bytes,&mut d,&mut problem);
+    let reference = cert_json::any(&expected,&mut d,&mut problem);
+    if root == NONE || reference == NONE { return None; }
+    let accepted = at(&d,root,b"attempts.0.accepted");
+    let choice = at(&d,root,b"attempts.0.optimization");
+    if !matches(&d,root,b"schema",b"makoto.learn.v1") || !matches(&d,root,b"selection",b"static")
+        || number(&d,root,b"proof.obligations") <= 0 || number(&d,root,b"proof.assumptions") != 0
+        || number(&d,root,b"selected_attempt") != 0 || !length(&d,root,b"attempts",1)
+        || accepted == NONE || kind(&d,accepted) != cert_value::BOOL || !cert_value::is_true(&d,accepted)
+        || choice == NONE || kind(&d,choice) != cert_value::NULL || at(&d,root,b"attempts.0.native") != NONE
+        || !cert_value::same(&d,find(&d,root,b"validation"),&d,reference) { return Some(false); }
+    if equal(&name,b"fold-static") || equal(&name,b"fold-wide") || equal(&name,b"out-at") || equal(&name,b"pick")
+        || equal(&name,b"feat") || equal(&name,b"gr-two") {
+        let text = std::file_args::path_argument(4)?;
+        let count = std::decimal::parse_i64(&text)?;
+        let item = std::file_args::path_argument(5)?;
+        let target = std::file_args::path_argument(6)?;
+        let before = std::file_args::read_argument(7,16777216)?;
+        let after = std::file_args::read_argument(8,16777216)?;
+        let first = ltrain_messages::message(&mut d,&before,b"check");
+        let last = ltrain_messages::message(&mut d,&after,b"check");
+        if first == NONE || last == NONE { return None; }
+        let input = cert_value::text(&d,find(&d,first,b"sources"));
+        let output = cert_value::text(&d,find(&d,last,b"sources"));
+        return Some(input.len() == 71 && output.len() == 71 && !equal(&input,&output)
+            && matches(&d,root,b"input_sources",&input) && matches(&d,root,b"output_sources",&output)
+            && matches(&d,root,b"item",&item) && matches(&d,root,b"as",&target)
+            && count == number(&d,root,b"proof.obligations") && structured(&d,root,&name)
+            && length(&d,root,b"attempts.0.ranks",1) && number(&d,root,b"attempts.0.ranks.0") == 0);
+    }
+    let mut previous = NONE;
+    if equal(&name,b"ranked") {
+        let original = std::file_args::read_argument(4,16777216)?;
+        let first = cert_json::any(&original,&mut d,&mut problem);
+        if first == NONE { return None; }
+        previous = find(&d,first,b"model");
+        if previous == NONE { return None; }
+    }
+    Some(length(&d,root,b"attempts.0.ranks",0) && reading(&d,root,&name,previous))
+}
+
+fn main() -> u8 uses alloc,env,fs {
+    if check() == Some(true) { return 0; }
+    1
+}

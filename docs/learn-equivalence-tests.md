@@ -3,17 +3,57 @@
 The Rust paths and test names in this map are historical identifiers.
 
 The first test checks the generated Lean source directly. The other 23
-entries cover the Core equivalence engine. OPEN means a Makoto replacement
-still needs to exercise the specified behavior. The [command](learn-command-tests.md),
+entries cover the Core equivalence engine. All 24 now have Makoto checks.
+The [command](learn-command-tests.md),
 [package](learn-package-tests.md) and [library](learn-library-tests.md)
 maps cover the other Learn suites.
 
+## Replaying the independent comparison archives
+
+The readers link the comparison functions used by Makoto Kamotsu. The Core
+programs and expected results come from the archives recorded at `776a4a1c0`.
+
+```sh
+seed=target/toolchain/makoto-seed
+sh toolchain/learn/equivalence/recordings/check.sh "$seed"
+sh toolchain/learn/equivalence/model_recordings/check.sh "$seed"
+sh toolchain/learn/equivalence/lean_recordings/check.sh "$seed"
+```
+
+- [Certificate and refusal replay](../toolchain/learn/equivalence/recordings/check.sh)
+  matched 2,926 certificates and 9,873 refusals byte for byte across 566
+  Core programs. The 12,799 requests include 2,632 refinements. Three
+  strict witnesses also have explicit checks for `2^63` and `2^64 − 1`.
+  Previously these inputs became `null` when the report reader tried
+  to fit them into a signed 64-bit integer.
+- [Contract replay](../toolchain/learn/equivalence/model_recordings/check.sh)
+  matched 90 digests and 271 model comparisons. Two changed Core programs
+  exercise the negative checks.
+- [Lean source replay](../toolchain/learn/equivalence/lean_recordings/check.sh)
+  matched 212 text digests, 63 expectations, eight plans and eight refusal
+  messages. The reader rejected all six negative controls.
+
+For [independent kernel replay](../toolchain/learn/equivalence/lean_recordings/kernel.sh),
+set `lean_directory` to the pinned Lean 4.30.0 installation. The generator
+leaves the comparisons pending. Of the eleven archived questions, Lean
+accepted eight and rejected three as expected. The checker replayed the
+eight accepted proofs. The controls covered a changed increment, an
+unauthorized axiom, a different theorem and a missing installation.
+
+```sh
+work=$(mktemp -d)
+sh toolchain/learn/compare_command/build.sh "$seed" "$work/tools"
+sh toolchain/learn/equivalence/lean_recordings/kernel.sh "$seed" "$work/tools/engine" "$lean_directory"
+```
+
 ## `crates/kamotsu/tests/lean_full_state.rs`
 
-- `kernel_rejects_a_changed_writeback_after_generation` → [Makoto generator and pinned Lean check](../toolchain/learn/equivalence/check.sh) — accept the guard and nested comparisons, then reject a change to the right final mutable byte alone.
+- `kernel_rejects_a_changed_writeback_after_generation` → [Pinned Lean check](../toolchain/learn/equivalence/check.sh) — accept the guard and nested comparisons from both the focused generator and the production comparison engine. Reject each guard theorem after changing only the right final mutable byte.
 
 Run from the repository root with the self-hosted seed, the Makoto front
-end and Lean 4.30.0 installed under `ELAN_HOME` or `~/.elan`.
+end and Lean 4.30.0 installed under `ELAN_HOME` or `~/.elan`. To reuse the
+comparison engine built above, pass `"$work/tools/engine"` as the third
+argument. Otherwise the script builds the engine from source.
 
 ```sh
 sh toolchain/learn/equivalence/check.sh target/toolchain/makoto-seed target/toolchain/makotoc
@@ -32,11 +72,13 @@ and inner trip counts. The outer comparisons are read independently.
 The [generator](../toolchain/learn/equivalence/theorem.mkt) quantifies over
 total helper functions of the call number and arguments. The proof
 establishes successful termination and equality of the call count,
-return and all mutable outputs for those models. The script changes
-only the right writeback after generation and requires Lean to leave
-`s + 1 = s` unproved. Generation produces no package certificate.
-The general symbolic safety checks, alignment search, helper call
-closure and release replay remain separate work.
+return and all mutable outputs for those models. The
+[production generator](../toolchain/learn/compare_command/lcmp_lean.mkt)
+takes the same two Core programs. The [mutation](../toolchain/learn/equivalence/writeback.mkt)
+inserts ` + 1` in the last component of the right guard result and leaves
+the return, call count and proof text intact. Lean leaves `s + 1 = s`
+unproved for the focused generator. For the production text, `omega`
+cannot prove the changed goal. These checks issue no package certificate.
 
 ## Decision diagrams and checked arithmetic
 
@@ -52,8 +94,26 @@ The [diagram arena](../toolchain/learn/equivalence/bdd.mkt) bounds nodes
 and applications independently. The [projection tests](../toolchain/learn/equivalence/bdd_tests.mkt)
 compare universal and existential elimination against all 256 Boolean
 functions of three bits. The [word implementation](../toolchain/learn/equivalence/word.mkt)
-represents faults separately from result bits. The general Core scalar,
-control-flow and semantic checkers still use their Rust implementations.
+represents faults separately from result bits. The [comparison engine](../toolchain/learn/compare_command/lcmp_prove.mkt)
+uses these modules for scalar, control-flow and semantic comparisons.
+
+The [diagram checks](../toolchain/learn/equivalence/bdd_tests.mkt) fill
+the application cache after 262,144 operations while node space remains.
+A fresh operation must fail, and a cached answer must still be available.
+A separate check interns 2,396 nodes that differ by slot, bit position or
+one child, then reads their identities in reverse order after table growth.
+
+The [frame tests](../toolchain/learn/compare_command/lcmp_frame_tests.mkt)
+check that a nested write changes one leaf of one local in one branch.
+An out-of-range write must leave the other local intact. The
+[option and work-budget tests](../toolchain/learn/compare_command/lcmp_option_tests.mkt)
+cover all 16 combinations of two presence flags and their Boolean payloads,
+a missing value and charges at or above the remaining budget.
+Run these controls with the comparison tools built above.
+
+```sh
+sh toolchain/learn/compare_command/check.sh "$work/tools" target/toolchain/makotoc units
+```
 
 ## `crates/makoto-core/src/equivalence/bdd.rs`
 
@@ -104,13 +164,23 @@ fixture format and must be refused before generation.
 
 ## `crates/makoto-core/src/equivalence/lean/tests.rs`
 
-- `paired_induction_keeps_guard_direction_and_mutable_answer` → OPEN — check the paired induction report and refusals for changed guards and final state.
-- `distinct_iteration_widths_require_a_history_and_residual_loops` → OPEN — check alignment evidence, call history and residual loops across unequal step counts.
-- `deadlines_count_the_last_guard_and_costs_compare_every_backedge` → OPEN — compare each backedge and charge the final guard in deadline proofs.
-- `nested_nonlocal_jumps_skip_the_remaining_body_and_rebind_state` → OPEN — exercise nonlocal loop transfers, rebound state and the induction depth report.
-- `projected_calls_share_prestate_and_rebuild_only_the_selected_cell` → OPEN — compare projected arguments against one prestate, rebuild the chosen cell and check path counts.
-- `exact_resource_bounds_charge_the_reached_helper_and_fail_closed` → OPEN — charge helpers by reachability and refuse missing or insufficient cost evidence.
-- `rebuilding_a_nested_option_preserves_only_active_variant_payloads` → OPEN — preserve the active payload when writing a nested option.
+Build the comparison engine in a fresh directory. The [Core pairs](../toolchain/learn/compare_command/pairs.txt)
+exercise both directions of refinement and changed programs. Each generated
+Lean question must remain pending with the full-state method, an existential
+conclusion and the final axiom query. The kernel check above runs separately.
+
+```sh
+sh toolchain/learn/compare_command/build.sh "$seed" "$tools"
+sh toolchain/learn/equivalence/pair_checks/check.sh "$seed" "$tools"
+```
+
+- `paired_induction_keeps_guard_direction_and_mutable_answer` → [Pair checks](../toolchain/learn/equivalence/pair_checks/check.sh) — The paired loop preserves the mutable answer and guard direction. Repeated generation is byte-identical. A changed bound and a stalled loop fail.
+- `distinct_iteration_widths_require_a_history_and_residual_loops` → [Pair checks](../toolchain/learn/equivalence/pair_checks/check.sh) — The exact stride, prefix and residual peel counts agree for variable and fixed limits.
+- `deadlines_count_the_last_guard_and_costs_compare_every_backedge` → [Pair checks](../toolchain/learn/equivalence/pair_checks/check.sh) — Both backedges and the final guard count. The candidate takes 16 steps against 19, and a deadline of 15 fails.
+- `nested_nonlocal_jumps_skip_the_remaining_body_and_rebind_state` → [Pair checks](../toolchain/learn/equivalence/pair_checks/check.sh) — Two loop levels preserve break, continue and return state in order. A changed write fails alignment.
+- `projected_calls_share_prestate_and_rebuild_only_the_selected_cell` → [Pair checks](../toolchain/learn/equivalence/pair_checks/check.sh) — Both projected calls use the original arguments, record the call in the first cut and rebuild only the selected cell. Invalid observations and bounds fail.
+- `exact_resource_bounds_charge_the_reached_helper_and_fail_closed` → [Pair checks](../toolchain/learn/equivalence/pair_checks/check.sh) — All seven counters agree. Missing helper costs, a 17 ns limit on an 18 ns path and overflow are refused.
+- `rebuilding_a_nested_option_preserves_only_active_variant_payloads` → [Pair checks](../toolchain/learn/equivalence/pair_checks/check.sh) — The [place test](../toolchain/learn/compare_command/lcmp_lean.mkt) checks both tags and the projected load and store. Replacing the result with a constant absent value fails.
 - `signed_decreases_uses_lifted_math_and_unsigned_ne_uses_the_direction` → `lean_rank.mkt` and `lean-values-check.sh` check the lifted signed measure, both unsigned directions, the pending report, proposition and axiom query.
 - `long_array_literals_and_dynamic_indices_keep_the_exact_length` → `lean_arrays.mkt` — preserve array length for long literals and dynamic access.
 

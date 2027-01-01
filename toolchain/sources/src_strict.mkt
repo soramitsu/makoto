@@ -97,6 +97,157 @@ fn mark(schema: &[u8], at: usize) -> usize {
     i
 }
 
+// Whole numbers in 32-bit limbs, the lowest first. 801 digits beside a power
+// of ten, and the 54 bits that `nearest` adds, need less than 128 limbs.
+fn times(a: &mut [u64], factor: u64, more: u64) {
+    let mut carry = more;
+    for i in 0usize..a.len() {
+        let v = a[i]*factor+carry;
+        a[i] = v & 0xffffffff;
+        carry = v >> 32;
+    }
+    assert carry == 0;
+}
+
+fn double(a: &mut [u64], count: usize) {
+    for i in 0usize..count/32 { times(&mut a,4294967296,0); }
+    times(&mut a,1u64 << ((count%32) as u32),0);
+}
+
+fn halve(a: &mut [u64]) {
+    let mut above = 0u64;
+    let mut i = a.len();
+    while i > 0 decreases i {
+        i -= 1;
+        let v = a[i]+(above << 32);
+        a[i] = v >> 1;
+        above = v & 1;
+    }
+}
+
+fn bits(a: &[u64]) -> i64 {
+    let mut i = a.len()*32;
+    while i > 0 && (a[(i-1)/32] >> (((i-1)%32) as u32)) & 1 == 0 decreases i { i -= 1; }
+    i as i64
+}
+
+fn less(a: &[u64], b: &[u64]) -> bool {
+    let mut i = a.len();
+    while i > 0 decreases i {
+        i -= 1;
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    false
+}
+
+fn take(a: &mut [u64], b: &[u64]) {
+    let mut borrow = 0u64;
+    for i in 0usize..a.len() {
+        let v = a[i]+4294967296-b[i]-borrow;
+        a[i] = v & 0xffffffff;
+        borrow = 1-(v >> 32);
+    }
+}
+
+// The binary64 nearest to top/bottom, where the even one wins a tie. None
+// above the largest.
+fn nearest(top: &mut [u64], bottom: &mut [u64]) -> Option<u64> {
+    // 2^shift*top/bottom has 53 bits before the point, or fewer for a number
+    // below the normal ones.
+    let mut shift = 53-bits(&top)+bits(&bottom);
+    if shift > 1074 { shift = 1074; }
+    if shift > 0 { double(&mut top,shift as usize); } else { double(&mut bottom,(0-shift) as usize); }
+    double(&mut bottom,53);
+    if !less(&top,&bottom) { double(&mut bottom,1); shift -= 1; }
+    let mut q = 0u64;
+    for i in 0usize..53 {
+        halve(&mut bottom);
+        q *= 2;
+        if !less(&top,&bottom) { take(&mut top,&bottom); q += 1; }
+    }
+    // What is left decides the last bit.
+    double(&mut top,1);
+    if less(&bottom,&top) || !less(&top,&bottom) && q%2 == 1 { q += 1; }
+    if q < 4503599627370496 { return Some(q); }
+    // A carry to 2^53 moves to the next exponent here.
+    let out = (((1074-shift) as u64) << 52)+q;
+    if out >= 9218868437227405312 { None } else { Some(out) }
+}
+
+// Digits without an exponent: `150000000000000000000.0` for `1.5e+20`.
+fn put_plain(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let mut digits: Vec<u8> = vec_new();
+    let mut whole = 0usize;
+    let mut i = 0usize;
+    while i < text.len() && text[i] != 101 decreases text.len()-i {
+        if text[i] != 46 { byte(&mut digits,text[i]); }
+        if digits.len() == i+1 { whole += 1; }
+        i += 1;
+    }
+    if i == text.len() { put(&mut out,&text); return; }
+    let small = text[i+1] == 45;
+    let mut moved = 0usize;
+    i += 2;
+    while i < text.len() decreases text.len()-i { moved = moved*10+(text[i]-48) as usize; i += 1; }
+    if small {
+        put(&mut out,b"0.");
+        for k in whole..moved { byte(&mut out,48); }
+        put(&mut out,&digits);
+        return;
+    }
+    assert digits.len() <= whole+moved;
+    put(&mut out,&digits);
+    for k in digits.len()..whole+moved { byte(&mut out,48); }
+    put(&mut out,b".0");
+}
+
+// The value of a number in a document, with the fewest digits that name the
+// same binary64.
+fn put_float(out: &mut Vec<u8>, text: &[u8]) uses alloc {
+    let negative = text[0] == 45;
+    let mut i = if negative || text[0] == 43 { 1usize } else { 0usize };
+    if text[i] == 110 { put(&mut out,b"NaN"); return; }
+    if negative { byte(&mut out,45); }
+    if text[i] == 105 { put(&mut out,b"inf"); return; }
+    let mut top = [0u64;128];
+    let mut count = 0usize;
+    let mut exponent = 0i64;
+    let mut behind = false;
+    let mut more = false;
+    while i < text.len() && text[i] != 101 && text[i] != 69 decreases text.len()-i {
+        let c = text[i];
+        i += 1;
+        if c == 46 { behind = true; }
+        if c == 46 || c == 95 { continue; }
+        if count == 800 {
+            // No later digit counts, except that there is one.
+            if c != 48 { more = true; }
+            if !behind { exponent += 1; }
+            continue;
+        }
+        if behind { exponent -= 1; }
+        if count > 0 || c != 48 { times(&mut top,10,(c-48) as u64); count += 1; }
+    }
+    if more { times(&mut top,10,1); exponent -= 1; }
+    let mut given = 0i64;
+    let below = i+1 < text.len() && text[i+1] == 45;
+    while i < text.len() decreases text.len()-i {
+        if cert_text::is_digit(text[i]) && given < 1000000000000 { given = given*10+(text[i]-48) as i64; }
+        i += 1;
+    }
+    if below { exponent -= given; } else { exponent += given; }
+    let size = count as i64+exponent;
+    if count == 0 || size < -330 { put(&mut out,b"0.0"); return; }
+    if size > 310 { put(&mut out,b"inf"); return; }
+    let mut bottom = [0u64;128];
+    bottom[0] = 1;
+    if exponent < 0 { for k in 0usize..(0-exponent) as usize { times(&mut bottom,10,0); } }
+    else { for k in 0usize..exponent as usize { times(&mut top,10,0); } }
+    let value = match nearest(&mut top,&mut bottom) { Some(v) => v, None => { put(&mut out,b"inf"); return; }, };
+    let digits = match std::float_shortest::shortest(value) { Some(d) => d, None => { assert false; return; }, };
+    put_plain(&mut out,&digits);
+}
+
 fn put_found(out: &mut Vec<u8>, source: &[u8], d: &Doc, n: usize) uses alloc {
     let k = cert_value::kind(&d,n);
     if k == cert_value::INTEGER {
@@ -111,7 +262,7 @@ fn put_found(out: &mut Vec<u8>, source: &[u8], d: &Doc, n: usize) uses alloc {
         src_object::quoted(&mut out,&words);
     } else if k == cert_value::FLOAT {
         put(&mut out,b"floating point `");
-        put(&mut out,&source[cert_value::get(&d,n,cert_value::LO)..cert_value::get(&d,n,cert_value::HI)]);
+        put_float(&mut out,&source[cert_value::get(&d,n,cert_value::LO)..cert_value::get(&d,n,cert_value::HI)]);
         byte(&mut out,96);
     } else if k == cert_value::ARRAY { put(&mut out,b"sequence"); }
     else { put(&mut out,b"map"); }
@@ -293,8 +444,6 @@ pub fn read(source: &[u8], schema: &[u8], d: &mut Doc, problem: &mut Vec<u8>) ->
     let mut f = Fault { lo: 0, hi: 0, words: vec_new() };
     let ok = fields_ok(&mut f,&source,&d,root,&schema,word_end(&schema,0),DEPTH);
     if !ok {
-        // The document itself covers all of its text.
-        if f.hi == 0 { f.hi = source.len(); }
         put_place(&mut problem,&source,f.lo,f.hi,&f.words);
         return NONE;
     }

@@ -92,3 +92,38 @@ fn solver_words() -> Option<bool> uses alloc {
 fn fixed_and_exact_solver_words_agree() uses alloc {
     assert solver_words() == Some(true);
 }
+
+// A valid guide ranks the second row first. A bad checkpoint path must
+// fail before it can populate the proposed coordinates.
+fn pool_proposal(save: &[u8]) -> Option<bool> uses alloc, io, fs, rand, time {
+    let mut source = score::select(b"codec::decode")?;
+    if !score::attach(&mut source,b"estimate::high") { return None; }
+    let mut axes: Vec<Axis> = vec_new();
+    let sig = score::signature(&source,&mut axes)?;
+    let mut rows: Vec<BigInt> = vec_new();
+    if !vec_try_reserve(&mut rows,4) { return None; }
+    vec_push(&mut rows,52BigInt);
+    vec_push(&mut rows,18BigInt);
+    vec_push(&mut rows,255BigInt);
+    vec_push(&mut rows,2BigInt);
+    let id = b"{\"item\":\"codec::decode\",\"teacher_model\":\"test\",\"input_types\":[\"[u8; 2]\"],\"output_type\":\"u16\",\"guide\":\"estimate::high\",\"domain\":{\"kind\":\"numeric\",\"rows\":2,\"digest\":\"sha256:b5ab86a974fb0c0bdcdc6f2538509150079673dcf0bdeabdfc5fd6dc6201ef79\"}}";
+    let table = score::inputs();
+    let data: Vec<BigInt> = vec_new();
+    let mut point: Vec<BigInt> = vec_new();
+    let mut proposed: Vec<BigInt> = vec_new();
+    let mut out = std::byte_writer::writer();
+    let mut issue = saved::Issue { reason: 0 };
+    let found = session::pool(source,&id,&axes,&sig.output,&rows,&table,1,None,b"",&save,
+                              &data,&mut point,&mut proposed,false,&mut out,&mut issue);
+    match found {
+        None => Some(save.len() > 0 && issue.reason == session::UNWRITABLE && proposed.len() == 0 && point.len() == 0),
+        Some(s) => Some(save.len() == 0 && s.calls == 1 && s.predictions == 2 && s.index == Some(1)
+                        && proposed.len() == 2 && proposed[0] == 255 && proposed[1] == 2),
+    }
+}
+
+#[test]
+fn a_failed_initial_checkpoint_precedes_pool_ranking() uses alloc, io, fs, rand, time {
+    assert pool_proposal(b"") == Some(true);
+    assert pool_proposal(b"/") == Some(true);
+}

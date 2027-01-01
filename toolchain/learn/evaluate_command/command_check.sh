@@ -84,8 +84,8 @@ replay() {
     done < "$here/recorded/$1.txt"
 }
 
-# The files are too large to be kept. The recorded answers name no row of
-# them, so the last lines are compared.
+# Generate large inputs locally. Compare the status, output line count,
+# checksum and byte count, and any error lines.
 sizes() {
     package=costs
     cd "$tmp/work/$package"

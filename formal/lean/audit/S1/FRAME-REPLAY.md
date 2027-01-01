@@ -573,11 +573,11 @@ file failed. Removing a receipt also failed. A changed statement count
 failed the comparison. The successful request and response logs are
 under `$work/compared/logs/release`.
 
-### Comparing inputs from the Rust verifier
+### Comparing inputs from the verifier
 
-[frame_receipts.sh](frame_receipts.sh) invokes the existing
-[Rust test hook](../../../../crates/kamotsu/src/native_proof/audit.rs)
-for each released obligation in Ofuda order. The hook regenerates the
+[frame_receipts.sh](frame_receipts.sh) runs the
+[proof observer](../../../../toolchain/nativeproof/observe/main.mkt)
+on each released obligation in Ofuda order. The observer regenerates the
 Ukehi goals and requires the ordinary native replay to accept the exact
 evidence file. It records the typed weight vectors and the cell words,
 weight words and column count passed to the interpreter. The reader
@@ -598,8 +598,8 @@ zeros omitted in transport, and every receipt boundary. It preserves
 the order of calls for any effectful callback, including a callback
 that stops on its first error. The [execution theorem](frame_receipt_execution.lean.inc)
 runs the recorded words through the pinned frame interpreter and
-derives the typed reports and package correctness. Trust in the Rust
-hook as an observation of production behavior remains separate.
+derives the typed reports and package correctness. Trust in the
+observer as a view of production behavior remains separate.
 
 The [converse](FrameReceiptCoverage.lean) reconstructs all receipt
 groups for every accepted scalar host release. For a trace that passes

@@ -1,0 +1,84 @@
+// Check the published report against both command outputs. Only after
+// successful replay do we change one recorded fact, leaving the fit intact.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::same;
+use cert_value::text_is;
+use std::bytes::equal;
+
+fn number(d: &Doc, n: usize, path: &[u8]) -> i64 {
+    let value = at(&d,n,&path);
+    if value == NONE || cert_value::kind(&d,value) != cert_value::INTEGER { return -1; }
+    cert_value::value(&d,value)
+}
+
+fn expected(d: &Doc, root: usize, method: &[u8], rows: i64, channels: i64) -> bool {
+    text_is(&d,at(&d,root,b"equivalence.method"),&method)
+        && number(&d,root,b"validation.output_rows") == rows
+        && number(&d,root,b"validation.exact_coordinates") == rows*channels
+}
+
+fn zero(d: &mut Doc, claim: usize, field: &[u8]) -> bool uses alloc {
+    if number(&d,claim,&field) <= 0 { return false; }
+    let value = cert_value::integer(&mut d,0);
+    cert_value::set(&mut d,claim,&field,value);
+    true
+}
+
+fn change(d: &mut Doc, root: usize, claim: usize, name: &[u8]) -> bool uses alloc {
+    if equal(&name,b"sequence") {
+        return expected(&d,root,b"exhaustive-interpreter-v1",780,3) && zero(&mut d,claim,b"inputs");
+    }
+    if equal(&name,b"stream") {
+        return expected(&d,root,b"core-control-v1",1859,1) && zero(&mut d,claim,b"teacher_branches");
+    }
+    if equal(&name,b"stop") {
+        return expected(&d,root,b"core-loop-v1",179,2) && zero(&mut d,claim,b"teacher_peels");
+    }
+    if equal(&name,b"function") {
+        let digest = cert_value::text(&d,find(&d,claim,b"candidate_digest"));
+        if !expected(&d,root,b"core-identity-v1",5124,2) || digest.len() != 64 { return false; }
+        let empty = cert_value::string(&mut d,b"");
+        cert_value::set(&mut d,claim,b"candidate_digest",empty);
+        return true;
+    }
+    if !equal(&name,b"predicate") || !expected(&d,root,b"core-reserve-v1",862,1)
+        || !text_is(&d,find(&d,claim,b"domain"),b"all-success") { return false; }
+    let all = cert_value::string(&mut d,b"all");
+    cert_value::set(&mut d,claim,b"domain",all);
+    true
+}
+
+fn check() -> Option<bool> uses alloc,env,fs,io {
+    let name = std::file_args::path_argument(1)?;
+    let lines = std::file_args::read_argument(2,16777216)?;
+    if equal(&name,b"refused") { return Some(ltrain_messages::refused(&lines,b"K0603",b"equivalence")); }
+    let saved = std::file_args::read_argument(3,16777216)?;
+    let replay = std::file_args::read_argument(4,16777216)?;
+    let mut d = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let root = cert_json::any(&saved,&mut d,&mut why);
+    let event = ltrain_messages::message(&mut d,&lines,b"learn");
+    let again = ltrain_messages::message(&mut d,&replay,b"equivalence");
+    if root == NONE || event == NONE || again == NONE { return None; }
+    let report = find(&d,event,b"report");
+    let claim = find(&d,root,b"equivalence");
+    if claim == NONE || !text_is(&d,find(&d,root,b"selection"),b"static")
+        || number(&d,root,b"proof.assumptions") != 0 || !same(&d,root,&d,report)
+        || !same(&d,claim,&d,find(&d,again,b"equivalence"))
+        || !same(&d,find(&d,root,b"item"),&d,find(&d,again,b"item"))
+        || !same(&d,find(&d,root,b"as"),&d,find(&d,again,b"as")) { return None; }
+    if !change(&mut d,root,claim,&name) || same(&d,root,&d,report) { return None; }
+    let mut changed: Vec<u8> = vec_new();
+    lmin_json::put_value(&mut changed,&d,root);
+    let read = cert_json::any(&changed,&mut d,&mut why);
+    if read == NONE || !same(&d,root,&d,read) { return None; }
+    print_bytes(&changed);
+    Some(true)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match check() { Some(ok) => { if ok { return 0; } 1 }, None => 1, }
+}

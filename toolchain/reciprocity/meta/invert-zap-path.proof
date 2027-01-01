@@ -1,0 +1,49 @@
+; A finite history of quiet edits and completed calls. Each call is
+; marked at its own input and output heaps and budgets.
+(def ZapPath (-> CxView JzSafe JzCall RwAddr JzCall RwAddr Prop)
+  (fn view CxView lo JzSafe head JzCall origin RwAddr mark JzCall S RwAddr
+    (Pi P JzSafe
+      (-> (P origin)
+          (Pi H RwAddr G RwAddr (-> (P H) (ZaoQuiet view lo H G) (P G)))
+          (Pi t MsWord d BiI H RwAddr b BiI G RwAddr n BiI v MsWord
+            (-> (P H) (BiNat d) (lo H) (KzSeen view H t)
+                (mark t d H b G n v) (head t d H b G n v) (P G)))
+          (P S)))))
+
+; The initial log is empty. Quiet edits retain its index, while a call
+; supplies the new index and its log through the proved postcondition.
+(thm ZapHistory
+  (Pi view CxView lo JzSafe tree KzMap head JzCall good (-> BiT BiT Prop)
+      origin RwAddr mark JzCall S RwAddr
+    (-> (JzSubset head (ZaoPost view lo tree head good origin mark))
+        (ZapPath view lo head origin mark S)
+        (Pi P Prop (-> (Pi past JzCall
+          (-> (ZanLog view lo head (ZaoTrace tree good) origin S past) P)) P))))
+  (fn view CxView lo JzSafe tree KzMap head JzCall good (-> BiT BiT Prop)
+      origin RwAddr mark JzCall S RwAddr
+      proven (JzSubset head (ZaoPost view lo tree head good origin mark))
+      path (ZapPath view lo head origin mark S)
+    (let trace (ZaoTrace tree good)
+    (let log (ZanLog view lo head trace origin)
+    (let history (fn X RwAddr (Pi P Prop (-> (Pi past JzCall (-> (log X past) P)) P)))
+      (path history
+        (fn P Prop give (Pi past JzCall (-> (log origin past) P))
+          (give ZanEmpty (ZaoStart view lo head trace origin)))
+        (fn H RwAddr G RwAddr prior (history H) quiet (ZaoQuiet view lo H G)
+            P Prop give (Pi past JzCall (-> (log G past) P))
+          (prior P
+            (fn past JzCall old (log H past)
+              (give past
+                (right (McPrefix (view H) (view G)) (log G past)
+                  (ZaoSilence view lo head trace origin H G past quiet old))))))
+        (fn t MsWord d BiI H RwAddr b BiI G RwAddr n BiI v MsWord
+            prior (history H) nat (BiNat d) ready (lo H) seen (KzSeen view H t)
+            marked (mark t d H b G n v) call (head t d H b G n v)
+            P Prop give (Pi next JzCall (-> (log G next) P))
+          (prior P
+            (fn past JzCall old (log H past)
+              (proven t d H b G n v call past nat ready seen marked old P
+                (fn next JzCall after (lo G) prefix (McPrefix (view H) (view G))
+                    result (KzSeen view G v) valid (good (tree H t) (tree G v))
+                    updated (log G next)
+                  (give next updated))))))))))))

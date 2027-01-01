@@ -14,7 +14,7 @@ bash formal/native/reconciliation/batch_paths.sh --circuit-controls
 - An answer other than `unsat` stops the proof. So do a missing answer, an error message and a count that differs from the number of questions.
 - The selector may leave any count in X8 for the scalar proof. First [`symbolic_circuit`](../symbolic_circuit) checks that the linked instructions sum the 256 comparisons of neighbors. The questions and the certificates hold for any count, so they cannot show a wrong selector. Every route, also `--image` with archived certificates, makes this check itself.
 
-Set `MAKOTO_DRIVER` to the [self-hosted driver](../../toolchain.sh) and `KAMOTSU` to a compiler from this checkout. `Z3` names the solver.
+Set `MAKOTO_DRIVER` to the [self-hosted driver](../../toolchain.sh) for the tests and `KAMOTSU` to a compiler from this checkout. With `KAMOTSU` the host also checks the obligations of the readers that it builds. `Z3` names the solver.
 
 ```sh
 bash formal/native/reconciliation/batch_paths/test.sh

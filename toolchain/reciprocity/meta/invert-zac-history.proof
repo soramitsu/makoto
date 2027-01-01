@@ -1,0 +1,115 @@
+; Reached heaps are guarded just as in ZkCall. A standalone node
+; cannot have tag LOCAL. Freshness is checked on an entire successful
+; increment, reload and node, with the same type, budgets and exit.
+(def ZacNodes (-> JzSafe RwAddr KzNode JzSafe Prop)
+  (fn hi JzSafe word RwAddr node KzNode P JzSafe
+    (Pi k MsWord x MsWord y MsWord F RwAddr b BiI H RwAddr c BiI w MsWord
+      (-> (Not (McWordEq (word Pk3) k)) (hi F)
+          (node k x y F b H c w) (P F) (P H)))))
+
+(def ZacCalls (-> JzSafe YzNew JzSafe Prop)
+  (fn hi JzSafe fresh YzNew P JzSafe
+    (Pi k MsWord ty MsWord F RwAddr b BiI H RwAddr c BiI w MsWord
+      (-> (hi F) (fresh k ty F b H c w) (P F) (P H)))))
+
+(def ZacReach (-> CxView JzSafe RwAddr JwIndex JzAddr JzSize BiI CxMux BiI KzNode RwAddr JzSafe)
+  (fn view CxView hi JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux
+      slot BiI node KzNode origin RwAddr H RwAddr
+    (Pi P JzSafe
+      (-> (P origin)
+          (ZfMemos view hi idx addr len max pick P)
+          (ZacNodes hi word node P)
+          (ZacCalls hi (ZxFresh word idx max pick slot node) P)
+          (P H)))))
+
+(def ZacRules (-> CxView JzSafe ZabMap RwAddr JwIndex JzAddr JzSize BiI CxMux BiI KzNode RwAddr Prop)
+  (fn view CxView hi JzSafe quote ZabMap word RwAddr idx JwIndex addr JzAddr len JzSize
+      max BiI pick CxMux slot BiI node KzNode origin RwAddr
+    (let known (ZacAt view quote idx slot)
+      (Pi P Prop
+        (-> (-> (ZabOnly view idx addr node) (known origin)
+                (ZfMemos view hi idx addr len max pick known)
+                (ZacNodes hi word node known)
+                (ZacCalls hi (ZxFresh word idx max pick slot node) known) P) P)))))
+
+(thm ZacDerive
+  (-> BiInj BiSep
+    (Pi raw DzRaw key RwKey view CxView hi JzSafe quote ZabMap word RwAddr idx JwIndex
+        addr JzAddr len JzSize max BiI pick CxMux slot BiI L BiI ptr PdUnary
+        node KzNode origin RwAddr
+      (let tree (fn X RwAddr (quote (view X)))
+        (-> (CxPick pick)
+            (JwRange word idx (BiS max))
+            (ZzSlot view hi tree pick slot word idx max)
+            (ZaVar view hi tree word idx addr)
+            (ZzStable view hi tree)
+            (ZacCover view idx addr node)
+            (ZacFollow view hi quote slot node)
+            (ZfUpdates raw key idx view hi addr len max pick slot L ptr)
+            (ZacAt view quote idx slot origin)
+            (ZacRules view hi quote word idx addr len max pick slot node origin)))))
+  (fn inj BiInj sep BiSep raw DzRaw key RwKey view CxView hi JzSafe quote ZabMap word RwAddr idx JwIndex
+      addr JzAddr len JzSize max BiI pick CxMux slot BiI L BiI ptr PdUnary
+      node KzNode origin RwAddr
+    (let tree (fn X RwAddr (quote (view X)))
+    (fn mux (CxPick pick)
+        range (JwRange word idx (BiS max))
+        counter (ZzSlot view hi tree pick slot word idx max)
+        vars (ZaVar view hi tree word idx addr)
+        stable (ZzStable view hi tree)
+        cover (ZacCover view idx addr node)
+        follow (ZacFollow view hi quote slot node)
+        updates (ZfUpdates raw key idx view hi addr len max pick slot L ptr)
+        initial (ZacAt view quote idx slot origin)
+        P Prop give (let known (ZacAt view quote idx slot)
+            (-> (ZabOnly view idx addr node) (known origin)
+                (ZfMemos view hi idx addr len max pick known)
+                (ZacNodes hi word node known)
+                (ZacCalls hi (ZxFresh word idx max pick slot node) known) P))
+      (give (ZacOnly view idx addr node cover) initial
+        (ZacMemo raw key idx view hi quote addr len max pick slot L ptr stable updates)
+        (fn k MsWord x MsWord y MsWord F RwAddr b BiI G RwAddr c BiI w MsWord
+          (ZacPlain view hi quote word idx addr slot node k x y F b G c w vars cover follow))
+        (fn k MsWord ty MsWord F RwAddr b BiI G RwAddr c BiI w MsWord
+          (ZacFresh inj sep view hi quote word idx addr max pick slot node k ty F b G c w
+            mux range counter vars cover follow)))))))
+
+(thm ZacHistory
+  (-> BiInj BiSep
+    (Pi raw DzRaw key RwKey view CxView hi JzSafe quote ZabMap word RwAddr idx JwIndex
+        addr JzAddr len JzSize max BiI pick CxMux slot BiI L BiI ptr PdUnary
+        node KzNode origin RwAddr H RwAddr
+      (let tree (fn X RwAddr (quote (view X)))
+        (-> (CxPick pick)
+            (JwRange word idx (BiS max))
+            (ZzSlot view hi tree pick slot word idx max)
+            (ZaVar view hi tree word idx addr)
+            (ZzStable view hi tree)
+            (ZacCover view idx addr node)
+            (ZacFollow view hi quote slot node)
+            (ZfUpdates raw key idx view hi addr len max pick slot L ptr)
+            (ZacAt view quote idx slot origin)
+            (ZacReach view hi word idx addr len max pick slot node origin H)
+            (ZacAt view quote idx slot H)))))
+  (fn inj BiInj sep BiSep raw DzRaw key RwKey view CxView hi JzSafe quote ZabMap word RwAddr idx JwIndex
+      addr JzAddr len JzSize max BiI pick CxMux slot BiI L BiI ptr PdUnary
+      node KzNode origin RwAddr H RwAddr
+    (let tree (fn X RwAddr (quote (view X)))
+    (fn mux (CxPick pick)
+        range (JwRange word idx (BiS max))
+        counter (ZzSlot view hi tree pick slot word idx max)
+        vars (ZaVar view hi tree word idx addr)
+        stable (ZzStable view hi tree)
+        cover (ZacCover view idx addr node)
+        follow (ZacFollow view hi quote slot node)
+        updates (ZfUpdates raw key idx view hi addr len max pick slot L ptr)
+        initial (ZacAt view quote idx slot origin)
+        events (ZacReach view hi word idx addr len max pick slot node origin H)
+      (let known (ZacAt view quote idx slot)
+        (ZacDerive inj sep raw key view hi quote word idx addr len max pick slot L ptr node origin
+          mux range counter vars stable cover follow updates initial (known H)
+          (fn only (ZabOnly view idx addr node) boot (known origin)
+              memo (ZfMemos view hi idx addr len max pick known)
+              plain (ZacNodes hi word node known)
+              fresh (ZacCalls hi (ZxFresh word idx max pick slot node) known)
+            (events known boot memo plain fresh))))))))

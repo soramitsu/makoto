@@ -5,10 +5,27 @@
 // whole number. Here a number is halved instead. A conversion then leaves
 // about twenty times its size and not its size for every word.
 //
+// The memory of a search still grows with its calls and with the length of
+// its numbers, because these conversions and the arithmetic of the search
+// stay until the end. Peaks in MB on macOS/ARM64, 1 January 2027, for
+// cost::endless of tests/packages/search, whose numbers reach 70,000 bits
+// after 64 calls and 103,000 after 256
+//                               64 calls   256 calls
+//   human                             47         292
+//   JSON                              54         328
+//   JSON and --save                   55         347
+//   four calls after --resume        118       1,222
+// The last line continues a saved file with that many measurements, 2.3 and
+// 17 MB long. The search reads each number of it and writes it again. That
+// took 50 and 70 times the length of the file. No limit stops a longer one.
+// Numbers of at most 128 bits leave nothing. 1,024 calls with numbers of 200
+// bits need 50 MB. `memory` in tests/cases.sh sets a limit for these cases.
+//
 // Interface
 //   bits(x)                     the width of the magnitude
 //   words(x, out)               append the words of the magnitude
 //   value(words)                the integer of these words
+//   digits(out, words)          append the magnitude in decimal
 //   decimal(out, x)             write a magnitude in decimal
 //   parse(digits)               read a canonical decimal integer
 //   put_hex(out, negative, words), read_hex(text, words)
@@ -102,29 +119,36 @@ fn shorten(w: &mut Vec<u64>, size: usize) -> u64 {
     rest
 }
 
-pub fn decimal(out: &mut Writer, x: BigInt) -> Option<()> uses alloc {
-    let mut w: Vec<u64> = vec_new();
-    words(x,&mut w);
+// The words are used up.
+pub fn digits(out: &mut Vec<u8>, w: &mut Vec<u64>) uses alloc {
     let mut groups: Vec<u64> = vec_new();
-    let mut n = w.len();
-    if !vec_try_reserve(&mut groups,3*n+1) { return None; }
+    let mut n = width(&w,w.len());
+    let room = vec_try_reserve(&mut groups,3*n+1);
+    assert room;
     while n > 0 {
         let group = shorten(&mut w,n);
         vec_push(&mut groups,group);
         n = width(&w,n);
     }
     // Only the leading group drops its zeroes.
-    if groups.len() == 0 { std::byte_writer::number(&mut out,0); return Some(()); }
-    let top = groups.len()-1;
-    std::byte_writer::number(&mut out,groups[top]);
-    // A writer copies its whole text when it grows, so it grows once.
-    let mut text: Vec<u8> = vec_new();
-    if !vec_try_reserve(&mut text,9*top) { return None; }
+    let top = if groups.len() > 0 { groups.len()-1 } else { 0usize };
+    let first = if groups.len() > 0 { groups[top] } else { 0u64 };
+    let begun = std::bytes::append_decimal(&mut out,first);
+    let space = vec_try_reserve(&mut out,9*top);
+    assert begun && space;
     for j in 0usize..top {
         let group = groups[top-1-j];
         let mut unit = UNIT/10;
-        for i in 0usize..9 { vec_push(&mut text,48+((group/unit)%10) as u8); unit = if unit > 1 { unit/10 } else { 1u64 }; }
+        for i in 0usize..9 { vec_push(&mut out,48+((group/unit)%10) as u8); unit = if unit > 1 { unit/10 } else { 1u64 }; }
     }
+}
+
+pub fn decimal(out: &mut Writer, x: BigInt) -> Option<()> uses alloc {
+    let mut w: Vec<u64> = vec_new();
+    words(x,&mut w);
+    // A writer copies its whole text when it grows, so it grows once.
+    let mut text: Vec<u8> = vec_new();
+    digits(&mut text,&mut w);
     std::byte_writer::put(&mut out,&text);
     Some(())
 }

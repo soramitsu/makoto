@@ -26,10 +26,12 @@ covers the input formats and supported return types.
 
 Run from the repository root. Each fit writes a separate package.
 
+Use `kamotsu` and `makotoc` from the same [installation](../../README.md#build-from-source).
+For a [local build](../../docs/learn.md#try-an-example), put its `bin` directory
+first on `PATH`.
+
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --locked --release -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
+tools=$(command -v kamotsu) && tools=${tools%/*}
 out="$(mktemp -d)"
 pkg=examples/learn-outputs
 
@@ -57,6 +59,9 @@ the [sealed contracts](src/flow.spec.mkt).
 
 The [Makoto workload](../learn-graph/bench/src/main.mkt) generates the input graphs and
 reference outputs. The launcher requires a POSIX shell, Clang and `jq`.
+
+The extra checks below use the [bootstrap compiler](../../README.md#rebuilding-a-compiler-in-makoto)
+at `target/toolchain/makoto-seed`.
 
 ```sh
 "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \

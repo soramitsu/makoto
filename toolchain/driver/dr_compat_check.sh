@@ -35,7 +35,7 @@ programs=${PROGRAMS:-}
 if [ -z "$programs" ]; then
     programs=$tmp/programs
     # kamotsu refuses to work when one of the programs that it starts is missing.
-    sh toolchain/driver/build.sh "$compiler" "$programs" proof-stage core-emit-c core-emit-metal core-run core-tests makoto-lint compat-stage kamotsu
+    sh toolchain/driver/build.sh "$compiler" "$programs" proof-stage core-emit-c core-emit-metal core-run core-tests makoto-lint compat-stage learn-minimize kamotsu
 fi
 kamotsu=$(CDPATH='' cd "$programs/bin" && pwd -P)/kamotsu
 [ -x "$kamotsu" ] || fail "no program in $programs"

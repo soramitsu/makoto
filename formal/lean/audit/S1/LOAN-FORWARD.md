@@ -168,7 +168,7 @@ nice -n 14 bash "$audit" --forward --bundle "$prior" --artifacts "$artifacts" \
   --packet "$work/new" --compiler "$compiler" --observer "$observer" \
   --harness "$harness" --report "$work/fresh.json"
 test "$(jq -r .inputs.production.interpreter.driver "$work/fresh.json")" = \
-  cbc3a5c4f86af74377de605b15344e5e5e644393742b711a19ad301e380e9bba
+  f147ebb125f12a42015501010a157b08a0f2b1b0f9c31e869c56e6e29dd52866
 test "$(jq -r .inputs.production.interpreter.driver "$artifacts/forward/report.json")" = \
   e8521bfa445a9b48fc152001f4e85c8002ed5bf3285dcbc5111ae5d94adc6bec
 jq -S 'del(.inputs.production.interpreter.driver)' "$work/fresh.json" > "$work/new-fields"

@@ -42,7 +42,7 @@ It needs no Rust. The expected SHA-256 digests have these sources.
 | Base64 | 9,674 | Python's `base64` module, with canonical padding and zero unused bits required |
 | Hex | 264 | The answers recorded from Rust `hex` 0.4.3 |
 | HMAC | 174 | Python's `hmac` and `hashlib`, checked on RFC 4231 case 1 |
-| POLYVAL | 385 | The recorded output of RustCrypto `polyval` 0.7.3 for the first 384. The last follows from the integer polynomial calculation in [`field_hash.py`](../host-callers/diagnostics/field_hash.py), which also reproduces those 384. |
+| POLYVAL | 385 | The recorded output of RustCrypto `polyval` 0.7.3 for the first 384. The last follows from the integer polynomial calculation in [`field_reference.mkt`](../host-callers/diagnostics/field_reference.mkt), which also reproduces those 384. |
 
 The earlier comparisons with Rust `base64` 0.22.1 and RustCrypto `hmac` 0.12.1
 ran every record. Their output was not kept, so this script does not repeat them.

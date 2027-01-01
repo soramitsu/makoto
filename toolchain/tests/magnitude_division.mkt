@@ -1,0 +1,103 @@
+// Division of the runtime. A quotient and a remainder below the divisor are
+// unique when quotient * divisor + remainder is the dividend, so each case
+// is decided by the multiplication and the addition of the same module.
+fn same(a: &[u32], b: &[u32]) -> bool { mag_order(&a, &b) == 1 }
+
+fn holds(a: &[u32], b: &[u32]) -> bool {
+    let mut q = [0u32; 9];
+    let mut r = [0u32; 9];
+    mag_div(&mut q[0..a.len()], &mut r[0..b.len() + 1], &a, &b);
+    if mag_order(&r, &b) != 0 { return false; }
+    let mut product = [0u32; 18];
+    mag_mul(&mut product, &q, &b);
+    let mut sum = [0u32; 19];
+    mag_add(&mut sum, &product, &r);
+    same(&sum, &a)
+}
+
+// Knuth's generator with period 2^64 supplies the digits. Most of them are at
+// the ends and in the middle of the range, where an estimate is too large.
+fn draw(state: &mut [u64; 1]) -> u32 {
+    state[0] = state[0] *% 6364136223846793005 +% 1442695040888963407;
+    (state[0] >> 33) as u32
+}
+
+fn digit(state: &mut [u64; 1]) -> u32 {
+    let kind = draw(&mut state) % 12;
+    if kind == 0 { return 0; }
+    if kind == 1 { return 1; }
+    if kind == 2 { return 4294967295; }
+    if kind == 3 { return 4294967294; }
+    if kind == 4 { return 2147483648; }
+    if kind == 5 { return 2147483647; }
+    if kind == 6 { return 2147483649; }
+    if kind == 7 { return 1u32 << (draw(&mut state) % 32); }
+    draw(&mut state) *% 2 +% draw(&mut state) % 2
+}
+
+fn recorded() {
+    // The remainder goes below zero once, so the divisor is added back.
+    let a: [u32; 3] = [3, 0, 2147483648];
+    let b: [u32; 3] = [1, 0, 536870912];
+    let mut q = [0u32; 3];
+    let mut r = [0u32; 4];
+    mag_div(&mut q, &mut r, &a, &b);
+    assert q[0] == 3 && q[1] == 0 && q[2] == 0;
+    assert r[0] == 0 && r[1] == 0 && r[2] == 536870912 && r[3] == 0;
+    // The leading digits are equal, so the first estimate has 33 bits.
+    let c: [u32; 4] = [0, 65534, 0, 32768];
+    let d: [u32; 3] = [65535, 0, 32768];
+    let mut p = [0u32; 4];
+    let mut s = [0u32; 4];
+    mag_div(&mut p, &mut s, &c, &d);
+    assert p[0] == 4294967295 && p[1] == 0 && p[2] == 0 && p[3] == 0;
+    assert s[0] == 65535 && s[1] == 4294967295 && s[2] == 32767 && s[3] == 0;
+    // Zero digits above the leading one change nothing.
+    let e: [u32; 4] = [7, 0, 5, 0];
+    let f: [u32; 3] = [2, 0, 0];
+    let mut t = [0u32; 4];
+    let mut u = [0u32; 4];
+    mag_div(&mut t, &mut u, &e, &f);
+    assert t[0] == 3 && t[1] == 2147483648 && t[2] == 2 && t[3] == 0;
+    assert u[0] == 1 && u[1] == 0 && u[2] == 0 && u[3] == 0;
+}
+
+fn length(state: &mut [u64; 1]) -> usize {
+    let n = draw(&mut state) % 8;
+    n as usize + 1
+}
+
+// The dividend is the largest one with this quotient's upper digits.
+fn edge(a: &[u32], b: &[u32]) -> bool {
+    let mut c = [0u32; 16];
+    mag_mul(&mut c, &a, &b);
+    let size = mag_width(&c);
+    if size == 0 || size > 8 { return true; }
+    let one: [u32; 1] = [1];
+    mag_reduce(&mut c, &one);
+    let good = holds(&c[0..size], &b);
+    good
+}
+
+fn main() {
+    recorded();
+    let mut state: [u64; 1] = [20270101];
+    let mut a = [0u32; 8];
+    let mut b = [0u32; 8];
+    let mut cases = 0u32;
+    while cases < 120000
+        decreases 120000 - cases
+    {
+        cases += 1;
+        let n = length(&mut state);
+        let m = length(&mut state);
+        for i in 0..n { a[i] = digit(&mut state); }
+        for i in 0..m { b[i] = digit(&mut state); }
+        let width = mag_width(&b[0..m]);
+        if width == 0 { b[0] = 1; }
+        let good = holds(&a[0..n], &b[0..m]);
+        assert good;
+        let last = edge(&a[0..n], &b[0..m]);
+        assert last;
+    }
+}

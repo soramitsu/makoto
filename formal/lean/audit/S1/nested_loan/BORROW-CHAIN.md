@@ -38,10 +38,10 @@ hashes](observer/pins.json) and reconstructs each edited source, statement
 digest, Lean tree and indexed Core projection. The [Makoto production
 driver](../../../../native/s1_production/src/borrow.mkt) assembles the
 modules, hashes the sources, checks the [proof inventory](observer/proofs.json)
-and orders the reports by numeric index. The shell adapter invokes Rust,
-Kamotsu, Lean and leanchecker. Each Makoto tool can also be built on
+and orders the reports by numeric index. The shell adapter invokes the
+observer, Kamotsu, Lean and leanchecker. Each Makoto tool can also be built on
 demand from this checkout in a private directory.
-The commands without `--bundle` build the Rust observer in a private
+The commands without `--bundle` build the observer in a private
 temporary directory. The first three commands check the Core and ordered
 obligation inventories, compile Lean in a clean directory and replay
 the modules with `leanchecker`.

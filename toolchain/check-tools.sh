@@ -18,7 +18,7 @@ case $(uname -s) in
 esac
 parts="host syntax certify core image validate interp front obligations nativeproof nativesearch prove stage rejected
     release archive recipe cgen harness lint sources publish wasm lean table speed compat
-    contract_model equivalence equivalence_lean"
+    contract_model equivalence equivalence_lean library general"
 compiler=${1:-$root/target/toolchain/makoto-seed}
 [ "$#" -eq 0 ] || shift
 case $compiler in /*) ;; [A-Za-z]:[/\\]*) compiler=$(cygpath -u -- "$compiler") ;; *) compiler=$PWD/$compiler ;; esac
@@ -47,6 +47,9 @@ run() {
         archive) sh toolchain/recipe/archive-check.sh ;;
         table) sh toolchain/driver/dr_table_check.sh "$compiler" ;;
         compat) sh toolchain/driver/dr_compat_check.sh "$compiler" ;;
+        # The standard library inside the package driver is the one in std/.
+        library) sh toolchain/maintainer/standard-source.sh "$compiler" check ;;
+        general) sh toolchain/general/test.sh "$compiler" ;;
         speed) sh toolchain/driver/dr_speed_check.sh "$compiler" ;;
         publish) sh toolchain/driver/dr_publish_check.sh "$compiler" ;;
         stage | rejected) sh "toolchain/prove/$1-check.sh" "$compiler" ;;

@@ -68,7 +68,7 @@ apply. They need no extra evaluations.
 
 ## Rejected alternative
 
-A [broader restart](broad.patch) after a flat third window or a
+A broader restart[^source-rebound-broad] after a flat third window or a
 pair of isolated late records recovered all four cases by the cap.
 The [screened pilot](pilot.csv.gz) compared ten relevant
 histories. Seven had worse best values at a total of 3,190 evaluation
@@ -327,7 +327,7 @@ The script also runs the `rebound-broad` pilot against `recall`.
 The archived studies ran concurrently on a shared machine, so
 absolute timings can vary substantially.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-rebound-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -335,3 +335,7 @@ original Rust sources. Makoto reruns produce new timings.
 | Both versions of minimize.rs | `bd879cf743a5529b39a37952eed5b3eb4e3f7b378e824294c58078aa83044676` |
 | Previous minimize/block.rs | `cf7c9211216ce94b674ba2d5cdea691edcca1217aee7ebc4363eb1c3bd98e453` |
 | Updated minimize/block.rs | `df93dd42ed78e378419e21f42a2f2cdf0ae54af71f96155661c2af888ec940b9` |
+
+[^source-rebound-broad]: `git show 955093ddf:examples/learn-minimize/scaling/rebound/broad.patch`
+
+[^source-rebound-previous]: `git show 955093ddf:examples/learn-minimize/scaling/rebound/previous.patch`

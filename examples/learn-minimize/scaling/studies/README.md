@@ -26,7 +26,10 @@ baseline come from this checkout. Each study's `reproduce.sh` or reproduction in
 [policies](solvers.txt). For example, `./study.sh ridge6 --replay bend8`
 runs Bend8 and Ridge6 on the selected proposal histories. The runner
 uses the study name for the current side and `--replay` for its predecessor.
-The old source hashes and patches document the original measurements.
+The study pages preserve the original source hashes and give `git show`
+commands for viewing the archived changes. For the regional baseline, run
+`git show 955093ddf:examples/learn-minimize/scaling/regions/previous.patch`
+from the repository root.
 
 ## How the comparisons work
 

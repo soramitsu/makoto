@@ -239,6 +239,6 @@ and release, computes tagged hashes, authenticates the checker and
 matches the production observer. Artifact metadata, code generation,
 source paths, permissions and environmental assumptions are outside
 the ledger projection. There is no proof of equivalence of the production
-Rust frontend, Ukehi generator or verifier to the modeled algorithms.
+frontend, Ukehi generator or verifier to the modeled algorithms.
 The driver does not run a full production package verification or execute
 archived machine code. The assurance stage remains S0.

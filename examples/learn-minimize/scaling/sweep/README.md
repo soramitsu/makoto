@@ -104,7 +104,7 @@ checks reuse previous observations and add no evaluations.
 
 ## Rejected alternatives
 
-The [broader rules](broad.patch) illustrate why reviewing every
+The broader rules[^source-sweep-broad] illustrate why reviewing every
 best-so-far value matters, even when a target is reached earlier.
 
 * Omitting the upper bound S on early gain worsened 4,251 best
@@ -345,7 +345,7 @@ The [paired runner](../paired.sh) splits long instance selections
 into COCO suites of at most 500 and looks up each problem by its
 original identifier.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-sweep-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -353,3 +353,7 @@ original Rust sources. Makoto reruns produce new timings.
 | Both versions of minimize.rs | `bd879cf743a5529b39a37952eed5b3eb4e3f7b378e824294c58078aa83044676` |
 | Previous minimize/block.rs | `dccb25bece4a48d30c6682e376f5246b6cca0bc349941301cf7dbef1965a866e` |
 | Updated minimize/block.rs | `8ca69bf59b169d11f8795b2ff35a22e8c6e54323ba4190a519a944f29f10d581` |
+
+[^source-sweep-broad]: `git show 955093ddf:examples/learn-minimize/scaling/sweep/broad.patch`
+
+[^source-sweep-previous]: `git show 955093ddf:examples/learn-minimize/scaling/sweep/previous.patch`

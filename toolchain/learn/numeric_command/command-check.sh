@@ -30,8 +30,9 @@ mkdir "$tmp/cache" "$tmp/home"
 export TMPDIR="$tmp" XDG_CACHE_HOME="$tmp/cache" HOME="$tmp/home"
 gzip -dc "$root/toolchain/learn/numeric_command/recorded.tar.gz" | (cd "$tmp" && tar -xf -)
 saved=$tmp/recorded
-# The command has found these models since that revision.
-newer=" "
+# An error tree of one leaf is within the error of these runs and costs less
+# than the recorded tree.
+newer=" around-file span-tree "
 failed=0
 count=0
 chain=0

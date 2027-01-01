@@ -177,9 +177,9 @@ bits. The general key still handles other boxes. The duplicate check
 still compares complete inputs.
 
 We also kept the new search decisions fixed while undoing each
-implementation change in isolation. Restoring [group copies](copy.patch)
+implementation change in isolation. Restoring group copies[^source-range14-copy]
 gave an updated/reference ratio of 0.9720. Restoring the
-[general key](no-groups.patch) gave 0.9896. Restoring both gave
+general key[^source-range14-no-groups] gave 0.9896. Restoring both gave
 [0.9617](policy-only-overhead-normal-1.csv.gz). Both changes helped
 in both module orders.
 
@@ -302,7 +302,7 @@ script now rebuilds the Makoto benchmark per output file, including the
 `range14-copy`, `range14-no-groups` and `range14-policy-only` controls.
 Absolute times vary with system load.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-range14-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -311,3 +311,9 @@ original Rust sources. Makoto reruns produce new timings.
 | Updated `minimize/block.rs` | `7641eb282c5d48ef7742720a759fd12094c1e478a462427be98fbfc43f262cc7` |
 | Previous `minimize/block.rs` | `b578ffd7c30c8b050c746abadf87f453e42b10a49526d1c73464e8ec71704aa2` |
 | Before the slowdown `minimize/block.rs` | `f3de981a614d6b3063a9e34550605fc207525c89303c8b590c5b004758541f2e` |
+
+[^source-range14-copy]: `git show 955093ddf:examples/learn-minimize/scaling/range14/copy.patch`
+
+[^source-range14-no-groups]: `git show 955093ddf:examples/learn-minimize/scaling/range14/no-groups.patch`
+
+[^source-range14-previous]: `git show 955093ddf:examples/learn-minimize/scaling/range14/previous.patch`

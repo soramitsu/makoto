@@ -3,8 +3,7 @@
 # does not have. No reader may keep such a number, lose its digits or stop.
 # This program refuses them before it knows their place, and the earlier one,
 # written in Rust, at their place. Where the words differ for that reason, in
-# a plan and a history, they are left out. So is the notation of the number
-# in a source lock: 1e3 here is as the file has it, and was 1000.0 there.
+# a plan and a history, they are left out.
 . "$tests/lib.sh"
 profile=makoto-linear/3
 release="$tests/../../release/tests/tiny"
@@ -24,7 +23,7 @@ certificate() { sed "$1" "$release/tiny.ofuda" > ../given/tiny.ofuda; run verify
 policy() { file ../policy.toml "$1"; cp "$release/tiny.ofuda" ../given/tiny.ofuda; run verify ../given/tiny.ofuda ../given/tiny --policy ../policy.toml; }
 lock() { sed "$1" "$release/Kamotsu.lock" > Kamotsu.lock; run build --release --locked --unreviewed; rm Kamotsu.lock; }
 reason() { sed "s|$1|$2|" "$log/$step.err" > "$log/kept"; mv "$log/kept" "$log/$step.err"; }
-sources() { file Kamotsu.sources.lock "$1"; run plan; rm Kamotsu.sources.lock; reason 'floating point `[^`]*`' 'floating point (number)'; }
+sources() { file Kamotsu.sources.lock "$1"; run plan; rm Kamotsu.sources.lock; }
 plan() {
     sed "$1" ../plan.json > ../changed.json
     if cmp -s ../plan.json ../changed.json; then note 'the plan did not change'; fi

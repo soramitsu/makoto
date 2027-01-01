@@ -1,0 +1,44 @@
+// Exercise the two decisions separately. The ordinary proof stage can
+// already refuse an assumption before the synthesis command sees it.
+use cert_value::NONE;
+use cert_value::put_text;
+use lref_admission::count;
+use lref_admission::measurable;
+use lref_admission::publishable;
+
+pub fn check() -> bool uses alloc {
+    let mut d = cert_value::new();
+    let goals = cert_value::table(&mut d);
+    if count(&d,goals,b"ledger") != NONE { return false; }
+    put_text(&mut d,goals,b"obligations",b"[]");
+    if count(&d,goals,b"obligations") != NONE { return false; }
+    let ledger = cert_value::put_array(&mut d,goals,b"ledger");
+    let clean = count(&d,goals,b"ledger");
+    let mut problem: Vec<u8> = vec_new();
+    if clean != 0 || !measurable(clean,&mut problem) || problem.len() != 0 { return false; }
+    cert_value::push_text(&mut d,ledger,b"unproved premise");
+    let assumed = count(&d,goals,b"ledger");
+    if assumed != 1 || measurable(assumed,&mut problem)
+        || !std::bytes::equal(&problem,b"mutable synthesis requires a proof with zero assumptions") { return false; }
+
+    let attempt = cert_value::table(&mut d);
+    let report = cert_value::table(&mut d);
+    let claim = cert_value::put_table(&mut d,report,b"equivalence");
+    if publishable(&d,attempt,report,clean) { return false; }
+    put_text(&mut d,attempt,b"candidate_digest",b"candidate");
+    put_text(&mut d,claim,b"candidate_digest",b"candidate");
+    if publishable(&d,attempt,report,clean) { return false; }
+    put_text(&mut d,attempt,b"output_sources",b"published");
+    put_text(&mut d,report,b"output_sources",b"published");
+    if !publishable(&d,attempt,report,clean) || publishable(&d,attempt,report,assumed) { return false; }
+
+    let changed = cert_value::string(&mut d,b"other");
+    cert_value::set(&mut d,claim,b"candidate_digest",changed);
+    if publishable(&d,attempt,report,clean) { return false; }
+    let original = cert_value::string(&mut d,b"candidate");
+    cert_value::set(&mut d,claim,b"candidate_digest",original);
+    if !publishable(&d,attempt,report,clean) { return false; }
+    let edited = cert_value::string(&mut d,b"edited");
+    cert_value::set(&mut d,report,b"output_sources",edited);
+    !publishable(&d,attempt,report,clean)
+}

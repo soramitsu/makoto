@@ -24,7 +24,9 @@ add syntax/syn_ ast check codes lex parse unicode utf8 format
 add src/ tokens lex
 add prove/ pv_pretty
 add learn/ real plane/report extrema/heap general/distinct big/domain big/quotient geometry/forms geometry/views records/branches
-add learn/dynamic/ element layout inputs
+add learn/dynamic/ element layout inputs columns
+add learn/writers/ labels row_layout observe tree_input
+add learn/records/ panel record_core emit
 add learn/general/ model fit network tree bounded boosted ordered write general_pool parameters general_search
 add learn/evaluate_command/leval_ cells execute file json layout pure rows table types
 add learn/exact/ basis compact cuts features fitting interval linear minimax models options planes planes_tree ratio sampler \
@@ -34,7 +36,7 @@ add learn/minimize_command/lmin_ json wide shape
 add learn/benchmark_command/lbench_ json cases
 add learn/lookup_command/llook_ signature
 add learn/structured_command/lstr_ body model
-add learn/graph_command/lgra_ text dynamic
+add learn/graph_command/lgra_ text dynamic records
 add learn/numeric_command/lnum_ read rows shape dynamic measure heads text exact report fit
 add learn/warm_command/lwarm_ domain loop loop_tests report rows split start wide small fit copy
 add learn/exact/ search lex_heads lex_miss

@@ -1,0 +1,63 @@
+// Exercise the same symbolic values, guards and work counter as paired execution.
+use bdd::ONE;
+use bdd::ZERO;
+use lcmp_sym::BUDGET;
+use lcmp_sym::NESTING;
+
+fn option_guards() -> Option<()> uses alloc {
+    let mut q = image::empty()?;
+    let boolean = core_types::ty_one(&mut q,core_ids::TY_BOOL,0);
+    let option = core_types::ty_one(&mut q,core_ids::TY_OPTION,boolean);
+    let mut c = lcmp_sym::context();
+    let x = lcmp_sym::arbitrary(&mut c,&q,option)?;
+    let y = lcmp_sym::arbitrary(&mut c,&q,option)?;
+    assert c.inputs == 4;
+    let same = lcmp_sym::equal_guard(&mut c,&q,ONE,x,y,NESTING)?;
+
+    // Each pair of slots is a presence flag and a payload. Enumerate both
+    // payloads even when absent. bdd::assigned takes sorted (slot, bit) pairs.
+    for n in 0usize..16 {
+        let mut bits = [0usize;8];
+        let mut count = 0usize;
+        for i in 0usize..4 {
+            if ((n >> (i as u32)) & 1) == 1 {
+                bits[count] = i;
+                bits[count+1] = 0;
+                count += 2;
+            }
+        }
+        let present_x = n%2 == 1;
+        let present_y = (n/4)%2 == 1;
+        let same_payload = (n/2)%2 == n/8;
+        let actual = bdd::assigned(&c.b,same,&bits[0..count])?;
+        assert actual == (present_x == present_y && (!present_x || same_payload));
+    }
+
+    assert !lcmp_sym::equal(&mut c,&q,ONE,x,y,NESTING);
+    assert lcmp_sym::equal(&mut c,&q,same,x,y,NESTING);
+    let absent = lcmp_sym::value(&mut c,lcmp_sym::MAYBE,ZERO as u64,0);
+    let without = lcmp_sym::equal_guard(&mut c,&q,ONE,x,absent,NESTING)?;
+    let presence = lcmp_sym::first(&c,x) as usize;
+    let missing = bdd::invert(&mut c.b,presence)?;
+    assert without == missing;
+    Some(())
+}
+
+#[test]
+fn equality_of_options_on_all_inputs() uses alloc {
+    match option_guards() { Some(_) => {}, None => { assert false; }, }
+}
+
+#[test]
+fn the_budget_is_never_overdrawn() uses alloc {
+    let mut c = lcmp_sym::context();
+    assert BUDGET == 262144;
+    assert !lcmp_sym::charge(&mut c,BUDGET+1);
+    assert c.left == BUDGET;
+    assert lcmp_sym::charge(&mut c,BUDGET);
+    assert c.left == 0;
+    assert !lcmp_sym::charge(&mut c,1);
+    assert c.left == 0;
+    assert lcmp_sym::charge(&mut c,0);
+    assert c.left == 0;
+}

@@ -127,7 +127,7 @@ Of 361 paired calls, 311 assertions used the symbolic selector and
 50 used ordinary proofs. Another 42 obligations checked preconditions.
 The [symbolic rule](../../../../kotowari/A3-native-linear.md#symbolic-callers)
 can prove equal outputs even for a body too large to expand. Some assertions
-already follow from ordinary contracts. The [compiler regressions](../../../../crates/kamotsu/tests/native_proofs.rs)
+already follow from ordinary contracts. The [compiler regressions](../../../../toolchain/package-tests/proof-symbolic.sh)
 also exercise the values computed by a branching model, repeated writes,
 false postconditions, changed evidence and incomplete expansion.
 
@@ -210,6 +210,6 @@ the model on `initial` reopens all four assertions. Changing the
 expected timeout from 1001 to 1002 reopens only `s8.assert.1`.
 Changing the backend literal in the implementation of `initial` fails generation
 with `U0009`. These edits are separate controls, each starting from the
-unmodified export. The [native regression](../../../../crates/kamotsu/tests/native_proofs.rs)
+unmodified export. The [native regression](../../../../toolchain/package-tests/proof-models.sh)
 also mutates the evidence, adds a new input and checks that an edit to an
 unused branch in a nested helper invalidates the original pin.

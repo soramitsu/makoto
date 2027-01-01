@@ -265,11 +265,11 @@ cannot be added together.
 
 | Change | Reference | Ratio |
 | --- | --- | ---: |
-| [Capture mask by value](move-overhead-normal-1.csv.gz) | Previous solver | 0.9898 |
-| [New decisions and mask capture](eight-overhead-normal-1.csv.gz) | Previous solver | 1.0044 |
-| [Same with four coordinates per group](four-overhead-normal-1.csv.gz) | Previous solver | 0.9752 |
+| [Capture mask by value](move-overhead-normal-1.csv.gz)[^source-bend8-move] | Previous solver | 0.9898 |
+| [New decisions and mask capture](eight-overhead-normal-1.csv.gz)[^source-bend8-eight] | Previous solver | 1.0044 |
+| [Same with four coordinates per group](four-overhead-normal-1.csv.gz)[^source-bend8-four] | Previous solver | 0.9752 |
 | [Four per group, one code generation unit](four-single-normal-1.csv.gz) | Previous solver, same build flags | 1.0432 |
-| [Mask capture and shared midpoint endpoints](policy-overhead-normal-1.csv.gz) | New decisions alone | 0.9625 |
+| [Mask capture and shared midpoint endpoints](policy-overhead-normal-1.csv.gz)[^source-bend8-policy] | New decisions alone | 0.9625 |
 
 The four-coordinate trial improved the default build but regressed
 with one code generation unit. We kept groups of eight and reused
@@ -356,7 +356,7 @@ four cases for time to target. They used Python 3.12.16 and Rust
 1.95.0 on a shared Apple M2 Ultra. Absolute timings vary with host
 load, execution order and how the code is compiled.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-bend8-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -364,3 +364,13 @@ original Rust sources. Makoto reruns produce new timings.
 | Both versions of `minimize.rs` | `ef3b278dbd6080f34ff462ad791c7fb4e774c424abe0874934eb2085360ca21e` |
 | Previous `minimize/block.rs` | `9163067df5f771de557128200faec5cec63b9a10d446d5c951e783589584acfb` |
 | Updated `minimize/block.rs` | `1f5e1aac2b13a8d1abc52c28171324e4b977dfe2796719e1ca0bd8f1aeae3a15` |
+
+[^source-bend8-move]: `git show 955093ddf:examples/learn-minimize/scaling/bend8/move.patch`
+
+[^source-bend8-eight]: `git show 955093ddf:examples/learn-minimize/scaling/bend8/eight.patch`
+
+[^source-bend8-four]: `git show 955093ddf:examples/learn-minimize/scaling/bend8/four.patch`
+
+[^source-bend8-policy]: `git show 955093ddf:examples/learn-minimize/scaling/bend8/policy.patch`
+
+[^source-bend8-previous]: `git show 955093ddf:examples/learn-minimize/scaling/bend8/previous.patch`

@@ -1,0 +1,52 @@
+; A finite run of edits that publish no nonzero head result. Each step
+; is an actual heap edit, so types, flags and new nodes may still change.
+(def ZaoQuiet (-> CxView JzSafe RwAddr RwAddr Prop)
+  (fn view CxView lo JzSafe S RwAddr E RwAddr
+    (Pi P JzSafe
+      (-> (P S)
+          (Pi H RwAddr G RwAddr put McRel
+            (-> (P H) (lo H) (lo G) (McEdit (view H) (view G) put)
+                (Pi x MsWord y MsWord (-> (put McW x y) (McWordEq y McZero)))
+                (P G)))
+          (P E)))))
+
+; Quiet edits keep every live row and extend the log without adding
+; a call. The index past is the same at both ends.
+(thm ZaoSilence
+  (Pi view CxView lo JzSafe head JzCall trace JzCall origin RwAddr S RwAddr E RwAddr past JzCall
+    (-> (ZaoQuiet view lo S E)
+        (ZanLog view lo head trace origin S past)
+        (And (McPrefix (view S) (view E)) (ZanLog view lo head trace origin E past))))
+  (fn view CxView lo JzSafe head JzCall trace JzCall origin RwAddr S RwAddr E RwAddr past JzCall
+      quiet (ZaoQuiet view lo S E)
+      path (ZanLog view lo head trace origin S past)
+    (let kept (fn X RwAddr (McPrefix (view S) (view X)))
+    (let log (fn X RwAddr (ZanLog view lo head trace origin X past))
+    (let post (fn X RwAddr (And (kept X) (log X)))
+      (quiet post
+        (pair (kept S) (log S) (PnIdentity (view S)) path)
+        (fn H RwAddr G RwAddr put McRel
+            prior (post H) before (lo H) after (lo G) edit (McEdit (view H) (view G) put)
+            clear (Pi x MsWord y MsWord (-> (put McW x y) (McWordEq y McZero)))
+          (let A (view H) (let B (view G)
+          (let step (edit (McPrefix A B)
+                      (fn grow (McExtend A B) types (McSet A B McTypeAt (put McI))
+                          heads (McSet A B McHeadAt (put McW)) flags (McMark A B (put McC))
+                        (McOld A B grow)))
+            (prior (post G)
+              (fn prefix (kept H) old (log H)
+                (pair (kept G) (log G)
+                  (McPrefixes (view S) A B prefix step)
+                  (fn P (-> RwAddr JzCall Prop)
+                      empty (P origin ZanEmpty)
+                      silent (Pi F RwAddr K RwAddr prev JzCall set McRel
+                        (-> (P F prev) (lo F) (lo K) (McEdit (view F) (view K) set)
+                            (Pi x MsWord y MsWord (-> (set McW x y) (McWordEq y McZero)))
+                            (P K prev)))
+                      store (Pi F RwAddr K RwAddr prev JzCall t MsWord d BiI C RwAddr a BiI b BiI v MsWord
+                        (-> (P F prev) (lo F) (lo K) (McEdit (view F) (view K) (McOne McW t v))
+                            (lo C) (McPrefix (view C) (view K)) (KzSeen view C t) (KzSeen view K v)
+                            (BiNat d) (head t d C a K b v) (trace t d C a K b v)
+                            (P K (ZanAdd prev t d C a K b v))))
+                    (silent H G past put (old P empty silent store)
+                      before after edit clear)))))))))))))))

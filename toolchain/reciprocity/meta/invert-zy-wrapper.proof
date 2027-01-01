@@ -1,0 +1,87 @@
+; Open uses the descriptor of the heap on which the body guard is run.
+(def ZyRun (-> RwAddr JwIndex JzAddr JzSize BiI JzRepl MsWord MsWord JzFlow)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI replace JzRepl y MsWord x MsWord
+      F RwAddr b BiI H RwAddr c BiI w MsWord
+    (CxOk (JxOpen word idx (addr F) (len F) max replace y x) F b (CxExit H c w))))
+
+(thm ZyWrapper
+  (Pi R ZyPair word RwAddr idx JwIndex addr JzAddr len JzSize max BiI
+      small JzRepl large JzRepl y MsWord x MsWord
+    (-> (ZyReads R addr len) (ZyRepl R small large)
+        (ZySim R (ZyRun word idx addr len max small y x)
+                 (ZyRun word idx addr len max large y x))))
+  (fn R ZyPair word RwAddr idx JwIndex addr JzAddr len JzSize max BiI
+      small JzRepl large JzRepl y MsWord x MsWord
+      reads (ZyReads R addr len) replace (ZyRepl R small large)
+      F RwAddr b BiI H RwAddr c BiI w MsWord
+      run (ZyRun word idx addr len max small y x F b H c w) G RwAddr paired (R F G)
+    (let target (ZyRun word idx addr len max large y x)
+    (let goal (ZyDone R target G b H c w)
+    (let ok (CxExit H c w)
+    (let yes (fn cmd CxCmd (CxOk cmd F b ok))
+    (let get (fn Z RwAddr use (-> MsWord CxCmd) j BiI (CxGet (addr Z) (len Z) j use))
+    (let load (fn Z RwAddr p BiI off BiI use (-> MsWord CxCmd) (CxAdd max p off (get Z use)))
+    (let resume (fn p BiI off BiI T (-> MsWord CxCmd) v MsWord
+          (Pi end CxEnd (-> (CxOk (T v) G b end) (CxOk (load G p off T) G b end))))
+      (reads F G paired goal
+        (fn sizes (BiEq (len F) (len G)) data (EzCopy (FbAt (addr F) F) (len F) (FbAt (addr G) G))
+        ; Replay a checked field read using the same arithmetic witnesses.
+        ; The logical exit is selected later by the replacement call.
+        (let fetch (fn p BiI off BiI S (-> MsWord CxCmd) T (-> MsWord CxCmd)
+            start (yes (load F p off S))
+            give (Pi v MsWord (-> (yes (S v)) (resume p off T v) goal))
+          (let add (CxCalc PdPlus p off (get F S))
+          (let guard (fn room BiI (CxCheck (BiLe p room) add))
+          (let sub (CxCalc CxDiff max off guard)
+            (CxChecked (BiLe off max) sub F b ok start goal
+              (fn bound (BiLe off max) minus (yes sub)
+                (minus goal (fn room BiI diff (CxDiff max off room) checked (yes (guard room))
+                  (CxChecked (BiLe p room) add F b ok checked goal
+                    (fn fits (BiLe p room) plus (yes add)
+                      (plus goal (fn j BiI sum (PdPlus p off j) fetched (yes (get F S j))
+                        (CxRead (addr F) (len F) j S F b ok fetched goal
+                          (fn live (BiLt j (len F)) more (yes (S (F (addr F j))))
+                            (give (F (addr F j)) more
+                              (fn end CxEnd next (CxOk (T (F (addr F j))) G b end)
+                                (CxOkAdd max p off room j (get G T) G b end bound diff fits sum
+                                  (CxOkGet (addr G) (len G) j T G b end
+                                    (sizes (BiLt j) live)
+                                    (data j live (fn u MsWord (CxOk (T u) G b end)) next)))))))))))))))))))
+        (let A (small y x JxStart JxClose JxFuel)
+        (let B (large y x JxStart JxClose JxFuel)
+        (let simulate (replace y x JxStart JxClose JxFuel)
+        ; Only the successful callee determines the paired heap and the exit.
+        (let finish (fn source (yes (JzSend A))
+              wrap (Pi Y RwAddr j BiI v MsWord
+                (-> (CxOk (JzSend B) G b (CxExit Y j v)) (target G b Y j v)))
+          (source goal
+            (fn X RwAddr j BiI v MsWord step (A F b X j v) exit (ok X j v)
+              (simulate F b X j v step G paired goal
+                (fn Y RwAddr matched (R X Y) call (B G b Y j v)
+                  (let end (CxExit Y j v)
+                  (let sent (fn P Prop emit (Pi U RwAddr n BiI z MsWord
+                        (-> (B G b U n z) (end U n z) P))
+                        (emit Y j v call (fn Q CxEnd result (Q Y j v) result)))
+                    (ZyExit R target G b H c w X Y j v matched (wrap Y j v sent) exit))))))))
+        (let zero (fn v MsWord (McWordEq v (word JxZero)))
+        (let high (fn v MsWord (BiLt JxBound (idx v)))
+        (let check (fn flow JzFlow v MsWord (CxIf (zero v) (JzSend flow) CxNone))
+        (let arg (fn Z RwAddr flow JzFlow (load Z (idx x) JxArg (check flow)))
+        (let test (fn Z RwAddr flow JzFlow v MsWord (CxIf (high v) CxNone (arg Z flow)))
+          (fetch (idx y) JxBody (test F A) (test G B) run
+            (fn loose MsWord first (yes (test F A loose))
+                body (resume (idx y) JxBody (test G B) loose)
+              (CxBypass (high loose) (arg F A) F b ok first goal
+                (fn limit (Not (high loose)) second (yes (arg F A))
+                  (fetch (idx x) JxArg (check A) (check B) second
+                    (fn free MsWord third (yes (check A free))
+                        argument (resume (idx x) JxArg (check B) free)
+                      (CxProceed (zero free) (JzSend A) F b ok third goal
+                        (fn closed (zero free) source (yes (JzSend A))
+                          (finish source (fn Y RwAddr j BiI v MsWord
+                              sent (CxOk (JzSend B) G b (CxExit Y j v))
+                            (let end (CxExit Y j v)
+                              (body end
+                                (CxOkNo (high loose) CxNone (arg G B) G b end limit
+                                  (argument end
+                                    (CxOkYes (zero free) (JzSend B) CxNone G b end closed sent))))))))))))))))))))))))))))))))))))

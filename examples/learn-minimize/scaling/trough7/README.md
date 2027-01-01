@@ -274,15 +274,15 @@ including its origin, step radius and balanced signs. The separate integer
 control matched all 869,120 proposals.
 
 Run `bash trough7/reproduce.sh` to regenerate all 64 CSVs. The
-[script](reproduce.sh) compares `trough7` and the [rejected pilot](pilot.patch)
+[script](reproduce.sh) compares `trough7` and the rejected pilot[^source-trough7-pilot]
 `trough7-pilot` with `horizon5`. The Makoto benchmark selects `range14` as the
 earlier reference and `trough7-policy` for the historical
-[conversion control](policy.patch). The script regenerates
+conversion control[^source-trough7-policy]. The script regenerates
 the 7,000 reference cost histories from COCO. The archived runs
 reused validated histories and ran independent workloads concurrently.
 Host load and build layout affect timings.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-trough7-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -290,3 +290,9 @@ original Rust sources. Makoto reruns produce new timings.
 | Both versions of `minimize.rs` | `ef3b278dbd6080f34ff462ad791c7fb4e774c424abe0874934eb2085360ca21e` |
 | Previous `minimize/block.rs` | `8194c196fb5351d13d5af13928ab00b5f6cde71125207cf248cd8261849cdcd5` |
 | Updated `minimize/block.rs` | `9163067df5f771de557128200faec5cec63b9a10d446d5c951e783589584acfb` |
+
+[^source-trough7-pilot]: `git show 955093ddf:examples/learn-minimize/scaling/trough7/pilot.patch`
+
+[^source-trough7-policy]: `git show 955093ddf:examples/learn-minimize/scaling/trough7/policy.patch`
+
+[^source-trough7-previous]: `git show 955093ddf:examples/learn-minimize/scaling/trough7/previous.patch`

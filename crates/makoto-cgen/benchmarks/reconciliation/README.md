@@ -263,7 +263,7 @@ The ratios use pairs within the same trial.
 | `7f2d9dfc` | Thread CPU | 3.642 | 4.100 | 4.205 | 1.125× | 111/120 |
 
 The first build missed the elapsed speed gate. In the second, the
-[inlining rule](../../src/accumulators.rs) changed just the declaration
+[inlining rule](../../../../toolchain/cgen/cg_hints.mkt) changed just the declaration
 and definition of the private record update in the generated C.
 The ARM64 assembly retained the public entry point and removed the call
 inside `record_batch`. The paired elapsed median exceeded 1.0 in 16 of

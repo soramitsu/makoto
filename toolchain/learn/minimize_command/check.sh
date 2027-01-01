@@ -8,7 +8,8 @@
 # describes the packages and where the recordings come from. Each recording has the
 # standard output, the standard error, the exit status and the saved files of
 # every case. A package that a search changed is a failure, and so is a case that
-# computes for a minute or takes more than CASE_SECONDS (default 300).
+# computes for a minute, takes more than CASE_SECONDS (default 300) or needs more
+# memory than tests/cases.sh allows it.
 set -eu
 usage() { echo "usage: check.sh KAMOTSU [PART ...] | check.sh --stage LEARN_MINIMIZE MAKOTOC [PART ...]" >&2; exit 2; }
 absolute() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
@@ -64,6 +65,7 @@ weighed() { ulimit -t 60; exec perl -e 'setpgrp; exec @ARGV or exit 127' /usr/bi
 measure=
 for option in -l -v; do if [ -z "$measure" ] && /usr/bin/time "$option" -o "$top/time" true 2>/dev/null; then measure=$option; fi; done
 most=
+summed=
 
 # watch PID : wait for a weighed search. It is stopped at twice its memory.
 watch() {
@@ -103,6 +105,15 @@ search() {
     fi
 }
 
+# summary FILE : a sum and a length for everything after the first line, and the
+# two digests that search() has to know. Only the command shows its progress, so
+# the caller leaves that out.
+summary() {
+    head -1 "$1"
+    sed 1d "$1" | cksum
+    sed -n 's/^{"kind":"learn".*\("input_sources":"[^"]*"\).*\("review_digest":"[^"]*"\).*/{"kind":"learn",\1,\2}/p' "$1"
+}
+
 # once FORM NAME WORD ... : run a case and write it as the recordings have it.
 once() {
     form=$1 name=$2
@@ -130,6 +141,10 @@ once() {
         done
     } > "$found/$name.$form"
     count=$((count + 1))
+    if [ -n "$summed" ]; then
+        progress < "$found/$name.$form" > "$top/out"
+        summary "$top/out" > "$found/$name.$form"
+    fi
     if [ -n "$makotoc" ]; then progress < "$wanted/$name.$form" > "$top/want"; else cat "$wanted/$name.$form" > "$top/want"; fi
     if ! cmp -s "$found/$name.$form" "$top/want"; then
         different=$((different + 1))
@@ -180,6 +195,13 @@ within() {
     shift
     "$@"
     most=
+}
+# sum go|say NAME WORD ... : the same for output that is too long to record. The
+# recording has what summary() makes of it.
+sum() {
+    summed=1
+    "$@"
+    summed=
 }
 go() { once json "$@"; }
 say() { once human "$@"; }

@@ -1,0 +1,94 @@
+; The right operand is only read on a binary row. The child calls
+; consume fuel separately but thread heap and budget from left to right.
+(def ZyFork (-> RwAddr JwIndex KzNode JzRepl MsWord MsWord BiI BiI BiI
+                MsWord MsWord MsWord Prop Prop BiI RwAddr BiI RwAddr BiI MsWord Prop Prop)
+  (fn word RwAddr idx JwIndex node KzNode rec JzRepl
+      t MsWord a MsWord i BiI close BiI fuel BiI k MsWord x MsWord y MsWord shallow Prop hit Prop l BiI
+      F RwAddr b BiI H RwAddr c BiI w MsWord P Prop
+    (Pi s KzSide f BiI g BiI U RwAddr r BiI u MsWord V RwAddr m BiI v MsWord
+      (-> (Not shallow) (Not hit) (KzBinary word k)
+          (BiLt (BiS (BiS (idx t))) l)
+          (KzFlat word k s)
+          (-> (Not (McWordEq k (word Pk10))) (PdPlus i Pk1 (s i)))
+          (CxDiff fuel Pk1 f) (rec x a i close f F b U r u)
+          (CxDiff fuel Pk1 g) (rec y a (s i) close g U r V m v)
+          (ZyJoin node k t x y u v V m H c w) P))))
+
+(def ZyCases (-> RwAddr JwIndex KzNode JzRepl MsWord MsWord BiI BiI BiI
+                 MsWord MsWord MsWord Prop Prop JzFlow BiI JzFlow)
+  (fn word RwAddr idx JwIndex node KzNode rec JzRepl
+      t MsWord a MsWord i BiI close BiI fuel BiI k MsWord x MsWord y MsWord shallow Prop hit Prop found JzFlow l BiI
+      F RwAddr b BiI H RwAddr c BiI w MsWord
+      (Pi P Prop
+        (-> (-> shallow (CxExit H c w F b t) P)
+            (-> (Not shallow) hit (found F b H c w) P)
+            (-> (Not shallow) (Not hit) (KzLeaf word k) (CxExit H c w F b t) P)
+            (ZyFork word idx node rec t a i close fuel k x y shallow hit l F b H c w P) P))))
+
+(thm ZyWalk
+  (Pi R ZyPair word RwAddr idx JwIndex A KzNode B KzNode small JzRepl large JzRepl
+      t MsWord a MsWord i BiI close BiI fuel BiI k MsWord x MsWord y MsWord Y MsWord
+      shallow Prop hit Prop S JzFlow T JzFlow l BiI
+    (-> (ZyNodes R A B) (ZyRepl R small large) (ZySim R S T)
+        (-> (BiLt (BiS (BiS (idx t))) l) (McWordEq y Y))
+        (ZySim R (ZyCases word idx A small t a i close fuel k x y shallow hit S l)
+                 (ZyCases word idx B large t a i close fuel k x Y shallow hit T l))))
+  (fn R ZyPair word RwAddr idx JwIndex A KzNode B KzNode small JzRepl large JzRepl
+      t MsWord a MsWord i BiI close BiI fuel BiI k MsWord x MsWord y MsWord Y MsWord
+      shallow Prop hit Prop S JzFlow T JzFlow l BiI
+      nodes (ZyNodes R A B) children (ZyRepl R small large) match (ZySim R S T)
+      rightWord (-> (BiLt (BiS (BiS (idx t))) l) (McWordEq y Y))
+      F RwAddr b BiI H RwAddr c BiI w MsWord
+      run (ZyCases word idx A small t a i close fuel k x y shallow hit S l F b H c w)
+      G RwAddr pairFG (R F G)
+    (let target (ZyCases word idx B large t a i close fuel k x Y shallow hit T l)
+    (let fork (ZyFork word idx B large t a i close fuel k x Y shallow hit l G b)
+      (run (ZyDone R target G b H c w)
+        (fn short shallow exit (CxExit H c w F b t)
+          (ZyExit R target G b H c w F G b t pairFG
+            (fn P Prop skip (-> shallow (CxExit G b t G b t) P)
+                bind (-> (Not shallow) hit (T G b G b t) P)
+                leaf (-> (Not shallow) (Not hit) (KzLeaf word k) (CxExit G b t G b t) P)
+                both (fork G b t P)
+              (skip short (fn E CxEnd start (E G b t) start))) exit))
+        (fn deep (Not shallow) found hit handled (S F b H c w)
+            Q Prop give (Pi W RwAddr (-> (R H W) (target G b W c w) Q))
+          (match F b H c w handled G pairFG Q
+            (fn W RwAddr post (R H W) made (T G b W c w)
+              (give W post
+                (fn P Prop skip (-> shallow (CxExit W c w G b t) P)
+                    bind (-> (Not shallow) hit (T G b W c w) P)
+                    leaf (-> (Not shallow) (Not hit) (KzLeaf word k) (CxExit W c w G b t) P)
+                    both (fork W c w P)
+                  (bind deep found made))))))
+        (fn deep (Not shallow) miss (Not hit) atom (KzLeaf word k) exit (CxExit H c w F b t)
+          (ZyExit R target G b H c w F G b t pairFG
+            (fn P Prop skip (-> shallow (CxExit G b t G b t) P)
+                bind (-> (Not shallow) hit (T G b G b t) P)
+                leaf (-> (Not shallow) (Not hit) (KzLeaf word k) (CxExit G b t G b t) P)
+                both (fork G b t P)
+              (leaf deep miss atom (fn E CxEnd start (E G b t) start))) exit))
+        (fn s KzSide f BiI g BiI U RwAddr r BiI u MsWord V RwAddr m BiI v MsWord
+            deep (Not shallow) miss (Not hit) binary (KzBinary word k)
+            bound (BiLt (BiS (BiS (idx t))) l) choice (KzFlat word k s)
+            next (-> (Not (McWordEq k (word Pk10))) (PdPlus i Pk1 (s i)))
+            leftCost (CxDiff fuel Pk1 f) first (small x a i close f F b U r u)
+            rightCost (CxDiff fuel Pk1 g) second (small y a (s i) close g U r V m v)
+            finish (ZyJoin A k t x y u v V m H c w)
+            Q Prop give (Pi W RwAddr (-> (R H W) (target G b W c w) Q))
+          (children x a i close f F b U r u first G pairFG Q
+            (fn M RwAddr pairUM (R U M) one (large x a i close f G b M r u)
+              (children y a (s i) close g U r V m v second M pairUM Q
+                (fn N RwAddr pairVN (R V N) two (large y a (s i) close g M r N m v)
+                  (ZyFinish R A B k t x y u v nodes V m H c w finish N pairVN Q
+                    (fn W RwAddr pairHW (R H W) done (ZyJoin B k t x y u v N m W c w)
+                      (give W pairHW
+                        (fn P Prop skip (-> shallow (CxExit W c w G b t) P)
+                            bind (-> (Not shallow) hit (T G b W c w) P)
+                            leaf (-> (Not shallow) (Not hit) (KzLeaf word k) (CxExit W c w G b t) P)
+                            both (fork W c w P)
+                          (let eq (rightWord bound)
+                            (both s f g M r u N m v deep miss binary bound choice next
+                              leftCost one rightCost
+                              (eq (fn z MsWord (large z a (s i) close g M r N m v)) two)
+                              (eq (fn z MsWord (ZyJoin B k t x z u v N m W c w)) done)))))))))))))))))

@@ -1,8 +1,5 @@
 //! Train only on anonymous, fixed-width coordinates and whole return values.
 //! Field paths are for subsequent rendering and reporting, never split selection.
-#[cfg(test)]
-mod cases;
-
 use super::{
     data::splitmix,
     fit::clean_run,

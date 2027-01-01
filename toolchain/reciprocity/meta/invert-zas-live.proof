@@ -1,0 +1,66 @@
+; Readable head pointers must refer to live handles. Liveness alone
+; makes no claim about the type or syntax of the target.
+(def ZasLive McInv
+  (fn S MsState
+    (Pi x MsWord y MsWord (-> (McPointer McHeadAt S x y) (McLive S y)))))
+
+; A surviving pointer has an old target. A published pointer gets
+; its witness from the write. The prefix preserves both targets.
+(thm ZasEdit
+  (Pi S MsState U MsState put McRel
+    (-> (McEdit S U put)
+        (Pi x MsWord y MsWord (-> (put McW x y) (McLive S y)))
+        (ZasLive S) (ZasLive U)))
+  (fn S MsState U MsState put McRel edit (McEdit S U put)
+      valid (Pi x MsWord y MsWord (-> (put McW x y) (McLive S y))) prior (ZasLive S)
+    (edit (ZasLive U)
+      (fn grow (McExtend S U) types (McSet S U McTypeAt (put McI))
+          heads (McSet S U McHeadAt (put McW)) flags (McMark S U (put McC))
+          x MsWord y MsWord hit (McPointer McHeadAt U x y)
+        (let prefix (McOld S U grow)
+          (McKeep S U prefix y
+            (McSetPointer S U McHeadAt (put McW) prefix heads x y hit
+              (McLive S y) (prior x y) (valid x y))))))))
+
+(thm ZasBlank
+  (Pi S MsState U MsState (-> (McEdit S U McNone) (ZasLive S) (ZasLive U)))
+  (fn S MsState U MsState edit (McEdit S U McNone) prior (ZasLive S)
+    (ZasEdit S U McNone edit
+      (fn x MsWord y MsWord dead False (dead (McLive S y))) prior)))
+
+; McI can never publish a McW entry.
+(thm ZasType
+  (Pi S MsState U MsState t MsWord v MsWord
+    (-> (McEdit S U (McOne McI t v)) (ZasLive S) (ZasLive U)))
+  (fn S MsState U MsState t MsWord v MsWord edit (McEdit S U (McOne McI t v)) prior (ZasLive S)
+    (ZasEdit S U (McOne McI t v) edit
+      (fn x MsWord y MsWord entry (McOne McI t v McW x y)
+        (entry (fn k McTag a MsWord b MsWord (k (-> False False) (McLive S b) False))
+          (fn dead False dead)))
+      prior)))
+
+(thm ZasHead
+  (Pi S MsState U MsState t MsWord v MsWord
+    (-> (McEdit S U (McOne McW t v)) (McLive S v) (ZasLive S) (ZasLive U)))
+  (fn S MsState U MsState t MsWord v MsWord edit (McEdit S U (McOne McW t v))
+      value (McLive S v) prior (ZasLive S)
+    (ZasEdit S U (McOne McW t v) edit
+      (fn x MsWord y MsWord entry (McOne McW t v McW x y)
+        (entry (fn k McTag a MsWord b MsWord (McLive S b)) value))
+      prior)))
+
+; The initialized sentinel cannot be the source of a readable pointer.
+(thm ZasBoot
+  (-> BiInj BiSep
+    (Pi key RwKey word RwAddr view CxView max BiI slot BiI L BiI ptr PdUnary origin RwAddr
+      (-> (McWordEq (word BiZ) McZero)
+          (Not (McSyntax (key McZero McZero McZero McZero)))
+          (ZkBoot key word view max slot L ptr origin)
+          (ZasLive (view origin)))))
+  (fn inj BiInj sep BiSep key RwKey word RwAddr view CxView max BiI slot BiI L BiI
+      ptr PdUnary origin RwAddr zero (McWordEq (word BiZ) McZero)
+      inert (Not (McSyntax (key McZero McZero McZero McZero)))
+      boot (ZkBoot key word view max slot L ptr origin)
+      x MsWord y MsWord hit (McPointer McHeadAt (view origin) x y)
+    (ZanBoot inj sep key word view max slot L ptr origin zero inert boot x y hit
+      (McLive (view origin) y))))

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compare the writer with the production compiler, byte for byte.
 #   sh check.sh SEED [OUTPUT_DIRECTORY]
-# MAKOTOC names that compiler (target/release/makotoc by default) and JOBS
+# MAKOTOC names that compiler (target/makoto/bin/makotoc by default) and JOBS
 # limits the parallel processes (3 by default).
 #
 # tests/proved   programs with all proofs: the same JSON and digest
@@ -17,7 +17,7 @@ seed=${1:?expected a seed compiler}
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
 tests=$here/tests
-makotoc=${MAKOTOC:-$root/target/release/makotoc}
+makotoc=${MAKOTOC:-$root/target/makoto/bin/makotoc}
 jobs=${JOBS:-3}
 OPTIMIZE=${OPTIMIZE:--O0}
 export OPTIMIZE

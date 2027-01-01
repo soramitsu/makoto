@@ -42,7 +42,7 @@ release, independent verification and a locked rebuild on Apple ARM64.
 | 11 | X-1: export headers byte-identical to 0.1; C and Rust callers link and run | `toolchain/package-tests/service-export.sh`, `toolchain/package-tests/service-export-string.sh`; C caller: `toolchain/commands/tests/compiler.sh` | export package runs now; the Norito string header baseline uses the [patched release export](../../docs/native-proof-tasks.md#frontend-and-runtime-qualification); Rust caller passes for both export names in `crates/makotoc/tests/services_export.rs::x1_rust_caller_links_both_library_names` |
 | 12 | host-contract conformance suite on the three recipes | [Runtime harness](../../crates/makoto-cgen/tests/runtime/run.sh) with `MAKOTO_BLST_PREFIX` set | Apple ARM64 and both Linux guests passed the host contracts in thread and task modes, plain, ASan with UBSan, and TSan, including TLS and BLS. Linux used glibc. ARM64 ran the [full harness](../../crates/makoto-cgen/tests/runtime/linux-contracts.sh), and QEMU ran the cross-compiled x86-64 contract binaries. Both architectures passed the [separate static scheduler checks](../../crates/makoto-cgen/tests/runtime/linux-musl.sh) with musl and mimalloc. The sanitizer results cover the runtime harness only. |
 | 13 | Proof economy, including selective search after edits and identical release evidence | [Cache results](../../docs/native-proof-tasks.md#reusing-evidence-after-edits) | All seven measured. One test edit required 2 searches for 502 goals in `amount`, 2 for 151 in `fees`, 9 for 394 in `split`, 1 for 142 in `echo`, 1 for 101 in `router`, 7 for 907 in `sorted` and 4 for 2,023 in the December 13 version of `kvstore`. Every unchanged check used zero searches. Warm rebuilds and fresh rebuilds after edits matched their respective releases byte for byte. |
-| 14 | wording rules of ch. 00 §3 and ch. 05 §11.5 | `toolchain/package-tests/service-wording.sh` | The [status checks](../../toolchain/package-tests/service-wording.sh) passed for partial, total and refused entries. [User guidance](../../README.md#trying-the-02-services-profile) and [CLI notes](../../crates/kamotsu/NOTES.md#messages-and-exit-status) cover the scope of the guarantee. |
+| 14 | wording rules of ch. 00 §3 and ch. 05 §11.5 | `toolchain/package-tests/service-wording.sh` | The [status checks](../../toolchain/package-tests/service-wording.sh) passed for partial, total and refused entries. [User guidance](../../README.md#trying-the-02-services-profile) and [CLI notes](../../toolchain/commands/README.md#messages) cover the scope of the guarantee. |
 
 Proposed fixtures beyond 09 §4 (each listed as a spec addition in the lane report):
 S2-33 to S2-42 (source, `tests/fixtures/services/`), S2-43a, S2-43b and S2-44 (Core,
@@ -88,7 +88,7 @@ reproduces the 266 differences on 146 distinct documents and exits with status 1
 
 With `kamotsu build`, both guests replayed all 1,849 obligations for the Tokio
 synchronization application, then stopped before linking with `K0102` and `C0712`. The linked
-socket module uses TLS. The [static Linux recipe](../../crates/makoto-cgen/src/recipe/linux/services.rs)
+socket module uses TLS. The [static Linux recipe](../../toolchain/recipe/rc_linux.mkt)
 accepts only the embedded runtime and cannot include an installed OpenSSL archive.
 The same dependency is present in Actix Web.
 

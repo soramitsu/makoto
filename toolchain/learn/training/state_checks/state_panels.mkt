@@ -1,0 +1,187 @@
+// Recompute every selection from the raw pairs. Do not call the code
+// that summarized the native runs or selected the winner.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::nth;
+use cert_value::same;
+use cert_value::size;
+use cert_value::text_is;
+use ltrain_timings::array;
+use ltrain_timings::integer;
+use ltrain_timings::duration;
+use std::binary64::from_u64;
+use std::binary64::div;
+use std::binary64::mul;
+
+fn insert(xs: &mut Vec<u64>, n: u64) uses alloc {
+    let mut i = xs.len();
+    let room = vec_try_reserve(&mut xs,1);
+    assert room;
+    vec_push(&mut xs,n);
+    while i > 0 decreases i {
+        if xs[i-1] <= n { break; }
+        xs[i] = xs[i-1];
+        i -= 1;
+    }
+    xs[i] = n;
+}
+
+fn close(a: u64, b: u64) -> bool {
+    if a == 0 || b == 0 { return false; }
+    let delta = if a < b { std::binary64::sub(b,a) } else { std::binary64::sub(a,b) };
+    match delta { Some(n) => n < 0x3e112e0be826d695, None => false, }
+}
+
+fn text(d: &Doc, n: usize) -> bool {
+    n != NONE && kind(&d,n) == cert_value::STRING
+}
+
+fn cost(d: &Doc, stage: usize, native: usize, teacher: usize, caller: usize, rows: i64, screen: bool) -> Option<u64> uses alloc {
+    let runs = find(&d,stage,b"runs");
+    let count = if screen { 3usize } else { 9 };
+    let flags = find(&d,native,b"flags");
+    let artifact = find(&d,native,b"candidate_artifact");
+    if !array(&d,runs,count) || !text(&d,teacher) || !text(&d,artifact) || !text(&d,caller) || flags == NONE { return None; }
+    let mut times: Vec<u64> = vec_new();
+    let mut ratios: Vec<u64> = vec_new();
+    let mut speeds: Vec<u64> = vec_new();
+    for i in 0usize..count {
+        let run = nth(&d,runs,i);
+        let pairs = find(&d,run,b"paired_batch_ns");
+        let order = find(&d,run,b"candidate_loaded_first");
+        let calls = integer(&d,run,b"calls_per_batch");
+        let speed = duration(&d,find(&d,run,b"speedup"));
+        if !same(&d,flags,&d,find(&d,run,b"flags")) || !text_is(&d,find(&d,run,b"clock"),b"thread-cpu")
+            || !text_is(&d,find(&d,run,b"measurement"),b"external-abi")
+            || !same(&d,teacher,&d,find(&d,run,b"teacher_artifact"))
+            || !same(&d,artifact,&d,find(&d,run,b"candidate_artifact"))
+            || !same(&d,caller,&d,find(&d,run,b"caller_digest"))
+            || integer(&d,run,b"rows") != rows || order == NONE || kind(&d,order) != cert_value::BOOL
+            || cert_value::is_true(&d,order) != (i%2 == 1) || !array(&d,pairs,16) || calls <= 0 || speed == 0 { return None; }
+        insert(&mut speeds,speed);
+        for j in 0usize..16 {
+            let pair = nth(&d,pairs,j);
+            let a = integer(&d,pair,b"0");
+            let b = integer(&d,pair,b"1");
+            if !array(&d,pair,2) || a <= 0 || b <= 0 { return None; }
+            let time = div(from_u64(b as u64),from_u64(calls as u64))?;
+            let ratio = div(from_u64(a as u64),from_u64(b as u64))?;
+            insert(&mut times,time);
+            insert(&mut ratios,ratio);
+        }
+    }
+    let pos = integer(&d,stage,b"median_run");
+    if pos < 0 || pos as usize >= count { return None; }
+    let mid = nth(&d,runs,pos as usize);
+    let p05 = times[(times.len()-1)/20];
+    let half = ratios.len()/2;
+    let sum = std::binary64::add(ratios[half-1],ratios[half])?;
+    let score = div(sum,from_u64(2))?;
+    if !close(duration(&d,find(&d,stage,b"p05_ns")),p05)
+        || !close(duration(&d,find(&d,stage,b"pooled_speedup")),score)
+        || duration(&d,find(&d,stage,b"speedup")) != speeds[count/2]
+        || !same(&d,find(&d,stage,b"paired_batch_ns"),&d,find(&d,mid,b"paired_batch_ns")) { return None; }
+    if screen { return Some(p05); }
+    div(from_u64(1),score)
+}
+
+fn narrow(d: &Doc, trials: usize, ids: &[usize], stage: &[u8], band: u64, rows: i64) -> Option<Vec<usize>> uses alloc {
+    if ids.len() == 0 { return None; }
+    let first = find(&d,nth(&d,trials,ids[0]),&stage);
+    let caller = find(&d,first,b"caller_digest");
+    let screen = std::bytes::equal(&stage,b"native");
+    let mut teacher = NONE;
+    let mut index = 0usize;
+    for i in 0usize..size(&d,trials) {
+        let native = find(&d,nth(&d,trials,i),b"native");
+        if native != NONE { teacher = find(&d,native,b"candidate_artifact"); index = i; break; }
+    }
+    if !std::bytes::equal(&stage,b"tie_break") && !same(&d,caller,&d,at(&d,nth(&d,trials,index),b"native.caller_digest")) { return None; }
+    let mut costs: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut costs,ids.len()) { return None; }
+    let mut best = u64::MAX;
+    for i in 0usize..ids.len() {
+        let trial = nth(&d,trials,ids[i]);
+        let value = cost(&d,find(&d,trial,&stage),find(&d,trial,b"native"),teacher,caller,rows,screen)?;
+        if value < best { best = value; }
+        vec_push(&mut costs,value);
+    }
+    let limit = mul(best,band)?;
+    let mut output: Vec<usize> = vec_new();
+    for i in 0usize..ids.len() {
+        if costs[i] <= limit { cert_text::cell(&mut output,ids[i]); }
+    }
+    Some(output)
+}
+
+fn order(d: &Doc, n: usize, ids: &[usize]) -> bool {
+    if !array(&d,n,ids.len()) { return false; }
+    for i in 0usize..ids.len() {
+        let id = nth(&d,n,i);
+        if kind(&d,id) != cert_value::INTEGER || cert_value::value(&d,id) != ids[i] as i64 { return false; }
+    }
+    true
+}
+
+fn contains(ids: &[usize], x: usize) -> bool {
+    for i in 0usize..ids.len() { if ids[i] == x { return true; } }
+    false
+}
+
+pub fn selected(d: &Doc, root: usize, rows: i64, ties: i64) -> Option<usize> uses alloc {
+    let trials = find(&d,root,b"attempts");
+    let rule = find(&d,root,b"selection_rule");
+    let screen = div(from_u64(102),from_u64(100))?;
+    let tie = div(from_u64(201),from_u64(200))?;
+    let band = if ties > 0 { tie } else { div(from_u64(401),from_u64(400))? };
+    if trials == NONE || kind(&d,trials) != cert_value::ARRAY || integer(&d,root,b"rows") != rows
+        || !text_is(&d,find(&d,rule,b"method"),b"native-paired-v2")
+        || integer(&d,rule,b"screen_runs") != 3 || integer(&d,rule,b"confirmation_runs") != 9
+        || duration(&d,find(&d,rule,b"screen_band")) != screen
+        || duration(&d,find(&d,rule,b"confirmation_band")) != band
+        || integer(&d,rule,b"tie_rows") != ties { return None; }
+    let mut ids: Vec<usize> = vec_new();
+    for i in 0usize..size(&d,trials) {
+        let trial = nth(&d,trials,i);
+        let accepted = find(&d,trial,b"accepted");
+        let timing = find(&d,trial,b"native");
+        if accepted != NONE && !cert_value::is_true(&d,accepted) {
+            if timing != NONE || kind(&d,accepted) != cert_value::BOOL { return None; }
+            continue;
+        }
+        let artifact = find(&d,timing,b"candidate_artifact");
+        if !text(&d,artifact) { return None; }
+        let mut first = i;
+        for j in 0usize..ids.len() {
+            let other = nth(&d,trials,ids[j]);
+            if same(&d,artifact,&d,at(&d,other,b"native.candidate_artifact")) {
+                first = ids[j];
+                if !same(&d,timing,&d,find(&d,other,b"native")) { return None; }
+                break;
+            }
+        }
+        if integer(&d,trial,b"representative") != first as i64 { return None; }
+        if first == i { cert_text::cell(&mut ids,i); }
+    }
+    let finalists = narrow(&d,trials,&ids,b"native",screen,rows)?;
+    let contenders = narrow(&d,trials,&finalists,b"confirmation",band,rows)?;
+    if !order(&d,find(&d,rule,b"finalists"),&finalists)
+        || !order(&d,find(&d,rule,b"contenders"),&contenders) || contenders.len() == 0 { return None; }
+    let tied = ties > 0 && contenders.len() > 1;
+    for i in 0usize..size(&d,trials) {
+        let trial = nth(&d,trials,i);
+        if (find(&d,trial,b"confirmation") != NONE) != contains(&finalists,i)
+            || (find(&d,trial,b"tie_break") != NONE) != (tied && contains(&contenders,i)) { return None; }
+    }
+    let mut winner = contenders[0];
+    if tied {
+        let last = narrow(&d,trials,&contenders,b"tie_break",tie,ties)?;
+        if last.len() == 0 { return None; }
+        winner = last[0];
+    }
+    if integer(&d,root,b"selected_attempt") != winner as i64 { return None; }
+    Some(winner)
+}

@@ -186,6 +186,44 @@ reject_plain duplicate-after-check
 cat identity plain-alias > broken
 printf '%s\n' '(check alias (Pi Q Prop (-> Q Q)))' >> broken
 reject_plain definition-at-sealed-handle
+# Exercise both product comparisons, including the zero codomain.
+# A local can have a type whose head only becomes a sort after
+# beta reduction or let expansion. Exercise both PI reads and the
+# LAM domain read, including a beta redex with a local argument.
+cat > products <<'DATA'
+(def ZeroBody Prop (Pi P Prop P))
+(def HigherDomain Type1 (Pi A Type Prop))
+(def HigherBody Type1 (Pi P Prop Type))
+(def EqualLevels Type (Pi P Prop Prop))
+(def ReducedBody Prop (Pi P ((fn X Type X) Prop) P))
+(def ReducedDomain Prop (Pi P ((fn X Type X) Prop) (Pi x P P)))
+(def LetBody Prop (Pi P (let T Prop T) P))
+(def LocalBeta Type1 (Pi P Type (Pi Q ((fn X Type Type) P) Q)))
+(def ReducedLambda (Pi P ((fn X Type X) Prop) (-> P P)) (fn P ((fn X Type X) Prop) x P x))
+DATA
+cat products identity request > product-stream
+./dependent < product-stream > product-report
+grep -qx 'makoto-dependent/1: 1 theorems, 9 definitions, 1 checked conclusions' product-report
+while read -r item expected changed level; do
+    sed "s/(def $item $expected /(def $item $changed /" product-stream > broken
+    if cmp -s product-stream broken; then exit 1; fi
+    reject_plain "$item"
+    grep -q "^open dependent obligation $item at line " err
+    grep -qx "inferred Sort$level" err
+done <<'CASES'
+ZeroBody Prop Type 0
+HigherDomain Type1 Type 2
+HigherBody Type1 Type 2
+EqualLevels Type Type1 1
+ReducedBody Prop Type 0
+ReducedDomain Prop Type 0
+LetBody Prop Type 0
+LocalBeta Type1 Type 2
+CASES
+sed 's/(fn P ((fn X Type X) Prop) x P x)/(fn P ((fn X Type X) Prop) x P P)/' product-stream > broken
+if cmp -s product-stream broken; then exit 1; fi
+reject_plain ReducedLambda
+grep -q '^open dependent obligation ReducedLambda at line ' err
 echo "Dependent kernel rejected $plain_count invalid plain streams"
 for order in first last; do
     {

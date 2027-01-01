@@ -1,7 +1,7 @@
 #!/bin/sh
-# test.sh [READER] [--archive CORE DATA [FULL [STATIC [GOALS]]]]
-# Small inputs and their refusals. With archives of the raw records also check
-# those, and refuse edited copies.
+# test.sh [READER] [--archive CORE DATA [FULL [STATIC [GOALS [VALUES [LOANS [SLICES [VECTORS]]]]]]]]
+# Small inputs and their refusals. With archives of the raw records and of the
+# calls also check those, and refuse edited copies.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -162,11 +162,89 @@ reject "$tmp/calls" call-production
 reject "$tmp/calls" call-inputs "$tmp/calls" values
 for op in finish-calls archive-calls; do reject "$tmp/calls" "$op" "$tmp/calls" "$tmp/calls" values; done
 echo 'Checked group order, duties, sidecar bytes and targeted validator and VM failures.'
+# The report of a run records the sources of its generator. A later change of
+# them is named, with the command that compares the generated files. Nothing
+# else may differ: a malformed record and an unknown kind are refused.
+kinds='control data full static goals values loans slices vectors'
+raw=formal/native/raw_runs tree=$tmp/tree
+mkdir -p "$tree/std" "$tmp/noted"
+for part in observe goal_changes generate; do mkdir -p "$tree/$raw/$part"; done
+sources() {
+    rm -f "$tree/std/"*
+    for module do printf '%s\n' "$module" >"$tree/std/${module%%=*}.mkt"; done
+    for place in observe goal_changes generate; do
+        for module do printf 'std/%s\n' "${module%%=*}"; done >"$tree/$raw/$place/modules.txt"
+    done
+}
+for kind in $kinds; do
+    case $kind in
+        goals) part=goal_changes measured=goal-production command=goals;;
+        values|loans|slices|vectors) part=generate measured=call-production command="calls --family $kind";;
+        *) part=observe measured=production command=$kind;;
+    esac
+    sources a b
+    printf '{"production":%s,"report":{}}' "$("$bin" "$tree" "$measured")" >"$tmp/noted/report.json"
+    "$bin" "$tmp/noted" sources-since "$tree" "$kind" >"$tmp/answer"
+    [ ! -s "$tmp/answer" ]
+    sources a=2 c
+    "$bin" "$tmp/noted" sources-since "$tree" "$kind" >"$tmp/answer"
+    for line in 'std/a.mkt has changed.' 'std/b.mkt is gone.' 'std/c.mkt is new.' "$raw/$part/modules.txt has changed." \
+                "  sh $raw/run.sh $command --generated NEW"; do
+        grep -qxF -- "$line" "$tmp/answer" || { echo "$kind does not name: $line" >&2; exit 1; }
+    done
+    [ "$(wc -l <"$tmp/answer")" -eq 6 ]
+    cp "$tmp/noted/report.json" "$tmp/wanted"
+    for edit in 's/:"[0-9a-f]/:"x/' 's/:"[0-9a-f]/:"/' 's/:"[0-9a-f]/:"A/' 's/"production":{[^}]*}/"production":{}/' 's/"production"/"other"/'; do
+        sed "$edit" "$tmp/wanted" >"$tmp/noted/report.json"
+        if cmp -s "$tmp/wanted" "$tmp/noted/report.json"; then echo "Nothing to edit: $edit" >&2; exit 1; fi
+        reject "$tmp/noted" sources-since "$tree" "$kind"
+    done
+    cp "$tmp/wanted" "$tmp/noted/report.json"
+    reject "$tmp/noted" sources-since "$tree" other
+    reject "$tmp/noted" sources-since "$tmp/noted" "$kind"
+done
+echo 'Named changed, lost and new sources of the generators of nine kinds. Refused malformed records.'
+# compare.sh with digests of its own. Each kind has one folder of its generator
+# and one of a changed generator.
+mkdir "$tmp/own" "$tmp/files" "$tmp/files/generated" "$tmp/files/changed" "$tmp/files/changed/Edit"
+cp "$here/compare.sh" "$tmp/own/"
+printf '1\n' >"$tmp/files/generated/a"
+printf '2\n' >"$tmp/files/generated/b"
+printf '3\n' >"$tmp/files/changed/Edit/a"
+for kind in $kinds; do
+    grep -q "^$kind " "$here/generated.txt" || { echo "generated.txt has no $kind" >&2; exit 1; }
+    for part in generated changed/Edit; do
+        printf '%s %s %s\n' "$kind" "$part" "$(cd "$tmp/files/$part" && LC_ALL=C shasum -a 256 -- * | shasum -a 256 | cut -d' ' -f1)"
+    done
+done >"$tmp/own/generated.txt"
+differs() {
+    code=0
+    sh "$tmp/own/compare.sh" "$1" "$tmp/files" >"$tmp/out" 2>"$tmp/err" || code=$?
+    if [ "$code" != 1 ] || [ -s "$tmp/out" ] || ! grep -q "$2" "$tmp/err"; then echo "compare.sh accepted $1: $3" >&2; exit 1; fi
+}
+for kind in $kinds; do
+    sh "$tmp/own/compare.sh" "$kind" "$tmp/files" >/dev/null
+    printf '4\n' >"$tmp/files/generated/b"
+    differs "$kind" 'in generated are not the stored' 'a changed file'
+    rm "$tmp/files/generated/b"
+    differs "$kind" 'in generated are not the stored' 'a missing file'
+    printf '2\n' >"$tmp/files/generated/b"
+    printf '3\n' >"$tmp/files/changed/Edit/b"
+    differs "$kind" 'in changed/Edit are not the stored' 'an additional file'
+    rm "$tmp/files/changed/Edit/b"
+    mkdir "$tmp/files/changed/Other"
+    differs "$kind" 'has 2 changed generators' 'an additional changed generator'
+    rmdir "$tmp/files/changed/Other"
+    sh "$tmp/own/compare.sh" "$kind" "$tmp/files" >/dev/null
+done
+differs other 'has no other' 'an unknown kind'
+echo 'Refused changed, missing and additional generated files of nine kinds.'
 [ "$#" -gt 0 ] || exit 0
-[ "$#" -ge 3 ] && [ "$#" -le 6 ] && [ "$1" = --archive ] || exit 1
+[ "$#" -ge 3 ] && [ "$#" -le 10 ] && [ "$1" = --archive ] || exit 1
 export S1_RAW_RUNS="$bin"
 root=$here/../../..
 core=$2 data=$3 full=${4:-} static=${5:-} goals=${6:-}
+values=${7:-} loans=${8:-} slices=${9:-} vectors=${10:-}
 sh "$here/run.sh" control --archive "$core"
 sh "$here/run.sh" data --archive "$data" --parent "$core"
 if [ -n "$full" ]; then sh "$here/run.sh" full --archive "$full"; fi
@@ -222,5 +300,84 @@ altered_copies() {
     actual/enum_look.runs actual changed
 [ -z "$static" ] || altered_copies static "$static" 's/Audited 1286/Audited 1287/' toolchain/validate/val_flow.mkt \
     generated/case_join_agree.accepted.seen earlier generated changed
-[ -z "$goals" ] || altered_copies goals "$goals" 's/"obligations": 28491/"obligations": 28490/' toolchain/obligations/ob_wd.mkt \
+[ -z "$goals" ] || altered_copies goals "$goals" 's/"spec_wf": 7706/"spec_wf": 7707/' toolchain/obligations/ob_wd.mkt \
     generated/case_000.goals generated changed
+# The calls take their plans from another directory.
+planner=$root/formal/lean/audit/S1/data_cases
+schedule() {
+    mkdir "$tmp/plans-$1"
+    cp "$here/"*.sh "$here/generated.txt" "$planner/replay/$1."* "$planner/plans.json" "$tmp/plans-$1/"
+}
+# A copy of the checkout with one file more in the folder of the generator. The
+# record passes and the file is named on standard error. A changed Lean module
+# and a changed generated file are still refused, each by the reader alone.
+checkout=$tmp/checkout
+mkdir "$checkout"
+for op in production goal-production call-production; do
+    "$bin" "$root" "$op" >"$tmp/part"
+    jq -r 'keys[]' "$tmp/part"
+done >"$tmp/names"
+(cd "$root"
+ ls formal/lean/Makoto/*.lean formal/lean/audit/S1/*.lean formal/lean/audit/NativeProof/CoreJson.lean formal/native/windows/CoreBytes.lean) >>"$tmp/names"
+sort -u "$tmp/names" >"$tmp/part"
+tar -cf "$tmp/checkout.tar" -C "$root" -T "$tmp/part"
+tar -xf "$tmp/checkout.tar" -C "$checkout"
+later() {
+    kind=$1 archive=$2 part=$3 module=$4 observation=$5 plans=$6 last=$7
+    case $kind in values|loans|slices|vectors) op=calls command="calls --family $kind";; *) op=$kind command=$kind;; esac
+    set -- "$checkout" "$plans"
+    [ -z "$last" ] || set -- "$@" "$last"
+    added=$raw/$part/later.txt
+    echo later >"$checkout/$added"
+    "$bin" "$archive" "archive-$op" "$@" >"$tmp/out" 2>"$tmp/err"
+    for line in "$added is new." "  sh $raw/run.sh $command --generated NEW"; do
+        grep -qxF -- "$line" "$tmp/err" || { echo "$kind does not name: $line" >&2; exit 1; }
+        if grep -qxF -- "$line" "$tmp/out"; then echo "$kind has a notice on standard output" >&2; exit 1; fi
+    done
+    rm "$checkout/$added"
+    lean=$checkout/formal/lean/audit/S1/$module.lean
+    cp "$lean" "$tmp/module"
+    printf '\n' >>"$lean"
+    refused "$archive" "$@"
+    cp "$tmp/module" "$lean"
+    copy=$tmp/later-$kind
+    mkdir "$copy"
+    for entry in report.json observed previous actual earlier generated changed; do
+        [ ! -e "$archive/$entry" ] || cp -R "$archive/$entry" "$copy/"
+    done
+    "$bin" "$copy" "archive-$op" "$@" >/dev/null 2>&1
+    sh "$here/compare.sh" "$kind" "$copy" >/dev/null
+    printf ' ' >>"$copy/$observation"
+    refused "$copy" "$@"
+    if sh "$here/compare.sh" "$kind" "$copy" >/dev/null 2>&1; then echo "compare.sh accepted a changed $observation" >&2; exit 1; fi
+    rm -r "$copy"
+    echo "Named a later source of the $kind record. Refused a changed Lean module and a changed generated file."
+}
+refused() {
+    folder=$1
+    shift
+    code=0
+    "$bin" "$folder" "archive-$op" "$@" >"$tmp/out" 2>"$tmp/err" || code=$?
+    if [ "$code" != 1 ] || [ -s "$tmp/out" ] || ! grep -q 'Invalid raw' "$tmp/err"; then
+        echo "The $kind record was accepted with a change" >&2
+        exit 1
+    fi
+}
+later control "$core" observe RawRun observed/trap.runs "$here" ''
+later data "$data" observe DataRun actual/fields.runs "$here" "$core"
+[ -z "$full" ] || later full "$full" observe DataFullRun actual/enum_look.runs "$here" ''
+[ -z "$static" ] || later static "$static" observe DataStaticRun generated/case_join_agree.accepted.seen "$here" ''
+[ -z "$goals" ] || later goals "$goals" goal_changes DataGoalGen generated/case_000.goals "$here" ''
+for kind in values loans slices vectors; do
+    case $kind in
+        values) archive=$values case=dropped_after module=DataCallRun;;
+        loans) archive=$loans case=place_payload module=DataLoanInstance;;
+        slices) archive=$slices case=slice_whole module=DataSliceInstance;;
+        vectors) archive=$vectors case=remove_checked module=DataVecInstance;;
+    esac
+    [ -n "$archive" ] || continue
+    sh "$here/run.sh" calls --family "$kind" --archive "$archive"
+    schedule "$kind"
+    name=$(cd "$archive" && ls "generated/case_$case".*.seen)
+    later "$kind" "$archive" generate "$module" "$name" "$tmp/plans-$kind" "$kind"
+done

@@ -43,7 +43,7 @@ $0 == "    cap: usize," { print; print "    pub level: u64, pub kept: Store, pub
     made++
 }
 $0 == "        let s = item(&p,at,i);" { print; print "        b.level += 1;"; begun++; next }
-$0 == "        } else { simple(&p,&mut v,&mut b,s,k,d,&mut st); }" {
+$0 == "        } else { simple(&p,&mut v,&mut b,s,k,d,&mut st,fuel-1); }" {
     print; print "        observed(&mut b,v.quiet,get(&p,s,image_site()),&st);"; ended++; next }
 { print }
 END {

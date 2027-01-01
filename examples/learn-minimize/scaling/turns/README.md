@@ -76,7 +76,7 @@ give the step sizes, rounding rules and subsequent reviews.
 
 ## Rejected alternatives
 
-A [broader switch](broad.patch) based on a weak second fit and at
+A broader switch[^source-turns-broad] based on a weak second fit and at
 most two probe wins worsened 4,240 interim best costs on 10 of
 [16 selected cases](pilot.csv.gz) and delayed two hits. This
 [selection](pilot.txt) screened sparse starts on the earlier sample.
@@ -92,9 +92,9 @@ next 200 problems.
 | 1493 | 1,067 → 931 → 795 | 370 → 0 | When every trial lost, the earlier winner was a better restart point |
 | 1535 | 979 → 1,032 → 979 | 611 → 0 | Probe winners fluctuated before the reversal |
 
-The [first candidate](first.patch) reached the target earlier in
+The first candidate[^source-turns-first] reached the target earlier in
 [both trials](first.csv.gz), but each search had setbacks. The
-[second candidate](delayed.patch) still [lost a hit](delayed.csv.gz)
+second candidate[^source-turns-delayed] still [lost a hit](delayed.csv.gz)
 on 1535. The best probes closed 6.39%, 5.68%, 7.40% and 6.68%.
 Requiring three successive batches with strictly improving probe
 winners preserved the original search there. Only comparisons for
@@ -321,7 +321,7 @@ The script compares the `turns-broad`, `turns-first` and `turns-delayed`
 pilots with `plateau`. The archived studies ran concurrently on a
 shared machine, so absolute timings can vary substantially.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-turns-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -329,3 +329,11 @@ original Rust sources. Makoto reruns produce new timings.
 | Both versions of minimize.rs | `1fc66f31810c51936a649c1a13fe37b7c4c403713c8b06b3e0754cc698b923cf` |
 | Previous minimize/block.rs | `d6ca0ff16cd2dff94a8529d0497effc2f4f57a5545ae89da5fb3d06088dc4d37` |
 | Updated minimize/block.rs | `c748ec659fdc53b36dce0875e3696b836dcba5af1d85e48a68bcc9586f331a41` |
+
+[^source-turns-broad]: `git show 955093ddf:examples/learn-minimize/scaling/turns/broad.patch`
+
+[^source-turns-first]: `git show 955093ddf:examples/learn-minimize/scaling/turns/first.patch`
+
+[^source-turns-delayed]: `git show 955093ddf:examples/learn-minimize/scaling/turns/delayed.patch`
+
+[^source-turns-previous]: `git show 955093ddf:examples/learn-minimize/scaling/turns/previous.patch`

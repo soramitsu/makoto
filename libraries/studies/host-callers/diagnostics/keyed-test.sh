@@ -63,6 +63,10 @@ for answer in "10 single and 60 batch replies matched (6 accepted, 70 with contr
 done
 program "" "$lookup" 0
 refuse 1 "unexpected control result" lookup "$tmp/export" "$tmp/program"
+# A program for another source lock says so on its standard output.
+program "$stop" "This driver was built from another source tree" 0
+echo 'exit 1' >> "$tmp/program"
+refuse 1 "the program stopped: This driver was built from another source tree" lookup "$tmp/export" "$tmp/program"
 program "$stop" "$lookup" 1
 if sh "$script" lookup "$tmp/export" "$tmp/program" > /dev/null 2>&1; then echo "keyed-test.sh: failed tests passed" >&2; exit 1; fi
 program "$stop" "$lookup" 0

@@ -6,15 +6,16 @@ Each [search](src/wide.mkt) starts at `input` and moves down until
 hundreds of bits long. The [contract](src/wide.spec.mkt) accepts any
 candidate at or below both arguments.
 
-Run from the repository root with a release build.
+Run from the repository root.
+
+Use the [installed Kamotsu](../../README.md#build-from-source) or put the `bin`
+directory of a [local build](../../docs/learn.md#try-an-example) first on `PATH`.
 
 ```sh
-cargo build --locked --release -p kamotsu
-k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
 out="$(mktemp -d)/learned"
-"$k" --package examples/learn-warm-start-wide learn --warm-start \
+kamotsu --package examples/learn-warm-start-wide learn --warm-start \
   --item wide::trim_signed --samples 32 --max-error 0 --out "$out"
-"$k" --package "$out" test
+kamotsu --package "$out" test
 cat "$out/src/wide.mkt"
 ```
 

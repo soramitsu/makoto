@@ -1,0 +1,418 @@
+; checks_each_implementations_own_answers_and_binds_the_rows_separately
+clear
+put input/Kamotsu.toml
+|[package]
+|name = "retrieval"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/5"
+|
+|[library]
+|modules = ["lookup"]
+put input/src/lookup.mkt
+|// Key zero is absent. The original lookup times out for all existing files.
+|pub fn original(key: u8) -> Outcome {
+|    if key == 0 { return Outcome::Missing; }
+|    Outcome::Timeout
+|}
+|
+|pub fn indexed(key: u8) -> Outcome {
+|    if key == 0 { return Outcome::Missing; }
+|    Outcome::Found(key)
+|}
+|
+|fn valid(key: u8, file: u8) -> bool { key != 0 && file == key }
+|
+|// Check the requested file even if the original lookup timed out.
+|fn at_least_as_good(key: u8, original: Outcome, candidate: Outcome) -> bool {
+|    match candidate {
+|        Outcome::Found(file) => valid(key, file),
+|        Outcome::Missing => key == 0,
+|        Outcome::Timeout => match original {
+|            Outcome::Timeout => true,
+|            _ => false,
+|        },
+|    }
+|}
+put input/src/lookup.spec.mkt
+|#[derive(Copy)]
+|pub enum Outcome { Timeout, Missing, Found(u8) }
+|
+|pub fn original(key: u8) -> Outcome
+|    ensures key == 0 ==> result == Outcome::Missing;
+|pub fn indexed(key: u8) -> Outcome
+|    ensures key == 0 ==> result == Outcome::Missing;
+|
+|example original(0) == Outcome::Missing;
+|example original(0) != Outcome::Timeout;
+|example original(1) == Outcome::Timeout;
+|example indexed(0) == Outcome::Missing;
+|example indexed(0) != Outcome::Timeout;
+|example indexed(1) == Outcome::Found(1);
+put rows.json
+>[[0],[1],[42],[255]]
+run input
+arg learn
+arg --compare
+arg --item
+arg lookup::original
+arg --as
+arg lookup::indexed
+arg --prove-refinement
+arg strict
+arg --predicate
+arg lookup::at_least_as_good
+arg --selection
+arg native
+arg --optimize
+arg latency
+arg --inputs
+arg @W/rows.json
+arg --max-ns
+arg 100000000
+arg --max-call-ns
+arg 1000000000
+arg --max-allocations
+arg 0
+arg --max-memory-bytes
+arg 0
+arg --max-io-bytes
+arg 0
+arg --out
+arg @W/measured
+exit 0
+out
+|lookup::original → lookup::indexed. Proved strict refinement.
+|Observed batch averages over 4 rows, median 621241.250 ns/call and maximum 745487.000 ns/call. These measurements give no per-call guarantee.
+|Longest individually timed candidate call was 124247834 ns on the supplied rows.
+|Checked package, learn.json and latency.json written to @W/measured
+err
+|     Makotoc  front end checked retrieval 0.1.0 (3 source files; Core sha256:42ee7c54dc42ffcd8368ee835c2522fa5d55cdabee686c107565210b474fb9e2)
+|     Kamotsu  native witnesses for retrieval: @
+|     Makotoc  proof replay accepted all 16 obligations (makoto-linear/5)
+| Interpreter  example lookup::@example1 (lookup::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example2 (lookup::original contract forbids the stated outcome) ... ok
+| Interpreter  example lookup::@example3 (lookup::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example4 (lookup::indexed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example5 (lookup::indexed contract forbids the stated outcome) ... ok
+| Interpreter  example lookup::@example6 (lookup::indexed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+same input/Kamotsu.toml measured/Kamotsu.toml
+keep measured/latency.json.sum
+|91337e214eea0fe04d1ca88ae87ea4e0ee1db3c0795934bd6a7584c317377741
+keep measured/learn.json
+|{
+|  "as": "lookup::indexed",
+|  "input_sources": "sha256:fbd273d193f418a14ff7588921d09b70e869c35926052f979236c5a4b13e63a8",
+|  "item": "lookup::original",
+|  "output_sources": "sha256:fbd273d193f418a14ff7588921d09b70e869c35926052f979236c5a4b13e63a8",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 16
+|  },
+|  "refinement": {
+|    "candidate": "lookup::indexed",
+|    "candidate_digest": "06a3bd7e5563bd701688b6ce74c73902a0facf9e12821e3cf7616e4c5cad3259",
+|    "contract_digests": {},
+|    "deadline": null,
+|    "deadline_policy": "meet",
+|    "decision_nodes": 23,
+|    "domain": "all",
+|    "from": "lookup::original",
+|    "input_coordinates": 1,
+|    "law_evidence": null,
+|    "laws": "none",
+|    "matched_calls": 0,
+|    "method": "core-strict-refinement-v2",
+|    "metrics": [],
+|    "mode": "strict",
+|    "mutable_parameters": [],
+|    "opaque_helpers": [],
+|    "original": "lookup::original",
+|    "original_digest": "7c397b2872382e135f1256827bfc5f1309d83592de719935f37b09df66a8af50",
+|    "policy_digest": "c4295e90fc4d784b48d2dbb466725099ab528800a8774f0e89feeb6f05ef57a7",
+|    "predicate_digests": [
+|      "7a99aeebb13e52eb54219de233b33030eaf6bb342225d406c33b0aa0d3fe9e8a"
+|    ],
+|    "predicates": [
+|      "lookup::at_least_as_good"
+|    ],
+|    "request": {
+|      "deadline": null,
+|      "deadline_policy": null,
+|      "laws": null,
+|      "metrics": [],
+|      "mode": "strict",
+|      "predicates": [
+|        "lookup::at_least_as_good"
+|      ],
+|      "resources": null,
+|      "states": [],
+|      "use_contracts": false,
+|      "via": []
+|    },
+|    "resources": null,
+|    "result_comparison": "predicates",
+|    "return_paths": 2,
+|    "scope": "the specified relation on every input and a strict improvement on at least one input, preserving all mutable post-states",
+|    "state_predicates": [],
+|    "status": "proved",
+|    "strict_witness": {
+|      "encoding": "core-input-bits-v1",
+|      "inputs": [
+|        1
+|      ],
+|      "set_bits": [
+|        [
+|          0,
+|          0
+|        ]
+|      ]
+|    },
+|    "teacher_digest": "7c397b2872382e135f1256827bfc5f1309d83592de719935f37b09df66a8af50",
+|    "to": "lookup::indexed",
+|    "use_contracts": false,
+|    "via": []
+|  },
+|  "review_digest": "sha256:b88df5ca1306f1c3929b5e645913362dca06faaa81802420b346a06da79b623d",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:7c397b2872382e135f1256827bfc5f1309d83592de719935f37b09df66a8af50"
+|}
+same input/src/lookup.mkt measured/src/lookup.mkt
+same input/src/lookup.spec.mkt measured/src/lookup.spec.mkt
+drop measured/latency.json.sum
+run measured
+arg learn
+arg --check-refinement
+exit 0
+out
+|Replayed the recorded policy without an external policy pin.
+|lookup::original → lookup::indexed. Proved the specified relation on every input and a strict improvement on at least one input, preserving all mutable post-states (strict refinement). Checked lookup::at_least_as_good. Policy digest c4295e90fc4d784b48d2dbb466725099ab528800a8774f0e89feeb6f05ef57a7.
+err
+|     Makotoc  front end checked retrieval 0.1.0 (3 source files; Core sha256:42ee7c54dc42ffcd8368ee835c2522fa5d55cdabee686c107565210b474fb9e2)
+|     Kamotsu  native witnesses for retrieval: @
+|     Makotoc  proof replay accepted all 16 obligations (makoto-linear/5)
+none
+put rows.json
+>[[256]]
+run input
+arg learn
+arg --compare
+arg --item
+arg lookup::original
+arg --as
+arg lookup::indexed
+arg --prove-refinement
+arg strict
+arg --predicate
+arg lookup::at_least_as_good
+arg --selection
+arg native
+arg --optimize
+arg latency
+arg --inputs
+arg @W/rows.json
+arg --max-ns
+arg 100000000
+arg --max-call-ns
+arg 1000000000
+arg --max-allocations
+arg 0
+arg --max-memory-bytes
+arg 0
+arg --max-io-bytes
+arg 0
+arg --out
+arg @W/bad-input
+exit 1
+out
+err
+|     Makotoc  front end checked retrieval 0.1.0 (3 source files; Core sha256:42ee7c54dc42ffcd8368ee835c2522fa5d55cdabee686c107565210b474fb9e2)
+|     Kamotsu  native witnesses for retrieval: @
+|     Makotoc  proof replay accepted all 16 obligations (makoto-linear/5)
+| Interpreter  example lookup::@example1 (lookup::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example2 (lookup::original contract forbids the stated outcome) ... ok
+| Interpreter  example lookup::@example3 (lookup::original contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example4 (lookup::indexed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example lookup::@example5 (lookup::indexed contract forbids the stated outcome) ... ok
+| Interpreter  example lookup::@example6 (lookup::indexed contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: --inputs row 0: input coordinate outside Int(U8)
+none
+; measures_fresh_mutable_transitions_under_a_state_predicate
+clear
+put input/Kamotsu.toml
+|[package]
+|name = "transition"
+|version = "0.1.0"
+|edition = "2027"
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|[library]
+|modules = ["step"]
+put input/src/step.mkt
+|
+|pub fn clear(x: &mut u8) -> u8 { x = 0; 0 }
+|pub fn preserve(x: &mut u8) -> u8 { x = 0; 0 }
+|fn retained(before: u8, after: u8) -> bool { after >= before }
+put input/src/step.spec.mkt
+|
+|pub fn clear(x: &mut u8) -> u8 ensures result == 0;
+|example clear(0 => 0) == 0;
+|example clear(0 => 0) != 1;
+|pub fn preserve(x: &mut u8) -> u8 ensures result == 0;
+|example preserve(0 => 0) == 0;
+|example preserve(0 => 0) != 1;
+put inputs.json
+>[[0],[17],[255]]
+run input
+arg learn
+arg --synthesize
+arg --item
+arg step::clear
+arg --as
+arg step::preserve
+arg --prove-refinement
+arg strict
+arg --state-predicate
+arg 0=step::retained
+arg --inputs
+arg @W/inputs.json
+arg --optimize
+arg latency
+arg --selection
+arg native
+arg --out
+arg @W/checked
+exit 0
+out
+|step::clear → step::preserve. Proved strict refinement.
+|Selected "replace-write" from 16 proposals.
+|Observed batch averages over 3 rows, median 828321.667 ns/call and maximum 993982.667 ns/call. These measurements give no per-call guarantee.
+|Checked package, learn.json and synthesis.json written to @W/checked
+err
+|     Makotoc  front end checked transition 0.1.0 (3 source files; Core sha256:e753e89d77e60e2e11ab2a7f2772dca4c8700163d8af488a1a0aac3b64bff322)
+|     Kamotsu  native witnesses for transition: @
+|     Makotoc  proof replay accepted all 10 obligations (makoto-linear/4)
+|     Kamotsu  Rejected replace-result: strict_witness unproved: no input was certified to improve independently of opaque replies
+|     Kamotsu  Rejected direct-result: the compiler did not admit the package
+|     Kamotsu  Rejected replace-result: the compiler did not admit the package
+|     Kamotsu  Rejected direct-result: the compiler did not admit the package
+|     Kamotsu  Rejected replace-result: strict_witness unproved: no input was certified to improve independently of opaque replies
+|     Kamotsu  Rejected direct-result: the compiler did not admit the package
+|     Kamotsu  Rejected replace-result: the compiler did not admit the package
+|     Kamotsu  Rejected direct-result: the compiler did not admit the package
+|     Kamotsu  Rejected replace-result: the compiler did not admit the package
+|     Kamotsu  Rejected direct-result: the compiler did not admit the package
+same input/Kamotsu.toml checked/Kamotsu.toml
+keep checked/learn.json
+|{
+|  "as": "step::preserve",
+|  "input_sources": "sha256:cec98749ba5208e7a9f87fee4c72a362c62863083b49ecac90d37d4e451b0c6b",
+|  "item": "step::clear",
+|  "output_sources": "sha256:cec98749ba5208e7a9f87fee4c72a362c62863083b49ecac90d37d4e451b0c6b",
+|  "proof": {
+|    "assumptions": 0,
+|    "obligations": 10
+|  },
+|  "refinement": {
+|    "candidate": "step::preserve",
+|    "candidate_digest": "67ae6d6eb2529688ed144d0345677ef9fff85aeab364eb8a54abb68573f3a47a",
+|    "contract_digests": {},
+|    "deadline": null,
+|    "deadline_policy": "meet",
+|    "decision_nodes": 37,
+|    "domain": "all",
+|    "from": "step::clear",
+|    "input_coordinates": 1,
+|    "law_evidence": null,
+|    "laws": "none",
+|    "matched_calls": 0,
+|    "method": "core-strict-refinement-v2",
+|    "metrics": [],
+|    "mode": "strict",
+|    "mutable_parameters": [
+|      0
+|    ],
+|    "opaque_helpers": [],
+|    "original": "step::clear",
+|    "original_digest": "fcf2b6328c800343ecdebd0257ff54bbad46c6cf109a118b9acf6e84143dbb2f",
+|    "policy_digest": "5e3d091be7c7a73f2273b45b9e882214ede891730363a13fcadb227efaf7f327",
+|    "predicate_digests": [],
+|    "predicates": [],
+|    "request": {
+|      "deadline": null,
+|      "deadline_policy": null,
+|      "laws": null,
+|      "metrics": [],
+|      "mode": "strict",
+|      "predicates": [],
+|      "resources": null,
+|      "states": [
+|        [
+|          0,
+|          "step::retained"
+|        ]
+|      ],
+|      "use_contracts": false,
+|      "via": []
+|    },
+|    "resources": null,
+|    "result_comparison": "equal",
+|    "return_paths": 1,
+|    "scope": "equal results with a strict state improvement on at least one input, checking the specified mutable predicates and preserving every other mutable post-state",
+|    "state_predicates": [
+|      {
+|        "digest": "78f66429e474d6b2e0ee35dd6753f5f0f5fbb2915849c0e34801af8689e37321",
+|        "parameter": 0,
+|        "predicate": "step::retained"
+|      }
+|    ],
+|    "status": "proved",
+|    "strict_witness": {
+|      "encoding": "core-input-bits-v1",
+|      "inputs": [
+|        1
+|      ],
+|      "set_bits": [
+|        [
+|          0,
+|          0
+|        ]
+|      ]
+|    },
+|    "teacher_digest": "fcf2b6328c800343ecdebd0257ff54bbad46c6cf109a118b9acf6e84143dbb2f",
+|    "to": "step::preserve",
+|    "use_contracts": false,
+|    "via": []
+|  },
+|  "review_digest": "sha256:e0ee195c2b6a1c594251a85db36d428bbcf27d94ae44b1bcaf1c5fe862d03f25",
+|  "schema": "makoto.learn.v1",
+|  "selection": "comparison",
+|  "teacher_model": "sha256:fcf2b6328c800343ecdebd0257ff54bbad46c6cf109a118b9acf6e84143dbb2f"
+|}
+keep checked/src/step.mkt
+|
+|pub fn clear(x: &mut u8) -> u8 { x = 0; 0 }
+|pub fn preserve(x: &mut u8) -> u8 { x = x; 0 }
+|fn retained(before: u8, after: u8) -> bool { after >= before }
+same input/src/step.spec.mkt checked/src/step.spec.mkt
+keep checked/synthesis.json.sum
+|4f4514a0d599e0036620546ba0d4e706ea3a00bea551b6e98d4d9c4ca8fef385
+run checked
+arg learn
+arg --check-refinement
+exit 0
+out
+|Replayed the recorded policy without an external policy pin.
+|step::clear → step::preserve. Proved equal results with a strict state improvement on at least one input, checking the specified mutable predicates and preserving every other mutable post-state (strict refinement). Policy digest 5e3d091be7c7a73f2273b45b9e882214ede891730363a13fcadb227efaf7f327.
+err
+|     Makotoc  front end checked transition 0.1.0 (3 source files; Core sha256:00c86876faff0e7d57734710eb0c18d371ad2a2daaed2fff91f3786e89dc8ed8)
+|     Kamotsu  native witnesses for transition: @
+|     Makotoc  proof replay accepted all 10 obligations (makoto-linear/4)
+none

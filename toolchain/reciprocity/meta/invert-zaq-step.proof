@@ -1,0 +1,55 @@
+; A miss must preserve the entry history across the selected branch.
+; Recursive calls can use the preservation result at successor depth.
+(def ZaqMiss (-> CxView JzSafe JzSafe JzCall JwIndex JzAddr JzSize BiI ZafArm Prop)
+  (fn view CxView lo JzSafe hist JzSafe mark JzCall idx JwIndex addr JzAddr len JzSize max BiI arm ZafArm
+    (let infer (ZafRun idx addr len max arm)
+      (Pi root MsWord depth BiI S RwAddr budget BiI E RwAddr r BiI w MsWord mid BiI
+        (-> (lo S) (lo E) (KzSeen view S root) (mark root depth S budget E r w)
+            (infer root depth S budget E r w)
+            (McWordEq (ZafMemo idx addr S root) McZero) (FgCost FgLimit depth budget mid)
+            (arm root depth (XzTag idx addr S root) (XzFun idx addr S root)
+              (XzArg idx addr S root) S mid E r w)
+            (ZaqAt view lo hist mark infer (BiS depth))
+            (hist S) (hist E))))))
+
+; A hit spends budget but leaves the heap unchanged. Its exit alone
+; transports the history, independently of any typing interpretation.
+(thm ZaqStep
+  (-> BiInj BiSep DzSplit
+    (Pi word RwAddr idx JwIndex addr JzAddr len JzSize max BiI arm ZafArm
+        view CxView lo JzSafe hist JzSafe mark JzCall
+      (-> (Pi v MsWord (McWordEq (word (idx v)) v))
+          (ZaqMiss view lo hist mark idx addr len max arm)
+          (Pi depth BiI (-> (BiNat depth)
+            (ZaqAt view lo hist mark (ZafRun idx addr len max arm) depth))))))
+  (fn inj BiInj sep BiSep split DzSplit word RwAddr idx JwIndex addr JzAddr len JzSize
+      max BiI arm ZafArm view CxView lo JzSafe hist JzSafe mark JzCall
+      back (Pi v MsWord (McWordEq (word (idx v)) v))
+      cases (ZaqMiss view lo hist mark idx addr len max arm)
+    (let infer (ZafRun idx addr len max arm)
+    (let property (ZaqAt view lo hist mark infer)
+      (ZakInduct inj sep property
+        (fn depth BiI nat (BiNat depth)
+            descend (-> (BiLe depth FgLimit) (property (BiS depth)))
+            root MsWord S RwAddr budget BiI E RwAddr r BiI w MsWord
+            start (lo S) after (lo E) seen (KzSeen view S root)
+            marked (mark root depth S budget E r w) run (infer root depth S budget E r w)
+            path (hist S)
+          (let memo (ZafMemo idx addr S root)
+          (let k (XzTag idx addr S root) (let x (XzFun idx addr S root) (let y (XzArg idx addr S root)
+            (ZeDecision split word idx memo McZero back (hist E)
+              (fn absent (McWordEq memo McZero)
+                (ZafMiss inj sep idx addr len max arm root depth S budget E r w nat absent run (hist E)
+                  (fn mid BiI cost (FgCost FgLimit depth budget mid)
+                      branch (arm root depth k x y S mid E r w)
+                    (cases root depth S budget E r w mid start after seen marked run absent cost branch
+                      (descend (ZakDepth inj sep idx addr len max arm root depth S budget E r w nat run))
+                      path))))
+              (fn present (Not (McWordEq memo McZero))
+                (let choose (fn tag MsWord a MsWord b MsWord (JzSend (arm root depth tag a b)))
+                (let dispatch (JzFields (addr S) (len S) max (idx root) choose)
+                  (SzHitRead inj sep (addr S) (len S) max (idx root) depth dispatch S budget E r w
+                    nat present run (hist E)
+                    (fn mid BiI bound (BiLt (FsSix (idx root)) (len S))
+                        exit (CxExit E r w S mid memo)
+                      (exit (fn G RwAddr b BiI v MsWord (hist G)) path)))))))))))))))))

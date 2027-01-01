@@ -37,6 +37,7 @@ selection_rule.tie_rows 0
 attempts[0].settings[0] 0
 attempts[0].settings[1] 0
 END
+must test "$(below latency 'attempts[0].settings[' | wc -l | tr -d ' ')" = 2
 must test -n "$(below report output_sources)"
 below report output_sources > one
 below latency output_sources | must cmp - one
@@ -77,6 +78,8 @@ while [ -n "$(value search "attempts[$attempt].accepted")" ]; do
     fi
     attempt=$((attempt+1))
 done
+# The loop ends at the first attempt that does not say whether it was accepted.
+must test "$(below search 'attempts[' | sed 's/\].*//' | sort -u | wc -l | tr -d ' ')" = $attempt
 must test $good -gt 1
 must test $observed = 1
 note 'each accepted function has its proof, and one that only fits the rows is refused before any timing'

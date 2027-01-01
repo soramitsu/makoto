@@ -124,4 +124,19 @@ says "$tmp/log" "cannot create $tmp/taken"
 expect 2 "$tmp/log" --rules=3 "$kernel" "$tmp/build" "$core"
 expect 2 "$tmp/log" --rules=1 "$kernel" "$tmp/build"
 [ ! -e "$tmp/none" ] || fail "a refusal left an output directory"
+
+# Lean has to prove every goal when the policy refuses the native checker.
+# The caller reads the goals also then. They are there before Lean is looked
+# for, so this needs none.
+expect 0 "$tmp/log" --rules=1 "--output=$tmp/goals" --goals "$kernel" "$tmp/build" "$core"
+printf '%s' '[{"code":"O0916","message":"the native checker is not allowed","notes":[]}]' > "$tmp/policy"
+: > "$tmp/scripts"
+ELAN_HOME=$tmp/none
+export ELAN_HOME
+expect 1 "$tmp/log" --rules=1 "--output=$tmp/second" --compile "--refused=$tmp/policy" \
+    "--lean=$tmp/lean" "--scripts=$tmp/scripts" "$kernel" "$tmp/build" "$core"
+says "$tmp/log" 'using the Lean profile for 11 remaining obligations'
+says "$tmp/log" 'the native checker is not allowed'
+says "$tmp/log" 'Lean fallback:'
+cmp "$tmp/goals/goals.json" "$tmp/second/goals.json" || fail "no goals for a package that only Lean may prove"
 echo "prove/stage-check.sh: passed"

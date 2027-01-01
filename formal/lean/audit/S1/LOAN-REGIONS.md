@@ -4,7 +4,7 @@ Run the standalone audit from the repository root with the
 [main audit prerequisites](README.md), Lean 4.30.0 and one frozen compiler.
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
+export LEAN_NUM_THREADS=2
 export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
 bash formal/lean/audit/S1/nested_loans.sh --regions --release --jobs 1 \
   --kamotsu "$KAMOTSU"
@@ -14,7 +14,7 @@ The audit checks 36 modules in a fresh directory, including nine new
 proof modules and two generated modules. It replays each with
 `leanchecker` and checks the transitive assumptions of 96 conclusions.
 Omitting `--kamotsu` skips native coverage, release, verification and
-locked rebuilds. It still runs the Rust observer and Lean proofs.
+locked rebuilds. It still runs the observer and Lean proofs.
 
 The [Makoto observer](nested_loan/observer/src/main.mkt) makes all six
 source variants, checks the [reviewed inventory hashes](nested_loan/observer/regions.json),
@@ -161,9 +161,9 @@ inference follows this derivation.
 The general theorem concerns the Lean call and frame semantics. The
 two concrete helper proofs discharge the entry and reply obligations
 for these bodies. The empty `main` in the fixture does not execute the
-helper. The Rust frontend, validator, observer and Ukehi construction
+helper. The frontend, validator, observer and Ukehi construction
 remain trusted. The measured releases use the trusted native rebuild
-recipe. These checks do not establish arbitrary Rust interpreter or
+recipe. These checks do not establish arbitrary interpreter or
 machine-code correspondence, generation of the 18 obligations for all
 programs, type preservation of arbitrary callee results, or a theorem
 for nested mutable projection paths.

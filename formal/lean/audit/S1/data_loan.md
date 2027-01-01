@@ -203,9 +203,17 @@ A Rust generator wrote these programs first. Its report on the proofs of
 and contains a digest of each generated file. On 2027-01-01 the files of the
 Makoto generator gave the same report. That comparison took over the lines on
 the rejected proofs, which were not run again, and did not run `leanchecker`.
-[counts.txt](../../../native/raw_runs/generate/counts.txt) and
-[controls.txt](../../../native/raw_runs/generate/controls.txt) keep digests of
-these files, and [the test](../../../native/raw_runs/generate/test.sh) compares them.
+[generated.txt](../../../native/raw_runs/generated.txt) keeps digests of these
+files and of those of each changed validator. This command writes them anew and
+compares them without Lean:
+
+```sh
+sh data_call.sh --family loans --generated /path/to/new/folder
+```
+
+`--work` makes the same comparison before Lean starts. An archive stays valid
+when the generator, the interpreter or the validator changes later. `--archive`
+then names the changed files on standard error and refers to the command above.
 
 `--work` replays all modules, also those of `data_call`, and runs the comparisons
 and all controls. `--archive` needs no Lean.

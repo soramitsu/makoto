@@ -1,0 +1,44 @@
+; The log only grows when a head call publishes its answer. The new
+; element records both heaps and budgets, not just the two handles.
+(def ZanEmpty JzCall
+  (fn t MsWord d BiI A RwAddr a BiI B RwAddr b BiI v MsWord False))
+(def ZanAdd (-> JzCall MsWord BiI RwAddr BiI RwAddr BiI MsWord JzCall)
+  (fn past JzCall t MsWord d BiI A RwAddr a BiI B RwAddr b BiI v MsWord
+      x MsWord i BiI F RwAddr j BiI G RwAddr k BiI y MsWord
+    (Pi P JzCall (-> (JzSubset past P) (P t d A a B b v) (P x i F j G k y)))))
+(def ZanSaved (-> CxView KzMap JzCall JzCall JzCall RwAddr MsWord MsWord Prop)
+  (fn view CxView tree KzMap head JzCall trace JzCall past JzCall H RwAddr x MsWord y MsWord
+    (Pi P Prop (-> (Pi d BiI A RwAddr a BiI B RwAddr b BiI
+      (-> (BiNat d) (past x d A a B b y) (head x d A a B b y) (trace x d A a B b y)
+          (KzSeen view H y) (BiSame (tree A x) (tree H x)) (BiSame (tree B y) (tree H y)) P)) P))))
+(def ZanCache (-> CxView KzMap JzCall JzCall RwAddr JzCall Prop)
+  (fn view CxView tree KzMap head JzCall trace JzCall H RwAddr past JzCall
+    (Pi x MsWord y MsWord (-> (McPointer McHeadAt (view H) x y)
+        (ZanSaved view tree head trace past H x y)))))
+(thm ZanMove
+  (Pi view CxView lo JzSafe tree KzMap head JzCall trace JzCall H RwAddr E RwAddr
+      past JzCall next JzCall x MsWord y MsWord
+    (-> (ZzStable view lo tree) (lo H) (lo E) (McPrefix (view H) (view E))
+        (JzSubset past next) (KzSeen view H x)
+        (ZanSaved view tree head trace past H x y)
+        (ZanSaved view tree head trace next E x y)))
+  (fn view CxView lo JzSafe tree KzMap head JzCall trace JzCall H RwAddr E RwAddr
+      past JzCall next JzCall x MsWord y MsWord
+      stable (ZzStable view lo tree) before (lo H) after (lo E)
+      prefix (McPrefix (view H) (view E))
+      old (JzSubset past next) source (KzSeen view H x)
+      hit (ZanSaved view tree head trace past H x y)
+    (let goal (ZanSaved view tree head trace next E x y)
+      (hit goal
+        (fn d BiI A RwAddr a BiI B RwAddr b BiI nat (BiNat d)
+            prior (past x d A a B b y) call (head x d A a B b y) run (trace x d A a B b y)
+            target (KzSeen view H y) src (BiSame (tree A x) (tree H x))
+            dst (BiSame (tree B y) (tree H y))
+          (ZanCarry view lo tree H E y stable before after prefix target goal
+            (fn seen (KzSeen view E y) move (BiSame (tree H y) (tree E y))
+                P Prop give (Pi i BiI F RwAddr j BiI G RwAddr k BiI
+                  (-> (BiNat i) (next x i F j G k y) (head x i F j G k y) (trace x i F j G k y)
+                      (KzSeen view E y) (BiSame (tree F x) (tree E x)) (BiSame (tree G y) (tree E y)) P))
+              (give d A a B b nat (old x d A a B b y prior) call run seen
+                (BiChain (tree A x) (tree H x) (tree E x) src (stable H E before after prefix x source))
+                (BiChain (tree B y) (tree H y) (tree E y) dst move)))))))))

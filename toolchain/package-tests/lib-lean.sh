@@ -23,8 +23,8 @@ make_kept lean sh -c '
 # Write the generated modules of a program to DIRECTORY/MakotoPkg.
 modules() { # CORE DIRECTORY
     mkdir -p "$2/MakotoPkg"
-    goals_of "$1" --definitions > "$2/MakotoPkg/Defs.lean"
-    goals_of "$1" --goals > "$2/MakotoPkg/Goals.lean"
+    core_goals "$1" --definitions > "$2/MakotoPkg/Defs.lean"
+    core_goals "$1" --goals > "$2/MakotoPkg/Goals.lean"
 }
 # Lean accepts one of them without a word.
 elaborates() { # DIRECTORY MODULE

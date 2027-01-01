@@ -39,8 +39,8 @@ case $1 in
         }' "$2" ;;
     inplace) awk '
         /^pub fn own\(/ { inside = 1 }
-        inside && $0 == "    if v.d == 0 || h.cells[v.d as usize] == 1 { return v; }" {
-            sub(/== 1 \{/,">= 1 {"); found++ }
+        inside && $0 == "    if !view && (v.d == 0 || h.cells[v.d as usize] == 1) { return v; }" {
+            sub(/== 1\) \{/,">= 1) {"); found++ }
         { print }
         /^}/ { inside = 0 }
         END { exit found != 1 }' "$2" ;;

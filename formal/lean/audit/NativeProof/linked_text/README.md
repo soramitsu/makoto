@@ -27,6 +27,12 @@ leanchecker replays it. The controls change the ordered inventory,
 propositions, theorem slots and assumption checks, then restore the exact
 original bytes.
 
+Run `bash audit/NativeProof/linked_text/test.sh` to test the observer and
+the binder together. It changes one line of the library in four ways that
+the front end accepts, and five parts of the observation. Each change must
+be refused for its stated reason, and the unchanged library must be
+accepted in the same run. This test does not need Lean.
+
 The [coverage driver](../linked_library_coverage.sh) uses the same binder
 for the text, collections and kvstore modules when given `--prove-all`.
 

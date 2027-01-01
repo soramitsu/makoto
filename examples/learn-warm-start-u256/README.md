@@ -5,16 +5,17 @@ uses `while uint::lt(target, candidate)` and returns a candidate at or
 below the target. The [specification](src/x.spec.mkt) compares the high
 words first and the low words only when the high words match.
 
-Run from the repository root. The release build also checks the linked
-standard library for each proposal.
+Run from the repository root. Kamotsu checks the linked standard
+library for each proposal.
+
+Use the [installed Kamotsu](../../README.md#build-from-source) or put the `bin`
+directory of a [local build](../../docs/learn.md#try-an-example) first on `PATH`.
 
 ```sh
-cargo build --locked --release -p kamotsu
-k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
 out="$(mktemp -d)/learned"
-"$k" --package examples/learn-warm-start-u256 learn --item x::y \
+kamotsu --package examples/learn-warm-start-u256 learn --item x::y \
   --warm-start --samples 64 --max-error 0 --out "$out"
-"$k" --package "$out" test
+kamotsu --package "$out" test
 cat "$out/src/x.mkt"
 ```
 

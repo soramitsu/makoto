@@ -166,9 +166,6 @@ fn assess(p: &Program, f: &SpecFn) -> Result<Check, Diagnostic> {
 }
 
 #[cfg(test)]
-mod collections_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::term::{app, le, Bv};

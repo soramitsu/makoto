@@ -172,6 +172,79 @@ budget. [ZvHistory](meta/invert-zv-history.goal) extends this to
 reachable heaps, including counter increments and memo writes. The
 guarded call in [ZwFollow](meta/invert-zw-follow.goal) also preserves
 subsequent successful field reads through the returned handle.
+[ZyOpen](meta/invert-zy-open.goal) and [ZyLambda](meta/invert-zy-lambda.goal)
+transfer both modes of recursive replacement between these heaps.
+[ZaaSound](meta/invert-zaa-sound.goal) uses the closing transfer to
+prove typing and membership at the inferred type decoded on the
+observed return heap, assuming the preceding body judgments and
+the logical arena contracts.
+[ZabSound](meta/invert-zab-sound.goal) derives unique local names
+from a counter trace at entry and preserves them through closing.
+[ZacSound](meta/invert-zac-sound.goal) derives that trace, heap
+reachability and the constructor tag condition from a history of
+guarded physical operations under the representation laws.
+[ZadSound](meta/invert-zad-sound.goal) carries this history from
+entry to the LAM arm through the final cache write. It relates the
+term decoded at the original handle to the type decoded at the
+returned handle, given the recursive call and body premises below.
+[ZaeSound](meta/invert-zae-sound.goal) derives the opening path and
+agreement of the closed type for every value of the local. The
+recursive typing premise concerns only the opened body and its
+inferred type, before closing.
+[ZafSound](meta/invert-zaf-sound.goal) starts at the guard on a
+lambda with an empty type memo. It derives domain closedness and
+uses a judgment on the opened term and type under the local hypothesis.
+[ZagSound](meta/invert-zag-sound.goal) separately verifies two
+successive calls on a fresh local, including the first store and the
+second hit. [ZahSound](meta/invert-zah-sound.goal) carries a memory
+path through both calls under the local hypothesis and recovers
+the judgment from the memo in the final heap.
+[ZaiSound](meta/invert-zai-sound.goal) proves inference, declarative
+typing and membership for a root with no local dependencies on the
+projected lambda path. It uses [a cache invariant for nested
+binders](#type-memos-under-nested-binders) that permits old local
+entries to remain in memory after leaving their scope.
+[ZajSound](meta/invert-zaj-sound.goal) constructs the domain table
+from heap history and uses the declaration check on free locals.
+It [links the local and lambda rules to physical reads and writes](#recovering-local-domains-from-the-heap).
+[ZakRecursive](meta/invert-zak-recursive.goal) derives the initial
+type cache and the two child judgments for [recursive synthesis of
+sorts, locals and lambdas](#recursive-synthesis-of-sorts-locals-and-lambdas).
+[ZalRecursive](meta/invert-zal-recursive.goal) adds [dependent products](#recursive-synthesis-of-dependent-products)
+with the zero-codomain rule and both recursive calls.
+[ZamRecursive](meta/invert-zam-recursive.goal) handles inferred types
+that reduce to sorts by [contextual head reduction in binders](#contextual-head-reduction-in-binders).
+[ZanSort](meta/invert-zan-sort.goal) supplies the contextual result
+on a cache hit from a [head-cache history](#head-cache-history).
+[ZapSound](meta/invert-zap-sound.goal) builds the [cache history
+from projected execution](#cache-history-from-projected-execution)
+and proves the sort judgment across successive calls.
+[ZaqRecursive](meta/invert-zaq-recursive.goal) derives this
+[history during recursive synthesis](#head-history-during-recursive-synthesis)
+and uses the sort judgments in both binder rules.
+[ZarRecursive](meta/invert-zar-recursive.goal) derives
+[constructor edits on the physical heap](#constructor-edits-on-the-physical-heap)
+and uses one heap invariant for the two caches.
+[ZasRecursive](meta/invert-zas-recursive.goal) derives
+[type-cache preservation during sort reads](#type-cache-preservation-during-sort-reads)
+from the head calls and the following constructors.
+[ZatRecursive](meta/invert-zat-recursive.goal) establishes the
+[syntax of returned rows](#syntax-of-returned-rows) at the type save.
+[ZauRecursive](meta/invert-zau-recursive.goal) derives
+[binder visibility through recursive calls](#binder-visibility-through-recursive-calls)
+for the same write.
+[ZavRecursive](meta/invert-zav-recursive.goal) derives
+[operand visibility and the lambda exit guard](#operand-visibility-and-the-lambda-exit-guard).
+[ZawRecursive](meta/invert-zaw-recursive.goal) uses a separate heap
+theorem to [derive the sort inputs from synthesis](#deriving-the-sort-inputs-from-synthesis).
+[ZaxRecursive](meta/invert-zax-recursive.goal) uses the head reduction
+and the opening traversal to [derive the replacement guards](#deriving-the-replacement-guards).
+[ZayRecursive](meta/invert-zay-recursive.goal) uses the successful
+call to [derive the exit history](#deriving-the-exit-history).
+[ZazRecursive](meta/invert-zaz-recursive.goal) derives the
+[entry history for a constructor tree](#deriving-the-entry-history-from-constructor-calls).
+[ZbaFirst](meta/invert-zba-first.goal) preserves rule handles across
+[primitive checks and the next parse](#primitive-sequences-and-the-next-parse).
 Connecting the synthesis tree to a production run remains open.
 [LzSound](meta/invert-l-sound.goal) covers the last two calls in
 lambda synthesis. Given the earlier domain and body judgments and
@@ -239,12 +312,13 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 3,869 theorems and 2,679 required conclusions on identical
+each checked 4,445 theorems and 3,255 required conclusions on identical
 inputs. The count includes both forms of [NoReplay](meta/reader-plain.goal),
 one using `NoRun` and one spelling out its operations. Each extension
 replayed all the derivations and goals.
-The latest checker rebuild compares arguments of applications with
-a common function before reducing the function.
+The checker compares arguments of applications with a common
+function before reducing the function. The current term table
+has 4,194,301 buckets. Each probe still spends one unit of work.
 
 | Through | Theorems | Required conclusions | New refusals |
 | --- | ---: | ---: | ---: |
@@ -427,6 +501,78 @@ a common function before reducing the function.
 | Changes to read results, replay, allocation, guards and histories | — | — | 52 |
 | Guarded calls and subsequent reads through the returned handle | 3,869 | 2,679 | 10 |
 | Changes to the descriptor, read result, guard and returned handle | — | — | 4 |
+| Recursive replacement, opening and the final lambda calls | 3,885 | 2,695 | 40 |
+| Changes to child calls, guarded reads, budgets and PI operands | — | — | 16 |
+| Lambda typing and membership on observed heaps | 3,890 | 2,700 | 14 |
+| Changes to the domain, result state, field address and membership | — | — | 5 |
+| Local serials, fresh issuance and preservation during closing | 3,901 | 2,711 | 22 |
+| Changes to serials, row identity, constructor guards and typing | — | — | 11 |
+| Fresh calls, memo writes and physical histories of local names | 3,930 | 2,740 | 80 |
+| Changes to counter reads, inserted fields, traces and judgments | — | — | 29 |
+| Lambda operands, recursive calls, closing and the type cache | 3,962 | 2,772 | 85 |
+| Changes to the call sequence, heap, slot and typing conclusions | — | — | 32 |
+| Lambda sort, fresh local, opening and agreement after closing | 3,980 | 2,790 | 61 |
+| Changes to the bound, heap transfers and valuation judgments | — | — | 18 |
+| Universal elimination across two groups of arguments | — | — | 8 |
+| Lambda entry, quotation under a local and scoped type memos | 4,011 | 2,821 | 121 |
+| Changes to entry fields, local scope, return paths and conclusions | — | — | 31 |
+| First local inference, older source writes and a repeated lookup | 4,015 | 2,825 | 20 |
+| Changes to the four local memo conclusions | — | — | 4 |
+| Memory history, the guarded store and the conditional type lookup | 4,024 | 2,834 | 30 |
+| Changes to memory rules and removal of the local hypothesis | — | — | 9 |
+| Nested binders, local calls and the projected lambda return | 4,055 | 2,865 | 105 |
+| Changes to local dependencies, heap order, typing and membership | — | — | 31 |
+| Derivation of local domains, the free count and the guarded type store | 4,089 | 2,899 | 108 |
+| Changes to the history, physical columns and required judgments | — | — | 34 |
+| Recursive synthesis of sorts, locals and lambdas | 4,127 | 2,937 | 100 |
+| Changes to induction, heaps, branch selection and the required judgments | — | — | 38 |
+| Recursive synthesis of dependent products | 4,149 | 2,959 | 59 |
+| Changes to the product, branch, cache and membership conclusions | — | — | 22 |
+| Adjacent lambda reductions | — | — | 9 |
+| Generated product branch and level selection | — | — | 26 |
+| Contextual head reduction in both binder paths | 4,178 | 2,988 | 84 |
+| Changes to reduction, heap and typing conclusions | — | — | 29 |
+| Head-cache reads and recorded calls | 4,191 | 3,001 | 56 |
+| Changes to cache, history and sort judgments | — | — | 17 |
+| Changes to the definitions of sort evidence, hit traces and recorded calls | — | — | 4 |
+| Constructing the publication history in recursive calls | 4,214 | 3,024 | 106 |
+| Changes to the guard, publication and reduction conclusions | — | — | 26 |
+| Successive calls and prior producers | 4,220 | 3,030 | 33 |
+| Changes to the prior path, producer and sort conclusions | — | — | 11 |
+| Changes to the projected execution and history definitions | — | — | 8 |
+| Head history during recursive synthesis | 4,239 | 3,049 | 138 |
+| Changes to the path, typing and membership conclusions | — | — | 37 |
+| Changes to the synthesis and store definitions | — | — | 10 |
+| Constructor edits and both caches on physical heaps | 4,274 | 3,084 | 213 |
+| Changes to the physical history and typing conclusions | — | — | 59 |
+| Changes to the constructor and traversal definitions | — | — | 13 |
+| Type-cache preparation through sort reads | 4,299 | 3,109 | 167 |
+| Changes to the preparation and typing conclusions | — | — | 65 |
+| Changes to the head, sort and branch definitions | — | — | 10 |
+| Syntax at constructor returns | 4,309 | 3,119 | 76 |
+| Changes to the row and synthesis conclusions | — | — | 26 |
+| Changes to the return and branch definitions | — | — | 6 |
+| Heap growth through recursive synthesis | 4,321 | 3,131 | 100 |
+| Changes to the prefix and synthesis conclusions | — | — | 32 |
+| Changes to the growth and branch definitions | — | — | 7 |
+| Operand visibility and the lambda exit guard | 4,342 | 3,152 | 134 |
+| Changes to the operand and synthesis conclusions | — | — | 51 |
+| Changes to the read, opening and branch definitions | — | — | 14 |
+| Synthesis and sort inputs | 4,378 | 3,188 | 250 |
+| Changes to the heap and synthesis conclusions | — | — | 112 |
+| Changes to the cache, call and site definitions | — | — | 34 |
+| LET and beta replacement guards | 4,384 | 3,194 | 32 |
+| Changes to the replacement and typing conclusions | — | — | 18 |
+| Changes to the head callbacks and dispatch | — | — | 6 |
+| Closure of the allocation history | 4,405 | 3,215 | 81 |
+| Changes to the history and typing conclusions | — | — | 36 |
+| Changes to the tags and history definitions | — | — | 9 |
+| Constructor trees and entry history | 4,436 | 3,246 | 137 |
+| Changes to the parser and typing conclusions | — | — | 69 |
+| Changes to the constructor and history definitions | — | — | 35 |
+| Primitive sequences and the next parse | 4,445 | 3,255 | 51 |
+| Changes to the sequence and lookup conclusions | — | — | 25 |
+| Changes to the telescope and sequence definitions | — | — | 13 |
 
 The first two C readers and the independent checker rejected 65 new inputs
 per build. Of those, 24 were refused by the readers, 21 changed the
@@ -501,7 +647,7 @@ return value and removal of the cache reachability premise. Five
 further checks change the resumed frame, second result, disjointness,
 rule pointer and second call's final heap.
 
-The driver has 4,265 refusal cases. The table counts each case once.
+The driver has 7,873 refusal cases. The table counts each case once.
 Earlier proof and goal prefixes were compared byte for byte. When
 five earlier files received comment edits, the comparison excluded
 only comment lines. The store stage introduced the projected constant
@@ -1007,6 +1153,856 @@ to use an input operand in place of the returned handle failed at
 `ZwFollow`, byte 6,840,856. The separate build also refused reversed
 membership at `ZtSound`, byte 6,795,501.
 
+Recursive replacement used 197,898,823 units on 6,907,384 bytes.
+Ordinary and sanitizer runs agreed on 40 proof and 16 goal refusals
+in five dependency groups. Swapping the PI operands in the complete
+input failed at `ZyLambda`, byte 6,907,382. The separate build also
+refused reversed membership at `ZtSound`, byte 6,847,329.
+
+The lambda typing extension used 198,237,297 units on 6,930,680
+bytes. Both reader assemblies reproduced the new derivations and
+goals at each stage and both earlier prefixes were preserved.
+Ordinary and sanitizer runs agreed on 14 proof and five goal refusals
+in three groups. Reading the inferred type from the entry heap failed
+at `ZaaSound`, byte 6,930,678. The separate build also refused reversed
+membership at `ZtSound`, byte 6,863,414.
+
+The installed seed and the pinned snapshot produced different C.
+With seed C digest
+`5db78503a2ffc599d238c15156fbbfa27198463c48bedf70be409fdeb9986d2e`,
+unoptimized and optimized builds of the seed emitted identical C
+for `kernel.mkt`, `headread.mkt` and `meta.mkt`. Compared with the
+earlier staged build, the new kernel and checker translations each
+added only two unused helpers, `signed_view` and `signed_push`.
+All 26 C reader invocations matched the staged outputs with both
+the installed and pinned translations. The pinned rebuild used a
+fresh `headread` and the other staged readers. Ordinary and sanitizer
+builds each passed the 3,890-theorem input and the 19 unit tests
+across the kernel, head reader and checker. Both also repeated 28
+earlier changes to the generated code on the dependency group for
+`JzCode`, `RzCode` and `LzCode`. Those repeat tests add no cases
+to the staged total.
+
+The local identity extension kept both 3,890-theorem prefixes. Both
+reader assemblies reproduced its 6,969,008 bytes. Instrumented replay
+used 198,468,893 units, leaving 1,531,107 of the original budget.
+Both pinned rebuilds accepted this input too. Ordinary and sanitizer
+runs agreed on 22 proof and 11 goal refusals in three groups.
+Reversing the independent typing
+judgment failed at `ZabSound`, byte 6,969,006. The separate build also
+refused reversed semantic membership at `ZtSound`, byte 6,892,542.
+
+For the physical history extension, two builds from the pinned Makoto
+seed differed only in the term table size. Both accepted the same
+7,012,576-byte intermediate input of 3,917 theorems and 2,727
+conclusions. The uninstrumented runs returned identical output and
+status. The work counts below come from instrumented runs. The time
+and memory measurements come from one ordinary run of each build
+on a shared host.
+
+| Term buckets | Work units | User CPU seconds | Peak resident bytes |
+| ---: | ---: | ---: | ---: |
+| 1,048,573 | 199,100,218 | 6.50 | 83,820,544 |
+| 4,194,301 | 194,182,452 | 6.28 | 108,691,456 |
+
+The full 7,082,737-byte input retained both 3,901-theorem prefixes.
+Assembly using the two sets of reader outputs reproduced identical
+bytes. The smaller table ran out of fuel at `ZvClose`, byte 7,003,025.
+With the larger table the instrumented build used 195,899,103 of
+200,000,000 units. The probe charge, equality test, depth bound and
+term limit are unchanged. The checker unit tests and 28 logic
+refusals passed with both table sizes and under sanitizers.
+
+Ordinary, sanitizer and separate ordinary builds accepted the full
+book. Each also passed six positive dependency groups and rejected
+80 proof edits and 29 changed conclusions at the named declarations.
+The smaller table agreed on all six groups and their refusals.
+Reversing the typing judgment on the complete input failed in all
+three current builds at `ZacSound`, byte 7,082,735. The separate
+build also rejected reversed semantic membership at `ZtSound`,
+byte 6,978,518. The earlier tests retain their staged results.
+
+The 7,219,398-byte book through the lambda cache write retains the
+3,930-theorem derivation and conclusion prefixes. A fresh
+`metatheory-book` run with the seed built from the pinned snapshot
+reproduced the same bytes. The instrumented checker used
+198,140,914 of 200,000,000 units. Ordinary, sanitizer and separate
+ordinary builds checked the entire book. Reversing the independent
+typing judgment failed at `ZadSound`, byte 7,219,396. The separate
+build also rejected reversed membership at `ZtSound`, byte 7,081,672.
+Each build checked six positive dependency groups and rejected 85
+proof edits and 32 changed conclusions at the named declarations.
+The groups cover both recursive calls, substitution, allocation,
+transport of operands, the memo slot and the returned judgment.
+The ordinary and sanitizer builds of `headread` also matched on the
+head, fresh, replacement and closing projections and rejected 143
+existing generated-code edits. These repeated checks are included
+in the earlier stages of the table.
+
+The 7,313,623-byte book through `ZaeSound` preserves both prefixes
+of the 3,962-theorem book. Fresh `metatheory-book` runs using the
+seed built from the pinned snapshot reproduced identical bytes before
+and after grouping universal eliminations. The first checker used 199,679,265
+of 200,000,000 units. Ordinary, sanitizer and separate ordinary builds
+checked the full input and rejected reversed membership at `ZaeSound`,
+byte 7,313,621. The separate build also rejected reversed membership
+at `ZtSound`, byte 7,154,978. All three passed the six positive
+dependency groups and rejected 61 proof changes and 18 changed
+conclusions at the named declarations. The groups exercise the
+returned sort, local counter, scope, source operands, opening path,
+paired heaps, quotation under a changed valuation and final typing.
+
+#### Checking consecutive universal eliminations
+
+The checker in [meta.mkt](meta.mkt) can now instantiate up to eight
+literal universal binders in one traversal. The domains are simple
+types. It checks each argument's role and type, including unused
+arguments. It stops at an implication, a head requiring reduction,
+the end of the application or the group limit. At a cutoff of `c`,
+indices below `c` stay bound. The next indices select arguments in
+reverse order, weakened by `c`. Higher indices decrease by the group
+length. The traversal starts at depth one less than that length to
+account for the skipped binders.
+
+The private lists have their own tag. Interning compares both fields
+of each cell, so the traversal cache uses the identity of the complete
+list. Each list step spends work. The existing generation check
+prevents a reused index from retrieving a result for a discarded list.
+A unit test compares 25 pairs of open arguments against successive
+single substitutions under a universal binder and a lambda. It also
+checks reordered lists, scratch reuse, depth refusal and exhaustion.
+The driver checks a ten-argument theorem followed by an implication,
+then rejects eight changes to roles, types, order, arity and evidence.
+
+On the same 7,313,623 bytes, instrumented replay used 199,679,265
+units before grouping and 185,234,490 after it. The peak term vector
+fell from 6,117,708 to 6,080,982 words. Single ordinary runs used
+6.30 and 6.06 user CPU seconds respectively. The limits and logical
+rules are unchanged. Both algorithms checked the full book and all
+36 logic and framing controls. Reversing the independent typing
+judgment alone also failed at `ZaeSound` in both algorithms.
+Ordinary, sanitizer and separate ordinary builds of the grouped
+checker repeated the six positive groups and the 79 refusals with
+matching traces. The checker implementation remains trusted. The
+comparison checks agreement on these inputs.
+
+#### Checking lambda entry and repeated local inference
+
+The book through `ZafSound` has 7,469,812 bytes. The ordinary,
+sanitizer and separate ordinary builds accepted it, then refused the
+reversed typing judgment at byte 7,469,810. The six dependency groups
+had 61, 46, 19, 14, 6 and 6 refusals, including a changed conclusion
+for every new theorem. Each group first passed with the original
+derivations and goals.
+
+The four local memo theorems extend the book to 7,490,772 bytes.
+The same builds accepted it and rejected the swapped term and type
+in `MzUnder` at `ZagSound`, byte 7,490,770. The separate build also
+rejected reversed semantic membership at `ZtSound`, byte 7,294,075.
+The four-theorem group used 147 theorems including dependencies,
+four required conclusions and 24 refusals. These tests change the
+free maximum, the memo field, the heap used for the read, the
+stored value, the second dispatch and the typing hypothesis.
+Instrumented replay spent 186,471,878 and 186,644,725 units on
+the respective books under the unchanged 200,000,000 limit.
+The full positive checks include all earlier proofs. The refusal
+total counts staged checks across revisions.
+
+For the scoped memory path, the driver rebuilt the 4,015-theorem
+prefix from the pinned seed. Appending the nine memory proofs and
+their goals with the final driver's assembly loop reproduced the
+7,517,967-byte input. Instrumented replay used 186,706,979 units.
+The positive dependency group checked 178 theorems and nine required
+conclusions before 39 refusals. Removing only the local hypothesis
+from the final judgment was also rejected on the full book at
+`ZahSound`, byte 7,517,942. The separate ordinary build rejected
+reversed semantic membership at `ZtSound`, byte 7,314,923.
+
+The nested binder stage preserved the preceding derivations and
+conclusions byte for byte. Running `check.sh metatheory-book` with
+the pinned seed reproduced the complete input byte for byte.
+The 7,626,784-byte book used 187,065,446
+of the 200,000,000 units in an instrumented run. Each build checked
+the full book. The 136 new refusals ran on four smaller inputs.
+
+| Required group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Scope, opening, closing, quotation and memory | 134 | 25 | 102 |
+| Probe, store and local call | 114 | 3 | 16 |
+| Lambda execution | 174 | 1 | 8 |
+| Empty scope and root semantics | 348 | 2 | 10 |
+
+Both builds rejected reversing membership in the full book at
+`ZaiSound`, byte 7,626,782. A separate build also rejected that
+change and a reversal at `ZtSound`, byte 7,398,912.
+An extra full-book check replaced the absence of free locals in
+`ZaiSound` with zero loose bound indices. The separate checker
+rejected the changed goal at byte 7,626,766. This check is outside
+the driver's count.
+Swapping the two introduction rules in `ZaiLam` passed a separate
+positive check. [The two lambda codes](meta/guards.proof) have
+identical definitions. Selecting the formation rules in their place
+failed as required.
+
+The local domain stage added 34 theorems and 34 required conclusions.
+The earlier derivations and goals remained byte-identical. The new
+7,783,008-byte input used 190,933,549 units with the same fuel limit.
+The pinned-seed `check.sh metatheory-book` run reproduced the input
+byte for byte.
+Ordinary, sanitizer and separately built checkers each accepted the
+entire input. All three also replayed these six groups of dependencies
+before testing the edits to each group.
+
+| Required group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Serial history, fields and heap transfer | 141 | 24 | 93 |
+| Nested lambda and local calls | 195 | 2 | 14 |
+| Root guard and quotation | 368 | 1 | 6 |
+| Bucket liveness and memo writes | 388 | 4 | 14 |
+| Physical history and constructor result | 538 | 2 | 8 |
+| Projected lambda soundness | 839 | 1 | 7 |
+
+On the full book each checker rejected reversing membership at
+`ZajSound`, byte 7,783,006. The separate build also rejected a reversal
+at `ZtSound`, byte 7,520,209, and reading the loose count in place of
+the free count at `ZajSound`, byte 7,783,000. These extra replays do
+not increase the staged count.
+
+The recursive synthesis stage added 38 theorems and 38 required
+conclusions. Both earlier prefixes remained byte-identical. The
+7,927,131-byte book used 194,744,637 of the 200,000,000 work units.
+The limit and checker source were unchanged. The pinned-seed
+`check.sh metatheory-book` run reproduced the book byte for byte.
+The generated C for the checker and dependent kernel also matched
+the frozen builds. The ordinary, sanitizer
+and separately built checkers each accepted the complete book and
+the six positive groups below. All three rejected the corresponding
+100 proof edits and 38 conclusion edits at the expected declarations.
+
+| Required group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Guards, initialization, cache transfer and the two leaf branches | 200 | 17 | 65 |
+| Lambda and depth induction | 213 | 2 | 10 |
+| Terminal table and root judgment | 411 | 1 | 5 |
+| Command inclusion, fixed point and branch selection | 22 | 16 | 50 |
+| Physical arena and marked calls | 868 | 1 | 4 |
+| Recursive program and membership | 885 | 1 | 4 |
+
+All three checkers rejected reversed membership in the full book at
+`ZakRecursive` (byte 7,927,129). The separate checker also rejected
+reversing membership at `ZtSound` (byte 7,632,278) and changing the
+declaration's free count to the loose count at `ZakRecursive` (byte
+7,927,123). The three builds also reran the 36 existing logic and
+framing controls. The staged total counts each driver case once
+across the history of the book.
+
+#### Dependent products and grouped beta reduction
+
+The two parts of the previous book are unchanged prefixes of the new
+8,045,007-byte book. The previous checker ran out of work at
+`ZgProgram`, byte 7,512,528, while comparing required conclusions.
+[The checker](meta.mkt) now groups up to eight uncached applications
+during weak head reduction. It checks depth through the function
+spine and stops at a cached prefix. Consecutive lambda binders use
+the same capture-avoiding substitution as universal elimination.
+The traversal accounts for skipped binders, puts the last argument
+at index zero and weakens open arguments under remaining binders.
+Only completed applications may be cached, subject to the original
+scratch-storage restriction. Neutral heads rebuild one call at a time.
+
+The new unit test compares groups of two through ten arguments with
+successive single substitutions. It covers a cached prefix, an
+outer free variable, scratch reuse and depth and work exhaustion.
+Both versions passed 45 logic and framing controls, including nine
+new cases for argument order, types, arity and variable capture.
+On the same 7,927,131 bytes, the two instrumented builds gave the
+same verdict and theorem counts. The measurements below use one
+run each on this host. The work limit is still 200,000,000 units.
+
+| Input | Reduction | Work units | Peak term vector in words | User CPU seconds |
+| --- | --- | ---: | ---: | ---: |
+| Through `ZakRecursive` | Single | 194,744,637 | 6,080,982 | 6.09 |
+| Through `ZakRecursive` | Grouped | 85,085,241 | 3,095,424 | 3.95 |
+| Through `ZalRecursive` | Grouped | 92,059,162 | 3,262,146 | 4.03 |
+
+Ordinary, sanitizer and separately compiled checkers replayed the full
+book. The six dependency groups below cover the new proofs and
+conclusions. Each group passed before its edits. The 59 proof edits
+and 22 goal edits each had to fail at the named declaration.
+
+| Required group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Branches, order on levels and selection | 71 | 11 | 35 |
+| Family, product formation, quotation and final store | 176 | 6 | 25 |
+| Depth induction and root judgment | 337 | 2 | 8 |
+| Miss dispatch | 235 | 1 | 5 |
+| Physical arena | 801 | 1 | 4 |
+| Recursive program and membership | 912 | 1 | 4 |
+
+Full replay also rejected a reversal of membership at `ZalRecursive`
+(byte 8,045,005). The separate build rejected a reversal at
+`ZtSound` (byte 7,725,330) and a change from the free count to the
+loose count at `ZalRecursive` (byte 8,044,999). These repetitions are
+excluded from the staged total. All eleven modes of the generated
+code reader retained their output on the pinned input. The PI tests
+alter the second sort call, the level test, the chosen operands and
+the node result. The driver requires a refusal with no projected
+output in each case. The ordinary and sanitizer builds each passed
+all 218 `bad_runtime headread` controls. The separate checker also
+repeated the 138 refusals from the previous recursive stage.
+
+The pinned-seed `check.sh metatheory-book` run reproduced the new
+input byte for byte. Its generated C for the kernel, code reader
+and HOL checker matched the sources used for the separate tests.
+
+#### Contextual sort reads
+
+The book through [ZamRecursive](meta/invert-zam-recursive.goal)
+contains 8,165,625 bytes. Ordinary, sanitizer and separately compiled
+builds accepted the same input. The instrumented replay used 99,069,930
+of the 200,000,000 work units and 3,315,972 words in the term vector.
+The previous book through `ZalRecursive` is unchanged up to the end
+of each of its two sections.
+
+All three builds repeated the 45 logic and framing controls. They also
+accepted the six groups below and rejected each of the 84 proof edits
+and 29 changes to conclusions at the named declaration. These groups
+exercise the new stage. The staged total includes earlier tests that
+were run when their respective proofs were added.
+
+| Required group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Contextual rules, argument typing and atom reads | 71 | 13 | 42 |
+| Product fields, opening and the identity application | 110 | 5 | 23 |
+| Call inversion, trace induction and sort recovery | 128 | 7 | 31 |
+| Product and lambda continuations | 243 | 2 | 9 |
+| Dispatch | 285 | 1 | 4 |
+| Recursive synthesis and membership | 943 | 1 | 4 |
+
+On the full input all three builds rejected reversed membership at
+`ZamRecursive` (byte 8,165,623). The separate build also rejected
+reversed membership at `ZtSound` (byte 7,820,614) and substitution
+of the loose count for the free count at `ZamRecursive` (byte
+8,165,617). These repetitions are excluded from the table.
+
+#### Head-cache reads and recorded calls
+
+The book through [ZanSort](meta/invert-zan-sort.goal) has 8,210,873
+bytes. Both previous sections were preserved byte for byte. The
+instrumented run used 99,196,894 of 200,000,000 work units and
+3,315,972 words in the term vector. Ordinary, sanitizer and separately
+compiled checkers accepted the full book and the six groups below.
+Each build repeated the 45 logic and framing controls and rejected
+56 proof edits and 17 changes to required conclusions.
+
+| Required group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Startup, syntax preservation and the physical pointer | 58 | 3 | 13 |
+| Guarded reads and trace construction | 50 | 2 | 11 |
+| Entry transport, edit and publication | 17 | 3 | 18 |
+| History induction and lookup | 100 | 2 | 14 |
+| Recorded producer and sort evidence | 104 | 2 | 12 |
+| Sort judgment in context | 184 | 1 | 5 |
+
+On the full input each build rejected reversal of the head judgment
+at `ZanSort` (byte 8,210,871). The separate checker also rejected the
+use of offset six in place of five at `ZanSort` (byte 8,210,870) and
+a reversal of membership at `ZamRecursive` (byte 8,200,252). These
+full-input checks are excluded from the staged total.
+
+A fresh C11 build of the pinned seed (SHA-256 of the decompressed
+snapshot `5db78503a2ffc599d238c15156fbbfa27198463c48bedf70be409fdeb9986d2e`)
+translated [meta.mkt](meta.mkt) by itself. Its generated C matched
+the separate checker's source byte for byte. Compiling and running
+that checker reproduced the verdict. The pinned-seed
+`check.sh metatheory-book` run rebuilt all readers and reproduced
+the entire book. The generated C for the kernel, head reader and HOL
+checker matched the files used in the focused runs.
+
+Four further controls change a definition while retaining all the
+proofs and required conclusions. Each edit changes one line.
+All three builds repeated the relevant groups of 128 and 100
+theorems and rejected the four edits. The separate checker also
+rejected each edit on the full book at the following declaration.
+
+| Edit | Declaration | Byte |
+| --- | --- | ---: |
+| Read the sort payload from the entry heap | `ZamSort` | 6,567,167 |
+| Substitute the input handle for the returned handle on a hit | `ZamAdvance` | 6,562,722 |
+| End the producer trace before the head store | `ZanHistory` | 6,634,173 |
+| Log the result handle as the input to the producer | `ZanHistory` | 6,634,173 |
+
+#### Checking head publication and successive reads
+
+The book through [ZaoSound](meta/invert-zao-sound.goal) has 8,293,579
+bytes and used 99,752,640 work units. Extending it through
+[ZapSound](meta/invert-zap-sound.goal) gives 8,313,651 bytes and
+99,802,304 work units. Both retain the earlier derivations and
+conclusions as separate byte prefixes. Normal, sanitizer and separately
+compiled checkers replayed both books, the 45 logic and framing controls
+and the following groups. The groups use the original declarations
+in dependency order and the corresponding required conclusions.
+Each group passed before mutation.
+
+| Required group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Induction, guard and both recursive branches | 60 | 5 | 27 |
+| Array access, write and boot | 97 | 3 | 17 |
+| Quiet edits, publication and reuse | 14 | 5 | 26 |
+| Store, resume and direct return | 30 | 3 | 20 |
+| Quotation and initial sort read | 52 | 2 | 11 |
+| LET | 73 | 1 | 6 |
+| Beta | 99 | 1 | 8 |
+| Recursive execution | 134 | 1 | 8 |
+| Frame specialization | 203 | 1 | 4 |
+| Initial sort result | 212 | 1 | 5 |
+| Previous calls and intervening edits | 14 | 3 | 20 |
+| Sort read with earlier calls | 53 | 1 | 9 |
+| Producer of the current field | 206 | 1 | 8 |
+| Sort result and extended path | 213 | 1 | 7 |
+
+All three builds rejected reversal of the final reduction in each
+full book. The separate checker also rejected exchanged input and
+output budgets in the entry mark and reversed semantic membership
+at `ZamRecursive`. Only the grouped controls count toward the totals.
+
+The pinned-seed `metatheory-book` command reproduced each book byte
+for byte. The generated C matched the focused builds for the kernel,
+the head reader and the HOL checker. Normal and sanitizer builds of
+the head reader repeated its unit tests, agreed on the default mode
+and ten named modes and rejected 218 changes to generated code.
+These reader tests check the selected operands and command shapes.
+They leave the proof of correspondence with all executions open.
+
+Eight more controls keep all proofs and conclusions fixed and change
+the execution definitions. All three builds rejected each change
+in a group of 218 theorems and 29 conclusions. The separate checker
+also rejected each change in the 8,313,651-byte book.
+
+| Change | First rejecting declaration | Byte |
+| --- | --- | ---: |
+| Store the first field on a direct return | `ZaoRun` | 6,701,607 |
+| Test the type column for quiet edits | `ZaoSilence` | 6,666,378 |
+| Read the result tree at entry | `ZaoWarm` | 6,676,294 |
+| Store the input handle instead of the result | `ZaoPublish` | 6,679,679 |
+| Reverse LET operands | `ZaoBinding` | 6,688,506 |
+| Start beta opening before the function call | `ZaoApplication` | 6,695,787 |
+| Take the incoming history from the exit heap | `ZaoResume` | 6,682,227 |
+| Exchange the budgets of a previous call | `ZapHistory` | 6,713,941 |
+
+#### Checking head history during synthesis
+
+The book through [ZaqRecursive](meta/invert-zaq-recursive.goal)
+has 8,426,539 bytes. It used 108,668,639 of the 200,000,000 work
+units. The earlier derivations and conclusions remain separate
+byte prefixes. Running `metatheory-book` with the pinned seed reproduced
+all bytes. The generated C for the dependent kernel, head reader
+and HOL checker matched the focused builds. The ordinary, sanitizer
+and separately compiled HOL checkers replayed the whole book, the
+45 logic and framing controls and the following groups. Each group
+passed on its original input. The groups overlap and retain declaration
+order.
+
+| Required group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Carrying the path through child calls | 61 | 6 | 47 |
+| Type stores, locals and sorts | 36 | 3 | 28 |
+| Initial index and sort reads | 198 | 3 | 28 |
+| PI and LAM | 189 | 2 | 28 |
+| Synthesis dispatch | 264 | 1 | 10 |
+| Parser and root | 101 | 3 | 24 |
+| Inference, typing and membership | 978 | 1 | 10 |
+| Changes to the definitions under fixed proofs and goals | 978 | 19 | 10 |
+
+All three builds rejected the reversed membership claim on the full
+book at `ZaqRecursive` (byte 8,426,537). The separate checker also
+rejected swapping the root mark's budgets there and reversing the
+earlier claim at `ZamRecursive` (byte 8,366,053). These repetitions
+are excluded from the count. The following ten rows locate the
+definition changes on the full book in the separate build.
+
+| Change | First rejecting declaration | Byte |
+| --- | --- | ---: |
+| Give a child the path at its exit | `ZaqPromote` | 6,727,736 |
+| Reverse the quiet edit | `ZaqQuiet` | 6,727,066 |
+| Take the input tree after the sort read | `ZaqEnter` | 6,729,943 |
+| Reuse the parent depth on a miss | `ZaqStep` | 6,732,840 |
+| Require only the entry path in the paired result | `ZaqTravel` | 6,736,403 |
+| Exchange the key and value of a type store | `ZaqStore` | 6,743,703 |
+| Reverse the SORT allocation | `ZaqRaise` | 6,747,836 |
+| Exchange the budgets for the PI body read | `ZaqBinder` | 6,764,566 |
+| Reverse the LAM closing edits | `ZaqLambda` | 6,778,058 |
+| Test visibility after the head call | `ZaqSort` | 6,741,295 |
+
+#### Checking constructor edits on the physical heap
+
+The 8,547,298-byte book through [ZarRecursive](meta/invert-zar-recursive.goal)
+used 117,751,349 of the 200,000,000 work units. The earlier proof and
+conclusion streams are exact prefixes. The compiler snapshot changed
+during this stage. The earlier and replacement builds both checked the
+full book. The replacement snapshot had SHA-256
+`9d6f0b95131026b4b02c4c0898e8afd745702284d11c7770291900040fd5c129`
+for the uncompressed seed. With this snapshot the generated C differed
+from the earlier build. The dependent kernel, head reader and HOL
+checker matched fresh translations using the same snapshot.
+The pinned-seed `metatheory-book` run reproduced every byte of the book.
+The nine generated-code readers passed their unit tests in both
+ordinary and sanitizer builds. Their projected files agreed. Both
+builds rejected all 651 existing `bad_runtime` inputs, including
+218 on the default head reader. These cases check the readers on
+the new translation and are already included in the staged counts.
+
+The rebuilt production checker also passed `check.sh dependent` in
+both builds. Each checked 1,506 theorems, 708 definitions and 35
+conclusions, exercised the input limit and rejected 15 plain streams
+and 68 certificates. An ordinary `check.sh native` run using the same
+snapshot checked the pinned norm export and its expected statement,
+then replayed the joint input. It checked 1,540 inductive blocks,
+116,712 declaration bodies and 49 required conclusions, including
+both all-prime laws. The joint input added 2,757 native declarations.
+These are regression checks on specific inputs. The implication from
+acceptance to semantic validity for arbitrary input is still open.
+
+With that seed, ordinary, sanitizer and separately compiled checkers
+ran their unit tests, replayed the book, repeated the 45 logic and
+framing controls and rejected all 285 changes below. Each overlapping
+group passed before mutation. The separate build used the same
+Makoto HOL checker compiled at a different optimization level.
+
+| Required group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Frame, address separation and counter | 39 | 3 | 28 |
+| Hit, insertion and transfer | 79 | 3 | 26 |
+| Constructor from bucket history | 438 | 1 | 10 |
+| Replacement under any constructor tag | 8 | 4 | 21 |
+| Constructors, fresh calls and both caches | 41 | 7 | 39 |
+| Head calls, paths, sort reads and type save | 210 | 6 | 50 |
+| Opening and closing histories | 32 | 4 | 22 |
+| Guarded local and selected result | 23 | 3 | 19 |
+| PI and LAM | 47 | 2 | 28 |
+| Synthesis dispatch | 48 | 1 | 11 |
+| Inference, independent typing and membership | 1,017 | 1 | 18 |
+| Changes to definitions under fixed proofs and goals | 1,017 | 35 | 13 |
+
+On the full book all three builds rejected reversed membership at
+`ZarRecursive` (byte 8,547,296). The separate checker rejected swapped
+root budgets there and reversed membership at `ZaqRecursive` (byte
+8,521,219). It repeated the following definition controls on the full
+book. These repeated tests do not increase the staged count.
+
+| Change | First rejecting declaration | Byte |
+| --- | --- | ---: |
+| Reverse the constructor edit | `ZarGuard` | 6,827,600 |
+| Exchange the two heap guards | `ZarStart` | 6,846,850 |
+| Exchange the constructor operands | `ZarStep` | 6,848,287 |
+| Reverse the head history | `ZarMove` | 6,850,170 |
+| Read offset six for the head cache | `ZarHead` | 6,858,456 |
+| Exchange the LET replacement operands | `ZarHead` | 6,859,593 |
+| Read the lambda body before the function call | `ZarHead` | 6,861,127 |
+| Use the initial guard at the end of the path | `ZarReads` | 6,864,759 |
+| Use the entry guard for a returned node | `ZarAfter` | 6,870,953 |
+| Exchange the PI opening budgets | `ZarBinder` | 6,879,146 |
+| Exchange the fresh call budgets | `ZarBinder` | 6,880,804 |
+| Exchange the domain and body type in closing | `ZarLambda` | 6,885,780 |
+| Inspect the type memo in the exit heap | `ZarDispatch` | 6,893,283 |
+
+#### Checking type-cache preparation
+
+The 8,643,328-byte book through [ZasRecursive](meta/invert-zas-recursive.goal)
+used 118,280,784 of the 200,000,000 work units. The previous proofs and
+conclusions remain exact prefixes. The pinned compiler regenerated the
+same book with `metatheory-book`. Normal, sanitizer and separately
+compiled checkers accepted the whole book. Each passed the 45 logic
+and framing controls and rejected the following changes on overlapping
+groups in driver order.
+
+| Group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Live head targets | 46 | 5 | 23 |
+| Bounded stores and updates | 90 | 4 | 33 |
+| Physical history and cache hits | 75 | 2 | 14 |
+| Prefix and resumed store | 20 | 3 | 21 |
+| LET and beta | 46 | 2 | 26 |
+| Head induction | 80 | 1 | 13 |
+| Sort reads and composition | 21 | 3 | 35 |
+| Counter and fresh node | 39 | 1 | 15 |
+| PI and LAM | 9 | 2 | 25 |
+| Dispatch | 10 | 1 | 8 |
+| Recursive synthesis | 1,042 | 1 | 19 |
+| Definitions with fixed proofs and claims | 1,042 | 25 | 10 |
+
+All three rejected reversed membership on the full input at
+`ZasRecursive` (byte 8,643,326). The separate checker also rejected
+swapped root budgets there and repeated the ten definition changes
+on the full input. These include reading the type column in place of
+the head column, changing the heap at which liveness is required,
+and changing the operand at the PI body sort site.
+
+#### Checking syntax at constructor returns
+
+The 8,705,797-byte book through [ZatRecursive](meta/invert-zat-recursive.goal)
+used 118,853,871 of the 200,000,000 work units. Both streams through
+`ZasRecursive` remain exact prefixes. Normal, sanitizer and separate
+builds accepted the full book and passed the 45 logic and framing
+controls. All three rejected the following 108 changes on overlapping
+groups. Each group first passed with its original input.
+
+| Group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Bucket lookup, insertion and transfer | 80 | 2 | 25 |
+| Guarded logical constructors | 439 | 1 | 10 |
+| Site, selected sort and successor | 6 | 3 | 23 |
+| PI and LAM | 5 | 2 | 20 |
+| Dispatch | 8 | 1 | 10 |
+| Recursive synthesis | 1,052 | 1 | 14 |
+| Definitions with fixed proofs and claims | 1,052 | 10 | 6 |
+
+On the full book all three rejected reversed membership at
+`ZatRecursive` (byte 8,705,795). The separate build also refused
+swapped root budgets there and reversed membership at `ZasRecursive`
+(byte 8,692,482). It repeated the definition changes with these results.
+
+| Change | First rejecting declaration | Byte |
+| --- | --- | ---: |
+| Use the input heap for the returned row | `ZatGuard` | 6,987,144 |
+| Guard the sort exit instead of the entry | `ZatStart` | 6,997,450 |
+| Drop the successor from the quoted level | `ZatRaise` | 7,001,366 |
+| Read the domain type at the PI body site | `ZatBinder` | 7,007,551 |
+| Exchange the LAM sort heaps | `ZatLambda` | 7,012,621 |
+| Inspect the memo at the exit | `ZatDispatch` | 7,018,725 |
+
+#### Checking binder visibility
+
+The 8,785,893-byte book through [ZauRecursive](meta/invert-zau-recursive.goal)
+used 119,430,072 of the 200,000,000 work units. Both streams through
+`ZatRecursive` remain exact prefixes. The book driver reproduced both
+streams and the framed book using the compiled readers from the
+`ZatRecursive` run. Rebuilding the standalone checker from the pinned
+seed reproduced its C source. Normal, sanitizer and separate
+builds accepted the full book and passed the 45 logic and framing
+controls. All three rejected the following 139 changes. Each group
+first passed with the original input. The groups overlap.
+
+| Group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Saves, leaves and sorts | 38 | 3 | 22 |
+| Domain, body and final write | 51 | 3 | 25 |
+| PI and LAM | 65 | 2 | 35 |
+| Branch step | 87 | 1 | 13 |
+| Depth induction and dispatch | 60 | 2 | 22 |
+| Recursive synthesis | 1,064 | 1 | 15 |
+| Definitions with fixed proofs and claims | 1,064 | 12 | 7 |
+
+On the full book all three rejected reversed membership at
+`ZauRecursive` (byte 8,785,891). The separate build also refused
+swapped root budgets there and reversed membership at `ZatRecursive`
+(byte 8,769,465). It repeated the seven definition changes on the
+full input.
+
+| Change | First rejecting declaration | Byte |
+| --- | --- | ---: |
+| Require a natural budget in place of the depth | `ZauBinder` | 7,049,952 |
+| Test visibility in the output heap | `ZauBody` | 7,038,642 |
+| Exchange the LAM sort heaps | `ZauLambda` | 7,060,381 |
+| Read the domain type at the PI body sort site | `ZauBinder` | 7,050,103 |
+| Inspect the memo at the exit | `ZauStep` | 7,072,375 |
+| Exchange branch budgets | `ZauStep` | 7,075,095 |
+| Retain the parent depth in the recursive call | `ZauStep` | 7,075,118 |
+
+#### Checking operand visibility
+
+The 8,875,253-byte book through [ZavRecursive](meta/invert-zav-recursive.goal)
+used 120,238,975 of the 200,000,000 work units. The book driver
+reproduced the derivations, conclusions and framed input using
+the same compiled readers as the preceding stage. Both streams
+through `ZauRecursive` remain exact prefixes. Rebuilding the standalone
+checker from the pinned seed reproduced its C source and accepted
+the full book.
+
+Normal, sanitizer and separate builds accepted the book and passed
+the 45 logic and framing controls. All three rejected the following
+199 changes on seven overlapping groups. Each group passed before
+the changes. Each refusal required exit status 1 and a diagnostic
+naming the expected declaration.
+
+| Group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Lambda exit, bounds and paired reads | 71 | 8 | 53 |
+| Logical history and LOCAL type | 436 | 3 | 25 |
+| Opening | 40 | 4 | 34 |
+| Fresh, body, PI and LAM | 66 | 4 | 38 |
+| Dispatch | 130 | 1 | 16 |
+| Recursive synthesis | 1,086 | 1 | 19 |
+| Definitions with fixed proofs and claims | 138 | 9 | 14 |
+
+All three builds rejected reversed membership on the full input at
+`ZavRecursive` (byte 8,875,251). The separate build rejected swapped
+root budgets there and reversed membership at `ZauRecursive` (byte
+8,858,799). It also repeated the 14 changes to six definitions on
+the full input.
+
+| Changes | First rejecting declaration | Byte |
+| --- | --- | ---: |
+| Substitute the tag or either operand in a read | `ZavFetch` | 7,103,713 |
+| Drop the upper bound on the second operand | `ZavFetch` | 7,103,707 |
+| Duplicate the opening input | `ZavOpenStep` | 7,122,344 |
+| Test the opening result at the entry | `ZavOpenStep` | 7,123,567 |
+| Change the PI child mark or syntax heaps | `ZavBinder` | 7,135,803 |
+| Change the LAM child mark or syntax heaps | `ZavLambda` | 7,141,251 |
+| Exchange the branch guards | `ZavStep` | 7,148,892 |
+| Read the exit memo | `ZavStep` | 7,148,921 |
+| Exchange the branch budgets | `ZavStep` | 7,148,926 |
+| Use the LOCAL serial as its type | `ZavStep` | 7,151,559 |
+
+#### Checking synthesis and replacement guards
+
+The book through [ZawRecursive](meta/invert-zaw-recursive.goal) has
+8,999,751 bytes and used 121,017,052 of 200,000,000 work units. The
+book through [ZaxRecursive](meta/invert-zax-recursive.goal) has
+9,044,661 bytes and used 121,364,119 units. Both streams at each
+stage extend the preceding derivations and required conclusions byte
+for byte. The book driver regenerated both inputs with the same
+compiled readers. Rebuilding the standalone checker from the pinned
+seed reproduced its C source. That build also accepted both books.
+
+The ordinary, separate and sanitizer builds checked each full book
+and the 45 logic and framing cases. The following groups overlap.
+Each original input passed before mutation. A changed input had
+to exit with status 1 and name the expected declaration. The tests
+include changes to the depth, cache column, returned handle, heap
+order, fresh call, child arguments and the root typing judgments.
+
+| Stage and group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Sort inputs, type pointer liveness | 73 | 7 | 51 |
+| Operand reads | 35 | 3 | 23 |
+| Head reduction | 93 | 6 | 52 |
+| Type store and cache hit | 75 | 4 | 32 |
+| SORT and LOCAL | 41 | 2 | 23 |
+| Sort and body | 67 | 5 | 32 |
+| PI and LAM tails | 57 | 2 | 28 |
+| Synthesis induction | 133 | 2 | 33 |
+| Binder sites | 6 | 2 | 35 |
+| Dispatch | 24 | 1 | 20 |
+| Physical heap result | 667 | 1 | 18 |
+| Recursive synthesis | 1,122 | 1 | 15 |
+| Definitions with fixed proofs and claims | 1,122 | 36 | 34 |
+| Replacement guards, depth | 23 | 1 | 6 |
+| LET and beta | 27 | 2 | 17 |
+| Head callbacks | 48 | 1 | 11 |
+| Strong head result | 587 | 1 | 8 |
+| Recursive synthesis | 1,129 | 1 | 8 |
+| Definitions with fixed proofs and claims | 48 | 1 | 6 |
+
+On each full input all three builds refused reversed membership
+at its last claim. The separate build also rejected exchanged
+root budgets there, reversed membership at the preceding claim,
+and all changes to definitions. In the second stage changing the
+head memo read from offset five to six must fail at `ZaxHead`.
+The test spells out the successor of `FxFive` so it remains
+well-formed in the shorter group.
+
+| Book | Last claim, byte | Preceding claim, byte | Definition changes |
+| --- | ---: | ---: | ---: |
+| `ZawRecursive` | 8,999,749 | 8,973,912 | 34 across 13 definitions |
+| `ZaxRecursive` | 9,044,659 | 9,035,659 | 6 across 3 definitions |
+
+These runs cover the 452 additions. The earlier refusal counts
+are cumulative across the stages.
+
+#### Checking the exit history
+
+The [book through ZayRecursive](meta/invert-zay-recursive.goal)
+has 9,142,082 bytes. Instrumented replay used 121,960,914 of the
+200,000,000 work units. The book driver reproduced both streams,
+including byte-identical prefixes through `ZaxRecursive`. Removing
+only the exit history premise and renaming the preceding theorem
+reproduces the new required conclusion. The independently built
+checker and the checker rebuilt from the pinned seed accepted the
+same input as the ordinary and sanitizer builds.
+
+The ordinary, separate and sanitizer builds checked the 45 logic
+and framing cases and the following 126 changes. The groups overlap.
+Each group passed before mutation. Each changed input had to fail
+with status 1 at the expected declaration.
+
+| Group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Descriptor length | 7 | 1 | 5 |
+| Sentinel, tag range and decoding | 113 | 5 | 18 |
+| Head write | 21 | 1 | 8 |
+| Memo and binder steps | 88 | 6 | 24 |
+| Head history | 92 | 2 | 10 |
+| PI and LAM tails | 50 | 2 | 18 |
+| Synthesis history | 130 | 2 | 16 |
+| Physical history | 699 | 1 | 10 |
+| Recursive synthesis | 1,157 | 1 | 8 |
+| Definitions with fixed proofs and claims | 176 | 11 | 9 |
+
+All three builds rejected reversed membership at `ZayRecursive`
+(byte 9,142,080) on the full book. The separate build also rejected
+swapped root budgets, reversed membership at `ZaxRecursive`
+(byte 9,123,042) and all nine changes to the four new definitions.
+
+#### Checking constructor trees and primitive sequences
+
+The two books preserve every earlier derivation and required conclusion
+byte for byte in their respective streams. Both the driver and independent
+assembly produced the same framed bytes. The work limit stayed at
+200,000,000 units.
+
+| Last claim | Input bytes | Work used | New theorems | New definitions |
+| --- | ---: | ---: | ---: | ---: |
+| [ZazRecursive](meta/invert-zaz-recursive.goal) | 9,245,670 | 122,523,753 | 31 | 8 |
+| [ZbaFirst](meta/invert-zba-first.goal) | 9,293,991 | 122,951,583 | 9 | 2 |
+
+The ordinary, separately compiled and sanitizer builds checked each
+full book. A standalone checker rebuilt from the pinned seed agreed.
+The first three builds also checked 45 logic and framing cases and
+the following changes to accepted groups of derivations and claims.
+The groups share dependencies. Each refusal had to return status 1
+and identify the expected declaration.
+
+| Group | Theorems | Required conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Initial bucket cells | 27 | 1 | 8 |
+| Tag width | 25 | 1 | 8 |
+| Logical calls | 293 | 1 | 10 |
+| Transport between heaps | 4 | 1 | 12 |
+| Fresh counter | 354 | 1 | 12 |
+| Copy, update and search | 8 | 4 | 12 |
+| Insertion history | 12 | 4 | 12 |
+| Search and insertion steps | 15 | 4 | 21 |
+| Tag classes | 34 | 3 | 16 |
+| Constructor guards | 36 | 2 | 16 |
+| Parser state | 12 | 2 | 12 |
+| Parser induction | 40 | 1 | 12 |
+| Parse constructors | 2 | 2 | 14 |
+| Entry history | 548 | 1 | 12 |
+| Counter and free-variable bound | 16 | 1 | 8 |
+| Physical read | 61 | 1 | 10 |
+| Typing and membership | 1,197 | 1 | 11 |
+| Parser definitions | 51 | 12 | 35 |
+| Parsing from an existing history | 42 | 1 | 16 |
+| One primitive type | 10 | 1 | 12 |
+| Sequence induction | 23 | 3 | 15 |
+| Primitive index | 17 | 1 | 9 |
+| Rule count | 3 | 1 | 4 |
+| Startup | 705 | 1 | 9 |
+| Following parse | 737 | 1 | 11 |
+| Sequence and telescope definitions | 24 | 4 | 13 |
+
+All three builds rejected reversed membership at `ZazRecursive`
+on both full books. On the first book, the separate checker
+also rejected reversed membership at `ZayRecursive`, swapped
+root budgets and all 35 definition changes. On the second, it
+rejected an off-by-one rule lookup, swapped parser budgets and
+all 13 definition changes. The regression checks for the production
+kernels reported above are from the preceding stage. The Makoto
+sources and native inputs matched that snapshot.
+
+#### Earlier checks on the term table and scratch storage
+
 At 3,631,622 bytes the former 65,537-bucket term table exhausted the
 200,000,000-unit replay budget at `IcDecoded`. Each collision costs
 a probe. With 524,287 buckets the same input consumed 58,645,406
@@ -1126,9 +2122,34 @@ and verifies every derivation.
 The separate [dependent tests](../../examples/learn-reciprocity/kernel-test.sh)
 accepted the closed identity twice in one request section and rejected
 68 invalid certificates. The plain-mode tests accepted a theorem with
-no requests and an interleaved stream with three checks. They rejected
-six invalid streams, including a forward reference and an alias of a
-sealed handle registered as a definition.
+no requests, an interleaved stream with three checks and nine binder
+definitions followed by an identity proof and check. They rejected
+fifteen invalid streams, including a forward reference, an alias of a
+sealed handle registered as a definition, eight incorrect product
+levels and a lambda returning the proposition in place of its proof.
+Each incorrect level had to report the expected inferred sort.
+The ordinary and sanitizer builds repeated the plain tests with
+`ReducedDomain`, `LetBody`, `LocalBeta` and `ReducedLambda`.
+Each example below also ran in isolation, followed by the identity
+theorem and its check. The unmodified kernel accepted all five.
+To distinguish the branches, four temporary copies of
+[kernel.mkt](kernel.mkt) refused one additional case apiece.
+The first three refused a non-SORT input to `sort_of` at just the
+named call site. The last refused a non-SORT input when offset five
+was already nonzero. Each refusal had to name the tested definition.
+
+| Definition | PI body | PI domain | LAM domain | Populated head memo |
+| --- | --- | --- | --- | --- |
+| `ReducedBody` | Refused | Accepted | Accepted | Accepted |
+| `ReducedDomain` | Refused | Refused | Accepted | Refused |
+| `LetBody` | Refused | Accepted | Accepted | Accepted |
+| `LocalBeta` | Refused | Accepted | Accepted | Accepted |
+| `ReducedLambda` | Refused | Refused | Refused | Refused |
+
+These results distinguish executed branches. They do not supply
+the history or typing premises of the theorems. The temporary
+changes are excluded from the staged HOL counts.
+
 Both builds accepted a valid theorem padded to exactly 33,554,432 bytes
 and rejected it with one extra space. The entry tests also checked
 missing input, a closed input descriptor, six invalid first arguments
@@ -1213,8 +2234,10 @@ non-successor APP alternative in `head` through the node call,
 the two spine lookups, the member and product tests, the recursion
 guard and the memo store. It emits six operands for
 [VzCode](meta/invert-v-code.goal). The projection takes the first
-non-APP exit in each spine lookup. The nested PI alternative in
-`synth` remains opaque.
+non-APP exit in each spine lookup. In `synth`, [synth_pi](headread.mkt)
+checks the nested PI alternative through the returned node handle.
+The [product proof](#recursive-synthesis-of-dependent-products)
+still requires a successful projected run.
 The `equal` mode follows the `equal` wrapper into `compare`. It
 checks the option constructors and returns, the short-circuit
 guards before the speculative loop, and both calls to `head`
@@ -3162,6 +4185,1251 @@ on the logical heap, using the remaining budget. The two reads use
 the exit descriptors, so a relocation during the call is allowed.
 The theorem gives no guarantee that an arbitrary offset is readable.
 
+### Recursive replacement across heaps
+
+[ZyMemory](meta/invert-zy-reads.goal) proves equal lengths and
+agreement on bounded reads using each heap's own descriptor.
+[ZyGuard](meta/invert-zy-nodes.goal) restores the relation after
+a guarded node call. The heaps may differ outside the live frame.
+
+[ZyWalk](meta/invert-zy-walk.proof) shares the binary descent between
+the two replacement modes. Only a binary row supplies the extra bound
+for the second child. Its handle comes from the original row, while
+the recursive call starts on the first child's returned heap and
+budget. The depth stays fixed for APP and advances for the other
+binary constructors. [ZyFinish](meta/invert-zy-finish.goal) then
+handles reuse or reconstruction at the second child's exit.
+[ZyInduct](meta/invert-zy-induct.proof) lifts this reasoning to the
+whole successful call tree.
+
+* [Opening](meta/invert-zy-step.proof) checks the loose count and
+  returns the argument on a matching bound variable. The
+  [wrapper](meta/invert-zy-wrapper.proof) replays the two checked
+  reads in `open_body` before the call.
+* [Closing](meta/invert-zy-closing.proof) compares the maximum free
+  identifier in the subtree with the argument's identifier. A matching handle
+  [uses the same depth word](meta/invert-zy-make.goal) for the BOUND
+  constructor. [ZyTail](meta/invert-zy-tail.goal) builds the PI from
+  the domain and closed body type on the heap left by closing.
+
+[ZyStart](meta/invert-zy-start.proof) supplies a logical input from
+the physical history. [ZyOpen](meta/invert-zy-open.goal) and
+[ZyLambda](meta/invert-zy-lambda.goal) obtain a logical output,
+preserve the returned handle and remaining budget, and transport
+successful checked field reads after the call.
+
+[ZaaSound](meta/invert-zaa-sound.goal) starts after inference of the
+body type. [ZaaCarry](meta/invert-zaa-carry.proof) applies `LzSound`
+to the logical tail. [ZaaObserve](meta/invert-zaa-observe.proof)
+transports reachability, inference, declarative typing and semantic
+membership back to the observed views. The domain comes from the
+entry heap and the result from the return heap. The tree decoder
+factors through the view. The loose count needs its own bound and
+zero observation because closing reads a different field.
+
+The body `u` is supplied. For each matching logical closing and PI
+call the body family must justify typing under each local value and
+agreement with the decoded codomain after closing. The domain judgment,
+logical layout and constructor laws, live frame, allocator and model
+assumptions are also premises.
+
+### Unique names for closing
+
+`ZaaSound` assumes unique local names on every logical history.
+`ZkReach` allows counter updates and constructor calls as separate
+events. Its rules alone would allow two LOCAL requests at one counter
+with different type handles. Interning a triple would distinguish
+these requests even though their serials agree.
+
+[ZabHistory](meta/invert-zab-trace.proof) proves uniqueness and a
+serial bound by induction on a separate trace of views and counters.
+Initially the counter is zero and there are no visible locals. An
+ordinary step can drop locals or preserve their handles and serials.
+A step that advances the counter can also introduce one handle at the
+successor serial. [ZabNext and ZabIssue](meta/invert-zab-fresh.goal)
+exclude collisions with earlier serials.
+
+[ZabSound](meta/invert-zab-sound.goal) requires this trace for the
+observed entry view and counter. It transfers uniqueness to the paired
+logical input using view locality. [ZabKeep](meta/invert-zab-keep.proof)
+uses a constructor premise that newly visible syntax has the requested
+tag. Given the LOCAL tag and serial representation and tag separation,
+a non-LOCAL call can only preserve or drop existing locals.
+[ZabLink](meta/invert-zab-link.proof) retains uniqueness, and the
+[constructor proofs](meta/invert-zab-construct.proof) use the stronger
+link for BOUND, binary nodes and PI. [ZabNames](meta/invert-zab-names.goal)
+therefore supplies the handle comparison law on the heaps needed
+for closing.
+
+### From physical operations to the local counter trace
+
+[ZacReach](meta/invert-zac-history.proof) starts at the initialized
+heap. Its steps are guarded memo writes, successful non-LOCAL nodes
+and successful calls of `fresh`. A fresh call includes the checked
+increment, the slot reload and the node invocation. In particular a
+standalone node cannot introduce another LOCAL with the same serial.
+[ZacReached](meta/invert-zac-reach.proof) maps this history into
+`ZkReach`, retaining the intermediate counter write.
+
+[ZacInitial](meta/invert-zac-initial.proof) uses the initialized
+sentinel and zero counter. [ZacExtend](meta/invert-zac-extend.proof)
+separates a bucket hit from insertion. On insertion the live domain
+can grow by only the returned handle. [ZacColumns](meta/invert-zac-columns.proof)
+reads its tag and first field using the output descriptor.
+[ZacGuard](meta/invert-zac-guard.proof) obtains these properties
+for the guarded constructor. This argument permits duplicate keys
+and does not need an assumption of perfect interning.
+
+[ZacFresh](meta/invert-zac-fresh.proof) uses the actual reload and
+the checked successor bound to identify the serial of any newly
+visible variable. The trace can advance even when the call creates
+no visible local. [ZacPlain](meta/invert-zac-plain.proof) rules out
+new locals at other constructors by the tag. [ZacEdit](meta/invert-zac-edit.proof)
+recovers the common live domain and the old keys after a memo write.
+[ZacLogical](meta/invert-zac-logical.proof) combines these steps with
+the projected node executions and initialization.
+
+[ZacSim](meta/invert-zac-physical-fresh.proof) transfers the counter
+prefix to a paired logical heap and resumes the node at its exit.
+[ZacPhysical](meta/invert-zac-physical.proof) transports the trace
+across the pair in both directions, using the view and the counter
+slot in the live frame. [ZacSound](meta/invert-zac-sound.goal) now
+supplies the trace, reachability and constructor tag premise to
+`ZabSound` for the closing and PI calls.
+
+### Lambda synthesis through the type cache
+
+[ZadSound](meta/invert-zad-sound.goal) starts on a live syntax row
+at the binder dispatch of a cache miss. Write `S` for this heap and
+`E` for the heap returned by the final store. The theorem proves
+machine inference, independent typing and semantic membership for
+`d (view S) root` at `d (view E) w`. It also gives memory reachability
+and the guarded operation history at `E`.
+
+[ZadArm](meta/invert-zad-route.proof) projects the successful LAM
+path of [synth](kernel.mkt). The two tests on the immutable tag
+are grouped at entry. The PI continuation is excluded. The generated
+code reader [synth_binder](headread.mkt) checks the original order,
+including the PI test after body inference. [ZadSequence](meta/invert-zad-route.goal)
+exposes the intermediate heaps, budgets and handles. Both recursive
+calls check addition of one to the caller's depth. [ZadSortRead](meta/invert-zad-sort.proof)
+recovers the tag and first field from the heap returned by head reduction.
+
+[ZadTrace](meta/invert-zad-trace.proof) takes preservation of the
+history by recursive synthesis and head reduction as induction
+hypotheses. It derives the other steps. [ZadOpening](meta/invert-zad-opening.proof)
+and [ZadClosing](meta/invert-zad-closing.proof) induct over the
+replacement trees. A LOCAL is a leaf and a closing hit makes a BOUND.
+Thus neither traversal can issue a new LOCAL outside `fresh`.
+The history used for the closing call follows from the history at
+entry to the arm.
+
+[ZadFields](meta/invert-zad-fields.proof) recovers the LAM key and
+both live operands from the paired heaps. [ZadRow](meta/invert-zad-row.proof)
+identifies the original lambda using the domain read after recursive
+inference and the body read at entry. [ZadEnd](meta/invert-zad-end.proof)
+retains the memory path and live product handle through closing and
+PI construction. [ZadWrites](meta/invert-zad-writes.proof) transports
+the column-six edit to the physical heap. [ZadReturned](meta/invert-zad-result.proof)
+uses the derived inference to justify that edit. [ZadFinish](meta/invert-zad-finish.proof)
+transports the result through the store and back to the original term.
+
+`ZadSound` takes the prefix path, `ZaaInput`, the local quotation and
+the valuation-specific agreement of `LzBody` as hypotheses. The next
+theorem supplies these facts.
+
+### From the opened body to a type independent of the fresh local
+
+[ZaeSound](meta/invert-zae-sound.goal) proves the same judgments about
+the original term and the returned type. Its recursive premises end
+at the heap `F` returned by inference on the opened body. In particular,
+they do not mention the result of closing or PI construction.
+
+1. [ZaeKids](meta/invert-zae-kids.proof) recovers both syntax handles.
+   [ZaeBefore](meta/invert-zae-before.proof) follows history through the
+   recursive calls. [ZaeSort](meta/invert-zae-sort.proof) reads the
+   sort on the heap returned by head reduction, keeping the domain
+   at the original heap.
+2. [ZaeFresh](meta/invert-zae-fresh.proof) obtains the new local at
+   the successor of the counter after the sort check. The logical
+   LOCAL construction law can be supplied by
+   [ZaeIssue](meta/invert-zae-issue.proof) given its permitted trace
+   and representation premises. [ZaeBound](meta/invert-zae-bound.proof)
+   and [ZaeOlder](meta/invert-zae-older.proof) bound every local in the
+   original body by the old counter. Row metadata then places the
+   maximum free identifier strictly below the new serial.
+3. [ZaeOpen](meta/invert-zae-open.proof) verifies substitution and the
+   loose index bound. [ZaeLink](meta/invert-zae-link.proof) returns
+   the path to the physical heaps. [ZaeInput](meta/invert-zae-input.proof)
+   transports the domain facts to `F`.
+4. [ZaeClose](meta/invert-zae-close.proof) uses uniqueness from the
+   history at `F`. [ZaeFamily](meta/invert-zae-move.proof) transports
+   the recursive typing family to the heaps used by the logical proof.
+   [ZaeAcross](meta/invert-zae-across.proof) then proves that each
+   chosen valuation gives the same closed type as the original decoder.
+
+This branch still assumes a closed domain, domain inference and head
+reduction, the body path, a visible body type with zero loose indices,
+and [MzFamily](meta/invert-m-family.proof). For each value of the
+local, that family must supply a decoder, an environment agreeing away
+from the serial and a derivation under the local typing hypothesis.
+The entry history, recursive preservation, frame, representation,
+constructor and model laws remain explicit. Production execution must
+still supply these premises and the successful branch projection.
+
+### Typing a body under a fresh local
+
+[ZafSound](meta/invert-zaf-sound.goal) concerns a successful projected
+LAM call with a zero type memo. The conclusion relates the original
+root in `S` to the returned handle in `E`. It includes the final
+history, reachability, rule-based inference, independent typing,
+semantic membership, the inference path and a live syntax row for
+the result. These are conditional on the model, representation,
+entry history, recursive call and projection premises in the goal.
+
+1. [ZafMiss](meta/invert-zaf-run.proof) passes the budget after the
+   debit and the three fields read on the miss to the arm. The two
+   recursive calls also start with the guard and memo probe.
+   [ZafDomain](meta/invert-zaf-domain.proof) uses the domain call's
+   loose-count test to derive closedness in the entry heap. A zero
+   loose count permits free locals.
+2. [ZafTyped](meta/invert-zaf-across.proof) quantifies over values
+   and quotations of just the opened term and its inferred type. The
+   typing rules may use the hypothesis that the selected value has
+   the domain type. [ZafHere and ZafApart](meta/invert-zaf-env.proof)
+   construct the updated environment using pairing, separation and
+   union under `VTheory`. [ZafRequote](meta/invert-zaf-requote.proof)
+   constructs new quotations by induction on existing ones.
+   [ZafAcross](meta/invert-zaf-across.proof) uses agreement off the
+   serial to open in the updated environment and close back into
+   the original one. [ZafViews](meta/invert-zaf-views.proof) moves
+   the judgments across the paired heaps. This removes the need
+   to supply a new decoder on all heaps for every value.
+3. [ZafChild](meta/invert-zaf-child.proof) applies the recursive
+   premise at the actual return. [ZafReturn](meta/invert-zaf-return.proof)
+   distinguishes a typed hit from an arm that produces a visible,
+   typed result before the final write. On a miss,
+   [ZafExit](meta/invert-zaf-exit.proof) uses the successful tail
+   guards to recover the zero loose count.
+   [ZafFinish](meta/invert-zaf-finish.proof) carries the lambda
+   judgment across the PI result's memo write.
+
+[ZafLocal and ZafOld](meta/invert-zaf-local.proof) derive the scoped
+judgment for the fresh variable and for older, independently typed
+rows. [ZafLet](meta/invert-zaf-let.proof) and
+[ZafApp](meta/invert-zaf-app.proof) compose such judgments. Application
+still needs the head and comparison judgments under the hypothesis.
+
+#### A first write and a repeated read
+
+[ZafCache](meta/invert-zaf-cache.proof) requires every readable type
+pointer to have a visible target with zero loose count. It also
+relates the two trees by a supplied predicate. For a fresh local,
+[ZafFor](meta/invert-zaf-expose.proof) requires the typing part only
+when the source tree is that local. A memo for an earlier binder
+can therefore survive without justifying a new use of its hypothesis.
+[ZafLift](meta/invert-zaf-lift.proof) handles the stronger case where
+all previous cached pairs are independently typed and predate the
+serial.
+
+[ZagSound](meta/invert-zag-sound.goal) takes two successive successful
+calls at one root. The first uses the LOCAL/SEALED arm with a tree
+identified as the fresh variable. The second can have any arm.
+
+* [ZafBefore](meta/invert-zaf-before.proof) bounds local occurrences
+  by the free maximum. Given that every cached source predates this
+  serial, [ZafCold](meta/invert-zaf-cold.proof) initializes the
+  restricted invariant. [ZagEmpty](meta/invert-zag-empty.proof)
+  rules out a nonzero first read. Such a word would give a pointer
+  whose source both predates and names the fresh serial.
+* [ZafLeafRun](meta/invert-zaf-leaf.proof) handles both paths at a
+  local. [ZafLookup](meta/invert-zaf-lookup.proof) reads a cached
+  judgment through the paired frame. On the miss,
+  [ZafScope](meta/invert-zaf-scope.proof) checks the loose field
+  before the store. [ZafWrite](meta/invert-zaf-write.proof) applies
+  the single-store representation law and preserves the invariant.
+* [ZagRepeat](meta/invert-zag-repeat.proof) reads the written value
+  at the same address. Its nonzero value forces the second hit. The
+  return is the original second operand, and every predicate of the
+  heap survives the hit. The budget is separate from the heap.
+  [ZagKeep](meta/invert-zag-keep.proof) separately proves preservation
+  of the restricted invariant on a write to an older source. The
+  two-call theorem has no intervening write.
+
+The two-call proof assumes the paired frames and read laws, stable
+trees, a valid domain declaration older than the local, the cached
+source bound, the store law and an unchanged memo address. It
+establishes typing under the local hypothesis.
+
+#### Preserving the local hypothesis in memory
+
+[ZahBasis](meta/invert-zah-hit.proof) restricts the interpretations
+of the machine rules to those typing the selected value at the
+domain type. [ZahWeaken](meta/invert-zah-weaken.proof) transports
+new type, head and positive comparison entries along an implication.
+This lets [ZahStep](meta/invert-zah-step.proof) and
+[ZahEnter](meta/invert-zah-enter.proof) replay a base history in the
+restricted interpretation with the same decoder. This implication
+goes from base reachability to reachability under a hypothesis.
+
+[ZahSound](meta/invert-zah-sound.goal) assumes reachability under
+the hypothesis at entry, the two quotations at the chosen valuation,
+the post-store decoder law, a paired frame at the second call and
+the premises of `ZagSound`. It derives a path through both calls,
+final reachability, a concrete type pointer to the returned handle
+and a derivation of that handle's type judgment at the final heap.
+
+* [ZahEdit](meta/invert-zah-edit.proof) identifies the edit from the
+  guarded miss. [ZahStore](meta/invert-zah-store.proof) admits a
+  type entry using the local derivation in the heap before the write.
+  It never appeals to the entry being added.
+* [ZahTrack](meta/invert-zah-track.proof) derives the memory path
+  and preserves the root's immutable syntax key. The nonzero second
+  read yields a type pointer by [ZahPoint](meta/invert-zah-point.proof).
+  [ZahHit](meta/invert-zah-hit.proof) eliminates that pointer with the
+  same rule interpretation and local hypothesis. The hit preserves
+  the heap, so these facts hold at the final return.
+
+The `MmPath D KNil d` premises of `ZafNew` still require preservation of
+the base memory invariant. With base reachability, a new memo for
+the variable would then give unconditional typing by `MmTypeHit`.
+The hypothesis for a fresh variable cannot in general be discharged
+that way. The scoped path in `ZahSound` cannot simply be supplied
+as the base path in `ZafCases`.
+
+#### Type memos under nested binders
+
+[ZaiUnder](meta/invert-zai-base.proof) types a term under a condition
+on the inference relation. Pushing a variable adds the judgment that
+its value has the domain type. [ZaiLam](meta/invert-zai-lam.proof)
+discharges that one judgment in the lambda rule. At a fixed decoder,
+[ZaiStack](meta/invert-zai-stack.goal) transports a history through
+a push, specializes a covered result for a store, and recovers
+typing from a later pointer under the extended hypothesis.
+
+To handle a return to the outer scope, use [ZaiValid](meta/invert-zai-world.proof)
+as the predicate on each type memo in `ZafCache`. A table assigns a
+domain tree to each local serial. A world supplies a valuation and
+evidence for every allowed serial. Its domain uses only earlier
+allowed locals and the variable has that domain type under the
+current hypotheses. In every such world covering the source tree,
+the memo must also cover its result and give typing for every
+quotation of the pair. An out-of-scope source may remain in the
+cache without giving an unconditional judgment.
+
+* [ZaiExtend](meta/invert-zai-extend.proof) retains earlier declarations,
+  changes the valuation at the fresh serial and adds the domain.
+  [ZaiReturn](meta/invert-zai-return.proof) transports coverage through
+  opening and closing. It derives coverage of the closed result in
+  the original scope. This step needs no inhabitant of the domain.
+* [ZaiLambda](meta/invert-zai-lambda.proof) uses the same table for
+  both recursive judgments. [ZaiIdentity](meta/invert-zai-identity.goal)
+  specializes it to the identity on a domain `B`, deriving the body
+  judgment and returning `Π (_ : B), B` from the domain hypotheses.
+* [ZaiLocalRun](meta/invert-zai-localrun.goal) covers a memo hit or
+  a guarded store given local syntax and the matching table entry.
+  It does not type arbitrary sealed constants on the shared arm.
+  [ZaiBinder](meta/invert-zai-binder.proof) handles a hit directly.
+  On a miss it follows the projected LAM sequence.
+  [ZaiPull](meta/invert-zai-pull.proof) uses each recursive call's
+  input tree at entry and its returned tree and loose count at exit.
+  The proof joins the heap prefixes, checks the typing rule and
+  [carries the invariant through the store](meta/invert-zai-saved.proof).
+* [ZaiSound](meta/invert-zai-sound.goal) applies the result in the
+  empty world. Zero loose bound indices alone would allow free
+  locals. The source must have **no local occurrences**. Given that
+  fact, the input and output quotations and the model assumptions,
+  [ZaiRoot](meta/invert-zai-root.proof) derives `MrInf`, `KxHas` and
+  membership in the denotation of the returned type.
+
+The `cases` premise of `ZaiSound` supplies the domain and opened body
+results, the contextual sort reduction, the intermediate heap
+and cache facts, and [the syntax and quotation witnesses](meta/invert-zai-fields.proof).
+These include agreement between the table entry at the incremented
+serial and the actual domain. The theorem also needs the initial cache,
+frame, read, store and syntax stability laws. It does not assume
+`MmPath` for the body. No theorem here derives these execution
+premises from an accepted file.
+
+#### Recovering local domains from the heap
+
+In [kernel.mkt](kernel.mkt), `fresh` increments the counter and calls
+`node` with a tag, the new serial and the domain handle. For a local at
+handle `a`, the serial is at `a+1` and the domain handle is at `a+2`.
+The proof derives a single table of domain trees for all the nested
+calls leading to the terminal heap.
+
+1. [ZajReach](meta/invert-zaj-reach.proof) obtains the counter trace and
+   the guard on a physical heap from its `ZacReach` history.
+   [ZajTrace](meta/invert-zaj-trace.proof) starts with a constant
+   sentinel function. [ZajIssue](meta/invert-zaj-issue.proof) updates
+   it at the new serial. Every earlier local has a strictly smaller
+   serial, so its handle is unchanged. This argument needs no choice
+   principle. It makes no claim about the contents of unused slots.
+2. [ZajTable](meta/invert-zaj-table.proof) reads the right pointer
+   of each indexed row and quotes its target in the terminal heap.
+   [ZajAt](meta/invert-zaj-at.proof) transports the result to two
+   prefixes. The local can be seen in one heap and the domain in
+   another, even before allocation of the local.
+3. [ZajBuckets](meta/invert-zaj-buckets.proof) derives bucket liveness
+   for reached logical heaps. [ZajRow](meta/invert-zaj-fresh.proof)
+   recovers the exact key on both a bucket hit and an insertion.
+   [ZajPermit](meta/invert-zaj-permit.proof) specializes this result
+   to a guarded LOCAL call. [ZajLift](meta/invert-zaj-lift.proof)
+   transfers it to the physical call. [ZajDomain](meta/invert-zaj-domain.proof)
+   then identifies the table entry at the incremented serial with
+   the caller's domain tree.
+4. On a LOCAL miss, [ZajTagged](meta/invert-zaj-physical.proof)
+   reads the serial and domain at the paired vector address.
+   [ZajLocal](meta/invert-zaj-local.proof) uses them for the store.
+   [ZajBinder](meta/invert-zaj-binder.proof) follows the LAM miss past
+   the second recursive result, closing, PI creation and the store.
+   Its terminal heap may be later than the return of this particular
+   lambda. [ZajWrites](meta/invert-zaj-writes.proof) proves the edit at
+   offset six from the bounded write and the two heap views without
+   using an unconditional typing judgment for the stored row.
+5. The declaration checks offset four of the value and its type.
+   [ZajGate](meta/invert-zaj-gate.proof) transfers this zero read for
+   one root. A maximum of zero could still allow serial zero.
+   [ZajNoLocal](meta/invert-zaj-empty.proof) proves positivity of all
+   local occurrences from the trace and syntax layout. The combination
+   proves empty coverage. [ZajRun](meta/invert-zaj-run.proof) uses this
+   fact at entry and constructs the domain table at exit.
+
+[ZajSound](meta/invert-zaj-sound.goal) yields inference, declarative
+typing and semantic membership given the projected call and its
+premises. It still needs histories at entry and exit, the observed
+zero at offset four, the arena and quotation laws, both quotations
+and the foundational model. For each table agreeing with the exit
+rows, `children` requires the incoming type cache and
+[ZajCases](meta/invert-zaj-binder.proof). On a miss these include both
+recursive results, contextual sort reduction, intermediate heap
+prefixes and cache preservation, and [the remaining syntax facts](meta/invert-zaj-fields.proof).
+[ZajSort](meta/invert-zaj-sort.proof) discharges the reduction for
+a quoted sort atom. General head reduction remains open.
+
+### Recursive synthesis of sorts, locals and lambdas
+
+[ZakRecursive](meta/invert-zak-recursive.goal) starts from a
+successful call to a projection of `synth` in
+[kernel.mkt](kernel.mkt). Its conclusion combines `MrInf`,
+declarative typing under every `KxRules` relation and membership
+of the denotation in the returned type at every empty environment.
+The theorem keeps the model, signature, both quotations and
+representation assumptions explicit.
+
+1. [ZakLayer](meta/invert-zak-layer.proof) tests SORT, then LOCAL,
+   then takes the guarded LAM path. Every recursive call re-enters
+   the depth, budget, loose-count and memo checks. [ZakGuard](meta/invert-zak-guard.proof)
+   and [ZakLam](meta/invert-zak-lam.proof) prove that adding recursive
+   successes preserves the existing runs at the same heaps, handles
+   and budgets. This proves monotonicity. [ZakFixed](meta/invert-zak-fixed.proof)
+   intersects the relations closed under one step. The two directions
+   of the fixed point equation are theorems. [ZakProject](meta/invert-zak-project.proof)
+   uses unfolding and [ZakSplit](meta/invert-zak-switch.proof) to
+   obtain the actual branch on a miss. A hit needs no branch.
+2. [ZakEmpty](meta/invert-zak-empty.proof) rules out readable type
+   pointers in the sentinel row. [ZakParse and ZakStart](meta/invert-zak-start.proof)
+   propagate that result through the supplied `FxOnly` allocation
+   trace. A `ZakPrep` history consists of memory edits that may clear
+   a type slot and may change other caches. Each nonzero type pointer
+   at the end was already present at the start. [ZakCarry](meta/invert-zak-carry.proof)
+   transports the source and target along the preserved rows.
+3. [ZakStep](meta/invert-zak-step.proof) uses [reverse induction](meta/invert-zak-induct.proof)
+   on numerical depth. [ZakDepth](meta/invert-zak-memo.proof)
+   extracts the inclusive bound of 2,048 from a successful guard.
+   This justifies invoking the induction hypothesis at the successor
+   depth. The hypothesis covers the exact child runs, including their
+   debited budgets. A hit uses the entry cache. On a miss,
+   [ZakLocal](meta/invert-zak-local.proof) uses the terminal domain
+   table. [ZakRaised](meta/invert-zak-raise.proof) recovers the strict
+   bound of 128, successor allocation and subsequent store. Given the
+   [level encoding](meta/invert-zak-code.proof) and two quoted atoms,
+   [ZakUniverse](meta/invert-zak-universe.proof) derives sort ascent.
+4. [ZakBinder](meta/invert-zak-binder.proof) applies the induction
+   hypothesis to the domain and opened body. [ZakFork](meta/invert-zak-fork.proof)
+   derives heap growth before asking for an entry cache. It uses the
+   final store to connect both child exits to the terminal table,
+   then threads the cache from the domain to the body and through
+   closing. Neither child has access to the parent's later type
+   write. [ZakRun](meta/invert-zak-run.proof) takes the final heap
+   itself as the terminal heap. [ZakSound](meta/invert-zak-sound.proof)
+   supplies the memory and history lemmas for the physical arena.
+
+**Remaining assumptions.** The caller supplies a mark on executions
+and proves it for the root. [ZakData](meta/invert-zak-project.proof)
+requires representation facts for each successful marked miss.
+The LOCAL target must be visible. [ZakRead](meta/invert-zak-universe.proof)
+requires the SORT allocation history and its correspondence to two
+quoted universe levels. [ZakLinks](meta/invert-zak-binder.proof)
+requires both child marks, intermediate heap facts, edit histories,
+a domain type already quoted as a sort atom, and [the binder syntax,
+opening and closing witnesses](meta/invert-zaj-fields.proof).
+These premises contain no child typing judgments. Deriving them,
+the parser trace, the two physical histories and the root guard from
+one successful execution remains open. The projection omits the other
+miss branches, including SEALED, PI and APP. This theorem does not
+establish either full acceptance path or joint replay.
+
+### Recursive synthesis of dependent products
+
+[ZalRecursive](meta/invert-zal-recursive.goal) extends the projection
+to SORT, LOCAL, PI and LAM in any nesting order. For a successful
+marked call with the stated hypotheses, the conclusion gives
+`MrInf D KNil x0 t0`, typing in every relation closed under
+`KxRules D`, and membership of the interpretation of `x0` in that of
+`t0` at every environment equal to the empty environment. The root
+term and result must both have the supplied quotations.
+
+1. [ZalLayer](meta/invert-zal-layer.proof) uses one least fixed point
+   for both binder branches. Its monotonicity proof transports the two
+   child calls through the guard, retaining their heaps and budgets.
+   [ZalCases](meta/invert-zal-layer.goal) unfolds a successful miss.
+   [ZalStep](meta/invert-zal-step.proof) deals with hits and depth
+   induction separately, so [ZalDispatch](meta/invert-zal-dispatch.proof)
+   only has to handle the four miss branches.
+2. [ZalSequence](meta/invert-zal-arm.goal) exposes the successful PI
+   path in order. Infer the domain and read its sort level `u`. Create
+   a local, open the body and infer that opened term. Read the second
+   sort level `v`, allocate the result and save its handle. Both
+   recursive calls have successor depth. The projection groups the two
+   tests on the immutable tag at entry. [The generated-code reader](headread.mkt)
+   checks the actual second tag test after inferring the body. It
+   follows the second `sort_of`, both comparisons and branches, the
+   `node(SORT, w, 0)` call and the assignment to `out`. Recognizing
+   this code leaves its execution correspondence to be proved.
+3. [ZalChoice](meta/invert-zal-choice.goal) derives the level selection
+   and the node call for the **same word**. The test chooses `u` when
+   `v != 0 && u > v` and `v` otherwise. [ZalHigh and ZalLow](meta/invert-zal-level.proof)
+   transport this comparison to universe cuts using a `ZakCode` for
+   each word. They use the natural number assumptions and [UvFree](meta/levels.proof),
+   which separates zero from successors and makes successor injective.
+   The resulting `MlSelect` and the bounded second level give
+   [MlLevel](meta/locals.proof), including the zero codomain case.
+4. [ZalFamily](meta/invert-zal-family.proof) opens the body for each
+   local value in the extended context. [ZalForm](meta/invert-zal-form.proof)
+   applies the small product rule, and [ZalQuote](meta/invert-zal-quote.proof)
+   transports the returned sort atom to the current valuation.
+   [ZalProduct](meta/invert-zal-product.goal) combines them into a
+   cache entry valid under every world covering the product.
+   [ZalBinder](meta/invert-zal-binder.proof) derives both recursive
+   results, threads the cache and proves the postcondition of the
+   final write. [ZalRun](meta/invert-zal-run.proof) recovers the
+   empty-context judgment. [ZalSound](meta/invert-zal-sound.proof)
+   supplies the physical memory and history lemmas.
+
+**Remaining assumptions.** [ZalData](meta/invert-zal-dispatch.proof)
+requires the representation facts at each marked miss, including
+child marks, the intermediate edits, local and syntax rows, level
+codes and quotations. In particular, [ZalSyntax](meta/invert-zal-fields.proof)
+requires both inferred types to be quoted sort atoms. The executable
+accepts a type whose head reduces to a sort as well. The next section
+derives [ZaiSort](meta/invert-zai-domain.proof) from a reduction trace
+under every relevant valuation, including the extended context.
+For example, the [kernel test](../../examples/learn-reciprocity/kernel-test.sh)
+accepts `(def ReducedBody Prop (Pi P ((fn X Type X) Prop) P))`. The
+opened body is a local whose type is an application. Its head reduces
+to `Prop`. This example falls outside the sort-atom premise.
+
+The arena and parser hypotheses, entry and exit histories,
+root guard, model and signature assumptions of the preceding theorem
+also remain explicit. A concrete layout must justify syntax for both
+children of a binary node. Mere liveness can include the sentinel.
+The other synthesis branches, comparison, both full acceptance paths
+and joint replay remain open.
+
+### Contextual head reduction in binders
+
+[ZamRecursive](meta/invert-zam-recursive.goal) uses the same recursive
+synthesis program as `ZalRecursive`. It allows the inferred types of a
+product's domain and opened body and a lambda's domain to be expressions
+that reduce to sorts. Under the hypotheses below it derives inference
+in the empty context, typing for every interpretation satisfying
+`KxRules` and membership of the term in its type in the model.
+
+1. [ZamSortRead](meta/invert-zam-view.proof) inverts a successful
+   projected `sort_of`. It recovers the call to `head` at depth zero,
+   the returned handle, its SORT tag and the level read from its row
+   in the exit heap. [ZamEvidence](meta/invert-zam-sort.proof)
+   requires a quoted sort atom there and a finite reduction trace
+   for this particular input, output, budget and pair of heaps.
+2. [ZamReduce](meta/invert-zam-reduce.proof) uses induction on this
+   trace. Its [invariant](meta/invert-zam-open.proof) quantifies
+   over contexts, valuations and sets of available locals compatible
+   with the domain table. Given a covered and quoted input, it derives
+   a covered and quoted result and the head judgment in that same
+   context. This permits a sort read under the newly introduced local.
+3. [ZamAdvance](meta/invert-zam-layer.proof) handles identical syntax,
+   a beta step, a let expansion, rebuilding an application after
+   reducing its function, and memo reuse. On a beta miss,
+   [ZamCollect](meta/invert-zam-collect.proof) inverts the projected
+   application path to obtain the function call, LAM tag, body opening,
+   resumed call and write to offset five. [ZamResume](meta/invert-zam-resume.proof)
+   recovers the opening and continuation for a let. The representation
+   witnesses for [beta](meta/invert-zam-cold.proof) and
+   [let](meta/invert-zam-let.proof) are indexed by these operations.
+   A hit requires a nonzero memo read and a subtrace on the same handles
+   with matching syntax. The head judgment uses these syntax
+   equalities. A trace alone does not imply that the heap was
+   unchanged or that the budget was charged. The next section
+   checks the reads and derives the subtrace from a history of calls.
+4. [ZamOpen](meta/invert-zam-open.proof) transports opening to the
+   current valuation. [ZamArgument](meta/invert-zam-arg.proof) derives
+   argument typing for a sort with its successor level or a local
+   with its domain in the table. [ZamBetaTree](meta/invert-zam-beta.proof)
+   combines the two recursive judgments with opening and argument
+   typing. [ZamReadAtom](meta/invert-zam-view.proof) identifies the
+   result by uniqueness of quotation, yielding the required
+   [contextual sort judgment](meta/invert-zam-sort.proof).
+5. [ZamBinder](meta/invert-zam-binder.proof) uses both sort reads in
+   the product rule. [ZamFields](meta/invert-zam-fields.proof)
+   retains quotations of the original inferred types.
+   [ZamLambda](meta/invert-zam-lambda.proof) uses the domain read in
+   the lambda rule. [ZamDispatch](meta/invert-zam-dispatch.proof)
+   links both to the previous induction over SORT, LOCAL, PI and LAM.
+
+For the inner application in `ReducedBody`,
+[ZamReduced](meta/invert-zam-reduced.goal) derives the head judgment
+for `((fn X Type X) Prop)` in any context.
+[ZamIdentity](meta/invert-zam-identity.goal) proves the corresponding
+judgment on the syntax tree at any finite level, given the constructor
+tags and quotations of the two atoms at consecutive levels. Checking
+the entire declaration also requires application synthesis.
+
+**Remaining assumptions.** [ZamData](meta/invert-zam-dispatch.proof)
+supplies the facts at marked calls for every table satisfying
+`ZajDomains` in the terminal view. In particular the evidence above
+must still be constructed from executed head calls, including the
+opening, syntax preservation, rebuilding and cache history. General
+beta arguments and other head computations such as recursors remain
+open. The hypotheses on the arena, parser, marks, declaration guard,
+entry and exit histories, root quotations, foundations, hierarchy and
+constants remain explicit. No end-to-end result follows yet for either
+input format or their joint replay.
+
+### Head-cache history
+
+[ZanSort](meta/invert-zan-sort.goal) derives the contextual head
+judgment at the level read by a successful `sort_of` when the input
+has a nonzero head memo. Its required conclusion spells out the
+projected guard, the two reads and the judgment for every compatible
+context, valuation and interpretation of the inference rules.
+It requires no reduction trace for the current call.
+
+1. [ZanBoot](meta/invert-zan-boot.proof) uses the initialization of
+   the data vector. The only live row is the sentinel and its cleared
+   key cannot be syntax. No readable head pointer exists.
+2. [ZanLog](meta/invert-zan-history.proof) indexes a finite sequence
+   of edits by its ending heap and a relation on recorded calls.
+   It starts with the empty relation. An edit that cannot publish a
+   nonzero head result leaves the relation alone. A head store
+   extends it with a call ending in that edit's exit heap. The event
+   includes the two handles, the depth, both heaps and both budgets.
+   [ZanPost](meta/invert-zan-post.proof) proves that the new entry is
+   available and all previous calls remain recorded.
+3. [ZanHistory](meta/invert-zan-history.goal) proves by induction
+   that every readable nonzero head pointer has a producer in this
+   relation. [ZanEdit](meta/invert-zan-edit.proof) distinguishes an
+   inherited pointer from a new write by applying `McSetPointer`
+   to the head field. [ZanMove](meta/invert-zan-move.proof) and
+   [ZanCarry](meta/invert-zan-carry.proof) transport both syntax
+   trees and the liveness of the returned handle across the edit.
+4. [ZanRead](meta/invert-zan-read.proof) inverts the projected
+   guard and memo reads. The miss continuation is arbitrary because
+   the nonzero test rules it out. [ZanPointer](meta/invert-zan-pointer.proof)
+   identifies the word at offset five in the current allocation.
+   [ZanLookup](meta/invert-zan-lookup.proof) recovers the recorded
+   producer and the return observation on the unmodified heap.
+5. [ZanHit](meta/invert-zan-hit.goal) uses the producer's original
+   depth, heaps and budgets. [ZanGrow](meta/invert-zan-grow.proof)
+   builds the new trace using the current call's own depth and budgets.
+   The atom decoding hypothesis applies only to syntax handles with
+   the observed SORT tag and payload. [ZanEvidence](meta/invert-zan-evidence.proof)
+   supplies `ZamEvidence` in this case. [ZanSort](meta/invert-zan-sort.proof)
+   specializes the frame to the entry heap and applies `ZamSort`.
+
+**What the log assumes.** Each recorded store requires its matching
+projected call and a trace for that producer. The log also requires
+the input and result handles to denote syntax, the input view to
+be a prefix of the output view and the corresponding edit facts.
+The record identifies a producer within the supplied history. It
+does not establish that an arbitrary production run has such a
+history, that the producer started at a particular point in that
+run or that the call was the most recent possible writer.
+In particular, `ZanLog` relates the producer's entry `A` to the
+exit `E` by a prefix. It does not connect `A` to the heap `H`
+immediately before the store. `ZanHead` leaves the miss continuation
+arbitrary. The following result supplies the missing store and
+execution links for a restricted miss continuation.
+
+### Cache history from projected execution
+
+[ZapSound](meta/invert-zap-sound.goal) proves that a successful projected
+`sort_of` reduces its input to the sort at the returned level in every
+compatible context. Its second conclusion extends the sequence of
+completed calls to the exit heap. The caller can use that sequence
+for a later read. [ZapRead](meta/invert-zap-read.goal) also works
+before the next call. For a seen handle with a bounded, nonzero
+offset-five field, it recovers a completed producer with the same
+input and output handles. The producer has its own entry and exit
+heaps and budgets. Its reduction holds for the trees at those heaps,
+and both trees agree with the current readings.
+
+The proof distinguishes two histories. [ZapPath](meta/invert-zap-path.proof)
+contains completed, marked calls and intervening edits that cannot
+publish nonzero head results. Each call starts at the preceding heap.
+Budgets are local to each call. [ZanLog](meta/invert-zan-history.proof)
+records individual edits and the calls that published results, including
+recursive calls. [ZapHistory](meta/invert-zap-path.goal) constructs
+the second history from the first using the following argument.
+
+1. [ZaoCases](meta/invert-zao-cases.goal) checks the depth, budget and
+   loose-variable guards, the memo probe and the field loads on a miss.
+   The command covers a hit, a direct return for tags other than LET
+   and APP, a LET, or an APP whose function reduces to a lambda.
+   [ZaoInduct](meta/invert-zao-induct.proof) uses the intersection of
+   the call tree and the postcondition. Each child supplies both the
+   actual projected call and the induction hypothesis.
+2. [ZaoWarm](meta/invert-zao-warm.proof) reads a producer from the
+   incoming log and transports its contextual reduction across the two
+   syntax equalities. The hit leaves the log unchanged. A direct miss
+   uses reflexivity and stores the original handle.
+3. [ZaoBinding](meta/invert-zao-binding.proof) opens the second field
+   with the first. [ZaoApplication](meta/invert-zao-application.proof)
+   first evaluates the function. It reads the lambda body from the
+   returned heap, opens it with the argument and passes the updated
+   history to the next recursive call. Both branches use
+   [ZaoResume](meta/invert-zao-resume.proof) to carry the log through
+   opening and recover the child's history.
+4. [ZaoPublish](meta/invert-zao-publish.proof) takes the final pointer
+   and size from the heap returned by the child. It relates the
+   caller's entry to the heap just before the store, then transports
+   the result across that store. The new entry records the exact
+   completed call and its proved reduction. The proof uses
+   [ZaoEdit](meta/invert-zao-edit.proof) for the physical write and
+   [ZaoRecord](meta/invert-zao-record.proof) for the history extension.
+5. [ZaoFrame](meta/invert-zao-frame.goal) derives the read and write
+   contracts and the cache invariant from the boot and arena hypotheses.
+   [ZaoSound](meta/invert-zao-sound.goal) handles a start after quiet
+   edits. [ZapSort](meta/invert-zap-sort.proof) permits earlier calls.
+   Both use the observed SORT tag and payload at the returned handle.
+
+**Remaining assumptions.** The path is a finite sequence of projected
+operations. Deriving it from actual parsing and synthesis remains open.
+[ZaoData](meta/invert-zao-run.proof) requires marks for the recursive
+calls, syntax shapes, the opening traversal and quiet edits at the
+corresponding heaps. The argument evidence covers sorts and locals.
+The physical layout, write preservation, stable interpretation,
+boot, atom decoding and entry mark remain premises. The result gives
+a matching producer without asserting uniqueness or recency.
+The next result supplies this path for the covered synthesis branches.
+
+### Head history during recursive synthesis
+
+[ZaqRecursive](meta/invert-zaq-recursive.goal) considers a parsed heap
+`S`, a projected synthesis call on `root` and its returned handle `w`
+in heap `E`. The syntax trees quoted at these two points are `x0` and
+`t0`. Under the stated premises the result gives inference, typing
+under the independent rules and membership of the denotation of `x0`
+in that of `t0` in the empty environment. The last two claims are
+expanded in the required conclusion. The proof uses the same
+`VTheory`, hierarchy and interpretation of constants as
+[ZalSound](meta/invert-zal-sound.goal).
+
+The two caches interact. A recursive call to synthesize a domain can
+write a head pointer that a later `sort_of` reads. Assuming an empty
+cache at each read would discard this case. The proof builds the
+[sequence of prior calls](meta/invert-zap-path.proof) during synthesis.
+
+1. [ZaqParse](meta/invert-zaq-parse.proof) transports any readable
+   head pointer in the parsed heap back through the projected insertions.
+   New rows have blank head fields. [ZaqStart](meta/invert-zaq-start.proof)
+   excludes such a pointer at boot, so [ZaqIndex](meta/invert-zaq-index.proof)
+   can start an empty log at `S`. [ZaqRoot](meta/invert-zaq-root.proof)
+   starts the synthesis induction there.
+2. [ZaqStep](meta/invert-zaq-step.proof) proves preservation of the
+   path by depth induction. A type-cache hit leaves the heap unchanged.
+   On a miss [ZaqTravel and ZaqCombine](meta/invert-zaq-combine.proof)
+   obtain the path at each child's exit before using the typing
+   induction hypothesis. [ZaqPromote](meta/invert-zaq-promote.proof)
+   supplies the child's entry path and natural depth.
+3. [ZaqReads](meta/invert-zaq-reads.proof) uses the path and the
+   [local facts at the read](meta/invert-zaq-site.proof) to prove
+   both a contextual sort judgment and the extended path. In
+   [ZaqEnter](meta/invert-zaq-enter.proof) this starts at the heap
+   returned by synthesis of the domain. Allocation of the fresh
+   local and opening the body preserve the head history by the
+   assumed quiet edits. The body starts with that history.
+4. [ZaqBinder](meta/invert-zaq-binder.proof) repeats the read after
+   body synthesis for a PI. [ZaqLambda](meta/invert-zaq-lambda.proof)
+   carries the path through closing and PI construction for a LAM.
+   [ZaqStore](meta/invert-zaq-store.proof) shows that saving a type
+   at offset six preserves the history for offset five. This also
+   covers [SORT](meta/invert-zaq-raise.proof) and
+   [LOCAL](meta/invert-zaq-local.proof).
+5. [ZaqDispatch](meta/invert-zaq-dispatch.proof) uses the same
+   local-domain table from the final heap for both binder cases.
+   The [top-level proof](meta/invert-zaq-recursive.proof) fixes the
+   recursive head and opening operations and applies `ZalSound`.
+   It requires neither a path at each sort read nor a contextual
+   reduction trace for each inferred type.
+
+**Remaining assumptions.** The parser trace `FxOnly`, both
+`ZacReach` histories, the declaration guard and the projected call
+are premises. [ZaqData](meta/invert-zaq-dispatch.proof) still requires
+branch-specific field and syntax facts, marks, level codes and edits
+that leave head pointers alone. At each sort read the proof needs
+a safe heap, a visible input, a marked call and decoding of SORT
+atoms in the returned heap. [ZaoData](meta/invert-zao-run.proof)
+requires the corresponding facts for recursive head calls and
+opening. The heap layout, address separation, stable decoding,
+quotations and universe assumptions are explicit. These implications
+do not yet derive the premises from successful execution on either
+input format or joint replay. Other synthesis and head branches,
+general beta arguments and comparison remain open.
+
+### Constructor edits on the physical heap
+
+[ZarRecursive](meta/invert-zar-recursive.goal) gives inference,
+typing under the independent rules, and membership in the model for
+the same projected synthesis branches as `ZaqRecursive`. The
+[proof](meta/invert-zar-recursive.proof) uses the physical reachability
+predicate `lo` for both caches. It removes the choice of a separate
+head heap predicate and the additional inclusion, stability, frame
+and write premises for that predicate.
+
+A node lookup may leave the array unchanged. A miss may allocate
+a larger buffer and move all the old rows. In both cases the proof
+needs the fields at the *returned* addresses. It proceeds as follows.
+
+1. [ZarFrame](meta/invert-zar-frame.proof) identifies the allocation
+   descriptor by scanning the bucket heads. It transfers the array
+   range from the matching logical buffer through the copy of the
+   initialized cells. [ZarApart](meta/invert-zar-apart.proof) transfers
+   separation from the counter and buckets. The descriptor stays
+   fixed on a bounded store, so `ZkRooms` supplies the physical
+   head-store rule. [ZarSlot](meta/invert-zar-slot.proof) transfers
+   preservation of the decoded view on a checked increment.
+2. [ZarGuard](meta/invert-zar-guard.proof) proves `McEdit` with
+   `McNone` on a guarded constructor call. A hit uses reflexivity.
+   On insertion the proof uses the two zero fields and the decoding
+   of a zero flag. [ZarPermit](meta/invert-zar-permit.proof) supplies
+   the bucket tables and calls. [ZarLift](meta/invert-zar-lift.proof)
+   transports the result through the simulation at both endpoints.
+   This is a claim about the decoded caches. Physical writes to the
+   array and the bucket head are allowed.
+3. [ZarTrail](meta/invert-zar-trail.proof) composes these edits.
+   A [single history](meta/invert-zar-move.proof) gives the preparation
+   condition for the type cache and the quiet edits required for the
+   head cache. [ZarFresh](meta/invert-zar-fresh.proof) includes the
+   increment and the actual reload of the serial number.
+   [ZarWalk](meta/invert-zar-tags.proof) applies the constructor law
+   to every tag. [ZarReplace, ZarOpen and ZarClose](meta/invert-zar-travel.proof)
+   cover replacement, guarded opening and closing followed by PI
+   construction. [ZarHead](meta/invert-zar-head.proof) uses the actual
+   replacement calls in LET and beta reduction.
+4. [ZarReads](meta/invert-zar-reads.proof) pairs the sort judgment
+   with a path and a proof that its final heap is reachable.
+   [ZarSafe](meta/invert-zar-safe.proof) derives this last fact from
+   the publication log. [ZarBinder](meta/invert-zar-binder.proof)
+   and [ZarLambda](meta/invert-zar-lambda.proof) recover the guard at
+   the opened body and at the final constructor. The PI case follows
+   the selected SORT branch. The lambda case uses the closing
+   traversal. [ZarDispatch](meta/invert-zar-dispatch.proof) also
+   handles the successor allocation for SORT. The guarded
+   [type save](meta/invert-zar-save.proof) completes the path.
+
+**What remains conditional.** The hypotheses still include the
+logical heap frame, separation and counter law, locality, the
+allocation schedule and boot, both endpoint histories, the parser
+trace, offset-four guard and quotations. [ZarFields](meta/invert-zar-dispatch.proof)
+still requires the branch data, including the type-cache preparation
+spanning each domain sort read and fresh call, and the preparation
+spanning the PI body sort read and allocation. [ZarData](meta/invert-zar-head.proof)
+requires the syntax, opening and marked child facts for the covered
+head reductions. Deriving all these facts from one successful execution
+on the original bytes remains open for each profile and joint replay.
+
+### Type cache preservation during sort reads
+
+[ZasRecursive](meta/invert-zas-recursive.goal) proves the same
+inference, typing and membership conclusion using
+[ZasFields](meta/invert-zas-dispatch.proof). The domain sort read
+followed by fresh allocation and the PI body sort read followed by
+SORT allocation no longer take `ZakPrep` as a premise. This means
+that neither interval can install a new nonzero type answer. A
+preparation history may still clear a slot.
+
+[ZasReach](meta/invert-zas-reach.proof) uses the physical history
+to show that a readable head pointer targets a live row. This includes
+the bounded raw type store and the counter reload. It makes no claim
+about the type of the target. [ZasRun](meta/invert-zas-run.proof)
+uses this fact at a hit. On a miss, a [bounded head write](meta/invert-zas-write.proof)
+updates offset five and preserves preparation for offset six. The
+[LET](meta/invert-zas-binding.proof) and [beta](meta/invert-zas-application.proof)
+cases compose the recursive calls with the actual opening. A prefix
+carries the caller's row to the final write.
+
+[ZasSort](meta/invert-zas-sort.proof) applies this result to the
+returned head handle. [ZasDomain](meta/invert-zas-domain.proof)
+joins it with the [counter and constructor](meta/invert-zas-fresh.proof).
+[ZasBinder](meta/invert-zas-binder.proof) follows the selected SORT
+constructor after the body read. The proof still requires marked
+calls, the decoded sort sites and branch syntax, both endpoint
+histories, the other heap and parser premises of `ZarRecursive`,
+and the root quotations. It covers the same projected branches.
+
+### Syntax of returned rows
+
+[ZatRecursive](meta/invert-zat-recursive.goal) derives the row
+premises for the value stored by the SORT, PI and LAM branches.
+[ZatGuard](meta/invert-zat-guard.proof) obtains the matching key in
+two ways. On a hit it follows the bucket links to the matching handle.
+On insertion it reads the row at the allocated address. In both cases
+the key supplied to the guarded call is syntax, so the returned row is
+live and its key is syntax. [ZatPermit](meta/invert-zat-permit.proof)
+constructs the table and operation evidence on the logical heap.
+[ZatLift](meta/invert-zat-lift.proof) transports the result to the
+physical heap using the exit pairing.
+
+* [ZatRaise](meta/invert-zat-raise.proof) also derives the exit guard
+  and type-cache preparation for the successor SORT.
+* [ZatBinder](meta/invert-zat-binder.proof) uses both decoded sort
+  sites for the two child guards and follows the selected SORT call.
+* [ZatLambda](meta/invert-zat-lambda.proof) uses the domain site and
+  inverts closing to obtain the PI call that returned the type.
+
+The [branch facts](meta/invert-zat-dispatch.proof) still require
+visibility of the original binder at the save. The returned row and
+the binder are different proof obligations. The LAM case still
+requires the body exit guard. The site guards, syntax and traversal
+data, histories, layout and root quotations still have to follow
+from production execution. The independent checker verifies the
+conditional implication under the stated model assumptions.
+
+### Binder visibility through recursive calls
+
+[ZauRecursive](meta/invert-zau-recursive.goal) derives the visibility
+of the original PI or LAM row when synthesis saves its result.
+The input and output judgments are those of `ZatRecursive`. Compare
+the data used for [PI](meta/invert-zau-product.proof) and
+[LAM](meta/invert-zau-lambda.proof) with their previous versions.
+Both omit `KzSeen view H root`. In particular, this proof needs
+the original row to be live at entry only.
+
+[ZauGrow](meta/invert-zau-grow.proof) proves `McPrefix` by induction
+on the remaining depth allowed by the synthesis guard. A prefix
+keeps every live input row live with the same key. It allows array
+relocation and updates to memo fields. A cache hit preserves the
+heap. On a miss the charge gives the branch budget. The induction
+hypothesis is available for calls at the successor depth.
+[ZauStep](meta/invert-zau-step.proof) follows the branch with this
+budget. For SORT and LOCAL it uses the [successful store](meta/invert-zau-leaves.proof).
+For PI and LAM it carries the prefix through the domain call, sort
+read, fresh allocation, opening and body call. The final sort
+selection or closing traversal extends it to the heap before the
+write. [ZauFinish](meta/invert-zau-body.proof) then obtains the
+binder's key and extends the prefix through the write.
+
+[ZauDispatch](meta/invert-zau-dispatch.proof) supplies the facts
+for the earlier typing argument. It pairs the entry depth proof
+with the original mark and derives natural depths for the children.
+The heap induction uses neither the typing conclusion nor a premise
+asserting that a stored type is correct. The remaining inputs include
+the LAM body exit guard, operand visibility, the marked branch and
+opening data, sort decoding, layout, boot and parser facts, endpoint
+histories and root quotations. The conclusion remains conditional on
+the foundational and model assumptions in the goal.
+
+### Operand visibility and the lambda exit guard
+
+[ZavRecursive](meta/invert-zav-recursive.goal) keeps the inference,
+declarative typing and membership judgments of `ZauRecursive`.
+The new [branch data](meta/invert-zav-step.proof) omit the LOCAL
+callback altogether. Compare [PI](meta/invert-zav-product.proof)
+and [LAM](meta/invert-zav-lambda.proof) with their predecessors.
+Neither supplies `KzSeen view S x` or `KzSeen view N z`. LAM also
+omits `lo F`, the guard on the heap after body synthesis.
+
+**Reading a binder.** A successful [cache miss](meta/invert-zav-bounds.proof)
+gives bounds for the tag and two operands on the same heap. The
+logical layout belongs to a witness heap `G` with `hi G`. A physical
+heap `S` satisfying `lo S` need not itself satisfy `hi S`.
+[ZavFetch](meta/invert-zav-fetch.proof) uses `ZyMemory` to compare
+the three initialized cells. The view agreement moves the parent
+to `G`. The copied tag and [binary layout](meta/invert-zav-kids.proof)
+give both children there. The proof moves their liveness and syntax
+back to `S` and uses the copied fields to identify the actual
+operands. A case split on the APP tag selects the shift required
+by the layout without a new assumption about tag separation.
+
+**Opening the body.** [ZavBody](meta/invert-zav-body.proof) applies
+the successor-depth hypothesis to the domain call. Its heap prefix
+and the sort and fresh steps keep the body visible. The fresh node
+call supplies the local handle. [ZavOpen](meta/invert-zav-open.proof)
+then follows the opening traversal. A matching bound variable returns
+the local. On a binary step, the proof transports the second child
+and the local through the first call, and follows the second call
+from that heap. Reuse preserves the original row. Reconstruction
+uses the constructor's returned row. Thus the opened body is visible
+before the induction hypothesis is used on its synthesis.
+
+**Closing the inferred type.** The final PI call in the lambda tail
+supplies its exit guard. [ZavBack and ZavExit](meta/invert-zav-exit.proof)
+transport it backward through the constructor history. An empty
+path keeps the heap unchanged. Every actual edit has an entry guard,
+which suffices for the preceding path.
+
+**Reading a LOCAL.** [ZavRight](meta/invert-zav-local.proof) uses
+the represented row, the LOCAL key shape and arena closure to prove
+that the second field is live. The sentinel is live too.
+[ZavAll](meta/invert-zav-all.proof) derives the disjunction of zero
+or syntax from the logical history. `ZavClassify` transfers it to the
+physical heap. `ZavLocal` uses the nonzero check on the successful
+type store to exclude the sentinel.
+
+The proof still needs the logical layout, frame, boot and allocation
+facts. The branch data still supply child marks, sort sites, level
+codes and syntax. The remaining premises include the parser trace,
+both endpoint histories, head and opening data, input and output
+quotations and the foundational and model assumptions.
+
+### Deriving the sort inputs from synthesis
+
+[ZawRecursive](meta/invert-zaw-recursive.goal) replaces `ZaqSite`
+with [ZawSite](meta/invert-zaw-dispatch.proof). On a PI or LAM miss
+the old site supplied the guard on the heap after domain synthesis
+and visibility of the domain type there. PI also needed these facts
+after body synthesis. Both now follow from the calls themselves.
+The new site still supplies a mark on each depth-zero head call
+and the atom decoding law on its exit heap.
+
+[ZawPhysical](meta/invert-zaw-physical.goal) states a separate heap
+theorem. At every natural depth, a successful projected synthesis
+on a visible root in a guarded heap returns a visible handle in
+a guarded heap and preserves the original rows under `McPrefix`.
+The statement expands this conclusion. It assumes the represented
+arena, scan and word laws, initialization, descriptor separation,
+counter behavior, key shape and logical layout. It uses no call marks,
+endpoint histories, typing judgments or semantic model. In particular
+`lo E` here is the guard `ZkReach`. It does not imply that every LOCAL
+was made by a complete fresh call, as required by `ZacReach`.
+
+**Cache hits.** [ZawReach](meta/invert-zaw-reach.proof) establishes
+[liveness of type pointers](meta/invert-zaw-live.proof) by induction
+on guarded changes. [ZawObserve](meta/invert-zaw-hit.proof) combines
+the read at offset six with liveness and the nonzero test to exclude
+the sentinel. This proves visibility. Establishing the type judgment
+of the cached entry still uses the earlier cache argument.
+
+**Sort calls.** [ZawHeadRun](meta/invert-zaw-head.proof) handles
+the projected head reductions by induction, including LET and
+the supported APP beta route. The two [operand reads](meta/invert-zaw-operands.proof)
+come from the represented row. After a replacement the proof uses
+the returned handle to resume reduction. [ZawReadSort](meta/invert-zaw-read.proof)
+projects the depth-zero call and composes its heap prefix with the
+one from synthesis. This step requires no level interpretation.
+
+**Synthesis misses.** [ZawRun](meta/invert-zaw-run.proof) separates
+the cache hit from the four projected miss cases. The [SORT and
+LOCAL leaves](meta/invert-zaw-leaves.proof) and both [binder
+tails](meta/invert-zaw-tails.proof) use [ZawSave](meta/invert-zaw-save.proof)
+to identify the returned value with the stored handle and carry its
+visibility across the write. [ZawAlong](meta/invert-zaw-body.proof)
+uses the induction hypothesis first on the domain. The sort, fresh
+and opening operations carry the body into the next heap. The same
+hypothesis then applies to the opened body at the successor depth.
+[PI](meta/invert-zaw-product.proof) and [LAM](meta/invert-zaw-lambda.proof)
+combine the derived guards and visible operands with the remaining
+site facts. [ZawDispatch](meta/invert-zaw-dispatch.proof) supplies
+the earlier theorem with both reconstructed sites.
+
+The recursive typing result retains the original parser, history,
+mark, syntax, level, quotation and foundational premises. Its call
+relation covers SORT, LOCAL, PI and LAM misses and the projected
+cache hits. A production success has yet to supply that relation
+and its premises for every accepted route.
+
+### Deriving the replacement guards
+
+[ZaxRecursive](meta/invert-zax-recursive.goal) replaces `ZarData` by
+[ZaxData](meta/invert-zax-head.proof) and preserves the other premises
+and all three conclusions of `ZawRecursive`. The LET and APP callbacks
+no longer supply the heap guard and visible result of replacement.
+The APP callback also drops visibility of the function operand.
+
+[ZaxPhysical](meta/invert-zax-physical.goal) exposes a stronger result
+of the head induction. It gives the visibility of the returned syntax
+as well as the guard and preservation facts. [ZaxDepth](meta/invert-zax-depth.proof)
+uses the charge witness already supplied at a cold head call. The depth
+is at most the natural head limit. Induction along that inequality and
+predecessor closure give a natural depth and hence a natural successor
+for the recursive function call.
+
+For [LET](meta/invert-zax-let.proof), the original guarded row gives
+both operands. The opening induction gives a path and a visible result.
+Transporting the initial guard along the path gives the replacement
+exit guard. For [beta](meta/invert-zax-beta.proof), the recursive head
+call first produces a lambda. Read its body in the returned heap and
+transport the original argument there along the preserved prefix.
+Opening now has two visible operands in the same heap.
+[ZaxHead](meta/invert-zax-head.proof) supplies these facts to the earlier
+head theorem. The APP case uses the function operand before applying
+the recursive head guarantee to its call.
+
+The tag interpretations, syntactic decomposition, argument and opening
+judgments and recursive marks remain explicit. Visibility by itself
+cannot establish the quotation of an opened term or the type of the
+argument. The guarded node relation also still requires well-formed
+inputs and row ordering.
+
+### Deriving the exit history
+
+[ZayRecursive](meta/invert-zay-recursive.goal) keeps the three
+conclusions of `ZaxRecursive` and removes one input, the `ZacReach`
+history of the exit heap. [ZayHistory](meta/invert-zay-history.goal)
+spells out the stronger intermediate conclusion. Every heap predicate
+that holds at initialization and is closed under guarded memo writes,
+non-LOCAL nodes and complete fresh calls holds at the returned heap.
+The proof requires the entry history, a successful projected call,
+the quotation map and the logical layout. It uses no call marks,
+root `BqQuote` judgments or interpretation of the constants.
+It does not identify a unique execution trace.
+
+**Distinguishing the tags.** A word bound for decoding the tags
+must be proved. [ZayNonzero and ZayRoom](meta/invert-zay-range.proof)
+use parser preservation of the initialized sentinel. Its blank key
+cannot represent the visible root. The row containing the root
+therefore follows the sentinel. With eight words per row this provides
+a range covering tag eleven. [ZaySeparate](meta/invert-zay-tags.proof)
+uses that range to distinguish LOCAL from SORT, BOUND and each
+binary tag. This rules out introducing a LOCAL as an ordinary node
+during opening, closing or construction of the returned type.
+
+**Writes and head calls.** [ZayLength](meta/invert-zay-length.proof)
+transfers the vector length from the paired descriptor and bounds it
+by the capacity, allocation limit and word maximum.
+[ZayWrite](meta/invert-zay-write.proof) uses this bound and the
+offset-five read to construct an allowed head store. The closure
+property quantifies over heaps. Its store witness uses equal zero
+budgets on the two sides of the write, which leaves the budget
+unchanged. The enclosing call retains its own budgets.
+[ZayHead](meta/invert-zay-head.proof) follows the guarded head
+reduction. The replacement steps use the induction on opening.
+The recursive function call, replacement and resumed head call
+each preserve the predicate before the final cache write.
+
+**Synthesis.** [ZayRun](meta/invert-zay-run.proof) proves preservation
+by induction on the remaining depth. A [cache hit](meta/invert-zay-leaves.proof)
+returns the input heap. On a miss the proof handles SORT and LOCAL
+directly. For [both binders](meta/invert-zay-body.proof) it applies
+the induction hypothesis first to domain synthesis and then to
+the opened body. Between them the sort read preserves the predicate,
+the entire fresh operation gives one history step, and opening
+uses only non-LOCAL nodes. [The PI and LAM tails](meta/invert-zay-tails.proof)
+follow the selected sort constructor or the closing traversal and
+product constructor respectively. The [type store](meta/invert-zay-common.proof)
+uses the preserved root and the visible value before the write.
+
+**Remaining input history.** `FxOnly` follows the abstract arena and
+bucket array through parser insertions. Its step supplies an older
+key and a row and bucket update. It does not record a guarded physical
+node call for every insertion or rule out an arbitrary LOCAL tag by
+itself. A parse tree can supply more information than this log.
+
+### Deriving the entry history from constructor calls
+
+[ZazRecursive](meta/invert-zaz-recursive.goal) proves the same
+`MrInf`, declarative typing and semantic membership conclusions as
+`ZayRecursive`. It derives four of the earlier premises together.
+
+| Fact at the input to synthesis | Where it comes from |
+| --- | --- |
+| `ZacReach` from initialization | Every constructor in the parse tree has a non-LOCAL tag and meets the physical call guard. |
+| A live syntax row for the root | The hit or insertion returns a row carrying the requested key. |
+| `FxOnly` from the same initial heap | Observing the same constructors gives the insertion and bucket history. |
+| Zero in field four of the root | The counter remains zero, bounds all local identifiers and agrees with the free-variable representation. |
+
+[ZazParse](meta/invert-zaz-tree.proof) projects the calls made by
+`kernel.mkt::atom` and `parse` onto the arena and its budget. Its
+two rules use the physical constructor directly. The
+[atom rule](meta/invert-zaz-build.goal) allows SORT, BOUND, NAT,
+LIT, SUCC, REC and PRIM, with a scalar first field and zero second
+field. The binary rule parses the left child, then the right child,
+then calls PI, LAM, APP or LET with the resulting handles. The
+output heap and remaining budget of each call feed the next one.
+The parse finishes at the exact heap, budget and root used by synthesis.
+The projection forgets tokens, name resolution and scalar validation.
+It covers trees built by these constructors, excluding global lookups.
+
+The proof assumes [ZazKeys](meta/invert-zaz-guards.proof), the
+syntax and dependency projections for each class of keys, and at least
+13 buckets. The production constant is 2,097,169. [ZazWidth](meta/invert-zaz-width.goal)
+uses the initialized bucket length and capacity to bound the largest tag.
+[ZazLeaf and ZazFork](meta/invert-zaz-tags.goal) separate the tags
+by decoding their words. [ZazRun](meta/invert-zaz-tree.goal) carries
+the left child's liveness through the right parse using the preserved
+heap prefix. The two live children and the sentinel supply every
+dependency of the parent. A guard on the result of the parse would
+be insufficient to recover those intermediate guards.
+
+**Bucket history.** [ZazObserved](meta/invert-zaz-observed.goal)
+finds the actual in-range bucket and search or insertion for each
+guarded logical node. [ZazLift](meta/invert-zaz-lift.goal) transports
+a log through the paired heaps using equality of the views and
+pointwise agreement on live bucket cells. Before any insertion the
+log can end at the original table. A hit in this case would need
+a [nonzero head](meta/invert-zaz-copy.goal) in a
+[zero bucket](meta/invert-zaz-empty.goal). After an insertion the
+log can end at any table agreeing on the live interval.
+[ZazAppend](meta/invert-zaz-step.goal) transfers the collision link,
+the store and all other bounded cells. This argument needs no
+equality between the table functions outside that interval.
+
+**Free variables.** [ZazSlot](meta/invert-zaz-slot.goal) proves
+that a physical constructor preserves the fresh counter.
+[ZazEntry](meta/invert-zaz-entry.goal) puts the zero counter together
+with both histories and the visible root. [ZazGate](meta/invert-zaz-gate.goal)
+uses the resulting local trace and the paired heap to bound every
+occurring identifier. [ZazClear](meta/invert-zaz-clear.goal) uses
+the row representation to prove the zero read, which is transported
+back to the physical allocation. This use of the zero counter is
+specific to a tree starting immediately after initialization.
+
+### Primitive sequences and the next parse
+
+The production entry point runs eleven calls to `telescope` before
+ordinary declarations. Each one can change the memo columns and
+advance the fresh counter. [ZbaTraverse](meta/invert-zba-traverse.goal)
+works from an existing allocation history with no counter reset.
+[ZbaTelescopeStep](meta/invert-zba-telescope.goal) follows a parse,
+synthesis at depth zero and `sort_of`. It preserves the handle of
+the parsed type through both later calls. This is the handle that
+`telescope` appends to `a.rules`.
+
+[ZbaSequenceRun](meta/invert-zba-sequence.goal) proves by induction
+that all earlier handles stay visible, including after reallocation.
+At length `j`, the next parsed type is recorded at `rules j`.
+[ZbaStartup](meta/invert-zba-startup.goal) supplies the step proof
+for the physical projection and allows a further parse at the final
+heap and budget. [ZbaFirst](meta/invert-zba-first.goal) derives the
+history, heap guard, local trace at the resulting counter and root
+visibility for that next parse. For any positive PRIM payload at most
+the sequence length, [ZbaLookup](meta/invert-zba-lookup.goal)
+supplies the in-range predecessor index and visibility of its rule.
+The length is natural by [ZbaCount](meta/invert-zba-count.goal).
+
+**Scope.** The sequence theorem quantifies over any length, including
+eleven. It assumes the projected calls. The second fixed telescope
+already contains `(P x)` and `(Sub A P)`. The current synthesis
+projection lacks the APP and PRIM miss branches needed there. The
+separate proofs about the literal types and registration vector have
+yet to supply these same physical calls and rule writes. After a
+nonempty sequence, visibility and a local trace alone do not imply
+that the next root has no free locals or that the cache contains no
+previous answers. Applying the typing argument to that state requires
+a proof of closure from parsing and a cache invariant across calls.
+
 ### Closing a local in the inferred type of a lambda body
 
 [LzWalk](meta/invert-l-walk.proof) proves by induction that a successful
@@ -3761,9 +6029,20 @@ is still open. These local lemmas do not assert that a complete
    `IaInit` and `HzCall`, including vector writes, allocation,
    arithmetic, the parser and synthesis logs, the projected `sort_of`
    execution and `HzReady` at each call. Construct the `NzSound` and
-   `MzSound` call trees and heap premises. Derive the domain sort,
-   fresh identifier bound, decoder family and recursive inference
-   in `MzFamily` from the preceding lambda operations. Derive
+   `MzSound` call trees and heap premises. Establish `ZadArm` on a
+   LAM miss and `ZalArm` on a PI miss. Preserve the history in
+   recursive synthesis and head calls for the remaining branches.
+   Derive the `ZazParse` and `ZbaSequence` projections from the reader,
+   heap operations and rule writes. Handle global lookup, prior cache
+   entries and a nonzero fresh counter at declaration boundaries.
+   Prove closure of the parsed root in this setting. Construct
+   the root and child marks, the `ZavFields` and `ZaxData` facts,
+   the `ZanAtoms` decoding law at each sort read and both root quotations.
+   Extend `ZamLayer` to other reductions and general beta arguments.
+   Extend `ZalLayer` and `ZalStep` to the remaining synthesis arms
+   and comparison.
+   Derive the cached
+   source bound and address stability from the arena history. Derive
    `NzDemand` for each reached beta redex. Cover the remaining non-lambda APP paths,
    including longer spines, successor, projections and recursors.
    Extend `YzEquality` to distinct opened handles under PI and LAM binders.

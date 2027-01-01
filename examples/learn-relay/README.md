@@ -12,13 +12,13 @@ round delivers the two distinct answers.
 
 ## Reproduce the fit and benchmark
 
-From the repository root with [the native prerequisites](../../README.md#build-from-source)
-installed, run the following commands.
+Run from the repository root with Clang and `jq`.
+Use `kamotsu` and `makotoc` from the same [installation](../../README.md#build-from-source).
+For a [local build](../../docs/learn.md#try-an-example), put its `bin` directory
+first on `PATH`.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --locked --release -p kamotsu
-k="$CARGO_TARGET_DIR/release/kamotsu"
+k=$(command -v kamotsu)
 out="$(mktemp -d)"
 examples/learn-relay/benchmark.sh --kamotsu "$k" --report "$out/relay.json"
 

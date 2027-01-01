@@ -1,0 +1,50 @@
+; Constructors may relocate or reuse rows. No step in this path
+; publishes a head or type pointer, or changes the comparison flag
+; on an old row.
+(def ZarTrail (-> CxView JzSafe RwAddr RwAddr Prop)
+  (fn view CxView lo JzSafe A RwAddr B RwAddr
+    (Pi P JzSafe (-> (P A)
+      (Pi F RwAddr H RwAddr
+        (-> (P F) (lo F) (lo H) (McEdit (view F) (view H) McNone) (P H)))
+      (P B)))))
+(def ZarHold (-> CxView JzSafe RwAddr RwAddr Prop)
+  (fn view CxView lo JzSafe A RwAddr B RwAddr
+    (-> (lo A) (And (lo B) (ZaoQuiet view lo A B)))))
+(def ZarNodes (-> CxView JzSafe KzNode Prop)
+  (fn view CxView lo JzSafe node KzNode
+    (Pi k MsWord x MsWord y MsWord F RwAddr b BiI H RwAddr c BiI w MsWord
+      (-> (node k x y F b H c w) (ZarTrail view lo F H)))))
+(thm ZarStart
+  (Pi view CxView lo JzSafe A RwAddr (ZarTrail view lo A A))
+  (fn view CxView lo JzSafe A RwAddr P JzSafe base (P A)
+      step (Pi F RwAddr H RwAddr
+        (-> (P F) (lo F) (lo H) (McEdit (view F) (view H) McNone) (P H)))
+    base))
+(thm ZarJoin
+  (Pi view CxView lo JzSafe A RwAddr B RwAddr C RwAddr
+    (-> (ZarTrail view lo A B) (ZarTrail view lo B C) (ZarTrail view lo A C)))
+  (fn view CxView lo JzSafe A RwAddr B RwAddr C RwAddr
+      first (ZarTrail view lo A B) second (ZarTrail view lo B C)
+      P JzSafe base (P A)
+      step (Pi F RwAddr H RwAddr
+        (-> (P F) (lo F) (lo H) (McEdit (view F) (view H) McNone) (P H)))
+    (second P (first P base step) step)))
+(thm ZarStep
+  (Pi key RwKey word RwAddr view CxView lo JzSafe slot BiI actual KzNode
+    (let node (ZkCall key word view lo slot actual)
+      (-> (ZiClosed lo node) (ZarBlank view node) (ZarNodes view lo node))))
+  (fn key RwKey word RwAddr view CxView lo JzSafe slot BiI actual KzNode
+    (let node (ZkCall key word view lo slot actual)
+    (fn closed (ZiClosed lo node) blank (ZarBlank view node)
+        k MsWord x MsWord y MsWord F RwAddr b BiI H RwAddr c BiI w MsWord
+        run (node k x y F b H c w)
+        P JzSafe base (P F)
+        step (Pi X RwAddr Y RwAddr
+          (-> (P X) (lo X) (lo Y) (McEdit (view X) (view Y) McNone) (P Y)))
+      (run (P H)
+        (fn before (lo F) syntax (McSyntax (key k x y McZero))
+            older (McOlder (view F) (key k x y McZero))
+            inputs (ZbInputs view word slot F k x y)
+            call (actual k x y F b H c w)
+          (step F H base before (closed k x y F b H c w before run)
+            (blank k x y F b H c w run))))))))

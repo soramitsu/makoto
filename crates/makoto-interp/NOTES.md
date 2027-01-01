@@ -62,16 +62,19 @@ value, recursive specification functions and JSON parsing retain their
 own stack and input limits. Field selectors and comparisons with `None`
 read only the required value or tag.
 
-The [release benchmark](src/exec/fold/tests.rs) runs the actual statement
-engine on a worker with a 128 KiB stack. It checks the final nonzero leaf
-of alternating chains with 64, 2,048 and 262,144 levels. It reports the median
-of five runs per size after one warm-up. Timings include argument validation,
-evaluation and dynamic contract checking. They exclude front-end work and
-tree construction. To also time a fitted `tree::preview`, export
-`MAKOTO_TREE_PACKAGE` with its absolute package path first.
+The Rust benchmark `benchmark_tree_inference` ran the actual statement
+engine on a worker with a 128 KiB stack. It checked the final nonzero leaf
+of alternating chains with 64, 2,048 and 262,144 levels. It reported the median
+of five runs per size after one warm-up. Timings included argument validation,
+evaluation and dynamic contract checking. They excluded front-end work and
+tree construction. It could also time a fitted `tree::preview`.
+
+The [case of the same name](../../toolchain/interp/cases/folds.txt) keeps the
+three sizes and the checked result for the interpreter in Makoto, each with a
+second equal run. It takes no times and has no fitted package.
 
 ```sh
-cargo test --locked --offline --release -p makoto-interp --lib benchmark_tree_inference -- --ignored --nocapture
+sh toolchain/check-tools.sh target/toolchain/makoto-seed interp
 ```
 
 ### Specification evaluation

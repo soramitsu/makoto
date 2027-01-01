@@ -86,4 +86,4 @@ checker can see an error there. `tests/mutants.txt` has errors in the source of
 the writer. The check fails if one error is not noticed.
 
 Without a production compiler (`MAKOTOC`, by default
-`target/release/makotoc`) the comparisons are open and the status is 4.
+`target/makoto/bin/makotoc`) the comparisons are open and the status is 4.

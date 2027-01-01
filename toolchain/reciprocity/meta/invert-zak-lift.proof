@@ -1,0 +1,110 @@
+; Inclusion holds at identical operands and budgets.
+(def ZakSub (-> ZafArm ZafArm Prop)
+  (fn A ZafArm B ZafArm
+    (Pi t MsWord d BiI k MsWord x MsWord y MsWord S RwAddr b BiI E RwAddr r BiI w MsWord
+      (-> (A t d k x y S b E r w) (B t d k x y S b E r w)))))
+(def ZakIncl (-> JzCall JzCall Prop)
+  (fn A JzCall B JzCall
+    (Pi t MsWord d BiI S RwAddr b BiI E RwAddr r BiI w MsWord
+      (-> (A t d S b E r w) (B t d S b E r w)))))
+(def ZakLift (-> CxCmd CxCmd Prop)
+  (fn A CxCmd B CxCmd
+    (Pi h RwAddr b BiI ok CxEnd no CxFail trap Prop
+      (-> (A h b ok no trap) (B h b ok no trap)))))
+(def ZakFlow (-> JzFlow JzFlow Prop)
+  (fn A JzFlow B JzFlow
+    (Pi S RwAddr b BiI E RwAddr r BiI w MsWord
+      (-> (A S b E r w) (B S b E r w)))))
+
+; Preserve all three observations at the original heap and budget.
+(thm ZakRef
+  (Pi A CxCmd (ZakLift A A))
+  (fn A CxCmd h RwAddr b BiI ok CxEnd no CxFail trap Prop
+      same (A h b ok no trap)
+    same))
+
+(thm ZakIf
+  (Pi t Prop A CxCmd B CxCmd C CxCmd D CxCmd
+    (-> (ZakLift A B) (ZakLift C D)
+        (ZakLift (CxIf t A C) (CxIf t B D))))
+  (fn t Prop A CxCmd B CxCmd C CxCmd D CxCmd
+      left (ZakLift A B) right (ZakLift C D)
+      h RwAddr b BiI ok CxEnd no CxFail trap Prop
+      run (CxIf t A C h b ok no trap)
+    (let obs (fn op CxCmd (op h b ok no trap))
+    (let yes (And t (obs B)) (let alt (And (Not t) (obs D))
+      (run (Or yes alt)
+        (fn pass (And t (obs A))
+          (pass (Or yes alt)
+            (fn hit t taken (obs A)
+              (inl yes alt (pair t (obs B) hit (left h b ok no trap taken))))))
+        (fn fail (And (Not t) (obs C))
+          (fail (Or yes alt)
+            (fn miss (Not t) other (obs C)
+              (inr yes alt (pair (Not t) (obs D) miss (right h b ok no trap other))))))))))))
+
+; Replay the same arithmetic result without assuming uniqueness.
+(thm ZakCalc
+  (Pi op CxArith x BiI y BiI f (-> BiI CxCmd) g (-> BiI CxCmd)
+    (-> (Pi i BiI (ZakLift (f i) (g i)))
+        (ZakLift (CxCalc op x y f) (CxCalc op x y g))))
+  (fn op CxArith x BiI y BiI f (-> BiI CxCmd) g (-> BiI CxCmd)
+      sub (Pi i BiI (ZakLift (f i) (g i)))
+      h RwAddr b BiI ok CxEnd no CxFail trap Prop
+      run (CxCalc op x y f h b ok no trap)
+      R Prop give (Pi i BiI (-> (op x y i) (g i h b ok no trap) R))
+    (run R
+      (fn i BiI value (op x y i) tail (f i h b ok no trap)
+        (give i value (sub i h b ok no trap tail))))))
+
+(thm ZakAdd
+  (Pi max BiI x BiI y BiI f (-> BiI CxCmd) g (-> BiI CxCmd)
+    (-> (Pi i BiI (ZakLift (f i) (g i)))
+        (ZakLift (CxAdd max x y f) (CxAdd max x y g))))
+  (fn max BiI x BiI y BiI f (-> BiI CxCmd) g (-> BiI CxCmd)
+      sub (Pi i BiI (ZakLift (f i) (g i)))
+    (let plus (fn k (-> BiI CxCmd) (CxCalc PdPlus x y k))
+    (let check (fn k (-> BiI CxCmd) room BiI (CxCheck (BiLe x room) (plus k)))
+    (let diff (fn k (-> BiI CxCmd) (CxCalc CxDiff max y (check k)))
+      (ZakIf (BiLe y max) (diff f) (diff g) CxTrap CxTrap
+        (ZakCalc CxDiff max y (check f) (check g)
+          (fn room BiI
+            (ZakIf (BiLe x room) (plus f) (plus g) CxTrap CxTrap
+              (ZakCalc PdPlus x y f g sub) (ZakRef CxTrap))))
+        (ZakRef CxTrap)))))))
+
+(thm ZakMinus
+  (Pi max BiI x BiI y BiI f (-> BiI CxCmd) g (-> BiI CxCmd)
+    (-> (Pi i BiI (ZakLift (f i) (g i)))
+        (ZakLift (CxSub max x y f) (CxSub max x y g))))
+  (fn max BiI x BiI y BiI f (-> BiI CxCmd) g (-> BiI CxCmd)
+      sub (Pi i BiI (ZakLift (f i) (g i)))
+    (let diff (fn k (-> BiI CxCmd) (CxCalc CxDiff x y k))
+    (let check (fn k (-> BiI CxCmd) (CxCheck (BiLe y x) (diff k)))
+      (ZakIf (BiLe x max) (check f) (check g) CxTrap CxTrap
+        (ZakIf (BiLe y x) (diff f) (diff g) CxTrap CxTrap
+          (ZakCalc CxDiff x y f g sub) (ZakRef CxTrap))
+        (ZakRef CxTrap))))))
+
+(thm ZakGet
+  (Pi ptr PdUnary len BiI i BiI f (-> MsWord CxCmd) g (-> MsWord CxCmd)
+    (-> (Pi v MsWord (ZakLift (f v) (g v)))
+        (ZakLift (CxGet ptr len i f) (CxGet ptr len i g))))
+  (fn ptr PdUnary len BiI i BiI f (-> MsWord CxCmd) g (-> MsWord CxCmd)
+      sub (Pi v MsWord (ZakLift (f v) (g v)))
+    (let read (fn k (-> MsWord CxCmd) h RwAddr (k (h (ptr i)) h))
+      (ZakIf (BiLt i len) (read f) (read g) CxTrap CxTrap
+        (fn h RwAddr (sub (h (ptr i)) h))
+        (ZakRef CxTrap)))))
+
+; A sent flow keeps the returned heap, remaining budget and word.
+(thm ZakSend
+  (Pi A JzFlow B JzFlow
+    (-> (ZakFlow A B) (ZakLift (JzSend A) (JzSend B))))
+  (fn A JzFlow B JzFlow sub (ZakFlow A B)
+      h RwAddr b BiI ok CxEnd no CxFail trap Prop
+      run (JzSend A h b ok no trap)
+      R Prop give (Pi H RwAddr n BiI v MsWord (-> (B h b H n v) (ok H n v) R))
+    (run R
+      (fn H RwAddr n BiI v MsWord call (A h b H n v) done (ok H n v)
+        (give H n v (sub h b H n v call) done)))))

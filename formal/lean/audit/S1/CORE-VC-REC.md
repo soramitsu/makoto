@@ -146,7 +146,7 @@ targets.
 Arbitrary programs still require validity of the original raw
 propositions and an exact inventory match. The literal statement
 transport is specific to the reviewed package. Source translation,
-the Rust observer and native receipt linkage remain external. The
+the observer and native receipt linkage remain external. The
 executors share the checked scalar syntax decoder with the generator.
 Equivalence to the production runtime and unrestricted S1 soundness
 remain open.

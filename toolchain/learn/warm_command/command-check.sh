@@ -3,7 +3,8 @@
 # package.
 #   command-check.sh KAMOTSU PROGRAM [CASE ...]
 # KAMOTSU is the package command. PROGRAM is the test program of build.sh,
-# which reads the reports. Without a CASE all of them run.
+# which reads the reports. The independent typed checks use MAKOTO_SEED
+# (default target/toolchain/makoto-seed). Without a CASE all of them run.
 #
 # recorded.tar.gz has the packages of the cases over small integers and what
 # the command built from revision 48cecfbf did with them: exit status, both
@@ -23,13 +24,15 @@ program=$(absolute "$2")
 shift 2
 wanted=" $* "
 root=$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd -P)
+seed=$(absolute "${MAKOTO_SEED:-$root/target/toolchain/makoto-seed}")
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/lwarm-check.XXXXXXXX")
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 gzip -dc "$root/toolchain/learn/warm_command/recorded.tar.gz" | (cd "$tmp" && tar -xf -)
 saved=$tmp/recorded
-export TMPDIR="$tmp"
+mkdir "$tmp/home"
+export HOME="$tmp/home" TMPDIR="$tmp" LC_ALL=C
 failed=0
 count=0
 name=
@@ -48,6 +51,12 @@ prepare() {
 run() {
     code=0
     XDG_CACHE_HOME=$tmp/cache/$name "$command" learn --warm-start "$@" --out ../out > ../stdout 2> ../stderr < /dev/null || code=$?
+    if [ -e learn.json ] || [ -L learn.json ]; then fail "published a report in the input package"; fi
+    if [ "$code" = 0 ] && [ -f ../out/learn.json ]; then
+        # Keep the original bytes when stands_alone removes the report.
+        cp ../out/learn.json ../report.json
+        printf '%s\n' "$name" >> "$tmp/reports"
+    fi
 }
 modes() { (cd "$1" && find . | sort | while read -r file; do printf '%s %s\n' "$(ls -ld "$file" | cut -c1-10)" "$file"; done); }
 same() { cmp -s "$1" "$2" || { fail "$3 differs"; diff "$1" "$2" | sed -n 1,20p >&2; }; }
@@ -114,7 +123,7 @@ while read -r entry package arguments; do
     if [ ! -f "$saved/$entry.files" ]; then
         same "$saved/$entry.stdout" ../stdout "standard output"
         same "$saved/$entry.stderr" ../stderr "standard error"
-        [ ! -e ../out ] || fail "a refused run published something"
+        [ ! -e ../out ] && [ ! -L ../out ] || fail "a refused run published something"
         continue
     fi
     [ -f ../out/learn.json ] || { fail "nothing was published"; tail -5 ../stderr >&2; continue; }
@@ -154,6 +163,12 @@ while read -r entry package arguments; do
         [ "$file" = ./learn.json ] || cmp "$saved/$entry/$file" "../out/$file" || exit 1
     done || fail "a published file differs"
     if [ "$entry" = affine ]; then
+        # Preserve the recorded human output above. A separate invocation
+        # emits the learn record as JSON for comparison with the report.
+        XDG_CACHE_HOME=$tmp/cache/$name "$command" learn --warm-start "$@" --message-format json --out ../json-out \
+            > ../messages 2> ../messages.err < /dev/null || { fail "no JSON report"; tail -5 ../messages.err >&2; }
+        same ../report.json ../json-out/learn.json "the JSON run's published report"
+        stands_alone
         # The new function keeps its contract on a grid of inputs.
         {
             printf '\n#[test]\nfn grid() {\n'
@@ -164,8 +179,12 @@ while read -r entry package arguments; do
             echo '}'
         } >> ../out/src/x.mkt
     fi
-    stands_alone
-    if [ "$entry" = affine ]; then grep 'grid \.\.\. ok' ../tests > /dev/null || fail "the grid did not run"; fi
+    if [ "$entry" = affine ]; then
+        XDG_CACHE_HOME=$tmp/cache/$name "$command" --package ../out test > ../tests 2>&1 < /dev/null || { fail "the grid failed"; tail -5 ../tests >&2; }
+        grep 'grid \.\.\. ok' ../tests > /dev/null || fail "the grid did not run"
+    else
+        stands_alone
+    fi
 done < "$saved/cases.txt"
 
 # ---- Wide integers, against the assertions of the tests ---------------------------
@@ -183,7 +202,7 @@ learned() {
 refused() {
     [ "$code" = 1 ] || fail "exit status $code"
     grep -F "$1" ../stderr > /dev/null || { fail "no message with: $1"; tail -5 ../stderr >&2; }
-    [ ! -e ../out ] || fail "a refused run published something"
+    [ ! -e ../out ] && [ ! -L ../out ] || fail "a refused run published something"
 }
 # Fifteen pairs near a base, ten of them asked for, two set aside.
 probed() {
@@ -314,5 +333,13 @@ if asked wide-legacy; then
     fi
 fi
 
+if [ -s "$tmp/reports" ]; then
+    sh "$root/toolchain/learn/warm_command/report_build.sh" "$seed" "$tmp/reports-test"
+    while read -r name; do
+        cd "$tmp/work/$name"
+        "$tmp/reports-test" "$name" || fail "report checks failed"
+    done < "$tmp/reports"
+fi
+[ "$count" -gt 0 ] || fail "no matching case"
 [ "$failed" = 0 ] || exit 1
 echo "$count warm starts passed"

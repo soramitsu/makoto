@@ -274,18 +274,31 @@ pub fn canonical(path: &[u8]) -> Result<Vec<u8>,i64> uses alloc,fs {
     Ok(whole)
 }
 
+fn make_directory(path: &[u8]) -> i64 uses fs {
+    let rc = host_calls::sys_mkdir(&path,0o777);
+    if rc == 0 || rc == -2 { return rc; }
+    match look(&path,true) { Ok(f) => if f.kind == DIRECTORY { 0 } else { rc }, Err(_) => rc, }
+}
+
 // Create a directory and every missing parent with the usual permissions.
+// The error is the one of the first directory that cannot be made.
 pub fn create_directories(path: &[u8]) -> i64 uses fs {
-    let mut i = 1usize;
-    while i <= path.len() decreases path.len()+1-i {
-        if (i == path.len() || path[i] == 47) && path[i-1] != 47 {
-            let rc = host_calls::sys_mkdir(&path[0..i],0o777);
-            if rc < 0 && rc != -17 && i == path.len() { return rc; }
-        }
-        i += 1;
+    // Go up to the first directory whose parent is there.
+    let mut i = path.len();
+    let mut rc = make_directory(&path);
+    while rc == -2 && i > 0 {
+        while i > 0 && path[i-1] == 47 decreases i { i -= 1; }
+        while i > 0 && path[i-1] != 47 decreases i { i -= 1; }
+        while i > 1 && path[i-1] == 47 decreases i { i -= 1; }
+        if i > 0 { rc = make_directory(&path[0..i]); }
     }
-    let there = match look(&path,true) { Ok(f) => f, Err(e) => { return e; }, };
-    if there.kind == DIRECTORY { 0 } else { -17 }
+    // Go down again.
+    while rc == 0 && i < path.len() decreases path.len()-i {
+        while i < path.len() && path[i] == 47 decreases path.len()-i { i += 1; }
+        while i < path.len() && path[i] != 47 decreases path.len()-i { i += 1; }
+        rc = make_directory(&path[0..i]);
+    }
+    rc
 }
 
 // Remove a file, a link or a directory with everything below it. Links are

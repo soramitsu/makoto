@@ -174,8 +174,8 @@ and [twenty](overflow-normal-1.csv.gz) sizes spaced six axes apart
 
 Holding the new search policy fixed, replacing the [old chains](chains-overhead-normal-1.csv.gz)
 gave a 0.9865 ratio at 320D and 64 calls. Changing just the initial
-reservation from [four slots](quarter.patch) to eight gave 0.9990.
-We also tried an [initial limit of 2,048 slots](uncapped.patch).
+reservation from four slots[^source-horizon5-quarter] to eight gave 0.9990.
+We also tried an initial limit of 2,048 slots[^source-horizon5-uncapped].
 That version slowed some 256-call pilots and doubled the initial
 table size at 256. Direct comparisons between the two limits were
 close and sensitive to build layout.
@@ -277,13 +277,21 @@ The archived run reused validated histories and ran independent
 workloads concurrently.
 Timing will vary with the host and build.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-horizon5-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
 | --- | --- |
 | Updated `minimize.rs` | `ef3b278dbd6080f34ff462ad791c7fb4e774c424abe0874934eb2085360ca21e` |
 | Updated `minimize/block.rs` | `8194c196fb5351d13d5af13928ab00b5f6cde71125207cf248cd8261849cdcd5` |
-| [Previous](previous.patch) `minimize.rs` | `07acc3d79d0bff0ac986936365cbe21da754db9e6facb7867ea34709b4f87a11` |
+| Previous[^source-horizon5-previous] `minimize.rs` | `07acc3d79d0bff0ac986936365cbe21da754db9e6facb7867ea34709b4f87a11` |
 | Previous `minimize/block.rs` | `7641eb282c5d48ef7742720a759fd12094c1e478a462427be98fbfc43f262cc7` |
-| [Before the slowdown](../range14/previous.patch) `minimize/block.rs` | `b578ffd7c30c8b050c746abadf87f453e42b10a49526d1c73464e8ec71704aa2` |
+| Before the slowdown[^source-range14-previous] `minimize/block.rs` | `b578ffd7c30c8b050c746abadf87f453e42b10a49526d1c73464e8ec71704aa2` |
+
+[^source-horizon5-quarter]: `git show 955093ddf:examples/learn-minimize/scaling/horizon5/quarter.patch`
+
+[^source-horizon5-uncapped]: `git show 955093ddf:examples/learn-minimize/scaling/horizon5/uncapped.patch`
+
+[^source-horizon5-previous]: `git show 955093ddf:examples/learn-minimize/scaling/horizon5/previous.patch`
+
+[^source-range14-previous]: `git show 955093ddf:examples/learn-minimize/scaling/range14/previous.patch`

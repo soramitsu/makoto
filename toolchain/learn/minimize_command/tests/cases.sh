@@ -6,6 +6,7 @@
 #   forget NAME ...      remove saved searches
 #   within MEGABYTES go|say ...
 #                        the same, and fail when the peak is higher
+#   sum go|say ...       the same, recorded as a sum because it is too long
 #   interrupted SIGNAL PROBES WORD ...
 #                        stop a search that saves and resume it
 # All files are relative to $work, which has a copy of every package.
@@ -97,7 +98,9 @@ part_big() {
     go pool-missing --item $I --minimize --inputs nowhere.json
 }
 
-# supplied_rows_use_original_indices_and_validate_even_unqueried_inputs.
+# supplied_rows_use_original_indices_and_validate_even_unqueried_inputs and
+# minimization_checks_the_entire_pool_before_spending_one_probe, whose first row
+# is the optimum.
 part_pools() {
     P=minimize I=calibration::level
     file rows.json '[["340282366920938463463374607431768211455"],[2],[3]]'
@@ -105,6 +108,9 @@ part_pools() {
     say pool --item $I --minimize --inputs rows.json
     file rows.json '[[0],["0"]]'; go pool-twice --item $I --minimize --inputs rows.json
     file rows.json '[[0],[-1]]'; go pool-negative --item $I --minimize --probes 1 --inputs rows.json
+    file rows.json '[["245003304183075693693629717350873112248"],["0"]]'; go pool-optimum --item $I --minimize --at-most 0 --probes 1 --inputs rows.json
+    file rows.json '[["245003304183075693693629717350873112248"],["-1"]]'; go pool-optimum-negative --item $I --minimize --at-most 0 --probes 1 --inputs rows.json
+    file rows.json '[["245003304183075693693629717350873112248"],["245003304183075693693629717350873112248"]]'; go pool-optimum-twice --item $I --minimize --at-most 0 --probes 1 --inputs rows.json
     file rows.json '[[0],["-0"],["+5"],["0012"]]'; go pool-signs --item $I --minimize --inputs rows.json
     file rows.json '[[0,1],[2,3],[-7301,12803],["-5",5]]'; go pool-pairs --item calibration::alignment --minimize --inputs rows.json --at-most 0
     P=shapes I=samples::energy
@@ -460,12 +466,16 @@ part_table() {
 
 # The memory of a search. A compiled program keeps every long integer until it
 # ends, so the peak grows with the calls. Before lmin_wide.mkt the first needed
-# more than 1.5 GB, and 256 such calls about 13 GB. The second has numbers of
-# 200 bits and every call that --probes allows. They needed 104 and 53 MB when
-# the limits were set. The rest is room for a build with sanitizers.
+# more than 1.5 GB, and 256 such calls about 13 GB. The second saves and reports
+# every measurement, and the third continues its file. The last has numbers of
+# 200 bits and every call that --probes allows. They needed 46, 58, 118 and 50 MB
+# when the limits were set. The rest is room for a build with sanitizers.
 part_memory() {
     P=search
     within 600 say endless --item cost::endless --minimize --probes 64
+    within 600 sum go endless-saved --item cost::endless --minimize --probes 64 --save run.json
+    within 600 sum go endless-resumed --item cost::endless --minimize --probes 4 --resume run.json --save run.json
+    forget run.json
     bound=1606938044258990275541962092341162602522202993782792835301376
     within 400 say needle --item cost::needle --minimize --probes 1024 --bounds "[[\"-$bound\",\"$bound\"]]"
 }

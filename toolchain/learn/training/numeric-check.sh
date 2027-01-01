@@ -24,7 +24,7 @@ cd "$root"
 sh toolchain/build-tool.sh "$seed" "$here/ltrain_numeric_test.mkt" "$tmp/check" --host \
     --std 'binary64 byte_index byte_writer bytes decimal directory file_args file_buffer file_snapshot float_shortest fs hex json json_string little_endian path sha256 unicode utf8' -- \
     toolchain/base/diag toolchain/certify/cert_text toolchain/certify/cert_value \
-    toolchain/certify/cert_number toolchain/certify/cert_json
+    toolchain/certify/cert_number toolchain/certify/cert_json "$here/ltrain_messages"
 cd "$tmp"
 mkdir tone general
 cp -R "$root/examples/learn/Kamotsu.toml" "$root/examples/learn/src" tone/
@@ -60,8 +60,15 @@ pub fn convert(raw: u16) -> u8 { (raw / 300) as u8 }
 pub fn fast(pixel: u16) -> u8 { convert(pixel) }
 END
 cp -R tone unproved
+[ "$(grep -Fc '+ 128' tone/src/tone.mkt)" = 1 ]
 sed 's/+ 128/+ 127/' tone/src/tone.mkt >unproved/src/tone.mkt
 cp -R tone strict
+awk '
+    $0 == "    ensures result <= level(x as int) + 1" { first++; at = NR }
+    $0 == "    ensures level(x as int) <= result + 1;" { second++; if (NR != at+1) exit 1 }
+    $0 == "example preview(129) admits 0;" { example++ }
+    END { if (first != 1 || second != 1 || example != 1) exit 1 }
+' tone/src/tone.spec.mkt
 sed -e 's/ensures result <= level(x as int) + 1/ensures result == level(x as int);/' \
     -e '/ensures level(x as int) <= result + 1;/d' \
     -e 's/preview(129) admits 0/preview(129) forbids 0/' tone/src/tone.spec.mkt >strict/src/tone.spec.mkt
@@ -80,15 +87,16 @@ learn() { # PACKAGE OUTPUT OPTIONS ...
 reject() { # PACKAGE DIAGNOSTIC OPTIONS ...
     package=$1; code=$2; shift 2
     learn "$package" rejected/out "$@"
-    [ "$rc" = 1 ] && grep -Fq "\"code\":\"$code\"" events || failed
-    if grep -Fq '"kind":"learn"' events; then failed; fi
-    [ -z "$(find rejected -mindepth 1 -print)" ] || fail 'refused learn left a staging or published path'
+    [ "$rc" = 1 ] && "$tmp/check" refused events "$code" || failed
+    [ -d rejected ] && [ ! -L rejected ] || fail 'refused learn changed the destination parent'
+    find rejected -mindepth 1 -print >leftovers
+    [ ! -s leftovers ] || fail 'refused learn left a staging or published path'
     diff -r "before/$package" "$package"
 }
 unproved() { # PACKAGE OBLIGATION OPTIONS ...
     source_pkg=$1; obligation=$2; shift 2
     reject "$source_pkg" K0208 "$@"
-    grep -F '"code":"K0201"' events | grep -Fq "$obligation" || failed
+    "$tmp/check" refused events K0201 "$obligation" || failed
 }
 checked() {
     "$verify" --package "$1" check >replay 2>&1 || { cat replay >&2; exit 1; }
@@ -163,7 +171,7 @@ reject tone O0915 --item tone::exact --as tone::preview --max-error 1 \
     --expect-review sha256:0000000000000000000000000000000000000000000000000000000000000000
 for protected in Kamotsu.lock src/app.mkt proofs/child Kotowari.toml; do
     learn tone "tone/$protected" --item tone::exact --as tone::preview --max-error 1
-    [ "$rc" = 1 ] && grep -Fq '"code":"K0603"' events || failed
+    [ "$rc" = 1 ] && "$tmp/check" refused events K0603 || failed
     diff -r before/tone tone
 done
 checked "$tmp/tone" 87

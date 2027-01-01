@@ -100,7 +100,7 @@ execution guarantee. It does not independently derive the right goals or
 classes from arbitrary source, verify arbitrary arithmetic witnesses, or
 prove each `proved` status true. The extra replay proofs above concern
 these concrete statements. The build and release digests are identity
-checks. Signatures, publication policy, completeness of the Rust observer,
+checks. Signatures, publication policy, completeness of the observer,
 source lowering, invocation from main and machine code remain outside
 these theorems. Both releases remain at S0.
 
@@ -109,7 +109,7 @@ these theorems. Both releases remain at S0.
 From the checkout, set `evidence` to the folder containing `observed.json.gz`
 and `report.json`. The driver regenerates all proof
 inputs, compares the two pinned releases and checks the recorded result
-without running Lean, Rust or the verifier. Add `--emit "$fresh"` to write
+without running Lean, the interpreter or the verifier. Add `--emit "$fresh"` to write
 the reconstructed source closure and audit scripts to a new directory.
 
 ```sh

@@ -1,0 +1,243 @@
+; Each unmarked head call must also preserve syntax of the result.
+; Beta reduction inspects that handle as a lambda in the next heap.
+(def ZawHeadResult (-> CxView JzSafe RwAddr RwAddr MsWord Prop)
+  (fn view CxView lo JzSafe S RwAddr G RwAddr v MsWord
+    (And (ZasDone view lo S G v) (KzSeen view G v))))
+(def ZawHeadStrong (-> CxView JzSafe JzCall)
+  (fn view CxView lo JzSafe t MsWord d BiI S RwAddr b BiI G RwAddr n BiI v MsWord
+    (-> (BiNat d) (lo S) (KzSeen view S t) (ZawHeadResult view lo S G v))))
+(def ZawHeadPost (-> CxView JzSafe JzCall)
+  (fn view CxView lo JzSafe t MsWord d BiI S RwAddr b BiI G RwAddr n BiI v MsWord
+    (-> (BiNat d) (lo S) (KzSeen view S t) (ZasDone view lo S G v))))
+
+; A cache slot is readable only when the target is nonzero. Together
+; with the classification of live rows this supplies its syntax.
+(thm ZawHeadHit
+  (Pi view CxView lo JzSafe idx JwIndex addr JzAddr len JzSize
+      t MsWord S RwAddr G RwAddr n BiI v MsWord mid BiI
+    (let i (FxFive (idx t)) (let memo (S (addr S i))
+      (-> (ZaoSlot view lo idx addr len) (ZasLive (view S)) (ZfAll (view S))
+          (lo S) (KzSeen view S t) (BiLt i (len S)) (Not (McWordEq memo McZero))
+          (CxExit G n v S mid memo) (ZawHeadResult view lo S G v)))))
+  (fn view CxView lo JzSafe idx JwIndex addr JzAddr len JzSize
+      t MsWord S RwAddr G RwAddr n BiI v MsWord mid BiI
+    (let i (FxFive (idx t)) (let memo (S (addr S i))
+    (fn access (ZaoSlot view lo idx addr len) live (ZasLive (view S)) classes (ZfAll (view S))
+        before (lo S) seen (KzSeen view S t) bound (BiLt i (len S)) nz (Not (McWordEq memo McZero))
+        done (CxExit G n v S mid memo)
+      (let active (live t memo (access S t before seen bound nz))
+      (let row (McSyntax (McRow (view S) memo))
+        (pair (ZasDone view lo S G v) (KzSeen view G v)
+          (ZasHit view lo idx addr len t S G n v mid access live before seen bound nz done)
+          (done (fn H RwAddr b BiI u MsWord (KzSeen view H u))
+            (pair (McLive (view S) memo) row active
+              (classes memo active row
+                (fn zero (McWordEq memo McZero) (nz zero row))
+                (fn syntax row syntax))))))))))))
+
+; At a cold return the store preserves every old key, including the
+; returned value. Identify the handle through the exit observation.
+(thm ZawHeadBound
+  (Pi view CxView lo JzSafe idx JwIndex addr JzAddr len JzSize pick CxMux
+      t MsWord L RwAddr m BiI w MsWord G RwAddr n BiI v MsWord
+    (-> (ZasWrite view lo idx addr len pick) (lo L)
+        (KzSeen view L t) (KzSeen view L w)
+        (BiLt (FxFive (idx t)) (len L))
+        (CxExit G n v (CxPut pick L (addr L (FxFive (idx t))) w) m w)
+        (ZawHeadResult view lo L G v)))
+  (fn view CxView lo JzSafe idx JwIndex addr JzAddr len JzSize pick CxMux
+      t MsWord L RwAddr m BiI w MsWord G RwAddr n BiI v MsWord
+      write (ZasWrite view lo idx addr len pick) ready (lo L)
+      seen (KzSeen view L t) value (KzSeen view L w)
+      bound (BiLt (FxFive (idx t)) (len L))
+      done (CxExit G n v (CxPut pick L (addr L (FxFive (idx t))) w) m w)
+    (let result (ZasBound view lo idx addr len pick t L m G n w v write ready seen
+          (left (McLive (view L) w) (McSyntax (McRow (view L) w)) value) bound done)
+    (let live (McLive (view G) v) (let prep (ZakPrep (view L) (view G))
+    (let path (right live prep (right (lo G) (And live prep) result))
+      (pair (ZasDone view lo L G v) (KzSeen view G v) result
+        (done (fn X RwAddr b BiI u MsWord (KzSeen view G u))
+          (ZasCarry view L G w path value)))))))))
+
+; Open and reduce the body, then install its result at the original
+; handle. In the LET case the prefix before opening is empty. For an
+; application it comes from evaluation of the function.
+(thm ZawHeadResume
+  (Pi view CxView lo JzSafe idx JwIndex addr JzAddr len JzSize pick CxMux
+      replace JzRepl rec JzCall t MsWord d BiI S RwAddr
+      y MsWord x MsWord F RwAddr k BiI H RwAddr j BiI z MsWord
+      L RwAddr m BiI w MsWord G RwAddr n BiI v MsWord
+    (-> (KzSubset replace (ZavOpenSpec view lo)) (ZasWrite view lo idx addr len pick)
+        (JzSubset rec (ZawHeadStrong view lo)) (BiNat d) (KzSeen view S t)
+        (ZakPrep (view S) (view F)) (lo F) (KzSeen view F y) (KzSeen view F x)
+        (replace y x BiZ BiZ HmHeadLimit F k H j z)
+        (rec z (BiS d) H j L m w) (BiLt (FxFive (idx t)) (len L))
+        (CxExit G n v (CxPut pick L (addr L (FxFive (idx t))) w) m w)
+        (ZawHeadResult view lo S G v)))
+  (fn view CxView lo JzSafe idx JwIndex addr JzAddr len JzSize pick CxMux
+      replace JzRepl rec JzCall t MsWord d BiI S RwAddr
+      y MsWord x MsWord F RwAddr k BiI H RwAddr j BiI z MsWord
+      L RwAddr m BiI w MsWord G RwAddr n BiI v MsWord
+      effect (KzSubset replace (ZavOpenSpec view lo)) write (ZasWrite view lo idx addr len pick)
+      below (JzSubset rec (ZawHeadStrong view lo)) nat (BiNat d) seen (KzSeen view S t)
+      prefix (ZakPrep (view S) (view F)) safe (lo F) sy (KzSeen view F y) sx (KzSeen view F x)
+      opened (replace y x BiZ BiZ HmHeadLimit F k H j z)
+      run (rec z (BiS d) H j L m w) bound (BiLt (FxFive (idx t)) (len L))
+      done (CxExit G n v (CxPut pick L (addr L (FxFive (idx t))) w) m w)
+    (let goal (ZawHeadResult view lo S G v)
+      (effect y x BiZ BiZ HmHeadLimit F k H j z opened safe sy sx goal
+        (fn trail (ZarTrail view lo F H) sz (KzSeen view H z)
+          (let guard (left (lo H) (ZaoQuiet view lo F H) (ZarMove view lo F H trail safe))
+          (let prior (ZakJoin (view S) (view F) (view H) prefix (ZarPrep view lo F H trail))
+            (below z (BiS d) H j L m w run (BiNext BiZ d nat) guard sz goal
+              (fn child (ZasDone view lo H L w) sw (KzSeen view L w)
+                (let live (McLive (view L) w) (let path (ZakPrep (view S) (view L))
+                  (ZasJoin view lo S H L w prior child goal
+                    (fn ok (lo L) info (And live path)
+                      (let steps (right live path info)
+                        (ZawHeadBound view lo idx addr len pick t L m w G n v write ok
+                          (ZasCarry view S L t steps seen) sw bound done goal
+                          (fn last (ZasDone view lo L G v) sv (KzSeen view G v)
+                            (pair (ZasDone view lo S G v) (KzSeen view G v)
+                              (ZasJoin view lo S L G v steps last) sv)))))))))))))))))
+
+; The lambda must be read in the heap returned by the first head call.
+; Its body is opened there with the original application argument.
+(thm ZawHeadBeta
+  (-> BiInj BiSep
+    (Pi view CxView lo JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize max BiI
+        pick CxMux replace JzRepl rec JzCall t MsWord d BiI S RwAddr G RwAddr n BiI v MsWord mid BiI
+      (let x (XzFun idx addr S t) (let y (XzArg idx addr S t)
+        (-> (ZawKids view lo word idx addr)
+            (KzSubset replace (ZavOpenSpec view lo)) (ZasWrite view lo idx addr len pick)
+            (JzSubset rec (ZawHeadStrong view lo))
+            (BiNat d) (lo S) (KzSeen view S t)
+            (McWordEq (XzTag idx addr S t) (word Pk10))
+            (CxOk (NxBeta word idx addr len max pick replace rec t d x y) S mid (CxExit G n v))
+            (ZawHeadResult view lo S G v))))))
+  (fn inj BiInj sep BiSep view CxView lo JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize max BiI
+      pick CxMux replace JzRepl rec JzCall t MsWord d BiI S RwAddr G RwAddr n BiI v MsWord mid BiI
+      kids (ZawKids view lo word idx addr)
+      effect (KzSubset replace (ZavOpenSpec view lo)) write (ZasWrite view lo idx addr len pick)
+      below (JzSubset rec (ZawHeadStrong view lo))
+      nat (BiNat d) before (lo S) seen (KzSeen view S t)
+      app (McWordEq (XzTag idx addr S t) (word Pk10))
+    (let x (XzFun idx addr S t) (let y (XzArg idx addr S t)
+    (let i (FxFive (idx t))
+    (let goal (ZawHeadResult view lo S G v)
+    (fn run (CxOk (NxBeta word idx addr len max pick replace rec t d x y) S mid (CxExit G n v))
+      (ZaoBeta inj sep word idx addr len max pick replace rec t d x y S mid G n v run goal
+        (fn F RwAddr k BiI f MsWord H RwAddr j BiI z MsWord L RwAddr m BiI w MsWord
+            first (rec x (BiS d) S mid F k f) lam (McWordEq (XzTag idx addr F f) (word Pk9))
+            opened (replace (XzArg idx addr F f) y BiZ BiZ HmHeadLimit F k H j z)
+            child (rec z (BiS d) H j L m w) bound (BiLt i (len L))
+            done (CxExit G n v (CxPut pick L (addr L i) w) m w)
+          (kids S t before seen (ZawApp word (XzTag idx addr S t) app) goal
+            (fn sx (KzSeen view S x) sy (KzSeen view S y)
+              (below x (BiS d) S mid F k f first (BiNext BiZ d nat) before sx goal
+                (fn out (ZasDone view lo S F f) sf (KzSeen view F f)
+                  (let u (XzArg idx addr F f) (let path (ZakPrep (view S) (view F))
+                    (out goal
+                      (fn safe (lo F) info (And (McLive (view F) f) path)
+                        (let prefix (right (McLive (view F) f) path info)
+                        (let body (right (KzSeen view F (XzFun idx addr F f)) (KzSeen view F u)
+                              (kids F f safe sf (ZavLam word (XzTag idx addr F f) lam)))
+                          (ZawHeadResume view lo idx addr len pick replace rec t d S u y F k H j z
+                            L m w G n v effect write below nat seen prefix safe body
+                            (ZasCarry view S F y prefix sy) opened child bound done))))))))))))))))))))
+
+; Induct over precisely the projected head steps. A mark or a typing
+; judgment is never required to obtain the preservation property.
+(thm ZawHeadReduce
+  (-> BiInj BiSep
+    (Pi view CxView lo JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize max BiI
+        pick CxMux replace JzRepl
+    (let head (JzTree (ZaoStep word idx addr len max pick replace))
+      (-> (ZawKids view lo word idx addr) (KzSubset replace (ZavOpenSpec view lo))
+          (ZasWrite view lo idx addr len pick)
+          (ZaoSlot view lo idx addr len) (Pi X RwAddr (-> (lo X) (ZasLive (view X))))
+          (Pi X RwAddr (-> (lo X) (ZfAll (view X))))
+          (JzSubset head (ZawHeadStrong view lo))))))
+  (fn inj BiInj sep BiSep view CxView lo JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize
+      max BiI pick CxMux replace JzRepl
+      kids (ZawKids view lo word idx addr) effect (KzSubset replace (ZavOpenSpec view lo))
+      write (ZasWrite view lo idx addr len pick) access (ZaoSlot view lo idx addr len)
+      index (Pi X RwAddr (-> (lo X) (ZasLive (view X))))
+      classes (Pi X RwAddr (-> (lo X) (ZfAll (view X))))
+    (let step (ZaoStep word idx addr len max pick replace)
+    (let head (JzTree step)
+    (let post (ZawHeadStrong view lo)
+      (ZaoInduct step post
+        (fn rec JzCall inside (JzSubset rec head) below (JzSubset rec post)
+            t MsWord d BiI S RwAddr b BiI G RwAddr n BiI v MsWord run (step rec t d S b G n v)
+            nat (BiNat d) before (lo S) seen (KzSeen view S t)
+          (let goal (ZawHeadResult view lo S G v)
+          (let i (FxFive (idx t)) (let memo (S (addr S i)) (let ok (CxExit G n v)
+          (let k (XzTag idx addr S t) (let x (XzFun idx addr S t) (let y (XzArg idx addr S t)
+          (let bind (McWordEq k (word Pk11)) (let app (McWordEq k (word Pk10))
+          (let body (JxLet word idx addr len max pick replace rec t d x y)
+          (let beta (NxBeta word idx addr len max pick replace rec t d x y)
+          (let save (HmWrite pick (addr S) (len S) max (idx t) t)
+          (let alt (CxIf app beta save)
+            (ZaoCases inj sep word idx addr len max pick replace rec t d S b G n v nat run goal
+              (fn mid BiI bound (BiLt i (len S)) nz (Not (McWordEq memo McZero)) done (ok S mid memo)
+                (ZawHeadHit view lo idx addr len t S G n v mid
+                  access (index S before) (classes S before) before seen bound nz done))
+              (fn mid BiI paid (FgCost HmHeadLimit d b mid) zero (McWordEq memo McZero)
+                  branch (CxOk (CxIf bind body alt) S mid ok)
+                (CxCase bind body alt S mid ok branch goal
+                  (fn isLet bind reduce (CxOk body S mid ok)
+                    (ZaoLet inj sep word idx addr len max pick replace rec t d x y S mid G n v reduce goal
+                      (fn H RwAddr j BiI z MsWord L RwAddr m BiI w MsWord
+                          opened (replace y x BiZ BiZ HmHeadLimit S mid H j z)
+                          child (rec z (BiS d) H j L m w) bound (BiLt i (len L))
+                          done (ok (CxPut pick L (addr L i) w) m w)
+                        (kids S t before seen (ZawLet word k isLet) goal
+                          (fn sx (KzSeen view S x) sy (KzSeen view S y)
+                            (ZawHeadResume view lo idx addr len pick replace rec t d S y x S mid
+                              H j z L m w G n v effect write below nat seen
+                              (ZarPrep view lo S S (ZarStart view lo S)) before sy sx
+                              opened child bound done))))))
+                  (fn skip (Not bind) rest (CxOk alt S mid ok)
+                    (CxCase app beta save S mid ok rest goal
+                      (fn isApp app reduce (CxOk beta S mid ok)
+                        (ZawHeadBeta inj sep view lo word idx addr len max pick replace rec
+                          t d S G n v mid kids effect write below nat before seen isApp reduce))
+                      (fn other (Not app) leaf (CxOk save S mid ok)
+                        (HmStore inj sep pick (addr S) (len S) max (idx t) t S mid ok leaf goal
+                          (ZawHeadBound view lo idx addr len pick t S mid t G n v
+                            write before seen seen))))))))))))))))))))))))))))
+
+; Use the replacement induction on the physical constructor. The final
+; projection retains the exit guard, handle liveness and type cache path.
+(thm ZawHeadRun
+  (-> BiInj BiSep
+    (Pi view CxView lo JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize max BiI
+        pick CxMux node KzNode
+    (let replace (KzTree (RzStep word idx addr len node))
+    (let head (JzTree (ZaoStep word idx addr len max pick replace))
+      (-> (ZawKids view lo word idx addr) (ZarNodes view lo node) (ZatRow view node)
+          (ZasWrite view lo idx addr len pick)
+          (ZaoSlot view lo idx addr len) (Pi X RwAddr (-> (lo X) (ZasLive (view X))))
+          (Pi X RwAddr (-> (lo X) (ZfAll (view X))))
+          (JzSubset head (ZawHeadPost view lo)))))))
+  (fn inj BiInj sep BiSep view CxView lo JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize
+      max BiI pick CxMux node KzNode
+      kids (ZawKids view lo word idx addr) nodes (ZarNodes view lo node) returned (ZatRow view node)
+      write (ZasWrite view lo idx addr len pick) access (ZaoSlot view lo idx addr len)
+      index (Pi X RwAddr (-> (lo X) (ZasLive (view X))))
+      classes (Pi X RwAddr (-> (lo X) (ZfAll (view X))))
+    (let step (RzStep word idx addr len node) (let replace (KzTree step)
+    (let head (JzTree (ZaoStep word idx addr len max pick replace))
+    (let loads (fn S RwAddr t MsWord ready (lo S) seen (KzSeen view S t)
+                 tag (BiLt (idx t) (len S)) first (BiLt (BiS (idx t)) (len S))
+                 second (BiLt (BiS (BiS (idx t))) (len S))
+               (kids S t ready seen))
+    (let effect (KzInduct (ZavOpenSpec view lo) step
+          (ZavOpenStep view lo word idx addr len node loads nodes returned))
+    (let strong (ZawHeadReduce inj sep view lo word idx addr len max pick replace
+          kids effect write access index classes)
+      (fn t MsWord d BiI S RwAddr b BiI G RwAddr n BiI v MsWord run (head t d S b G n v)
+          nat (BiNat d) before (lo S) seen (KzSeen view S t)
+        (left (ZasDone view lo S G v) (KzSeen view G v)
+          (strong t d S b G n v run nat before seen)))))))))))

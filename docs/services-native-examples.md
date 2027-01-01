@@ -48,7 +48,7 @@ receiver with `cell: None` also failed at argument construction.
 
 ## What the harness accepts
 
-The [fixture builder](../crates/kamotsu/src/native/harness/detached.rs)
+The [fixture builder](../toolchain/harness/th_owner.mkt)
 handles an explicit one-field linear constructor at the outermost argument
 of an example declared in the defining module. It accepts an absent option,
 a zero byte, the invalid POSIX handle sentinels `0` and `1`, or a non-linear

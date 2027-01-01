@@ -1,0 +1,197 @@
+// Read the Core and requests of the independent archive. Expected answers
+// are never passed to this program. The Core is trusted test data, with no
+// package or admission step. A refusal is an answer, a bad request is not.
+use cert_text::put;
+use cert_text::word;
+use cert_value::Doc;
+use image::Image;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+
+fn identifier(p: &Image, token: &[u8]) -> Option<usize> {
+    let id = parse_u64(&token)?;
+    let functions = image::get(&p,p.root,core_ids::PROGRAM_FNS);
+    if id >= image::len(&p,functions) as u64 { return None; }
+    Some(id as usize)
+}
+
+// Predicates and via steps use indices in the archive and qualified names
+// in the production policy. Resolve each one in the input image.
+fn qualified(p: &Image, token: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let id = identifier(&p,&token)?;
+    let f = image::item(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS),id);
+    let mut name: Vec<u8> = vec_new();
+    core_types::put_name(&p,image::get(&p,f,core_ids::FUNC_NAME),&mut name);
+    if leval_pure::function(&p,&name) != id { return None; }
+    Some(name)
+}
+
+fn counts(d: &mut Doc, table: usize, digits: &[u8]) -> Option<()> uses alloc {
+    let mut start = 0usize;
+    for i in 0usize..4 {
+        let end = find(&digits,b",",start);
+        if (i == 3) != (end == digits.len()) { return None; }
+        let n = parse_u64(&digits[start..end])?;
+        let name = word(&lcmp_request::METRICS,i+3);
+        lbench_json::put_count(&mut d,table,&name,n);
+        start = end+1;
+    }
+    Some(())
+}
+
+fn price(d: &mut Doc, root: usize, calls: usize, limits: usize, key: &[u8], value: &[u8]) -> Option<()> uses alloc {
+    if equal(&key,b"target") {
+        cert_value::put_text(&mut d,root,b"target",&value);
+        return Some(());
+    }
+    if equal(&key,b"statement") {
+        let t = cert_value::put_table(&mut d,root,b"statement");
+        return counts(&mut d,t,&value);
+    }
+    let end = find(&value,b"=",0);
+    if end == value.len() || end == 0 { return None; }
+    if equal(&key,b"call") {
+        let t = cert_value::put_table(&mut d,calls,&value[0..end]);
+        return counts(&mut d,t,&value[end+1..value.len()]);
+    }
+    if !equal(&key,b"limit") { return None; }
+    let n = parse_u64(&value[end+1..value.len()])?;
+    lbench_json::put_count(&mut d,limits,&value[0..end],n);
+    Some(())
+}
+
+fn policy(p: &Image, line: &[u8], n: usize, r: &mut lcmp_request::Request) -> Option<()> uses alloc,env,fs {
+    if n < 4 { return None; }
+    let mode = word(&line,3);
+    let mut problem: Vec<u8> = vec_new();
+    if !lcmp_request::option(&mut r,b"--prove-refinement",&mode,&mut problem) { return None; }
+    let mut d = cert_value::new();
+    let model = cert_value::table(&mut d);
+    let calls = cert_value::put_table(&mut d,model,b"calls");
+    let limits = cert_value::put_table(&mut d,model,b"limits");
+    let mut priced = false;
+    for i in 4usize..n {
+        let option = word(&line,i);
+        let middle = find(&option,b"=",0);
+        let key = cert_text::copy(&option[0..middle]);
+        let mut flag: Vec<u8> = vec_new();
+        let mut value: Vec<u8> = vec_new();
+        if equal(&option,b"improve") {
+            put(&mut flag,b"--deadline-policy");
+            put(&mut value,b"improve");
+        } else if equal(&option,b"contracts") {
+            put(&mut flag,b"--use-contracts");
+        } else {
+            if middle == option.len() { return None; }
+            let arg = cert_text::copy(&option[middle+1..option.len()]);
+            if equal(&key,b"via") || equal(&key,b"predicate") {
+                put(&mut flag,b"--");
+                put(&mut flag,&key);
+                let name = qualified(&p,&arg)?;
+                put(&mut value,&name);
+            } else if equal(&key,b"state") {
+                let at = find(&arg,b":",0);
+                if at == arg.len() { return None; }
+                let named = qualified(&p,&arg[at+1..arg.len()])?;
+                put(&mut flag,b"--state-predicate");
+                put(&mut value,&arg[0..at]);
+                put(&mut value,b"=");
+                put(&mut value,&named);
+            } else if equal(&key,b"policy") {
+                put(&mut flag,b"--expect-policy");
+                put(&mut value,&arg);
+            } else if equal(&key,b"laws") || equal(&key,b"metric") || equal(&key,b"deadline") {
+                put(&mut flag,b"--");
+                put(&mut flag,&key);
+                put(&mut value,&arg);
+            } else {
+                price(&mut d,model,calls,limits,&key,&arg)?;
+                priced = true;
+                continue;
+            }
+        }
+        if !lcmp_request::option(&mut r,&flag,&value,&mut problem) { return None; }
+    }
+    if priced {
+        let text = lbench_json::text(&d,model);
+        if !lcmp_prices::read(&text,&mut r.resources,&mut problem) { return None; }
+    }
+    if !lcmp_request::validate(&mut r,&mut problem) { return None; }
+    Some(())
+}
+
+fn answer(p: &Image, line: &[u8]) -> Option<()> uses alloc,env,fs,io {
+    let mut n = 1usize;
+    if line.len() == 0 || line[line.len()-1] == 32 { return None; }
+    for i in 0usize..line.len() {
+        if line[i] == 32 {
+            if i == 0 || line[i-1] == 32 { return None; }
+            n += 1;
+        }
+    }
+    if n < 3 { return None; }
+    let first = word(&line,0);
+    let second = word(&line,1);
+    let mode = word(&line,2);
+    let a = identifier(&p,&first)?;
+    let b = identifier(&p,&second)?;
+    let mut h = lcmp_model::heap(&p)?;
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let mut node = cert_value::NONE;
+    if equal(&mode,b"refine") {
+        let mut r = lcmp_request::request();
+        policy(&p,&line,n,&mut r)?;
+        let request = lcmp_request::node(&r,&mut d);
+        node = lcmp_refine::prove(&mut h,a,b,request,&r.pin,&mut d,&mut problem);
+    } else if equal(&mode,b"success") {
+        if n != 3 { return None; }
+        node = lcmp_prove::on_success(&mut h,a,b,&mut d,&mut problem);
+    } else {
+        let how = cert_text::word_index(b"auto syntactic structural scalar control-flow loop return-value full-state observational",&mode)?;
+        if n != 3 && how != lcmp_prove::OBSERVED { return None; }
+        let mut paths: Vec<u8> = vec_new();
+        for i in 3usize..n {
+            let path = word(&line,i);
+            put(&mut paths,&path);
+            cert_text::byte(&mut paths,0);
+        }
+        node = lcmp_prove::compare(&mut h,a,b,how,&paths,&mut d,&mut problem);
+    }
+    if node == cert_value::NONE {
+        if problem.len() == 0 { return None; }
+        print_bytes(b"no ");
+        print_bytes(&problem);
+    } else {
+        if problem.len() != 0 { return None; }
+        let text = lbench_json::text(&d,node);
+        print_bytes(b"yes ");
+        print_bytes(&text);
+    }
+    println();
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let core = std::file_args::read_argument(1,16777216)?;
+    let requests = std::file_args::read_argument(2,1048576)?;
+    let mut tail = [0u8;1];
+    if os_arg(3,&mut tail) != -2 { return None; }
+    let schema = image::schema()?;
+    let ty = wire::named(&schema,b"Program")?;
+    let p = image::decode(&schema,ty,&core)?;
+    let mut start = 0usize;
+    for i in 0usize..requests.len() {
+        if requests[i] == 10 {
+            answer(&p,&requests[start..i])?;
+            start = i+1;
+        }
+    }
+    if start == 0 || start != requests.len() { return None; }
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => { eprint_bytes(b"invalid Core image or comparison request\n"); 2 }, }
+}

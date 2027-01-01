@@ -20,12 +20,12 @@ once and packs its channels into a single integer.
 
 ## Fit and verify
 
-From the repository root, run the following commands.
+Run from the repository root with Clang available.
+Use `kamotsu` and `makotoc` from the same [Makoto 0.2 installation](../../README.md#build-from-source).
+For a [local build](../../docs/learn.md#try-an-example), put its `bin` directory first on `PATH`.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --locked --release -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
+tools=$(command -v kamotsu) && tools=${tools%/*}
 out="$(mktemp -d)"
 pkg=examples/learn-hidden-fold
 
@@ -51,8 +51,14 @@ the trees and expected scores. The launcher also needs Clang and `jq`.
 ```sh
 sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/hidden-fold.json"
+```
+
+For the self-hosted checks, [bootstrap the seed](../../toolchain/README.md#start-without-rust)
+once if it is missing.
+
+```sh
 sh toolchain/learn/hidden-check.sh target/toolchain/makoto-seed
-cargo test --locked --release -p kamotsu --test learn folded_vectors
+sh toolchain/learn/training/output_checks/check.sh target/toolchain/makoto-seed "$tools/kamotsu" hidden
 ```
 
 The [native benchmark](benchmark.sh) checks both implementations against
@@ -61,6 +67,8 @@ an independent calculation on 272 trees across five workloads. It records
 on a 64 KiB stack with a nonzero score only at the deepest input node.
 Pending calls can use heap memory proportional to depth.
 The [self-hosted benchmark](../../toolchain/learn/structured_outputs.mkt)
-measures iterative inference at widths 2 through 4. The integration test
-runs generated Makoto in the interpreter on a 16,385-level tree with
-contract checks enabled.
+measures iterative inference at widths 2 through 4. The
+[integration test](../../toolchain/learn/training/output_checks/check.sh)
+requires the width-one fit to fail without publishing a package. It then
+runs the automatically selected model on a 16,385-level tree with contract
+checks enabled and requires the result to be 130.

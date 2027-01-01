@@ -46,14 +46,15 @@ for name in general/model general/ordered general/parameters general/write hidde
     sequence/decoder sequence/encoder sequence/fit sequence/handoff sequence/heads sequence/sequence sequence/trials stream/count stream/rows stream/stream \
     stop/guard stop/stop stop/terminal predicate/classify predicate/decision predicate/feedback predicate/predicate predicate/split \
     function/deadline function/expressions function/full function/function function/ordering function/program function/rules length/gate \
-    structured/affine structured/attributes structured/beam structured/scalar dynamic/element dynamic/inputs dynamic/layout; do
+    structured/affine structured/attributes structured/beam structured/scalar dynamic/element dynamic/inputs dynamic/layout dynamic/columns \
+    writers/labels writers/row_layout writers/observe writers/tree_input records/panel records/record_core records/emit; do
     set -- "$@" "$root/toolchain/learn/$name"
 done
-for name in text clip decision program handoff stream loop stop sequence units edges columns hidden outputs feature graph dynamic; do set -- "$@" "$root/toolchain/learn/graph_command/lgra_$name"; done
+for name in text clip decision program handoff stream loop stop sequence units edges columns hidden outputs feature graph dynamic records; do set -- "$@" "$root/toolchain/learn/graph_command/lgra_$name"; done
 for name in text rows model body tree scalar vector ranks outputs task json report inputs forest observe fit ending decoder fits custom fold graphs train; do
     set -- "$@" "$root/toolchain/learn/structured_command/lstr_$name"
 done
 # The copies have no blanks in their names.
 # shellcheck disable=SC2086
 sh "$root/toolchain/build-tool.sh" "$compiler" "$root/toolchain/learn/structured_command/train_main.mkt" "$program" ${tests:+--tests "$tests"} --host \
-    --std "binary64 byte_index byte_writer bytes decimal directory float_shortest fs hex json json_object json_string json_text json_value little_endian makoto_digest path sha256 unicode utf8" -- "$@" $linked
+    --std "binary64 byte_index byte_writer bytes decimal directory float_shortest fs hex json json_object json_order json_string json_text json_value little_endian makoto_digest path sha256 unicode utf8" -- "$@" $linked

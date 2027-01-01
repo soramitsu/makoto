@@ -1,0 +1,60 @@
+// Exercise the published preview on a chain longer than the training limit.
+// The input has unit weights. Its expected length is independent of the
+// inferred representation and of the teacher's implementation.
+use image::get;
+use image::item;
+use int_heap::V;
+
+fn check() -> Option<bool> uses alloc,env,fs,io {
+    let file = std::file_args::path_argument(1)?;
+    let p = lproof_core::load(&file)?;
+    let id = leval_pure::function(&p,b"tree::preview");
+    if id == leval_pure::NOWHERE { return None; }
+    let f = item(&p,get(&p,p.root,core_ids::PROGRAM_FNS),id);
+    let params = get(&p,f,core_ids::FUNC_PARAMS);
+    if image::len(&p,params) != 1 { return None; }
+    let param = item(&p,params,0);
+    let slot = get(&p,param,core_ids::PARAM_LOCAL) as usize;
+    let local = item(&p,get(&p,f,core_ids::FUNC_LOCALS),slot);
+    let ty = get(&p,local,core_ids::LOCALDECL_TY);
+    if image::tag(&p,ty) != core_ids::TY_STRUCT { return None; }
+    let record = int_heap::STRUCT | (image::payload(&p,ty) << 32);
+    let mut x = int_state::exec(&p);
+    let constants = int_run::check_constants(&mut x,&p);
+    if constants.bad.len() != 0 || constants.undecided.len() != 0 { return None; }
+    int_state::reset(&mut x);
+    let depth = 8193usize;
+    let mut node = V { t: record, d: 0 };
+    for i in 0usize..depth {
+        let mut link = int_heap::plain(int_heap::NONE);
+        if i != 0 {
+            let child = int_heap::wrap_one(&mut x.h,int_heap::BOXED,node);
+            link = int_heap::wrap_one(&mut x.h,int_heap::SOME,child);
+        }
+        let d = int_heap::block(&mut x.h,4,2);
+        int_heap::set(&mut x.h,d,0,int_heap::number(core_ids::INTTY_U8,1));
+        int_heap::set(&mut x.h,d,1,link);
+        node = V { t: record, d: d };
+    }
+    let args = [node.t,node.d];
+    let empty: [u64; 0] = [];
+    let mut why: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,id as u64,&args,&empty,&mut why);
+    if frame == 0 { eprint_bytes(&why); return None; }
+    if !int_run::call(&mut x,&p,frame,true) || x.stop != int_state::RUNNING || !lproof_core::clean(&x) { return None; }
+    let values = x.returned;
+    let size = 2*depth+1;
+    if int_heap::kind(values) != int_heap::VECTOR || int_heap::len(&x.h,values.d) != size { return None; }
+    for i in 0usize..size {
+        let actual = int_heap::at(&x.h,values.d,i);
+        let expected = int_heap::number(core_ids::INTTY_U8,(i%256) as u64);
+        if actual.t != expected.t || actual.d != expected.d { return None; }
+    }
+    Some(true)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    if check() == Some(true) { return 0; }
+    eprint_bytes(b"deep tree count failed\n");
+    1
+}

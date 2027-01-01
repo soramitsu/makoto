@@ -3612,3 +3612,206 @@ err
 |     Kamotsu  native witnesses for shortflow: @
 |     Makotoc  proof replay accepted all 39 obligations (makoto-linear/4)
 none
+; finite_steps_together
+clear
+put source/Kamotsu.toml
+|[package]
+|name = "allocationretry"
+|version = "0.1.0"
+|edition = "2027"
+|
+|[toolchain]
+|makoto = "0.2.0"
+|proof_profile = "makoto-linear/4"
+|
+|[library]
+|modules = ["retry"]
+|
+|[capabilities]
+|alloc = true
+put source/README.md
+|# Compare allocation failures, including a failed retry
+|
+|The two [functions](src/retry.mkt) keep the first vertex value and
+|ignore the edges of a valid graph. One requests eight slots and the
+|other requests one. Each retries once on failure. The result on two
+|failures is `Err(AllocError)`, distinct from `Ok([])`.
+|
+|## Check and replay
+|
+|Run from the repository root with Clang and jq available.
+|
+|```sh
+|export CARGO_TARGET_DIR="$PWD/target/learn-demo"
+|cargo build --locked --release -p kamotsu -p makotoc
+|tools="$CARGO_TARGET_DIR/release"
+|pkg=examples/learn-allocations
+|out="$(mktemp -d)"
+|"$tools/kamotsu" --package "$pkg" learn --compare \
+|    --item retry::bulk --as retry::small \
+|    --prove-equivalent "$pkg/domain.json" --out "$out/checked"
+|"$tools/kamotsu" --package "$out/checked" learn --check-equivalence
+|cat "$out/checked/learn.json"
+|```
+|
+|The [domain](domain.json) requests `"allocation": "all"` for 88 graphs.
+|There are four one-vertex labels with two edge choices each, plus
+|sixteen two-vertex labelings with five choices each. Both functions
+|start at the beginning of the same stream of allocator answers on
+|each input. The checker counts only actual allocation attempts.
+|
+|| Failed attempts, zero based | Result | Paths |
+|| --- | --- | ---: |
+|| None | First vertex | 88 |
+|| 0 | First vertex after retry | 88 |
+|| 0 and 1 | Allocation error | 88 |
+|
+|A successful first attempt never uses a second answer. The proof
+|compares return tags and rows on all 264 reachable paths. It excludes
+|spare capacity, allocation counts and the allocator state left for a
+|caller. It makes no claim about physical memory pressure on a host
+|where different request sizes may succeed or fail independently.
+|
+|## Run the native failure benchmark
+|
+|```sh
+|sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
+|    --makotoc "$tools/makotoc" --report "$out/retry.json"
+|```
+|
+|The [driver](benchmark.sh) repeats the comparison and replay, checks
+|the package examples natively, then compiles release C with a local
+|[allocator hook](failure.h). The [harness](bench.c) checks the return
+|tag, attempt count and vector layout for each call. It compares all
+|256 possible first bytes per schedule, with 16 randomized timing pairs
+|per workload. Timings include injection, checks and freeing the result.
+put source/bench.c
+|// Append after the emitted functions. A zero output on failure is only
+|// written once the tag has been checked separately from the payload.
+|#define BATCH(name, fn, capacity)                                               \
+|int name(uint8_t *data, unsigned failures, uint8_t *out, size_t count) {         \
+|    mk_slice_uint32_t empty = {NULL, 0};                                        \
+|    for (size_t i = 0; i < count; ++i) {                                        \
+|        __asm__ __volatile__("" : : "r"(data) : "memory");                      \
+|        mk_slice_uint8_t x = {data + (i & 255), 1};                             \
+|        attempts = 0;                                                          \
+|        failed_prefix = failures;                                              \
+|        RESULT r = fn(&x, &empty, &empty);                                     \
+|        int bad = attempts != (failures ? 2 : 1) || r.tag != (failures == 2);   \
+|        if (!r.tag) {                                                          \
+|            mk_vec_uint8_t v = r.u.v0.f0;                                      \
+|            if (v.len != 1 || !v.ptr || v.cap != capacity) bad = 1;             \
+|            if (!bad) out[i] = v.ptr[0];                                       \
+|            free(v.ptr);                                                       \
+|        } else out[i] = 0;                                                     \
+|        if (bad) return 1;                                                     \
+|    }                                                                          \
+|    return 0;                                                                  \
+|}
+|
+|BATCH(reference, BULK, 8)
+|BATCH(candidate, SMALL, 1)
+put source/benchmark.sh
+|#!/bin/sh
+|set -eu
+|origin=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
+|. "$origin/../learn-sequence-graph/bench/run.sh"
+put source/d.json
+>{"kind": "graph", "max_nodes": 2, "max_edges": 1, "values": [0, 3, 7, 255]}
+put source/domain.json
+|{
+|  "kind": "graph",
+|  "max_nodes": 2,
+|  "max_edges": 1,
+|  "values": [0, 3, 7, 255],
+|  "allocation": "all"
+|}
+put source/failure.h
+|// Prepend to the emitted translation unit for this benchmark only.
+|#include <stdlib.h>
+|
+|static volatile unsigned failed_prefix, attempts;
+|static void *try_calloc(size_t n, size_t size) {
+|    attempts++;
+|    return attempts <= failed_prefix ? NULL : calloc(n, size);
+|}
+|
+|#define calloc(n, size) try_calloc(n, size)
+put source/src/retry.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    let mut i = 0u32;
+|    while i < 190000u32 invariant i <= 190000u32 decreases 190000u32 - i { i += 1; }
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 8);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 8);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError> {
+|    let mut out: Vec<u8> = vec_new();
+|    let mut i = 0u32;
+|    while i < 190000u32 invariant i <= 190000u32 decreases 190000u32 - i { i += 1; }
+|    if x.len() == 0 || src.len() != dst.len() {
+|        return Ok(out);
+|    }
+|    let ready = vec_try_reserve(&mut out, 1);
+|    if !ready {
+|        let again = vec_try_reserve(&mut out, 1);
+|        if !again {
+|            return Err(AllocError);
+|        }
+|    }
+|    vec_push(&mut out, x[0]);
+|    Ok(out)
+|}
+put source/src/retry.spec.mkt
+|pub fn bulk(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError>
+|    uses alloc
+|    ensures x.len() == 0 ==> is_ok(result);
+|
+|example bulk([7], [0], [0]) admits Ok([7]);
+|example bulk([], [], []) admits Ok([]);
+|example bulk([], [], []) forbids Err(AllocError);
+|
+|pub fn small(x: &[u8], src: &[u32], dst: &[u32]) -> Result<Vec<u8>, AllocError>
+|    uses alloc
+|    ensures x.len() == 0 ==> is_ok(result);
+|
+|example small([7], [0], [0]) admits Ok([7]);
+|example small([], [], []) admits Ok([]);
+|example small([], [], []) forbids Err(AllocError);
+run source
+arg learn
+arg --compare
+arg --item
+arg retry::bulk
+arg --as
+arg retry::small
+arg --prove-equivalent
+arg d.json
+arg --out
+arg @W/o
+exit 1
+out
+err
+|     Makotoc  front end checked allocationretry 0.1.0 (3 source files; Core sha256:2a95bdd230a95670292361604fca9ce78e1d475c45e2a9b837ace27f95b91848)
+|     Kamotsu  native witnesses for allocationretry: @
+|     Makotoc  proof replay accepted all 30 obligations (makoto-linear/4)
+| Interpreter  example retry::@example1 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example2 (retry::bulk contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example3 (retry::bulk contract forbids the stated outcome) ... ok
+| Interpreter  example retry::@example4 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example5 (retry::small contract admits the stated outcome, observed the same outcome) ... ok
+| Interpreter  example retry::@example6 (retry::small contract forbids the stated outcome) ... ok
+| Interpreter  6 of 6 tests and examples passed
+|error[K0603]: equivalence exceeds 100000000 combined interpreter steps
+none

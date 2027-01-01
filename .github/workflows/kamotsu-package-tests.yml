@@ -321,6 +321,9 @@ on:
       - 'formal/native/s1_production/**'
       - 'formal/native/cooperative/**'
       - 'formal/native/raw_runs/**'
+      - 'formal/lean/audit/S1/data_cases/**'
+      - 'formal/lean/audit/NativeProof/production/build.sh'
+      - 'formal/lean/audit/NativeProof/production/modules.awk'
       - 'formal/lean/audit/S1/raw_semantics.sh'
       - 'formal/lean/audit/S1/raw_data.sh'
       - 'formal/lean/audit/S1/data_full.sh'
@@ -1173,7 +1176,11 @@ jobs:
       - name: Test registry resolution, source locks and generator replay
         run: |
           sh toolchain/commands/check.sh --program target/makoto/bin/kamotsu builds fetch generate plan update workspace
-          sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu pasta-generator
+          # The second part reads two earlier revisions of the same library.
+          for revision in $(sed -n 's/^for revision in \(.*\); do$/\1/p' toolchain/package-tests/source-bundle-pasta.sh); do
+            git -C libraries/iroha_pasta fetch --depth=1 --no-tags origin "$revision"
+          done
+          sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu pasta-generator source-bundle-pasta
       # A part that this host cannot run says why, and check.sh then fails.
       - name: Test plan approval, replacement and shared witnesses
         run: |
@@ -1301,7 +1308,7 @@ jobs:
       fail-fast: false
       matrix:
         parts:
-          - host syntax certify image validate
+          - host syntax certify image validate library general
           - interp front
           - obligations
           - nativeproof nativesearch
@@ -1321,6 +1328,40 @@ jobs:
       - *take_programs
       - *unpack_programs
       - run: sh toolchain/check-tools.sh target/toolchain/makoto-seed ${{ matrix.parts }}
+
+  # The Lean replays of formal/native/raw_runs read programs, runs and
+  # obligations that Makoto generators wrote. An archive of such a replay stays
+  # valid when the interpreter, the validator or the obligation generator
+  # changes, as long as these files are the same. This job writes them anew, and
+  # those of every changed generator, and compares them with the stored digests.
+  generated-runs:
+    needs: programs
+    if: github.event_name != 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        runs:
+          - control
+          - data
+          - full
+          - static
+          - goals
+          - calls --family values
+          - calls --family loans
+          - calls --family slices
+          - calls --family vectors
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - *take_programs
+      - *unpack_programs
+      - name: Compare the generated files with the stored digests
+        run: |
+          export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
+          sh formal/native/raw_runs/run.sh ${{ matrix.runs }} --generated "$RUNNER_TEMP/generated"
 
   # No line coverage of the toolchain is measured. This is the coverage that
   # kamotsu reports for packages.
@@ -1619,7 +1660,11 @@ jobs:
           ar rcs "$prefix/lib/libblst.a" "$work/server.c.o" "$work/assembly.S.o"
       - name: Run every part of the commands
         if: matrix.group == 'commands'
-        run: JOBS=2 sh toolchain/commands/check.sh --program target/makoto/bin/kamotsu
+        # The second script repeats the command lines recorded with the former
+        # program and names each difference that is meant.
+        run: |
+          JOBS=2 sh toolchain/commands/check.sh --program target/makoto/bin/kamotsu
+          JOBS=2 sh toolchain/commands/replay/check.sh --program target/makoto/bin/kamotsu
       - name: Run the parts of this group
         if: matrix.parts
         env:
@@ -1699,6 +1744,8 @@ jobs:
             sha256sum "${!name}"
             echo "$name=${!name}" >> "$GITHUB_ENV"
           done
+      - name: Refuse changed text libraries and observations
+        run: bash formal/lean/audit/NativeProof/linked_text/test.sh
       - name: Check generated wide division against the arithmetic model
         run: bash formal/lean/audit/NativeProof/wide_division.sh --mutations
       - name: Check all emitted obligations and reject changed reports
@@ -2085,7 +2132,7 @@ jobs:
         run: |
           # The parts of check-tools.sh recipe, and the builds that need clang and lld.
           sh toolchain/recipe/check.sh --keep target/recipe target/toolchain/makoto-seed units screen windows_lists provider \
-            plain wide rebuilt selectors libc runtime tasks directory
+            plain wide rebuilt selectors libc runtime tasks directory windows_images
           bash crates/makoto-cgen/tests/runtime/linux-musl.sh
           JOBS=1 sh toolchain/package-tests/check.sh --program target/makoto/bin/kamotsu \
             service-gate service-gate-files service-gate-world service-wording proof-programs

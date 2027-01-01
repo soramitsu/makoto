@@ -501,7 +501,7 @@ before trusting the starter or its digest.
 The bootstrap image is a generated translation of the Makoto compiler.
 The verified S0 compiler, the previous seed and the locked package build
 all reproduced the same C. The [compiler](seed.qualification) and
-[rule selector](source-pinned/share.binary) pins cover 10,273 and 1,075
+[rule selector](source-pinned/share.binary) pins cover 10,302 and 1,075
 obligations respectively. Qualification replayed every original witness
 from both native releases.
 
@@ -1362,11 +1362,13 @@ patterns, exclusive arguments and fields that own storage remain outside
 this form.
 The [record index checks](record-index-test.sh) exercise aliases and
 name resolution across modules with identically named records. The
-qualified compiler scans the source when the optional declaration index
-exceeds the 16,384-cell catalog. The test puts an import, an alias and a
-referenced constant after 8,192 other constants and checks successful
-lookup and four refusals. The [larger index](#large-declaration-index)
-exercises the same cases with the declarations indexed.
+compiler has one table of 60,000 cells for functions, modules, records,
+imports, aliases and constants. It looks for an import among the entries
+of the importing module first. When the declarations beside functions and
+modules do not fit, the compiler discards their part of the index and
+falls back to scanning the source. The test puts an import, an alias and
+a referenced constant after 8,192 other constants and checks successful
+lookup and four refusals.
 
 The [big integer tests](bigint-test.sh) check `BigInt` and `BigUint`
 literals, signed division, bitwise operations, arithmetic right shift
@@ -1416,30 +1418,6 @@ postconditions and rejects unsupported ones. Checked byte sequence equality
 and concatenation can require snapshots of mutable inputs at entry. A
 failed snapshot allocation traps. Runtime checks use machine arithmetic.
 The separate source verifier covers only the subset described above.
-
-### Large declaration index
-
-The [experimental patch](maintainer/declaration-index/compiler.patch)
-reserves 16,384 more cells for records, imports, aliases and constants
-without raising the function and module limit. Its earlier
-[qualification](../docs/native-proof-tasks.md#compiler-lookup-for-large-observers-on-2026-12-31)
-covers a different compiler revision. Test it in a private copy from the
-repository root.
-
-```sh
-set -eu
-work=$(mktemp -d)
-cp -R toolchain/src "$work/src"
-patch -s -f -F 0 -p1 -d "$work/src" < toolchain/maintainer/declaration-index/compiler.patch
-sh toolchain/input.sh "$work/src" compiler statements expr storage scan modules symbols tokens number emit lex > "$work/index.input"
-sed 's/::compile;/::compile_checked;/;s/return compile(/return compile_checked(/' \
-    "$work/index.input" > "$work/index-checked.input"
-for variant in index index-checked; do
-    target/toolchain/makoto-seed < "$work/$variant.input" > "$work/$variant.c"
-    cc -std=c11 -O1 -Werror=return-type "$work/$variant.c" -o "$work/$variant"
-done
-sh toolchain/record-index-test.sh "$work/index" "$work/index-checked"
-```
 
 ## Audit an existing release
 
@@ -2195,7 +2173,7 @@ local before evaluating a call with a slice argument.
 
 [Linked models through 63](../docs/native-proof-tasks.md#archive-71-and-linked-model-63-on-2026-12-29)
 accounted for 98,166 source statements. The current verifier pin covers
-112,873 statements, including rules for byte offsets, nested writes,
+113,598 statements, including rules for byte offsets, nested writes,
 integer vectors and linked lemmas. The [standard library survey](../docs/native-proof-tasks.md#independent-library-and-release-replay-on-2026-12-30)
 matched 3,252 ordered statements across 23 of 118 imports. The other
 95 imports still need translation or proof support. The
@@ -2437,7 +2415,7 @@ Use `sh toolchain/maintainer/package.sh toolchain NEW_DIRECTORY` in a
 frozen checkout. The verifier tools and self-compiled executables lie
 outside both releases' source proofs. See the repository's
 [qualification measurements](../docs/native-proof-tasks.md#makoto-bootstrap-compiler)
-for the Rust observer command, remaining proof work and library gaps.
+for the observer command, remaining proof work and library gaps.
 
 ## Verify a locked package before building
 

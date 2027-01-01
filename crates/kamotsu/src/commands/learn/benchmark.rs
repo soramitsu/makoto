@@ -7,8 +7,6 @@ mod fixture;
 pub(super) mod paired;
 mod state;
 pub(super) use state::observe;
-#[cfg(test)]
-mod tests;
 
 use crate::native::WorkDir;
 use makoto_core::{FnId, Program};

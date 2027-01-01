@@ -164,6 +164,33 @@ kept every earlier pass and saved **2.36%** of calls on
 11,840 two-exception teachers. On 2,816 further teachers, misses
 fell from eight to seven.
 
+## Using the Makoto implementation
+
+For a package, pass `--induce --ranking adaptive` to `kamotsu learn`.
+The [training command](../toolchain/learn/training/ltrain_command.mkt)
+calls [`lwide_fit::train`](../toolchain/learn/wide_command/lwide_fit.mkt)
+for whole-value induction. [`lwide_program::learn`](../toolchain/learn/wide_command/lwide_program.mkt)
+fits the expression and handles requests for more observations.
+The [option parser](../toolchain/learn/package/lpkg_options.mkt) accepts
+`off`, `auto`, `boundary`, `exhaustive`, `guided`, `opaque`, `feedback`
+and `bit` for `--counterexamples`. The last three accept `--probe-limit`
+from 65,536 through 131,072 calls. Only `opaque` accepts `--probe-values`
+with a JSON file of 1 to 64 distinct `u64` values.
+
+For an [external teacher](learn-ranking.md#checking-a-fit-with-an-external-teacher),
+start a [Makoto session](../toolchain/learn/induction/checked.mkt) with
+`checked::start`, `checked::guided`, `checked::opaque`, `checked::feedback`
+or `checked::bit`. Whenever `checked::next` returns `bank::OPEN`, answer
+the proposed row once. Use `checked::answer` for a label,
+`checked::answer_orders` for a label with comparison orderings, or
+`checked::answer_bit` with `Some(bit)` when `checked::requested` is true.
+If the teacher cannot supply an answer, call `checked::reject`.
+Only `bank::FOUND` permits `checked::publish` to return the program.
+
+The implementation links below point to the current Makoto code. The
+measurements retain the build identifiers and search schedules used
+for each comparison.
+
 ## Search at equal budgets
 
 The [Makoto study](../toolchain/learn/induction/study.mkt)
@@ -204,7 +231,7 @@ development.
 The two operands in `(x ^ (x >> 1u32)) +% (y ^ (y >> 1u32))` each use
 five syntax nodes. Ordinary search has to reach the full eleven-node
 expression in size order. After both adaptive trials stall, the
-[search](../crates/makoto-learn/src/induction/search.rs) can use the
+[operand lookup](../toolchain/learn/induction/search.mkt) can use the
 values of one operand to look up the other. For a wrapping sum, subtract
 the known operand from each target answer modulo the output width.
 Look up that entire vector in the table for the output type. XOR and
@@ -275,7 +302,7 @@ Calls include interventions. The search counter excludes teacher calls,
 coverage checks and guard construction. All 168 off, boundary and auto
 runs reproduced the previous benchmark's work, queries and outcomes.
 
-The [probe generator](../crates/makoto-learn/src/induction/probes.rs)
+The [probe generator](../toolchain/learn/induction/probes.mkt) in the two-word study
 first tries word boundaries and related fields. The latter copy or
 transform a value from another field while preserving the rest of a
 training row. Shift distances that reveal mistakes can become u32 literal
@@ -301,11 +328,12 @@ inputs. Until that pair is queried, a black-box learner gets exactly
 the same answers as it would for ordinary XOR. Increasing the sampling
 budget by a small factor cannot reliably distinguish the two.
 
-With `--counterexamples guided`, the
-[Kamotsu collector](../crates/makoto-learn/src/induction/comparisons.rs)
-extracts the two comparison values from the checked function.
-The [Makoto collector](learn-ranking.md#reading-comparison-values-from-stored-core)
-can also read these operands from a stored Core image. The probe generator
+With `--counterexamples guided`, Kamotsu passes the checked Core image
+and the teacher’s function index to [`operands::values`](../toolchain/learn/induction/operands.mkt).
+It extracts the two comparison values in this example. The same collector
+can [read a stored Core image](learn-ranking.md#reading-comparison-values-from-stored-core).
+The [proposal stream](../toolchain/learn/induction/panels.mkt) first checks
+boundaries and related fields. Then the guided search
 tries each compatible value and zero on both axes. Every label still comes
 from executing the teacher. The generator checks all eight neighbors
 around the exceptional point before allowing a full-record equality
@@ -375,9 +403,10 @@ also rules out a point repair.
 The [Makoto benchmark](../toolchain/learn/induction/multiple.mkt)
 runs ten configurations on the same 96 tasks. It retains the original 56
 and adds five families at two widths and four seeds, with independent
-random streams. The learner sees 64 training rows and a callback.
-Only guided probes can inspect the teacher's comparison constants. The list experiments
-supply an unlabelled vocabulary. Feedback gets runtime comparison
+random streams. The learner starts with 64 training rows and uses a
+[query cache](../toolchain/learn/induction/queries.mkt) for further observations.
+Only guided probes can inspect the teacher's comparison constants. The list
+experiments supply an unlabelled vocabulary. Feedback gets runtime comparison
 orderings along with labels. A discovery means
 the first expression disagreed with at least one additional observation.
 A pass requires a returned program with no errors on that case's panel.
@@ -497,8 +526,9 @@ between the prediction and the teacher’s answer triggers a repair.
 The learner checks immediate neighbors before
 adding a point correction and checks the resulting expression against
 all training and probe labels. It uses the ordinary opaque search if
-the [comparison pass](../crates/makoto-learn/src/induction/feedback.rs)
-finds no disagreement.
+the [comparison pass](../toolchain/learn/induction/ordered.mkt) finds no
+disagreement. The [two-word study](../toolchain/learn/induction/feedback.mkt)
+uses the same sweep through `ordered::next` and `ordered::answer`.
 
 On the eight arbitrary pairs, the learner used **7,772** additional
 calls with 64 training rows per teacher. Of these, **722** were new
@@ -627,8 +657,9 @@ The [paired-teacher audit](../toolchain/learn/induction/labels.mkt)
 holds every exceptional input fixed and permutes which output bits flip
 there. It preserves the boundary answer in the mixed family. Each side
 gets its own fresh fit with the same 64 training inputs, an empty
-vocabulary and a scalar callback. The audit compares the full ordered
-sequence of inputs and answers, search counters and emitted expressions.
+vocabulary and a teacher that supplies only scalar labels. The audit
+compares the full ordered sequence of inputs and answers, search counters
+and emitted expressions.
 It separately spends any unused calls on distinct blind probes, without
 changing the expression. Scoring uses the original panel after both runs.
 The [Makoto teachers](../toolchain/learn/induction/pairs.mkt) use separate
@@ -751,12 +782,18 @@ if that count is odd. An empty trace gives false. The learner chooses
 when to request the bit. It receives no operands, guard identifiers,
 trace length, candidate values or source code. A teacher must be able
 to observe its comparisons.
-The CLI computes the trace internally even for ordinary probes. The
-bit count measures extra information delivered to the learner.
+
+The [package learner](../toolchain/learn/wide_command/lwide_program.mkt)
+uses [`lwide_teacher::query`](../toolchain/learn/wide_command/lwide_teacher.mkt)
+for ordinary labels in bit mode. On a bit request, `lwide_teacher::compared`
+collects the orderings and the learner reduces them to parity. The
+[two-word study](../toolchain/learn/induction/bit.mkt) drives the same
+[probe schedule](../toolchain/learn/induction/bit_probe.mkt). The bit count
+measures extra information delivered to the search.
 
 For a guard like `x == a && y == b`, sweeping `x` across `a` can flip
 the bit even when every label so far agrees with the candidate. The
-[search](../crates/makoto-learn/src/induction/bit.rs) bisects a change
+[search](../toolchain/learn/induction/bit_axis.mkt) bisects a change
 and tries each adjacent value of `x` while sweeping `y`. Only the
 teacher's label determines whether the prediction is wrong. The usual
 neighbor and cached-label checks still apply to all point corrections.
@@ -1006,7 +1043,7 @@ leave the rest of the input space unchecked.
 
 ### Resolving the remaining cancellations
 
-The [one-bit search](../crates/makoto-learn/src/induction/bit.rs) in
+The [one-bit search](../toolchain/learn/induction/bit_probe.mkt) in
 build `40e3dc12` recovered all 56 exceptional inputs on the 14 missed
 teachers. The previous build found four. The signal is unchanged. On
 each selected query the teacher returns the label and one parity bit.
@@ -1282,7 +1319,7 @@ visible at 512 ways, but another lay between consecutive cuts even
 at 32,768 ways. A probe at four
 sevenths of the way across a 2,048-way interval exposed that pair.
 
-The [search](../crates/makoto-learn/src/induction/bit.rs) still receives
+The [search](../toolchain/learn/induction/bit_probe.mkt) still receives
 only the label and one requested comparison bit. It gets no guard
 values, count of exceptions or teacher source. Regular bisection
 resolves the changes once a sample distinguishes them. Only wrong
@@ -1407,7 +1444,7 @@ checked inputs only.
 
 ### Shared guards and flat sweeps
 
-The [one-bit search](../crates/makoto-learn/src/induction/bit.rs)
+The [one-bit search](../toolchain/learn/induction/bit_probe.mkt)
 recovered all 11 exceptions on the three 32-bit teachers missed
 by `1ceebfc9`. The Rust driver used 64 training rows. All 15,509
 checks agreed with the independent reference. The teacher still
@@ -1554,7 +1591,7 @@ successive probes.
 
 ### Staggered retries and shorter sweeps
 
-The [one-bit search](../crates/makoto-learn/src/induction/bit.rs)
+The [one-bit search](../toolchain/learn/induction/bit_probe.mkt)
 receives a label on each call and one parity bit on selected calls.
 It gets no input-value hints, comparison operands, guard count or Core.
 The limits remain 34,816 probe attempts within 65,536 additional
@@ -1882,7 +1919,7 @@ one exception. The other two inner comparisons changed about 83.6%
 and 85.8% of the way through the same interval. At the old cuts of
 80% and 90% their combined parity was identical.
 
-The [search](../crates/makoto-learn/src/induction/bit.rs) now tries
+The [search](../toolchain/learn/induction/bit_detail.mkt) now tries
 one additional cut per inner interval. It alternates between 15% and
 85%, starting with 15% in interval zero. The 85% cut separates the
 hidden pair in interval 111. A bit opposite to both endpoints
@@ -2166,7 +2203,7 @@ in `--trio-holdout`. Two changes between samples left the endpoint
 bits equal. The learner needed one sample strictly inside each hidden
 interval to start the two missing bisections.
 
-The [revised sweep](../crates/makoto-learn/src/induction/bit.rs)
+The [revised sweep](../toolchain/learn/induction/bit_spacing.mkt)
 varies the cut positions over four consecutive cells. The two ends
 use reflected patterns. It retains the order of the unchanged cuts
 so earlier successes can still stop promptly. The learner uses the
@@ -2359,7 +2396,7 @@ to the benchmark. The limits remain 34,816 parity attempts and
   more were between 0.19% and 1.36% of a cell in the 128-way
   inner grid. A cut at 1/128 separated them.
 
-The [sweep](../crates/makoto-learn/src/induction/bit.rs) still
+The [sweep](../toolchain/learn/induction/bit_spacing.mkt) still
 spends two probes per cell on the final flat retry. It uses 5/16
 and 11/16, shifting the higher cut to 15/16 in the first cell of
 each group of eight and the lower cut to 1/16 in the last. When
@@ -2577,7 +2614,7 @@ missed all 28 exceptions.
 
 #### Which changes saved queries
 
-The [parity sweep](../crates/makoto-learn/src/induction/bit.rs)
+The [parity sweep](../toolchain/learn/induction/bit_spacing.mkt)
 mirrors its cuts across blocks of eight cells. With two changes
 visible from the start, it splits each eighth once and uses two
 additional cuts per cell, down from three. One option rounds two
@@ -2595,7 +2632,7 @@ Keeping that cut and varying the outer probe recovered it.
 Three visible changes leave no room for another pair under the
 four-point repair limit. The learner then bisects immediately,
 skipping any remaining dense word-edge probes. It also starts
-[ordinary probes](../crates/makoto-learn/src/induction/counterexamples.rs)
+[ordinary probes](../toolchain/learn/induction/counterexamples.mkt)
 on one training row for records with two to six fields of at least
 16 bits. The first boundary pass on two fields takes at most 96
 proposals. The learner completes the ordinary checks on an early
@@ -2736,7 +2773,7 @@ observations and the scoring panel.
 | 62064 | 64 | Two visible changes | 128 | 215/256 | 3,583 | 2,105 |
 | **Total** | | | | | **211,847** | **100,614** |
 
-The [sweep](../crates/makoto-learn/src/induction/bit.rs) starts
+The [sweep](../toolchain/learn/induction/bit_coarse.mkt) starts
 with 16 intervals per wide field. On a flat response across all
 fields it tries the missing midpoints before filling the edges.
 Three visible changes already justify bisection under the four-point
@@ -2865,7 +2902,7 @@ from zero. Sampling at 7/32 and 3/10 gave equal bits. The new 9/32
 probe lands at 28.125%, which separates the pair. Bisection then
 locates both changes. Only actual label discrepancies trigger repairs.
 
-The [sweep](../crates/makoto-learn/src/induction/bit.rs) applies this
+The [sweep](../toolchain/learn/induction/bit_spacing.mkt) applies this
 rule at the end of every eight-interval block, with the reflected
 23/32 cut at the start. It keeps the 3/10 cut, which an earlier
 teacher at seed 50004 still needs. Neither seeds nor teacher-specific
@@ -3003,7 +3040,7 @@ cover the sampled inputs.
 Build `aa546156` recovered two of four exceptions on each of six
 teachers. In each case two changes in the outer comparison fell
 between consecutive samples, so the parity at the samples agreed.
-The new [sweep](../crates/makoto-learn/src/induction/bit.rs) changes
+The new [sweep](../toolchain/learn/induction/bit_spacing.mkt) changes
 the spacing of mirrored probes. The same rules apply to every block
 of intervals. Only the benchmark knows the seed, input values and
 exception count.
@@ -3184,7 +3221,7 @@ the sampled inputs.
 
 ### Eight parity misses on wide and shared guards
 
-The [one-bit sweep](../crates/makoto-learn/src/induction/bit.rs)
+The [one-bit sweep](../toolchain/learn/induction/bit_probe.mkt)
 recovered **26 of 26 exceptions**, up from 10 in build `b69e8a33`.
 All eight replays used fewer teacher calls. The learner received
 labels and, on request, one parity bit per new row. It received no
@@ -3399,7 +3436,7 @@ grid. The percentages and cut are relative to that interval.
 | 89033 | 64-bit y | 32 | 63.56–67.73% | 2/3 |
 | 89126 | 64-bit x | 98 | 77.04–80.36% | 205/256 |
 
-These examples informed the [probe positions](../crates/makoto-learn/src/induction/bit.rs).
+These examples informed the [probe positions](../toolchain/learn/induction/bit_spacing.mkt).
 The learner repeats the same mirrored pattern in every block of
 eight intervals. The short sweep still shares 72 fine cuts per
 block. It now tries 5/16 and 11/32 together in the sixth interval
@@ -3595,7 +3632,7 @@ The first pair only became visible with the outer guard fixed.
 | 95067 | 64-bit x | 50 | 13.02–14.53% | 9/64 |
 | 98127 | 64-bit x | 122 | 21.74–22.14% | 7/32 |
 
-The [sweep](../crates/makoto-learn/src/induction/bit.rs) repeats
+The [sweep](../toolchain/learn/induction/bit_spacing.mkt) repeats
 these placements in every block and reflects them in the sixth
 interval. On the outer field, 23/256 covers part of the gap left by
 moving the first eighth. The short sweep still has 72 finer cuts per
@@ -3755,7 +3792,7 @@ that only refines visible changes would miss the entire teacher.
 | 103030 | 32-bit x | 1,266 of 2,048 | 28.12–29.56% | 31/128 to 21/64 | 37/128 |
 | 104064 | 32-bit x | 77 of 128 | 13.12–18.73% | 1/8 to 51/256 | 69/512 |
 
-The [learner](../crates/makoto-learn/src/induction/bit.rs) sees
+The [learner](../toolchain/learn/induction/bit_probe.mkt) sees
 labels and a single comparison parity bit on requested probes. Only
 a label disagreement can trigger a correction. The five replays
 informed the probe spacing. Seeds, input-value hints, code, comparison
@@ -3933,7 +3970,7 @@ bracket both changes.
 | 106017 | 32-bit y | 1,518 of 2,048 | 48.404–49.855% | 11/25 to 1/2 | 31/64 |
 | 110061 | 64-bit x | 58 of 128 | 14.958–18.380% | 9/64 to 7/32 | 23/128 |
 
-These replays informed the spacing. The [search](../crates/makoto-learn/src/induction/bit.rs)
+These replays informed the spacing. The [search](../toolchain/learn/induction/bit_probe.mkt)
 uses word widths, sampled labels and one parity bit per feedback query.
 The teacher supplies no input values, source, seed, exception count or
 comparison orderings. Only a label disagreement can trigger a correction.
@@ -4115,7 +4152,7 @@ The previous parity sweep (build `583ac54c`) missed five of 53,632
 panels. On each, two comparisons changed between probes with matching
 bits. Three pairs were on the outer field. The other two became
 observable only after fixing a shared outer guard and probing the
-inner field. In all five cases the revised [sweep](../crates/makoto-learn/src/induction/bit.rs)
+inner field. In all five cases the revised [sweep](../toolchain/learn/induction/bit_detail.mkt)
 sampled inside the gap and bisected the two resulting brackets.
 
 | Seed | Field | Interval, from zero | Pair inside interval | New probe |
@@ -4316,7 +4353,7 @@ from running the learned programs on the benchmark inputs.
 
 ### Fewer probes after two visible changes
 
-The [one-bit search](../crates/makoto-learn/src/induction/bit.rs)
+The [one-bit search](../toolchain/learn/induction/bit_probe.mkt)
 found all 19 exceptions on the five teachers missed by `ecfebf23`.
 Each miss came from two comparisons changing between probes.
 The outer probes saw the same bit on either side. On 119076 the
@@ -4559,7 +4596,7 @@ and recovered the three misses.
 
 #### How the probes recovered the eleven teachers
 
-The [one-bit search](../crates/makoto-learn/src/induction/bit.rs)
+The [one-bit search](../toolchain/learn/induction/bit_probe.mkt)
 recovered all eleven teachers missed by build `8081edca`. On each
 teacher, two comparisons changed between adjacent probes, so the
 parity bit agreed at the endpoints. A probe inside that gap exposed
@@ -4781,7 +4818,7 @@ Accuracy measures agreement on the tested inputs.
 
 ### Staggered probes for three hidden pairs
 
-The [one-bit search](../crates/makoto-learn/src/induction/bit.rs)
+The [one-bit search](../toolchain/learn/induction/bit_probe.mkt)
 found all twelve exceptions on the three teachers missed by
 `14fb2769`. Each teacher had two comparisons that changed between
 consecutive probes. Both endpoints returned the same bit. A probe
@@ -4991,7 +5028,7 @@ Accuracy measures agreement on the tested inputs.
 
 ### A shorter sweep for two-exception teachers
 
-The [one-bit search](../crates/makoto-learn/src/induction/bit.rs)
+The [one-bit search](../toolchain/learn/induction/bit_probe.mkt)
 recovered the three teachers missed by build `40f83d47`. In each
 case two comparisons changed between probes. The equal bits on
 either side concealed the pair. A probe between the two changes
@@ -5240,7 +5277,7 @@ Accuracy measures agreement on the tested inputs.
 
 ### Six hidden pairs and a shorter sweep
 
-The [one-bit search](../crates/makoto-learn/src/induction/bit.rs)
+The [one-bit search](../toolchain/learn/induction/bit_probe.mkt)
 recovered all six misses from build `a4e4f17a` and matched all
 31,050 evaluation rows. It found 24 exceptions, up from 12, with
 **50.79% fewer calls**. In each case two comparisons on the
@@ -5800,6 +5837,15 @@ check compares both rows of each of 123 focused replays with their
 parent panels. It excludes these replays when checking the
 [combined results](#query-costs-across-70528-panels). See the
 [expected counts and CSV checksums](../toolchain/learn/induction/archive.txt).
+
+To exercise the [package command](../toolchain/learn/training/induction-check.sh)
+with an installed Makoto build, set `bin` to the directory containing
+`kamotsu` and `makotoc`. The check includes accepted fits, invalid probe
+options and inputs outside the training set.
+
+```sh
+sh toolchain/learn/training/induction-check.sh target/toolchain/makoto-seed "$bin/kamotsu"
+```
 
 For individual reports, choose an unused output path for the executable.
 

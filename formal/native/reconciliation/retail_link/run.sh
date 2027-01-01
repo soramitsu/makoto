@@ -23,7 +23,7 @@ tool() {
     dest=$dir/$1
     src=$here/../$1
     if [ "$1" = image ]; then src=$here/../../image; fi
-    sh "$here/../../toolchain.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$src" "$dest" >&2 || return 1
+    sh "$here/../../toolchain.sh" --checker "$src" "$dest" >&2 || return 1
     echo "$dest"
 }
 trials=${VECTOR_TRIALS:-$(tool vector_trials)}

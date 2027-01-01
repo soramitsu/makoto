@@ -1,0 +1,61 @@
+; A trace of decoded local variables starts with none. Ordinary work
+; may preserve or drop locals. A new handle may appear only when the
+; counter advances and only at that successor serial.
+(def ZabPast (-> ZabMap MsState MsState Prop)
+  (fn quote ZabMap S MsState T MsState
+    (Pi a MsWord r BiI
+      (-> (ZabSeen T a) (BiSame (BiV r) (quote T a))
+          (And (ZabSeen S a) (BiSame (BiV r) (quote S a)))))))
+(type ZabInv (-> MsState BiI Prop))
+(def ZabTrace (-> ZabMap ZabInv)
+  (fn quote ZabMap S MsState c BiI
+    (Pi P ZabInv
+      (-> (Pi X MsState (-> (Pi r BiI (ZabUnused quote X r)) (P X BiZ)))
+          (Pi X MsState Y MsState j BiI (-> (P X j) (ZabPast quote X Y) (P Y j)))
+          (Pi X MsState Y MsState j BiI v MsWord
+            (-> (P X j) (ZabOrigin quote X Y v (BiS j)) (P Y (BiS j))))
+          (P S c)))))
+
+(def ZabGood (-> ZabMap ZabInv)
+  (fn quote ZabMap S MsState c BiI
+    (Pi P Prop (-> (-> (BiNat c) (ZabBound quote S c) (ZabUnique quote S) P) P))))
+
+(thm ZabHistory
+  (-> BiInj BiSep
+    (Pi quote ZabMap S MsState c BiI (-> (ZabTrace quote S c) (ZabGood quote S c))))
+  (fn inj BiInj sep BiSep quote ZabMap S MsState c BiI trace (ZabTrace quote S c)
+    (let good (ZabGood quote)
+      (trace good
+        (fn X MsState empty (Pi r BiI (ZabUnused quote X r))
+            P Prop give (-> (BiNat BiZ) (ZabBound quote X BiZ) (ZabUnique quote X) P)
+          (give (BiSelf BiZ)
+            (fn t MsWord r BiI seen (ZabSeen X t) local (BiSame (BiV r) (quote X t))
+              (empty r t seen local (BiLe r BiZ)))
+            (fn a MsWord t MsWord r BiI sa (ZabSeen X a) st (ZabSeen X t)
+                va (BiSame (BiV r) (quote X a)) vt (BiSame (BiV r) (quote X t))
+              (empty r a sa va (McWordEq t a)))))
+        (fn X MsState Y MsState j BiI prior (good X j) keep (ZabPast quote X Y)
+            P Prop give (-> (BiNat j) (ZabBound quote Y j) (ZabUnique quote Y) P)
+          (prior P
+            (fn nat (BiNat j) bound (ZabBound quote X j) unique (ZabUnique quote X)
+              (give nat
+                (fn t MsWord r BiI seen (ZabSeen Y t) local (BiSame (BiV r) (quote Y t))
+                  (keep t r seen local (BiLe r j) (bound t r)))
+                (ZabIssue inj sep quote X Y McZero j unique nat bound
+                  (fn t MsWord r BiI seen (ZabSeen Y t) local (BiSame (BiV r) (quote Y t))
+                      Q Prop old (-> (And (ZabSeen X t) (BiSame (BiV r) (quote X t))) Q)
+                      new (-> (And (BiEq r (BiS j)) (McWordEq t McZero)) Q)
+                    (old (keep t r seen local))))))))
+        (fn X MsState Y MsState j BiI v MsWord prior (good X j) issue (ZabOrigin quote X Y v (BiS j))
+            P Prop give (-> (BiNat (BiS j)) (ZabBound quote Y (BiS j)) (ZabUnique quote Y) P)
+          (prior P
+            (fn nat (BiNat j) bound (ZabBound quote X j) unique (ZabUnique quote X)
+              (give (BiNext BiZ j nat)
+                (fn t MsWord r BiI seen (ZabSeen Y t) local (BiSame (BiV r) (quote Y t))
+                  (issue t r seen local (BiLe r (BiS j))
+                    (fn old (And (ZabSeen X t) (BiSame (BiV r) (quote X t)))
+                      (BiNext r j (old (BiLe r j) (bound t r))))
+                    (fn new (And (BiEq r (BiS j)) (McWordEq t v))
+                      (let eq (left (BiEq r (BiS j)) (McWordEq t v) new)
+                        (eq (BiLe r) (BiSelf r))))))
+                (ZabIssue inj sep quote X Y v j unique nat bound issue)))))))))

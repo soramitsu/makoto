@@ -446,6 +446,3 @@ fn check(p: &Program, f: &SpecFn, existing: Option<&Definition>) -> R<Option<Lin
     let components = termination_components(p, f, def)?;
     Ok(emitted(f, def, helper, &rank, &components, tail, depth))
 }
-
-#[cfg(test)]
-mod tests;

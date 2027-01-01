@@ -84,6 +84,14 @@ while IFS='|' read -r name package rank options <&3; do
         module=$(printf '%s\n' "$options" | sed 's/.*--as \([a-z_0-9]*\)::.*/\1/')
         # shellcheck disable=SC2086
         "$programs/train" write "src/$module.mkt" "$tmp/work" "$rank" "$old" $options || { wrong "no source"; continue; }
+        if [ "$name" = feat ]; then
+            grep -Fxq '== small-graph-gather' "$tmp/show" || wrong "missing gather optimization"
+            awk '/^== rows / { rows++; n = NF - 2 } END { exit !(rows == 1 && n == 64) }' "$tmp/show" ||
+                wrong "expected 64 benchmark inputs"
+            if [ ! -f "$tmp/work/second.mkt" ] || cmp -s "$tmp/work/plain.mkt" "$tmp/work/second.mkt"; then
+                wrong "expected two different graph implementations"
+            fi
+        fi
         for form in plain second; do
             [ -f "$tmp/work/$form.mkt" ] || continue
             mv "$tmp/work/$form.mkt" "$tmp/work/src/$module.mkt"

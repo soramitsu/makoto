@@ -1,0 +1,242 @@
+// Independently check both selection and the claims replayed by the
+// installed package command. Only the proof member changes on the second run.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::text_is;
+use ltrain_timings::integer;
+use ltrain_messages::matches;
+use std::bytes::equal;
+
+struct Panel {
+    inputs: i64,
+    rows: i64,
+    empty: i64,
+    channels: i64,
+    held: i64,
+    emitted: i64,
+}
+
+fn panel(mode: &[u8], shape: &[u8]) -> Option<Panel> {
+    let tree = equal(&shape,b"tree");
+    if equal(&shape,b"switch") {
+        if !equal(&mode,b"sequence") { return None; }
+        return Some(Panel { inputs:11, rows:780, empty:2, channels:3, held:306, emitted:1692 });
+    }
+    if !tree && !equal(&shape,b"graph") { return None; }
+    if equal(&mode,b"stream") {
+        if tree { return Some(Panel { inputs:16, rows:1859, empty:1, channels:2, held:108, emitted:9288 }); }
+        return Some(Panel { inputs:16, rows:1859, empty:1, channels:1, held:270, emitted:23220 });
+    }
+    if equal(&mode,b"stop") {
+        if tree { return Some(Panel { inputs:20, rows:179, empty:6, channels:2, held:1584, emitted:10517 }); }
+        return Some(Panel { inputs:20, rows:603, empty:6, channels:1, held:1044, emitted:19361 });
+    }
+    if equal(&mode,b"predicate") {
+        if tree { return Some(Panel { inputs:26, rows:58, empty:10, channels:2, held:1584, emitted:777 }); }
+        return Some(Panel { inputs:24, rows:862, empty:3, channels:1, held:1620, emitted:4043 });
+    }
+    if !equal(&mode,b"sequence") { return None; }
+    if tree { return Some(Panel { inputs:16, rows:759, empty:1, channels:2, held:356, emitted:2570 }); }
+    Some(Panel { inputs:16, rows:921, empty:3, channels:1, held:348, emitted:1764 })
+}
+
+fn table(d: &Doc, n: usize) -> bool {
+    n != NONE && kind(&d,n) == cert_value::TABLE
+}
+
+fn decoder(d: &Doc, model: usize, mode: &[u8], width: i64) -> bool uses alloc {
+    if !text_is(&d,find(&d,model,b"output_scope"),b"sequence")
+        || integer(&d,model,b"output_channels") != width { return false; }
+    let dec = find(&d,model,b"decoder");
+    let step = find(&d,dec,b"transition");
+    if equal(&mode,b"sequence") {
+        if !text_is(&d,find(&d,dec,b"kind"),b"autoregressive") || integer(&d,dec,b"limit") != 255 { return false; }
+        return width != 3 || (matches(&d,find(&d,model,b"edge_weights"),b"[[1]]")
+            && matches(&d,step,b"[{\"weights\":[0,0,1,0,0],\"bias\":0},{\"weights\":[0,1,0,0,0],\"bias\":0},{\"weights\":[0,1,0,0,1],\"bias\":0}]"));
+    }
+    if !text_is(&d,find(&d,model,b"output_length"),&mode) { return false; }
+    let count = find(&d,model,b"count");
+    let stop = find(&d,model,b"stop");
+    if equal(&mode,b"predicate") {
+        let p = find(&d,model,b"predicate");
+        return count == NONE && stop == NONE && cert_value::is_true(&d,find(&d,p,b"before_emit"))
+            && text_is(&d,find(&d,p,b"limit"),b"steps") && table(&d,at(&d,p,b"tree.test"))
+            && (table(&d,at(&d,p,b"tree.yes")) || table(&d,at(&d,p,b"tree.no")));
+    }
+    if !text_is(&d,find(&d,dec,b"kind"),b"autoregressive") || !text_is(&d,find(&d,dec,b"index"),b"low-byte")
+        || !matches(&d,find(&d,dec,b"limit"),b"null") || find(&d,dec,b"length") != NONE { return false; }
+    if equal(&mode,b"stream") {
+        if !matches(&d,count,b"{\"source\":\"steps\",\"scale\":1,\"bias\":0}") { return false; }
+        if width == 1 { return matches(&d,step,b"[{\"weights\":[1,-1,0],\"bias\":0}]"); }
+        return matches(&d,step,b"[{\"weights\":[0,0,0,1,0],\"bias\":0},{\"weights\":[0,0,1,0,0],\"bias\":0}]");
+    }
+    if count != NONE { return false; }
+    if width == 1 {
+        return matches(&d,stop,b"{\"channel\":0,\"op\":\"<=\",\"rhs\":{\"constant\":3},\"before_emit\":true,\"limit\":\"steps\"}")
+            && matches(&d,step,b"[{\"weights\":[0,1,0],\"bias\":-1}]");
+    }
+    matches(&d,stop,b"{\"channel\":0,\"op\":\"<=\",\"rhs\":{\"channel\":1},\"before_emit\":true,\"limit\":\"steps\"}")
+        && matches(&d,step,b"[{\"weights\":[0,0,1,0,0],\"bias\":-1},{\"weights\":[0,0,0,1,0],\"bias\":1}]")
+}
+
+// Check the original claim before changing just one of its fields.
+fn altered(d: &mut Doc, claim: usize, mode: &[u8], scope: &[u8], p: &Panel) -> Option<bool> uses alloc {
+    let method = find(&d,claim,b"method");
+    if equal(&scope,b"domain.json") {
+        if !text_is(&d,method,b"exhaustive-interpreter-v1") || integer(&d,claim,b"inputs") != p.held
+            || integer(&d,claim,b"output_rows") != p.emitted || integer(&d,claim,b"coordinates") != p.emitted*p.channels { return None; }
+        if equal(&mode,b"sequence") { return Some(false); }
+        let steps = at(&d,claim,b"domain.steps");
+        if equal(&mode,b"predicate") {
+            if !matches(&d,steps,b"[0,2,17]") { return None; }
+            return Some(false);
+        }
+        if !matches(&d,steps,b"[0,1,257]") { return None; }
+        let last = cert_value::nth(&d,steps,2);
+        let changed = cert_value::integer(&mut d,if equal(&mode,b"stream") { 256 } else { 2 });
+        cert_value::replace(&mut d,last,changed);
+        return Some(true);
+    }
+    let teacher = find(&d,claim,b"teacher_digest");
+    let candidate = find(&d,claim,b"candidate_digest");
+    if teacher == NONE || candidate == NONE || kind(&d,teacher) != cert_value::STRING
+        || kind(&d,candidate) != cert_value::STRING || cert_value::same(&d,teacher,&d,candidate)
+        || !text_is(&d,find(&d,claim,b"domain"),&scope) { return None; }
+    if equal(&mode,b"stop") {
+        let unrolls = if p.channels == 1 { 1i64 } else { 0 };
+        if !text_is(&d,method,b"core-loop-v1") || integer(&d,claim,b"teacher_unrolls") != unrolls
+            || integer(&d,claim,b"teacher_peels") != 1-unrolls || integer(&d,claim,b"candidate_unrolls") != 0
+            || integer(&d,claim,b"candidate_peels") != 0 { return None; }
+        let changed = cert_value::integer(&mut d,unrolls+1);
+        cert_value::set(&mut d,claim,b"teacher_unrolls",changed);
+    } else if equal(&mode,b"predicate") {
+        if !text_is(&d,method,b"core-reserve-v1") || !text_is(&d,find(&d,claim,b"allocation"),b"successful")
+            || !text_is(&d,find(&d,claim,b"observations"),b"return-values")
+            || integer(&d,claim,b"teacher_reservations") != 2 || integer(&d,claim,b"candidate_reservations") != 1 { return None; }
+        let changed = cert_value::string(&mut d,b"all");
+        cert_value::set(&mut d,claim,b"allocation",changed);
+    } else {
+        let regions = integer(&d,claim,b"symbolic_regions");
+        if regions <= 0 || integer(&d,claim,b"decision_nodes") <= 0 { return None; }
+        if equal(&mode,b"stream") {
+            let count = integer(&d,claim,b"teacher_branches");
+            let other = integer(&d,claim,b"candidate_branches");
+            if !text_is(&d,method,b"core-control-v1") || other <= 0 || count < 0
+                || (p.channels == 2 && count <= other) { return None; }
+            let changed = cert_value::integer(&mut d,count+1);
+            cert_value::set(&mut d,claim,b"teacher_branches",changed);
+        } else {
+            if !text_is(&d,method,b"core-scalar-v1") || regions < 2 { return None; }
+            let changed = cert_value::integer(&mut d,0);
+            cert_value::set(&mut d,claim,b"symbolic_regions",changed);
+        }
+    }
+    Some(true)
+}
+
+fn check() -> Option<bool> uses alloc,env,fs,io {
+    let mode = std::file_args::path_argument(1)?;
+    let lines = std::file_args::read_argument(2,16777216)?;
+    if equal(&mode,b"refused") {
+        let code = std::file_args::path_argument(3)?;
+        let reason = std::file_args::path_argument(4)?;
+        return Some(ltrain_messages::refused(&lines,&code,&reason));
+    }
+    let saved = std::file_args::read_argument(3,16777216)?;
+    let replay = std::file_args::read_argument(4,16777216)?;
+    let shape = std::file_args::path_argument(5)?;
+    let scope = std::file_args::path_argument(6)?;
+    let item = std::file_args::path_argument(7)?;
+    let target = std::file_args::path_argument(8)?;
+    let mut d = cert_value::new();
+    // A comparison publishes the fields directly on the equivalence
+    // event. Only the envelope differs from the report on disk.
+    let direct = equal(&mode,b"allocations") || equal(&mode,b"nested-fusion") || equal(&mode,b"dependent-fusion");
+    let mut report = NONE;
+    if direct {
+        report = ltrain_messages::message(&mut d,&lines,b"equivalence");
+        if report == NONE { return None; }
+        let tag = find(&d,report,b"kind");
+        cert_value::remove(&mut d,report,tag);
+        let schema = cert_value::string(&mut d,b"makoto.learn.v1");
+        cert_value::set(&mut d,report,b"schema",schema);
+    } else {
+        let event = ltrain_messages::message(&mut d,&lines,b"learn");
+        report = find(&d,event,b"report");
+    }
+    let checked = ltrain_messages::message(&mut d,&replay,b"equivalence");
+    let mut why: Vec<u8> = vec_new();
+    let root = cert_json::any(&saved,&mut d,&mut why);
+    let claim = find(&d,root,b"equivalence");
+    if root == NONE || report == NONE || checked == NONE || claim == NONE
+        || !cert_value::same(&d,report,&d,root)
+        || !cert_value::same(&d,find(&d,checked,b"equivalence"),&d,claim)
+        || !text_is(&d,find(&d,root,b"schema"),b"makoto.learn.v1")
+        || !text_is(&d,find(&d,root,b"item"),&item) || !text_is(&d,find(&d,root,b"as"),&target)
+        || integer(&d,root,b"proof.assumptions") != 0 || integer(&d,root,b"proof.obligations") <= 0 { return None; }
+    if direct || equal(&mode,b"function") || equal(&mode,b"generalize") || equal(&mode,b"fusion")
+        || equal(&mode,b"length") || equal(&mode,b"counts") {
+        return sequence_claims::check(&mut d,root,&mode,&shape,&scope);
+    }
+    if equal(&mode,b"guard") {
+        let tree = equal(&shape,b"tree");
+        let guard = at(&d,root,b"model.predicate");
+        if !text_is(&d,at(&d,root,b"model.output_length"),b"predicate")
+            || !text_is(&d,find(&d,guard,b"index"),b"usize")
+            || !text_is(&d,find(&d,guard,b"limit"),b"steps")
+            || !cert_value::is_true(&d,find(&d,guard,b"before_emit"))
+            || find(&d,guard,b"tree") != NONE || !text_is(&d,find(&d,claim,b"domain"),&scope) { return None; }
+        let width = integer(&d,root,b"model.hidden_width");
+        let rows = integer(&d,root,b"validation.output_rows");
+        let method = find(&d,claim,b"method");
+        let name = find(&d,guard,b"function");
+        if tree {
+            return Some(width == 2 && rows == 58 && ltrain_timings::accepted(&d,root,26) > 0
+                && text_is(&d,name,b"tree::finished") && text_is(&d,method,b"core-reserve-v1"));
+        }
+        return Some(width == 1 && rows == 2404 && ltrain_timings::accepted(&d,root,16) > 0
+            && text_is(&d,name,b"flow::halt") && text_is(&d,method,b"core-identity-v1"));
+    }
+    if equal(&mode,b"fallible") {
+        return Some(equal(&shape,b"graph") && equal(&scope,b"domain.json")
+            && ltrain_timings::accepted(&d,root,16) == 2
+            && matches(&d,at(&d,root,b"model.layers.0.own"),b"[[1]]")
+            && matches(&d,at(&d,root,b"model.layers.0.incoming"),b"[[0]]"));
+    }
+    if equal(&mode,b"cyclic") {
+        return Some(integer(&d,claim,b"inputs") == 60
+            && matches(&d,at(&d,root,b"model.stop.rhs"),b"{\"constant\":3}"));
+    }
+    if equal(&mode,b"rising") {
+        return Some(ltrain_timings::accepted(&d,root,6) == 2
+            && matches(&d,at(&d,root,b"model.stop"),b"{\"channel\":0,\"op\":\">=\",\"rhs\":{\"context\":0},\"before_emit\":true,\"limit\":4096}")
+            && matches(&d,find(&d,claim,b"domain"),b"{\"kind\":\"graph\",\"max_nodes\":2,\"max_edges\":1,\"values\":[0,1,9,255]}"));
+    }
+    if equal(&mode,b"bit") {
+        return Some(ltrain_timings::accepted(&d,root,24) == 2
+            && matches(&d,at(&d,root,b"model.predicate.tree.test"),b"{\"op\":\"bit\",\"bit\":2,\"left\":{\"channel\":0}}"));
+    }
+    let p = panel(&mode,&shape)?;
+    let v = find(&d,root,b"validation");
+    let trials = if equal(&scope,b"domain.json") { 2usize } else { 1 };
+    if integer(&d,v,b"exact_lengths") != p.inputs || integer(&d,v,b"exact") != p.inputs
+        || integer(&d,v,b"empty_outputs") != p.empty || integer(&d,v,b"output_rows") != p.rows
+        || integer(&d,v,b"exact_coordinates") != p.rows*p.channels
+        || ltrain_timings::accepted(&d,root,p.inputs) != trials
+        || !decoder(&d,find(&d,root,b"model"),&mode,p.channels) { return None; }
+    let changed = altered(&mut d,claim,&mode,&scope,&p)?;
+    if changed {
+        let mut bytes: Vec<u8> = vec_new();
+        lmin_json::put_value(&mut bytes,&d,root);
+        print_bytes(&bytes);
+    }
+    Some(true)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    if check() == Some(true) { return 0; }
+    1
+}

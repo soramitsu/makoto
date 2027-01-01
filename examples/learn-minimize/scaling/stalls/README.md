@@ -55,7 +55,7 @@ compares best costs after each call.
 
 ### Why keep the two stall checks?
 
-We [removed the checks](broad.patch) in a separate copy. This allowed
+We removed the checks[^source-stalls-broad] in a separate copy. This allowed
 regrouping without the three strict center losses, and later restarts
 without a final window free of records. We tested [83 early](early.txt)
 and [eight delayed](late.txt) searches selected from the previous
@@ -275,7 +275,7 @@ temporary directory.
 
 The script also tests `stalls-broad`, which omits the stall checks.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-stalls-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -283,3 +283,7 @@ original Rust sources. Makoto reruns produce new timings.
 | Both versions of minimize.rs | `1fc66f31810c51936a649c1a13fe37b7c4c403713c8b06b3e0754cc698b923cf` |
 | Previous minimize/block.rs | `f6777e49f641f94b7ef112f2c2a6ed430070924e244f9538bae7b8673230df7d` |
 | Current minimize/block.rs | `262530daea8f0e9d81e2d0e07031ec21e115c63a5f0caf6595ea4c0578b9e23d` |
+
+[^source-stalls-broad]: `git show 955093ddf:examples/learn-minimize/scaling/stalls/broad.patch`
+
+[^source-stalls-previous]: `git show 955093ddf:examples/learn-minimize/scaling/stalls/previous.patch`

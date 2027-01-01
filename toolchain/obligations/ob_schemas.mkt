@@ -777,3 +777,38 @@ pub fn schemas(w: &mut World) -> Option<Schemas> uses alloc {
 }
 
 pub fn is_admitted(s: &Schemas, id: usize) -> bool { s.sums[id] == 1 || s.why[id] == 0 }
+
+// An emitted sum with another domain or another default is no sum. Source
+// cannot show this: the emitted domain is always the range of the elements.
+fn equation_cases() -> Option<()> uses alloc {
+    let mut t = ob_term::new_terms()?;
+    let list = ob_term::witness(&mut t);
+    let s = var(list,&mut t);
+    let f = ob_term::witness(&mut t);
+    let own = var(f,&mut t);
+    let b = ob_term::witness(&mut t);
+    let i = var(b,&mut t);
+    let h = ob_term::witness(&mut t);
+    let ints = leaf(INT_C,&mut t);
+    let zero = num(0,&mut t);
+    let one = num(1,&mut t);
+    let test = t1(b"(= (Makoto.Seq.len $0) 0)",s,&mut t);
+    let step = t2(b"(+ ($0 (Makoto.Seq.subrange $1 0 (- (Makoto.Seq.len $1) 1))) (Makoto.Seq.get $1 (- (Makoto.Seq.len $1) 1)))",own,s,&mut t);
+    let body = mk4(DITE,h,test,zero,step,&mut t);
+    let full = t2(b"(-> (<= 0 $0) (-> (< $0 (Makoto.Seq.len $1)) (& (<= 0 (Makoto.Seq.get $1 $0)) (<= (Makoto.Seq.get $1 $0) 18446744073709551615))))",i,s,&mut t);
+    let less = t2(b"(-> (<= 0 $0) (-> (< $0 (Makoto.Seq.len $1)) (& (<= 0 (Makoto.Seq.get $1 $0)) (<= (Makoto.Seq.get $1 $0) 18446744073709551614))))",i,s,&mut t);
+    let whole = mk3(FORALL,b,ints,full,&mut t);
+    let part = mk3(FORALL,b,ints,less,&mut t);
+    let any = yes(&mut t);
+    let good = ob_term::mk5(CDITE,ints,h,whole,body,zero,&mut t);
+    let open = ob_term::mk5(CDITE,ints,h,any,body,zero,&mut t);
+    let narrow = ob_term::mk5(CDITE,ints,h,part,body,zero,&mut t);
+    let other = ob_term::mk5(CDITE,ints,h,whole,body,one,&mut t);
+    assert sum_equation(good,own,s,&mut t);
+    assert !sum_equation(open,own,s,&mut t);
+    assert !sum_equation(narrow,own,s,&mut t);
+    assert !sum_equation(other,own,s,&mut t);
+    Some(())
+}
+#[test]
+fn equation_test() uses alloc { match equation_cases() { Some(_) => {}, None => { assert false; }, } }

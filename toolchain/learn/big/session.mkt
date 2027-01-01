@@ -226,10 +226,8 @@ pub fn pool(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
     }
     let floor = if output.lower { Some(output.lo) } else { None };
     let mut c = candidates::new(&rows,d,budget,target,floor);
-    rank(&measured,&mut c,&rows,d,&table,&mut proposal)?;
     let mut ids: Vec<usize> = vec_new();
     let mut values: Vec<BigInt> = vec_new();
-    if !candidates::resume(&mut c,&rows,&prior,&costs,&mut ids,&mut values) { return None; }
     let mut log = journal::empty();
     if save.len() != 0 {
         recorder::prepare(&mut log.record,&id,&axes[0..0],&rows[0..0])?;
@@ -238,6 +236,13 @@ pub fn pool(source: Source, id: &[u8], axes: &[Axis], output: &Axis,
             if !recorder::push(&mut log.record,Some(prior[i]),&rows[at..at+width],costs[i]) { return None; }
         }
         if begin(&mut log,&save,&resume,&raw) == None { issue.reason = UNWRITABLE; return None; }
+    }
+    // Publish the checked prefix before asking the guide about every row.
+    // Ranking must still precede replay so that a split run keeps its order.
+    if rank(&measured,&mut c,&rows,d,&table,&mut proposal) == None
+        || !candidates::resume(&mut c,&rows,&prior,&costs,&mut ids,&mut values) {
+        if !journal::finish(&mut log) { issue.reason = UNSAVED; }
+        return None;
     }
     while c.stop == run::ACTIVE {
         let k = match candidates::next(&mut c,&rows,&ids,&values) {

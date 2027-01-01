@@ -66,9 +66,9 @@ identifier. We designed them after inspecting these four cases, which
 limits what the four recoveries establish about new problems.
 
 Two alternatives illustrate why we checked the best cost at **every**
-budget. A [64-batch cycle](long.patch) on [2527](long.csv.gz) also hit
+budget. A 64-batch cycle[^source-crossing-long] on [2527](long.csv.gz) also hit
 on call 911 but gave a worse best cost than the previous version at
-755 budgets through 4,096. [Dropping the second-batch check](loose.patch)
+755 budgets through 4,096. Dropping the second-batch check[^source-crossing-loose]
 helped [572](loose.csv.gz) hit at 744 instead of 914, but lost ground
 at 21 budgets through 2,048. Both variants were rejected.
 
@@ -161,7 +161,7 @@ lets a signed saturating addition and a clamp implement the same bounds.
 The [input check](../check_inputs.mkt) matched all 869,120 proposals,
 including mixed spans and full-width coordinates.
 
-The [initial build](initial.patch) slowed down when ten dimensions
+The initial build[^source-crossing-initial] slowed down when ten dimensions
 cycled through six cached shuffles. At 640–694 dimensions and 256
 calls, the [initial replay](initial-pressure.csv.gz) and its repeats
 gave a ratio of 1.0388. The final version retains the twelve most
@@ -300,7 +300,7 @@ against `fourlate`. The ten-size timing control uses the Makoto policy
 `crossing-initial`. Some archived jobs overlapped in time, so timings
 will vary.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-crossing-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -309,3 +309,11 @@ original Rust sources. Makoto reruns produce new timings.
 | Updated minimize.rs | `07acc3d79d0bff0ac986936365cbe21da754db9e6facb7867ea34709b4f87a11` |
 | Previous minimize/block.rs | `e3b70b98b69d8f3ef84eb5707b5289676c4084eb920c386bc8aca0d140cf140f` |
 | Updated minimize/block.rs | `f3de981a614d6b3063a9e34550605fc207525c89303c8b590c5b004758541f2e` |
+
+[^source-crossing-long]: `git show 955093ddf:examples/learn-minimize/scaling/crossing/long.patch`
+
+[^source-crossing-loose]: `git show 955093ddf:examples/learn-minimize/scaling/crossing/loose.patch`
+
+[^source-crossing-initial]: `git show 955093ddf:examples/learn-minimize/scaling/crossing/initial.patch`
+
+[^source-crossing-previous]: `git show 955093ddf:examples/learn-minimize/scaling/crossing/previous.patch`

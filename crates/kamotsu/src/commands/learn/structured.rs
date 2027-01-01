@@ -1,6 +1,4 @@
 //! Score complete graph and tree predictions before native selection.
-#[cfg(test)]
-mod cases;
 mod custom;
 mod features;
 mod fold;
@@ -83,50 +81,6 @@ fn native_ranks(models: impl Iterator<Item = (Option<u64>, u64, bool)>) -> Vec<u
     // Retain the original order for native timing ties.
     ranks.sort_unstable();
     ranks
-}
-
-#[test]
-fn native_shortlist_includes_exact_wide_models_even_after_many_reducers() {
-    let reducers = std::iter::repeat_n((None, 1, false), 20);
-    let graphs = (1..=4).flat_map(|w| [7, 0, 0].map(|e| (Some(w), e, true)));
-    let ranks = native_ranks(reducers.chain(graphs));
-    assert_eq!(ranks, [0, 1, 2, 3, 4, 5, 6, 7, 21, 24, 27, 30]);
-}
-
-#[test]
-fn correct_roots_cannot_hide_errors_at_other_subtrees() {
-    let mut fit = Structured {
-        arguments: vec![vec![]],
-        labels: vec![255],
-        lengths: None,
-        output_length: OutputLength::Aligned,
-        output: None,
-        steps: 0,
-        digest: String::new(),
-        sampling: "provided",
-        config: Config {
-            max_error: 2,
-            objective: Objective::Accuracy,
-            architecture: Architecture::Auto,
-        },
-        trials: vec![],
-        models: vec![],
-    };
-    for err in [3, 2] {
-        fit.propose(
-            json!({"family":"fold", "hidden_width":2, "subtree_max_error":err}),
-            2,
-            vec![255],
-            "255u8".into(),
-            None,
-            None,
-        )
-        .unwrap();
-    }
-    assert_eq!(fit.trials[0]["rejection"], "error budget");
-    assert_eq!(fit.trials[0]["subtree_max_error"], 3);
-    assert_eq!(fit.models.len(), 1);
-    assert_eq!(fit.models[0].max_error, 2);
 }
 
 fn observe(p: &Program, id: FnId, args: &[Vec<Value>]) -> Result<(Vec<i64>, u64), String> {

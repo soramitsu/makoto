@@ -31,16 +31,17 @@ add learn/extrema '' heap
 add learn/plane '' report
 add learn/geometry '' forms views
 add learn/general '' model fit network tree bounded boosted ordered write distinct general_pool parameters general_search
-add learn/dynamic '' element layout inputs
+add learn/dynamic '' element layout inputs columns
 add src '' tokens lex
-add learn/records '' branches
+add learn/writers '' labels row_layout observe tree_input
+add learn/records '' branches panel record_core emit
 add learn/package lpkg_ options body
 add learn/evaluate_command leval_ types json
 add learn/minimize_command lmin_ json wide shape
 add learn/benchmark_command lbench_ json
 add learn/lookup_command llook_ signature
 add learn/structured_command lstr_ body model
-add learn/graph_command lgra_ text dynamic
+add learn/graph_command lgra_ text dynamic records
 # In the order of their dependencies. The command lists them after these.
 add learn/numeric_command lnum_ read rows shape dynamic measure heads text exact report fit
 standard="binary64 byte_index byte_writer bytes decimal directory file_args file_buffer file_snapshot float_shortest fs hex json json_filter

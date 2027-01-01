@@ -589,15 +589,15 @@ bash formal/search/search.sh --compiler target/makoto/bin/kamotsu --family data 
 
 **Status:** tested
 
-**Source:** [ordinary](../formal/search/goal_checks/src/main.mkt), [run](../formal/search/goal_claims.rs)
+**Source:** [ordinary](../formal/search/goal_checks/src/main.mkt), [run](../formal/search/observers/sg_run.mkt)
 
 **Depends on:** NP-05
 
-**Remaining:** This is an observation about these goals. Certificates come from the proof search and from an attack that tries each profile, each translation and each single proof step. Deeper proof trees come only from the search. Goals outside the evaluator's language are skipped. Measured with the former Rust observer and the Rust proof search on 2026-12-24.
+**Remaining:** This is an observation about these goals. Certificates come from the proof search and from an attack that tries each profile, each translation and each single proof step. Deeper proof trees come only from the search. Goals outside the evaluator's language are skipped. The numbers above were measured with the former Rust observer and the Rust proof search on 2026-12-24. The Makoto observer has not repeated all of these programs or the attack. On 2027-01-01 it changed 251 goals of 18 programs into 5,123 versions. The evaluator falsified 2,518 of them, and the checker accepted none.
 
 **Evidence:** 15,205 goals of 303 programs were changed into 105,475 versions. The evaluator found values that satisfy the hypotheses of 79,451 of them and falsify 32,776. The checker accepted none of the false goals and 14,429 of the unchanged ones. The attack tried 25,434,609 translations and submitted 0 certificates for false goals. So no translation of a false goal gave inequalities that contradict each other, and the verifier had nothing to refuse.
 
-**Negative controls:** 31 defects planted in the rules, one at a time. Each led to an accepted false goal.
+**Negative controls:** 31 defects planted in the rules, one at a time. Each led to an accepted false goal, with the former Rust observer and again with the Makoto observer on 2027-01-01. The Makoto runs used the boundary, rare and scope goals. `repeated-identity` needs `--hides`.
 
 **Reproduce:** [README.md](../formal/search/README.md)
 

@@ -26,7 +26,7 @@ verify() {
         exit 1
     fi
 }
-baseline=297a8a21704a8e1591d2d9aa111ac4c23e1fd89e791e334254cb50c2cac3c2d2
+baseline=f7fcde7f4415fe5498481613738fd631eade7eddc333dc7034c7cda6dd42eb0e
 frame > "$out/input"
 verify input "$baseline"
 if ! grep -Fxq "input $baseline" "$host/seed.qualification"; then
@@ -35,10 +35,10 @@ if ! grep -Fxq "input $baseline" "$host/seed.qualification"; then
 fi
 (cd "$out/src" && patch -s -f -F 0 -p1 < "$here/compiler.patch")
 frame > "$out/compiler.input"
-verify compiler.input a989057c6f0b6730ec0b57aca4c213e75b89304879c4d2e80c41b0d636887623
+verify compiler.input 93868b7fdcbc6e763974747291d961bba3b3997446a55276448dfee6f1733334
 sed 's/::compile;/::compile_checked;/;s/return compile(/return compile_checked(/' \
     "$out/compiler.input" > "$out/checked.input"
-verify checked.input d50d8f515363eed28b2f0e6bee042cf9f34048d28d0c9465afa90f8ba10a9979
+verify checked.input 54c4c7a3e6cfe85cf164fa153f21f0fcb873e25b96635069e6fc3a7b3e438c6e
 
 build() {
     "$seed" < "$out/$1.input" > "$out/$1.c"

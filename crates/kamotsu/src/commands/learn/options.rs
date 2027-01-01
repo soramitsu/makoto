@@ -117,18 +117,6 @@ pub(super) fn qualified(text: &str) -> Result<QName, String> {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct Minimize {
-    pub item: QName,
-    pub probes: usize,
-    pub at_most: Option<num_bigint::BigInt>,
-    pub inputs: Option<PathBuf>,
-    pub bounds: Option<Vec<[serde_json::Value; 2]>>,
-    pub guide: Option<QName>,
-    pub save: Option<PathBuf>,
-    pub resume: Option<PathBuf>,
-}
-
 // num-bigint also accepts underscores. Keep CLI coordinates and thresholds
 // in the same signed decimal format as the fixed-width path.
 pub(super) fn decimal(s: &str) -> Option<num_bigint::BigInt> {
@@ -137,76 +125,6 @@ pub(super) fn decimal(s: &str) -> Option<num_bigint::BigInt> {
         return None;
     }
     s.parse().ok()
-}
-
-impl Minimize {
-    /// Whether the search needs exact observations that can leave it.
-    pub fn traced(&self) -> bool {
-        self.guide.is_some() || self.save.is_some() || self.resume.is_some()
-    }
-
-    pub fn parse(args: &[String]) -> Result<Self, String> {
-        let (mut item, mut probes, mut at_most, mut inputs) = (None, None, None, None);
-        let mut minimize = false;
-        let mut bounds = None;
-        let (mut guide, mut save, mut resume) = (None, None, None);
-        let mut it = args.iter().map(String::as_str);
-        while let Some(flag) = it.next() {
-            let mut value = || {
-                it.next()
-                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
-                    .ok_or_else(|| format!("expected a value after `{flag}`"))
-            };
-            match flag {
-                "--minimize" if !minimize => minimize = true,
-                "--item" if item.is_none() => item = Some(qualified(value()?)?),
-                "--inputs" if inputs.is_none() && bounds.is_none() => {
-                    inputs = Some(value()?.into())
-                }
-                "--bounds" if bounds.is_none() && inputs.is_none() => {
-                    bounds = Some(
-                        serde_json::from_str(value()?)
-                            .map_err(|_| "--bounds expects a JSON array of [min, max] pairs")?,
-                    );
-                }
-                "--probes" if probes.is_none() => {
-                    probes = Some(
-                        value()?
-                            .parse::<usize>()
-                            .ok()
-                            .filter(|n| (1..=1024).contains(n))
-                            .ok_or("--minimize --probes takes 1..=1024")?,
-                    );
-                }
-                "--guide" if guide.is_none() => guide = Some(qualified(value()?)?),
-                "--save" if save.is_none() => save = Some(value()?.into()),
-                "--resume" if resume.is_none() => resume = Some(value()?.into()),
-                "--at-most" if at_most.is_none() => {
-                    let s = value()?;
-                    at_most =
-                        Some(decimal(s).ok_or("--at-most takes a Makoto integer in decimal")?);
-                }
-                _ => {
-                    return Err(format!(
-                        "unexpected or repeated minimization option `{flag}`"
-                    ))
-                }
-            }
-        }
-        if !minimize {
-            return Err("expected --minimize".into());
-        }
-        Ok(Self {
-            item: item.ok_or("--minimize requires --item MODULE::FN")?,
-            probes: probes.unwrap_or(64),
-            at_most,
-            inputs,
-            bounds,
-            guide,
-            save,
-            resume,
-        })
-    }
 }
 
 impl Options {

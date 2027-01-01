@@ -22,8 +22,9 @@ The proposals are adaptations for Makoto.
 
 ## Learn a one-pass fold
 
-The original [slice encoder](../crates/kamotsu/src/commands/learn/dynamic/sequence.rs)
-mapped a byte slice to its length, first and last values, minimum, maximum,
+The first seven [sequence features](../toolchain/learn/dynamic/layout.mkt)
+were the original encoder's entire description of a byte slice. They
+record its length, first and last values, minimum, maximum,
 nonzero count and sum. For example, `[1,2,3,4]` and `[1,3,2,4]` have identical
 features. The second has a drop from 3 to 2. No downstream predictor of these
 features can count drops exactly on both. The existing [recursive fold](learn.md#learn-a-recursive-tree-function)
@@ -114,11 +115,20 @@ values and the existing oversized-input fallback. Compare with
 [the slice examples](../examples/learn-shapes/README.md) on matched inputs
 and run contract replay on the emitted loop. Count fallback calls separately.
 
+The longest-run failure above applies to the 12-rule experiment.
+Today `auto` offers [nine ordered summaries](../toolchain/learn/general/ordered.mkt),
+including the lengths of the longest nonzero and equal runs.
+[`--architecture fold`](learn.md#learn-an-order-sensitive-fold) restricts
+the prediction to an integer affine expression. The
+[emitter](../toolchain/learn/dynamic/columns.mkt) generates only the
+selected updates. The [`drops` package check](../toolchain/learn/training/shapes-check.sh)
+tests two permutations and alternating slices of lengths 4,096 and 4,098.
+
 ## Fit trees to the error budget
 
-The [scalar tree](../crates/makoto-learn/src/tree.rs) chooses each split
+The [greedy scalar tree](../toolchain/learn/general/tree.mkt) chooses each split
 using squared error and predicts the midpoint of each leaf's label range.
-[Selection](../crates/makoto-learn/src/general.rs) enforces the maximum
+[Selection](../toolchain/learn/general/general_search.mkt) enforces the maximum
 absolute error on every supplied row. Those criteria can disagree.
 
 For inputs 0 through 5 with labels `[0,0,0,2,3,5]` and an allowance of 1,
@@ -144,9 +154,11 @@ from Makoto's integer error budget. It needs no general solver.
    interval to that boundary only deletes or shortens later intervals.
 3. Use midpoint predictions and balance the splits by interval count.
    Four intervals fit in depth two. Keep the ordinary candidates too.
-   The [exact-integer path](../crates/makoto-learn/src/exact/pieces.rs)
-   already tries long intervals with polynomial formulas. This proposal
-   targets the ordinary scalar path with constant leaves.
+   The [exact-integer path](../toolchain/learn/exact/segments.mkt)
+   already tries long intervals with polynomial formulas. The
+   [bounded scalar fitter](../toolchain/learn/general/bounded.mkt) uses
+   constant leaves. The command tries it with `--architecture tree`,
+   `error-tree` and `auto`.
 
 ### Comparison with the greedy fitter
 
@@ -211,9 +223,12 @@ levels or whole trees while refitting their leaf predictions.
 studies equivalence inside a calibrated region. Any full-domain claim in
 Makoto still needs the ordinary proof.
 
-The [implementation](learn.md#combine-shallow-integer-trees) fits two,
+The [boosted fitter](../toolchain/learn/general/boosted.mkt) fits two,
 four or eight depth-one or depth-two trees to signed residuals. It refits
 integer leaf values and checks every partial sum before the final clamp.
+Use [`--architecture boosted`](learn.md#combine-shallow-integer-trees)
+to request this family. The [study check](../toolchain/learn/boosted/check.sh)
+compares its results with the saved table and runs the module tests.
 The [comparison](learn-boosted.md) measures held-out sensor combinations,
 source size and native performance against the earlier families. It also
 tests the [native residual rules](../crates/makoto-learn/native/residual/README.md)
@@ -221,16 +236,21 @@ on matching unsigned inputs.
 
 ## Learn which expressions to try first
 
-[`--induce`](../crates/makoto-learn/src/induction/search.rs) normally
+The [`--induce` command](../toolchain/learn/wide_command/lwide_program.mkt)
+defaults to size order. The [search](../toolchain/learn/induction/search.mkt)
 enumerates by syntax size and retains one representative per typed
 behavior on current witnesses. [EcoSearch, AAAI 2025 and expanded 2026
 manuscript](https://arxiv.org/abs/2412.17330) schedules bottom-up search
 by costs known before generating each expression.
 
 [`--induce --ranking learned`](learn.md#induce-an-expression-from-whole-values)
-uses smoothed operator counts by input and result type from separate
-solved tasks. It converts them to positive integer costs and reserves a
-quarter of the work budget for size ordering. The learner retains the
+converts [smoothed operator counts](../toolchain/learn/induction/costs.mkt)
+from separate solved tasks into positive integer costs by input and
+result type. The
+[scheduler](../toolchain/learn/induction/schedule.mkt) reserves a quarter
+of the remaining work budget for size ordering, rounding up. If the
+learned order runs out of work or space, the fallback keeps the same
+distinguishing inputs. The learner retains the
 distinction between a value and a fault, conditional shortcuts,
 counterexample rounds and proof replay.
 
@@ -257,6 +277,13 @@ search. Two changes between probes can cancel in the parity bit.
 The paper's enumeration guarantee does not cover Makoto's evaluation and
 verification time.
 
+The [ranking study](../toolchain/learn/induction/check.sh) checks the
+deterministic columns against the recorded rows. The
+[package checks](../toolchain/learn/training/families-check.sh) compare
+size and learned ranking on a single field read. Separate
+[counterexample checks](../toolchain/learn/training/induction-check.sh)
+exercise the query limits, repairs and published functions.
+
 ## Other promising experiments
 
 The next choice depends on the workload.
@@ -265,9 +292,9 @@ The next choice depends on the workload.
 | --- | --- | --- |
 | Byte streams with memory | [Symbolic Mealy machines, TCS 2026](https://www.sciencedirect.com/science/article/abs/pii/S0304397526004032) learn which input symbols distinguish transitions. | Learn one output per byte from a resettable teacher, such as marking commas outside quotes. [Continuations](../crates/makoto-learn/native/continuations/README.md) already learns one word from parts of a fixed record. Test long distinguishing suffixes, state counts and query counts. Exhaustive product traversal can compare two explicit finite machines from reset. Sampled traces alone cannot. |
 | Graphs with cycles | [Jin et al., ICML 2024](https://proceedings.mlr.press/v235/jin24a.html) study pattern counts. [EB-GNN, ICML 2026](https://proceedings.mlr.press/v306/barcelo26a.html) passes messages along edges and triangles. | Add an optional count of directed triangles through the root. One directed six-cycle and two disjoint directed triangles with uniform node values give identical [incoming sums](learn.md#learn-a-multi-hop-graph-network) at every layer but different counts. Test relabelings, parallel edges, self-loops, workspace and latency on sparse and dense graphs. |
-| Nonuniform sorted keys | [Qin et al., 2025 preprint](https://arxiv.org/abs/2506.20139) compare error-bounded piecewise linear indexes. | Extend the [single stride](../crates/makoto-learn/src/lib.rs) to a few rational segments and a short correction window. Return only a checked unique match on a sorted slice. Fall back on duplicates, misses and unsafe arithmetic. Measure fallback rate and [throughput](../examples/learn/README.md) on clustered, shifted and changed slices. |
-| Expensive candidate pools | [Doumont et al., AISTATS 2026](https://proceedings.mlr.press/v300/doumont26a.html) found transformed linear models competitive in high-dimensional Bayesian optimization. | Compare a seeded Bayesian linear model with Thompson sampling against [nearest-neighbor search](../crates/makoto-learn/src/minimize.rs) on finite machine-integer pools. Rank untried rows only. Keep exact measured costs for winning and stopping. Compare calls to first satisfactory result and wall time, including model updates. |
-| Interactions on fixed tables | [Tensor Separation Learning, ICML 2026](https://proceedings.mlr.press/v306/liu26aw.html) fits sums of products of single-feature functions. | Try products of small integer step functions where the [digit-product fitter](../crates/makoto-learn/src/representation.rs) cannot request interventions. Compare with boosted trees on withheld grid cells and check all intermediate product bounds. |
+| Nonuniform sorted keys | [Qin et al., 2025 preprint](https://arxiv.org/abs/2506.20139) compare error-bounded piecewise linear indexes. | Extend the [single stride](../toolchain/learn/lookup/stride.mkt) to a few rational segments and a short correction window. Keep the [unique-match guard](../toolchain/learn/lookup/guard.mkt) on sorted slices. Fall back on duplicates, misses and unsafe arithmetic. Measure fallback rate and [throughput](../examples/learn/README.md) on clustered, shifted and changed slices. |
+| Expensive candidate pools | [Doumont et al., AISTATS 2026](https://proceedings.mlr.press/v300/doumont26a.html) found transformed linear models competitive in high-dimensional Bayesian optimization. | Compare a seeded Bayesian linear model with Thompson sampling against [nearest-neighbor search](../toolchain/learn/pool.mkt) on finite machine-integer pools. Rank untried rows only. Keep exact measured costs for winning and stopping. Compare calls to first satisfactory result and wall time, including model updates. |
+| Interactions on fixed tables | [Tensor Separation Learning, ICML 2026](https://proceedings.mlr.press/v306/liu26aw.html) fits sums of products of single-feature functions. | Try products of small integer step functions where the [digit-product fitter](../toolchain/learn/representation/expansion.mkt) cannot request interventions. Compare with boosted trees on withheld grid cells and check all intermediate product bounds. |
 
 ### Calibration for predictions on new data
 

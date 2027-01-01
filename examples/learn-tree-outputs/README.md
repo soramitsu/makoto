@@ -28,10 +28,12 @@ appended, these examples return an empty vector and discard partial results.
 
 Run from the repository root with the Makoto 0.2 toolchain, Clang and `jq`.
 
+Use `kamotsu` and `makotoc` from the same [installation](../../README.md#build-from-source).
+For a [local build](../../docs/learn.md#try-an-example), put its `bin` directory
+first on `PATH`.
+
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --locked --release -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
+tools=$(command -v kamotsu) && tools=${tools%/*}
 out="$(mktemp -d)"
 pkg=examples/learn-tree-outputs
 for pair in totals/root scores/each labels/both; do
@@ -61,11 +63,16 @@ can grow on the heap with tree depth.
 
 ## Benchmark
 
+The extra checks below use the [bootstrap compiler](../../README.md#rebuilding-a-compiler-in-makoto)
+at `target/toolchain/makoto-seed`.
+
 ```sh
 sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree-outputs.json"
 sh toolchain/learn/hidden-check.sh target/toolchain/makoto-seed
-cargo test --locked --release -p kamotsu --test learn owned_outputs
+sh toolchain/learn/training/output_checks/check.sh target/toolchain/makoto-seed \
+    "$tools/kamotsu" owned-nodes owned-incoming fallible root each both record
+sh toolchain/learn/training/families-check.sh target/toolchain/makoto-seed "$tools/kamotsu"
 ```
 
 The [native driver](benchmark.sh) compares both functions with an independent

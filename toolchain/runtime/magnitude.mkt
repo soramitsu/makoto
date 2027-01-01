@@ -76,24 +76,89 @@ fn zmag_push(dst: &mut [u32], radix: u32, digit: u32) {
     assert carry == 0;
 }
 
+// Read digit n - k of the value shifted left by s bits. Digits below the
+// lowest are zero.
+fn zmag_digit(a: &[u32], n: usize, k: usize, s: u32) -> u64 {
+    if k > n { return 0; }
+    let mut x = (a[n - k] as u64) << s;
+    if k < n { x = x | ((a[n - k - 1] as u64) >> (32 - s)); }
+    x & 4294967295
+}
+
+// Subtract q * b from the remainder and report whether q was one too large.
+// In that case the remainder has the product with q - 1 subtracted.
+fn zmag_step(r: &mut [u32], b: &[u32], n: usize, q: u64) -> bool {
+    let mut carry: u64 = 0;
+    let mut borrow: u64 = 0;
+    for j in 0..n {
+        let product = q * (b[j] as u64) + carry;
+        let low = 4294967296u64 + (r[j] as u64) - (product & 4294967295) - borrow;
+        r[j] = low as% u32;
+        carry = product >> 32;
+        borrow = 1u64 - (low >> 32);
+    }
+    let high = 4294967296u64 + (r[n] as u64) - carry - borrow;
+    r[n] = high as% u32;
+    if (high >> 32) != 0 { return false; }
+    let mut sum: u64 = 0;
+    for j in 0..n {
+        sum += (r[j] as u64) + (b[j] as u64);
+        r[j] = sum as% u32;
+        sum = sum >> 32;
+    }
+    sum += r[n] as u64;
+    r[n] = sum as% u32;
+    true
+}
+
+// Knuth's algorithm D. The remainder moves down one digit of a at a time and
+// keeps its scale. Only the leading digits that estimate a quotient digit are
+// read as if both sides had been shifted until the divisor's top bit is set.
 fn zmag_div(q: &mut [u32], r: &mut [u32], a: &[u32], b: &[u32]) {
-    assert zmag_width(&b) > 0 && q.len() >= a.len() && r.len() > b.len();
-    let mut i = a.len();
+    let n = zmag_width(&b);
+    assert n > 0 && q.len() >= a.len() && r.len() > b.len();
+    let mut s: u32 = 0;
+    while (b[n - 1] << s) < 2147483648u32
+        decreases 32 - s
+    {
+        s += 1;
+    }
+    let v = zmag_digit(&b, n, 1, s);
+    let w = zmag_digit(&b, n, 2, s);
+    let mut i = zmag_width(&a);
     while i > 0
         decreases i
     {
         i -= 1;
-        let mut k: u32 = 32;
-        while k > 0
-            decreases k
+        let mut j = n;
+        while j > 0
+            decreases j
         {
-            k -= 1;
-            zmag_push(&mut r, 2, (a[i] >> k) & 1);
-            if zmag_order(&r, &b) != 0 {
-                zmag_reduce(&mut r, &b);
-                q[i] = q[i] | (1u32 << k);
-            }
+            r[j] = r[j - 1];
+            j -= 1;
         }
+        r[0] = a[i];
+        let top = (zmag_digit(&r, n + 1, 1, s) << 32) | zmag_digit(&r, n + 1, 2, s);
+        let next = zmag_digit(&r, n + 1, 3, s);
+        let mut digit = top / v;
+        let mut rest = top % v;
+        if digit > 4294967295 {
+            rest += (digit - 4294967295) * v;
+            digit = 4294967295;
+        }
+        let mut tries: u32 = 2;
+        while tries > 0 && rest < 4294967296 && digit * w > ((rest << 32) | next)
+            decreases tries
+        {
+            digit -= 1;
+            rest += v;
+            tries -= 1;
+        }
+        if digit != 0 {
+            let large = zmag_step(&mut r, &b, n, digit);
+            if large { digit -= 1; }
+        }
+        q[i] = digit as u32;
     }
 }
 // Generate one extra limb so the high word is the result's sign

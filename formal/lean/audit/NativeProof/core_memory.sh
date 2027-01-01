@@ -26,8 +26,10 @@ observe original > original
 for label in opcode operands arguments branch; do
     observe "$label" > "$label" 2> "$label.log"
 done
-if observe callee > callee 2> callee.log; then
-    echo 'The interpreter observer accepted an unexpected reachable callee' >&2
+status=0
+observe callee > callee 2> callee.log || status=$?
+if [[ $status != 1 || -s callee ]] || ! grep -Fxq 'unexpected reachable function main::different_greater' callee.log; then
+    echo "The interpreter observer did not name the unexpected reachable callee (status $status)" >&2
     exit 1
 fi
 "$LIVE_KERNEL" "$work" "$here/live_kernel" > LiveKernel.lean

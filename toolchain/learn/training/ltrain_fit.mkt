@@ -11,37 +11,51 @@ use models::Term;
 const LOOKUP: usize = 0;
 const NUMERIC: usize = 1;
 const WARM: usize = 2;
+const STRUCTURED: usize = 3;
+const WIDE: usize = 4;
 
 pub struct Fit {
     kind: usize,
     lookup: llook_fit::Fit,
     numeric: lnum_fit::Fit,
     warm: lwarm_fit::Warm,
+    structured: lstr_package::Fit,
+    wide: lwide_fit::Fit,
 }
 
 pub fn train(p: &Image, a: usize, b: usize, o: &Options, params: &List, text: &[u8],
              big: bool, nodes: &mut Vec<Node>, terms: &mut Vec<Term>, problem: &mut Vec<u8>) -> Option<Fit> uses alloc,env,fs,io {
     if o.keys.len() != 0 {
         let lookup = llook_fit::train(&p,a,b,&o,&params,&mut problem)?;
-        let fit = Fit { kind: LOOKUP, lookup: lookup, numeric: lnum_fit::none(),
-                        warm: lwarm_fit::none() };
+        let fit = Fit { kind: LOOKUP, lookup: lookup, numeric: lnum_fit::none(), warm: lwarm_fit::none(),
+                        structured: lstr_package::none(&p,a,&o), wide: lwide_fit::none() };
         return Some(fit);
     }
     if o.warm_start {
         let warm = lwarm_fit::train(&p,a,&text,big,&o,&mut nodes,&mut terms,&mut problem);
         if problem.len() != 0 { return None; }
-        let fit = Fit { kind: WARM, lookup: llook_fit::none(), numeric: lnum_fit::none(),
-                        warm: warm };
+        let fit = Fit { kind: WARM, lookup: llook_fit::none(), numeric: lnum_fit::none(), warm: warm,
+                        structured: lstr_package::none(&p,a,&o), wide: lwide_fit::none() };
         return Some(fit);
     }
-    if o.policy > 0 || o.structure != lpkg_options::AUTO || o.output_length != lpkg_options::ALIGNED
-        || o.hops != lpkg_options::NONE {
-        put(&mut problem,b"this training command does not yet support that structure");
-        return None;
+    // Explicit wide requests own their refusals. Otherwise check trees
+    // and graphs before choosing between a wide and a numeric record.
+    let explicit = o.policy > 0 || o.structure == lpkg_options::BIT_TREE;
+    if !explicit && lstr_package::applies(&p,a,&o) {
+        let structured = lstr_package::train(&p,a,b,&o,&params,&mut problem)?;
+        let fit = Fit { kind: STRUCTURED, lookup: llook_fit::none(), numeric: lnum_fit::none(),
+                        warm: lwarm_fit::none(), structured: structured, wide: lwide_fit::none() };
+        return Some(fit);
+    }
+    if explicit || lwide_fit::automatic(&p,a,b,&o) {
+        let wide = lwide_fit::train(&p,a,b,&o,&params,&mut problem)?;
+        let fit = Fit { kind: WIDE, lookup: llook_fit::none(), numeric: lnum_fit::none(),
+                        warm: lwarm_fit::none(), structured: lstr_package::none(&p,a,&o), wide: wide };
+        return Some(fit);
     }
     let numeric = lnum_fit::train(&p,a,b,&o,&params,&mut problem)?;
-    let fit = Fit { kind: NUMERIC, lookup: llook_fit::none(), numeric: numeric,
-                    warm: lwarm_fit::none() };
+    let fit = Fit { kind: NUMERIC, lookup: llook_fit::none(), numeric: numeric, warm: lwarm_fit::none(),
+                    structured: lstr_package::none(&p,a,&o), wide: lwide_fit::none() };
     Some(fit)
 }
 
@@ -55,7 +69,9 @@ pub fn declaration(f: &Fit, files: &src_object::Object, base: &lpkg_snapshot::Ve
 }
 
 pub fn trials(d: &mut Doc, f: &Fit, o: &Options) -> ltrain_selection::Trials uses alloc {
-    let mut t = ltrain_selection::start(&mut d,o.native != lpkg_options::STATIC,f.kind == WARM);
+    if f.kind == STRUCTURED { return lstr_package::trials(&mut d,&f.structured,&o); }
+    let native = o.native == lpkg_options::NATIVE || (o.native == lpkg_options::NONE && f.kind != WIDE);
+    let mut t = ltrain_selection::start(&mut d,native,f.kind == WARM);
     if f.kind == WARM {
         let pairs = lwarm_fit::choices(&f.warm);
         for i in 0usize..pairs.len()/2 {
@@ -69,8 +85,8 @@ pub fn trials(d: &mut Doc, f: &Fit, o: &Options) -> ltrain_selection::Trials use
             let variant = lnum_fit::optimization(&f.numeric,&ranks);
             ltrain_selection::offer(&mut t,&ranks,&variant,b"");
         }
-    } else {
-        // A guarded lookup has one body, no ranked heads and no native variant.
+    } else if f.kind == LOOKUP || lwide_fit::choices(&f.wide) != 0 {
+        // Both guarded lookup and wide records have one unranked body.
         let choice: [usize; 0] = [];
         ltrain_selection::offer(&mut t,&choice,b"",b"");
     }
@@ -79,6 +95,14 @@ pub fn trials(d: &mut Doc, f: &Fit, o: &Options) -> ltrain_selection::Trials use
 
 pub fn body(f: &Fit, p: &Image, a: usize, b: usize, choice: &[usize], optimized: bool,
             out: &mut Vec<u8>, helper: &mut Vec<u8>, problem: &mut Vec<u8>) -> bool uses alloc,io {
+    if f.kind == STRUCTURED {
+        return lstr_package::body(&f.structured,&p,a,b,&choice,optimized,&mut out,&mut helper,&mut problem);
+    }
+    if f.kind == WIDE {
+        if choice.len() != 0 || optimized { put(&mut problem,b"invalid wide record choice"); return false; }
+        put(&mut out,&f.wide.body);
+        return true;
+    }
     if f.kind == NUMERIC {
         return lnum_fit::body(&f.numeric,&p,a,b,&choice,optimized,&mut out,&mut problem);
     }
@@ -101,6 +125,8 @@ pub fn body(f: &Fit, p: &Image, a: usize, b: usize, choice: &[usize], optimized:
 }
 
 pub fn model(d: &mut Doc, f: &Fit, nodes: &[Node], terms: &[Term], choice: &[usize]) -> usize uses alloc {
+    if f.kind == STRUCTURED { return lstr_package::model(&mut d,&f.structured,&choice); }
+    if f.kind == WIDE { return lwide_fit::model(&f.wide,&mut d); }
     if f.kind == NUMERIC { return lnum_fit::model(&mut d,&f.numeric,&choice); }
     if f.kind == WARM { return lwarm_fit::model(&mut d,&f.warm,&nodes,&terms,&choice); }
     llook_fit::model(&mut d,&f.lookup)
@@ -108,6 +134,10 @@ pub fn model(d: &mut Doc, f: &Fit, nodes: &[Node], terms: &[Term], choice: &[usi
 
 pub fn validate(d: &mut Doc, f: &Fit, q: &Image, a: usize, b: usize, target: &[u8], nodes: &[Node], terms: &[Term],
                 choice: &[usize], problem: &mut Vec<u8>) -> usize uses alloc,io {
+    if f.kind == STRUCTURED {
+        return lstr_package::validate(&mut d,&f.structured,&q,a,b,&choice,&mut problem);
+    }
+    if f.kind == WIDE { return lwide_fit::validate(&q,a,b,&f.wide,&mut d,&mut problem); }
     if f.kind == NUMERIC { return lnum_fit::validate(&mut d,&f.numeric,&q,b,&choice,&mut problem); }
     if f.kind == WARM {
         return lwarm_fit::validate(&mut d,&f.warm,&nodes,&terms,&q,&target,&choice,&mut problem);
@@ -120,6 +150,8 @@ pub fn validate(d: &mut Doc, f: &Fit, q: &Image, a: usize, b: usize, target: &[u
 
 pub fn cases(x: &mut int_state::Exec, p: &Image, f: &Fit, a: usize, b: usize, c: &mut lbench_cases::Cases,
              problem: &mut Vec<u8>) -> bool uses alloc,io {
+    if f.kind == STRUCTURED { return lstr_package::cases(&mut x,&p,&f.structured,a,b,&mut c,&mut problem); }
+    if f.kind == WIDE { put(&mut problem,&lwide_fit::UNMEASURED); return false; }
     if f.kind == NUMERIC { return ltrain_cases::numeric(&mut x,&p,&f.numeric,a,b,&mut c,&mut problem); }
     if f.kind == WARM { return ltrain_cases::warm(&mut x,&p,&f.warm,a,b,&mut c,&mut problem); }
     llook_probe::cases(&mut x,&p,&f.lookup,a,b,&mut c,&mut problem)

@@ -21,6 +21,8 @@ bench() { # STATUS EXAMPLE TRIALS ARGUMENT ...
 }
 # The report has these members with these values, given one in a line.
 states() { while read -r member; do must grep -qxF ".$member" report; done; }
+# The object at PATH has so many members, and so none that is not stated.
+members() { must test "$(AT=".$1." awk 'index($0, ENVIRON["AT"]) == 1' report | wc -l | tr -d ' ')" = "$2"; }
 # The contexts at PATH are these bytes and no others.
 contexts() { # PATH BYTE ...
     at=$1
@@ -43,7 +45,7 @@ shapes() { # SHAPE ...
         END {
             if (value[".sender_pairs"] != 65536 || value[".fallback_checks"] != 8 || value[".fit.proof.assumptions"] != 0 ||
                 value[".fit.equivalence.status"] != "\"proved\"") { print "another equivalence"; bad = 1 }
-            if (value[".learn_command_ns"] <= 0 || value[".equivalence_replay_ns"] <= 0) { print "no time for learning"; bad = 1 }
+            if (value[".learn_command_ns"] + 0 <= 0 || value[".equivalence_replay_ns"] + 0 <= 0) { print "no time for learning"; bad = 1 }
             for (w = 0; (".workloads[" w "].nodes") in value; w++) {
                 split(shape[w], f, " ")
                 equal("graphs", 16); equal("nodes", f[1]); equal("edges", f[2]); equal("steps", f[3])
@@ -51,7 +53,11 @@ shapes() { # SHAPE ...
                 each = int(65536 / (16 * (f[1] + f[2]) + f[4])); if (each < 1) each = 1
                 items = 16 * each
                 equal("items", items); equal("first_side[0]", 0); equal("first_side[1]", 1)
-                a = get("paired_batch_ns[0][0]"); b = get("paired_batch_ns[0][1]"); c = get("paired_batch_ns[1][0]"); d = get("paired_batch_ns[1][1]")
+                for (more = split("first_side[2] paired_batch_ns[0][2] paired_batch_ns[1][2] paired_batch_ns[2][0]", none, " "); more; more--)
+                    if ((".workloads[" w "]." none[more]) in value) { print "workload " w " has " none[more]; bad = 1 }
+                # As numbers: the parts of a line are text, and "10" is less than "5".
+                a = get("paired_batch_ns[0][0]") + 0; b = get("paired_batch_ns[0][1]") + 0
+                c = get("paired_batch_ns[1][0]") + 0; d = get("paired_batch_ns[1][1]") + 0
                 if (a <= 0 || b <= 0 || c <= 0 || d <= 0) { print "workload " w ": no time"; bad = 1; continue }
                 equal("learned_wins", (a > b) + (c > d))
                 near("exact_ns_per_item", (a + c) / (2 * items))
@@ -77,6 +83,7 @@ finite_domain.unseen 352
 finite_domain.output_rows 8874
 fit.equivalence.method "exhaustive-interpreter-v1"
 END
+members finite_domain 3
 set -- '1 1 0 0 0 16' '8 12 1 12 1 4' '8 12 257 3084 257 4' '8 12 513 4350 512 4' '64 4096 512 6144 512 4' '4096 0 1025 0 0 16' '4096 4096 65536 6144 512 4' '1 1 131073 3354 512 7'
 bench 0 learn-custom-stop 2 --all-inputs
 shapes "$@"
@@ -88,6 +95,7 @@ finite_domain.output_rows 16835
 fit.model.predicate.function "flow::halt"
 fit.equivalence.method "core-identity-v1"
 END
+members finite_domain 3
 bench 0 learn-function-graph 2 --failures
 shapes "$@"
 states << 'END'
@@ -98,6 +106,7 @@ finite_domain.output_rows 532
 fit.equivalence.method "exhaustive-allocations-v1"
 fit.equivalence.paths 56
 END
+members finite_domain 3
 bench 0 learn-generalize-graph 2
 shapes '1 1 0 0 0 16' '8 12 1 8 1 8' '8 12 257 2056 257 8' '8 12 768 5160 765 8' '64 4096 512 3414 512 9' '4096 0 1025 4112 257 0' '4096 4096 65536 4973 765 9' '1 1 131073 5568 765 8'
 states << 'END'
@@ -112,6 +121,8 @@ native_contexts.outside_both_fixtures 230
 fit.model.output_length "generalize"
 fit.equivalence.method "exhaustive-interpreter-v1"
 END
+members finite_domain 4
+members native_contexts 3
 contexts .training_contexts 2 4 6 8 10 12 14 16 20 24 28 38 40 52 66 80 102 130 178 222 252
 contexts .proof_fixture_contexts 0 1 3 39 251
 workload=0

@@ -5,10 +5,10 @@ tool() {
     if test "$1" = image; then src=$here/../../image; fi
     case $1 in
         scalar_suffix|path_schedule)
-            # These follow the pinned std of the self-hosted driver.
+            # These follow the pinned std of the self-hosted driver. KAMOTSU
+            # still comes first, because it checks the obligations.
             if test -n "${MAKOTO_DRIVER:-}"; then
-                # The ordinary mode builds the program without its examples.
-                sh "$here/../../toolchain.sh" --ordinary "$MAKOTO_DRIVER" "$src" "$dir/tool-$1" >&2 || return 1
+                sh "$here/../../toolchain.sh" --checker "$src" "$dir/tool-$1" >&2 || return 1
                 echo "$dir/tool-$1"
                 return
             fi ;;

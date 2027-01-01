@@ -1,0 +1,40 @@
+; Two guards select one of three flows. All of them share the
+; starting heap, the budget and the exit.
+(def ZakSwitch (-> Prop Prop JzFlow JzFlow JzFlow JzFlow)
+  (fn p Prop q Prop A JzFlow B JzFlow C JzFlow
+      S RwAddr b BiI E RwAddr r BiI w MsWord
+    (CxOk (CxIf p (JzSend A) (CxIf q (JzSend B) (JzSend C))) S b (CxExit E r w))))
+
+; A successful run exposes the chosen flow at the final exit with
+; the guards which led to it. No guard needs to be decidable.
+(thm ZakSplit
+  (Pi p Prop q Prop A JzFlow B JzFlow C JzFlow
+      S RwAddr b BiI E RwAddr r BiI w MsWord
+    (-> (ZakSwitch p q A B C S b E r w)
+        (Pi P Prop
+          (-> (-> p (A S b E r w) P)
+              (-> (Not p) q (B S b E r w) P)
+              (-> (Not p) (Not q) (C S b E r w) P)
+              P))))
+  (fn p Prop q Prop A JzFlow B JzFlow C JzFlow
+      S RwAddr b BiI E RwAddr r BiI w MsWord
+      success (ZakSwitch p q A B C S b E r w)
+      P Prop
+      useA (-> p (A S b E r w) P)
+      useB (-> (Not p) q (B S b E r w) P)
+      useC (-> (Not p) (Not q) (C S b E r w) P)
+    (let ok (CxExit E r w)
+    (let rest (CxIf q (JzSend B) (JzSend C))
+    (let leave (fn F JzFlow run (CxOk (JzSend F) S b ok)
+          (run (F S b E r w)
+            (fn H RwAddr n BiI v MsWord branch (F S b H n v) exit (ok H n v)
+              (exit (F S b) branch))))
+      (CxCase p (JzSend A) rest S b ok success P
+        (fn yes p run (CxOk (JzSend A) S b ok)
+          (useA yes (leave A run)))
+        (fn no (Not p) run (CxOk rest S b ok)
+          (CxCase q (JzSend B) (JzSend C) S b ok run P
+            (fn yes q next (CxOk (JzSend B) S b ok)
+              (useB no yes (leave B next)))
+            (fn nq (Not q) next (CxOk (JzSend C) S b ok)
+              (useC no nq (leave C next)))))))))))

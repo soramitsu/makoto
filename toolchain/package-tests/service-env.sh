@@ -49,14 +49,44 @@ cd ..
 note 'The examples in the interpreter and in native code'
 copy "$fixtures/services/$name" examples
 cd examples
+# On Windows also what the calls give for an argument of the test program and
+# for a variable of the process. The interpreter has neither as an input.
+windows=
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=yes ;; esac
+if [ -n "$windows" ]; then
+    once Kamotsu.toml 'env = true' 'env = true
+io = true'
+    cat >> src/main.mkt << 'END'
+
+#[test]
+fn process_inputs() uses env, io {
+    let mut bytes: [u8; 16] = [0u8; 16];
+    let a = os_arg(1, &mut bytes);
+    let b = os_env_get(b"PROCESSOR_ARCHITECTURE", &mut bytes);
+    print_int(a);
+    println();
+    print_int(b);
+    print_bytes(&bytes);
+}
+END
+fi
 if [ "$(uname -sm)" = 'Darwin arm64' ]; then json test --native --sanitize; else json test --native; fi
 brief
+if [ -n "$windows" ]; then
+    must test "$status" = 0
+    must grep -qxF 'test native main::process_inputs passed' "$log/$step.out"
+    grep -v '^test [a-z]* main::process_inputs ' "$log/$step.out" > "$log/kept" || :
+    mv "$log/kept" "$log/$step.out"
+fi
 # Every mode runs the same examples, and none is skipped or fails. The
 # transcript keeps the names of one mode, because not every host has all.
 for mode in interpreter native asan tsan; do
     sed -n "s/^example $mode \\(.*\\) passed\$/\\1/p" "$log/$step.out" | sort > "$log/$mode"
 done
-must grep -q '^env::@example1$' "$log/interpreter"
+# The transcript leaves out the examples of the library, which grows.
+last=0
+while [ $last -lt 10 ] && grep -qxF "env::@example$((last+1))" "$log/interpreter"; do last=$((last+1)); done
+note "env::@example1 to $last pass"
 must cmp "$log/interpreter" "$log/native"
 if [ "$(uname -sm)" = 'Darwin arm64' ]; then
     must cmp "$log/interpreter" "$log/asan"

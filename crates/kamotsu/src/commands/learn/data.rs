@@ -193,16 +193,6 @@ pub(super) fn benchmark_indices(rows: usize, limit: usize) -> impl Iterator<Item
     })
 }
 
-#[test]
-fn benchmark_cases_cover_both_sides_of_the_diagonal() {
-    let rows: Vec<_> = benchmark_indices(65536, 256).collect();
-    assert_eq!((rows.len(), rows[0], rows[255]), (256, 0, 65535));
-    assert!(rows.windows(2).all(|w| w[0] < w[1]));
-    assert!(rows.iter().filter(|&&i| i % 256 < i / 256).count() > 80);
-    assert!(rows.iter().filter(|&&i| i % 256 > i / 256).count() > 80);
-    assert!(benchmark_indices(12, 64).eq(0..12));
-}
-
 // Include boundaries and zero. SplitMix64 supplies a stable word per
 // coordinate even when the product cannot fit a machine word.
 fn sample(bounds: &[Bounds], n: usize) -> Vec<Vec<i64>> {

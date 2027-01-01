@@ -319,15 +319,14 @@ Core order and counts open entries and unchecked callees. In `suite`
 mode it also verifies the three helper bindings, the original artifact's
 framed and raw hashes and the A2 and diagnostic report identities.
 Full entry coverage leaves whole-package functional refinement open.
-The Python bridge passes the image reader's index, Core names and
-checker observations. Each checker builds once per process from a private
-copy of its sources. `kamotsu build` also proves the obligations of the
-checker and an open one stops the run. The bridge uses the program named
-by `KAMOTSU`, otherwise `target/makoto/bin/kamotsu`.
+The shell drivers pass the image reader's index, Core names and
+checker observations. A driver builds its checkers from private copies
+of their sources. `kamotsu build` also proves the obligations of each
+checker and an open one stops the run. The drivers use the program named
+by `KAMOTSU`, otherwise the `kamotsu` on the path.
 Build it with `sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto`.
 Set `KAMOTSU` to a current compiler when passing a historical verifier
-separately. Python still interfaces with the Mach-O loader and symbolic
-executors. Lean checks the machine proofs.
+separately. Lean checks the machine proofs.
 
 The [diagnostic generator](diagnostics/README.md) checks Core fingerprints,
 diagnostic sites and the linked word ranges for 26 proof windows. It emits

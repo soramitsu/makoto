@@ -11,29 +11,27 @@ one test per table row.
 ```sh
 # a part, with the compiler of sh toolchain/bootstrap.sh --snapshot
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed soundness-front soundness-ledger
+# the other parts
+sh toolchain/package-tests/check.sh target/toolchain/makoto-seed soundness-open soundness-open-more \
+    soundness-admission soundness-evidence soundness-accepted soundness-goals
 ```
 
-The recorded runs used these commands.
-
-```sh
-# cheap groups (no kernel needed): seconds
-RUSTC_WRAPPER= CARGO_TARGET_DIR=target/<you> cargo test -p kamotsu --test soundness --offline -- front_end:: ledger::
-# one proving fixture at a time
-RUSTC_WRAPPER= CARGO_TARGET_DIR=target/<you> KAMOTSU_JOBS=2 cargo test -p kamotsu --test soundness --offline -- --test-threads=1 open::row02
-```
+The recorded runs used the Rust test `soundness` of `kamotsu`. Its groups `front_end` and
+`ledger` needed no kernel and took seconds. The proving fixtures ran one at a time with
+`KAMOTSU_JOBS=2`.
 
 Every `kamotsu` invocation that touches the kernel first authenticates the 2.5 GB Lean
 distribution (Saniwa's toolchain inventory digest), under a cross-process lock
 (`formal/saniwa/.lake/saniwa-toolchain.lock`). In an unoptimized build the SHA-256 of that
 inventory took about 3 minutes of CPU per invocation, and every other engineer's invocation
-waited on the lock meanwhile. The root `Cargo.toml` now builds `sha2` optimised in the dev
-profile (`[profile.dev.package.sha2] opt-level = 3`), which makes it about 10 seconds; no
-`--config` override is needed. (The runs recorded below predate that and passed the same
+waited on the lock meanwhile. The root `Cargo.toml` then built `sha2` optimised in the dev
+profile (`[profile.dev.package.sha2] opt-level = 3`), which made it about 10 seconds; no
+`--config` override was needed. (The runs recorded below predate that and passed the same
 setting as `--config 'profile.dev.package.sha2.opt-level=3'`.)
 
 ## Method
 
-- Each test copies its fixture to a fresh directory under the cargo tmp dir (no lock is
+- Each test copies its fixture to a fresh directory (no lock is
   committed; the lock is regenerated), and runs the `kamotsu` binary with
   `--message-format json`.
 - *Refused by the front end*: `kamotsu check` exits 1 with exactly one error, the stated code

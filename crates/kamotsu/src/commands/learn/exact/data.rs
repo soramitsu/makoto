@@ -217,11 +217,6 @@ pub(super) fn rows(path: &Path, types: &[Ty]) -> Result<Vec<Vec<BigInt>>, String
     Ok(rows)
 }
 
-pub(super) fn row(text: &str, types: &[Ty]) -> Result<Vec<BigInt>, String> {
-    let raw = Raw::new(text).map_err(|e| format!("invalid --input JSON: {e}"))?;
-    typed(types, &raw).map_err(|e| format!("--input: {e}"))
-}
-
 /// One `[min, max]` pair per coordinate. `null` leaves a side open.
 pub(super) fn bounds(text: &str, types: &[Ty]) -> Result<Vec<super::Axis>, String> {
     let expected = || "--bounds expects a JSON array of [min, max] pairs".to_string();

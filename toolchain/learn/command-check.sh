@@ -15,8 +15,8 @@ trap 'exit 1' HUP INT TERM
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 out=$tmp/command
 if [ -z "$driver" ]; then
-    sh toolchain/build-tool.sh "$seed" toolchain/learn/command_test.mkt "$out" \
-        --std 'bytes byte_index decimal hex little_endian utf8 json json_string json_text json_value json_object byte_writer json_order fs unicode' -- \
+    sh toolchain/build-tool.sh "$seed" toolchain/learn/command_test.mkt "$out" --host \
+        --std 'bytes byte_index decimal directory hex little_endian path utf8 json json_string json_text json_value json_object byte_writer json_order fs unicode' -- \
         toolchain/base/diag toolchain/certify/cert_text toolchain/certify/cert_value toolchain/certify/cert_report \
         toolchain/commands/cmd_help toolchain/commands/cmd_lessons toolchain/commands/cmd_report \
         toolchain/learn/big/observations toolchain/learn/big/inspect_output toolchain/learn/big/saved_search toolchain/learn/learn_command
@@ -138,6 +138,24 @@ status 2 human none --inspect run.json extra
 status 2 human pinned --inspect run.json
 grep -Fq -- '--expect-review' error
 status 2 json none --unknown-learn-mode
-grep -Fq '"code":"K0001"' actual
+if [ -z "$driver" ]; then
+    grep -Fq '"code":"K0001"' actual
+    grep -Fq 'expected --inspect followed by a saved search' actual
+else
+    # The assembled command parses general options outside inspection.
+    # Usage diagnostics go to stderr even with --message-format json.
+    test ! -s actual
+    test "$(head -1 error)" = 'error[K0001]: expected a value after `--unknown-learn-mode`'
+    no_teacher() {
+        status 2 json none "$@"
+        test ! -s actual
+        test "$(head -1 error)" = 'error[K0001]: learn requires exactly one of --item MODULE::FN and --examples FILE'
+    }
+    no_teacher
+    no_teacher --as m::x
+    no_teacher --max-error 1
+    no_teacher --samples 8 --max-error 0 --discover
+    test -z "$(ls -A empty)"
+fi
 cmp original run.json
 echo 'Learn command inspection checks passed'

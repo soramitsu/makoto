@@ -1,0 +1,126 @@
+// Exercise proposal generation directly. A later compiler or proof refusal
+// would miss a fitter that silently discarded a missing mutable result.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::text_is;
+use image::Image;
+use lref_measure::ALLOCATIONS;
+use lref_measure::MEMORY;
+use lref_measure::OUTPUT;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn integer(d: &Doc, node: usize, want: i64) -> bool {
+    node != NONE && cert_value::kind(&d,node) == cert_value::INTEGER && cert_value::value(&d,node) == want
+}
+
+fn refused(text: &[u8], rows: usize, limits: &lref_measure::Ceilings, flag: &[u8]) -> bool uses alloc {
+    let mut d = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    lref_measure::resources(&mut d,&text,rows,&limits,&mut why) == NONE
+        && std::bytes::find(&why,&flag,0) < why.len()
+}
+
+// Each row holds allocation calls, requested bytes, fwrite calls and
+// bytes written. The teacher exceeds every limit. Two candidate calls
+// together exceed the allocation and memory limits but neither alone does.
+fn resources() -> bool uses alloc {
+    let text = b"99 99 99 99 99 99 99 99 1 16 1 10 2 20 0 0";
+    let mut limits = lref_measure::ceilings();
+    if !lref_measure::limit(&mut limits,ALLOCATIONS,2) || !lref_measure::limit(&mut limits,MEMORY,20)
+        || !lref_measure::limit(&mut limits,OUTPUT,10) { return false; }
+    let mut d = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let n = lref_measure::resources(&mut d,&text,2,&limits,&mut why);
+    if n == NONE || why.len() != 0 || !integer(&d,at(&d,n,b"teacher.allocation_calls"),198)
+        || !integer(&d,at(&d,n,b"candidate.allocation_calls"),3)
+        || !integer(&d,at(&d,n,b"candidate.requested_bytes"),36)
+        || !integer(&d,at(&d,n,b"candidate.max_per_call.allocation_calls"),2)
+        || !integer(&d,at(&d,n,b"candidate.max_per_call.requested_bytes"),20)
+        || !integer(&d,at(&d,n,b"candidate.max_per_call.fwrite_bytes"),10) { return false; }
+    limits.most[ALLOCATIONS] = 1;
+    if !refused(&text,2,&limits,b"--max-allocations") { return false; }
+    limits.given[ALLOCATIONS] = 0;
+    limits.most[MEMORY] = 19;
+    if !refused(&text,2,&limits,b"--max-memory-bytes") { return false; }
+    limits.given[MEMORY] = 0;
+    limits.most[OUTPUT] = 9;
+    refused(&text,2,&limits,b"--max-io-bytes") && refused(&text,3,&limits,b"invalid native measurement")
+}
+
+fn fit(p: &Image, original: usize, candidate: usize, source: &[u8], inputs: &[u8]) -> bool uses alloc,env,fs,io {
+    let rules = lref_rules::load(&source);
+    if !rules.good { return false; }
+    let target = lref_rules::definition(&rules,b"preview");
+    if target == 0 { return false; }
+    let params = lref_rules::at(&rules,target,syn_ast::FN_PARAMS);
+    let mut names = cert_text::list();
+    for i in 0usize..lref_rules::length(&rules,params) {
+        let name = lref_rules::parameter(&rules,target,i);
+        cert_text::push(&mut names,&name);
+    }
+    let mut x = int_state::exec(&p);
+    let mut cases = lbench_cases::cases(0,false);
+    let mut why: Vec<u8> = vec_new();
+    if !lbench_state::observe(&mut x,&p,original,&inputs,&mut cases,&mut why) { eprint_bytes(&why); return false; }
+    if lbench_cases::count(&cases) != 4 || cases.arity != 3 || cases.teacher_after.len() < 24 { return false; }
+    let mut body: Vec<u8> = vec_new();
+    if !lref_fit::propose(&x.h,&p,candidate,&names,&cases,&mut body) { return false; }
+
+    // The second argument in row zero occupies cells 2 and 3.
+    let missing = int_state::NOTHING;
+    if cases.teacher_after[2] == missing.t { return false; }
+    cases.teacher_after[2] = missing.t;
+    cases.teacher_after[3] = missing.d;
+    let mut another: Vec<u8> = vec_new();
+    if lref_fit::propose(&x.h,&p,candidate,&names,&cases,&mut another) { return false; }
+
+    let block = lref_rules::at(&rules,target,syn_ast::FN_BODY);
+    let lo = lref_rules::lo(&rules,block);
+    let hi = lref_rules::hi(&rules,block);
+    print_bytes(&source[0..lo]);
+    print_bytes(&body);
+    print_bytes(&source[hi..source.len()]);
+    true
+}
+
+fn prove(p: &Image, original: usize, candidate: usize, recorded: &[u8]) -> Option<bool> uses alloc {
+    let mut h = lcmp_model::heap(&p)?;
+    let mut d = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let n = lcmp_prove::compare(&mut h,original,candidate,lcmp_prove::AUTO,b"",&mut d,&mut why);
+    if n == NONE || why.len() != 0 { return None; }
+    let positions = find(&d,n,b"mutable_parameters");
+    let saved = cert_json::any(&recorded,&mut d,&mut why);
+    if saved == NONE || positions == NONE { return None; }
+    Some(text_is(&d,find(&d,n,b"status"),b"proved")
+        && text_is(&d,find(&d,n,b"domain"),b"all")
+        && text_is(&d,find(&d,n,b"method"),b"core-state-semantic-v1")
+        && cert_value::size(&d,positions) == 2
+        && integer(&d,cert_value::nth(&d,positions,0),0)
+        && integer(&d,cert_value::nth(&d,positions,1),1)
+        && cert_value::same(&d,positions,&d,at(&d,saved,b"equivalence.mutable_parameters")))
+}
+
+fn check() -> Option<bool> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"resources") { return Some(resources()); }
+    let core = read_argument(2,16777216)?;
+    let schema = image::schema()?;
+    let ty = wire::named(&schema,b"Program")?;
+    let p = image::decode(&schema,ty,&core)?;
+    let original = leval_pure::function(&p,b"m::exact");
+    let candidate = leval_pure::function(&p,b"m::preview");
+    if original == leval_pure::NOWHERE || candidate == leval_pure::NOWHERE { return None; }
+    let data = read_argument(3,16777216)?;
+    if equal(&mode,b"prove") { return prove(&p,original,candidate,&data); }
+    let rows = path_argument(4)?;
+    Some(equal(&mode,b"fit") && fit(&p,original,candidate,&data,&rows))
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match check() { Some(ok) => { if ok { return 0; } 1 }, None => 1, }
+}

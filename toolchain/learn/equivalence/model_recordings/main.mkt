@@ -1,0 +1,189 @@
+// Arguments are Core JSON, digests.txt and models.txt, in that order.
+use image::Image;
+use image::get;
+use image::item;
+use image::len;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+
+fn read(i: usize) -> Option<Vec<u8>> uses alloc, fs, env {
+    let path = std::file_args::path_argument(i)?;
+    match std::file_snapshot::read(&path,268435456) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn program(input: &[u8]) -> Option<Image> uses alloc {
+    let s = image::schema()?;
+    let ty = wire::named(&s,b"Program")?;
+    image::decode(&s,ty,&input)
+}
+
+// Give all equal local, result and field types the same cells, as the
+// front end does. Include types reached by calls in the same pass.
+fn share_type(p: &mut Image, seen: &mut Vec<u64>, at: u64, field: usize) uses alloc {
+    let ty = get(&p,at,field);
+    for i in 0usize..seen.len() {
+        if core_types::same_type(&p,ty,seen[i]) {
+            image::set(&mut p,at,field,seen[i]);
+            return;
+        }
+    }
+    core_types::append(&mut seen,ty);
+}
+
+fn share(p: &mut Image) uses alloc {
+    let mut seen: Vec<u64> = vec_new();
+    let fns = get(&p,p.root,core_ids::PROGRAM_FNS);
+    for i in 0usize..len(&p,fns) {
+        let f = item(&p,fns,i);
+        let locals = get(&p,f,core_ids::FUNC_LOCALS);
+        for j in 0usize..len(&p,locals) {
+            let decl = item(&p,locals,j);
+            share_type(&mut p,&mut seen,decl,core_ids::LOCALDECL_TY);
+        }
+        share_type(&mut p,&mut seen,f,core_ids::FUNC_RET);
+    }
+    for i in 0usize..core_types::type_count(&p) {
+        let def = core_types::type_def(&p,i as u64);
+        if image::tag(&p,def) != core_ids::TYPEDEF_STRUCT { continue; }
+        let fields = get(&p,image::payload(&p,def),core_ids::STRUCTDEF_FIELDS);
+        for j in 0usize..len(&p,fields) {
+            let field = item(&p,fields,j);
+            share_type(&mut p,&mut seen,field,core_ids::FIELDDEF_TY);
+        }
+    }
+}
+
+fn mismatch(line: &[u8], got: &[u8]) uses io {
+    eprint_bytes(b"recorded  ");
+    eprint_bytes(&line);
+    eprint_bytes(b"\nobserved  ");
+    eprint_bytes(&got);
+    eprint_bytes(b"\n");
+}
+
+fn digest(h: &mut lcmp_model::Heap, id: usize, kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&kind,b"contract") { return lcmp_digest::contract(&mut h,id); }
+    if equal(&kind,b"vector") { return lcmp_digest::teacher(&mut h,id); }
+    None
+}
+
+fn digests(p: &Image, table: &[u8], changed: bool) -> Option<()> uses alloc, io {
+    let mut h = lcmp_model::heap(&p)?;
+    let mut meters: Vec<u8> = vec_new();
+    let mut feet: Vec<u8> = vec_new();
+    let mut count = 0usize;
+    let mut affected = 0usize;
+    let mut start = 0usize;
+    let mut ok = true;
+    for i in 0usize..table.len() {
+        if table[i] != 10 { continue; }
+        let kind = cert_text::word(&table[start..i],0);
+        let name = cert_text::word(&table[start..i],1);
+        let id = leval_pure::function(&p,&name);
+        if id == leval_pure::NOWHERE { return None; }
+        let actual = digest(&mut h,id,&kind)?;
+        if equal(&name,b"main::t_base") { cert_text::reset(&mut meters,&actual); }
+        if equal(&name,b"main::t_feet") { cert_text::reset(&mut feet,&actual); }
+        let caller = starts_with(&name,b"main::c_") || starts_with(&name,b"main::f_call_");
+        if caller { affected += 1; }
+        let at = start+kind.len()+name.len()+2;
+        if at+64 != i || actual.len() != 64 { return None; }
+        if equal(&actual,&table[at..i]) == (changed && caller) {
+            mismatch(&table[start..i],&actual);
+            ok = false;
+        }
+        count += 1;
+        start = i+1;
+    }
+    if count != 90 || start != table.len() || affected == 0 || !ok { return None; }
+    if meters.len() != 64 || !equal(&meters,&feet) { return None; }
+    // The heap may grow. Nothing in its copy of the source may change.
+    if !equal(&h.q.bytes,&p.bytes) { return None; }
+    for i in 0usize..p.cells.len() { if h.q.cells[i] != p.cells[i] { return None; } }
+    Some(())
+}
+
+fn function(p: &Image, name: &[u8]) -> Option<usize> uses alloc {
+    let full = std::bytes::concat(b"main::",&name)?;
+    let id = leval_pure::function(&p,&full);
+    if id == leval_pure::NOWHERE { return None; }
+    Some(id)
+}
+
+fn models(p: &Image, table: &[u8], changed: bool) -> Option<()> uses alloc, io {
+    let mut h = lcmp_model::heap(&p)?;
+    let mut start = 0usize;
+    let mut count = 0usize;
+    let mut affected = 0usize;
+    let mut ok = true;
+    for i in 0usize..table.len() {
+        if table[i] != 10 { continue; }
+        let left = cert_text::word(&table[start..i],0);
+        let right = cert_text::word(&table[start..i],1);
+        let mode = cert_text::word(&table[start..i],2);
+        let a = function(&p,&left)?;
+        let b = function(&p,&right)?;
+        let actual = model_answers::answer(&mut h,a,b,&mode)?;
+        let at = start+left.len()+right.len()+mode.len()+3;
+        if at >= i { return None; }
+        let mut agrees = equal(&actual,&table[at..i]);
+        if changed && equal(&left,b"s_base") && equal(&right,b"s_copy") {
+            // The copy must now differ in all three models.
+            let n = cert_text::word_index(b"state scalar control",&mode)?;
+            if n != affected { return None; }
+            affected += 1;
+            agrees = !agrees && equal(&actual,b"apart");
+        }
+        if !agrees { mismatch(&table[start..i],&actual); ok = false; }
+        count += 1;
+        start = i+1;
+    }
+    if count != 271 || start != table.len() || (changed && affected != 3) || !ok { return None; }
+    Some(())
+}
+
+fn replay() -> Option<()> uses alloc, fs, io, env {
+    let mut input = read(1)?;
+    let hashes = read(2)?;
+    let pairs = read(3)?;
+    let mut p = program(&input)?;
+    digests(&p,&hashes,false)?;
+    models(&p,&pairs,false)?;
+    share(&mut p);
+    digests(&p,&hashes,false)?;
+
+    // Only the callers of one should change when it returns 172 for 173.
+    let one = find(&input,b"\"173\"",0);
+    if one == input.len() { return None; }
+    input[one+3] = 50;
+    let altered = program(&input)?;
+    digests(&altered,&hashes,true)?;
+    input[one+3] = 51;
+
+    // Change the last 15 before the name of s_copy to 13.
+    let end = find(&input,b"\"name\":{\"module\":\"main\",\"name\":\"s_copy\"}",0);
+    if end == input.len() { return None; }
+    let mut at = 0usize;
+    let mut last = 0usize;
+    while at < end {
+        let next = find(&input[0..end],b"\"value\":\"15\"",at);
+        if next == end { break; }
+        last = next+10;
+        at = next+1;
+    }
+    if last == 0 || input[last] != 53 { return None; }
+    input[last] = 51;
+    let other = program(&input)?;
+    models(&other,&pairs,true)
+}
+
+fn main() -> u8 uses alloc, fs, io, env {
+    match replay() {
+        Some(_) => { print_bytes(b"Learn models passed 90 digests, 271 comparisons, shared types and 2 controls\n"); 0 },
+        None => { eprint_bytes(b"Learn model replay failed\n"); 1 },
+    }
+}

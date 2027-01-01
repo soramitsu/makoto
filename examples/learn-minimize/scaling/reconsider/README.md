@@ -42,7 +42,7 @@ more than 4P. A longer window showed much greater variation.
   2.09P and 3.19P. At most one measurement on calls 65–128 beat the
   first window's best, and both runs saw a setback above P. The
   range had expanded to 6.02P and 4.41P. Learn now switches at 128
-  around the best measured point. One earlier [attempt](retry.patch)
+  around the best measured point. One earlier attempt[^source-reconsider-retry]
   also restarted already-exhausted probes on six coarse integer
   grids. Requiring the first window to have failed the range test
   prevented those retries.
@@ -64,7 +64,7 @@ starting point and balances each coordinate's signs across 16 probes.
   records. For that sustained progress Learn uses a wider radius
   and a 64-batch cycle.
 
-A [broader rule](broad.patch) allowed any middle gain below P. It
+A broader rule[^source-reconsider-broad] allowed any middle gain below P. It
 reached the target on [20088](broad.csv.gz) in 996 calls instead of
 1,047, but the best cost was worse at **1,335** budgets through 4,096.
 The final rule leaves its trajectory unchanged. This is why we check
@@ -186,7 +186,7 @@ This is a real limitation for very cheap objectives.
 
 The group copy helped when cycling through 20 dimensions, which
 exceeds the shuffle cache. In separate repeats at 256 calls the
-[earlier iterator](flat.patch) gave ratios of 1.0373 and 1.0310
+earlier iterator[^source-reconsider-flat] gave ratios of 1.0373 and 1.0310
 for the two size ranges. The [final build](serial-normal.csv.gz)
 and [reverse layout](serial-swap.csv.gz) gave 0.9908 and 1.0157.
 The archive keeps these follow-ups separate from the 60 original
@@ -285,7 +285,7 @@ The script now rebuilds the Makoto benchmark per file, including the
 Python 3.12.16 and rustc 1.95.0 on an Apple M2 Ultra. Jobs overlapped on
 a heavily loaded shared host. The script schedules the studies sequentially.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-reconsider-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -293,3 +293,11 @@ original Rust sources. Makoto reruns produce new timings.
 | Both minimize.rs | `07acc3d79d0bff0ac986936365cbe21da754db9e6facb7867ea34709b4f87a11` |
 | Previous minimize/block.rs | `f3de981a614d6b3063a9e34550605fc207525c89303c8b590c5b004758541f2e` |
 | Updated minimize/block.rs | `b578ffd7c30c8b050c746abadf87f453e42b10a49526d1c73464e8ec71704aa2` |
+
+[^source-reconsider-retry]: `git show 955093ddf:examples/learn-minimize/scaling/reconsider/retry.patch`
+
+[^source-reconsider-broad]: `git show 955093ddf:examples/learn-minimize/scaling/reconsider/broad.patch`
+
+[^source-reconsider-flat]: `git show 955093ddf:examples/learn-minimize/scaling/reconsider/flat.patch`
+
+[^source-reconsider-previous]: `git show 955093ddf:examples/learn-minimize/scaling/reconsider/previous.patch`

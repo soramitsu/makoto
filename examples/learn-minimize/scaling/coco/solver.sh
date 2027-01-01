@@ -12,7 +12,6 @@ seed=$1
 output=$2
 policy=$3
 if [ "$policy" -ef "$here/../regions/previous.mkt" ]; then policy=previous; fi
-if [ "$policy" -ef "$root/crates/makoto-learn/src" ]; then policy=current; fi
 pilot=0
 case $policy in
     stalls-broad|plateau-broad|turns-broad|recall-broad|rebound-broad|rescue-broad|sweep-broad|twins-broad|ninth-broad|fourlate-broad|reconsider-broad)

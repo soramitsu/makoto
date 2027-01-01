@@ -6,8 +6,6 @@ use std::collections::BTreeSet;
 use ukehi::term::{and, eq, imp, int, le, lt, seq_get, seq_len, Bv, Carrier, Op, Term};
 use ukehi::{DefinitionBodies, Goal};
 
-#[cfg(test)]
-mod audit;
 pub(in crate::native_proof) mod value;
 
 const NO: &str = "no matching read footprint";

@@ -112,8 +112,9 @@ fixed by the spec text in the same sense.
   unchanged on failure; everything after assumes valid Core and reports any remaining
   inconsistency as `U0002` (an internal error), never a panic.
 - `PRELUDE_LEAN` embeds `formal/lean/Makoto/Prelude.lean` at compile time (`include_str!`);
-  a prelude change changes every goal digest, and the golden goal lists must be re-blessed
-  (`UKEHI_BLESS=1 cargo test -p ukehi --test golden`). The termination-support module is
+  a prelude change changes every goal digest, and the golden goal lists must be written anew.
+  `sh toolchain/obligations/check.sh target/toolchain/makoto-seed programs goldens` compares the lists in
+  `toolchain/obligations/golden` with the generator in Makoto. The termination-support module is
   *not* embedded: the driver passes its digest (`support_digest`) and the kernel component
   to `base_digest`.
 - The generated modules must be elaborated with exactly `LEAN_OPTIONS`

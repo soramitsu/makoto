@@ -50,13 +50,12 @@ single-channel form without edge attributes.
 
 ## Fit and inspect a model
 
-From the repository root, with [the native prerequisites](../../README.md#build-from-source)
-and Clang installed, run these commands.
+Run from the repository root with Clang available.
+Use `kamotsu` and `makotoc` from the same [Makoto 0.2 installation](../../README.md#build-from-source).
+For a [local build](../../docs/learn.md#try-an-example), put its `bin` directory first on `PATH`.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --locked --release -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
+tools=$(command -v kamotsu) && tools=${tools%/*}
 out="$(mktemp -d)"
 "$tools/kamotsu" --package examples/learn-features learn \
   --item features::signal --as features::preview \

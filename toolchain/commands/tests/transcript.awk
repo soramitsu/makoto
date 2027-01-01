@@ -106,8 +106,8 @@ function each(file, learning, prefix,    line, part, base) {
             if (line ~ /^kamotsu — the Makoto build tool/ || line ~ /^makotoc — the Makoto compiler driver/) { print prefix "(the help)"; break }
             # The words after this are those of the installed git.
             sub(/git failed: [^"]*/, "git failed: (message)", line)
-            # Systems number this error differently.
-            sub(/Too many levels of symbolic links \(os error [0-9]+\)/, "Too many levels of symbolic links", line)
+            # Systems number this error differently. With `numbers` the number stays.
+            if (!numbers) sub(/Too many levels of symbolic links \(os error [0-9]+\)/, "Too many levels of symbolic links", line)
             # The name of a bounds run depends on the toolchain.
             gsub(/bounds\/v1\/[0-9a-f]+/, "bounds/v1/RUN", line)
             sub(/run [0-9a-f]+ for /, "run RUN for ", line)

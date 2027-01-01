@@ -138,7 +138,7 @@ The compiler build I inspected on this Mac imports 20 symbols, all from `libSyst
 
 ### N5. The compiler compiles itself (built)
 
-The natively built compiler, given `toolchain/src`, writes the pinned snapshot: 8,853,987 bytes with the digest `eb42cef4`. `sh toolchain/native/self.sh snapshot NATIVE` repeats the comparison. It stops at the first byte that differs.
+The natively built compiler, given `toolchain/src`, writes the pinned snapshot: 9,400,195 bytes with the digest `9d6f0b95`. `sh toolchain/native/self.sh snapshot NATIVE` repeats the comparison. It stops at the first byte that differs.
 
 The snapshot took 40 seconds of processor time natively and 15 seconds with the C build at `-O2`, both on a loaded machine. That is fast enough for the tests, so nothing was optimized.
 
@@ -179,7 +179,7 @@ Every object for Linux is compared with the Mach-O object of the same program. C
 `linux/check.sh` builds everything on a Mac and runs it in a Linux guest. It repeats the comparisons of N2 to N5 there, and the linking tests of N6 with changes to ELF files. On Ubuntu 24.04 with pages of 4 KiB:
 
 - 373 programs agree with the seed's C, also when allocations fail, and 47 runs of the runtime do.
-- The compiler writes the pinned snapshot. It gives the same output, messages and status as the C build for 1,013 programs and 395 refusals.
+- The compiler writes the pinned snapshot of that day, with the digest `eb42cef4`. It gives the same output, messages and status as the C build for 1,013 programs and 395 refusals.
 - The native tools compile their own source to the object that they came from.
 - Stacks stop at the guard page, for frames of 13 sizes from 0 to 1,000,000 bytes.
 - 96 changes to an executable or its objects are refused, and 19 errors put into the backend are noticed.

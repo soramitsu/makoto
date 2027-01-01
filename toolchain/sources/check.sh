@@ -23,7 +23,7 @@ for name in toml object git strict lock index catalog graph solve fetch control;
 # shellcheck disable=SC2086
 build() { # MAIN PROGRAM
     OPTIMIZE=-O1 sh toolchain/build-tool.sh "$compiler" "toolchain/sources/$1.mkt" "$tmp/$2" \
-        --std "bytes little_endian path fs directory file_args decimal sha256 byte_index hex utf8 unicode git_tree file_snapshot file_buffer" \
+        --std "bytes little_endian path fs directory file_args decimal sha256 byte_index hex utf8 unicode git_tree file_snapshot file_buffer json byte_writer float_shortest" \
         --host -- $modules
 }
 build main sources

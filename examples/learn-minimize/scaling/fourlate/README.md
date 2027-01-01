@@ -44,7 +44,7 @@ positive and eight negative signs per coordinate.
   midpoint, yet their fit set a record. Learn waits until the eighth
   fit also sets a record, then keeps it and changes the probe signs.
   A [pilot](early.csv.gz) switched after four batches without requiring
-  a new record and used a [different probe radius and cycle](early.patch).
+  a new record and used a different probe radius and cycle[^source-fourlate-early].
   It reached the target in 693 calls but made the best value worse
   at nine budgets.
 * **2454 and 2459** still had their best measurements from calls 378
@@ -54,7 +54,7 @@ positive and eight negative signs per coordinate.
   centers lost to their probes. When the seventh and eighth fits both
   won, Learn kept the eighth and changed directions. Removing the
   halfway condition [hurt seven of nine cases](broad.csv.gz) at one
-  or more budgets. That [broader rule](broad.patch) also lost fixed
+  or more budgets. That broader rule[^source-fourlate-broad] also lost fixed
   hits on 1312 and 1379.
 
 On [4,096-call replays](extension.csv.gz) the new best cost was lower
@@ -177,7 +177,7 @@ module order and included three diagnostic variants.
 | Update, follow-up | 0.9994 | 0.9733 | 0.9631 |
 | Search changes alone | 1.0088 | 0.9609 | 0.9403 |
 | Larger visited index alone | 1.0102 | 0.9623 | 0.9372 |
-| Update with [12 small shuffle slots](cache.patch) | 0.9495 | 0.9781 | 0.9848 |
+| Update with 12 small shuffle slots[^source-fourlate-cache] | 0.9495 | 0.9781 | 0.9848 |
 
 The direction reversed on repeat. These measurements do not isolate
 a stable slowdown from either change. Doubling the small shuffle cache
@@ -276,7 +276,7 @@ variants `fourlate-search`, `fourlate-table` and `fourlate-cache`.
 The archived follow-up reused one executable per variant across its
 three runs. Some archived jobs overlapped in time.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-fourlate-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -285,3 +285,11 @@ original Rust sources. Makoto reruns produce new timings.
 | Updated minimize.rs | `7acc0669eec8763b802839bbfff2f6e954c723aa4df1523c95345a7f90b711f4` |
 | Previous minimize/block.rs | `04fd04b571743bd27b98994c6b9c1c973c57b06d796742213358b0196c3c6fca` |
 | Updated minimize/block.rs | `e3b70b98b69d8f3ef84eb5707b5289676c4084eb920c386bc8aca0d140cf140f` |
+
+[^source-fourlate-early]: `git show 955093ddf:examples/learn-minimize/scaling/fourlate/early.patch`
+
+[^source-fourlate-broad]: `git show 955093ddf:examples/learn-minimize/scaling/fourlate/broad.patch`
+
+[^source-fourlate-cache]: `git show 955093ddf:examples/learn-minimize/scaling/fourlate/cache.patch`
+
+[^source-fourlate-previous]: `git show 955093ddf:examples/learn-minimize/scaling/fourlate/previous.patch`

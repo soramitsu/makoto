@@ -61,7 +61,9 @@ for name in $(cat "$tmp/order"); do
     (cd "$dir/package" && exec "$program" "$@" --out "$dir/out") > "$dir/stdout" 2> "$dir/stderr" || got=$?
     before=$failed
     if [ "$got" != "$status" ]; then wrong "status $got instead of $status"; fi
-    if [ -f "$dir/says" ]; then
+    if [ ! -f "$dir/says" ] && [ ! -f "$dir/out/learn.json" ]; then
+        wrong "no package: $(sed -n '/^error/p' "$dir/stderr" | head -c 600)"
+    elif [ -f "$dir/says" ]; then
         sed -n '/^error/p' "$dir/stderr" > "$dir/said"
         if ! cmp -s "$dir/says" "$dir/said"; then wrong "says $(head -c 300 "$dir/said")"; fi
         if [ -s "$dir/stdout" ]; then wrong "writes to the standard output"; fi

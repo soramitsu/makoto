@@ -8,47 +8,9 @@ use cert_value::kind;
 use cert_value::text_is;
 use std::bytes::equal;
 
-fn integer(d: &Doc, root: usize, path: &[u8]) -> i64 {
-    let n = at(&d,root,&path);
-    if n == NONE || kind(&d,n) != cert_value::INTEGER { return -1; }
-    cert_value::value(&d,n)
-}
-
-fn array(d: &Doc, n: usize, count: usize) -> bool {
-    n != NONE && kind(&d,n) == cert_value::ARRAY && cert_value::size(&d,n) == count
-}
-
-fn positive(d: &Doc, n: usize) -> bool uses alloc {
-    if n == NONE { return false; }
-    if kind(&d,n) == cert_value::INTEGER { return cert_value::value(&d,n) > 0; }
-    if kind(&d,n) != cert_value::FLOAT { return false; }
-    let text = cert_value::text(&d,n);
-    match std::float_parse::parse(&text) {
-        Some(bits) => bits > 0 && bits < 0x7ff0000000000000,
-        None => false,
-    }
-}
-
-// Durations vary between runs. Require actual paired samples and the
-// matching number of calls, including the two out-of-table lookup rows.
-fn measurement(d: &Doc, n: usize, rows: i64) -> bool uses alloc {
-    let repeats = integer(&d,n,b"repeats");
-    let samples = find(&d,n,b"paired_batch_ns");
-    if integer(&d,n,b"rows") != rows || rows <= 0 || repeats <= 0 || repeats > 262144i64/rows
-        || (repeats as u64) & ((repeats-1) as u64) != 0
-        || integer(&d,n,b"calls_per_batch") != rows*repeats
-        || integer(&d,n,b"pairs") != 16 || integer(&d,n,b"warmup_pairs") != 4
-        || !text_is(&d,find(&d,n,b"order"),b"alternating-teacher-first")
-        || !text_is(&d,find(&d,n,b"measurement"),b"batch-throughput")
-        || !text_is(&d,find(&d,n,b"clock"),b"monotonic")
-        || !array(&d,samples,16) { return false; }
-    for i in 0usize..16 {
-        let pair = cert_value::nth(&d,samples,i);
-        if !array(&d,pair,2) || integer(&d,pair,b"0") <= 0 || integer(&d,pair,b"1") <= 0 { return false; }
-    }
-    positive(&d,find(&d,n,b"candidate_ns")) && positive(&d,find(&d,n,b"teacher_ns"))
-        && positive(&d,find(&d,n,b"speedup"))
-}
+use ltrain_timings::array;
+use ltrain_timings::integer;
+use ltrain_timings::measurement;
 
 fn report(d: &Doc, root: usize, name: &[u8], selection: &[u8]) -> bool uses alloc {
     let tone = equal(&name,b"tone");
@@ -145,6 +107,10 @@ fn main() -> u8 uses alloc,env,fs,io {
     let name = arg(1);
     let lines = match std::file_args::read_argument(2,16777216) { Some(s) => s, None => { return 2; }, };
     let dest = arg(3);
+    if equal(&name,b"refused") {
+        if ltrain_messages::refused(&lines,&dest,b"") { return 0; }
+        return 1;
+    }
     let selection = arg(4);
     if check(&name,&lines,&dest,&selection) { return 0; }
     eprint_bytes(b"unexpected command messages or published report for ");

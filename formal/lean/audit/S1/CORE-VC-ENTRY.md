@@ -45,7 +45,7 @@ regenerated requests on the pinned source-value driver. Successful
 execution determines the host relation and proves its histories.
 For both entry routes the only premise is that the run on the supplied
 package succeeds. The [replay instructions](FRAME-REPLAY.md#executing-a-scalar-release)
-also give a comparison against the Rust interpreter on a fresh release.
+also give a comparison against the interpreter on a fresh release.
 
 Use the [scalar host replay](scalar_host.sh) with Kamotsu, Lean 4.30.0
 and `leanchecker` from the repository root. The general proof needs
@@ -65,7 +65,7 @@ negative coefficients, skipped weights and all-zero weights. Swapped
 vectors of unequal lengths, missing and trailing vectors, false verdicts and interpreter
 errors cannot supply the required observations.
 
-The remaining proof must connect actual Rust acceptance to these
+The remaining proof must connect actual acceptance by the verifier to these
 comparisons and histories, including the outer package fields, goal
 regeneration and ordered callback inputs. The result covers direct
 receipts in these two scalar languages. Other selectors and arbitrary

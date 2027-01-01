@@ -91,7 +91,15 @@ fn saturating(depth: usize) -> Case uses alloc {
     layers[3*depth-1] = -3;
     let nodes = [2i64,-1];
     let edges = [1i64,-1];
-    feature(&nodes,&edges,&layers[0..3*depth])
+    let c = feature(&nodes,&edges,&layers[0..3*depth]);
+    // A nonzero own weight in the second round prevents propagation.
+    // This decision precedes the check of argument names.
+    layers[3] = 1;
+    let changed = feature(&nodes,&edges,&layers[0..3*depth]);
+    let empty = cert_text::list();
+    let alt = lgra_feature::alternative(&changed.model,&empty,b"learn",b"fallback");
+    assert alt.good && alt.variant.len() == 0 && alt.other.len() == 0;
+    c
 }
 
 fn signs(depth: usize) -> Case uses alloc {
@@ -248,7 +256,7 @@ fn input(i: usize, j: usize) -> Graph uses alloc {
 }
 
 // The answer of the library, or of the teacher for an input that it refuses.
-fn expected(c: &Case, g: &Graph) -> usize uses alloc {
+fn expected(c: &Case, g: &Graph, j: usize) -> usize uses alloc {
     let mut words: Vec<u64> = vec_new();
     add(&mut words,g.nodes.len() as u64);
     add(&mut words,(g.edges.len()/2) as u64);
@@ -257,7 +265,13 @@ fn expected(c: &Case, g: &Graph) -> usize uses alloc {
     for i in 0usize..g.nodes.len() { add(&mut words,g.nodes[i]); }
     for i in 0usize..g.edges.len() { add(&mut words,g.edges[i]); }
     if c.scalar {
-        return match scalar::predict(&words,&c.model) { Some(y) => y as usize, None => SCALAR_ANSWER, };
+        // Each third walk has an invalid endpoint. The last graph is too
+        // large. Every other scalar input must have a fitted prediction.
+        let invalid = j == 12 || j%3 == 2;
+        return match scalar::predict(&words,&c.model) {
+            Some(y) => { assert !invalid; y as usize },
+            None => { assert invalid; SCALAR_ANSWER },
+        };
     }
     match attributes::predict(&words,&c.model) { Some(y) => y as usize, None => FEATURE_ANSWER, }
 }
@@ -325,7 +339,7 @@ fn put_test(out: &mut Vec<u8>, c: &Case, g: &Graph, j: usize, form: &[u8]) uses 
         let name = entry(&c.names,k);
         put_column(&mut out,&name,&g,kind(&c,k),channel(&c,k));
     }
-    let answer = expected(&c,&g);
+    let answer = expected(&c,&g,j);
     put_call(&mut out,&c,&g,&form,b"",answer);
     // A length test also guards a column whose weight is zero.
     if !c.scalar {
@@ -368,6 +382,8 @@ fn program(i: usize) -> Vec<u8> uses alloc {
     } else {
         let d = lgra_feature::draw(&c.model,&c.names,b"learn",b"fallback");
         assert d.good;
+        if i < 6 { assert d.other.len() > 0 && std::bytes::equal(&d.variant,b"saturating-scatter"); }
+        if i == 6 { assert d.other.len() > 0 && std::bytes::equal(&d.variant,b"small-graph-gather"); }
         cert_text::reset(&mut drawn.body,&d.body);
         cert_text::reset(&mut drawn.other,&d.other);
         put_function(&mut out,&c,b"fallback",b"    239u8");

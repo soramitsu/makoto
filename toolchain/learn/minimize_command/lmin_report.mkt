@@ -3,9 +3,10 @@
 //
 // Interface
 //   text(o, b, s, point, unbounded)     the lines
-//   record(o, me, b, sources, review, s, t, point, proposal, whole)
+//   record(o, me, b, sources, review, s, t, point, proposal, whole) -> Report
 //                                       the record, or an empty text
 //   met(o, s)                           whether the target was reached
+//   unlisted(whole)                     whether new measurements are missing in it
 //   falls(whole)                        whether the output may have no minimum
 //
 // `whole` is the report that the search in toolchain/learn/big wrote.
@@ -34,6 +35,15 @@ fn reason(stop: usize) -> Vec<u8> uses alloc {
 pub fn met(o: &Options, s: &Summary) -> bool uses alloc {
     match saved::decimal(&o.at_most) { Some(limit) => s.value <= limit, None => true, }
 }
+
+// The text, and the place where the measurements end in it. New ones belong
+// before that place.
+pub struct Report { pub text: Vec<u8>, pub end: usize }
+
+// Nothing else in the report has a list of this name.
+const LIST: [u8; 16] = b"\"observations\":[";
+
+fn nothing() -> Report uses alloc { Report { text: vec_new(), end: 0 } }
 
 // The measurements, their spans and the domain come from the search itself.
 struct Parts { domain: Vec<u8>, model: Vec<u8>, unbounded: Vec<u8> }
@@ -128,8 +138,8 @@ fn numbers(out: &mut Vec<u8>, key: &[u8], row: &[BigInt], shown: bool) uses allo
 }
 
 pub fn record(o: &Options, me: &Identity, b: &Domain, sources: &[u8], review: &[u8], s: &Summary, t: &Tally,
-              point: &[BigInt], proposal: &[BigInt], whole: &[u8]) -> Vec<u8> uses alloc {
-    let made = match parts(&whole) { Some(p) => p, None => { return vec_new(); }, };
+              point: &[BigInt], proposal: &[BigInt], whole: &[u8]) -> Report uses alloc {
+    let made = match parts(&whole) { Some(p) => p, None => { return nothing(); }, };
     let mut out = cert_text::copy(b"{");
     words(&mut out,b"kind",b"learn");
     words(&mut out,b"schema",b"makoto.kamotsu.message.v0");
@@ -192,9 +202,15 @@ pub fn record(o: &Options, me: &Identity, b: &Domain, sources: &[u8], review: &[
     name(&mut out,b"model");
     put(&mut out,&made.model);
     put(&mut out,b"}}");
-    let sorted = match std::json_order::sorted_utf8(&out) { Some(words) => words, None => { return vec_new(); }, };
-    sorted
+    let sorted = match std::json_order::sorted_utf8(&out) { Some(words) => words, None => { return nothing(); }, };
+    let list = std::bytes::find(&sorted,&LIST,0)+15;
+    if list >= sorted.len() { return nothing(); }
+    let end = std::json::end(&sorted,list)-1;
+    Report { text: sorted, end: end }
 }
+
+// A search on fixed-width numbers reports everything itself.
+pub fn unlisted(whole: &[u8]) -> bool { std::bytes::find(&whole,b"\"family\":\"big-models-v2\"",0) < whole.len() }
 
 // Whether the search saw the output fall up to its farthest inputs.
 pub fn falls(whole: &[u8]) -> bool uses alloc {

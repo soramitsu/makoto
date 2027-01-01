@@ -4,8 +4,6 @@
 //! Only the selected checked source bytes are published.
 mod benchmark;
 mod bit_tree;
-#[cfg(test)]
-mod cases;
 mod data;
 mod dynamic;
 mod equivalence;
@@ -15,7 +13,6 @@ mod fit;
 mod generate;
 mod graph_emit;
 mod hidden_emit;
-mod minimize;
 mod numeric;
 mod options;
 mod proof;
@@ -101,13 +98,6 @@ pub fn command(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         return Ok(proof::replay(ctx, &args[1..], flag == "--check-refinement")
             .err()
             .unwrap_or(SUCCESS));
-    }
-    if args.iter().any(|flag| flag == "--evaluate") {
-        return exact::evaluate(ctx, args);
-    }
-    if args.iter().any(|flag| flag == "--minimize") {
-        let options = options::Minimize::parse(args)?;
-        Ok(minimize::run(ctx, &options).err().unwrap_or(SUCCESS))
     } else {
         let options = Options::parse(args);
         if let Some(result) = exact::intercept(ctx, args, options.is_ok()) {

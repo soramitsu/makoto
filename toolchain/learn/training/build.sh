@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the lookup, numeric and warm-start command with its package and proof stages.
+# Build teacher training with its package and proof stages.
 #   build.sh COMPILER NEW_DIRECTORY STAGES
 # STAGES is libexec/makoto of the installation to test. NEW_DIRECTORY
 # receives bin/kamotsu and private copies of those programs.
@@ -57,9 +57,7 @@ add learn/exact '' sampler options features models ratio interval linear minimax
     planes planes_tree search lex_formula lex_division lex_result lex_render lex_miss lex_heads
 . toolchain/learn/training/modules.sh
 # Include every selected source and companion in the identity of this driver.
-# shellcheck disable=SC2086
-MAKOTO_TOOL_SOURCES="${MAKOTO_TOOL_SOURCES:-$tmp/sources}" sh toolchain/build-tool.sh \
-    "$compiler" "$main" "$tmp/none" --host --std "$std" -- $modules
+learn_inventory "$main" "${MAKOTO_TOOL_SOURCES:-$tmp/sources}"
 if [ -n "${MAKOTO_TOOL_SOURCES:-}" ]; then exit 0; fi
 mkdir "$out/bin" "$out/libexec"
 cp -R "$stages" "$out/libexec/makoto"

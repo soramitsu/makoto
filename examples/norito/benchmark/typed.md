@@ -251,7 +251,7 @@ The fixed-schema regression suite checks that ties survive aggregation, that mis
 
 Both sides rotate through 16 owned inputs and reuse output storage. Preparation, allocation of the inputs and UTF-8 validation happen before timing. Makoto's bounded `Text` uses 65,544 bytes per value on this machine and accepts up to 65,535 bytes. That storage cost matters for many short strings. Rust stores its string bytes in a variable-sized allocation.
 
-The compiler follows the output slice from the writer into the frame checksum. When the copied text is the checksum range's exact suffix, it folds the length prefix and then computes the rest of CRC64-XZ while copying the text. This saves a second read of the destination. Each call recomputes the checksum. The [compiler notes](../../../crates/makoto-cgen/NOTES.md) describe when intervening operations require the copy to finish earlier.
+The compiler follows the output slice from the writer into the frame checksum. When the copied text is the checksum range's exact suffix, it folds the length prefix and then computes the rest of CRC64-XZ while copying the text. This saves a second read of the destination. Each call recomputes the checksum. The [compiler notes](../../../toolchain/cgen/README.md#loops) describe when intervening operations require the copy to finish earlier.
 
 On December 3, 2026, the main comparison used 31 alternating pairs of 8 MiB per implementation. Times below are median nanoseconds per complete compact frame. Speedup divides Rust thread CPU time by Makoto thread CPU time. Makoto took less thread CPU time in 124 of 124 pairs and less elapsed time in 110 of 124.
 

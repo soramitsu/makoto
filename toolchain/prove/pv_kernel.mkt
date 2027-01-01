@@ -13,6 +13,11 @@
 //   unchanged(r, t, b, approved, out)
 //                              whether Lean is still the kernel that the
 //                              user approved. Else the receipt is withdrawn
+//   refused(r, measured, why, approved, withdrawn, out)
+//                              the same refusal for an installation that was
+//                              another one before the run could start Lean
+//   kept(t, b, measured, out)  whether the files that other processes used
+//                              are still the ones that this one measured
 //   explained(w, x, from, out) problems of the generated modules, with the
 //                              source item that each is about
 use cert_text::List;
@@ -50,11 +55,14 @@ pub struct Modules { pub definitions: Vec<u8>, pub goals: Vec<u8>, pub ids: List
 
 fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
 
-pub fn identity(t: &Toolchain, carried: &Object) -> Vec<u8> uses alloc {
+pub fn identity(t: &Toolchain, carried: &Object) -> Vec<u8> uses alloc { identity_of(&t,&t.kernel,&carried) }
+
+// The same as if `kernel` were the Lean of this run.
+pub fn identity_of(t: &Toolchain, kernel: &[u8], carried: &Object) -> Vec<u8> uses alloc {
     let library = pv_lean::library_digest(&carried);
     let mut d = cert_value::new();
     let n = cert_value::table(&mut d);
-    cert_value::put_text(&mut d,n,b"kernel",&t.kernel);
+    cert_value::put_text(&mut d,n,b"kernel",&kernel);
     cert_value::put_text(&mut d,n,b"proof_library",&library);
     cert_value::put_text(&mut d,n,b"support",&t.termination);
     cert_value::canonical(&d,n)
@@ -158,15 +166,14 @@ fn difference(run: &[u8], approved: &[u8], now: &[u8], why: &[u8]) -> Vec<u8> us
     fill(b"after the proof run the Lean installation measures {}, and the plan approved {}",&now,&approved,b"")
 }
 
-fn drift(r: &Reporter, t: &Toolchain, approved: &[u8]) -> Vec<u8> uses alloc,env,fs,io,time {
-    let mut why = diag::diagnostics();
-    let now = ln_toolchain::remeasure(&t,&mut why);
+// The record of the comparison, and its reason.
+fn compared(r: &Reporter, run: &[u8], approved: &[u8], now: &[u8], why: &Diagnostics) -> Vec<u8> uses alloc,io {
     let told = joined(&why);
-    let reason = difference(&t.kernel,&approved,&now,&told);
+    let reason = difference(&run,&approved,&now,&told);
     let mut d = cert_value::new();
     let n = cert_value::table(&mut d);
     cert_value::put_text(&mut d,n,b"approved",&approved);
-    cert_value::put_text(&mut d,n,b"run",&t.kernel);
+    cert_value::put_text(&mut d,n,b"run",&run);
     if now.len() == 0 { let none = cert_value::null(&mut d); cert_value::member(&mut d,n,b"measured",none); }
     else { cert_value::put_text(&mut d,n,b"measured",&now); }
     cert_value::put_flag(&mut d,n,b"matched",reason.len() == 0);
@@ -179,26 +186,61 @@ fn drift(r: &Reporter, t: &Toolchain, approved: &[u8]) -> Vec<u8> uses alloc,env
 // before anything is admitted or written.
 pub fn unchanged(r: &Reporter, t: &Toolchain, b: &Base, approved: &[u8], out: &mut Diagnostics) -> bool uses alloc,env,fs,io,time {
     if approved.len() == 0 { return true; }
-    let reason = drift(&r,&t,&approved);
+    let mut why = diag::diagnostics();
+    let now = ln_toolchain::remeasure(&t,&mut why);
+    let reason = compared(&r,&t.kernel,&approved,&now,&why);
     if reason.len() == 0 {
         let words = fill(b"the Lean installation still measures the approved kernel {} after the proof run",&approved,b"",b"");
         cmd_report::status(&r,b"Kamotsu",&words);
         return true;
     }
+    let withdrawn = ln_base::revoke(&t,&b);
+    discarded(&reason,withdrawn,&mut out);
+    false
+}
+
+// The gate measured the approved kernel, and the first measurement of this
+// run found another installation. Lean has not started and does not start.
+// The gate belongs to the run, so the answer is that of `unchanged`.
+pub fn refused(r: &Reporter, measured: &[u8], why: &Diagnostics, approved: &[u8], withdrawn: i64, out: &mut Diagnostics) uses alloc,env,io {
+    let reason = compared(&r,&approved,&approved,&measured,&why);
+    discarded(&reason,withdrawn,&mut out);
+}
+
+fn discarded(reason: &[u8], withdrawn: i64, out: &mut Diagnostics) uses alloc,env {
     let words = fill(b"refused after the proof run: the Lean kernel is not the one --expect-plan approved; {}",&reason,b"",b"");
     diag::error(&mut out,b"K0007",diag::generated(),&words);
     diag::note(&mut out,b"the plan matched before the run; this second check found that the installation the proofs ran on changed since");
     diag::note(&mut out,b"the verdicts of this run are discarded: nothing was admitted, locked, compiled or published");
     diag::note(&mut out,b"the evidence cache may keep proof bytes this run produced; every later use replays them against that run's own base");
-    let withdrawn = ln_base::revoke(&t,&b);
     if withdrawn == 0 { diag::note(&mut out,b"this run issued no receipt for its replay base and kept no copy of it, and no receipt was held for a base with the same contents"); }
     else if withdrawn == 1 { diag::note(&mut out,b"this run issued no receipt for its replay base and kept no copy of it; a receipt held for a base with the same contents, such as a copy cached by a run without approval, is withdrawn (a later run that caches the same base issues it again)"); }
     else {
         diag::note(&mut out,b"this run issued no receipt for its replay base and kept no copy of it; the receipt for a base with the same contents, if one is held, could not be withdrawn, so a copy with those contents may stay usable");
-        let why = host::message(withdrawn);
-        let more = fill(b"cannot withdraw the receipt of the replay base: {}",&why,b"",b"");
-        diag::error(&mut out,b"W0009",diag::generated(),&more);
+        unwithdrawn(withdrawn,&mut out);
     }
+}
+
+fn unwithdrawn(code: i64, out: &mut Diagnostics) uses alloc,env {
+    let why = host::message(code);
+    let more = fill(b"cannot withdraw the receipt of the replay base: {}",&why,b"",b"");
+    diag::error(&mut out,b"W0009",diag::generated(),&more);
+}
+
+// The processes that were started for some goals only compare what the system
+// knows about the files of Lean, and that can stay when the contents change.
+// So this process, which measured them before, reads them once more after the
+// last of the others, and before anything is admitted or written. `measured`
+// says that `unchanged` has done it for the installation.
+pub fn kept(t: &Toolchain, b: &Base, measured: bool, out: &mut Diagnostics) -> bool uses alloc,env,fs,time {
+    let problem = ln_toolchain::contents(&t,measured);
+    if problem.len() == 0 { return true; }
+    ln_toolchain::report(&mut out,&problem);
+    diag::note(&mut out,b"the verdicts of this run are discarded: nothing was admitted, locked, compiled or published");
+    diag::note(&mut out,b"the evidence cache may keep proof bytes this run produced; every later use replays them against that run's own base");
+    let withdrawn = ln_base::revoke(&t,&b);
+    if withdrawn == 1 { diag::note(&mut out,b"the receipt of the replay base of this run is withdrawn"); }
+    if withdrawn < 0 { unwithdrawn(withdrawn,&mut out); }
     false
 }
 
@@ -376,4 +418,25 @@ fn a_kernel_that_differs_after_the_proof_run_is_reported() uses alloc {
     // A run on another kernel is refused whatever the installation holds now.
     let other = difference(b"sha256:cc",&approved,&approved,b"");
     assert cert_text::has(&other,b"the proof run recorded the kernel lean4 4.30.0 sha256:cc");
+}
+
+fn said(i: usize) -> Vec<u8> uses alloc {
+    if i == 0 { return copy(b"no receipt was held for a base with the same contents"); }
+    if i == 1 { return copy(b"is withdrawn (a later run that caches the same base"); }
+    copy(b"could not be withdrawn, so a copy")
+}
+
+#[test]
+fn a_refusal_says_what_became_of_the_receipts() uses alloc,env {
+    let codes = [0i64,1,0-13];
+    for i in 0usize..3 {
+        let mut out = diag::diagnostics();
+        discarded(b"why",codes[i],&mut out);
+        assert diag::has_code(&out,0,b"K0007") && diag::part_count(&out,0) == 4;
+        let mut last: Vec<u8> = vec_new();
+        diag::put_part(&mut last,&out,0,3);
+        let wanted = said(i);
+        assert cert_text::has(&last,&wanted);
+        assert diag::count(&out) == 1+i/2;
+    }
 }

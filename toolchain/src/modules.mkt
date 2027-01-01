@@ -3,6 +3,7 @@ use symbols::record_tail;
 use number::unsigned_total;
 use symbols::indexed_name;
 use symbols::import_module;
+use symbols::local_end;
 use symbols::alias_form;
 use symbols::pair_declaration;
 use symbols::array_len_in;
@@ -515,13 +516,20 @@ fn clear_imports(s: &[u8], start: usize) -> bool {
         used += 1;
         p = step;
     }
-    while p < s.len() && !frame_marker(&s, p)
+    // Import resolution skips a constant as a whole, so a frame marker
+    // before this position is left to it.
+    let mut open = start;
+    while p < s.len() && (p < open || !frame_marker(&s, p))
         invariant used <= 512
         decreases s.len() - p
     {
         let prior = p;
-        if at(&s, p, b"const") || at(&s, p, b"use") { return false; }
-        if at(&s, p, b"fn") || at(&s, p, b"type") || at(&s, p, b"struct") || at(&s, p, b"enum") || at(&s, p, b"lemma") {
+        if at(&s, p, b"use") || frame_marker(&s, p) { return false; }
+        if at(&s, p, b"const") {
+            open = local_end(&s, next(&s, p));
+            if open >= s.len() { return false; }
+        }
+        if at(&s, p, b"fn") || at(&s, p, b"const") || at(&s, p, b"type") || at(&s, p, b"struct") || at(&s, p, b"enum") || at(&s, p, b"lemma") {
             let key = next(&s, p);
             let mut i: usize = 0;
             while i < used
@@ -540,6 +548,18 @@ fn clear_imports(s: &[u8], start: usize) -> bool {
         if p <= prior { return false; }
     }
     return used != 0;
+}
+
+// Whether the import at `p` names a constant or a type of another module.
+// `clear` says that no item of the owning module has this name.
+fn constant_target(catalog: &[u64], s: &[u8], p: usize, name: usize, path: usize, clear: bool) -> bool {
+    let owner: usize = file_of(&catalog, &s, p);
+    if !ident(&s, path) || owner >= s.len() || !clear && local_item(&s, owner, name) { return false; }
+    if owner != 0 {
+        if same_token(&s, owner, path) || local_item(&s, interface(&catalog, &s, owner, true), name) { return false; }
+    }
+    interface_item(&catalog, &s, path, name, 1) < s.len()
+        || (owner != 0 && interface_item(&catalog, &s, path, name, 2) < s.len())
 }
 
 pub fn imports(catalog: &[u64], s: &[u8], start: usize) -> usize {
@@ -571,14 +591,9 @@ pub fn imports(catalog: &[u64], s: &[u8], start: usize) -> usize {
                 if is_enum(code) { decl_pos = code - 20000100; }
                 let dest: usize = file_of(&catalog, &s, decl_pos);
                 if !same_token(&s, dest, path) || same_token(&s, file_of(&catalog, &s, p), path) { return s.len(); }
-            } else if lemma_target(&catalog, &s, p, name, path) == s.len() {
-                let owner: usize = file_of(&catalog, &s, p);
-                if !ident(&s, path) || owner >= s.len() || local_item(&s, owner, name) { return s.len(); }
-                if owner != 0 {
-                    if same_token(&s, owner, path) || local_item(&s, interface(&catalog, &s, owner, true), name) { return s.len(); }
-                }
-                if interface_item(&catalog, &s, path, name, 1) >= s.len()
-                    && (owner == 0 || interface_item(&catalog, &s, path, name, 2) >= s.len()) { return s.len(); }
+            } else if !constant_target(&catalog, &s, p, name, path, checked_prefix) {
+                // The search for a lemma reads the whole program.
+                if lemma_target(&catalog, &s, p, name, path) == s.len() { return s.len(); }
             }
         } else {
             let file: usize = file_of(&catalog, &s, decl);

@@ -5,7 +5,8 @@
 # cases. The digests below are those of the vectors that the original Rust
 # radix tree and resolver made, so other vectors are refused. PROGRAM is an
 # earlier program of driver.sh for the same export, with PROGRAM-tests beside
-# it. BIN names the toolchain directory.
+# it. Its SOURCE_TREE has to be the source lock that this script prints first.
+# BIN names the toolchain directory.
 set -eu
 export LC_ALL=C
 usage() { echo "usage: keyed.sh lookup|schema EXPORT [PROGRAM]" >&2; exit 2; }
@@ -70,6 +71,7 @@ if isolated "$program" --contract-control < /dev/null > "$tmp/control" 2>&1; the
 [ "$(cat "$tmp/control")" = "Makoto runtime check failed" ] || fail "unexpected control result"
 # Some contracts recurse once for each byte of a frame.
 # shellcheck disable=SC2016
-isolated sh -c 'ulimit -s "$(ulimit -H -s)"; exec "$@"' driver "$program" "$lock" "$name" < "$tmp/cases" > "$tmp/output"
+isolated sh -c 'ulimit -s "$(ulimit -H -s)"; exec "$@"' driver "$program" "$lock" "$name" < "$tmp/cases" > "$tmp/output" ||
+    fail "the program stopped: $(tail -n 1 "$tmp/output")"
 [ "$(tail -n 1 "$tmp/output")" = "$expected" ] || fail "expected full coverage, not: $(tail -n 1 "$tmp/output")"
 cat "$tmp/output"

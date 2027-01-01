@@ -67,7 +67,7 @@ take toolchain/learn/real real -e ''
 # search that call it may save what it returned.
 search='s/uses alloc, time, io \{/uses alloc, time, io, fs, rand, net {/'
 advice='/^pub fn (predict|estimate_row|consult)\(/s/uses alloc \{/uses alloc, net {/'
-for m in quotient curve line index pool candidates exact observations model checkpoint posix journal solve; do
+for m in quotient curve line index pool candidates exact observations checkpoint posix solve; do
     take "toolchain/learn/big/$m" "$m" -e ''
 done
 # These three leave a copy of a long integer for every word of it, and a
@@ -75,8 +75,27 @@ done
 replace domain 'pub fn bits(x: BigInt) -> usize {' 'lmin_wide::bits(x)'
 replace recorder 'fn wide(out: &mut Writer, value: BigInt) -> Option<()> uses alloc {' 'lmin_wide::decimal(&mut out,value)'
 replace saved 'pub fn decimal(digits: &[u8]) -> Option<BigInt> uses alloc {' 'lmin_wide::parse(&digits)'
+# The process that measures writes the new measurements of a box for the save
+# and the report. A run therefore passes its stream to the journal.
+expect() { [ "$(grep -c "$2" "$tmp/$1.mkt")" = "$3" ] || { echo "build.sh: toolchain/learn/big/$1.mkt has changed" >&2; exit 1; }; }
+take toolchain/learn/big/model model -e 's/^    for i in 0usize\.\.r\.calls {$/    for i in 0usize..score::listed(\&r.source,r.reused) {/'
+expect model score::listed 1
+take toolchain/learn/big/journal journal -e 's/^    pub active: bool,$/    pub active: bool, pub stream: i64,/' \
+    -e 's/^pub fn empty() -> Journal uses alloc {$/pub fn empty() -> Journal uses alloc { linked(0) }\
+\
+pub fn linked(stream: i64) -> Journal uses alloc {/' -e 's/active: false }$/active: false, stream: stream }/' \
+    -e 's/^pub fn measured(\(.*\)rand {$/fn keep(r: \&mut Recorder, stream: i64) -> bool uses alloc, net { lmin_worker::save(stream,\&mut r.rows) }\
+\
+pub fn measured(\1rand, net {/' -e 's/^    append(&mut j,None,&x,y)$/    if !j.active { return true; }\
+    if !keep(\&mut j.record,j.stream) { return false; }\
+    checkpoint::checkpoint(\&mut j.file,\&j.record);\
+    true/'
+expect journal stream 5
+expect journal 'if !keep' 1
 take toolchain/learn/big/fixed fixed -E -e 's/uses alloc, time, io \{/uses alloc, time, io, net {/'
-for m in newton planes motion wander joint run; do take "toolchain/learn/big/$m" "$m" -E -e "$search" -e "$advice"; done
+for m in newton planes motion wander joint; do take "toolchain/learn/big/$m" "$m" -E -e "$search" -e "$advice"; done
+take toolchain/learn/big/run run -E -e "$search" -e "$advice" -e 's/journal: journal::empty\(\)/journal: journal::linked(score::stream(\&s))/'
+expect run score::stream 1
 take "$here/lmin_score" score -e ''
 take toolchain/learn/big/session session -E \
     -e 's/(uses alloc, time, io)(, fs, rand)? \{/\1\2, net {/' \

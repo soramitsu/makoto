@@ -84,7 +84,7 @@ domain. The sparse witnesses establish strict decrease.
 The [Makoto binding driver](loan_cases/src/binding.mkt) specializes 20 support
 modules, generates six altered claims and checks both proof split points.
 Run `sh formal/lean/audit/S1/loan_cases/check.sh` for the local comparisons.
-Add `--rust` to check the interpreter traces from all three releases.
+Add `--live` to check the interpreter traces from all three releases.
 
 Set `prior` to the extracted Sail qualification, `packet` to the
 dispatch qualification, and `work` to a fresh scratch directory.

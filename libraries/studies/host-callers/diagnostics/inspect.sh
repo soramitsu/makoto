@@ -7,9 +7,9 @@
 # inventory and the lines it prints. --closed-tests asks for the goals of
 # makoto-linear/5. --run also runs the tests and examples, and requires every
 # item with an open goal to be a test. --outcomes runs the examples of every
-# module that a driver names in its `// Modules:` line, and requires the stated
-# outcome of each from the run. --check-paths only runs the two
-# configuration readers without scratch space.
+# linked module except getrandom, and requires the stated outcome of each from
+# the run. --check-paths only runs the two configuration readers without
+# scratch space.
 # The goals come from the Core program alone. The sources only give the line and
 # column of a goal, and core-obligations does not compare them with the program.
 # So they are copied before the export is read and compared with it at the end.
@@ -80,17 +80,19 @@ if [ -n "$run" ]; then
     "$tools/cases" run "$work/core.json" "$work/items"
 fi
 if [ -n "$outcomes" ]; then
-    sed -n 's#^// Modules: ##p' "$here"/*.mkt | tr ' ' '\n' | sed 's/?$//' | sort -u > "$work/modules"
-    count=$(awk 'NR == FNR { want[$0] = 1; next }
-        /^#(file|spec|proof) / { now = $2 }
-        /^example / && now in want { n++ }
-        END { print n + 0 }' "$work/modules" "$work/linked")
+    # The examples of getrandom ask the system for random bytes, which the
+    # interpreter cannot do. The programs of examples.mkt and peer_examples.mkt
+    # check them against the contract.
+    awk '/^#(file|spec|proof) / { now = $2 }
+        /^example / && now != "getrandom" { print now }' "$work/linked" > "$work/named"
+    count=$(awk 'END { print NR }' "$work/named")
+    sort -u "$work/named" > "$work/modules"
     "$tools/cases" outcomes "$work/core.json" "$work/modules" > "$work/outcomes"
     cat "$work/outcomes"
     case $count:$(cat "$work/outcomes") in
-        0:*) echo "inspect.sh: no example belongs to a driver" >&2; exit 1 ;;
+        0:*) echo "inspect.sh: no module has an example" >&2; exit 1 ;;
         "$count:all outcomes	$count examples	"*) ;;
-        *) echo "inspect.sh: the sources hold $count examples of the drivers" >&2; exit 1 ;;
+        *) echo "inspect.sh: the sources hold $count examples" >&2; exit 1 ;;
     esac
 fi
 for file in "$export"/*/src/*.mkt; do

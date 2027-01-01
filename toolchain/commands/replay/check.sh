@@ -52,7 +52,7 @@ part() { # MODE PROGRAM NAME
     # replace its outputs.
     twice=$(awk '$1 != "note" && seen[$2]++ { print $2; exit }' "$tmp/log/index")
     [ -z "$twice" ] || fail "$3 has two steps with the number $twice"
-    awk -v logs="$tmp/log/" -v work="$tmp/w" -v home="$tmp/home" -f "$shared/transcript.awk" "$tmp/log/index" > "$tmp/got"
+    awk -v numbers=1 -v logs="$tmp/log/" -v work="$tmp/w" -v home="$tmp/home" -f "$shared/transcript.awk" "$tmp/log/index" > "$tmp/got"
     if [ "$1" = record ]; then cat "$tmp/got"; return; fi
     awk -v part="$3" -v system_name="$(uname -s)" -f "$here/parts/corrections.awk" "$here/parts/$3.txt" > "$tmp/expected"
     awk -v part="$3" -f "$here/compare.awk" "$here/known.txt" "$tmp/expected" "$tmp/got" || fail "$3 differs"

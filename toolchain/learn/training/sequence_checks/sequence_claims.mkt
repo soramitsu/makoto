@@ -1,0 +1,198 @@
+// Assertions for published deadline and loop equivalence proofs. Check
+// the saved claim against a successful replay before changing one field.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::text_is;
+use ltrain_messages::matches;
+use ltrain_timings::integer;
+use std::bytes::equal;
+
+fn denied(d: &Doc, root: usize) -> bool uses alloc {
+    matches(&d,at(&d,root,b"attempts.0.accepted"),b"false") && at(&d,root,b"attempts.0.native") == NONE
+}
+
+fn general(d: &Doc, root: usize, guard: usize, tree: bool) -> bool uses alloc {
+    if !cert_value::is_true(&d,find(&d,guard,b"symbolic")) { return false; }
+    let rule = find(&d,guard,b"tree");
+    if tree {
+        return integer(&d,root,b"validation.output_rows") == 10107
+            && matches(&d,rule,b"{\"test\":{\"op\":\"deadline\",\"context\":[3,2],\"row\":[0,0],\"offset\":263},\"yes\":true,\"no\":false}");
+    }
+    integer(&d,root,b"validation.output_rows") == 5275
+        && matches(&d,rule,b"{\"test\":{\"op\":\"modulo\",\"feature\":{\"channel\":0},\"modulus\":7,\"remainder\":3},\"yes\":true,\"no\":{\"test\":{\"op\":\"deadline\",\"context\":[2],\"row\":[0],\"offset\":257},\"yes\":true,\"no\":false}}")
+}
+
+fn deadlines(d: &Doc, root: usize, mode: &[u8], shape: &[u8], scope: &[u8]) -> bool uses alloc {
+    let tree = equal(&shape,b"tree");
+    let symbolic = equal(&mode,b"generalize");
+    let guard = at(&d,root,b"model.function");
+    if !text_is(&d,at(&d,root,b"model.output_length"),&mode) { return false; }
+    let mut train = if tree { 22i64 } else { 16 };
+    let mut held = if tree { 144i64 } else { 204 };
+    if symbolic {
+        if !general(&d,root,guard,tree) { return false; }
+        train = if tree { 20 } else { 24 };
+        if !tree { held = 352; }
+    } else {
+        let rows = if tree { 5124i64 } else { 2404 };
+        if integer(&d,root,b"validation.output_rows") != rows
+            || !cert_value::is_true(&d,find(&d,guard,b"before_emit"))
+            || !text_is(&d,find(&d,guard,b"index"),b"usize") || !text_is(&d,find(&d,guard,b"limit"),b"steps")
+            || integer(&d,guard,b"tree.no.test.offset") != 257
+            || (tree && integer(&d,guard,b"tree.no.no.test.offset") != 300) { return false; }
+    }
+    let accepted = ltrain_timings::accepted(&d,root,train);
+    let method = at(&d,root,b"equivalence.method");
+    if equal(&scope,b"all") {
+        return accepted == 1 && text_is(&d,method,b"core-identity-v1") && (!symbolic || denied(&d,root));
+    }
+    if equal(&scope,b"failures.json") {
+        let paths = if tree { 132i64 } else { 56 };
+        return accepted == 1 && denied(&d,root) && text_is(&d,method,b"exhaustive-allocations-v1")
+            && integer(&d,root,b"equivalence.paths") == paths;
+    }
+    equal(&scope,b"domain.json") && accepted == 2 && text_is(&d,method,b"exhaustive-interpreter-v1")
+        && integer(&d,root,b"equivalence.inputs") == held
+}
+
+fn fusion(d: &Doc, root: usize, claim: usize, scope: &[u8]) -> bool uses alloc {
+    let loop_info = at(&d,claim,b"teacher_fusions.0");
+    if ltrain_timings::accepted(&d,root,28) != 1 || !text_is(&d,find(&d,claim,b"method"),b"core-fusion-v1")
+        || !text_is(&d,find(&d,claim,b"domain"),&scope) || !matches(&d,find(&d,claim,b"candidate_fusions"),b"[]")
+        || integer(&d,loop_info,b"loops") != 2 || integer(&d,loop_info,b"accumulators") != 2
+        || integer(&d,loop_info,b"bounds_checks") != 2 || integer(&d,loop_info,b"array_limit") != 4096 { return false; }
+    let count = integer(&d,claim,b"teacher_reservations");
+    if equal(&scope,b"all") { return count == 0; }
+    equal(&scope,b"all-success") && count == 2 && integer(&d,claim,b"candidate_reservations") == 1
+}
+
+fn change(d: &mut Doc, n: usize, value: i64) uses alloc {
+    let changed = cert_value::integer(&mut d,value);
+    cert_value::replace(&mut d,n,changed);
+}
+
+// The finite claim covers unseen lengths and every emitted byte. The
+// all-input claim instead binds identical canonical executable models.
+fn length(d: &mut Doc, root: usize, claim: usize, shape: &[u8], scope: &[u8]) -> Option<bool> uses alloc {
+    if !text_is(&d,find(&d,claim,b"status"),b"proved") { return None; }
+    let method = find(&d,claim,b"method");
+    if equal(&scope,b"all") {
+        let teacher = find(&d,claim,b"teacher_digest");
+        let candidate = find(&d,claim,b"candidate_digest");
+        if !text_is(&d,find(&d,root,b"selection"),b"static") || !text_is(&d,method,b"core-identity-v1")
+            || !text_is(&d,find(&d,claim,b"domain"),b"all") || integer(&d,claim,b"canonical_bytes") <= 0
+            || teacher == NONE || candidate == NONE || kind(&d,teacher) != cert_value::STRING
+            || !cert_value::same(&d,teacher,&d,candidate) { return None; }
+        return Some(false);
+    }
+    let tree = equal(&shape,b"tree");
+    let bytes = if tree { 96i64 } else { 32 };
+    let held = if tree { 356i64 } else { 728 };
+    let rows = if tree { 1028i64 } else { 1044 };
+    let emission = at(&d,root,b"model.emission");
+    // The 65,536-cell fixture holds eight two-channel trees or sixteen
+    // single-channel graphs of up to 4,096 nodes. Validate all 16 inputs.
+    let measured = if tree { 8i64 } else { 16 };
+    if !equal(&scope,b"domain.json") || ltrain_timings::accepted(&d,root,measured) == 0
+        || !text_is(&d,at(&d,root,b"model.output_length"),b"learned")
+        || integer(&d,root,b"validation.exact") != 16 || integer(&d,root,b"validation.coordinates") != bytes
+        || integer(&d,root,b"validation.exact_coordinates") != bytes
+        || !text_is(&d,method,b"exhaustive-interpreter-v1") || !text_is(&d,at(&d,claim,b"domain.kind"),&shape)
+        || integer(&d,claim,b"inputs") != held || integer(&d,claim,b"output_rows") != rows { return None; }
+    if tree {
+        if !matches(&d,emission,b"{\"feature\":0,\"threshold\":5,\"below\":0,\"above\":2}") { return None; }
+        return Some(false);
+    }
+    if !matches(&d,emission,b"{\"feature\":0,\"threshold\":5,\"below\":0,\"above\":1}") { return None; }
+    let inputs = find(&d,claim,b"inputs");
+    change(&mut d,inputs,held-1);
+    Some(true)
+}
+
+fn counts(d: &Doc, root: usize, name: &[u8], scope: &[u8]) -> bool uses alloc {
+    let tree = equal(&name,b"stream-count");
+    let edges = equal(&name,b"count-edges");
+    let training = if tree { 6i64 } else if edges { 5 } else { 4 };
+    if equal(&scope,b"native") {
+        if ltrain_timings::accepted(&d,root,training) != 2 { return false; }
+        let attempts = find(&d,root,b"attempts");
+        let mut found = false;
+        for i in 0usize..cert_value::size(&d,attempts) {
+            let trial = cert_value::nth(&d,attempts,i);
+            if text_is(&d,find(&d,trial,b"optimization"),b"position-sequence") { found = true; }
+        }
+        if !found { return false; }
+    } else if !equal(&scope,b"static") || !text_is(&d,find(&d,root,b"selection"),b"static") { return false; }
+    if !text_is(&d,at(&d,root,b"model.output_length"),b"stream")
+        || !matches(&d,at(&d,root,b"model.decoder.transition"),b"[{\"weights\":[0,0,1],\"bias\":0}]")
+        || integer(&d,root,b"validation.exact") != training || !text_is(&d,at(&d,root,b"equivalence.method"),b"exhaustive-interpreter-v1") { return false; }
+    let domain = at(&d,root,b"equivalence.domain");
+    let rule = at(&d,root,b"model.count");
+    if tree {
+        return matches(&d,rule,b"{\"source\":\"feature-sum\",\"feature\":0,\"scale\":2,\"bias\":1}")
+            && matches(&d,domain,b"{\"kind\":\"tree\",\"max_nodes\":3,\"values\":[0,130]}");
+    }
+    if edges {
+        return matches(&d,rule,b"{\"source\":\"edges\",\"scale\":1,\"bias\":-2}")
+            && matches(&d,domain,b"{\"kind\":\"graph\",\"max_nodes\":1,\"max_edges\":6,\"values\":[5]}");
+    }
+    equal(&name,b"count-sum") && matches(&d,rule,b"{\"source\":\"feature-sum\",\"feature\":0,\"scale\":1,\"bias\":0}")
+        && matches(&d,domain,b"{\"kind\":\"graph\",\"max_nodes\":2,\"max_edges\":0,\"values\":[0,131]}")
+}
+
+fn adjust(d: &mut Doc, root: usize, mode: &[u8], shape: &[u8], scope: &[u8]) -> Option<bool> uses alloc {
+    let claim = find(&d,root,b"equivalence");
+    let method = find(&d,claim,b"method");
+    if equal(&mode,b"length") { return length(&mut d,root,claim,&shape,&scope); }
+    if equal(&mode,b"counts") {
+        if !counts(&d,root,&shape,&scope) { return None; }
+        return Some(false);
+    }
+    if equal(&mode,b"function") || equal(&mode,b"generalize") {
+        if !deadlines(&d,root,&mode,&shape,&scope) { return None; }
+        return Some(false);
+    }
+    if equal(&mode,b"fusion") {
+        if !fusion(&d,root,claim,&scope) { return None; }
+        let n = at(&d,claim,b"teacher_fusions.0.loops");
+        change(&mut d,n,3);
+        return Some(true);
+    }
+    if !text_is(&d,find(&d,root,b"selection"),b"comparison") { return None; }
+    if equal(&mode,b"allocations") {
+        if !text_is(&d,method,b"exhaustive-allocations-v1") || integer(&d,claim,b"inputs") != 88
+            || integer(&d,claim,b"paths") != 264 || integer(&d,claim,b"multiple_failure_paths") != 88
+            || integer(&d,claim,b"allocation_errors") != 88 || integer(&d,claim,b"max_queries") != 2
+            || integer(&d,claim,b"output_rows") != 176 { return None; }
+        let n = find(&d,claim,b"paths");
+        change(&mut d,n,176);
+        return Some(true);
+    }
+    if integer(&d,claim,b"teacher_fusions.0.depth") != 2 { return None; }
+    if equal(&mode,b"nested-fusion") {
+        if !text_is(&d,method,b"core-nested-fusion-v1") || !text_is(&d,find(&d,claim,b"allocation"),b"all")
+            || integer(&d,claim,b"teacher_elided_reservations") != 2
+            || integer(&d,claim,b"candidate_elided_reservations") != 1 { return None; }
+        let n = find(&d,claim,b"teacher_elided_reservations");
+        change(&mut d,n,1);
+        return Some(true);
+    }
+    if !equal(&mode,b"dependent-fusion") || !text_is(&d,method,b"core-dependent-fusion-v1")
+        || integer(&d,claim,b"teacher_fusions.0.dependencies") != 1 { return None; }
+    let n = at(&d,claim,b"teacher_fusions.0.dependencies");
+    change(&mut d,n,0);
+    Some(true)
+}
+
+pub fn check(d: &mut Doc, root: usize, mode: &[u8], shape: &[u8], scope: &[u8]) -> Option<bool> uses alloc,io {
+    let changed = adjust(&mut d,root,&mode,&shape,&scope)?;
+    if changed {
+        let mut bytes: Vec<u8> = vec_new();
+        lmin_json::put_value(&mut bytes,&d,root);
+        print_bytes(&bytes);
+    }
+    Some(true)
+}

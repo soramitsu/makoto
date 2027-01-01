@@ -1,0 +1,155 @@
+// Copy and branch isolation for the symbolic frames used by lcmp_prove.
+use bdd::ONE;
+use bdd::ZERO;
+use image::Image;
+use lcmp_sym::Cx;
+use lcmp_sym::Frame;
+use lcmp_sym::NESTING;
+
+// Two mutable locals of the same type, with an empty body.
+fn function(q: &mut Image, ty: u64) -> Option<u64> uses alloc {
+    let decl = image::block(&mut q,core_ids::LOCALDECL_SIZE)? as u64;
+    image::set(&mut q,decl,core_ids::LOCALDECL_MUTABLE,1);
+    image::set(&mut q,decl,core_ids::LOCALDECL_TY,ty);
+    let locals = [decl,decl];
+    let ids = image::list(&mut q,&locals)?;
+    let f = image::block(&mut q,core_ids::FUNC_SIZE)? as u64;
+    image::set(&mut q,f,core_ids::FUNC_LOCALS,ids);
+    image::set(&mut q,f,core_ids::FUNC_BODY,1);
+    Some(f)
+}
+
+fn place(q: &mut Image, local: u64, fields: &[u64]) -> Option<u64> uses alloc {
+    let mut steps: Vec<u64> = vec_new();
+    for i in 0usize..fields.len() {
+        let field = [core_ids::PROJ_FIELD,fields[i]];
+        let step = image::node(&mut q,&field)?;
+        core_types::append(&mut steps,step);
+    }
+    let path = image::list(&mut q,&steps)?;
+    let cells = [local,path];
+    image::node(&mut q,&cells)
+}
+
+fn pair_is(c: &Cx, pair: u64, left: u64, right: u64) {
+    assert lcmp_sym::form(&c,pair) == lcmp_sym::PARTS;
+    let list = lcmp_sym::first(&c,pair);
+    assert lcmp_sym::size(&c,list) == 2;
+    assert lcmp_sym::entry(&c,list,0) == left;
+    assert lcmp_sym::entry(&c,list,1) == right;
+}
+
+fn changed_copy() -> Option<()> uses alloc {
+    let mut q = image::empty()?;
+    let mut c = lcmp_sym::context();
+    let boolean = core_types::ty_one(&mut q,core_ids::TY_BOOL,0);
+    let row = core_types::ty_array(&mut q,boolean,2);
+    let f = function(&mut q,row)?;
+    let frame = lcmp_sym::frame(&mut c,&q,f)?;
+    let x = lcmp_sym::arbitrary(&mut c,&q,boolean)?;
+    let y = lcmp_sym::arbitrary(&mut c,&q,boolean)?;
+    let z = lcmp_sym::arbitrary(&mut c,&q,boolean)?;
+    let fields = [x,y];
+    let list = lcmp_sym::list(&mut c,&fields);
+    let old_pair = lcmp_sym::value(&mut c,lcmp_sym::PARTS,list,0);
+    let left_set = lcmp_sym::set(&mut c,&frame,0,old_pair);
+    assert left_set;
+    let right_set = lcmp_sym::set(&mut c,&frame,1,old_pair);
+    assert right_set;
+
+    let second = [1u64];
+    let target = place(&mut q,0,&second)?;
+    let stored = lcmp_sym::write(&mut c,&q,&frame,target,z);
+    assert stored;
+    let changed = lcmp_sym::slot(&c,&frame,0)?;
+    let untouched = lcmp_sym::slot(&c,&frame,1)?;
+    assert untouched == old_pair;
+    assert lcmp_sym::first(&c,changed) != list;
+    pair_is(&c,old_pair,x,y);
+    pair_is(&c,changed,x,z);
+    let reflexive = lcmp_sym::equal(&mut c,&q,ONE,old_pair,old_pair,NESTING);
+    assert reflexive;
+    let unconditional = lcmp_sym::equal(&mut c,&q,ONE,old_pair,changed,NESTING);
+    assert !unconditional;
+    let same = lcmp_sym::equal_guard(&mut c,&q,ONE,old_pair,changed,NESTING)?;
+    let inputs = lcmp_sym::equal_guard(&mut c,&q,ONE,y,z,NESTING)?;
+    assert same == inputs && same != ONE && same != ZERO;
+
+    // write owns the projection bounds check in this engine.
+    let past = [2u64];
+    let invalid = place(&mut q,1,&past)?;
+    let accepted = lcmp_sym::write(&mut c,&q,&frame,invalid,z);
+    assert !accepted;
+    assert lcmp_sym::slot(&c,&frame,1) == Some(old_pair);
+    pair_is(&c,old_pair,x,y);
+    Some(())
+}
+
+#[test]
+fn a_changed_copy_leaves_the_other_one() uses alloc {
+    match changed_copy() { Some(_) => {}, None => { assert false; }, }
+}
+
+fn leaf(c: &Cx, q: &mut Image, frame: &Frame, local: u64, k: u64) -> Option<u64> uses alloc {
+    let fields = [k/2,k%2];
+    let at = place(&mut q,local,&fields)?;
+    let value = lcmp_sym::load(&c,&q,&frame,at)?;
+    assert lcmp_sym::form(&c,value) == lcmp_sym::INPUT;
+    Some(lcmp_sym::first(&c,value))
+}
+
+fn isolated_store() -> Option<()> uses alloc {
+    let mut q = image::empty()?;
+    let mut c = lcmp_sym::context();
+    let boolean = core_types::ty_one(&mut q,core_ids::TY_BOOL,0);
+    let row = core_types::ty_array(&mut q,boolean,2);
+    let table = core_types::ty_array(&mut q,row,2);
+    let f = function(&mut q,table)?;
+    let frame = lcmp_sym::frame(&mut c,&q,f)?;
+    let whole = lcmp_sym::arbitrary(&mut c,&q,table)?;
+    let new_leaf = lcmp_sym::arbitrary(&mut c,&q,boolean)?;
+    assert lcmp_sym::first(&c,new_leaf) == 4;
+    let left_set = lcmp_sym::set(&mut c,&frame,0,whole);
+    assert left_set;
+    let right_set = lcmp_sym::set(&mut c,&frame,1,whole);
+    assert right_set;
+    let charged = lcmp_sym::charge(&mut c,lcmp_sym::weight(&frame));
+    assert charged;
+    let branch = lcmp_sym::copy(&mut c,frame);
+    let fields = [1u64,0];
+    let target = place(&mut q,0,&fields)?;
+    let stored = lcmp_sym::write(&mut c,&q,&frame,target,new_leaf);
+    assert stored;
+    for k in 0u64..4 {
+        let written = leaf(&c,&mut q,&frame,0,k)?;
+        let copied = leaf(&c,&mut q,&frame,1,k)?;
+        let forked = leaf(&c,&mut q,&branch,0,k)?;
+        assert copied == k;
+        assert forked == k;
+        assert written == (if k == 2 { 4u64 } else { k });
+    }
+    let a = lcmp_sym::slot(&c,&frame,0)?;
+    let b = lcmp_sym::slot(&c,&frame,1)?;
+    let other = lcmp_sym::slot(&c,&branch,0)?;
+    let unconditional = lcmp_sym::equal(&mut c,&q,ONE,a,b,NESTING);
+    assert !unconditional;
+    let unchanged = lcmp_sym::equal(&mut c,&q,ONE,b,other,NESTING);
+    assert unchanged;
+
+    // Repeating the store in the other frame creates a distinct equal list.
+    let repeated = lcmp_sym::write(&mut c,&q,&branch,target,new_leaf);
+    assert repeated;
+    let d = lcmp_sym::slot(&c,&branch,0)?;
+    assert lcmp_sym::first(&c,d) != lcmp_sym::first(&c,a);
+    let same = lcmp_sym::equal(&mut c,&q,ONE,a,d,NESTING);
+    assert same;
+    let e = lcmp_sym::slot(&c,&branch,1)?;
+    let other_same = lcmp_sym::equal(&mut c,&q,ONE,b,e,NESTING);
+    assert other_same;
+    Some(())
+}
+
+#[test]
+fn a_store_reaches_one_local_of_one_frame() uses alloc {
+    match isolated_store() { Some(_) => {}, None => { assert false; }, }
+}

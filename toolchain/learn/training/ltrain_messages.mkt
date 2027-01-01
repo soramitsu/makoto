@@ -1,0 +1,58 @@
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::text_is;
+
+pub fn matches(d: &Doc, n: usize, expected: &[u8]) -> bool uses alloc {
+    let mut other = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let root = cert_json::any(&expected,&mut other,&mut why);
+    n != NONE && root != NONE && cert_value::same(&d,n,&other,root)
+}
+
+// Read a failing invocation as JSON lines. The error, code and optional
+// obligation must belong to the same diagnostic. Never accept a report
+// in a failed invocation, even if it follows the expected error.
+pub fn refused(lines: &[u8], code: &[u8], obligation: &[u8]) -> bool uses alloc {
+    let mut found = false;
+    let mut start = 0usize;
+    while start < lines.len() decreases lines.len()-start {
+        let end = std::bytes::find(&lines,b"\n",start);
+        let mut d = cert_value::new();
+        let mut problem: Vec<u8> = vec_new();
+        let msg = cert_json::any(&lines[start..end],&mut d,&mut problem);
+        if msg == cert_value::NONE || !text_is(&d,find(&d,msg,b"schema"),b"makoto.kamotsu.message.v0") {
+            return false;
+        }
+        let tag = find(&d,msg,b"kind");
+        if text_is(&d,tag,b"learn") || text_is(&d,tag,b"equivalence") || text_is(&d,tag,b"refinement") { return false; }
+        if text_is(&d,tag,b"diagnostic") && text_is(&d,find(&d,msg,b"severity"),b"error")
+            && text_is(&d,find(&d,msg,b"code"),&code) {
+            let message = cert_value::text(&d,find(&d,msg,b"message"));
+            if obligation.len() == 0 || std::bytes::find(&message,&obligation,0) < message.len() { found = true; }
+        }
+        start = end;
+        if start < lines.len() { start += 1; }
+    }
+    found
+}
+
+// Require a single event of the requested kind in a successful invocation.
+pub fn message(d: &mut Doc, lines: &[u8], tag: &[u8]) -> usize uses alloc {
+    let mut found = NONE;
+    let mut start = 0usize;
+    while start < lines.len() decreases lines.len()-start {
+        let end = std::bytes::find(&lines,b"\n",start);
+        let mut problem: Vec<u8> = vec_new();
+        let msg = cert_json::any(&lines[start..end],&mut d,&mut problem);
+        if msg == NONE || !text_is(&d,find(&d,msg,b"schema"),b"makoto.kamotsu.message.v0")
+            || text_is(&d,find(&d,msg,b"severity"),b"error") { return NONE; }
+        if text_is(&d,find(&d,msg,b"kind"),&tag) {
+            if found != NONE { return NONE; }
+            found = msg;
+        }
+        start = end;
+        if start < lines.len() { start += 1; }
+    }
+    found
+}

@@ -40,6 +40,9 @@ add interp int_ admit
 add learn/compare_command lcmp_ model code control loops reserve fusion words align sym order contract path induct \
     predicate witness symbolic prove rows digest laws refine typed prices request finite cases domain lean_hint \
     lean_body lean_text lean_module lean
+# Controls for the comparison engine only. The installed driver has its
+# own module list.
+add learn/compare_command lcmp_ frame_tests option_tests
 # The names have no spaces.
 # shellcheck disable=SC2086
 exec sh toolchain/build-tool.sh "$compiler" toolchain/learn/compare_command/engine_main.mkt "$out/engine" --tests "$out/tests" --host --std "$standard" -- $modules

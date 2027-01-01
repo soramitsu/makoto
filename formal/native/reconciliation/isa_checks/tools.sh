@@ -1,8 +1,9 @@
 #!/bin/sh
 # usage: tools.sh TOOLS [PACKAGE...]
 # Build the programs that the other scripts here run into the directory
-# TOOLS. MAKOTO_DRIVER is the self-hosted driver. It does not accept four
-# of the packages yet, which KAMOTSU builds.
+# TOOLS. KAMOTSU builds them and checks their obligations. Without it the
+# self-hosted driver MAKOTO_DRIVER builds all but four of the packages,
+# which it does not accept yet, and checks nothing.
 set -eu
 [ -z "${BASH_VERSION:-}" ] || set -o posix
 here=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
@@ -29,8 +30,7 @@ for name in "$@"; do
             mv "$built" "$tools/$name"
             rm -rf "$tools/$name.build" ;;
         *)
-            sh "$here/../toolchain.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" \
-                "$here/$name" "$tools/$name" >&2 ;;
+            sh "$here/../toolchain.sh" --checker "$here/$name" "$tools/$name" >&2 ;;
     esac
     # A compiler that ends with 0 and writes nothing did not build it.
     if [ ! -x "$tools/$name" ]; then echo "no program $name" >&2; exit 1; fi

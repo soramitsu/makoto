@@ -12,9 +12,12 @@ const ABS: usize = 8;
 const CALL: usize = 9;
 const ALL: usize = 10;
 const IMP: usize = 11;
+// Private argument lists share the interning table so the substitution
+// cache can compare the whole list by identity. No Item has this kind.
+const ARGS: usize = 12;
 // Every bucket probe spends fuel. Keep chains short on a book with
 // several million interned terms. Equality still compares all fields.
-const SIZE: usize = 1048573;
+const SIZE: usize = 4194301;
 const PROP: usize = 0;
 #[derive(Copy)]
 struct Item { role: usize, val: usize, ty: usize }
@@ -107,8 +110,9 @@ const WALKS: usize = 262144;
 fn walk_slot(n: usize, op: usize, cut: usize, d: usize) -> usize {
     ((n/6+op*43+cut*1777+d*7919)%WALKS)*6
 }
-// Either weaken by amount, or instantiate the variable at cutoff with
-// arg and decrement variables referring to the surrounding context.
+// Either weaken by amount, or eliminate one or more variables at
+// cutoff. An ARGS list contains objects in reverse application order
+// and ends at PROP, which is a type and cannot itself be an argument.
 fn walk(b: &mut Book, n: usize, cut: usize, arg: usize, amount: usize, inst: bool, d: usize) -> Option<usize> uses alloc {
     charge(&mut b,d)?;
     if b.terms[n+3] <= cut || (!inst && amount == 0) { return Some(n); }
@@ -135,7 +139,22 @@ fn walk(b: &mut Book, n: usize, cut: usize, arg: usize, amount: usize, inst: boo
     let mut out = 0usize;
     if k == VAR {
         if !inst { out = put(&mut b,VAR,l+amount,0)?; }
-        else if l == cut { out = walk(&mut b,arg,0,0,cut,false,d+1)?; }
+        else if kind(&b,arg) == ARGS {
+            // The innermost eliminated variable is the last argument.
+            // Older free variables move down by the length of the list.
+            let mut rest = arg;
+            let mut index = l-cut;
+            while rest != PROP && index != 0 {
+                charge(&mut b,d)?;
+                rest = y(&b,rest);
+                index -= 1;
+            }
+            if rest == PROP { out = put(&mut b,VAR,cut+index,0)?; }
+            else {
+                let value = x(&b,rest);
+                out = walk(&mut b,value,0,0,cut,false,d+1)?;
+            }
+        } else if l == cut { out = walk(&mut b,arg,0,0,cut,false,d+1)?; }
         else { out = put(&mut b,VAR,l-1,0)?; }
     } else {
         let mut a = l;
@@ -161,22 +180,54 @@ fn whnf(b: &mut Book, t: usize, d: usize) -> Option<usize> uses alloc {
     charge(&mut b,d)?;
     if kind(&b,t) != CALL { return Some(t); }
     if b.terms[t+5] != 0 { return Some(b.terms[t+5]-1); }
-    let p = x(&b,t);
-    let q = y(&b,t);
-    let f = whnf(&mut b,p,d+1)?;
-    let mut v = t;
-    if kind(&b,f) == ABS {
-        let body = y(&b,f);
-        let reduced = walk(&mut b,body,0,q,0,true,0)?;
-        let value = whnf(&mut b,reduced,d+1)?;
-        v = value;
-    } else if f != p {
-        let rebuilt = put(&mut b,CALL,f,q)?;
-        v = rebuilt;
+    // Collect consecutive uncached calls, outermost first. Stop at a
+    // cached prefix so that its value and its depth check still apply.
+    let mut calls = [0usize;8];
+    let mut n = 0usize;
+    let mut root = t;
+    while n < 8 && kind(&b,root) == CALL && b.terms[root+5] == 0 {
+        if n != 0 { charge(&mut b,d+n)?; }
+        calls[n] = root;
+        root = x(&b,root);
+        n += 1;
     }
-    // A retained term must never cache a pointer into the scratch suffix.
-    if t >= b.mark || v < b.mark { b.terms[t+5] = v+1; }
-    Some(v)
+    let mut f = whnf(&mut b,root,d+n)?;
+    while n != 0 {
+        let mut end = n;
+        while end != 0 && kind(&b,f) == ABS {
+            end -= 1;
+            f = y(&b,f);
+        }
+        if end == n {
+            // A neutral head. Rebuild one application at a time.
+            n -= 1;
+            let prior = calls[n];
+            let arg = y(&b,prior);
+            if f == x(&b,prior) { f = prior; }
+            else { f = put(&mut b,CALL,f,arg)?; }
+        } else {
+            // Only literal adjacent abstractions share a traversal.
+            // The innermost bound variable receives the last argument.
+            let mut args = y(&b,calls[n-1]);
+            if n-end > 1 {
+                args = PROP;
+                let mut i = n;
+                while i > end {
+                    i -= 1;
+                    let arg = y(&b,calls[i]);
+                    args = put(&mut b,ARGS,arg,args)?;
+                }
+            }
+            let reduced = walk(&mut b,f,0,args,0,true,n-end-1)?;
+            n = end;
+            f = whnf(&mut b,reduced,d+n+1)?;
+        }
+        // Only cache a complete prefix. A retained term must never
+        // cache a pointer into the scratch suffix.
+        let call = calls[n];
+        if call >= b.mark || f < b.mark { b.terms[call+5] = f+1; }
+    }
+    Some(f)
 }
 fn same_prop(b: &mut Book, p: usize, q: usize, d: usize) -> Option<bool> uses alloc {
     charge(&mut b,d)?;
@@ -419,8 +470,37 @@ fn expression(s: &[u8], b: &mut Book, d: usize) -> Option<Item> uses alloc {
     let mut n = 0usize;
     while !take(&s,&mut b,41) {
         let v = expression(&s,&mut b,d+1)?;
-        let outcome = apply(&mut b,f,v)?;
-        f = outcome;
+        // Consecutive universal binders have simple, independent
+        // domains. Consume only literal ALL heads. A reducible head
+        // or an implication must see the instantiated proposition.
+        if f.role == PROOF && kind(&b,f.val) == ALL {
+            let mut p = f.val;
+            let mut arg = v;
+            let mut args = PROP;
+            let mut size = 0usize;
+            while true {
+                charge(&mut b,0)?;
+                if arg.role != OBJECT || arg.ty != x(&b,p) { return None; }
+                p = y(&b,p);
+                size += 1;
+                skip(&s,&mut b);
+                let more = size < 8 && kind(&b,p) == ALL && b.pos < s.len() && s[b.pos] != 41;
+                if !more && size == 1 {
+                    args = arg.val;
+                    break;
+                }
+                args = put(&mut b,ARGS,arg.val,args)?;
+                if !more { break; }
+                let next = expression(&s,&mut b,d+1)?;
+                arg = next;
+            }
+            // Keep the depth of the skipped inner binders.
+            let q = walk(&mut b,p,0,args,0,true,size-1)?;
+            f = derived(q);
+        } else {
+            let outcome = apply(&mut b,f,v)?;
+            f = outcome;
+        }
         n += 1;
     }
     if n == 0 { return None; }
@@ -785,4 +865,114 @@ fn variable_walks_respect_scope_depth_and_reuse() uses alloc {
     assert walk(&mut b,12,1,12,0,true,0) == Some(24);
     assert b.fuel == 0;
     assert walk(&mut b,12,1,12,0,true,0) == None;
+}
+
+// Compare the simultaneous operation with two applications of the
+// single-variable rule. The body crosses ALL and ABS, uses both
+// arguments and refers to a variable outside the eliminated binders.
+#[test]
+fn simultaneous_elimination_agrees_with_scalar_walks() uses alloc {
+    let mut b = Book { pos: 0, start: 0, end: 0, height: 0, count: 0,
+        names: vec_new(), terms: vec_new(), top: 0, mark: 0, slots: vec_new(),
+        visits: vec_new(), epoch: 1, fuel: 100000 };
+    assert vec_try_reserve(&mut b.slots,SIZE);
+    for i in 0usize..SIZE { vec_push(&mut b.slots,0); }
+    assert put(&mut b,ATOM,0,0) == Some(PROP);
+    for i in 0usize..5 { assert put(&mut b,VAR,i,0) == Some((i+1)*6); }
+    assert put(&mut b,IMP,24,30) == Some(36);
+    assert put(&mut b,IMP,18,36) == Some(42);
+    assert put(&mut b,ABS,PROP,42) == Some(48);
+    assert put(&mut b,CALL,48,6) == Some(54);
+    assert put(&mut b,ALL,PROP,54) == Some(60);
+    assert put(&mut b,ALL,PROP,60) == Some(66);
+    b.mark = b.top;
+    for i in 1usize..6 {
+        for j in 1usize..6 {
+            let first = 6*i;
+            let second = 6*j;
+            // Reuse the same list indices for different substitutions.
+            assert put(&mut b,ARGS,first,PROP) == Some(72);
+            assert put(&mut b,ARGS,second,72) == Some(78);
+            match walk(&mut b,66,0,first,0,true,0) {
+                Some(q) => {
+                    assert kind(&b,q) == ALL;
+                    let body = y(&b,q);
+                    match walk(&mut b,body,0,second,0,true,0) {
+                        Some(expected) => {
+                            assert walk(&mut b,60,0,78,0,true,1) == Some(expected);
+                        },
+                        None => { assert false; },
+                    }
+                },
+                None => { assert false; },
+            }
+            assert release(&mut b) == Some(());
+            b.mark = b.top;
+        }
+    }
+    assert put(&mut b,ARGS,6,PROP) == Some(72);
+    assert put(&mut b,ARGS,12,72) == Some(78);
+    assert put(&mut b,ARGS,12,PROP) == Some(84);
+    assert put(&mut b,ARGS,6,84) == Some(90);
+    assert walk(&mut b,6,0,78,0,true,1) == Some(12);
+    assert walk(&mut b,6,0,90,0,true,1) == Some(6);
+    assert walk(&mut b,12,0,78,0,true,1) == Some(6);
+    assert walk(&mut b,12,0,90,0,true,1) == Some(12);
+    assert walk(&mut b,60,0,78,0,true,1024) == None;
+    // A variable at index two must traverse both list links.
+    b.fuel = 2;
+    assert walk(&mut b,18,0,78,0,true,1) == None;
+    assert b.fuel == 0;
+}
+
+// Check open arguments, a free variable beyond the binders, cached
+// prefixes and spines longer than a single group against scalar beta.
+#[test]
+fn grouped_calls_agree_with_successive_substitution() uses alloc {
+    let mut b = Book { pos: 0, start: 0, end: 0, height: 0, count: 0,
+        names: vec_new(), terms: vec_new(), top: 0, mark: 0, slots: vec_new(),
+        visits: vec_new(), epoch: 1, fuel: 100000 };
+    assert vec_try_reserve(&mut b.slots,SIZE);
+    for i in 0usize..SIZE { vec_push(&mut b.slots,0); }
+    assert put(&mut b,ATOM,0,0) == Some(PROP);
+    for i in 0usize..11 { assert put(&mut b,VAR,i,0) == Some(6*(i+1)); }
+    b.mark = b.top;
+    for count in 2usize..11 {
+        let mut body = 6*(count+1);
+        for i in 0usize..count {
+            match put(&mut b,IMP,6*(i+1),body) {
+                Some(t) => { body = t; },
+                None => { assert false; },
+            }
+        }
+        for i in 0usize..count {
+            match put(&mut b,ABS,PROP,body) {
+                Some(t) => { body = t; },
+                None => { assert false; },
+            }
+        }
+        let mut term = body;
+        for i in 0usize..count {
+            let arg = 6*(i+1);
+            match put(&mut b,CALL,term,arg) {
+                Some(t) => { term = t; },
+                None => { assert false; },
+            }
+            let inner = y(&b,body);
+            match walk(&mut b,inner,0,arg,0,true,0) {
+                Some(t) => { body = t; },
+                None => { assert false; },
+            }
+            if count == 7 && i == 2 { assert whnf(&mut b,term,0) == Some(body); }
+        }
+        assert whnf(&mut b,term,1024) == None;
+        let left = b.fuel;
+        b.fuel = 1;
+        assert whnf(&mut b,term,0) == None;
+        b.fuel = left;
+        assert whnf(&mut b,term,0) == Some(body);
+        assert b.terms[term+5] == body+1;
+        assert release(&mut b) == Some(());
+        b.mark = b.top;
+    }
 }

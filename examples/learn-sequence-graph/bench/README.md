@@ -1,12 +1,14 @@
 # Native graph and reduction benchmarks
 
-Run each example’s `benchmark.sh` from a checkout with the current
-`kamotsu`, `makotoc`, Clang and jq. For example, after building the
-tools in `target/release`, try a short run from the checkout root.
+Run this short benchmark from the repository root with Clang and `jq`.
+Use `kamotsu` and `makotoc` from the same [installation](../../../README.md#build-from-source).
+For a [local build](../../../docs/learn.md#try-an-example), put its `bin` directory
+first on `PATH`.
 
 ```sh
+tools=$(command -v kamotsu) && tools=${tools%/*}
 sh examples/learn-stop-graph/benchmark.sh --trials 2 \
-    --kamotsu target/release/kamotsu --makotoc target/release/makotoc
+    --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc"
 ```
 
 The [launcher](run.sh) fits a model or compares two implementations in a
@@ -44,5 +46,5 @@ results, use a disposable package from the repository root.
 tmp=$(mktemp -d)
 cp tools/bench/Kamotsu.toml "$tmp/"
 cp -R examples/learn-sequence-graph/bench/src "$tmp/"
-target/release/kamotsu --package "$tmp" test --native
+"$tools/kamotsu" --package "$tmp" test --native
 ```

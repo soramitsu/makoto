@@ -597,6 +597,242 @@ histories before and after it. It preserves the returned handle,
 budget and any subsequent successful checked field read through that
 handle, using the descriptor selected after the call.
 
+[ZyOpen](../toolchain/reciprocity/meta/invert-zy-open.goal) replays
+the two checked reads and recursive replacement in `open_body` on
+the related logical heap. [ZyLambda](../toolchain/reciprocity/meta/invert-zy-lambda.goal)
+does the same for closing and PI construction after body inference.
+Both [traversals](../toolchain/reciprocity/meta/invert-zy-walk.proof)
+pass the first child's exit heap and budget to the second child.
+Both preserve subsequent successful checked reads.
+
+[ZaaSound](../toolchain/reciprocity/meta/invert-zaa-sound.goal)
+derives lambda typing and membership with the domain decoded from
+the observed entry heap and the type from the observed exit heap.
+It assumes the earlier domain and body judgments, a tree decoder
+on views, the bounded zero loose count, logical constructor and
+layout laws, and the allocation, locality and model assumptions.
+Open work includes deriving the body family from recursive synthesis,
+transporting head and comparison calls with their cache effects and
+connecting these projections to both production readers and joint
+acceptance on the original bytes.
+
+[ZabSound](../toolchain/reciprocity/meta/invert-zab-sound.goal)
+derives unique local names from an abstract counter trace for the
+entry view. [ZabHistory](../toolchain/reciprocity/meta/invert-zab-trace.proof)
+derives the serial bound and uniqueness at each step. It requires a
+new local to use the successor counter. The earlier heap history
+allows increments and LOCAL requests independently. The constructor
+proofs preserve uniqueness during closing under tag separation and
+the premise that newly visible rows carry the requested tag.
+
+[ZacSound](../toolchain/reciprocity/meta/invert-zac-sound.goal)
+derives this tag condition and the entry trace from a history of
+physical operations. [ZacReach](../toolchain/reciprocity/meta/invert-zac-history.proof)
+groups the increment, reload and node in a successful `fresh` call.
+Only non-LOCAL nodes can appear separately. The history also admits
+guarded memo writes. [ZacReached](../toolchain/reciprocity/meta/invert-zac-reach.proof)
+recovers the earlier heap history. [ZacLogical](../toolchain/reciprocity/meta/invert-zac-logical.proof)
+derives the logical rules from initialization, lookup, allocation
+and stores. [ZacPhysical](../toolchain/reciprocity/meta/invert-zac-physical.proof)
+transports the trace between the two heaps using the live frame.
+
+[ZadSound](../toolchain/reciprocity/meta/invert-zad-sound.goal)
+uses the term at the original LAM handle and the type at the
+returned handle after the cache write. [ZadFields](../toolchain/reciprocity/meta/invert-zad-fields.proof)
+and [ZadRow](../toolchain/reciprocity/meta/invert-zad-row.proof)
+identify both children and the original term. Given history preservation
+by the recursive synthesis and head calls, [ZadTrace](../toolchain/reciprocity/meta/invert-zad-trace.proof)
+derives the history at closing from the one at binder dispatch.
+[ZadEnd](../toolchain/reciprocity/meta/invert-zad-end.proof)
+retains the memory path and the live PI row. [ZadFinish](../toolchain/reciprocity/meta/invert-zad-finish.proof)
+justifies the physical type-cache edit using that inference.
+
+[ZaeSound](../toolchain/reciprocity/meta/invert-zae-sound.goal)
+derives the prefix path, domain sort, fresh local tree and agreement
+of the closed type at every local value. It uses the actual counter
+after the sort check and a bound on all locals in the original body.
+The [proof](../toolchain/reciprocity/meta/invert-zae-sound.proof)
+uses the recursive typing family only through the returned body type.
+The [derivation and assumptions](../toolchain/reciprocity/metatheory.md#from-the-opened-body-to-a-type-independent-of-the-fresh-local)
+describe each heap transfer.
+
+[ZafSound](../toolchain/reciprocity/meta/invert-zaf-sound.goal)
+starts at the guard of a lambda with an empty type memo. It derives
+the domain's zero loose count, constructs the valuation update and
+replaces the decoder family by a typing judgment on the opened tree
+and its type. It proves inference, independent typing and semantic
+membership at the returned handle given the recursive cases,
+history, representation, projection and model premises.
+
+[ZagSound](../toolchain/reciprocity/meta/invert-zag-sound.goal)
+separately checks two successive successful calls at a fresh local.
+It proves that the first type field is empty given the bound on
+cached sources, that the write records the local's domain, and that
+the second call returns it under the same typing hypothesis. It
+assumes the memory and store laws, including address stability.
+[ZagKeep](../toolchain/reciprocity/meta/invert-zag-keep.proof)
+checks preservation of the restricted cache on an older row's write.
+
+[ZahSound](../toolchain/reciprocity/meta/invert-zah-sound.goal)
+then proves a memory path and recovers typing from the final pointer
+under the same local hypothesis. The proof assumes a decoder for
+that valuation and entry reachability under the hypothesis.
+[ZahEnter](../toolchain/reciprocity/meta/invert-zah-enter.proof)
+derives such reachability from an existing base history when the
+decoder is unchanged.
+
+[ZaiSound](../toolchain/reciprocity/meta/invert-zai-sound.goal)
+uses [a type cache for nested binders](../toolchain/reciprocity/metatheory.md#type-memos-under-nested-binders).
+The proof covers a cache hit or a projected lambda miss, verifies the
+store and recovers inference, declarative typing and membership for
+a quoted root with no free locals. It keeps the old entries in memory.
+Their typing judgments are available only under hypotheses covering
+their dependencies. [ZaiLocalRun](../toolchain/reciprocity/meta/invert-zai-localrun.goal)
+uses the same invariant for a local with a matching domain.
+
+[ZajSound](../toolchain/reciprocity/meta/invert-zaj-sound.goal)
+[constructs a domain table from the exit history](../toolchain/reciprocity/metatheory.md#recovering-local-domains-from-the-heap).
+It uses the actual second field of each local and recovers the domain
+at the caller's heap. The entry history and zero at offset four imply
+empty local coverage. [ZajWrites](../toolchain/reciprocity/meta/invert-zaj-writes.proof)
+derives the type memo edit at offset six without requiring a typing
+derivation for the stored value. [ZajLocal](../toolchain/reciprocity/meta/invert-zaj-local.goal)
+and [ZajBinder](../toolchain/reciprocity/meta/invert-zaj-binder.goal)
+use one terminal table for the enclosing call and its subcalls.
+
+[ZakRecursive](../toolchain/reciprocity/meta/invert-zak-recursive.goal)
+proves typing and membership for a [recursive projection of SORT, LOCAL
+and LAM](../toolchain/reciprocity/metatheory.md#recursive-synthesis-of-sorts-locals-and-lambdas).
+[ZakProject](../toolchain/reciprocity/meta/invert-zak-project.proof)
+derives the branch from a least fixed point. [ZakStart and ZakParse](../toolchain/reciprocity/meta/invert-zak-start.proof)
+establish the entry cache from initialization and parser allocations.
+[ZakStep](../toolchain/reciprocity/meta/invert-zak-step.proof) derives
+both child results by depth induction. [ZakFork](../toolchain/reciprocity/meta/invert-zak-fork.proof)
+threads the cache through the calls using their actual intermediate
+heaps and a shared terminal table.
+
+[ZalRecursive](../toolchain/reciprocity/meta/invert-zal-recursive.goal)
+extends this induction to [dependent products](../toolchain/reciprocity/metatheory.md#recursive-synthesis-of-dependent-products).
+[ZalChoice](../toolchain/reciprocity/meta/invert-zal-choice.goal)
+links the two encoded sort levels to the product rule and the word
+sent to the SORT constructor. [ZalBinder](../toolchain/reciprocity/meta/invert-zal-binder.proof)
+threads the recursive judgments through opening, inference and the
+memo write. [The generated-code reader](../toolchain/reciprocity/headread.mkt)
+now checks the PI continuation, including the second `sort_of`.
+
+[ZamRecursive](../toolchain/reciprocity/meta/invert-zam-recursive.goal)
+handles [contextual head reduction in binders](../toolchain/reciprocity/metatheory.md#contextual-head-reduction-in-binders).
+[ZamSort](../toolchain/reciprocity/meta/invert-zam-sort.proof)
+combines a successful projected `sort_of` with evidence of the head
+computation. Only its result needs to be a sort atom.
+[ZamReduce](../toolchain/reciprocity/meta/invert-zam-reduce.proof)
+proves reduction in every compatible context by induction on a finite
+trace. The product rule uses it for both domain and opened body.
+Lambda synthesis uses it for the domain.
+
+[ZanHistory](../toolchain/reciprocity/meta/invert-zan-history.goal)
+proves that each readable head memo has a producer in a supplied
+[history of completed calls](../toolchain/reciprocity/metatheory.md#head-cache-history).
+[ZanHit](../toolchain/reciprocity/meta/invert-zan-hit.goal) connects
+the guarded reads at offset five to the producer's syntax and constructs
+the current reduction trace. [ZanSort](../toolchain/reciprocity/meta/invert-zan-sort.goal)
+uses this trace to prove the sort judgment under local assumptions.
+
+[ZaoRun](../toolchain/reciprocity/meta/invert-zao-run.goal) derives the
+[history of head stores from recursive calls](../toolchain/reciprocity/metatheory.md#cache-history-from-projected-execution)
+for hits, direct returns, LET and APP reducing through a lambda.
+Each publication records the exact call ending in that store and
+its proved contextual reduction. [ZapRead](../toolchain/reciprocity/meta/invert-zap-read.goal)
+recovers a prior producer from a nonzero field.
+[ZapSound](../toolchain/reciprocity/meta/invert-zap-sound.goal) proves
+the contextual sort judgment and extends the path for subsequent calls.
+
+[ZaqRecursive](../toolchain/reciprocity/meta/invert-zaq-recursive.goal)
+derives the [head history during recursive synthesis](../toolchain/reciprocity/metatheory.md#head-history-during-recursive-synthesis).
+The projected parser leaves no readable head pointer.
+[ZaqStep](../toolchain/reciprocity/meta/invert-zaq-step.proof) transports
+the history through child calls. [ZaqReads](../toolchain/reciprocity/meta/invert-zaq-reads.goal)
+extends it at each sort read. The contextual sort judgments feed
+the PI and LAM proofs. The result includes inference, independent
+typing and semantic membership.
+
+[ZarRecursive](../toolchain/reciprocity/meta/invert-zar-recursive.goal)
+uses the [same physical heap history for both caches](../toolchain/reciprocity/metatheory.md#constructor-edits-on-the-physical-heap).
+The head frame and store law follow from the paired buffers, the
+logical frame and separation. [ZarGuard](../toolchain/reciprocity/meta/invert-zar-guard.proof)
+recovers the cache edit on a hit or insertion. The proof transports
+it to the physical heap and through the fresh counter, opening,
+closing and result constructors.
+
+[ZasRecursive](../toolchain/reciprocity/meta/invert-zas-recursive.goal)
+derives [type-cache preparation through sort reads](../toolchain/reciprocity/metatheory.md#type-cache-preservation-during-sort-reads).
+It follows the returned head handle, the fresh allocation after the
+domain read and the selected SORT allocation after the PI body read.
+
+[ZatRecursive](../toolchain/reciprocity/meta/invert-zat-recursive.goal)
+derives [liveness and syntax for the returned type](../toolchain/reciprocity/metatheory.md#syntax-of-returned-rows)
+from lookup or insertion followed by transport to the physical heap.
+[ZauRecursive](../toolchain/reciprocity/meta/invert-zau-recursive.goal)
+derives [visibility of the original binder at the type save](../toolchain/reciprocity/metatheory.md#binder-visibility-through-recursive-calls)
+by a separate induction on guarded heap growth. It preserves the
+binder's key across both recursive calls and the intervening allocations.
+
+[ZavRecursive](../toolchain/reciprocity/meta/invert-zav-recursive.goal)
+derives [operand visibility and the lambda exit guard](../toolchain/reciprocity/metatheory.md#operand-visibility-and-the-lambda-exit-guard).
+The binder proofs use both children of the paired logical row,
+transport the body through domain synthesis and follow opening.
+The guard on the final PI call propagates backward through closing.
+The LOCAL case combines liveness with the successful store's
+nonzero test and the syntax classification from the guarded history.
+
+[ZawPhysical](../toolchain/reciprocity/meta/invert-zaw-physical.goal)
+proves the heap guard, visible result and prefix for successful guarded
+synthesis on the four projected branches and the cache-hit path.
+[ZawRecursive](../toolchain/reciprocity/meta/invert-zaw-recursive.goal)
+uses it to [derive the sort inputs](../toolchain/reciprocity/metatheory.md#deriving-the-sort-inputs-from-synthesis)
+after domain synthesis in both binders and after body synthesis in PI.
+The sort site still supplies the head call mark and atom interpretation.
+
+[ZaxRecursive](../toolchain/reciprocity/meta/invert-zax-recursive.goal)
+then [derives the replacement guards](../toolchain/reciprocity/metatheory.md#deriving-the-replacement-guards)
+in the projected LET and APP beta cases. The callback no longer supplies
+visibility of the function operand or the opened body. The stronger
+head result comes from the same physical premises and preserves
+visibility through the function call.
+
+[ZayRecursive](../toolchain/reciprocity/meta/invert-zay-recursive.goal)
+now [derives the exit history](../toolchain/reciprocity/metatheory.md#deriving-the-exit-history)
+from the entry history and the projected synthesis. This requires
+more than the exit guard. [ZayHistory](../toolchain/reciprocity/meta/invert-zay-history.goal)
+uses complete fresh calls for LOCAL allocation and distinguishes
+the other tags using the visible root and initialized sentinel.
+
+[ZazRecursive](../toolchain/reciprocity/meta/invert-zaz-recursive.goal)
+derives the entry history, root visibility, insertion log and zero
+free-variable field for a [constructor tree starting immediately after initialization](../toolchain/reciprocity/metatheory.md#deriving-the-entry-history-from-constructor-calls).
+The caller gives the physical parse tree, the key projection laws
+and a lower bound of 13 on the bucket count.
+
+[ZbaFirst](../toolchain/reciprocity/meta/invert-zba-first.goal)
+derives the physical history, local trace and visible root for
+a [parse after a sequence of primitive checks](../toolchain/reciprocity/metatheory.md#primitive-sequences-and-the-next-parse).
+The rule at the predecessor of each valid one-based PRIM index is
+still visible. Derive this projection from the actual eleven calls,
+reader operations and rule writes. The second fixed type already
+requires synthesis on uncached APP and PRIM rows. Account for
+previous cache entries, global lookups and closure of the parsed
+root with a nonzero fresh counter.
+
+Construct [ZavFields](../toolchain/reciprocity/meta/invert-zav-step.proof)
+and [ZaxData](../toolchain/reciprocity/meta/invert-zax-head.proof)
+from the production fields and traversals. Prove the marks, SORT
+decoding, logical layout and semantic opening and argument judgments.
+Derive the parser trace, declaration guard, quotations, level codes,
+opening and closing from the same execution.
+Extend argument typing beyond sorts and locals. Cover the remaining
+head computations, synthesis branches and comparison. Both input
+formats and joint replay still need end-to-end soundness proofs.
+
 [LzSound](../toolchain/reciprocity/meta/invert-l-sound.goal) covers
 the projected closing call and PI construction in lambda synthesis.
 [LzWalk](../toolchain/reciprocity/meta/invert-l-walk.proof) derives
@@ -700,7 +936,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ```
 
-Normal and sanitizer replay each checked 3,869 theorems with 2,679
+Normal and sanitizer replay each checked 4,445 theorems with 3,255
 required conclusions. The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 lists the staged runs.
 The first six covered 474 controls through `NvStable`. The next six added
@@ -813,8 +1049,52 @@ changed conclusions and 14 generated C cases. The logical copy and
 push proofs added 36 edits and 13 changed conclusions. The two-heap
 constructor proofs added 70 edits and 52 changed conclusions, then
 guarded calls and field reads added ten edits and four changed
-conclusions. Counting each case once gives a staged total of 4,265
-per build.
+conclusions. Replacement added 40 edits and 16 changed conclusions.
+Lambda typing on observed heaps added 14 edits and five changed
+conclusions. Local identity added 22 edits and 11 changed
+conclusions. The physical history of local names added 80 proof
+edits and 29 changed conclusions in six dependency groups.
+The lambda branch through its cache write added 85 proof edits and
+32 changed conclusions in six groups.
+Deriving the opening and closing facts from the body call added 61
+proof edits and 18 changed conclusions in six groups.
+Grouping universal eliminations added eight logic controls.
+The lambda entry and scoped memo proofs added 121 proof edits and
+31 changed conclusions. The local write and repeated call added
+20 proof edits and four changed conclusions.
+The scoped memory path added 30 proof edits and nine changed
+conclusions. The nested binder stage added 105 proof edits and 31
+changed conclusions. Recovering local domains added 108 proof edits
+and 34 changed conclusions. Recursive synthesis of sorts, locals and
+lambdas added 100 proof edits and 38 changed conclusions. Dependent
+products added 59 proof edits, 22 changed conclusions and 26 edits
+of the generated PI branch. Grouped beta reduction added nine logic
+controls. Contextual head reduction added 84 proof edits and 29
+changes to conclusions. Head-cache history added 56 proof edits
+and 17 changes to conclusions. Four further cases change the
+definitions of the sort read, cache hit and publication log.
+Constructing head histories added 106 proof edits and 26 changes
+to conclusions. Successive calls added 33 proof edits and eleven
+changed conclusions. Eight cases change the execution definitions.
+Head history during recursive synthesis added 138 proof edits,
+37 changes to conclusions and ten changes to definitions.
+The physical constructor proofs added 213 proof edits, 59 changes
+to conclusions and thirteen changes to definitions. Type preparation
+through sort reads added 167 proof edits, 65 changes to conclusions
+and ten definition changes. Constructor return proofs added 76 proof
+edits, 26 changes to conclusions and six changes to definitions.
+The binder visibility proofs added 100 proof edits, 32 changes to
+conclusions and seven changes to definitions. Operand visibility
+added 134 proof edits, 51 changes to conclusions and fourteen
+changes to definitions. The synthesis and sort proofs added 250
+proof edits, 112 changes to conclusions and 34 definition changes.
+The replacement guards added 32 proof edits, 18 changes to conclusions
+and six definition changes. Deriving the exit history added 81 proof
+edits, 36 changes to conclusions and nine changes to definitions.
+The constructor and entry proofs added 137 proof edits, 69 changes
+to conclusions and 35 definition changes. Primitive sequences added
+51 proof edits, 25 changes to conclusions and 13 definition changes.
+Counting each case once gives a staged total of 7,873.
 The independent checker exhausted its budget on the 2,844-theorem
 input. Enlarging its term table reduced collision scans while
 preserving the fuel, depth and node limits. Both rebuilt checkers
@@ -929,6 +1209,154 @@ bytes. All three builds accepted the complete book. Normal and
 sanitizer runs agreed on 14 more refusals in three groups.
 Replacing the returned handle with an input operand in the final
 read failed at `ZwFollow` in all three builds.
+Recursive replacement used 197,898,823 units on 6,907,384 bytes.
+Swapping the PI operands failed at `ZyLambda`. Lambda typing on
+observed heaps used 198,237,297 units on 6,930,680 bytes. Reading
+the type from the entry heap failed at `ZaaSound`. Ordinary and
+sanitizer runs agreed on all 75 additional refusals in eight
+dependency groups. The separate build also rejected reversed
+semantic membership in `ZtSound` on both complete inputs.
+The local identity extension used 198,468,893 units on 6,969,008
+bytes. Both builds agreed on 33 additional refusals in three groups.
+Reversing the independent typing judgment failed at `ZabSound`.
+On the same 3,917-theorem intermediate input, increasing the term
+table from 1,048,573 to 4,194,301 buckets saved 4,917,766 units.
+The smaller table exhausted its budget at `ZvClose` on the complete
+7,082,737-byte book. The larger table used 195,899,103 units with
+the same probe charges and limits. Both versions passed the checker
+unit tests, the 28 logic controls and the six new groups. Ordinary,
+sanitizer and separate ordinary builds accepted the full book
+and rejected a reversed typing judgment at `ZacSound`.
+The lambda branch extension used 198,140,914 units on 7,219,398
+bytes. The same three builds checked the complete input and rejected
+the reversed typing judgment at `ZadSound`. The 117 new refusals
+ran on dependency groups with the matching positive inputs.
+The next extension used 199,679,265 units on 7,313,623 bytes.
+All three builds accepted the book, rejected the reversed semantic
+judgment at `ZaeSound` and passed the 79 new refusal cases on their
+dependency groups. This left 320,735 units. Checking up to eight
+universal eliminations together in [meta.mkt](../toolchain/reciprocity/meta.mkt)
+reduced the charge to 185,234,490 on the same book. The original
+and grouped checkers both passed 36 logic and framing controls.
+The ordinary, sanitizer and separate ordinary builds checked
+7,469,812 bytes through `ZafSound` and 7,490,772 through
+`ZagSound`, rejecting a reversed typing judgment on each full
+input. Instrumented checks used 186,471,878 and 186,644,725 units.
+Seven groups cover the 176 new refusals with positive inputs
+restricted to each group's dependencies.
+The eighth group checks the memory path under the local hypothesis
+and adds 39 refusals. The full book through `ZahSound` used
+186,706,979 units on 7,517,967 bytes. Removing just the local
+hypothesis from the required judgment caused rejection at that
+declaration in the full book.
+The next four groups cover the 136 nested binder refusals. The
+full book through `ZaiSound` used 187,065,446 units on 7,626,784
+bytes. Ordinary, sanitizer and separately built checkers accepted
+the book and rejected reversing membership at the final declaration.
+The book through `ZajSound` used 190,933,549 units on 7,783,008
+bytes. Six groups covered the 142 new refusals. A separate full
+replay rejected replacing the free count at offset four with the
+loose count at offset three.
+The book through `ZakRecursive` used 194,744,637 units on 7,927,131
+bytes. The ordinary, sanitizer and separately built checkers accepted
+it and rejected all 138 new edits in six dependency groups. On the
+full book the separate build rejected both the offset change and
+reversed semantic membership at the last declaration.
+Grouping lambda reductions in [meta.mkt](../toolchain/reciprocity/meta.mkt)
+reduced the work on those same bytes to 85,085,241 units. The
+8,045,007-byte book through `ZalRecursive` used 92,059,162 of the
+unchanged 200,000,000 units. The three builds checked the six new
+dependency groups and rejected all 81 proof and conclusion edits.
+The 8,165,625-byte book through `ZamRecursive` used 99,069,930 units.
+The same three builds repeated the 45 logic controls, rejected all
+113 new edits in six dependency groups and rejected reversed semantic
+membership at the final declaration in the full book.
+The 8,210,873-byte book through `ZanSort` used 99,196,894 units.
+All three builds rejected 73 edits in six groups and a reversed
+head judgment on the full book. The separate build also rejected
+an offset change and a reversal of membership on that input.
+Each build rejected four definition changes in the affected groups.
+The separate checker repeated those refusals on the full input.
+Regenerating the book with the pinned seed reproduced all bytes.
+The 8,293,579-byte book through `ZaoSound` used 99,752,640 units.
+The 8,313,651-byte book through `ZapSound` used 99,802,304.
+All three builds replayed the full inputs, repeated the 45 logic
+controls and rejected 176 proof and conclusion edits in fourteen
+groups. They rejected eight changes to definitions in the combined
+group and a reversed reduction on each full input. The separate
+checker also rejected each definition change on the final book.
+The [execution checks](../toolchain/reciprocity/metatheory.md#checking-head-publication-and-successive-reads)
+give the coverage of each group.
+The 8,426,539-byte book through `ZaqRecursive` used 108,668,639
+work units. All three builds checked the full input, repeated the
+45 logic and framing controls and rejected the 185 new changes in
+[eight groups](../toolchain/reciprocity/metatheory.md#checking-head-history-during-synthesis).
+Each rejected reversed membership on the full book. The separate
+checker also rejected all ten definition changes on that input.
+The 8,547,298-byte book through `ZarRecursive` used 117,751,349 units.
+Rebuilding from the updated snapshot reproduced the book byte for
+byte. All three rebuilt checkers passed their unit tests and the
+45 logic and framing controls. They rejected 285 new changes in
+[twelve groups](../toolchain/reciprocity/metatheory.md#checking-constructor-edits-on-the-physical-heap).
+All three rejected reversed membership on the full book. The separate
+build also rejected all thirteen definition changes on that input.
+All nine generated-code readers passed their unit tests and the
+651 existing runtime refusals in both builds. With the same snapshot,
+`check.sh dependent` passed in both builds and `check.sh native`
+replayed the pinned norm export with 2,757 native declarations and
+49 required conclusions in the ordinary build. The production runs
+exercise particular inputs and do not discharge the execution premises.
+The 8,643,328-byte book through `ZasRecursive` used 118,280,784 units.
+The pinned compiler reproduced the book. Normal, sanitizer and separate
+builds accepted it, rejected reversed membership on the full input and
+passed the 45 logic and framing controls. All three rejected 242 changes
+in [twelve groups](../toolchain/reciprocity/metatheory.md#checking-type-cache-preparation).
+The separate build also rejected all ten definition changes on the full book.
+The 8,705,797-byte book through `ZatRecursive` used 118,853,871 units.
+All three builds accepted it, passed the 45 logic and framing controls,
+and rejected 108 changes in [seven groups](../toolchain/reciprocity/metatheory.md#checking-syntax-at-constructor-returns).
+All three rejected reversed membership on the full input. The separate
+build also rejected all six definition changes there.
+The 8,785,893-byte book through `ZauRecursive` used 119,430,072 units.
+All three builds accepted it, passed the 45 logic and framing controls,
+and rejected 139 changes in [seven groups](../toolchain/reciprocity/metatheory.md#checking-binder-visibility).
+All three rejected reversed membership on the full input. The separate
+build also rejected all seven definition changes there.
+The 8,875,253-byte book through `ZavRecursive` used 120,238,975 units.
+All three builds accepted it, passed the 45 logic and framing controls,
+and rejected 199 changes in [seven groups](../toolchain/reciprocity/metatheory.md#checking-operand-visibility).
+All three rejected reversed membership on the full input. The separate
+build also rejected all fourteen definition changes there. The checker
+rebuilt from the pinned seed reproduced its C source and accepted
+the book.
+
+The 8,999,751-byte book through `ZawRecursive` used 121,017,052 units.
+The 9,044,661-byte book through `ZaxRecursive` used 121,364,119 units.
+Both books passed replay on ordinary, separate and sanitizer builds
+and on the checker rebuilt from the pinned seed. The three regular
+builds repeated the 45 logic and framing controls and rejected the
+[396 and 56 changes](../toolchain/reciprocity/metatheory.md#checking-synthesis-and-replacement-guards)
+on their respective groups. Reversing membership failed on each
+full book. The separate build also repeated the definition changes
+and rejected swapped root budgets with the full derivations.
+
+The 9,142,082-byte book through `ZayRecursive` used 121,960,914 units.
+The same builds accepted it. The three regular builds repeated the
+45 logic and framing cases and the [126 history changes](../toolchain/reciprocity/metatheory.md#checking-the-exit-history).
+All three rejected reversed membership. The separate build rejected
+the changed root budgets and all nine definition changes on the
+full book. The 578 new controls across these last three stages include
+proof and conclusion changes for every one of the 63 new theorems
+and changes to all 20 new definitions.
+
+The books through `ZazRecursive` and `ZbaFirst` used 122,523,753
+and 122,951,583 units. Their 9,245,670 and 9,293,991 bytes matched
+the output of the book driver. The same builds accepted both books.
+The three regular builds repeated the 45 logic and framing cases and
+the [241 parser and 89 sequence changes](../toolchain/reciprocity/metatheory.md#checking-constructor-trees-and-primitive-sequences).
+Each rejected reversed membership. The separate checker also rejected
+all 48 definition changes on the respective full books, as well as
+changed budgets, a reversed earlier conclusion and a wrong PRIM index.
 The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 gives the comparison on the same input and the scope of staged tests.
 Both dependent builds verified
@@ -936,8 +1364,14 @@ Both dependent builds verified
 For the head and sort stages, rebuilding the
 dependent kernel from the hash-checked snapshot reproduced the
 earlier generated C in both builds.
-The separate dependent tests rejected 68 invalid certificates and six
-invalid plain streams. Both builds accepted a theorem padded to exactly
+The separate dependent tests rejected 68 invalid certificates and
+fifteen invalid plain streams. Both builds repeated the plain tests,
+including eight changed product levels and a changed lambda body.
+[ZamIdentity](../toolchain/reciprocity/meta/invert-zam-identity.goal)
+proves the head reduction of the application in `ReducedBody` at
+every finite level. Proving synthesis of the entire input still
+requires the APP branch.
+Both builds accepted a theorem padded to exactly
 33,554,432 bytes, rejected one extra space and distinguished a closed
 input descriptor from clean EOF. A joint run verified both
 all-prime laws, including 2,757 native declarations and 49 required conclusions.
@@ -2565,7 +2999,7 @@ downstream reports. Issuance matched 57 modules, 13 observations, 222
 targets, six dependency walks and 23 refusals. The runs used real
 releases and traces with local tool pins and simulated parent closure
 and Lean invocations. Reproduce issuance with
-`python3.12 -OBS formal/lean/audit/S1/loan_loops_receipt.py --stage issuance`
+`bash formal/lean/audit/S1/loan_loops_receipt.sh --stage issuance`
 and the [original release arguments](../formal/lean/audit/S1/LOAN-RECOGNIZE-RELEASE.md).
 
 The portable C indexes matched all eight TSV outputs,
@@ -21577,15 +22011,47 @@ KAMOTSU_EVIDENCE_CACHE=off KAMOTSU_JOBS=4 "$KAMOTSU" \
     --package "$packages/norito" proof-coverage --report "$packages/norito.json"
 ```
 
+### Compiler lookup for the complete tools on 2027-01-01
+
+The programs behind `kamotsu` have more declarations than an index of
+16,384 cells holds. The table now has 60,000 cells for all kinds of
+declarations, and the compiler looks for an import among the entries of
+the importing module before it reads those of other modules. The generated
+`println` now flushes standard output, as the [language
+description](../kotowari/01-language.md) requires, so `core-run` is built
+with the same compiler as every other tool.
+
+Division of large integers in generated programs now works by 32-bit
+words instead of single bits. The [magnitude
+test](../toolchain/magnitude-test.sh) checks 240,000 quotients and
+remainders by multiplication, and refuses a division without its last
+correction.
+
+```sh
+PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot
+gzip -dc toolchain/seed.c.gz | cmp - target/toolchain/makoto-seed.c
+sh toolchain/record-index-test.sh "$PWD/target/toolchain/makoto-seed" "$PWD/target/toolchain/makoto-checked"
+```
+
+The four source streams contain 10,302 compiler, 11,918 package,
+10,302 validation and 113,598 verifier statements, 146,120 together.
+For the compiler, package and validation sources, `makotoc obligations`
+of the Makoto toolchain lists the same IDs and goal digests as the
+independent reference. For the verifier sources only the reference's
+number of goals was compared, because their Core text is larger than the
+256 MiB that the separate proof program reads.
+The uncompressed compiler C is 9,400,195 bytes with SHA-256
+`9d6f0b95131026b4b02c4c0898e8afd745702284d11c7770291900040fd5c129`.
+The numbers in the next section belong to an earlier seed.
+
 ### Compiler lookup for large observers on 2026-12-31
 
 The S1 production observer exceeded the optional declaration index.
 Its constant, import, alias and record lookups fell back to scanning
 the whole source. The compiler measured here kept the 16,384-cell
 function and module prefix and expanded the full table to 32,768 cells.
-The current [qualified compiler](../toolchain/seed.qualification) uses
-16,384 cells in total. The [larger index](../toolchain/maintainer/declaration-index/compiler.patch)
-can be tested separately with the [compiler instructions](../toolchain/README.md#large-declaration-index).
+The [next revision](#compiler-lookup-for-the-complete-tools-on-2027-01-01)
+has one table of 60,000 cells.
 
 ```sh
 PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot
@@ -23097,7 +23563,7 @@ variable, a rule replaced its variable by the value of the outer one:
 `x = 0 ⊢ ∀ x, x = 0` was accepted. No program is known to reach it. The checker now
 refuses a goal in which one identity stands for two variables at one place, and
 opening a quantifier gives its copies in the premises new identities
-([scope.rs](../crates/ukehi/src/scope.rs)). All 6,592 recorded goals keep
+([np_goal.mkt](../toolchain/nativeproof/np_goal.mkt)). All 6,592 recorded goals keep
 their result, and the 2,810 certificates of the Norito release are the same except for
 the toolchain digest.
 
@@ -23224,7 +23690,7 @@ sh formal/native/reconciliation/semantics_packet.sh "$p" --jobs 3
 
 ### S1 control, ownership and interleavings on 2026-12-22
 
-The [interpreter repair](../crates/makoto-interp/src/exec.rs) fixes a
+The [interpreter repair](../toolchain/interp/int_exec.mkt) fixes a
 validator-approved return after dropping both boxed fields of a struct.
 The old interpreter borrowed each projected field, then incorrectly
 reported a missing drop on the root. Dropping a pure field path now
@@ -23348,7 +23814,7 @@ requests matched the Rust adapter on answer and count, 15,705 statements
 in all. The comparison rejected a changed tick count. Changed Prelude,
 Core, Ofuda or witness bytes and a missing receipt failed the replay.
 
-The [verifier input audit](../formal/lean/audit/S1/FRAME-REPLAY.md#comparing-inputs-from-the-rust-verifier)
+The [verifier input audit](../formal/lean/audit/S1/FRAME-REPLAY.md#comparing-inputs-from-the-verifier)
 now runs the ordinary Rust replay on each original direct receipt.
 It checks observed weights against the actual evidence bytes, then
 compares each callback argument after zero-weight omission. The
@@ -24758,7 +25224,7 @@ revisions, production proof rules and trusted S0 backend are unchanged.
 
 ### Nested field slices and current qualification on 2026-12-20
 
-The new [field-slice preparation](../crates/kamotsu/src/native_proof/linear4/field_slice.rs)
+The new [field-slice preparation](../toolchain/nativeproof/np_windows.mkt)
 closes both `main::fan#s3.precondition` goals in
 [Copy](../formal/lean/audit/S1/NESTED-LOANS.md#native-field-slices).
 The package releases at 10/10. The two new witnesses each contain
@@ -25230,7 +25696,7 @@ sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays pr
     service-export service-export-string
 ```
 
-The [validator](../crates/makoto-validate/src/validate.rs) now distinguishes
+The [validator](../toolchain/validate/val_flow.mkt) now distinguishes
 a field dropped on one incoming path from a field released on every
 path. This prevents overwriting a live vector and returning with an
 unreleased sibling after different arms dropped different fields.
@@ -25248,7 +25714,7 @@ The separate release benchmark checked tree inference down to depth
 262,144. The C backend passed 206 tests on this Mac. The remaining
 Windows image test passed on Debian ARM64 with LLVM 19.1.7. Both ARM64
 and x86-64 PE images reproduced and the import control failed as expected.
-This checks cross-compilation only. The [identifier check](../crates/makoto-cgen/tests/fixed_names.sh)
+This checks cross-compilation only. The [identifier check](../toolchain/cgen/names.sh)
 compared 269 fixed names against 32 templates, including the Metal
 functions and task resume labels, and detected deliberate collisions.
 
@@ -25542,7 +26008,7 @@ Norito release tests passed, including independent verification, locked
 rebuilds and the negative controls.
 
 ```sh
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases changed
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs cases changed
 sh toolchain/cgen/check.sh target/toolchain/makoto-seed stored drivers
 sh toolchain/learn/minimize_command/check.sh target/makoto/bin/kamotsu
 kamotsu --package examples/learn-bigint proof-coverage
@@ -25572,7 +26038,7 @@ operation. All 109 kept an obligation open.
 ```sh
 sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 bash formal/lean/audit/NativeProof/big_integer_corpus.sh target/makoto/bin/kamotsu
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases changed
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs cases changed
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed big-release big-contracts
 ```
 
@@ -25661,7 +26127,7 @@ the high word left two `overflowing_add` postconditions open, and omitting
 `high(p10)` left the `widening_mul` postcondition open.
 
 To reproduce from the repository root on macOS, use a fixed checkout
-and a fresh build directory. The [release regression](../crates/kamotsu/tests/services_std.rs)
+and a fresh build directory. The [release regression](../toolchain/package-tests/service-release-uint.sh)
 also compares the clean rebuild and checks a consumer with a false assertion.
 
 ```sh
@@ -25741,7 +26207,7 @@ sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
 bash formal/lean/tests/check_tokens.sh
 bash formal/lean/audit/S1/check.sh --release --kamotsu target/makoto/bin/kamotsu
 bash formal/lean/audit/S1/check.sh --release --controls --kamotsu target/makoto/bin/kamotsu
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases releases changed
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs cases releases changed
 bash formal/lean/audit/NativeProof/evidence_read.sh
 sh toolchain/check-tools.sh target/toolchain/makoto-seed obligations
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-closed \
@@ -26111,14 +26577,14 @@ Eight refute both `Safe` and `Apart` while passing the
 separate [interval equivalence](../formal/lean/audit/S1/BlendNested.lean)
 needs address separation to realize both extrema.
 
-The [joined read rule](../crates/kamotsu/src/native_proof/linear4/joined_reads.rs)
+The [joined read rule](../toolchain/nativeproof/np_joined.mkt)
 uses a separate prepared certificate profile, `makoto-linear/4-joined-reads/1`.
 It preserves an observed cell across both a declined allocation and a
 granted nonoverlapping splice. [BlendCells](../formal/lean/audit/S1/BlendCells.lean)
 proves the equation under the matched hypotheses. Rust matching remains
 trusted. The verifier rejected all four rehashed changes to After's
 certificate for `main::fill#s26.bounds.2`. The new
-[branch read rule](../crates/kamotsu/src/native_proof/linear4/branch_reads.rs)
+[branch read rule](../toolchain/nativeproof/np_joined.mkt)
 uses `makoto-linear/4-branch-reads/1`. It requires both arms of each
 disjunction to preserve the read through all intervening joins and
 splices. [ReadPath.sound](../formal/lean/audit/S1/BlendReadProof.lean)
@@ -26198,10 +26664,10 @@ passed 93/93 obligations. A negative index and an empty fourth slice
 each reopen one row. Both ScatterMix and Woven reject five malformed
 Core programs apiece.
 
-A separate [four-call regression](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
+A separate [four-call regression](../toolchain/nativeproof/programs/tree.mkt)
 exercises native proof search on the first and third output lengths.
 The earlier search exhausted its branch budget on both. The
-[producer](../crates/kamotsu/src/native_proof/derivation/length_joins.rs)
+[producer](../toolchain/nativesearch/ns_tree.mkt)
 selects the disjunction for the returned array, then tries option
 constructors in a fixed order. Both certificates replay with the existing
 tree and bounds rules. Removing a leaf or rebinding a certificate to a
@@ -26287,7 +26753,7 @@ lake env bash audit/NativeProof/parsed_assumptions.sh \
     --kamotsu "$work/makoto/bin/kamotsu" --lean-output "$work/ObservedSources.lean"
 ```
 
-The [observer](../formal/lean/audit/NativeProof/parsed_assumptions.rs)
+The [observer](../formal/lean/audit/NativeProof/production/assumptions.mkt)
 and [comparison](../formal/lean/audit/NativeProof/parsed_assumptions.sh)
 checked 61 packages with 92 ordered entries and 15 empty ledgers.
 Each package has three replayed results covering file and byte origins,
@@ -26461,7 +26927,7 @@ and freshness hypotheses. Equal inputs imply equal outputs for the pinned
 program. A separate specification is needed to prove compliance with an
 external standard. See also the [ARM64 inventory](arm64-qualification-inventory.md).
 
-The [compiler fixtures](../crates/kamotsu/tests/native_proofs.rs) cover
+The [compiler fixtures](../toolchain/package-tests/proof-symbolic.sh) cover
 guarded returns, a helper with no postcondition, a guarded call, repeated
 writes and a caller's own postconditions. The same 13 obligations reached
 6/13 without a pin and 13/13 with it. Seven false edits reopened their
@@ -26505,7 +26971,7 @@ bash formal/lean/audit/NativeProof/check.sh
 # To repeat the assumption checks once the audit modules have been built
 bash formal/lean/audit/NativeProof/lowering.sh source_assumptions --mutations
 bash formal/lean/audit/NativeProof/source_assumption_cases.sh --kamotsu "$work/makoto/bin/kamotsu"
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs cases
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-closed \
     proof-codec proof-commands proof-contiguous proof-contracts proof-contracts-release \
     proof-divrem proof-fields proof-fill proof-gates proof-gates-program proof-h4 proof-ledger \
@@ -29558,7 +30024,7 @@ checked 532 controls. The statement audit reconstructed the original
 propositions and matched their goal, evidence and base digests.
 
 **Why the 0.2 consumer matters.** A 0.2 manifest with an empty main
-kept the [older slice bound](../crates/ukehi/src/profile.rs). It replayed
+kept the [older slice bound](../toolchain/obligations/ob_profile.mkt). It replayed
 518/518, but adding a clock observation selected the full machine-word
 domain and reproduced the three open `signed_le::encoded_len` additions
 from the configuration trial. A magnitude with `usize::MAX` significant
@@ -29639,11 +30105,11 @@ release inventories.
 
 ### Long integer buffers on 2026-12-13
 
-The [closed evaluator](../crates/ukehi/src/ground/sparse.rs) can preserve
+The [closed evaluator](../toolchain/obligations/ob_ground.mkt) can preserve
 up to 64 distinct changes to a long integer replicate. A record field's
 element guard checks the fill and each change. A literal upper bound must
 equal the concrete length. On Apple ARM64 the following frozen S0 build
-replayed the six-goal [buffer regression](../crates/kamotsu/tests/native_proofs.rs)
+replayed the six-goal [buffer regression](../toolchain/package-tests/proof-arrays.sh)
 with Lean hidden.
 
 ```text
@@ -29663,10 +30129,10 @@ workspace run with this build reported **2,121 passed, 138 ignored**.
 The opt-in regressions are counted separately.
 
 ```bash
-sh toolchain/obligations/check.sh target/toolchain/makoto-seed cases
+sh toolchain/obligations/check.sh target/toolchain/makoto-seed programs cases
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-arrays proof-norito \
     proof-norito-examples
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs cases
 bash formal/lean/audit/NativeProof/ground_source.sh --mutations --big-proofs
 bash formal/lean/audit/NativeProof/raw_ground.sh --cases
 cd formal/lean
@@ -29912,8 +30378,8 @@ Their separate `makoto-linear/4-crypto-equality/1` interpretation checks
 the original conditional equations and both full-buffer write guards.
 
 ```bash
-sh toolchain/front/check.sh target/toolchain/makoto-seed tests cases runs
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases changed
+sh toolchain/front/check.sh target/toolchain/makoto-seed programs replay tests cases runs
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs cases changed
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed proof-h4
 ```
 
@@ -30370,7 +30836,7 @@ in place. Use an empty evidence cache for the first release, move
 and the lock. Use the independent readers on the resulting archives.
 
 ```sh
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases releases changed
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs cases releases changed
 python3.12 -B scripts/check-services-cache.py --tool target/makoto/bin/kamotsu --jobs 3
 bash formal/lean/audit/NativeProof/evidence_wire.sh --controls --ofuda "$OFUDA"
 bash formal/lean/audit/NativeProof/evidence_read.sh --ofuda "$OFUDA"
@@ -30589,7 +31055,7 @@ The negative leading-plus edit now opens the run assertion and three
 return checks in `parse`, including the accept-set postcondition.
 The [acceptance test](../toolchain/package-tests/service-mutants.sh)
 requires exactly those locations and release refusal. The
-[focused tests](../crates/kamotsu/src/native_proof/replay_tests/linear4.rs)
+[focused tests](../toolchain/nativeproof/cases)
 also check the wrong variant, changed payload, incomplete applications
 and omitted fields.
 
@@ -30615,7 +31081,7 @@ unchanged statement digests. The other two changed claims and the 20
 new ones replayed. The first open goal was
 `sorted::count<key::Key>#d.termination.1`. The other families include
 sequence operations, nested quantifiers and branch limits.
-The [trait review rules](../crates/makoto-front/src/surface/review.rs)
+The [trait review rules](../toolchain/front/fr_review.mkt)
 also let `review --write` export the checked interface of `sorted`.
 A differing implementation clause still blocks export. The exported
 digest binds the public dispatch choices and their logical dependencies.
@@ -30759,7 +31225,7 @@ controls. The key exercises the protocol without conveying human approval.
 Use an isolated package and one fixed compiler, with Lean off the path.
 
 ```sh
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases releases changed
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs cases releases changed
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-packages \
     service-mutants service-sorted service-examples amount
 kamotsu --package examples/0.2/amount proof-coverage
@@ -31084,7 +31550,7 @@ sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-refused
     service-sanitizers service-shapes service-conventions service-tcp service-env service-core \
     service-digests proof-norito proof-norito-examples service-packages-echo \
     service-echo-review service-frame service-trace
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases changed
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs cases changed
 sh toolchain/commands/check.sh target/toolchain/makoto-seed linking
 ```
 
@@ -31148,7 +31614,7 @@ locked rebuild and compare every file.
 ```sh
 kamotsu --package "$amount" prove --native-proofs --item amount::digit
 kamotsu --package "$amount" prove --native-proofs --item 'amount::@example1'
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases changed
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs cases changed
 kamotsu --package "$pkg" build --release --native-proofs --unreviewed
 kamotsu --package "$pkg" verify --unreviewed --policy "$pkg/Kotowari.toml" "$pkg/target/release/$name.ofuda" "$pkg/target/release/$name"
 kamotsu --package "$pkg" build --release --locked --unreviewed
@@ -31191,7 +31657,7 @@ The [nine table examples](../std/collections/src/collections.spec.mkt)
 exercise all four public methods, including replacement and lookup through
 a collision. All 42 new obligations passed in focused checks. Reversing
 either negative example for the colliding key or the returned old value
-opens just its third example obligation. The [library test](../crates/kamotsu/tests/services_std.rs)
+opens just its third example obligation. The [library test](../toolchain/package-tests/service-release-collections.sh)
 checks the release policy in addition to proof coverage.
 
 ```sh
@@ -31245,7 +31711,7 @@ occurs. With allocation available, `push_byte` appends the byte. Failing
 the first allocation produces the other stated outcome, `Err(AllocError)`
 with the original vector unchanged.
 
-A separate [three-entry chain](../crates/kamotsu/tests/services_std.rs) exercises
+A separate [three-entry chain](../toolchain/package-tests/service-std-chain.sh) exercises
 replacement and removal in the middle, changes the copied bytes and
 checks that both neighbors survive. The test requires replacement
 and a missing-key lookup to succeed once their inputs are ready.
@@ -31305,7 +31771,7 @@ ordered IDs, classes, goal digests and verdicts on all 3,121 goals.
 The [chain append helper](../std/collections/src/collections.mkt) reserves
 one slot on the selected vector before pushing an entry. It preserves
 the previous sequence on failure. All five helper obligations replayed.
-[Replacing the reservation](../crates/kamotsu/tests/services_std.rs)
+[Replacing the reservation](../toolchain/package-tests/service-std-chain.sh)
 with an unconditional success flag left just
 `collections::append_entry#s7.precondition.1` open in the helper.
 
@@ -31425,7 +31891,7 @@ allows 2^62 **bytes**. A store entry contains two 24-byte vector headers.
 The last admissible capacity is 96,076,792,050,570,581 entries. One
 more would exceed the budget by 32 bytes. The old interpreter could
 report success or consume a failure intended for the next allocation.
-The [layout calculation](../crates/makoto-interp/src/layout.rs) now
+The [layout calculation](../toolchain/interp/int_builtin.mkt) now
 accounts for padding, array lengths and nullable pointer representations.
 The [growth proof](../formal/lean/audit/NativeProof/WideReserve.lean)
 checks the size guard, doubling, copying and space for the next append
@@ -31441,7 +31907,7 @@ checked 11,195 growth decisions, including 791 boundary cases, and
 detected six changes to growth, copying and ownership. Its allocator
 refuses synthetic large requests before calling the host. Both the
 [C test](../formal/lean/audit/NativeProof/wide_reserve.c) and the
-[interpreter test](../formal/lean/audit/NativeProof/wide_execution.rs)
+[interpreter test](../formal/lean/audit/NativeProof/production/execution.mkt)
 follow five colliding keys through 15 operations and 54 allocation
 refusals. Each retry starts from the state left by the preceding
 failure. The checks cover bucket order, values, capacities and the
@@ -31511,10 +31977,10 @@ checks the result of any sequence of requests on one fixed graph. It
 distinguishes an absent entry from a stored overflow. A lookup preserves
 all earlier entries, including failures. Each of the 169 layout results
 also holds after arbitrary earlier requests. The
-[Rust probe](../formal/lean/audit/NativeProof/layout_cache.rs) observed
-the private map on 14 linked declarations and a validated extension
-with 20 declarations in total. It checked 34 cold and 136 interleaved
-queries. Five controls cover a stale slot across programs, an oversized
+[layout observer](../formal/lean/audit/NativeProof/production/layouts.mkt)
+reads the interpreter's table for 14 linked and 9 control types. It
+compares 23 requests to new tables with 92 interleaved ones.
+Five controls cover a stale slot across programs, an oversized
 first field, a zero-length array, a nullable pointer refinement and
 an atomic integer with a refined payload. Erasing the last refinement
 preserves the size but skips a cache entry. The graph now retains it.
@@ -31625,7 +32091,7 @@ discarded after a failed insertion. Undo can change chain order. A
 refused operation keeps the same live node identities and order.
 
 The [Core observer](../formal/lean/audit/NativeProof/table_projection/README.md)
-rejected 24 changes. The [interpreter](../formal/lean/audit/NativeProof/retry_execution.rs)
+rejected 24 changes. The [interpreter](../formal/lean/audit/NativeProof/production/execution.mkt)
 and [instrumented C](../formal/lean/audit/NativeProof/retry_execution.c)
 ran a single sequence of **83 calls**. It includes 23 completed operations
 and all 60 possible individual refusals along those operations. Each
@@ -33303,7 +33769,7 @@ A two-bucket control on `082fff08…80bb0f05` replayed both goals and
 reproduced the local release byte for byte. Swapping the buckets opened
 the postcondition and blocked release. Substituting a zero weight and
 recomputing its evidence digest failed verification with K0402. The
-[regression](../crates/kamotsu/src/native_proof/replay_tests/record_paths.rs)
+[regression](../toolchain/nativeproof/cases/limits.cases)
 also rejects negative, out-of-bounds and oversized literal indices.
 
 The [range and lookup proofs](../formal/lean/audit/NativeProof/StructuralWf.lean)
@@ -33473,11 +33939,11 @@ and `lake env bash audit/NativeProof/check_modules.sh` from
 
 ```sh
 set -eu
-sh toolchain/obligations/check.sh target/toolchain/makoto-seed cases
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed store cases changed
+sh toolchain/obligations/check.sh target/toolchain/makoto-seed programs cases
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs store cases changed
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed linked-countdown linked-map \
     linked-updates service-reserve
-sh toolchain/front/check.sh target/toolchain/makoto-seed tests cases runs
+sh toolchain/front/check.sh target/toolchain/makoto-seed programs replay tests cases runs
 sh toolchain/check-tools.sh target/toolchain/makoto-seed interp
 bash formal/lean/audit/NativeProof/runtime_entry.sh
 bash formal/lean/audit/NativeProof/runtime_refinement.sh --mutations
@@ -33552,7 +34018,7 @@ byte for byte. Their goal digests bind different package declarations.
 Omitting the fourth byte equality left `width_4` open. Omitting the
 append left the success content postcondition open.
 
-The [release regression](../crates/kamotsu/tests/services_std.rs) runs with
+The [release regression](../toolchain/package-tests/service-release-text.sh) runs with
 `sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-std-text service-release-text`.
 The repeat with `082fff08…80bb0f05` verified all 206 certificates and
 reproduced the same library Core. Each build reproduced its own lock,
@@ -33575,7 +34041,7 @@ replay results. With the two source assertions in
 `94ce9314…8aa18a9b` replayed 51/52 instead of 47/50. All 48 retained
 IDs kept their classes, digests and results. The two success postconditions
 moved from statement 14 to 15. Both now replay along with the assertions.
-The [copy regression](../crates/kamotsu/tests/services_std.rs) checks four
+The [copy regression](../toolchain/package-tests/service-std-text.sh) checks four
 goals per method. Omitting the copy opens the clone assertion or the
 construction postcondition. Twelve positive and negative examples added
 30 proved goals. All 52 earlier IDs retained their classes, digests and
@@ -33644,7 +34110,7 @@ record views, both typed readers accepted 27 certificates and agreed on
 27 statements and matched each goal, evidence and base digest.
 
 Ukehi generated all 340 statements for the linked store. At that milestone the
-[recursive record emitter](../crates/ukehi/src/render/recursive.rs)
+[recursive record emitter](../toolchain/obligations/ob_schemas.mkt)
 accepted a single `Option<Box<Self>>` link, including a named refinement
 of the base record. The default ends at `None`. In the `Some` case the
 structurally recursive predicate checks every ordinary field, the
@@ -33663,7 +34129,7 @@ extends record rendering within the existing native interpretation. The
 linked countdown rule and the arithmetic checker are unchanged.
 
 ```sh
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed changed
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs changed
 sh toolchain/learn/structured_command/check.sh target/toolchain/makoto-seed target/makoto/bin/makotoc \
     tree-score
 ```
@@ -33810,9 +34276,9 @@ nodes respectively. The graph changes occur inside loops and the tree
 changes inside a recursive helper. The optimized candidates change
 the control flow, so those proofs remain finite.
 
-[Core extraction](../crates/makoto-core/src/contract_model/scalar.rs)
+[Core extraction](../toolchain/contract_model/cm_scalar.mkt)
 binds the entire executable closure, including all calls, mutable
-operations and region locations. The [symbolic checker](../crates/makoto-core/src/equivalence/scalar.rs)
+operations and region locations. The [symbolic checker](../toolchain/equivalence/equivalence.mkt)
 compares live outputs and overflow conditions as Boolean functions of
 all input bits. It may treat an identical prefix as shared inputs.
 The conclusion assumes matching allocation outcomes and excludes
@@ -33866,10 +34332,10 @@ Both returned 131,073 rows on larger native inputs.
 | [Graph signal](../examples/learn-stream-graph/README.md) | 270 | 268 | 23,220 | 102/102 | 104/104 | 1 → 1 | 181 |
 | [Tree exchange](../examples/learn-stream-tree/README.md) | 108 | 107 | 18,576 | 92/92 | 81/81 | 3 → 2 | 3,217 |
 
-The all-input runs used `core-control-v1`. The [Core extractor](../crates/makoto-core/src/contract_model/control.rs)
+The all-input runs used `core-control-v1`. The [Core extractor](../toolchain/contract_model/cm_control.mkt)
 preserves calls, loops and memory operations. It can flatten a terminal
 return guard and identify pure scalar regions with internal branches.
-The [learner checker](../crates/makoto-core/src/equivalence/control.rs)
+The [learner checker](../toolchain/equivalence/equivalence.mkt)
 compares path conditions, initialized live values, return values,
 continuations and overflow sets as Boolean functions of the entry bits.
 Coverage assumes matching allocation outcomes. Replay regenerates the
@@ -33940,9 +34406,9 @@ sequences each. The finite domains were disjoint from training.
 | [Graph threshold](../examples/learn-stop-graph/README.md) | 1,044 | 19,361 | 19,361 | 103/103 | 100/100 | One extra guarded copy of a 13-statement step |
 | [Tree crossing](../examples/learn-stop-tree/README.md) | 1,584 | 10,517 | 21,034 | 109/109 | 93/93 | One guarded first copy of an 18-statement step |
 
-The [loop checker](../crates/makoto-core/src/contract_model/loops.rs)
+The [loop checker](../toolchain/contract_model/cm_loops.mkt)
 folds exact guarded copies in the checked call graphs and compares
-the remaining programs using the [control checker](../crates/makoto-core/src/equivalence/control.rs).
+the remaining programs using the [control checker](../toolchain/equivalence/equivalence.mkt).
 The guard must be repeatable without visible effects. Each step must
 agree on shared slots, private slot types, checks, effects, moves and
 returns. Rechecking a false guard therefore leaves the state unchanged.
@@ -33955,7 +34421,7 @@ equivalence check. It leaves the native contract kernel unchanged.
 The [proof tests](../toolchain/learn/proof_command/claims-check.sh)
 cover multiple copies, early exits, changed guards, arithmetic faults,
 shared state, order of effects and an allocating guard. An
-[altered second iteration](../crates/kamotsu/tests/learn/stop.rs)
+[altered second iteration](../toolchain/learn/training/sequence_checks/check.sh)
 behaves differently only at a budget of 511. Both the all-input
 check and a finite domain containing that budget rejected it.
 Proof replay rejected altered rewrite counts. Nested loops and jumps
@@ -34036,7 +34502,7 @@ the original teacher. Every contract ledger had zero assumptions.
 | [Supplied tree predicate](../examples/learn-predicate-tree/README.md#supply-the-stopping-condition) | 26 | 1,584 | 1,554 | 91/91 | — | 91/91 |
 | [Fused graph reductions](../examples/learn-fusion/README.md) | 28 | 1,269 | 1,850 | 124/124 | 120/120 | 121/121 |
 
-The [fusion check](../crates/makoto-core/src/contract_model/fusion.rs)
+The [fusion check](../toolchain/contract_model/cm_fusion.mkt)
 recognizes adjacent top-level reductions with the same immutable extent.
 It checks private counters, independent scalar accumulators, ranges and
 possible bounds faults before comparing the residual control graphs.
@@ -34046,7 +34512,7 @@ with matching allocation outcomes. Both fixed arrays have 4,096 entries.
 The checker rejects dependencies, escaped counters, different input
 buffers, helper calls in a reduction and possible arithmetic faults.
 
-The [success-only reservation check](../crates/makoto-core/src/contract_model/reservations.rs)
+The [success-only reservation check](../toolchain/contract_model/cm_reservations.mkt)
 requires the explicit `all-success` domain. It removes eligible reservation
 calls and private failure guards from the comparison after the source
 proofs establish space at every push and extension. Both schedules must
@@ -34054,7 +34520,7 @@ succeed. The result covers return values, excluding spare capacity and
 allocation failure behavior. The graph and tree marker examples use
 `core-reserve-v1`. Adding an initial reserve to the two-loop teacher
 combines this check with fusion. Replay recomputes both counts.
-[Negative tests](../crates/kamotsu/tests/learn/predicate.rs) include
+[Negative tests](../toolchain/learn/training/sequence_checks/check.sh) include
 insufficient space, a changed branch outside training, altered proof
 metadata and an injected second allocation failure that distinguishes
 the two schedules. The strict domain refuses the changed schedules.
@@ -34168,7 +34634,7 @@ identical loop bodies replayed 59/59. Instrumented native code checked
 the success and failure results on 65,536 single-byte pairs per variant.
 
 For finite domains, `"allocation": "all"` selects
-`exhaustive-allocations-v1`. The [interpreter driver](../crates/kamotsu/src/commands/learn/equivalence/failures.rs)
+`exhaustive-allocations-v1`. The [interpreter driver](../toolchain/learn/compare_command)
 tries each possible next failure in either execution, including
 failures after a retry. It compares return tags and contents, excluding
 capacity and final allocator state. The [retry](../examples/learn-allocations/README.md)
@@ -34254,7 +34720,7 @@ checks the result and complete final values of all mutable arguments under
 `--prove-equivalent all`. These checks run after ordinary source checks
 and leave the native goal translator and arithmetic kernel unchanged.
 Run the [unit tests](../toolchain/learn/proof_command/claims-check.sh)
-and [publication and replay controls](../crates/kamotsu/tests/learn/semantic_state.rs)
+and [publication and replay controls](../toolchain/learn/training/state_checks)
 from Makoto.
 
 ```sh
@@ -34283,7 +34749,7 @@ cp ../meowface/{calico,kittens}{,.spec}.mkt "$tmp/lib/src/"
 "$tool" --package "$tmp/proved" learn --check-equivalence
 ```
 
-The [semantic proof](../crates/makoto-core/src/equivalence/semantic.rs)
+The [semantic proof](../toolchain/equivalence/eq_semantic.mkt)
 (`core-state-semantic-v1`) replayed after all 397 source obligations
 and 29 tests and examples passed, with zero assumptions. It quantified
 over 5,444 input coordinates and checked seven return paths with 910
@@ -34301,7 +34767,7 @@ Removing the mutable parameter from the report failed replay. Entry loops,
 symbolic array indices and changes to the sequence of opaque calls
 remain outside this method.
 
-Without `--semantic`, the [structural proof](../crates/makoto-core/src/contract_model/state.rs)
+Without `--semantic`, the [structural proof](../toolchain/contract_model/cm_state.mkt)
 (`core-state-v1`) still reproduces the original report. Normalizing two
 inverted terminal guards leaves 110,652 identical canonical bytes across
 13 functions. When this structural proof cannot establish equivalence,
@@ -34329,13 +34795,13 @@ and retained all 5,444 input coordinates and seven return paths. Lean and
 4,096-byte private field previously exhausted the elaborator's recursion
 limit as a nested product. The [vector encoding](learn.md#check-a-full-state-comparison-in-lean)
 keeps the full field in the input, output and opaque helper signatures.
-The [regressions](../crates/kamotsu/tests/lean_full_state.rs) also exercise
+The [regressions](../toolchain/package-tests/lean-state-large.sh) also exercise
 a changed final byte and an explicit 4,097-byte literal. This theorem
 covers Core execution. Native code generation remains outside its scope.
 
 #### Lean proofs for native selection
 
-With Clang installed, the `lean_full_state` command above also exercises
+With Clang installed, the [selection check](../toolchain/package-tests/lean-state-native.sh) exercises
 [mutable synthesis](learn.md#synthesize-a-mutable-transition) and
 [tuning](learn.md#tune-a-proved-mutable-transition). The fixture includes
 a write absent from the timing rows. Synthesis must reject a body that
@@ -34357,7 +34823,7 @@ See `research/learn_pounce/native/results/lean-full-state/` for the evidence.
 ### Stopping rules on unseen states and dependent loop fusion
 
 `--output-length generalize` searches for a symbolic stop rule without
-a terminal table. The [learner](../crates/makoto-learn/src/sequence/function/learn/expressions.rs)
+a terminal table. The [learner](../toolchain/learn/training)
 can infer a nonnegative affine deadline and a residue class on a byte.
 It fits coefficients from terminal observations with checked integer
 arithmetic. It then checks every continuation and stop, including
@@ -34379,7 +34845,7 @@ must still fail in symbolic-only mode.
 
 The [dependent fusion example](../examples/learn-dependent-fusion/README.md)
 compares a writer of `tmp[i]` followed by a scalar reduction that reads
-`tmp[i]` against a single loop. The [checker](../crates/makoto-core/src/contract_model/fusion.rs)
+`tmp[i]` against a single loop. The [checker](../toolchain/contract_model/cm_fusion.mkt)
 requires private storage, matching iteration spaces and compatible bounds
 faults, with no feedback into the producer. It can apply inside a common
 outer loop. `core-dependent-fusion-v1` records the dependency at each
@@ -37604,7 +38070,7 @@ and the 502 from `amount` and agreed on 256 controls. The
 mutations, ten changed Lean traversals and thirteen source-shape changes.
 All 100 Ukehi tests and 22 selected Kamotsu tests passed.
 
-The [linked countdown](../crates/ukehi/src/countdown/linked.rs) checks
+The [linked countdown](../toolchain/obligations/ob_linked.mkt) checks
 the history measure twice, on validated Core and on the generated
 declaration. The compiler emits a branch equation for the reached
 `Some` case. Specializing the option guard gives the node's nonnegative
@@ -37654,11 +38120,11 @@ Run the following checks from a frozen tree. The last command measures
 native replay separately from statement generation and the interpreter.
 
 ```sh
-sh toolchain/front/check.sh target/toolchain/makoto-seed tests cases runs
+sh toolchain/front/check.sh target/toolchain/makoto-seed programs replay tests cases runs
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed review-store service-std-text \
     service-release-text linked-countdown linked-map linked-updates service-store
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed changed store cases
-sh toolchain/obligations/check.sh target/toolchain/makoto-seed cases
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs changed store cases
+sh toolchain/obligations/check.sh target/toolchain/makoto-seed programs cases
 (cd formal/lean && lake env bash audit/NativeProof/lowering.sh countdown_projection --mutations --compiled)
 (cd formal/lean && lake build Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination &&
   lake env bash audit/NativeProof/text_contracts.sh --kvstore &&
@@ -37729,7 +38195,7 @@ operation. Across the 32 open goals, ten reported binder collisions, eight
 unsupported sequence operations, six nested quantifiers, five record or enum
 expressions or values and three branch limits.
 
-The [recursive translation](../crates/kamotsu/src/native_proof/recursive.rs)
+The [recursive translation](../toolchain/nativeproof/np_recursive.mkt)
 can now separate a predicate's local quantifier from the copy in its
 defining equation after a scope collision. A forced recursive replay of
 `forall |i in 0..k| i + 1 <= k` failed on the earlier build and passed
@@ -37761,8 +38227,8 @@ seven Rust constructor fixtures and six unbound refusals.
 Run these checks from a frozen source tree with its own build directory.
 
 ```sh
-sh toolchain/front/check.sh target/toolchain/makoto-seed tests cases runs
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases changed
+sh toolchain/front/check.sh target/toolchain/makoto-seed programs replay tests cases runs
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs cases changed
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-packages \
     service-sorted service-mutants service-seeds service-sanitizers
 work=$(mktemp -d)
@@ -37773,7 +38239,7 @@ k=$(command -v kamotsu)
     "$k" --package "$work/sorted" proof-coverage --report "$work/sorted.json"
     "$k" --package "$work/sorted" prove --native-proofs --item 'key::<key::Key as cmp::Ord>::cmp'
 )
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed changed
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs changed
 sh toolchain/commands/check.sh target/toolchain/makoto-seed linking
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-open \
     service-open-more service-native service-traits proof-traits proof-norito \
@@ -39221,7 +39687,7 @@ from the repository root on a Mac with the Xcode runtime libraries.
 
 ```sh
 sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
-sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed cases
+sh toolchain/nativeproof/check.sh target/toolchain/makoto-seed programs cases
 sh toolchain/package-tests/check.sh target/toolchain/makoto-seed service-export \
     service-export-string service-core service-digests service-refused service-open \
     service-open-more service-traits service-snapshot service-release-snapshot service-native \
@@ -46141,12 +46607,12 @@ The Boolean traversal proof connects literals, negation, conjunction, disjunctio
 
 | Area | Starting point for the next change |
 | --- | --- |
-| Regenerated source goals | Draft collection, duplicate refusal and statement inputs pass the independent [goal inventory proof](../formal/lean/audit/NativeProof/GoalInventory.lean). Assertion snapshots and guarded joins have a [branch proof](../formal/lean/audit/NativeProof/BranchGoal.lean). The [loop proof](../formal/lean/audit/NativeProof/LoopGoal.lean) checks clause order, both guards and ranking. Connect statement evaluation, binder types, definitions and the facts used at a loop cut to source semantics. Test changes against an original goal and a deliberately false one. [Ukehi](../crates/ukehi/src/enumerate.rs) |
-| Translation rules | The [scheduler theorem](../formal/lean/audit/NativeProof/SchedulerStorage.lean) connects root polarity, allocation, worklist execution and the arithmetic witness check. Connect its graph atoms and binder encounters to the actual typed Ukehi input, then prove the remaining selectors’ source implications. The paired `00df9543` native release `88e0355b…993b79e` used 43 top-level selectors. It chose `direct` for 1,185 witnesses, `contextual` for 444, and `bounds` for 368. The Ofuda and evidence objects identify the exact goal and rule. [Rule dispatch](../crates/kamotsu/src/native_proof/mod.rs) |
+| Regenerated source goals | Draft collection, duplicate refusal and statement inputs pass the independent [goal inventory proof](../formal/lean/audit/NativeProof/GoalInventory.lean). Assertion snapshots and guarded joins have a [branch proof](../formal/lean/audit/NativeProof/BranchGoal.lean). The [loop proof](../formal/lean/audit/NativeProof/LoopGoal.lean) checks clause order, both guards and ranking. Connect statement evaluation, binder types, definitions and the facts used at a loop cut to source semantics. Test changes against an original goal and a deliberately false one. [Goals](../toolchain/obligations/ob_goals.mkt) |
+| Translation rules | The [scheduler theorem](../formal/lean/audit/NativeProof/SchedulerStorage.lean) connects root polarity, allocation, worklist execution and the arithmetic witness check. Connect its graph atoms and binder encounters to the actual typed Ukehi input, then prove the remaining selectors’ source implications. The paired `00df9543` native release `88e0355b…993b79e` used 43 top-level selectors. It chose `direct` for 1,185 witnesses, `contextual` for 444, and `bounds` for 368. The Ofuda and evidence objects identify the exact goal and rule. [Rule dispatch](../toolchain/nativeproof/np_check.mkt) |
 | Recursive declarations | The checker reads the original argument and ordered keys at a reached call and proves a decreasing scalar measure for `n - c` and `n / d` when the observed guards supply the required lower bound. The compiled fixture covers two calls, both branches, and seven refusals. The signed Core audit proves the return equations, original path conditions and strict descent for every signed site, including aliases, intervals and list prefixes. Generalize the typed Core projection and the interpretation of nonrecursive callees to arbitrary admitted declarations. Run `bash formal/lean/audit/NativeProof/lowering.sh countdown_occurrences`. [Argument theorem](../formal/lean/audit/NativeProof/CountdownArguments.lean) · [Emitted operands](../formal/lean/audit/NativeProof/CountdownOccurrenceObserved.lean) |
 | Runtime correspondence | Keep the exact Core digest, typed decoder, host adapter and interpreter proofs in agreement. The optional audit exercises both successful execution and refusals. [Kernel audit](../formal/lean/audit/NativeProof/core_witness.sh) |
 
-For the direct translation rule, begin at `Lowering::term` in [lower.rs](../crates/kamotsu/src/native_proof/lower.rs). The logical visitor now derives its ordered node requests from raw Boolean syntax. The arithmetic leaf proof takes a finite signed row through normalization and insertion. The composed theorem starts with an empty graph, visits the claim and premises and uses the fixed Makoto checker’s accepted matrices to establish the original logical formula for every assignment. It covers a supplied table of affine tests, successfully translated premises and a permutation of all dense input columns. The installed compiler released and independently verified `x >= 0` implying `2*x + 1 >= 0`. Changing `+ 1` to `- 1` reopened `main::affine#s2.assert.1`. [Raw formula to kernel acceptance](../formal/lean/audit/NativeProof/RawAffineGoal.lean) · [Positive and negative matrices](../formal/lean/audit/NativeProof/DirectAffineCases.lean)
+For the direct translation rule, begin at `term` in [np_lower.mkt](../toolchain/nativeproof/np_lower.mkt). The logical visitor now derives its ordered node requests from raw Boolean syntax. The arithmetic leaf proof takes a finite signed row through normalization and insertion. The composed theorem starts with an empty graph, visits the claim and premises and uses the fixed Makoto checker’s accepted matrices to establish the original logical formula for every assignment. It covers a supplied table of affine tests, successfully translated premises and a permutation of all dense input columns. The installed compiler released and independently verified `x >= 0` implying `2*x + 1 >= 0`. Changing `+ 1` to `- 1` reopened `main::affine#s2.assert.1`. [Raw formula to kernel acceptance](../formal/lean/audit/NativeProof/RawAffineGoal.lean) · [Positive and negative matrices](../formal/lean/audit/NativeProof/DirectAffineCases.lean)
 
 For variables and nested lets, the visitor now derives its binder reads from the term, including reads retained after an unsupported body. Starting with empty storage, two scoped integer operands produce their own rows and declaration-order columns. Replay through the four compiled checker functions proves a sibling-let equality for all integer assignments. Changing its right operand yields two counterexample branches. Each admits a concrete assignment, and every candidate weight vector fails on each branch. Scoped proposition premises also feed the scheduler directly. An unsupported premise can allocate a list-length fact before it is omitted. An invalid premise stops the run. [Scoped equality](../formal/lean/audit/NativeProof/ScopedEquality.lean) · [Positive and negative replay](../formal/lean/audit/NativeProof/ScopedEqualityCases.lean) · [Premise traversal](../formal/lean/audit/NativeProof/ScopedPremises.lean)
 
@@ -46267,9 +46733,9 @@ All 26 recursive declarations and all 2,747 obligations at the earlier signed No
 
 ## Compiler admission and native execution
 
-- Ordinary compiler commands enforce public specification and example requirements, proof-kernel restrictions, capability ceilings and the requested assurance stage across the linked source packages. [Compiler admission](../crates/kamotsu/src/compiler.rs) · [CLI regressions](../toolchain/commands/tests/compiler.sh)
-- `read_byte` is verified for every byte or EOF response. Call-scoped scratch buffers start with their exact zero-filled contents. Native certificates record the corresponding input-progress and storage assumptions for packages that use them. `os_wipe` has a compiler-owned byte-store implementation. [Input checks](../crates/kamotsu/tests/binary_input.rs) · [Scratch and wipe checks](../toolchain/package-tests/host-checks.sh)
-- External file, socket, TLS and crypto operations still require effect contracts and a native runtime covered by the artifact guarantee. The compiler identifies and refuses those operations during goal generation. [Host ABI](../crates/makoto-core/src/host.rs)
+- Ordinary compiler commands enforce public specification and example requirements, proof-kernel restrictions, capability ceilings and the requested assurance stage across the linked source packages. [Compiler admission](../toolchain/driver/dr_load.mkt) · [CLI regressions](../toolchain/commands/tests/compiler.sh)
+- `read_byte` is verified for every byte or EOF response. Call-scoped scratch buffers start with their exact zero-filled contents. Native certificates record the corresponding input-progress and storage assumptions for packages that use them. `os_wipe` has a compiler-owned byte-store implementation. [Input checks](../toolchain/package-tests/input.sh) · [Scratch and wipe checks](../toolchain/package-tests/host-checks.sh)
+- External file, socket, TLS and crypto operations still require effect contracts and a native runtime covered by the artifact guarantee. The compiler identifies and refuses those operations during goal generation. [Host ABI](../toolchain/host)
 - Eligible pointwise loops can execute across cores after source proof replay, dependency analysis and runtime range checks. Lean checks chunk coverage, preservation of read values, the pointwise output contract for every worker order, the worker's unsigned chunk arithmetic and the byte-distance comparison used to rule out overlapping writes across iterations. Signed right-shift maps use the scalar helper in workers. Its word-level proof covers 8-, 16-, 32- and 64-bit values and every unsigned 32-bit count. The native regression compares checked faults and dispatches a 65,535-word signed map. The S0 recognizer and machine-code translation remain trusted. [Signed shift proof](../formal/lean/audit/ParallelSignedShift.lean) [Checked-map theorem](../formal/lean/audit/ParallelMap.lean) · [Guard and schedule proofs](../formal/lean/Makoto/NativeLoops.lean) · [Chunk arithmetic proof](../formal/lean/audit/ParallelChunkWords.lean) · [End-to-end native test](../toolchain/package-tests/c-parallel.sh)
 
 - The Darwin ARM64 Norito streaming proofs cover the protocol-default and bounded header, arbitrary-seed CRC and bounded field backpatches. The signed-library checks now cover owned UTF-8 assignment, stateful field and byte writes, and the public compact Text encoder’s complete frame or unchanged caller heap on refusal. The complete Text encoder proof follows the argument registers into the linked CRC helper and checks every physical return across the full owned Text range. Whole-package source-to-machine refinement remains open. The benchmark results and per-image inventories identify the exact binaries and outstanding native obligations. [Norito release proofs](../formal/native/README.md) · [Prevalidated string measurements](../examples/norito/benchmark/typed.md)
@@ -46299,7 +46765,7 @@ for the work budget, term signatures and per-key lease checks.
 All seven packages release and independently verify with native proofs, covering 317 of 317 obligations. The integration tests run in disposable package directories with an absent
 `ELAN_HOME`. On the supported Apple silicon build host they verify executable artifacts.
 Other hosts use the library artifact where the executable build recipe is unavailable.
-[Native release tests](../crates/kamotsu/tests/native_proofs.rs)
+[Native release tests](../toolchain/package-tests/check.sh)
 
 The legacy Lean codec profile also replayed all 52 goals. Independent verification
 accepted the artifact before and after a locked rebuild. Swapping the decoder's
@@ -46536,7 +47002,7 @@ that command with the repaired scripts accepted all 2,804 goals (2,764 native,
 
 ## Source proofs for the signed Norito revision
 
-The signed library completed the policy audit, ordinary check, native release, verification and locked rebuild regression. All 2,747 stored witnesses and the resulting library artifact, certificate and lock reproduced byte for byte. Independent verification rejected a changed mathematical witness after its digest was recomputed. The two source mutations left their expected obligations open. The binary example using this signed library separately released and verified **2,757/2,757** obligations. Its 33,656-byte ARM64 executable printed `Decoded 10 UTF-8 bytes from a 51-byte Norito frame.` The release used build `8c868ef3a8bfc01b0b98a42e43cbc6f6588a36bcd0823a152cdf21b00a5d0068`. [Release regression](../crates/kamotsu/tests/native_proofs.rs)
+The signed library completed the policy audit, ordinary check, native release, verification and locked rebuild regression. All 2,747 stored witnesses and the resulting library artifact, certificate and lock reproduced byte for byte. Independent verification rejected a changed mathematical witness after its digest was recomputed. The two source mutations left their expected obligations open. The binary example using this signed library separately released and verified **2,757/2,757** obligations. Its 33,656-byte ARM64 executable printed `Decoded 10 UTF-8 bytes from a 51-byte Norito frame.` The release used build `8c868ef3a8bfc01b0b98a42e43cbc6f6588a36bcd0823a152cdf21b00a5d0068`. [Release regression](../toolchain/package-tests/proof-norito.sh)
 
 The historical Lean compiler `acf10288…30542` generated 1,731 different proposition digests for this revision. Its `sha2::update#s3.div_zero.1` slice bound was 65,535. The paired release above uses the current bound of 67,108,864 and independently checks all 2,747 current propositions.
 

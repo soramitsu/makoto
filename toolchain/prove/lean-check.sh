@@ -58,7 +58,7 @@ printf 'import Makoto.Prelude\nimport Makoto.Proof.Termination\n\nnamespace Mako
 # Twenty goals. The seventh and the last are false.
 awk 'BEGIN {
     printf "import MakotoPkg.Defs\n\nnamespace MakotoPkg.Goals\n\n"
-    for (i = 1; i <= 20; i++) printf "def G%d : Prop :=\n  %s\n\n", i, i == 7 || i == 20 ? "False" : "∀ (x : Int), " i " < x → " i " ≤ x + x"
+    for (i = 1; i <= 20; i++) printf "def G%d : Prop :=\n  %s\n\n", i, (i == 7 || i == 20 ? "False" : "∀ (x : Int), " i " < x → " i " ≤ x + x")
     printf "end MakotoPkg.Goals\n"
 }' > goals
 id() { echo "main::fixture#s$1.assert.1"; }
@@ -112,4 +112,79 @@ same 'rejected W0103' "$(sed -n 2p warm | cut -c1-14)" "an object for another go
 same 'rejected W0100' "$(sed -n 4p warm | cut -c1-14)" "a changed object"
 same accepted "$(sed -n 5p warm | cut -d' ' -f1)" "the goal behind a link"
 same 18 "$(ls store | wc -l | tr -d ' ')" "stored objects at the end"
+
+# A process that is started for some goals gets the record of the toolchain
+# that its parent authenticated. It finds every path itself, and refuses when
+# a file is not the one that was measured. The installation and the programs
+# are copies, for they get changed.
+pinned=$(CDPATH='' cd "${ELAN_HOME:-$HOME/.elan}/toolchains/leanprover--lean4---v4.30.0" && pwd -P)
+mkdir -p elan/toolchains
+lean=$tmp/elan/toolchains/leanprover--lean4---v4.30.0
+cp -cpR "$pinned" "$lean"
+cp -cpR "$built" own
+tool=$tmp/own/bin/prove-lean
+says() { same "$1" "$(ELAN_HOME="$tmp/elan" "$tool" handed "$2")" "$3"; }
+good="handed $lean"
+changed='W0011 the Lean installation changed after it was authenticated'
+none='W0009 no record of an authenticated Lean installation'
+program='W0011 a compiled tool changed after it was authenticated'
+receipt='W0011 cached library differs from the verifier build receipt'
+ELAN_HOME="$tmp/elan" "$tool" record record
+says "$good" record "an unchanged installation"
+same 'W0011 the Lean installation is not the one that was authenticated' "$("$tool" handed record)" "another installation"
+: > empty
+says "$none" empty "no record"
+sed 's/,"root":"[^"]*"//' record > short
+says "$none" short "a record without a path"
+part=$lean/include/lean/version.h
+cp -p "$part" kept
+cat kept > "$part"
+says "$changed" record "a file that was written again"
+touch -r kept "$part"
+says "$good" record "the file as it was"
+mv "$part" aside
+says "$changed" record "a file that is gone"
+cp -p aside "$part"
+says "$changed" record "a copy in the place of a file"
+mv aside "$part"
+: > "$lean/lib/lean/More.olean"
+says "$changed" record "one file more"
+rm "$lean/lib/lean/More.olean"
+says "$good" record "the installation as it was"
+for name in replay:replay frontend:frontend exporter:export; do
+    path=$(sed 's/.*"'"${name%:*}"'":"sha256:\([0-9a-f]*\)".*/\1/' record)
+    path=$tmp/own/share/makoto/formal/saniwa/.lake/executables/$path/saniwa-${name#*:}
+    touch -r "$path" time
+    touch "$path"
+    says "$program" record "a changed ${name%:*}"
+    touch -r time "$path"
+done
+says "$good" record "the programs as they were"
+# A change that keeps the length and the time. The started process only
+# compares those. The one that measured reads the contents again at the end.
+ends() { same "$1" "$(ELAN_HOME="$tmp/elan" "$tool" contents record)" "$2"; }
+tr 0-9 1-90 < kept > "$part"
+touch -r kept "$part"
+cmp -s kept "$part" && fail "the file did not change"
+says "$good" record "a file with another text and its old length and time"
+ends "$changed" "its text at the end"
+cat kept > "$part"
+touch -r kept "$part"
+cp -p "$path" program
+printf '\377' | dd of="$path" bs=1 seek=4096 conv=notrunc 2>/dev/null
+touch -r program "$path"
+cmp -s program "$path" && fail "the program did not change"
+says "$good" record "a program with another byte and its old length and time"
+ends "$program" "its bytes at the end"
+cat program > "$path"
+touch -r program "$path"
+ends 'contents measured' "the contents as they were"
+for name in "files:$changed" "kernel:W0011 Lean distribution does not match the arm64 macOS 4.30.0 pin" \
+    "programs:$program" "replay:$program" "support:$receipt" "producer:$receipt"; do
+    sed 's/\("'"${name%%:*}"'":"sha256:\)[0-9a-f]*/\1'"$(printf '%064d' 0)/" record > wrong
+    says "${name#*:}" wrong "another ${name%%:*}"
+done
+# The goals of processes that refuse stay open, which is no verdict.
+ELAN_HOME="$tmp/elan" "$tool" after "$part" "$base" - 1 2 late $(id 1) auto $(id 2) auto $(id 3) omega > late
+same 3 "$(grep -c '^inconclusive K0402 worker did not supply a verdict for this goal$' late)" "goals after a change"
 echo "prove/lean-check.sh: passed"

@@ -35,13 +35,12 @@ writing a package, then fits the terminal table with
 
 ## Run the benchmark
 
-Run from the repository root with a POSIX shell, jq, Clang and the Makoto
-0.2 tools built from this checkout.
+Run from the repository root with a POSIX shell, Clang and `jq`.
+Use `kamotsu` and `makotoc` from the same [Makoto 0.2 installation](../../README.md#build-from-source).
+For a [local build](../../docs/learn.md#try-an-example), put its `bin` directory first on `PATH`.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --locked --release -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
+tools=$(command -v kamotsu) && tools=${tools%/*}
 pkg=examples/learn-function-table
 out="$(mktemp -d)"
 "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
@@ -91,8 +90,10 @@ argument. The destination must be new. The generator reads at most 1 MiB
 per source file and rejects larger files before creating the destination.
 
 ```sh
-"$tools/kamotsu" --package "$pkg/fixture" build
-"$pkg/fixture/target/debug/graph_fixture" "$out/teacher"
+mkdir "$out/fixture"
+cp -R "$pkg/fixture/src" "$pkg/fixture/Kamotsu.toml" "$out/fixture/"
+"$tools/kamotsu" --package "$out/fixture" build
+"$out/fixture/target/debug/graph_fixture" "$out/teacher"
 "$tools/kamotsu" --package "$out/teacher" learn \
     --item flow::incoming --as flow::amounts --architecture gnn \
     --hops 1 --hidden-width 1 --inputs "$out/teacher/inputs.json" \

@@ -2,7 +2,9 @@
 
 The Rust paths and test names in this map are historical identifiers.
 
-The 159 unit tests below come from 51 files under `crates/kamotsu/src/commands/learn/`. Each OPEN entry names behavior still needed for a complete Makoto replacement. Paths in OPEN entries are relative to `toolchain/learn/` and describe partial coverage. See the [retirement tracker](rust-retirement.md) for completed runs.
+All 159 unit tests from 51 files under `crates/kamotsu/src/commands/learn/` have Makoto checks. See the [retirement tracker](rust-retirement.md) for the runs and their scope.
+
+For the [schedule tests](../toolchain/learn/refine_command/check.sh), `schedules` and `families` check the ordered family names and the generated bodies of accepted proposals against the [recordings](../toolchain/learn/refine_command/schedules.txt). The `verdicts` group requires `MAKOTOC`. It compiles every proposal and checks the ordered full-state decisions independently. Each schedule replay row gives the fixture prefix and the number of accepted proposals out of those checked.
 
 ## `crates/kamotsu/src/commands/learn/benchmark/paired.rs`
 
@@ -20,50 +22,50 @@ The 159 unit tests below come from 51 files under `crates/kamotsu/src/commands/l
 - `time_to_target_gives_each_input_equal_weight` → [Benchmark units](../toolchain/learn/benchmark_command/check.sh) — Average per-input times with equal weight across different repeat counts and reject truncated or miscounted rows.
 - `incomplete_or_invalid_timings_fail_closed` → [Benchmark units](../toolchain/learn/benchmark_command/check.sh) — Reject incomplete pairs, malformed timings and a zero row count before publishing statistics.
 - `fixtures_use_typed_storage_and_check_capacity_before_compiling` → [Benchmark tables](../toolchain/learn/benchmark_command/check.sh) — Verify typed native fixtures for empty vectors, references and tagged values, then reject insufficient capacity before compilation.
-- `native_recalibrates_after_preemption_and_sub_tick_samples` → OPEN — Inject preemption and a zero clock tick, check recalibration to four repeats and reject a stopped timer at the batch limit.
-- `native_checks_each_implementation_against_its_own_expected_results` → OPEN — Accept distinct interpreter expectations for teacher and candidate and identify the exact row of a candidate mismatch.
-- `native_per_input_checks_wide_words_and_releases_big_integers` → OPEN — Test native wide words, signed and unsigned 350-bit results, cleanup on mismatch and refusal of a negative unsigned argument.
+- `native_recalibrates_after_preemption_and_sub_tick_samples` → [Benchmark series](../toolchain/learn/benchmark_command/check.sh) — Inject preemption and a zero clock tick, check recalibration to four repeats and a full series of 16 positive pairs, and reject a stopped timer at the batch limit.
+- `native_checks_each_implementation_against_its_own_expected_results` → [Benchmark series](../toolchain/learn/benchmark_command/check.sh) — Accept distinct interpreter expectations for teacher and candidate with positive finite times, and identify the exact row of a mismatch on either side.
+- `native_per_input_checks_wide_words_and_releases_big_integers` → [Benchmark wide](../toolchain/learn/benchmark_command/check.sh) — Test native wide words, signed and unsigned 350-bit results with one series for each row, cleanup on success and mismatch, and refusal of a negative unsigned argument.
 - `native_vector_results_check_live_bytes_and_release_every_pass` → [Benchmark native](../toolchain/learn/benchmark_command/check.sh) — Compare only live vector elements through nested results and track deallocation on success and mismatches.
-- `native_transitions_reset_and_check_payloads_and_both_mutable_arguments` → OPEN — Reset both mutable arguments across repeated calls and detect changed payloads and writes in the timed and external ABI runs.
+- `native_transitions_reset_and_check_payloads_and_both_mutable_arguments` → [Benchmark changes](../toolchain/learn/benchmark_command/check.sh) — Reset both mutable arguments across repeated calls and detect changed payloads and writes in the timed and external ABI runs, with three external runs of more than two calls.
 
 ## `crates/kamotsu/src/commands/learn/bit_tree/cases.rs`
 
-- `wide_models_recover_the_last_channel_and_replay_identical_holdouts` → OPEN — `bit_tree/check.sh` checks holdouts. Compare identical digests and channel 19 across all six modes, including induction and automatic selection.
-- `optional_payloads_are_zero_padded_and_never_projected_from_none` → OPEN — `bit_tree/check.sh` exercises optional data. Count absent payloads, check both padding coordinates and reject the old body before validating 4,736 rows.
-- `wide_layout_rejects_stale_names_and_out_of_budget_requests` → OPEN — Add stale parameter and changed array-length checks alongside native selection refusal and both invalid sample budgets.
+- `wide_models_recover_the_last_channel_and_replay_identical_holdouts` → [Wide fit checks](../toolchain/learn/wide_command/check.sh) — All six modes recover column 19 of 20. Compare the three distinct row digests across all six fits and require 128, 4,096 and 512 exact results in the recompiled packages.
+- `optional_payloads_are_zero_padded_and_never_projected_from_none` → [Wide fit checks](../toolchain/learn/wide_command/check.sh) — Check both padding coordinates for every absent optional value in the 128 observations. Reject the original preview, compile the new body and require 4,736 exact results.
+- `wide_layout_rejects_stale_names_and_out_of_budget_requests` → [Wide fit checks](../toolchain/learn/wide_command/check.sh) — Reject stale parameter names, the changed array length and budgets of 1 and 65,537. The [complete driver](../toolchain/learn/training/families-check.sh) also refuses explicit native selection before publication.
 
 ## `crates/kamotsu/src/commands/learn/cases/numeric.rs`
 
-- `exhaustive_fit_retries_when_the_cheapest_model_breaks_the_contract` → OPEN — `general/check.sh` exercises contract rejection. Verify a rejected cheapest trial followed by a tree refit over all 256 exposures.
-- `provided_rows_check_the_input_domain_and_replay_the_full_contract` → OPEN — Reject invalid contrast rows and an affine fit that fails across the unseen diagonal, then replay the ten-row ReLU contract.
-- `generated_samples_reconstruct_signed_coordinates_and_a_boolean` → OPEN — Refuse the unsampled swap, then check three output ranks and all 128 generated signed-array and Boolean records.
-- `unique_empty_and_nonempty_results_allow_endpoint_only_code` → OPEN — Verify the accepted endpoint optimization, input digest and 256 exact window results including empty sequences.
+- `exhaustive_fit_retries_when_the_cheapest_model_breaks_the_contract` → [Full-domain retry](../toolchain/learn/training/cases-check.sh) — Request 256 samples, reject the cheaper constant, refit the tree on all 256 rows and refuse forced constant and scale fits.
+- `provided_rows_check_the_input_domain_and_replay_the_full_contract` → [Provided rows](../toolchain/learn/training/cases-check.sh) — Reject all five malformed contrast tables and the one-sided affine fit. Prove the ten-row ReLU fit and reload its source after removing the report.
+- `generated_samples_reconstruct_signed_coordinates_and_a_boolean` → [Record swap](../toolchain/learn/training/cases-check.sh) — Check the unsampled refusal, three rank-zero heads, all 128 generated results and the saved implementation with the target’s own parameter name.
+- `unique_empty_and_nonempty_results_allow_endpoint_only_code` → [Sequence endpoints](../toolchain/learn/training/cases-check.sh) — Check the accepted endpoint optimization, first and last features, input digest and 256 exact window results.
 
 ## `crates/kamotsu/src/commands/learn/cases/probes.rs`
 
-- `probing_a_byte_domain_still_requires_all_four_band_contracts` → OPEN — Require all four exposure bands in 32 distinct probes, a proof without assumptions and rejection with only two probes.
-- `probe_indices_replay_provided_records_in_measurement_order` → OPEN — Recompute the digest of 12 selected rows in measurement order, reject 17 probes and reject an unmeasured invalid pixel.
-- `generated_sequence_probes_keep_vectors_aligned_with_their_features` → OPEN — Check selected vector inputs against their sequence features, the first and last readouts and the published proof.
+- `probing_a_byte_domain_still_requires_all_four_band_contracts` → [Probe cases](../toolchain/learn/training/cases-check.sh) — The 32 distinct probes cover all four bands in the byte domain. Two probes fail proof and publish nothing.
+- `probe_indices_replay_provided_records_in_measurement_order` → [Probe checker](../toolchain/learn/training/ltrain_cases_test.mkt) — Reconstruct the shuffled grid and digest the 12 measured rows in order. Refuse both 17 probes and an invalid value on an unmeasured row.
+- `generated_sequence_probes_keep_vectors_aligned_with_their_features` → [Probe cases](../toolchain/learn/training/cases-check.sh) — From 128 generated sequences, verify 32 distinct indices, exact predictions and the ordered `first` and `last` features. Replay the published source without its report.
 
 ## `crates/kamotsu/src/commands/learn/cases/published.rs`
 
-- `constant_warm_start_must_improve_the_complete_search` → OPEN — Check that a constant seed reduces complete search steps and all four selection results still meet the target.
-- `wide_warm_start_keeps_adjacent_signed_targets_distinct_through_selection` → OPEN — Preserve adjacent signed targets in the ten-row warm-start report, including both held-out results and the teacher contract.
-- `generated_warm_start_respects_both_unsigned_bounds` → OPEN — Check the 25 training and seven selection rows against the minimum of both generated unsigned bounds.
-- `handoff_replays_the_recorded_finite_domain_without_training_data` → OPEN — Replay the 780-row handoff domain after deleting training data and reject a changed input count in the published report.
-- `stream_replay_recounts_teacher_branches` → OPEN — Recount teacher branches for the 1,859-row stream without its training package and reject a forged zero count.
-- `stopping_rule_replay_recounts_peeled_iterations` → OPEN — Recompute teacher peels for the 179-row tree stop rule after publication and reject a zeroed count.
-- `function_replay_binds_the_published_candidate` → OPEN — Bind the 5,124-row tree function proof to its published implementation and reject an empty candidate digest.
-- `predicate_replay_rejects_expanding_the_allocation_scope` → OPEN — Preserve the successful-allocation scope of the 862-row graph predicate and reject a report widened to every allocation outcome.
-- `refinement_repair_replays_the_same_policy_as_a_direct_comparison` → OPEN — Match repaired and direct refinement reports, preserve the input and reject a changed policy, pin or equivalence replay.
-- `minimization_checks_the_entire_pool_before_spending_one_probe` → OPEN — `big/checked_candidate_tests.mkt` rejects bad unqueried rows. Check the calibration optimum first with a negative or duplicate tail and no report, lock or output directory.
+- `constant_warm_start_must_improve_the_complete_search` → [Warm-start replay](../toolchain/learn/warm_command/command-check.sh) — `easy` rejects no gain without an output. `hard` checks all four selected results and a reduction from 13,304 to 209 steps.
+- `wide_warm_start_keeps_adjacent_signed_targets_distinct_through_selection` → [Warm-start replay](../toolchain/learn/warm_command/command-check.sh) — `wide-adjacent` rejects a constant, checks the inherited contract and verifies the two selected pairs near `−2^320` against the original 15 inputs.
+- `generated_warm_start_respects_both_unsigned_bounds` → [Warm-start replay](../toolchain/learn/warm_command/command-check.sh) — `wide-bounds` checks the 25 fitted rows, then independently computes the lesser unsigned input for each of the seven held-out results.
+- `handoff_replays_the_recorded_finite_domain_without_training_data` → [Publication and replay](../toolchain/learn/training/finite_checks/check.sh) — Publish the 780-row handoff, check 2,340 exact coordinates and replay the finite domain without the input package. Reject a zero input count.
+- `stream_replay_recounts_teacher_branches` → [Publication and replay](../toolchain/learn/training/finite_checks/check.sh) — Recompute the 1,859-row stream’s control proof after deleting its training package. Reject a zero teacher branch count.
+- `stopping_rule_replay_recounts_peeled_iterations` → [Publication and replay](../toolchain/learn/training/finite_checks/check.sh) — Replay the tree loop proof with 179 rows and 358 exact coordinates. Reject zero teacher peels.
+- `function_replay_binds_the_published_candidate` → [Publication and replay](../toolchain/learn/training/finite_checks/check.sh) — Replay the identity proof for 5,124 rows and 10,248 exact coordinates. Reject an empty candidate digest.
+- `predicate_replay_rejects_expanding_the_allocation_scope` → [Publication and replay](../toolchain/learn/training/finite_checks/check.sh) — Replay the reservation proof for the 862-row graph and reject expanding the domain from `all-success` to `all`.
+- `refinement_repair_replays_the_same_policy_as_a_direct_comparison` → [Refinement publication](../toolchain/learn/training/state_checks/refine-check.sh) — Compare the repaired and direct claims, source digests and zero assumptions. Replay the pinned policy without measurements and reject a different mode, wrong pin or equivalence request.
+- `minimization_checks_the_entire_pool_before_spending_one_probe` → [Prefix checks](../toolchain/learn/big/prefix-check.sh) and [pool recordings](../toolchain/learn/minimize_command/check.sh) — Reach the target in four probes, miss it in three and accept the optimum at index zero in one. A negative or repeated second candidate blocks the run. Leave the lock, report and output directory absent.
 
 ## `crates/kamotsu/src/commands/learn/cases/structured.rs`
 
-- `two_hops_resolve_distinct_sources_behind_the_same_neighbor` → OPEN — `structured/scalar_checks.mkt` checks hop reachability. Require the failed one-hop trial to stay unranked and the two-hop fit to match all 25 rows.
-- `auto_keeps_the_affine_reduction_when_only_the_root_matters` → OPEN — Require an exact affine trial and a graph encoder for all 24 root-only inputs during automatic selection.
-- `attributed_graphs_learn_both_projections_and_reject_misaligned_rows` → OPEN — Recover both signed projections, check 64 benchmark inputs and alternate gather emission, and reject each misaligned feature row.
-- `recursive_teacher_trains_on_subtrees_and_validates_only_the_roots` → OPEN — Distinguish the 108 training nodes from the 32 validation roots and check zero subtree error in the postorder fold report.
+- `two_hops_resolve_distinct_sources_behind_the_same_neighbor` → [Training command](../toolchain/learn/training/families-check.sh) — One hop fails. The two-hop graph fits 25 rows and reports the rejected one-hop trial without a rank.
+- `auto_keeps_the_affine_reduction_when_only_the_root_matters` → [Training command](../toolchain/learn/training/families-check.sh) — The graph encoder retains an affine trial exact on 24 root-only inputs.
+- `attributed_graphs_learn_both_projections_and_reject_misaligned_rows` → [Training command](../toolchain/learn/training/families-check.sh) — The signed node and edge projections match on 128 rows. Four malformed inputs fail on row 1. The [emitter replay](../toolchain/learn/structured_command/check.sh) checks 64 benchmark inputs and both distinct gather and scatter implementations.
+- `recursive_teacher_trains_on_subtrees_and_validates_only_the_roots` → [Training command](../toolchain/learn/training/families-check.sh) — The postorder fold learns from 108 nodes with zero subtree error, validates on 32 roots and refuses implicit sampling.
 
 ## `crates/kamotsu/src/commands/learn/cases.rs`
 
@@ -71,7 +73,7 @@ The 159 unit tests below come from 51 files under `crates/kamotsu/src/commands/l
 
 ## `crates/kamotsu/src/commands/learn/data.rs`
 
-- `benchmark_cases_cover_both_sides_of_the_diagonal` → OPEN — Check the sorted 256-index benchmark panel, both endpoints, more than 80 points on each side of the diagonal and the unsampled short case.
+- `benchmark_cases_cover_both_sides_of_the_diagonal` → [Numeric rows](../toolchain/learn/numeric_command/lnum_tests.mkt) — The 256 indices increase strictly, include 0 and 65,535 and put over 80 rows on either side of the diagonal. The 12-row case returns every index.
 
 ## `crates/kamotsu/src/commands/learn/exact/data.rs`
 
@@ -99,21 +101,21 @@ Run [exact/command-check.sh](../toolchain/learn/exact/command-check.sh) for the 
 
 ## `crates/kamotsu/src/commands/learn/exact/warm.rs`
 
-- `uint_is_bounded_and_rejoins_both_words` → OPEN — Reject negative and 2^256 seed coordinates and rejoin both words exactly across the 128-bit boundary and at the maximum.
+- `uint_is_bounded_and_rejoins_both_words` → [Wide coordinate tests](../toolchain/learn/warm_command/lwarm_domain.mkt) — Reject negative and 2^256 seed coordinates and rejoin both words exactly across the 128-bit boundary and at the maximum.
 
 ## `crates/kamotsu/src/commands/learn/feature_emit.rs`
 
-- `saturating_scatter_keeps_previous_round_and_clips_before_offsets` → OPEN — Exercise the attributed scalar emitter with 17 parallel edges, previous-round reads, clipping before offsets and invalid alternative selection.
-- `small_graph_gather_matches_scatter_across_the_sixteen_edge_boundary` → OPEN — `writers/graph_cases.mkt` covers hidden networks. Compare attributed gather and scatter at 0, 1, 4, 16, 17 and 63 edges including an invalid endpoint.
-- `signed_features_and_clipping_match_the_fitter_at_every_depth` → OPEN — Replay signed node and edge projections at every supported depth with 4 and 65 vertices, comparing emitted code with the attributed fitter.
-- `maximum_width_channels_include_signed_terms_and_reject_invalid_dimensions` → OPEN — Compare the eight-channel prediction of 9 and reject missing names, a weight of 3 and a ninth node channel.
-- `no_edge_channels_and_constant_isolated_result_preserve_fallback` → OPEN — Verify the isolated constant and fallback paths when the attributed model has no edge features.
+- `saturating_scatter_keeps_previous_round_and_clips_before_offsets` → [Network replay](../toolchain/learn/graph_command/network_check.sh) — Depths 3–8 use 17 parallel edges and 4 or 65 nodes. Changing the second layer disables the alternative.
+- `small_graph_gather_matches_scatter_across_the_sixteen_edge_boundary` → [Network replay](../toolchain/learn/graph_command/network_check.sh) — Both bodies match on 0, 1, 4, 16, 17 and 63 edges and an invalid endpoint.
+- `signed_features_and_clipping_match_the_fitter_at_every_depth` → [Network replay](../toolchain/learn/graph_command/network_check.sh) — Signed projections and clipping agree with the fitted model across eight depths and both storage sizes.
+- `maximum_width_channels_include_signed_terms_and_reject_invalid_dimensions` → [Network replay](../toolchain/learn/graph_command/network_check.sh) — The eight-channel answer is 9. The mutated answer 8 fails. The [emitter units](../toolchain/learn/graph_command/text_check.sh) reject missing names, a weight of 3 and a ninth channel.
+- `no_edge_channels_and_constant_isolated_result_preserve_fallback` → [Network replay](../toolchain/learn/graph_command/network_check.sh) — Four edge lists cover an isolated root, invalid endpoints and malformed lengths on a zero-weight input. The fallback returns 239.
 
 ## `crates/kamotsu/src/commands/learn/graph_emit.rs`
 
-- `signed_message_passing_matches_the_model_across_depths_and_capacities` → OPEN — Match the scalar graph emitter against fitted signed layers at every tested depth and storage boundary, including fallback value 219.
-- `isolated_root_fast_path_requires_a_constant_on_all_readings` → OPEN — `writers/graph_plan.mkt` checks hidden isolation. For scalar graphs, require the constant 15 across all readings and disable the shortcut after mutation.
-- `unsafe_scatter_or_readout_coefficients_are_refused` → OPEN — Refuse unsafe scalar scatter and readout coefficients before generating either implementation.
+- `signed_message_passing_matches_the_model_across_depths_and_capacities` → [Network replay](../toolchain/learn/graph_command/network_check.sh) — Eight depths cover both edge orders at 4, 64, 65 and 4,096 vertices. Broken endpoints and 4,097 vertices return 219.
+- `isolated_root_fast_path_requires_a_constant_on_all_readings` → [Emitter units](../toolchain/learn/graph_command/text_check.sh) — The isolated root is constant at 15 until changing the last byte. Emission remains possible after the shortcut is disabled.
+- `unsafe_scatter_or_readout_coefficients_are_refused` → [Emitter units](../toolchain/learn/graph_command/text_check.sh) — The emitter refuses a self weight of 3 and an oversized readout coefficient.
 
 ## `crates/kamotsu/src/commands/learn/mod.rs`
 
@@ -206,140 +208,140 @@ on generated text and a changed writeback.
 
 ## `crates/kamotsu/src/commands/learn/refine_search/native.rs`
 
-- `limit_applies_to_the_worst_observed_batch_average` → OPEN — Enforce the worst batch mean of 2.25 ns, accept an exact boundary and preserve integer precision near the u64 maximum.
-- `resource_limits_are_per_call_and_apply_only_to_the_candidate` → OPEN — Enforce candidate-only per-call allocation, requested byte and I/O limits while retaining totals and peak usage.
-- `individual_call_limit_includes_both_alternating_orders` → OPEN — Check both alternating orders, a worst call of 9 ns, malformed rows and a mismatched count.
+- `limit_applies_to_the_worst_observed_batch_average` → [Measurement units](../toolchain/learn/refine_command/lref_measure.mkt) — Refuse a limit of two for 2.25 ns, accept an exact two and reject a rounded-down limit near the largest 64-bit count.
+- `resource_limits_are_per_call_and_apply_only_to_the_candidate` → [Transition checks](../toolchain/learn/training/state_checks/transitions-check.sh) — Accept simultaneous per-call limits of 2 allocations, 20 memory bytes and 10 I/O bytes despite larger teacher values and candidate totals. Reject each tighter limit and a missing row.
+- `individual_call_limit_includes_both_alternating_orders` → [Measurement units](../toolchain/learn/refine_command/lref_measure.mkt) — Compare the four candidate calls in both orders, accept nine, refuse eight and detect a malformed header or row count.
 
 ## `crates/kamotsu/src/commands/learn/shape.rs`
 
-- `search_offsets_are_exact_through_the_interpreter` → OPEN — `big/exact.mkt` tests scalar endpoints. Round-trip nested Boolean, i128, usize and full u128 offsets through an interpreter call and reject lossy encodings.
-- `search_pool_checks_every_coordinate_and_rejects_floats` → OPEN — `big/checked_candidate_tests.mkt` rejects malformed pools. Verify the complete Boolean, i8 and u64 encoding matrix with signed offsets and float refusals.
-- `search_accepts_large_boxes_but_rejects_ineligible_parameters` → OPEN — Test the 256 versus 257 field cutoff, mutable and constrained inputs, empty signatures and mixed-width borrowed arguments together.
-- `nested_records_round_trip_through_emitted_source_and_interpreter` → OPEN — Round-trip the nested signed pair through renamed parameters, generated expressions, interpreter results and flattened output.
-- `rejects_non_cartesian_domains_and_mismatched_or_oversized_layouts` → OPEN — Check 16-input and eight-output limits, exact reference modes, by-value channel recognition and rejection of non-Cartesian signatures.
+- `search_offsets_are_exact_through_the_interpreter` → [Shape checks](../toolchain/learn/structured_command/shape_main.mkt) — Round-trip Boolean, i128, usize and five u128 values through the interpreter. Reject lossy numeric literals and out-of-range strings.
+- `search_pool_checks_every_coordinate_and_rejects_floats` → [Shape checks](../toolchain/learn/structured_command/shape_main.mkt) — Check all cells of four Boolean, i8 and u64 rows and reject ten malformed rows, including a fraction and an exponent string.
+- `search_accepts_large_boxes_but_rejects_ineligible_parameters` → [Layout replay](../toolchain/learn/structured_command/shape_check.sh) — All 256 `i64` coordinates span the full range. A 257th coordinate and ineligible signatures fail. Both endpoints of the three mixed arguments survive interpretation.
+- `nested_records_round_trip_through_emitted_source_and_interpreter` → [Layout replay](../toolchain/learn/structured_command/shape_check.sh) — Recompile the expression with renamed parameters, check guards, paths and typed literals, then recover the four original cells for both Boolean values and reject the scalar argument.
+- `rejects_non_cartesian_domains_and_mismatched_or_oversized_layouts` → [Shape checks](../toolchain/learn/structured_command/shape_main.mkt) — Exercise the 16-input and eight-output limits, distinguish value and reference channels and refuse mismatched or non-Cartesian signatures.
 
 ## `crates/kamotsu/src/commands/learn/structured/cases.rs`
 
-- `tree_fits_distinguish_subtree_labels_from_root_and_postorder_outputs` → OPEN — `writers/tree_input_tests.mkt` checks teacher rows. Distinguish 146 subtree labels from 40 roots and validate both postorder output layouts.
-- `fixed_and_owned_graph_outputs_count_only_live_vertices` → OPEN — Verify root and live-vertex coordinate counts, field order and the selected optimization for fixed and owned outputs.
-- `learned_output_counts_allow_skipped_and_repeated_rows` → OPEN — Recover feature zero and threshold five in both command reports, with empty outputs and totals of 32 graph and 48 tree rows.
-- `a_flat_match_cannot_hide_rows_assigned_to_the_wrong_input` → OPEN — Exchange lengths zero and one without changing flat bytes, then corrupt one predicted byte and require separate validation failures.
-- `tree_sequences_respect_decoded_lengths_step_limits_and_early_stops` → OPEN — Verify autoregressive tree reports for sequence, stream and predicate modes with 759, 1,859 and 58 rows and their exact empty counts.
-- `graph_stopping_rules_test_before_emitting_and_keep_full_positions` → OPEN — Check stopping before emission and compare the learned offset 257 with the supplied predicate across all 2,404 rows and input digests.
+- `tree_fits_distinguish_subtree_labels_from_root_and_postorder_outputs` → [Structured replay](../toolchain/learn/structured_command/cases_check.sh) — Check 146 training nodes and zero subtree error. Distinguish root totals from postorder scores and labels, then recompile the reserved and plain outputs.
+- `fixed_and_owned_graph_outputs_count_only_live_vertices` → [Structured replay](../toolchain/learn/structured_command/cases_check.sh) — Fit two hidden channels explicitly. Require 96 root coordinates or 522 live vertex coordinates, including the field order and the distinct scatter and compact variants.
+- `learned_output_counts_allow_skipped_and_repeated_rows` → [Structured replay](../toolchain/learn/structured_command/cases_check.sh) — Check the complete learned gate at threshold five. Require 32 graph and 48 tree rows, including empty outputs and exact lengths.
+- `a_flat_match_cannot_hide_rows_assigned_to_the_wrong_input` → [Structured replay](../toolchain/learn/structured_command/cases_check.sh) — Exchange lengths zero and one while preserving every flat prediction. Require separate refusals for the exchange and a changed value, then restore and replay.
+- `tree_sequences_respect_decoded_lengths_step_limits_and_early_stops` → [Structured replay](../toolchain/learn/structured_command/cases_check.sh) — Check the autoregressive decoder, exact lengths and all output and empty counts for sequence, stream and predicate. Replay both implementations.
+- `graph_stopping_rules_test_before_emitting_and_keep_full_positions` → [Structured replay](../toolchain/learn/structured_command/cases_check.sh) — Check pre-emission stopping and offset 257. The learned and supplied rules agree on the panel digest, 2,404 rows, three empty outputs and exact lengths.
 
 ## `crates/kamotsu/src/commands/learn/structured.rs`
 
-- `native_shortlist_includes_exact_wide_models_even_after_many_reducers` → OPEN — Keep ranks 21, 24, 27 and 30 alongside the first eight native candidates after 20 reducers.
-- `correct_roots_cannot_hide_errors_at_other_subtrees` → OPEN — Reject subtree error 3 and admit error 2 at the same exact root, retaining the rejection and accepted model in the trial history.
+- `native_shortlist_includes_exact_wide_models_even_after_many_reducers` → [Structured fitting](../toolchain/learn/structured_command/lstr_fit.mkt) — After 20 reducers, the native shortlist keeps the first eight candidates and ranks 21, 24, 27 and 30 in order.
+- `correct_roots_cannot_hide_errors_at_other_subtrees` → [Structured fitting](../toolchain/learn/structured_command/lstr_fit.mkt) — At the same exact root, subtree error 3 leaves an error-budget rejection in the history. The only accepted model has error 2.
 
 ## `crates/kamotsu/src/commands/learn/synthesis/fit.rs`
 
-- `fits_complete_transition_without_reading_a_body` → OPEN — Infer both mutable results and the return from four transitions, prove the emitted body and refuse a missing post-state.
-- `refuses_divergent_post_states_for_the_same_input` → OPEN — Reject an inferred update when the same u64 input 5 has two different next values, 6 and 7.
+- `fits_complete_transition_without_reading_a_body` → [Transition checks](../toolchain/learn/training/state_checks/transitions-check.sh) — Fit the recorded four observations, compare the emitted source, prove the return and both mutable outputs on all inputs, then remove row zero’s second writeback and require the fitter to refuse.
+- `refuses_divergent_post_states_for_the_same_input` → [Transition fit](../toolchain/learn/refine_command/lref_fit.mkt#L405) — Reject a `u64` expression mapping the same input 5 to both 6 and 7.
 
 ## `crates/kamotsu/src/commands/learn/synthesis/neighbors.rs`
 
-- `rejoin_preserves_preamble_and_shared_exit` → OPEN — Generate the joined exit once, retain the match preamble and verify exactly one test call and one key write.
-- `opposite_orders_are_neighbors_but_stale_opaque_inputs_are_rejected` → OPEN — Generate advance and defer neighbors in order, then reject either schedule if a helper receives an outdated value.
+- `rejoin_preserves_preamble_and_shared_exit` → [Neighbour checks](../toolchain/learn/refine_command/check.sh) — `units` checks the shared test, key write, both arm schedules, uniqueness, truncation, zero limit and malformed bodies. `neighbors` proves the first join against the original Core.
+- `opposite_orders_are_neighbors_but_stale_opaque_inputs_are_rejected` → [Neighbour checks](../toolchain/learn/refine_command/check.sh) — `neighbors` proves both `advance-test` and `defer-test` in that order, then rejects both when a write invalidates the opaque test input.
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/exits.rs`
 
-- `only_independent_snapshots_and_commits_can_cross_the_test` → OPEN — Check every exit rewrite with an independent limit and with a counter that changes before the decision.
+- `only_independent_snapshots_and_commits_can_cross_the_test` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Check every exit rewrite with an independent limit and with a counter that changes before the decision. For `exits`, the checker approved 595 of 992 proposals (`schedules`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/forks.rs`
 
-- `payload_reads_must_follow_the_last_possible_mutation` → OPEN — Compare split, joined and lifted payload reads with shared and mutating helpers, preserving the last write in each arm.
+- `payload_reads_must_follow_the_last_possible_mutation` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Compare split, joined and lifted payload reads with shared and mutating helpers, preserving the last write in each arm. For `forks`, the checker approved 210 of 243 proposals (`schedules`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/guards.rs`
 
-- `guards_precede_arm_work_even_when_fused` → OPEN — Verify all 33 guard variants, short-circuit order, reset before key assignment and the positions of both state reads.
-- `arm_guards_preserve_early_effects_and_reject_a_stale_test` → OPEN — Prove arm-local tests with an independent limit and reject stale counter guards while retaining valid alternatives.
-- `composed_search_leaves_room_for_all_the_payload_arms` → OPEN — Check that the proposal cap leaves room for every arm of a multi-field return payload.
-- `never_lift_effectful_match_input` → OPEN — Suppress guard lifting entirely when a mutable helper computes the match input.
+- `guards_precede_arm_work_even_when_fused` → [Guard checks](../toolchain/learn/refine_command/check.sh) — Parse all 33 guard variants before composition. Require one short-circuit guard, two reads of `s.full` per body and reset before the key assignment in every empty arm.
+- `arm_guards_preserve_early_effects_and_reject_a_stale_test` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Prove arm-local tests with an independent limit and reject stale counter guards while retaining valid alternatives. For `guards`, the checker approved 251 of 448 proposals (`schedules`, `guards`, `verdicts`).
+- `composed_search_leaves_room_for_all_the_payload_arms` → [Guard checks](../toolchain/learn/refine_command/check.sh) — The three-field payload gives 18 `payload-arm` variants and fewer than 3,488 proposals in the combined search.
+- `never_lift_effectful_match_input` → [Guard controls](../toolchain/learn/refine_command/check.sh#L65) — Change the match input to `fetch(&mut s)`, verify that the edit took effect and require zero guard joins and splits.
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/bridge.rs`
 
-- `either_arm_can_invalidate_a_moved_read` → OPEN — Check both cache and fill writes against paired reads and keep independent first-input captures admissible.
+- `either_arm_can_invalidate_a_moved_read` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Check both cache and fill writes against paired reads and keep independent first-input captures admissible. For `bridge`, the checker approved 863 of 1,284 proposals (`schedules`, `families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/guarded.rs`
 
-- `captures_must_preserve_live_fields_and_both_exits` → OPEN — Count valid guarded captures across both exits and reject stale counter and fill-field reads.
+- `captures_must_preserve_live_fields_and_both_exits` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Count valid guarded captures across both exits and reject stale counter and fill-field reads. For `guarded`, the checker approved 3,416 of 3,592 proposals (`schedules`, `families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/hinge.rs`
 
-- `a_saved_predicate_and_a_saved_return_field_can_go_stale_independently` → OPEN — Mutate the saved limit and returned tag independently to test which predicate and result captures become stale.
+- `a_saved_predicate_and_a_saved_return_field_can_go_stale_independently` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Mutate the saved limit and returned tag independently to test which predicate and result captures become stale. For `hinge`, the checker approved 3,508 of 3,628 proposals (`schedules`, `families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/inverted.rs`
 
-- `inverted_exits_require_current_reads_on_both_paths` → OPEN — Check inverted exits and recombined results on each path, including mixed valid and invalid window captures.
+- `inverted_exits_require_current_reads_on_both_paths` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Check inverted exits and recombined results on each path, including mixed valid and invalid window captures. For `inverted`, the checker approved 4,734 of 6,553 proposals (`schedules`, `families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/offset.rs`
 
-- `the_test_the_payload_and_the_write_have_separate_obligations` → OPEN — Preserve operand order in subtraction and separately invalidate the saved operand, limit and return tag.
+- `the_test_the_payload_and_the_write_have_separate_obligations` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Preserve operand order in subtraction and separately invalidate the saved operand, limit and return tag. For `offset`, the checker approved 3,606 of 4,308 proposals (`schedules`, `families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/paired.rs`
 
-- `moving_reads_across_an_arm_or_its_call_needs_full_state_proof` → OPEN — Admit only arm operands that remain current across both the match and the helper’s mutations.
+- `moving_reads_across_an_arm_or_its_call_needs_full_state_proof` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Admit only arm operands that remain current across both the match and the helper’s mutations. For `paired`, the checker approved 344 of 592 proposals (`families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/pivot.rs`
 
-- `saved_fields_and_operands_cross_different_writes` → OPEN — Exercise fill writes, cached-arm writes and later operand changes separately for saved tags and expressions.
+- `saved_fields_and_operands_cross_different_writes` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Exercise fill writes, cached-arm writes and later operand changes separately for saved tags and expressions. For `pivot`, the checker approved 2,533 of 2,989 proposals (`schedules`, `families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/separate.rs`
 
-- `separate_reads_still_observe_the_fill_and_the_final_write` → OPEN — Compare separate snapshots across the fill and final write, including an intermediate mutation of the captured field.
+- `separate_reads_still_observe_the_fill_and_the_final_write` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Compare separate snapshots across the fill and final write, including an intermediate mutation of the captured field. For `separate`, the checker approved 822 of 1,129 proposals (`schedules`, `families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/shared.rs`
 
-- `shared_producer_respects_arm_effects_and_commits` → OPEN — Keep the shared producer’s tuple current after a fill and after committing a value used by the return.
+- `shared_producer_respects_arm_effects_and_commits` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Keep the shared producer’s tuple current after a fill and after committing a value used by the return. For `shared`, the checker approved 3,580 of 3,936 proposals (`schedules`, `families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/splice.rs`
 
-- `early_operand_and_counter_have_independent_proof_obligations` → OPEN — Change the filled operand and the committed counter separately and reject the corresponding early captures.
+- `early_operand_and_counter_have_independent_proof_obligations` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Change the filled operand and the committed counter separately and reject the corresponding early captures. For `splice`, the checker approved 2,145 of 2,349 proposals (`schedules`, `families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/staged.rs`
 
-- `read_must_follow_the_last_effect_on_its_path` → OPEN — Refuse a read lifted past a fill, admit independent reads and reject a predicate that uses a stale limit.
+- `read_must_follow_the_last_effect_on_its_path` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Refuse a read lifted past a fill, admit independent reads and reject a predicate that uses a stale limit. For `staged`, the checker approved 2,133 of 4,542 proposals (`schedules`, `families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/stride.rs`
 
-- `arm_local_reads_must_observe_their_own_effects` → OPEN — Inspect generated code for delayed arm operands and reject reads that precede a write in their own branch.
+- `arm_local_reads_must_observe_their_own_effects` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Require `learn_arg0` to follow `if test(out)` in the empty arm and reject reads that precede a write in their own branch. For `stride`, the checker approved 488 of 704 proposals (`families`, `guards`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/weave.rs`
 
-- `independent_snapshots_preserve_order_and_reject_stale_values` → OPEN — Verify snapshot order and distinguish overwrites in the fill from overwrites at the final assignment.
+- `independent_snapshots_preserve_order_and_reject_stale_values` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Verify snapshot order and distinguish overwrites in the fill from overwrites at the final assignment. For `weave`, the checker approved 2,497 of 3,125 proposals (`schedules`, `families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/whole.rs`
 
-- `whole_captures_respect_branch_effects_and_the_final_store` → OPEN — Check whole-result capture counts and reject values made stale by either branch or the final store.
+- `whole_captures_respect_branch_effects_and_the_final_store` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Check whole-result capture counts and reject values made stale by either branch or the final store. For `whole`, the checker approved 558 of 808 proposals (`families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths.rs`
 
-- `captures_observe_each_arm_and_the_final_assignment` → OPEN — Verify operand and guard decisions, reject invalid paired captures and ensure early returns bypass the fill.
+- `captures_observe_each_arm_and_the_final_assignment` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Verify operand and guard decisions, reject invalid paired captures and ensure early returns bypass the fill. For `paths`, the checker approved 835 of 1,745 proposals (`schedules`, `families`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/payload.rs`
 
-- `payload_motion_must_preserve_the_value_after_the_write` → OPEN — Check each payload motion with a shared reader and reject all three stale variants with a mutating reader.
+- `payload_motion_must_preserve_the_value_after_the_write` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Check each payload motion with a shared reader and reject all three stale variants with a mutating reader. For `payload`, the checker approved 12 of 24 proposals (`schedules`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules.rs`
 
-- `read_and_write_motion_must_preserve_opaque_inputs_and_final_state` → OPEN — Admit match distribution and exit inversion, reject read hoisting and write sinking, and check the four proposals in order.
-- `staging_a_write_cannot_reuse_a_pre_call_value` → OPEN — Reject staging across a mutating call and suppress staging for unsupported replacement updates.
-- `composed_schedules_rejoin_and_preserve_borrowed_fields` → OPEN — Check bounded composition, borrowed fields, rejoined paths and the accepted and rejected variants after changing a dependency.
+- `read_and_write_motion_must_preserve_opaque_inputs_and_final_state` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Admit match distribution and exit inversion, reject read hoisting and write sinking, and check the four proposals in order. For `motion`, the checker approved 2 of 4 proposals (`schedules`, `verdicts`).
+- `staging_a_write_cannot_reuse_a_pre_call_value` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Reject staging across a mutating call and suppress staging for unsupported replacement updates. For `stage`, the checker approved 18 of 21 proposals (`schedules`, `verdicts`).
+- `composed_schedules_rejoin_and_preserve_borrowed_fields` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Check bounded composition, borrowed fields, rejoined paths and the accepted and rejected variants after changing a dependency. For `compose`, the checker approved 808 of 1,253 proposals (`schedules`, `verdicts`).
 
 ## `crates/kamotsu/src/commands/learn/synthesis/superopt.rs`
 
-- `independent_process_thresholds` → OPEN — Check both significance boundaries, 11 versus 12 wins at 95% and 13 versus 14 at 99%.
-- `expand_only_admitted_parents_and_bound_unique_work` → OPEN — Start with four proposals, expand only admitted parents 0 and 2 and stop after two further unique proposals.
+- `independent_process_thresholds` → [Significance tests](../toolchain/learn/refine_command/lref_search.mkt#L279) — Check 11 and 12 wins at 95% and 13 and 14 wins at 99%, on both sides of each threshold.
+- `expand_only_admitted_parents_and_bound_unique_work` → [Admitted parents](../toolchain/learn/refine_command/lref_search.mkt#L287) — Require no work before admission, four children of 0, two further proposals from 2 and 0, then no work past the budget of six.
 
 ## `crates/kamotsu/src/commands/learn/synthesis.rs`
 
-- `family_filter_preserves_proposal_order_and_requires_every_name` → OPEN — Filter families without reordering candidates or partially applying an invalid request and verify every requested name is present.
+- `family_filter_preserves_proposal_order_and_requires_every_name` → [Filter tests](../toolchain/learn/refine_command/lref_search.mkt) and [selector replay](../toolchain/learn/training/state_checks/check.sh) — Reject missing, overlapping and invalid selectors without partial results. Check every chosen index and require reversed ordinal labels to retain request order while both attempts stay in proposal order.
 
 ## `crates/kamotsu/src/commands/learn/warm_start/rewrite.rs`
 
-- `edits_only_the_selected_seed_and_reparses_all_strategies` → OPEN — Reparse all four seed strategies and verify the signature, unchanged loop suffix, projection and guard counts.
-- `recognizes_arithmetic_guards_and_implicit_returns` → OPEN — Recover the target and candidate from an arithmetic condition and a parenthesized implicit return.
-- `projects_only_onto_the_same_ordered_integer_type` → OPEN — Project only matching u64, u128, BigInt and BigUint inputs and suppress the projection for a mixed u32 input.
-- `preserves_uint_comparisons_and_word_reads` → OPEN — Preserve qualified and imported U256 comparison and limb reads, reparse each strategy and reject invalid calls and types.
-- `refuses_ambiguous_guards_bindings_and_early_exits` → OPEN — Reject shadowed bindings, borrowed targets, ambiguous candidate reads, noncandidate returns and early exits.
+- `edits_only_the_selected_seed_and_reparses_all_strategies` → [Loop rewrite tests](../toolchain/learn/warm_command/lwarm_loop_tests.mkt) — Reparse all four seed strategies and verify the signature, unchanged loop suffix, projection and guard counts.
+- `recognizes_arithmetic_guards_and_implicit_returns` → [Loop rewrite tests](../toolchain/learn/warm_command/lwarm_loop_tests.mkt) — Recover the target and candidate from an arithmetic condition and a parenthesized implicit return.
+- `projects_only_onto_the_same_ordered_integer_type` → [Loop rewrite tests](../toolchain/learn/warm_command/lwarm_loop_tests.mkt) — Project only matching u64, u128, BigInt and BigUint inputs and suppress the projection for a mixed u32 input.
+- `preserves_uint_comparisons_and_word_reads` → [Loop rewrite tests](../toolchain/learn/warm_command/lwarm_loop_tests.mkt) — Preserve qualified and imported U256 comparison and limb reads, reparse each strategy and reject invalid calls and types.
+- `refuses_ambiguous_guards_bindings_and_early_exits` → [Loop rewrite tests](../toolchain/learn/warm_command/lwarm_loop_tests.mkt) — Reject shadowed bindings, borrowed targets, ambiguous candidate reads, noncandidate returns and early exits.

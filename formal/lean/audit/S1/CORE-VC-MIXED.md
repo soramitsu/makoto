@@ -186,7 +186,7 @@ archived traces still refer to these identical private obligations.
 
 These are S0 audits of a specific scalar Core fragment. The handwritten
 decoder, generator and evaluator have no general equivalence theorem
-with production Core or Rust Ukehi. The proof does not include reference
+with production Core or Ukehi. The proof does not include reference
 arguments, non-Copy resources, arbitrary mutual recursion, exceptional
 unwinding, host effects or concurrent execution. The
 [nested loan results](nested_loan/BORROW-CERTIFICATES.md) use a separate

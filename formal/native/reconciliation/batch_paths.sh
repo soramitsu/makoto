@@ -97,11 +97,10 @@ if [[ $machine ]]; then
     exit 0
 fi
 
-# Build a program once with the self-hosted driver.
+# Build a program once.
 native() {
     if [[ ! ${!1:-} ]]; then
-        sh "$here/../toolchain.sh" --ordinary \
-            "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/$2" "$work/${2##*/}" >&2 || return 1
+        sh "$here/../toolchain.sh" --checker "$here/$2" "$work/${2##*/}" >&2 || return 1
         printf -v "$1" '%s' "$work/${2##*/}"
     fi
     export "${1?}"

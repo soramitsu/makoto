@@ -32,7 +32,7 @@ The backend accepts total, effect-free code using booleans, unsigned fixed-width
 
 ## Automatic lowering on Apple GPUs
 
-Makoto expands small fixed array initializers and copies up to eight elements directly. The [fixed loop pass](../crates/makoto-cgen/src/metal/fixed.rs) also recognizes unsigned counters with an immediately preceding literal start, a literal upper bound, and a single checked increment of one. It emits the exact iterations, including the last increment and final condition test. Eligible loops have at most eight iterations and at most 512 expanded body statements. Data-dependent loops, branches inside the loop, calls, early exits and extra cursor writes keep the ordinary loop path. No annotation is required. The optional unroll hint still applies to remaining loops.
+Makoto expands small fixed array initializers and copies up to eight elements directly. The [fixed loop pass](../toolchain/cgen/cg_metal.mkt) also recognizes unsigned counters with an immediately preceding literal start, a literal upper bound, and a single checked increment of one. It emits the exact iterations, including the last increment and final condition test. Eligible loops have at most eight iterations and at most 512 expanded body statements. Data-dependent loops, branches inside the loop, calls, early exits and extra cursor writes keep the ordinary loop path. No annotation is required. The optional unroll hint still applies to remaining loops.
 
 The pass also recognizes adjacent complementary shifts of the same unsigned 64-bit value joined by a bitwise OR. It uses two 32-bit words on Apple Silicon. A rotation by 32 swaps those words without shifting either word by its width. This transformation leaves the original shift results available to any other users.
 
@@ -314,7 +314,7 @@ Use `dependencies.inspect_sensitivity(path, entry)` to interpret the compiled pa
 
 Custom Metal callers sometimes pack a device function's results into several small records and reserve a destination for each one. Pass `--device-function --record-sink 2x7` to emit a writer for two records of seven unsigned 32-bit words. Both dimensions must be positive, with at most 64 words in total. This flag is opt-in. Include the same shape in profile generation and profile use. The writer participates in the source and variant digests. Python callers pass `record_sink="2x7"` to both `pgo.emit` and `pgo.apply`.
 
-The [record writer](../crates/makotoc/src/metal/records.rs) emits a literal offset for every store. The adapter owns packing, destination selection, capacity checks and synchronization. For example, a caller can use the following sink for a contiguous 14-word output span.
+The [record writer](../toolchain/cgen/cg_records.mkt) emits a literal offset for every store. The adapter owns packing, destination selection, capacity checks and synchronization. For example, a caller can use the following sink for a contiguous 14-word output span.
 
 ```metal
 struct Output {

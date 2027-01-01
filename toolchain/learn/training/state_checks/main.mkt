@@ -1,0 +1,154 @@
+// Read the public reports and the emitted package, independently of the
+// search. In particular, a valid proof cannot stand in for a timing run.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::nth;
+use cert_value::same;
+use cert_value::size;
+use cert_value::text_is;
+use ltrain_messages::matches;
+use ltrain_timings::array;
+use ltrain_timings::integer;
+use ltrain_timings::duration;
+use std::bytes::equal;
+use std::file_args::read_argument;
+
+fn flags(d: &Doc, list: usize, unroll: i64, inline: i64) -> bool uses alloc {
+    if list == NONE || kind(&d,list) != cert_value::ARRAY || unroll < 0 || inline < 0 { return false; }
+    let names = b"-std=c11 -O3 -fPIC -fwrapv -fno-strict-aliasing";
+    for i in 0usize..5 {
+        let word = cert_text::word(&names,i);
+        if !text_is(&d,nth(&d,list,i),&word) { return false; }
+    }
+    let mut j = 5usize;
+    for i in 0usize..2 {
+        let n = if i == 0 { unroll } else { inline };
+        if n == 0 { continue; }
+        let mut prefix: Vec<u8> = vec_new();
+        if i == 1 { cert_text::put(&mut prefix,b"-inline-threshold="); }
+        else { cert_text::put(&mut prefix,b"-unroll-threshold="); }
+        cert_text::number(&mut prefix,n as u64);
+        if !text_is(&d,nth(&d,list,j),b"-mllvm") || !text_is(&d,nth(&d,list,j+1),&prefix) { return false; }
+        j += 2;
+    }
+    size(&d,list) == j
+}
+
+fn latency(d: &Doc, root: usize, trials: usize, report: usize) -> bool uses alloc {
+    if !text_is(&d,find(&d,root,b"optimize"),b"latency") || integer(&d,root,b"pool_size") != 16
+        || !matches(&d,find(&d,root,b"axes"),b"[\"unroll-threshold\",\"inline-threshold\"]")
+        || !same(&d,find(&d,report,b"output_sources"),&d,find(&d,root,b"output_sources"))
+        || !array(&d,trials,6) || !matches(&d,at(&d,trials,b"0.settings"),b"[0,0]") { return false; }
+    for i in 0usize..6 {
+        let trial = nth(&d,trials,i);
+        let pair = find(&d,trial,b"settings");
+        let a = integer(&d,pair,b"0");
+        let b = integer(&d,pair,b"1");
+        if !array(&d,pair,2) || a < 0 || b < 0 { return false; }
+        for j in 0usize..i {
+            if same(&d,pair,&d,find(&d,nth(&d,trials,j),b"settings")) { return false; }
+        }
+        if integer(&d,trial,b"representative") != i as i64 { continue; }
+        let timing = find(&d,trial,b"native");
+        if duration(&d,find(&d,timing,b"teacher_ns")) == 0 || duration(&d,find(&d,timing,b"candidate_ns")) == 0
+            || !flags(&d,find(&d,timing,b"flags"),a,b) { return false; }
+    }
+    true
+}
+
+fn synthesis(d: &Doc, trials: usize, pos: usize, report: usize, source: &[u8], original: &[u8]) -> bool uses alloc {
+    let best = nth(&d,trials,pos);
+    if !cert_value::is_true(&d,find(&d,best,b"accepted")) || !same(&d,find(&d,best,b"report"),&d,report)
+        || !matches(&d,at(&d,report,b"equivalence.opaque_helpers"),b"[\"step::update\"]") { return false; }
+    let at_preview = std::bytes::find(&original,b"pub fn preview",0);
+    if at_preview == original.len() || !std::bytes::starts_with(&source,&original[0..at_preview])
+        || equal(&source,&original) || std::bytes::find(&source,b"update(",at_preview) == source.len()
+        || std::bytes::find(&source,b"exact(",at_preview) != source.len() { return false; }
+    let mut chosen = cert_value::text(&d,find(&d,best,b"body"));
+    cert_text::byte(&mut chosen,10);
+    if !std::bytes::ends_with(&source,&chosen) { return false; }
+    for i in 0usize..size(&d,trials) {
+        let trial = nth(&d,trials,i);
+        let ok = find(&d,trial,b"accepted");
+        if ok == NONE || kind(&d,ok) != cert_value::BOOL { return false; }
+        if !cert_value::is_true(&d,ok) { continue; }
+        let timing = find(&d,trial,b"native");
+        let claim = find(&d,trial,b"report");
+        let body = cert_value::text(&d,find(&d,trial,b"body"));
+        if !flags(&d,find(&d,timing,b"flags"),0,0) || !text_is(&d,find(&d,timing,b"clock"),b"thread-cpu")
+            || !text_is(&d,find(&d,timing,b"measurement"),b"external-abi")
+            || !text_is(&d,at(&d,claim,b"equivalence.method"),b"core-state-semantic-v1")
+            || !same(&d,at(&d,claim,b"equivalence.candidate_digest"),&d,find(&d,trial,b"candidate_digest"))
+            || !same(&d,find(&d,claim,b"output_sources"),&d,find(&d,trial,b"output_sources"))
+            || integer(&d,claim,b"proof.assumptions") != 0 || !std::bytes::starts_with(&body,b"{") { return false; }
+    }
+    true
+}
+
+fn check() -> Option<bool> uses alloc,env,fs,io {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"admission") { return Some(state_admission::check()); }
+    let info = read_argument(2,16777216)?;
+    if equal(&mode,b"refused") { return Some(ltrain_messages::refused(&info,b"K0603",b"")); }
+    let saved = read_argument(3,134217728)?;
+    let mut d = cert_value::new();
+    let mut problem: Vec<u8> = vec_new();
+    let report = cert_json::any(&info,&mut d,&mut problem);
+    let root = cert_json::any(&saved,&mut d,&mut problem);
+    if equal(&mode,b"repair") || equal(&mode,b"measured") || equal(&mode,b"mutable") {
+        if report == NONE || root == NONE { return None; }
+        return state_refine::check(&mut d,root,report,&mode,&info);
+    }
+    if report == NONE || root == NONE || !text_is(&d,find(&d,report,b"schema"),b"makoto.learn.v1")
+        || !text_is(&d,find(&d,report,b"item"),b"step::exact") || !text_is(&d,find(&d,report,b"as"),b"step::preview")
+        || !text_is(&d,at(&d,report,b"equivalence.method"),b"core-state-semantic-v1")
+        || !text_is(&d,at(&d,report,b"equivalence.domain"),b"all") || integer(&d,report,b"proof.obligations") <= 0
+        || integer(&d,report,b"proof.assumptions") != 0 || !text_is(&d,find(&d,root,b"selection"),b"native") { return None; }
+    let params = at(&d,report,b"equivalence.mutable_parameters");
+    let trials = find(&d,root,b"attempts");
+    if equal(&mode,b"joint") {
+        let source = read_argument(4,1048576)?;
+        let start = std::bytes::find(&source,b"pub fn preview",0);
+        let rejected = read_argument(5,1048576)?;
+        return Some(matches(&d,params,b"[0,1]") && start < source.len()
+            && std::bytes::find(&source,b"exact(",start) == source.len()
+            && std::bytes::find(&source,b"a = ",start) < source.len() && std::bytes::find(&source,b"b = ",start) < source.len()
+            && ltrain_messages::refused(&rejected,b"K0603",b"no synthesized body proved equivalent"));
+    }
+    if !matches(&d,params,b"[0]") { return None; }
+    // The report retains the requested labels and ordinals, while the
+    // attempts must keep proposal order even for a reversed filter.
+    if equal(&mode,b"selectors") {
+        return Some(matches(&d,find(&d,root,b"schedule_families"),b"[\"invert-exit@0\",\"nested-continuation@0\"]")
+            && trials != NONE && size(&d,trials) == 2
+            && text_is(&d,find(&d,nth(&d,trials,0),b"family"),b"nested-continuation")
+            && text_is(&d,find(&d,nth(&d,trials,1),b"family"),b"invert-exit"));
+    }
+    if equal(&mode,b"focused") {
+        if !matches(&d,find(&d,root,b"schedule_families"),b"[\"invert-exit\"]")
+            || trials == NONE || size(&d,trials) == 0 { return None; }
+        for i in 0usize..size(&d,trials) {
+            if !text_is(&d,find(&d,nth(&d,trials,i),b"family"),b"invert-exit") { return None; }
+        }
+        return Some(true);
+    }
+    let is_search = equal(&mode,b"synthesis");
+    let rows = if is_search { 2i64 } else { 3 };
+    let ties = if equal(&mode,b"timed") { 0i64 } else { 1 };
+    let winner = state_panels::selected(&d,root,rows,ties)?;
+    if is_search {
+        let source = read_argument(4,1048576)?;
+        let original = read_argument(5,1048576)?;
+        return Some(synthesis(&d,trials,winner,report,&source,&original));
+    }
+    Some((equal(&mode,b"timed") || equal(&mode,b"tied")) && latency(&d,root,trials,report))
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    if check() == Some(true) { return 0; }
+    eprint_bytes(b"invalid state proof or native selection\n");
+    1
+}

@@ -14,13 +14,12 @@ yields 255.
 
 ## Learn and inspect the result
 
-From the repository root, use the [native build prerequisites](../../README.md#build-from-source)
-and run the following commands.
+Run from the repository root with Clang available.
+Use `kamotsu` and `makotoc` from the same [Makoto 0.2 installation](../../README.md#build-from-source).
+For a [local build](../../docs/learn.md#try-an-example), put its `bin` directory first on `PATH`.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --release --locked -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
+tools=$(command -v kamotsu) && tools=${tools%/*}
 out="$(mktemp -d)"
 "$tools/kamotsu" --package examples/learn-fold learn \
   --item tree::score --as tree::preview --architecture fold \
@@ -47,7 +46,7 @@ independently checks the full sum on deeper trees.
 The private recursive helper starts with `u64::MAX` and decrements that
 counter on each child call. The compiler checks termination and the
 arithmetic at each call. Training depth imposes no inference cutoff.
-The [native compiler](../../crates/makoto-cgen/src/fold_stack.rs) translates
+The [native compiler](../../toolchain/cgen/cg_fold.mkt) translates
 the self-calls of both the teacher and the learned rule into jumps.
 Before descending to a child it saves the resume point and the values
 still needed when that child returns. The input remains borrowed. The
@@ -62,28 +61,31 @@ JSON nesting and subtree observation limits.
 
 ## Benchmark the interpreter
 
-Use the fitted package from the commands above to measure both functions.
+The Rust test `benchmark_tree_inference` timed both functions on the fitted
+package from the commands above. Its assertions about them are now a case
+of the interpreter check, which takes no times.
+If `target/toolchain/makoto-seed` is missing,
+[bootstrap the seed](../../toolchain/README.md#start-without-rust) first.
 
 ```sh
-MAKOTO_TREE_PACKAGE="$out/fold" cargo test --release --locked \
-  -p makoto-interp --lib benchmark_tree_inference -- --ignored --nocapture
+sh toolchain/check-tools.sh target/toolchain/makoto-seed interp
 ```
 
-The [interpreter](../../crates/makoto-interp/NOTES.md) borrows each
-subtree and saves the pending scalar values and return position on the
-heap. An eligible direct child call reuses the current interpreter frame.
-The default step budget still applies. Explicit `with_limits` settings
-count logical calls including child folds. The interpreter still checks
-decreasing measures and contracts.
+The [interpreter](../../toolchain/interp/int_exec.mkt) borrows each
+subtree and saves the pending values and return position in heap frames.
+For [eligible direct folds](../../toolchain/interp/int_body.mkt), it skips
+the default call-depth check on recursive calls. An explicit depth limit
+still counts child calls. The step budget, decreasing measures and contract
+checks still apply.
 
-The [benchmark](../../crates/makoto-interp/src/exec/fold/tests.rs) runs
-the statement engine directly on a worker with a 128 KiB stack. It checks
-the deepest leaf on chains of 64, 2,048 and 262,144 levels and times five
-runs after one warm-up. The timings include validation and contract checks.
+An [interpreter case](../../toolchain/interp/cases/folds.txt) checks the
+deepest leaf on chains of 64, 2,048 and 262,144 levels, each in two equal
+runs. The earlier Rust benchmark also timed five runs on a worker with a
+128 KiB stack.
 The teacher and learned helper have different internal postconditions.
-Use `makoto_interp::TreeInput` to own a deep argument in Rust so its
-destruction is iterative too. Cloning an entire nested `Value` can still
-consume stack space proportional to its depth.
+The [interpreter heap](../../toolchain/interp/int_heap.mkt) releases nested
+values iteratively, so dropping a deep tree also uses constant call stack
+space.
 
 ## Benchmark unseen shapes
 

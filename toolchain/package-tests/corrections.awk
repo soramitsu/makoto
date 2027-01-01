@@ -37,8 +37,23 @@ lapsed != "" {
 /^  error E03(34|30) at src\/writer.mkt:/ { next }
 
 # proof-closed: the rest of the reason is the text of a Rust library, with the
-# column of the field. crates/kamotsu/tests/native_proofs.rs asserts the words
-# before the colon.
+# column of the field. The Rust test native_proofs.rs, which this part replaces,
+# asserted the words before the colon.
 /"invalid native evidence: / { sub(/invalid native evidence: [^"]* \[K0207\]/, "invalid native evidence [K0207]") }
+
+# gate-release: 48cecfbf has a limit for evidence of the native profiles only,
+# and reads an object of any size under the Lean profile. Later revisions have
+# one for both (crates/kamotsu/src/verify.rs), and the test
+# oversized_lean_evidence_is_refused_before_replay asserts these words.
+/^# / { large = $0 == "# evidence beyond the limit of the profile" }
+large && /^  error O0804: evidence file `.*` has digest sha256:[0-9a-f]*, not its name$/ {
+    sub(/O0804/, "O0803")
+    sub(/ has digest .*$/, " exceeds the profile limit of 134217728 bytes")
+}
+
+# service-env: std::env has had ten examples since Snapshot::value, and four
+# in 48cecfbf. The test snapshot_examples_run_natively_without_skipping_owned_values
+# asks for all ten.
+/^# env::@example1 to 4 pass$/ { sub(/4/, "10") }
 
 { print }

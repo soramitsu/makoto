@@ -1,0 +1,91 @@
+; A newly visible syntax handle must be the returned word and carry
+; both the requested tag and the first field.
+(def ZacCover (-> CxView JwIndex JzAddr KzNode Prop)
+  (fn view CxView idx JwIndex addr JzAddr node KzNode
+    (Pi k MsWord x MsWord y MsWord F RwAddr b BiI H RwAddr c BiI w MsWord
+      (-> (node k x y F b H c w)
+          (Pi a MsWord (-> (KzSeen view H a)
+            (Or (KzSeen view F a)
+                (And (McWordEq a w)
+                     (And (McWordEq (XzTag idx addr H a) k)
+                          (McWordEq (XzFun idx addr H a) x))))))))))
+
+(thm ZacOnly
+  (Pi view CxView idx JwIndex addr JzAddr node KzNode
+    (-> (ZacCover view idx addr node) (ZabOnly view idx addr node)))
+  (fn view CxView idx JwIndex addr JzAddr node KzNode cover (ZacCover view idx addr node)
+      k MsWord x MsWord y MsWord F RwAddr b BiI H RwAddr c BiI w MsWord
+      call (node k x y F b H c w) a MsWord seen (KzSeen view H a)
+    (let old (KzSeen view F a)
+    (let tag (McWordEq (XzTag idx addr H a) k)
+    (let field (McWordEq (XzFun idx addr H a) x)
+      (cover k x y F b H c w call a seen (Or old tag)
+        (inl old tag)
+        (fn fresh (And (McWordEq a w) (And tag field))
+          (inr old tag (left tag field (right (McWordEq a w) (And tag field) fresh))))))))))
+
+(def ZacPreserve (-> ZabMap MsState MsState Prop)
+  (fn quote ZabMap S MsState T MsState
+    (Pi a MsWord (-> (ZabSeen S a) (BiSame (quote S a) (quote T a))))))
+
+; For a new variable the first field is its serial. No local tag
+; assumption is needed on the request to establish this alternative.
+(thm ZacNew
+  (Pi view CxView hi JzSafe quote ZabMap word RwAddr idx JwIndex addr JzAddr node KzNode
+      k MsWord x MsWord y MsWord F RwAddr b BiI H RwAddr c BiI w MsWord
+    (-> (ZaVar view hi (fn X RwAddr (quote (view X))) word idx addr)
+        (ZacCover view idx addr node) (hi H) (node k x y F b H c w)
+        (ZacPreserve quote (view F) (view H))
+        (ZabOrigin quote (view F) (view H) w (idx x))))
+  (fn view CxView hi JzSafe quote ZabMap word RwAddr idx JwIndex addr JzAddr node KzNode
+      k MsWord x MsWord y MsWord F RwAddr b BiI H RwAddr c BiI w MsWord
+      vars (ZaVar view hi (fn X RwAddr (quote (view X))) word idx addr)
+      cover (ZacCover view idx addr node) reached (hi H) call (node k x y F b H c w)
+      keep (ZacPreserve quote (view F) (view H))
+      a MsWord r BiI seen (KzSeen view H a) local (BiSame (BiV r) (quote (view H) a))
+    (let name (BiSame (BiV r) (quote (view F) a))
+    (let old (And (KzSeen view F a) name)
+    (let issued (And (BiEq r (idx x)) (McWordEq a w))
+    (let tag (XzTag idx addr H a)
+    (let first (XzFun idx addr H a)
+    (let fields (And (McWordEq tag k) (McWordEq first x))
+      (cover k x y F b H c w call a seen (Or old issued)
+        (fn prior (KzSeen view F a)
+          (inl old issued
+            (pair (KzSeen view F a) name prior
+              (BiRev (quote (view F) a) (quote (view H) a) (keep a prior) (BiSame (BiV r)) local))))
+        (fn fresh (And (McWordEq a w) fields)
+          (fresh (Or old issued)
+            (fn result (McWordEq a w) row fields
+              (let field (right (McWordEq tag k) (McWordEq first x) row)
+              (let serial (right (McWordEq tag (word Pk3)) (BiEq (idx first) r)
+                    (vars H a r reached seen local))
+                (inr old issued
+                  (pair (BiEq r (idx x)) (McWordEq a w)
+                    (field (fn u MsWord (BiEq r (idx u))) (BiSym (idx first) r serial))
+                    result))))))))))))))))
+
+; A nonlocal constructor cannot account for a newly seen variable.
+(thm ZacOld
+  (Pi view CxView hi JzSafe quote ZabMap word RwAddr idx JwIndex addr JzAddr node KzNode
+      k MsWord x MsWord y MsWord F RwAddr b BiI H RwAddr c BiI w MsWord
+    (-> (ZaVar view hi (fn X RwAddr (quote (view X))) word idx addr)
+        (ZacCover view idx addr node) (hi H) (node k x y F b H c w)
+        (ZacPreserve quote (view F) (view H)) (Not (McWordEq (word Pk3) k))
+        (ZabPast quote (view F) (view H))))
+  (fn view CxView hi JzSafe quote ZabMap word RwAddr idx JwIndex addr JzAddr node KzNode
+      k MsWord x MsWord y MsWord F RwAddr b BiI H RwAddr c BiI w MsWord
+      vars (ZaVar view hi (fn X RwAddr (quote (view X))) word idx addr)
+      cover (ZacCover view idx addr node) reached (hi H) call (node k x y F b H c w)
+      keep (ZacPreserve quote (view F) (view H)) different (Not (McWordEq (word Pk3) k))
+      a MsWord r BiI seen (KzSeen view H a) local (BiSame (BiV r) (quote (view H) a))
+    (let name (BiSame (BiV r) (quote (view F) a))
+    (let old (And (KzSeen view F a) name)
+      (ZacOnly view idx addr node cover k x y F b H c w call a seen old
+        (fn prior (KzSeen view F a)
+          (pair (KzSeen view F a) name prior
+            (BiRev (quote (view F) a) (quote (view H) a) (keep a prior) (BiSame (BiV r)) local)))
+        (fn fresh (McWordEq (XzTag idx addr H a) k)
+          (let tag (left (McWordEq (XzTag idx addr H a) (word Pk3))
+                (BiEq (idx (XzFun idx addr H a)) r) (vars H a r reached seen local))
+            (different (tag (fn v MsWord (McWordEq v k)) fresh) old))))))))

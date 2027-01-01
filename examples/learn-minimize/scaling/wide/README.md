@@ -26,7 +26,7 @@ the continuous optimum. Only the scorer receives that optimum.
 
 ## Why the searches missed
 
-The [new rules](../../../../crates/makoto-learn/src/minimize/block.rs)
+The [new rules](../../../../toolchain/learn/early.mkt)
 apply above 512 movable coordinates. They use measured responses,
 without instance IDs, objective names, budgets or extra objective calls.
 See the [exact thresholds and formulas](../../../../docs/learn-minimize.md#how-the-search-works).
@@ -104,7 +104,7 @@ are 975 and 981. The 640D misses are 513, 601, 646, 651, 719, 739,
 
 ## Wall time at short budgets
 
-The [visited-point index](../../../../crates/makoto-learn/src/minimize.rs)
+The [visited-point index](../../../../toolchain/learn/history.mkt)
 stores observation indices in a vector of buckets, checking the full
 input on a key match. The solver now fills the probe tables and new
 centers in coordinate order. It retains the existing shuffled order
@@ -197,7 +197,7 @@ old=review
 ./study.sh wide --replay "$old"
 ```
 
-The [archived diff](previous.patch) records the changes from Review.
+The archived diff[^source-wide-previous] records the changes from Review.
 The SHA-256 hashes of the measured sources are listed below.
 
 | File | Previous | Current |
@@ -229,9 +229,13 @@ done
 ```
 
 For the [42 delayed starts](delayed.txt), use the pilot policy with
-the [slowdown check](unconditional.patch) disabled.
+the slowdown check[^source-wide-unconditional] disabled.
 
 ```sh
 ./paired.sh --previous "$old" --current wide-unconditional --workers 3 --dimensions 640 --functions 16 --scaled --instances $(cat wide/delayed.txt) --out "$work/unconditional.csv"
 ./study.sh wide "$work" --pilot "$work/unconditional.csv"
 ```
+
+[^source-wide-previous]: `git show 955093ddf:examples/learn-minimize/scaling/wide/previous.patch`
+
+[^source-wide-unconditional]: `git show 955093ddf:examples/learn-minimize/scaling/wide/unconditional.patch`

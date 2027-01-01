@@ -34,6 +34,8 @@ planned() {
     flat "$log/asked.out" > plan
     must grep -q '^\.recipe\.id "cc-.*/3"$' plan
     recipe=$(sed -n 's,^\.recipe\.id "\(.*\)/3"$,\1,p' plan)
+    # One host has one recipe with a provider.
+    must test "$recipe" = "${provider:=$recipe}"
     release_class=$(sed -n 's/^\.approvals\[\([0-9]*\)\]\.commands\[[0-9]*\] "build --release"$/\1/p' plan)
     must test -n "$release_class"
     if grep "^\\.approvals\\[$release_class\\]\\.approval_digest \"" plan; then

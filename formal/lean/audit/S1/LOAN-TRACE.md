@@ -97,7 +97,7 @@ dependency checks. Set `packet` to the extracted
 `qualification-sail-20261221` directory and `artifacts` to the
 `s1` subdirectory of the dispatch qualification. The first invocation
 checks the pinned report, re-creates the proof sources and compares
-both saved VM outputs with Rust offline. The second invocation checks
+both saved VM outputs with the saved ones of the interpreter offline. The second invocation checks
 the complete import closure and reruns the VMs.
 
 ```sh

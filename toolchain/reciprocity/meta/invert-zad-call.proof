@@ -1,0 +1,47 @@
+; Each recursive synth call checks the depth addition at its own
+; call site. Transfer the answer including heap and remaining budget.
+(def ZadDown (-> BiI JzCall MsWord BiI JzFlow)
+  (fn max BiI infer JzCall t MsWord depth BiI F RwAddr b BiI H RwAddr c BiI w MsWord
+    (CxOk (CxAdd max depth Pk1 (fn j BiI (JzSend (infer t j)))) F b (CxExit H c w))))
+
+(thm ZadCall
+  (-> BiInj BiSep
+    (Pi max BiI infer JzCall t MsWord depth BiI F RwAddr b BiI H RwAddr c BiI w MsWord
+      (-> (ZadDown max infer t depth F b H c w)
+          (infer t (BiS depth) F b H c w))))
+  (fn inj BiInj sep BiSep max BiI infer JzCall t MsWord depth BiI
+      F RwAddr b BiI H RwAddr c BiI w MsWord run (ZadDown max infer t depth F b H c w)
+    (let step (infer t (BiS depth))
+      (SzNext inj sep max depth (fn j BiI (JzSend (infer t j))) F b (CxExit H c w) run
+        (step F b H c w)
+        (fn U RwAddr m BiI v MsWord got (step F b U m v) exit (CxExit H c w U m v)
+          (exit (step F b) got))))))
+
+; Project just the LAM continuation of the PI or LAM dispatch. A PI
+; takes a different branch after inferring the body.
+(def ZadGate (-> RwAddr MsWord JzFlow JzFlow)
+  (fn word RwAddr k MsWord step JzFlow F RwAddr b BiI H RwAddr c BiI w MsWord
+    (let pi (McWordEq k (word Pk8))
+    (let lam (McWordEq k (word Pk9))
+      (CxOk (CxIf (Or pi lam) (CxIf pi CxNone (JzSend step)) CxNone) F b (CxExit H c w))))))
+
+(thm ZadGateOk
+  (Pi word RwAddr k MsWord step JzFlow F RwAddr b BiI H RwAddr c BiI w MsWord
+    (-> (ZadGate word k step F b H c w)
+        (And (McWordEq k (word Pk9)) (step F b H c w))))
+  (fn word RwAddr k MsWord step JzFlow F RwAddr b BiI H RwAddr c BiI w MsWord
+      run (ZadGate word k step F b H c w)
+    (let pi (McWordEq k (word Pk8))
+    (let lam (McWordEq k (word Pk9))
+    (let ok (CxExit H c w)
+    (let body (CxIf pi CxNone (JzSend step))
+    (let done (step F b H c w)
+    (let goal (And lam done)
+      (CxProceed (Or pi lam) body F b ok run goal
+        (fn tag (Or pi lam) after (CxOk body F b ok)
+          (CxBypass pi (JzSend step) F b ok after goal
+            (fn other (Not pi) success (CxOk (JzSend step) F b ok)
+              (pair lam done (tag lam (fn p pi ((other p) lam)) (fn q lam q))
+                (success done
+                  (fn G RwAddr n BiI v MsWord go (step F b G n v) exit (ok G n v)
+                    (exit (step F b) go))))))))))))))))

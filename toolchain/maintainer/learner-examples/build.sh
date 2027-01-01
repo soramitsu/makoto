@@ -10,12 +10,12 @@ case $mode in compile|check) ;; *) exit 2 ;; esac
 case ${4:-examples} in
     examples)
         change=compiler.patch tests=test.sh
-        original=83a68682a94be3cbffea97ca3dc644bdbf34e865f47e669d3966d92ee145a8b5
-        checked=bfcdac50b66a24383e596775664971e9e37869a0ccfcec8e323d5fb664be53b6 ;;
+        original=c1ecc2a835172ebc9e22dfd77b5d2985ef3e43eb9b3b0a6965017181d4eaf498
+        checked=cf3653d697b57632fc6d68c685972d6b0975f1846fb61cbb9ad0639cbd3ba4a4 ;;
     constants)
         change=constants.patch tests=constants-test.sh
-        original=a0e455c5ee1d363f88b7b9c2725089cfad65fa003321283326c3e03f037d7884
-        checked=1d69e270b34f24fa53825015f81e8666d97b51b8e85f3867c283fcdae27168ee ;;
+        original=163361c010281d9f196e153facffadbf280c1934a2ec2e2b3f1a24ab0e869a61
+        checked=f268dc2e54db5d9b8be1c6ca325c876869e130029c2b45108b569104a83bdcbc ;;
     *) exit 2 ;;
 esac
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
@@ -35,7 +35,7 @@ verify() {
         exit 1
     fi
 }
-baseline=297a8a21704a8e1591d2d9aa111ac4c23e1fd89e791e334254cb50c2cac3c2d2
+baseline=f7fcde7f4415fe5498481613738fd631eade7eddc333dc7034c7cda6dd42eb0e
 frame > "$out/input"
 verify input "$baseline"
 grep -Fxq "input $baseline" "$host/seed.qualification"

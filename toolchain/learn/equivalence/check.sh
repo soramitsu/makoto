@@ -1,10 +1,12 @@
 #!/bin/sh
 # kernel_rejects_a_changed_writeback_after_generation
-# Usage: sh check.sh MAKOTO_SEED MAKOTOC
+# Usage: sh check.sh MAKOTO_SEED MAKOTOC [COMPARISON_ENGINE]
+# Supply the engine from compare_command/build.sh to reuse a build.
 set -eu
-test "$#" = 2 || exit 2
+test "$#" = 2 || test "$#" = 3 || exit 2
 seed=$1
 front=$2
+engine=${3:-}
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/makoto-lean-writeback.XXXXXXXX")
@@ -12,7 +14,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 lean=${ELAN_HOME:-$HOME/.elan}/toolchains/leanprover--lean4---v4.30.0/bin/lean
-unset LEAN_PATH
+unset LEAN_PATH LEAN_SYSROOT
 "$lean" --version > "$tmp/version"
 grep -Fq 'Lean (version 4.30.0,' "$tmp/version"
 
@@ -23,6 +25,11 @@ set --
 if [ "${SANITIZE:-0}" = 1 ]; then set -- -fsanitize=address,undefined -fno-sanitize-recover=all; fi
 "${CC:-cc}" -std=c11 -O2 -fwrapv -fno-strict-aliasing -Werror=return-type \
     -Werror=incompatible-pointer-types "$@" "$tmp/emit.c" -o "$tmp/emit"
+sh "$root/toolchain/build-tool.sh" "$seed" "$here/writeback.mkt" "$tmp/alter" --std 'bytes fs file_args' --
+if [ -z "$engine" ]; then
+    sh "$here/../compare_command/build.sh" "$seed" "$tmp/production"
+    engine=$tmp/production/engine
+fi
 mkdir "$tmp/std" "$tmp/check"
 cp "$root/std/intrinsics.spec.mkt" "$tmp/std/"
 generate() {
@@ -33,31 +40,33 @@ kernel() {
     (cd "$tmp/check" && "$lean" -j1 -Ddebug.skipKernelTC=false -DwarningAsError=true Comparison.lean)
 }
 file=$tmp/check/Comparison.lean
+accept() {
+    cp "$1" "$file"
+    kernel > "$tmp/good" || { cat "$tmp/good" >&2; exit 1; }
+    grep -Eq "^'MakotoProof.equivalent' depends on axioms: \[(propext|Classical.choice|Quot.sound)(, (propext|Classical.choice|Quot.sound))*\]$" "$tmp/good" ||
+        { cat "$tmp/good" >&2; exit 1; }
+}
 for name in guard nested; do
     cp -R "$here/$name" "$tmp/$name"
     generate "$tmp/$name" > "$tmp/$name.lean"
-    cp "$tmp/$name.lean" "$file"
-    kernel > "$tmp/good" || { cat "$tmp/good" >&2; exit 1; }
-    grep -Fq "'MakotoProof.equivalent' depends on axioms:" "$tmp/good"
-    if grep -q sorryAx "$tmp/good"; then exit 1; fi
+    accept "$tmp/$name.lean"
+    "$engine" lean "$tmp/core" main::exact main::preview "$tmp/production-$name.lean" > "$tmp/answer"
+    accept "$tmp/production-$name.lean"
 done
 
-# Bypass generation. Keep L, the returned counter and the call count intact.
-awk '
-    /^def R \(h : Helpers\)/ { right++ }
-    $0 == "  some (tick, v2, v1)" {
-        if (right) { changed++; $0 = "  some (tick, v2, v1 + 1)" }
-        else { left++ }
-    }
-    { print }
-    END { if (left != 1 || right != 1 || changed != 1) exit 1 }
-' "$tmp/guard.lean" > "$file"
-if kernel > "$tmp/bad" 2>&1; then
-    echo 'Lean accepted the changed mutable writeback' >&2
-    exit 1
-fi
-grep -Eq 'omega|unsolved goals' "$tmp/bad" || { cat "$tmp/bad" >&2; exit 1; }
+# Change one final writeback in each guard comparison after generation.
+# Syntax or elaboration errors cannot stand in for a failed proof.
+reject_writeback() {
+    "$tmp/alter" "$1" > "$file"
+    if kernel > "$tmp/bad" 2>&1; then
+        echo 'Lean accepted the changed mutable writeback' >&2
+        exit 1
+    fi
+    grep -Eq 'omega could not prove the goal|unsolved goals' "$tmp/bad" || { cat "$tmp/bad" >&2; exit 1; }
+}
+reject_writeback "$tmp/guard.lean"
 grep -Fq 's + 1 = s' "$tmp/bad" || { cat "$tmp/bad" >&2; exit 1; }
+reject_writeback "$tmp/production-guard.lean"
 
 # Helper bodies are opaque. Two different checked implementations must
 # yield the same statement, even though they write different bytes.

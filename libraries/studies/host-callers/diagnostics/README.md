@@ -90,8 +90,11 @@ UndefinedBehaviorSanitizer. Some client programs call OpenSSL, which
 [comparisons.tsv](comparisons.tsv) lists the exports of each program, the
 SHA-256 of its cases and the exact number of calls per function. A run fails
 if any result differs, a contract is false, the cases changed or a call is
-missing. Packages that the client and peer share have the same bytes, so one
-export is enough for a program that lists both.
+missing. It first builds [contract_control](contract_control.mkt) with the
+same tools and requires it to stop at its false contract. Packages that the
+client and peer share have the same bytes, so one export is enough for a
+program that lists both. `sh "$diag/compare-test.sh"` tests these refusals
+without a compiler.
 
 Expected values come from one of three places. None of them uses the library
 under test.
@@ -129,7 +132,10 @@ run. The table says `calls` without `with contracts checked` for them. Set
 `CHECKED=1` to keep the contracts.
 
 The programs [examples](examples.mkt) and [peer_examples](peer_examples.mkt)
-run the tests and examples of all linked packages. The compiled test mode
+run the tests of all linked packages, without network access where the system
+can deny it. For each example they check that the contract admits or forbids
+the stated outcome. They do not call the function. [check.sh](check.sh) does
+that for the client and peer. The compiled test mode
 omits examples that pass a fixed array through a reference.
 [array_examples](array_examples.mkt) and [peer_array_examples](peer_array_examples.mkt)
 call those functions directly, and the table pins the number omitted.
@@ -162,11 +168,12 @@ to check on its first line. A Python script of the same name or
   that the contract admits or forbids the stated outcome. It does not call
   the function. The scripts pin the numbers of both.
 * For the client and peer, [check.sh](check.sh) also runs the examples of
-  every module listed by a driver in the [case runner](../../cases.mkt).
-  It checks the number of examples against the linked sources and compares
+  every linked module except `getrandom` in the [case runner](../../cases.mkt).
+  The interpreter has no random bytes of the system. The run
+  checks the number of examples against the linked sources and compares
   each stated result and final arguments with those returned by the call.
-  Repeat this after each change of an export, because the driver scripts
-  do not start it.
+  Repeat this after each change of an export, because neither `compare.sh`
+  nor the driver scripts start it.
 * A private function is reached through an accessor that a file in
   [access](access) adds after its module. The original text stays as it is.
 * The compiler cannot turn some examples into a check, for example one
@@ -227,31 +234,10 @@ sh "$diag/driver.sh" "$work/iroha/iroha" "$TREE" "$work/queries" queries
 "$work/queries-tests"
 ```
 
-`TREE` is the `sha256:` source tree of the export. The script links a
-driver with the modules of the package that it reaches and compiles both
-with `makoto-checked`.
-
-* Every contract of the linked modules becomes a check in the program.
-  A false one stops it with status 101. The runners first run the program
-  with a false contract and require that stop.
-* NAME`-tests` runs every original test and example of the linked
-  modules.
-* A private function is reached through an accessor that a file in
-  [access](access) adds after its module. The original text stays as it is.
-* The compiler cannot turn some examples into a check, for example one
-  that compares two results of an opaque type. The accessor file of such
-  a module lists each of these examples and calls the function in a test
-  of its own. The build stops when this list differs from the compiler's.
-  For an example with `!=` the call compares the results only. It does
-  not show that the contract rules out the refused value.
-* `makoto-checked` stops a contract that recurses deeper than 1024. The
-  lookup and directory drivers go deeper, for example through every byte of
-  a frame, and name the limit in a `Depth` line. It applies to the driver
-  only. The original tests and examples keep the default. The runners start a
-  driver with the largest stack that the system allows.
-* A single program can hold several drivers. Name them all after PROGRAM
-  and pass it to each runner. It refuses another source lock or an unknown
-  name.
+`TREE` is the `sha256:` source tree of the export. The rules of the
+[linked drivers](#linked-drivers) apply. The lookup and directory drivers
+also name a `Depth`, because their contracts recurse through every byte of
+a frame.
 
 ## Configuration regression checks
 
@@ -367,7 +353,8 @@ sh "$study/keyed.sh" lookup "$work/iroha"
 
 Both drivers call the original linked functions. The inputs include the
 decisions and directories of the Rust resolver. Add a program that `driver.sh`
-built earlier for the same export to skip that build.
+built earlier for the same export, with the source lock that `keyed.sh` prints
+as its `SOURCE_TREE`, to skip that build.
 
 * The [directory probe](schema.mkt) checked 97 cases. The 15 successes
   matched the complete directory and every untouched suffix byte. Refusals
@@ -1182,7 +1169,8 @@ duplicate and a change to byte 193. Set `SANITIZE=1` for address and
 undefined behavior checks.
 
 The [stream study](blake3.sh) runs that command on the package of a client or
-peer export and checks the SHA-256 of the bundled vectors.
+peer export made with `--original` and checks the SHA-256 of the bundled
+vectors.
 
 ```sh
 sh "$study/blake3.sh" "$work/iroha" --seed "$BIN/makoto-seed"
@@ -1195,11 +1183,10 @@ sh "$study/blake3.sh" "$work/iroha" --controls target/makoto/bin/kamotsu "$work/
 `reference.txt`. Both must match the bundled bytes exactly. `--steps` runs the
 same comparison in the [reference interpreter](blake3_steps.mkt), where every
 contract check has to be decided, and prints the steps and the checks held.
-`--controls` needs an export made with `--original` and the
-[proof tools](../../proofs.sh). It measures a Makoto 0.2 program that only
-imports the module and applies the [edits](controls/blake3.tsv). The runtime
-check does not establish the source proofs. `sh blake3-test.sh` tests the
-refusals.
+`--controls` needs the [proof tools](../../proofs.sh). It measures a Makoto 0.2
+program that only imports the module and applies the
+[edits](controls/blake3.tsv). The runtime check does not establish the source
+proofs. `sh blake3-test.sh` tests the refusals.
 
 The [streaming consumer](blake3_runtime.mkt) matches 48 digest prefixes
 and 480 extended outputs for unkeyed streams and key derivation with

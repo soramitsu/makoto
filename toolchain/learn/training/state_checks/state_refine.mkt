@@ -1,0 +1,92 @@
+// Check the policy, selected body and measurements as distinct objects.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::nth;
+use cert_value::same;
+use cert_value::size;
+use cert_value::text_is;
+use ltrain_timings::array;
+use ltrain_timings::integer;
+use ltrain_timings::duration;
+use std::bytes::equal;
+
+fn samples(d: &Doc, timing: usize) -> bool {
+    let calls = find(&d,timing,b"individual_calls");
+    let times = find(&d,calls,b"candidate_ns");
+    if integer(&d,calls,b"passes") != 4 || !array(&d,times,4) { return false; }
+    let mut slowest = 0i64;
+    for i in 0usize..4 {
+        let pass = nth(&d,times,i);
+        if !array(&d,pass,4) { return false; }
+        for j in 0usize..4 {
+            let sample = nth(&d,pass,j);
+            if kind(&d,sample) != cert_value::INTEGER || cert_value::value(&d,sample) < 0 { return false; }
+            let ns = cert_value::value(&d,sample);
+            if ns > slowest { slowest = ns; }
+        }
+    }
+    slowest == integer(&d,calls,b"candidate_max_ns") && slowest <= 1000000000
+}
+
+fn measured(d: &Doc, root: usize, timing: usize) -> bool uses alloc {
+    let digest = find(&d,root,b"inputs_digest");
+    let average = duration(&d,find(&d,timing,b"candidate_ns"));
+    digest != NONE && kind(&d,digest) == cert_value::STRING
+        && integer(&d,timing,b"rows") == 4 && integer(&d,timing,b"max_ns") == 100000000
+        && integer(&d,root,b"ceilings.memory_bytes") == 0
+        && integer(&d,timing,b"resources.candidate.max_per_call.allocation_calls") == 0
+        && integer(&d,timing,b"resources.candidate.requested_bytes") == 0
+        && integer(&d,timing,b"resources.teacher.requested_bytes") == 0
+        && integer(&d,timing,b"resources.candidate.fwrite_bytes") == 0
+        && integer(&d,timing,b"resources.teacher.fwrite_bytes") == 0
+        && average > 0 && duration(&d,find(&d,timing,b"max_candidate_ns")) >= average
+        && array(&d,find(&d,timing,b"paired_batch_ns"),16) && samples(&d,timing)
+}
+
+pub fn check(d: &mut Doc, root: usize, report: usize, mode: &[u8], info: &[u8]) -> Option<bool> uses alloc,env,fs,io {
+    let mutable = equal(&mode,b"mutable");
+    let timed = equal(&mode,b"measured");
+    let item = find(&d,report,b"item");
+    let target = find(&d,report,b"as");
+    if !text_is(&d,find(&d,report,b"schema"),b"makoto.learn.v1") || integer(&d,report,b"proof.assumptions") != 0
+        || integer(&d,report,b"proof.obligations") <= 0 || std::bytes::find(&info,b"candidate_ns",0) != info.len() { return None; }
+    if mutable {
+        if !text_is(&d,item,b"step::clear") || !text_is(&d,target,b"step::preserve")
+            || integer(&d,report,b"refinement.state_predicates.0.parameter") != 0 { return None; }
+    } else if !text_is(&d,item,b"lookup::original") || !text_is(&d,target,b"lookup::indexed") { return None; }
+    let trials = find(&d,root,b"attempts");
+    let index = if timed { 0i64 } else { integer(&d,root,b"selected_attempt") };
+    if trials == NONE || kind(&d,trials) != cert_value::ARRAY || index < 0 || index as usize >= size(&d,trials) { return None; }
+    let chosen = nth(&d,trials,index as usize);
+    let claim = find(&d,report,b"refinement");
+    if claim == NONE || !same(&d,claim,&d,find(&d,chosen,b"refinement")) { return None; }
+    if timed { return Some(measured(&d,root,find(&d,chosen,b"native"))); }
+    if !same(&d,find(&d,chosen,b"output_sources"),&d,find(&d,report,b"output_sources"))
+        || !cert_value::is_true(&d,find(&d,chosen,b"accepted")) { return None; }
+    let best = duration(&d,find(&d,chosen,b"score"));
+    let mut write = false;
+    let mut rejected = false;
+    for i in 0usize..size(&d,trials) {
+        let trial = nth(&d,trials,i);
+        let ok = find(&d,trial,b"accepted");
+        if ok == NONE || kind(&d,ok) != cert_value::BOOL { return None; }
+        if !cert_value::is_true(&d,ok) { rejected = true; continue; }
+        if text_is(&d,find(&d,trial,b"family"),b"replace-write") { write = true; }
+        if mutable && duration(&d,find(&d,trial,b"score")) < best { return None; }
+    }
+    if mutable { return Some(write && best > 0 && integer(&d,chosen,b"native.rows") == 3); }
+    let original = std::file_args::read_argument(4,16777216)?;
+    let mut why: Vec<u8> = vec_new();
+    let direct = cert_json::any(&original,&mut d,&mut why);
+    if direct == NONE || integer(&d,direct,b"proof.assumptions") != 0
+        || !same(&d,claim,&d,find(&d,direct,b"refinement")) || !rejected
+        || same(&d,find(&d,root,b"input_sources"),&d,find(&d,report,b"output_sources"))
+        || !text_is(&d,find(&d,chosen,b"family"),b"replace-result") { return None; }
+    let pin = cert_value::text(&d,at(&d,direct,b"refinement.policy_digest"));
+    if pin.len() != 64 { return None; }
+    print_bytes(&pin);
+    Some(true)
+}

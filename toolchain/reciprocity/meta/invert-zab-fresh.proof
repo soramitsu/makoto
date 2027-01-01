@@ -1,0 +1,66 @@
+; A successful issuance can preserve old handles or expose the issued
+; handle. The latter must carry exactly the new serial.
+(def ZabUnused (-> ZabMap MsState BiI Prop)
+  (fn quote ZabMap S MsState n BiI
+    (Pi a MsWord (-> (ZabSeen S a) (BiSame (BiV n) (quote S a)) False))))
+(def ZabOrigin (-> ZabMap MsState MsState MsWord BiI Prop)
+  (fn quote ZabMap S MsState T MsState v MsWord n BiI
+    (Pi t MsWord r BiI
+      (-> (ZabSeen T t) (BiSame (BiV r) (quote T t))
+          (Or (And (ZabSeen S t) (BiSame (BiV r) (quote S t)))
+              (And (BiEq r n) (McWordEq t v)))))))
+(def ZabBound (-> ZabMap MsState BiI Prop)
+  (fn quote ZabMap S MsState counter BiI
+    (Pi t MsWord r BiI (-> (ZabSeen S t) (BiSame (BiV r) (quote S t)) (BiLe r counter)))))
+
+; Mixed origins would give a pre-existing local with the unused serial.
+(thm ZabFresh
+  (Pi quote ZabMap S MsState T MsState v MsWord n BiI
+    (-> (ZabUnique quote S) (ZabUnused quote S n) (ZabOrigin quote S T v n)
+        (ZabUnique quote T)))
+  (fn quote ZabMap S MsState T MsState v MsWord n BiI
+      unique (ZabUnique quote S) unused (ZabUnused quote S n) origin (ZabOrigin quote S T v n)
+      a MsWord t MsWord r BiI seenA (ZabSeen T a) seenT (ZabSeen T t)
+      atA (BiSame (BiV r) (quote T a)) atT (BiSame (BiV r) (quote T t))
+    (let goal (McWordEq t a)
+    (let old (fn u MsWord (And (ZabSeen S u) (BiSame (BiV r) (quote S u))))
+    (let issued (fn u MsWord (And (BiEq r n) (McWordEq u v)))
+    (let clash (fn u MsWord prior (old u) eq (BiEq r n)
+          (prior False (fn seen (ZabSeen S u) local (BiSame (BiV r) (quote S u))
+            (unused u seen (eq (fn i BiI (BiSame (BiV i) (quote S u))) local)))))
+    (let other (origin t r seenT atT)
+      (origin a r seenA atA goal
+        (fn first (old a)
+          (other goal
+            (fn second (old t)
+              (first goal (fn sa (ZabSeen S a) va (BiSame (BiV r) (quote S a))
+                (second goal (fn st (ZabSeen S t) vt (BiSame (BiV r) (quote S t))
+                  (unique a t r sa st va vt))))))
+            (fn current (issued t)
+              (clash a first (left (BiEq r n) (McWordEq t v) current) goal))))
+        (fn current (issued a)
+          (current goal (fn eq (BiEq r n) same (McWordEq a v)
+            (other goal
+              (fn prior (old t) (clash t prior eq goal))
+              (fn latest (issued t)
+                (McBack a v same (McWordEq t) (right (BiEq r n) (McWordEq t v) latest)))))))))))))))
+
+(thm ZabNext
+  (-> BiInj BiSep
+    (Pi quote ZabMap S MsState counter BiI
+      (-> (BiNat counter) (ZabBound quote S counter) (ZabUnused quote S (BiS counter)))))
+  (fn inj BiInj sep BiSep quote ZabMap S MsState counter BiI
+      nat (BiNat counter) bound (ZabBound quote S counter)
+      t MsWord seen (ZabSeen S t) local (BiSame (BiV (BiS counter)) (quote S t))
+    (BiStrict inj sep counter nat (bound t (BiS counter) seen local))))
+
+(thm ZabIssue
+  (-> BiInj BiSep
+    (Pi quote ZabMap S MsState T MsState v MsWord counter BiI
+      (-> (ZabUnique quote S) (BiNat counter) (ZabBound quote S counter)
+          (ZabOrigin quote S T v (BiS counter)) (ZabUnique quote T))))
+  (fn inj BiInj sep BiSep quote ZabMap S MsState T MsState v MsWord counter BiI
+      unique (ZabUnique quote S) nat (BiNat counter) bound (ZabBound quote S counter)
+      origin (ZabOrigin quote S T v (BiS counter))
+    (ZabFresh quote S T v (BiS counter) unique
+      (ZabNext inj sep quote S counter nat bound) origin)))

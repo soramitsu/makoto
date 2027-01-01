@@ -94,9 +94,9 @@ bounded() {
     return "$bounded_status"
 }
 
-# produce PACKAGE builds a checker below $stage with the Windows producer
-# KAMOTSU. The bootstrap snapshot of the self-hosted driver needs a POSIX
-# system. The private copy also holds the package that this one names.
+# produce PACKAGE OUTPUT builds a checker below $stage with KAMOTSU, which
+# also proves its obligations. The private copy also holds the package that
+# this one names.
 produce() {
     case $1 in
         bundle_reader|bundle_zip) library=libraries/flate2 ;;
@@ -114,7 +114,9 @@ produce() {
     mv -f "$stage/formal/native/windows/$1/target/debug/$1$exe" "$2" || exit 1
 }
 # Set checker to the executable of one package below formal/native/windows.
-# MAKOTO_<PACKAGE> selects a prebuilt one, as in the package tests.
+# MAKOTO_<PACKAGE> selects a prebuilt one, as in the package tests. KAMOTSU
+# builds the others. On a POSIX system without it the self-hosted driver
+# does, and its obligations stay unchecked. That driver does not run on Windows.
 locate() {
     eval "checker=\${bin_$1:-}"
     if [ -n "$checker" ]; then return 0; fi
@@ -126,7 +128,7 @@ locate() {
         checker=$tools/$1$exe
         if [ ! -x "$checker" ]; then
             stage=$(mktemp -d "$tools/.build.XXXXXXXX") || exit 1
-            if $windows; then
+            if $windows || [ -n "${KAMOTSU:-}" ]; then
                 produce "$1" "$checker"
                 rm -rf "$stage"
             else

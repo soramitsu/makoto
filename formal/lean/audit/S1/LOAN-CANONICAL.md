@@ -134,8 +134,8 @@ cmp "$work/check/executions.jsonl" "$s/canonical/executions.jsonl"
 
 For fresh production use the same frozen compiler and observer as
 [the first counter](LOAN-MACHINE.md). Both executable digests are
-checked before use. The Rust probe builds against locked offline
-dependencies.
+checked before use. The program that runs the interpreter is built from
+the Makoto sources of this checkout.
 
 ```sh
 bash "$x/loan_recognize.sh" --canonical --produce "$work/production" \

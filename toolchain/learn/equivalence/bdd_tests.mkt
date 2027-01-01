@@ -61,6 +61,64 @@ fn exhausted_node_budget_never_creates_an_answer() uses alloc {
     assert bdd::variable(&mut b,0,0) == Some(2usize);
 }
 
+// Each pair creates one disjunction and five distinct memo entries.
+// The four absorption identities reuse nodes, so the memo fills first.
+fn fill_applications(b: &mut Bdd) -> usize uses alloc {
+    let mut count = 0usize;
+    for j in 1usize..400 {
+        let y = id(bdd::variable(&mut b,j,0));
+        for i in 0usize..j {
+            let x = id(bdd::variable(&mut b,i,0));
+            let either = match bdd::bor(&mut b,x,y) {
+                Some(n) => n,
+                None => { return count; },
+            };
+            count += 1;
+            for k in 0usize..4 {
+                let one = if k%2 == 0 { x } else { y };
+                let answer = if k < 2 { bdd::band(&mut b,one,either) }
+                             else { bdd::bor(&mut b,one,either) };
+                if answer == None { return count; }
+                let expected = if k < 2 { one } else { either };
+                assert answer == Some(expected);
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn exhausted_application_budget_preserves_cached_answers() uses alloc {
+    let mut b = bdd::new();
+    let count = fill_applications(&mut b);
+    assert count == 262144;
+    let made = bdd::nodes(&b);
+    assert made < bdd::MAX_NODES;
+    let either = id(bdd::bor(&mut b,2,3));
+    assert bdd::band(&mut b,either,2) == Some(2usize);
+    assert bdd::nodes(&b) == made;
+}
+
+#[test]
+fn node_identity_keeps_both_children_slot_and_bit_across_resizes() uses alloc {
+    let mut b = bdd::new();
+    let x = id(bdd::variable(&mut b,0,0));
+    let y = id(bdd::variable(&mut b,0,1));
+    // Read the same keys backwards after rehashing the table.
+    for pass in 0usize..2 {
+        for i in 1usize..600 {
+            let slot = if pass == 0 { i } else { 600-i };
+            let first = 4 + (slot-1)*4;
+            assert bdd::node(&mut b,slot,2,bdd::ZERO,x) == Some(first);
+            assert bdd::node(&mut b,slot,2,x,bdd::ZERO) == Some(first+1);
+            assert bdd::node(&mut b,slot,2,bdd::ZERO,y) == Some(first+2);
+            assert bdd::node(&mut b,slot,3,bdd::ZERO,x) == Some(first+3);
+        }
+        assert bdd::nodes(&b) == 2+599*4;
+    }
+}
+
 #[test]
 fn entry_witness_rejects_improvements_depending_on_an_opaque_answer() uses alloc {
     let mut b = bdd::new();

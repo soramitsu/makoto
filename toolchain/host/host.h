@@ -27,7 +27,8 @@
 
 extern char **environ;
 
-static int tool_path(char *out, m_slice path) { return path_copy(out, path, path.len); }
+// An empty path names nothing, as every system call says.
+static int tool_path(char *out, m_slice path) { return path.len ? path_copy(out, path, path.len) : -ENOENT; }
 
 // Request fields end in NUL. Return NULL after the last one.
 static const char *tool_field(m_slice request, uint64_t *at) {

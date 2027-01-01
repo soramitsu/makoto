@@ -1,9 +1,11 @@
 #!/bin/sh
 # Compare `kamotsu learn` for the modules of a package with recorded runs.
 #   command_check.sh [--learn PROGRAM] KAMOTSU [NAME ...]
-# PROGRAM is learn-exact of package_build.sh. It gets the fits and evaluations,
-# and KAMOTSU only the commands that it does not have. Runs that are answered
-# before the exact path is chosen are then left out.
+# KAMOTSU is a complete program with `learn --minimize`, which needs the program
+# learn-minimize beside its other parts. PROGRAM is learn-exact of
+# package_build.sh. It gets the fits and evaluations, and KAMOTSU only the
+# commands that it does not have. Runs that are answered before the exact path
+# is chosen are then left out.
 # NAME is a file of recorded/ without its ending. The runs of a case follow
 # each other in one package, which starts without a proof store:
 #   first     the smallest cases, for a quick check
@@ -15,8 +17,12 @@
 # Status, standard output, standard error and the names, modes and bytes of
 # every written file are compared. The numbers of searches, of reused entries
 # and of bytes of the proof store are not, since they describe the store and
-# not the answer. `prove` reports obligations as they finish, so its lines are
-# compared in sorted order. Nothing may stay in the directory for temporary files.
+# not the answer. `prove` reports acceptances as they finish, so only those
+# status lines are sorted. The build and the replay base in the affine
+# recording are bound to the selected toolchain below. Evidence is stored for
+# one build. With --learn there are two, and `prove` searches again, so its
+# words about cached evidence are then left out. Nothing may stay in the
+# directory for temporary files.
 #
 # The answers are those of the Rust program of 24 December 2026, with one
 # exception. It gave a table that it could not read to another learner, which
@@ -43,8 +49,11 @@ mkdir "$tmp/home" "$tmp/scratch" "$tmp/stores"
 set -f
 
 # The counts of the proof store, each by its place, and the directory of the case.
+again=
+if [ -n "$learn" ]; then again=', cached evidence'; fi
 masked() {
     sed -e "s|$at|@HERE@|g" \
+        -e "s/\(accepted [^ ]* (portfolio\)$again; axioms: /\1; axioms: /" \
         -e 's/\(native witnesses for [^:]*: \)[0-9]* searches, \([0-9]* replays\), [0-9]* cache hits/\1- searches, \2, - cache hits/' \
         -e '/"kind":"witness-cache"/s/"bytes_read":[0-9]*/"bytes_read":-/' \
         -e '/"kind":"witness-cache"/s/"bytes_written":[0-9]*/"bytes_written":-/' \
@@ -62,6 +71,19 @@ total=0
 failed=0
 left=0
 wrong() { failed=$((failed+1)); echo "FAIL $case run $number: $*"; }
+
+# Both the human and JSON forms can report concurrently finished obligations
+# in a different order. Preserve every other line, including its position.
+order_acceptances() {
+    accepted='^ *Saniwa  accepted |^[{]"component":"Saniwa","kind":"status","message":"accepted '
+    grep -E "$accepted" "$1" > "$tmp/accepted" || [ "$?" = 1 ]
+    if [ -s "$tmp/accepted" ]; then
+        sort "$tmp/accepted" > "$tmp/sorted"
+        awk -v pattern="$accepted" 'NR==FNR { lines[NR]=$0; next }
+            $0 ~ pattern { $0=lines[++i] } { print }' "$tmp/sorted" "$1" > "$tmp/ordered"
+        mv "$tmp/ordered" "$1"
+    fi
+}
 
 one() { # the directory of a recorded run
     run=$1
@@ -82,8 +104,8 @@ one() { # the directory of a recorded run
     for name in out err; do
         masked "$tmp/$name" > "$tmp/$name.have"
         masked "$run/std$name" > "$tmp/$name.want"
-        if [ "${1:-}" = prove ]; then
-            for side in want have; do sort "$tmp/$name.$side" > "$tmp/line"; cp "$tmp/line" "$tmp/$name.$side"; done
+        if [ "${1:-}" = prove ] || [ "$*" = '--message-format json prove' ]; then
+            for side in want have; do order_acceptances "$tmp/$name.$side"; done
         fi
         if ! cmp -s "$tmp/$name.want" "$tmp/$name.have"; then
             wrong "std$name differs"
@@ -116,9 +138,35 @@ one() { # the directory of a recorded run
     if [ -n "$remains" ]; then wrong "temporary files remain: $remains"; (cd "$TMPDIR" && set +f && rm -rf ./*); fi
 }
 
+# The affine case proves the published package and compares its lock. Check
+# the archived base against the original answer before changing the kernel
+# identity. Keep the definition digest, ordered goals and prelude fixed.
+base_digest() {
+    record=$(sed "s/$archived_build/$1/" "$here/recorded/affine-base.json")
+    if command -v sha256sum >/dev/null; then
+        printf 'makoto.base.v1\000%s' "$record" | sha256sum
+    else
+        printf 'makoto.base.v1\000%s' "$record" | shasum -a 256
+    fi | cut -c1-64
+}
+affine_recording() {
+    archived_build=sha256:228d0f59d92afe1b171791bcbbeba5afa182d17915185871257eec8ddcebe732
+    archived_base=sha256:b98bf880feb6c3ae48e2fa0ea3fce3a5cefa1a28caf9238092e8bd2012393225
+    [ "sha256:$(base_digest "$archived_build")" = "$archived_base" ] ||
+        { echo 'affine proof fixture does not reproduce the recorded replay base' >&2; exit 1; }
+    version=$("$program" --version)
+    build=$(printf '%s\n' "$version" | sed -n 's/^kamotsu .*build \(sha256:[0-9a-f]\{64\}\))$/\1/p')
+    [ "${#build}" = 71 ] || { echo "unknown build in $version" >&2; exit 1; }
+    base=sha256:$(base_digest "$build")
+    [ "${#base}" = 71 ]
+    sed -e "s/$archived_build/$build/g" -e "s/$archived_base/$base/g" "$here/recorded/large.txt" > "$tmp/large.txt"
+}
+
 for group do
     mkdir "$tmp/$group"
-    awk -v to="$tmp/$group" -f "$here/recorded.awk" "$here/recorded/$group.txt"
+    recording=$here/recorded/$group.txt
+    if [ "$group" = large ]; then affine_recording; recording=$tmp/large.txt; fi
+    awk -v to="$tmp/$group" -f "$here/recorded.awk" "$recording"
     while IFS= read -r case <&3; do
         at=$tmp/$group/$case
         XDG_CACHE_HOME=$tmp/stores/$group-$case

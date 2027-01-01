@@ -109,12 +109,49 @@ fn only_links_to_files_inside_are_followed_and_keep_their_names() uses alloc,env
 fn frozen(build: &[u8], name: &[u8], digest: &mut Vec<u8>) -> Vec<u8> uses alloc,env,fs {
     let mut list = diag::diagnostics();
     let mut path: Vec<u8> = vec_new();
-    let own = ln_toolchain::freeze(&build,&name,&mut path,&mut list);
+    let mut known: Vec<u8> = vec_new();
+    let own = ln_toolchain::freeze(&build,&name,&mut path,&mut known,&mut list);
     cert_text::reset(&mut digest,&own);
     if diag::count(&list) == 0 { return path; }
     let mut problem: Vec<u8> = vec_new();
     diag::put_code(&mut problem,&list,0);
     problem
+}
+
+// Whether the end of a run notices other bytes in one program.
+fn noticed(t: &ln_toolchain::Toolchain, path: &[u8], data: &[u8]) -> bool uses alloc,env,fs,time {
+    let folder = rc_base::parent(&path);
+    let name = copy(&path[folder.len()+1..path.len()]);
+    write(&folder,&name,b"other");
+    let problem = ln_toolchain::contents(&t,true);
+    write(&folder,&name,&data);
+    let after = ln_toolchain::contents(&t,true);
+    is(&problem,b"W0011 a compiled tool changed after it was authenticated") && after.len() == 0
+}
+
+// The contents of the three programs are read again at the end of a run. The
+// installation itself is measured in prove/lean-check.sh.
+#[test]
+fn a_program_with_other_bytes_shows_at_the_end() uses alloc,env,fs,time {
+    let root = place();
+    let mut digest: Vec<u8> = vec_new();
+    let mut t = ln_toolchain::missing();
+    write(&root,b"build/bin/replay",b"first");
+    write(&root,b"build/bin/frontend",b"second");
+    write(&root,b"build/bin/export",b"third");
+    let a = frozen(&root,b"replay",&mut digest);
+    let b = frozen(&root,b"frontend",&mut digest);
+    let c = frozen(&root,b"export",&mut digest);
+    cert_text::put(&mut t.replay,&a);
+    cert_text::put(&mut t.frontend,&b);
+    cert_text::put(&mut t.exporter,&c);
+    let same = ln_toolchain::contents(&t,true);
+    assert same.len() == 0;
+    let first = noticed(&t,&a,b"first");
+    let second = noticed(&t,&b,b"second");
+    let third = noticed(&t,&c,b"third");
+    assert first && second && third;
+    ln_process::remove(&root);
 }
 
 #[test]
@@ -166,4 +203,115 @@ fn a_frozen_program_is_a_regular_file_with_every_byte() uses alloc,env,fs {
     let alias = frozen(&root,b"alias",&mut digest);
     assert is(&alias,b"W0009");
     ln_process::remove(&root);
+}
+
+fn stamped(root: &[u8]) -> Vec<u8> uses alloc,fs {
+    let mut problem: Vec<u8> = vec_new();
+    let digest = ln_toolchain::stamp(&root,b"lib",&mut problem);
+    if problem.len() > 0 { return problem; }
+    digest
+}
+
+// prove/lean-check.sh writes into a file, which only its time shows.
+#[test]
+fn a_stamp_shows_every_change_of_a_file() uses alloc,env,fs {
+    let root = place();
+    write(&root,b"lib/one",b"first");
+    write(&root,b"lib/inner/two",b"second");
+    let mut last = stamped(&root);
+    assert last.len() == 71;
+    let same = stamped(&root);
+    assert is(&same,&last);
+    // Reading a file is no change, and neither is a file elsewhere.
+    let one = below(&root,b"lib/one");
+    assert holds(&one,b"first");
+    write(&root,b"bin/three",b"third");
+    let read = stamped(&root);
+    assert is(&read,&last);
+    for step in 0usize..6 {
+        if step == 0 { write(&root,b"lib/one",b"first"); }
+        if step == 1 { write(&root,b"lib/one",b"First"); }
+        if step == 2 { write(&root,b"lib/one",b"longer than before"); }
+        if step == 3 { write(&root,b"lib/inner/four",b""); }
+        if step == 4 { let from = below(&root,b"lib/inner/four"); let to = below(&root,b"lib/inner/five"); assert host_calls::sys_rename(&from,&to,true) == 0; }
+        if step == 5 { let gone = below(&root,b"lib/inner/five"); assert os_unlink(&gone,gone.len()) == 0; }
+        let now = stamped(&root);
+        assert now.len() == 71 && !is(&now,&last);
+        cert_text::reset(&mut last,&now);
+    }
+    link(&root,b"../../outside",b"lib/away");
+    write(&root,b"outside",b"");
+    let away = stamped(&root);
+    assert away.len() > 5 && away[0] == 87;
+    ln_process::remove(&root);
+}
+
+// The code of the refusal, or `handed`.
+fn taken(record: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let carried = src_object::empty();
+    let mut list = diag::diagnostics();
+    let t = ln_toolchain::handed(&carried,&record,&mut list);
+    if t.good { return copy(b"handed"); }
+    let mut problem: Vec<u8> = vec_new();
+    if diag::count(&list) == 1 { diag::put_code(&mut problem,&list,0); }
+    problem
+}
+
+fn recorded(root: &[u8], digest: &[u8], more: &[u8]) -> Vec<u8> uses alloc {
+    let mut d = cert_value::new();
+    let n = cert_value::table(&mut d);
+    for i in 0usize..9 {
+        let name = cert_text::word(b"exporter files frontend kernel producer programs replay root support",i);
+        if i == 7 { cert_value::put_text(&mut d,n,&name,&root); } else { cert_value::put_text(&mut d,n,&name,&digest); }
+    }
+    if more.len() > 0 { cert_value::put_text(&mut d,n,&more,&digest); }
+    cert_value::canonical(&d,n)
+}
+
+// Without the record of a parent there is no toolchain, and a record alone
+// makes none: the one here names a root that is not the installation.
+#[test]
+fn a_base_is_withdrawn_by_its_digest_alone() uses alloc,env,fs {
+    let root = place();
+    let folder = below(&root,b"receipts");
+    let none = ln_base::withdraw(&folder,b"sha256:aa");
+    assert none == 0;
+    write(&folder,b"40/one",b"{\"artifacts\":{},\"base\":\"sha256:aa\"}");
+    write(&folder,b"41/two",b"{\"artifacts\":{\"x\":1},\"base\":\"sha256:aa\"}");
+    write(&folder,b"40/other",b"{\"artifacts\":{},\"base\":\"sha256:ab\"}");
+    let gone = ln_base::withdraw(&folder,b"sha256:aa");
+    assert gone == 1;
+    let one = below(&folder,b"40/one");
+    let two = below(&folder,b"41/two");
+    let other = below(&folder,b"40/other");
+    assert !host::present(&one) && !host::present(&two) && host::present(&other);
+    let again = ln_base::withdraw(&folder,b"sha256:aa");
+    assert again == 0;
+    // What is there cannot all be read, so nobody knows what stays.
+    link(&folder,b"40/other",b"broken");
+    let unknown = ln_base::withdraw(&folder,b"sha256:aa");
+    assert unknown < 0;
+    ln_process::remove(&root);
+}
+
+#[test]
+fn a_record_is_whole_and_of_the_installation_that_is_used() uses alloc,env,fs {
+    let digest = cert_digest::of(b"tool",b"any");
+    let whole = recorded(b"/nowhere",&digest,b"");
+    let none = taken(b"");
+    let empty = taken(b"{}");
+    let list = taken(b"[]");
+    let more = recorded(b"/nowhere",&digest,b"more");
+    let longer = taken(&more);
+    let word = recorded(b"/nowhere",b"any",b"");
+    let plain = taken(&word);
+    let cut = taken(&whole[0..whole.len()-1]);
+    let mut spaced = copy(&whole);
+    cert_text::byte(&mut spaced,10);
+    let line = taken(&spaced);
+    assert is(&none,b"W0009") && is(&empty,b"W0009") && is(&list,b"W0009");
+    assert is(&longer,b"W0009") && is(&plain,b"W0009") && is(&cut,b"W0009") && is(&line,b"W0009");
+    // W0001 where the pinned Lean is not installed.
+    let other = taken(&whole);
+    assert is(&other,b"W0011") || is(&other,b"W0001");
 }

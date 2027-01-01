@@ -135,7 +135,7 @@ bash "$x/loan_counter_final.sh" --bundle "$prior/s1" --combined "$s/combined" \
 ```
 
 The commands above check recorded data. To build the proof closure
-from source and independently run Rust, use fresh outputs.
+from source and independently run the interpreter, use fresh outputs.
 
 ```sh
 bash "$x/loan_counter.sh" "$s/combined" --interpreter --trace "$work/rust.json"

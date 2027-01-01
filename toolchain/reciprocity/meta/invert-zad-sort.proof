@@ -1,0 +1,60 @@
+; Head may allocate. Reload the descriptor from its returned heap for
+; both the tag and the guarded first-field read.
+(def ZadSort (-> RwAddr JwIndex JzAddr JzSize BiI JzCall MsWord JzFlow)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI head JzCall t MsWord
+      F RwAddr b BiI H RwAddr c BiI w MsWord
+    (CxOk (JzBind (JzSend (head t BiZ))
+            (fn u MsWord G RwAddr
+              (CxGet (addr G) (len G) (idx u)
+                (fn tag MsWord
+                  (CxIf (McWordEq tag (word HxSort))
+                    (CxAdd max (idx u) Pk1
+                      (fn j BiI (CxGet (addr G) (len G) j CxSome)))
+                    CxNone))
+                G)))
+          F b (CxExit H c w))))
+
+; After both reads the exit has the same heap and budget as head.
+(thm ZadSortRead
+  (-> BiInj BiSep
+    (Pi word RwAddr idx JwIndex addr JzAddr len JzSize max BiI head JzCall t MsWord
+        F RwAddr b BiI H RwAddr c BiI w MsWord
+      (-> (ZadSort word idx addr len max head t F b H c w)
+          (Pi R Prop (-> (Pi u MsWord
+              (-> (head t BiZ F b H c u)
+                  (BiLt (idx u) (len H)) (McWordEq (XzTag idx addr H u) (word Pk1))
+                  (BiLt (BiS (idx u)) (len H)) (McWordEq (XzFun idx addr H u) w) R)) R)))))
+  (fn inj BiInj sep BiSep word RwAddr idx JwIndex addr JzAddr len JzSize max BiI head JzCall t MsWord
+      F RwAddr b BiI H RwAddr c BiI w MsWord
+      run (ZadSort word idx addr len max head t F b H c w)
+    (let result (fn X RwAddr m BiI v MsWord
+          (Pi R Prop (-> (Pi u MsWord
+              (-> (head t BiZ F b X m u)
+                  (BiLt (idx u) (len X)) (McWordEq (XzTag idx addr X u) (word Pk1))
+                  (BiLt (BiS (idx u)) (len X)) (McWordEq (XzFun idx addr X u) v) R)) R)))
+    (let goal (result H c w)
+      (run goal
+        (fn G RwAddr n BiI z MsWord call (head t BiZ F b G n z)
+            read (CxOk (HzInspect word idx (addr G) (len G) max z) G n (CxExit H c w))
+          (HzInspected inj sep word idx (addr G) (len G) max z G n (CxExit H c w) read goal
+            (fn bound (BiLt (idx z) (len G)) sort (McWordEq (XzTag idx addr G z) (word Pk1))
+                first (BiLt (BiS (idx z)) (len G)) exit (CxExit H c w G n (XzFun idx addr G z))
+              (exit result
+                (fn R Prop give (Pi u MsWord
+                    (-> (head t BiZ F b G n u)
+                        (BiLt (idx u) (len G)) (McWordEq (XzTag idx addr G u) (word Pk1))
+                        (BiLt (BiS (idx u)) (len G)) (McWordEq (XzFun idx addr G u) (XzFun idx addr G z)) R))
+                  (give z call bound sort first (RwId (XzFun idx addr G z)))))))))))))
+
+(thm ZadSorted
+  (-> BiInj BiSep
+    (Pi P JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize max BiI head JzCall t MsWord
+      (-> (ZadKeeps P (head t BiZ)) (ZadKeeps P (ZadSort word idx addr len max head t)))))
+  (fn inj BiInj sep BiSep P JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize max BiI head JzCall t MsWord
+      keep (ZadKeeps P (head t BiZ)) F RwAddr b BiI H RwAddr c BiI w MsWord
+      run (ZadSort word idx addr len max head t F b H c w) prior (P F)
+    (ZadSortRead inj sep word idx addr len max head t F b H c w run (P H)
+      (fn u MsWord call (head t BiZ F b H c u)
+          bound (BiLt (idx u) (len H)) sort (McWordEq (XzTag idx addr H u) (word Pk1))
+          first (BiLt (BiS (idx u)) (len H)) field (McWordEq (XzFun idx addr H u) w)
+        (keep F b H c u call prior)))))

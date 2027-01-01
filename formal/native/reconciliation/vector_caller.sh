@@ -62,7 +62,7 @@ ask_dir=$dir
 . "$here/isa_checks/observe.sh"
 mkdir "$dir/tools"
 tool() {
-    sh "$here/../toolchain.sh" --ordinary "${MAKOTO_DRIVER:?set MAKOTO_DRIVER to the self-hosted package driver}" "$here/$1" "$dir/tools/$1" >&2 || return 1
+    sh "$here/../toolchain.sh" --checker "$here/$1" "$dir/tools/$1" >&2 || return 1
     echo "$dir/tools/$1"
 }
 # The self-hosted driver cannot read every package yet. Kamotsu builds the others.

@@ -24,7 +24,12 @@
 //   --store=DIR        the store of witnesses
 //   --jobs=N           how many processes search
 //   --output=DIR       writes goals.json, outcomes.json, report.json, uses
-//                      and the directory evidence there. DIR must be new
+//                      and the directory evidence there. DIR must be new.
+//                      With --compile all but the goals is about the native
+//                      checker. It is the only file when Lean has to prove
+//                      every goal, and Lean adds nothing to the others. For
+//                      a release or a replay, each open goal in outcomes.json
+//                      has the notes that the other commands print
 //   --package=NAME     the name in messages
 //   --compile          see above
 //   --goals            only write goals.json into the output directory
@@ -63,7 +68,8 @@
 //                      current goals in their headers once they are accepted
 //   --approved=DIGEST  with --lean, the kernel that --expect-plan approved
 //   --bases=FILE       a new file for the replay bases that were prepared,
-//                      a line `native DIGEST` or `lean DIGEST` for each
+//                      a line `native DIGEST` or `lean DIGEST` for each, and
+//                      `ended DIGEST` once the attempts of Lean are over
 //   --refused=FILE, --lean-refused=FILE
 //                      with --compile, why the policy of the package refuses
 //                      the native checker or Lean: a list {code, message,
@@ -76,6 +82,13 @@
 // {kernel, proof_library, support}, and `plans.json`, a list with {proof,
 // stale} for each obligation. The worker processes of the Lean profile are
 // this program with an argument of pv_lean or ln_measure.
+//
+// Who measures Lean: every run with --lean reads the contents of the whole
+// installation itself before the first of these processes starts. A replay
+// starts none. After the others it reads the contents again once the last of
+// them has ended, before it writes anything. A process that was started for
+// some goals only compares: what its parent measured comes to it with its
+// request on the standard input, and no option, variable or file can.
 use cert_text::copy;
 use cert_text::fill;
 use cert_text::put;
@@ -746,18 +759,18 @@ fn stage(r: &mut Reporter, o: &mut Options) -> i32 uses alloc,env,fs,io,time {
             if words.len() > 0 { diag::error(&mut native,&NATIVE,diag::generated(),&words); }
         }
         if diag::count(&native) > 0 && !alone {
-            if o.lean.len() > 0 && o.part.of == 0 { let none = pv_lean::results(); return second(&mut r,&o,&mut w,&x,&files,&native,FAILURE,&none); }
+            if o.lean.len() > 0 && o.part.of == 0 {
+                if o.output.len() > 0 && !with_goals(&mut r,&o,&w,&x,&files) { return INFRASTRUCTURE; }
+                let none = pv_lean::results();
+                return second(&mut r,&o,&mut w,&x,&files,&native,FAILURE,&none);
+            }
             refuse(&mut r,&o,&native,&files);
             return closed(&mut r,&o,FAILURE);
         }
     }
     let shelf = pv_native::shelf(&o.store,&o.toolchain,o.rules,version(&o),&x.definitions,&x.seal);
     if o.mode == GOALS {
-        let mut d = cert_value::new();
-        let g = pv_goals::goals(&w,&x.list,&x.ledger,&x.bound.goals,&shelf.goals.definitions,&files,o.closed,&mut d);
-        let words = cert_value::canonical(&d,g);
-        if !opened(&mut r,&o.output) { return INFRASTRUCTURE; }
-        if !kept(&mut r,&o.output,b"goals.json",&words) { return INFRASTRUCTURE; }
+        if !with_goals(&mut r,&o,&w,&x,&files) { return INFRASTRUCTURE; }
         if o.explain.len() == 0 { return 0; }
         let i = match numbered(&w,&x.list,&o.explain) { Some(found) => found, None => { return 0; }, };
         let s = texts(&files,whole_text);
@@ -809,6 +822,7 @@ fn stage(r: &mut Reporter, o: &mut Options) -> i32 uses alloc,env,fs,io,time {
     let mut d = cert_value::new();
     let g = pv_goals::goals(&w,&x.list,&x.ledger,&x.bound.goals,&shelf.goals.definitions,&files,o.closed,&mut d);
     let q = pv_goals::outcomes(&all,&mut d);
+    if o.mode == RELEASE || o.mode == REPLAY { let mut hints = hinted(&o); annotated(&w,&x,&all,&mut hints,&mut d,q); }
     let methods = cert_text::list();
     if o.lock.len() > 0 && !o.compile && !locked(&mut r,&o,&mut prior,&d,g,q,b"",&methods) { return FAILURE; }
     if o.output.len() > 0 {
@@ -825,6 +839,34 @@ fn stage(r: &mut Reporter, o: &mut Options) -> i32 uses alloc,env,fs,io,time {
     }
     if o.mode != PROVE { return 0; }
     if o.compile { compiled(&mut r,&o,&mut w,&x,&all,&files) } else { proved(&mut r,&o,&mut w,&x,&all,&picked,&files,&s,&methods) }
+}
+
+// The output directory with the goals, when no native checker gets to run.
+fn with_goals(r: &mut Reporter, o: &Options, w: &World, x: &Whole, files: &Sources) -> bool uses alloc,env,fs,io {
+    let mut d = cert_value::new();
+    let definitions = fill(b"sha256:{}",&x.seal.definitions,b"",b"");
+    let g = pv_goals::goals(&w,&x.list,&x.ledger,&x.bound.goals,&definitions,&files,o.closed,&mut d);
+    let words = cert_value::canonical(&d,g);
+    opened(&mut r,&o.output) && kept(&mut r,&o.output,b"goals.json",&words)
+}
+
+// A release and a verification report the open goals themselves. Each gets
+// here what the other commands say below such a goal.
+fn annotated(w: &World, x: &Whole, all: &Results, hints: &mut pv_open::Hints, d: &mut cert_value::Doc, outcomes: usize) uses alloc {
+    let mut n = cert_value::first(&d,outcomes);
+    for i in 0usize..pv_lean::count(&all) {
+        let row = n;
+        n = cert_value::next(&d,n);
+        if cert_value::kind(&d,row) != cert_value::TABLE || all.kinds[i] == pv_lean::ACCEPTED { continue; }
+        let mut list = diag::diagnostics();
+        let _open = pv_open::judge(&w,&x.list,&x.ledger,&all,i,&mut hints,&mut list);
+        let notes = cert_value::put_array(&mut d,row,b"notes");
+        for k in 0usize..diag::part_count(&list,0) {
+            let mut words: Vec<u8> = vec_new();
+            diag::put_part(&mut words,&list,0,k);
+            cert_value::push_text(&mut d,notes,&words);
+        }
+    }
 }
 
 // An item without obligations is a mistake of the caller.
@@ -850,6 +892,8 @@ fn locked(r: &mut Reporter, o: &Options, prior: &mut pv_lock::Old, d: &cert_valu
 
 fn hinted(o: &Options) -> pv_open::Hints uses alloc {
     let mut advice = pv_open::NO_ADVICE;
+    // A verification judges and gives no advice.
+    if o.mode == REPLAY { return pv_open::hints(false,advice); }
     if version(&o) == 4 && !by_lean(&o) { advice = if o.held { pv_open::HELD } else { pv_open::OFFERED }; }
     pv_open::hints(o.classroom,advice)
 }
@@ -950,6 +994,21 @@ fn based(t: &Toolchain, identity: &[u8], w: &mut World, x: &Whole, files: &Sourc
     pv_second::base(&mut w,&x.list,&t,&identity,&x.definitions,&d,g,&x.bound.goals,&at,keep,&mut out)
 }
 
+// The Lean of this run. A run that --expect-plan approved goes on with the
+// approved one only.
+fn required(r: &Reporter, w: &World, x: &Whole, files: &Sources, at: &Place, carried: &Object, out: &mut Diagnostics) -> ln_toolchain::Toolchain uses alloc,env,fs,io,time {
+    let mut why = diag::diagnostics();
+    let t = ln_toolchain::locate(&carried,&mut why);
+    if pv_second::other(&t,&at) {
+        let mut d = cert_value::new();
+        let g = listed(&w,&x,&files,&mut d);
+        pv_second::changed(&r,&t,&carried,&at,&d,g,&why,&mut out);
+        return ln_toolchain::missing();
+    }
+    if !t.good { ln_toolchain::lacking(&why,&mut out); }
+    t
+}
+
 fn carrier() -> Object uses alloc,env,fs {
     let mut problem: Vec<u8> = vec_new();
     rc_archive::load(&mut problem)
@@ -963,7 +1022,7 @@ fn completed(failed: &mut Diagnostics, r: &mut Reporter, o: &Options, w: &mut Wo
     // A script that an earlier revision left behind is only a hint here.
     let p = pv_scripts::plans(&w,&x.list,&x.bound.goals,&at.list,&o.roots,true,&mut failed)?;
     let carried = carrier();
-    let t = ln_toolchain::required(&carried,&mut failed);
+    let t = required(&r,&w,&x,&files,&at,&carried,&mut failed);
     if !t.good { return None; }
     let known = refusal(&mut r,&o.lean_refused,&mut failed);
     if !known || diag::count(&failed) > 0 { return None; }
@@ -972,11 +1031,13 @@ fn completed(failed: &mut Diagnostics, r: &mut Reporter, o: &Options, w: &mut Wo
     let keep = if at.approved.len() > 0 { ln_base::LIVE } else { ln_base::CACHE };
     let b = based(&t,&identity,&mut w,&x,&files,&at,keep,&mut failed);
     if !b.good { return None; }
-    let some = pv_second::search(&w,&x.list,&p,&t,&b,&carried,&open,&at,true,true);
-    let same = pv_second::settle(&r,&t,&b,&at,&mut failed);
-    if !same { return None; }
     let told_of = noted(&mut r,&o.bases,b"lean ",&b.digest);
     if !told_of { return None; }
+    let some = pv_second::search(&w,&x.list,&p,&t,&b,&carried,&open,&at,true,true);
+    let same = pv_second::settle(&r,&t,&b,&at,open.len(),&mut failed);
+    if !same { return None; }
+    let ended = noted(&mut r,&o.bases,b"ended ",&b.digest);
+    if !ended { return None; }
     let mut out = pv_lean::results();
     let mut next = 0usize;
     for i in 0usize..x.list.list.len()/OB {
@@ -1122,12 +1183,13 @@ fn leaned(r: &mut Reporter, o: &Options, w: &mut World, x: &Whole, files: &Sourc
     let goals = cert_value::canonical(&d,g);
     if o.mode == GOALS {
         if !opened(&mut r,&o.output) || !kept(&mut r,&o.output,b"goals.json",&goals) { return INFRASTRUCTURE; }
-        // A release refuses the assumptions first. That needs no Lean.
-        if x.ledger.entries.len() > 0 { return 0; }
+        // A release refuses the assumptions first. That needs no Lean. A
+        // verification compares them with the certificate at a later step.
+        if x.ledger.entries.len() > 0 && o.step.len() == 0 { return 0; }
         if o.told { let words = amount(&x); cmd_report::status(&r,b"Ukehi",&words); }
     }
     let carried = carrier();
-    let t = ln_toolchain::required(&carried,&mut failed);
+    let t = required(&r,&w,&x,&files,&at,&carried,&mut failed);
     if !t.good { return reported(&mut r,&o,&failed,&files); }
     let identity = pv_kernel::identity(&t,&carried);
     let plans = plan_list(&p);
@@ -1146,13 +1208,16 @@ fn leaned(r: &mut Reporter, o: &Options, w: &mut World, x: &Whole, files: &Sourc
         producing(&r,picked.len(),o.jobs);
     }
     if o.mode == RELEASE { attempting(&r,&o,&b.digest,picked.len()); }
-    let some = judged(&r,&o,&w,&x,&p,&t,&b,&carried,&picked,&objects,&at);
-    let same = pv_second::settle(&r,&t,&b,&at,&mut failed);
-    if !same { return reported(&mut r,&o,&failed,&files); }
     if !noted(&mut r,&o.bases,b"lean ",&b.digest) { return INFRASTRUCTURE; }
+    let some = judged(&r,&o,&w,&x,&p,&t,&b,&carried,&picked,&objects,&at);
+    let searched = if o.mode == REPLAY { 0usize } else { picked.len() };
+    let same = pv_second::settle(&r,&t,&b,&at,searched,&mut failed);
+    if !same { return reported(&mut r,&o,&failed,&files); }
+    if !noted(&mut r,&o.bases,b"ended ",&b.digest) { return INFRASTRUCTURE; }
     let all = whole(x.list.list.len()/OB,&picked,&some);
     let s = texts(&files,whole_text);
     let q = pv_goals::outcomes(&all,&mut d);
+    if o.mode == RELEASE || o.mode == REPLAY { let mut hints = hinted(&o); annotated(&w,&x,&all,&mut hints,&mut d,q); }
     if o.lock.len() > 0 {
         let good = locked(&mut r,&o,&mut prior,&d,g,q,&identity,&p.methods);
         if !good { return FAILURE; }
@@ -1256,13 +1321,9 @@ fn proved(r: &mut Reporter, o: &Options, w: &mut World, x: &Whole, all: &Results
 fn budget() -> u64 uses alloc,env {
     let mut words: Vec<u8> = vec_new();
     if host::variable(b"KAMOTSU_WITNESS_CACHE_BYTES",&mut words) {
-        let mut n = 0u64;
-        let mut good = words.len() > 0 && words.len() < 20;
-        for i in 0usize..words.len() {
-            if words[i] < 48 || words[i] > 57 { good = false; }
-            if good { n = n*10+(words[i]-48) as u64; }
-        }
-        if good { return n; }
+        // As the package tool reads it, with an optional plus sign.
+        let start = if words.len() > 1 && words[0] == 43 { 1usize } else { 0usize };
+        match std::decimal::parse_u64(&words[start..words.len()]) { Some(n) => { return n; }, None => {}, }
     }
     LIMIT as u64
 }
@@ -1281,10 +1342,7 @@ fn helped(word: &[u8]) -> i32 uses alloc,env,fs,io,time {
     if is(&word,&ln_measure::CHILD) { return if ln_measure::child() { 0i32 } else { FAILURE }; }
     if !is(&word,&pv_lean::WORKER) { return -1; }
     let carried = carrier();
-    let mut failed = diag::diagnostics();
-    let t = ln_toolchain::required(&carried,&mut failed);
-    if !t.good { return FAILURE; }
-    let good = pv_lean::worker(&t);
+    let good = pv_lean::worker(&carried);
     if good { 0 } else { FAILURE }
 }
 

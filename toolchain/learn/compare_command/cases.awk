@@ -2,6 +2,7 @@
 #   == NAME            starts a source
 #   -+ all|one A ~> B  changes the source of the next comparison only
 #   -- MODE A B ok KEY=VALUE.. | no TEXT
+#      facts.awk has the other facts that may follow ok
 # \n stands for a line end in A and B.
 function shown(s) { gsub(/\\n/,"\n",s); return s }
 function change(s,kind,from,to,  at,out) {

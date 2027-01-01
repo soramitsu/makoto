@@ -493,16 +493,14 @@ they enter neither digest.
 The test suite plans one package under two environments that differ in each of these
 inputs (home and cache directories, time zone, locale, junk compiler variables, failing
 tools first on `PATH`, working directory, relative and absolute `--package`, separate
-package directories) and requires equal plan and approval digests. It releases a
-library under umask 022, 077 and 027 and requires the same generation with the same
-mode on every entry. The tests that need the Xcode tools of the recipe are ignored by
-default with that requirement as their reason and fail when they are asked to run on a
-host without the tools (`-- --ignored`), so a missing tool is never reported as a
-pass. The package-test workflow does not ask for them, because its hosted runner does
-not resolve the recipe; there they are reported as ignored. On a host that resolves
-the recipe (arm64 macOS with Xcode at `/Applications/Xcode.app`) they release the
-package in both environments, each with its own empty witness store and
-evidence cache, and require equal verdicts, executable, Ofuda and evidence bytes. Equal
+package directories) and requires equal plan and approval digests. It publishes stages
+with the modes that umasks 022, 077 and 002 leave and requires the same generation with
+the same mode on every entry. The part `hostile` of
+[the command checks](../toolchain/commands/check.sh) needs the Xcode tools of the recipe.
+It fails on a host without them, so a missing tool is never reported as a pass. On a host
+that resolves the recipe (arm64 macOS with Xcode at `/Applications/Xcode.app`) it releases
+the package in both environments, each with its own empty witness store and
+evidence cache, and requires equal verdicts, executable, Ofuda and evidence bytes. Equal
 Ofuda and evidence bytes hold only for empty caches: a shared cache can supply a different
 valid witness, which changes evidence and Ofuda bytes without changing a verdict or the
 executable.
@@ -2199,9 +2197,9 @@ back-end conformance tests.
   exhausting one is a *resource limit* outcome, distinct from a fault and from a verdict.
   By default, the interpreter reuses the active frame for eligible direct
   child calls in a borrowed tree fold. Suspended calls use heap storage
-  and still consume the step budget. Passing explicit limits through
-  `Interpreter::with_limits`, including `Limits::default()`, counts each
-  logical child call toward the supplied depth bound.
+  and still consume the step budget. With an explicit depth limit, even one
+  equal to the default, the interpreter counts each logical child call toward
+  the supplied bound.
 - `#[test] fn name() { … }` marks a parameterless exec function as a test.
 - Each spec `example` is run: each reference argument is initialized in separate harness
   storage from the supplied value, the function is executed, and its actual outcome —
@@ -2282,8 +2280,9 @@ residue of the last attempt. `refuted` is reported only with a confirmed counter
 (ch. 04 §8 rule 4). All tool output has a machine-readable form (`--message-format json`)
 with a published schema, because the primary consumer of diagnostics is expected to be an AI
 agent. In 0.1 the schema is `makoto.kamotsu.message.v0`: one canonical JSON object per line,
-each with `schema` and a `kind` — `status`, `diagnostic`, `text`, `check`, `obligation`,
-`test`, `example`, `release`, `verify`, `explain`, `audit`, `run` — and that kind's fields.
+each with `schema`, a `kind` such as `status`, `diagnostic`, `check`, `obligation` or
+`release`, and that kind's fields. The
+[list of messages](../toolchain/commands/README.md#messages) names every kind.
 A `test` or `example` record names the item, the mode (`interpreter` or `native`) and whether
 it passed, for both modes alike. The schema, like the proof-report and AI-request shapes
 (`makoto.proof_report.v0`, `makoto.ai_request.v0`), is provisional.

@@ -1,6 +1,8 @@
 // The candidates of the synthesis for one source file, without a package.
 //
 //   cases schedules FILE TEACHER STUDENT      the rearranged bodies
+//   cases guards FILE TEACHER STUDENT         check guard order before composition
+//   cases stride FILE TEACHER STUDENT         check success-only calculations
 //   cases neighbors FILE FUNCTION LIMIT       the neighbours of one body
 //   cases search FILE TEACHER STUDENT RUNS BUDGET
 //                                             what the search tries when the
@@ -152,6 +154,47 @@ fn proposed(r: &Rules) uses alloc, io {
     print_bytes(&out);
 }
 
+// Test the individual rules before the combined search deduplicates
+// bodies. Equivalence can allow an unused computation to run too soon.
+fn guarded(r: &mut Rules) -> bool uses alloc {
+    lref_guards::propose(&mut r);
+    if lref_rules::count(&r) != 33 { return false; }
+    let mut fused = false;
+    for i in 0usize..33 {
+        let body = lref_rules::body(&r,i);
+        let arm = std::bytes::find(&body,b"None =>",0);
+        let reset = std::bytes::find(&body,b"reset(",arm);
+        let store = std::bytes::find(&body,b"s.key =",arm);
+        if store == body.len() || reset >= store { return false; }
+        let first = std::bytes::find(&body,b"s.full",0);
+        if first == body.len() { return false; }
+        let second = std::bytes::find(&body,b"s.full",first+1);
+        if second == body.len() || std::bytes::find(&body,b"s.full",second+1) != body.len() { return false; }
+        if std::bytes::find(&body,b"learn_stop ||",0) < body.len() { fused = true; }
+        let mut source = cert_text::copy(b"fn preview(s: &mut State) -> u8 ");
+        cert_text::put(&mut source,&body);
+        let parsed = lref_rules::load(&source);
+        if !parsed.good { return false; }
+    }
+    fused
+}
+
+fn delayed(r: &mut Rules) -> bool uses alloc {
+    lref_slots::stride(&mut r,false);
+    let mut found = false;
+    for i in 0usize..lref_rules::count(&r) {
+        let family = lref_rules::family(&r,i);
+        if !lref_text::is(&family,b"fill-success") { continue; }
+        let body = lref_rules::body(&r,i);
+        let arm = std::bytes::find(&body,b"None =>",0);
+        let test = std::bytes::find(&body,b"if test(out)",arm);
+        let calc = std::bytes::find(&body,b"let learn_arg0",arm);
+        if test == body.len() || calc < test { return false; }
+        if calc < body.len() { found = true; }
+    }
+    found
+}
+
 // The bodies of the families in `filter`, or all without one.
 fn kept(r: &Rules, filter: &[u8], t: &mut Tried) -> bool uses alloc {
     let mut families = cert_text::list();
@@ -202,6 +245,14 @@ fn main() -> u8 uses alloc, env, fs, io {
     let b = lref_rules::function(&r,&last);
     if b == 0 { return refuse(b"no such function"); }
     lref_rules::start(&mut r,a,b);
+    if lref_text::is(&mode,b"guards") {
+        if guarded(&mut r) { return 0; }
+        return refuse(b"guard or reset in the wrong position");
+    }
+    if lref_text::is(&mode,b"stride") {
+        if delayed(&mut r) { return 0; }
+        return refuse(b"expected a calculation only on success");
+    }
     lref_schedules::propose(&mut r);
     if lref_text::is(&mode,b"schedules") { proposed(&r); return 0; }
     let runs = match path_argument(5) { Some(s) => s, None => { return 2; }, };

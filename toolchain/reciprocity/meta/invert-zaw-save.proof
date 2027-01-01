@@ -1,0 +1,54 @@
+; This is a heap postcondition, independent of the typing derivation.
+(def ZawDone (-> CxView JzSafe RwAddr RwAddr MsWord Prop)
+  (fn view CxView lo JzSafe S RwAddr E RwAddr w MsWord
+    (And (lo E) (And (KzSeen view E w) (McPrefix (view S) (view E))))))
+; A checked synth tail is itself one of the permitted heap changes.
+; Use the exit of this call, preserving both the budget and result.
+(thm ZawGuard
+  (Pi view CxView lo JzSafe idx JwIndex addr JzAddr len JzSize max BiI pick CxMux
+      t MsWord v MsWord H RwAddr b BiI E RwAddr c BiI w MsWord
+    (-> (ZfChange view ZkAny idx addr len max pick lo) (lo H)
+        (KzSeen view H t) (KzSeen view H v)
+        (ZadSave idx addr len max pick t v H b E c w)
+        (lo E)))
+  (fn view CxView lo JzSafe idx JwIndex addr JzAddr len JzSize max BiI pick CxMux
+      t MsWord v MsWord H RwAddr b BiI E RwAddr c BiI w MsWord
+      change (ZfChange view ZkAny idx addr len max pick lo) start (lo H)
+      source (KzSeen view H t) value (KzSeen view H v)
+      save (ZadSave idx addr len max pick t v H b E c w)
+    (let ok (CxExit E c w) (let i (FsSix (idx t))
+    (let head (CxOk (HmWrite pick (addr H) (len H) max (idx t) v) H b ok)
+    (let tail (ZadSave idx addr len max pick t v H b E c w)
+    (let raw (And (BiLt i (len H)) (ok (CxPut pick H (addr H i) v) b v))
+      (change t v H b E c w (fn P Prop yes P yes) source
+        (left (McLive (view H) v) (McSyntax (McRow (view H) v)) value)
+        (inr head (Or tail raw) (inl tail raw save)) start))))))))
+; The checked store returns the stored value. Its prefix preserves
+; the input root and the result, including their syntax keys.
+(thm ZawSave
+  (-> BiInj BiSep
+    (Pi view CxView lo JzSafe idx JwIndex addr JzAddr len JzSize max BiI pick CxMux
+        root MsWord v MsWord S RwAddr H RwAddr c BiI E RwAddr r BiI w MsWord
+      (-> (ZfChange view ZkAny idx addr len max pick lo) (ZajEdits view lo idx addr len pick)
+          (KzSeen view S root) (McPrefix (view S) (view H)) (lo H) (KzSeen view H v)
+          (ZadSave idx addr len max pick root v H c E r w)
+          (ZawDone view lo S E w))))
+  (fn inj BiInj sep BiSep view CxView lo JzSafe idx JwIndex addr JzAddr len JzSize max BiI pick CxMux
+      root MsWord v MsWord S RwAddr H RwAddr c BiI E RwAddr r BiI w MsWord
+      change (ZfChange view ZkAny idx addr len max pick lo) writes (ZajEdits view lo idx addr len pick)
+      seen (KzSeen view S root) prefix (McPrefix (view S) (view H)) prior (lo H) st (KzSeen view H v)
+      save (ZadSave idx addr len max pick root v H c E r w)
+    (let target (ZavKeep view S H root prefix seen)
+    (let tail (ZauSave inj sep view lo idx addr len max pick root v H c E r w writes prior target st save)
+    (let path (McPrefix (view S) (view E))
+    (let i (FsSix (idx root)) (let j (FgThird (idx v))
+      (pair (lo E) (And (KzSeen view E w) path)
+        (ZawGuard view lo idx addr len max pick root v H c E r w change prior target st save)
+        (pair (KzSeen view E w) path
+          (SzTail inj sep idx addr len max pick root v H c (CxExit E r w) save (KzSeen view E w)
+            (fn nz (Not (McWordEq v McZero)) fit (BiLt j (len H))
+                clear (McWordEq (H (addr H j)) McZero) room (BiLt i (len H))
+                done (CxExit E r w (CxPut pick H (addr H i) v) c v)
+              (done (fn X RwAddr b BiI u MsWord (KzSeen view E u))
+                (ZavKeep view H E v tail st))))
+          (McPrefixes (view S) (view H) (view E) prefix tail))))))))))

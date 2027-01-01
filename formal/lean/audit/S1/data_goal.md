@@ -179,7 +179,7 @@ recognizes a public `@builtin` declaration with the matching name, intrinsic,
 parameters, `Unit` result and just the `Io` effect. It must have no contract
 or divergence annotation. The caller must allow `Io`, supply no ghost arguments
 and have no destination for the result. These checks cover the data semantics.
-The Rust validator separately checks the exact builtin table, including
+The validator separately checks the exact builtin table, including
 positions, local origins, spans and code generation flags. It also admits
 scalar constants at calls where this fragment requires a copy.
 
@@ -735,9 +735,9 @@ and not proved.
   arm without its test or with the first payload, and an assertion without its
   claim or without its fact. Five concern slices: each of the three limits, and the
   length after a call and after a loop.
-* The archive check covers the sources of Ukehi. The complete run
-  repeats it with each of these changes in a copy of the source tree and requires
-  that it refuses the report.
+* The report records the digest of every source of the generator. The complete
+  run changes each module of `toolchain/obligations` in a copy of the source
+  tree and requires that the measured digests differ.
 * The replay checks every module with `leanchecker` and the assumptions of
   every theorem.
 
@@ -763,37 +763,42 @@ and not proved.
 
 ## Reproduction
 
-Use a Kamotsu built from this checkout. A fresh replay needs
-`MAKOTO_SEED`, Lean 4.30.0 and `leanchecker`. The
-[Makoto driver](../../../native/raw_runs/src/obligations.mkt) inventories
-the canonical Core and ordered obligations. It checks the Lean results
-and assembles the complete report. The shell starts the independent
-compilers. The real package comparison above has its own driver.
+Build Kamotsu and `makoto-seed` from this checkout. `KAMOTSU` names the first,
+`MAKOTO_TOOLS` the directory of the second (`target/toolchain`). A fresh run also needs Lean 4.30.0
+and `leanchecker` on the path.
 
 ```sh
 cd formal/lean/audit/S1
-sh data_goal.sh --snapshot --work /path/to/new/folder --jobs 2
-sh data_goal.sh --snapshot --archive /path/to/new/folder
+sh data_goal.sh --work /path/to/new/folder --jobs 2
+sh data_goal.sh --archive /path/to/new/folder
 ```
 
-The explicit `--snapshot` exports revision `7013f4fc`. Its 428,769-byte
-report has SHA-256
-`2b9d4705dc622b5453d5c3aaa07124360e875c5e013e5210b7c2d53f2fa72311`.
-It covers 87 Lean modules, 85 altered proofs and 38 changed generators.
-Omit `--snapshot` for the original published digest and pass
-`--sources ROOT` for its matching source tree. Current sources have three
-additional imports and two more controls in the
-[updated plan](../../../native/raw_runs/current/goals.plan). They cannot
-validate a report from before those changes.
+`--work` builds the [generator](observers/programs.mkt) and its [38
+changes](../../../native/raw_runs/goal_changes) from the modules of the
+validator and of `toolchain/obligations`, replays all 90 modules of the
+[plan](../../../native/raw_runs/goals.plan) with `leanchecker`, audits their
+assumptions, runs the comparison and all controls. `--archive` runs neither
+the generator nor Lean. The [Makoto
+driver](../../../native/raw_runs/src/obligations.mkt) inventories the
+canonical Core and ordered obligations. It checks the Lean results, the
+Lean sources and every recorded observation, and assembles the complete
+report. If a source of the generator has changed since, it names the file on
+standard error and still accepts the archive. `--generated NEW` runs the present
+generator and compares its files with the
+[recorded digests](../../../native/raw_runs/generated.txt). The real package comparison above has its own driver.
 
-`--work` builds the harness in a copy of the source tree, replays all modules
-with `leanchecker`, audits their assumptions, runs the comparison and all
-controls. `--archive` needs neither the compiler nor Lean. It checks the report digest,
-the selected sources and every recorded observation.
+| Record | Report SHA-256 |
+| --- | --- |
+| Generator in Makoto | `795775f47d5b30c660da5e38f6c5508904cbd4379890c43db2d513e801786b2d` |
+| December 25 snapshot, in Rust | `2b9d4705dc622b5453d5c3aaa07124360e875c5e013e5210b7c2d53f2fa72311` |
+| First publication, in Rust | `db2a787e5488dfd28c0059e15b516d18356520c71472fe2efa05914594c35e1c` |
 
-The report records the sources of `makoto-base`, `makoto-core`,
-`makoto-validate` and `ukehi`, all manifests and the two Lean files of Makoto
-that the obligations use. A change to one of them makes the archive check fail.
+The reader accepts only the first digest. It covers everything in the report
+except the digests of the generator's own modules, which the report also has.
+The other two records covered 87 Lean modules and 85 altered proofs. The
+sources of the snapshot, including `data_goal.rs`, which some comments in the
+Lean files still name, are in Git revision `7013f4fc`. The numbers of
+packages, functions and obligations of each class are the published ones.
 
 The console, input and workspace extensions change the source digests of the call and goal
 packets and of downstream packets that import those modules. Preserve

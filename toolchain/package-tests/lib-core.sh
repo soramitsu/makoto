@@ -15,7 +15,7 @@ core() { # PACKAGE FILE
         { cat "$log/front" >&2; echo "$0: the front end refuses $1" >&2; exit 1; }
 }
 # An obligation of a program, the text of its goals and its definitions.
-goals_of() { # CORE FORM ...
+core_goals() { # CORE FORM ...
     goals_core=$1
     shift
     make_kept obligations env KEEP="$keep/obligations.new" sh -c 'sh toolchain/obligations/check.sh "$1" programs && mv "$KEEP" "${KEEP%.new}"' - "$seed"
@@ -23,10 +23,10 @@ goals_of() { # CORE FORM ...
 }
 # The number of an obligation in the list, and the statement of its goal.
 goal_name() { # CORE ID
-    goals_of "$1" --digests | ID=$2 awk '$2 == ENVIRON["ID"] { print $1 }'
+    core_goals "$1" --digests | ID=$2 awk '$2 == ENVIRON["ID"] { print $1 }'
 }
 statement() { # CORE ID
-    goals_of "$1" --goals | awk -v name="$(goal_name "$1" "$2")" '
+    core_goals "$1" --goals | awk -v name="$(goal_name "$1" "$2")" '
         $1 == "def" { on = $2 == name; next }
         $1 == "end" { on = 0 }
         on && $0 != "" { sub(/^  /, ""); print }'

@@ -20,10 +20,12 @@ at most nine pairs, even for a very deep tree or a large budget.
 
 Run from the repository root with the Makoto 0.2 toolchain, Clang and `jq`.
 
+Use `kamotsu` and `makotoc` from the same [installation](../../README.md#build-from-source).
+For a [local build](../../docs/learn.md#try-an-example), put its `bin` directory
+first on `PATH`.
+
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --locked --release -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
+tools=$(command -v kamotsu) && tools=${tools%/*}
 pkg=examples/learn-predicate-tree
 out="$(mktemp -d)"
 "$tools/kamotsu" --package "$pkg" learn \

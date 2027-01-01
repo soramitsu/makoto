@@ -186,9 +186,9 @@ are recognized structurally. No call to them is accepted.
 
 Execution and generation share the checked decoding of expressions and
 instruction operands. Their evaluation and symbolic allocation are
-separate. The Rust observer, compiler invocation and receipt linkage
+separate. The observer, compiler invocation and receipt linkage
 remain outside the kernel. The result is conditional on an exact inventory
-match and the raw propositions. It does not prove that Rust always emits
+match and the raw propositions. It does not prove that the compiler always emits
 the right inventory, that the production validator accepts only valid
 programs, or that the machine implementation realizes this interpreter.
 The generator excludes calls, loops, early returns, noncopy data, loans,

@@ -301,64 +301,70 @@ END
 
 # ---- Programs of this machine -----------------------------------------------
 
-# Members of the report in $tmp/out. Every member and every element has a line
-# of its own.
-member() { sed -n "s/^  \"$1\": //p" "$tmp/out" | sed 's/,$//'; }
-is() { [ "$(member "$1")" = "$2" ]; } # MEMBER VALUE
-more() { [ "$(member "$1")" -gt "$2" ] 2> /dev/null; } # MEMBER NUMBER
+# What the report in $tmp/out says. Every member and every element has a line of
+# its own. Each check is one awk program, because a busy machine starts new
+# processes slowly.
+report=$tmp/out
+says() { # AWK_PROGRAM [VARIABLE=VALUE ...], with `name` and `value` of a member
+    program=$1
+    shift
+    awk "$@" '
+        { deep = match($0,/[^ ]/)-1; name = ""; value = substr($0,deep+1) }
+        /^ *"[a-z0-9_]*": / { name = $1; gsub(/[":]/,"",name); value = substr($0,index($0,": ")+2) }
+        { sub(/,$/,"",value) }
+        function above(x) { return x ~ /^[0-9]+(\.[0-9]+)?(e-?[0-9][0-9]?)?$/ && x+0 > 0 }
+        '"$program" "$report"
+}
 
-# These members are finite numbers above zero.
-positive() { # MEMBER ...
-    for name in "$@"; do
-        member "$name" | grep -qxE '[0-9]+(\.[0-9]+)?(e-?[0-9]{1,2})?' || return 1
-        [ "$(member "$name" | awk '{ print ($1 > 0) }')" = 1 ] || return 1
-    done
+is() { # MEMBER VALUE
+    says 'deep == 2 && name == key { n++; good = value == wanted } END { exit !(n == 1 && good) }' -v key="$1" -v wanted="$2"
+}
+more() { # MEMBER NUMBER
+    says 'deep == 2 && name == key { n++; good = above(value) && value+0 > least+0 } END { exit !(n == 1 && good) }' -v key="$1" -v least="$2"
 }
 
 # The array has this many elements.
 listed() { # MEMBER COUNT
-    [ "$(awk -v start="  \"$1\": [" '
-        $0 == start { inside = 1; found++; next }
-        /^  \]/ { inside = 0 }
-        inside && /^    [^ \]}]/ { n++ }
-        END { print (found == 1 ? n+0 : "none") }' "$tmp/out")" = "$2" ]
+    says 'deep == 2 { inside = name == key && value == "["; found += inside; next }
+        inside && deep == 4 && value !~ /^[\]}]/ { n++ }
+        END { exit !(found == 1 && n == wanted+0) }' -v key="$1" -v wanted="$2"
+}
+
+# The three times of the whole report are finite numbers above zero.
+positive() {
+    says 'deep == 2 && name ~ /^(teacher_ns|candidate_ns|speedup)$/ { n++; if (!above(value)) bad = 1 } END { exit !(n == 3 && !bad) }'
 }
 
 # Each series of the report, also those of its runs, has 16 pairs of whole
 # numbers above zero.
 timed() { # NUMBER_OF_SERIES
-    [ "$(awk '
-        /^ *"paired_batch_ns": \[$/ { match($0,/^ */); edge = RLENGTH; inside = 1; text = ""; next }
+    says 'name == "paired_batch_ns" { if (value != "[") bad = 1; edge = deep; inside = 1; text = ""; next }
+        inside && deep > edge { text = text substr($0,deep+1); next }
         inside {
-            match($0,/^ */)
-            line = substr($0,RLENGTH+1)
-            if (RLENGTH > edge) { text = text line; next }
             inside = 0
             n = gsub(/\[[1-9][0-9]*,[1-9][0-9]*\]/,"P",text)
             if (n != 16 || text !~ /^P(,P)*$/) bad = 1
             series++
         }
-        END { print (bad || inside ? "bad" : series+0) }' "$tmp/out")" = "$1" ]
+        END { exit !(series == wanted+0 && !bad && !inside) }' -v wanted="$1"
 }
 
 # A report with one series for each row has no pairs, but these times and the
 # repetitions of every row. All of them are above zero.
 rows_timed() { # ROWS
-    [ "$(awk '
-        /^      "(candidate_ns|repeats|speedup|teacher_ns)": [0-9.]+(e-?[0-9]+)?,?$/ { sub(/,$/,""); if ($2 > 0) n++; next }
-        /^      "/ { n = -1000000 }
-        END { print n+0 }' "$tmp/out")" = $(($1*4)) ]
+    says 'deep == 6 && name != "" { if (name ~ /^(candidate_ns|repeats|speedup|teacher_ns)$/ && above(value)) n++; else bad = 1 }
+        END { exit !(n == 4*wanted && !bad) }' -v wanted="$1"
 }
 
 must() { "$@" || fail "the report fails: $*"; good; }
 # The same check has to fail when this sed program has changed the report.
 unless() { # SED_PROGRAM CHECK ...
-    cp "$tmp/out" "$tmp/whole"
-    sed "$1" "$tmp/whole" > "$tmp/out"
-    if cmp -s "$tmp/whole" "$tmp/out"; then fail "nothing to change with $1"; fi
+    sed "$1" "$tmp/out" > "$tmp/changed"
+    if cmp -s "$tmp/out" "$tmp/changed"; then fail "nothing to change with $1"; fi
     shift
+    report=$tmp/changed
     if "$@"; then fail "a changed report passes: $*"; fi
-    mv "$tmp/whole" "$tmp/out"
+    report=$tmp/out
     good
 }
 
@@ -371,10 +377,10 @@ paired() { # NUMBER_OF_SERIES
 }
 
 durations() {
-    must positive teacher_ns candidate_ns speedup
-    for name in teacher_ns candidate_ns speedup; do
-        for value in 0.0 -1.0 null; do unless "s/^  \"$name\": [^,]*/  \"$name\": $value/" positive teacher_ns candidate_ns speedup; done
-    done
+    must positive
+    unless 's/^  "teacher_ns": [^,]*/  "teacher_ns": 0.0/' positive
+    unless 's/^  "candidate_ns": [^,]*/  "candidate_ns": null/' positive
+    unless 's/^  "speedup": [^,]*/  "speedup": -1.0/' positive
 }
 
 # Chosen values, but a sed program changes the C text of the measured program.
@@ -545,7 +551,7 @@ wide() {
         altered '/row %zu/,/exit(3)/s/LEARN_RELEASE();//' 'signal: 6' \
             each values - $m::$1 $m::$1 2 $m::$2 $m::$3 $m::$4 - "$tmp/calloc.c"
     done
-    altered 's/learn_index < LEARN_ROWS; /learn_index < 1; /' 'invalid native' \
+    altered 's/learn_index < LEARN_ROWS; /learn_index < 1; /' 'invalid per-input native benchmark result' \
         each values - $m::more $m::more 2 $m::large_edge $m::above_edge $m::above_edge -
     refuses 'does not match native benchmark type' table values - $m::more $m::more 1 $m::negative $m::above_edge $m::above_edge - retype0
 }

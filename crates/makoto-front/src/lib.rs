@@ -1007,8 +1007,3 @@ fn finish(
     let _: BTreeMap<(), ()> = BTreeMap::new();
     Ok(out)
 }
-
-#[cfg(test)]
-mod language_tests;
-#[cfg(test)]
-mod invariant_tests;

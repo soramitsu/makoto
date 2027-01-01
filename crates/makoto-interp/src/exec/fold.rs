@@ -212,5 +212,3 @@ impl<'p> Folds<'p> {
     }
 }
 
-#[cfg(test)]
-mod tests;

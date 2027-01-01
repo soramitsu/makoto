@@ -1,0 +1,127 @@
+// Write the observable parts of a comparison in the order of models.txt.
+// Use the individual methods, since automatic mode can prove the same pair
+// by another method, and some recordings cover only an intermediate model.
+use cert_text::put;
+use cert_text::number;
+use lcmp_model::Heap;
+use lcmp_align::Stats;
+
+fn count(out: &mut Vec<u8>, label: &[u8], n: usize) uses alloc {
+    put(&mut out,&label);
+    number(&mut out,n as u64);
+}
+
+fn stats(out: &mut Vec<u8>, s: Stats, guards: bool) uses alloc {
+    count(&mut out,b"functions ",s.functions);
+    count(&mut out,b" regions ",s.regions);
+    count(&mut out,b" symbolic ",s.symbolic);
+    count(&mut out,b" bytes ",s.bytes);
+    if guards { count(&mut out,b" guards ",s.guards); }
+}
+
+fn sites(out: &mut Vec<u8>, rows: &[u64], width: usize) uses alloc {
+    assert rows.len()%width == 0;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len()/width {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in 0usize..width {
+            if j > 0 { put(&mut out,b","); }
+            number(&mut out,rows[i*width+j]);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+}
+
+fn rewrites(out: &mut Vec<u8>, left: &[u64], right: &[u64], width: usize) uses alloc {
+    put(&mut out,b" sites [");
+    sites(&mut out,&left,width);
+    put(&mut out,b",");
+    sites(&mut out,&right,width);
+    put(&mut out,b"]");
+}
+
+fn total(rows: &[u64], column: usize) -> usize {
+    let mut sum = 0usize;
+    for i in 0usize..rows.len()/lcmp_loops::ROW {
+        sum += rows[i*lcmp_loops::ROW+column] as usize;
+    }
+    sum
+}
+
+fn state(h: &mut Heap, a: usize, b: usize, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if !leval_pure::pure(&h.q,a) || !leval_pure::pure(&h.q,b) { return None; }
+    let x = lcmp_control::state(&mut h,a)?;
+    let y = lcmp_control::state(&mut h,b)?;
+    if !std::bytes::equal(&x.text,&y.text) { return None; }
+    count(&mut out,b"functions ",x.functions);
+    count(&mut out,b" bytes ",x.text.len());
+    count(&mut out,b" inverted ",x.inverted);
+    count(&mut out,b" ",y.inverted);
+    Some(())
+}
+
+fn loops(h: &mut Heap, a: usize, b: usize, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let x = lcmp_loops::loops(&mut h,a)?;
+    let y = lcmp_loops::loops(&mut h,b)?;
+    let s = lcmp_align::control(&h,&x.rest,&y.rest)?;
+    stats(&mut out,s,true);
+    count(&mut out,b" unrolls ",total(&x.rows,lcmp_loops::UNROLLS));
+    count(&mut out,b"/",total(&y.rows,lcmp_loops::UNROLLS));
+    count(&mut out,b" peels ",total(&x.rows,lcmp_loops::PEELS));
+    count(&mut out,b"/",total(&y.rows,lcmp_loops::PEELS));
+    rewrites(&mut out,&x.rows,&y.rows,lcmp_loops::ROW);
+    Some(())
+}
+
+fn fused(h: &mut Heap, a: usize, b: usize, mode: usize, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    let x = lcmp_fusion::fusion(&mut h,a,mode == 5,mode == 4)?;
+    let y = lcmp_fusion::fusion(&mut h,b,mode == 5,mode == 4)?;
+    let s = lcmp_align::control(&h,&x.rest,&y.rest)?;
+    stats(&mut out,s,true);
+    count(&mut out,b" reservations ",x.reservations);
+    count(&mut out,b"/",y.reservations);
+    rewrites(&mut out,&x.rows,&y.rows,lcmp_fusion::ROW);
+    Some(())
+}
+
+fn compare(h: &mut Heap, a: usize, b: usize, mode: usize, out: &mut Vec<u8>) -> Option<()> uses alloc {
+    if mode == 0 { return state(&mut h,a,b,&mut out); }
+    if mode == 1 {
+        let x = lcmp_control::straight(&mut h,a)?;
+        let y = lcmp_control::straight(&mut h,b)?;
+        let s = lcmp_align::straight(&h,&x,&y)?;
+        stats(&mut out,s,false);
+    } else if mode == 2 {
+        let x = lcmp_control::control(&mut h,a)?;
+        let y = lcmp_control::control(&mut h,b)?;
+        let s = lcmp_align::control(&h,&x,&y)?;
+        stats(&mut out,s,true);
+    } else if mode == 3 { return loops(&mut h,a,b,&mut out); }
+    else { return fused(&mut h,a,b,mode,&mut out); }
+    Some(())
+}
+
+// Check each function's eligibility separately. Only the caller compares
+// names of types across signatures. Equal models can have distinct types.
+fn eligible(h: &Heap, id: usize, mode: usize) -> bool uses alloc {
+    let reason = lcmp_prove::signature(&h,id,id);
+    reason.len() == 0 && (mode == 0 || !lcmp_prove::lent(&h.q,id))
+}
+
+pub fn answer(h: &mut Heap, a: usize, b: usize, model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mode = cert_text::word_index(b"state scalar control loop fusion failures successful",&model)?;
+    let mut out: Vec<u8> = vec_new();
+    if !eligible(&h,a,mode) || !eligible(&h,b,mode) {
+        put(&mut out,b"refused");
+        return Some(out);
+    }
+    match compare(&mut h,a,b,mode,&mut out) {
+        Some(_) => {},
+        None => { put(&mut out,b"apart"); return Some(out); },
+    }
+    let reason = lcmp_prove::signature(&h,a,b);
+    if reason.len() > 0 { cert_text::reset(&mut out,b"same for the caller to refuse"); }
+    Some(out)
+}

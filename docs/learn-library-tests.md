@@ -2,11 +2,11 @@
 
 The Rust paths and test names in this map are historical identifiers.
 
-This map tracks 87 tests in `crates/makoto-learn` at the start of the bit-probe migration. A mapping identifies a Makoto test. OPEN marks missing assertions or an entire missing test. Run results belong in the [retirement tracker](rust-retirement.md).
+All 87 tests in `crates/makoto-learn` at the start of the bit-probe migration have Makoto checks. See the [retirement tracker](rust-retirement.md) for results.
 
 ## `crates/makoto-learn/src/exact/tests.rs`
 
-Run `sh toolchain/learn/exact/check.sh target/toolchain/makoto-seed` for the [interval](../toolchain/learn/exact/interval_tests.mkt), [sampling](../toolchain/learn/exact/sampler_tests.mkt), [minimax](../toolchain/learn/exact/minimax_tests.mkt), [polynomial fitting](../toolchain/learn/exact/fit_tests.mkt) and [scoring](../toolchain/learn/exact/polynomial.mkt) checks. The same study checks [model selection](../toolchain/learn/exact/search_tests.mkt), [plane boundaries](../toolchain/learn/exact/plane_tests.mkt), [segmented fits and tables](../toolchain/learn/exact/segment_tests.mkt) and [teacher queries](../toolchain/learn/exact/refine_tests.mkt). The Rust command still calls the legacy fitter.
+Run `sh toolchain/learn/exact/check.sh target/toolchain/makoto-seed` for the [interval](../toolchain/learn/exact/interval_tests.mkt), [sampling](../toolchain/learn/exact/sampler_tests.mkt), [minimax](../toolchain/learn/exact/minimax_tests.mkt), [polynomial fitting](../toolchain/learn/exact/fit_tests.mkt) and [scoring](../toolchain/learn/exact/polynomial.mkt) checks. The same study checks [model selection](../toolchain/learn/exact/search_tests.mkt), [plane boundaries](../toolchain/learn/exact/plane_tests.mkt), [segmented fits and tables](../toolchain/learn/exact/segment_tests.mkt) and [teacher queries](../toolchain/learn/exact/refine_tests.mkt). The [exact package command](../toolchain/learn/exact_command/lexisting_command.mkt) uses the Makoto search.
 
 - `affine_coefficients_are_exact_at_every_magnitude` → `fit_tests.mkt` — fit both signs of slopes and intercepts from 128 through 16,384 bits and recover the exact affine leaf on unseen inputs.
 - `a_float_sized_perturbation_changes_the_model` → `fit_tests.mkt` — distinguish three constant models a single unit apart around 2⁴⁰⁹⁶.
@@ -108,7 +108,7 @@ The [general learner study](../toolchain/learn/general/study.mkt) runs through [
 
 ## `crates/makoto-learn/src/wide.rs`
 
-Run `sh toolchain/learn/wide/check.sh target/toolchain/makoto-seed` for the [model comparison](../toolchain/learn/wide/selection_tests.mkt) and [column selection](../toolchain/learn/wide/study.mkt). The [selector](../toolchain/learn/wide/selection.mkt) uses the general fitter and the bit forest on the same split. Kamotsu still calls the Rust search and reads its report.
+Run `sh toolchain/learn/wide/check.sh target/toolchain/makoto-seed` for the [model comparison](../toolchain/learn/wide/selection_tests.mkt) and [column selection](../toolchain/learn/wide/study.mkt). The [selector](../toolchain/learn/wide/selection.mkt) uses the general fitter and the bit forest on the same split. The [wide record adapter](../toolchain/learn/wide_command/lwide_fit.mkt) supplies the model and validation data to Kamotsu.
 
 - `same_inputs_choose_distinct_families_from_labels` → `selection_tests.mkt` — switch among constant, affine and bit-tree models on the same 24-column inputs, keep both tree trials and check validation and all predictions.
 - `numeric_ensembles_keep_their_limits_in_wide_search` → `selection_tests.mkt` — retain boosted trials at depth limits one and two with capacity eight and refit every trial on all 256 rows.

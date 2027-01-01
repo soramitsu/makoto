@@ -1,9 +1,10 @@
 // The rows of a search and of a fit, against the signatures in
 // cases/layouts/src/layouts.mkt.
-//   shapes CORE DIRECTORY
+//   shapes CORE DIRECTORY [--emit SOURCE | --generated]
 // CORE has that package as canonical JSON. The rows of a pool are read from
-// a file, which this program writes to DIRECTORY. Nothing is printed and the
-// status is 0 when all checks hold.
+// a file, which this program writes to DIRECTORY. --emit prints the source
+// with the body of second rebuilt from scalar expressions. --generated
+// checks the Core of that source after compilation by shape_check.sh.
 use cert_text::List;
 use cert_text::put;
 use image::Image;
@@ -69,13 +70,14 @@ fn row(p: &Image, name: &[u8], text: &[u8], directory: &[u8], rows: &mut Vec<Big
     true
 }
 
-// The arguments for decimals in the order of the coordinates.
+// The arguments for decimals in the order of the coordinates. The search
+// hands its numbers over in the form of lmin_wide.
 fn arguments(x: &mut Exec, p: &Image, fid: usize, words: &List, args: &mut Vec<u64>) uses alloc {
     let mut text: Vec<u8> = vec_new();
     let mut ends: Vec<usize> = vec_new();
     for i in 0usize..cert_text::entries(&words) {
         let one = cert_text::entry(&words,i);
-        put(&mut text,&one);
+        match lmin_wide::parse(&one) { Some(size) => lmin_wide::put_value(&mut text,size), None => { assert false; }, }
         core_types::append_index(&mut ends,text.len());
     }
     let mut k = 0usize;
@@ -202,28 +204,46 @@ fn search_pool_checks_every_coordinate_and_rejects_floats(p: &Image, directory: 
     }
 }
 
-fn search_accepts_large_boxes_but_rejects_ineligible_parameters(p: &Image) uses alloc {
-    let d = searched(&p,b"upper");
-    assert d.axes.len() == 256;
-    for i in 0usize..256 { assert d.axes[i] == core_ids::INTTY_I64; }
-    assert widest(&d,255,b"-9223372036854775808",b"9223372036854775807");
-    assert refused(&p,b"over") && refused(&p,b"mutating") && refused(&p,b"positive") && refused(&p,b"nothing");
-    let b = searched(&p,b"borrowed");
-    assert b.axes.len() == 3 && widest(&b,0,b"-128",b"127") && widest(&b,1,b"0",b"65535") && widest(&b,2,b"0",&COUNT);
-    let mut most = cert_text::list();
-    cert_text::push(&mut most,b"127");
-    cert_text::push(&mut most,b"65535");
-    cert_text::push(&mut most,&COUNT);
+fn borrowed_arguments(p: &Image, values: &List) uses alloc {
     let mut x = int_state::exec(&p);
-    let mut args: Vec<u64> = vec_new();
-    arguments(&mut x,&p,named(&p,b"borrowed"),&most,&mut args);
     let types = [core_ids::INTTY_I8,core_ids::INTTY_U16,core_ids::INTTY_U64];
+    let mut args: Vec<u64> = vec_new();
+    arguments(&mut x,&p,named(&p,b"borrowed"),&values,&mut args);
+    assert args.len() == 6;
     for i in 0usize..3 {
         let v = V { t: args[2*i], d: args[2*i+1] };
-        let words = cert_text::entry(&most,i);
+        let words = cert_text::entry(&values,i);
         let same = shows(&mut x,v,&words);
         assert same && int_heap::int_type(v) == types[i];
     }
+}
+
+fn search_accepts_large_boxes_but_rejects_ineligible_parameters(p: &Image) uses alloc {
+    let d = searched(&p,b"upper");
+    let mut ranges: Vec<domain::Axis> = vec_new();
+    lmin_rows::ranges(&d,&mut ranges);
+    assert d.axes.len() == 256 && ranges.len() == 256;
+    for i in 0usize..256 {
+        let a = ranges[i];
+        assert d.axes[i] == core_ids::INTTY_I64 && a.lower && a.upper;
+        assert a.lo == -9223372036854775808 && a.hi == 9223372036854775807 && a.hi-a.lo == 18446744073709551615;
+    }
+    assert refused(&p,b"over") && refused(&p,b"mutating") && refused(&p,b"positive") && refused(&p,b"nothing");
+    let b = searched(&p,b"borrowed");
+    assert b.axes.len() == 3 && widest(&b,0,b"-128",b"127") && widest(&b,1,b"0",b"65535") && widest(&b,2,b"0",&COUNT);
+    let mut mixed: Vec<domain::Axis> = vec_new();
+    lmin_rows::ranges(&b,&mut mixed);
+    let mut least = cert_text::list();
+    let mut most = cert_text::list();
+    for i in 0usize..3 {
+        let low = lmin_rows::digits(mixed[i].lo);
+        let high = lmin_rows::digits(mixed[i].hi);
+        cert_text::push(&mut least,&low);
+        cert_text::push(&mut most,&high);
+    }
+    assert entries_are(&least,0,b"-128 0 0") && entries_are(&most,0,b"127 65535 18446744073709551615");
+    borrowed_arguments(&p,&least);
+    borrowed_arguments(&p,&most);
 }
 
 // ---- The coordinates of a fit ------------------------------------------------
@@ -258,7 +278,21 @@ fn entries_are(all: &List, from: usize, words: &[u8]) -> bool uses alloc {
     after.len() == 0
 }
 
-fn nested_records_round_trip_through_emitted_source_and_interpreter(p: &Image) uses alloc,io {
+// Keep the fixture's hand-written reference body. Only the renamed target
+// receives the emitted result. A second function returns its scalar argument
+// so that the same four-field output layout must reject it.
+fn emit(source: &[u8], text: &[u8]) uses io {
+    let declaration = b"fn second(y: &Data, z: u16) -> Data { y }";
+    let start = std::bytes::find(&source,&declaration,0);
+    assert start != source.len();
+    let end = start+declaration.len();
+    print_bytes(&source[0..end-3]);
+    print_bytes(&text);
+    print_bytes(&source[end-2..source.len()]);
+    print_bytes(b"\nfn other(y: &Data, z: u16) -> u16 { z }\n");
+}
+
+fn nested_records_round_trip_through_emitted_source_and_interpreter(p: &Image, source: &[u8], generated: bool) uses alloc,io {
     let first = named(&p,b"first");
     let second = named(&p,b"second");
     let mut s = lnum_shape::shape();
@@ -289,7 +323,8 @@ fn nested_records_round_trip_through_emitted_source_and_interpreter(p: &Image) u
     // The body of `rebuilt` in the package is this text.
     let text = lnum_shape::answer(&p,second,&leaves);
     assert std::bytes::starts_with(&text,&REBUILT) && equal(&text[REBUILT.len()..text.len()],b"] }, high: ((y.high as i64)) as u32 }");
-    let rebuilt = named(&p,b"rebuilt");
+    if source.len() > 0 { emit(&source,&text); }
+    let rebuilt = if generated { second } else { named(&p,b"rebuilt") };
     let mut x = int_state::exec(&p);
     for active in 0u64..2 {
         let mut r = lnum_rows::empty();
@@ -316,6 +351,12 @@ fn nested_records_round_trip_through_emitted_source_and_interpreter(p: &Image) u
         let measured = lnum_measure::one(&mut x,&p,rebuilt,&s,&r,&e,0,&mut m,&mut problem);
         assert measured && m.cells.len() == 4;
         for i in 0usize..4 { assert m.cells[i] == r.cells[i]; }
+        if generated {
+            let mut wrong = lnum_measure::labels();
+            let other = named(&p,b"other");
+            let accepted = lnum_measure::one(&mut x,&p,other,&s,&r,&e,0,&mut wrong,&mut problem);
+            assert !accepted && equal(&problem,b"interpreter result does not match its declared type");
+        }
     }
 }
 
@@ -343,10 +384,19 @@ fn main() -> u8 uses alloc,env,fs,io {
     let mut n = bytes.len();
     while n > 0 && bytes[n-1] == 10 { n -= 1; }
     let p = match image::decode(&schema,ty,&bytes[0..n]) { Some(found) => found, None => { return 2; }, };
+    let mode = argument(3);
+    let generated = equal(&mode,b"--generated");
+    let mut source: Vec<u8> = vec_new();
+    if equal(&mode,b"--emit") {
+        let path = argument(4);
+        let original = match std::fs::read(&path,1048576) { Ok(data) => data, Err(_) => { return 2; }, };
+        if original.len() == 0 { return 2; }
+        put(&mut source,&original);
+    } else if mode.len() > 0 && !generated { return 2; }
     search_offsets_are_exact_through_the_interpreter(&p,&directory);
     search_pool_checks_every_coordinate_and_rejects_floats(&p,&directory);
     search_accepts_large_boxes_but_rejects_ineligible_parameters(&p);
-    nested_records_round_trip_through_emitted_source_and_interpreter(&p);
+    nested_records_round_trip_through_emitted_source_and_interpreter(&p,&source,generated);
     rejects_non_cartesian_domains_and_mismatched_or_oversized_layouts(&p);
     0
 }

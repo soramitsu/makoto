@@ -1,0 +1,62 @@
+; Replace the continuation reached on a type memo miss. The hit
+; performs the same second read, and both guards pay the same debit.
+(thm ZakEntry
+  (Pi ptr PdUnary len BiI max BiI a BiI depth BiI A CxCmd B CxCmd
+    (-> (ZakLift A B)
+        (ZakLift (CpGuard ptr len max a depth (CpMemo ptr len max a A))
+                 (CpGuard ptr len max a depth (CpMemo ptr len max a B)))))
+  (fn ptr PdUnary len BiI max BiI a BiI depth BiI A CxCmd B CxCmd sub (ZakLift A B)
+    (let hit (CxAdd max a Pk6 (fn r BiI (CxGet ptr len r CxSome)))
+    (let test (fn arm CxCmd saved MsWord (CxIf (McWordEq saved McZero) arm hit))
+    (let read (fn arm CxCmd p BiI (CxGet ptr len p (test arm)))
+    (let memo (CpMemo ptr len max a)
+    (let lift (ZakAdd max a Pk6 (read A) (read B)
+          (fn p BiI (ZakGet ptr len p (test A) (test B)
+            (fn saved MsWord (ZakIf (McWordEq saved McZero) A B hit hit sub (ZakRef hit))))))
+    (let pay (fn arm CxCmd mid BiI (CxPay mid (memo arm)))
+    (let debit (fn arm CxCmd (CxBudget (fn before BiI (CxSub max before Pk1 (pay arm)))))
+    (let charge (fn h RwAddr b BiI
+          (ZakMinus max b Pk1 (pay A) (pay B)
+            (fn mid BiI G RwAddr old BiI (lift G mid)) h b))
+    (let closed (fn arm CxCmd loose MsWord (CxIf (McWordEq loose McZero) (debit arm) CxNone))
+    (let slot (fn arm CxCmd c BiI (CxGet ptr len c (closed arm)))
+    (let add (fn arm CxCmd (CxAdd max a Pk3 (slot arm)))
+    (let check (fn arm CxCmd (CxBudget (fn b BiI (CxIf (BiEq b BiZ) CxNone (add arm)))))
+      (ZakIf (BiLt FgLimit depth) CxNone CxNone (check A) (check B) (ZakRef CxNone)
+        (fn h RwAddr b BiI
+          (ZakIf (BiEq b BiZ) CxNone CxNone (add A) (add B) (ZakRef CxNone)
+            (ZakAdd max a Pk3 (slot A) (slot B)
+              (fn c BiI (ZakGet ptr len c (closed A) (closed B)
+                (fn loose MsWord
+                  (ZakIf (McWordEq loose McZero) (debit A) (debit B) CxNone CxNone
+                    charge (ZakRef CxNone))))))
+            h b)))))))))))))))))
+
+; Each miss supplies the same tag and two operands to both arms.
+; Specialize the lifted command to successful exits of synth.
+(thm ZakGuard
+  (Pi idx JwIndex addr JzAddr len JzSize max BiI A ZafArm B ZafArm
+    (-> (ZakSub A B)
+        (ZakIncl (ZafRun idx addr len max A) (ZafRun idx addr len max B))))
+  (fn idx JwIndex addr JzAddr len JzSize max BiI A ZafArm B ZafArm sub (ZakSub A B)
+      t MsWord d BiI S RwAddr b BiI E RwAddr r BiI w MsWord
+    (let ptr (addr S) (let size (len S) (let a (idx t)
+    (let send (fn arm ZafArm k MsWord x MsWord y MsWord (JzSend (arm t d k x y)))
+    (let arg (fn arm ZafArm k MsWord x MsWord s BiI (CxGet ptr size s (send arm k x)))
+    (let second (fn arm ZafArm k MsWord x MsWord (CxAdd max a Pk2 (arg arm k x)))
+    (let first (fn arm ZafArm k MsWord f BiI (CxGet ptr size f (second arm k)))
+    (let tag (fn arm ZafArm k MsWord (CxAdd max a Pk1 (first arm k)))
+    (let fields (fn arm ZafArm (JzFields ptr size max a (send arm)))
+      (ZakEntry ptr size max a d (fields A) (fields B)
+        (ZakGet ptr size a (tag A) (tag B)
+          (fn k MsWord
+            (ZakAdd max a Pk1 (first A k) (first B k)
+              (fn f BiI
+                (ZakGet ptr size f (second A k) (second B k)
+                  (fn x MsWord
+                    (ZakAdd max a Pk2 (arg A k x) (arg B k x)
+                      (fn s BiI
+                        (ZakGet ptr size s (send A k x) (send B k x)
+                          (fn y MsWord
+                            (ZakSend (A t d k x y) (B t d k x y) (sub t d k x y))))))))))))
+        S b (CxExit E r w) (fn h RwAddr budget BiI False) False))))))))))))

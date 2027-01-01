@@ -126,17 +126,3 @@ pub fn select<T>(
     });
     Ok((index, rule))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bands_follow_timings_and_do_not_chain_near_ties() {
-        let scores = [(8, 100.6), (5, 100.3), (2, 100.0), (1, 102.1)];
-        assert_eq!(within(&scores, SCREEN_BAND), [8, 5, 2]);
-        assert_eq!(within(&scores, TIE_BAND), [5, 2]);
-        assert_eq!(within(&scores, PRIMARY_BAND), [2]);
-        assert_eq!(within(&[(2, 104.), (5, 99.)], TIE_BAND), [5]);
-    }
-}

@@ -1,0 +1,56 @@
+// Match the diagnostic in the recorded human transcript to a single JSON
+// error. A failed comparison cannot also return a successful proof event.
+use cert_value::NONE;
+use cert_value::find;
+use cert_value::text_is;
+
+fn refusal(lines: &[u8], recorded: &[u8], counterexample: bool) -> bool uses alloc {
+    let prefix = b"error[K0603]: ";
+    let at = std::bytes::find(&recorded,&prefix,0);
+    if at == recorded.len() || at > 0 && recorded[at-1] != 10 { return false; }
+    let first = at+prefix.len();
+    let last = std::bytes::find(&recorded,b"\n",first);
+    if first == last || counterexample && std::bytes::find(&recorded[first..last],b"inputs [42]",0) == last-first { return false; }
+
+    let mut found = false;
+    let mut start = 0usize;
+    while start < lines.len() decreases lines.len()-start {
+        let end = std::bytes::find(&lines,b"\n",start);
+        let mut d = cert_value::new();
+        let mut why: Vec<u8> = vec_new();
+        let msg = cert_json::any(&lines[start..end],&mut d,&mut why);
+        if msg == NONE || !text_is(&d,find(&d,msg,b"schema"),b"makoto.kamotsu.message.v0") { return false; }
+        let tag = find(&d,msg,b"kind");
+        if text_is(&d,tag,b"learn") || text_is(&d,tag,b"refinement") || text_is(&d,tag,b"equivalence") { return false; }
+        if text_is(&d,find(&d,msg,b"severity"),b"error") {
+            if found || !text_is(&d,tag,b"diagnostic") || !text_is(&d,find(&d,msg,b"code"),b"K0603")
+                || !text_is(&d,find(&d,msg,b"message"),&recorded[first..last]) { return false; }
+            found = true;
+        }
+        start = end;
+        if start < lines.len() { start += 1; }
+    }
+    found
+}
+
+fn check() -> Option<bool> uses alloc,env,fs,io {
+    let mode = std::file_args::path_argument(1)?;
+    let lines = std::file_args::read_argument(2,16777216)?;
+    let saved = std::file_args::read_argument(3,16777216)?;
+    if std::bytes::equal(&mode,b"refused") { return Some(refusal(&lines,&saved,false)); }
+    if std::bytes::equal(&mode,b"counterexample") { return Some(refusal(&lines,&saved,true)); }
+    let mut d = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let root = cert_json::any(&saved,&mut d,&mut why);
+    let event = ltrain_messages::message(&mut d,&lines,b"refinement");
+    if root == NONE || event == NONE { return None; }
+    let claim = find(&d,root,b"refinement");
+    Some(text_is(&d,find(&d,claim,b"status"),b"proved")
+        && text_is(&d,find(&d,event,b"item"),b"step::exact")
+        && text_is(&d,find(&d,event,b"as"),b"step::preview")
+        && cert_value::same(&d,claim,&d,find(&d,event,b"refinement")))
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match check() { Some(ok) => { if ok { return 0; } 1 }, None => 1, }
+}

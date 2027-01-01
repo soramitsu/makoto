@@ -139,7 +139,7 @@ unit entry are checked structurally.
 
 The general theorem is conditional on the raw propositions and matching
 inventory. Its typed statement transport is specific to this reviewed
-package. The source compiler, Rust observer and native receipt linkage
+package. The source compiler, observer and native receipt linkage
 are external. Execution and generation share checked syntax decoding.
 This proof establishes no correspondence to the deployed runtime.
 

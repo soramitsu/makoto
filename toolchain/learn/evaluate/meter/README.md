@@ -135,7 +135,7 @@ call reaches the depth limit. The second call starts at depth zero and
 uses the remainder of the same step budget. In `eager(0)` the ordinary
 checked runner enumerates the guard in `unresolved` and fails the
 precondition of `positive`. The metered runner follows the
-[interpreter](../../../../crates/makoto-interp/src/spec_eval.rs).
+[interpreter](../../../interp/int_eval.mkt).
 It charges both sides of the equality, keeps the first unknown and
 settles the disjunction with `n == 0`. The test checks the ordinary
 failure and the metered result independently.
@@ -148,9 +148,10 @@ can stop a call earlier.
 
 The evaluator withholds the report if a check remains unknown, even
 outside the entry preconditions. A later failed assertion or
-postcondition can still supply a more specific diagnostic. The legacy
-[Learn command](../../../../crates/kamotsu/src/commands/learn/exact/explore.rs)
-can return a value with such unknown checks. This difference and the
+postcondition can still supply a more specific diagnostic. The package
+[evaluator](../../evaluate_command/leval_execute.mkt) checks undecided entry
+preconditions separately and can return a value when a different check
+remains unknown. This difference and the
 ordering of nested failures still need resolution.
 The evaluator supplies no proof or release evidence.
 

@@ -367,9 +367,8 @@ Run it with the same two arguments as the publication check.
 Outside a package, a table creates a standalone Makoto 0.2 library.
 Inside a package without a `model` module, omitting `--as` also creates
 a separate library with `model::predict`. An explicit `--as` must name
-a module in the current package when there is one. Learning into an
-existing module and learning from an `--item` teacher still have legacy
-callers.
+a module in the current package when there is one. The [training dispatcher](../toolchain/learn/training/ltrain_dispatch.mkt)
+handles both existing modules and `--item` teachers.
 
 Both workflows accept `BigInt`, `BigUint` and every machine integer.
 The package of an `--item` function must select Makoto 0.2. These
@@ -531,8 +530,13 @@ The source digests differ and the review digests match. A package with
 an unsealed public function gets a null review digest.
 
 The evaluator checks contracts on the supplied calls. It issues no proof
-or approval. The separate command `kamotsu --message-format json learn --evaluate`
-still supplies the `makoto.learn.evaluate.v1` format.
+or approval. For a checked package, use
+`kamotsu --message-format json learn --evaluate` to get the
+`makoto.learn.evaluate.v1` format. The [package evaluator](../toolchain/learn/evaluate_command/leval_command.mkt)
+checks the original package and any separate package given by `--model`.
+An open proof obligation in a dependency prevents it from reporting results.
+The [linked evaluation check](../toolchain/learn/evaluate_command/linked-check.sh)
+exercises both paths with a dependency that imports the standard library.
 
 ## Try an example
 
@@ -873,8 +877,8 @@ in the [teacher](../toolchain/learn/memory/oracle.mkt).
 On success, `model::predict` needs only the frozen model and the input
 row. Run the standalone
 client with `sh toolchain/learn/memory/check.sh target/toolchain/makoto-seed`.
-The Kamotsu command still uses its [wide record adapter](../crates/kamotsu/src/commands/learn/bit_tree.rs)
-and the [legacy fitter](../crates/makoto-learn/src/memory/fit.rs).
+Kamotsu’s [wide record adapter](../toolchain/learn/wide_command/lwide_fit.mkt)
+passes the checked teacher to the [memory learner](../toolchain/learn/memory/memory.mkt).
 
 The fitter isolates fields with observed effects by changing groups
 of fields. The [region builder](../toolchain/learn/memory/regions.mkt)
@@ -959,7 +963,7 @@ uses the checked teacher to label N complete records and up to 65,536
 additional queries, which may include repeats and the all-zero record.
 Every call must succeed.
 
-The [learner](../crates/makoto-learn/src/induction.rs) first isolates
+The [learner](../toolchain/learn/wide_command/lwide_induce.mkt) first isolates
 fields with an observed effect by changing groups of fields in complete
 records. Its inputs are anonymous numbers, widths, whole answers and a
 teacher callback. Field paths are resolved when emitting the result.
@@ -968,7 +972,7 @@ checked teacher to choose further queries.
 It treats each scalar as a single value, with no digit expansion, learned
 coefficients or separate predictors for individual output positions.
 
-The [search](../crates/makoto-learn/src/induction/search.rs) begins with
+The [search](../toolchain/learn/induction/search.mkt) begins with
 one training record. Two expressions of the same type belong to one
 class when they have the same result or fault on every current witness.
 Keep one representative of each class and compose representatives in
@@ -1047,9 +1051,8 @@ The guided session reads comparison values from checked Core. The opaque
 session accepts up to 64 distinct probe values. The bit session requests
 a single bit on fresh sweep records. The feedback session
 caches the teacher’s first 32 comparison orderings with each new label.
-Kamotsu still uses the [command's checker](../crates/makoto-learn/src/induction/counterexamples.rs)
-for the full set of modes. Each checker
-reuses answers for duplicate rows, including training rows. Absent
+Kamotsu uses the same [checked session](../toolchain/learn/induction/checked.mkt)
+for all modes. Each session reuses answers for duplicate rows, including training rows. Absent
 optional payloads use zero padding. Interventions and probes together
 can make at most 65,536 new teacher calls by default. The `opaque`, `bit`
 and `feedback` modes can raise this limit explicitly. All modes cache at most 16,777,216
@@ -1071,13 +1074,13 @@ the budget. This can cost close to 65,536 calls on an ordinary pair of
 words. A single exceptional pair outside the grid can still escape.
 
 Use `--induce --ranking adaptive --counterexamples opaque` when you can
-query a teacher but cannot inspect its implementation. The Rust API
-accepts `Counterexamples::Opaque` with `induction::learn_checked` and a
-callback. Neither path uses teacher code to choose inputs. Prefer
+query a teacher but cannot inspect its implementation. In Makoto, start a
+`checked::opaque` session and answer requests with labels. Both interfaces
+choose inputs from observations alone. Prefer
 `auto` if rare exceptions are concentrated at pairs of small integers.
 
 After the same boundary and relationship checks, the
-[black-box generator](../crates/makoto-learn/src/induction/explore.rs)
+[black-box generator](../toolchain/learn/induction/explore.mkt)
 tries other shift counts in both directions, takes one sample in each
 of 4,096 equal bins per wide field, then pairs values near the word
 maximum and powers of two. When a pair sweep finds a discrepancy,
@@ -1115,8 +1118,9 @@ layout can test all 64 × 64 combinations. For more fields the product
 can be truncated. Neighborhood checks also count toward the call limit.
 An irrelevant list can reduce small-value coverage at a fixed limit.
 
-Use `induction::learn_opaque` in Rust to set the optional values and
-limit together. Pass `&[]` for the values to use only teacher responses.
+The last two arguments of `checked::opaque` are the optional values
+(`&[u64]`) and the call limit (`usize`). Use an empty slice for label-only
+exploration.
 A hidden exception at a single arbitrary pair has no observable effect
 until that pair is queried. The list helps only if its contents supply
 useful information.
@@ -1125,7 +1129,7 @@ Use `--induce --ranking adaptive --counterexamples bit` when the teacher
 can return one extra boolean on request. For the first 32 executed
 integer `==` and `!=` tests, count how often the left operand was less
 than the right. Return true for an odd count, false for an even count
-or no tests. The CLI computes this [parity bit](../crates/makoto-learn/src/induction/bit.rs)
+or no tests. The CLI computes this [parity bit](../toolchain/learn/wide_command/lwide_program.mkt)
 inside the teacher callback. The Makoto studies use the
 [same reduction](../toolchain/learn/induction/comparisons.mkt) on a
 packed trace. The learner receives no operands, comparison
@@ -1225,7 +1229,7 @@ The next pass adds 608 ordinary probes. Each group of eight
 intervals has 28 fixed probes, for 448 across the grid. Another
 160 vary with the group's position. Every 64 intervals, the
 groups use columns 0, 1, 2, 3, 3, 2, 1 and 0 of the
-[staggered probe table](../crates/makoto-learn/src/induction/bit.rs).
+[staggered probe table](../toolchain/learn/induction/bit_spacing.mkt).
 The second half of each block of sixteen reflects the offsets.
 
 For example, interval 3 uses 13/16 in the outer two blocks of
@@ -1357,12 +1361,13 @@ ordinary probes and neighbor checks need only labels. A cached row is
 never queried again to obtain a bit. The paired study’s
 [comparison teacher](../toolchain/learn/induction/comparisons.mkt)
 computes parity over the less-than results among the first 32 comparisons.
-Kamotsu still uses `induction::learn_with_bit` with the same request flag
-and a callback returning `Ok((label, Some(bit)))` or `Ok((label, None))`.
+Kamotsu starts a `checked::bit` session. When `checked::requested` is true,
+it passes the label and `Some(bit)` to `checked::answer_bit`. Otherwise
+it requests the label alone.
 
 Use `--induce --ranking adaptive --counterexamples feedback` if the
 teacher can report comparison orderings. This is a stronger interface
-than a label-only callback. The [interpreter](../crates/makoto-interp/src/lib.rs)
+than a label-only callback. The [teacher adapter](../toolchain/learn/wide_command/lwide_teacher.mkt)
 returns the result plus the left-to-right ordering (less, equal or
 greater) at the first 32 executed `==` or `!=` tests on machine integers
 up to 64 bits. The learner receives no operands, field names, comparison
@@ -1370,7 +1375,7 @@ locations, teacher source or candidate values. Repeated queries can
 reveal guard constants, so enable this only when that disclosure is
 acceptable. The CLI rejects `--probe-values` in this mode.
 
-The [search](../crates/makoto-learn/src/induction/feedback.rs) sweeps
+The [search](../toolchain/learn/induction/feedback.mkt) sweeps
 one word at a time. When corresponding comparisons at opposite ends
 of a field have different orderings, it bisects the field to seek
 equality. Holding a match fixed can expose the next comparison behind
@@ -1387,9 +1392,10 @@ ends the pass. If all predictions agree, ordinary opaque exploration
 continues with the remaining allowance. See the [multiple-exception
 benchmark](learn-adaptive.md#multiple-isolated-exceptions).
 
-In Rust, `induction::learn_with_feedback` accepts a callback returning
-`Result<(u64, Vec<std::cmp::Ordering>), String>`. The same input is
-queried at most once. Cached training rows have labels alone. Trace
+For a `checked::feedback` session, pass the label and ordering codes to
+`checked::answer_orders`. The [command](../toolchain/learn/wide_command/lwide_program.mkt)
+encodes less, equal and greater as 1, 2 and 3. It queries each input at
+most once. Cached training rows have labels alone. Trace
 positions follow execution order and can refer to different comparisons
 when control flow changes. Missing observations, nonmonotone operands
 or comparisons outside the recorded prefix can hide a guard. The
@@ -1397,7 +1403,7 @@ or comparisons outside the recorded prefix can hide a guard. The
 the two interfaces on identical cases.
 
 On a disagreement the learner can try a
-[conditional expression](../crates/makoto-learn/src/induction/opaque.rs)
+[conditional expression](../toolchain/learn/induction/opaque.mkt)
 for up to six fields without boolean axes. It varies the other inputs
 and bisects both sides of a hit to locate a constant answer on a single
 field's interval. It checks both edges, the middle and the immediately
@@ -1416,7 +1422,7 @@ axes, including both orders. The teacher supplies the actual result of
 each query. The expression search has no access to its implementation.
 
 When the boundary and relationship passes find at most four distinct
-disagreements, the [comparison collector](../crates/makoto-learn/src/induction/comparisons.rs)
+disagreements, the [comparison collector](../toolchain/learn/induction/operands.mkt)
 reads at most 32 distinct unsigned values from executable comparisons
 and integer match patterns. It can follow immutable local constants,
 simple constant arithmetic and casts. It stays within the selected
@@ -1427,9 +1433,8 @@ On layouts with at most six fields, guidance tries up to 4,096 combinations
 of those values and zero, respecting the shared query cap. If it sees no
 disagreement, the small-value grid uses the remaining budget. Indirect
 conditions, comparisons in callees and opaque teachers can still hide
-exceptions. The Rust entry point
-`induction::learn_checked_with_core` requires the checked program and
-teacher ID for `Counterexamples::Guided`.
+exceptions. Pass the checked Core bytes and teacher index as the final two
+arguments to `checked::guided`.
 
 If no correction fits, the learner reopens all fields and fits the combined
 observations using the remaining work. For up to four exceptional rows
@@ -1553,7 +1558,7 @@ term's coefficient and pairs of zero-based axis and place indices.
 The `makoto-representation/1` report compares the teacher, predictor and
 emitted function on the initial records and separate random and boundary
 panels. The example takes 1,366 additional calls to fit 16 terms, then
-checks 5,120 rows. For proof replay use the legacy Kamotsu command with
+checks 5,120 rows. For proof replay run `kamotsu learn` with
 `--learn-representation --samples N --max-error 0`. It uses static selection
 and excludes `--discover`, `--architecture`, `--optimize`, native timing,
 probes and structured options.
@@ -1595,7 +1600,7 @@ policy and proof scripts, leaving the previous proof lock behind.
 Use 2 through 65,536 samples and zero maximum error. For the
 [optional array example](#fit-bit-trees-in-a-library), set
 `MAKOTO_DISCOVER_CHECKED` to the private checked compiler.
-Proof results still require the legacy Kamotsu command with
+For proof results, run `kamotsu learn` with
 `--discover --samples N --max-error 0`. That flag bypasses architecture
 selection and excludes `--architecture`, `--optimize`, native timing,
 probes and structured options.
@@ -1633,7 +1638,7 @@ verify or reproduce an answer stops publication without a fallback search.
 ## Choose a model on wide records
 
 Use `--samples N --max-error 0` and omit `--architecture` to run
-[automatic wide-record search](../crates/makoto-learn/src/wide.rs).
+[automatic wide-record search](../toolchain/learn/wide/selection.mkt).
 Explicit `--architecture auto` does the same. Kamotsu uses this search
 when the fixed signature is outside the ordinary numeric layout and
 the unsigned layout below applies. Existing numeric, sequence, graph
@@ -1666,8 +1671,8 @@ directly, run `sh toolchain/learn/wide/check.sh target/toolchain/makoto-seed`
 from the repository root. The [checks](../toolchain/learn/wide/selection_tests.mkt)
 keep the same 24 input columns while changing the labels from a constant
 to a copy and then a bit reversal. They check the winning model against
-all 256 rows. The [command adapter](../crates/kamotsu/src/commands/learn/bit_tree.rs)
-still uses the Rust selector for emission and the two fresh panels.
+all 256 rows. The [command adapter](../toolchain/learn/wide_command/lwide_fit.mkt)
+uses this selector and [validates the result on two fresh panels](../toolchain/learn/wide_command/lwide_validate.mkt).
 
 ## Learn binary decisions on wide records
 
@@ -1679,11 +1684,11 @@ The result must be `u8`, `u16`, `u32` or `u64`. This mode uses static selection.
 It fits a binary decision tree for each result bit. Every input bit is eligible
 at each split, including bits at other positions in other fields. For
 example, a high bit in one input can determine the low bit of a result.
-The [fitter](../crates/makoto-learn/src/bit_tree.rs) sees integer rows,
+The [fitter](../toolchain/learn/bit_tree/forest.mkt) sees integer rows,
 field widths and numerical answers. It scores decisions by the reduction
 in Gini impurity. It receives no source expressions or field names.
 
-The [emitter](../crates/makoto-learn/src/bit_tree/emit.rs) turns aligned
+The [emitter](../toolchain/learn/bit_tree/render.mkt) turns aligned
 decisions into parallel word operations when all the learned tests agree
 on the correspondence of input and output positions. Other trees keep
 their individual decisions. Kamotsu rechecks the emitted source against the
@@ -1845,9 +1850,9 @@ or budget returns `None`. Otherwise, read `row = state.next` and stop at
 `views::observe(&mut state, row, &label)`. A wrong row or a change in
 output width returns false and leaves the request outstanding.
 The [geometry learner](../toolchain/learn/geometry/learn.mkt)
-uses the scalar interface when it resumes a cut search. `kamotsu learn` still
-uses the [Rust sampler](../crates/makoto-learn/src/geometry.rs) to collect
-typed arguments, step counts and reports.
+uses the scalar interface when it resumes a cut search. The [numeric adapter](../toolchain/learn/numeric_command/lnum_measure.mkt)
+uses the same sampler to gather typed arguments and step counts for
+`kamotsu learn`.
 
 Inspect `observations.probes` in `learn.json` for the ordered zero-based
 `indices`, original pool size, sampling method and final `views`. In the
@@ -2187,7 +2192,8 @@ batch, checks the target on the same arguments and runs the package tests
 and examples. The specification stays unchanged. These observations cover
 the given inputs only. Native timing and proof qualification remain separate.
 
-Structured results still use the legacy command.
+The [structured learner](../toolchain/learn/structured_command/lstr_package.mkt)
+prepares the training rows, validates each candidate and supplies native timing cases.
 
 | Input signature | Example JSON row | Features |
 | --- | --- | --- |
@@ -2223,7 +2229,7 @@ inputs are rejected. Inspect `model.encoder`, `model.features` and
 its own `root?` column. This lets the model distinguish a missing history
 from a present record whose readings are all zero.
 
-For functions with matching exact result contracts, legacy Kamotsu can also try
+For functions with matching exact result contracts, Kamotsu can also try
 reading fields or sequence endpoints directly. Proof replay checks the
 result on the full contract domain, including deeper nodes or longer inputs.
 For some graph scores the generator can combine degree and neighbor sums
@@ -2498,9 +2504,10 @@ unchanged, native selection can compare writing directly into the
 output arrays with a separate final pass. For an edgeless graph the
 emitter can skip propagation if it can establish a constant answer.
 
-In Rust, pass `Scope::Root` or `Scope::Nodes` to
-[`hidden_graph::fit_multi`](../crates/makoto-learn/src/hidden_graph/search.rs)
-and `MultiNetwork::predict`. Labels are grouped by graph, then by
+Pass `false` for a single root or `true` for every active vertex as the
+last argument to both [`search::fit_multi`](../toolchain/learn/hidden_graph/search.mkt)
+and [`network::predict_multi`](../toolchain/learn/hidden_graph/network.mkt).
+Labels are grouped by graph, then by
 vertex, then by channel. Use a single row per rooted graph and one
 row per active vertex in index order for all-node prediction.
 
@@ -2567,7 +2574,7 @@ score(node) = clip(dot(readout, state(node)) + bias)
 An absent child contributes zero. Each child position has its own
 matrix. Every node uses the same matrices, with each channel clipped
 to a byte. Only the teacher's scalar score on each subtree is observed.
-The [bounded search](../crates/makoto-learn/src/hidden_fold.rs) can miss
+The [bounded search](../toolchain/learn/hidden_fold/train.mkt) can miss
 valid models. Check `model.payload_weights`, `child_weights`, `readout`
 and `subtree_max_error` in the report. Generated code packs the hidden
 bytes into a single `u32` so one call per child supplies every channel.
@@ -2654,11 +2661,10 @@ Its decreasing counter starts at `u64::MAX`. There is no training-depth
 cutoff. Both checked and release C lower these calls to an explicit stack
 of pending work. The first 32 frames use fixed local storage. Additional
 frames use heap pages and are released during traversal. Native call stack
-usage is independent of depth. The [interpreter](../crates/makoto-interp/NOTES.md)
+usage is independent of depth. The [interpreter](../toolchain/interp/int_run.mkt)
 borrows subtrees and saves pending work on the heap for direct child
-folds. Use `TreeInput` to release very deep inputs iteratively. The
-default interpreter retains its step budget. Explicit `with_limits`
-call-depth limits still count every recursive call.
+folds. Its [execution limits](../toolchain/interp/int_state.mkt) retain
+the step budget. An explicit depth limit counts every recursive call.
 Use the native proof profile for recursive records.
 Proof replay establishes the sealed postconditions.
 Test deeper trees independently because a rule that fits every training
@@ -3471,7 +3477,7 @@ continuation. Every proposal must match all observed stops and
 continuations, including truncated prefixes. Compact decision trees
 remain available. The search is bounded and can miss valid rules.
 
-Both Rust and generated Makoto can compute a first stop in advance when
+Both the learner and the emitted function can compute a first stop in advance when
 the guard reads only fixed channels, even if another output channel
 changes. A changing operand or a test on the wrapping position byte
 requires evaluating the rule during generation. For additive tree
@@ -4774,11 +4780,13 @@ the result of the next call. To require a reusable mutable transition, pin
 `--equivalence full-state` or `--equivalence lean-full-state` on both
 comparison and replay.
 
-Rust callers can use [`makoto_core::equivalence::prove`](../crates/makoto-core/src/equivalence.rs)
-with a validated, obligation-checked program, two distinct function IDs and
-a `Mode`. The returned evidence records the method and scope. Kamotsu adds
-the model digests and package metadata used for replay. These claims apply
-to executable Core before native code generation.
+After package validation and obligation checks, Kamotsu calls
+[`lcmp_claim::prove`](../toolchain/learn/compare_command/lcmp_claim.mkt)
+with the checked Core image, two distinct function IDs and a `Claim`.
+The claim selects the scope, mode and any observation paths.
+The proof records its method and scope. Kamotsu binds the evidence to the
+model digests and package metadata used for replay. These claims apply to
+executable Core before native code generation.
 
 #### Check a full-state comparison in Lean
 
@@ -4796,7 +4804,7 @@ kamotsu --package examples/learn-nested-opaque learn --compare \
 kamotsu --package "$out/lean" learn --check-equivalence --equivalence lean-full-state
 ```
 
-For each entry, [Core](../crates/makoto-core/src/equivalence/lean.rs)
+For each entry, the [Makoto translator](../toolchain/learn/compare_command/lcmp_lean_body.mkt)
 generates a separate Lean definition. Both receive the same initial values
 and a shared family of arbitrary total functions, one per opaque helper.
 Each call supplies its ordinal and every argument as it stood before the
@@ -4813,7 +4821,7 @@ vector access. Reversing the order of two mutable arguments must make
 the field check fail. The package proof still needs the full loop and
 helper comparison below.
 
-The [loop semantics](../crates/makoto-core/src/equivalence/lean/Semantics.lean)
+The [loop semantics](../toolchain/learn/compare_command/lcmp_lean_text.mkt#L9)
 defines successful execution by a finite sequence of steps. Each step
 executes the guard, including writes on its false path. Lean checks the
 initial invariant and the invariant and strict rank decrease on every
@@ -4827,7 +4835,7 @@ The [loop alignment example](../examples/learn-loop-alignment/README.md)
 compares two nested loops with a single loop that makes the two inner
 calls explicitly. Use the same commands with
 `--package examples/learn-loop-alignment` on the comparison and a fresh
-output path. The [alignment lemmas](../crates/makoto-core/src/equivalence/lean/Alignment.lean)
+output path. The [alignment lemmas](../toolchain/learn/compare_command/lcmp_lean_text.mkt#L116)
 also handle these changes in either direction.
 
 * A fixed loop can match straight-line code or a different fixed loop
@@ -4850,8 +4858,8 @@ per-entry statistics in `equivalence.safety_checks`. Replay regenerates
 these from the two bodies.
 
 The trusted boundary includes validated Core, package obligations, the
-symbolic safety check and the Rust translation into Lean. Checked
-arithmetic uses its machine bits on that proven domain. The mode supports
+symbolic safety check and the [translation into Lean](../toolchain/learn/compare_command/lcmp_lean_module.mkt).
+Checked arithmetic uses its machine bits on that proven domain. The mode supports
 Copy values, including records, fixed arrays and tagged values. Core
 imposes no fixed loop nesting limit. Syntax, work, memory and Lean proof
 budgets still apply. Induction needs no fixed trip bound. Automatic
@@ -4860,7 +4868,7 @@ Remaining induction points require compatible state layouts, an invariant
 and a decreasing rank. Unsupported transformations, missing Lean tools or
 an open proof goal leave the comparison unproved.
 
-The [Lean translator](../crates/makoto-core/src/equivalence/lean/values.rs)
+The [expression translator](../toolchain/learn/equivalence/lean_expr.mkt)
 uses fixed-length vectors for arrays longer than 16 elements. For example,
 the full-state theorem for `kittens::learned_pounce` includes a 4,096-byte
 field as `Vector (BitVec 8) 4096`. Equality covers every byte, even when
@@ -4868,10 +4876,13 @@ an opaque helper replaces the record. The translator splits large array
 literals into a balanced tree of vector appends and supplies each length
 explicitly. This keeps the generated terms within Lean's recursion limit.
 
-Rust callers can use `makoto_core::equivalence::lean::generate` to inspect
-the generated theorem and its pending report. Kamotsu checks the module and
-its axiom dependencies before recording success. Replay regenerates the
-module and repeats both checks. The `equivalence.lean` section in
+[`lcmp_lean::generate`](../toolchain/learn/compare_command/lcmp_lean.mkt)
+writes the theorem into the caller’s buffer and returns the index of its
+pending report. Kamotsu checks the module and its axiom dependencies and
+runs `leanchecker` before recording success. Replay regenerates the
+module and repeats the checks. The [writeback test](../toolchain/learn/equivalence/check.sh)
+requires Lean to accept the original theorem and reject a change to the
+candidate’s final mutable byte alone. The `equivalence.lean` section in
 `learn.json` records the theorem, source and kernel digests, version,
 protocol and axiom list.
 
@@ -4992,7 +5003,7 @@ all other edges preserve the ordering. Every intermediate candidate
 must meet any deadline and absolute resource limits. The report includes
 the ordered evidence for each link.
 
-For paired `while` loops, [Core](../crates/makoto-core/src/equivalence/semantic/loops.rs)
+For paired `while` loops, the [induction checker](../toolchain/learn/compare_command/lcmp_induct.mkt)
 checks each level of nesting separately. It infers equalities and scalar
 bounds, verifies them initially and on every path back to the guard, and
 requires a finite-width variable to make strict progress in one direction
@@ -5033,8 +5044,12 @@ checker still verifies implementations and refuses unresolved assumptions.
 The [standalone Makoto contract check](learn-equivalence-tests.md#helper-contracts)
 exercises the summary reader on a field swap and a byte increment.
 It checks that a missing result equation leaves the call pending and
-preserves the caller’s original mutable arguments. Kamotsu still uses
-its existing semantic executor for package comparisons.
+preserves the caller’s original mutable arguments. For package comparisons
+the [helper checker](../toolchain/learn/compare_command/lcmp_contract.mkt)
+applies the checked equations during symbolic execution.
+The [contract cases](../toolchain/learn/training/refinement_checks/check.sh)
+replay the proofs and require rejection of changed digests, stale state,
+lost writes and a loop that stops early.
 
 #### Read costs, witnesses and counterexamples
 
@@ -5079,9 +5094,14 @@ distinguish possible inputs that depend on opaque replies or abstract
 loop states. Unsupported operations, missing strict witnesses and proof
 budget exhaustion can also leave a claim unproved.
 
-Rust clients can use [`makoto_core::refinement::prove_with`](../crates/makoto-core/src/refinement.rs)
-with a validated, obligation-checked program, two function IDs, a
-`refinement::Mode` and `refinement::Options`. `prove` uses default options.
+Kamotsu validates the [refinement request](../toolchain/learn/compare_command/lcmp_request.mkt)
+and applies the defaults for the selected mode.
+[`lcmp_refine::prove`](../toolchain/learn/compare_command/lcmp_refine.mkt)
+receives the checked program model, the original and candidate function IDs,
+the request and any external policy pin. A failed proof leaves a diagnostic.
+The [package replay checks](../toolchain/learn/training/refinement_checks/check.sh)
+compare each JSON error with the recorded reason and require a refused
+publication to leave its destination absent.
 
 #### Synthesize a refinement and measure it
 
@@ -5185,7 +5205,7 @@ payload field, then the complete final `Kitten`, including private
 fields, nested arrays and the optional scent. Even a single changed
 byte on a path returning `Nap` can invalidate the proof.
 
-The [semantic checker](../crates/makoto-core/src/equivalence/semantic.rs)
+The [semantic checker](../toolchain/learn/compare_command/lcmp_symbolic.mkt)
 symbolically executes just the two entry bodies. At each call both
 sides must reach the same function with equal values for every argument,
 including the complete contents of loans. The checker supplies the
@@ -5211,7 +5231,8 @@ module. They need matching signatures, at least one `&mut` argument, no
 preconditions and sealed postconditions. The original library must pass
 compiler admission. The target may start as an inequivalent placeholder.
 
-In the [native fixture](../crates/kamotsu/tests/lean_full_state.rs),
+In the [native fixture](../toolchain/package-tests/lib-state.sh#L49)
+used by the [Lean synthesis check](../toolchain/package-tests/lean-state-native.sh),
 `step::exact` increments a mutable byte only when both `idle` and `paused`
 are false. Neither timing row exercises the increment. A candidate that
 always leaves the byte unchanged fits both rows but fails the all-input
@@ -5231,17 +5252,17 @@ The rows have the [same format as mutable tuning](#tune-a-proved-mutable-transit
 Learn runs the teacher once per row to collect its return and every final
 mutable argument. The following bounded searches can propose replacement bodies.
 
-* [Fitting from examples](../crates/kamotsu/src/commands/learn/synthesis/fit.rs)
+* [Fitting from examples](../toolchain/learn/refine_command/lref_fit.mkt)
   handles up to 16 scalar coordinates, including small Copy records and
   fixed arrays. It fits each output to a projection, constant, wrapping
   arithmetic, XOR or a Boolean bit tree. The return may be a scalar or unit.
   It computes all right-hand sides before writing, so two mutable arguments
   can exchange values. The fitter sees the signature and observations.
-* [Control-flow synthesis](../crates/kamotsu/src/commands/learn/synthesis/schedules.rs)
+* [Control-flow synthesis](../toolchain/learn/refine_command/lref_schedules.mkt)
   uses the teacher entry's parsed guards, calls, writes and returns as
   building blocks. It can nest or combine early exits, split a continuation
   across match arms and move reads or writes. For a call followed by a
-  write and a final guard, it also [combines exit schedules](../crates/kamotsu/src/commands/learn/synthesis/schedules/continuations.rs)
+  write and a final guard, it also [combines exit schedules](../toolchain/learn/refine_command/lref_plain.mkt#L276)
   with several places to rejoin the match arms. The arms can use different
   write orders. A shared field argument to the guard can be copied before
   the match, within an arm, around the call or after the write. Learn can
@@ -5250,43 +5271,43 @@ mutable argument. The following bounded searches can propose replacement bodies.
   The other arm can still yield its original binding. Learn also tries
   borrowing in one arm and copying in the other, moving a separate field
   read across the match, and combining the copy with nested early exits.
-* [Two-arm continuations](../crates/kamotsu/src/commands/learn/synthesis/schedules/forks.rs)
+* [Two-arm continuations](../toolchain/learn/refine_command/lref_plain.mkt#L419)
   keep the original borrows. One arm can return immediately while the
   other yields either the input or the output of the call. Learn varies
   the write order in each arm, moves a read across the match, and tries
   reversing the arms when neither has a wildcard pattern. It also tries
   staging a computed update before or after the arms rejoin, and nesting
   the match under the original entry guards.
-* [Return payload scheduling](../crates/kamotsu/src/commands/learn/synthesis/schedules/payload.rs)
+* [Return payload scheduling](../toolchain/learn/refine_command/lref_plain.mkt#L328)
   tries reading up to two fields or expressions on fields before the
   producer, separately and together. It tests each choice with the guard
   before and after the write. Around a two-arm match it can move a read
   on one path alone, on both paths, or across the join. A stale return
   field can invalidate a proposal even when its final mutable state is correct.
-* [Independent reads in match arms](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths.rs)
+* [Independent reads in match arms](../toolchain/learn/refine_command/lref_paths.mkt#L90)
   can keep one operand of a field expression live across the call while
   leaving the other at the return. Two constructor arguments can be read
   at different points on each path. Learn combines these choices with
   different write orders and tests moving up to two leading guards into
   the arms. Each moved guard still precedes the arm's original effects.
-* [Early exits in match arms](../crates/kamotsu/src/commands/learn/synthesis/schedules/guards.rs)
+* [Early exits in match arms](../toolchain/learn/refine_command/lref_guards.mkt)
   move a simple match input ahead of one or two guards. The guards can
   remain separate or use a short-circuit test with the first outcome
   saved. Both guards still precede the original work in each arm, so an
   early return bypasses any updates in that arm.
-* [Joining after the final test](../crates/kamotsu/src/commands/learn/synthesis/schedules/exits.rs)
+* [Joining after the final test](../toolchain/learn/refine_command/lref_paths.mkt#L169)
   lets one outcome return within its arm while the other carries the
   producer result to shared return code. Learn tries committing the update
   either before the test or on both exits. It also combines copying a
   predicate input with computing a pending write or reading a return
   field, independently on either arm.
-* [Combining split paths](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/crossover.rs)
+* [Combining split paths](../toolchain/learn/refine_command/lref_paths.mkt#L246)
   lets one arm use an operand saved before the match while the other
   reads a different return field before the producer. Learn also tries
   saving each field in just the arm that uses it. It varies when each
   arm commits the update, can finish just one arm inside the match,
   and can share only the final return after a failed predicate.
-* [Scheduling individual reads](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/staged.rs)
+* [Scheduling individual reads](../toolchain/learn/refine_command/lref_paths.mkt#L384)
   moves a simple read above the match or across a statement in its
   second arm. Learn can also keep a read local to one path, save a
   predicate argument before or after the producer, and delay a return
@@ -5294,27 +5315,27 @@ mutable argument. The following bounded searches can propose replacement bodies.
   pass tries different read positions for the same operand on the two
   paths. The proof must reject a stale read even if it changes only a
   call argument.
-* [Combining guards and snapshots](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/guarded.rs)
+* [Combining guards and snapshots](../toolchain/learn/refine_command/lref_paths.mkt#L457)
   moves a return field, a pair of fields or one operand before the match.
   Learn can move the last early exit into the arms before any arm effects.
   It tries sharing the final test, finishing either arm locally and
   borrowing the predicate input on only one path. A stale capture must
   fail proof even if the final store is correct.
-* [Separating operand reads](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/separate.rs)
+* [Separating operand reads](../toolchain/learn/refine_command/lref_paths.mkt#L520)
   can put the early read inside just the first arm, before or after a
   displaced guard. The other arm reads either operand or the full
   expression after its producer. Learn also tries delaying the other
   operand until after the test or write, or reading it only on a hit.
   The second path can return on a miss and pass just the producer
   result to the final constructor on a hit.
-* [Pairing the two paths](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/paired.rs)
+* [Pairing the two paths](../toolchain/learn/refine_command/lref_pairs.mkt#L160)
   keeps one arm's schedule fixed while moving the other arm's reads,
   computation of the next value, write or test. One arm may return
   locally while the other yields the original input or the producer
   result. Learn also tries saving both operands at different points.
   The full-state proof checks every proposed ordering, including reads
   across an arm's initial writes or a call with a mutable argument.
-* [Scheduling whole return arguments](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/whole.rs)
+* [Scheduling whole return arguments](../toolchain/learn/refine_command/lref_pairs.mkt#L264)
   keeps one complete return expression live across a two-arm match.
   Learn varies when the other field is read on each path. One arm can
   return locally while the other yields its original binding or the
@@ -5325,14 +5346,14 @@ mutable argument. The following bounded searches can propose replacement bodies.
   Learn tries moving the guard before both arms' effects and letting
   each arm finish locally. The same all-input check must justify every
   capture.
-* [Varying a second operand](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/bridge.rs)
+* [Varying a second operand](../toolchain/learn/refine_command/lref_pairs.mkt#L375)
   holds one operand across the match for the first arm while the
   second arm reads it again on success. Learn tries moving the other
   operand across a fill, call, test or write on just one path. The
   second arm can finish locally while the first yields its input or
   producer result. A read lifted out of either arm must still see
   the value it would have observed after that arm's effects.
-* [Combining reads across a fill](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/splice.rs)
+* [Combining reads across a fill](../toolchain/learn/refine_command/lref_pairs.mkt#L502)
   saves one operand before the match for the first arm and takes the
   other at the start of the second arm. Learn can move a separate read
   alongside the second operand, compute the binary result locally, or
@@ -5341,7 +5362,7 @@ mutable argument. The following bounded searches can propose replacement bodies.
   A second pass varies the outer guards and the placement of the
   second arm's write. Both the inputs to opaque calls and the final
   payload must still agree if a fill or a later assignment changes a field.
-* [Keeping the producer shared](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/shared.rs)
+* [Keeping the producer shared](../toolchain/learn/refine_command/lref_shared.mkt#L159)
   saves a complete return expression before the match and keeps one
   producer after both arms rejoin. Learn varies whether to borrow the
   predicate input or copy it on either side of the producer. It can
@@ -5349,14 +5370,14 @@ mutable argument. The following bounded searches can propose replacement bodies.
   reorder explicit arms and build the return value before the store.
   A moved guard must still bypass every original arm effect. The proof
   rejects stale predicate arguments, payloads and state updates.
-* [Choosing operands independently on each arm](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/weave.rs)
+* [Choosing operands independently on each arm](../toolchain/learn/refine_command/lref_shared.mkt#L260)
   lets both paths save the same operand early in separate bindings.
   One path can compute the binary result only on a hit while the other
   reads the remaining operand before or after its predicate. Learn also
   tries moving the calculation across a write, keeping the original
   operand order. The full-state proof must reject stale reads on either
   path, even if the receiver ends in the expected state.
-* [Keeping both exits inverted](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/inverted.rs)
+* [Keeping both exits inverted](../toolchain/learn/refine_command/lref_shared.mkt#L509)
   computes the pending update after the producer and keeps the outer
   guard and final test inverted. Learn varies which inputs cross the
   match, when the predicate runs and when the update is committed.
@@ -5364,14 +5385,14 @@ mutable argument. The following bounded searches can propose replacement bodies.
   successful exit. The arms can also rejoin at the producer result.
   The proof must reject movement across an invalidating arm effect
   or a final write that changes a live value.
-* [Returning a producer result from one arm](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/weave.rs)
+* [Returning a producer result from one arm](../toolchain/learn/refine_command/lref_shared.mkt#L260)
   lets the other arm finish locally. The first arm can also handle
   failure before yielding a successful result. Other schedules split
   the operand reads around the second arm's first statement, or
   compute a pending update early on just one path while keeping its
   write in place. Proof checks cover reads moved across either arm's
   effects, even when both paths eventually write the same field.
-* [Scheduling the predicate input and another result field](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/hinge.rs)
+* [Scheduling the predicate input and another result field](../toolchain/learn/refine_command/lref_slots.mkt#L131)
   keeps the two paths' binary operands independent. On the second
   path, Learn can save the predicate input and the other result field
   on opposite sides of the first statement. On the first path it
@@ -5380,7 +5401,7 @@ mutable argument. The following bounded searches can propose replacement bodies.
   independently of when the second path saves its operand. The proof must
   reject a stale predicate input even if the return fields are current,
   and a stale result even when the final mutable state matches.
-* [Saving the same operand independently on both paths](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/stride.rs)
+* [Saving the same operand independently on both paths](../toolchain/learn/refine_command/lref_slots.mkt#L214)
   lets the second arm read a projection again after its own effects.
   Learn can save another result field separately on both paths, move a
   read or calculation into the second success branch, or move the
@@ -5390,14 +5411,14 @@ mutable argument. The following bounded searches can propose replacement bodies.
   calculation on either side of the predicate. The proof checks
   producer inputs, operand order and returned fields even when the
   writes leave identical final state.
-* [Separating operand reads from the return calculation](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/inverted.rs)
+* [Separating operand reads from the return calculation](../toolchain/learn/refine_command/lref_shared.mkt#L509)
   keeps both inverted exits. `lift-result` moves a complete binary
   expression or one or both operand reads before the last early exit.
   `recombine-result` reads the operands in either order, together or
   across the match. It computes the expression in its original operand
   order at a later point, up to and including the successful exit.
   The proof must reject a read invalidated by a match arm or final write.
-* [Moving reads around a split return expression](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/inverted/window.rs)
+* [Moving reads around a split return expression](../toolchain/learn/refine_command/lref_shared.mkt#L509)
   reads one operand on each side of the match in either order. The
   calculation keeps its original operand order. `window-input` moves the
   producer input or predicate snapshot among those reads. `window-next`
@@ -5408,7 +5429,7 @@ mutable argument. The following bounded searches can propose replacement bodies.
   plain path or field can be read as the discriminant before that exit.
   The proof must still establish the original sequence of opaque calls,
   their inputs, and the current values of every live field.
-* [Moving a second result field independently of a binary operand](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/pivot.rs)
+* [Moving a second result field independently of a binary operand](../toolchain/learn/refine_command/lref_slots.mkt#L312)
   lets `refill-field` keep both reads together in the first arm while
   changing the second arm's reads around its first effect. In
   `advance-field` the extra read crosses the other operand, the producer,
@@ -5421,7 +5442,7 @@ mutable argument. The following bounded searches can propose replacement bodies.
   operand and extra field in either order before or after its first
   effect, or on opposite sides of it. In `fill-order`, the extra read
   moves to just before the producer or just after the predicate.
-* [Scheduling the first arm around its success test](../crates/kamotsu/src/commands/learn/synthesis/schedules/paths/offset.rs)
+* [Scheduling the first arm around its success test](../toolchain/learn/refine_command/lref_slots.mkt#L405)
   keeps the second arm's operand just before or after its first effect.
   In `cached-test` the predicate is evaluated among the two result reads
   and the write is either shared or repeated in the branches.
@@ -5439,7 +5460,7 @@ All these moves are speculative. The proof rejects changes to opaque call
 arguments, active return payloads or final mutable fields. The scheduler
 never consults a helper implementation.
 
-The [selection loop](../crates/kamotsu/src/commands/learn/synthesis.rs)
+The [selection loop](../toolchain/learn/refine_command/lref_command.mkt)
 tries at most 3,488 bodies for mutable full-state synthesis. Only the target
 body is editable. The teacher digest and sealed interface must remain
 unchanged. Every measured proposal must pass normal admission, examples,
@@ -5465,13 +5486,14 @@ the selectors in `schedule_families`. Ordinals can change when schedules
 are added. Use candidate digests to identify the same body across
 searches. Omitting the option runs the full search.
 
-Learn prepares up to four proposals concurrently and joins the workers
-before timing the group in proposal order. For each proved proposal the
-[native benchmark](../crates/kamotsu/src/commands/learn/benchmark/abi.rs)
+Learn processes proposals in order. Each proposal must pass the
+[admission and proof checks](../toolchain/learn/refine_command/lref_trial.mkt)
+before timing. For each proved proposal the
+[native benchmark](../toolchain/learn/benchmark_command/lbench_abi.mkt)
 builds an unmodified release library exporting both functions. All libraries
 and callers use Clang with `-std=c11 -O3 -fPIC -fwrapv -fno-strict-aliasing`.
 The first admitted library provides one fixed teacher for the entire run.
-The [caller](../crates/kamotsu/src/commands/learn/benchmark/runner.c)
+The [caller](../toolchain/learn/benchmark_command/runner.c)
 uses local dynamic library handles. Learn matches the public header and
 fixtures across proposals by hashing the complete caller source. After independent proof and interpreter checks, byte-identical
 libraries share the first representative's measurements.
@@ -5553,10 +5575,10 @@ target was an inequivalent placeholder. The budget counts distinct
 non-baseline proposals, including rejections. It defaults to 16 and
 accepts 1 through 128. Search may exhaust the available edits earlier.
 
-The [search](../crates/kamotsu/src/commands/learn/synthesis/superopt.rs)
+The [search](../toolchain/learn/refine_command/lref_search.mkt)
 expands only admitted candidates. It ranks parents by measured paired
 speedup. Each batch takes at most four proposals, starting with the
-fastest parents and visiting each at most once per pass. The [local rewrites](../crates/kamotsu/src/commands/learn/synthesis/neighbors.rs)
+fastest parents and visiting each at most once per pass. The [local rewrites](../toolchain/learn/refine_command/lref_neighbors.mkt)
 move predicates across writes, reorder adjacent statements, change
 early exits and join shared continuations. Each new body must pass the
 all-input Core full-state check against the original teacher, ordinary
@@ -5636,15 +5658,15 @@ interpreter after the pass. Only the calls through public function pointers
 and the result stores are timed. Enum and option checks read active fields
 only. Any mismatch stops publication.
 
-The [native tuner](../crates/kamotsu/src/commands/learn/benchmark.rs)
-uses `makoto_learn::minimize::minimize_pool` to explore six of sixteen
+The [native tuner](../toolchain/learn/benchmark_command/lbench_tune.mkt)
+uses [`pool::next`](../toolchain/learn/pool.mkt) to explore six of sixteen
 combinations of Clang's unroll and inline thresholds. It starts with
 compiler defaults. A zero coordinate retains that default. One default
 library supplies the teacher for every pair. The external caller also
 stays fixed. Each setting recompiles only the candidate library, using
 the same checked C source. Byte-identical libraries share timings.
 
-Tuning and synthesis use the same [paired selector](../crates/kamotsu/src/commands/learn/benchmark/paired.rs).
+Tuning and synthesis use the same [paired selector](../toolchain/learn/benchmark_command/lbench_paired.mkt).
 Three screen runs supply `p05_ns` to the minimizer. Distinct libraries
 within 2% of the best screen time advance to nine fresh confirmation
 rounds. The earliest setting within 0.25% of the best relative latency
@@ -5727,7 +5749,7 @@ The checker can use the following methods.
 
 * `core-identity-v1` compares the full canonical executable bytes.
 * `core-state-v1` compares the entire pure executable closure, including
-  mutable arguments. The [state checker](../crates/makoto-core/src/contract_model/state.rs)
+  mutable arguments. The [state checker](../toolchain/learn/compare_command/lcmp_control.mkt#L446)
   normalizes the entry function's terminal branches. It can exchange
   `if !b { A } B` for `if b { B } A` when both sequences end in a return,
   the negation immediately precedes the test and its temporary has no
@@ -5758,7 +5780,7 @@ The checker can use the following methods.
 * `core-scalar-v1` matches control flow, calls and effects, then proves
   the differing straight-line scalar expressions equivalent. For example,
   `sum >= 256` and `sum > 255` have the same truth value for every
-  unsigned 16-bit sum. The [checker](../crates/makoto-core/src/equivalence/scalar.rs)
+  unsigned 16-bit sum. The [checker](../toolchain/learn/compare_command/lcmp_control.mkt#L375)
   builds reduced ordered binary decision diagrams over the input bits
   of each changed region. All live result bits and the condition for
   arithmetic overflow must agree. Since each local comparison holds for
@@ -5767,7 +5789,7 @@ The checker can use the following methods.
   matching control flow. For instance, `if sum <= 255 { sum as u8 }
   else { 255u8 }` and `if sum > 255 { 255u8 } else { sum as u8 }`
   exchange the arms and guard the narrowing cast on the same inputs.
-  The [control checker](../crates/makoto-core/src/equivalence/control.rs)
+  The [control checker](../toolchain/learn/compare_command/lcmp_control.mkt#L217)
   tracks the input bits reaching each path. It compares initialized
   live values, paths that fall through or return, return bits and
   overflow conditions. Nested decisions can have different numbers
@@ -5776,7 +5798,7 @@ The checker can use the following methods.
   and allocation operations must still correspond. The checker limits
   pure regions to 32 levels of nested branches and charges 4,096
   statements across changed region pairs.
-* `core-loop-v1` checks [guarded loop unrolling and peeling](../crates/makoto-core/src/contract_model/loops.rs).
+* `core-loop-v1` checks [guarded loop unrolling and peeling](../toolchain/learn/compare_command/lcmp_loops.mkt).
   A teacher can execute a guarded first step before the loop or repeat
   a guarded step at the end of each iteration. The checker compares the
   guard and every copy of the step, allowing renaming of private typed
@@ -5792,7 +5814,7 @@ The checker can use the following methods.
   Each adjacent top-level loop starts at zero, tests the same immutable
   length, advances by one and updates its own unsigned scalar accumulator.
   One pass over both accumulators preserves the order within each
-  reduction. The [checker](../crates/makoto-core/src/contract_model/fusion.rs)
+  reduction. The [checker](../toolchain/learn/compare_command/lcmp_fusion.mkt)
   verifies the absence of cross-dependencies, other writes and calls,
   checks arithmetic ranges and requires matching possible bounds faults.
   It compares the remaining checked programs after fusion.
@@ -5820,7 +5842,7 @@ The checker can use the following methods.
   or control flow and retains every potentially failing request and its
   failure branch. A nested proof can include both transformations.
 * `core-reserve-v1` is available only for `all-success`.
-  The [reservation check](../crates/makoto-core/src/contract_model/reservations.rs)
+  The [reservation check](../toolchain/learn/compare_command/lcmp_reserve.mkt)
   recognizes successful `vec_try_reserve` calls on whole vectors and
   their private failure guards. It keeps argument calculations, every
   push and all other effects. Each original program must separately
@@ -5835,7 +5857,7 @@ executions must agree under matching allocation outcomes. With
 both reservation schedules succeed. It excludes spare capacity and
 allocation failures. A teacher reserving eight slots up front can finish
 on an allocator that fails a second growth request during a learned
-decoder's per-row pushes. The [failure injection test](../crates/kamotsu/tests/learn/predicate.rs)
+decoder's per-row pushes. The [failure injection test](../toolchain/learn/training/sequence_checks/allocation_test.mkt)
 demonstrates this difference. Replay checks the domain and the recorded
 reservation and fusion counts. A strict request never silently switches
 to a conditional proof or a finite domain.
@@ -6184,7 +6206,8 @@ publication. The measured time is **batch throughput** in nanoseconds per
 call and can include vectorization and inlining. It varies with host load and
 input distribution. Check production workloads separately before deploying.
 
-The `makoto.learn.v1` report records source and teacher identities, proof
+The [`makoto.learn.v1` report](../toolchain/learn/training/ltrain_report.mkt)
+records source and teacher identities, proof
 counts, selected model parameters, trial scores and rejection reasons. For
 structured output, `model.outputs` follows the flattened result layout.
 `attempts[].ranks` gives the zero-based model rank per coordinate for each

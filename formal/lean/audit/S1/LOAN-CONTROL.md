@@ -141,7 +141,7 @@ bash "$x/loan_nested_sparse.sh" --stage claims --bundle "$prior/s1" \
   --nested "$s/nested" --observed "$s/nested-observed.json.gz" --archive "$s/nested-claims"
 ```
 
-To regenerate the second release with the frozen tools and run Rust,
+To regenerate the second release with the frozen tools and run the interpreter,
 set `work` to a new directory and use the same compiler and observer as
 the first release.
 

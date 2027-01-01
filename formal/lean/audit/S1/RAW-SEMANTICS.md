@@ -114,8 +114,11 @@ messages. The [reader](../../../native/raw_runs/src/packets.mkt) accepts only
 `f14116ba165dfcec0d80944e2c91c4c5a73a26912dfe3f4fac605c83605565ee`
 
 as its SHA-256 digest. `production` holds the digests of the modules that
-the observer was built from, so an archive is refused when one of them has
-changed. [`raw_data.sh`](raw_data.sh) uses the new directory. The [event reader](../../../native/raw_runs/src/events.mkt)
+the observer was built from. If one of them has changed since, the check names
+it on standard error and still accepts the archive. `--generated NEW` runs the
+present observer and compares its files with the
+[recorded digests](../../../native/raw_runs/generated.txt).
+[`raw_data.sh`](raw_data.sh) uses the new directory. The [event reader](../../../native/raw_runs/src/events.mkt)
 regenerates the four runs for each program. The [coverage check](../../../native/raw_runs/src/control.mkt)
 resolves every counted instruction against the function and site in the
 corresponding canonical Core. Exercise the standalone controls with

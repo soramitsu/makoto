@@ -61,8 +61,8 @@ and 3,966 through 4,096. These counts overlap.
 
 | Trial | First hit on 2347 | Calls with a worse best cost through 4,096 |
 | --- | ---: | ---: |
-| [Allow nine records at 256](threshold.patch) · [results](threshold.csv.gz) | 885 | 169 |
-| [Review the corner at 96](early.patch) · [results](early.csv.gz) | 589 | 22 |
+| Allow nine records at 256[^source-ninth-threshold] · [results](threshold.csv.gz) | 885 | 169 |
+| Review the corner at 96[^source-ninth-early] · [results](early.csv.gz) | 589 | 22 |
 | [Review at 128 with a downhill peak](extension.csv.gz) | **570** | **0** |
 
 The first 128-call candidate allowed another axis to move the cost
@@ -73,7 +73,7 @@ previous search's first 128 evaluations. The [recorded cost summaries](screen.cs
 select all 30 matches for this broader rule, even if a switch was
 already active. We ran both versions for 2,048 calls on all 30.
 
-The [broader rule](broad.patch) reached the target on 13788 at 876
+The broader rule[^source-ninth-broad] reached the target on 13788 at 876
 instead of 987. Its [replay](broad.csv.gz) exposed **410 worse best
 values**. The best probe gained only about 0.36P. Requiring a gain
 of P preserves the previous trajectory on 13788 and retains both
@@ -334,7 +334,7 @@ The 46 files include the `ninth-early`, `ninth-threshold` and
 `ninth-broad` pilots against `twins`. The archived runs shared a busy
 host and overlapped, so absolute timings can differ substantially.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-ninth-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -343,3 +343,11 @@ original Rust sources. Makoto reruns produce new timings.
 | Updated minimize.rs | `f7f3f8d425eec71e78bd866be2c6854f8aaf6e6cbc9ba411f828a483ffc114e5` |
 | Previous minimize/block.rs | `bf93d887f802fbb10c763d146695ec7151102a31a3e8b1e653463ee594fb6274` |
 | Updated minimize/block.rs | `04fd04b571743bd27b98994c6b9c1c973c57b06d796742213358b0196c3c6fca` |
+
+[^source-ninth-threshold]: `git show 955093ddf:examples/learn-minimize/scaling/ninth/threshold.patch`
+
+[^source-ninth-early]: `git show 955093ddf:examples/learn-minimize/scaling/ninth/early.patch`
+
+[^source-ninth-broad]: `git show 955093ddf:examples/learn-minimize/scaling/ninth/broad.patch`
+
+[^source-ninth-previous]: `git show 955093ddf:examples/learn-minimize/scaling/ninth/previous.patch`

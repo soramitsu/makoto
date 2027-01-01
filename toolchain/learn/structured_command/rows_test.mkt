@@ -1,0 +1,161 @@
+// Check the public model and validation data of the first trial, without
+// linking any training code. The benchmark list contains input indices.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::text_is;
+use std::bytes::equal;
+
+fn number(d: &Doc, row: usize, key: &[u8]) -> i64 {
+    let n = at(&d,row,&key);
+    if n == NONE || kind(&d,n) != cert_value::INTEGER { return -1; }
+    cert_value::value(&d,n)
+}
+
+fn flag(d: &Doc, row: usize, key: &[u8], expected: bool) -> bool {
+    let n = at(&d,row,&key);
+    n != NONE && kind(&d,n) == cert_value::BOOL && cert_value::is_true(&d,n) == expected
+}
+
+fn panel(d: &Doc, m: usize, v: usize, rows: &[u8], choices: &[u8]) -> bool {
+    let count = number(&d,m,b"observations");
+    let trial = number(&d,m,b"selected_trial");
+    let trials = find(&d,m,b"trials");
+    if count <= 0 || trial < 0 || trials == NONE || kind(&d,trials) != cert_value::ARRAY
+        || trial as usize >= cert_value::size(&d,trials) { return false; }
+    let selected = cert_value::nth(&d,trials,trial as usize);
+    if number(&d,selected,b"rank") != 0 || number(&d,v,b"inputs") != count
+        || number(&d,v,b"exact") != count || number(&d,v,b"max_error") != 0
+        || number(&d,v,b"exact_coordinates") != number(&d,v,b"coordinates") { return false; }
+    let mut start = 0usize;
+    let mut used = 0i64;
+    let mut last = -1i64;
+    while start < rows.len() decreases rows.len()-start {
+        let end = std::bytes::find(&rows,b" ",start);
+        let i = match std::decimal::parse_i64(&rows[start..end]) { Some(x) => x, None => { return false; }, };
+        if i <= last || i >= count || (used == 0 && i != 0) { return false; }
+        last = i;
+        used += 1;
+        start = end+1;
+    }
+    if used > 64 || used > count || last != count-1 { return false; }
+    start = 0;
+    while start < choices.len() decreases choices.len()-start {
+        let end = std::bytes::find(&choices,b" ",start);
+        if equal(&choices[start..end],b"0") { return true; }
+        start = end+1;
+    }
+    false
+}
+
+fn tree(d: &Doc, m: usize, v: usize, name: &[u8], variant: &[u8]) -> bool {
+    if number(&d,m,b"training_nodes") != 146 || number(&d,m,b"subtree_max_error") != 0
+        || number(&d,v,b"exact") != 40 { return false; }
+    if equal(&name,b"hf-two") { return text_is(&d,find(&d,m,b"encoder"),b"hidden-fold"); }
+    let nodes = !equal(&name,b"to-totals");
+    let width = if equal(&name,b"to-scores") { 1i64 } else { 2 };
+    if number(&d,m,b"output_channels") != width || !flag(&d,m,b"variable_length",nodes) { return false; }
+    let size = number(&d,v,b"coordinates");
+    if nodes {
+        return equal(&variant,b"reserve-tree-output") && size == 146*width
+            && text_is(&d,find(&d,m,b"output_order"),b"postorder");
+    }
+    size == 40*width && text_is(&d,find(&d,m,b"output_scope"),b"root")
+}
+
+fn graph(d: &Doc, m: usize, v: usize, name: &[u8], variant: &[u8]) -> bool {
+    let size = number(&d,v,b"coordinates");
+    if number(&d,m,b"hidden_width") != 2 { return false; }
+    if equal(&name,b"out-at") { return size == 96 && text_is(&d,find(&d,m,b"output_scope"),b"root"); }
+    let owned = equal(&name,b"vg-nodes");
+    if size != 522 || !text_is(&d,find(&d,m,b"output_scope"),b"nodes")
+        || !flag(&d,m,b"variable_length",owned) { return false; }
+    if owned { return equal(&variant,b"compact-node-buffers"); }
+    let fields = find(&d,m,b"output_fields");
+    equal(&variant,b"direct-output-scatter") && fields != NONE && kind(&d,fields) == cert_value::ARRAY
+        && cert_value::size(&d,fields) == 2 && text_is(&d,at(&d,fields,b"0"),b"have")
+        && text_is(&d,at(&d,fields,b"1"),b"want")
+}
+
+fn decoded(d: &Doc, m: usize, v: usize, name: &[u8]) -> bool {
+    let rows = number(&d,v,b"output_rows");
+    let empty = number(&d,v,b"empty_outputs");
+    let sequence = std::bytes::starts_with(&name,b"st-");
+    let tree = sequence || equal(&name,b"lt");
+    let width = if tree { 2i64 } else { 1 };
+    if number(&d,v,b"exact_lengths") != number(&d,v,b"inputs")
+        || rows <= 0 || number(&d,v,b"coordinates") != rows*width { return false; }
+    if equal(&name,b"lg") || equal(&name,b"lt") {
+        let e = find(&d,m,b"emission");
+        return e != NONE && kind(&d,e) == cert_value::TABLE && cert_value::size(&d,e) == 4
+            && number(&d,e,b"feature") == 0 && number(&d,e,b"threshold") == 5
+            && number(&d,e,b"below") == 0 && number(&d,e,b"above") == width
+            && rows == (if tree { 48 } else { 32 }) && empty > 0;
+    }
+    if sequence {
+        if !text_is(&d,at(&d,m,b"decoder.kind"),b"autoregressive") { return false; }
+        let mode = find(&d,m,b"output_length");
+        if equal(&name,b"st-seq") { return rows == 759 && empty == 1 && text_is(&d,mode,b"sequence"); }
+        if equal(&name,b"st-stream") { return rows == 1859 && empty == 1 && text_is(&d,mode,b"stream"); }
+        return equal(&name,b"st-pred") && rows == 58 && empty == 10 && text_is(&d,mode,b"predicate");
+    }
+    if equal(&name,b"sg-stop") { return rows == 603 && empty == 6 && flag(&d,m,b"stop.before_emit",true); }
+    if rows != 2404 || empty != 3 { return false; }
+    if equal(&name,b"fg-func") {
+        return text_is(&d,at(&d,m,b"function.index"),b"usize") && number(&d,m,b"function.tree.no.test.offset") == 257;
+    }
+    equal(&name,b"cs-stop") && text_is(&d,at(&d,m,b"predicate.function"),b"flow::halt")
+}
+
+fn same(d: &Doc, a: usize, b: usize, key: &[u8]) -> bool uses alloc {
+    cert_value::same(&d,find(&d,a,&key),&d,find(&d,b,&key))
+}
+
+fn line(input: &[u8], marker: &[u8]) -> Vec<u8> uses alloc {
+    let i = std::bytes::find(&input,&marker,0);
+    if i == input.len() { return vec_new(); }
+    let start = i+marker.len();
+    let end = std::bytes::find(&input,b"\n",start);
+    cert_text::copy(&input[start..end])
+}
+
+fn check() -> Option<bool> uses alloc,env,fs {
+    let name = std::file_args::path_argument(1)?;
+    let input = std::file_args::read_argument(2,16777216)?;
+    let plain = std::file_args::read_argument(3,65536)?;
+    let variant = std::file_args::path_argument(4)?;
+    let mut d = cert_value::new();
+    let mut why: Vec<u8> = vec_new();
+    let end = std::bytes::find(&input,b"\n",0);
+    let m = cert_json::any(&input[0..end],&mut d,&mut why);
+    let v = cert_json::any(&plain,&mut d,&mut why);
+    if m == NONE || v == NONE || kind(&d,m) != cert_value::TABLE || kind(&d,v) != cert_value::TABLE { return None; }
+    let rows = line(&input,b"\n== rows ");
+    let choices = line(&input,b"\n== choices ");
+    if !panel(&d,m,v,&rows,&choices) { return Some(false); }
+    if !equal(&variant,b"-") {
+        let fast = std::file_args::read_argument(5,65536)?;
+        let w = cert_json::any(&fast,&mut d,&mut why);
+        if w == NONE || !panel(&d,m,w,&rows,&choices) || !same(&d,v,w,b"inputs_digest")
+            || !same(&d,v,w,b"exact_coordinates") || !same(&d,v,w,b"output_rows")
+            || !same(&d,v,w,b"empty_outputs") { return Some(false); }
+    }
+    if equal(&name,b"hf-two") || std::bytes::starts_with(&name,b"to-") { return Some(tree(&d,m,v,&name,&variant)); }
+    if equal(&name,b"out-at") || equal(&name,b"out-nodes") || equal(&name,b"vg-nodes") {
+        return Some(graph(&d,m,v,&name,&variant));
+    }
+    if equal(&name,b"cs-stop") {
+        let learned = std::file_args::read_argument(6,65536)?;
+        let a = cert_json::any(&learned,&mut d,&mut why);
+        if a == NONE || !same(&d,v,a,b"output_rows") || !same(&d,v,a,b"empty_outputs")
+            || !same(&d,v,a,b"exact_lengths") || !same(&d,v,a,b"inputs_digest") { return Some(false); }
+    }
+    Some(decoded(&d,m,v,&name))
+}
+
+fn main() -> u8 uses alloc,env,fs {
+    if check() == Some(true) { return 0; }
+    1
+}

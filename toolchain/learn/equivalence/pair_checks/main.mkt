@@ -1,0 +1,60 @@
+// Additional checks on compare_command's generated Lean questions.
+// pairs.txt checks individual fragments. Read the original bytes here so
+// adjacent lines, the final LF and the order of first occurrences matter.
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+
+fn member(report: &[u8], name: &[u8], expected: &[u8]) -> bool {
+    is_value(&report,field(&report,0,&name),&expected)
+}
+
+fn question(name: &[u8], report: &[u8], text: &[u8]) -> bool {
+    if !member(&report,b"status",b"\"pending\"") || !member(&report,b"method",b"\"core-lean-full-state-v1\"") { return false; }
+    if find(&text,b"∃ o, L h args = some o ∧ R h args = some o",0) == text.len() { return false; }
+    if !std::bytes::ends_with(&text,b"#print axioms MakotoProof.equivalent\n") { return false; }
+    if equal(&name,b"paired") {
+        return member(&report,b"lean_loops",b"1") && member(&report,b"mutable_parameters",b"[1]")
+            && find(&text,b"abbrev C0 := BitVec 8\nabbrev S0 := (Nat × BitVec 8)",0) < text.len()
+            && find(&text,b"v1 ≤ v0\ndef rank0",0) < text.len();
+    }
+    if equal(&name,b"jumps") {
+        let first = find(&text,b"theorem check0",0);
+        let second = find(&text,b"theorem check1",0);
+        return first < second && second < text.len()
+            && member(&report,b"inductive_loops",b"2") && member(&report,b"max_loop_depth",b"2")
+            && member(&report,b"return_paths",b"3");
+    }
+    if equal(&name,b"projected") {
+        return member(&report,b"matched_calls",b"2") && member(&report,b"return_paths",b"3")
+            && member(&report,b"opaque_helpers",b"[\"test::touch\"]");
+    }
+    if equal(&name,b"option") { return member(&report,b"return_paths",b"3"); }
+    let plan = field(&report,field(&report,0,b"alignment"),b"proof");
+    if equal(&name,b"strides") {
+        return is_value(&report,plan,b"[{\"pair\":[0,0],\"prefix\":[1,0],\"steps\":[2,1]}]");
+    }
+    if equal(&name,b"fixed") {
+        return is_value(&report,plan,b"[{\"expose\":\"L0\",\"steps\":4},{\"expose\":\"R0\",\"steps\":4}]");
+    }
+    false
+}
+
+fn check() -> Option<bool> uses alloc,env,fs {
+    let name = path_argument(1)?;
+    let text = read_argument(2,1048576)?;
+    if equal(&name,b"traced") {
+        // events() writes one cut per line. The call must be in the first.
+        let end = find(&text,b"\n",0);
+        return Some(find(&text[0..end],b"let reply := h.f2 tick.length actual; let tick := Event.call2 actual :: tick;",0) < end);
+    }
+    let report = read_argument(3,65536)?;
+    Some(question(&name,&report,&text))
+}
+
+fn main() -> u8 uses alloc,env,fs {
+    match check() { Some(ok) => if ok { 0u8 } else { 1u8 }, None => 2u8, }
+}

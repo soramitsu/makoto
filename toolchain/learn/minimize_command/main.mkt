@@ -197,11 +197,23 @@ fn domain(b: &mut Domain, rows: &mut Vec<BigInt>, x: &mut Exec, p: &Image, o: &O
     lmin_rows::bounds(&mut b,&o.bounds,strict,&mut problem)
 }
 
-struct Found { whole: Vec<u8>, reason: usize }
+struct Found { whole: Vec<u8>, rows: Vec<u8>, issue: Issue }
 
-fn launch(b: &Domain, rows: &[BigInt], id: &[u8], o: &Options, stream: i64, point: &mut Vec<BigInt>, proposal: &mut Vec<BigInt>,
+// The new measurements for the JSON report, separated by commas. The other
+// process has to have exactly these.
+fn measured(stream: i64, first: usize, count: usize, out: &mut Vec<u8>) -> bool uses alloc,net {
+    for i in 0usize..count {
+        let words = match lmin_worker::row(stream,Some(first+i)) { Some(found) => found, None => { return false; }, };
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"index\":null,");
+        put(&mut out,&words);
+    }
+    match lmin_worker::row(stream,Some(first+count)) { Some(_) => false, None => true, }
+}
+
+fn launch(b: &Domain, rows: &[BigInt], id: &[u8], o: &Options, brief: bool, stream: i64, point: &mut Vec<BigInt>, proposal: &mut Vec<BigInt>,
           out: &mut Writer, issue: &mut Issue) -> Option<Summary> uses alloc,time,io,fs,rand,net {
-    let source = score::source(stream,o.guide.len() > 0,b.form == lmin_rows::ENCODED);
+    let source = score::source(stream,o.guide.len() > 0,b.form == lmin_rows::ENCODED,brief);
     let target = saved::decimal(&o.at_most);
     let output = b.output;
     let mut data: Vec<BigInt> = vec_new();
@@ -219,19 +231,26 @@ fn launch(b: &Domain, rows: &[BigInt], id: &[u8], o: &Options, stream: i64, poin
         &mut point,&mut proposal,true,&mut out,&mut issue)
 }
 
-// Search, and end the process that measures.
-fn search(b: &Domain, rows: &[BigInt], me: &Identity, o: &Options, child: Child, point: &mut Vec<BigInt>, proposal: &mut Vec<BigInt>,
-          found: &mut Found, t: &mut Tally) -> Option<Summary> uses alloc,time,io,fs,rand,net {
+// The search and what its report needs.
+fn explore(b: &Domain, rows: &[BigInt], me: &Identity, o: &Options, brief: bool, stream: i64, point: &mut Vec<BigInt>,
+           proposal: &mut Vec<BigInt>, found: &mut Found) -> Option<Summary> uses alloc,time,io,fs,rand,net {
     let id = identity(&me,&o);
     let mut out = std::byte_writer::writer();
-    let mut issue = Issue { reason: 0 };
-    let made = launch(&b,&rows,&id,&o,child.stream,&mut point,&mut proposal,&mut out,&mut issue);
-    lmin_worker::tally(child.stream,&mut t);
-    let _status = lmin_channel::stop(child);
-    found.reason = issue.reason;
+    let s = launch(&b,&rows,&id,&o,brief,stream,&mut point,&mut proposal,&mut out,&mut found.issue)?;
     std::byte_writer::put(&mut out,b"}}");
     let words = std::byte_writer::finish(out)?;
     put(&mut found.whole,&words);
+    if brief || b.form != lmin_rows::BOX || !lmin_report::unlisted(&found.whole) { return Some(s); }
+    if !measured(stream,s.rechecks,s.calls,&mut found.rows) { return None; }
+    Some(s)
+}
+
+// The same, and end the process that measures.
+fn search(b: &Domain, rows: &[BigInt], me: &Identity, o: &Options, brief: bool, child: Child, point: &mut Vec<BigInt>,
+          proposal: &mut Vec<BigInt>, found: &mut Found, t: &mut Tally) -> Option<Summary> uses alloc,time,io,fs,rand,net {
+    let made = explore(&b,&rows,&me,&o,brief,child.stream,&mut point,&mut proposal,&mut found);
+    lmin_worker::tally(child.stream,&mut t);
+    let _status = lmin_channel::stop(child);
     made
 }
 
@@ -340,24 +359,28 @@ fn minimize(k: &Task, p: &Image, o: &Options) -> u8 uses alloc,env,fs,io,time,ra
     let mut best: Vec<BigInt> = vec_new();
     if !prepare(&k,&p,&o,&mut x,&mut b,&mut rows,&mut me,&mut j,&mut best,&mut problem) { return refuse(&k,&p,&problem); }
     if lmin_worker::attended(&k.options) { put(&mut j.held,&k.options); }
+    j.listed = k.json;
     let child = lmin_worker::run(&mut x,&p,&j);
     if child.process <= 0 || child.stream <= 0 { return refuse(&k,&p,b"cannot start a process for the interpreter"); }
-    let mut found = Found { whole: vec_new(), reason: 0 };
+    let mut found = Found { whole: vec_new(), rows: vec_new(), issue: Issue { reason: 0 } };
     let mut point: Vec<BigInt> = vec_new();
     let mut proposal: Vec<BigInt> = vec_new();
     let mut t = lmin_worker::blank();
-    let s = match search(&b,&rows,&me,&o,child,&mut point,&mut proposal,&mut found,&mut t) { Some(summary) => summary, None => { return stopped(&k,&p,&o,&t,found.reason,&best); }, };
+    let s = match search(&b,&rows,&me,&o,!k.json,child,&mut point,&mut proposal,&mut found,&mut t) { Some(summary) => summary, None => { return stopped(&k,&p,&o,&t,found.issue.reason,&best); }, };
     if k.json {
         let line = lmin_report::record(&o,&me,&b,&k.sources,&k.review,&s,&t,&point,&proposal,&found.whole);
-        if line.len() == 0 { return refuse(&k,&p,b"cannot write the report of the search"); }
-        print_bytes(&line);
+        if line.text.len() == 0 { return refuse(&k,&p,b"cannot write the report of the search"); }
+        print_bytes(&line.text[0..line.end]);
+        if found.rows.len() > 0 && line.text[line.end-1] != 91 { print_bytes(b","); }
+        print_bytes(&found.rows);
+        print_bytes(&line.text[line.end..line.text.len()]);
         print_bytes(b"\n");
     } else {
         let lines = lmin_report::text(&o,&b,&s,&point,lmin_report::falls(&found.whole));
         print_bytes(&lines);
     }
     // The result stands even when the file could not be completed.
-    if found.reason == session::UNSAVED { let why = unsaved(&o); return refuse(&k,&p,&why); }
+    if found.issue.reason == session::UNSAVED { let why = unsaved(&o); return refuse(&k,&p,&why); }
     if lmin_report::met(&o,&s) { 0 } else { FAILURE }
 }
 

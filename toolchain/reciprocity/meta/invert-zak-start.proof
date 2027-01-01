@@ -1,0 +1,145 @@
+; Preparation admits finite edit histories. A type-column write
+; may clear a slot but cannot publish a nonzero answer. Head and
+; comparison columns need no such restriction.
+(def ZakPrep (-> MsState MsState Prop)
+  (fn A MsState B MsState
+    (Pi P McInv
+      (-> (P A)
+          (Pi X MsState Y MsState put McRel
+            (-> (P X) (McEdit X Y put)
+                (Pi x MsWord y MsWord (-> (put McI x y) (McWordEq y McZero)))
+                (P Y)))
+          (P B)))))
+
+; A readable pointer either existed already or came from this
+; edit. The second alternative contradicts its nonzero value.
+(thm ZakPrior
+  (Pi A MsState B MsState
+    (-> (ZakPrep A B)
+        (And (McPrefix A B)
+          (Pi x MsWord y MsWord
+            (-> (McPointer McTypeAt B x y) (McPointer McTypeAt A x y))))))
+  (fn A MsState B MsState prep (ZakPrep A B)
+    (let read (McPointer McTypeAt)
+    (let prior (fn T MsState (Pi x MsWord y MsWord (-> (read T x y) (read A x y))))
+    (let keep (fn T MsState (And (McPrefix A T) (prior T)))
+      (prep keep
+        (pair (McPrefix A A) (prior A) (PnIdentity A)
+          (fn x MsWord y MsWord ptr (read A x y) ptr))
+        (fn X MsState Y MsState put McRel prev (keep X) edit (McEdit X Y put)
+            clear (Pi x MsWord y MsWord (-> (put McI x y) (McWordEq y McZero)))
+          (edit (keep Y)
+            (fn grow (McExtend X Y) types (McSet X Y McTypeAt (put McI))
+                heads (McSet X Y McHeadAt (put McW)) flags (McMark X Y (put McC))
+              (let prefix (McOld X Y grow)
+                (prev (keep Y)
+                  (fn before (McPrefix A X) old (prior X)
+                    (pair (McPrefix A Y) (prior Y) (McPrefixes A X Y before prefix)
+                      (fn x MsWord y MsWord hit (read Y x y)
+                        (McSetPointer X Y McTypeAt (put McI) prefix types x y hit
+                          (read A x y) (old x y)
+                          (fn entry (put McI x y)
+                            (hit (read A x y)
+                              (fn live (McLive Y x) syntax (McSyntax (McRow Y x))
+                                  value (McWordEq (McTypeAt Y x) y) nz (Not (McWordEq y McZero))
+                                (nz (clear x y entry) (read A x y))))))))))))))))))))
+
+; ZakEmpty holds for any tree map, so use the final interpretation
+; throughout. No hypothesis about intermediate quotations is needed.
+(thm ZakStart
+  (-> BiInj BiSep
+    (Pi key RwKey word RwAddr view CxView max BiI slot BiI L BiI ptr PdUnary
+        origin RwAddr S RwAddr tree KzMap test (-> BiT BiT Prop)
+      (-> (McWordEq (word BiZ) McZero)
+          (Not (McSyntax (key McZero McZero McZero McZero)))
+          (ZkBoot key word view max slot L ptr origin)
+          (ZakPrep (view origin) (view S))
+          (ZafCache view tree test S))))
+  (fn inj BiInj sep BiSep key RwKey word RwAddr view CxView max BiI slot BiI L BiI ptr PdUnary
+      origin RwAddr S RwAddr tree KzMap test (-> BiT BiT Prop)
+      zero (McWordEq (word BiZ) McZero)
+      inert (Not (McSyntax (key McZero McZero McZero McZero)))
+      boot (ZkBoot key word view max slot L ptr origin)
+      prep (ZakPrep (view origin) (view S))
+    (let A (view origin) (let B (view S)
+    (let fixed (fn X RwAddr (tree S))
+    (let initial (ZakEmpty inj sep key word view max slot L ptr origin fixed test zero inert boot)
+      (ZakPrior A B prep (ZafCache view tree test S)
+        (fn prefix (McPrefix A B)
+            old (Pi x MsWord y MsWord (-> (McPointer McTypeAt B x y) (McPointer McTypeAt A x y)))
+          (ZakCarry view fixed test origin S prefix
+            (fn w MsWord seen (KzSeen view origin w) (BiId (tree S w))) old initial)))))))))
+
+; Parsing only appends blank rows and publishes their handles.
+; Carry the live buckets and links alongside the history so that
+; each insertion justifies its own link and cache edit.
+(thm ZakParse
+  (-> BiInj BiSep DzSplit
+    (Pi raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex at JfAddr
+        view CxView max BiI slot BiI L BiI ptr PdUnary origin RwAddr S RwAddr
+      (-> (McWordEq (word BiZ) McZero) (BiNat L) (RwZero flag)
+          (ZkBoot key word view max slot L ptr origin)
+          (FxOnly raw key flag word idx at L (view origin) (FbAt ptr origin) (view S) (FbAt ptr S))
+          (ZakPrep (view origin) (view S)))))
+  (fn inj BiInj sep BiSep split DzSplit raw DzRaw key RwKey flag RwFlag word RwAddr idx JwIndex
+      at JfAddr view CxView max BiI slot BiI L BiI ptr PdUnary origin RwAddr S RwAddr
+    (let A (view origin) (let B (view S) (let D (FbAt ptr origin) (let E (FbAt ptr S)
+    (fn zero (McWordEq (word BiZ) McZero) nat (BiNat L) clear (RwZero flag)
+        boot (ZkBoot key word view max slot L ptr origin)
+        log (FxOnly raw key flag word idx at L A D B E)
+        P McInv base (P A)
+        step (Pi X MsState Y MsState put McRel
+               (-> (P X) (McEdit X Y put)
+                   (Pi x MsWord y MsWord (-> (put McI x y) (McWordEq y McZero))) (P Y)))
+      (let m (DzMemory raw idx) (let addr (FvAddr word at)
+      (let links (RwLinks m Rw7)
+      (let ready (fn X MsState F RwAddr (And (ExTable X L F) (links X)))
+      (let both (fn X MsState F RwAddr (And (ready X F) (P X)))
+      (let initial (boot (ready A D)
+            (fn bc BiI bn BiI T ByteStream dc BiI dn BiI data ByteStream
+                setup (IaInit L max bc bn T dc dn data)
+                heads (Pi j BiI (-> (BiLt j bn) (McWordEq (origin (ptr j)) (word (T j)))))
+                layout (IaLayout word A dn) fields (IaKey key word data A)
+                live (McLive A McZero) scalar (McWordEq (origin slot) McZero)
+              (pair (ExTable A L D) (links A)
+                (ZcInitial inj sep word A L max bc bn T dc dn data D zero nat setup heads)
+                (IaBoth inj sep L max bc bn T dc dn data nat setup (links A)
+                  (fn buckets (IaDone L max bc bn T) filled (IaDone IaEight max dc dn data)
+                    (let size (left (BiEq dn IaEight)
+                          (And (HvValid dn dc max) (IaZeros data dn)) filled)
+                      (RwInitialLinks m Rw7 A (IaSingle inj sep word A zero
+                        (size (IaLayout word A) layout)))))))))
+        (right (ready B E) (P B)
+          (log both (pair (ready A D) (P A) initial base)
+            (fn X MsState Y MsState F RwAddr G RwAddr h BiI n BiI
+                k MsWord x MsWord y MsWord l MsWord f MsWord
+                prior (both X F) bound (BiLt h L) older (McOlder X (key k x y McZero))
+                insert (EzInsert raw key flag word idx at n X Y (ErStore k x y l f (F h)))
+                store (FvStore F L h (addr n) G)
+              (let v (addr n) (let p (F h) (let goal (both Y G)
+                (prior goal
+                  (fn before (ready X F) old (P X)
+                    (before goal
+                      (fn table (ExTable X L F) edges (links X)
+                        (EzAdded inj sep raw key flag word idx at n X Y k x y l f p insert goal
+                          (fn count (BiNat n) safe (RwNoWrap addr n)
+                              start (RwLayout X addr n) end (RwLayout Y addr (BiS n))
+                              pre (RwView m (RwCompact key) X) post (RwView m (RwCompact key) Y)
+                              mem (RwMemos m Rw5 Rw6 flag X) saved (RwMemos m Rw5 Rw6 flag Y)
+                              write (RwWrite m X Y v (ErStore k x y l f p))
+                            (RwNodeNew inj sep m key flag X Y addr n k x y l f p McZero McZero McZero
+                              count safe start end pre post mem saved clear edges (table h bound)
+                              write older goal
+                              (fn fresh (McFresh X Y v) hit (RwHit Y v (key k x y McZero))
+                                  blank (RwBlank Y v) edit (McEdit X Y McNone) next (links Y)
+                                  live (RwPointer Y v)
+                                (let prefix (McOld X Y (McAllocate X Y v fresh))
+                                (let found (left (McLive Y v)
+                                      (RwEqual (McRow Y v) (key k x y McZero)) hit)
+                                  (pair (ready Y G) (P Y)
+                                    (pair (ExTable Y L G) (links Y)
+                                      (ExPublish X Y L F h v G split prefix table bound found store)
+                                      next)
+                                    (step X Y McNone old edit
+                                      (fn t MsWord z MsWord dead False
+                                        (dead (McWordEq z McZero))))))))))))))))))))))))))))))))))

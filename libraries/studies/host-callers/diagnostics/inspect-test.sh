@@ -62,6 +62,8 @@ want 0 '' 'a library' sh "$script" "$tools" export tiny
 [ "$(cat out)" = "$head" ] || fail 'a library: wrong lines'
 want 0 '' 'its cases' sh "$script" "$tools" export tiny --run
 grep -q '^all cases	0 tests	2 examples	' out || fail 'its cases: wrong lines'
+want 0 '' 'its outcomes' sh "$script" "$tools" export tiny --outcomes
+grep -q '^all outcomes	2 examples	1 compared	' out || fail 'its outcomes: wrong lines'
 
 # One line end may follow the JSON of both files, and nothing else.
 step() { "$tools/inspect" "$1" "$2" linked -; }
@@ -104,6 +106,22 @@ altered inspect 'rm tiny.spec.mkt' 'a missing file'
 altered inspect 'mv tiny.spec.mkt tiny.proof.mkt' 'a renamed file'
 fresh
 want 0 '' 'the wrappers without a change' sh "$script" wrapped export tiny
+
+# A contract can admit an outcome that the function does not return. The goals
+# are the same, so only the run shows the difference. Its message is checked.
+outcome() {
+    fresh
+    printf '/// At most the number.\npub fn half(n: u8) -> u8\n    ensures result <= n;\n\nexample half(5) == %s;\n' "$1" \
+        > export/tiny/src/tiny.spec.mkt
+    "$tools/makotoc" emit-core --std "$root/std" export/tiny > core.json 2> err || fail 'the front end'
+    echo tiny > modules
+}
+outcome 2
+want 0 '' 'the returned outcome' "$tools/cases" outcomes core.json modules
+outcome 3
+want 0 '' 'another outcome against the contract' "$tools/cases" run core.json
+want 1 'did not return the stated outcome' 'another outcome' "$tools/cases" outcomes core.json modules
+fresh
 
 # Two linked files with one name
 mkdir -p export/other/src

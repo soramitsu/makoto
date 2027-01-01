@@ -1,15 +1,17 @@
 #!/bin/sh
 # Run drawn networks as programs on graphs of many shapes.
-#   network_check.sh COMPILER MAKOTOC CORE_RUN [PROGRAM]
-# MAKOTOC lowers a package with emit-core and CORE_RUN runs its tests. Each
+#   network_check.sh COMPILER FRONT CORE_RUN [PROGRAM]
+# FRONT is the focused emitter from toolchain/front/check.sh (makotoc).
+# These assertions run in CORE_RUN. The packaged compiler would also
+# require a static proof of each test assertion before emitting Core. Each
 # network becomes a package with both forms of its body. Its tests compare
 # them with the prediction of the training library, and with the answer of the
 # teacher for graphs that the network leaves to it.
 set -eu
-if [ "$#" != 3 ] && [ "$#" != 4 ]; then echo "usage: network_check.sh COMPILER MAKOTOC CORE_RUN [PROGRAM]" >&2; exit 2; fi
+if [ "$#" != 3 ] && [ "$#" != 4 ]; then echo "usage: network_check.sh COMPILER FRONT CORE_RUN [PROGRAM]" >&2; exit 2; fi
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../../.." && pwd -P)
-makotoc=$2
+front=$2
 runner=$3
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/graph-networks.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -35,7 +37,7 @@ proof_profile = "makoto-linear/3"
 modules = ["networks"]
 END
 run() {
-    "$makotoc" emit-core --std "$tmp/std" "$tmp/package" > "$tmp/core" || return 1
+    "$front" emit-core --std "$tmp/std" "$tmp/package" > "$tmp/core" 2> "$tmp/out" || return 1
     "$runner" test "$tmp/core" > "$tmp/out" 2>&1
 }
 i=0
@@ -56,4 +58,5 @@ while [ "$i" -lt "$count" ]; do
     tests=$((tests+written))
     i=$((i+1))
 done
+[ "$tests" = 163 ] || { echo "expected 163 emitted tests, found $tests" >&2; exit 1; }
 echo "Graph networks: $count networks and $tests tests passed"

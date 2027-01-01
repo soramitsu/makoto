@@ -154,13 +154,15 @@ sh formal/native/windows/compare_targets.sh target/windows-proofs --inputs targe
 cmp target/windows-proofs/x86_64/pair.status target/windows-proofs/aarch64/pair.status
 ```
 
-The shell hosts build each Makoto checker with the self-hosted driver.
+The shell hosts build each Makoto checker with the program named by
+`KAMOTSU`, from private copies of the packages. That also checks the
+obligations of the checker, and an open one stops the host.
 `MAKOTO_WINDOWS_TOOLS` names a directory that keeps those builds for the
 following commands. Delete it after changing a checker or the standard
-library. `MAKOTO_DRIVER` selects a prepared driver. Without it the hosts
-prepare one from the bootstrap snapshot. That snapshot needs a POSIX system.
-On native Windows the hosts build the checkers with the producer named by
-`KAMOTSU` instead, from private copies of the packages.
+library. Without `KAMOTSU` the self-hosted driver builds the checkers on a
+POSIX system and leaves their obligations unchecked. The hosts say so on
+standard error. `MAKOTO_DRIVER` selects a prepared driver. Without it the
+hosts prepare one from the bootstrap snapshot.
 
 [checker.sh](checker.sh) runs one of these checkers and prints its answer.
 The [provider scripts](../../../scripts/windows-crypto/fixture.py) use it.

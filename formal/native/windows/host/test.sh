@@ -441,8 +441,8 @@ while read -r path; do
     diff -r "$path/src" "$CHECKOUT/$name/$path/src"
 done <paths
 mkdir -p target/debug
-printf '#!/bin/sh\necho %s\n' "$name" >"target/debug/$name.exe"
-chmod +x "target/debug/$name.exe"
+printf '#!/bin/sh\necho %s\n' "$name" >"target/debug/$name$SUFFIX"
+chmod +x "target/debug/$name$SUFFIX"
 EOF
 chmod +x producer
 cat >built <<'EOF'
@@ -456,7 +456,7 @@ EOF
 packages=$(cd "$win" && for file in */Kamotsu.toml; do echo "${file%/*}"; done)
 produced() {
     # shellcheck disable=SC2086
-    env $selections PATH="$tmp/model/bin:$PATH" CHECKOUT="$win" "$@" \
+    env $selections PATH="$tmp/model/bin:$PATH" CHECKOUT="$win" SUFFIX=.exe "$@" \
         sh ./built "$win" $packages
 }
 selections=$(env | sed -n 's/^\(MAKOTO_[A-Z0-9_]*\)=.*/-u \1/p')
@@ -464,6 +464,34 @@ same "$(produced KAMOTSU=./producer)" "$packages"
 if produced KAMOTSU=false >partial 2>error; then echo 'accepted a failed producer' >&2; exit 1; fi
 test ! -s partial
 echo "Built $(echo "$packages" | wc -l | tr -d ' ') packages with a modeled Windows producer."
+
+# A POSIX system uses KAMOTSU in the same way. Without it the self-hosted
+# driver builds the checker, and the host says that nothing was proved.
+here_produced() {
+    # shellcheck disable=SC2086
+    env $selections CHECKOUT="$win" SUFFIX= "$@"
+}
+# shellcheck disable=SC2086
+same "$(here_produced KAMOTSU=./producer MAKOTO_DRIVER=false sh ./built "$win" $packages 2>error)" "$packages"
+if grep -q 'without checking' error; then echo 'KAMOTSU did not build a checker' >&2; exit 1; fi
+if here_produced KAMOTSU=false MAKOTO_DRIVER=./driver sh ./built "$win" pe_reader >partial 2>error; then
+    echo 'accepted a failed build' >&2
+    exit 1
+fi
+test ! -s partial
+cat >driver <<'EOF'
+#!/bin/sh
+set -eu
+case $1 in
+    freeze) echo lock >"$3" ;;
+    build-locked) printf '#include <stdio.h>\nint main(void) { puts("%s"); return 0; }\n' "${2##*/}" ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x driver
+same "$(here_produced KAMOTSU= MAKOTO_DRIVER=./driver sh ./built "$win" pe_reader 2>error)" pe_reader
+same "$(grep -c '^toolchain.sh: pe_reader was built without checking its obligations' error)" 1
+echo 'Built the checkers with KAMOTSU on this system and named the one that was not checked.'
 
 probe() {
     arch=$1

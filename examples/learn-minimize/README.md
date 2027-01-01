@@ -310,9 +310,10 @@ sh toolchain/learn/big/build.sh target/toolchain/makoto-seed "$work/level" \
 
 ## Search a checked package
 
-Use an installed legacy Kamotsu executable for a checked function in a
-package. The linked examples above do not perform package proof
-or release checks. Use [source synthesis](../../docs/learn.md) if you
+Use a complete [Makoto installation](../../toolchain/README.md) with
+`kamotsu` and its matching `learn-minimize` helper. The [package command](../../toolchain/learn/minimize_command/lmin_command.mkt)
+checks the package before it calls the objective. The linked examples above
+run separately from package proof and release checks. Use [source synthesis](../../docs/learn.md) if you
 want to replace a function body.
 
 In Kamotsu, `--guide MODULE::FN` can also name a cheap
@@ -402,7 +403,7 @@ to recover structured data by index.
 The compiler checks the declared contracts. The model makes heuristic
 predictions. A budget miss leaves unmeasured inputs unresolved. See the
 [review and benchmarks](../../docs/learn-minimize.md) for the algorithm,
-Rust API and limits on what can be inferred from a few calls. The
+Makoto interfaces and limits on what can be inferred from a few calls. The
 [integer benchmark](scaling/ranges/README.md) measures first hits across
 8 to 128 bits and a mixed box with a pinned coordinate. The
 [large-scale benchmark](scaling/README.md) compares Learn with five other

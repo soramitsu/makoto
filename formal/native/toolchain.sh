@@ -1,16 +1,27 @@
 #!/bin/sh
 # Resolve the formal observers against the checked-out standard library.
 # Leave the installed seed's embedded sources and qualification pins intact.
+# --checker is for the scripts that run a checker. With KAMOTSU set it gives
+# a private copy of the package and its dependencies to `kamotsu build`,
+# which also proves the obligations of the checker. Without KAMOTSU the
+# self-hosted driver MAKOTO_DRIVER builds it and leaves them unchecked.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 root=$(CDPATH='' cd "$here/../.." && pwd)
 build=build-checked-locked
+if [ "${1:-}" = --checker ] && [ "$#" = 3 ] && [ -z "${KAMOTSU:-}" ]; then
+    if [ -z "${MAKOTO_DRIVER:-}" ]; then
+        echo 'set KAMOTSU to the complete program or MAKOTO_DRIVER to the self-hosted package driver' >&2
+        exit 1
+    fi
+    set -- --ordinary "$MAKOTO_DRIVER" "$2" "$3"
+fi
 if [ "${1:-}" = --ordinary ]; then
     build=build-locked
     shift
 fi
 if [ "$#" != 3 ]; then
-    echo "usage: $0 --prepare SEED_OR_snapshot DRIVER | [--ordinary] DRIVER PACKAGE OUTPUT" >&2
+    echo "usage: $0 --prepare SEED_OR_snapshot DRIVER | --checker PACKAGE OUTPUT | [--ordinary] DRIVER PACKAGE OUTPUT" >&2
     exit 2
 fi
 if [ -e "$3" ] || [ -L "$3" ]; then
@@ -20,7 +31,25 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/makoto-observer.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
-if [ "$1" = --prepare ]; then
+# Copy a package and its path dependencies to the same relative places. Each
+# step returns its failure, because the caller turns errexit off in here.
+stage() (
+    source=$(CDPATH='' cd "$1" && pwd -P) || exit 1
+    copy=$work/stage$source
+    [ ! -d "$copy" ] || exit 0
+    mkdir -p "$copy" || exit 1
+    cp -R "$source/src" "$source/Kamotsu.toml" "$copy/" || exit 1
+    sed -n 's/^[^#]*path *= *"\([^"]*\)".*/\1/p' "$copy/Kamotsu.toml" > "$copy/paths" || exit 1
+    while read -r path; do stage "$source/$path" || exit 1; done < "$copy/paths"
+)
+if [ "$1" = --checker ]; then
+    package=$(CDPATH='' cd "$2" && pwd -P)
+    stage "$package" || exit 1
+    "$KAMOTSU" --package "$work/stage$package" build >&2 || exit 1
+    program=$work/stage$package/target/debug/${package##*/}
+    if [ ! -x "$program" ]; then echo "no program ${package##*/}" >&2; exit 1; fi
+    mv "$program" "$3"
+elif [ "$1" = --prepare ]; then
     seed=$2
     host=$root/toolchain
     if [ "$seed" = snapshot ]; then
@@ -75,4 +104,8 @@ else
     "$1" freeze "$2" "$work/source.lock"
     "$1" "$build" "$2" "$work/source.lock" > "$work/observer.c"
     "${CC:-cc}" -std=c11 -Werror=return-type -fwrapv -fno-strict-aliasing -O1 "$work/observer.c" -o "$3"
+    if [ "$build" = build-locked ]; then
+        name=$(CDPATH='' cd "$2" && pwd)
+        echo "toolchain.sh: ${name##*/} was built without checking its obligations. KAMOTSU (kamotsu build) does both." >&2
+    fi
 fi

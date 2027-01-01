@@ -1,0 +1,75 @@
+// Verify the actual queries independently of the search planner. The
+// optimum is part of the fixture, never taken from the learned report.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::kind;
+use cert_value::find;
+use cert_value::text_is;
+
+fn word(d: &Doc, row: usize, path: &[u8]) -> Option<u128> uses alloc {
+    let n = at(&d,row,&path);
+    if n == NONE || kind(&d,n) != cert_value::STRING { return None; }
+    let text = cert_value::text(&d,n);
+    std::decimal::parse_u128(&text)
+}
+
+fn integer(d: &Doc, row: usize, path: &[u8], expected: i64) -> bool {
+    let n = at(&d,row,&path);
+    n != NONE && kind(&d,n) == cert_value::INTEGER && cert_value::value(&d,n) == expected
+}
+
+fn read(d: &mut Doc, index: usize, n: usize) -> Option<usize> uses alloc,fs,env {
+    let bytes = std::file_args::read_argument(index,16777216)?;
+    let event = ltrain_messages::message(&mut d,&bytes,b"learn");
+    if event == NONE { return None; }
+    let r = find(&d,event,b"report");
+    if r == NONE || !text_is(&d,find(&d,r,b"schema"),b"makoto.learn.minimize.v1")
+        || !text_is(&d,find(&d,r,b"item"),b"calibration::level")
+        || !integer(&d,r,b"evaluations",n as i64) || !text_is(&d,find(&d,r,b"at_most"),b"0") { return None; }
+    let rows = at(&d,r,b"model.observations");
+    let met = find(&d,r,b"target_met");
+    if rows == NONE || kind(&d,rows) != cert_value::ARRAY || cert_value::size(&d,rows) != n
+        || met == NONE || kind(&d,met) != cert_value::BOOL || cert_value::is_true(&d,met) != (n != 3) { return None; }
+    let pivot = 245003304183075693693629717350873112248u128;
+    for i in 0usize..n {
+        let row = cert_value::nth(&d,rows,i);
+        let x = word(&d,row,b"input.0")?;
+        let distance = if x < pivot { pivot-x } else { x-pivot };
+        if word(&d,row,b"value")? != distance { return None; }
+    }
+    if n == 3 {
+        if !text_is(&d,find(&d,r,b"stop"),b"budget") || word(&d,r,b"best.input.0")? != (1u128 << 127) { return None; }
+    } else {
+        if !text_is(&d,find(&d,r,b"stop"),b"target") || word(&d,r,b"best.input.0")? != pivot
+            || word(&d,r,b"best.value")? != 0 { return None; }
+    }
+    if n == 1 && !integer(&d,r,b"best.index",0) { return None; }
+    Some(r)
+}
+
+fn compare() -> Option<bool> uses alloc,env,fs {
+    let mut d = cert_value::new();
+    let full = read(&mut d,1,4)?;
+    let four = read(&mut d,2,4)?;
+    let miss = read(&mut d,3,3)?;
+    let pool = read(&mut d,4,1)?;
+    let digest = find(&d,full,b"review_digest");
+    if digest == NONE || kind(&d,digest) != cert_value::STRING { return None; }
+    let identity = cert_value::text(&d,digest);
+    if identity.len() != 71
+        || !cert_value::same(&d,digest,&d,find(&d,miss,b"review_digest"))
+        || !cert_value::same(&d,digest,&d,find(&d,pool,b"review_digest")) { return None; }
+    let first = at(&d,full,b"model.observations");
+    if !cert_value::same(&d,first,&d,at(&d,four,b"model.observations")) { return None; }
+    let shorter = at(&d,miss,b"model.observations");
+    for i in 0usize..3 {
+        if !cert_value::same(&d,cert_value::nth(&d,first,i),&d,cert_value::nth(&d,shorter,i)) { return None; }
+    }
+    Some(true)
+}
+
+fn main() -> u8 uses alloc,env,fs {
+    if compare() == Some(true) { return 0; }
+    1
+}

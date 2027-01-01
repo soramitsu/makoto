@@ -143,7 +143,7 @@ after 'fn wf_elements(' 'if fuel == 0 { return None; }' "if fuel == 0 { return N
     if longer { w.change = $number; }"
 after 'fn wf_elements(' 'let high = lt(i,size,&mut w.t);' 'let mut high = lt(i,size,&mut w.t); if longer { high = le(i,size,&mut w.t); }'
 change LostAssertion ob_exec
-omit 'raise_hint(&mut w,&x,&st,key,ASSERT,span,what,hint,claim);'
+omit 'raise_hint(&mut w,&x,&st,key,ASSERT,span,what,hint+1,claim);'
 change NoFact ob_exec
 omit_after 'origin = say1(&mut w,&x,b"s%d: assume (assumption ledger)",site);' 'fact(&mut w,&mut st,claim,origin);'
 change LostRequires ob_wd

@@ -61,7 +61,7 @@ inventory read before. Four places are built differently:
 
 The 41 Lean flags are the same as before. Each recognized mutation must
 generate a model that elaborates but fails the proof in `LoopCut.lean`.
-Another 21 changes must fail the source comparison. These edits are
+Another 22 changes must fail the source comparison. These edits are
 applied to selected source text. The check does not compile the edited
 modules. The [initialization check](loop_initialization.sh) builds and
 runs five changed copies of `ob_init.mkt`.
@@ -105,6 +105,20 @@ Lean probe and the audited dependencies. The archive check compares them
 with a new recording and validates the
 [current seal](loop_audit/current.sha256).
 
+The current seal is from 2027-01-01. It covers these files:
+
+- the four files of the recording, and through them
+  `toolchain/obligations/ob_init.mkt` with its observer
+- `LoopInitialization.lean`, `LoopCut.lean` and `LoopCutSource.lean`
+- `loop_cut.sh`, `lowering.sh` and `lowering/loop_cut.json`
+- `main.mkt`, `items.mkt` and `projection.mkt` in `lowering/src`
+- `loop_audit/changes.tsv` and `loop_audit/src/init.mkt`
+
+It does not cover `runner/listing.sh` and `runner/build.sh`, which
+`lowering.sh` calls for the loop cut. The seal before it, `6a97d890...`,
+was from revision 4c20e5d12 and covered the Rust masks, their probe and
+the readers of that revision.
+
 The command above names a recording of revision 48cecfbf or older. Its
 probe observed the Rust generator, so the archive check validates only the
 original seal
@@ -112,3 +126,5 @@ original seal
 and executes nothing. The seal also binds the old reader source and Lean
 files. The driver reads those bytes from local Git revision
 `dd9e59ed110400b330c935c16e287d1cfd8b60ffb71cf1cd9c77e0a72ba24156`.
+This check was not run for the current seal, because the recording at the
+path above was not available.

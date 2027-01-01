@@ -57,27 +57,24 @@ add learn/exact '' sampler options features models ratio interval linear minimax
     planes planes_tree search lex_request lex_formula lex_division lex_result lex_render lex_columns \
     lex_miss lex_partition lex_observed lex_samples lex_examples lex_select lex_coverage lex_probe \
     lex_heads lex_empirical lex_summary lex_report lex_verify lex_package lex_plan lex_publish lex_driver lex_standalone
-. toolchain/learn/training/modules.sh
-add learn/exact '' lex_decl refine lex_draw lex_collect lex_queries lex_adaptive
-add learn/exact_command lexisting_ tree draft samples proof trial report command
-add learn/wide_command lwide_ layout
-add learn/training ltrain_ route dispatch
-add learn '' point history pool bit_tree/forest
-add learn/benchmark_command lbench_ abi bands paired tune
-add learn/refine_command lref_ neighbors search native payload plain paths guards pairs shared slots schedules \
-    fit repairs refine command
-add learn/compare_command lcmp_ command
-add driver dr_ main
-
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/kamotsu-build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
+. toolchain/learn/training/modules.sh
+add learn/exact '' lex_decl refine lex_draw lex_collect lex_queries lex_adaptive
+add learn/exact_command lexisting_ tree draft samples proof trial report command
+add learn/training ltrain_ route dispatch
+add learn '' point history pool
+add learn/benchmark_command lbench_ abi bands paired tune
+add learn/refine_command lref_ neighbors search native payload plain paths guards pairs shared slots schedules
+learn_alias refine_command/lref_fit lref_fit forest=lwide_forest
+add learn/refine_command lref_ repairs refine command
+add learn/compare_command lcmp_ command
+add driver dr_ main
 
 # Every program names its own sources to the same script that builds it.
 export MAKOTO_TOOL_SOURCES="$tmp/sources"
-# The module paths have no spaces.
-# shellcheck disable=SC2086
-sh toolchain/build-tool.sh "$compiler" toolchain/commands/main.mkt "$tmp/none" --host --std "$std" -- $modules
+learn_inventory toolchain/commands/main.mkt "$MAKOTO_TOOL_SOURCES"
 for part in prove cgen interp lint harness; do
     sh "toolchain/$part/build.sh" "$compiler" "$tmp/none"
     echo "toolchain/$part/build.sh"

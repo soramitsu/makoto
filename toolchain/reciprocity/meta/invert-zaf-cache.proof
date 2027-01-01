@@ -1,0 +1,75 @@
+; The test relates both syntax trees in one heap. Only readable
+; type pointers must carry the scoped test and a closed result.
+(def ZafCache (-> CxView KzMap (-> BiT BiT Prop) JzSafe)
+  (fn view CxView tree KzMap test (-> BiT BiT Prop) H RwAddr
+    (Pi root MsWord t MsWord
+      (-> (McPointer McTypeAt (view H) root t) (ZafHit view tree test H root t)))))
+
+; Both an old pointer and a new entry supply the source and the
+; target in H. Move their trees across the prefix together.
+(thm ZafEdit
+  (Pi view CxView lo JzSafe tree KzMap test (-> BiT BiT Prop) H RwAddr E RwAddr put McRel
+    (-> (ZzStable view lo tree) (lo H) (lo E)
+        (McEdit (view H) (view E) put)
+        (Pi x MsWord y MsWord (-> (put McI x y)
+          (And (KzSeen view H x) (ZafHit view tree test H x y))))
+        (ZafCache view tree test H)
+        (ZafCache view tree test E)))
+  (fn view CxView lo JzSafe tree KzMap test (-> BiT BiT Prop) H RwAddr E RwAddr put McRel
+      stable (ZzStable view lo tree) prior (lo H) after (lo E)
+      edit (McEdit (view H) (view E) put)
+      valid (Pi x MsWord y MsWord (-> (put McI x y)
+        (And (KzSeen view H x) (ZafHit view tree test H x y))))
+      cache (ZafCache view tree test H)
+    (let S (view H) (let T (view E)
+    (let hit (ZafHit view tree test H)
+      (edit (ZafCache view tree test E)
+        (fn grow (McExtend S T) types (McSet S T McTypeAt (put McI))
+            heads (McSet S T McHeadAt (put McW)) flags (McMark S T (put McC))
+            x MsWord y MsWord ptr (McPointer McTypeAt T x y)
+            P Prop give (-> (KzSeen view E y) (ZafClosed (tree E y)) (test (tree E x) (tree E y)) P)
+          (let prefix (McOld S T grow)
+          (let move (stable H E prior after prefix)
+          (let both (And (KzSeen view H x) (hit x y))
+          (let old (fn saved (McPointer McTypeAt S x y)
+                (saved both
+                  (fn live (McLive S x) syntax (McSyntax (McRow S x))
+                      field (McWordEq (McTypeAt S x) y) nz (Not (McWordEq y McZero))
+                    (pair (KzSeen view H x) (hit x y)
+                      (pair (McLive S x) (McSyntax (McRow S x)) live syntax)
+                      (cache x y saved)))))
+            (McSetPointer S T McTypeAt (put McI) prefix types x y ptr both old (valid x y) P
+              (fn src (KzSeen view H x) good (hit x y)
+                (good P
+                  (fn dst (KzSeen view H y) closed (ZafClosed (tree H y))
+                      checked (test (tree H x) (tree H y))
+                    (let result (move y dst)
+                      (dst P
+                        (fn live (McLive S y) syntax (McSyntax (McRow S y))
+                          (give
+                            (pair (McLive T y) (McSyntax (McRow T y))
+                              (McKeep S T prefix y live)
+                              (RwBack (McRow T y) (McRow S y) (McKeyKeep S T prefix y live)
+                                McSyntax syntax))
+                            (result ZafClosed closed)
+                            (result (test (tree E x))
+                              (move x src (fn z BiT (test z (tree H y))) checked)))))))))))))))))))))
+
+(thm ZafStore
+  (Pi view CxView lo JzSafe tree KzMap test (-> BiT BiT Prop) H RwAddr E RwAddr root MsWord t MsWord
+    (-> (ZzStable view lo tree) (lo H) (lo E)
+        (KzSeen view H root) (ZafHit view tree test H root t)
+        (McEdit (view H) (view E) (McOne McI root t))
+        (ZafCache view tree test H)
+        (ZafCache view tree test E)))
+  (fn view CxView lo JzSafe tree KzMap test (-> BiT BiT Prop) H RwAddr E RwAddr root MsWord t MsWord
+      stable (ZzStable view lo tree) prior (lo H) after (lo E)
+      seen (KzSeen view H root) good (ZafHit view tree test H root t)
+      edit (McEdit (view H) (view E) (McOne McI root t))
+      cache (ZafCache view tree test H)
+    (ZafEdit view lo tree test H E (McOne McI root t) stable prior after edit
+      (fn x MsWord y MsWord entry (McOne McI root t McI x y)
+        (entry (fn k McTag a MsWord b MsWord
+                  (And (KzSeen view H a) (ZafHit view tree test H a b)))
+          (pair (KzSeen view H root) (ZafHit view tree test H root t) seen good)))
+      cache)))

@@ -13,12 +13,12 @@ For `x = [3]` and `y = [5]`, the writer computes 8. The reader computes
 
 ## Compare the implementations
 
-Run from the repository root with the Makoto 0.2 toolchain, Clang and jq.
+Run from the repository root with Clang and `jq`.
+Use `kamotsu` and `makotoc` from the same [Makoto 0.2 installation](../../README.md#build-from-source).
+For a [local build](../../docs/learn.md#try-an-example), put its `bin` directory first on `PATH`.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target/learn-demo"
-cargo build --release --locked -p kamotsu -p makotoc
-tools="$CARGO_TARGET_DIR/release"
+tools=$(command -v kamotsu) && tools=${tools%/*}
 out="$(mktemp -d)"
 pkg=examples/learn-dependent-fusion
 "$tools/kamotsu" --package "$pkg" learn --compare \

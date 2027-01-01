@@ -17,8 +17,8 @@ sh formal/native/reconciliation/segment_trial/run.sh \
 `run.sh` checks the link and the fixture against their pins, runs the call
 and checks all 33 transitions. The new directory holds the image, the eight
 columns, the 17 ledgers, the 34 states and the accesses of every segment.
-Set `MAKOTO_DRIVER` to the self-hosted driver and `KAMOTSU` to a Kamotsu
-from this checkout, which builds `vector_checks` and `retail_link`. You can
+Set `KAMOTSU` to a Kamotsu from this checkout, which builds the readers and
+checks their obligations. You can
 also name finished builds in `SEGMENT_TRIAL`, `VECTOR_CHECKS`,
 `VECTOR_TRIALS` and `RETAIL_LINK`.
 

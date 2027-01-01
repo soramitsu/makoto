@@ -10,9 +10,9 @@ fi
 prepare
 compiler
 export LEAN_PATH="$work:$imports"
-for snippet in 'for n in 0..self.inputs {' 'format!("in[{n}]")' \
-    '"    if (count > SIZE_MAX / sizeof({ty})) return 0;"' \
-    '"    if (d != s{n} && (d > s{n} ? d - s{n} : s{n} - d) < count * sizeof({ty})) return 0;"'; do
+for snippet in 'for n in 0u64..inputs {' 'f1(&mut t,b"in[#]",k)' \
+    'b"    if (count > SIZE_MAX / sizeof(#)) return 0;\n"' \
+    'b"    if (d != s# && (d > s# ? d - s# : s# - d) < count * sizeof(#)) return 0;\n"'; do
     grep -qF "$snippet" "$emitter" || abort "missing guard template $snippet"
 done
 mkdir "$work/audit"

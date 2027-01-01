@@ -14,11 +14,13 @@ for name in text number value json digest; do set -- "$@" "$root/toolchain/certi
 for name in print diag types spec flow profile body records graph items; do set -- "$@" "$root/toolchain/validate/val_$name"; done
 for name in big heap types code eval sched body world state builtin exec run admit; do set -- "$@" "$root/toolchain/interp/int_$name"; done
 for name in big/domain big/quotient big/curve big/line big/pool big/exact big/observations big/saved big/recorder \
-    general/model general/ordered general/distinct general/write dynamic/element dynamic/layout dynamic/inputs training/ltrain_generate_values; do
+    general/model general/ordered general/distinct general/write dynamic/element dynamic/layout dynamic/inputs dynamic/columns \
+    writers/labels writers/row_layout writers/observe writers/tree_input records/panel records/record_core records/emit \
+    training/ltrain_generate_values; do
     set -- "$@" "$root/toolchain/learn/$name"
 done
-for name in json shape options rows; do set -- "$@" "$root/toolchain/learn/minimize_command/lmin_$name"; done
-for name in text dynamic; do set -- "$@" "$root/toolchain/learn/graph_command/lgra_$name"; done
+for name in json wide shape options rows; do set -- "$@" "$root/toolchain/learn/minimize_command/lmin_$name"; done
+for name in text dynamic records; do set -- "$@" "$root/toolchain/learn/graph_command/lgra_$name"; done
 for name in read shape dynamic measure; do set -- "$@" "$root/toolchain/learn/numeric_command/lnum_$name"; done
 for name in task rows outputs observe; do set -- "$@" "$root/toolchain/learn/structured_command/lstr_$name"; done
 set -- "$@" "$root/toolchain/learn/general/general_pool" "$root/toolchain/learn/numeric_command/lnum_rows"

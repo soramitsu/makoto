@@ -1,0 +1,142 @@
+; Replacement in open mode. From a guarded heap where the body and the
+; argument are visible, a call only takes constructor steps and returns
+; a row visible in its exit heap. The result is a conclusion here.
+(def ZavOpenSpec (-> CxView JzSafe JzRepl)
+  (fn view CxView lo JzSafe t MsWord a MsWord i BiI close BiI fuel BiI
+      F RwAddr b BiI H RwAddr c BiI w MsWord
+    (-> (lo F) (KzSeen view F t) (KzSeen view F a)
+        (And (ZarTrail view lo F H) (KzSeen view H w)))))
+; Heap growth preserves the key of a previously visible handle.
+(thm ZavKeep
+  (Pi view CxView F RwAddr H RwAddr t MsWord
+    (-> (McPrefix (view F) (view H)) (KzSeen view F t) (KzSeen view H t)))
+  (fn view CxView F RwAddr H RwAddr t MsWord
+      path (McPrefix (view F) (view H)) seen (KzSeen view F t)
+    (let X (view F) (let Y (view H)
+      (seen (KzSeen view H t)
+        (fn live (McLive X t) syntax (McSyntax (McRow X t))
+          (pair (McLive Y t) (McSyntax (McRow Y t))
+            (McKeep X Y path t live)
+            (RwBack (McRow Y t) (McRow X t)
+              (McKeyKeep X Y path t live) McSyntax syntax))))))))
+; Move both facts through an exit that returns an existing word.
+(thm ZavOpenExit
+  (Pi view CxView lo JzSafe F RwAddr G RwAddr r BiI u MsWord H RwAddr c BiI w MsWord
+    (-> (CxExit H c w G r u) (ZarTrail view lo F G) (KzSeen view G u)
+        (And (ZarTrail view lo F H) (KzSeen view H w))))
+  (fn view CxView lo JzSafe F RwAddr G RwAddr r BiI u MsWord H RwAddr c BiI w MsWord
+      exit (CxExit H c w G r u) trail (ZarTrail view lo F G) seen (KzSeen view G u)
+    (exit (fn X RwAddr n BiI v MsWord (And (ZarTrail view lo F X) (KzSeen view X v)))
+      (pair (ZarTrail view lo F G) (KzSeen view G u) trail seen))))
+; In the binary arm the step gives bounds for the three field reads.
+; Carry the second operand and the argument through the first call.
+(thm ZavOpenStep
+  (Pi view CxView lo JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize
+      node KzNode
+    (-> (ZavReads view lo word idx addr len) (ZarNodes view lo node) (ZatRow view node)
+        (Pi rec JzRepl
+          (-> (KzSubset rec (ZavOpenSpec view lo))
+              (KzSubset (RzStep word idx addr len node rec) (ZavOpenSpec view lo))))))
+  (fn view CxView lo JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize
+      node KzNode
+      fields (ZavReads view lo word idx addr len)
+      nodes (ZarNodes view lo node) returned (ZatRow view node)
+      rec JzRepl valid (KzSubset rec (ZavOpenSpec view lo))
+      t MsWord a MsWord i BiI close BiI fuel BiI h RwAddr b BiI H RwAddr n BiI z MsWord
+      step (RzStep word idx addr len node rec t a i close fuel h b H n z)
+      ready (lo h) seen (KzSeen view h t) arg (KzSeen view h a)
+    (let F (FbAt (addr h) h) (let j (idx t) (let k (F j)
+    (let x (F (BiS j)) (let y (F (BiS (BiS j)))
+    (let match (KzMatch word idx k x i) (let leaf (KzLeaf word k)
+    (let exit (CxExit H n z)
+    (let goal (And (ZarTrail view lo h H) (KzSeen view H z))
+    (let here (ZarStart view lo h)
+    (let run (RzCode word idx addr len node rec t a i close fuel h b H n z step)
+      (run goal
+            (fn mid BiI q BiI mode (BiEq close BiZ) funds (BiNe b BiZ) depth (BiNe fuel BiZ)
+            debit (CxDiff b Pk1 mid) tag (BiLt j (len h)) first (BiLt (BiS j) (len h))
+            sum (PdPlus j Pk3 q) loose (BiLt q (len h))
+            choose (Pi R Prop
+          (-> (-> (BiLe (idx (F q)) i) (exit h mid t) R)
+              (-> (Not (BiLe (idx (F q)) i)) match (exit h mid a) R)
+              (-> (Not (BiLe (idx (F q)) i)) (Not match) leaf (exit h mid t) R)
+              (Pi s KzSide f BiI g BiI U RwAddr r BiI u MsWord G RwAddr m BiI v MsWord
+                (-> (Not (BiLe (idx (F q)) i)) (Not match) (Not leaf)
+                    (BiLt (BiS (BiS j)) (len h))
+                    (KzFlat word k s)
+                    (-> (Not (McWordEq k (word Pk10))) (PdPlus i Pk1 (s i)))
+                    (CxDiff fuel Pk1 f) (rec x a i close f h mid U r u)
+                    (CxDiff fuel Pk1 g) (rec y a (s i) close g U r G m v)
+                    (Pi A Prop
+                      (-> (-> (KzReuse x y u v) (exit G m t) A)
+                          (-> (Not (KzReuse x y u v)) (node k u v G m H n z) A) A))
+                    R))
+              R))
+          (let small (BiLe (idx (F q)) i)
+            (choose goal
+              (fn pass small done (exit h mid t)
+                (ZavOpenExit view lo h h mid t H n z done here seen))
+              (fn high (Not small) hit match done (exit h mid a)
+                (ZavOpenExit view lo h h mid a H n z done here arg))
+              (fn high (Not small) miss (Not match) atom leaf done (exit h mid t)
+                (ZavOpenExit view lo h h mid t H n z done here seen))
+              (fn s KzSide f BiI g BiI U RwAddr r BiI u MsWord G RwAddr m BiI v MsWord
+                  high (Not small) miss (Not match) binary (KzBinary word k)
+                  second (BiLt (BiS (BiS j)) (len h)) side (KzFlat word k s)
+                  add (-> (Not (McWordEq k (word Pk10))) (PdPlus i Pk1 (s i)))
+                  leftFuel (CxDiff fuel Pk1 f) lcall (rec x a i close f h mid U r u)
+                  rightFuel (CxDiff fuel Pk1 g) rcall (rec y a (s i) close g U r G m v)
+                  result (Pi A Prop
+                    (-> (-> (KzReuse x y u v) (exit G m t) A)
+                        (-> (Not (KzReuse x y u v)) (node k u v G m H n z) A) A))
+                (fields h t ready seen tag first second binary goal
+                  (fn sx (KzSeen view h x) sy (KzSeen view h y)
+                    (valid x a i close f h mid U r u lcall ready sx arg goal
+                      (fn one (ZarTrail view lo h U) su (KzSeen view U u)
+                        (let okU (left (lo U) (ZaoQuiet view lo h U) (ZarMove view lo h U one ready))
+                          (valid y a (s i) close g U r G m v rcall okU
+                              (ZasCarry view h U y (ZarPrep view lo h U one) sy)
+                              (ZasCarry view h U a (ZarPrep view lo h U one) arg) goal
+                            (fn two (ZarTrail view lo U G) sv (KzSeen view G v)
+                              (let both (ZarJoin view lo h U G one two)
+                                (result goal
+                                  (fn kept (KzReuse x y u v) done (exit G m t)
+                                    (ZavOpenExit view lo h G m t H n z done both
+                                      (ZasCarry view h G t (ZarPrep view lo h G both) seen)))
+                                  (fn changed (Not (KzReuse x y u v)) made (node k u v G m H n z)
+                                    (pair (ZarTrail view lo h H) (KzSeen view H z)
+                                      (ZarJoin view lo h G H both (nodes k u v G m H n z made))
+                                      (returned k u v G m H n z made))))))))))))))))))))))))))))))
+; The recursion sits between two loose-count tests and the exit of
+; open_body. Visibility of the opened body follows from that execution.
+(thm ZavOpen
+  (-> BiInj BiSep
+    (Pi view CxView lo JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize max BiI
+        node KzNode
+        y MsWord a MsWord C RwAddr m BiI N RwAddr n BiI z MsWord
+      (-> (ZavReads view lo word idx addr len)
+          (ZarNodes view lo node) (ZatRow view node)
+          (lo C) (KzSeen view C y) (KzSeen view C a)
+          (ZadOpen word idx addr len max (KzTree (RzStep word idx addr len node)) y a C m N n z)
+          (KzSeen view N z))))
+  (fn inj BiInj sep BiSep view CxView lo JzSafe word RwAddr idx JwIndex
+      addr JzAddr len JzSize max BiI node KzNode
+      y MsWord a MsWord C RwAddr m BiI N RwAddr n BiI z MsWord
+      fields (ZavReads view lo word idx addr len)
+      nodes (ZarNodes view lo node) returned (ZatRow view node)
+      ready (lo C) sy (KzSeen view C y) sa (KzSeen view C a)
+      opened (ZadOpen word idx addr len max (KzTree (RzStep word idx addr len node)) y a C m N n z)
+    (let step (RzStep word idx addr len node)
+    (let j (FgThird (idx y)) (let k (FgThird (idx a))
+    (let valid (KzInduct (ZavOpenSpec view lo) step
+          (ZavOpenStep view lo word idx addr len node fields nodes returned))
+      (JzOpened inj sep word idx (addr C) (len C) max (KzTree step) y a C m (CxExit N n z) opened
+        (KzSeen view N z)
+        (fn G RwAddr r BiI w MsWord
+            body (BiLt j (len C)) bound (Not (BiLt Pk1 (idx (C (addr C j)))))
+            arg (BiLt k (len C)) closed (McWordEq (C (addr C k)) (word BiZ))
+            call (KzTree step y a BiZ BiZ HmHeadLimit C m G r w) exit (CxExit N n z G r w)
+          (valid y a BiZ BiZ HmHeadLimit C m G r w call ready sy sa (KzSeen view N z)
+            (fn trail (ZarTrail view lo C G) seen (KzSeen view G w)
+              (right (ZarTrail view lo C N) (KzSeen view N z)
+                (ZavOpenExit view lo C G r w N n z exit trail seen))))))))))))

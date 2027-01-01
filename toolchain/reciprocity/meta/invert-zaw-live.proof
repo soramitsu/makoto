@@ -1,0 +1,71 @@
+; Readable type pointers must refer to live handles. Liveness alone
+; makes no claim about the typing judgment or syntax of the target.
+(def ZawLive McInv
+  (fn S MsState
+    (Pi x MsWord y MsWord (-> (McPointer McTypeAt S x y) (McLive S y)))))
+
+; A surviving pointer has an old target. A published pointer gets
+; its witness from the write. The prefix preserves both targets.
+(thm ZawEdit
+  (Pi S MsState U MsState put McRel
+    (-> (McEdit S U put)
+        (Pi x MsWord y MsWord (-> (put McI x y) (McLive S y)))
+        (ZawLive S) (ZawLive U)))
+  (fn S MsState U MsState put McRel edit (McEdit S U put)
+      valid (Pi x MsWord y MsWord (-> (put McI x y) (McLive S y))) prior (ZawLive S)
+    (edit (ZawLive U)
+      (fn grow (McExtend S U) types (McSet S U McTypeAt (put McI))
+          heads (McSet S U McHeadAt (put McW)) flags (McMark S U (put McC))
+          x MsWord y MsWord hit (McPointer McTypeAt U x y)
+        (let prefix (McOld S U grow)
+          (McKeep S U prefix y
+            (McSetPointer S U McTypeAt (put McI) prefix types x y hit
+              (McLive S y) (prior x y) (valid x y))))))))
+
+(thm ZawBlank
+  (Pi S MsState U MsState (-> (McEdit S U McNone) (ZawLive S) (ZawLive U)))
+  (fn S MsState U MsState edit (McEdit S U McNone) prior (ZawLive S)
+    (ZawEdit S U McNone edit
+      (fn x MsWord y MsWord dead False (dead (McLive S y))) prior)))
+
+; A head update leaves the type column untouched.
+(thm ZawHead
+  (Pi S MsState U MsState t MsWord v MsWord
+    (-> (McEdit S U (McOne McW t v)) (ZawLive S) (ZawLive U)))
+  (fn S MsState U MsState t MsWord v MsWord edit (McEdit S U (McOne McW t v)) prior (ZawLive S)
+    (ZawEdit S U (McOne McW t v) edit
+      (fn x MsWord y MsWord entry (McOne McW t v McI x y)
+        (entry (fn k McTag a MsWord b MsWord (k (McLive S b) (-> False False) False))
+          (fn dead False dead)))
+      prior)))
+
+(thm ZawType
+  (Pi S MsState U MsState t MsWord v MsWord
+    (-> (McEdit S U (McOne McI t v)) (McLive S v) (ZawLive S) (ZawLive U)))
+  (fn S MsState U MsState t MsWord v MsWord edit (McEdit S U (McOne McI t v))
+      value (McLive S v) prior (ZawLive S)
+    (ZawEdit S U (McOne McI t v) edit
+      (fn x MsWord y MsWord entry (McOne McI t v McI x y)
+        (entry (fn k McTag a MsWord b MsWord (McLive S b)) value))
+      prior)))
+
+; At boot no syntax row can carry a type pointer. Instantiate the
+; empty-cache theorem at a constant tree and project target liveness.
+(thm ZawBoot
+  (-> BiInj BiSep
+    (Pi key RwKey word RwAddr view CxView max BiI slot BiI L BiI ptr PdUnary origin RwAddr
+      (-> (McWordEq (word BiZ) McZero)
+          (Not (McSyntax (key McZero McZero McZero McZero)))
+          (ZkBoot key word view max slot L ptr origin)
+          (ZawLive (view origin)))))
+  (fn inj BiInj sep BiSep key RwKey word RwAddr view CxView max BiI slot BiI L BiI
+      ptr PdUnary origin RwAddr zero (McWordEq (word BiZ) McZero)
+      inert (Not (McSyntax (key McZero McZero McZero McZero)))
+      boot (ZkBoot key word view max slot L ptr origin)
+      x MsWord y MsWord hit (McPointer McTypeAt (view origin) x y)
+    (let tree (fn h RwAddr t MsWord (BiV BiZ))
+      (ZakEmpty inj sep key word view max slot L ptr origin tree BiSame
+        zero inert boot x y hit (McLive (view origin) y)
+        (fn seen (KzSeen view origin y) closed (ZafClosed (tree origin y))
+            equal (BiSame (tree origin x) (tree origin y))
+          (left (McLive (view origin) y) (McSyntax (McRow (view origin) y)) seen))))))

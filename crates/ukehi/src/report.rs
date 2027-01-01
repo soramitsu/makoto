@@ -362,6 +362,3 @@ pub fn proof_report(p: &Program, obs: &Obligations, bundle: &LeanBundle, verdict
 pub fn closed_claim_text(o: &Obligation) -> Option<String> {
     term_text(&o.goal.claim).ok()
 }
-
-#[cfg(test)]
-mod tests;

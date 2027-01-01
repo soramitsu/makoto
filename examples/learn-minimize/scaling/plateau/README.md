@@ -78,7 +78,7 @@ probes including clipping at the boundaries.
 
 ## Could simpler switches work?
 
-In a [separate build](broad.patch) we tried two less selective
+In a separate build[^source-plateau-broad] we tried two less selective
 alternatives on earlier cases chosen by the observed responses.
 At 320D we lowered the usual range threshold from four to three
 times the largest response on [38 borderline cases](pilot320.txt).
@@ -356,7 +356,7 @@ The script runs both broader switches with `plateau-broad`.
 Some archived studies ran concurrently, so host load and absolute
 times will differ.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-plateau-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -364,3 +364,7 @@ original Rust sources. Makoto reruns produce new timings.
 | Both versions of minimize.rs | `1fc66f31810c51936a649c1a13fe37b7c4c403713c8b06b3e0754cc698b923cf` |
 | Previous minimize/block.rs | `262530daea8f0e9d81e2d0e07031ec21e115c63a5f0caf6595ea4c0578b9e23d` |
 | Updated minimize/block.rs | `d6ca0ff16cd2dff94a8529d0497effc2f4f57a5545ae89da5fb3d06088dc4d37` |
+
+[^source-plateau-broad]: `git show 955093ddf:examples/learn-minimize/scaling/plateau/broad.patch`
+
+[^source-plateau-previous]: `git show 955093ddf:examples/learn-minimize/scaling/plateau/previous.patch`

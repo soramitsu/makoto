@@ -2,7 +2,8 @@
 # Build `kamotsu learn` with only the comparison, the searches and the checks.
 #   package_build.sh COMPILER NEW_DIRECTORY STAGES
 # STAGES has the programs that `kamotsu` starts, libexec/makoto of an
-# installation. NEW_DIRECTORY gets bin/learn-compare and a copy of them.
+# installation. NEW_DIRECTORY gets bin/learn-compare and a copy of them, and
+# bin/kamotsu, which starts the program of that installation.
 set -eu
 if [ "$#" != 3 ]; then echo "usage: package_build.sh COMPILER NEW_DIRECTORY STAGES" >&2; exit 2; fi
 root=$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd -P)
@@ -52,7 +53,7 @@ add learn/benchmark_command lbench_ json types typed times state library native 
     measure abi bands paired tune
 add interp int_ big heap types code eval body sched world state builtin exec run admit
 add learn/package lpkg_ snapshot publish
-add learn/refine_command lref_ text rules trial harness measure output neighbors search native payload plain paths \
+add learn/refine_command lref_ text rules admission trial harness measure output neighbors search native payload plain paths \
     guards pairs shared slots schedules fit repairs refine command
 add learn '' real point history pool
 add learn/bit_tree '' forest
@@ -60,6 +61,11 @@ hash() { if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1"; else sh
 main=toolchain/learn/compare_command/package_main.mkt
 mkdir "$out/bin" "$out/libexec"
 cp -R "$stages" "$out/libexec/makoto"
+installed=$(dirname "$(dirname "$stages")")/bin/kamotsu
+if [ -x "$installed" ]; then
+    { echo '#!/bin/sh'; printf "exec '%s' \"\$@\"\n" "$(printf '%s' "$installed" | sed "s/'/'\\\\''/g")"; } > "$out/bin/kamotsu"
+    chmod +x "$out/bin/kamotsu"
+fi
 for path in "$out/libexec/makoto"/*; do echo "${path##*/} $(hash "$path")"; done > "$tmp/stages"
 sh toolchain/recipe/archive.sh "$tmp/archive" --stages "$tmp/stages" "$main"
 # The module names have no spaces.

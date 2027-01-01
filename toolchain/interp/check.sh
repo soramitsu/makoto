@@ -212,6 +212,12 @@ answers() {
 mask=$golden/mask.core.json
 answers 2 'error[K0001]: --alloc-fail-at counts allocations from 1' run $mask --alloc-fail-at 0
 answers 2 'error[K0001]: --sched-seed takes a non-negative integer, not `x`' test $mask --sched-seed x
+# A number may have one plus sign.
+answers 2 'error[K0001]: --alloc-fail-at counts allocations from 1' run $mask --alloc-fail-at +0
+answers 2 'error[K0001]: choose one of --alloc-fail-at and --alloc-fail-seed' run $mask --alloc-fail-at +1 --alloc-fail-seed +2
+for number in + ++1 +-1 -1 18446744073709551616; do
+    answers 2 "error[K0001]: --sched-seed takes a non-negative integer, not \`$number\`" test $mask --sched-seed $number
+done
 answers 2 "core-run: not a Core program: $here/check.sh" run $here/check.sh
 sed 's/"entry":[0-9]*/"entry":null/' $mask > "$tmp/bad.json"
 answers 1 'error[K0507]: the program has no entry point' run "$tmp/bad.json"

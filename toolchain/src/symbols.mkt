@@ -404,7 +404,7 @@ fn type_index(catalog: &[u64]) -> usize {
         end -= 1;
     }
     let last: u64 = catalog[end];
-    if last < 40000001 || last > 40016383 { return 0; }
+    if last < 40000001 || last > 40059999 { return 0; }
     let slot: usize = (last - 40000000) as usize;
     if slot > end { return 0; }
     return slot;
@@ -414,31 +414,103 @@ fn type_index(catalog: &[u64]) -> usize {
 // and enclosing module authorize an unqualified name in another file.
 fn indexed_import(catalog: &[u64], s: &[u8], name: usize, caller: usize, path: usize, start: usize) -> bool {
     if path >= s.len() { return false; }
+    // The caller's own imports follow its file marker. Look there
+    // before reading the imports of every other module.
+    if caller < s.len() {
+        let mut near: usize = entry_after(&catalog, start, caller);
+        let mut left: usize = 256;
+        while left > 0 && near < 60000
+            decreases left
+        {
+            let right: usize = near + 1;
+            if right >= catalog.len() || catalog[right] != 16777218 { left = 1; }
+            else if import_entry(&catalog, &s, name, caller, path, near) { return true; }
+            near = right + 1;
+            left -= 1;
+        }
+        // Every other import that counts stands in a companion, or after
+        // more entries than the loop above reads.
+        let body: usize = section_import(&catalog, &s, name, caller, path, start, b"file");
+        let contract: usize = section_import(&catalog, &s, name, caller, path, start, b"spec");
+        let lemmas: usize = section_import(&catalog, &s, name, caller, path, start, b"proof");
+        if body == 1 || contract == 1 || lemmas == 1 { return true; }
+        if body == 0 && contract == 0 && lemmas == 0 { return false; }
+    }
     let mut i: usize = start;
-    while i < catalog.len() && i < 16384
-        decreases 16384 - i
+    while i < catalog.len() && i < 60000
+        decreases 60000 - i
     {
         let right: usize = i + 1;
         if right >= catalog.len() { return false; }
         if catalog[right] == 16777218 {
-            let offset: u64 = catalog[i];
-            if offset < 16777218 || offset > 33554434 { return false; }
-            let p: usize = (offset - 16777218) as usize;
-            let module: usize = next(&s, p);
-            if at(&s, p, b"use") && same_token(&s, path, module) && same_token(&s, name, next(&s, next(&s, module))) {
-                let current: usize = section(&catalog, &s, p);
-                if import_owner(&s, current, caller) { return true; }
-            }
+            if catalog[i] < 16777218 || catalog[i] > 33554434 { return false; }
+            if import_entry(&catalog, &s, name, caller, path, i) { return true; }
         }
         i = right + 1;
     }
     return false;
 }
 
+// The entry imports `name` from `path` into the caller's module.
+fn import_entry(catalog: &[u64], s: &[u8], name: usize, caller: usize, path: usize, slot: usize) -> bool {
+    if slot >= catalog.len() || path >= s.len() { return false; }
+    let offset: u64 = catalog[slot];
+    if offset < 16777218 || offset > 33554434 { return false; }
+    let p: usize = (offset - 16777218) as usize;
+    if !at(&s, p, b"use") { return false; }
+    let module: usize = next(&s, p);
+    if !same_token(&s, path, module) || !same_token(&s, name, next(&s, next(&s, module))) { return false; }
+    let current: usize = section(&catalog, &s, p);
+    return import_owner(&s, current, caller);
+}
+
+// Read the entries of the caller's section of one kind. 1 when it has the
+// import, 0 when it has not, and 2 when the entries do not settle it.
+fn section_import(catalog: &[u64], s: &[u8], name: usize, caller: usize, path: usize, start: usize, kind: &[u8]) -> usize {
+    let own: usize = section_named(&catalog, &s, caller, &kind);
+    if own >= s.len() { return 0; }
+    let mut near: usize = entry_after(&catalog, start, own);
+    let mut left: usize = 4096;
+    while left > 0 && near < 60000
+        decreases left
+    {
+        let right: usize = near + 1;
+        if right >= catalog.len() { return 0; }
+        let offset: u64 = catalog[near];
+        if offset < 16777218 || offset > 33554434 { return 2; }
+        if section(&catalog, &s, (offset - 16777218) as usize) != own { return 0; }
+        if catalog[right] == 16777218 && import_entry(&catalog, &s, name, caller, path, near) { return 1; }
+        near = right + 1;
+        left -= 1;
+    }
+    return 2;
+}
+
+// The first type entry whose declaration lies at or after `place`.
+// Entries follow the source. A caller must check the entry it gets.
+fn entry_after(catalog: &[u64], start: usize, place: usize) -> usize {
+    if start >= catalog.len() || catalog.len() > 60002 || place > 16777216 { return start; }
+    let key: u64 = place as u64 + 16777218;
+    let mut low: usize = 0;
+    let mut high: usize = (catalog.len() - start) / 2;
+    while low < high
+        invariant low <= high && high <= 30001
+        decreases high - low
+    {
+        let step: usize = (high - low) / 2;
+        let mid: usize = low + step;
+        let slot: usize = start + mid * 2;
+        if mid >= high || slot >= catalog.len() { return start; }
+        if catalog[slot] < key { low = mid + 1; }
+        else { high = mid; }
+    }
+    return start + low * 2;
+}
+
 fn indexed_record(catalog: &[u64], s: &[u8], name: usize, member: usize, start: usize) -> usize {
     let mut i: usize = start;
-    while i < catalog.len() && i < 16384
-        decreases 16384 - i
+    while i < catalog.len() && i < 60000
+        decreases 60000 - i
     {
         let right: usize = i + 1;
         if right >= catalog.len() { return 0; }
@@ -637,8 +709,8 @@ pub fn linear_in(catalog: &[u64], s: &[u8], code: usize) -> bool {
     let name = code - 100;
     let mut slot = type_index(&catalog);
     if slot != 0 {
-        while slot < catalog.len() && slot < 16384
-            decreases 16384 - slot
+        while slot < catalog.len() && slot < 60000
+            decreases 60000 - slot
         {
             let right = slot + 1;
             if right >= catalog.len() { return false; }
@@ -670,8 +742,8 @@ pub fn owned_record_in(catalog: &[u64], s: &[u8], code: usize) -> bool {
     let index: usize = type_index(&catalog);
     if index != 0 {
         let mut slot: usize = index;
-        while slot < catalog.len() && slot < 16384
-            decreases 16384 - slot
+        while slot < catalog.len() && slot < 60000
+            decreases 60000 - slot
         {
             let right: usize = slot + 1;
             if right >= catalog.len() { return true; }
@@ -1215,8 +1287,8 @@ fn local_form(catalog: &[u64], s: &[u8], ann: usize, pair: bool) -> usize {
     if at(&s, name, b"Vec") || at(&s, name, b"Result") || at(&s, name, b"Ok") || at(&s, name, b"Err") { return s.len(); }
     let mut slot: usize = type_index(&catalog);
     if slot != 0 {
-        while slot < catalog.len() && slot < 16384
-            decreases 16384 - slot
+        while slot < catalog.len() && slot < 60000
+            decreases 60000 - slot
         {
             let right: usize = slot + 1;
             if right >= catalog.len() { return s.len(); }
@@ -2609,10 +2681,10 @@ pub fn after_type_in(catalog: &[u64], s: &[u8], p: usize) -> usize {
 pub fn indexed_section(catalog: &[u64], s: &[u8], name: usize, root: usize) -> usize {
     let mut high = type_index(&catalog);
     if high == 0 { high = catalog.len(); }
-    if high <= 1 || high > 16384 || high > catalog.len() { return root; }
+    if high <= 1 || high > 60000 || high > catalog.len() { return root; }
     let mut low: usize = 1;
     while low < high
-        invariant low <= high && high <= catalog.len() && high <= 16384
+        invariant low <= high && high <= catalog.len() && high <= 60000
         decreases high - low
     {
         let width: usize = high - low;
@@ -2661,8 +2733,8 @@ pub fn indexed_name(catalog: &[u64], s: &[u8], scope: usize, name: usize, is_con
         file = section(&catalog, &s, scope);
     } else if scope == 0 { file = s.len(); }
     let mut i: usize = start;
-    while i < catalog.len() && i < 16384
-        decreases 16384 - i
+    while i < catalog.len() && i < 60000
+        decreases 60000 - i
     {
         let right: usize = i + 1;
         if right >= catalog.len() { return s.len(); }

@@ -6,7 +6,7 @@ This standalone audit extends the [scheduler model](Tasks.lean) and
 compiler.
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
+export LEAN_NUM_THREADS=2
 bash formal/lean/audit/S1/check.sh --task-rights --release --jobs 1 \
   --kamotsu target/makoto/bin/kamotsu
 ```
@@ -14,13 +14,13 @@ bash formal/lean/audit/S1/check.sh --task-rights --release --jobs 1 \
 The [Makoto generator](render/src/worker.mkt) checks the original and edited
 Core identities, declaration bytes and worker inventory against the
 [fixture](render/fixtures/Worker.json). The [host](production.sh) supplies
-the Rust observations and independent Core trees and invokes the compiler
+the observations and independent Core trees and invokes the compiler
 and verifier with the worker package's allocation and thread capabilities.
 
 The command checks 28 modules in a new directory, including two generated
 fixture modules and the assumption audit. It replays every module with
 `leanchecker` and checks transitive assumptions for 88 conclusions.
-Omitting `--kamotsu` skips native releases. The Rust observer, source
+Omitting `--kamotsu` skips native releases. The observer, source
 controls and Lean checks still run.
 
 ## From local permission checks to arbitrary executions

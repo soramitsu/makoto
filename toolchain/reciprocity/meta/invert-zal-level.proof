@@ -1,0 +1,126 @@
+; The projected PI branch compares the encoded levels, with a
+; separate test for the impredicative zero codomain.
+(def ZalTest (-> BiI BiI Prop)
+  (fn u BiI v BiI (And (BiNe v BiZ) (BiLt v u))))
+
+(thm ZalCodeSucc
+  (Pi u BiI i UvCut (-> (ZakCode u i) (ZakCode (BiS u) (UvSucc i))))
+  (fn u BiI i UvCut code (ZakCode u i)
+      R (-> BiI UvCut Prop) base (R BiZ UvZero)
+      rise (Pi n BiI p UvCut (-> (R n p) (R (BiS n) (UvSucc p))))
+    (rise u i (code R base rise))))
+
+; On generated codes, positivity of a cut agrees with the machine
+; test for a nonzero word. No freeness of cut indices is used here.
+(thm ZalPositive
+  (-> BiSep (Pi v BiI j UvCut
+    (-> (ZakCode v j) (Iff (BiNe v BiZ) (j UvZ)))))
+  (fn sep BiSep v BiI j UvCut b (ZakCode v j)
+    (let present (fn n BiI p UvCut (Iff (BiNe n BiZ) (p UvZ)))
+      (b present
+        (pair (-> (BiNe BiZ BiZ) False) (-> False (BiNe BiZ BiZ))
+          (fn nz (BiNe BiZ BiZ) (nz (BiRefl BiZ)))
+          (fn dead False (dead (BiNe BiZ BiZ))))
+        (fn n BiI p UvCut prior (present n p)
+          (let nz (BiNe (BiS n) BiZ) (let pos (UvSucc p UvZ)
+            (pair (-> nz pos) (-> pos nz)
+              (fn nonzero nz (UvPositive p))
+              (fn yes pos (sep n))))))))))
+
+; Induct on the left code. When it is a successor, peel one
+; successor from the right code and pass the shortened inequality
+; to the induction hypothesis.
+(thm ZalOrder
+  (-> BiInj BiSep (Pi u BiI v BiI i UvCut j UvCut
+    (-> (ZakCode u i) (ZakCode v j) (BiLe u v) (UvLe i j))))
+  (fn inj BiInj sep BiSep u BiI v BiI i UvCut j UvCut a (ZakCode u i)
+    (let ordered (fn n BiI p UvCut
+          (Pi m BiI q UvCut (-> (ZakCode m q) (BiLe n m) (UvLe p q))))
+      (a ordered
+        (fn m BiI q UvCut code (ZakCode m q) lower (BiNat m)
+            r UvI dead False (dead (q r)))
+        (fn n BiI p UvCut prior (ordered n p) m BiI q UvCut code (ZakCode m q)
+          (let goal (fn k BiI t UvCut (-> (BiLt n k) (UvLe (UvSucc p) t)))
+          (let track (fn k BiI t UvCut (And (ZakCode k t) (goal k t)))
+            (right (ZakCode m q) (goal m q)
+              (code track
+                (pair (ZakCode BiZ UvZero) (goal BiZ UvZero)
+                  (fn R (-> BiI UvCut Prop) start (R BiZ UvZero)
+                      step (Pi k BiI t UvCut (-> (R k t) (R (BiS k) (UvSucc t)))) start)
+                  (fn bad (BiLt n BiZ)
+                    (sep n (BiZeroOnly sep (BiS n) bad) (UvLe (UvSucc p) UvZero))))
+                (fn k BiI t UvCut both (track k t)
+                  (let prev (left (ZakCode k t) (goal k t) both)
+                    (pair (ZakCode (BiS k) (UvSucc t)) (goal (BiS k) (UvSucc t))
+                      (ZalCodeSucc k t prev)
+                      (fn le (BiLt n (BiS k))
+                        (UvSuccMono p t (prior k t prev (BiDown inj n k le))))))))))))
+        v j))))
+
+; A finite cut cannot contain its own successor. If the larger
+; cut did, lifting each point and applying UvDown would give the
+; same containment at the predecessor.
+(thm ZalStrict
+  (-> UvFree (Pi j UvCut (-> (UvFinite j) (Not (UvLe (UvSucc j) j)))))
+  (fn free UvFree j UvCut finite (UvFinite j)
+    (let strict (fn p UvCut (Not (UvLe (UvSucc p) p)))
+    (let both (fn p UvCut (And (UvClosed p) (strict p)))
+      (right (UvClosed j) (strict j)
+        (finite both
+          (pair (UvClosed UvZero) (strict UvZero)
+            (fn r UvI dead False dead)
+            (fn back (UvLe (UvSucc UvZero) UvZero) (back UvZ (UvPositive UvZero))))
+          (fn p UvCut prior (both p)
+            (let q (UvSucc p)
+              (prior (both q)
+                (fn closed (UvClosed p) smaller (strict p)
+                  (pair (UvClosed q) (strict q) (UvCutSucc free p closed)
+                    (fn back (UvLe (UvSucc q) q)
+                      (smaller
+                        (fn r UvI point (q r)
+                          (UvDown free p closed r
+                            (back (UvS r) (UvInc q (UvS r) (UvStep q r point))))))))))))))))))
+
+(thm ZalHigh
+  (-> BiInj BiSep UvFree (Pi u BiI v BiI i UvCut j UvCut
+    (-> (ZakCode u i) (ZakCode v j) (ZalTest u v) (MlSelect i j i j i))))
+  (fn inj BiInj sep BiSep free UvFree u BiI v BiI i UvCut j UvCut
+      a (ZakCode u i) b (ZakCode v j) yes (ZalTest u v)
+    (let pass (And (j UvZ) (MlLarger i j))
+    (let fail (Or (Not (j UvZ)) (UvLe i j))
+      (yes (MlSelect i j i j i)
+        (fn nz (BiNe v BiZ) lt (BiLt v u)
+          (let positive (mp (BiNe v BiZ) (j UvZ) (ZalPositive sep v j b) nz)
+          (let next (ZalOrder inj sep (BiS v) u (UvSucc j) i (ZalCodeSucc v j b) a lt)
+          (let less (UvChain j (UvSucc j) i
+                (UvChain j (UvNext j) (UvSucc j) (UvStay j) (UvInc j)) next)
+          (let strict (ZalStrict free j (right (BiNat v) (UvFinite j) (ZakFinite v j b)))
+            (inl (And pass (UvSame i i)) (And fail (UvSame i j))
+              (pair pass (UvSame i i)
+                (pair (j UvZ) (MlLarger i j) positive
+                  (pair (UvLe j i) (Not (UvLe i j)) less
+                    (fn back (UvLe i j) (strict (UvChain (UvSucc j) i j next back)))))
+                (UvSelf i)))))))))))))
+
+(thm ZalLow
+  (-> BiInj BiSep (Pi u BiI v BiI i UvCut j UvCut
+    (-> (ZakCode u i) (ZakCode v j) (Not (ZalTest u v)) (MlSelect i j i j j))))
+  (fn inj BiInj sep BiSep u BiI v BiI i UvCut j UvCut
+      a (ZakCode u i) b (ZakCode v j) no (Not (ZalTest u v))
+    (let pass (And (j UvZ) (MlLarger i j))
+    (let fail (Or (Not (j UvZ)) (UvLe i j))
+    (let nu (left (BiNat u) (UvFinite i) (ZakFinite u i a))
+    (let nv (left (BiNat v) (UvFinite j) (ZakFinite v j b))
+      (inr (And pass (UvSame j i)) (And fail (UvSame j j))
+        (pair fail (UvSame j j)
+          (BiCompare inj sep v BiZ nv (BiSelf BiZ) fail
+            (fn zero (BiEq v BiZ)
+              (inl (Not (j UvZ)) (UvLe i j)
+                (fn pos (j UvZ)
+                  (mpr (BiNe v BiZ) (j UvZ) (ZalPositive sep v j b) pos zero))))
+            (fn nz (BiNe v BiZ)
+              (inr (Not (j UvZ)) (UvLe i j)
+                (ZalOrder inj sep u v i j a b
+                  (HaWithin v u nv nu
+                    (fn lt (BiLt v u) (no (pair (BiNe v BiZ) (BiLt v u) nz lt))))))))
+          (UvSelf j)))))))))

@@ -141,3 +141,4 @@ damaged core-tests check test --native
 damaged makoto-lint check lint
 damaged core-emit-metal check emit-metal --release --item api::half --device-function
 damaged compat-stage check compat --from "$tmp/v1" --to "$tmp/v2" --cert-dir "$tmp/p/target/certificates"
+damaged learn-minimize check learn --minimize --item api::half --bounds '[[2,9]]'

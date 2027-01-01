@@ -19,6 +19,17 @@ for compiler do
     cmp "$tmp/line" "$tmp/embedded"
     build "$here/tests/magnitude.mkt"
     "$tmp/test"
+    # The compiler reserves the names of its own runtime.
+    { sed 's/zmag_/mag_/g; /^fn main() {}$/d' "$here/runtime/magnitude.mkt"; cat "$here/tests/magnitude_division.mkt"; } > "$tmp/division.mkt"
+    build "$tmp/division.mkt"
+    "$tmp/test"
+    # A division that never adds the divisor back fails some of these cases.
+    sed 's/if (high >> 32) != 0 { return false; }/if (high >> 32) <= 1 { return false; }/' "$tmp/division.mkt" > "$tmp/wrong.mkt"
+    if cmp -s "$tmp/division.mkt" "$tmp/wrong.mkt"; then echo 'The control changes nothing.' >&2; exit 1; fi
+    build "$tmp/wrong.mkt"
+    rc=0
+    "$tmp/test" 2> "$tmp/log" || rc=$?
+    [ "$rc" = 101 ] || { echo 'A wrong division passed.' >&2; exit 1; }
     for bad in '340282366920938463463374607431768211456u128' \
         '0x1_00000000_00000000_00000000_00000000u128' \
         '170141183460469231731687303715884105728i128' \

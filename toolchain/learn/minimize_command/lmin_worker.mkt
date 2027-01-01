@@ -5,6 +5,9 @@
 //              not return one.
 //   g<input>   the same for the guide
 //   t          what happened so far, see Tally
+//   r          the last measurement of a box, as the text of a saved row
+//              without its first bracket
+//   l<n>       the same for measurement n, when Job.listed is set
 //
 // `x` instead of an answer means that the package command has ended. It holds
 // a lock on the file of the options as long as it lives. Without this a search
@@ -20,7 +23,12 @@
 //   run(x, p, job) -> lmin_channel::Child
 //                                     start the process
 //   Tally, blank(), tally(stream, t)  ask for the counts
+//   row(stream, n)                    the text of measurement n, or of the last
+//   save(stream, rows)                append the last one to the rows of recorder.mkt
 //   attended(path)                    true when another program has the lock
+//
+// The search could write these rows itself. But it is a compiled program that
+// keeps every long integer until it ends, and here the numbers are words.
 use cert_text::put;
 use image::Image;
 use int_heap::V;
@@ -31,11 +39,13 @@ pub struct Job {
     pub objective: usize, pub guide: usize,
     // Two cells for each argument of each candidate, or none.
     pub pooled: bool, pub args: Vec<u64>,
+    // Keep all measurements of a box, and not only the last.
+    pub listed: bool,
     // The file that the package command has locked. Empty when nobody has.
     pub held: Vec<u8>
 }
 
-pub fn job() -> Job uses alloc { Job { objective: 0, guide: 0, pooled: false, args: vec_new(), held: vec_new() } }
+pub fn job() -> Job uses alloc { Job { objective: 0, guide: 0, pooled: false, args: vec_new(), listed: false, held: vec_new() } }
 
 pub struct Tally {
     // Steps of the completed calls, and the number of calls of the objective.
@@ -86,6 +96,41 @@ fn arguments(x: &mut Exec, p: &Image, j: &Job, fid: usize, words: &[u8]) -> Vec<
     args
 }
 
+// The measurements of a box as they were exchanged, `<input>=N`. `data` has
+// only the last one unless Job.listed is set.
+struct Log { data: Vec<u8>, ends: Vec<usize> }
+
+fn note(log: &mut Log, j: &Job, input: &[u8], value: &[u8]) uses alloc {
+    if !j.listed { let _before = mem_replace(&mut log.data,vec_new()); }
+    put(&mut log.data,&input);
+    put(&mut log.data,b"=");
+    put(&mut log.data,&value);
+    let end = log.data.len();
+    cert_text::cell(&mut log.ends,end);
+}
+
+fn listed(log: &Log, j: &Job, k: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if k >= log.ends.len() || !j.listed && k+1 < log.ends.len() { return out; }
+    let start = if j.listed && k > 0 { log.ends[k-1] } else { 0usize };
+    let mut row: Vec<u8> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    split(&log.data[start..log.ends[k]],&mut row,&mut ends);
+    put(&mut out,b"\"input\":[");
+    let mut from = 0usize;
+    for i in 0usize..ends.len() {
+        if i+1 == ends.len() { put(&mut out,b"],\"value\":"); } else if i > 0 { put(&mut out,b","); }
+        let mut w: Vec<u64> = vec_new();
+        if !lmin_wide::read_hex(&row[from..ends[i]],&mut w) { return vec_new(); }
+        if row[from] == 45 { put(&mut out,b"\"-"); } else { put(&mut out,b"\""); }
+        lmin_wide::digits(&mut out,&mut w);
+        put(&mut out,b"\"");
+        from = ends[i];
+    }
+    put(&mut out,b"}");
+    out
+}
+
 const DONE: usize = 0;
 const NO_OUTPUT: usize = 1;
 const NO_OUTCOME: usize = 2;
@@ -130,8 +175,12 @@ fn told(t: &Tally) -> Vec<u8> uses alloc {
     out
 }
 
-fn answer(x: &mut Exec, p: &Image, j: &Job, t: &mut Tally, words: &[u8]) -> Vec<u8> uses alloc,io {
+fn answer(x: &mut Exec, p: &Image, j: &Job, t: &mut Tally, log: &mut Log, words: &[u8]) -> Vec<u8> uses alloc,io {
     if words.len() == 0 || words[0] == 116 { return told(&t); }
+    if words[0] == 114 { let n = log.ends.len(); return listed(&log,&j,if n > 0 { n-1 } else { 0usize }); }
+    if words[0] == 108 {
+        match std::decimal::parse_u64(&words[1..words.len()]) { Some(k) => { return listed(&log,&j,k as usize); }, None => { return vec_new(); }, }
+    }
     let objective = words[0] == 111;
     let fid = if objective { j.objective } else { j.guide };
     let mut value: Vec<u8> = vec_new();
@@ -144,7 +193,11 @@ fn answer(x: &mut Exec, p: &Image, j: &Job, t: &mut Tally, words: &[u8]) -> Vec<
     }
     t.calls += 1;
     if how != NO_OUTCOME { t.steps += x.steps; }
-    if how == DONE { cert_text::reset(&mut t.last,&value); return out; }
+    if how == DONE {
+        cert_text::reset(&mut t.last,&value);
+        if !j.pooled { note(&mut log,&j,&words[1..words.len()],&value); }
+        return out;
+    }
     if how == NO_OUTCOME { cert_text::reset(&mut t.failure,&value); return out; }
     let _before = mem_replace(&mut t.failure,vec_new());
     int_state::item_name(&p,image::item(&p,image::get(&p,p.root,core_ids::PROGRAM_FNS),fid),&mut t.failure);
@@ -170,10 +223,11 @@ fn abandoned(path: &[u8]) -> bool uses fs {
 // Until the search closes the stream.
 fn serve(x: &mut Exec, p: &Image, j: &Job, stream: i64) uses alloc,fs,io,net {
     let mut t = blank();
+    let mut log = Log { data: vec_new(), ends: vec_new() };
     let mut open = stream > 0;
     while open {
         let words = match lmin_channel::receive(stream) { Some(found) => found, None => { return; }, };
-        let mut reply = answer(&mut x,&p,&j,&mut t,&words);
+        let mut reply = answer(&mut x,&p,&j,&mut t,&mut log,&words);
         if abandoned(&j.held) { cert_text::reset(&mut reply,b"x"); }
         open = lmin_channel::send(stream,&reply);
     }
@@ -196,6 +250,27 @@ fn word(words: &[u8], at: &mut usize) -> Vec<u8> uses alloc {
 }
 
 fn count(words: &[u8]) -> u64 { match std::decimal::parse_u64(&words) { Some(n) => n, None => 0, } }
+
+pub fn row(stream: i64, n: Option<usize>) -> Option<Vec<u8>> uses alloc,net {
+    let mut question = cert_text::copy(b"r");
+    match n {
+        Some(k) => { cert_text::reset(&mut question,b"l"); cert_text::number(&mut question,k as u64); },
+        None => {},
+    }
+    if !lmin_channel::send(stream,&question) { return None; }
+    let reply = lmin_channel::receive(stream)?;
+    if reply.len() == 1 && reply[0] == 120 { lmin_channel::abandon(); }
+    if reply.len() == 0 { return None; }
+    Some(reply)
+}
+
+pub fn save(stream: i64, rows: &mut Vec<u8>) -> bool uses alloc,net {
+    let words = match row(stream,None) { Some(found) => found, None => { return false; }, };
+    if rows.len() > 0 { put(&mut rows,b","); }
+    put(&mut rows,b"\n{");
+    put(&mut rows,&words);
+    true
+}
 
 // A process that has died knows nothing.
 pub fn tally(stream: i64, t: &mut Tally) uses alloc,net {

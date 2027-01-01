@@ -14,6 +14,8 @@
 //   handed(t, directory, text)     the base of a parent process
 //   snapshot(t, base, path)        a clean import root of the attested files
 //   revoke(t, base)                withdraw the receipt: 1, 0 or an error
+//   withdraw(folder, digest)       the same by the digest of a base, for a
+//                                  caller that got no toolchain
 //   goal(base, id), goal_digest(base, i), goal_id(base, i), goals(base)
 //
 // Problems are texts, `W0003 message`.
@@ -433,6 +435,35 @@ pub fn handed(t: &Toolchain, directory: &[u8], text: &[u8]) -> Base uses alloc {
 // installation changed while the base was in use.
 pub fn revoke(t: &Toolchain, b: &Base) -> i64 uses alloc,fs {
     let path = seal(&t,&b);
+    removed(&path)
+}
+
+// Without the base nobody knows its modules. So every receipt goes that was
+// issued for the same goals, whatever Lean made of them.
+pub fn withdraw(folder: &[u8], digest: &[u8]) -> i64 uses alloc,fs {
+    if !host::present(&folder) { return 0; }
+    let mut problem: Vec<u8> = vec_new();
+    let names = ln_measure::listed(&folder,b"",&mut problem);
+    if problem.len() > 0 { return 0-5; }
+    let own = cert_text::fill(b"\"base\":\"{}\"",&digest,b"",b"");
+    let mut done = 0i64;
+    for i in 0usize..cert_text::entries(&names) {
+        let name = cert_text::entry(&names,i);
+        let path = below(&folder,&name);
+        let mut text: Vec<u8> = vec_new();
+        let wrong = ln_process::read_regular(&path,1073741824,&mut text);
+        // Another verifier can withdraw or publish one meanwhile.
+        if wrong.len() > 0 && !host::present(&path) { continue; }
+        if wrong.len() > 0 { return 0-5; }
+        if !cert_text::has(&text,&own) { continue; }
+        let code = removed(&path);
+        if code < 0 { return code; }
+        if code > 0 { done = 1; }
+    }
+    done
+}
+
+fn removed(path: &[u8]) -> i64 uses alloc,fs {
     let folder = rc_base::parent(&path);
     let h = host_calls::sys_folder(0-1,&folder,false);
     if h == 0-2 { return 0; }

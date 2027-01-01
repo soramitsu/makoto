@@ -122,9 +122,9 @@ process.
 
 The [Sail execution check](#sail-execution) is separate. Use a local
 Clang, zlib and 64-bit GMP. The command below uses the Homebrew GMP
-prefix. Use the same shell variables and evidence as above. Set
-`MAKOTO_DRIVER` to the self-hosted package driver. Set `KAMOTSU` to a
-Kamotsu from this checkout for the packages that the driver cannot read yet.
+prefix. Use the same shell variables and evidence as above. Set `KAMOTSU`
+to a Kamotsu from this checkout, which builds the readers and checks their
+obligations.
 Set `sdk` to the Unicorn SDK that holds `include/unicorn` and
 `lib/libunicorn.a`.
 The [native source reader](sail_snapshot/src/main.mkt) checks the

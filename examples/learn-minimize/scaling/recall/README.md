@@ -58,7 +58,7 @@ less than half its best probe's gain. The next probe winner got worse
 and the fit lost to the very first probe winner. These searches use a
 wider radius and a 64-batch cycle.
 
-We also [tried a broader rule](broad.patch) that allowed up to three
+We also tried a broader rule[^source-recall-broad] that allowed up to three
 initial wins and removed the half-gain check. In a
 [screened sample](pilot.txt) of 21 earlier problems it worsened 5,685
 interim best values on 13 problems and delayed the hit on 674 by 17
@@ -302,7 +302,7 @@ The script also runs the `recall-broad` pilot against `turns`.
 The archived studies ran concurrently on a shared machine, so
 absolute timings can vary substantially.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-recall-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -311,3 +311,7 @@ original Rust sources. Makoto reruns produce new timings.
 | Previous minimize/block.rs | `c748ec659fdc53b36dce0875e3696b836dcba5af1d85e48a68bcc9586f331a41` |
 | Updated minimize.rs | `bd879cf743a5529b39a37952eed5b3eb4e3f7b378e824294c58078aa83044676` |
 | Updated minimize/block.rs | `cf7c9211216ce94b674ba2d5cdea691edcca1217aee7ebc4363eb1c3bd98e453` |
+
+[^source-recall-broad]: `git show 955093ddf:examples/learn-minimize/scaling/recall/broad.patch`
+
+[^source-recall-previous]: `git show 955093ddf:examples/learn-minimize/scaling/recall/previous.patch`

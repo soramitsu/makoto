@@ -1,0 +1,103 @@
+// Compare a published Learn report with the command event and the fixed
+// graph and tree panels. Check the actual native samples for every trial.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::text_is;
+use ltrain_timings::array;
+use ltrain_timings::integer;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn named(d: &Doc, model: usize) -> bool {
+    let fields = find(&d,model,b"output_fields");
+    array(&d,fields,2) && text_is(&d,at(&d,fields,b"0"),b"have") && text_is(&d,at(&d,fields,b"1"),b"want")
+}
+
+fn variable(d: &Doc, model: usize, expected: bool) -> bool {
+    let n = find(&d,model,b"variable_length");
+    n != NONE && kind(&d,n) == cert_value::BOOL && cert_value::is_true(&d,n) == expected
+}
+
+fn exact(d: &Doc, v: usize, rows: i64, coordinates: i64) -> bool {
+    integer(&d,v,b"inputs") == rows && integer(&d,v,b"exact") == rows
+        && integer(&d,v,b"max_error") == 0 && integer(&d,v,b"total_error") == 0
+        && (coordinates == 0 || integer(&d,v,b"coordinates") == coordinates
+            && integer(&d,v,b"exact_coordinates") == coordinates)
+}
+
+fn tree(d: &Doc, root: usize, name: &[u8]) -> bool uses alloc {
+    let model = find(&d,root,b"model");
+    let v = find(&d,root,b"validation");
+    if integer(&d,model,b"training_nodes") != 146 || integer(&d,model,b"subtree_max_error") != 0 { return false; }
+    if equal(&name,b"hidden") {
+        return exact(&d,v,40,0) && ltrain_timings::accepted(&d,root,40) == 3
+            && text_is(&d,find(&d,model,b"encoder"),b"hidden-fold");
+    }
+    let stream = equal(&name,b"each") || equal(&name,b"both");
+    let width = if equal(&name,b"each") { 1i64 } else { 2i64 };
+    if integer(&d,model,b"output_channels") != width || !variable(&d,model,stream) { return false; }
+    if stream {
+        return exact(&d,v,40,146*width) && ltrain_timings::accepted(&d,root,16/width) == 2
+            && text_is(&d,at(&d,root,b"attempts.0.optimization"),b"reserve-tree-output")
+            && text_is(&d,find(&d,model,b"output_order"),b"postorder");
+    }
+    if !exact(&d,v,40,80) || ltrain_timings::accepted(&d,root,40) == 0 { return false; }
+    if equal(&name,b"record") { return integer(&d,model,b"hidden_width") == 4 && named(&d,model); }
+    equal(&name,b"root") && integer(&d,model,b"hidden_width") == 2
+}
+
+fn graph(d: &Doc, root: usize, name: &[u8]) -> bool uses alloc {
+    let model = find(&d,root,b"model");
+    let v = find(&d,root,b"validation");
+    let fast = at(&d,root,b"attempts.0.optimization");
+    // The timing panel has room for 65536 coordinates. Owned results
+    // reserve 4096 vertices per row. Counts for generated graphs come
+    // from the independent panels in structured_command/cases/recorded.txt.
+    if equal(&name,b"fallible") {
+        return exact(&d,v,20,164) && ltrain_timings::accepted(&d,root,16) == 2;
+    }
+    let owned = equal(&name,b"owned-nodes") || equal(&name,b"owned-incoming");
+    let single = equal(&name,b"incoming") || equal(&name,b"owned-incoming");
+    let width = if single { 1i64 } else { 2i64 };
+    if integer(&d,model,b"output_channels") != width || integer(&d,model,b"hidden_width") != width { return false; }
+    if owned {
+        if !text_is(&d,find(&d,model,b"output_scope"),b"nodes") || !variable(&d,model,true)
+            || !text_is(&d,fast,b"compact-node-buffers") || ltrain_timings::accepted(&d,root,16/width) != 2 { return false; }
+        if single { return exact(&d,v,32,278); }
+        return exact(&d,v,48,522);
+    }
+    if single { return exact(&d,v,24,197) && ltrain_timings::accepted(&d,root,24) == 2; }
+    if ltrain_timings::accepted(&d,root,48) != 2 { return false; }
+    if equal(&name,b"at") { return exact(&d,v,48,96); }
+    equal(&name,b"nodes") && exact(&d,v,48,522) && named(&d,model)
+        && text_is(&d,fast,b"direct-output-scatter")
+}
+
+fn check() -> Option<bool> uses alloc,env,fs {
+    let name = path_argument(1)?;
+    let events = read_argument(2,16777216)?;
+    if equal(&name,b"refused") { return Some(ltrain_messages::refused(&events,b"K0603",b"--max-error")); }
+    let saved = read_argument(3,16777216)?;
+    let item = path_argument(4)?;
+    let target = path_argument(5)?;
+    let mut d = cert_value::new();
+    let event = ltrain_messages::message(&mut d,&events,b"learn");
+    let emitted = find(&d,event,b"report");
+    let mut why: Vec<u8> = vec_new();
+    let root = cert_json::any(&saved,&mut d,&mut why);
+    if root == NONE || emitted == NONE || !cert_value::same(&d,emitted,&d,root)
+        || !text_is(&d,find(&d,root,b"schema"),b"makoto.learn.v1")
+        || !text_is(&d,find(&d,root,b"item"),&item) || !text_is(&d,find(&d,root,b"as"),&target)
+        || integer(&d,root,b"proof.obligations") < 1 || integer(&d,root,b"proof.assumptions") != 0 { return None; }
+    if std::bytes::starts_with(&item,b"tree::") { return Some(tree(&d,root,&name)); }
+    Some(graph(&d,root,&name))
+}
+
+fn main() -> u8 uses alloc,env,fs {
+    if check() == Some(true) { return 0; }
+    1
+}

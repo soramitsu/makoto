@@ -1,0 +1,147 @@
+// Compare the saved report with the command event and independent
+// expectations for each graph family. Timing checks use the actual panel.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::text_is;
+use ltrain_timings::integer;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn weights(d: &Doc, row: usize, path: &[u8], values: &[u8]) -> bool uses alloc {
+    let n = at(&d,row,&path);
+    if n == NONE { return false; }
+    let bytes = cert_value::canonical(&d,n);
+    equal(&bytes,&values)
+}
+
+fn attributes(d: &Doc, model: usize) -> bool uses alloc {
+    weights(&d,model,b"node_weights",b"[1,2]") && weights(&d,model,b"edge_weights",b"[2,-1]")
+}
+
+fn trials(d: &Doc, model: usize, fixed: bool) -> bool {
+    let list = find(&d,model,b"trials");
+    if list == NONE || cert_value::kind(&d,list) != cert_value::ARRAY || cert_value::size(&d,list) == 0 { return false; }
+    let mut rejected = false;
+    for i in 0usize..cert_value::size(&d,list) {
+        let t = cert_value::nth(&d,list,i);
+        let width = integer(&d,t,b"hidden_width");
+        if fixed && width != 3 { return false; }
+        if width == 1 && text_is(&d,find(&d,t,b"rejection"),b"error budget") { rejected = true; }
+    }
+    fixed || rejected
+}
+
+fn balance(d: &Doc, model: usize) -> bool uses alloc {
+    let identity = b"[[1,0],[0,1]]";
+    if !text_is(&d,find(&d,model,b"encoder"),b"hidden-graph") || integer(&d,model,b"hidden_width") != 2
+        || !weights(&d,model,b"node_weights",&identity) || !weights(&d,model,b"edge_weights",&identity)
+        || !weights(&d,model,b"readout.weights",b"[1,-1]") || !trials(&d,model,false) { return false; }
+    let layers = find(&d,model,b"layers");
+    for i in 0usize..2 {
+        let layer = cert_value::nth(&d,layers,i);
+        if !weights(&d,layer,b"incoming",&identity) || !weights(&d,layer,b"own",b"[[0,0],[0,0]]") { return false; }
+    }
+    true
+}
+
+fn details(d: &Doc, root: usize, name: &[u8]) -> bool uses alloc {
+    let model = find(&d,root,b"model");
+    let exact = integer(&d,root,b"validation.exact");
+    if equal(&name,b"generated") || equal(&name,b"relay") {
+        if !text_is(&d,find(&d,root,b"selection"),b"static")
+            || !cert_value::is_true(&d,at(&d,root,b"attempts.0.accepted"))
+            || at(&d,root,b"attempts.0.native") != NONE { return false; }
+        if equal(&name,b"generated") {
+            return exact == 128 && text_is(&d,at(&d,root,b"validation.sampling"),b"generated")
+                && attributes(&d,model);
+        }
+        return exact == 12 && integer(&d,model,b"hidden_width") == 3
+            && integer(&d,model,b"edge_channels") == 0 && integer(&d,model,b"node_channels") == 1
+            && trials(&d,model,true);
+    }
+    let hops = if equal(&name,b"relays") || equal(&name,b"walks") { 8usize } else { 2usize };
+    let architecture = find(&d,model,b"architecture");
+    if !text_is(&d,find(&d,model,b"family"),b"gnn") || integer(&d,model,b"hops") != hops as i64
+        || !ltrain_timings::array(&d,find(&d,model,b"layers"),hops) { return false; }
+    let accepted = ltrain_timings::accepted(&d,root,exact);
+    if accepted == 0 { return false; }
+    if equal(&name,b"features") {
+        return exact == 32 && text_is(&d,architecture,b"auto") && text_is(&d,find(&d,model,b"encoder"),b"feature-graph")
+            && integer(&d,model,b"node_channels") == 2 && integer(&d,model,b"edge_channels") == 2
+            && attributes(&d,model);
+    }
+    if !text_is(&d,architecture,b"gnn") { return false; }
+    if equal(&name,b"walks") { return exact == 24; }
+    if equal(&name,b"relays") { return exact == 48 && attributes(&d,model); }
+    equal(&name,b"balance") && exact == 48 && accepted == 2 && balance(&d,model)
+}
+
+// Check every added example individually, including the interpreter's
+// distinction between admitting and forbidding the observed value.
+fn examples(events: &[u8], module: &[u8], previous: u64, added: u64) -> bool uses alloc {
+    let mut i = 0usize;
+    let mut n = 0u64;
+    while i < events.len() decreases events.len()-i {
+        let end = std::bytes::find(&events,b"\n",i);
+        let mut d = cert_value::new();
+        let mut why: Vec<u8> = vec_new();
+        let event = cert_json::any(&events[i..end],&mut d,&mut why);
+        if event == NONE || text_is(&d,find(&d,event,b"severity"),b"error") { return false; }
+        if text_is(&d,find(&d,event,b"kind"),b"example") {
+            n += 1;
+            let mut expected = cert_text::fill(b"{}::@example",&module,b"",b"");
+            cert_text::number(&mut expected,n);
+            if !text_is(&d,find(&d,event,b"name"),&expected)
+                || !text_is(&d,find(&d,event,b"mode"),b"interpreter")
+                || !cert_value::is_true(&d,find(&d,event,b"passed")) { return false; }
+            if n > previous && (!text_is(&d,find(&d,event,b"contract"),b"admits")
+                || !cert_value::is_true(&d,find(&d,event,b"stated_outcome_matches"))) { return false; }
+        }
+        i = end;
+        if i < events.len() { i += 1; }
+    }
+    n > previous && n-previous == added
+}
+
+fn check() -> Option<bool> uses alloc,env,fs,io {
+    let name = path_argument(1)?;
+    if equal(&name,b"invalid") {
+        let field = path_argument(2)?;
+        invalid::batch(&field);
+        return Some(true);
+    }
+    let events = read_argument(2,16777216)?;
+    if equal(&name,b"examples") {
+        let module = path_argument(3)?;
+        let previous = path_argument(4)?;
+        let added = path_argument(5)?;
+        let before = std::decimal::parse_u64(&previous)?;
+        let extra = std::decimal::parse_u64(&added)?;
+        return Some(examples(&events,&module,before,extra));
+    }
+    if equal(&name,b"refused") {
+        let reason = path_argument(3)?;
+        return Some(ltrain_messages::refused(&events,b"K0603",&reason));
+    }
+    let report = read_argument(3,16777216)?;
+    let item = path_argument(4)?;
+    let target = path_argument(5)?;
+    let mut d = cert_value::new();
+    let event = ltrain_messages::message(&mut d,&events,b"learn");
+    let emitted = find(&d,event,b"report");
+    let mut why: Vec<u8> = vec_new();
+    let root = cert_json::any(&report,&mut d,&mut why);
+    Some(root != NONE && emitted != NONE && cert_value::same(&d,emitted,&d,root)
+        && text_is(&d,find(&d,root,b"schema"),b"makoto.learn.v1")
+        && text_is(&d,find(&d,root,b"item"),&item) && text_is(&d,find(&d,root,b"as"),&target)
+        && integer(&d,root,b"proof.obligations") > 0 && integer(&d,root,b"proof.assumptions") == 0
+        && integer(&d,root,b"validation.max_error") == 0 && details(&d,root,&name))
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    if check() == Some(true) { return 0; }
+    1
+}

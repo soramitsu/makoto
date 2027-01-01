@@ -5,7 +5,7 @@ or any capabilities. `U256` is a copyable record with two public `u128`
 words. Its value is `hi × 2^128 + lo`. Every pair of words is valid.
 Use the module functions for arithmetic and ordinary `==` for equality.
 
-```rust
+```makoto
 use std::uint;
 
 fn main() -> u8 {
@@ -70,7 +70,7 @@ integers:
 | `less_value`, `value_bound` | `lt` compares integers, and every value lies in 0..2²⁵⁶ |
 | `euclid`, `euclid_unique` | a = (a / d) × d + a % d with 0 ≤ a % d < d, and only one such pair |
 
-```rust
+```makoto
 fn share(total: uint::U256, people: uint::U256) -> (uint::U256, uint::U256)
     requires uint::value(people) > 0
     ensures uint::value(result.0) * uint::value(people) + uint::value(result.1) == uint::value(total)

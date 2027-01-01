@@ -25,7 +25,7 @@ check_lean() {
     checker=$(cd "$formal" && lake env which leanchecker)
     # leanchecker invokes lean again from the disposable package directory.
     export PATH="${lean%/*}:$PATH"
-    export LEAN_PATH="$work:$formal/.lake/build/lib/lean"
+    export LEAN_PATH="$work:${LEAN_PATH:-$formal/.lake/build/lib/lean}"
     compile_defs
     "$lean" -DwarningAsError=true -o "$1.olean" "$1.lean"
     "$checker" "$1"

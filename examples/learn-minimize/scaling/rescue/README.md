@@ -85,16 +85,16 @@ We compared the best measured cost **after every call**, even after
 the target had been reached. These pilots are separate from the final
 trials.
 
-* The [broader rule](broad.patch) used only a low record count for
+* The broader rule[^source-rescue-broad] used only a low record count for
   the early switch. It worsened [intermediate values](pilot320.csv.gz)
   on 910, 1277, 1333, 1768 and 1880. On 910 the hit moved from 545
   to 706. At 640D, dropping the limit on recent gains gave an earlier
   hit on [242](pilot640.csv.gz) but worsened 297 best values. The final
   version preserves the previous results on all six.
-* The [first step schedule](stride.patch) hit 640D case
+* The first step schedule[^source-rescue-stride] hit 640D case
   [1906](stride.csv.gz) at 826 instead of 1,038 but lost ground on
   calls 1,965–1,981. The 0.125 step hits at 894 without losing ground.
-* [Accepting clustered records](cluster.patch) hit 320D case
+* Accepting clustered records[^source-rescue-cluster] hit 320D case
   [2013](cluster.csv.gz) at 434 instead of 651, but the best value
   was worse on calls 131–143. Its last two records were consecutive
   on calls 101 and 102. Requiring separated records preserves the old
@@ -336,7 +336,7 @@ The 37 trial files include the `rescue-broad`, `rescue-stride` and
 ran concurrently on a busy shared host, so absolute times can change
 substantially.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-rescue-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -344,3 +344,11 @@ original Rust sources. Makoto reruns produce new timings.
 | Both versions of minimize.rs | `bd879cf743a5529b39a37952eed5b3eb4e3f7b378e824294c58078aa83044676` |
 | Previous minimize/block.rs | `df93dd42ed78e378419e21f42a2f2cdf0ae54af71f96155661c2af888ec940b9` |
 | Updated minimize/block.rs | `dccb25bece4a48d30c6682e376f5246b6cca0bc349941301cf7dbef1965a866e` |
+
+[^source-rescue-broad]: `git show 955093ddf:examples/learn-minimize/scaling/rescue/broad.patch`
+
+[^source-rescue-stride]: `git show 955093ddf:examples/learn-minimize/scaling/rescue/stride.patch`
+
+[^source-rescue-cluster]: `git show 955093ddf:examples/learn-minimize/scaling/rescue/cluster.patch`
+
+[^source-rescue-previous]: `git show 955093ddf:examples/learn-minimize/scaling/rescue/previous.patch`

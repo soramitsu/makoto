@@ -1,0 +1,133 @@
+// Check each publication and the interpreter's observations on the final
+// package. None of the three fitters is linked into this reader.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::text_is;
+use ltrain_timings::array;
+use ltrain_timings::integer;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn digest(d: &Doc, node: usize) -> bool uses alloc {
+    if node == NONE || kind(&d,node) != cert_value::STRING { return false; }
+    let bytes = cert_value::text(&d,node);
+    bytes.len() == 71 && std::bytes::starts_with(&bytes,b"sha256:")
+}
+
+fn shape(d: &Doc, root: usize, module: &[u8]) -> bool uses alloc {
+    let model = find(&d,root,b"model");
+    let check = find(&d,root,b"validation");
+    let exact = integer(&d,check,b"exact");
+    if integer(&d,check,b"inputs") != exact || integer(&d,check,b"max_error") != 0 { return false; }
+    if equal(&module,b"channels") {
+        let layers = find(&d,model,b"layers");
+        return exact == 1024 && text_is(&d,find(&d,model,b"family"),b"deep")
+            && layers != NONE && kind(&d,layers) == cert_value::ARRAY && cert_value::size(&d,layers) >= 2
+            && ltrain_timings::accepted(&d,root,256) > 0;
+    }
+    let whole = find(&d,check,b"exhaustive");
+    if exact != 16 || !text_is(&d,find(&d,check,b"sampling"),b"provided")
+        || !digest(&d,find(&d,check,b"inputs_digest"))
+        || whole == NONE || kind(&d,whole) != cert_value::BOOL || cert_value::is_true(&d,whole) { return false; }
+    let encoder = find(&d,model,b"encoder");
+    let features = find(&d,model,b"active_features");
+    let accepted = ltrain_timings::accepted(&d,root,16);
+    if equal(&module,b"samples") {
+        return accepted > 0 && text_is(&d,encoder,b"sequence") && array(&d,features,2)
+            && text_is(&d,at(&d,features,b"0"),b"length") && text_is(&d,at(&d,features,b"1"),b"sum");
+    }
+    // Both implementations of the same graph model must be verified and
+    // timed on the same panel before either can win.
+    let plain = at(&d,root,b"attempts.1.optimization");
+    let ranks = at(&d,root,b"attempts.0.ranks");
+    equal(&module,b"network") && accepted == 2 && array(&d,find(&d,root,b"attempts"),2)
+        && text_is(&d,at(&d,root,b"attempts.0.optimization"),b"fused-reductions")
+        && plain != NONE && kind(&d,plain) == cert_value::NULL && array(&d,ranks,1)
+        && cert_value::same(&d,ranks,&d,at(&d,root,b"attempts.1.ranks"))
+        && text_is(&d,encoder,b"graph") && array(&d,features,3)
+        && text_is(&d,at(&d,features,b"0"),b"root_value") && text_is(&d,at(&d,features,b"1"),b"out_degree")
+        && text_is(&d,at(&d,features,b"2"),b"in_sum")
+}
+
+fn publication(module: &[u8], events: &[u8]) -> Option<bool> uses alloc,env,fs {
+    let saved = read_argument(3,16777216)?;
+    let teacher = path_argument(4)?;
+    let target = cert_text::fill(b"{}::preview",&module,b"",b"");
+    let mut d = cert_value::new();
+    let message = ltrain_messages::message(&mut d,&events,b"learn");
+    let report = find(&d,message,b"report");
+    let mut why: Vec<u8> = vec_new();
+    let root = cert_json::any(&saved,&mut d,&mut why);
+    if root == NONE || report == NONE || !cert_value::same(&d,root,&d,report) { return None; }
+    let input = find(&d,root,b"input_sources");
+    let output = find(&d,root,b"output_sources");
+    if !digest(&d,input) || !digest(&d,output) || cert_value::same(&d,input,&d,output) { return None; }
+    if !equal(&module,b"samples") {
+        let previous = read_argument(5,16777216)?;
+        let prior = cert_json::any(&previous,&mut d,&mut why);
+        if !cert_value::same(&d,find(&d,prior,b"output_sources"),&d,input) { return None; }
+    }
+    Some(text_is(&d,find(&d,root,b"schema"),b"makoto.learn.v1")
+        && text_is(&d,find(&d,root,b"item"),&teacher) && text_is(&d,find(&d,root,b"as"),&target)
+        && integer(&d,root,b"proof.obligations") > 0 && integer(&d,root,b"proof.assumptions") == 0
+        && shape(&d,root,&module))
+}
+
+// The native pass must run every original example. For the new examples
+// require exact observations, since another value can satisfy a contract.
+fn observations(events: &[u8], module: &[u8], previous: u64, added: u64, native: bool) -> bool uses alloc {
+    let prefix = cert_text::fill(b"{}::@example",&module,b"",b"");
+    let mut count = 0u64;
+    let mut start = 0usize;
+    while start < events.len() decreases events.len()-start {
+        let end = std::bytes::find(&events,b"\n",start);
+        let mut d = cert_value::new();
+        let mut why: Vec<u8> = vec_new();
+        let line = cert_json::any(&events[start..end],&mut d,&mut why);
+        if !text_is(&d,find(&d,line,b"schema"),b"makoto.kamotsu.message.v0")
+            || text_is(&d,find(&d,line,b"severity"),b"error") { return false; }
+        let mode = find(&d,line,b"mode");
+        if text_is(&d,find(&d,line,b"kind"),b"example") && (!native || text_is(&d,mode,b"native")) {
+            let name = cert_value::text(&d,find(&d,line,b"name"));
+            if std::bytes::starts_with(&name,&prefix) {
+                count += 1;
+                let mut expected = cert_text::copy(&prefix);
+                cert_text::number(&mut expected,count);
+                if !equal(&name,&expected) || !cert_value::is_true(&d,find(&d,line,b"passed")) { return false; }
+                if native {
+                    let skipped = find(&d,line,b"skipped");
+                    if skipped == NONE || kind(&d,skipped) != cert_value::BOOL || cert_value::is_true(&d,skipped) { return false; }
+                } else {
+                    if !text_is(&d,mode,b"interpreter") { return false; }
+                    if count > previous && (!text_is(&d,find(&d,line,b"contract"),b"admits")
+                        || !cert_value::is_true(&d,find(&d,line,b"stated_outcome_matches"))) { return false; }
+                }
+            }
+        }
+        start = end;
+        if start < events.len() { start += 1; }
+    }
+    count > previous && count-previous == added
+}
+
+fn check() -> Option<bool> uses alloc,env,fs {
+    let action = path_argument(1)?;
+    let events = read_argument(2,16777216)?;
+    let native = equal(&action,b"native");
+    if !native && !equal(&action,b"unseen") { return publication(&action,&events); }
+    let module = path_argument(3)?;
+    let before = path_argument(4)?;
+    let extra = path_argument(5)?;
+    let previous = std::decimal::parse_u64(&before)?;
+    let added = std::decimal::parse_u64(&extra)?;
+    Some(observations(&events,&module,previous,added,native))
+}
+
+fn main() -> u8 uses alloc,env,fs {
+    if check() == Some(true) { return 0; }
+    1
+}

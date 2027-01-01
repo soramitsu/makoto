@@ -83,7 +83,7 @@ if "$mutations"; then
         loop_cut)
             [[ $count == 41 ]] || exit 1
             extract --refusals
-            echo "Refused 21 unrecognized loop cut changes." ;;
+            echo "Refused 22 unrecognized loop cut changes." ;;
     esac
     bash "$here/run_mutations.sh" "$tmp" "$unit.lean" "$proof" "$unit" "$proof"
     case "$key" in

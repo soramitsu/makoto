@@ -18,8 +18,9 @@ report. Run it after a change to one of them. It takes a few minutes.
 The shell programs here answer the requests again with the native readers
 and the Z3 command line. They replaced `isa_crosscheck.py`,
 `isa_crosscheck_paths.py`, `isa_sleigh.py` and the commands of
-`isa_runtime.py`. [`tools.sh`](tools.sh) builds the readers with
-`MAKOTO_DRIVER` and `KAMOTSU`. [`engine.sh`](../pcode_effects/engine.sh)
+`isa_runtime.py`. [`tools.sh`](tools.sh) builds the readers with `KAMOTSU`,
+which checks their obligations. Without it `MAKOTO_DRIVER` builds most of
+them unchecked. [`engine.sh`](../pcode_effects/engine.sh)
 builds the SLEIGH engine. `UNICORN` is the directory of a Unicorn 2
 package with `include` and `lib/libunicorn.a`.
 

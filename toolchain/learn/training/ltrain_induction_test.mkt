@@ -1,0 +1,105 @@
+// Interpret the published report without importing the learner. The archived
+// assertions give exact answers (including the little-endian probe digest).
+// Query counts which depend on search order are checked separately below.
+use cert_value::Doc;
+use cert_value::NONE;
+use cert_value::at;
+use cert_value::find;
+use cert_value::kind;
+use cert_value::text_is;
+use std::bytes::equal;
+
+fn number(d: &Doc, row: usize, path: &[u8]) -> i64 {
+    let i = at(&d,row,&path);
+    if i == NONE || kind(&d,i) != cert_value::INTEGER { return -1; }
+    cert_value::value(&d,i)
+}
+
+fn asserted(d: &Doc, model: usize, expected: usize) -> bool uses alloc {
+    if model == NONE || expected == NONE || kind(&d,model) != cert_value::TABLE
+        || kind(&d,expected) != cert_value::TABLE || cert_value::size(&d,expected) == 0 { return false; }
+    let fields = cert_value::members(&d,expected);
+    for i in 0usize..fields.len() {
+        let field = fields[i];
+        let key = cert_value::key(&d,field);
+        let got = find(&d,model,&key);
+        if got == NONE { return false; }
+        if equal(&key,b"counterexamples") {
+            if kind(&d,got) != cert_value::TABLE || kind(&d,field) != cert_value::TABLE
+                || cert_value::size(&d,field) == 0 { return false; }
+            let claims = cert_value::members(&d,field);
+            for j in 0usize..claims.len() {
+                let claim = claims[j];
+                let name = cert_value::key(&d,claim);
+                let value = find(&d,got,&name);
+                if value == NONE || !cert_value::same(&d,claim,&d,value) { return false; }
+            }
+        } else if !cert_value::same(&d,field,&d,got) { return false; }
+    }
+    find(&d,expected,b"counterexamples") != NONE
+}
+
+fn panel(d: &Doc, root: usize, name: &[u8]) -> bool {
+    let m = find(&d,root,b"model");
+    let c = find(&d,m,b"counterexamples");
+    let calls = number(&d,m,b"additional_queries");
+    if calls <= 0 || calls > 131072 || !text_is(&d,find(&d,m,b"ranking"),b"adaptive") { return false; }
+    if equal(&name,b"pair8") || equal(&name,b"pair64") {
+        let size = number(&d,m,b"search.size_work");
+        let learned = number(&d,m,b"search.learned_work");
+        if number(&d,root,b"validation.random_holdout.inputs") != 4096 || size < 0 || learned < 0
+            || number(&d,m,b"search.work") != size + learned { return false; }
+        if equal(&name,b"pair8") { return calls == 65408; }
+        let side = number(&d,c,b"grid_side");
+        return side > 138 && side <= 256 && calls <= 65536 && number(&d,c,b"checked") == 128 + calls
+            && 128 + calls >= side * side;
+    }
+    if equal(&name,b"guided") {
+        let queries = number(&d,c,b"guided_queries");
+        return queries >= 9 && queries <= calls && find(&d,c,b"grid_side") == NONE;
+    }
+    if find(&d,c,b"guidance_values") != NONE || find(&d,c,b"guided_queries") != NONE
+        || find(&d,c,b"guided_found") != NONE { return false; }
+    if equal(&name,b"opaque") {
+        let queries = number(&d,c,b"value_queries");
+        return queries > 0 && queries <= calls && calls <= 65536 && find(&d,c,b"feedback_queries") == NONE
+            && find(&d,c,b"feedback_found") == NONE;
+    }
+    if find(&d,c,b"probe_values") != NONE || find(&d,c,b"probe_values_digest") != NONE
+        || find(&d,c,b"value_queries") != NONE { return false; }
+    if equal(&name,b"interval") {
+        let queries = number(&d,c,b"opaque_queries");
+        return queries > 0 && queries <= calls && calls <= 65536 && number(&d,c,b"opaque_found") > 0;
+    }
+    let probes = number(&d,c,b"feedback_queries");
+    if probes <= 0 || probes > calls { return false; }
+    if equal(&name,b"feedback") { return calls <= 131072; }
+    if probes < 3 || calls > 65536 { return false; }
+    if equal(&name,b"three-feedback") { return find(&d,c,b"feedback_bits") == NONE; }
+    let bits = number(&d,c,b"feedback_bits");
+    equal(&name,b"three-bit") && probes <= bits && bits <= calls
+}
+
+fn check() -> Option<bool> uses alloc,env,fs {
+    let name = std::file_args::path_argument(1)?;
+    let lines = std::file_args::read_argument(2,16777216)?;
+    let saved = std::file_args::read_argument(3,16777216)?;
+    let expected = std::file_args::read_argument(4,65536)?;
+    let mut d = cert_value::new();
+    let event = ltrain_messages::message(&mut d,&lines,b"learn");
+    if event == NONE { return None; }
+    let report = find(&d,event,b"report");
+    let mut problem: Vec<u8> = vec_new();
+    let root = cert_json::any(&saved,&mut d,&mut problem);
+    let claims = cert_json::any(&expected,&mut d,&mut problem);
+    if report == NONE || root == NONE || claims == NONE { return None; }
+    Some(cert_value::same(&d,report,&d,root) && text_is(&d,find(&d,root,b"schema"),b"makoto.learn.v1")
+        && text_is(&d,find(&d,root,b"item"),b"tone::exact") && text_is(&d,find(&d,root,b"as"),b"tone::preview")
+        && number(&d,root,b"proof.obligations") > 0 && number(&d,root,b"proof.assumptions") == 0
+        && asserted(&d,find(&d,root,b"model"),claims) && panel(&d,root,&name))
+}
+
+fn main() -> u8 uses alloc,env,fs {
+    if check() == Some(true) { return 0; }
+    1
+}

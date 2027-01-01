@@ -1,0 +1,50 @@
+; Each log item carries a proof about the two trees at the time of
+; publication. The item still records the exact call and both budgets.
+(def ZaoTrace (-> KzMap (-> BiT BiT Prop) JzCall)
+  (fn tree KzMap good (-> BiT BiT Prop) t MsWord d BiI S RwAddr b BiI G RwAddr n BiI v MsWord
+    (good (tree S t) (tree G v))))
+(def ZaoDone (-> CxView JzSafe KzMap JzCall (-> BiT BiT Prop) RwAddr MsWord RwAddr RwAddr MsWord Prop)
+  (fn view CxView lo JzSafe tree KzMap head JzCall good (-> BiT BiT Prop)
+      origin RwAddr t MsWord S RwAddr E RwAddr v MsWord
+    (Pi R Prop (-> (Pi next JzCall
+      (-> (lo E) (McPrefix (view S) (view E)) (KzSeen view E v)
+          (good (tree S t) (tree E v)) (ZanLog view lo head (ZaoTrace tree good) origin E next) R)) R))))
+(def ZaoWrite (-> CxView JzSafe JwIndex JzAddr JzSize CxMux Prop)
+  (fn view CxView lo JzSafe idx JwIndex addr JzAddr len JzSize pick CxMux
+    (Pi H RwAddr t MsWord v MsWord
+      (let i (FxFive (idx t)) (let E (CxPut pick H (addr H i) v)
+        (-> (lo H) (KzSeen view H t) (KzSeen view H v) (BiLt i (len H))
+            (And (lo E) (McEdit (view H) (view E) (McOne McW t v)))))))))
+(def ZaoSlot (-> CxView JzSafe JwIndex JzAddr JzSize Prop)
+  (fn view CxView lo JzSafe idx JwIndex addr JzAddr len JzSize
+    (Pi S RwAddr t MsWord
+      (let i (FxFive (idx t)) (let v (S (addr S i))
+        (-> (lo S) (KzSeen view S t) (BiLt i (len S)) (Not (McWordEq v McZero))
+            (McPointer McHeadAt (view S) t v)))))))
+(def ZaoIndex (-> CxView JzSafe KzMap JzCall (-> BiT BiT Prop) RwAddr Prop)
+  (fn view CxView lo JzSafe tree KzMap head JzCall good (-> BiT BiT Prop) origin RwAddr
+    (let trace (ZaoTrace tree good)
+      (Pi S RwAddr past JzCall
+        (-> (ZanLog view lo head trace origin S past) (ZanCache view tree head trace S past))))))
+(def ZaoPost (-> CxView JzSafe KzMap JzCall (-> BiT BiT Prop) RwAddr JzCall JzCall)
+  (fn view CxView lo JzSafe tree KzMap head JzCall good (-> BiT BiT Prop) origin RwAddr mark JzCall
+      t MsWord d BiI S RwAddr b BiI G RwAddr n BiI v MsWord
+    (Pi past JzCall
+      (-> (BiNat d) (lo S) (KzSeen view S t) (mark t d S b G n v)
+          (ZanLog view lo head (ZaoTrace tree good) origin S past)
+          (ZaoDone view lo tree head good origin t S G v)))))
+(thm ZaoIndexBoot
+  (-> BiInj BiSep
+    (Pi key RwKey word RwAddr view CxView lo JzSafe tree KzMap max BiI slot BiI L BiI ptr PdUnary
+        head JzCall good (-> BiT BiT Prop) origin RwAddr
+      (-> (McWordEq (word BiZ) McZero)
+          (Not (McSyntax (key McZero McZero McZero McZero)))
+          (ZkBoot key word view max slot L ptr origin) (ZzStable view lo tree)
+          (ZaoIndex view lo tree head good origin))))
+  (fn inj BiInj sep BiSep key RwKey word RwAddr view CxView lo JzSafe tree KzMap max BiI slot BiI L BiI
+      ptr PdUnary head JzCall good (-> BiT BiT Prop) origin RwAddr
+      zero (McWordEq (word BiZ) McZero) inert (Not (McSyntax (key McZero McZero McZero McZero)))
+      boot (ZkBoot key word view max slot L ptr origin) stable (ZzStable view lo tree)
+      S RwAddr past JzCall
+    (ZanHistory inj sep key word view lo tree max slot L ptr head (ZaoTrace tree good)
+      origin S past zero inert boot stable)))

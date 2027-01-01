@@ -4,7 +4,8 @@
 # comparisons.tsv names the exports of each program, the SHA-256 of its
 # cases and every output line. A program with a tests line instead runs all
 # linked tests and examples. BIN selects the Makoto tools. PROGRAMS may
-# name a directory with programs from an earlier build.
+# name a directory with programs from an earlier build. The answers count only
+# if contract_control, built the same way, stops at its false contract.
 set -eu
 if [ "$#" -ne 2 ]; then
     echo "usage: $0 PROGRAM EXPORT" >&2
@@ -56,12 +57,24 @@ if [ -n "$digest" ]; then
         exit 1
     fi
 fi
+program contract_control -
+status=0
+"$work/contract_control" > "$work/control" 2>&1 || status=$?
+if [ "$status" = 0 ] || [ "$(cat "$work/control")" != "Makoto runtime check failed" ]; then
+    echo "The contracts are not enforced." >&2
+    exit 1
+fi
 if [ -n "$(field tests)" ]; then
     # Only a program without cases has a test build.
     TESTS=1
     export TESTS
     program "$name" "$export"
-    "$work/$name" > /dev/null
+    # The transport tests need no peer. Deny any connection where the system can.
+    if command -v sandbox-exec > /dev/null 2>&1; then
+        sandbox-exec -p "(version 1) (allow default) (deny network*)" "$work/$name" > /dev/null
+    else
+        "$work/$name" > /dev/null
+    fi
     cat "$work/$name.tests" > "$work/output"
 else
     program "$name" "$export"

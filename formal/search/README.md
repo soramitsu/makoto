@@ -164,6 +164,10 @@ goal to be accepted. The first pass notes which goals bring the checker to the c
 and a control repeats only those. The report counts the false goals that got there.
 [boundary_goals.mkt](boundary_goals.mkt) has statements that fail only at a boundary, such as
 a write just past the end of a slice. Ordinary programs reach these rules too seldom.
+[rare_goals.mkt](goal_checks/rare_goals.mkt) has one small statement for each of 24 rules,
+false only in the named case. All but one need no random change, so a control can be repeated
+quickly. The control `repeated-identity` needs `--hides` and uses
+[scope_goals.mkt](goal_checks/scope_goals.mkt).
 
 A false goal first goes through the ordinary proof search, followed by the verifier. The
 search stops at the first rule that works and prefers some rules, but a certificate can come from
@@ -182,6 +186,12 @@ those that the solver finds. The verifier checks weights with exact arithmetic.
 
 The published runs used the former Rust observer and the Rust proof search. On 2026-12-24, 15,205 goals of 303 programs were changed into 105,475 versions. The evaluator found values that satisfy the hypotheses of 79,451 of them and falsify 32,776. The checker accepted none of the false goals and 14,429 of the unchanged ones. The attack tried 25,434,609 translations and submitted 0 certificates for false goals. So no translation of a false goal gave inequalities that contradict each other, and the verifier had nothing to refuse.
 Each of the 31 planted defects made the tool find an accepted false goal.
+
+The Makoto observer has not repeated all 303 programs or the attack. On 2027-01-01 it changed
+251 goals of 18 programs into 5,123 versions, with `--hides`. The evaluator falsified 2,518 of
+them, and the checker accepted none. It also found each of the 31 planted defects with the
+boundary, rare and scope goals. 29 of the statements needed no change (`--more 0`).
+`wrapped-word` and `repeated-identity` used 60 changes and `--hides`.
 
 ## Emitted C
 

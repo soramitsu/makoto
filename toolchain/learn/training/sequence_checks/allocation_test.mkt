@@ -1,0 +1,85 @@
+// Exercise both entries with identical arrays and allocation schedules.
+// A successful-reservation proof makes no promise at the second failure.
+use image::Image;
+use int_heap::V;
+use int_state::Exec;
+
+fn array(x: &mut Exec, ty: u64, cells: &[u8]) -> V uses alloc {
+    let d = int_heap::block(&mut x.h,2*cells.len(),cells.len() as u64);
+    for i in 0usize..cells.len() {
+        int_heap::set(&mut x.h,d,i,int_heap::number(ty,cells[i] as u64));
+    }
+    V { t: int_heap::ARRAY, d: d }
+}
+
+fn execute(x: &mut Exec, p: &Image, id: usize, args: &[u64]) -> bool uses alloc,io {
+    let none: [u64; 0] = [];
+    let mut why: Vec<u8> = vec_new();
+    let frame = int_run::prepare(&mut x,&p,id as u64,&args,&none,&mut why);
+    if frame == 0 { eprint_bytes(&why); return false; }
+    int_run::call(&mut x,&p,frame,true) && x.stop == int_state::RUNNING && lproof_core::clean(&x)
+}
+
+fn call(x: &mut Exec, p: &Image, id: usize, values: &[u8], edges: &[u8], limit: Option<u64>, failure: u64) -> bool uses alloc,io {
+    x.alloc_mode = if failure == u64::MAX { int_state::NEVER_FAILS } else { int_state::FAILS_AT };
+    x.alloc_number = failure;
+    int_state::reset(&mut x);
+    let nodes = array(&mut x,core_ids::INTTY_U8,&values);
+    let src = array(&mut x,core_ids::INTTY_U32,&edges);
+    let dst = array(&mut x,core_ids::INTTY_U32,&edges);
+    let n = match limit { Some(value) => value, None => 0, };
+    let steps = int_heap::number(core_ids::INTTY_USIZE,n);
+    let args = [nodes.t,nodes.d,src.t,src.d,dst.t,dst.d,steps.t,steps.d];
+    let count = if limit == None { 6usize } else { 8 };
+    execute(&mut x,&p,id,&args[0..count])
+}
+
+fn cyclic(x: &mut Exec, p: &Image, id: usize, value: u8, steps: u64, expected: u64) -> bool uses alloc,io {
+    let cells = [value];
+    call(&mut x,&p,id,&cells,b"",Some(steps),0) && x.allocations == expected
+        && int_heap::kind(x.returned) == int_heap::VARIANT && int_eval::tag_of(&x.h,x.returned) == expected
+}
+
+fn emitted(x: &Exec, bytes: &[u8]) -> bool {
+    let v = x.returned;
+    if int_heap::kind(v) != int_heap::VECTOR || int_heap::len(&x.h,v.d) != bytes.len() { return false; }
+    for i in 0usize..bytes.len() {
+        let actual = int_heap::at(&x.h,v.d,i);
+        let expected = int_heap::number(core_ids::INTTY_U8,bytes[i] as u64);
+        if actual.t != expected.t || actual.d != expected.d { return false; }
+    }
+    true
+}
+
+fn check() -> Option<bool> uses alloc,env,fs,io {
+    let mode = std::file_args::path_argument(1)?;
+    let file = std::file_args::path_argument(2)?;
+    let p = lproof_core::load(&file)?;
+    let a = leval_pure::function(&p,b"flow::incoming");
+    let b = leval_pure::function(&p,b"flow::amounts");
+    if a == leval_pure::NOWHERE || b == leval_pure::NOWHERE || a == b { return None; }
+    let mut x = int_state::exec(&p);
+    let c = int_run::check_constants(&mut x,&p);
+    if c.bad.len() != 0 || c.undecided.len() != 0 { return None; }
+    if std::bytes::equal(&mode,b"fallible") {
+        if !call(&mut x,&p,b,b"\x04\x07",b"",None,0) || x.allocations != 1 { return None; }
+        return Some(int_heap::kind(x.returned) == int_heap::VARIANT && int_eval::tag_of(&x.h,x.returned) == 1);
+    }
+    if std::bytes::equal(&mode,b"cyclic") {
+        // Neither a terminal first row nor a zero-length request may try
+        // to reserve. The first accepted row must propagate the failure.
+        return Some(cyclic(&mut x,&p,b,3,u64::MAX,0) && cyclic(&mut x,&p,b,7,0,0)
+            && cyclic(&mut x,&p,b,7,u64::MAX,1));
+    }
+    if !std::bytes::equal(&mode,b"predicate") { return None; }
+    Some(call(&mut x,&p,a,b"\x0a",b"\x00",Some(5),u64::MAX) && emitted(&x,b"\x0a\x09\x08")
+        && call(&mut x,&p,b,b"\x0a",b"\x00",Some(5),u64::MAX) && emitted(&x,b"\x0a\x09\x08")
+        && call(&mut x,&p,a,b"\x0a",b"\x00",Some(5),1) && emitted(&x,b"\x0a\x09\x08")
+        && call(&mut x,&p,b,b"\x0a",b"\x00",Some(5),1) && x.allocations == 2 && emitted(&x,b""))
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    if check() == Some(true) { return 0; }
+    eprint_bytes(b"sequence allocation replay failed\n");
+    1
+}

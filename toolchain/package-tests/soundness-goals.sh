@@ -4,7 +4,7 @@
 . "$here/lib-core.sh"
 f=$fixtures/soundness
 # The obligations and their classes.
-list() { goals_of "$1.json" --digests | awk '/^G/ { print $2, $3 }'; }
+list() { core_goals "$1.json" --digests | awk '/^G/ { print $2, $3 }'; }
 fixture() { note "$1"; core "$f/$1" "$1.json"; list "$1" | record 'its goals'; }
 says() { # NAME ID TEXT
     statement "$1.json" "$2" > said
@@ -48,7 +48,7 @@ must test "$(statement requires_own_definedness.json 'main::f#d.spec_wf.1' | gre
 # Row 13. The definition carries the fixed termination procedure.
 fixture raw_measure_increase
 must test "$(list raw_measure_increase)" = 'main::climb#d.termination.1 termination'
-goals_of raw_measure_increase.json --definitions > defs
+core_goals raw_measure_increase.json --definitions > defs
 has defs 'decreasing_by makoto_decreasing'
 
 # Rows 14 and 15. One goal for each call in the source, stated without the
@@ -56,7 +56,7 @@ has defs 'decreasing_by makoto_decreasing'
 for name in self_call_in_unused_let self_call_in_wildcard_scrutinee; do
     fixture $name
     must test "$(list $name | tr '\n' ' ')" = 'main::f#d.termination.1 termination main::f#d.termination.2 termination '
-    goals_of $name.json --definitions > defs
+    core_goals $name.json --definitions > defs
     case $name in *_let) bound=b0_unused ;; *) bound=m0 ;; esac
     has defs "let $bound : Int := MakotoPkg.m_main.sf_f x0_n;"
     statement $name.json 'main::f#d.termination.1' > said
@@ -69,7 +69,7 @@ fixture range_hypothesis_in_quantifier
 must test "$(list range_hypothesis_in_quantifier)" = 'main::any#d.termination.1 termination'
 statement range_hypothesis_in_quantifier.json 'main::any#d.termination.1' > said
 has said '((0 : Int) ≤ b0_i) ∧ (b0_i < x0_n)'
-goals_of range_hypothesis_in_quantifier.json --definitions > defs
+core_goals range_hypothesis_in_quantifier.json --definitions > defs
 has defs 'let m0 : Int := (0 : Int)'
 has defs 'if c'
 
@@ -100,7 +100,7 @@ must test "$(list join_excludes_returning_arm)" = 'main::early#s2.assert.1 asser
 # carrier is after the last.
 fixture byte_match_fallback
 must test -z "$(list byte_match_fallback)"
-goals_of byte_match_fallback.json --definitions | awk '/sf_byte/ { on = 1 } on' > defs
+core_goals byte_match_fallback.json --definitions | awk '/sf_byte/ { on = 1 } on' > defs
 must test "$(grep -o 'x0_x = ([0-9]* : Int)' defs | sed 's/x0_x = (//; s/ .*//' | tr '\n' ' ')" = "$(awk 'BEGIN { for (i = 0; i < 256; i++) printf "%d ", i }')"
 has defs 'else (0 : Int)'
 must test "$(tr '\n' ' ' < defs | sed 's/.*x0_x = (255 : Int)//' | grep -c 'else (0 : Int)')" = 1

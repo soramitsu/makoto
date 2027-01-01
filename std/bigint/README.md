@@ -4,7 +4,7 @@ Makoto 0.2 packages can import `std::bigint` without a manifest dependency.
 The types `BigInt` and `BigUint` and their operators are part of the
 language. This module adds the functions that need a loop or a proof.
 
-```rust
+```makoto
 use std::bigint;
 
 fn main() uses io {

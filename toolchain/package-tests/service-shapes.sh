@@ -8,7 +8,7 @@ validator
 copy "$fixtures/services/s2_31_intrinsic_shapes" shapes
 "$makotoc" emit-core shapes > shapes.json 2> emitted || { cat emitted >&2; exit 1; }
 flat shapes.json > parts
-goals_of shapes.json --rules=2 --json > kept
+core_goals shapes.json --rules=2 --json > kept
 note 'the contracts of the fixture are admitted'
 nowhere='"span":{"file":4294967295,"hi":0,"lo":0}'
 at_least() { printf '{"kind":{"Binary":["%s",%s,{"kind":{"Int":"0"},%s,"ty":"MathInt"}]},%s,"ty":"Bool"}' "$1" "$2" "$nowhere" "$nowhere"; }
@@ -18,7 +18,7 @@ refused_shape() { # OPERATION REASON EDITS
     graft edited.json "$3"
     must "$keep/core-check" validate edited.json
     status=0
-    goals_of edited.json --rules=2 --json > out 2> err || status=$?
+    core_goals edited.json --rules=2 --json > out 2> err || status=$?
     must test "$status" != 0
     must test "$(cat out err | grep -c 'U0008')" = 1
     must test "$(cat out err | grep -Ec '"severity":"error"|^error\[')" = 1

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Run one Makoto checker of the Windows audits and print its answer.
-# KAMOTSU builds the package on Windows, as the self-hosted driver does
-# elsewhere. MAKOTO_<PACKAGE> selects a prebuilt checker. A checker that
+# KAMOTSU builds the package and checks its obligations. Without it the
+# self-hosted driver builds it on a POSIX system and checks nothing.
+# MAKOTO_<PACKAGE> selects a prebuilt checker. A checker that
 # fails or prints nothing leaves no answer.
 set -eu
 win=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)

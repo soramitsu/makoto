@@ -3,8 +3,8 @@
 #   build.sh COMPILER NEW_DIRECTORY [PART ...]
 # NEW_DIRECTORY gets bin/kamotsu, bin/makotoc and libexec/makoto. A PART is
 # kamotsu, makotoc, proof-stage, core-emit-c, core-emit-metal, core-run,
-# core-tests, makoto-lint or compat-stage. Without one all are built, JOBS of
-# them at once (default 2). An existing program is an error, so a part can be
+# core-tests, makoto-lint, compat-stage or learn-minimize. Without one all are
+# built, JOBS of them at once (default 2). An existing program is an error, so a part can be
 # added to a directory that has the others. kamotsu starts only the programs that it was
 # built with, so it comes last and has to be built again after a change of
 # another part.
@@ -18,7 +18,7 @@ absolute() { case $1 in /*) echo "$1" ;; [A-Za-z]:[/\\]*) cygpath -u -- "$1" ;; 
 compiler=$(absolute "$1")
 out=$(absolute "$2")
 shift 2
-[ "$#" -gt 0 ] || set -- proof-stage core-emit-c core-emit-metal core-run core-tests makoto-lint compat-stage makotoc kamotsu
+[ "$#" -gt 0 ] || set -- proof-stage core-emit-c core-emit-metal core-run core-tests makoto-lint compat-stage learn-minimize makotoc kamotsu
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd -P)
 cd "$root"
 bin=$out/bin
@@ -39,6 +39,7 @@ part() {
         core-tests) sh toolchain/harness/build.sh "$compiler" "$stages/core-tests$exe" ;;
         makoto-lint) sh toolchain/lint/build.sh "$compiler" "$stages/makoto-lint$exe" ;;
         compat-stage) sh toolchain/driver/dr_compat_build.sh "$compiler" "$stages/compat-stage$exe" ;;
+        learn-minimize) sh toolchain/learn/minimize_command/build.sh "$compiler" "$stages/learn-minimize$exe" ;;
         *) echo "build.sh: unknown part $1" >&2; exit 2 ;;
     esac
 }

@@ -1748,9 +1748,15 @@ actix-web, tokio, reqwest and serde code, with Kasumi as the only state store.
   of `toolchain/nativeproof` are compared with the independent typed reader and encoder
   on 1,405 accepted and refused byte strings, 198 encodings and 1,393 decoder inputs over
   51 selectors, and the string writer on all 1,112,064 Unicode scalars. Cases are weaker
-  than a theorem. The same theorem for the Makoto writer, over a model lifted from its
-  source, is required and stays an open item until it is proved. A wrong writer cannot
-  make a false goal pass, because the verifier decodes the bytes and replays them.
+  than a theorem, so the same theorem was required for the Makoto writer and is proved:
+  over a model lifted from the source of `np_cert` and its helpers, the output for every
+  typed certificate is the canonical byte sequence. A second theorem shows that every
+  record the decoder accepts is the record of a typed certificate. Both assume that
+  reservations of memory succeed and that lengths stay below 2^64, and the second one that
+  `cert_json::parse` returns valid UTF-8 strings and distinct keys, which is tested and not
+  proved. No theorem says that every canonical text is accepted. All 31 changed copies of
+  writer and decoder are refused or lose the proof. A wrong writer cannot make a false goal
+  pass, because the verifier decodes the bytes and replays them.
 
 ## Release verification
 

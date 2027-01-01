@@ -507,7 +507,7 @@ package_core() {
     fi
     # The capabilities that the source uses.
     granted=
-    for capability in alloc thread; do
+    for capability in alloc net thread; do
         if grep -Eq "uses ([a-z]+, )*$capability" "$tmp/package/src/main.mkt"; then
             [ -n "$granted" ] || echo '[capabilities]' >> "$tmp/package/Kamotsu.toml"
             granted=1
@@ -524,13 +524,16 @@ package_core() {
 # each program the rule set, the number of obligations, the digest of the lines
 # "ID GOAL-DIGEST" of the reference, and the obligations that the reference leaves open.
 #
+# With "admission:NAME" in place of those obligations, the reference admits no goal of the
+# program, because it does not admit the recursive definition NAME.
+#
 # The goals of every program have to be those of the reference. All of the evidence of
 # NAME is accepted. Evidence of NAME with the bindings of NAME.vK has to be refused for each
 # obligation that the reference leaves open.
 part_changed() {
     set -f
     front_end
-    true=0 false=0 altered=0
+    true=0 false=0 altered=0 withheld=0
     other="does not match the regenerated profile, base or obligation"
     while read -r name rules count list open; do
         base=${name%.v*}
@@ -538,11 +541,17 @@ part_changed() {
         "$bin/native-proof" --rules="$rules" --expected "$audited" "$src/$base.txt" "$tmp/core" > "$tmp/bindings" || fail "$name has no goals"
         sed 's/.*"goal":"\([^"]*\)","id":"\([^"]*\)".*/\2 \1/' "$tmp/bindings" > "$tmp/goals"
         [ "$(grep -c . "$tmp/goals" || :)" = "$count" ] && [ "$(shasum -a 256 "$tmp/goals" | cut -d ' ' -f 1)" = "$list" ] || fail "$name: the goals differ"
+        case "$open" in admission:*)
+            if "$bin/native-proof" --rules="$rules" --list "$audited" "$src/$name.txt" "$tmp/core" > "$tmp/out" 2>&1; then fail "$name: a program with ${open#admission:} is accepted"; fi
+            grep -qF "cannot admit the recursive specification definition \`${open#admission:}\`: unsupported recursive measure" "$tmp/out" && ! grep -q '^accepted ' "$tmp/out" || { cat "$tmp/out" >&2; fail "$name: another reason"; }
+            withheld=$((withheld+1))
+            continue ;;
+        esac
         if [ "$name" = "$base" ]; then
             true=$((true+1))
             set -- $open
-            "$bin/native-proof" --rules="$rules" --list "$audited" "$src/$name.txt" "$tmp/core" > "$tmp/out" 2>/dev/null || [ "$#" -gt 0 ] || { grep '^refused' "$tmp/out" >&2; fail "$name is refused"; }
-            [ "$(grep -c '^accepted ' "$tmp/out" || :)" = "$((count-$#))" ] || { grep '^refused' "$tmp/out" >&2; fail "$name: evidence of the reference is refused"; }
+            "$bin/native-proof" --rules="$rules" --list "$audited" "$src/$name.txt" "$tmp/core" > "$tmp/out" 2> "$tmp/err" || [ "$#" -gt 0 ] || { grep '^refused' "$tmp/out" >&2 || cat "$tmp/err" >&2; fail "$name is refused"; }
+            [ "$(grep -c '^accepted ' "$tmp/out" || :)" = "$((count-$#))" ] || { grep '^refused' "$tmp/out" >&2 || cat "$tmp/err" >&2; fail "$name: evidence of the reference is refused"; }
             changed_evidence
             continue
         fi
@@ -561,7 +570,7 @@ part_changed() {
         done
     done < "$src/goals.txt"
     set +f
-    echo "nativeproof: $true programs are accepted, and $false obligations of changed programs and $altered changed proofs are refused"
+    echo "nativeproof: $true programs are accepted, $withheld have a definition that is not admitted, and $false obligations of changed programs and $altered changed proofs are refused"
 }
 
 # Prepared evidence of $src/$name.txt with another profile, without its mark, with a branch

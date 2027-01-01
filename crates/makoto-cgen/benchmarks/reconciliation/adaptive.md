@@ -15,7 +15,7 @@ privacy. The other columns and the outcome never depend on the sample
 for validity.
 
 The old compiler gave up on the whole loop when the refusal branch
-called a helper. The [range analysis](../../src/range_checks.rs)
+called a helper. The [range analysis](../../../../toolchain/cgen/cg_cursor.mkt)
 now splits both arms at every call. It drops temporary index facts and
 requires that the call cannot change the cursor. The guarded loop reads
 eight columns directly. Its fallback retains all eight per-row checks.

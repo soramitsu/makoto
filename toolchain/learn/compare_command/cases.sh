@@ -52,6 +52,10 @@ while read -r at name mode a b verdict rest; do
     if [ "$rc" != 0 ]; then wrong "not proved: $(cat "$tmp/err")"; continue; fi
     found=yes
     for field in $rest; do
+        case $field in '!'*|*'>='*|most:*|bits:*|bit:*|inputs:*)
+            if ! awk -v want="$field" -f "$here/facts.awk" "$tmp/out"; then found=no; wrong "expected $field in $(cat "$tmp/out")"; fi
+            continue ;;
+        esac
         key=${field%%=*} value=${field#*=}
         case $value in [0-9[]*) ;; *) value=\"$value\" ;; esac
         case $(cat "$tmp/out") in *"\"$key\":$value,"*|*"\"$key\":$value}"*) ;; *) found=no; wrong "expected $field in $(cat "$tmp/out")" ;; esac

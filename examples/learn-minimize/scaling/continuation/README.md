@@ -55,7 +55,7 @@ problem once, excluding timing repeats.
 ## Where the previous search lost time
 
 These are observed patterns on the 24 traces. The
-[implementation](../../../../crates/makoto-learn/src/minimize/block.rs)
+[implementation](../../../../toolchain/learn/early.mkt)
 uses only movable dimensions and feedback already measured. It takes
 no extra objective readings and has no function or instance identifiers.
 The [algorithm description](../../../../docs/learn-minimize.md#how-the-search-works)
@@ -132,12 +132,13 @@ on difficult cases.
 
 ## Short runs
 
-The [optimizer](../../../../crates/makoto-learn/src/minimize.rs) reuses
-the movable axis list for shuffling and reserves at most 256 initial
-entries for the search history and visited index. It forms the 16
-visited keys together with wrapping integer arithmetic, reuses squared
-column contrasts and avoids wide float conversions when the result
-fits in one machine word. Full-width inputs retain the wider path.
+The optimizer timed here reused the movable axis list for shuffling
+and reserved at most 256 initial entries for the history and visited
+index. It formed 16 keys together with wrapping integer arithmetic,
+reused squared column contrasts and avoided wide float conversions for
+single-word values. The [Makoto optimizer](../../../../toolchain/learn/minimize.mkt)
+uses a [flat history](../../../../toolchain/learn/history.mkt). The times
+below describe the archived implementation.
 
 ### End-to-end time for 128 calls
 
@@ -247,6 +248,9 @@ old=wide
 ./study.sh continuation --replay "$old"
 ```
 
+The archived change[^source-continuation-previous] records the differences between the
+two versions identified below.
+
 | SHA-256 | Previous | Current |
 | --- | --- | --- |
 | minimize.rs | `948408e376c24f7ef8ce6241ef69fb45c4709a1e966bc0609ea4abf394302def` | `1fc66f31810c51936a649c1a13fe37b7c4c403713c8b06b3e0754cc698b923cf` |
@@ -280,3 +284,5 @@ do
 done
 ./study.sh continuation "$work" --replay "$old"
 ```
+
+[^source-continuation-previous]: `git show 955093ddf:examples/learn-minimize/scaling/continuation/previous.patch`

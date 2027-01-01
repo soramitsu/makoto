@@ -1,7 +1,8 @@
 #!/bin/sh
 # Build the tools that check.sh uses.
 #   build.sh COMPILER NEW_DIRECTORY
-# The directory gets `cases`, and `tests` with the tests of the modules here.
+# The directory gets `cases`, `tests` with the tests of the modules here, and
+# `judge` for the group `verdicts`.
 set -eu
 if [ "$#" != 2 ]; then echo "usage: build.sh COMPILER NEW_DIRECTORY" >&2; exit 2; fi
 root=$(CDPATH='' cd "$(dirname "$0")/../../.." && pwd -P)
@@ -38,4 +39,18 @@ add syntax syn_ ast codes unicode lex check parse format
 add learn/refine_command lref_ text rules payload plain paths pairs shared slots guards schedules neighbors search repairs harness measure fit
 # The names have no spaces.
 # shellcheck disable=SC2086
-exec sh toolchain/build-tool.sh "$compiler" toolchain/learn/refine_command/lref_cases.mkt "$out/cases" --tests "$out/tests" --host --std "$standard" -- $modules
+sh toolchain/build-tool.sh "$compiler" toolchain/learn/refine_command/lref_cases.mkt "$out/cases" --tests "$out/tests" --host --std "$standard" -- $modules
+# The comparison of piece compare_command, for the verdicts.
+modules=
+add core '' wire declarations specs execution
+add image '' image core_ids core_types
+add base '' diag
+add certify cert_ text value number json
+add learn/evaluate_command leval_ pure
+add learn/minimize_command lmin_ json
+add prove pv_ pretty
+add learn/benchmark_command lbench_ json
+add learn/equivalence '' bdd word
+add learn/compare_command lcmp_ model code control loops reserve fusion words align sym order contract path induct predicate witness symbolic prove
+# shellcheck disable=SC2086
+exec sh toolchain/build-tool.sh "$compiler" toolchain/learn/refine_command/lref_judge.mkt "$out/judge" --host --std "$standard" -- $modules

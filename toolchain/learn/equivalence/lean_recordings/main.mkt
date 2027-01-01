@@ -1,0 +1,150 @@
+// Compare the raw Lean text produced by Learn, before a proof is attempted.
+// The archive supplies the original Core and chooses plain or history form.
+// No program or alignment becomes trusted by matching the recorded digest.
+use cert_text::List;
+use cert_text::put;
+use cert_text::word;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+
+// lcmp_lean::document puts the types and constants before the functions.
+// Keep their original bytes, function order and helper indices.
+fn document(input: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let types = field(&input,0,b"types");
+    let constants = field(&input,0,b"consts");
+    let functions = field(&input,0,b"fns");
+    if types >= input.len() || functions >= input.len() { return None; }
+    let mut d = cert_text::copy(b"{\"types\":");
+    put(&mut d,&input[types..std::json::end(&input,types)]);
+    if constants < input.len() {
+        put(&mut d,b",\"consts\":");
+        put(&mut d,&input[constants..std::json::end(&input,constants)]);
+    }
+    put(&mut d,b",\"fns\":");
+    put(&mut d,&input[functions..std::json::end(&input,functions)]);
+    put(&mut d,b"}");
+    Some(d)
+}
+
+// Read the large function table once per recording.
+fn index(d: &[u8], names: &mut List, positions: &mut Vec<usize>) -> Option<()> uses alloc {
+    let table = field(&d,0,b"fns");
+    if table >= d.len() || d[table] != 91 { return None; }
+    let mut i = table+1;
+    while i < d.len() && d[i] != 93 decreases d.len()-i {
+        let row = std::json::element(&d,i)?;
+        let name = field(&d,i,b"name");
+        let owner = std::json_value::string(&d,field(&d,name,b"module"))?;
+        let local = std::json_value::string(&d,field(&d,name,b"name"))?;
+        let full = cert_text::fill(b"{}::{}",&owner,&local,b"");
+        cert_text::push(&mut names,&full);
+        cert_text::cell(&mut positions,i);
+        i = row.next;
+    }
+    Some(())
+}
+
+fn lookup(names: &List, positions: &[usize], name: &[u8]) -> Option<usize> {
+    for i in 0usize..positions.len() {
+        if cert_text::compare_entry(&names,i,&name) == 0 { return Some(positions[i]); }
+    }
+    None
+}
+
+// Each line has FORM LEFT RIGHT followed by the digest or a refusal.
+// Missing functions and malformed rows fail even for an expected refusal.
+fn replay(d: &[u8], names: &List, positions: &[usize], lines: &[u8]) -> Option<u8> uses alloc,io {
+    let mut start = 0usize;
+    let mut wrong = 0u64;
+    let mut plain = 0u64;
+    let mut history = 0u64;
+    let mut refused = 0u64;
+    while start < lines.len() decreases lines.len()-start {
+        let end = std::bytes::find(&lines,b"\n",start);
+        let row = cert_text::copy(&lines[start..end]);
+        let form = word(&row,0);
+        let traced = equal(&form,b"history");
+        if !traced && !equal(&form,b"text") { return None; }
+        let left = word(&row,1);
+        let right = word(&row,2);
+        let offset = form.len()+left.len()+right.len()+3;
+        if offset >= row.len() { return None; }
+        let expected = cert_text::copy(&row[offset..row.len()]);
+        let first = cert_text::fill(b"cases::{}",&left,b"",b"");
+        let second = cert_text::fill(b"cases::{}",&right,b"",b"");
+        let a = lookup(&names,&positions,&first)?;
+        let b = lookup(&names,&positions,&second)?;
+        let mut matched = false;
+        let made = lcmp_lean_module::module(&d,a,b,traced);
+        match made {
+            Some(m) => {
+                let digest = std::sha256::hex(&m.text);
+                matched = equal(&digest,&expected);
+                if matched {
+                    if traced { history += 1; } else { plain += 1; }
+                } else { print_bytes(b"generated "); print_bytes(&digest); }
+            },
+            None => {
+                matched = traced && equal(&expected,b"unsupported loop alignment, incompatible layouts, or exhausted translation budget");
+                if matched { refused += 1; } else { print_bytes(b"no text"); }
+            },
+        }
+        if !matched {
+            print_bytes(b" for "); print_bytes(&row); println();
+            wrong += 1;
+        }
+        start = end;
+        if start < lines.len() { start += 1; }
+    }
+    print_uint(plain); print_bytes(b" plain, "); print_uint(history); print_bytes(b" history, ");
+    print_uint(refused); print_bytes(b" refused, "); print_uint(wrong); print_bytes(b" different\n");
+    if wrong > 0 || plain+history+refused == 0 { return Some(1); }
+    Some(0)
+}
+
+fn run() -> Option<u8> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let input = read_argument(2,268435456)?;
+    let d = document(&input)?;
+    let mut names = cert_text::list();
+    let mut positions: Vec<usize> = vec_new();
+    index(&d,&mut names,&mut positions)?;
+    if equal(&mode,b"replay") {
+        let lines = read_argument(3,1048576)?;
+        return replay(&d,&names,&positions,&lines);
+    }
+    let left = path_argument(3)?;
+    let right = path_argument(4)?;
+    let a = lookup(&names,&positions,&left)?;
+    let b = lookup(&names,&positions,&right)?;
+    let traced = equal(&mode,b"history") || equal(&mode,b"history-plan");
+    let plan = equal(&mode,b"plan") || equal(&mode,b"history-plan");
+    if !traced && !plan && !equal(&mode,b"text") { return None; }
+    let made = lcmp_lean_module::module(&d,a,b,traced);
+    match made {
+        Some(m) => {
+            if plan {
+                let mut report = cert_value::new();
+                let id = lcmp_lean_module::alignment(&m,&mut report);
+                let text = lbench_json::text(&report,id);
+                print_uint((m.plan.len()/lcmp_lean_hint::ROW) as u64);
+                print_bytes(b" "); print_bytes(&text); println();
+            } else { print_bytes(&m.text); }
+            Some(0)
+        },
+        None => {
+            if traced { eprint_bytes(b"unsupported loop alignment, incompatible layouts, or exhausted translation budget\n"); }
+            else { eprint_bytes(b"there is no text without a history\n"); }
+            Some(1)
+        },
+    }
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(code) => code,
+        None => { eprint_bytes(b"invalid Core, pair or recording\n"); 2 },
+    }
+}

@@ -240,9 +240,9 @@ were still timed in every process.
 Additional 640D, 256-call replays with [varying](vary-normal-1.csv.gz),
 [colliding](cold-normal-1.csv.gz) and [two](pressure-normal-1.csv.gz)
 [larger](overflow-normal-1.csv.gz) dimension sets gave ratios of
-1.0027, 0.9962, 1.0267 and 1.0039. With the [new search rules
-alone](policy.patch) as baseline, the ratio was 0.9979. An earlier
-[version with just the axis change and those rules](axes.patch)
+1.0027, 0.9962, 1.0267 and 1.0039. With the new search rules
+alone[^source-ridge6-policy] as baseline, the ratio was 0.9979. An earlier
+version with just the axis change and those rules[^source-ridge6-axes]
 took 1.64% longer than the previous solver. Against the older
 [horizon5 reference](../horizon5/README.md) the final ratio was
 0.9892. These small effects are sensitive to compilation and order.
@@ -324,7 +324,7 @@ return-time caps ran concurrently. They used Python 3.12.16 and Rust
 1.95.0 on a shared Apple M2 Ultra. Absolute timings vary with host
 load, execution order and how the code is compiled.
 
-The [reverse patch](previous.patch) and hashes below identify the
+The reverse patch[^source-ridge6-previous] and hashes below identify the
 original Rust sources. Makoto reruns produce new timings.
 
 | Archived Rust source | SHA-256 |
@@ -333,3 +333,9 @@ original Rust sources. Makoto reruns produce new timings.
 | Updated `minimize.rs` | `2c512168253487a3ceae30206e1c301daced076b1cc218ab27765de7cf4c5247` |
 | Previous `minimize/block.rs` | `1f5e1aac2b13a8d1abc52c28171324e4b977dfe2796719e1ca0bd8f1aeae3a15` |
 | Updated `minimize/block.rs` | `f988c91bc39705ada0d3b723c0f812b6c3456d07e781891d739d7f90c588622c` |
+
+[^source-ridge6-policy]: `git show 955093ddf:examples/learn-minimize/scaling/ridge6/policy.patch`
+
+[^source-ridge6-axes]: `git show 955093ddf:examples/learn-minimize/scaling/ridge6/axes.patch`
+
+[^source-ridge6-previous]: `git show 955093ddf:examples/learn-minimize/scaling/ridge6/previous.patch`
