@@ -9,7 +9,22 @@
 . "$here/lib.sh"
 lean=toolchains/leanprover--lean4---v4.30.0
 [ -x "$elan/$lean/bin/lean" ] || skip 'because the pinned Lean 4.30.0 is not installed'
-verifier=$(dirname "$(dirname "$tool")")/share/makoto/formal/saniwa
+prefix=$(dirname "$(dirname "$tool")")
+verifier=$prefix/share/makoto/formal/saniwa
+if [ -d "$verifier" ] && [ -z "${RECEIPTS:-}" ]; then
+    # issued_none compares the entire receipt directory. Give each part
+    # its own verifier so concurrent checks cannot issue receipts here.
+    private=${log%/*}/installed
+    mkdir -p "$private/bin" "$private/libexec"
+    cp "$tool" "$makotoc" "$private/bin/"
+    cp -R "$prefix/libexec/makoto" "$private/libexec/"
+    (cd "$prefix" && find share/makoto/formal/saniwa -name .lake -prune -o -print |
+        cpio -pdm --quiet "$private")
+    tool=$private/bin/${tool##*/}
+    makotoc=$private/bin/${makotoc##*/}
+    verifier=$private/share/makoto/formal/saniwa
+    must test -f "$verifier/lakefile.toml"
+fi
 [ -d "$verifier" ] || verifier=$root/formal/saniwa
 receipts=${RECEIPTS:-$verifier/.lake/base-receipts}
 installed=$(CDPATH='' cd "$elan/$lean" && pwd -P)
@@ -21,6 +36,12 @@ must test ! -L "elan/$lean"
 must test "$(CDPATH='' cd "elan/$lean/lib" && pwd -P)" = "$(pwd -P)/elan/$lean/lib"
 added=$work/elan/$lean/lib/added-after-approval
 export ELAN_HOME="$work/elan" KAMOTSU_EVIDENCE_CACHE=off KAMOTSU_JOBS=2
+# Several checks expect the same exit status. Keep the step and diagnostics
+# in the job log if any of them fails before the transcript is compared.
+trap 'if [ "$?" != 0 ] && [ -f said ]; then
+    tail -n 1 "$log/index" >&2
+    cat said errors >&2
+fi' EXIT
 # A function that only Lean proves, with a name that no earlier run has used,
 # so that no receipt of an earlier run names a base of this one.
 counter=count_$$_$(date +%s)
