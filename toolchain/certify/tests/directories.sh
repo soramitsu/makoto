@@ -5,6 +5,7 @@
 # at revision ffcb95ce7.
 set -eu
 program=$1
+reader=$program
 tmp=$2
 mkdir "$tmp"
 cd "$tmp"
@@ -38,7 +39,7 @@ package() {
 answer() {
     cat > want
     n=$((n+1))
-    if "$program" "$@" > out 2> err; then bad=; else bad=1; fi
+    if "$reader" "$@" > out 2> err; then bad=; else bad=1; fi
     sed '/^Makoto runtime check failed$/d;/^$/d' err > diagnostics
     if [ -s diagnostics ]; then
         [ -n "$bad" ] || { echo "directories.sh: case $n reports and succeeds" >&2; exit 1; }
@@ -169,20 +170,49 @@ else
 error[O0401]: cannot open the package root: Not a directory (os error 20)
 X
 fi
+# An elevated Git Bash enables backup and restore privileges. The Windows
+# host opens directories with backup semantics, so those privileges can
+# defeat a read denial. Drop them in a disposable launcher only. The two
+# commands have fixed, space-free arguments and inherit the original streams.
+ordinary_reader() {
+    OFUDA_READER=$native_reader OFUDA_ARGUMENTS="$*" powershell.exe -NoProfile -NonInteractive -Command '
+        $ErrorActionPreference = "Stop"
+        Add-Type -Namespace Ofuda -Name Launcher -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("advapi32.dll")]
+public static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, IntPtr state,
+    int size, IntPtr previous, IntPtr returned);
+"@
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent(
+            [Security.Principal.TokenAccessLevels]"Query, AdjustPrivileges")
+        $nullPtr = [IntPtr]::Zero
+        if (-not [Ofuda.Launcher]::AdjustTokenPrivileges($identity.Token, $true, $nullPtr, 0, $nullPtr, $nullPtr)) {
+            throw "Cannot disable launcher privileges"
+        }
+        $start = [Diagnostics.ProcessStartInfo]::new($env:OFUDA_READER, $env:OFUDA_ARGUMENTS)
+        $start.UseShellExecute = $false
+        $child = [Diagnostics.Process]::Start($start)
+        $child.WaitForExit()
+        exit $child.ExitCode
+    '
+}
 # The Windows host ignores the read bits. Deny only reading data or listing
 # entries on each test object, leaving access to its attributes intact.
 deny_read() {
     if [ -n "$windows" ]; then
-        MSYS2_ARG_CONV_EXCL='*' icacls.exe "$(cygpath -w -- "$1")" /deny '*S-1-1-0:(RD)' > /dev/null
+        MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' icacls.exe "$(cygpath -aw -- "$1")" /deny '*S-1-1-0:(RD)' > /dev/null
     else chmod 000 "$1"; fi
 }
 restore_read() {
     if [ -n "$windows" ]; then
-        MSYS2_ARG_CONV_EXCL='*' icacls.exe "$(cygpath -w -- "$1")" /remove:d '*S-1-1-0' > /dev/null
+        MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' icacls.exe "$(cygpath -aw -- "$1")" /remove:d '*S-1-1-0' > /dev/null
     else chmod "$2" "$1"; fi
 }
 # Root can read a file whose mode forbids it.
 if [ -n "$windows" ] || [ "$(id -u)" -ne 0 ]; then
+    if [ -n "$windows" ]; then
+        native_reader=$(cygpath -aw -- "$program")
+        reader=ordinary_reader
+    fi
     deny_read p/src/codec.mkt
     deny_read p/proofs/codec
     answer sources p <<'X'
@@ -191,12 +221,14 @@ error[O0401]: cannot read `src/codec.mkt`: Permission denied (os error 13)
 X
     restore_read p/src/codec.mkt 644
     restore_read p/proofs/codec 755
+    echo "$listing" | answer sources p
     mkdir p/evidence
     deny_read p/evidence
     answer evidence p/evidence <<'X'
 error[O0801]: cannot list the evidence bundle: Permission denied (os error 13)
 X
     restore_read p/evidence 755
+    reader=$program
 fi
 
 # The same length with other bytes is another tree.

@@ -19,7 +19,12 @@ fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/certify-check.XXXXXXXX")
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
-finish() { chmod -R u+rwx "$tmp"; rm -rf "$tmp"; }
+windows=
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
+finish() {
+    if [ -z "$windows" ]; then chmod -R u+rwx "$tmp"; fi
+    rm -rf "$tmp" || { echo "certify: cannot remove $tmp" >&2; exit 1; }
+}
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
 std="bytes byte_index decimal hex unicode json json_string utf8 fs path directory file_buffer little_endian byte_writer
@@ -75,6 +80,7 @@ stored() {
 
 files() {
     program=$tmp/ofuda
+    if [ -n "$windows" ]; then program=$tmp/ofuda.exe; fi
     # shellcheck disable=SC2086
     sh toolchain/build-tool.sh "$compiler" "$here/main.mkt" "$program" --std "$std" --host -- $modules
     sh "$here/tests/directories.sh" "$program" "$tmp/directories"

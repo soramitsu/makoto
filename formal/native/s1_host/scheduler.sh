@@ -68,11 +68,11 @@ scheduler_levels() {
     done
 }
 scheduler_replay() {
-    roots=$(host text "$job/plan" root)
+    host text "$job/plan" root >"$job/scheduler-roots"
     plan_names probes >"$job/probes"
     while IFS= read -r name; do cp "$here/$name.lean" "$job/$name.lean"; done <"$job/probes"
     plan_names modules >"$job/pending"
-    calls sources "$roots" "$job/known" "$here" >"$job/sources"
+    calls sources-file "$job/scheduler-roots" "$job/known" "$here" >"$job/sources"
     calls audit "$task" >"$job/check.lean"
     replay "$@"
     if [ "$task" = task-levels ]; then
@@ -82,7 +82,9 @@ scheduler_replay() {
     else
         scheduler_probes "$tree/echo.json"
     fi
-    calls sources "$roots" "$job/known" "$here" >"$job/rechecked"
+    host text "$job/plan" root >"$job/recheck-roots"
+    cmp "$job/scheduler-roots" "$job/recheck-roots"
+    calls sources-file "$job/recheck-roots" "$job/known" "$here" >"$job/rechecked"
     cmp "$job/sources" "$job/rechecked"
 }
 task_owners() {

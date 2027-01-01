@@ -16,6 +16,10 @@ in each selected module, including helpers.
 
 * The host plans walk transitive imports in preorder. A changed Core, an
   absent dependency or a detached module stops the job.
+  Use `sources-file ROOTS BASIS DIRECTORY` for generated lists of roots.
+  It reads up to 1 MiB of whitespace-separated names from a file. The
+  short form `sources NAMES BASIS DIRECTORY` takes the names as one
+  argument. Both use the same import traversal and refusal checks.
 * The Echo plans extend a checked base with local imports in stack order.
   Generated sources take precedence over similarly named files.
 * The three reservation jobs can reuse the finite allocator proof. The

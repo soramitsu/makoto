@@ -39,6 +39,54 @@ for file in "$here/EchoRowSyntax.lean" "$after/release/json.lean-observation" "$
     scheduler_inputs "$after"
 done
 
+# Changing a repeated root can leave the resolved sources identical.
+# Check both the ordered root list and the resolved bytes after probes.
+(
+    task=echo-dispatch
+    job=$PWD/imports
+    mkdir "$job"
+    : >"$job/known"
+    host() {
+        test "$1" = text
+        test "$3" = root
+        cat "$2"
+    }
+    plan_names() { :; }
+    calls() {
+        case "$1" in
+            sources-file)
+                test "$#" = 4
+                test -s "$2"
+                test "$3" = "$job/known"
+                cat "$4/Local.lean" ;;
+            audit) echo checked ;;
+            *) return 1 ;;
+        esac
+    }
+    replay() {
+        cmp "$job/plan" "$job/scheduler-roots"
+        cmp "$job/sources" "$here/Local.lean"
+    }
+    scheduler_probes() {
+        case "$edit" in
+            plan) echo Local >>"$job/plan" ;;
+            roots) echo Local >>"$job/scheduler-roots" ;;
+            source) echo changed >>"$here/Local.lean" ;;
+        esac
+    }
+    for edit in unchanged plan roots source; do
+        awk 'BEGIN {for (i=0;i<1024;i++) print "Local"}' >"$job/plan"
+        echo original >"$here/Local.lean"
+        if [ "$edit" = unchanged ]; then
+            scheduler_replay
+            cmp "$job/plan" "$job/recheck-roots"
+            cmp "$job/sources" "$job/rechecked"
+        else
+            reject scheduler_replay
+        fi
+    done
+)
+
 # A clock proof may need a composition import absent from dispatch.
 # Both trees must agree on any source they share.
 (

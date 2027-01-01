@@ -1,4 +1,4 @@
-import HostHeapAcyclicPackage
+import HostHeapAcyclicNamed
 import HeapRecords
 
 /-! The caller takes an exclusive slice of arbitrary length. Two loans
@@ -112,6 +112,10 @@ def main : IO Unit := do
   let some cap := cost p 36 (f.body.getD []) | failAt "cost"
   let some child := cost p 36 (g.body.getD []) | failAt "child cost"
   unless cap == 27 && child == 10 do failAt "decoded cost"
+  let row := Full.Value.node .array [number 7 .I64, number 8 .I64]
+  let args := [row,number 0 .Usize,number 1 .Usize,number 5 .Usize]
+  let some (_,_,named) := verifyNamed bs 3 args ids 5 36 | failAt "slice promise"
+  unless named == cap && f.ensures.length == 1 do failAt "named promise cost"
   if (cost p 36 (h.body.getD [])).isSome || (cost p 2 (f.body.getD [])).isSome ||
       (Across.measure p f 36).isSome then failAt "unsupported old rule or bound"
   for (w,i,j) in [(0,0,0),(1,0,0),(2,0,1),(2,1,0),(4,2,2),(4,0,high),(4,high,1),(5,4,1)] do
@@ -120,6 +124,8 @@ def main : IO Unit := do
         for b in [true,false] do run p cap w i j n a b
   let spin : HostBox.Request obs := ⟨5,[Full.bit false],⟨64,1⟩,64,fun _ => true,0,
     (fun _ a => Host.fallback obs a.call a.initial),Effects.World.finite [],Calls.noInput⟩
+  unless Nested.Residue.inputs p h spin.args do failAt "loop argument"
+  if (verifyNamed bs 5 spin.args ids 5 36).isSome then failAt "unbounded named loop"
   let .success done := HostReserve.enter p spin | failAt "empty loop"
   unless done.value == Full.unit do failAt "loop result"
   for fuel in [0,1,2,7,64] do
@@ -129,6 +135,9 @@ def main : IO Unit := do
     let bad ← bytes ops edit
     let some changed := Raw.decodeAll bad | failAt s!"edited Core {edit}"
     if edit >= 8 && !Nested.Apart.check changed ids 5 36 then failAt s!"ordinary scan {edit}"
+    if (edit == 4 || edit == 5) && (verifyNamed bad 3 args ids 5 36).isSome then
+      failAt s!"named promise edit {edit}"
+    if edit == 11 && (verifyNamed bad 5 spin.args ids 5 36).isSome then failAt "recursive named cost"
     if (verify bad ids 5 36).isSome then failAt s!"edit {edit}"
   for bad in [bs.dropLast,bs ++ [10]] do
     if (verify bad ids 5 36).isSome then failAt "byte edit"
@@ -136,3 +145,4 @@ def main : IO Unit := do
       (verify bs ids 5 2).isSome then failAt "incomplete scan"
   IO.println s!"Allocation package, control costs {cap} and {child}. 65 executions and 197 limits."
   IO.println "Rejected 11 decoded edits, 2 byte edits and 3 incomplete scans."
+  IO.println "Named slice promise at cost 27. Rejected 2 changed claims, a loop and recursion."

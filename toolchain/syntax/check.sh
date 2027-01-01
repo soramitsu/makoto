@@ -17,13 +17,17 @@ case "$compiler" in /*) ;; *) compiler=$PWD/$compiler ;; esac
 cd "$root"
 OPTIMIZE=${OPTIMIZE:--O0}
 export OPTIMIZE
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/syntax-check.XXXXXXXX")
-trap 'chmod -R u+w "$tmp"; rm -rf "$tmp"' EXIT
-trap 'exit 1' HUP INT TERM
 # Whether the shell is that of Git for Windows, where chmod changes nothing.
 windows=
 case $(uname -s) in MINGW*|MSYS*|CYGWIN*) windows=1 ;; esac
 fail() { echo "check.sh: $*" >&2; exit 1; }
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/syntax-check.XXXXXXXX")
+finish() {
+    if [ -z "$windows" ]; then chmod -R u+w "$tmp"; fi
+    rm -rf "$tmp" || fail "cannot remove $tmp"
+}
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
 build() { sh toolchain/build-tool.sh "$compiler" "$@"; }
 
 modules='toolchain/base/diag toolchain/syntax/syn_ast toolchain/syntax/syn_codes

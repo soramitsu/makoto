@@ -45286,7 +45286,11 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   checked 288 executions and 6,840 limits over four allocation choices,
   rejecting 17 decoded edits, six byte edits, nine bad inputs and
   six incomplete scans. The comparison must guard the actual index
-  slots at the call.
+  slots at the call. The [entry check](../formal/lean/audit/S1/HostHeapAcyclicNamed.lean)
+  reran all 288 executions at cost 21 and checked the remaining stock
+  and owner permutation. It refused six bad backing labels and three
+  false promises. It uses the concrete argument trees. The package
+  signature rule still excludes incoming vectors.
 * Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataArithmeticOptionProbe.lean" /tmp/windows-pair/inputs`.
   The [option rule](../formal/lean/audit/S1/DataArithmeticOptionMethod.lean)
   proved 11 of the previous 109 open public positions and rejected
@@ -45296,8 +45300,10 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   The [allocation cost proof](../formal/lean/audit/S1/HostHeapAcyclicPackage.lean)
   covered 65 executions and 197 limits, including simultaneous loans
   and a separate potentially divergent body. Eleven decoded changes,
-  two byte edits and three incomplete scans failed. The cost rule
-  leaves cyclic paths and incoming vector storage open.
+  two byte edits and three incomplete scans failed. The named entry
+  rule checked a slice length promise at cost 27. It rejected two
+  changed claims, a loop and recursion. Cyclic paths still need a
+  separate termination argument.
 * Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataArithmeticPremiseProbe.lean" /tmp/windows-pair/inputs`
   and repeat with `DataArithmeticPremiseFrontierProbe.lean`. The
   [arithmetic rules](../formal/lean/audit/S1/DataArithmeticPremiseMethod.lean)
@@ -45344,8 +45350,150 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 47,783 declarations and 8,728 named conclusions
-in 3,044 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The `task-levels` audit adds 80 distinct conclusions while retaining
+the previous 8,728 entries in order.
+[The driver replacement theorem](../formal/lean/audit/S1/HostTypedMixedReplacement.lean)
+uses the original Core and the checked pair of releases. It reduces the
+choice of a service driver to fault exclusion and progress after each
+reachable handoff. A driver that faults on its first request fails this
+test whenever a handoff is reachable. [The local proof](../formal/lean/audit/S1/HostTypedMixedRestriction.lean)
+permits fewer transitions if an enabled move remains at each reachable
+running pool. It does not establish fairness or a refinement of the
+native Windows scheduler.
+
+[Terminal selections](../formal/lean/audit/S1/HostTypedMixedMaximal.lean)
+give the same criterion for the service. This also proves the typed
+entry result for a paired release with a different funded policy for
+each request. A running service can continue indefinitely.
+
+[The registry proof](../formal/lean/audit/S1/WindowsWorkerTable.lean)
+projects an interleaving of worker operations onto one spawned identity.
+An allocation failure leaves the counter unchanged. A thread creation
+failure consumes an identity and leaves a hole. Neither changes an
+older worker. For every successfully launched worker that is later removed,
+the [history proof](../formal/lean/audit/S1/WindowsWorkerHistory.lean)
+counts one finish and one consumption of its handle. It accounts for
+the exact value a join must copy, even if the worker finished first.
+The [step proof](../formal/lean/audit/S1/WindowsWorkerSlot.lean) also
+checks that a second reservation, detach during a pending join and
+premature collection fail. It assumes source ownership and atomic
+registry changes.
+
+[The list model](../formal/lean/audit/S1/WindowsWorkerLinks.lean) uses the
+first matching link and the last assigned ID. [The simulation](../formal/lean/audit/S1/WindowsWorkerRegistry.lean)
+starts with only the root. Its example launches worker 2, fails to
+launch worker 3, starts worker 4 and then joins worker 2. Collection
+removes worker 2 from behind worker 4. The last worker finishes after detach. Self-join
+is impossible at every state. The proof assumes atomic updates under
+the lock. Pointer safety, OS wakeup and execution of the disposer
+remain open.
+
+[The reservation theorem](../formal/lean/audit/S1/WindowsWorkerWait.lean)
+classifies the entire projected trace after a join starts. If the
+worker has finished, only that joiner can collect the stored value.
+Otherwise the worker can still finish once. A trace from the root
+excludes both the root as target and the joiner as target.
+[The delivery theorem](../formal/lean/audit/S1/WindowsWorkerDelivery.lean)
+starts with a checked worker return and a corresponding reserved row.
+It constructs a publication step. For traces postponing collection,
+every buffered cut retains that result and first delivery permits
+collection. The correspondence supplies the IDs. The proof leaves
+OS scheduling open.
+
+[Numbering](../formal/lean/audit/S1/WindowsWorkerNames.lean) reconstructs
+the ID assignment from the root and the ordered list history. The
+[spawn rule](../formal/lean/audit/S1/WindowsWorkerLaunch.lean)
+checks both handle replies. The [join rule](../formal/lean/audit/S1/WindowsWorkerJoin.lean)
+accounts for a live or completed worker at either join or detach.
+[The retry test](../formal/lean/audit/S1/WindowsWorkerPair.lean)
+blocks on cooperative handle 2 after a failed launch. This reserves
+Windows worker 3. The [combined proof](../formal/lean/audit/S1/WindowsWorkerMatched.lean)
+uses two checked Core prefixes with matching caller and worker IDs.
+With the counters aligned and space for a grant, the local spawn
+and blocking join construct the reservation needed for the later
+return. This argument alone leaves the intervening instructions open.
+Local changes that moved old IDs, reused a gap, returned a handle
+on refusal, ignored the failed launch, lost a detached value or
+selected another joiner all failed Lean replay.
+
+[The live join theorem](../formal/lean/audit/S1/WindowsWorkerReceipt.lean)
+derives the allocation grant and handle from an initially empty peer
+queue, a decoded spawn, a local segment and a live join. The
+[typed check](../formal/lean/audit/S1/WindowsWorkerChecked.lean)
+checks the entry and worker bodies and scans every declared launch
+target. It replays the caller and the worker through their actual
+returns. The [last worker step](../formal/lean/audit/S1/WindowsWorkerCut.lean)
+supplies the value recorded by the task machine and copied by the
+[Windows list](../formal/lean/audit/S1/WindowsWorkerSequence.lean).
+[Both outcomes](../formal/lean/audit/S1/WindowsWorkerOutcomes.lean)
+start at the same entry and capture the same arguments. The checker
+requires the same nonempty caller postconditions on the joined and
+empty-handle paths for the supplied arguments and oracle.
+
+The task plan includes three fork and registry probes. The
+[Core probe](../formal/lean/audit/S1/WindowsWorkerExecutionProbe.lean)
+checked 32 runs across both cursors and four seeds, with 128 controls
+for a different handle, refusal, detach and insufficient time.
+[The Codec fixture](../formal/lean/audit/S1/HostTypedForkPostProbe.lean)
+adds a caller to the real round-trip worker. Five U16 inputs cover
+both sides of wraparound. All five success-path claims hold after a
+join. Requiring them after a refusal fails on every input. Two shared
+clauses hold on both paths. The checker rejects a missing target in
+the untaken arm, a zero scan depth and either zero fuel bound.
+These checks cover a single typed fork.
+
+[The list theorem](../formal/lean/audit/S1/WindowsWorkerFamily.lean)
+covers any finite selection of workers already issued at a cut.
+Delete their operations and rows. A proposed history between valid
+lists is legal exactly when the remaining history and each selected
+worker's operations are legal, including the self-join check.
+[Retiring every worker](../formal/lean/audit/S1/WindowsWorkerRetire.lean)
+allows completion before or after reservation or detach. The counter
+stays at its original value if there are no other operations.
+[The registry probe](../formal/lean/audit/S1/WindowsWorkerOrdersProbe.lean)
+checked all 4,480 ways to interleave two such joins and one detach
+after a creation rollback and an allocation failure. Eleven controls
+cover rejected operations, bad effects and exhaustion of the ID space.
+
+[The combined check](../formal/lean/audit/S1/WindowsWorkerConcurrent.lean)
+gets the Windows ID from the earlier launch attempts and the value
+from the decoded worker. The trace checker reconstructs the joiner
+and copy even when other launches and a detach intervene. All ten
+Codec histories passed with handle 2 naming worker 3. The forty
+refusals include changing publication and copy together to the same
+incorrect value. Omitting any of three new audit conclusions failed.
+These are interleavings of registry operations. The cooperative
+execution still uses a single typed fork and a blocking join.
+General Core schedules, callbacks and OS behavior remain open.
+
+Reproduce the proof using the task allowances command above. For the
+plan and rejection controls, run the following from the repository root
+with the self-hosted package driver.
+
+```sh
+work=$(mktemp -d)
+sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
+  formal/native/s1_calls "$work/calls"
+sh formal/native/s1_calls/test.sh "$work/calls"
+sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
+  formal/native/s1_package "$work/stage"
+S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
+```
+
+The full list of roots was 6,968 bytes. The old 4,096-byte argument
+buffer refused it before the import walk. The scheduler now passes
+the names in a file and checks the list again after replay. The
+negative control puts a missing module after 5,120 bytes of valid
+names. The Windows x64 and Linux staging tools produced identical
+schedules and file contents for all 4,401 files across 814 layers,
+including shared dependencies and generated Echo inputs. The Windows
+x64 scheduler probe produced 12 I/O histories. The Makoto checker
+accepted the full list and rejected all 12 single-history omissions.
+
+The kernel replay checked 48,316 theorem declarations in 3,091 modules.
+The audit lists 8,855 targets and 8,852 distinct names. The earlier
+list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
+each. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

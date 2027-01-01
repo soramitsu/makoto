@@ -24,7 +24,10 @@ fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/release-check.XXXXXXXX")
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
-finish() { chmod -R u+rwx "$tmp"; rm -rf "$tmp"; }
+finish() {
+    if [ -z "$windows" ]; then chmod -R u+rwx "$tmp"; fi
+    rm -rf "$tmp" || { echo "release: cannot remove $tmp" >&2; exit 1; }
+}
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
 std="bytes byte_index decimal hex unicode json json_string utf8 fs path directory file_buffer little_endian byte_writer

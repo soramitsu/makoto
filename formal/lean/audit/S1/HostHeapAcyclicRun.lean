@@ -44,9 +44,12 @@ theorem completed {s : Memory obs} (shape : cost p d code = some n)
   rw [show m+(req.fuel-(m+1)+1) = req.fuel by omega] at run
   exact ⟨_,run,value⟩
 
-theorem executes (index : p.fns[req.fid]? = some f) (fn : f.body = some code)
+/-- A checked argument tree can provide its backing names directly, including
+    for vectors inside records, slices and other vectors. -/
+theorem executesNamed (index : p.fns[req.fid]? = some f) (fn : f.body = some code)
     (shape : cost p d code = some n) (ok : Borrow.Function obs p f (n+1))
-    (good : Static.Admissible p f req.args) (types : signature p f = true)
+    (good : Static.Admissible p f req.args)
+    (labels : req.args.all (Full.Value.every label) = true)
     (claims : Clauses p f req.args) (time : n+1 ≤ req.budget.steps)
     (depth : n+2 ≤ req.budget.depth) (fuel : n+1 ≤ req.fuel) :
     ∃ out, HostReserve.enter p req = .success out ∧
@@ -65,12 +68,22 @@ theorem executes (index : p.fns[req.fid]? = some f) (fn : f.body = some code)
     ⟨decl,active,frame,long,sync⟩
   have names : Named s := by
     apply (StaticVec.unpack (p := p) (f := f) (args := req.args) (s := store) ?_).2
-    simp only [StaticVec.arguments,arguments types good,guard,ite_true,Option.bind_eq_bind]
+    simp only [StaticVec.arguments,labels,guard,ite_true,Option.bind_eq_bind]
     exact prep
   have count : s.stock.length = req.fuel := List.length_range'
   simp only [HostReserve.enter,Nat.ne_of_gt pos,ite_false,index,start,prep]
   exact completed shape (scan _ rfl rfl) names ready claims time depth fuel (Nat.le_trans fuel (Nat.le_of_eq count.symm))
 
+theorem executes (index : p.fns[req.fid]? = some f) (fn : f.body = some code)
+    (shape : cost p d code = some n) (ok : Borrow.Function obs p f (n+1))
+    (good : Static.Admissible p f req.args) (types : signature p f = true)
+    (claims : Clauses p f req.args) (time : n+1 ≤ req.budget.steps)
+    (depth : n+2 ≤ req.budget.depth) (fuel : n+1 ≤ req.fuel) :
+    ∃ out, HostReserve.enter p req = .success out ∧
+       Raw.Full.Goal.Promises p f req.args out.memory.host.calls.live.store out.value :=
+  executesNamed index fn shape ok good (arguments types good) claims time depth fuel
+
 #print axioms completed
+#print axioms executesNamed
 #print axioms executes
 end Makoto.S1.HostReserve.StaticBox.Lap.Nested.Acyclic
