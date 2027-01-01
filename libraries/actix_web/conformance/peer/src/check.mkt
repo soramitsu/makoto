@@ -1,0 +1,240 @@
+// The outcome of the cases, and the checks that every application response
+// shares.
+use wire::Resp;
+use wire::append;
+use wire::append_number;
+use wire::field;
+use wire::field_is;
+use wire::has;
+use wire::number;
+
+pub struct Tally {
+    pub passed: u64,
+    pub failed: u64,
+    /// The failed checks of the current case, one on each line.
+    notes: Vec<u8>,
+}
+
+pub fn tally() -> Tally {
+    return Tally { passed: 0, failed: 0, notes: vec_new() };
+}
+
+pub fn check(t: &mut Tally, good: bool, note: &[u8]) uses alloc {
+    if good { return; }
+    append(&mut t.notes, b"      ");
+    append(&mut t.notes, &note);
+    append(&mut t.notes, b"\n");
+}
+
+/// As `check`, and a failure shows the head and the start of the body.
+pub fn saw(t: &mut Tally, good: bool, note: &[u8], r: &Resp) uses alloc {
+    if good { return; }
+    check(&mut t, false, &note);
+    append(&mut t.notes, b"        got status ");
+    append_number(&mut t.notes, r.status as usize);
+    append(&mut t.notes, b" with ");
+    append_number(&mut t.notes, r.data.len() - r.head);
+    append(&mut t.notes, b" bytes of body: ");
+    let end = if r.data.len() < r.head + 80 { r.data.len() } else { r.head + 80 };
+    append(&mut t.notes, &r.data[0..end]);
+    append(&mut t.notes, b"\n");
+}
+
+/// Finish a case.
+pub fn report(t: &mut Tally, name: &[u8]) uses io, alloc {
+    if t.notes.len() == 0 {
+        t.passed += 1;
+        print_str("PASS ");
+    } else {
+        t.failed += 1;
+        print_str("FAIL ");
+    }
+    print_bytes(&name);
+    println();
+    print_bytes(&t.notes);
+    let shown = mem_replace(&mut t.notes, vec_new());
+}
+
+fn digits(text: &[u8], from: usize, to: usize) -> i64 {
+    let mut n = 0i64;
+    for i in from..to {
+        if text[i] < 48 || text[i] > 57 { return -1; }
+        n = n * 10 + ((text[i] - 48) as i64);
+    }
+    n
+}
+
+/// The days from 1970-01-01 to a day of the Gregorian calendar.
+fn days(year: i64, month: i64, day: i64) -> i64 {
+    // The year starts in March, so the leap day comes last.
+    let y = if month < 3 { year - 1 } else { year };
+    let m = (month + 9) % 12;
+    y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719468
+}
+
+/// The position of a three-letter name in a list of them, or -1.
+fn name(list: &[u8], word: &[u8]) -> i64 {
+    let mut i = 0usize;
+    while i + 3 <= list.len()
+        decreases list.len() - i
+    {
+        let equal = std::bytes::equal(&list[i..i + 3], &word);
+        if equal { return (i / 3) as i64; }
+        i += 3;
+    }
+    -1
+}
+
+/// The Unix time of a date such as `Sun, 06 Nov 1994 08:49:37 GMT`, or -1.
+fn unix_time(d: &[u8]) -> i64 {
+    if d.len() != 29 { return -1; }
+    let weekday = name(b"SunMonTueWedThuFriSat", &d[0..3]);
+    let month = name(b"JanFebMarAprMayJunJulAugSepOctNovDec", &d[8..11]);
+    let day = digits(&d, 5, 7);
+    let year = digits(&d, 12, 16);
+    let hour = digits(&d, 17, 19);
+    let minute = digits(&d, 20, 22);
+    let second = digits(&d, 23, 25);
+    let shaped = d[3] == 44 && d[4] == 32 && d[7] == 32 && d[11] == 32 && d[16] == 32
+        && d[19] == 58 && d[22] == 58 && d[25] == 32 && d[26] == 71 && d[27] == 77 && d[28] == 84;
+    if !shaped || weekday < 0 || month < 0 || day < 1 || day > 31 || year < 1970 { return -1; }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 { return -1; }
+    let n = days(year, month + 1, day);
+    // 1970-01-01 was a Thursday.
+    if (n + 4) % 7 != weekday { return -1; }
+    n * 86400 + hour * 3600 + minute * 60 + second
+}
+
+#[test]
+fn dates() {
+    let known = unix_time(b"Sun, 06 Nov 1994 08:49:37 GMT");
+    assert known == 784111777;
+    let start = unix_time(b"Thu, 01 Jan 1970 00:00:00 GMT");
+    assert start == 0;
+    let leap = unix_time(b"Tue, 29 Feb 2000 23:59:59 GMT");
+    assert leap == 951868799;
+    let wrong_day = unix_time(b"Mon, 06 Nov 1994 08:49:37 GMT");
+    assert wrong_day == -1;
+    let short = unix_time(b"Sun, 6 Nov 1994 08:49:37 GMT");
+    assert short == -1;
+}
+
+/// The checks of a response that does not come from the application: the date
+/// and the framing.
+pub fn plain(t: &mut Tally, r: &Resp) uses alloc, time {
+    dated(&mut t, &r);
+    let length = field(&r, b"content-length");
+    let sized = has(&r, b"content-length");
+    let coded = has(&r, b"transfer-encoding");
+    saw(&mut t, sized != coded, b"not exactly one framing field", &r);
+    if sized {
+        let n = number(&r.data, length[0], length[1]);
+        let once = field_is(&r, b"content-length", &r.data[length[0]..length[1]]);
+        saw(&mut t, once && n == (r.data.len() - r.head) as u64, b"content-length and the body differ", &r);
+    }
+}
+
+pub fn dated(t: &mut Tally, r: &Resp) uses alloc, time {
+    let at = field(&r, b"date");
+    let when = unix_time(&r.data[at[0]..at[1]]);
+    let once = field_is(&r, b"date", &r.data[at[0]..at[1]]);
+    let now = os_unix_seconds();
+    saw(&mut t, once && when >= 0 && now - when <= 30 && when - now <= 30, b"date is missing, malformed or wrong", &r);
+}
+
+/// actix-cors adds vary to every response.
+pub fn varies(t: &mut Tally, r: &Resp) uses alloc {
+    let yes = field_is(&r, b"vary", b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+    saw(&mut t, yes, b"vary (actix-cors add_vary_header on every response)", &r);
+}
+
+pub fn standard(t: &mut Tally, r: &Resp) uses alloc, time {
+    plain(&mut t, &r);
+    varies(&mut t, &r);
+}
+
+/// The DefaultHeaders of kyc-vault.
+pub fn vault_defaults(t: &mut Tally, r: &Resp) uses alloc {
+    let cache = field_is(&r, b"cache-control", b"no-store");
+    let pragma = field_is(&r, b"pragma", b"no-cache");
+    let sniff = field_is(&r, b"x-content-type-options", b"nosniff");
+    let referrer = field_is(&r, b"referrer-policy", b"no-referrer");
+    saw(&mut t, cache && pragma && sniff && referrer, b"default headers", &r);
+}
+
+/// The status is `status` and the body is `body`.
+pub fn answers(t: &mut Tally, r: &Resp, status: u64, body: &[u8], note: &[u8]) uses alloc {
+    let equal = wire::body_is(&r, &body);
+    saw(&mut t, r.status == status && equal, &note, &r);
+}
+
+pub fn status(t: &mut Tally, r: &Resp, want: u64, note: &[u8]) uses alloc {
+    saw(&mut t, r.status == want, &note, &r);
+}
+
+/// Exactly one field with this value.
+pub fn carries(t: &mut Tally, r: &Resp, name: &[u8], want: &[u8]) uses alloc {
+    let yes = field_is(&r, &name, &want);
+    saw(&mut t, yes, &name, &r);
+}
+
+pub fn lacks(t: &mut Tally, r: &Resp, name: &[u8]) uses alloc {
+    let present = has(&r, &name);
+    saw(&mut t, !present, &name, &r);
+}
+
+/// The end of the item of a comma-separated list that starts at `from`.
+fn item_end(list: &[u8], from: usize) -> usize {
+    let at = std::bytes::find(&list, b",", from);
+    at
+}
+
+fn member(list: &[u8], word: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < list.len()
+        decreases list.len() - at
+    {
+        let end = item_end(&list, at);
+        let mut from = at;
+        while from < end && list[from] == 32 { from += 1; }
+        let mut to = end;
+        while to > from && list[to - 1] == 32 { to -= 1; }
+        let equal = std::bytes::equal(&list[from..to], &word);
+        if equal { return true; }
+        at = end + 1;
+    }
+    false
+}
+
+/// Every item of `part` is in `whole`. Items are separated by commas.
+fn within(part: &[u8], whole: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < part.len()
+        decreases part.len() - at
+    {
+        let end = item_end(&part, at);
+        let mut from = at;
+        while from < end && part[from] == 32 { from += 1; }
+        let found = member(&whole, &part[from..end]);
+        if end > from && !found { return false; }
+        at = end + 1;
+    }
+    true
+}
+
+/// A field that lists these items in any order. `more` allows further ones.
+pub fn lists(t: &mut Tally, r: &Resp, name: &[u8], want: &[u8], more: bool) uses alloc {
+    let at = field(&r, &name);
+    let all = within(&want, &r.data[at[0]..at[1]]);
+    let only = within(&r.data[at[0]..at[1]], &want);
+    saw(&mut t, at[1] > 0 && all && (only || more), &name, &r);
+}
+
+/// The failed checks of a case that is not reported here.
+pub fn remaining(t: &Tally) uses io {
+    print_bytes(&t.notes);
+}
+
+pub fn clean(t: &Tally) -> bool {
+    t.failed == 0 && t.notes.len() == 0
+}

@@ -25440,7 +25440,7 @@ delivered 1,000 one-shot replies without a failed check. The HTTP demo
 passed 90 cases including keep-alive, timeout handling and
 graceful shutdown. A separate run of
 `python3.12 -IB libraries/actix_web/conformance/soak.py "$demo" 200000 16 500`
-against the first frozen checked build completed 200,000 requests on
+(now [soak.sh](../libraries/actix_web/conformance/soak.sh)) against the first frozen checked build completed 200,000 requests on
 400 connections with zero errors. The first and last fifth median RSS
 after warm-up differed by 48 KiB. This uses the local conformance
 oracles and a checked build.

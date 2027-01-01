@@ -1,0 +1,209 @@
+// A long run of mixed requests against the Core routes. Every answer prints a
+// line with its status, so the length of the output tells how far the run is.
+use wire::Resp;
+use wire::append;
+use wire::append_number;
+use wire::body_is;
+use wire::close;
+use wire::empty;
+use wire::field_is;
+use wire::filled;
+use wire::handle;
+use wire::open;
+use wire::request;
+use wire::response;
+use wire::resume;
+use wire::send;
+
+pub const CLIENTS: usize = 16;
+
+pub struct Mix {
+    /// The handle of each connection, or -1.
+    all: Vec<i64>,
+    /// Requests sent on each connection.
+    used: Vec<u64>,
+    pub opened: u64,
+    /// Connections that the server closed after an answer.
+    pub closed: u64,
+    pub errors: u64,
+}
+
+/// The status and the body that a request must get. `any` accepts any body.
+struct Want {
+    status: u64,
+    any: bool,
+    body: Vec<u8>,
+}
+
+pub fn start(port: u16) -> Mix uses alloc, net {
+    let mut m = Mix { all: vec_new(), used: vec_new(), opened: 0, closed: 0, errors: 0 };
+    let room = vec_try_reserve(&mut m.all, CLIENTS);
+    let more = vec_try_reserve(&mut m.used, CLIENTS);
+    assert room && more;
+    for i in 0usize..CLIENTS {
+        let c = open(port);
+        let h = handle(&c);
+        vec_push(&mut m.all, h);
+        vec_push(&mut m.used, 0);
+        m.opened += 1;
+    }
+    return m;
+}
+
+fn drop_connection(m: &mut Mix, i: usize) uses net {
+    let mut c = resume(m.all[i]);
+    close(&mut c);
+    m.all[i] = -1;
+}
+
+/// Close every connection. A later run opens them again.
+pub fn finish(m: &mut Mix) uses net {
+    for i in 0usize..CLIENTS { drop_connection(&mut m, i); }
+}
+
+fn named(before: &[u8], k: usize, after: &[u8]) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, &before);
+    append_number(&mut out, k);
+    append(&mut out, &after);
+    return out;
+}
+
+/// The body that request `k` sends and gets back, or nothing.
+fn echoed(k: usize) -> Vec<u8> uses alloc {
+    let m = k % 20;
+    if m >= 7 && m < 10 {
+        let body = named(b"{\"k\":", k, b"}");
+        return body;
+    }
+    if m == 15 {
+        let body = filled((65 + k % 26) as u8, 4096);
+        return body;
+    }
+    return vec_new();
+}
+
+/// Request `k` of the mix.
+fn planned(k: usize) -> Vec<u8> uses alloc {
+    let m = k % 20;
+    let json = b"Content-Type: application/json\r\n";
+    if m < 7 {
+        let raw = request(b"GET", b"/healthz", b"", b"");
+        return raw;
+    }
+    let body = echoed(k);
+    if m < 10 {
+        let raw = request(b"POST", b"/v1/redemptions/op/maker", &json, &body);
+        return raw;
+    }
+    if m < 12 {
+        let path = named(b"/v1/none/", k, b"");
+        let raw = request(b"GET", &path, b"", b"");
+        return raw;
+    }
+    if m < 13 {
+        let raw = request(b"GET", b"/v1/redemptions/op/maker", b"", b"");
+        return raw;
+    }
+    if m < 15 {
+        let path = named(b"/v1/validation-fee/accounts/a", k, b"/status");
+        let raw = request(b"GET", &path, b"Origin: https://niue-ndb.soramitsu.io\r\n", b"");
+        return raw;
+    }
+    if m < 16 {
+        let raw = request(b"POST", b"/v1/audit/events", b"", &body);
+        return raw;
+    }
+    if m < 17 {
+        let raw = request(b"OPTIONS", b"/v1/audit/events",
+            b"Origin: https://niue-gateway.soramitsu.io\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\n", b"");
+        return raw;
+    }
+    if m < 18 {
+        let raw = request(b"POST", b"/v1/native-admission/accounts", b"Transfer-Encoding: chunked\r\n",
+            b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+        return raw;
+    }
+    if m < 19 {
+        let long = filled(120, 2000);
+        let raw = request(b"POST", b"/v1/redemptions/op/checker", &json, &long);
+        return raw;
+    }
+    let raw = request(b"GET", b"/v1/redemptions/op%20x", b"", b"");
+    return raw;
+}
+
+fn wanted(k: usize) -> Want uses alloc {
+    let m = k % 20;
+    let status: u64 = if m == 10 || m == 11 { 404 } else if m == 12 { 405 } else if m == 18 { 413 } else { 200 };
+    let any = m < 7 || m == 13 || m == 14 || m == 18 || m == 19;
+    let mut body = echoed(k);
+    if m == 17 { append(&mut body, b"hello world"); }
+    return Want { status: status, any: any, body: body };
+}
+
+fn right(k: usize, r: &Resp) -> bool uses alloc {
+    let want = wanted(k);
+    if r.status != want.status { return false; }
+    if want.any { return true; }
+    let same = body_is(&r, &want.body);
+    same
+}
+
+/// Take the answer of request `k` on connection `i`. A connection stays open
+/// unless the answer is wrong or says that the server closes it.
+fn settle(m: &mut Mix, i: usize, k: usize) uses io, alloc, net, time {
+    let mut c = resume(m.all[i]);
+    let r = response(&mut c, false);
+    print_uint(r.status);
+    println();
+    let expected = right(k, &r);
+    // Nothing may follow a response, since only one request was sent.
+    let alone = empty(&c);
+    let good = expected && alone;
+    let closing = field_is(&r, b"connection", b"close");
+    if !good {
+        m.errors += 1;
+        let mut note = named(b"request ", k, b": status ");
+        append_number(&mut note, r.status as usize);
+        append(&mut note, b"\n");
+        eprint_bytes(&note);
+        drop_connection(&mut m, i);
+    } else if closing {
+        m.closed += 1;
+        drop_connection(&mut m, i);
+    }
+}
+
+/// Give connection `i` a new socket when it has none or has done `limit`
+/// requests.
+fn renew(m: &mut Mix, i: usize, port: u16, limit: u64) uses net {
+    let up = m.all[i] >= 0;
+    if up && m.used[i] < limit { return; }
+    drop_connection(&mut m, i);
+    let c = open(port);
+    m.all[i] = handle(&c);
+    m.used[i] = 0;
+    m.opened += 1;
+}
+
+/// Send `total` requests, numbered from `first`. Each connection takes its own
+/// share of the numbers, and one request is in flight on every connection.
+pub fn run(m: &mut Mix, port: u16, first: usize, total: usize, limit: u64) uses io, alloc, net, time {
+    let share = total / CLIENTS;
+    let last = total - share * (CLIENTS - 1);
+    for j in 0usize..last {
+        for i in 0usize..CLIENTS {
+            if j < share || i == CLIENTS - 1 {
+                renew(&mut m, i, port, limit);
+                let raw = planned(first + i * share + j);
+                let mut c = resume(m.all[i]);
+                send(&mut c, &raw);
+                m.used[i] += 1;
+            }
+        }
+        for i in 0usize..CLIENTS {
+            if j < share || i == CLIENTS - 1 { settle(&mut m, i, first + i * share + j); }
+        }
+    }
+}

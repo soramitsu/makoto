@@ -1,0 +1,197 @@
+// A hand-written HTTP/1.1 client for the actix_web demo server. It uses only
+// the standard library and connects only to 127.0.0.1.
+//
+//   actix_web_peer port
+//       print a free port
+//   actix_web_peer gateway PORT all|fast
+//   actix_web_peer core PORT
+//   actix_web_peer vault PORT
+//       play the cases of one mode. `fast` leaves out the three cases that
+//       wait five seconds
+//   actix_web_peer concurrent PORT
+//       64 connections with 50 requests each
+//   actix_web_peer graceful PORT
+//       stop the server while requests are running
+//   actix_web_peer stop PORT
+//   actix_web_peer silent PORT
+//       succeed when nothing listens on the port
+//   actix_web_peer soak PORT TOTAL REQUESTS
+//       send TOTAL mixed requests on 16 connections and replace each one after
+//       REQUESTS requests. Print the status of every answer
+//   actix_web_peer phases PORT FILES TOTAL...
+//       send each TOTAL on 16 connections, opened again for each. After a
+//       phase create FILES.N and wait for FILES.N.go
+//
+// Every case prints a line with PASS or FAIL. The exit status is 1 when a
+// check failed.
+mod check;
+mod core;
+mod gateway;
+mod load;
+mod soak;
+mod vault;
+mod wire;
+use std::decimal::canonical_u64;
+use std::file_args::path_argument;
+
+fn is(word: &[u8], want: &[u8]) -> bool {
+    let equal = std::bytes::equal(&word, &want);
+    equal
+}
+
+fn free_port() -> Option<bool> uses io, net {
+    let h = os_listen(b"127.0.0.1", 9, 0, 1);
+    if h < 0 { return None; }
+    let port = os_local_port(h);
+    let closed = os_net_close(h);
+    if port <= 0 { return None; }
+    print_int(port);
+    println();
+    Some(true)
+}
+
+fn soak_once(port: u16, total: usize, limit: u64) -> bool uses io, alloc, net, time {
+    let mut m = soak::start(port);
+    soak::run(&mut m, port, 0, total, limit);
+    soak::finish(&mut m);
+    print_str("connections ");
+    print_uint(m.opened);
+    print_str(" closed ");
+    print_uint(m.closed);
+    print_str(" errors ");
+    print_uint(m.errors);
+    println();
+    m.errors == 0
+}
+
+/// FILES.N, or FILES.N.go for the file that the script creates.
+fn mark(files: &[u8], n: usize, go: bool) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    wire::append(&mut out, &files);
+    wire::append(&mut out, b".");
+    wire::append_number(&mut out, n);
+    if go { wire::append(&mut out, b".go"); }
+    return out;
+}
+
+fn present(path: &[u8]) -> bool uses fs, alloc {
+    let got = std::fs::read(&path, 64);
+    match got {
+        Ok(data) => true,
+        Err(_) => false,
+    }
+}
+
+/// Tell the script that phase `n` is over and wait up to a minute for it.
+fn pause(files: &[u8], n: usize) -> bool uses fs, alloc, time {
+    let ready = mark(&files, n, false);
+    let made = std::fs::write_new(&ready, b"");
+    if made != Ok(()) { return false; }
+    let go = mark(&files, n, true);
+    for i in 0u32..1200 {
+        let seen = present(&go);
+        if seen { return true; }
+        let slept = os_sleep_ms(50);
+    }
+    false
+}
+
+fn phases(port: u16, files: &[u8]) -> bool uses io, env, fs, alloc, net, time {
+    let mut m = soak::start(port);
+    let ready = pause(&files, 0);
+    if !ready { return false; }
+    let mut first: usize = 0;
+    for n in 1usize..33 {
+        let total = std::decimal::argument(n + 3, 100000000);
+        match total {
+            Some(size) => {
+                if size < 16 { return false; }
+                // The server may have closed them while vmmap ran.
+                soak::finish(&mut m);
+                soak::run(&mut m, port, first, size as usize, 1000000000);
+                first += size as usize;
+                let next = pause(&files, n);
+                if !next { return false; }
+            }
+            None => { break; }
+        }
+    }
+    soak::finish(&mut m);
+    m.errors == 0
+}
+
+/// Run the command, or return nothing when it is unknown or incomplete.
+fn run() -> Option<bool> uses io, env, fs, alloc, net, time, rand {
+    let command = path_argument(1)?;
+    let asking = is(&command, b"port");
+    if asking { return free_port(); }
+    let text = path_argument(2)?;
+    let number = canonical_u64(&text)?;
+    if number == 0 || number > 65535 { return None; }
+    let port = number as u16;
+    let stopping = is(&command, b"stop");
+    if stopping {
+        let good = load::stop(port);
+        return Some(good);
+    }
+    let listening = is(&command, b"silent");
+    if listening {
+        let good = load::silent(port);
+        return Some(good);
+    }
+    let soaking = is(&command, b"soak");
+    if soaking {
+        let total = std::decimal::argument(3, 100000000)?;
+        let limit = std::decimal::argument(4, 1000000000)?;
+        if total < 16 || limit == 0 { return None; }
+        let good = soak_once(port, total as usize, limit);
+        return Some(good);
+    }
+    let phased = is(&command, b"phases");
+    if phased {
+        let files = path_argument(3)?;
+        let good = phases(port, &files);
+        return Some(good);
+    }
+    let mut t = check::tally();
+    let gateway = is(&command, b"gateway");
+    let core = is(&command, b"core");
+    let vault = is(&command, b"vault");
+    let many = is(&command, b"concurrent");
+    let graceful = is(&command, b"graceful");
+    if gateway {
+        let extent = path_argument(3)?;
+        let fast = is(&extent, b"fast");
+        let all = is(&extent, b"all");
+        if !fast && !all { return None; }
+        gateway::cases(&mut t, port, fast);
+    } else if core {
+        core::cases(&mut t, port);
+    } else if vault {
+        vault::cases(&mut t, port);
+    } else if many {
+        load::concurrent(&mut t, port);
+    } else if graceful {
+        load::graceful(&mut t, port);
+        check::remaining(&t);
+        let clean = check::clean(&t);
+        return Some(clean);
+    } else {
+        return None;
+    }
+    Some(t.failed == 0)
+}
+
+fn main() -> u8 uses io, env, fs, alloc, net, time, rand {
+    let done = run();
+    match done {
+        Some(good) => { return if good { 0 } else { 1 }; }
+        None => {}
+    }
+    print_str("usage: actix_web_peer port\n");
+    print_str("       actix_web_peer gateway PORT all|fast\n");
+    print_str("       actix_web_peer core|vault|concurrent|graceful|stop|silent PORT\n");
+    print_str("       actix_web_peer soak PORT TOTAL REQUESTS\n");
+    print_str("       actix_web_peer phases PORT FILES TOTAL...\n");
+    2
+}

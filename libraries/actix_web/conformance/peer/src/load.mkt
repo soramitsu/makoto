@@ -1,0 +1,108 @@
+// Many connections at once, and a stop while requests are running.
+use check::Tally;
+use check::answers;
+use check::carries;
+use check::check;
+use check::report;
+use wire::append;
+use wire::append_number;
+use wire::close;
+use wire::connected;
+use wire::ended;
+use wire::open;
+use wire::empty;
+use wire::handle;
+use wire::request;
+use wire::resume;
+use wire::response;
+use wire::send;
+
+const CLIENTS: usize = 64;
+const ROUNDS: usize = 50;
+
+fn numbered(k: usize, i: usize) -> Vec<u8> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    append(&mut out, b"{\"k\":");
+    append_number(&mut out, k);
+    append(&mut out, b",\"i\":");
+    append_number(&mut out, i);
+    append(&mut out, b"}");
+    return out;
+}
+
+/// Every round sends one request on each connection before it reads the first
+/// response, so all 64 are in flight together.
+pub fn concurrent(t: &mut Tally, port: u16) uses io, alloc, net, time {
+    let mut all = [0i64; 64];
+    for k in 0usize..CLIENTS {
+        let c = open(port);
+        all[k] = handle(&c);
+    }
+    for i in 0usize..ROUNDS {
+        for k in 0usize..CLIENTS {
+            let body = numbered(k, i);
+            let raw = request(b"POST", b"/v1/auth/session", b"Content-Type: application/json\r\n", &body);
+            let mut c = resume(all[k]);
+            send(&mut c, &raw);
+        }
+        for k in 0usize..CLIENTS {
+            let body = numbered(k, i);
+            let mut c = resume(all[k]);
+            let r = response(&mut c, false);
+            let done = empty(&c);
+            assert done;
+            answers(&mut t, &r, 200, &body, b"echo");
+        }
+    }
+    for k in 0usize..CLIENTS {
+        let mut c = resume(all[k]);
+        close(&mut c);
+    }
+    report(&mut t, b"g 64 concurrent keep-alive connections x 50 JSON echoes");
+}
+
+/// Ask the server to stop.
+pub fn stop(port: u16) -> bool uses alloc, net, time {
+    let raw = request(b"POST", b"/__demo/stop", b"Content-Length: 0\r\n", b"");
+    let mut c = open(port);
+    send(&mut c, &raw);
+    let r = response(&mut c, false);
+    close(&mut c);
+    r.status == 200
+}
+
+/// Stop while one connection is idle and another waits for a slow answer. The
+/// script reports the case after the server has exited.
+pub fn graceful(t: &mut Tally, port: u16) uses alloc, net, time {
+    let get = request(b"GET", b"/healthz", b"", b"");
+    let mut idle = open(port);
+    send(&mut idle, &get);
+    let first = response(&mut idle, false);
+    answers(&mut t, &first, 200, b"", b"first request");
+    let long = request(b"GET", b"/__demo/slow?ms=2000", b"", b"");
+    let mut slow = open(port);
+    send(&mut slow, &long);
+    let slept = os_sleep_ms(300);
+    let ask = request(b"POST", b"/__demo/stop", b"", b"");
+    let mut stopper = open(port);
+    send(&mut stopper, &ask);
+    let r = response(&mut stopper, false);
+    answers(&mut t, &r, 200, b"stopping", b"stop");
+    carries(&mut t, &r, b"connection", b"close");
+    let done = response(&mut slow, false);
+    answers(&mut t, &done, 200, b"slow done", b"in-flight request");
+    carries(&mut t, &done, b"connection", b"close");
+    let gone = ended(&mut idle, 2000);
+    check(&mut t, gone, b"idle keep-alive connection not closed on stop");
+    close(&mut idle);
+    close(&mut slow);
+    close(&mut stopper);
+}
+
+/// Nothing listens on the port any more.
+pub fn silent(port: u16) -> bool uses net {
+    let mut c = open(port);
+    let up = connected(&c);
+    close(&mut c);
+    !up
+}
