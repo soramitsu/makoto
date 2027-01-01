@@ -195,7 +195,7 @@ fn main() uses alloc {
 }
 MKT
 
-group_test iroha_json 232 chain_id_json json_read json_scan chain_label json_write json_canon data_space_id_json numeric_json quantity biguint payload simdutf8 <<'MKT'
+group_test iroha_json 268 chain_id_json json_read json_scan chain_label json_write json_canon data_space_id_json numeric_json quantity biguint payload simdutf8 <<'MKT'
 fn main() {
     let mut out: [u8; 4] = [0; 4];
     let span = json_scan::Span { start: 0, end: 5 };
