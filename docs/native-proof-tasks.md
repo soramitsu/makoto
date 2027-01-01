@@ -45411,10 +45411,37 @@ Windows worker 3. The [combined proof](../formal/lean/audit/S1/WindowsWorkerMatc
 uses two checked Core prefixes with matching caller and worker IDs.
 With the counters aligned and space for a grant, the local spawn
 and blocking join construct the reservation needed for the later
-return. Proving the actual intervening instructions remains open.
+return. This argument alone leaves the intervening instructions open.
 Local changes that moved old IDs, reused a gap, returned a handle
 on refusal, ignored the failed launch, lost a detached value or
 selected another joiner all failed Lean replay.
+
+[The live join theorem](../formal/lean/audit/S1/WindowsWorkerReceipt.lean)
+derives the allocation grant and handle from an initially empty peer
+queue, a decoded spawn, a local segment and a live join. The
+[typed check](../formal/lean/audit/S1/WindowsWorkerChecked.lean)
+checks the entry and worker bodies and scans every declared launch
+target. It replays the caller and the worker through their actual
+returns. The [last worker step](../formal/lean/audit/S1/WindowsWorkerCut.lean)
+supplies the value recorded by the task machine and copied by the
+[Windows list](../formal/lean/audit/S1/WindowsWorkerSequence.lean).
+[Both outcomes](../formal/lean/audit/S1/WindowsWorkerOutcomes.lean)
+start at the same entry and capture the same arguments. The checker
+requires the same nonempty caller postconditions on the joined and
+empty-handle paths for the supplied arguments and oracle.
+
+The scheduler now runs two additional probes. The
+[Core probe](../formal/lean/audit/S1/WindowsWorkerExecutionProbe.lean)
+checked 32 runs across both cursors and four seeds, with 128 controls
+for a different handle, refusal, detach and insufficient time.
+[The Codec fixture](../formal/lean/audit/S1/HostTypedForkPostProbe.lean)
+adds a caller to the real round-trip worker. Five U16 inputs cover
+both sides of wraparound. All five success-path claims hold after a
+join. Requiring them after a refusal fails on every input. Two shared
+clauses hold on both paths. The checker rejects a missing target in
+the untaken arm, a zero scan depth and either zero fuel bound.
+These checks cover a single typed fork. Other interleavings, callbacks
+and the OS implementation remain open.
 
 Reproduce the proof using the task allowances command above. For the
 plan and rejection controls, run the following from the repository root
@@ -45430,18 +45457,18 @@ sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
 S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
 ```
 
-The full list of roots was 6,881 bytes. The old 4,096-byte argument
+The full list of roots was 6,924 bytes. The old 4,096-byte argument
 buffer refused it before the import walk. The scheduler now passes
 the names in a file and checks the list again after replay. The
 negative control puts a missing module after 5,120 bytes of valid
 names. The Windows x64 and Linux staging tools produced identical
-schedules and file contents for all 4,373 files across 814 layers,
+schedules and file contents for all 4,387 files across 814 layers,
 including shared dependencies and generated Echo inputs. The Windows
 x64 scheduler probe produced 12 I/O histories. The Makoto checker
 accepted the full list and rejected all 12 single-history omissions.
 
-The kernel replay checked 48,122 theorem declarations in 3,063 modules.
-The audit lists 8,808 targets and 8,805 distinct names. The earlier
+The kernel replay checked 48,179 theorem declarations in 3,077 modules.
+The audit lists 8,826 targets and 8,823 distinct names. The earlier
 list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
 each. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768

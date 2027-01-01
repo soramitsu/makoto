@@ -433,8 +433,20 @@ cover both a running worker and one that has already finished.
 uses an earlier Core pool and a later worker return. Given matching
 counters and the caller and worker IDs, a permitted spawn followed
 by a blocking join produces the required reservation in the model.
-Proving that these were the actual instructions between those two
-points remains open.
+That argument leaves the intervening instructions unspecified.
+
+[The typed replay](../formal/lean/audit/S1/WindowsWorkerEntry.lean)
+checks those instructions for an entry with one caller and one
+worker. It follows the decoded spawn, the option match and the
+blocking join. Both Core cursors return the same result. The Windows
+list model copies the worker's value to that caller and permanently
+removes the worker. [The two-outcome check](../formal/lean/audit/S1/WindowsWorkerOutcomes.lean)
+also takes the empty-handle branch from the same spawn. The caller's
+postconditions must hold for both results on the supplied input.
+A failed allocation leaves the next Windows ID at 2. Failed thread
+creation after assigning ID 2 advances it to 3. The check requires
+both paths to fit their budgets. Arbitrary task interleavings and
+correspondence with native memory and OS wakeups remain open.
 
 The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
 reads the entry from that same Core and requires a body for every

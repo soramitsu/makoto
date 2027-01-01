@@ -6237,8 +6237,12 @@ differ. [The combined check](WindowsWorkerMatched.lean) derives the
 earlier pool's ID bounds from the checked Core prefix. Given matching
 IDs, a synchronized counter and space for the launch, it constructs
 the local spawn and immediate join followed by publication of the
-later return value. The intervening instructions and the OS execution
-still require separate proofs.
+later return value. That result leaves the intervening instructions
+unspecified. [The live join proof](WindowsWorkerReceipt.lean) starts
+with an empty peer queue and a decoded spawn, followed by local
+caller steps and a decoded join. If the join leaves the system live,
+the allocation succeeded, the join consumed the fresh handle and
+the caller held no locks.
 
 [The fork transfer](HostTypedForkTransfer.lean) starts
 at a decoded spawn with [checked arguments](HostTypedSpawnSite.lean).
@@ -6326,6 +6330,26 @@ scalar expressions against the original inputs, final store and
 actual return. The result holds for the checked invocation under
 every interpretation. Unsupported expressions or exhausted
 evaluation bounds refuse this stronger check.
+
+[The Windows invocation check](WindowsWorkerChecked.lean) adds a
+scan of spawn and callback targets, including the untaken arms.
+[Replay](WindowsWorkerReplay.lean) uses the same answers for the
+parent's handle, the actual blocking join and the worker's
+[last tick](WindowsWorkerCut.lean). The final task-machine response
+records the typed value. The [list trace](WindowsWorkerSequence.lean)
+reserves the worker, publishes the result, copies it to the caller
+and rules out a later use of the row. Earlier failures may have
+advanced the Windows counter.
+
+[The paired check](WindowsWorkerBranches.lean) computes the caller
+prefix once and checks both replies at the same captured spawn.
+[Recovery](WindowsWorkerRecovery.lean) leaves no new stack or
+handle and distinguishes allocation failure from a failed creation
+after ID assignment. [Both paths](WindowsWorkerOutcomes.lean) run
+from the entry on both cursors for every scheduler seed and satisfy
+the same nonempty postcondition list. This covers the checked
+arguments, oracle and bounds. Other peer queues, arbitrary service
+interleavings and the OS implementation still need separate proofs.
 
 [The file check](HostTypedBindingsPair.lean) recomputes each Core
 digest, ordered base and certificate address. It checks the build

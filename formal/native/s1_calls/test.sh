@@ -124,6 +124,21 @@ printf '%s\n' 'Echo checked worker ticks 94, 99 and 106, two schedules with live
 test "$(cat result)" = ok
 sed 's/105-step worker/106-step worker/' duration >bad
 reject probe task-levels HostWorkerProbe bad
+printf '%s\n' '32 decoded spawn, blocking join and return runs with exact wake logs.' \
+    '128 wrong handle, refusal, detach and return budget controls.' >joined
+"$bin" probe task-levels WindowsWorkerExecutionProbe joined >result
+test "$(cat result)" = ok
+sed 's/128 wrong/127 wrong/' joined >bad
+reject probe task-levels WindowsWorkerExecutionProbe bad
+printf '%s\n' 'Both launch outcomes met two shared postconditions at five inputs. Rejected five success-only claims and two fuel cuts.' \
+    'Windows checked five joined invocations and refused zero scan depth and a missing spawn target.' \
+    'Five caller postconditions at five inputs, including both sides of U16 wrap.' \
+    'Rejected false, unsupported and empty contracts with successful ordinary runs.' \
+    'Rejected wrong inputs, mutable stores, results and unsupported expressions.' >joined
+"$bin" probe task-levels HostTypedForkPostProbe joined >result
+test "$(cat result)" = ok
+sed 's/missing spawn target/valid spawn target/' joined >bad
+reject probe task-levels HostTypedForkPostProbe bad
 printf '%s\n' 'Echo reached both spawn alternatives on 9 environment settings. Checked 9 handoffs, 18 entry limits, 4 positive waiters and 8 old driver failures.' >variable
 "$bin" probe task-levels HostTaskVariableProbe variable >result
 test "$(cat result)" = ok
