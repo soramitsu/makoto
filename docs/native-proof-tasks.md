@@ -8172,6 +8172,25 @@ gzip -dc toolchain/seed.c.gz | cmp - target/toolchain/makoto-seed.c
 PATH=/usr/bin:/bin sh toolchain/kit.sh
 ```
 
+To repeat the [two historical standard imports](../toolchain/source-imports-test.sh),
+run `PATH=/usr/bin:/bin sh toolchain/source-imports-test.sh target/toolchain`.
+The test assembles a temporary package driver and verifier with
+[`big_bits` from `cb5809ab0` and `word_search` from its parent](../toolchain/source-pinned/standard/).
+The original source identities, statement archives and serialized receipt
+digests in [the payload inventory](../toolchain/maintainer/standard-payloads)
+cover 120 and 344 statements respectively. The test also checks that the
+current verifier refuses these receipts on the expanded modules. Both
+locked compiler modes run all 40 and 57 examples on the current imports
+and on explicit copies of the checkout modules.
+
+The bootstrap verifier leaves both expanded imports open after the
+addition of `to_hex` and `find_sorted64`. In a separate S0 check, the
+Makoto package tool built at `b8d551045` replayed 159 and 374
+obligations for the current imports using `makoto-linear/4`. Each probe
+passed unreviewed release verification under a local policy matching its
+declared capabilities. A locked rebuild reproduced the lock, executable,
+Ofuda and evidence files in each case.
+
 For the S0 starting executable, use an immutable installed Kamotsu.
 `KAMOTSU="$(command -v kamotsu)" PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --qualify`
 rehearses the native release, verification and locked build in a disposable

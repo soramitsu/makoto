@@ -3,10 +3,11 @@
 # changed goal and the package hash when testing false propositions.
 set -eu
 export LC_ALL=C
-test "$#" = 3
+test "$#" = 4
 derive=$1
 driver=$2
 standard=$3
+current=$4
 work=$(mktemp -d "${TMPDIR:-/tmp}/makoto-big-bits.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -81,10 +82,15 @@ check() {
 }
 printf 'use std::big_bits::load_le;\nfn main() {}\n' > "$pkg/src/main.mkt"
 check 84a0ebdc540b7c05a2c72202fc28a1b2b63e586d328d4520c1a32399c07a2de3
+record=$(awk '$1 == "big_bits"' "$(dirname "$0")/maintainer/standard-payloads")
+test "$record" = "big_bits load_le $(digest < "$work/wire") $(cat "$work/pin")"
+# The original receipt cannot cover the import that now includes to_hex.
+(derive=$current/makoto-derive; reject 1 source-payload-v2 "$pkg" "$work/pin" "$work/wire")
+sh "$(dirname "$0")/source-module-examples.sh" "$current/makoto-package" "$pkg" "$work" 40
 printf 'mod test;\nuse test::load_le;\nfn main() {}\n' > "$pkg/src/main.mkt"
 cp "$standard/big_bits.mkt" "$pkg/src/test.mkt"
 cp "$standard/big_bits.spec.mkt" "$pkg/src/test.spec.mkt"
-sh "$(dirname "$0")/source-module-examples.sh" "$driver" "$pkg" "$work" 40
+sh "$(dirname "$0")/source-module-examples.sh" "$current/makoto-package" "$pkg" "$work" 40
 
 # The observer archive predates to_hex. Mutate the exact implementation
 # and companion from the verified import, removing the frame separator.

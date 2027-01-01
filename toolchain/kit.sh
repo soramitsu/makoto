@@ -54,6 +54,7 @@ for module in leb128 symbolic_bytes big_endian binary_io binary64 byte_ranges by
     cp "std/$module.mkt" "std/$module.spec.mkt" "$kit/std/"
 done
 cp std/bytes.proof.mkt std/little_endian.proof.mkt "$kit/std/"
+cp toolchain/maintainer/standard-source.mkt toolchain/maintainer/standard-payloads "$kit/toolchain/maintainer/"
 cp -R toolchain/maintainer/integer-vectors toolchain/maintainer/linked-lemma toolchain/maintainer/linked-scripts "$kit/toolchain/maintainer/"
 cp -R toolchain/maintainer/integer toolchain/maintainer/integer-literals toolchain/maintainer/integer-ranges "$kit/toolchain/maintainer/"
 cp toolchain/maintainer/array-types.pins "$kit/toolchain/maintainer/"
