@@ -120,7 +120,9 @@ expect 1 "$tmp/log" --rules=1 "--output=$tmp/none" "$kernel" "$tmp/build" "$tmp/
 says "$tmp/log" 'the Core program is not valid'
 mkdir "$tmp/taken"
 expect 3 "$tmp/log" --rules=1 "--output=$tmp/taken" "$kernel" "$tmp/build" "$core"
-says "$tmp/log" "cannot create $tmp/taken"
+taken=$tmp/taken
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) taken=$(cygpath -m -- "$taken") ;; esac
+says "$tmp/log" "cannot create $taken"
 expect 2 "$tmp/log" --rules=3 "$kernel" "$tmp/build" "$core"
 expect 2 "$tmp/log" --rules=1 "$kernel" "$tmp/build"
 [ ! -e "$tmp/none" ] || fail "a refusal left an output directory"
