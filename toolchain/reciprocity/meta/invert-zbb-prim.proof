@@ -1,0 +1,67 @@
+; Rule handles are indexed from zero. Only the installed prefix is
+; required to be visible, and the same handles survive arena growth.
+(def ZbbTable (-> CxView BiI RwAddr JzSafe)
+  (fn view CxView n BiI rules RwAddr S RwAddr
+    (Pi i BiI (-> (BiLt i n) (KzSeen view S (rules i))))))
+
+; PRIM compares the payload with zero and the rule count. The type
+; store uses the rule at the predecessor of that one-based payload.
+(def ZbbPrim (-> JwIndex JzAddr JzSize BiI CxMux BiI RwAddr MsWord MsWord JzFlow)
+  (fn idx JwIndex addr JzAddr len JzSize max BiI pick CxMux n BiI rules RwAddr root MsWord x MsWord
+      S RwAddr mid BiI E RwAddr r BiI w MsWord
+    (And (Not (McWordEq x McZero))
+      (And (BiLe (idx x) n)
+        (Pi Q Prop
+          (-> (Pi i BiI
+                (-> (BiEq (BiS i) (idx x))
+                    (ZadSave idx addr len max pick root (rules i) S mid E r w) Q))
+              Q))))))
+
+(thm ZbbTables
+  (Pi view CxView n BiI rules RwAddr
+    (ZbbCarry view (ZbbTable view n rules)))
+  (fn view CxView n BiI rules RwAddr S RwAddr E RwAddr
+      prefix (McPrefix (view S) (view E)) table (ZbbTable view n rules S)
+      i BiI inside (BiLt i n)
+    (ZavKeep view S E (rules i) prefix (table i inside))))
+
+; Transfer nonzero through the word round trip. Injectivity identifies
+; the index supplied by the save with the visible rule from ZbaLookup.
+(thm ZbbPrimitive
+  (-> BiInj BiSep
+    (Pi view CxView lo JzSafe P JzSafe word RwAddr idx JwIndex addr JzAddr len JzSize max BiI
+        pick CxMux n BiI rules RwAddr root MsWord x MsWord S RwAddr mid BiI E RwAddr r BiI w MsWord
+      (-> (BiNat n) (Pi v MsWord (McWordEq (word (idx v)) v)) (McWordEq (word BiZ) McZero)
+          (ZfChange view ZkAny idx addr len max pick lo)
+          (ZajEdits view lo idx addr len pick)
+          (ZfMemos view lo idx addr len max pick P)
+          (lo S) (KzSeen view S root) (P S) (ZbbTable view n rules S)
+          (ZbbPrim idx addr len max pick n rules root x S mid E r w)
+          (And (P E) (ZawDone view lo S E w)))))
+  (fn inj BiInj sep BiSep view CxView lo JzSafe P JzSafe word RwAddr idx JwIndex addr JzAddr
+      len JzSize max BiI pick CxMux n BiI rules RwAddr root MsWord x MsWord
+      S RwAddr mid BiI E RwAddr r BiI w MsWord
+      nat (BiNat n) back (Pi v MsWord (McWordEq (word (idx v)) v)) zero (McWordEq (word BiZ) McZero)
+      change (ZfChange view ZkAny idx addr len max pick lo)
+      writes (ZajEdits view lo idx addr len pick) memos (ZfMemos view lo idx addr len max pick P)
+      start (lo S) seen (KzSeen view S root) past (P S) table (ZbbTable view n rules S)
+      run (ZbbPrim idx addr len max pick n rules root x S mid E r w)
+    (let j (idx x)
+    (let save (fn i BiI (ZadSave idx addr len max pick root (rules i) S mid E r w))
+    (let selected (Pi Q Prop (-> (Pi i BiI (-> (BiEq (BiS i) j) (save i) Q)) Q))
+    (let goal (And (P E) (ZawDone view lo S E w))
+      (run goal
+        (fn nz (Not (McWordEq x McZero)) rest (And (BiLe j n) selected)
+          (let positive (fn eq (BiEq j BiZ)
+                (nz (back x (fn v MsWord (McWordEq v McZero))
+                  (BiSym j BiZ eq (fn k BiI (McWordEq (word k) McZero)) zero))))
+            (rest goal
+              (fn bound (BiLe j n) choose selected
+                (ZbaLookup inj sep j n view S rules table nat positive bound goal
+                  (fn u BiI found (BiEq (BiS u) j) inside (BiLt u n) visible (KzSeen view S (rules u))
+                    (choose goal
+                      (fn i BiI index (BiEq (BiS i) j) store (save i)
+                        (let same (inj u i (BiSym (BiS i) j index (BiEq (BiS u)) found))
+                        (let value (same (fn k BiI (KzSeen view S (rules k))) visible)
+                          (ZbbSave inj sep view lo P idx addr len max pick root (rules i) S S mid E r w
+                            change writes memos seen (PnIdentity (view S)) start value store past))))))))))))))))))

@@ -1,0 +1,56 @@
+; Separate the three additional synthesis paths from the previous
+; SORT, LOCAL and binder layer. The final alternative still has its
+; own tag tests. A failing selected branch does not try a later one.
+(def ZbbSelect (-> Prop Prop Prop JzFlow JzFlow JzFlow JzFlow JzFlow)
+  (fn prim Prop app Prop bind Prop A JzFlow B JzFlow C JzFlow D JzFlow
+      S RwAddr b BiI E RwAddr r BiI w MsWord
+    (CxOk (CxIf prim (JzSend A)
+            (CxIf app (JzSend B)
+              (CxIf bind (JzSend C) (JzSend D)))) S b (CxExit E r w))))
+(thm ZbbSelectMono
+  (Pi p Prop q Prop t Prop A JzFlow B JzFlow C JzFlow D JzFlow
+      F JzFlow G JzFlow H JzFlow
+    (-> (ZakFlow B F) (ZakFlow C G) (ZakFlow D H)
+        (ZakFlow (ZbbSelect p q t A B C D) (ZbbSelect p q t A F G H))))
+  (fn p Prop q Prop t Prop A JzFlow B JzFlow C JzFlow D JzFlow F JzFlow G JzFlow H JzFlow
+      child (ZakFlow B F) body (ZakFlow C G) old (ZakFlow D H)
+      S RwAddr b BiI E RwAddr r BiI w MsWord
+    (let choose (fn U JzFlow V JzFlow (CxIf t (JzSend U) (JzSend V)))
+    (let tail (fn X JzFlow U JzFlow V JzFlow (CxIf q (JzSend X) (choose U V)))
+    (let last (ZakIf t (JzSend C) (JzSend G) (JzSend D) (JzSend H)
+          (ZakSend C G body) (ZakSend D H old))
+    (let next (ZakIf q (JzSend B) (JzSend F) (choose C D) (choose G H)
+          (ZakSend B F child) last)
+      (ZakIf p (JzSend A) (JzSend A) (tail B C D) (tail F G H) (ZakRef (JzSend A)) next
+        S b (CxExit E r w) (fn X RwAddr j BiI False) False)))))))
+(thm ZbbSplit
+  (Pi p Prop q Prop t Prop A JzFlow B JzFlow C JzFlow D JzFlow
+      S RwAddr b BiI E RwAddr r BiI w MsWord
+    (-> (ZbbSelect p q t A B C D S b E r w)
+        (Pi Q Prop
+          (-> (-> p (A S b E r w) Q)
+              (-> (Not p) q (B S b E r w) Q)
+              (-> (Not p) (Not q) t (C S b E r w) Q)
+              (-> (Not p) (Not q) (Not t) (D S b E r w) Q) Q))))
+  (fn p Prop q Prop t Prop A JzFlow B JzFlow C JzFlow D JzFlow
+      S RwAddr b BiI E RwAddr r BiI w MsWord run (ZbbSelect p q t A B C D S b E r w)
+      Q Prop prim (-> p (A S b E r w) Q)
+      app (-> (Not p) q (B S b E r w) Q)
+      bind (-> (Not p) (Not q) t (C S b E r w) Q)
+      other (-> (Not p) (Not q) (Not t) (D S b E r w) Q)
+    (let ok (CxExit E r w)
+    (let leave (fn F JzFlow send (CxOk (JzSend F) S b ok)
+          (send (F S b E r w)
+            (fn H RwAddr n BiI v MsWord call (F S b H n v) exit (ok H n v)
+              (exit (F S b) call))))
+    (let last (CxIf t (JzSend C) (JzSend D))
+    (let next (CxIf q (JzSend B) last)
+      (CxCase p (JzSend A) next S b ok run Q
+        (fn tag p a (CxOk (JzSend A) S b ok) (prim tag (leave A a)))
+        (fn np (Not p) more (CxOk next S b ok)
+          (CxCase q (JzSend B) last S b ok more Q
+            (fn tag q call (CxOk (JzSend B) S b ok) (app np tag (leave B call)))
+            (fn nq (Not q) rest (CxOk last S b ok)
+              (CxCase t (JzSend C) (JzSend D) S b ok rest Q
+                (fn tag t c (CxOk (JzSend C) S b ok) (bind np nq tag (leave C c)))
+                (fn nt (Not t) d (CxOk (JzSend D) S b ok) (other np nq nt (leave D d))))))))))))))

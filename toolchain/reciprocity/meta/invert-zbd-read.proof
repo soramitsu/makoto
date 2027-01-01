@@ -1,0 +1,45 @@
+; Atom lookup is the compact reader with the arena calls interpreted
+; at their physical states. The outer callback stays arbitrary.
+(def ZbdRead (-> RwAddr KzNode (-> MsState RwAddr) (-> MsState BiI)
+                JwIndex JfAddr PzOuterCall NeRead)
+  (fn word RwAddr actual KzNode heap (-> MsState RwAddr) budget (-> MsState BiI)
+      idx JwIndex at JfAddr outer PzOuterCall
+    (let node (ZbdNode word actual heap budget)
+      (NeNamed PkSmallFixed (PzEmit node word PkSmallFixed) (NeLiteral (PvLiteral node word))
+        (NeSmallLookup idx at (PzBound node word) outer)))))
+(thm ZbdChoice
+  (Pi cond PtTest yes NeRead no NeRead s ByteStream i BiI j BiI name MdName F RwAddr n BiI S MsState x MsWord T MsState Q Prop
+    (-> (NeIf cond yes no s i j name F LtGlobals n S x T)
+        (-> (yes s i j name F LtGlobals n S x T) Q)
+        (-> (no s i j name F LtGlobals n S x T) Q) Q))
+  (fn cond PtTest yes NeRead no NeRead s ByteStream i BiI j BiI name MdName F RwAddr n BiI S MsState x MsWord T MsState Q Prop
+      run (NeIf cond yes no s i j name F LtGlobals n S x T)
+      good (-> (yes s i j name F LtGlobals n S x T) Q)
+      bad (-> (no s i j name F LtGlobals n S x T) Q)
+    (let p (cond (s i) name)
+    (let y (yes s i j name F LtGlobals n S x T)
+    (let z (no s i j name F LtGlobals n S x T)
+      (right (BiLt i j) (PkIf p y z) run Q
+        (fn a (And p y) (good (right p y a)))
+        (fn b (And (Not p) z) (bad (right (Not p) z b)))))))))
+(thm ZbdReadLeaf
+  (-> BiSep
+    (Pi word RwAddr actual KzNode heap (-> MsState RwAddr) budget (-> MsState BiI)
+        idx JwIndex at JfAddr outer PzOuterCall s ByteStream i BiI j BiI name MdName F RwAddr n BiI S MsState x MsWord T MsState
+      (-> (ZbdRead word actual heap budget idx at outer s i j name F LtGlobals n S x T)
+          (ZazParse word actual (heap S) (budget S) (heap T) (budget T) x))))
+  (fn sep BiSep word RwAddr actual KzNode heap (-> MsState RwAddr) budget (-> MsState BiI)
+      idx JwIndex at JfAddr outer PzOuterCall s ByteStream i BiI j BiI name MdName F RwAddr n BiI S MsState x MsWord T MsState
+      atom (ZbdRead word actual heap budget idx at outer s i j name F LtGlobals n S x T)
+    (let node (ZbdNode word actual heap budget)
+    (let fixed (NeFixed PkSmallFixed (PzEmit node word PkSmallFixed))
+    (let number (NeLiteral (PvLiteral node word))
+    (let local (NeSmallLookup idx at (PzBound node word) outer)
+    (let goal (ZazParse word actual (heap S) (budget S) (heap T) (budget T) x)
+      (ZbdChoice (PtKnown PkSmallFixed) fixed (NeIf PtDigit number local)
+        s i j name F n S x T goal atom
+        (ZbdFixed word actual heap budget s i j name F n S x T)
+        (fn rest (NeIf PtDigit number local s i j name F LtGlobals n S x T)
+          (ZbdChoice PtDigit number local s i j name F n S x T goal rest
+            (ZbdNumber word actual heap budget s i j name F n S x T)
+            (ZbdLookup sep word actual heap budget idx at outer s i j name F n S x T)))))))))))

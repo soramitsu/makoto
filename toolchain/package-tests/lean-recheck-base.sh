@@ -2,6 +2,17 @@
 # approved check does not use that copy, and one that is refused withdraws its
 # receipt.
 . "$here/lib-recheck.sh"
+
+# Without the pinned Lean neither part passes. Each says so, and check.sh ends
+# with status 3. A host without Lean shows that by itself.
+for part in lean-recheck lean-recheck-base; do
+    ended=0
+    ELAN_HOME="$work/absent" PATH=/usr/bin:/bin sh "$here/check.sh" --program "$tool" $part > "$log/absent" 2>&1 || ended=$?
+    must test "$ended" = 3
+    must grep -qx "package-tests $part: SKIPPED, because the pinned Lean 4.30.0 is not installed" "$log/absent"
+    note "$part without the pinned Lean: skipped, status 3"
+done
+
 new_package app
 approve app check
 note 'without approval'

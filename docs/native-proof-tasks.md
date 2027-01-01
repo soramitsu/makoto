@@ -817,11 +817,27 @@ and a lower bound of 13 on the bucket count.
 derives the physical history, local trace and visible root for
 a [parse after a sequence of primitive checks](../toolchain/reciprocity/metatheory.md#primitive-sequences-and-the-next-parse).
 The rule at the predecessor of each valid one-based PRIM index is
-still visible. Derive this projection from the actual eleven calls,
-reader operations and rule writes. The second fixed type already
-requires synthesis on uncached APP and PRIM rows. Account for
-previous cache entries, global lookups and closure of the parsed
-root with a nonzero fresh counter.
+still visible.
+
+[ZbbFirst](../toolchain/reciprocity/meta/invert-zbb-first.goal)
+extends the allocation history through synthesis of that root.
+It covers PRIM, APP and LET in addition to SORT, LOCAL, PI and LAM,
+with a restricted positive comparison. [ZbcFirst](../toolchain/reciprocity/meta/invert-zbc-first.goal)
+derives the sequence and capacity bound from eleven projected
+registrations with separate rule buffers. [ZbdFirst](../toolchain/reciprocity/meta/invert-zbd-first.goal)
+uses the [compact reader with zero globals](../toolchain/reciprocity/metatheory.md#from-reader-calls-to-the-allocation-trace)
+for the eleven literals and the type of the first declaration.
+[ZbeFirst](../toolchain/reciprocity/meta/invert-zbe-first.goal)
+extends this path through `sort_of` and the body parse. It proves
+[absence of free locals](../toolchain/reciprocity/metatheory.md#free-locals-in-the-first-declaration)
+and zero at offset four for the type, body and eleven saved rules
+in the body's exit heap, even with an advanced fresh counter.
+
+Derive the projected batch, reader, synthesis and sort calls from
+execution. Establish the heap laws, including the representation
+of the maximum free serial. Extend the proof to global lookup and
+sealing, prove that previous cache entries remain valid, and connect
+the two field reads to body checking and name installation.
 
 Construct [ZavFields](../toolchain/reciprocity/meta/invert-zav-step.proof)
 and [ZaxData](../toolchain/reciprocity/meta/invert-zax-head.proof)
@@ -936,7 +952,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ```
 
-Normal and sanitizer replay each checked 4,445 theorems with 3,255
+Normal and sanitizer replay each checked 4,523 theorems with 3,333
 required conclusions. The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 lists the staged runs.
 The first six covered 474 controls through `NvStable`. The next six added
@@ -1094,7 +1110,13 @@ edits, 36 changes to conclusions and nine changes to definitions.
 The constructor and entry proofs added 137 proof edits, 69 changes
 to conclusions and 35 definition changes. Primitive sequences added
 51 proof edits, 25 changes to conclusions and 13 definition changes.
-Counting each case once gives a staged total of 7,873.
+Synthesis with the rule table added 147 proof edits, 64 changes
+to conclusions and 56 definition changes. Vector registration added
+51 proof edits, 25 changes to conclusions and 20 definition changes.
+Reader calls added 86 proof edits, 36 changes to conclusions and 25
+definition changes. The free-local result added 134 proof edits,
+65 changed conclusions and 24 definition changes. Counting each
+case once gives a staged total of 8,606.
 The independent checker exhausted its budget on the 2,844-theorem
 input. Enlarging its term table reduced collision scans while
 preserving the fuel, depth and node limits. Both rebuilt checkers
@@ -1357,6 +1379,24 @@ the [241 parser and 89 sequence changes](../toolchain/reciprocity/metatheory.md#
 Each rejected reversed membership. The separate checker also rejected
 all 48 definition changes on the respective full books, as well as
 changed budgets, a reversed earlier conclusion and a wrong PRIM index.
+
+The next [three stages](../toolchain/reciprocity/metatheory.md#checking-rule-access-and-the-startup-reader)
+added 59 theorems with 59 required conclusions. The books use
+123,751,980, 123,968,415 and 124,113,586 work units respectively.
+The last input has 9,507,876 bytes. The three builds checked 510
+new controls in groups and repeated 45 logic and framing tests.
+The separate build also checked every new definition change against
+the corresponding full book.
+
+The [free-local stage](../toolchain/reciprocity/metatheory.md#checking-the-free-local-field)
+added 19 theorems and 19 required conclusions. The 9,601,743-byte
+book used 124,937,168 work units. Ordinary, separate and sanitizer
+builds accepted it, ran 45 logic and framing tests and rejected all
+223 new controls. The pinned-seed checker agreed. The separate build
+rejected the 24 definition edits, a wrong field offset and exchanged
+body budgets on the full book. Reproduce the positive input with
+`PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory-book proof.hol`
+with a fresh output path.
 The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 gives the comparison on the same input and the scope of staged tests.
 Both dependent builds verified

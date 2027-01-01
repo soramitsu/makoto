@@ -206,6 +206,8 @@ sh data_call.sh --family vectors --archive /path/to/new/folder
 The [native replay](../../../native/raw_runs/src/packets.mkt) checks
 the original logs and constructs the complete report. The digests of the
 generator, the interpreter and the validator stand beside the report.
+`--archive` accepts only the report with SHA-256
+`4fa0377bde270367d12dea0a1c2322f1e5a7352849a8d2fa724caadb9e2a1b8f`.
 
 A Rust generator wrote these programs first. Its report on the proofs of
 `99ee3e40` with the plan of `64e4720f` has SHA-256

@@ -1,0 +1,94 @@
+; Start with an empty rules vector. Its uninitialized words are arbitrary.
+; Each push stores exactly the handle returned by this telescope call.
+(def ZbcBuild (-> (-> RwAddr BiI JzFlow) BiI RwAddr BiI RwAddr BiI BiI RwAddr BiI Prop)
+  (fn step (-> RwAddr BiI JzFlow) max BiI origin RwAddr before BiI
+      H RwAddr c BiI n BiI rules RwAddr cap BiI
+    (Pi R (-> RwAddr BiI BiI RwAddr BiI Prop)
+      (-> (Pi A RwAddr (R origin before BiZ A BiZ))
+          (Pi F RwAddr b BiI j BiI A RwAddr size BiI G RwAddr m BiI t MsWord B RwAddr next BiI
+            (-> (R F b j A size) (step A j F b G m t) (IlPush A j size max t B next)
+                (R G m (BiS j) B next)))
+          (R H c n rules cap)))))
+(thm ZbcBuildNil
+  (Pi step (-> RwAddr BiI JzFlow) max BiI origin RwAddr before BiI A RwAddr
+    (ZbcBuild step max origin before origin before BiZ A BiZ))
+  (fn step (-> RwAddr BiI JzFlow) max BiI origin RwAddr before BiI A RwAddr
+      R (-> RwAddr BiI BiI RwAddr BiI Prop)
+      base (Pi X RwAddr (R origin before BiZ X BiZ))
+      snoc (Pi F RwAddr b BiI j BiI X RwAddr size BiI G RwAddr m BiI t MsWord Y RwAddr next BiI
+        (-> (R F b j X size) (step X j F b G m t) (IlPush X j size max t Y next)
+            (R G m (BiS j) Y next)))
+    (base A)))
+(thm ZbcBuildSnoc
+  (Pi step (-> RwAddr BiI JzFlow) max BiI origin RwAddr before BiI
+      F RwAddr b BiI j BiI A RwAddr size BiI G RwAddr m BiI t MsWord B RwAddr next BiI
+    (-> (ZbcBuild step max origin before F b j A size)
+        (step A j F b G m t) (IlPush A j size max t B next)
+        (ZbcBuild step max origin before G m (BiS j) B next)))
+  (fn step (-> RwAddr BiI JzFlow) max BiI origin RwAddr before BiI
+      F RwAddr b BiI j BiI A RwAddr size BiI G RwAddr m BiI t MsWord B RwAddr next BiI
+      prior (ZbcBuild step max origin before F b j A size)
+      call (step A j F b G m t) push (IlPush A j size max t B next)
+      R (-> RwAddr BiI BiI RwAddr BiI Prop)
+      base (Pi X RwAddr (R origin before BiZ X BiZ))
+      snoc (Pi U RwAddr s BiI i BiI X RwAddr p BiI V RwAddr r BiI v MsWord Y RwAddr q BiI
+        (-> (R U s i X p) (step X i U s V r v) (IlPush X i p max v Y q)
+            (R V r (BiS i) Y q)))
+    (snoc F b j A size G m t B next (prior R base snoc) call push)))
+
+; At each length the sequence can be replayed with any later vector
+; that still agrees on the registered handles. IlPushed supplies both
+; the old prefix and the new entry, including when storage moves.
+(thm ZbcBuilt
+  (-> BiInj BiSep
+    (Pi step (-> RwAddr BiI JzFlow) max BiI origin RwAddr before BiI
+        H RwAddr c BiI n BiI rules RwAddr cap BiI
+      (-> (BiNat max) (ZbcStable step)
+          (ZbcBuild step max origin before H c n rules cap)
+          (And (HvValid n cap max) (ZbbSequence (step rules) origin before H c n rules)))))
+  (fn inj BiInj sep BiSep step (-> RwAddr BiI JzFlow) max BiI origin RwAddr before BiI
+      H RwAddr c BiI n BiI rules RwAddr cap BiI
+      number (BiNat max) stable (ZbcStable step)
+      build (ZbcBuild step max origin before H c n rules cap)
+    (let replay (fn F RwAddr b BiI j BiI A RwAddr
+          (Pi D RwAddr (-> (ZbcSame j A D) (ZbbSequence (step D) origin before F b j D))))
+    (let result (fn F RwAddr b BiI j BiI A RwAddr size BiI
+          (And (BiNat j) (And (HvValid j size max) (replay F b j A))))
+    (let pack (fn F RwAddr b BiI j BiI A RwAddr size BiI
+          nat (BiNat j) valid (HvValid j size max) run (replay F b j A)
+          (pair (BiNat j) (And (HvValid j size max) (replay F b j A)) nat
+            (pair (HvValid j size max) (replay F b j A) valid run)))
+    (let base (fn A RwAddr
+          (pack origin before BiZ A BiZ (BiSelf BiZ)
+            (pair (BiLe BiZ BiZ) (BiLe BiZ max) (BiSelf BiZ) number)
+            (fn D RwAddr empty (ZbcSame BiZ A D)
+              (ZbbSequenceNil (step D) origin before D))))
+    (let snoc (fn F RwAddr b BiI j BiI A RwAddr size BiI G RwAddr m BiI t MsWord B RwAddr next BiI
+          prior (result F b j A size) call (step A j F b G m t) push (IlPush A j size max t B next)
+          (let goal (result G m (BiS j) B next)
+            (prior goal
+              (fn nat (BiNat j) data (And (HvValid j size max) (replay F b j A))
+                (data goal
+                  (fn valid (HvValid j size max) earlier (replay F b j A)
+                    (IlPushed inj sep A j size max t B next nat valid push goal
+                      (fn fits (HvValid (BiS j) next max) cells (And (McWordEq t (B j)) (ZbcSame j A B))
+                        (let stored (left (McWordEq t (B j)) (ZbcSame j A B) cells)
+                        (let saved (right (McWordEq t (B j)) (ZbcSame j A B) cells)
+                          (pack G m (BiS j) B next (BiNext BiZ j nat) fits
+                            (fn D RwAddr later (ZbcSame (BiS j) B D)
+                              (let prefix (fn i BiI lt (BiLt i j)
+                                    (RwTrans (A i) (B i) (D i) (saved i lt)
+                                      (later i (BiNext (BiS i) j lt))))
+                              (let handle (RwTrans t (B j) (D j) stored (later j (BiSelf (BiS j))))
+                                (ZbbSequenceExtend (step D) origin before F b j D G m
+                                  (earlier D prefix)
+                                  (handle (step D j F b G m)
+                                    (stable j A D prefix F b G m t call)))))))))))))))))
+    (let seq (ZbbSequence (step rules) origin before H c n rules)
+    (let goal (And (HvValid n cap max) seq)
+      (build result base snoc goal
+        (fn nat (BiNat n) data (And (HvValid n cap max) (replay H c n rules))
+          (data goal
+            (fn valid (HvValid n cap max) run (replay H c n rules)
+              (pair (HvValid n cap max) seq valid
+                (run rules (fn i BiI lt (BiLt i n) (RwId (rules i))))))))))))))))))

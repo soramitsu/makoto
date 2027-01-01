@@ -245,6 +245,12 @@ call to [derive the exit history](#deriving-the-exit-history).
 [entry history for a constructor tree](#deriving-the-entry-history-from-constructor-calls).
 [ZbaFirst](meta/invert-zba-first.goal) preserves rule handles across
 [primitive checks and the next parse](#primitive-sequences-and-the-next-parse).
+[ZbbFirst](meta/invert-zbb-first.goal) follows [synthesis with an installed rule table](#synthesis-with-an-installed-rule-table).
+[ZbcFirst](meta/invert-zbc-first.goal) derives this result from
+[the eleven projected registrations](#the-eleven-registrations-and-the-next-synthesis).
+[ZbdFirst](meta/invert-zbd-first.goal) supplies the [reader projection](#from-reader-calls-to-the-allocation-trace).
+[ZbeFirst](meta/invert-zbe-first.goal) proves [absence of free locals](#free-locals-in-the-first-declaration)
+for the type and body after the two parses, synthesis and the sort read.
 Connecting the synthesis tree to a production run remains open.
 [LzSound](meta/invert-l-sound.goal) covers the last two calls in
 lambda synthesis. Given the earlier domain and body judgments and
@@ -312,7 +318,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 4,445 theorems and 3,255 required conclusions on identical
+each checked 4,523 theorems and 3,333 required conclusions on identical
 inputs. The count includes both forms of [NoReplay](meta/reader-plain.goal),
 one using `NoRun` and one spelling out its operations. Each extension
 replayed all the derivations and goals.
@@ -573,6 +579,18 @@ has 4,194,301 buckets. Each probe still spends one unit of work.
 | Primitive sequences and the next parse | 4,445 | 3,255 | 51 |
 | Changes to the sequence and lookup conclusions | — | — | 25 |
 | Changes to the telescope and sequence definitions | — | — | 13 |
+| Synthesis with an installed rule table | 4,472 | 3,282 | 147 |
+| Changes to the branch and history conclusions | — | — | 64 |
+| Changes to the recursive synthesis definitions | — | — | 56 |
+| The eleven registrations and the next synthesis | 4,485 | 3,295 | 51 |
+| Changes to the vector and startup conclusions | — | — | 25 |
+| Changes to the vector and batch definitions | — | — | 20 |
+| From reader calls to the allocation trace | 4,504 | 3,314 | 86 |
+| Changes to the reader conclusions | — | — | 36 |
+| Changes to the reader definitions | — | — | 25 |
+| Free locals in the first declaration | 4,523 | 3,333 | 134 |
+| Changes to the closure conclusions | — | — | 65 |
+| Changes to the closure definitions | — | — | 24 |
 
 The first two C readers and the independent checker rejected 65 new inputs
 per build. Of those, 24 were refused by the readers, 21 changed the
@@ -647,7 +665,7 @@ return value and removal of the cache reachability premise. Five
 further checks change the resumed frame, second result, disjointness,
 rule pointer and second call's final heap.
 
-The driver has 7,873 refusal cases. The table counts each case once.
+The driver has 8,606 refusal cases. The table counts each case once.
 Earlier proof and goal prefixes were compared byte for byte. When
 five earlier files received comment edits, the comparison excluded
 only comment lines. The store stage introduced the projected constant
@@ -2000,6 +2018,125 @@ rejected an off-by-one rule lookup, swapped parser budgets and
 all 13 definition changes. The regression checks for the production
 kernels reported above are from the preceding stage. The Makoto
 sources and native inputs matched that snapshot.
+
+#### Checking rule access and the startup reader
+
+Each book extended the preceding derivation and claim streams
+byte for byte. Assembly by the projection driver and separate assembly
+from the preceding book agreed, including the NUL separator. All
+three stages kept the 200,000,000-unit limit. The vector stage also
+introduced three type aliases. No stage added a primitive assumption
+to the HOL checker.
+
+| Last claim | Input bytes | Work used | New theorems | New definitions |
+| --- | ---: | ---: | ---: | ---: |
+| [ZbbFirst](meta/invert-zbb-first.goal) | 9,423,204 | 123,751,980 | 27 | 12 |
+| [ZbcFirst](meta/invert-zbc-first.goal) | 9,464,499 | 123,968,415 | 13 | 5 |
+| [ZbdFirst](meta/invert-zbd-first.goal) | 9,507,876 | 124,113,586 | 19 | 4 |
+
+The ordinary build, a separate compilation of the HOL checker and
+the sanitizer build replayed each full book. The standalone checker
+rebuilt from the pinned seed gave the same verdict. The three builds
+also ran 45 logic and framing controls at each stage. Each group
+below first accepted its own derivations and conclusions. The checks
+then required status 1 and the expected declaration for each change.
+Groups share dependencies. Earlier refusal tests
+ran at their respective stages.
+
+| Group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Common save | 36 | 1 | 9 |
+| PRIM | 48 | 2 | 14 |
+| Binder children and tails | 83 | 3 | 27 |
+| Earlier cases | 70 | 2 | 18 |
+| APP | 63 | 3 | 22 |
+| Comparison | 54 | 1 | 11 |
+| LET | 60 | 2 | 14 |
+| Selection | 11 | 2 | 13 |
+| Recursive layer | 25 | 2 | 10 |
+| Case split | 119 | 2 | 14 |
+| Synthesis induction | 156 | 1 | 11 |
+| Next telescope | 10 | 1 | 10 |
+| Sequence with changing length | 24 | 3 | 17 |
+| Synthesis definitions | 140 | 19 | 56 |
+| Startup | 717 | 1 | 9 |
+| Synthesis after startup | 747 | 1 | 12 |
+| Prefix read | 4 | 1 | 6 |
+| Transfer across buffers | 21 | 4 | 15 |
+| Telescope stability | 22 | 1 | 6 |
+| Vector induction | 27 | 3 | 17 |
+| Eleven calls | 5 | 2 | 16 |
+| Registration | 47 | 1 | 6 |
+| Vector definitions | 46 | 7 | 20 |
+| Synthesis after registration | 764 | 1 | 10 |
+| Leaf and branch calls | 2 | 2 | 14 |
+| Fixed names and numbers | 5 | 3 | 13 |
+| Local lookup | 6 | 1 | 9 |
+| Atom dispatch | 12 | 2 | 11 |
+| Reader binders | 5 | 2 | 17 |
+| Application loop | 2 | 1 | 10 |
+| Reader induction | 21 | 4 | 16 |
+| Literal cursor and stack | 23 | 2 | 12 |
+| Reader link | 24 | 1 | 8 |
+| Reader definitions | 24 | 12 | 25 |
+| First type after the eleven literals | 784 | 1 | 12 |
+
+The three builds rejected reversed membership at `ZazRecursive`
+on every full book. The separate build also rejected 101 changes
+to the 21 new definitions on their respective full books. It
+rejected an off-by-one PRIM index and exchanged parse budgets
+in each of the three last claims. The independent compilation is
+a second build of [meta.mkt](meta.mkt), so its logic and implementation
+remain in the trusted boundary.
+
+At the reader stage, `check.sh dependent` rebuilt the production
+checker with the pinned seed. It checked 1,506 theorems, 708
+definitions and 35 required conclusions. It rejected 15 invalid
+plain streams and 68 invalid certificates. The production joint
+replay recorded above used the same Makoto sources and native
+library at an earlier stage.
+
+#### Checking the free-local field
+
+The book ending at [ZbeFirst](meta/invert-zbe-first.goal) adds 19
+theorems, 19 required conclusions and six definitions. The driver
+assembled the same 9,601,743 bytes as appending the new proofs and
+goals to the two streams from the reader stage. The profiled checker
+used 124,937,168 of 200,000,000 work units. The ordinary, separately
+compiled, sanitizer and pinned-seed builds agreed on the full book.
+
+The first three builds each ran the 45 logic and framing controls
+and rejected the following 223 changes in groups. Each group first
+passed replay of its unmodified input. Counts overlap across groups.
+
+| Group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Occurrence bound | 1 | 1 | 4 |
+| Returned fields | 54 | 1 | 17 |
+| Leaves and forks | 31 | 2 | 13 |
+| Binary constructor | 36 | 1 | 10 |
+| Logical bound and prefix | 17 | 2 | 13 |
+| Physical field | 45 | 1 | 12 |
+| Visible terms | 10 | 1 | 5 |
+| Logical node | 39 | 1 | 7 |
+| Physical node | 3 | 1 | 12 |
+| Constructor step | 14 | 1 | 8 |
+| Parsing | 47 | 1 | 10 |
+| Next rule | 12 | 1 | 12 |
+| Rule table | 23 | 1 | 16 |
+| Final heap | 12 | 1 | 15 |
+| Startup | 740 | 1 | 14 |
+| Body parse | 14 | 1 | 15 |
+| First declaration | 777 | 1 | 16 |
+| Definitions | 93 | 8 | 24 |
+
+All three rejected reversed membership at `ZazRecursive` on the
+full book. The separate checker also rejected reading offset three
+in place of four and exchanging the body parse budgets at
+`ZbeFirst`. It rejected all 24 definition changes on the full book
+at the expected theorems. The production sources and native inputs
+match the reader stage. The dependent and joint runs reported above
+are earlier checks.
 
 #### Earlier checks on the term table and scratch storage
 
@@ -5419,16 +5556,164 @@ the sequence length, [ZbaLookup](meta/invert-zba-lookup.goal)
 supplies the in-range predecessor index and visibility of its rule.
 The length is natural by [ZbaCount](meta/invert-zba-count.goal).
 
-**Scope.** The sequence theorem quantifies over any length, including
-eleven. It assumes the projected calls. The second fixed telescope
-already contains `(P x)` and `(Sub A P)`. The current synthesis
-projection lacks the APP and PRIM miss branches needed there. The
-separate proofs about the literal types and registration vector have
-yet to supply these same physical calls and rule writes. After a
-nonempty sequence, visibility and a local trace alone do not imply
-that the next root has no free locals or that the cache contains no
-previous answers. Applying the typing argument to that state requires
-a proof of closure from parsing and a cache invariant across calls.
+The sequence can have any length. Its synthesis projection covers
+SORT, LOCAL, PI and LAM misses. The second fixed telescope already
+contains `(P x)` and `(Sub A P)`, so it also needs APP and PRIM.
+
+### Synthesis with an installed rule table
+
+[ZbbRun](meta/invert-zbb-run.goal) follows a larger recursive projection.
+It keeps a physical allocation and memo history, a guard on the heap
+and visibility of the returned handle. Earlier rows remain visible.
+The induction starts with a table of visible handles for indices
+below the current length. [ZbbTables](meta/invert-zbb-prim.goal)
+carries it along a heap prefix. The extra branches work as follows.
+
+* [ZbbPrimitive](meta/invert-zbb-prim.proof) uses the positive
+  one-based payload, its bound and the word round trip to identify
+  the predecessor. It uses that entry in the common checked store.
+* [ZbbApply](meta/invert-zbb-apply.proof) follows the function through
+  synthesis and head reduction, reads the PI fields there and checks
+  the argument type against the domain. It opens the body with the
+  original argument in the heap left by the successful comparison.
+* [ZbbLetStep](meta/invert-zbb-let.proof) keeps the effects of checking
+  the value, opens the body with that value and saves the result
+  of synthesizing the opened body.
+
+[ZbbUnfold](meta/invert-zbb-layer.goal) proves both inclusions for
+one unfolding. Nested calls still run the charged guard and cache
+probe. [ZbbComparison](meta/invert-zbb-equal.proof) derives the heap
+and history facts for the positive `TxEqual` paths with identical
+handles or identical head results. It does not cover recursive
+structural comparison or the speculative APP loop.
+
+[ZbbSequenceRun](meta/invert-zbb-sequence.goal) supplies a visibility
+proof for the first `j` entries to the step checking entry `j`.
+The next section proves that synthesis reads only that prefix.
+[ZbbFirst](meta/invert-zbb-first.goal) then follows the next parse
+and synthesis at depth zero. It derives the local traces at both
+counters and visibility of each in-range rule at the final heap.
+Its sequence premise uses a single array indexed at successive lengths.
+
+### The eleven registrations and the next synthesis
+
+The rules vector can move on each reserve. [ZbcRead](meta/invert-zbc-base.proof)
+uses the predecessor equation from the PRIM store to prove that the
+read lies in the live prefix. [ZbcTransfer](meta/invert-zbc-transfer.proof)
+lifts agreement on that prefix through the recursive dispatcher.
+[ZbcTelescope](meta/invert-zbc-telescope.goal) preserves the exact
+parse, synthesis and sort calls when the backing array changes.
+
+[ZbcBuilt](meta/invert-zbc-build.proof) starts with an empty vector
+and arbitrary buffer contents. It applies [IlPushed](meta/loader-store.proof)
+to each reserve and push. Induction keeps the sequence valid in
+every buffer agreeing on the live prefix. The result gives the final
+capacity bounds and the single-array sequence used by `ZbbFirst`.
+In particular, the proof needs no agreement on spare capacity.
+
+[ZbcEleven](meta/invert-zbc-eleven.proof) threads the arena, remaining
+budget, rule buffer and capacity through the eleven literal calls.
+The projected `LtSynth`, `LtReserve` and `LtRule` select depth zero,
+one additional slot and the parsed type handle.
+[ZbcRegistered](meta/invert-zbc-registered.goal) combines the two
+inductions. [ZbcFirst](meta/invert-zbc-first.goal) derives the vector
+bounds and the heap conclusions after the next parse and synthesis
+from this batch instead of assuming the single-array sequence.
+
+**Scope.** This result assumes a successful `ZbcBatch` and a link
+from its byte reader to `ZazParse`. The next result supplies that
+link for the compact reader with zero globals.
+
+### From reader calls to the allocation trace
+
+[ZbdFirst](meta/invert-zbd-first.goal) replaces the reader parameter,
+the link premise and the separate allocation trace for the next
+type with the corresponding reader operations. It covers the
+eleven literal calls followed by the type of the first declaration.
+The theorem takes the starting cursor as a parameter. Connecting it
+to the cursor after the name in [declaration](kernel.mkt) remains
+open. The type parse may stop before the end of the input. The
+result ends after synthesis of the type, before `sort_of`.
+
+* [ZbdNode and ZbdTree](meta/invert-zbd-base.proof) project each
+  reader state to a heap and a budget. The two children of a
+  constructor meet at one state. The constructor runs on the
+  second child's exit state.
+* [ZbdTags](meta/invert-zbd-fixed.proof) checks the tags of all
+  nineteen fixed spellings. [ZbdLookup](meta/invert-zbd-lookup.proof)
+  rules out a global hit because it would require an index less than
+  zero. A local hit creates a BOUND node at the returned distance.
+  [ZbdReadLeaf](meta/invert-zbd-read.proof) also handles the
+  decimal literal path.
+* [ZbdApply](meta/invert-zbd-loop.proof) carries a partial application
+  from the initial state through every argument and APP allocation.
+  [ZbdMore and ZbdNamed](meta/invert-zbd-binders.proof) construct
+  the PI, LAM and LET traces. [ZbdRules](meta/invert-zbd-rules.proof)
+  proves the six cases needed to apply the reader induction.
+* [ZbdClosed](meta/invert-zbd-closed.goal) uses the successful cursor
+  and binder checks to give a call ending at the literal length with
+  zero active names. [ZbdLink](meta/invert-zbd-link.proof) derives
+  the allocation trace for the same endpoints and handle.
+
+**Scope.** The assumptions still include a successful projected
+batch, a reader call and synthesis. The cursor and binder checks are
+part of the batch projection. The proof has yet to derive those
+operations from an execution, connect the observations on reader
+states to the decoder, or justify the guards on recursive node calls.
+The dispatcher groups tags differently from the source. NAT, LIT,
+SUCC, REC and SEALED misses remain open. After startup the counter
+can be nonzero and the cache populated. The next result addresses
+free locals. Typing still needs a semantic cache invariant across calls.
+
+### Free locals in the first declaration
+
+[ZbeFirst](meta/invert-zbe-first.goal) follows the first declaration
+that parses a body, with zero globals. Under the listed premises,
+the type has no free local serial after parsing. After synthesis,
+`sort_of` and the body parse, the type, body and all eleven rule
+handles are visible in the same heap. Their represented syntax
+contains no free local, and each physical field at offset four reads
+zero. These are the two field values tested by
+[declaration](kernel.mkt) before it calls `check`.
+
+The distinction matters after startup. A bound on serial numbers
+by the current fresh counter allows older locals. The
+[syntax predicate](meta/invert-zbe-base.proof) excludes every
+serial, even zero. It says nothing about the scope of de Bruijn
+indices. The stored field at offset three tracks that separate issue.
+
+1. [ZbeFields](meta/invert-zbe-fields.proof) follows bucket search
+   and insertion. It recovers the tag and both operands at the
+   returned handle. [ZbeAtom](meta/invert-zbe-leaves.proof) rules out
+   LOCAL at each permitted leaf. [ZbeBinary](meta/invert-zbe-binary.proof)
+   transfers absence of occurrences from the two operand trees.
+2. [ZbeChecked](meta/invert-zbe-checked.proof) combines the cases.
+   [ZbeLift](meta/invert-zbe-lift.proof) transports the whole
+   constructor implication across the simulated heaps.
+   [ZbeParse](meta/invert-zbe-parse.proof) carries the first child
+   across the second parse and [both children](meta/invert-zbe-build.proof)
+   across the final node call.
+3. [ZbeClear](meta/invert-zbe-clear.proof) uses the free-field
+   representation law `LzFree` to deduce the stored zero.
+   [ZbeGate](meta/invert-zbe-gate.proof) proves the field lies
+   within the row and transfers the read to physical memory.
+4. [ZbeNext](meta/invert-zbe-next.proof) follows a telescope
+   through synthesis and the sort read. [ZbeSequence](meta/invert-zbe-sequence.proof)
+   preserves every earlier handle. [ZbeStartup](meta/invert-zbe-startup.proof)
+   combines these steps with the history of the growing table.
+5. [ZbeBody](meta/invert-zbe-body.proof) starts the body with the
+   heap and budget returned by the sort read. [ZbeFinish](meta/invert-zbe-finish.proof)
+   transports the type and rules into the body's exit heap. The
+   final claim expands both the occurrence test and the field read.
+
+**Scope.** The theorem assumes the projected batch, two successful
+reader calls with a shared cursor and name table, synthesis in
+`ZbbLayer`, a sort read, and the stated heap and decoding laws.
+The fields alone do not imply that the body has the declared type.
+The declaration header, level guard, closing delimiter, binder
+count check, body checking, sealing, global installation and later
+lookups remain to be joined to this path. The execution link and
+semantic validity of earlier cache entries remain open.
 
 ### Closing a local in the inferred type of a lambda body
 
@@ -6032,15 +6317,18 @@ is still open. These local lemmas do not assert that a complete
    `MzSound` call trees and heap premises. Establish `ZadArm` on a
    LAM miss and `ZalArm` on a PI miss. Preserve the history in
    recursive synthesis and head calls for the remaining branches.
-   Derive the `ZazParse` and `ZbaSequence` projections from the reader,
-   heap operations and rule writes. Handle global lookup, prior cache
-   entries and a nonzero fresh counter at declaration boundaries.
-   Prove closure of the parsed root in this setting. Construct
+   Derive the `NeCall` and `ZbcBatch` premises of `ZbdFirst` from the
+   reader, heap operations and rule writes. Include the literal
+   cursor and empty-binder checks. Derive the two reader calls,
+   sort read and representation laws of `ZbeFirst` from execution.
+   Extend absence of free locals to global lookup and sealed values.
+   Establish the semantic validity of prior cache entries. Construct
    the root and child marks, the `ZavFields` and `ZaxData` facts,
    the `ZanAtoms` decoding law at each sort read and both root quotations.
    Extend `ZamLayer` to other reductions and general beta arguments.
-   Extend `ZalLayer` and `ZalStep` to the remaining synthesis arms
-   and comparison.
+   Extend the `ZbbLayer` heap result to the remaining synthesis arms
+   and comparison paths. Extend the `ZalStep` typing argument to all
+   of these paths.
    Derive the cached
    source bound and address stability from the arena history. Derive
    `NzDemand` for each reached beta redex. Cover the remaining non-lambda APP paths,

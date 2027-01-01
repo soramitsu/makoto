@@ -9,8 +9,8 @@
 # recorded.tar.gz has the packages of the cases over small integers and what
 # the command built from revision 48cecfbf did with them: exit status, both
 # outputs, and the names, modes and bytes of all files. Each case had a witness
-# cache of its own. Nothing is masked but the measured times of `native`. The
-# checkout is newer in two places, see `newer` and `tried`.
+# cache of its own. The native case checks the host and the measurements
+# separately. The checkout is newer in two places, see `newer` and `tried`.
 #
 # That revision has no warm start over wide integers. What the cases wide-*
 # expect are the assertions of crates/kamotsu/tests/learn/warm_wide.rs and
@@ -128,12 +128,23 @@ while read -r entry package arguments; do
     fi
     [ -f ../out/learn.json ] || { fail "nothing was published"; tail -5 ../stderr >&2; continue; }
     if [ "$entry" = native ]; then
-        # Three attempts pass, and their times decide. Only the times, what
-        # depends on them and the version of Clang can differ.
+        # All three attempts use the same monotonic clock and compiler flags.
+        # The recording identifies the machine that made it.
+        os=$(uname -s)
+        case $os in
+            Darwin) os=macos ;;
+            Linux) os=linux ;;
+            MINGW*|MSYS*|CYGWIN*) os=windows ;;
+            *) fail "unsupported native host $os"; continue ;;
+        esac
+        arch=$(uname -m)
+        case $arch in arm64|aarch64) arch=aarch64 ;; esac
         is attempts.# 3
         for i in 0 1 2; do
-            for member in accepted optimization ranks strategy candidate_steps teacher_steps native.arch native.clock native.flags \
-                native.measurement native.order native.os native.pairs native.rows native.warmup_pairs; do
+            is "attempts.$i.native.arch" "$arch"
+            is "attempts.$i.native.os" "$os"
+            for member in accepted optimization ranks strategy candidate_steps teacher_steps native.clock native.flags \
+                native.measurement native.order native.pairs native.rows native.warmup_pairs; do
                 is "attempts.$i.$member" "$("$program" get "$saved/native/learn.json" "attempts.$i.$member")"
             done
         done

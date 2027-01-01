@@ -1,0 +1,78 @@
+; A declaration runs with exactly j previous rules. The handle it
+; returns occupies position j and becomes available in the next step.
+(def ZbbSequence (-> (-> BiI JzFlow) RwAddr BiI RwAddr BiI BiI RwAddr Prop)
+  (fn step (-> BiI JzFlow) origin RwAddr before BiI H RwAddr c BiI n BiI rules RwAddr
+    (Pi R (-> RwAddr BiI BiI Prop)
+      (-> (R origin before BiZ)
+          (Pi F RwAddr b BiI j BiI G RwAddr m BiI
+            (-> (R F b j) (step j F b G m (rules j)) (R G m (BiS j))))
+          (R H c n)))))
+(thm ZbbSequenceNil
+  (Pi step (-> BiI JzFlow) origin RwAddr before BiI rules RwAddr
+    (ZbbSequence step origin before origin before BiZ rules))
+  (fn step (-> BiI JzFlow) origin RwAddr before BiI rules RwAddr
+      R (-> RwAddr BiI BiI Prop) base (R origin before BiZ)
+      extend (Pi F RwAddr b BiI j BiI G RwAddr m BiI
+        (-> (R F b j) (step j F b G m (rules j)) (R G m (BiS j))))
+    base))
+(thm ZbbSequenceExtend
+  (Pi step (-> BiI JzFlow) origin RwAddr before BiI F RwAddr b BiI j BiI rules RwAddr G RwAddr m BiI
+    (-> (ZbbSequence step origin before F b j rules)
+        (step j F b G m (rules j))
+        (ZbbSequence step origin before G m (BiS j) rules)))
+  (fn step (-> BiI JzFlow) origin RwAddr before BiI F RwAddr b BiI j BiI rules RwAddr G RwAddr m BiI
+      prior (ZbbSequence step origin before F b j rules) call (step j F b G m (rules j))
+      R (-> RwAddr BiI BiI Prop) base (R origin before BiZ)
+      extend (Pi X RwAddr s BiI i BiI Y RwAddr r BiI
+        (-> (R X s i) (step i X s Y r (rules i)) (R Y r (BiS i))))
+    (extend F b j G m (prior R base extend) call)))
+
+; Apply keep to the old table before extending it. Previously registered
+; handles survive along the prefix, and the new one comes from the call.
+(thm ZbbSequenceRun
+  (-> BiInj BiSep
+    (Pi view CxView P JzSafe step (-> BiI JzFlow) origin RwAddr before BiI H RwAddr c BiI n BiI rules RwAddr
+      (-> (Pi j BiI F RwAddr b BiI G RwAddr m BiI t MsWord
+            (-> (BiNat j) (ZbbTable view j rules F) (step j F b G m t) (P F)
+                (And (P G) (And (KzSeen view G t) (McPrefix (view F) (view G))))))
+          (P origin) (ZbbSequence step origin before H c n rules)
+          (And (BiNat n) (And (P H)
+            (And (McPrefix (view origin) (view H)) (ZbbTable view n rules H)))))))
+  (fn inj BiInj sep BiSep view CxView P JzSafe step (-> BiI JzFlow) origin RwAddr before BiI
+      H RwAddr c BiI n BiI rules RwAddr
+      keep (Pi j BiI F RwAddr b BiI G RwAddr m BiI t MsWord
+        (-> (BiNat j) (ZbbTable view j rules F) (step j F b G m t) (P F)
+            (And (P G) (And (KzSeen view G t) (McPrefix (view F) (view G))))))
+      start (P origin) sequence (ZbbSequence step origin before H c n rules)
+    (let seen (fn X RwAddr i BiI (KzSeen view X (rules i)))
+    (let table (fn X RwAddr l BiI (ZbbTable view l rules X))
+    (let path (fn X RwAddr (McPrefix (view origin) (view X)))
+    (let stored (fn X RwAddr l BiI (And (path X) (table X l)))
+    (let result (fn X RwAddr b BiI l BiI (And (BiNat l) (And (P X) (stored X l))))
+    (let pack (fn X RwAddr l BiI nat (BiNat l) past (P X) prefix (path X) entries (table X l)
+          (pair (BiNat l) (And (P X) (stored X l)) nat
+            (pair (P X) (stored X l) past (pair (path X) (table X l) prefix entries))))
+      (sequence result
+        (pack origin BiZ (BiSelf BiZ) start (PnIdentity (view origin))
+          (fn i BiI lt (BiLt i BiZ) (sep i (BiZeroOnly sep (BiS i) lt) (seen origin i))))
+        (fn F RwAddr b BiI j BiI G RwAddr m BiI
+            prior (result F b j) call (step j F b G m (rules j))
+          (let goal (result G m (BiS j))
+          (let edge (McPrefix (view F) (view G))
+            (prior goal
+              (fn nat (BiNat j) data (And (P F) (stored F j))
+                (data goal
+                  (fn first (P F) past (stored F j)
+                    (past goal
+                      (fn prefix (path F) earlier (table F j)
+                        (keep j F b G m (rules j) nat earlier call first goal
+                          (fn next (P G) facts (And (seen G j) edge)
+                            (let suffix (right (seen G j) edge facts)
+                            (let retained (ZbbTables view j rules F G suffix earlier)
+                              (pack G (BiS j) (BiNext BiZ j nat) next
+                                (McPrefixes (view origin) (view F) (view G) prefix suffix)
+                                (fn i BiI lt (BiLt i (BiS j))
+                                  (BfIndex inj i j lt (seen G i)
+                                    (fn last (BiEq i j)
+                                      ((BiSym i j last) (seen G) (left (seen G j) edge facts)))
+                                    (retained i))))))))))))))))))))))))))

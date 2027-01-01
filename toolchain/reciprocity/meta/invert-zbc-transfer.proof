@@ -1,0 +1,60 @@
+; Only the primitive arm reads the rule table in one layer.
+; Keep every other alternative, the budget and the exit unchanged.
+(thm ZbcSelect
+  (Pi p Prop q Prop t Prop A JzFlow B JzFlow app JzFlow bind JzFlow old JzFlow
+    (-> (ZakFlow A B)
+        (ZakFlow (ZbbSelect p q t A app bind old) (ZbbSelect p q t B app bind old))))
+  (fn p Prop q Prop t Prop A JzFlow B JzFlow app JzFlow bind JzFlow old JzFlow
+      read (ZakFlow A B) S RwAddr b BiI E RwAddr r BiI w MsWord
+    (let tail (CxIf q (JzSend app) (CxIf t (JzSend bind) (JzSend old)))
+      (ZakIf p (JzSend A) (JzSend B) tail tail (ZakSend A B read) (ZakRef tail)
+        S b (CxExit E r w) (fn X RwAddr j BiI False) False))))
+(thm ZbcLayer
+  (Pi word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux slot BiI
+      node KzNode head JzCall equal (-> MsWord MsWord JzFlow) n BiI A RwAddr B RwAddr
+    (let layer (ZbbLayer word idx addr len max pick slot node head equal n)
+      (-> (ZbcSame n A B)
+          (Pi arm ZafArm (ZakSub (layer A arm) (layer B arm))))))
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux slot BiI
+      node KzNode head JzCall equal (-> MsWord MsWord JzFlow) n BiI A RwAddr B RwAddr
+      same (ZbcSame n A B) arm ZafArm root MsWord depth BiI k MsWord x MsWord y MsWord
+    (let infer (ZafRun idx addr len max arm)
+    (let old (ZalLayer word idx addr len max pick slot node head (ZalTail word idx node))
+      (ZbcSelect (McWordEq k (word (BiS (BiS Pk11)))) (McWordEq k (word Pk10)) (McWordEq k (word Pk11))
+        (ZbbPrim idx addr len max pick n A root x)
+        (ZbbPrim idx addr len max pick n B root x)
+        (ZbbApp word idx addr len max pick node infer head equal root depth x y)
+        (ZbbLet word idx addr len max pick node infer root depth x y)
+        (old arm root depth k x y)
+        (ZbcRead idx addr len max pick n A B root x same))))))
+
+; Every predicate closed under the second layer is also closed under
+; the first. Instantiate the first fixed point with that predicate.
+(thm ZbcFixed
+  (Pi first (-> ZafArm ZafArm) second (-> ZafArm ZafArm)
+    (-> (Pi arm ZafArm (ZakSub (first arm) (second arm)))
+        (ZakSub (ZakFixed first) (ZakFixed second))))
+  (fn first (-> ZafArm ZafArm) second (-> ZafArm ZafArm)
+      move (Pi arm ZafArm (ZakSub (first arm) (second arm)))
+      t MsWord d BiI k MsWord x MsWord y MsWord S RwAddr b BiI E RwAddr r BiI w MsWord
+      run (ZakFixed first t d k x y S b E r w) P ZafArm closed (ZakSub (second P) P)
+    (run P
+      (fn u MsWord depth BiI tag MsWord a MsWord v MsWord F RwAddr m BiI H RwAddr c BiI z MsWord
+          step (first P u depth tag a v F m H c z)
+        (closed u depth tag a v F m H c z (move P u depth tag a v F m H c z step))))))
+
+; Only indices below n need to agree, including in recursive calls.
+(thm ZbcTransfer
+  (Pi word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux slot BiI
+      node KzNode head JzCall equal (-> MsWord MsWord JzFlow) n BiI A RwAddr B RwAddr
+    (-> (ZbcSame n A B)
+        (JzSubset
+          (ZafRun idx addr len max (ZakFixed (ZbbLayer word idx addr len max pick slot node head equal n A)))
+          (ZafRun idx addr len max (ZakFixed (ZbbLayer word idx addr len max pick slot node head equal n B))))))
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize max BiI pick CxMux slot BiI
+      node KzNode head JzCall equal (-> MsWord MsWord JzFlow) n BiI A RwAddr B RwAddr
+      same (ZbcSame n A B)
+    (let layer (ZbbLayer word idx addr len max pick slot node head equal n)
+      (ZakGuard idx addr len max (ZakFixed (layer A)) (ZakFixed (layer B))
+        (ZbcFixed (layer A) (layer B)
+          (ZbcLayer word idx addr len max pick slot node head equal n A B same))))))

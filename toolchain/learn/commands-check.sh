@@ -108,7 +108,6 @@ need() { # NAME
         structured)
             step "programs of $1" sh "$sources/build.sh" "$seed" "$new/train" "$new/train_tests"
             step "program of $1 shapes" sh "$sources/shape_build.sh" "$seed" "$new/shapes" ;;
-        graph) step "programs of $1" sh "$sources/package_build.sh" "$seed" "$new/tools" "$stages" ;;
     esac
     mv "$new" "$keep/$1"
 }
@@ -171,12 +170,16 @@ part_structured() {
 part_graphs() {
     uses jq
     need front
-    need graph
+    # These two checks were written for the program of package_build.sh, which
+    # takes the options without the word learn. The finished one can do all
+    # that it can.
+    printf '#!/bin/sh\nexec "%s" learn "$@"\n' "$kamotsu" > "$tmp/learn"
+    chmod +x "$tmp/learn"
     run graph_command/text_check.sh "$seed"
     run graph_command/records_check.sh "$seed" "$front"
     run graph_command/network_check.sh "$seed" "$front" "$stages/core-run"
-    run graph_command/ordered_check.sh "$keep/graph/tools/bin/learn-package" "$front" "$stages/core-run"
-    run graph_command/package_check.sh "$keep/graph/tools/bin/learn-package"
+    run graph_command/ordered_check.sh "$tmp/learn" "$front" "$stages/core-run"
+    run graph_command/package_check.sh "$tmp/learn"
 }
 part_lookup() {
     uses clang jq

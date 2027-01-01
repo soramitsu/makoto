@@ -454,7 +454,21 @@ for part in logic sets trace pairs telescopes naturals reductions quotient induc
     invert-zaz-tree invert-zaz-build invert-zaz-entry invert-zaz-clear \
     invert-zaz-gate invert-zaz-recursive \
     invert-zba-traverse invert-zba-telescope invert-zba-sequence invert-zba-lookup \
-    invert-zba-count invert-zba-startup invert-zba-first; do
+    invert-zba-count invert-zba-startup invert-zba-first \
+    invert-zbb-base invert-zbb-prim invert-zbb-body invert-zbb-tails \
+    invert-zbb-old invert-zbb-apply invert-zbb-equal invert-zbb-let \
+    invert-zbb-select invert-zbb-layer invert-zbb-cases invert-zbb-run \
+    invert-zbb-next invert-zbb-sequence invert-zbb-startup invert-zbb-first \
+    invert-zbc-base invert-zbc-transfer invert-zbc-telescope invert-zbc-build \
+    invert-zbc-eleven invert-zbc-registered invert-zbc-first \
+    invert-zbd-base invert-zbd-fixed invert-zbd-lookup invert-zbd-read \
+    invert-zbd-binders invert-zbd-loop invert-zbd-rules invert-zbd-closed \
+    invert-zbd-link invert-zbd-first \
+    invert-zbe-base invert-zbe-fields invert-zbe-leaves invert-zbe-binary \
+    invert-zbe-clear invert-zbe-gate invert-zbe-rule invert-zbe-checked \
+    invert-zbe-lift invert-zbe-build invert-zbe-parse invert-zbe-next \
+    invert-zbe-sequence invert-zbe-finish invert-zbe-startup invert-zbe-body \
+    invert-zbe-first; do
     if [ -f "$part.def" ]; then
         printf '; begin %s\n' "$part" >> derivations
         cat "$part.def" >> derivations
@@ -2155,6 +2169,196 @@ change_conclusion ZbaFirst '/^(check ZbaFirst$/,/^(/s/(BiEq (BiS i) j)/(BiEq i j
 change_conclusion ZbaFirst '/^(check ZbaFirst$/,/^(/s/(ZazParse word actual F b S m t)/(ZazParse word actual F m S b t)/'
 change_conclusion ZbaFirst '/^(check ZbaFirst$/,/^(/s/(ZabTrace quote (view S) (idx (S slot)))/(ZabTrace quote (view S) (idx (F slot)))/'
 change_conclusion ZbaFirst '/^(check ZbaFirst$/,/^(/s/(KzSeen view S (rules i))/(KzSeen view F (rules i))/'
+change_conclusion ZbbSave '/^(check ZbbSave$/,/^(/s/McPrefix (view S) (view H)/McPrefix (view H) (view S)/'
+change_conclusion ZbbSave '/^(check ZbbSave$/,/^(/s/(P E) (ZawDone view lo S E w)/(P H) (ZawDone view lo S E w)/'
+change_conclusion ZbbSave '/^(check ZbbSave$/,/^(/s/ZawDone view lo S E w/ZawDone view lo H E w/'
+change_conclusion ZbbTables '/^(check ZbbTables$/,/^(/s/ZbbTable view n rules/ZbbTable view (BiS n) rules/'
+change_conclusion ZbbPrimitive '/^(check ZbbPrimitive$/,/^(/s/(ZbbTable view n rules S)/(ZbbTable view n rules E)/'
+change_conclusion ZbbPrimitive '/^(check ZbbPrimitive$/,/^(/s/(P E) (ZawDone view lo S E w)/(P S) (ZawDone view lo S E w)/'
+change_conclusion ZbbPrimitive '/^(check ZbbPrimitive$/,/^(/s/ZawDone view lo S E w/ZawDone view lo E S w/'
+change_conclusion ZbbAlong '/^(check ZbbAlong$/,/^(/s/(P S) (R S)/(P S) (R N)/'
+change_conclusion ZbbAlong '/^(check ZbbAlong$/,/^(/s/(P F) (ZawDone view lo S F t)/(P N) (ZawDone view lo S F t)/'
+change_conclusion ZbbPi '/^(check ZbbPi$/,/^(/s/(And (P E)/(And (P S)/'
+change_conclusion ZbbPi '/^(check ZbbPi$/,/^(/s/KzSeen view E w/KzSeen view S w/'
+change_conclusion ZbbLam '/^(check ZbbLam$/,/^(/s/(And (P E)/(And (P S)/'
+change_conclusion ZbbLam '/^(check ZbbLam$/,/^(/s/McPrefix (view S) (view E)/McPrefix (view E) (view S)/'
+change_conclusion ZbbPrevious '/^(check ZbbPrevious$/,/^(/s/node head tail arm root depth k x y/node head tail arm root depth k y x/'
+change_conclusion ZbbPrevious '/^(check ZbbPrevious$/,/^(/s/(ZafRun idx addr len max arm)/(ZafRun idx addr len max (ZalLayer word idx addr len max pick slot node head tail arm))/'
+change_conclusion ZbbOld '/^(check ZbbOld$/,/^(/s/(P S) (R S)/(P S) (R E)/'
+change_conclusion ZbbOld '/^(check ZbbOld$/,/^(/s/(And (P E)/(And (P S)/'
+change_conclusion ZbbOld '/^(check ZbbOld$/,/^(/s/KzSeen view E w/KzSeen view E root/'
+change_conclusion ZbbOld '/^(check ZbbOld$/,/^(/s/McPrefix (view S) (view E)/McPrefix (view E) (view S)/'
+change_conclusion ZbbAppMono '/^(check ZbbAppMono$/,/^(/s/JzSubset infer infer2/JzSubset infer2 infer/'
+change_conclusion ZbbAppMono '/^(check ZbbAppMono$/,/^(/s/infer2 head equal root depth x y/infer2 head equal root depth y x/'
+change_conclusion ZbbFunction '/^(check ZbbFunction$/,/^(/s/head ft BiZ A j B l f/head ft BiZ A l B j f/'
+change_conclusion ZbbFunction '/^(check ZbbFunction$/,/^(/s/ZawDone view lo S B f/ZawDone view lo S B ft/'
+change_conclusion ZbbApply '/^(check ZbbApply$/,/^(/s/ZbbAt view lo P R infer (BiS depth)/ZbbAt view lo P R infer depth/'
+change_conclusion ZbbApply '/^(check ZbbApply$/,/^(/s/ZawDone view lo S E w/ZawDone view lo S E y/'
+change_conclusion ZbbComparison '/^(check ZbbComparison$/,/^(/s/ZawHeadStrong view lo/ZawHeadPost view lo/'
+change_conclusion ZbbComparison '/^(check ZbbComparison$/,/^(/s/(P X) (P Y)/(P Y) (P X)/'
+change_conclusion ZbbComparison '/^(check ZbbComparison$/,/^(/s/ZbbEqual view lo P/ZbbEqual view P lo/'
+change_conclusion ZbbLetMono '/^(check ZbbLetMono$/,/^(/s/JzSubset infer infer2/JzSubset infer2 infer/'
+change_conclusion ZbbLetStep '/^(check ZbbLetStep$/,/^(/s/ZbbAt view lo P R infer (BiS depth)/ZbbAt view lo P R infer depth/'
+change_conclusion ZbbLetStep '/^(check ZbbLetStep$/,/^(/s/(P E) (ZawDone view lo S E w)/(P S) (ZawDone view lo S E w)/'
+change_conclusion ZbbLetStep '/^(check ZbbLetStep$/,/^(/s/ZawDone view lo S E w/ZawDone view lo S E x/'
+change_conclusion ZbbSelectMono '/^(check ZbbSelectMono$/,/^(/s/ZakFlow B F/ZakFlow F B/'
+change_conclusion ZbbSplit '/^(check ZbbSplit$/,/^(/s/(Not p) q (B/(Not p) (Not q) (B/'
+change_conclusion ZbbSplit '/^(check ZbbSplit$/,/^(/s/t (C S b E r w)/t (C S r E b w)/'
+change_conclusion ZbbSplit '/^(check ZbbSplit$/,/^(/s/(Not t) (D/t (D/'
+change_conclusion ZbbMono '/^(check ZbbMono$/,/^(/s/head equal n rules/head equal slot rules/'
+change_conclusion ZbbUnfold '/^(check ZbbUnfold$/,/^(/s/ZakSub arm (op arm)/ZakSub (op arm) arm/'
+change_conclusion ZbbChildren '/^(check ZbbChildren$/,/^(/s/(word Pk10)/(word Pk3)/'
+change_conclusion ZbbCases '/^(check ZbbCases$/,/^(/s/ZbbAt view lo P R infer (BiS depth)/ZbbAt view lo P R infer depth/'
+change_conclusion ZbbCases '/^(check ZbbCases$/,/^(/s/(P S) (R S)/(P S) (R E)/'
+change_conclusion ZbbCases '/^(check ZbbCases$/,/^(/s/(P E) (ZawDone view lo S E w)/(P E) (ZawDone view lo S E root)/'
+change_conclusion ZbbRun '/^(check ZbbRun$/,/^(/s/(BiLt i n)/(BiLe i n)/'
+change_conclusion ZbbRun '/^(check ZbbRun$/,/^(/s/(And (P E)/(And (P S)/'
+change_conclusion ZbbRun '/^(check ZbbRun$/,/^(/s/KzSeen view E w/KzSeen view E t/'
+change_conclusion ZbbRun '/^(check ZbbRun$/,/^(/s/McPrefix (view S) (view E)/McPrefix (view E) (view S)/'
+change_conclusion ZbbNext '/^(check ZbbNext$/,/^(/s/(P F) (R F)/(P F) (R H)/'
+change_conclusion ZbbNext '/^(check ZbbNext$/,/^(/s/ZbbAt view lo P R infer BiZ/ZbbAt view lo R P infer BiZ/'
+change_conclusion ZbbNext '/^(check ZbbNext$/,/^(/s/KzSeen view H t/KzSeen view F t/'
+change_conclusion ZbbSequenceNil '/^(check ZbbSequenceNil$/,/^(/s/origin before BiZ rules/origin BiZ BiZ rules/'
+change_conclusion ZbbSequenceExtend '/^(check ZbbSequenceExtend$/,/^(/s/step j F b G m/step (BiS j) F b G m/'
+change_conclusion ZbbSequenceExtend '/^(check ZbbSequenceExtend$/,/^(/s/before G m (BiS j)/before G b (BiS j)/'
+change_conclusion ZbbSequenceRun '/^(check ZbbSequenceRun$/,/^(/s/step j F b G m (rules j)/step n F b G m (rules j)/'
+change_conclusion ZbbSequenceRun '/^(check ZbbSequenceRun$/,/^(/s/(BiLt i n)/(BiLe i n)/'
+change_conclusion ZbbSequenceRun '/^(check ZbbSequenceRun$/,/^(/s/ZbbTable view j rules F/ZbbTable view n rules F/'
+change_conclusion ZbbSequenceRun '/^(check ZbbSequenceRun$/,/^(/s/(BiNat n)/(BiNat c)/'
+change_conclusion ZbbStartup '/^(check ZbbStartup$/,/^(/s/(table n F)/(table (BiS n) F)/'
+change_conclusion ZbbStartup '/^(check ZbbStartup$/,/^(/s/ZazParse word actual F b S m t/ZazParse word actual F before S m t/'
+change_conclusion ZbbStartup '/^(check ZbbStartup$/,/^(/s/(table n) (infer n) depth/(table n) (infer (BiS n)) depth/'
+change_conclusion ZbbFirst '/^(check ZbbFirst$/,/^(/s/(BiEq (BiS i) j)/(BiEq i j)/'
+change_conclusion ZbbFirst '/^(check ZbbFirst$/,/^(/s/(ZazParse word actual F b S m t)/(ZazParse word actual F m S b t)/'
+change_conclusion ZbbFirst '/^(check ZbbFirst$/,/^(/s/((infer n) t BiZ S m E r w)/((infer n) t BiZ S r E m w)/'
+change_conclusion ZbbFirst '/^(check ZbbFirst$/,/^(/s/(KzSeen view E w)/(KzSeen view S w)/'
+change_conclusion ZbbFirst '/^(check ZbbFirst$/,/^(/s/(idx (E slot))/(idx (S slot))/'
+change_conclusion ZbcRead '/^(check ZbcRead$/,/^(/s/(ZbcSame n A B)/(ZbcSame BiZ A B)/'
+change_conclusion ZbcRead '/^(check ZbcRead$/,/^(/s/pick n B root x/pick (BiS n) B root x/'
+change_conclusion ZbcSelect '/^(check ZbcSelect$/,/^(/s/ZbbSelect p q t B app bind old/ZbbSelect p q t B bind app old/'
+change_conclusion ZbcLayer '/^(check ZbcLayer$/,/^(/s/ZbcSame n A B/ZbcSame (BiS n) A B/'
+change_conclusion ZbcFixed '/^(check ZbcFixed$/,/^(/s/(ZakFixed first) (ZakFixed second)/(ZakFixed second) (ZakFixed first)/'
+change_conclusion ZbcTransfer '/^(check ZbcTransfer$/,/^(/s/head equal n B/head equal (BiS n) B/'
+change_conclusion ZbcTransfer '/^(check ZbcTransfer$/,/^(/s/ZbcSame n A B/ZbcSame n B A/'
+change_conclusion ZbcTelescope '/^(check ZbcTelescope$/,/^(/s/(infer U j)/(infer U (BiS j))/'
+change_conclusion ZbcTelescope '/^(check ZbcTelescope$/,/^(/s/pick slot node head/pick max node head/'
+change_conclusion ZbcBuildNil '/^(check ZbcBuildNil$/,/^(/s/before BiZ A BiZ/before BiZ A max/'
+change_conclusion ZbcBuildSnoc '/^(check ZbcBuildSnoc$/,/^(/s/step A j F b G m t/step B j F b G m t/'
+change_conclusion ZbcBuildSnoc '/^(check ZbcBuildSnoc$/,/^(/s/G m (BiS j) B next/G m (BiS j) A next/'
+change_conclusion ZbcBuilt '/^(check ZbcBuilt$/,/^(/s/step A j F b G m t/step rules j F b G m t/'
+change_conclusion ZbcBuilt '/^(check ZbcBuilt$/,/^(/s/HvValid n cap max/HvValid (BiS n) cap max/'
+change_conclusion ZbcBuilt '/^(check ZbcBuilt$/,/^(/s/(step rules) origin before H c n rules/(step origin) origin before H c n rules/'
+change_conclusion ZbcRegister '/^(check ZbcRegister$/,/^(/s/H c (BiS n) B next/H c n B next/'
+change_conclusion ZbcEleven '/^(check ZbcEleven$/,/^(/s/ZazParse word node X i Y k a/ZazParse word node X k Y i a/'
+change_conclusion ZbcEleven '/^(check ZbcEleven$/,/^(/s/S11 b11 Pk11 A11 c11/S11 b11 Pk10 A11 c11/'
+change_conclusion ZbcEleven '/^(check ZbcEleven$/,/^(/s/S11 b11 Pk11 A11 c11/S11 b Pk11 A11 c11/'
+change_conclusion ZbcRegistered '/^(check ZbcRegistered$/,/^(/s/(HvValid Pk11 cap max)/(HvValid Pk11 max cap)/'
+change_conclusion ZbcRegistered '/^(check ZbcRegistered$/,/^(/s/before F b Pk11 rules/before F b Pk10 rules/'
+change_conclusion ZbcFirst '/^(check ZbcFirst$/,/^(/s/(BiEq (BiS i) j)/(BiEq i j)/'
+change_conclusion ZbcFirst '/^(check ZbcFirst$/,/^(/s/(ZazParse word actual F b S m t)/(ZazParse word actual F m S b t)/'
+change_conclusion ZbcFirst '/^(check ZbcFirst$/,/^(/s/(infer rules Pk11)/(infer rules Pk10)/'
+change_conclusion ZbcFirst '/^(check ZbcFirst$/,/^(/s/(KzSeen view E w)/(KzSeen view S w)/'
+change_conclusion ZbdLeaf '/^(check ZbdLeaf$/,/^(/s/j x McZero S t T/j x x S t T/'
+change_conclusion ZbdLeaf '/^(check ZbdLeaf$/,/^(/s/(heap T) (budget T) t/(heap T) (budget T) x/'
+change_conclusion ZbdJoin '/^(check ZbdJoin$/,/^(/s/j x y B t T/j x y A t T/'
+change_conclusion ZbdJoin '/^(check ZbdJoin$/,/^(/s/(heap A) (budget A) (heap B)/(heap A) (budget S) (heap B)/'
+change_conclusion ZbdTags '/^(check ZbdTags$/,/^(/s/ZazAtom k/ZazAtom a/'
+change_conclusion ZbdFixed '/^(check ZbdFixed$/,/^(/s/(budget T) x/(budget T) McZero/'
+change_conclusion ZbdNumber '/^(check ZbdNumber$/,/^(/s/(heap T) (budget T)/(heap T) (budget S)/'
+change_conclusion ZbdLookup '/^(check ZbdLookup$/,/^(/s/name F LtGlobals n/name F Pk1 n/'
+change_conclusion ZbdLookup '/^(check ZbdLookup$/,/^(/s/(heap T) (budget T)/(heap T) (budget S)/'
+change_conclusion ZbdLookup '/^(check ZbdLookup$/,/^(/s/(budget T) x/(budget T) McZero/'
+change_conclusion ZbdChoice '/^(check ZbdChoice$/,/^(/s/NeIf cond yes no/NeIf cond yes yes/'
+change_conclusion ZbdReadLeaf '/^(check ZbdReadLeaf$/,/^(/s/(heap T) (budget T) x/(heap T) (budget S) x/'
+change_conclusion ZbdReadLeaf '/^(check ZbdReadLeaf$/,/^(/s/F LtGlobals n S x T/F Pk1 n S x T/'
+change_conclusion ZbdMore '/^(check ZbdMore$/,/^(/s/ZbdNode word actual heap budget/ZbdNode word actual heap (fn X MsState z)/'
+change_conclusion ZbdMore '/^(check ZbdMore$/,/^(/s/ZbdTree word actual heap budget/ZbdTree word actual (fn X MsState word) budget/'
+change_conclusion ZbdNamed '/^(check ZbdNamed$/,/^(/s/ZbdTree word actual heap budget/ZbdTree word actual heap (fn X MsState z)/'
+change_conclusion ZbdNamed '/^(check ZbdNamed$/,/^(/s/ZbdNode word actual heap budget/ZbdNode word actual (fn X MsState word) budget/'
+change_conclusion ZbdApply '/^(check ZbdApply$/,/^(/s/ZbdNode word actual heap budget/ZbdNode word actual heap (fn M MsState (BiS (budget M)))/'
+change_conclusion ZbdApply '/^(check ZbdApply$/,/^(/s/ZbdTree word actual heap budget/ZbdTree (fn j BiI (word (BiS j))) actual heap budget/'
+change_conclusion ZbdAtom '/^(check ZbdAtom$/,/^(/s/NeAtom s z LtGlobals/NeAtom s z Pk1/'
+change_conclusion ZbdKey '/^(check ZbdKey$/,/^(/s/NeKey s z/NeFinal s z/'
+change_conclusion ZbdFinal '/^(check ZbdFinal$/,/^(/s/NeFinal s z/NeFinal s BiZ/'
+change_conclusion ZbdRules '/^(check ZbdRules$/,/^(/s/NeRules s z LtGlobals/NeRules s z Pk1/'
+change_conclusion ZbdClosed '/^(check ZbdClosed$/,/^(/s/(LtEnd j z)/(LtEnd j j)/'
+change_conclusion ZbdClosed '/^(check ZbdClosed$/,/^(/s/(BiEq v LtEmpty)/(BiEq v v)/'
+change_conclusion ZbdClosed '/^(check ZbdClosed$/,/^(/s/BiZ z F BiZ BiZ/BiZ j F BiZ BiZ/'
+change_conclusion ZbdTrace '/^(check ZbdTrace$/,/^(/s/(budget T) t/(budget S) t/'
+change_conclusion ZbdTrace '/^(check ZbdTrace$/,/^(/s/(NeCall s z LtGlobals/(NeCall s z Pk1/'
+change_conclusion ZbdLink '/^(check ZbdLink$/,/^(/s/actual X b Y r t/actual X r Y b t/'
+change_conclusion ZbdLink '/^(check ZbdLink$/,/^(/s/actual X b Y r t/actual Y b X r t/'
+change_conclusion ZbdLink '/^(check ZbdLink$/,/^(/s/actual X b Y r t/actual X b Y r McZero/'
+change_conclusion ZbdFirst '/^(check ZbdFirst$/,/^(/s/(BiEq (BiS i) j)/(BiEq i j)/'
+change_conclusion ZbdFirst '/^(check ZbdFirst$/,/^(/s/(let b (budget M) (let S (heap N) (let m (budget N)/(let b (budget N) (let S (heap N) (let m (budget M)/'
+change_conclusion ZbdFirst '/^(check ZbdFirst$/,/^(/s/NeCall s z LtGlobals/NeCall s z Pk1/'
+change_conclusion ZbdFirst '/^(check ZbdFirst$/,/^(/s/(infer rules Pk11)/(infer rules Pk10)/'
+change_conclusion ZbdFirst '/^(check ZbdFirst$/,/^(/s/(KzSeen view E w)/(KzSeen view S w)/'
+change_conclusion ZbeNoSerial '/^(check ZbeNoSerial$/,/^(/s/ZzOccurs i t/ZzOccurs (BiS i) t/'
+change_conclusion ZbeNoSerial '/^(check ZbeNoSerial$/,/^(/s/BiLe i n/BiLe n i/'
+change_conclusion ZbeFields '/^(check ZbeFields$/,/^(/s/XzTag idx addr H w/XzTag idx addr F w/'
+change_conclusion ZbeFields '/^(check ZbeFields$/,/^(/s/XzFun idx addr H w) x/XzFun idx addr H w) y/'
+change_conclusion ZbeFields '/^(check ZbeFields$/,/^(/s/XzArg idx addr H w) y/XzArg idx addr H w) x/'
+change_conclusion ZbeFields '/^(check ZbeFields$/,/^(/s/XzArg idx addr H w/XzArg idx addr H k/'
+change_conclusion ZbeAtom '/^(check ZbeAtom$/,/^(/s/ZazAtom j/ZazBranch j/'
+change_conclusion ZbeAtom '/^(check ZbeAtom$/,/^(/s/XzTag idx addr H w/XzFun idx addr H w/'
+change_conclusion ZbeFork '/^(check ZbeFork$/,/^(/s/(ZbeClosed a) (ZbeClosed b)/(ZbeClosed a) (ZbeClosed a)/'
+change_conclusion ZbeFork '/^(check ZbeFork$/,/^(/s/BiFork k s a b/BiFork k s a (BiV BiZ)/'
+change_conclusion ZbeBinary '/^(check ZbeBinary$/,/^(/s/ZazBranch j/ZazAtom j/'
+change_conclusion ZbeBinary '/^(check ZbeBinary$/,/^(/s/(XzFun idx addr H w) x/(XzFun idx addr H w) y/'
+change_conclusion ZbeBinary '/^(check ZbeBinary$/,/^(/s/(ZbeClosed (tree H y))/(ZbeClosed (tree H x))/'
+change_conclusion ZbeClear '/^(check ZbeClear$/,/^(/s/(BiS (FgThird (idx t)))/(FgThird (idx t))/'
+change_conclusion ZbeClear '/^(check ZbeClear$/,/^(/s/(ZbeClosed (tree S t))/(ZbeClosed (tree S McZero))/'
+change_conclusion ZbeCarry '/^(check ZbeCarry$/,/^(/s/(McPrefix (view S) (view E))/(McPrefix (view E) (view S))/'
+change_conclusion ZbeCarry '/^(check ZbeCarry$/,/^(/s/(ZbeClosed (tree E t))/(ZbeClosed (tree E McZero))/'
+change_conclusion ZbeGate '/^(check ZbeGate$/,/^(/s/(S (addr S (BiS (FgThird (idx t)))))/(S (addr S (FgThird (idx t))))/'
+change_conclusion ZbeGate '/^(check ZbeGate$/,/^(/s/(ZbeClosed (tree S t))/(ZbeClosed (tree S McZero))/'
+change_conclusion ZbeGate '/^(check ZbeGate$/,/^(/s/(lo S) (KzSeen view S t)/(lo S) (KzSeen view S McZero)/'
+change_conclusion ZbeKeep '/^(check ZbeKeep$/,/^(/s/McPrefix (view F) (view H)/McPrefix (view H) (view F)/'
+change_conclusion ZbeKeep '/^(check ZbeKeep$/,/^(/s/ZbeGood view tree H t/ZbeGood view tree H McZero/'
+change_conclusion ZbeChecked '/^(check ZbeChecked$/,/^(/s/ZbeNode tree word hi node/ZbeNode tree (fn i BiI McZero) hi node/'
+change_conclusion ZbeChecked '/^(check ZbeChecked$/,/^(/s/ZatRow view node/ZarBlank view node/'
+change_conclusion ZbeLift '/^(check ZbeLift$/,/^(/s/(ZbeNode tree word lo source)/(ZbeNode tree word lo target)/'
+change_conclusion ZbeLift '/^(check ZbeLift$/,/^(/s/(ZyCouple live addr len hi state) source target/(ZyCouple live addr len hi state) target source/'
+change_conclusion ZbeLift '/^(check ZbeLift$/,/^(/s/(ZbeNode tree word hi target)/(ZbeNode tree word lo target)/'
+change_conclusion ZbeBuild '/^(check ZbeBuild$/,/^(/s/ZbeGood view tree H w/ZbeGood view tree H y/'
+change_conclusion ZbeBuild '/^(check ZbeBuild$/,/^(/s/ZbeGood view tree F y/ZbeGood view tree F x/'
+change_conclusion ZbeBuild '/^(check ZbeBuild$/,/^(/s/McPrefix (view F) (view H)/McPrefix (view H) (view F)/'
+change_conclusion ZbeParse '/^(check ZbeParse$/,/^(/s/ZbeClosed (tree S t)/ZbeClosed (tree X t)/'
+change_conclusion ZbeParse '/^(check ZbeParse$/,/^(/s/ZazParse word actual X d S m t/ZazParse word actual X d S m McZero/'
+change_conclusion ZbeParse '/^(check ZbeParse$/,/^(/s/(lo X) (ZbeClosed/(lo S) (ZbeClosed/'
+change_conclusion ZbeNext '/^(check ZbeNext$/,/^(/s/ZbeClosed (tree S t)/ZbeClosed (tree F t)/'
+change_conclusion ZbeNext '/^(check ZbeNext$/,/^(/s/McPrefix (view F) (view H)/McPrefix (view H) (view F)/'
+change_conclusion ZbeNext '/^(check ZbeNext$/,/^(/s/ZbeGood view tree H t/ZbeGood view tree F t/'
+change_conclusion ZbeSequence '/^(check ZbeSequence$/,/^(/s/step j F b G m (rules j)/step j F b G m (rules n)/'
+change_conclusion ZbeSequence '/^(check ZbeSequence$/,/^(/s/step origin before F b j rules/step origin before F b (BiS j) rules/'
+change_conclusion ZbeSequence '/^(check ZbeSequence$/,/^(/s/(BiLt i n)/(BiLe i n)/'
+change_conclusion ZbeSequence '/^(check ZbeSequence$/,/^(/s/KzSeen view H (rules i)/KzSeen view origin (rules i)/'
+change_conclusion ZbeSequence '/^(check ZbeSequence$/,/^(/s/tree H (rules i)/tree H (rules n)/'
+change_conclusion ZbeFinish '/^(check ZbeFinish$/,/^(/s/(McWordEq (S (addr S/(McWordEq (S (addr F/'
+change_conclusion ZbeFinish '/^(check ZbeFinish$/,/^(/s/(McWordEq (E (addr E (BiS (FgThird (idx t)/(McWordEq (S (addr E (BiS (FgThird (idx t)/'
+change_conclusion ZbeFinish '/^(check ZbeFinish$/,/^(/s/(ZbeClosed (tree E t))/(ZbeClosed (tree F t))/'
+change_conclusion ZbeFinish '/^(check ZbeFinish$/,/^(/s/(BiLt i n)/(BiLe i n)/'
+change_conclusion ZbeFinish '/^(check ZbeFinish$/,/^(/s/(KzSeen view E (rules i))/(KzSeen view S (rules i))/'
+change_conclusion ZbeFinish '/^(check ZbeFinish$/,/^(/s/(FgThird (idx (rules i)))/(FgThird (idx t))/'
+change_conclusion ZbeStartup '/^(check ZbeStartup$/,/^(/s/ZbeTable view tree n rules F/ZbeTable view tree (BiS n) rules F/'
+change_conclusion ZbeStartup '/^(check ZbeStartup$/,/^(/s/ZbeClosed (tree S t)/ZbeClosed (tree X t)/'
+change_conclusion ZbeStartup '/^(check ZbeStartup$/,/^(/s/BiS (FgThird (idx t))/FgThird (idx t)/'
+change_conclusion ZbeStartup '/^(check ZbeStartup$/,/^(/s/(P Y) (And (KzSeen view Y v)/(P X) (And (KzSeen view Y v)/'
+change_conclusion ZbeStartup '/^(check ZbeStartup$/,/^(/s/ZayRead view lo P word idx addr len max head/ZayRead view lo P word idx addr len limit head/'
+change_conclusion ZbeBody '/^(check ZbeBody$/,/^(/s/(good T v)/(good H v)/'
+change_conclusion ZbeBody '/^(check ZbeBody$/,/^(/s/(good S t)/(good S v)/'
+change_conclusion ZbeBody '/^(check ZbeBody$/,/^(/s/(good T t)/(good H t)/'
+change_conclusion ZbeBody '/^(check ZbeBody$/,/^(/s/(BiLt i n) (good T (rules i))/(BiLt i (BiS n)) (good T (rules i))/'
+change_conclusion ZbeBody '/^(check ZbeBody$/,/^(/s/(McPrefix (view F) (view T))/(McPrefix (view T) (view F))/'
+change_conclusion ZbeFirst '/^(check ZbeFirst$/,/^(/s/(BiS (FgThird (idx u)))/(FgThird (idx u))/'
+change_conclusion ZbeFirst '/^(check ZbeFirst$/,/^(/s/(let c (budget J) (let T (heap K) (let k (budget K)/(let c (budget K) (let T (heap K) (let k (budget J)/'
+change_conclusion ZbeFirst '/^(check ZbeFirst$/,/^(/s/(good T v)/(good S v)/'
+change_conclusion ZbeFirst '/^(check ZbeFirst$/,/^(/s/(good T t)/(good F t)/'
+change_conclusion ZbeFirst '/^(check ZbeFirst$/,/^(/s/(good T (rules i))/(good T (rules Pk11))/'
+change_conclusion ZbeFirst '/^(check ZbeFirst$/,/^(/s/(BiLt i Pk11)/(BiLt i (BiS Pk11))/'
+change_conclusion ZbeFirst '/^(check ZbeFirst$/,/^(/s/(ZzOccurs j (tree X u))/(ZzOccurs j (tree X t))/'
+change_conclusion ZbeFirst '/^(check ZbeFirst$/,/^(/s/BiZ BiZ stop end B/BiZ BiZ start end B/'
 change_conclusion ZauBefore '/^(check ZauBefore$/,/^(/s/(McPrefix X Y)/(McPrefix Y X)/'
 change_conclusion ZauBefore '/^(check ZauBefore$/,/^(/s/(McPrefix X Y)/(McExtend X Y)/'
 change_conclusion ZauBody '/^(check ZauBody$/,/^(/s/(McPrefix (view S) (view F))/(McPrefix (view F) (view S))/'
@@ -7008,6 +7212,424 @@ mutate telescope-path-first-handle '/^(thm ZbaFirst$/,/^(/s/last (saved i inside
 mutate telescope-path-first-chain '/^(thm ZbaFirst$/,/^(/s/(view F) (view S) first last/(view S) (view F) first last/' ZbaFirst
 mutate telescope-path-first-size '/^(thm ZbaFirst$/,/^(/s/rules current size/rules current count/' ZbaFirst
 mutate telescope-path-first-lookup '/^(thm ZbaFirst$/,/^(/s/ZbaLookup inj sep j n view S/ZbaLookup inj sep j n view F/' ZbaFirst
+mutate branch-path-base-root '/^(thm ZbbSave$/,/^(/s/ZaySave view lo P idx addr len max pick root v/ZaySave view lo P idx addr len max pick v root/' ZbbSave
+mutate branch-path-base-prior '/^(thm ZbbSave$/,/^(/s/ZaySave view lo P idx addr len max pick root v S H/ZaySave view lo P idx addr len max pick root v H H/' ZbbSave
+mutate branch-path-base-history '/^(thm ZbbSave$/,/^(/s/memos seen prefix prior st save histH/memos seen prefix prior seen save histH/' ZbbSave
+mutate branch-path-base-visibility '/^(thm ZbbSave$/,/^(/s/change writes seen prefix/change writes st prefix/' ZbbSave
+mutate branch-path-base-budget '/^(thm ZbbSave$/,/^(/s/ZawSave inj sep view lo idx addr len max pick root v S H c E r w/ZawSave inj sep view lo idx addr len max pick root v S H r E c w/' ZbbSave
+mutate branch-path-base-output '/^(thm ZbbSave$/,/^(/s/pair (P E) (ZawDone view lo S E w)/pair (P E) (ZawDone view lo S E v)/' ZbbSave
+mutate branch-path-prim-carry-start '/^(thm ZbbTables$/,/^(/s/ZavKeep view S E/ZavKeep view E S/' ZbbTables
+mutate branch-path-prim-carry-handle '/^(thm ZbbTables$/,/^(/s/ZavKeep view S E (rules i)/ZavKeep view S E (rules n)/' ZbbTables
+mutate branch-path-prim-slot '/^(thm ZbbTables$/,/^(/s/table i inside/table n inside/' ZbbTables
+mutate branch-path-prim-nonzero '/^(thm ZbbPrimitive$/,/^(/s/nz (back x/nz (back root/' ZbbPrimitive
+mutate branch-path-prim-lookup '/^(thm ZbbPrimitive$/,/^(/s/ZbaLookup inj sep j n view S/ZbaLookup inj sep n j view S/' ZbbPrimitive
+mutate branch-path-prim-predecessor '/^(thm ZbbPrimitive$/,/^(/s/inj u i (BiSym/inj i u (BiSym/' ZbbPrimitive
+mutate branch-path-prim-source '/^(thm ZbbPrimitive$/,/^(/s/(BiEq (BiS u)) found/(BiEq (BiS i)) found/' ZbbPrimitive
+mutate branch-path-prim-saved-index '/^(thm ZbbPrimitive$/,/^(/s/root (rules i) S S mid/root (rules u) S S mid/' ZbbPrimitive
+mutate branch-path-prim-save-budget '/^(thm ZbbPrimitive$/,/^(/s/S S mid E r w/S S r E mid w/' ZbbPrimitive
+mutate branch-path-prim-saved-value '/^(thm ZbbPrimitive$/,/^(/s/start value store past/start seen store past/' ZbbPrimitive
+mutate branch-path-binders-domain '/^(thm ZbbAlong$/,/^(/s/start sx domain entry context/start sy domain entry context/' ZbbAlong
+mutate branch-path-binders-sort '/^(thm ZbbAlong$/,/^(/s/level sa kind pA goal/level sa kind entry goal/' ZbbAlong
+mutate branch-path-binders-fresh '/^(thm ZbbAlong$/,/^(/s/C m a fresh pB/C m a fresh pA/' ZbbAlong
+mutate branch-path-binders-open '/^(thm ZbbAlong$/,/^(/s/N n z opened pC/N n z opened pB/' ZbbAlong
+mutate branch-path-binders-body '/^(thm ZbbAlong$/,/^(/s/okN sz body pN/okN sz body pC/' ZbbAlong
+mutate branch-path-binders-carry '/^(thm ZbbAlong$/,/^(/s/carry S N sn context/carry S C sc context/' ZbbAlong
+mutate branch-path-binders-prior '/^(thm ZbbAlong$/,/^(/s/ZawPrior view lo S N F t sn nf/ZawPrior view lo S N F t sc nf/' ZbbAlong
+mutate branch-path-binders-pi-context '/^(thm ZbbPi$/,/^(/s/body entry context goal/body entry entry goal/' ZbbPi
+mutate branch-path-binders-pi-level '/^(thm ZbbPi$/,/^(/s/level2 sf kind2 histF/level sf kind2 histF/' ZbbPi
+mutate branch-path-binders-pi-first '/^(thm ZbbPi$/,/^(/s/yes test (finish level)/yes test (finish level2)/' ZbbPi
+mutate branch-path-binders-pi-second '/^(thm ZbbPi$/,/^(/s/no (Not test) (finish level2)/no (Not test) (finish level)/' ZbbPi
+mutate branch-path-binders-pi-store '/^(thm ZbbPi$/,/^(/s/change writes memos seen/change memos writes seen/' ZbbPi
+mutate branch-path-binders-pi-prefix '/^(thm ZbbPi$/,/^(/s/(view H) sg gh/(view H) gh sg/' ZbbPi
+mutate branch-path-binders-pi-history '/^(thm ZbbPi$/,/^(/s/issue histG/issue histF/' ZbbPi
+mutate branch-path-binders-lam-context '/^(thm ZbbLam$/,/^(/s/body entry context goal/body context entry goal/' ZbbLam
+mutate branch-path-binders-lam-close '/^(thm ZbbLam$/,/^(/s/keep t a BiZ Pk1/keep t x BiZ Pk1/' ZbbLam
+mutate branch-path-binders-lam-depth '/^(thm ZbbLam$/,/^(/s/domain (infer x (BiS depth)/domain (infer x depth/' ZbbLam
+mutate branch-path-binders-lam-product '/^(thm ZbbLam$/,/^(/s/returned (word Pk8) x u/returned (word Pk8) x t/' ZbbLam
+mutate branch-path-binders-lam-store '/^(thm ZbbLam$/,/^(/s/change writes memos seen/writes change memos seen/' ZbbLam
+mutate branch-path-binders-lam-prefix '/^(thm ZbbLam$/,/^(/s/(view H) sf fh/(view H) fh sf/' ZbbLam
+mutate branch-path-binders-lam-history '/^(thm ZbbLam$/,/^(/s/product histJ/product histF/' ZbbLam
+mutate branch-path-old-dispatch '/^(thm ZbbPrevious$/,/^(/s/ZakSplit sort local raise leaf binder/ZakSplit local sort raise leaf binder/' ZbbPrevious
+mutate branch-path-old-depth '/^(thm ZbbPrevious$/,/^(/s/op arm root depth k x y S mid E r w/op arm root mid k x y S mid E r w/' ZbbPrevious
+mutate branch-path-old-heap '/^(thm ZbbPrevious$/,/^(/s/exit (F S mid) call/exit (F E mid) call/' ZbbPrevious
+mutate branch-path-old-pi '/^(thm ZbbPrevious$/,/^(/s/usePi ns nl yes (leave product flow)/usePi ns nl yes (leave lambda flow)/' ZbbPrevious
+mutate branch-path-old-lam '/^(thm ZbbPrevious$/,/^(/s/useLam ns nl no (leave lambda flow)/useLam nl ns no (leave lambda flow)/' ZbbPrevious
+mutate branch-path-old-tag '/^(thm ZbbOld$/,/^(/s/(let k (XzTag/(let k (XzFun/' ZbbOld
+mutate branch-path-old-fields '/^(thm ZbbOld$/,/^(/s/arm root depth k x y S mid E r w/arm root depth k y x S mid E r w/' ZbbOld
+mutate branch-path-old-sort '/^(thm ZbbOld$/,/^(/s/change writes ready nodes returned/change writes ready returned nodes/' ZbbOld
+mutate branch-path-old-local '/^(thm ZbbOld$/,/^(/s/memos start seen active entry/memos start active seen entry/' ZbbOld
+mutate branch-path-old-product '/^(thm ZbbOld$/,/^(/s/ZavPi word k tag)) entry context/ZavPi word k tag)) entry entry/' ZbbOld
+mutate branch-path-old-lambda '/^(thm ZbbOld$/,/^(/s/ZavLam word k tag)) entry context/ZavLam word k tag)) context entry/' ZbbOld
+mutate branch-path-old-budget '/^(thm ZbbOld$/,/^(/s/root depth x y k S mid E r w act/root depth x y k S r E mid w act/' ZbbOld
+mutate branch-path-apply-mono-left '/^(thm ZbbAppMono$/,/^(/s/subset x (BiS depth) S mid/subset y (BiS depth) S mid/' ZbbAppMono
+mutate branch-path-apply-mono-right '/^(thm ZbbAppMono$/,/^(/s/subset y (BiS depth) B l/subset y (BiS depth) B j/' ZbbAppMono
+mutate branch-path-apply-mono-equality '/^(thm ZbbAppMono$/,/^(/s/checked opened saved/opened checked saved/' ZbbAppMono
+mutate branch-path-apply-head-depth '/^(thm ZbbFunction$/,/^(/s/history ft BiZ A j/history ft Pk1 A j/' ZbbFunction
+mutate branch-path-apply-head-entry '/^(thm ZbbFunction$/,/^(/s/post ft BiZ A j/post ft BiZ S j/' ZbbFunction
+mutate branch-path-apply-head-prefix '/^(thm ZbbFunction$/,/^(/s/ZauBefore (view A) (view B)/ZauBefore (view B) (view A)/' ZbbFunction
+mutate branch-path-apply-function '/^(thm ZbbApply$/,/^(/s/ih x S mid A j ft/ih x S mid A j f/' ZbbApply
+mutate branch-path-apply-product '/^(thm ZbbApply$/,/^(/s/ZavPi word (XzTag idx addr B f)/ZavPi word (XzTag idx addr A f)/' ZbbApply
+mutate branch-path-apply-rules '/^(thm ZbbApply$/,/^(/s/carry S B sb rules/carry B S sb rules/' ZbbApply
+mutate branch-path-apply-argument '/^(thm ZbbApply$/,/^(/s/ih y B l C m arg/ih y B j C m arg/' ZbbApply
+mutate branch-path-apply-equality '/^(thm ZbbApply$/,/^(/s/eqsafe dom arg C m H h/eqsafe dom y C m H h/' ZbbApply
+mutate branch-path-apply-domain '/^(thm ZbbApply$/,/^(/s/ZavKeep view B C dom bc sd/ZavKeep view B C dom bc su/' ZbbApply
+mutate branch-path-apply-body '/^(thm ZbbApply$/,/^(/s/ZavKeep view B H body bh su/ZavKeep view B H dom bh su/' ZbbApply
+mutate branch-path-apply-substitution '/^(thm ZbbApply$/,/^(/s/body y opens H h N b v/body arg opens H h N b v/' ZbbApply
+mutate branch-path-apply-opening-clock '/^(thm ZbbApply$/,/^(/s/node body y H h N b v nodes opened/node body y H m N b v nodes opened/' ZbbApply
+mutate branch-path-apply-store '/^(thm ZbbApply$/,/^(/s/change writes memos seen sn okN sv saved pN/change writes memos seen sn okN sv saved pH/' ZbbApply
+mutate branch-path-equal-guard '/^(thm ZbbComparison$/,/^(/s/history t BiZ X s Y u z/history t Pk1 X s Y u z/' ZbbComparison
+mutate branch-path-equal-prefix '/^(thm ZbbComparison$/,/^(/s/ZauBefore (view X) (view Y)/ZauBefore (view Y) (view X)/' ZbbComparison
+mutate branch-path-equal-charge '/^(thm ZbbComparison$/,/^(/s/x y BiZ C m H h zero run/x y BiZ C h H m zero run/' ZbbComparison
+mutate branch-path-equal-direct '/^(thm ZbbComparison$/,/^(/s/PnIdentity (view C)/PnIdentity (view H)/' ZbbComparison
+mutate branch-path-equal-left '/^(thm ZbbComparison$/,/^(/s/advance x C mid A j a/advance x C m A j a/' ZbbComparison
+mutate branch-path-equal-right '/^(thm ZbbComparison$/,/^(/s/advance y A j B k b/advance y C j B k b/' ZbbComparison
+mutate branch-path-equal-carry '/^(thm ZbbComparison$/,/^(/s/ZavKeep view C A y ca sy/ZavKeep view C A y ca sx/' ZbbComparison
+mutate branch-path-equal-chain '/^(thm ZbbComparison$/,/^(/s/McPrefixes (view C) (view A) (view B)/McPrefixes (view C) (view B) (view A)/' ZbbComparison
+mutate branch-path-let-mono-value '/^(thm ZbbLetMono$/,/^(/s/subset x (BiS depth)/subset y (BiS depth)/' ZbbLetMono
+mutate branch-path-let-mono-body '/^(thm ZbbLetMono$/,/^(/s/subset z (BiS depth)/subset z depth/' ZbbLetMono
+mutate branch-path-let-value-seen '/^(thm ZbbLetStep$/,/^(/s/start sx value/start sy value/' ZbbLetStep
+mutate branch-path-let-body-seen '/^(thm ZbbLetStep$/,/^(/s/ZavKeep view S A y sa sy/ZavKeep view S A y sa sx/' ZbbLetStep
+mutate branch-path-let-open '/^(thm ZbbLetStep$/,/^(/s/node y x A j N b z nodes opened/node y valueTy A j N b z nodes opened/' ZbbLetStep
+mutate branch-path-let-history '/^(thm ZbbLetStep$/,/^(/s/opened pA/opened initial/' ZbbLetStep
+mutate branch-path-let-rules '/^(thm ZbbLetStep$/,/^(/s/carry S N sn rules/carry S A sa rules/' ZbbLetStep
+mutate branch-path-let-body '/^(thm ZbbLetStep$/,/^(/s/ih z N b H c v/ih y N b H c v/' ZbbLetStep
+mutate branch-path-let-save '/^(thm ZbbLetStep$/,/^(/s/pick root v S H c E r w/pick root valueTy S H c E r w/' ZbbLetStep
+mutate branch-path-let-prefix '/^(thm ZbbLetStep$/,/^(/s/(view N) (view H) sn nh/(view N) (view H) sa nh/' ZbbLetStep
+mutate branch-path-select-old '/^(thm ZbbSelectMono$/,/^(/s/ZakSend D H old/ZakSend D G old/' ZbbSelectMono
+mutate branch-path-select-middle '/^(thm ZbbSelectMono$/,/^(/s/ZakIf q (JzSend B)/ZakIf t (JzSend B)/' ZbbSelectMono
+mutate branch-path-select-tail '/^(thm ZbbSelectMono$/,/^(/s/tail F G H/tail F H G/' ZbbSelectMono
+mutate branch-path-select-static '/^(thm ZbbSelectMono$/,/^(/s/ZakRef (JzSend A)/ZakRef (JzSend B)/' ZbbSelectMono
+mutate branch-path-select-return '/^(thm ZbbSplit$/,/^(/s/exit (F S b) call/exit (F S r) call/' ZbbSplit
+mutate branch-path-select-prim '/^(thm ZbbSplit$/,/^(/s/prim tag (leave A a)/prim tag (leave B a)/' ZbbSplit
+mutate branch-path-select-app '/^(thm ZbbSplit$/,/^(/s/CxCase q (JzSend B)/CxCase p (JzSend B)/' ZbbSplit
+mutate branch-path-select-let '/^(thm ZbbSplit$/,/^(/s/bind np nq tag/bind nq np tag/' ZbbSplit
+mutate branch-path-select-fallback '/^(thm ZbbSplit$/,/^(/s/other np nq nt/other np nq nq/' ZbbSplit
+mutate branch-path-layer-guard '/^(thm ZbbMono$/,/^(/s/ZakGuard idx addr len max A B sub/ZakGuard idx addr len max B A sub/' ZbbMono
+mutate branch-path-layer-head '/^(thm ZbbMono$/,/^(/s/node (infer M) head equal/node head (infer M) equal/' ZbbMono
+mutate branch-path-layer-register '/^(thm ZbbMono$/,/^(/s/pick n rules root x/pick n rules root y/' ZbbMono
+mutate branch-path-layer-apply '/^(thm ZbbMono$/,/^(/s/(infer A) (infer B) head equal/(infer B) (infer A) head equal/' ZbbMono
+mutate branch-path-layer-let '/^(thm ZbbMono$/,/^(/s/ZbbLetMono word idx addr len max pick node (infer A) (infer B)/ZbbLetMono word idx addr len max pick node (infer A) (infer A)/' ZbbMono
+mutate branch-path-layer-binder '/^(thm ZbbMono$/,/^(/s/head tail A B sub root depth k x y/head tail A B sub root depth k y x/' ZbbMono
+mutate branch-path-layer-count '/^(thm ZbbUnfold$/,/^(/s/ZbbMono word idx addr len max pick slot node head equal n rules/ZbbMono word idx addr len max pick slot node head equal max rules/' ZbbUnfold
+mutate branch-path-layer-unfold '/^(thm ZbbUnfold$/,/^(/s/(ZakFold op mono) (ZakUnfold op mono)/(ZakUnfold op mono) (ZakFold op mono)/' ZbbUnfold
+mutate branch-path-cases-child-app '/^(thm ZbbChildren$/,/^(/s/left (no Pk10) (no Pk11) exclude/right (no Pk10) (no Pk11) exclude/' ZbbChildren
+mutate branch-path-cases-child-let '/^(thm ZbbChildren$/,/^(/s/right (no Pk10) (no Pk11) exclude/left (no Pk10) (no Pk11) exclude/' ZbbChildren
+mutate branch-path-cases-tag-prim '/^(thm ZbbCases$/,/^(/s/let prim (McWordEq k (word (BiS (BiS Pk11))))/let prim (McWordEq k (word (BiS Pk11)))/' ZbbCases
+mutate branch-path-cases-tag-app '/^(thm ZbbCases$/,/^(/s/let app (McWordEq k (word Pk10))/let app (McWordEq k (word Pk9))/' ZbbCases
+mutate branch-path-cases-tag-let '/^(thm ZbbCases$/,/^(/s/let bind (McWordEq k (word Pk11))/let bind (McWordEq k (word Pk10))/' ZbbCases
+mutate branch-path-cases-unfold '/^(thm ZbbCases$/,/^(/s/unfold root depth k x y S mid/unfold root depth k y x S mid/' ZbbCases
+mutate branch-path-cases-prim '/^(thm ZbbCases$/,/^(/s/max pick n rules root x S mid E r w/max pick n rules root y S mid E r w/' ZbbCases
+mutate branch-path-cases-app '/^(thm ZbbCases$/,/^(/s/x y S mid E r w loads kids/y x S mid E r w loads kids/' ZbbCases
+mutate branch-path-cases-let '/^(thm ZbbCases$/,/^(/s/x y S mid E r w loads nodes/x y S r E mid w loads nodes/' ZbbCases
+mutate branch-path-cases-old '/^(thm ZbbCases$/,/^(/s/root depth S mid E r w kids locals/root (BiS depth) S mid E r w kids locals/' ZbbCases
+mutate branch-path-run-length '/^(thm ZbbRun$/,/^(/s/ZbbTables view n rules/ZbbTables view max rules/' ZbbRun
+mutate branch-path-run-depth '/^(thm ZbbRun$/,/^(/s/(property (BiS depth))/(property depth)/' ZbbRun
+mutate branch-path-run-probe '/^(thm ZbbRun$/,/^(/s/ZafMemo idx addr S root/ZafMemo idx addr E root/' ZbbRun
+mutate branch-path-run-miss '/^(thm ZbbRun$/,/^(/s/root depth S mid E r w size/root depth S budget E r w size/' ZbbRun
+mutate branch-path-run-track '/^(thm ZbbRun$/,/^(/s/slot node infer head depth/slot node head infer depth/' ZbbRun
+mutate branch-path-run-hit-history '/^(thm ZbbRun$/,/^(/s/S budget E r w nat present run entry/S r E budget w nat present run entry/' ZbbRun
+mutate branch-path-run-hit-result '/^(thm ZbbRun$/,/^(/s/ZawHit inj sep view lo idx addr len max arm root depth S budget E r w/ZawHit inj sep view lo idx addr len max arm w depth S budget E r w/' ZbbRun
+mutate branch-path-next-parse '/^(thm ZbbNext$/,/^(/s/parse F b S m t parsed/parse F m S b t parsed/' ZbbNext
+mutate branch-path-next-carry '/^(thm ZbbNext$/,/^(/s/carry F S fs context/carry S F fs context/' ZbbNext
+mutate branch-path-next-guard '/^(thm ZbbNext$/,/^(/s/reached S pS/reached F past/' ZbbNext
+mutate branch-path-next-synthesis '/^(thm ZbbNext$/,/^(/s/run t S m E r w/run t S b E r w/' ZbbNext
+mutate branch-path-next-sort '/^(thm ZbbNext$/,/^(/s/read S w E r H c/read S t E r H c/' ZbbNext
+mutate branch-path-next-return '/^(thm ZbbNext$/,/^(/s/ZavKeep view S H t sh root/ZavKeep view S H w sh root/' ZbbNext
+mutate branch-path-next-prefix '/^(thm ZbbNext$/,/^(/s/McPrefixes (view F) (view S) (view H)/McPrefixes (view F) (view H) (view S)/' ZbbNext
+mutate branch-path-sequence-initial '/^(thm ZbbSequenceNil$/,/^(/s/base (R origin before BiZ)/base (R origin before before)/' ZbbSequenceNil
+mutate branch-path-sequence-entry '/^(thm ZbbSequenceExtend$/,/^(/s/extend F b j G m/extend G b j G m/' ZbbSequenceExtend
+mutate branch-path-sequence-budget '/^(thm ZbbSequenceExtend$/,/^(/s/extend F b j G m/extend F m j G b/' ZbbSequenceExtend
+mutate branch-path-sequence-position '/^(thm ZbbSequenceExtend$/,/^(/s/extend F b j G m/extend F b (BiS j) G m/' ZbbSequenceExtend
+mutate branch-path-sequence-final '/^(thm ZbbSequenceRun$/,/^(/s/keep j F b G m/keep n F b G m/' ZbbSequenceRun
+mutate branch-path-sequence-handle '/^(thm ZbbSequenceRun$/,/^(/s/(rules j) nat earlier/(rules n) nat earlier/' ZbbSequenceRun
+mutate branch-path-sequence-natural '/^(thm ZbbSequenceRun$/,/^(/s/BiNext BiZ j nat/BiNext BiZ n nat/' ZbbSequenceRun
+mutate branch-path-sequence-prefix '/^(thm ZbbSequenceRun$/,/^(/s/(view G) prefix suffix/(view G) suffix prefix/' ZbbSequenceRun
+mutate branch-path-sequence-newest '/^(thm ZbbSequenceRun$/,/^(/s/(BiSym i j last) (seen G)/last (seen G)/' ZbbSequenceRun
+mutate branch-path-sequence-older '/^(thm ZbbSequenceRun$/,/^(/s/retained i)/earlier i)/' ZbbSequenceRun
+mutate branch-path-startup-current '/^(thm ZbbStartup$/,/^(/s/ZbbNext view lo P (table j)/ZbbNext view lo P (table (BiS j))/' ZbbStartup
+mutate branch-path-startup-recursion '/^(thm ZbbStartup$/,/^(/s/run j nat BiZ (BiSelf BiZ)/run j nat j nat/' ZbbStartup
+mutate branch-path-startup-sort-budget '/^(thm ZbbStartup$/,/^(/s/(run j nat BiZ (BiSelf BiZ)) sortKeep/(run j nat BiZ (BiSelf BiZ)) (fn S RwAddr w MsWord E RwAddr r BiI H RwAddr c BiI level MsWord (sortKeep S w E c H r level))/' ZbbStartup
+mutate branch-path-startup-sequence-budget '/^(thm ZbbStartup$/,/^(/s/step origin before F b n rules next/step origin b F before n rules next/' ZbbStartup
+mutate branch-path-startup-parse-budget '/^(thm ZbbStartup$/,/^(/s/parse F b S m t parsed past/parse F before S m t parsed past/' ZbbStartup
+mutate branch-path-startup-final '/^(thm ZbbStartup$/,/^(/s/(run n size)/(run (BiS n) (BiNext BiZ n size))/' ZbbStartup
+mutate branch-path-first-steps '/^(thm ZbbFirst$/,/^(/s/before F b n sequence/b F before n sequence/' ZbbFirst
+mutate branch-path-first-parse '/^(thm ZbbFirst$/,/^(/s/cont S m t parse/cont S b t parse/' ZbbFirst
+mutate branch-path-first-rule-count '/^(thm ZbbFirst$/,/^(/s/ZbbTables view n rules F S/ZbbTables view (BiS n) rules F S/' ZbbFirst
+mutate branch-path-first-depth '/^(thm ZbbFirst$/,/^(/s/all BiZ (BiSelf BiZ)/all (BiS BiZ) (BiSelf BiZ)/' ZbbFirst
+mutate branch-path-first-synth '/^(thm ZbbFirst$/,/^(/s/t S m E r w safe visible/t S r E m w safe visible/' ZbbFirst
+mutate branch-path-first-slot '/^(thm ZbbFirst$/,/^(/s/ZacAt view quote idx slot E) (reached E finish)/ZacAt view quote idx slot S) (reached E finish)/' ZbbFirst
+mutate branch-path-first-lookup '/^(thm ZbbFirst$/,/^(/s/view E rules activeRules size/view E rules current size/' ZbbFirst
+mutate vector-path-read-bound '/^(thm ZbcRead$/,/^(/s/BiSym (BiS i) (idx x) eq/BiSym i (idx x) eq/' ZbcRead
+mutate vector-path-read-save '/^(thm ZbcRead$/,/^(/s/same i inside store save/same (BiS i) inside store save/' ZbcRead
+mutate vector-path-read-caller '/^(thm ZbcRead$/,/^(/s/give i eq (same/give (BiS i) eq (same/' ZbcRead
+mutate vector-path-read-position '/^(thm ZbcRead$/,/^(/s/(store (B i)) Q/(store (B (BiS i))) Q/' ZbcRead
+mutate vector-path-transfer-select-guard '/^(thm ZbcSelect$/,/^(/s/ZakIf p (JzSend A)/ZakIf q (JzSend A)/' ZbcSelect
+mutate vector-path-transfer-select-tail '/^(thm ZbcSelect$/,/^(/s/CxIf t (JzSend bind) (JzSend old)/CxIf t (JzSend old) (JzSend bind)/' ZbcSelect
+mutate vector-path-transfer-select-exit '/^(thm ZbcSelect$/,/^(/s/S b (CxExit E r w)/S r (CxExit E b w)/' ZbcSelect
+mutate vector-path-transfer-layer-read '/^(thm ZbcLayer$/,/^(/s/pick n A B root x same/pick n A B root y same/' ZbcLayer
+mutate vector-path-transfer-layer-output '/^(thm ZbcLayer$/,/^(/s/pick n B root x/pick n A root x/' ZbcLayer
+mutate vector-path-transfer-layer-app '/^(thm ZbcLayer$/,/^(/s/node infer head equal root depth x y/node head infer equal root depth x y/' ZbcLayer
+mutate vector-path-transfer-fixed-budget '/^(thm ZbcFixed$/,/^(/s/move P u depth tag a v F m H c z step/move P u depth tag a v F c H m z step/' ZbcFixed
+mutate vector-path-transfer-fixed-key '/^(thm ZbcFixed$/,/^(/s/closed u depth tag a v/closed u depth tag v a/' ZbcFixed
+mutate vector-path-transfer-run-direction '/^(thm ZbcTransfer$/,/^(/s/ZbcFixed (layer A) (layer B)/ZbcFixed (layer B) (layer A)/' ZbcTransfer
+mutate vector-path-transfer-run-count '/^(thm ZbcTransfer$/,/^(/s/head equal n A B same/head equal (BiS n) A B same/' ZbcTransfer
+mutate vector-path-telescope-buffer '/^(thm ZbcTelescope$/,/^(/s/head equal n A B same/head equal n B A same/' ZbcTelescope
+mutate vector-path-telescope-budget '/^(thm ZbcTelescope$/,/^(/s/lift t BiZ S m E r/lift t BiZ S r E m/' ZbcTelescope
+mutate vector-path-telescope-depth '/^(thm ZbcTelescope$/,/^(/s/lift t BiZ S m/lift t n S m/' ZbcTelescope
+mutate vector-path-telescope-sort '/^(thm ZbcTelescope$/,/^(/s/take S m E r w level/take S m E r t level/' ZbcTelescope
+mutate vector-path-build-empty '/^(thm ZbcBuildNil$/,/^(/s/(base A)/(base origin)/' ZbcBuildNil
+mutate vector-path-build-input '/^(thm ZbcBuildSnoc$/,/^(/s/snoc F b j A size/snoc F b j B size/' ZbcBuildSnoc
+mutate vector-path-build-budget '/^(thm ZbcBuildSnoc$/,/^(/s/snoc F b j A size G m/snoc F m j A size G b/' ZbcBuildSnoc
+mutate vector-path-build-step '/^(thm ZbcBuildSnoc$/,/^(/s/(prior R base snoc) call push/(prior R base snoc) push call/' ZbcBuildSnoc
+mutate vector-path-build-reserve '/^(thm ZbcBuilt$/,/^(/s/IlPushed inj sep A j size max t B next/IlPushed inj sep A j next max t B size/' ZbcBuilt
+mutate vector-path-build-prefix '/^(thm ZbcBuilt$/,/^(/s/(saved i lt)/(saved j lt)/' ZbcBuilt
+mutate vector-path-build-later '/^(thm ZbcBuilt$/,/^(/s/later i (BiNext (BiS i) j lt)/later j (BiSelf (BiS j))/' ZbcBuilt
+mutate vector-path-build-handle '/^(thm ZbcBuilt$/,/^(/s/RwTrans t (B j) (D j) stored/RwTrans t (B j) (D n) stored/' ZbcBuilt
+mutate vector-path-build-history '/^(thm ZbcBuilt$/,/^(/s/(earlier D prefix)/(earlier B prefix)/' ZbcBuilt
+mutate vector-path-build-stable '/^(thm ZbcBuilt$/,/^(/s/stable j A D prefix/stable n A D prefix/' ZbcBuilt
+mutate vector-path-build-final '/^(thm ZbcBuilt$/,/^(/s/RwId (rules i)/RwId (rules n)/' ZbcBuilt
+mutate vector-path-eleven-link '/^(thm ZbcRegister$/,/^(/s/link s z F d S m t/link s z F d S m w/' ZbcRegister
+mutate vector-path-eleven-budget '/^(thm ZbcRegister$/,/^(/s/give S m E r w level/give S r E m w level/' ZbcRegister
+mutate vector-path-eleven-store '/^(thm ZbcRegister$/,/^(/s/H c t B next prior/H c w B next prior/' ZbcRegister
+mutate vector-path-eleven-reserve '/^(thm ZbcRegister$/,/^(/s/pushed (BiRefl Pk1)/pushed (BiRefl BiZ)/' ZbcRegister
+mutate vector-path-eleven-initial '/^(thm ZbcEleven$/,/^(/s/ZbcBuildNil step max start b A0/ZbcBuildNil step max start b A1/' ZbcEleven
+mutate vector-path-eleven-literal '/^(thm ZbcEleven$/,/^(/s/append IlLit2 S1/append IlLit3 S1/' ZbcEleven
+mutate vector-path-eleven-arena '/^(thm ZbcEleven$/,/^(/s/append IlLit4 S3/append IlLit4 S2/' ZbcEleven
+mutate vector-path-eleven-budget-chain '/^(thm ZbcEleven$/,/^(/s/append IlLit5 S4 b4/append IlLit5 S4 b3/' ZbcEleven
+mutate vector-path-eleven-prefix '/^(thm ZbcEleven$/,/^(/s/append IlLit6 S5 b5 A5/append IlLit6 S5 b5 A4/' ZbcEleven
+mutate vector-path-eleven-capacity '/^(thm ZbcEleven$/,/^(/s/append IlLit8 S7 b7 A7 Pk7 c7/append IlLit8 S7 b7 A7 Pk7 c6/' ZbcEleven
+mutate vector-path-eleven-index '/^(thm ZbcEleven$/,/^(/s/append IlLit10 S9 b9 A9 Pk9/append IlLit10 S9 b9 A9 Pk10/' ZbcEleven
+mutate vector-path-eleven-last '/^(thm ZbcEleven$/,/^(/s/link r10 call11/link r10 call10/' ZbcEleven
+mutate vector-path-registered-steps '/^(thm ZbcRegistered$/,/^(/s/ZbcBuilt inj sep step max origin before F b/ZbcBuilt inj sep step max origin b F before/' ZbcRegistered
+mutate vector-path-registered-limit '/^(thm ZbcRegistered$/,/^(/s/b Pk11 rules cap big/b Pk10 rules cap big/' ZbcRegistered
+mutate vector-path-registered-node '/^(thm ZbcRegistered$/,/^(/s/slot actual node head equal)/slot node actual head equal)/' ZbcRegistered
+mutate vector-path-registered-batch '/^(thm ZbcRegistered$/,/^(/s/rules cap link batch/rules max link batch/' ZbcRegistered
+mutate vector-path-first-heap '/^(thm ZbcFirst$/,/^(/s/slot actual source head equal/slot actual actual head equal/' ZbcFirst
+mutate vector-path-first-count '/^(thm ZbcFirst$/,/^(/s/before F b Pk11 S m t/before F b Pk10 S m t/' ZbcFirst
+mutate vector-path-first-budget '/^(thm ZbcFirst$/,/^(/s/before F b Pk11 S m t/before F m Pk11 S b t/' ZbcFirst
+mutate vector-path-first-return '/^(thm ZbcFirst$/,/^(/s/S m t E r w sequence/S m t E r t sequence/' ZbcFirst
+mutate vector-path-first-table '/^(thm ZbcFirst$/,/^(/s/origin before F b rules cap big/origin before F b rules b big/' ZbcFirst
+mutate vector-path-first-typing '/^(thm ZbcFirst$/,/^(/s/S m t E r w sequence/S m t S r w sequence/' ZbcFirst
+mutate readerops-path-base-leaf-field '/^(thm ZbdLeaf$/,/^(/s/atom j x (heap S)/atom j McZero (heap S)/' ZbdLeaf
+mutate readerops-path-base-leaf-entry '/^(thm ZbdLeaf$/,/^(/s/atom j x (heap S)/atom j x (heap T)/' ZbdLeaf
+mutate readerops-path-base-leaf-budget '/^(thm ZbdLeaf$/,/^(/s/(budget T) t tag call/(budget S) t tag call/' ZbdLeaf
+mutate readerops-path-base-leaf-result '/^(thm ZbdLeaf$/,/^(/s/t tag call/x tag call/' ZbdLeaf
+mutate readerops-path-base-join-entry '/^(thm ZbdJoin$/,/^(/s/branch j (heap S) (budget S)/branch j (heap S) (budget A)/' ZbdJoin
+mutate readerops-path-base-join-left '/^(thm ZbdJoin$/,/^(/s/(budget A) x (heap B)/(budget A) y (heap B)/' ZbdJoin
+mutate readerops-path-base-join-right '/^(thm ZbdJoin$/,/^(/s/(budget A) x (heap B)/(budget A) x (heap A)/' ZbdJoin
+mutate readerops-path-base-join-budget '/^(thm ZbdJoin$/,/^(/s/(budget B) y$/(budget A) y/' ZbdJoin
+mutate readerops-path-base-join-order '/^(thm ZbdJoin$/,/^(/s/(first R atom branch) (second R atom branch)/(second R atom branch) (first R atom branch)/' ZbdJoin
+mutate readerops-path-base-join-result '/^(thm ZbdJoin$/,/^(/s/(budget T) t tag/(budget T) y tag/' ZbdJoin
+mutate readerops-path-fixed-primitive '/^(thm ZbdTags$/,/^(/s/prim prim prim prim/prim prim nat prim/' ZbdTags
+mutate readerops-path-fixed-sort '/^(thm ZbdTags$/,/^(/s/sort sort sort sort/sort sort sort bound/' ZbdTags
+mutate readerops-path-fixed-succ '/^(thm ZbdTags$/,/^(/s/nat succ rec rec/nat rec rec rec/' ZbdTags
+mutate readerops-path-fixed-rec '/^(thm ZbdTags$/,/^(/s/nat succ rec rec/nat succ rec succ/' ZbdTags
+mutate readerops-path-fixed-code '/^(thm ZbdFixed$/,/^(/s/ZbdTags name k a code/ZbdTags name a k code/' ZbdFixed
+mutate readerops-path-fixed-payload '/^(thm ZbdFixed$/,/^(/s/heap budget k (word a)/heap budget k (word k)/' ZbdFixed
+mutate readerops-path-fixed-field '/^(thm ZbdFixed$/,/^(/s/node k (word a) McZero/node k (word a) (word a)/' ZbdFixed
+mutate readerops-path-fixed-number-tag '/^(thm ZbdNumber$/,/^(/s/heap budget Pk5 (word v)/heap budget Pk4 (word v)/' ZbdNumber
+mutate readerops-path-fixed-number-value '/^(thm ZbdNumber$/,/^(/s/Pk5 (word v) S x T/Pk5 (word len) S x T/' ZbdNumber
+mutate readerops-path-fixed-number-return '/^(thm ZbdNumber$/,/^(/s/Pk5 (word v) S x T/Pk5 (word v) S x S/' ZbdNumber
+mutate readerops-path-lookup-local '/^(thm ZbdLookup$/,/^(/s/ZbdLeaf word actual heap budget Pk2 (word d)/ZbdLeaf word actual heap budget Pk2 (word id)/' ZbdLookup
+mutate readerops-path-lookup-tag '/^(thm ZbdLookup$/,/^(/s/prim (P (BiS (BiS Pk11))) bound/prim (P (BiS (BiS Pk11))) sort/' ZbdLookup
+mutate readerops-path-lookup-return '/^(thm ZbdLookup$/,/^(/s/(word d) S x T/(word d) S x S/' ZbdLookup
+mutate readerops-path-lookup-global '/^(thm ZbdLookup$/,/^(/s/NsSmallGlobalRead at F n LtGlobals/NsSmallGlobalRead at F n n/' ZbdLookup
+mutate readerops-path-lookup-limit '/^(thm ZbdLookup$/,/^(/s/BiZeroOnly sep (BiS id) below/BiZeroOnly sep (BiS id) used/' ZbdLookup
+mutate readerops-path-lookup-zero '/^(thm ZbdLookup$/,/^(/s/sep id (BiZeroOnly sep (BiS id)/sep id (BiZeroOnly sep id/' ZbdLookup
+mutate readerops-path-read-index '/^(thm ZbdChoice$/,/^(/s/(cond (s i) name)/(cond (s j) name)/' ZbdChoice
+mutate readerops-path-read-span '/^(thm ZbdChoice$/,/^(/s/right (BiLt i j)/right (BiLt j i)/' ZbdChoice
+mutate readerops-path-read-yes '/^(thm ZbdChoice$/,/^(/s/good (right p y a)/bad (right p y a)/' ZbdChoice
+mutate readerops-path-read-no '/^(thm ZbdChoice$/,/^(/s/bad (right (Not p) z b)/bad (left (Not p) z b)/' ZbdChoice
+mutate readerops-path-read-guard '/^(thm ZbdReadLeaf$/,/^(/s/ZbdChoice (PtKnown PkSmallFixed)/ZbdChoice PtDigit/' ZbdReadLeaf
+mutate readerops-path-read-fixed '/^(thm ZbdReadLeaf$/,/^(/s/ZbdFixed word actual heap budget s i j name F n S x T/ZbdFixed word actual heap budget s i j name F n T x S/' ZbdReadLeaf
+mutate readerops-path-read-literal '/^(thm ZbdReadLeaf$/,/^(/s/ZbdNumber word actual heap budget s i j/ZbdNumber word actual heap budget s j i/' ZbdReadLeaf
+mutate readerops-path-read-count '/^(thm ZbdReadLeaf$/,/^(/s/ZbdLookup sep word actual heap budget idx at outer s i j name F n/ZbdLookup sep word actual heap budget idx at outer s i j name F (BiS n)/' ZbdReadLeaf
+mutate readerops-path-arrow-tag '/^(thm ZbdMore$/,/^(/s/budget BpPi x y/budget m x y/' ZbdMore
+mutate readerops-path-arrow-branch '/^(thm ZbdMore$/,/^(/s/bind (P Pk11) pi/bind (P Pk11) lam/' ZbdMore
+mutate readerops-path-arrow-children '/^(thm ZbdMore$/,/^(/s/BpPi x y S T U/BpPi y x S T U/' ZbdMore
+mutate readerops-path-arrow-domain '/^(thm ZbdMore$/,/^(/s/x y S T U h V/x y S S U h V/' ZbdMore
+mutate readerops-path-arrow-codomain '/^(thm ZbdMore$/,/^(/s/x y S T U h V/x y S T T h V/' ZbdMore
+mutate readerops-path-arrow-exit '/^(thm ZbdMore$/,/^(/s/PrArrowNode node m x y U h V/PrArrowNode node m x y U h U/' ZbdMore
+mutate readerops-path-named-pi '/^(thm ZbdNamed$/,/^(/s/(BiSym m BpPi eq) P pi/(BiSym m BpPi eq) P lam/' ZbdNamed
+mutate readerops-path-named-lam '/^(thm ZbdNamed$/,/^(/s/(BiSym m BpLam eq) P lam/(BiSym m BpLam eq) P app/' ZbdNamed
+mutate readerops-path-named-let '/^(thm ZbdNamed$/,/^(/s/(BiSym m BpLet eq) P bind/(BiSym m BpLet eq) P pi/' ZbdNamed
+mutate readerops-path-named-tag '/^(thm ZbdNamed$/,/^(/s/budget m x y S/budget next x y S/' ZbdNamed
+mutate readerops-path-named-body '/^(thm ZbdNamed$/,/^(/s/K inner count T y G/K inner count S y G/' ZbdNamed
+mutate readerops-path-named-order '/^(thm ZbdNamed$/,/^(/s/tag first second make/tag second first make/' ZbdNamed
+mutate readerops-path-named-return '/^(thm ZbdNamed$/,/^(/s/S T U h V tag/S T U y V tag/' ZbdNamed
+mutate readerops-path-loop-origin '/^(thm ZbdApply$/,/^(/s/(heap S) (budget S) (heap A)/(heap T) (budget S) (heap A)/' ZbdApply
+mutate readerops-path-loop-budget '/^(thm ZbdApply$/,/^(/s/(heap A) (budget A) t/(heap A) (budget S) t/' ZbdApply
+mutate readerops-path-loop-stop '/^(thm ZbdApply$/,/^(/s/prior (prefix A h) prior)/prior (prefix A h) term)/' ZbdApply
+mutate readerops-path-loop-edge '/^(thm ZbdApply$/,/^(/s/end t L m used C q/end t L m used B q/' ZbdApply
+mutate readerops-path-loop-tag '/^(thm ZbdApply$/,/^(/s/bind (P Pk11) app)/bind (P Pk11) lam)/' ZbdApply
+mutate readerops-path-loop-order '/^(thm ZbdApply$/,/^(/s/PaApp h arg S A B t C/PaApp arg h S A B t C/' ZbdApply
+mutate readerops-path-loop-argument '/^(thm ZbdApply$/,/^(/s/prior next apply/next prior apply/' ZbdApply
+mutate readerops-path-loop-node '/^(thm ZbdApply$/,/^(/s/PaApp h arg S A B t C/PaApp h arg S A B h C/' ZbdApply
+mutate readerops-path-rules-atom-slice '/^(thm ZbdAtom$/,/^(/s/outer s a j n F u S x T read/outer s f j n F u S x T read/' ZbdAtom
+mutate readerops-path-rules-atom-output '/^(thm ZbdAtom$/,/^(/s/F u S x T read/F u S x S read/' ZbdAtom
+mutate readerops-path-rules-key-handle '/^(thm ZbdKey$/,/^(/s/u S x G after v T/u S McZero G after v T/' ZbdKey
+mutate readerops-path-rules-key-state '/^(thm ZbdKey$/,/^(/s/u S x G after v T/u T x G after v T/' ZbdKey
+mutate readerops-path-rules-final-state '/^(thm ZbdFinal$/,/^(/s/u S x G after v T/u S x G after v S/' ZbdFinal
+mutate readerops-path-rules-final-close '/^(thm ZbdFinal$/,/^(/s/BpHit s z j BlClose/BpHit s z j BlOpen/' ZbdFinal
+mutate readerops-path-rules-atom '/^(thm ZbdRules$/,/^(/s/ZbdAtom sep word actual heap budget idx at outer s z/ZbdAtom sep word actual heap budget idx at outer s BiZ/' ZbdRules
+mutate readerops-path-rules-key '/^(thm ZbdRules$/,/^(/s/ZbdKey word actual heap budget s z/ZbdFinal word actual heap budget s z/' ZbdRules
+mutate readerops-path-rules-apply '/^(thm ZbdRules$/,/^(/s/ZbdApply word actual heap budget s z/ZbdApply word actual heap budget s BiZ/' ZbdRules
+mutate readerops-path-rules-final '/^(thm ZbdRules$/,/^(/s/ZbdFinal word actual heap budget s z/ZbdKey word actual heap budget s z/' ZbdRules
+mutate readerops-path-rules-more '/^(thm ZbdRules$/,/^(/s/ZbdMore word actual heap budget s z op/ZbdMore word actual heap budget s BiZ op/' ZbdRules
+mutate readerops-path-rules-named '/^(thm ZbdRules$/,/^(/s/ZbdNamed word actual heap budget s z op/ZbdNamed word actual heap budget s BiZ op/' ZbdRules
+mutate readerops-path-closed-cursor '/^(thm ZbdClosed$/,/^(/s/(end (fn e BiI/((BiSym j z end) (fn e BiI/' ZbdClosed
+mutate readerops-path-closed-empty '/^(thm ZbdClosed$/,/^(/s/(empty (fn k BiI/((BiSym v LtEmpty empty) (fn k BiI/' ZbdClosed
+mutate readerops-path-closed-names '/^(thm ZbdClosed$/,/^(/s/e F BiZ BiZ S t G len BiZ T/e F BiZ BiZ S t F len BiZ T/' ZbdClosed
+mutate readerops-path-closed-count '/^(thm ZbdClosed$/,/^(/s/j F BiZ BiZ S t G len k T/j F BiZ BiZ S t G k len T/' ZbdClosed
+mutate readerops-path-trace-guard '/^(thm ZbdTrace$/,/^(/s/at outer s z))))/at outer s BiZ))))/' ZbdTrace
+mutate readerops-path-trace-heap '/^(thm ZbdTrace$/,/^(/s/(ZbdTree word actual heap budget)/(ZbdTree word actual (fn X MsState (heap S)) budget)/' ZbdTrace
+mutate readerops-path-trace-budget '/^(thm ZbdTrace$/,/^(/s/(ZbdTree word actual heap budget)/(ZbdTree word actual heap (fn X MsState (budget T)))/' ZbdTrace
+mutate readerops-path-link-close '/^(thm ZbdLink$/,/^(/s/F S t G len v j T run/F S t G len j v T run/' ZbdLink
+mutate readerops-path-link-name '/^(thm ZbdLink$/,/^(/s/F S t G len T parsed/G S t F len T parsed/' ZbdLink
+mutate readerops-path-link-exit '/^(thm ZbdLink$/,/^(/s/F S t G len T parsed/F S t G len S parsed/' ZbdLink
+mutate readerops-path-link-stop '/^(thm ZbdLink$/,/^(/s/at outer s z F S t/at outer s j F S t/' ZbdLink
+mutate readerops-path-link-heap '/^(thm ZbdLink$/,/^(/s/(observe (ZazParse word actual)/(observe (fn A RwAddr m BiI (ZazParse word actual Y m))/' ZbdLink
+mutate readerops-path-first-literal '/^(thm ZbdFirst$/,/^(/s/text length X l Y k a/text length X k Y l a/' ZbdFirst
+mutate readerops-path-first-reader '/^(thm ZbdFirst$/,/^(/s/idx names outer s z))/idx names outer s stop))/' ZbdFirst
+mutate readerops-path-first-buffer '/^(thm ZbdFirst$/,/^(/s/heap budget idx names outer text/heap budget idx at outer text/' ZbdFirst
+mutate readerops-path-first-table '/^(thm ZbdFirst$/,/^(/s/slot origin code rules reader/slot origin code origin reader/' ZbdFirst
+mutate readerops-path-first-heading '/^(thm ZbdFirst$/,/^(/s/before F b cap S m/before F m cap S b/' ZbdFirst
+mutate readerops-path-first-synthesis '/^(thm ZbdFirst$/,/^(/s/S m t E r w link/S m w E r t link/' ZbdFirst
+mutate readerops-path-first-start '/^(thm ZbdFirst$/,/^(/s/(let b (budget M)/(let b (budget N)/' ZbdFirst
+mutate treefree-path-serial-counter '/^(thm ZbeNoSerial$/,/^(/s/clean i occurs/clean n occurs/' ZbeNoSerial
+mutate treefree-path-serial-result '/^(thm ZbeNoSerial$/,/^(/s/occurs (BiLe i n)/occurs (BiLe n i)/' ZbeNoSerial
+mutate treefree-path-fields-tag '/^(thm ZbeFields$/,/^(/s/(let i (idx k)/(let i (idx w)/' ZbeFields
+mutate treefree-path-fields-closure '/^(thm ZbeFields$/,/^(/s/closed k x y F b H c w start/closed k x y H b H c w start/' ZbeFields
+mutate treefree-path-fields-live '/^(thm ZbeFields$/,/^(/s/returned k x y F b H c w/returned k x y F b H c x/' ZbeFields
+mutate treefree-path-fields-budget '/^(thm ZbeFields$/,/^(/s/calls i x y F b H c w/calls i x y F c H b w/' ZbeFields
+mutate treefree-path-fields-bucket '/^(thm ZbeFields$/,/^(/s/(hit p)/(hit (D L))/' ZbeFields
+mutate treefree-path-fields-search '/^(thm ZbeFields$/,/^(/s/ExSearch raw idx S code x y/ExSearch raw idx S code y x/' ZbeFields
+mutate treefree-path-fields-skip '/^(thm ZbeFields$/,/^(/s/fn u MsWord v MsWord (match v S)/fn u MsWord v MsWord (match u S)/' ZbeFields
+mutate treefree-path-fields-insert '/^(thm ZbeFields$/,/^(/s/S V code x y l f p insert/S V code y x l f p insert/' ZbeFields
+mutate treefree-path-fields-address '/^(thm ZbeFields$/,/^(/s/(let z (loc n)/(let z (loc (BiS n))/' ZbeFields
+mutate treefree-path-fields-write '/^(thm ZbeFields$/,/^(/s/RwWritten memory S V z row/RwWritten memory S S z row/' ZbeFields
+mutate treefree-path-fields-columns '/^(thm ZbeFields$/,/^(/s/hi H w stride frame after live/hi F w stride frame after live/' ZbeFields
+mutate treefree-path-fields-offset '/^(thm ZbeFields$/,/^(/s/(let v (raw T (BiS (BiS (idx w))))/(let v (raw T (BiS (idx w)))/' ZbeFields
+mutate treefree-path-fields-equality '/^(thm ZbeFields$/,/^(/s/McBack first u eq1/McBack first u eq2/' ZbeFields
+mutate treefree-path-leaves-tag '/^(thm ZbeAtom$/,/^(/s/McBack k (word j) stored/McBack k (word Pk3) stored/' ZbeAtom
+mutate treefree-path-leaves-atom '/^(thm ZbeAtom$/,/^(/s/ZazLeaf inj sep word idx j range tag/ZazLeaf inj sep word idx Pk2 range tag/' ZbeAtom
+mutate treefree-path-leaves-row '/^(thm ZbeAtom$/,/^(/s/layout H w ready seen/layout H x ready seen/' ZbeAtom
+mutate treefree-path-leaves-bound '/^(thm ZbeAtom$/,/^(/s/hit absent (index (idx x))/hit absent (index (idx y))/' ZbeAtom
+mutate treefree-path-leaves-local '/^(thm ZbeAtom$/,/^(/s/vars H w n ready seen local/vars H w i ready seen local/' ZbeAtom
+mutate treefree-path-leaves-separation '/^(thm ZbeAtom$/,/^(/s/different (McBack k (word Pk3) kind)/different kind/' ZbeAtom
+mutate treefree-path-leaves-fork '/^(thm ZbeFork$/,/^(/s/fork k s a b path/fork k s b a path/' ZbeFork
+mutate treefree-path-leaves-first '/^(thm ZbeFork$/,/^(/s/(cleanA i) (cleanB i)/(cleanB i) (cleanB i)/' ZbeFork
+mutate treefree-path-leaves-second '/^(thm ZbeFork$/,/^(/s/(cleanA i) (cleanB i)/(cleanA i) (cleanA i)/' ZbeFork
+mutate treefree-path-binary-tag '/^(thm ZbeBinary$/,/^(/s/ZazFork inj sep word idx j range branch/ZazFork inj sep word idx Pk8 range branch/' ZbeBinary
+mutate treefree-path-binary-row '/^(thm ZbeBinary$/,/^(/s/layout H w safe seen/layout H x safe seen/' ZbeBinary
+mutate treefree-path-binary-side '/^(thm ZbeBinary$/,/^(/s/children s binary flat/children BiStay binary flat/' ZbeBinary
+mutate treefree-path-binary-constructor '/^(thm ZbeBinary$/,/^(/s/ZbeFork keys (code k)/ZbeFork keys (code (word j))/' ZbeBinary
+mutate treefree-path-binary-order '/^(thm ZbeBinary$/,/^(/s/s (tree H a) (tree H b)$/s (tree H b) (tree H a)/' ZbeBinary
+mutate treefree-path-binary-left '/^(thm ZbeBinary$/,/^(/s/McBack a x leftField/McBack a x rightField/' ZbeBinary
+mutate treefree-path-binary-right '/^(thm ZbeBinary$/,/^(/s/rightField clean cleanY/rightField clean cleanX/' ZbeBinary
+mutate treefree-path-clear-field '/^(thm ZbeClear$/,/^(/s/value (F (BiS q))/value (F q)/' ZbeClear
+mutate treefree-path-clear-handle '/^(thm ZbeClear$/,/^(/s/free S t safeS seen/free S value safeS seen/' ZbeClear
+mutate treefree-path-clear-loose '/^(thm ZbeClear$/,/^(/s/(idx (F q)) (idx value)/(idx value) (idx (F q))/' ZbeClear
+mutate treefree-path-clear-occurrence '/^(thm ZbeClear$/,/^(/s/ZbeNoSerial (tree S t) clean BiZ/ZbeNoSerial (tree S t) clean (BiS BiZ)/' ZbeClear
+mutate treefree-path-clear-bound '/^(thm ZbeClear$/,/^(/s/BiDown inj (idx value) BiZ bound/BiDown inj (idx value) (BiS BiZ) bound/' ZbeClear
+mutate treefree-path-clear-encoding '/^(thm ZbeClear$/,/^(/s/(back value)/(back t)/' ZbeClear
+mutate treefree-path-clear-carry-target '/^(thm ZbeCarry$/,/^(/s/stable S E safeS safeE/stable S S safeS safeS/' ZbeCarry
+mutate treefree-path-clear-carry-order '/^(thm ZbeCarry$/,/^(/s/stable S E safeS safeE/stable E S safeE safeS/' ZbeCarry
+mutate treefree-path-clear-carry-seen '/^(thm ZbeCarry$/,/^(/s/se t seen ZbeClosed/se McZero seen ZbeClosed/' ZbeCarry
+mutate treefree-path-gate-slot '/^(thm ZbeGate$/,/^(/s/let q (BiS (FgThird (idx t)))/let q (FgThird (idx t))/' ZbeGate
+mutate treefree-path-gate-witness '/^(thm ZbeGate$/,/^(/s/local S G same/local G S same/' ZbeGate
+mutate treefree-path-gate-visible '/^(thm ZbeGate$/,/^(/s/ZabSeen X t/ZabSeen X McZero/' ZbeGate
+mutate treefree-path-gate-tree '/^(thm ZbeGate$/,/^(/s/ZbeClosed (quote X t)/ZbeClosed (quote (view S) t)/' ZbeGate
+mutate treefree-path-gate-row '/^(thm ZbeGate$/,/^(/s/ZbeClear inj sep view hi tree word idx addr G t/ZbeClear inj sep view hi tree word idx addr S t/' ZbeGate
+mutate treefree-path-gate-read '/^(thm ZbeGate$/,/^(/s/hi G t stride frame ready seenG/hi G McZero stride frame ready seenG/' ZbeGate
+mutate treefree-path-gate-memory '/^(thm ZbeGate$/,/^(/s/memory S G together goal/memory G S together goal/' ZbeGate
+mutate treefree-path-gate-size '/^(thm ZbeGate$/,/^(/s/BiEarlier q j (len G)/BiEarlier q j (len S)/' ZbeGate
+mutate treefree-path-gate-copy '/^(thm ZbeGate$/,/^(/s/copy q bound/copy j fits/' ZbeGate
+mutate treefree-path-keep-end '/^(thm ZbeKeep$/,/^(/s/stable start finish old/stable start start old/' ZbeKeep
+mutate treefree-path-keep-path '/^(thm ZbeKeep$/,/^(/s/ZavKeep view F H/ZavKeep view H F/' ZbeKeep
+mutate treefree-path-keep-input '/^(thm ZbeKeep$/,/^(/s/F H t stable/F H McZero stable/' ZbeKeep
+mutate treefree-path-checked-tag '/^(thm ZbeChecked$/,/^(/s/fields (word j) x y/fields x x y/' ZbeChecked
+mutate treefree-path-checked-after '/^(thm ZbeChecked$/,/^(/s/range vars layout safe seen/range vars layout start seen/' ZbeChecked
+mutate treefree-path-checked-atom '/^(thm ZbeChecked$/,/^(/s/safe seen atom tag/safe seen atom (RwId (word j))/' ZbeChecked
+mutate treefree-path-checked-fork '/^(thm ZbeChecked$/,/^(/s/safe seen branch tag a d/safe seen branch tag d a/' ZbeChecked
+mutate treefree-path-checked-children '/^(thm ZbeChecked$/,/^(/s/tag a d cx cy/tag a d cy cx/' ZbeChecked
+mutate treefree-path-lift-left '/^(thm ZbeLift$/,/^(/s/(quote X x)/(quote X y)/' ZbeLift
+mutate treefree-path-lift-right '/^(thm ZbeLift$/,/^(/s/(quote X y)/(quote X x)/' ZbeLift
+mutate treefree-path-lift-out '/^(thm ZbeLift$/,/^(/s/(quote X w)/(quote X x)/' ZbeLift
+mutate treefree-path-lift-tag '/^(thm ZbeLift$/,/^(/s/(ZazBranch j)/(ZazAtom j)/' ZbeLift
+mutate treefree-path-lift-origin '/^(thm ZbeLift$/,/^(/s/paired F ready goal/paired H ready goal/' ZbeLift
+mutate treefree-path-lift-spine '/^(thm ZbeLift$/,/^(/s/sim (word j) x y F b H c w/sim (word j) y x F b H c w/' ZbeLift
+mutate treefree-path-lift-budget '/^(thm ZbeLift$/,/^(/s/nodeGood j x y G b U c w/nodeGood j x y G c U b w/' ZbeLift
+mutate treefree-path-lift-view '/^(thm ZbeLift$/,/^(/s/local H U after/local F G before/' ZbeLift
+mutate treefree-path-lift-transport '/^(thm ZbeLift$/,/^(/s/(-> (rule Y) goal)/(-> goal (rule Y))/' ZbeLift
+mutate treefree-path-build-safe '/^(thm ZbeBuild$/,/^(/s/stable safe after path/stable after safe path/' ZbeBuild
+mutate treefree-path-build-path '/^(thm ZbeBuild$/,/^(/s/McOld X Y grow/McOld Y X grow/' ZbeBuild
+mutate treefree-path-build-return '/^(thm ZbeBuild$/,/^(/s/returned (word j) x y/returned (word j) y x/' ZbeBuild
+mutate treefree-path-build-node '/^(thm ZbeBuild$/,/^(/s/rule j x y F b H c w/rule j x y F b H c x/' ZbeBuild
+mutate treefree-path-build-child '/^(thm ZbeBuild$/,/^(/s/(child x a) (child y d)/(child x a) (child x a)/' ZbeBuild
+mutate treefree-path-parse-atom '/^(thm ZbeParse$/,/^(/s/issue j x McZero/issue j McZero x/' ZbeParse
+mutate treefree-path-parse-children '/^(thm ZbeParse$/,/^(/s/second a goal/second safe goal/' ZbeParse
+mutate treefree-path-parse-old '/^(thm ZbeParse$/,/^(/s/A B x stable a ok ab ax/A B x stable a ok fa ax/' ZbeParse
+mutate treefree-path-parse-parent '/^(thm ZbeParse$/,/^(/s/ZazBinary inj sep word idx key view lo slot actual j x y B n/ZazBinary inj sep word idx key view lo slot actual j x y A i/' ZbeParse
+mutate treefree-path-parse-live '/^(thm ZbeParse$/,/^(/s/(alive B x bx) (alive B y by)/(alive B y by) (alive B x bx)/' ZbeParse
+mutate treefree-path-parse-prefix '/^(thm ZbeParse$/,/^(/s/(view F) (view A) (view B) fa ab/(view F) (view B) (view A) fa ab/' ZbeParse
+mutate treefree-path-parse-new '/^(thm ZbeParse$/,/^(/s/issue j x y B n H c w/issue j x y B n H c y/' ZbeParse
+mutate treefree-path-next-parse '/^(thm ZbeNext$/,/^(/s/parse F b S m t parsed past/parse F m S b t parsed past/' ZbeNext
+mutate treefree-path-next-handle '/^(thm ZbeNext$/,/^(/s/closed F b S m t parsed/closed F b S m w parsed/' ZbeNext
+mutate treefree-path-next-guard '/^(thm ZbeNext$/,/^(/s/parsed (reached F past)/parsed (reached S pS)/' ZbeNext
+mutate treefree-path-next-rules '/^(thm ZbeNext$/,/^(/s/carry F S fs context/carry S F fs context/' ZbeNext
+mutate treefree-path-next-synthesis '/^(thm ZbeNext$/,/^(/s/run t S m E r w ready/run w S m E r t ready/' ZbeNext
+mutate treefree-path-next-sort '/^(thm ZbeNext$/,/^(/s/read S w E r H c level/read S t E r H c level/' ZbeNext
+mutate treefree-path-next-prefix '/^(thm ZbeNext$/,/^(/s/(view H) fs sh/(view H) sh fs/' ZbeNext
+mutate treefree-path-next-store '/^(thm ZbeNext$/,/^(/s/ZbeKeep view lo tree S H t/ZbeKeep view lo tree S H w/' ZbeNext
+mutate treefree-path-next-closed '/^(thm ZbeNext$/,/^(/s/(ZbeClosed (tree S t)) root clean/(ZbeClosed (tree H t)) root clean/' ZbeNext
+mutate treefree-path-sequence-origin '/^(thm ZbeSequence$/,/^(/s/ZbbSequenceNil step origin before rules/ZbbSequenceNil step H before rules/' ZbeSequence
+mutate treefree-path-sequence-empty '/^(thm ZbeSequence$/,/^(/s/BiZeroOnly sep (BiS i) lt/BiZeroOnly sep i lt/' ZbeSequence
+mutate treefree-path-sequence-final '/^(thm ZbeSequence$/,/^(/s/next j F b G m path call/next n F b G m path call/' ZbeSequence
+mutate treefree-path-sequence-budget '/^(thm ZbeSequence$/,/^(/s/next j F b G m path call/next j F m G b path call/' ZbeSequence
+mutate treefree-path-sequence-step '/^(thm ZbeSequence$/,/^(/s/ZbbSequenceExtend step origin before F b j/ZbbSequenceExtend step origin before F b (BiS j)/' ZbeSequence
+mutate treefree-path-sequence-prefix '/^(thm ZbeSequence$/,/^(/s/ZbbSequenceExtend step origin before F b j/ZbbSequenceExtend step F before F b j/' ZbeSequence
+mutate treefree-path-sequence-index '/^(thm ZbeSequence$/,/^(/s/BfIndex inj i j lt/BfIndex inj j i lt/' ZbeSequence
+mutate treefree-path-sequence-newest '/^(thm ZbeSequence$/,/^(/s/(BiSym i j eq) (good G) newest/eq (good G) newest/' ZbeSequence
+mutate treefree-path-sequence-older '/^(thm ZbeSequence$/,/^(/s/ZbeKeep view lo tree F G (rules i)/ZbeKeep view lo tree F G (rules j)/' ZbeSequence
+mutate treefree-path-sequence-transport '/^(thm ZbeSequence$/,/^(/s/ZbeKeep view lo tree F G (rules i)/ZbeKeep view lo tree G F (rules i)/' ZbeSequence
+mutate treefree-path-sequence-guard '/^(thm ZbeSequence$/,/^(/s/stable first last prefix/stable start last prefix/' ZbeSequence
+mutate treefree-path-finish-clear '/^(thm ZbeFinish$/,/^(/s/clear X v safe facts/clear X t safe facts/' ZbeFinish
+mutate treefree-path-finish-index '/^(thm ZbeFinish$/,/^(/s/(McWordEq (X (addr X (BiS (FgThird (idx v))))) McZero)$/(McWordEq (X (addr X (FgThird (idx v)))) McZero)/' ZbeFinish
+mutate treefree-path-finish-root '/^(thm ZbeFinish$/,/^(/s/ZbeKeep view lo tree S E t/ZbeKeep view lo tree F E t/' ZbeFinish
+mutate treefree-path-finish-reverse '/^(thm ZbeFinish$/,/^(/s/(view E) fs se/(view E) se fs/' ZbeFinish
+mutate treefree-path-finish-start '/^(thm ZbeFinish$/,/^(/s/clean S t safeS first/clean S t safeF first/' ZbeFinish
+mutate treefree-path-finish-end '/^(thm ZbeFinish$/,/^(/s/clean E t safeE last/clean E t safeE first/' ZbeFinish
+mutate treefree-path-finish-rule '/^(thm ZbeFinish$/,/^(/s/clean E (rules i) safeE/clean E (rules n) safeE/' ZbeFinish
+mutate treefree-path-finish-retain '/^(thm ZbeFinish$/,/^(/s/stable safeF safeE fe/stable safeF safeE fs/' ZbeFinish
+mutate treefree-path-finish-saved '/^(thm ZbeFinish$/,/^(/s/(saved i lt)/(saved n lt)/' ZbeFinish
+mutate treefree-path-startup-observed '/^(thm ZbeStartup$/,/^(/s/frame targetSafe observed back guard/frame targetSafe observed back returned/' ZbeStartup
+mutate treefree-path-startup-checked '/^(thm ZbeStartup$/,/^(/s/width vars layout targetSafe guard exact/width vars layout closed guard exact/' ZbeStartup
+mutate treefree-path-startup-lift '/^(thm ZbeStartup$/,/^(/s/source target local paired sim checked/target source local paired sim checked/' ZbeStartup
+mutate treefree-path-startup-stability '/^(thm ZbeStartup$/,/^(/s/width fields stability sentinel/width fields stable sentinel/' ZbeStartup
+mutate treefree-path-startup-gate '/^(thm ZbeStartup$/,/^(/s/frame local paired memory free/frame local paired memory vars/' ZbeStartup
+mutate treefree-path-startup-prefix '/^(thm ZbeStartup$/,/^(/s/origin before X d j rules next initial prefix/origin before Y e j rules next initial prefix/' ZbeStartup
+mutate treefree-path-startup-depth '/^(thm ZbeStartup$/,/^(/s/run j size BiZ (BiSelf BiZ)/run j size j size/' ZbeStartup
+mutate treefree-path-startup-rule '/^(thm ZbeStartup$/,/^(/s/X d Y e (rules j) call prior installed/X d Y e (rules (BiS j)) call prior installed/' ZbeStartup
+mutate treefree-path-startup-budget '/^(thm ZbeStartup$/,/^(/s/(advance before) sequence Q/(advance b) sequence Q/' ZbeStartup
+mutate treefree-path-body-table '/^(thm ZbeBody$/,/^(/s/(saved i lt)/(saved (BiS i) lt)/' ZbeBody
+mutate treefree-path-body-context '/^(thm ZbeBody$/,/^(/s/ZbbTables view n rules F S fs table/ZbbTables view n rules S F fs table/' ZbeBody
+mutate treefree-path-body-type '/^(thm ZbeBody$/,/^(/s/parse F b S m t parsed prior/parse F b S m v parsed prior/' ZbeBody
+mutate treefree-path-body-infer '/^(thm ZbeBody$/,/^(/s/run t S m E r w ready/run t S r E m w ready/' ZbeBody
+mutate treefree-path-body-level '/^(thm ZbeBody$/,/^(/s/read S w E r H c level done/read S w E r H c w done/' ZbeBody
+mutate treefree-path-body-parse '/^(thm ZbeBody$/,/^(/s/parse H c T k v body pH/parse E c T k v body pH/' ZbeBody
+mutate treefree-path-body-exit '/^(thm ZbeBody$/,/^(/s/McPrefixes (view S) (view H) (view T) sh ht/McPrefixes (view S) (view H) (view H) sh ht/' ZbeBody
+mutate treefree-path-body-field '/^(thm ZbeBody$/,/^(/s/clear T v safeT facts/clear T t safeT facts/' ZbeBody
+mutate treefree-path-body-declaration '/^(thm ZbeBody$/,/^(/s/closed F b S m t parsed safeF/closed H c T k v body safeH/' ZbeBody
+mutate treefree-path-body-registry '/^(thm ZbeBody$/,/^(/s/ZbeFinish view lo tree idx addr n rules F S T t/ZbeFinish view lo tree idx addr (BiS n) rules F S T t/' ZbeBody
+mutate treefree-path-first-input '/^(thm ZbeFirst$/,/^(/s/ZbdLink sep word actual heap budget idx names outer text length X l Y a u/ZbdLink sep word actual heap budget idx names outer text length X a Y l u/' ZbeFirst
+mutate treefree-path-first-rules '/^(thm ZbeFirst$/,/^(/s/reader origin before F b rules cap/reader origin before S m rules cap/' ZbeFirst
+mutate treefree-path-first-trace '/^(thm ZbeFirst$/,/^(/s/(parse trace induction) call sorted (body trace induction)/(body trace induction) call sorted (parse trace induction)/' ZbeFirst
+mutate treefree-path-first-kind '/^(thm ZbeFirst$/,/^(/s/vars stable free frame/vars stable vars frame/' ZbeFirst
+mutate treefree-path-first-level '/^(thm ZbeFirst$/,/^(/s/H c level T k v/H c w T k v/' ZbeFirst
+mutate treefree-path-first-body '/^(thm ZbeFirst$/,/^(/s/Pk11 rules F b S m t E r w H c level T k v/Pk11 rules F b S m t E r w H c level T k t/' ZbeFirst
+mutate treefree-path-first-depth '/^(thm ZbeFirst$/,/^(/s/all BiZ (BiSelf BiZ)/all Pk1 (BiSelf Pk1)/' ZbeFirst
+mutate treefree-path-first-budget '/^(thm ZbeFirst$/,/^(/s/Pk11 rules F b S m t E r w H c level T k/Pk11 rules F b S m t E r w H k level T c/' ZbeFirst
 mutate row-path-guard-tag '/^(thm ZatGuard$/,/^(/s/let i (idx k)/let i (idx x)/' ZatGuard
 mutate row-path-guard-input '/^(thm ZatGuard$/,/^(/s/frame F ready goal/frame H ready goal/' ZatGuard
 mutate row-path-guard-key-view '/^(thm ZatGuard$/,/^(/s/count (FbAt (addr F) F) S stride range data/count (FbAt (addr H) H) S stride range data/' ZatGuard
@@ -7392,6 +8014,131 @@ mutate telescope-model-telescope-synth-budget '/^(def ZbaTelescope /,/^(/s/infer
 mutate telescope-model-telescope-sort-input '/^(def ZbaTelescope /,/^(/s/head w E r H c/head t E r H c/' ZbaTelescopeStep
 mutate telescope-model-telescope-sort-budget '/^(def ZbaTelescope /,/^(/s/head w E r H c/head w E m H c/' ZbaTelescopeStep
 mutate telescope-model-telescope-sort-exit '/^(def ZbaTelescope /,/^(/s/head w E r H c/head w E r E c/' ZbaTelescopeStep
+mutate branch-model-apply-function '/^(def ZbbApp /,/^(/s/infer x (BiS depth) S mid/infer x depth S mid/' ZbbAppMono
+mutate branch-model-apply-head '/^(def ZbbApp /,/^(/s/head ft BiZ A j/head ft BiZ S j/' ZbbAppMono
+mutate branch-model-apply-tag '/^(def ZbbApp /,/^(/s/word Pk8/word Pk1/' ZbbAppMono
+mutate branch-model-apply-argument '/^(def ZbbApp /,/^(/s/infer y (BiS depth) B l/infer y (BiS depth) A l/' ZbbAppMono
+mutate branch-model-apply-read '/^(def ZbbApp /,/^(/s/XzFun idx addr B f/XzFun idx addr C f/' ZbbAppMono
+mutate branch-model-apply-true '/^(def ZbbApp /,/^(/s/H h (word Pk1)/H h McZero/' ZbbAppMono
+mutate branch-model-apply-open '/^(def ZbbApp /,/^(/s/XzArg idx addr B f) y H h/XzArg idx addr B f) arg H h/' ZbbAppMono
+mutate branch-model-apply-save '/^(def ZbbApp /,/^(/s/root v N b E r w/root v H b E r w/' ZbbAppMono
+mutate branch-model-apply-equality-value '/^(def ZbbEqual /,/^(/s/H h (word Pk1)/H h McZero/' ZbbApply
+mutate branch-model-apply-equality-history '/^(def ZbbEqual /,/^(/s/(And (P H)/(And (P C)/' ZbbApply
+mutate branch-model-apply-equality-prefix '/^(def ZbbEqual /,/^(/s/McPrefix (view C) (view H)/McPrefix (view H) (view C)/' ZbbApply
+mutate branch-model-base-prefix '/^(def ZbbCarry /,/^(/s/McPrefix (view S) (view E)/McPrefix (view E) (view S)/' ZbbTables
+mutate branch-model-base-carry '/^(def ZbbCarry /,/^(/s/(R S) (R E)/(R S) (R S)/' ZbbTables
+mutate branch-model-base-depth '/^(def ZbbAt /,/^(/s/infer t d S b E r w/infer t (BiS d) S b E r w/' ZbbAlong
+mutate branch-model-base-rules '/^(def ZbbAt /,/^(/s/(P S) (R S)/(P S) (R E)/' ZbbAlong
+mutate branch-model-base-history '/^(def ZbbAt /,/^(/s/(P E) (ZawDone view lo S E w)/(P S) (ZawDone view lo S E w)/' ZbbAlong
+mutate branch-model-binders-depth '/^(def ZbbPair /,/^(/s/infer x (BiS depth)/infer x depth/' ZbbAlong
+mutate branch-model-binders-sort '/^(def ZbbPair /,/^(/s/head ty A j B l level/head ty S j B l level/' ZbbAlong
+mutate branch-model-binders-fresh '/^(def ZbbPair /,/^(/s/(word Pk3) x B l/(word Pk3) y B l/' ZbbAlong
+mutate branch-model-binders-open '/^(def ZbbPair /,/^(/s/y a C m N n z/y x C m N n z/' ZbbAlong
+mutate branch-model-binders-context '/^(def ZbbPair /,/^(/s/(P S) (R S)/(P S) (R F)/' ZbbAlong
+mutate branch-model-binders-return '/^(def ZbbPair /,/^(/s/(ZawDone view lo S F t)/(ZawDone view lo N F t)/' ZbbAlong
+mutate branch-model-equal-flag '/^(def ZbbCompare /,/^(/s/McWordEq flag (word Pk1)/McWordEq flag McZero/' ZbbComparison
+mutate branch-model-equal-depth '/^(def ZbbCompare /,/^(/s/head x y BiZ/head x y Pk1/' ZbbComparison
+mutate branch-model-equal-order '/^(def ZbbCompare /,/^(/s/head x y BiZ/head y x BiZ/' ZbbComparison
+mutate branch-model-equal-state '/^(def ZbbCompare /,/^(/s/BiZ C m H h/BiZ H m C h/' ZbbComparison
+mutate branch-model-equal-clock '/^(def ZbbCompare /,/^(/s/BiZ C m H h/BiZ C h H m/' ZbbComparison
+mutate branch-model-layer-prim '/^(def ZbbLayer /,/^(/s/word (BiS (BiS Pk11))/word (BiS Pk11)/' ZbbMono
+mutate branch-model-layer-apply '/^(def ZbbLayer /,/^(/s/head equal root depth x y/head equal root depth y x/' ZbbMono
+mutate branch-model-layer-let '/^(def ZbbLayer /,/^(/s/node infer root depth x y/node infer root (BiS depth) x y/' ZbbMono
+mutate branch-model-layer-fallthrough '/^(def ZbbLayer /,/^(/s/old arm root depth k x y/old arm root depth k y x/' ZbbMono
+mutate branch-model-let-value-depth '/^(def ZbbLet /,/^(/s/infer x (BiS depth)/infer x depth/' ZbbLetMono
+mutate branch-model-let-value-budget '/^(def ZbbLet /,/^(/s/S mid A j valueTy/S mid A mid valueTy/' ZbbLetMono
+mutate branch-model-let-substitute '/^(def ZbbLet /,/^(/s/replace y x A j/replace y valueTy A j/' ZbbLetMono
+mutate branch-model-let-open-state '/^(def ZbbLet /,/^(/s/replace y x A j/replace y x S j/' ZbbLetMono
+mutate branch-model-let-body-depth '/^(def ZbbLet /,/^(/s/infer z (BiS depth)/infer z depth/' ZbbLetMono
+mutate branch-model-let-body-term '/^(def ZbbLet /,/^(/s/infer z (BiS depth)/infer y (BiS depth)/' ZbbLetMono
+mutate branch-model-let-result '/^(def ZbbLet /,/^(/s/pick root v H c/pick root valueTy H c/' ZbbLetMono
+mutate branch-model-let-save-budget '/^(def ZbbLet /,/^(/s/H c E r w/H b E r w/' ZbbLetMono
+mutate branch-model-prim-length '/^(def ZbbTable /,/^(/s/BiLt i n/BiLe i n/' ZbbTables
+mutate branch-model-prim-index '/^(def ZbbTable /,/^(/s/(rules i)/(rules n)/' ZbbTables
+mutate branch-model-prim-zero '/^(def ZbbPrim /,/^(/s/Not (McWordEq x McZero)/Not (McWordEq root McZero)/' ZbbPrimitive
+mutate branch-model-prim-bound '/^(def ZbbPrim /,/^(/s/BiLe (idx x) n/BiLe (idx x) (BiS n)/' ZbbPrimitive
+mutate branch-model-prim-offset '/^(def ZbbPrim /,/^(/s/BiEq (BiS i) (idx x)/BiEq i (idx x)/' ZbbPrimitive
+mutate branch-model-prim-value '/^(def ZbbPrim /,/^(/s/root (rules i)/root (rules (BiS i))/' ZbbPrimitive
+mutate branch-model-prim-budget '/^(def ZbbPrim /,/^(/s/(rules i) S mid E r w/(rules i) S r E mid w/' ZbbPrimitive
+mutate branch-model-select-first '/^(def ZbbSelect /,/^(/s/CxIf prim (JzSend A)/CxIf app (JzSend A)/' ZbbSelectMono
+mutate branch-model-select-application '/^(def ZbbSelect /,/^(/s/CxIf app (JzSend B)/CxIf app (JzSend C)/' ZbbSelectMono
+mutate branch-model-select-let '/^(def ZbbSelect /,/^(/s/CxIf bind (JzSend C) (JzSend D)/CxIf bind (JzSend D) (JzSend C)/' ZbbSelectMono
+mutate branch-model-sequence-base '/^(def ZbbSequence /,/^(/s/R origin before BiZ/R origin before (BiS BiZ)/' ZbbSequenceNil
+mutate branch-model-sequence-prior '/^(def ZbbSequence /,/^(/s/(R F b j)/(R origin b j)/' ZbbSequenceNil
+mutate branch-model-sequence-final '/^(def ZbbSequence /,/^(/s/step j F b G m/step n F b G m/' ZbbSequenceNil
+mutate branch-model-sequence-record '/^(def ZbbSequence /,/^(/s/(rules j)/(rules (BiS j))/' ZbbSequenceNil
+mutate branch-model-sequence-budget '/^(def ZbbSequence /,/^(/s/step j F b G m/step j F m G b/' ZbbSequenceNil
+mutate branch-model-sequence-count '/^(def ZbbSequence /,/^(/s/R G m (BiS j)/R G m j/' ZbbSequenceNil
+mutate branch-model-sequence-exit '/^(def ZbbSequence /,/^(/s/(R H c n)/(R origin c n)/' ZbbSequenceExtend
+mutate vector-model-read-prefix '/^(def ZbcSame /,/^(/s/(BiLt i n)/(BiLt i BiZ)/' ZbcRead
+mutate vector-model-read-destination '/^(def ZbcSame /,/^(/s/(B i)/(B (BiS i))/' ZbcRead
+mutate vector-model-read-source '/^(def ZbcSame /,/^(/s/(A i)/(A BiZ)/' ZbcRead
+mutate vector-model-transport-number '/^(def ZbcStable /,/^(/s/step B n/step B (BiS n)/' ZbcTelescope
+mutate vector-model-transport-same '/^(def ZbcStable /,/^(/s/ZbcSame n A B/ZbcSame BiZ A B/' ZbcTelescope
+mutate vector-model-build-capacity '/^(def ZbcBuild /,/^(/s/R origin before BiZ A BiZ/R origin before BiZ A max/' ZbcBuildNil
+mutate vector-model-build-previous '/^(def ZbcBuild /,/^(/s/R F b j A size/R F b j B size/' ZbcBuildNil
+mutate vector-model-build-length '/^(def ZbcBuild /,/^(/s/step A j F b G m t/step A (BiS j) F b G m t/' ZbcBuildNil
+mutate vector-model-build-array '/^(def ZbcBuild /,/^(/s/step A j F b G m t/step B j F b G m t/' ZbcBuildNil
+mutate vector-model-build-handle '/^(def ZbcBuild /,/^(/s/IlPush A j size max t B next/IlPush A j size max (A j) B next/' ZbcBuildNil
+mutate vector-model-build-bound '/^(def ZbcBuild /,/^(/s/IlPush A j size max t B next/IlPush A j size size t B next/' ZbcBuildNil
+mutate vector-model-build-push '/^(def ZbcBuild /,/^(/s/IlPush A j size max t B next/IlPush A j size max t A next/' ZbcBuildNil
+mutate vector-model-build-successor '/^(def ZbcBuild /,/^(/s/R G m (BiS j) B next/R G m j B next/' ZbcBuildNil
+mutate vector-model-build-exit '/^(def ZbcBuild /,/^(/s/(R H c n rules cap)/(R H c n rules BiZ)/' ZbcBuildSnoc
+mutate vector-model-eleven-depth '/^(def ZbcCall /,/^(/s/infer A n t LtSynth/infer A n t Pk1/' ZbcRegister
+mutate vector-model-eleven-sort '/^(def ZbcCall /,/^(/s/head w E r H c level/head t E r H c level/' ZbcRegister
+mutate vector-model-eleven-handle '/^(def ZbcCall /,/^(/s/LtRule t w level/LtRule w t level/' ZbcRegister
+mutate vector-model-eleven-empty '/^(def ZbcBatch /,/^(/s/start b A0 BiZ BiZ/start b A0 BiZ Pk1/' ZbcEleven
+mutate vector-model-eleven-literal '/^(def ZbcBatch /,/^(/s/op IlLit7 S6/op IlLit6 S6/' ZbcEleven
+mutate vector-model-eleven-output '/^(def ZbcBatch /,/^(/s/S11 b11 A11 c11/S11 b11 A10 c11/' ZbcEleven
+mutate readerops-model-node-tag '/^(def ZbdNode /,/^(/s/(word j)/(word (budget S))/' ZbdLeaf
+mutate readerops-model-node-left '/^(def ZbdNode /,/^(/s/(word j) x y/(word j) y y/' ZbdLeaf
+mutate readerops-model-node-right '/^(def ZbdNode /,/^(/s/(word j) x y/(word j) x McZero/' ZbdJoin
+mutate readerops-model-node-entry '/^(def ZbdNode /,/^(/s/(heap S)/(heap T)/' ZbdLeaf
+mutate readerops-model-node-before '/^(def ZbdNode /,/^(/s/(budget S)/(budget T)/' ZbdLeaf
+mutate readerops-model-node-exit '/^(def ZbdNode /,/^(/s/(heap T)/(heap S)/' ZbdLeaf
+mutate readerops-model-node-after '/^(def ZbdNode /,/^(/s/(budget T)/(budget S)/' ZbdLeaf
+mutate readerops-model-node-result '/^(def ZbdNode /,/^(/s/(budget T) t/(budget T) x/' ZbdLeaf
+mutate readerops-model-tree-entry '/^(def ZbdTree /,/^(/s/(heap S)/(heap T)/' ZbdMore
+mutate readerops-model-tree-before '/^(def ZbdTree /,/^(/s/(budget S)/(budget T)/' ZbdMore
+mutate readerops-model-tree-exit '/^(def ZbdTree /,/^(/s/(heap T)/(heap S)/' ZbdMore
+mutate readerops-model-tree-after '/^(def ZbdTree /,/^(/s/(budget T)/(budget S)/' ZbdMore
+mutate readerops-model-tree-result '/^(def ZbdTree /,/^(/s/(budget T) t/(budget T) McZero/' ZbdMore
+mutate readerops-model-reader-used '/^(def ZbdReader /,/^(/s/(BiEq v LtEmpty)/(BiEq v v)/' ZbdLink
+mutate readerops-model-reader-cursor '/^(def ZbdReader /,/^(/s/(LtEnd j z)/(LtEnd z z)/' ZbdLink
+mutate readerops-model-reader-initial '/^(def ZbdReader /,/^(/s/LtMode LtCursor j/LtMode j j/' ZbdLink
+mutate readerops-model-reader-mode '/^(def ZbdReader /,/^(/s/LtDepth LtMode LtCursor/LtDepth Pk1 LtCursor/' ZbdLink
+mutate readerops-model-reader-globals '/^(def ZbdReader /,/^(/s/s z LtGlobals/s z Pk1/' ZbdLink
+mutate readerops-model-reader-return '/^(def ZbdReader /,/^(/s/(heap T) (budget T) t/(heap S) (budget T) t/' ZbdLink
+mutate readerops-model-reader-count '/^(def ZbdReader /,/^(/s/G len v T/G len len T/' ZbdLink
+mutate readerops-model-reader-budget '/^(def ZbdReader /,/^(/s/R X b Y r t/R X r Y b t/' ZbdLink
+mutate treefree-model-serial-zero '/^(def ZbeClosed /,/^(/s/ZzOccurs i t/ZzOccurs BiZ t/' ZbeNoSerial
+mutate treefree-model-serial-shift '/^(def ZbeClosed /,/^(/s/ZzOccurs i t/ZzOccurs (BiS i) t/' ZbeNoSerial
+mutate treefree-model-fields-before '/^(def ZbeFieldsAt /,/^(/s/XzTag idx addr H w/XzTag idx addr F w/' ZbeFields
+mutate treefree-model-fields-key '/^(def ZbeFieldsAt /,/^(/s/XzTag idx addr H w) k/XzTag idx addr H w) x/' ZbeFields
+mutate treefree-model-fields-left '/^(def ZbeFieldsAt /,/^(/s/XzFun idx addr H w) x/XzFun idx addr H w) y/' ZbeFields
+mutate treefree-model-fields-right '/^(def ZbeFieldsAt /,/^(/s/XzArg idx addr H w) y/XzArg idx addr H w) x/' ZbeFields
+mutate treefree-model-fields-index '/^(def ZbeFieldsAt /,/^(/s/XzArg idx addr H w/XzArg idx addr H x/' ZbeFields
+mutate treefree-model-good-seen '/^(def ZbeGood /,/^(/s/KzSeen view H t/KzSeen view H McZero/' ZbeKeep
+mutate treefree-model-good-tree '/^(def ZbeGood /,/^(/s/tree H t/tree H McZero/' ZbeKeep
+mutate treefree-model-good-either '/^(def ZbeGood /,/^(/s/And (KzSeen/Or (KzSeen/' ZbeKeep
+mutate treefree-model-table-range '/^(def ZbeTable /,/^(/s/BiLt i n/BiLt i (BiS n)/' ZbeSequence
+mutate treefree-model-table-select '/^(def ZbeTable /,/^(/s/rules i/rules n/' ZbeSequence
+mutate treefree-model-table-order '/^(def ZbeTable /,/^(/s/BiLt i n/BiLt n i/' ZbeSequence
+mutate treefree-model-node-start '/^(def ZbeNode /,/^(/s/(safe F)/(safe H)/' ZbeChecked
+mutate treefree-model-node-leaf '/^(def ZbeNode /,/^(/s/ZazAtom j/ZazBranch j/' ZbeChecked
+mutate treefree-model-node-fork '/^(def ZbeNode /,/^(/s/ZazBranch j/ZazAtom j/' ZbeChecked
+mutate treefree-model-node-first '/^(def ZbeNode /,/^(/s/tree H x/tree F x/' ZbeChecked
+mutate treefree-model-node-second '/^(def ZbeNode /,/^(/s/tree H y/tree H x/' ZbeChecked
+mutate treefree-model-node-return '/^(def ZbeNode /,/^(/s/tree H w/tree H y/' ZbeChecked
+mutate treefree-model-finish-root '/^(def ZbeClean /,/^(/s/ZbeGood view tree X v/ZbeGood view tree X McZero/' ZbeFinish
+mutate treefree-model-finish-index '/^(def ZbeClean /,/^(/s/(idx v)/(idx McZero)/' ZbeFinish
+mutate treefree-model-finish-offset '/^(def ZbeClean /,/^(/s/(BiS (FgThird (idx v)))/(FgThird (idx v))/' ZbeFinish
+mutate treefree-model-finish-column '/^(def ZbeClean /,/^(/s/(FgThird (idx v))/(idx v)/' ZbeFinish
+mutate treefree-model-finish-bound '/^(def ZbeClean /,/^(/s/McZero/v/' ZbeFinish
+mutate readerops-model-read-state '/^(def ZbdRead /,/^(/s/ZbdNode word actual heap budget/ZbdNode word actual heap (fn A MsState (BiS (budget A)))/' ZbdReadLeaf
+mutate readerops-model-read-emit '/^(def ZbdRead /,/^(/s/PzEmit node word PkSmallFixed/PzEmit node (fn i BiI (word (BiS i))) PkSmallFixed/' ZbdReadLeaf
+mutate readerops-model-read-number '/^(def ZbdRead /,/^(/s/PvLiteral node word/PvLiteral node (fn i BiI (word BiZ))/' ZbdReadLeaf
+mutate readerops-model-read-bound '/^(def ZbdRead /,/^(/s/PzBound node word/PzBound node (fn i BiI (word (BiS i)))/' ZbdReadLeaf
 mutate sort-model-site-exit '/^(def ZawSite /,/^(/s/ZanAtoms view tree word idx addr p atoms levels B/ZanAtoms view tree word idx addr p atoms levels A/' ZawRecursive
 mutate append-false-check '/^(thm JaDeclStep$/,/^(thm JaAskStep$/s/(MjCount count False)/(MjCount count MdTrue)/' JaDeclStep
 # Re-translate changed source. Skip the review copy comparison here so
