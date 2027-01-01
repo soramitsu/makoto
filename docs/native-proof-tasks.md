@@ -4007,6 +4007,15 @@ The [report checker](../formal/native/raw_runs/src/packets.mkt) replayed
 replayed 2,104 and passed 421 examples. Both passed independent
 verification and reproduced their executables and Ofuda under lock.
 
+On 2027-01-01, `sh formal/native/raw_runs/test.sh` rebuilt the report
+checker and passed its small inputs and refusals. In `packets::goal_report`
+the number of matching generator paths cannot exceed the number of entries
+already visited. This invariant closed `goal_report#s528.overflow.1`.
+All 9,078 previous obligation IDs remained, and the two checks for the
+invariant brought replay to 9,080 of 9,080. A strict inequality failed
+on entry. In a clean copy of the package, `kamotsu --package "$copy" test`
+passed all 1,688 tests and examples. These checks used no historical packets.
+
 The [goal snapshot](../formal/lean/audit/S1/data_goal.md) at `7013f4fc`
 covered 87 modules, 6,391 theorem declarations, 941 batches, 4,976
 functions and 28,491 obligations. Six programs were outside the fragment.
