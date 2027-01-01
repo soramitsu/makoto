@@ -1,4 +1,4 @@
-import HostHeapApartEntry
+import HostHeapAcyclicNamed
 import HeapRecords
 
 /-! A helper reserves two different vectors from the same dynamic row.
@@ -58,8 +58,11 @@ private def caller (edit : Nat) (op : BinOp) : Func :=
     board,vars,[],[],none,[],[.Alloc],some code,none,false,span⟩
 
 private def bytes (ops : List Func) (edit : Nat) (op : BinOp) : IO (List UInt8) := do
+  let sizeArg : Schema.Spec := ⟨.Local 1,size,span⟩
+  let falsePost : Clause := ⟨⟨.Binary .Ne sizeArg sizeArg,.Bool,span⟩,.Inline,span⟩
+  let target := if edit == 15 then {caller 0 op with ensures := [falsePost]} else caller edit op
   let p : Schema.Program :=
-    ⟨"apart",["src/main.mkt"],[],[],[],[],ops ++ [caller edit op,helper edit],[],some 3⟩
+    ⟨"apart",["src/main.mkt"],[],[],[],[],ops ++ [target,helper edit],[],some 3⟩
   let some (n,w) := Windows.CoreBytes.encode 512 (Schema.encode p) | failAt "encoding"
   return (List.range n).map fun j => (w >>> (8*j)).toUInt8
 
@@ -83,7 +86,7 @@ private def limit (p : Schema.Program) (x : HostBox.Request obs) : IO Unit := do
   | _ => failAt "resource limit"
 
 private def test (bs : List UInt8) (p : Schema.Program) (f : Func) (op : BinOp)
-    (w i j n : Nat) (a b : Bool) : IO Nat := do
+    (w i j n cap : Nat) (a b : Bool) : IO Nat := do
   let compare := if op == .Ne then i != j else if op == .Lt then decide (j < i) else decide (j > i)
   let hit := decide (i < w ∧ j < w)
   let called := hit && compare
@@ -107,6 +110,17 @@ private def test (bs : List UInt8) (p : Schema.Program) (f : Func) (op : BinOp)
       out.history.length == frames && out.memory.next == 19 + 2 * asked.toNat &&
       out.memory.stock.length + left.toNat + right.toNat == frames do
     failAt s!"trace {w} {i} {j} {n} {a} {b} at {out.state.ticks} ticks, {out.history.length} frames"
+  let paid := {req with budget := Nested.Acyclic.budget cap, fuel := cap+1}
+  let .success other := HostReserve.entry bs paid | failAt "costed execution"
+  let stock := List.range' (if w == 0 then 31 else 40+w) (cap+1)
+  let grants := left.toNat + right.toNat
+  let seen := (row w i j false false).owners ++ stock.take grants
+  unless other.value == out.value && Calls.engine.books other.memory.host.calls == dead &&
+      other.memory.host.calls.live.store.locals == slots && other.memory.host.calls.saved.isEmpty &&
+      other.state.ticks == ticks && other.history.length == frames &&
+      other.memory.next == out.memory.next && other.memory.stock == stock.drop grants &&
+      (other.value.owners ++ dead).mergeSort == seen.mergeSort do
+    failAt "costed trace"
   for fuel in List.range frames do limit p {req with fuel}
   for steps in List.range ticks do limit p {req with budget := ⟨steps,depth⟩}
   for d in List.range depth do limit p {req with budget := ⟨ticks,d⟩}
@@ -120,25 +134,44 @@ def main : IO Unit := do
   for op in [BinOp.Ne,.Lt,.Gt] do
     let bs ← bytes ops 0 op
     let some (p,f) := Nested.Apart.verify bs 3 [3,4] 5 24 | failAt "check"
+    if Nested.Acyclic.signature p f || (Nested.Acyclic.verify bs [3,4] 5 24).isSome then
+      failAt "vector signature"
     if Nested.Measured.check p [3,4] 5 24 || Nested.Apart.check p [3] 5 24 ||
         Nested.Apart.check p [3,4] 5 1 then failAt "old rule, missing callee or exhausted scan"
     for (w,i,j) in [(0,0,0),(1,0,0),(2,0,1),(2,1,0),(4,2,2),(4,0,high),(4,high,1),(5,4,1)] do
       for n in [0,5,high] do
+        let args := (request w i j n false false).args
+        let some (_,_,cap) := Nested.Acyclic.verifyNamed bs 3 args [3,4] 5 24
+          | failAt "named entry"
+        unless cap == 21 do failAt s!"control cost {cap}"
         for a in [true,false] do
           for b in [true,false] do
-            cuts := cuts + (← test bs p f op w i j n a b)
+            cuts := cuts + (← test bs p f op w i j n cap a b)
             ran := ran + 1
+    let args := (request 2 0 1 5 true true).args
     for bad in [bs.dropLast,bs ++ [10]] do
       if (Nested.Apart.verify bad 3 [3,4] 5 24).isSome then failAt "byte edit"
-    let args := (request 2 0 1 5 true true).args
+      if (Nested.Acyclic.verifyNamed bad 3 args [3,4] 5 24).isSome then failAt "named byte edit"
     let alias := Full.Value.node (.vec (some 40) 2) (row 2 0 1 false false).children
     for bad in [args.dropLast,args.set 0 alias,args.set 1 (number (-1) .Usize)] do
       if Nested.Residue.inputs p f bad then failAt "argument edit"
+      if (Nested.Acyclic.verifyNamed bs 3 bad [3,4] 5 24).isSome then failAt "named argument edit"
+    for child in [Full.Value.node (.vec none 1) [number 40 .I64],Full.Value.node (.vec (some 40) 0) []] do
+      let bad := Full.Value.node (.vec (some 30) 3) ((row 2 0 1 false false).children.set 0 child)
+      unless fits p false 64 board bad && bad.live do failAt "malformed naming control"
+      if (Nested.Acyclic.verifyNamed bs 3 (args.set 0 bad) [3,4] 5 24).isSome then
+        failAt "bad nested backing"
+    let changed ← bytes ops 15 op
+    unless (Nested.Apart.verify changed 3 [3,4] 5 24).isSome do failAt "unrelated scan failure"
+    if (Nested.Acyclic.verifyNamed changed 3 args [3,4] 5 24).isSome then failAt "false promise"
   let mutations : List (Nat × BinOp) :=
     (List.range' 1 14).map (fun i => (i,BinOp.Ne)) ++ [(0,BinOp.Le),(0,BinOp.Eq),(0,BinOp.Ge)]
   for (edit,op) in mutations do
     let changed ← bytes ops edit op
     unless (Raw.decodeAll changed).isSome do failAt s!"edited Core {edit}"
     if (Nested.Apart.verify changed 3 [3,4] 5 24).isSome then failAt s!"edit {edit}"
+    let args := (request 2 0 1 5 true true).args
+    if (Nested.Acyclic.verifyNamed changed 3 args [3,4] 5 24).isSome then failAt s!"named edit {edit}"
   IO.println s!"Simultaneous loans, {ran} decoded executions and {cuts} limits under all four grant pairs."
   IO.println "Rejected 17 decoded edits, 6 byte edits, 9 bad inputs and 6 incomplete scans."
+  IO.println s!"Named entries, {ran} executions at cost 21. Rejected 6 bad backings and 3 false promises."

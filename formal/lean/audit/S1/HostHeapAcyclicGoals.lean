@@ -17,9 +17,10 @@ set_option maxRecDepth 8192
 variable [Raw.Full.Goal.Meaning] {p : Schema.Program} {f : Func}
     {obs : Obs} {code : Block} {n d : Nat} {a : VC.Input}
 
-theorem generated (index : p.fns[a.fid]? = some f) (fn : f.body = some code)
+theorem generatedNamed (index : p.fns[a.fid]? = some f) (fn : f.body = some code)
     (shape : cost p d code = some n) (ok : Borrow.Function obs p f (n+1))
-    (good : Static.Admissible p f a.args) (types : signature p f = true)
+    (good : Static.Admissible p f a.args)
+    (labels : a.args.all (Full.Value.every label) = true)
     (claims : Clauses p f a.args) (enough : a.budget = budget n) :
     VC.Package.goals p a obs false (VC.Package.promises a.args) := by
   let c : Config Window := ⟨Raw.start machine a.fid code,[],0⟩
@@ -33,7 +34,7 @@ theorem generated (index : p.fns[a.fid]? = some f) (fn : f.body = some code)
   have stock : n+1 ≤ fuel := by unfold fuel VC.Bound.threshold;omega
   refine ⟨pos,f,c,store,index,start,prep,VC.every.mpr (fun oracle tape => ?_)⟩
   let req := VC.actual (VC.Bound.atFuel a fuel) oracle tape
-  obtain ⟨out,run,post⟩ := executes (req := req) index fn shape ok good types claims
+  obtain ⟨out,run,post⟩ := executesNamed (req := req) index fn shape ok good labels claims
     (Nat.le_of_eq time.symm) (Nat.le_of_eq depth.symm) stock
   simp only [HostReserve.enter,req,VC.actual,VC.Bound.atFuel,Nat.ne_of_gt pos,ite_false,
     index,start,prep] at run
@@ -43,6 +44,13 @@ theorem generated (index : p.fns[a.fid]? = some f) (fn : f.body = some code)
     (HostBox.start req f store) = .success out at run
   rw [run]
   exact post
+
+theorem generated (index : p.fns[a.fid]? = some f) (fn : f.body = some code)
+    (shape : cost p d code = some n) (ok : Borrow.Function obs p f (n+1))
+    (good : Static.Admissible p f a.args) (types : signature p f = true)
+    (claims : Clauses p f a.args) (enough : a.budget = budget n) :
+    VC.Package.goals p a obs false (VC.Package.promises a.args) :=
+  generatedNamed index fn shape ok good (arguments types good) claims enough
 
 theorem safe (index : p.fns[a.fid]? = some f) (good : Static.Admissible p f a.args)
     (types : signature p f = true) (ok : ∀ n, Borrow.Function obs p f n)
@@ -66,6 +74,7 @@ theorem safe (index : p.fns[a.fid]? = some f) (good : Static.Admissible p f a.ar
     rw [List.isEmpty_iff.mp plain] at mem
     contradiction
 
+#print axioms generatedNamed
 #print axioms generated
 #print axioms safe
 end Makoto.S1.HostReserve.StaticBox.Lap.Nested.Acyclic

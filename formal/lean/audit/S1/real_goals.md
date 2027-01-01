@@ -6209,6 +6209,18 @@ identities from the initial list, covers insertion followed by rollback
 and excludes self-join. Execution of the pointer operations, waits
 and callbacks is a separate obligation.
 
+[While waiting](WindowsWorkerWait.lean), the reserved worker
+can finish at most once. From then on, only collection by the
+original joiner can change its row. A trace from the root establishes
+both the worker ID bound and its distinction from the joiner.
+[At a checked worker return](WindowsWorkerDelivery.lean), a mapping
+of the two IDs and a corresponding reservation suffice to publish
+the returned value. At each buffered cut, any list trace postponing
+collection preserves the result. At the first selection, a matching
+copy step removes the row and it stays absent throughout every suffix.
+This constructs a possible list execution. An actual OS wait can
+take longer than the cooperative run.
+
 [The fork transfer](HostTypedForkTransfer.lean) starts
 at a decoded spawn with [checked arguments](HostTypedSpawnSite.lean).
 A lone parent may perform any finite sequence of local steps
@@ -7300,6 +7312,17 @@ cursor. The proof preserves the lengths of exclusive slices. It checks
 the argument types to exclude incoming vectors whose storage labels
 are unconstrained. The alternative for an explicitly divergent body
 allows no postconditions and gives safety only.
+
+[The entry check](HostHeapAcyclicNamed.lean) checks the actual
+argument trees instead of deriving backing names from the parameter
+types. This admits nested vector storage. At positive depth,
+the generated obligations and their bounded interpretation agree
+with limits allowed. At depth at least `n+2` and step allowance
+at least `n+1`, they hold with limits excluded. Giving the entry
+at least `n+1` fuel also yields a successful execution with the
+original promises, remaining stock and owner permutation for that
+same execution. Here `n` is the checked acyclic cost. The
+package rule still quantifies over all admissible arguments.
 
 [The arithmetic extension](DataArithmeticPremiseMethod.lean)
 handles vacuous intervals, a new endpoint and signed projections.

@@ -45286,7 +45286,11 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   checked 288 executions and 6,840 limits over four allocation choices,
   rejecting 17 decoded edits, six byte edits, nine bad inputs and
   six incomplete scans. The comparison must guard the actual index
-  slots at the call.
+  slots at the call. The [entry check](../formal/lean/audit/S1/HostHeapAcyclicNamed.lean)
+  reran all 288 executions at cost 21 and checked the remaining stock
+  and owner permutation. It refused six bad backing labels and three
+  false promises. It uses the concrete argument trees. The package
+  signature rule still excludes incoming vectors.
 * Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataArithmeticOptionProbe.lean" /tmp/windows-pair/inputs`.
   The [option rule](../formal/lean/audit/S1/DataArithmeticOptionMethod.lean)
   proved 11 of the previous 109 open public positions and rejected
@@ -45296,8 +45300,10 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   The [allocation cost proof](../formal/lean/audit/S1/HostHeapAcyclicPackage.lean)
   covered 65 executions and 197 limits, including simultaneous loans
   and a separate potentially divergent body. Eleven decoded changes,
-  two byte edits and three incomplete scans failed. The cost rule
-  leaves cyclic paths and incoming vector storage open.
+  two byte edits and three incomplete scans failed. The named entry
+  rule checked a slice length promise at cost 27. It rejected two
+  changed claims, a loop and recursion. Cyclic paths still need a
+  separate termination argument.
 * Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataArithmeticPremiseProbe.lean" /tmp/windows-pair/inputs`
   and repeat with `DataArithmeticPremiseFrontierProbe.lean`. The
   [arithmetic rules](../formal/lean/audit/S1/DataArithmeticPremiseMethod.lean)
@@ -45344,7 +45350,7 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The `task-levels` audit adds 45 conclusions while retaining the
+The `task-levels` audit adds 61 conclusions while retaining the
 previous 8,728 in order. [The driver replacement theorem](../formal/lean/audit/S1/HostTypedMixedReplacement.lean)
 uses the original Core and the checked pair of releases. It reduces the
 choice of a service driver to fault exclusion and progress after each
@@ -45381,6 +45387,18 @@ is impossible at every state. The proof assumes atomic updates under
 the lock. Pointer safety, OS wakeup and execution of the disposer
 remain open.
 
+[The reservation theorem](../formal/lean/audit/S1/WindowsWorkerWait.lean)
+classifies the entire projected trace after a join starts. If the
+worker has finished, only that joiner can collect the stored value.
+Otherwise the worker can still finish once. A trace from the root
+excludes both the root as target and the joiner as target.
+[The delivery theorem](../formal/lean/audit/S1/WindowsWorkerDelivery.lean)
+starts with a checked worker return and a corresponding reserved row.
+It constructs a publication step. For traces postponing collection,
+every buffered cut retains that result and first delivery permits
+collection. The correspondence supplies the IDs. The proof leaves
+OS scheduling open.
+
 Reproduce the proof using the task allowances command above. For the
 plan and rejection controls, run the following from the repository root
 with the self-hosted package driver.
@@ -45395,18 +45413,18 @@ sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
 S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
 ```
 
-The full list of roots was 6,724 bytes. The old 4,096-byte argument
+The full list of roots was 6,785 bytes. The old 4,096-byte argument
 buffer refused it before the import walk. The scheduler now passes
 the names in a file and checks the list again after replay. The
 negative control puts a missing module after 5,120 bytes of valid
 names. The Windows x64 and Linux staging tools produced identical
-schedules and file contents for all 4,365 files across 814 layers,
+schedules and file contents for all 4,368 files across 814 layers,
 including shared dependencies and generated Echo inputs. The Windows
 x64 scheduler probe produced 12 I/O histories. The Makoto checker
 accepted the full list and rejected all 12 single-history omissions.
 
-The kernel replay checked 48,051 declarations and 8,773 named conclusions
-in 3,055 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The kernel replay checked 48,077 declarations and 8,789 named conclusions
+in 3,058 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

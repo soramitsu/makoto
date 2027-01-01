@@ -412,6 +412,17 @@ waits for collection. [The list proof](../formal/lean/audit/S1/WindowsWorkerRegi
 also covers rollback when thread creation fails. The implementation
 of the lock, pointer accesses and callbacks remains open.
 
+[The reservation proof](../formal/lean/audit/S1/WindowsWorkerWait.lean)
+rules out a second recipient across an arbitrary sequence of task
+list changes. [The delivery proof](../formal/lean/audit/S1/WindowsWorkerDelivery.lean)
+starts from a checked Core worker return and a corresponding Windows
+reservation. Every list trace that postpones collection retains the
+result while the cooperative joiner is buffered. At first delivery
+the model can assign the exact value to the joiner for copying and
+permanently remove the row. The correspondence must
+supply task IDs because a failed thread launch can leave a gap in
+Windows numbering. The proof cannot predict when a thread will wake.
+
 The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
 reads the entry from that same Core and requires a body for every
 spawn target and lock callback. The [scheduler proof](../formal/lean/audit/S1/HostFuelWindows.lean)
