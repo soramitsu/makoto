@@ -116,12 +116,12 @@ const TOOL: [u8; 165] = b"{\"build\":\"@\",\"intrinsic_contracts\":\"@\",\"lean\
 fn parsed(source: &[u8], d: &mut Doc) -> usize uses alloc, io {
     let digest = cert_sample::d(1);
     let whole = cert_expect::replaced(&source,b"@",&digest);
-    plain(&whole,&mut d)
+    parsed_json(&whole,&mut d)
 }
 
-fn plain(source: &[u8], d: &mut Doc) -> usize uses alloc, io {
+fn parsed_json(whole: &[u8], d: &mut Doc) -> usize uses alloc, io {
     let mut problem: Vec<u8> = vec_new();
-    let root = cert_json::parse(&source,&mut d,&mut problem);
+    let root = cert_json::parse(&whole,&mut d,&mut problem);
     text(&problem,b"");
     root
 }
@@ -196,10 +196,14 @@ fn built_bytes_must_match_the_measured_size() uses alloc, env, fs, io {
     for i in 0usize..4 { reads(b"built",wrong[i],b"built artifact changed size"); }
     write(b"built",b"");
     reads(b"built",0,b"");
-    if !host::present(b"link") { that(host_calls::sys_symlink(b"built",b"link") == 0); }
+    let link = match host::look(b"link",false) { Ok(f) => f, Err(_) => { that(false); return; }, };
+    that(link.kind == host::LINK);
     reads(b"link",0,b"expected a regular file");
     reads(b".",0,b"expected a regular file");
-    reads(b"/dev/null",0,b"expected a regular file");
+    if host::windows() {
+        let reserved = host::message(-22);
+        reads(b"NUL",0,&reserved);
+    } else { reads(b"/dev/null",0,b"expected a regular file"); }
 }
 
 fn differs(input: &[u8], wanted: &[u8], note: &[u8]) uses alloc, env, fs, io {
@@ -229,8 +233,14 @@ fn artifact_comparison_checks_the_end_and_reports_the_first_difference() uses al
 #[test]
 fn verifier_inputs_must_be_regular_files() uses alloc, env, fs, io {
     let mut problem: Vec<u8> = vec_new();
-    let one = rel_artifact::given(b"/dev/null",1000,&mut problem);
-    text(&problem,b"expected a regular file");
+    if host::windows() {
+        let reserved = host::message(-22);
+        let one = rel_artifact::given(b"NUL",1000,&mut problem);
+        text(&problem,&reserved);
+    } else {
+        let one = rel_artifact::given(b"/dev/null",1000,&mut problem);
+        text(&problem,b"expected a regular file");
+    }
     let mut second: Vec<u8> = vec_new();
     let two = rel_artifact::given(b".",1000,&mut second);
     text(&second,b"expected a regular file");
@@ -397,7 +407,7 @@ fn the_notes_of_an_open_goal_come_from_its_outcome() uses alloc, io {
         let mut given = noted(&notes);
         if i == 2 { cert_text::reset(&mut given,b"[{\"code\":\"K0207\",\"message\":\"no\",\"reason\":\"no_evidence\"}]"); }
         let mut q = cert_value::new();
-        let all = plain(&given,&mut q);
+        let all = parsed_json(&given,&mut q);
         let mut problem: Vec<u8> = vec_new();
         that(rel_assemble::check_outcomes(&g,goals,&q,all,&mut problem));
         let mut list = diag::diagnostics();
@@ -412,7 +422,7 @@ fn the_notes_of_an_open_goal_come_from_its_outcome() uses alloc, io {
 #[test]
 fn notes_are_a_list_of_texts() uses alloc, io {
     let mut g = cert_value::new();
-    let goals = plain(b"{\"obligations\":[null]}",&mut g);
+    let goals = parsed_json(b"{\"obligations\":[null]}",&mut g);
     for i in 0usize..4 {
         let mut notes = copy(b"[7]");
         if i == 1 { cert_text::reset(&mut notes,b"\"one\""); }
@@ -420,7 +430,7 @@ fn notes_are_a_list_of_texts() uses alloc, io {
         if i == 3 { cert_text::reset(&mut notes,b"null"); }
         let given = noted(&notes);
         let mut q = cert_value::new();
-        let all = plain(&given,&mut q);
+        let all = parsed_json(&given,&mut q);
         let mut problem: Vec<u8> = vec_new();
         that(!rel_assemble::check_outcomes(&g,goals,&q,all,&mut problem));
         text(&problem,b"the package input is malformed at `outcomes.notes`");

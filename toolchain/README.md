@@ -1361,14 +1361,10 @@ example `let Out { n, ok } = step(x);`. Renamed fields, `..`, nested
 patterns, exclusive arguments and fields that own storage remain outside
 this form.
 The [record index checks](record-index-test.sh) exercise aliases and
-name resolution across modules with identically named records. The
-compiler has one table of 60,000 cells for functions, modules, records,
-imports, aliases and constants. It looks for an import among the entries
-of the importing module first. When the declarations beside functions and
-modules do not fit, the compiler discards their part of the index and
-falls back to scanning the source. The test puts an import, an alias and
-a referenced constant after 8,192 other constants and checks successful
-lookup and four refusals.
+name resolution across modules with identically named records. To exercise
+the [large declaration index](#large-declaration-index), the test puts an
+import, an alias and a referenced constant after 8,192, 16,384 and 20,480
+other constants. Each case checks successful lookup and four refusals.
 
 The [big integer tests](bigint-test.sh) check `BigInt` and `BigUint`
 literals, signed division, bitwise operations, arithmetic right shift
@@ -1418,6 +1414,40 @@ postconditions and rejects unsupported ones. Checked byte sequence equality
 and concatenation can require snapshots of mutable inputs at entry. A
 failed snapshot allocation traps. Runtime checks use machine arithmetic.
 The separate source verifier covers only the subset described above.
+
+### Large declaration index
+
+The S1 observer and the package command use a 60,000-cell catalog shared
+by all declarations. The compiler indexes functions and module boundaries
+first, then adds pairs of offsets for records, imports, aliases and
+constants. It looks for an import in the importing module first. If the
+pairs do not fit, the compiler keeps the function and module index and
+scans the source for the remaining lookups.
+Run the [lookup checks](record-index-test.sh) after a snapshot bootstrap.
+
+```sh
+sh toolchain/record-index-test.sh target/toolchain/makoto-seed target/toolchain/makoto-checked
+```
+
+The [earlier measurements](../docs/native-proof-tasks.md#compiler-lookup-for-large-observers-on-2026-12-31)
+used 32,768 cells. To reproduce that experiment, extract both the
+16,384-cell compiler and its experimental patch from revision `0848921c7`.
+
+```sh
+set -eu
+work=$(mktemp -d)
+git archive 0848921c7 toolchain/src toolchain/maintainer/declaration-index/compiler.patch |
+    tar -x -C "$work" --strip-components=1
+patch -s -f -F 0 -p1 -d "$work/src" < "$work/maintainer/declaration-index/compiler.patch"
+sh toolchain/input.sh "$work/src" compiler statements expr storage scan modules symbols tokens number emit lex > "$work/index.input"
+sed 's/::compile;/::compile_checked;/;s/return compile(/return compile_checked(/' \
+    "$work/index.input" > "$work/index-checked.input"
+for variant in index index-checked; do
+    target/toolchain/makoto-seed < "$work/$variant.input" > "$work/$variant.c"
+    cc -std=c11 -O1 -Werror=return-type "$work/$variant.c" -o "$work/$variant"
+done
+sh toolchain/record-index-test.sh "$work/index" "$work/index-checked"
+```
 
 ## Audit an existing release
 

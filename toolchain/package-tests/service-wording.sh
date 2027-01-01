@@ -13,18 +13,21 @@ copy "$fixtures/services_gate/gate" gate
 cd gate
 note 'A partial entry point'
 run build --release --unreviewed
+release_files gate
 json build --release --unreviewed
-facts target/release/gate.ofuda
-run verify --unreviewed --policy Kotowari.toml target/release/gate.ofuda target/release/gate
-json verify --unreviewed --policy Kotowari.toml target/release/gate.ofuda target/release/gate
+release_files gate
+facts "$release_certificate"
+run verify --unreviewed --policy Kotowari.toml "$release_certificate" "$release_artifact"
+json verify --unreviewed --policy Kotowari.toml "$release_certificate" "$release_artifact"
 note 'A policy without partial functions'
 sed 's/^allow_partial = true$/allow_partial = false/' Kotowari.toml > deny.toml
 must grep -q '^allow_partial = false$' deny.toml
-run verify --unreviewed --policy deny.toml target/release/gate.ofuda target/release/gate
-json verify --unreviewed --policy deny.toml target/release/gate.ofuda target/release/gate
+run verify --unreviewed --policy deny.toml "$release_certificate" "$release_artifact"
+json verify --unreviewed --policy deny.toml "$release_certificate" "$release_artifact"
 note 'A total entry point under the same policy'
 file src/main.mkt 'mod selection;
 fn main() -> u8 { if selection::accepts(1u8) { 0 } else { 1 } }'
 run build --release --unreviewed
-facts target/release/gate.ofuda
-run verify --unreviewed --policy Kotowari.toml target/release/gate.ofuda target/release/gate
+release_files gate
+facts "$release_certificate"
+run verify --unreviewed --policy Kotowari.toml "$release_certificate" "$release_artifact"

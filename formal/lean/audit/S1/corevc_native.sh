@@ -80,7 +80,14 @@ version=${version##*:v}
 }
 work=$(mktemp -d "${TMPDIR:-/tmp}/s1-direct.XXXXXXXX")
 work=$(cd "$work" && pwd -P)
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+    # The local copy inherits the read-only installer directory. Keep it
+    # frozen until all the checks have finished.
+    local stages="$work/frozen/libexec/makoto"
+    if [[ -d $stages && ! -L $stages ]]; then chmod u+w "$stages"; fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 tree=${output:-$work/tree}
 mkdir -- "$tree"

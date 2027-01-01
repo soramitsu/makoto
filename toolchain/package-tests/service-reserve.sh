@@ -96,7 +96,7 @@ for extra in 0 1; do
         # shellcheck disable=SC2086
         "$makotoc" emit-c $mode fits$extra > reserve.c 2> said || { cat said >&2; exit 1; }
         if [ $extra = 0 ]; then list=$sizes; else list=; fi
-        must cc -std=c11 -O2 -DSIZES="$list" probe.c -o probe
+        must compile_probe probe -DSIZES="$list" probe.c
         for small in yes no; do
             status=0
             if [ $small = yes ]; then ./probe > got 2> said || status=$?; else ./probe fail > got 2> said || status=$?; fi

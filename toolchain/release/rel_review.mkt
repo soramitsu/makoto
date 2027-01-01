@@ -164,7 +164,7 @@ pub fn export(k: &Doc, p: usize, path: &[u8], list: &mut Diagnostics, l: &mut Lo
     if path.len() > 0 {
         let rc = host::write_new(&path,&bytes,0o666);
         if rc < 0 {
-            let why = host::message(rc);
+            let why = rel_log::file_error(rc);
             let words = fill(b"cannot create {}: {}",&path,&why,b"");
             refuse(&mut list,&words);
             return false;
@@ -250,6 +250,36 @@ fn invalid(list: &mut Diagnostics, name: &[u8], reason: &[u8]) -> i64 uses alloc
     -1
 }
 
+// Windows can report a missing path when a file stands in for any parent
+// directory, including the workspace root above a missing digest directory.
+// Check the nearest existing parent and leave a missing directory optional.
+fn missing(directory: &[u8], name: &[u8], list: &mut Diagnostics) -> i64 uses alloc, env, fs {
+    if !host::windows() { return 0; }
+    let path = host::slashes(&directory);
+    let mut end = path.len();
+    while end > 0 {
+        if path[end-1] == 47 {
+            if end == 1 || path[end-2] == 58 { return 0; }
+            end -= 1;
+            continue;
+        }
+        let mut code = -20i64;
+        match host::look(&path[0..end],true) {
+            Ok(f) => { if f.kind == host::DIRECTORY { return 0; } },
+            Err(e) => {
+                if e == -2 {
+                    while end > 0 && path[end-1] != 47 { end -= 1; }
+                    continue;
+                }
+                code = e;
+            },
+        }
+        let why = rel_log::file_error(code);
+        return invalid(&mut list,&name,&why);
+    }
+    0
+}
+
 // 1 for a valid signature, 0 when there is none, -1 after a report.
 fn signature(directory: &[u8], name: &[u8], bytes: &[u8], list: &mut Diagnostics) -> i64 uses alloc, env, fs {
     let mut public = [0u8; 32];
@@ -259,8 +289,8 @@ fn signature(directory: &[u8], name: &[u8], bytes: &[u8], list: &mut Diagnostics
     let there = match host::look(&path,false) {
         Ok(f) => f,
         Err(e) => {
-            if e == -2 { return 0; }
-            let why = host::message(e);
+            if e == -2 { return missing(&directory,&name,&mut list); }
+            let why = rel_log::file_error(e);
             return invalid(&mut list,&name,&why);
         },
     };

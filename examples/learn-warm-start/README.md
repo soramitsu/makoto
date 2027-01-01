@@ -8,8 +8,16 @@ allows a setting of 170. A tighter target of 5 needs at least 195. The
 Run these commands from the repository root. The learner generates the
 input pairs, runs the original search and writes a new checked package.
 
-Use the [installed Kamotsu](../../README.md#build-from-source) or put the `bin`
-directory of a [local build](../../docs/learn.md#try-an-example) first on `PATH`.
+Use Kamotsu from this checkout. If you already have it on `PATH`, skip
+the [local build](../../docs/learn.md#try-an-example) below.
+
+```sh
+sh toolchain/bootstrap.sh --snapshot
+sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto
+export PATH="$PWD/target/makoto/bin:$PATH"
+```
+
+Train the predictor and run the new package's tests.
 
 ```sh
 out="$(mktemp -d)/learned"

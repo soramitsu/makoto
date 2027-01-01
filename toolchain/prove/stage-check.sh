@@ -120,7 +120,9 @@ expect 1 "$tmp/log" --rules=1 "--output=$tmp/none" "$kernel" "$tmp/build" "$tmp/
 says "$tmp/log" 'the Core program is not valid'
 mkdir "$tmp/taken"
 expect 3 "$tmp/log" --rules=1 "--output=$tmp/taken" "$kernel" "$tmp/build" "$core"
-says "$tmp/log" "cannot create $tmp/taken"
+taken=$tmp/taken
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) taken=$(cygpath -m -- "$taken") ;; esac
+says "$tmp/log" "cannot create $taken"
 expect 2 "$tmp/log" --rules=3 "$kernel" "$tmp/build" "$core"
 expect 2 "$tmp/log" --rules=1 "$kernel" "$tmp/build"
 [ ! -e "$tmp/none" ] || fail "a refusal left an output directory"
@@ -139,4 +141,18 @@ says "$tmp/log" 'using the Lean profile for 11 remaining obligations'
 says "$tmp/log" 'the native checker is not allowed'
 says "$tmp/log" 'Lean fallback:'
 cmp "$tmp/goals/goals.json" "$tmp/second/goals.json" || fail "no goals for a package that only Lean may prove"
+
+# With a plan approval, losing Lean before the stage starts is a failed
+# authentication. No proof run took place and there is no base to revoke.
+approved="sha256:$(cat "$tmp/build")"
+for mode in compile release; do
+    set -- "--$mode" --message-format=json "--approved=$approved" "--lean=$tmp/lean" "--scripts=$tmp/scripts"
+    if [ "$mode" = compile ]; then set -- "$@" "--refused=$tmp/policy"; fi
+    expect 1 "$tmp/log" "$@" "--output=$tmp/$mode" "$kernel" "$tmp/build" "$core"
+    says "$tmp/log" '"code":"K0007"'
+    says "$tmp/log" "refused before the proof run: cannot authenticate the Lean kernel $approved"
+    if grep -Eq 'kernel-recheck|proof stage authenticated|"code":"K0208"' "$tmp/log"; then
+        fail "$mode reported a proof run before authenticating Lean"
+    fi
+done
 echo "prove/stage-check.sh: passed"

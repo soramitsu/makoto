@@ -6,10 +6,9 @@ Each [search](src/wide.mkt) starts at `input` and moves down until
 hundreds of bits long. The [contract](src/wide.spec.mkt) accepts any
 candidate at or below both arguments.
 
-Run from the repository root.
-
-Use the [installed Kamotsu](../../README.md#build-from-source) or put the `bin`
-directory of a [local build](../../docs/learn.md#try-an-example) first on `PATH`.
+Run from the repository root with Kamotsu from this checkout on `PATH`.
+The [warm start example](../learn-warm-start/README.md) shows how to build
+it with a C11 compiler.
 
 ```sh
 out="$(mktemp -d)/learned"

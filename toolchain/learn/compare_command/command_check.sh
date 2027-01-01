@@ -3,8 +3,8 @@
 # recorded answers.
 #   command_check.sh KAMOTSU [GROUP ...]
 # KAMOTSU is the package program with the programs that it starts beside it, or
-# bin/learn-compare of package_build.sh. That one has only `learn`, so the
-# `kamotsu` beside it runs the eleven `test` commands of the recordings.
+# bin/learn-compare of package_build.sh. Both run the recorded `learn`
+# and `test` commands with their own stages.
 # recorded/GROUP.txt has the packages, the commands and what kamotsu at
 # revision 48cecfbf answered: the status, both outputs and every file that it
 # wrote.
@@ -25,11 +25,6 @@ if [ "$#" -lt 1 ]; then echo "usage: command_check.sh KAMOTSU [GROUP ...]" >&2; 
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 program=$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
 shift
-other=$program
-case ${program##*/} in learn-compare)
-    other=$(dirname "$program")/kamotsu
-    [ -x "$other" ] || { echo "command_check.sh: learn-compare has only learn, and there is no kamotsu beside it" >&2; exit 2; } ;;
-esac
 if [ "$#" = 0 ]; then set -- modes state refine contracts examples finite options trained; fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/learn-compare.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -51,11 +46,9 @@ perform() {
         case $word in @W*) word=$work${word#@W} ;; esac
         set -- "$@" "$word"
     done < "$part/$at.args"
-    runner=$program
-    [ "$1" = learn ] || runner=$other
     code=0
     out=$tmp/out err=$tmp/err
-    (cd "$work/$(cat "$part/$at.in")" && "$runner" "$@") > "$out" 2> "$err" < /dev/null || code=$?
+    (cd "$work/$(cat "$part/$at.in")" && "$program" "$@") > "$out" 2> "$err" < /dev/null || code=$?
     [ "$code" = "$(cat "$part/$at.status")" ] || tell "exit $code, not $(cat "$part/$at.status")"
     shown "$out" > "$tmp/shown"
     compare "standard output" "$part/$at.out" "$tmp/shown"

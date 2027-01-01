@@ -14,7 +14,14 @@
 # than the 120 seconds, and a stop by the clock says nothing about the goal.
 export SANIWA_PRODUCER_SECONDS="${SANIWA_PRODUCER_SECONDS:-1800}"
 case "$tool" in
-    *.exe) makotoc=${tool%/*}/makotoc.exe ;;
+    *.exe)
+        makotoc=${tool%/*}/makotoc.exe
+        # Git Bash and the native tools spell the same directories differently.
+        case $(uname -s) in MINGW*|MSYS*|CYGWIN*)
+            native_work=$(cygpath -m -- "$work")
+            native_home=$(cygpath -m -- "$HOME")
+            printf 'native\t%s\t%s\n' "$native_work" "$native_home" >> "$log/index" ;;
+        esac ;;
     *) makotoc=${tool%/*}/makotoc ;;
 esac
 fixtures=$here/fixtures
@@ -28,6 +35,19 @@ skip() { echo "$*" > "$log/skipped"; exit 77; }
 grown() { : > "$log/grown"; }
 # A check of the part itself, for what a transcript cannot show.
 must() { "$@" || { echo "$0: failed: $*" >&2; exit 1; }; }
+
+# Link an allocation probe against emitted C. On Windows the runtime opens
+# standard streams in text mode. Use the same binary streams as cgen/check.sh.
+compile_probe() { # PROGRAM ARGUMENT ...
+    probe_name=$1
+    shift
+    case $(uname -s) in
+        MINGW*|MSYS*|CYGWIN*)
+            "${WINDOWS_CC:-clang}" -std=c11 -O2 -D_CRT_SECURE_NO_WARNINGS -fuse-ld=lld \
+                "$@" "$(cygpath -m -- "$root/crates/makoto-cgen/tests/support/streams.c")" -o "$probe_name.exe" ;;
+        *) cc -std=c11 -O2 "$@" -o "$probe_name" ;;
+    esac
+}
 
 # The digest of a file for a use, as the certificate names it
 # (kotowari/05 section 11.5), without its prefix.
@@ -131,8 +151,35 @@ record() { # NAME < TEXT
 }
 # The directory of the published release, whose name is its generation.
 released() { # PACKAGE
-    if [ -d "$1/target/release" ]; then (cd "$1/target/release" && pwd -P)
-    else echo "$1/target/releases/$(cat "$1/target/release")"; fi
+    if [ -d "$1/target/release" ]; then (cd "$1/target/release" && pwd -P); return; fi
+    # Windows publishes a file. Compare its bytes too, since read can lose
+    # NULs and would not tell us about a second line.
+    [ -f "$1/target/release" ] || return 1
+    IFS= read -r released_id < "$1/target/release" || return 1
+    case $released_id in *[!0123456789abcdef]*) return 1 ;; esac
+    [ "${#released_id}" = 64 ] || return 1
+    printf '%s\n' "$released_id" | cmp -s - "$1/target/release" || return 1
+    [ -d "$1/target/releases/$released_id" ] || return 1
+    printf '%s\n' "$1/target/releases/$released_id"
+}
+# Call after each build. Keep using the link where there is one. For a
+# pointer, record the exact operands of this generation for transcript.awk.
+release_files() { # NAME [library]
+    release_tree=$(released .) || { echo "$0: no valid release of $1" >&2; return 1; }
+    release_dir=target/release
+    release_suffix=
+    if [ ! -d target/release ]; then
+        release_dir=${release_tree#./}
+        [ "${2:-}" = library ] || release_suffix=.exe
+    fi
+    release_artifact=$release_dir/$1$release_suffix
+    release_certificate=$release_dir/$1.ofuda
+    release_evidence=$release_dir/$1.evidence
+    if [ "$release_dir" != target/release ]; then
+        release_pwd=$PWD
+        if [ -n "${native_work:-}" ]; then release_pwd=$(cygpath -m -- "$PWD"); fi
+        printf 'release %s\t%s\t%s\t%s\t%s\n' "$step" "$release_artifact" "$release_certificate" "$1" "$release_pwd" >> "$log/index"
+    fi
 }
 # Release the package of this directory under verifier-policy.toml, verify it,
 # and build it again from the lock alone. Program, certificate, evidence and
@@ -140,18 +187,20 @@ released() { # PACKAGE
 release_twice() { # NAME
     json build --release --unreviewed
     brief
-    json verify --unreviewed --policy verifier-policy.toml "target/release/$1.ofuda" "target/release/$1"
+    release_files "$1"
+    json verify --unreviewed --policy verifier-policy.toml "$release_certificate" "$release_artifact"
     brief
-    flat "target/release/$1.ofuda" | grep -E '^\.(intrinsics\[[0-9]+\]\.name|assumptions)' | record "target/release/$1.ofuda"
+    flat "$release_certificate" | grep -E '^\.(intrinsics\[[0-9]+\]\.name|assumptions)' | record "$release_certificate"
     rm -rf ../first
     mkdir ../first
     cp Kamotsu.lock ../first/
-    cp -R "$(released .)/." ../first/release
+    cp -R "$release_tree/." ../first/release
     rm -rf target
     json build --release --unreviewed --locked
     brief
+    release_files "$1"
     must cmp Kamotsu.lock ../first/Kamotsu.lock
-    must diff -r "$(released .)" ../first/release
+    must diff -r "$release_tree" ../first/release
     note 'The rebuilt release and the lock are the same'
 }
 # A verifier policy that allows some capabilities.
@@ -226,7 +275,14 @@ cite() { # PACKAGE
         at=${goal##* at }
         at=${at%%: *}
         path=${at%%:*} at=${at#*:}
-        echo "$path:${at%%:*} $(sed -n "${at%%:*}p" "$1/$path" | sed 's/^ *//')"
+        # An inherited contract can point into the standard library, as
+        # with the Ord::cmp postcondition in the sorted package.
+        source_file=$1/$path
+        case $path in
+            src/*.spec.mkt) [ -f "$source_file" ] || source_file=$root/std/${path#src/} ;;
+        esac
+        must test -f "$source_file"
+        echo "$path:${at%%:*} $(sed -n "${at%%:*}p" "$source_file" | sed 's/^ *//')"
     done | record 'the lines of the open goals'
 }
 # `prove --native-proofs --item` for one item. The outcome says how many goals
@@ -236,40 +292,47 @@ item() { # PACKAGE ITEM
     brief
 }
 
-# A peer on a port of this host for one connection. It sends BYTES, says that
-# no more follow, and waits until the program closes the stream.
 free_port() {
     port=$((20000 + $$ % 20000))
     while netstat -an | grep -Eq "[.:]$port .*LISTEN"; do port=$((port + 1)); done
 }
-connect() { # BYTES PROGRAM ARGUMENT ...
-    # The bytes are octal escapes.
-    # shellcheck disable=SC2059
-    printf "$1" | nc -l 127.0.0.1 "$port" > "$log/peer" &
+# Use the same host operations on every platform, including half-close.
+tcp_peer() {
+    language=0.2.0 profile=makoto-linear/4 package "$work/peer" tcp_peer -
+    printf '\n[capabilities]\nenv = true\nio = true\nalloc = true\nnet = true\ntime = true\n' >> "$work/peer/Kamotsu.toml"
+    cp "$fixtures/tcp_peer.mkt" "$work/peer/src/main.mkt"
+    "$tool" --package "$work/peer" build > "$log/peer-build" 2>&1 || { cat "$log/peer-build" >&2; exit 1; }
+    tcp=$work/peer/target/debug/tcp_peer
+    case "$tool" in *.exe) tcp=$tcp.exe ;; esac
+    port=$("$tcp" 0)
+}
+# Keep one listener for both executions of the same program. Windows
+# reserves the address for a while after a connection closes.
+listen_peer() { # BYTE_OR_EMPTY ...
+    : > "$log/listener"
+    "$tcp" "$port" "$@" > "$log/peer" 2> "$log/listener" &
     peer=$!
-    shift
+    trap 'kill "$peer" 2>/dev/null || :' EXIT
     tries=0
-    until netstat -an | grep -Eq "[.:]$port .*LISTEN"; do
+    until grep -qx ready "$log/listener"; do
         tries=$((tries + 1))
-        [ "$tries" -lt 600 ] || { kill "$peer"; echo "$0: no peer on port $port" >&2; exit 1; }
+        [ "$tries" -lt 600 ] && kill -0 "$peer" 2>/dev/null || { cat "$log/listener" >&2; echo "$0: no peer on port $port" >&2; exit 1; }
         sleep 0.1
     done
+}
+connect() { # PROGRAM ARGUMENT ...
     status=0
     "$@" > "$log/child" 2>&1 || status=$?
-    # A program that ends without a connection leaves the peer waiting.
-    tries=0
-    while kill -0 "$peer" 2> /dev/null; do
-        tries=$((tries + 1))
-        [ "$tries" -lt 600 ] || { kill "$peer"; echo "$0: the program ended with $status and without a connection" >&2; exit 1; }
-        sleep 0.1
-    done
-    wait "$peer" || { echo "$0: the peer failed" >&2; exit 1; }
     must test ! -s "$log/child"
-    must test ! -s "$log/peer"
     note "the program ended with $status"
 }
+finish_peer() {
+    wait "$peer" || { echo "$0: the peer failed" >&2; exit 1; }
+    trap - EXIT
+    must test ! -s "$log/peer"
+}
 # The identity and digest of each goal of a package, in the order of the names.
-goals_of() { # PACKAGE
+package_goals() { # PACKAGE
     "$makotoc" --message-format json obligations "$1" > "$log/goals" 2>&1 || { echo "$0: no goals of $1" >&2; exit 1; }
     sed -n 's/.*"goal":"\([^"]*\)","id":"\([^"]*\)","kind":"obligation".*/\2 \1/p' "$log/goals" | sort
 }

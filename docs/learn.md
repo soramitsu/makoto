@@ -199,7 +199,8 @@ The separate `kamotsu learn` command supports proof replay.
 
 If `x::y(input, target)` searches until `objective(input, candidate) <= target`
 and returns the candidate, use the [warm-start example](../examples/learn-warm-start/README.md).
-From your package directory, run
+With the [self-hosted Kamotsu](../README.md#trying-it) on your path, run this
+from your package directory.
 
 ```sh
 kamotsu learn --item x::y --warm-start --out learned
@@ -6192,7 +6193,15 @@ accuracy. The same verification and native timing steps follow.
    first verified proposal without timing. This is the only mode for
    `--optimize size` and `--optimize accuracy`.
 
-Native selection requires Clang on macOS or Linux. Each candidate uses the
+Native selection uses Clang on macOS or Linux. Windows also supports
+timing pure functions in a standalone program. In Git Bash, set
+`MAKOTO_LEARN_WINDOWS_CC` to the absolute Windows path of
+[`toolchain/host/windows/cc`](../toolchain/host/windows/cc) and provide
+Clang and LLD. The [graph benchmark](../examples/learn-function-table/bench/run.sh)
+sets this variable for its own invocations. Shared-library timing still
+requires macOS or Linux.
+
+Each candidate uses the
 same deterministic subset of observations, up to 256 fixed inputs or 64
 variable-sized inputs. Graph arrays also limit this batch to 65,536
 output bytes per implementation, including padding. Lookup uses its own

@@ -15,8 +15,12 @@
 # all of them. review-windows-release needs Windows, service-seeds-linux needs
 # Linux, and service-gate-reader needs a kamotsu of language 0.1.
 #
-# The transcripts come from kamotsu of revision 48cecfbf, not from this
-# program:
+# The original transcripts came from kamotsu at 48cecfbf. The archived S0
+# build below supplied example-norito, gate-release, lean-state-{helpers,large,native,nested},
+# proof-models, service-seeds, service-sorted, service-std-text, soundness-open and
+# superoptimize-lean. It also reproduced service-sanitizers.
+# Its build fingerprint is
+# c3fd7ea60f02935df12115952193edc7fa47be0f4df50f890c3e128f4facc7f2.
 #   check.sh --record KAMOTSU PART |
 #       awk -f ../commands/tests/corrections.awk | awk -f corrections.awk > PART.txt
 # The two files list the lines that differ from it on purpose, with the
@@ -37,6 +41,51 @@ root=$(CDPATH='' cd "$here/../.." && pwd -P)
 fail() { echo "check.sh: $*" >&2; exit 1; }
 asserted="pasta-generator review-windows-release service-gate-reader"
 absolute() { echo "$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; }
+
+# The reference release used macOS arm64. Expand its expected component
+# list and first-component digest for the host. Compare the actual list,
+# order, diagnostic, and human and JSON status messages in full.
+service_transcript() { # REFERENCE
+    arm=865132a40eb280b7459c731e70fcd91f169d2a3803c757439e458451036c7a06
+    case $(uname -s) in
+        Linux)
+            case $(uname -m) in
+                aarch64|arm64) switch=$arm ;;
+                x86_64) switch=2e42d6a03cf086385b89261f2db8e84ed36241ef3f4802f3123b8840c9b10372 ;;
+                *) fail "unknown Linux switch for $(uname -m)" ;;
+            esac
+            sed -e "s/$arm/$switch/" \
+                -e 's|host-runtime/2, scheduler/1|host-runtime/2, mimalloc/3.0.1, scheduler/1|' \
+                -e 's|^  \.runtime\.components\[2\]\.id "scheduler/1"$|  .runtime.components[2].id "mimalloc/3.0.1"\
+  .runtime.components[3].id "scheduler/1"|' \
+                -e 's/^\$ --message-format json test --native --sanitize$/$ --message-format json test --native/' "$1" ;;
+        MINGW*|MSYS*|CYGWIN*)
+            windows=4f9bec940d0d22a6bc1ce244726e4bffe0df62c1b3b9619d1bc7b5d520f34508
+            sed -e "s/$arm/$windows/" \
+                -e 's|context-switch-HOST/1, host-runtime/2, scheduler/1|windows-host-runtime/1|' \
+                -e 's|context-switch-HOST/1|windows-host-runtime/1|' \
+                -e '/^  \.runtime\.components\[1\]\.id "host-runtime\/2"$/d' \
+                -e '/^  \.runtime\.components\[2\]\.id "scheduler\/1"$/d' \
+                -e 's/^\$ --message-format json test --native --sanitize$/$ --message-format json test --native/' "$1" ;;
+        *) cat "$1" ;;
+    esac
+}
+
+# The verifier must name both targets in the refusal. The foreign target
+# in proof-gates-program.sh is Linux x86-64 unless that is the host.
+target_transcript() { # REFERENCE
+    case $(uname -s)-$(uname -m) in
+        Darwin-arm64) native=arm64-apple-macos ;;
+        Linux-aarch64|Linux-arm64) native=aarch64-unknown-linux-musl ;;
+        Linux-x86_64) native=x86_64-unknown-linux-musl ;;
+        MINGW*-aarch64|MSYS*-aarch64|CYGWIN*-aarch64|MINGW*-arm64|MSYS*-arm64|CYGWIN*-arm64) native=aarch64-pc-windows-msvc ;;
+        MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64) native=x86_64-pc-windows-msvc ;;
+        *) fail "unknown target for $(uname -sm)" ;;
+    esac
+    foreign=x86_64-unknown-linux-musl
+    [ "$native" != "$foreign" ] || foreign=aarch64-unknown-linux-musl
+    sed -e "s/x86_64-unknown-linux-musl/$foreign/" -e "s/arm64-apple-macos/$native/" "$1"
+}
 
 # One part. The variables are for lib.sh. RESULTS gets a line per part that
 # did not run.
@@ -104,8 +153,27 @@ part() { # MODE PROGRAM NAME
         echo "package-tests $3: $count commands, assertions only, no transcript"
         return ;;
     esac
-    [ -f "$here/$3.txt" ] || fail "$3 has no transcript"
-    diff "$here/$3.txt" "$tmp/got" >&2 || fail "$3 differs"
+    # The musl scheduler must run exactly the cases of every other host.
+    expected=$here/$3.txt
+    if [ "$3" = service-seeds-linux ]; then expected=$here/service-seeds.txt; fi
+    [ -f "$expected" ] || fail "$3 has no transcript"
+    case $3 in
+        big-release)
+            # Linux runs both the interpreter and native case before the
+            # static recipe refuses sanitizers. macOS runs both sanitizers.
+            if [ "$(uname -s)" = Linux ]; then
+                sed -e 's/^  test asan main::workers_agree_with_one_thread passed$/  error C0712: the static Linux recipe cannot run a sanitizer build or reuse a release runtime/' \
+                    -e 's/^  test tsan main::workers_agree_with_one_thread passed$/[1]/' "$expected" > "$tmp/expected"
+                expected=$tmp/expected
+            fi ;;
+        proof-gates-program)
+            target_transcript "$expected" > "$tmp/expected"
+            expected=$tmp/expected ;;
+        service-gate|service-wording|service-env)
+            service_transcript "$expected" > "$tmp/expected"
+            expected=$tmp/expected ;;
+    esac
+    diff "$expected" "$tmp/got" >&2 || fail "$3 differs"
     echo "package-tests $3: $count commands"
 }
 

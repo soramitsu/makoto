@@ -143,6 +143,22 @@ if [ "$suite" = retry ]; then
     exit 0
 fi
 
+# Explicit bit trees and discovery use the wide learner. Its inputs must
+# have a fixed layout, even when a graph learner could handle the slices.
+mkdir graph
+cp -R "$root/examples/learn-graph/Kamotsu.toml" "$root/examples/learn-graph/src" graph/
+cp -R graph before/
+set -- --item paths::signal --as paths::preview --max-error 0 --selection static --samples 8
+learn graph graph-fit "$@" --architecture gnn
+[ "$rc" = 0 ] && grep -Fq '"architecture": "gnn"' "$output/learn.json" || failed
+checked "$output" 217
+tested "$output" 8
+reason='unsupported wide record input type Slice(Int(U8))'
+reject graph K0603 "$@" --architecture bit-tree
+"$tmp/check" refused events K0603 "$reason" || failed
+reject graph K0603 "$@" --discover
+"$tmp/check" refused events K0603 "$reason" || failed
+
 learn general named --item calibration::corrected --max-error 1 --selection static --as calibration::fresh
 published named calibration::corrected calibration::fresh affine 256 128 118 \
     1badab4f9029450cdf63ee4dc82fc3e57a06af4ab848dbf7ee3683c8093063c3 0dc25842a376505d20e02e7be5c325ea99cfeb1fea5ef5096efcb840a668f2d9

@@ -17,7 +17,11 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 case $(uname -s) in
     MINGW*|MSYS*|CYGWIN*) system=windows ;;
-    Darwin) system=macos ;;
+    Darwin)
+        system=macos
+        # The stand-in refuses links in directory walks, including /var.
+        tmp=$(CDPATH='' cd "$tmp" && pwd -P)
+        ;;
     *) system=other ;;
 esac
 

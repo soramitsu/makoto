@@ -114,7 +114,7 @@ sh "$audit/windows_receipts.sh" --paired --work /tmp/windows-pair \
 
 To test the contracts independently of the archives, use the same
 trusted tree and only the staged Core JSON files. This mode rebuilds
-the import list for the [source theorem](../../lean/audit/S1/DataCarrierWindows.lean).
+the import list for the [source theorem](../../lean/audit/S1/WindowsSourceVerified.lean).
 The checker reuses verified Lean objects only after comparing their
 sources with the current tree. The check requires no archive reader,
 prelude file, printed Ukehi goals or certificates.
@@ -124,15 +124,42 @@ sh "$audit/windows_receipts.sh" --core-only --work /tmp/windows-core \
   --inputs /tmp/windows-stage/inputs --checked "$levels"
 ```
 
+The [launch theorem](../../lean/audit/S1/WindowsLaunchCheck.lean)
+gives one sufficient depth and step bound for all tests and the
+total ordinary entry in each program at a fixed starting allocation index
+and call input. The bound works for all host responses and allocation
+oracles with sufficient fuel. The
+[combined check](../../lean/audit/S1/WindowsAllLaunches.lean) covers
+Gate's partial entry with a separate retry criterion and derives Echo's
+startup, ordinary response or scheduler handoff from the same Core.
+Its theorem also accepts public source goals independently of search,
+given the same entry, scan and retry checks.
+
 The [expected report](../../lean/audit/S1/DataCarrierRoutesProbe.expected)
 lists the public and typed counts for each package. Typed counts include
-the five internal rows. The probe rejects a false transfer result that
-still generates the same number of claims. It also checks wrong proof
-routes, trailing input and a truncated file. Run the paired check for
-release provenance.
+the five internal rows, justified from the actual definitions. The
+[implication](../../lean/audit/S1/WindowsSourceSound.lean) uses the
+regenerated public claims independently of the proof search method.
+The probe checks the 73 ordinary bodies and their 72 postconditions
+across 30 bodies. A false Transfer result passes translation with the
+same claim count and fails proof search. The probe also checks repeated
+task entries, wrong proof routes, trailing input and a truncated file.
+Run the paired check for release provenance.
 
-[The reader](../../lean/audit/S1/HostMixedShutdownWindowsQualified.lean)
-requires both target headers and the same regenerated claims.
+[Entry validation](../../lean/audit/S1/WindowsSourceExecutionChecks.lean)
+runs on both paths. The byte-only report counts the direct call tables
+separately from the ordinary contract checks. The tables omit Echo
+slots 7, 10 and 14. The contract checks cover 7 and 14, while 10 is
+the service entry. A missing or changed entry fails the scan.
+
+[The paired check](../../lean/audit/S1/WindowsSourceQualified.lean)
+requires both target headers and the same regenerated claims. Each
+[archive](../../lean/audit/S1/WindowsSourceArchive.lean) also suffices
+independently for the source theorem. The [position check](../../lean/audit/S1/WindowsSourcePositions.lean)
+matches every witness index on either side to a public claim, including
+the original evidence bytes and their canonical replay. Gate additionally
+checks swapped or duplicated targets, reordered or missing witnesses,
+changed bytes and a missing prelude on either target.
 [The source theorem](../../lean/audit/S1/HostMixedShutdownWindowsSource.lean)
 states the implication from those goals to certification. The expected
 report fixes the package order and all 847 claim pairs. Empty task lists

@@ -13,9 +13,8 @@
 //   unchanged(r, t, b, approved, out)
 //                              whether Lean is still the kernel that the
 //                              user approved. Else the receipt is withdrawn
-//   refused(r, measured, why, approved, withdrawn, out)
-//                              the same refusal for an installation that was
-//                              another one before the run could start Lean
+//   authenticated(r, carried, approved, proofs, out)
+//                              locate Lean and check any plan approval
 //   kept(t, b, measured, out)  whether the files that other processes used
 //                              are still the ones that this one measured
 //   explained(w, x, from, out) problems of the generated modules, with the
@@ -55,14 +54,11 @@ pub struct Modules { pub definitions: Vec<u8>, pub goals: Vec<u8>, pub ids: List
 
 fn is(a: &[u8], b: &[u8]) -> bool { compare(&a,&b) == 0 }
 
-pub fn identity(t: &Toolchain, carried: &Object) -> Vec<u8> uses alloc { identity_of(&t,&t.kernel,&carried) }
-
-// The same as if `kernel` were the Lean of this run.
-pub fn identity_of(t: &Toolchain, kernel: &[u8], carried: &Object) -> Vec<u8> uses alloc {
+pub fn identity(t: &Toolchain, carried: &Object) -> Vec<u8> uses alloc {
     let library = pv_lean::library_digest(&carried);
     let mut d = cert_value::new();
     let n = cert_value::table(&mut d);
-    cert_value::put_text(&mut d,n,b"kernel",&kernel);
+    cert_value::put_text(&mut d,n,b"kernel",&t.kernel);
     cert_value::put_text(&mut d,n,b"proof_library",&library);
     cert_value::put_text(&mut d,n,b"support",&t.termination);
     cert_value::canonical(&d,n)
@@ -157,6 +153,29 @@ fn joined(list: &Diagnostics) -> Vec<u8> uses alloc {
     out
 }
 
+// The approval is a constraint on this stage's measurement. It never
+// replaces authentication. A release asks once for goals and again for
+// proofs. Only the second call starts a run that will check for drift.
+pub fn authenticated(r: &Reporter, carried: &Object, approved: &[u8], proofs: bool, out: &mut Diagnostics)
+        -> Toolchain uses alloc,env,fs,io,time {
+    let mut why = diag::diagnostics();
+    let mut t = ln_toolchain::locate(&carried,&mut why);
+    if approved.len() > 0 && !is(&t.measured,&approved) {
+        let words = fill(b"refused before the proof run: cannot authenticate the Lean kernel {} approved by --expect-plan",&approved,b"",b"");
+        diag::error(&mut out,b"K0007",diag::generated(),&words);
+        if t.good {
+            let actual = fill(b"the proof stage measured {}",&t.kernel,b"",b"");
+            diag::note(&mut out,&actual);
+        } else {
+            let reason = joined(&why);
+            diag::note(&mut out,&reason);
+        }
+        t.good = false;
+    } else if !t.good { ln_toolchain::lacking(&why,&mut out); }
+    else if proofs && approved.len() > 0 { cmd_report::status(&r,b"Saniwa",b"proof stage authenticated the approved Lean kernel"); }
+    t
+}
+
 // Why the kernel is not the approved one, or nothing. `run` is what the proof
 // run recorded and `now` a new measurement, empty if it failed for `why`.
 fn difference(run: &[u8], approved: &[u8], now: &[u8], why: &[u8]) -> Vec<u8> uses alloc {
@@ -181,9 +200,8 @@ fn compared(r: &Reporter, run: &[u8], approved: &[u8], now: &[u8], why: &Diagnos
     reason
 }
 
-// The gate and the run share one measurement, so a file that changed in
-// between shows only in a new one. It comes after the last use of Lean and
-// before anything is admitted or written.
+// Measure again after the last use of Lean and before anything is
+// admitted or written, even when the stage authenticated the same kernel.
 pub fn unchanged(r: &Reporter, t: &Toolchain, b: &Base, approved: &[u8], out: &mut Diagnostics) -> bool uses alloc,env,fs,io,time {
     if approved.len() == 0 { return true; }
     let mut why = diag::diagnostics();
@@ -197,14 +215,6 @@ pub fn unchanged(r: &Reporter, t: &Toolchain, b: &Base, approved: &[u8], out: &m
     let withdrawn = ln_base::revoke(&t,&b);
     discarded(&reason,withdrawn,&mut out);
     false
-}
-
-// The gate measured the approved kernel, and the first measurement of this
-// run found another installation. Lean has not started and does not start.
-// The gate belongs to the run, so the answer is that of `unchanged`.
-pub fn refused(r: &Reporter, measured: &[u8], why: &Diagnostics, approved: &[u8], withdrawn: i64, out: &mut Diagnostics) uses alloc,env,io {
-    let reason = compared(&r,&approved,&approved,&measured,&why);
-    discarded(&reason,withdrawn,&mut out);
 }
 
 fn discarded(reason: &[u8], withdrawn: i64, out: &mut Diagnostics) uses alloc,env {

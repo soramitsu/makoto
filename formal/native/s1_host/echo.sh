@@ -65,8 +65,7 @@ port_cache() (
     # object for it. The rest of this parent set is shared with that cache.
     cp "$job/names" "$job/base-names"
     echo MakotoPkg.Defs >>"$job/base-names"
-    roots=$(tr '\n' ' ' <"$job/base-names")
-    calls sources "$roots" "$job/known" "$here" >"$job/full"
+    calls sources-file "$job/base-names" "$job/known" "$here" >"$job/full"
     host without "$job/full" "$job/base-names" >"$job/sources"
     echo Makoto.Proof.Termination >"$job/pending"
     jobs=1
@@ -135,8 +134,7 @@ table_proofs() {
         host names "$job/proof" conclusions >"$job/targets"
         host names "$job/proof" imports >"$job/roots"
         calls theorems "$job/roots" "$job/generated" "$job/targets" >"$job/check.lean"
-        roots=$(tr '\n' ' ' <"$job/generated")
-        calls sources "$roots" "$job/known" "$here" >"$job/sources"
+        calls sources-file "$job/generated" "$job/known" "$here" >"$job/sources"
         extend_tree rows
     fi
     host value "$job/proof" probes >"$job/expected"

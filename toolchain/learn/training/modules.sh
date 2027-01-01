@@ -6,7 +6,7 @@
 learn_dir=$(CDPATH='' cd "$tmp" && pwd -P)/learn
 mkdir "$learn_dir"
 learn_alias() { # ORIGINAL NAME [OLD=NEW ...]
-    origin=toolchain/learn/$1.mkt
+    origin=toolchain/learn/$1
     alias_name=$2
     shift 2
     count=$#
@@ -14,8 +14,11 @@ learn_alias() { # ORIGINAL NAME [OLD=NEW ...]
         set -- "$@" -e "s/\\([^A-Za-z_0-9:]\\)${pair%=*}::/\\1${pair#*=}::/g"
     done
     shift "$count"
-    sed -e '' "$@" "$origin" > "$learn_dir/$alias_name.mkt"
-    echo "$origin" >> "$tmp/learn-origins"
+    for ext in .mkt .spec.mkt .proof.mkt; do
+        if [ "$ext" != .mkt ] && [ ! -f "$origin$ext" ]; then continue; fi
+        sed -e '' "$@" "$origin$ext" > "$learn_dir/$alias_name$ext"
+        echo "$origin$ext" >> "$tmp/learn-origins"
+    done
     modules="$modules $learn_dir/$alias_name"
 }
 

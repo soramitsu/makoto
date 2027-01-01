@@ -80,6 +80,7 @@ fn reviewed_item(file: &[u8], how: &[u8], name: &[u8], expected: &[u8]) -> Optio
         let signature = concat(&a,b" {")?;
         let s = braces(&text,&signature)?;
         let at = find(&text,&signature,0);
+        if at > s.next || s.next > text.len() { return None; }
         if !conforms(&text[at..s.next],&expected) { return None; }
         return Some(());
     }
@@ -87,9 +88,11 @@ fn reviewed_item(file: &[u8], how: &[u8], name: &[u8], expected: &[u8]) -> Optio
     let s = braces(&text,&signature)?;
     let at = find(&text,&signature,0);
     if equal(&how,b"starts") {
+        if s.start > s.end || s.end > text.len() { return None; }
         if !starts_with(&text[s.start..s.end],&expected) { return None; }
         return Some(());
     }
+    if at > s.next || s.next > text.len() { return None; }
     if !equal(&how,b"whole") || !conforms(&text[at..s.next],&expected) { return None; }
     Some(())
 }
@@ -101,10 +104,12 @@ fn reviewed() -> Option<()> uses alloc,env,fs,io {
     let mut p = find(&all,&mark,0);
     let mut count = 0usize;
     while p < all.len()
+        invariant count <= p
         decreases all.len()-p
     {
         let head = line(&all,p+1)?;
         let last = find(&all,&mark,head.end);
+        if all.len()-p < 4 || p+4 > head.end { return None; }
         let title = copy(&all[p+4..head.end])?;
         let a = word(&title,0)?;
         let b = word(&title,a.end)?;
@@ -134,6 +139,7 @@ fn words(text: &[u8], name: &[u8], out: &mut Vec<Vec<u8>>) -> Option<()> uses al
     let start = concat(&a,b": [u8; ")?;
     if !unique(&text,&start) { return None; }
     let open = find(&text,b"b\"",find(&text,&start,0));
+    if open >= text.len() || text.len()-open < 2 { return None; }
     let close = find(&text,b"\";",open+2);
     let mut from = open+2;
     if close >= text.len() || find(&text,b"\n",open) < close { return None; }
@@ -143,7 +149,7 @@ fn words(text: &[u8], name: &[u8], out: &mut Vec<Vec<u8>>) -> Option<()> uses al
             if c != 95 && (c < 97 || c > 122) { return None; }
             continue;
         }
-        if i == from { return None; }
+        if i <= from { return None; }
         let one = copy(&text[from..i])?;
         let room = vec_try_reserve(&mut out,1);
         if !room { return None; }
@@ -154,13 +160,15 @@ fn words(text: &[u8], name: &[u8], out: &mut Vec<Vec<u8>>) -> Option<()> uses al
     Some(())
 }
 
+fn upper(c: u8) -> u8 {
+    if 97 <= c && c <= 122 { c-32 } else { c }
+}
+
 fn uppercase(name: &[u8]) -> Option<Vec<u8>> uses alloc {
-    let mut out: Vec<u8> = vec_new();
-    let room = vec_try_reserve(&mut out,name.len());
-    if !room { return None; }
+    let mut out = copy(&name)?;
     for i in 0usize..name.len() {
-        let c = name[i];
-        vec_push(&mut out,if 97 <= c && c <= 122 { c-32 } else { c });
+        if i >= out.len() { return None; }
+        out[i] = upper(name[i]);
     }
     Some(out)
 }
@@ -177,11 +185,20 @@ fn put_name(out: &mut Writer, name: &[u8]) uses alloc {
     let mut start = true;
     for i in 0usize..name.len() {
         if name[i] == 95 { start = true; continue; }
-        let letter = if start { name[i]-32 } else { name[i] };
+        let letter = if start { upper(name[i]) } else { name[i] };
         let c = [letter];
         put(&mut out,&c);
         start = false;
     }
+}
+
+fn check_names(text: &[u8], names: &[Vec<u8>]) -> Option<()> uses alloc {
+    for i in 0usize..names.len() {
+        let name = uppercase(&names[i])?;
+        constant(&text,&name,i as u64)?;
+        for j in 0usize..i { if equal(&names[i],&names[j]) { return None; } }
+    }
+    Some(())
 }
 
 fn translations(text: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
@@ -189,11 +206,7 @@ fn translations(text: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
     words(&text,b"TRANSLATIONS",&mut out)?;
     constant(&text,b"FIRST",out.len() as u64)?;
     words(&text,b"MORE",&mut out)?;
-    for i in 0usize..out.len() {
-        let name = uppercase(&out[i])?;
-        constant(&text,&name,i as u64)?;
-        for j in 0usize..i { if equal(&out[i],&out[j]) { return None; } }
-    }
+    check_names(&text,&out)?;
     Some(out)
 }
 
@@ -214,13 +227,26 @@ fn put_names(out: &mut Writer, names: &[Vec<u8>]) uses alloc {
     put(&mut out,b"]");
 }
 
+fn put_composite(out: &mut Writer, names: &[Vec<u8>], token: &[u8]) -> Option<()> uses alloc {
+    for i in 0usize..names.len() {
+        let upper = uppercase(&names[i])?;
+        if !equal(&upper,&token) { continue; }
+        put(&mut out,b"\"");
+        put_name(&mut out,&names[i]);
+        put(&mut out,b"\"");
+        return Some(());
+    }
+    None
+}
+
 // The translations in `code == A || code == B ...`.
 fn composites(out: &mut Writer, names: &[Vec<u8>]) -> Option<()> uses alloc,env,fs {
     let text = source(b"nativeproof/np_cert.mkt")?;
     let s = braces(&text,b"fn is_composite(")?;
+    if s.start > s.end || s.end > text.len() { return None; }
     let list = copy(&text[s.start..s.end])?;
     let mut p = 0usize;
-    let mut count = 0usize;
+    let mut first = true;
     put(&mut out,b"[");
     while p < list.len()
         decreases list.len()-p
@@ -231,22 +257,14 @@ fn composites(out: &mut Writer, names: &[Vec<u8>]) -> Option<()> uses alloc,env,
         if !equal(&list[code.start..code.end],b"code") || !equal(&list[is.start..is.end],b"==") { return None; }
         let constant = render_two(b"@1@pub const @0@: u64 = ",&list[name.start..name.end],b"\n")?;
         if !unique(&text,&constant) { return None; }
-        let mut found = false;
-        for i in 0usize..names.len() {
-            let upper = uppercase(&names[i])?;
-            if !equal(&upper,&list[name.start..name.end]) { continue; }
-            if count > 0 { put(&mut out,b","); }
-            put(&mut out,b"\"");
-            put_name(&mut out,&names[i]);
-            put(&mut out,b"\"");
-            found = true;
-        }
-        if !found { return None; }
-        count += 1;
+        if !first { put(&mut out,b","); }
+        put_composite(&mut out,&names,&list[name.start..name.end])?;
+        first = false;
         match next(&list,name.end) {
             None => { break; },
             Some(or) => {
-                if !equal(&list[or.start..or.end],b"||") || or.end <= p { return None; }
+                if !equal(&list[or.start..or.end],b"||") { return None; }
+                if or.end <= p || or.end > list.len() { return None; }
                 p = or.end;
             },
         }
@@ -268,7 +286,9 @@ fn steps(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc,env,fs {
     for i in 0usize..names.len() {
         let row = line(&list,p)?;
         let name = word(&list[p..row.end],0)?;
-        if name.start != 0 || !equal(&list[p..p+name.end],&names[i]) || name.end+1 >= row.end-p { return None; }
+        if name.start != 0 || name.end >= row.end-p || row.end-p-name.end < 2 { return None; }
+        if i >= names.len() { return None; }
+        if !equal(&list[p..p+name.end],&names[i]) { return None; }
         let upper = if equal(&names[i],b"exists") { copy(b"EXISTS_VALUE")? } else { uppercase(&names[i])? };
         constant(&text,&upper,i as u64)?;
         if i > 0 { put(&mut kinds,b","); put(&mut order,b","); }
@@ -291,12 +311,29 @@ fn steps(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc,env,fs {
     Some(())
 }
 
+// The number after a unique declaration prefix, up to its semicolon.
+fn declared_number(text: &[u8], prefix: &[u8]) -> Option<u64> uses alloc {
+    if !unique(&text,&prefix) { return None; }
+    let at = find(&text,&prefix,0);
+    if at >= text.len() || prefix.len() > text.len()-at { return None; }
+    let from = at+prefix.len();
+    let end = find(&text,b";",from);
+    if from > end || end >= text.len() { return None; }
+    canonical_u64(&text[from..end])
+}
+
+fn has_code(codes: &[u64], code: u64) -> bool {
+    for k in 0usize..codes.len() { if codes[k] == code { return true; } }
+    false
+}
+
 // Every profile selects the preparation of its own name, and no other text
 // selects one. The code of version 3 has no preparation.
 fn profiles(out: &mut Writer) -> Option<()> uses alloc,env,fs {
     let list = load(3,b"profiles.txt")?;
     let text = source(b"nativeproof/np_prepare.mkt")?;
     let s = braces(&text,b"fn preparation(")?;
+    if s.start > s.end || s.end > text.len() { return None; }
     let table = copy(&text[s.start..s.end])?;
     let mut codes: Vec<u64> = vec_new();
     put(&mut out,b"[");
@@ -308,7 +345,7 @@ fn profiles(out: &mut Writer) -> Option<()> uses alloc,env,fs {
     {
         let r = line(&list,p)?;
         let name = word(&list[p..r.end],0)?;
-        if name.start != 0 || name.end+3 > r.end-p || r.next <= p { return None; }
+        if row >= 30 || name.start != 0 || name.end > r.end-p || r.end-p-name.end < 3 { return None; }
         let own = copy(&list[p..p+name.end])?;
         let value = copy(&list[p+name.end+1..r.end])?;
         if row == 0 && !equal(&own,b"PROFILE") { return None; }
@@ -319,38 +356,39 @@ fn profiles(out: &mut Writer) -> Option<()> uses alloc,env,fs {
             let code = if row == 1 { copy(b"ORDINARY")? } else { own };
             let choice = render_two(b"if np_cert::equal_bytes(&profile,b@0@) { return @1@; }\n",&value,&code)?;
             if !unique(&table,&choice) { return None; }
+            if q > table.len() || choice.len() > table.len()-q { return None; }
             q += choice.len();
             let start = render_two(b"const @0@: u64 = @1@",&code,b"")?;
-            if !unique(&text,&start) { return None; }
-            let from = find(&text,&start,0)+start.len();
-            let n = canonical_u64(&text[from..find(&text,b";",from)])?;
-            for k in 0usize..codes.len() { if codes[k] == n { return None; } }
+            let n = declared_number(&text,&start)?;
+            if has_code(&codes,n) { return None; }
             let room = vec_try_reserve(&mut codes,1);
             if !room { return None; }
             vec_push(&mut codes,n);
         }
+        if r.next <= p || r.next > list.len() { return None; }
         row += 1;
         p = r.next;
     }
     put(&mut out,b"]");
     // The rows, their indentation and the last line are the whole table.
     let rest = b"\n    UNKNOWN\n";
-    if row != 30 || table.len() != q+4*(row-1)+rest.len() { return None; }
+    if row != 30 { return None; }
+    let layout = 4*(row-1)+rest.len();
+    if table.len() < layout || q != table.len()-layout { return None; }
     if !equal(&table[table.len()-rest.len()+1..table.len()],&rest[1..rest.len()]) { return None; }
     constant(&text,b"UNKNOWN",99)?;
-    for k in 0usize..codes.len() { if codes[k] == 99 { return None; } }
+    if has_code(&codes,99) { return None; }
     Some(())
 }
 
 // The byte limit as a power of two.
 fn limit(text: &[u8]) -> Option<u64> uses alloc {
     let start = b"\npub const MAX_BYTES: usize = ";
-    if !unique(&text,&start) { return None; }
-    let from = find(&text,&start,0)+start.len();
-    let n = canonical_u64(&text[from..find(&text,b";",from)])?;
+    let n = declared_number(&text,&start)?;
     let mut power = 1u64;
     for e in 0u64..63u64 {
         if power == n { return Some(e); }
+        if power > u64::MAX/2 { return None; }
         power *= 2;
     }
     None
@@ -379,8 +417,10 @@ fn run(coverage: bool) -> Option<Vec<u8>> uses alloc,fs,env,io {
         put(&mut out,b"[");
         for i in 0usize..ordered.keys.len() {
             if i > 0 { put(&mut out,b","); }
+            if i >= ordered.keys.len() { return None; }
             let a = ordered.keys[i].start;
             let b = ordered.keys[i].end;
+            if a > b || b > ordered.names.len() { return None; }
             quoted(&mut out,&ordered.names[a..b]);
         }
         put(&mut out,b"],");

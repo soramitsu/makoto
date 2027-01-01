@@ -147,5 +147,48 @@ while read -r entry package arguments; do
     cmp -s "$tmp/want" "$tmp/out" || fail "$entry: the member validation differs"
 done < "$saved/cases.txt"
 
+# The published affine start on every pair of arguments, not only the rows of
+# its training. The loop above compares this module with what the learner
+# writes. Here the compiler builds it without contract checks, so a wrong
+# answer is counted. Three changed copies show what the count can find: a guess
+# of zero only costs time, and a guard that stops one early misses targets with
+# the learned guess and with that of zero.
+every=$tmp/every
+mkdir "$every"
+cat > "$every/main.mkt" <<'MAIN'
+fn main() uses io {
+    let mut met = 0u32;
+    for input in 0u32..256 {
+        for target in 0u32..256 {
+            let found = x::y_learned(input as u8, target as u8) as u32;
+            if input <= found + target { met = met + 1; }
+        }
+    }
+    print_uint(met as u64);
+    println();
+}
+MAIN
+weaker() { awk '/^pub fn y_learned\(/ { inside = 1 } /^}/ { inside = 0 } inside && /while objective/ { sub(/\(target as i16\)/, "(target as i16) + 1") } { print }' "$1"; }
+guess() { awk '/^}/ { skip = 0 } !skip { print } /^fn y_learned_seed\(/ { print "    0u8"; skip = 1 }' "$1"; }
+for copy in learned zero early both; do mkdir "$every/$copy"; done
+cp "$saved/affine/src/x.mkt" "$every/learned/x.mkt"
+guess "$every/learned/x.mkt" > "$every/zero/x.mkt"
+weaker "$every/learned/x.mkt" > "$every/early/x.mkt"
+weaker "$every/zero/x.mkt" > "$every/both/x.mkt"
+for copy in learned zero early both; do
+    if [ "$copy" != learned ] && cmp -s "$every/learned/x.mkt" "$every/$copy/x.mkt"; then fail "every pair: the copy $copy is not changed"; fi
+    sh "$root/toolchain/build-tool.sh" "$compiler" "$every/main.mkt" "$every/$copy/run" -- "$every/$copy/x" > "$every/$copy/log" 2>&1 &
+done
+wait
+for copy in learned zero early both; do
+    met=$("$every/$copy/run") || met=
+    case $copy:$met in
+        learned:65536|zero:65536) ;;
+        early:65536|both:65536) fail "every pair: a guard that stops early was not found in the copy $copy" ;;
+        early:[1-9]*|both:[1-9]*) ;;
+        *) fail "every pair: the copy $copy met ${met:-no} targets"; cat "$every/$copy/log" >&2 ;;
+    esac
+done
+
 [ "$failed" = 0 ] || exit 1
-echo "$loops loops, $affine affine predictors and $runs runs passed"
+echo "$loops loops, $affine affine predictors, $runs runs and all 65,536 pairs of arguments passed"

@@ -14,14 +14,14 @@ trap 'exit 1' HUP INT TERM
 
 tool=${PROGRAM:-$tmp/unit-test}
 if [ ! -x "$tool" ]; then
-    # The package tool with another main program and another dr_compat. The
-    # modules after dr_compat serve only the main program of the tool. The last
-    # command of build.sh builds the program.
+    # The test entry point uses cmd_update and its stand-in label, but
+    # dr_main needs the real compatibility command. Leave the shared Learn
+    # module setup and source inventory intact.
     script=$(awk '
-        sub(/ compat_decide compat$/, " compat_decide") { lines[++n] = $0; $0 = "add commands/stand_in dr_ compat"; found++; skip = 1; lines[++n] = $0 }
-        /^tmp=/ { skip = 0 }
-        !skip { lines[++n] = $0 }
-        END { if (found != 1 || !sub(/commands\/main\.mkt/, "commands/unit_test.mkt", lines[n])) exit 1
+        sub(/ compat_decide compat$/, " compat_decide") { replaced++ }
+        /^add driver dr_ main$/ { $0 = "add commands/stand_in dr_ compat"; entry++ }
+        { lines[++n] = $0 }
+        END { if (replaced != 1 || entry != 1 || !sub(/commands\/main\.mkt/, "commands/unit_test.mkt", lines[n])) exit 1
               for (i = 1; i <= n; i++) print lines[i] }' \
         toolchain/commands/build.sh) || fail "commands/build.sh has another form"
     sh -c "$script" "$root/toolchain/commands/build.sh" "$compiler" "$tool"

@@ -35,9 +35,14 @@ writing a package, then fits the terminal table with
 
 ## Run the benchmark
 
-Run from the repository root with a POSIX shell, Clang and `jq`.
-Use `kamotsu` and `makotoc` from the same [Makoto 0.2 installation](../../README.md#build-from-source).
-For a [local build](../../docs/learn.md#try-an-example), put its `bin` directory first on `PATH`.
+Run from the repository root with a POSIX shell, Clang and `jq`. Use a
+[local Makoto 0.2 build](../../docs/learn.md#try-an-example) or run
+[`sh toolchain/package.sh`](../../toolchain/package.sh) and unpack the host
+archive from `target/packages`. Put its `bin` directory first on `PATH` so
+`kamotsu` and `makotoc` come from the same installation.
+
+On Windows use Git Bash with Clang and LLD. The launcher selects the
+checkout's Windows compiler adapter for the timing program.
 
 ```sh
 tools=$(command -v kamotsu) && tools=${tools%/*}
@@ -90,10 +95,16 @@ argument. The destination must be new. The generator reads at most 1 MiB
 per source file and rejects larger files before creating the destination.
 
 ```sh
+exe=
+case $(uname -s) in
+    MINGW*|MSYS*|CYGWIN*)
+        exe=.exe
+        export MAKOTO_LEARN_WINDOWS_CC="$(cygpath -m "$PWD/toolchain/host/windows/cc")" ;;
+esac
 mkdir "$out/fixture"
 cp -R "$pkg/fixture/src" "$pkg/fixture/Kamotsu.toml" "$out/fixture/"
 "$tools/kamotsu" --package "$out/fixture" build
-"$out/fixture/target/debug/graph_fixture" "$out/teacher"
+"$out/fixture/target/debug/graph_fixture$exe" "$out/teacher"
 "$tools/kamotsu" --package "$out/teacher" learn \
     --item flow::incoming --as flow::amounts --architecture gnn \
     --hops 1 --hidden-width 1 --inputs "$out/teacher/inputs.json" \

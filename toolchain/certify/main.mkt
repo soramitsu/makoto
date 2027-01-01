@@ -129,8 +129,20 @@ fn policy(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
     true
 }
 
+// A package may be named through a link. Windows removes the final "/."
+// before opening a directory, so resolve the named root there. The scanner
+// still refuses links to files or directories inside the package.
+fn package_root(i: usize) -> Vec<u8> uses alloc, env, fs {
+    let root = word(i);
+    if host::windows() && cert_files::kind(&root) == cert_files::SYMLINK {
+        let path = match host::canonical(&root) { Ok(path) => path, Err(_) => { return root; }, };
+        return path;
+    }
+    root
+}
+
 fn package_policy(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
-    let root = word(r.first+1);
+    let root = package_root(r.first+1);
     let mut s = cert_sources::snapshot();
     if !cert_sources::scan(&root,&mut s,&mut r.list) { return false; }
     let mut m = cert_value::new();
@@ -305,7 +317,7 @@ fn digest(r: &Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs, io {
 }
 
 fn sources(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs {
-    let root = word(r.first+1);
+    let root = package_root(r.first+1);
     let mut s = cert_sources::snapshot();
     if !cert_sources::scan(&root,&mut s,&mut r.list) { return false; }
     for i in 0usize..cert_sources::count(&s) {
@@ -325,7 +337,7 @@ fn sources(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs {
 }
 
 fn inventory(r: &mut Report, out: &mut Vec<u8>) -> bool uses alloc, env, fs {
-    let root = word(r.first+1);
+    let root = package_root(r.first+1);
     let mut s = cert_sources::snapshot();
     if !cert_sources::scan(&root,&mut s,&mut r.list) { return false; }
     let mut d = cert_value::new();

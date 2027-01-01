@@ -65,6 +65,23 @@ fn drop_file(dir: &[u8], name: &[u8]) uses alloc, fs {
     that(os_unlink(&path,path.len()) == 0);
 }
 
+// The Windows host refuses link creation. Git's ln makes native links in
+// the same shell environment as the directory tests.
+fn link(target: &[u8], path: &[u8]) uses alloc,env,fs {
+    if !host::windows() {
+        that(host_calls::sys_symlink(&target,&path) == 0);
+        return;
+    }
+    that(host_calls::sys_symlink(&target,&path) == -95);
+    let mut command = host::command(b"ln");
+    host::inherit(&mut command);
+    host::arg(&mut command,b"-s");
+    host::arg(&mut command,&target);
+    host::arg(&mut command,&path);
+    that(host::pass(&command) == 0);
+    that(cert_files::kind(&path) == cert_files::SYMLINK);
+}
+
 #[test]
 fn write_read_round_trip_and_reference_check() uses alloc, env, fs, io {
     let b = sample();
@@ -112,7 +129,7 @@ fn a_directory_that_was_replaced_is_noticed() uses alloc, env, fs, io {
     that(cert_files::unchanged(b"moved.evidence",&l));
     // Neither does a link lead to the listed one.
     cleared(b"held.evidence");
-    that(host_calls::sys_symlink(b"moved.evidence",b"held.evidence") == 0);
+    link(b"moved.evidence",b"held.evidence");
     that(!cert_files::unchanged(b"held.evidence",&l));
     cleared(b"held.evidence");
 }
@@ -169,7 +186,13 @@ fn rejects_anything_else() uses alloc, env, fs, io {
     put(&d,b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",b"x");
     refused(&d,&cert_codes::BUNDLE_UNEXPECTED);
     written(&b,&d);
-    put(&d,b"sha256:0000000000000000000000000000000000000000000000000000000000000000",b"x");
+    let prefixed = b"sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    if host::windows() {
+        // A colon names an alternate data stream and the host refuses it.
+        let path = cert_files::join(&d,&prefixed);
+        that(host::write_new(&path,b"x",0o666) == -22);
+        put(&d,b"sha256-0000000000000000000000000000000000000000000000000000000000000000",b"x");
+    } else { put(&d,&prefixed,b"x"); }
     refused(&d,&cert_codes::BUNDLE_UNEXPECTED);
     written(&b,&d);
     that(cert_files::create_directory(b"x.evidence/0000000000000000000000000000000000000000000000000000000000000000") == 0);
@@ -181,14 +204,14 @@ fn links_are_refused() uses alloc, env, fs, io {
     let b = sample();
     written(&b,b"y.evidence");
     cleared(b"link.evidence");
-    that(host_calls::sys_symlink(b"y.evidence",b"link.evidence") == 0);
+    link(b"y.evidence",b"link.evidence");
     refused(b"link.evidence",&cert_codes::BUNDLE_NOT_DIR);
     cleared(b"elsewhere");
     that(host::write_new(b"elsewhere",b"x",0o666) == 0);
     let digest = cert_digest::of(b"evidence",b"x");
     let name = hex(&digest);
     let path = cert_files::join(b"y.evidence",&name);
-    that(host_calls::sys_symlink(b"../elsewhere",&path) == 0);
+    link(b"../elsewhere",&path);
     refused(b"y.evidence",&cert_codes::BUNDLE_UNEXPECTED);
 }
 

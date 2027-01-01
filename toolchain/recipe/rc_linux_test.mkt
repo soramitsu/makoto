@@ -199,6 +199,13 @@ fn recipe(d: &mut Doc, target: usize, more: &[u8]) -> usize uses alloc,env {
     r
 }
 
+fn plain_line(target: usize) -> Vec<u8> uses alloc {
+    let mut out = staged(target);
+    if target == LINUX_ARM64 { put(&mut out,b" -mno-outline-atomics"); }
+    put(&mut out,b" -MD -MF compile.d -MT program.o -c program.c -o program.o");
+    out
+}
+
 // The record of a recipe without a runtime, with its names in order.
 fn plain_record(d: &Doc, r: usize, target: usize) -> Vec<u8> uses alloc,env {
     let own = loader(target);
@@ -206,8 +213,7 @@ fn plain_record(d: &Doc, r: usize, target: usize) -> Vec<u8> uses alloc,env {
     let library = at(b"usr/lib/libx.so");
     let both = fill(b"{} {}",&start,&library,b"");
     let loads = array(&both);
-    let mut compile = staged(target);
-    put(&mut compile,b" -MD -MF compile.d -MT program.o -c program.c -o program.o");
+    let compile = plain_line(target);
     let compiled = array(&compile);
     let inspector = member(&d,r,b"inspector");
     let mut out = fill(b"{\"compile\":{},\"compiler_libraries\":{},\"elf_inspector\":\"{}\",",&compiled,&loads,&inspector);
@@ -476,8 +482,7 @@ fn a_header_is_staged_under_a_plain_name_and_checked_again() uses alloc,env,fs {
 fn commands_name_only_staged_files() uses alloc {
     for k in 0usize..2 {
         let target = if k == 0 { LINUX_ARM64 } else { LINUX_X86_64 };
-        let mut plain = staged(target);
-        put(&mut plain,b" -MD -MF compile.d -MT program.o -c program.c -o program.o");
+        let plain = plain_line(target);
         let compile = rc_linux::program_words(target,false);
         assert is(&compile,&plain);
         let services = rc_linux::program_words(target,true);
@@ -995,8 +1000,7 @@ fn a_program_takes_two_commands() uses alloc,env,fs,time {
         let bytes = rc_stand_in_test::load(&name);
         assert is(&made.path,&path) && is(&made.digest,&want) && is(&made.generated_c,&unit) && made.size == image.len() && is(&bytes,&image);
         assert rc_stand_in_test::entries(b"out") == 1;
-        let mut compile = staged(target);
-        put(&mut compile,b" -MD -MF compile.d -MT program.o -c program.c -o program.o");
+        let compile = plain_line(target);
         let link = linking(target,b"",b"");
         let own = root();
         // The loader takes its own argument and the name of the tool.

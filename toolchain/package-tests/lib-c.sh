@@ -9,7 +9,8 @@
 # A driver calls the function NAME of the program as fn_NAME.
 # shellcheck shell=sh
 # shellcheck disable=SC2154
-command -v cc > /dev/null || skip 'there is no C compiler'
+text_cc=${TEXT_CC:-cc}
+command -v "$text_cc" > /dev/null || skip "there is no C compiler $text_cc"
 strict='-std=c11 -Wall -Wextra -Werror'
 checks='-fsanitize=address,undefined -fno-sanitize-recover=all'
 
@@ -92,7 +93,7 @@ link() { # NAME checked|release DRIVER [WORD=TEXT ...] [-- FLAG ...]
     } > "$unit.$form.unit.c"
     # The two variables hold flags.
     # shellcheck disable=SC2086
-    cc ${flags:-$strict -O2 $checks} "$@" "$unit.$form.unit.c" -o "$unit.$form" > "$log/cc" 2>&1 || {
+    "$text_cc" ${flags:-$strict -O2 $checks} "$@" "$unit.$form.unit.c" -o "$unit.$form" > "$log/cc" 2>&1 || {
         cat "$log/cc" >&2
         echo "$0: the C compiler refuses $unit.$form with $driver.c" >&2
         exit 1
@@ -103,7 +104,7 @@ alone() { # NAME checked|release [FLAG ...]
     unit=$1 form=$2
     shift 2
     # shellcheck disable=SC2086
-    cc ${flags:-$strict -O2 $checks} "$@" "$unit.$form.c" -o "$unit.$form" > "$log/cc" 2>&1 || {
+    "$text_cc" ${flags:-$strict -O2 $checks} "$@" "$unit.$form.c" -o "$unit.$form" > "$log/cc" 2>&1 || {
         cat "$log/cc" >&2
         echo "$0: the C compiler refuses $unit.$form" >&2
         exit 1

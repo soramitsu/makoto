@@ -26,6 +26,7 @@ trap 'exit 1' HUP INT TERM
 bin=${KEEP:-$tmp/bin}
 mkdir -p "$bin"
 fail() { echo "nativeproof: $*" >&2; exit 1; }
+sha256_of() { if command -v sha256sum >/dev/null; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -d ' ' -f 1; }
 
 core="toolchain/core/wire toolchain/core/declarations toolchain/core/execution toolchain/core/specs toolchain/image/image toolchain/image/core_ids toolchain/image/core_types toolchain/validate/val_print toolchain/base/diag"
 interpreter="big body builtin cases code contract eval exec heap model normal run sched state types world"
@@ -48,8 +49,8 @@ part_kernel() {
     pin=db6860d9d492a2278cf94b849b62ee0dbff425b088c700edca29baa2206c5001
     grep -q "b\"$pin\"" "$here/np_audited.mkt" || fail "the audited digest is not the reviewed one"
     { printf 'makoto.core.v1\000'; tr -d '\n' < "$audited"; } > "$tmp/tagged"
-    [ "$(shasum -a 256 "$tmp/tagged" | cut -d ' ' -f 1)" = "$pin" ] || fail "the stored checker is not the audited one"
-    [ "$(shasum -a 256 "$root/crates/kamotsu/src/native_proof/kernel.mkt" | cut -d ' ' -f 1)" = 063479f6ed21a4b1d1bc26abc75fd5c479bb9b1904d32aedf7c46a5ab95d937a ] || fail "the source of the arithmetic checker changed"
+    [ "$(sha256_of "$tmp/tagged")" = "$pin" ] || fail "the stored checker is not the audited one"
+    [ "$(sha256_of "$root/crates/kamotsu/src/native_proof/kernel.mkt")" = 063479f6ed21a4b1d1bc26abc75fd5c479bb9b1904d32aedf7c46a5ab95d937a ] || fail "the source of the arithmetic checker changed"
     echo "nativeproof: the stored arithmetic checker has the audited digest"
 }
 
@@ -484,6 +485,59 @@ END
 
 src=$here/programs
 front_end() { [ -x "$bin/makotoc" ] || KEEP="$bin" sh "$root/toolchain/front/check.sh" "$compiler" makotoc; }
+
+# In addition to their original witnesses, two programs have witnesses
+# from the archived S0 of package-tests/check.sh with a different build.
+# Search uses the latter. Replay checks both sets and the empty rows.
+witness_file() {
+    case $1 in
+        goals_proof|goals_proof1) echo "$src/$1.s0.txt" ;;
+        *) echo "$src/$1.txt" ;;
+    esac
+}
+
+# Check each archived verdict, including the IDs of open obligations.
+verdicts() {
+    status=0
+    "$bin/native-proof" --rules="$rules" --list "$audited" "$1" "$tmp/core" > "$tmp/out" 2> "$tmp/err" || status=$?
+    set -- $open
+    if { [ "$status" -ne 0 ] && [ "$#" -eq 0 ]; } ||
+        { [ "$status" -eq 0 ] && [ "$#" -ne 0 ]; } ||
+        [ "$(grep -c '^accepted ' "$tmp/out" || :)" != "$((count-$#))" ] ||
+        [ "$(grep -c '^refused  ' "$tmp/out" || :)" != "$#" ]; then
+        cat "$tmp/out" "$tmp/err" >&2
+        fail "$name: expected $((count-$#)) of $count accepted (status $status)"
+    fi
+    for id do
+        # The space-separated inventory spells spaces in trait IDs as +.
+        case $id in *+*) id=$(printf %s "$id" | tr '+' ' ') ;; esac
+        grep -qF "refused  $id: " "$tmp/out" || fail "$name: expected refusal of $id"
+    done
+}
+
+# A coverage report can prove individual goals of an unadmitted definition.
+# The checker must still refuse the whole program, even before reading rows.
+unadmitted() {
+    why='unsupported recursive measure'
+    if "$bin/native-proof" --rules="$rules" --list "$audited" "$reference" "$tmp/core" > "$tmp/out" 2> "$tmp/err"; then
+        fail "$name: admitted $1"
+    fi
+    printf 'native-proof: cannot admit the recursive specification definition `%s`: %s\n' "$1" "$why" > "$tmp/want"
+    cmp "$tmp/want" "$tmp/out" || { cat "$tmp/out" "$tmp/err" >&2; fail "$name: wrong refusal"; }
+    [ -x "$bin/proof-stage" ] || sh "$root/toolchain/prove/build.sh" "$compiler" "$bin/proof-stage"
+    head -n 1 "$reference" > "$tmp/build"
+    report=$tmp/$name.coverage
+    "$bin/proof-stage" --coverage --rules="$rules" "--output=$report" "$audited" "$tmp/build" "$tmp/core"
+    printf '%s: %s\n' "$1" "$why" | cmp - "$report/unadmitted" || fail "$name: missing admission error"
+    # Each of the four cases has one open ID. Check every ID, digest and
+    # status in the order pinned by goals.txt, including the proved goals.
+    awk -v id="$2" '{ print $1, $2, ($1 == id ? "open" : "proved"); seen += ($1 == id) }
+        END { exit seen != 1 }' "$tmp/goals" > "$tmp/want" || fail "$name: missing open obligation $2"
+    awk '{ gsub(/},{/, "}\n{"); print }' "$report/report.json" |
+        sed -n 's/.*"goal":"\([^"]*\)","id":"\([^"]*\)".*"status":"\([^"]*\)".*/\2 \1 \3/p' > "$tmp/actual"
+    diff "$tmp/want" "$tmp/actual" || fail "$name: coverage differs"
+}
+
 # package_core: the Core in $tmp/core of the program $name with the rule set $rules, made from
 # the source $base and its changed lines.
 package_core() {
@@ -523,35 +577,44 @@ package_core() {
 # specification if there is one. Most of them have a false statement. goals.txt has for
 # each program the rule set, the number of obligations, the digest of the lines
 # "ID GOAL-DIGEST" of the reference, and the obligations that the reference leaves open.
+# An admission:NAME prefix identifies a recursive definition that prevents
+# whole-program replay. The ID after it is the goal left open by coverage.
 #
-# With "admission:NAME" in place of those obligations, the reference admits no goal of the
-# program, because it does not admit the recursive definition NAME.
-#
-# The goals of every program have to be those of the reference. All of the evidence of
-# NAME is accepted. Evidence of NAME with the bindings of NAME.vK has to be refused for each
-# obligation that the reference leaves open.
+# The goals of every program have to be those of the reference. Check the
+# archived verdicts and the whole-program admission refusals separately.
+# With the bindings of NAME.vK, the checker must reject NAME's evidence for
+# each obligation that the reference leaves open.
 part_changed() {
     set -f
     front_end
-    true=0 false=0 altered=0 withheld=0
+    true=0 false=0 altered=0 denied=0
     other="does not match the regenerated profile, base or obligation"
     while read -r name rules count list open; do
         base=${name%.v*}
         package_core
-        "$bin/native-proof" --rules="$rules" --expected "$audited" "$src/$base.txt" "$tmp/core" > "$tmp/bindings" || fail "$name has no goals"
+        reference=$(witness_file "$base")
+        "$bin/native-proof" --rules="$rules" --expected "$audited" "$reference" "$tmp/core" > "$tmp/bindings" || fail "$name has no goals"
         sed 's/.*"goal":"\([^"]*\)","id":"\([^"]*\)".*/\2 \1/' "$tmp/bindings" > "$tmp/goals"
-        [ "$(grep -c . "$tmp/goals" || :)" = "$count" ] && [ "$(shasum -a 256 "$tmp/goals" | cut -d ' ' -f 1)" = "$list" ] || fail "$name: the goals differ"
-        case "$open" in admission:*)
-            if "$bin/native-proof" --rules="$rules" --list "$audited" "$src/$name.txt" "$tmp/core" > "$tmp/out" 2>&1; then fail "$name: a program with ${open#admission:} is accepted"; fi
-            grep -qF "cannot admit the recursive specification definition \`${open#admission:}\`: unsupported recursive measure" "$tmp/out" && ! grep -q '^accepted ' "$tmp/out" || { cat "$tmp/out" >&2; fail "$name: another reason"; }
-            withheld=$((withheld+1))
-            continue ;;
-        esac
+        [ "$(grep -c . "$tmp/goals" || :)" = "$count" ] && [ "$(sha256_of "$tmp/goals")" = "$list" ] || fail "$name: the goals differ"
         if [ "$name" = "$base" ]; then
+            case $open in
+                admission:*)
+                    set -- $open
+                    [ "$#" = 2 ] || fail "$name: expected a definition and one open obligation"
+                    unadmitted "${1#admission:}" "$2"
+                    denied=$((denied+1))
+                    continue ;;
+            esac
+            if [ "$reference" != "$src/$name.txt" ]; then
+                verdicts "$src/$name.txt"
+                sed '2,$s/.*//' "$src/$name.txt" > "$tmp/empty"
+                if "$bin/native-proof" --rules="$rules" --list "$audited" "$tmp/empty" "$tmp/core" > "$tmp/out" 2> "$tmp/err"; then
+                    fail "$name: accepted empty evidence"
+                fi
+                [ "$(grep -c '^refused  ' "$tmp/out" || :)" = "$count" ] || fail "$name: missing refusals for empty evidence"
+            fi
+            verdicts "$reference"
             true=$((true+1))
-            set -- $open
-            "$bin/native-proof" --rules="$rules" --list "$audited" "$src/$name.txt" "$tmp/core" > "$tmp/out" 2> "$tmp/err" || [ "$#" -gt 0 ] || { grep '^refused' "$tmp/out" >&2 || cat "$tmp/err" >&2; fail "$name is refused"; }
-            [ "$(grep -c '^accepted ' "$tmp/out" || :)" = "$((count-$#))" ] || { grep '^refused' "$tmp/out" >&2 || cat "$tmp/err" >&2; fail "$name: evidence of the reference is refused"; }
             changed_evidence
             continue
         fi
@@ -561,7 +624,7 @@ part_changed() {
             function put(s, key, value) { match(s, "\"" key "\":\"[^\"]*\""); return substr(s, 1, RSTART-1) value substr(s, RSTART+RLENGTH) }
             FILENAME == ARGV[1] { if (FNR == 1) print; else if ($0 != "") { own[part($0, "id")] = $0; if (any == "" || (/"prepared":true/ && any !~ /"prepared":true/)) any = $0 } next }
             { s = part($0, "id") in own ? own[part($0, "id")] : any
-              print put(put(put(s, "base", part($0, "base")), "goal", part($0, "goal")), "id", part($0, "id")) }' "$src/$base.txt" "$tmp/bindings" > "$tmp/evidence"
+              print put(put(put(s, "base", part($0, "base")), "goal", part($0, "goal")), "id", part($0, "id")) }' "$reference" "$tmp/bindings" > "$tmp/evidence"
         "$bin/native-proof" --rules="$rules" --list "$audited" "$tmp/evidence" "$tmp/core" > "$tmp/out" 2>/dev/null || :
         for id in $open; do
             grep -F "refused  $id: " "$tmp/out" > "$tmp/line" || { cat "$tmp/out" >&2; fail "$name: false evidence for $id is accepted"; }
@@ -570,24 +633,25 @@ part_changed() {
         done
     done < "$src/goals.txt"
     set +f
-    echo "nativeproof: $true programs are accepted, $withheld have a definition that is not admitted, and $false obligations of changed programs and $altered changed proofs are refused"
+    [ "$denied" = 4 ] || fail "$denied unadmitted programs"
+    echo "nativeproof: $true programs replayed, $denied unadmitted, $false obligations of changed programs and $altered changed proofs refused"
 }
 
-# Prepared evidence of $src/$name.txt with another profile, without its mark, with a branch
+# Prepared evidence of the reference with another profile, without its mark, with a branch
 # more and with weights of zero.
 changed_evidence() {
-    want=$(grep -c '"prepared":true' "$src/$name.txt" || :)
+    want=$(grep -c '"prepared":true' "$reference" || :)
     [ "$want" -gt 0 ] || return 0
     for change in 's/makoto-linear\/4-[a-z0-9-]*\/1/makoto-linear\/4-fold-step\/1/; s/"profile":"makoto-linear\/4"/"profile":"makoto-linear\/4-fold-step\/1"/' \
         's/"prepared":true,//' 's/"weights":\[/&[1],/' ': a
 s/\(\[[0,]*\)[1-9][0-9]*\([],]\)/\10\2/; t a'; do
         case "$name $change" in fold\ *fold-step*) continue ;; esac
         sed "/\"prepared\":true/ { $change
-}" "$src/$name.txt" > "$tmp/evidence"
+}" "$reference" > "$tmp/evidence"
         "$bin/native-proof" --rules="$rules" --list "$audited" "$tmp/evidence" "$tmp/core" > "$tmp/out" 2>/dev/null || :
-        grep -n '"prepared":true' "$src/$name.txt" | sed 's/:.*"id":"\([^"]*\)".*/ \1/' > "$tmp/prepared"
+        grep -n '"prepared":true' "$reference" | sed 's/:.*"id":"\([^"]*\)".*/ \1/' > "$tmp/prepared"
         while read -r line id; do
-            sed -n "${line}p" "$src/$name.txt" > "$tmp/one"
+            sed -n "${line}p" "$reference" > "$tmp/one"
             sed -n "${line}p" "$tmp/evidence" | cmp -s - "$tmp/one" && continue
             grep -qF "refused  $id: " "$tmp/out" || { cat "$tmp/out" >&2; fail "$name: changed evidence for $id is accepted: $change"; }
             altered=$((altered+1))
@@ -606,7 +670,7 @@ part_search() {
         base=$name
         case "$name" in
             evidence/*) core_of "${name#evidence/}"; evidence=$here/$name.txt ;;
-            *) package_core; own=$tmp/core evidence=$src/$name.txt ;;
+            *) package_core; own=$tmp/core evidence=$(witness_file "$name") ;;
         esac
         "$bin/native-search" --rules="$rules" --id="$id" "$audited" "$evidence" "$own" > "$tmp/out" 2> "$tmp/err" || { cat "$tmp/out" "$tmp/err" >&2; fail "search: $name: $id stays open"; }
         grep -F "\"id\":\"$id\"" "$evidence" > "$tmp/one" || fail "search: $name has no evidence for $id"

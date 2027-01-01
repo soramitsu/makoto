@@ -58,9 +58,16 @@ json --package program build --release --unreviewed --explain-performance
 must test "$status" = 0
 report
 says 'mode "release"'
-# The sizes of frames are those of the C compiler of this host.
-must grep -qE '^\.compiler\.frames\[0\]' report
-must grep -qE '^\.compiler\.inlined_into\.(main::first|"main::first"|\["main::first"\])' report
+# Only the Apple Clang recipe supplies stack usage and inlining records.
+if [ "$(uname -sm)" = 'Darwin arm64' ]; then
+    must grep -qE '^\.compiler\.frames\[0\]' report
+    must grep -qE '^\.compiler\.inlined_into\.(main::first|"main::first"|\["main::first"\])' report
+else
+    says 'compiler null'
+    says 'compiler_status "This target has no native reporting support. Showing Core sites only."'
+    must test -n "$(number_of main::first)"
+    must test -n "$(number_of main::main)"
+fi
 out=$(released program)
 must cmp "$out/pond.ofuda" certificate
 must cmp "$out/pond" artifact

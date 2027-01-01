@@ -65,23 +65,26 @@ reject '/^type Words/d'
 reject 's/let pair: Words/let pair: Missing/'
 echo 'Record imports, duplicate spellings in separate modules, alias resolution and 12 refusals passed.'
 
-# Place a record, an import, an alias and a referenced constant beyond
-# the first 16384 catalog cells, as in the S1 production observer.
-awk '
-    /^#file second$/ {
-        for (i = 0; i < 8192; i++) printf "const K%u: u32 = %uu32;\n", i, i
-    }
-    /let pair: Words/ { sub(/37u32/, "NEEDLE") }
-    { print }
-    /^#file third$/ { print "const NEEDLE: u32 = 37u32;" }
-' "$work/main.mkt" > "$work/large.mkt"
-mv "$work/large.mkt" "$work/main.mkt"
-for tool in "$seed" "$checked"; do
-    build "$tool" "$work/main.mkt"
-    "$work/test"
+# The S1 observer uses more than 16384 catalog cells and the complete
+# package tool uses more than 40960. Resolve the same late declarations
+# in each case, including a referenced constant in another file.
+cp "$work/main.mkt" "$work/small.mkt"
+for padding in 8192 16384 20480; do
+    awk -v padding="$padding" '
+        /^#file second$/ {
+            for (i = 0; i < padding; i++) printf "const K%u: u32 = %uu32;\n", i, i
+        }
+        /let pair: Words/ { sub(/37u32/, "NEEDLE") }
+        { print }
+        /^#file third$/ { print "const NEEDLE: u32 = 37u32;" }
+    ' "$work/small.mkt" > "$work/main.mkt"
+    for tool in "$seed" "$checked"; do
+        build "$tool" "$work/main.mkt"
+        "$work/test"
+    done
+    reject 's/pub code: u32/code: u32/'
+    reject '/^#file third/,/^type Words/s/use second::Row;/use first::Row;/'
+    reject 's/type Words = \[u32/type Words = [u64/'
+    reject 's/^const NEEDLE:/const DIFFERENT:/'
+    echo "Record lookup past $((2 * padding)) cells and four changed declarations checked."
 done
-reject 's/pub code: u32/code: u32/'
-reject '/^#file third/,/^type Words/s/use second::Row;/use first::Row;/'
-reject 's/type Words = \[u32/type Words = [u64/'
-reject 's/^const NEEDLE:/const DIFFERENT:/'
-echo 'Record lookup past 16384 cells and four changed declarations checked.'

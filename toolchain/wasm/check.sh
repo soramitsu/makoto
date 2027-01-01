@@ -28,8 +28,23 @@ same() { cmp -s "$1" "$2" || fail "$3"; }
 
 "$programs/makoto-wasm-cases" "$here/cases.txt" || fail "a case differs"
 
+missing='No such file or directory (os error 2)'
+case $(uname -s) in
+    MINGW*|MSYS*|CYGWIN*)
+        export MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict"
+        missing='The system cannot find the file specified. (os error 2)' ;;
+esac
+# The Windows host cannot make symbolic links. Prepare real links alongside
+# their destinations so the tests can swap them in while holding the handles.
 mkdir "$tmp/test"
-(cd "$tmp/test" && "$programs/makoto-wasm-test") || fail "a test of makoto-wasm failed"
+(
+    cd "$tmp/test"
+    mkdir -p decoy aside/stage half/src
+    ln -s decoy link-opened
+    ln -s ../aside half/link-src
+    ln -s ../../aside/stage half/src/link-stage
+    "$programs/makoto-wasm-test" || fail "a test of makoto-wasm failed"
+)
 # The tests renamed directories that were already open and put a link or
 # another directory in their place. Only the open ones may have changed.
 holds() { [ "$(cat "$tmp/test/$1")" = "$2" ] || fail "a moved directory: $1 is not $2"; }
@@ -91,7 +106,7 @@ package "$p" "$fixture" input.txt "$input_pin" '"src/out.mkt"'
 printf '%s\n' "$source_text" > "$tmp/source"
 says "$input_pin" generate "$p" --inputs-digest
 [ ! -e "$p/src" ] || fail "--inputs-digest wrote"
-refuses 'cannot read src/out.mkt: No such file or directory' generate "$p" --check
+refuses "cannot read src/out.mkt: $missing" generate "$p" --check
 [ ! -e "$p/src" ] || fail "--check wrote"
 says 'reproduced 1 generated sources, updated 1' generate "$p"
 same "$p/src/out.mkt" "$tmp/source" "the output is not the input"
@@ -116,7 +131,7 @@ echo changed > "$p/tools/copy.wasm"
 refuses "generator tool SHA-256 mismatch for tools/copy.wasm: expected $(sum "$fixture"), found $(sum "$p/tools/copy.wasm")" generate "$p"
 same "$p/src/out.mkt" "$tmp/source" "a refused generator wrote"
 rm "$p/tools/copy.wasm"
-refuses 'cannot read tools/copy.wasm: No such file or directory' generate "$p"
+refuses "cannot read tools/copy.wasm: $missing" generate "$p"
 
 # Undeclared names, even of files that exist
 p=$tmp/read
@@ -179,7 +194,7 @@ package "$tmp/whole" "$fixture" input.txt "$input_pin" '"src/out.mkt"'
 ln -s "$tmp/whole" "$tmp/linked"
 says 'reproduced 1 generated sources, updated 1' generate "$tmp/linked"
 same "$tmp/whole/src/out.mkt" "$tmp/source" "the output is not the input"
-refuses 'No such file or directory' generate "$tmp/nothing"
+refuses "$missing" generate "$tmp/nothing"
 
 # A directory in the place of an output is found before anything changes.
 p=$tmp/directory

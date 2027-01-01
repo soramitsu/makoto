@@ -21,7 +21,8 @@ whole() { # NAME
     cd "$1"
     json build --release --unreviewed
     brief
-    json verify --unreviewed --policy Kotowari.toml "target/release/$1.ofuda" "target/release/$1"
+    release_files "$1"
+    json verify --unreviewed --policy Kotowari.toml "$release_certificate" "$release_artifact"
     brief
     cd ..
 }

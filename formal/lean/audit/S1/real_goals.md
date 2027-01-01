@@ -6151,8 +6151,98 @@ give the result of each total body on both cursors at sufficient
 budgets. The result satisfies the decoded postcondition.
 A separate [safety rule](HostTypedMixedRuns.lean) covers resource
 refusal and smaller budgets outside the discovered task list.
-The one possible service handoff is a potentially diverging
-entry. Its guarantee still uses the reference service drivers.
+The only possible handoff is at a service entry that may diverge.
+
+**Replacing a Windows service driver**
+
+[The handoff proof](HostTypedMixedSuffix.lean) starts with an admissible
+request that satisfies the decoded preconditions. It uses the dispatcher
+on the original Core bytes to recover the initial task pool. Ordinary
+success and a resource refusal cannot account for this transfer.
+
+[The replacement rule](HostTypedMixedPolicy.lean) keeps the reference
+depth and step thresholds for total bodies. When the service has no
+postconditions, its remaining obligation is precise. No reachable pool
+may fault, and each running pool must have a next step. These conditions
+are necessary and sufficient for the checked Windows pair. They do not
+imply that a particular thread eventually runs.
+
+[The restriction proof](HostTypedMixedRestriction.lean) lets a driver
+narrow the choices at a reached reference pool. Each new move must be a
+reference move, and at least one move must remain whenever the reference
+can step. Checking inclusion alone would allow a driver to deadlock.
+Agreement on active task actions and the atomic wrapping operation
+suffices, even when the drivers differ on unreachable states.
+
+[The paired theorem](HostTypedMixedReplacement.lean) derives the service
+slot and its empty postcondition list from the checked program. It applies
+to every observation, allocation oracle and initial cursor. A driver that
+faults on demand fails whenever an admissible request reaches a handoff.
+The theorem leaves correspondence between a native Windows scheduler
+and these transitions open.
+
+[Terminal selection](HostTypedMixedMaximal.lean) gives an equivalent
+condition on the actual service handoffs. Each accepted finite prefix
+has a return or a coherent infinite continuation. The release theorem
+allows a different funded policy for each request. It preserves the
+typed main result for the same entry on both targets.
+
+**Ownership at worker shutdown**
+
+[The Windows model](WindowsWorkerSlot.lean) distinguishes reservation
+from collection. If the worker finishes while the joiner waits, the
+cooperative protocol can already record a return. The native model
+keeps the exact recipient and value until collection. No second join
+or detach is admitted in the meantime. With detach, whichever party
+arrives last takes responsibility for disposal.
+
+[The history theorem](WindowsWorkerHistory.lean) accounts separately
+for delivery to the joiner and removal of the value. The
+[registry projection](WindowsWorkerTable.lean) permits arbitrary
+interleaving with other workers, even when a failed thread launch
+consumes an identity. Each successfully launched worker has one finish
+and one consumption of the handle at removal. This uses atomic changes to the
+registry and the source ownership discipline.
+[Lookup and removal](WindowsWorkerLinks.lean) use the first matching
+link. [The registry theorem](WindowsWorkerRegistry.lean) derives fresh
+identities from the initial list, covers insertion followed by rollback
+and excludes self-join. Execution of the pointer operations, waits
+and callbacks is a separate obligation.
+
+[While waiting](WindowsWorkerWait.lean), the reserved worker
+can finish at most once. From then on, only collection by the
+original joiner can change its row. A trace from the root establishes
+both the worker ID bound and its distinction from the joiner.
+[At a checked worker return](WindowsWorkerDelivery.lean), a mapping
+of the two IDs and a corresponding reservation suffice to publish
+the returned value. At each buffered cut, any list trace postponing
+collection preserves the result. At the first selection, a matching
+copy step removes the row and it stays absent throughout every suffix.
+This constructs a possible list execution. An actual OS wait can
+take longer than the cooperative run.
+
+[The name assignment](WindowsWorkerNames.lean) folds over a trace
+starting at the root. Each successful start advances the cooperative
+counter. Rolling back thread creation shifts only the names of
+unissued handles. The assignment stays strictly increasing, fixes
+the root and never reuses a rollback gap. [The launch rule](WindowsWorkerLaunch.lean)
+relates this assignment to the handle actually reported by
+`Network.spawn`. Allocation failure leaves both counters unchanged.
+
+[The join rule](WindowsWorkerJoin.lean) reads the matching cooperative
+worker. It accounts for an immediate return or a pending join, and
+for both orders of completion and detach. [The paired example](WindowsWorkerPair.lean)
+matches a cooperative retry to the Windows list even when IDs
+differ. [The combined check](WindowsWorkerMatched.lean) derives the
+earlier pool's ID bounds from the checked Core prefix. Given matching
+IDs, a synchronized counter and space for the launch, it constructs
+the local spawn and immediate join followed by publication of the
+later return value. That result leaves the intervening instructions
+unspecified. [The live join proof](WindowsWorkerReceipt.lean) starts
+with an empty peer queue and a decoded spawn, followed by local
+caller steps and a decoded join. If the join leaves the system live,
+the allocation succeeded, the join consumed the fresh handle and
+the caller held no locks.
 
 [The fork transfer](HostTypedForkTransfer.lean) starts
 at a decoded spawn with [checked arguments](HostTypedSpawnSite.lean).
@@ -6240,6 +6330,43 @@ scalar expressions against the original inputs, final store and
 actual return. The result holds for the checked invocation under
 every interpretation. Unsupported expressions or exhausted
 evaluation bounds refuse this stronger check.
+
+[The Windows invocation check](WindowsWorkerChecked.lean) adds a
+scan of spawn and callback targets, including the untaken arms.
+[Replay](WindowsWorkerReplay.lean) uses the same answers for the
+parent's handle, the actual blocking join and the worker's
+[last tick](WindowsWorkerCut.lean). The final task-machine response
+records the typed value. The [list trace](WindowsWorkerSequence.lean)
+reserves the worker, publishes the result, copies it to the caller
+and rules out a later use of the row. Earlier failures may have
+advanced the Windows counter.
+
+[The paired check](WindowsWorkerBranches.lean) computes the caller
+prefix once and checks both replies at the same captured spawn.
+[Recovery](WindowsWorkerRecovery.lean) leaves no new stack or
+handle and distinguishes allocation failure from a failed creation
+after ID assignment. [Both paths](WindowsWorkerOutcomes.lean) run
+from the entry on both cursors for every scheduler seed and satisfy
+the same nonempty postcondition list. This covers the checked
+arguments, oracle and bounds. Other peer queues, arbitrary service
+interleavings and the OS implementation still need separate proofs.
+
+[The list decomposition](WindowsWorkerFamily.lean) works in both
+directions for any finite set of previously issued workers. The
+[reverse simulation](WindowsWorkerRealize.lean) realizes every registry
+commit as a change to the ordered list. [Lookup equality](WindowsWorkerExt.lean)
+determines that list uniquely, even with holes. [Retirement](WindowsWorkerRetire.lean)
+can therefore compute the exact final list after interleaved joins
+and detaches, including a worker that finishes first.
+
+[The join checker](WindowsWorkerInspect.lean) compares the projected
+publication with the expected result. It also checks the full history
+against the list transitions. Removing the worker leaves the same
+list and ID counter as executing only the other operations after
+a rollback. The [combined theorem](WindowsWorkerConcurrent.lean)
+derives the expected result and the cooperative handle from the
+checked invocation. It permits other Windows list changes around
+the join. It still requires the cooperative blocking path.
 
 [The file check](HostTypedBindingsPair.lean) recomputes each Core
 digest, ordered base and certificate address. It checks the build
@@ -7066,6 +7193,202 @@ the direct method. Guarded substitution and reads brought its total to
 604 public positions, and branch reasoning added 38. The remaining
 205 refer to this general method alone. The combined Windows checker
 continues to use the separate library proofs.
+
+[Join handoff](HostScheduleResultWindowsTransfer.lean) follows a worker
+return when the cooperative pool has a blocked joiner. The first waiter
+has no old result or wake. Its saved continuation remains available as
+the worker retires. The scheduler either delivers the value immediately
+or preserves it through each intervening live step and delivers it on
+the first selection of that waiter. A finite run can end with the value
+still queued. This proves neither fairness nor agreement with the Windows
+context switch.
+
+[Postcondition coverage](HostProjectedAllPostsPackage.lean) takes the Core
+bytes alone and checks each function with a body and at least one
+postcondition. [The return theorem](HostProjectedAllPostsAnswers.lean)
+assumes admissible inputs, the refined precondition and a meaning that
+satisfies the declaration equations. It gives a matching resource refusal
+or a replay of the return with the postconditions and recursive domains
+established. For nondivergent functions a sufficient budget works for all
+host and allocation replies. The four field cases use the separate field
+interpretation. Observer comparison is a separate check.
+
+[Interval and case analysis](DataArithmeticDecision.lean) discharges
+16 further public claims, including the last 15 in TLS. This brings
+the direct method to 658 of 847. The remaining 189 positions still
+use other proofs in the combined Windows checker.
+
+[Reclamation](HostReapWindows.lean) extends the cooperative replay
+with explicit join actions. A live prefix admits one replay with the
+same saved stack, held result or absent slot at each cut. The replay
+uses two decisions per original tick and two per collected value.
+A collection may consume a completed result only after the concrete
+queue has released it. The auxiliary machine makes these joins explicit.
+It does not model the native context switch or cell contents.
+
+[Runtime bounds](HostHeapResidueEntry.lean) allow an index computed by
+a remainder immediately before a bounds check. [A guarded branch](HostHeapIndexGuardEntry.lean)
+can instead use the original index after comparing it with a positive
+literal within the array extent. Only the true arm receives this fact.
+Both routes retain the stock accounting for projected vector loans
+and recursive calls. Other index expressions remain open.
+
+[All ordinary bodies](HostProjectedOrdinaryBodiesPackage.lean) share
+one interpretation. For admissible, size-bounded inputs, the proof
+identifies a failed precondition or gives typed execution with ownership
+restoration, checked postconditions and explicit limits. Nondivergent
+calls have a sufficient budget. The stronger return guarantee requires
+a supported result type, which all 73 ordinary bodies have. Echo's one
+scheduled entry has no preconditions or postconditions and retains
+its separate task semantics.
+
+[Division](DataArithmeticDivision.lean) and [read aliases](DataArithmeticReadAlias.lean)
+discharge 22 more public claims. The standalone method reaches 680
+of 847 public positions. The combined audit also uses separate proofs
+for 167 public positions and five internal call laws.
+
+[Translation from Core](WindowsSourceGoals.lean) regenerates a packet
+for the accepted Windows fragment and checks the five local call laws
+against their definitions. [Soundness](WindowsSourceSound.lean) uses
+validity of the public claims as its sole logical premise after translation.
+The proof takes no certificates, solver outcome or archive. Correctness
+names the unique decoded program, its typed frames and recursive calls,
+ordinary call behavior on admissible inputs within the bounds, service
+safety and progress from handoff, and a live cooperative replay with
+reclamation. The two scheduler models retain separate guarantees.
+The publication result uses the checked worker and a slice of at least
+19. The cooperative result does not assert native heap correspondence.
+
+[Proof search](WindowsSourceCheck.lean) can then establish those public
+claims. [The final theorem](WindowsSourceVerified.lean) identifies the
+same program, generated packet and original propositions. Run the
+`--core-only` check for this route. The fragment still requires checked
+structural and rank conditions, a supported body scan and either no
+scheduled entry or the verified service at slot 10. The general rules
+v2 implication remains open.
+
+[Either Windows archive](WindowsSourceArchive.lean) can supply the public
+premise of the source theorem. On the regenerated definitions, public
+validity agrees with the predicate that quantifies over arbitrary typed
+lists. [The paired reader](WindowsSourceQualified.lean) implies both
+individual acceptances with identical program, packet, entry, task set
+and model table. It checks the two target labels and rules out reusing
+one Ofuda as both targets. [Every witness index](WindowsSourcePositions.lean)
+on either side has a corresponding claim. Conversely every public
+position has two canonical replays with matching public labels and an
+inhabited context. These conclusions refer to the modeled checker and
+the submitted bytes.
+
+[Definition expansion](DataArithmeticExpansion.lean) rewrites value
+positions below comparisons. It compares finite lists pointwise, tracks
+the bounds of joined halves and checks low bits and repeated exclusive-or.
+This raises independent coverage to 700 public claims and all five
+local laws. The 147 remaining public positions under this method use
+other proved routes in the full source check.
+
+[Entry validation](WindowsSourceExecutionChecks.lean) adds the
+[standalone analysis](ValidatorBridgeStandaloneBytes.lean) to source
+and archive replay. It starts with the original Core and selects the
+direct call table. It checks the declared entry and all spawn and lock
+targets without reading a validator report. At each accepted call,
+[every prefix](ValidatorBridgeStandaloneCut.lean) preserves typed state
+and distinct ownership. The [driver](ValidatorBridgeStandaloneDrive.lean)
+locates a permitted stop or gives a typed result and the owner inventory.
+These rules allow named language faults. The 14 ordinary programs
+have complete tables. Echo omits slots 7, 10 and 14. Its service
+entry uses the handoff proof and the other two bodies are included
+in the ordinary contract checks.
+
+[The two cursors](HostProjectedCursorPackage.lean) agree at every
+recorded effect for ordinary calls in the checked domain. With
+initial memory and stock fixed, a shorter driver budget locates the
+corresponding prefix. Sufficient fuel yields the same return. Changing
+the request's initial fuel may change the initial allocation stock.
+
+[Closed terms](DataArithmeticGroundMethod.lean) discharge 31 of the
+147 positions left after definition expansion. Checked interpretation
+under a finite environment preserves failure on an unknown subterm.
+The independent method reaches 731 of 847 public claims and all five
+internal instantiations.
+
+[Executable launches](WindowsLaunchCheck.lean) need no arguments or
+external proofs of preconditions. The checked program selects its own
+entry and every test. [The bound](WindowsLaunchBudget.lean) is shared
+by the total ordinary launches for a fixed starting allocation index and
+call input. For all budgets above it, with sufficient fuel, every
+host tape and allocation oracle gives a return with matching cursor
+histories. Tests return unit. [The result](WindowsLaunchFinished.lean)
+asserts existence of a bound. It does not identify the least bound
+or prescribe a duration for the scheduled service. Gate declares its
+entry as potentially divergent. Every finite budget still gives a typed return or a
+precise limit for it.
+
+[Measured indices](HostHeapMeasuredEntry.lean) use the current row
+length for a projected mutable loan. The checker follows the length
+and unsigned comparison to the true arm and matching bounds check.
+The measurement remains valid across the two temporary writes. The
+returned stock plus grants accounts for the initial fuel. This rule
+also works on ragged vectors. General intervening writes and arbitrary
+index expressions remain open.
+
+[Interval transport](DataArithmeticRegionMethod.lean) keeps invariants
+for the untouched and written parts of a sequence. It proves the last
+seven Fill claims for the independent arithmetic method. The method
+now covers 738 public positions and five local laws.
+
+[The program theorem](WindowsAllLaunches.lean) starts with the
+decoded source and public goals. The same program, entry and task
+IDs serve every part of the conclusion. Its executable check rejects
+an ordinary launch marked mayDiverge unless it has a [retry proof](WindowsRetryLaunch.lean).
+For Gate, at call depth three, a run can return exactly when the
+chosen response stream provides a usable byte. Successful zero replies
+and errors can continue indefinitely. A successful run with enough
+fuel and steps preserves every allocation index and the stock, charges
+one random effect per sample and consumes exactly that prefix.
+
+[Echo startup](WindowsServiceSource.lean) permits every initial world,
+input, budget, fuel, response stream and allocation oracle. It covers
+a resource limit or a restored ordinary return before handoff. If
+the dispatcher publishes, the scheduler has a safety result from
+that very state. For slices of at least 19 each reached running
+state admits an exit path or a weakly fair continuation. This is
+an existence claim about schedules.
+
+[Disjoint loans](HostHeapApartEntry.lean) use a branch comparing
+two live indices before a direct call. The checked arm can borrow
+both elements, restore them and preserve the unique owners. Unrelated
+comparisons and intervening instructions remain outside this rule.
+
+[Optional values](DataArithmeticOptionMethod.lean) add eleven public
+positions to the independent arithmetic method. It now covers 749
+public claims and all five local instantiations. The remaining 98
+public claims still use other proved rules.
+
+[The allocating package proof](HostHeapAcyclicPackage.lean) derives
+the existing package goals and correctness at every initial allocation
+index. For acyclic bodies, the cost counts the longer branch, direct
+calls and block returns. This bounds every live prefix for either
+cursor. The proof preserves the lengths of exclusive slices. It checks
+the argument types to exclude incoming vectors whose storage labels
+are unconstrained. The alternative for an explicitly divergent body
+allows no postconditions and gives safety only.
+
+[The entry check](HostHeapAcyclicNamed.lean) checks the actual
+argument trees instead of deriving backing names from the parameter
+types. This admits nested vector storage. At positive depth,
+the generated obligations and their bounded interpretation agree
+with limits allowed. At depth at least `n+2` and step allowance
+at least `n+1`, they hold with limits excluded. Giving the entry
+at least `n+1` fuel also yields a successful execution with the
+original promises, remaining stock and owner permutation for that
+same execution. Here `n` is the checked acyclic cost. The
+package rule still quantifies over all admissible arguments.
+
+[The arithmetic extension](DataArithmeticPremiseMethod.lean)
+handles vacuous intervals, a new endpoint and signed projections.
+These rules prove 16 further positions across Divrem, Echo and Search.
+That brings the independent method to 765 public claims plus five
+local laws. The combined source check still covers every claim.
 
 [The general scheduler rule](HostTypedQuotaTable.lean) retains
 the original quantifiers for every function in the checked table.

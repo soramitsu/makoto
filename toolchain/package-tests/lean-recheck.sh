@@ -26,7 +26,9 @@ note 'check'
 new_package app
 approve app check
 held held
-watch add app check --expect-plan "$approved"
+early app check --expect-plan "$approved"
+must test -z "$(bases app)"
+watch later app check --expect-plan "$approved"
 late "$none_held"
 silent '"kind":"check"'
 says 'using the Lean profile'
@@ -40,7 +42,9 @@ approve word 'build --release' --release
 first=$approved
 state word before
 held held
-watch add word build --release --unreviewed --expect-plan "$first"
+early word build --release --unreviewed --expect-plan "$first"
+must test -z "$(bases word)"
+watch later word build --release --unreviewed --expect-plan "$first"
 late "$none_held"
 silent '"kind":"release"'
 unchanged word before
@@ -63,7 +67,8 @@ must test "$approved" != "$first"
 state word before
 must grep -q 'word/target/release -> ' before
 held held
-watch add word build --release --unreviewed --expect-plan "$approved"
+early word build --release --unreviewed --expect-plan "$approved"
+watch later word build --release --unreviewed --expect-plan "$approved"
 late "$none_held"
 silent '"kind":"release"'
 unchanged word before

@@ -90,6 +90,24 @@ fn traversal(doc: &[u8], modules: &std::json_object::Index, changed: &[u8], impo
     walk(&g,&changed,imports_first,false,false)
 }
 
+// The scheduler stores import -> importer. Serial replay follows the
+// opposite direction, preserving the order in the declaration.
+fn traversal_order(g: &Graph, roots: &[usize], imports_first: bool, preorder: bool)
+    -> Option<Vec<usize>> uses alloc
+{
+    let n = size(&g.nodes);
+    if !imports_first { return std::graph::preorder(n,&g.edges,&roots); }
+    let mut imports: Vec<[usize;2]> = vec_new();
+    for j in 0usize..g.edges.len() {
+        if j >= g.edges.len() { return None; }
+        let room = vec_try_reserve(&mut imports,1);
+        if !room { return None; }
+        vec_push(&mut imports,[g.edges[j][1],g.edges[j][0]]);
+    }
+    if preorder { return std::graph::preorder(n,&imports,&roots); }
+    std::graph::postorder(n,&imports,&roots)
+}
+
 fn walk(g: &Graph, changed: &[u8], imports_first: bool, paths: bool, preorder: bool)
     -> Option<Vec<u8>> uses alloc
 {
@@ -105,19 +123,7 @@ fn walk(g: &Graph, changed: &[u8], imports_first: bool, paths: bool, preorder: b
         vec_push(&mut roots,id);
         pos = span.next;
     }
-    let order = if imports_first {
-        // The graph stores import -> importer for the parallel scheduler.
-        // Walk importer -> import in declaration order for serial replay.
-        let mut imports: Vec<[usize;2]> = vec_new();
-        for j in 0usize..g.edges.len() {
-            if j >= g.edges.len() { return None; }
-            let room = vec_try_reserve(&mut imports,1);
-            if !room { return None; }
-            vec_push(&mut imports,[g.edges[j][1],g.edges[j][0]]);
-        }
-        if preorder { std::graph::preorder(n,&imports,&roots)? }
-        else { std::graph::postorder(n,&imports,&roots)? }
-    } else { std::graph::preorder(n,&g.edges,&roots)? };
+    let order = traversal_order(&g,&roots,imports_first,preorder)?;
     let mut out = writer();
     for i in 0usize..order.len() {
         if i >= order.len() { return None; }
@@ -143,9 +149,15 @@ fn materialize(s1: &[u8], tree: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,a
     let rel = module_path(&name)?;
     let file = join(&tree,&rel)?;
     match std::file_snapshot::read(&file,67108864) {
-        Ok(text) => { return Some(text); },
-        Err(e) => { if e != -2 { return None; } },
+        Ok(text) => Some(text),
+        Err(e) => missing_source(&s1,&tree,&name,&rel,&file,e),
     }
+}
+
+fn missing_source(s1: &[u8], tree: &[u8], name: &[u8], rel: &[u8], file: &[u8], error: i64)
+    -> Option<Vec<u8>> uses fs,alloc
+{
+    if error != -2 { return None; }
     let directory = if equal(&name,b"CoreJson") || equal(&name,b"AxiomCheck") {
         join(&s1,b"../NativeProof")?
     } else if equal(&name,b"CoreBytes") {
@@ -171,7 +183,7 @@ fn seed(roots: &[u8]) -> Option<Graph> uses alloc {
     while pos < roots.len() decreases roots.len()-pos {
         let span = line(&roots,pos)?;
         let id = intern(&mut g.nodes,&roots[span.start..span.end]);
-        id?;
+        let _id = id?;
         pos = span.next;
     }
     Some(g)
@@ -217,16 +229,21 @@ pub fn dependencies(source: &[u8]) -> Option<Vec<u8>> {
     let mut g = Graph { nodes:pool(), edges:vec_new() };
     let all = all_names();
     module(&mut g,b"Source",&source,&all)?;
+    let names = dependency_names(&g)?;
+    if names.len() > source.len() { return None; }
+    Some(names)
+}
+
+fn dependency_names(g: &Graph) -> Option<Vec<u8>> uses alloc {
     let mut out = writer();
     for i in 0usize..g.edges.len() {
         if i >= g.edges.len() { return None; }
-        let name = entry(&g.nodes,g.edges[i][0])?;
+        let source_id = g.edges[i][0];
+        let name = entry(&g.nodes,source_id)?;
         put(&mut out,&name);
         put(&mut out,b"\n");
     }
-    let names = finish(out)?;
-    if names.len() > source.len() { return None; }
-    Some(names)
+    finish(out)
 }
 
 pub fn incremental(doc: &[u8], modules: &Index) -> Option<Vec<u8>> {
@@ -253,7 +270,8 @@ pub fn schedule(doc: &[u8], modules: &std::json_object::Index) -> Option<Vec<u8>
 }
 
 fn waves(g: &Graph) -> Option<Vec<u8>> uses alloc {
-    let order = batches(size(&g.nodes),&g.edges)?;
+    let count = size(&g.nodes);
+    let order = batches(count,&g.edges)?;
     let mut out = writer();
     let mut last = 0usize;
     for i in 0usize..order.len() {

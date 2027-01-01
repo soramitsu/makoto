@@ -64,9 +64,14 @@ cases() {
 }
 cases
 # `verify` has no option for the reviews of a workspace.
-grep '^both ' "$here/review.expected" | sed 's/^both/group/' > group.expected
-cat "$here/review.expected" group.expected > expected
+sed -n 's/^both /group /p; s/^missing /group-missing /p; s/^file /group-file /p' "$here/review.expected" > group.expected
+sed -n 's/^group-/nested-/p' group.expected > nested.expected
+cat "$here/review.expected" group.expected nested.expected > expected
 ask group --policy two.toml --reviews group --workspace-reviews
+ask group-missing --policy two.toml --reviews good --workspace-reviews
+ask group-file --policy two.toml --reviews two.toml --workspace-reviews
+ask nested-missing --policy two.toml --reviews good/absent/nested
+ask nested-file --policy two.toml --reviews two.toml/absent/nested
 cmp expected answers || { diff expected answers >&2; exit 1; }
 
 "$program" --json review "$here/rates/package.json" payload.json > shown

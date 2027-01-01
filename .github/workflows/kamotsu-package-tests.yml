@@ -892,7 +892,9 @@ jobs:
       matrix:
         runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # The final command embeds the hashes of every stage, so its build
+    # starts only after all three parallel batches have finished.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -903,7 +905,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends musl-tools
       - name: Build the compiler from its pinned translation
-        run: |
+        run: &build_makoto_seed |
           mkdir -p target/toolchain
           gzip -dc toolchain/seed.c.gz > target/toolchain/makoto-seed.c
           test "$(shasum -a 256 < target/toolchain/makoto-seed.c | cut -d ' ' -f 1)" = "$(cat toolchain/seed.sha256)"
@@ -922,11 +924,24 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # The combined bootstrap took 336 of 350 minutes. The reciprocity suite
+  # verifies and builds the same pinned seed when run from a fresh checkout.
+  reciprocity:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check reciprocity proofs and mutation refusals
+        run: PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
+
   bootstrap:
     if: github.event_name != 'workflow_dispatch'
     runs-on: macos-15
-    # The extracted kit repeats the full compiler build and regression suite.
-    timeout-minutes: 240
+    # The kit repeats the bootstrap before the optimizer and package tests.
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -990,7 +1005,6 @@ jobs:
           sh examples/learn-conic/benchmark.sh
           sh examples/learn-geometry/benchmark.sh
           sh examples/learn-radial/benchmark.sh
-          sh examples/learn-reciprocity/check.sh
           sh toolchain/learn/extrema/check.sh target/toolchain/makoto-seed
           sh toolchain/learn/extrema/studies-check.sh target/toolchain/makoto-seed
           sh toolchain/learn/extrema/pilot-check.sh target/toolchain/makoto-seed
@@ -1327,7 +1341,14 @@ jobs:
           persist-credentials: false
       - *take_programs
       - *unpack_programs
+      # Compile emitted C with the Linux release recipe's compiler. The
+      # cgen tests keep their strict warnings, sanitizers and byte checks.
       - run: sh toolchain/check-tools.sh target/toolchain/makoto-seed ${{ matrix.parts }}
+        env:
+          TEXT_CC: /usr/bin/clang
+          # The compatibility cases use this commit's installed driver and
+          # stages. The seed still builds the label and unit test programs.
+          PROGRAMS: ${{ matrix.parts == 'compat' && 'target/makoto' || '' }}
 
   # The Lean replays of formal/native/raw_runs read programs, runs and
   # obligations that Makoto generators wrote. An archive of such a replay stays
@@ -1437,16 +1458,16 @@ jobs:
         run: MODULE_IDENTITY_CHECK_LEAN=1 sh formal/native/release/module_identity/test.sh
       - name: Check ARM64 trajectory inputs and rejection of false specializations
         run: KAMOTSU="$PWD/target/makoto/bin/kamotsu" LEAN_BIN="$(dirname "$(command -v lean)")" sh formal/native/reconciliation/trajectory.sh --controls
+      - name: Check decoder bodies, conditional execution and false helper arguments
+        run: KAMOTSU="$PWD/target/makoto/bin/kamotsu" LEAN_BIN="$(dirname "$(command -v lean)")" sh formal/native/reconciliation/decode_bodies.sh --reader-controls
+      - name: Check branch address routes, selectors and register writes
+        run: KAMOTSU="$PWD/target/makoto/bin/kamotsu" sh formal/native/reconciliation/branch_helpers.sh --portable
       - &observer_driver
         name: Prepare the self-hosted package driver for the Makoto observers
         run: |
           driver="$RUNNER_TEMP/makoto-observer-driver"
           sh formal/native/toolchain.sh --prepare "$PWD/target/toolchain/makoto-seed" "$driver"
           echo "MAKOTO_DRIVER=$driver" >> "$GITHUB_ENV"
-      - name: Check decoder bodies, conditional execution and false helper arguments
-        run: KAMOTSU="$PWD/target/makoto/bin/kamotsu" LEAN_BIN="$(dirname "$(command -v lean)")" sh formal/native/reconciliation/decode_bodies.sh --reader-controls
-      - name: Check branch address routes, selectors and register writes
-        run: KAMOTSU="$PWD/target/makoto/bin/kamotsu" sh formal/native/reconciliation/branch_helpers.sh --portable
       - name: Check both preludes and the nine host observations
         working-directory: formal/lean
         run: |
@@ -1546,6 +1567,9 @@ jobs:
             lean: true
           - group: generated-c
             runner: ubuntu-24.04
+            # c-crc and c-scan take their inputs from Norito and simdutf8.
+            libraries: true
+            text_cc: /usr/bin/clang
             parts: amount big-contracts big-release big-values c-bytes c-copies c-crc c-parallel c-ranges c-scalar c-scan c-sha c-slices classroom core-golden input order performance uint
           - group: profiles
             runner: ubuntu-24.04
@@ -1573,10 +1597,11 @@ jobs:
             libraries: true
             parts: example-norito proof-norito proof-norito-examples service-export-string source-bundle-norito
           # Host programs link the OpenSSL 3 of Homebrew. The sanitizers and
-          # dispatch_apply_f belong to the recipe of macOS.
+          # dispatch_apply_f belong to the recipe of macOS. Also run
+          # big-release and performance here for sanitizers and frame sizes.
           - group: hosts
             runner: macos-15
-            parts: host-additions host-checks host-crypto host-files host-memory host-promises host-release host-signals host-tests host-tls parallel-build service-sanitizers service-seeds
+            parts: big-release host-additions host-checks host-crypto host-files host-memory host-promises host-release host-signals host-tests host-tls parallel-build performance service-sanitizers service-seeds
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 350
     steps:
@@ -1669,6 +1694,7 @@ jobs:
         if: matrix.parts
         env:
           PARTS: ${{ matrix.parts }}
+          TEXT_CC: ${{ matrix.text_cc }}
           # Norito is proved several times only when this is set.
           LONG: ${{ matrix.libraries && '1' || '' }}
         # A part that this host cannot run says why, and check.sh then fails.
@@ -1810,7 +1836,6 @@ jobs:
     needs: programs
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    # Allow the control packages to build after the Core proofs.
     timeout-minutes: 300
     env: *proof_environment
     steps:
@@ -1838,18 +1863,42 @@ jobs:
         run: bash formal/lean/audit/S1/core_vc.sh --loop --release --jobs 2 --kamotsu target/makoto/bin/kamotsu
       - name: Replay typed nested loan histories and check the five Core inventories
         run: bash formal/lean/audit/S1/nested_loans.sh --program --release --jobs 2 --kamotsu target/makoto/bin/kamotsu
+
+  # Give the linked controls their own time budget. They build their own
+  # observers and consume no output from the Core replay job.
+  s1-linked-controls:
+    needs: programs
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    # The linked checks alone ran for over 272 minutes in run 271.
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [packages, reconciliation]
+    timeout-minutes: 300
+    env: *proof_environment
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - *take_programs
+      - *unpack_programs
+      - *native_linux_tools
+      - *pinned_lean
+      - *observer_driver
       # Each driver needs a resolved native compiler. The macOS package
       # job can legitimately finish its recipe check without one.
-      - name: Check linked image controls and refutation replay
-        env:
+      - name: Check linked image controls
+        env: &linked_environment
           # Two workers reuse their own candidate witnesses for shared
           # libraries. Each build still checks every witness locally.
           KAMOTSU_EVIDENCE_CACHE: ${{ runner.temp }}/driver-evidence
+          MAKOTOC: ${{ github.workspace }}/target/makoto/bin/makotoc
+          CONTROL_GROUP: ${{ matrix.group }}
         run: |
-          # The standalone observer controls use a separate unoptimized build.
-          unset S1_PRODUCTION_OBSERVER
-          export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
-          export MAKOTOC="$PWD/target/makoto/bin/makotoc"
           for package in binding_controls compression initial_effects update_effects sha_wrappers padding_effects copy_loop core_controls crc64_machine ccitt_machine utf8_machine inventory image_controls proof_sources checked_replay checked_workers \
                          s1_calls s1_contracts s1_echo_rows s1_goals s1_sites s1_package s1_comparison s1_validator s1_erased s1_transfer \
                          s1_host s1_archive s1_scalar cooperative raw_runs release/encoder release/revision release/call_rank \
@@ -1931,12 +1980,21 @@ jobs:
                          reconciliation/vector_elements reconciliation/vector_fixed reconciliation/fixed_closure reconciliation/callback_checks reconciliation/emulator_readback \
                          kvstore/listing kvstore/read_controls kvstore/history_audit \
                          kvstore/simulator kvstore/ownership kvstore/store_audit; do
+            case "$package" in
+              reconciliation/*) group=reconciliation ;;
+              *) group=packages ;;
+            esac
+            [ "$group" = "$CONTROL_GROUP" ] || continue
             printf '%s\0' "$package"
           done | xargs -0 -n 1 -P 2 --process-slot-var=CONTROL_SLOT sh -ec '
             export KAMOTSU_EVIDENCE_CACHE="$KAMOTSU_EVIDENCE_CACHE-$CONTROL_SLOT"
             echo "Checking formal/native/$1"
             sh "formal/native/$1/test.sh"
           ' check-package
+      - name: Check refutation replay and standalone controls
+        if: matrix.group == 'packages'
+        env: *linked_environment
+        run: |
           bash formal/native/release/string_evidence/test.sh
           bash formal/native/release/progress_index/test.sh
           bash formal/native/s1_counter/test.sh
@@ -2230,7 +2288,7 @@ jobs:
           - { runner: windows-2025, arch: x86_64 }
           - { runner: windows-11-arm, arch: aarch64 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2276,7 +2334,7 @@ jobs:
           # This takes about two compilations, so it comes before the long build.
           sh toolchain/host/windows/check.sh target/toolchain/makoto-seed.exe
           sh toolchain/package.sh --jobs 3
-          unzip -q target/packages/makoto-${{ matrix.arch }}-pc-windows-msvc.zip -d target/makoto
+          7z x target/packages/makoto-${{ matrix.arch }}-pc-windows-msvc.zip -otarget/makoto
           target/makoto/bin/kamotsu.exe --version
           tar -cf target/programs.tar target/toolchain/makoto-seed.exe target/makoto
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -2884,6 +2942,9 @@ jobs:
         run: cargo test --locked --release -p makoto-core --lib equivalence
       - name: Test the code generation of the learn command
         run: cargo test --locked --release -p kamotsu --lib commands::learn
+      - name: Build the pinned Makoto compiler for the BigInt walkthrough
+        if: matrix.runner == 'ubuntu-24.04'
+        run: *build_makoto_seed
       - name: Test the learn command
         if: matrix.runner == 'ubuntu-24.04'
         run: cargo test --locked --release -p kamotsu --test learn

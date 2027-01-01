@@ -23,9 +23,9 @@ trap 'exit 1' HUP INT TERM
 bin=${KEEP:-$tmp/bin}
 mkdir -p "$bin"
 fail() { echo "obligations: $*" >&2; exit 1; }
-sum() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+sha256_of() { if command -v sha256sum >/dev/null; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -d ' ' -f 1; }
 # tagged KIND FILE: the digest that names a definitions file or the prelude
-tagged() { { printf 'makoto.%s.v1\000' "$1"; cat "$2"; } > "$tmp/tagged"; sum "$tmp/tagged"; }
+tagged() { { printf 'makoto.%s.v1\000' "$1"; cat "$2"; } > "$tmp/tagged"; sha256_of "$tmp/tagged"; }
 
 shared="toolchain/core/wire toolchain/core/declarations toolchain/core/execution toolchain/core/specs toolchain/image/image toolchain/image/core_ids toolchain/image/core_types toolchain/validate/val_print"
 generator="ob_term ob_class ob_names ob_world ob_render ob_spec ob_linked ob_defs ob_state ob_wd ob_same ob_host ob_init ob_place ob_call ob_exec ob_profile ob_ledger ob_items ob_goals ob_report"
@@ -110,7 +110,7 @@ part_stored() {
         "$bin/core-obligations" --definitions "$cores/$name.core.json" > "$tmp/Defs.lean"
         [ "$(tagged definitions "$tmp/Defs.lean")" = "$definitions" ] || fail "$name: definitions differ"
         [ "$(grep -c '^G' "$tmp/goals.txt" || :)" = "$goals" ] || fail "$name: number of goals differs"
-        [ "$(sum "$tmp/goals.txt")" = "$list" ] || fail "$name: digests differ"
+        [ "$(sha256_of "$tmp/goals.txt")" = "$list" ] || fail "$name: digests differ"
         echo "obligations: $name has its $goals goals"
     done < "$here/stored.txt"
 }
@@ -212,7 +212,7 @@ part_pins() {
     want=$(sed -n 's/.*cat(&mut out,b"\([0-9a-f]\{64\}\)").*/\1/p' "$here/ob_goals.mkt")
     [ "$(tagged prelude "$root/formal/lean/Makoto/Prelude.lean")" = "$want" ] || fail "the pinned prelude digest is stale"
     "$bin/core-obligations" --definitions "$cores/norito.core.json" > "$tmp/Defs.lean"
-    [ "$(sum "$tmp/Defs.lean")" = 6e9d53c01d6d85d41fc01834bb5a5c752784ba2ef9ee2ba154c4f70ca084dce2 ] || fail "the Norito definitions differ"
+    [ "$(sha256_of "$tmp/Defs.lean")" = 6e9d53c01d6d85d41fc01834bb5a5c752784ba2ef9ee2ba154c4f70ca084dce2 ] || fail "the Norito definitions differ"
     "$bin/core-obligations" --archive "$cores/norito.core.json" > "$tmp/norito"
     LC_ALL=C tr '\000\n' '\n\001' < "$tmp/norito" | LC_ALL=C awk '
         NR > 1 && NR % 2 == 0 {
@@ -224,7 +224,7 @@ part_pins() {
             }
         }
         !skip' | LC_ALL=C tr '\n\001' '\000\n' > "$tmp/pinned"
-    [ "$(sum "$tmp/pinned")" = 369020bd04554e58bf44619ab1c296ea7e2f7a523022c1aab4ba288cf403cf2c ] || fail "the Norito archive differs"
+    [ "$(sha256_of "$tmp/pinned")" = 369020bd04554e58bf44619ab1c296ea7e2f7a523022c1aab4ba288cf403cf2c ] || fail "the Norito archive differs"
     echo "obligations: the prelude, the Norito definitions and all 2,804 pinned Norito statements match their pins"
 }
 
@@ -316,7 +316,7 @@ part_report() {
 in_lean() { env -i LEAN_PATH="$library${1:+:$1}" "$sysroot/bin/lean" -M6144 -DautoImplicit=false -Dlinter.unusedVariables=false -DmaxRecDepth=4096 $2; }
 lean_library() {
     library=$bin/lean-library
-    own=$({ "$sysroot/bin/lean" --version; cat "$root/formal/lean/Makoto/Prelude.lean" "$root"/formal/lean/Makoto/Proof/*.lean; } > "$tmp/library"; sum "$tmp/library")
+    own=$({ "$sysroot/bin/lean" --version; cat "$root/formal/lean/Makoto/Prelude.lean" "$root"/formal/lean/Makoto/Proof/*.lean; } > "$tmp/library"; sha256_of "$tmp/library")
     [ "$(cat "$library/complete" 2>/dev/null || :)" != "$own" ] || return 0
     mkdir -p "$library/Makoto/Proof"
     for m in Prelude Proof/Termination Proof/SeqSimp Proof/Seq Proof/WordSimp Proof/Word Proof/Auto; do

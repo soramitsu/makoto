@@ -27,7 +27,30 @@ function change(s, from, to,    out, at) {
     while ((at = index(s, from)) > 0) { out = out substr(s, 1, at - 1) to; s = substr(s, at + length(from)) }
     return out s
 }
+# A Windows pointer selects a generation in place of the release link. Use
+# its exact file operands only for this build and the following verifications.
+# Keep the generation itself, the digests and all diagnostics as they were.
+function release_path(s, role,    shown, dir) {
+    if (files[4] == "") return s
+    shown = "target/release/" files[4]
+    if (role == "show" && s == files[3]) return shown ".ofuda"
+    if (role == "run" && s ~ /^(--message-format json )?verify /) {
+        s = change(" " s " ", " " files[3] " ", " " shown ".ofuda ")
+        s = change(s, " " files[2] " ", " " shown " ")
+        return substr(s, 2, length(s) - 2)
+    }
+    if (role != "status" || f[1] != "run") return s
+    dir = files[5] "/"
+    if (s ~ /^( +Ofuda  |\{"component":"Ofuda","kind":"status","message":")wrote /)
+        return change(s, "wrote " dir files[3] " (", "wrote " dir shown ".ofuda (")
+    if (s ~ /^( +Ofuda  |\{"component":"Ofuda","kind":"status","message":")decoded /)
+        return change(s, "decoded " files[3] " strictly (", "decoded " shown ".ofuda strictly (")
+    if (s ~ /^( +Kamotsu  |\{"component":"Kamotsu","kind":"status","message":")published release /)
+        return change(s, "published release " dir files[2] " (", "published release " dir shown " (")
+    return s
+}
 function clean(s,    out, at) {
+    if (paths[2] != "" && paths[3] != "") s = change(change(s, paths[2], "/W"), paths[3], "/H")
     s = change(change(s, work, "/W"), home, "/H")
     for (at in generation) s = change(s, "releases/" at, "releases/" generation[at])
     # A replay base for Lean also has the digest of the code that made it in its name.
@@ -118,34 +141,39 @@ function each(file, learning, prefix,    line, part, base) {
             sub(/linked .* \([0-9]+ bytes, /, "&#", line)
             sub(/[0-9]+ bytes, #/, "N bytes, ", line)
             sub(/built [0-9]+ bytes under/, "built N bytes under", line)
-            gsub(/cc-[a-z0-9_]+-[a-z0-9_]+\//, "cc-HOST/", line)
+            # Only the five native recipe names from rc_target. Keep the version.
+            gsub(/cc-(macos-arm64|windows-(arm64|x86_64)|linux-(arm64|x86_64)-musl)\//, "cc-HOST/", line)
             sub(/"target":"[a-z0-9_]+-[^"]*"/, "\"target\":\"HOST\"", line)
             sub(/"native_tools":\{"compiler".*,"status":"resolved"\},"operation"/, "\"native_tools\":{\"status\":\"resolved\"},\"operation\"", line)
             if (tools && line ~ /^  /) continue
             tools = 0
             if (sub(/ for [^ ]*  sha256:[0-9a-f]+$/, " for HOST (compiler, linker, SDK and inspector identities)", line)) tools = 1
             sub(/ for [^ ]* \(compiler/, " for HOST (compiler", line)
-            print prefix clean(line)
+            print prefix clean(release_path(line, "status"))
         }
     }
     close(file)
 }
-{ step[NR] = $0 }
+$1 == "native" { split($0, paths, "\t"); next }
+$1 == "release" { release[$2] = $0; next }
+{ step[++steps] = $0 }
 END {
-    for (n = 1; n <= NR; n++) {
+    for (n = 1; n <= steps; n++) {
         split(step[n], f, " ")
         if (f[1] == "run" || f[1] == "show") each(logs f[2] ".out", 1, "")
         if (f[1] == "run") each(logs f[2] ".err", 1, "")
     }
-    for (n = 1; n <= NR; n++) {
+    for (n = 1; n <= steps; n++) {
         split(step[n], f, " ")
+        if (f[1] == "run" && (f[2] in release)) split(release[f[2]], files, "\t")
+        else if (f[1] == "run" && step[n] ~ / build --release /) files[4] = ""
         rest = step[n]
         sub(/^[a-z]+ /, "", rest)
         if (f[1] == "note") { print "# " clean(rest); continue }
         sub(/^[0-9]+ /, "", rest)
-        if (f[1] == "show" || f[1] == "tree") { print "# " f[1] " " clean(rest); each(logs f[2] ".out", 0, "  "); continue }
+        if (f[1] == "show" || f[1] == "tree") { print "# " f[1] " " clean(release_path(rest, f[1])); each(logs f[2] ".out", 0, "  "); continue }
         sub(/^[0-9]+ /, "", rest)
-        print "$ " clean(rest)
+        print "$ " clean(release_path(rest, "run"))
         each(logs f[2] ".out", 0, "  ")
         each(logs f[2] ".err", 0, "! ")
         if (f[3] != 0) print "[" f[3] "]"

@@ -5,11 +5,10 @@ uses `while uint::lt(target, candidate)` and returns a candidate at or
 below the target. The [specification](src/x.spec.mkt) compares the high
 words first and the low words only when the high words match.
 
-Run from the repository root. Kamotsu checks the linked standard
-library for each proposal.
-
-Use the [installed Kamotsu](../../README.md#build-from-source) or put the `bin`
-directory of a [local build](../../docs/learn.md#try-an-example) first on `PATH`.
+Run from the repository root with Kamotsu from this checkout on `PATH`.
+The [warm start example](../learn-warm-start/README.md) shows how to build
+it with a C11 compiler. Kamotsu checks the linked standard library for
+each proposal.
 
 ```sh
 out="$(mktemp -d)/learned"

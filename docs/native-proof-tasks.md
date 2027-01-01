@@ -4441,6 +4441,15 @@ The [report checker](../formal/native/raw_runs/src/packets.mkt) replayed
 replayed 2,104 and passed 421 examples. Both passed independent
 verification and reproduced their executables and Ofuda under lock.
 
+On 2027-01-01, `sh formal/native/raw_runs/test.sh` rebuilt the report
+checker and passed its small inputs and refusals. In `packets::goal_report`
+the number of matching generator paths cannot exceed the number of entries
+already visited. This invariant closed `goal_report#s528.overflow.1`.
+All 9,078 previous obligation IDs remained, and the two checks for the
+invariant brought replay to 9,080 of 9,080. A strict inequality failed
+on entry. In a clean copy of the package, `kamotsu --package "$copy" test`
+passed all 1,688 tests and examples. These checks used no historical packets.
+
 The [goal snapshot](../formal/lean/audit/S1/data_goal.md) at `7013f4fc`
 covered 87 modules, 6,391 theorem declarations, 941 batches, 4,976
 functions and 28,491 obligations. Six programs were outside the fragment.
@@ -22050,8 +22059,11 @@ The S1 production observer exceeded the optional declaration index.
 Its constant, import, alias and record lookups fell back to scanning
 the whole source. The compiler measured here kept the 16,384-cell
 function and module prefix and expanded the full table to 32,768 cells.
-The [next revision](#compiler-lookup-for-the-complete-tools-on-2027-01-01)
-has one table of 60,000 cells.
+The baseline at `0848921c7` used 16,384 cells in total. The
+[compiler instructions](../toolchain/README.md#large-declaration-index)
+explain how to reproduce the 32,768-cell experiment. The
+[next revision](#compiler-lookup-for-the-complete-tools-on-2027-01-01)
+uses one table of 60,000 cells.
 
 ```sh
 PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot
@@ -25188,6 +25200,63 @@ The services compiler on Apple ARM64 accepts explicit Makoto 0.2.0 manifests wit
 before the verifier checks serialized evidence. The existing 0.1 manifests keep
 rules 1 and `makoto-linear/3`. [Evidence and bounds](../kotowari/A3-native-linear.md#5-profile-makoto-linear4-02)
 and [acceptance checklist](../examples/0.2/DEFINITION-OF-DONE.md) describe the scope.
+
+### Evidence audit tools on 2027-01-01
+
+On macOS ARM64 the self-hosted build initially left 41 of 5,578 schema
+obligations open. After checking the token ranges, declaration offsets,
+table layout and writer indices explicitly, `makoto-linear/4` replayed
+all 5,576 obligations of the revised schema tool and all 6,686 of the
+decoder. Their interpreter runs passed 1,225 and 1,436 tests and examples
+respectively. The source changes regenerated the obligations. The schema
+produced the same Lean declarations byte for byte.
+
+Start from a disposable checkout with the installed Makoto tools and the
+pinned Lean toolchain on the path. Set `MAKOTO_SEED` to the absolute path
+of the snapshot compiler. For the two independent Lean comparisons, build
+the audit modules first as in [the audit suite](../formal/lean/audit/NativeProof/check.sh).
+
+```sh
+audit=formal/lean/audit/NativeProof
+(cd formal/lean && lake build --wfail Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination Makoto.Proof.Word &&
+  lake env bash audit/NativeProof/check_modules.sh)
+for package in evidence_schema evidence_decoder; do
+  kamotsu --package "$audit/$package" build
+  kamotsu --package "$audit/$package" test
+done
+bash "$audit/evidence_decoder.sh" --schema-only
+bash "$audit/evidence_decoder.sh"
+bash "$audit/evidence_decoder.sh" --wire
+bash "$audit/evidence_wire.sh" --controls
+bash "$audit/evidence_read.sh"
+```
+
+The decoder audit exercised 1,393 inputs and 25 changed checkers. The
+changed checkers alone accepted 123 inputs. The independent Lean encoder
+matched 198 encodings, the wire tests checked 635 controls and both
+typed readers agreed on 1,405 controls. No archived releases were supplied
+to this run. Rechecking a particular release still requires its Ofuda.
+
+The [native proof fixtures](../toolchain/nativeproof/check.sh) distinguish
+coverage from admission. With `seed=target/toolchain/makoto-seed`, run
+`sh toolchain/nativeproof/check.sh "$seed" programs changed store search`.
+The changed-input check replayed 166 programs and rejected 125 changed
+obligations and 742 changed proofs. For `totals`, `goals_chain1`,
+`goals_recursive` and `goals_recursive1` the unsupported recursive measure
+prevents admission. The checker must refuse each program. Coverage alone
+replayed 2/3, 0/1, 1/2 and 1/2 goals respectively. The test checks the ID
+and digest of every goal and the exact open IDs against `programs/goals.txt`.
+
+For `goals_proof` and `goals_proof1` the test replays the witnesses in
+both `.txt` and `.s0.txt` under their respective build fingerprints. It
+also clears the five witness rows to reproduce the original refusal
+controls. To reproduce the archived S0 witnesses in goal order, use the
+[archived compiler](../toolchain/package-tests/check.sh) with the package
+created by `package_core`, a fresh `KAMOTSU_EVIDENCE_CACHE` per package and
+`prove --native-proofs`. Keep an empty line for the open well-formedness
+goal of `goals_proof1`. All nine stored witnesses matched the self-hosted
+proof stage byte for byte. All six programs retained the ordered goal
+digests of the independent reference.
 
 ### Pinned library survey on 2026-12-27
 
@@ -45585,6 +45654,132 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   matched 38 body obligations and refused six edits, two reorderings
   and three task slots. [Branch selection](../formal/lean/audit/S1/DataArithmeticBranching.lean)
   raised direct coverage to 642 of 847 public positions.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostScheduleResultWakeProbe.lean" /tmp/windows-pair/inputs`.
+  Repeat for `DataArithmeticBandProbe.lean`, `DataArithmeticDecisionProbe.lean`,
+  `HostProjectedAllPostsProbe.lean` and `HostProjectedAllPostsMutationProbe.lean`.
+  [Blocked joins](../formal/lean/audit/S1/HostScheduleResultWindowsTransfer.lean)
+  on an Echo variant gave 108 immediate and 56 delayed deliveries and
+  508 stored results over 128 schedules using both cursors. The
+  [direct arithmetic method](../formal/lean/audit/S1/DataArithmeticDecision.lean)
+  reached 658 public positions, including all 119 TLS rows.
+  [Postconditions](../formal/lean/audit/S1/HostProjectedAllPostsAnswers.lean)
+  checked all 30 bodies with nonempty postconditions, 72 clauses and 420
+  public body rows on the 15 original programs. Thirty pending-body edits,
+  72 invalid reads and an altered Octet return all failed.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostReapProbe.lean" /tmp/windows-pair/inputs`.
+  Repeat for `HostProjectedOrdinaryBodiesProbe.lean`, `DataArithmeticDivisionProbe.lean`,
+  `DataArithmeticReadAliasProbe.lean` and `DataArithmeticFrontierProbe.lean`.
+  [Reclamation](../formal/lean/audit/S1/HostReapWindows.lean) checked
+  256 schedules, 1,164 collections and repeat refusals, and 6,664 retained
+  results observed across the runs. The [body partition](../formal/lean/audit/S1/HostProjectedOrdinaryBodiesPackage.lean)
+  identified 73 ordinary bodies and one scheduled body. Nineteen unit
+  tests and fuel limits passed. Thirteen invalid precondition reads failed.
+  The [direct method](../formal/lean/audit/S1/DataArithmeticReadAlias.lean)
+  covered 680 of 847 public positions and refused all 852 false controls.
+* Run `lean -j1 -M6800 -s131072 -DwarningAsError=true --run "$audit/HostHeapResidueProbe.lean"`.
+  Repeat for `HostHeapIndexGuardProbe.lean`. The [remainder](../formal/lean/audit/S1/HostHeapResidueEntry.lean)
+  and [branch](../formal/lean/audit/S1/HostHeapIndexGuardEntry.lean) rules
+  covered 108 executions and 2,088 limits. Thirty decoded edits, six byte
+  edits, eleven invalid inputs and six incomplete scans failed.
+* Run `sh "$audit/windows_receipts.sh" --core-only --work /tmp/windows-core --inputs /tmp/windows-pair/inputs --checked "$levels"`
+  with the checked task modules. [Translation](../formal/lean/audit/S1/WindowsSourceGoals.lean)
+  and [soundness](../formal/lean/audit/S1/WindowsSourceSound.lean) separate
+  the regenerated propositions from the choice of prover. The 15 inputs
+  cover 847 public claims, 73 ordinary bodies, 72 postconditions on 30
+  of those bodies and one scheduled entry. A false Transfer result
+  survives translation and fails proof search. Repeated task slots,
+  wrong proof routes, trailing bytes and a truncated file fail.
+  The result covers the accepted Windows fragment. General task entries,
+  dynamic allocation and arbitrary rules v2 programs remain open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataArithmeticInstanceProbe.lean" /tmp/windows-pair/inputs`.
+  The [internal laws](../formal/lean/audit/S1/DataArithmeticInstances.lean)
+  prove all five local instantiations and reject 30 changes to premises,
+  definitions and operands.
+* Run `sh "$audit/windows_receipts.sh" --paired --work /tmp/windows-pair --inputs /tmp/windows-stage/inputs --reviewed "$reviewed" --provider "$provider" --checked "$levels"`.
+  [Paired replay](../formal/lean/audit/S1/WindowsSourceQualified.lean)
+  binds 847 claims to 1,694 witnesses. [Each index](../formal/lean/audit/S1/WindowsSourcePositions.lean)
+  has a matching position on the other target. Gate also exercises both
+  archives separately, rejects swapped or repeated targets, damaged or
+  missing witnesses and a missing prelude. Runtime correspondence and
+  general rules v2 soundness remain open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataArithmeticExpansionProbe.lean" /tmp/windows-pair/inputs`
+  and repeat for `DataArithmeticExpandedFrontierProbe.lean`.
+  [Definition expansion](../formal/lean/audit/S1/DataArithmeticExpansion.lean)
+  proves 20 additional public positions in Codec, Mask and Workspace.
+  The independent method reaches 700 of 847 public claims plus five
+  local laws, rejecting 852 false controls. Its first open positions
+  are Echo 8, Search 3, Divrem 10, Workspace 8, Fill 13 and Ledger 8.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/ValidatorBridgeStandaloneProbe.lean" /tmp/windows-pair/inputs`
+  with the main stack raised. The [entry check](../formal/lean/audit/S1/WindowsSourceExecutionChecks.lean)
+  accepts 15 entries. The direct tables cover 42 ordinary and 29 host
+  bodies. Echo omits slots 7, 10 and 14. Repeated captures, lost spawn
+  and lock targets, conflicting owners and invalid argument lists fail.
+  Use `--scan` after the directory argument to test only the scan when
+  replaying the same Core separately. General validator correspondence
+  and dynamic allocation outside the checked scopes remain open.
+* Repeat with `HostProjectedCursorProbe.lean`. The [cursor replay](../formal/lean/audit/S1/HostProjectedCursorPackage.lean)
+  compared 227 cuts, rejected 16 edits and checked eight budget limits.
+  Repeat with `DataArithmeticGroundProbe.lean` to [evaluate closed terms](../formal/lean/audit/S1/DataArithmeticGroundMethod.lean)
+  on the 147 previously open public positions. This proves 31 more
+  positions. The independent method still leaves 65 in Echo, 15 in
+  Divrem, 13 in Workspace, nine in Search, seven in Fill and seven in
+  Ledger.
+* With the stack raised, run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/WindowsLaunchProbe.lean" /tmp/windows-pair/inputs`.
+  [The launch check](../formal/lean/audit/S1/WindowsLaunchCheck.lean)
+  covers 14 ordinary entries and 19 tests. The probe ran the same
+  budget for all 33 launches and checked 33 limits, 33 partial declarations,
+  19 tests moved to the scheduler list and 15 missing entries. Gate's
+  partial entry allows a return or limit. Echo's
+  service entry remains separate. Repeat with `DataArithmeticRegionProbe.lean`
+  and `DataArithmeticRegionFrontierProbe.lean` for the
+  [interval rule](../formal/lean/audit/S1/DataArithmeticRegionMethod.lean).
+  It covers all 54 Fill claims and rejects 25 edits. The independent
+  method covers 738 of 847 public positions plus five local laws,
+  rejecting 852 false controls. It leaves 109 public positions open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostHeapMeasuredProbe.lean"`.
+  [Runtime lengths](../formal/lean/audit/S1/HostHeapMeasuredEntry.lean)
+  cover 300 decoded executions and 4,770 resource limits on nested
+  rows. Seventeen decoded edits, two malformed byte streams, three
+  invalid inputs and two incomplete scans failed. General dynamic
+  projections and intervening writes remain open.
+* With the stack raised, run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/WindowsRetryProbe.lean" /tmp/windows-pair/inputs`
+  and repeat with `WindowsServiceProbe.lean`. The
+  [joint launch theorem](../formal/lean/audit/S1/WindowsAllLaunches.lean)
+  connects the entry and tests to the same regenerated packet. Gate
+  returned after 36 mixed streams and reached 72 early and 20 waiting
+  limits. Echo covered a fallback return, 32 prefixes, 36 budget
+  cases, 16 schedules and three invalid inputs. General scheduler
+  correspondence and smaller worker slices remain open.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostHeapApartProbe.lean"`.
+  The [two-loan rule](../formal/lean/audit/S1/HostHeapApartEntry.lean)
+  checked 288 executions and 6,840 limits over four allocation choices,
+  rejecting 17 decoded edits, six byte edits, nine bad inputs and
+  six incomplete scans. The comparison must guard the actual index
+  slots at the call. The [entry check](../formal/lean/audit/S1/HostHeapAcyclicNamed.lean)
+  reran all 288 executions at cost 21 and checked the remaining stock
+  and owner permutation. It refused six bad backing labels and three
+  false promises. It uses the concrete argument trees. The package
+  signature rule still excludes incoming vectors.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataArithmeticOptionProbe.lean" /tmp/windows-pair/inputs`.
+  The [option rule](../formal/lean/audit/S1/DataArithmeticOptionMethod.lean)
+  proved 11 of the previous 109 open public positions and rejected
+  55 edits. The independent method covers 749 of 847 public claims
+  and five internal laws. The full source replay covers all 852.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/HostHeapAcyclicProbe.lean"`.
+  The [allocation cost proof](../formal/lean/audit/S1/HostHeapAcyclicPackage.lean)
+  covered 65 executions and 197 limits, including simultaneous loans
+  and a separate potentially divergent body. Eleven decoded changes,
+  two byte edits and three incomplete scans failed. The named entry
+  rule checked a slice length promise at cost 27. It rejected two
+  changed claims, a loop and recursion. Cyclic paths still need a
+  separate termination argument.
+* Run `lean -j1 -M6800 -s524288 -DwarningAsError=true --run "$audit/DataArithmeticPremiseProbe.lean" /tmp/windows-pair/inputs`
+  and repeat with `DataArithmeticPremiseFrontierProbe.lean`. The
+  [arithmetic rules](../formal/lean/audit/S1/DataArithmeticPremiseMethod.lean)
+  added seven Divrem, seven Echo and two Search claims. The probe
+  rejected 53 changes. The independent method now proves 765 of 847
+  public positions and all five local laws, leaving 82 public claims
+  for the remaining rules.
 * [The first fork](../formal/lean/audit/S1/HostMixedLocalResume.lean)
   offers a reduction to two local task specifications. One starts
   at tick 83 after refusal and failure accounting. The other uses
@@ -45624,8 +45819,150 @@ lean -j1 -M6800 -s131072 -DwarningAsError=true --run \
   parsing, wake delivery, arbitrary launches and later rounds
   remain open.
 
-The kernel replay checked 45,687 declarations and 8,343 named conclusions
-in 2,887 modules. The [audit generator](../formal/native/s1_calls/src/main.mkt)
+The `task-levels` audit adds 80 distinct conclusions while retaining
+the previous 8,728 entries in order.
+[The driver replacement theorem](../formal/lean/audit/S1/HostTypedMixedReplacement.lean)
+uses the original Core and the checked pair of releases. It reduces the
+choice of a service driver to fault exclusion and progress after each
+reachable handoff. A driver that faults on its first request fails this
+test whenever a handoff is reachable. [The local proof](../formal/lean/audit/S1/HostTypedMixedRestriction.lean)
+permits fewer transitions if an enabled move remains at each reachable
+running pool. It does not establish fairness or a refinement of the
+native Windows scheduler.
+
+[Terminal selections](../formal/lean/audit/S1/HostTypedMixedMaximal.lean)
+give the same criterion for the service. This also proves the typed
+entry result for a paired release with a different funded policy for
+each request. A running service can continue indefinitely.
+
+[The registry proof](../formal/lean/audit/S1/WindowsWorkerTable.lean)
+projects an interleaving of worker operations onto one spawned identity.
+An allocation failure leaves the counter unchanged. A thread creation
+failure consumes an identity and leaves a hole. Neither changes an
+older worker. For every successfully launched worker that is later removed,
+the [history proof](../formal/lean/audit/S1/WindowsWorkerHistory.lean)
+counts one finish and one consumption of its handle. It accounts for
+the exact value a join must copy, even if the worker finished first.
+The [step proof](../formal/lean/audit/S1/WindowsWorkerSlot.lean) also
+checks that a second reservation, detach during a pending join and
+premature collection fail. It assumes source ownership and atomic
+registry changes.
+
+[The list model](../formal/lean/audit/S1/WindowsWorkerLinks.lean) uses the
+first matching link and the last assigned ID. [The simulation](../formal/lean/audit/S1/WindowsWorkerRegistry.lean)
+starts with only the root. Its example launches worker 2, fails to
+launch worker 3, starts worker 4 and then joins worker 2. Collection
+removes worker 2 from behind worker 4. The last worker finishes after detach. Self-join
+is impossible at every state. The proof assumes atomic updates under
+the lock. Pointer safety, OS wakeup and execution of the disposer
+remain open.
+
+[The reservation theorem](../formal/lean/audit/S1/WindowsWorkerWait.lean)
+classifies the entire projected trace after a join starts. If the
+worker has finished, only that joiner can collect the stored value.
+Otherwise the worker can still finish once. A trace from the root
+excludes both the root as target and the joiner as target.
+[The delivery theorem](../formal/lean/audit/S1/WindowsWorkerDelivery.lean)
+starts with a checked worker return and a corresponding reserved row.
+It constructs a publication step. For traces postponing collection,
+every buffered cut retains that result and first delivery permits
+collection. The correspondence supplies the IDs. The proof leaves
+OS scheduling open.
+
+[Numbering](../formal/lean/audit/S1/WindowsWorkerNames.lean) reconstructs
+the ID assignment from the root and the ordered list history. The
+[spawn rule](../formal/lean/audit/S1/WindowsWorkerLaunch.lean)
+checks both handle replies. The [join rule](../formal/lean/audit/S1/WindowsWorkerJoin.lean)
+accounts for a live or completed worker at either join or detach.
+[The retry test](../formal/lean/audit/S1/WindowsWorkerPair.lean)
+blocks on cooperative handle 2 after a failed launch. This reserves
+Windows worker 3. The [combined proof](../formal/lean/audit/S1/WindowsWorkerMatched.lean)
+uses two checked Core prefixes with matching caller and worker IDs.
+With the counters aligned and space for a grant, the local spawn
+and blocking join construct the reservation needed for the later
+return. This argument alone leaves the intervening instructions open.
+Local changes that moved old IDs, reused a gap, returned a handle
+on refusal, ignored the failed launch, lost a detached value or
+selected another joiner all failed Lean replay.
+
+[The live join theorem](../formal/lean/audit/S1/WindowsWorkerReceipt.lean)
+derives the allocation grant and handle from an initially empty peer
+queue, a decoded spawn, a local segment and a live join. The
+[typed check](../formal/lean/audit/S1/WindowsWorkerChecked.lean)
+checks the entry and worker bodies and scans every declared launch
+target. It replays the caller and the worker through their actual
+returns. The [last worker step](../formal/lean/audit/S1/WindowsWorkerCut.lean)
+supplies the value recorded by the task machine and copied by the
+[Windows list](../formal/lean/audit/S1/WindowsWorkerSequence.lean).
+[Both outcomes](../formal/lean/audit/S1/WindowsWorkerOutcomes.lean)
+start at the same entry and capture the same arguments. The checker
+requires the same nonempty caller postconditions on the joined and
+empty-handle paths for the supplied arguments and oracle.
+
+The task plan includes three fork and registry probes. The
+[Core probe](../formal/lean/audit/S1/WindowsWorkerExecutionProbe.lean)
+checked 32 runs across both cursors and four seeds, with 128 controls
+for a different handle, refusal, detach and insufficient time.
+[The Codec fixture](../formal/lean/audit/S1/HostTypedForkPostProbe.lean)
+adds a caller to the real round-trip worker. Five U16 inputs cover
+both sides of wraparound. All five success-path claims hold after a
+join. Requiring them after a refusal fails on every input. Two shared
+clauses hold on both paths. The checker rejects a missing target in
+the untaken arm, a zero scan depth and either zero fuel bound.
+These checks cover a single typed fork.
+
+[The list theorem](../formal/lean/audit/S1/WindowsWorkerFamily.lean)
+covers any finite selection of workers already issued at a cut.
+Delete their operations and rows. A proposed history between valid
+lists is legal exactly when the remaining history and each selected
+worker's operations are legal, including the self-join check.
+[Retiring every worker](../formal/lean/audit/S1/WindowsWorkerRetire.lean)
+allows completion before or after reservation or detach. The counter
+stays at its original value if there are no other operations.
+[The registry probe](../formal/lean/audit/S1/WindowsWorkerOrdersProbe.lean)
+checked all 4,480 ways to interleave two such joins and one detach
+after a creation rollback and an allocation failure. Eleven controls
+cover rejected operations, bad effects and exhaustion of the ID space.
+
+[The combined check](../formal/lean/audit/S1/WindowsWorkerConcurrent.lean)
+gets the Windows ID from the earlier launch attempts and the value
+from the decoded worker. The trace checker reconstructs the joiner
+and copy even when other launches and a detach intervene. All ten
+Codec histories passed with handle 2 naming worker 3. The forty
+refusals include changing publication and copy together to the same
+incorrect value. Omitting any of three new audit conclusions failed.
+These are interleavings of registry operations. The cooperative
+execution still uses a single typed fork and a blocking join.
+General Core schedules, callbacks and OS behavior remain open.
+
+Reproduce the proof using the task allowances command above. For the
+plan and rejection controls, run the following from the repository root
+with the self-hosted package driver.
+
+```sh
+work=$(mktemp -d)
+sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
+  formal/native/s1_calls "$work/calls"
+sh formal/native/s1_calls/test.sh "$work/calls"
+sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
+  formal/native/s1_package "$work/stage"
+S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
+```
+
+The full list of roots was 6,968 bytes. The old 4,096-byte argument
+buffer refused it before the import walk. The scheduler now passes
+the names in a file and checks the list again after replay. The
+negative control puts a missing module after 5,120 bytes of valid
+names. The Windows x64 and Linux staging tools produced identical
+schedules and file contents for all 4,401 files across 814 layers,
+including shared dependencies and generated Echo inputs. The Windows
+x64 scheduler probe produced 12 I/O histories. The Makoto checker
+accepted the full list and rejected all 12 single-history omissions.
+
+The kernel replay checked 48,316 theorem declarations in 3,091 modules.
+The audit lists 8,855 targets and 8,852 distinct names. The earlier
+list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
+each. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target
 from each group in turn failed the audit. The native planner tests

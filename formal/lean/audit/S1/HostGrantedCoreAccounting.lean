@@ -48,7 +48,7 @@ local notation "baseDriver" => plain p pick minimum slice Raw.EchoBudget.worker 
 
 namespace CoreOnly
 open Raw.Full.Goal.Carriers.Live
-local notation "selected" => Carriers.Live.windows bs = some (p,packet,[10],10,r)
+local notation "selected" => Carriers.Live.Established bs p packet [10] 10 r
 local notation "inspectedCore" => WindowsPair.inspect bs 2 108 slice = some (p,packet,[10])
 
 theorem covers (ok : selected) (wide : 19 ≤ slice)

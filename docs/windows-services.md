@@ -393,6 +393,71 @@ Echo uses the reference service at task 10. Its [scheduler theorem](../formal/le
 covers admitted decisions in the model, including the choice to report
 a failed lock callback. It establishes neither fairness nor termination.
 
+[The replacement criterion](../formal/lean/audit/S1/HostTypedMixedReplacement.lean)
+reduces certification of another Echo driver to fault freedom and
+progress at reachable running pools after each admissible handoff.
+[The entry theorem](../formal/lean/audit/S1/HostTypedMixedMaximal.lean)
+also admits a different funded policy for each request. Neither result
+requires a scheduler choice for the other fourteen packages.
+
+[The Windows worker proof](../formal/lean/audit/S1/WindowsWorkerTable.lean)
+models registry updates under `tasks_lock`. A join reserves the result
+before waiting, even if the worker already finished. For each successfully
+launched worker removed from the modeled registry, the proof counts one
+finish and one consumption of the handle. It accounts for the value
+assigned to copying or disposal. Actual copying and callbacks depend
+on the buffer, size and supplied drop function. The model
+assumes source ownership, atomic registry changes and successful
+waits for collection. [The list proof](../formal/lean/audit/S1/WindowsWorkerRegistry.lean)
+also covers rollback when thread creation fails. The implementation
+of the lock, pointer accesses and callbacks remains open.
+
+[The reservation proof](../formal/lean/audit/S1/WindowsWorkerWait.lean)
+rules out a second recipient across an arbitrary sequence of task
+list changes. [The delivery proof](../formal/lean/audit/S1/WindowsWorkerDelivery.lean)
+starts from a checked Core worker return and a corresponding Windows
+reservation. Every list trace that postpones collection retains the
+result while the cooperative joiner is buffered. At first delivery
+the model can assign the exact value to the joiner for copying and
+permanently remove the row. The proof cannot predict when a thread
+will wake.
+
+[The ID proof](../formal/lean/audit/S1/WindowsWorkerNames.lean)
+derives the mapping from the Windows task history. A failed thread
+creation can leave a gap. Later starts cannot reuse it. In the
+[retry example](../formal/lean/audit/S1/WindowsWorkerPair.lean),
+the first attempt fails and cooperative handle 2 then names Windows
+worker 3. The [join and detach rules](../formal/lean/audit/S1/WindowsWorkerJoin.lean)
+cover both a running worker and one that has already finished.
+[The combined theorem](../formal/lean/audit/S1/WindowsWorkerMatched.lean)
+uses an earlier Core pool and a later worker return. Given matching
+counters and the caller and worker IDs, a permitted spawn followed
+by a blocking join produces the required reservation in the model.
+That argument leaves the intervening instructions unspecified.
+
+[The typed replay](../formal/lean/audit/S1/WindowsWorkerEntry.lean)
+checks those instructions for an entry with one caller and one
+worker. It follows the decoded spawn, the option match and the
+blocking join. Both Core cursors return the same result. The Windows
+list model copies the worker's value to that caller and permanently
+removes the worker. [The two-outcome check](../formal/lean/audit/S1/WindowsWorkerOutcomes.lean)
+also takes the empty-handle branch from the same spawn. The caller's
+postconditions must hold for both results on the supplied input.
+A failed allocation leaves the next Windows ID at 2. Failed thread
+creation after assigning ID 2 advances it to 3. The check requires
+both paths to fit their budgets.
+
+[The registry proof](../formal/lean/audit/S1/WindowsWorkerFamily.lean)
+separates any finite group of workers from the other operations
+on the Windows list. If the worker finishes first, the caller
+can still reserve the completed result. If the caller reserves
+first, the worker publishes to the waiting caller. In either order
+the [history checker](../formal/lean/audit/S1/WindowsWorkerConcurrent.lean)
+checks the copy against the worker return from the decoded program.
+It rejects changing both publication and copy to a different value.
+This permits arbitrary ordering of independent list operations.
+General Core schedules, native memory and OS wakeups remain open.
+
 The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
 reads the entry from that same Core and requires a body for every
 spawn target and lock callback. The [scheduler proof](../formal/lean/audit/S1/HostFuelWindows.lean)
@@ -482,7 +547,7 @@ This result starts the replay at tick 57 after both allocations.
 
 ### Checking the Windows contracts from Core alone
 
-The [source checker](../formal/lean/audit/S1/DataCarrierWindows.lean)
+The [source checker](../formal/lean/audit/S1/WindowsSourceVerified.lean)
 takes only the program bytes. With the checked Lean modules from this
 checkout and the fifteen JSON files from staging, run
 
@@ -497,9 +562,46 @@ against proved rules, including the array recipes and the fixed octet
 instance. Package names only select which proof to attempt. The
 [arithmetic fallback](../formal/lean/audit/S1/DataArithmeticMethod.lean)
 proves every transfer claim directly. The combined check covers 847
-public and five internal claims. It keeps the service at task 10 and
-checks the original clauses and recursive arguments. Use `--paired`
-separately for the release witnesses and target identities.
+public and five internal claims.
+
+[Translation](../formal/lean/audit/S1/WindowsSourceGoals.lean) reads
+the Core bytes, checks the supported fragment and justifies the five
+local call laws from their definitions. The [soundness theorem](../formal/lean/audit/S1/WindowsSourceSound.lean)
+takes validity of just the public claims. It covers admissible calls
+within the checked bounds to all 73 ordinary bodies, including 72
+postconditions on 30 bodies. For Echo it covers service safety from
+handoff with a slice of at least 19 and either an exit path or a weakly
+fair continuation. A separate replay accounts for held and reclaimed
+results at live cooperative cuts. The [paired check](../formal/lean/audit/S1/WindowsSourceQualified.lean)
+uses the witnesses and target identities from both releases. Each
+release proves the same implication for the same decoded program.
+Every [witness position](../formal/lean/audit/S1/WindowsSourcePositions.lean)
+on either target maps to the corresponding regenerated public claim.
+
+The [entry check](../formal/lean/audit/S1/WindowsSourceExecutionChecks.lean)
+uses the original bytes in both modes. It admits 71 bodies in direct
+call tables and reports the three omissions in Echo. Slots 7 and 14
+are ordinary calls in the service proof. Slot 10 uses the scheduler.
+The direct tables cover 42 ordinary and 29 host bodies. For each
+accepted call the two cursors agree on the recorded steps, return or
+limit with the same initial stock. These results concern the Lean
+models. The direct validator permits named language faults.
+
+The [launch check](../formal/lean/audit/S1/WindowsLaunchCheck.lean)
+covers 13 total ordinary entry points and 19 tests. Within each program,
+fixing the starting allocation index and call input gives a common
+sufficient depth and step bound for those launches. Every larger
+budget with sufficient fuel returns, for any host tape and allocation
+oracle. Tests return unit.
+
+The [combined source check](../formal/lean/audit/S1/WindowsAllLaunches.lean)
+also requires a retry proof for partial ordinary entries. Gate returns
+with sufficient budget exactly when the host supplies a usable byte.
+Repeating errors or zero bytes can exhaust every finite budget. Echo's
+scheduled entry starts from the decoded program, including calls that
+return or reach a limit before publication. After handoff the service
+proof gives safety and either a reachable exit or a weakly fair
+continuation for rounds with a slice of at least 19.
 
 The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
 for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)

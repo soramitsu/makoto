@@ -27,7 +27,9 @@ build() { # DIRECTORY
     brief
 }
 verify() { # DIRECTORY
-    verify_out=$(released "$1")
+    # A Windows release pointer preserves the spelling of the package path.
+    # Both it and a release symlink must name the same absolute generation.
+    verify_out=$(released "$work/$1")
     json --package "$1" verify --unreviewed "$verify_out/history.ofuda" "$verify_out/history"
     brief
 }

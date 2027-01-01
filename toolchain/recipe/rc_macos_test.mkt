@@ -771,7 +771,7 @@ fn unlinked(text: &[u8], words: &[u8]) -> bool uses alloc {
     let mut list = diag::diagnostics();
     let mut other = diag::diagnostics();
     let rest = fill(b"{}-imports:\n0x0000 _exit (from libSystem)\n",&text,b"",b"");
-    let first = rc_macos::check_libraries(&text,rc_macos::NO_SANITIZER,b"",&mut list);
+    let first = rc_macos::check_libraries(&text,rc_macos::NO_SANITIZER,b"",b"",&mut list);
     let second = rc_macos::check_imports(&rest,b"",&mut other);
     let known = rc_base::either(words.len() == 0,b"the checked host program links a dynamic library other than libSystem",&words);
     let closed = rc_base::either(words.len() == 0,b"unrecognized linked import inventory",&words);
@@ -812,7 +812,7 @@ fn a_program_loads_libsystem_alone() uses alloc {
     for k in 0usize..2 {
         let text = rc_base::either(k == 0,&EARLIER,&LATER);
         let mut list = diag::diagnostics();
-        assert rc_macos::check_libraries(&text,rc_macos::NO_SANITIZER,b"",&mut list) && diag::count(&list) == 0;
+        assert rc_macos::check_libraries(&text,rc_macos::NO_SANITIZER,b"",b"",&mut list) && diag::count(&list) == 0;
         let other = fill(b"{}                         /usr/lib/libz.1.dylib\n",&text,b"",b"");
         assert unlinked(&other,b"");
     }
@@ -825,16 +825,16 @@ fn a_program_loads_libsystem_alone() uses alloc {
     assert unlinked(&bytes,&head);
     // Less than the heading, which the imports then do not follow.
     let mut list = diag::diagnostics();
-    assert !rc_macos::check_libraries(b"program [arm64]:\n    missing LC_UUID load command",rc_macos::NO_SANITIZER,b"",&mut list) && once(&list,b"C0713",&head);
+    assert !rc_macos::check_libraries(b"program [arm64]:\n    missing LC_UUID load command",rc_macos::NO_SANITIZER,b"",b"",&mut list) && once(&list,b"C0713",&head);
     let mut why = diag::diagnostics();
     assert !rc_macos::check_imports(b"",b"",&mut why) && once(&why,b"C0713",&head);
     let mut short = diag::diagnostics();
-    assert !rc_macos::check_libraries(b"program [arm64]:\n-linked_dylibs:\n",rc_macos::NO_SANITIZER,b"",&mut short) && once(&short,b"C0713",&head);
+    assert !rc_macos::check_libraries(b"program [arm64]:\n-linked_dylibs:\n",rc_macos::NO_SANITIZER,b"",b"",&mut short) && once(&short,b"C0713",&head);
 }
 
 fn instrumented(text: &[u8], sanitizer: usize, directory: &[u8], words: &[u8]) -> bool uses alloc {
     let mut list = diag::diagnostics();
-    let good = rc_macos::check_libraries(&text,sanitizer,&directory,&mut list);
+    let good = rc_macos::check_libraries(&text,sanitizer,&directory,b"",&mut list);
     if words.len() == 0 { return good && diag::count(&list) == 0; }
     let whole = fill(b"the instrumented test does not link exactly libSystem and its sanitizer: {}",&words,b"",b"");
     !good && once(&list,b"C0713",&whole)
@@ -864,8 +864,61 @@ fn an_instrumented_test_loads_its_sanitizer_too() uses alloc {
         let two = fill(b"\"/usr/lib/libSystem.B.dylib\", \"{}\"",&library,b"",b"");
         assert instrumented(&without,kind,&place,&two);
         let mut list = diag::diagnostics();
-        assert !rc_macos::check_libraries(&text,rc_macos::NO_SANITIZER,&place,&mut list) && once(&list,b"C0713",b"the checked host program links a dynamic library other than libSystem");
+        assert !rc_macos::check_libraries(&text,rc_macos::NO_SANITIZER,&place,b"",&mut list) && once(&list,b"C0713",b"the checked host program links a dynamic library other than libSystem");
     }
+}
+
+#[test]
+fn the_image_has_one_complete_sanitizer_path() uses alloc {
+    // A thin arm64 executable with LC_UUID, LC_RPATH and LC_MAIN.
+    let words = [0xfeedfacfu32,0x100000c,0,2,3,72,0,0,
+        0x1b,24,0,0,0,0, 0x8000001c,24,12,0,0,0, 0x80000028,24,0,0,0,0];
+    let mut image = [0u8;104];
+    for i in 0usize..words.len() { assert std::little_endian::store32(&mut image,4*i,words[i]); }
+    let place = b"/clang/lib";
+    for i in 0usize..place.len() { image[68+i] = place[i]; }
+    assert rc_macos::sanitizer_path(&image,&place);
+    assert !rc_macos::sanitizer_path(&image,b"/other/lib") && !rc_macos::sanitizer_path(&image,b"/clang");
+    // An older inspector lists the two libraries alone. Only the measured
+    // path in the image can complete that check, never replace a reported path.
+    let report = fill(b"{}@rpath/libclang_rt.asan_osx_dynamic.dylib\n",&EARLIER,b"",b"");
+    let mut good = diag::diagnostics();
+    assert rc_macos::check_libraries(&report,rc_macos::ADDRESS,&place,&image,&mut good);
+    let mut foreign = diag::diagnostics();
+    assert !rc_macos::check_libraries(&report,rc_macos::THREAD,&place,&image,&mut foreign);
+    let bad = fill(b"{}-rpaths:\n/wrong\n",&report,b"",b"");
+    let mut paths = diag::diagnostics();
+    assert !rc_macos::check_libraries(&bad,rc_macos::ADDRESS,&place,&image,&mut paths);
+    for n in 0usize..104 { assert !rc_macos::sanitizer_path(&image[0..n],&place); }
+
+    // Header, command count and extent, missing path, offset, padding and sizes.
+    let offsets = [0usize,4,12,16,16,20,20,36,56,60,64,79,84,84];
+    let wrong = [0u8,7,1,2,4,64,80,0,27,8,13,1,0,32];
+    for i in 0usize..offsets.len() {
+        let at = offsets[i];
+        let saved = image[at];
+        image[at] = wrong[i];
+        assert !rc_macos::sanitizer_path(&image,&place);
+        image[at] = saved;
+    }
+    // All three commands fit, but the last one is unaligned.
+    image[20] = 71; image[84] = 23;
+    assert !rc_macos::sanitizer_path(&image,&place);
+    image[20] = 72; image[84] = 24;
+    image[78] = 120;
+    assert rc_macos::sanitizer_path(&image,b"/clang/libx");
+    image[79] = 120;
+    assert !rc_macos::sanitizer_path(&image,b"/clang/libxx");
+    image[78] = 0; image[79] = 0;
+    for i in 68usize..78 { image[i] = 0; }
+    assert !rc_macos::sanitizer_path(&image,b"");
+    for i in 0usize..place.len() { image[68+i] = place[i]; }
+
+    // A second path is forbidden even when both are identical.
+    for i in 0usize..24 { let b = image[56+i]; image[80+i] = b; }
+    assert !rc_macos::sanitizer_path(&image,&place);
+    image[93] = 120;
+    assert !rc_macos::sanitizer_path(&image,&place);
 }
 
 #[test]

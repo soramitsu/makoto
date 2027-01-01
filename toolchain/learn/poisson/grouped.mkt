@@ -11,6 +11,7 @@ mod monitor;
 // 3,history,w1,w2,w3       then count1,count2,count3,total
 // 4,issue,step,freshness,0 then sample_end,available,value per observation
 // 5,series_count,0         then issue,step,freshness,count and count triples per series
+// 6,series_count,0         as 5 with lower,upper,available,value per observation
 fn line(row: &mut [u64], floating: bool) -> Option<usize> uses io {
     let mut field = [0u8; 128];
     let mut n = 0usize;
@@ -82,10 +83,13 @@ fn instrument(cmd: &[u64]) -> Option<()> uses io {
     Some(())
 }
 
-fn append_instrument(header: &[u64], rows: &[u64], results: &mut Vec<u64>) -> Option<()> uses alloc {
-    if header.len() != 4 || header[3] != (rows.len()/3) as u64 { return None; }
+fn append_instrument(header: &[u64], width: usize, rows: &[u64],
+                     results: &mut Vec<u64>) -> Option<()> uses alloc {
+    if header.len() != 4 || (width != 3 && width != 4) || header[3] != (rows.len()/width) as u64 {
+        return None;
+    }
     let mut output = [0u64; 6];
-    monitor::describe(header[0], header[1], header[2], &rows, &mut output)?;
+    monitor::describe_rows(header[0], header[1], header[2], width, &rows, &mut output)?;
     if !vec_try_reserve(&mut results, 6) { return None; }
     for i in 0usize..6 { vec_push(&mut results, output[i]); }
     Some(())
@@ -96,18 +100,19 @@ fn append_instrument(header: &[u64], rows: &[u64], results: &mut Vec<u64>) -> Op
 fn instruments(cmd: &[u64]) -> Option<()> uses alloc, io {
     if cmd[1] == 0 || cmd[1] > 65536 || cmd[2] != 0 { return None; }
     let count = cmd[1] as usize;
+    let width = if cmd[0] == 6 { 4usize } else { 3usize };
     let mut results: Vec<u64> = vec_new();
     let mut header = [0u64; 4];
-    let mut samples = [0u64; 576];
+    let mut samples = [0u64; 768];
     let mut left = 1000000u64;
     for i in 0usize..count {
         if line(&mut header, false)? != 4 || header[3] > 192 || header[3] > left { return None; }
         left -= header[3];
         let n = header[3] as usize;
         for j in 0usize..n {
-            if line(&mut samples[3*j..3*j+3], false)? != 3 { return None; }
+            if line(&mut samples[width*j..width*j+width], false)? != width { return None; }
         }
-        append_instrument(&header, &samples[0..3*n], &mut results)?;
+        append_instrument(&header, width, &samples[0..width*n], &mut results)?;
     }
     if line(&mut header, false)? != 0 { return None; }
     for i in 0usize..count {
@@ -128,22 +133,34 @@ fn independent_instruments() uses alloc {
     let full = [1920u64,10,10,192];
     let empty = [100u64,1,5,0];
     let stale = [100u64,1,5,1];
-    match append_instrument(&full, &rows, &mut results) { Some(_) => {}, None => { assert false; }, }
-    match append_instrument(&empty, &rows[0..0], &mut results) { Some(_) => {}, None => { assert false; }, }
-    match append_instrument(&stale, &rows[0..3], &mut results) { Some(_) => {}, None => { assert false; }, }
+    match append_instrument(&full, 3, &rows, &mut results) { Some(_) => {}, None => { assert false; }, }
+    match append_instrument(&empty, 3, &rows[0..0], &mut results) { Some(_) => {}, None => { assert false; }, }
+    match append_instrument(&stale, 3, &rows[0..3], &mut results) { Some(_) => {}, None => { assert false; }, }
     let expected = [6u64,63,1,150,100,1, 0,0,0,0,0,0, 1,0,0,0,0,0];
     assert results.len() == expected.len();
     for i in 0usize..expected.len() { assert results[i] == expected[i]; }
-    match append_instrument(&full, &rows[0..3], &mut results) { None => {}, Some(_) => { assert false; }, }
+    match append_instrument(&full, 3, &rows[0..3], &mut results) { None => {}, Some(_) => { assert false; }, }
     rows[1] = 100;
-    match append_instrument(&stale, &rows[0..3], &mut results) { None => {}, Some(_) => { assert false; }, }
+    match append_instrument(&stale, 3, &rows[0..3], &mut results) { None => {}, Some(_) => { assert false; }, }
     assert results.len() == expected.len();
+}
+
+#[test]
+fn refuse_invalid_interval_series() uses alloc {
+    let mut results: Vec<u64> = vec_new();
+    let header = [100u64,8,20,1];
+    let valid = [90u64,92,95,1];
+    let edge = [95u64,96,97,2];
+    match append_instrument(&header, 4, &valid, &mut results) { Some(_) => {}, None => { assert false; }, }
+    match append_instrument(&header, 4, &edge, &mut results) { None => {}, Some(_) => { assert false; }, }
+    match append_instrument(&header, 4, &valid[0..3], &mut results) { None => {}, Some(_) => { assert false; }, }
+    assert results.len() == 6 && results[0] == 0;
 }
 
 fn run() -> Option<()> uses alloc, io {
     let mut cmd = [0u64; 5];
     let header = line(&mut cmd, false)?;
-    if cmd[0] == 5 && header == 3 { return instruments(&cmd); }
+    if (cmd[0] == 5 || cmd[0] == 6) && header == 3 { return instruments(&cmd); }
     if cmd[0] == 4 && header == 5 { return instrument(&cmd); }
     if cmd[0] == 3 && header == 5 { return concentration(&cmd); }
     let fit = cmd[0] == 0;

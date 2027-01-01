@@ -153,6 +153,15 @@ transcript() {
     done
 }
 
+# The host supplies the message for a missing file in both text and JSON.
+expected_output() {
+    if [ -n "$windows" ]; then
+        sed 's/No such file or directory (os error 2)/The system cannot find the file specified. (os error 2)/g'
+    else
+        cat
+    fi
+}
+
 # expect STATUS TEXT ARGUMENT ... : TEXT is all that the formatter prints.
 expect() {
     want=$1
@@ -160,7 +169,7 @@ expect() {
     shift 2
     rc=0
     "$tmp/makoto-fmt" "$@" > "$tmp/out" 2>&1 || rc=$?
-    printf '%s\n' "$text" > "$tmp/text"
+    printf '%s\n' "$text" | expected_output > "$tmp/text"
     diff -u "$tmp/text" "$tmp/out" || fail "makoto-fmt $*"
     [ "$rc" -eq "$want" ] || fail "makoto-fmt $*: status $rc"
 }
@@ -180,7 +189,8 @@ driver() {
     cd "$tmp/work"
     packages
     transcript "$tmp/makoto-fmt" > "$tmp/transcript"
-    diff -u "$here/cases/driver.txt" "$tmp/transcript"
+    expected_output < "$here/cases/driver.txt" > "$tmp/expected"
+    diff -u "$tmp/expected" "$tmp/transcript"
 
     # Named files, which need no package.
     printf 'fn  f(){}\n' > one.mkt

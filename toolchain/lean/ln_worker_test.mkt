@@ -34,9 +34,16 @@ fn worker(path: &[u8], body: &[u8]) uses alloc,fs {
     let _written = rewritten(&name,&body);
 }
 
-fn program(root: &[u8], name: &[u8], body: &[u8]) -> Vec<u8> uses alloc,fs {
-    let path = below(&root,&name);
-    let _made = host::write_new(&path,b"#!/bin/sh\nexec /bin/sh -eu \"$0.body\" \"$@\"\n",0o755);
+fn program(root: &[u8], name: &[u8], body: &[u8]) -> Vec<u8> uses alloc,env,fs {
+    let mut path = below(&root,&name);
+    if host::windows() {
+        put(&mut path,b".exe");
+        let dir = host::temporary();
+        let runner = below(&dir,b"worker.exe");
+        assert os_link(&runner,runner.len(),&path,path.len()) == 0;
+    } else {
+        let _made = host::write_new(&path,b"#!/bin/sh\nexec /bin/sh -eu \"$0.body\" \"$@\"\n",0o755);
+    }
     worker(&path,&body);
     path
 }
@@ -50,7 +57,7 @@ fn folder(root: &[u8], name: &[u8]) -> Vec<u8> uses alloc,fs {
 const COPY: [u8; 70] = b"test -s \"$5\"; printf '%s' \"$4\" > \"$6\"; printf 'sidecar' > \"$6.private\"";
 const AUDIT: [u8; 103] = b"test \"$1\" = audit-base; test \"$5\" = 2; test -s \"$6\"; printf '%s\\n' '{\"verdict\":\"accepted\",\"axioms\":[]}'";
 
-pub fn fixture(root: &[u8]) -> Toolchain uses alloc,fs {
+pub fn fixture(root: &[u8]) -> Toolchain uses alloc,env,fs {
     let support = folder(&root,b"support");
     let producer = folder(&root,b"producer");
     let library = folder(&root,b"lib");
@@ -196,9 +203,18 @@ fn published_modules_are_separate_and_a_receipt_can_be_withdrawn() uses alloc,en
     let two = below(&root,b"two");
     let digest = ln_base::snapshot(&t,&base,&two);
     assert is(&digest,b"W0003 compiled module digest mismatch");
-    let link = below(&root,b"elsewhere");
-    assert host_calls::sys_rename(&name,&link,true) == 0;
-    assert host_calls::sys_symlink(&link,&name) == 0;
+    if host::windows() {
+        // Windows can move a link, but only the shell can make one.
+        let dir = host::temporary();
+        let link = below(&dir,b"elsewhere");
+        let prepared = below(&dir,b"sidecar-link");
+        assert host_calls::sys_rename(&name,&link,true) == 0;
+        assert host_calls::sys_rename(&prepared,&name,true) == 0;
+    } else {
+        let link = below(&root,b"elsewhere");
+        assert host_calls::sys_rename(&name,&link,true) == 0;
+        assert host_calls::sys_symlink(&link,&name) == 0;
+    }
     let three = below(&root,b"three");
     let linked = ln_base::snapshot(&t,&base,&three);
     assert is(&linked,b"W0003 expected a regular verifier base file");

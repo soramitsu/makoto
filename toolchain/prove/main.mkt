@@ -994,21 +994,6 @@ fn based(t: &Toolchain, identity: &[u8], w: &mut World, x: &Whole, files: &Sourc
     pv_second::base(&mut w,&x.list,&t,&identity,&x.definitions,&d,g,&x.bound.goals,&at,keep,&mut out)
 }
 
-// The Lean of this run. A run that --expect-plan approved goes on with the
-// approved one only.
-fn required(r: &Reporter, w: &World, x: &Whole, files: &Sources, at: &Place, carried: &Object, out: &mut Diagnostics) -> ln_toolchain::Toolchain uses alloc,env,fs,io,time {
-    let mut why = diag::diagnostics();
-    let t = ln_toolchain::locate(&carried,&mut why);
-    if pv_second::other(&t,&at) {
-        let mut d = cert_value::new();
-        let g = listed(&w,&x,&files,&mut d);
-        pv_second::changed(&r,&t,&carried,&at,&d,g,&why,&mut out);
-        return ln_toolchain::missing();
-    }
-    if !t.good { ln_toolchain::lacking(&why,&mut out); }
-    t
-}
-
 fn carrier() -> Object uses alloc,env,fs {
     let mut problem: Vec<u8> = vec_new();
     rc_archive::load(&mut problem)
@@ -1022,7 +1007,7 @@ fn completed(failed: &mut Diagnostics, r: &mut Reporter, o: &Options, w: &mut Wo
     // A script that an earlier revision left behind is only a hint here.
     let p = pv_scripts::plans(&w,&x.list,&x.bound.goals,&at.list,&o.roots,true,&mut failed)?;
     let carried = carrier();
-    let t = required(&r,&w,&x,&files,&at,&carried,&mut failed);
+    let t = pv_kernel::authenticated(&r,&carried,&at.approved,true,&mut failed);
     if !t.good { return None; }
     let known = refusal(&mut r,&o.lean_refused,&mut failed);
     if !known || diag::count(&failed) > 0 { return None; }
@@ -1183,13 +1168,13 @@ fn leaned(r: &mut Reporter, o: &Options, w: &mut World, x: &Whole, files: &Sourc
     let goals = cert_value::canonical(&d,g);
     if o.mode == GOALS {
         if !opened(&mut r,&o.output) || !kept(&mut r,&o.output,b"goals.json",&goals) { return INFRASTRUCTURE; }
-        // A release refuses the assumptions first. That needs no Lean. A
-        // verification compares them with the certificate at a later step.
+        // A release refuses assumptions before invoking Lean. Verification
+        // still needs the authenticated kernel to compare the new ledger.
         if x.ledger.entries.len() > 0 && o.step.len() == 0 { return 0; }
         if o.told { let words = amount(&x); cmd_report::status(&r,b"Ukehi",&words); }
     }
     let carried = carrier();
-    let t = required(&r,&w,&x,&files,&at,&carried,&mut failed);
+    let t = pv_kernel::authenticated(&r,&carried,&at.approved,o.mode != GOALS,&mut failed);
     if !t.good { return reported(&mut r,&o,&failed,&files); }
     let identity = pv_kernel::identity(&t,&carried);
     let plans = plan_list(&p);

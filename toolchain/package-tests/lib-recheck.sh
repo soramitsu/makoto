@@ -1,7 +1,7 @@
 # A command with --expect-plan measures the Lean installation again after its
 # proof run, and refuses if a file of the approved kernel is another one. The
-# installation is a private copy, which changes as soon as the tool reports
-# its approval. RECEIPTS is the directory where the tool keeps the receipts of
+# installation is a private copy. Change it either at approval or after the
+# proof stage has authenticated it. RECEIPTS is where the tool keeps receipts of
 # the compiled modules that it trusts later. An installed tool has it beside
 # itself. Another directory would make every check for no receipt pass.
 # shellcheck shell=sh
@@ -9,7 +9,22 @@
 . "$here/lib.sh"
 lean=toolchains/leanprover--lean4---v4.30.0
 [ -x "$elan/$lean/bin/lean" ] || skip 'because the pinned Lean 4.30.0 is not installed'
-verifier=$(dirname "$(dirname "$tool")")/share/makoto/formal/saniwa
+prefix=$(dirname "$(dirname "$tool")")
+verifier=$prefix/share/makoto/formal/saniwa
+if [ -d "$verifier" ] && [ -z "${RECEIPTS:-}" ]; then
+    # issued_none compares the entire receipt directory. Give each part
+    # its own verifier so concurrent checks cannot issue receipts here.
+    private=${log%/*}/installed
+    mkdir -p "$private/bin" "$private/libexec"
+    cp "$tool" "$makotoc" "$private/bin/"
+    cp -R "$prefix/libexec/makoto" "$private/libexec/"
+    (cd "$prefix" && find share/makoto/formal/saniwa -name .lake -prune -o -print |
+        cpio -pdm --quiet "$private")
+    tool=$private/bin/${tool##*/}
+    makotoc=$private/bin/${makotoc##*/}
+    verifier=$private/share/makoto/formal/saniwa
+    must test -f "$verifier/lakefile.toml"
+fi
 [ -d "$verifier" ] || verifier=$root/formal/saniwa
 receipts=${RECEIPTS:-$verifier/.lake/base-receipts}
 installed=$(CDPATH='' cd "$elan/$lean" && pwd -P)
@@ -21,6 +36,12 @@ must test ! -L "elan/$lean"
 must test "$(CDPATH='' cd "elan/$lean/lib" && pwd -P)" = "$(pwd -P)/elan/$lean/lib"
 added=$work/elan/$lean/lib/added-after-approval
 export ELAN_HOME="$work/elan" KAMOTSU_EVIDENCE_CACHE=off KAMOTSU_JOBS=2
+# Several checks expect the same exit status. Keep the step and diagnostics
+# in the job log if any of them fails before the transcript is compared.
+trap 'if [ "$?" != 0 ] && [ -f said ]; then
+    tail -n 1 "$log/index" >&2
+    cat said errors >&2
+fi' EXIT
 # A function that only Lean proves, with a name that no earlier run has used,
 # so that no receipt of an earlier run names a base of this one.
 counter=count_$$_$(date +%s)
@@ -45,8 +66,8 @@ approve() { # PACKAGE COMMAND ARGUMENT ...
     must test ${#approved} = 71
 }
 add() { must test ! -e "$added"; printf added > "$added"; }
-keep_it() { :; }
-# Run a command, and do ACTION when it says that the plan is the approved one.
+# A release authenticates Lean for its goals before starting the proof run.
+# Wait for the proof stage itself when testing the check after that run.
 watch() { # ACTION PACKAGE ARGUMENT ...
     action=$1 watched=$2
     shift 2
@@ -54,17 +75,24 @@ watch() { # ACTION PACKAGE ARGUMENT ...
     mkfifo stream
     "$tool" --message-format json --package "$watched" "$@" > stream 2> errors &
     child=$!
-    gates=0
+    gates=0 starts=0
     : > said
     while IFS= read -r text; do
         printf '%s\n' "$text" >> said
         case $text in
-        *'"kind":"status"'*'matches --expect-plan'*) gates=$((gates+1)); $action ;;
+        *'"kind":"status"'*'matches --expect-plan'*)
+            gates=$((gates+1))
+            if [ "$action" = add ]; then add; fi ;;
+        *'"kind":"status"'*'proof stage authenticated the approved Lean kernel'*)
+            must test "$gates" = 1
+            starts=$((starts+1))
+            if [ "$action" = later ]; then add; fi ;;
         esac
     done < stream
     status=0
     wait "$child" || status=$?
     must test $gates = 1
+    if [ "$action" = add ]; then must test "$starts" = 0; else must test "$starts" = 1; fi
 }
 messages() { grep '"kind":"diagnostic"' said | grep -v '"severity":"note"'; }
 says() { for text do must grep -qF -- "$text" said; done; }
@@ -73,6 +101,16 @@ none_held='this run issued no receipt for its replay base and kept no copy of it
 withdrawn='this run issued no receipt for its replay base and kept no copy of it; a receipt held for a base with the same contents, such as a copy cached by a run without approval, is withdrawn'
 rechecked() { sed -n 's/.*"kind":"kernel-recheck".*/&/p' said; }
 field() { rechecked | sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p"; }
+early() {
+    watch add "$@"
+    must test "$status" = 1
+    grep '"kind":"plan-approval"' said | must grep -q '"matched":true'
+    must test "$(messages | sed -n 's/.*"code":"\([^"]*\)".*/\1/p')" = K0007
+    says 'refused before the proof run' 'Lean distribution does not match'
+    silent '"kind":"kernel-recheck"' '"kind":"check"' '"kind":"release"'
+    issued_none
+    rm "$added"
+}
 late() { # WHAT_IT_SAYS_OF_RECEIPTS
     must test "$status" = 1
     grep '"kind":"plan-approval"' said | must grep -q '"matched":true'
