@@ -191,6 +191,10 @@ without a partial report.
 For a checked package, use the installed [Kamotsu search](../toolchain/learn/minimize_command/lmin_command.mkt).
 Kamotsu checks the package and starts its matching `learn-minimize` helper.
 The helper records the checked model identity and each measured cost.
+The search requires a POSIX host to fork the interpreter and communicate
+over a local socket pair. The Windows package includes the checked helper.
+It validates the objective and reports `K0603` before starting a search
+or writing a checkpoint. You can still use `learn --inspect` on a saved history.
 Run these commands from the repository root with a complete installation
 on `PATH`.
 
