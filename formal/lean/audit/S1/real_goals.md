@@ -6532,6 +6532,80 @@ the read-count check on each path. These results still require the
 specific fork, switch, yield, join and refusal structure, the supported
 postcondition generator and sufficient execution budgets.
 
+### Immediate joins and repeated yields
+
+[Pauses.obligations](WindowsPausesGoals.lean) starts with the original
+bytes and a successful finite domain and transcript construction.
+The validity premise reads only the ordered obligations for the
+two exits at each leaf. The conclusion is [Contract](WindowsPausesContract.lean)
+for every admissible argument satisfying the source preconditions,
+every input stream and every scheduling seed and allocation stream.
+[Pauses.decoded](WindowsPausesContract.lean) gives the corresponding
+statement without requiring an executable argument enumeration.
+The companion functions still use the ordinary proof table.
+
+[The scan](WindowsPausesTypedScan.lean) checks the builtin declaration,
+instruction and switch at each yield. [The typed path](WindowsPausesTypedBody.lean)
+charges exactly one tick per yield before the join, preserves worker
+accounting and installs the returned value. A zero count requires the
+join at the beginning of the success arm. [Refusal](WindowsPausesTyped.lean)
+retains the original rollback proof. [The scheduler](WindowsPausesRun.lean)
+uses both continuations to generate the scripts and checks delivery,
+the final clock, tape consumption and removal of both frames. A worker
+can start after a yield or when the join blocks. The optional
+[exact set check](WindowsPausesRunsExact.lean) witnesses each of the
+`k + 1` granted orders and the refusal at both cursors. Establishing
+this set alone makes no claim about the truth of a postcondition.
+
+[The work list](WindowsPausesTree.lean) initially contains only the
+empty word. Each probe costs one unit and uses the prefix with EOF
+as the default suffix. When both paths stay within that prefix,
+[the input theorem](WindowsPausesInput.lean) preserves the obligations
+and the decision on any other suffix. Otherwise all 257 one-symbol
+extensions replace the pending word. [Each stream](WindowsPausesPartition.lean)
+matches exactly one final word. [Pauses.atCall](WindowsPausesSelect.lean)
+replays the matching evidence on the original stream. Changing the
+word, the return site or the order of the obligations can invalidate
+the record even if every replacement proposition holds.
+
+[The capacity proof](WindowsPausesCapacity.lean) bounds the work by
+the number of nodes in the complete tree at the fuel-derived width.
+[Pauses.existsReplay](WindowsPausesCertificate.lean) uses this bound
+to relate existence of an accepted adaptive record to the universal
+goals. The executable check can use a smaller work budget. It fails
+on an unfinished traversal, a missing return or a failed exploration.
+Nested spawns, instructions interspersed with yields, blocking reads
+and native runtime correspondence are outside this rule.
+
+### Ordinary execution before spawn
+
+[Prelude.decoded](WindowsPreludeUniversal.lean) permits the number
+of instructions before the spawn and the number of yields on success
+to depend on the argument and input. Translation must succeed and
+the actual generated obligations must hold for each admitted call
+and each word of the proved width. There is no assumption about
+which prefix length the program takes on any particular stream.
+
+[The typed walk](WindowsPreludeTypedWalk.lean) records a control
+answer for each ordinary step. [The two arms](WindowsPreludeTyped.lean)
+start from the same captured transfer. They share all changes to
+the caller's store and input. [The contract](WindowsPreludeSound.lean)
+retains the original argument values for old expressions. Before
+the spawn [the caller runs alone](WindowsPreludeRunSolo.lean).
+[The scheduler](WindowsPreludeRun.lean) must consume exactly the
+recorded answers at task 1 before using the first allocation bit.
+A block exit can take a scheduler decision without costing a raw tick.
+
+[The bound](WindowsPreludeChoices.lean) uses scheduler fuel for the
+prefix plus the larger of the refusal fuel and the sum of the worker
+and continuation fuel. [Each prefix step](WindowsPreludeWalkInput.lean)
+reads at most one input symbol. [The suffix theorem](WindowsPreludeTransport.lean)
+recovers the same ordered evidence and scheduler leaves for any
+stream agreeing through this bound. Unread input may differ. This
+rule does not require a finite argument product. It still requires
+a single fork in the entry, a handle switch and a consuming join
+after zero or more yields on the successful path.
+
 ### Schedules for ordinary Windows launches
 
 [LaunchTape.sourceSound](WindowsLaunchReplay.lean) takes the original

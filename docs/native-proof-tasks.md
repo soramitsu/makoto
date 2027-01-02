@@ -46117,8 +46117,51 @@ proves existence of a verified table for a prepared finite domain.
 The fuel bound can be too large for practical enumeration. The probes
 use the separately checked read count to justify a smaller width.
 
+[Pauses.obligations](../formal/lean/audit/S1/WindowsPausesGoals.lean)
+extends the single-fork rule to zero or more consecutive yields before
+the consuming join. It relates the validity of the emitted obligations
+to the decoded caller's contract over every admitted argument and
+input stream. [The schedule check](../formal/lean/audit/S1/WindowsPausesRun.lean)
+covers every seed, allocation stream and starting offset. The optional
+[seed check](../formal/lean/audit/S1/WindowsPausesRunsExact.lean)
+also requires witnesses for all `k + 2` orders, including refusal.
+
+The [adaptive traversal](../formal/lean/audit/S1/WindowsPausesTree.lean)
+starts with an empty prefix for each argument tuple. A longer read on
+either path causes a split into 257 children. [The partition proof](../formal/lean/audit/S1/WindowsPausesPartition.lean)
+gives one matching leaf per stream. A failed probe or exhausted node
+budget leaves the invocation unchecked. [The construction](../formal/lean/audit/S1/WindowsPausesCertificate.lean)
+derives a sufficient budget from the full tree without building it.
+
+[The new probe](../formal/lean/audit/S1/WindowsPausesProbe.lean)
+checked 0, 1, 2, 5 and 12 yields on constructed Core. Seeds 0, 2 and 6
+witnessed all four orders at two yields. Missing or duplicate witnesses
+that left an order uncovered failed. On a refusal that reads again
+only after EOF, 515 probes covered 513 leaves, compared with 66,049
+words at uniform width two. A cap of 514 failed. A changed clause
+failed only for EOF followed by 255. Reordered, truncated and altered
+rows, malformed calls and short execution budgets also failed.
+General task bodies, host interaction and native scheduler
+correspondence remain open.
+
+[Prelude.decoded](../formal/lean/audit/S1/WindowsPreludeUniversal.lean)
+permits ordinary instructions before the spawn. The number of prefix
+steps and yields may depend on the arguments and input. Both branches
+share the same post-prefix store and transfer. [The input proof](../formal/lean/audit/S1/WindowsPreludeEntryInput.lean)
+accounts for reads before spawn once. [The scheduler](../formal/lean/audit/S1/WindowsPreludeRun.lean)
+charges the prefix to the caller and reserves the first allocation
+draw for the spawn. [The regression](../formal/lean/audit/S1/WindowsPreludeProbe.lean)
+took five steps on byte 37 and six on EOF on the same Core. Both
+paths updated 250 to 31. Replaying the wrong lengths, changing the
+original argument or using an uninitialized local failed.
+
 The extended Codec task passed all 65,536 U16 inputs. A second pass checked both returns
 against addition modulo 65,536 and counted 196,608 terminal schedules.
+[The direct-join and two-yield checks](../formal/lean/audit/S1/WindowsScheduleProbe.lean)
+likewise covered every U16 argument. The worker returned the original
+value and both caller paths matched the wrapping sum. The two checks
+counted 131,072 and 262,144 terminal schedules, respectively. The added
+task entry is a test fixture around the original Codec round trip.
 The [launch check](../formal/lean/audit/S1/WindowsLaunchReplayProbe.lean)
 also runs on the original 15 packages. It consumed 3,315 answers in
 2,666 ticks across 13 total entries, 19 tests and one returning Gate
@@ -46151,7 +46194,7 @@ allowances command.
 
 ```sh
 export LEAN_PATH=/tmp/s1-task-levels
-for probe in WindowsDomainProbe WindowsPrefixProbe; do
+for probe in WindowsDomainProbe WindowsPrefixProbe WindowsPausesProbe WindowsPreludeProbe; do
   lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/$probe.lean"
 done
 lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
@@ -46160,7 +46203,7 @@ lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
   "$audit/WindowsLaunchReplayProbe.lean" /tmp/s1-task/inputs/*.json
 lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
   "$audit/WindowsLaunchClockProbe.lean" /tmp/s1-task/inputs/files.json
-for mode in --all-inputs --all-results; do
+for mode in --all-inputs --all-results --direct-join --two-yields; do
   lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
     "$audit/WindowsScheduleProbe.lean" "$mode" /tmp/s1-task/inputs/codec.json
 done
@@ -46180,22 +46223,23 @@ sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
 S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
 ```
 
-The full list of roots was 7,176 bytes. The old 4,096-byte argument
+The full list of 298 roots was 7,242 bytes. The old 4,096-byte argument
 buffer refused it before the import walk. The scheduler now passes
 the names in a file and checks the list again after replay. The
 negative control puts a missing module after 5,120 bytes of valid
 names. The Windows x64 and Linux staging tools produced identical
-schedules and file contents for all 4,495 files across 816 layers,
+schedules and file contents for all 4,533 files across 828 layers,
 including shared dependencies and generated Echo inputs. The Windows
 x64 scheduler probe produced 12 I/O histories. The Makoto checker
 accepted the full list and rejected all 12 single-history omissions.
 
-The audit counted 49,209 theorem declarations in 3,185 modules.
-The incremental kernel replays checked 16 domain and input modules,
+The audit counted 49,603 theorem declarations in 3,223 modules.
+The latest incremental kernel replay checked all 38 new modules.
+Earlier replays checked 16 domain and input modules,
 17 prefix modules, 20 invocation and schedule modules, 12 launch
-modules and eight clock modules. The audit lists 9,102 targets and
-9,099 distinct names. Each of ten additional omission controls failed.
-The three preceding batches checked 12 other omissions.
+modules and eight clock modules. The audit lists 9,205 targets and
+9,202 distinct names. Each of 15 additional omission controls failed.
+The four preceding batches checked 22 other omissions.
 The list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
 each. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768

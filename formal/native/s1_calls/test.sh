@@ -178,6 +178,31 @@ sed 's/256 bytes/255 bytes/' prefixes >bad
 reject probe task-levels WindowsPrefixProbe bad
 sed 's/two overreads/one overread/' prefixes >bad
 reject probe task-levels WindowsPrefixProbe bad
+printf '%s\n' 'Checked 0, 1, 2, 5 and 12 yields, every worker position and both allocation outcomes.' \
+    'Replayed both cursors and EOF. Rejected wrong counts, malformed calls and short budgets.' \
+    'Rejected stale or altered evidence and a false contract on each branch.' \
+    'Verified 513 input prefixes in 515 probes. Rejected 514 and a false claim after EOF.' \
+    'Witnessed all four orders at two yields with seeds 0, 2 and 6. Rejected incomplete sets.' >pauses
+"$bin" probe task-levels WindowsPausesProbe pauses >result
+test "$(cat result)" = ok
+sed '1d' pauses >bad
+reject probe task-levels WindowsPausesProbe bad
+sed 's/515 probes/514 probes/' pauses >bad
+reject probe task-levels WindowsPausesProbe bad
+sed 's/0, 2 and 6/0, 2 and 2/' pauses >bad
+reject probe task-levels WindowsPausesProbe bad
+printf '%s\n' 'Replayed a five-step byte read, branch and mutable update before zero or three yields.' \
+    'Checked both input cursors, worker positions and old values. Rejected false and stale claims.' \
+    'Rejected wrong prefix lengths, short budgets and an uninitialized local.' \
+    'Matched five and six steps on the same Core. Rejected swapped lengths and preserved unread input.' >prelude
+"$bin" probe task-levels WindowsPreludeProbe prelude >result
+test "$(cat result)" = ok
+sed '4d' prelude >bad
+reject probe task-levels WindowsPreludeProbe bad
+sed 's/five and six/five and five/' prelude >bad
+reject probe task-levels WindowsPreludeProbe bad
+sed 's/old values/new values/' prelude >bad
+reject probe task-levels WindowsPreludeProbe bad
 printf '%s\n' '13 total entries, 19 tests and one Gate retry consumed 3,315 answers in 2,666 ticks.' \
     'Rejected 33 short schedules, 132 changed observations and a Gate run without a usable byte.' >launched
 "$bin" probe task-levels WindowsLaunchReplayProbe launched >result

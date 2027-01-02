@@ -684,6 +684,28 @@ execution budgets. A worker and a resumed parent share the same stream. The [pro
 uses constructed Core and includes EOF followed by another byte.
 This proof does not cover arbitrary task bodies or blocking I/O.
 
+[The repeated yield rule](../formal/lean/audit/S1/WindowsPausesGoals.lean)
+also accepts a direct join and any finite sequence of consecutive
+task yields before joining. It checks every instruction and the
+original return clauses. The [adaptive table](../formal/lean/audit/S1/WindowsPausesReplay.lean)
+extends a prefix only if the worker and resumed caller together, or
+the fallback alone, need another byte. EOF is an input choice at
+every position. A [constructed example](../formal/lean/audit/S1/WindowsPausesProbe.lean)
+needed 513 leaves to cover a second read after EOF. It rejected
+a false promise on that path and incomplete schedule witnesses.
+The rule still requires an immediate single spawn, a handle switch
+and terminating continuations with sufficient budgets.
+
+[The pre-spawn rule](../formal/lean/audit/S1/WindowsPreludeUniversal.lean)
+also allows the caller to run ordinary instructions before the fork.
+Both launch outcomes inherit the resulting store and input position.
+The number of steps before spawn can depend on the input. A
+[regression](../formal/lean/audit/S1/WindowsPreludeProbe.lean) checked
+a read, branch and mutable update, including the original argument
+in the return clauses. This rule still requires a single spawn and
+a checked handle switch. Its universal input proof uses a conservative
+fuel bound. The adaptive table above applies to the immediate spawn.
+
 The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
 for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)
 tracks the remaining allocation, task and host semantics under S1-04,

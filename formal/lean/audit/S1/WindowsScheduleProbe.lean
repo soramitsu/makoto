@@ -1,4 +1,5 @@
-import WindowsDomainCertificate
+import WindowsPausesGoals
+import WindowsPausesRunsExact
 
 /-! Insert a genuine TaskYield between the successful switch and join.
     The typed replay of this same Core supplies both answer streams.
@@ -32,21 +33,23 @@ private def make (label : String) (types : List Schema.Ty) (mode : ParamMode)
   ⟨⟨"main",label⟩,false,false,false,false,[],[⟨0,mode⟩],word,locals,
     [],[],none,[],effects,body,none,false,span⟩
 
-private def bytes (p : Program) (op : SyncOp := .TaskYield) (recover := false) : IO (List UInt8) := do
+private def bytes (p : Program) (op : SyncOp := .TaskYield) (recover := false)
+    (k : Nat := 1) : IO (List UInt8) := do
   let task := Schema.Ty.Task word
   let joinFn := {make "join" [task] .Value [.Thread] none with
     name := ⟨"@builtin","task_join"⟩,intrinsic := some (.Sync .TaskJoin)}
   let pause := {joinFn with
     name := ⟨"@builtin","task_yield"⟩,intrinsic := some (.Sync op),locals := [],params := [],ret := .Unit}
-  let good : Raw.Block := [
-    ⟨.Call none (.Fn (p.fns.length+1)) [] [],2,span⟩,
-    ⟨.Call (some 3) (.Fn p.fns.length) [.Value (.Move 2)] [],3,span⟩,
-    ⟨.Let 4 (.Binary .AddWrap (.Copy 3) (.Const (.Int "17" .U16))),4,span⟩,
-    ⟨.Assign ⟨0,[]⟩ (.Copy 4),5,span⟩,⟨.Return (some (.Copy 0)),6,span⟩]
+  let yields : Raw.Block := (List.range k).map fun j =>
+    ⟨.Call none (.Fn (p.fns.length+1)) [] [],j+2,span⟩
+  let good : Raw.Block := yields ++ [
+    ⟨.Call (some 3) (.Fn p.fns.length) [.Value (.Move 2)] [],k+2,span⟩,
+    ⟨.Let 4 (.Binary .AddWrap (.Copy 3) (.Const (.Int "17" .U16))),k+3,span⟩,
+    ⟨.Assign ⟨0,[]⟩ (.Copy 4),k+4,span⟩,⟨.Return (some (.Copy 0)),k+5,span⟩]
   let bad : Raw.Block := if recover then [
-    ⟨.Let 4 (.Binary .AddWrap (.Copy 0) (.Const (.Int "17" .U16))),7,span⟩,
-    ⟨.Assign ⟨0,[]⟩ (.Copy 4),8,span⟩,⟨.Return (some (.Copy 0)),9,span⟩]
-    else [⟨.Return (some (.Copy 0)),7,span⟩]
+    ⟨.Let 4 (.Binary .AddWrap (.Copy 0) (.Const (.Int "17" .U16))),k+6,span⟩,
+    ⟨.Assign ⟨0,[]⟩ (.Copy 4),k+7,span⟩,⟨.Return (some (.Copy 0)),k+8,span⟩]
+    else [⟨.Return (some (.Copy 0)),k+6,span⟩]
   let body : Raw.Block := [⟨.Spawn 1 10 [.Copy 0],0,span⟩,
     ⟨.Switch (.Move 1) [⟨.Bind 1 [some 2],good⟩,⟨.None,bad⟩],1,span⟩]
   let parent := {make "add" [word,.Option task,task,word,word] .RefMut
@@ -267,6 +270,21 @@ private def checkEntry (bs invalid : List UInt8) (n fuel : Nat) : IO Unit := do
 
 end
 
+private def repeated (p : Program) (k : Nat) (inputs : List Nat) : IO Unit := do
+  let common ← bytes p .TaskYield true k
+  let some d := Fork.Domain.prepare common 64 65536 | fail "task domain"
+  unless d.inputs.length == 65536 do fail "missing argument"
+  for n in inputs do
+    let q : Fork.Invocation.Request := ⟨64,budget,[number n .U16],Calls.noInput,sizes,codes,128,4⟩
+    let some a := Fork.Pauses.row k d q | fail "missing task result"
+    unless Fork.Invocation.accepts q a && a.yes.worker.value == number n .U16 &&
+        a.yes.parent.value == number ((n+17)%65536) .U16 &&
+        a.no.out.value == a.yes.parent.value && a.leaves.length == k+2 do
+      fail s!"wrong result or schedule count at {n}"
+    if n % 4096 == 0 || n == 65535 || n == 65519 then
+      unless (Fork.Pauses.verify k common q a.grant a.refusal).isSome &&
+        (Fork.Pauses.exactOrders k common q [0,2,6]).isSome do fail "evidence"
+
 def main (args : List String) : IO Unit := do
   let file ← match args with
     | [root] => pure (if root.endsWith "codec.json" then System.FilePath.mk root
@@ -279,6 +297,12 @@ def main (args : List String) : IO Unit := do
   let some p := Raw.decode released | fail "Codec"
   let some helper := p.fns[10]? | fail "round trip"
   unless p.package == "codec" && helper.name.name == "round_trip" do fail "wrong input"
+  if args.head? == some "--direct-join" || args.head? == some "--two-yields" then
+    let k := if args.head? == some "--direct-join" then 0 else 2
+    repeated p k (List.range 65536)
+    IO.println s!"Matched 65,536 wrapping sums at {k} yields and {65536*(k+2)} terminal schedules."
+    return
+  for k in [0,2] do repeated p k [0,17,65518,65519,65535]
   let bs ← bytes p
   let common ← bytes p .TaskYield true
   if args.head? == some "--all-inputs" then
