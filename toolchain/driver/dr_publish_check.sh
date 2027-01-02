@@ -25,7 +25,7 @@ if [ ! -x "$program" ]; then
     # The module paths have no blanks.
     # shellcheck disable=SC2086
     sh toolchain/build-tool.sh "$compiler" toolchain/driver/dr_publish_test.mkt "$program" --host \
-        --std "byte_index bytes decimal directory file_args file_buffer file_snapshot fs git_tree hex little_endian path sha256 unicode utf8" -- $modules
+        --std "byte_index byte_writer bytes decimal directory file_args file_buffer file_snapshot float_shortest fs git_tree hex json little_endian path sha256 unicode utf8" -- $modules
 fi
 mkdir "$tmp/work"
 "$program" race "$tmp/work" "$rounds"
