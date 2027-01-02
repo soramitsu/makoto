@@ -11,7 +11,7 @@ static m_u64 shr(m_u64 a,m_u32 b,m_u64 max){check(b<(max==255?8:max==65535?16:ma
 static void f_print_bytes(m_slice s){check(fwrite(s.data,1,s.len,stdout)==s.len);}
 static void f_print_str(m_slice s){f_print_bytes(s);}
 static void f_print_uint(m_u64 n){check(printf("%llu",(unsigned long long)n)>=0);}
-static void f_println(void){check(putchar(10)!=EOF);}
+static void f_println(void){check(putchar(10)!=EOF && fflush(stdout)==0);}
 m_u64 f_260_probe(m_u64 v_high, m_u64 v_w, m_u64 v_x, m_u64 v_y, m_u64 v_z) {
 m_u64 t340_345 = v_high;
 m_u64 t348_350 = v_w;
