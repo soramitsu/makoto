@@ -9,7 +9,7 @@ set_option autoImplicit false
 set_option maxHeartbeats 6000000
 set_option maxRecDepth 8192
 
-private def same (a b : Goal.Obligation) : Decidable (a = b) := by
+def sameObligation (a b : Goal.Obligation) : Decidable (a = b) := by
   cases a
   cases b
   rw [Goal.Obligation.mk.injEq]
@@ -17,7 +17,7 @@ private def same (a b : Goal.Obligation) : Decidable (a = b) := by
 
 def verify (bs : List UInt8) (q : Request) (grant refusal : List Goal.Obligation) :
     Option Report := do
-  let _ : DecidableEq Goal.Obligation := same
+  let _ : DecidableEq Goal.Obligation := sameObligation
   let a ← translate bs q
   guard (grant = a.grant ∧ refusal = a.refusal)
   guard (accepts q a)

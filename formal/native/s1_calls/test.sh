@@ -152,6 +152,17 @@ sed '3d' scheduled >bad
 reject probe task-levels WindowsScheduleProbe bad
 sed 's/15 bad/14 bad/' scheduled >bad
 reject probe task-levels WindowsScheduleProbe bad
+printf '%s\n' 'Checked 256 U8 calls and 512 Bool, I8 and Unit tuples in order.' \
+    'Rejected short budgets, partial domains and a contract false only at input 255.' \
+    'Replayed 1,024 obligations on two streams. Rejected eight edits and a false transcript.' >domain
+"$bin" probe task-levels WindowsDomainProbe domain >result
+test "$(cat result)" = ok
+sed '3d' domain >bad
+reject probe task-levels WindowsDomainProbe bad
+sed 's/256 U8/255 U8/' domain >bad
+reject probe task-levels WindowsDomainProbe bad
+sed 's/two streams/one stream/' domain >bad
+reject probe task-levels WindowsDomainProbe bad
 printf '%s\n' 'Four grant pairs, nine orders and 64 seeded replays matched logs, IDs and results.' \
     'Rejected short fuel, a skipped retry ID, an incomplete refusal and two wrong script tags.' \
     'Matched 64 shifted oracle windows on the source cursor. Rejected two incomplete sets of seeds.' >draws

@@ -20,7 +20,7 @@ theorem yieldContract [Goal.Meaning]
   simp only [verifyYield,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
     Option.pure_def,Option.some.injEq,Prod.exists,Prod.mk.injEq] at ok
   obtain ⟨p,entry,f,result,exec,_,post,rfl,rfl,rfl⟩ := ok
-  simp only [executeYield,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
+  simp only [executeYield,yieldAt,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
     Option.pure_def,Option.some.injEq,Prod.mk.injEq] at exec
   obtain ⟨p,dec,entry,root,_,good,_,_,f,atFn,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,_,
     result,_,_,_,rfl,rfl,rfl,rfl⟩ := exec

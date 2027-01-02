@@ -36,14 +36,19 @@ structure Report where
   refusal : List Goal.Obligation
   leaves : List Final
 
-def translate (bs : List UInt8) (q : Request) : Option Report := do
-  let (_,_,t) ← verifyTable bs
-  let (p,i,r,no) ← execute bs q.depth q.budget q.args q.input q.sizes q.deniedFuel
+def assemble (q : Request) (t : Packet) (run : Option (Schema.Program × Nat × JoinResults × Denial))
+    (explore : Draws.Inputs Raw.Full.Value → Option (List Final)) : Option Report := do
+  let (p,i,r,no) ← run
   let gs ← questions p i no.caller q.args r.parent
   let hs ← questions p i no.caller q.args no.out
-  let zs ← Draws.verify bs q.depth q.budget q.codes q.fuel (script r no)
+  let zs ← explore (script r no)
   guard (zs.all (observed r no))
   return ⟨p,i,t,r,no,gs,hs,zs⟩
+
+def translate (bs : List UInt8) (q : Request) : Option Report := do
+  let (_,_,t) ← verifyTable bs
+  assemble q t (execute bs q.depth q.budget q.args q.input q.sizes q.deniedFuel)
+    (Draws.verify bs q.depth q.budget q.codes q.fuel)
 
 structure GeneratedAt (bs : List UInt8) (q : Request) (a : Report) : Prop where
   table : verifyTable bs = some (a.core,a.entry,a.table)
@@ -58,7 +63,7 @@ structure GeneratedAt (bs : List UInt8) (q : Request) (a : Report) : Prop where
 variable {bs : List UInt8} {q : Request} {a : Report}
 
 theorem reconstructed (ok : translate bs q = some a) : GeneratedAt bs q a := by
-  simp only [translate,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
+  simp only [translate,assemble,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
     Option.pure_def,Option.some.injEq,Prod.exists] at ok
   obtain ⟨u,j,t,side,p,i,r,no,ran,gs,first,hs,second,zs,tree,_,all,rfl⟩ := ok
   obtain ⟨rep,root,_⟩ := evaluated ran

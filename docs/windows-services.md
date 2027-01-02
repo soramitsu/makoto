@@ -495,6 +495,16 @@ bodies and the specifications, lemmas and examples retain their
 original indices. The two invocation rows per return do not discharge
 the entry for arbitrary inputs or change the released Codec packet.
 
+The [finite call rule](../formal/lean/audit/S1/WindowsDomainContract.lean)
+checks this task shape across a complete product of unit, Boolean
+and integer arguments. It requires empty entry preconditions, no
+recognized byte reader and enough budget for every call. A cap below
+the product size fails before enumeration. The [replay check](../formal/lean/audit/S1/WindowsDomainCertificate.lean)
+compares each argument tuple and both ordered lists of obligations.
+One transcript suffices for every input stream. The extended Codec
+entry passed at all 65,536 U16 values. This separate rule leaves the
+ordinary plan and the classification of the released packages unchanged.
+
 The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
 reads the entry from that same Core and requires a body for every
 spawn target and lock callback. The [scheduler proof](../formal/lean/audit/S1/HostFuelWindows.lean)

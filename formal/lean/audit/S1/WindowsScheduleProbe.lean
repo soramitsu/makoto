@@ -1,4 +1,4 @@
-import WindowsInvocationVerify
+import WindowsDomainCertificate
 
 /-! Insert a genuine TaskYield between the successful switch and join.
     The typed replay of this same Core supplies both answer streams.
@@ -281,6 +281,26 @@ def main (args : List String) : IO Unit := do
   unless p.package == "codec" && helper.name.name == "round_trip" do fail "wrong input"
   let bs ← bytes p
   let common ← bytes p .TaskYield true
+  if args.head? == some "--all-inputs" then
+    let q : Fork.Invocation.Request := ⟨64,budget,[],Calls.noInput,sizes,codes,128,4⟩
+    if (Fork.Domain.prepare common 64 65535).isSome then fail "short cap"
+    let some k := Fork.Domain.check common q 65536 | fail "full task domain"
+    unless k.inputs.length == 65536 && k.entry == 13 && Fork.Stdin.quiet k.core do
+      fail "coverage"
+    IO.println "Checked both task returns at all 65,536 U16 inputs."
+    return
+  if args.head? == some "--all-results" then
+    let q : Fork.Invocation.Request := ⟨64,budget,[],Calls.noInput,sizes,codes,128,4⟩
+    let some k := Fork.Domain.prepare common 64 65536 | fail "task domain"
+    for n in [0:65536] do
+      let xs := [number n .U16]
+      let some a := Fork.Domain.row k q xs | fail "missing task result"
+      unless Fork.Invocation.accepts {q with args := xs} a &&
+          a.yes.parent.value == number ((n+17)%65536) .U16 &&
+          a.no.out.value == a.yes.parent.value && a.leaves.length == 3 do
+        fail s!"wrong result or schedule count at {n}"
+    IO.println "Matched 65,536 wrapping sums on both paths and 196,608 terminal schedules."
+    return
   let some (decoded,_) := Goal.WindowsMeaning.Execution.check common [13] | fail "task contracts"
   unless decoded.entry == some 13 &&
       HostLive.StaticFlow.Dynamic.Declared.Split.Plan.Generated.remaining decoded == some [13] do

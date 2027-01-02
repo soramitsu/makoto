@@ -26,12 +26,9 @@ def yieldSite (p : Schema.Program) (cfg : Raw.Config Raw.Window) : Bool :=
     | _ => false
   | _ => false
 
-def executeYield (bs : List UInt8) (depth : Nat) (b : Raw.Budget)
+def yieldAt (p : Schema.Program) (fid : Nat) (b : Raw.Budget)
     (args : List Raw.Full.Value) (input : Calls.Oracle) (sizes : Sizes) :
     Option (Schema.Program × Nat × Func × JoinResults) := do
-  let p ← Raw.decodeAll bs
-  let fid ← p.entry
-  guard (Registry.checks p depth && Registry.defined p fid)
   guard (0 < b.depth ∧ sizes.prefixSteps = 0 ∧ sizes.beforeArm = 0 ∧ sizes.beforeJoin = 0)
   let f ← p.fns[fid]?
   let cfg ← Raw.beginAt Raw.machine p fid
@@ -51,6 +48,14 @@ def executeYield (bs : List UInt8) (depth : Nat) (b : Raw.Budget)
   let result ← close p b f sizes tr pause.state tr.parent dst
   guard (Rejoin.agrees p tr.parent tr result.worker)
   return (p,fid,f,result)
+
+def executeYield (bs : List UInt8) (depth : Nat) (b : Raw.Budget)
+    (args : List Raw.Full.Value) (input : Calls.Oracle) (sizes : Sizes) :
+    Option (Schema.Program × Nat × Func × JoinResults) := do
+  let p ← Raw.decodeAll bs
+  let fid ← p.entry
+  guard (Registry.checks p depth && Registry.defined p fid)
+  yieldAt p fid b args input sizes
 
 def verifyYield (bs : List UInt8) (depth : Nat) (b : Raw.Budget)
     (args : List Raw.Full.Value) (input : Calls.Oracle) (sizes : Sizes) :
@@ -88,7 +93,7 @@ theorem yieldBody
   simp only [verifyYield,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
     Option.pure_def,Option.some.injEq,Prod.exists,Prod.mk.injEq] at ok
   obtain ⟨p,entry,f,result,exec,_,post,rfl,rfl,rfl⟩ := ok
-  simp only [executeYield,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
+  simp only [executeYield,yieldAt,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
     Option.pure_def,Option.some.injEq,Prod.mk.injEq] at exec
   obtain ⟨p,_,entry,_,_,_,_,⟨deep,pre,early,late⟩,f,atFn,cfg,init,store,prep,
     _,room,tr,read,h,choice,_,fits,_,site,_,⟨status,mark⟩,dst,join,_,space,

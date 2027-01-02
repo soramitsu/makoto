@@ -6454,6 +6454,35 @@ The [comparison](WindowsInvocationVerify.lean) also checks the
 ordered terms, sites, binders and hypotheses of both supplied lists.
 This leaves arbitrary task entries and general call coverage open.
 
+### Complete scalar calls to a yielding task
+
+[Domain.prepare](WindowsDomainPlan.lean) decodes the program and checks
+the ordinary companion once. It requires empty entry preconditions.
+[The product](WindowsDomainProduct.lean) checks each scalar cardinality
+and the overall limit before constructing the tuples. The list contains
+[exactly the admissible inputs](WindowsDomainAdmissible.lean), once
+each. Signed integers use machine word order. The empty product has
+one tuple. Each row agrees with translation from the original bytes,
+including when translation fails.
+
+[Domain.equivalent](WindowsDomainContract.lean) assumes a successful
+plan and no declaration recognized as a byte reader. It relates all
+generated obligations on one input stream to correctness on every
+stream, for every admissible call satisfying the original preconditions.
+The proof obtains a model from the ordinary check. It transports the
+[successful and declined executions](WindowsStdinReturn.lean) and keeps
+the same postconditions, launch observations and schedule tree.
+The depth and execution budgets remain fixed. A missing computation
+fails the check.
+
+[Domain.record](WindowsDomainRecord.lean) includes false obligations.
+[Domain.replayedAt](WindowsDomainReplay.lean) recovers a unique row
+and its two verified return lists for each argument tuple.
+[Domain.verified](WindowsDomainCertificate.lean) characterizes successful
+replay with the stream check. The transcript here is a list of Lean
+values. Serialized package evidence and other task shapes still need
+separate justification.
+
 [The file check](HostTypedBindingsPair.lean) recomputes each Core
 digest, ordered base and certificate address. It checks the build
 record of the kernel against the toolchain, compares definition
