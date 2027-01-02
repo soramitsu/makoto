@@ -46099,13 +46099,25 @@ clock replies require separate [clock replay](../formal/lean/audit/S1/HostTypedC
 The paired theorem still depends on qualifying both releases.
 General concurrent host behavior and the native runtime remain open.
 
-Reproduce the launch check and both longer Codec checks after the
-task allowances command.
+[The timed launch rule](../formal/lean/audit/S1/WindowsLaunchClockPublic.lean)
+reconstructs the readings from the host history of a successful
+reservation call. If the clock accepts the wakeups, there is one
+schedule with the forecast clock and log. Otherwise both clock
+players refuse. [Five Files cases](../formal/lean/audit/S1/WindowsLaunchClockProbe.lean)
+matched 40 replays on the machine and source cursors with two seeds
+and two sufficient budgets. The probe rejected 20 short runs, five
+wrong wake codes and five incompatible replies. Multiple concurrent
+timers remain open.
+
+Reproduce the launch, clock and longer Codec checks after the task
+allowances command.
 
 ```sh
 export LEAN_PATH=/tmp/s1-task-levels
 lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
   "$audit/WindowsLaunchReplayProbe.lean" /tmp/s1-task/inputs/*.json
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
+  "$audit/WindowsLaunchClockProbe.lean" /tmp/s1-task/inputs/files.json
 for mode in --all-inputs --all-results; do
   lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
     "$audit/WindowsScheduleProbe.lean" "$mode" /tmp/s1-task/inputs/codec.json
@@ -46126,22 +46138,22 @@ sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
 S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
 ```
 
-The full list of roots was 7,100 bytes. The old 4,096-byte argument
+The full list of roots was 7,125 bytes. The old 4,096-byte argument
 buffer refused it before the import walk. The scheduler now passes
 the names in a file and checks the list again after replay. The
 negative control puts a missing module after 5,120 bytes of valid
 names. The Windows x64 and Linux staging tools produced identical
-schedules and file contents for all 4,469 files across 815 layers,
+schedules and file contents for all 4,477 files across 816 layers,
 including shared dependencies and generated Echo inputs. The Windows
 x64 scheduler probe produced 12 I/O histories. The Makoto checker
 accepted the full list and rejected all 12 single-history omissions.
 
-The audit counted 48,964 theorem declarations in 3,159 modules.
+The audit counted 48,994 theorem declarations in 3,167 modules.
 The incremental kernel replays checked 15 domain and input modules,
-20 invocation and schedule modules and 12 launch modules. The audit
-lists 9,018 targets and 9,015 distinct names. Removing each of eight
-selected targets in turn failed the audit. The
-list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
+20 invocation and schedule modules, 12 launch modules and eight clock
+modules. The audit lists 9,033 targets and 9,030 distinct names.
+Removing each of 12 selected targets in turn failed the audit.
+The list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
 each. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target

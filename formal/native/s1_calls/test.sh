@@ -173,6 +173,16 @@ sed 's/3,315/3,314/' launched >bad
 reject probe task-levels WindowsLaunchReplayProbe bad
 sed 's/33 short/32 short/' launched >bad
 reject probe task-levels WindowsLaunchReplayProbe bad
+printf '%s\n' 'Five Files schedules matched 40 clock replays on both cursors.' \
+    'Rejected 20 short replays, five wrong codes and five incompatible wake replies.' >clocked
+"$bin" probe task-levels WindowsLaunchClockProbe clocked >result
+test "$(cat result)" = ok
+sed '2d' clocked >bad
+reject probe task-levels WindowsLaunchClockProbe bad
+sed 's/40 clock/39 clock/' clocked >bad
+reject probe task-levels WindowsLaunchClockProbe bad
+sed 's/20 short/19 short/' clocked >bad
+reject probe task-levels WindowsLaunchClockProbe bad
 printf '%s\n' 'Four grant pairs, nine orders and 64 seeded replays matched logs, IDs and results.' \
     'Rejected short fuel, a skipped retry ID, an incomplete refusal and two wrong script tags.' \
     'Matched 64 shifted oracle windows on the source cursor. Rejected two incomplete sets of seeds.' >draws

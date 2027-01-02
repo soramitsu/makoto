@@ -653,6 +653,15 @@ counts answers. A run may consume more answers than ticks.
 Files requires a separate check. Its [observed run](../formal/lean/audit/S1/WindowsLaunchObservedRuns.lean)
 agrees on the result, elapsed ticks and consumption of the supplied
 answers. Replaying its original clock statuses uses the [clock rule](../formal/lean/audit/S1/HostTypedClockMixed.lean).
+
+The [timed launch proof](../formal/lean/audit/S1/WindowsLaunchClockPublic.lean)
+also derives the full schedule for Files when the recorded sleep
+statuses and deadlines are compatible with the scheduler. The
+[checker](../formal/lean/audit/S1/WindowsLaunchClockCheck.lean)
+reconstructs the clock readings from the host history. An incompatible
+sleep makes both clock replays fail even when the typed host call
+returns. Five Files cases matched the original result, clock, elapsed
+ticks and reply log on both cursors.
 Echo's service entry still uses the service proof.
 
 The [combined source check](../formal/lean/audit/S1/WindowsAllLaunches.lean)

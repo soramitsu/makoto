@@ -6509,6 +6509,26 @@ separate [clock theorem](HostTypedClockMixed.lean) uses the history
 of the actual run to decide whether the clock replies are compatible.
 An observed return alone cannot establish clock compatibility.
 
+### Exact replay with clock replies
+
+[Timed.check](WindowsLaunchClockCheck.lean) reads the declared entry
+from the request and checks that function in the decoded registry.
+It reconstructs the clock readings from the typed execution and
+forecasts wakeups with the actual scheduler codes. With the registry
+check in place, success is [equivalent](WindowsLaunchClockVerified.lean)
+to a successful clock launch on the machine cursor.
+
+[The step proof](WindowsLaunchClockStep.lean) includes suspension and
+resumption of the single runnable task. [Induction](WindowsLaunchClockDrive.lean)
+gives a singleton tree for a compatible forecast. [The entry theorem](WindowsLaunchClockEntry.lean)
+preserves the return, seed, elapsed ticks, final clock and reply log
+on both cursors. It excludes every shorter tree budget. Every spawn
+stream and offset gives the same run because no spawn bit is consumed.
+The [public implication](WindowsLaunchClockPublic.lean) also preserves
+the original release positions when the paired hypotheses hold.
+It covers successful HostReserve calls, including those outside the
+timer scan. It leaves simultaneous timers on multiple tasks open.
+
 [The file check](HostTypedBindingsPair.lean) recomputes each Core
 digest, ordered base and certificate address. It checks the build
 record of the kernel against the toolchain, compares definition
