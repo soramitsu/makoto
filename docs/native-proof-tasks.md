@@ -46082,10 +46082,30 @@ It replays 1,024 obligations on two streams. Eight edits failed, as
 did a contract false only at input 255. The extended Codec task
 passed all 65,536 U16 inputs. A second pass checked both returns
 against addition modulo 65,536 and counted 196,608 terminal schedules.
-Repeat the two longer checks after the task allowances command.
+The [launch check](../formal/lean/audit/S1/WindowsLaunchReplayProbe.lean)
+also runs on the original 15 packages. It consumed 3,315 answers in
+2,666 ticks across 13 total entries, 19 tests and one returning Gate
+invocation. Gate received two zero bytes followed by 29. A stream
+of zeros reached the limit. Removing one step failed for each of
+the 33 schedules. Changing each order, residual script, draw list or
+tick count failed all 132 checks.
+
+[The source theorem](../formal/lean/audit/S1/WindowsLaunchReplay.lean)
+retains the public claims, the total launch bounds and Echo's service
+result. Fourteen programs passed the timer scan. On those programs
+the typed execution itself determines the complete single-task
+schedule. Files passed the check for the observed run. Its original
+clock replies require separate [clock replay](../formal/lean/audit/S1/HostTypedClockMixed.lean).
+The paired theorem still depends on qualifying both releases.
+General concurrent host behavior and the native runtime remain open.
+
+Reproduce the launch check and both longer Codec checks after the
+task allowances command.
 
 ```sh
 export LEAN_PATH=/tmp/s1-task-levels
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
+  "$audit/WindowsLaunchReplayProbe.lean" /tmp/s1-task/inputs/*.json
 for mode in --all-inputs --all-results; do
   lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
     "$audit/WindowsScheduleProbe.lean" "$mode" /tmp/s1-task/inputs/codec.json
@@ -46106,21 +46126,21 @@ sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
 S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
 ```
 
-The full list of roots was 7,080 bytes. The old 4,096-byte argument
+The full list of roots was 7,100 bytes. The old 4,096-byte argument
 buffer refused it before the import walk. The scheduler now passes
 the names in a file and checks the list again after replay. The
 negative control puts a missing module after 5,120 bytes of valid
 names. The Windows x64 and Linux staging tools produced identical
-schedules and file contents for all 4,457 files across 814 layers,
+schedules and file contents for all 4,469 files across 815 layers,
 including shared dependencies and generated Echo inputs. The Windows
 x64 scheduler probe produced 12 I/O histories. The Makoto checker
 accepted the full list and rejected all 12 single-history omissions.
 
-The audit counted 48,906 theorem declarations in 3,147 modules.
-The incremental kernel replay checked the 15 new modules and 20
-invocation and schedule modules. The audit lists 8,991 targets
-and 8,988 distinct names. Removing any of four selected targets for
-coverage, stream transport, soundness or replay failed the audit. The
+The audit counted 48,964 theorem declarations in 3,159 modules.
+The incremental kernel replays checked 15 domain and input modules,
+20 invocation and schedule modules and 12 launch modules. The audit
+lists 9,018 targets and 9,015 distinct names. Removing each of eight
+selected targets in turn failed the audit. The
 list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
 each. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768

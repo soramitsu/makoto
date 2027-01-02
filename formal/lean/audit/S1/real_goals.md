@@ -6483,6 +6483,32 @@ replay with the stream check. The transcript here is a list of Lean
 values. Serialized package evidence and other task shapes still need
 separate justification.
 
+### Schedules for ordinary Windows launches
+
+[LaunchTape.sourceSound](WindowsLaunchReplay.lean) takes the original
+public obligations and the same validation, launch and retry checks
+as the Windows program theorem. It keeps the Echo result and the
+original total launch bounds. The paired theorem retains every
+public witness position on both architectures.
+
+[The induction on drive](WindowsLaunchTapeDrive.lean) constructs the
+singleton scheduler tree for a successful typed execution with local
+effects. [The entry rule](WindowsLaunchTapeEntry.lean) applies it
+under the timer scan. Both cursors consume exactly the typed answers
+for every seed and spawn allocation stream. No spawn bit is consumed.
+[Gate](WindowsLaunchTapeRetry.lean) retains the condition on a usable
+reply and the original behavior when it never arrives.
+
+[The executable check](WindowsLaunchObserved.lean) also handles a
+specific host run outside the timer scan. It checks the return type,
+schedule, result, ticks and complete consumption. [The proof](WindowsLaunchObservedRuns.lean)
+recovers every answer on both cursors, including the absence of
+leftovers on other tasks. [The threshold](WindowsLaunchThreshold.lean)
+is exact for every replay budget. For programs with timers, the
+separate [clock theorem](HostTypedClockMixed.lean) uses the history
+of the actual run to decide whether the clock replies are compatible.
+An observed return alone cannot establish clock compatibility.
+
 [The file check](HostTypedBindingsPair.lean) recomputes each Core
 digest, ordered base and certificate address. It checks the build
 record of the kernel against the toolchain, compares definition

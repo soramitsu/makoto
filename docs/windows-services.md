@@ -641,6 +641,20 @@ sufficient depth and step bound for those launches. Every larger
 budget with sufficient fuel returns, for any host tape and allocation
 oracle. Tests return unit.
 
+The [launch replay theorem](../formal/lean/audit/S1/WindowsLaunchReplay.lean)
+connects these results to the same decoded program and the witness
+positions on both architectures. For total launches it retains the
+typed host history and checks how the two cursors handle clock replies.
+Fourteen programs pass the timer scan. There the typed answers alone
+determine a single schedule for each successful HostReserve call,
+including a returning Gate retry. The [fuel bound](../formal/lean/audit/S1/WindowsLaunchThreshold.lean)
+counts answers. A run may consume more answers than ticks.
+
+Files requires a separate check. Its [observed run](../formal/lean/audit/S1/WindowsLaunchObservedRuns.lean)
+agrees on the result, elapsed ticks and consumption of the supplied
+answers. Replaying its original clock statuses uses the [clock rule](../formal/lean/audit/S1/HostTypedClockMixed.lean).
+Echo's service entry still uses the service proof.
+
 The [combined source check](../formal/lean/audit/S1/WindowsAllLaunches.lean)
 also requires a retry proof for partial ordinary entries. Gate returns
 with sufficient budget exactly when the host supplies a usable byte.

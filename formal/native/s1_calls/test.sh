@@ -163,6 +163,16 @@ sed 's/256 U8/255 U8/' domain >bad
 reject probe task-levels WindowsDomainProbe bad
 sed 's/two streams/one stream/' domain >bad
 reject probe task-levels WindowsDomainProbe bad
+printf '%s\n' '13 total entries, 19 tests and one Gate retry consumed 3,315 answers in 2,666 ticks.' \
+    'Rejected 33 short schedules, 132 changed observations and a Gate run without a usable byte.' >launched
+"$bin" probe task-levels WindowsLaunchReplayProbe launched >result
+test "$(cat result)" = ok
+sed '2d' launched >bad
+reject probe task-levels WindowsLaunchReplayProbe bad
+sed 's/3,315/3,314/' launched >bad
+reject probe task-levels WindowsLaunchReplayProbe bad
+sed 's/33 short/32 short/' launched >bad
+reject probe task-levels WindowsLaunchReplayProbe bad
 printf '%s\n' 'Four grant pairs, nine orders and 64 seeded replays matched logs, IDs and results.' \
     'Rejected short fuel, a skipped retry ID, an incomplete refusal and two wrong script tags.' \
     'Matched 64 shifted oracle windows on the source cursor. Rejected two incomplete sets of seeds.' >draws
