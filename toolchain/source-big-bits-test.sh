@@ -98,6 +98,8 @@ source=$work/big_bits.mkt
 spec=$work/big_bits.spec.mkt
 sed '1,/^#file __std_big_bits$/d; /^#spec /,$d' "$work/input" | sed '$d' > "$source"
 sed '1,/^#spec __std_big_bits$/d' "$work/input" > "$spec"
+cmp "$source" "$(dirname "$0")/source-pinned/standard/big_bits.mkt"
+cmp "$spec" "$(dirname "$0")/source-pinned/standard/big_bits.spec.mkt"
 cat "$source" > "$pkg/src/test.mkt"
 sed '/match result/{s/Some(bytes)/Some(digits)/;s/bytes.len()/digits.len()/;}' "$spec" > "$pkg/src/test.spec.mkt"
 check 1f1f02e0539fd9e2952733aee20035f48a7fed1f5747625fc00496aadedd6f90

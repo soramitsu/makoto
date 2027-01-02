@@ -1,7 +1,7 @@
 #!/bin/sh
-# The two historical imports are part of the pinned input, including the
-# reserved __std_ module names. Build the same tools against those sources
-# in a private directory. Nothing from this directory is installed.
+# Replay the receipts with the frozen standard table in the bootstrap tools.
+# Build a second pair with the checkout sources in a private directory.
+# Both pairs resolve real imports, including the reserved __std_ names.
 set -eu
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 bin=$(CDPATH='' cd "$1" && pwd -P)
@@ -13,10 +13,11 @@ trap 'exit 1' HUP INT TERM
 seed=$bin/makoto-seed
 driver=$bin/makoto-package
 
-# Use the ordinary Makoto source table generator. big_bits predates to_hex
-# and word_search predates find_sorted64. Their little_endian is unchanged.
+# The checkout adds to_hex and find_sorted64 to the historical imports.
 mkdir "$tmp/std"
-cp "$here"/source-pinned/standard/*.mkt "$standard"/little_endian.*mkt "$tmp/std/"
+for module in big_bits word_search little_endian; do
+    cp "$standard/$module".*mkt "$tmp/std/"
+done
 cp "$here/maintainer/standard-source.mkt" "$tmp/main.mkt"
 cp "$here/tools/files.mkt" "$here/tools/files.spec.mkt" "$tmp/"
 sh "$here/input.sh" "$tmp" files > "$tmp/input"
@@ -31,8 +32,8 @@ for name in package derive; do
     cp "$tmp/standard.mkt" "$pkg/src/"
     "$driver" lock "$pkg" > "$tmp/$name.lock"
     "$driver" build-locked "$pkg" "$tmp/$name.lock" > "$tmp/$name.c"
-    "${CC:-cc}" -std=c11 -Werror=return-type -O0 "$tmp/$name.c" -o "$tmp/$name"
+    "${CC:-cc}" -std=c11 -Werror=return-type -O0 "$tmp/$name.c" -o "$tmp/makoto-$name"
 done
 
-sh "$here/source-big-bits-test.sh" "$tmp/derive" "$tmp/package" "$standard" "$bin"
-sh "$here/source-linked-lemma-test.sh" "$tmp/derive" "$tmp/package" "$standard" "$bin"
+sh "$here/source-big-bits-test.sh" "$bin/makoto-derive" "$driver" "$standard" "$tmp"
+sh "$here/source-linked-lemma-test.sh" "$bin/makoto-derive" "$driver" "$standard" "$tmp"

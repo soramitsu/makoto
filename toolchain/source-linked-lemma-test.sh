@@ -123,6 +123,9 @@ done
 sed '1,/^#file __std_word_search$/d; /^#file /,$d; s/^use __std_little_endian::/use std::little_endian::/' \
     "$work/input" | sed '$d' > "$work/word_search.mkt"
 sed '1,/^#spec __std_word_search$/d; /^#spec /,$d' "$work/input" | sed '$d' > "$work/word_search.spec.mkt"
+for file in word_search.mkt word_search.spec.mkt; do
+    cmp "$work/$file" "$(dirname "$0")/source-pinned/standard/$file"
+done
 
 # Explicit companion files let each mutation keep its own S0 identity.
 variant() {

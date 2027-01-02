@@ -8593,14 +8593,16 @@ PATH=/usr/bin:/bin sh toolchain/kit.sh
 
 To repeat the [two historical standard imports](../toolchain/source-imports-test.sh),
 run `PATH=/usr/bin:/bin sh toolchain/source-imports-test.sh target/toolchain`.
-The test assembles a temporary package driver and verifier with
-[`big_bits` from `cb5809ab0` and `word_search` from its parent](../toolchain/source-pinned/standard/).
+The bootstrap package driver and verifier use the frozen standard table.
+The test compares their resolved imports with the [archived sources of
+`big_bits` from `cb5809ab0` and `word_search` from its parent](../toolchain/source-pinned/standard/).
 The original source identities, statement archives and serialized receipt
 digests in [the payload inventory](../toolchain/maintainer/standard-payloads)
-cover 120 and 344 statements respectively. The test also checks that the
-current verifier refuses these receipts on the expanded modules. Both
-locked compiler modes run all 40 and 57 examples on the current imports
-and on explicit copies of the checkout modules.
+cover 120 and 344 statements respectively. The test builds a private
+driver and verifier from the checkout's expanded modules and checks
+that this verifier refuses the historical receipts. Both locked
+compiler modes run all 40 and 57 examples on the expanded imports
+and on explicit copies of the same modules.
 
 The bootstrap verifier leaves both expanded imports open after the
 addition of `to_hex` and `find_sorted64`. In a separate S0 check, the
