@@ -28,6 +28,7 @@ for m in text number value json; do modules="$modules toolchain/certify/cert_$m"
 
 if [ -n "${MAKOTO_TOOL_SOURCES:-}" ]; then
     learned="$here/build.sh toolchain/learn/big/bind.sh toolchain/learn/big/posix.h"
+    learned="$learned $here/windows/lmin_channel.mkt"
     for m in ids layout literals values blocks graph; do learned="$learned toolchain/learn/identity/src/$m.mkt"; done
     for m in domain quotient curve line index pool candidates fixed exact run observations saved recorder model checkpoint posix journal session solve newton planes motion wander joint; do
         learned="$learned toolchain/learn/big/$m.mkt"
@@ -100,24 +101,39 @@ take "$here/lmin_score" score -e ''
 take toolchain/learn/big/session session -E \
     -e 's/(uses alloc, time, io)(, fs, rand)? \{/\1\2, net {/' \
     -e '/table: &score::Inputs, start:/s/uses alloc \{/uses alloc, net {/'
-own=
-for m in wide channel options shape json rows encoded files trace worker report; do own="$own $here/lmin_$m"; done
 
-[ -z "$tests" ] || own="$own $here/lmin_options_tests $here/lmin_wide_tests"
-
-# Bind the operations of the checkpoint and of the child process before the
-# ones of the host.
-cat > "$tmp/compiler" <<END
+# Pick the transport by compiler target, including for cross builds. The
+# inventory above includes the Windows module alongside the POSIX sources.
+channel=$here/lmin_channel
+program=$compiler
+if [ -n "${MAKOTO_TOOL_SOURCES:-}" ]; then
+    linked=
+else
+    : > "$tmp/target.c"
+    "${CC:-cc}" -dM -E "$tmp/target.c" > "$tmp/macros"
+    if grep -q '^#define _WIN32 ' "$tmp/macros"; then
+        # No fork or POSIX checkpoint ABI. Unbound checkpoints refuse.
+        channel=$here/windows/lmin_channel
+    else
+        # Bind the checkpoint and child operations before the host calls.
+        program=$tmp/compiler
+        cat > "$program" <<END
 #!/bin/sh
 set -eu
 "$compiler" > "$tmp/unbound"
 sh "$root/toolchain/learn/big/bind.sh" "$tmp/unbound" "$tmp/bound" --guide
 cat "$tmp/bound"
 END
-chmod +x "$tmp/compiler"
-C_INCLUDE_PATH=$root/toolchain/learn/big${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}
-export C_INCLUDE_PATH
-if [ -n "${MAKOTO_TOOL_SOURCES:-}" ]; then linked=; fi
+        chmod +x "$program"
+        C_INCLUDE_PATH=$root/toolchain/learn/big${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}
+        export C_INCLUDE_PATH
+    fi
+fi
+
+own="$here/lmin_wide $channel"
+for m in options shape json rows encoded files trace worker report; do own="$own $here/lmin_$m"; done
+[ -z "$tests" ] || own="$own $here/lmin_options_tests $here/lmin_wide_tests"
+
 # shellcheck disable=SC2086
-sh toolchain/build-tool.sh "$tmp/compiler" "$here/main.mkt" "$out" ${tests:+--tests "$tests"} --host --std "$standard" -- \
+sh toolchain/build-tool.sh "$program" "$here/main.mkt" "$out" ${tests:+--tests "$tests"} --host --std "$standard" -- \
     $modules $linked $own

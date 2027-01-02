@@ -191,7 +191,12 @@ production_kernel_core() {
     production_makotoc || return
     production_package "$work/arithmetic" native_arithmetic_kernel || return
     cp "$root/crates/kamotsu/src/native_proof/kernel.mkt" "$work/arithmetic/src/main.mkt" || return
-    "$MAKOTOC" emit-core --std "$root/std" "$work/arithmetic" > "$1"
+    # The standalone front end reads std from the checkout. The installed
+    # compiler already includes it. Never retry a refused compilation.
+    case $("$MAKOTOC" --help 2>&1 || :) in
+        *--std*) "$MAKOTOC" emit-core --std "$root/std" "$work/arithmetic" > "$1" ;;
+        *) "$MAKOTOC" emit-core "$work/arithmetic" > "$1" ;;
+    esac
 }
 
 # production_kernel_runner: $work/kernel_runner. With --core it prints that

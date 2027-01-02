@@ -3,6 +3,8 @@
 // Call observations abstract reset, environment and arena operations,
 // optional fast-path qualification, and the implementations of callees.
 // The table passed to call is a ghost prefix reconstructed from rows.
+// The resets projection also checks validate_block. It counts each
+// mandatory reset and allows either outcome of each qualification guard.
 mod prooflex;
 use prooflex::Scan;
 use prooflex::matches;
@@ -11,11 +13,16 @@ use prooflex::skip;
 use prooflex::token;
 
 
-struct Sites { declaration: usize, run: usize, sort_level: usize }
-fn locate(s: &[u8]) -> Option<Sites> {
+struct Sites { declaration: usize, run: usize, sort_level: usize, validate: usize }
+fn locate(s: &[u8], resets: bool) -> Option<Sites> {
     let mut p = Scan { at: 0 };
     let mut depth = 0usize;
-    let mut a = Sites { declaration: 0, run: 0, sort_level: 0 };
+    let mut a = Sites { declaration: 0, run: 0, sort_level: 0, validate: 0 };
+    let mut reset_fn = false;
+    let mut calls = 0usize;
+    let mut blocks = 0usize;
+    let mut decls = 0usize;
+    let mut serial = 0usize;
     if !matches(&s,&mut p,b"mod universe;mod levelread;mod graph;mod indcheck;mod boundary;mod joint;")
         || !matches(&s,&mut p,b"use graph::Graph;use graph::Term;use graph::Decl;use universe::Levels;")
         || !matches(&s,&mut p,b"const SORT:usize=1;const VAR:usize=2;const CST:usize=3;") {
@@ -24,8 +31,15 @@ fn locate(s: &[u8]) -> Option<Sites> {
     while p.at < s.len() {
         skip(&s,&mut p);
         if p.at == s.len() { break; }
-        if depth == 0 && matches(&s,&mut p,b"fn") {
-            let i = token(&s,&mut p)?;
+        let function = depth == 0 && matches(&s,&mut p,b"fn");
+        let i = token(&s,&mut p)?;
+        if resets {
+            if same(&s[i..p.at],b"reset") { calls += 1; }
+            if same(&s[i..p.at],b"validate_block") { blocks += 1; }
+            if same(&s[i..p.at],b"declaration") { decls += 1; }
+            if same(&s[i..p.at],b"serial") { serial += 1; }
+        }
+        if function {
             if same(&s[i..p.at],b"declaration") {
                 if a.declaration != 0 { return None; }
                 a.declaration = p.at;
@@ -35,9 +49,14 @@ fn locate(s: &[u8]) -> Option<Sites> {
             } else if same(&s[i..p.at],b"sort_level") {
                 if a.sort_level != 0 { return None; }
                 a.sort_level = p.at;
+            } else if resets && same(&s[i..p.at],b"validate_block") {
+                if a.validate != 0 { return None; }
+                a.validate = p.at;
+            } else if resets && same(&s[i..p.at],b"reset") {
+                if reset_fn { return None; }
+                reset_fn = true;
             }
         } else {
-            let i = token(&s,&mut p)?;
             if s[i] == 123 { depth += 1; }
             if s[i] == 125 {
                 if depth == 0 { return None; }
@@ -46,12 +65,61 @@ fn locate(s: &[u8]) -> Option<Sites> {
         }
     }
     if depth != 0 || a.declaration == 0 || a.run == 0 || a.sort_level == 0 { return None; }
+    // Include the function names in the counts. The five generation
+    // tokens belong to Work, run, reset and the two uses in intern.
+    if resets && (!reset_fn || a.validate == 0 || calls != 5 ||
+        blocks != 2 || decls != 2 || serial != 5) { return None; }
     Some(a)
 }
 
 struct Program {
     seal: usize, first: usize, second: usize, third: usize,
     left: bool, right: bool, blocks: usize, start: usize, shift: bool,
+    flags: usize, bound: usize,
+}
+
+// prooflex splits punctuation into single bytes. Within the matched
+// functions reject whitespace or comments inside compound tokens.
+fn joined(a: u8, b: u8) -> bool {
+    (a == 45 && b == 62) || (a == 98 && b == 34)
+    || (b == 61 && (a == 33 || a == 43 || a == 45 || a == 47 || a == 60 || a == 61 || a == 62))
+    || (a == b && (a == 38 || a == 46 || a == 58 || a == 124))
+}
+fn intact(s: &[u8]) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    while p.at < s.len() {
+        let last = p.at;
+        let i = token(&s,&mut p)?;
+        if last != 0 && i != last && joined(s[last-1],s[i]) { return None; }
+    }
+    Some(())
+}
+fn block_bound(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"b.nctors") { return Some(0usize); }
+    if matches(&s,&mut p,b"b.nrecs") { return Some(1usize); }
+    if matches(&s,&mut p,b"b.ntypes") { return Some(2usize); }
+    None
+}
+fn validate(s: &[u8], at: usize) -> Option<usize> {
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(g:&Graph,l:&mut Levels,w:&mut Work,family:usize,convert:bool)->Option<()> uses alloc {")
+        || !matches(&s,&mut p,b"let f=graph::decl(&g,family);let b=graph::block(&g,f.group);")
+        || !matches(&s,&mut p,b"let recid=b.first+b.nctors;let rec=graph::decl(&g,recid);")
+        || !matches(&s,&mut p,b"reset(&mut w,recid);w.error=5;")
+        || !matches(&s,&mut p,b"let s=family_sort(&g,&mut l,&mut w,family,recid,convert)?;")
+        || !matches(&s,&mut p,b"let prop=universe::equal(&l,s,0)?;")
+        || !matches(&s,&mut p,b"let one=universe::successor(&mut l,0)?;")
+        || !matches(&s,&mut p,b"let positive=universe::leq(&l,one,s)?;")
+        || !matches(&s,&mut p,b"if !prop && !positive && f.nctors>1 {w.error=8;return None;}")
+        || !matches(&s,&mut p,b"let large=rec.count>f.count;")
+        || !matches(&s,&mut p,b"if prop && large && f.nctors>1 {return None;}")
+        || !matches(&s,&mut p,b"for j in 0usize..") { return None; }
+    let bound = block_bound(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{reset(&mut w,b.first+j);w.error=10;")
+        || !matches(&s,&mut p,b"field_check(&g,&mut l,&mut w,b.first+j,s,prop,large)?;}")
+        || !matches(&s,&mut p,b"Some(())}") { return None; }
+    intact(&s[at..p.at])?;
+    Some(bound)
 }
 fn tag(s: &[u8], p: &mut Scan) -> Option<usize> {
     let i = token(&s,&mut p)?;
@@ -69,8 +137,8 @@ fn operand(s: &[u8], p: &mut Scan) -> Option<bool> {
     if matches(&s,&mut p,b"value") { return Some(false); }
     None
 }
-fn load(s: &[u8]) -> Option<Program> {
-    let pos = locate(&s)?;
+fn load(s: &[u8], resets: bool) -> Option<Program> {
+    let pos = locate(&s,resets)?;
     let mut p = Scan { at: pos.sort_level };
     if !matches(&s,&mut p,b"(g: &Graph, l: &mut Levels, w: &mut Work, t: usize, depth: usize) -> Option<usize> uses alloc {") { return None; }
     if !matches(&s,&mut p,b"let ty = infer(&g,&mut l,&mut w,t,depth+1)?;") { return None; }
@@ -78,6 +146,7 @@ fn load(s: &[u8]) -> Option<Program> {
     if !matches(&s,&mut p,b"if kind(&w,norm) != SORT { w.site = t; w.got = norm; return None; }") { return None; }
     if !matches(&s,&mut p,b"Some(first(&w,norm))") { return None; }
     if !matches(&s,&mut p,b"}") { return None; }
+    if resets { intact(&s[pos.sort_level..p.at])?; }
     p.at = pos.declaration;
     if !matches(&s,&mut p,b"(g: &Graph, l: &mut Levels, w: &mut Work, i: usize) -> Option<()> uses alloc {") { return None; }
     if !matches(&s,&mut p,b"reset(&mut w,i);") { return None; }
@@ -107,6 +176,7 @@ fn load(s: &[u8]) -> Option<Program> {
     if !matches(&s,&mut p,b"}") { return None; }
     if !matches(&s,&mut p,b"Some(())") { return None; }
     if !matches(&s,&mut p,b"}") { return None; }
+    if resets { intact(&s[pos.declaration..p.at])?; }
     p.at = pos.run;
     if !matches(&s,&mut p,b"(g: &Graph, l: &mut Levels) -> u8 uses alloc, io {") { return None; }
     if !matches(&s,&mut p,b"let mut w = Work { data: vec_new(), slots: vec_new(), next: STRIDE, serial: 0,") { return None; }
@@ -176,7 +246,9 @@ fn load(s: &[u8]) -> Option<Program> {
     if !matches(&s,&mut p,b"eprint_bytes(&total[k..7]);") { return None; }
     if !matches(&s,&mut p,b"eprint_bytes(b\" declarations checked\\n\");") { return None; }
     if !matches(&s,&mut p,b"}") { return None; }
-    if !matches(&s,&mut p,b"for k in 0usize..6 {") { return None; }
+    if !matches(&s,&mut p,b"for k in 0usize..") { return None; }
+    let flags = tag(&s,&mut p)?;
+    if (!resets && flags != 6) || !matches(&s,&mut p,b"{") { return None; }
     if !matches(&s,&mut p,b"if i == w.ops[k] && d.tag == 3 && d.count == 0 && i+1 < graph::decls(&g) {") { return None; }
     if !matches(&s,&mut p,b"reset(&mut w,i+1);") { return None; }
     if !matches(&s,&mut p,b"let test = qualify(&g,&mut l,&mut w,k);") { return None; }
@@ -192,8 +264,15 @@ fn load(s: &[u8]) -> Option<Program> {
     if !matches(&s,&mut p,b"print_str(\" declaration bodies. Scope and statement checks required.\\n\");") { return None; }
     if !matches(&s,&mut p,b"0") { return None; }
     if !matches(&s,&mut p,b"}") { return None; }
+    let mut bound = 0usize;
+    if resets {
+        if blocks != 1 || shift { return None; }
+        intact(&s[pos.run..p.at])?;
+        bound = validate(&s,pos.validate)?;
+    }
     Some(Program { seal: seal, first: first, second: second, third: third,
-        left: left, right: right, blocks: blocks, start: start, shift: shift })
+        left: left, right: right, blocks: blocks, start: start, shift: shift,
+        flags: flags, bound: bound })
 }
 
 fn number(n: usize) uses io {
@@ -259,7 +338,42 @@ fn emit(p: &Program) uses io {
     print_str("    (And init (And boundary (And (MaBlocks (MaBlock zero nine ordinary special) blocks)\n");
     print_str("                                (MaWalk call update base n final))))))\n");
 }
-fn main() -> u8 uses io, alloc {
+fn index(n: usize) uses io {
+    if n == 0 { print_str("BiZ"); }
+    else { print_str("Pk"); print_uint(n as u64); }
+}
+fn emit_resets(p: &Program) uses io {
+    print_str("(def ZdnBlock (-> BiI BiI BiI BiI BiI Prop)\n");
+    print_str("  (fn n BiI ctors BiI recs BiI types BiI tail BiI\n");
+    print_str("    (PdPlus (BiS n) ");
+    if p.bound == 0 { print_str("ctors"); }
+    else if p.bound == 1 { print_str("recs"); }
+    else { print_str("types"); }
+    print_str(" tail)))\n");
+    print_str("(def ZdnFlags (-> BiI BiI BiI Prop)\n");
+    print_str("  (fn n BiI k BiI out BiI\n");
+    print_str("    (Pi I (-> BiI BiI Prop)\n");
+    print_str("      (-> (I BiZ (BiS n))\n");
+    print_str("          (Pi j BiI c BiI (-> (I j c) (I (BiS j) c)))\n");
+    print_str("          (Pi j BiI c BiI (-> (I j c) (I (BiS j) (BiS c))))\n");
+    print_str("          (I k out)))))\n");
+    print_str("(def ZdnDecls (-> BiI BiI BiI Prop)\n");
+    print_str("  (fn start BiI decls BiI out BiI\n");
+    print_str("    (Pi I (-> BiI BiI Prop)\n");
+    print_str("      (-> (I ");
+    index(p.start);
+    print_str(" start)\n");
+    print_str("          (Pi i BiI n BiI m BiI\n");
+    print_str("            (-> (I i n) (ZdnFlags n ");
+    index(p.flags);
+    print_str(" m) (I (BiS i) m)))\n");
+    print_str("          (I decls out)))))\n");
+}
+fn main() -> u8 uses io, alloc, env {
+    let mut arg = [0u8;8];
+    let n = os_arg(1,&mut arg);
+    let resets = n == 6 && same(&arg[0..6],b"resets");
+    if (!resets && n != -2) || os_arg(2,&mut arg) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -270,8 +384,11 @@ fn main() -> u8 uses io, alloc {
             },
         }
     }
-    match load(&s) {
-        Some(p) => { emit(&p); 0 },
+    match load(&s,resets) {
+        Some(p) => {
+            if resets { emit_resets(&p); } else { emit(&p); }
+            0
+        },
         None => { 1 },
     }
 }
@@ -285,5 +402,35 @@ fn exact_operands_and_tags() {
     assert operand(&s,&mut p) == Some(false);
     assert tag(&s,&mut p) == Some(5usize);
     assert tag(&s,&mut p) == None;
-    assert load(b"fn declaration(){} fn run(){}") == None;
+    assert load(b"fn declaration(){} fn run(){}",false) == None;
+    assert load(b"fn declaration(){} fn run(){}",true) == None;
+}
+
+#[test]
+fn reset_bounds() {
+    let mut p = Scan { at: 0 };
+    let s = b"b.nctors b.nrecs b.ntypes b.nfields";
+    assert block_bound(&s,&mut p) == Some(0usize);
+    assert block_bound(&s,&mut p) == Some(1usize);
+    assert block_bound(&s,&mut p) == Some(2usize);
+    assert block_bound(&s,&mut p) == None;
+    p.at = 0;
+    let bounds = b"0 9 10";
+    assert tag(&bounds,&mut p) == Some(0usize);
+    assert tag(&bounds,&mut p) == Some(9usize);
+    assert tag(&bounds,&mut p) == None;
+}
+
+#[test]
+fn reset_operators() {
+    assert intact(b"for i in 0usize .. b.nctors { reset(&mut w,b.first+j); }") == Some(());
+    assert intact(b"graph: :block") == None;
+    assert intact(b"0usize. .6") == None;
+    assert intact(b"-> Option<()>") == Some(());
+    assert intact(b"- > Option<()>") == None;
+    assert intact(b"=// split\n=") == None;
+    assert intact(b"+ =") == None;
+    assert intact(b"& &") == None;
+    assert intact(b"| |") == None;
+    assert intact(b"b \"declarations\"") == None;
 }

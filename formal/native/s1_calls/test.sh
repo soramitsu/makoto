@@ -136,6 +136,102 @@ printf '%s\n' '4480 registry shuffles ended at ID 5 with no workers.' \
 test "$(cat result)" = ok
 sed 's/4480/4479/' joined >bad
 reject probe task-levels WindowsWorkerOrdersProbe bad
+printf '%s\n' 'Two orders at five Codec inputs matched ten seeded runs, exact logs and caller results.' \
+    'Rejected short fuel, missing parent and worker returns, a changed yield and an extra caller step.' \
+    'Rejected one deadlocking order despite a successful sibling. Both orders passed with a deadline.' \
+    'Five contracts held for both orders and launch failure. Rejected 15 bad fallbacks or short budgets.' \
+    'Checked 52 ordinary public claims and 20 ordered postconditions for five yielded Codec inputs.' \
+    'Matched 20 allocation replays on both cursors. Rejected five changed lists and a false recovery.' >scheduled
+"$bin" probe task-levels WindowsScheduleProbe scheduled >result
+test "$(cat result)" = ok
+sed '6d' scheduled >bad
+reject probe task-levels WindowsScheduleProbe bad
+sed 's/20 ordered/19 ordered/' scheduled >bad
+reject probe task-levels WindowsScheduleProbe bad
+sed '3d' scheduled >bad
+reject probe task-levels WindowsScheduleProbe bad
+sed 's/15 bad/14 bad/' scheduled >bad
+reject probe task-levels WindowsScheduleProbe bad
+printf '%s\n' 'Checked 256 U8 calls and 512 Bool, I8 and Unit tuples in order.' \
+    'Rejected short budgets, partial domains and a contract false only at input 255.' \
+    'Replayed 1,024 obligations on two streams. Rejected eight edits and a false transcript.' \
+    'Verified 255 guarded inputs. Rejected a changed guard, stale rows and four invalid selections.' >domain
+"$bin" probe task-levels WindowsDomainProbe domain >result
+test "$(cat result)" = ok
+sed '3d' domain >bad
+reject probe task-levels WindowsDomainProbe bad
+sed 's/256 U8/255 U8/' domain >bad
+reject probe task-levels WindowsDomainProbe bad
+sed 's/two streams/one stream/' domain >bad
+reject probe task-levels WindowsDomainProbe bad
+sed '4d' domain >bad
+reject probe task-levels WindowsDomainProbe bad
+sed 's/255 guarded/256 guarded/' domain >bad
+reject probe task-levels WindowsDomainProbe bad
+printf '%s\n' 'Checked EOF and 256 bytes read by the caller or worker, including unread suffixes.' \
+    'Rejected five transcript edits, short caps, two overreads and a claim false only at byte 255.' >prefixes
+"$bin" probe task-levels WindowsPrefixProbe prefixes >result
+test "$(cat result)" = ok
+sed '2d' prefixes >bad
+reject probe task-levels WindowsPrefixProbe bad
+sed 's/256 bytes/255 bytes/' prefixes >bad
+reject probe task-levels WindowsPrefixProbe bad
+sed 's/two overreads/one overread/' prefixes >bad
+reject probe task-levels WindowsPrefixProbe bad
+printf '%s\n' 'Checked 0, 1, 2, 5 and 12 yields, every worker position and both allocation outcomes.' \
+    'Replayed both cursors and EOF. Rejected wrong counts, malformed calls and short budgets.' \
+    'Rejected stale or altered evidence and a false contract on each branch.' \
+    'Verified 513 input prefixes in 515 probes. Rejected 514 and a false claim after EOF.' \
+    'Witnessed all four orders at two yields with seeds 0, 2 and 6. Rejected incomplete sets.' >pauses
+"$bin" probe task-levels WindowsPausesProbe pauses >result
+test "$(cat result)" = ok
+sed '1d' pauses >bad
+reject probe task-levels WindowsPausesProbe bad
+sed 's/515 probes/514 probes/' pauses >bad
+reject probe task-levels WindowsPausesProbe bad
+sed 's/0, 2 and 6/0, 2 and 2/' pauses >bad
+reject probe task-levels WindowsPausesProbe bad
+printf '%s\n' 'Replayed a five-step byte read, branch and mutable update before zero or three yields.' \
+    'Checked both input cursors, worker positions and old values. Rejected false and stale claims.' \
+    'Rejected wrong prefix lengths, short budgets and an uninitialized local.' \
+    'Matched five and six steps on the same Core. Rejected swapped lengths and preserved unread input.' >prelude
+"$bin" probe task-levels WindowsPreludeProbe prelude >result
+test "$(cat result)" = ok
+sed '4d' prelude >bad
+reject probe task-levels WindowsPreludeProbe bad
+sed 's/five and six/five and five/' prelude >bad
+reject probe task-levels WindowsPreludeProbe bad
+sed 's/old values/new values/' prelude >bad
+reject probe task-levels WindowsPreludeProbe bad
+printf '%s\n' '13 total entries, 19 tests and one Gate retry consumed 3,315 answers in 2,666 ticks.' \
+    'Rejected 33 short schedules, 132 changed observations and a Gate run without a usable byte.' >launched
+"$bin" probe task-levels WindowsLaunchReplayProbe launched >result
+test "$(cat result)" = ok
+sed '2d' launched >bad
+reject probe task-levels WindowsLaunchReplayProbe bad
+sed 's/3,315/3,314/' launched >bad
+reject probe task-levels WindowsLaunchReplayProbe bad
+sed 's/33 short/32 short/' launched >bad
+reject probe task-levels WindowsLaunchReplayProbe bad
+printf '%s\n' 'Five Files schedules matched 40 clock replays on both cursors.' \
+    'Rejected 20 short replays, five wrong codes and five incompatible wake replies.' >clocked
+"$bin" probe task-levels WindowsLaunchClockProbe clocked >result
+test "$(cat result)" = ok
+sed '2d' clocked >bad
+reject probe task-levels WindowsLaunchClockProbe bad
+sed 's/40 clock/39 clock/' clocked >bad
+reject probe task-levels WindowsLaunchClockProbe bad
+sed 's/20 short/19 short/' clocked >bad
+reject probe task-levels WindowsLaunchClockProbe bad
+printf '%s\n' 'Four grant pairs, nine orders and 64 seeded replays matched logs, IDs and results.' \
+    'Rejected short fuel, a skipped retry ID, an incomplete refusal and two wrong script tags.' \
+    'Matched 64 shifted oracle windows on the source cursor. Rejected two incomplete sets of seeds.' >draws
+"$bin" probe task-levels WindowsOracleProbe draws >result
+test "$(cat result)" = ok
+sed '3d' draws >bad
+reject probe task-levels WindowsOracleProbe bad
+sed 's/nine orders/eight orders/' draws >bad
+reject probe task-levels WindowsOracleProbe bad
 printf '%s\n' 'Ten interleaved joins returned the checked Codec value. Rejected 40 changed histories.' \
     'Both launch outcomes met two shared postconditions at five inputs. Rejected five success-only claims and two fuel cuts.' \
     'Windows checked five joined invocations and refused zero scan depth and a missing spawn target.' \

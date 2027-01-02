@@ -188,12 +188,16 @@ It resolves the file from the caller’s working directory and reads at most
 The command refuses a review pin. A malformed save produces `K0603`
 without a partial report.
 
-For a checked package, use the installed [Kamotsu search](../toolchain/learn/minimize_command/lmin_command.mkt)
+To search a checked package, use the installed [Kamotsu command](../toolchain/learn/minimize_command/lmin_command.mkt)
 on a 64-bit POSIX host. Kamotsu checks the package and starts its matching
-`learn-minimize` helper. The helper depends on POSIX socket and process
-APIs and has no native Windows build. It records the checked model identity and
-each measured cost. Kamotsu reads saved searches with `--inspect` in its
-own process.
+`learn-minimize` helper. The helper forks the interpreter, communicates
+over a local socket pair and records the checked model identity and each
+measured cost.
+
+The Windows package includes the helper. It validates the objective, then
+reports `K0603` before starting a search or writing a checkpoint. You can
+still run `kamotsu learn --inspect FILE` because Kamotsu reads saved searches
+in its own process.
 
 Run these commands from the repository root with the installation’s `bin`
 directory on `PATH`. Keep `libexec/makoto` beside `bin`. Kamotsu checks that

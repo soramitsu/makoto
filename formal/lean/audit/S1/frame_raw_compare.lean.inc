@@ -2,7 +2,7 @@ import FrameRawRelease
 import FrameVectorRun
 
 /-! Evaluate the package replay on supplied release bytes. A separate
-    Rust process checks every transported request, answer and counter.
+    Makoto process checks every transported request, answer and counter.
     This independent control runs outside the proof kernel. -/
 open Lean Makoto.S1.ScalarHost Makoto.S1.CoreVC.Native
 

@@ -2,7 +2,7 @@ import FrameRawRecords
 import FrameVectorRun
 
 /-! Print each proof input and its checked verdict for independent
-    comparison with a fresh run of the Rust interpreter. -/
+    comparison with a fresh run of the Makoto interpreter. -/
 open Lean NativeProof NativeProof.Frames NativeProof.Frames.Observed
 
 def main : IO Unit := do

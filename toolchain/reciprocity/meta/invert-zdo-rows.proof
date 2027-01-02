@@ -1,0 +1,66 @@
+; A view of the group column and the four block fields in the
+; completed graph. Only block records advance the block counter.
+; A plain row may come from the import or a later joint command.
+(def ZdoTable (-> PdUnary PdUnary PdUnary PdUnary PdUnary BiI BiI Prop)
+  (fn g PdUnary s PdUnary c PdUnary r PdUnary t PdUnary decls BiI blocks BiI
+    (Pi I (-> BiI BiI Prop)
+      (-> (I Pk1 Pk1)
+          (Pi d BiI b BiI (-> (I d b) (I (BiS d) b)))
+          (Pi d BiI b BiI first BiI after BiI stop BiI
+            (-> (I d b) (BiEq (s b) d)
+                (ZdoList g b d (c b) first)
+                (ZdoList g b first (r b) after)
+                (ZdoList g b after (t b) stop)
+                (Not (BiEq (t b) BiZ)) (I stop (BiS b))))
+          (I decls blocks)))))
+
+; Induct on the graph. The independent block pass has no step for a
+; plain declaration. At an inductive record, invert exactly one step
+; of that pass and identify the block selected by validate_block.
+(thm ZdoRows
+  (-> BiInj BiSep
+    (Pi ok MaRange g PdUnary s PdUnary c PdUnary r PdUnary t PdUnary d BiI b BiI n BiI
+      (-> (ZdoTable g s c r t d b) (ZdoRun ok g s c r t b n) (ZdnRows d n))))
+  (fn inj BiInj sep BiSep ok MaRange g PdUnary s PdUnary c PdUnary r PdUnary t PdUnary
+      decls BiI blocks BiI out BiI
+      table (ZdoTable g s c r t decls blocks)
+      run (ZdoRun ok g s c r t blocks out)
+      P (-> BiI BiI Prop)
+      empty (P Pk1 BiZ)
+      plain (Pi d BiI n BiI (-> (P d n) (P (BiS d) n)))
+      group (Pi d BiI n BiI nc BiI nr BiI nt BiI first BiI after BiI stop BiI tail BiI
+             (-> (P d n) (ZdnFields d nc nr nt first after stop)
+                 (ZdnPacked nc nr nt (fn a BiI b BiI e BiI (ZdnBlock n a b e tail)))
+                 (P stop tail)))
+    (let scan (ZdoRun ok g s c r t)
+    (let accept (fn d BiI b BiI (Pi n BiI (-> (scan b n) (P d n))))
+    (let prefix (fn d BiI b BiI (And (BiLe Pk1 b) (accept d b)))
+    (let witness (table prefix
+      (pair (BiLe Pk1 Pk1) (accept Pk1 Pk1) (BiSelf Pk1)
+        (fn n BiI pass (scan Pk1 n)
+          (ZdoEmpty inj sep ok g s c r t n pass (P Pk1) empty)))
+      (fn d BiI b BiI ih (prefix d b)
+        (ih (prefix (BiS d) b)
+          (fn lo (BiLe Pk1 b) prior (accept d b)
+            (pair (BiLe Pk1 b) (accept (BiS d) b) lo
+              (fn n BiI pass (scan b n) (plain d n (prior n pass)))))))
+      (fn d BiI b BiI first BiI after BiI stop BiI ih (prefix d b)
+          base (BiEq (s b) d)
+          constructors (ZdoList g b d (c b) first)
+          recursors (ZdoList g b first (r b) after)
+          types (ZdoList g b after (t b) stop)
+          live (Not (BiEq (t b) BiZ))
+        (ih (prefix stop (BiS b))
+          (fn lo (BiLe Pk1 b) prior (accept d b)
+            (pair (BiLe Pk1 (BiS b)) (accept stop (BiS b)) (BiNext Pk1 b lo)
+              (fn tail BiI pass (scan (BiS b) tail)
+                (ZdoLast inj sep ok g s c r t b tail lo pass (P stop tail)
+                  (fn n BiI earlier (scan b n) guard (ok b)
+                      call (ZdoCall g s c r t b n tail)
+                    (group d n (c b) (r b) (t b) first after stop tail
+                      (prior n earlier)
+                      (ZdoFields g c r t b d first after stop
+                        constructors recursors types live)
+                      (ZdoRead inj sep g s c r t b d first after stop n tail
+                        base constructors recursors types live call))))))))))
+      (right (BiLe Pk1 blocks) (accept decls blocks) witness out run)))))))

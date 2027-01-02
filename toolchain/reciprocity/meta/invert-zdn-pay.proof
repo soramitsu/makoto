@@ -1,0 +1,82 @@
+(def ZdnBudget (-> JfAddr BiI BiI BiI Prop)
+  (fn a JfAddr start BiI i BiI n BiI
+    (Pi d BiI limit BiI
+      (-> (PdPlus i d limit) (BiLt start limit) (BiLt n (a i d))))))
+
+(thm ZdnBase
+  (Pi a JfAddr start BiI (-> (JfStride a JwDeclWidth) (ZdnBudget a start BiZ start)))
+  (fn a JfAddr start BiI stride (JfStride a JwDeclWidth)
+      d BiI limit BiI sum (PdPlus BiZ d limit) before (BiLt start limit)
+    (stride (BiLt start (a BiZ d))
+      (fn width (BiNat JwDeclWidth) zero (BiEq BiZ (a BiZ BiZ))
+          cols (JfCols a) rows (JfRows a JwDeclWidth)
+        (sum (fn k BiI end BiI (BiEq end (a BiZ k))) zero
+          (fn k BiI end BiI equal (BiEq end (a BiZ k))
+            (BiSym (a BiZ (BiS k)) (BiS (a BiZ k)) (cols BiZ k)
+              (BiEq (BiS end)) (BiSuccEq end (a BiZ k) equal)))
+          (BiLt start) before)))))
+
+; Move one count from the row index to the remaining declarations.
+; Row i at column 9 is at most the next row base since its width is 25.
+; Advancing both column offsets preserves this inequality.
+(thm ZdnRoom
+  (Pi a JfAddr i BiI d BiI limit BiI
+    (-> (JfStride a JwDeclWidth) (PdPlus (BiS i) d limit)
+        (And (PdPlus i (BiS d) limit)
+             (BiLe (a i (BlP8 (BiS d))) (a (BiS i) d)))))
+  (fn a JfAddr i BiI d BiI limit BiI stride (JfStride a JwDeclWidth)
+      sum (PdPlus (BiS i) d limit)
+    (let next (BiS i)
+    (let gap (fn k BiI (BiLe (a i (BlP8 (BiS k))) (a next k)))
+    (let P (fn k BiI end BiI (And (PdPlus i (BiS k) end) (gap k)))
+      (stride (P d limit)
+        (fn width (BiNat JwDeclWidth) zero (BiEq BiZ (a BiZ BiZ))
+            cols (JfCols a) rows (JfRows a JwDeclWidth)
+          (sum P
+            (pair (PdPlus i Pk1 next) (gap BiZ)
+              (PdNext BiS i BiZ i (PdBase BiS i))
+              (rows i (BiLe (a i Pk9))
+                (JfWithin a i Pk9 JwDeclWidth cols (IySixteen Pk9 Pk9 (BiSelf Pk9)))))
+            (fn k BiI end BiI prior (P k end)
+              (prior (P (BiS k) (BiS end))
+                (fn shifted (PdPlus i (BiS k) end) space (gap k)
+                  (let j (BlP8 (BiS k))
+                    (pair (PdPlus i (BiS (BiS k)) (BiS end)) (gap (BiS k))
+                      (PdNext BiS i (BiS k) end shifted)
+                      (BiSym (a next (BiS k)) (BiS (a next k)) (cols next k)
+                        (BiLe (a i (BiS j)))
+                        (BiSym (a i (BiS j)) (BiS (a i j)) (cols i j)
+                          (fn v BiI (BiLe v (BiS (a next k))))
+                          (BiUp (a i j) (a next k) space))))))))))))))))
+
+(thm ZdnEight
+  (Pi a JfAddr i BiI d BiI n BiI
+    (-> (JfCols a) (BiLt n (a i d)) (BiLt (BlP8 n) (a i (BlP8 d)))))
+  (fn a JfAddr i BiI d BiI n BiI cols (JfCols a) prior (BiLt n (a i d))
+    (let pairStep (fn x BiI (BiS (BiS x)))
+    (let fourStep (fn x BiI (pairStep (pairStep x)))
+    (let one (fn x BiI k BiI below (BiLt x (a i k))
+          (BiSym (a i (BiS k)) (BiS (a i k)) (cols i k) (BiLt (BiS x))
+            (BiUp (BiS x) (a i k) below)))
+    (let two (fn x BiI k BiI below (BiLt x (a i k))
+          (one (BiS x) (BiS k) (one x k below)))
+    (let four (fn x BiI k BiI below (BiLt x (a i k))
+          (two (pairStep x) (pairStep k) (two x k below)))
+      (four (fourStep n) (fourStep d) (four n d prior)))))))))
+
+(thm ZdnPay
+  (Pi a JfAddr start BiI i BiI n BiI m BiI
+    (-> (JfStride a JwDeclWidth) (ZdnBudget a start i n)
+        (BiLe m (BlP8 n)) (ZdnBudget a start (BiS i) m)))
+  (fn a JfAddr start BiI i BiI n BiI m BiI stride (JfStride a JwDeclWidth)
+      budget (ZdnBudget a start i n) cost (BiLe m (BlP8 n))
+      d BiI limit BiI sum (PdPlus (BiS i) d limit) before (BiLt start limit)
+    (let next (a (BiS i) d)
+    (let upper (a i (BlP8 (BiS d)))
+      (ZdnRoom a i d limit stride sum (BiLt m next)
+        (fn shifted (PdPlus i (BiS d) limit) gap (BiLe upper next)
+          (BiEarlier m (BlP8 n) next cost
+            (BiTrans (BiS (BlP8 n)) upper next
+              (ZdnEight a i (BiS d) n (NwColumns a JwDeclWidth stride)
+                (budget (BiS d) limit shifted before))
+              gap))))))))

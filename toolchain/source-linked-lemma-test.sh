@@ -5,8 +5,9 @@ set -eu
 export LC_ALL=C
 derive=$1
 driver=$2
-test "$#" = 3
+test "$#" = 4
 standard=$3
+current=$4
 fixtures=$(dirname "$0")/maintainer/linked-lemma
 work=$(mktemp -d "${TMPDIR:-/tmp}/makoto-linked-lemma.XXXXXXXX")
 trap 'rm -r "$work"' EXIT
@@ -68,6 +69,11 @@ check() {
     grep -Fx '344 declared source payload proofs independently replayed.' "$work/verified" > /dev/null
 }
 check "$pkg"
+record=$(awk '$1 == "word_search"' "$(dirname "$0")/maintainer/standard-payloads")
+test "$record" = "word_search find_le32 $(digest < "$work/evidence") $(cat "$work/pin")"
+# Require fresh evidence for the import that now includes find_sorted64.
+(derive=$current/makoto-derive; reject 1 source-payload-v2 "$pkg" "$work/pin" "$work/evidence")
+sh "$(dirname "$0")/source-module-examples.sh" "$current/makoto-package" "$pkg" "$work" 57
 cp "$work/evidence" "$work/imported"
 sed '$d' "$work/evidence" > "$work/short"
 reject 1 source-payload-v2 "$pkg" "$work/pin" "$work/short"
@@ -152,7 +158,7 @@ refuse() {
     reject 1 source-payload-candidate-v2 "$dir"
 }
 variant current '' '' ''
-sh "$(dirname "$0")/source-module-examples.sh" "$driver" "$dir" "$work" 57
+sh "$(dirname "$0")/source-module-examples.sh" "$current/makoto-package" "$dir" "$work" 57
 variant baseline '' '' ''
 variant owner '' '' ''
 variant rename '' 's/appended_size/appended_len/g' 's/appended_size/appended_len/g'

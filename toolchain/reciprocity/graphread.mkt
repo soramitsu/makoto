@@ -159,7 +159,173 @@ fn emit(p: &Program) uses io {
     row(p.plain,&p);
     print_str("))))\n");
 }
-fn main() -> u8 uses io, alloc {
+// Read the declaration counts in successful graph records. The fixed
+// grammar checks one sentinel, one push per declaration and the order
+// of the three groups. Record the actual nonempty test and the values
+// saved in the block. A group can be empty even when its block cannot.
+struct GroupFields { guard: usize, constructors: usize, recursors: usize, types: usize }
+fn field(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"nc") { return Some(0usize); }
+    if matches(&s,&mut p,b"nr") { return Some(1usize); }
+    if matches(&s,&mut p,b"nt") { return Some(2usize); }
+    None
+}
+// prooflex tokenizes punctuation one byte at a time. Preserve adjacency
+// for multi-byte operators and the prefix of a byte string.
+fn fixed(s: &[u8], p: &mut Scan, pattern: &[u8]) -> Option<()> {
+    let mut q = Scan { at: 0 };
+    while q.at < pattern.len() {
+        let i = token(&pattern,&mut q)?;
+        let last = p.at;
+        let j = token(&s,&mut p)?;
+        if i != 0 && j != last {
+            let a = pattern[i-1];
+            let b = pattern[i];
+            if (a == 45 && b == 62) || (a == 98 && b == 34)
+                || (b == 61 && (a == 33 || a == 61 || a == 62 || a == 60))
+                || (a == b && (a == 46 || a == 58 || a == 124 || a == 38)) { return None; }
+        }
+        if !same(&s[j..p.at],&pattern[i..q.at]) { return None; }
+    }
+    Some(())
+}
+fn push_field(s: &[u8], p: &mut Scan) -> Option<usize> {
+    fixed(&s,&mut p,b"vec_push(&mut g.blocks,")?;
+    let n = field(&s,&mut p)?;
+    fixed(&s,&mut p,b");")?;
+    Some(n)
+}
+fn declaration_push(s: &[u8]) -> Option<()> {
+    let mut p = Scan { at: 0 };
+    p.at = locate(&s,b"declaration")?;
+    fixed(&s,&mut p,b"(g: &mut Graph, s: &[u8], p: &mut Cursor, kind: usize, group: usize) -> Option<()> uses alloc {")?;
+    fixed(&s,&mut p,b"let mut d = blank(kind,group); let limit = names(&g); if kind == 1 {")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\"{\\\"isUnsafe\\\":false\") { return None; } } else if kind == 2 {")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\"{\\\"kind\\\":\") { return None; }")?;
+    fixed(&s,&mut p,b"if take(&s,&mut p,b\"\\\"type\\\"\") { d.quot = 1; }")?;
+    fixed(&s,&mut p,b"else if take(&s,&mut p,b\"\\\"ctor\\\"\") { d.quot = 2; }")?;
+    fixed(&s,&mut p,b"else if take(&s,&mut p,b\"\\\"lift\\\"\") { d.quot = 3; }")?;
+    fixed(&s,&mut p,b"else if take(&s,&mut p,b\"\\\"ind\\\"\") { d.quot = 4; } else { return None; }")?;
+    fixed(&s,&mut p,b"} else if kind == 6 { if !take(&s,&mut p,b\"{\\\"cidx\\\":\") { return None; }")?;
+    fixed(&s,&mut p,b"d.order = number(&s,&mut p)?; if !take(&s,&mut p,b\",\\\"induct\\\":\") { return None; }")?;
+    fixed(&s,&mut p,b"d.parent = named(&s,&mut p,limit)?;")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\",\\\"isUnsafe\\\":false\") { return None; } } else {")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\"{\\\"all\\\":[\") { return None; } d.all = g.members.len();")?;
+    fixed(&s,&mut p,b"d.nall = list(&s,&mut p,limit,&mut g.members)?; if kind == 3 {")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\",\\\"hints\\\":\") { return None; } if take(&s,&mut p,b\"{\\\"regular\\\":\") {")?;
+    fixed(&s,&mut p,b"let weight = number(&s,&mut p)?; if !take(&s,&mut p,b\"}\") { return None; }")?;
+    fixed(&s,&mut p,b"} else if !take(&s,&mut p,b\"\\\"abbrev\\\"\") && !take(&s,&mut p,b\"\\\"opaque\\\"\") { return None; }")?;
+    fixed(&s,&mut p,b"} if kind == 8 { if !take(&s,&mut p,b\",\\\"ctors\\\":[\") { return None; }")?;
+    fixed(&s,&mut p,b"d.ctors = g.members.len(); d.nctors = list(&s,&mut p,limit,&mut g.members)?;")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\",\\\"isRec\\\":\") { return None; } d.recursive = boolean(&s,&mut p)?;")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\",\\\"isReflexive\\\":\") { return None; } d.reflexive = boolean(&s,&mut p)?;")?;
+    fixed(&s,&mut p,b"} if (kind == 4 || kind >= 7) && !take(&s,&mut p,b\",\\\"isUnsafe\\\":false\") { return None; }")?;
+    fixed(&s,&mut p,b"if kind == 7 { if !take(&s,&mut p,b\",\\\"k\\\":\") { return None; } d.k = boolean(&s,&mut p)?; }")?;
+    fixed(&s,&mut p,b"} if !take(&s,&mut p,b\",\\\"levelParams\\\":[\") { return None; } d.first = g.params.len();")?;
+    fixed(&s,&mut p,b"d.count = list(&s,&mut p,limit,&mut g.params)?;")?;
+    fixed(&s,&mut p,b"if d.count > 31 || !take(&s,&mut p,b\",\\\"name\\\":\") { return None; }")?;
+    fixed(&s,&mut p,b"for i in 0usize..d.count { for j in 0usize..i {")?;
+    fixed(&s,&mut p,b"if g.params[d.first+i] == g.params[d.first+j] { return None; } } }")?;
+    fixed(&s,&mut p,b"d.name = named(&s,&mut p,limit)?; if g.names[d.name*6+3] != 0 { return None; }")?;
+    fixed(&s,&mut p,b"if kind == 6 { if !take(&s,&mut p,b\",\\\"numFields\\\":\") { return None; }")?;
+    fixed(&s,&mut p,b"d.nfields = number(&s,&mut p)?; } else if kind >= 7 {")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\",\\\"numIndices\\\":\") { return None; } d.nindices = number(&s,&mut p)?;")?;
+    fixed(&s,&mut p,b"if kind == 8 { if !take(&s,&mut p,b\",\\\"numNested\\\":\") { return None; }")?;
+    fixed(&s,&mut p,b"d.nested = number(&s,&mut p)?; } else {")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\",\\\"numMinors\\\":\") { return None; } d.nminors = number(&s,&mut p)?;")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\",\\\"numMotives\\\":\") { return None; } d.nmotives = number(&s,&mut p)?; }")?;
+    fixed(&s,&mut p,b"} if kind >= 6 { if !take(&s,&mut p,b\",\\\"numParams\\\":\") { return None; }")?;
+    fixed(&s,&mut p,b"d.nparams = number(&s,&mut p)?; } if kind == 7 { d.rules = rules(&g);")?;
+    fixed(&s,&mut p,b"read_rules(&mut g,&s,&mut p)?; d.nrules = rules(&g)-d.rules; }")?;
+    fixed(&s,&mut p,b"if kind == 3 && !take(&s,&mut p,b\",\\\"safety\\\":\\\"safe\\\"\") { return None; }")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\",\\\"type\\\":\") { return None; } d.ty = ref_id(&s,&mut p,terms(&g))?;")?;
+    fixed(&s,&mut p,b"if kind >= 3 && kind <= 5 { if !take(&s,&mut p,b\",\\\"value\\\":\") { return None; }")?;
+    fixed(&s,&mut p,b"d.value = ref_id(&s,&mut p,terms(&g))?; } if !take(&s,&mut p,b\"}\") { return None; }")?;
+    fixed(&s,&mut p,b"let id = decls(&g); g.names[d.name*6+3] = id; push_decl(&mut g,&d) }")?;
+    Some(())
+}
+fn groups(s: &[u8]) -> Option<GroupFields> {
+    declaration_push(&s)?;
+    let mut p = Scan { at: 0 };
+    p.at = locate(&s,b"blocks")?;
+    fixed(&s,&mut p,b"(g: &Graph) -> usize { g.blocks.len()/4 }")?;
+    p.at = locate(&s,b"block")?;
+    fixed(&s,&mut p,b"(g: &Graph, id: usize) -> Block { let i = id*4;")?;
+    fixed(&s,&mut p,b"Block { first: g.blocks[i], nctors: g.blocks[i+1], nrecs: g.blocks[i+2], ntypes: g.blocks[i+3] }")?;
+    fixed(&s,&mut p,b"}")?;
+    p.at = locate(&s,b"initialize")?;
+    fixed(&s,&mut p,b"(g: &mut Graph) -> Option<()> uses alloc {")?;
+    fixed(&s,&mut p,b"if g.names.len() != 0 || g.terms.len() != 0 || g.decls.len() != 0")?;
+    fixed(&s,&mut p,b"|| g.levels.len() != 0 || g.params.len() != 0 || g.blocks.len() != 0")?;
+    fixed(&s,&mut p,b"|| g.members.len() != 0 || g.rules.len() != 0 || g.buckets.len() != 0")?;
+    fixed(&s,&mut p,b"|| g.bytes.len() != 0 || g.line != 0")?;
+    fixed(&s,&mut p,b"|| !vec_try_reserve(&mut g.buckets,BUCKETS) || !vec_try_reserve(&mut g.blocks,4) { return None; }")?;
+    fixed(&s,&mut p,b"for i in 0usize..BUCKETS { vec_push(&mut g.buckets,0); }")?;
+    fixed(&s,&mut p,b"let no_name = Name { parent: 0, start: 0, len: 0, decl: 0, num: false, link: 0 };")?;
+    fixed(&s,&mut p,b"let no_decl = blank(0,0); push_name(&mut g,&no_name)?; push_decl(&mut g,&no_decl)?;")?;
+    fixed(&s,&mut p,b"for i in 0usize..4 { vec_push(&mut g.blocks,0); } Some(()) }")?;
+    p.at = locate(&s,b"group")?;
+    fixed(&s,&mut p,b"(g: &mut Graph, s: &[u8], p: &mut Cursor, kind: usize, id: usize) -> Option<usize> uses alloc {")?;
+    fixed(&s,&mut p,b"if take(&s,&mut p,b\"]\") { return Some(0usize); } let at = decls(&g); while true {")?;
+    fixed(&s,&mut p,b"declaration(&mut g,&s,&mut p,kind,id)?; if take(&s,&mut p,b\"]\") { break; }")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\",\") { return None; } } Some(decls(&g)-at) }")?;
+    p.at = locate(&s,b"record")?;
+    fixed(&s,&mut p,b"(g: &mut Graph, s: &[u8], map: &mut Mapping, l: &mut Levels) -> Option<()> uses alloc {")?;
+    fixed(&s,&mut p,b"if names(&g) == 0 || g.buckets.len() != BUCKETS || s.len() < 8 || s.len() > 4096 { return None; }")?;
+    fixed(&s,&mut p,b"let mut p = Cursor { at: 0 }; if take(&s,&mut p,b\"{\\\"in\\\":\") { read_name(&mut g,&s,&mut p)?;")?;
+    fixed(&s,&mut p,b"if p.at != s.len() { return None; } return Some(()); } if take(&s,&mut p,b\"{\\\"il\\\":\") {")?;
+    fixed(&s,&mut p,b"if !levelread::record(&mut map,&mut l,names(&g)-1,&s) { return None; } return Some(()); }")?;
+    fixed(&s,&mut p,b"if take(&s,&mut p,b\"{\\\"inductive\\\":{\\\"ctors\\\":[\") { let id = blocks(&g);")?;
+    fixed(&s,&mut p,b"let start = decls(&g); let nc = group(&mut g,&s,&mut p,6,id)?;")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\",\\\"recs\\\":[\") { return None; } let nr = group(&mut g,&s,&mut p,7,id)?;")?;
+    fixed(&s,&mut p,b"if !take(&s,&mut p,b\",\\\"types\\\":[\") { return None; } let nt = group(&mut g,&s,&mut p,8,id)?;")?;
+    fixed(&s,&mut p,b"if")?;
+    let guard = field(&s,&mut p)?;
+    fixed(&s,&mut p,b"== 0 || !take(&s,&mut p,b\"}\") || !vec_try_reserve(&mut g.blocks,4) { return None; }")?;
+    fixed(&s,&mut p,b"vec_push(&mut g.blocks,start);")?;
+    let constructors = push_field(&s,&mut p)?;
+    let recursors = push_field(&s,&mut p)?;
+    let types = push_field(&s,&mut p)?;
+    fixed(&s,&mut p,b"} else { let mut kind = 0usize; if take(&s,&mut p,b\"{\\\"axiom\\\":\") { kind = 1; }")?;
+    fixed(&s,&mut p,b"else if take(&s,&mut p,b\"{\\\"quot\\\":\") { kind = 2; }")?;
+    fixed(&s,&mut p,b"else if take(&s,&mut p,b\"{\\\"def\\\":\") { kind = 3; }")?;
+    fixed(&s,&mut p,b"else if take(&s,&mut p,b\"{\\\"opaque\\\":\") { kind = 4; }")?;
+    fixed(&s,&mut p,b"else if take(&s,&mut p,b\"{\\\"thm\\\":\") { kind = 5; } if kind != 0 {")?;
+    fixed(&s,&mut p,b"declaration(&mut g,&s,&mut p,kind,0)?; } else { let t = expr(&mut g,&s,&mut p,&map)?;")?;
+    fixed(&s,&mut p,b"if terms(&g) >= 25000000 || !vec_try_reserve(&mut g.terms,4) { return None; }")?;
+    fixed(&s,&mut p,b"vec_push(&mut g.terms,t.tag); vec_push(&mut g.terms,t.x); vec_push(&mut g.terms,t.y);")?;
+    fixed(&s,&mut p,b"vec_push(&mut g.terms,t.z); } } if !take(&s,&mut p,b\"}\") || p.at != s.len() { return None; }")?;
+    fixed(&s,&mut p,b"Some(()) }")?;
+    Some(GroupFields { guard: guard, constructors: constructors, recursors: recursors, types: types })
+}
+fn print_field(n: usize) uses io {
+    if n == 0 { print_str("nc"); }
+    else if n == 1 { print_str("nr"); }
+    else { print_str("nt"); }
+}
+fn emit_groups(g: &GroupFields) uses io {
+    print_str("(def ZdnFields (-> BiI BiI BiI BiI BiI BiI BiI Prop)\n");
+    print_str("  (fn d BiI nc BiI nr BiI nt BiI first BiI after BiI stop BiI\n");
+    print_str("    (And (PdPlus d nc first)\n");
+    print_str("      (And (PdPlus first nr after)\n");
+    print_str("        (And (PdPlus after nt stop) (Not (BiEq ");
+    print_field(g.guard);
+    print_str(" BiZ)))))))\n");
+    print_str("(def ZdnPacked (-> BiI BiI BiI (-> BiI BiI BiI Prop) Prop)\n");
+    print_str("  (fn nc BiI nr BiI nt BiI use (-> BiI BiI BiI Prop)\n");
+    print_str("    (use ");
+    print_field(g.constructors);
+    print_str(" ");
+    print_field(g.recursors);
+    print_str(" ");
+    print_field(g.types);
+    print_str(")))\n");
+}
+fn main() -> u8 uses io, alloc, env {
+    let mut arg = [0u8;8];
+    let n = os_arg(1,&mut arg);
+    let counts = n == 6 && same(&arg[0..6],b"groups");
+    if (!counts && n != -2) || os_arg(2,&mut arg) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -171,11 +337,33 @@ fn main() -> u8 uses io, alloc {
         }
     }
     match load(&s) {
-        Some(p) => { emit(&p); 0 },
+        Some(p) => {
+            if counts {
+                match groups(&s) {
+                    None => { return 1; },
+                    Some(g) => { emit_groups(&g); },
+                }
+            } else { emit(&p); }
+            0
+        },
         None => { 1 },
     }
 }
 
+#[test]
+fn group_tokens() {
+    let mut p = Scan { at: 0 };
+    assert push_field(b"vec_push(&mut g.blocks,nc);",&mut p) == Some(0usize);
+    p.at = 0;
+    assert push_field(b"vec_push(&mut g.blocks,nctors);",&mut p) == None;
+    p.at = 0;
+    assert fixed(b"nt = = 0",&mut p,b"nt == 0") == None;
+    p.at = 0;
+    assert fixed(b"nt == 0",&mut p,b"nt == 0") == Some(());
+    p.at = 0;
+    assert fixed(b"0usize. .4",&mut p,b"0usize..4") == None;
+    assert groups(b"fn record(){}") == None;
+}
 #[test]
 fn reject_duplicates_and_missing_fields() {
     assert locate(b"fn define(){} fn define(){}",b"define") == None;

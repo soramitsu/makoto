@@ -926,6 +926,11 @@ jobs:
   # verifies and builds the same pinned seed when run from a fresh checkout.
   reciprocity:
     if: github.event_name != 'workflow_dispatch'
+    # Serial metatheory replay alone exceeded 350 minutes on macOS.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     runs-on: macos-15
     timeout-minutes: 350
     steps:
@@ -933,7 +938,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check reciprocity proofs and mutation refusals
-        run: PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
+        run: PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh test-part ${{ matrix.part }}
 
   bootstrap:
     if: github.event_name != 'workflow_dispatch'
@@ -1387,6 +1392,10 @@ jobs:
           persist-credentials: false
       - *take_programs
       - *unpack_programs
+      # run.sh builds the native Makoto reader before comparing the digests.
+      - &native_linux_tools
+        name: Install the native Linux release tools
+        run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
       - name: Compare the generated files with the stored digests
         run: |
           export KAMOTSU="$PWD/target/makoto/bin/kamotsu"
@@ -1440,9 +1449,7 @@ jobs:
           persist-credentials: false
       - *take_programs
       - *unpack_programs
-      - &native_linux_tools
-        name: Install the native Linux release tools
-        run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
+      - *native_linux_tools
       - name: Check proof sources and audit templates
         run: |
           echo "$PWD/target/makoto/bin" >> "$GITHUB_PATH"
@@ -2186,7 +2193,9 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
+    # The x86-64 configuration and cache checks can start after 130 minutes
+    # of release tests and take another 45 minutes on a typical runner.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2344,6 +2353,8 @@ jobs:
           sh toolchain/package.sh --jobs 3
           7z x target/packages/makoto-${{ matrix.arch }}-pc-windows-msvc.zip -otarget/makoto
           target/makoto/bin/kamotsu.exe --version
+          sh toolchain/learn/minimize_command/windows/check.sh \
+            target/makoto/libexec/makoto/learn-minimize.exe target/makoto/bin/makotoc.exe
           tar -cf target/programs.tar target/toolchain/makoto-seed.exe target/makoto
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

@@ -6368,6 +6368,290 @@ derives the expected result and the cooperative handle from the
 checked invocation. It permits other Windows list changes around
 the join. It still requires the cooperative blocking path.
 
+[Exhaustive exploration](WindowsScheduleTree.lean) handles a choice
+of runnable tasks. Each task has its own answers, with no prescribed
+interleaving. The [one-step inclusion](WindowsScheduleTick.lean)
+forgets only the scheduler seed. It preserves the actual stacks,
+queues, clocks, locks, cells and result history. Induction on fuel
+puts every concrete run in a successful tree. Different decisions
+in the tree may require incompatible seeds. A refusal can therefore
+be conservative. [Single-step realizability](WindowsScheduleChoices.lean)
+for at most two ready tasks makes no claim about whole paths.
+
+[Universal coverage](WindowsScheduleUniversal.lean) uses the same
+task order and answers on the machine and source cursors, including
+the registry invariant at each live cut. For a fixed seed and
+per-task streams, [prefix determinism](WindowsScheduleDeterministic.lean)
+identifies the unconsumed inputs and remaining execution at every
+cut. No suffix changes the terminal state.
+
+[The yielding caller](WindowsScheduleTyped.lean) spawns at entry,
+switches on the optional handle and yields once before joining.
+[The grant check](WindowsScheduleJoin.lean) constructs both streams
+from the typed executions and checks every leaf against their
+results. The fourth task selection distinguishes a worker finishing
+first from a caller reserving first. [The copy proof](WindowsSchedulePrefix.lean)
+uses that order and the actual worker result, conditional on the
+Windows list history having the corresponding projection.
+[The combined check](WindowsScheduleCombined.lean) requires the
+same caller clauses on launch refusal. [The packet theorem](WindowsSchedulePacket.lean)
+identifies program and entry when the Windows goal check and the
+raw scheduler accept the same bytes. The original Codec entry
+passes both checks with a 45-tick execution. The typed entry with
+a yield is a separate example. Its nonempty postconditions are
+outside the current projected task rule, which requires an empty
+list. The model check accepts those clauses and the task scan
+identifies entry 13 as the one outstanding body.
+
+The general task theorem still needs a derivation of the inputs for
+arbitrary concurrent bodies, including allocation choices and effects.
+The cooperative model does not establish native OS scheduling.
+
+[Branching scripts](WindowsOracleScript.lean) specify an answer at
+an ordinary instruction and two continuations at a spawn. A missing
+frame, missing input or wrong instruction kind gives no choice and
+[rejects the tree](WindowsOracleChecked.lean). A grant advances the
+task counter. A denial, including a positive draw at the live task
+limit, selects the [refusal continuation](WindowsOracleCapacity.lean).
+Only the running task advances its script.
+
+[Concrete replay](WindowsOraclePlay.lean) shares one allocation
+cursor across tasks. The number of bits read equals the number
+of spawn instructions reached. Moving the consumed bits to another
+offset and changing all other bits leaves the terminal state, task
+order and remaining scripts unchanged. [Every concrete prefix](WindowsOraclePrefix.lean)
+of a successful tree extends to a return under every future oracle,
+within the remaining step bound. [The source cursor](WindowsOracleReplay.lean)
+replays those decisions and records the same bits. Both interpreters
+have checked frames at every live cut.
+
+[Exact membership](WindowsOracleExact.lean) checks the reverse
+inclusion for a chosen observation of the seed-free leaf. For each
+reported value a supplied seed must reproduce it with the allocation
+bits read from that leaf. Only witnesses need come from this finite
+set. Coverage quantifies over all seeds. A Boolean condition holds
+on all the reported values exactly when it holds on every concrete
+return. This concerns the supplied operands. It leaves their
+derivation from arbitrary typed bodies open.
+
+[Invocation.translate](WindowsInvocationGenerate.lean) handles a
+single immediate launch with a successful switch, one yield and a
+join. It also requires a terminating refusal path. The ordinary plan
+must leave exactly the entry pending. [Its companion](WindowsInvocationTable.lean)
+keeps every other function with a body and all specification, lemma
+and example rows. It requires a model and checks every retained row.
+
+[The invocation theorem](WindowsInvocationSound.lean) fixes the
+arguments, ordinary input stream and bounds. It quantifies over
+all scheduler seeds, spawn allocation streams and initial draw
+positions. [Reconstruction](WindowsInvocationRuns.lean) recovers
+each consumed answer from the typed continuations. On refusal
+the worker contributes no answers. Every original clause has one
+[closed obligation](WindowsInvocationClaims.lean) at each return,
+including repeated clauses. Their validity and that of the ordinary
+public claims are equivalent to the checked invocation contract.
+The [comparison](WindowsInvocationVerify.lean) also checks the
+ordered terms, sites, binders and hypotheses of both supplied lists.
+This leaves arbitrary task entries and general call coverage open.
+
+### Complete scalar calls to a yielding task
+
+[Domain.prepare](WindowsDomainPlan.lean) decodes the program and checks
+the ordinary companion once.
+[The product](WindowsDomainProduct.lean) checks each scalar cardinality
+and the overall limit before constructing the tuples. The list contains
+[exactly the admissible inputs](WindowsDomainAdmissible.lean), once
+each. Signed integers use machine word order. The empty product has
+one tuple. [Domain.selected](WindowsDomainSelect.lean) preserves the
+order and keeps exactly the calls satisfying the original `Requires`.
+It checks every clause at the initial view, even when an earlier one
+is false. Undefined scalar expressions and an empty selection fail.
+Each row agrees with translation from the original bytes, including
+when translation fails.
+
+[Domain.equivalent](WindowsDomainContract.lean) assumes a successful
+plan and no declaration recognized as a byte reader. It relates all
+generated obligations on one input stream to correctness on every
+stream, for every admissible call satisfying the original preconditions.
+The proof obtains a model from the ordinary check. It transports the
+[successful and declined executions](WindowsStdinReturn.lean) and keeps
+the same postconditions, launch observations and schedule tree.
+The depth and execution budgets remain fixed. A missing computation
+fails the check.
+
+[Domain.record](WindowsDomainRecord.lean) includes false obligations.
+[Domain.replayedAt](WindowsDomainReplay.lean) recovers a unique row
+and its two verified return lists for each argument tuple.
+[Domain.verified](WindowsDomainCertificate.lean) characterizes successful
+replay with the stream check. The transcript here is a list of Lean
+values. Serialized package evidence and other task shapes still need
+separate justification.
+
+### A finite table for all byte streams
+
+[Prefix.equivalent](WindowsPrefixCertificate.lean) replaces the
+no-reader check with successful generation of a complete table.
+[The alphabet](WindowsPrefixWords.lean) has 257 symbols. EOF uses
+one position and may be followed by another byte. The two caps
+limit the full scalar product and the number of words separately.
+At width `n`, each selected tuple is checked `257^n` times.
+
+[The drive proof](WindowsPrefixDrive.lean) counts completed reads
+from the actual instructions and recorded advice, including calls
+and returns. [The join](WindowsPrefixFork.lean) passes the worker's
+remaining stream to the parent. [The bound](WindowsPrefixReturn.lean)
+takes the larger of their combined count and the refusal count.
+A read beyond the width rejects the row even if the extra input
+would have been ignored.
+
+[Prefix.coverage](WindowsPrefixCoverage.lean) gives a unique prefix
+whose entire argument transcript replays on an arbitrary stream.
+[Prefix.atCall](WindowsPrefixCertificate.lean) identifies the unique
+argument row and verifies both original lists. Unread input and
+histories may vary. The result covers completed reads at fixed
+budgets for the immediate yielding fork. Blocking and arbitrary
+interleavings still need separate semantics.
+
+### Deriving the input width from the execution budgets
+
+[Prefix.decoded](WindowsPrefixUniversal.lean) identifies the program
+from the original bytes and checks its ordinary companion and task
+registry. The proposition `Questions` quantifies over the original
+argument and precondition premises. Neither `Questions` nor its
+correctness conclusion inspects the list of sample inputs. For every
+such call, translation must generate a report with valid obligations
+on all words of the specified width.
+
+[Each drive](WindowsPrefixFuel.lean) reads at most once per unit of
+fuel. [The combined bound](WindowsPrefixBound.lean) therefore uses
+`max (workerFuel + afterFuel) deniedFuel`. This explains why an
+arbitrary suffix cannot change the result. [The construction](WindowsPrefixConstruction.lean)
+relates these universal goals to the existence of a verified finite
+table when argument enumeration succeeds. A shorter table must pass
+the read-count check on each path. These results still require the
+specific fork, switch, yield, join and refusal structure, the supported
+postcondition generator and sufficient execution budgets.
+
+### Immediate joins and repeated yields
+
+[Pauses.obligations](WindowsPausesGoals.lean) starts with the original
+bytes and a successful finite domain and transcript construction.
+The validity premise reads only the ordered obligations for the
+two exits at each leaf. The conclusion is [Contract](WindowsPausesContract.lean)
+for every admissible argument satisfying the source preconditions,
+every input stream and every scheduling seed and allocation stream.
+[Pauses.decoded](WindowsPausesContract.lean) gives the corresponding
+statement without requiring an executable argument enumeration.
+The companion functions still use the ordinary proof table.
+
+[The scan](WindowsPausesTypedScan.lean) checks the builtin declaration,
+instruction and switch at each yield. [The typed path](WindowsPausesTypedBody.lean)
+charges exactly one tick per yield before the join, preserves worker
+accounting and installs the returned value. A zero count requires the
+join at the beginning of the success arm. [Refusal](WindowsPausesTyped.lean)
+retains the original rollback proof. [The scheduler](WindowsPausesRun.lean)
+uses both continuations to generate the scripts and checks delivery,
+the final clock, tape consumption and removal of both frames. A worker
+can start after a yield or when the join blocks. The optional
+[exact set check](WindowsPausesRunsExact.lean) witnesses each of the
+`k + 1` granted orders and the refusal at both cursors. Establishing
+this set alone makes no claim about the truth of a postcondition.
+
+[The work list](WindowsPausesTree.lean) initially contains only the
+empty word. Each probe costs one unit and uses the prefix with EOF
+as the default suffix. When both paths stay within that prefix,
+[the input theorem](WindowsPausesInput.lean) preserves the obligations
+and the decision on any other suffix. Otherwise all 257 one-symbol
+extensions replace the pending word. [Each stream](WindowsPausesPartition.lean)
+matches exactly one final word. [Pauses.atCall](WindowsPausesSelect.lean)
+replays the matching evidence on the original stream. Changing the
+word, the return site or the order of the obligations can invalidate
+the record even if every replacement proposition holds.
+
+[The capacity proof](WindowsPausesCapacity.lean) bounds the work by
+the number of nodes in the complete tree at the fuel-derived width.
+[Pauses.existsReplay](WindowsPausesCertificate.lean) uses this bound
+to relate existence of an accepted adaptive record to the universal
+goals. The executable check can use a smaller work budget. It fails
+on an unfinished traversal, a missing return or a failed exploration.
+Nested spawns, instructions interspersed with yields, blocking reads
+and native runtime correspondence are outside this rule.
+
+### Ordinary execution before spawn
+
+[Prelude.decoded](WindowsPreludeUniversal.lean) permits the number
+of instructions before the spawn and the number of yields on success
+to depend on the argument and input. Translation must succeed and
+the actual generated obligations must hold for each admitted call
+and each word of the proved width. There is no assumption about
+which prefix length the program takes on any particular stream.
+
+[The typed walk](WindowsPreludeTypedWalk.lean) records a control
+answer for each ordinary step. [The two arms](WindowsPreludeTyped.lean)
+start from the same captured transfer. They share all changes to
+the caller's store and input. [The contract](WindowsPreludeSound.lean)
+retains the original argument values for old expressions. Before
+the spawn [the caller runs alone](WindowsPreludeRunSolo.lean).
+[The scheduler](WindowsPreludeRun.lean) must consume exactly the
+recorded answers at task 1 before using the first allocation bit.
+A block exit can take a scheduler decision without costing a raw tick.
+
+[The bound](WindowsPreludeChoices.lean) uses scheduler fuel for the
+prefix plus the larger of the refusal fuel and the sum of the worker
+and continuation fuel. [Each prefix step](WindowsPreludeWalkInput.lean)
+reads at most one input symbol. [The suffix theorem](WindowsPreludeTransport.lean)
+recovers the same ordered evidence and scheduler leaves for any
+stream agreeing through this bound. Unread input may differ. This
+rule does not require a finite argument product. It still requires
+a single fork in the entry, a handle switch and a consuming join
+after zero or more yields on the successful path.
+
+### Schedules for ordinary Windows launches
+
+[LaunchTape.sourceSound](WindowsLaunchReplay.lean) takes the original
+public obligations and the same validation, launch and retry checks
+as the Windows program theorem. It keeps the Echo result and the
+original total launch bounds. The paired theorem retains every
+public witness position on both architectures.
+
+[The induction on drive](WindowsLaunchTapeDrive.lean) constructs the
+singleton scheduler tree for a successful typed execution with local
+effects. [The entry rule](WindowsLaunchTapeEntry.lean) applies it
+under the timer scan. Both cursors consume exactly the typed answers
+for every seed and spawn allocation stream. No spawn bit is consumed.
+[Gate](WindowsLaunchTapeRetry.lean) retains the condition on a usable
+reply and the original behavior when it never arrives.
+
+[The executable check](WindowsLaunchObserved.lean) also handles a
+specific host run outside the timer scan. It checks the return type,
+schedule, result, ticks and complete consumption. [The proof](WindowsLaunchObservedRuns.lean)
+recovers every answer on both cursors, including the absence of
+leftovers on other tasks. [The threshold](WindowsLaunchThreshold.lean)
+is exact for every replay budget. For programs with timers, the
+separate [clock theorem](HostTypedClockMixed.lean) uses the history
+of the actual run to decide whether the clock replies are compatible.
+An observed return alone cannot establish clock compatibility.
+
+### Exact replay with clock replies
+
+[Timed.check](WindowsLaunchClockCheck.lean) reads the declared entry
+from the request and checks that function in the decoded registry.
+It reconstructs the clock readings from the typed execution and
+forecasts wakeups with the actual scheduler codes. With the registry
+check in place, success is [equivalent](WindowsLaunchClockVerified.lean)
+to a successful clock launch on the machine cursor.
+
+[The step proof](WindowsLaunchClockStep.lean) includes suspension and
+resumption of the single runnable task. [Induction](WindowsLaunchClockDrive.lean)
+gives a singleton tree for a compatible forecast. [The entry theorem](WindowsLaunchClockEntry.lean)
+preserves the return, seed, elapsed ticks, final clock and reply log
+on both cursors. It excludes every shorter tree budget. Every spawn
+stream and offset gives the same run because no spawn bit is consumed.
+The [public implication](WindowsLaunchClockPublic.lean) also preserves
+the original release positions when the paired hypotheses hold.
+It covers successful HostReserve calls, including those outside the
+timer scan. It leaves simultaneous timers on multiple tasks open.
+
 [The file check](HostTypedBindingsPair.lean) recomputes each Core
 digest, ordered base and certificate address. It checks the build
 record of the kernel against the toolchain, compares definition

@@ -354,6 +354,12 @@ two histories from one trace of allocations and memo writes.
 [ZdlSound](#bounding-stamps-across-archive-resets) derives stamp
 separation across resets. [ZdmSound](#preserving-links-across-four-memo-columns)
 combines resets, publication and writes to all four memo columns.
+[ZdnJoint](#bounding-resets-by-the-declaration-vector) derives the
+generation bound for the cached declaration body comparison from
+the projected loops and the range of the final declaration vector.
+[ZdoFamily](#reading-back-the-family-group) identifies the group
+read by the checker. [ZdpJoint](#preserving-imported-groups-through-joint-replay)
+shows that joint additions preserve the imported group IDs.
 Connecting the synthesis tree to a production run remains open.
 [LzSound](meta/invert-l-sound.goal) covers the last two calls in
 lambda synthesis. Given the earlier domain and body judgments and
@@ -426,7 +432,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 5,581 theorems and 4,391 required conclusions on identical
+each checked 5,626 theorems and 4,436 required conclusions on identical
 inputs. The count includes both forms of [NoReplay](meta/reader-plain.goal),
 one using `NoRun` and one spelling out its operations. Each extension
 replayed all the derivations and goals.
@@ -888,6 +894,16 @@ has 4,194,301 buckets. Each probe still spends one unit of work.
 | Changes to memo column conclusions | — | — | 62 |
 | Changes to memo column definitions | — | — | 37 |
 | Dropped collision link in the archive store | — | — | 1 |
+| Bounding resets by the declaration vector | 5,603 | 4,413 | 267 |
+| Changes to reset bound conclusions | — | — | 135 |
+| Changes to reset bound definitions | — | — | 96 |
+| Changes to reset bound source | — | — | 60 |
+| Reading back the family group | 5,620 | 4,430 | 217 |
+| Changes to family group conclusions | — | — | 103 |
+| Changes to family group definitions | — | — | 74 |
+| Preserving imported groups through joint replay | 5,626 | 4,436 | 109 |
+| Changes to imported group conclusions | — | — | 59 |
+| Change to the group field offset | — | — | 1 |
 
 The first two C readers and the independent checker rejected 65 new inputs
 per build. Of those, 24 were refused by the readers, 21 changed the
@@ -962,7 +978,7 @@ return value and removal of the cache reachability premise. Five
 further checks change the resumed frame, second result, disjointness,
 rule pointer and second call's final heap.
 
-The driver has 24,641 refusal cases. The table counts each case once.
+The driver has 25,762 refusal cases. The table counts each case once.
 Earlier proof and goal prefixes were compared byte for byte. When
 five earlier files received comment edits, the comparison excluded
 only comment lines. The store stage introduced the projected constant
@@ -2839,7 +2855,10 @@ added ten. [Comparison lookup](#finding-the-comparison-row) added
 twelve. [Bucket publication](#publishing-a-bucket-and-its-collision-link)
 added 21. [Archive resets](#bounding-stamps-across-archive-resets)
 added eleven and [four memo columns](#preserving-links-across-four-memo-columns)
-added eight. All 732 theorems have matching required conclusions.
+added eight. [The reset bound](#bounding-resets-by-the-declaration-vector)
+added 22. [Family lookup](#reading-back-the-family-group) added
+17 and [imported groups](#preserving-imported-groups-through-joint-replay)
+added six. All 777 theorems have matching required conclusions.
 
 | Last theorem | Book bytes | Work units of 200,000,000 | Proof edits | Conclusion edits | Definition edits |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -2888,6 +2907,9 @@ added eight. All 732 theorems have matching required conclusions.
 | `ZdkSound` | 14,186,494 | 171,523,439 | 237 | 141 | 35 |
 | `ZdlSound` | 14,209,040 | 171,554,601 | 135 | 73 | 35 |
 | `ZdmSound` | 14,233,641 | 171,608,668 | 115 | 62 | 37 |
+| `ZdnSound` | 14,296,637 | 171,699,798 | 267 | 135 | 96 |
+| `ZdoJoint` | 14,342,169 | 171,792,930 | 217 | 103 | 74 |
+| `ZdpJoint` | 14,365,421 | 171,858,336 | 109 | 59 | 1 |
 
 Each pinned seed rebuild reproduced its book. Through `ZchBody`
 the preceding derivations and conclusions were exact prefixes.
@@ -2896,24 +2918,30 @@ the new entry check. It retains the unguarded inner operations
 and replays all intervening derivations. The three builds
 checked the complete inputs, the 45 logic and framing controls
 and each stage's focused refusals. All rejected reversed membership
-at `ZazRecursive`. The separate build also rejected all 1,335 definition
+at `ZazRecursive`. The separate build also rejected all 1,506 definition
 changes on the corresponding full books. Through `ZcnBody` it rejected
 reversed membership at the final declaration of each stage. For
 `ZcoSound`, `ZcpSound`, `ZcqSound`, `ZcrSound`, `ZcsNew` and `ZctSound`
 it rejected reversed operands in declarative equality and, separately,
 reversed denotations in the final conclusion. At `ZcuJoint`,
-`ZcvJoint`, `ZcwJoint`, `ZcyJoint`, `ZczJoint` and `ZdiJoint` it rejected
+`ZcvJoint`, `ZcwJoint`, `ZcyJoint`, `ZczJoint`, `ZdiJoint` and `ZdnJoint` it rejected
 using the imported declaration count for the final graph and moving
 the request section back one byte. It also rejected swapped membership
 in `ZcuSound` and `ZcvBody`, and swapped value and type vectors in
-`ZcuStandalone`, `ZcvStandalone` and `ZdiStandalone`. It rejected a
-swap of the subject and expected type in the conclusion of `ZdiImage`.
+`ZcuStandalone`, `ZcvStandalone`, `ZdiStandalone` and `ZdnStandalone`.
+For `ZdoJoint` and `ZdpJoint` it rejected changing the final
+declaration count or moving the request start back one byte.
+For `ZdpJoint` it also rejected reading the imported group column
+in place of the final one during the block pass. Swapping type
+and value in the conclusions of `ZdoStandalone` and `ZdpStandalone`
+failed. It rejected a swap of the subject and expected type in
+the conclusion of `ZdiImage`.
 At `ZcxResult` it rejected
 reversed typing and reversed membership separately. At `ZdaSound`,
 `ZdbSound`, `ZdcSound`, `ZddSound`, `ZdeSound`, `ZdfEarly`, `ZdgEarly`
 and `ZdhEarly` it rejected swapped operands of declarative equality
 and swapped denotations in the semantic conclusion. At `ZdjSound`,
-`ZdkSound`, `ZdlSound` and `ZdmSound` it rejected swapping the subject
+`ZdkSound`, `ZdlSound`, `ZdmSound` and `ZdnSound` it rejected swapping the subject
 and expected type separately in the
 projected call, the typing judgment and the semantic conclusion.
 The separate build also rejected four changes
@@ -3017,7 +3045,16 @@ changed projections failed at `ZdlSource` on focused and complete
 inputs. All three builds also rejected replacing the stored
 collision link with zero at `RwArchiveStore` on the complete book.
 
-These forty-five stages account for 11,959 proof, definition and
+For the reset bound the readers refused 47 changes without output.
+Thirteen changed projections failed at `ZdnSource` on both the
+focused and complete inputs. Splitting the focused controls across
+four runs covered the same 498 proof, definition and conclusion
+edits plus all 60 source cases.
+
+The four partitions also covered the 394 family lookup edits and
+169 imported group edits on their corresponding dependency slices.
+
+These forty-eight stages account for 13,020 proof, definition and
 conclusion changes. The constructor check added five source and
 27 generated C refusals. The archive reader rejected changing
 EQUIV from 16 to 15. The cumulative count includes earlier stages.
@@ -8600,6 +8637,98 @@ does not establish that execution produces the trace. Preserving
 a collision link says nothing about the correctness of a cached
 value at offset nine or ten.
 
+### Bounding resets by the declaration vector
+
+[ZdnEntry](meta/invert-zdn-entry.goal) proves the word range through
+the reset at entry to a live declaration. It needs the range of the
+declaration vector, its 25-word stride and two projected histories.
+The first counts the block pass against a graph with one sentinel.
+The second counts a prefix of the declaration pass starting at row
+one. Each declaration incurs one reset and may incur another on
+each of six qualification attempts. Allowing either branch at each
+attempt gives an upper bound independent of the test results.
+
+[ZdnMatch](meta/invert-zdn-match.proof) and
+[ZdnBlocks](meta/invert-zdn-blocks.proof) charge the first reset
+of each block to the nonempty type list and the remaining resets
+to the constructors. Plain additions need no block resets. This
+puts the starting count strictly below the declaration count.
+[ZdnPay](meta/invert-zdn-pay.proof) reserves one word per remaining
+row and uses the stride to cover up to eight increments on the
+next row. [ZdnPartial](meta/invert-zdn-partial.proof) completes a
+partial qualification loop with skips, so the bound also applies
+before qualification finishes.
+
+[ZdnSweepOk](meta/invert-zdn-sweep.proof) carries the declaration
+index, signature and reset count together. It passes the final
+length back to the earlier steps. For a cached comparison after
+inference, [ZdnBridge](meta/invert-zdn-compare.proof) uses the
+count to obtain the bucket and link histories and the key of
+the positive result. [ZdnSound](meta/invert-zdn-sound.goal)
+applies the entry bound to the earlier cached type proof. [ZdnStandalone](meta/invert-zdn-standalone.goal)
+and [ZdnJoint](meta/invert-zdn-joint.goal) use the sweep in the two
+archive proofs. The joint count includes the native additions.
+
+The reset count shared by the sweep and the memo trace still has
+to come from the same execution. Word representability of the
+actual vector, heap and cache invariants, inference, the fresh
+comparison witnesses and the earlier semantic premises remain
+assumptions.
+
+### Reading back the family group
+
+[ZdoEmit](meta/invert-zdo-view.proof) records changes to the group
+column and four columns of block metadata. A plain declaration
+appends one group slot with value zero. A block appends three
+lists of declarations with the current block ID, followed by the
+initial row and the three list lengths in the projected field order.
+Each push specifies the new entry and preserves all earlier entries.
+It makes no claim about later slots.
+
+[ZdoBatchView](meta/invert-zdo-batch.proof) transports the list of
+group IDs to any extension of the column. [ZdoView](meta/invert-zdo-view.goal)
+uses that result backwards through all the appends, producing a
+table over the final columns. Independently, [ZdoRun](meta/invert-zdo-run.proof)
+advances the block index and reset count together. The checker
+computes the family row by adding the constructor and recursor
+counts to the start. It looks up the group field of this row to
+select the block again.
+
+[ZdoFamily](meta/invert-zdo-family.goal) proves that the two additions
+together reach the start of the type list and that this row names the
+original block. The nonempty type list supplies the group field.
+The proof allows zero constructors or recursors. [ZdoRows](meta/invert-zdo-rows.proof)
+inverts one block step per block record to derive the combined
+history used in the reset bound. [ZdoWalk](meta/invert-zdo-walk.proof)
+recovers the block guards from that same pass. [ZdoStandalone](meta/invert-zdo-standalone.goal)
+and [ZdoJoint](meta/invert-zdo-joint.goal) consume these results
+given projected appends through the final declaration count.
+
+### Preserving imported groups through joint replay
+
+[ZdpCarry](meta/invert-zdp-carry.proof) uses the library, proof
+and request loops in `GsRun`. Composition of the three memory
+extensions yields both `j ≤ t` and preservation of column six for
+every imported row below `j`. This argument uses the input layout,
+decoding and word assumptions. It needs no prior acceptance of
+the archive. [ZdpExtend](meta/invert-zdp-extend.proof) transports the
+three lists to the final column and extends the table with the
+plain rows up to `t`.
+
+[ZdpJoint](meta/invert-zdp-joint.goal) needs an append history
+only up to the import boundary. The group fields in this history
+come from the imported memory `K`. The block pass reads the final
+memory `G`, as do the tag, type and value projections used by the
+declaration pass. [ZdpStandalone](meta/invert-zdp-standalone.goal)
+takes a single flat declaration vector. Its independent claim spells
+out tag, type, value and group at offsets 0, 4, 5 and 6.
+
+The append history, block pass and declaration sweep remain
+premises. The readers check selected operations and project the
+lengths, reset counts and field order. A proof must still relate
+these histories and the four block columns to the physical writes,
+reads and control flow of the successful parser and checker.
+
 ### Closing a local in the inferred type of a lambda body
 
 [LzWalk](meta/invert-l-walk.proof) proves by induction that a successful
@@ -9093,7 +9222,10 @@ is still open. These local lemmas do not assert that a complete
   loop, block loop, tag dispatch, level-zero test and check operands.
   [MaCoverage and MaFamilies](meta/archive.goal) account for the indices
   from one to the respective exclusive bounds. [graphread.mkt](graphread.mkt)
-  reads the fields and tags selected by `graph::define`.
+  reads the fields and tags selected by `graph::define`. The
+  `resets` and `groups` modes project the driver loops and the
+  three group lengths and stored field order. [ZdnSource](meta/invert-zdn-source.proof)
+  checks these definitions with arbitrary consumers.
   [storeread.mkt](storeread.mkt) and [limitread.mkt](limitread.mkt)
   project the vector widths, reads, writes, return index and guards.
   [JfRefine](meta/graph-flat.goal) derives row updates from the six
@@ -9248,10 +9380,14 @@ is still open. These local lemmas do not assert that a complete
    and lambda decoder laws, the rebuild and the opening relation.
    Derive `ZdhEarlier` from the earlier application check and head
    reduction. Derive the selected bucket, `ZdmTrace` and `ZdkIntern`
-   from the same execution as the cache history. Bound the reset
-   count including the block and qualification loops, prove the
-   generation word range and establish that raw slot loads and link
-   traversal use the selected addresses. Extend the argument
+   from the same execution as the cache history. Derive the
+   declaration vector range, the imported `ZdoEmit` history and the
+   `ZdoRun` block pass from the parser and checker. Relate all four
+   block columns to the actual vector and justify the arithmetic
+   for the family lookup. Match each qualification choice to
+   the execution that updates the generation. Establish that raw
+   slot loads and link traversal use the selected addresses.
+   Extend the argument
    to inference misses and fresh comparisons.
    For `ZdiJoint`, derive the body inference and comparison witnesses
    in `ZdiCall` from the same run as the preceding sort check.

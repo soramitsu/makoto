@@ -1079,7 +1079,17 @@ derives both histories from a [trace of arena and bucket updates](../toolchain/r
 derives stamp separation from [initialization and the reset history](../toolchain/reciprocity/metatheory.md#bounding-stamps-across-archive-resets)
 under a word-range bound. [ZdmSound](../toolchain/reciprocity/meta/invert-zdm-sound.goal)
 uses one trace across resets and [all four memo columns](../toolchain/reciprocity/metatheory.md#preserving-links-across-four-memo-columns).
-Prove the reset bound for the actual loops. Derive the selected
+[ZdnJoint](../toolchain/reciprocity/meta/invert-zdn-joint.goal)
+uses the [reset bound](../toolchain/reciprocity/metatheory.md#bounding-resets-by-the-declaration-vector)
+for the projected block and declaration loops.
+[ZdoFamily](../toolchain/reciprocity/meta/invert-zdo-family.goal)
+recovers the group ID of the first type from the stored lists.
+[ZdpJoint](../toolchain/reciprocity/meta/invert-zdp-joint.goal)
+uses [group preservation](../toolchain/reciprocity/metatheory.md#preserving-imported-groups-through-joint-replay)
+across the three joint sections. [ZdpStandalone](../toolchain/reciprocity/meta/invert-zdp-standalone.goal)
+uses one flat declaration vector. Derive the import history, word
+range and block columns from the parser. Match block validation,
+qualification and reset events to the same execution. Derive the selected
 bucket, vector operations and traversal from the same execution
 as the cache invariant. Establish the meaning of cached values
 at offsets nine and ten.
@@ -1235,7 +1245,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ```
 
-Normal and sanitizer replay each checked 5,581 theorems with 4,391
+Normal and sanitizer replay each checked 5,626 theorems with 4,436
 required conclusions. The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 lists the staged runs.
 The first six covered 474 controls through `NvStable`. The next six added
@@ -1463,9 +1473,13 @@ added 255, 137 and 38. Declaration body checks added 171, 82 and 59.
 Comparison lookup added 188, 105 and 44. Bucket publication added
 237, 141 and 35. Generation resets added 135, 73 and 35.
 The trace for four memo columns added 115, 62 and 37.
-Each group ran on its dependency slice. The separate checker also
-rejected all 1,151 definition changes on the
-corresponding full books. Eleven edits to
+The declaration vector bound added 267, 135 and 96. Family lookup
+added 217, 103 and 74. Imported groups added 109, 59 and one.
+Each group ran on its dependency slice. From body token recovery
+through imported groups the separate checker also rejected all
+1,322 definition changes on the corresponding full books. Including
+the preceding ten stages brings this count to 1,506.
+Eleven edits to
 the comparison source failed extraction. Ten other edits changed the
 projection and failed their contracts, including on the separate
 full-book replay. In the new `compare` and `call` modes, 16 and 17
@@ -1491,13 +1505,15 @@ projection and failed at `ZdkSource` on the focused and complete inputs.
 The generation reader refused 36 edits. Five more changed the
 projection and failed at `ZdlSource` on both inputs. Replacing
 the collision link with zero failed at `RwArchiveStore` on all
-three builds of the complete book.
+three builds of the complete book. For the reset bound the two
+readers refused 47 changes. Thirteen changes to the projections
+failed at `ZdnSource` on the focused and complete inputs.
 The archive reader rejected a change
 of EQUIV from 16 to 15. The constructor readers
 rejected five new source edits and 27 generated C changes. Both
 ordinary and sanitizer kernel tests covered 12 zero-operand cases
 and accepted zero payloads in leaves.
-Counting each case once gives a staged total of 24,641.
+Counting each case once gives a staged total of 25,762.
 The independent checker exhausted its budget on the 2,844-theorem
 input. Enlarging its term table reduced collision scans while
 preserving the fuel, depth and node limits. Both rebuilt checkers
@@ -8574,6 +8590,25 @@ PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --snapshot
 gzip -dc toolchain/seed.c.gz | cmp - target/toolchain/makoto-seed.c
 PATH=/usr/bin:/bin sh toolchain/kit.sh
 ```
+
+To repeat the [two historical standard imports](../toolchain/source-imports-test.sh),
+run `PATH=/usr/bin:/bin sh toolchain/source-imports-test.sh target/toolchain`.
+The test assembles a temporary package driver and verifier with
+[`big_bits` from `cb5809ab0` and `word_search` from its parent](../toolchain/source-pinned/standard/).
+The original source identities, statement archives and serialized receipt
+digests in [the payload inventory](../toolchain/maintainer/standard-payloads)
+cover 120 and 344 statements respectively. The test also checks that the
+current verifier refuses these receipts on the expanded modules. Both
+locked compiler modes run all 40 and 57 examples on the current imports
+and on explicit copies of the checkout modules.
+
+The bootstrap verifier leaves both expanded imports open after the
+addition of `to_hex` and `find_sorted64`. In a separate S0 check, the
+Makoto package tool built at `b8d551045` replayed 159 and 374
+obligations for the current imports using `makoto-linear/4`. Each probe
+passed unreviewed release verification under a local policy matching its
+declared capabilities. A locked rebuild reproduced the lock, executable,
+Ofuda and evidence files in each case.
 
 For the S0 starting executable, use an immutable installed Kamotsu.
 `KAMOTSU="$(command -v kamotsu)" PATH=/usr/bin:/bin sh toolchain/bootstrap.sh --qualify`
@@ -46377,7 +46412,222 @@ refusals include changing publication and copy together to the same
 incorrect value. Omitting any of three new audit conclusions failed.
 These are interleavings of registry operations. The cooperative
 execution still uses a single typed fork and a blocking join.
-General Core schedules, callbacks and OS behavior remain open.
+
+[The schedule check](../formal/lean/audit/S1/WindowsScheduleUniversal.lean)
+starts from the decoded entry and a list of answers for each task.
+A successful finite exploration covers every scheduler seed. The
+machine and source cursors take the same steps through first return.
+The tree includes every ready choice at each switch and can include
+orders that no single seed produces. Every path must fit the bound.
+An unfinished path, missing answer, fault or deadlock rejects the tree.
+
+[The typed case](../formal/lean/audit/S1/WindowsScheduleCombined.lean)
+checks a caller that yields once between accepting a new handle
+and joining. Typed execution supplies both streams. Every prefix
+extends to an execution with the checked result. The fourth task
+selection fixes the order of completion and reservation in the
+required Windows list projection. Both orders and the refusal
+arm must satisfy the caller's original nonempty postconditions.
+
+[The probe](../formal/lean/audit/S1/WindowsScheduleProbe.lean) checks
+the generated goal packet and a 45-step execution on the original
+Codec bytes. Adding a caller with a yield leaves that caller outside
+the projected task rule. Its nonempty clauses are checked on
+five Codec inputs, including the last nonwrapping and first wrapping
+addition of 17 to a U16. Ten seeded executions agreed with the
+two orders. Fifteen changes to the fallback or bounds failed.
+A detached worker signals twice. With seed 0 the permits coalesce
+and the caller deadlocks. With seed 2 the first signal wakes the
+caller and the second leaves a permit. Exploration refused the
+program and accepted both orders after a deadline was added to
+the second wait. Removing any of four selected conclusions failed
+the audit. General concurrent bodies, arbitrary allocation
+oracles, callbacks and native OS behavior remain open.
+
+[Spawn allocation](../formal/lean/audit/S1/WindowsOracleUniversal.lean)
+now admits any number of launches within the checked budget. A
+single oracle supplies the decisions across all tasks, starting
+at an arbitrary index. Each reached spawn reads one bit. At the
+live task limit, even a positive draw follows the refusal path.
+[The exact check](../formal/lean/audit/S1/WindowsOracleExact.lean)
+requires a seed that reproduces every reported observation.
+This removes spurious results from an accepted set even when
+choices across several switches are correlated.
+
+[Two consecutive launches](../formal/lean/audit/S1/WindowsOracleProbe.lean)
+give four allocation pairs and nine task orders. All 64 concrete
+machine runs matched the source replay after moving the two bits
+from index 7 to 13 and changing the other bits. Both incomplete
+seed sets failed. The probe also rejects a skipped task ID,
+a missing refusal path, two instruction mismatches and a short
+budget. The local capacity check grants a positive draw with 4,094
+other live tasks and refuses it with 4,095. A negative draw fails
+in both cases. The scripts supply the worker values and arithmetic
+result. General operand correctness, allocation outside task creation
+and native execution remain open.
+
+[The invocation rule](../formal/lean/audit/S1/WindowsInvocationSound.lean)
+connects one immediate spawn, yield and join to the caller's original
+postconditions. The refusal branch must also return. The ordinary
+plan leaves just the task entry pending. Every other body keeps its
+function index. The checker retains all specification, lemma and
+example rows. For the new task the [return generator](../formal/lean/audit/S1/WindowsInvocationTerms.lean)
+uses the original clauses, old arguments, final store and actual
+result for each return. It accepts defined false expressions for
+translation. Their [replay](../formal/lean/audit/S1/WindowsInvocationVerify.lean)
+fails. The equivalence with correctness fixes the inputs and bounds.
+It covers every cooperative seed and starting position in every
+spawn allocation stream for that invocation.
+
+[The extended Codec probe](../formal/lean/audit/S1/WindowsScheduleProbe.lean)
+checks 52 ordinary public claims, one internal claim and 20 task
+postconditions across five inputs, including U16 wraparound. It
+checks two return sites and 20 concrete grant or refusal runs on
+both cursors. A wrong fallback, reordered terms, an omission, a
+duplicate, swapped branches and a changed site all failed replay.
+Entry 13 remains pending in the general plan.
+
+The [finite call theorem](../formal/lean/audit/S1/WindowsDomainContract.lean)
+covers every admissible scalar call satisfying the original entry
+preconditions for this task shape. The cap applies to the full
+product before [selection](../formal/lean/audit/S1/WindowsDomainSelect.lean).
+All clauses must evaluate on every tuple, even after a false clause.
+An empty selection fails. With no recognized byte reader, one
+[ordered transcript](../formal/lean/audit/S1/WindowsDomainCertificate.lean)
+suffices on every input stream.
+
+[The prefix theorem](../formal/lean/audit/S1/WindowsPrefixCertificate.lean)
+also covers completed byte reads. Under successful generation, validity
+on the finite table is equivalent to correctness on all input streams.
+[Replay](../formal/lean/audit/S1/WindowsPrefixCoverage.lean) selects
+one word and one argument row for the original call. Each word of
+width `n` has a byte or EOF at each position. The separate word cap
+must admit all `257^n` words. Each word requires a complete check of
+the selected tuples. On a grant, the parent starts at the worker's
+unread suffix. A refusal leaves the initial stream for the caller.
+Exceeding the read bound on either path fails generation. These are
+Lean obligation lists. General task shapes, blocking reads, other
+parameter types and correspondence with production verification remain open.
+
+[The small probe](../formal/lean/audit/S1/WindowsDomainProbe.lean)
+checks all 256 U8 inputs and a separate 512-tuple mixed product.
+It replays 1,024 obligations on two streams. Eight edits failed, as
+did a contract false only at input 255. A guard excluding 255 passed
+all 255 remaining inputs. Changing the guard to include 255 failed.
+[The reader probe](../formal/lean/audit/S1/WindowsPrefixProbe.lean)
+checked EOF and every byte for a caller and a worker, including the
+next unread position. Five altered transcripts, short caps and a false
+claim at 255 failed. A worker read followed by a caller read and an
+extra refusal read after EOF each exceeded the one-position bound.
+
+The two-position check replayed every one of the 66,049 pairs of
+bytes or EOF. It matched the grant list to the second observation and
+the refusal list to the first, using separate single-read calls.
+
+[The universal rule](../formal/lean/audit/S1/WindowsPrefixUniversal.lean)
+uses the original decoded entry, its admissibility and precondition
+predicates and every matching call. It requires translation to succeed
+and the regenerated obligations to hold on all words of a sufficient
+width. The [fuel proof](../formal/lean/audit/S1/WindowsPrefixBound.lean)
+derives this width from the larger of the refusal fuel and the sum of
+the worker and post-join fuel. The rule proves correctness for all
+streams without assuming a transcript or enumerating the arguments.
+[The construction](../formal/lean/audit/S1/WindowsPrefixConstruction.lean)
+proves existence of a verified table for a prepared finite domain.
+The fuel bound can be too large for practical enumeration. The probes
+use the separately checked read count to justify a smaller width.
+
+[Pauses.obligations](../formal/lean/audit/S1/WindowsPausesGoals.lean)
+extends the single-fork rule to zero or more consecutive yields before
+the consuming join. It relates the validity of the emitted obligations
+to the decoded caller's contract over every admitted argument and
+input stream. [The schedule check](../formal/lean/audit/S1/WindowsPausesRun.lean)
+covers every seed, allocation stream and starting offset. The optional
+[seed check](../formal/lean/audit/S1/WindowsPausesRunsExact.lean)
+also requires witnesses for all `k + 2` orders, including refusal.
+
+The [adaptive traversal](../formal/lean/audit/S1/WindowsPausesTree.lean)
+starts with an empty prefix for each argument tuple. A longer read on
+either path causes a split into 257 children. [The partition proof](../formal/lean/audit/S1/WindowsPausesPartition.lean)
+gives one matching leaf per stream. A failed probe or exhausted node
+budget leaves the invocation unchecked. [The construction](../formal/lean/audit/S1/WindowsPausesCertificate.lean)
+derives a sufficient budget from the full tree without building it.
+
+[The new probe](../formal/lean/audit/S1/WindowsPausesProbe.lean)
+checked 0, 1, 2, 5 and 12 yields on constructed Core. Seeds 0, 2 and 6
+witnessed all four orders at two yields. Missing or duplicate witnesses
+that left an order uncovered failed. On a refusal that reads again
+only after EOF, 515 probes covered 513 leaves, compared with 66,049
+words at uniform width two. A cap of 514 failed. A changed clause
+failed only for EOF followed by 255. Reordered, truncated and altered
+rows, malformed calls and short execution budgets also failed.
+General task bodies, host interaction and native scheduler
+correspondence remain open.
+
+[Prelude.decoded](../formal/lean/audit/S1/WindowsPreludeUniversal.lean)
+permits ordinary instructions before the spawn. The number of prefix
+steps and yields may depend on the arguments and input. Both branches
+share the same post-prefix store and transfer. [The input proof](../formal/lean/audit/S1/WindowsPreludeEntryInput.lean)
+accounts for reads before spawn once. [The scheduler](../formal/lean/audit/S1/WindowsPreludeRun.lean)
+charges the prefix to the caller and reserves the first allocation
+draw for the spawn. [The regression](../formal/lean/audit/S1/WindowsPreludeProbe.lean)
+took five steps on byte 37 and six on EOF on the same Core. Both
+paths updated 250 to 31. Replaying the wrong lengths, changing the
+original argument or using an uninitialized local failed.
+
+The extended Codec task passed all 65,536 U16 inputs. A second pass checked both returns
+against addition modulo 65,536 and counted 196,608 terminal schedules.
+[The direct-join and two-yield checks](../formal/lean/audit/S1/WindowsScheduleProbe.lean)
+likewise covered every U16 argument. The worker returned the original
+value and both caller paths matched the wrapping sum. The two checks
+counted 131,072 and 262,144 terminal schedules, respectively. The added
+task entry is a test fixture around the original Codec round trip.
+The [launch check](../formal/lean/audit/S1/WindowsLaunchReplayProbe.lean)
+also runs on the original 15 packages. It consumed 3,315 answers in
+2,666 ticks across 13 total entries, 19 tests and one returning Gate
+invocation. Gate received two zero bytes followed by 29. A stream
+of zeros reached the limit. Removing one step failed for each of
+the 33 schedules. Changing each order, residual script, draw list or
+tick count failed all 132 checks.
+
+[The source theorem](../formal/lean/audit/S1/WindowsLaunchReplay.lean)
+retains the public claims, the total launch bounds and Echo's service
+result. Fourteen programs passed the timer scan. On those programs
+the typed execution itself determines the complete single-task
+schedule. Files passed the check for the observed run. Its original
+clock replies require separate [clock replay](../formal/lean/audit/S1/HostTypedClockMixed.lean).
+The paired theorem still depends on qualifying both releases.
+General concurrent host behavior and the native runtime remain open.
+
+[The timed launch rule](../formal/lean/audit/S1/WindowsLaunchClockPublic.lean)
+reconstructs the readings from the host history of a successful
+reservation call. If the clock accepts the wakeups, there is one
+schedule with the forecast clock and log. Otherwise both clock
+players refuse. [Five Files cases](../formal/lean/audit/S1/WindowsLaunchClockProbe.lean)
+matched 40 replays on the machine and source cursors with two seeds
+and two sufficient budgets. The probe rejected 20 short runs, five
+wrong wake codes and five incompatible replies. Multiple concurrent
+timers remain open.
+
+Reproduce the input, launch, clock and longer Codec checks after the task
+allowances command.
+
+```sh
+export LEAN_PATH=/tmp/s1-task-levels
+for probe in WindowsDomainProbe WindowsPrefixProbe WindowsPausesProbe WindowsPreludeProbe; do
+  lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/$probe.lean"
+done
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
+  "$audit/WindowsPrefixProbe.lean" --pairs
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
+  "$audit/WindowsLaunchReplayProbe.lean" /tmp/s1-task/inputs/*.json
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
+  "$audit/WindowsLaunchClockProbe.lean" /tmp/s1-task/inputs/files.json
+for mode in --all-inputs --all-results --direct-join --two-yields; do
+  lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
+    "$audit/WindowsScheduleProbe.lean" "$mode" /tmp/s1-task/inputs/codec.json
+done
+```
 
 Reproduce the proof using the task allowances command above. For the
 plan and rejection controls, run the following from the repository root
@@ -46393,19 +46643,24 @@ sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
 S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
 ```
 
-The full list of roots was 6,968 bytes. The old 4,096-byte argument
+The full list of 298 roots was 7,242 bytes. The old 4,096-byte argument
 buffer refused it before the import walk. The scheduler now passes
 the names in a file and checks the list again after replay. The
 negative control puts a missing module after 5,120 bytes of valid
 names. The Windows x64 and Linux staging tools produced identical
-schedules and file contents for all 4,401 files across 814 layers,
+schedules and file contents for all 4,533 files across 828 layers,
 including shared dependencies and generated Echo inputs. The Windows
 x64 scheduler probe produced 12 I/O histories. The Makoto checker
 accepted the full list and rejected all 12 single-history omissions.
 
-The kernel replay checked 48,316 theorem declarations in 3,091 modules.
-The audit lists 8,855 targets and 8,852 distinct names. The earlier
-list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
+The audit counted 49,603 theorem declarations in 3,223 modules.
+The latest incremental kernel replay checked all 38 new modules.
+Earlier replays checked 16 domain and input modules,
+17 prefix modules, 20 invocation and schedule modules, 12 launch
+modules and eight clock modules. The audit lists 9,205 targets and
+9,202 distinct names. Each of 15 additional omission controls failed.
+The four preceding batches checked 22 other omissions.
+The list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
 each. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
 names. At 2,024 names the order matched and deleting a target

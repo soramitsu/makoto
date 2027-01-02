@@ -1,0 +1,98 @@
+; A natural base determines a shift commuting with successor.
+; This construction avoids cancellation and uniqueness assumptions.
+(thm ZdnShift
+  (Pi b BiI
+    (-> (BiNat b)
+        (Pi P Prop
+          (-> (Pi f PdUnary
+                (-> (BiEq b (f BiZ)) (Pi i BiI (BiEq (BiS (f i)) (f (BiS i)))) P)) P))))
+  (fn b BiI nb (BiNat b)
+    (let shift (fn base BiI
+          (Pi P Prop (-> (Pi f PdUnary
+            (-> (BiEq base (f BiZ)) (Pi i BiI (BiEq (BiS (f i)) (f (BiS i)))) P)) P)))
+      (nb shift
+        (fn P Prop use (Pi f PdUnary
+              (-> (BiEq BiZ (f BiZ)) (Pi i BiI (BiEq (BiS (f i)) (f (BiS i)))) P))
+          (use (fn i BiI i) (BiRefl BiZ) (fn i BiI (BiRefl (BiS i)))))
+        (fn a BiI prev (shift a) P Prop use (Pi g PdUnary
+              (-> (BiEq (BiS a) (g BiZ)) (Pi i BiI (BiEq (BiS (g i)) (g (BiS i)))) P))
+          (prev P
+            (fn f PdUnary base (BiEq a (f BiZ)) step (Pi i BiI (BiEq (BiS (f i)) (f (BiS i))))
+              (use (fn x BiI (BiS (f x))) (BiSuccEq a (f BiZ) base)
+                (fn i BiI (BiSuccEq (BiS (f i)) (f (BiS i)) (step i)))))))))))
+
+; Compare two addition traces by transporting each to the same shift.
+(thm ZdnSums
+  (Pi a BiI b BiI i BiI j BiI y BiI z BiI
+    (-> (BiNat b) (BiLe a b) (BiLe i j)
+        (PdPlus a i y) (PdPlus b j z) (BiLe y z)))
+  (fn a BiI b BiI i BiI j BiI y BiI z BiI
+      nb (BiNat b) ab (BiLe a b) ij (BiLe i j)
+      first (PdPlus a i y) second (PdPlus b j z)
+    (ZdnShift b nb (BiLe y z)
+      (fn f PdUnary base (BiEq b (f BiZ)) step (Pi x BiI (BiEq (BiS (f x)) (f (BiS x))))
+        (let lower (first (fn x BiI v BiI (BiLe v (f x)))
+              (base (BiLe a) ab)
+              (fn x BiI v BiI h (BiLe v (f x))
+                (step x (BiLe (BiS v)) (BiUp v (f x) h))))
+        (let middle (ij (fn x BiI (BiLe (f i) (f x))) (BiSelf (f i))
+              (fn x BiI h (BiLe (f i) (f x))
+                (step x (BiLe (f i)) (BiNext (f i) (f x) h))))
+        (let upper (second (fn x BiI v BiI (BiLe (f x) v))
+              (base (fn r BiI (BiLe r b)) (BiSelf b))
+              (fn x BiI v BiI h (BiLe (f x) v)
+                (step x (fn r BiI (BiLe r (BiS v))) (BiUp (f x) v h))))
+          (BiTrans y (f j) z (BiTrans y (f i) (f j) lower middle) upper))))))))
+
+; Declarations start after the sentinel. Each complete block supplies
+; constructors, recursors and a nonempty type list. The count after the
+; first type is natural because the parser counts actual declarations.
+(def ZdnGroups (-> BiI BiI Prop)
+  (fn decls BiI resets BiI
+    (Pi I (-> BiI BiI Prop)
+      (-> (I Pk1 BiZ)
+          (Pi d BiI n BiI (-> (I d n) (I (BiS d) n)))
+          (Pi d BiI n BiI ctors BiI tail BiI first BiI recs BiI after BiI types BiI stop BiI
+            (-> (I d n) (PdPlus d ctors first) (PdPlus first recs after)
+                (BiNat types) (PdPlus after (BiS types) stop)
+                (PdPlus (BiS n) ctors tail)
+                (I stop tail)))
+          (I decls resets)))))
+
+; A block incurs one reset before its per-constructor loop. A nonempty
+; type list pays for that reset even when the recursor list is empty.
+(thm ZdnBlocks
+  (Pi decls BiI resets BiI (-> (ZdnGroups decls resets) (BiLt resets decls)))
+  (fn decls BiI resets BiI groups (ZdnGroups decls resets)
+    (let bound (fn d BiI n BiI (And (BiNat d) (BiLt n d)))
+    (let nat (fn a BiI i BiI b BiI na (BiNat a)
+               (PdIterNat BiS a i b na PdNextNat))
+      (right (BiNat decls) (BiLt resets decls)
+        (groups bound
+          (pair (BiNat Pk1) (BiLt BiZ Pk1)
+            (PdNextNat BiZ (BiSelf BiZ)) (BiSelf Pk1))
+          (fn d BiI n BiI prior (bound d n)
+            (prior (bound (BiS d) n)
+              (fn nd (BiNat d) lt (BiLt n d)
+                (pair (BiNat (BiS d)) (BiLt n (BiS d))
+                  (PdNextNat d nd) (BiNext (BiS n) d lt)))))
+          (fn d BiI n BiI ctors BiI tail BiI first BiI recs BiI after BiI types BiI stop BiI
+              prior (bound d n) constructors (PdPlus d ctors first)
+              recursors (PdPlus first recs after)
+              count (BiNat types) nonempty (PdPlus after (BiS types) stop)
+              calls (PdPlus (BiS n) ctors tail)
+            (prior (bound stop tail)
+              (fn nd (BiNat d) lt (BiLt n d)
+                (let nf (nat d ctors first nd constructors)
+                (let na (nat first recs after nf recursors)
+                (let upper (ZdnSums (BiS n) d ctors ctors tail first
+                             nd lt (BiSelf ctors) calls constructors)
+                (let extra (recursors (fn i BiI v BiI (BiLe first v))
+                             (BiSelf first) (fn i BiI v BiI (BiNext first v)))
+                (let room (ZdnSums after after Pk1 (BiS types) (BiS after) stop
+                            na (BiSelf after) (BiUp BiZ types count)
+                            (PdNext BiS after BiZ after (PdBase BiS after)) nonempty)
+                  (pair (BiNat stop) (BiLt tail stop)
+                    (nat after (BiS types) stop na nonempty)
+                    (BiTrans (BiS tail) (BiS after) stop
+                      (BiUp tail after (BiTrans tail first after upper extra)) room))))))))))))))))

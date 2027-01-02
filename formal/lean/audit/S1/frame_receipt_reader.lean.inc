@@ -1,6 +1,6 @@
 import FrameReceiptExecution
 
-/-! Read untrusted observations from the ordinary Rust replay hook.
+/-! Read untrusted observations from the Makoto proof replay hook.
     Keep every numeric word in exact arithmetic and check its width
     before constructing a fixed-width value. -/
 open Lean NativeProof Makoto.S1.ScalarHost Makoto.S1.CoreVC.Native

@@ -456,7 +456,54 @@ the [history checker](../formal/lean/audit/S1/WindowsWorkerConcurrent.lean)
 checks the copy against the worker return from the decoded program.
 It rejects changing both publication and copy to a different value.
 This permits arbitrary ordering of independent list operations.
-General Core schedules, native memory and OS wakeups remain open.
+
+[Schedule exploration](../formal/lean/audit/S1/WindowsScheduleUniversal.lean)
+checks every cooperative seed for fixed per-task inputs. Each switch
+considers every ready thread. If none can run, the scheduler uses
+the earliest deadline or reports deadlock. Any deadlock, fault,
+missing input or unfinished path rejects the entire check.
+
+For [one caller that yields before joining](../formal/lean/audit/S1/WindowsScheduleCombined.lean),
+typed execution supplies both input streams. The caller can run
+again immediately or the worker can finish first. The caller's
+original postconditions must hold in either order and on launch
+failure. This covers one invocation within the checked bounds.
+
+[Repeated launches](../formal/lean/audit/S1/WindowsOracleUniversal.lean)
+can take a different allocation decision at every spawn. The checker
+tries both decisions, including a positive decision at the live task
+limit. The caller follows the handle it receives. A retry after a
+refusal can still receive ID 2. For supplied operands, a successful
+check covers every starting allocation index and cooperative seed.
+[Exact observations](../formal/lean/audit/S1/WindowsOracleExact.lean)
+also require a concrete seed reproducing each reported observation.
+The remaining work includes deriving the operands for arbitrary
+bodies, other allocation operations, native memory and OS wakeups.
+
+The [typed invocation check](../formal/lean/audit/S1/WindowsInvocationSound.lean)
+derives the tapes for an immediate spawn with a yielding success arm,
+a consuming join and a refusal arm. A single allocation bit selects
+the branch for any scheduler seed. Both cursors agree on the return,
+tick count and handle history. The [return generator](../formal/lean/audit/S1/WindowsInvocationTerms.lean)
+uses each original caller clause on the arguments, final store and
+result of each branch. Changing the recovery code can still produce
+a full list of goals. A false goal then prevents acceptance.
+
+This covers the supplied invocation. In the extended Codec fixture
+the ordinary plan still lists entry 13 as pending. All six other
+bodies and the specifications, lemmas and examples retain their
+original indices. The two invocation rows per return do not discharge
+the entry for arbitrary inputs or change the released Codec packet.
+
+The [finite call rule](../formal/lean/audit/S1/WindowsDomainContract.lean)
+checks this task shape across a complete product of unit, Boolean
+and integer arguments. It requires empty entry preconditions, no
+recognized byte reader and enough budget for every call. A cap below
+the product size fails before enumeration. The [replay check](../formal/lean/audit/S1/WindowsDomainCertificate.lean)
+compares each argument tuple and both ordered lists of obligations.
+One transcript suffices for every input stream. The extended Codec
+entry passed at all 65,536 U16 values. This separate rule leaves the
+ordinary plan and the classification of the released packages unchanged.
 
 The [entry check](../formal/lean/audit/S1/HostScheduleWindows.lean)
 reads the entry from that same Core and requires a body for every
@@ -594,6 +641,29 @@ sufficient depth and step bound for those launches. Every larger
 budget with sufficient fuel returns, for any host tape and allocation
 oracle. Tests return unit.
 
+The [launch replay theorem](../formal/lean/audit/S1/WindowsLaunchReplay.lean)
+connects these results to the same decoded program and the witness
+positions on both architectures. For total launches it retains the
+typed host history and checks how the two cursors handle clock replies.
+Fourteen programs pass the timer scan. There the typed answers alone
+determine a single schedule for each successful HostReserve call,
+including a returning Gate retry. The [fuel bound](../formal/lean/audit/S1/WindowsLaunchThreshold.lean)
+counts answers. A run may consume more answers than ticks.
+
+Files requires a separate check. Its [observed run](../formal/lean/audit/S1/WindowsLaunchObservedRuns.lean)
+agrees on the result, elapsed ticks and consumption of the supplied
+answers. Replaying its original clock statuses uses the [clock rule](../formal/lean/audit/S1/HostTypedClockMixed.lean).
+
+The [timed launch proof](../formal/lean/audit/S1/WindowsLaunchClockPublic.lean)
+also derives the full schedule for Files when the recorded sleep
+statuses and deadlines are compatible with the scheduler. The
+[checker](../formal/lean/audit/S1/WindowsLaunchClockCheck.lean)
+reconstructs the clock readings from the host history. An incompatible
+sleep makes both clock replays fail even when the typed host call
+returns. Five Files cases matched the original result, clock, elapsed
+ticks and reply log on both cursors.
+Echo's service entry still uses the service proof.
+
 The [combined source check](../formal/lean/audit/S1/WindowsAllLaunches.lean)
 also requires a retry proof for partial ordinary entries. Gate returns
 with sufficient budget exactly when the host supplies a usable byte.
@@ -602,6 +672,39 @@ scheduled entry starts from the decoded program, including calls that
 return or reach a limit before publication. After handoff the service
 proof gives safety and either a reachable exit or a weakly fair
 continuation for rounds with a slice of at least 19.
+
+A separate [task proof](../formal/lean/audit/S1/WindowsPrefixCertificate.lean)
+covers a single immediate spawn, a yield and join on success and a
+returning fallback on refusal. It selects every admissible scalar
+call satisfying defined entry preconditions and checks all input
+prefixes of a fixed width. [The general statement for this task
+shape](../formal/lean/audit/S1/WindowsPrefixUniversal.lean) uses the
+original call premises and derives a sufficient width from the
+execution budgets. A worker and a resumed parent share the same stream. The [probe](../formal/lean/audit/S1/WindowsPrefixProbe.lean)
+uses constructed Core and includes EOF followed by another byte.
+This proof does not cover arbitrary task bodies or blocking I/O.
+
+[The repeated yield rule](../formal/lean/audit/S1/WindowsPausesGoals.lean)
+also accepts a direct join and any finite sequence of consecutive
+task yields before joining. It checks every instruction and the
+original return clauses. The [adaptive table](../formal/lean/audit/S1/WindowsPausesReplay.lean)
+extends a prefix only if the worker and resumed caller together, or
+the fallback alone, need another byte. EOF is an input choice at
+every position. A [constructed example](../formal/lean/audit/S1/WindowsPausesProbe.lean)
+needed 513 leaves to cover a second read after EOF. It rejected
+a false promise on that path and incomplete schedule witnesses.
+The rule still requires an immediate single spawn, a handle switch
+and terminating continuations with sufficient budgets.
+
+[The pre-spawn rule](../formal/lean/audit/S1/WindowsPreludeUniversal.lean)
+also allows the caller to run ordinary instructions before the fork.
+Both launch outcomes inherit the resulting store and input position.
+The number of steps before spawn can depend on the input. A
+[regression](../formal/lean/audit/S1/WindowsPreludeProbe.lean) checked
+a read, branch and mutable update, including the original argument
+in the return clauses. This rule still requires a single spawn and
+a checked handle switch. Its universal input proof uses a conservative
+fuel bound. The adaptive table above applies to the immediate spawn.
 
 The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
 for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)

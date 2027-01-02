@@ -2,6 +2,7 @@
 # Exercise both layouts of the Makoto pin and their refusal cases.
 # With --archives also check both host objects and independently lower
 # both kernel sources. FRONT names a build of toolchain/front/main.mkt.
+# Set MAKOTOC to check the current kernel through the audit launcher too.
 set -euo pipefail
 if (( $# > 1 )) || [[ $# == 1 && $1 != --archives ]]; then
     echo "usage: $0 [--archives]" >&2
@@ -41,6 +42,12 @@ refuse() {
 current=$root/toolchain/nativeproof/np_audited.mkt
 grep -Fxq "const AUDITED: [u8;64] = b\"$digest\";" "$current"
 read_pin pinned "$current"
+if [[ -n ${MAKOTOC:-} ]]; then
+    . "$here/../production/tools.sh"
+    production_kernel_core "$work/current.core"
+    cmp "$core" "$work/current.core"
+    echo 'The kernel emitted by the supplied compiler matches the reviewed Core.'
+fi
 printf 'const AUDITED: [u8; 64] = b"%s";\n' "$digest" > "$work/makoto"
 printf 'const AUDITED: [u8;64] =\n    b"%s";\n' "$digest" > "$work/multiline"
 for form in makoto multiline; do

@@ -1,0 +1,53 @@
+; A single appended declaration leaves its predecessors unchanged.
+(def ZdoKeep (-> PdUnary PdUnary BiI Prop)
+  (fn p PdUnary q PdUnary n BiI
+    (Pi i BiI (-> (BiLt i n) (BiEq (q i) (p i))))))
+(def ZdoPush (-> PdUnary PdUnary BiI BiI Prop)
+  (fn p PdUnary q PdUnary n BiI v BiI
+    (And (ZdoKeep p q n) (BiEq (q n) v))))
+(def ZdoBatch (-> BiI BiI PdUnary BiI BiI PdUnary Prop)
+  (fn id BiI d BiI p PdUnary k BiI stop BiI q PdUnary
+    (Pi I (-> BiI BiI PdUnary Prop)
+      (-> (I BiZ d p)
+          (Pi i BiI z BiI u PdUnary v PdUnary
+            (-> (I i z u) (ZdoPush u v z id) (I (BiS i) (BiS z) v)))
+          (I k stop q)))))
+(thm ZdoPushView
+  (Pi p PdUnary q PdUnary h PdUnary n BiI v BiI
+    (-> (ZdoPush p q n v) (ZdoKeep q h (BiS n))
+        (And (ZdoKeep p h n) (BiEq (h n) v))))
+  (fn p PdUnary q PdUnary h PdUnary n BiI v BiI
+      push (ZdoPush p q n v) kept (ZdoKeep q h (BiS n))
+    (push (And (ZdoKeep p h n) (BiEq (h n) v))
+      (fn prior (ZdoKeep p q n) field (BiEq (q n) v)
+        (pair (ZdoKeep p h n) (BiEq (h n) v)
+          (fn i BiI lt (BiLt i n)
+            (prior i lt (BiEq (h i)) (kept i (BiNext (BiS i) n lt))))
+          (field (BiEq (h n)) (kept n (BiSelf (BiS n)))))))))
+(thm ZdoBatchView
+  (Pi id BiI d BiI p PdUnary k BiI stop BiI q PdUnary h PdUnary
+    (-> (ZdoBatch id d p k stop q) (ZdoKeep q h stop)
+        (And (ZdoKeep p h d) (ZdoList h id d k stop))))
+  (fn id BiI d BiI p PdUnary k BiI stop BiI q PdUnary h PdUnary
+      batch (ZdoBatch id d p k stop q) kept (ZdoKeep q h stop)
+    (let same (ZdoKeep p h d)
+    (let list (ZdoList h id d)
+    (let I (fn i BiI z BiI u PdUnary (-> (ZdoKeep u h z) (And same (list i z))))
+      (batch I
+        (fn empty (ZdoKeep p h d)
+          (pair same (list BiZ d) empty
+            (fn R (-> BiI BiI Prop) base (R BiZ d)
+                step (Pi j BiI t BiI (-> (R j t) (BiEq (h t) id) (R (BiS j) (BiS t))))
+              base)))
+        (fn i BiI z BiI u PdUnary v PdUnary
+            previous (I i z u) added (ZdoPush u v z id) later (ZdoKeep v h (BiS z))
+          (let goal (And same (list (BiS i) (BiS z)))
+            (ZdoPushView u v h z id added later goal
+              (fn prefix (ZdoKeep u h z) field (BiEq (h z) id)
+                (previous prefix goal
+                  (fn initial same rows (list i z)
+                    (pair same (list (BiS i) (BiS z)) initial
+                      (fn R (-> BiI BiI Prop) base (R BiZ d)
+                          step (Pi j BiI t BiI (-> (R j t) (BiEq (h t) id) (R (BiS j) (BiS t))))
+                        (step i z (rows R base step) field)))))))))
+        kept))))))

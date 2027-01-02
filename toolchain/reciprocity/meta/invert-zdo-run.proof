@@ -1,0 +1,96 @@
+; The loop computes the family from the indexed block. validate_block
+; fetches the block again through the declaration's group field.
+(def ZdoCall (-> PdUnary PdUnary PdUnary PdUnary PdUnary BiI BiI BiI Prop)
+  (fn g PdUnary s PdUnary c PdUnary r PdUnary t PdUnary id BiI n BiI tail BiI
+    (Pi P Prop
+      (-> (Pi first BiI family BiI
+            (-> (PdPlus (s id) (c id) first)
+                (PdPlus first (r id) family)
+                (ZdnBlock n (c (g family)) (r (g family)) (t (g family)) tail) P))
+          P))))
+
+; Block zero is reserved. A successful iteration discharges its guard
+; and passes the count from the preceding prefix to the family call.
+(def ZdoRun (-> MaRange PdUnary PdUnary PdUnary PdUnary PdUnary BiI BiI Prop)
+  (fn ok MaRange g PdUnary s PdUnary c PdUnary r PdUnary t PdUnary blocks BiI out BiI
+    (Pi I (-> BiI BiI Prop)
+      (-> (I Pk1 BiZ)
+          (Pi id BiI n BiI tail BiI
+            (-> (I id n) (ok id) (ZdoCall g s c r t id n tail)
+                (I (BiS id) tail)))
+          (I blocks out)))))
+
+(thm ZdoGuards
+  (Pi ok MaRange g PdUnary s PdUnary c PdUnary r PdUnary t PdUnary b BiI n BiI
+    (-> (ZdoRun ok g s c r t b n) (MaBlocks ok b)))
+  (fn ok MaRange g PdUnary s PdUnary c PdUnary r PdUnary t PdUnary b BiI n BiI
+      run (ZdoRun ok g s c r t b n)
+      P MaRange base (P Pk1) step (Pi id BiI (-> (P id) (ok id) (P (BiS id))))
+    (run (fn id BiI count BiI (P id)) base
+      (fn id BiI before BiI after BiI prev (P id)
+          guard (ok id) call (ZdoCall g s c r t id before after)
+        (step id prev guard)))))
+
+; The cursor never precedes one. At cursor one the loop cannot have stepped.
+(thm ZdoEmpty
+  (-> BiInj BiSep
+    (Pi ok MaRange g PdUnary s PdUnary c PdUnary r PdUnary t PdUnary n BiI
+      (-> (ZdoRun ok g s c r t Pk1 n) (BiEq BiZ n))))
+  (fn inj BiInj sep BiSep ok MaRange g PdUnary s PdUnary c PdUnary r PdUnary t PdUnary
+      n BiI run (ZdoRun ok g s c r t Pk1 n)
+    (let empty (fn id BiI count BiI (-> (BiEq id Pk1) (BiEq BiZ count)))
+    (let I (fn id BiI count BiI (And (BiLe Pk1 id) (empty id count)))
+      (right (BiLe Pk1 Pk1) (empty Pk1 n)
+        (run I
+          (pair (BiLe Pk1 Pk1) (empty Pk1 BiZ)
+            (BiSelf Pk1) (fn same (BiEq Pk1 Pk1) (BiRefl BiZ)))
+          (fn id BiI before BiI after BiI prev (I id before)
+              guard (ok id) call (ZdoCall g s c r t id before after)
+            (let lower (left (BiLe Pk1 id) (empty id before) prev)
+              (pair (BiLe Pk1 (BiS id)) (empty (BiS id) after)
+                (BiNext Pk1 id lower)
+                (fn same (BiEq (BiS id) Pk1)
+                  (BiStrict inj sep BiZ (BiSelf BiZ)
+                    (inj id BiZ same (BiLe Pk1) lower) (BiEq BiZ after)))))))
+        (BiRefl Pk1))))))
+
+; Carry the whole prefix in the induction, so the final call has
+; precisely the incoming count produced by its earlier iterations.
+(thm ZdoLast
+  (-> BiInj BiSep
+    (Pi ok MaRange g PdUnary s PdUnary c PdUnary r PdUnary t PdUnary b BiI tail BiI
+      (-> (BiLe Pk1 b) (ZdoRun ok g s c r t (BiS b) tail)
+          (Pi P Prop
+            (-> (Pi n BiI
+                  (-> (ZdoRun ok g s c r t b n) (ok b) (ZdoCall g s c r t b n tail) P))
+                P)))))
+  (fn inj BiInj sep BiSep ok MaRange g PdUnary s PdUnary c PdUnary r PdUnary t PdUnary
+      b BiI tail BiI lower (BiLe Pk1 b) run (ZdoRun ok g s c r t (BiS b) tail)
+    (let prefix (ZdoRun ok g s c r t)
+    (let call (ZdoCall g s c r t)
+    (let result (fn id BiI out BiI
+                   (Pi P Prop (-> (Pi n BiI (-> (prefix id n) (ok id) (call id n out) P)) P)))
+    (let last (fn id BiI out BiI (-> (BiEq id (BiS b)) (result b out)))
+    (let I (fn id BiI out BiI (And (prefix id out) (last id out)))
+      (right (prefix (BiS b) tail) (last (BiS b) tail)
+        (run I
+          (pair (prefix Pk1 BiZ) (last Pk1 BiZ)
+            (fn J (-> BiI BiI Prop) base (J Pk1 BiZ)
+                step (Pi i BiI n BiI m BiI
+                       (-> (J i n) (ok i) (call i n m) (J (BiS i) m)))
+              base)
+            (fn same (BiEq Pk1 (BiS b))
+              (BiStrict inj sep BiZ (BiSelf BiZ)
+                (BiSym BiZ b (inj BiZ b same) (BiLe Pk1) lower) (result b BiZ))))
+          (fn id BiI n BiI out BiI prev (I id n) guard (ok id) done (call id n out)
+            (let before (left (prefix id n) (last id n) prev)
+              (pair (prefix (BiS id) out) (last (BiS id) out)
+                (fn J (-> BiI BiI Prop) base (J Pk1 BiZ)
+                    step (Pi i BiI x BiI y BiI
+                           (-> (J i x) (ok i) (call i x y) (J (BiS i) y)))
+                  (step id n out (before J base step) guard done))
+                (fn same (BiEq (BiS id) (BiS b))
+                  (inj id b same (fn i BiI (result i out))
+                    (fn P Prop give (Pi v BiI (-> (prefix id v) (ok id) (call id v out) P))
+                      (give n before guard done))))))))
+        (BiRefl (BiS b))))))))))
