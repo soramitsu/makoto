@@ -29,7 +29,7 @@ if [ "$#" = 2 ]; then host=; else
     host=--host
     std="$std binary64 directory float_shortest unicode"
     modules="$modules toolchain/base/diag"
-    for name in number json text names value digest codes report; do modules="$modules toolchain/certify/cert_$name"; done
+    for name in number json text names value digest codes report files; do modules="$modules toolchain/certify/cert_$name"; done
     modules="$modules toolchain/commands/cmd_lessons toolchain/commands/cmd_report"
 fi
 for name in $parts; do modules="$modules toolchain/cgen/cg_$name"; done
