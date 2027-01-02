@@ -1,0 +1,81 @@
+; A nonzero load from the head slot of a syntax row gives a head pointer.
+(thm ZcyPointer
+  (Pi m RwMemory flag RwFlag s MsState a MsWord b MsWord
+    (-> (McLive s a) (McSyntax (McRow s a)) (RwMemos m Rw6 Rw7 flag s)
+        (McWordEq (m s a Rw6) b) (Not (McWordEq b McZero))
+        (McPointer McHeadAt s a b)))
+  (fn m RwMemory flag RwFlag s MsState a MsWord b MsWord
+      live (McLive s a) syntax (McSyntax (McRow s a)) memos (RwMemos m Rw6 Rw7 flag s)
+      value (McWordEq (m s a Rw6) b) nz (Not (McWordEq b McZero))
+      P Prop done (-> (McLive s a) (McSyntax (McRow s a))
+                      (McWordEq (McHeadAt s a) b) (Not (McWordEq b McZero)) P)
+    (memos a live P
+      (fn ty (McWordEq (McTypeAt s a) (m s a Rw7))
+          head (McWordEq (McHeadAt s a) (m s a Rw6))
+          status (McFlagEq (McStateOf s a) (flag (m s a Rw0) (m s a Rw6)))
+        (done live syntax (RwTrans (McHeadAt s a) (m s a Rw6) b head value) nz)))))
+
+; At the written row the observed head is exactly w. Off that row
+; the unchanged slot and syntax key restore the original pointer.
+(thm ZcyHeads
+  (Pi word RwAddr idx JwIndex m RwMemory flag RwFlag s MsState t MsState j MsWord w MsWord P McRel
+    (-> DzSplit
+        (Pi v MsWord (McWordEq (word (idx v)) v))
+        (ZcpPut m s t j w)
+        (McExtend s t)
+        (RwMemos m Rw6 Rw7 flag s)
+        (RwMemos m Rw6 Rw7 flag t)
+        (P McW j w)
+        (Pi a MsWord b MsWord
+          (-> (McPointer McHeadAt t a b)
+              (Or (McPointer McHeadAt s a b) (P McW a b))))))
+  (fn word RwAddr idx JwIndex m RwMemory flag RwFlag s MsState t MsState j MsWord w MsWord P McRel
+      split DzSplit back (Pi v MsWord (McWordEq (word (idx v)) v))
+      put (ZcpPut m s t j w) extend (McExtend s t)
+      before (RwMemos m Rw6 Rw7 flag s) after (RwMemos m Rw6 Rw7 flag t)
+      proof (P McW j w)
+      a MsWord b MsWord ptr (McPointer McHeadAt t a b)
+    (let A (McPointer McHeadAt s a b)
+    (let B (P McW a b)
+    (let slot (fn row RwRow (McWordEq (row Rw6) b))
+      (put (Or A B)
+        (fn domain (Pi u MsWord (Iff (McLive s u) (McLive t u)))
+            outside (Pi u MsWord (-> (McLive s u) (Not (McWordEq j u)) (RwSame (m t u) (m s u))))
+            set (RwSame (m t j) (ZcpSet (m s j) w))
+          (ptr (Or A B)
+            (fn live (McLive t a) syntax (McSyntax (McRow t a))
+                value (McWordEq (McHeadAt t a) b) nz (Not (McWordEq b McZero))
+              (after a live (Or A B)
+                (fn ty (McWordEq (McTypeAt t a) (m t a Rw7))
+                    head (McWordEq (McHeadAt t a) (m t a Rw6))
+                    status (McFlagEq (McStateOf t a) (flag (m t a Rw0) (m t a Rw6)))
+                  (let read (head (fn v MsWord (McWordEq v b)) value)
+                    (ZeDecision split word idx j a back (Or A B)
+                      (fn same (McWordEq j a)
+                        (let written (set slot (McBack j a same (fn u MsWord (slot (m t u))) read))
+                          (inr A B (same (fn u MsWord (P McW u b)) (written (P McW j) proof)))))
+                      (fn diff (Not (McWordEq j a))
+                        (let old (mpr (McLive s a) (McLive t a) (domain a) live)
+                          (inl A B
+                            (ZcyPointer m flag s a b old
+                              (McKeyKeep s t (McOld s t extend) a old McSyntax syntax)
+                              before (outside a old diff slot read) nz)))))))))))))))))
+
+; A head-cache hit returns its stored handle without an arena edit.
+; Reachability supplies liveness of both operands of this exact hit.
+(thm ZcyCached
+  (Pi D KSig g KG read MsDecode s MsState x MsWord y MsWord
+    (-> (MmReach D g read s) (McPointer McHeadAt s x y) (MmHead D g read x s y s)))
+  (fn D KSig g KG read MsDecode s MsState x MsWord y MsWord
+      start (MmReach D g read s) ptr (McPointer McHeadAt s x y)
+      p Prop done (-> (McLive s x) (MmPath D g read s s) (McLive s y)
+        (MxOpen (MmBasis D) g read s McW x y) p)
+    (let B (MmBasis D)
+    (let hit (McHeadLookup s x y ptr)
+      (MxCoherent B g read s start p
+        (fn decode (McDecode read s) stable (McStable read s) good (McAll s (MxSound B g read s))
+          (left (And (McLive s x) (McLive s y)) (MxClosed B g read s McW x y)
+            (good McW x y hit) p
+            (fn input (McLive s x) value (McLive s y)
+              (done input (fn P McInv yes (P s) step (MxInductive B g read P) yes)
+                value (MxUse B g read s McW x y hit))))))))))

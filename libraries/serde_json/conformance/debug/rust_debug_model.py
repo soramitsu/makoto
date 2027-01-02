@@ -1,33 +1,25 @@
-"""Rust 1.99.1 `impl Debug for str` decision, transcribed for the json_debug module.
+"""Offline reference for the Rust 1.99.1 string debug format.
 
-Reads the installed rust-src (read only, nothing is built):
+The Unicode 17.0.0 fixtures preserve two independent representations.
+unicode_17_tables.json holds the lookup gates, short offset runs, offsets
+and whitespace map from the standard library. Its continuation flags
+control escaping of grapheme extenders, single quotes and double quotes
+after the first character in the string escape tests.
+unicode_17_test_data.json holds the separate inclusive ranges from
+the upstream Unicode tests. Run this script to compare their membership
+with the compressed lookups for every non-ASCII scalar.
 
-* core/src/unicode/unicode_data.rs: the SHORT_OFFSET_RUNS / OFFSETS tables of
-  `cf`, `cn_planes_0_3`, `default_ignorable_code_point`, `grapheme_extend`
-  (and each module's `(c as u32) >= 0x..` gate in `lookup`), WHITESPACE_MAP
-  of `white_space`. The tables are parsed from the file, not copied.
-* `skip_search` (unicode_data.rs 93-146) and `slice::binary_search_by`
-  (slice/mod.rs 2984-3031) are transcribed line by line below.
-* The predicates of char/methods.rs (is_control 1120, is_private_use 1147,
-  is_format_control 1179, is_assigned 1221, is_default_ignorable 1266,
-  is_grapheme_extender 1280, is_whitespace 1087) and `escape_debug_ext`
-  (478-505) with the arguments `Debug for str` passes (fmt/mod.rs 2943:
-  grapheme extenders escaped, single quote not, double quote escaped).
-* The escape texts: escape.rs `backslash` (two chars) and `escape_unicode`
-  (`\\u{` + lowercase hex without leading zeros + `}`).
-
-Commands:
-  python3.12 -I rust_debug_model.py              self-checks, prints the range table size
-  python3.12 -I rust_debug_model.py --emit F     rewrites the GENERATED block of F (json_debug.mkt)
-  python3.12 -I rust_debug_model.py --unicodedata  also compares with Python's unicodedata (informational)
+  python3.12 -I rust_debug_model.py
+  python3.12 -I rust_debug_model.py --emit F
+  python3.12 -I rust_debug_model.py --unicodedata
 """
 import argparse
-import re
-import sys
+import hashlib
+import json
 from pathlib import Path
 
-RUST_LIB = Path("/Users/takemiyamakoto/.rustup/toolchains/1.99.1-aarch64-apple-darwin/"
-                "lib/rustlib/src/rust/library")
+TABLES_SHA256 = "4a6ac2c44bd81b08b6998135a698c5dcf24f468b8cc050d9559ae1e75de9f956"
+TEST_DATA_SHA256 = "0076688928dc99fe1985a20dc269d8511e791d3bba218b8cc9178cd21850b8f6"
 MAX_CHAR = 0x10FFFF
 
 
@@ -35,59 +27,36 @@ def is_scalar(c):
     return 0 <= c <= MAX_CHAR and not (0xD800 <= c <= 0xDFFF)
 
 
-# --- parsing unicode_data.rs ----------------------------------------------------
-
-def _module_text(src, name):
-    m = re.search(r"pub mod %s \{\n(.*?)\n\}\n" % re.escape(name), src, re.S)
-    if not m:
-        raise SystemExit(f"module {name} not found in unicode_data.rs")
-    return m.group(1)
-
-
-def _array_body(text, static_name):
-    m = re.search(r"static %s: \[[^\]]+\] = \[(.*?)\];" % re.escape(static_name), text, re.S)
-    if not m:
-        raise SystemExit(f"static {static_name} not found")
-    return m.group(1)
+def fixture(name, digest):
+    data = Path(__file__).with_name(name).read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise SystemExit(f"{name} differs from the Unicode 17.0.0 recording")
+    return json.loads(data)
 
 
 class SkipTable:
-    """One `skip_search` property: SHORT_OFFSET_RUNS headers, OFFSETS, and the
-    lower bound tested in `lookup` before `lookup_slow`."""
+    """Repack the original (start index, prefix sum) pairs into 32-bit words."""
 
-    def __init__(self, src, name):
-        text = _module_text(src, name)
-        runs_body = _array_body(text, "SHORT_OFFSET_RUNS")
-        decl = re.search(r"static SHORT_OFFSET_RUNS: \[ShortOffsetRunHeader; (\d+)\]", text)
-        pairs = re.findall(r"ShortOffsetRunHeader::new\((\d+),\s*(\d+)\)", runs_body)
+    def __init__(self, tables, name, run_count, offset_count):
+        table = tables[name]
         self.runs = []
-        for a, b in pairs:
-            start_index, prefix_sum = int(a), int(b)
-            # ShortOffsetRunHeader::new asserts
-            assert start_index < (1 << 11) and prefix_sum < (1 << 21), (name, a, b)
+        for start_index, prefix_sum in table["runs"]:
+            assert 0 <= start_index < (1 << 11) and 0 <= prefix_sum < (1 << 21), name
             self.runs.append((start_index << 21) | prefix_sum)
-        assert len(self.runs) == int(decl.group(1)), name
-        off_decl = re.search(r"static OFFSETS: \[u8; (\d+)\]", text)
-        self.offsets = [int(x) for x in re.findall(r"\d+", _array_body(text, "OFFSETS"))]
-        assert len(self.offsets) == int(off_decl.group(1)), name
+        assert len(self.runs) == run_count, name
+        self.offsets = table["offsets"]
+        assert len(self.offsets) == offset_count, name
         assert all(0 <= x <= 255 for x in self.offsets)
-        gate = re.search(r"pub fn lookup\(c: char\) -> bool \{\s*debug_assert!\(!c\.is_ascii\(\)\);\s*"
-                         r"\(c as u32\) >= (0x[0-9a-f]+) && lookup_slow\(c\)\s*\}", text)
-        if not gate:
-            raise SystemExit(f"lookup gate of {name} has an unexpected shape")
-        self.gate = int(gate.group(1), 16)
-        # The const block in lookup_slow.
+        self.gate = table["gate"]
         assert self.runs[-1] > MAX_CHAR, name
         assert all((h >> 21) < len(self.offsets) for h in self.runs), name
         self.name = name
 
     def lookup(self, c):
-        """`<module>::lookup(c)` for a non-ASCII char."""
         return c >= self.gate and skip_search(c, self.runs, self.offsets)
 
 
 def binary_search_by(xs, f):
-    """core slice::binary_search_by (1.99.1), returning ('Ok', i) or ('Err', i)."""
     size = len(xs)
     if size == 0:
         return ("Err", 0)
@@ -96,7 +65,7 @@ def binary_search_by(xs, f):
         half = size // 2
         mid = base + half
         cmp = f(xs[mid])
-        base = base if cmp > 0 else mid  # select_unpredictable(cmp == Greater, base, mid)
+        base = base if cmp > 0 else mid
         size -= half
     cmp = f(xs[base])
     if cmp == 0:
@@ -109,11 +78,10 @@ def _cmp(a, b):
 
 
 def skip_search(needle, short_offset_runs, offsets):
-    """unicode_data.rs `skip_search` (u32 arithmetic, wrapping `<<`)."""
     key = (needle << 11) & 0xFFFFFFFF
     kind, idx = binary_search_by(short_offset_runs, lambda h: _cmp((h << 11) & 0xFFFFFFFF, key))
     last_idx = idx + 1 if kind == "Ok" else idx
-    assert last_idx < len(short_offset_runs)  # intrinsics::assume
+    assert last_idx < len(short_offset_runs)
     offset_idx = short_offset_runs[last_idx] >> 21
     if last_idx + 1 < len(short_offset_runs):
         length = (short_offset_runs[last_idx + 1] >> 21) - offset_idx
@@ -134,20 +102,9 @@ def skip_search(needle, short_offset_runs, offsets):
 
 
 class WhiteSpace:
-    def __init__(self, src):
-        text = _module_text(src, "white_space")
-        self.map = [int(x) for x in re.findall(r"\d+", _array_body(text, "WHITESPACE_MAP"))]
+    def __init__(self, tables):
+        self.map = tables["white_space"]
         assert len(self.map) == 256
-        # The match in lookup, checked against the source text before relying on it.
-        expected = ("match c as u32 >> 8 {\n"
-                    "            0 => WHITESPACE_MAP[c as usize & 0xff] & 1 != 0,\n"
-                    "            22 => c as u32 == 0x1680,\n"
-                    "            32 => WHITESPACE_MAP[c as usize & 0xff] & 2 != 0,\n"
-                    "            48 => c as u32 == 0x3000,\n"
-                    "            _ => false,\n"
-                    "        }")
-        if expected not in text:
-            raise SystemExit("white_space::lookup has an unexpected shape")
 
     def lookup(self, c):
         hi = c >> 8
@@ -163,80 +120,18 @@ class WhiteSpace:
 
 
 class Model:
-    def __init__(self, rust_lib=RUST_LIB):
-        self.rust_lib = Path(rust_lib)
-        src = (self.rust_lib / "core/src/unicode/unicode_data.rs").read_text()
-        ver = re.search(r"pub const UNICODE_VERSION: \(u8, u8, u8\) = \((\d+), (\d+), (\d+)\);", src)
-        self.unicode_version = tuple(int(x) for x in ver.groups())
-        self.cf = SkipTable(src, "cf")
-        self.cn = SkipTable(src, "cn_planes_0_3")
-        self.di = SkipTable(src, "default_ignorable_code_point")
-        self.ge = SkipTable(src, "grapheme_extend")
-        self.ws = WhiteSpace(src)
-        self._check_sources()
+    def __init__(self):
+        tables = fixture("unicode_17_tables.json", TABLES_SHA256)
+        self.unicode_version = tuple(tables["version"])
+        assert self.unicode_version == (17, 0, 0)
+        # Element counts declared by the upstream tables.
+        self.cf = SkipTable(tables, "cf", 11, 43)
+        self.cn = SkipTable(tables, "cn_planes_0_3", 54, 1461)
+        self.di = SkipTable(tables, "default_ignorable_code_point", 12, 35)
+        self.ge = SkipTable(tables, "grapheme_extend", 33, 767)
+        self.ws = WhiteSpace(tables)
+        self.continuation = tables["continuation"]
 
-    def _check_sources(self):
-        """Fail loudly if the Rust functions transcribed below have changed shape."""
-        core = self.rust_lib / "core/src"
-        methods = (core / "char/methods.rs").read_text()
-        for needle in [
-            "'\\\"' if args.escape_double_quote => EscapeDebug::backslash(ascii::Char::QuotationMark),",
-            "'\\'' if args.escape_single_quote => EscapeDebug::backslash(ascii::Char::Apostrophe),",
-            "'\\\\' => EscapeDebug::backslash(ascii::Char::ReverseSolidus),",
-            "'\\n' => EscapeDebug::backslash(ascii::Char::SmallN),",
-            "'\\t' => EscapeDebug::backslash(ascii::Char::SmallT),",
-            "'\\r' => EscapeDebug::backslash(ascii::Char::SmallR),",
-            "'\\0' => EscapeDebug::backslash(ascii::Char::Digit0),",
-            "'\\x20'..='\\x7E' | '\\u{FF9E}' | '\\u{FF9F}' => EscapeDebug::printable(self),",
-            "_ if self.is_control()\n                || self.is_private_use()\n"
-            "                || self.is_whitespace()\n"
-            "                || args.escape_grapheme_extender && self.is_grapheme_extender()\n"
-            "                || self.is_default_ignorable()\n"
-            "                || self.is_format_control()\n"
-            "                || !self.is_assigned() =>",
-            "' ' | '\\x09'..='\\x0d' => true,\n            '\\0'..='\\u{84}' => false,\n"
-            "            _ => unicode::White_Space(self),",
-            "matches!(self, '\\0'..='\\x1f' | '\\x7f'..='\\u{9f}')",
-            "matches!(self, '\\u{E000}'..='\\u{F8FF}' | '\\u{F0000}'..='\\u{FFFFD}' | "
-            "'\\u{100000}'..='\\u{10FFFD}')",
-            "self > '\\u{AC}' && unicode::Cf(self)",
-            "'\\0'..='\\u{377}' => true,\n            '\\u{378}'..='\\u{3FFFD}' => !unicode::Cn_planes_0_3(self),",
-            "'\\u{E0001}'\n            | '\\u{E0020}'..='\\u{E007F}'\n            | '\\u{E0100}'..='\\u{E01EF}'\n"
-            "            | '\\u{F0000}'..='\\u{FFFFD}'\n            | '\\u{100000}'..='\\u{10FFFD}' => true,\n"
-            "            _ => false,",
-            "self > '\\u{AC}' && unicode::Default_Ignorable_Code_Point(self)",
-            "self > '\\u{02FF}' && unicode::Grapheme_Extend(self)",
-        ]:
-            if needle not in methods:
-                raise SystemExit("char/methods.rs differs from the transcription near:\n" + needle)
-        fmt = (core / "fmt/mod.rs").read_text()
-        for needle in [
-            "b > 0x7E || b < 0x20 || b == b'\\\\' || b == b'\"'",
-            "escape_grapheme_extender: true,\n                    escape_single_quote: false,\n"
-            "                    escape_double_quote: true,",
-            "if esc.len() != 1 {",
-        ]:
-            if needle not in fmt:
-                raise SystemExit("fmt/mod.rs differs from the transcription near:\n" + needle)
-        esc = (core / "escape.rs").read_text()
-        for needle in [
-            "const HEX_DIGITS: [ascii::Char; 16] = *b\"0123456789abcdef\".as_ascii().unwrap();",
-            "let start = (c | 1).leading_zeros() as usize / 4 - 2;",
-        ]:
-            if needle not in esc:
-                raise SystemExit("escape.rs differs from the transcription near:\n" + needle)
-        mod_rs = (core / "unicode/mod.rs").read_text()
-        for needle in [
-            "unicode_data::cf::lookup as Cf;",
-            "unicode_data::cn_planes_0_3::lookup as Cn_planes_0_3;",
-            "unicode_data::default_ignorable_code_point::lookup as Default_Ignorable_Code_Point;",
-            "unicode_data::grapheme_extend::lookup as Grapheme_Extend;",
-            "unicode_data::white_space::lookup as White_Space;",
-        ]:
-            if needle not in mod_rs:
-                raise SystemExit("unicode/mod.rs differs near:\n" + needle)
-
-    # char/methods.rs predicates
     def is_control(self, c):
         return 0 <= c <= 0x1F or 0x7F <= c <= 0x9F
 
@@ -301,7 +196,7 @@ class Model:
 
 
 def escape_unicode_text(c):
-    """escape.rs `escape_unicode::<10>` as text."""
+    """Construct the Unicode escape by filling a fixed-width buffer from the right."""
     start = (32 - (c | 1).bit_length()) // 4 - 2
     out = [None] * 10
     digits = "0123456789abcdef"
@@ -346,22 +241,15 @@ def escape_ranges(model):
 
 # --- self-checks ------------------------------------------------------------------
 
-def parse_test_data(rust_lib, name):
-    text = (Path(rust_lib) / "coretests/tests/unicode/test_data.rs").read_text()
-    m = re.search(r"pub\(super\) static %s: &\[RangeInclusive<char>; (\d+)\] = &\[(.*?)\];" % name, text, re.S)
-    pairs = re.findall(r"'\\u\{([0-9a-f]+)\}'\.\.='\\u\{([0-9a-f]+)\}'", m.group(2))
-    assert len(pairs) == int(m.group(1)), name
-    return [(int(a, 16), int(b, 16)) for a, b in pairs]
-
-
 def check_against_test_data(model):
-    """coretests/tests/unicode.rs `test_boolean_property`: every char from U+0080
-    to char::MAX against the generator's uncompressed range lists."""
+    """Compare every scalar from U+0080 on with the upstream uncompressed ranges."""
+    data = fixture("unicode_17_test_data.json", TEST_DATA_SHA256)
     report = []
-    for prop, table in [("CF", model.cf), ("CN_PLANES_0_3", model.cn),
-                        ("DEFAULT_IGNORABLE_CODE_POINT", model.di),
-                        ("GRAPHEME_EXTEND", model.ge), ("WHITE_SPACE", model.ws)]:
-        ranges = parse_test_data(model.rust_lib, prop)
+    for prop, table, count in [("CF", model.cf, 21), ("CN_PLANES_0_3", model.cn, 730),
+                               ("DEFAULT_IGNORABLE_CODE_POINT", model.di, 17),
+                               ("GRAPHEME_EXTEND", model.ge, 383), ("WHITE_SPACE", model.ws, 8)]:
+        ranges = data[prop]
+        assert len(ranges) == count, prop
         inside = bytearray(MAX_CHAR + 1)
         for a, b in ranges:
             for c in range(a, b + 1):
@@ -379,7 +267,7 @@ def check_against_test_data(model):
 
 
 RUST_TEST_CASES_CHAR = [
-    # coretests/tests/char.rs test_escape_debug (char::escape_debug = ESCAPE_ALL)
+    # Upstream character escapes with all quoting rules enabled.
     ("\n", "\\n"), ("\r", "\\r"), ("'", "\\'"), ('"', '\\"'), (" ", " "), ("a", "a"),
     ("~", "~"), ("\u00e9", "\u00e9"), ("\u6587", "\u6587"), ("\x00", "\\0"),
     ("\x1f", "\\u{1f}"), ("\x7f", "\\u{7f}"), ("\u0080", "\\u{80}"), ("\u00ff", "\u00ff"),
@@ -388,7 +276,7 @@ RUST_TEST_CASES_CHAR = [
     ("\uff9e", "\uff9e"), ("\uff9f", "\uff9f"),
 ]
 
-# alloctests/tests/fmt.rs 71-74: format!("{:?}", s) for str
+# Known string debug output from the allocation library formatting tests.
 RUST_TEST_CASES_STR_DEBUG = [
     ("true", '"true"'),
     ("foo\nbar", '"foo\\nbar"'),
@@ -396,8 +284,7 @@ RUST_TEST_CASES_STR_DEBUG = [
     ("foo\0bar\x01baz\u007fq\u0075x", r'"foo\0bar\u{1}baz\u{7f}qux"'),
 ]
 
-# alloctests/tests/str.rs test_escape_debug (str::escape_debug: ESCAPE_ALL for the
-# first char, then grapheme extenders and quotes handled by CharEscapeDebugContinue)
+# String escapes apply a different rule to extenders after the first scalar.
 RUST_TEST_CASES_STR_ESCAPE_DEBUG = [
     ("abc", "abc"), ("a c", "a c"), ("\u00e9\u00e8\u00ea", "\u00e9\u00e8\u00ea"),
     ("\0\r\n\t", "\\0\\r\\n\\t"), ("'\"\\", "\\'\\\"\\\\"),
@@ -409,19 +296,16 @@ RUST_TEST_CASES_STR_ESCAPE_DEBUG = [
 
 
 def str_escape_debug(model, s):
-    """core str::escape_debug (str/mod.rs 3158): the first char with ESCAPE_ALL,
-    the rest with CharEscapeDebugContinue."""
-    core = (model.rust_lib / "core/src/str/mod.rs").read_text()
-    m = re.search(r"struct CharEscapeDebugContinue.*?escape_debug_ext\(EscapeDebugExtArgs \{(.*?)\}\)", core, re.S)
-    args = dict(re.findall(r"(\w+): (true|false)", m.group(1)))
-    cont = {k: v == "true" for k, v in args.items()}
+    """Use all escapes at the start and the recorded continuation flags thereafter."""
+    extender, single, double = model.continuation
     out = []
     for i, ch in enumerate(s):
         if i == 0:
             out.append(esc_text(model, ord(ch), escape_grapheme_extender=True,
                                 escape_single_quote=True, escape_double_quote=True))
         else:
-            out.append(esc_text(model, ord(ch), **cont))
+            out.append(esc_text(model, ord(ch), escape_grapheme_extender=bool(extender),
+                                escape_single_quote=bool(single), escape_double_quote=bool(double)))
     return "".join(out)
 
 
@@ -431,21 +315,21 @@ def check_rust_test_cases(model, str_debug):
     for s, want in RUST_TEST_CASES_CHAR:
         got = esc_text(model, ord(s), escape_grapheme_extender=True, escape_single_quote=True,
                        escape_double_quote=True)
-        results.append(("char::escape_debug", s, want, got))
+        results.append(("character escapes", s, want, got))
         bad += got != want
     for s, want in RUST_TEST_CASES_STR_DEBUG:
         got = str_debug(s)
-        results.append(("format!(\"{:?}\", str)", s, want, got))
+        results.append(("string formatting", s, want, got))
         bad += got != want
     for s, want in RUST_TEST_CASES_STR_ESCAPE_DEBUG:
         got = str_escape_debug(model, s)
-        results.append(("str::escape_debug", s, want, got))
+        results.append(("string escapes", s, want, got))
         bad += got != want
     return results, bad
 
 
 def str_debug_simple(model, s):
-    """Per-char form of `impl Debug for str` (the reference loop lives in compare_debug.py)."""
+    """Per-character formatting. The byte loop lives in compare_debug.py."""
     out = ['"']
     for ch in s:
         c = ord(ch)
@@ -464,7 +348,7 @@ def emit_block(ranges):
         bounds.append(b + 1)
     lines = ["// BEGIN GENERATED by conformance/debug/rust_debug_model.py --emit (do not edit)",
              f"// Rust 1.99.1 (Unicode {'.'.join(map(str, MODEL.unicode_version))}): the non-ASCII scalars",
-             f"// `impl Debug for str` writes as \\u{{..}}, as {len(ranges)} half-open ranges",
+             f"// String debug formatting writes as \\u{{..}}, as {len(ranges)} half-open ranges",
              "// [BOUNDS[2k], BOUNDS[2k+1]); surrogates are never inside a range.",
              f"const BOUND_COUNT: usize = {len(bounds)};",
              f"const BOUNDS: [u32; {len(bounds)}] = ["]
@@ -495,15 +379,14 @@ MODEL = None
 def main():
     global MODEL
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--rust-lib", default=str(RUST_LIB))
     ap.add_argument("--emit", help="json_debug.mkt whose GENERATED block is rewritten")
     ap.add_argument("--ranges", help="write the ranges as text (one 'start end' hex pair per line)")
     ap.add_argument("--unicodedata", action="store_true",
-                    help="compare with Python's unicodedata (an older Unicode; informational)")
+                    help="compare with the Unicode database in Python (informational)")
     args = ap.parse_args()
-    MODEL = Model(args.rust_lib)
+    MODEL = Model()
     m = MODEL
-    print(f"Unicode version in unicode_data.rs: {m.unicode_version}")
+    print(f"Recorded Unicode version: {m.unicode_version}")
     for prop, n_ranges, n, bad in check_against_test_data(m):
         print(f"test_data {prop}: {n_ranges} ranges, {n} scalars U+0080..U+10FFFF, {bad} differences")
         if bad:
@@ -548,8 +431,8 @@ def main():
                 else:
                     key = (cat, rs, m.is_grapheme_extender(c), m.is_default_ignorable(c))
                     other.setdefault(key, []).append(c)
-        print(f"  rough category rule vs Rust: {diff_new} differ because Python 15.0 has them "
-              f"unassigned and Rust 17.0 does not escape them; {high} differences at U+40000 or above")
+        print(f"  rough category rule: {diff_new} unassigned in Python {unicodedata.unidata_version} "
+              f"print literally in the reference, {high} differences at U+40000 or above")
         for (cat, rs, ge, di), cs in sorted(other.items()):
             print(f"  {len(cs)} with Python category {cat}, Rust escapes={rs}, "
                   f"Grapheme_Extend={ge}, Default_Ignorable={di}: "

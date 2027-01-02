@@ -1,0 +1,89 @@
+; Archive inference writes the type at offset seven. The key, status,
+; chain link and trailing columns retain their values.
+(def ZcwSet (-> RwRow MsWord RwRow)
+  (fn r RwRow w MsWord slot RwSlot
+    (slot (r Rw0) (r Rw1) (r Rw2) (r Rw3) (r Ic4) (r Rw5) (r Rw6) w (r Rw8)
+          (r (fn a MsWord b MsWord c MsWord d MsWord e MsWord f MsWord g MsWord h MsWord i MsWord j MsWord k MsWord j))
+          (r (fn a MsWord b MsWord c MsWord d MsWord e MsWord f MsWord g MsWord h MsWord i MsWord j MsWord k MsWord k)))))
+(def ZcwPut (-> RwMemory MsState MsState MsWord MsWord Prop)
+  (fn m RwMemory s MsState t MsState j MsWord w MsWord
+    (Pi P Prop (-> (-> (Pi u MsWord (Iff (McLive s u) (McLive t u)))
+        (Pi u MsWord (-> (McLive s u) (Not (McWordEq j u)) (RwSame (m t u) (m s u))))
+        (RwSame (m t j) (ZcwSet (m s j) w)) P) P))))
+
+(thm ZcwSetFields
+  (Pi r RwRow w MsWord slot RwSlot
+    (McWordEq (ZcwSet r w slot)
+      (slot (r Rw0) (r Rw1) (r Rw2) (r Rw3) (r Ic4) (r Rw5) (r Rw6) w (r Rw8)
+            (r (fn a MsWord b MsWord c MsWord d MsWord e MsWord f MsWord g MsWord h MsWord i MsWord j MsWord k MsWord j))
+            (r (fn a MsWord b MsWord c MsWord d MsWord e MsWord f MsWord g MsWord h MsWord i MsWord j MsWord k MsWord k)))))
+  (fn r RwRow w MsWord slot RwSlot (RwId (ZcwSet r w slot))))
+
+(thm ZcwSetSeven
+  (Pi r RwRow w MsWord (McWordEq (ZcwSet r w Rw7) w))
+  (fn r RwRow w MsWord (RwId w)))
+
+(thm ZcwExtend
+  (Pi word RwAddr idx JwIndex m RwMemory s MsState t MsState j MsWord w MsWord
+    (-> DzSplit (Pi v MsWord (McWordEq (word (idx v)) v))
+        (RwView m (RwArchive ZcnAKey) s) (RwView m (RwArchive ZcnAKey) t)
+        (ZcwPut m s t j w) (McExtend s t)))
+  (fn word RwAddr idx JwIndex m RwMemory s MsState t MsState j MsWord w MsWord
+      split DzSplit back (Pi v MsWord (McWordEq (word (idx v)) v))
+      viewS (RwView m (RwArchive ZcnAKey) s) viewT (RwView m (RwArchive ZcnAKey) t)
+      put (ZcwPut m s t j w)
+    (put (McExtend s t)
+      (fn domain (Pi u MsWord (Iff (McLive s u) (McLive t u)))
+          others (Pi u MsWord (-> (McLive s u) (Not (McWordEq j u)) (RwSame (m t u) (m s u))))
+          write (RwSame (m t j) (ZcwSet (m s j) w))
+        (let key (RwArchive ZcnAKey)
+        (let same (fn u MsWord (RwEqual (key (m t u)) (key (m s u))))
+        (let fromRow (fn u MsWord row RwRow written (RwSame (m t u) row)
+              (written (fn r RwRow (RwEqual (key (m t u)) (key r))) (RwRefl (key (m t u)))))
+        (let keep (fn u MsWord live (McLive s u)
+              (ZeDecision split word idx j u back (same u)
+                (fn eq (McWordEq j u) (eq same (fromRow j (ZcwSet (m s j) w) write)))
+                (fn ne (Not (McWordEq j u)) (fromRow u (m s u) (others u live ne)))))
+          (McInPlace s t
+            (fn u MsWord live (McLive s u)
+              (let after (mp (McLive s u) (McLive t u) (domain u) live)
+                (pair (McLive t u) (RwEqual (McRow t u) (McRow s u)) after
+                  (RwAcross (McRow t u) (key (m t u)) (McRow s u) (viewT u after)
+                    (RwAcross (key (m t u)) (key (m s u)) (McRow s u) (keep u live)
+                      (RwBack (McRow s u) (key (m s u)) (viewS u live)))))))
+            (fn u MsWord live (McLive t u)
+              (mpr (McLive s u) (McLive t u) (domain u) live)))))))))))
+
+; Both the changed row and every other live row retain their tag and
+; comparison flag. This needs no interpretation of the row key.
+(thm ZcwKept
+  (Pi word RwAddr idx JwIndex m RwMemory s MsState t MsState j MsWord w MsWord
+    (-> DzSplit (Pi v MsWord (McWordEq (word (idx v)) v))
+        (ZcwPut m s t j w)
+        (Pi u MsWord (-> (McLive t u)
+          (And (McLive s u)
+            (And (McWordEq (m s u Rw0) (m t u Rw0))
+                 (McWordEq (m s u Rw6) (m t u Rw6))))))))
+  (fn word RwAddr idx JwIndex m RwMemory s MsState t MsState j MsWord w MsWord
+      split DzSplit back (Pi v MsWord (McWordEq (word (idx v)) v))
+      put (ZcwPut m s t j w) u MsWord live (McLive t u)
+    (let preserved (fn r RwRow q RwRow
+          (And (McWordEq (r Rw0) (q Rw0)) (McWordEq (r Rw6) (q Rw6))))
+    (let same (fn v MsWord (preserved (m s v) (m t v)))
+    (let refl (fn r RwRow
+          (pair (McWordEq (r Rw0) (r Rw0)) (McWordEq (r Rw6) (r Rw6))
+            (RwId (r Rw0)) (RwId (r Rw6))))
+      (put (And (McLive s u) (same u))
+        (fn domain (Pi v MsWord (Iff (McLive s v) (McLive t v)))
+            others (Pi v MsWord (-> (McLive s v) (Not (McWordEq j v)) (RwSame (m t v) (m s v))))
+            write (RwSame (m t j) (ZcwSet (m s j) w))
+          (let old (mpr (McLive s u) (McLive t u) (domain u) live)
+            (pair (McLive s u) (same u) old
+              (ZeDecision split word idx j u back (same u)
+                (fn eq (McWordEq j u)
+                  (eq same
+                    (IcReadBack (preserved (m s j)) (m t j) (ZcwSet (m s j) w)
+                      write (refl (m s j)))))
+                (fn ne (Not (McWordEq j u))
+                  (IcReadBack (preserved (m s u)) (m t u) (m s u)
+                    (others u old ne) (refl (m s u))))))))))))))

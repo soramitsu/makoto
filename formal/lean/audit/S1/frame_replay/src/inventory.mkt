@@ -83,14 +83,11 @@ fn list(out: &mut Vec<u8>, root: &[u8], dest: &[u8], prefix: &[u8], entries: &[u
     Some(())
 }
 
-// What a directory contributes: every Rust file of a crate, the modules of a
-// directory of the toolchain, or an audit package with its data.
-const CRATE: u64 = 0;
+// The modules of a toolchain directory, or an audit package with its data.
 const TOOLCHAIN: u64 = 1;
 const PACKAGE: u64 = 2;
 
 fn include(name: &[u8], kind: u64) -> bool {
-    if kind == CRATE { return ends_with(&name,b".rs"); }
     if kind == TOOLCHAIN { return ends_with(&name,b".mkt") && find(&name,b"/",0) == name.len(); }
     if starts_with(&name,b"src/") { return ends_with(&name,b".mkt"); }
     if find(&name,b"/",0) < name.len() { return false; }
@@ -115,17 +112,42 @@ fn directory(out: &mut Vec<u8>, root: &[u8], dest: &[u8], prefix: &[u8], kind: u
     Some(())
 }
 
-fn sources(root: &[u8], dest: &[u8], modules: &[Module], history: bool) -> Option<Vec<u8>> uses alloc,fs {
+// Revision 75826d8b, in Git tree order. Check the size and path list
+// separately from the concatenated bytes, then recover the 29 individual
+// SHA-256 fields of the original report without staging retired sources.
+fn archived(out: &mut Vec<u8>, root: &[u8]) -> Option<()> uses alloc,fs,io {
+    let plan = load(&root,b"history.list")?;
+    let index = hex(&plan);
+    if !equal(&index,b"d6534d397609dde84827d358980c4fec3f27c2867216d8480b069981be934333") { return None; }
+    let data = std::binary_io::read_exact(538842)?;
+    match read_byte() { Some(_) => { return None; }, None => {}, }
+    let sum = hex(&data);
+    if !equal(&sum,b"870aaadf42eff9369ffb226a4cc994ac2ff08603ad00bf0bf02b3d9ed7b65133") { return None; }
+    let mut p = 0usize;
+    let mut start = 0usize;
+    for i in 0usize..29usize {
+        let count = word(&plan,p)?;
+        let path = word(&plan,count.next)?;
+        let size = std::decimal::canonical_u64(&plan[count.start..count.end])?;
+        if start >= data.len() || size == 0 || size > (data.len()-start) as u64 { return None; }
+        let end = start + (size as usize);
+        if end > data.len() { return None; }
+        let ok = digest(&mut out,&plan[path.start..path.end],&data[start..end]);
+        ok?;
+        p = path.next;
+        start = end;
+    }
+    if start != data.len() || p >= plan.len() || plan.len()-p != 1 || plan[p] != 10 { return None; }
+    Some(())
+}
+
+fn sources(root: &[u8], dest: &[u8], modules: &[Module], history: bool) -> Option<Vec<u8>> uses alloc,fs,io {
     let mut out = copy(b"{")?;
     let prefix = b"formal/lean/audit/NativeProof/";
     if history {
-        let kernel = bind(&mut out,&root,&dest,b"crates/kamotsu/src/native_proof/kernel.rs");
-        kernel?;
-        let core = directory(&mut out,&root,&dest,b"crates/makoto-core/src",CRATE);
-        core?;
-        let interp = directory(&mut out,&root,&dest,b"crates/makoto-interp/src",CRATE);
-        interp?;
-        let ok = list(&mut out,&root,&dest,&prefix,b"runtime_arithmetic.py runtime_frames.py runtime_rvalues.py runtime_entry.py runtime_refinement.py runtime_arithmetic.rs rust_lexical.py source_mutations.py CoreDecode.lean");
+        let original = archived(&mut out,&root);
+        original?;
+        let ok = list(&mut out,&root,&dest,&prefix,b"runtime_arithmetic.py runtime_frames.py runtime_rvalues.py runtime_entry.py runtime_refinement.py rust_lexical.py source_mutations.py CoreDecode.lean");
         ok?;
     } else {
         let ok = list(&mut out,&root,&dest,&prefix,b"runtime_arithmetic.sh runtime_frames.sh runtime_rvalues.sh runtime_entry.sh runtime_refinement.sh run_mutations.sh CoreDecode.lean");

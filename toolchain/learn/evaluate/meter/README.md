@@ -142,8 +142,8 @@ failure and the metered result independently.
 
 These tests establish counts for the exercised paths. The emitter does
 not reconstruct every Core statement or site. In particular, complex
-pattern bindings, ownership operations, proof blocks and nested fault
-locations still need independent checks. Native stack and memory limits
+pattern bindings, ownership operations, proof blocks and the mapping of
+nested faults to Core sites are incomplete. Native stack and memory limits
 can stop a call earlier.
 
 The evaluator withholds the report if a check remains unknown, even
@@ -151,9 +151,24 @@ outside the entry preconditions. A later failed assertion or
 postcondition can still supply a more specific diagnostic. The package
 [evaluator](../../evaluate_command/leval_execute.mkt) checks undecided entry
 preconditions separately and can return a value when a different check
-remains unknown. This difference and the
-ordering of nested failures still need resolution.
-The evaluator supplies no proof or release evidence.
+remains unknown. The evaluator supplies no proof or release evidence.
+
+The [contract comparison](contract-check.sh) runs as part of the meter
+check. Its [test program](observe.mkt) reads the same fixture through
+the package front end and calls the interpreter after Core validation.
+This lets the test inspect failures in deliberately unproved examples.
+The [installed command check](../../evaluate_command/linked-check.sh)
+separately requires `K0208` for the [nested calls](nested/src/calls.mkt)
+even on an input that would return a value.
+
+Of 43 cases, both paths returned the expected values in five and refused
+32. They gave identical diagnostics in 21 refusals. The other 11 cover
+differences in site information. For example, dividing by zero in
+`calls::indirect` identifies `calls::divide#s0.div_zero.1` in Core and
+the failing input row in the meter. In six cases the interpreter returned
+a value while the meter withheld the report because a check outside the
+entry preconditions remained undecided. The tests check each status and
+both output streams independently, including failures after a valid row.
 
 ## Measure early exit
 

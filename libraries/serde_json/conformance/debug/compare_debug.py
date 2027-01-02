@@ -1,21 +1,14 @@
-"""Differential tests of the Makoto json_debug module (serde_json lane).
+"""Compare the native Makoto json_debug driver with independent expected bytes.
 
-Builds the `debug_vectors` driver natively and compares, line by line:
-
-* `escapes(code)` for every value 0..=0x10FFFF (surrogates included: false)
-  and a few above, against `escape_debug_ext` evaluated with the predicates
-  of rust_debug_model.py (the Rust 1.99.1 tables and lookups, not the
-  generated range table).
-* `debug_str_len` and `debug_str` on a corpus, against `rust_str_debug`
-  below: a transcription of the `impl Debug for str` loop of fmt/mod.rs
-  (byte-level printable fast path, `printable_range`, `esc.len() != 1`) over
-  the same predicates, with the `\\u{..}` text written as Python's
-  `'\\\\u{%x}' % c` (checked against the escape.rs transcription for every
-  scalar). UTF-8 validity comes from Python's strict decoder.
-* Rust-written expectations taken verbatim from rust-src tests (fmt.rs,
-  char.rs, str.rs, str_lossy.rs) and serde_json's tests, converted to
-  `Debug for str` form where the test is about a sibling function; these do
-  not go through the Python model at all.
+* Exercise every code point through U+10FFFF, including surrogates, and
+  additional out-of-range inputs. The reference uses pinned Unicode 17
+  tables and the original compressed lookup algorithm.
+* Exercise string sizes, bytes and buffer bounds against a byte-level
+  formatting loop with Python's strict UTF-8 decoder. Check the hexadecimal
+  escape spelling against a separate fixed-width conversion for each scalar.
+* Replay known answers from the upstream Rust and serde_json tests, adapting
+  the surrounding quotes where the original case tested a related format.
+  The native driver and the Python model must both agree with these answers.
 
 Run: python3.12 -I conformance/debug/compare_debug.py --kamotsu $K
 """
@@ -38,7 +31,7 @@ MAX_CHAR = 0x10FFFF
 # --- reference ------------------------------------------------------------------
 
 def esc_len(kind, c):
-    """`EscapeDebug::len()`: printable 1, backslash 2, unicode `10 - start`."""
+    """Number of output characters in one escape."""
     if kind == "printable":
         return 1
     if kind == "backslash":
@@ -64,7 +57,7 @@ class Reference:
         return v
 
     def rust_str_debug(self, b):
-        """fmt/mod.rs 2916-2962 on the UTF-8 bytes `b` of a valid str."""
+        """Format a valid UTF-8 byte string, copying literal runs in bulk."""
         def needs_escape(x):
             return x > 0x7E or x < 0x20 or x == 0x5C or x == 0x22
         out = bytearray(b'"')
@@ -279,31 +272,25 @@ def build_corpus(ref, ranges, n_random, seed):
     return items
 
 
-# Rust-written Debug strings, used verbatim (see the module docstring).
-def rust_written(rust_lib):
+def rust_written():
+    """Known answers from the original test suites, independent of the model."""
     cases = []
-    # alloctests/tests/fmt.rs 71-74: format!("{:?}", &str)
     for s, want in rdm.RUST_TEST_CASES_STR_DEBUG:
-        cases.append(("fmt.rs", s, want))
-    # coretests/tests/char.rs test_escape_debug: char::escape_debug escapes the
-    # single quote, str Debug does not; every other char gives the same text.
+        cases.append(("string formatting", s, want))
+    # Character formatting quotes apostrophes. String formatting leaves them literal.
     for s, want in rdm.RUST_TEST_CASES_CHAR:
         if s == "'":
             want = "'"
-        cases.append(("char.rs", s, '"' + want + '"'))
-    # alloctests/tests/str.rs test_escape_debug: str::escape_debug escapes the
-    # single quote and skips grapheme extenders after the first char; the
-    # cases free of both read the same under Debug for str.
+        cases.append(("character escapes", s, '"' + want + '"'))
+    # Skip cases where apostrophes or later extenders differ between formats.
     for s, want in rdm.RUST_TEST_CASES_STR_ESCAPE_DEBUG:
         if "'" in s or "\u0301" in s[1:]:
             continue
-        cases.append(("str.rs", s, '"' + want + '"'))
-    # coretests/tests/str_lossy.rs debug(): the valid chunks use the same
-    # escape_debug_ext arguments as Debug for str (lossy.rs 125-129).
-    cases.append(("str_lossy.rs", " Goodbye\U0010d4ea", '" Goodbye\\u{10d4ea}"'))
-    cases.append(("str_lossy.rs", "'", '"\'"'))
-    # serde_json 1.0.151 tests/test.rs 1228: invalid type: string "hello"
-    cases.append(("serde_json test.rs", "hello", '"hello"'))
+        cases.append(("string escapes", s, '"' + want + '"'))
+    # Valid chunks of a lossy string use the same escapes.
+    cases.append(("lossy string", " Goodbye\U0010d4ea", '" Goodbye\\u{10d4ea}"'))
+    cases.append(("lossy string", "'", '"\'"'))
+    cases.append(("serde_json 1.0.151 invalid type", "hello", '"hello"'))
     return cases
 
 
@@ -329,7 +316,7 @@ def main():
     ranges = rdm.escape_ranges(model)
     print(f"model: {len(ranges)} ranges ({time.time() - t:.0f} s)", flush=True)
 
-    # the hex text against the escape.rs transcription, every scalar
+    # Compare hexadecimal spellings for every scalar.
     bad = sum(1 for c in range(MAX_CHAR + 1)
               if rdm.is_scalar(c) and rdm.escape_unicode_text(c) != "\\u{%x}" % c)
     print(f"escape_unicode transcription vs '\\\\u{{%x}}': {bad} differences", flush=True)
@@ -367,7 +354,7 @@ def main():
         g = groups.setdefault(group, [0, 0])
         g[0] += 1
         g[1] += exp is None
-    for source, s, want in rust_written(rdm.RUST_LIB):
+    for source, s, want in rust_written():
         text = s.encode("utf-8")
         w = want.encode("utf-8")
         mine = ref.expected_debug(text, 0, len(text))

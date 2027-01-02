@@ -162,8 +162,7 @@ def check_coverage(name, coverage, goals):
 
 def isolated_env(work):
     env = dict(os.environ, HOME=str(work), ELAN_HOME=str(work / "absent-elan"),
-               PATH="/usr/bin:/bin:/usr/sbin:/sbin", KAMOTSU_EVIDENCE_CACHE="off",
-               RUST_MIN_STACK="16777216")
+               PATH="/usr/bin:/bin:/usr/sbin:/sbin", KAMOTSU_EVIDENCE_CACHE="off")
     for key in ("LEAN_PATH", "LEAN_SRC_PATH", "LEAN_SYSROOT", "ELAN_TOOLCHAIN"):
         env.pop(key, None)
     for command in ("lean", "elan"):

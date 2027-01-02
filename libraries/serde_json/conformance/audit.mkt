@@ -1,0 +1,50 @@
+// Bind the offline differential tests to the complete upstream files
+// reviewed for the messages, predicates and Unicode tables. The program
+// only reads data. It does not import the JSON library under test.
+use std::bytes::append;
+use std::bytes::equal;
+use std::sha256::hex;
+
+fn verified(path: &[u8], expected: &[u8]) -> bool uses fs, alloc {
+    let data = match std::fs::read(&path, 1048576) { Ok(data) => data, Err(_) => { return false; }, };
+    let digest = hex(&data);
+    equal(&digest, &expected)
+}
+
+fn matches(root: &[u8], name: &[u8], expected: &[u8]) -> bool uses io, fs, alloc {
+    let mut path: Vec<u8> = vec_new();
+    if root.len() == 0 || !append(&mut path, &root) || !append(&mut path, b"/")
+        || !append(&mut path, &name) { return false; }
+    if verified(&path, &expected) { return true; }
+    eprint_bytes(b"Missing or changed audit input: ");
+    eprint_bytes(&path);
+    eprint_bytes(b"\n");
+    false
+}
+
+fn review(json: &[u8], core: &[u8], library: &[u8], cases: &[u8]) -> bool uses io, fs, alloc {
+    // serde_json 1.0.151 and serde_core 1.0.229.
+    matches(&json, b"error.rs", b"a13add05a63adf53d89e37effa03221d897a60486cfe360a5a958c0dd2a7e90d")
+    && matches(&json, b"de.rs", b"4998d7e252eb513be85b298e287048b4fb283882e9ba7df905f572f07200f3f3")
+    && matches(&core, b"de/mod.rs", b"5ec8602d593915e0cf480b0ce67b02f6ab066dac34725237d2c7b4a6ef12a845")
+    // Standard library 1.99.1 and its independent property tests.
+    && matches(&library, b"core/src/unicode/unicode_data.rs", b"d3d218b7574f08efe423e9d4b6b539e700046aca4f2a2793d38164ec5a1b00b2")
+    && matches(&library, b"core/src/char/methods.rs", b"644def5f8476adaa7450a6d677023d9c771eccb42d2b92b0dff61e1218a06546")
+    && matches(&library, b"core/src/fmt/mod.rs", b"a05acbc7ff16c933da7c09199f1a96fb010fd124414efc1918b9b99c57d9f332")
+    && matches(&library, b"core/src/escape.rs", b"5fd7521424f7d12408fadbcd4ecc68d4d23fd520d77a15a2556efd68e262fcc8")
+    && matches(&library, b"core/src/unicode/mod.rs", b"decb436932ce24471fd27f2ef55ae2fe72fa210acbc6b716796deccece8b60ee")
+    && matches(&library, b"core/src/str/mod.rs", b"f03f33d0e9c37226a2b31b112207b7e430a1e7e73b7d35fb2690b39da57645d5")
+    && matches(&library, b"coretests/tests/unicode/test_data.rs", b"916d4aab0224cdc30295cad48ca92b7dcd37a65479de669e7e6ffccacea5a557")
+    // Exact extracts checked by the offline comparators.
+    && matches(&cases, b"message/error-codes.json", b"a4d3832dc2cc4c4b2c999aaeab2f290f82375c776c3c513ece9535723e2405b1")
+    && matches(&cases, b"debug/unicode_17_tables.json", b"4a6ac2c44bd81b08b6998135a698c5dcf24f468b8cc050d9559ae1e75de9f956")
+    && matches(&cases, b"debug/unicode_17_test_data.json", b"0076688928dc99fe1985a20dc269d8511e791d3bba218b8cc9178cd21850b8f6")
+}
+
+fn main() -> u8 uses env, io, fs, alloc {
+    let args = match std::cli::arguments(1, 4) { Some(a) => a, None => { return 2; }, };
+    if args.len() != 4 { return 2; }
+    if !review(&args[0], &args[1], &args[2], &args[3]) { return 1; }
+    print_bytes(b"Verified all 10 upstream files and 3 independent fixtures.\n");
+    0
+}

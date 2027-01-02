@@ -30,18 +30,19 @@ driver_hash() {
     label "$job/driver-hash" /hash
 }
 
-# One of the two files that made the archived trace, from its revision.
+# Only the verified digest of each historical producer belongs in the
+# projection. Stream the exact bytes so no archived source is staged.
 historical() {
-    local rel=$1 out=$2 key=$3 revision expected
+    local rel=$1 size=$2 key=$3 revision expected
     revision=$(label "$config" /driver/revision)
     expected=$(label "$config" "/driver/$key")
     if [[ ${S1_HISTORICAL_SOURCE:-} ]]; then
         [[ -f $S1_HISTORICAL_SOURCE/$rel && ! -L $S1_HISTORICAL_SOURCE/$rel ]] || refuse "Missing archived $rel"
-        cp "$S1_HISTORICAL_SOURCE/$rel" "$out"
+        joint guard-stdin "$size" "$expected" <"$S1_HISTORICAL_SOURCE/$rel"
     else
-        git -C "$s1" --no-replace-objects show "$revision:$rel" >"$out"
+        GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= git -C "$s1" --no-replace-objects cat-file blob "$revision:$rel" |
+            joint guard-stdin "$size" "$expected"
     fi
-    joint guard "$out" "$expected"
 }
 
 # The observer of this tree reproduces the archived trace, so a change of it
@@ -50,7 +51,7 @@ archived_driver() {
     local actual
     actual=$(driver_hash)
     [[ $actual == "$(label "$config" /driver/observer)" ]] || refuse 'Forwarding observer changed'
-    historical formal/lean/audit/NativeProof/interpreter_driver.py "$job/historical" archived
+    historical formal/lean/audit/NativeProof/interpreter_driver.py 1035 archived
 }
 
 # The native release host checks the frozen compiler and observer. Each
@@ -256,13 +257,14 @@ forward_projection() {
     gzip -cd "$folder/interpreter.json.gz" >"$dir/operations"
     joint guard "$dir/operations" "$(label "$config" /runs)" >/dev/null
     loan effects "$dir/operations" >"$dir/rows"
-    local source=$s1/observers/s1_vm.mkt
+    local -a source=(digest source "$s1/observers/s1_vm.mkt")
     if [[ ! $driver ]]; then
         driver=$(archived_driver)
-        source=$job/historical-source
-        historical formal/lean/audit/S1/loan_forward.rs "$source" source >/dev/null
+        local hash
+        hash=$(historical formal/lean/audit/S1/loan_forward.rs 2850 source)
+        source=(string source "$hash")
     fi
-    record digest trace "$dir/operations" digest source "$source" string driver "$driver" \
+    record digest trace "$dir/operations" "${source[@]}" string driver "$driver" \
         count count "$dir/rows" digest evaluation "$models/Evaluate.lean.in" digest rows "$dir/rows" >"$dir/vm"
     record json release "$dir/Forward/release" json selectors "$dir/Forward/selectors" \
         json interpreter "$dir/vm" >"$dir/release-inputs"

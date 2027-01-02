@@ -122,19 +122,14 @@ and observations without executing Lean.
 
 The historical packet names the producer at revision
 `75826d8bebaf4d58fb26e4975809433e58be82864cdcf63fac33b1cf3953cb5f`.
-The host measures `formal/lean/audit/NativeProof/interpreter_driver.py`
-from that exact revision with `git show` and checks its SHA-256. In an
-exported or shallow tree, supply the file in its original relative path
-under `S1_HISTORICAL_SOURCE`. The observer of the archived trace,
-`formal/lean/audit/S1/loan_forward.rs`, comes from the same revision. For
-example, in a repository with the object,
-
-```sh
-export S1_HISTORICAL_SOURCE=$(mktemp -d)
-git archive 75826d8bebaf4d58fb26e4975809433e58be82864cdcf63fac33b1cf3953cb5f \
-  formal/lean/audit/NativeProof/interpreter_driver.py \
-  formal/lean/audit/S1/loan_forward.rs | tar -x -C "$S1_HISTORICAL_SOURCE"
-```
+The host streams the 1,035 bytes of
+`formal/lean/audit/NativeProof/interpreter_driver.py` and the 2,850 bytes
+of `formal/lean/audit/S1/loan_forward.rs` from local Git objects at this
+revision. The [Makoto reader](../../../native/s1_joint/src/main.mkt)
+requires exact lengths, end of input and the two SHA-256 digests in the
+[plan](loan_cases/lengths/plan.json). Only the digests enter the projection.
+In an exported or shallow tree, `S1_HISTORICAL_SOURCE` can point to an
+existing archive with those two files at their original relative paths.
 
 The host separately checks the digest of the current [observer](observers/runs.mkt),
 its modules and its build script. It runs the Makoto interpreter. Its

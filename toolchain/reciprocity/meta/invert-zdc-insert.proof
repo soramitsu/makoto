@@ -1,0 +1,31 @@
+; The evaluator only needs to distinguish an interned result from the
+; zero sentinel here. On a hit use the final visited row, not the start
+; of the chain. On growth the reserved row was already live.
+(def ZdcInsert (-> RwMemory ZdcIntern)
+  (fn row RwMemory s MsState z MsWord t MsState
+    (Pi Q Prop
+      (-> (Pi k MsWord x MsWord y MsWord w MsWord first MsWord
+            (-> (RwSeek (row s) Rw8 (RwGateAt RwAGate k x y w) first z)
+                (MsReturn s t) Q))
+          (-> (McLive s McZero) (RwGrew s t z) Q)
+          Q))))
+(thm ZdcNonzero
+  (Pi row RwMemory (ZdcPositive (ZdcInsert row)))
+  (fn row RwMemory s MsState z MsWord t MsState call (ZdcInsert row s z t)
+    (let nz (fn j MsWord (Not (McWordEq j McZero)))
+      (call (nz z)
+        (fn k MsWord x MsWord y MsWord w MsWord first MsWord
+          (let test (RwGateAt RwAGate k x y w)
+          (fn hit (RwSeek (row s) Rw8 test first z) same (MsReturn s t)
+            (hit (fn i MsWord j MsWord (nz j))
+              (fn i MsWord live (nz i) match (test (row s i)) live)
+              (fn i MsWord j MsWord live (nz i) miss (Not (test (row s i)))
+                  later (nz j) later)))))
+        (fn sentinel (McLive s McZero) grow (RwGrew s t z)
+          (grow (nz z)
+            (fn keep (Pi j MsWord (-> (McLive s j) (McLive t j)))
+                fresh (Not (McLive s z)) now (McLive t z)
+                only (Pi j MsWord (-> (McLive t j) (Or (McLive s j) (McWordEq z j))))
+                zero (McWordEq z McZero)
+              (fresh (zero (fn j MsWord (-> (McLive s j) (McLive s z)))
+                       (fn old (McLive s z) old) sentinel)))))))))

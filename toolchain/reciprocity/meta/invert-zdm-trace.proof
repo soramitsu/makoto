@@ -1,0 +1,87 @@
+; One trace across resets. The initial arena and every new arena
+; may differ. Only a reset advances the register and only interning
+; publishes a pair. A memo update is one physical vector write.
+(def ZdmTrace (-> DzRaw RwFlag JfAddr CxMux RwAddr JwIndex
+                  BiI MsWord MsState MsState RwAddr Prop)
+  (fn raw DzRaw flag RwFlag at JfAddr pick CxMux word RwAddr idx JwIndex
+      count BiI reg MsWord start MsState last MsState slots RwAddr
+    (let m (ZcrMemory raw idx)
+    (Pi I (-> BiI MsWord MsState MsState RwAddr Prop)
+      (-> (Pi len BiI F RwAddr o MsState
+            (-> (ZdlFill word len F)
+                (I Pk1 (ZdlAdvance word idx (ZdlSeed word)) o o F)))
+          (Pi n BiI old MsWord b MsState s MsState F RwAddr o MsState
+            (-> (I n old b s F)
+                (I (BiS n) (ZdlAdvance word idx old) o o F)))
+          (Pi n BiI serial MsWord o MsState s MsState t MsState F RwAddr i BiI a JfAddr N BiI
+              k MsWord x MsWord y MsWord z MsWord loose MsWord free MsWord chain MsWord
+              one MsWord two MsWord three MsWord
+            (let addr (FvAddr word a)
+            (let p (at i BiZ)
+              (-> (I n serial o s F) (BiNat i) (JfStride a Pk11) (BiNat N)
+                  (JwRange word idx (a (BiS N) BiZ))
+                  (RwLayout s addr N) (RwLayout t addr (BiS N))
+                  (ZdkSelect F p serial chain)
+                  (RwWrite m s t (addr N) (RwAStore k x y z loose free chain one two three))
+                  (I n serial o t (ZdkCommit pick F p serial (addr N)))))))
+          (Pi n BiI serial MsWord o MsState s MsState t MsState S RwAddr
+              a JfAddr N BiI h BiI c BiI F RwAddr G RwAddr w MsWord
+            (-> (I n serial o s S) (JfStride a Pk11) (BiNat N) (JwRange word idx (a N BiZ))
+                (BiLt h N) (ZdmMemo c)
+                (ZcrRep raw flag word a N F s) (ZcrRep raw flag word a N G t)
+                (NwVWrite F (a N BiZ) (a h c) w G (a N BiZ))
+                (I n serial o t S)))
+          (I count reg start last slots))))))
+(thm ZdmReady
+  (-> BiInj BiSep
+    (Pi raw DzRaw flag RwFlag at JfAddr pick CxMux word RwAddr idx JwIndex
+      count BiI reg MsWord start MsState last MsState slots RwAddr
+      (-> (JfStride at Pk2) (CxPick pick) (McWordEq (word BiZ) McZero)
+          (ZdmTrace raw flag at pick word idx count reg start last slots)
+          (JwRange word idx (BiS count))
+          (ZdmActive (ZcrMemory raw idx) at word count reg start last slots))))
+  (fn inj BiInj sep BiSep raw DzRaw flag RwFlag at JfAddr pick CxMux word RwAddr idx JwIndex
+      count BiI reg MsWord start MsState last MsState slots RwAddr
+      stride (JfStride at Pk2) mux (CxPick pick) zero (McWordEq (word BiZ) McZero)
+      trace (ZdmTrace raw flag at pick word idx count reg start last slots)
+    (let m (ZcrMemory raw idx)
+    (let I (fn n BiI r MsWord b MsState s MsState F RwAddr
+             (-> (JwRange word idx (BiS n)) (ZdmActive m at word n r b s F)))
+      (trace I
+        (fn len BiI F RwAddr o MsState fill (ZdlFill word len F)
+            bound (JwRange word idx (BiS Pk1))
+          (ZdmReset inj sep m at word idx BiZ (ZdlSeed word) F o
+            (ZdlBegin inj sep word at len F stride zero fill) bound))
+        (fn n BiI old MsWord b MsState s MsState F RwAddr o MsState
+            prior (I n old b s F) bound (JwRange word idx (BiS (BiS n)))
+          (let range (fn i BiI lt (BiLt i (BiS n)) (bound i (BiNext (BiS i) (BiS n) lt)))
+            (ZdmReset inj sep m at word idx n old F o
+              (left (ZdlState word at n old F) (ZdkStable m at old b s F) (prior range))
+              bound)))
+        (fn n BiI serial MsWord o MsState s MsState t MsState F RwAddr i BiI a JfAddr N BiI
+            k MsWord x MsWord y MsWord z MsWord loose MsWord free MsWord chain MsWord
+            one MsWord two MsWord three MsWord
+          (let addr (FvAddr word a)
+          (let p (at i BiZ)
+          (fn prior (I n serial o s F) ni (BiNat i) rows (JfStride a Pk11) size (BiNat N)
+              range (JwRange word idx (a (BiS N) BiZ))
+              old (RwLayout s addr N) new (RwLayout t addr (BiS N))
+              selected (ZdkSelect F p serial chain)
+              write (RwWrite m s t (addr N) (RwAStore k x y z loose free chain one two three))
+              bound (JwRange word idx (BiS n))
+            (ZdmAppend inj sep m at pick word n serial o s t F i (addr N)
+              stride mux ni (prior bound)
+              (fn stable (ZdkStable m at serial o s F)
+                (ZdkNext inj sep m at pick serial word idx o s t F i a N
+                  k x y z loose free chain one two three stride mux stable
+                  ni rows size range old new selected write)))))))
+        (fn n BiI serial MsWord o MsState s MsState t MsState S RwAddr
+            a JfAddr N BiI h BiI c BiI F RwAddr G RwAddr w MsWord
+            prior (I n serial o s S) rows (JfStride a Pk11) size (BiNat N)
+            range (JwRange word idx (a N BiZ)) hit (BiLt h N) memo (ZdmMemo c)
+            before (ZcrRep raw flag word a N F s) after (ZcrRep raw flag word a N G t)
+            store (NwVWrite F (a N BiZ) (a h c) w G (a N BiZ))
+            bound (JwRange word idx (BiS n))
+          (ZdmTouch m at word n serial o s t S (prior bound)
+            (ZdmFrame inj sep raw flag word idx a N h c F G w s t
+              rows size range hit memo before after store))))))))

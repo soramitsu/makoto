@@ -12,7 +12,17 @@ use std::file_args::path_argument;
 use std::file_args::read_argument;
 use std::bytes::equal;
 
-fn run() -> Option<Vec<u8>> uses env,alloc,fs {
+// The published generator is the immutable blob at 7013f4fc5. Reject
+// missing, truncated, extended or substituted input before forming a report.
+fn published_generator() -> Option<Vec<u8>> uses io,alloc {
+    let data = std::binary_io::read_exact(158389)?;
+    match read_byte() { Some(_) => { return None; }, None => {}, }
+    let digest = std::sha256::hex(&data);
+    if !equal(&digest,b"ddfe7a926b9e4d605e61eb608d4e3672fcf8369a24fdd99c516be6a55afb1064") { return None; }
+    Some(data)
+}
+
+fn run() -> Option<Vec<u8>> uses env,alloc,fs,io {
     let action = path_argument(1)?;
     if equal(&action,b"prove") || equal(&action,b"ofuda") {
         let root = path_argument(2)?;
@@ -121,11 +131,18 @@ fn run() -> Option<Vec<u8>> uses env,alloc,fs {
         let plan = std::json_object::checked(&raw)?;
         return cert::roots(&plan);
     }
-    if equal(&action,b"targets") || equal(&action,b"inputs") {
+    if equal(&action,b"targets") || equal(&action,b"inputs") || equal(&action,b"published-inputs") {
         let folder = path_argument(2)?;
         let raw = read_argument(3,524288)?;
         let plan = std::json_object::checked(&raw)?;
-        if equal(&action,b"inputs") { return cert::inputs(&folder,&plan); }
+        if equal(&action,b"published-inputs") {
+            let bytes = published_generator()?;
+            return cert::inputs(&folder,&plan,&bytes);
+        }
+        if equal(&action,b"inputs") {
+            let bytes = storage::read(&folder,b"generator")?;
+            return cert::inputs(&folder,&plan,&bytes);
+        }
         return cert::targets(&folder,&plan);
     }
     if equal(&action,b"coverage") {

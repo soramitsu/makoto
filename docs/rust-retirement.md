@@ -274,9 +274,9 @@ checked. The [repository rules](../AGENTS.md) keep it that way.
 | Front end `invariant_tests.rs` and `language_tests/` | [Cases](../toolchain/front/cases_tests.txt) and [runs](../toolchain/front/runs.txt) of the [front-end check](../toolchain/front/check.sh) | Every test has cases of the same name. All cases give the stored Core digest or message, 29 packages the stored Core digest, and 883 changed packages are accepted and 1,465 refused as recorded. The programs of these tests give the stored results when they run |
 | Host studies: 33 files in `host-callers/diagnostics` and `contracts/models.rs` | [Comparison programs](../libraries/studies/host-callers/diagnostics/README.md#comparison-programs) and the scripts beside them, with the [model pins](../libraries/studies/host-callers/contracts/README.md) | All 41 programs of `compare.sh` pass, and 34 of them stop at one changed row or answer. Each driver repeats its comparison against the independent Python models on the exported peer, the client or both. Examples are 204,872 byte cases, 18,036 index cases, 5,999 transfers and 480 BLAKE3 outputs. Every driver stops at an altered input or at an altered expected value. All 182 model pins match, and each of 37 changed functions gets another pin. `schema`, `lookup`, `authority`, `ciphers`, `field_hash`, `formation`, `indices`, `lattice`, `peer_bytes` and `relay` ran on the peer only. With the embedded checker and without Lean, every goal of the modular exports is replayed: 12,559 of `iroha_config`, 22,227 of the client and 26,303 of the peer |
 | Host study `fields/blst/extra.rs` | [Field checks](../libraries/studies/host-callers/fields/check.sh) for `blst`, `curve25519_dalek` and `blake2` | Not run yet with the present program |
-| 223 test and example files of eleven crates, with 69,006 lines: the package tests, emission tests, front-end, validator, interpreter, syntax and policy tests | [Package tests](../toolchain/package-tests), [command tests](../toolchain/commands/tests), [tool checks](../toolchain/check-tools.sh) and [version comparison](../toolchain/driver/dr_compat_check.sh) | Each of their 1,541 tests has a named counterpart whose expected result was recorded with the reference or stands in the old test. **For 8 of them, in 6 files, no Makoto program has passed the counterpart yet**: three need a Windows computer, a Linux computer or a program of language version 0.1, one needs the pinned revision of iroha_pasta, two belong to the package test `example-ledger`, whose only run was stopped at its limit of four hours, and two to `service-wording`, whose only run differed in the digest of the local tools. 132 of the 136 recorded [package test parts](../toolchain/package-tests) of the service and proof groups have given the recorded result. Most did so with an earlier build, and they are repeated with the present one. 143 of these tests were deleted before that comparison. Their text is in commit `1afe4be28`. 30 more tests only kept the Rust run from skipping its lanes and have no subject left. The version comparison agrees in all 1,063 cases. The [workflow](../.github/workflows/kamotsu-package-tests.yml) runs the Makoto checks |
+| 223 test and example files of eleven crates, with 69,006 lines: the package tests, emission tests, front-end, validator, interpreter, syntax and policy tests | [Package tests](../toolchain/package-tests), [command tests](../toolchain/commands/tests), [tool checks](../toolchain/check-tools.sh) and [version comparison](../toolchain/driver/dr_compat_check.sh) | Each of their 1,541 tests has a named counterpart whose expected result was recorded with the reference or stands in the old test. Only the [Windows review test](../toolchain/package-tests/review-windows-release.sh) still needs a passing run. The arm64 macOS distribution passed `service-wording` (8 commands) and `example-ledger` (15 commands). A first attempt at the ledger left 32 obligations without verdicts. An unchanged rerun in a fresh temporary directory passed all 77, the locked rebuild, verification and the false-credit control. The [0.1 reader](../toolchain/package-tests/service-gate-reader.sh) from the published generation 4 macOS archive rejected a 0.2 release at step 1 with `O0603`. Earlier runs reproduced 132 of the 136 recorded service and proof test parts across several builds. 143 of these tests were deleted before that comparison. Their text is in commit `1afe4be28`. 30 more tests only kept the Rust run from skipping its lanes and have no subject left. The version comparison agrees in all 1,063 cases. The [workflow](../.github/workflows/kamotsu-package-tests.yml) runs the Makoto checks |
 | Kamotsu package test `kernel_recheck.rs` | [Approved proof run](../toolchain/package-tests/lean-recheck.sh), its [base](../toolchain/package-tests/lean-recheck-base.sh) and the [check of refused evidence](../toolchain/prove/rejected-check.sh) | All three tests have their counterpart, and the expected texts agree. Without the pinned Lean the check ends with status 3 and names it. A base built without caching leaves no receipt. A kernel changed at the approval or after the proof stage has measured Lean is refused for `check`, for the first release and for the later one, its receipt is withdrawn, and the package is unchanged. The release with the approved kernel passes. |
-| Kamotsu package test `source_bundles.rs` | [Pinned Norito bundle](../toolchain/package-tests/source-bundle-norito.sh), [pinned generator of `iroha_pasta`](../toolchain/package-tests/pasta-generator.sh) and the same generator at [two earlier revisions](../toolchain/package-tests/source-bundle-pasta.sh) | The Norito bundle from independent Git archives and the generator at `e47c60f9` and `f915d4cc` give the recorded output. The pinned revision `069c193b` has not run, because it is not on the computer of this work |
+| Kamotsu package test `source_bundles.rs` | [Pinned Norito bundle](../toolchain/package-tests/source-bundle-norito.sh), [pinned generator of `iroha_pasta`](../toolchain/package-tests/pasta-generator.sh) and the same generator at [two earlier revisions](../toolchain/package-tests/source-bundle-pasta.sh) | The Norito bundle from independent Git archives and the generator at `e47c60f9` and `f915d4cc` give the recorded output. The pinned revision `069c193b` passed six generator commands. The two earlier revisions passed ten commands together. The installed tool resolved the catalog pin and replayed both Vesta files offline |
 | The last stage on January 2, 2027: 620 source files and two fragments in `crates/`, 15 manifests, the lockfile, `.cargo/config.toml` and `scripts/package-toolchain.py` | The [programs](#snapshot-and-general-toolchain-ports) below, the [packager](../toolchain/package.sh) and the [Learn checks](../toolchain/learn/commands-check.sh) | No script, source or workflow named one of these files when they were removed. A scan of a copy of the tree found no Rust file, no call of `cargo`, `rustc` or `rustup` and no block of Rust text |
 
 Both standalone conformance workspaces, the service manifest template
@@ -513,22 +513,27 @@ compiler dispatch, signed releases and proof qualification remain separate.
 The next two replacements ran together without Git history, Rust files or
 Rust tools. The division driver uses the seed's `u128` operators as the
 third kernel. Both historical C fixtures retain their original digests.
+The launcher checks the current fixture against the [division helpers](../toolchain/cgen/fragments.c)
+that supply the Makoto emitter. A changed remainder and a missing table
+both stopped the benchmark. The [table check](../toolchain/cgen/table.sh)
+also matched the generated Makoto module against its inputs. On arm64
+macOS the sanitizer run passed all 5,652,480 pairs, and the report
+replayed all seven input distributions against the rebuilt seed.
 A synthetic historical report rendered byte for byte as before. Changed
 answers, sums, fixture bytes, ABI layout, compiler identity and 14 malformed
 reports were rejected. The byte order test ran on macOS ARM64 and x86-64
 under Rosetta. Both Windows COFF objects contained the intended instruction.
 Native Windows execution remains with CI.
 
-The linked ARM64 helper text matched the two pinned hashes. Lean 4.30.0
-and leanchecker replayed the arithmetic, word equations and lifted traces
-from those instruction bytes. All 16 mutation controls were rejected.
-The [ARM audit](../formal/native/wide_division_arm/check.sh) now lifts the
-paths in Makoto and uses the [Mach-O reader](../formal/native/image/src/main.mkt).
-Both tools need a Kamotsu built from this checkout. The seed rejected the
-reader's `Image` record and the installed Kamotsu 0.1 could not build its
-0.2 manifest. The separate Rust observer used by the compiler audit remains.
-With the earlier Python driver, Lean checked 21 dependency reports for the
-division model, 10 for the ARM model and 24 for the lifted checks.
+The Rust-free Kamotsu built both the [ARM64 division audit](../formal/native/wide_division_arm/check.sh)
+and the [Mach-O reader](../formal/native/image/src/main.mkt). They replayed
+6,808 and 5,677 obligations respectively. Both linked helper images matched
+their pinned instruction hashes. The audit rejected eight changes per image
+and Lean rejected six changed proof inputs. Lean 4.30.0 and `leanchecker`
+checked 21 dependencies for the arithmetic model, 10 for the ARM model
+and 24 for the lifted checks, matching the earlier Python run. The
+[recorded image tests](../formal/native/wide_division_arm/test.sh) also
+passed with the same Makoto driver.
 
 The [service comparisons](services-niue-receipts.md) ran on macOS ARM64 in a
 standalone directory with the verified seed, Python 3.12 and a pinned receipt
@@ -1340,8 +1345,11 @@ inspection. The candidate checks still need to move into the session driver.
 ## Remaining inventory
 
 No Rust source, template, fragment or Cargo file is left. The starting
-inventory was 1,236 source files. This command lists what Git knows or
-would add, and prints nothing.
+inventory was 1,236 source files. A separate check of the 28 tracked tar
+and ZIP archives found no Rust or Cargo files in their 13,401 entries.
+The [five historical source downloads](../site/README.md#historical-source-downloads)
+remain available at the original distribution commit. The following
+command checks file names in the working tree and prints nothing.
 
 ```sh
 git ls-files -co --exclude-standard | grep -E '\.rs($|\.)|(^|/)Cargo\.(toml|lock)$|(^|/)\.cargo/' | while read -r f; do test ! -e "$f" || echo "$f"; done
@@ -1350,6 +1358,18 @@ git ls-files -co --exclude-standard | grep -E '\.rs($|\.)|(^|/)Cargo\.(toml|lock
 `crates/` still holds Makoto sources, the fixed C and Metal sources of the
 emitters, fixtures and recorded answers that the checks read. Programs in
 separate library repositories are not part of this inventory.
+
+The count covers files in the checkout and the archives it ships.
+The [historical frame audit](../formal/lean/audit/S1/frame_replay.sh)
+streams the 29 retired source files from local Git objects. Only the
+Lean modules and Python text used by the reader are extracted. No
+archived program runs.
+The pinned [HTTP](../libraries/patches/http-9049e8e0-proofs.patch)
+and [getrandom](../libraries/patches/getrandom-9ad28eac-services.patch)
+patches preserve context from external conformance scripts. The
+[Ed25519 port patch](../libraries/patches/ed25519_dalek-d5cae5b3-port.patch)
+matches source text in external reference files. The checkout’s build
+and release checks do not run those external scripts.
 
 Run `sh libraries/studies/host-callers/diagnostics/blake3-reference.sh target/toolchain/makoto-seed`
 to verify the unkeyed and two derive-key modes at 16 lengths each.
@@ -1752,7 +1772,22 @@ Lean kernel accepted the generated comparison and rejected the changed
 writeback. The rebuild from the source archive reproduced both the
 source and binary archives byte for byte.
 
-The earlier runs used three installations on the same platform.
+On Ubuntu 24.04 arm64 the installed Linux musl package also passed both
+`warm` checks, including 30 command cases, and all six `search` checks.
+These exercise the host information in native reports and the checksums
+of the measured searches. The [BigInt check](../toolchain/learn/exact_command/no_budget_check.sh)
+returned status 1 with the recorded `K0603` diagnostic and left no output
+package. It took 37.53 CPU seconds and peaked at 683.7 MiB under a
+120-second CPU limit and a 1 GiB memory limit.
+
+The [exact command check](../toolchain/learn/exact_command/command_check.sh)
+matched all 194 recordings on each system. The first Ubuntu run inherited
+a `0002` umask, which gave 67 runs different file modes. The check now
+sets the recording host’s `0022` mask in its own process. Reruns from
+`0002` on Ubuntu and `0077` on macOS compared the original file modes,
+names and bytes, diagnostics and exit codes without changing any recording.
+
+The earlier macOS runs used three installations.
 The logs matched all 77 calls to 75 scripts in the order specified for
 each part, including the pinned Lean checks. The first column gives the
 SHA-256 prefix of each Kamotsu executable.
@@ -2719,11 +2754,177 @@ the finished program with transcripts of the Rust one.
 | Native tests of `kamotsu test` | [Test harness](../toolchain/harness) | All 32 suites produce the same C. Native runs of four packages, among them runs with the address and thread sanitizers, give the lines and the status of the reference. With the present program all 32 suites with 175 cases are byte-equal, and all 16 native runs give the same lines and status |
 | `kamotsu learn`, `makoto-learn` | [Learn](../toolchain/learn) | All modes are connected: inspection, training, evaluation, comparison, synthesis, minimization and the replay of certificates. The maps of the [command](learn-command-tests.md), [package](learn-package-tests.md), [library](learn-library-tests.md) and [equivalence](learn-equivalence-tests.md) tests name the Makoto counterpart of each Rust test |
 | `makotoc emit-c --inline-rust` | Not ported, by the [repository rules](../AGENTS.md) | No caller is left outside the compiler crates. Its paragraphs in the specification are removed |
-| `scripts/package-toolchain.py` | [Packager](../toolchain/package.sh) | A package of finished programs passes the [installer tests](../site/tests/test_install.py), with `new`, `run`, `audit`, `explain` and the two rejected programs. On January 2, 2027 the source form built all ten programs and wrote both archives on ARM64 macOS. They hold no Rust or Cargo file, and the installer tests passed with them |
+| `scripts/package-toolchain.py` | [Packager](../toolchain/package.sh) | A package of finished programs passes the [installer tests](../site/tests/test_install.py), with `new`, `run`, `audit`, `explain` and the two rejected programs. On 2 January 2027 the source form built all ten programs on arm64 macOS and Linux. On each host a second build from the source archive reproduced both archives byte for byte. The installer verified the registry pin, ran the byte and end-of-input cases and rejected two invalid packages through 11 commands each |
+| Historical Rust examples and five archived source downloads on the language site | [Makoto examples](../site/makoto-lang.org/rust/index.html) and [pinned downloads](../site/README.md#historical-source-downloads) | Four Makoto examples and two changed branches gave the expected results. Each download matched its published SHA-256. The site passed 18 page, 21 catalogue and seven installer tests |
 
 The [decision log](../kotowari/DECISIONS.md) records two decisions that
 go with this change. The toolchain emits no Rust (D-219), and conformance
 is judged by the Makoto toolchain (D-220).
+
+### Rust-free build checks on 2 January 2027
+
+The standalone kit bootstrapped from the snapshot and reproduced the
+seed C byte for byte. An independent run of the [tool builder](../toolchain/tools.sh)
+also rebuilt the package driver byte for byte, reproduced the seed C from
+the locked compiler sources and recovered the original kernel source
+after removing proof clauses. The arm64 macOS and Linux musl packages, built from
+the same 1,329 inputs, reported the same Kamotsu build identity,
+`sha256:c079b5ae39f9f9e46f1859507966619599f4e1fa0cc75f51aee18c725ad59c9e`.
+The two source bundles contained identical files. Each row below gives
+the SHA-256 of the original and rebuilt archive for that host.
+
+| Arm64 platform | Archive | SHA-256 |
+| --- | --- | --- |
+| macOS | Programs | `83647b9478e05e85a29af4c278e5487ab82add77d6b5f73dce2e95b96f1aa71a` |
+| macOS | Source | `457fa2e0da6efaeaf4b1b920d2c3c3ff5c507ec251e47c5bc3785e2e36b37004` |
+| Linux musl | Programs | `3db3597872057a5b57f2d01bcf27648e6fbba5a09167a019a01d47576ef6ba04` |
+| Linux musl | Source | `1353a28f46096eca8c6391cae0d55f42daa8185cc48b690770233e9775ca975b` |
+
+The installed macOS programs passed the CLI, compiler and makotoc
+checks (154, 59 and 119 commands). The [Learn checks](learn-command-tests.md#running-the-command-suite)
+used the same installation.
+
+On Ubuntu 24.04 arm64 the [service tests](../toolchain/package-tests/service-seeds-linux.sh)
+ran all seven packages with scheduler seeds 0 through 15. The interpreter
+and the native musl builds ran the same 119 cases at each seed, without
+skips or duplicates. The [recorded case list](../toolchain/package-tests/service-seeds.txt)
+also matched. All eight commands of `service-wording` passed. The
+Linux installer ran the byte and end-of-input cases and rejected both
+invalid packages through 11 commands each.
+
+The [host interoperability check](../toolchain/package-tests/host-crypto.sh)
+passed on arm64 macOS with Homebrew OpenSSL 3.5.10 and the C and assembly
+sources from the pinned `blst` 0.3.17 archive. Both runs reproduced all
+1,766 output bytes for 6,713 input bytes, including the run with the
+empty algorithm configuration. The [host release checks](../toolchain/package-tests/host-release.sh)
+passed seven commands and the local [TLS checks](../toolchain/package-tests/host-tls.sh)
+passed three with `/usr/sbin` on the path for `netstat`. The separate
+[static provider check](unix-services.md#build-a-provider) in unqualified mode
+reproduced the arm64 macOS OpenSSL provider
+`sha256:5f2dfab22aaa4cb100d7eb1ac9a12884361085d6c07bb358220e9a2bf470677c`
+and confirmed that release builds refused to link it. Independent
+qualification remains open.
+
+The [linked text audit](../formal/lean/audit/NativeProof/linked_text/test.sh)
+on Linux accepted the unchanged library before and after the controls.
+It rejected four edits of the library and five altered observations,
+each for the expected reason.
+
+All eight groups of the [native Linux tests](../toolchain/native/linux/check.sh)
+passed together on Ubuntu 24.04 arm64 with 4 KiB pages. The native compiler
+reproduced all 9,400,195 bytes of the pinned C snapshot. Its output,
+diagnostics and status matched the C build on 1,016 programs and 395
+refusals. The checks rejected 96 altered files and detected all 19 changes
+to the backend.
+
+Reproduction depends on the test tools. The first run with Ubuntu’s
+default tools failed `objects`, `mutations` and `linking`. LLVM 18 omits
+the `purecode` legend from its ELF report. Under Dash, the verifier also rejected
+a modified file in a control that depends on Bash importing functions.
+For the full rerun, `sh` on the test PATH was Bash 5.2.21 and
+`sysroot/bin/llvm-readelf` used LLVM 22.1.2. Clang, LLD and musl stayed
+the same. The tests and expected output were unchanged. An independent
+check on macOS with LLVM 22.1.8 read the same ELF object bytes.
+
+The packaged [proof stage](../toolchain/prove/stage-check.sh) matched the
+archived witness bytes for all 317 obligations of the seven acceptance
+packages, including replay from the store and from the supplied objects.
+The [Norito](../toolchain/package-tests/proof-norito.sh) and
+[example](../toolchain/package-tests/proof-norito-examples.sh) checks
+each ran ten commands, including verification, locked rebuilds and
+refusals. Across the two archived revisions the ordered IDs, goal digests,
+classes and evidence bytes matched for 2,747 and 2,804 obligations.
+The executables matched too. These were local `--unreviewed` rehearsals.
+The toolchain identity and hashes bound to it changed. No release was signed.
+
+### Independent checks after removing embedded Rust
+
+The [JSON conformance tests](../libraries/serde_json/NOTES.md#checking-the-independent-json-data)
+use the original error texts and two independent representations of
+Unicode 17. The [Makoto audit](../libraries/serde_json/conformance/audit.mkt)
+verified the ten upstream inputs and all three extracts. It rejected
+missing inputs, substituted links and edited fixtures. The library replayed
+4,871 obligations and all 256 examples agreed natively. The comparisons
+matched 1,114,119 escape decisions, 302,373 debug records, 55,360 message
+records, the larger 209,704-message run and 207,955 typed records.
+
+The [Norito checksum reader](../formal/lean/audit/Norito/checksum/src/main.mkt)
+accepted the original Iroha input. Before removing the embedded body,
+we compared its 241 normalized bytes with that input. The [Makoto fixture](../formal/lean/audit/Norito/checksum/fixture.mkt)
+passed four known answers in both back ends. The reader rejected 13
+mutations and refused either source in the other mode. Both definition
+digests matched. This checks the source correspondence separately from
+the Lean proof.
+
+The [S1 certificate reader](../formal/native/s1_data/README.md) streams
+the published generator from Git. It checked all 158,389 bytes from
+`7013f4fc5` and rejected missing, substituted and trailing input. With
+the eleven certificate modules and an empty compiler inventory for this
+comparison, independent hashes matched for the archived generator, the
+current generator, the VM and the historical driver. All 2,107 examples
+of the reader agreed between the interpreter and native execution.
+
+The [S1 data cases](../formal/lean/audit/S1/data_cases/check.sh) checked
+50 Lean edits, 20 Makoto validator edits, 16 observation edits and three
+changed certificates. With `--require-history` the reader reproduced
+20 historical validator digests by hashing spans of the original input
+from Git. It refused missing, altered, truncated and trailing data. The
+reader replayed 3,743 obligations. The [batch test](../formal/native/raw_runs/generate/test.sh)
+replayed 9,111 obligations in the raw run reader and matched the published
+counts for values, loans, slices and vectors. The historical checks ran
+in a SHA-256 checkout. The SHA-1 path used simulated Git responses.
+
+The [loan audit](../formal/lean/audit/S1/loan_lengths.sh) streamed the
+1,035-byte driver and the 2,850-byte observer from `75826d8b` into the
+[joint reader](../formal/native/s1_joint/test.sh). Both digest fields
+matched the published plan. The reader replayed all 8,975 obligations.
+Seven controls rejected invalid inputs. The size checks also accepted
+4,096 bytes and refused zero and 4,097 bytes with their correct hashes.
+
+The [frame audit](../formal/lean/audit/S1/FRAME-REPLAY.md) checked all
+538,842 bytes of the retired inputs. Independent reads of the same Git
+revision reproduced all 80 source digests, the normalized driver digest
+and the four helper digests. The original proof and mutation logs are
+still needed to replay the complete historical report.
+
+The Makoto frame reader replayed 6,177 obligations. The fresh audit passed
+five source checks and all 46 modules under Lean 4.30.0 and `leanchecker`.
+The reader now requires all 91 extraction refusals in the control list.
+It also checked 17 changed models, two unchanged models and five rejected
+proofs. Both runs produced identical logs. Independent checks matched 362
+source files, the launcher and all seven logs. The report SHA-256 is
+`5a96a31e4ec7260c5329afa7562198dca48ae58fd2b262c6d5ca6f2d55a42c17`.
+The [reviewed digest](../formal/lean/audit/S1/frame_replay/current.sha256)
+still covers the former Rust host. The final digest check and archive
+admission refused the new report.
+
+The [kernel model](../formal/lean/audit/NativeProof/kernel_model/test.sh)
+checked the original 7,630-byte hosts from `d049ba5e` and `b8d551045`.
+The [replay](../formal/lean/audit/S1/data_replay.sh) writes only a Makoto
+declaration for the historical pin. Lowering both kernels independently
+reproduced the reviewed Core digests `35206dc8…` and `db6860d9…`. The
+current Core matched the fixture byte for byte. Each kernel refused the
+other pin without publishing output. All 1,499 kernel model examples
+agreed natively. The [scalar checks](../formal/lean/audit/NativeProof/scalar_sources/test.sh)
+reproduced eight contextual modules and rejected changes to all 16 field
+premises. The [ledger checks](../formal/ledger/check.sh) passed on all
+42 entries and the three-entry test document. All 360 examples agreed
+natively. These checks cover the readers and their inputs. The original
+S1 packets are still needed for a complete archive replay.
+
+The [library study runners](../libraries/studies/prover.sh) no longer
+set a Rust thread stack size. The comparators passed 221 proof cases
+and 32 configuration cases. The [configuration study](../libraries/studies/configuration/check.sh)
+replayed all 6,674 goals in order. Six items and 14 controls passed.
+The [field studies](../libraries/studies/host-callers/fields/check.sh)
+replayed 1,035 of 1,042 goals for blst, 1,109 of 1,110 for BLAKE2 and
+983 of 987 for curve25519_dalek. The 12 open test assertions remain
+open. All 24 test bodies ran successfully and the mutation checks passed.
+
+These study runs used private copies from the recorded Git revisions.
+The source hashes included the external Rust references and manifests
+without writing them into the test packages. This exercised the study
+runners on the verified inputs. It did not exercise the export step.
 
 ## Next ports and completion criteria
 
@@ -2735,12 +2936,16 @@ For saved functions, the [Learn dispatcher](../toolchain/driver/dr_main.mkt)
 selects the [package evaluator](../toolchain/learn/evaluate_command/leval_command.mkt).
 The [metered evaluator](../toolchain/learn/evaluate/meter/decide.mkt)
 can settle an unknown operand or binding and gives false entry
-preconditions priority. Check nested failures and domain errors
-against the [interpreter](../toolchain/interp/int_eval.mkt) and the
+preconditions priority. A [43-case comparison](../toolchain/learn/evaluate/meter/contract-check.sh)
+checked nested failures and domain errors against the
+[interpreter](../toolchain/interp/int_eval.mkt) and the
 [package diagnostic order](../toolchain/learn/evaluate_command/leval_execute.mkt).
-The metered evaluator withholds results for checks that remain
-undecidable. The [package contract status](../toolchain/interp/int_run.mkt)
-can accept a result with unknown checks outside the entry preconditions.
+Both evaluators returned values in five cases and refused 32. Of those
+refusals, 21 gave identical diagnostics. In the other eleven the interpreter
+identified a Core site and the meter gave a more general error. For six
+undecidable checks outside entry preconditions the [interpreter](../toolchain/interp/int_run.mkt)
+returned a value and the meter withheld it. The installed command refused
+an unproved division even on a safe input and published no report.
 Keep undecidable checks out of proof and release evidence. Extend
 counts to proof blocks, complex pattern bindings and ownership
 operations. Match admission and the exact Core sites for
@@ -2809,17 +3014,64 @@ on x86-64 and ARM64 (jobs `programs` at `b1a4049f4` and `windows-programs`
 at `e4871a7b1`, both on January 1, 2027). Those commits still contained
 Rust files that no job built, except `learn-legacy`.
 
-The runs below need something that the Mac of this work does not have. No
-result is claimed for them.
+The following checks still need confirmation. The Learn matrix now sends
+the four pinned kernel checks to arm64 macOS and keeps the other 15 parts
+on Ubuntu. The local checks of this matrix covered the YAML, the runner’s
+list of parts and the platform-specific dependencies. The updated workflow
+still needs a GitHub run.
+
+The frozen build still needs a Windows port of the [minimizer’s worker channel](../toolchain/learn/minimize_command/lmin_channel.mkt)
+and [checkpoint file handling](../toolchain/learn/big/posix.h).
+The generated network code includes `netdb.h`, and the POSIX bindings
+use `socketpair`, `fork`, `waitpid` and directory-relative file operations.
+A Windows implementation must preserve child shutdown on interruption,
+private saves and the permissions of a resumed checkpoint. Check the
+[memory and interruption cases](../toolchain/learn/minimize_command/check.sh)
+and [checkpoint controls](../examples/learn-minimize/scaling/big/checkpoint-check.sh)
+on a Windows host before qualifying that build.
+
+A separate build applied the four minimizer files from
+[`9979acea7`](https://github.com/soramitsu/makoto/commit/9979acea71efb247dedf31d4912da93e794dadd80642f2bda922cb2d34661e8e)
+to a private copy of the tested sources. Zig cross-linked the helper for
+x86-64 and arm64 Windows. With the Windows API stand-in on macOS, an
+unknown objective failed validation. A valid one returned `K0603` in
+both human and JSON output and wrote no checkpoint because the worker
+was unavailable. The POSIX helper passed all 307 cases in the 20 stage
+groups, including interruption and resume.
+
+A second private build based on `e65694dfd` ran a Makoto interpreter
+worker over two anonymous pipes. Before writing a checkpoint,
+the processes compare the Core, objective, input pool, report mode
+and launcher lock state. The Windows bindings create private
+checkpoints and read back their owner and access control list. Makoto
+checks those permissions and the file identity again before replacement.
+
+On arm64 macOS the POSIX helper and the Windows API stand-in each passed
+307 cases in 20 groups. Seven missing-file refusals used the Windows
+error text in temporary expectations. The recordings were unchanged.
+Releasing the launcher lock and forcibly stopping the helper both ended
+the observed worker. Each run resumed to the same bytes and permissions
+as the uninterrupted 40-probe search. Five faulty worker replies or
+exits produced no success report. Changing permissions during a search
+blocked publication and preserved the existing file and its new mode.
+
+The private macOS installation passed 394 cases in 22 groups. The build
+reused the seed translation after comparing its entire input byte for
+byte, then rebuilt the driver with the final helper digest and source
+inventory. Substituting the frozen release helper in this installation
+gave `K0101`, exit 3 and no checkpoint. Restoring the matching helper
+replayed all 29 obligations and saved the search. Zig cross-linked the
+helper and interruption test for x86-64 and arm64 Windows. The frozen
+release is unchanged. Native Windows execution, including the owner
+and access checks, remains open.
 
 | Needed | What is open |
 | --- | --- |
 | GitHub | The workflows without `learn-legacy`, and the new or changed jobs and entries `learn-commands`, `generated-runs`, `general`, `replay`, `source-bundle-pasta`, `windows_images`, the tests of the library study scripts and the linked text step. In the last complete run (`2176adb6e`) 27 jobs failed, most of them in `package-parts`, `tool-checks` and the Linux and Windows release and service jobs. Later commits repair the causes that were found, and their runs had not finished on January 2 |
-| A Windows computer | `learn-minimize`, which has no Windows build, the learning commands without the `learn-legacy` runners, and a second look at the written instructions |
-| A Linux computer | `linked_text/test.sh` and the native Linux guest with the present seed |
+| A Windows computer | The private `learn-minimize` candidate with its installed driver (including interruption and checkpoint permissions), the learning commands without the `learn-legacy` runners, and a second look at the written instructions |
+| Frame audit review | Independently review the [Makoto host report](../formal/lean/audit/S1/FRAME-REPLAY.md#measured-checks) and its source closure before admitting it |
 | The signing key | Signed releases. The tests sign with keys that they make themselves |
-| A download | The generator check of `iroha_pasta` at revision `069c193b`. Two neighboring revisions give the recorded output |
-| Other programs | A static OpenSSL provider with its approval, the `blst` library for BLS builds, and a `kamotsu` of version 0.1 for the gate reader test |
+| Release provider | [Independent qualification of the static OpenSSL provider](unix-services.md#build-a-provider) |
 | Archived evidence that is not on this computer | Scripts that read the archived reconciliation packets, the signed image `7d46fe7a…` and the recorded S1 programs |
 
 The table in `toolchain/tools/standard.mkt` keeps an older text of

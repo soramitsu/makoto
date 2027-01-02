@@ -31,8 +31,9 @@ reject() {
 }
 mkdir "$work/reject" "$work/accepted" "$work/candidate"
 out=$work/accepted
-printf 'const AUDITED_CORE_DIGEST: &str = "%s";\n' \
-    db6860d9d492a2278cf94b849b62ee0dbff425b088c700edca29baa2206c5001 > "$work/pin"
+root=$(CDPATH='' cd "$audit/../../../.." && pwd -P)
+# Use the current production declaration, including its checked digest.
+cp "$root/toolchain/nativeproof/np_audited.mkt" "$work/pin"
 header=$audit/kernel_model/Header.lean.in
 "$KERNEL_MODEL" pinned "$f/core.json" "$work/pin" "$header" "$out"
 sed 's/db6860d9/0b6860d9/' "$work/pin" > "$work/stale"

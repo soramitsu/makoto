@@ -1,0 +1,48 @@
+; A single bucket in one generation. The initial address is
+; unconstrained while the stamp differs. Publishing replaces the
+; pair. Other transitions preserve it and retain every live row.
+(def ZdjBuckets (-> MsState MsState RwAddr BiI MsWord Prop)
+  (fn o MsState s MsState slots RwAddr pos BiI serial MsWord
+    (let next (BiS pos)
+    (Pi P (-> MsState RwAddr Prop)
+      (-> (Pi F RwAddr (-> (Not (McWordEq (F pos) serial)) (P o F)))
+          (Pi a MsState F RwAddr b MsState G RwAddr j MsWord
+            (-> (P a F) (RwGrew a b j)
+                (McWordEq (G pos) serial) (McWordEq (G next) j)
+                (P b G)))
+          (Pi a MsState F RwAddr b MsState G RwAddr
+            (-> (P a F) (Pi j MsWord (-> (McLive a j) (McLive b j)))
+                (McWordEq (F pos) (G pos)) (McWordEq (F next) (G next))
+                (P b G)))
+          (P s slots))))))
+(thm ZdjBucket
+  (Pi o MsState s MsState slots RwAddr pos BiI serial MsWord
+    (-> (ZdjBuckets o s slots pos serial)
+        (McWordEq (slots pos) serial)
+        (RwPointer s (slots (BiS pos)))))
+  (fn o MsState s MsState slots RwAddr pos BiI serial MsWord
+      history (ZdjBuckets o s slots pos serial)
+    (let next (BiS pos)
+    (let I (fn a MsState F RwAddr
+             (-> (McWordEq (F pos) serial) (RwPointer a (F next))))
+      (history I
+        (fn F RwAddr different (Not (McWordEq (F pos) serial))
+            stamp (McWordEq (F pos) serial)
+          (different stamp (RwPointer o (F next))))
+        (fn a MsState F RwAddr b MsState G RwAddr j MsWord
+            prior (I a F) grew (RwGrew a b j)
+            published (McWordEq (G pos) serial) address (McWordEq (G next) j)
+            stamp (McWordEq (G pos) serial) nz (Not (McWordEq (G next) McZero))
+          (grew (McLive b (G next))
+            (fn keep (Pi i MsWord (-> (McLive a i) (McLive b i)))
+                fresh (Not (McLive a j)) live (McLive b j)
+                only (Pi i MsWord (-> (McLive b i) (Or (McLive a i) (McWordEq j i))))
+              (McBack (G next) j address (McLive b) live))))
+        (fn a MsState F RwAddr b MsState G RwAddr
+            prior (I a F) keep (Pi j MsWord (-> (McLive a j) (McLive b j)))
+            same (McWordEq (F pos) (G pos)) head (McWordEq (F next) (G next))
+            stamp (McWordEq (G pos) serial)
+          (let old (RwTrans (F pos) (G pos) serial same stamp)
+            (head (RwPointer b)
+              (fn nz (Not (McWordEq (F next) McZero))
+                (keep (F next) (prior old nz)))))))))))

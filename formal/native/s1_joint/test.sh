@@ -20,6 +20,28 @@ reject() {
     [[ $rc == 1 && ! -s partial && -s error ]]
 }
 
+# A checked stream must give exactly the old digest field. No prefix,
+# extra byte, changed payload or wrong pin can supply a source identity.
+pin=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+printf abc >input
+sum=$("$tool" guard-stdin 3 "$pin" <input)
+[[ $sum == "$pin" ]]
+"$tool" record digest source input -- >original-source
+"$tool" record string source "$sum" -- >stream-source
+cmp original-source stream-source
+reject guard-stdin 3 "$pin" </dev/null
+printf ab | reject guard-stdin 3 "$pin"
+printf abd | reject guard-stdin 3 "$pin"
+printf 'abc\n' | reject guard-stdin 3 "$pin"
+reject guard-stdin 3 "${pin%?}e" <input
+# Supply complete payloads and their own hashes at both size limits.
+reject guard-stdin 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 </dev/null
+limit=1d05a1711752d58cd7b1a0fc3b865510186533adc6b73b84fba762884acfa52d
+printf '%04096d' 0 >boundary
+[[ $("$tool" guard-stdin 4096 "$limit" <boundary) == "$limit" ]]
+printf 0 >>boundary
+reject guard-stdin 4097 9722fa4a83e528278c7f5009da2486e7255af8756a888733a4ceaee449e0f102 <boundary
+
 mkdir -p parent/Example
 printf 'def n := 3\n' >parent/Example/A.lean
 printf 'import Example.A\r\n' >parent/Test.lean

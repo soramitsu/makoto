@@ -107,3 +107,17 @@ refuse changed --package changed/app build --release --unreviewed --locked
 grep -F '"code":"O0313"' events | grep -Fq 'base::keep#' || fail
 grep -Fq '"code":"K0305"' events || fail
 echo 'Both evaluations and the locked release refused the changed dependency.'
+
+# The interpreter test can evaluate this row from the lowered Core. The
+# public command must reject the package before returning even a safe row.
+phase=unproved
+cp -R "$here/../evaluate/meter/nested" unproved
+code=0
+"$driver" --message-format json --package unproved learn --evaluate \
+    --item calls::indirect --input 2 >events || code=$?
+[ "$code" = 1 ] || fail
+if grep -Eq '"kind":"(learn|release)"' events; then fail; fi
+grep -F '"code":"K0201"' events | grep -Fq 'calls::divide#s0.div_zero.1' || fail
+grep -Fq '"code":"K0208"' events || fail
+diff -r "$here/../evaluate/meter/nested" unproved || fail
+echo 'An unproved division blocked evaluation even on a safe input.'

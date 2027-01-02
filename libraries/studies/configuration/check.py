@@ -103,7 +103,7 @@ def main():
         export(base)
         env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", HOME=str(home),
                    ELAN_HOME=str(home / "noelan"), KAMOTSU_EVIDENCE_CACHE="off",
-                   KAMOTSU_JOBS=os.getenv("KAMOTSU_JOBS", "5"), RUST_MIN_STACK="16777216")
+                   KAMOTSU_JOBS=os.getenv("KAMOTSU_JOBS", "5"))
         if any(shutil.which(t, path=env["PATH"]) for t in ("lean", "elan")):
             raise RuntimeError("Lean or elan visible in the selected tool path")
         report = base / "coverage.json"

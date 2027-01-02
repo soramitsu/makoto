@@ -55,17 +55,13 @@ fn push(dst: &mut Vec<u8>, data: &[u8]) -> Option<()>
     if ok { Some(()) } else { None }
 }
 
-// Normalize only the selected function. The audited body contains no
-// strings or raw strings, and its sole byte literal is the separator.
-fn checksum_body(body: &[u8]) -> Option<()>
+// Both reviewed bodies contain no strings or raw strings. Ignore only
+// whitespace and comments, then check the exact length and SHA-256.
+// The longer of the two normalized bodies is the Makoto test fixture.
+fn checksum_body(body: &[u8], fixture: bool) -> Option<()>
     uses alloc
 {
-    let mut expected: Vec<u8> = vec_new();
-    push(&mut expected, b"fncrc16(tag:&str,body:&str)->u16{letmutcrc=CRC_INIT;")?;
-    push(&mut expected, b"forbyteintag.as_bytes().iter().copied().chain(Some(b':'))")?;
-    push(&mut expected, b".chain(body.as_bytes().iter().copied()){crc^=(byteasu16)<<8;")?;
-    push(&mut expected, b"for_in0..8{if(crc&0x8000)!=0{crc=(crc<<1)^CRC_POLY;}")?;
-    push(&mut expected, b"else{crc<<=1;}}}crc}")?;
+    let mut normalized = [0u8; 349];
     let mut pos = 0usize;
     let mut k = 0usize;
     while pos < body.len()
@@ -90,20 +86,29 @@ fn checksum_body(body: &[u8]) -> Option<()>
                 continue;
             }
         }
-        if k >= expected.len() || b != expected[k] {
-            return None;
-        }
+        if k >= normalized.len() { return None; }
+        normalized[k] = b;
         k += 1;
     }
-    if k != expected.len() {
-        return None;
+    if k > normalized.len() { return None; }
+    let digest = hex(&normalized[0..k]);
+    if fixture {
+        if k != 349 || !equal(&digest, b"c2b41637fa563ee7cd144e52e0c8c35afbb4cc04abdcd2ce589e4d76bf9392db") {
+            return None;
+        }
+    } else {
+        // Iroha literal checksum, independently compared with the 241
+        // bytes of the original normalized reference before its removal.
+        if k != 241 || !equal(&digest, b"03dabd935546dc15abf3407fbb633e2af5c4bed0d576cd929338789bd6ed0aff") {
+            return None;
+        }
     }
     Some(())
 }
 
 // Require exactly one complete function and one declaration of each
 // parameter. The Rust constants are top-level hexadecimal u16 literals.
-fn rust(source: &[u8]) -> bool
+fn correspondence(source: &[u8], fixture: bool) -> bool
     uses io, alloc
 {
     let mut initial = false;
@@ -127,7 +132,8 @@ fn rust(source: &[u8]) -> bool
         }
         if starts(&source[pos..n], &init) {
             if initial || init.len() > n - pos || !constant(&source[pos + init.len()..n], 0xffff) {
-                eprint_bytes(b"Rust CRC_INIT differs from the verified constant\n");
+                if !fixture { eprint_bytes(b"Rust "); }
+                eprint_bytes(b"CRC_INIT differs from the verified constant\n");
                 return false;
             }
             initial = true;
@@ -136,7 +142,8 @@ fn rust(source: &[u8]) -> bool
             if poly
                 || polynomial.len() > n - pos
                 || !constant(&source[pos + polynomial.len()..n], 0x1021) {
-                eprint_bytes(b"Rust CRC_POLY differs from the verified constant\n");
+                if !fixture { eprint_bytes(b"Rust "); }
+                eprint_bytes(b"CRC_POLY differs from the verified constant\n");
                 return false;
             }
             poly = true;
@@ -161,13 +168,18 @@ fn rust(source: &[u8]) -> bool
         eprint_bytes(b"missing checksum function or parameters\n");
         return false;
     }
-    match checksum_body(&source[begin..end]) {
+    match checksum_body(&source[begin..end], fixture) {
         None => {
-            eprint_bytes(b"Rust crc16 update differs from the verified recurrence\n");
+            if !fixture { eprint_bytes(b"Rust "); }
+            eprint_bytes(b"crc16 update differs from the verified recurrence\n");
             false
         },
         Some(_) => {
-            print_str("Rust crc16 body and parameters match.");
+            if fixture {
+                print_str("Makoto crc16 fixture and parameters match.");
+            } else {
+                print_str("Rust crc16 body and parameters match.");
+            }
             println();
             true
         },
@@ -211,7 +223,11 @@ fn main() -> u8
         },
     };
     if equal(&mode[0..n as usize], b"rust") {
-        let ok = rust(&data);
+        let ok = correspondence(&data, false);
+        return if ok { 0 } else { 1 };
+    }
+    if equal(&mode[0..n as usize], b"fixture") {
+        let ok = correspondence(&data, true);
         return if ok { 0 } else { 1 };
     }
     if equal(&mode[0..n as usize], b"definitions") {

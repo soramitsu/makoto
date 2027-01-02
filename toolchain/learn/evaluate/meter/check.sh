@@ -254,3 +254,5 @@ echo '[2,1]' > "$tmp/decision.json"
 refuse 'logic::later failed at input [1]: cannot decide logic::later#entry.precondition.1' \
     --item logic::either --as logic::later --inputs "$tmp/decision.json"
 echo 'Checked execution and specification limits, runner agreement and no partial reports.'
+
+sh "$here/contract-check.sh" "$MAKOTO_TOOLS"

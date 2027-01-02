@@ -1,0 +1,62 @@
+; A head update leaves the comparison flag at every EQUIV row intact.
+; The tag at the write target survives the update, so no EQUIV row can
+; have that address.
+(thm ZcyFrame
+  (Pi word RwAddr m RwMemory s MsState t MsState j MsWord w MsWord
+    (-> (ZcpPut m s t j w) (Not (McWordEq (m s j Rw0) (word Pk16)))
+        (Pi u MsWord (-> (McLive t u) (McWordEq (m t u Rw0) (word Pk16))
+          (And (McLive s u)
+            (And (McWordEq (m s u Rw0) (word Pk16))
+                 (McWordEq (m s u Rw6) (m t u Rw6))))))))
+  (fn word RwAddr m RwMemory s MsState t MsState j MsWord w MsWord
+      put (ZcpPut m s t j w) distinct (Not (McWordEq (m s j Rw0) (word Pk16)))
+      u MsWord live (McLive t u) equiv (McWordEq (m t u Rw0) (word Pk16))
+    (let tag (fn r RwRow (McWordEq (r Rw0) (word Pk16)))
+    (let kept (fn r RwRow (And (tag r) (McWordEq (r Rw6) (m t u Rw6))))
+      (put (And (McLive s u) (kept (m s u)))
+        (fn domain (Pi v MsWord (Iff (McLive s v) (McLive t v)))
+            others (Pi v MsWord (-> (McLive s v) (Not (McWordEq j v)) (RwSame (m t v) (m s v))))
+            write (RwSame (m t j) (ZcpSet (m s j) w))
+          (let old (mpr (McLive s u) (McLive t u) (domain u) live)
+          (let apart (fn eq (McWordEq j u)
+                (distinct (write tag (McBack j u eq (fn v MsWord (tag (m t v))) equiv))))
+            (pair (McLive s u) (kept (m s u)) old
+              (others u old apart kept
+                (pair (tag (m t u)) (McWordEq (m t u Rw6) (m t u Rw6))
+                  equiv (RwId (m t u Rw6)))))))))))))
+
+; The head column may change even on a syntax row. The type column
+; remains equal for both the updated row and all other live rows.
+(thm ZcyTypes
+  (Pi word RwAddr idx JwIndex m RwMemory flag RwFlag s MsState t MsState j MsWord w MsWord
+    (-> DzSplit (Pi v MsWord (McWordEq (word (idx v)) v))
+        (ZcpPut m s t j w) (McExtend s t)
+        (RwMemos m Rw6 Rw7 flag s) (RwMemos m Rw6 Rw7 flag t)
+        (Pi a MsWord b MsWord (-> (McPointer McTypeAt t a b) (McPointer McTypeAt s a b)))))
+  (fn word RwAddr idx JwIndex m RwMemory flag RwFlag s MsState t MsState j MsWord w MsWord
+      split DzSplit back (Pi v MsWord (McWordEq (word (idx v)) v))
+      put (ZcpPut m s t j w) extend (McExtend s t)
+      before (RwMemos m Rw6 Rw7 flag s) after (RwMemos m Rw6 Rw7 flag t)
+      a MsWord b MsWord ptr (McPointer McTypeAt t a b)
+    (let goal (McPointer McTypeAt s a b)
+    (let same (fn v MsWord (McWordEq (m t v Rw7) (m s v Rw7)))
+      (put goal
+        (fn domain (Pi v MsWord (Iff (McLive s v) (McLive t v)))
+            others (Pi v MsWord (-> (McLive s v) (Not (McWordEq j v)) (RwSame (m t v) (m s v))))
+            write (RwSame (m t j) (ZcpSet (m s j) w))
+          (ptr goal
+            (fn live (McLive t a) syntax (McSyntax (McRow t a))
+                value (McWordEq (McTypeAt t a) b) nz (Not (McWordEq b McZero))
+              (let old (mpr (McLive s a) (McLive t a) (domain a) live)
+              (let kept (ZeDecision split word idx j a back (same a)
+                    (fn eq (McWordEq j a)
+                      (eq same (write (fn r RwRow (McWordEq (m t j Rw7) (r Rw7))) (RwId (m t j Rw7)))))
+                    (fn ne (Not (McWordEq j a))
+                      (others a old ne (fn r RwRow (McWordEq (m t a Rw7) (r Rw7))) (RwId (m t a Rw7)))))
+                (after a live goal
+                  (fn ty (McWordEq (McTypeAt t a) (m t a Rw7))
+                      head (McWordEq (McHeadAt t a) (m t a Rw6))
+                      status (McFlagEq (McStateOf t a) (flag (m t a Rw0) (m t a Rw6)))
+                    (ZcvPointer m flag s a b old (McKeyKeep s t (McOld s t extend) a old McSyntax syntax)
+                      before (kept (fn x MsWord (McWordEq x b)) (ty (fn x MsWord (McWordEq x b)) value))
+                      nz)))))))))))))

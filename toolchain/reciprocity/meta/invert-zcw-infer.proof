@@ -1,0 +1,85 @@
+; Both successful returns of infer yield the same postcondition.
+; Read the entry heap once, before any child calls or reallocations.
+(def ZcwInfer (-> KSig KG MsDecode RwAddr JwIndex DzRaw RwFlag MsState MsState MsWord MsWord Prop)
+  (fn D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag
+        r MsState t MsState j MsWord y MsWord
+    (Pi P Prop (-> (Pi at JfAddr N BiI n BiI ptr PdUnary heap RwAddr
+      (let F (FbAt ptr heap)
+        (-> (JfStride at Pk11)
+            (JwRange word idx (at N BiZ))
+            (BiLt n N)
+            (McWordEq (FvAddr word at n) j)
+            (ZcrRep raw flag word at N F r)
+            (McSyntax (McRow r j))
+            (Pi G Prop (-> (-> (ZcwCache idx F j y) (MsReturn r t) G)
+                        (-> (ZcwVacant idx F j) (ZcwMiss D g read word idx raw flag r t j y) G) G)) P))) P))))
+(thm ZcwInferOk
+  (-> BiInj BiSep
+    (Pi D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag
+        r MsState t MsState j MsWord y MsWord
+      (-> DzSplit
+          (Pi v MsWord (McWordEq (word (idx v)) v))
+          (ZcwInfer D g read word idx raw flag r t j y)
+          (And (McLive r j) (And (ZctSpan D g read word idx raw flag r t) (ZcvSlot word idx raw flag t j y))))))
+  (fn inj BiInj sep BiSep D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag
+        r MsState t MsState j MsWord y MsWord
+    (fn split DzSplit
+        back (Pi v MsWord (McWordEq (word (idx v)) v))
+        run (ZcwInfer D g read word idx raw flag r t j y)
+      (let m (ZcrMemory raw idx)
+      (let slot (fn p MsState (ZcvSlot word idx raw flag p j y))
+      (let span (ZctSpan D g read word idx raw flag r)
+      (let idleSpan (fn I MsAct
+        idle (Pi a MsState (I a a))
+        join (Pi a MsState b MsState c MsState (-> (I a b) (I b c) (I a c)))
+        alloc (Pi a MsState b MsState (-> (ZcpAlloc word m flag read a b) (I a b)))
+        change (Pi r MsState v MsState
+          (-> (RwView m (RwArchive ZcnAKey) r)
+              (RwView m (RwArchive ZcnAKey) v)
+              (RwMemos m Rw6 Rw7 flag r)
+              (RwMemos m Rw6 Rw7 flag v)
+              (McExtend r v)
+              (Pi j MsWord (-> (McLive v j) (McWordEq (m v j Rw0) (word Pk16))
+                (And (McLive r j) (And (McWordEq (m r j Rw0) (word Pk16))
+                                       (McWordEq (m r j Rw6) (m v j Rw6))))))
+              (Pi a MsWord b MsWord (-> (McPointer McTypeAt v a b)
+                (Or (McPointer McTypeAt r a b) (MxComplete (MmBasis D) g read r McI a b))))
+              (Pi a MsWord b MsWord (-> (McPointer McHeadAt v a b)
+                (Or (McPointer McHeadAt r a b) (MxComplete (MmBasis D) g read r McW a b))))
+              (McDecode read v) (I r v)))
+        nested (Pi r MsState mid MsState p MsState v MsState j MsWord a MsWord b MsWord w MsWord
+          (-> (McWordEq (m r j Rw6) McZero)
+              (ZctStore word idx raw flag r mid j a b (word Pk3))
+              (McDecode read mid) (I mid p)
+              (ZctStore word idx raw flag p v j a b w)
+              (ZctClose word a b (ZcsFresh D g read p) w)
+              (McDecode read v) (I r v)))
+        (idle r))
+      (let goal (And (McLive r j) (And (ZctSpan D g read word idx raw flag r t) (ZcvSlot word idx raw flag t j y)))
+        (run goal
+          (fn at JfAddr N BiI n BiI ptr PdUnary heap RwAddr
+            (let F (FbAt ptr heap)
+            (fn stride (JfStride at Pk11)
+                range (JwRange word idx (at N BiZ))
+                lt (BiLt n N)
+                eq (McWordEq (FvAddr word at n) j)
+                rep (ZcrRep raw flag word at N F r)
+                syntax (McSyntax (McRow r j))
+                choice (Pi G Prop (-> (-> (ZcwCache idx F j y) (MsReturn r t) G)
+                                      (-> (ZcwVacant idx F j) (ZcwMiss D g read word idx raw flag r t j y) G) G))
+              (let closed (McWordEq (F (BiS (BiS (BiS (BiS (idx j)))))) McZero)
+                (choice goal
+                  (fn cached (ZcwCache idx F j y) still (MsReturn r t)
+                    (let entry (ZcwHit word idx raw flag r j y at N n ptr heap stride range lt eq rep syntax cached)
+                    (let observed (right closed (slot r) entry)
+                      (ZcvSlotOk word idx raw flag r j y observed goal
+                        (fn live (McLive r j) key (McSyntax (McRow r j))
+                            hit (McWordEq (McTypeAt r j) y) nz (Not (McWordEq y McZero))
+                          (pair (McLive r j) (And (span t) (slot t)) live
+                            (still (fn p MsState (And (span p) (slot p)))
+                              (pair (span r) (slot r) idleSpan observed))))))))
+                  (fn vacant (ZcwVacant idx F j) miss (ZcwMiss D g read word idx raw flag r t j y)
+                    (let start (ZcwStart word idx raw flag r j at N n ptr heap stride range lt eq rep vacant)
+                      (pair (McLive r j) (And (span t) (slot t))
+                        (left (McLive r j) (And closed (McWordEq (m r j Rw7) McZero)) start)
+                        (ZcwMissOk inj sep D g read word idx raw flag r t j y split back miss))))))))))))))))))

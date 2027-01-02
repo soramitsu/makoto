@@ -29,15 +29,22 @@ Lean and leanchecker. Makoto checks the inputs at each boundary.
   the source map, replay logs, controls and refusal counts.
 
 The historical profile-3 proof names its original driver as a hashed
-input. Its source is read from Git as data only. The archived kernel
+input. The reader takes the 158,389 bytes of the published generator
+directly from Git and checks its SHA-256 and the end of the stream.
+For a new corpus it hashes the Makoto generator files in order. The archived kernel
 must match the audited digest chosen by the caller. The default uses
 the checkout and `--historical-kernel` reads the fixed Git revision
 `d049ba5e` for both the digest and its Lean checker definitions. The
+kernel reader checks the 7,630-byte host and its SHA-256, then emits only
+the Makoto pin for replay and the changed-kernel control. The
 inventory of an older report lists the sources of the Rust compiler. Check
 such a report with the driver of its own revision. A
 successful archive comparison performs no Rust or Lean run.
 
 Use a Kamotsu built from this checkout for the helper tests.
+In a full clone, run `bash formal/native/s1_data/test.sh --archives` and
+`bash formal/lean/audit/NativeProof/kernel_model/test.sh --archives`
+to include the original Git objects. A missing object fails either check.
 
 ```sh
 bash formal/native/s1_data/test.sh

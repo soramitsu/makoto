@@ -1,0 +1,58 @@
+; Convert the history and interval to one path from a reachable state.
+; The same path gives the prefix, decoder and preservation of old terms.
+(thm ZddInfo
+  (Pi D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag
+      o MsState r MsState s MsState
+    (-> (ZddEnv read word idx raw flag o)
+        (ZctSpan D g read word idx raw flag o r)
+        (ZctSpan D g read word idx raw flag r s)
+        (And (McPrefix r s)
+          (And (McDecode read s)
+               (Pi x MsWord (-> (McLive r x) (MsUnchanged read x r s)))))))
+  (fn D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag
+      o MsState r MsState s MsState
+      env (ZddEnv read word idx raw flag o)
+      before (ZctSpan D g read word idx raw flag o r)
+      interval (ZctSpan D g read word idx raw flag r s)
+    (let m (ZcrMemory raw idx)
+    (let B (MmBasis D)
+    (let stable (Pi x MsWord (-> (McLive r x) (MsUnchanged read x r s)))
+    (let info (And (McDecode read s) stable)
+    (let goal (And (McPrefix r s) info)
+      (env goal
+        (fn inj BiInj sep BiSep split DzSplit back (Pi v MsWord (McWordEq (word (idx v)) v))
+            tag (McWordEq (word Pk16) ZcnEquivTag)
+            separate (Pi a MsWord b MsWord (Not (McSyntax (ZcnAKey (word Pk16) a b McZero))))
+            codes (ZcoCodes word flag) initial (McInit read o)
+            empty (Not (McWordEq (m o McZero Rw0) (word Pk16)))
+          (ZcuInitial inj sep D g read word idx raw flag o r
+            split back tag separate codes initial empty before goal
+            (fn start (MmReach D g read r) clean (ZcpClean word m r)
+              (ZcuPath inj sep D g read word idx raw flag r s
+                split back tag separate codes clean interval goal
+                (fn path (MmPath D g read r s) kept (ZcpClean word m s)
+                  (let reached (MmAfter D g read r s start path)
+                    (pair (McPrefix r s) info (MxPrefixPath B g read r s path)
+                      (MxCoherent B g read s reached info
+                        (fn decode (McDecode read s) ordered (McStable read s)
+                            cache (McAll s (MxSound B g read s))
+                          (pair (McDecode read s) stable decode
+                            (MmUnchanged D g read r s start path)))))))))))))))))))
+
+; A witnessed opening moves to the parent state if its body, argument
+; and result were all live when the opening completed.
+(thm ZddMove
+  (Pi read MsDecode q MsState s MsState body MsWord x MsWord z MsWord
+    (-> (Pi i MsWord (-> (McLive q i) (MsUnchanged read i q s)))
+        (McLive q body) (McLive q x) (McLive q z)
+        (MfGraphOpen (read q body) (read q x) (read q z))
+        (MfGraphOpen (read s body) (read s x) (read s z))))
+  (fn read MsDecode q MsState s MsState body MsWord x MsWord z MsWord
+      unchanged (Pi i MsWord (-> (McLive q i) (MsUnchanged read i q s)))
+      liveBody (McLive q body) liveX (McLive q x) liveZ (McLive q z)
+      opened (MfGraphOpen (read q body) (read q x) (read q z))
+    (let move (fn i MsWord live (McLive q i)
+          (McReverse (read s i) (read q i) (unchanged i live)))
+      (move z liveZ (MfGraphOpen (read s body) (read s x))
+        (move x liveX (fn a KT (MfGraphOpen (read s body) a (read q z)))
+          (move body liveBody (fn b KT (MfGraphOpen b (read q x) (read q z))) opened))))))

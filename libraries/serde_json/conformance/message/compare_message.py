@@ -7,13 +7,13 @@ expectation derived independently of the Makoto code:
 * texts and Unexpected words from conformance/serde_oracle.py (TEXT,
   Unexpected.display, one_of, unknown_field, unknown_variant, missing_field,
   duplicate_field, invalid_length, invalid_type, invalid_value, zmij,
-  rust_debug_str, De.position_of_index); this script first checks that each
-  of those words is in the Rust sources verbatim (error.rs, serde_core
-  de/mod.rs, serde_json de.rs);
+  rust_debug_str, De.position_of_index); the ordered messages are checked
+  against a pinned extract from serde_json 1.0.151. The separate Makoto
+  audit checks the complete original inputs, including serde_core 1.0.229.
 * Debug text of non-ASCII strings from conformance/debug/rust_debug_model.py
   (`str_debug_simple` over the Rust 1.99.1 Unicode tables);
 * `Unexpected::Char` (the oracle has no case for it): "character `c`" from
-  serde_core's Display arm, checked verbatim below;
+  serde_core's Display arm;
 * `de::Error::custom` after `fix_position`: `parse_line_col` and
   `make_error` transcribed below from error.rs 482-540 (the oracle's
   `data_error` does not apply them).
@@ -27,10 +27,11 @@ by untouched bytes (no message text contains 0xFF: they are UTF-8).
 Run: python3.12 -I conformance/message/compare_message.py --kamotsu $K
 """
 import argparse
+import hashlib
+import json
 import math
 import os
 import random
-import re
 import struct
 import subprocess
 import sys
@@ -45,8 +46,6 @@ sys.path.insert(0, str(CONFORMANCE / "debug"))
 import serde_oracle as so  # noqa: E402
 import rust_debug_model as rdm  # noqa: E402
 
-SERDE_JSON = Path("/Users/takemiyamakoto/soramitsudev/kasumi/vendor/serde_json-1.0.151/src")
-SERDE_CORE_GLOB = "index.crates.io-*/serde_core-1.0.229/src/de/mod.rs"
 U64 = 2**64 - 1
 TEXT_MAX = 4096
 OUT_MAX = 32768
@@ -57,82 +56,19 @@ KINDS = {1: 'Bool', 2: 'Unsigned', 3: 'Signed', 4: 'Float', 5: 'Str', 6: 'Unit',
          18: 'NewtypeStruct', 19: 'Enum'}
 
 
-# --- the Rust sources ----------------------------------------------------------------
-
-def rust_unescape(s):
-    return re.sub(r'\\(.)', lambda m: {'n': '\n', 't': '\t', '\\': '\\', '"': '"'}[m.group(1)], s)
-
-
-def check_sources():
-    """Each text the expectations use, found verbatim in the Rust sources."""
-    error_rs = (SERDE_JSON / "error.rs").read_text()
-    de_rs = (SERDE_JSON / "de.rs").read_text()
-    cores = sorted(Path.home().glob(".cargo/registry/src/" + SERDE_CORE_GLOB))
-    if not cores:
-        raise SystemExit("serde_core 1.0.229 de/mod.rs not found")
-    core = cores[0].read_text()
+# Extracted from the upstream error display arms before the source audit
+# moved to conformance/audit.mkt. Keep both content and declaration order.
+def check_messages():
+    data = (HERE / "error-codes.json").read_bytes()
+    if hashlib.sha256(data).hexdigest() != "a4d3832dc2cc4c4b2c999aaeab2f290f82375c776c3c513ece9535723e2405b1":
+        raise SystemExit("changed serde_json 1.0.151 error-code fixture")
+    found = json.loads(data)
     bad = []
-    # ErrorCode Display (error.rs 349-386)
-    found = dict(re.findall(r'ErrorCode::(\w+) => \{?\s*f\.write_str\("((?:[^"\\]|\\.)*)"\)', error_rs))
-    for name, text in so.TEXT.items():
-        if rust_unescape(found.get(name, '')) != text:
-            bad.append(f"error.rs ErrorCode::{name}: {found.get(name)!r} vs oracle {text!r}")
     if list(found) != so.CODES:
-        bad.append(f"error.rs ErrorCode order {list(found)} differs from the oracle's")
-    needles = [
-        (error_rs, '"{} at line {} column {}",'),
-        (error_rs, 'if self.line == 0 {\n            Display::fmt(&self.code, f)'),
-        (error_rs, '"invalid type: {}, expected {}",'),
-        (error_rs, '"invalid value: {}, expected {}",'),
-        (error_rs, 'de::Unexpected::Unit => formatter.write_str("null"),'),
-        (error_rs, '"floating point `{}`",\n                zmij::Buffer::new().format(value),'),
-        (error_rs, 'unexp => Display::fmt(&unexp, formatter),'),
-        (error_rs, 'let (line, column) = parse_line_col(&mut msg).unwrap_or((0, 0));'),
-        (error_rs, 'let start_of_suffix = match msg.rfind(" at line ") {'),
-        (error_rs, 'let start_of_line = start_of_suffix + " at line ".len();'),
-        (error_rs, 'while starts_with_digit(&msg[end_of_line..]) {'),
-        (error_rs, 'if !msg[end_of_line..].starts_with(" column ") {'),
-        (error_rs, 'let start_of_column = end_of_line + " column ".len();'),
-        (error_rs, 'if end_of_column < msg.len() {\n        return None;'),
-        (error_rs, 'let line = match usize::from_str(&msg[start_of_line..end_of_line]) {'),
-        (error_rs, 'let column = match usize::from_str(&msg[start_of_column..end_of_column]) {'),
-        (error_rs, 'msg.truncate(start_of_suffix);'),
-        (error_rs, "Some(&byte) => byte >= b'0' && byte <= b'9',"),
-        (error_rs, 'if self.err.line == 0 {\n            f(self.err.code)'),
-        (de_rs, 'Unexpected::Other("number")'),
-        (core, 'Error::custom(format_args!("invalid length {}, expected {}", len, exp))'),
-        (core, '"unknown variant `{}`, there are no variants",'),
-        (core, '"unknown variant `{}`, expected {}",'),
-        (core, '"unknown field `{}`, there are no fields",'),
-        (core, '"unknown field `{}`, expected {}",'),
-        (core, 'Error::custom(format_args!("missing field `{}`", field))'),
-        (core, 'Error::custom(format_args!("duplicate field `{}`", field))'),
-        (core, 'Bool(b) => write!(formatter, "boolean `{}`", b),'),
-        (core, 'Unsigned(i) => write!(formatter, "integer `{}`", i),'),
-        (core, 'Signed(i) => write!(formatter, "integer `{}`", i),'),
-        (core, 'Char(c) => write!(formatter, "character `{}`", c),'),
-        (core, 'Str(s) => write!(formatter, "string {:?}", s),'),
-        (core, 'Bytes(_) => formatter.write_str("byte array"),'),
-        (core, 'Option => formatter.write_str("Option value"),'),
-        (core, 'NewtypeStruct => formatter.write_str("newtype struct"),'),
-        (core, 'Seq => formatter.write_str("sequence"),'),
-        (core, 'Map => formatter.write_str("map"),'),
-        (core, 'Enum => formatter.write_str("enum"),'),
-        (core, 'UnitVariant => formatter.write_str("unit variant"),'),
-        (core, 'NewtypeVariant => formatter.write_str("newtype variant"),'),
-        (core, 'TupleVariant => formatter.write_str("tuple variant"),'),
-        (core, 'StructVariant => formatter.write_str("struct variant"),'),
-        (core, 'Other(other) => formatter.write_str(other),'),
-        (core, '1 => write!(formatter, "`{}`", self.names[0]),'),
-        (core, '2 => write!(formatter, "`{}` or `{}`", self.names[0], self.names[1]),'),
-        (core, 'tri!(formatter.write_str("one of "));'),
-        (core, 'tri!(formatter.write_str(", "));'),
-        (core, 'tri!(write!(formatter, "`{}`", alt));'),
-    ]
-    for text, needle in needles:
-        if needle not in text:
-            bad.append(f"not found verbatim: {needle!r}")
-    # the oracle's words against the Display arms above
+        bad.append("oracle ErrorCode order differs from serde_json 1.0.151")
+    if found != so.TEXT:
+        bad.append("oracle ErrorCode messages differ from serde_json 1.0.151")
+    # Compare the independent display spellings with the oracle.
     words = {'Seq': 'sequence', 'Map': 'map', 'UnitVariant': 'unit variant',
              'NewtypeVariant': 'newtype variant', 'TupleVariant': 'tuple variant',
              'StructVariant': 'struct variant', 'Bytes': 'byte array', 'Option': 'Option value',
@@ -145,7 +81,7 @@ def check_sources():
         bad.append("oracle Bool display")
     if so.Unexpected('Other', 'number').display() != 'number':
         bad.append("oracle Other display")
-    return bad, cores[0]
+    return bad
 
 
 # --- expectations ----------------------------------------------------------------------
@@ -728,9 +664,9 @@ def main():
     parser.add_argument("--random", type=int, default=2000, help="random integers, strings and lists")
     args = parser.parse_args()
 
-    bad, core_path = check_sources()
-    print(f"sources: {len(so.TEXT)} ErrorCode texts and 48 fragments checked verbatim in error.rs, de.rs "
-          f"and {core_path}: {len(bad)} problems", flush=True)
+    bad = check_messages()
+    print(f"pinned messages: {len(so.TEXT)} ErrorCode texts and Unexpected displays, "
+          f"{len(bad)} problems", flush=True)
     for b in bad:
         print("  " + b, file=sys.stderr)
     if bad:

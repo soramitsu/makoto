@@ -39,14 +39,19 @@ frame model describes this code is a review and not a theorem.
 ## Measured checks
 
 * The [controls](../NativeProof/host_call/changes.json) change one line of
-  the source. The reader refuses 84 of them and lifts 17 into a different
+  the source. The reader refuses 91 of them and lifts 17 into a different
   model. Two changes of comments and layout give the same model.
 * Each of five changed outcome conversions builds its source module and
   then fails in the downstream `RuntimeRefinement` proof.
-* The replay itself has not been rerun since the host changed from Rust to
-  Makoto. The digest in [current.sha256](frame_replay/current.sha256) is
-  that of the last report about the Rust host. A new one needs the full
-  run and a review.
+* On 2 January 2027 the Makoto host passed all five source checks. Lean
+  4.30.0 and `leanchecker` accepted all 46 modules. The report reader
+  previously expected 80 refusals. It now requires all 91. Two runs
+  produced identical logs, including all 110 named controls in order.
+* The resulting report needs independent review. Its SHA-256 is
+  `5a96a31e4ec7260c5329afa7562198dca48ae58fd2b262c6d5ca6f2d55a42c17`.
+  [current.sha256](frame_replay/current.sha256) still identifies the last
+  Rust host report. The final digest check and archive admission both
+  refused the Makoto report. This run leaves qualification open.
 
 ### Record of revision 48cecfbf
 
@@ -646,6 +651,9 @@ records and swapped receipts. The per-receipt JSON is in
 
 For a fresh run use Kamotsu built from this checkout, Lean 4.30.0 and
 `leanchecker`. Run from the repository root using a new working directory.
+Until review, expect `--work` to exit 1 after writing the report and
+printing its digest. The final error is `changed frame audit report`.
+The separate `--archive` check must refuse this unreviewed report.
 
 ```sh
 work=$(mktemp -d)
@@ -658,8 +666,25 @@ compares them again after execution. These include the modules of the
 toolchain directories in which the reader looks, the 46 proof modules, the
 reader package and its data. The report binds the five reader
 logs, proof records and mutation transcript. Each changed proof gets a
-fresh temporary directory. The current report SHA-256 is in
+fresh temporary directory. The admission check uses the reviewed digest in
 [current.sha256](frame_replay/current.sha256).
+
+The historical inputs can be checked separately on a full checkout of
+the SHA-256 repository. The reader checks the Git paths, lengths and
+concatenated bytes of 29 retired sources. It streams these 538,842 bytes
+without writing the sources to disk. The following command prints the
+digest of the complete input inventory, including Lean modules and
+Python text. It does not require the original logs.
+
+```sh
+set -o pipefail
+bash formal/lean/audit/S1/frame_replay.sh --history-inputs | shasum -a 256
+```
+
+The input SHA-256 was
+`beeaa957b7befe6b12981ffd2bb51f8d905e29dc8961b9ad2316db72baecf733`.
+Individual Git reads reproduced all 80 source digests, the normalized
+driver digest and four helper digests.
 
 To verify the original published recording, use the same archive mode.
 

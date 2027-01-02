@@ -1,0 +1,95 @@
+; The reflected LET and beta programs expose an opening followed by
+; another head call. The latter operates on the returned graph node.
+(thm ZcyArchiveLet
+  (Pi W KRel g KG x KT body KT w KT
+    (-> (MeLet W) (MrOpened W) (MhArchiveLet (W g) MfGraphOpen x body w)
+        (W g (KLet x body) w)))
+  (fn W KRel g KG x KT body KT w KT
+      zeta (MeLet W) opened (MrOpened W) run (MhArchiveLet (W g) MfGraphOpen x body w)
+    (run (W g (KLet x body) w)
+      (fn z KT opening (MfGraphOpen body x z) call (W g z w)
+        (zeta g x body w (opened g body x z w opening call))))))
+(thm ZcyArchiveBeta
+  (Pi I KRel W KRel g KG f KT x KT a KT body KT w KT
+    (-> (MeBeta I W) (MrOpened W) (I g x a)
+        (MhArchiveBeta (W g) MfGraphOpen f x a body w) (W g (KApp f x) w)))
+  (fn I KRel W KRel g KG f KT x KT a KT body KT w KT
+      beta (MeBeta I W) opened (MrOpened W) typed (I g x a)
+      run (MhArchiveBeta (W g) MfGraphOpen f x a body w)
+    (let result (W g (KApp f x) w)
+      (run result
+        (fn first (W g f (KLam a body)) rest (MfSeq (MfGraphOpen body x) (W g) w)
+          (rest result
+            (fn z KT opening (MfGraphOpen body x z) call (W g z w)
+              (beta g f a body x w first typed (opened g body x z w opening call)))))))))
+
+; At the parent state, each child is supplied by a cache hit or by a
+; completed call with a path to this state.
+(thm ZcyLet
+  (Pi D KSig g KG read MsDecode s MsState j MsWord w MsWord x MsWord body MsWord z MsWord
+    (-> (McSame (read s j) (KLet (read s x) (read s body)))
+        (MfGraphOpen (read s body) (read s x) (read s z))
+        (ZcsInput D g read s McW z w)
+        (MmOpen D g read s McW j w)))
+  (fn D KSig g KG read MsDecode s MsState j MsWord w MsWord x MsWord body MsWord z MsWord
+      node (McSame (read s j) (KLet (read s x) (read s body)))
+      opening (MfGraphOpen (read s body) (read s x) (read s z))
+      call (ZcsInput D g read s McW z w)
+      I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q) hits (McAll s (McEval g read s I W C))
+    (let term (read s)
+      (ZcyRules D I W C Q rules (W g (term j) (term w))
+        (fn beta (MeBeta I W) zeta (MeLet W) neutral (MeNeutral W) opened (MrOpened W)
+          (McReverse (term j) (KLet (term x) (term body)) node (fn u KT (W g u (term w)))
+            (ZcyArchiveLet W g (term x) (term body) (term w) zeta opened
+              (fn P Prop give (Pi v KT (-> (MfGraphOpen (term body) (term x) v) (W g v (term w)) P))
+                (give (term z) opening
+                  (ZcsSupply D g read s McW z w call I W C Q rules hits))))))))))
+(thm ZcyNeutral
+  (Pi D KSig g KG read MsDecode s MsState j MsWord w MsWord f MsWord x MsWord h MsWord
+    (-> (McSame (read s j) (KApp (read s f) (read s x)))
+        (ZcsInput D g read s McW f h)
+        (McSame (read s w) (KApp (read s h) (read s x)))
+        (MmOpen D g read s McW j w)))
+  (fn D KSig g KG read MsDecode s MsState j MsWord w MsWord f MsWord x MsWord h MsWord
+      node (McSame (read s j) (KApp (read s f) (read s x)))
+      first (ZcsInput D g read s McW f h)
+      answer (McSame (read s w) (KApp (read s h) (read s x)))
+      I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q) hits (McAll s (McEval g read s I W C))
+    (let term (read s)
+      (ZcyRules D I W C Q rules (W g (term j) (term w))
+        (fn beta (MeBeta I W) zeta (MeLet W) neutral (MeNeutral W) opened (MrOpened W)
+          (McReverse (term j) (KApp (term f) (term x)) node (fn u KT (W g u (term w)))
+            (McReverse (term w) (KApp (term h) (term x)) answer (W g (KApp (term f) (term x)))
+              (neutral g (term f) (term h) (term x)
+                (ZcsSupply D g read s McW f h first I W C Q rules hits)))))))))
+(thm ZcyBeta
+  (Pi D KSig g KG read MsDecode s MsState j MsWord w MsWord f MsWord x MsWord h MsWord
+      a MsWord body MsWord z MsWord
+    (-> (McSame (read s j) (KApp (read s f) (read s x)))
+        (ZcsInput D g read s McW f h)
+        (McSame (read s h) (KLam (read s a) (read s body)))
+        (ZcsInput D g read s McI x a)
+        (MfGraphOpen (read s body) (read s x) (read s z))
+        (ZcsInput D g read s McW z w)
+        (MmOpen D g read s McW j w)))
+  (fn D KSig g KG read MsDecode s MsState j MsWord w MsWord f MsWord x MsWord h MsWord
+      a MsWord body MsWord z MsWord
+      node (McSame (read s j) (KApp (read s f) (read s x)))
+      first (ZcsInput D g read s McW f h)
+      lam (McSame (read s h) (KLam (read s a) (read s body)))
+      typed (ZcsInput D g read s McI x a)
+      opening (MfGraphOpen (read s body) (read s x) (read s z))
+      call (ZcsInput D g read s McW z w)
+      I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q) hits (McAll s (McEval g read s I W C))
+    (let term (read s)
+      (ZcyRules D I W C Q rules (W g (term j) (term w))
+        (fn beta (MeBeta I W) zeta (MeLet W) neutral (MeNeutral W) opened (MrOpened W)
+          (McReverse (term j) (KApp (term f) (term x)) node (fn u KT (W g u (term w)))
+            (ZcyArchiveBeta I W g (term f) (term x) (term a) (term body) (term w) beta opened
+              (ZcsSupply D g read s McI x a typed I W C Q rules hits)
+              (pair (W g (term f) (KLam (term a) (term body)))
+                    (MfSeq (MfGraphOpen (term body) (term x)) (W g) (term w))
+                (lam (W g (term f)) (ZcsSupply D g read s McW f h first I W C Q rules hits))
+                (fn P Prop give (Pi v KT (-> (MfGraphOpen (term body) (term x) v) (W g v (term w)) P))
+                  (give (term z) opening
+                    (ZcsSupply D g read s McW z w call I W C Q rules hits)))))))))))

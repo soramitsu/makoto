@@ -6,20 +6,22 @@ data_init() {
     pkg=$native/s1_package
     templates=$native/s1_data/templates
     historical=d049ba5efbd9b0e7f837b645bf3caf30cdea07438f23aa91cbcb56937ea90657
-    kernel_source=$root/toolchain/nativeproof/np_audited.mkt
-    if [[ ${historical_kernel:-0} == 1 ]]; then
-        # Only the release's original, fixed Git revision can supply this
-        # alternative pin. No path from the archive selects the checker.
-        kernel_source=$job/historical-kernel.rs
-        git -C "$root" --no-replace-objects show \
-            "$historical:crates/kamotsu/src/native_proof/kernel.rs" >"$kernel_source"
-        echo "Checking the profile-3 kernel at $historical" >&2
-    fi
     build() { sh "$here/service_build.sh" "$1" "$job/build-$1"; }
     S1_DATA=${S1_DATA:-$(build s1_data)}
     S1_PACKAGE=${S1_PACKAGE:-$(build s1_package)}
     S1_CALLS=${S1_CALLS:-$(build s1_calls)}
     KERNEL_MODEL=${KERNEL_MODEL:-$(build kernel_model)}
+    kernel_source=$root/toolchain/nativeproof/np_audited.mkt
+    if [[ ${historical_kernel:-0} == 1 ]]; then
+        # Read the fixed host as data. Neither the revision nor its
+        # whole-file digest can be selected by the supplied archive.
+        kernel_source=$job/historical-pin.mkt
+        git -C "$root" --no-replace-objects cat-file blob \
+            "$historical:crates/kamotsu/src/native_proof/kernel.rs" |
+            "$KERNEL_MODEL" archive-pin 940db309c8441733487d083352e0ab19d035977698c8a0188cb98d4805b80135 \
+                >"$kernel_source" || return 1
+        echo "Checking the profile-3 kernel at $historical" >&2
+    fi
     KERNEL_CASES=${KERNEL_CASES:-$(build kernel_cases)}
     SCALAR_SOURCES=${SCALAR_SOURCES:-$(build scalar_sources)}
     RECEIPT_IDENTITY=${RECEIPT_IDENTITY:-$(build receipt_identity)}

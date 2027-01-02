@@ -1,0 +1,58 @@
+; The empty vector is totalized by zero. One iteration pushes the
+; projected padding word at the current length and advances that length.
+(def ZdlFill (-> RwAddr BiI RwAddr Prop)
+  (fn word RwAddr len BiI F RwAddr
+    (Pi P (-> BiI RwAddr Prop)
+      (-> (P BiZ (fn i BiI McZero))
+          (Pi n BiI A RwAddr B RwAddr
+            (-> (P n A) (JfPush A n (ZdlPad word) B) (P (BiS n) B)))
+          (P len F)))))
+
+; Derive the natural length and the contents together. The push frame
+; also preserves the virtual zero words beyond the current length.
+(thm ZdlFilled
+  (-> BiInj BiSep
+    (Pi word RwAddr len BiI F RwAddr
+      (-> (ZdlFill word len F)
+          (And (BiNat len) (Pi i BiI (-> (BiNat i) (McWordEq (F i) McZero)))))))
+  (fn inj BiInj sep BiSep word RwAddr len BiI F RwAddr fill (ZdlFill word len F)
+    (let clear (fn A RwAddr (Pi i BiI (-> (BiNat i) (McWordEq (A i) McZero))))
+    (let valid (fn n BiI A RwAddr (And (BiNat n) (clear A)))
+      (fill valid
+        (pair (BiNat BiZ) (clear (fn i BiI McZero))
+          (BiSelf BiZ) (fn i BiI ni (BiNat i) (RwId McZero)))
+        (fn n BiI A RwAddr B RwAddr prior (valid n A) push (JfPush A n (ZdlPad word) B)
+          (prior (valid (BiS n) B)
+            (fn nn (BiNat n) zero (clear A)
+              (push (valid (BiS n) B)
+                (fn last (McWordEq (B n) (ZdlPad word))
+                    keep (Pi i BiI (-> (BiNe i n) (McWordEq (A i) (B i))))
+                  (pair (BiNat (BiS n)) (clear B) (BiNext BiZ n nn)
+                    (fn i BiI ni (BiNat i)
+                      (BiCompare inj sep n i nn ni (McWordEq (B i) McZero)
+                        (fn same (BiEq n i)
+                          (same (fn r BiI (McWordEq (B r) McZero)) last))
+                        (fn diff (BiNe n i)
+                          (keep i (fn eq (BiEq i n) (diff (BiSym i n eq)))
+                            (fn v MsWord (McWordEq v McZero)) (zero i ni))))))))))))))))
+
+; Every initial stamp has generation witness zero, matching the seed.
+(thm ZdlBegin
+  (-> BiInj BiSep
+    (Pi word RwAddr at JfAddr len BiI F RwAddr
+      (-> (JfStride at Pk2) (McWordEq (word BiZ) McZero) (ZdlFill word len F)
+          (ZdlState word at BiZ (ZdlSeed word) F))))
+  (fn inj BiInj sep BiSep word RwAddr at JfAddr len BiI F RwAddr
+      stride (JfStride at Pk2) empty (McWordEq (word BiZ) McZero) fill (ZdlFill word len F)
+    (let seed (McWordEq (word BiZ) (ZdlSeed word))
+    (let used (ZdlUsed word at BiZ F)
+    (let zero (right (BiNat len) (Pi i BiI (-> (BiNat i) (McWordEq (F i) McZero)))
+                 (ZdlFilled inj sep word len F fill))
+      (pair (BiNat BiZ) (And seed used) (BiSelf BiZ)
+        (pair seed used empty
+          (fn k BiI nk (BiNat k)
+            (let p (at k BiZ)
+            (let np (JfNat at Pk2 k BiZ stride nk (BiSelf BiZ))
+              (fn P Prop give (Pi b BiI (-> (BiLt b (BiS BiZ)) (McWordEq (word b) (F p)) P))
+                (give BiZ (BiSelf (BiS BiZ))
+                  (RwTrans (word BiZ) McZero (F p) empty (McBack (F p) McZero (zero p np)))))))))))))))

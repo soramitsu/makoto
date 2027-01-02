@@ -1,0 +1,112 @@
+; A zero result cannot come from successful interning.
+(def ZdcPositive (-> ZdcIntern Prop)
+  (fn ins ZdcIntern (Pi r MsState z MsWord p MsState
+    (-> (ins r z p) (Not (McWordEq z McZero))))))
+
+; The first tag is read immediately after the first reduction. When
+; both operands are numbers their payloads are read after the second.
+(def ZdcCalls (-> ZczRel RwAddr RwMemory ZdcValue V ANFn BiI MsWord MsWord MsState MsState Prop)
+  (fn R ZczRel word RwAddr row RwMemory val ZdcValue K V div ANFn
+      k BiI x MsWord y MsWord r MsState p MsState
+    (Pi Q Prop
+      (-> (Pi a MsWord (-> (R r p x a) (Not (McWordEq (row p a Rw0) (word Pk9))) Q))
+          (Pi u MsState a MsWord b MsWord
+            (-> (R r u x a)
+                (McWordEq (row u a Rw0) (word Pk9))
+                (R u p y b)
+                (Or (Not (McWordEq (row p b Rw0) (word Pk9)))
+                    (And (McWordEq (row p b Rw0) (word Pk9))
+                         (ZdcStop K div k (val (row p a Rw1)) (val (row p b Rw1))))) Q))
+          Q))))
+
+; With the second result available, either its tag is nonnumeric or
+; the selected operation has reached its stopping test.
+(thm ZdcHalt
+  (Pi ins ZdcIntern z MsWord v MsState p MsState numeric Prop stop Prop
+    (-> (ZdcPositive ins) (McWordEq z McZero)
+        (ZdcTest numeric (ZdcTest stop (ZdcReturn z v p) (ins v z p)) (ZdcReturn z v p))
+        (And (MsReturn v p) (Or (Not numeric) (And numeric stop)))))
+  (fn ins ZdcIntern z MsWord v MsState p MsState numeric Prop stop Prop
+      positive (ZdcPositive ins) zero (McWordEq z McZero)
+    (let done (ZdcReturn z v p)
+    (let next (ZdcTest stop done (ins v z p))
+    (let reason (Or (Not numeric) (And numeric stop))
+    (let goal (And (MsReturn v p) reason)
+    (let finish (fn out done why reason
+          (pair (MsReturn v p) reason (right (McWordEq z McZero) (MsReturn v p) out) why))
+    (fn test (ZdcTest numeric next done)
+      (test goal
+        (fn yes (And numeric next)
+          (yes goal
+            (fn tag numeric check next
+              (check goal
+                (fn hit (And stop done)
+                  (hit goal
+                    (fn bound stop out done
+                      (finish out (inr (Not numeric) (And numeric stop) (pair numeric stop tag bound))))))
+                (fn miss (And (Not stop) (ins v z p))
+                  (positive v z p (right (Not stop) (ins v z p) miss) zero goal))))))
+        (fn no (And (Not numeric) done)
+          (no goal
+            (fn other (Not numeric) out done
+              (finish out (inl (Not numeric) (And numeric stop) other))))))))))))))
+(thm ZdcOperands
+  (Pi R ZczRel word RwAddr row RwMemory val ZdcValue K V div ANFn ins ZdcIntern
+      k BiI x MsWord y MsWord r MsState z MsWord p MsState
+    (-> (ZdcPositive ins) (McWordEq z McZero)
+        (ZdcArgs R word row val K div ins k x y r z p)
+        (ZdcCalls R word row val K div k x y r p)))
+  (fn R ZczRel word RwAddr row RwMemory val ZdcValue K V div ANFn ins ZdcIntern
+      k BiI x MsWord y MsWord r MsState z MsWord p MsState
+      positive (ZdcPositive ins) zero (McWordEq z McZero)
+      args (ZdcArgs R word row val K div ins k x y r z p)
+    (let num (fn u MsState a MsWord (McWordEq (row u a Rw0) (word Pk9)))
+    (let stop (fn v MsState a MsWord b MsWord (ZdcStop K div k (val (row v a Rw1)) (val (row v b Rw1))))
+    (let reason (fn a MsWord b MsWord v MsState
+          (Or (Not (num v b)) (And (num v b) (stop v a b))))
+    (let done (fn v MsState (ZdcReturn z v p))
+    (let test (fn a MsWord v MsState b MsWord
+          (ZdcTest (num v b) (ZdcTest (stop v a b) (done v) (ins v z p)) (done v)))
+    (let more (fn u MsState a MsWord
+          (Pi P Prop (-> (Pi v MsState b MsWord (-> (R u v y b) (test a v b) P)) P)))
+    (fn Q Prop one (Pi a MsWord (-> (R r p x a) (Not (num p a)) Q))
+        two (Pi u MsState a MsWord b MsWord
+          (-> (R r u x a) (num u a) (R u p y b) (reason a b p) Q))
+      (args Q
+        (fn u MsState a MsWord first (R r u x a) check (ZdcTest (num u a) (more u a) (done u))
+          (check Q
+            (fn yes (And (num u a) (more u a))
+              (yes Q
+                (fn tag (num u a) run (more u a)
+                  (run Q
+                    (fn v MsState b MsWord second (R u v y b) out (test a v b)
+                      (ZdcHalt ins z v p (num v b) (stop v a b) positive zero out Q
+                        (fn stay (MsReturn v p) why (reason a b v)
+                          (two u a b first tag
+                            (stay (fn l MsState (R u l y b)) second)
+                            (stay (reason a b) why)))))))))
+            (fn no (And (Not (num u a)) (done u))
+              (no Q
+                (fn other (Not (num u a)) out (done u)
+                  (let stay (right (McWordEq z McZero) (MsReturn u p) out)
+                    (one a (stay (fn l MsState (R r l x a)) first)
+                      (stay (fn l MsState (Not (num l a))) other))))))))))))))))))
+(thm ZdcCallsProbe
+  (Pi R ZczRel word RwAddr row RwMemory val ZdcValue K V div ANFn
+      k BiI x MsWord y MsWord r MsState p MsState
+    (-> (ZdcCalls R word row val K div k x y r p) (ZdbProbe R r p)))
+  (fn R ZczRel word RwAddr row RwMemory val ZdcValue K V div ANFn
+      k BiI x MsWord y MsWord r MsState p MsState
+      calls (ZdcCalls R word row val K div k x y r p)
+      Q Prop one (Pi i MsWord a MsWord (-> (R r p i a) Q))
+      two (Pi u MsState i MsWord a MsWord j MsWord b MsWord
+        (-> (R r u i a) (R u p j b) Q))
+    (calls Q
+      (fn a MsWord first (R r p x a) other (Not (McWordEq (row p a Rw0) (word Pk9)))
+        (one x a first))
+      (fn u MsState a MsWord b MsWord first (R r u x a)
+          tag (McWordEq (row u a Rw0) (word Pk9)) second (R u p y b)
+          reason (Or (Not (McWordEq (row p b Rw0) (word Pk9)))
+                     (And (McWordEq (row p b Rw0) (word Pk9))
+                          (ZdcStop K div k (val (row p a Rw1)) (val (row p b Rw1)))))
+        (two u x a y b first second)))))

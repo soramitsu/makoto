@@ -18,6 +18,11 @@ cat small-check archive-check > guards.def
 ./reflect status < "$src/../terms.mkt" > archive-status.def
 ./reflect compare < "$src/../terms.mkt" > archive-compare.def
 ./reflect call < "$src/../terms.mkt" > archive-call.def
+./reflect infer < "$src/../terms.mkt" > archive-infer.def
+./reflect hcache < "$src/../terms.mkt" > archive-hcache.def
+./reflect fall < "$src/../terms.mkt" > archive-fall.def
+./reflect beta < "$src/../terms.mkt" > archive-beta.def
+./reflect early < "$src/../terms.mkt" > archive-early.def
 ./reflect names < "$src/../kernel.mkt" > names.def
 ./reflect head < "$src/../kernel.mkt" > head.def
 ./reflect head < "$src/../terms.mkt" >> head.def
@@ -28,10 +33,13 @@ for part in guards flags names; do cmp "$part.def" "$src/$part.proof"; done
 ./recursor < "$src/../kernel.mkt" > recursor.def
 ./recursor calls < "$src/../kernel.mkt" > invert-zbm-rec.def
 ./evaluate < "$src/../terms.mkt" > evaluate.def
+./evaluate calls < "$src/../terms.mkt" > archive-ops.def
 ./jointread < "$src/../joint.mkt" > joint.def
 ./reductions < "$src/../kernel.mkt" > reductions.def
 ./rows < "$src/../kernel.mkt" > rows.def
 ./rows < "$src/../terms.mkt" >> rows.def
+./rows publish < "$src/../terms.mkt" > archive-publish.def
+./generation < "$src/../terms.mkt" > archive-generation.def
 ./frameread < "$src/../kernel.mkt" > framing.def
 ./frameread < "$src/../joint.mkt" >> framing.def
 ./lexread < "$src/../kernel.mkt" > lexing.def
@@ -684,7 +692,180 @@ for part in invert-zct-source invert-zct-equal invert-zct-sound \
     invert-zcu-path invert-zcu-effects invert-zcu-return invert-zcu-equal \
     invert-zcu-initial invert-zcu-check invert-zcu-step invert-zcu-accept \
     invert-zcu-join invert-zcu-table invert-zcu-body invert-zcu-sound \
-    invert-zcu-action invert-zcu-walk invert-zcu-standalone invert-zcu-joint; do
+    invert-zcu-action invert-zcu-walk invert-zcu-standalone invert-zcu-joint \
+    invert-zcv-pointer invert-zcv-cached invert-zcv-read invert-zcv-slot \
+    invert-zcv-infer invert-zcv-join invert-zcv-run invert-zcv-body \
+    invert-zcv-action invert-zcv-walk invert-zcv-standalone invert-zcv-joint; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+printf '; begin archive-infer\n' >> derivations
+cat archive-infer.def >> derivations
+printf '; end archive-infer\n' >> derivations
+for part in invert-zcw-rules invert-zcw-put invert-zcw-types invert-zcw-heads \
+    invert-zcw-finite invert-zcw-seven invert-zcw-keep invert-zcw-write \
+    invert-zcw-store invert-zcw-move invert-zcw-raw invert-zcw-publish \
+    invert-zcw-atom invert-zcw-app invert-zcw-let invert-zcw-binders \
+    invert-zcw-fresh invert-zcw-child invert-zcw-hit invert-zcw-exit \
+    invert-zcw-miss invert-zcw-infer invert-zcw-call invert-zcw-action \
+    invert-zcw-walk invert-zcw-standalone invert-zcw-joint \
+    invert-zcx-infer invert-zcx-input invert-zcx-head invert-zcx-checked \
+    invert-zcx-sequence invert-zcx-origin invert-zcx-entry invert-zcx-application \
+    invert-zcx-sound invert-zcx-result; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+printf '; begin archive-hcache\n' >> derivations
+cat archive-hcache.def >> derivations
+printf '; end archive-hcache\n' >> derivations
+for part in invert-zcy-frame invert-zcy-pointer invert-zcy-move invert-zcy-publish \
+    invert-zcy-rules invert-zcy-branches invert-zcy-fresh invert-zcy-hit \
+    invert-zcy-exit invert-zcy-fast invert-zcy-cached invert-zcy-carry \
+    invert-zcy-bridge invert-zcy-finish invert-zcy-miss invert-zcy-run \
+    invert-zcy-head invert-zcy-application invert-zcy-result invert-zcy-sound \
+    invert-zcy-action invert-zcy-walk invert-zcy-standalone invert-zcy-joint \
+    invert-zcz-proved invert-zcz-let invert-zcz-beta invert-zcz-arms \
+    invert-zcz-miss invert-zcz-node invert-zcz-tree invert-zcz-map \
+    invert-zcz-relay invert-zcz-replace invert-zcz-roll invert-zcz-self \
+    invert-zcz-product invert-zcz-remember invert-zcz-enter invert-zcz-cold \
+    invert-zcz-repeat invert-zcz-application invert-zcz-result invert-zcz-action \
+    invert-zcz-walk invert-zcz-standalone invert-zcz-joint; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+printf '; begin archive-fall\n' >> derivations
+cat archive-fall.def >> derivations
+printf '; end archive-fall\n' >> derivations
+for part in invert-zda-skip invert-zda-open invert-zda-choose invert-zda-vacant \
+    invert-zda-once invert-zda-repeat invert-zda-sound \
+    invert-zdb-probe invert-zdb-extend invert-zdb-commit invert-zdb-tree \
+    invert-zdb-roll invert-zdb-relay invert-zdb-resume invert-zdb-store \
+    invert-zdb-step invert-zdb-induct invert-zdb-sound; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+printf '; begin archive-ops\n' >> derivations
+cat archive-ops.def >> derivations
+printf '; end archive-ops\n' >> derivations
+for part in invert-zdc-test invert-zdc-scan invert-zdc-stop invert-zdc-args \
+    invert-zdc-insert invert-zdc-zero invert-zdc-order invert-zdc-direct \
+    invert-zdc-merge invert-zdc-store invert-zdc-sound; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+printf '; begin archive-beta\n' >> derivations
+cat archive-beta.def >> derivations
+printf '; end archive-beta\n' >> derivations
+for part in invert-zdd-read invert-zdd-view invert-zdd-arms invert-zdd-env \
+    invert-zdd-incoming invert-zdd-last invert-zdd-info invert-zdd-finish \
+    invert-zdd-path invert-zdd-layout invert-zdd-found invert-zdd-fresh \
+    invert-zdd-intern invert-zdd-store invert-zdd-sound; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+printf '; begin archive-early\n' >> derivations
+cat archive-early.def >> derivations
+printf '; end archive-early\n' >> derivations
+for part in invert-zde-read invert-zde-run invert-zde-quote invert-zde-inputs \
+    invert-zde-opening invert-zde-lift invert-zde-sound; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+for part in invert-zdf-neutral invert-zdf-domain invert-zdf-argument invert-zdf-head \
+    invert-zdf-exit invert-zdf-case invert-zdf-path invert-zdf-store \
+    invert-zdf-sound invert-zdf-early; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+for part in invert-zdg-basis invert-zdg-carry invert-zdg-publish invert-zdg-read \
+    invert-zdg-span invert-zdg-history invert-zdg-slot invert-zdg-keep \
+    invert-zdg-written invert-zdg-store invert-zdg-cached invert-zdg-sound \
+    invert-zdg-early; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+for part in invert-zdh-infer invert-zdh-match invert-zdh-pointer invert-zdh-machine \
+    invert-zdh-checkrun invert-zdh-run invert-zdh-guard invert-zdh-decide \
+    invert-zdh-cached invert-zdh-prior invert-zdh-live invert-zdh-reuse \
+    invert-zdh-interval invert-zdh-link invert-zdh-early; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+for part in invert-zdi-read invert-zdi-infer invert-zdi-expected invert-zdi-equal \
+    invert-zdi-call invert-zdi-image invert-zdi-action invert-zdi-walk \
+    invert-zdi-standalone invert-zdi-joint; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+for part in invert-zdj-key invert-zdj-status invert-zdj-find invert-zdj-links \
+    invert-zdj-blank invert-zdj-retain invert-zdj-guard invert-zdj-live \
+    invert-zdj-bucket invert-zdj-lookup invert-zdj-pair invert-zdj-sound; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+echo '; begin archive-publish' >> derivations
+cat archive-publish.def >> derivations
+echo '; end archive-publish' >> derivations
+for part in invert-zdk-source invert-zdk-slots invert-zdk-bucket invert-zdk-update \
+    invert-zdk-history invert-zdk-grow invert-zdk-keep invert-zdk-start \
+    invert-zdk-link invert-zdk-touch invert-zdk-intern invert-zdk-next \
+    invert-zdk-trace invert-zdk-sound; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+echo '; begin archive-generation' >> derivations
+cat archive-generation.def >> derivations
+echo '; end archive-generation' >> derivations
+for part in invert-zdl-source invert-zdl-later invert-zdl-step invert-zdl-pass \
+    invert-zdl-cold invert-zdl-begin invert-zdl-next invert-zdl-epoch \
+    invert-zdl-fresh invert-zdl-sound; do
+    cat "$src/$part.proof" >> derivations
+    printf '\n' >> derivations
+    grep -q '^(check ' "$src/$part.goal"
+    cat "$src/$part.goal" >> claims
+    printf '\n' >> claims
+done
+for part in invert-zdm-keep invert-zdm-frame invert-zdm-reset invert-zdm-touch \
+    invert-zdm-append invert-zdm-trace invert-zdm-sound; do
     cat "$src/$part.proof" >> derivations
     printf '\n' >> derivations
     grep -q '^(check ' "$src/$part.goal"
@@ -16765,6 +16946,7 @@ change_row kernel 's/second(\&a,p) == y/second(\&a,p) == x/' RwSmallKey
 change_row kernel 's/vec_push(\&mut a.data,link);/vec_push(\&mut a.data,0);/' RwCompactStore
 change_row terms 's/ \&\& t.z == z//' RwArchiveKey
 change_row terms 's/w.data\[i+6\] = 0;/w.data[i+6] = 3;/' RwArchiveStore
+change_row terms 's/w.data\[i+8\] = chain;/w.data[i+8] = 0;/' RwArchiveStore
 # Use both real sources for each combined projection. The lexical
 # actions are checked for agreement above and replaced as one unit.
 change_reader() {
@@ -19548,4 +19730,6343 @@ change_conclusion ZcuJoint '/^(check ZcuJoint$/,/^(/s/PjLocated s (BiS r) len/Pj
 change_conclusion ZcuJoint '/^(check ZcuJoint$/,/^(/s/PjLocated s (BiS r) len/PjLocated s (BiS l) len/'
 change_conclusion ZcuJoint '/^(check ZcuJoint$/,/^(/s/PeGrammar key word N sorts table arity levels/PeGrammar key word N sorts table arity sorts/'
 change_conclusion ZcuJoint '/^(check ZcuJoint$/,/^(/s/MaResult h (MaBase h prim rows blocks) T/MaResult h (MaBase h prim rows blocks) prim/'
+# The archive returns the type observed at offset seven.
+mutate synthslot-path-pointer-row '/^(thm ZcvPointer$/,/^(/s/view x live P/view y live P/' ZcvPointer
+mutate synthslot-path-pointer-syntax '/^(thm ZcvPointer$/,/^(/s/done live syntax/done live live/' ZcvPointer
+mutate synthslot-path-pointer-offset '/^(thm ZcvPointer$/,/^(/s/(m s x Rw7) y ty value/(m s x Rw6) y ty value/' ZcvPointer
+mutate synthslot-path-pointer-field '/^(thm ZcvPointer$/,/^(/s/(RwTrans (McTypeAt s x)/(RwTrans (McHeadAt s x)/' ZcvPointer
+mutate synthslot-path-pointer-read '/^(thm ZcvPointer$/,/^(/s/y ty value/y head value/' ZcvPointer
+mutate synthslot-path-pointer-value '/^(thm ZcvPointer$/,/^(/s/y ty value/x ty value/' ZcvPointer
+mutate synthslot-path-pointer-guard '/^(thm ZcvPointer$/,/^(/s/ty value) nz/ty value)/' ZcvPointer
+change_conclusion ZcvPointer '/^(check ZcvPointer$/,/^(/s/(McLive s x)/(McLive s y)/'
+change_conclusion ZcvPointer '/^(check ZcvPointer$/,/^(/s/(McSyntax (McRow s x))/(McSyntax (McRow s y))/'
+change_conclusion ZcvPointer '/^(check ZcvPointer$/,/^(/s/RwMemos m Rw6 Rw7/RwMemos m Rw7 Rw6/'
+change_conclusion ZcvPointer '/^(check ZcvPointer$/,/^(/s/(m s x Rw7) y/(m s x Rw6) y/'
+change_conclusion ZcvPointer '/^(check ZcvPointer$/,/^(/s/(Not (McWordEq y McZero))/(McWordEq y McZero)/'
+change_conclusion ZcvPointer '/^(check ZcvPointer$/,/^(/s/McPointer McTypeAt s x y/McPointer McHeadAt s x y/'
+mutate synthslot-path-cached-handle '/^(thm ZcvCached$/,/^(/s/FhCached D g read s x y/FhCached D g read s y x/' ZcvCached
+mutate synthslot-path-cached-result '/^(thm ZcvCached$/,/^(/s/FhCached D g read s x y/FhCached D g read s x x/' ZcvCached
+mutate synthslot-path-cached-pointer '/^(thm ZcvCached$/,/^(/s/ptr (McPointer McTypeAt/ptr (McPointer McHeadAt/' ZcvCached
+mutate synthslot-path-cached-hit '/^(thm ZcvCached$/,/^(/s/start ptr (And/start start (And/' ZcvCached
+mutate synthslot-path-cached-liveness '/^(thm ZcvCached$/,/^(/s/result live proof/result input proof/' ZcvCached
+mutate synthslot-path-cached-evidence '/^(thm ZcvCached$/,/^(/s/result live proof/result live unchanged/' ZcvCached
+mutate synthslot-path-cached-class '/^(thm ZcvCached$/,/^(/s/result (MxOpen (MmBasis D) g read s McI/result (MxOpen (MmBasis D) g read s McW/' ZcvCached
+mutate synthslot-path-cached-target '/^(thm ZcvCached$/,/^(/s/result (MxOpen (MmBasis D) g read s McI x y)/result (MxOpen (MmBasis D) g read s McI y x)/' ZcvCached
+change_conclusion ZcvCached '/^(check ZcvCached$/,/^(/s/McPointer McTypeAt/McPointer McHeadAt/'
+change_conclusion ZcvCached '/^(check ZcvCached$/,/^(/s/McLive s y/McLive s x/'
+change_conclusion ZcvCached '/^(check ZcvCached$/,/^(/s/read s McI x y/read s McW x y/'
+change_conclusion ZcvCached '/^(check ZcvCached$/,/^(/s/read s McI x y/read s McI y x/'
+mutate synthslot-path-read-base '/^(thm ZcvRead$/,/^(/s/let base (at n BiZ)/let base (at N BiZ)/' ZcvRead
+mutate synthslot-path-read-length '/^(thm ZcvRead$/,/^(/s/let len (at N BiZ)/let len (at n BiZ)/' ZcvRead
+mutate synthslot-path-read-slot '/^(thm ZcvRead$/,/^(/s/let pos (BiS six)/let pos six/' ZcvRead
+mutate synthslot-path-read-row '/^(thm ZcvRead$/,/^(/s/ZcqRead m s word idx at N F n j/ZcqRead m s word idx at N F N j/' ZcvRead
+mutate synthslot-path-read-position '/^(thm ZcvRead$/,/^(/s/ZcqPosition word idx at N n j/ZcqPosition word idx at N N j/' ZcvRead
+mutate synthslot-path-read-prior '/^(thm ZcvRead$/,/^(/s/PdNext BiS base Pk6 six prior/PdNext BiS base Pk7 six prior/' ZcvRead
+mutate synthslot-path-read-addend '/^(thm ZcvRead$/,/^(/s/PdNext BiS base Pk6 six prior/PdNext BiS base Pk6 pos prior/' ZcvRead
+mutate synthslot-path-read-column '/^(thm ZcvRead$/,/^(/s/FaColumn at n base Pk7 pos/FaColumn at n base Pk6 pos/' ZcvRead
+mutate synthslot-path-read-offset '/^(thm ZcvRead$/,/^(/s/BiSym pos (at n Pk7) column read/BiSym pos (at n Pk6) column read/' ZcvRead
+mutate synthslot-path-read-width '/^(thm ZcvRead$/,/^(/s/JfEarlier at Pk11 n Pk7 N BiZ/JfEarlier at Pk10 n Pk7 N BiZ/' ZcvRead
+mutate synthslot-path-read-end '/^(thm ZcvRead$/,/^(/s/JfEarlier at Pk11 n Pk7 N BiZ/JfEarlier at Pk11 n Pk7 n BiZ/' ZcvRead
+mutate synthslot-path-read-project '/^(thm ZcvRead$/,/^(/s/McWordEq (r Rw7) (m s j Rw7)/McWordEq (r Rw6) (m s j Rw7)/' ZcvRead
+mutate synthslot-path-read-packed '/^(thm ZcvRead$/,/^(/s/ZcqPack (FvSlice at F n)/ZcqPack (FvSlice at F N)/' ZcvRead
+mutate synthslot-path-read-status '/^(thm ZcvRead$/,/^(/s/let head (McWordEq (F six) (m s j Rw6))/let head (McWordEq (F six) (m s j Rw7))/' ZcvRead
+mutate synthslot-path-read-type '/^(thm ZcvRead$/,/^(/s/McWordEq (F (at n Pk7)) (m s j Rw7)/McWordEq (F (at n Pk6)) (m s j Rw7)/' ZcvRead
+change_conclusion ZcvRead '/^(check ZcvRead$/,/^(/s/(BiLt n N)/(BiLt n (BiS N))/'
+change_conclusion ZcvRead '/^(check ZcvRead$/,/^(/s/FvAddr word at n/FvAddr word at N/'
+change_conclusion ZcvRead '/^(check ZcvRead$/,/^(/s/McLive s j/McLive s (word n)/'
+change_conclusion ZcvRead '/^(check ZcvRead$/,/^(/s/BiLt (BiS (FsSix (idx j)))/BiLt (BiS (BiS (FsSix (idx j))))/'
+change_conclusion ZcvRead '/^(check ZcvRead$/,/^(/s/(F (BiS (FsSix (idx j))))/(F (FsSix (idx j)))/'
+change_conclusion ZcvRead '/^(check ZcvRead$/,/^(/s/(m s j Rw7)/(m s j Rw6)/'
+change_conclusion ZcvRead '/^(check ZcvRead$/,/^(/s/(m s j Rw7)/(m s (word n) Rw7)/'
+mutate synthslot-model-slot-base '/^(def ZcvSlot /,/^(/s/(FbAt ptr heap)/heap/' ZcvSlotOk
+mutate synthslot-model-slot-offset '/^(def ZcvSlot /,/^(/s/(BiS (FsSix (idx x)))/(FsSix (idx x))/' ZcvSlotOk
+mutate synthslot-model-slot-owner '/^(def ZcvSlot /,/^(/s/(idx x)/(idx y)/' ZcvSlotOk
+mutate synthslot-model-slot-stride '/^(def ZcvSlot /,/^(/s/JfStride at Pk11/JfStride at Pk10/' ZcvSlotOk
+mutate synthslot-model-slot-range '/^(def ZcvSlot /,/^(/s/JwRange word idx (at N BiZ)/JwRange word idx (at n BiZ)/' ZcvSlotOk
+mutate synthslot-model-slot-bounds '/^(def ZcvSlot /,/^(/s/BiLt n N/BiLt N n/' ZcvSlotOk
+mutate synthslot-model-slot-address '/^(def ZcvSlot /,/^(/s/(FvAddr word at n) x/(FvAddr word at n) y/' ZcvSlotOk
+mutate synthslot-model-slot-image '/^(def ZcvSlot /,/^(/s/ZcrRep raw flag word at N F s/ZcrRep raw flag word at N heap s/' ZcvSlotOk
+mutate synthslot-model-slot-syntax '/^(def ZcvSlot /,/^(/s/(McSyntax (McRow s x))/(McSyntax (McRow s y))/' ZcvSlotOk
+mutate synthslot-model-slot-type '/^(def ZcvSlot /,/^(/s/(F pos) y/(F pos) x/' ZcvSlotOk
+mutate synthslot-model-slot-empty '/^(def ZcvSlot /,/^(/s/(Not (McWordEq (F pos) McZero))/(McWordEq (F pos) McZero)/' ZcvSlotOk
+mutate synthslot-model-slot-guard '/^(def ZcvSlot /,/^(/s/(F pos) McZero/(F (idx x)) McZero/' ZcvSlotOk
+mutate synthslot-path-slot-image '/^(thm ZcvSlotOk$/,/^(/s/ZcrImage raw flag word idx at N F/ZcrImage raw flag word idx at N heap/' ZcvSlotOk
+mutate synthslot-path-slot-slot '/^(thm ZcvSlotOk$/,/^(/s/RwMemos m Rw6 Rw7 flag/RwMemos m Rw7 Rw6 flag/' ZcvSlotOk
+mutate synthslot-path-slot-owner '/^(thm ZcvSlotOk$/,/^(/s/N F n x stride range/N F n y stride range/' ZcvSlotOk
+mutate synthslot-path-slot-row '/^(thm ZcvSlotOk$/,/^(/s/image) inside row/image) inside/' ZcvSlotOk
+mutate synthslot-path-slot-column '/^(thm ZcvSlotOk$/,/^(/s/let entry (McWordEq (F pos) (m s x Rw7))/let entry (McWordEq (F pos) (m s x Rw6))/' ZcvSlotOk
+mutate synthslot-path-slot-bound '/^(thm ZcvSlotOk$/,/^(/s/let rawWord (right bound entry/let rawWord (left bound entry/' ZcvSlotOk
+mutate synthslot-path-slot-live '/^(thm ZcvSlotOk$/,/^(/s/ZcvPointer m flag s x y (left/ZcvPointer m flag s x y (right/' ZcvSlotOk
+mutate synthslot-path-slot-memos '/^(thm ZcvSlotOk$/,/^(/s/syntax (right keys memos/syntax (left keys memos/' ZcvSlotOk
+mutate synthslot-path-slot-transfer '/^(thm ZcvSlotOk$/,/^(/s/rawWord (fn z MsWord (McWordEq z y))/rawWord (fn z MsWord (McWordEq z x))/' ZcvSlotOk
+mutate synthslot-path-slot-nonzero '/^(thm ZcvSlotOk$/,/^(/s/value (fn z MsWord (Not (McWordEq z McZero)))/rawWord (fn z MsWord (Not (McWordEq z McZero)))/' ZcvSlotOk
+change_conclusion ZcvSlotOk '/^(check ZcvSlotOk$/,/^(/s/ZcvSlot word idx raw flag s x y/ZcvSlot word idx raw flag s y x/'
+change_conclusion ZcvSlotOk '/^(check ZcvSlotOk$/,/^(/s/McPointer McTypeAt s x y/McPointer McHeadAt s x y/'
+change_conclusion ZcvSlotOk '/^(check ZcvSlotOk$/,/^(/s/McPointer McTypeAt s x y/McPointer McTypeAt s x x/'
+change_conclusion ZcvSlotOk '/^(check ZcvSlotOk$/,/^(/s/McPointer McTypeAt s x y/McPointer McTypeAt s y x/'
+mutate synthslot-path-infer-start '/^(thm ZcvInfer$/,/^(/s/start (MmReach D g read s)/start (MmReach D g read p)/' ZcvInfer
+mutate synthslot-path-infer-initial '/^(thm ZcvInfer$/,/^(/s/clean (ZcpClean word (ZcrMemory raw idx) s)/clean (ZcpClean word (ZcrMemory raw idx) p)/' ZcvInfer
+mutate synthslot-path-infer-live '/^(thm ZcvInfer$/,/^(/s/live (McLive s x)/live (McLive p x)/' ZcvInfer
+mutate synthslot-path-infer-interval '/^(thm ZcvInfer$/,/^(/s/ZcuPath inj sep D g read word idx raw flag s p/ZcuPath inj sep D g read word idx raw flag p s/' ZcvInfer
+mutate synthslot-path-infer-codes '/^(thm ZcvInfer$/,/^(/s/separate codes clean interval/separate tag clean interval/' ZcvInfer
+mutate synthslot-path-infer-later '/^(thm ZcvInfer$/,/^(/s/MmAfter D g read s p start path/MmAfter D g read s s start path/' ZcvInfer
+mutate synthslot-path-infer-slot '/^(thm ZcvInfer$/,/^(/s/ZcvSlotOk word idx raw flag p x y slot/ZcvSlotOk word idx raw flag s x y slot/' ZcvInfer
+mutate synthslot-path-infer-pointer '/^(thm ZcvInfer$/,/^(/s/ZcvSlotOk word idx raw flag p x y slot/ZcvSlotOk word idx raw flag p y x slot/' ZcvInfer
+mutate synthslot-path-infer-cached '/^(thm ZcvInfer$/,/^(/s/ZcvCached D g read p x y/ZcvCached D g read s x y/' ZcvInfer
+mutate synthslot-path-infer-result '/^(thm ZcvInfer$/,/^(/s/ZcvCached D g read p x y/ZcvCached D g read p x x/' ZcvInfer
+mutate synthslot-path-infer-exit '/^(thm ZcvInfer$/,/^(/s/later ptr P/start ptr P/' ZcvInfer
+mutate synthslot-path-infer-return '/^(thm ZcvInfer$/,/^(/s/give live path/give live interval/' ZcvInfer
+change_conclusion ZcvInfer '/^(check ZcvInfer$/,/^(/s/(MmInfer D g read x s y p)/(MmInfer D g read y s x p)/'
+change_conclusion ZcvInfer '/^(check ZcvInfer$/,/^(/s/(MmInfer D g read x s y p)/(MmInfer D g read x p y s)/'
+change_conclusion ZcvInfer '/^(check ZcvInfer$/,/^(/s/(MmInfer D g read x s y p)/(MmInfer D g read x s y s)/'
+change_conclusion ZcvInfer '/^(check ZcvInfer$/,/^(/s/(McLive s x)/(McLive p x)/'
+change_conclusion ZcvInfer '/^(check ZcvInfer$/,/^(/s/(ZcvSlot word idx raw flag p x y)/(ZcvSlot word idx raw flag s x y)/'
+mutate synthslot-path-join-source '/^(thm ZcvJoin$/,/^(/s/join s u t/join u u t/' ZcvJoin
+mutate synthslot-path-join-middle '/^(thm ZcvJoin$/,/^(/s/join s u t/join s s t/' ZcvJoin
+mutate synthslot-path-join-target '/^(thm ZcvJoin$/,/^(/s/join s u t/join s u u/' ZcvJoin
+mutate synthslot-path-join-left '/^(thm ZcvJoin$/,/^(/s/first I idle join/second I idle join/' ZcvJoin
+mutate synthslot-path-join-right '/^(thm ZcvJoin$/,/^(/s/second I idle join/first I idle join/' ZcvJoin
+mutate synthslot-path-join-alloc '/^(thm ZcvJoin$/,/^(/s/first I idle join alloc change nested/first I idle join change alloc nested/' ZcvJoin
+mutate synthslot-path-join-child '/^(thm ZcvJoin$/,/^(/s/second I idle join alloc change nested/second I idle join alloc change/' ZcvJoin
+change_conclusion ZcvJoin '/^(check ZcvJoin$/,/^(/s/raw flag s u/raw flag u s/'
+change_conclusion ZcvJoin '/^(check ZcvJoin$/,/^(/s/raw flag u t/raw flag s t/'
+change_conclusion ZcvJoin '/^(check ZcvJoin$/,/^(/s/raw flag s t/raw flag t s/'
+mutate synthslot-model-evidence-term '/^(def ZcvEvidence /,/^(/s/McLive s x/McLive p x/' ZcvRun
+mutate synthslot-model-evidence-expected '/^(def ZcvEvidence /,/^(/s/McLive s a/McLive p a/' ZcvRun
+mutate synthslot-model-evidence-synthesis '/^(def ZcvEvidence /,/^(/s/ZctSpan D g read word idx raw flag s p/ZctSpan D g read word idx raw flag s t/' ZcvRun
+mutate synthslot-model-evidence-slot-before '/^(def ZcvEvidence /,/^(/s/ZcvSlot word idx raw flag p x y/ZcvSlot word idx raw flag s x y/' ZcvRun
+mutate synthslot-model-evidence-slot-after '/^(def ZcvEvidence /,/^(/s/ZcvSlot word idx raw flag p x y/ZcvSlot word idx raw flag t x y/' ZcvRun
+mutate synthslot-model-evidence-slot-type '/^(def ZcvEvidence /,/^(/s/ZcvSlot word idx raw flag p x y/ZcvSlot word idx raw flag p x a/' ZcvRun
+mutate synthslot-model-evidence-slot-absent '/^(def ZcvEvidence /,/^(/s/(ZcvSlot word idx raw flag p x y)//' ZcvRun
+mutate synthslot-model-evidence-comparison-entry '/^(def ZcvEvidence /,/^(/s/ZctRun D g read word idx raw flag p t y a/ZctRun D g read word idx raw flag s t y a/' ZcvRun
+mutate synthslot-model-evidence-comparison-order '/^(def ZcvEvidence /,/^(/s/flag p t y a/flag p t a y/' ZcvRun
+mutate synthslot-model-evidence-comparison-result '/^(def ZcvEvidence /,/^(/s/flag p t y a/flag p t x a/' ZcvRun
+mutate synthslot-model-evidence-comparison-absent '/^(def ZcvEvidence /,/^(/s/(ZctRun D g read word idx raw flag p t y a) P/P/' ZcvRun
+mutate synthslot-path-run-origin '/^(thm ZcvRun$/,/^(/s/ZcuInitial inj sep D g read word idx raw flag o s/ZcuInitial inj sep D g read word idx raw flag o t/' ZcvRun
+mutate synthslot-path-run-empty '/^(thm ZcvRun$/,/^(/s/empty (Not (McWordEq (m o McZero Rw0)/empty (Not (McWordEq (m s McZero Rw0)/' ZcvRun
+mutate synthslot-path-run-before '/^(thm ZcvRun$/,/^(/s/begin o initial empty before/begin s initial empty before/' ZcvRun
+mutate synthslot-path-run-reachable '/^(thm ZcvRun$/,/^(/s/let start (left (MmReach D g read s)/let start (left (MmReach D g read o)/' ZcvRun
+mutate synthslot-path-run-history '/^(thm ZcvRun$/,/^(/s/ZcvInfer inj sep D g read word idx raw flag s p x y/ZcvInfer inj sep D g read word idx raw flag o p x y/' ZcvRun
+mutate synthslot-path-run-slot '/^(thm ZcvRun$/,/^(/s/ZcvInfer inj sep D g read word idx raw flag s p x y/ZcvInfer inj sep D g read word idx raw flag s p a y/' ZcvRun
+mutate synthslot-path-run-expected '/^(thm ZcvRun$/,/^(/s/start clean term interval slot/start clean live interval slot/' ZcvRun
+mutate synthslot-path-run-typing '/^(thm ZcvRun$/,/^(/s/typed (MxOpen (MmBasis D) g read p McI x y)/typed (MxOpen (MmBasis D) g read p McW x y)/' ZcvRun
+mutate synthslot-path-run-handoff '/^(thm ZcvRun$/,/^(/s/check p y old live interval actual typed equal/check s y old live interval actual typed equal/' ZcvRun
+mutate synthslot-path-run-result '/^(thm ZcvRun$/,/^(/s/check p y old live interval actual typed equal/check p a old live interval actual typed equal/' ZcvRun
+mutate synthslot-path-run-operands '/^(thm ZcvRun$/,/^(/s/check p y old live interval actual typed equal/check p y live old interval actual typed equal/' ZcvRun
+change_conclusion ZcvRun '/^(check ZcvRun$/,/^(/s/McInit read o/McInit read s/'
+change_conclusion ZcvRun '/^(check ZcvRun$/,/^(/s/ZctSpan D g read word idx raw flag o s/ZctSpan D g read word idx raw flag o t/'
+change_conclusion ZcvRun '/^(check ZcvRun$/,/^(/s/ZcvEvidence D g read word idx raw flag s t x a/ZcvEvidence D g read word idx raw flag o t x a/'
+change_conclusion ZcvRun '/^(check ZcvRun$/,/^(/s/ZcuRun D g read word idx raw flag s t x a/ZcuRun D g read word idx raw flag s t a x/'
+change_conclusion ZcvRun '/^(check ZcvRun$/,/^(/s/ZcuRun D g read word idx raw flag s t x a/ZcuRun D g read word idx raw flag s s x a/'
+mutate synthslot-path-body-origin '/^(thm ZcvBody$/,/^(/s/ZcvRun inj sep D g read word idx raw flag o s t x a/ZcvRun inj sep D g read word idx raw flag s s t x a/' ZcvBody
+mutate synthslot-path-body-boundary '/^(thm ZcvBody$/,/^(/s/ZcvRun inj sep D g read word idx raw flag o s t x a/ZcvRun inj sep D g read word idx raw flag o t s x a/' ZcvBody
+mutate synthslot-path-body-term '/^(thm ZcvBody$/,/^(/s/ZcvRun inj sep D g read word idx raw flag o s t x a/ZcvRun inj sep D g read word idx raw flag o s t a x/' ZcvBody
+mutate synthslot-path-body-tag '/^(thm ZcvBody$/,/^(/s/tag (McWordEq (word Pk16) ZcnEquivTag)/tag (McWordEq (word Pk1) ZcnEquivTag)/' ZcvBody
+mutate synthslot-path-body-sentinel '/^(thm ZcvBody$/,/^(/s/empty (Not (McWordEq (m o McZero Rw0)/empty (Not (McWordEq (m o McZero Rw7)/' ZcvBody
+mutate synthslot-path-body-prefix '/^(thm ZcvBody$/,/^(/s/before (ZctSpan D g read word idx raw flag o s)/before (ZctSpan D g read word idx raw flag o t)/' ZcvBody
+mutate synthslot-path-body-evidence '/^(thm ZcvBody$/,/^(/s/call (ZcvEvidence D g read word idx raw flag s t x a)/call (ZcvEvidence D g read word idx raw flag s t a x)/' ZcvBody
+mutate synthslot-path-body-input '/^(thm ZcvBody$/,/^(/s/ZcuBody th inj sep keys h T g read word idx raw flag s t x a/ZcuBody th inj sep keys h T g read word idx raw flag o t x a/' ZcvBody
+mutate synthslot-path-body-output '/^(thm ZcvBody$/,/^(/s/ZcuBody th inj sep keys h T g read word idx raw flag s t x a/ZcuBody th inj sep keys h T g read word idx raw flag s s x a/' ZcvBody
+mutate synthslot-path-body-conclusion '/^(thm ZcvBody$/,/^(/s/ZcuBody th inj sep keys h T g read word idx raw flag s t x a/ZcuBody th inj sep keys h T g read word idx raw flag s t a x/' ZcvBody
+change_conclusion ZcvBody '/^(check ZcvBody$/,/^(/s/McInit read o/McInit read t/'
+change_conclusion ZcvBody '/^(check ZcvBody$/,/^(/s/(Not (McWordEq (m o McZero Rw0) (word Pk16)))/(McWordEq (m o McZero Rw0) (word Pk16))/'
+change_conclusion ZcvBody '/^(check ZcvBody$/,/^(/s/ZctSpan D g read word idx raw flag o s/ZctSpan D g read word idx raw flag o t/'
+change_conclusion ZcvBody '/^(check ZcvBody$/,/^(/s/ZcvEvidence D g read word idx raw flag s t x a/ZcvEvidence D g read word idx raw flag s t x x/'
+change_conclusion ZcvBody '/^(check ZcvBody$/,/^(/s/let e (read s x)/let e (read t x)/'
+change_conclusion ZcvBody '/^(check ZcvBody$/,/^(/s/let A (read s a)/let A (read t a)/'
+change_conclusion ZcvBody '/^(check ZcvBody$/,/^(/s/KxHas D g e A/KxHas D g A e/'
+change_conclusion ZcvBody '/^(check ZcvBody$/,/^(/s/mem (KDen h e env) (KDen h A env)/mem (KDen h A env) (KDen h e env)/'
+change_conclusion ZcvBody '/^(check ZcvBody$/,/^(/s/(KStack h g env) (mem/(KStack h KNil env) (mem/'
+mutate synthslot-path-action-entry '/^(thm ZcvActionOk$/,/^(/s/initial empty before/initial empty synth/' ZcvActionOk
+mutate synthslot-path-action-infer '/^(thm ZcvActionOk$/,/^(/s/flag s u a b$/flag s u b a/' ZcvActionOk
+mutate synthslot-path-action-slot '/^(thm ZcvActionOk$/,/^(/s/clean live synth slot/clean live synth live/' ZcvActionOk
+mutate synthslot-path-action-synth-start '/^(thm ZcvActionOk$/,/^(/s/o s u before synth/o u u before synth/' ZcvActionOk
+mutate synthslot-path-action-synth-order '/^(thm ZcvActionOk$/,/^(/s/o s u before synth/o s u synth before/' ZcvActionOk
+mutate synthslot-path-action-head-prefix '/^(thm ZcvActionOk$/,/^(/s/o u v ou effects/o u v before effects/' ZcvActionOk
+mutate synthslot-path-action-head-interval '/^(thm ZcvActionOk$/,/^(/s/o u v ou effects/o u v ou synth/' ZcvActionOk
+mutate synthslot-path-action-body-prefix '/^(thm ZcvActionOk$/,/^(/s/o v w ov end/o v w ou end/' ZcvActionOk
+mutate synthslot-path-action-body-interval '/^(thm ZcvActionOk$/,/^(/s/o v w ov end/o v w ov effects/' ZcvActionOk
+mutate synthslot-path-action-initial '/^(thm ZcvActionOk$/,/^(/s/initial empty ov/initial empty ou/' ZcvActionOk
+mutate synthslot-path-action-clean '/^(thm ZcvActionOk$/,/^(/s/atV end/clean end/' ZcvActionOk
+mutate synthslot-path-action-path '/^(thm ZcvActionOk$/,/^(/s/start infer head sort zero path ann/start infer head sort zero end ann/' ZcvActionOk
+mutate synthslot-path-action-state '/^(thm ZcvActionOk$/,/^(/s/give read a x s b u z v/give read a x s b v z u/' ZcvActionOk
+mutate synthslot-path-action-annotation '/^(thm ZcvActionOk$/,/^(/s/pair A B val/pair A B ann/' ZcvActionOk
+mutate synthslot-path-action-body-init '/^(thm ZcvActionOk$/,/^(/s/flag o w t x a$/flag s w t x a/' ZcvActionOk
+mutate synthslot-path-action-body-start '/^(thm ZcvActionOk$/,/^(/s/flag o w t x a$/flag o v t x a/' ZcvActionOk
+mutate synthslot-path-action-body-call '/^(thm ZcvActionOk$/,/^(/s/flag o w t x a$/flag o w t a x/' ZcvActionOk
+mutate synthslot-path-action-short '/^(thm ZcvActionOk$/,/^(/s/initial empty ow call/initial empty ov call/' ZcvActionOk
+change_conclusion ZcvActionOk '/^(check ZcvActionOk$/,/^(/s/ZcuAction word idx raw flag k value ty T/ZcuAction word idx raw flag k ty value T/'
+change_conclusion ZcvActionOk '/^(check ZcvActionOk$/,/^(/s/ZcuAction word idx raw flag k value ty T/ZcuAction word idx raw flag k value value T/'
+change_conclusion ZcvActionOk '/^(check ZcvActionOk$/,/^(/s/ZcvAction word idx raw flag k value ty T/ZcvAction word idx raw flag k ty ty T/'
+mutate synthslot-model-action-origin '/^(def ZcvAction /,/^(/s/(McInit read o)/(McInit read s)/' ZcvActionOk
+mutate synthslot-model-action-prefix '/^(def ZcvAction /,/^(/s/raw flag o s/raw flag o u/' ZcvActionOk
+mutate synthslot-model-action-live '/^(def ZcvAction /,/^(/s/(McLive s a)/(McLive u a)/' ZcvActionOk
+mutate synthslot-model-action-slot '/^(def ZcvAction /,/^(/s/raw flag u a b/raw flag s a b/' ZcvActionOk
+mutate synthslot-model-action-head '/^(def ZcvAction /,/^(/s/read b u z v/read b s z v/' ZcvActionOk
+mutate synthslot-model-action-effects '/^(def ZcvAction /,/^(/s/raw flag u v/raw flag s v/' ZcvActionOk
+mutate synthslot-model-action-sort '/^(def ZcvAction /,/^(/s/read v z/read w z/' ZcvActionOk
+mutate synthslot-model-action-seal '/^(def ZcvAction /,/^(/s/(MaSeal k)/(MaBody k)/' ZcvActionOk
+mutate synthslot-model-action-tail '/^(def ZcvAction /,/^(/s/raw flag v w/raw flag u w/' ZcvActionOk
+mutate synthslot-model-action-annotation '/^(def ZcvAction /,/^(/s/(read w a) ty/(read s a) ty/' ZcvActionOk
+mutate synthslot-model-action-body '/^(def ZcvAction /,/^(/s/(MaBody k)/(MaSeal k)/' ZcvActionOk
+mutate synthslot-model-action-value '/^(def ZcvAction /,/^(/s/(read w x) value/(read t x) value/' ZcvActionOk
+mutate synthslot-model-action-entry '/^(def ZcvAction /,/^(/s/raw flag w t x a/raw flag v t x a/' ZcvActionOk
+mutate synthslot-model-walk-init '/^(def ZcvWalk /,/^(/s/MaRun init boundary/MaRun boundary boundary/' ZcvWalkOk
+mutate synthslot-model-walk-bounds '/^(def ZcvWalk /,/^(/s/MaRun init boundary/MaRun init init/' ZcvWalkOk
+mutate synthslot-model-walk-tags '/^(def ZcvWalk /,/^(/s/zero nine ordinary special blocks/nine zero ordinary special blocks/' ZcvWalkOk
+mutate synthslot-model-walk-families '/^(def ZcvWalk /,/^(/s/ordinary special blocks/special ordinary blocks/' ZcvWalkOk
+mutate synthslot-model-walk-size '/^(def ZcvWalk /,/^(/s/special blocks/special (BiS blocks)/' ZcvWalkOk
+mutate synthslot-model-walk-tag '/^(def ZcvWalk /,/^(/s/(tag i) (value i)/(tag (BiS i)) (value i)/' ZcvWalkOk
+mutate synthslot-model-walk-value '/^(def ZcvWalk /,/^(/s/(value i) (ty i)/(value (BiS i)) (ty i)/' ZcvWalkOk
+mutate synthslot-model-walk-type '/^(def ZcvWalk /,/^(/s/(value i) (ty i)/(value i) (ty (BiS i))/' ZcvWalkOk
+mutate synthslot-model-walk-update '/^(def ZcvWalk /,/^(/s/MaUpdate tag value ty/MaUpdate tag ty value/' ZcvWalkOk
+mutate synthslot-model-walk-evidence '/^(def ZcvWalk /,/^(/s/ZcvAction word idx raw flag/ZcuAction word idx raw flag/' ZcvWalkOk
+mutate synthslot-path-walk-start '/^(thm ZcvWalkOk$/,/^(/s/pair init (And boundary (And guards target)) ready/pair init (And boundary (And guards target)) valid/' ZcvWalkOk
+mutate synthslot-path-walk-boundary '/^(thm ZcvWalkOk$/,/^(/s/pair boundary (And guards target) valid/pair boundary (And guards target) ready/' ZcvWalkOk
+mutate synthslot-path-walk-blocks '/^(thm ZcvWalkOk$/,/^(/s/pair guards target checked/pair guards target valid/' ZcvWalkOk
+mutate synthslot-path-walk-index '/^(thm ZcvWalkOk$/,/^(/s/start (P (BiS BiZ) base)/start (P BiZ base)/' ZcvWalkOk
+mutate synthslot-path-walk-history '/^(thm ZcvWalkOk$/,/^(/s/walk P start/walk P ready/' ZcvWalkOk
+mutate synthslot-path-walk-table '/^(thm ZcvWalkOk$/,/^(/s/(value i) (ty i) A/(value i) (ty i) B/' ZcvWalkOk
+mutate synthslot-path-walk-action '/^(thm ZcvWalkOk$/,/^(/s/step i A B before/step i B A before/' ZcvWalkOk
+mutate synthslot-path-walk-step '/^(thm ZcvWalkOk$/,/^(/s/step i A B before/step (BiS i) A B before/' ZcvWalkOk
+mutate synthslot-path-walk-value '/^(thm ZcvWalkOk$/,/^(/s/(value i) (ty i) A/(ty i) (value i) A/' ZcvWalkOk
+mutate synthslot-path-walk-law '/^(thm ZcvWalkOk$/,/^(/s/split back tagLaw separate codes action/split back tagLaw codes action/' ZcvWalkOk
+mutate synthslot-path-walk-revision '/^(thm ZcvWalkOk$/,/^(/s/next (update i A B)/next (update i B A)/' ZcvWalkOk
+mutate synthslot-path-walk-before '/^(thm ZcvWalkOk$/,/^(/s/(previous i A)/(previous i B)/' ZcvWalkOk
+mutate synthslot-path-walk-evidence '/^(thm ZcvWalkOk$/,/^(/s/let previous (fn i BiI (ZcuAction/let previous (fn i BiI (ZcvAction/' ZcvWalkOk
+mutate synthslot-path-walk-snapshot '/^(thm ZcvWalkOk$/,/^(/s/MaWalk previous update base n T/MaWalk previous update T n T/' ZcvWalkOk
+change_conclusion ZcvWalkOk '/^(check ZcvWalkOk$/,/^(/s/ZcvAction word idx raw flag/ZcuAction word idx raw flag/'
+change_conclusion ZcvWalkOk '/^(check ZcvWalkOk$/,/^(/s/MaRun init boundary zero nine ordinary special blocks/MaRun init boundary zero zero ordinary special blocks/'
+change_conclusion ZcvWalkOk '/^(check ZcvWalkOk$/,/^(/s/(tag i) (value i) (ty i)/(tag i) (ty i) (value i)/'
+change_conclusion ZcvWalkOk '/^(check ZcvWalkOk$/,/^(/s/(MaUpdate tag value ty) base n T/(MaUpdate tag value ty) base (BiS n) T/'
+change_conclusion ZcvWalkOk '/^(check ZcvWalkOk$/,/^(/s/ZcuWalk word idx raw flag init boundary zero nine ordinary special/ZcuWalk word idx raw flag init boundary zero nine special ordinary/'
+change_conclusion ZcvWalkOk '/^(check ZcvWalkOk$/,/^(/s/tag value ty base n T/tag value ty T n base/'
+mutate synthslot-path-standalone-guard '/^(thm ZcvStandalone$/,/^(/s/ZcvWalkOk inj sep word idx raw flag init boundary/ZcvWalkOk inj sep word idx raw flag boundary init/' ZcvStandalone
+mutate synthslot-path-standalone-walk '/^(thm ZcvStandalone$/,/^(/s/blocks tag value ty base n T split/blocks tag ty value base n T split/' ZcvStandalone
+mutate synthslot-path-standalone-tags '/^(thm ZcvStandalone$/,/^(/s/base n T split back tagLaw separate status walk/base n T split back separate status walk/' ZcvStandalone
+mutate synthslot-path-standalone-touched '/^(thm ZcvStandalone$/,/^(/s/base n T split back tagLaw separate status walk/base n T split back tagLaw separate walk/' ZcvStandalone
+mutate synthslot-path-standalone-table '/^(thm ZcvStandalone$/,/^(/s/base n T split/prim n T split/' ZcvStandalone
+mutate synthslot-path-standalone-stream '/^(thm ZcvStandalone$/,/^(/s/blocks tag value ty n T/blocks tag ty value n T/' ZcvStandalone
+mutate synthslot-path-standalone-families '/^(thm ZcvStandalone$/,/^(/s/primitive plain extra split/primitive extra plain split/' ZcvStandalone
+mutate synthslot-path-standalone-status '/^(thm ZcvStandalone$/,/^(/s/separate status ready/separate ready/' ZcvStandalone
+mutate synthslot-path-standalone-evidence '/^(thm ZcvStandalone$/,/^(/s/separate status ready/separate status walk/' ZcvStandalone
+change_conclusion ZcvStandalone '/^(check ZcvStandalone$/,/^(/s/(McWordEq (word (idx v)) v)/(McWordEq (word (idx v)) McZero)/'
+change_conclusion ZcvStandalone '/^(check ZcvStandalone$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)/(McWordEq McZero ZcnEquivTag)/'
+change_conclusion ZcvStandalone '/^(check ZcvStandalone$/,/^(/s/(Not (McSyntax (ZcnAKey (word Pk16) a b McZero)))/(McSyntax (ZcnAKey (word Pk16) a b McZero))/'
+change_conclusion ZcvStandalone '/^(check ZcvStandalone$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZcvStandalone '/^(check ZcvStandalone$/,/^(/s/ZcvWalk word idx raw flag/ZcuWalk word idx raw flag/'
+change_conclusion ZcvStandalone '/^(check ZcvStandalone$/,/^(/s/tag value ty base n T/tag value ty base (BiS n) T/'
+change_conclusion ZcvStandalone '/^(check ZcvStandalone$/,/^(/s/KtDeclaration tag value ty base T/KtDeclaration tag ty value base T/'
+change_conclusion ZcvStandalone '/^(check ZcvStandalone$/,/^(/s/MaResult h base T/MaResult h prim T/'
+mutate synthslot-path-joint-walk '/^(thm ZcvJoint$/,/^(/s/ZcvWalkOk inj sep word idx raw flag init boundary/ZcvWalkOk inj sep word idx raw flag init init/' ZcvJoint
+mutate synthslot-path-joint-tag '/^(thm ZcvJoint$/,/^(/s/blocks (JgTag idx G)/blocks (JgTag idx F)/' ZcvJoint
+mutate synthslot-path-joint-values '/^(thm ZcvJoint$/,/^(/s/blocks (JgTag idx G) (JgValues (d Y) G)/blocks (JgTag idx G) (JgValues (d Y) F)/' ZcvJoint
+mutate synthslot-path-joint-types '/^(thm ZcvJoint$/,/^(/s/blocks (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G)/blocks (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) F)/' ZcvJoint
+mutate synthslot-path-joint-count '/^(thm ZcvJoint$/,/^(/s/t T split back tagLaw/n T split back tagLaw/' ZcvJoint
+mutate synthslot-path-joint-separate '/^(thm ZcvJoint$/,/^(/s/tagLaw separate status walk/tagLaw status walk/' ZcvJoint
+mutate synthslot-path-joint-strings '/^(thm ZcvJoint$/,/^(/s/levels s len l r encode idx cap Y/levels s len r l encode idx cap Y/' ZcvJoint
+mutate synthslot-path-joint-graph '/^(thm ZcvJoint$/,/^(/s/I i K j F n G t E T Q rank/I i K j G n F t E T Q rank/' ZcvJoint
+mutate synthslot-path-joint-layout '/^(thm ZcvJoint$/,/^(/s/exact finite dec layout run/exact finite dec run/' ZcvJoint
+mutate synthslot-path-joint-status '/^(thm ZcvJoint$/,/^(/s/tagLaw separate status accepted/tagLaw separate accepted/' ZcvJoint
+mutate synthslot-path-joint-evidence '/^(thm ZcvJoint$/,/^(/s/tagLaw separate status accepted/tagLaw separate status walk/' ZcvJoint
+change_conclusion ZcvJoint '/^(check ZcvJoint$/,/^(/s/(McDecode d Y)//'
+change_conclusion ZcvJoint '/^(check ZcvJoint$/,/^(/s/(JgLayout word idx I i j)/(JgLayout word idx I i n)/'
+change_conclusion ZcvJoint '/^(check ZcvJoint$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)/(McWordEq McZero ZcnEquivTag)/'
+change_conclusion ZcvJoint '/^(check ZcvJoint$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZcvJoint '/^(check ZcvJoint$/,/^(/s/ZcvWalk word idx raw flag/ZcuWalk word idx raw flag/'
+change_conclusion ZcvJoint '/^(check ZcvJoint$/,/^(/s/(MaBase h prim rows blocks) t T/(MaBase h prim rows blocks) n T/'
+change_conclusion ZcvJoint '/^(check ZcvJoint$/,/^(/s/MaResult h (MaBase h prim rows blocks) T/MaResult h (MaBase h prim rows blocks) prim/'
+change_conclusion ZcvJoint '/^(check ZcvJoint$/,/^(/s/KtResult (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G)/KtResult (JgTag idx G) (JgTypes (d Y) G) (JgValues (d Y) G)/'
+change_conclusion ZcvJoint '/^(check ZcvJoint$/,/^(/s/(MaBase h prim rows blocks) t (PzGlobalMap/(MaBase h prim rows blocks) n (PzGlobalMap/'
+change_conclusion ZcvJoint '/^(check ZcvJoint$/,/^(/s/PjrClosed h (MaBase h prim rows blocks) E/PjrClosed h prim E/'
+change_conclusion ZcvJoint '/^(check ZcvJoint$/,/^(/s/(PjLocated s (BiS r) len/(PjLocated s r len/'
+# Re-read the actual inference guards and successful returns. A supported
+# edit must fail at the corresponding theorem, an unsupported one must
+# stop the reader before any output is emitted.
+alter_infer() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    ./reflect infer < altered.mkt > changed
+    replace_fragment archive-infer "infer-$1" "$3"
+}
+refuse_infer() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    if cmp -s altered.mkt "$src/../terms.mkt"; then echo "Ineffective edit $1" >&2; exit 1; fi
+    rc=0
+    ./reflect infer < altered.mkt > changed || rc=$?
+    test "$rc" = 1 && test ! -s changed || { echo "Expected reader refusal for infer-$1" >&2; exit 1; }
+    count=$((count+1))
+}
+alter_infer free-offset '/^fn infer(/,/^}/s/w.data\[t+4\]/w.data[t+6]/' ZcwHit
+alter_infer free-test '/^fn infer(/,/^}/s/t+4\] !=/t+4] ==/' ZcwHit
+alter_infer cache-offset '/^fn infer(/,/^}/s/if w.data\[t+7\]/if w.data[t+6]/' ZcwHit
+alter_infer cache-test '/^fn infer(/,/^}/s/t+7\] !=/t+7] ==/' ZcwHit
+alter_infer cache-both '/^fn infer(/,/^}/s/if w.data\[t+7\] != 0 { return Some(w.data\[t+7\]);/if w.data[t+4] != 0 { return Some(w.data[t+4]);/' ZcwHit
+alter_infer cache-return-word '/^fn infer(/,/^}/s/Some(w.data\[t+7\])/Some(w.data[t+6])/' ZcwHit
+alter_infer cache-return-self '/^fn infer(/,/^}/s/Some(w.data\[t+7\])/Some(t)/' ZcwHit
+alter_infer cache-return-zero '/^fn infer(/,/^}/s/Some(w.data\[t+7\])/Some(0)/' ZcwHit
+alter_infer type-nonzero '/^fn infer(/,/^}/s/if ty == 0/if ty != 0/' ZcwExitOk
+alter_infer type-handle '/^fn infer(/,/^}/s/if ty == 0/if t == 0/' ZcwExitOk
+alter_infer type-free-index '/^fn infer(/,/^}/s/w.data\[ty+4\]/w.data[t+4]/' ZcwExitOk
+alter_infer type-free-field '/^fn infer(/,/^}/s/w.data\[ty+4\]/w.data[ty+7]/' ZcwExitOk
+alter_infer type-free-test '/^fn infer(/,/^}/s/ty+4\] !=/ty+4] ==/' ZcwExitOk
+alter_infer store-index '/^fn infer(/,/^}/s/w.data\[t+7\] = ty;/w.data[ty+7] = ty;/' ZcwExitOk
+alter_infer store-head '/^fn infer(/,/^}/s/w.data\[t+7\] = ty;/w.data[t+6] = ty;/' ZcwExitOk
+alter_infer store-free '/^fn infer(/,/^}/s/w.data\[t+7\] = ty;/w.data[t+4] = ty;/' ZcwExitOk
+alter_infer store-self '/^fn infer(/,/^}/s/t+7\] = ty;/t+7] = t;/' ZcwExitOk
+alter_infer store-zero '/^fn infer(/,/^}/s/t+7\] = ty;/t+7] = 0;/' ZcwExitOk
+alter_infer return-self '/^fn infer(/,/^}/s/Some(ty)$/Some(t)/' ZcwExitOk
+alter_infer return-zero '/^fn infer(/,/^}/s/Some(ty)$/Some(0)/' ZcwExitOk
+refuse_infer duplicate '/^fn infer(/s/^/fn infer() {} /'
+refuse_infer no-tick '/^fn infer(/,/^}/s/tick(.*)?;//'
+refuse_infer charge-depth '/^fn infer(/,/^}/s/w,depth)?;/w,depth+1)?;/'
+refuse_infer early-success '/^fn infer(/,/^}/s/let u = node/return Some(t); let u = node/'
+refuse_infer free-return '/^fn infer(/,/^}/s/t+4\] != 0 { return None;/t+4] != 0 { return Some(t);/'
+refuse_infer free-split '/^fn infer(/,/^}/s/t+4\] !=/t+4] ! =/'
+refuse_infer cache-missing '/^fn infer(/,/^}/s/if w.data\[t+7\].*//'
+refuse_infer cache-threshold '/^fn infer(/,/^}/s/t+7\] != 0/t+7] != 1/'
+refuse_infer cache-unbound '/^fn infer(/,/^}/s/Some(w.data\[t+7\])/Some(ty)/'
+refuse_infer duplicate-arm '/^fn infer(/,/^}/s/u.tag == LOCAL/u.tag == SORT/'
+refuse_infer reorder '/^fn infer(/,/^}/s/u.tag == LOCAL/u.tag == REORDER/; /^fn infer(/,/^}/s/u.tag == CST/u.tag == LOCAL/; /^fn infer(/,/^}/s/u.tag == REORDER/u.tag == CST/'
+refuse_infer missing-tag '/^fn infer(/,/^}/s/NUM || u.tag == STR/NUM/'
+refuse_infer binder-guard '/^fn infer(/,/^}/s/PI || u.tag == LAM/PI \&\& u.tag == LAM/'
+refuse_infer projection-tag '/^fn infer(/,/^}/s/u.tag == PROJ/u.tag == PI/'
+refuse_infer arm-return '/^fn infer(/,/^}/s/ty = u.y;/return Some(u.y); ty = u.y;/'
+refuse_infer arm-unbalanced '/^fn infer(/,/^}/s/ty = u.y;/let q = ([t)]; ty = u.y;/'
+refuse_infer arm-store '/^fn infer(/,/^}/s/ty = u.y;/w.data[t+6] = t; ty = u.y;/'
+refuse_infer fallback '/^fn infer(/,/^}/s/else { return None; }/else { return Some(t); }/'
+refuse_infer post-dispatch '/^fn infer(/,/^}/s/if ty == 0/return Some(ty); if ty == 0/'
+refuse_infer type-disjunction '/^fn infer(/,/^}/s/ty == 0 ||/ty == 0 \&\&/'
+refuse_infer type-split '/^fn infer(/,/^}/s/ty == 0 ||/ty == 0 | |/'
+refuse_infer type-guard '/^fn infer(/,/^}/s/ty+4\] != 0 { return None;/ty+4] != 0 { return Some(ty);/'
+refuse_infer no-store '/^fn infer(/,/^}/s/w.data\[t+7\] = ty;//'
+refuse_infer extra-store '/^fn infer(/,/^}/s/w.data\[t+7\] = ty;/& w.data[t+6] = ty;/'
+refuse_infer unknown-offset '/^fn infer(/,/^}/s/t+7\] = ty;/t+8] = ty;/'
+refuse_infer unknown-value '/^fn infer(/,/^}/s/t+7\] = ty;/t+7] = depth;/'
+refuse_infer trailing-success '/^fn infer(/,/^}/s/Some(ty)$/Some(ty); Some(t)/'
+mutate typewrite-path-rules-application '/^(thm ZcwRules$/,/^(/s/app2 local binders/app local binders/' ZcwRules
+mutate typewrite-path-rules-context '/^(thm ZcwRules$/,/^(/s/take use var up/take use up var/' ZcwRules
+mutate typewrite-path-rules-pi '/^(thm ZcwRules$/,/^(/s/up sort pi lam/up sort lam pi/' ZcwRules
+mutate typewrite-path-rules-binders '/^(thm ZcwRules$/,/^(/s/app2 local binders/app2 bind binders/' ZcwRules
+change_conclusion ZcwRules '/^(check ZcwRules$/,/^(/s/(MrApp MfArchiveApp I W Q)/(MrApp MfSmallApp I W Q)/'
+change_conclusion ZcwRules '/^(check ZcwRules$/,/^(/s/(MlBinders I W)/(MlBinders W I)/'
+change_conclusion ZcwRules '/^(check ZcwRules$/,/^(/s/(KAscend I)/(KAscend C)/'
+mutate typewrite-model-put-slot-0 '/^(def ZcwSet /,/^(/s/(r Rw0)/w/' ZcwSetFields
+mutate typewrite-model-put-slot-1 '/^(def ZcwSet /,/^(/s/(r Rw1)/w/' ZcwSetFields
+mutate typewrite-model-put-slot-2 '/^(def ZcwSet /,/^(/s/(r Rw2)/w/' ZcwSetFields
+mutate typewrite-model-put-slot-3 '/^(def ZcwSet /,/^(/s/(r Rw3)/w/' ZcwSetFields
+mutate typewrite-model-put-slot-4 '/^(def ZcwSet /,/^(/s/(r Ic4)/w/' ZcwSetFields
+mutate typewrite-model-put-slot-5 '/^(def ZcwSet /,/^(/s/(r Rw5)/w/' ZcwSetFields
+mutate typewrite-model-put-slot-6 '/^(def ZcwSet /,/^(/s/(r Rw6)/w/' ZcwSetFields
+mutate typewrite-model-put-slot-7 '/^(def ZcwSet /,/^(/s/(r Rw6) w/(r Rw6) (r Rw7)/' ZcwSetFields
+mutate typewrite-model-put-slot-8 '/^(def ZcwSet /,/^(/s/(r Rw8)/w/' ZcwSetFields
+mutate typewrite-model-put-slot-9 '/^(def ZcwSet /,/^(/s/k MsWord j))/k MsWord k))/' ZcwSetFields
+mutate typewrite-model-put-slot-10 '/^(def ZcwSet /,/^(/s/k MsWord k))/k MsWord j))/' ZcwSetFields
+mutate typewrite-model-put-domain '/^(def ZcwPut /,/^(/s/Iff (McLive s u) (McLive t u)/Iff (McLive t u) (McLive t u)/' ZcwExtend
+mutate typewrite-model-put-exclusion '/^(def ZcwPut /,/^(/s/Not (McWordEq j u)/Not (McWordEq w u)/' ZcwExtend
+mutate typewrite-model-put-others '/^(def ZcwPut /,/^(/s/RwSame (m t u) (m s u)/RwSame (m t u) (m s j)/' ZcwExtend
+mutate typewrite-model-put-target '/^(def ZcwPut /,/^(/s/RwSame (m t j)/RwSame (m t w)/' ZcwExtend
+mutate typewrite-model-put-base '/^(def ZcwPut /,/^(/s/ZcwSet (m s j) w/ZcwSet (m t j) w/' ZcwExtend
+mutate typewrite-model-put-data '/^(def ZcwPut /,/^(/s/ZcwSet (m s j) w/ZcwSet (m s j) j/' ZcwExtend
+mutate typewrite-path-put-previous '/^(thm ZcwSetFields$/,/^(/s/RwId (ZcwSet r w slot)/RwId (r slot)/' ZcwSetFields
+change_conclusion ZcwSetFields '/^(check ZcwSetFields$/,/^(/s/(r Rw6) w/w (r Rw7)/'
+change_conclusion ZcwSetFields '/^(check ZcwSetFields$/,/^(/s/(r Rw8)/w/'
+mutate typewrite-path-put-value '/^(thm ZcwSetSeven$/,/^(/s/RwId w/RwId (r Rw7)/' ZcwSetSeven
+change_conclusion ZcwSetSeven '/^(check ZcwSetSeven$/,/^(/s/ZcwSet r w Rw7/ZcwSet r w Rw6/'
+mutate typewrite-path-put-extend-decision '/^(thm ZcwExtend$/,/^(/s/ZeDecision split word idx j u/ZeDecision split word idx u j/' ZcwExtend
+mutate typewrite-path-put-extend-before '/^(thm ZcwExtend$/,/^(/s/viewS u live/viewT u after/' ZcwExtend
+mutate typewrite-path-put-extend-after '/^(thm ZcwExtend$/,/^(/s/viewT u after/viewS u live/' ZcwExtend
+mutate typewrite-path-put-extend-target '/^(thm ZcwExtend$/,/^(/s/fromRow j (ZcwSet (m s j) w)/fromRow j (ZcwSet (m t j) w)/' ZcwExtend
+mutate typewrite-path-put-extend-witness '/^(thm ZcwExtend$/,/^(/s/fromRow j (ZcwSet (m s j) w)/fromRow j (ZcwSet (m s j) j)/' ZcwExtend
+mutate typewrite-path-put-extend-other '/^(thm ZcwExtend$/,/^(/s/others u live ne/others j live ne/' ZcwExtend
+mutate typewrite-path-put-extend-live '/^(thm ZcwExtend$/,/^(/s/(domain u) live/(domain j) live/' ZcwExtend
+mutate typewrite-path-put-extend-direction '/^(thm ZcwExtend$/,/^(/s/McInPlace s t/McInPlace t s/' ZcwExtend
+change_conclusion ZcwExtend '/^(check ZcwExtend$/,/^(/s/McExtend s t/McExtend t s/'
+change_conclusion ZcwExtend '/^(check ZcwExtend$/,/^(/s/(ZcwSet (m s j) w)/(ZcwSet (m s w) w)/'
+mutate typewrite-path-put-kept-liveness '/^(thm ZcwKept$/,/^(/s/(domain u) live/(domain j) live/' ZcwKept
+mutate typewrite-path-put-kept-decision '/^(thm ZcwKept$/,/^(/s/ZeDecision split word idx j u/ZeDecision split word idx u j/' ZcwKept
+mutate typewrite-path-put-kept-target '/^(thm ZcwKept$/,/^(/s/(ZcwSet (m s j) w)/(ZcwSet (m s j) j)/' ZcwKept
+mutate typewrite-path-put-kept-status '/^(thm ZcwKept$/,/^(/s/(r Rw6) (q Rw6)/(r Rw7) (q Rw7)/' ZcwKept
+mutate typewrite-path-put-kept-tag '/^(thm ZcwKept$/,/^(/s/(r Rw0) (q Rw0)/(r Rw0) (q Rw6)/' ZcwKept
+mutate typewrite-path-put-kept-remote '/^(thm ZcwKept$/,/^(/s/others u old ne/others j old ne/' ZcwKept
+change_conclusion ZcwKept '/^(check ZcwKept$/,/^(/s/(McLive s u)/(McLive s j)/'
+change_conclusion ZcwKept '/^(check ZcwKept$/,/^(/s/(m s u Rw0) (m t u Rw0)/(m s u Rw0) (m t u Rw6)/'
+change_conclusion ZcwKept '/^(check ZcwKept$/,/^(/s/(m s u Rw6) (m t u Rw6)/(m s u Rw7) (m t u Rw7)/'
+mutate typewrite-path-types-evidence '/^(thm ZcwTypes$/,/^(/s/typed (P McI j w)/typed (P McW j w)/' ZcwTypes
+mutate typewrite-path-types-key '/^(thm ZcwTypes$/,/^(/s/typed (P McI j w)/typed (P McI w j)/' ZcwTypes
+mutate typewrite-path-types-head '/^(thm ZcwTypes$/,/^(/s/slot (fn row RwRow (McWordEq (row Rw7) b))/slot (fn row RwRow (McWordEq (row Rw6) b))/' ZcwTypes
+mutate typewrite-path-types-after '/^(thm ZcwTypes$/,/^(/s/after a live (Or A B)/before a live (Or A B)/' ZcwTypes
+mutate typewrite-path-types-result '/^(thm ZcwTypes$/,/^(/s/McWordEq v b)) value/McWordEq v a)) value/' ZcwTypes
+mutate typewrite-path-types-split '/^(thm ZcwTypes$/,/^(/s/idx j a back (Or A B)/idx j b back (Or A B)/' ZcwTypes
+mutate typewrite-path-types-reverse '/^(thm ZcwTypes$/,/^(/s/McBack j a same/McBack a j same/' ZcwTypes
+mutate typewrite-path-types-row '/^(thm ZcwTypes$/,/^(/s/slot (m t u)/slot (m s u)/' ZcwTypes
+mutate typewrite-path-types-same '/^(thm ZcwTypes$/,/^(/s/(P McI u b)/(P McI u w)/' ZcwTypes
+mutate typewrite-path-types-transfer '/^(thm ZcwTypes$/,/^(/s/written (P McI j) typed/written (P McI a) typed/' ZcwTypes
+mutate typewrite-path-types-domain '/^(thm ZcwTypes$/,/^(/s/mpr (McLive s a)/mp (McLive s a)/' ZcwTypes
+mutate typewrite-path-types-term '/^(thm ZcwTypes$/,/^(/s/ZcvPointer m flag s a b old/ZcvPointer m flag s b a old/' ZcwTypes
+mutate typewrite-path-types-prefix '/^(thm ZcwTypes$/,/^(/s/McOld s t extend/McOld t s extend/' ZcwTypes
+mutate typewrite-path-types-syntax '/^(thm ZcwTypes$/,/^(/s/a old McSyntax syntax/a old McSyntax live/' ZcwTypes
+mutate typewrite-path-types-before '/^(thm ZcwTypes$/,/^(/s/before (outside a/after (outside a/' ZcwTypes
+mutate typewrite-path-types-untouched '/^(thm ZcwTypes$/,/^(/s/outside a old diff/outside j old diff/' ZcwTypes
+mutate typewrite-path-types-nonzero '/^(thm ZcwTypes$/,/^(/s/diff slot read) nz/diff slot read) diff/' ZcwTypes
+change_conclusion ZcwTypes '/^(check ZcwTypes$/,/^(/s/(P McI a b)/(P McI b a)/'
+change_conclusion ZcwTypes '/^(check ZcwTypes$/,/^(/s/(P McI j w)/(P McI j j)/'
+change_conclusion ZcwTypes '/^(check ZcwTypes$/,/^(/s/McPointer McTypeAt t a b/McPointer McHeadAt t a b/'
+change_conclusion ZcwTypes '/^(check ZcwTypes$/,/^(/s/McPointer McTypeAt s a b/McPointer McTypeAt s b a/'
+change_conclusion ZcwTypes '/^(check ZcwTypes$/,/^(/s/(ZcwPut m s t j w)/(ZcwPut m t s j w)/'
+change_conclusion ZcwTypes '/^(check ZcwTypes$/,/^(/s/(RwMemos m Rw6 Rw7 flag t)/(RwMemos m Rw7 Rw6 flag t)/'
+mutate typewrite-path-heads-slot '/^(thm ZcwHeads$/,/^(/s/let slot (McWordEq (McHeadAt X a) (m X a Rw6))/let slot (McWordEq (McHeadAt X a) (m X a Rw7))/' ZcwHeads
+mutate typewrite-path-heads-read '/^(thm ZcwHeads$/,/^(/s/memos a live slot/memos b live slot/' ZcwHeads
+mutate typewrite-path-heads-type '/^(thm ZcwHeads$/,/^(/s/McWordEq (McTypeAt X a) (m X a Rw7)/McWordEq (McTypeAt X a) (m X a Rw6)/' ZcwHeads
+mutate typewrite-path-heads-fields '/^(thm ZcwHeads$/,/^(/s/kept a live P/kept b live P/' ZcwHeads
+mutate typewrite-path-heads-column '/^(thm ZcwHeads$/,/^(/s/let equal (McWordEq (m s a Rw6) (m t a Rw6))/let equal (McWordEq (m s a Rw6) (m t a Rw7))/' ZcwHeads
+mutate typewrite-path-heads-tag '/^(thm ZcwHeads$/,/^(/s/right tag equal fields/left tag equal fields/' ZcwHeads
+mutate typewrite-path-heads-before '/^(thm ZcwHeads$/,/^(/s/field s before old/field s after old/' ZcwHeads
+mutate typewrite-path-heads-after '/^(thm ZcwHeads$/,/^(/s/field t after live/field t before live/' ZcwHeads
+mutate typewrite-path-heads-owner '/^(thm ZcwHeads$/,/^(/s/let head (McHeadAt s a)/let head (McHeadAt s b)/' ZcwHeads
+mutate typewrite-path-heads-prior '/^(thm ZcwHeads$/,/^(/s/McBack now (m t a Rw6)/McBack now (m s a Rw6)/' ZcwHeads
+mutate typewrite-path-heads-row '/^(thm ZcwHeads$/,/^(/s/a old McSyntax syntax/b old McSyntax syntax/' ZcwHeads
+mutate typewrite-path-heads-prefix '/^(thm ZcwHeads$/,/^(/s/McOld s t extend/McOld t s extend/' ZcwHeads
+mutate typewrite-path-heads-output '/^(thm ZcwHeads$/,/^(/s/RwTrans head now b prior value/RwTrans head now a prior value/' ZcwHeads
+mutate typewrite-path-heads-order '/^(thm ZcwHeads$/,/^(/s/RwTrans head now b prior value/RwTrans head now b value prior/' ZcwHeads
+change_conclusion ZcwHeads '/^(check ZcwHeads$/,/^(/s/McExtend s t/McExtend t s/'
+change_conclusion ZcwHeads '/^(check ZcwHeads$/,/^(/s/RwMemos m Rw6 Rw7 flag s/RwMemos m Rw7 Rw6 flag s/'
+change_conclusion ZcwHeads '/^(check ZcwHeads$/,/^(/s/(m t u Rw6)/(m t u Rw7)/'
+change_conclusion ZcwHeads '/^(check ZcwHeads$/,/^(/s/McPointer McHeadAt t a b/McPointer McTypeAt t a b/'
+change_conclusion ZcwHeads '/^(check ZcwHeads$/,/^(/s/McPointer McHeadAt s a b/McPointer McHeadAt t a b/'
+change_conclusion ZcwHeads '/^(check ZcwHeads$/,/^(/s/McPointer McHeadAt s a b/McPointer McHeadAt s b a/'
+mutate typewrite-model-finite-stride '/^(def ZcwRest /,/^(/s/BiLt j Pk11/BiLt j Pk6/' ZcwFinite
+mutate typewrite-model-finite-excluded '/^(def ZcwRest /,/^(/s/JwApart i n j Pk7/JwApart i n j Pk6/' ZcwFinite
+mutate typewrite-model-finite-operand '/^(def ZcwRest /,/^(/s/(F (at i j))/(F (at n j))/' ZcwFinite
+mutate typewrite-model-finite-cell '/^(def ZcwUpdate /,/^(/s/(G (at n Pk7))/(G (at n Pk6))/' ZcwFinite
+mutate typewrite-model-finite-heap '/^(def ZcwUpdate /,/^(/s/ZcwRest at N n F G/ZcwRest at N n F F/' ZcwFinite
+mutate typewrite-model-finite-live '/^(def ZcwUpdate /,/^(/s/ZcwRest at N n F G/ZcwRest at n n F G/' ZcwFinite
+mutate typewrite-path-finite-rows '/^(thm ZcwFinite$/,/^(/s/let len (at N BiZ)/let len (at n BiZ)/' ZcwFinite
+mutate typewrite-path-finite-slot '/^(thm ZcwFinite$/,/^(/s/let cell (at n Pk7)/let cell (at n Pk6)/' ZcwFinite
+mutate typewrite-path-finite-last '/^(thm ZcwFinite$/,/^(/s/BiNext Pk8 Pk8 (BiSelf Pk8)/BiNext Pk7 Pk7 (BiSelf Pk7)/' ZcwFinite
+mutate typewrite-path-finite-limit '/^(thm ZcwFinite$/,/^(/s/JfEarlier at Pk11 i j N BiZ/JfEarlier at Pk11 i j N Pk1/' ZcwFinite
+mutate typewrite-path-finite-address '/^(thm ZcwFinite$/,/^(/s/FaColumn at n (at n BiZ) Pk7 pos/FaColumn at n (at n BiZ) Pk6 pos/' ZcwFinite
+mutate typewrite-path-finite-store '/^(thm ZcwFinite$/,/^(/s/FvStore F len u v G/FvStore G len u v F/' ZcwFinite
+mutate typewrite-path-finite-bound '/^(thm ZcwFinite$/,/^(/s/limit n Pk7 lt fits/limit n Pk6 lt fits/' ZcwFinite
+mutate typewrite-path-finite-value '/^(thm ZcwFinite$/,/^(/s/(McWordEq (G cell) v) (ZcwRest/(McWordEq (F cell) v) (ZcwRest/' ZcwFinite
+mutate typewrite-path-finite-other '/^(thm ZcwFinite$/,/^(/s/other (at i j) (limit i j before small)/other (at i j) (limit n j lt small)/' ZcwFinite
+mutate typewrite-path-finite-apart '/^(thm ZcwFinite$/,/^(/s/JfSeparate inj sep at Pk11 i j n Pk7/JfSeparate inj sep at Pk11 i j n Pk6/' ZcwFinite
+mutate typewrite-path-finite-preserve '/^(thm ZcwFinite$/,/^(/s/(row i before) (col j small)/(row n lt) (col j small)/' ZcwFinite
+change_conclusion ZcwFinite '/^(check ZcwFinite$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk6)/'
+change_conclusion ZcwFinite '/^(check ZcwFinite$/,/^(/s/(PdPlus (at n BiZ) Pk7 pos)/(PdPlus (at n BiZ) Pk6 pos)/'
+change_conclusion ZcwFinite '/^(check ZcwFinite$/,/^(/s/(BiLt pos (at N BiZ))/(BiLt pos (at n BiZ))/'
+change_conclusion ZcwFinite '/^(check ZcwFinite$/,/^(/s/(McWordEq (G (at n Pk7)) v)/(McWordEq (G (at n Pk6)) v)/'
+change_conclusion ZcwFinite '/^(check ZcwFinite$/,/^(/s/(JwApart i n j Pk7)/(JwApart i n j Pk6)/'
+change_conclusion ZcwFinite '/^(check ZcwFinite$/,/^(/s/(F (at i j))/(F (at n j))/'
+mutate typewrite-path-seven-key '/^(thm ZcwSeven$/,/^(/s/(G BiZ) (G Pk1)/(G Pk1) (G BiZ)/' ZcwSeven
+mutate typewrite-path-seven-payload '/^(thm ZcwSeven$/,/^(/s/(G Pk2) (G Pk3)/(G Pk3) (G Pk2)/' ZcwSeven
+mutate typewrite-path-seven-counts '/^(thm ZcwSeven$/,/^(/s/(G Pk4) (G Pk5)/(G Pk5) (G Pk4)/' ZcwSeven
+mutate typewrite-path-seven-target '/^(thm ZcwSeven$/,/^(/s/(F Pk6) (F Pk7)/(F Pk7) (F Pk6)/' ZcwSeven
+mutate typewrite-path-seven-status '/^(thm ZcwSeven$/,/^(/s/(G Pk6) v (G Pk8)/v (G Pk7) (G Pk8)/' ZcwSeven
+mutate typewrite-path-seven-ignored '/^(thm ZcwSeven$/,/^(/s/(G Pk6) v (G Pk8)/(G Pk6) (G Pk7) (G Pk8)/' ZcwSeven
+mutate typewrite-path-seven-link '/^(thm ZcwSeven$/,/^(/s/(G Pk6) v (G Pk8)/(G Pk6) (G Pk7) v/' ZcwSeven
+mutate typewrite-path-seven-tail '/^(thm ZcwSeven$/,/^(/s/(G Pk9) (G Pk10)/(G Pk10) (G Pk9)/' ZcwSeven
+change_conclusion ZcwSeven '/^(check ZcwSeven$/,/^(/s/(McWordEq (F Pk7) v)/(McWordEq (F Pk6) v)/'
+change_conclusion ZcwSeven '/^(check ZcwSeven$/,/^(/s/(McWordEq (F Pk6) (G Pk6))/(McWordEq (F Pk6) (G Pk7))/'
+change_conclusion ZcwSeven '/^(check ZcwSeven$/,/^(/s/(ZcwSet (ZcqPack G) v)/(ZcqPack G)/'
+change_conclusion ZcwSeven '/^(check ZcwSeven$/,/^(/s/(ZcwSet (ZcqPack G) v)/(ZcwSet (ZcqPack G) (G Pk6))/'
+mutate typewrite-path-keep-index '/^(thm ZcwKeep$/,/^(/s/rest i j lt small/rest n j lt small/' ZcwKeep
+mutate typewrite-path-keep-offset '/^(thm ZcwKeep$/,/^(/s/(BiNe j Pk7) ne/(BiNe j Pk6) ne/' ZcwKeep
+mutate typewrite-path-keep-width '/^(thm ZcwKeep$/,/^(/s/small (BiLt j Pk11)/small (BiLt j Pk10)/' ZcwKeep
+mutate typewrite-path-keep-row '/^(thm ZcwKeep$/,/^(/s/ZcqSame (FvSlice at G i)/ZcqSame (FvSlice at G n)/' ZcwKeep
+mutate typewrite-path-keep-before '/^(thm ZcwKeep$/,/^(/s/ZcqSame (FvSlice at G i) (FvSlice at F i)/ZcqSame (FvSlice at G i) (FvSlice at G i)/' ZcwKeep
+mutate typewrite-path-keep-status '/^(thm ZcwKeep$/,/^(/s/(field Pk6 b6)/(field Pk7 b7)/' ZcwKeep
+mutate typewrite-path-keep-type '/^(thm ZcwKeep$/,/^(/s/(field Pk7 b7)/(field Pk6 b6)/' ZcwKeep
+mutate typewrite-path-keep-link '/^(thm ZcwKeep$/,/^(/s/(field Pk8 b8)/(field Pk9 b9)/' ZcwKeep
+mutate typewrite-path-keep-tail '/^(thm ZcwKeep$/,/^(/s/(field Pk10 b10)/(field Pk9 b9)/' ZcwKeep
+change_conclusion ZcwKeep '/^(check ZcwKeep$/,/^(/s/BiNe i n/BiNe i N/'
+change_conclusion ZcwKeep '/^(check ZcwKeep$/,/^(/s/BiLt i N/BiLt n N/'
+change_conclusion ZcwKeep '/^(check ZcwKeep$/,/^(/s/FvSlice at F i/FvSlice at F n/'
+mutate typewrite-path-keep-target-value '/^(thm ZcwTarget$/,/^(/s/ZcwSeven (FvSlice at G n) (FvSlice at F n) v/ZcwSeven (FvSlice at G n) (FvSlice at F n) (F (at n Pk7))/' ZcwTarget
+mutate typewrite-path-keep-target-before '/^(thm ZcwTarget$/,/^(/s/ZcwSeven (FvSlice at G n) (FvSlice at F n)/ZcwSeven (FvSlice at G n) (FvSlice at G n)/' ZcwTarget
+mutate typewrite-path-keep-target-after '/^(thm ZcwTarget$/,/^(/s/ZcwSeven (FvSlice at G n)/ZcwSeven (FvSlice at F n)/' ZcwTarget
+mutate typewrite-path-keep-target-offset '/^(thm ZcwTarget$/,/^(/s/hit (McWordEq (G (at n Pk7))/hit (McWordEq (G (at n Pk6))/' ZcwTarget
+mutate typewrite-path-keep-target-fits '/^(thm ZcwTarget$/,/^(/s/(BlBefore Pk7 Pk11 (BlBefore Pk8 Pk11 b8))/(BlBefore Pk8 Pk11 b8)/' ZcwTarget
+mutate typewrite-path-keep-target-early '/^(thm ZcwTarget$/,/^(/s/BiDifferent inj sep j Pk7/BiDifferent inj sep j Pk6/' ZcwTarget
+mutate typewrite-path-keep-target-late '/^(thm ZcwTarget$/,/^(/s/BiDifferent inj sep Pk7 j/BiDifferent inj sep Pk8 j/' ZcwTarget
+mutate typewrite-path-keep-target-status '/^(thm ZcwTarget$/,/^(/s/(early Pk6 b6) hit/hit (early Pk6 b6)/' ZcwTarget
+mutate typewrite-path-keep-target-link '/^(thm ZcwTarget$/,/^(/s/(late Pk8 b8 a8)/(late Pk9 b9 a9)/' ZcwTarget
+mutate typewrite-path-keep-target-key '/^(thm ZcwTarget$/,/^(/s/(early BiZ b0)/(early Pk1 b1)/' ZcwTarget
+mutate typewrite-path-keep-target-tail '/^(thm ZcwTarget$/,/^(/s/(late Pk10 b10 a10)/(late Pk9 b9 a9)/' ZcwTarget
+change_conclusion ZcwTarget '/^(check ZcwTarget$/,/^(/s/BiLt n N/BiLt N n/'
+change_conclusion ZcwTarget '/^(check ZcwTarget$/,/^(/s/ZcwUpdate at N n F v G/ZcwUpdate at N n G v F/'
+change_conclusion ZcwTarget '/^(check ZcwTarget$/,/^(/s/ZcwSet (ZcqPack (FvSlice at F n)) v/ZcwSet (ZcqPack (FvSlice at F n)) (F (at n Pk7))/'
+mutate typewrite-path-write-pre '/^(thm ZcwWrite$/,/^(/s/FvCopy (m t (addr i)) (m s (addr i))/FvCopy (m s (addr i)) (m t (addr i))/' ZcwWrite
+mutate typewrite-path-write-post '/^(thm ZcwWrite$/,/^(/s/ZcqPack (FvSlice at G i)/ZcqPack (FvSlice at G n)/' ZcwWrite
+mutate typewrite-path-write-offset '/^(thm ZcwWrite$/,/^(/s/G (at n Pk7)/G (at n Pk6)/' ZcwWrite
+mutate typewrite-path-write-rest '/^(thm ZcwWrite$/,/^(/s/ZcwRest at N n F G/ZcwRest at N n G F/' ZcwWrite
+mutate typewrite-path-write-domain '/^(thm ZcwWrite$/,/^(/s/IcLayout s t addr N before after/IcLayout s s addr N before before/' ZcwWrite
+mutate typewrite-path-write-other '/^(thm ZcwWrite$/,/^(/s/Not (McWordEq (addr n) (addr i))/Not (McWordEq (addr i) (addr n))/' ZcwWrite
+mutate typewrite-path-write-old '/^(thm ZcwWrite$/,/^(/s/(new i small) (old i small)/(new i small) (old n lt)/' ZcwWrite
+mutate typewrite-path-write-new '/^(thm ZcwWrite$/,/^(/s/(new n lt) (old n lt)/(old n lt) (old n lt)/' ZcwWrite
+mutate typewrite-path-write-apart '/^(thm ZcwWrite$/,/^(/s/ZcwKeep at N n i F G/ZcwKeep at N i n F G/' ZcwWrite
+mutate typewrite-path-write-value '/^(thm ZcwWrite$/,/^(/s/ZcwSet r w/ZcwSet r (addr n)/' ZcwWrite
+mutate typewrite-path-write-changed '/^(thm ZcwWrite$/,/^(/s/ZcwTarget inj sep at N n F w G/ZcwTarget inj sep at N n G w F/' ZcwWrite
+change_conclusion ZcwWrite '/^(check ZcwWrite$/,/^(/s/(RwLayout s addr N)/(RwLayout s addr n)/'
+change_conclusion ZcwWrite '/^(check ZcwWrite$/,/^(/s/(ZcqRows m s addr at N F)/(ZcqRows m s addr at N G)/'
+change_conclusion ZcwWrite '/^(check ZcwWrite$/,/^(/s/(ZcqRows m t addr at N G)/(ZcqRows m s addr at N G)/'
+change_conclusion ZcwWrite '/^(check ZcwWrite$/,/^(/s/(ZcwUpdate at N n F w G)/(ZcwUpdate at N n G w F)/'
+change_conclusion ZcwWrite '/^(check ZcwWrite$/,/^(/s/(ZcwPut m s t (addr n) w)/(ZcwPut m s t (addr N) w)/'
+change_conclusion ZcwWrite '/^(check ZcwWrite$/,/^(/s/(ZcwPut m s t (addr n) w)/(ZcwPut m s t w (addr n))/'
+mutate typewrite-model-store-position '/^(thm ZcwStore$/,/^(/s/let six (FsSix (idx j))/let six (FsSix (idx w))/' ZcwStore
+mutate typewrite-model-store-address '/^(thm ZcwStore$/,/^(/s/let next (CxPut pick heap (ptr pos) w)/let next (CxPut pick heap pos w)/' ZcwStore
+mutate typewrite-model-store-value '/^(thm ZcwStore$/,/^(/s/let next (CxPut pick heap (ptr pos) w)/let next (CxPut pick heap (ptr pos) j)/' ZcwStore
+mutate typewrite-model-store-limit '/^(thm ZcwStore$/,/^(/s/let len (at N BiZ)/let len (at n BiZ)/' ZcwStore
+mutate typewrite-path-store-row '/^(thm ZcwStore$/,/^(/s/ZcqPosition word idx at N n j/ZcqPosition word idx at N N j/' ZcwStore
+mutate typewrite-path-store-column '/^(thm ZcwStore$/,/^(/s/PdPlus row Pk6 six/PdPlus row Pk7 six/' ZcwStore
+mutate typewrite-path-store-length '/^(thm ZcwStore$/,/^(/s/JfNat at Pk11 N BiZ/JfNat at Pk11 n BiZ/' ZcwStore
+mutate typewrite-path-store-slice '/^(thm ZcwStore$/,/^(/s/let G (FbAt ptr next)/let G (FbAt ptr heap)/' ZcwStore
+mutate typewrite-path-store-write '/^(thm ZcwStore$/,/^(/s/ptr heap next len F G pos w/ptr heap next len F G pos j/' ZcwStore
+mutate typewrite-path-store-pre '/^(thm ZcwStore$/,/^(/s/FbHere ptr heap len/FbHere ptr next len/' ZcwStore
+mutate typewrite-path-store-post '/^(thm ZcwStore$/,/^(/s/FbHere ptr next len/FbHere ptr heap len/' ZcwStore
+mutate typewrite-path-store-offset '/^(thm ZcwStore$/,/^(/s/CxWrite pick heap (ptr pos) w mux/CxWrite pick heap (ptr (idx j)) w mux/' ZcwStore
+mutate typewrite-path-store-value-written '/^(thm ZcwStore$/,/^(/s/CxWrite pick heap (ptr pos) w mux/CxWrite pick heap (ptr pos) j mux/' ZcwStore
+mutate typewrite-path-store-status '/^(thm ZcwStore$/,/^(/s/let pos (BiS six)/let pos six/' ZcwStore
+mutate typewrite-path-store-later '/^(thm ZcwStore$/,/^(/s/let pos (BiS six)/let pos (BiS (BiS six))/' ZcwStore
+mutate typewrite-path-store-advance '/^(thm ZcwStore$/,/^(/s/PdNext BiS row Pk6 six prior/PdNext BiS row Pk7 six prior/' ZcwStore
+mutate typewrite-path-store-stride '/^(thm ZcwStore$/,/^(/s/FaColumn at n row Pk7 pos/FaColumn at n row Pk6 pos/' ZcwStore
+mutate typewrite-path-store-bound '/^(thm ZcwStore$/,/^(/s/BiSym pos (at n Pk7) column/BiSym pos (at n Pk6) column/' ZcwStore
+mutate typewrite-path-store-width '/^(thm ZcwStore$/,/^(/s/JfEarlier at Pk11 n Pk7 N BiZ/JfEarlier at Pk11 n Pk8 N BiZ/' ZcwStore
+mutate typewrite-path-store-skip '/^(thm ZcwStore$/,/^(/s/CxWrite pick heap (ptr pos) w mux/CxWrite pick heap (ptr six) w mux/' ZcwStore
+change_conclusion ZcwStore '/^(check ZcwStore$/,/^(/s/let pos (BiS (FsSix (idx j)))/let pos (FsSix (idx j))/'
+change_conclusion ZcwStore '/^(check ZcwStore$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk7)/'
+change_conclusion ZcwStore '/^(check ZcwStore$/,/^(/s/(McWordEq (FvAddr word at n) j)/(McWordEq (FvAddr word at n) w)/'
+change_conclusion ZcwStore '/^(check ZcwStore$/,/^(/s/(BiLt pos (at N BiZ))/(BiLt pos (at n BiZ))/'
+change_conclusion ZcwStore '/^(check ZcwStore$/,/^(/s/(McWordEq (next (ptr i)) w)/(McWordEq (heap (ptr i)) w)/'
+change_conclusion ZcwStore '/^(check ZcwStore$/,/^(/s/(Not (McWordEq (word i) (word pos)))/(Not (McWordEq (word i) (word n)))/'
+change_conclusion ZcwStore '/^(check ZcwStore$/,/^(/s/(heap (ptr i))/(heap (ptr pos))/'
+mutate typewrite-path-move-extend '/^(thm ZcwMove$/,/^(/s/split back pre post put/split back pre pre put/' ZcwMove
+mutate typewrite-path-move-domain '/^(thm ZcwMove$/,/^(/s/ZcwKept word idx m s t/ZcwKept word idx m t s/' ZcwMove
+mutate typewrite-path-move-head '/^(thm ZcwMove$/,/^(/s/ZcwHeads m flag s t/ZcwHeads m flag t s/' ZcwMove
+mutate typewrite-path-move-memo '/^(thm ZcwMove$/,/^(/s/ext before after kept/ext after before kept/' ZcwMove
+mutate typewrite-path-move-tag '/^(thm ZcwMove$/,/^(/s/(left A B pairAB) tag/(left A B pairAB) (RwId (word Pk16))/' ZcwMove
+mutate typewrite-path-move-confirmation '/^(thm ZcwMove$/,/^(/s/(right A B pairAB)/(left A B pairAB)/' ZcwMove
+mutate typewrite-path-move-type '/^(thm ZcwMove$/,/^(/s/put ext before after typed/put ext before before typed/' ZcwMove
+mutate typewrite-path-move-basis '/^(thm ZcwMove$/,/^(/s/(let P (MxComplete (MmBasis D) g read s)/(let P (MxComplete (MmBasis D) g read t)/' ZcwMove
+mutate typewrite-path-move-other '/^(thm ZcwMove$/,/^(/s/(heads a b hit)/(heads b a hit)/' ZcwMove
+mutate typewrite-path-move-same '/^(thm ZcwMove$/,/^(/s/(P McW a b)/(P McI a b)/' ZcwMove
+mutate typewrite-path-move-prefix '/^(thm ZcwMove$/,/^(/s/change s t pre post/change t s post pre/' ZcwMove
+change_conclusion ZcwMove '/^(check ZcwMove$/,/^(/s/(ZcwPut m s t j w)/(ZcwPut m t s j w)/'
+change_conclusion ZcwMove '/^(check ZcwMove$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZcwMove '/^(check ZcwMove$/,/^(/s/g read s McI j w/g read t McI j w/'
+change_conclusion ZcwMove '/^(check ZcwMove$/,/^(/s/(MxComplete (MmBasis D) g read s McI j w)/(MxComplete (MmBasis D) g read s McW j w)/'
+change_conclusion ZcwMove '/^(check ZcwMove$/,/^(/s/(ZctSpan D g read word idx raw flag s t)/(ZctSpan D g read word idx raw flag t s)/'
+mutate typewrite-path-raw-base '/^(thm ZcwRaw$/,/^(/s/(let six (FsSix (idx j))/(let six (FsSix (idx w))/' ZcwRaw
+mutate typewrite-path-raw-row '/^(thm ZcwRaw$/,/^(/s/ZcqPosition word idx at N n j/ZcqPosition word idx at n N j/' ZcwRaw
+mutate typewrite-path-raw-column '/^(thm ZcwRaw$/,/^(/s/PdNext BiS (at n BiZ) Pk6 six/PdNext BiS (at n BiZ) Pk7 six/' ZcwRaw
+mutate typewrite-path-raw-old '/^(thm ZcwRaw$/,/^(/s/ZcqAssign word idx F G/ZcqAssign word idx G F/' ZcwRaw
+mutate typewrite-path-raw-word '/^(thm ZcwRaw$/,/^(/s/len pos w range bound/len pos j range bound/' ZcwRaw
+mutate typewrite-path-raw-bound '/^(thm ZcwRaw$/,/^(/s/ZcwFinite inj sep at N n/ZcwFinite inj sep at n N/' ZcwRaw
+mutate typewrite-path-raw-write '/^(thm ZcwRaw$/,/^(/s/ZcwWrite inj sep m s t/ZcwWrite inj sep m t s/' ZcwRaw
+mutate typewrite-path-raw-layout '/^(thm ZcwRaw$/,/^(/s/(left old before pre)/(left new after post)/' ZcwRaw
+mutate typewrite-path-raw-views '/^(thm ZcwRaw$/,/^(/s/(right new after post)/(right old before pre)/' ZcwRaw
+mutate typewrite-path-raw-pointer '/^(thm ZcwRaw$/,/^(/s/(ZcwPut m s t u w)/(ZcwPut m s t j w)/' ZcwRaw
+mutate typewrite-path-raw-hit '/^(thm ZcwRaw$/,/^(/s/(left (McWordEq (G pos) w)/(left (McWordEq (F pos) w)/' ZcwRaw
+change_conclusion ZcwRaw '/^(check ZcwRaw$/,/^(/s/pos (BiS (FsSix (idx j)))/pos (FsSix (idx j))/'
+change_conclusion ZcwRaw '/^(check ZcwRaw$/,/^(/s/(FgAssign word F G len pos w)/(FgAssign word G F len pos w)/'
+change_conclusion ZcwRaw '/^(check ZcwRaw$/,/^(/s/(ZcwPut m s t j w)/(ZcwPut m s t w j)/'
+change_conclusion ZcwRaw '/^(check ZcwRaw$/,/^(/s/(McWordEq (G pos) w)/(McWordEq (F pos) w)/'
+change_conclusion ZcwRaw '/^(check ZcwRaw$/,/^(/s/len (at N BiZ)/len (at n BiZ)/'
+mutate typewrite-path-publish-old '/^(thm ZcwPublish$/,/^(/s/at N F s stride range before/at N F s stride range after/' ZcwPublish
+mutate typewrite-path-publish-new '/^(thm ZcwPublish$/,/^(/s/at N G t stride range after/at N F s stride range before/' ZcwPublish
+mutate typewrite-path-publish-state '/^(thm ZcwPublish$/,/^(/s/(right B (R t) new)/(right A (R s) old)/' ZcwPublish
+mutate typewrite-path-publish-selector '/^(thm ZcwPublish$/,/^(/s/ptr heap pick w stride/ptr heap pick j stride/' ZcwPublish
+mutate typewrite-path-publish-word '/^(thm ZcwPublish$/,/^(/s/n j w F G stride/n w j F G stride/' ZcwPublish
+mutate typewrite-path-publish-stored '/^(thm ZcwPublish$/,/^(/s/(left B (R t) new)/(left A (R s) old)/' ZcwPublish
+mutate typewrite-path-publish-key '/^(thm ZcwPublish$/,/^(/s/s t j w split back preK postK put/s t j w split back postK preK put/' ZcwPublish
+mutate typewrite-path-publish-source '/^(thm ZcwPublish$/,/^(/s/McKeyKeep s t/McKeyKeep t s/' ZcwPublish
+mutate typewrite-path-publish-live '/^(thm ZcwPublish$/,/^(/s/(left (McLive s j) (McLive s w) live)/(right (McLive s j) (McLive s w) live)/' ZcwPublish
+mutate typewrite-path-publish-memos '/^(thm ZcwPublish$/,/^(/s/(right (K t) (M t) post)/(right (K s) (M s) prev)/' ZcwPublish
+mutate typewrite-path-publish-return '/^(thm ZcwPublish$/,/^(/s/give at N n ptr next/give at N n ptr heap/' ZcwPublish
+mutate typewrite-path-publish-syntax '/^(thm ZcwPublish$/,/^(/s/eq after key hit/eq after syntax hit/' ZcwPublish
+mutate typewrite-path-publish-zero '/^(thm ZcwPublish$/,/^(/s/nz (hit/nz (eq/' ZcwPublish
+change_conclusion ZcwPublish '/^(check ZcwPublish$/,/^(/s/CxPut pick heap (ptr pos) w/CxPut pick heap (ptr pos) j/'
+change_conclusion ZcwPublish '/^(check ZcwPublish$/,/^(/s/G (FbAt ptr next)/G (FbAt ptr heap)/'
+change_conclusion ZcwPublish '/^(check ZcwPublish$/,/^(/s/(McSyntax (McRow s j))/(McSyntax (McRow t j))/'
+change_conclusion ZcwPublish '/^(check ZcwPublish$/,/^(/s/(Not (McWordEq w McZero))/(Not (McWordEq j McZero))/'
+change_conclusion ZcwPublish '/^(check ZcwPublish$/,/^(/s/(ZcvSlot word idx raw flag t j w)/(ZcvSlot word idx raw flag s j w)/'
+change_conclusion ZcwPublish '/^(check ZcwPublish$/,/^(/s/(ZctSpan D g read word idx raw flag s t)/(ZctSpan D g read word idx raw flag t s)/'
+mutate typewrite-path-atom-signature '/^(thm ZcwUse$/,/^(/s/(use x a found)/(use a x found)/' ZcwUse
+mutate typewrite-path-atom-found '/^(thm ZcwUse$/,/^(/s/found (D x a)/found (D a x)/' ZcwUse
+mutate typewrite-path-atom-top '/^(thm ZcwLookup$/,/^(/s/(var g a)/(var g KTop)/' ZcwLookup
+mutate typewrite-path-atom-outer '/^(thm ZcwLookup$/,/^(/s/(var g a)/(var KNil a)/' ZcwLookup
+mutate typewrite-path-atom-binder '/^(thm ZcwShift$/,/^(/s/up g a x b/up g b x b/' ZcwShift
+mutate typewrite-path-atom-operand '/^(thm ZcwShift$/,/^(/s/up g a x b/up g a b x/' ZcwShift
+mutate typewrite-path-atom-premise '/^(thm ZcwShift$/,/^(/s/atom I use var up sort/atom I var use up sort/' ZcwShift
+mutate typewrite-path-atom-level '/^(thm ZcwAscend$/,/^(/s/sort g i finite/sort g (UvSucc i) finite/' ZcwAscend
+mutate typewrite-path-atom-context '/^(thm ZcwAscend$/,/^(/s/sort g i finite/sort KNil i finite/' ZcwAscend
+mutate typewrite-path-atom-decoded '/^(thm ZcwLeaf$/,/^(/s/(I g (read s j) (read s w))/(I g (read s w) (read s j))/' ZcwLeaf
+mutate typewrite-path-atom-interpretation '/^(thm ZcwLeaf$/,/^(/s/atom I use var up sort/atom W use var up sort/' ZcwLeaf
+mutate typewrite-path-atom-sort '/^(thm ZcwLeaf$/,/^(/s/atom I use var up sort/atom I use var up pi/' ZcwLeaf
+mutate typewrite-path-atom-checks '/^(thm ZcwLeaf$/,/^(/s/ZcwRules D I W C Q rules/ZcwRules D I W C C rules/' ZcwLeaf
+change_conclusion ZcwUse '/^(check ZcwUse$/,/^(/s/ZcwAtom D KNil x a/ZcwAtom D KNil a x/'
+change_conclusion ZcwLookup '/^(check ZcwLookup$/,/^(/s/KTop (KUp a)/KTop a/'
+change_conclusion ZcwShift '/^(check ZcwShift$/,/^(/s/(KUp x) (KUp b)/x (KUp b)/'
+change_conclusion ZcwShift '/^(check ZcwShift$/,/^(/s/(KUp x) (KUp b)/(KUp x) b/'
+change_conclusion ZcwAscend '/^(check ZcwAscend$/,/^(/s/(UvFinite i)/(UvFinite UvZero)/'
+change_conclusion ZcwAscend '/^(check ZcwAscend$/,/^(/s/(KSort (UvSucc i))/(KSort i)/'
+change_conclusion ZcwLeaf '/^(check ZcwLeaf$/,/^(/s/McI j w/McI w j/'
+change_conclusion ZcwLeaf '/^(check ZcwLeaf$/,/^(/s/McI j w/McW j w/'
+mutate typewrite-model-atom-no-use '/^(def ZcwAtom /,/^(/s/(KUse D I)/(KLookup I)/' ZcwUse
+mutate typewrite-model-atom-no-lookup '/^(def ZcwAtom /,/^(/s/(KLookup I)/(KShift I)/' ZcwUse
+mutate typewrite-model-atom-no-shift '/^(def ZcwAtom /,/^(/s/(KShift I)/(KAscend I)/' ZcwUse
+mutate typewrite-model-atom-no-sort '/^(def ZcwAtom /,/^(/s/(KAscend I)/(KLookup I)/' ZcwUse
+mutate typewrite-model-atom-subject '/^(def ZcwAtom /,/^(/s/(I g x y)/(I g y x)/' ZcwUse
+mutate typewrite-model-atom-context '/^(def ZcwAtom /,/^(/s/(I g x y)/(I KNil x y)/' ZcwLookup
+mutate typewrite-path-app-value '/^(thm ZcwApp$/,/^(/s/let y (term value)/let y (term f)/' ZcwApp
+mutate typewrite-path-app-result '/^(thm ZcwApp$/,/^(/s/let z (term w)/let z (term j)/' ZcwApp
+mutate typewrite-path-app-domain '/^(thm ZcwApp$/,/^(/s/(Q g y d)/(Q g d y)/' ZcwApp
+mutate typewrite-path-app-opening '/^(thm ZcwApp$/,/^(/s/(MfGraphOpen c y)/(MfGraphOpen y c)/' ZcwApp
+mutate typewrite-path-app-syntax '/^(thm ZcwApp$/,/^(/s/McReverse (term j)/McReverse (term w)/' ZcwApp
+mutate typewrite-path-app-dispatch '/^(thm ZcwApp$/,/^(/s/app g x y z/app g y x z/' ZcwApp
+mutate typewrite-path-app-synth '/^(thm ZcwApp$/,/^(/s/f ty synth I/f h synth I/' ZcwApp
+mutate typewrite-path-app-head '/^(thm ZcwApp$/,/^(/s/ty h head I/ty f head I/' ZcwApp
+mutate typewrite-path-app-product '/^(thm ZcwApp$/,/^(/s/accept (term a) (term b)/accept (term b) (term a)/' ZcwApp
+mutate typewrite-path-app-argument '/^(thm ZcwApp$/,/^(/s/(Q g y (term a))/(Q g x (term a))/' ZcwApp
+mutate typewrite-path-app-check '/^(thm ZcwApp$/,/^(/s/check I W C Q/check I W Q C/' ZcwApp
+change_conclusion ZcwApp '/^(check ZcwApp$/,/^(/s/(child McI f ty)/(child McI f h)/'
+change_conclusion ZcwApp '/^(check ZcwApp$/,/^(/s/(child McW ty h)/(child McW f h)/'
+change_conclusion ZcwApp '/^(check ZcwApp$/,/^(/s/(KApp (term f) (term value))/(KApp (term value) (term f))/'
+change_conclusion ZcwApp '/^(check ZcwApp$/,/^(/s/(MrRun D g (term value) (term a))/(MrRun D g (term a) (term value))/'
+change_conclusion ZcwApp '/^(check ZcwApp$/,/^(/s/(MfGraphOpen (term b) (term value) (term w))/(MfGraphOpen (term a) (term value) (term w))/'
+change_conclusion ZcwApp '/^(check ZcwApp$/,/^(/s/(MmOpen D g read s McI j w)/(MmOpen D g read s McW j w)/'
+mutate typewrite-model-app-form '/^(def ZcwApply /,/^(/s/KApp (term f) (term value)/KApp (term value) (term f)/' ZcwApp
+mutate typewrite-model-app-function '/^(def ZcwApply /,/^(/s/child McI f ty/child McI value ty/' ZcwApp
+mutate typewrite-model-app-reduce '/^(def ZcwApply /,/^(/s/child McW ty h/child McI ty h/' ZcwApp
+mutate typewrite-model-app-product '/^(def ZcwApply /,/^(/s/KPi (term a) (term b)/KPi (term b) (term a)/' ZcwApp
+mutate typewrite-model-app-check '/^(def ZcwApply /,/^(/s/MrRun D g (term value) (term a)/MrRun D g (term value) (term b)/' ZcwApp
+mutate typewrite-model-app-argument '/^(def ZcwApply /,/^(/s/MfGraphOpen (term b) (term value)/MfGraphOpen (term b) (term f)/' ZcwApp
+mutate typewrite-model-app-answer '/^(def ZcwApply /,/^(/s/(term value) (term w)/(term value) (term j)/' ZcwApp
+mutate typewrite-model-let-value '/^(def ZcwLocal /,/^(/s/(KLet (term value) (term body))/(KLet (term ann) (term body))/' ZcwLet
+mutate typewrite-model-let-subject '/^(def ZcwLocal /,/^(/s/(McSame (term j)/(McSame (term w)/' ZcwLet
+mutate typewrite-model-let-zero '/^(def ZcwLocal /,/^(/s/(-> (McWordEq ann McZero) (child/(-> (McWordEq value McZero) (child/' ZcwLet
+mutate typewrite-model-let-nonzero '/^(def ZcwLocal /,/^(/s/(Not (McWordEq ann McZero))/(McWordEq ann McZero)/' ZcwLet
+mutate typewrite-model-let-untyped '/^(def ZcwLocal /,/^(/s/(child McI value ty) //' ZcwLet
+mutate typewrite-model-let-annotation '/^(def ZcwLocal /,/^(/s/(child McI ann ty)/(child McI value ty)/' ZcwLet
+mutate typewrite-model-let-head '/^(def ZcwLocal /,/^(/s/(child McW ty h)/(child McI ty h)/' ZcwLet
+mutate typewrite-model-let-sort '/^(def ZcwLocal /,/^(/s/(McSame (term h) (KSort u)) //' ZcwLet
+mutate typewrite-model-let-check '/^(def ZcwLocal /,/^(/s/(MrRun D g (term value) (term ann)) //' ZcwLet
+mutate typewrite-model-let-reversed '/^(def ZcwLocal /,/^(/s/(MrRun D g (term value) (term ann))/(MrRun D g (term ann) (term value))/' ZcwLet
+mutate typewrite-model-let-open '/^(def ZcwLocal /,/^(/s/(MfGraphOpen (term body) (term value) (term opened))/(MfGraphOpen (term body) (term ann) (term opened))/' ZcwLet
+mutate typewrite-model-let-body '/^(def ZcwLocal /,/^(/s/(child McI opened w)/(child McI body w)/' ZcwLet
+mutate typewrite-model-let-result '/^(def ZcwLocal /,/^(/s/(child McI opened w)/(child McI opened j)/' ZcwLet
+mutate typewrite-path-let-target '/^(thm ZcwLet$/,/^(/s/let result (I g (term j) (term w))/let result (W g (term j) (term w))/' ZcwLet
+mutate typewrite-path-let-history '/^(thm ZcwLet$/,/^(/s/ZcsSupply D g read s k x y input/ZcsSupply D g read s k y x input/' ZcwLet
+mutate typewrite-path-let-slot '/^(thm ZcwLet$/,/^(/s/let x (term ann)/let x (term value)/' ZcwLet
+mutate typewrite-path-let-sentinel '/^(thm ZcwLet$/,/^(/s/let none (McWordEq ann McZero)/let none (McWordEq value McZero)/' ZcwLet
+mutate typewrite-path-let-inferred '/^(thm ZcwLet$/,/^(/s/call McI value ty got/call McI ann ty got/' ZcwLet
+mutate typewrite-path-let-plain '/^(thm ZcwLet$/,/^(/s/inl plain present/inr plain present/' ZcwLet
+mutate typewrite-path-let-annotated '/^(thm ZcwLet$/,/^(/s/inr plain present/inl plain present/' ZcwLet
+mutate typewrite-path-let-declaration '/^(thm ZcwLet$/,/^(/s/call McI ann ty got/call McI value ty got/' ZcwLet
+mutate typewrite-path-let-read '/^(thm ZcwLet$/,/^(/s/call McW ty h head/call McW ann h head/' ZcwLet
+mutate typewrite-path-let-relation '/^(thm ZcwLet$/,/^(/s/kind (W g (term ty))/kind (C g (term ty))/' ZcwLet
+mutate typewrite-path-let-level '/^(thm ZcwLet$/,/^(/s/take u (fn B Prop/take UvZero (fn B Prop/' ZcwLet
+mutate typewrite-path-let-check '/^(thm ZcwLet$/,/^(/s/run I W C Q rules/run I W C I rules/' ZcwLet
+mutate typewrite-path-let-order '/^(thm ZcwLet$/,/^(/s/let tested (And (level x) (Q g y x))/let tested (And (level x) (Q g x y))/' ZcwLet
+mutate typewrite-path-let-term '/^(thm ZcwLet$/,/^(/s/(KLet y z) form/(KLet z y) form/' ZcwLet
+mutate typewrite-path-let-guard '/^(thm ZcwLet$/,/^(/s/local g level none x y z/local g level (Not none) x y z/' ZcwLet
+mutate typewrite-path-let-body '/^(thm ZcwLet$/,/^(/s/local g level none x y z/local g level none x z y/' ZcwLet
+mutate typewrite-path-let-opening '/^(thm ZcwLet$/,/^(/s/MfSeq (MfGraphOpen z y)/MfSeq (MfGraphOpen y z)/' ZcwLet
+mutate typewrite-path-let-child '/^(thm ZcwLet$/,/^(/s/give (term opened) open/give (term body) open/' ZcwLet
+mutate typewrite-path-let-result '/^(thm ZcwLet$/,/^(/s/call McI opened w infer/call McI opened j infer/' ZcwLet
+change_conclusion ZcwLet '/^(check ZcwLet$/,/^(/s/ZcwLocal D g read s j w/ZcwLocal D KNil read s j w/'
+change_conclusion ZcwLet '/^(check ZcwLet$/,/^(/s/ZcwLocal D g read s j w/ZcwLocal D g read s w j/'
+change_conclusion ZcwLet '/^(check ZcwLet$/,/^(/s/MmOpen D g read s McI j w/MmOpen D g read s McW j w/'
+change_conclusion ZcwLet '/^(check ZcwLet$/,/^(/s/MmOpen D g read s McI j w/MmOpen D g read s McI j j/'
+change_conclusion ZcwLet '/^(check ZcwLet$/,/^(/s/MmOpen D g read s McI j w/MmOpen D g read s McI w j/'
+mutate typewrite-model-binders-hypothesis '/^(def ZcwUnder /,/^(/s/(I g (BqConst v) A)/(I g A (BqConst v))/' ZcwBind
+mutate typewrite-model-binders-context '/^(def ZcwUnder /,/^(/s/(I g (BqConst v) A)/(I KNil (BqConst v) A)/' ZcwBind
+mutate typewrite-model-binders-inference '/^(def ZcwUnder /,/^(/s/I g x y/I g y x/' ZcwBind
+mutate typewrite-model-binders-head '/^(def ZcwUnder /,/^(/s/W g x y/W g y x/' ZcwBind
+mutate typewrite-model-binders-local '/^(def ZcwUnder /,/^(/s/(I g (BqConst v) A)//' ZcwBind
+mutate typewrite-model-binders-domain '/^(def ZcwBinder /,/^(/s/let A (read s a)/let A (read s b)/' ZcwBind
+mutate typewrite-model-binders-body '/^(def ZcwBinder /,/^(/s/let B (read s b)/let B (read s a)/' ZcwBind
+mutate typewrite-model-binders-type '/^(def ZcwBinder /,/^(/s/McI a ty/McW a ty/' ZcwBind
+mutate typewrite-model-binders-reduction '/^(def ZcwBinder /,/^(/s/McW ty h/McW a h/' ZcwBind
+mutate typewrite-model-binders-sort '/^(def ZcwBinder /,/^(/s/(read s h) (KSort i)/(read s ty) (KSort i)/' ZcwBind
+mutate typewrite-model-binders-closed '/^(def ZcwBinder /,/^(/s/(MlClosed A)/(MlClosed B)/' ZcwBind
+mutate typewrite-model-binders-inf '/^(def ZcwBinder /,/^(/s/(under v McI)/(under v McW)/' ZcwBind
+mutate typewrite-model-binders-cod '/^(def ZcwBinder /,/^(/s/(under v McW)/(under v McC)/' ZcwBind
+mutate typewrite-model-binders-pi '/^(def ZcwBinder /,/^(/s/KPi A B/KPi B A/' ZcwBind
+mutate typewrite-model-binders-bound '/^(def ZcwBinder /,/^(/s/(UvBounded i) (UvBounded k)/(UvBounded i) (UvBounded i)/' ZcwBind
+mutate typewrite-model-binders-open '/^(def ZcwBinder /,/^(/s/(cod v x k)/(cod v B k)/' ZcwBind
+mutate typewrite-model-binders-universe '/^(def ZcwBinder /,/^(/s/UvIMax i k/UvIMax k i/' ZcwBind
+mutate typewrite-model-binders-level '/^(def ZcwBinder /,/^(/s/(KSort l)/(KSort k)/' ZcwBind
+mutate typewrite-model-binders-lam '/^(def ZcwBinder /,/^(/s/(KLam A B)/(KLam B A)/' ZcwBind
+mutate typewrite-model-binders-close '/^(def ZcwBinder /,/^(/s/MlAbstract infer MlGraphClose z/MlAbstract infer MlGraphClose B/' ZcwBind
+mutate typewrite-model-binders-output '/^(def ZcwBinder /,/^(/s/KPi A z/KPi B z/' ZcwBind
+mutate typewrite-path-binders-rules '/^(thm ZcwBind$/,/^(/s/ZcwRules D I W C Q rules/ZcwRules D I C W Q rules/' ZcwBind
+mutate typewrite-path-binders-pi '/^(thm ZcwBind$/,/^(/s/let form (right (MlForm/let form (left (MlForm/' ZcwBind
+mutate typewrite-path-binders-lam '/^(thm ZcwBind$/,/^(/s/intro g infer A B i z/intro g infer B A i z/' ZcwBind
+mutate typewrite-path-binders-domain '/^(thm ZcwBind$/,/^(/s/ty type I W C Q rules hits/ty type I W C Q rules/' ZcwBind
+mutate typewrite-path-binders-head '/^(thm ZcwBind$/,/^(/s/ty h head I W C Q rules hits/a h head I W C Q rules hits/' ZcwBind
+mutate typewrite-path-binders-sort '/^(thm ZcwBind$/,/^(/s/level (W g (read s ty))/level (W g (read s a))/' ZcwBind
+mutate typewrite-path-binders-fresh '/^(thm ZcwBind$/,/^(/s/call I W C Q rules hyp/call I W C Q rules/' ZcwBind
+mutate typewrite-path-binders-local '/^(thm ZcwBind$/,/^(/s/typed v hyp x t first/typed v hyp t x first/' ZcwBind
+mutate typewrite-path-binders-reduce '/^(thm ZcwBind$/,/^(/s/second I W C Q rules hyp/second I W C Q rules/' ZcwBind
+mutate typewrite-path-binders-bounds '/^(thm ZcwBind$/,/^(/s/closed bi bk sorted/closed bk bi sorted/' ZcwBind
+mutate typewrite-path-binders-imax '/^(thm ZcwBind$/,/^(/s/cod A B i k l closed/cod A B i l k closed/' ZcwBind
+mutate typewrite-path-binders-type '/^(thm ZcwBind$/,/^(/s/intro g infer A B i z (read s w)/intro g infer A B i z (read s j)/' ZcwBind
+mutate typewrite-path-binders-abstract '/^(thm ZcwBind$/,/^(/s/each (McReverse (read s w) (KPi A z) output)/each output/' ZcwBind
+change_conclusion ZcwBind '/^(check ZcwBind$/,/^(/s/(I g (BqConst v) A)/(I g (BqConst v) x)/'
+change_conclusion ZcwBind '/^(check ZcwBind$/,/^(/s/(MlClosed A)//'
+change_conclusion ZcwBind '/^(check ZcwBind$/,/^(/s/(UvBounded i) (UvBounded k)/(UvBounded k)/'
+change_conclusion ZcwBind '/^(check ZcwBind$/,/^(/s/(UvSame l (UvIMax i k))/(UvSame l i)/'
+change_conclusion ZcwBind '/^(check ZcwBind$/,/^(/s/(MlEach MfGraphOpen B (MlAbstract infer MlGraphClose z))/(MlEach MfGraphOpen B (MlAbstract infer MlGraphClose A))/'
+change_conclusion ZcwBind '/^(check ZcwBind$/,/^(/s/MmOpen D g read s McI j w/MmOpen D g read s McW j w/'
+mutate typewrite-path-fresh-open '/^(thm ZcwFresh$/,/^(/s/MmProject D g read s McI j w/MmProject D g read s McI w j/' ZcwFresh
+mutate typewrite-path-fresh-leaf '/^(thm ZcwFresh$/,/^(/s/ZcwLeaf D g read s j w/ZcwLeaf D g read s w j/' ZcwFresh
+mutate typewrite-path-fresh-apply '/^(thm ZcwFresh$/,/^(/s/ZcwApp D g read s j w/ZcwLet D g read s j w/' ZcwFresh
+mutate typewrite-path-fresh-local '/^(thm ZcwFresh$/,/^(/s/ZcwLet D g read s j w/ZcwApp D g read s j w/' ZcwFresh
+mutate typewrite-path-fresh-binder '/^(thm ZcwFresh$/,/^(/s/ZcwBind D g read s j w/ZcwBind D g read s w j/' ZcwFresh
+change_conclusion ZcwFresh '/^(check ZcwFresh$/,/^(/s/(McLive s w)/(McLive s j)/'
+change_conclusion ZcwFresh '/^(check ZcwFresh$/,/^(/s/(ZcwAtom D g (read s j) (read s w))/(ZcwAtom D g (read s w) (read s j))/'
+change_conclusion ZcwFresh '/^(check ZcwFresh$/,/^(/s/(ZcwBinder D g read s j w)/(ZcwBinder D g read s w j)/'
+change_conclusion ZcwFresh '/^(check ZcwFresh$/,/^(/s/(MxOpen (MmBasis D) g read s McI j w)/(MxOpen (MmBasis D) g read s McI w j)/'
+mutate typewrite-model-fresh-live '/^(def ZcwBranch /,/^(/s/McLive s w/McLive s j/' ZcwFresh
+mutate typewrite-model-fresh-atom '/^(def ZcwBranch /,/^(/s/ZcwAtom D g (read s j) (read s w)/ZcwAtom D g (read s w) (read s j)/' ZcwFresh
+mutate typewrite-model-fresh-app '/^(def ZcwBranch /,/^(/s/ZcwApply D g read s j w/ZcwApply D g read s w j/' ZcwFresh
+mutate typewrite-model-fresh-let '/^(def ZcwBranch /,/^(/s/ZcwLocal D g read s j w/ZcwLocal D g read s w j/' ZcwFresh
+mutate typewrite-model-fresh-local '/^(def ZcwBranch /,/^(/s/ZcwBinder D g read s j w/ZcwApply D g read s j w/' ZcwFresh
+mutate typewrite-path-child-run '/^(thm ZcwChild$/,/^(/s/ZcvRun inj sep D g read word idx raw flag o r t x a/ZcvRun inj sep D g read word idx raw flag o r t a x/' ZcwChild
+mutate typewrite-path-child-compile '/^(thm ZcwChild$/,/^(/s/ZcuAccept inj sep D g read word idx raw flag r t x a/ZcuAccept inj sep D g read word idx raw flag r s x a/' ZcwChild
+mutate typewrite-path-child-checked '/^(thm ZcwChild$/,/^(/s/MmAccept D g read x a r t accepted/MmAccept D g read x a t r accepted/' ZcwChild
+mutate typewrite-path-child-initial '/^(thm ZcwChild$/,/^(/s/ZcuInitial inj sep D g read word idx raw flag o r/ZcuInitial inj sep D g read word idx raw flag o t/' ZcwChild
+mutate typewrite-path-child-equality '/^(thm ZcwChild$/,/^(/s/p t y a equal/p t a y equal/' ZcwChild
+mutate typewrite-path-child-infer '/^(thm ZcwChild$/,/^(/s/r p t infer compare/r p t compare infer/' ZcwChild
+mutate typewrite-path-child-through '/^(thm ZcwChild$/,/^(/s/r t s interval tail/r t s interval interval/' ZcwChild
+mutate typewrite-path-child-path '/^(thm ZcwChild$/,/^(/s/separate codes clean through/separate codes clean interval/' ZcwChild
+mutate typewrite-path-child-term '/^(thm ZcwChild$/,/^(/s/r s x start path term/r s a start path term/' ZcwChild
+mutate typewrite-path-child-type '/^(thm ZcwChild$/,/^(/s/r s a start path goal/r s a start path term/' ZcwChild
+mutate typewrite-path-child-transport '/^(thm ZcwChild$/,/^(/s/keepA (MrRun D g (read s x))/keepA (MrRun D g (read r x))/' ZcwChild
+mutate typewrite-path-child-proof '/^(thm ZcwChild$/,/^(/s/keepX (fn v KT (MrRun D g v (read r a))) child/keepX (fn v KT (MrRun D g v (read s a))) child/' ZcwChild
+change_conclusion ZcwChild '/^(check ZcwChild$/,/^(/s/(McInit read o)/(McInit read r)/'
+change_conclusion ZcwChild '/^(check ZcwChild$/,/^(/s/(Not (McWordEq (m o McZero Rw0) (word Pk16)))/(McWordEq (m o McZero Rw0) (word Pk16))/'
+change_conclusion ZcwChild '/^(check ZcwChild$/,/^(/s/raw flag o r/raw flag o t/'
+change_conclusion ZcwChild '/^(check ZcwChild$/,/^(/s/raw flag r t x a/raw flag r t a x/'
+change_conclusion ZcwChild '/^(check ZcwChild$/,/^(/s/raw flag t s/raw flag s t/'
+change_conclusion ZcwChild '/^(check ZcwChild$/,/^(/s/MrRun D g (read s x) (read s a)/MrRun D g (read r x) (read r a)/'
+change_conclusion ZcwChild '/^(check ZcwChild$/,/^(/s/MrRun D g (read s x) (read s a)/MrRun D g (read s a) (read s x)/'
+mutate typewrite-model-cache-free '/^(def ZcwCache /,/^(/s/(F (BiS (BiS (BiS (BiS (idx j))))))/(F (BiS (BiS (BiS (idx j)))))/' ZcwHit
+mutate typewrite-model-cache-slot '/^(def ZcwCache /,/^(/s/(F (BiS (FsSix (idx j))))/(F (FsSix (idx j)))/' ZcwHit
+mutate typewrite-model-cache-zero '/^(def ZcwCache /,/^(/s/(Not (McWordEq slot McZero))/(McWordEq slot McZero)/' ZcwHit
+mutate typewrite-model-cache-return '/^(def ZcwCache /,/^(/s/(McWordEq slot w)/(McWordEq slot j)/' ZcwHit
+mutate typewrite-model-cache-constant '/^(def ZcwCache /,/^(/s/(McWordEq slot w)/(McWordEq w w)/' ZcwHit
+mutate typewrite-path-hit-closed '/^(thm ZcwHit$/,/^(/s/let closed (McWordEq (F (BiS (BiS (BiS (BiS (idx j))))))/let closed (McWordEq (F (BiS (BiS (BiS (idx j)))))/' ZcwHit
+mutate typewrite-path-hit-slot '/^(thm ZcwHit$/,/^(/s/let slot (F (BiS (FsSix (idx j))))/let slot (F (FsSix (idx j)))/' ZcwHit
+mutate typewrite-path-hit-cached '/^(thm ZcwHit$/,/^(/s/cached (ZcwCache idx F j w)/cached (ZcwCache idx F w j)/' ZcwHit
+mutate typewrite-path-hit-syntax '/^(thm ZcwHit$/,/^(/s/syntax (McSyntax (McRow s j))/syntax (McSyntax (McRow s w))/' ZcwHit
+mutate typewrite-path-hit-row '/^(thm ZcwHit$/,/^(/s/give at N n ptr heap/give at N N ptr heap/' ZcwHit
+mutate typewrite-path-hit-address '/^(thm ZcwHit$/,/^(/s/give at N n ptr heap/give at N n ptr F/' ZcwHit
+mutate typewrite-path-hit-guard '/^(thm ZcwHit$/,/^(/s/right nz value fields/left nz value fields/' ZcwHit
+mutate typewrite-path-hit-value '/^(thm ZcwHit$/,/^(/s/left nz value fields/right nz value fields/' ZcwHit
+mutate typewrite-path-hit-known '/^(thm ZcwHit$/,/^(/s/let value (McWordEq slot w)/let value (McWordEq slot j)/' ZcwHit
+mutate typewrite-path-hit-output '/^(thm ZcwHit$/,/^(/s/let result (ZcvSlot word idx raw flag s j w)/let result (ZcvSlot word idx raw flag s w j)/' ZcwHit
+change_conclusion ZcwHit '/^(check ZcwHit$/,/^(/s/McSyntax (McRow s j)/McSyntax (McRow s w)/'
+change_conclusion ZcwHit '/^(check ZcwHit$/,/^(/s/ZcwCache idx F j w/ZcwCache idx F j j/'
+change_conclusion ZcwHit '/^(check ZcwHit$/,/^(/s/(F (BiS (BiS (BiS (BiS (idx j))))))/(F (BiS (BiS (BiS (idx j)))))/'
+change_conclusion ZcwHit '/^(check ZcwHit$/,/^(/s/ZcvSlot word idx raw flag s j w/ZcvSlot word idx raw flag s w j/'
+mutate typewrite-model-vacant-free '/^(def ZcwVacant /,/^(/s/(F (BiS (BiS (BiS (BiS (idx j))))))/(F (BiS (BiS (BiS (idx j)))))/' ZcwStart
+mutate typewrite-model-vacant-slot '/^(def ZcwVacant /,/^(/s/(F (BiS (FsSix (idx j))))/(F (FsSix (idx j)))/' ZcwStart
+mutate typewrite-model-vacant-nonzero '/^(def ZcwVacant /,/^(/s/(McWordEq (F (BiS (FsSix (idx j)))) McZero)/(Not (McWordEq (F (BiS (FsSix (idx j)))) McZero))/' ZcwStart
+mutate typewrite-model-vacant-base '/^(def ZcwVacant /,/^(/s/(F (BiS (FsSix (idx j))))/(F (idx j))/' ZcwStart
+mutate typewrite-path-start-closed '/^(thm ZcwStart$/,/^(/s/let closed (McWordEq (F (BiS (BiS (BiS (BiS (idx j))))))/let closed (McWordEq (F (BiS (BiS (BiS (idx j)))))/' ZcwStart
+mutate typewrite-path-start-index '/^(thm ZcwStart$/,/^(/s/let pos (BiS (FsSix (idx j)))/let pos (FsSix (idx j))/' ZcwStart
+mutate typewrite-path-start-image '/^(thm ZcwStart$/,/^(/s/ZcrImage raw flag word idx at N F s/ZcrImage raw flag word idx at n F s/' ZcwStart
+mutate typewrite-path-start-heap '/^(thm ZcwStart$/,/^(/s/ZcrImage raw flag word idx at N F s/ZcrImage raw flag word idx at N heap s/' ZcwStart
+mutate typewrite-path-start-view '/^(thm ZcwStart$/,/^(/s/RwMemos m Rw6 Rw7 flag s/RwMemos m Rw7 Rw6 flag s/' ZcwStart
+mutate typewrite-path-start-read '/^(thm ZcwStart$/,/^(/s/ZcvRead m s word idx at N F n j/ZcvRead m s word idx at N F N j/' ZcwStart
+mutate typewrite-path-start-value '/^(thm ZcwStart$/,/^(/s/let entry (McWordEq (F pos) (m s j Rw7))/let entry (McWordEq (F pos) (m s j Rw6))/' ZcwStart
+mutate typewrite-path-start-input '/^(thm ZcwStart$/,/^(/s/vacant (ZcwVacant idx F j)/vacant (ZcwVacant idx heap j)/' ZcwStart
+mutate typewrite-path-start-actual '/^(thm ZcwStart$/,/^(/s/zero (empty (F pos))/zero (empty (heap pos))/' ZcwStart
+mutate typewrite-path-start-project '/^(thm ZcwStart$/,/^(/s/right bound entry info empty zero/left bound entry info empty zero/' ZcwStart
+change_conclusion ZcwStart '/^(check ZcwStart$/,/^(/s/ZcwVacant idx F j/ZcwVacant idx heap j/'
+change_conclusion ZcwStart '/^(check ZcwStart$/,/^(/s/McLive s j/McLive s McZero/'
+change_conclusion ZcwStart '/^(check ZcwStart$/,/^(/s/(F (BiS (BiS (BiS (BiS (idx j))))))/(F (BiS (BiS (BiS (idx j)))))/'
+change_conclusion ZcwStart '/^(check ZcwStart$/,/^(/s/s j Rw7/s j Rw6/'
+mutate typewrite-path-exit-ptr '/^(thm ZcwExitOk$/,/^(/s/CxPut pick heap (ptr (BiS (FsSix (idx j)))) w/CxPut pick heap (ptr (FsSix (idx j))) w/' ZcwExitOk
+mutate typewrite-path-exit-result '/^(thm ZcwExitOk$/,/^(/s/let G (FbAt ptr next)/let G (FbAt ptr heap)/' ZcwExitOk
+mutate typewrite-path-exit-term '/^(thm ZcwExitOk$/,/^(/s/ZcwFresh D g read s j w branch/ZcwFresh D g read s w j branch/' ZcwExitOk
+mutate typewrite-path-exit-type '/^(thm ZcwExitOk$/,/^(/s/at N n j w ptr heap pick$/at N n j y ptr heap pick/' ZcwExitOk
+mutate typewrite-path-exit-heap '/^(thm ZcwExitOk$/,/^(/s/base mux before after/base mux after before/' ZcwExitOk
+mutate typewrite-path-exit-source '/^(thm ZcwExitOk$/,/^(/s/slot (ZcvSlot word idx raw flag t j)/slot (ZcvSlot word idx raw flag s j)/' ZcwExitOk
+mutate typewrite-path-exit-equality '/^(thm ZcwExitOk$/,/^(/s/eqY (fn v MsWord (And span (slot v)))/eqY (fn v MsWord (And span (slot w)))/' ZcwExitOk
+change_conclusion ZcwExitOk '/^(check ZcwExitOk$/,/^(/s/ZcwBranch D g read s j w/ZcwBranch D g read t j w/'
+change_conclusion ZcwExitOk '/^(check ZcwExitOk$/,/^(/s/(ZcrRep raw flag word at N F s)/(ZcrRep raw flag word at N F t)/'
+change_conclusion ZcwExitOk '/^(check ZcwExitOk$/,/^(/s/ptr heap pick j w t y/ptr heap pick j y t w/'
+change_conclusion ZcwExitOk '/^(check ZcwExitOk$/,/^(/s/(idx w)/(idx j)/'
+change_conclusion ZcwExitOk '/^(check ZcwExitOk$/,/^(/s/(ZcvSlot word idx raw flag t j y)/(ZcvSlot word idx raw flag t j w)/'
+mutate typewrite-model-exit-offset '/^(def ZcwExit /,/^(/s/(BiS (FsSix (idx j)))/(FsSix (idx j))/' ZcwExitOk
+mutate typewrite-model-exit-value '/^(def ZcwExit /,/^(/s/(FsSix (idx j)))) w/(FsSix (idx j)))) j/' ZcwExitOk
+mutate typewrite-model-exit-closure '/^(def ZcwExit /,/^(/s/(idx w)/(idx j)/' ZcwExitOk
+mutate typewrite-model-exit-guard '/^(def ZcwExit /,/^(/s/(Not (McWordEq w McZero))/(Not (McWordEq y McZero))/' ZcwExitOk
+mutate typewrite-model-exit-after '/^(def ZcwExit /,/^(/s/(FbAt ptr next)/(FbAt ptr heap)/' ZcwExitOk
+mutate typewrite-model-exit-result '/^(def ZcwExit /,/^(/s/(McWordEq w y)/(McWordEq j y)/' ZcwExitOk
+mutate typewrite-path-miss-entry '/^(thm ZcwMissOk$/,/^(/s/ZcwExitOk inj sep D g read word idx raw flag s t/ZcwExitOk inj sep D g read word idx raw flag r t/' ZcwMissOk
+mutate typewrite-path-miss-row '/^(thm ZcwMissOk$/,/^(/s/s t at N n j w/s t at N n j y/' ZcwMissOk
+mutate typewrite-path-miss-store '/^(thm ZcwMissOk$/,/^(/s/w ptr heap pick y/w ptr heap pick w/' ZcwMissOk
+mutate typewrite-path-miss-post '/^(thm ZcwMissOk$/,/^(/s/mux before syntax branch decode exit/mux before syntax branch decode before/' ZcwMissOk
+mutate typewrite-path-miss-span '/^(thm ZcwMissOk$/,/^(/s/ZcvJoin D g read word idx raw flag r s t/ZcvJoin D g read word idx raw flag r t s/' ZcwMissOk
+mutate typewrite-path-miss-order '/^(thm ZcwMissOk$/,/^(/s/interval last/last interval/' ZcwMissOk
+change_conclusion ZcwMissOk '/^(check ZcwMissOk$/,/^(/s/(ZctSpan D g read word idx raw flag r s)/(ZctSpan D g read word idx raw flag s r)/'
+change_conclusion ZcwMissOk '/^(check ZcwMissOk$/,/^(/s/(ZcwBranch D g read s j w)/(ZcwBranch D g read r j w)/'
+change_conclusion ZcwMissOk '/^(check ZcwMissOk$/,/^(/s/(ZcwExit raw flag word idx at N ptr heap pick j w t y)/(ZcwExit raw flag word idx at N ptr heap pick j w s y)/'
+change_conclusion ZcwMissOk '/^(check ZcwMissOk$/,/^(/s/(ZcvSlot word idx raw flag t j y)/(ZcvSlot word idx raw flag r j y)/'
+mutate typewrite-model-miss-before '/^(def ZcwMiss /,/^(/s/ZctSpan D g read word idx raw flag r s/ZctSpan D g read word idx raw flag s r/' ZcwMissOk
+mutate typewrite-model-miss-stride '/^(def ZcwMiss /,/^(/s/JfStride at Pk11/JfStride at Pk7/' ZcwMissOk
+mutate typewrite-model-miss-bound '/^(def ZcwMiss /,/^(/s/BiLt n N/BiLt N n/' ZcwMissOk
+mutate typewrite-model-miss-key '/^(def ZcwMiss /,/^(/s/FvAddr word at n/FvAddr word at N/' ZcwMissOk
+mutate typewrite-model-miss-heap '/^(def ZcwMiss /,/^(/s/ZcrRep raw flag word at N F s/ZcrRep raw flag word at N F r/' ZcwMissOk
+mutate typewrite-model-miss-branch '/^(def ZcwMiss /,/^(/s/ZcwBranch D g read s j w/ZcwBranch D g read s j y/' ZcwMissOk
+mutate typewrite-model-miss-decoded '/^(def ZcwMiss /,/^(/s/McDecode read t/McDecode read s/' ZcwMissOk
+mutate typewrite-model-miss-exit '/^(def ZcwMiss /,/^(/s/ptr heap pick j w t y/ptr heap pick j y t w/' ZcwMissOk
+mutate typewrite-path-infer-idle '/^(thm ZcwInferOk$/,/^(/s/(idle r)/(idle t)/' ZcwInferOk
+mutate typewrite-path-infer-cached '/^(thm ZcwInferOk$/,/^(/s/flag r j y at N n ptr heap/flag r j y at N N ptr heap/' ZcwInferOk
+mutate typewrite-path-infer-field '/^(thm ZcwInferOk$/,/^(/s/ZcvSlotOk word idx raw flag r j y/ZcvSlotOk word idx raw flag r y j/' ZcwInferOk
+mutate typewrite-path-infer-observed '/^(thm ZcwInferOk$/,/^(/s/closed (slot r) entry/closed (slot t) entry/' ZcwInferOk
+mutate typewrite-path-infer-span '/^(thm ZcwInferOk$/,/^(/s/(span r) (slot r) idleSpan observed/(span r) (slot t) idleSpan observed/' ZcwInferOk
+mutate typewrite-path-infer-transport '/^(thm ZcwInferOk$/,/^(/s/still (fn p MsState (And (span p) (slot p)))/still (fn p MsState (And (span p) (slot r)))/' ZcwInferOk
+mutate typewrite-path-infer-vacant '/^(thm ZcwInferOk$/,/^(/s/flag r j at N n ptr heap stride/flag r y at N n ptr heap stride/' ZcwInferOk
+mutate typewrite-path-infer-empty '/^(thm ZcwInferOk$/,/^(/s/(And closed (McWordEq (m r j Rw7) McZero)) start/(And closed (McWordEq (m r j Rw6) McZero)) start/' ZcwInferOk
+mutate typewrite-path-infer-result '/^(thm ZcwInferOk$/,/^(/s/r t j y split back miss/r t j j split back miss/' ZcwInferOk
+change_conclusion ZcwInferOk '/^(check ZcwInferOk$/,/^(/s/(McSyntax (McRow r j))/(McSyntax (McRow t j))/'
+change_conclusion ZcwInferOk '/^(check ZcwInferOk$/,/^(/s/(ZcwCache idx F j y)/(ZcwCache idx F y j)/'
+change_conclusion ZcwInferOk '/^(check ZcwInferOk$/,/^(/s/(MsReturn r t)/(MsReturn t r)/'
+change_conclusion ZcwInferOk '/^(check ZcwInferOk$/,/^(/s/(ZcwVacant idx F j)/(ZcwVacant idx F y)/'
+change_conclusion ZcwInferOk '/^(check ZcwInferOk$/,/^(/s/(McLive r j)/(McLive r y)/'
+change_conclusion ZcwInferOk '/^(check ZcwInferOk$/,/^(/s/(ZcvSlot word idx raw flag t j y)/(ZcvSlot word idx raw flag r j y)/'
+mutate typewrite-model-infer-owner '/^(def ZcwInfer /,/^(/s/McWordEq (FvAddr word at n) j/McWordEq (FvAddr word at n) y/' ZcwInferOk
+mutate typewrite-model-infer-state '/^(def ZcwInfer /,/^(/s/ZcrRep raw flag word at N F r/ZcrRep raw flag word at N F t/' ZcwInferOk
+mutate typewrite-model-infer-syntax '/^(def ZcwInfer /,/^(/s/McRow r j/McRow t j/' ZcwInferOk
+mutate typewrite-model-infer-hit '/^(def ZcwInfer /,/^(/s/ZcwCache idx F j y/ZcwCache idx F y j/' ZcwInferOk
+mutate typewrite-model-infer-unchanged '/^(def ZcwInfer /,/^(/s/MsReturn r t/MsReturn t r/' ZcwInferOk
+mutate typewrite-model-infer-vacant '/^(def ZcwInfer /,/^(/s/ZcwVacant idx F j/ZcwVacant idx F y/' ZcwInferOk
+mutate typewrite-model-infer-miss '/^(def ZcwInfer /,/^(/s/ZcwMiss D g read word idx raw flag r t j y/ZcwMiss D g read word idx raw flag r t y j/' ZcwInferOk
+mutate typewrite-path-call-states '/^(thm ZcwCallOk$/,/^(/s/flag s p x y split back run/flag p s x y split back run/' ZcwCallOk
+mutate typewrite-path-call-result '/^(thm ZcwCallOk$/,/^(/s/s p x y split back run/s p x a split back run/' ZcwCallOk
+mutate typewrite-path-call-entry '/^(thm ZcwCallOk$/,/^(/s/give p y term live/give p y live term/' ZcwCallOk
+mutate typewrite-path-call-output '/^(thm ZcwCallOk$/,/^(/s/give p y term live/give p a term live/' ZcwCallOk
+mutate typewrite-path-call-effects '/^(thm ZcwCallOk$/,/^(/s/path slot equal/slot path equal/' ZcwCallOk
+change_conclusion ZcwCallOk '/^(check ZcwCallOk$/,/^(/s/(McLive s a)/(McLive s x)/'
+change_conclusion ZcwCallOk '/^(check ZcwCallOk$/,/^(/s/flag s p x y/flag p s x y/'
+change_conclusion ZcwCallOk '/^(check ZcwCallOk$/,/^(/s/flag p t y a/flag p t a y/'
+change_conclusion ZcwCallOk '/^(check ZcwCallOk$/,/^(/s/flag s t x a/flag s t a x/'
+mutate typewrite-model-call-live '/^(def ZcwCall /,/^(/s/McLive s a/McLive s x/' ZcwCallOk
+mutate typewrite-model-call-actual '/^(def ZcwCall /,/^(/s/flag s p x y/flag s p x a/' ZcwCallOk
+mutate typewrite-model-call-left '/^(def ZcwCall /,/^(/s/flag p t y a/flag p t x a/' ZcwCallOk
+mutate typewrite-model-call-right '/^(def ZcwCall /,/^(/s/flag p t y a/flag p t y x/' ZcwCallOk
+mutate typewrite-model-call-order '/^(def ZcwCall /,/^(/s/flag p t y a/flag t p y a/' ZcwCallOk
+mutate typewrite-path-action-type '/^(thm ZcwActionOk$/,/^(/s/ZcwInferOk inj sep D KNil read word idx raw flag s u a b/ZcwInferOk inj sep D KNil read word idx raw flag s u x b/' ZcwActionOk
+mutate typewrite-path-action-scope '/^(thm ZcwActionOk$/,/^(/s/give read o a x/give read o x a/' ZcwActionOk
+mutate typewrite-path-action-at '/^(thm ZcwActionOk$/,/^(/s/give read o a x s b u z/give read o a x s b v z/' ZcwActionOk
+mutate typewrite-path-action-operations '/^(thm ZcwActionOk$/,/^(/s/live synth slot head effects sort zero end ann/live effects slot head synth sort zero end ann/' ZcwActionOk
+mutate typewrite-path-action-term '/^(thm ZcwActionOk$/,/^(/s/let A (McSame (read w x) value)/let A (McSame (read w a) value)/' ZcwActionOk
+mutate typewrite-path-action-body '/^(thm ZcwActionOk$/,/^(/s/ZcwCallOk inj sep D KNil read word idx raw flag w t x a/ZcwCallOk inj sep D KNil read word idx raw flag w t a x/' ZcwActionOk
+mutate typewrite-path-action-scope-end '/^(thm ZcwActionOk$/,/^(/s/flag w t x a$/flag v t x a/' ZcwActionOk
+change_conclusion ZcwActionOk '/^(check ZcwActionOk$/,/^(/s/ZcwAction word idx raw flag k value ty T/ZcwAction word idx raw flag k ty value T/'
+change_conclusion ZcwActionOk '/^(check ZcwActionOk$/,/^(/s/ZcvAction word idx raw flag k value ty T/ZcvAction word idx raw flag k ty value T/'
+change_conclusion ZcwActionOk '/^(check ZcwActionOk$/,/^(/s/(McWordEq (word (idx v)) v)/(McWordEq (word (idx v)) McZero)/'
+mutate typewrite-model-action-init '/^(def ZcwAction /,/^(/s/McInit read o/McInit read s/' ZcwActionOk
+mutate typewrite-model-action-span '/^(def ZcwAction /,/^(/s/flag o s/flag o u/' ZcwActionOk
+mutate typewrite-model-action-synth '/^(def ZcwAction /,/^(/s/flag s u a b/flag s u x b/' ZcwActionOk
+mutate typewrite-model-action-head '/^(def ZcwAction /,/^(/s/b u z v/a u z v/' ZcwActionOk
+mutate typewrite-model-action-read '/^(def ZcwAction /,/^(/s/(read v z)/(read u z)/' ZcwActionOk
+mutate typewrite-model-action-type '/^(def ZcwAction /,/^(/s/(read w a) ty/(read w x) ty/' ZcwActionOk
+mutate typewrite-model-action-value '/^(def ZcwAction /,/^(/s/(read w x) value/(read w x) ty/' ZcwActionOk
+mutate typewrite-model-action-call '/^(def ZcwAction /,/^(/s/flag w t x a/flag w t a x/' ZcwActionOk
+mutate typewrite-model-walk-init '/^(def ZcwWalk /,/^(/s/MaRun init boundary/MaRun boundary boundary/' ZcwWalkOk
+mutate typewrite-model-walk-bounds '/^(def ZcwWalk /,/^(/s/MaRun init boundary/MaRun init init/' ZcwWalkOk
+mutate typewrite-model-walk-tags '/^(def ZcwWalk /,/^(/s/zero nine ordinary special blocks/nine zero ordinary special blocks/' ZcwWalkOk
+mutate typewrite-model-walk-families '/^(def ZcwWalk /,/^(/s/ordinary special blocks/special ordinary blocks/' ZcwWalkOk
+mutate typewrite-model-walk-size '/^(def ZcwWalk /,/^(/s/special blocks/special (BiS blocks)/' ZcwWalkOk
+mutate typewrite-model-walk-tag '/^(def ZcwWalk /,/^(/s/(tag i) (value i)/(tag (BiS i)) (value i)/' ZcwWalkOk
+mutate typewrite-model-walk-value '/^(def ZcwWalk /,/^(/s/(value i) (ty i)/(value (BiS i)) (ty i)/' ZcwWalkOk
+mutate typewrite-model-walk-type '/^(def ZcwWalk /,/^(/s/(value i) (ty i)/(value i) (ty (BiS i))/' ZcwWalkOk
+mutate typewrite-model-walk-update '/^(def ZcwWalk /,/^(/s/MaUpdate tag value ty/MaUpdate tag ty value/' ZcwWalkOk
+mutate typewrite-model-walk-evidence '/^(def ZcwWalk /,/^(/s/ZcwAction word idx raw flag/ZcvAction word idx raw flag/' ZcwWalkOk
+mutate typewrite-path-walk-start '/^(thm ZcwWalkOk$/,/^(/s/pair init (And boundary (And guards target)) ready/pair init (And boundary (And guards target)) valid/' ZcwWalkOk
+mutate typewrite-path-walk-boundary '/^(thm ZcwWalkOk$/,/^(/s/pair boundary (And guards target) valid/pair boundary (And guards target) ready/' ZcwWalkOk
+mutate typewrite-path-walk-blocks '/^(thm ZcwWalkOk$/,/^(/s/pair guards target checked/pair guards target valid/' ZcwWalkOk
+mutate typewrite-path-walk-index '/^(thm ZcwWalkOk$/,/^(/s/start (P (BiS BiZ) base)/start (P BiZ base)/' ZcwWalkOk
+mutate typewrite-path-walk-history '/^(thm ZcwWalkOk$/,/^(/s/walk P start/walk P ready/' ZcwWalkOk
+mutate typewrite-path-walk-table '/^(thm ZcwWalkOk$/,/^(/s/(value i) (ty i) A/(value i) (ty i) B/' ZcwWalkOk
+mutate typewrite-path-walk-action '/^(thm ZcwWalkOk$/,/^(/s/step i A B before/step i B A before/' ZcwWalkOk
+mutate typewrite-path-walk-step '/^(thm ZcwWalkOk$/,/^(/s/step i A B before/step (BiS i) A B before/' ZcwWalkOk
+mutate typewrite-path-walk-value '/^(thm ZcwWalkOk$/,/^(/s/(value i) (ty i) A/(ty i) (value i) A/' ZcwWalkOk
+mutate typewrite-path-walk-law '/^(thm ZcwWalkOk$/,/^(/s/split back action/split action/' ZcwWalkOk
+mutate typewrite-path-walk-revision '/^(thm ZcwWalkOk$/,/^(/s/next (update i A B)/next (update i B A)/' ZcwWalkOk
+mutate typewrite-path-walk-before '/^(thm ZcwWalkOk$/,/^(/s/(previous i A)/(previous i B)/' ZcwWalkOk
+mutate typewrite-path-walk-evidence '/^(thm ZcwWalkOk$/,/^(/s/let previous (fn i BiI (ZcvAction/let previous (fn i BiI (ZcwAction/' ZcwWalkOk
+mutate typewrite-path-walk-snapshot '/^(thm ZcwWalkOk$/,/^(/s/MaWalk previous update base n T/MaWalk previous update T n T/' ZcwWalkOk
+change_conclusion ZcwWalkOk '/^(check ZcwWalkOk$/,/^(/s/ZcwAction word idx raw flag/ZcvAction word idx raw flag/'
+change_conclusion ZcwWalkOk '/^(check ZcwWalkOk$/,/^(/s/MaRun init boundary zero nine ordinary special blocks/MaRun init boundary zero zero ordinary special blocks/'
+change_conclusion ZcwWalkOk '/^(check ZcwWalkOk$/,/^(/s/(tag i) (value i) (ty i)/(tag i) (ty i) (value i)/'
+change_conclusion ZcwWalkOk '/^(check ZcwWalkOk$/,/^(/s/(MaUpdate tag value ty) base n T/(MaUpdate tag value ty) base (BiS n) T/'
+change_conclusion ZcwWalkOk '/^(check ZcwWalkOk$/,/^(/s/ZcvWalk word idx raw flag init boundary zero nine ordinary special/ZcvWalk word idx raw flag init boundary zero nine special ordinary/'
+change_conclusion ZcwWalkOk '/^(check ZcwWalkOk$/,/^(/s/tag value ty base n T/tag value ty T n base/'
+mutate typewrite-path-standalone-guard '/^(thm ZcwStandalone$/,/^(/s/ZcwWalkOk inj sep word idx raw flag init boundary/ZcwWalkOk inj sep word idx raw flag boundary init/' ZcwStandalone
+mutate typewrite-path-standalone-walk '/^(thm ZcwStandalone$/,/^(/s/blocks tag value ty base n T split/blocks tag ty value base n T split/' ZcwStandalone
+mutate typewrite-path-standalone-tags '/^(thm ZcwStandalone$/,/^(/s/base n T split back tagLaw separate status walk/base n T split back separate status walk/' ZcwStandalone
+mutate typewrite-path-standalone-touched '/^(thm ZcwStandalone$/,/^(/s/base n T split back tagLaw separate status walk/base n T split back tagLaw separate walk/' ZcwStandalone
+mutate typewrite-path-standalone-table '/^(thm ZcwStandalone$/,/^(/s/base n T split/prim n T split/' ZcwStandalone
+mutate typewrite-path-standalone-stream '/^(thm ZcwStandalone$/,/^(/s/blocks tag value ty n T/blocks tag ty value n T/' ZcwStandalone
+mutate typewrite-path-standalone-families '/^(thm ZcwStandalone$/,/^(/s/primitive plain extra split/primitive extra plain split/' ZcwStandalone
+mutate typewrite-path-standalone-status '/^(thm ZcwStandalone$/,/^(/s/separate status ready/separate ready/' ZcwStandalone
+mutate typewrite-path-standalone-evidence '/^(thm ZcwStandalone$/,/^(/s/separate status ready/separate status walk/' ZcwStandalone
+change_conclusion ZcwStandalone '/^(check ZcwStandalone$/,/^(/s/(McWordEq (word (idx v)) v)/(McWordEq (word (idx v)) McZero)/'
+change_conclusion ZcwStandalone '/^(check ZcwStandalone$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)/(McWordEq McZero ZcnEquivTag)/'
+change_conclusion ZcwStandalone '/^(check ZcwStandalone$/,/^(/s/(Not (McSyntax (ZcnAKey (word Pk16) a b McZero)))/(McSyntax (ZcnAKey (word Pk16) a b McZero))/'
+change_conclusion ZcwStandalone '/^(check ZcwStandalone$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZcwStandalone '/^(check ZcwStandalone$/,/^(/s/ZcwWalk word idx raw flag/ZcvWalk word idx raw flag/'
+change_conclusion ZcwStandalone '/^(check ZcwStandalone$/,/^(/s/tag value ty base n T/tag value ty base (BiS n) T/'
+change_conclusion ZcwStandalone '/^(check ZcwStandalone$/,/^(/s/KtDeclaration tag value ty base T/KtDeclaration tag ty value base T/'
+change_conclusion ZcwStandalone '/^(check ZcwStandalone$/,/^(/s/MaResult h base T/MaResult h prim T/'
+mutate typewrite-path-joint-walk '/^(thm ZcwJoint$/,/^(/s/ZcwWalkOk inj sep word idx raw flag init boundary/ZcwWalkOk inj sep word idx raw flag init init/' ZcwJoint
+mutate typewrite-path-joint-tag '/^(thm ZcwJoint$/,/^(/s/blocks (JgTag idx G)/blocks (JgTag idx F)/' ZcwJoint
+mutate typewrite-path-joint-values '/^(thm ZcwJoint$/,/^(/s/blocks (JgTag idx G) (JgValues (d Y) G)/blocks (JgTag idx G) (JgValues (d Y) F)/' ZcwJoint
+mutate typewrite-path-joint-types '/^(thm ZcwJoint$/,/^(/s/blocks (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G)/blocks (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) F)/' ZcwJoint
+mutate typewrite-path-joint-count '/^(thm ZcwJoint$/,/^(/s/t T split back tagLaw/n T split back tagLaw/' ZcwJoint
+mutate typewrite-path-joint-separate '/^(thm ZcwJoint$/,/^(/s/tagLaw separate status walk/tagLaw status walk/' ZcwJoint
+mutate typewrite-path-joint-strings '/^(thm ZcwJoint$/,/^(/s/levels s len l r encode idx cap Y/levels s len r l encode idx cap Y/' ZcwJoint
+mutate typewrite-path-joint-graph '/^(thm ZcwJoint$/,/^(/s/I i K j F n G t E T Q rank/I i K j G n F t E T Q rank/' ZcwJoint
+mutate typewrite-path-joint-layout '/^(thm ZcwJoint$/,/^(/s/exact finite dec layout run/exact finite dec run/' ZcwJoint
+mutate typewrite-path-joint-status '/^(thm ZcwJoint$/,/^(/s/tagLaw separate status accepted/tagLaw separate accepted/' ZcwJoint
+mutate typewrite-path-joint-evidence '/^(thm ZcwJoint$/,/^(/s/tagLaw separate status accepted/tagLaw separate status walk/' ZcwJoint
+change_conclusion ZcwJoint '/^(check ZcwJoint$/,/^(/s/(McDecode d Y)//'
+change_conclusion ZcwJoint '/^(check ZcwJoint$/,/^(/s/(JgLayout word idx I i j)/(JgLayout word idx I i n)/'
+change_conclusion ZcwJoint '/^(check ZcwJoint$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)/(McWordEq McZero ZcnEquivTag)/'
+change_conclusion ZcwJoint '/^(check ZcwJoint$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZcwJoint '/^(check ZcwJoint$/,/^(/s/ZcwWalk word idx raw flag/ZcvWalk word idx raw flag/'
+change_conclusion ZcwJoint '/^(check ZcwJoint$/,/^(/s/(MaBase h prim rows blocks) t T/(MaBase h prim rows blocks) n T/'
+change_conclusion ZcwJoint '/^(check ZcwJoint$/,/^(/s/MaResult h (MaBase h prim rows blocks) T/MaResult h (MaBase h prim rows blocks) prim/'
+change_conclusion ZcwJoint '/^(check ZcwJoint$/,/^(/s/KtResult (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G)/KtResult (JgTag idx G) (JgTypes (d Y) G) (JgValues (d Y) G)/'
+change_conclusion ZcwJoint '/^(check ZcwJoint$/,/^(/s/(MaBase h prim rows blocks) t (PzGlobalMap/(MaBase h prim rows blocks) n (PzGlobalMap/'
+change_conclusion ZcwJoint '/^(check ZcwJoint$/,/^(/s/PjrClosed h (MaBase h prim rows blocks) E/PjrClosed h prim E/'
+change_conclusion ZcwJoint '/^(check ZcwJoint$/,/^(/s/(PjLocated s (BiS r) len/(PjLocated s r len/'
+mutate childinfer-path-infer-initial '/^(thm ZcxInfer$/,/^(/s/codes initial empty before goal/codes initial before goal/' ZcxInfer
+mutate childinfer-path-infer-before '/^(thm ZcxInfer$/,/^(/s/ZcuInitial inj sep D g read word idx raw flag o r/ZcuInitial inj sep D g read word idx raw flag o t/' ZcxInfer
+mutate childinfer-path-infer-child '/^(thm ZcxInfer$/,/^(/s/r t x a split back child goal/r t a x split back child goal/' ZcxInfer
+mutate childinfer-path-infer-split '/^(thm ZcxInfer$/,/^(/s/split back child goal/back child goal/' ZcxInfer
+mutate childinfer-path-infer-live '/^(thm ZcxInfer$/,/^(/s/fn live (McLive r x)/fn live (McLive t x)/' ZcxInfer
+mutate childinfer-path-infer-slot '/^(thm ZcxInfer$/,/^(/s/interval span slot (ZcvSlot word idx raw flag t x a)/interval span slot (ZcvSlot word idx raw flag r x a)/' ZcxInfer
+mutate childinfer-path-infer-output '/^(thm ZcxInfer$/,/^(/s/pair span call interval/pair span call before/' ZcxInfer
+mutate childinfer-path-infer-type '/^(thm ZcxInfer$/,/^(/s/ZcvInfer inj sep D g read word idx raw flag r t x a/ZcvInfer inj sep D g read word idx raw flag r t a x/' ZcxInfer
+mutate childinfer-path-infer-address '/^(thm ZcxInfer$/,/^(/s/start clean live interval slot/start clean live before slot/' ZcxInfer
+mutate childinfer-path-infer-codes '/^(thm ZcxInfer$/,/^(/s/separate codes start clean/separate start clean/' ZcxInfer
+change_conclusion ZcxInfer '/^(check ZcxInfer$/,/^(/s/(McInit read o)/(McInit read r)/'
+change_conclusion ZcxInfer '/^(check ZcxInfer$/,/^(/s/(m o McZero Rw0)/(m r McZero Rw0)/'
+change_conclusion ZcxInfer '/^(check ZcxInfer$/,/^(/s/(ZcwInfer D g read word idx raw flag r t x a)/(ZcwInfer D g read word idx raw flag t r x a)/'
+change_conclusion ZcxInfer '/^(check ZcxInfer$/,/^(/s/(And (ZctSpan D g read word idx raw flag r t)/(And (ZctSpan D g read word idx raw flag o t)/'
+change_conclusion ZcxInfer '/^(check ZcxInfer$/,/^(/s/MmInfer D g read x r a t/MmInfer D g read a r x t/'
+mutate childinfer-path-input-infer '/^(thm ZcxInput$/,/^(/s/ZcxInfer inj sep D g read word idx raw flag o r t x a/ZcxInfer inj sep D g read word idx raw flag o r s x a/' ZcxInput
+mutate childinfer-path-input-child '/^(thm ZcxInput$/,/^(/s/initial empty before child goal/initial empty before tail goal/' ZcxInput
+mutate childinfer-path-input-initial '/^(thm ZcxInput$/,/^(/s/ZcuInitial inj sep D g read word idx raw flag o r/ZcuInitial inj sep D g read word idx raw flag o t/' ZcxInput
+mutate childinfer-path-input-interval '/^(thm ZcxInput$/,/^(/s/codes clean interval/codes clean before/' ZcxInput
+mutate childinfer-path-input-clean '/^(thm ZcxInput$/,/^(/s/let after (right (MmPath/let after (left (MmPath/' ZcxInput
+mutate childinfer-path-input-path '/^(thm ZcxInput$/,/^(/s/ZcuPath inj sep D g read word idx raw flag t s/ZcuPath inj sep D g read word idx raw flag r s/' ZcxInput
+mutate childinfer-path-input-tail '/^(thm ZcxInput$/,/^(/s/codes after tail/codes clean tail/' ZcxInput
+mutate childinfer-path-input-through '/^(thm ZcxInput$/,/^(/s/pair span input interval/pair span input tail/' ZcxInput
+mutate childinfer-path-input-late '/^(thm ZcxInput$/,/^(/s/ZcsTypeInput D g read r t s/ZcsTypeInput D g read r t t/' ZcxInput
+mutate childinfer-path-input-order '/^(thm ZcxInput$/,/^(/s/x a start call/a x start call/' ZcxInput
+mutate childinfer-path-input-join '/^(thm ZcxInput$/,/^(/s/left (MmPath D g read t s)/right (MmPath D g read t s)/' ZcxInput
+change_conclusion ZcxInput '/^(check ZcxInput$/,/^(/s/(ZcwInfer D g read word idx raw flag r t x a)/(ZcwInfer D g read word idx raw flag r s x a)/'
+change_conclusion ZcxInput '/^(check ZcxInput$/,/^(/s/(ZctSpan D g read word idx raw flag t s)/(ZctSpan D g read word idx raw flag s t)/'
+change_conclusion ZcxInput '/^(check ZcxInput$/,/^(/s/(And (ZctSpan D g read word idx raw flag r t)/(And (ZctSpan D g read word idx raw flag r s)/'
+change_conclusion ZcxInput '/^(check ZcxInput$/,/^(/s/ZcsInput D g read s McI x a/ZcsInput D g read t McI x a/'
+change_conclusion ZcxInput '/^(check ZcxInput$/,/^(/s/ZcsInput D g read s McI x a/ZcsInput D g read s McW x a/'
+change_conclusion ZcxInput '/^(check ZcxInput$/,/^(/s/ZcsInput D g read s McI x a/ZcsInput D g read s McI a x/'
+mutate childinfer-path-head-seed '/^(thm ZcxHead$/,/^(/s/ZcuInitial inj sep D g read word idx raw flag o r/ZcuInitial inj sep D g read word idx raw flag r o/' ZcxHead
+mutate childinfer-path-head-origin '/^(thm ZcxHead$/,/^(/s/separate codes initial empty before/separate codes initial empty effects/' ZcxHead
+mutate childinfer-path-head-sentinel '/^(thm ZcxHead$/,/^(/s/empty (Not (McWordEq (m o McZero Rw0)/empty (Not (McWordEq (m r McZero Rw0)/' ZcxHead
+mutate childinfer-path-head-reach '/^(thm ZcxHead$/,/^(/s/let start (left (MmReach D g read r)/let start (left (MmReach D g read t)/' ZcxHead
+mutate childinfer-path-head-before '/^(thm ZcxHead$/,/^(/s/let clean (right (MmReach D g read r) (ZcpClean word m r)/let clean (right (MmReach D g read r) (ZcpClean word m t)/' ZcxHead
+mutate childinfer-path-head-effects '/^(thm ZcxHead$/,/^(/s/ZcuPath inj sep D g read word idx raw flag r t/ZcuPath inj sep D g read word idx raw flag r s/' ZcxHead
+mutate childinfer-path-head-call '/^(thm ZcxHead$/,/^(/s/separate codes clean effects/separate codes clean tail/' ZcxHead
+mutate childinfer-path-head-survive '/^(thm ZcxHead$/,/^(/s/let done (right (MmPath D g read r t) (ZcpClean word m t)/let done (right (MmPath D g read r t) (ZcpClean word m r)/' ZcxHead
+mutate childinfer-path-head-suffix '/^(thm ZcxHead$/,/^(/s/ZcuPath inj sep D g read word idx raw flag t s/ZcuPath inj sep D g read word idx raw flag s t/' ZcxHead
+mutate childinfer-path-head-handoff '/^(thm ZcxHead$/,/^(/s/separate codes done tail/separate codes clean tail/' ZcxHead
+mutate childinfer-path-head-state '/^(thm ZcxHead$/,/^(/s/let path (left (MmPath D g read t s)/let path (left (MmPath D g read r s)/' ZcxHead
+mutate childinfer-path-head-kind '/^(thm ZcxHead$/,/^(/s/ZcsHeadInput D g read r t s/ZcsTypeInput D g read r t s/' ZcxHead
+mutate childinfer-path-head-entry '/^(thm ZcxHead$/,/^(/s/D g read r t s x a start child path/D g read o t s x a start child path/' ZcxHead
+mutate childinfer-path-head-exit '/^(thm ZcxHead$/,/^(/s/D g read r t s x a start child path/D g read r s s x a start child path/' ZcxHead
+mutate childinfer-path-head-result '/^(thm ZcxHead$/,/^(/s/D g read r t s x a start child path/D g read r t s a x start child path/' ZcxHead
+change_conclusion ZcxHead '/^(check ZcxHead$/,/^(/s/(McInit read o)/(McInit read r)/'
+change_conclusion ZcxHead '/^(check ZcxHead$/,/^(/s/(m o McZero Rw0)/(m o McZero Rw6)/'
+change_conclusion ZcxHead '/^(check ZcxHead$/,/^(/s/raw flag o r/raw flag o t/'
+change_conclusion ZcxHead '/^(check ZcxHead$/,/^(/s/MmHead D g read x r a t/MmHead D g read a r x t/'
+change_conclusion ZcxHead '/^(check ZcxHead$/,/^(/s/raw flag r t/raw flag s t/'
+change_conclusion ZcxHead '/^(check ZcxHead$/,/^(/s/raw flag t s/raw flag s t/'
+change_conclusion ZcxHead '/^(check ZcxHead$/,/^(/s/ZcsInput D g read s McW x a/ZcsInput D g read t McW x a/'
+change_conclusion ZcxHead '/^(check ZcxHead$/,/^(/s/ZcsInput D g read s McW x a/ZcsInput D g read s McI x a/'
+change_conclusion ZcxHead '/^(check ZcxHead$/,/^(/s/ZcsInput D g read s McW x a/ZcsInput D g read s McW a x/'
+mutate childinfer-path-checked-source '/^(thm ZcxEffects$/,/^(/s/r p t infer/p p t infer/' ZcxEffects
+mutate childinfer-path-checked-join '/^(thm ZcxEffects$/,/^(/s/r p t infer/r t p infer/' ZcxEffects
+mutate childinfer-path-checked-slot '/^(thm ZcxEffects$/,/^(/s/r p t infer/r p t slot/' ZcxEffects
+mutate childinfer-path-checked-equal '/^(thm ZcxEffects$/,/^(/s/p t y a equal/r t y a equal/' ZcxEffects
+mutate childinfer-path-checked-result '/^(thm ZcxEffects$/,/^(/s/p t y a equal/p t x a equal/' ZcxEffects
+mutate childinfer-path-checked-order '/^(thm ZcxEffects$/,/^(/s/p t y a equal/p t a y equal/' ZcxEffects
+mutate childinfer-path-checked-child '/^(thm ZcxChecked$/,/^(/s/r t x a split back child/r s x a split back child/' ZcxChecked
+mutate childinfer-path-checked-term '/^(thm ZcxChecked$/,/^(/s/r t x a split back child/r t a x split back child/' ZcxChecked
+mutate childinfer-path-checked-interval '/^(thm ZcxChecked$/,/^(/s/r t x a call/r s x a call/' ZcxChecked
+mutate childinfer-path-checked-abstract '/^(thm ZcxChecked$/,/^(/s/r t x a call/r t x a child/' ZcxChecked
+mutate childinfer-path-checked-init '/^(thm ZcxChecked$/,/^(/s/o r t s x a$/r r t s x a/' ZcxChecked
+mutate childinfer-path-checked-tail '/^(thm ZcxChecked$/,/^(/s/o r t s x a$/o r t t x a/' ZcxChecked
+mutate childinfer-path-checked-path '/^(thm ZcxChecked$/,/^(/s/before call tail/tail call before/' ZcxChecked
+mutate childinfer-path-checked-later '/^(thm ZcxChecked$/,/^(/s/(pair (ZctSpan D g read word idx raw flag r t) (MrRun D g (read s x)/(pair (ZctSpan D g read word idx raw flag r t) (MrRun D g (read t x)/' ZcxChecked
+change_conclusion ZcxEffects '/^(check ZcxEffects$/,/^(/s/flag r t)/flag t r)/'
+change_conclusion ZcxEffects '/^(check ZcxEffects$/,/^(/s/r t x a/r t a x/'
+change_conclusion ZcxChecked '/^(check ZcxChecked$/,/^(/s/(And (ZctSpan D g read word idx raw flag r t)/(And (ZctSpan D g read word idx raw flag r s)/'
+change_conclusion ZcxChecked '/^(check ZcxChecked$/,/^(/s/read s x/read t x/'
+change_conclusion ZcxChecked '/^(check ZcxChecked$/,/^(/s/read s a/read t a/'
+change_conclusion ZcxChecked '/^(check ZcxChecked$/,/^(/s/(read s x) (read s a)/(read s a) (read s x)/'
+mutate childinfer-path-sequence-argument '/^(thm ZcxSequence$/,/^(/s/let checked (MrRun D g (read s value) (read s a)/let checked (MrRun D g (read s a) (read s value)/' ZcxSequence
+mutate childinfer-path-sequence-get-type '/^(thm ZcxSequence$/,/^(/s/o r u f ty/o r u f h/' ZcxSequence
+mutate childinfer-path-sequence-prefix '/^(thm ZcxSequence$/,/^(/s/o r u before fu/o r v before fu/' ZcxSequence
+mutate childinfer-path-sequence-precheck '/^(thm ZcxSequence$/,/^(/s/o u v ou effects/o u v before effects/' ZcxSequence
+mutate childinfer-path-sequence-term '/^(thm ZcxSequence$/,/^(/s/o v p s value a/o v p s f a/' ZcxSequence
+mutate childinfer-path-sequence-check-entry '/^(thm ZcxSequence$/,/^(/s/initial empty ov check opened/initial empty ou check opened/' ZcxSequence
+mutate childinfer-path-sequence-suffix '/^(thm ZcxSequence$/,/^(/s/v p s (left (span v p) checked processed) opened/v p s (left (span v p) checked processed) effects/' ZcxSequence
+mutate childinfer-path-sequence-head-tail '/^(thm ZcxSequence$/,/^(/s/u v s effects vs/u v s vs effects/' ZcxSequence
+mutate childinfer-path-sequence-child '/^(thm ZcxSequence$/,/^(/s/o r u s f ty/o r u s value ty/' ZcxSequence
+mutate childinfer-path-sequence-head '/^(thm ZcxSequence$/,/^(/s/o u v s ty h/o u v s h ty/' ZcxSequence
+mutate childinfer-path-sequence-joined '/^(thm ZcxSequence$/,/^(/s/r u s fu us/r u s fu vs/' ZcxSequence
+mutate childinfer-path-sequence-order '/^(thm ZcxSequence$/,/^(/s/term fun wh prod/term wh fun prod/' ZcxSequence
+mutate childinfer-path-sequence-fields '/^(thm ZcxSequence$/,/^(/s/give f value ty h a b/give f value ty h b a/' ZcxSequence
+mutate childinfer-path-sequence-opened '/^(thm ZcxSequence$/,/^(/s/(right (span v p) checked processed) opening/(left (span v p) checked processed) opening/' ZcxSequence
+change_conclusion ZcxSequence '/^(check ZcxSequence$/,/^(/s/(ZcwInfer D g read word idx raw flag r u f ty)/(ZcwInfer D g read word idx raw flag r v f ty)/'
+change_conclusion ZcxSequence '/^(check ZcxSequence$/,/^(/s/(MmHead D g read ty u h v)/(MmHead D g read h u ty v)/'
+change_conclusion ZcxSequence '/^(check ZcxSequence$/,/^(/s/(ZcwCall D g read word idx raw flag v p value a)/(ZcwCall D g read word idx raw flag v p value b)/'
+change_conclusion ZcxSequence '/^(check ZcxSequence$/,/^(/s/(ZctSpan D g read word idx raw flag p s)/(ZctSpan D g read word idx raw flag p v)/'
+change_conclusion ZcxSequence '/^(check ZcxSequence$/,/^(/s/(KApp (read s f) (read s value))/(KApp (read r f) (read r value))/'
+change_conclusion ZcxSequence '/^(check ZcxSequence$/,/^(/s/(MfGraphOpen (read s b) (read s value) (read s w))/(MfGraphOpen (read s b) (read s value) (read s h))/'
+change_conclusion ZcxSequence '/^(check ZcxSequence$/,/^(/s/(ZcwApply D g read s j w)/(ZcwApply D g read r j w)/'
+mutate childinfer-path-origin-initial '/^(thm ZcxOrigin$/,/^(/s/ZcuInitial inj sep D g read word idx raw flag o r/ZcuInitial inj sep D g read word idx raw flag o s/' ZcxOrigin
+mutate childinfer-path-origin-tag '/^(thm ZcxOrigin$/,/^(/s/tag (McWordEq (word Pk16) ZcnEquivTag)/tag (McWordEq (word Pk1) ZcnEquivTag)/' ZcxOrigin
+mutate childinfer-path-origin-empty '/^(thm ZcxOrigin$/,/^(/s/empty (Not (McWordEq (m o McZero Rw0)/empty (Not (McWordEq (m r McZero Rw0)/' ZcxOrigin
+mutate childinfer-path-origin-clean '/^(thm ZcxOrigin$/,/^(/s/let clean (right (MmReach D g read r) (ZcpClean word m r)/let clean (right (MmReach D g read r) (ZcpClean word m o)/' ZcxOrigin
+mutate childinfer-path-origin-history '/^(thm ZcxOrigin$/,/^(/s/ZcuPath inj sep D g read word idx raw flag r s/ZcuPath inj sep D g read word idx raw flag s r/' ZcxOrigin
+mutate childinfer-path-origin-interval '/^(thm ZcxOrigin$/,/^(/s/codes clean interval/codes clean before/' ZcxOrigin
+mutate childinfer-path-origin-result '/^(thm ZcxOrigin$/,/^(/s/let path (left (MmPath D g read r s)/let path (left (MmPath D g read o s)/' ZcxOrigin
+mutate childinfer-path-origin-prefix '/^(thm ZcxOrigin$/,/^(/s/MxPrefixPath (MmBasis D) g read r s path/MxPrefixPath (MmBasis D) g read s r path/' ZcxOrigin
+mutate childinfer-path-origin-origin '/^(thm ZcxOrigin$/,/^(/s/McKeep r s prefix j live/McKeep o s prefix j live/' ZcxOrigin
+mutate childinfer-path-origin-handle '/^(thm ZcxOrigin$/,/^(/s/McKeep r s prefix j live/McKeep r s prefix McZero live/' ZcxOrigin
+mutate childinfer-path-origin-key '/^(thm ZcxOrigin$/,/^(/s/McKeyKeep r s prefix j live/McKeyKeep s r prefix j live/' ZcxOrigin
+mutate childinfer-path-origin-row '/^(thm ZcxOrigin$/,/^(/s/McKeyKeep r s prefix j live/McKeyKeep r s prefix McZero live/' ZcxOrigin
+mutate childinfer-path-origin-transfer '/^(thm ZcxOrigin$/,/^(/s/RwBack (McRow s j) (McRow r j)/RwBack (McRow r j) (McRow s j)/' ZcxOrigin
+mutate childinfer-path-origin-syntax '/^(thm ZcxOrigin$/,/^(/s/live) McSyntax syntax/live) McEquiv syntax/' ZcxOrigin
+change_conclusion ZcxOrigin '/^(check ZcxOrigin$/,/^(/s/McInit read o/McInit read r/'
+change_conclusion ZcxOrigin '/^(check ZcxOrigin$/,/^(/s/raw flag o r/raw flag o s/'
+change_conclusion ZcxOrigin '/^(check ZcxOrigin$/,/^(/s/raw flag r s/raw flag s r/'
+change_conclusion ZcxOrigin '/^(check ZcxOrigin$/,/^(/s/McLive r j/McLive o j/'
+change_conclusion ZcxOrigin '/^(check ZcxOrigin$/,/^(/s/McSyntax (McRow r j)/McSyntax (McRow o j)/'
+change_conclusion ZcxOrigin '/^(check ZcxOrigin$/,/^(/s/McLive s j/McLive r j/'
+change_conclusion ZcxOrigin '/^(check ZcxOrigin$/,/^(/s/McSyntax (McRow s j)/McEquiv (McRow s j)/'
+change_conclusion ZcxOrigin '/^(check ZcxOrigin$/,/^(/s/McRow s j/McRow s McZero/'
+mutate childinfer-path-entry-index '/^(thm ZcxEntry$/,/^(/s/r j at N n ptr heap/r j at n N ptr heap/' ZcxEntry
+mutate childinfer-path-entry-read '/^(thm ZcxEntry$/,/^(/s/stride range lt eq rep vacant/stride range lt eq rep syntax/' ZcxEntry
+mutate childinfer-path-entry-live '/^(thm ZcxEntry$/,/^(/s/(And closed zero) start/(And zero closed) start/' ZcxEntry
+mutate childinfer-path-entry-slot '/^(thm ZcxEntry$/,/^(/s/r j Rw7) McZero/r j Rw6) McZero/' ZcxEntry
+mutate childinfer-path-entry-syntax '/^(thm ZcxEntry$/,/^(/s/pair key finish syntax/pair key finish vacant/' ZcxEntry
+mutate childinfer-path-entry-entry '/^(thm ZcxEntry$/,/^(/s/miss (ZcwMiss D g read word idx raw flag r t j y)/miss (ZcwMiss D g read word idx raw flag t r j y)/' ZcxEntry
+mutate childinfer-path-entry-witness '/^(thm ZcxEntry$/,/^(/s/give at N n ptr heap/give at N N ptr heap/' ZcxEntry
+mutate childinfer-path-entry-range '/^(thm ZcxEntry$/,/^(/s/range lt eq rep syntax$/range eq lt rep syntax/' ZcxEntry
+mutate childinfer-path-entry-hit '/^(thm ZcxEntry$/,/^(/s/fresh vacant miss/hit vacant miss/' ZcxEntry
+mutate childinfer-path-entry-vacant '/^(thm ZcxEntry$/,/^(/s/fresh vacant miss/fresh syntax miss/' ZcxEntry
+mutate childinfer-path-entry-miss '/^(thm ZcxEntry$/,/^(/s/fresh vacant miss/fresh vacant hit/' ZcxEntry
+change_conclusion ZcxEntry '/^(check ZcxEntry$/,/^(/s/(McLive r j)/(McLive r McZero)/'
+change_conclusion ZcxEntry '/^(check ZcxEntry$/,/^(/s/(McSyntax (McRow r j))/(McSyntax (McRow r McZero))/'
+change_conclusion ZcxEntry '/^(check ZcxEntry$/,/^(/s/ZcwInfer D g read word idx raw flag r t j y/ZcwInfer D g read word idx raw flag t r j y/'
+change_conclusion ZcxEntry '/^(check ZcxEntry$/,/^(/s/ZcwMiss D g read word idx raw flag r t j y/ZcwMiss D g read word idx raw flag r t y j/'
+mutate childinfer-model-entry-stride '/^(def ZcxVacant /,/^(/s/at Pk11/at Pk10/' ZcxEntry
+mutate childinfer-model-entry-bound '/^(def ZcxVacant /,/^(/s/BiLt n N/BiLt N n/' ZcxEntry
+mutate childinfer-model-entry-address '/^(def ZcxVacant /,/^(/s/FvAddr word at n/FvAddr word at N/' ZcxEntry
+mutate childinfer-model-entry-row '/^(def ZcxVacant /,/^(/s/at N F r/at n F r/' ZcxEntry
+mutate childinfer-model-entry-key '/^(def ZcxVacant /,/^(/s/McRow r j/McRow r McZero/' ZcxEntry
+mutate childinfer-model-entry-vacant '/^(def ZcxVacant /,/^(/s/ZcwVacant idx F j/ZcwVacant idx F McZero/' ZcxEntry
+mutate childinfer-path-application-entry '/^(thm ZcxApplication$/,/^(/s/ZcxEntry word idx raw flag r j entry/ZcxEntry word idx raw flag r y entry/' ZcxApplication
+mutate childinfer-path-application-live '/^(thm ZcxApplication$/,/^(/s/facts goal/facts syntax/' ZcxApplication
+mutate childinfer-path-application-key '/^(thm ZcxApplication$/,/^(/s/let key (left syntax resume rest)/let key (right syntax resume rest)/' ZcxApplication
+mutate childinfer-path-application-return '/^(thm ZcxApplication$/,/^(/s/next D g read t y/next D g read t j/' ZcxApplication
+mutate childinfer-path-application-states '/^(thm ZcxApplication$/,/^(/s/o r u v p s j w f value/o r v u p s j w f value/' ZcxApplication
+mutate childinfer-path-application-flow '/^(thm ZcxApplication$/,/^(/s/infer head effects check opened/infer head opened check effects/' ZcxApplication
+mutate childinfer-path-application-decode '/^(thm ZcxApplication$/,/^(/s/term prod opening P/prod term opening P/' ZcxApplication
+mutate childinfer-path-application-row '/^(thm ZcxApplication$/,/^(/s/o r s j$/o r s y/' ZcxApplication
+mutate childinfer-path-application-initial '/^(thm ZcxApplication$/,/^(/s/initial empty before interval live key/initial empty interval before live key/' ZcxApplication
+mutate childinfer-path-application-store '/^(thm ZcxApplication$/,/^(/s/give s w at N n ptr heap pick/give s y at N n ptr heap pick/' ZcxApplication
+mutate childinfer-path-application-position '/^(thm ZcxApplication$/,/^(/s/interval stride size range lt eq/interval stride size range eq lt/' ZcxApplication
+mutate childinfer-path-application-heap '/^(thm ZcxApplication$/,/^(/s/base mux pre syn/base mux pre key/' ZcxApplication
+mutate childinfer-path-application-candidate '/^(thm ZcxApplication$/,/^(/s/kept candidate/candidate kept/' ZcxApplication
+mutate childinfer-path-application-proof '/^(thm ZcxApplication$/,/^(/s/apply app/bind app/' ZcxApplication
+mutate childinfer-path-application-close '/^(thm ZcxApplication$/,/^(/s/decode exit/exit decode/' ZcxApplication
+change_conclusion ZcxApplication '/^(check ZcxApplication$/,/^(/s/(ZcxVacant word idx raw flag r j)/(ZcxVacant word idx raw flag r y)/'
+change_conclusion ZcxApplication '/^(check ZcxApplication$/,/^(/s/(ZcwInfer D g read word idx raw flag r u f ty)/(ZcwInfer D g read word idx raw flag r u f w)/'
+change_conclusion ZcxApplication '/^(check ZcxApplication$/,/^(/s/(McLive s w)/(McLive s h)/'
+change_conclusion ZcxApplication '/^(check ZcxApplication$/,/^(/s/(FvAddr word at n) j/(FvAddr word at n) w/'
+change_conclusion ZcxApplication '/^(check ZcxApplication$/,/^(/s/(ZcrRep raw flag word at N F s)/(ZcrRep raw flag word at N F r)/'
+change_conclusion ZcxApplication '/^(check ZcxApplication$/,/^(/s/(McDecode read t)/(McDecode read r)/'
+change_conclusion ZcxApplication '/^(check ZcxApplication$/,/^(/s/ptr heap pick j w t y/ptr heap pick j y t w/'
+change_conclusion ZcxApplication '/^(check ZcxApplication$/,/^(/s/(ZcwInfer D g read word idx raw flag r t j y)/(ZcwInfer D g read word idx raw flag t r j y)/'
+mutate childinfer-model-application-order '/^(def ZcxPath /,/^(/s/flag r u f ty/flag r v f ty/' ZcxApplication
+mutate childinfer-model-application-head '/^(def ZcxPath /,/^(/s/ty u h v/h u ty v/' ZcxApplication
+mutate childinfer-model-application-effects '/^(def ZcxPath /,/^(/s/flag u v/flag v u/' ZcxApplication
+mutate childinfer-model-application-operand '/^(def ZcxPath /,/^(/s/flag v p value a/flag v p f a/' ZcxApplication
+mutate childinfer-model-application-open '/^(def ZcxPath /,/^(/s/flag p s/flag s p/' ZcxApplication
+mutate childinfer-model-application-node '/^(def ZcxPath /,/^(/s/KApp (read s f) (read s value)/KApp (read s value) (read s f)/' ZcxApplication
+mutate childinfer-model-application-pi '/^(def ZcxPath /,/^(/s/KPi (read s a) (read s b)/KPi (read s b) (read s a)/' ZcxApplication
+mutate childinfer-model-application-value '/^(def ZcxPath /,/^(/s/MfGraphOpen (read s b) (read s value)/MfGraphOpen (read s a) (read s value)/' ZcxApplication
+mutate childinfer-model-application-live '/^(def ZcxPath /,/^(/s/McLive s w/McLive r w/' ZcxApplication
+mutate childinfer-model-application-bound '/^(def ZcxPath /,/^(/s/BiLt n N/BiLt N n/' ZcxApplication
+mutate childinfer-model-application-source '/^(def ZcxPath /,/^(/s/FvAddr word at n/FvAddr word at N/' ZcxApplication
+mutate childinfer-model-application-prior '/^(def ZcxPath /,/^(/s/ZcrRep raw flag word at N F s/ZcrRep raw flag word at N F r/' ZcxApplication
+mutate childinfer-model-application-result '/^(def ZcxPath /,/^(/s/ptr heap pick j w t y/ptr heap pick j y t w/' ZcxApplication
+mutate childinfer-path-sound-reach '/^(thm ZcxSound$/,/^(/s/ZcuInitial inj sep D g read word idx raw flag o r/ZcuInitial inj sep D g read word idx raw flag o t/' ZcxSound
+mutate childinfer-path-sound-initial '/^(thm ZcxSound$/,/^(/s/let start (left (MmReach D g read r)/let start (right (MmReach D g read r)/' ZcxSound
+mutate childinfer-path-sound-child '/^(thm ZcxSound$/,/^(/s/ZcxInfer inj sep D g read word idx raw flag o r t x a/ZcxInfer inj sep D g read word idx raw flag o r t a x/' ZcxSound
+mutate childinfer-path-sound-codes '/^(thm ZcxSound$/,/^(/s/codes initial empty before child/initial empty before child/' ZcxSound
+mutate childinfer-path-sound-projection '/^(thm ZcxSound$/,/^(/s/let run (right (ZctSpan/let run (left (ZctSpan/' ZcxSound
+mutate childinfer-path-sound-call '/^(thm ZcxSound$/,/^(/s/MmInferred D g read r t x a start run/MmInferred D g read t r x a start run/' ZcxSound
+mutate childinfer-path-sound-table '/^(thm ZcxSound$/,/^(/s/KsConstants h T valid/KsConstants h T rank/' ZcxSound
+mutate childinfer-path-sound-ranks '/^(thm ZcxSound$/,/^(/s/MrInvariant th inj sep keys h D rank/MrInvariant th inj sep keys h D valid/' ZcxSound
+mutate childinfer-path-sound-type '/^(thm ZcxSound$/,/^(/s/KxInferred D g (read r x) (read t a) inferred/KxInferred D g (read r x) (read r a) inferred/' ZcxSound
+mutate childinfer-path-sound-term '/^(thm ZcxSound$/,/^(/s/KxInferred D g (read r x) (read t a) inferred/KxInferred D g (read t x) (read t a) inferred/' ZcxSound
+mutate childinfer-path-sound-semantic '/^(thm ZcxSound$/,/^(/s/inferred (MrT h) (MrE h) (MrE h) (MrT h) rules/inferred (MrE h) (MrE h) (MrE h) (MrT h) rules/' ZcxSound
+change_conclusion ZcxSound '/^(check ZcxSound$/,/^(/s/(MrValid h T)//'
+change_conclusion ZcxSound '/^(check ZcxSound$/,/^(/s/(McInit read o)/(McInit read r)/'
+change_conclusion ZcxSound '/^(check ZcxSound$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZcxSound '/^(check ZcxSound$/,/^(/s/(ZcwInfer D g read word idx raw flag r t x a)/(ZcwInfer D g read word idx raw flag r t a x)/'
+change_conclusion ZcxSound '/^(check ZcxSound$/,/^(/s/KxHas D g (read r x) (read t a)/KxHas D g (read r x) (read r a)/'
+change_conclusion ZcxSound '/^(check ZcxSound$/,/^(/s/(KStack h g env)/(-> False False)/'
+change_conclusion ZcxSound '/^(check ZcxSound$/,/^(/s/(KDen h (read r x) env) (KDen h (read t a) env)/(KDen h (read t a) env) (KDen h (read r x) env)/'
+change_conclusion ZcxSound '/^(check ZcxSound$/,/^(/s/(KDen h (read t a) env)/(KDen h (read r a) env)/'
+mutate childinfer-path-result-states '/^(thm ZcxResult$/,/^(/s/flag o r t j y/flag o t r j y/' ZcxResult
+mutate childinfer-path-result-terms '/^(thm ZcxResult$/,/^(/s/flag o r t j y/flag o r t y j/' ZcxResult
+mutate childinfer-path-result-entry '/^(thm ZcxResult$/,/^(/s/initial empty before entry path/initial empty before path entry/' ZcxResult
+mutate childinfer-path-result-model '/^(thm ZcxResult$/,/^(/s/ZcxSound th inj sep keys/ZcxSound th sep inj keys/' ZcxResult
+mutate childinfer-path-result-laws '/^(thm ZcxResult$/,/^(/s/rank valid split back/valid rank split back/' ZcxResult
+mutate childinfer-path-result-run '/^(thm ZcxResult$/,/^(/s/initial empty before done/initial empty before entry/' ZcxResult
+change_conclusion ZcxResult '/^(check ZcxResult$/,/^(/s/(KxHas D g e A)/(KxHas D g A e)/'
+change_conclusion ZcxResult '/^(check ZcxResult$/,/^(/s/(mem (KDen h e env) (KDen h A env))/(mem (KDen h A env) (KDen h e env))/'
+change_conclusion ZcxResult '/^(check ZcxResult$/,/^(/s/(let e (read r j)/(let e (read t j)/'
+change_conclusion ZcxResult '/^(check ZcxResult$/,/^(/s/(let A (read t y)/(let A (read r y)/'
+change_conclusion ZcxResult '/^(check ZcxResult$/,/^(/s/ZcxPath D g read word idx raw flag r t j y/ZcxPath D g read word idx raw flag r t y j/'
+# Re-read the actual head reduction guards and successful returns. A supported
+# edit must fail at the corresponding theorem, an unsupported one must
+# stop the reader before any output is emitted.
+alter_hcache() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    ./reflect hcache < altered.mkt > changed
+    replace_fragment archive-hcache "hcache-$1" "$3"
+}
+refuse_hcache() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    if cmp -s altered.mkt "$src/../terms.mkt"; then echo "Ineffective edit $1" >&2; exit 1; fi
+    rc=0
+    ./reflect hcache < altered.mkt > changed || rc=$?
+    test "$rc" = 1 && test ! -s changed || { echo "Expected reader refusal for hcache-$1" >&2; exit 1; }
+    count=$((count+1))
+}
+alter_hcache free-offset '/^fn head(/,/^}/s/w.data\[t+4\]/w.data[t+7]/' ZcyHit
+alter_hcache free-test '/^fn head(/,/^}/s/t+4\] !=/t+4] ==/' ZcyHit
+alter_hcache cache-offset '/^fn head(/,/^}/s/if w.data\[t+6\]/if w.data[t+7]/' ZcyHit
+alter_hcache cache-test '/^fn head(/,/^}/s/t+6\] !=/t+6] ==/' ZcyHit
+alter_hcache cache-return-word '/^fn head(/,/^}/s/Some(w.data\[t+6\])/Some(w.data[t+4])/' ZcyHit
+alter_hcache cache-return-self '/^fn head(/,/^}/s/Some(w.data\[t+6\])/Some(t)/' ZcyHit
+alter_hcache cache-return-zero '/^fn head(/,/^}/s/Some(w.data\[t+6\])/Some(0)/' ZcyHit
+alter_hcache fast-test '/^fn head(/,/^}/s/if fast != 0 {$/if fast == 0 {/' ZcyFastOk
+alter_hcache fast-handle '/^fn head(/,/^}/s/if fast != 0 {$/if t != 0 {/' ZcyFastOk
+alter_hcache fast-store-free '/^fn head(/,/^}/s/t+6\] = fast;/t+4] = fast;/' ZcyFastOk
+alter_hcache fast-store-type '/^fn head(/,/^}/s/t+6\] = fast;/t+7] = fast;/' ZcyFastOk
+alter_hcache fast-store-offset '/^fn head(/,/^}/s/t+6\] = fast;/fast+6] = fast;/' ZcyFastOk
+alter_hcache fast-store-self '/^fn head(/,/^}/s/t+6\] = fast;/t+6] = t;/' ZcyFastOk
+alter_hcache fast-store-zero '/^fn head(/,/^}/s/t+6\] = fast;/t+6] = 0;/' ZcyFastOk
+alter_hcache fast-return-self '/^fn head(/,/^}/s/return Some(fast);/return Some(t);/' ZcyFastOk
+alter_hcache fast-return-zero '/^fn head(/,/^}/s/return Some(fast);/return Some(0);/' ZcyFastOk
+alter_hcache exit-store-free '/^fn head(/,/^}/s/t+6\] = out;/t+4] = out;/' ZcyExitOk
+alter_hcache exit-store-type '/^fn head(/,/^}/s/t+6\] = out;/t+7] = out;/' ZcyExitOk
+alter_hcache exit-store-offset '/^fn head(/,/^}/s/t+6\] = out;/out+6] = out;/' ZcyExitOk
+alter_hcache exit-store-self '/^fn head(/,/^}/s/t+6\] = out;/t+6] = t;/' ZcyExitOk
+alter_hcache exit-store-zero '/^fn head(/,/^}/s/t+6\] = out;/t+6] = 0;/' ZcyExitOk
+alter_hcache exit-return-self '/^fn head(/,/^}/s/Some(out)$/Some(t)/' ZcyExitOk
+alter_hcache exit-return-zero '/^fn head(/,/^}/s/Some(out)$/Some(0)/' ZcyExitOk
+refuse_hcache duplicate '/^fn head(/s/^/fn head() {} /'
+refuse_hcache no-charge '/^fn head(/,/^}/s/tick(.*)?;//'
+refuse_hcache wrong-depth '/^fn head(/,/^}/s/depth > 4096/depth > 4095/'
+refuse_hcache guard-split '/^fn head(/,/^}/s/t+4\] !=/t+4] ! =/'
+refuse_hcache free-return '/^fn head(/,/^}/s/t+4\] != 0 { return None;/t+4] != 0 { return Some(t);/'
+refuse_hcache no-hit '/^fn head(/,/^}/s/if w.data\[t+6\].*//'
+refuse_hcache threshold '/^fn head(/,/^}/s/t+6\] != 0/t+6] != 1/'
+refuse_hcache unbound '/^fn head(/,/^}/s/Some(w.data\[t+6\])/Some(out)/'
+refuse_hcache early-success '/^fn head(/,/^}/s/let u = node/return Some(t); let u = node/'
+refuse_hcache initial-value '/^fn head(/,/^}/s/let mut out = t;/let mut out = 0;/'
+refuse_hcache reorder '/^fn head(/,/^}/s/u.tag == LET/u.tag == NEXT/; /^fn head(/,/^}/s/u.tag == CST/u.tag == LET/; /^fn head(/,/^}/s/u.tag == NEXT/u.tag == CST/'
+refuse_hcache let-return '/^fn head(/,/^}/s/let v = open_term(\(.*\)u.z/return Some(t); let v = open_term(\1u.z/'
+refuse_hcache zero-guard '/^fn head(/,/^}/s/u.x == w.zero/u.x != w.zero/'
+refuse_hcache zero-value '/^fn head(/,/^}/s/return intern(\(.*\)NUM,0,0,0)/return intern(\1NUM,1,0,0)/'
+refuse_hcache constant-limit '/^fn head(/,/^}/s/0usize\.\.6/0usize..7/'
+refuse_hcache constant-test '/^fn head(/,/^}/s/w.ops\[k\] \&\&/w.ops[k] ||/'
+refuse_hcache constant-return '/^fn head(/,/^}/s/w.fast\[k\] { return Some(t);/w.fast[k] { return Some(0);/'
+refuse_hcache extra-constant-return '/^fn head(/,/^}/s/if d.tag == 3/return Some(t); if d.tag == 3/'
+refuse_hcache evaluate-depth '/^fn head(/,/^}/s/,t,depth+1)?;/,t,depth)?;/'
+refuse_hcache fast-split '/^fn head(/,/^}/s/if fast != 0 {$/if fast ! = 0 {/'
+refuse_hcache fast-no-store '/^fn head(/,/^}/s/w.data\[t+6\] = fast;//'
+refuse_hcache fast-double-store '/^fn head(/,/^}/s/w.data\[t+6\] = fast;/& w.data[t+7] = fast;/'
+refuse_hcache fast-fallthrough '/^fn head(/,/^}/s/return Some(fast);//'
+refuse_hcache fast-return-extra '/^fn head(/,/^}/s/return Some(fast);/return Some(fast); return Some(t);/'
+refuse_hcache nested-success '/^fn head(/,/^}/s/next = expanded;/next = expanded; return Some(next);/'
+refuse_hcache projection-tag '/^fn head(/,/^}/s/u.tag == PROJ/u.tag == APP/'
+refuse_hcache broken-projection '/^fn head(/,/^}/s/out = value;/let part = ([t)]; out = value;/'
+refuse_hcache projection-store '/^fn head(/,/^}/s/out = value;/w.data[t+6] = value; out = value;/'
+refuse_hcache exit-missing '/^fn head(/,/^}/s/w.data\[t+6\] = out;//'
+refuse_hcache exit-unknown '/^fn head(/,/^}/s/t+6\] = out;/t+8] = out;/'
+refuse_hcache exit-unbound '/^fn head(/,/^}/s/Some(out)$/Some(fast)/'
+refuse_hcache trailing-return '/^fn head(/,/^}/s/Some(out)$/Some(out); Some(t)/'
+mutate headwrite-path-frame-source '/^(thm ZcyFrame$/,/^(/s/let old (mpr (McLive s u) (McLive t u) (domain u) live/let old (mpr (McLive s u) (McLive t u) (domain j) live/' ZcyFrame
+mutate headwrite-path-frame-tag '/^(thm ZcyFrame$/,/^(/s/let tag (fn r RwRow (McWordEq (r Rw0) (word Pk16)))/let tag (fn r RwRow (McWordEq (r Rw0) (word Pk1)))/' ZcyFrame
+mutate headwrite-path-frame-status '/^(thm ZcyFrame$/,/^(/s/(And (tag r) (McWordEq (r Rw6) (m t u Rw6)))/(And (tag r) (McWordEq (r Rw7) (m t u Rw7)))/' ZcyFrame
+mutate headwrite-path-frame-target '/^(thm ZcyFrame$/,/^(/s/distinct (write tag/distinct (write kept/' ZcyFrame
+mutate headwrite-path-frame-apart '/^(thm ZcyFrame$/,/^(/s/McBack j u eq/McBack u j eq/' ZcyFrame
+mutate headwrite-path-frame-post '/^(thm ZcyFrame$/,/^(/s/fn v MsWord (tag (m t v))/fn v MsWord (tag (m s v))/' ZcyFrame
+mutate headwrite-path-frame-other '/^(thm ZcyFrame$/,/^(/s/others u old apart kept/others j old apart kept/' ZcyFrame
+mutate headwrite-path-frame-flag '/^(thm ZcyFrame$/,/^(/s/equiv (RwId (m t u Rw6))/equiv (RwId (m s u Rw6))/' ZcyFrame
+change_conclusion ZcyFrame '/^(check ZcyFrame$/,/^(/s/(Not (McWordEq (m s j Rw0) (word Pk16)))/(Not (McWordEq (m s j Rw0) (word Pk1)))/'
+change_conclusion ZcyFrame '/^(check ZcyFrame$/,/^(/s/(ZcpPut m s t j w)/(ZcpPut m s t w j)/'
+change_conclusion ZcyFrame '/^(check ZcyFrame$/,/^(/s/(McWordEq (m t u Rw0) (word Pk16))/(McWordEq (m t u Rw0) (word Pk1))/'
+change_conclusion ZcyFrame '/^(check ZcyFrame$/,/^(/s/(McWordEq (m s u Rw6) (m t u Rw6))/(McWordEq (m s u Rw6) (m t j Rw6))/'
+mutate headwrite-path-frame-types-slot '/^(thm ZcyTypes$/,/^(/s/let same (fn v MsWord (McWordEq (m t v Rw7) (m s v Rw7)))/let same (fn v MsWord (McWordEq (m t v Rw6) (m s v Rw6)))/' ZcyTypes
+mutate headwrite-path-frame-types-address '/^(thm ZcyTypes$/,/^(/s/ZeDecision split word idx j a back/ZeDecision split word idx j b back/' ZcyTypes
+mutate headwrite-path-frame-types-self '/^(thm ZcyTypes$/,/^(/s/McWordEq (m t j Rw7) (r Rw7)/McWordEq (m t j Rw7) (r Rw6)/' ZcyTypes
+mutate headwrite-path-frame-types-other '/^(thm ZcyTypes$/,/^(/s/others a old ne/others b old ne/' ZcyTypes
+mutate headwrite-path-frame-types-key '/^(thm ZcyTypes$/,/^(/s/McOld s t extend/McOld t s extend/' ZcyTypes
+mutate headwrite-path-frame-types-memo '/^(thm ZcyTypes$/,/^(/s/after a live goal/before a old goal/' ZcyTypes
+mutate headwrite-path-frame-types-pointer '/^(thm ZcyTypes$/,/^(/s/ZcvPointer m flag s a b old/ZcvPointer m flag s b a old/' ZcyTypes
+mutate headwrite-path-frame-types-value '/^(thm ZcyTypes$/,/^(/s/ty (fn x MsWord (McWordEq x b)) value/head (fn x MsWord (McWordEq x b)) value/' ZcyTypes
+change_conclusion ZcyTypes '/^(check ZcyTypes$/,/^(/s/(McExtend s t)//'
+change_conclusion ZcyTypes '/^(check ZcyTypes$/,/^(/s/(RwMemos m Rw6 Rw7 flag t)/(RwMemos m Rw7 Rw6 flag t)/'
+change_conclusion ZcyTypes '/^(check ZcyTypes$/,/^(/s/(McPointer McTypeAt t a b)/(McPointer McHeadAt t a b)/'
+change_conclusion ZcyTypes '/^(check ZcyTypes$/,/^(/s/(McPointer McTypeAt s a b)/(McPointer McTypeAt s b a)/'
+mutate headwrite-path-pointer-input '/^(thm ZcyPointer$/,/^(/s/memos a live P/memos b live P/' ZcyPointer
+mutate headwrite-path-pointer-slot '/^(thm ZcyPointer$/,/^(/s/(m s a Rw6) b head value/(m s a Rw7) b head value/' ZcyPointer
+mutate headwrite-path-pointer-type '/^(thm ZcyPointer$/,/^(/s/b head value/b ty value/' ZcyPointer
+mutate headwrite-path-pointer-word '/^(thm ZcyPointer$/,/^(/s/(m s a Rw6) b head value/(m s a Rw6) a head value/' ZcyPointer
+mutate headwrite-path-pointer-field '/^(thm ZcyPointer$/,/^(/s/RwTrans (McHeadAt s a)/RwTrans (McTypeAt s a)/' ZcyPointer
+mutate headwrite-path-pointer-syntax '/^(thm ZcyPointer$/,/^(/s/syntax (McSyntax (McRow s a))/syntax (McSyntax (McRow s b))/' ZcyPointer
+change_conclusion ZcyPointer '/^(check ZcyPointer$/,/^(/s/(m s a Rw6)/(m s a Rw7)/'
+change_conclusion ZcyPointer '/^(check ZcyPointer$/,/^(/s/(Not (McWordEq b McZero))/(McWordEq b McZero)/'
+change_conclusion ZcyPointer '/^(check ZcyPointer$/,/^(/s/McPointer McHeadAt s a b/McPointer McTypeAt s a b/'
+change_conclusion ZcyPointer '/^(check ZcyPointer$/,/^(/s/McPointer McHeadAt s a b/McPointer McHeadAt s b a/'
+mutate headwrite-path-heads-result '/^(thm ZcyHeads$/,/^(/s/let A (McPointer McHeadAt s a b)/let A (McPointer McHeadAt t a b)/' ZcyHeads
+mutate headwrite-path-heads-rule '/^(thm ZcyHeads$/,/^(/s/let B (P McW a b)/let B (P McI a b)/' ZcyHeads
+mutate headwrite-path-heads-slot '/^(thm ZcyHeads$/,/^(/s/(row Rw6) b/(row Rw7) b/' ZcyHeads
+mutate headwrite-path-heads-read '/^(thm ZcyHeads$/,/^(/s/after a live (Or A B)/before a live (Or A B)/' ZcyHeads
+mutate headwrite-path-heads-column '/^(thm ZcyHeads$/,/^(/s/let read (head (fn/let read (ty (fn/' ZcyHeads
+mutate headwrite-path-heads-owner '/^(thm ZcyHeads$/,/^(/s/ZeDecision split word idx j a back/ZeDecision split word idx j b back/' ZcyHeads
+mutate headwrite-path-heads-cast '/^(thm ZcyHeads$/,/^(/s/McBack j a same/McBack a j same/' ZcyHeads
+mutate headwrite-path-heads-heap '/^(thm ZcyHeads$/,/^(/s/slot (m t u)/slot (m s u)/' ZcyHeads
+mutate headwrite-path-heads-announced '/^(thm ZcyHeads$/,/^(/s/written (P McW j) proof/written (P McW a) proof/' ZcyHeads
+mutate headwrite-path-heads-claim '/^(thm ZcyHeads$/,/^(/s/same (fn u MsWord (P McW u b))/same (fn u MsWord (P McW u w))/' ZcyHeads
+mutate headwrite-path-heads-domain '/^(thm ZcyHeads$/,/^(/s/(domain a) live/(domain j) live/' ZcyHeads
+mutate headwrite-path-heads-key '/^(thm ZcyHeads$/,/^(/s/McKeyKeep s t (McOld s t extend) a old/McKeyKeep s t (McOld s t extend) j old/' ZcyHeads
+mutate headwrite-path-heads-prior '/^(thm ZcyHeads$/,/^(/s/ZcyPointer m flag s a b old/ZcyPointer m flag t a b old/' ZcyHeads
+mutate headwrite-path-heads-outside '/^(thm ZcyHeads$/,/^(/s/outside a old diff slot read/outside j old diff slot read/' ZcyHeads
+mutate headwrite-path-heads-same '/^(thm ZcyHeads$/,/^(/s/inr A B (same/inl A B (same/' ZcyHeads
+mutate headwrite-path-heads-different '/^(thm ZcyHeads$/,/^(/s/inl A B/inr A B/' ZcyHeads
+change_conclusion ZcyHeads '/^(check ZcyHeads$/,/^(/s/ZcpPut m s t j w/ZcpPut m s t w j/'
+change_conclusion ZcyHeads '/^(check ZcyHeads$/,/^(/s/McExtend s t/McExtend t s/'
+change_conclusion ZcyHeads '/^(check ZcyHeads$/,/^(/s/RwMemos m Rw6 Rw7 flag t/RwMemos m Rw7 Rw6 flag t/'
+change_conclusion ZcyHeads '/^(check ZcyHeads$/,/^(/s/P McW j w/P McI j w/'
+change_conclusion ZcyHeads '/^(check ZcyHeads$/,/^(/s/McPointer McHeadAt t a b/McPointer McTypeAt t a b/'
+change_conclusion ZcyHeads '/^(check ZcyHeads$/,/^(/s/P McW a b/P McW b a/'
+mutate headwrite-path-cached-lookup '/^(thm ZcyCached$/,/^(/s/McHeadLookup s x y ptr/McTypeLookup s x y ptr/' ZcyCached
+mutate headwrite-path-cached-row '/^(thm ZcyCached$/,/^(/s/McHeadLookup s x y ptr/McHeadLookup s y x ptr/' ZcyCached
+mutate headwrite-path-cached-context '/^(thm ZcyCached$/,/^(/s/MxCoherent B g read s start/MxCoherent B KNil read s start/' ZcyCached
+mutate headwrite-path-cached-hit '/^(thm ZcyCached$/,/^(/s/good McW x y hit/good McI x y hit/' ZcyCached
+mutate headwrite-path-cached-live '/^(thm ZcyCached$/,/^(/s/done input (fn P McInv/done value (fn P McInv/' ZcyCached
+mutate headwrite-path-cached-target '/^(thm ZcyCached$/,/^(/s/value (MxUse B g read s/input (MxUse B g read s/' ZcyCached
+mutate headwrite-path-cached-kind '/^(thm ZcyCached$/,/^(/s/MxUse B g read s McW x y hit/MxUse B g read s McC x y hit/' ZcyCached
+mutate headwrite-path-cached-operands '/^(thm ZcyCached$/,/^(/s/MxUse B g read s McW x y hit/MxUse B g read s McW y x hit/' ZcyCached
+change_conclusion ZcyCached '/^(check ZcyCached$/,/^(/s/MmReach D g read s/MmReach D KNil read s/'
+change_conclusion ZcyCached '/^(check ZcyCached$/,/^(/s/McPointer McHeadAt s x y/McPointer McTypeAt s x y/'
+change_conclusion ZcyCached '/^(check ZcyCached$/,/^(/s/MmHead D g read x s y s/MmInfer D g read x s y s/'
+change_conclusion ZcyCached '/^(check ZcyCached$/,/^(/s/MmHead D g read x s y s/MmHead D g read y s x s/'
+mutate headwrite-path-move-layout '/^(thm ZcyMove$/,/^(/s/split back pre post put/split back post pre put/' ZcyMove
+mutate headwrite-path-move-prior '/^(thm ZcyMove$/,/^(/s/m flag s t j w split/m flag t s j w split/' ZcyMove
+mutate headwrite-path-move-type '/^(thm ZcyMove$/,/^(/s/put ext before after)/put ext before before)/' ZcyMove
+mutate headwrite-path-move-time '/^(thm ZcyMove$/,/^(/s/let P (MxComplete (MmBasis D) g read s)/let P (MxComplete (MmBasis D) g read t)/' ZcyMove
+mutate headwrite-path-move-step '/^(thm ZcyMove$/,/^(/s/change s t pre post/change s t post pre/' ZcyMove
+mutate headwrite-path-move-frame '/^(thm ZcyMove$/,/^(/s/ZcyFrame word m s t j w/ZcyFrame word m s t w j/' ZcyMove
+mutate headwrite-path-move-copy '/^(thm ZcyMove$/,/^(/s/(types a b hit)/(types b a hit)/' ZcyMove
+mutate headwrite-path-move-write '/^(thm ZcyMove$/,/^(/s/before after proof/after before proof/' ZcyMove
+change_conclusion ZcyMove '/^(check ZcyMove$/,/^(/s/(ZcpPut m s t j w)/(ZcpPut m s t w j)/'
+change_conclusion ZcyMove '/^(check ZcyMove$/,/^(/s/(m s j Rw0)/(m s w Rw0)/'
+change_conclusion ZcyMove '/^(check ZcyMove$/,/^(/s/(MxComplete (MmBasis D) g read s McW j w)/(MxComplete (MmBasis D) g read t McW j w)/'
+change_conclusion ZcyMove '/^(check ZcyMove$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZcyMove '/^(check ZcyMove$/,/^(/s/flag s t)/flag t s)/'
+mutate headwrite-path-publish-old '/^(thm ZcyPublish$/,/^(/s/N F s stride range before/N G s stride range before/' ZcyPublish
+mutate headwrite-path-publish-new '/^(thm ZcyPublish$/,/^(/s/N G t stride range after/N G s stride range after/' ZcyPublish
+mutate headwrite-path-publish-time '/^(thm ZcyPublish$/,/^(/s/(right B (R t) new)/(right A (R s) old)/' ZcyPublish
+mutate headwrite-path-publish-mode '/^(thm ZcyPublish$/,/^(/s/(MxOpen (MmBasis D) g read s McW j w)/(MxOpen (MmBasis D) g read s McI j w)/' ZcyPublish
+mutate headwrite-path-publish-position '/^(thm ZcyPublish$/,/^(/s/len pos w)/len pos j)/' ZcyPublish
+mutate headwrite-path-publish-op '/^(thm ZcyPublish$/,/^(/s/ZcrStore inj sep word idx at N n j/ZcrStore inj sep word idx at N n w/' ZcyPublish
+mutate headwrite-path-publish-caller '/^(thm ZcyPublish$/,/^(/s/ZcqRaw inj sep m s t/ZcqRaw inj sep m t s/' ZcyPublish
+mutate headwrite-path-publish-arrays '/^(thm ZcyPublish$/,/^(/s/at N F G j w/at N G F j w/' ZcyPublish
+mutate headwrite-path-publish-input '/^(thm ZcyPublish$/,/^(/s/(left (McLive s j) (McLive s w) live)/(right (McLive s j) (McLive s w) live)/' ZcyPublish
+mutate headwrite-path-publish-source '/^(thm ZcyPublish$/,/^(/s/(left (K s) (M s) prev)/(left (K t) (M t) post)/' ZcyPublish
+mutate headwrite-path-publish-memo '/^(thm ZcyPublish$/,/^(/s/(right (K t) (M t) post)/(right (K s) (M s) prev)/' ZcyPublish
+mutate headwrite-path-publish-write '/^(thm ZcyPublish$/,/^(/s/(right (McLive t j) (ZcpPut m s t j w) both)/(left (McLive t j) (ZcpPut m s t j w) both)/' ZcyPublish
+change_conclusion ZcyPublish '/^(check ZcyPublish$/,/^(/s/(FsSix (idx j))/(BiS (FsSix (idx j)))/'
+change_conclusion ZcyPublish '/^(check ZcyPublish$/,/^(/s/CxPut pick heap (ptr pos) w/CxPut pick heap (ptr pos) j/'
+change_conclusion ZcyPublish '/^(check ZcyPublish$/,/^(/s/G (FbAt ptr next)/G (FbAt ptr heap)/'
+change_conclusion ZcyPublish '/^(check ZcyPublish$/,/^(/s/(m s j Rw0)/(m t j Rw0)/'
+change_conclusion ZcyPublish '/^(check ZcyPublish$/,/^(/s/(MxComplete (MmBasis D) g read s McW j w)/(MxComplete (MmBasis D) g read s McI j w)/'
+change_conclusion ZcyPublish '/^(check ZcyPublish$/,/^(/s/(ZctSpan D g read word idx raw flag s t)/(ZctSpan D g read word idx raw flag t s)/'
+mutate headwrite-path-rules-beta '/^(thm ZcyRules$/,/^(/s/take beta zeta neutral opened/take zeta beta neutral opened/' ZcyRules
+mutate headwrite-path-rules-open '/^(thm ZcyRules$/,/^(/s/take beta zeta neutral opened/take beta zeta neutral weak/' ZcyRules
+mutate headwrite-path-rules-neutral '/^(thm ZcyRules$/,/^(/s/take beta zeta neutral opened/take beta zeta eta opened/' ZcyRules
+change_conclusion ZcyRules '/^(check ZcyRules$/,/^(/s/(MeBeta I W)/(MeBeta W I)/'
+change_conclusion ZcyRules '/^(check ZcyRules$/,/^(/s/(MeLet W)/(MeLet C)/'
+change_conclusion ZcyRules '/^(check ZcyRules$/,/^(/s/(MrOpened W)/(MrOpened Q)/'
+mutate headwrite-path-branches-zeta-substitute '/^(thm ZcyArchiveLet$/,/^(/s/opened g body x z w opening call/opened g x body z w opening call/' ZcyArchiveLet
+mutate headwrite-path-branches-zeta-input '/^(thm ZcyArchiveLet$/,/^(/s/zeta g x body w/zeta g x body x/' ZcyArchiveLet
+change_conclusion ZcyArchiveLet '/^(check ZcyArchiveLet$/,/^(/s/(MhArchiveLet (W g) MfGraphOpen x body w)/(MhArchiveLet (W g) MfGraphOpen body x w)/'
+change_conclusion ZcyArchiveLet '/^(check ZcyArchiveLet$/,/^(/s/(MrOpened W)//'
+mutate headwrite-path-branches-step-inferred '/^(thm ZcyArchiveBeta$/,/^(/s/first typed (opened/first (opened/' ZcyArchiveBeta
+mutate headwrite-path-branches-step-opened '/^(thm ZcyArchiveBeta$/,/^(/s/opened g body x z w opening call/opened g body x w z opening call/' ZcyArchiveBeta
+mutate headwrite-path-branches-step-lambda '/^(thm ZcyArchiveBeta$/,/^(/s/beta g f a body x w/beta g f body a x w/' ZcyArchiveBeta
+change_conclusion ZcyArchiveBeta '/^(check ZcyArchiveBeta$/,/^(/s/(I g x a)//'
+change_conclusion ZcyArchiveBeta '/^(check ZcyArchiveBeta$/,/^(/s/MfGraphOpen f x a body w/MfGraphOpen f x body a w/'
+mutate headwrite-path-branches-let-source '/^(thm ZcyLet$/,/^(/s/McReverse (term j) (KLet (term x) (term body))/McReverse (term j) (KLet (term body) (term x))/' ZcyLet
+mutate headwrite-path-branches-let-result '/^(thm ZcyLet$/,/^(/s/give (term z) opening/give (term w) opening/' ZcyLet
+mutate headwrite-path-branches-let-archive '/^(thm ZcyLet$/,/^(/s/ZcyArchiveLet W g (term x) (term body)/ZcyArchiveLet W g (term body) (term x)/' ZcyLet
+mutate headwrite-path-branches-let-recurse '/^(thm ZcyLet$/,/^(/s/McW z w call I W C Q rules hits/McW j w call I W C Q rules hits/' ZcyLet
+change_conclusion ZcyLet '/^(check ZcyLet$/,/^(/s/(MfGraphOpen (read s body) (read s x) (read s z))//'
+change_conclusion ZcyLet '/^(check ZcyLet$/,/^(/s/(ZcsInput D g read s McW z w)/(ZcsInput D g read s McW body w)/'
+change_conclusion ZcyLet '/^(check ZcyLet$/,/^(/s/(MmOpen D g read s McW j w)/(MmOpen D g read s McI j w)/'
+mutate headwrite-path-branches-neutral-function '/^(thm ZcyNeutral$/,/^(/s/neutral g (term f) (term h) (term x)/neutral g (term h) (term f) (term x)/' ZcyNeutral
+mutate headwrite-path-branches-neutral-head '/^(thm ZcyNeutral$/,/^(/s/McW f h first I W C Q rules hits/McI f h first I W C Q rules hits/' ZcyNeutral
+mutate headwrite-path-branches-neutral-answer '/^(thm ZcyNeutral$/,/^(/s/McReverse (term w) (KApp (term h) (term x))/McReverse (term w) (KApp (term h) (term h))/' ZcyNeutral
+change_conclusion ZcyNeutral '/^(check ZcyNeutral$/,/^(/s/(McSame (read s w) (KApp (read s h) (read s x)))//'
+change_conclusion ZcyNeutral '/^(check ZcyNeutral$/,/^(/s/(KApp (read s f) (read s x))/(KApp (read s x) (read s f))/'
+change_conclusion ZcyNeutral '/^(check ZcyNeutral$/,/^(/s/(MmOpen D g read s McW j w)/(MmOpen D g read s McW j h)/'
+mutate headwrite-path-branches-beta-function '/^(thm ZcyBeta$/,/^(/s/McW f h first I W C Q rules hits/McW x h first I W C Q rules hits/' ZcyBeta
+mutate headwrite-path-branches-beta-domain '/^(thm ZcyBeta$/,/^(/s/ZcsSupply D g read s McI x a typed/ZcsSupply D g read s McI x body typed/' ZcyBeta
+mutate headwrite-path-branches-beta-type '/^(thm ZcyBeta$/,/^(/s/ZcsSupply D g read s McI x a typed/ZcsSupply D g read s McW x a typed/' ZcyBeta
+mutate headwrite-path-branches-beta-argument '/^(thm ZcyBeta$/,/^(/s/ZcyArchiveBeta I W g (term f) (term x)/ZcyArchiveBeta I W g (term f) (term h)/' ZcyBeta
+mutate headwrite-path-branches-beta-lambda '/^(thm ZcyBeta$/,/^(/s/lam (W g (term f))/lam (W g (term h))/' ZcyBeta
+mutate headwrite-path-branches-beta-open '/^(thm ZcyBeta$/,/^(/s/give (term z) opening/give (term body) opening/' ZcyBeta
+mutate headwrite-path-branches-beta-call '/^(thm ZcyBeta$/,/^(/s/ZcsSupply D g read s McW z w call/ZcsSupply D g read s McW w z call/' ZcyBeta
+change_conclusion ZcyBeta '/^(check ZcyBeta$/,/^(/s/(ZcsInput D g read s McI x a)//'
+change_conclusion ZcyBeta '/^(check ZcyBeta$/,/^(/s/(KLam (read s a) (read s body))/(KLam (read s body) (read s a))/'
+change_conclusion ZcyBeta '/^(check ZcyBeta$/,/^(/s/(MfGraphOpen (read s body) (read s x) (read s z))/(MfGraphOpen (read s body) (read s f) (read s z))/'
+change_conclusion ZcyBeta '/^(check ZcyBeta$/,/^(/s/(MmOpen D g read s McW j w)/(MmOpen D g read s McW j z)/'
+mutate headwrite-path-fresh-live '/^(thm ZcyFresh$/,/^(/s/key value/value key/' ZcyFresh
+mutate headwrite-path-fresh-result '/^(thm ZcyFresh$/,/^(/s/MmProject D g read s McW j w/MmProject D g read s McI j w/' ZcyFresh
+mutate headwrite-path-fresh-same '/^(thm ZcyFresh$/,/^(/s/(eq (W g (term j))/(eq (W g (term w))/' ZcyFresh
+mutate headwrite-path-fresh-identity '/^(thm ZcyFresh$/,/^(/s/ZcsHead D g read s j/ZcsHead D g read s w/' ZcyFresh
+mutate headwrite-path-fresh-let '/^(thm ZcyFresh$/,/^(/s/ZcyLet D g read s j w/ZcyLet D g read s w j/' ZcyFresh
+mutate headwrite-path-fresh-beta '/^(thm ZcyFresh$/,/^(/s/ZcyBeta D g read s j w/ZcyBeta D g read s w j/' ZcyFresh
+mutate headwrite-path-fresh-neutral '/^(thm ZcyFresh$/,/^(/s/ZcyNeutral D g read s j w/ZcyNeutral D g read s w j/' ZcyFresh
+change_conclusion ZcyFresh '/^(check ZcyFresh$/,/^(/s/(McLive s j)/(McLive s w)/'
+change_conclusion ZcyFresh '/^(check ZcyFresh$/,/^(/s/(McSame (term j) (term w))/(McSame (term w) (term j))/'
+change_conclusion ZcyFresh '/^(check ZcyFresh$/,/^(/s/(MfGraphOpen (term body) (term x) (term z))/(MfGraphOpen (term x) (term body) (term z))/'
+change_conclusion ZcyFresh '/^(check ZcyFresh$/,/^(/s/(child McI x a)/(child McI a x)/'
+change_conclusion ZcyFresh '/^(check ZcyFresh$/,/^(/s/(MxComplete (MmBasis D) g read s McW j w)/(MxComplete (MmBasis D) g read s McW w j)/'
+mutate headwrite-model-fresh-ident '/^(def ZcyBranch /,/^(/s/McSame (term j) (term w)/McSame (term w) (term j)/' ZcyFresh
+mutate headwrite-model-fresh-zeta '/^(def ZcyBranch /,/^(/s/KLet (term x) (term body)/KLet (term body) (term x)/' ZcyFresh
+mutate headwrite-model-fresh-arg '/^(def ZcyBranch /,/^(/s/MfGraphOpen (term body) (term x)/MfGraphOpen (term x) (term body)/' ZcyFresh
+mutate headwrite-model-fresh-tail '/^(def ZcyBranch /,/^(/s/child McW z w/child McW x w/' ZcyFresh
+mutate headwrite-model-fresh-first '/^(def ZcyBranch /,/^(/s/child McW f h/child McW x h/' ZcyFresh
+mutate headwrite-model-fresh-neutral '/^(def ZcyBranch /,/^(/s/KApp (term h) (term x)/KApp (term h) (term f)/' ZcyFresh
+mutate headwrite-model-fresh-lambda '/^(def ZcyBranch /,/^(/s/KLam (term a) (term body)/KLam (term body) (term a)/' ZcyFresh
+mutate headwrite-model-fresh-typed '/^(def ZcyBranch /,/^(/s/child McI x a/child McW x a/' ZcyFresh
+mutate headwrite-model-cache-zero '/^(def ZcyCache /,/^(/s/(Not (McWordEq slot McZero))/(McWordEq slot McZero)/' ZcyHit
+mutate headwrite-model-cache-return '/^(def ZcyCache /,/^(/s/(McWordEq slot w)/(McWordEq slot j)/' ZcyHit
+mutate headwrite-model-cache-constant '/^(def ZcyCache /,/^(/s/(McWordEq slot w)/(McWordEq w w)/' ZcyHit
+mutate headwrite-model-cache-free '/^(def ZcyCache /,/^(/s/(F (BiS (BiS (BiS (BiS (idx j))))))/(F (BiS (BiS (BiS (idx j)))))/' ZcyHit
+mutate headwrite-model-cache-slot '/^(def ZcyCache /,/^(/s/(F (FsSix (idx j)))/(F (BiS (FsSix (idx j))))/' ZcyHit
+mutate headwrite-path-hit-cached '/^(thm ZcyHit$/,/^(/s/cached (ZcyCache idx F j w)/cached (ZcyCache idx F w j)/' ZcyHit
+mutate headwrite-path-hit-syntax '/^(thm ZcyHit$/,/^(/s/syntax (McSyntax (McRow s j))/syntax (McSyntax (McRow s w))/' ZcyHit
+mutate headwrite-path-hit-pointer '/^(thm ZcyHit$/,/^(/s/ZcyPointer m flag s j w live/ZcyPointer m flag s w j live/' ZcyHit
+mutate headwrite-path-hit-guard '/^(thm ZcyHit$/,/^(/s/right nz value fields/left nz value fields/' ZcyHit
+mutate headwrite-path-hit-value '/^(thm ZcyHit$/,/^(/s/left nz value fields/right nz value fields/' ZcyHit
+mutate headwrite-path-hit-known '/^(thm ZcyHit$/,/^(/s/let value (McWordEq slot w)/let value (McWordEq slot j)/' ZcyHit
+mutate headwrite-path-hit-result '/^(thm ZcyHit$/,/^(/s/(read (fn v MsWord (McWordEq v w)) returned)/(read (fn v MsWord (McWordEq v j)) returned)/' ZcyHit
+mutate headwrite-path-hit-memo '/^(thm ZcyHit$/,/^(/s/right keys memos (right flat/left keys memos (right flat/' ZcyHit
+mutate headwrite-path-hit-closed '/^(thm ZcyHit$/,/^(/s/let closed (McWordEq (F (BiS (BiS (BiS (BiS (idx j))))))/let closed (McWordEq (F (BiS (BiS (BiS (idx j)))))/' ZcyHit
+mutate headwrite-path-hit-index '/^(thm ZcyHit$/,/^(/s/let pos (FsSix (idx j))/let pos (BiS (FsSix (idx j)))/' ZcyHit
+mutate headwrite-path-hit-image '/^(thm ZcyHit$/,/^(/s/ZcrImage raw flag word idx at N F s/ZcrImage raw flag word idx at n F s/' ZcyHit
+mutate headwrite-path-hit-heap '/^(thm ZcyHit$/,/^(/s/ZcrImage raw flag word idx at N F s/ZcrImage raw flag word idx at N heap s/' ZcyHit
+mutate headwrite-path-hit-view '/^(thm ZcyHit$/,/^(/s/let memos (RwMemos m Rw6 Rw7 flag s)/let memos (RwMemos m Rw7 Rw6 flag s)/' ZcyHit
+mutate headwrite-path-hit-read '/^(thm ZcyHit$/,/^(/s/ZcqRead m s word idx at N F n j/ZcqRead m s word idx at N F N j/' ZcyHit
+mutate headwrite-path-hit-column '/^(thm ZcyHit$/,/^(/s/let entry (McWordEq (F pos) (m s j Rw6))/let entry (McWordEq (F pos) (m s j Rw7))/' ZcyHit
+mutate headwrite-path-hit-packed '/^(thm ZcyHit$/,/^(/s/ZcqPack (FvSlice at F n)/ZcqPack (FvSlice at F N)/' ZcyHit
+change_conclusion ZcyHit '/^(check ZcyHit$/,/^(/s/McSyntax (McRow s j)/McSyntax (McRow s w)/'
+change_conclusion ZcyHit '/^(check ZcyHit$/,/^(/s/ZcyCache idx F j w/ZcyCache idx F j j/'
+change_conclusion ZcyHit '/^(check ZcyHit$/,/^(/s/(F (BiS (BiS (BiS (BiS (idx j))))))/(F (BiS (BiS (BiS (idx j)))))/'
+change_conclusion ZcyHit '/^(check ZcyHit$/,/^(/s/McPointer McHeadAt s j w/McPointer McTypeAt s j w/'
+change_conclusion ZcyHit '/^(check ZcyHit$/,/^(/s/McPointer McHeadAt s j w/McPointer McHeadAt s w j/'
+mutate headwrite-model-vacant-nonzero '/^(def ZcyVacant /,/^(/s/(McWordEq (F (FsSix (idx j))) McZero)/(Not (McWordEq (F (FsSix (idx j))) McZero))/' ZcyStart
+mutate headwrite-model-vacant-base '/^(def ZcyVacant /,/^(/s/(F (FsSix (idx j)))/(F (idx j))/' ZcyStart
+mutate headwrite-model-vacant-free '/^(def ZcyVacant /,/^(/s/(F (BiS (BiS (BiS (BiS (idx j))))))/(F (BiS (BiS (BiS (idx j)))))/' ZcyStart
+mutate headwrite-model-vacant-slot '/^(def ZcyVacant /,/^(/s/(F (FsSix (idx j)))/(F (BiS (FsSix (idx j))))/' ZcyStart
+mutate headwrite-path-start-input '/^(thm ZcyStart$/,/^(/s/vacant (ZcyVacant idx F j)/vacant (ZcyVacant idx heap j)/' ZcyStart
+mutate headwrite-path-start-actual '/^(thm ZcyStart$/,/^(/s/zero (empty (F pos))/zero (empty (heap pos))/' ZcyStart
+mutate headwrite-path-start-project '/^(thm ZcyStart$/,/^(/s/(read empty zero)/(read empty guard)/' ZcyStart
+mutate headwrite-path-start-closed '/^(thm ZcyStart$/,/^(/s/let closed (McWordEq (F (BiS (BiS (BiS (BiS (idx j))))))/let closed (McWordEq (F (BiS (BiS (BiS (idx j)))))/' ZcyStart
+mutate headwrite-path-start-index '/^(thm ZcyStart$/,/^(/s/let pos (FsSix (idx j))/let pos (BiS (FsSix (idx j)))/' ZcyStart
+mutate headwrite-path-start-image '/^(thm ZcyStart$/,/^(/s/ZcrImage raw flag word idx at N F s/ZcrImage raw flag word idx at n F s/' ZcyStart
+mutate headwrite-path-start-heap '/^(thm ZcyStart$/,/^(/s/ZcrImage raw flag word idx at N F s/ZcrImage raw flag word idx at N heap s/' ZcyStart
+mutate headwrite-path-start-view '/^(thm ZcyStart$/,/^(/s/let memos (RwMemos m Rw6 Rw7 flag s)/let memos (RwMemos m Rw7 Rw6 flag s)/' ZcyStart
+mutate headwrite-path-start-read '/^(thm ZcyStart$/,/^(/s/ZcqRead m s word idx at N F n j/ZcqRead m s word idx at N F N j/' ZcyStart
+mutate headwrite-path-start-column '/^(thm ZcyStart$/,/^(/s/let entry (McWordEq (F pos) (m s j Rw6))/let entry (McWordEq (F pos) (m s j Rw7))/' ZcyStart
+mutate headwrite-path-start-packed '/^(thm ZcyStart$/,/^(/s/ZcqPack (FvSlice at F n)/ZcqPack (FvSlice at F N)/' ZcyStart
+change_conclusion ZcyStart '/^(check ZcyStart$/,/^(/s/ZcyVacant idx F j/ZcyVacant idx heap j/'
+change_conclusion ZcyStart '/^(check ZcyStart$/,/^(/s/McLive s j/McLive s McZero/'
+change_conclusion ZcyStart '/^(check ZcyStart$/,/^(/s/(F (BiS (BiS (BiS (BiS (idx j))))))/(F (BiS (BiS (BiS (idx j)))))/'
+change_conclusion ZcyStart '/^(check ZcyStart$/,/^(/s/s j Rw6/s j Rw7/'
+mutate headwrite-path-exit-slot '/^(thm ZcyExitOk$/,/^(/s/(ptr (FsSix (idx j))) w/(ptr (FsSix (idx j))) j/' ZcyExitOk
+mutate headwrite-path-exit-heap '/^(thm ZcyExitOk$/,/^(/s/(FbAt ptr next)/(FbAt ptr heap)/' ZcyExitOk
+mutate headwrite-path-exit-source '/^(thm ZcyExitOk$/,/^(/s/let result (MxComplete (MmBasis D) g read s/let result (MxComplete (MmBasis D) g read t/' ZcyExitOk
+mutate headwrite-path-exit-value '/^(thm ZcyExitOk$/,/^(/s/at N n j w ptr heap pick$/at N n j y ptr heap pick/' ZcyExitOk
+mutate headwrite-path-exit-before '/^(thm ZcyExitOk$/,/^(/s/mux before after/mux after before/' ZcyExitOk
+mutate headwrite-path-exit-answer '/^(thm ZcyExitOk$/,/^(/s/(answer result proof)/(answer result decode)/' ZcyExitOk
+change_conclusion ZcyExitOk '/^(check ZcyExitOk$/,/^(/s/(m s j Rw0)/(m s j Rw6)/'
+change_conclusion ZcyExitOk '/^(check ZcyExitOk$/,/^(/s/ptr heap pick j w t y/ptr heap pick j y t w/'
+change_conclusion ZcyExitOk '/^(check ZcyExitOk$/,/^(/s/(MxComplete (MmBasis D) g read s McW j y)/(MxComplete (MmBasis D) g read t McW j y)/'
+change_conclusion ZcyExitOk '/^(check ZcyExitOk$/,/^(/s/(ZctSpan D g read word idx raw flag s t)/(ZctSpan D g read word idx raw flag t s)/'
+mutate headwrite-model-exit-slot '/^(def ZcyExit /,/^(/s/(FsSix (idx j))/(BiS (FsSix (idx j)))/' ZcyExitOk
+mutate headwrite-model-exit-index '/^(def ZcyExit /,/^(/s/(FsSix (idx j))/(FsSix (idx w))/' ZcyExitOk
+mutate headwrite-model-exit-write '/^(def ZcyExit /,/^(/s/(ptr (FsSix (idx j))) w/(ptr (FsSix (idx j))) j/' ZcyExitOk
+mutate headwrite-model-exit-after '/^(def ZcyExit /,/^(/s/(FbAt ptr next)/(FbAt ptr heap)/' ZcyExitOk
+mutate headwrite-model-exit-result '/^(def ZcyExit /,/^(/s/McWordEq w y/McWordEq j y/' ZcyExitOk
+mutate headwrite-path-fast-slot '/^(thm ZcyFastOk$/,/^(/s/CxPut pick heap (ptr (FsSix (idx j))) w/CxPut pick heap (ptr (FsSix (idx j))) j/' ZcyFastOk
+mutate headwrite-path-fast-positive '/^(thm ZcyFastOk$/,/^(/s/(nz y) done/(nz j) done/' ZcyFastOk
+mutate headwrite-path-fast-field '/^(thm ZcyFastOk$/,/^(/s/(FbAt ptr next)/(FbAt ptr heap)/' ZcyFastOk
+mutate headwrite-path-fast-head '/^(thm ZcyFastOk$/,/^(/s/n j w ptr heap pick y/n w j ptr heap pick y/' ZcyFastOk
+mutate headwrite-path-fast-term '/^(thm ZcyFastOk$/,/^(/s/answer nz positive/answer nz proof/' ZcyFastOk
+mutate headwrite-path-fast-state '/^(thm ZcyFastOk$/,/^(/s/before distinct proof decode both/before distinct proof decode positive/' ZcyFastOk
+change_conclusion ZcyFastOk '/^(check ZcyFastOk$/,/^(/s/(Not (McWordEq y McZero))/(Not (McWordEq j McZero))/'
+change_conclusion ZcyFastOk '/^(check ZcyFastOk$/,/^(/s/ptr heap pick j w t y/ptr heap pick j w s y/'
+change_conclusion ZcyFastOk '/^(check ZcyFastOk$/,/^(/s/(MxComplete (MmBasis D) g read s McW j y)/(MxComplete (MmBasis D) g read s McI j y)/'
+change_conclusion ZcyFastOk '/^(check ZcyFastOk$/,/^(/s/flag s t)/flag t s)/'
+mutate headwrite-model-fast-slot '/^(def ZcyFast /,/^(/s/FsSix (idx j)/FsSix (idx w)/' ZcyFastOk
+mutate headwrite-model-fast-store '/^(def ZcyFast /,/^(/s/(ptr (FsSix (idx j))) w/(ptr (FsSix (idx j))) j/' ZcyFastOk
+mutate headwrite-model-fast-guard '/^(def ZcyFast /,/^(/s/Not (McWordEq w McZero)/Not (McWordEq j McZero)/' ZcyFastOk
+mutate headwrite-model-fast-heap '/^(def ZcyFast /,/^(/s/(FbAt ptr next)/(FbAt ptr heap)/' ZcyFastOk
+mutate headwrite-model-fast-result '/^(def ZcyFast /,/^(/s/McWordEq w y/McWordEq j y/' ZcyFastOk
+mutate headwrite-path-cached-idle-empty '/^(thm ZcyIdle$/,/^(/s/idle (Pi a MsState (I a a))/idle (Pi a MsState (I a r))/' ZcyIdle
+mutate headwrite-path-cached-idle-join '/^(thm ZcyIdle$/,/^(/s/(idle r)/(join r r r)/' ZcyIdle
+mutate headwrite-path-cached-idle-update '/^(thm ZcyIdle$/,/^(/s/(McPointer McHeadAt v a b)/(McPointer McTypeAt v a b)/' ZcyIdle
+mutate headwrite-path-cached-idle-state '/^(thm ZcyIdle$/,/^(/s/(I mid p)/(I p mid)/' ZcyIdle
+change_conclusion ZcyIdle '/^(check ZcyIdle$/,/^(/s/(ZctSpan D g read word idx raw flag r r)/(Pi t MsState (ZctSpan D g read word idx raw flag r t))/'
+mutate headwrite-path-cached-reuse-entry '/^(thm ZcyReuse$/,/^(/s/let span (ZctSpan D g read word idx raw flag r)/let span (ZctSpan D g read word idx raw flag t)/' ZcyReuse
+mutate headwrite-path-cached-reuse-result '/^(thm ZcyReuse$/,/^(/s/let head (MmHead D g read j r y)/let head (MmHead D g read y r j)/' ZcyReuse
+mutate headwrite-path-cached-reuse-move '/^(thm ZcyReuse$/,/^(/s/(And (span u) (head u))/(And (span r) (head u))/' ZcyReuse
+mutate headwrite-path-cached-reuse-exit '/^(thm ZcyReuse$/,/^(/s/ZcyIdle D g read word idx raw flag r/ZcyIdle D g read word idx raw flag t/' ZcyReuse
+mutate headwrite-path-cached-reuse-cached '/^(thm ZcyReuse$/,/^(/s/ZcyCached D g read r j y start ptr/ZcyCached D g read t j y start ptr/' ZcyReuse
+mutate headwrite-path-cached-reuse-handle '/^(thm ZcyReuse$/,/^(/s/ZcyCached D g read r j y start ptr/ZcyCached D g read r y j start ptr/' ZcyReuse
+change_conclusion ZcyReuse '/^(check ZcyReuse$/,/^(/s/(MmReach D g read r)//'
+change_conclusion ZcyReuse '/^(check ZcyReuse$/,/^(/s/(McPointer McHeadAt r j y)/(McPointer McTypeAt r j y)/'
+change_conclusion ZcyReuse '/^(check ZcyReuse$/,/^(/s/(MsReturn r t)//'
+change_conclusion ZcyReuse '/^(check ZcyReuse$/,/^(/s/(ZctSpan D g read word idx raw flag r t)/(ZctSpan D g read word idx raw flag t r)/'
+change_conclusion ZcyReuse '/^(check ZcyReuse$/,/^(/s/(MmHead D g read j r y t)/(MmHead D g read y r j t)/'
+mutate headwrite-path-carry-initial '/^(thm ZcyCarry$/,/^(/s/start (MmReach D g read r)/start (MmReach D g read s)/' ZcyCarry
+mutate headwrite-path-carry-first '/^(thm ZcyCarry$/,/^(/s/first (MmPath D g read r s)/first (MmPath D g read r t)/' ZcyCarry
+mutate headwrite-path-carry-tail '/^(thm ZcyCarry$/,/^(/s/last (MmPath D g read s t)/last (MmPath D g read r t)/' ZcyCarry
+mutate headwrite-path-carry-order '/^(thm ZcyCarry$/,/^(/s/last A (first A init step) step/first A (last A init step) step/' ZcyCarry
+mutate headwrite-path-carry-before '/^(thm ZcyCarry$/,/^(/s/body (MxOpen B g read s McW j y)/body (MxOpen B g read t McW j y)/' ZcyCarry
+mutate headwrite-path-carry-source '/^(thm ZcyCarry$/,/^(/s/let value (right (McLive s j)/let value (left (McLive s j)/' ZcyCarry
+mutate headwrite-path-carry-result '/^(thm ZcyCarry$/,/^(/s/use live first value body/use live first live body/' ZcyCarry
+mutate headwrite-path-carry-replay '/^(thm ZcyCarry$/,/^(/s/use live first value body/use live last value body/' ZcyCarry
+mutate headwrite-path-carry-prefix '/^(thm ZcyCarry$/,/^(/s/MxPrefixPath B g read s t last/MxPrefixPath B g read r t last/' ZcyCarry
+mutate headwrite-path-carry-live '/^(thm ZcyCarry$/,/^(/s/y value)/j value)/' ZcyCarry
+mutate headwrite-path-carry-exit '/^(thm ZcyCarry$/,/^(/s/done live path keep/done live path value/' ZcyCarry
+mutate headwrite-path-carry-reduce '/^(thm ZcyCarry$/,/^(/s/ZcsReduce D g read r s t j y/ZcsReduce D g read r t s j y/' ZcyCarry
+mutate headwrite-path-carry-input '/^(thm ZcyCarry$/,/^(/s/ZcsReduce D g read r s t j y/ZcsReduce D g read r s t y j/' ZcyCarry
+mutate headwrite-path-carry-project '/^(thm ZcyCarry$/,/^(/s/MmProject D g read t McW j y/MmProject D g read s McW j y/' ZcyCarry
+mutate headwrite-path-carry-slot '/^(thm ZcyCarry$/,/^(/s/MmProject D g read t McW j y/MmProject D g read t McI j y/' ZcyCarry
+change_conclusion ZcyCarry '/^(check ZcyCarry$/,/^(/s/McLive r j/McLive s j/'
+change_conclusion ZcyCarry '/^(check ZcyCarry$/,/^(/s/MmPath D g read r s/MmPath D g read s r/'
+change_conclusion ZcyCarry '/^(check ZcyCarry$/,/^(/s/MmPath D g read s t/MmPath D g read t s/'
+change_conclusion ZcyCarry '/^(check ZcyCarry$/,/^(/s/g read s McW j y/g read t McW j y/'
+change_conclusion ZcyCarry '/^(check ZcyCarry$/,/^(/s/g read s McW j y/g read s McI j y/'
+change_conclusion ZcyCarry '/^(check ZcyCarry$/,/^(/s/MmHead D g read j r y t/MmHead D g read j r y s/'
+change_conclusion ZcyCarry '/^(check ZcyCarry$/,/^(/s/MmHead D g read j r y t/MmHead D g read y r j t/'
+mutate headwrite-path-bridge-entry '/^(thm ZcyBridge$/,/^(/s/flag r s split/flag r t split/' ZcyBridge
+mutate headwrite-path-bridge-first '/^(thm ZcyBridge$/,/^(/s/clean interval goal/clean effect goal/' ZcyBridge
+mutate headwrite-path-bridge-last '/^(thm ZcyBridge$/,/^(/s/middle effect goal/clean effect goal/' ZcyBridge
+mutate headwrite-path-bridge-split '/^(thm ZcyBridge$/,/^(/s/(ZcvJoin D g read word idx raw flag r s t/(ZcvJoin D g read word idx raw flag r t s/' ZcyBridge
+mutate headwrite-path-bridge-order '/^(thm ZcyBridge$/,/^(/s/interval effect)/effect interval)/' ZcyBridge
+mutate headwrite-path-bridge-return '/^(thm ZcyBridge$/,/^(/s/ZcyCarry D g read r s t j y/ZcyCarry D g read r s t y j/' ZcyBridge
+mutate headwrite-path-bridge-reach '/^(thm ZcyBridge$/,/^(/s/start live first last complete/start live last first complete/' ZcyBridge
+change_conclusion ZcyBridge '/^(check ZcyBridge$/,/^(/s/(McLive r j)/(McLive r y)/'
+change_conclusion ZcyBridge '/^(check ZcyBridge$/,/^(/s/flag r s)/flag s r)/'
+change_conclusion ZcyBridge '/^(check ZcyBridge$/,/^(/s/flag s t)/flag s r)/'
+change_conclusion ZcyBridge '/^(check ZcyBridge$/,/^(/s/(MxComplete (MmBasis D) g read s McW j y)/(MxComplete (MmBasis D) g read t McW j y)/'
+change_conclusion ZcyBridge '/^(check ZcyBridge$/,/^(/s/(MmHead D g read j r y t)/(MmHead D g read j s y t)/'
+mutate headwrite-path-finish-source '/^(thm ZcyFinish$/,/^(/s/ZcyFresh D g read s j w/ZcyFresh D g read t j w/' ZcyFinish
+mutate headwrite-path-finish-live '/^(thm ZcyFinish$/,/^(/s/source target branch/target source branch/' ZcyFinish
+mutate headwrite-path-finish-select '/^(thm ZcyFinish$/,/^(/s/(ZcyExitOk inj sep/(ZcyFastOk inj sep/' ZcyFinish
+mutate headwrite-path-finish-answer '/^(thm ZcyFinish$/,/^(/s/(right (Not (McWordEq y McZero)) result/(left (Not (McWordEq y McZero)) result/' ZcyFinish
+mutate headwrite-path-finish-arm '/^(thm ZcyFinish$/,/^(/s/(ZcyFastOk inj sep/(ZcyExitOk inj sep/' ZcyFinish
+mutate headwrite-path-finish-value '/^(thm ZcyFinish$/,/^(/s/at N n j w ptr heap pick y/at N n j y ptr heap pick w/' ZcyFinish
+change_conclusion ZcyFinish '/^(check ZcyFinish$/,/^(/s/(ZcyBranch D g read s j w)/(ZcyBranch D g read t j w)/'
+change_conclusion ZcyFinish '/^(check ZcyFinish$/,/^(/s/(ZcyExit raw flag word idx at N ptr heap pick j w t y)/(ZcyExit raw flag word idx at N ptr heap pick w j t y)/'
+change_conclusion ZcyFinish '/^(check ZcyFinish$/,/^(/s/(ZcyFast raw flag word idx at N ptr heap pick j w t y)/(ZcyFast raw flag word idx at N ptr heap pick j y t w)/'
+change_conclusion ZcyFinish '/^(check ZcyFinish$/,/^(/s/(MxComplete (MmBasis D) g read s McW j y)/(MxComplete (MmBasis D) g read t McW j y)/'
+mutate headwrite-path-miss-step '/^(thm ZcyMissOk$/,/^(/s/flag r s$/flag r t/' ZcyMissOk
+mutate headwrite-path-miss-prefix '/^(thm ZcyMissOk$/,/^(/s/MxPrefixPath (MmBasis D) g read r s path/MxPrefixPath (MmBasis D) g read s r path/' ZcyMissOk
+mutate headwrite-path-miss-row '/^(thm ZcyMissOk$/,/^(/s/McKeep r s prefix j live/McKeep r s prefix y live/' ZcyMissOk
+mutate headwrite-path-miss-join '/^(thm ZcyMissOk$/,/^(/s/flag r s t j y/flag r t s j y/' ZcyMissOk
+mutate headwrite-path-miss-bypass '/^(thm ZcyMissOk$/,/^(/s/still (ZctSpan D g read word idx raw flag s)/still (ZctSpan D g read word idx raw flag r)/' ZcyMissOk
+mutate headwrite-path-miss-idle '/^(thm ZcyMissOk$/,/^(/s/(ZcyIdle D g read word idx raw flag s)/(ZcyIdle D g read word idx raw flag r)/' ZcyMissOk
+mutate headwrite-path-miss-return '/^(thm ZcyMissOk$/,/^(/s/same (MxComplete (MmBasis D) g read s McW j)/same (MxComplete (MmBasis D) g read s McI j)/' ZcyMissOk
+mutate headwrite-path-miss-candidate '/^(thm ZcyMissOk$/,/^(/s/ZcyFresh D g read s j w/ZcyFresh D g read s j y/' ZcyMissOk
+mutate headwrite-path-miss-head '/^(thm ZcyMissOk$/,/^(/s/j w source target branch/j w target source branch/' ZcyMissOk
+mutate headwrite-path-miss-store '/^(thm ZcyMissOk$/,/^(/s/flag s t at N n j w/flag t s at N n j w/' ZcyMissOk
+mutate headwrite-path-miss-offset '/^(thm ZcyMissOk$/,/^(/s/n j w ptr heap pick y/n j y ptr heap pick w/' ZcyMissOk
+mutate headwrite-path-miss-exit '/^(thm ZcyMissOk$/,/^(/s/decode finish goal done/decode finish goal start/' ZcyMissOk
+change_conclusion ZcyMissOk '/^(check ZcyMissOk$/,/^(/s/(McLive r j)/(McLive r y)/'
+change_conclusion ZcyMissOk '/^(check ZcyMissOk$/,/^(/s/(McWordEq w y)/(McWordEq j y)/'
+change_conclusion ZcyMissOk '/^(check ZcyMissOk$/,/^(/s/(MsReturn s t)/(MsReturn r t)/'
+change_conclusion ZcyMissOk '/^(check ZcyMissOk$/,/^(/s/(FvAddr word at n) j/(FvAddr word at n) y/'
+change_conclusion ZcyMissOk '/^(check ZcyMissOk$/,/^(/s/(m s j Rw0)/(m r j Rw0)/'
+change_conclusion ZcyMissOk '/^(check ZcyMissOk$/,/^(/s/(ZcyBranch D g read s j w)/(ZcyBranch D g read s j y)/'
+change_conclusion ZcyMissOk '/^(check ZcyMissOk$/,/^(/s/(MmHead D g read j r y t)/(MmHead D g read j t y r)/'
+mutate headwrite-model-miss-entry '/^(def ZcyMiss /,/^(/s/flag r s)/flag r t)/' ZcyMissOk
+mutate headwrite-model-miss-candidate '/^(def ZcyMiss /,/^(/s/McLive s w/McLive s y/' ZcyMissOk
+mutate headwrite-model-miss-branch '/^(def ZcyMiss /,/^(/s/ZcyBranch D g read s j w/ZcyBranch D g read r j w/' ZcyMissOk
+mutate headwrite-model-miss-word '/^(def ZcyMiss /,/^(/s/McWordEq w y/McWordEq j y/' ZcyMissOk
+mutate headwrite-model-miss-bypass '/^(def ZcyMiss /,/^(/s/MsReturn s t/MsReturn t s/' ZcyMissOk
+mutate headwrite-model-miss-stride '/^(def ZcyMiss /,/^(/s/JfStride at Pk11/JfStride at Pk10/' ZcyMissOk
+mutate headwrite-model-miss-index '/^(def ZcyMiss /,/^(/s/FvAddr word at n/FvAddr word at N/' ZcyMissOk
+mutate headwrite-model-miss-heap '/^(def ZcyMiss /,/^(/s/ZcrRep raw flag word at N F s/ZcrRep raw flag word at N F t/' ZcyMissOk
+mutate headwrite-model-miss-tag '/^(def ZcyMiss /,/^(/s/m s j Rw0/m s j Rw6/' ZcyMissOk
+mutate headwrite-model-miss-state '/^(def ZcyMiss /,/^(/s/McDecode read t/McDecode read s/' ZcyMissOk
+mutate headwrite-model-miss-store '/^(def ZcyMiss /,/^(/s/(ZcyExit raw flag word idx at N ptr heap pick j w t y)/(ZcyExit raw flag word idx at N ptr heap pick j y t w)/' ZcyMissOk
+mutate headwrite-model-miss-fast '/^(def ZcyMiss /,/^(/s/(ZcyFast raw flag word idx at N ptr heap pick j w t y)/(ZcyFast raw flag word idx at N ptr heap pick j y t w)/' ZcyMissOk
+mutate headwrite-path-run-return '/^(thm ZcyRun$/,/^(/s/ZcyHit word idx raw flag r j y/ZcyHit word idx raw flag r y j/' ZcyRun
+mutate headwrite-path-run-syntax '/^(thm ZcyRun$/,/^(/s/stride range lt eq rep syntax cached/stride range lt eq rep cached syntax/' ZcyRun
+mutate headwrite-path-run-reuse '/^(thm ZcyRun$/,/^(/s/flag r t j y start/flag r t y j start/' ZcyRun
+mutate headwrite-path-run-type '/^(thm ZcyRun$/,/^(/s/McPointer McHeadAt r j y/McPointer McTypeAt r j y/' ZcyRun
+mutate headwrite-path-run-slot '/^(thm ZcyRun$/,/^(/s/ZcyStart word idx raw flag r j/ZcyStart word idx raw flag r y/' ZcyRun
+mutate headwrite-path-run-vacant '/^(thm ZcyRun$/,/^(/s/eq rep vacant/eq rep miss/' ZcyRun
+mutate headwrite-path-run-position '/^(thm ZcyRun$/,/^(/s/(m r j Rw6)/(m r j Rw7)/' ZcyRun
+mutate headwrite-path-run-end '/^(thm ZcyRun$/,/^(/s/codes start clean live miss/codes start clean live vacant/' ZcyRun
+change_conclusion ZcyRun '/^(check ZcyRun$/,/^(/s/(McSyntax (McRow r j))/(McSyntax (McRow r y))/'
+change_conclusion ZcyRun '/^(check ZcyRun$/,/^(/s/(ZcyCache idx F j y)/(ZcyCache idx F y j)/'
+change_conclusion ZcyRun '/^(check ZcyRun$/,/^(/s/(MsReturn r t)/(MsReturn t r)/'
+change_conclusion ZcyRun '/^(check ZcyRun$/,/^(/s/(ZcyVacant idx F j)/(ZcyVacant idx F y)/'
+change_conclusion ZcyRun '/^(check ZcyRun$/,/^(/s/(ZctSpan D g read word idx raw flag r t)/(ZctSpan D g read word idx raw flag t r)/'
+change_conclusion ZcyRun '/^(check ZcyRun$/,/^(/s/(MmHead D g read j r y t)/(MmHead D g read y r j t)/'
+mutate headwrite-model-run-stride '/^(def ZcyHead /,/^(/s/JfStride at Pk11/JfStride at Pk6/' ZcyRun
+mutate headwrite-model-run-row '/^(def ZcyHead /,/^(/s/FvAddr word at n/FvAddr word at N/' ZcyRun
+mutate headwrite-model-run-heap '/^(def ZcyHead /,/^(/s/ZcrRep raw flag word at N F r/ZcrRep raw flag word at N F t/' ZcyRun
+mutate headwrite-model-run-syntax '/^(def ZcyHead /,/^(/s/McSyntax (McRow r j)/McSyntax (McRow t j)/' ZcyRun
+mutate headwrite-model-run-cached '/^(def ZcyHead /,/^(/s/ZcyCache idx F j y/ZcyCache idx F y j/' ZcyRun
+mutate headwrite-model-run-still '/^(def ZcyHead /,/^(/s/MsReturn r t/MsReturn t r/' ZcyRun
+mutate headwrite-model-run-vacant '/^(def ZcyHead /,/^(/s/ZcyVacant idx F j/ZcyVacant idx F y/' ZcyRun
+mutate headwrite-model-run-result '/^(def ZcyHead /,/^(/s/ZcyMiss D g read word idx raw flag r t j y/ZcyMiss D g read word idx raw flag r t y j/' ZcyRun
+mutate headwrite-path-head-entry '/^(thm ZcyHeadOk$/,/^(/s/flag o r$/flag o t/' ZcyHeadOk
+mutate headwrite-path-head-run '/^(thm ZcyHeadOk$/,/^(/s/flag r t j y split/flag r t y j split/' ZcyHeadOk
+mutate headwrite-path-head-start '/^(thm ZcyHeadOk$/,/^(/s/(left (MmReach D g read r)/(right (MmReach D g read r)/' ZcyHeadOk
+mutate headwrite-path-head-clean '/^(thm ZcyHeadOk$/,/^(/s/(right (MmReach D g read r)/(left (MmReach D g read r)/' ZcyHeadOk
+change_conclusion ZcyHeadOk '/^(check ZcyHeadOk$/,/^(/s/McInit read o/McInit read r/'
+change_conclusion ZcyHeadOk '/^(check ZcyHeadOk$/,/^(/s/ZctSpan D g read word idx raw flag o r/ZctSpan D g read word idx raw flag o t/'
+change_conclusion ZcyHeadOk '/^(check ZcyHeadOk$/,/^(/s/ZcyHead D g read word idx raw flag r t j y/ZcyHead D g read word idx raw flag r t y j/'
+change_conclusion ZcyHeadOk '/^(check ZcyHeadOk$/,/^(/s/MmHead D g read j r y t/MmHead D g read j t y r/'
+mutate headwrite-path-application-initial '/^(thm ZcyApplication$/,/^(/s/(ZcxInfer inj sep D g read word idx raw flag o r u f ty/(ZcxInfer inj sep D g read word idx raw flag o r u value ty/' ZcyApplication
+mutate headwrite-path-application-join '/^(thm ZcyApplication$/,/^(/s/o r u before fu/o r u fu before/' ZcyApplication
+mutate headwrite-path-application-result '/^(thm ZcyApplication$/,/^(/s/o u v ty h/o u v ty a/' ZcyApplication
+mutate headwrite-path-application-trace '/^(thm ZcyApplication$/,/^(/s/initial empty ou head P/initial empty before head P/' ZcyApplication
+mutate headwrite-path-application-head-order '/^(thm ZcyApplication$/,/^(/s/infer reduced effects check/infer effects reduced check/' ZcyApplication
+mutate headwrite-path-application-heap '/^(thm ZcyApplication$/,/^(/s/give u v p s w/give v u p s w/' ZcyApplication
+mutate headwrite-path-application-domain '/^(thm ZcyApplication$/,/^(/s/ty h a b at/ty h b a at/' ZcyApplication
+mutate headwrite-path-application-position '/^(thm ZcyApplication$/,/^(/s/stride size range lt eq base mux pre decode exit/stride size range lt eq base mux pre decode head/' ZcyApplication
+change_conclusion ZcyApplication '/^(check ZcyApplication$/,/^(/s/(ZcwInfer D g read word idx raw flag r u f ty)/(ZcwInfer D g read word idx raw flag r u f h)/'
+change_conclusion ZcyApplication '/^(check ZcyApplication$/,/^(/s/(ZcyHead D g read word idx raw flag u v ty h)/(ZcyHead D g read word idx raw flag u v h ty)/'
+change_conclusion ZcyApplication '/^(check ZcyApplication$/,/^(/s/(ZcwCall D g read word idx raw flag v p value a)/(ZcwCall D g read word idx raw flag u p value a)/'
+change_conclusion ZcyApplication '/^(check ZcyApplication$/,/^(/s/(ZcxPath D g read word idx raw flag r t j y)/(ZcxPath D g read word idx raw flag r t y j)/'
+mutate headwrite-model-application-infer '/^(def ZcyPath /,/^(/s/flag r u f ty/flag r u f h/' ZcyApplication
+mutate headwrite-model-application-call '/^(def ZcyPath /,/^(/s/flag u v ty h/flag r v ty h/' ZcyApplication
+mutate headwrite-model-application-product '/^(def ZcyPath /,/^(/s/flag u v ty h/flag u v h ty/' ZcyApplication
+mutate headwrite-model-application-check '/^(def ZcyPath /,/^(/s/flag v p value a/flag v p value b/' ZcyApplication
+mutate headwrite-model-application-open '/^(def ZcyPath /,/^(/s/flag p s/flag v s/' ZcyApplication
+mutate headwrite-model-application-decode '/^(def ZcyPath /,/^(/s/KPi (read s a) (read s b)/KPi (read s b) (read s a)/' ZcyApplication
+mutate headwrite-model-application-result '/^(def ZcyPath /,/^(/s/MfGraphOpen (read s b)/MfGraphOpen (read s a)/' ZcyApplication
+mutate headwrite-model-application-length '/^(def ZcyPath /,/^(/s/JwRange word idx len/JwRange word idx n/' ZcyApplication
+mutate headwrite-model-application-state '/^(def ZcyPath /,/^(/s/McDecode read t/McDecode read s/' ZcyApplication
+mutate headwrite-model-application-store '/^(def ZcyPath /,/^(/s/ptr heap pick j w t y/ptr heap pick j y t w/' ZcyApplication
+mutate headwrite-path-result-head '/^(thm ZcyResult$/,/^(/s/ZcyApplication inj sep D g read word idx raw flag o r t j y/ZcyApplication inj sep D g read word idx raw flag o r t y j/' ZcyResult
+mutate headwrite-path-result-states '/^(thm ZcyResult$/,/^(/s/ZcxResult th inj sep keys h T g read word idx raw flag o r t j y/ZcxResult th inj sep keys h T g read word idx raw flag o t r j y/' ZcyResult
+mutate headwrite-path-result-call '/^(thm ZcyResult$/,/^(/s/before entry done/before entry path/' ZcyResult
+mutate headwrite-path-result-initial '/^(thm ZcyResult$/,/^(/s/initial empty before path/initial empty before entry/' ZcyResult
+change_conclusion ZcyResult '/^(check ZcyResult$/,/^(/s/(let e (read r j)/(let e (read t j)/'
+change_conclusion ZcyResult '/^(check ZcyResult$/,/^(/s/(let A (read t y)/(let A (read r y)/'
+change_conclusion ZcyResult '/^(check ZcyResult$/,/^(/s/(KxHas D g e A)/(KxHas D g A e)/'
+change_conclusion ZcyResult '/^(check ZcyResult$/,/^(/s/(mem (KDen h e env) (KDen h A env))/(mem (KDen h A env) (KDen h e env))/'
+mutate headwrite-path-sound-initial '/^(thm ZcySound$/,/^(/s/ZcuInitial inj sep D g read word idx raw flag o r/ZcuInitial inj sep D g read word idx raw flag o t/' ZcySound
+mutate headwrite-path-sound-history '/^(thm ZcySound$/,/^(/s/let start (left (MmReach D g read r)/let start (right (MmReach D g read r)/' ZcySound
+mutate headwrite-path-sound-head '/^(thm ZcySound$/,/^(/s/ZcyHeadOk inj sep D g read word idx raw flag o r t j y/ZcyHeadOk inj sep D g read word idx raw flag o r t y j/' ZcySound
+mutate headwrite-path-sound-entry '/^(thm ZcySound$/,/^(/s/ZcyHeadOk inj sep D g read word idx raw flag o r t j y/ZcyHeadOk inj sep D g read word idx raw flag o o t j y/' ZcySound
+mutate headwrite-path-sound-codes '/^(thm ZcySound$/,/^(/s/codes initial empty before head/initial empty before head/' ZcySound
+mutate headwrite-path-sound-projection '/^(thm ZcySound$/,/^(/s/let run (right (ZctSpan/let run (left (ZctSpan/' ZcySound
+mutate headwrite-path-sound-call '/^(thm ZcySound$/,/^(/s/MmReduced D g read r t j y start run/MmReduced D g read t r j y start run/' ZcySound
+mutate headwrite-path-sound-table '/^(thm ZcySound$/,/^(/s/KsConstants h T valid/KsConstants h T rank/' ZcySound
+mutate headwrite-path-sound-hierarchy '/^(thm ZcySound$/,/^(/s/MrInvariant th inj sep keys h D rank/MrInvariant th inj sep keys h D valid/' ZcySound
+mutate headwrite-path-sound-declarative '/^(thm ZcySound$/,/^(/s/KxReduced D g (read r j) (read t y) reduced/KxReduced D g (read t y) (read r j) reduced/' ZcySound
+mutate headwrite-path-sound-result '/^(thm ZcySound$/,/^(/s/KxReduced D g (read r j) (read t y) reduced/KxReduced D g (read r j) (read r y) reduced/' ZcySound
+mutate headwrite-path-sound-subject '/^(thm ZcySound$/,/^(/s/KxReduced D g (read r j) (read t y) reduced/KxReduced D g (read t j) (read t y) reduced/' ZcySound
+mutate headwrite-path-sound-semantic '/^(thm ZcySound$/,/^(/s/reduced (MrT h) (MrE h) (MrE h) (MrT h) rules/reduced (MrT h) (MrT h) (MrE h) (MrT h) rules/' ZcySound
+change_conclusion ZcySound '/^(check ZcySound$/,/^(/s/(MrValid h T)//'
+change_conclusion ZcySound '/^(check ZcySound$/,/^(/s/(McInit read o)/(McInit read r)/'
+change_conclusion ZcySound '/^(check ZcySound$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZcySound '/^(check ZcySound$/,/^(/s/ZcyHead D g read word idx raw flag r t j y/ZcyHead D g read word idx raw flag t r j y/'
+change_conclusion ZcySound '/^(check ZcySound$/,/^(/s/KxEqual D g (read r j) (read t y)/KxEqual D g (read r j) (read r y)/'
+change_conclusion ZcySound '/^(check ZcySound$/,/^(/s/KxEqual D g (read r j) (read t y)/KxHas D g (read r j) (read t y)/'
+change_conclusion ZcySound '/^(check ZcySound$/,/^(/s/(KStack h g env)/(-> False False)/'
+change_conclusion ZcySound '/^(check ZcySound$/,/^(/s/(VEq (KDen h/(mem (KDen h/'
+change_conclusion ZcySound '/^(check ZcySound$/,/^(/s/(KDen h (read r j) env)/(KDen h (read t j) env)/'
+change_conclusion ZcySound '/^(check ZcySound$/,/^(/s/(KDen h (read t y) env)/(KDen h (read r y) env)/'
+mutate headwrite-path-action-input '/^(thm ZcyActionOk$/,/^(/s/ZcwInferOk inj sep D KNil read word idx raw flag s u a b/ZcwInferOk inj sep D KNil read word idx raw flag s u x b/' ZcyActionOk
+mutate headwrite-path-action-join '/^(thm ZcyActionOk$/,/^(/s/flag o s u before synth/flag o s v before synth/' ZcyActionOk
+mutate headwrite-path-action-synth '/^(thm ZcyActionOk$/,/^(/s/flag o s u before synth/flag o s u synth before/' ZcyActionOk
+mutate headwrite-path-action-earlier '/^(thm ZcyActionOk$/,/^(/s/ZcyHeadOk inj sep D KNil read word idx raw flag o u v b z/ZcyHeadOk inj sep D KNil read word idx raw flag o s v b z/' ZcyActionOk
+mutate headwrite-path-action-target '/^(thm ZcyActionOk$/,/^(/s/ZcyHeadOk inj sep D KNil read word idx raw flag o u v b z/ZcyHeadOk inj sep D KNil read word idx raw flag o u v a z/' ZcyActionOk
+mutate headwrite-path-action-history '/^(thm ZcyActionOk$/,/^(/s/initial empty prior head G/initial empty before head G/' ZcyActionOk
+mutate headwrite-path-action-seal '/^(thm ZcyActionOk$/,/^(/s/split back tag separate codes initial/split back tag codes initial/' ZcyActionOk
+mutate headwrite-path-action-returned '/^(thm ZcyActionOk$/,/^(/s/give read o a x s b u z v/give read o a x s b u b v/' ZcyActionOk
+mutate headwrite-path-action-effects '/^(thm ZcyActionOk$/,/^(/s/infer result effects sort zero end ann body/infer result end sort zero effects ann body/' ZcyActionOk
+mutate headwrite-path-action-call '/^(thm ZcyActionOk$/,/^(/s/infer result effects sort/infer head effects sort/' ZcyActionOk
+change_conclusion ZcyActionOk '/^(check ZcyActionOk$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZcyActionOk '/^(check ZcyActionOk$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)//'
+change_conclusion ZcyActionOk '/^(check ZcyActionOk$/,/^(/s/ZcyAction word idx raw flag k value ty T/ZcyAction word idx raw flag k ty value T/'
+change_conclusion ZcyActionOk '/^(check ZcyActionOk$/,/^(/s/ZcwAction word idx raw flag k value ty T/ZcwAction word idx raw flag k ty value T/'
+mutate headwrite-model-action-init '/^(def ZcyAction /,/^(/s/McInit read o/McInit read s/' ZcyActionOk
+mutate headwrite-model-action-span '/^(def ZcyAction /,/^(/s/flag o s/flag o u/' ZcyActionOk
+mutate headwrite-model-action-infer '/^(def ZcyAction /,/^(/s/flag s u a b/flag s u x b/' ZcyActionOk
+mutate headwrite-model-action-mode '/^(def ZcyAction /,/^(/s/ZcyHead D KNil read word idx raw flag u v b z/ZcwInfer D KNil read word idx raw flag u v b z/' ZcyActionOk
+mutate headwrite-model-action-head '/^(def ZcyAction /,/^(/s/flag u v b z/flag u v a z/' ZcyActionOk
+mutate headwrite-model-action-start '/^(def ZcyAction /,/^(/s/flag u v b z/flag s v b z/' ZcyActionOk
+mutate headwrite-model-action-answer '/^(def ZcyAction /,/^(/s/flag u v b z/flag u v z b/' ZcyActionOk
+mutate headwrite-model-action-read '/^(def ZcyAction /,/^(/s/(read v z)/(read u z)/' ZcyActionOk
+mutate headwrite-model-action-next '/^(def ZcyAction /,/^(/s/flag v w/flag u w/' ZcyActionOk
+mutate headwrite-model-action-level '/^(def ZcyAction /,/^(/s/(MaSeal k)/(MaBody k)/' ZcyActionOk
+mutate headwrite-model-action-type '/^(def ZcyAction /,/^(/s/(read w a) ty/(read w x) ty/' ZcyActionOk
+mutate headwrite-model-action-value '/^(def ZcyAction /,/^(/s/(read w x) value/(read w x) ty/' ZcyActionOk
+mutate headwrite-model-action-call '/^(def ZcyAction /,/^(/s/flag w t x a/flag w t a x/' ZcyActionOk
+mutate headwrite-model-walk-init '/^(def ZcyWalk /,/^(/s/MaRun init boundary/MaRun boundary boundary/' ZcyWalkOk
+mutate headwrite-model-walk-bounds '/^(def ZcyWalk /,/^(/s/MaRun init boundary/MaRun init init/' ZcyWalkOk
+mutate headwrite-model-walk-tags '/^(def ZcyWalk /,/^(/s/zero nine ordinary special blocks/nine zero ordinary special blocks/' ZcyWalkOk
+mutate headwrite-model-walk-families '/^(def ZcyWalk /,/^(/s/ordinary special blocks/special ordinary blocks/' ZcyWalkOk
+mutate headwrite-model-walk-size '/^(def ZcyWalk /,/^(/s/special blocks/special (BiS blocks)/' ZcyWalkOk
+mutate headwrite-model-walk-tag '/^(def ZcyWalk /,/^(/s/(tag i) (value i)/(tag (BiS i)) (value i)/' ZcyWalkOk
+mutate headwrite-model-walk-value '/^(def ZcyWalk /,/^(/s/(value i) (ty i)/(value (BiS i)) (ty i)/' ZcyWalkOk
+mutate headwrite-model-walk-type '/^(def ZcyWalk /,/^(/s/(value i) (ty i)/(value i) (ty (BiS i))/' ZcyWalkOk
+mutate headwrite-model-walk-update '/^(def ZcyWalk /,/^(/s/MaUpdate tag value ty/MaUpdate tag ty value/' ZcyWalkOk
+mutate headwrite-model-walk-evidence '/^(def ZcyWalk /,/^(/s/ZcyAction word idx raw flag/ZcwAction word idx raw flag/' ZcyWalkOk
+mutate headwrite-path-walk-start '/^(thm ZcyWalkOk$/,/^(/s/pair init (And boundary (And guards target)) ready/pair init (And boundary (And guards target)) valid/' ZcyWalkOk
+mutate headwrite-path-walk-boundary '/^(thm ZcyWalkOk$/,/^(/s/pair boundary (And guards target) valid/pair boundary (And guards target) ready/' ZcyWalkOk
+mutate headwrite-path-walk-blocks '/^(thm ZcyWalkOk$/,/^(/s/pair guards target checked/pair guards target valid/' ZcyWalkOk
+mutate headwrite-path-walk-index '/^(thm ZcyWalkOk$/,/^(/s/start (P (BiS BiZ) base)/start (P BiZ base)/' ZcyWalkOk
+mutate headwrite-path-walk-history '/^(thm ZcyWalkOk$/,/^(/s/walk P start/walk P ready/' ZcyWalkOk
+mutate headwrite-path-walk-table '/^(thm ZcyWalkOk$/,/^(/s/(value i) (ty i) A/(value i) (ty i) B/' ZcyWalkOk
+mutate headwrite-path-walk-action '/^(thm ZcyWalkOk$/,/^(/s/step i A B before/step i B A before/' ZcyWalkOk
+mutate headwrite-path-walk-step '/^(thm ZcyWalkOk$/,/^(/s/step i A B before/step (BiS i) A B before/' ZcyWalkOk
+mutate headwrite-path-walk-value '/^(thm ZcyWalkOk$/,/^(/s/(value i) (ty i) A/(ty i) (value i) A/' ZcyWalkOk
+mutate headwrite-path-walk-law '/^(thm ZcyWalkOk$/,/^(/s/split back tagLaw separate codes action/split back tagLaw separate action/' ZcyWalkOk
+mutate headwrite-path-walk-revision '/^(thm ZcyWalkOk$/,/^(/s/next (update i A B)/next (update i B A)/' ZcyWalkOk
+mutate headwrite-path-walk-before '/^(thm ZcyWalkOk$/,/^(/s/(previous i A)/(previous i B)/' ZcyWalkOk
+mutate headwrite-path-walk-evidence '/^(thm ZcyWalkOk$/,/^(/s/let previous (fn i BiI (ZcwAction/let previous (fn i BiI (ZcyAction/' ZcyWalkOk
+mutate headwrite-path-walk-snapshot '/^(thm ZcyWalkOk$/,/^(/s/MaWalk previous update base n T/MaWalk previous update T n T/' ZcyWalkOk
+change_conclusion ZcyWalkOk '/^(check ZcyWalkOk$/,/^(/s/ZcyAction word idx raw flag/ZcwAction word idx raw flag/'
+change_conclusion ZcyWalkOk '/^(check ZcyWalkOk$/,/^(/s/MaRun init boundary zero nine ordinary special blocks/MaRun init boundary zero zero ordinary special blocks/'
+change_conclusion ZcyWalkOk '/^(check ZcyWalkOk$/,/^(/s/(tag i) (value i) (ty i)/(tag i) (ty i) (value i)/'
+change_conclusion ZcyWalkOk '/^(check ZcyWalkOk$/,/^(/s/(MaUpdate tag value ty) base n T/(MaUpdate tag value ty) base (BiS n) T/'
+change_conclusion ZcyWalkOk '/^(check ZcyWalkOk$/,/^(/s/ZcwWalk word idx raw flag init boundary zero nine ordinary special/ZcwWalk word idx raw flag init boundary zero nine special ordinary/'
+change_conclusion ZcyWalkOk '/^(check ZcyWalkOk$/,/^(/s/tag value ty base n T/tag value ty T n base/'
+mutate headwrite-path-standalone-guard '/^(thm ZcyStandalone$/,/^(/s/ZcyWalkOk inj sep word idx raw flag init boundary/ZcyWalkOk inj sep word idx raw flag boundary init/' ZcyStandalone
+mutate headwrite-path-standalone-walk '/^(thm ZcyStandalone$/,/^(/s/blocks tag value ty base n T split/blocks tag ty value base n T split/' ZcyStandalone
+mutate headwrite-path-standalone-tags '/^(thm ZcyStandalone$/,/^(/s/base n T split back tagLaw separate status walk/base n T split back separate status walk/' ZcyStandalone
+mutate headwrite-path-standalone-touched '/^(thm ZcyStandalone$/,/^(/s/base n T split back tagLaw separate status walk/base n T split back tagLaw separate walk/' ZcyStandalone
+mutate headwrite-path-standalone-table '/^(thm ZcyStandalone$/,/^(/s/base n T split/prim n T split/' ZcyStandalone
+mutate headwrite-path-standalone-stream '/^(thm ZcyStandalone$/,/^(/s/blocks tag value ty n T/blocks tag ty value n T/' ZcyStandalone
+mutate headwrite-path-standalone-families '/^(thm ZcyStandalone$/,/^(/s/primitive plain extra split/primitive extra plain split/' ZcyStandalone
+mutate headwrite-path-standalone-status '/^(thm ZcyStandalone$/,/^(/s/separate status ready/separate ready/' ZcyStandalone
+mutate headwrite-path-standalone-evidence '/^(thm ZcyStandalone$/,/^(/s/separate status ready/separate status walk/' ZcyStandalone
+change_conclusion ZcyStandalone '/^(check ZcyStandalone$/,/^(/s/(McWordEq (word (idx v)) v)/(McWordEq (word (idx v)) McZero)/'
+change_conclusion ZcyStandalone '/^(check ZcyStandalone$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)/(McWordEq McZero ZcnEquivTag)/'
+change_conclusion ZcyStandalone '/^(check ZcyStandalone$/,/^(/s/(Not (McSyntax (ZcnAKey (word Pk16) a b McZero)))/(McSyntax (ZcnAKey (word Pk16) a b McZero))/'
+change_conclusion ZcyStandalone '/^(check ZcyStandalone$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZcyStandalone '/^(check ZcyStandalone$/,/^(/s/ZcyWalk word idx raw flag/ZcwWalk word idx raw flag/'
+change_conclusion ZcyStandalone '/^(check ZcyStandalone$/,/^(/s/tag value ty base n T/tag value ty base (BiS n) T/'
+change_conclusion ZcyStandalone '/^(check ZcyStandalone$/,/^(/s/KtDeclaration tag value ty base T/KtDeclaration tag ty value base T/'
+change_conclusion ZcyStandalone '/^(check ZcyStandalone$/,/^(/s/MaResult h base T/MaResult h prim T/'
+mutate headwrite-path-joint-walk '/^(thm ZcyJoint$/,/^(/s/ZcyWalkOk inj sep word idx raw flag init boundary/ZcyWalkOk inj sep word idx raw flag init init/' ZcyJoint
+mutate headwrite-path-joint-tag '/^(thm ZcyJoint$/,/^(/s/blocks (JgTag idx G)/blocks (JgTag idx F)/' ZcyJoint
+mutate headwrite-path-joint-values '/^(thm ZcyJoint$/,/^(/s/blocks (JgTag idx G) (JgValues (d Y) G)/blocks (JgTag idx G) (JgValues (d Y) F)/' ZcyJoint
+mutate headwrite-path-joint-types '/^(thm ZcyJoint$/,/^(/s/blocks (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G)/blocks (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) F)/' ZcyJoint
+mutate headwrite-path-joint-count '/^(thm ZcyJoint$/,/^(/s/t T split back tagLaw/n T split back tagLaw/' ZcyJoint
+mutate headwrite-path-joint-separate '/^(thm ZcyJoint$/,/^(/s/tagLaw separate status walk/tagLaw status walk/' ZcyJoint
+mutate headwrite-path-joint-strings '/^(thm ZcyJoint$/,/^(/s/levels s len l r encode idx cap Y/levels s len r l encode idx cap Y/' ZcyJoint
+mutate headwrite-path-joint-graph '/^(thm ZcyJoint$/,/^(/s/I i K j F n G t E T Q rank/I i K j G n F t E T Q rank/' ZcyJoint
+mutate headwrite-path-joint-layout '/^(thm ZcyJoint$/,/^(/s/exact finite dec layout run/exact finite dec run/' ZcyJoint
+mutate headwrite-path-joint-status '/^(thm ZcyJoint$/,/^(/s/tagLaw separate status accepted/tagLaw separate accepted/' ZcyJoint
+mutate headwrite-path-joint-evidence '/^(thm ZcyJoint$/,/^(/s/tagLaw separate status accepted/tagLaw separate status walk/' ZcyJoint
+change_conclusion ZcyJoint '/^(check ZcyJoint$/,/^(/s/(McDecode d Y)//'
+change_conclusion ZcyJoint '/^(check ZcyJoint$/,/^(/s/(JgLayout word idx I i j)/(JgLayout word idx I i n)/'
+change_conclusion ZcyJoint '/^(check ZcyJoint$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)/(McWordEq McZero ZcnEquivTag)/'
+change_conclusion ZcyJoint '/^(check ZcyJoint$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZcyJoint '/^(check ZcyJoint$/,/^(/s/ZcyWalk word idx raw flag/ZcwWalk word idx raw flag/'
+change_conclusion ZcyJoint '/^(check ZcyJoint$/,/^(/s/(MaBase h prim rows blocks) t T/(MaBase h prim rows blocks) n T/'
+change_conclusion ZcyJoint '/^(check ZcyJoint$/,/^(/s/MaResult h (MaBase h prim rows blocks) T/MaResult h (MaBase h prim rows blocks) prim/'
+change_conclusion ZcyJoint '/^(check ZcyJoint$/,/^(/s/KtResult (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G)/KtResult (JgTag idx G) (JgTypes (d Y) G) (JgValues (d Y) G)/'
+change_conclusion ZcyJoint '/^(check ZcyJoint$/,/^(/s/(MaBase h prim rows blocks) t (PzGlobalMap/(MaBase h prim rows blocks) n (PzGlobalMap/'
+change_conclusion ZcyJoint '/^(check ZcyJoint$/,/^(/s/PjrClosed h (MaBase h prim rows blocks) E/PjrClosed h prim E/'
+change_conclusion ZcyJoint '/^(check ZcyJoint$/,/^(/s/(PjLocated s (BiS r) len/(PjLocated s r len/'
+mutate headtree-path-proved-initial '/^(thm ZczSub$/,/^(/s/child o initial empty before/child r initial empty before/' ZczSub
+mutate headtree-path-proved-start '/^(thm ZczSub$/,/^(/s/child o initial empty before/child o empty initial before/' ZczSub
+mutate headtree-path-proved-project '/^(thm ZczSub$/,/^(/s/(right (ZcyHead/(left (ZcyHead/' ZczSub
+change_conclusion ZczSub '/^(check ZczSub$/,/^(/s/McInit read a/McInit read r/'
+change_conclusion ZczSub '/^(check ZczSub$/,/^(/s/flag a r/flag a t/'
+change_conclusion ZczSub '/^(check ZczSub$/,/^(/s/flag r t j y/flag r t y j/'
+change_conclusion ZczSub '/^(check ZczSub$/,/^(/s/(MmHead D g read j r y t)/(MmHead D g read j t y r)/'
+mutate headtree-model-proved-prefix '/^(def ZczProved /,/^(/s/flag o r/flag r o/' ZczSub
+mutate headtree-model-proved-entry '/^(def ZczProved /,/^(/s/McInit read o/McInit read r/' ZczSub
+mutate headtree-model-proved-clear '/^(def ZczProved /,/^(/s/m o McZero Rw0/m o j Rw0/' ZczSub
+mutate headtree-model-proved-child '/^(def ZczProved /,/^(/s/flag r t j y/flag r t y j/' ZczSub
+mutate headtree-model-proved-path '/^(def ZczProved /,/^(/s/flag r t)/flag t r)/' ZczSub
+mutate headtree-model-proved-head '/^(def ZczProved /,/^(/s/MmHead D g read j r y t/MmHead D g read y r j t/' ZczSub
+mutate headtree-path-let-prefix '/^(thm ZczLet$/,/^(/s/o r u before effect/o r u effect before/' ZczLet
+mutate headtree-path-let-state '/^(thm ZczLet$/,/^(/s/o u s z w initial empty prefix last/o r s z w initial empty prefix last/' ZczLet
+mutate headtree-path-let-sub '/^(thm ZczLet$/,/^(/s/o u s z w initial empty prefix last/o u s body w initial empty prefix last/' ZczLet
+mutate headtree-path-let-history '/^(thm ZczLet$/,/^(/s/initial empty prefix last/initial empty before last/' ZczLet
+mutate headtree-path-let-head '/^(thm ZczLet$/,/^(/s/o u s s z w/o u s s z j/' ZczLet
+mutate headtree-path-let-opening '/^(thm ZczLet$/,/^(/s/initial empty prefix call effects/initial empty before call effects/' ZczLet
+mutate headtree-path-let-idle '/^(thm ZczLet$/,/^(/s/ZcyIdle D g read word idx raw flag s/ZcyIdle D g read word idx raw flag u/' ZczLet
+mutate headtree-path-let-join '/^(thm ZczLet$/,/^(/s/r u s effect effects/r u s effects effect/' ZczLet
+mutate headtree-path-let-term '/^(thm ZczLet$/,/^(/s/bind x body z node opening input/bind body x z node opening input/' ZczLet
+mutate headtree-path-let-result '/^(thm ZczLet$/,/^(/s/bind x body z node opening input/bind x body w node opening input/' ZczLet
+mutate headtree-path-let-syntax '/^(thm ZczLet$/,/^(/s/node (McSame (read s j)/node (McSame (read r j)/' ZczLet
+mutate headtree-path-let-operand '/^(thm ZczLet$/,/^(/s/opening (MfGraphOpen (read s body) (read s x)/opening (MfGraphOpen (read s body) (read s j)/' ZczLet
+mutate headtree-path-let-read '/^(thm ZczLet$/,/^(/s/let term (read s)/let term (read u)/' ZczLet
+mutate headtree-path-let-input '/^(thm ZczLet$/,/^(/s/let child (ZcsInput D g read s)/let child (ZcsInput D g read r)/' ZczLet
+change_conclusion ZczLet '/^(check ZczLet$/,/^(/s/ZctSpan D g read word idx raw flag r u/ZctSpan D g read word idx raw flag r s/'
+change_conclusion ZczLet '/^(check ZczLet$/,/^(/s/MfGraphOpen (read s body) (read s x)/MfGraphOpen (read s x) (read s body)/'
+change_conclusion ZczLet '/^(check ZczLet$/,/^(/s/flag u s z w/flag r s z w/'
+change_conclusion ZczLet '/^(check ZczLet$/,/^(/s/flag u s z w/flag u s body w/'
+change_conclusion ZczLet '/^(check ZczLet$/,/^(/s/(McInit read o)/(McInit read r)/'
+change_conclusion ZczLet '/^(check ZczLet$/,/^(/s/(And (ZctSpan D g read word idx raw flag r s)/(And (ZctSpan D g read word idx raw flag u s)/'
+change_conclusion ZczLet '/^(check ZczLet$/,/^(/s/ZcyBranch D g read s j w/ZcyBranch D g read u j w/'
+mutate headtree-path-neutral-prefix '/^(thm ZczNeutral$/,/^(/s/initial empty before first/initial empty rebuild first/' ZczNeutral
+mutate headtree-path-neutral-state '/^(thm ZczNeutral$/,/^(/s/o r u f h initial empty before first/o r s f h initial empty before first/' ZczNeutral
+mutate headtree-path-neutral-sub '/^(thm ZczNeutral$/,/^(/s/o r u f h initial empty before first/o r u x h initial empty before first/' ZczNeutral
+mutate headtree-path-neutral-head '/^(thm ZczNeutral$/,/^(/s/o r u s f h/o r u s f w/' ZczNeutral
+mutate headtree-path-neutral-suffix '/^(thm ZczNeutral$/,/^(/s/initial empty before call effects rebuild/initial empty before call effects effects/' ZczNeutral
+mutate headtree-path-neutral-join '/^(thm ZczNeutral$/,/^(/s/r u s effects rebuild/r u s rebuild effects/' ZczNeutral
+mutate headtree-path-neutral-term '/^(thm ZczNeutral$/,/^(/s/app f x h node input answer/app x f h node input answer/' ZczNeutral
+mutate headtree-path-neutral-result '/^(thm ZczNeutral$/,/^(/s/app f x h node input answer/app f x f node input answer/' ZczNeutral
+mutate headtree-path-neutral-syntax '/^(thm ZczNeutral$/,/^(/s/node (McSame (read s j)/node (McSame (read r j)/' ZczNeutral
+mutate headtree-path-neutral-rebuilt '/^(thm ZczNeutral$/,/^(/s/answer (McSame (read s w)/answer (McSame (read u w)/' ZczNeutral
+mutate headtree-path-neutral-read '/^(thm ZczNeutral$/,/^(/s/let term (read s)/let term (read u)/' ZczNeutral
+mutate headtree-path-neutral-input '/^(thm ZczNeutral$/,/^(/s/let child (ZcsInput D g read s)/let child (ZcsInput D g read r)/' ZczNeutral
+change_conclusion ZczNeutral '/^(check ZczNeutral$/,/^(/s/flag r u f h/flag r u x h/'
+change_conclusion ZczNeutral '/^(check ZczNeutral$/,/^(/s/flag r u f h/flag r s f h/'
+change_conclusion ZczNeutral '/^(check ZczNeutral$/,/^(/s/ZctSpan D g read word idx raw flag u s/ZctSpan D g read word idx raw flag s u/'
+change_conclusion ZczNeutral '/^(check ZczNeutral$/,/^(/s/KApp (read s h) (read s x)/KApp (read s f) (read s x)/'
+change_conclusion ZczNeutral '/^(check ZczNeutral$/,/^(/s/(McInit read o)/(McInit read r)/'
+change_conclusion ZczNeutral '/^(check ZczNeutral$/,/^(/s/(And (ZctSpan D g read word idx raw flag r s)/(And (ZctSpan D g read word idx raw flag u s)/'
+change_conclusion ZczNeutral '/^(check ZczNeutral$/,/^(/s/ZcyBranch D g read s j w/ZcyBranch D g read u j w/'
+mutate headtree-path-beta-first '/^(thm ZczBeta$/,/^(/s/flag o r u f h initial empty before first/flag o r u h f initial empty before first/' ZczBeta
+mutate headtree-path-beta-order '/^(thm ZczBeta$/,/^(/s/combine r u v leftSpan rebuild/combine r u v rebuild leftSpan/' ZczBeta
+mutate headtree-path-beta-prefix '/^(thm ZczBeta$/,/^(/s/combine o r v before/combine o r u before/' ZczBeta
+mutate headtree-path-beta-history '/^(thm ZczBeta$/,/^(/s/initial empty prior last goal/initial empty before last goal/' ZczBeta
+mutate headtree-path-beta-rebuilt '/^(thm ZczBeta$/,/^(/s/flag o v s z w initial empty prior last/flag o u s z w initial empty prior last/' ZczBeta
+mutate headtree-path-beta-rest '/^(thm ZczBeta$/,/^(/s/combine u v s rebuild rightSpan/combine u v s leftSpan rightSpan/' ZczBeta
+mutate headtree-path-beta-left '/^(thm ZczBeta$/,/^(/s/flag o r u s f h/flag o r u v f h/' ZczBeta
+mutate headtree-path-beta-function '/^(thm ZczBeta$/,/^(/s/before funHead leftSpan rest/before bodyHead leftSpan rest/' ZczBeta
+mutate headtree-path-beta-right '/^(thm ZczBeta$/,/^(/s/flag o v s s z w/flag o v s s x w/' ZczBeta
+mutate headtree-path-beta-second '/^(thm ZczBeta$/,/^(/s/prior bodyHead rightSpan/before bodyHead rightSpan/' ZczBeta
+mutate headtree-path-beta-idle '/^(thm ZczBeta$/,/^(/s/ZcyIdle D g read word idx raw flag s/ZcyIdle D g read word idx raw flag v/' ZczBeta
+mutate headtree-path-beta-result '/^(thm ZczBeta$/,/^(/s/combine r u s leftSpan rest/combine r u s leftSpan rightSpan/' ZczBeta
+mutate headtree-path-beta-lambda '/^(thm ZczBeta$/,/^(/s/beta f x h a body z/beta f x h body a z/' ZczBeta
+mutate headtree-path-beta-argument '/^(thm ZczBeta$/,/^(/s/node funInput lam typed opening bodyInput/node funInput lam bodyInput opening bodyInput/' ZczBeta
+mutate headtree-path-beta-answer '/^(thm ZczBeta$/,/^(/s/lam typed opening bodyInput/lam typed opening funInput/' ZczBeta
+change_conclusion ZczBeta '/^(check ZczBeta$/,/^(/s/(McInit read o)//'
+change_conclusion ZczBeta '/^(check ZczBeta$/,/^(/s/(ZctSpan D g read word idx raw flag o r)/(ZctSpan D g read word idx raw flag o u)/'
+change_conclusion ZczBeta '/^(check ZczBeta$/,/^(/s/(ZczProved D g read word idx raw flag r u f h)/(ZczProved D g read word idx raw flag r u x h)/'
+change_conclusion ZczBeta '/^(check ZczBeta$/,/^(/s/(ZctSpan D g read word idx raw flag u v)//'
+change_conclusion ZczBeta '/^(check ZczBeta$/,/^(/s/(KLam (read s a) (read s body))/(KLam (read u a) (read u body))/'
+change_conclusion ZczBeta '/^(check ZczBeta$/,/^(/s/(ZcsInput D g read s McI x a)//'
+change_conclusion ZczBeta '/^(check ZczBeta$/,/^(/s/(MfGraphOpen (read s body) (read s x) (read s z))/(MfGraphOpen (read s body) (read s f) (read s z))/'
+change_conclusion ZczBeta '/^(check ZczBeta$/,/^(/s/(ZczProved D g read word idx raw flag v s z w)/(ZczProved D g read word idx raw flag v s body w)/'
+change_conclusion ZczBeta '/^(check ZczBeta$/,/^(/s/(ZctSpan D g read word idx raw flag r s)/(ZctSpan D g read word idx raw flag r u)/'
+change_conclusion ZczBeta '/^(check ZczBeta$/,/^(/s/(ZcyBranch D g read s j w)/(ZcyBranch D g read s j z)/'
+mutate headtree-path-arms-initial '/^(thm ZczArmsOk$/,/^(/s/let span (ZctSpan D g read word idx raw flag)/let span (ZctSpan D KNil read word idx raw flag)/' ZczArmsOk
+mutate headtree-path-arms-same '/^(thm ZczArmsOk$/,/^(/s/ident same/local same/' ZczArmsOk
+mutate headtree-path-arms-let '/^(thm ZczArmsOk$/,/^(/s/o r u s j w x body z/o r u s j w body x z/' ZczArmsOk
+mutate headtree-path-arms-neutral '/^(thm ZczArmsOk$/,/^(/s/o r u s j w f x h/o r u s j w x f h/' ZczArmsOk
+mutate headtree-path-arms-first '/^(thm ZczArmsOk$/,/^(/s/o r u v s j w f x h a body z/o r v u s j w f x h a body z/' ZczArmsOk
+mutate headtree-path-arms-beta '/^(thm ZczArmsOk$/,/^(/s/o r u v s j w f x h a body z/o r u v s j w f x h body a z/' ZczArmsOk
+mutate headtree-path-arms-call '/^(thm ZczArmsOk$/,/^(/s/tag separate codes initial empty before/tag separate codes empty initial before/' ZczArmsOk
+change_conclusion ZczArmsOk '/^(check ZczArmsOk$/,/^(/s/(McSame (term j) (term w))/(McSame (term w) (term j))/'
+change_conclusion ZczArmsOk '/^(check ZczArmsOk$/,/^(/s/(R u s z w)/(R r s z w)/'
+change_conclusion ZczArmsOk '/^(check ZczArmsOk$/,/^(/s/(span u s)/(span r s)/'
+change_conclusion ZczArmsOk '/^(check ZczArmsOk$/,/^(/s/(R r u f h)/(R r u x h)/'
+change_conclusion ZczArmsOk '/^(check ZczArmsOk$/,/^(/s/(child McI x a)/(child McI a x)/'
+change_conclusion ZczArmsOk '/^(check ZczArmsOk$/,/^(/s/(R v s z w)/(R u s z w)/'
+change_conclusion ZczArmsOk '/^(check ZczArmsOk$/,/^(/s/(ZcyBranch D g read s j w)/(ZcyBranch D g read r j w)/'
+mutate headtree-model-arms-same '/^(def ZczArms /,/^(/s/(term j) (term w)/(term w) (term j)/' ZczArmsOk
+mutate headtree-model-arms-entry '/^(def ZczArms /,/^(/s/(span r s)/(span s r)/' ZczArmsOk
+mutate headtree-model-arms-let '/^(def ZczArms /,/^(/s/KLet (term x) (term body)/KLet (term body) (term x)/' ZczArmsOk
+mutate headtree-model-arms-open '/^(def ZczArms /,/^(/s/(span r u)/(span u r)/' ZczArmsOk
+mutate headtree-model-arms-body '/^(def ZczArms /,/^(/s/(R u s z w)/(R r s z w)/' ZczArmsOk
+mutate headtree-model-arms-arg '/^(def ZczArms /,/^(/s/KApp (term h) (term x)/KApp (term h) (term f)/' ZczArmsOk
+mutate headtree-model-arms-rebuild '/^(def ZczArms /,/^(/s/(span u s)/(span s u)/' ZczArmsOk
+mutate headtree-model-arms-first '/^(def ZczArms /,/^(/s/(R r u f h)/(R r u f w)/' ZczArmsOk
+mutate headtree-model-arms-inside '/^(def ZczArms /,/^(/s/(span u v)/(span r v)/' ZczArmsOk
+mutate headtree-model-arms-typed '/^(def ZczArms /,/^(/s/(child McI x a)/(child McW x a)/' ZczArmsOk
+mutate headtree-model-arms-subst '/^(def ZczArms /,/^(/s/MfGraphOpen (term body) (term x)/MfGraphOpen (term x) (term body)/' ZczArmsOk
+mutate headtree-model-arms-last '/^(def ZczArms /,/^(/s/(R v s z w)/(R u s z w)/' ZczArmsOk
+mutate headtree-path-miss-seen '/^(thm ZczMissOk$/,/^(/s/flag o r s j w/flag o r t j w/' ZczMissOk
+mutate headtree-path-miss-arg '/^(thm ZczMissOk$/,/^(/s/flag o r s j w/flag o r s j y/' ZczMissOk
+mutate headtree-path-miss-call '/^(thm ZczMissOk$/,/^(/s/before arms H/before live H/' ZczMissOk
+mutate headtree-path-miss-value '/^(thm ZczMissOk$/,/^(/s/give s w path live/give s y path live/' ZczMissOk
+mutate headtree-path-miss-summary '/^(thm ZczMissOk$/,/^(/s/path live branch end/path live end branch/' ZczMissOk
+change_conclusion ZczMissOk '/^(check ZczMissOk$/,/^(/s/ZczArms D g read word idx raw flag R r s j w/ZczArms D g read word idx raw flag R s r j w/'
+change_conclusion ZczMissOk '/^(check ZczMissOk$/,/^(/s/(McLive s w)/(McLive s j)/'
+change_conclusion ZczMissOk '/^(check ZczMissOk$/,/^(/s/(MsReturn s t)/(MsReturn r t)/'
+change_conclusion ZczMissOk '/^(check ZczMissOk$/,/^(/s/(FvAddr word at n) j/(FvAddr word at N) j/'
+change_conclusion ZczMissOk '/^(check ZczMissOk$/,/^(/s/(ZcyMiss D g read word idx raw flag r t j y)/(ZcyMiss D g read word idx raw flag r t y j)/'
+mutate headtree-model-miss-state '/^(def ZczMiss /,/^(/s/R r s j w/R r t j w/' ZczMissOk
+mutate headtree-model-miss-live '/^(def ZczMiss /,/^(/s/McLive s w/McLive t w/' ZczMissOk
+mutate headtree-model-miss-bypass '/^(def ZczMiss /,/^(/s/MsReturn s t/MsReturn r t/' ZczMissOk
+mutate headtree-model-miss-heap '/^(def ZczMiss /,/^(/s/ZcrRep raw flag word at N F s/ZcrRep raw flag word at N F t/' ZczMissOk
+mutate headtree-model-miss-source '/^(def ZczMiss /,/^(/s/m s j Rw0/m r j Rw0/' ZczMissOk
+mutate headtree-model-miss-call '/^(def ZczMiss /,/^(/s/(McDecode read t)/(McDecode read s)/' ZczMissOk
+mutate headtree-model-miss-common '/^(def ZczMiss /,/^(/s/ZcyExit raw flag word idx at N ptr heap pick j w t y/ZcyExit raw flag word idx at N ptr heap pick j y t w/' ZczMissOk
+mutate headtree-model-miss-fast '/^(def ZczMiss /,/^(/s/ZcyFast raw flag word idx at N ptr heap pick j w t y/ZcyFast raw flag word idx at N ptr heap pick j y t w/' ZczMissOk
+mutate headtree-path-node-entry '/^(thm ZczStep$/,/^(/s/give at N n ptr heap/give at n N ptr heap/' ZczStep
+mutate headtree-path-node-key '/^(thm ZczStep$/,/^(/s/lt eq rep syntax/lt eq syntax rep/' ZczStep
+mutate headtree-path-node-cache '/^(thm ZczStep$/,/^(/s/choice G cached/choice G fresh/' ZczStep
+mutate headtree-path-node-miss '/^(thm ZczStep$/,/^(/s/ZczMissOk inj sep D g read word idx raw flag o r t j y/ZczMissOk inj sep D g read word idx raw flag o r t y j/' ZczStep
+mutate headtree-path-node-history '/^(thm ZczStep$/,/^(/s/before run/before head/' ZczStep
+mutate headtree-path-node-step '/^(thm ZczStep$/,/^(/s/ZcyHeadOk inj sep D g read word idx raw flag o r t j y/ZcyHeadOk inj sep D g read word idx raw flag o t r j y/' ZczStep
+mutate headtree-path-node-check '/^(thm ZczStep$/,/^(/s/before head/before node/' ZczStep
+change_conclusion ZczStep '/^(check ZczStep$/,/^(/s/(ZcyCache idx F j y)/(ZcyCache idx F y j)/'
+change_conclusion ZczStep '/^(check ZczStep$/,/^(/s/(MsReturn r t)/(MsReturn t r)/'
+change_conclusion ZczStep '/^(check ZczStep$/,/^(/s/(ZcyVacant idx F j)/(ZcyVacant idx F y)/'
+change_conclusion ZczStep '/^(check ZczStep$/,/^(/s/ZczMiss D g read word idx raw flag R r t j y/ZczMiss D g read word idx raw flag R r t y j/'
+change_conclusion ZczStep '/^(check ZczStep$/,/^(/s/ZczProved D g read word idx raw flag r t j y/ZczProved D g read word idx raw flag r t y j/'
+mutate headtree-model-node-row '/^(def ZczNode /,/^(/s/FvAddr word at n/FvAddr word at N/' ZczStep
+mutate headtree-model-node-layout '/^(def ZczNode /,/^(/s/ZcrRep raw flag word at N F r/ZcrRep raw flag word at N F t/' ZczStep
+mutate headtree-model-node-syntax '/^(def ZczNode /,/^(/s/McRow r j/McRow r y/' ZczStep
+mutate headtree-model-node-hit '/^(def ZczNode /,/^(/s/ZcyCache idx F j y/ZcyCache idx F y j/' ZczStep
+mutate headtree-model-node-return '/^(def ZczNode /,/^(/s/MsReturn r t/MsReturn t r/' ZczStep
+mutate headtree-model-node-vacant '/^(def ZczNode /,/^(/s/ZcyVacant idx F j/ZcyVacant idx F y/' ZczStep
+mutate headtree-model-node-miss '/^(def ZczNode /,/^(/s/flag R r t j y/flag R r t y j/' ZczStep
+mutate headtree-path-tree-step '/^(thm ZczInduct$/,/^(/s/ZczStep inj sep D g read word idx raw flag a b x z/ZczStep inj sep D g read word idx raw flag b a x z/' ZczInduct
+mutate headtree-path-tree-term '/^(thm ZczInduct$/,/^(/s/flag a b x z/flag a b z x/' ZczInduct
+mutate headtree-path-tree-rule '/^(thm ZczInduct$/,/^(/s/split back tag separate codes/split back separate tag codes/' ZczInduct
+mutate headtree-path-tree-basis '/^(thm ZczInduct$/,/^(/s/tree (ZczProved D g read word idx raw flag)/tree (ZczProved D KNil read word idx raw flag)/' ZczInduct
+change_conclusion ZczInduct '/^(check ZczInduct$/,/^(/s/flag R a b x z/flag R b a x z/'
+change_conclusion ZczInduct '/^(check ZczInduct$/,/^(/s/(R a b x z)/(R a b z x)/'
+change_conclusion ZczInduct '/^(check ZczInduct$/,/^(/s/(R r t j y)/(R r t y j)/'
+change_conclusion ZczInduct '/^(check ZczInduct$/,/^(/s/(ZczProved D g read word idx raw flag r t j y)/(ZczProved D g read word idx raw flag t r j y)/'
+mutate headtree-model-tree-from '/^(def ZczTree /,/^(/s/flag R a b x z/flag R b a x z/' ZczInduct
+mutate headtree-model-tree-child '/^(def ZczTree /,/^(/s/(R a b x z)/(R a b z x)/' ZczInduct
+mutate headtree-model-tree-entry '/^(def ZczTree /,/^(/s/(R r t j y)/(R t r j y)/' ZczInduct
+mutate headtree-model-tree-result '/^(def ZczTree /,/^(/s/(R r t j y)/(R r t y j)/' ZczInduct
+mutate headtree-path-map-input '/^(thm ZczMap$/,/^(/s/arms (ZczArms D g read word idx raw flag R r s j w)/arms (ZczArms D g read word idx raw flag R r s w j)/' ZczMap
+mutate headtree-path-map-state '/^(thm ZczMap$/,/^(/s/let term (read s)/let term (read r)/' ZczMap
+mutate headtree-path-map-typed '/^(thm ZczMap$/,/^(/s/let child (ZcsInput D g read s)/let child (ZcsInput D g read r)/' ZczMap
+mutate headtree-path-map-idle '/^(thm ZczMap$/,/^(/s/stay (-> (McSame (term j) (term w)) (span r s)/stay (-> (McSame (term j) (term w)) (span s r)/' ZczMap
+mutate headtree-path-map-opening '/^(thm ZczMap$/,/^(/s/bind u x body z node effect opening/bind u body x z node effect opening/' ZczMap
+mutate headtree-path-map-call '/^(thm ZczMap$/,/^(/s/convert u s z w last/convert r s z w last/' ZczMap
+mutate headtree-path-map-operand '/^(thm ZczMap$/,/^(/s/convert u s z w last/convert u s body w last/' ZczMap
+mutate headtree-path-map-skip '/^(thm ZczMap$/,/^(/s/(convert u s z w last)/last/' ZczMap
+mutate headtree-path-map-neutral '/^(thm ZczMap$/,/^(/s/app u f x h node (convert r u f h first)/app u f x h node (convert r s f h first)/' ZczMap
+mutate headtree-path-map-neutral-operand '/^(thm ZczMap$/,/^(/s/app u f x h node (convert r u f h first)/app u f x h node (convert r u x h first)/' ZczMap
+mutate headtree-path-map-rebuild '/^(thm ZczMap$/,/^(/s/rebuild (span u s)/rebuild (span r s)/' ZczMap
+mutate headtree-path-map-beta-order '/^(thm ZczMap$/,/^(/s/beta u v f x h a body z/beta v u f x h a body z/' ZczMap
+mutate headtree-path-map-beta-first '/^(thm ZczMap$/,/^(/s/(convert r u f h first) effect/(convert r u f x first) effect/' ZczMap
+mutate headtree-path-map-beta-child '/^(thm ZczMap$/,/^(/s/typed (child McI x a)/typed (child McW x a)/' ZczMap
+mutate headtree-path-map-beta-level '/^(thm ZczMap$/,/^(/s/effect (span u v)/effect (span v u)/' ZczMap
+mutate headtree-path-map-beta-suffix '/^(thm ZczMap$/,/^(/s/convert v s z w last/convert u s z w last/' ZczMap
+mutate headtree-path-map-beta-result '/^(thm ZczMap$/,/^(/s/convert v s z w last/convert v s z h last/' ZczMap
+mutate headtree-path-map-beta-skip '/^(thm ZczMap$/,/^(/s/(convert v s z w last)/last/' ZczMap
+change_conclusion ZczMap '/^(check ZczMap$/,/^(/s/(R a b x z) (S a b x z)/(S a b x z) (R a b x z)/'
+change_conclusion ZczMap '/^(check ZczMap$/,/^(/s/(S a b x z)/(S b a x z)/'
+change_conclusion ZczMap '/^(check ZczMap$/,/^(/s/(R a b x z)/(R a b z x)/'
+change_conclusion ZczMap '/^(check ZczMap$/,/^(/s/flag R r s j w/flag R r s j j/'
+change_conclusion ZczMap '/^(check ZczMap$/,/^(/s/flag S r s j w/flag R r s j w/'
+change_conclusion ZczMap '/^(check ZczMap$/,/^(/s/flag S r s j w/flag S s r j w/'
+change_conclusion ZczMap '/^(check ZczMap$/,/^(/s/flag S r s j w/flag S r s w j/'
+mutate headtree-path-relay-target '/^(thm ZczRelay$/,/^(/s/flag R S r s j w convert/flag R R r s j w convert/' ZczRelay
+mutate headtree-path-relay-source '/^(thm ZczRelay$/,/^(/s/flag R S r s j w convert/flag S S r s j w convert/' ZczRelay
+mutate headtree-path-relay-entry '/^(thm ZczRelay$/,/^(/s/flag R S r s j w convert/flag R S t s j w convert/' ZczRelay
+mutate headtree-path-relay-exit '/^(thm ZczRelay$/,/^(/s/flag R S r s j w convert/flag R S r t j w convert/' ZczRelay
+mutate headtree-path-relay-row '/^(thm ZczRelay$/,/^(/s/flag R S r s j w convert/flag R S r s y w convert/' ZczRelay
+mutate headtree-path-relay-answer '/^(thm ZczRelay$/,/^(/s/flag R S r s j w convert/flag R S r s j y convert/' ZczRelay
+mutate headtree-path-relay-returned '/^(thm ZczRelay$/,/^(/s/give s w/give t y/' ZczRelay
+mutate headtree-path-relay-bypass '/^(thm ZczRelay$/,/^(/s/(McWordEq w y) (MsReturn s t)/(McWordEq w y) (MsReturn t s)/' ZczRelay
+change_conclusion ZczRelay '/^(check ZczRelay$/,/^(/s/flag S r t j y/flag S t r j y/'
+change_conclusion ZczRelay '/^(check ZczRelay$/,/^(/s/flag S r t j y/flag S r t y j/'
+change_conclusion ZczRelay '/^(check ZczRelay$/,/^(/s/flag R r t j y/flag R r r j y/'
+change_conclusion ZczRelay '/^(check ZczRelay$/,/^(/s/(S a b x z)/(S a b z x)/'
+mutate headtree-path-replace-row '/^(thm ZczReplace$/,/^(/s/give at N n ptr/give at N N ptr/' ZczReplace
+mutate headtree-path-replace-size '/^(thm ZczReplace$/,/^(/s/give at N n ptr/give at n n ptr/' ZczReplace
+mutate headtree-path-replace-origin '/^(thm ZczReplace$/,/^(/s/flag R S r t j y convert/flag R S t t j y convert/' ZczReplace
+mutate headtree-path-replace-final '/^(thm ZczReplace$/,/^(/s/flag R S r t j y convert/flag R S r r j y convert/' ZczReplace
+mutate headtree-path-replace-target '/^(thm ZczReplace$/,/^(/s/flag R S r t j y convert/flag R R r t j y convert/' ZczReplace
+mutate headtree-path-replace-handle '/^(thm ZczReplace$/,/^(/s/flag R S r t j y convert/flag R S r t y j convert/' ZczReplace
+mutate headtree-path-replace-hit '/^(thm ZczReplace$/,/^(/s/choice G cached/choice G fresh/' ZczReplace
+mutate headtree-path-replace-live '/^(thm ZczReplace$/,/^(/s/rep syntax/syntax rep/' ZczReplace
+change_conclusion ZczReplace '/^(check ZczReplace$/,/^(/s/flag S r t j y/flag S r t y j/'
+change_conclusion ZczReplace '/^(check ZczReplace$/,/^(/s/flag S r t j y/flag S t t j y/'
+change_conclusion ZczReplace '/^(check ZczReplace$/,/^(/s/flag R r t j y/flag R r r j y/'
+change_conclusion ZczReplace '/^(check ZczReplace$/,/^(/s/(R a b x z)/(R b a x z)/'
+mutate headtree-path-roll-entry '/^(thm ZczRoll$/,/^(/s/step r t j y/step t t j y/' ZczRoll
+mutate headtree-path-roll-row '/^(thm ZczRoll$/,/^(/s/step r t j y/step r t y j/' ZczRoll
+mutate headtree-path-roll-map '/^(thm ZczRoll$/,/^(/s/flag tree R r t j y/flag R tree r t j y/' ZczRoll
+mutate headtree-path-roll-child '/^(thm ZczRoll$/,/^(/s/child (tree a b x z)/child (tree b a x z)/' ZczRoll
+mutate headtree-path-roll-relation '/^(thm ZczRoll$/,/^(/s/child R step/child tree step/' ZczRoll
+change_conclusion ZczRoll '/^(check ZczRoll$/,/^(/s/flag r t j y/flag t t j y/'
+change_conclusion ZczRoll '/^(check ZczRoll$/,/^(/s/flag r t j y/flag r t j j/'
+change_conclusion ZczRoll '/^(check ZczRoll$/,/^(/s/flag) r t j y/flag) t r j y/'
+mutate headtree-path-roll-expose '/^(thm ZczUnfold$/,/^(/s/(tree F/(tree T/' ZczUnfold
+mutate headtree-path-roll-children '/^(thm ZczUnfold$/,/^(/s/flag F T a b x z/flag T F a b x z/' ZczUnfold
+mutate headtree-path-roll-interval '/^(thm ZczUnfold$/,/^(/s/flag F T a b x z/flag F T b a x z/' ZczUnfold
+mutate headtree-path-roll-argument '/^(thm ZczUnfold$/,/^(/s/flag F T a b x z/flag F T a b z x/' ZczUnfold
+mutate headtree-path-roll-build '/^(thm ZczUnfold$/,/^(/s/(ZczRoll D/(ZczReplace D/' ZczUnfold
+change_conclusion ZczUnfold '/^(check ZczUnfold$/,/^(/s/flag) r t j y/flag) t t j y/'
+change_conclusion ZczUnfold '/^(check ZczUnfold$/,/^(/s/flag) r t j y/flag) r t y j/'
+change_conclusion ZczUnfold '/^(check ZczUnfold$/,/^(/s/flag r t j y/flag r r j y/'
+mutate headtree-path-self-same '/^(thm ZczSelf$/,/^(/s/(same (fn Q/(local (fn Q/' ZczSelf
+mutate headtree-path-self-interval '/^(thm ZczSelf$/,/^(/s/(ZcyIdle D/(ZcyStart D/' ZczSelf
+mutate headtree-path-self-beta '/^(thm ZczSelf$/,/^(/s/(child McI x a)/(child McI a x)/' ZczSelf
+mutate headtree-path-self-open '/^(thm ZczSelf$/,/^(/s/(term body) (term x) (term z)/(term x) (term body) (term z)/' ZczSelf
+mutate headtree-path-self-local '/^(thm ZczSelf$/,/^(/s/(R u r z j)/(R r u z j)/' ZczSelf
+mutate headtree-path-self-neutral '/^(thm ZczSelf$/,/^(/s/(KApp (term h) (term x))/(KApp (term h) (term j))/' ZczSelf
+mutate headtree-path-self-initial '/^(thm ZczSelf$/,/^(/s/yes (Q (term j))/yes (Q (term McZero))/' ZczSelf
+change_conclusion ZczSelf '/^(check ZczSelf$/,/^(/s/flag R r r j j/flag R r r j McZero/'
+change_conclusion ZczSelf '/^(check ZczSelf$/,/^(/s/flag R r r j j/flag R r r McZero j/'
+change_conclusion ZczSelf '/^(check ZczSelf$/,/^(/s/(And (McLive r j)/(And (McLive r McZero)/'
+mutate headtree-path-product-base '/^(thm ZczProduct$/,/^(/s/let base (at n BiZ)/let base (at N BiZ)/' ZczProduct
+mutate headtree-path-product-length '/^(thm ZczProduct$/,/^(/s/let len (at N BiZ)/let len (at n BiZ)/' ZczProduct
+mutate headtree-path-product-view '/^(thm ZczProduct$/,/^(/s/left view fields (right layout/right view fields (right layout/' ZczProduct
+mutate headtree-path-product-width '/^(thm ZczProduct$/,/^(/s/JfEarlier at Pk11 n BiZ N BiZ/JfEarlier at Pk10 n BiZ N BiZ/' ZczProduct
+mutate headtree-path-product-column '/^(thm ZczProduct$/,/^(/s/JfEarlier at Pk11 n BiZ N BiZ/JfEarlier at Pk11 n Pk1 N BiZ/' ZczProduct
+mutate headtree-path-product-position '/^(thm ZczProduct$/,/^(/s/JwDecoded word idx base j/JwDecoded word idx len j/' ZczProduct
+mutate headtree-path-product-member '/^(thm ZczProduct$/,/^(/s/range base first/range len first/' ZczProduct
+mutate headtree-path-product-handle '/^(thm ZczProduct$/,/^(/s/BiSym (idx j) base decoded/BiSym base (idx j) decoded/' ZczProduct
+mutate headtree-path-product-offset '/^(thm ZczProduct$/,/^(/s/NwVRead (raw r) len F (idx j)/NwVRead (raw r) len F (BiS (idx j))/' ZczProduct
+mutate headtree-path-product-flat '/^(thm ZczProduct$/,/^(/s/NwVRead (raw r) len F (idx j)/NwVRead (raw r) len (raw r) (idx j)/' ZczProduct
+mutate headtree-path-product-memory '/^(thm ZczProduct$/,/^(/s/RwTrans (F (idx j)) (raw r (idx j))/RwTrans (F (idx j)) (raw r base)/' ZczProduct
+mutate headtree-path-product-owner '/^(thm ZczProduct$/,/^(/s/let alias (pi (fn k MsWord (McWordEq k (word Pk16)))/let alias (pi (fn k MsWord (McWordEq k (word Pk4)))/' ZczProduct
+mutate headtree-path-product-kind '/^(thm ZczProduct$/,/^(/s/BiDifferent inj sep Pk4 Pk16/BiDifferent inj sep Pk5 Pk16/' ZczProduct
+mutate headtree-path-product-compare '/^(thm ZczProduct$/,/^(/s/JwInject word idx Pk4 Pk16 four sixteen alias/JwInject word idx Pk4 Pk16 sixteen four alias/' ZczProduct
+mutate headtree-path-product-archive '/^(thm ZczProduct$/,/^(/s/JwInject word idx Pk4 Pk16 four sixteen alias/JwInject word idx Pk8 Pk16 four sixteen alias/' ZczProduct
+change_conclusion ZczProduct '/^(check ZczProduct$/,/^(/s/(BiLt n N)/(BiLe n N)/'
+change_conclusion ZczProduct '/^(check ZczProduct$/,/^(/s/(FvAddr word at n)/(FvAddr word at N)/'
+change_conclusion ZczProduct '/^(check ZczProduct$/,/^(/s/(ZcrRep raw flag word at N F r)//'
+change_conclusion ZczProduct '/^(check ZczProduct$/,/^(/s/(F (idx j)) (word Pk4)/(F (idx j)) (word Pk8)/'
+change_conclusion ZczProduct '/^(check ZczProduct$/,/^(/s/(JwFits word idx Pk4)//'
+change_conclusion ZczProduct '/^(check ZczProduct$/,/^(/s/(JwFits word idx Pk16)//'
+change_conclusion ZczProduct '/^(check ZczProduct$/,/^(/s/r j Rw0/r j Rw6/'
+change_conclusion ZczProduct '/^(check ZczProduct$/,/^(/s/r j Rw0) (word Pk16)/r j Rw0) (word Pk4)/'
+mutate headtree-path-remember-field '/^(thm ZczRemember$/,/^(/s/guard (BiS (FgThird (idx j)))/guard (FgThird (idx j))/' ZczRemember
+mutate headtree-path-remember-before '/^(thm ZczRemember$/,/^(/s/BiEarlier guard pos len/BiEarlier pos guard len/' ZczRemember
+mutate headtree-path-remember-natural '/^(thm ZczRemember$/,/^(/s/PtNatural inj sep len nat pos/PtNatural inj sep len nat guard/' ZczRemember
+mutate headtree-path-remember-same '/^(thm ZczRemember$/,/^(/s/BiDifferent inj sep guard pos/BiDifferent inj sep pos pos/' ZczRemember
+mutate headtree-path-remember-old '/^(thm ZczRemember$/,/^(/s/closed (left/closed (right/' ZczRemember
+mutate headtree-path-remember-value '/^(thm ZczRemember$/,/^(/s/ptr heap pick j stride size/ptr heap pick McZero stride size/' ZczRemember
+mutate headtree-path-remember-row '/^(thm ZczRemember$/,/^(/s/idx at N n j ptr heap pick/idx at N N j ptr heap pick/' ZczRemember
+mutate headtree-path-remember-direction '/^(thm ZczRemember$/,/^(/s/ZcqAssign word idx F G/ZcqAssign word idx G F/' ZczRemember
+mutate headtree-path-remember-bound '/^(thm ZczRemember$/,/^(/s/pos j range bound store/pos j range inside store/' ZczRemember
+mutate headtree-path-remember-slot '/^(thm ZczRemember$/,/^(/s/keep guard inside other/keep pos bound other/' ZczRemember
+mutate headtree-path-remember-closed '/^(thm ZczRemember$/,/^(/s/zero closed)/zero nz)/' ZczRemember
+mutate headtree-path-remember-positive '/^(thm ZczRemember$/,/^(/s/McBack (G pos) j hit/McBack (G guard) j hit/' ZczRemember
+mutate headtree-path-remember-self '/^(thm ZczRemember$/,/^(/s/McWordEq (G pos) j)$/McWordEq (G pos) McZero)/' ZczRemember
+change_conclusion ZczRemember '/^(check ZczRemember$/,/^(/s/(ptr pos) j/(ptr pos) McZero/'
+change_conclusion ZczRemember '/^(check ZczRemember$/,/^(/s/(G (BiS (BiS (BiS (BiS (idx j))))))/(G (BiS (BiS (BiS (idx j)))))/'
+change_conclusion ZczRemember '/^(check ZczRemember$/,/^(/s/(Not (McWordEq (G pos) McZero))/(McWordEq (G pos) McZero)/'
+change_conclusion ZczRemember '/^(check ZczRemember$/,/^(/s/(McWordEq (G pos) j)/(McWordEq (F pos) j)/'
+change_conclusion ZczRemember '/^(check ZczRemember$/,/^(/s/(McWordEq (G pos) j)/(McWordEq (G pos) McZero)/'
+mutate headtree-path-enter-post '/^(thm ZczEnter$/,/^(/s/ZczRoll D g read word idx raw flag r t j j/ZczRoll D g read word idx raw flag r r j j/' ZczEnter
+mutate headtree-path-enter-index '/^(thm ZczEnter$/,/^(/s/give at N n ptr/give at N N ptr/' ZczEnter
+mutate headtree-path-enter-bound '/^(thm ZczEnter$/,/^(/s/give at N n ptr/give at n n ptr/' ZczEnter
+mutate headtree-path-enter-tag '/^(thm ZczEnter$/,/^(/s/eq rep syntax choice/eq syntax rep choice/' ZczEnter
+mutate headtree-path-enter-return '/^(thm ZczEnter$/,/^(/s/(MsReturn r t)/(MsReturn t r)/' ZczEnter
+mutate headtree-path-enter-hit '/^(thm ZczEnter$/,/^(/s/(ZcyCache idx F2 j j)/(ZcyCache idx F2 j McZero)/' ZczEnter
+mutate headtree-path-enter-miss '/^(thm ZczEnter$/,/^(/s/(ZcyVacant idx F2 j)/(ZcyVacant idx F2 McZero)/' ZczEnter
+change_conclusion ZczEnter '/^(check ZczEnter$/,/^(/s/flag r t j j/flag t r j j/'
+change_conclusion ZczEnter '/^(check ZczEnter$/,/^(/s/flag r t j j/flag r t j McZero/'
+change_conclusion ZczEnter '/^(check ZczEnter$/,/^(/s/(MsReturn r t)/(MsReturn r r)/'
+change_conclusion ZczEnter '/^(check ZczEnter$/,/^(/s/(BiLt n N)/(BiLt N n)/'
+change_conclusion ZczEnter '/^(check ZczEnter$/,/^(/s/at N F r/at N F t/'
+mutate headtree-path-cold-slot '/^(thm ZczCold$/,/^(/s/(FsSix (idx j))/(BiS (FsSix (idx j)))/' ZczCold
+mutate headtree-path-cold-row '/^(thm ZczCold$/,/^(/s/store at N n ptr/store at N N ptr/' ZczCold
+mutate headtree-path-cold-size '/^(thm ZczCold$/,/^(/s/store at N n ptr/store at n n ptr/' ZczCold
+mutate headtree-path-cold-before '/^(thm ZczCold$/,/^(/s/give r j arm/give t j arm/' ZczCold
+mutate headtree-path-cold-type '/^(thm ZczCold$/,/^(/s/rep pi four sixteen/rep pi sixteen four/' ZczCold
+mutate headtree-path-cold-state '/^(thm ZczCold$/,/^(/s/(ZczSelf D g read word idx raw flag R r j/(ZczSelf D g read word idx raw flag R t j/' ZczCold
+mutate headtree-path-cold-tree '/^(thm ZczCold$/,/^(/s/(ZczEnter D g read word idx raw flag r t j/(ZczEnter D g read word idx raw flag t r j/' ZczCold
+mutate headtree-path-cold-fast '/^(thm ZczCold$/,/^(/s/(inl (ZcyExit/(inr (ZcyExit/' ZczCold
+mutate headtree-path-cold-post '/^(thm ZczCold$/,/^(/s/j j) post (RwId/j j) rep (RwId/' ZczCold
+mutate headtree-path-cold-identity '/^(thm ZczCold$/,/^(/s/(RwId j)/(RwId McZero)/' ZczCold
+change_conclusion ZczCold '/^(check ZczCold$/,/^(/s/flag r t j j/flag r t j McZero/'
+change_conclusion ZczCold '/^(check ZczCold$/,/^(/s/flag r t j j/flag t r j j/'
+change_conclusion ZczCold '/^(check ZczCold$/,/^(/s/(F (idx j)) (word Pk4)/(F (idx j)) (word Pk16)/'
+change_conclusion ZczCold '/^(check ZczCold$/,/^(/s/(CxPut pick heap (ptr pos) j)/(CxPut pick heap (ptr pos) McZero)/'
+change_conclusion ZczCold '/^(check ZczCold$/,/^(/s/at N G t/at N F t/'
+change_conclusion ZczCold '/^(check ZczCold$/,/^(/s/(McDecode read t)/(McDecode read r)/'
+mutate headtree-path-repeat-entry '/^(thm ZczRepeat$/,/^(/s/flag o r t j j initial/flag o t t j j initial/' ZczRepeat
+mutate headtree-path-repeat-prefix '/^(thm ZczRepeat$/,/^(/s/initial empty prefix again/initial empty before again/' ZczRepeat
+mutate headtree-path-repeat-history '/^(thm ZczRepeat$/,/^(/s/flag o r t before interval/flag o t r before interval/' ZczRepeat
+mutate headtree-path-repeat-origin '/^(thm ZczRepeat$/,/^(/s/initial empty before interval live syntax/initial empty interval before live syntax/' ZczRepeat
+mutate headtree-path-repeat-retain '/^(thm ZczRepeat$/,/^(/s/stride range lt eq post key/stride range lt eq rep key/' ZczRepeat
+mutate headtree-path-repeat-read '/^(thm ZczRepeat$/,/^(/s/at N n ptr next/at N n ptr heap/' ZczRepeat
+mutate headtree-path-repeat-return '/^(thm ZczRepeat$/,/^(/s/(hit cached/(miss cached/' ZczRepeat
+mutate headtree-path-repeat-end '/^(thm ZczRepeat$/,/^(/s/flag o t t j j initial/flag o r t j j initial/' ZczRepeat
+mutate headtree-path-repeat-first '/^(thm ZczRepeat$/,/^(/s/separate codes tree/separate codes second/' ZczRepeat
+mutate headtree-path-repeat-second '/^(thm ZczRepeat$/,/^(/s/separate codes second/separate codes tree/' ZczRepeat
+mutate headtree-path-repeat-reduce '/^(thm ZczRepeat$/,/^(/s/(head r t) initialRun) (right/(head r t) out) (right/' ZczRepeat
+mutate headtree-path-repeat-result '/^(thm ZczRepeat$/,/^(/s/(head t t) out/(head t t) initialRun/' ZczRepeat
+change_conclusion ZczRepeat '/^(check ZczRepeat$/,/^(/s/(McWordEq (G pos) j)/(McWordEq (F pos) j)/'
+change_conclusion ZczRepeat '/^(check ZczRepeat$/,/^(/s/(McWordEq (G pos) j)/(McWordEq (G pos) McZero)/'
+change_conclusion ZczRepeat '/^(check ZczRepeat$/,/^(/s/(MmHead D g read j r j t)/(MmHead D g read j r j r)/'
+change_conclusion ZczRepeat '/^(check ZczRepeat$/,/^(/s/(MmHead D g read j t j t)/(MmHead D g read j t j r)/'
+change_conclusion ZczRepeat '/^(check ZczRepeat$/,/^(/s/(MmHead D g read j t j t)/(MmHead D g read j t McZero t)/'
+change_conclusion ZczRepeat '/^(check ZczRepeat$/,/^(/s/(ZctSpan D g read word idx raw flag r t)/(ZctSpan D g read word idx raw flag t r)/'
+change_conclusion ZczRepeat '/^(check ZczRepeat$/,/^(/s/(ZctSpan D g read word idx raw flag o r)/(ZctSpan D g read word idx raw flag o t)/'
+change_conclusion ZczRepeat '/^(check ZczRepeat$/,/^(/s/(Not (McWordEq j McZero))/(McWordEq j McZero)/'
+mutate headtree-path-application-infer '/^(thm ZczApplication$/,/^(/s/flag o r u f ty/flag o r u value ty/' ZczApplication
+mutate headtree-path-application-join '/^(thm ZczApplication$/,/^(/s/o r u before fu/o r u fu before/' ZczApplication
+mutate headtree-path-application-heap '/^(thm ZczApplication$/,/^(/s/ZczInduct inj sep D g read word idx raw flag u v ty h/ZczInduct inj sep D g read word idx raw flag r v ty h/' ZczApplication
+mutate headtree-path-application-type '/^(thm ZczApplication$/,/^(/s/ZczInduct inj sep D g read word idx raw flag u v ty h/ZczInduct inj sep D g read word idx raw flag u v f h/' ZczApplication
+mutate headtree-path-application-product '/^(thm ZczApplication$/,/^(/s/ZczInduct inj sep D g read word idx raw flag u v ty h/ZczInduct inj sep D g read word idx raw flag u v ty a/' ZczApplication
+mutate headtree-path-application-prefix '/^(thm ZczApplication$/,/^(/s/proved o initial empty ou/proved o initial empty before/' ZczApplication
+mutate headtree-path-application-projection '/^(thm ZczApplication$/,/^(/s/head (left (ZcyHead/head (right (ZcyHead/' ZczApplication
+mutate headtree-path-application-states '/^(thm ZczApplication$/,/^(/s/give u v p s w/give v u p s w/' ZczApplication
+mutate headtree-path-application-domain '/^(thm ZczApplication$/,/^(/s/ty h a b at/ty h b a at/' ZczApplication
+mutate headtree-path-application-interpret '/^(thm ZczApplication$/,/^(/s/infer head check opened/infer tree check opened/' ZczApplication
+mutate headtree-path-application-store '/^(thm ZczApplication$/,/^(/s/mux pre decode exit/mux pre decode head/' ZczApplication
+change_conclusion ZczApplication '/^(check ZczApplication$/,/^(/s/(ZcwInfer D g read word idx raw flag r u f ty)/(ZcwInfer D g read word idx raw flag r u f h)/'
+change_conclusion ZczApplication '/^(check ZczApplication$/,/^(/s/(ZczTree D g read word idx raw flag u v ty h)/(ZczTree D g read word idx raw flag u v h ty)/'
+change_conclusion ZczApplication '/^(check ZczApplication$/,/^(/s/(ZcwCall D g read word idx raw flag v p value a)/(ZcwCall D g read word idx raw flag u p value a)/'
+change_conclusion ZczApplication '/^(check ZczApplication$/,/^(/s/(ZcyPath D g read word idx raw flag r t j y)/(ZcyPath D g read word idx raw flag r t y j)/'
+mutate headtree-model-application-infer '/^(def ZczPath /,/^(/s/flag r u f ty/flag r u f h/' ZczApplication
+mutate headtree-model-application-entry '/^(def ZczPath /,/^(/s/flag u v ty h/flag r v ty h/' ZczApplication
+mutate headtree-model-application-return '/^(def ZczPath /,/^(/s/flag u v ty h/flag u p ty h/' ZczApplication
+mutate headtree-model-application-subject '/^(def ZczPath /,/^(/s/flag u v ty h/flag u v value h/' ZczApplication
+mutate headtree-model-application-check '/^(def ZczPath /,/^(/s/flag v p value a/flag v p value b/' ZczApplication
+mutate headtree-model-application-open '/^(def ZczPath /,/^(/s/flag p s/flag v s/' ZczApplication
+mutate headtree-model-application-decode '/^(def ZczPath /,/^(/s/KPi (read s a) (read s b)/KPi (read s b) (read s a)/' ZczApplication
+mutate headtree-model-application-result '/^(def ZczPath /,/^(/s/MfGraphOpen (read s b)/MfGraphOpen (read s a)/' ZczApplication
+mutate headtree-model-application-state '/^(def ZczPath /,/^(/s/McDecode read t/McDecode read s/' ZczApplication
+mutate headtree-model-application-store '/^(def ZczPath /,/^(/s/ptr heap pick j w t y/ptr heap pick j y t w/' ZczApplication
+mutate headtree-path-result-apply '/^(thm ZczResult$/,/^(/s/ZczApplication inj sep D g read word idx raw flag o r t j y/ZczApplication inj sep D g read word idx raw flag o r t y j/' ZczResult
+mutate headtree-path-result-states '/^(thm ZczResult$/,/^(/s/ZcyResult th inj sep keys h T g read word idx raw flag o r t j y/ZcyResult th inj sep keys h T g read word idx raw flag o t r j y/' ZczResult
+mutate headtree-path-result-entry '/^(thm ZczResult$/,/^(/s/before entry done/before done entry/' ZczResult
+mutate headtree-path-result-prefix '/^(thm ZczResult$/,/^(/s/initial empty before path/initial empty before entry/' ZczResult
+mutate headtree-path-result-path '/^(thm ZczResult$/,/^(/s/before entry done/before entry path/' ZczResult
+change_conclusion ZczResult '/^(check ZczResult$/,/^(/s/(let e (read r j)/(let e (read t j)/'
+change_conclusion ZczResult '/^(check ZczResult$/,/^(/s/(let A (read t y)/(let A (read r y)/'
+change_conclusion ZczResult '/^(check ZczResult$/,/^(/s/(KxHas D g e A)/(KxHas D g A e)/'
+change_conclusion ZczResult '/^(check ZczResult$/,/^(/s/(mem (KDen h e env) (KDen h A env))/(mem (KDen h A env) (KDen h e env))/'
+change_conclusion ZczResult '/^(check ZczResult$/,/^(/s/(ZczPath D g read word idx raw flag r t j y)/(ZczPath D g read word idx raw flag r t y j)/'
+mutate headtree-path-action-input '/^(thm ZczActionOk$/,/^(/s/ZcwInferOk inj sep D KNil read word idx raw flag s u a b/ZcwInferOk inj sep D KNil read word idx raw flag s u x b/' ZczActionOk
+mutate headtree-path-action-join '/^(thm ZczActionOk$/,/^(/s/flag o s u before synth/flag o s v before synth/' ZczActionOk
+mutate headtree-path-action-synth '/^(thm ZczActionOk$/,/^(/s/flag o s u before synth/flag o s u synth before/' ZczActionOk
+mutate headtree-path-action-earlier '/^(thm ZczActionOk$/,/^(/s/ZczInduct inj sep D KNil read word idx raw flag u v b z/ZczInduct inj sep D KNil read word idx raw flag s v b z/' ZczActionOk
+mutate headtree-path-action-target '/^(thm ZczActionOk$/,/^(/s/ZczInduct inj sep D KNil read word idx raw flag u v b z/ZczInduct inj sep D KNil read word idx raw flag u v a z/' ZczActionOk
+mutate headtree-path-action-history '/^(thm ZczActionOk$/,/^(/s/checked o initial empty prior/checked o initial empty before/' ZczActionOk
+mutate headtree-path-action-seal '/^(thm ZczActionOk$/,/^(/s/split back tag separate codes tree/split back tag codes tree/' ZczActionOk
+mutate headtree-path-action-returned '/^(thm ZczActionOk$/,/^(/s/give read o a x s b u z v/give read o a x s b u b v/' ZczActionOk
+mutate headtree-path-action-checked '/^(thm ZczActionOk$/,/^(/s/infer head sort zero end ann body/infer tree sort zero end ann body/' ZczActionOk
+mutate headtree-path-action-call '/^(thm ZczActionOk$/,/^(/s/infer head sort/infer head ann/' ZczActionOk
+change_conclusion ZczActionOk '/^(check ZczActionOk$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZczActionOk '/^(check ZczActionOk$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)//'
+change_conclusion ZczActionOk '/^(check ZczActionOk$/,/^(/s/ZczAction word idx raw flag k value ty T/ZczAction word idx raw flag k ty value T/'
+change_conclusion ZczActionOk '/^(check ZczActionOk$/,/^(/s/ZcyAction word idx raw flag k value ty T/ZcyAction word idx raw flag k ty value T/'
+mutate headtree-model-action-init '/^(def ZczAction /,/^(/s/McInit read o/McInit read s/' ZczActionOk
+mutate headtree-model-action-span '/^(def ZczAction /,/^(/s/flag o s/flag o u/' ZczActionOk
+mutate headtree-model-action-infer '/^(def ZczAction /,/^(/s/flag s u a b/flag s u x b/' ZczActionOk
+mutate headtree-model-action-mode '/^(def ZczAction /,/^(/s/ZczTree D KNil read word idx raw flag u v b z/ZcyHead D KNil read word idx raw flag u v b z/' ZczActionOk
+mutate headtree-model-action-head '/^(def ZczAction /,/^(/s/flag u v b z/flag u v a z/' ZczActionOk
+mutate headtree-model-action-start '/^(def ZczAction /,/^(/s/flag u v b z/flag s v b z/' ZczActionOk
+mutate headtree-model-action-answer '/^(def ZczAction /,/^(/s/flag u v b z/flag u v z b/' ZczActionOk
+mutate headtree-model-action-read '/^(def ZczAction /,/^(/s/(read v z)/(read u z)/' ZczActionOk
+mutate headtree-model-action-next '/^(def ZczAction /,/^(/s/flag v w/flag u w/' ZczActionOk
+mutate headtree-model-action-level '/^(def ZczAction /,/^(/s/(MaSeal k)/(MaBody k)/' ZczActionOk
+mutate headtree-model-action-type '/^(def ZczAction /,/^(/s/(read w a) ty/(read w x) ty/' ZczActionOk
+mutate headtree-model-action-value '/^(def ZczAction /,/^(/s/(read w x) value/(read w x) ty/' ZczActionOk
+mutate headtree-model-action-call '/^(def ZczAction /,/^(/s/flag w t x a/flag w t a x/' ZczActionOk
+mutate headtree-path-action-projection '/^(thm ZczActionOk$/,/^(/s/let head (left (ZcyHead/let head (right (ZcyHead/' ZczActionOk
+mutate headtree-path-action-origin '/^(thm ZczActionOk$/,/^(/s/checked o initial empty prior/checked u initial empty prior/' ZczActionOk
+mutate headtree-path-action-child '/^(thm ZczActionOk$/,/^(/s/split back tag separate codes tree/split back tag separate codes infer/' ZczActionOk
+change_conclusion ZczActionOk '/^(check ZczActionOk$/,/^(/s/(ZczAction word idx raw flag k value ty T)/(ZcyAction word idx raw flag k value ty T)/'
+mutate headtree-model-walk-init '/^(def ZczWalk /,/^(/s/MaRun init boundary/MaRun boundary boundary/' ZczWalkOk
+mutate headtree-model-walk-bounds '/^(def ZczWalk /,/^(/s/MaRun init boundary/MaRun init init/' ZczWalkOk
+mutate headtree-model-walk-tags '/^(def ZczWalk /,/^(/s/zero nine ordinary special blocks/nine zero ordinary special blocks/' ZczWalkOk
+mutate headtree-model-walk-families '/^(def ZczWalk /,/^(/s/ordinary special blocks/special ordinary blocks/' ZczWalkOk
+mutate headtree-model-walk-size '/^(def ZczWalk /,/^(/s/special blocks/special (BiS blocks)/' ZczWalkOk
+mutate headtree-model-walk-tag '/^(def ZczWalk /,/^(/s/(tag i) (value i)/(tag (BiS i)) (value i)/' ZczWalkOk
+mutate headtree-model-walk-value '/^(def ZczWalk /,/^(/s/(value i) (ty i)/(value (BiS i)) (ty i)/' ZczWalkOk
+mutate headtree-model-walk-type '/^(def ZczWalk /,/^(/s/(value i) (ty i)/(value i) (ty (BiS i))/' ZczWalkOk
+mutate headtree-model-walk-update '/^(def ZczWalk /,/^(/s/MaUpdate tag value ty/MaUpdate tag ty value/' ZczWalkOk
+mutate headtree-model-walk-evidence '/^(def ZczWalk /,/^(/s/ZczAction word idx raw flag/ZcyAction word idx raw flag/' ZczWalkOk
+mutate headtree-path-walk-start '/^(thm ZczWalkOk$/,/^(/s/pair init (And boundary (And guards target)) ready/pair init (And boundary (And guards target)) valid/' ZczWalkOk
+mutate headtree-path-walk-boundary '/^(thm ZczWalkOk$/,/^(/s/pair boundary (And guards target) valid/pair boundary (And guards target) ready/' ZczWalkOk
+mutate headtree-path-walk-blocks '/^(thm ZczWalkOk$/,/^(/s/pair guards target checked/pair guards target valid/' ZczWalkOk
+mutate headtree-path-walk-index '/^(thm ZczWalkOk$/,/^(/s/start (P (BiS BiZ) base)/start (P BiZ base)/' ZczWalkOk
+mutate headtree-path-walk-history '/^(thm ZczWalkOk$/,/^(/s/walk P start/walk P ready/' ZczWalkOk
+mutate headtree-path-walk-table '/^(thm ZczWalkOk$/,/^(/s/(value i) (ty i) A/(value i) (ty i) B/' ZczWalkOk
+mutate headtree-path-walk-action '/^(thm ZczWalkOk$/,/^(/s/step i A B before/step i B A before/' ZczWalkOk
+mutate headtree-path-walk-step '/^(thm ZczWalkOk$/,/^(/s/step i A B before/step (BiS i) A B before/' ZczWalkOk
+mutate headtree-path-walk-value '/^(thm ZczWalkOk$/,/^(/s/(value i) (ty i) A/(ty i) (value i) A/' ZczWalkOk
+mutate headtree-path-walk-law '/^(thm ZczWalkOk$/,/^(/s/split back tagLaw separate codes action/split back tagLaw separate action/' ZczWalkOk
+mutate headtree-path-walk-revision '/^(thm ZczWalkOk$/,/^(/s/next (update i A B)/next (update i B A)/' ZczWalkOk
+mutate headtree-path-walk-before '/^(thm ZczWalkOk$/,/^(/s/(previous i A)/(previous i B)/' ZczWalkOk
+mutate headtree-path-walk-evidence '/^(thm ZczWalkOk$/,/^(/s/let previous (fn i BiI (ZcyAction/let previous (fn i BiI (ZczAction/' ZczWalkOk
+mutate headtree-path-walk-snapshot '/^(thm ZczWalkOk$/,/^(/s/MaWalk previous update base n T/MaWalk previous update T n T/' ZczWalkOk
+change_conclusion ZczWalkOk '/^(check ZczWalkOk$/,/^(/s/ZczAction word idx raw flag/ZcyAction word idx raw flag/'
+change_conclusion ZczWalkOk '/^(check ZczWalkOk$/,/^(/s/MaRun init boundary zero nine ordinary special blocks/MaRun init boundary zero zero ordinary special blocks/'
+change_conclusion ZczWalkOk '/^(check ZczWalkOk$/,/^(/s/(tag i) (value i) (ty i)/(tag i) (ty i) (value i)/'
+change_conclusion ZczWalkOk '/^(check ZczWalkOk$/,/^(/s/(MaUpdate tag value ty) base n T/(MaUpdate tag value ty) base (BiS n) T/'
+change_conclusion ZczWalkOk '/^(check ZczWalkOk$/,/^(/s/ZcyWalk word idx raw flag init boundary zero nine ordinary special/ZcyWalk word idx raw flag init boundary zero nine special ordinary/'
+change_conclusion ZczWalkOk '/^(check ZczWalkOk$/,/^(/s/tag value ty base n T/tag value ty T n base/'
+mutate headtree-path-standalone-guard '/^(thm ZczStandalone$/,/^(/s/ZczWalkOk inj sep word idx raw flag init boundary/ZczWalkOk inj sep word idx raw flag boundary init/' ZczStandalone
+mutate headtree-path-standalone-walk '/^(thm ZczStandalone$/,/^(/s/blocks tag value ty base n T split/blocks tag ty value base n T split/' ZczStandalone
+mutate headtree-path-standalone-tags '/^(thm ZczStandalone$/,/^(/s/base n T split back tagLaw separate status walk/base n T split back separate status walk/' ZczStandalone
+mutate headtree-path-standalone-touched '/^(thm ZczStandalone$/,/^(/s/base n T split back tagLaw separate status walk/base n T split back tagLaw separate walk/' ZczStandalone
+mutate headtree-path-standalone-table '/^(thm ZczStandalone$/,/^(/s/base n T split/prim n T split/' ZczStandalone
+mutate headtree-path-standalone-stream '/^(thm ZczStandalone$/,/^(/s/blocks tag value ty n T/blocks tag ty value n T/' ZczStandalone
+mutate headtree-path-standalone-families '/^(thm ZczStandalone$/,/^(/s/primitive plain extra split/primitive extra plain split/' ZczStandalone
+mutate headtree-path-standalone-status '/^(thm ZczStandalone$/,/^(/s/separate status ready/separate ready/' ZczStandalone
+mutate headtree-path-standalone-evidence '/^(thm ZczStandalone$/,/^(/s/separate status ready/separate status walk/' ZczStandalone
+change_conclusion ZczStandalone '/^(check ZczStandalone$/,/^(/s/(McWordEq (word (idx v)) v)/(McWordEq (word (idx v)) McZero)/'
+change_conclusion ZczStandalone '/^(check ZczStandalone$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)/(McWordEq McZero ZcnEquivTag)/'
+change_conclusion ZczStandalone '/^(check ZczStandalone$/,/^(/s/(Not (McSyntax (ZcnAKey (word Pk16) a b McZero)))/(McSyntax (ZcnAKey (word Pk16) a b McZero))/'
+change_conclusion ZczStandalone '/^(check ZczStandalone$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZczStandalone '/^(check ZczStandalone$/,/^(/s/ZczWalk word idx raw flag/ZcyWalk word idx raw flag/'
+change_conclusion ZczStandalone '/^(check ZczStandalone$/,/^(/s/tag value ty base n T/tag value ty base (BiS n) T/'
+change_conclusion ZczStandalone '/^(check ZczStandalone$/,/^(/s/KtDeclaration tag value ty base T/KtDeclaration tag ty value base T/'
+change_conclusion ZczStandalone '/^(check ZczStandalone$/,/^(/s/MaResult h base T/MaResult h prim T/'
+mutate headtree-path-joint-walk '/^(thm ZczJoint$/,/^(/s/ZczWalkOk inj sep word idx raw flag init boundary/ZczWalkOk inj sep word idx raw flag init init/' ZczJoint
+mutate headtree-path-joint-tag '/^(thm ZczJoint$/,/^(/s/blocks (JgTag idx G)/blocks (JgTag idx F)/' ZczJoint
+mutate headtree-path-joint-values '/^(thm ZczJoint$/,/^(/s/blocks (JgTag idx G) (JgValues (d Y) G)/blocks (JgTag idx G) (JgValues (d Y) F)/' ZczJoint
+mutate headtree-path-joint-types '/^(thm ZczJoint$/,/^(/s/blocks (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G)/blocks (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) F)/' ZczJoint
+mutate headtree-path-joint-count '/^(thm ZczJoint$/,/^(/s/t T split back tagLaw/n T split back tagLaw/' ZczJoint
+mutate headtree-path-joint-separate '/^(thm ZczJoint$/,/^(/s/tagLaw separate status walk/tagLaw status walk/' ZczJoint
+mutate headtree-path-joint-strings '/^(thm ZczJoint$/,/^(/s/levels s len l r encode idx cap Y/levels s len r l encode idx cap Y/' ZczJoint
+mutate headtree-path-joint-graph '/^(thm ZczJoint$/,/^(/s/I i K j F n G t E T Q rank/I i K j G n F t E T Q rank/' ZczJoint
+mutate headtree-path-joint-layout '/^(thm ZczJoint$/,/^(/s/exact finite dec layout run/exact finite dec run/' ZczJoint
+mutate headtree-path-joint-status '/^(thm ZczJoint$/,/^(/s/tagLaw separate status accepted/tagLaw separate accepted/' ZczJoint
+mutate headtree-path-joint-evidence '/^(thm ZczJoint$/,/^(/s/tagLaw separate status accepted/tagLaw separate status walk/' ZczJoint
+change_conclusion ZczJoint '/^(check ZczJoint$/,/^(/s/(McDecode d Y)//'
+change_conclusion ZczJoint '/^(check ZczJoint$/,/^(/s/(JgLayout word idx I i j)/(JgLayout word idx I i n)/'
+change_conclusion ZczJoint '/^(check ZczJoint$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)/(McWordEq McZero ZcnEquivTag)/'
+change_conclusion ZczJoint '/^(check ZczJoint$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZczJoint '/^(check ZczJoint$/,/^(/s/ZczWalk word idx raw flag/ZcyWalk word idx raw flag/'
+change_conclusion ZczJoint '/^(check ZczJoint$/,/^(/s/(MaBase h prim rows blocks) t T/(MaBase h prim rows blocks) n T/'
+change_conclusion ZczJoint '/^(check ZczJoint$/,/^(/s/MaResult h (MaBase h prim rows blocks) T/MaResult h (MaBase h prim rows blocks) prim/'
+change_conclusion ZczJoint '/^(check ZczJoint$/,/^(/s/KtResult (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G)/KtResult (JgTag idx G) (JgTypes (d Y) G) (JgValues (d Y) G)/'
+change_conclusion ZczJoint '/^(check ZczJoint$/,/^(/s/(MaBase h prim rows blocks) t (PzGlobalMap/(MaBase h prim rows blocks) n (PzGlobalMap/'
+change_conclusion ZczJoint '/^(check ZczJoint$/,/^(/s/PjrClosed h (MaBase h prim rows blocks) E/PjrClosed h prim E/'
+change_conclusion ZczJoint '/^(check ZczJoint$/,/^(/s/(PjLocated s (BiS r) len/(PjLocated s r len/'
+# Read the dispatch constants, node fields and default assignment.
+alter_fall() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    ./reflect fall < altered.mkt > changed
+    replace_fragment archive-fall "fall-$1" "$3"
+}
+refuse_fall() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    if cmp -s altered.mkt "$src/../terms.mkt"; then echo "Ineffective edit $1" >&2; exit 1; fi
+    rc=0
+    ./reflect fall < altered.mkt > changed || rc=$?
+    test "$rc" = 1 && test ! -s changed || { echo "Expected reader refusal for fall-$1" >&2; exit 1; }
+    count=$((count+1))
+}
+alter_fall cst-4 '/^const CST:/s/= 3;/= 4;/' ZdaOpen
+alter_fall cst-6 '/^const CST:/s/= 3;/= 6;/' ZdaOpen
+alter_fall cst-7 '/^const CST:/s/= 3;/= 7;/' ZdaOpen
+alter_fall cst-8 '/^const CST:/s/= 3;/= 8;/' ZdaOpen
+alter_fall app-3 '/^const APP:/s/= 6;/= 3;/' ZdaOpen
+alter_fall app-4 '/^const APP:/s/= 6;/= 4;/' ZdaOpen
+alter_fall app-7 '/^const APP:/s/= 6;/= 7;/' ZdaOpen
+alter_fall app-8 '/^const APP:/s/= 6;/= 8;/' ZdaOpen
+alter_fall let-3 '/^const LET:/s/= 7;/= 3;/' ZdaOpen
+alter_fall let-4 '/^const LET:/s/= 7;/= 4;/' ZdaOpen
+alter_fall let-6 '/^const LET:/s/= 7;/= 6;/' ZdaOpen
+alter_fall let-8 '/^const LET:/s/= 7;/= 8;/' ZdaOpen
+alter_fall proj-3 '/^const PROJ:/s/= 8;/= 3;/' ZdaOpen
+alter_fall proj-4 '/^const PROJ:/s/= 8;/= 4;/' ZdaOpen
+alter_fall proj-6 '/^const PROJ:/s/= 8;/= 6;/' ZdaOpen
+alter_fall proj-7 '/^const PROJ:/s/= 8;/= 7;/' ZdaOpen
+alter_fall zero '/^fn head(/,/^}/s/let mut out = t;/let mut out = 0usize;/' ZdaOpen
+refuse_fall cst-bound '/^const CST:/s/= 3;/= 16;/'
+refuse_fall cst-missing '/^const CST:/d'
+refuse_fall cst-duplicate '/^const CST:/p'
+refuse_fall app-bound '/^const APP:/s/= 6;/= 16;/'
+refuse_fall app-missing '/^const APP:/d'
+refuse_fall app-duplicate '/^const APP:/p'
+refuse_fall let-bound '/^const LET:/s/= 7;/= 16;/'
+refuse_fall let-missing '/^const LET:/d'
+refuse_fall let-duplicate '/^const LET:/p'
+refuse_fall proj-bound '/^const PROJ:/s/= 8;/= 16;/'
+refuse_fall proj-missing '/^const PROJ:/d'
+refuse_fall proj-duplicate '/^const PROJ:/p'
+refuse_fall pi-bound '/^const PI:/s/= 4;/= 16;/'
+refuse_fall pi-missing '/^const PI:/d'
+refuse_fall pi-duplicate '/^const PI:/p'
+refuse_fall pi-code '/^const PI:/s/= 4;/= 3;/'
+refuse_fall pi-kind '/^const PI:/s/usize/u8/'
+refuse_fall node-tag '/^fn node(/,/^}/s/tag: w.data\[i\]/tag: w.data[i+1]/'
+refuse_fall node-key '/^fn node(/,/^}/s/y: w.data\[i+2\]/y: w.data[i+3]/'
+refuse_fall node-callee '/^fn head(/,/^}/s/let u = node(/let u = other(/'
+refuse_fall node-row '/^fn head(/,/^}/s/let u = node(&w,t);/let u = node(\&w,depth);/'
+refuse_fall projection '/^fn head(/,/^}/s/u.tag == PROJ/u.tag != PROJ/'
+refuse_fall initial '/^fn head(/,/^}/s/let mut out = t;/let mut out = depth;/'
+refuse_fall store '/^fn head(/,/^}/s/w.data\[t+6\] = out;/w.data[t+5] = out;/'
+refuse_fall return '/^fn head(/,/^}/s/^    Some(out)$/    Some(depth)/'
+mutate dispatch-path-skip-tag '/^(thm ZdaSkip$/,/^(/s/let miss (fn i BiI (Not (McWordEq tag (word i))))/let miss (fn i BiI (Not (McWordEq tag (word Pk4))))/' ZdaSkip
+mutate dispatch-path-skip-pi '/^(thm ZdaSkip$/,/^(/s/pi (McWordEq tag (word Pk4))/pi (McWordEq tag (word Pk8))/' ZdaSkip
+mutate dispatch-path-skip-inject '/^(thm ZdaSkip$/,/^(/s/JwInject word idx Pk4 i four fit/JwInject word idx i Pk4 fit four/' ZdaSkip
+mutate dispatch-path-skip-alias '/^(thm ZdaSkip$/,/^(/s/pi (fn k MsWord (McWordEq k (word i))) eq/pi (fn k MsWord (McWordEq (word i) k)) eq/' ZdaSkip
+mutate dispatch-path-skip-let '/^(thm ZdaSkip$/,/^(/s/skip Pk7 seven/skip Pk7 six/' ZdaSkip
+mutate dispatch-path-skip-let-bound '/^(thm ZdaSkip$/,/^(/s/Pk4 Pk7 n7 lt7/Pk4 Pk7 n7 lt6/' ZdaSkip
+mutate dispatch-path-skip-cst '/^(thm ZdaSkip$/,/^(/s/skip Pk3 three/skip Pk3 four/' ZdaSkip
+mutate dispatch-path-skip-cst-order '/^(thm ZdaSkip$/,/^(/s/BiSym Pk4 Pk3 eq/BiSym Pk3 Pk4 eq/' ZdaSkip
+mutate dispatch-path-skip-app '/^(thm ZdaSkip$/,/^(/s/skip Pk6 six/skip Pk6 eight/' ZdaSkip
+mutate dispatch-path-skip-app-bound '/^(thm ZdaSkip$/,/^(/s/Pk4 Pk6 n6 lt6/Pk4 Pk6 n6 lt8/' ZdaSkip
+mutate dispatch-path-skip-proj '/^(thm ZdaSkip$/,/^(/s/skip Pk8 eight/skip Pk8 seven/' ZdaSkip
+mutate dispatch-path-skip-proj-bound '/^(thm ZdaSkip$/,/^(/s/Pk4 Pk8 n8 lt8/Pk4 Pk8 n7 lt8/' ZdaSkip
+change_conclusion ZdaSkip '/^(check ZdaSkip$/,/^(/s/(McWordEq tag (word Pk4))/(McWordEq tag (word Pk8))/'
+change_conclusion ZdaSkip '/^(check ZdaSkip$/,/^(/s/(JwFits word idx Pk3)//'
+change_conclusion ZdaSkip '/^(check ZdaSkip$/,/^(/s/(JwFits word idx Pk4)//'
+change_conclusion ZdaSkip '/^(check ZdaSkip$/,/^(/s/(JwFits word idx Pk6)//'
+change_conclusion ZdaSkip '/^(check ZdaSkip$/,/^(/s/(JwFits word idx Pk7)//'
+change_conclusion ZdaSkip '/^(check ZdaSkip$/,/^(/s/(JwFits word idx Pk8)//'
+change_conclusion ZdaSkip '/^(check ZdaSkip$/,/^(/s/(Not (McWordEq tag (word Pk7)))/(Not (McWordEq tag (word Pk4)))/'
+change_conclusion ZdaSkip '/^(check ZdaSkip$/,/^(/s/(Not (McWordEq tag (word Pk3)))/(Not (McWordEq tag (word Pk4)))/'
+change_conclusion ZdaSkip '/^(check ZdaSkip$/,/^(/s/(Not (McWordEq tag (word Pk6)))/(Not (McWordEq tag (word Pk4)))/'
+change_conclusion ZdaSkip '/^(check ZdaSkip$/,/^(/s/(Not (McWordEq tag (word Pk8)))/(Not (McWordEq tag (word Pk4)))/'
+mutate dispatch-path-open-handle '/^(thm ZdaOpen$/,/^(/s/pick j t y) run/pick y t j) run/' ZdaOpen
+mutate dispatch-path-open-slot '/^(thm ZdaOpen$/,/^(/s/(FsSix (idx j))/(BiS (FsSix (idx j)))/' ZdaOpen
+mutate dispatch-path-open-answer '/^(thm ZdaOpen$/,/^(/s/(McWordEq j y)/(McWordEq y j)/' ZdaOpen
+mutate dispatch-path-open-row '/^(thm ZdaOpen$/,/^(/s/k (F (idx j))/k (F (idx y))/' ZdaOpen
+change_conclusion ZdaOpen '/^(check ZdaOpen$/,/^(/s/(word Pk7)/(word Pk4)/'
+change_conclusion ZdaOpen '/^(check ZdaOpen$/,/^(/s/(word Pk3)/(word Pk6)/'
+change_conclusion ZdaOpen '/^(check ZdaOpen$/,/^(/s/(word Pk6)/(word Pk8)/'
+change_conclusion ZdaOpen '/^(check ZdaOpen$/,/^(/s/(word Pk8)/(word Pk3)/'
+change_conclusion ZdaOpen '/^(check ZdaOpen$/,/^(/s/(CxPut pick heap (ptr (FsSix (idx j))) j)/(CxPut pick heap (ptr (FsSix (idx j))) y)/'
+change_conclusion ZdaOpen '/^(check ZdaOpen$/,/^(/s/(McWordEq j y)/(McWordEq y j)/'
+change_conclusion ZdaOpen '/^(check ZdaOpen$/,/^(/s/(McWordEq (F (FsSix (idx j))) McZero)/(McWordEq (F (FsSix (idx y))) McZero)/'
+change_conclusion ZdaOpen '/^(check ZdaOpen$/,/^(/s/(ZcrRep raw flag word at N G t)/(ZcrRep raw flag word at N F t)/'
+mutate dispatch-path-choose-code '/^(thm ZdaChoose$/,/^(/s/pi three four six seven eight/pi four three six seven eight/' ZdaChoose
+mutate dispatch-path-choose-app '/^(thm ZdaChoose$/,/^(/s/pi three four six seven eight/pi three four seven six eight/' ZdaChoose
+mutate dispatch-path-choose-project '/^(thm ZdaChoose$/,/^(/s/pi three four six seven eight/pi three four six seven six/' ZdaChoose
+mutate dispatch-path-choose-row '/^(thm ZdaChoose$/,/^(/s/ZdaSkip inj sep word idx k/ZdaSkip inj sep word idx j/' ZdaChoose
+mutate dispatch-path-choose-init '/^(thm ZdaChoose$/,/^(/s/pick j j t j/pick j McZero t j/' ZdaChoose
+mutate dispatch-path-choose-write '/^(thm ZdaChoose$/,/^(/s/(RwId j)/(RwId McZero)/' ZdaChoose
+mutate dispatch-path-choose-heap '/^(thm ZdaChoose$/,/^(/s/at N G t) (McWordEq j j)/at N F t) (McWordEq j j)/' ZdaChoose
+change_conclusion ZdaChoose '/^(check ZdaChoose$/,/^(/s/(McWordEq k (word Pk4))/(McWordEq k (word Pk8))/'
+change_conclusion ZdaChoose '/^(check ZdaChoose$/,/^(/s/(ZcrRep raw flag word at N G t)/(ZcrRep raw flag word at N F t)/'
+change_conclusion ZdaChoose '/^(check ZdaChoose$/,/^(/s/pick j t j/pick j t McZero/'
+change_conclusion ZdaChoose '/^(check ZdaChoose$/,/^(/s/(F (FsSix (idx j))) McZero/(F (FsSix (idx j))) j/'
+change_conclusion ZdaChoose '/^(check ZdaChoose$/,/^(/s/(CxPut pick heap (ptr (FsSix (idx j))) j)/(CxPut pick heap (ptr (FsSix (idx j))) McZero)/'
+mutate dispatch-path-vacant-let '/^(thm ZdaVacant$/,/^(/s/(word Pk7)/(word Pk6)/' ZdaVacant
+mutate dispatch-path-vacant-cst '/^(thm ZdaVacant$/,/^(/s/(word Pk3)/(word Pk7)/' ZdaVacant
+mutate dispatch-path-vacant-app '/^(thm ZdaVacant$/,/^(/s/(word Pk6)/(word Pk3)/' ZdaVacant
+mutate dispatch-path-vacant-proj '/^(thm ZdaVacant$/,/^(/s/(word Pk8)/(word Pk4)/' ZdaVacant
+mutate dispatch-path-vacant-output '/^(thm ZdaVacant$/,/^(/s/pick j t y path/pick j t j path/' ZdaVacant
+mutate dispatch-path-vacant-handle '/^(thm ZdaVacant$/,/^(/s/pick j t y path/pick y t y path/' ZdaVacant
+change_conclusion ZdaVacant '/^(check ZdaVacant$/,/^(/s/(FsSix (idx j))/(FsSix (idx y))/'
+change_conclusion ZdaVacant '/^(check ZdaVacant$/,/^(/s/(F (FsSix (idx j))) McZero/(F (FsSix (idx j))) y/'
+change_conclusion ZdaVacant '/^(check ZdaVacant$/,/^(/s/(BiS (BiS (BiS (BiS (idx j)))))/(BiS (BiS (BiS (idx j))))/'
+mutate dispatch-path-once-initial '/^(thm ZdaOnce$/,/^(/s/ptr heap pick j t y path/ptr next pick j t y path/' ZdaOnce
+mutate dispatch-path-once-retry '/^(thm ZdaOnce$/,/^(/s/ptr next pick j u z retry/ptr heap pick j u z retry/' ZdaOnce
+mutate dispatch-path-once-state '/^(thm ZdaOnce$/,/^(/s/ptr next pick j u z retry/ptr next pick j t z retry/' ZdaOnce
+mutate dispatch-path-once-result '/^(thm ZdaOnce$/,/^(/s/ptr next pick j u z retry/ptr next pick j u y retry/' ZdaOnce
+mutate dispatch-path-once-row '/^(thm ZdaOnce$/,/^(/s/at N n j ptr heap pick/at N N j ptr heap pick/' ZdaOnce
+mutate dispatch-path-once-before '/^(thm ZdaOnce$/,/^(/s/at N n j ptr heap pick/at N n j ptr next pick/' ZdaOnce
+mutate dispatch-path-once-slot '/^(thm ZdaOnce$/,/^(/s/(McWordEq (G pos) McZero)/(McWordEq (G pos) j)/' ZdaOnce
+mutate dispatch-path-once-guard '/^(thm ZdaOnce$/,/^(/s/(right guard empty miss)/(left guard empty miss)/' ZdaOnce
+mutate dispatch-path-once-conflict '/^(thm ZdaOnce$/,/^(/s/(And (Not empty) data) hit/(And (Not empty) data) miss/' ZdaOnce
+change_conclusion ZdaOnce '/^(check ZdaOnce$/,/^(/s/ptr next pick j u z/ptr heap pick j u z/'
+change_conclusion ZdaOnce '/^(check ZdaOnce$/,/^(/s/ptr next pick j u z/ptr next pick y u z/'
+change_conclusion ZdaOnce '/^(check ZdaOnce$/,/^(/s/(Not (McWordEq j McZero))/(McWordEq j McZero)/'
+change_conclusion ZdaOnce '/^(check ZdaOnce$/,/^(/s/(CxPut pick heap (ptr pos) j)/(CxPut pick heap (ptr pos) y)/'
+change_conclusion ZdaOnce '/^(check ZdaOnce$/,/^(/s/(FsSix (idx j))/(FsSix (idx y))/'
+change_conclusion ZdaOnce '/^(check ZdaOnce$/,/^(/s/(BiLt n N)/(BiLt N n)/'
+mutate dispatch-path-repeat-fall '/^(thm ZdaRepeat$/,/^(/s/pick j t y path/pick j r y path/' ZdaRepeat
+mutate dispatch-path-repeat-origin '/^(thm ZdaRepeat$/,/^(/s/flag o r t j at/flag o t t j at/' ZdaRepeat
+mutate dispatch-path-repeat-row '/^(thm ZdaRepeat$/,/^(/s/flag o r t j at/flag o r t y at/' ZdaRepeat
+mutate dispatch-path-repeat-slot '/^(thm ZdaRepeat$/,/^(/s/ptr heap pick j t y path/ptr heap pick y t y path/' ZdaRepeat
+mutate dispatch-path-repeat-view '/^(thm ZdaRepeat$/,/^(/s/rep syntax/post syntax/' ZdaRepeat
+mutate dispatch-path-repeat-codes '/^(thm ZdaRepeat$/,/^(/s/vacant pi four sixteen/vacant pi sixteen four/' ZdaRepeat
+mutate dispatch-path-repeat-heap '/^(thm ZdaRepeat$/,/^(/s/decode post nz/decode rep nz/' ZdaRepeat
+mutate dispatch-path-repeat-vacancy '/^(thm ZdaRepeat$/,/^(/s/(left (ZcyVacant idx F j)/(left (ZcyVacant idx G j)/' ZdaRepeat
+mutate dispatch-path-repeat-post '/^(thm ZdaRepeat$/,/^(/s/at N G t) (McWordEq j y) done/at N F t) (McWordEq j y) done/' ZdaRepeat
+mutate dispatch-path-repeat-cache '/^(thm ZdaRepeat$/,/^(/s/(ZcyCache idx G j z)/(ZcyCache idx G j j)/' ZdaRepeat
+mutate dispatch-path-repeat-prefix '/^(thm ZdaRepeat$/,/^(/s/tag separate codes initial empty before/tag separate codes initial empty vacant/' ZdaRepeat
+mutate dispatch-path-repeat-answer '/^(thm ZdaRepeat$/,/^(/s/value (value both calls)/value calls/' ZdaRepeat
+change_conclusion ZdaRepeat '/^(check ZdaRepeat$/,/^(/s/(McWordEq j y)/(McWordEq y j)/'
+change_conclusion ZdaRepeat '/^(check ZdaRepeat$/,/^(/s/(McWordEq (G pos) y)/(McWordEq (F pos) y)/'
+change_conclusion ZdaRepeat '/^(check ZdaRepeat$/,/^(/s/(McWordEq (G pos) y)/(McWordEq (G pos) McZero)/'
+change_conclusion ZdaRepeat '/^(check ZdaRepeat$/,/^(/s/(MmHead D g read j t y t)/(MmHead D g read j t y r)/'
+change_conclusion ZdaRepeat '/^(check ZdaRepeat$/,/^(/s/(MmHead D g read j r y t)/(MmHead D g read j r y r)/'
+change_conclusion ZdaRepeat '/^(check ZdaRepeat$/,/^(/s/(ZctSpan D g read word idx raw flag r t)/(ZctSpan D g read word idx raw flag t r)/'
+change_conclusion ZdaRepeat '/^(check ZdaRepeat$/,/^(/s/(F (idx j)) (word Pk4)/(F (idx j)) (word Pk8)/'
+change_conclusion ZdaRepeat '/^(check ZdaRepeat$/,/^(/s/ptr heap pick j t y/ptr next pick j t y/'
+mutate dispatch-path-sound-entry '/^(thm ZdaSound$/,/^(/s/flag o r t j y at/flag o t t j y at/' ZdaSound
+mutate dispatch-path-sound-answer '/^(thm ZdaSound$/,/^(/s/flag o r t j y at/flag o r t j j at/' ZdaSound
+mutate dispatch-path-sound-index '/^(thm ZdaSound$/,/^(/s/j y at N n ptr heap pick/j y at N N ptr heap pick/' ZdaSound
+mutate dispatch-path-sound-product '/^(thm ZdaSound$/,/^(/s/pi four sixteen size/pi sixteen four size/' ZdaSound
+mutate dispatch-path-sound-security '/^(thm ZdaSound$/,/^(/s/decode nz path/decode path nz/' ZdaSound
+mutate dispatch-path-sound-hit '/^(thm ZdaSound$/,/^(/s/ZcyCache idx G j y/ZcyCache idx F j y/' ZdaSound
+mutate dispatch-path-sound-first '/^(thm ZdaSound$/,/^(/s/(left first later/(right first later/' ZdaSound
+mutate dispatch-path-sound-head '/^(thm ZdaSound$/,/^(/s/MmReduced D g read r t j y/MmReduced D g read t r j y/' ZdaSound
+mutate dispatch-path-sound-prefix '/^(thm ZdaSound$/,/^(/s/ZcuInitial inj sep D g read word idx raw flag o r/ZcuInitial inj sep D g read word idx raw flag o t/' ZdaSound
+mutate dispatch-path-sound-initial '/^(thm ZdaSound$/,/^(/s/initial empty before)/initial empty path)/' ZdaSound
+mutate dispatch-path-sound-term '/^(thm ZdaSound$/,/^(/s/KxReduced D g (read r j) (read t y)/KxReduced D g (read t y) (read r j)/' ZdaSound
+mutate dispatch-path-sound-context '/^(thm ZdaSound$/,/^(/s/MrInvariant th inj sep keys h D rank/MrInvariant th inj sep keys h D valid/' ZdaSound
+change_conclusion ZdaSound '/^(check ZdaSound$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/'
+change_conclusion ZdaSound '/^(check ZdaSound$/,/^(/s/(VEq (KDen h (read r j) env) (KDen h (read t y) env))/(VEq (KDen h (read t y) env) (KDen h (read r j) env))/'
+change_conclusion ZdaSound '/^(check ZdaSound$/,/^(/s/(read t y)/(read r y)/'
+change_conclusion ZdaSound '/^(check ZdaSound$/,/^(/s/(read r j)/(read t j)/'
+change_conclusion ZdaSound '/^(check ZdaSound$/,/^(/s/(McDecode read t)/(McDecode read r)/'
+change_conclusion ZdaSound '/^(check ZdaSound$/,/^(/s/ptr heap pick j t y/ptr next pick j t y/'
+change_conclusion ZdaSound '/^(check ZdaSound$/,/^(/s/(MrValid h T)/(KHierarchy h)/'
+change_conclusion ZdaSound '/^(check ZdaSound$/,/^(/s/(McSyntax (McRow r j))/(McSyntax (McRow t j))/'
+mutate evaluate-path-probe-head '/^(thm ZdbEffects$/,/^(/s/o s t j w initial/o s t w j initial/' ZdbEffects
+mutate evaluate-path-probe-prefix '/^(thm ZdbEffects$/,/^(/s/initial empty prefix call/initial empty before call/' ZdbEffects
+mutate evaluate-path-probe-one '/^(thm ZdbEffects$/,/^(/s/effects r p x a before one/effects r p a x before one/' ZdbEffects
+mutate evaluate-path-probe-first '/^(thm ZdbEffects$/,/^(/s/effects r u x a before first/effects r u y b before first/' ZdbEffects
+mutate evaluate-path-probe-intermediate '/^(thm ZdbEffects$/,/^(/s/o r u before ru/o r p before ru/' ZdbEffects
+mutate evaluate-path-probe-join '/^(thm ZdbEffects$/,/^(/s/o r u before ru/o r u ru before/' ZdbEffects
+mutate evaluate-path-probe-second '/^(thm ZdbEffects$/,/^(/s/effects u p y b ou second/effects u p x a ou second/' ZdbEffects
+mutate evaluate-path-probe-stale '/^(thm ZdbEffects$/,/^(/s/effects u p y b ou second/effects u p y b before second/' ZdbEffects
+mutate evaluate-path-probe-skip '/^(thm ZdbEffects$/,/^(/s/effects u p y b ou second/effects r p y b before second/' ZdbEffects
+mutate evaluate-path-probe-reverse '/^(thm ZdbEffects$/,/^(/s/flag r u p ru up/flag r u p up ru/' ZdbEffects
+mutate evaluate-path-probe-origin '/^(thm ZdbEffects$/,/^(/s/flag r u p ru up/flag o u p ou up/' ZdbEffects
+change_conclusion ZdbEffects '/^(check ZdbEffects$/,/^(/s/(R r p x a)/(R r r x a)/'
+change_conclusion ZdbEffects '/^(check ZdbEffects$/,/^(/s/(R r u x a)/(R r p x a)/'
+change_conclusion ZdbEffects '/^(check ZdbEffects$/,/^(/s/(R u p y b)/(R r p y b)/'
+change_conclusion ZdbEffects '/^(check ZdbEffects$/,/^(/s/(ZctSpan D g read word idx raw flag r p)/(ZctSpan D g read word idx raw flag p r)/'
+mutate evaluate-model-probe-one '/^(def ZdbProbe /,/^(/s/(R r p x a)/(R p r x a)/' ZdbEffects
+mutate evaluate-model-probe-first '/^(def ZdbProbe /,/^(/s/(R r u x a)/(R r p x a)/' ZdbEffects
+mutate evaluate-model-probe-second '/^(def ZdbProbe /,/^(/s/(R u p y b)/(R r p y b)/' ZdbEffects
+mutate evaluate-model-probe-same '/^(def ZdbProbe /,/^(/s/(R u p y b)/(R u u y b)/' ZdbEffects
+mutate evaluate-model-probe-swapped '/^(def ZdbProbe /,/^(/s/(R r u x a) (R u p y b)/(R u p y b) (R r u x a)/' ZdbEffects
+mutate evaluate-path-extend-start '/^(thm ZdbExtend$/,/^(/s/prefix (ZctSpan D g read word idx raw flag r p)/prefix (ZctSpan D g read word idx raw flag p r)/' ZdbExtend
+mutate evaluate-path-extend-miss '/^(thm ZdbExtend$/,/^(/s/miss (ZcyMiss D g read word idx raw flag p t j y)/miss (ZcyMiss D g read word idx raw flag p t y j)/' ZdbExtend
+mutate evaluate-path-extend-interval '/^(thm ZdbExtend$/,/^(/s/interval (ZctSpan D g read word idx raw flag p s)/interval (ZctSpan D g read word idx raw flag p t)/' ZdbExtend
+mutate evaluate-path-extend-join '/^(thm ZdbExtend$/,/^(/s/r p s prefix interval/r p s interval prefix/' ZdbExtend
+mutate evaluate-path-extend-boundary '/^(thm ZdbExtend$/,/^(/s/r p s prefix interval/r t s prefix interval/' ZdbExtend
+mutate evaluate-path-extend-skip '/^(thm ZdbExtend$/,/^(/s/(ZcvJoin D g read word idx raw flag r p s prefix interval)/interval/' ZdbExtend
+mutate evaluate-path-extend-transfer '/^(thm ZdbExtend$/,/^(/s/give s w (ZcvJoin/give p w (ZcvJoin/' ZdbExtend
+mutate evaluate-path-extend-answer '/^(thm ZdbExtend$/,/^(/s/give s w (ZcvJoin/give s y (ZcvJoin/' ZdbExtend
+mutate evaluate-path-extend-live '/^(thm ZdbExtend$/,/^(/s/(McLive s w)/(McLive p w)/' ZdbExtend
+mutate evaluate-path-extend-branch '/^(thm ZdbExtend$/,/^(/s/ZcyBranch D g read s j w/ZcyBranch D g read r j w/' ZdbExtend
+mutate evaluate-path-extend-bypass '/^(thm ZdbExtend$/,/^(/s/MsReturn s t/MsReturn p t/' ZdbExtend
+mutate evaluate-path-extend-source '/^(thm ZdbExtend$/,/^(/s/FvAddr word at n/FvAddr word at N/' ZdbExtend
+mutate evaluate-path-extend-heap '/^(thm ZdbExtend$/,/^(/s/ZcrRep raw flag word at N F s/ZcrRep raw flag word at N F p/' ZdbExtend
+mutate evaluate-path-extend-tag '/^(thm ZdbExtend$/,/^(/s/(m s j Rw0)/(m p j Rw0)/' ZdbExtend
+mutate evaluate-path-extend-decode '/^(thm ZdbExtend$/,/^(/s/(McDecode read t)/(McDecode read s)/' ZdbExtend
+mutate evaluate-path-extend-ordinary '/^(thm ZdbExtend$/,/^(/s/ZcyExit raw flag word idx at N ptr heap pick j w t y/ZcyExit raw flag word idx at N ptr heap pick j w s y/' ZdbExtend
+mutate evaluate-path-extend-fast '/^(thm ZdbExtend$/,/^(/s/ZcyFast raw flag word idx at N ptr heap pick j w t y/ZcyFast raw flag word idx at N ptr heap pick j y t w/' ZdbExtend
+change_conclusion ZdbExtend '/^(check ZdbExtend$/,/^(/s/flag r p/flag p r/'
+change_conclusion ZdbExtend '/^(check ZdbExtend$/,/^(/s/(ZctSpan D g read word idx raw flag r p)//'
+change_conclusion ZdbExtend '/^(check ZdbExtend$/,/^(/s/flag p t j y/flag r t j y/'
+change_conclusion ZdbExtend '/^(check ZdbExtend$/,/^(/s/flag p t j y/flag p t y j/'
+change_conclusion ZdbExtend '/^(check ZdbExtend$/,/^(/s/flag r t j y/flag p t j y/'
+change_conclusion ZdbExtend '/^(check ZdbExtend$/,/^(/s/flag r t j y/flag r p j y/'
+change_conclusion ZdbExtend '/^(check ZdbExtend$/,/^(/s/flag r t j y/flag r t y j/'
+mutate evaluate-path-commit-entry '/^(thm ZdbCommit$/,/^(/s/give s w arms live/give p w arms live/' ZdbCommit
+mutate evaluate-path-commit-result '/^(thm ZdbCommit$/,/^(/s/give s w arms live/give s y arms live/' ZdbCommit
+mutate evaluate-path-commit-target '/^(thm ZdbCommit$/,/^(/s/(write s w P)/(write s j P)/' ZdbCommit
+mutate evaluate-path-commit-store '/^(thm ZdbCommit$/,/^(/s/store at N n ptr heap pick/bypass at N n ptr heap pick/' ZdbCommit
+mutate evaluate-path-commit-row '/^(thm ZdbCommit$/,/^(/s/store at N n ptr heap pick/store at N N ptr heap pick/' ZdbCommit
+mutate evaluate-path-commit-order '/^(thm ZdbCommit$/,/^(/s/stride size range lt eq/stride size range eq lt/' ZdbCommit
+mutate evaluate-path-commit-fields '/^(thm ZdbCommit$/,/^(/s/base mux rep distinct decode/base mux distinct rep decode/' ZdbCommit
+mutate evaluate-path-commit-state '/^(thm ZdbCommit$/,/^(/s/(ZcrRep raw flag word at2 N2 (FbAt ptr2 heap2) u)/(ZcrRep raw flag word at2 N2 (FbAt ptr2 heap2) t)/' ZdbCommit
+mutate evaluate-path-commit-fast '/^(thm ZdbCommit$/,/^(/s/inl (ZcyExit raw flag word idx/inr (ZcyExit raw flag word idx/' ZdbCommit
+mutate evaluate-path-commit-handle '/^(thm ZdbCommit$/,/^(/s/inl (ZcyExit raw flag word idx at N ptr heap pick j w t y)/inl (ZcyExit raw flag word idx at N ptr heap pick j j t y)/' ZdbCommit
+change_conclusion ZdbCommit '/^(check ZdbCommit$/,/^(/s/(ZczArms D g read word idx raw flag R p s j w)/(ZczArms D g read word idx raw flag R p t j w)/'
+change_conclusion ZdbCommit '/^(check ZdbCommit$/,/^(/s/(McLive s w)//'
+change_conclusion ZdbCommit '/^(check ZdbCommit$/,/^(/s/(JwRange word idx (at N BiZ))//'
+change_conclusion ZdbCommit '/^(check ZdbCommit$/,/^(/s/(McWordEq (FvAddr word at n) j)/(McWordEq (FvAddr word at n) w)/'
+change_conclusion ZdbCommit '/^(check ZdbCommit$/,/^(/s/(ZcrRep raw flag word at N F s)/(ZcrRep raw flag word at N F t)/'
+change_conclusion ZdbCommit '/^(check ZdbCommit$/,/^(/s/(Not (McWordEq (m s j Rw0) (word Pk16)))//'
+change_conclusion ZdbCommit '/^(check ZdbCommit$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdbCommit '/^(check ZdbCommit$/,/^(/s/(ZcyExit raw flag word idx at N ptr heap pick j w t y)/(ZcyExit raw flag word idx at N ptr heap pick w j t y)/'
+change_conclusion ZdbCommit '/^(check ZdbCommit$/,/^(/s/(ZczMiss D g read word idx raw flag R p t j y)/(ZczMiss D g read word idx raw flag R p t j w)/'
+mutate evaluate-path-tree-source '/^(thm ZdbLift$/,/^(/s/tree (ZczTree D g read word idx raw flag r t j y)/tree (ZczTree D g read word idx raw flag r t y j)/' ZdbLift
+mutate evaluate-path-tree-node '/^(thm ZdbLift$/,/^(/s/flag R a b x z/flag R b a x z/' ZdbLift
+mutate evaluate-path-tree-claim '/^(thm ZdbLift$/,/^(/s/(R a b x z)/(R a b z x)/' ZdbLift
+mutate evaluate-path-tree-base '/^(thm ZdbLift$/,/^(/s/tree R basic/tree R after/' ZdbLift
+change_conclusion ZdbLift '/^(check ZdbLift$/,/^(/s/(R r t j y)/(R t r j y)/'
+change_conclusion ZdbLift '/^(check ZdbLift$/,/^(/s/(ZdbProbe R r p)/(ZdbProbe R p r)/'
+change_conclusion ZdbLift '/^(check ZdbLift$/,/^(/s/(ZcyVacant idx F j)/(ZcyVacant idx F y)/'
+change_conclusion ZdbLift '/^(check ZdbLift$/,/^(/s/flag R p t j y/flag R r t j y/'
+change_conclusion ZdbLift '/^(check ZdbLift$/,/^(/s/at N F r/at N F p/'
+mutate evaluate-model-tree-node '/^(def ZdbTree /,/^(/s/flag R a b x z/flag R b a x z/' ZdbLift
+mutate evaluate-model-tree-direction '/^(def ZdbTree /,/^(/s/(R a b x z)/(R a b z x)/' ZdbLift
+mutate evaluate-model-tree-entry '/^(def ZdbTree /,/^(/s/(R r t j y)/(R t t j y)/' ZdbLift
+mutate evaluate-model-tree-handle '/^(def ZdbTree /,/^(/s/(R r t j y)/(R r t y j)/' ZdbLift
+mutate evaluate-model-tree-kind '/^(def ZdbTree /,/^(/s/(ZdbAfter D g read word idx raw flag R)/Prop/' ZdbTree
+mutate evaluate-model-tree-condition '/^(def ZdbTree /,/^(/s/(ZdbAfter D g read word idx raw flag R)/(ZdbAfter D g read word idx raw flag (ZczTree D g read word idx raw flag))/' ZdbLift
+mutate evaluate-path-roll-root '/^(thm ZdbRoll$/,/^(/s/basic r t j y/basic t r j y/' ZdbRoll
+mutate evaluate-path-roll-answer '/^(thm ZdbRoll$/,/^(/s/basic r t j y/basic r t y j/' ZdbRoll
+mutate evaluate-path-roll-layer '/^(thm ZdbRoll$/,/^(/s/flag tree R r t j y/flag R tree r t j y/' ZdbRoll
+mutate evaluate-path-roll-child '/^(thm ZdbRoll$/,/^(/s/child (tree a b x z)/child (tree b a x z)/' ZdbRoll
+mutate evaluate-path-roll-step '/^(thm ZdbRoll$/,/^(/s/child R basic after/child R after basic/' ZdbRoll
+mutate evaluate-path-roll-resume '/^(thm ZdbRoll$/,/^(/s/child R basic after/child tree basic after/' ZdbRoll
+change_conclusion ZdbRoll '/^(check ZdbRoll$/,/^(/s/flag r t j y/flag r t y j/'
+change_conclusion ZdbRoll '/^(check ZdbRoll$/,/^(/s/flag r t j y/flag t r j y/'
+change_conclusion ZdbRoll '/^(check ZdbRoll$/,/^(/s/flag) r t j y/flag) r r j y/'
+mutate evaluate-path-relay-one '/^(thm ZdbRelay$/,/^(/s/convert r p x a first/convert r p a x first/' ZdbRelay
+mutate evaluate-path-relay-first '/^(thm ZdbRelay$/,/^(/s/convert r u x a first/convert r p x a first/' ZdbRelay
+mutate evaluate-path-relay-second '/^(thm ZdbRelay$/,/^(/s/convert u p y b second/convert r p y b second/' ZdbRelay
+mutate evaluate-path-relay-start '/^(thm ZdbRelay$/,/^(/s/convert r p x a first/convert p p x a first/' ZdbRelay
+mutate evaluate-path-relay-sibling '/^(thm ZdbRelay$/,/^(/s/two u x a y b/two u y b x a/' ZdbRelay
+mutate evaluate-path-relay-result '/^(thm ZdbRelay$/,/^(/s/convert u p y b second/convert u p b y second/' ZdbRelay
+mutate evaluate-path-relay-operand '/^(thm ZdbRelay$/,/^(/s/convert r u x a first/convert r u x a second/' ZdbRelay
+change_conclusion ZdbRelay '/^(check ZdbRelay$/,/^(/s/(ZdbProbe S r p)/(ZdbProbe S p r)/'
+change_conclusion ZdbRelay '/^(check ZdbRelay$/,/^(/s/(ZdbProbe R r p)/(ZdbProbe R p p)/'
+change_conclusion ZdbRelay '/^(check ZdbRelay$/,/^(/s/(S a b x z)/(S b a x z)/'
+mutate evaluate-path-resume-start '/^(thm ZdbResume$/,/^(/s/after r p t j y/after p r t j y/' ZdbResume
+mutate evaluate-path-resume-miss '/^(thm ZdbResume$/,/^(/s/after r p t j y/after r t t j y/' ZdbResume
+mutate evaluate-path-resume-bound '/^(thm ZdbResume$/,/^(/s/at N n ptr heap stride/at n n ptr heap stride/' ZdbResume
+mutate evaluate-path-resume-row '/^(thm ZdbResume$/,/^(/s/at N n ptr heap stride/at N N ptr heap stride/' ZdbResume
+mutate evaluate-path-resume-probe '/^(thm ZdbResume$/,/^(/s/tree R r p convert probe/tree R r t convert probe/' ZdbResume
+mutate evaluate-path-resume-rest '/^(thm ZdbResume$/,/^(/s/tree R p t j y convert rest/tree R r t j y convert rest/' ZdbResume
+mutate evaluate-path-resume-after '/^(thm ZdbResume$/,/^(/s/child R basic after/child R basic basic/' ZdbResume
+mutate evaluate-path-resume-order '/^(thm ZdbResume$/,/^(/s/tree R p t j y convert rest/R tree p t j y convert rest/' ZdbResume
+change_conclusion ZdbResume '/^(check ZdbResume$/,/^(/s/(ZdbProbe R r p)/(ZdbProbe R p r)/'
+change_conclusion ZdbResume '/^(check ZdbResume$/,/^(/s/flag R p t j y/flag R r t j y/'
+change_conclusion ZdbResume '/^(check ZdbResume$/,/^(/s/(ZcyVacant idx F j)/(ZcyVacant idx F y)/'
+change_conclusion ZdbResume '/^(check ZdbResume$/,/^(/s/(McSyntax (McRow r j))/(McSyntax (McRow p j))/'
+change_conclusion ZdbResume '/^(check ZdbResume$/,/^(/s/(R r t j y)/(R p t j y)/'
+mutate evaluate-model-resume-order '/^(def ZdbAfter /,/^(/s/(ZdbProbe R r p)/(ZdbProbe R p r)/' ZdbResume
+mutate evaluate-model-resume-start '/^(def ZdbAfter /,/^(/s/flag R p t j y/flag R r t j y/' ZdbResume
+mutate evaluate-model-store-answer '/^(def ZdbAfter /,/^(/s/(R r t j y)/(R r t y j)/' ZdbStore
+mutate evaluate-model-resume-guard '/^(def ZdbAfter /,/^(/s/(ZcyVacant idx F j)/(ZcyVacant idx F y)/' ZdbResume
+mutate evaluate-model-resume-image '/^(def ZdbAfter /,/^(/s/at N F r/at N F p/' ZdbResume
+mutate evaluate-model-resume-syntax '/^(def ZdbAfter /,/^(/s/McRow r j/McRow t j/' ZdbResume
+mutate evaluate-model-resume-index '/^(def ZdbAfter /,/^(/s/word at n/word at N/' ZdbResume
+mutate evaluate-path-store-entry '/^(thm ZdbStore$/,/^(/s/flag r p t j y at/flag p p t j y at/' ZdbStore
+mutate evaluate-path-store-resume '/^(thm ZdbStore$/,/^(/s/flag r p t j y at/flag r r t j y at/' ZdbStore
+mutate evaluate-path-store-probe '/^(thm ZdbStore$/,/^(/s/syntax vacant probes/syntax probes vacant/' ZdbStore
+mutate evaluate-path-store-old '/^(thm ZdbStore$/,/^(/s/at N n ptr heap/at N n ptr heap2/' ZdbStore
+mutate evaluate-path-store-new '/^(thm ZdbStore$/,/^(/s/at2 N2 n2 ptr2 heap2 pick/at2 N2 n2 ptr2 heap pick/' ZdbStore
+mutate evaluate-path-store-address '/^(thm ZdbStore$/,/^(/s/at2 N2 n2 ptr2 heap2 pick/at2 N2 n2 ptr heap2 pick/' ZdbStore
+mutate evaluate-path-store-state '/^(thm ZdbStore$/,/^(/s/flag R p s t j w y/flag R r s t j w y/' ZdbStore
+mutate evaluate-path-store-result '/^(thm ZdbStore$/,/^(/s/flag R p s t j w y/flag R p s t j y w/' ZdbStore
+mutate evaluate-path-store-base '/^(thm ZdbStore$/,/^(/s/inside row base mux/inside row mux base/' ZdbStore
+mutate evaluate-path-store-post '/^(thm ZdbStore$/,/^(/s/image distinct decode exit/rep distinct decode exit/' ZdbStore
+change_conclusion ZdbStore '/^(check ZdbStore$/,/^(/s/(R r t j y)/(R p t j y)/'
+change_conclusion ZdbStore '/^(check ZdbStore$/,/^(/s/(ZdbProbe R r p)/(ZdbProbe R p r)/'
+change_conclusion ZdbStore '/^(check ZdbStore$/,/^(/s/flag R p s j w/flag R r s j w/'
+change_conclusion ZdbStore '/^(check ZdbStore$/,/^(/s/at2 N2 ptr2 heap2 pick j w t y/at2 N2 ptr2 heap2 pick j y t w/'
+change_conclusion ZdbStore '/^(check ZdbStore$/,/^(/s/at2 N2 G s/at2 N2 G p/'
+change_conclusion ZdbStore '/^(check ZdbStore$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdbStore '/^(check ZdbStore$/,/^(/s/(ZcyVacant idx F j)/(ZcyVacant idx G j)/'
+mutate evaluate-path-step-initial '/^(thm ZdbStep$/,/^(/s/flag o r p initial/flag o p r initial/' ZdbStep
+mutate evaluate-path-step-probe '/^(thm ZdbStep$/,/^(/s/empty before probes/empty before rest/' ZdbStep
+mutate evaluate-path-step-prior '/^(thm ZdbStep$/,/^(/s/flag o r p before prefix/flag o p r before prefix/' ZdbStep
+mutate evaluate-path-step-continued '/^(thm ZdbStep$/,/^(/s/flag o p t j y/flag o r t j y/' ZdbStep
+mutate evaluate-path-step-history '/^(thm ZdbStep$/,/^(/s/initial empty all rest/initial empty before rest/' ZdbStep
+mutate evaluate-path-step-prefix '/^(thm ZdbStep$/,/^(/s/flag r p t j y prefix/flag p r t j y prefix/' ZdbStep
+mutate evaluate-path-step-return '/^(thm ZdbStep$/,/^(/s/flag r p t j y prefix/flag r p t y j prefix/' ZdbStep
+mutate evaluate-path-step-index '/^(thm ZdbStep$/,/^(/s/give at N n ptr heap/give at N N ptr heap/' ZdbStep
+mutate evaluate-path-step-guard '/^(thm ZdbStep$/,/^(/s/fresh vacant miss/fresh miss vacant/' ZdbStep
+mutate evaluate-path-step-first '/^(thm ZdbStep$/,/^(/s/initial empty before head/initial empty all head/' ZdbStep
+mutate evaluate-path-step-interval '/^(thm ZdbStep$/,/^(/s/flag o r t j y/flag o p t j y/' ZdbStep
+change_conclusion ZdbStep '/^(check ZdbStep$/,/^(/s/(R r t j y)/(R p t j y)/'
+change_conclusion ZdbStep '/^(check ZdbStep$/,/^(/s/(ZdbProbe R r p)/(ZdbProbe R t p)/'
+change_conclusion ZdbStep '/^(check ZdbStep$/,/^(/s/flag R p t j y/flag R r t j y/'
+change_conclusion ZdbStep '/^(check ZdbStep$/,/^(/s/(McSyntax (McRow r j))/(McSyntax (McRow p j))/'
+change_conclusion ZdbStep '/^(check ZdbStep$/,/^(/s/at N F r/at N F p/'
+change_conclusion ZdbStep '/^(check ZdbStep$/,/^(/s/(BiLt n N)/(BiLt N n)/'
+mutate evaluate-path-induct-old '/^(thm ZdbInduct$/,/^(/s/flag a b x z/flag b a x z/' ZdbInduct
+mutate evaluate-path-induct-result '/^(thm ZdbInduct$/,/^(/s/flag a b x z/flag a b z x/' ZdbInduct
+mutate evaluate-path-induct-child '/^(thm ZdbInduct$/,/^(/s/tree (ZczProved/tree (ZdbTree/' ZdbInduct
+mutate evaluate-path-induct-slow '/^(thm ZdbInduct$/,/^(/s/ZdbStep inj sep/ZczStep inj sep/' ZdbInduct
+mutate evaluate-path-induct-guards '/^(thm ZdbInduct$/,/^(/s/split back tag separate codes))/split back separate tag codes))/' ZdbInduct
+change_conclusion ZdbInduct '/^(check ZdbInduct$/,/^(/s/(ZczProved D g read word idx raw flag r t j y)/(ZczProved D g read word idx raw flag t r j y)/'
+change_conclusion ZdbInduct '/^(check ZdbInduct$/,/^(/s/(ZczProved D g read word idx raw flag r t j y)/(ZczProved D g read word idx raw flag r t y j)/'
+change_conclusion ZdbInduct '/^(check ZdbInduct$/,/^(/s/(ZdbTree D g read word idx raw flag r t j y)/(ZdbTree D g read word idx raw flag r r j y)/'
+mutate evaluate-path-sound-tree '/^(thm ZdbSound$/,/^(/s/flag r t j y/flag t r j y/' ZdbSound
+mutate evaluate-path-sound-step '/^(thm ZdbSound$/,/^(/s/flag r t j y/flag r t y j/' ZdbSound
+mutate evaluate-path-sound-entry '/^(thm ZdbSound$/,/^(/s/step o initial empty/step r initial empty/' ZdbSound
+mutate evaluate-path-sound-history '/^(thm ZdbSound$/,/^(/s/initial empty before)/initial empty tree)/' ZdbSound
+mutate evaluate-path-sound-first '/^(thm ZdbSound$/,/^(/s/(left (ZcyHead/(right (ZcyHead/' ZdbSound
+mutate evaluate-path-sound-answer '/^(thm ZdbSound$/,/^(/s/flag o r t j y/flag o r t y j/' ZdbSound
+mutate evaluate-path-sound-order '/^(thm ZdbSound$/,/^(/s/initial empty before head/initial empty head before/' ZdbSound
+mutate evaluate-path-sound-status '/^(thm ZdbSound$/,/^(/s/separate codes tree/separate codes before/' ZdbSound
+change_conclusion ZdbSound '/^(check ZdbSound$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/'
+change_conclusion ZdbSound '/^(check ZdbSound$/,/^(/s/(VEq (KDen h (read r j) env) (KDen h (read t y) env))/(VEq (KDen h (read t y) env) (KDen h (read r j) env))/'
+change_conclusion ZdbSound '/^(check ZdbSound$/,/^(/s/flag o r/flag o t/'
+change_conclusion ZdbSound '/^(check ZdbSound$/,/^(/s/flag r t j y/flag r t y j/'
+change_conclusion ZdbSound '/^(check ZdbSound$/,/^(/s/(MrValid h T)/(KHierarchy h)/'
+change_conclusion ZdbSound '/^(check ZdbSound$/,/^(/s/(KDen h (read t y) env)/(KDen h (read r y) env)/'
+# Feed the observer output from the edited source directly to HOL.
+# The successful numeric projection has its own controls above.
+alter_ops() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    ./evaluate calls < altered.mkt > changed
+    replace_fragment archive-ops "ops-$1" "$3"
+}
+refuse_ops() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    if cmp -s altered.mkt "$src/../terms.mkt"; then echo "Ineffective edit $1" >&2; exit 1; fi
+    rc=0
+    ./evaluate calls < altered.mkt > changed || rc=$?
+    test "$rc" = 1 && test ! -s changed || { echo "Expected reader refusal for ops-$1" >&2; exit 1; }
+    count=$((count+1))
+}
+alter_ops op-first '/^fn evaluate(/,/^}/s/w.ops\[k\]/w.ops[0]/' ZdcZero
+alter_ops op-last '/^fn evaluate(/,/^}/s/w.ops\[k\]/w.ops[7]/' ZdcZero
+alter_ops flag-first '/^fn evaluate(/,/^}/s/w.fast\[k\]/w.fast[0]/' ZdcZero
+alter_ops flag-last '/^fn evaluate(/,/^}/s/w.fast\[k\]/w.fast[5]/' ZdcZero
+alter_ops negate '/^fn evaluate(/,/^}/s/w.fast\[k\]/!w.fast[k]/' ZdcZero
+alter_ops x '/^fn evaluate(/,/^}/s/,x,depth+1)/,y,depth+1)/' ZdcOperands
+alter_ops y '/^fn evaluate(/,/^}/s/,y,depth+1)/,x,depth+1)/' ZdcOperands
+alter_ops m '/^fn evaluate(/,/^}/s/let m = first(&w,a)/let m = first(\&w,b)/' ZdcOperands
+alter_ops n '/^fn evaluate(/,/^}/s/let n = first(&w,b)/let n = first(\&w,a)/' ZdcOperands
+alter_ops add-slot '/^fn evaluate(/,/^}/s/if k == 0 {/if k == 4 {/' ZdcReasons
+alter_ops add-left '/^fn evaluate(/,/^}/s/m > MAX_NUM-n/n > MAX_NUM-n/' ZdcReasons
+alter_ops add-right '/^fn evaluate(/,/^}/s/m > MAX_NUM-n/m > MAX_NUM-m/' ZdcReasons
+alter_ops add-one '/^fn evaluate(/,/^}/s/m > MAX_NUM-n/m > MAX_NUM-1/' ZdcReasons
+alter_ops mul-slot '/^fn evaluate(/,/^}/s/if k == 1 {/if k == 5 {/' ZdcReasons
+alter_ops mul-nz '/^fn evaluate(/,/^}/s/m != 0 && n >/n != 0 \&\& n >/' ZdcReasons
+alter_ops mul-left '/^fn evaluate(/,/^}/s/n > MAX_NUM\/m/m > MAX_NUM\/m/' ZdcReasons
+alter_ops mul-div '/^fn evaluate(/,/^}/s/n > MAX_NUM\/m/n > MAX_NUM\/n/' ZdcReasons
+alter_ops pow-slot '/^fn evaluate(/,/^}/s/if k == 2 {/if k == 3 {/' ZdcReasons
+alter_ops pow-limit '/^fn evaluate(/,/^}/s/n > 64/m > 64/' ZdcReasons
+alter_ops pow-init '/^fn evaluate(/,/^}/s/r = 1;/r = 0;/' ZdcReasons
+alter_ops pow-bound '/^fn evaluate(/,/^}/s/for j in 0usize\.\.n/for j in 0usize..m/' ZdcReasons
+alter_ops pow-nz '/^fn evaluate(/,/^}/s/m != 0 && r >/r != 0 \&\& r >/' ZdcReasons
+alter_ops pow-left '/^fn evaluate(/,/^}/s/r > MAX_NUM\/m/m > MAX_NUM\/m/' ZdcReasons
+alter_ops pow-div '/^fn evaluate(/,/^}/s/r > MAX_NUM\/m/r > MAX_NUM\/r/' ZdcReasons
+refuse_ops num-tag '/^const NUM:/s/= 9;/= 8;/'
+refuse_ops app-tag '/^const APP:/s/= 6;/= 5;/'
+refuse_ops cst-tag '/^const CST:/s/= 3;/= 4;/'
+refuse_ops num-duplicate '/^const NUM:/p'
+refuse_ops cst-missing '/^const CST:/d'
+refuse_ops max-num '/^const MAX_NUM:/s/999;/998;/'
+refuse_ops node-tag '/^fn node(/,/^}/s/tag: w.data\[i\]/tag: w.data[i+1]/'
+refuse_ops node-x '/^fn node(/,/^}/s/x: w.data\[i+1\]/x: w.data[i+2]/'
+refuse_ops kind '/^fn kind(/s/w.data\[i\]/w.data[i+1]/'
+refuse_ops first '/^fn first(/s/i+1/i+2/'
+refuse_ops second '/^fn second(/s/i+2/i+1/'
+refuse_ops duplicate-first '/^fn first(/p'
+refuse_ops split-arrow '/^fn evaluate(/,/^}/s/) -> Option/) - > Option/'
+refuse_ops split-neq '/^fn evaluate(/,/^}/s/!= APP/! = APP/'
+refuse_ops split-eq '/^fn evaluate(/,/^}/s/== w.ops/= = w.ops/'
+refuse_ops split-and '/^fn evaluate(/,/^}/s/&& w.fast/\& \& w.fast/'
+refuse_ops split-or '/^fn evaluate(/,/^}/s/|| (k/| | (k/'
+refuse_ops split-range '/^fn evaluate(/,/^}/s/0usize\.\.6/0usize. .6/'
+refuse_ops split-step '/^fn evaluate(/,/^}/s/r \*= m/r * = m/'
+refuse_ops succ-tag '/^fn evaluate(/,/^}/s/kind(&w,y) == NUM/kind(\&w,y) != NUM/'
+refuse_ops succ-bound '/^fn evaluate(/,/^}/s/a < MAX_NUM/a <= MAX_NUM/'
+refuse_ops return-app '/^fn evaluate(/,/^}/s/!= APP { return Some(0usize)/!= APP { return None/'
+refuse_ops return-cst '/^fn evaluate(/,/^}/s/!= CST { return Some(0usize)/!= CST { return Some(t)/'
+refuse_ops range '/^fn evaluate(/,/^}/s/0usize\.\.6/0usize..5/'
+refuse_ops op-bound '/^fn evaluate(/,/^}/s/w.ops\[k\]/w.ops[8]/'
+refuse_ops flag-bound '/^fn evaluate(/,/^}/s/w.fast\[k\]/w.fast[6]/'
+refuse_ops op-match '/^fn evaluate(/,/^}/s/c.x == w.ops/c.y == w.ops/'
+refuse_ops head-fn '/^fn evaluate(/,/^}/s/let a = head(/let a = infer(/'
+refuse_ops head-input '/^fn evaluate(/,/^}/s/,y,depth+1)/,t,depth+1)/'
+refuse_ops head-depth '/^fn evaluate(/,/^}/s/,x,depth+1)/,x,depth)/'
+refuse_ops return-left '/^fn evaluate(/,/^}/s/kind(&w,a) != NUM { return Some(0usize)/kind(\&w,a) != NUM { return Some(a)/'
+refuse_ops return-right '/^fn evaluate(/,/^}/s/kind(&w,b) != NUM { return Some(0usize)/kind(\&w,b) != NUM { return None/'
+refuse_ops payload-left '/^fn evaluate(/,/^}/s/let m = first(/let m = second(/'
+refuse_ops payload-right '/^fn evaluate(/,/^}/s/let n = first(/let n = second(/'
+refuse_ops slot-bound '/^fn evaluate(/,/^}/s/if k == 0 {/if k == 6 {/'
+refuse_ops return-add '/^fn evaluate(/,/^}/s/MAX_NUM-n { return Some(0usize)/MAX_NUM-n { return Some(t)/'
+refuse_ops return-mul '/^fn evaluate(/,/^}/s/n > MAX_NUM\/m { return Some(0usize)/n > MAX_NUM\/m { return None/'
+refuse_ops return-limit '/^fn evaluate(/,/^}/s/n > 64 { return Some(0usize)/n > 64 { return None/'
+refuse_ops return-pow '/^fn evaluate(/,/^}/s/r > MAX_NUM\/m { return Some(0usize)/r > MAX_NUM\/m { return Some(r)/'
+refuse_ops limit-value '/^fn evaluate(/,/^}/s/n > 64/n > 65/'
+refuse_ops mul-guard '/^fn evaluate(/,/^}/s/m != 0 && n >/m == 0 \&\& n >/'
+refuse_ops pow-divisor '/^fn evaluate(/,/^}/s/r > MAX_NUM\/m/r > MAX_NUM\/a/'
+refuse_ops pow-step '/^fn evaluate(/,/^}/s/r \*= m/r \/= m/'
+refuse_ops emit-num '/^fn evaluate(/,/^}/s/NUM,r,0,0/NUM,n,0,0/'
+refuse_ops emit-cst '/^fn evaluate(/,/^}/s/CST,id,0,0/CST,t,0,0/'
+refuse_ops exhausted '/^fn evaluate(/,/^}/s/^    Some(0usize)$/    Some(t)/'
+refuse_ops trailing '/^fn evaluate(/,/^}/s/^}$/unexpected; }/'
+mutate operand-path-test-yes '/^(thm ZdcBranch$/,/^(/s/(hit Q take)/(hit Q skip)/' ZdcBranch
+mutate operand-path-test-no '/^(thm ZdcBranch$/,/^(/s/(miss Q skip)/(miss Q take)/' ZdcBranch
+mutate operand-path-test-guard '/^(thm ZdcBranch$/,/^(/s/miss (And (Not guard) no)/miss (And guard no)/' ZdcBranch
+mutate operand-path-test-condition '/^(thm ZdcBranch$/,/^(/s/hit (And guard yes)/hit (And guard no)/' ZdcBranch
+change_conclusion ZdcBranch '/^(check ZdcBranch$/,/^(/s/(-> guard yes Q)/(-> guard no Q)/'
+change_conclusion ZdcBranch '/^(check ZdcBranch$/,/^(/s/(-> (Not guard) no Q)/(-> guard no Q)/'
+change_conclusion ZdcBranch '/^(check ZdcBranch$/,/^(/s/(ZdcTest guard yes no)/(ZdcTest guard no yes)/'
+mutate operand-model-scan-order '/^(def ZdcEarlier /,/^(/s/(BiLt i k)/(BiLt k i)/' ZdcAdvance
+mutate operand-model-scan-self '/^(def ZdcEarlier /,/^(/s/(BiLt i k)/(BiLe i k)/' ZdcAdvance
+mutate operand-model-scan-guard '/^(def ZdcEarlier /,/^(/s/(Not (E i))/(E i)/' ZdcAdvance
+mutate operand-model-scan-position '/^(def ZdcEarlier /,/^(/s/(Not (E i))/(Not (E k))/' ZdcAdvance
+mutate operand-path-scan-advance-index '/^(thm ZdcAdvance$/,/^(/s/BfIndex inj i k lt/BfIndex inj k i lt/' ZdcAdvance
+mutate operand-path-scan-advance-off '/^(thm ZdcAdvance$/,/^(/s/off (same E guard)/off guard/' ZdcAdvance
+mutate operand-path-scan-advance-strict '/^(thm ZdcAdvance$/,/^(/s/prior i nat earlier guard/prior i nat lt guard/' ZdcAdvance
+mutate operand-path-scan-advance-past '/^(thm ZdcAdvance$/,/^(/s/prior i nat earlier guard/prior k nat earlier guard/' ZdcAdvance
+change_conclusion ZdcAdvance '/^(check ZdcAdvance$/,/^(/s/(Not (E k))/(E k)/'
+change_conclusion ZdcAdvance '/^(check ZdcAdvance$/,/^(/s/(ZdcEarlier E (BiS k))/(ZdcEarlier E k)/'
+mutate operand-path-scan-choose-active '/^(thm ZdcChoose$/,/^(/s/found k nat inside prior/found Pk6 nat inside prior/' ZdcChoose
+mutate operand-path-scan-choose-bound '/^(thm ZdcChoose$/,/^(/s/found k nat inside prior/found k nat nat prior/' ZdcChoose
+mutate operand-path-scan-choose-case '/^(thm ZdcChoose$/,/^(/s/yes (And (E k) (H k))/yes (And (H k) (E k))/' ZdcChoose
+mutate operand-path-scan-choose-disabled '/^(thm ZdcChoose$/,/^(/s/ZdcAdvance inj E k prior off/ZdcAdvance inj H k prior off/' ZdcChoose
+mutate operand-path-scan-choose-guard '/^(thm ZdcChoose$/,/^(/s/ZdcAdvance inj E k prior off/ZdcAdvance inj E k prior tail/' ZdcChoose
+mutate operand-path-scan-choose-advance '/^(thm ZdcChoose$/,/^(/s/next (ZdcAdvance inj E k prior off) tail/next prior tail/' ZdcChoose
+change_conclusion ZdcChoose '/^(check ZdcChoose$/,/^(/s/(BiLt i Pk6)/(BiLt i Pk5)/'
+change_conclusion ZdcChoose '/^(check ZdcChoose$/,/^(/s/(ZdcEarlier E (BiS k))/(ZdcEarlier E k)/'
+change_conclusion ZdcChoose '/^(check ZdcChoose$/,/^(/s/ZdcTest (E k) (H k) rest/ZdcTest (E k) rest (H k)/'
+mutate operand-path-scan-first-start '/^(thm ZdcFirst$/,/^(/s/BiZeroOnly sep (BiS i) lt/BiZeroOnly sep i lt/' ZdcFirst
+mutate operand-path-scan-first-last '/^(thm ZdcFirst$/,/^(/s/let b5 (BiSelf Pk6)/let b5 (BiSelf Pk5)/' ZdcFirst
+mutate operand-path-scan-first-loop '/^(thm ZdcFirst$/,/^(/s/let test (fn i BiI (ZdcTest (E i) (H i)))/let test (fn i BiI (ZdcTest (E i) (H BiZ)))/' ZdcFirst
+mutate operand-path-scan-first-test '/^(thm ZdcFirst$/,/^(/s/ZdcChoose inj E H Q found/ZdcChoose inj H E Q found/' ZdcFirst
+mutate operand-path-scan-first-end '/^(thm ZdcFirst$/,/^(/s/choose Pk5 end n5 b5 exhausted/choose Pk5 t5 n5 b5 exhausted/' ZdcFirst
+mutate operand-path-scan-first-fallback '/^(thm ZdcFirst$/,/^(/s/choose Pk4 t5 n4 b4 step5/choose Pk4 t5 n4 b4 exhausted/' ZdcFirst
+mutate operand-path-scan-first-skip '/^(thm ZdcFirst$/,/^(/s/choose Pk2 t3 n2 b2 step3/choose Pk2 t3 n2 b2 step4/' ZdcFirst
+mutate operand-path-scan-first-prior '/^(thm ZdcFirst$/,/^(/s/choose BiZ t1 n0 b0 step1 start scan/choose BiZ t1 n0 b0 step1 scan start/' ZdcFirst
+mutate operand-path-scan-first-slot1 '/^(thm ZdcFirst$/,/^(/s/let t1 (test Pk1 /let t1 (test Pk2 /' ZdcFirst
+mutate operand-path-scan-first-slot2 '/^(thm ZdcFirst$/,/^(/s/let t2 (test Pk2 /let t2 (test Pk3 /' ZdcFirst
+mutate operand-path-scan-first-slot3 '/^(thm ZdcFirst$/,/^(/s/let t3 (test Pk3 /let t3 (test Pk4 /' ZdcFirst
+mutate operand-path-scan-first-slot4 '/^(thm ZdcFirst$/,/^(/s/let t4 (test Pk4 /let t4 (test Pk5 /' ZdcFirst
+mutate operand-path-scan-first-slot5 '/^(thm ZdcFirst$/,/^(/s/let t5 (test Pk5 /let t5 (test Pk6 /' ZdcFirst
+mutate operand-path-scan-first-slot0 '/^(thm ZdcFirst$/,/^(/s/choose BiZ t1 n0 b0/choose Pk1 t1 n0 b0/' ZdcFirst
+change_conclusion ZdcFirst '/^(check ZdcFirst$/,/^(/s/(ZdcScan E H end)/(ZdcScan H E end)/'
+change_conclusion ZdcFirst '/^(check ZdcFirst$/,/^(/s/(ZdcEarlier E Pk6)/(ZdcEarlier E Pk5)/'
+change_conclusion ZdcFirst '/^(check ZdcFirst$/,/^(/s/(ZdcEarlier E Pk6) end Q/(ZdcEarlier E Pk6) Q/'
+change_conclusion ZdcFirst '/^(check ZdcFirst$/,/^(/s/(BiLt k Pk6)/(BiLe k Pk6)/'
+change_conclusion ZdcFirst '/^(check ZdcFirst$/,/^(/s/(ZdcEarlier E k)/(ZdcEarlier E (BiS k))/'
+change_conclusion ZdcFirst '/^(check ZdcFirst$/,/^(/s/(E k) (H k)/(H k)/'
+change_conclusion ZdcFirst '/^(check ZdcFirst$/,/^(/s/(E k) (H k)/(E k)/'
+change_conclusion ZdcFirst '/^(check ZdcFirst$/,/^(/s/(E k) (H k)/(E k) (H (BiS k))/'
+mutate operand-path-stop-reasons-select '/^(thm ZdcReasons$/,/^(/s/let at (BiEq k)/let at (BiEq Pk2)/' ZdcReasons
+mutate operand-path-stop-reasons-sum '/^(thm ZdcReasons$/,/^(/s/(mem (ANSub K n) m) product stop add/(mem (ANSub K m) n) product stop add/' ZdcReasons
+mutate operand-path-stop-reasons-limit '/^(thm ZdcReasons$/,/^(/s/let large (mem EvCap n)/let large (mem EvCap m)/' ZdcReasons
+mutate operand-path-stop-reasons-guard '/^(thm ZdcReasons$/,/^(/s/let overflow (fn v V (And (Not (VEq m VEmpty))/let overflow (fn v V (And (Not (VEq n VEmpty))/' ZdcReasons
+mutate operand-path-stop-reasons-quotient '/^(thm ZdcReasons$/,/^(/s/(mem (div m) v)/(mem (div n) v)/' ZdcReasons
+mutate operand-path-stop-reasons-base '/^(thm ZdcReasons$/,/^(/s/let prefix (fn i V r V (Pi P VNRel (-> (P VEmpty ANOne)/let prefix (fn i V r V (Pi P VNRel (-> (P VEmpty VEmpty)/' ZdcReasons
+mutate operand-path-stop-reasons-step '/^(thm ZdcReasons$/,/^(/s/(EvStep div m n P) (P i r))))/(EvStep div n m P) (P i r))))/' ZdcReasons
+mutate operand-path-stop-reasons-loop '/^(thm ZdcReasons$/,/^(/s/(prefix i r) (overflow r) A/(prefix i r) (overflow n) A/' ZdcReasons
+mutate operand-path-stop-reasons-order '/^(thm ZdcReasons$/,/^(/s/let product (ZdcTest (at Pk1)/let product (ZdcTest (at Pk2)/' ZdcReasons
+mutate operand-path-stop-reasons-power '/^(thm ZdcReasons$/,/^(/s/let powerCase (ZdcTest (at Pk2)/let powerCase (ZdcTest (at Pk1)/' ZdcReasons
+mutate operand-path-stop-reasons-mul '/^(thm ZdcReasons$/,/^(/s/(bound Q (mul eq))/(bound Q (mul (BiRefl Pk1)))/' ZdcReasons
+mutate operand-path-stop-reasons-count '/^(thm ZdcReasons$/,/^(/s/power i r eq small inside steps/power r i eq small inside steps/' ZdcReasons
+mutate operand-path-stop-reasons-accumulator '/^(thm ZdcReasons$/,/^(/s/power i r eq small inside steps/power i n eq small inside steps/' ZdcReasons
+mutate operand-path-stop-reasons-side '/^(thm ZdcReasons$/,/^(/s/(reason Q (cap eq)/(reason Q (cap (BiRefl Pk2))/' ZdcReasons
+change_conclusion ZdcReasons '/^(check ZdcReasons$/,/^(/s/ZdcStop K div k m n/ZdcStop K div k n m/'
+change_conclusion ZdcReasons '/^(check ZdcReasons$/,/^(/s/(BiEq k BiZ)/(BiEq k Pk1)/'
+change_conclusion ZdcReasons '/^(check ZdcReasons$/,/^(/s/(mem (ANSub K n) m)/(mem (ANSub K m) n)/'
+change_conclusion ZdcReasons '/^(check ZdcReasons$/,/^(/s/(BiEq k Pk1) (Not (VEq m VEmpty))/(BiEq k Pk1)/'
+change_conclusion ZdcReasons '/^(check ZdcReasons$/,/^(/s/(mem (div m) n)/(mem (div n) m)/'
+change_conclusion ZdcReasons '/^(check ZdcReasons$/,/^(/s/(BiEq k Pk2) (mem EvCap n)/(BiEq k Pk2) (mem n EvCap)/'
+change_conclusion ZdcReasons '/^(check ZdcReasons$/,/^(/s/(Not (mem EvCap n))/(mem EvCap n)/'
+change_conclusion ZdcReasons '/^(check ZdcReasons$/,/^(/s/(mem i n)/(mem n i)/'
+change_conclusion ZdcReasons '/^(check ZdcReasons$/,/^(/s/(P VEmpty ANOne)/(P VEmpty VEmpty)/'
+change_conclusion ZdcReasons '/^(check ZdcReasons$/,/^(/s/(EvStep div m n P)/(EvStep div n m P)/'
+change_conclusion ZdcReasons '/^(check ZdcReasons$/,/^(/s/(P i r)/(P i n)/'
+change_conclusion ZdcReasons '/^(check ZdcReasons$/,/^(/s/(mem (div m) r)/(mem (div m) n)/'
+mutate operand-path-stop-nostop-natural '/^(thm ZdcNoStop$/,/^(/s/BiDifferent inj sep i k nat lt/BiDifferent inj sep k i nat lt/' ZdcNoStop
+mutate operand-path-stop-nostop-reverse '/^(thm ZdcNoStop$/,/^(/s/(BiSym k i same)/(BiSym i k same)/' ZdcNoStop
+mutate operand-path-stop-nostop-lower '/^(thm ZdcNoStop$/,/^(/s/BlBefore Pk2 k late/BlBefore Pk1 k late/' ZdcNoStop
+mutate operand-path-stop-nostop-input '/^(thm ZdcNoStop$/,/^(/s/ZdcReasons K div k m n False stop/ZdcReasons K div k n m False stop/' ZdcNoStop
+mutate operand-path-stop-nostop-add '/^(thm ZdcNoStop$/,/^(/s/reject BiZ zero eq/reject Pk1 one eq/' ZdcNoStop
+mutate operand-path-stop-nostop-mul '/^(thm ZdcNoStop$/,/^(/s/reject Pk1 one eq/reject BiZ zero eq/' ZdcNoStop
+mutate operand-path-stop-nostop-cap '/^(thm ZdcNoStop$/,/^(/s/large (mem EvCap n) (reject Pk2 late eq)/large (mem EvCap n) (reject Pk1 one eq)/' ZdcNoStop
+mutate operand-path-stop-nostop-loop '/^(thm ZdcNoStop$/,/^(/s/(reject Pk2 late eq))))/(reject Pk2 one eq))))/' ZdcNoStop
+change_conclusion ZdcNoStop '/^(check ZdcNoStop$/,/^(/s/(BiNat k)//'
+change_conclusion ZdcNoStop '/^(check ZdcNoStop$/,/^(/s/(BiLe Pk3 k)/(BiLe Pk2 k)/'
+change_conclusion ZdcNoStop '/^(check ZdcNoStop$/,/^(/s/(BiLe Pk3 k)/(BiLe k Pk3)/'
+change_conclusion ZdcNoStop '/^(check ZdcNoStop$/,/^(/s/(Not (ZdcStop K div k m n))/(ZdcStop K div k m n)/'
+mutate operand-path-args-halt-post '/^(thm ZdcHalt$/,/^(/s/(MsReturn v p) out/(MsReturn p v) out/' ZdcHalt
+mutate operand-path-args-halt-positive '/^(thm ZdcHalt$/,/^(/s/positive v z p (right/positive p z v (right/' ZdcHalt
+mutate operand-path-args-halt-zero '/^(thm ZdcHalt$/,/^(/s/miss) zero goal/miss) goal/' ZdcHalt
+mutate operand-path-args-halt-guard '/^(thm ZdcHalt$/,/^(/s/pair numeric stop tag bound/pair numeric stop bound tag/' ZdcHalt
+mutate operand-path-args-halt-alternative '/^(thm ZdcHalt$/,/^(/s/finish out (inl/finish out (inr/' ZdcHalt
+change_conclusion ZdcHalt '/^(check ZdcHalt$/,/^(/s/(ZdcPositive ins)//'
+change_conclusion ZdcHalt '/^(check ZdcHalt$/,/^(/s/(McWordEq z McZero)//'
+change_conclusion ZdcHalt '/^(check ZdcHalt$/,/^(/s/(Or (Not numeric) (And numeric stop))/(And numeric stop)/'
+mutate operand-path-args-main-tag '/^(thm ZdcOperands$/,/^(/s/row u a Rw0/row u a Rw1/' ZdcOperands
+mutate operand-path-args-main-data '/^(thm ZdcOperands$/,/^(/s/(val (row v a Rw1)) (val (row v b Rw1))/(val (row v b Rw1)) (val (row v a Rw1))/' ZdcOperands
+mutate operand-path-args-main-after '/^(thm ZdcOperands$/,/^(/s/ZdcHalt ins z v p (num v b)/ZdcHalt ins z u p (num v b)/' ZdcOperands
+mutate operand-path-args-main-stop '/^(thm ZdcOperands$/,/^(/s/(stop v a b) positive zero out Q/(stop u a b) positive zero out Q/' ZdcOperands
+mutate operand-path-args-main-operand '/^(thm ZdcOperands$/,/^(/s/two u a b first tag/two u b a first tag/' ZdcOperands
+mutate operand-path-args-main-middle '/^(thm ZdcOperands$/,/^(/s/stay (fn l MsState (R u l y b)) second/stay (fn l MsState (R r l y b)) second/' ZdcOperands
+mutate operand-path-args-main-branch '/^(thm ZdcOperands$/,/^(/s/stay (reason a b) why/stay (reason b a) why/' ZdcOperands
+mutate operand-path-args-main-single '/^(thm ZdcOperands$/,/^(/s/stay (fn l MsState (R r l x a)) first/stay (fn l MsState (R r l y a)) first/' ZdcOperands
+mutate operand-path-args-main-final '/^(thm ZdcOperands$/,/^(/s/stay (fn l MsState (Not (num l a))) other/stay (fn l MsState (Not (num u a))) other/' ZdcOperands
+change_conclusion ZdcOperands '/^(check ZdcOperands$/,/^(/s/(ZdcPositive ins)//'
+change_conclusion ZdcOperands '/^(check ZdcOperands$/,/^(/s/(McWordEq z McZero)//'
+change_conclusion ZdcOperands '/^(check ZdcOperands$/,/^(/s/(ZdcArgs R word row val K div ins k x y r z p)/(ZdcArgs R word row val K div ins k y x r z p)/'
+change_conclusion ZdcOperands '/^(check ZdcOperands$/,/^(/s/(ZdcCalls R word row val K div k x y r p)/(ZdcCalls R word row val K div k x y p r)/'
+mutate operand-path-args-probe-first '/^(thm ZdcCallsProbe$/,/^(/s/one x a first/one y a first/' ZdcCallsProbe
+mutate operand-path-args-probe-state '/^(thm ZdcCallsProbe$/,/^(/s/two u x a y b first second/two r x a y b first second/' ZdcCallsProbe
+mutate operand-path-args-probe-second '/^(thm ZdcCallsProbe$/,/^(/s/two u x a y b first second/two u x a x b first second/' ZdcCallsProbe
+mutate operand-path-args-probe-sequence '/^(thm ZdcCallsProbe$/,/^(/s/two u x a y b first second/two u x a y b second first/' ZdcCallsProbe
+change_conclusion ZdcCallsProbe '/^(check ZdcCallsProbe$/,/^(/s/(ZdbProbe R r p)/(ZdbProbe R p r)/'
+mutate operand-model-args-positive '/^(def ZdcPositive /,/^(/s/ins r z p/ins r McZero p/' ZdcHalt
+mutate operand-model-args-nonzero '/^(def ZdcPositive /,/^(/s/(Not (McWordEq z McZero))/(McWordEq z McZero)/' ZdcHalt
+mutate operand-model-args-origin '/^(def ZdcCalls /,/^(/s/R r p x a/R r p y a/' ZdcOperands
+mutate operand-model-args-missing '/^(def ZdcCalls /,/^(/s/(Not (McWordEq (row p a Rw0) (word Pk9)))/(McWordEq (row p a Rw0) (word Pk9))/' ZdcOperands
+mutate operand-model-args-tag '/^(def ZdcCalls /,/^(/s/row u a Rw0/row p a Rw0/' ZdcOperands
+mutate operand-model-args-number '/^(def ZdcCalls /,/^(/s/(row u a Rw0) (word Pk9)/(row u a Rw0) (word Pk1)/' ZdcOperands
+mutate operand-model-args-link '/^(def ZdcCalls /,/^(/s/R u p y b/R r p y b/' ZdcOperands
+mutate operand-model-args-outcome '/^(def ZdcCalls /,/^(/s/(Or (Not (McWordEq (row p b Rw0)/(And (Not (McWordEq (row p b Rw0)/' ZdcOperands
+mutate operand-model-args-payload '/^(def ZdcCalls /,/^(/s/(val (row p a Rw1))/(val (row u a Rw1))/' ZdcOperands
+mutate operand-model-args-order '/^(def ZdcCalls /,/^(/s/(val (row p b Rw1))/(val (row p a Rw1))/' ZdcOperands
+mutate operand-model-args-operation '/^(def ZdcCalls /,/^(/s/ZdcStop K div k/ZdcStop K div BiZ/' ZdcOperands
+mutate operand-path-insert-goal '/^(thm ZdcNonzero$/,/^(/s/(call (nz z)/(call (nz McZero)/' ZdcNonzero
+mutate operand-path-insert-hit '/^(thm ZdcNonzero$/,/^(/s/(fn i MsWord j MsWord (nz j))/(fn i MsWord j MsWord (nz i))/' ZdcNonzero
+mutate operand-path-insert-target '/^(thm ZdcNonzero$/,/^(/s/Rw8 test first z/Rw8 test z first/' ZdcNonzero
+mutate operand-path-insert-next '/^(thm ZdcNonzero$/,/^(/s/later (nz j) later/later (nz j) live/' ZdcNonzero
+mutate operand-path-insert-growth '/^(thm ZdcNonzero$/,/^(/s/(grow (nz z)/(grow (nz McZero)/' ZdcNonzero
+mutate operand-path-insert-source '/^(thm ZdcNonzero$/,/^(/s/fresh (Not (McLive s z))/fresh (Not (McLive t z))/' ZdcNonzero
+mutate operand-path-insert-zero '/^(thm ZdcNonzero$/,/^(/s/zero (McWordEq z McZero)/zero (McWordEq McZero z)/' ZdcNonzero
+mutate operand-path-insert-preserve '/^(thm ZdcNonzero$/,/^(/s/old (McLive s z) old/old (McLive s z) sentinel/' ZdcNonzero
+mutate operand-path-insert-state '/^(thm ZdcNonzero$/,/^(/s/(MsReturn s t)/(MsReturn t s)/' ZdcNonzero
+change_conclusion ZdcNonzero '/^(check ZdcNonzero$/,/^(/s/(Not (McWordEq z McZero))/(Not (McWordEq McZero z))/'
+change_conclusion ZdcNonzero '/^(check ZdcNonzero$/,/^(/s/(McLive s McZero)/(McLive t McZero)/'
+change_conclusion ZdcNonzero '/^(check ZdcNonzero$/,/^(/s/(RwGrew s t z)/(RwGrew t s z)/'
+change_conclusion ZdcNonzero '/^(check ZdcNonzero$/,/^(/s/first z)/z first)/'
+change_conclusion ZdcNonzero '/^(check ZdcNonzero$/,/^(/s/(row s) Rw8/(row s) Rw7/'
+change_conclusion ZdcNonzero '/^(check ZdcNonzero$/,/^(/s/RwAGate k x y w/RwAGate x k y w/'
+mutate operand-model-insert-hit '/^(def ZdcInsert /,/^(/s/first z/z first/' ZdcNonzero
+mutate operand-model-insert-same '/^(def ZdcInsert /,/^(/s/(MsReturn s t)/(MsReturn t s)/' ZdcNonzero
+mutate operand-model-insert-link '/^(def ZdcInsert /,/^(/s/Rw8/Rw7/' ZdcNonzero
+mutate operand-model-insert-fresh '/^(def ZdcInsert /,/^(/s/RwGrew s t z/RwGrew t s z/' ZdcNonzero
+mutate operand-model-insert-sentinel '/^(def ZdcInsert /,/^(/s/McLive s McZero/McLive t McZero/' ZdcNonzero
+mutate operand-path-zero-sentinel '/^(thm ZdcZero$/,/^(/s/positive r z p added zero/positive p z r added zero/' ZdcZero
+mutate operand-path-zero-insertion '/^(thm ZdcZero$/,/^(/s/positive r z p added zero/positive r z p added/' ZdcZero
+mutate operand-path-zero-immediate '/^(thm ZdcZero$/,/^(/s/(single notApp (idle stop))/(single isApp (idle stop))/' ZdcZero
+mutate operand-path-zero-constant '/^(thm ZdcZero$/,/^(/s/(other isApp notCst/(other notCst isApp/' ZdcZero
+mutate operand-path-zero-exhausted '/^(thm ZdcZero$/,/^(/s/none isApp isCst exhausted/none isApp isCst isApp/' ZdcZero
+mutate operand-path-zero-selector '/^(thm ZdcZero$/,/^(/s/ZdcFirst inj sep E H done/ZdcFirst inj sep H E done/' ZdcZero
+mutate operand-path-zero-before '/^(thm ZdcZero$/,/^(/s/prior id enabled/prior enabled id/' ZdcZero
+mutate operand-path-zero-number '/^(thm ZdcZero$/,/^(/s/nat lt prior/lt nat prior/' ZdcZero
+mutate operand-path-zero-first '/^(thm ZdcZero$/,/^(/s/ins k x y r z p/ins k y x r z p/' ZdcZero
+mutate operand-path-zero-slot '/^(thm ZdcZero$/,/^(/s/(ops k)) enabled/(ops Pk1)) enabled/' ZdcZero
+mutate operand-path-zero-upper '/^(thm ZdcZero$/,/^(/s/(BiLt k Pk6)/(BiLt k Pk5)/' ZdcZero
+mutate operand-path-zero-name '/^(thm ZdcZero$/,/^(/s/(row r c Rw1) (ops k)/(row r f Rw1) (ops k)/' ZdcZero
+mutate operand-path-zero-history '/^(thm ZdcZero$/,/^(/s/(ZdcReturn z r p)/(ZdcReturn z p r)/' ZdcZero
+mutate operand-path-zero-payload '/^(thm ZdcZero$/,/^(/s/let x (row r f Rw2)/let x (row r j Rw2)/' ZdcZero
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/(Not small)/(Not constant)/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/(row r f Rw1) succ/(row r y Rw1) succ/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/(mem (val (row r y Rw1)) K)/(mem K (val (row r y Rw1)))/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/(word Pk9)/(word Pk3)/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/let f (row r j Rw1)/let f (row r j Rw2)/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/let c (row r f Rw1)/let c (row r f Rw2)/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/let x (row r f Rw2)/let x (row r j Rw2)/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/let y (row r j Rw2)/let y (row p j Rw2)/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/(ZdcEarlier E Pk6)/(ZdcEarlier E Pk5)/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/(ZdcEarlier E k)/(ZdcEarlier E (BiS k))/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/(ops k)/(ops Pk4)/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/(fast k)/(fast Pk1)/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/k x y r p/k y x r p/'
+change_conclusion ZdcZero '/^(check ZdcZero$/,/^(/s/(MsReturn r p)/(MsReturn p r)/'
+mutate operand-model-zero-app '/^(def ZdcTrace /,/^(/s/(word Pk6)/(word Pk3)/' ZdcZero
+mutate operand-model-zero-succ '/^(def ZdcTrace /,/^(/s/(row r f Rw1) succ/(row r j Rw1) succ/' ZdcZero
+mutate operand-model-zero-num '/^(def ZdcTrace /,/^(/s/(word Pk9)/(word Pk6)/' ZdcZero
+mutate operand-model-zero-const '/^(def ZdcTrace /,/^(/s/(row r c Rw0)/(row r f Rw0)/' ZdcZero
+mutate operand-model-zero-operand '/^(def ZdcTrace /,/^(/s/x (row r f Rw2)/x (row r j Rw2)/' ZdcZero
+mutate operand-model-zero-lower '/^(def ZdcTrace /,/^(/s/(ZdcEarlier E k)/(ZdcEarlier E Pk6)/' ZdcZero
+mutate operand-model-zero-limit '/^(def ZdcTrace /,/^(/s/(BiLt k Pk6)/(BiLt k Pk5)/' ZdcZero
+mutate operand-model-zero-select '/^(def ZdcTrace /,/^(/s/(ops k)/(ops Pk1)/' ZdcZero
+mutate operand-model-zero-bit '/^(def ZdcTrace /,/^(/s/(fast k)/(fast Pk3)/' ZdcZero
+mutate operand-model-zero-position '/^(def ZdcTrace /,/^(/s/(MsReturn r p)/(MsReturn p r)/' ZdcZero
+mutate operand-model-zero-result '/^(def ZdcTrace /,/^(/s/k x y r p/k x y p r/' ZdcZero
+mutate operand-path-order-source '/^(thm ZdcOrder$/,/^(/s/div k x y r p calls/div k y x r p calls/' ZdcOrder
+mutate operand-path-order-time '/^(thm ZdcOrder$/,/^(/s/div k x y r p calls/div k x y p r calls/' ZdcOrder
+mutate operand-path-order-state '/^(thm ZdcOrder$/,/^(/s/(let same (MsReturn r p)/(let same (MsReturn p r)/' ZdcOrder
+mutate operand-path-order-disabled '/^(thm ZdcOrder$/,/^(/s/exhausted (ZdcEarlier E Pk6)/exhausted (ZdcEarlier E Pk5)/' ZdcOrder
+mutate operand-path-order-branch '/^(thm ZdcOrder$/,/^(/s/inr same active/inl same active/' ZdcOrder
+mutate operand-path-order-range '/^(thm ZdcOrder$/,/^(/s/lt (BiLt k Pk6)/lt (BiLt k Pk5)/' ZdcOrder
+mutate operand-path-order-app '/^(thm ZdcOrder$/,/^(/s/wrong (Not app) idle/wrong (Not constant) idle/' ZdcOrder
+mutate operand-path-order-slot '/^(thm ZdcOrder$/,/^(/s/(ops k)) enabled/(ops Pk2)) enabled/' ZdcOrder
+change_conclusion ZdcOrder '/^(check ZdcOrder$/,/^(/s/(MsReturn r p)/(MsReturn p r)/'
+change_conclusion ZdcOrder '/^(check ZdcOrder$/,/^(/s/(ZdbProbe R r p)/(ZdbProbe R p r)/'
+change_conclusion ZdcOrder '/^(check ZdcOrder$/,/^(/s/(ZdbProbe R r p)/(ZdbProbe R r r)/'
+change_conclusion ZdcOrder '/^(check ZdcOrder$/,/^(/s/succ ops fast j r p/succ ops fast succ r p/'
+mutate operand-path-direct-roll '/^(thm ZdcDirect$/,/^(/s/flag r t j y/flag t r j y/' ZdcDirect
+mutate operand-path-direct-address '/^(thm ZdcDirect$/,/^(/s/give at N n/give at N N/' ZdcDirect
+mutate operand-path-direct-bound '/^(thm ZdcDirect$/,/^(/s/give at N n/give at n n/' ZdcDirect
+mutate operand-path-direct-head '/^(thm ZdcDirect$/,/^(/s/fresh vacant miss/cached vacant miss/' ZdcDirect
+mutate operand-path-direct-returned '/^(thm ZdcDirect$/,/^(/s/(ZcyCache idx F2 j y)/(ZcyCache idx F2 y j)/' ZdcDirect
+mutate operand-path-direct-input '/^(thm ZdcDirect$/,/^(/s/(ZcyVacant idx F2 j)/(ZcyVacant idx F2 y)/' ZdcDirect
+mutate operand-path-direct-syntax '/^(thm ZdcDirect$/,/^(/s/eq rep syntax/eq syntax rep/' ZdcDirect
+change_conclusion ZdcDirect '/^(check ZdcDirect$/,/^(/s/(R r t j y)/(R r t y j)/'
+change_conclusion ZdcDirect '/^(check ZdcDirect$/,/^(/s/(McRow r j)/(McRow t j)/'
+change_conclusion ZdcDirect '/^(check ZdcDirect$/,/^(/s/(ZcyVacant idx F j)/(ZcyVacant idx F y)/'
+change_conclusion ZdcDirect '/^(check ZdcDirect$/,/^(/s/flag R r t j y/flag R r r j y/'
+change_conclusion ZdcDirect '/^(check ZdcDirect$/,/^(/s/(BiLt n N)/(BiLt N n)/'
+mutate operand-path-merge-idle '/^(thm ZdcMerge$/,/^(/s/flag r t j y at/flag p t j y at/' ZdcMerge
+mutate operand-path-merge-late '/^(thm ZdcMerge$/,/^(/s/flag r p t j y at/flag r r t j y at/' ZdcMerge
+mutate operand-path-merge-early '/^(thm ZdcMerge$/,/^(/s/flag r p t j y at/flag p p t j y at/' ZdcMerge
+mutate operand-path-merge-input '/^(thm ZdcMerge$/,/^(/s/flag R a t j y/flag R a t y j/' ZdcMerge
+mutate operand-path-merge-probe '/^(thm ZdcMerge$/,/^(/s/vacant probes miss/vacant miss probes/' ZdcMerge
+mutate operand-path-merge-path '/^(thm ZdcMerge$/,/^(/s/path (R r t j y)/path (R p t j y)/' ZdcMerge
+mutate operand-path-merge-time '/^(thm ZdcMerge$/,/^(/s/(fn idle (MsReturn r p)/(fn idle (MsReturn p r)/' ZdcMerge
+mutate operand-path-merge-address '/^(thm ZdcMerge$/,/^(/s/j y at N n ptr/j y at n n ptr/' ZdcMerge
+change_conclusion ZdcMerge '/^(check ZdcMerge$/,/^(/s/(MsReturn r p)/(MsReturn p r)/'
+change_conclusion ZdcMerge '/^(check ZdcMerge$/,/^(/s/(ZdbProbe R r p)/(ZdbProbe R p r)/'
+change_conclusion ZdcMerge '/^(check ZdcMerge$/,/^(/s/flag R p t j y/flag R r t j y/'
+change_conclusion ZdcMerge '/^(check ZdcMerge$/,/^(/s/(R r t j y)/(R p t j y)/'
+change_conclusion ZdcMerge '/^(check ZdcMerge$/,/^(/s/(ZcyVacant idx F j)/(ZcyVacant idx F y)/'
+mutate operand-path-store-positive '/^(thm ZdcStore$/,/^(/s/(ZdcNonzero m)/(ZdcNonzero word)/' ZdcStore
+mutate operand-path-store-signal '/^(thm ZdcStore$/,/^(/s/(RwId McZero) attempt/(RwId j) attempt/' ZdcStore
+mutate operand-path-store-target '/^(thm ZdcStore$/,/^(/s/succ ops fast j r McZero p/succ ops fast y r McZero p/' ZdcStore
+mutate operand-path-store-position '/^(thm ZdcStore$/,/^(/s/fast j r p trace/fast j p r trace/' ZdcStore
+mutate operand-path-store-merge '/^(thm ZdcStore$/,/^(/s/flag r p t j y at/flag p r t j y at/' ZdcStore
+mutate operand-path-store-commit '/^(thm ZdcStore$/,/^(/s/flag R p s t j w y/flag R r s t j w y/' ZdcStore
+mutate operand-path-store-handle '/^(thm ZdcStore$/,/^(/s/flag R p s t j w y/flag R p s t j y w/' ZdcStore
+mutate operand-path-store-before '/^(thm ZdcStore$/,/^(/s/at N n ptr heap/at n n ptr heap/' ZdcStore
+mutate operand-path-store-after '/^(thm ZdcStore$/,/^(/s/at2 N2 n2 ptr2 heap2 pick/at2 N2 n2 ptr2 heap pick/' ZdcStore
+mutate operand-path-store-guard '/^(thm ZdcStore$/,/^(/s/vacant calls/vacant attempt/' ZdcStore
+mutate operand-path-store-transport '/^(thm ZdcStore$/,/^(/s/image distinct decode exit/rep distinct decode exit/' ZdcStore
+change_conclusion ZdcStore '/^(check ZdcStore$/,/^(/s/(R r t j y)/(R p t j y)/'
+change_conclusion ZdcStore '/^(check ZdcStore$/,/^(/s/(ZdcInsert m) succ ops fast j r McZero p/(ZdcInsert m) succ ops fast j r y p/'
+change_conclusion ZdcStore '/^(check ZdcStore$/,/^(/s/succ ops fast j r McZero p/succ ops fast j p McZero r/'
+change_conclusion ZdcStore '/^(check ZdcStore$/,/^(/s/flag R p s j w/flag R r s j w/'
+change_conclusion ZdcStore '/^(check ZdcStore$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdcStore '/^(check ZdcStore$/,/^(/s/(McLive s w)/(McLive p w)/'
+change_conclusion ZdcStore '/^(check ZdcStore$/,/^(/s/pick j w t y/pick j y t w/'
+change_conclusion ZdcStore '/^(check ZdcStore$/,/^(/s/(ZcyVacant idx F j)/(ZcyVacant idx G j)/'
+mutate operand-path-sound-eval '/^(thm ZdcSound$/,/^(/s/r p t j y at/r r t j y at/' ZdcSound
+mutate operand-path-sound-result '/^(thm ZdcSound$/,/^(/s/r p t j y at/r p t y j at/' ZdcSound
+mutate operand-path-sound-branch '/^(thm ZdcSound$/,/^(/s/vacant attempt arms live/vacant arms attempt live/' ZdcSound
+mutate operand-path-sound-lower '/^(thm ZdcSound$/,/^(/s/stride range lt eq rep/stride range lt eq image/' ZdcSound
+mutate operand-path-sound-previous '/^(thm ZdcSound$/,/^(/s/before tree/before attempt/' ZdcSound
+mutate operand-path-sound-signature '/^(thm ZdcSound$/,/^(/s/rank valid split/valid rank split/' ZdcSound
+mutate operand-path-sound-initial '/^(thm ZdcSound$/,/^(/s/initial empty before tree/initial empty before before/' ZdcSound
+mutate operand-path-sound-path '/^(thm ZdcSound$/,/^(/s/flag o r t j y/flag o p t j y/' ZdcSound
+mutate operand-path-sound-source '/^(thm ZdcSound$/,/^(/s/j y at N n ptr heap s/j y at N n ptr heap p/' ZdcSound
+mutate operand-path-sound-write '/^(thm ZdcSound$/,/^(/s/s w at2 N2 n2 ptr2 heap2/s w at2 N2 n2 ptr2 heap/' ZdcSound
+mutate operand-path-sound-closure '/^(thm ZdcSound$/,/^(/s/step size bound inside/step size bound lt/' ZdcSound
+change_conclusion ZdcSound '/^(check ZdcSound$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/'
+change_conclusion ZdcSound '/^(check ZdcSound$/,/^(/s/(VEq (KDen h (read r j) env) (KDen h (read t y) env))/(VEq (KDen h (read t y) env) (KDen h (read r j) env))/'
+change_conclusion ZdcSound '/^(check ZdcSound$/,/^(/s/(KDen h (read t y) env)/(KDen h (read r y) env)/'
+change_conclusion ZdcSound '/^(check ZdcSound$/,/^(/s/flag o r/flag o p/'
+change_conclusion ZdcSound '/^(check ZdcSound$/,/^(/s/succ ops fast j r McZero p/succ ops fast j r McZero t/'
+change_conclusion ZdcSound '/^(check ZdcSound$/,/^(/s/flag R p s j w/flag R r s j w/'
+change_conclusion ZdcSound '/^(check ZdcSound$/,/^(/s/(McSyntax (McRow r j))/(McSyntax (McRow t j))/'
+change_conclusion ZdcSound '/^(check ZdcSound$/,/^(/s/(MrValid h T)/(KHierarchy h)/'
+# Read the application and lambda branch through its common store.
+alter_beta() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    ./reflect beta < altered.mkt > changed
+    replace_fragment archive-beta "beta-$1" "$3"
+}
+refuse_beta() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    if cmp -s altered.mkt "$src/../terms.mkt"; then echo "Ineffective edit $1" >&2; exit 1; fi
+    rc=0
+    ./reflect beta < altered.mkt > changed || rc=$?
+    test "$rc" = 1 && test ! -s changed || { echo "Expected reader refusal for beta-$1" >&2; exit 1; }
+    count=$((count+1))
+}
+alter_beta eval-arg '/^fn head(/,/^}/s/evaluate(\&g,\&mut l,\&mut w,t,/evaluate(\&g,\&mut l,\&mut w,u.y,/' ZddRead
+alter_beta head-arg '/^fn head(/,/^}/s/,u.x,depth+1)/,u.y,depth+1)/' ZddRead
+alter_beta head-root '/^fn head(/,/^}/s/,u.x,depth+1)/,t,depth+1)/' ZddRead
+alter_beta build-reverse '/^fn head(/,/^}/s/APP,f,u.y,0/APP,u.y,f,0/' ZddRead
+alter_beta build-lambda '/^fn head(/,/^}/s/APP,f,u.y,0/LAM,f,u.y,0/' ZddRead
+alter_beta build-product '/^fn head(/,/^}/s/APP,f,u.y,0/PI,u.x,0,f/' ZddRead
+alter_beta test-rebuilt '/^fn head(/,/^}/s/kind(\&w,f) == LAM/kind(\&w,rebuilt) == LAM/' ZddRead
+alter_beta body-domain '/^fn head(/,/^}/s/body = second/body = first/' ZddRead
+alter_beta body-arg '/^fn head(/,/^}/s/body = second(\&w,f)/body = second(\&w,u.y)/' ZddRead
+alter_beta open-reverse '/^fn head(/,/^}/s/,body,u.y)/,u.y,body)/' ZddRead
+alter_beta open-other '/^fn head(/,/^}/s/,body,u.y)/,f,t)/' ZddRead
+alter_beta next-rebuilt '/^fn head(/,/^}/s/next = v;/next = rebuilt;/' ZddRead
+alter_beta next-body '/^fn head(/,/^}/s/next = v;/next = body;/' ZddRead
+alter_beta guard-ne '/^fn head(/,/^}/s/next == rebuilt/next != rebuilt/' ZddRead
+alter_beta guard-right '/^fn head(/,/^}/s/next == rebuilt/next == f/' ZddRead
+alter_beta guard-left '/^fn head(/,/^}/s/next == rebuilt/0 == rebuilt/' ZddRead
+alter_beta same-next '/^fn head(/,/^}/s/out = rebuilt;/out = next;/' ZddRead
+alter_beta retry-rebuilt '/^fn head(/,/^}/s/,next,depth+1)/,rebuilt,depth+1)/' ZddRead
+alter_beta eval-fun '/^fn head(/,/^}/s/evaluate(&g,&mut l,&mut w,t,/evaluate(\&g,\&mut l,\&mut w,u.x,/' ZddRead
+alter_beta head-zero '/^fn head(/,/^}/s/,u.x,depth+1)/,0,depth+1)/' ZddRead
+alter_beta build-source '/^fn head(/,/^}/s/APP,f,u.y,0/APP,u.x,u.y,0/' ZddRead
+alter_beta build-child '/^fn head(/,/^}/s/APP,f,u.y,0/APP,f,t,0/' ZddRead
+alter_beta build-last '/^fn head(/,/^}/s/APP,f,u.y,0/APP,f,u.y,u.x/' ZddRead
+alter_beta test-original '/^fn head(/,/^}/s/kind(&w,f) == LAM/kind(\&w,u.x) == LAM/' ZddRead
+alter_beta body-rebuilt '/^fn head(/,/^}/s/body = second(&w,f)/body = second(\&w,rebuilt)/' ZddRead
+alter_beta open-argument '/^fn head(/,/^}/s/,body,u.y)/,body,u.x)/' ZddRead
+alter_beta open-rebuilt '/^fn head(/,/^}/s/,body,u.y)/,rebuilt,u.y)/' ZddRead
+alter_beta next-root '/^fn head(/,/^}/s/next = v;/next = t;/' ZddRead
+alter_beta next-arg '/^fn head(/,/^}/s/next = v;/next = u.y;/' ZddRead
+alter_beta guard-reverse '/^fn head(/,/^}/s/next == rebuilt/rebuilt == next/' ZddRead
+alter_beta guard-child '/^fn head(/,/^}/s/next == rebuilt/next == u.y/' ZddRead
+alter_beta guard-always '/^fn head(/,/^}/s/next == rebuilt/next == next/' ZddRead
+alter_beta guard-zero '/^fn head(/,/^}/s/next == rebuilt/next != 0usize/' ZddRead
+alter_beta same-root '/^fn head(/,/^}/s/out = rebuilt;/out = t;/' ZddRead
+alter_beta same-original '/^fn head(/,/^}/s/out = rebuilt;/out = u.x;/' ZddRead
+alter_beta same-arg '/^fn head(/,/^}/s/out = rebuilt;/out = u.y;/' ZddRead
+alter_beta same-head '/^fn head(/,/^}/s/out = rebuilt;/out = f;/' ZddRead
+alter_beta same-zero '/^fn head(/,/^}/s/out = rebuilt;/out = 0usize;/' ZddRead
+alter_beta retry-root '/^fn head(/,/^}/s/,next,depth+1)/,t,depth+1)/' ZddRead
+alter_beta retry-original '/^fn head(/,/^}/s/,next,depth+1)/,u.x,depth+1)/' ZddRead
+alter_beta retry-arg '/^fn head(/,/^}/s/,next,depth+1)/,u.y,depth+1)/' ZddRead
+alter_beta retry-head '/^fn head(/,/^}/s/,next,depth+1)/,f,depth+1)/' ZddRead
+alter_beta retry-zero '/^fn head(/,/^}/s/,next,depth+1)/,0usize,depth+1)/' ZddRead
+refuse_beta lambda-tag '/^const LAM:/s/5/4/'
+refuse_beta constant-tag '/^const CST:/s/3/6/'
+refuse_beta app-tag '/^const APP:/s/6/7/'
+refuse_beta let-tag '/^const LET:/s/7/6/'
+refuse_beta projection-missing '/^const PROJ:/d'
+refuse_beta product-duplicate '/^const PI:/p'
+refuse_beta node-tag '/^fn node(/,/^}/s/tag: w.data\[i\]/tag: w.data[i+1]/'
+refuse_beta first-read '/^fn first(/s/i+1/i+2/'
+refuse_beta second-read '/^fn second(/s/i+2/i+1/'
+refuse_beta second-duplicate '/^fn second(/p'
+refuse_beta kind-read '/^fn kind(/s/data\[i\]/data[i+1]/'
+refuse_beta kind-arrow '/^fn kind(/s/->/- >/'
+refuse_beta head-depth '/^fn head(/,/^}/s/,u.x,depth+1)/,u.x,depth+2)/'
+refuse_beta retry-depth '/^fn head(/,/^}/s/,next,depth+1)/,next,depth+2)/'
+refuse_beta premature-rebuilt '/^fn head(/,/^}/s/APP,f,u.y,0/APP,rebuilt,u.y,0/'
+refuse_beta initial-next '/^fn head(/,/^}/s/let mut next = rebuilt;/let mut next = t;/'
+refuse_beta lambda-ne '/^fn head(/,/^}/s/kind(\&w,f) == LAM/kind(\&w,f) != LAM/'
+refuse_beta lambda-split '/^fn head(/,/^}/s/kind(\&w,f) == LAM/kind(\&w,f) = = LAM/'
+refuse_beta lambda-pi '/^fn head(/,/^}/s/kind(\&w,f) == LAM/kind(\&w,f) == PI/'
+refuse_beta body-read '/^fn head(/,/^}/s/let body = second/let body = third/'
+refuse_beta premature-v '/^fn head(/,/^}/s/,body,u.y)/,body,v)/'
+refuse_beta open-early '/^fn head(/,/^}/s/next = v;/next = v; return Some(t);/'
+refuse_beta else-write '/^fn head(/,/^}/s/next = expanded;/next = expanded; out = v;/'
+refuse_beta guard-split '/^fn head(/,/^}/s/next == rebuilt/next = = rebuilt/'
+refuse_beta guard-scope '/^fn head(/,/^}/s/next == rebuilt/next == v/'
+refuse_beta same-early '/^fn head(/,/^}/s/out = rebuilt;/out = rebuilt; return Some(t);/'
+refuse_beta retry-answer '/^fn head(/,/^}/s/out = v;/out = rebuilt;/'
+refuse_beta retry-scope '/^fn head(/,/^}/s/,next,depth+1)/,body,depth+1)/'
+refuse_beta build-early '/^fn head(/,/^}/s/let rebuilt = intern/return Some(f); let rebuilt = intern/'
+refuse_beta node-x '/^fn node(/,/^}/s/x: w.data\[i+1\]/x: w.data[i+2]/'
+refuse_beta node-y '/^fn node(/,/^}/s/y: w.data\[i+2\]/y: w.data[i+1]/'
+refuse_beta lambda-duplicate '/^const LAM:/p'
+refuse_beta duplicate '/^fn head(/s/^/fn head() {} /'
+refuse_beta free-test '/^fn head(/,/^}/s/t+4\] !=/t+4] ==/'
+refuse_beta hit-field '/^fn head(/,/^}/s/if w.data\[t+6\]/if w.data[t+7]/'
+refuse_beta fast-test '/^fn head(/,/^}/s/if fast != 0 {$/if fast == 0 {/'
+refuse_beta fast-offset '/^fn head(/,/^}/s/t+6\] = fast;/t+7] = fast;/'
+refuse_beta fast-result '/^fn head(/,/^}/s/return Some(fast);/return Some(t);/'
+refuse_beta common-offset '/^fn head(/,/^}/s/t+6\] = out;/t+7] = out;/'
+refuse_beta common-result '/^fn head(/,/^}/s/Some(out)$/Some(t)/'
+refuse_beta eval-callee '/^fn head(/,/^}/s/let fast = evaluate(/let fast = head(/'
+refuse_beta eval-scope '/^fn head(/,/^}/s/evaluate(&g,&mut l,&mut w,t,/evaluate(\&g,\&mut l,\&mut w,rebuilt,/'
+refuse_beta head-callee '/^fn head(/,/^}/s/let f = head(/let f = infer(/'
+refuse_beta head-scope '/^fn head(/,/^}/s/,u.x,depth+1)/,f,depth+1)/'
+refuse_beta build-code '/^fn head(/,/^}/s/APP,f,u.y,0/LET,f,u.y,0/'
+refuse_beta build-scope '/^fn head(/,/^}/s/APP,f,u.y,0/APP,f,body,0/'
+refuse_beta test-scope '/^fn head(/,/^}/s/kind(&w,f) == LAM/kind(\&w,body) == LAM/'
+refuse_beta body-scope '/^fn head(/,/^}/s/body = second(&w,f)/body = second(\&w,v)/'
+refuse_beta open-callee '/^fn head(/,/^}/s/let v = open_term(/let v = subst(/'
+refuse_beta next-absent '/^fn head(/,/^}/s/next = v;//'
+refuse_beta guard-operator '/^fn head(/,/^}/s/next == rebuilt/next >= rebuilt/'
+refuse_beta guard-split-ne '/^fn head(/,/^}/s/next == rebuilt/next ! = rebuilt/'
+refuse_beta same-scope '/^fn head(/,/^}/s/out = rebuilt;/out = body;/'
+refuse_beta retry-input '/^fn head(/,/^}/s/,next,depth+1)/,v,depth+1)/'
+refuse_beta retry-callee '/^fn head(/,/^}/s/let v = head(&g,&mut l,&mut w,next,/let v = infer(\&g,\&mut l,\&mut w,next,/'
+refuse_beta retry-early '/^fn head(/,/^}/s/out = v;/out = v; return Some(v);/'
+refuse_beta tick-store '/^fn tick(/,/^}/s/w.budget -= 1;/w.budget -= 1; w.data[4] = 1;/'
+refuse_beta tick-limit '/^fn tick(/,/^}/s/4096/4097/'
+refuse_beta tick-failure '/^fn tick(/,/^}/s/return None;/return Some(());/'
+refuse_beta tick-cost '/^fn tick(/,/^}/s/-= 1/-= 2/'
+refuse_beta tick-split '/^fn tick(/,/^}/s/-= 1/- = 1/'
+refuse_beta tick-alias '/^fn tick(/,/^}/s/w.budget -= 1;/w.next -= 1;/'
+refuse_beta trailing '/^fn head(/,/^}/s/^}$/unexpected; }/'
+mutate betaapp-path-read-order '/^(thm ZddRead$/,/^(/s/run (ZddBeta R word row eval build open j r p u v q s h b z w)/run (ZddBeta R word row eval build open j r p u q v s h b z w)/' ZddRead
+mutate betaapp-path-read-tag '/^(thm ZddRead$/,/^(/s/let tag (row r j Rw0)/let tag (row p j Rw0)/' ZddRead
+mutate betaapp-path-read-function '/^(thm ZddRead$/,/^(/s/let f (row r j Rw1)/let f (row r j Rw2)/' ZddRead
+mutate betaapp-path-read-operand '/^(thm ZddRead$/,/^(/s/let x (row r j Rw2)/let x (row v j Rw2)/' ZddRead
+mutate betaapp-path-read-let '/^(thm ZddRead$/,/^(/s/let notLet (Not (McWordEq tag (word Pk7)))/let notLet (Not (McWordEq tag (word Pk3)))/' ZddRead
+mutate betaapp-path-read-constant '/^(thm ZddRead$/,/^(/s/let notCst (Not (McWordEq tag (word Pk3)))/let notCst (McWordEq tag (word Pk3))/' ZddRead
+mutate betaapp-path-read-app '/^(thm ZddRead$/,/^(/s/let app (McWordEq tag (word Pk6))/let app (McWordEq tag (word Pk5))/' ZddRead
+mutate betaapp-path-read-eval '/^(thm ZddRead$/,/^(/s/let evaluated (eval j r McZero p)/let evaluated (eval j r w p)/' ZddRead
+mutate betaapp-path-read-child '/^(thm ZddRead$/,/^(/s/let first (R p u f h)/let first (R r u f h)/' ZddRead
+mutate betaapp-path-read-build '/^(thm ZddRead$/,/^(/s/let built (build u v (word Pk6) h x McZero b)/let built (build u v (word Pk6) f x McZero b)/' ZddRead
+mutate betaapp-path-read-lambda '/^(thm ZddRead$/,/^(/s/let lam (McWordEq (row v h Rw0)/let lam (McWordEq (row u h Rw0)/' ZddRead
+mutate betaapp-path-read-body '/^(thm ZddRead$/,/^(/s/let opened (open v q (row v h Rw2)/let opened (open v q (row v h Rw1)/' ZddRead
+mutate betaapp-path-read-argument '/^(thm ZddRead$/,/^(/s/(row v h Rw2) x z/(row v h Rw2) h z/' ZddRead
+mutate betaapp-path-read-collision '/^(thm ZddRead$/,/^(/s/let finish (ZdcTest (McWordEq z b)/let finish (ZdcTest (McWordEq z j)/' ZddRead
+mutate betaapp-path-read-answer '/^(thm ZddRead$/,/^(/s/(McWordEq b w) (MsReturn q s)/(McWordEq b z) (MsReturn q s)/' ZddRead
+mutate betaapp-path-read-idle '/^(thm ZddRead$/,/^(/s/(MsReturn q s)/(MsReturn v s)/' ZddRead
+mutate betaapp-path-read-recursive '/^(thm ZddRead$/,/^(/s/(R q s z w)/(R v s z w)/' ZddRead
+mutate betaapp-path-read-deliver '/^(thm ZddRead$/,/^(/s/take l c a zero head made kind/take l c a zero made head kind/' ZddRead
+change_conclusion ZddRead '/^(check ZddRead$/,/^(/s/j r p u v q s h b z w/j r p v u q s h b z w/'
+change_conclusion ZddRead '/^(check ZddRead$/,/^(/s/(Not (McWordEq tag (word Pk7)))//'
+change_conclusion ZddRead '/^(check ZddRead$/,/^(/s/(Not (McWordEq tag (word Pk3)))//'
+change_conclusion ZddRead '/^(check ZddRead$/,/^(/s/(McWordEq tag (word Pk6))/(McWordEq tag (word Pk7))/'
+change_conclusion ZddRead '/^(check ZddRead$/,/^(/s/(eval j r McZero p)/(eval j r McZero u)/'
+change_conclusion ZddRead '/^(check ZddRead$/,/^(/s/(R p u f h)/(R p u x h)/'
+change_conclusion ZddRead '/^(check ZddRead$/,/^(/s/(build u v (word Pk6) h x McZero b)/(build u v (word Pk6) h x McZero z)/'
+change_conclusion ZddRead '/^(check ZddRead$/,/^(/s/(row v h Rw0)/(row v h Rw1)/'
+change_conclusion ZddRead '/^(check ZddRead$/,/^(/s/(open v q (row v h Rw2) x z)/(open v q (row v h Rw2) x b)/'
+change_conclusion ZddRead '/^(check ZddRead$/,/^(/s/(McWordEq z b)/(McWordEq z w)/'
+change_conclusion ZddRead '/^(check ZddRead$/,/^(/s/(McWordEq b w)/(McWordEq j w)/'
+change_conclusion ZddRead '/^(check ZddRead$/,/^(/s/(R q s z w)/(R q s b w)/'
+mutate betaapp-path-view-key-key '/^(thm ZddDecode$/,/^(/s/let key (ZcnAKey code x y z)/let key (ZcnAKey code y x z)/' ZddDecode
+mutate betaapp-path-view-key-observation '/^(thm ZddDecode$/,/^(/s/let same (McSame (read s j))/let same (McSame (read r j))/' ZddDecode
+mutate betaapp-path-view-key-view '/^(thm ZddDecode$/,/^(/s/same (McView read s k)/same (McView read r k)/' ZddDecode
+mutate betaapp-path-view-key-shape '/^(thm ZddDecode$/,/^(/s/form x y z same/form x z y same/' ZddDecode
+mutate betaapp-path-view-key-prefix '/^(thm ZddDecode$/,/^(/s/McKeyKeep r s prefix j live unfold/McKeyKeep s r prefix j live unfold/' ZddDecode
+mutate betaapp-path-view-key-decoder '/^(thm ZddDecode$/,/^(/s/McUnfold read s j decode/McUnfold read s x decode/' ZddDecode
+mutate betaapp-path-view-key-live '/^(thm ZddDecode$/,/^(/s/McKeep r s prefix j live/McKeep r s prefix y live/' ZddDecode
+change_conclusion ZddDecode '/^(check ZddDecode$/,/^(/s/(McPrefix r s)//'
+change_conclusion ZddDecode '/^(check ZddDecode$/,/^(/s/(McDecode read s)/(McDecode read r)/'
+change_conclusion ZddDecode '/^(check ZddDecode$/,/^(/s/(ZddForm read s code make)//'
+change_conclusion ZddDecode '/^(check ZddDecode$/,/^(/s/(RwHit r j (ZcnAKey code x y z))/(RwHit r j (ZcnAKey code z y x))/'
+change_conclusion ZddDecode '/^(check ZddDecode$/,/^(/s/(make (read s x) (read s y))/(make (read s y) (read s x))/'
+mutate betaapp-path-view-fields-source '/^(thm ZddFields$/,/^(/s/let x (row r j Rw1)/let x (row s j Rw1)/' ZddFields
+mutate betaapp-path-view-fields-function '/^(thm ZddFields$/,/^(/s/let x (row r j Rw1)/let x (row r j Rw2)/' ZddFields
+mutate betaapp-path-view-fields-arg '/^(thm ZddFields$/,/^(/s/let y (row r j Rw2)/let y (row r j Rw3)/' ZddFields
+mutate betaapp-path-view-fields-third '/^(thm ZddFields$/,/^(/s/let z (row r j Rw3)/let z McZero/' ZddFields
+mutate betaapp-path-view-fields-head '/^(thm ZddFields$/,/^(/s/ZddDecode read r s j code x y z/ZddDecode read r s code j x y z/' ZddFields
+mutate betaapp-path-view-fields-tag '/^(thm ZddFields$/,/^(/s/tag fields (view j live)/tag fields (view x live)/' ZddFields
+change_conclusion ZddFields '/^(check ZddFields$/,/^(/s/(RwView row (RwArchive ZcnAKey) r)/(RwView row (RwArchive ZcnAKey) s)/'
+change_conclusion ZddFields '/^(check ZddFields$/,/^(/s/(McLive r j)//'
+change_conclusion ZddFields '/^(check ZddFields$/,/^(/s/(McWordEq (row r j Rw0) code)/(McWordEq (row r j Rw1) code)/'
+change_conclusion ZddFields '/^(check ZddFields$/,/^(/s/(read s (row r j Rw2))/(read r (row r j Rw2))/'
+mutate betaapp-model-view-key '/^(def ZddForm /,/^(/s/ZcnAKey code x y z/ZcnAKey code x y McZero/' ZddDecode
+mutate betaapp-model-view-layout '/^(def ZddForm /,/^(/s/ZcnAKey code x y z/ZcnKey code x y z/' ZddDecode
+mutate betaapp-model-view-switched '/^(def ZddForm /,/^(/s/make (read s x) (read s y)/make (read s y) (read s x)/' ZddDecode
+mutate betaapp-model-view-third '/^(def ZddForm /,/^(/s/make (read s x) (read s y)/make (read s x) (read s z)/' ZddDecode
+mutate betaapp-path-arms-same-state '/^(thm ZddSame$/,/^(/s/app u f x h node/app p f x h node/' ZddSame
+mutate betaapp-path-arms-same-function '/^(thm ZddSame$/,/^(/s/app u f x h node/app u h x h node/' ZddSame
+mutate betaapp-path-arms-same-argument '/^(thm ZddSame$/,/^(/s/app u f x h node/app u f h x node/' ZddSame
+mutate betaapp-path-arms-same-actual '/^(thm ZddSame$/,/^(/s/first rebuild answer/first rebuild node/' ZddSame
+mutate betaapp-path-arms-same-build '/^(thm ZddSame$/,/^(/s/rebuild (ZctSpan D g read word idx raw flag u s)/rebuild (ZctSpan D g read word idx raw flag p s)/' ZddSame
+mutate betaapp-path-arms-same-answer '/^(thm ZddSame$/,/^(/s/answer (McSame (read s w)/answer (McSame (read u w)/' ZddSame
+mutate betaapp-path-arms-same-decode '/^(thm ZddSame$/,/^(/s/let term (read s)/let term (read u)/' ZddSame
+mutate betaapp-path-arms-same-input '/^(thm ZddSame$/,/^(/s/node (McSame (read s j)/node (McSame (read p j)/' ZddSame
+mutate betaapp-path-arms-same-first '/^(thm ZddSame$/,/^(/s/first (R p u f h)/first (R p u f w)/' ZddSame
+change_conclusion ZddSame '/^(check ZddSame$/,/^(/s/flag u s/flag s u/'
+change_conclusion ZddSame '/^(check ZddSame$/,/^(/s/KApp (read s h) (read s x)/KApp (read s f) (read s x)/'
+change_conclusion ZddSame '/^(check ZddSame$/,/^(/s/(R p u f h)/(R p u x h)/'
+change_conclusion ZddSame '/^(check ZddSame$/,/^(/s/flag R p s j w/flag R u s j w/'
+change_conclusion ZddSame '/^(check ZddSame$/,/^(/s/flag R p s j w/flag R p s w j/'
+mutate betaapp-path-arms-reduce-state '/^(thm ZddReduce$/,/^(/s/beta u q f x h/beta q u f x h/' ZddReduce
+mutate betaapp-path-arms-reduce-function '/^(thm ZddReduce$/,/^(/s/beta u q f x h/beta u q h x f/' ZddReduce
+mutate betaapp-path-arms-reduce-argument '/^(thm ZddReduce$/,/^(/s/beta u q f x h/beta u q f a h/' ZddReduce
+mutate betaapp-path-arms-reduce-value '/^(thm ZddReduce$/,/^(/s/h a body z node first/h a z body node first/' ZddReduce
+mutate betaapp-path-arms-reduce-domain '/^(thm ZddReduce$/,/^(/s/lambda (McSame (read s h) (KLam (read s a)/lambda (McSame (read s h) (KLam (read s x)/' ZddReduce
+mutate betaapp-path-arms-reduce-interval '/^(thm ZddReduce$/,/^(/s/effect (ZctSpan D g read word idx raw flag u q)/effect (ZctSpan D g read word idx raw flag u s)/' ZddReduce
+mutate betaapp-path-arms-reduce-typing '/^(thm ZddReduce$/,/^(/s/typed (ZcsInput D g read s McI x a)/typed (ZcsInput D g read s McW x a)/' ZddReduce
+mutate betaapp-path-arms-reduce-opening '/^(thm ZddReduce$/,/^(/s/opening (MfGraphOpen (read s body) (read s x)/opening (MfGraphOpen (read s body) (read s a)/' ZddReduce
+mutate betaapp-path-arms-reduce-last '/^(thm ZddReduce$/,/^(/s/last (R q s z w)/last (R u s z w)/' ZddReduce
+mutate betaapp-path-arms-reduce-proof '/^(thm ZddReduce$/,/^(/s/lambda typed opening last/lambda opening typed last/' ZddReduce
+mutate betaapp-path-arms-reduce-decode '/^(thm ZddReduce$/,/^(/s/let term (read s)/let term (read u)/' ZddReduce
+mutate betaapp-path-arms-reduce-input '/^(thm ZddReduce$/,/^(/s/node (McSame (read s j)/node (McSame (read p j)/' ZddReduce
+mutate betaapp-path-arms-reduce-first '/^(thm ZddReduce$/,/^(/s/first (R p u f h)/first (R p u f w)/' ZddReduce
+change_conclusion ZddReduce '/^(check ZddReduce$/,/^(/s/flag u q/flag u s/'
+change_conclusion ZddReduce '/^(check ZddReduce$/,/^(/s/(R q s z w)/(R q s body w)/'
+change_conclusion ZddReduce '/^(check ZddReduce$/,/^(/s/(R p u f h)/(R p u x h)/'
+change_conclusion ZddReduce '/^(check ZddReduce$/,/^(/s/(ZcsInput D g read s McI x a)//'
+change_conclusion ZddReduce '/^(check ZddReduce$/,/^(/s/(KLam (read s a) (read s body))/(KPi (read s a) (read s body))/'
+change_conclusion ZddReduce '/^(check ZddReduce$/,/^(/s/(MfGraphOpen (read s body) (read s x) (read s z))/(MfGraphOpen (read s x) (read s body) (read s z))/'
+change_conclusion ZddReduce '/^(check ZddReduce$/,/^(/s/flag R p s j w/flag R u s j w/'
+change_conclusion ZddReduce '/^(check ZddReduce$/,/^(/s/flag R p s j w/flag R p s w j/'
+mutate betaapp-path-env-incoming '/^(thm ZddHead$/,/^(/s/ZdbInduct inj sep/ZdbInduct sep inj/' ZddHead
+mutate betaapp-path-env-result '/^(thm ZddHead$/,/^(/s/flag p u f h/flag p u h f/' ZddHead
+mutate betaapp-path-env-earlier '/^(thm ZddHead$/,/^(/s/split back tag separate codes tree/split back tag separate codes before/' ZddHead
+mutate betaapp-path-env-initial '/^(thm ZddHead$/,/^(/s/initial empty before step/initial empty step before/' ZddHead
+mutate betaapp-path-env-source '/^(thm ZddHead$/,/^(/s/flag o p u f h/flag o u p f h/' ZddHead
+mutate betaapp-path-env-opening '/^(thm ZddHead$/,/^(/s/(MmHead D g read f p h u)/(MmHead D g read h p f u)/' ZddHead
+mutate betaapp-path-env-head '/^(thm ZddHead$/,/^(/s/(head goal/(head (McLive p f)/' ZddHead
+mutate betaapp-path-env-output '/^(thm ZddHead$/,/^(/s/span out/span live/' ZddHead
+mutate betaapp-path-env-interval '/^(thm ZddHead$/,/^(/s/(McLive u h) span out/(McLive p h) span out/' ZddHead
+mutate betaapp-path-env-path '/^(thm ZddHead$/,/^(/s/(MmPath D g read p u)/(MmPath D g read u p)/' ZddHead
+change_conclusion ZddHead '/^(check ZddHead$/,/^(/s/(McLive u h)/(McLive p h)/'
+change_conclusion ZddHead '/^(check ZddHead$/,/^(/s/flag o p)/flag o u)/'
+change_conclusion ZddHead '/^(check ZddHead$/,/^(/s/flag) p u f h/flag) u p f h/'
+change_conclusion ZddHead '/^(check ZddHead$/,/^(/s/flag) p u f h/flag) p u h f/'
+change_conclusion ZddHead '/^(check ZddHead$/,/^(/s/flag p u)/flag u p)/'
+change_conclusion ZddHead '/^(check ZddHead$/,/^(/s/flag o)/flag u)/'
+mutate betaapp-model-env-initial '/^(def ZddEnv /,/^(/s/(McInit read o)/(McDecode read o)/' ZddHead
+mutate betaapp-model-env-codes '/^(def ZddEnv /,/^(/s/(ZcoCodes word flag)/BiInj/' ZddHead
+mutate betaapp-model-env-injectivity '/^(def ZddEnv /,/^(/s/BiInj BiSep/BiSep BiSep/' ZddHead
+mutate betaapp-model-env-zero '/^(def ZddEnv /,/^(/s/(m o McZero Rw0)/(m o McZero Rw1)/' ZddHead
+mutate betaapp-model-env-tag '/^(def ZddEnv /,/^(/s/(word Pk16) ZcnEquivTag/(word Pk5) ZcnEquivTag/' ZddHead
+mutate betaapp-model-env-split '/^(def ZddEnv /,/^(/s/BiSep DzSplit/BiSep BiSep/' ZddHead
+mutate betaapp-path-incoming-zero '/^(thm ZddIncoming$/,/^(/s/(RwId McZero) evaluated/(RwId j) evaluated/' ZddIncoming
+mutate betaapp-path-incoming-time '/^(thm ZddIncoming$/,/^(/s/fast j r McZero p/fast j p McZero r/' ZddIncoming
+mutate betaapp-path-incoming-nonzero '/^(thm ZddIncoming$/,/^(/s/(ZdcNonzero m)/(RwId McZero)/' ZddIncoming
+mutate betaapp-path-incoming-order '/^(thm ZddIncoming$/,/^(/s/fast j r p trace/fast j p r trace/' ZddIncoming
+mutate betaapp-path-incoming-idle '/^(thm ZddIncoming$/,/^(/s/(ZcyIdle D g read word idx raw flag r)/(ZcyIdle D g read word idx raw flag p)/' ZddIncoming
+mutate betaapp-path-incoming-return '/^(thm ZddIncoming$/,/^(/s/same (ZctSpan D g read word idx raw flag r)/same (ZctSpan D g read word idx raw flag p)/' ZddIncoming
+mutate betaapp-path-incoming-span '/^(thm ZddIncoming$/,/^(/s/flag o r p initial/flag o p r initial/' ZddIncoming
+mutate betaapp-path-incoming-before '/^(thm ZddIncoming$/,/^(/s/initial empty before/initial empty evaluated/' ZddIncoming
+mutate betaapp-path-incoming-probe '/^(thm ZddIncoming$/,/^(/s/flag) r p/flag) p r/' ZddIncoming
+mutate betaapp-path-incoming-child '/^(thm ZddIncoming$/,/^(/s/flag a b x z/flag a b z x/' ZddIncoming
+mutate betaapp-path-incoming-heap '/^(thm ZddIncoming$/,/^(/s/flag a b x z/flag b a x z/' ZddIncoming
+mutate betaapp-path-incoming-code '/^(thm ZddIncoming$/,/^(/s/split back tag separate codes/split back tag codes separate/' ZddIncoming
+change_conclusion ZddIncoming '/^(check ZddIncoming$/,/^(/s/fast j r McZero p/fast j r j p/'
+change_conclusion ZddIncoming '/^(check ZddIncoming$/,/^(/s/fast j r McZero p/fast j p McZero r/'
+change_conclusion ZddIncoming '/^(check ZddIncoming$/,/^(/s/flag r p)/flag p r)/'
+change_conclusion ZddIncoming '/^(check ZddIncoming$/,/^(/s/flag o r)/flag o p)/'
+change_conclusion ZddIncoming '/^(check ZddIncoming$/,/^(/s/succ ops fast j r/succ word fast j r/'
+change_conclusion ZddIncoming '/^(check ZddIncoming$/,/^(/s/flag o)/flag p)/'
+mutate betaapp-path-last-guard '/^(thm ZddLast$/,/^(/s/ZdcBranch (McWordEq z b)/ZdcBranch (McWordEq w b)/' ZddLast
+mutate betaapp-path-last-same '/^(thm ZddLast$/,/^(/s/(MsReturn q s)) (R q s z w)/(MsReturn s q)) (R q s z w)/' ZddLast
+mutate betaapp-path-last-first '/^(thm ZddLast$/,/^(/s/(bw (McLive q)/(zb (McLive q)/' ZddLast
+mutate betaapp-path-last-handle '/^(thm ZddLast$/,/^(/s/(zb (McLive q) live)/(bw (McLive q) live)/' ZddLast
+mutate betaapp-path-last-live '/^(thm ZddLast$/,/^(/s/(McLive t w)/(McLive s w)/' ZddLast
+mutate betaapp-path-last-interval '/^(thm ZddLast$/,/^(/s/flag q t)/flag s t)/' ZddLast
+mutate betaapp-path-last-idle '/^(thm ZddLast$/,/^(/s/flag q)$/flag s)/' ZddLast
+mutate betaapp-path-last-subcall '/^(thm ZddLast$/,/^(/s/flag o q s z w/flag o q s w z/' ZddLast
+mutate betaapp-path-last-history '/^(thm ZddLast$/,/^(/s/env before next/env next before/' ZddLast
+mutate betaapp-path-last-start '/^(thm ZddLast$/,/^(/s/different (Not (McWordEq z b))/different (McWordEq z b)/' ZddLast
+change_conclusion ZddLast '/^(check ZddLast$/,/^(/s/(McLive q z)/(McLive s z)/'
+change_conclusion ZddLast '/^(check ZddLast$/,/^(/s/(McLive s w)/(McLive q w)/'
+change_conclusion ZddLast '/^(check ZddLast$/,/^(/s/(McWordEq z b)/(McWordEq w b)/'
+change_conclusion ZddLast '/^(check ZddLast$/,/^(/s/(McWordEq b w)/(McWordEq z w)/'
+change_conclusion ZddLast '/^(check ZddLast$/,/^(/s/(MsReturn q s)/(MsReturn s q)/'
+change_conclusion ZddLast '/^(check ZddLast$/,/^(/s/(R q s z w)/(R q s w z)/'
+change_conclusion ZddLast '/^(check ZddLast$/,/^(/s/flag o q)/flag o s)/'
+mutate betaapp-path-info-state-prior '/^(thm ZddInfo$/,/^(/s/ZcuInitial inj sep D g read word idx raw flag o r/ZcuInitial inj sep D g read word idx raw flag o s/' ZddInfo
+mutate betaapp-path-info-state-init '/^(thm ZddInfo$/,/^(/s/codes initial empty before goal/codes initial before goal/' ZddInfo
+mutate betaapp-path-info-state-link '/^(thm ZddInfo$/,/^(/s/ZcuPath inj sep D g read word idx raw flag r s/ZcuPath inj sep D g read word idx raw flag s r/' ZddInfo
+mutate betaapp-path-info-state-interval '/^(thm ZddInfo$/,/^(/s/clean interval goal/clean before goal/' ZddInfo
+mutate betaapp-path-info-state-reachable '/^(thm ZddInfo$/,/^(/s/MmAfter D g read r s start path/MmAfter D g read r r start path/' ZddInfo
+mutate betaapp-path-info-state-prefix '/^(thm ZddInfo$/,/^(/s/MxPrefixPath B g read r s path/MxPrefixPath B g read s r path/' ZddInfo
+mutate betaapp-path-info-state-final '/^(thm ZddInfo$/,/^(/s/MxCoherent B g read s reached info/MxCoherent B g read r reached info/' ZddInfo
+mutate betaapp-path-info-state-stable '/^(thm ZddInfo$/,/^(/s/MmUnchanged D g read r s start path/MmUnchanged D g read r s reached path/' ZddInfo
+change_conclusion ZddInfo '/^(check ZddInfo$/,/^(/s/(ZddEnv read word idx raw flag o)//'
+change_conclusion ZddInfo '/^(check ZddInfo$/,/^(/s/(ZctSpan D g read word idx raw flag o r)/(ZctSpan D g read word idx raw flag o s)/'
+change_conclusion ZddInfo '/^(check ZddInfo$/,/^(/s/(ZctSpan D g read word idx raw flag r s)//'
+change_conclusion ZddInfo '/^(check ZddInfo$/,/^(/s/(McPrefix r s)/(McPrefix s r)/'
+change_conclusion ZddInfo '/^(check ZddInfo$/,/^(/s/(McDecode read s)/(McDecode read o)/'
+change_conclusion ZddInfo '/^(check ZddInfo$/,/^(/s/(McLive r x)/(McLive s x)/'
+mutate betaapp-path-info-move-direction '/^(thm ZddMove$/,/^(/s/McReverse (read s i) (read q i)/McReverse (read q i) (read s i)/' ZddMove
+mutate betaapp-path-info-move-term '/^(thm ZddMove$/,/^(/s/move body liveBody/move body liveX/' ZddMove
+mutate betaapp-path-info-move-arg '/^(thm ZddMove$/,/^(/s/move x liveX/move x liveZ/' ZddMove
+mutate betaapp-path-info-move-answer '/^(thm ZddMove$/,/^(/s/move z liveZ/move body liveZ/' ZddMove
+mutate betaapp-path-info-move-middle '/^(thm ZddMove$/,/^(/s/MfGraphOpen (read s body) a (read q z)/MfGraphOpen (read s body) a (read s z)/' ZddMove
+change_conclusion ZddMove '/^(check ZddMove$/,/^(/s/(McLive q body)//'
+change_conclusion ZddMove '/^(check ZddMove$/,/^(/s/(McLive q x)//'
+change_conclusion ZddMove '/^(check ZddMove$/,/^(/s/(McLive q z)//'
+change_conclusion ZddMove '/^(check ZddMove$/,/^(/s/(MsUnchanged read i q s)/(MsUnchanged read i s q)/'
+change_conclusion ZddMove '/^(check ZddMove$/,/^(/s/(MfGraphOpen (read q body) (read q x) (read q z))/(MfGraphOpen (read q body) (read q z) (read q x))/'
+change_conclusion ZddMove '/^(check ZddMove$/,/^(/s/(MfGraphOpen (read s body) (read s x) (read s z))/(MfGraphOpen (read s x) (read s body) (read s z))/'
+mutate betaapp-path-finish-app '/^(thm ZddFinish$/,/^(/s/app (McSame (read s j)/app (McSame (read p j)/' ZddFinish
+mutate betaapp-path-finish-child '/^(thm ZddFinish$/,/^(/s/first (R p u f h)/first (R p u x h)/' ZddFinish
+mutate betaapp-path-finish-prefix '/^(thm ZddFinish$/,/^(/s/spanUQ (ZctSpan D g read word idx raw flag u q)/spanUQ (ZctSpan D g read word idx raw flag p q)/' ZddFinish
+mutate betaapp-path-finish-tail '/^(thm ZddFinish$/,/^(/s/spanQS (ZctSpan D g read word idx raw flag q s)/spanQS (ZctSpan D g read word idx raw flag u s)/' ZddFinish
+mutate betaapp-path-finish-rebuild '/^(thm ZddFinish$/,/^(/s/rebuilt (McSame (read s b)/rebuilt (McSame (read q b)/' ZddFinish
+mutate betaapp-path-finish-domain '/^(thm ZddFinish$/,/^(/s/lam (McSame (read s h) (KLam (read s a)/lam (McSame (read s h) (KLam (read s x)/' ZddFinish
+mutate betaapp-path-finish-open '/^(thm ZddFinish$/,/^(/s/opening (MfGraphOpen (read s body) (read s x)/opening (MfGraphOpen (read s x) (read s body)/' ZddFinish
+mutate betaapp-path-finish-guard '/^(thm ZddFinish$/,/^(/s/ZdcBranch (McWordEq z b)/ZdcBranch (McWordEq b z)/' ZddFinish
+mutate betaapp-path-finish-return '/^(thm ZddFinish$/,/^(/s/answer (left/answer (right/' ZddFinish
+mutate betaapp-path-finish-join '/^(thm ZddFinish$/,/^(/s/q s spanUQ spanQS/q s spanQS spanUQ/' ZddFinish
+mutate betaapp-path-finish-same '/^(thm ZddFinish$/,/^(/s/flag R p u s j w f x h app first/flag R p q s j w f x h app first/' ZddFinish
+mutate betaapp-path-finish-transport '/^(thm ZddFinish$/,/^(/s/(answer (fn t MsWord (McSame (read s t)/(answer (fn t MsWord (McSame (read s b)/' ZddFinish
+mutate betaapp-path-finish-updated '/^(thm ZddFinish$/,/^(/s/flag R p u q s j w f x h a body z/flag R p u q s j w f x h a body b/' ZddFinish
+mutate betaapp-path-finish-interval '/^(thm ZddFinish$/,/^(/s/spanUQ lam (typed changed)/spanQS lam (typed changed)/' ZddFinish
+mutate betaapp-path-finish-typed '/^(thm ZddFinish$/,/^(/s/(typed changed) opening last/typed opening last/' ZddFinish
+mutate betaapp-path-finish-premise '/^(thm ZddFinish$/,/^(/s/typed (-> (Not (McWordEq z b))/typed (-> (Not (McWordEq z w))/' ZddFinish
+mutate betaapp-path-finish-last '/^(thm ZddFinish$/,/^(/s/last (R q s z w)/last (R u s z w)/' ZddFinish
+change_conclusion ZddFinish '/^(check ZddFinish$/,/^(/s/(ZdcTest (McWordEq z b)/(ZdcTest (McWordEq h b)/'
+change_conclusion ZddFinish '/^(check ZddFinish$/,/^(/s/(And (McWordEq b w) (MsReturn q s))/(And (McWordEq z w) (MsReturn q s))/'
+change_conclusion ZddFinish '/^(check ZddFinish$/,/^(/s/(MsReturn q s)/(MsReturn u s)/'
+change_conclusion ZddFinish '/^(check ZddFinish$/,/^(/s/(R q s z w)/(R q s b w)/'
+change_conclusion ZddFinish '/^(check ZddFinish$/,/^(/s/(-> (Not (McWordEq z b)) (ZcsInput D g read s McI x a))/(-> (McWordEq z b) (ZcsInput D g read s McI x a))/'
+change_conclusion ZddFinish '/^(check ZddFinish$/,/^(/s/(ZcsInput D g read s McI x a)/(ZcsInput D g read s McI a x)/'
+change_conclusion ZddFinish '/^(check ZddFinish$/,/^(/s/flag R p s j w/flag R u s j w/'
+change_conclusion ZddFinish '/^(check ZddFinish$/,/^(/s/flag R p s j w/flag R p s w j/'
+mutate betaapp-model-path-rebuild-entry '/^(def ZddRebuild /,/^(/s/raw flag u v/raw flag v u/' ZddPath
+mutate betaapp-model-path-rebuild-image '/^(def ZddRebuild /,/^(/s/(RwArchive ZcnAKey) v/(RwArchive ZcnAKey) u/' ZddPath
+mutate betaapp-model-path-rebuild-position '/^(def ZddRebuild /,/^(/s/RwHit v b/RwHit u b/' ZddPath
+mutate betaapp-model-path-rebuild-result '/^(def ZddRebuild /,/^(/s/RwHit v b/RwHit v h/' ZddPath
+mutate betaapp-model-path-rebuild-children '/^(def ZddRebuild /,/^(/s/ZcnAKey code h x pad/ZcnAKey code x h pad/' ZddPath
+mutate betaapp-model-path-rebuild-padding '/^(def ZddRebuild /,/^(/s/ZcnAKey code h x pad/ZcnAKey code h x x/' ZddPath
+mutate betaapp-model-path-opening-effects '/^(def ZddOpening /,/^(/s/raw flag v q/raw flag q v/' ZddPath
+mutate betaapp-model-path-opening-body '/^(def ZddOpening /,/^(/s/(McLive q body)/(McLive v body)/' ZddPath
+mutate betaapp-model-path-opening-argument '/^(def ZddOpening /,/^(/s/(McLive q x)/(McLive v x)/' ZddPath
+mutate betaapp-model-path-opening-live '/^(def ZddOpening /,/^(/s/(McLive q z)//' ZddPath
+mutate betaapp-model-path-opening-order '/^(def ZddOpening /,/^(/s/(read q body) (read q x)/(read q x) (read q body)/' ZddPath
+mutate betaapp-model-path-opening-output '/^(def ZddOpening /,/^(/s/(read q z)/(read v z)/' ZddPath
+mutate betaapp-path-path-root '/^(thm ZddPath$/,/^(/s/let f (m r j Rw1)/let f (m r j Rw2)/' ZddPath
+mutate betaapp-path-path-arg '/^(thm ZddPath$/,/^(/s/let x (m r j Rw2)/let x (m p j Rw2)/' ZddPath
+mutate betaapp-path-path-domain '/^(thm ZddPath$/,/^(/s/let a (m v h Rw1)/let a (m u h Rw1)/' ZddPath
+mutate betaapp-path-path-body '/^(thm ZddPath$/,/^(/s/let body (m v h Rw2)/let body (m v h Rw1)/' ZddPath
+mutate betaapp-path-path-guard '/^(thm ZddPath$/,/^(/s/typed (-> (Not (McWordEq z b))/typed (-> (McWordEq z b)/' ZddPath
+mutate betaapp-path-path-start '/^(thm ZddPath$/,/^(/s/join o r p before rp/join o r p rp before/' ZddPath
+mutate betaapp-path-path-first '/^(thm ZddPath$/,/^(/s/o p u f h env op first goal/o p u x h env op first goal/' ZddPath
+mutate betaapp-path-path-pre-build '/^(thm ZddPath$/,/^(/s/join o p u op pu/join o p u op rp/' ZddPath
+mutate betaapp-path-path-built '/^(thm ZddPath$/,/^(/s/join o u v ou uv/join o u v op uv/' ZddPath
+mutate betaapp-path-path-pre-open '/^(thm ZddPath$/,/^(/s/join o v q ov vq/join o v q ou vq/' ZddPath
+mutate betaapp-path-path-last '/^(thm ZddPath$/,/^(/s/o q s z b w env oq liveZ finish goal/o q s b z w env oq liveZ finish goal/' ZddPath
+mutate betaapp-path-path-head-live '/^(thm ZddPath$/,/^(/s/env oq liveZ finish goal/env oq liveBody finish goal/' ZddPath
+mutate betaapp-path-path-suffix '/^(thm ZddPath$/,/^(/s/join v q s vq qs/join v q s vq vq/' ZddPath
+mutate betaapp-path-path-through '/^(thm ZddPath$/,/^(/s/join p u s pu/join p u s rp/' ZddPath
+mutate betaapp-path-path-original '/^(thm ZddPath$/,/^(/s/o r s env before rs goal/o r s env op rs goal/' ZddPath
+mutate betaapp-path-path-middle '/^(thm ZddPath$/,/^(/s/o u v env ou uv goal/o u v env ov uv goal/' ZddPath
+mutate betaapp-path-path-rebuilt '/^(thm ZddPath$/,/^(/s/o v s env ov vs goal/o v s env ov qs goal/' ZddPath
+mutate betaapp-path-path-final '/^(thm ZddPath$/,/^(/s/o q s env oq qs goal/o q s env ov qs goal/' ZddPath
+mutate betaapp-path-path-children '/^(thm ZddPath$/,/^(/s/s j w f x h a body z b/s j w x f h a body z b/' ZddPath
+mutate betaapp-path-path-finish '/^(thm ZddPath$/,/^(/s/s j w f x h a body z b/s j w f x h a body b z/' ZddPath
+mutate betaapp-path-path-app '/^(thm ZddPath$/,/^(/s/ZddFields m read r s j (word Pk6)/ZddFields m read p s j (word Pk6)/' ZddPath
+mutate betaapp-path-path-middle-span '/^(thm ZddPath$/,/^(/s/first (join u v q uv vq) qs/first (join u v q vq uv) qs/' ZddPath
+mutate betaapp-path-path-decode '/^(thm ZddPath$/,/^(/s/ZddDecode read v s b (word Pk6) h x/ZddDecode read v s b (word Pk6) f x/' ZddPath
+mutate betaapp-path-path-lambda '/^(thm ZddPath$/,/^(/s/ZddFields m read v s h (word Pk5) KLam/ZddFields m read v s h (word Pk5) KApp/' ZddPath
+mutate betaapp-path-path-keep '/^(thm ZddPath$/,/^(/s/McKeep u v keep h liveH/McKeep u v keep b liveH/' ZddPath
+mutate betaapp-path-path-transport '/^(thm ZddPath$/,/^(/s/ZddMove read q s body x z/ZddMove read v s body x z/' ZddPath
+mutate betaapp-path-path-graph '/^(thm ZddPath$/,/^(/s/stable liveBody liveX liveZ graph/stable liveX liveBody liveZ graph/' ZddPath
+mutate betaapp-path-path-branches '/^(thm ZddPath$/,/^(/s/typed finish)/finish typed)/' ZddPath
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/(ZddEnv read word idx raw flag o)/(ZddEnv read word idx raw flag r)/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/ZddForm read s (word Pk6) KApp/ZddForm read r (word Pk6) KApp/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/(Not (McWordEq z b))/(McWordEq z b)/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/(ZcsInput D g read s McI x a)/(ZcsInput D g read s McI a x)/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/(McLive r j)/(McLive s j)/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/raw flag r p/raw flag p r/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/(R p u f h)/(R r u f h)/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/u v (word Pk6) h x McZero b/u v (word Pk6) f x McZero b/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/(m v h Rw0) (word Pk5)/(m u h Rw0) (word Pk5)/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/v q body x z/v q x body z/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/(McWordEq b w)/(McWordEq z w)/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/(MsReturn q s)/(MsReturn v s)/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/(R q s z w)/(R q s b w)/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/flag R p s j w/flag R r s j w/'
+change_conclusion ZddPath '/^(check ZddPath$/,/^(/s/(McLive s w)/(McLive q w)/'
+mutate betaapp-path-layout-heap '/^(thm ZddLayout$/,/^(/s/raw flag word idx at N F r/raw flag word idx at n F r/' ZddLayout
+mutate betaapp-path-layout-view '/^(thm ZddLayout$/,/^(/s/idx at N F r stride range rep/idx at N F r stride rep range/' ZddLayout
+mutate betaapp-path-layout-start '/^(thm ZddLayout$/,/^(/s/flag r j at N n/flag r j at n N/' ZddLayout
+mutate betaapp-path-layout-guard '/^(thm ZddLayout$/,/^(/s/lt eq rep vacant/lt eq rep syntax/' ZddLayout
+mutate betaapp-path-layout-word '/^(thm ZddLayout$/,/^(/s/(m r j Rw6)/(m r j Rw7)/' ZddLayout
+mutate betaapp-path-layout-input '/^(thm ZddLayout$/,/^(/s/(BiS (idx j))/(idx j)/' ZddLayout
+mutate betaapp-path-layout-other '/^(thm ZddLayout$/,/^(/s/(left (RwView/(right (RwView/' ZddLayout
+mutate betaapp-path-layout-domain '/^(thm ZddLayout$/,/^(/s/(McLive r j)/(McLive r McZero)/' ZddLayout
+mutate betaapp-path-layout-ptr '/^(thm ZddLayout$/,/^(/s/(FbAt ptr heap)/(FbAt ptr word)/' ZddLayout
+change_conclusion ZddLayout '/^(check ZddLayout$/,/^(/s/(McLive r j)/(McLive r McZero)/'
+change_conclusion ZddLayout '/^(check ZddLayout$/,/^(/s/(BiLt n N)/(BiLt N n)/'
+change_conclusion ZddLayout '/^(check ZddLayout$/,/^(/s/(FvAddr word at n)/(FvAddr word at N)/'
+change_conclusion ZddLayout '/^(check ZddLayout$/,/^(/s/(ZcyVacant idx F j)/(ZcyVacant idx F McZero)/'
+change_conclusion ZddLayout '/^(check ZddLayout$/,/^(/s/(RwArchive ZcnAKey)/(RwArchive ZcnKey)/'
+change_conclusion ZddLayout '/^(check ZddLayout$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk5)/'
+mutate betaapp-path-found-state '/^(thm ZddFound$/,/^(/s/RwInternHit m ZcnAKey u/RwInternHit m ZcnAKey v/' ZddFound
+mutate betaapp-path-found-tag '/^(thm ZddFound$/,/^(/s/ZcnAKey u code h x pad first b/ZcnAKey u pad h x code first b/' ZddFound
+mutate betaapp-path-found-children '/^(thm ZddFound$/,/^(/s/ZcnAKey u code h x pad first b/ZcnAKey u code x h pad first b/' ZddFound
+mutate betaapp-path-found-padding '/^(thm ZddFound$/,/^(/s/ZcnAKey u code h x pad first b/ZcnAKey u code h x x first b/' ZddFound
+mutate betaapp-path-found-chain '/^(thm ZddFound$/,/^(/s/first b view links ptr seek/b first view links ptr seek/' ZddFound
+mutate betaapp-path-found-evidence '/^(thm ZddFound$/,/^(/s/view links ptr seek/view links seek ptr/' ZddFound
+mutate betaapp-path-found-idle '/^(thm ZddFound$/,/^(/s/ZcyIdle D g read word idx raw flag u/ZcyIdle D g read word idx raw flag v/' ZddFound
+mutate betaapp-path-found-transfer '/^(thm ZddFound$/,/^(/s/flag u t code h x pad b/flag u u code h x pad b/' ZddFound
+mutate betaapp-path-found-live '/^(thm ZddFound$/,/^(/s/hit (RwHit u b/hit (RwHit u first/' ZddFound
+mutate betaapp-path-found-view '/^(thm ZddFound$/,/^(/s/shape (RwView m (RwArchive ZcnAKey) u)/shape (RwView m (RwArchive ZcnAKey) v)/' ZddFound
+mutate betaapp-path-found-pointer '/^(thm ZddFound$/,/^(/s/ptr (RwPointer u first)/ptr (RwPointer u b)/' ZddFound
+mutate betaapp-path-found-link '/^(thm ZddFound$/,/^(/s/links (RwLinks m Rw8 u)/links (RwLinks m Rw7 u)/' ZddFound
+mutate betaapp-path-found-return '/^(thm ZddFound$/,/^(/s/unchanged (MsReturn u v)/unchanged (MsReturn v u)/' ZddFound
+change_conclusion ZddFound '/^(check ZddFound$/,/^(/s/(RwPointer u first)/(RwPointer u b)/'
+change_conclusion ZddFound '/^(check ZddFound$/,/^(/s/(RwGateAt RwAGate code h x pad)/(RwGateAt RwAGate code x h pad)/'
+change_conclusion ZddFound '/^(check ZddFound$/,/^(/s/flag u v)/flag v u)/'
+change_conclusion ZddFound '/^(check ZddFound$/,/^(/s/(RwView m (RwArchive ZcnAKey) v)/(RwView m (RwArchive ZcnAKey) u)/'
+change_conclusion ZddFound '/^(check ZddFound$/,/^(/s/(RwHit v b/(RwHit v first/'
+change_conclusion ZddFound '/^(check ZddFound$/,/^(/s/(ZcnAKey code h x pad)/(ZcnAKey code h x h)/'
+mutate betaapp-path-fresh-reach '/^(thm ZddFresh$/,/^(/s/let live (grew (McLive v b)/let live (grew (McLive u b)/' ZddFresh
+mutate betaapp-path-fresh-row '/^(thm ZddFresh$/,/^(/s/RwKeyStore m archive v b row post live/RwKeyStore m archive v h row post live/' ZddFresh
+mutate betaapp-path-fresh-view '/^(thm ZddFresh$/,/^(/s/RwKeyStore m archive v b row post live/RwKeyStore m archive v b row pre live/' ZddFresh
+mutate betaapp-path-fresh-fresh '/^(thm ZddFresh$/,/^(/s/RwWritten m u v b row write/RwWritten m v u b row write/' ZddFresh
+mutate betaapp-path-fresh-code '/^(thm ZddFresh$/,/^(/s/emit b code h x pad/emit b h code x pad/' ZddFresh
+mutate betaapp-path-fresh-handle '/^(thm ZddFresh$/,/^(/s/emit b code h x pad/emit p code h x pad/' ZddFresh
+mutate betaapp-path-fresh-children '/^(thm ZddFresh$/,/^(/s/emit b code h x pad/emit b code x h pad/' ZddFresh
+mutate betaapp-path-fresh-link '/^(thm ZddFresh$/,/^(/s/pad l f p a c d grew/pad l f a p c d grew/' ZddFresh
+mutate betaapp-path-fresh-memo '/^(thm ZddFresh$/,/^(/s/pre post before after zero links/pre post after before zero links/' ZddFresh
+mutate betaapp-path-fresh-empty '/^(thm ZddFresh$/,/^(/s/zero links ptr older decode/links ptr older decode/' ZddFresh
+mutate betaapp-path-fresh-age '/^(thm ZddFresh$/,/^(/s/links ptr older decode/links ptr decode/' ZddFresh
+mutate betaapp-path-fresh-effect '/^(thm ZddFresh$/,/^(/s/alloc u v step/alloc v u step/' ZddFresh
+mutate betaapp-path-fresh-lookup '/^(thm ZddFresh$/,/^(/s/(RwHit v b key) post/(RwHit v b key) pre/' ZddFresh
+mutate betaapp-path-fresh-witness '/^(thm ZddFresh$/,/^(/s/(RwEqual (McRow v b) key) live stored/(RwEqual (McRow v b) key) live write/' ZddFresh
+change_conclusion ZddFresh '/^(check ZddFresh$/,/^(/s/(RwGrew u v b)//'
+change_conclusion ZddFresh '/^(check ZddFresh$/,/^(/s/(RwWrite m u v b row)//'
+change_conclusion ZddFresh '/^(check ZddFresh$/,/^(/s/(RwAStore code h x pad l f p a c d)/(RwAStore code x h pad l f p a c d)/'
+change_conclusion ZddFresh '/^(check ZddFresh$/,/^(/s/(RwView m (RwArchive ZcnAKey) v)//'
+change_conclusion ZddFresh '/^(check ZddFresh$/,/^(/s/(RwMemos m Rw6 Rw7 flag u)/(RwMemos m Rw7 Rw6 flag u)/'
+change_conclusion ZddFresh '/^(check ZddFresh$/,/^(/s/(RwZero flag)//'
+change_conclusion ZddFresh '/^(check ZddFresh$/,/^(/s/(RwLinks m Rw8 u)//'
+change_conclusion ZddFresh '/^(check ZddFresh$/,/^(/s/(RwPointer u p)//'
+change_conclusion ZddFresh '/^(check ZddFresh$/,/^(/s/(McOlder u (ZcnAKey code h x pad))//'
+change_conclusion ZddFresh '/^(check ZddFresh$/,/^(/s/(McDecode read v)/(McDecode read u)/'
+change_conclusion ZddFresh '/^(check ZddFresh$/,/^(/s/(ZddRebuild D g read word idx raw flag u v code h x pad b)/(ZddRebuild D g read word idx raw flag u v code h x pad p)/'
+mutate betaapp-path-intern-first '/^(thm ZddRebuilt$/,/^(/s/(ZddFound D/(ZddFresh D/' ZddRebuilt
+mutate betaapp-path-intern-new '/^(thm ZddRebuilt$/,/^(/s/(ZddFresh D/(ZddFound D/' ZddRebuilt
+mutate betaapp-path-intern-child '/^(thm ZddRebuilt$/,/^(/s/ZddFound D g read word idx raw flag u v code h x/ZddFound D g read word idx raw flag u v code x h/' ZddRebuilt
+mutate betaapp-path-intern-payload '/^(thm ZddRebuilt$/,/^(/s/ZddFresh D g read word idx raw flag u v code h x/ZddFresh D g read word idx raw flag u v code x h/' ZddRebuilt
+mutate betaapp-path-intern-stored '/^(thm ZddRebuilt$/,/^(/s/flag u v code h x pad b/flag u v code h x pad h/' ZddRebuilt
+mutate betaapp-path-intern-env '/^(thm ZddRebuilt$/,/^(/s/((ZddIntern read idx raw flag) u v/((ZddIntern read idx raw flag) v u/' ZddRebuilt
+mutate betaapp-path-intern-goal '/^(thm ZddRebuilt$/,/^(/s/(call ((ZddRebuild D g read word idx raw flag) u v/(call ((ZddRebuild D g read word idx raw flag) v u/' ZddRebuilt
+change_conclusion ZddRebuilt '/^(check ZddRebuilt$/,/^(/s/flag) u v code h x pad b/flag) v u code h x pad b/'
+change_conclusion ZddRebuilt '/^(check ZddRebuilt$/,/^(/s/flag) u v code h x pad b/flag) u v code x h pad b/'
+change_conclusion ZddRebuilt '/^(check ZddRebuilt$/,/^(/s/flag) u v code h x pad b/flag) u v pad h x code b/'
+change_conclusion ZddRebuilt '/^(check ZddRebuilt$/,/^(/s/flag) u v code h x pad b/flag) u v code h x pad x/'
+change_conclusion ZddRebuilt '/^(check ZddRebuilt$/,/^(/s/flag) u v code h x pad b/flag) u u code h x pad b/'
+mutate betaapp-model-intern-link '/^(def ZddIntern /,/^(/s/(RwLinks m Rw8 u)/(RwLinks m Rw7 u)/' ZddRebuilt
+mutate betaapp-model-intern-cursor '/^(def ZddIntern /,/^(/s/(RwPointer u first)/(RwPointer u b)/' ZddRebuilt
+mutate betaapp-model-intern-gate '/^(def ZddIntern /,/^(/s/RwAGate code h x pad/RwAGate code x h pad/' ZddRebuilt
+mutate betaapp-model-intern-seek '/^(def ZddIntern /,/^(/s/first b)/first first)/' ZddRebuilt
+mutate betaapp-model-intern-return '/^(def ZddIntern /,/^(/s/(MsReturn u v)/(MsReturn v u)/' ZddRebuilt
+mutate betaapp-model-intern-row '/^(def ZddIntern /,/^(/s/(RwAStore code h x pad/(RwAStore code h pad x/' ZddRebuilt
+mutate betaapp-model-intern-write '/^(def ZddIntern /,/^(/s/(RwWrite m u v b row)/(RwWrite m v u b row)/' ZddRebuilt
+mutate betaapp-model-intern-memo '/^(def ZddIntern /,/^(/s/(RwMemos m Rw6 Rw7 flag v)/(RwMemos m Rw6 Rw7 flag u)/' ZddRebuilt
+mutate betaapp-model-intern-age '/^(def ZddIntern /,/^(/s/(McOlder u (ZcnAKey code h x pad))/(McOlder v (ZcnAKey code h x pad))/' ZddRebuilt
+mutate betaapp-model-intern-decode '/^(def ZddIntern /,/^(/s/(McDecode read v)/(McDecode read u)/' ZddRebuilt
+mutate betaapp-path-store-initial '/^(thm ZddStore$/,/^(/s/flag r j at N n ptr heap/flag r j at n N ptr heap/' ZddStore
+mutate betaapp-path-store-image '/^(thm ZddStore$/,/^(/s/stride range lt eq rep vacant goal/stride range lt eq rep syntax goal/' ZddStore
+mutate betaapp-path-store-read '/^(thm ZddStore$/,/^(/s/open j r p u v q s h b z w goal/open j r p u v q s h z b w goal/' ZddStore
+mutate betaapp-path-store-order '/^(thm ZddStore$/,/^(/s/open j r p u v q s h b z w goal/open j r p u q v s h b z w goal/' ZddStore
+mutate betaapp-path-store-tag '/^(thm ZddStore$/,/^(/s/notLet (Not (McWordEq (m r j Rw0) (word Pk7)))/notLet (Not (McWordEq (m r j Rw0) (word Pk6)))/' ZddStore
+mutate betaapp-path-store-eval '/^(thm ZddStore$/,/^(/s/(eval j r McZero p)/(eval j r h p)/' ZddStore
+mutate betaapp-path-store-function '/^(thm ZddStore$/,/^(/s/(R p u f h)/(R p u x h)/' ZddStore
+mutate betaapp-path-store-pad '/^(thm ZddStore$/,/^(/s/(build u v (word Pk6) h x McZero b)/(build u v (word Pk6) h x z b)/' ZddStore
+mutate betaapp-path-store-open '/^(thm ZddStore$/,/^(/s/(open v q body x z)/(open v q body f z)/' ZddStore
+mutate betaapp-path-store-incoming '/^(thm ZddStore$/,/^(/s/fast o r p j env before attempt/fast o r u j env before attempt/' ZddStore
+mutate betaapp-path-store-rebuild '/^(thm ZddStore$/,/^(/s/(word Pk6) h x McZero b built/(word Pk6) x h McZero b built/' ZddStore
+mutate betaapp-path-store-transition '/^(thm ZddStore$/,/^(/s/q s j h b z w/q s j h z b w/' ZddStore
+mutate betaapp-path-store-form '/^(thm ZddStore$/,/^(/s/env before formApp formLam typed/env before formLam formApp typed/' ZddStore
+mutate betaapp-path-store-prefix '/^(thm ZddStore$/,/^(/s/live rp app first/live rp app opened/' ZddStore
+mutate betaapp-path-store-callback '/^(thm ZddStore$/,/^(/s/rebuilt lam opened finish goal/rebuilt lam opened first goal/' ZddStore
+mutate betaapp-path-store-return '/^(thm ZddStore$/,/^(/s/r p t j y at N n ptr heap s w/r p t j y at N n ptr heap s b/' ZddStore
+mutate betaapp-path-store-witness '/^(thm ZddStore$/,/^(/s/vacant attempt arms out/vacant attempt arms live/' ZddStore
+mutate betaapp-path-store-image2 '/^(thm ZddStore$/,/^(/s/mux image distinct decode exit/mux rep distinct decode exit/' ZddStore
+mutate betaapp-path-store-decode '/^(thm ZddStore$/,/^(/s/mux image distinct decode exit/mux image distinct decode arms/' ZddStore
+change_conclusion ZddStore '/^(check ZddStore$/,/^(/s/(ZddEnv read word idx raw flag o)/(ZddEnv read word idx raw flag r)/'
+change_conclusion ZddStore '/^(check ZddStore$/,/^(/s/(word Pk6) KApp/(word Pk5) KApp/'
+change_conclusion ZddStore '/^(check ZddStore$/,/^(/s/(word Pk5) KLam/(word Pk5) KApp/'
+change_conclusion ZddStore '/^(check ZddStore$/,/^(/s/(Not (McWordEq z b))/(McWordEq z b)/'
+change_conclusion ZddStore '/^(check ZddStore$/,/^(/s/(McSyntax (McRow r j))/(McSyntax (McRow s j))/'
+change_conclusion ZddStore '/^(check ZddStore$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZddStore '/^(check ZddStore$/,/^(/s/open j r p u v q s h b z w/open j r p u q v s h b z w/'
+change_conclusion ZddStore '/^(check ZddStore$/,/^(/s/open j r p u v q s h b z w/open j r p u v q s h b w z/'
+change_conclusion ZddStore '/^(check ZddStore$/,/^(/s/pick j w t y/pick j z t y/'
+change_conclusion ZddStore '/^(check ZddStore$/,/^(/s/(R r t j y)/(R p t j y)/'
+change_conclusion ZddStore '/^(check ZddStore$/,/^(/s/(R r t j y)/(R r t j w)/'
+mutate betaapp-path-sound-theory '/^(thm ZddSound$/,/^(/s/th inj sep keys H/th inj sep th H/' ZddSound
+mutate betaapp-path-sound-table '/^(thm ZddSound$/,/^(/s/H T g read word idx raw flag o r t j y/H T g read word idx raw flag o r t j w/' ZddSound
+mutate betaapp-path-sound-initial '/^(thm ZddSound$/,/^(/s/take inj sep split back tag separate codes initial empty/take inj sep split back tag separate codes empty initial/' ZddSound
+mutate betaapp-path-sound-effects '/^(thm ZddSound$/,/^(/s/fast o r p u v q s j/fast o r p u q v s j/' ZddSound
+mutate betaapp-path-sound-source '/^(thm ZddSound$/,/^(/s/q s j h b z w t y/q s j h b z z t y/' ZddSound
+mutate betaapp-path-sound-bucket '/^(thm ZddSound$/,/^(/s/at N n ptr heap at2 N2 n2 ptr2 heap2 pick/at N n ptr heap at2 N2 n2 ptr heap2 pick/' ZddSound
+mutate betaapp-path-sound-decode '/^(thm ZddSound$/,/^(/s/env before formApp formLam typed/env before formLam formApp typed/' ZddSound
+mutate betaapp-path-sound-type '/^(thm ZddSound$/,/^(/s/env before formApp formLam typed/env before formApp formLam valid/' ZddSound
+mutate betaapp-path-sound-sourceproof '/^(thm ZddSound$/,/^(/s/rep syntax vacant run/rep syntax vacant before/' ZddSound
+mutate betaapp-path-sound-after '/^(thm ZddSound$/,/^(/s/mux image distinct decode exit/mux rep distinct decode exit/' ZddSound
+mutate betaapp-path-sound-order '/^(thm ZddSound$/,/^(/s/rank valid split back tag/rank valid split tag back/' ZddSound
+mutate betaapp-path-sound-tree '/^(thm ZddSound$/,/^(/s/codes initial empty before tree/codes initial empty before run/' ZddSound
+mutate betaapp-path-sound-context '/^(thm ZddSound$/,/^(/s/flag o r t j y/flag o r s j y/' ZddSound
+mutate betaapp-path-sound-layout '/^(thm ZddSound$/,/^(/s/(let x (m r j Rw2)/(let x (m r j Rw1)/' ZddSound
+mutate betaapp-path-sound-signature '/^(thm ZddSound$/,/^(/s/(let a (m v h Rw1)/(let a (m v h Rw2)/' ZddSound
+mutate betaapp-path-sound-model '/^(thm ZddSound$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/' ZddSound
+mutate betaapp-path-sound-declarative '/^(thm ZddSound$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/' ZddSound
+change_conclusion ZddSound '/^(check ZddSound$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/'
+change_conclusion ZddSound '/^(check ZddSound$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/'
+change_conclusion ZddSound '/^(check ZddSound$/,/^(/s/(MrValid H T)/(KHierarchy H)/'
+change_conclusion ZddSound '/^(check ZddSound$/,/^(/s/(McInit read o)/(McInit read r)/'
+change_conclusion ZddSound '/^(check ZddSound$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZddSound '/^(check ZddSound$/,/^(/s/(McRow r j)/(McRow r h)/'
+change_conclusion ZddSound '/^(check ZddSound$/,/^(/s/(McWordEq z b)/(McWordEq z h)/'
+change_conclusion ZddSound '/^(check ZddSound$/,/^(/s/McI x a/McI x body/'
+change_conclusion ZddSound '/^(check ZddSound$/,/^(/s/(word Pk5) KLam/(word Pk6) KLam/'
+change_conclusion ZddSound '/^(check ZddSound$/,/^(/s/open j r p u v q s h b z w/open j r p u v q s b h z w/'
+change_conclusion ZddSound '/^(check ZddSound$/,/^(/s/pick j w t y/pick j w t j/'
+change_conclusion ZddSound '/^(check ZddSound$/,/^(/s/(ZdcInsert m) succ ops fast/(ZdcInsert m) succ word fast/'
+# Opening when the loose bound prunes the traversal or the variable matches.
+alter_early() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    ./reflect early < altered.mkt > changed
+    replace_fragment archive-early "early-$1" "$3"
+}
+refuse_early() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    if cmp -s altered.mkt "$src/../terms.mkt"; then echo "Ineffective edit $1" >&2; exit 1; fi
+    rc=0
+    ./reflect early < altered.mkt > changed || rc=$?
+    test "$rc" = 1 && test ! -s changed || { echo "Expected reader refusal for early-$1" >&2; exit 1; }
+    count=$((count+1))
+}
+alter_early body-column '/^fn open_term(/,/^}/s/body+4/body+5/' ZdeRead
+alter_early body-cache '/^fn open_term(/,/^}/s/body+4/body+6/' ZdeRead
+alter_early body-type '/^fn open_term(/,/^}/s/body+4/body+7/' ZdeRead
+alter_early body-root '/^fn open_term(/,/^}/s/body+4/arg+4/' ZdeRead
+alter_early body-limit '/^fn open_term(/,/^}/s/> 1 ||/> 2 ||/' ZdeRead
+alter_early body-closed '/^fn open_term(/,/^}/s/> 1 ||/> 0 ||/' ZdeRead
+alter_early body-weak '/^fn open_term(/,/^}/s/> 1 ||/>= 1 ||/' ZdeRead
+alter_early body-reverse '/^fn open_term(/,/^}/s/> 1 ||/< 1 ||/' ZdeRead
+alter_early body-equal '/^fn open_term(/,/^}/s/> 1 ||/== 1 ||/' ZdeRead
+alter_early joins '/^fn open_term(/,/^}/s/ || / \&\& /' ZdeRead
+alter_early arg-column '/^fn open_term(/,/^}/s/arg+4/arg+3/' ZdeRead
+alter_early arg-free '/^fn open_term(/,/^}/s/arg+4/arg+5/' ZdeRead
+alter_early arg-root '/^fn open_term(/,/^}/s/arg+4/body+4/' ZdeRead
+alter_early arg-limit '/^fn open_term(/,/^}/s/!= 0/!= 1/' ZdeRead
+alter_early arg-equal '/^fn open_term(/,/^}/s/!= 0/== 0/' ZdeRead
+alter_early arg-order '/^fn open_term(/,/^}/s/!= 0/<= 0/' ZdeRead
+alter_early swap '/^fn open_term(/,/^}/s/,body,arg,false/,arg,body,false/' ZdeRead
+alter_early same-body '/^fn open_term(/,/^}/s/,body,arg,false/,body,body,false/' ZdeRead
+alter_early same-arg '/^fn open_term(/,/^}/s/,body,arg,false/,arg,arg,false/' ZdeRead
+alter_early loose-third '/^fn subst(/,/^fn open_term(/s/+4\]/+3]/g; /^fn open_term(/,/^}/s/+4\]/+3]/g' ZdeRead
+alter_early loose-free '/^fn subst(/,/^fn open_term(/s/+4\]/+5]/g; /^fn open_term(/,/^}/s/+4\]/+5]/g' ZdeRead
+alter_early loose-head '/^fn subst(/,/^fn open_term(/s/+4\]/+6]/g; /^fn open_term(/,/^}/s/+4\]/+6]/g' ZdeRead
+alter_early loose-type '/^fn subst(/,/^fn open_term(/s/+4\]/+7]/g; /^fn open_term(/,/^}/s/+4\]/+7]/g' ZdeRead
+alter_early node '/^fn subst(/,/^}/s/node(\&w,t)/node(\&w,arg)/' ZdeRead
+alter_early subst-column '/^fn subst(/,/^}/s/t+4/t+5/' ZdeRead
+alter_early subst-root '/^fn subst(/,/^}/s/t+4/arg+4/' ZdeRead
+alter_early subst-order '/^fn subst(/,/^}/s/<= n/< n/' ZdeRead
+alter_early subst-equal '/^fn subst(/,/^}/s/<= n/== n/' ZdeRead
+alter_early subst-reverse '/^fn subst(/,/^}/s/<= n/>= n/' ZdeRead
+alter_early subst-limit '/^fn subst(/,/^}/s/<= n/<= 1/' ZdeRead
+alter_early subst-return '/^fn subst(/,/^}/s/<= n { return Some(t)/<= n { return Some(arg)/' ZdeRead
+alter_early subst-zero '/^fn subst(/,/^}/s/<= n { return Some(t)/<= n { return Some(0)/' ZdeRead
+alter_early var-tag '/^fn subst(/,/^}/s/a.tag == VAR/a.x == VAR/' ZdeRead
+alter_early var-negated '/^fn subst(/,/^}/s/a.tag == VAR/a.tag != VAR/' ZdeRead
+alter_early var-or '/^fn subst(/,/^}/s/VAR \&\& a.x/VAR || a.x/' ZdeRead
+alter_early var-second '/^fn subst(/,/^}/s/a.x == n/a.y == n/' ZdeRead
+alter_early var-third '/^fn subst(/,/^}/s/a.x == n/a.z == n/' ZdeRead
+alter_early var-kind '/^fn subst(/,/^}/s/a.x == n/a.tag == n/' ZdeRead
+alter_early var-index '/^fn subst(/,/^}/s/a.x == n/a.x == 1/' ZdeRead
+alter_early var-miss '/^fn subst(/,/^}/s/a.x == n/a.x != n/' ZdeRead
+alter_early var-smaller '/^fn subst(/,/^}/s/a.x == n/a.x < n/' ZdeRead
+alter_early var-return '/^fn subst(/,/^}/s/return Some(arg)/return Some(t)/' ZdeRead
+alter_early var-zero '/^fn subst(/,/^}/s/return Some(arg)/return Some(0usize)/' ZdeRead
+refuse_early code '/^const VAR:/s/= 2;/= 3;/'
+refuse_early code-missing '/^const VAR:/d'
+refuse_early code-duplicate '/^const VAR:/p'
+refuse_early node-column '/^fn node(/,/^}/s/x: w.data\[i+1\]/x: w.data[i+2]/'
+refuse_early node-tag '/^fn node(/,/^}/s/tag: w.data\[i\]/tag: w.data[i+1]/'
+refuse_early node-duplicate '/^fn node(/s/^/fn node() {} /'
+refuse_early node-arrow '/^fn node(/s/->/- >/'
+refuse_early subst-duplicate '/^fn subst(/s/^/fn subst() {} /'
+refuse_early subst-arrow '/^fn subst(/s/->/- >/'
+refuse_early missing-charge '/^fn subst(/,/^}/s/tick(.*)?;//'
+refuse_early wrong-depth '/^fn subst(/,/^}/s/tick(\&mut w,depth)/tick(\&mut w,n)/'
+refuse_early unchecked-charge '/^fn subst(/,/^}/s/depth)?;/depth);/'
+refuse_early premature '/^fn subst(/,/^}/s/let a = node/return Some(t); let a = node/'
+refuse_early close-guard '/^fn subst(/,/^}/s/if close {/if !close {/'
+refuse_early close-block '/^fn subst(/,/^}/s/if t == arg/let x=([t)]; if t == arg/'
+refuse_early wrong-arm '/^fn subst(/,/^}/s/^    } else {$/    } if close {/'
+refuse_early skip-first '/^fn subst(/,/^}/s/if w.data\[t+4\].*//'
+refuse_early split-le '/^fn subst(/,/^}/s/<= n/< = n/'
+refuse_early split-tag '/^fn subst(/,/^}/s/== VAR/= = VAR/'
+refuse_early split-and '/^fn subst(/,/^}/s/VAR \&\&/VAR \& \&/'
+refuse_early split-index '/^fn subst(/,/^}/s/a.x == n/a.x = = n/'
+refuse_early subst-offset '/^fn subst(/,/^}/s/t+4/t+11/'
+refuse_early tag-constant '/^fn subst(/,/^}/s/== VAR/== APP/'
+refuse_early field '/^fn subst(/,/^}/s/a.x == n/a.value == n/'
+refuse_early wrong-index '/^fn subst(/,/^}/s/a.x == n/a.x == depth/'
+refuse_early missing-return '/^fn subst(/,/^}/s/return Some(arg);/return None;/'
+refuse_early added-return '/^fn subst(/,/^}/s/if a.tag == VAR/return Some(arg); if a.tag == VAR/'
+refuse_early suffix '/^fn subst(/,/^}/s/let mut z = a.z;/let mut z = a.z);/'
+refuse_early suffix-missing '/^fn subst(/,/^}/s/^    Some(u)$//'
+refuse_early wrapper-duplicate '/^fn open_term(/s/^/fn open_term() {} /'
+refuse_early wrapper-arrow '/^fn open_term(/s/->/- >/'
+refuse_early wrapper-bound '/^fn open_term(/,/^}/s/body+4/body+99/'
+refuse_early wrapper-guard '/^fn open_term(/,/^}/s/if w.data.*//'
+refuse_early wrapper-split '/^fn open_term(/,/^}/s/ || / | | /'
+refuse_early wrapper-ne '/^fn open_term(/,/^}/s/!= 0/! = 0/'
+refuse_early wrapper-extra '/^fn open_term(/,/^}/s/if w.data/return Some(arg); if w.data/'
+refuse_early wrapper-accept '/^fn open_term(/,/^}/s/return None;/return Some(body);/'
+refuse_early callee '/^fn open_term(/,/^}/s/subst(/open_term(/'
+refuse_early close '/^fn open_term(/,/^}/s/false/true/'
+refuse_early index '/^fn open_term(/,/^}/s/false,0,0/false,1,0/'
+refuse_early depth '/^fn open_term(/,/^}/s/false,0,0/false,0,1/'
+refuse_early mode '/^fn open_term(/,/^}/s/false,0,0/false,0,0,0/'
+refuse_early tick-store '/^fn tick(/,/^}/s/w.budget -= 1;/w.budget -= 1; w.data[4] = 1;/'
+refuse_early tick-limit '/^fn tick(/,/^}/s/4096/4097/'
+refuse_early tick-failure '/^fn tick(/,/^}/s/return None;/return Some(());/'
+refuse_early tick-cost '/^fn tick(/,/^}/s/-= 1/-= 2/'
+refuse_early tick-split '/^fn tick(/,/^}/s/-= 1/- = 1/'
+refuse_early tick-alias '/^fn tick(/,/^}/s/w.budget -= 1;/w.next -= 1;/'
+refuse_early trailing '/^fn open_term(/,/^}/s/^}$/unexpected; }/'
+mutate earlyopen-model-read-loose-tag '/^(def ZdeLoose /,/^(/s/l MsWord e/l MsWord a/' ZdeRead
+mutate earlyopen-model-read-loose-local '/^(def ZdeLoose /,/^(/s/l MsWord e/l MsWord f/' ZdeRead
+mutate earlyopen-model-read-loose-head '/^(def ZdeLoose /,/^(/s/l MsWord e/l MsWord g/' ZdeRead
+mutate earlyopen-model-read-early-target '/^(def ZdeEarly /,/^(/s/row s t ZdeLoose/row s arg ZdeLoose/' ZdeRead
+mutate earlyopen-model-read-early-threshold '/^(def ZdeEarly /,/^(/s/ZdeLoose)) n/ZdeLoose)) Pk1/' ZdeRead
+mutate earlyopen-model-read-early-guard '/^(def ZdeEarly /,/^(/s/BiLe (idx/BiEq (idx/' ZdeRead
+mutate earlyopen-model-read-early-closed '/^(def ZdeEarly /,/^(/s/McWordEq t z/McWordEq arg z/' ZdeRead
+mutate earlyopen-model-read-early-tag '/^(def ZdeEarly /,/^(/s/(word Pk2)/(word Pk1)/' ZdeRead
+mutate earlyopen-model-read-early-index '/^(def ZdeEarly /,/^(/s/row s t Rw1/row s t Rw0/' ZdeRead
+mutate earlyopen-model-read-early-depth '/^(def ZdeEarly /,/^(/s/Rw1)) n/Rw1)) Pk1/' ZdeRead
+mutate earlyopen-model-read-early-argument '/^(def ZdeEarly /,/^(/s/McWordEq arg z/McWordEq t z/' ZdeRead
+mutate earlyopen-model-read-open-body '/^(def ZdeOpen /,/^(/s/row s body ZdeLoose/row s x ZdeLoose/' ZdeRead
+mutate earlyopen-model-read-open-limit '/^(def ZdeOpen /,/^(/s/ZdeLoose)) Pk1/ZdeLoose)) Pk2/' ZdeRead
+mutate earlyopen-model-read-open-arg '/^(def ZdeOpen /,/^(/s/row s x ZdeLoose/row s body ZdeLoose/' ZdeRead
+mutate earlyopen-model-read-open-free '/^(def ZdeOpen /,/^(/s/ZdeLoose)) BiZ/ZdeLoose)) Pk1/' ZdeRead
+mutate earlyopen-model-read-open-operands '/^(def ZdeOpen /,/^(/s/idx s body x BiZ z/idx s x body BiZ z/' ZdeRead
+mutate earlyopen-model-read-open-start '/^(def ZdeOpen /,/^(/s/idx s body x BiZ z/idx s body x Pk1 z/' ZdeRead
+mutate earlyopen-model-read-open-exit '/^(def ZdeOpen /,/^(/s/MsReturn s u/MsReturn u s/' ZdeRead
+mutate earlyopen-path-read-operands '/^(thm ZdeRead$/,/^(/s/run (ZdeOpen row word idx s u body x z)/run (ZdeOpen row word idx s u x body z)/' ZdeRead
+mutate earlyopen-path-read-slot '/^(thm ZdeRead$/,/^(/s/l MsWord e/l MsWord d/' ZdeRead
+mutate earlyopen-path-read-bound '/^(thm ZdeRead$/,/^(/s/let bound (BiLe (idx (row s body loose)) Pk1)/let bound (BiLe (idx (row s body loose)) BiZ)/' ZdeRead
+mutate earlyopen-path-read-arg '/^(thm ZdeRead$/,/^(/s/let closed (BiEq (idx (row s x loose)) BiZ)/let closed (BiEq (idx (row s body loose)) BiZ)/' ZdeRead
+mutate earlyopen-path-read-early '/^(thm ZdeRead$/,/^(/s/let early (ZdcTest (BiLe (idx (row s body loose)) BiZ)/let early (ZdcTest (BiLe (idx (row u body loose)) BiZ)/' ZdeRead
+mutate earlyopen-path-read-variable '/^(thm ZdeRead$/,/^(/s/(row s body Rw0) (word Pk2)/(row s body Rw0) (word Pk1)/' ZdeRead
+mutate earlyopen-path-read-index '/^(thm ZdeRead$/,/^(/s/(row s body Rw1)/(row u body Rw1)/' ZdeRead
+mutate earlyopen-path-read-state '/^(thm ZdeRead$/,/^(/s/let tail (And early (MsReturn s u))/let tail (And early (MsReturn u s))/' ZdeRead
+mutate earlyopen-path-read-order '/^(thm ZdeRead$/,/^(/s/take scope arg/take arg scope/' ZdeRead
+change_conclusion ZdeRead '/^(check ZdeRead$/,/^(/s/l MsWord e/l MsWord f/'
+change_conclusion ZdeRead '/^(check ZdeRead$/,/^(/s/idx s u body x z/idx s u body z x/'
+change_conclusion ZdeRead '/^(check ZdeRead$/,/^(/s/(row s body loose)) Pk1/(row s body loose)) Pk2/'
+change_conclusion ZdeRead '/^(check ZdeRead$/,/^(/s/(row s x loose)) BiZ/(row s x loose)) Pk1/'
+change_conclusion ZdeRead '/^(check ZdeRead$/,/^(/s/(row s body loose)) BiZ/(row s body loose)) Pk1/'
+change_conclusion ZdeRead '/^(check ZdeRead$/,/^(/s/(McWordEq body z)/(McWordEq x z)/'
+change_conclusion ZdeRead '/^(check ZdeRead$/,/^(/s/(word Pk2)/(word Pk1)/'
+change_conclusion ZdeRead '/^(check ZdeRead$/,/^(/s/(row s body Rw1)/(row s x Rw1)/'
+change_conclusion ZdeRead '/^(check ZdeRead$/,/^(/s/(McWordEq x z)/(McWordEq body z)/'
+change_conclusion ZdeRead '/^(check ZdeRead$/,/^(/s/(MsReturn s u)/(MsReturn u s)/'
+mutate earlyopen-path-run-branch '/^(thm ZdeRun$/,/^(/s/ZdcBranch (BiLe loose n)/ZdcBranch (BiLe n loose)/' ZdeRun
+mutate earlyopen-path-run-column '/^(thm ZdeRun$/,/^(/s/(let loose (idx (row s t ZdeLoose))/(let loose (idx (row s arg ZdeLoose))/' ZdeRun
+mutate earlyopen-path-run-field '/^(thm ZdeRun$/,/^(/s/(let i (idx (row s t Rw1))/(let i (idx (row s t Rw2))/' ZdeRun
+mutate earlyopen-path-run-tag '/^(thm ZdeRun$/,/^(/s/(let hit (McWordEq (row s t Rw0) (word Pk2))/(let hit (McWordEq (row s t Rw0) (word Pk1))/' ZdeRun
+mutate earlyopen-path-run-tree '/^(thm ZdeRun$/,/^(/s/(let subst (BiRunOpen (tree arg) n (tree t))/(let subst (BiRunOpen (tree t) n (tree arg))/' ZdeRun
+mutate earlyopen-path-run-result '/^(thm ZdeRun$/,/^(/s/(tree t) (tree i)/(tree t) (tree z)/' ZdeRun
+mutate earlyopen-path-run-order '/^(thm ZdeRun$/,/^(/s/(result z) early/(result t) early/' ZdeRun
+mutate earlyopen-path-run-return '/^(thm ZdeRun$/,/^(/s/returned result/returned (fn i MsWord (result z))/' ZdeRun
+mutate earlyopen-path-run-closed '/^(thm ZdeRun$/,/^(/s/loose free shape nat bound/loose free shape bound nat/' ZdeRun
+mutate earlyopen-path-run-small '/^(thm ZdeRun$/,/^(/s/(KzSkip (tree arg) n (tree t)/(KzSkip (tree t) n (tree arg)/' ZdeRun
+mutate earlyopen-path-run-argument '/^(thm ZdeRun$/,/^(/s/(RwId arg)/(RwId t)/' ZdeRun
+mutate earlyopen-path-run-original '/^(thm ZdeRun$/,/^(/s/(RwId t)/(RwId arg)/' ZdeRun
+mutate earlyopen-path-run-direction '/^(thm ZdeRun$/,/^(/s/(BiRev (tree t) (BiB i)/(BiRev (BiB i) (tree t)/' ZdeRun
+mutate earlyopen-path-run-index '/^(thm ZdeRun$/,/^(/s/(KzHit (tree arg) n i eq)/(KzHit (tree arg) i n eq)/' ZdeRun
+mutate earlyopen-path-run-slot '/^(thm ZdeRun$/,/^(/s/(variable tag)/(variable data)/' ZdeRun
+mutate earlyopen-path-run-value '/^(thm ZdeRun$/,/^(/s/(tree arg) n u (tree arg)/(tree arg) n u (tree t)/' ZdeRun
+change_conclusion ZdeRun '/^(check ZdeRun$/,/^(/s/(BiNat n)/(BiNat free)/'
+change_conclusion ZdeRun '/^(check ZdeRun$/,/^(/s/(row s t Rw0)/(row s arg Rw0)/'
+change_conclusion ZdeRun '/^(check ZdeRun$/,/^(/s/(row s t ZdeLoose)/(row s t Rw1)/'
+change_conclusion ZdeRun '/^(check ZdeRun$/,/^(/s/(row s t Rw1)/(row s t Rw2)/'
+change_conclusion ZdeRun '/^(check ZdeRun$/,/^(/s/s t arg n z/s arg t n z/'
+change_conclusion ZdeRun '/^(check ZdeRun$/,/^(/s/(tree t) (tree z)/(tree t) (tree t)/'
+change_conclusion ZdeRun '/^(check ZdeRun$/,/^(/s/(Or (McWordEq t z)/(And (McWordEq t z)/'
+change_conclusion ZdeRun '/^(check ZdeRun$/,/^(/s/(McWordEq arg z)/(McWordEq arg t)/'
+mutate earlyopen-path-quote-transport '/^(thm ZdeQuote$/,/^(/s/flag s v body x z/flag v s body x z/' ZdeQuote
+mutate earlyopen-path-quote-state '/^(thm ZdeQuote$/,/^(/s/ZcyIdle D g read word idx raw flag s/ZcyIdle D g read word idx raw flag u/' ZdeQuote
+mutate earlyopen-path-quote-handles '/^(thm ZdeQuote$/,/^(/s/give liveBody liveX liveZ/give liveBody liveZ liveX/' ZdeQuote
+mutate earlyopen-path-quote-open '/^(thm ZdeQuote$/,/^(/s/BiRunOpen arg BiZ src out/BiRunOpen src BiZ arg out/' ZdeQuote
+mutate earlyopen-path-quote-limit '/^(thm ZdeQuote$/,/^(/s/BiLe n Pk1/BiLe n BiZ/' ZdeQuote
+mutate earlyopen-path-quote-body '/^(thm ZdeQuote$/,/^(/s/take p f a e t l b y j r/take p f a e r l b y j t/' ZdeQuote
+mutate earlyopen-path-quote-bound '/^(thm ZdeQuote$/,/^(/s/take p f a e t l b y j r/take p f a e t b l y j r/' ZdeQuote
+mutate earlyopen-path-quote-output '/^(thm ZdeQuote$/,/^(/s/take p f a e t l b y j r/take p f a e t l b y j y/' ZdeQuote
+mutate earlyopen-path-quote-row '/^(thm ZdeQuote$/,/^(/s/tags bodyRow bound argRow run/tags argRow bound bodyRow run/' ZdeQuote
+mutate earlyopen-path-quote-proof '/^(thm ZdeQuote$/,/^(/s/tags bodyRow bound argRow run/tags bodyRow bound argRow/' ZdeQuote
+mutate earlyopen-path-quote-arg '/^(thm ZdeQuote$/,/^(/s/quoteBody quoteArg quoteOut/quoteArg quoteBody quoteOut/' ZdeQuote
+mutate earlyopen-path-quote-returned '/^(thm ZdeQuote$/,/^(/s/quoteBody quoteArg quoteOut/quoteBody quoteArg quoteBody/' ZdeQuote
+change_conclusion ZdeQuote '/^(check ZdeQuote$/,/^(/s/(BsTags p f)//'
+change_conclusion ZdeQuote '/^(check ZdeQuote$/,/^(/s/(BiLe l Pk1)//'
+change_conclusion ZdeQuote '/^(check ZdeQuote$/,/^(/s/(BiRow y BiZ j)/(BiRow y Pk1 j)/'
+change_conclusion ZdeQuote '/^(check ZdeQuote$/,/^(/s/(BiRunOpen y BiZ t r)//'
+change_conclusion ZdeQuote '/^(check ZdeQuote$/,/^(/s/(BqQuote p a e t (read s body))/(BqQuote p a e t (read s x))/'
+change_conclusion ZdeQuote '/^(check ZdeQuote$/,/^(/s/(BqQuote p a e y (read s x))//'
+change_conclusion ZdeQuote '/^(check ZdeQuote$/,/^(/s/(BqQuote p a e r (read s z))/(BqQuote p a e t (read s z))/'
+change_conclusion ZdeQuote '/^(check ZdeQuote$/,/^(/s/(McLive s body)//'
+change_conclusion ZdeQuote '/^(check ZdeQuote$/,/^(/s/(McLive s x)//'
+change_conclusion ZdeQuote '/^(check ZdeQuote$/,/^(/s/(McLive s z)//'
+change_conclusion ZdeQuote '/^(check ZdeQuote$/,/^(/s/(MsReturn s u)//'
+change_conclusion ZdeQuote '/^(check ZdeQuote$/,/^(/s/(ZddOpening D g read word idx raw flag s u body x z)/(ZddOpening D g read word idx raw flag s u body z x)/'
+mutate earlyopen-path-inputs-read '/^(thm ZdeInputs$/,/^(/s/(read s i)/(read s z)/' ZdeInputs
+mutate earlyopen-path-inputs-tree '/^(thm ZdeInputs$/,/^(/s/(tree i)/(tree body)/' ZdeInputs
+mutate earlyopen-path-inputs-live '/^(thm ZdeInputs$/,/^(/s/(McLive s i)/(McLive s x)/' ZdeInputs
+mutate earlyopen-path-inputs-target '/^(thm ZdeInputs$/,/^(/s/(returned (valid z)/(returned (valid x)/' ZdeInputs
+mutate earlyopen-path-inputs-first '/^(thm ZdeInputs$/,/^(/s/original valid first/original valid second/' ZdeInputs
+mutate earlyopen-path-inputs-second '/^(thm ZdeInputs$/,/^(/s/argument valid second/argument valid first/' ZdeInputs
+mutate earlyopen-path-inputs-word '/^(thm ZdeInputs$/,/^(/s/(original valid first)/(argument valid first)/' ZdeInputs
+mutate earlyopen-path-inputs-arg '/^(thm ZdeInputs$/,/^(/s/(argument valid second)/(argument (McLive s) second)/' ZdeInputs
+change_conclusion ZdeInputs '/^(check ZdeInputs$/,/^(/s/(McLive s z)/(McLive s x)/'
+change_conclusion ZdeInputs '/^(check ZdeInputs$/,/^(/s/(tree z)/(tree body)/'
+change_conclusion ZdeInputs '/^(check ZdeInputs$/,/^(/s/(read s z)/(read s body)/'
+change_conclusion ZdeInputs '/^(check ZdeInputs$/,/^(/s/(valid body)/(valid z)/'
+change_conclusion ZdeInputs '/^(check ZdeInputs$/,/^(/s/(McWordEq x z)/(McWordEq body z)/'
+mutate earlyopen-path-opening-initial '/^(thm ZdeOpening$/,/^(/s/(ZdeRead row word idx s u body x z/(ZdeRead row word idx s u x body z/' ZdeOpening
+mutate earlyopen-path-opening-run '/^(thm ZdeOpening$/,/^(/s/u body x z goal run/u body x z goal rows/' ZdeOpening
+mutate earlyopen-path-opening-depth '/^(thm ZdeOpening$/,/^(/s/early (ZdeEarly row word idx s body x BiZ z)/early (ZdeEarly row word idx s body x Pk1 z)/' ZdeOpening
+mutate earlyopen-path-opening-scope '/^(thm ZdeOpening$/,/^(/s/(BiLe (idx (row s body ZdeLoose)) Pk1)/(BiLe (idx (row s x ZdeLoose)) Pk1)/' ZdeOpening
+mutate earlyopen-path-opening-zero '/^(thm ZdeOpening$/,/^(/s/(BiEq (idx (row s x ZdeLoose)) BiZ)/(BiEq (idx (row s body ZdeLoose)) BiZ)/' ZdeOpening
+mutate earlyopen-path-opening-input '/^(thm ZdeOpening$/,/^(/s/(ZdeRun row word idx tree s body x/(ZdeRun row word idx tree s x body/' ZdeOpening
+mutate earlyopen-path-opening-row '/^(thm ZdeOpening$/,/^(/s/z b bodyRow (BiSelf BiZ)/z b argRow (BiSelf BiZ)/' ZdeOpening
+mutate earlyopen-path-opening-depthproof '/^(thm ZdeOpening$/,/^(/s/(BiSelf BiZ) variable early/(BiSelf Pk1) variable early/' ZdeOpening
+mutate earlyopen-path-opening-index '/^(thm ZdeOpening$/,/^(/s/(ZdeInputs read p a e tree s body x z/(ZdeInputs read p a e tree s x body z/' ZdeOpening
+mutate earlyopen-path-opening-return '/^(thm ZdeOpening$/,/^(/s/first second returned/first second early/' ZdeOpening
+mutate earlyopen-path-opening-liveout '/^(thm ZdeOpening$/,/^(/s/(left (McLive s z) (quote z) out)/(left (McLive s z) (quote z) second)/' ZdeOpening
+mutate earlyopen-path-opening-out '/^(thm ZdeOpening$/,/^(/s/(right (McLive s z) (quote z) out)/(right (McLive s x) (quote x) second)/' ZdeOpening
+mutate earlyopen-path-opening-arg '/^(thm ZdeOpening$/,/^(/s/(right (McLive s x) (quote x) second)/(right (McLive s body) (quote body) first)/' ZdeOpening
+mutate earlyopen-path-opening-typing '/^(thm ZdeOpening$/,/^(/s/tags bodyRow bound/tags bodyRow closed/' ZdeOpening
+mutate earlyopen-path-opening-free '/^(thm ZdeOpening$/,/^(/s/b (tree x) j (tree z)/b (tree x) b (tree z)/' ZdeOpening
+mutate earlyopen-path-opening-quote '/^(thm ZdeOpening$/,/^(/s/(closed (fn l BiI (BiRow (tree x) l j)) argRow)/(closed (fn l BiI (BiRow (tree x) l j)) bodyRow)/' ZdeOpening
+mutate earlyopen-path-opening-exit '/^(thm ZdeOpening$/,/^(/s/flag s u body x z/flag u s body x z/' ZdeOpening
+change_conclusion ZdeOpening '/^(check ZdeOpening$/,/^(/s/flag s u body x z/flag s u x body z/'
+change_conclusion ZdeOpening '/^(check ZdeOpening$/,/^(/s/flag s u body x z/flag u s body x z/'
+change_conclusion ZdeOpening '/^(check ZdeOpening$/,/^(/s/flag s u body x z/flag s u body x x/'
+change_conclusion ZdeOpening '/^(check ZdeOpening$/,/^(/s/row word idx) s u body x z/row word idx) s u body z x/'
+change_conclusion ZdeOpening '/^(check ZdeOpening$/,/^(/s/row word idx) s u body x z/row word idx) s s body x z/'
+change_conclusion ZdeOpening '/^(check ZdeOpening$/,/^(/s/row word idx) s u body x z/row word idx) u s body x z/'
+mutate earlyopen-model-opening-body '/^(def ZdeRows /,/^(/s/(BiRow (tree body) (idx (row s body ZdeLoose)) b)/(BiRow (tree body) (idx (row s x ZdeLoose)) b)/' ZdeOpening
+mutate earlyopen-model-opening-arg '/^(def ZdeRows /,/^(/s/(BiRow (tree x) (idx (row s x ZdeLoose)) j)/(BiRow (tree x) (idx (row s body ZdeLoose)) j)/' ZdeOpening
+mutate earlyopen-model-opening-constructor '/^(def ZdeRows /,/^(/s/(row s body Rw0)/(row s body Rw1)/' ZdeOpening
+mutate earlyopen-model-opening-index '/^(def ZdeRows /,/^(/s/(row s body Rw1)/(row s body Rw2)/' ZdeOpening
+mutate earlyopen-model-opening-child '/^(def ZdeRows /,/^(/s/(valid body) (valid x)/(valid x) (valid x)/' ZdeOpening
+mutate earlyopen-model-opening-live '/^(def ZdeRows /,/^(/s/(McLive s i)/(McLive s body)/' ZdeOpening
+mutate earlyopen-model-opening-decoder '/^(def ZdeRows /,/^(/s/(read s i)/(read s x)/' ZdeOpening
+mutate earlyopen-model-opening-tree '/^(def ZdeRows /,/^(/s/(tree i)/(tree x)/' ZdeOpening
+mutate earlyopen-path-lift-source '/^(thm ZdeLift$/,/^(/s/ZddRead R word row eval build open/ZddRead R word row eval build alt/' ZdeLift
+mutate earlyopen-path-lift-open '/^(thm ZdeLift$/,/^(/s/let opened (alt v q body x z)/let opened (open v q body x z)/' ZdeLift
+mutate earlyopen-path-lift-body '/^(thm ZdeLift$/,/^(/s/let body (row v h Rw2)/let body (row v h Rw1)/' ZdeLift
+mutate earlyopen-path-lift-entry '/^(thm ZdeLift$/,/^(/s/let f (row r j Rw1)/let f (row p j Rw1)/' ZdeLift
+mutate earlyopen-path-lift-arg '/^(thm ZdeLift$/,/^(/s/let x (row r j Rw2)/let x (row r j Rw1)/' ZdeLift
+mutate earlyopen-path-lift-head '/^(thm ZdeLift$/,/^(/s/let first (R p u f h)/let first (R r u f h)/' ZdeLift
+mutate earlyopen-path-lift-rebuild '/^(thm ZdeLift$/,/^(/s/let built (build u v (word Pk6) h x/let built (build u v (word Pk6) f x/' ZdeLift
+mutate earlyopen-path-lift-lambda '/^(thm ZdeLift$/,/^(/s/let lam (McWordEq (row v h Rw0)/let lam (McWordEq (row u h Rw0)/' ZdeLift
+mutate earlyopen-path-lift-eval '/^(thm ZdeLift$/,/^(/s/let evaluated (eval j r McZero p)/let evaluated (eval j r w p)/' ZdeLift
+mutate earlyopen-path-lift-convert '/^(thm ZdeLift$/,/^(/s/(convert original)/original/' ZdeLift
+mutate earlyopen-path-lift-order '/^(thm ZdeLift$/,/^(/s/original (open v q body x z)/original (open v q x body z)/' ZdeLift
+mutate earlyopen-path-lift-test '/^(thm ZdeLift$/,/^(/s/let finish (ZdcTest (McWordEq z b)/let finish (ZdcTest (McWordEq z w)/' ZdeLift
+mutate earlyopen-path-lift-ret '/^(thm ZdeLift$/,/^(/s/MsReturn q s/MsReturn v s/' ZdeLift
+mutate earlyopen-path-lift-rec '/^(thm ZdeLift$/,/^(/s/R q s z w/R p s z w/' ZdeLift
+change_conclusion ZdeLift '/^(check ZdeLift$/,/^(/s/open v q/open q v/'
+change_conclusion ZdeLift '/^(check ZdeLift$/,/^(/s/alt v q/alt u q/'
+change_conclusion ZdeLift '/^(check ZdeLift$/,/^(/s/row v h Rw2/row v h Rw1/'
+change_conclusion ZdeLift '/^(check ZdeLift$/,/^(/s/row r j Rw2/row v j Rw2/'
+change_conclusion ZdeLift '/^(check ZdeLift$/,/^(/s/build open j r p u v q s h b z w/build open j r p u v q s h z b w/'
+change_conclusion ZdeLift '/^(check ZdeLift$/,/^(/s/build alt j r p u v q s h b z w/build open j r p u v q s h b z w/'
+change_conclusion ZdeLift '/^(check ZdeLift$/,/^(/s/build alt j r p u v q s h b z w/build alt j r p u v q s h b w z/'
+mutate earlyopen-path-sound-build '/^(thm ZdeSound$/,/^(/s/ZdeLift R word m eval build open/ZdeLift R word m eval build (ZddOpening D g read word idx raw flag)/' ZdeSound
+mutate earlyopen-path-sound-heap '/^(thm ZdeSound$/,/^(/s/j r p u v q s h b z w/j r p u q v s h b z w/' ZdeSound
+mutate earlyopen-path-sound-open '/^(thm ZdeSound$/,/^(/s/flag v q body x z/flag v q x body z/' ZdeSound
+mutate earlyopen-path-sound-exit '/^(thm ZdeSound$/,/^(/s/flag v q body x z/flag v s body x z/' ZdeSound
+mutate earlyopen-path-sound-argument '/^(thm ZdeSound$/,/^(/s/(let x (m r j Rw2)/(let x (m r j Rw1)/' ZdeSound
+mutate earlyopen-path-sound-body '/^(thm ZdeSound$/,/^(/s/(let body (m v h Rw2)/(let body (m v h Rw1)/' ZdeSound
+mutate earlyopen-path-sound-step '/^(thm ZdeSound$/,/^(/s/flag v q body x z) run/flag v q body x b) run/' ZdeSound
+mutate earlyopen-path-sound-lift '/^(thm ZdeSound$/,/^(/s/syntax vacant lifted/syntax vacant run/' ZdeSound
+mutate earlyopen-path-sound-signature '/^(thm ZdeSound$/,/^(/s/ZddSound th inj sep keys H T/ZddSound th inj sep valid H T/' ZdeSound
+mutate earlyopen-path-sound-premise '/^(thm ZdeSound$/,/^(/s/codes initial empty before/codes initial empty valid/' ZdeSound
+mutate earlyopen-path-sound-form '/^(thm ZdeSound$/,/^(/s/formApp formLam typed/formApp formLam formApp/' ZdeSound
+mutate earlyopen-path-sound-target '/^(thm ZdeSound$/,/^(/s/b z w t y/b z w t w/' ZdeSound
+mutate earlyopen-path-sound-type '/^(thm ZdeSound$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read r j) (read s w))/' ZdeSound
+mutate earlyopen-path-sound-semantic '/^(thm ZdeSound$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/' ZdeSound
+change_conclusion ZdeSound '/^(check ZdeSound$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/'
+change_conclusion ZdeSound '/^(check ZdeSound$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/'
+change_conclusion ZdeSound '/^(check ZdeSound$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdeSound '/^(check ZdeSound$/,/^(/s/(MrValid H T)/(KHierarchy H)/'
+change_conclusion ZdeSound '/^(check ZdeSound$/,/^(/s/(Not (McWordEq z b))/(McWordEq z b)/'
+change_conclusion ZdeSound '/^(check ZdeSound$/,/^(/s/j r p u v q s h b z w/j r p u s q v h b z w/'
+change_conclusion ZdeSound '/^(check ZdeSound$/,/^(/s/j r p u v q s h b z w/j r p u v q s h z b w/'
+change_conclusion ZdeSound '/^(check ZdeSound$/,/^(/s/pick j w t y/pick j w t w/'
+change_conclusion ZdeSound '/^(check ZdeSound$/,/^(/s/(ZdeExec read m word idx)/(ZddOpening D g read word idx raw flag)/'
+change_conclusion ZdeSound '/^(check ZdeSound$/,/^(/s/(let x (m r j Rw2)/(let x (m r j Rw1)/'
+# Conversion between the checked product domain and the lambda domain.
+mutate domainconv-path-neutral-rules '/^(thm ZdfNeutral$/,/^(/s/ZcyRules D R E E R/ZcyRules D R E R E/' ZdfNeutral
+mutate domainconv-path-neutral-refine '/^(thm ZdfNeutral$/,/^(/s/KxRefine D R E/KxRefine D E R/' ZdfNeutral
+mutate domainconv-path-neutral-order '/^(thm ZdfNeutral$/,/^(/s/(neutral g f h x/(neutral g h f x/' ZdfNeutral
+mutate domainconv-path-neutral-value '/^(thm ZdfNeutral$/,/^(/s/g f h x (eq/g f h h (eq/' ZdfNeutral
+mutate domainconv-path-neutral-relations '/^(thm ZdfNeutral$/,/^(/s/eq R E rules/eq E R rules/' ZdfNeutral
+mutate domainconv-path-neutral-body '/^(thm ZdfNeutral$/,/^(/s/(MeNeutral E)/(MeNeutral R)/' ZdfNeutral
+change_conclusion ZdfNeutral '/^(check ZdfNeutral$/,/^(/s/(KxEqual D g f h)/(KxEqual D g h f)/'
+change_conclusion ZdfNeutral '/^(check ZdfNeutral$/,/^(/s/(KApp f x)/(KApp f h)/'
+change_conclusion ZdfNeutral '/^(check ZdfNeutral$/,/^(/s/(KApp h x)/(KApp x h)/'
+change_conclusion ZdfNeutral '/^(check ZdfNeutral$/,/^(/s/(KApp h x)/(KApp f x)/'
+mutate domainconv-path-domain-conv-check '/^(thm ZdfDomain$/,/^(/s/KxAccept D g read x d u v checked/KxAccept D g read x a u v checked/' ZdfDomain
+mutate domainconv-path-domain-conv-start '/^(thm ZdfDomain$/,/^(/s/KxAccept D g read x d u v checked/KxAccept D g read x d v u checked/' ZdfDomain
+mutate domainconv-path-domain-conv-term '/^(thm ZdfDomain$/,/^(/s/McReverse (read s x) (read u x) movedX/McReverse (read u x) (read s x) movedX/' ZdfDomain
+mutate domainconv-path-domain-conv-transport '/^(thm ZdfDomain$/,/^(/s/McReverse (read s d) (read u d) movedD/McReverse (read s d) (read u d) movedX/' ZdfDomain
+mutate domainconv-path-domain-conv-equality '/^(thm ZdfDomain$/,/^(/s/KxCompared D g (read s d) (read s a) aligned/KxCompared D g (read s a) (read s d) aligned/' ZdfDomain
+mutate domainconv-path-domain-conv-type '/^(thm ZdfDomain$/,/^(/s/left (KConv R E) (KSym E)/right (KConv R E) (KSym E)/' ZdfDomain
+mutate domainconv-path-domain-conv-middle '/^(thm ZdfDomain$/,/^(/s/g (read s x) (read s d) (read s a) domain equal/g (read s x) (read u d) (read s a) domain equal/' ZdfDomain
+mutate domainconv-path-domain-conv-old '/^(thm ZdfDomain$/,/^(/s/domain equal/accepted equal/' ZdfDomain
+change_conclusion ZdfDomain '/^(check ZdfDomain$/,/^(/s/(MmRun D g read x d u v)//'
+change_conclusion ZdfDomain '/^(check ZdfDomain$/,/^(/s/(MrCompare D g (read s d) (read s a))//'
+change_conclusion ZdfDomain '/^(check ZdfDomain$/,/^(/s/(MrCompare D g (read s d) (read s a))/(MrCompare D g (read u d) (read s a))/'
+change_conclusion ZdfDomain '/^(check ZdfDomain$/,/^(/s/(MsUnchanged read x u s)//'
+change_conclusion ZdfDomain '/^(check ZdfDomain$/,/^(/s/(MsUnchanged read d u s)//'
+change_conclusion ZdfDomain '/^(check ZdfDomain$/,/^(/s/(KxHas D g (read s x) (read s a))/(KxHas D g (read s a) (read s x))/'
+mutate domainconv-path-domain-beta-rules '/^(thm ZdfBeta$/,/^(/s/ZcyRules D R E E R/ZcyRules D R E E E/' ZdfBeta
+mutate domainconv-path-domain-beta-result '/^(thm ZdfBeta$/,/^(/s/beta g f a body x w/beta g h a body x w/' ZdfBeta
+mutate domainconv-path-domain-beta-product '/^(thm ZdfBeta$/,/^(/s/beta g f a body x w/beta g f body a x w/' ZdfBeta
+mutate domainconv-path-domain-beta-function '/^(thm ZdfBeta$/,/^(/s/lambda (E g f) (function/lambda (E g x) (function/' ZdfBeta
+mutate domainconv-path-domain-beta-type '/^(thm ZdfBeta$/,/^(/s/(typed R E rules)/(typed E R rules)/' ZdfBeta
+mutate domainconv-path-domain-beta-body '/^(thm ZdfBeta$/,/^(/s/opened g body x z w opening/opened g x body z w opening/' ZdfBeta
+mutate domainconv-path-domain-beta-term '/^(thm ZdfBeta$/,/^(/s/opened g body x z w opening/opened g body x w z opening/' ZdfBeta
+mutate domainconv-path-domain-beta-last '/^(thm ZdfBeta$/,/^(/s/(reduced R E rules)/(function R E rules)/' ZdfBeta
+change_conclusion ZdfBeta '/^(check ZdfBeta$/,/^(/s/(KxEqual D g f h)//'
+change_conclusion ZdfBeta '/^(check ZdfBeta$/,/^(/s/(McSame h (KLam a body))//'
+change_conclusion ZdfBeta '/^(check ZdfBeta$/,/^(/s/(KxHas D g x a)//'
+change_conclusion ZdfBeta '/^(check ZdfBeta$/,/^(/s/(MfGraphOpen body x z)//'
+change_conclusion ZdfBeta '/^(check ZdfBeta$/,/^(/s/(KxEqual D g z w)/(KxEqual D g w z)/'
+change_conclusion ZdfBeta '/^(check ZdfBeta$/,/^(/s/(KxEqual D g (KApp f x) w)/(KxEqual D g (KApp x f) w)/'
+mutate domainconv-path-argument-domain '/^(thm ZdfArgument$/,/^(/s/ZdfDomain D g read s x a u v d/ZdfDomain D g read s x d u v a/' ZdfArgument
+mutate domainconv-path-argument-arena '/^(thm ZdfArgument$/,/^(/s/ZdfDomain D g read s x a u v d/ZdfDomain D g read s x a v u d/' ZdfArgument
+mutate domainconv-path-argument-check '/^(thm ZdfArgument$/,/^(/s/(inr (MmCheck MsSmall/(inl (MmCheck MsSmall/' ZdfArgument
+mutate domainconv-path-argument-arm '/^(thm ZdfArgument$/,/^(/s/(MmCheck MsArchive D g read x d u v) check/(MmCheck MsSmall D g read x d u v) check/' ZdfArgument
+mutate domainconv-path-argument-align '/^(thm ZdfArgument$/,/^(/s/aligned mx md/aligned md mx/' ZdfArgument
+mutate domainconv-path-argument-argument '/^(thm ZdfArgument$/,/^(/s/aligned mx md/aligned md md/' ZdfArgument
+mutate domainconv-path-argument-type '/^(thm ZdfArgument$/,/^(/s/aligned mx md/aligned mx mx/' ZdfArgument
+mutate domainconv-path-argument-trace '/^(thm ZdfArgument$/,/^(/s/(MrCompare D g (read s d) (read s a))/(MrCompare D g (read s a) (read s d))/' ZdfArgument
+mutate domainconv-path-argument-result '/^(thm ZdfArgument$/,/^(/s/(source (KxHas D g (read s x) (read s a))/(source (KxHas D g (read s a) (read s x))/' ZdfArgument
+change_conclusion ZdfArgument '/^(check ZdfArgument$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read s a x)/'
+change_conclusion ZdfArgument '/^(check ZdfArgument$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read s x x)/'
+change_conclusion ZdfArgument '/^(check ZdfArgument$/,/^(/s/(KxHas D g (read s x) (read s a))/(KxHas D g (read s a) (read s x))/'
+change_conclusion ZdfArgument '/^(check ZdfArgument$/,/^(/s/(read s a)/(read s x)/'
+mutate domainconv-model-argument-program '/^(def ZdfChecked /,/^(/s/MmCheck MsArchive/MmCheck MsSmall/' ZdfArgument
+mutate domainconv-model-argument-operand '/^(def ZdfChecked /,/^(/s/x d u v/a d u v/' ZdfArgument
+mutate domainconv-model-argument-expected '/^(def ZdfChecked /,/^(/s/x d u v/x a u v/' ZdfArgument
+mutate domainconv-model-argument-check '/^(def ZdfChecked /,/^(/s/x d u v/x d v u/' ZdfArgument
+mutate domainconv-model-argument-compare '/^(def ZdfChecked /,/^(/s/(read s d) (read s a)/(read s a) (read s d)/' ZdfArgument
+mutate domainconv-model-argument-domain '/^(def ZdfChecked /,/^(/s/(read s d) (read s a)/(read s d) (read s d)/' ZdfArgument
+mutate domainconv-model-argument-argument '/^(def ZdfChecked /,/^(/s/(MsUnchanged read x u s)/(MsUnchanged read x v s)/' ZdfArgument
+mutate domainconv-model-argument-time '/^(def ZdfChecked /,/^(/s/(MsUnchanged read d u s)/(MsUnchanged read d s u)/' ZdfArgument
+mutate domainconv-path-head-stable-prior '/^(thm ZdfStable$/,/^(/s/flag o s$/flag s o/' ZdfStable
+mutate domainconv-path-head-stable-coherent '/^(thm ZdfStable$/,/^(/s/MxCoherent B g read s reached/MxCoherent B g read o reached/' ZdfStable
+mutate domainconv-path-head-stable-reach '/^(thm ZdfStable$/,/^(/s/reached (MmReach D g read s)/reached (MmReach D g read o)/' ZdfStable
+mutate domainconv-path-head-stable-decode '/^(thm ZdfStable$/,/^(/s/cache (McAll s (MxSound B g read s))/cache (McAll o (MxSound B g read s))/' ZdfStable
+mutate domainconv-path-head-stable-proof '/^(thm ZdfStable$/,/^(/s/stable))))/decode))))/' ZdfStable
+mutate domainconv-path-head-tree '/^(thm ZdfHead$/,/^(/s/flag p u f h$/flag p u h f/' ZdfHead
+mutate domainconv-path-head-observed '/^(thm ZdfHead$/,/^(/s/flag o r s env prior rest/flag o r s env rest prior/' ZdfHead
+mutate domainconv-path-head-reverse '/^(thm ZdfHead$/,/^(/s/McReverse (read s i) (read r i)/McReverse (read r i) (read s i)/' ZdfHead
+mutate domainconv-path-head-visit '/^(thm ZdfHead$/,/^(/s/flag o p u f h initial/flag o p u h f initial/' ZdfHead
+mutate domainconv-path-head-start '/^(thm ZdfHead$/,/^(/s/flag o p$/flag o u/' ZdfHead
+mutate domainconv-path-head-head '/^(thm ZdfHead$/,/^(/s/head (MmHead D g read f p h u)/head (MmHead D g read f u h p)/' ZdfHead
+mutate domainconv-path-head-input '/^(thm ZdfHead$/,/^(/s/MmReduced D g read p u f h/MmReduced D g read p u h f/' ZdfHead
+mutate domainconv-path-head-semantic '/^(thm ZdfHead$/,/^(/s/KxReduced D g (read p f) (read u h)/KxReduced D g (read s f) (read u h)/' ZdfHead
+mutate domainconv-path-head-forward '/^(thm ZdfHead$/,/^(/s/join p u s interval tail/join p u s tail interval/' ZdfHead
+mutate domainconv-path-head-history '/^(thm ZdfHead$/,/^(/s/join o p u before interval/join o p u interval before/' ZdfHead
+mutate domainconv-path-head-live '/^(thm ZdfHead$/,/^(/s/interval tail) f live/interval tail) h live/' ZdfHead
+mutate domainconv-path-head-allocated '/^(thm ZdfHead$/,/^(/s/interval) tail h out/interval) tail h live/' ZdfHead
+mutate domainconv-path-head-source '/^(thm ZdfHead$/,/^(/s/input (fn x KT (KxEqual D g x (read u h)))/input (fn x KT (KxEqual D g x (read p h)))/' ZdfHead
+mutate domainconv-path-head-target '/^(thm ZdfHead$/,/^(/s/output (KxEqual D g (read s f))/output (KxEqual D g (read p f))/' ZdfHead
+change_conclusion ZdfStable '/^(check ZdfStable$/,/^(/s/(McStable read s)/(McStable read o)/'
+change_conclusion ZdfStable '/^(check ZdfStable$/,/^(/s/(McStable read s)/(McDecode read s)/'
+change_conclusion ZdfStable '/^(check ZdfStable$/,/^(/s/flag o s)/flag s o)/'
+change_conclusion ZdfHead '/^(check ZdfHead$/,/^(/s/flag p u f h/flag p u h f/'
+change_conclusion ZdfHead '/^(check ZdfHead$/,/^(/s/flag u s/flag p s/'
+change_conclusion ZdfHead '/^(check ZdfHead$/,/^(/s/flag o p/flag o s/'
+change_conclusion ZdfHead '/^(check ZdfHead$/,/^(/s/(KxEqual D g (read s f) (read s h))/(KxEqual D g (read s h) (read s f))/'
+change_conclusion ZdfHead '/^(check ZdfHead$/,/^(/s/(KxEqual D g (read s f) (read s h))/(KxEqual D g (read p f) (read s h))/'
+change_conclusion ZdfHead '/^(check ZdfHead$/,/^(/s/(KxEqual D g (read s f) (read s h))/(KxEqual D g (read s f) (read u h))/'
+mutate domainconv-path-exit-position '/^(thm ZdfExit$/,/^(/s/let pos (FsSix (idx j))/let pos (FsSix (idx w))/' ZdfExit
+mutate domainconv-path-exit-column '/^(thm ZdfExit$/,/^(/s/let pos (FsSix (idx j))/let pos (BiS (FsSix (idx j)))/' ZdfExit
+mutate domainconv-path-exit-value '/^(thm ZdfExit$/,/^(/s/let next (CxPut pick heap (ptr pos) w)/let next (CxPut pick heap (ptr pos) j)/' ZdfExit
+mutate domainconv-path-exit-heap '/^(thm ZdfExit$/,/^(/s/let G (FbAt ptr next)/let G (FbAt ptr heap)/' ZdfExit
+mutate domainconv-path-exit-answer '/^(thm ZdfExit$/,/^(/s/answer (McWordEq w y)/answer (McWordEq y w)/' ZdfExit
+mutate domainconv-path-exit-before '/^(thm ZdfExit$/,/^(/s/N F s stride range before/N G s stride range before/' ZdfExit
+mutate domainconv-path-exit-after '/^(thm ZdfExit$/,/^(/s/N G t stride range after/N G s stride range after/' ZdfExit
+mutate domainconv-path-exit-row '/^(thm ZdfExit$/,/^(/s/(RwLayout s addr N)/(RwLayout t addr N)/' ZdfExit
+mutate domainconv-path-exit-index '/^(thm ZdfExit$/,/^(/s/(use n lt eq)/(use N lt eq)/' ZdfExit
+mutate domainconv-path-exit-live '/^(thm ZdfExit$/,/^(/s/(layout j)/(layout w)/' ZdfExit
+mutate domainconv-path-exit-store '/^(thm ZdfExit$/,/^(/s/at N n j ptr heap pick w stride/at N n j ptr heap pick y stride/' ZdfExit
+mutate domainconv-path-exit-swap '/^(thm ZdfExit$/,/^(/s/m s t word idx at N F G j w/m s t word idx at N G F j w/' ZdfExit
+mutate domainconv-path-exit-evidence '/^(thm ZdfExit$/,/^(/s/target assign/live assign/' ZdfExit
+mutate domainconv-path-exit-post '/^(thm ZdfExit$/,/^(/s/(left B (R t) new)/(left B (R t) old)/' ZdfExit
+mutate domainconv-path-exit-write '/^(thm ZdfExit$/,/^(/s/ZcpExtend word idx m s t j w/ZcpExtend word idx m s t j y/' ZdfExit
+mutate domainconv-path-exit-origin '/^(thm ZdfExit$/,/^(/s/(McOld s t extend)/(McOld t s extend)/' ZdfExit
+mutate domainconv-path-exit-decoded '/^(thm ZdfExit$/,/^(/s/decode w live/decode j target/' ZdfExit
+mutate domainconv-path-exit-reversal '/^(thm ZdfExit$/,/^(/s/(McReverse (read t w) (read s w) same)/same/' ZdfExit
+mutate domainconv-path-exit-result '/^(thm ZdfExit$/,/^(/s/(read s w) (read t v)/(read s w) (read t w)/' ZdfExit
+change_conclusion ZdfExit '/^(check ZdfExit$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk6)/'
+change_conclusion ZdfExit '/^(check ZdfExit$/,/^(/s/(BiLt n N)/(BiLt N n)/'
+change_conclusion ZdfExit '/^(check ZdfExit$/,/^(/s/(FvAddr word at n) j/(FvAddr word at n) w/'
+change_conclusion ZdfExit '/^(check ZdfExit$/,/^(/s/(McStable read s)/(McStable read t)/'
+change_conclusion ZdfExit '/^(check ZdfExit$/,/^(/s/(McLive s w)/(McLive s j)/'
+change_conclusion ZdfExit '/^(check ZdfExit$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdfExit '/^(check ZdfExit$/,/^(/s/ptr heap pick j w t y/ptr heap pick j y t w/'
+change_conclusion ZdfExit '/^(check ZdfExit$/,/^(/s/(read s w) (read t y)/(read s j) (read t y)/'
+change_conclusion ZdfExit '/^(check ZdfExit$/,/^(/s/(read s w) (read t y)/(read s w) (read s y)/'
+change_conclusion ZdfExit '/^(check ZdfExit$/,/^(/s/(read s w) (read t y)/(read t y) (read s w)/'
+mutate domainconv-path-case-dispatch '/^(thm ZdfCase$/,/^(/s/ZdcBranch (McWordEq z b)/ZdcBranch (McWordEq z w)/' ZdfCase
+mutate domainconv-path-case-input '/^(thm ZdfCase$/,/^(/s/(McReverse (read s j)/(McReverse (read s w)/' ZdfCase
+mutate domainconv-path-case-rebuilt '/^(thm ZdfCase$/,/^(/s/(McReverse (read s b)/(McReverse (read s j)/' ZdfCase
+mutate domainconv-path-case-carry '/^(thm ZdfCase$/,/^(/s/(answer (fn i MsWord (result (read s i)))/(answer (fn i MsWord (result (read s b)))/' ZdfCase
+mutate domainconv-path-case-neutral '/^(thm ZdfCase$/,/^(/s/(ZdfNeutral D g (read s f)/(ZdfNeutral D g (read s x)/' ZdfCase
+mutate domainconv-path-case-target '/^(thm ZdfCase$/,/^(/s/(read s h) function/(read s f) function/' ZdfCase
+mutate domainconv-path-case-left '/^(thm ZdfCase$/,/^(/s/(ZdfBeta D g (read s f)/(ZdfBeta D g (read s h)/' ZdfCase
+mutate domainconv-path-case-body '/^(thm ZdfCase$/,/^(/s/(read s body) (read s z) (read s w) function/(read s a) (read s z) (read s w) function/' ZdfCase
+mutate domainconv-path-case-output '/^(thm ZdfCase$/,/^(/s/(read s z) (read s w) function/(read s w) (read s z) function/' ZdfCase
+mutate domainconv-path-case-type '/^(thm ZdfCase$/,/^(/s/(ZdfArgument D g read s x a/(ZdfArgument D g read s x h/' ZdfCase
+mutate domainconv-path-case-negative '/^(thm ZdfCase$/,/^(/s/(checked different)/(checked finish)/' ZdfCase
+mutate domainconv-path-case-tree '/^(thm ZdfCase$/,/^(/s/flag o q s s z w/flag o q s s w z/' ZdfCase
+mutate domainconv-path-case-path '/^(thm ZdfCase$/,/^(/s/flag o q s s z w/flag o s s s z w/' ZdfCase
+mutate domainconv-path-case-idle '/^(thm ZdfCase$/,/^(/s/(ZcyIdle D g read word idx raw flag s)/(ZcyIdle D g read word idx raw flag q)/' ZdfCase
+mutate domainconv-path-case-order '/^(thm ZdfCase$/,/^(/s/env prior next/env next prior/' ZdfCase
+change_conclusion ZdfCase '/^(check ZdfCase$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read s a x)/'
+change_conclusion ZdfCase '/^(check ZdfCase$/,/^(/s/(Not (McWordEq z b))/(McWordEq z b)/'
+change_conclusion ZdfCase '/^(check ZdfCase$/,/^(/s/(MsReturn q s)/(MsReturn s q)/'
+change_conclusion ZdfCase '/^(check ZdfCase$/,/^(/s/(R q s z w)/(R s q z w)/'
+change_conclusion ZdfCase '/^(check ZdfCase$/,/^(/s/(KxEqual D g (read s f) (read s h))/(KxEqual D g (read s h) (read s f))/'
+change_conclusion ZdfCase '/^(check ZdfCase$/,/^(/s/(KxEqual D g (read s j) (read s w))/(KxEqual D g (read s w) (read s j))/'
+change_conclusion ZdfCase '/^(check ZdfCase$/,/^(/s/(KLam (read s a) (read s body))/(KLam (read s body) (read s a))/'
+change_conclusion ZdfCase '/^(check ZdfCase$/,/^(/s/(MfGraphOpen (read s body)/(MfGraphOpen (read s a)/'
+mutate domainconv-path-path-typed '/^(thm ZdfPath$/,/^(/s/typed (-> (Not (McWordEq z b))/typed (-> (McWordEq z b)/' ZdfPath
+mutate domainconv-path-path-lambda '/^(thm ZdfPath$/,/^(/s/formLam (ZddForm read s (word Pk5)/formLam (ZddForm read v (word Pk5)/' ZdfPath
+mutate domainconv-path-path-domain '/^(thm ZdfPath$/,/^(/s/o q s j w f x h a body z b/o q s j w f a h x body z b/' ZdfPath
+mutate domainconv-path-path-entry '/^(thm ZdfPath$/,/^(/s/join o r p before rp/join o r p rp before/' ZdfPath
+mutate domainconv-path-path-source '/^(thm ZdfPath$/,/^(/s/o p u f h env op first goal/o p u x h env op first goal/' ZdfPath
+mutate domainconv-path-path-build '/^(thm ZdfPath$/,/^(/s/o u v ou uv/o u v op uv/' ZdfPath
+mutate domainconv-path-path-rebuilt '/^(thm ZdfPath$/,/^(/s/ZddDecode read v s b (word Pk6) h x/ZddDecode read v s b (word Pk6) f x/' ZdfPath
+mutate domainconv-path-path-open '/^(thm ZdfPath$/,/^(/s/join o v q ov vq/join o u q ov vq/' ZdfPath
+mutate domainconv-path-path-graph '/^(thm ZdfPath$/,/^(/s/ZddMove read q s body x z/ZddMove read q s x body z/' ZdfPath
+mutate domainconv-path-path-substitute '/^(thm ZdfPath$/,/^(/s/stable liveBody liveX liveZ graph/stable liveBody liveX liveX graph/' ZdfPath
+mutate domainconv-path-path-last '/^(thm ZdfPath$/,/^(/s/o q s z b w env oq liveZ finish/o q s b z w env oq liveZ finish/' ZdfPath
+mutate domainconv-path-path-branch '/^(thm ZdfPath$/,/^(/s/typed finish)/typed first)/' ZdfPath
+mutate domainconv-path-path-origin '/^(thm ZdfPath$/,/^(/s/o r s env before rs goal/o p s env before rs goal/' ZdfPath
+mutate domainconv-path-path-prefix '/^(thm ZdfPath$/,/^(/s/o u v env ou uv goal/o u v env ou vs goal/' ZdfPath
+mutate domainconv-path-path-current '/^(thm ZdfPath$/,/^(/s/o v s env ov vs goal/o v s env ov qs goal/' ZdfPath
+mutate domainconv-path-path-tail '/^(thm ZdfPath$/,/^(/s/o q s env oq qs goal/o q s env oq vs goal/' ZdfPath
+mutate domainconv-path-path-head '/^(thm ZdfPath$/,/^(/s/o p u s f h env op first/o p u v f h env op first/' ZdfPath
+mutate domainconv-path-path-app '/^(thm ZdfPath$/,/^(/s/ZddFields m read r s j/ZddFields m read r s h/' ZdfPath
+mutate domainconv-path-path-fields '/^(thm ZdfPath$/,/^(/s/KLam later decode formLam image/KLam later decode formLam view/' ZdfPath
+mutate domainconv-path-path-keep '/^(thm ZdfPath$/,/^(/s/McKeep u v keep h liveH/McKeep u v keep h liveZ/' ZdfPath
+mutate domainconv-path-path-stable '/^(thm ZdfPath$/,/^(/s/ZdfStable D g read word idx raw flag o s/ZdfStable D g read word idx raw flag o q/' ZdfPath
+mutate domainconv-path-path-result '/^(thm ZdfPath$/,/^(/s/(read s w)) out/(read s w)) liveZ/' ZdfPath
+mutate domainconv-path-path-root '/^(thm ZdfPath$/,/^(/s/unchanged j live/unchanged w live/' ZdfPath
+mutate domainconv-path-path-equal '/^(thm ZdfPath$/,/^(/s/(KxEqual D g t (read s w))/(KxEqual D g (read s w) t)/' ZdfPath
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/(m v h Rw1)/(m u h Rw1)/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/(m r j Rw2)/(m p j Rw2)/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/(Not (McWordEq z b))/(McWordEq z b)/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read s x body)/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read q x a)/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/(R p u f h)/(R p u x h)/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/u v (word Pk6) h x McZero b/u v (word Pk6) x h McZero b/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/v q body x z/v q body x b/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/(McWordEq b w)/(McWordEq b h)/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/(MsReturn q s)/(MsReturn v s)/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/(R q s z w)/(R q s b w)/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/(McStable read s)/(McStable read q)/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/(McLive s w)/(McLive s z)/'
+change_conclusion ZdfPath '/^(check ZdfPath$/,/^(/s/(read r j) (read s w)/(read s w) (read r j)/'
+mutate domainconv-path-store-entry-row '/^(thm ZdfStore$/,/^(/s/r j at N n ptr heap stride/r j at N n2 ptr heap stride/' ZdfStore
+mutate domainconv-path-store-entry-heap '/^(thm ZdfStore$/,/^(/s/r j at N n ptr heap stride/r j at N n ptr heap2 stride/' ZdfStore
+mutate domainconv-path-store-entry-live '/^(thm ZdfStore$/,/^(/s/live (McLive r j)/live (McLive r h)/' ZdfStore
+mutate domainconv-path-store-preimage '/^(thm ZdfStore$/,/^(/s/lt eq rep vacant goal/lt eq image vacant goal/' ZdfStore
+mutate domainconv-path-store-guard '/^(thm ZdfStore$/,/^(/s/typed (-> (Not (McWordEq z b))/typed (-> (Not (McWordEq z w))/' ZdfStore
+mutate domainconv-path-store-domain '/^(thm ZdfStore$/,/^(/s/typed (-> (Not (McWordEq z b)) (ZdfChecked D g read s x a))/typed (-> (Not (McWordEq z b)) (ZdfChecked D g read s a x))/' ZdfStore
+mutate domainconv-path-store-application '/^(thm ZdfStore$/,/^(/s/ZddRead R word m eval build open j r p u v q s/ZddRead R word m eval build open j r p v u q s/' ZdfStore
+mutate domainconv-path-store-operator '/^(thm ZdfStore$/,/^(/s/first (R p u f h)/first (R p u x h)/' ZdfStore
+mutate domainconv-path-store-fast '/^(thm ZdfStore$/,/^(/s/attempt (eval j r McZero p)/attempt (eval j r h p)/' ZdfStore
+mutate domainconv-path-store-incoming '/^(thm ZdfStore$/,/^(/s/succ ops fast o r p j env/succ ops fast o r u j env/' ZdfStore
+mutate domainconv-path-store-rebuild '/^(thm ZdfStore$/,/^(/s/h x McZero b built/x h McZero b built/' ZdfStore
+mutate domainconv-path-store-lambda '/^(thm ZdfStore$/,/^(/s/lam (McWordEq (m v h Rw0)/lam (McWordEq (m u h Rw0)/' ZdfStore
+mutate domainconv-path-store-opening '/^(thm ZdfStore$/,/^(/s/opened (open v q body x z)/opened (open v q x body z)/' ZdfStore
+mutate domainconv-path-store-finish '/^(thm ZdfStore$/,/^(/s/(R q s z w))/(R v s z w))/' ZdfStore
+mutate domainconv-path-store-order '/^(thm ZdfStore$/,/^(/s/o r p u v q s j h b z w/o r p u q v s j h b z w/' ZdfStore
+mutate domainconv-path-store-answers '/^(thm ZdfStore$/,/^(/s/o r p u v q s j h b z w/o r p u v q s j h z b w/' ZdfStore
+mutate domainconv-path-store-exit-states '/^(thm ZdfStore$/,/^(/s/flag s t at2 N2 n2 j w/flag t s at2 N2 n2 j w/' ZdfStore
+mutate domainconv-path-store-exit-index '/^(thm ZdfStore$/,/^(/s/flag s t at2 N2 n2 j w/flag s t at2 N2 n j w/' ZdfStore
+mutate domainconv-path-store-exit-value '/^(thm ZdfStore$/,/^(/s/flag s t at2 N2 n2 j w/flag s t at2 N2 n2 j z/' ZdfStore
+mutate domainconv-path-store-exit-heap '/^(thm ZdfStore$/,/^(/s/ptr2 heap2 pick y/ptr2 heap pick y/' ZdfStore
+mutate domainconv-path-store-exit-rep '/^(thm ZdfStore$/,/^(/s/base mux image stable/base mux rep stable/' ZdfStore
+mutate domainconv-path-store-exit-decode '/^(thm ZdfStore$/,/^(/s/decode (McDecode read t)/decode (McDecode read s)/' ZdfStore
+mutate domainconv-path-store-transport '/^(thm ZdfStore$/,/^(/s/(KxEqual D g (read r j)) equality/(KxEqual D g (read s j)) equality/' ZdfStore
+change_conclusion ZdfStore '/^(check ZdfStore$/,/^(/s/let a (m v h Rw1)/let a (m v h Rw2)/'
+change_conclusion ZdfStore '/^(check ZdfStore$/,/^(/s/let x (m r j Rw2)/let x (m r j Rw1)/'
+change_conclusion ZdfStore '/^(check ZdfStore$/,/^(/s/(Not (McWordEq z b))/(McWordEq z b)/'
+change_conclusion ZdfStore '/^(check ZdfStore$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read q x a)/'
+change_conclusion ZdfStore '/^(check ZdfStore$/,/^(/s/(ZcyVacant idx F j)/(ZcyVacant idx G j)/'
+change_conclusion ZdfStore '/^(check ZdfStore$/,/^(/s/open j r p u v q s h b z w/open j r p u v q s h b w z/'
+change_conclusion ZdfStore '/^(check ZdfStore$/,/^(/s/(ZcrRep raw flag word at2 N2 G s)/(ZcrRep raw flag word at2 N2 G t)/'
+change_conclusion ZdfStore '/^(check ZdfStore$/,/^(/s/ptr2 heap2 pick j w t y/ptr2 heap2 pick j y t w/'
+change_conclusion ZdfStore '/^(check ZdfStore$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/'
+change_conclusion ZdfStore '/^(check ZdfStore$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read s j) (read t y))/'
+change_conclusion ZdfStore '/^(check ZdfStore$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read r j) (read s w))/'
+mutate domainconv-path-sound-result '/^(thm ZdfSound$/,/^(/s/(KxAgreement th inj sep keys/(KxSound th inj sep keys/' ZdfSound
+mutate domainconv-path-sound-model '/^(thm ZdfSound$/,/^(/s/rank (KsConstants H T valid)/rank (KsConstants H T rank)/' ZdfSound
+mutate domainconv-path-sound-interpret '/^(thm ZdfSound$/,/^(/s/g (read r j) (read t y) typedResult/g (read t y) (read r j) typedResult/' ZdfSound
+mutate domainconv-path-sound-caller '/^(thm ZdfSound$/,/^(/s/g (read r j) (read t y) typedResult/g (read r j) (read s w) typedResult/' ZdfSound
+mutate domainconv-path-sound-check '/^(thm ZdfSound$/,/^(/s/formApp formLam typed/formApp formLam valid/' ZdfSound
+mutate domainconv-path-sound-heap '/^(thm ZdfSound$/,/^(/s/fast o r p u v q s/fast o r p u q v s/' ZdfSound
+mutate domainconv-path-sound-app '/^(thm ZdfSound$/,/^(/s/j h b z w t y/j h z b w t y/' ZdfSound
+mutate domainconv-path-sound-cold '/^(thm ZdfSound$/,/^(/s/rep syntax vacant run/rep syntax vacant rank/' ZdfSound
+mutate domainconv-path-sound-after '/^(thm ZdfSound$/,/^(/s/mux image decode exit/mux rep decode exit/' ZdfSound
+mutate domainconv-path-sound-order '/^(thm ZdfSound$/,/^(/s/take inj sep split back tag/take inj sep split tag back/' ZdfSound
+mutate domainconv-path-sound-enter '/^(thm ZdfSound$/,/^(/s/env before formApp formLam/env before formLam formApp/' ZdfSound
+mutate domainconv-path-sound-term '/^(thm ZdfSound$/,/^(/s/(let a (m v h Rw1)/(let a (m v h Rw2)/' ZdfSound
+mutate domainconv-path-sound-semantic '/^(thm ZdfSound$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/' ZdfSound
+mutate domainconv-path-sound-declarative '/^(thm ZdfSound$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/' ZdfSound
+change_conclusion ZdfSound '/^(check ZdfSound$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/'
+change_conclusion ZdfSound '/^(check ZdfSound$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/'
+change_conclusion ZdfSound '/^(check ZdfSound$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read s a x)/'
+change_conclusion ZdfSound '/^(check ZdfSound$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read s x x)/'
+change_conclusion ZdfSound '/^(check ZdfSound$/,/^(/s/(Not (McWordEq z b))/(McWordEq z b)/'
+change_conclusion ZdfSound '/^(check ZdfSound$/,/^(/s/(MrValid H T)/(KHierarchy H)/'
+change_conclusion ZdfSound '/^(check ZdfSound$/,/^(/s/(word Pk5) KLam/(word Pk6) KLam/'
+change_conclusion ZdfSound '/^(check ZdfSound$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdfSound '/^(check ZdfSound$/,/^(/s/pick j w t y/pick j w t w/'
+change_conclusion ZdfSound '/^(check ZdfSound$/,/^(/s/open j r p u v q s h b z w/open j r p u q v s h b z w/'
+mutate domainconv-path-early-lift '/^(thm ZdfEarly$/,/^(/s/j r p u v q s h b z w/j r p u q v s h b z w/' ZdfEarly
+mutate domainconv-path-early-open '/^(thm ZdfEarly$/,/^(/s/flag v q body x z/flag v q x body z/' ZdfEarly
+mutate domainconv-path-early-value '/^(thm ZdfEarly$/,/^(/s/flag v q body x z/flag v q body x w/' ZdfEarly
+mutate domainconv-path-early-graph '/^(thm ZdfEarly$/,/^(/s/(let body (m v h Rw2)/(let body (m v h Rw1)/' ZdfEarly
+mutate domainconv-path-early-type '/^(thm ZdfEarly$/,/^(/s/formApp formLam typed/formApp formLam valid/' ZdfEarly
+mutate domainconv-path-early-domain '/^(thm ZdfEarly$/,/^(/s/(let a (m v h Rw1)/(let a (m r h Rw1)/' ZdfEarly
+mutate domainconv-path-early-reference '/^(thm ZdfEarly$/,/^(/s/vacant lifted/vacant run/' ZdfEarly
+mutate domainconv-path-early-order '/^(thm ZdfEarly$/,/^(/s/(ZdfSound th inj sep keys/(ZdfSound th sep inj keys/' ZdfEarly
+mutate domainconv-path-early-history '/^(thm ZdfEarly$/,/^(/s/empty before/empty valid/' ZdfEarly
+mutate domainconv-path-early-shape '/^(thm ZdfEarly$/,/^(/s/at2 N2 n2 ptr2 heap2 pick/at2 n2 N2 ptr2 heap2 pick/' ZdfEarly
+mutate domainconv-path-early-exit '/^(thm ZdfEarly$/,/^(/s/mux image decode exit/mux image exit decode/' ZdfEarly
+mutate domainconv-path-early-semantic '/^(thm ZdfEarly$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/' ZdfEarly
+mutate domainconv-path-early-declarative '/^(thm ZdfEarly$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/' ZdfEarly
+change_conclusion ZdfEarly '/^(check ZdfEarly$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/'
+change_conclusion ZdfEarly '/^(check ZdfEarly$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/'
+change_conclusion ZdfEarly '/^(check ZdfEarly$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read s a x)/'
+change_conclusion ZdfEarly '/^(check ZdfEarly$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read s x x)/'
+change_conclusion ZdfEarly '/^(check ZdfEarly$/,/^(/s/(Not (McWordEq z b))/(McWordEq z b)/'
+change_conclusion ZdfEarly '/^(check ZdfEarly$/,/^(/s/(MrValid H T)/(KHierarchy H)/'
+change_conclusion ZdfEarly '/^(check ZdfEarly$/,/^(/s/(word Pk5) KLam/(word Pk6) KLam/'
+change_conclusion ZdfEarly '/^(check ZdfEarly$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdfEarly '/^(check ZdfEarly$/,/^(/s/pick j w t y/pick j w t w/'
+change_conclusion ZdfEarly '/^(check ZdfEarly$/,/^(/s/open j r p u v q s h b z w/open j r p u q v s h b z w/'
+change_conclusion ZdfEarly '/^(check ZdfEarly$/,/^(/s/(ZdeExec read m word idx)/(ZddOpening D g read word idx raw flag)/'
+# Declarative cache validity and reuse after argument conversion.
+mutate domaincache-path-basis-key '/^(thm ZdgComplete$/,/^(/s/key value/value value/' ZdgComplete
+mutate domaincache-path-basis-answer '/^(thm ZdgComplete$/,/^(/s/key value/key key/' ZdgComplete
+mutate domaincache-path-basis-tag '/^(thm ZdgComplete$/,/^(/s/(MxOpen (ZdgBasis D) g read s McW/(MxOpen (ZdgBasis D) g read s McC/' ZdgComplete
+mutate domaincache-path-basis-model '/^(thm ZdgComplete$/,/^(/s/(model (W g/(model (C g/' ZdgComplete
+mutate domaincache-path-basis-rules '/^(thm ZdgComplete$/,/^(/s/(KxRules D I W)/(KxRules D W I)/' ZdgComplete
+mutate domaincache-path-basis-declarative '/^(thm ZdgComplete$/,/^(/s/equality I W rules/equality W I rules/' ZdgComplete
+mutate domaincache-path-basis-type '/^(thm ZdgComplete$/,/^(/s/equality I W rules/equality I C rules/' ZdgComplete
+mutate domaincache-path-basis-history '/^(thm ZdgComplete$/,/^(/s/equality I W rules/equality I W previous/' ZdgComplete
+mutate domaincache-path-basis-pair '/^(thm ZdgComplete$/,/^(/s/(P W) (P C)/(P C) (P W)/' ZdgComplete
+change_conclusion ZdgComplete '/^(check ZdgComplete$/,/^(/s/(McLive s w)/(McLive s j)/'
+change_conclusion ZdgComplete '/^(check ZdgComplete$/,/^(/s/(McLive s j)/(McLive s w)/'
+change_conclusion ZdgComplete '/^(check ZdgComplete$/,/^(/s/(KxEqual D g (read s j) (read s w))/(KxEqual D g (read s w) (read s j))/'
+change_conclusion ZdgComplete '/^(check ZdgComplete$/,/^(/s/McW j w/McI j w/'
+change_conclusion ZdgComplete '/^(check ZdgComplete$/,/^(/s/McW j w/McW w j/'
+change_conclusion ZdgComplete '/^(check ZdgComplete$/,/^(/s/McW j w/McC j w/'
+mutate domaincache-model-basis-machine '/^(def ZdgBasis /,/^(/s/(KxRules D I W)/(KxRules D I C)/' ZdgComplete
+mutate domaincache-model-basis-type '/^(def ZdgBasis /,/^(/s/(KxRules D I W)/(KxRules D W I)/' ZdgComplete
+mutate domaincache-model-basis-tag '/^(def ZdgBasis /,/^(/s/(P W) (P C)/(P I) (P C)/' ZdgComplete
+mutate domaincache-model-basis-reverse '/^(def ZdgBasis /,/^(/s/(P W) (P C)/(P C) (P W)/' ZdgComplete
+mutate domaincache-model-basis-reflexive '/^(def ZdgBasis /,/^(/s/(P W) (P C)/(P W) (P W)/' ZdgComplete
+mutate domaincache-path-carry-grow '/^(thm ZdgNarrowStep$/,/^(/s/next grow decode/next decode grow/' ZdgNarrowStep
+mutate domaincache-path-carry-reverse '/^(thm ZdgNarrowStep$/,/^(/s/MmIncludeWrites s t/MmIncludeWrites t s/' ZdgNarrowStep
+mutate domaincache-path-carry-before '/^(thm ZdgNarrowStep$/,/^(/s/MxComplete B g read s k x y/MxComplete B g read t k x y/' ZdgNarrowStep
+mutate domaincache-path-carry-live '/^(thm ZdgNarrowStep$/,/^(/s/live (fn I KRel/entry (fn I KRel/' ZdgNarrowStep
+mutate domaincache-path-carry-basis '/^(thm ZdgNarrowStep$/,/^(/s/body I W C (restrict I W C rules)/body I W C rules/' ZdgNarrowStep
+mutate domaincache-path-carry-comparison '/^(thm ZdgNarrowStep$/,/^(/s/body I W C/body I W W/' ZdgNarrowStep
+mutate domaincache-path-carry-type '/^(thm ZdgNarrowStep$/,/^(/s/restrict I W C rules/restrict W W C rules/' ZdgNarrowStep
+mutate domaincache-path-carry-writes '/^(thm ZdgNarrowStep$/,/^(/s/writes))))))$/step))))))/' ZdgNarrowStep
+change_conclusion ZdgNarrowStep '/^(check ZdgNarrowStep$/,/^(/s/(B I W C) (A I W C)/(A I W C) (B I W C)/'
+change_conclusion ZdgNarrowStep '/^(check ZdgNarrowStep$/,/^(/s/(MxStep B g read s t)/(MxStep B g read t s)/'
+change_conclusion ZdgNarrowStep '/^(check ZdgNarrowStep$/,/^(/s/(MxStep A g read s t)//'
+mutate domaincache-path-carry-base '/^(thm ZdgNarrow$/,/^(/s/prior P base/prior P next/' ZdgNarrow
+mutate domaincache-path-carry-chain '/^(thm ZdgNarrow$/,/^(/s/next u v prev/next v u prev/' ZdgNarrow
+mutate domaincache-path-carry-step '/^(thm ZdgNarrow$/,/^(/s/ZdgNarrowStep A B g read u v/ZdgNarrowStep B A g read u v/' ZdgNarrow
+mutate domaincache-path-carry-history '/^(thm ZdgNarrow$/,/^(/s/ZdgNarrowStep A B g read u v/ZdgNarrowStep A B g read s v/' ZdgNarrow
+change_conclusion ZdgNarrow '/^(check ZdgNarrow$/,/^(/s/(B I W C) (A I W C)/(B I W C) (A I W W)/'
+change_conclusion ZdgNarrow '/^(check ZdgNarrow$/,/^(/s/(MxReach A g read s)//'
+mutate domaincache-path-carry-direction '/^(thm ZdgCarry$/,/^(/s/ZdgNarrow (MmBasis D) (ZdgBasis D)/ZdgNarrow (ZdgBasis D) (MmBasis D)/' ZdgCarry
+mutate domaincache-path-carry-interpret '/^(thm ZdgCarry$/,/^(/s/basis (MmBasis D I W C)/basis (MmBasis D I W W)/' ZdgCarry
+mutate domaincache-path-carry-transport '/^(thm ZdgCarry$/,/^(/s/same (MmBasis D I W)/same (MmBasis D W I)/' ZdgCarry
+mutate domaincache-path-carry-witness '/^(thm ZdgCarry$/,/^(/s/MmWitness D I W W I/MmWitness D I W C I/' ZdgCarry
+mutate domaincache-path-carry-check '/^(thm ZdgCarry$/,/^(/s/MmWitness D I W W I/MmWitness D I W W W/' ZdgCarry
+mutate domaincache-path-carry-refine '/^(thm ZdgCarry$/,/^(/s/KxRefine D I W rules/KxRefine D I C rules/' ZdgCarry
+change_conclusion ZdgCarry '/^(check ZdgCarry$/,/^(/s/(MmReach D g read s)/(MmReach D KNil read s)/'
+change_conclusion ZdgCarry '/^(check ZdgCarry$/,/^(/s/(ZdgBasis D) g read s/(ZdgBasis D) KNil read s/'
+change_conclusion ZdgCarry '/^(check ZdgCarry$/,/^(/s/(MmReach D g read s)//'
+mutate domaincache-path-publish-prepost '/^(thm ZdgMove$/,/^(/s/back pre post put/back post pre put/' ZdgMove
+mutate domaincache-path-publish-view '/^(thm ZdgMove$/,/^(/s/P tag post before after/P tag pre before after/' ZdgMove
+mutate domaincache-path-publish-types '/^(thm ZdgMove$/,/^(/s/j w split back put ext before after/j w split back put ext after before/' ZdgMove
+mutate domaincache-path-publish-basis '/^(thm ZdgMove$/,/^(/s/(let P (MxComplete B g read s)/(let P (MxComplete B g read t)/' ZdgMove
+mutate domaincache-path-publish-target '/^(thm ZdgMove$/,/^(/s/ZcyFrame word m s t j w/ZcyFrame word m s t w j/' ZdgMove
+mutate domaincache-path-publish-frame '/^(thm ZdgMove$/,/^(/s/before after ext kept/before after ext types/' ZdgMove
+mutate domaincache-path-publish-writes '/^(thm ZdgMove$/,/^(/s/(McWrites s t P)/(McWrites t s P)/' ZdgMove
+mutate domaincache-path-publish-slot '/^(thm ZdgMove$/,/^(/s/hit (McPointer McTypeAt t a b)/hit (McPointer McHeadAt t a b)/' ZdgMove
+mutate domaincache-path-publish-cache '/^(thm ZdgMove$/,/^(/s/(P McI a b)/(P McW a b)/' ZdgMove
+mutate domaincache-path-publish-type-hit '/^(thm ZdgMove$/,/^(/s/(types a b hit)/(types b a hit)/' ZdgMove
+mutate domaincache-path-publish-heads '/^(thm ZdgMove$/,/^(/s/ZcyHeads word idx m flag s t j w P/ZcyHeads word idx m flag s t j j P/' ZdgMove
+mutate domaincache-path-publish-clean '/^(thm ZdgMove$/,/^(/s/ZcpOther word m s t kept clean/ZcpOther word m t s kept clean/' ZdgMove
+change_conclusion ZdgMove '/^(check ZdgMove$/,/^(/s/(RwMemos m Rw6 Rw7 flag t)/(RwMemos m Rw7 Rw6 flag t)/'
+change_conclusion ZdgMove '/^(check ZdgMove$/,/^(/s/(ZcpPut m s t j w)/(ZcpPut m s t w j)/'
+change_conclusion ZdgMove '/^(check ZdgMove$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)/(McWordEq (word Pk6) ZcnEquivTag)/'
+change_conclusion ZdgMove '/^(check ZdgMove$/,/^(/s/(MxComplete B g read s McW j w)/(MxComplete B g read s McI j w)/'
+change_conclusion ZdgMove '/^(check ZdgMove$/,/^(/s/(ZcpClean word m s)/(ZcpClean word m t)/'
+change_conclusion ZdgMove '/^(check ZdgMove$/,/^(/s/(MxStep B g read s t)/(MxStep B g read t s)/'
+mutate domaincache-path-publish-column '/^(thm ZdgPublish$/,/^(/s/let pos (FsSix (idx j))/let pos (BiS (FsSix (idx j)))/' ZdgPublish
+mutate domaincache-path-publish-index '/^(thm ZdgPublish$/,/^(/s/let pos (FsSix (idx j))/let pos (FsSix (idx w))/' ZdgPublish
+mutate domaincache-path-publish-store '/^(thm ZdgPublish$/,/^(/s/(CxPut pick heap (ptr pos) w)/(CxPut pick heap (ptr pos) j)/' ZdgPublish
+mutate domaincache-path-publish-image '/^(thm ZdgPublish$/,/^(/s/let G (FbAt ptr next)/let G (FbAt ptr heap)/' ZdgPublish
+mutate domaincache-path-publish-before '/^(thm ZdgPublish$/,/^(/s/N F s stride range before/N G s stride range before/' ZdgPublish
+mutate domaincache-path-publish-after '/^(thm ZdgPublish$/,/^(/s/N G t stride range after/N G s stride range after/' ZdgPublish
+mutate domaincache-path-publish-memos '/^(thm ZdgPublish$/,/^(/s/let M (RwMemos m Rw6 Rw7 flag)/let M (RwMemos m Rw7 Rw6 flag)/' ZdgPublish
+mutate domaincache-path-publish-state '/^(thm ZdgPublish$/,/^(/s/(MxOpen B g read s McW j w)/(MxOpen B g read t McW j w)/' ZdgPublish
+mutate domaincache-path-publish-length '/^(thm ZdgPublish$/,/^(/s/idx at N n j ptr heap pick w/idx at n N j ptr heap pick w/' ZdgPublish
+mutate domaincache-path-publish-assign '/^(thm ZdgPublish$/,/^(/s/(FgAssign word F G len pos w)/(FgAssign word G F len pos w)/' ZdgPublish
+mutate domaincache-path-publish-liveness '/^(thm ZdgPublish$/,/^(/s/(left (McLive s j) (McLive s w) live)/(right (McLive s j) (McLive s w) live)/' ZdgPublish
+mutate domaincache-path-publish-packed '/^(thm ZdgPublish$/,/^(/s/(left C (R t) new)/(left C (R t) old)/' ZdgPublish
+mutate domaincache-path-publish-raw '/^(thm ZdgPublish$/,/^(/s/ZcqRaw inj sep m s t word idx at N F G j w/ZcqRaw inj sep m s t word idx at N G F j w/' ZdgPublish
+mutate domaincache-path-publish-move '/^(thm ZdgPublish$/,/^(/s/raw flag s t j w split back tag/raw flag s t w j split back tag/' ZdgPublish
+mutate domaincache-path-publish-tag '/^(thm ZdgPublish$/,/^(/s/split back tag/split back distinct/' ZdgPublish
+mutate domaincache-path-publish-post '/^(thm ZdgPublish$/,/^(/s/(right (K t) (M t) post)/(right (K t) (M t) prev)/' ZdgPublish
+mutate domaincache-path-publish-decoded '/^(thm ZdgPublish$/,/^(/s/distinct proof decode clean/distinct proof clean decode/' ZdgPublish
+change_conclusion ZdgPublish '/^(check ZdgPublish$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk6)/'
+change_conclusion ZdgPublish '/^(check ZdgPublish$/,/^(/s/(BiLt n N)/(BiLt N n)/'
+change_conclusion ZdgPublish '/^(check ZdgPublish$/,/^(/s/(McWordEq (FvAddr word at n) j)/(McWordEq (FvAddr word at n) w)/'
+change_conclusion ZdgPublish '/^(check ZdgPublish$/,/^(/s/(ZcrRep raw flag word at N G t)/(ZcrRep raw flag word at N F t)/'
+change_conclusion ZdgPublish '/^(check ZdgPublish$/,/^(/s/(Not (McWordEq (m s j Rw0) (word Pk16)))/(McWordEq (m s j Rw0) (word Pk16))/'
+change_conclusion ZdgPublish '/^(check ZdgPublish$/,/^(/s/(MxComplete B g read s McW j w)/(MxComplete B g read s McW w j)/'
+change_conclusion ZdgPublish '/^(check ZdgPublish$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdgPublish '/^(check ZdgPublish$/,/^(/s/(MxStep B g read s t)/(MxStep B g read t s)/'
+change_conclusion ZdgPublish '/^(check ZdgPublish$/,/^(/s/(ZcpClean word m t)/(ZcpClean word m s)/'
+mutate domaincache-path-read-answers-subject '/^(thm ZdgAnswers$/,/^(/s/good k x y hit/good k y x hit/' ZdgAnswers
+mutate domaincache-path-read-answers-rules '/^(thm ZdgAnswers$/,/^(/s/closed I E E/closed E I E/' ZdgAnswers
+mutate domaincache-path-read-answers-compare '/^(thm ZdgAnswers$/,/^(/s/closed I E E/closed I E I/' ZdgAnswers
+mutate domaincache-path-read-answers-type '/^(thm ZdgAnswers$/,/^(/s/answer McI a b/answer McW a b/' ZdgAnswers
+mutate domaincache-path-read-answers-head '/^(thm ZdgAnswers$/,/^(/s/answer McW a b/answer McC a b/' ZdgAnswers
+mutate domaincache-path-read-answers-match '/^(thm ZdgAnswers$/,/^(/s/answer McC a b/answer McI a b/' ZdgAnswers
+mutate domaincache-path-read-answers-lookup '/^(thm ZdgAnswers$/,/^(/s/McTypeLookup s a b ptr/McTypeLookup s b a ptr/' ZdgAnswers
+mutate domaincache-path-read-answers-head-cell '/^(thm ZdgAnswers$/,/^(/s/McHeadLookup s a b ptr/McHeadLookup s b a ptr/' ZdgAnswers
+mutate domaincache-path-read-answers-comparison '/^(thm ZdgAnswers$/,/^(/s/McCompareLookup s cell a b key won/McCompareLookup s cell b a key won/' ZdgAnswers
+mutate domaincache-path-read-answers-won '/^(thm ZdgAnswers$/,/^(/s/McCompareLookup s cell a b key won/McCompareLookup s cell a b key key/' ZdgAnswers
+mutate domaincache-path-read-slot '/^(thm ZdgRead$/,/^(/s/ZcyHit word idx raw flag s j w at N n/ZcyHit word idx raw flag s j w at N N/' ZdgRead
+mutate domaincache-path-read-cache '/^(thm ZdgRead$/,/^(/s/cached (ZcyCache idx F j w)/cached (ZcyCache idx F w j)/' ZdgRead
+mutate domaincache-path-read-index '/^(thm ZdgRead$/,/^(/s/eq (McWordEq (FvAddr word at n) j)/eq (McWordEq (FvAddr word at n) w)/' ZdgRead
+mutate domaincache-path-read-syntax '/^(thm ZdgRead$/,/^(/s/syntax (McSyntax (McRow s j))/syntax (McSyntax (McRow s w))/' ZdgRead
+mutate domaincache-path-read-guard '/^(thm ZdgRead$/,/^(/s/lt eq rep syntax cached/lt eq rep cached syntax/' ZdgRead
+mutate domaincache-path-read-pointer '/^(thm ZdgRead$/,/^(/s/pointer (right/pointer (left/' ZdgRead
+mutate domaincache-path-read-lookup '/^(thm ZdgRead$/,/^(/s/McHeadLookup s j w pointer/McHeadLookup s w j pointer/' ZdgRead
+mutate domaincache-path-read-type '/^(thm ZdgRead$/,/^(/s/McHeadLookup s j w pointer/McTypeLookup s j w pointer/' ZdgRead
+mutate domaincache-path-read-hit '/^(thm ZdgRead$/,/^(/s/good McW j w hit/good McI j w hit/' ZdgRead
+mutate domaincache-path-read-live '/^(thm ZdgRead$/,/^(/s/equal (right (McLive s j)/equal (left (McLive s j)/' ZdgRead
+mutate domaincache-path-read-relation '/^(thm ZdgRead$/,/^(/s/ZdgAnswers D g read s reach McW/ZdgAnswers D g read s reach McI/' ZdgRead
+mutate domaincache-path-read-order '/^(thm ZdgRead$/,/^(/s/reach McW j w hit/reach McW w j hit/' ZdgRead
+change_conclusion ZdgAnswers '/^(check ZdgAnswers$/,/^(/s/(KxHas D) (KxEqual D) (KxEqual D)/(KxEqual D) (KxEqual D) (KxEqual D)/'
+change_conclusion ZdgAnswers '/^(check ZdgAnswers$/,/^(/s/(KxHas D) (KxEqual D) (KxEqual D)/(KxHas D) (KxHas D) (KxEqual D)/'
+change_conclusion ZdgAnswers '/^(check ZdgAnswers$/,/^(/s/(KxHas D) (KxEqual D) (KxEqual D)/(KxHas D) (KxEqual D) (KxHas D)/'
+change_conclusion ZdgRead '/^(check ZdgRead$/,/^(/s/(McLive s w)/(McLive s j)/'
+change_conclusion ZdgRead '/^(check ZdgRead$/,/^(/s/(KxEqual D g (read s j) (read s w))/(KxEqual D g (read s w) (read s j))/'
+change_conclusion ZdgRead '/^(check ZdgRead$/,/^(/s/(KxEqual D g (read s j) (read s w))/(KxHas D g (read s j) (read s w))/'
+change_conclusion ZdgRead '/^(check ZdgRead$/,/^(/s/(ZcyCache idx F j w)/(ZcyCache idx F j j)/'
+change_conclusion ZdgRead '/^(check ZdgRead$/,/^(/s/(McSyntax (McRow s j))//'
+change_conclusion ZdgRead '/^(check ZdgRead$/,/^(/s/(BiLt n N)/(BiLt N n)/'
+mutate domaincache-path-span-before '/^(thm ZdgSpan$/,/^(/s/join o r p before rp/join o r p rp before/' ZdgSpan
+mutate domaincache-path-span-entry '/^(thm ZdgSpan$/,/^(/s/flag o p u f h env op first/flag o r u f h env op first/' ZdgSpan
+mutate domaincache-path-span-function '/^(thm ZdgSpan$/,/^(/s/flag o p u f h env op first/flag o p u x h env op first/' ZdgSpan
+mutate domaincache-path-span-old '/^(thm ZdgSpan$/,/^(/s/join o p u op pu/join o p u before pu/' ZdgSpan
+mutate domaincache-path-span-rebuild '/^(thm ZdgSpan$/,/^(/s/join o u v ou uv/join o u v ou pu/' ZdgSpan
+mutate domaincache-path-span-opening '/^(thm ZdgSpan$/,/^(/s/join o v q ov vq/join o v q ov uv/' ZdgSpan
+mutate domaincache-path-span-body '/^(thm ZdgSpan$/,/^(/s/graph (MfGraphOpen (read q body)/graph (MfGraphOpen (read q x)/' ZdgSpan
+mutate domaincache-path-span-result '/^(thm ZdgSpan$/,/^(/s/env oq liveZ finish/env oq liveX finish/' ZdgSpan
+mutate domaincache-path-span-branch '/^(thm ZdgSpan$/,/^(/s/flag o q s z b w env/flag o q s b z w env/' ZdgSpan
+mutate domaincache-path-span-recursive '/^(thm ZdgSpan$/,/^(/s/flag o q s z b w env/flag o q s z b h env/' ZdgSpan
+mutate domaincache-path-span-destination '/^(thm ZdgSpan$/,/^(/s/join v q s vq qs/join v q s vq vq/' ZdgSpan
+mutate domaincache-path-span-out '/^(thm ZdgSpan$/,/^(/s/join u v s uv vs/join u v s uv qs/' ZdgSpan
+mutate domaincache-path-span-caller '/^(thm ZdgSpan$/,/^(/s/join p u s pu/join p u s rp/' ZdgSpan
+mutate domaincache-path-span-start '/^(thm ZdgSpan$/,/^(/s/join r p s rp/join r p s op/' ZdgSpan
+change_conclusion ZdgSpan '/^(check ZdgSpan$/,/^(/s/(ZddEnv read word idx raw flag o)/(ZddEnv read word idx raw flag r)/'
+change_conclusion ZdgSpan '/^(check ZdgSpan$/,/^(/s/(ZctSpan D g read word idx raw flag r p)//'
+change_conclusion ZdgSpan '/^(check ZdgSpan$/,/^(/s/(R p u f h)/(R p u x h)/'
+change_conclusion ZdgSpan '/^(check ZdgSpan$/,/^(/s/u v (word Pk6) h x McZero b/u v (word Pk5) h x McZero b/'
+change_conclusion ZdgSpan '/^(check ZdgSpan$/,/^(/s/v q body x z/v q body b z/'
+change_conclusion ZdgSpan '/^(check ZdgSpan$/,/^(/s/(McWordEq z b)/(McWordEq z h)/'
+change_conclusion ZdgSpan '/^(check ZdgSpan$/,/^(/s/(MsReturn q s)/(MsReturn v s)/'
+change_conclusion ZdgSpan '/^(check ZdgSpan$/,/^(/s/(R q s z w)/(R q s b w)/'
+change_conclusion ZdgSpan '/^(check ZdgSpan$/,/^(/s/(ZctSpan D g read word idx raw flag r s)/(ZctSpan D g read word idx raw flag p s)/'
+mutate domaincache-path-history-source '/^(thm ZdgState$/,/^(/s/flag o r s env/flag o s r env/' ZdgState
+mutate domaincache-path-history-interval '/^(thm ZdgState$/,/^(/s/env before interval/env interval before/' ZdgState
+mutate domaincache-path-history-start '/^(thm ZdgState$/,/^(/s/flag o r s before interval/flag s r o before interval/' ZdgState
+mutate domaincache-path-history-order '/^(thm ZdgState$/,/^(/s/split back tag separate codes/split back tag codes separate/' ZdgState
+mutate domaincache-path-history-init '/^(thm ZdgState$/,/^(/s/initial empty prior goal/initial empty before goal/' ZdgState
+mutate domaincache-path-history-carry '/^(thm ZdgState$/,/^(/s/ZdgCarry D g read s reach/ZdgCarry D g read r reach/' ZdgState
+mutate domaincache-path-history-post '/^(thm ZdgState$/,/^(/s/(McKeep r s prefix j live)/(McKeep s r prefix j live)/' ZdgState
+mutate domaincache-path-history-input '/^(thm ZdgState$/,/^(/s/(RwBack (McRow s j) (McRow r j)/(RwBack (McRow r j) (McRow s j)/' ZdgState
+mutate domaincache-path-history-kept '/^(thm ZdgState$/,/^(/s/(McKeyKeep r s prefix j live)/(McKeyKeep r s prefix j syntax)/' ZdgState
+mutate domaincache-path-history-term '/^(thm ZdgState$/,/^(/s/McSyntax syntax/McSyntax live/' ZdgState
+mutate domaincache-path-history-argument '/^(thm ZdgState$/,/^(/s/info j live/info j syntax/' ZdgState
+mutate domaincache-path-history-return '/^(thm ZdgState$/,/^(/s/(MsUnchanged read j r s) P/(MsUnchanged read j s r) P/' ZdgState
+mutate domaincache-path-history-decode '/^(thm ZdgState$/,/^(/s/(right (McDecode read s)/(left (McDecode read s)/' ZdgState
+change_conclusion ZdgState '/^(check ZdgState$/,/^(/s/(McLive r j)/(McLive s j)/'
+change_conclusion ZdgState '/^(check ZdgState$/,/^(/s/(McSyntax (McRow r j))/(McSyntax (McRow s j))/'
+change_conclusion ZdgState '/^(check ZdgState$/,/^(/s/flag o r)/flag o s)/'
+change_conclusion ZdgState '/^(check ZdgState$/,/^(/s/flag r s)/flag s r)/'
+change_conclusion ZdgState '/^(check ZdgState$/,/^(/s/(ZcpClean word m s)/(ZcpClean word m r)/'
+change_conclusion ZdgState '/^(check ZdgState$/,/^(/s/read r s j/read s r j/'
+change_conclusion ZdgState '/^(check ZdgState$/,/^(/s/read r s j/read r r j/'
+mutate domaincache-model-history-past '/^(def ZdgHistory /,/^(/s/(McLive s j)/(McLive r j)/' ZdgState
+mutate domaincache-model-history-end '/^(def ZdgHistory /,/^(/s/(McSyntax (McRow s j))/(McSyntax (McRow r j))/' ZdgState
+mutate domaincache-model-history-before '/^(def ZdgHistory /,/^(/s/(MsUnchanged read j r s)/(MsUnchanged read j s r)/' ZdgState
+mutate domaincache-model-history-identity '/^(def ZdgHistory /,/^(/s/(MsUnchanged read j r s)/(MsUnchanged read j s s)/' ZdgState
+mutate domaincache-model-history-reachable '/^(def ZdgHistory /,/^(/s/(ZdgBasis D) g read s/(ZdgBasis D) g read r/' ZdgState
+mutate domaincache-model-history-basis '/^(def ZdgHistory /,/^(/s/(ZdgBasis D)/(MmBasis D)/' ZdgState
+mutate domaincache-path-slot-guard '/^(thm ZdgSlot$/,/^(/s/let p (BiS (BiS (BiS (BiS (idx j)))))/let p (BiS (BiS (BiS (idx j))))/' ZdgSlot
+mutate domaincache-path-slot-index '/^(thm ZdgSlot$/,/^(/s/let q (FsSix (idx j))/let q (FsSix (idx w))/' ZdgSlot
+mutate domaincache-path-slot-column '/^(thm ZdgSlot$/,/^(/s/let q (FsSix (idx j))/let q (BiS (FsSix (idx j)))/' ZdgSlot
+mutate domaincache-path-slot-pointer '/^(thm ZdgSlot$/,/^(/s/(CxPut pick heap (ptr q) w)/(CxPut pick heap (ptr p) w)/' ZdgSlot
+mutate domaincache-path-slot-value '/^(thm ZdgSlot$/,/^(/s/(CxPut pick heap (ptr q) w)/(CxPut pick heap (ptr q) j)/' ZdgSlot
+mutate domaincache-path-slot-post '/^(thm ZdgSlot$/,/^(/s/let G (FbAt ptr next)/let G (FbAt ptr heap)/' ZdgSlot
+mutate domaincache-path-slot-pre '/^(thm ZdgSlot$/,/^(/s/closed (McWordEq (F p)/closed (McWordEq (G p)/' ZdgSlot
+mutate domaincache-path-slot-store '/^(thm ZdgSlot$/,/^(/s/n j ptr heap pick w stride/n j ptr heap pick j stride/' ZdgSlot
+mutate domaincache-path-slot-base '/^(thm ZdgSlot$/,/^(/s/at N n j ptr heap pick w/at N n j ptr next pick w/' ZdgSlot
+mutate domaincache-path-slot-bound '/^(thm ZdgSlot$/,/^(/s/(BlBefore q len hit)/(BlBefore p len hit)/' ZdgSlot
+mutate domaincache-path-slot-offset '/^(thm ZdgSlot$/,/^(/s/(BlBefore (BiS p) q (BiSelf q))/(BlBefore p q (BiSelf q))/' ZdgSlot
+mutate domaincache-path-slot-separation '/^(thm ZdgSlot$/,/^(/s/BiDifferent inj sep p q/BiDifferent inj sep q p/' ZdgSlot
+mutate domaincache-path-slot-assign '/^(thm ZdgSlot$/,/^(/s/FgAssigned word idx F G len q w/FgAssigned word idx G F len q w/' ZdgSlot
+mutate domaincache-path-slot-other '/^(thm ZdgSlot$/,/^(/s/kept p live other/kept q live other/' ZdgSlot
+mutate domaincache-path-slot-load '/^(thm ZdgSlot$/,/^(/s/fn value (McWordEq (G q) w)/fn value (McWordEq (F q) w)/' ZdgSlot
+mutate domaincache-path-slot-nz '/^(thm ZdgSlot$/,/^(/s/(nz (value (fn v MsWord (McWordEq v McZero)) zero))/(nz zero)/' ZdgSlot
+mutate domaincache-path-slot-result '/^(thm ZdgSlot$/,/^(/s/(let goal (ZcyCache idx G j w)/(let goal (ZcyCache idx G w j)/' ZdgSlot
+change_conclusion ZdgSlot '/^(check ZdgSlot$/,/^(/s/(FsSix (idx j))/(FsSix (idx w))/'
+change_conclusion ZdgSlot '/^(check ZdgSlot$/,/^(/s/(ptr (FsSix (idx j))) w/(ptr (FsSix (idx j))) j/'
+change_conclusion ZdgSlot '/^(check ZdgSlot$/,/^(/s/(BiLt n N)/(BiLt N n)/'
+change_conclusion ZdgSlot '/^(check ZdgSlot$/,/^(/s/(FvAddr word at n) j/(FvAddr word at n) w/'
+change_conclusion ZdgSlot '/^(check ZdgSlot$/,/^(/s/(BiS (BiS (BiS (BiS (idx j)))))/(BiS (BiS (BiS (idx j))))/'
+change_conclusion ZdgSlot '/^(check ZdgSlot$/,/^(/s/(Not (McWordEq w McZero))/(McWordEq w McZero)/'
+change_conclusion ZdgSlot '/^(check ZdgSlot$/,/^(/s/(FbAt ptr next)/(FbAt ptr heap)/'
+change_conclusion ZdgSlot '/^(check ZdgSlot$/,/^(/s/(FbAt ptr next) j w/(FbAt ptr next) w j/'
+mutate domaincache-path-keep-prefix '/^(thm ZdgKeep$/,/^(/s/MxPrefixPath B g read s t path/MxPrefixPath B g read r t path/' ZdgKeep
+mutate domaincache-path-keep-reachable '/^(thm ZdgKeep$/,/^(/s/MxReachAfter B g read s t reached path/MxReachAfter B g read t s reached path/' ZdgKeep
+mutate domaincache-path-keep-live '/^(thm ZdgKeep$/,/^(/s/McKeep s t prefix j live/McKeep r t prefix j live/' ZdgKeep
+mutate domaincache-path-keep-identity '/^(thm ZdgKeep$/,/^(/s/McKeyKeep s t prefix j live/McKeyKeep t s prefix j live/' ZdgKeep
+mutate domaincache-path-keep-syntax '/^(thm ZdgKeep$/,/^(/s/RwBack (McRow t j) (McRow s j)/RwBack (McRow s j) (McRow t j)/' ZdgKeep
+mutate domaincache-path-keep-old '/^(thm ZdgKeep$/,/^(/s/prior (MsUnchanged read j r s)/prior (MsUnchanged read j s r)/' ZdgKeep
+mutate domaincache-path-keep-end '/^(thm ZdgKeep$/,/^(/s/value (Q (read t j))/value (Q (read s j))/' ZdgKeep
+mutate domaincache-path-keep-base '/^(thm ZdgKeep$/,/^(/s/prior Q (MxUnchanged B g read s t/prior Q (MxUnchanged B g read r t/' ZdgKeep
+mutate domaincache-path-keep-combine '/^(thm ZdgKeep$/,/^(/s/prior Q (MxUnchanged B g read s t reached path j live Q value)/prior Q value/' ZdgKeep
+mutate domaincache-path-keep-original '/^(thm ZdgLater$/,/^(/s/ZdgKeep D g read r s t j/ZdgKeep D g read s r t j/' ZdgLater
+mutate domaincache-path-keep-subject '/^(thm ZdgLater$/,/^(/s/ZdgKeep D g read r s t j/ZdgKeep D g read r s t w/' ZdgLater
+mutate domaincache-path-keep-earlier '/^(thm ZdgLater$/,/^(/s/result (read r j)/result (read s j)/' ZdgLater
+mutate domaincache-path-keep-current '/^(thm ZdgLater$/,/^(/s/flag t j w at N n ptr heap/flag s j w at N n ptr heap/' ZdgLater
+mutate domaincache-path-keep-cache '/^(thm ZdgLater$/,/^(/s/flag t j w at N n ptr heap/flag t w j at N n ptr heap/' ZdgLater
+mutate domaincache-path-keep-row '/^(thm ZdgLater$/,/^(/s/flag t j w at N n ptr heap/flag t j w at N N ptr heap/' ZdgLater
+mutate domaincache-path-keep-image '/^(thm ZdgLater$/,/^(/s/rep (ZcrRep raw flag word at N F t)/rep (ZcrRep raw flag word at N F s)/' ZdgLater
+mutate domaincache-path-keep-read '/^(thm ZdgLater$/,/^(/s/cached (ZcyCache idx F j w)/cached (ZcyCache idx F w j)/' ZdgLater
+mutate domaincache-path-keep-input '/^(thm ZdgLater$/,/^(/s/syntax (McSyntax (McRow t j))/syntax (McSyntax (McRow t w))/' ZdgLater
+mutate domaincache-path-keep-transport '/^(thm ZdgLater$/,/^(/s/kept (MsUnchanged read j r t)/kept (MsUnchanged read j s t)/' ZdgLater
+mutate domaincache-path-keep-answer '/^(thm ZdgLater$/,/^(/s/KxEqual D g x (read t w)/KxEqual D g x (read s w)/' ZdgLater
+change_conclusion ZdgKeep '/^(check ZdgKeep$/,/^(/s/(ZdgHistory D g read r s j)/(ZdgHistory D g read s r j)/'
+change_conclusion ZdgKeep '/^(check ZdgKeep$/,/^(/s/(MxPath (ZdgBasis D) g read s t)/(MxPath (ZdgBasis D) g read t s)/'
+change_conclusion ZdgKeep '/^(check ZdgKeep$/,/^(/s/(ZdgHistory D g read r t j)/(ZdgHistory D g read s t j)/'
+change_conclusion ZdgLater '/^(check ZdgLater$/,/^(/s/(ZdgHistory D g read r s j)/(ZdgHistory D g read r s w)/'
+change_conclusion ZdgLater '/^(check ZdgLater$/,/^(/s/(ZcyCache idx F j w)/(ZcyCache idx F j j)/'
+change_conclusion ZdgLater '/^(check ZdgLater$/,/^(/s/(McLive t w)/(McLive s w)/'
+change_conclusion ZdgLater '/^(check ZdgLater$/,/^(/s/(KxEqual D g (read r j) (read t w))/(KxEqual D g (read s j) (read t w))/'
+change_conclusion ZdgLater '/^(check ZdgLater$/,/^(/s/(KxEqual D g (read r j) (read t w))/(KxEqual D g (read t w) (read r j))/'
+mutate domaincache-path-written-slot '/^(thm ZdgWritten$/,/^(/s/(FsSix (idx j))/(FsSix (idx w))/' ZdgWritten
+mutate domaincache-path-written-value '/^(thm ZdgWritten$/,/^(/s/(ptr2 (FsSix (idx j))) w/(ptr2 (FsSix (idx j))) y/' ZdgWritten
+mutate domaincache-path-written-history '/^(thm ZdgWritten$/,/^(/s/reach (MxReach B g read s)/reach (MxReach B g read r)/' ZdgWritten
+mutate domaincache-path-written-syntax '/^(thm ZdgWritten$/,/^(/s/syntax (McSyntax (McRow s j))/syntax (McSyntax (McRow r j))/' ZdgWritten
+mutate domaincache-path-written-prefix '/^(thm ZdgWritten$/,/^(/s/unchanged (MsUnchanged read j r s)/unchanged (MsUnchanged read j s r)/' ZdgWritten
+mutate domaincache-path-written-reverse '/^(thm ZdgWritten$/,/^(/s/McReverse (read s j) (read r j)/McReverse (read r j) (read s j)/' ZdgWritten
+mutate domaincache-path-written-domain '/^(thm ZdgWritten$/,/^(/s/KxEqual D g x (read s w)/KxEqual D g (read s w) x/' ZdgWritten
+mutate domaincache-path-written-live '/^(thm ZdgWritten$/,/^(/s/j w live out same/j w out live same/' ZdgWritten
+mutate domaincache-path-written-proof '/^(thm ZdgWritten$/,/^(/s/j w live out same/j w live out equality/' ZdgWritten
+mutate domaincache-path-written-heap '/^(thm ZdgWritten$/,/^(/s/(FbAt ptr2 next) t/(FbAt ptr2 heap2) t/' ZdgWritten
+mutate domaincache-path-written-state '/^(thm ZdgWritten$/,/^(/s/raw flag s t at2 N2 n2/raw flag r t at2 N2 n2/' ZdgWritten
+mutate domaincache-path-written-row '/^(thm ZdgWritten$/,/^(/s/at2 N2 n2 j w ptr2/at2 N2 n2 j y ptr2/' ZdgWritten
+mutate domaincache-path-written-tag '/^(thm ZdgWritten$/,/^(/s/split back tag step/split back distinct step/' ZdgWritten
+mutate domaincache-path-written-before '/^(thm ZdgWritten$/,/^(/s/mux image after distinct/mux after image distinct/' ZdgWritten
+mutate domaincache-path-written-clean '/^(thm ZdgWritten$/,/^(/s/distinct proof decode clean/distinct proof clean decode/' ZdgWritten
+mutate domaincache-path-written-status '/^(thm ZdgWritten$/,/^(/s/status (ZcpClean word m t)/status (ZcpClean word m s)/' ZdgWritten
+mutate domaincache-path-written-keep '/^(thm ZdgWritten$/,/^(/s/ZdgKeep D g read r s t j/ZdgKeep D g read r t s j/' ZdgWritten
+mutate domaincache-path-written-advance '/^(thm ZdgWritten$/,/^(/s/advance s t init change/advance t s init change/' ZdgWritten
+change_conclusion ZdgWritten '/^(check ZdgWritten$/,/^(/s/(ZcpClean word m s)/(ZcpClean word m t)/'
+change_conclusion ZdgWritten '/^(check ZdgWritten$/,/^(/s/(McLive s w)/(McLive s j)/'
+change_conclusion ZdgWritten '/^(check ZdgWritten$/,/^(/s/(read r j) (read s w)/(read s w) (read r j)/'
+change_conclusion ZdgWritten '/^(check ZdgWritten$/,/^(/s/(ZcrRep raw flag word at2 N2 G s)/(ZcrRep raw flag word at2 N2 G t)/'
+change_conclusion ZdgWritten '/^(check ZdgWritten$/,/^(/s/(Not (McWordEq (m s j Rw0) (word Pk16)))/(McWordEq (m s j Rw0) (word Pk16))/'
+change_conclusion ZdgWritten '/^(check ZdgWritten$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdgWritten '/^(check ZdgWritten$/,/^(/s/pick j w t y/pick j y t w/'
+change_conclusion ZdgWritten '/^(check ZdgWritten$/,/^(/s/(ZdgHistory D g read r t j)/(ZdgHistory D g read s t j)/'
+change_conclusion ZdgWritten '/^(check ZdgWritten$/,/^(/s/(ZcpClean word m t)/(ZcpClean word m s)/'
+mutate domaincache-path-store-original '/^(thm ZdgStore$/,/^(/s/r j at N n ptr heap stride/r j at2 N2 n2 ptr2 heap2 stride/' ZdgStore
+mutate domaincache-path-store-empty '/^(thm ZdgStore$/,/^(/s/lt eq rep vacant goal/lt eq rep syntax goal/' ZdgStore
+mutate domaincache-path-store-read '/^(thm ZdgStore$/,/^(/s/ZddRead R word m eval build open j r p u v q s h b z w/ZddRead R word m eval build open j r p u v q s h z b w/' ZdgStore
+mutate domaincache-path-store-attempted '/^(thm ZdgStore$/,/^(/s/fast o r p j env before attempt/fast o r p h env before attempt/' ZdgStore
+mutate domaincache-path-store-operand '/^(thm ZdgStore$/,/^(/s/h x McZero b built/h f McZero b built/' ZdgStore
+mutate domaincache-path-store-span '/^(thm ZdgStore$/,/^(/s/env before rp first rebuilt opened finish/env before rp first built opened finish/' ZdgStore
+mutate domaincache-path-store-comparison '/^(thm ZdgStore$/,/^(/s/formApp formLam typed view live/formApp formLam app view live/' ZdgStore
+mutate domaincache-path-store-constructors '/^(thm ZdgStore$/,/^(/s/before formApp formLam typed/before formLam formApp typed/' ZdgStore
+mutate domaincache-path-store-closure '/^(thm ZdgStore$/,/^(/s/rp app first rebuilt lam opened/rp app first rebuilt app opened/' ZdgStore
+mutate domaincache-path-store-syntax '/^(thm ZdgStore$/,/^(/s/span live syntax goal/span live vacant goal/' ZdgStore
+mutate domaincache-path-store-prefix '/^(thm ZdgStore$/,/^(/s/env before span live syntax/env before rp live syntax/' ZdgStore
+mutate domaincache-path-store-history '/^(thm ZdgStore$/,/^(/s/env history clean out equality/env before clean out equality/' ZdgStore
+mutate domaincache-path-store-clean '/^(thm ZdgStore$/,/^(/s/history clean out equality/history syntax out equality/' ZdgStore
+mutate domaincache-path-store-value '/^(thm ZdgStore$/,/^(/s/clean out equality/clean live equality/' ZdgStore
+mutate domaincache-path-store-result '/^(thm ZdgStore$/,/^(/s/out equality$/out typed/' ZdgStore
+mutate domaincache-path-store-handle '/^(thm ZdgStore$/,/^(/s/o r s t j w y at2/o r s t h w y at2/' ZdgStore
+mutate domaincache-path-store-target '/^(thm ZdgStore$/,/^(/s/o r s t j w y at2/o r s t j y w at2/' ZdgStore
+mutate domaincache-path-store-allocation '/^(thm ZdgStore$/,/^(/s/n2 ptr2 heap2 pick$/n2 ptr heap pick/' ZdgStore
+mutate domaincache-path-store-offset '/^(thm ZdgStore$/,/^(/s/step size bound inside row/step size bound inside eq/' ZdgStore
+mutate domaincache-path-store-image '/^(thm ZdgStore$/,/^(/s/mux image distinct decode exit/mux rep distinct decode exit/' ZdgStore
+mutate domaincache-path-store-tag '/^(thm ZdgStore$/,/^(/s/image distinct decode exit/image notLet decode exit/' ZdgStore
+mutate domaincache-path-store-final '/^(thm ZdgStore$/,/^(/s/distinct decode exit/distinct stable exit/' ZdgStore
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/(ZddForm read s (word Pk5) KLam)/(ZddForm read s (word Pk6) KLam)/'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read s x body)/'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/(Not (McWordEq z b))/(McWordEq z b)/'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/(McSyntax (McRow r j))//'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/(ZcyVacant idx F j)/(ZcyVacant idx G j)/'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/open j r p u v q s h b z w/open j r p u v q s h b z y/'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/(BiLt n2 N2)/(BiLt n2 N)/'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/(FvAddr word at2 n2) j/(FvAddr word at2 n2) h/'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/(ZcrRep raw flag word at2 N2 G s)/(ZcrRep raw flag word at2 N2 G t)/'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/(Not (McWordEq (m s j Rw0) (word Pk16)))//'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/pick j w t y/pick j h t y/'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/(ZdgHistory D g read r t j)/(ZdgHistory D g read r t w)/'
+change_conclusion ZdgStore '/^(check ZdgStore$/,/^(/s/(ZcpClean word m t)/(ZcpClean word m s)/'
+mutate domaincache-path-cached-history '/^(thm ZdgCached$/,/^(/s/history (ZdgHistory D g read r t j)/history (ZdgHistory D g read s t j)/' ZdgCached
+mutate domaincache-path-cached-slot '/^(thm ZdgCached$/,/^(/s/ZdgSlot inj sep word idx at2 N2 n2 j/ZdgSlot inj sep word idx at2 N2 n2 y/' ZdgCached
+mutate domaincache-path-cached-bounds '/^(thm ZdgCached$/,/^(/s/N2 n2 j ptr2 heap2 pick w/n2 N2 j ptr2 heap2 pick w/' ZdgCached
+mutate domaincache-path-cached-previous '/^(thm ZdgCached$/,/^(/s/ptr2 heap2 pick w/ptr2 next pick w/' ZdgCached
+mutate domaincache-path-cached-write '/^(thm ZdgCached$/,/^(/s/n2 j ptr2 heap2 pick w/n2 j ptr2 heap2 pick y/' ZdgCached
+mutate domaincache-path-cached-closed '/^(thm ZdgCached$/,/^(/s/closed (McWordEq (G/closed (McWordEq (J/' ZdgCached
+mutate domaincache-path-cached-nz '/^(thm ZdgCached$/,/^(/s/nz (Not (McWordEq w McZero))/nz (Not (McWordEq y McZero))/' ZdgCached
+mutate domaincache-path-cached-after '/^(thm ZdgCached$/,/^(/s/(ZcrRep raw flag word at2 N2 J t)/(ZcrRep raw flag word at2 N2 G t)/' ZdgCached
+mutate domaincache-path-cached-answer '/^(thm ZdgCached$/,/^(/s/answer (McWordEq w y)/answer (McWordEq y w)/' ZdgCached
+mutate domaincache-path-cached-read '/^(thm ZdgCached$/,/^(/s/answer (ZcyCache idx J j) hit/answer (ZcyCache idx G j) hit/' ZdgCached
+mutate domaincache-path-cached-idle '/^(thm ZdgCached$/,/^(/s/init (P t)/init (P r)/' ZdgCached
+mutate domaincache-path-cached-current '/^(thm ZdgCached$/,/^(/s/flag r t t j y/flag r t s j y/' ZdgCached
+mutate domaincache-path-cached-root '/^(thm ZdgCached$/,/^(/s/flag r t t j y/flag r t t j w/' ZdgCached
+mutate domaincache-path-cached-heap '/^(thm ZdgCached$/,/^(/s/at2 N2 n2 ptr2 next/at2 N2 n2 ptr2 heap2/' ZdgCached
+mutate domaincache-path-cached-cached '/^(thm ZdgCached$/,/^(/s/row after cached/row after hit/' ZdgCached
+mutate domaincache-path-cached-domain '/^(thm ZdgCached$/,/^(/s/history idle step/idle history step/' ZdgCached
+change_conclusion ZdgCached '/^(check ZdgCached$/,/^(/s/(FsSix (idx j))/(FsSix (idx y))/'
+change_conclusion ZdgCached '/^(check ZdgCached$/,/^(/s/(BiS (BiS (BiS (BiS (idx j)))))/(BiS (BiS (BiS (idx j))))/'
+change_conclusion ZdgCached '/^(check ZdgCached$/,/^(/s/(Not (McWordEq w McZero))/(McWordEq w McZero)/'
+change_conclusion ZdgCached '/^(check ZdgCached$/,/^(/s/(FvAddr word at2 n2) j/(FvAddr word at2 n2) w/'
+change_conclusion ZdgCached '/^(check ZdgCached$/,/^(/s/(ZdgHistory D g read r t j)/(ZdgHistory D g read r s j)/'
+change_conclusion ZdgCached '/^(check ZdgCached$/,/^(/s/pick j w t y/pick j y t w/'
+change_conclusion ZdgCached '/^(check ZdgCached$/,/^(/s/(ZcyCache idx J j y)/(ZcyCache idx G j y)/'
+change_conclusion ZdgCached '/^(check ZdgCached$/,/^(/s/(ZcyCache idx J j y)/(ZcyCache idx J j w)/'
+change_conclusion ZdgCached '/^(check ZdgCached$/,/^(/s/(McLive t y)/(McLive t j)/'
+change_conclusion ZdgCached '/^(check ZdgCached$/,/^(/s/(read r j) (read t y)/(read t y) (read r j)/'
+mutate domaincache-path-sound-agreement '/^(thm ZdgSound$/,/^(/s/(KxAgreement th inj sep keys/(KxSound th inj sep keys/' ZdgSound
+mutate domaincache-path-sound-model '/^(thm ZdgSound$/,/^(/s/rank (KsConstants H T valid)/rank (KsConstants H T rank)/' ZdgSound
+mutate domaincache-path-sound-equality '/^(thm ZdgSound$/,/^(/s/(right (McLive t y)/(left (McLive t y)/' ZdgSound
+mutate domaincache-path-sound-source '/^(thm ZdgSound$/,/^(/s/formApp formLam typed/formApp formLam valid/' ZdgSound
+mutate domaincache-path-sound-cache '/^(thm ZdgSound$/,/^(/s/(ZdgCached D g read word idx raw flag o r s t j w y/(ZdgCached D g read word idx raw flag o r s t j y w/' ZdgSound
+mutate domaincache-path-sound-limit '/^(thm ZdgSound$/,/^(/s/step size bound inside row/step size bound lt row/' ZdgSound
+mutate domaincache-path-sound-order '/^(thm ZdgSound$/,/^(/s/env history step/env history size/' ZdgSound
+mutate domaincache-path-sound-guard '/^(thm ZdgSound$/,/^(/s/mux closed nz exit/mux nz closed exit/' ZdgSound
+mutate domaincache-path-sound-decode '/^(thm ZdgSound$/,/^(/s/image distinct decode exit/image distinct decode before/' ZdgSound
+mutate domaincache-path-sound-term '/^(thm ZdgSound$/,/^(/s/(McSyntax (McRow t j))/(McSyntax (McRow r j))/' ZdgSound
+mutate domaincache-path-sound-pointer '/^(thm ZdgSound$/,/^(/s/(McLive t j)/(McLive t w)/' ZdgSound
+mutate domaincache-path-sound-judgment '/^(thm ZdgSound$/,/^(/s/(ZdgAnswers D g read t reach)/(ZdgAnswers D g read s reach)/' ZdgSound
+mutate domaincache-path-sound-result '/^(thm ZdgSound$/,/^(/s/validAnswer cached/validAnswer answer/' ZdgSound
+mutate domaincache-path-sound-head '/^(thm ZdgSound$/,/^(/s/(pair all hit/(pair hit all/' ZdgSound
+mutate domaincache-path-sound-modelslot '/^(thm ZdgSound$/,/^(/s/(KxHas D) (KxEqual D) (KxEqual D)/(KxHas D) (KxHas D) (KxEqual D)/' ZdgSound
+mutate domaincache-path-sound-next '/^(thm ZdgSound$/,/^(/s/posted result/posted (McLive t j)/' ZdgSound
+mutate domaincache-path-sound-operand '/^(thm ZdgSound$/,/^(/s/fast o r p u v q s j/fast o r p u q v s j/' ZdgSound
+mutate domaincache-path-sound-key '/^(thm ZdgSound$/,/^(/s/j h b z w t y/j h b z y t w/' ZdgSound
+mutate domaincache-path-sound-index '/^(thm ZdgSound$/,/^(/s/at N n ptr heap at2 N2 n2 ptr2 heap2 pick/at N n ptr heap at2 N2 n2 ptr heap2 pick/' ZdgSound
+mutate domaincache-path-sound-semantics '/^(thm ZdgSound$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/' ZdgSound
+mutate domaincache-path-sound-declarative '/^(thm ZdgSound$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/' ZdgSound
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read s a x)/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(Not (McWordEq z b))/(McWordEq z b)/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(MrValid H T)/(KHierarchy H)/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/open j r p u v q s h b z w/open j r p u q v s h b z w/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(Not (McWordEq w McZero))/(McWordEq w McZero)/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(FsSix (idx j))/(idx j)/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(ZcyCache idx J j y)/(ZcyCache idx G j y)/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(McAll t/(McAll r/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(McLive t y)/(McLive r y)/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(ZdgHistory D g read r t j)/(ZdgHistory D g read t r j)/'
+change_conclusion ZdgSound '/^(check ZdgSound$/,/^(/s/(ZcpClean word m t)/(ZcpClean word m r)/'
+mutate domaincache-path-early-post '/^(thm ZdgEarly$/,/^(/s/(ZdgSound th inj sep keys/(ZdgSound th sep inj keys/' ZdgEarly
+mutate domaincache-path-early-domain '/^(thm ZdgEarly$/,/^(/s/flag v q body x z/flag v q x body z/' ZdgEarly
+mutate domaincache-path-early-time '/^(thm ZdgEarly$/,/^(/s/flag v q body x z/flag v s body x z/' ZdgEarly
+mutate domaincache-path-early-lifting '/^(thm ZdgEarly$/,/^(/s/(ZdeLift R word m eval build open/(ZdeLift R word m eval build (ZddOpening D g read word idx raw flag)/' ZdgEarly
+mutate domaincache-path-early-open '/^(thm ZdgEarly$/,/^(/s/j r p u v q s h b z w/j r p u q v s h b z w/' ZdgEarly
+mutate domaincache-path-early-original '/^(thm ZdgEarly$/,/^(/s/(let x (m r j Rw2)/(let x (m s j Rw2)/' ZdgEarly
+mutate domaincache-path-early-reading '/^(thm ZdgEarly$/,/^(/s/(let body (m v h Rw2)/(let body (m v h Rw1)/' ZdgEarly
+mutate domaincache-path-early-layout '/^(thm ZdgEarly$/,/^(/s/(FsSix (idx j))/(FsSix (idx b))/' ZdgEarly
+mutate domaincache-path-early-state '/^(thm ZdgEarly$/,/^(/s/at2 N2 n2 ptr2 heap2 pick/at2 N2 n2 ptr2 heap pick/' ZdgEarly
+mutate domaincache-path-early-typed '/^(thm ZdgEarly$/,/^(/s/formApp formLam typed/formApp formLam valid/' ZdgEarly
+mutate domaincache-path-early-order '/^(thm ZdgEarly$/,/^(/s/syntax vacant lifted/syntax vacant run/' ZdgEarly
+mutate domaincache-path-early-distinct '/^(thm ZdgEarly$/,/^(/s/image distinct closed nz/image distinct nz closed/' ZdgEarly
+mutate domaincache-path-early-cache '/^(thm ZdgEarly$/,/^(/s/(ZcyCache idx J j y)/(ZcyCache idx G j y)/' ZdgEarly
+mutate domaincache-path-early-alive '/^(thm ZdgEarly$/,/^(/s/(McLive t y)/(McLive s y)/' ZdgEarly
+mutate domaincache-path-early-memo '/^(thm ZdgEarly$/,/^(/s/(KxHas D) (KxEqual D) (KxEqual D)/(KxHas D) (KxEqual D) (KxHas D)/' ZdgEarly
+mutate domaincache-path-early-meaning '/^(thm ZdgEarly$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/' ZdgEarly
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read s a x)/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(Not (McWordEq z b))/(McWordEq z b)/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(MrValid H T)/(KHierarchy H)/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/open j r p u v q s h b z w/open j r p u q v s h b z w/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(Not (McWordEq w McZero))/(McWordEq w McZero)/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(FsSix (idx j))/(idx j)/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(ZcyCache idx J j y)/(ZcyCache idx G j y)/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(McAll t/(McAll r/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(McLive t y)/(McLive r y)/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(ZdgHistory D g read r t j)/(ZdgHistory D g read t r j)/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(ZcpClean word m t)/(ZcpClean word m r)/'
+change_conclusion ZdgEarly '/^(check ZdgEarly$/,/^(/s/(ZdeExec read m word idx)/(ZddOpening D g read word idx raw flag)/'
+# Checks with a cached inferred type and a read-only comparison.
+mutate cachecheck-path-infer-basis '/^(thm ZdhInfer$/,/^(/s/let B (ZdgBasis D)/let B (MmBasis D)/' ZdhInfer
+mutate cachecheck-path-infer-projection '/^(thm ZdhInfer$/,/^(/s/let observed (right/let observed (left/' ZdhInfer
+mutate cachecheck-path-infer-free '/^(thm ZdhInfer$/,/^(/s/(F (BiS (BiS (BiS (BiS (idx j))))))/(F (BiS (FsSix (idx j))))/' ZdhInfer
+mutate cachecheck-path-infer-position '/^(thm ZdhInfer$/,/^(/s/at N n ptr heap stride/at N N ptr heap stride/' ZdhInfer
+mutate cachecheck-path-infer-guard '/^(thm ZdhInfer$/,/^(/s/rep syntax cached/rep syntax syntax/' ZdhInfer
+mutate cachecheck-path-infer-slot '/^(thm ZdhInfer$/,/^(/s/s j w observed/s w j observed/' ZdhInfer
+mutate cachecheck-path-infer-pointer '/^(thm ZdhInfer$/,/^(/s/McTypeLookup s j w pointer/McHeadLookup s j w pointer/' ZdhInfer
+mutate cachecheck-path-infer-prior '/^(thm ZdhInfer$/,/^(/s/MxCoherent B g read s prior/MxCoherent B g read s hit/' ZdhInfer
+mutate cachecheck-path-infer-coherent '/^(thm ZdhInfer$/,/^(/s/good McI j w hit/good McW j w hit/' ZdhInfer
+mutate cachecheck-path-infer-row '/^(thm ZdhInfer$/,/^(/s/good McI j w hit/good McI w j hit/' ZdhInfer
+mutate cachecheck-path-infer-output '/^(thm ZdhInfer$/,/^(/s/infer value$/infer input/' ZdhInfer
+mutate cachecheck-path-infer-source '/^(thm ZdhInfer$/,/^(/s/done input/done value/' ZdhInfer
+mutate cachecheck-path-infer-idle '/^(thm ZdhInfer$/,/^(/s/step (MxInductive B g read P) yes/step (MxInductive B g read P) step/' ZdhInfer
+mutate cachecheck-path-infer-kind '/^(thm ZdhInfer$/,/^(/s/MxUse B g read s McI/MxUse B g read s McW/' ZdhInfer
+mutate cachecheck-path-infer-use '/^(thm ZdhInfer$/,/^(/s/MxUse B g read s McI j w hit/MxUse B g read s McI j w pointer/' ZdhInfer
+change_conclusion ZdhInfer '/^(check ZdhInfer$/,/^(/s/(JfStride at Pk11)/(JfStride at IaEight)/'
+change_conclusion ZdhInfer '/^(check ZdhInfer$/,/^(/s/(BiLt n N)//'
+change_conclusion ZdhInfer '/^(check ZdhInfer$/,/^(/s/(FvAddr word at n) j/(FvAddr word at n) w/'
+change_conclusion ZdhInfer '/^(check ZdhInfer$/,/^(/s/(ZcrRep raw flag word at N F s)//'
+change_conclusion ZdhInfer '/^(check ZdhInfer$/,/^(/s/(McSyntax (McRow s j))//'
+change_conclusion ZdhInfer '/^(check ZdhInfer$/,/^(/s/(ZcwCache idx F j w)/(ZcyCache idx F j w)/'
+change_conclusion ZdhInfer '/^(check ZdhInfer$/,/^(/s/(MxReach (ZdgBasis D) g read s)//'
+change_conclusion ZdhInfer '/^(check ZdhInfer$/,/^(/s/(McLive s w)/(McLive s j)/'
+change_conclusion ZdhInfer '/^(check ZdhInfer$/,/^(/s/(MxInfer (ZdgBasis D) g read j s w s)/(MxInfer (ZdgBasis D) g read w s j s)/'
+change_conclusion ZdhInfer '/^(check ZdhInfer$/,/^(/s/(MxInfer (ZdgBasis D) g read j s w s)/(MxInfer (MmBasis D) g read j s w s)/'
+mutate cachecheck-path-match-image '/^(thm ZdhMatch$/,/^(/s/at N F s stride range rep/at n F s stride range rep/' ZdhMatch
+mutate cachecheck-path-match-key '/^(thm ZdhMatch$/,/^(/s/fields (And (McWordEq (F (at n BiZ)) (word Pk16))/fields (And (McWordEq (F (at n BiZ)) (word Pk3))/' ZdhMatch
+mutate cachecheck-path-match-x '/^(thm ZdhMatch$/,/^(/s/(F (at n Pk1)) x/(F (at n Pk1)) y/' ZdhMatch
+mutate cachecheck-path-match-y '/^(thm ZdhMatch$/,/^(/s/(F (at n Pk2)) y/(F (at n Pk2)) x/' ZdhMatch
+mutate cachecheck-path-match-zero '/^(thm ZdhMatch$/,/^(/s/(F (at n Pk3)) McZero/(F (at n Pk3)) x/' ZdhMatch
+mutate cachecheck-path-match-pending '/^(thm ZdhMatch$/,/^(/s/yes (And (Not (McWordEq (F pos) (word Pk3)))/yes (And (Not (McWordEq (F pos) (word Pk1)))/' ZdhMatch
+mutate cachecheck-path-match-positive '/^(thm ZdhMatch$/,/^(/s/(McWordEq (F pos) (word Pk1))/(McWordEq (F pos) (word Pk3))/' ZdhMatch
+mutate cachecheck-path-match-layout '/^(thm ZdhMatch$/,/^(/s/layout (ZcqView m s word at N F)/layout (ZcqView m s word at n F)/' ZdhMatch
+mutate cachecheck-path-match-memos '/^(thm ZdhMatch$/,/^(/s/memos (RwMemos m Rw6 Rw7 flag s)/memos (RwMemos m Rw7 Rw6 flag s)/' ZdhMatch
+mutate cachecheck-path-match-address '/^(thm ZdhMatch$/,/^(/s/ZcqHit m s word idx at N F n j x y/ZcqHit m s word idx at N F n x x y/' ZdhMatch
+mutate cachecheck-path-match-operands '/^(thm ZdhMatch$/,/^(/s/F n j x y stride range layout/F n j y x stride range layout/' ZdhMatch
+mutate cachecheck-path-match-order '/^(thm ZdhMatch$/,/^(/s/layout lt eq fields yes/layout lt eq yes fields/' ZdhMatch
+mutate cachecheck-path-match-equiv '/^(thm ZdhMatch$/,/^(/s/ZcoPositive word m flag s x y tag/ZcoPositive word m flag s y x tag/' ZdhMatch
+mutate cachecheck-path-match-scheme '/^(thm ZdhMatch$/,/^(/s/tag view memos codes/tag memos view codes/' ZdhMatch
+mutate cachecheck-path-match-hit '/^(thm ZdhMatch$/,/^(/s/ZcpHit word m s x y hit/ZcpHit word m s y x hit/' ZdhMatch
+change_conclusion ZdhMatch '/^(check ZdhMatch$/,/^(/s/(FsSix (idx j))/(FsSix (idx x))/'
+change_conclusion ZdhMatch '/^(check ZdhMatch$/,/^(/s/(ZcrRep raw flag word at N F s)/(ZcrRep raw flag word at n F s)/'
+change_conclusion ZdhMatch '/^(check ZdhMatch$/,/^(/s/(FvAddr word at n) j/(FvAddr word at n) y/'
+change_conclusion ZdhMatch '/^(check ZdhMatch$/,/^(/s/(F (at n Pk1)) x/(F (at n Pk2)) x/'
+change_conclusion ZdhMatch '/^(check ZdhMatch$/,/^(/s/(F (at n Pk3)) McZero/(F (at n Pk3)) j/'
+change_conclusion ZdhMatch '/^(check ZdhMatch$/,/^(/s/(Not (McWordEq (F pos) McZero))/(McWordEq (F pos) McZero)/'
+change_conclusion ZdhMatch '/^(check ZdhMatch$/,/^(/s/(word Pk16) ZcnEquivTag/(word Pk1) ZcnEquivTag/'
+change_conclusion ZdhMatch '/^(check ZdhMatch$/,/^(/s/(McHit s McC x y)/(McHit s McC y x)/'
+mutate cachecheck-path-match-comparison-root '/^(thm ZdhCompare$/,/^(/s/ZdhMatch raw flag s word idx at N F n j/ZdhMatch raw flag s word idx at N F n y/' ZdhCompare
+mutate cachecheck-path-match-comparison-fields '/^(thm ZdhCompare$/,/^(/s/n j x y stride range rep/n j y x stride range rep/' ZdhCompare
+mutate cachecheck-path-match-comparison-guard '/^(thm ZdhCompare$/,/^(/s/rep lt eq fields yes/rep lt eq yes fields/' ZdhCompare
+mutate cachecheck-path-match-comparison-tag '/^(thm ZdhCompare$/,/^(/s/fields yes tag codes/fields yes codes tag/' ZdhCompare
+mutate cachecheck-path-match-comparison-live '/^(thm ZdhCompare$/,/^(/s/finish start lx ly/finish start ly lx/' ZdhCompare
+mutate cachecheck-path-match-comparison-reach '/^(thm ZdhCompare$/,/^(/s/finish start lx ly/finish lx start ly/' ZdhCompare
+mutate cachecheck-path-match-comparison-open '/^(thm ZdhCompare$/,/^(/s/MxOpen B g read s McC x y/MxOpen B g read s McW x y/' ZdhCompare
+mutate cachecheck-path-match-comparison-hit '/^(thm ZdhCompare$/,/^(/s/MxUse B g read s McC x y hit/MxUse B g read s McC y x hit/' ZdhCompare
+mutate cachecheck-path-match-comparison-answer '/^(thm ZdhCompare$/,/^(/s/fn ok (-> False False)/fn ok False/' ZdhCompare
+mutate cachecheck-path-match-comparison-branch '/^(thm ZdhCompare$/,/^(/s/MxUse B g read s McC x y hit/MxUse B g read s McW x y hit/' ZdhCompare
+change_conclusion ZdhCompare '/^(check ZdhCompare$/,/^(/s/(BiLt n N)/(BiLt N n)/'
+change_conclusion ZdhCompare '/^(check ZdhCompare$/,/^(/s/(McLive s x)/(McLive s j)/'
+change_conclusion ZdhCompare '/^(check ZdhCompare$/,/^(/s/(McLive s y)/(McLive s x)/'
+change_conclusion ZdhCompare '/^(check ZdhCompare$/,/^(/s/(McWordEq (F pos) (word Pk1))/(McWordEq (F pos) McZero)/'
+change_conclusion ZdhCompare '/^(check ZdhCompare$/,/^(/s/(at n Pk2)) y/(at n Pk2)) x/'
+change_conclusion ZdhCompare '/^(check ZdhCompare$/,/^(/s/(-> False False) s/False s/'
+change_conclusion ZdhCompare '/^(check ZdhCompare$/,/^(/s/g read x y s/g read y x s/'
+mutate cachecheck-path-pointer-source '/^(thm ZdhPointer$/,/^(/s/FhCached D g read s x w/FhCached D g read s w x/' ZdhPointer
+mutate cachecheck-path-pointer-reach '/^(thm ZdhPointer$/,/^(/s/x w reach pointer/x w pointer reach/' ZdhPointer
+mutate cachecheck-path-pointer-basis '/^(thm ZdhPointer$/,/^(/s/MxOpen (MmBasis D)/MxOpen (ZdgBasis D)/' ZdhPointer
+mutate cachecheck-path-pointer-open '/^(thm ZdhPointer$/,/^(/s/read s McI x w/read s McW x w/' ZdhPointer
+mutate cachecheck-path-pointer-value '/^(thm ZdhPointer$/,/^(/s/infer value call/infer input call/' ZdhPointer
+mutate cachecheck-path-pointer-call '/^(thm ZdhPointer$/,/^(/s/infer value call/infer value proof/' ZdhPointer
+change_conclusion ZdhPointer '/^(check ZdhPointer$/,/^(/s/(MmReach D g read s)//'
+change_conclusion ZdhPointer '/^(check ZdhPointer$/,/^(/s/(McPointer McTypeAt s x w)/(McPointer McHeadAt s x w)/'
+change_conclusion ZdhPointer '/^(check ZdhPointer$/,/^(/s/(McLive s w)/(McLive s x)/'
+change_conclusion ZdhPointer '/^(check ZdhPointer$/,/^(/s/(MmInfer D g read x s w s)/(MmInfer D g read w s x s)/'
+mutate cachecheck-path-pointer-guard '/^(thm ZdhTypePointer$/,/^(/s/(F (BiS (BiS (BiS (BiS (idx j))))))/(F (BiS (FsSix (idx j))))/' ZdhTypePointer
+mutate cachecheck-path-pointer-target '/^(thm ZdhTypePointer$/,/^(/s/ZcwHit word idx raw flag s j w/ZcwHit word idx raw flag s w j/' ZdhTypePointer
+mutate cachecheck-path-pointer-offset '/^(thm ZdhTypePointer$/,/^(/s/at N n ptr heap stride/at N N ptr heap stride/' ZdhTypePointer
+mutate cachecheck-path-pointer-row '/^(thm ZdhTypePointer$/,/^(/s/lt eq rep syntax cached/lt eq syntax rep cached/' ZdhTypePointer
+mutate cachecheck-path-pointer-cached '/^(thm ZdhTypePointer$/,/^(/s/rep syntax cached/rep syntax syntax/' ZdhTypePointer
+mutate cachecheck-path-pointer-slot '/^(thm ZdhTypePointer$/,/^(/s/ZcvSlotOk word idx raw flag s j w/ZcvSlotOk word idx raw flag s w j/' ZdhTypePointer
+mutate cachecheck-path-pointer-projection '/^(thm ZdhTypePointer$/,/^(/s/right guard/left guard/' ZdhTypePointer
+change_conclusion ZdhTypePointer '/^(check ZdhTypePointer$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk10)/'
+change_conclusion ZdhTypePointer '/^(check ZdhTypePointer$/,/^(/s/(BiLt n N)//'
+change_conclusion ZdhTypePointer '/^(check ZdhTypePointer$/,/^(/s/(FvAddr word at n) j/(FvAddr word at n) w/'
+change_conclusion ZdhTypePointer '/^(check ZdhTypePointer$/,/^(/s/(ZcrRep raw flag word at N F s)//'
+change_conclusion ZdhTypePointer '/^(check ZdhTypePointer$/,/^(/s/(McSyntax (McRow s j))//'
+change_conclusion ZdhTypePointer '/^(check ZdhTypePointer$/,/^(/s/(ZcwCache idx F j w)/(ZcyCache idx F j w)/'
+change_conclusion ZdhTypePointer '/^(check ZdhTypePointer$/,/^(/s/(McPointer McTypeAt s j w)/(McPointer McHeadAt s j w)/'
+mutate cachecheck-path-machine-equal '/^(thm ZdhMachine$/,/^(/s/found (Or (McWordEq x a)/found (Or (McWordEq a x)/' ZdhMachine
+mutate cachecheck-path-machine-cache '/^(thm ZdhMachine$/,/^(/s/found (Or (McWordEq x a) (McHit s McC x a))/found (Or (McWordEq x a) (McHit s McC a x))/' ZdhMachine
+mutate cachecheck-path-machine-return '/^(thm ZdhMachine$/,/^(/s/s s s x a start/s s s a x start/' ZdhMachine
+mutate cachecheck-path-machine-live '/^(thm ZdhMachine$/,/^(/s/start lx la idle idle/start la lx idle idle/' ZdhMachine
+mutate cachecheck-path-machine-path '/^(thm ZdhMachine$/,/^(/s/start lx la idle idle/start lx la idle start/' ZdhMachine
+mutate cachecheck-path-machine-output '/^(thm ZdhMachine$/,/^(/s/found (MmOpen D g read s McC x a)/found (MmOpen D g read s McC a x)/' ZdhMachine
+mutate cachecheck-path-machine-kind '/^(thm ZdhMachine$/,/^(/s/found (MmOpen D g read s McC x a)/found (MmOpen D g read s McW x a)/' ZdhMachine
+mutate cachecheck-path-machine-identity '/^(thm ZdhMachine$/,/^(/s/ZcsIdentity D g read s x a/ZcsIdentity D g read s x x/' ZdhMachine
+mutate cachecheck-path-machine-hit '/^(thm ZdhMachine$/,/^(/s/ZcsCached D g read s x a/ZcsCached D g read s a x/' ZdhMachine
+mutate cachecheck-path-machine-branch '/^(thm ZdhMachine$/,/^(/s/ZcsCached D g read s x a/ZcsIdentity D g read s x a/' ZdhMachine
+change_conclusion ZdhMachine '/^(check ZdhMachine$/,/^(/s/(McLive s x)/(McLive s a)/'
+change_conclusion ZdhMachine '/^(check ZdhMachine$/,/^(/s/(McLive s a)/(McLive s x)/'
+change_conclusion ZdhMachine '/^(check ZdhMachine$/,/^(/s/(Or (McWordEq x a)/(And (McWordEq x a)/'
+change_conclusion ZdhMachine '/^(check ZdhMachine$/,/^(/s/(McHit s McC x a)/(McHit s McW x a)/'
+change_conclusion ZdhMachine '/^(check ZdhMachine$/,/^(/s/(MmCompare D g read x a/(MmCompare D g read a x/'
+change_conclusion ZdhMachine '/^(check ZdhMachine$/,/^(/s/s (-> False False) s/s False s/'
+mutate cachecheck-path-machine-aligned-live '/^(thm ZdhAligned$/,/^(/s/lx (McLive s x)/lx (McLive s a)/' ZdhAligned
+mutate cachecheck-path-machine-aligned-found '/^(thm ZdhAligned$/,/^(/s/found (Or (McWordEq x a)/found (Or (McWordEq x x)/' ZdhAligned
+mutate cachecheck-path-machine-aligned-branch '/^(thm ZdhAligned$/,/^(/s/found (Or (McWordEq x a) (McHit s McC x a))/found (Or (McWordEq x a) (McHit s McC a x))/' ZdhAligned
+mutate cachecheck-path-machine-aligned-order '/^(thm ZdhAligned$/,/^(/s/MmCompared D g read s s x a/MmCompared D g read s s a x/' ZdhAligned
+mutate cachecheck-path-machine-aligned-answer '/^(thm ZdhAligned$/,/^(/s/MmCompared D g read s s x a (-> False False)/MmCompared D g read s s x a False/' ZdhAligned
+mutate cachecheck-path-machine-aligned-arguments '/^(thm ZdhAligned$/,/^(/s/ZdhMachine D g read s x a/ZdhMachine D g read s a x/' ZdhAligned
+mutate cachecheck-path-machine-aligned-call '/^(thm ZdhAligned$/,/^(/s/x a start lx la found/x a start la lx found/' ZdhAligned
+mutate cachecheck-path-machine-aligned-witness '/^(thm ZdhAligned$/,/^(/s/(fn impossible False impossible)/start/' ZdhAligned
+change_conclusion ZdhAligned '/^(check ZdhAligned$/,/^(/s/(McLive s a)/(McLive s x)/'
+change_conclusion ZdhAligned '/^(check ZdhAligned$/,/^(/s/(McWordEq x a)/(McWordEq a x)/'
+change_conclusion ZdhAligned '/^(check ZdhAligned$/,/^(/s/(McHit s McC x a)/(McHit s McI x a)/'
+change_conclusion ZdhAligned '/^(check ZdhAligned$/,/^(/s/(McHit s McC x a)/(McHit s McC a x)/'
+change_conclusion ZdhAligned '/^(check ZdhAligned$/,/^(/s/(read s x) (read s a)/(read s a) (read s x)/'
+change_conclusion ZdhAligned '/^(check ZdhAligned$/,/^(/s/(MrCompare D g/(McSame/'
+mutate cachecheck-path-checkrun-method '/^(thm ZdhCheck$/,/^(/s/MrArchiveGuard I E conv/MrArchiveGuard E I conv/' ZdhCheck
+mutate cachecheck-path-checkrun-subject '/^(thm ZdhCheck$/,/^(/s/infer compare x a s t$/infer compare a x s t/' ZdhCheck
+mutate cachecheck-path-checkrun-entry '/^(thm ZdhCheck$/,/^(/s/start (MxReach B g read s)/start (MxReach B g read t)/' ZdhCheck
+mutate cachecheck-path-checkrun-declaration '/^(thm ZdhCheck$/,/^(/s/live (McLive s a)/live (McLive s x)/' ZdhCheck
+mutate cachecheck-path-checkrun-model '/^(thm ZdhCheck$/,/^(/s/(F E) (F E)/(F E) (F I)/' ZdhCheck
+mutate cachecheck-path-checkrun-conversion '/^(thm ZdhCheck$/,/^(/s/left (KConv I E)/right (KConv I E)/' ZdhCheck
+mutate cachecheck-path-checkrun-run '/^(thm ZdhCheck$/,/^(/s/MsArchive infer compare x a s t/MsArchive infer compare x a t s/' ZdhCheck
+mutate cachecheck-path-checkrun-infer-tag '/^(thm ZdhCheck$/,/^(/s/u McI x v after tree/u McC x v after tree/' ZdhCheck
+mutate cachecheck-path-checkrun-infer-eliminate '/^(thm ZdhCheck$/,/^(/s/u McI x v after tree I E E/u McI x v after tree E I I/' ZdhCheck
+mutate cachecheck-path-checkrun-infer-path '/^(thm ZdhCheck$/,/^(/s/s u start path/s u start result/' ZdhCheck
+mutate cachecheck-path-checkrun-infer-start '/^(thm ZdhCheck$/,/^(/s/MxReachAfter B g read s u/MxReachAfter B g read u s/' ZdhCheck
+mutate cachecheck-path-checkrun-input '/^(thm ZdhCheck$/,/^(/s/stable x lx/stable a live/' ZdhCheck
+mutate cachecheck-path-checkrun-preserve '/^(thm ZdhCheck$/,/^(/s/stable a live/stable x lx/' ZdhCheck
+mutate cachecheck-path-checkrun-compare '/^(thm ZdhCheck$/,/^(/s/compare y z u b w) yes b/compare z y u b w) yes b/' ZdhCheck
+mutate cachecheck-path-checkrun-cmp-result '/^(thm ZdhCheck$/,/^(/s/w McC y z after/w McC z y after/' ZdhCheck
+mutate cachecheck-path-checkrun-cmp-tag '/^(thm ZdhCheck$/,/^(/s/w McC y z after/w McI y z after/' ZdhCheck
+mutate cachecheck-path-checkrun-cmp-hit '/^(thm ZdhCheck$/,/^(/s/tree yes/tree live/' ZdhCheck
+mutate cachecheck-path-checkrun-cmp-left '/^(thm ZdhCheck$/,/^(/s/stable y ly/stable z lz/' ZdhCheck
+mutate cachecheck-path-checkrun-cmp-right '/^(thm ZdhCheck$/,/^(/s/stable z lz/stable y ly/' ZdhCheck
+mutate cachecheck-path-checkrun-cmp-path '/^(thm ZdhCheck$/,/^(/s/MxUnchanged B g read u w before path/MxUnchanged B g read w u before path/' ZdhCheck
+mutate cachecheck-path-checkrun-cmp-reach '/^(thm ZdhCheck$/,/^(/s/MxReachAfter B g read u w before path/MxReachAfter B g read u w start path/' ZdhCheck
+change_conclusion ZdhCheck '/^(check ZdhCheck$/,/^(/s/(KxHas D g (read s x) (read s a))/(KxHas D g (read s a) (read s x))/'
+change_conclusion ZdhCheck '/^(check ZdhCheck$/,/^(/s/(read s a)/(read t a)/'
+change_conclusion ZdhCheck '/^(check ZdhCheck$/,/^(/s/(read s x)/(read t x)/'
+change_conclusion ZdhCheck '/^(check ZdhCheck$/,/^(/s/g read x a s t)/g read a x s t)/'
+change_conclusion ZdhCheck '/^(check ZdhCheck$/,/^(/s/g read x a s t)/g read x a t s)/'
+change_conclusion ZdhCheck '/^(check ZdhCheck$/,/^(/s/(read s x)/(read s a)/'
+change_conclusion ZdhCheck '/^(check ZdhCheck$/,/^(/s/KxHas D g/KxHas D KNil/'
+change_conclusion ZdhCheck '/^(check ZdhCheck$/,/^(/s/(ZdgBasis D) g/(ZdgBasis D) KNil/'
+mutate cachecheck-path-run-guard '/^(thm ZdhRun$/,/^(/s/MsIf ok MsReturn MsFail/MsIf ok MsFail MsReturn/' ZdhRun
+mutate cachecheck-path-run-operand '/^(thm ZdhRun$/,/^(/s/read y a) guard/read x a) guard/' ZdhRun
+mutate cachecheck-path-run-reversed '/^(thm ZdhRun$/,/^(/s/read y a) guard/read a y) guard/' ZdhRun
+mutate cachecheck-path-run-initial '/^(thm ZdhRun$/,/^(/s/use prior expected/use expected prior/' ZdhRun
+mutate cachecheck-path-run-result '/^(thm ZdhRun$/,/^(/s/bind w u infer/bind a u infer/' ZdhRun
+mutate cachecheck-path-run-advance '/^(thm ZdhRun$/,/^(/s/bind w u infer/bind w s infer/' ZdhRun
+mutate cachecheck-path-run-compare '/^(thm ZdhRun$/,/^(/s/MxCompare B g read w a u b z/MxCompare B g read w a s b z/' ZdhRun
+mutate cachecheck-path-run-success '/^(thm ZdhRun$/,/^(/s/take yes t compare/take False t compare/' ZdhRun
+mutate cachecheck-path-run-output '/^(thm ZdhRun$/,/^(/s/take yes t compare/take yes u compare/' ZdhRun
+mutate cachecheck-path-run-negative '/^(thm ZdhRun$/,/^(/s/inl (And yes/inr (And yes/' ZdhRun
+mutate cachecheck-path-run-exit '/^(thm ZdhRun$/,/^(/s/pair yes (MsReturn t t)/pair yes (MsReturn u t)/' ZdhRun
+mutate cachecheck-path-run-final '/^(thm ZdhRun$/,/^(/s/init (A t) init/init (A s) init/' ZdhRun
+change_conclusion ZdhRun '/^(check ZdhRun$/,/^(/s/(MxReach B g read s)//'
+change_conclusion ZdhRun '/^(check ZdhRun$/,/^(/s/(McLive s a)/(McLive s x)/'
+change_conclusion ZdhRun '/^(check ZdhRun$/,/^(/s/(MxInfer B g read x s w u)/(MxInfer B g read x s a u)/'
+change_conclusion ZdhRun '/^(check ZdhRun$/,/^(/s/(MxCompare B g read w a u/(MxCompare B g read a w u/'
+change_conclusion ZdhRun '/^(check ZdhRun$/,/^(/s/(MxCompare B g read w a u/(MxCompare B g read w a s/'
+change_conclusion ZdhRun '/^(check ZdhRun$/,/^(/s/(-> False False)/False/'
+change_conclusion ZdhRun '/^(check ZdhRun$/,/^(/s/(MxRun MsArchive B g read x a s t)/(MxRun MsArchive B g read w a s t)/'
+change_conclusion ZdhRun '/^(check ZdhRun$/,/^(/s/(MxRun MsArchive B g read x a s t)/(MxRun MsArchive B g read x a s u)/'
+mutate cachecheck-path-guard-direct '/^(thm ZdhSeen$/,/^(/s/inl (McWordEq x a)/inr (McWordEq x a)/' ZdhSeen
+mutate cachecheck-path-guard-cached '/^(thm ZdhSeen$/,/^(/s/inr (McWordEq x a)/inl (McWordEq x a)/' ZdhSeen
+mutate cachecheck-path-guard-kind '/^(thm ZdhSeen$/,/^(/s/inr (McWordEq x a) (McHit s McC/inr (McWordEq x a) (McHit s McW/' ZdhSeen
+mutate cachecheck-path-guard-status '/^(thm ZdhSeen$/,/^(/s/let pos (FsSix (idx j))/let pos (FsSix (idx x))/' ZdhSeen
+mutate cachecheck-path-guard-field '/^(thm ZdhSeen$/,/^(/s/(F (at n Pk3)) McZero/(F (at n Pk3)) a/' ZdhSeen
+mutate cachecheck-path-guard-row '/^(thm ZdhSeen$/,/^(/s/F n j x a stride range/F n x x a stride range/' ZdhSeen
+mutate cachecheck-path-guard-key '/^(thm ZdhSeen$/,/^(/s/F n j x a stride range/F n j a x stride range/' ZdhSeen
+mutate cachecheck-path-guard-index '/^(thm ZdhSeen$/,/^(/s/F n j x a stride range/F N j x a stride range/' ZdhSeen
+mutate cachecheck-path-guard-view '/^(thm ZdhSeen$/,/^(/s/stride range rep lt eq/stride range eq lt rep/' ZdhSeen
+mutate cachecheck-path-guard-fields '/^(thm ZdhSeen$/,/^(/s/lt eq fields yes/lt eq yes fields/' ZdhSeen
+mutate cachecheck-path-guard-flag '/^(thm ZdhSeen$/,/^(/s/fields yes tag codes/fields yes codes tag/' ZdhSeen
+change_conclusion ZdhSeen '/^(check ZdhSeen$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk10)/'
+change_conclusion ZdhSeen '/^(check ZdhSeen$/,/^(/s/(JwRange word idx (at N BiZ))//'
+change_conclusion ZdhSeen '/^(check ZdhSeen$/,/^(/s/(ZcrRep raw flag word at N F s)//'
+change_conclusion ZdhSeen '/^(check ZdhSeen$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)//'
+change_conclusion ZdhSeen '/^(check ZdhSeen$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZdhSeen '/^(check ZdhSeen$/,/^(/s/(ZdhGuard word idx at N F x a)/(ZdhGuard word idx at N F a x)/'
+change_conclusion ZdhSeen '/^(check ZdhSeen$/,/^(/s/(Or (McWordEq x a) (McHit s McC x a))/(McHit s McC x a)/'
+change_conclusion ZdhSeen '/^(check ZdhSeen$/,/^(/s/(McHit s McC x a)/(McHit s McC a x)/'
+change_conclusion ZdhSeen '/^(check ZdhSeen$/,/^(/s/(McHit s McC x a)/(McHit s McW x a)/'
+mutate cachecheck-model-guard-direct '/^(def ZdhGuard /,/^(/s/(McWordEq x a)/(McWordEq x x)/' ZdhSeen
+mutate cachecheck-model-guard-bound '/^(def ZdhGuard /,/^(/s/(BiLt n N)/(BiLt N n)/' ZdhSeen
+mutate cachecheck-model-guard-address '/^(def ZdhGuard /,/^(/s/(FvAddr word at n) j/(FvAddr word at n) x/' ZdhSeen
+mutate cachecheck-model-guard-pos-row '/^(def ZdhGuard /,/^(/s/(FsSix (idx j))/(FsSix (idx a))/' ZdhSeen
+mutate cachecheck-model-guard-pos-column '/^(def ZdhGuard /,/^(/s/(FsSix (idx j))/(BiS (FsSix (idx j)))/' ZdhSeen
+mutate cachecheck-model-guard-tag-code '/^(def ZdhGuard /,/^(/s/(word Pk16)/(word Pk11)/' ZdhSeen
+mutate cachecheck-model-guard-tag-field '/^(def ZdhGuard /,/^(/s/(at n BiZ)/(at n Pk1)/' ZdhSeen
+mutate cachecheck-model-guard-left-field '/^(def ZdhGuard /,/^(/s/(at n Pk1)/(at n Pk2)/' ZdhSeen
+mutate cachecheck-model-guard-left-key '/^(def ZdhGuard /,/^(/s/(at n Pk1)) x/(at n Pk1)) a/' ZdhSeen
+mutate cachecheck-model-guard-right-field '/^(def ZdhGuard /,/^(/s/(at n Pk2)/(at n Pk1)/' ZdhSeen
+mutate cachecheck-model-guard-right-key '/^(def ZdhGuard /,/^(/s/(at n Pk2)) a/(at n Pk2)) x/' ZdhSeen
+mutate cachecheck-model-guard-pad-field '/^(def ZdhGuard /,/^(/s/(at n Pk3)/(at n Pk2)/' ZdhSeen
+mutate cachecheck-model-guard-pad-key '/^(def ZdhGuard /,/^(/s/(at n Pk3)) McZero/(at n Pk3)) x/' ZdhSeen
+mutate cachecheck-model-guard-busy '/^(def ZdhGuard /,/^(/s/(word Pk3)/(word Pk1)/' ZdhSeen
+mutate cachecheck-model-guard-busy-guard '/^(def ZdhGuard /,/^(/s/(Not (McWordEq (F pos) (word Pk3)))/(McWordEq (F pos) (word Pk3))/' ZdhSeen
+mutate cachecheck-model-guard-empty-guard '/^(def ZdhGuard /,/^(/s/(Not (McWordEq (F pos) McZero))/(McWordEq (F pos) McZero)/' ZdhSeen
+mutate cachecheck-model-guard-empty-field '/^(def ZdhGuard /,/^(/s/(F pos) McZero/(F (idx j)) McZero/' ZdhSeen
+mutate cachecheck-model-guard-success '/^(def ZdhGuard /,/^(/s/(McWordEq (F pos) (word Pk1))/(McWordEq (F pos) (word Pk2))/' ZdhSeen
+mutate cachecheck-path-decide-guard '/^(thm ZdhDecide$/,/^(/s/guard (ZdhGuard word idx at N F x a)/guard (ZdhGuard word idx at N F a x)/' ZdhDecide
+mutate cachecheck-path-decide-identity '/^(thm ZdhDecide$/,/^(/s/fn eq (McWordEq x a)/fn eq (McWordEq a x)/' ZdhDecide
+mutate cachecheck-path-decide-liveness '/^(thm ZdhDecide$/,/^(/s/take start lx la/take start la lx/' ZdhDecide
+mutate cachecheck-path-decide-rule '/^(thm ZdhDecide$/,/^(/s/rules (B I W C)/rules (B I C W)/' ZdhDecide
+mutate cachecheck-path-decide-refinement '/^(thm ZdhDecide$/,/^(/s/MrRules D I W E I/MrRules D I W E W/' ZdhDecide
+mutate cachecheck-path-decide-same '/^(thm ZdhDecide$/,/^(/s/(A W) (A C)/(A C) (A W)/' ZdhDecide
+mutate cachecheck-path-decide-formula '/^(thm ZdhDecide$/,/^(/s/rules (C g (read s x) (read s a))/rules (C g (read s a) (read s x))/' ZdhDecide
+mutate cachecheck-path-decide-refl '/^(thm ZdhDecide$/,/^(/s/ZcsIdentity D g read s x a eq/ZcsIdentity D g read s x x eq/' ZdhDecide
+mutate cachecheck-path-decide-projection '/^(thm ZdhDecide$/,/^(/s/I W C I all hits/I C W I all hits/' ZdhDecide
+mutate cachecheck-path-decide-pos '/^(thm ZdhDecide$/,/^(/s/let pos (FsSix (idx j))/let pos (FsSix (idx x))/' ZdhDecide
+mutate cachecheck-path-decide-bound '/^(thm ZdhDecide$/,/^(/s/fn lt (BiLt n N)/fn lt (BiLt N n)/' ZdhDecide
+mutate cachecheck-path-decide-address '/^(thm ZdhDecide$/,/^(/s/(FvAddr word at n) j/(FvAddr word at n) x/' ZdhDecide
+mutate cachecheck-path-decide-operand '/^(thm ZdhDecide$/,/^(/s/(F (at n Pk2)) a/(F (at n Pk2)) x/' ZdhDecide
+mutate cachecheck-path-decide-key '/^(thm ZdhDecide$/,/^(/s/(F (at n Pk3)) McZero/(F (at n Pk3)) a/' ZdhDecide
+mutate cachecheck-path-decide-status '/^(thm ZdhDecide$/,/^(/s/(McWordEq (F pos) (word Pk1))/(McWordEq (F pos) (word Pk3))/' ZdhDecide
+mutate cachecheck-path-decide-decision '/^(thm ZdhDecide$/,/^(/s/yes (And (Not (McWordEq (F pos) (word Pk3)))/yes (And (McWordEq (F pos) (word Pk3))/' ZdhDecide
+mutate cachecheck-path-decide-image '/^(thm ZdhDecide$/,/^(/s/F n j x a stride range rep/F n j a x stride range rep/' ZdhDecide
+mutate cachecheck-path-decide-proofs '/^(thm ZdhDecide$/,/^(/s/fields yes tag codes start/fields yes codes tag start/' ZdhDecide
+mutate cachecheck-path-decide-cached '/^(thm ZdhDecide$/,/^(/s/tag codes start lx la/tag codes start la lx/' ZdhDecide
+change_conclusion ZdhDecide '/^(check ZdhDecide$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk1)/'
+change_conclusion ZdhDecide '/^(check ZdhDecide$/,/^(/s/(word Pk16) ZcnEquivTag/(word Pk3) ZcnEquivTag/'
+change_conclusion ZdhDecide '/^(check ZdhDecide$/,/^(/s/(ZdhGuard word idx at N F x a)/(ZdhGuard word idx at N F a x)/'
+change_conclusion ZdhDecide '/^(check ZdhDecide$/,/^(/s/(McLive s x)/(McLive s a)/'
+change_conclusion ZdhDecide '/^(check ZdhDecide$/,/^(/s/(McLive s a)/(McLive s x)/'
+change_conclusion ZdhDecide '/^(check ZdhDecide$/,/^(/s/g read x a s/g read a x s/'
+change_conclusion ZdhDecide '/^(check ZdhDecide$/,/^(/s/(-> False False) s/False s/'
+mutate cachecheck-path-cached-subject '/^(thm ZdhCached$/,/^(/s/ZdhInfer D g read word idx raw flag s x w/ZdhInfer D g read word idx raw flag s d w/' ZdhCached
+mutate cachecheck-path-cached-return '/^(thm ZdhCached$/,/^(/s/s x w at N n ptr heap/s x d at N n ptr heap/' ZdhCached
+mutate cachecheck-path-cached-index '/^(thm ZdhCached$/,/^(/s/s x w at N n ptr heap/s x w at N N ptr heap/' ZdhCached
+mutate cachecheck-path-cached-image '/^(thm ZdhCached$/,/^(/s/s x w at N n ptr heap/s x w at N n ptr F/' ZdhCached
+mutate cachecheck-path-cached-slot '/^(thm ZdhCached$/,/^(/s/rep syntax cache start/rep syntax guard start/' ZdhCached
+mutate cachecheck-path-cached-call '/^(thm ZdhCached$/,/^(/s/read x s w s/read x s d s/' ZdhCached
+mutate cachecheck-path-cached-run '/^(thm ZdhCached$/,/^(/s/ZdhRun B g read x d s w/ZdhRun B g read d x s w/' ZdhCached
+mutate cachecheck-path-cached-join '/^(thm ZdhCached$/,/^(/s/ZdhRun B g read x d s w/ZdhRun B g read x d s x/' ZdhCached
+mutate cachecheck-path-cached-live '/^(thm ZdhCached$/,/^(/s/start live call/start lw call/' ZdhCached
+mutate cachecheck-path-cached-guard '/^(thm ZdhCached$/,/^(/s/at N F w d stride/at N F x d stride/' ZdhCached
+mutate cachecheck-path-cached-reverse '/^(thm ZdhCached$/,/^(/s/at N F w d stride/at N F d w stride/' ZdhCached
+mutate cachecheck-path-cached-shared '/^(thm ZdhCached$/,/^(/s/at N F w d stride/at N heap w d stride/' ZdhCached
+mutate cachecheck-path-cached-extent '/^(thm ZdhCached$/,/^(/s/at N F w d stride/at n F w d stride/' ZdhCached
+mutate cachecheck-path-cached-tag '/^(thm ZdhCached$/,/^(/s/rep tag codes guard/rep codes tag guard/' ZdhCached
+mutate cachecheck-path-cached-compare '/^(thm ZdhCached$/,/^(/s/start lw live/start live lw/' ZdhCached
+mutate cachecheck-path-cached-result '/^(thm ZdhCached$/,/^(/s/read x d s s)/read x x s s)/' ZdhCached
+change_conclusion ZdhCached '/^(check ZdhCached$/,/^(/s/(McLive s d)/(McLive s x)/'
+change_conclusion ZdhCached '/^(check ZdhCached$/,/^(/s/word Pk16/word Pk11/'
+change_conclusion ZdhCached '/^(check ZdhCached$/,/^(/s/flag s x d/flag s d x/'
+change_conclusion ZdhCached '/^(check ZdhCached$/,/^(/s/flag s x d/flag s d d/'
+change_conclusion ZdhCached '/^(check ZdhCached$/,/^(/s/read x d s s/read d x s s/'
+change_conclusion ZdhCached '/^(check ZdhCached$/,/^(/s/read x d s s/read x x s s/'
+change_conclusion ZdhCached '/^(check ZdhCached$/,/^(/s/g read s)/KNil read s)/'
+mutate cachecheck-model-cached-left '/^(def ZdhImage /,/^(/s/F w d/F x d/' ZdhCached
+mutate cachecheck-model-cached-right '/^(def ZdhImage /,/^(/s/F w d/F w x/' ZdhCached
+mutate cachecheck-model-cached-reverse '/^(def ZdhImage /,/^(/s/F w d/F d w/' ZdhCached
+mutate cachecheck-model-cached-slot '/^(def ZdhImage /,/^(/s/ZcwCache idx F x w/ZcwCache idx F x d/' ZdhCached
+mutate cachecheck-model-cached-heap '/^(def ZdhImage /,/^(/s/ZdhGuard word idx at N F/ZdhGuard word idx at N heap/' ZdhCached
+mutate cachecheck-model-cached-shift '/^(def ZdhImage /,/^(/s/ZcwCache idx F x w/ZcwCache idx (fn pos BiI (F (BiS pos))) x w/' ZdhCached
+mutate cachecheck-model-cached-snapshot '/^(def ZdhImage /,/^(/s/ZcrRep raw flag word at N F s/ZcrRep raw flag word at N heap s/' ZdhCached
+mutate cachecheck-model-cached-row '/^(def ZdhImage /,/^(/s/McRow s x/McRow s w/' ZdhCached
+mutate cachecheck-model-cached-address '/^(def ZdhImage /,/^(/s/FvAddr word at n/FvAddr word at N/' ZdhCached
+mutate cachecheck-path-prior-live '/^(thm ZdhPrior$/,/^(/s/live (McLive s d)/live (McLive s x)/' ZdhPrior
+mutate cachecheck-path-prior-image '/^(thm ZdhPrior$/,/^(/s/image (ZdhImage word idx raw flag s x d)/image (ZdhImage word idx raw flag s d x)/' ZdhPrior
+mutate cachecheck-path-prior-target '/^(thm ZdhPrior$/,/^(/s/MxRun MsArchive B g read x d s s/MxRun MsArchive B g read d x s s/' ZdhPrior
+mutate cachecheck-path-prior-bound '/^(thm ZdhPrior$/,/^(/s/lt (BiLt n N)/lt (BiLt N n)/' ZdhPrior
+mutate cachecheck-path-prior-row '/^(thm ZdhPrior$/,/^(/s/(FvAddr word at n) x/(FvAddr word at n) w/' ZdhPrior
+mutate cachecheck-path-prior-syntax '/^(thm ZdhPrior$/,/^(/s/McSyntax (McRow s x)/McSyntax (McRow s d)/' ZdhPrior
+mutate cachecheck-path-prior-cache '/^(thm ZdhPrior$/,/^(/s/ZcwCache idx F x w/ZcwCache idx F x d/' ZdhPrior
+mutate cachecheck-path-prior-guard '/^(thm ZdhPrior$/,/^(/s/ZdhGuard word idx at N F w d/ZdhGuard word idx at N F d w/' ZdhPrior
+mutate cachecheck-path-prior-source '/^(thm ZdhPrior$/,/^(/s/flag s x w at N n ptr heap/flag s x d at N n ptr heap/' ZdhPrior
+mutate cachecheck-path-prior-pointer '/^(thm ZdhPrior$/,/^(/s/ZdhPointer D g read s x w/ZdhPointer D g read s w x/' ZdhPrior
+mutate cachecheck-path-prior-seen '/^(thm ZdhPrior$/,/^(/s/N F w d stride range rep/N F x d stride range rep/' ZdhPrior
+mutate cachecheck-path-prior-tag '/^(thm ZdhPrior$/,/^(/s/range rep tag codes guard/range rep codes tag guard/' ZdhPrior
+mutate cachecheck-path-prior-inferred '/^(thm ZdhPrior$/,/^(/s/MxInfer B g read x s w s/MxInfer B g read x s d s/' ZdhPrior
+mutate cachecheck-path-prior-checked '/^(thm ZdhPrior$/,/^(/s/ZdhRun B g read x d s w s s/ZdhRun B g read x w s d s s/' ZdhPrior
+mutate cachecheck-path-prior-evidence '/^(thm ZdhPrior$/,/^(/s/s s start live call/s s start lw call/' ZdhPrior
+mutate cachecheck-path-prior-compare '/^(thm ZdhPrior$/,/^(/s/ZdhMachine D g read s w d/ZdhMachine D g read s d w/' ZdhPrior
+mutate cachecheck-path-prior-premise '/^(thm ZdhPrior$/,/^(/s/start lw live seen/start live lw seen/' ZdhPrior
+change_conclusion ZdhPrior '/^(check ZdhPrior$/,/^(/s/(word Pk16) ZcnEquivTag/(word Pk3) ZcnEquivTag/'
+change_conclusion ZdhPrior '/^(check ZdhPrior$/,/^(/s/(McLive s d)/(McLive s x)/'
+change_conclusion ZdhPrior '/^(check ZdhPrior$/,/^(/s/(ZdhImage word idx raw flag s x d)/(ZdhImage word idx raw flag s d x)/'
+change_conclusion ZdhPrior '/^(check ZdhPrior$/,/^(/s/(ZdhImage word idx raw flag s x d)/(ZdhImage word idx raw flag s x x)/'
+change_conclusion ZdhPrior '/^(check ZdhPrior$/,/^(/s/(MmCheck MsArchive D g read x d s s)/(MmCheck MsArchive D g read d x s s)/'
+change_conclusion ZdhPrior '/^(check ZdhPrior$/,/^(/s/(MmCheck MsArchive D g read x d s s)/(MmCheck MsArchive D g read x x s s)/'
+change_conclusion ZdhPrior '/^(check ZdhPrior$/,/^(/s/(MmCheck MsArchive D/(MmCheck MsSmall D/'
+mutate cachecheck-path-live-pointer '/^(thm ZdhLive$/,/^(/s/raw flag s x w at/raw flag s d w at/' ZdhLive
+mutate cachecheck-path-live-type '/^(thm ZdhLive$/,/^(/s/raw flag s x w at/raw flag s x d at/' ZdhLive
+mutate cachecheck-path-live-address '/^(thm ZdhLive$/,/^(/s/at N n ptr heap stride/at N N ptr heap stride/' ZdhLive
+mutate cachecheck-path-live-extent '/^(thm ZdhLive$/,/^(/s/at N n ptr heap stride/at n n ptr heap stride/' ZdhLive
+mutate cachecheck-path-live-heap '/^(thm ZdhLive$/,/^(/s/at N n ptr heap stride/at N n ptr F stride/' ZdhLive
+mutate cachecheck-path-live-rep '/^(thm ZdhLive$/,/^(/s/lt eq rep syntax cache/lt eq cache syntax rep/' ZdhLive
+mutate cachecheck-path-live-cache '/^(thm ZdhLive$/,/^(/s/rep syntax cache/rep syntax guard/' ZdhLive
+mutate cachecheck-path-live-slot '/^(thm ZdhLive$/,/^(/s/McTypeAt s x/McTypeAt s d/' ZdhLive
+mutate cachecheck-path-live-valid '/^(thm ZdhLive$/,/^(/s/Not (McWordEq w McZero)/Not (McWordEq d McZero)/' ZdhLive
+mutate cachecheck-path-live-live '/^(thm ZdhLive$/,/^(/s/live key/valid key/' ZdhLive
+mutate cachecheck-path-live-key '/^(thm ZdhLive$/,/^(/s/live key/live slot/' ZdhLive
+change_conclusion ZdhLive '/^(check ZdhLive$/,/^(/s/flag s x d/flag s d x/'
+change_conclusion ZdhLive '/^(check ZdhLive$/,/^(/s/flag s x d/flag s x x/'
+change_conclusion ZdhLive '/^(check ZdhLive$/,/^(/s/McLive s x/McLive s d/'
+change_conclusion ZdhLive '/^(check ZdhLive$/,/^(/s/McRow s x/McRow s d/'
+change_conclusion ZdhLive '/^(check ZdhLive$/,/^(/s/McLive s x/McLive s McZero/'
+mutate cachecheck-path-reuse-history '/^(thm ZdhReuse$/,/^(/s/ZdgKeep D g read r s t x/ZdgKeep D g read s r t x/' ZdhReuse
+mutate cachecheck-path-reuse-inversion '/^(thm ZdhReuse$/,/^(/s/ZdgKeep D g read r s t x/ZdgKeep D g read r t s x/' ZdhReuse
+mutate cachecheck-path-reuse-subject '/^(thm ZdhReuse$/,/^(/s/ZdgKeep D g read r s t x/ZdgKeep D g read r s t d/' ZdhReuse
+mutate cachecheck-path-reuse-result '/^(thm ZdhReuse$/,/^(/s/result (read r x)/result (read t x)/' ZdhReuse
+mutate cachecheck-path-reuse-reached '/^(thm ZdhReuse$/,/^(/s/MxReach (ZdgBasis D) g read t/MxReach (ZdgBasis D) g read s/' ZdhReuse
+mutate cachecheck-path-reuse-identity '/^(thm ZdhReuse$/,/^(/s/MsUnchanged read x r t/MsUnchanged read d r t/' ZdhReuse
+mutate cachecheck-path-reuse-cached '/^(thm ZdhReuse$/,/^(/s/raw flag t x d tag codes/raw flag s x d tag codes/' ZdhReuse
+mutate cachecheck-path-reuse-cached-reverse '/^(thm ZdhReuse$/,/^(/s/raw flag t x d tag codes/raw flag t d x tag codes/' ZdhReuse
+mutate cachecheck-path-reuse-live '/^(thm ZdhReuse$/,/^(/s/reached live image/reached lx image/' ZdhReuse
+mutate cachecheck-path-reuse-check '/^(thm ZdhReuse$/,/^(/s/ZdhCheck D g read x d t t/ZdhCheck D g read d x t t/' ZdhReuse
+mutate cachecheck-path-reuse-state '/^(thm ZdhReuse$/,/^(/s/ZdhCheck D g read x d t t/ZdhCheck D g read x d s t/' ZdhReuse
+mutate cachecheck-path-reuse-check-exit '/^(thm ZdhReuse$/,/^(/s/ZdhCheck D g read x d t t/ZdhCheck D g read x d t s/' ZdhReuse
+mutate cachecheck-path-reuse-transfer '/^(thm ZdhReuse$/,/^(/s/kept result/kept (fn v KT (KxHas D g v (read t d)))/' ZdhReuse
+mutate cachecheck-path-reuse-constants '/^(thm ZdhReuse$/,/^(/s/KsConstants H T valid/KsConstants H T rank/' ZdhReuse
+mutate cachecheck-path-reuse-sound '/^(thm ZdhReuse$/,/^(/s/g (read t x) (read t d) typed/g (read r x) (read t d) typed/' ZdhReuse
+mutate cachecheck-path-reuse-declared '/^(thm ZdhReuse$/,/^(/s/g (read t x) (read t d) typed/g (read t x) (read r d) typed/' ZdhReuse
+change_conclusion ZdhReuse '/^(check ZdhReuse$/,/^(/s/KxHas D g (read r x)/KxHas D g (read t x)/'
+change_conclusion ZdhReuse '/^(check ZdhReuse$/,/^(/s/MrT H g (read r x)/MrT H g (read t x)/'
+change_conclusion ZdhReuse '/^(check ZdhReuse$/,/^(/s/(read t d)/(read r d)/'
+change_conclusion ZdhReuse '/^(check ZdhReuse$/,/^(/s/(read t d)/(read t x)/'
+change_conclusion ZdhReuse '/^(check ZdhReuse$/,/^(/s/read r s x/read r s d/'
+change_conclusion ZdhReuse '/^(check ZdhReuse$/,/^(/s/read s t/read t s/'
+change_conclusion ZdhReuse '/^(check ZdhReuse$/,/^(/s/McLive t d/McLive s d/'
+change_conclusion ZdhReuse '/^(check ZdhReuse$/,/^(/s/flag t x d/flag s x d/'
+change_conclusion ZdhReuse '/^(check ZdhReuse$/,/^(/s/MrT H g/MrT H KNil/'
+mutate cachecheck-path-interval-left '/^(thm ZdhInterval$/,/^(/s/let f (m r j Rw1)/let f (m r j Rw2)/' ZdhInterval
+mutate cachecheck-path-interval-right '/^(thm ZdhInterval$/,/^(/s/let x (m r j Rw2)/let x (m r h Rw2)/' ZdhInterval
+mutate cachecheck-path-interval-lambda '/^(thm ZdhInterval$/,/^(/s/let body (m v h Rw2)/let body (m u h Rw2)/' ZdhInterval
+mutate cachecheck-path-interval-run '/^(thm ZdhInterval$/,/^(/s/q s h b z w goal run/q s h z b w goal run/' ZdhInterval
+mutate cachecheck-path-interval-failed '/^(thm ZdhInterval$/,/^(/s/eval j r McZero p/eval j r w p/' ZdhInterval
+mutate cachecheck-path-interval-success '/^(thm ZdhInterval$/,/^(/s/McWordEq z b/McWordEq z h/' ZdhInterval
+mutate cachecheck-path-interval-unchanged '/^(thm ZdhInterval$/,/^(/s/MsReturn q s/MsReturn v s/' ZdhInterval
+mutate cachecheck-path-interval-call '/^(thm ZdhInterval$/,/^(/s/R q s z w/R q s b w/' ZdhInterval
+mutate cachecheck-path-interval-attempt '/^(thm ZdhInterval$/,/^(/s/fast o r p j env before attempt/fast o r p h env before attempt/' ZdhInterval
+mutate cachecheck-path-interval-start '/^(thm ZdhInterval$/,/^(/s/fast o r p j env before attempt/fast r r p j env before attempt/' ZdhInterval
+mutate cachecheck-path-interval-payload '/^(thm ZdhInterval$/,/^(/s/h x McZero b built/h f McZero b built/' ZdhInterval
+mutate cachecheck-path-interval-returned '/^(thm ZdhInterval$/,/^(/s/h x McZero b built/h x McZero z built/' ZdhInterval
+mutate cachecheck-path-interval-prefix '/^(thm ZdhInterval$/,/^(/s/env before rp first/env rp before first/' ZdhInterval
+mutate cachecheck-path-interval-rebuilt '/^(thm ZdhInterval$/,/^(/s/first rebuilt opened finish/first built opened finish/' ZdhInterval
+mutate cachecheck-path-interval-result '/^(thm ZdhInterval$/,/^(/s/q s j h b z w$/q s j h b z h/' ZdhInterval
+change_conclusion ZdhInterval '/^(check ZdhInterval$/,/^(/s/(ZddEnv read word idx raw flag o)//'
+change_conclusion ZdhInterval '/^(check ZdhInterval$/,/^(/s/(ZctSpan D g read word idx raw flag o r)/(ZctSpan D g read word idx raw flag o p)/'
+change_conclusion ZdhInterval '/^(check ZdhInterval$/,/^(/s/(ZddBeta R word m eval build open j r p u v q s h b z w)//'
+change_conclusion ZdhInterval '/^(check ZdhInterval$/,/^(/s/open j r p u v q s h b z w/open j r p u v q s h z b w/'
+change_conclusion ZdhInterval '/^(check ZdhInterval$/,/^(/s/open j r p u v q s h b z w/open j r u p v q s h b z w/'
+change_conclusion ZdhInterval '/^(check ZdhInterval$/,/^(/s/(ZctSpan D g read word idx raw flag r s)/(ZctSpan D g read word idx raw flag r q)/'
+change_conclusion ZdhInterval '/^(check ZdhInterval$/,/^(/s/(ZctSpan D g read word idx raw flag r s)/(ZctSpan D g read word idx raw flag p s)/'
+mutate cachecheck-model-link-prefix '/^(def ZdhEarlier /,/^(/s/raw flag o e)/raw flag o r)/' ZdhLink
+mutate cachecheck-model-link-middle '/^(def ZdhEarlier /,/^(/s/raw flag e r)/raw flag e s)/' ZdhLink
+mutate cachecheck-model-link-after '/^(def ZdhEarlier /,/^(/s/raw flag e r)/raw flag r e)/' ZdhLink
+mutate cachecheck-model-link-type-live '/^(def ZdhEarlier /,/^(/s/(McLive e d)/(McLive e x)/' ZdhLink
+mutate cachecheck-model-link-type-state '/^(def ZdhEarlier /,/^(/s/(McLive e d)/(McLive s d)/' ZdhLink
+mutate cachecheck-model-link-image '/^(def ZdhEarlier /,/^(/s/raw flag e x d/raw flag r x d/' ZdhLink
+mutate cachecheck-model-link-declared '/^(def ZdhEarlier /,/^(/s/raw flag e x d/raw flag e x a/' ZdhLink
+mutate cachecheck-model-link-argument '/^(def ZdhEarlier /,/^(/s/raw flag e x d/raw flag e d x/' ZdhLink
+mutate cachecheck-model-link-domain-live '/^(def ZdhEarlier /,/^(/s/(McLive s a)/(McLive e a)/' ZdhLink
+mutate cachecheck-model-link-guard '/^(def ZdhEarlier /,/^(/s/at N F d a/at N F x a/' ZdhLink
+mutate cachecheck-model-link-order '/^(def ZdhEarlier /,/^(/s/at N F d a/at N F a d/' ZdhLink
+mutate cachecheck-path-link-frame '/^(thm ZdhLink$/,/^(/s/rep (ZcrRep raw flag word at N F s)/rep (ZcrRep raw flag word at N F r)/' ZdhLink
+mutate cachecheck-path-link-earlier '/^(thm ZdhLink$/,/^(/s/earlier (ZdhEarlier D g read word idx raw flag o r s x a/earlier (ZdhEarlier D g read word idx raw flag o s r x a/' ZdhLink
+mutate cachecheck-path-link-arg '/^(thm ZdhLink$/,/^(/s/ZdhLive word idx raw flag e x d image/ZdhLive word idx raw flag e x a image/' ZdhLink
+mutate cachecheck-path-link-span '/^(thm ZdhLink$/,/^(/s/e r s between interval/e r s interval between/' ZdhLink
+mutate cachecheck-path-link-split '/^(thm ZdhLink$/,/^(/s/raw flag o e$/raw flag o r/' ZdhLink
+mutate cachecheck-path-link-seed '/^(thm ZdhLink$/,/^(/s/codes initial empty prefix target/codes initial empty between target/' ZdhLink
+mutate cachecheck-path-link-live '/^(thm ZdhLink$/,/^(/s/(left (McLive e x)/(left (McLive s x)/' ZdhLink
+mutate cachecheck-path-link-status '/^(thm ZdhLink$/,/^(/s/clean (ZcpClean word m e)/clean (ZcpClean word m s)/' ZdhLink
+mutate cachecheck-path-link-prior '/^(thm ZdhLink$/,/^(/s/raw flag e x d tag codes start/raw flag e d x tag codes start/' ZdhLink
+mutate cachecheck-path-link-previous '/^(thm ZdhLink$/,/^(/s/tag codes start ld image/tag codes start lx image/' ZdhLink
+mutate cachecheck-path-link-move '/^(thm ZdhLink$/,/^(/s/separate codes clean span target/separate codes clean between target/' ZdhLink
+mutate cachecheck-path-link-reach '/^(thm ZdhLink$/,/^(/s/MmAfter D g read e s start path/MmAfter D g read r s start path/' ZdhLink
+mutate cachecheck-path-link-unchanged '/^(thm ZdhLink$/,/^(/s/MmUnchanged D g read e s start path/MmUnchanged D g read e r start path/' ZdhLink
+mutate cachecheck-path-link-preserved '/^(thm ZdhLink$/,/^(/s/g read e s path) d ld/g read e s path) x lx/' ZdhLink
+mutate cachecheck-path-link-seen '/^(thm ZdhLink$/,/^(/s/ZdhSeen raw flag s word idx at N F d a/ZdhSeen raw flag e word idx at N F d a/' ZdhLink
+mutate cachecheck-path-link-guard '/^(thm ZdhLink$/,/^(/s/stride range rep tag codes guard/stride range rep tag codes image/' ZdhLink
+mutate cachecheck-path-link-aligned '/^(thm ZdhLink$/,/^(/s/ZdhAligned D g read s d a/ZdhAligned D g read s a d/' ZdhLink
+mutate cachecheck-path-link-operands '/^(thm ZdhLink$/,/^(/s/reached present la seen/reached la present seen/' ZdhLink
+mutate cachecheck-path-link-check '/^(thm ZdhLink$/,/^(/s/(MmCheck MsArchive D g read x k u v)/(MmCheck MsArchive D g read k x u v)/' ZdhLink
+mutate cachecheck-path-link-comparison '/^(thm ZdhLink$/,/^(/s/(MrCompare D g (read s k) (read s a))/(MrCompare D g (read s a) (read s k))/' ZdhLink
+mutate cachecheck-path-link-end '/^(thm ZdhLink$/,/^(/s/give e e d checked/give e s d checked/' ZdhLink
+mutate cachecheck-path-link-declared '/^(thm ZdhLink$/,/^(/s/give e e d checked/give e e a checked/' ZdhLink
+mutate cachecheck-path-link-both '/^(thm ZdhLink$/,/^(/s/(moves x lx) (moves d ld)/(moves d ld) (moves x lx)/' ZdhLink
+change_conclusion ZdhLink '/^(check ZdhLink$/,/^(/s/(ZddEnv read word idx raw flag o)/(ZddEnv read word idx raw flag r)/'
+change_conclusion ZdhLink '/^(check ZdhLink$/,/^(/s/raw flag r s)/raw flag s r)/'
+change_conclusion ZdhLink '/^(check ZdhLink$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk3)/'
+change_conclusion ZdhLink '/^(check ZdhLink$/,/^(/s/at N F s)/at N F r)/'
+change_conclusion ZdhLink '/^(check ZdhLink$/,/^(/s/raw flag o r s x a/raw flag r o s x a/'
+change_conclusion ZdhLink '/^(check ZdhLink$/,/^(/s/raw flag o r s x a/raw flag o r s a x/'
+change_conclusion ZdhLink '/^(check ZdhLink$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read r x a)/'
+change_conclusion ZdhLink '/^(check ZdhLink$/,/^(/s/(ZdfChecked D g read s x a)/(ZdfChecked D g read s a x)/'
+mutate cachecheck-path-early-subject '/^(thm ZdhEarly$/,/^(/s/let x (m r j Rw2)/let x (m r j Rw1)/' ZdhEarly
+mutate cachecheck-path-early-domain '/^(thm ZdhEarly$/,/^(/s/let a (m v h Rw1)/let a (m v h Rw2)/' ZdhEarly
+mutate cachecheck-path-early-opening '/^(thm ZdhEarly$/,/^(/s/ZdeOpening D g read word idx raw flag v q body x z/ZdeOpening D g read word idx raw flag v q x body z/' ZdhEarly
+mutate cachecheck-path-early-prewrite '/^(thm ZdhEarly$/,/^(/s/ZdhEarlier D g read word idx raw flag o r s x a at2 N2 G/ZdhEarlier D g read word idx raw flag o r s x a at2 N2 J/' ZdhEarly
+mutate cachecheck-path-early-split '/^(thm ZdhEarly$/,/^(/s/o r p u v q s j h b z w env before lifted/o r p u v s q j h b z w env before lifted/' ZdhEarly
+mutate cachecheck-path-early-function '/^(thm ZdhEarly$/,/^(/s/o r p u v q s j h b z w env before lifted/o r p u v q s h j b z w env before lifted/' ZdhEarly
+mutate cachecheck-path-early-entry '/^(thm ZdhEarly$/,/^(/s/ZdhLink D g read word idx raw flag o r s/ZdhLink D g read word idx raw flag r r s/' ZdhEarly
+mutate cachecheck-path-early-store '/^(thm ZdhEarly$/,/^(/s/ZdhLink D g read word idx raw flag o r s/ZdhLink D g read word idx raw flag o r t/' ZdhEarly
+mutate cachecheck-path-early-operands '/^(thm ZdhEarly$/,/^(/s/ZdhLink D g read word idx raw flag o r s x a/ZdhLink D g read word idx raw flag o r s a x/' ZdhEarly
+mutate cachecheck-path-early-expected '/^(thm ZdhEarly$/,/^(/s/env interval step bound image/env interval stride bound image/' ZdhEarly
+mutate cachecheck-path-early-before '/^(thm ZdhEarly$/,/^(/s/env interval step bound image/env before step bound image/' ZdhEarly
+mutate cachecheck-path-early-range '/^(thm ZdhEarly$/,/^(/s/env interval step bound image/env interval step range image/' ZdhEarly
+mutate cachecheck-path-early-backing '/^(thm ZdhEarly$/,/^(/s/env interval step bound image/env interval step bound rep/' ZdhEarly
+mutate cachecheck-path-early-recursive '/^(thm ZdhEarly$/,/^(/s/different (Not (McWordEq z b))/different (Not (McWordEq z w))/' ZdhEarly
+mutate cachecheck-path-early-reuse '/^(thm ZdhEarly$/,/^(/s/formApp formLam typed stride/formApp formLam observations stride/' ZdhEarly
+mutate cachecheck-path-early-decoder '/^(thm ZdhEarly$/,/^(/s/decode (McDecode read t)/decode (McDecode read s)/' ZdhEarly
+mutate cachecheck-path-early-call '/^(thm ZdhEarly$/,/^(/s/ZdgSound th inj sep keys H T g read word/ZdgSound th inj sep keys H T g read heap/' ZdhEarly
+mutate cachecheck-path-early-load '/^(thm ZdhEarly$/,/^(/s/base mux image distinct closed nz decode exit/base mux image distinct closed nz decode lifted/' ZdhEarly
+mutate cachecheck-path-early-address '/^(thm ZdhEarly$/,/^(/s/ptr2 (FsSix (idx j))/ptr2 (FsSix (idx h))/' ZdhEarly
+mutate cachecheck-path-early-wrongval '/^(thm ZdhEarly$/,/^(/s/idx j))) w))/idx j))) z))/' ZdhEarly
+mutate cachecheck-path-early-head '/^(thm ZdhEarly$/,/^(/s/(ZcyCache idx J j y)/(ZcyCache idx J j w)/' ZdhEarly
+mutate cachecheck-path-early-equality '/^(thm ZdhEarly$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/' ZdhEarly
+mutate cachecheck-path-early-semantic '/^(thm ZdhEarly$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/' ZdhEarly
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/(Not (McWordEq z b))/(Not (McWordEq z w))/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/ZdhEarlier D g read word idx raw flag o r s/ZdhEarlier D g read word idx raw flag o s r/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/x a at2 N2 G/a x at2 N2 G/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/x a at2 N2 G/x a at N F/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/x a at2 N2 G/x a at2 N2 J/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/(ZdeExec read m word idx)/(ZddOpening D g read word idx raw flag)/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/(McDecode read t)/(McDecode read s)/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/(ZdgHistory D g read r t j)/(ZdgHistory D g read r t h)/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/(ZcpClean word m t)/(ZcpClean word m s)/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/(McAll t (McEval g read t/(McAll s (McEval g read t/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/(ZcyCache idx J j y)/(ZcyCache idx G j y)/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/(McLive t y)/(McLive t w)/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/(KxEqual D g (read r j) (read t y))/(KxEqual D g (read t y) (read r j))/'
+change_conclusion ZdhEarly '/^(check ZdhEarly$/,/^(/s/(MrE H g (read r j) (read t y))/(MrE H g (read t y) (read r j))/'
+# The declaration body check and the physical comparison status.
+mutate bodycheck-path-read-start '/^(thm ZdiRead$/,/^(/s/rep (ZcrRep raw flag word at N F p)/rep (ZcrRep raw flag word at N F t)/' ZdiRead
+mutate bodycheck-path-read-order '/^(thm ZdiRead$/,/^(/s/guard (ZdhGuard word idx at N F x y)/guard (ZdhGuard word idx at N F y x)/' ZdiRead
+mutate bodycheck-path-read-exit '/^(thm ZdiRead$/,/^(/s/returned (MsReturn p t)/returned (MsReturn t p)/' ZdiRead
+mutate bodycheck-path-read-view '/^(thm ZdiRead$/,/^(/s/let view (RwView m (RwArchive ZcnAKey) p)/let view (RwView m (RwArchive ZcnAKey) t)/' ZdiRead
+mutate bodycheck-path-read-memos '/^(thm ZdiRead$/,/^(/s/let memos (RwMemos m Rw6 Rw7 flag p)/let memos (RwMemos m Rw7 Rw6 flag p)/' ZdiRead
+mutate bodycheck-path-read-direct '/^(thm ZdiRead$/,/^(/s/fn same (McWordEq x y)/fn same (McWordEq y x)/' ZdiRead
+mutate bodycheck-path-read-equal '/^(thm ZdiRead$/,/^(/s/direct same returned/direct returned same/' ZdiRead
+mutate bodycheck-path-read-fresh '/^(thm ZdiRead$/,/^(/s/(ZcsFresh D g read s x y)/(ZcsFresh D g read s y x)/' ZdiRead
+mutate bodycheck-path-read-pending '/^(thm ZdiRead$/,/^(/s/r u j x y (word Pk3)/r u j x y (word Pk1)/' ZdiRead
+mutate bodycheck-path-read-success '/^(thm ZdiRead$/,/^(/s/s t j x y (word Pk1)/s t j x y (word Pk3)/' ZdiRead
+mutate bodycheck-path-read-column '/^(thm ZdiRead$/,/^(/s/let pos (FsSix (idx j))/let pos (BiS (FsSix (idx j)))/' ZdiRead
+mutate bodycheck-path-read-handle '/^(thm ZdiRead$/,/^(/s/(FvAddr word at n) j/(FvAddr word at n) x/' ZdiRead
+mutate bodycheck-path-read-tag '/^(thm ZdiRead$/,/^(/s/(F (at n BiZ)) (word Pk16)/(F (at n BiZ)) (word Pk3)/' ZdiRead
+mutate bodycheck-path-read-left '/^(thm ZdiRead$/,/^(/s/(F (at n Pk1)) x/(F (at n Pk1)) y/' ZdiRead
+mutate bodycheck-path-read-right '/^(thm ZdiRead$/,/^(/s/(F (at n Pk2)) y/(F (at n Pk2)) x/' ZdiRead
+mutate bodycheck-path-read-tail '/^(thm ZdiRead$/,/^(/s/(F (at n Pk3)) McZero/(F (at n Pk3)) x/' ZdiRead
+mutate bodycheck-path-read-busy '/^(thm ZdiRead$/,/^(/s/(Not (McWordEq (F pos) (word Pk3)))/(McWordEq (F pos) (word Pk3))/' ZdiRead
+mutate bodycheck-path-read-nonzero '/^(thm ZdiRead$/,/^(/s/(Not (McWordEq (F pos) McZero))/(McWordEq (F pos) McZero)/' ZdiRead
+mutate bodycheck-path-read-positive '/^(thm ZdiRead$/,/^(/s/(McWordEq (F pos) (word Pk1))/(McWordEq (F pos) (word Pk3))/' ZdiRead
+mutate bodycheck-path-read-layout '/^(thm ZdiRead$/,/^(/s/at N F p stride range rep/at N F t stride range rep/' ZdiRead
+mutate bodycheck-path-read-hit '/^(thm ZdiRead$/,/^(/s/at N F n j x y stride/at N F n j y x stride/' ZdiRead
+mutate bodycheck-path-read-bounds '/^(thm ZdiRead$/,/^(/s/stride range layout lt eq/stride range layout eq lt/' ZdiRead
+mutate bodycheck-path-read-status '/^(thm ZdiRead$/,/^(/s/lt eq fields yes P/lt eq yes fields P/' ZdiRead
+mutate bodycheck-path-read-row '/^(thm ZdiRead$/,/^(/s/cached k keys states live gate hit/cached j keys states live gate hit/' ZdiRead
+mutate bodycheck-path-read-gate '/^(thm ZdiRead$/,/^(/s/cached k keys states live gate hit/cached k keys states live hit gate/' ZdiRead
+change_conclusion ZdiRead '/^(check ZdiRead$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk3)/'
+change_conclusion ZdiRead '/^(check ZdiRead$/,/^(/s/(at N BiZ)/(at N Pk1)/'
+change_conclusion ZdiRead '/^(check ZdiRead$/,/^(/s/(ZcrRep raw flag word at N F p)/(ZcrRep raw flag word at N F t)/'
+change_conclusion ZdiRead '/^(check ZdiRead$/,/^(/s/(ZdhGuard word idx at N F x y)/(ZdhGuard word idx at N F y x)/'
+change_conclusion ZdiRead '/^(check ZdiRead$/,/^(/s/(MsReturn p t)/(MsReturn t p)/'
+change_conclusion ZdiRead '/^(check ZdiRead$/,/^(/s/raw flag p t x y/raw flag t p x y/'
+change_conclusion ZdiRead '/^(check ZdiRead$/,/^(/s/raw flag p t x y/raw flag p t y x/'
+change_conclusion ZdiRead '/^(check ZdiRead$/,/^(/s/raw flag p t x y/raw flag p p x y/'
+mutate bodycheck-path-infer-address '/^(thm ZdiInfer$/,/^(/s/give at N n ptr/give at N N ptr/' ZdiInfer
+mutate bodycheck-path-infer-bound '/^(thm ZdiInfer$/,/^(/s/give at N n ptr/give at n n ptr/' ZdiInfer
+mutate bodycheck-path-infer-image '/^(thm ZdiInfer$/,/^(/s/give at N n ptr heap/give at N n ptr F/' ZdiInfer
+mutate bodycheck-path-infer-heap '/^(thm ZdiInfer$/,/^(/s/FbAt base H/FbAt ptr H/' ZdiInfer
+mutate bodycheck-path-infer-representation '/^(thm ZdiInfer$/,/^(/s/a L G s/a L F s/' ZdiInfer
+mutate bodycheck-path-infer-stride '/^(thm ZdiInfer$/,/^(/s/JfStride a Pk11/JfStride a Pk10/' ZdiInfer
+mutate bodycheck-path-infer-range '/^(thm ZdiInfer$/,/^(/s/a L BiZ/a i BiZ/' ZdiInfer
+mutate bodycheck-path-infer-subject '/^(thm ZdiInfer$/,/^(/s/FvAddr word a i) j/FvAddr word a i) w/' ZdiInfer
+mutate bodycheck-path-infer-syntax '/^(thm ZdiInfer$/,/^(/s/rep syntax$/rep cached/' ZdiInfer
+mutate bodycheck-path-infer-slot '/^(thm ZdiInfer$/,/^(/s/ZcwCache idx G j w/ZcwCache idx G j j/' ZdiInfer
+mutate bodycheck-path-infer-result '/^(thm ZdiInfer$/,/^(/s/ZcwCache idx F j w) (MsReturn/ZcwCache idx F w j) (MsReturn/' ZdiInfer
+mutate bodycheck-path-infer-branch '/^(thm ZdiInfer$/,/^(/s/hit cached/miss cached/' ZdiInfer
+mutate bodycheck-path-infer-evidence '/^(thm ZdiInfer$/,/^(/s/hit cached/hit syntax/' ZdiInfer
+mutate bodycheck-path-infer-return '/^(thm ZdiInfer$/,/^(/s/entry (p s) entry/entry (p s) cached/' ZdiInfer
+change_conclusion ZdiInfer '/^(check ZdiInfer$/,/^(/s/flag s s j w/flag s s w j/'
+change_conclusion ZdiInfer '/^(check ZdiInfer$/,/^(/s/flag s s j w/flag s s j j/'
+change_conclusion ZdiInfer '/^(check ZdiInfer$/,/^(/s/flag s s j w/flag s s w w/'
+change_conclusion ZdiInfer '/^(check ZdiInfer$/,/^(/s/FvAddr word at n) j/FvAddr word at n) w/'
+change_conclusion ZdiInfer '/^(check ZdiInfer$/,/^(/s/McRow s j/McRow s w/'
+change_conclusion ZdiInfer '/^(check ZdiInfer$/,/^(/s/ZcwCache idx F j w/ZcwCache idx F w j/'
+change_conclusion ZdiInfer '/^(check ZdiInfer$/,/^(/s/BiLt n N/BiLt N n/'
+change_conclusion ZdiInfer '/^(check ZdiInfer$/,/^(/s/at N F s/at N heap s/'
+mutate bodycheck-path-expected-origin '/^(thm ZdiExpected$/,/^(/s/m o McZero Rw0/m s McZero Rw0/' ZdiExpected
+mutate bodycheck-path-expected-type '/^(thm ZdiExpected$/,/^(/s/s u a b split back infer/s u b a split back infer/' ZdiExpected
+mutate bodycheck-path-expected-inferred '/^(thm ZdiExpected$/,/^(/s/u a b) done/u a z) done/' ZdiExpected
+mutate bodycheck-path-expected-prefix '/^(thm ZdiExpected$/,/^(/s/join o s u before su/join o s u su before/' ZdiExpected
+mutate bodycheck-path-expected-input '/^(thm ZdiExpected$/,/^(/s/ZczInduct inj sep D g read word idx raw flag u v b z/ZczInduct inj sep D g read word idx raw flag u v a z/' ZdiExpected
+mutate bodycheck-path-expected-guards '/^(thm ZdiExpected$/,/^(/s/split back tag separate codes tree/split back tag codes separate tree/' ZdiExpected
+mutate bodycheck-path-expected-subcall '/^(thm ZdiExpected$/,/^(/s/initial empty ou proved/initial empty before proved/' ZdiExpected
+mutate bodycheck-path-expected-head '/^(thm ZdiExpected$/,/^(/s/MmHead D g read b u z v/MmHead D g read b u a v/' ZdiExpected
+mutate bodycheck-path-expected-interval '/^(thm ZdiExpected$/,/^(/s/join s u w su/join s u w uv/' ZdiExpected
+mutate bodycheck-path-expected-tail '/^(thm ZdiExpected$/,/^(/s/join u v w uv end/join u v w end uv/' ZdiExpected
+mutate bodycheck-path-expected-before '/^(thm ZdiExpected$/,/^(/s/env before sw/env ou sw/' ZdiExpected
+mutate bodycheck-path-expected-endpoint '/^(thm ZdiExpected$/,/^(/s/o s w env before sw/o s v env before sw/' ZdiExpected
+mutate bodycheck-path-expected-prefixread '/^(thm ZdiExpected$/,/^(/s/McKeep s w/McKeep w s/' ZdiExpected
+mutate bodycheck-path-expected-handle '/^(thm ZdiExpected$/,/^(/s/a live)/b live)/' ZdiExpected
+change_conclusion ZdiExpected '/^(check ZdiExpected$/,/^(/s/(ZddEnv read word idx raw flag o)//'
+change_conclusion ZdiExpected '/^(check ZdiExpected$/,/^(/s/(ZctSpan D g read word idx raw flag o s)//'
+change_conclusion ZdiExpected '/^(check ZdiExpected$/,/^(/s/s u a b)/s u b a)/'
+change_conclusion ZdiExpected '/^(check ZdiExpected$/,/^(/s/(ZcwInfer D g read word idx raw flag s u a b)//'
+change_conclusion ZdiExpected '/^(check ZdiExpected$/,/^(/s/(ZczTree D g read word idx raw flag u v b z)//'
+change_conclusion ZdiExpected '/^(check ZdiExpected$/,/^(/s/u v b z)/u v a z)/'
+change_conclusion ZdiExpected '/^(check ZdiExpected$/,/^(/s/(ZctSpan D g read word idx raw flag v w)//'
+change_conclusion ZdiExpected '/^(check ZdiExpected$/,/^(/s/(McLive w a)/(McLive w b)/'
+change_conclusion ZdiExpected '/^(check ZdiExpected$/,/^(/s/(McLive w a)/(McLive v a)/'
+mutate bodycheck-model-equal-identity '/^(def ZdiCompare /,/^(/s/(McWordEq x y)/(McWordEq x x)/' ZdiEqual
+mutate bodycheck-model-equal-direct '/^(def ZdiCompare /,/^(/s/(McWordEq x y) (MsReturn p t)/(McWordEq x y) (MsReturn p p)/' ZdiEqual
+mutate bodycheck-model-equal-stride '/^(def ZdiCompare /,/^(/s/(JfStride at Pk11)/(JfStride at Pk3)/' ZdiEqual
+mutate bodycheck-model-equal-range '/^(def ZdiCompare /,/^(/s/(at N BiZ)/(at N Pk1)/' ZdiEqual
+mutate bodycheck-model-equal-image '/^(def ZdiCompare /,/^(/s/at N F p)/at N F t)/' ZdiEqual
+mutate bodycheck-model-equal-guard '/^(def ZdiCompare /,/^(/s/at N F x y)/at N F y x)/' ZdiEqual
+mutate bodycheck-model-equal-cached '/^(def ZdiCompare /,/^(/s/F x y) (MsReturn p t)/F x y) (MsReturn t p)/' ZdiEqual
+mutate bodycheck-model-equal-allocation '/^(def ZdiCompare /,/^(/s/ZcpAlloc word m flag read p r/ZcpAlloc word m flag read r p/' ZdiEqual
+mutate bodycheck-model-equal-pending '/^(def ZdiCompare /,/^(/s/(Not (McWordEq (m r j Rw6) (word Pk3)))/(McWordEq (m r j Rw6) (word Pk3))/' ZdiEqual
+mutate bodycheck-model-equal-empty '/^(def ZdiCompare /,/^(/s/(McWordEq (m r j Rw6) McZero)/(McWordEq (m r j Rw7) McZero)/' ZdiEqual
+mutate bodycheck-model-equal-begin '/^(def ZdiCompare /,/^(/s/r u j x y (word Pk3)/r u j x y (word Pk1)/' ZdiEqual
+mutate bodycheck-model-equal-decode '/^(def ZdiCompare /,/^(/s/(McDecode read u)/(McDecode read r)/' ZdiEqual
+mutate bodycheck-model-equal-span '/^(def ZdiCompare /,/^(/s/raw flag u s)/raw flag r s)/' ZdiEqual
+mutate bodycheck-model-equal-recursive '/^(def ZdiCompare /,/^(/s/ZcsFresh D g read s x y/ZcsFresh D g read s y x/' ZdiEqual
+mutate bodycheck-model-equal-arguments '/^(def ZdiCompare /,/^(/s/s t j x y (word Pk1)/s t j y x (word Pk1)/' ZdiEqual
+mutate bodycheck-model-equal-write '/^(def ZdiCompare /,/^(/s/s t j x y (word Pk1)/s t x x y (word Pk1)/' ZdiEqual
+mutate bodycheck-model-equal-result '/^(def ZdiCompare /,/^(/s/s t j x y (word Pk1)/s t j x y (word Pk3)/' ZdiEqual
+mutate bodycheck-model-equal-after '/^(def ZdiCompare /,/^(/s/(McDecode read t)/(McDecode read s)/' ZdiEqual
+mutate bodycheck-path-equal-source '/^(thm ZdiEqual$/,/^(/s/observed (ZdiCompare D g read word idx raw flag p t x y)/observed (ZdiCompare D g read word idx raw flag p t y x)/' ZdiEqual
+mutate bodycheck-path-equal-direct '/^(thm ZdiEqual$/,/^(/s/direct (-> (McWordEq x y)/direct (-> (McWordEq y x)/' ZdiEqual
+mutate bodycheck-path-equal-view '/^(thm ZdiEqual$/,/^(/s/(RwView m (RwArchive ZcnAKey) p)/(RwView m (RwArchive ZcnAKey) t)/' ZdiEqual
+mutate bodycheck-path-equal-memos '/^(thm ZdiEqual$/,/^(/s/(RwMemos m Rw6 Rw7 flag p)/(RwMemos m Rw7 Rw6 flag p)/' ZdiEqual
+mutate bodycheck-path-equal-live '/^(thm ZdiEqual$/,/^(/s/(McLive p j)/(McLive p x)/' ZdiEqual
+mutate bodycheck-path-equal-key '/^(thm ZdiEqual$/,/^(/s/ZcpGate word (m p j) x y/ZcpGate word (m p j) y x/' ZdiEqual
+mutate bodycheck-path-equal-status '/^(thm ZdiEqual$/,/^(/s/ZcpReturn word (m p j)/ZcpReturn word (m t j)/' ZdiEqual
+mutate bodycheck-path-equal-join '/^(thm ZdiEqual$/,/^(/s/(Or (MsReturn p r)/(And (MsReturn p r)/' ZdiEqual
+mutate bodycheck-path-equal-busy '/^(thm ZdiEqual$/,/^(/s/(m r j Rw6) (word Pk3)/(m r j Rw6) (word Pk1)/' ZdiEqual
+mutate bodycheck-path-equal-entry '/^(thm ZdiEqual$/,/^(/s/raw flag r u j x y/raw flag r u j y x/' ZdiEqual
+mutate bodycheck-path-equal-work '/^(thm ZdiEqual$/,/^(/s/ZcsFresh D g read s x y/ZcsFresh D g read u x y/' ZdiEqual
+mutate bodycheck-path-equal-span '/^(thm ZdiEqual$/,/^(/s/raw flag u s)/raw flag s u)/' ZdiEqual
+mutate bodycheck-path-equal-store '/^(thm ZdiEqual$/,/^(/s/raw flag s t j x y/raw flag s t j x x/' ZdiEqual
+mutate bodycheck-path-equal-rep '/^(thm ZdiEqual$/,/^(/s/rep (ZcrRep raw flag word at N F p)/rep (ZcrRep raw flag word at N F t)/' ZdiEqual
+mutate bodycheck-path-equal-guard '/^(thm ZdiEqual$/,/^(/s/guard (ZdhGuard word idx at N F x y)/guard (ZdhGuard word idx at N F x x)/' ZdiEqual
+mutate bodycheck-path-equal-return '/^(thm ZdiEqual$/,/^(/s/same (MsReturn p t)/same (MsReturn p p)/' ZdiEqual
+mutate bodycheck-path-equal-input '/^(thm ZdiEqual$/,/^(/s/raw flag p t x y at N F/raw flag p t y x at N F/' ZdiEqual
+mutate bodycheck-path-equal-heap '/^(thm ZdiEqual$/,/^(/s/raw flag p t x y at N F/raw flag p p x y at N F/' ZdiEqual
+mutate bodycheck-path-equal-evidence '/^(thm ZdiEqual$/,/^(/s/stride range rep guard same/stride range guard rep same/' ZdiEqual
+mutate bodycheck-path-equal-arms '/^(thm ZdiEqual$/,/^(/s/same P direct cached fresh/same P direct fresh cached/' ZdiEqual
+change_conclusion ZdiEqual '/^(check ZdiEqual$/,/^(/s/(ZdiCompare D g read word idx raw flag p t x y)/(ZdiCompare D g read word idx raw flag t p x y)/'
+change_conclusion ZdiEqual '/^(check ZdiEqual$/,/^(/s/(ZdiCompare D g read word idx raw flag p t x y)/(ZdiCompare D g read word idx raw flag p p x y)/'
+change_conclusion ZdiEqual '/^(check ZdiEqual$/,/^(/s/(ZdiCompare D g read word idx raw flag p t x y)/(ZdiCompare D g read word idx raw flag p t y x)/'
+change_conclusion ZdiEqual '/^(check ZdiEqual$/,/^(/s/(ZdiCompare D g read word idx raw flag p t x y)/(ZdiCompare D g read word idx raw flag p t x x)/'
+change_conclusion ZdiEqual '/^(check ZdiEqual$/,/^(/s/(ZctRun D g read word idx raw flag p t x y)/(ZctRun D g read word idx raw flag t p x y)/'
+change_conclusion ZdiEqual '/^(check ZdiEqual$/,/^(/s/(ZctRun D g read word idx raw flag p t x y)/(ZctRun D g read word idx raw flag p p x y)/'
+change_conclusion ZdiEqual '/^(check ZdiEqual$/,/^(/s/(ZctRun D g read word idx raw flag p t x y)/(ZctRun D g read word idx raw flag p t y x)/'
+change_conclusion ZdiEqual '/^(check ZdiEqual$/,/^(/s/(ZctRun D g read word idx raw flag p t x y)/(ZctRun D g read word idx raw flag p t x x)/'
+mutate bodycheck-path-call-live '/^(thm ZdiCallOk$/,/^(/s/live (McLive s a)/live (McLive s x)/' ZdiCallOk
+mutate bodycheck-path-call-input '/^(thm ZdiCallOk$/,/^(/s/infer (ZcwInfer D g read word idx raw flag s p x y)/infer (ZcwInfer D g read word idx raw flag s p a y)/' ZdiCallOk
+mutate bodycheck-path-call-prefix '/^(thm ZdiCallOk$/,/^(/s/give p y live/give s y live/' ZdiCallOk
+mutate bodycheck-path-call-exit '/^(thm ZdiCallOk$/,/^(/s/give p y live/give t y live/' ZdiCallOk
+mutate bodycheck-path-call-result '/^(thm ZdiCallOk$/,/^(/s/give p y live/give p a live/' ZdiCallOk
+mutate bodycheck-path-call-synthesis '/^(thm ZdiCallOk$/,/^(/s/live infer (ZdiEqual/live equal (ZdiEqual/' ZdiCallOk
+mutate bodycheck-path-call-declared '/^(thm ZdiCallOk$/,/^(/s/p t y a equal/p t y x equal/' ZdiCallOk
+mutate bodycheck-path-call-operands '/^(thm ZdiCallOk$/,/^(/s/p t y a equal/p t a y equal/' ZdiCallOk
+mutate bodycheck-path-call-inferred '/^(thm ZdiCallOk$/,/^(/s/p t y a equal/p t x a equal/' ZdiCallOk
+mutate bodycheck-path-call-before '/^(thm ZdiCallOk$/,/^(/s/p t y a equal/s t y a equal/' ZdiCallOk
+mutate bodycheck-path-call-after '/^(thm ZdiCallOk$/,/^(/s/p t y a equal/p p y a equal/' ZdiCallOk
+mutate bodycheck-path-call-compare '/^(thm ZdiCallOk$/,/^(/s/p t y a equal/p t y a infer/' ZdiCallOk
+change_conclusion ZdiCallOk '/^(check ZdiCallOk$/,/^(/s/McLive s a/McLive t a/'
+change_conclusion ZdiCallOk '/^(check ZdiCallOk$/,/^(/s/McLive s a/McLive s x/'
+change_conclusion ZdiCallOk '/^(check ZdiCallOk$/,/^(/s/ZdiCall D g read word idx raw flag s t x a/ZdiCall D g read word idx raw flag s t a x/'
+change_conclusion ZdiCallOk '/^(check ZdiCallOk$/,/^(/s/ZcwCall D g read word idx raw flag s t x a/ZcwCall D g read word idx raw flag t s x a/'
+change_conclusion ZdiCallOk '/^(check ZdiCallOk$/,/^(/s/ZcwCall D g read word idx raw flag s t x a/ZcwCall D g read word idx raw flag s s x a/'
+change_conclusion ZdiCallOk '/^(check ZdiCallOk$/,/^(/s/ZcwCall D g read word idx raw flag s t x a/ZcwCall D g read word idx raw flag s t a x/'
+mutate bodycheck-model-call-input '/^(def ZdiCall /,/^(/s/s p x y/s p a y/' ZdiCallOk
+mutate bodycheck-model-call-output '/^(def ZdiCall /,/^(/s/s p x y/s p x a/' ZdiCallOk
+mutate bodycheck-model-call-start '/^(def ZdiCall /,/^(/s/s p x y/p p x y/' ZdiCallOk
+mutate bodycheck-model-call-prefix '/^(def ZdiCall /,/^(/s/s p x y/s t x y/' ZdiCallOk
+mutate bodycheck-model-call-bridge '/^(def ZdiCall /,/^(/s/p t y a/s t y a/' ZdiCallOk
+mutate bodycheck-model-call-exit '/^(def ZdiCall /,/^(/s/p t y a/p p y a/' ZdiCallOk
+mutate bodycheck-model-call-actual '/^(def ZdiCall /,/^(/s/p t y a/p t x a/' ZdiCallOk
+mutate bodycheck-model-call-expected '/^(def ZdiCall /,/^(/s/p t y a/p t y y/' ZdiCallOk
+mutate bodycheck-model-call-order '/^(def ZdiCall /,/^(/s/p t y a/p t a y/' ZdiCallOk
+mutate bodycheck-path-image-actual '/^(thm ZdiImage$/,/^(/s/give s w/give s d/' ZdiImage
+mutate bodycheck-path-image-input '/^(thm ZdiImage$/,/^(/s/flag s x w at N/flag s d w at N/' ZdiImage
+mutate bodycheck-path-image-inferred '/^(thm ZdiImage$/,/^(/s/flag s x w at N/flag s x d at N/' ZdiImage
+mutate bodycheck-path-image-row '/^(thm ZdiImage$/,/^(/s/at N n ptr heap stride/at N N ptr heap stride/' ZdiImage
+mutate bodycheck-path-image-heap '/^(thm ZdiImage$/,/^(/s/at N n ptr heap stride/at N n ptr F stride/' ZdiImage
+mutate bodycheck-path-image-syntax '/^(thm ZdiImage$/,/^(/s/lt eq rep syntax cache/lt eq rep cache syntax/' ZdiImage
+mutate bodycheck-path-image-slot '/^(thm ZdiImage$/,/^(/s/lt eq rep syntax cache/lt eq rep syntax guard/' ZdiImage
+mutate bodycheck-path-image-left '/^(thm ZdiImage$/,/^(/s/F2 w d/F2 x d/' ZdiImage
+mutate bodycheck-path-image-right '/^(thm ZdiImage$/,/^(/s/F2 w d/F2 w x/' ZdiImage
+mutate bodycheck-path-image-shared '/^(thm ZdiImage$/,/^(/s/cached at N F stride/cached at N heap stride/' ZdiImage
+mutate bodycheck-path-image-length '/^(thm ZdiImage$/,/^(/s/cached at N F stride/cached at n F stride/' ZdiImage
+mutate bodycheck-path-image-branch '/^(thm ZdiImage$/,/^(/s/cached at N F stride/direct at N F stride/' ZdiImage
+mutate bodycheck-path-image-guard '/^(thm ZdiImage$/,/^(/s/range rep guard (fn/range rep cache (fn/' ZdiImage
+mutate bodycheck-path-image-representation '/^(thm ZdiImage$/,/^(/s/range rep guard (fn/range guard rep (fn/' ZdiImage
+mutate bodycheck-path-image-identity '/^(thm ZdiImage$/,/^(/s/start (I s) start/start (I s) rep/' ZdiImage
+change_conclusion ZdiImage '/^(check ZdiImage$/,/^(/s/ZdhImage word idx raw flag s x d/ZdhImage word idx raw flag s x x/'
+change_conclusion ZdiImage '/^(check ZdiImage$/,/^(/s/ZdhImage word idx raw flag s x d/ZdhImage word idx raw flag s d x/'
+change_conclusion ZdiImage '/^(check ZdiImage$/,/^(/s/s s x d/s s x x/'
+change_conclusion ZdiImage '/^(check ZdiImage$/,/^(/s/s s x d/s s d d/'
+change_conclusion ZdiImage '/^(check ZdiImage$/,/^(/s/s s x d/s s d x/'
+mutate bodycheck-path-action-evidence '/^(thm ZdiActionOk$/,/^(/s/take inj sep split back tag separate/take inj sep split back separate tag/' ZdiActionOk
+mutate bodycheck-path-action-initialization '/^(thm ZdiActionOk$/,/^(/s/codes initial empty/codes empty initial/' ZdiActionOk
+mutate bodycheck-path-action-expected '/^(thm ZdiActionOk$/,/^(/s/flag o s u v w a b z/flag o s u v w x b z/' ZdiActionOk
+mutate bodycheck-path-action-live '/^(thm ZdiActionOk$/,/^(/s/flag o s u v w a b z/flag o s u v t a b z/' ZdiActionOk
+mutate bodycheck-path-action-prefix '/^(thm ZdiActionOk$/,/^(/s/evidence before infer tree end/evidence end infer tree before/' ZdiActionOk
+mutate bodycheck-path-action-calls '/^(thm ZdiActionOk$/,/^(/s/before infer tree end/before tree infer end/' ZdiActionOk
+mutate bodycheck-path-action-input '/^(thm ZdiActionOk$/,/^(/s/give read o a x/give read o x a/' ZdiActionOk
+mutate bodycheck-path-action-head '/^(thm ZdiActionOk$/,/^(/s/s b u z v e env w t initial/s z u b v e env w t initial/' ZdiActionOk
+mutate bodycheck-path-action-endpoints '/^(thm ZdiActionOk$/,/^(/s/v e env w t initial empty/v e env t w initial empty/' ZdiActionOk
+mutate bodycheck-path-action-sort '/^(thm ZdiActionOk$/,/^(/s/infer tree sort zero end ann/infer tree ann zero end sort/' ZdiActionOk
+mutate bodycheck-path-action-seal '/^(thm ZdiActionOk$/,/^(/s/infer tree sort zero end ann/infer tree sort ann end zero/' ZdiActionOk
+mutate bodycheck-path-action-body '/^(thm ZdiActionOk$/,/^(/s/fn has (MaBody k)/fn has (MaSeal k)/' ZdiActionOk
+mutate bodycheck-path-action-agreement '/^(thm ZdiActionOk$/,/^(/s/let agrees (McSame (read w x) value)/let agrees (McSame (read w a) value)/' ZdiActionOk
+mutate bodycheck-path-action-declaration '/^(thm ZdiActionOk$/,/^(/s/pair agrees result same/pair agrees result ann/' ZdiActionOk
+mutate bodycheck-path-action-arguments '/^(thm ZdiActionOk$/,/^(/s/flag w t x a live call/flag w t a x live call/' ZdiActionOk
+mutate bodycheck-path-action-result '/^(thm ZdiActionOk$/,/^(/s/flag w t x a live call/flag w v x a live call/' ZdiActionOk
+mutate bodycheck-path-action-pointer '/^(thm ZdiActionOk$/,/^(/s/flag w t x a live call/flag w t x a ann call/' ZdiActionOk
+change_conclusion ZdiActionOk '/^(check ZdiActionOk$/,/^(/s/BiInj BiSep/BiInj/'
+change_conclusion ZdiActionOk '/^(check ZdiActionOk$/,/^(/s/DzSplit/BiSep/'
+change_conclusion ZdiActionOk '/^(check ZdiActionOk$/,/^(/s/(McWordEq (word Pk16) ZcnEquivTag)//'
+change_conclusion ZdiActionOk '/^(check ZdiActionOk$/,/^(/s/(ZcnAKey (word Pk16) a b McZero)/(ZcnAKey (word Pk16) a b b)/'
+change_conclusion ZdiActionOk '/^(check ZdiActionOk$/,/^(/s/(ZcoCodes word flag)//'
+change_conclusion ZdiActionOk '/^(check ZdiActionOk$/,/^(/s/(ZdiAction word idx raw flag k value ty T)/(ZdiAction word idx raw flag k ty value T)/'
+change_conclusion ZdiActionOk '/^(check ZdiActionOk$/,/^(/s/(ZczAction word idx raw flag k value ty T)/(ZczAction word idx raw flag k ty value T)/'
+change_conclusion ZdiActionOk '/^(check ZdiActionOk$/,/^(/s/(ZczAction word idx raw flag k value ty T)/(ZczAction word idx raw flag Pk1 value ty T)/'
+mutate bodycheck-model-action-init '/^(def ZdiAction /,/^(/s/(McInit read o)/(McInit read s)/' ZdiActionOk
+mutate bodycheck-model-action-sentinel '/^(def ZdiAction /,/^(/s/m o McZero Rw0/m o McZero Rw6/' ZdiActionOk
+mutate bodycheck-model-action-prefix '/^(def ZdiAction /,/^(/s/flag o s)/flag o w)/' ZdiActionOk
+mutate bodycheck-model-action-annotation '/^(def ZdiAction /,/^(/s/flag s u a b/flag s u x b/' ZdiActionOk
+mutate bodycheck-model-action-synthesis '/^(def ZdiAction /,/^(/s/flag s u a b/flag s u a z/' ZdiActionOk
+mutate bodycheck-model-action-head '/^(def ZdiAction /,/^(/s/flag u v b z/flag u v a z/' ZdiActionOk
+mutate bodycheck-model-action-sort '/^(def ZdiAction /,/^(/s/(read v z)/(read v b)/' ZdiActionOk
+mutate bodycheck-model-action-seal '/^(def ZdiAction /,/^(/s/(MaSeal k)/(MaBody k)/' ZdiActionOk
+mutate bodycheck-model-action-interval '/^(def ZdiAction /,/^(/s/flag v w)/flag v t)/' ZdiActionOk
+mutate bodycheck-model-action-declared '/^(def ZdiAction /,/^(/s/(read w a) ty/(read v a) ty/' ZdiActionOk
+mutate bodycheck-model-action-type '/^(def ZdiAction /,/^(/s/(read w a) ty/(read w a) value/' ZdiActionOk
+mutate bodycheck-model-action-body '/^(def ZdiAction /,/^(/s/(MaBody k)/(MaSeal k)/' ZdiActionOk
+mutate bodycheck-model-action-value '/^(def ZdiAction /,/^(/s/(read w x) value/(read w a) value/' ZdiActionOk
+mutate bodycheck-model-action-state '/^(def ZdiAction /,/^(/s/(read w x) value/(read t x) value/' ZdiActionOk
+mutate bodycheck-model-action-check '/^(def ZdiAction /,/^(/s/flag w t x a/flag w t a x/' ZdiActionOk
+mutate bodycheck-model-action-expected '/^(def ZdiAction /,/^(/s/flag w t x a/flag w t x b/' ZdiActionOk
+mutate bodycheck-model-action-start '/^(def ZdiAction /,/^(/s/flag w t x a/flag v t x a/' ZdiActionOk
+mutate bodycheck-model-action-finish '/^(def ZdiAction /,/^(/s/flag w t x a/flag w w x a/' ZdiActionOk
+mutate bodycheck-model-walk-init '/^(def ZdiWalk /,/^(/s/MaRun init boundary/MaRun boundary boundary/' ZdiWalkOk
+mutate bodycheck-model-walk-boundary '/^(def ZdiWalk /,/^(/s/MaRun init boundary/MaRun init init/' ZdiWalkOk
+mutate bodycheck-model-walk-ranges '/^(def ZdiWalk /,/^(/s/zero nine ordinary special/nine zero ordinary special/' ZdiWalkOk
+mutate bodycheck-model-walk-ordinary '/^(def ZdiWalk /,/^(/s/ordinary special blocks/special special blocks/' ZdiWalkOk
+mutate bodycheck-model-walk-special '/^(def ZdiWalk /,/^(/s/ordinary special blocks/ordinary ordinary blocks/' ZdiWalkOk
+mutate bodycheck-model-walk-count '/^(def ZdiWalk /,/^(/s/special blocks/special (BiS blocks)/' ZdiWalkOk
+mutate bodycheck-model-walk-tag '/^(def ZdiWalk /,/^(/s/(tag i)/(tag (BiS i))/' ZdiWalkOk
+mutate bodycheck-model-walk-value '/^(def ZdiWalk /,/^(/s/(value i)/(value BiZ)/' ZdiWalkOk
+mutate bodycheck-model-walk-type '/^(def ZdiWalk /,/^(/s/(ty i)/(ty (BiS i))/' ZdiWalkOk
+mutate bodycheck-model-walk-body '/^(def ZdiWalk /,/^(/s/(value i) (ty i)/(ty i) (value i)/' ZdiWalkOk
+mutate bodycheck-model-walk-action '/^(def ZdiWalk /,/^(/s/ZdiAction word idx/ZczAction word idx/' ZdiWalkOk
+mutate bodycheck-model-walk-update '/^(def ZdiWalk /,/^(/s/MaUpdate tag value ty/MaUpdate tag ty value/' ZdiWalkOk
+mutate bodycheck-model-walk-update-type '/^(def ZdiWalk /,/^(/s/MaUpdate tag value ty/MaUpdate tag value value/' ZdiWalkOk
+mutate bodycheck-model-walk-update-index '/^(def ZdiWalk /,/^(/s/MaUpdate tag value ty/MaUpdate (fn k BiI (tag (BiS k))) value ty/' ZdiWalkOk
+mutate bodycheck-path-walk-source '/^(thm ZdiWalkOk$/,/^(/s/MaWalk call update base n T/MaWalk call update base blocks T/' ZdiWalkOk
+mutate bodycheck-path-walk-base '/^(thm ZdiWalkOk$/,/^(/s/MaWalk previous update base n T/MaWalk previous update T n T/' ZdiWalkOk
+mutate bodycheck-path-walk-final '/^(thm ZdiWalkOk$/,/^(/s/MaWalk previous update base n T/MaWalk previous update base n base/' ZdiWalkOk
+mutate bodycheck-path-walk-start '/^(thm ZdiWalkOk$/,/^(/s/start (P (BiS BiZ) base)/start (P BiZ base)/' ZdiWalkOk
+mutate bodycheck-path-walk-bound '/^(thm ZdiWalkOk$/,/^(/s/(MaBlock zero nine ordinary special) blocks/(MaBlock zero nine ordinary special) n/' ZdiWalkOk
+mutate bodycheck-path-walk-ranges '/^(thm ZdiWalkOk$/,/^(/s/MaBlock zero nine ordinary special/MaBlock zero nine special ordinary/' ZdiWalkOk
+mutate bodycheck-path-walk-init '/^(thm ZdiWalkOk$/,/^(/s/fn ready init rest/fn ready boundary rest/' ZdiWalkOk
+mutate bodycheck-path-walk-boundary '/^(thm ZdiWalkOk$/,/^(/s/pair boundary (And guards target) valid/pair boundary (And guards target) ready/' ZdiWalkOk
+mutate bodycheck-path-walk-checks '/^(thm ZdiWalkOk$/,/^(/s/pair guards target checked/pair guards target valid/' ZdiWalkOk
+mutate bodycheck-path-walk-next '/^(thm ZdiWalkOk$/,/^(/s/next (update i A B)/next (update (BiS i) A B)/' ZdiWalkOk
+mutate bodycheck-path-walk-table '/^(thm ZdiWalkOk$/,/^(/s/action (call i A)/action (call i B)/' ZdiWalkOk
+mutate bodycheck-path-walk-update '/^(thm ZdiWalkOk$/,/^(/s/let update (MaUpdate tag value ty)/let update (MaUpdate tag ty value)/' ZdiWalkOk
+mutate bodycheck-path-walk-step '/^(thm ZdiWalkOk$/,/^(/s/step i A B before/step (BiS i) A B before/' ZdiWalkOk
+mutate bodycheck-path-walk-before '/^(thm ZdiWalkOk$/,/^(/s/before (P i A)/before (P i B)/' ZdiWalkOk
+mutate bodycheck-path-walk-after '/^(thm ZdiWalkOk$/,/^(/s/(P (BiS i) B)/(P (BiS i) A)/' ZdiWalkOk
+mutate bodycheck-path-walk-previous '/^(thm ZdiWalkOk$/,/^(/s/(previous i A)/(previous i B)/' ZdiWalkOk
+mutate bodycheck-path-walk-tag '/^(thm ZdiWalkOk$/,/^(/s/(tag i) (value i) (ty i) A/(tag (BiS i)) (value i) (ty i) A/' ZdiWalkOk
+mutate bodycheck-path-walk-body '/^(thm ZdiWalkOk$/,/^(/s/(tag i) (value i) (ty i) A/(tag i) (ty i) (value i) A/' ZdiWalkOk
+mutate bodycheck-path-walk-action '/^(thm ZdiWalkOk$/,/^(/s/(tag i) (value i) (ty i) A/(tag i) (value i) (ty i) B/' ZdiWalkOk
+mutate bodycheck-path-walk-evidence '/^(thm ZdiWalkOk$/,/^(/s/tagLaw separate codes action/tagLaw separate codes next/' ZdiWalkOk
+change_conclusion ZdiWalkOk '/^(check ZdiWalkOk$/,/^(/s/MaRun init boundary/MaRun boundary init/'
+change_conclusion ZdiWalkOk '/^(check ZdiWalkOk$/,/^(/s/MaRun init boundary zero nine ordinary special blocks/MaRun init boundary zero nine ordinary special n/'
+change_conclusion ZdiWalkOk '/^(check ZdiWalkOk$/,/^(/s/(tag i)/(tag BiZ)/'
+change_conclusion ZdiWalkOk '/^(check ZdiWalkOk$/,/^(/s/(value i) (ty i)/(ty i) (value i)/'
+change_conclusion ZdiWalkOk '/^(check ZdiWalkOk$/,/^(/s/(MaUpdate tag value ty)/(MaUpdate tag ty value)/'
+change_conclusion ZdiWalkOk '/^(check ZdiWalkOk$/,/^(/s/(MaUpdate tag value ty) base n T/(MaUpdate tag value ty) base (BiS n) T/'
+change_conclusion ZdiWalkOk '/^(check ZdiWalkOk$/,/^(/s/raw flag init boundary zero nine ordinary special blocks/raw flag init boundary nine zero ordinary special blocks/'
+change_conclusion ZdiWalkOk '/^(check ZdiWalkOk$/,/^(/s/blocks tag value ty base n T/blocks tag value ty base blocks T/'
+change_conclusion ZdiWalkOk '/^(check ZdiWalkOk$/,/^(/s/blocks tag value ty base n T/blocks tag value ty T n base/'
+change_conclusion ZdiWalkOk '/^(check ZdiWalkOk$/,/^(/s/blocks tag value ty base n T/blocks tag ty value base n T/'
+mutate bodycheck-path-standalone-base '/^(thm ZdiStandalone$/,/^(/s/(MaBase h prim rows blocks)/(MaBase h T rows blocks)/' ZdiStandalone
+mutate bodycheck-path-standalone-init '/^(thm ZdiStandalone$/,/^(/s/primitive (-> init boundary/primitive (-> init init/' ZdiStandalone
+mutate bodycheck-path-standalone-ordinary '/^(thm ZdiStandalone$/,/^(/s/rows blocks zero ordinary/rows blocks nine ordinary/' ZdiStandalone
+mutate bodycheck-path-standalone-special '/^(thm ZdiStandalone$/,/^(/s/rows blocks nine special/rows blocks nine ordinary/' ZdiStandalone
+mutate bodycheck-path-standalone-tag '/^(thm ZdiStandalone$/,/^(/s/tagLaw (McWordEq (word Pk16)/tagLaw (McWordEq (word Pk11)/' ZdiStandalone
+mutate bodycheck-path-standalone-key '/^(thm ZdiStandalone$/,/^(/s/(ZcnAKey (word Pk16) a b McZero)/(ZcnAKey (word Pk16) b a McZero)/' ZdiStandalone
+mutate bodycheck-path-standalone-walk '/^(thm ZdiStandalone$/,/^(/s/(ZdiWalkOk inj sep word idx raw flag init boundary/(ZdiWalkOk inj sep word idx raw flag boundary init/' ZdiStandalone
+mutate bodycheck-path-standalone-block '/^(thm ZdiStandalone$/,/^(/s/boundary zero nine ordinary special blocks tag value ty n T/boundary nine zero ordinary special blocks tag value ty n T/' ZdiStandalone
+mutate bodycheck-path-standalone-value '/^(thm ZdiStandalone$/,/^(/s/blocks tag value ty base n T split/blocks tag ty value base n T split/' ZdiStandalone
+mutate bodycheck-path-standalone-result '/^(thm ZdiStandalone$/,/^(/s/blocks tag value ty base n T split/blocks tag value ty T n base split/' ZdiStandalone
+mutate bodycheck-path-standalone-check '/^(thm ZdiStandalone$/,/^(/s/tagLaw separate status ready/tagLaw separate status walk/' ZdiStandalone
+mutate bodycheck-path-standalone-decl '/^(thm ZdiStandalone$/,/^(/s/(KtDeclaration tag value ty base T)/(KtDeclaration tag ty value base T)/' ZdiStandalone
+mutate bodycheck-path-standalone-index '/^(thm ZdiStandalone$/,/^(/s/(KtDeclaration tag value ty base T) n/(KtDeclaration tag value ty base T) blocks/' ZdiStandalone
+mutate bodycheck-path-standalone-table '/^(thm ZdiStandalone$/,/^(/s/(MaResult h base T)/(MaResult h T base)/' ZdiStandalone
+change_conclusion ZdiStandalone '/^(check ZdiStandalone$/,/^(/s/(MaBase h prim rows blocks)/(MaBase h prim rows n)/'
+change_conclusion ZdiStandalone '/^(check ZdiStandalone$/,/^(/s/(-> init boundary (MrValid h prim))/(-> init init (MrValid h prim))/'
+change_conclusion ZdiStandalone '/^(check ZdiStandalone$/,/^(/s/rows blocks nine special/rows blocks nine ordinary/'
+change_conclusion ZdiStandalone '/^(check ZdiStandalone$/,/^(/s/(ZdiWalk word idx raw flag/(ZczWalk word idx raw flag/'
+change_conclusion ZdiStandalone '/^(check ZdiStandalone$/,/^(/s/tag value ty base n T/tag ty value base n T/'
+change_conclusion ZdiStandalone '/^(check ZdiStandalone$/,/^(/s/(KtDeclaration tag value ty base T)/(KtDeclaration tag ty value base T)/'
+change_conclusion ZdiStandalone '/^(check ZdiStandalone$/,/^(/s/(KtDeclaration tag value ty base T) n/(KtDeclaration tag value ty base T) blocks/'
+change_conclusion ZdiStandalone '/^(check ZdiStandalone$/,/^(/s/(MaResult h base T)/(MaResult h T base)/'
+mutate bodycheck-path-joint-tag '/^(thm ZdiJoint$/,/^(/s/(JgTag idx G)/(JgTag idx F)/' ZdiJoint
+mutate bodycheck-path-joint-values '/^(thm ZdiJoint$/,/^(/s/(JgValues (d Y) G)/(JgValues (d Y) F)/' ZdiJoint
+mutate bodycheck-path-joint-types '/^(thm ZdiJoint$/,/^(/s/(JgTypes (d Y) G)/(JgTypes (d Y) F)/' ZdiJoint
+mutate bodycheck-path-joint-operands '/^(thm ZdiJoint$/,/^(/s/blocks (JgTag idx G) (JgValues (d Y) G) (JgTypes (d Y) G)/blocks (JgTag idx G) (JgTypes (d Y) G) (JgValues (d Y) G)/' ZdiJoint
+mutate bodycheck-path-joint-prefix '/^(thm ZdiJoint$/,/^(/s/(MaBase h prim rows blocks) t T split/(MaBase h prim rows blocks) n T split/' ZdiJoint
+mutate bodycheck-path-joint-signature '/^(thm ZdiJoint$/,/^(/s/(MaBase h prim rows blocks) t T split/(MaBase h T rows blocks) t T split/' ZdiJoint
+mutate bodycheck-path-joint-walk '/^(thm ZdiJoint$/,/^(/s/split back tagLaw separate status accepted/split back tagLaw separate status walk/' ZdiJoint
+mutate bodycheck-path-joint-boundary '/^(thm ZdiJoint$/,/^(/s/ZdiWalkOk inj sep word idx raw flag init boundary/ZdiWalkOk inj sep word idx raw flag boundary init/' ZdiJoint
+mutate bodycheck-path-joint-families '/^(thm ZdiJoint$/,/^(/s/zero nine ordinary special/zero nine special ordinary/' ZdiJoint
+mutate bodycheck-path-joint-imports '/^(thm ZdiJoint$/,/^(/s/I i K j F n G t E T Q rank/I i K j G t F n E T Q rank/' ZdiJoint
+mutate bodycheck-path-joint-count '/^(thm ZdiJoint$/,/^(/s/I i K j F n G t E T Q rank/I i K j F n G n E T Q rank/' ZdiJoint
+mutate bodycheck-path-joint-start '/^(thm ZdiJoint$/,/^(/s/levels s len l r encode idx cap Y/levels s len r l encode idx cap Y/' ZdiJoint
+mutate bodycheck-path-joint-length '/^(thm ZdiJoint$/,/^(/s/run (GsRun s len l r encode/run (GsRun s len l len encode/' ZdiJoint
+mutate bodycheck-path-joint-ordered '/^(thm ZdiJoint$/,/^(/s/pi lam local app indices/lam pi local app indices/' ZdiJoint
+mutate bodycheck-path-joint-taglaw '/^(thm ZdiJoint$/,/^(/s/tagLaw (McWordEq (word Pk16)/tagLaw (McWordEq (word Pk11)/' ZdiJoint
+mutate bodycheck-path-joint-address '/^(thm ZdiJoint$/,/^(/s/dec layout run/dec layout dec/' ZdiJoint
+mutate bodycheck-path-joint-graph '/^(thm ZdiJoint$/,/^(/s/(MaBase h prim rows blocks) t (PzGlobalMap key word)/(MaBase h prim rows blocks) n (PzGlobalMap key word)/' ZdiJoint
+mutate bodycheck-path-joint-request '/^(thm ZdiJoint$/,/^(/s/PjLocated s (BiS r) len/PjLocated s r len/' ZdiJoint
+mutate bodycheck-path-joint-limit '/^(thm ZdiJoint$/,/^(/s/PjLocated s (BiS r) len/PjLocated s (BiS r) cap/' ZdiJoint
+mutate bodycheck-path-joint-grammar '/^(thm ZdiJoint$/,/^(/s/PeGrammar key word N sorts table arity levels/PeGrammar key word N levels table arity sorts/' ZdiJoint
+change_conclusion ZdiJoint '/^(check ZdiJoint$/,/^(/s/(GsRun s len l r encode/(GsRun s len r l encode/'
+change_conclusion ZdiJoint '/^(check ZdiJoint$/,/^(/s/I i K j F n G t N E Q/I i K j G t F n N E Q/'
+change_conclusion ZdiJoint '/^(check ZdiJoint$/,/^(/s/(ZdiWalk word idx raw flag/(ZczWalk word idx raw flag/'
+change_conclusion ZdiJoint '/^(check ZdiJoint$/,/^(/s/(JgTag idx G)/(JgTag idx F)/'
+change_conclusion ZdiJoint '/^(check ZdiJoint$/,/^(/s/(JgValues (d Y) G)/(JgValues (d Y) F)/'
+change_conclusion ZdiJoint '/^(check ZdiJoint$/,/^(/s/(JgTypes (d Y) G)/(JgTypes (d Y) F)/'
+change_conclusion ZdiJoint '/^(check ZdiJoint$/,/^(/s/(MaBase h prim rows blocks) t T/(MaBase h prim rows blocks) n T/'
+change_conclusion ZdiJoint '/^(check ZdiJoint$/,/^(/s/(MaBase h prim rows blocks) t (PzGlobalMap key word)/(MaBase h prim rows blocks) n (PzGlobalMap key word)/'
+change_conclusion ZdiJoint '/^(check ZdiJoint$/,/^(/s/(PjrClosed h (MaBase h prim rows blocks)/(PjrClosed h (MaBase h T rows blocks)/'
+change_conclusion ZdiJoint '/^(check ZdiJoint$/,/^(/s/PjLocated s (BiS r) len/PjLocated s r len/'
+change_conclusion ZdiJoint '/^(check ZdiJoint$/,/^(/s/PjLocated s (BiS r) len/PjLocated s (BiS r) cap/'
+change_conclusion ZdiJoint '/^(check ZdiJoint$/,/^(/s/PeGrammar key word N sorts table arity levels/PeGrammar key word N levels table arity sorts/'
+# Comparison keys returned through archive collision chains.
+mutate interncheck-path-key-image '/^(thm ZdjKey$/,/^(/s/let view (left/let view (right/' ZdjKey
+mutate interncheck-path-key-stride '/^(thm ZdjKey$/,/^(/s/s stride range rep/s range stride rep/' ZdjKey
+mutate interncheck-path-key-memos '/^(thm ZdjKey$/,/^(/s/(RwMemos m Rw6 Rw7 flag s)/(RwMemos m Rw7 Rw6 flag s)/' ZdjKey
+mutate interncheck-path-key-layout '/^(thm ZdjKey$/,/^(/s/let layout (left/let layout (right/' ZdjKey
+mutate interncheck-path-key-handle '/^(thm ZdjKey$/,/^(/s/(layout j) live/(layout x) live/' ZdjKey
+mutate interncheck-path-key-live '/^(thm ZdjKey$/,/^(/s/(layout j) live/(layout j) gate/' ZdjKey
+mutate interncheck-path-key-row '/^(thm ZdjKey$/,/^(/s/n j stride range view/N j stride range view/' ZdjKey
+mutate interncheck-path-key-target '/^(thm ZdjKey$/,/^(/s/n j stride range view/n y stride range view/' ZdjKey
+mutate interncheck-path-key-guard '/^(thm ZdjKey$/,/^(/s/view lt eq/view eq lt/' ZdjKey
+mutate interncheck-path-key-offset '/^(thm ZdjKey$/,/^(/s/FsSix (idx j)/FsSix (idx x)/' ZdjKey
+mutate interncheck-path-key-slot '/^(thm ZdjKey$/,/^(/s/m s j Rw6/m s j Rw7/' ZdjKey
+mutate interncheck-path-key-slice '/^(thm ZdjKey$/,/^(/s/FvSlice at F n/FvSlice at F N/' ZdjKey
+mutate interncheck-path-key-fields '/^(thm ZdjKey$/,/^(/s/let row (right slot same/let row (left slot same/' ZdjKey
+mutate interncheck-path-key-witness '/^(thm ZdjKey$/,/^(/s/give n lt eq/give N lt eq/' ZdjKey
+mutate interncheck-path-key-compare '/^(thm ZdjKey$/,/^(/s/ZcpGate word r x y/ZcpGate word r y x/' ZdjKey
+change_conclusion ZdjKey '/^(check ZdjKey$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk10)/'
+change_conclusion ZdjKey '/^(check ZdjKey$/,/^(/s/(JwRange word idx (at N BiZ))//'
+change_conclusion ZdjKey '/^(check ZdjKey$/,/^(/s/(ZcrRep raw flag word at N F s)//'
+change_conclusion ZdjKey '/^(check ZdjKey$/,/^(/s/(McLive s j)//'
+change_conclusion ZdjKey '/^(check ZdjKey$/,/^(/s/(ZcpGate word (m s j) x y)/(ZcpGate word (m s j) y x)/'
+change_conclusion ZdjKey '/^(check ZdjKey$/,/^(/s/(BiLt n N)/(BiLt N n)/'
+change_conclusion ZdjKey '/^(check ZdjKey$/,/^(/s/(FvAddr word at n) j/(FvAddr word at n) x/'
+change_conclusion ZdjKey '/^(check ZdjKey$/,/^(/s/(word Pk16)/(word Pk11)/'
+change_conclusion ZdjKey '/^(check ZdjKey$/,/^(/s/(at n Pk1)) x/(at n Pk1)) y/'
+change_conclusion ZdjKey '/^(check ZdjKey$/,/^(/s/(at n Pk2)) y/(at n Pk1)) y/'
+change_conclusion ZdjKey '/^(check ZdjKey$/,/^(/s/(at n Pk3)) McZero/(at n Pk3)) x/'
+mutate interncheck-path-status-address '/^(thm ZdjStatus$/,/^(/s/let addr (FvAddr word at)/let addr (fn i BiI (FvAddr word at (BiS i)))/' ZdjStatus
+mutate interncheck-path-status-slot '/^(thm ZdjStatus$/,/^(/s/let same (McWordEq (F pos) (m s j Rw6))/let same (McWordEq (F pos) (m s j Rw7))/' ZdjStatus
+mutate interncheck-path-status-live '/^(thm ZdjStatus$/,/^(/s/live (McLive s j)/live (McLive s McZero)/' ZdjStatus
+mutate interncheck-path-status-return '/^(thm ZdjStatus$/,/^(/s/yes (ZcpReturn word (m s j))/yes (ZcpReturn word (m s McZero))/' ZdjStatus
+mutate interncheck-path-status-pending '/^(thm ZdjStatus$/,/^(/s/(Not (McWordEq w (word Pk3)))/(McWordEq w (word Pk3))/' ZdjStatus
+mutate interncheck-path-status-zero '/^(thm ZdjStatus$/,/^(/s/(Not (McWordEq w McZero))/(Not (McWordEq w (word Pk1)))/' ZdjStatus
+mutate interncheck-path-status-answer '/^(thm ZdjStatus$/,/^(/s/(McWordEq w (word Pk1))/(McWordEq w (word Pk3))/' ZdjStatus
+mutate interncheck-path-status-out '/^(thm ZdjStatus$/,/^(/s/let goal (status (F pos))/let goal (status (F (idx j)))/' ZdjStatus
+mutate interncheck-path-status-memos '/^(thm ZdjStatus$/,/^(/s/(RwMemos m Rw6 Rw7 flag s)/(RwMemos m Rw7 Rw6 flag s)/' ZdjStatus
+mutate interncheck-path-status-size '/^(thm ZdjStatus$/,/^(/s/at N F s stride range rep/at (BiS N) F s stride range rep/' ZdjStatus
+mutate interncheck-path-status-rows '/^(thm ZdjStatus$/,/^(/s/ZcqRows m s addr at N F/ZcqRows m s addr at BiZ F/' ZdjStatus
+mutate interncheck-path-status-locate '/^(thm ZdjStatus$/,/^(/s/(layout j) live/(layout McZero) live/' ZdjStatus
+mutate interncheck-path-status-index '/^(thm ZdjStatus$/,/^(/s/eq (McWordEq (addr n) j)/eq (McWordEq (addr N) j)/' ZdjStatus
+mutate interncheck-path-status-bound '/^(thm ZdjStatus$/,/^(/s/(let bound (BiLt pos (at N BiZ))/(let bound (BiLt pos (at n BiZ))/' ZdjStatus
+mutate interncheck-path-status-slice '/^(thm ZdjStatus$/,/^(/s/FvSlice at F n/FvSlice at F N/' ZdjStatus
+mutate interncheck-path-status-read '/^(thm ZdjStatus$/,/^(/s/at N F n j stride/at N F N j stride/' ZdjStatus
+mutate interncheck-path-status-link '/^(thm ZdjStatus$/,/^(/s/stride range view lt eq/stride range view eq lt/' ZdjStatus
+mutate interncheck-path-status-orientation '/^(thm ZdjStatus$/,/^(/s/McBack (F pos) (m s j Rw6)/McBack (m s j Rw6) (F pos)/' ZdjStatus
+change_conclusion ZdjStatus '/^(check ZdjStatus$/,/^(/s/(FsSix (idx j))/(BiS (FsSix (idx j)))/'
+change_conclusion ZdjStatus '/^(check ZdjStatus$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk3)/'
+change_conclusion ZdjStatus '/^(check ZdjStatus$/,/^(/s/(at N BiZ)/(at N Pk1)/'
+change_conclusion ZdjStatus '/^(check ZdjStatus$/,/^(/s/(ZcrRep raw flag word at N F s)/(ZcrRep raw flag word at BiZ F s)/'
+change_conclusion ZdjStatus '/^(check ZdjStatus$/,/^(/s/(McLive s j)/(McLive s McZero)/'
+change_conclusion ZdjStatus '/^(check ZdjStatus$/,/^(/s/(ZcpReturn word (m s j))/(ZcpReturn word (m s McZero))/'
+change_conclusion ZdjStatus '/^(check ZdjStatus$/,/^(/s/(Not (McWordEq (F pos) (word Pk3)))/(McWordEq (F pos) (word Pk3))/'
+change_conclusion ZdjStatus '/^(check ZdjStatus$/,/^(/s/(Not (McWordEq (F pos) McZero))/(McWordEq (F pos) McZero)/'
+change_conclusion ZdjStatus '/^(check ZdjStatus$/,/^(/s/(McWordEq (F pos) (word Pk1))/(McWordEq (F pos) (word Pk3))/'
+mutate interncheck-path-find-request '/^(thm ZdjFound$/,/^(/s/let test (fn row RwRow (ZcpGate word row x y)/let test (fn row RwRow (ZcpGate word row y x)/' ZdjFound
+mutate interncheck-path-find-stamp '/^(thm ZdjFound$/,/^(/s/let stamp (McWordEq (slots pos) serial/let stamp (McWordEq (slots (BiS pos)) serial/' ZdjFound
+mutate interncheck-path-find-active '/^(thm ZdjFound$/,/^(/s/test (slots (BiS pos)) j)/test (slots pos) j)/' ZdjFound
+mutate interncheck-path-find-inactive '/^(thm ZdjFound$/,/^(/s/let inactive (RwSeek (m s) Rw8 test McZero j)/let inactive (RwSeek (m s) Rw8 test serial j)/' ZdjFound
+mutate interncheck-path-find-link '/^(thm ZdjFound$/,/^(/s/RwFound m Rw8 s/RwFound m Rw7 s/' ZdjFound
+mutate interncheck-path-find-address '/^(thm ZdjFound$/,/^(/s/(slots (BiS pos)) j links/(slots pos) j links/' ZdjFound
+mutate interncheck-path-find-result '/^(thm ZdjFound$/,/^(/s/j links seek/x links seek/' ZdjFound
+mutate interncheck-path-find-pointer '/^(thm ZdjFound$/,/^(/s/(address same)/(address seek)/' ZdjFound
+mutate interncheck-path-find-identity '/^(thm ZdjFound$/,/^(/s/pair stamp result same/pair stamp result seek/' ZdjFound
+mutate interncheck-path-find-stale '/^(thm ZdjFound$/,/^(/s/RwNoStale (m s) Rw8 test j/RwNoStale (m s) Rw8 test serial/' ZdjFound
+mutate interncheck-path-find-contradiction '/^(thm ZdjFound$/,/^(/s/right (Not stamp) inactive stale/left (Not stamp) inactive stale/' ZdjFound
+change_conclusion ZdjFound '/^(check ZdjFound$/,/^(/s/(And (McWordEq (slots pos) serial)/(And (McWordEq (slots (BiS pos)) serial)/'
+change_conclusion ZdjFound '/^(check ZdjFound$/,/^(/s/McLive s j/McLive s x/'
+change_conclusion ZdjFound '/^(check ZdjFound$/,/^(/s/ZcpGate word (m s j) x y/ZcpGate word (m s j) y x/'
+change_conclusion ZdjFound '/^(check ZdjFound$/,/^(/s/ZcpGate word (m s j)/ZcpGate word (m s serial)/'
+change_conclusion ZdjFound '/^(check ZdjFound$/,/^(/s/serial x y j/serial x x j/'
+change_conclusion ZdjFound '/^(check ZdjFound$/,/^(/s/RwPointer s (slots (BiS pos))/RwPointer s (slots pos)/'
+mutate interncheck-model-find-query '/^(def ZdjFind /,/^(/s/word row x y/word row y x/' ZdjFound
+mutate interncheck-model-find-serial '/^(def ZdjFind /,/^(/s/(slots pos) serial/(slots pos) j/' ZdjFound
+mutate interncheck-model-find-stamp '/^(def ZdjFind /,/^(/s/(slots pos) serial/(slots (BiS pos)) serial/' ZdjFound
+mutate interncheck-model-find-gate '/^(def ZdjFind /,/^(/s/ZdcTest (McWordEq (slots pos) serial)/ZdcTest (Not (McWordEq (slots pos) serial))/' ZdjFound
+mutate interncheck-model-find-bucket '/^(def ZdjFind /,/^(/s/(slots (BiS pos)) j/(slots pos) j/' ZdjFound
+mutate interncheck-model-find-link '/^(def ZdjFind /,/^(/s/Rw8 test (slots/Rw7 test (slots/' ZdjFound
+mutate interncheck-model-find-found '/^(def ZdjFind /,/^(/s/(slots (BiS pos)) j/(slots (BiS pos)) x/' ZdjFound
+mutate interncheck-model-find-inactive '/^(def ZdjFind /,/^(/s/test McZero j/test (slots (BiS pos)) j/' ZdjFound
+mutate interncheck-model-find-miss '/^(def ZdjFind /,/^(/s/test McZero j/test McZero y/' ZdjFound
+mutate interncheck-path-links-motive '/^(thm ZdjLinks$/,/^(/s/history (RwLinks m Rw8)/history (RwLinks m Rw7)/' ZdjLinks
+mutate interncheck-path-links-seed '/^(thm ZdjLinks$/,/^(/s/RwInitialLinks m Rw8 o only/RwInitialLinks m Rw8 s only/' ZdjLinks
+mutate interncheck-path-links-seed-slot '/^(thm ZdjLinks$/,/^(/s/RwInitialLinks m Rw8 o only/RwInitialLinks m Rw6 o only/' ZdjLinks
+mutate interncheck-path-links-sentinel '/^(thm ZdjLinks$/,/^(/s/RwInitialLinks m Rw8 o only/RwInitialLinks m Rw8 o none/' ZdjLinks
+mutate interncheck-path-links-allocate '/^(thm ZdjLinks$/,/^(/s/RwLinkStep m Rw8 a b/RwLinkStep m Rw8 b a/' ZdjLinks
+mutate interncheck-path-links-slot '/^(thm ZdjLinks$/,/^(/s/RwLinkStep m Rw8/RwLinkStep m Rw7/' ZdjLinks
+mutate interncheck-path-links-row '/^(thm ZdjLinks$/,/^(/s/j row fresh write/j (m a j) fresh write/' ZdjLinks
+mutate interncheck-path-links-address '/^(thm ZdjLinks$/,/^(/s/j row fresh write/McZero row fresh write/' ZdjLinks
+mutate interncheck-path-links-write '/^(thm ZdjLinks$/,/^(/s/fresh write links ptr/fresh fresh links ptr/' ZdjLinks
+mutate interncheck-path-links-previous '/^(thm ZdjLinks$/,/^(/s/fresh write links ptr/fresh write ptr links/' ZdjLinks
+mutate interncheck-path-links-live '/^(thm ZdjLinks$/,/^(/s/back i live/forward i live/' ZdjLinks
+mutate interncheck-path-links-same '/^(thm ZdjLinks$/,/^(/s/same i old nz/same i live nz/' ZdjLinks
+mutate interncheck-path-links-pointer '/^(thm ZdjLinks$/,/^(/s/nz (RwPointer b)/nz (RwPointer a)/' ZdjLinks
+mutate interncheck-path-links-transport '/^(thm ZdjLinks$/,/^(/s/forward (m a i Rw8)/forward (m b i Rw8)/' ZdjLinks
+mutate interncheck-path-links-next '/^(thm ZdjLinks$/,/^(/s/forward (m a i Rw8)/forward i/' ZdjLinks
+mutate interncheck-path-links-edge '/^(thm ZdjLinks$/,/^(/s/links i old nz nonzero/links i old nz nz/' ZdjLinks
+mutate interncheck-path-links-handle '/^(thm ZdjLinks$/,/^(/s/links i old nz nonzero/links i old nonzero nz/' ZdjLinks
+change_conclusion ZdjLinks '/^(check ZdjLinks$/,/^(/s/McInit read o/McInit read s/'
+change_conclusion ZdjLinks '/^(check ZdjLinks$/,/^(/s/ZdjHistory m o s/ZdjHistory m s o/'
+change_conclusion ZdjLinks '/^(check ZdjLinks$/,/^(/s/ZdjHistory m o s/ZdjHistory m o o/'
+change_conclusion ZdjLinks '/^(check ZdjLinks$/,/^(/s/RwLinks m Rw8 s/RwLinks m Rw7 s/'
+change_conclusion ZdjLinks '/^(check ZdjLinks$/,/^(/s/RwLinks m Rw8 s/RwLinks m Rw8 o/'
+mutate interncheck-model-links-seed '/^(def ZdjHistory /,/^(/s/(P o)/(P s)/' ZdjLinks
+mutate interncheck-model-links-grow '/^(def ZdjHistory /,/^(/s/RwGrew a b j/RwGrew b a j/' ZdjLinks
+mutate interncheck-model-links-address '/^(def ZdjHistory /,/^(/s/RwWrite m a b j row/RwWrite m a b McZero row/' ZdjLinks
+mutate interncheck-model-links-write '/^(def ZdjHistory /,/^(/s/RwWrite m a b j row/RwWrite m a a j row/' ZdjLinks
+mutate interncheck-model-links-new-link '/^(def ZdjHistory /,/^(/s/(row Rw8)/(row Rw6)/' ZdjLinks
+mutate interncheck-model-links-old-arena '/^(def ZdjHistory /,/^(/s/RwPointer a (row Rw8)/RwPointer b (row Rw8)/' ZdjLinks
+mutate interncheck-model-links-forward '/^(def ZdjHistory /,/^(/s/(McLive a i) (McLive b i)/(McLive a i) (McLive a i)/' ZdjLinks
+mutate interncheck-model-links-back '/^(def ZdjHistory /,/^(/s/(McLive b i) (McLive a i)/(McLive b i) (McLive b i)/' ZdjLinks
+mutate interncheck-model-links-old-slot '/^(def ZdjHistory /,/^(/s/m a i Rw8/m a i Rw7/' ZdjLinks
+mutate interncheck-model-links-new-slot '/^(def ZdjHistory /,/^(/s/m b i Rw8/m b i Rw7/' ZdjLinks
+mutate interncheck-model-links-addressed '/^(def ZdjHistory /,/^(/s/m b i Rw8/m b McZero Rw8/' ZdjLinks
+mutate interncheck-model-links-allocated '/^(def ZdjHistory /,/^(/s/(P s)/(P o)/' ZdjLinks
+mutate interncheck-path-blank-tag '/^(thm ZdjBlank$/,/^(/s/let row (RwAStore (word Pk16)/let row (RwAStore (word Pk15)/' ZdjBlank
+mutate interncheck-path-blank-order '/^(thm ZdjBlank$/,/^(/s/let row (RwAStore (word Pk16) x y/let row (RwAStore (word Pk16) y x/' ZdjBlank
+mutate interncheck-path-blank-status '/^(thm ZdjBlank$/,/^(/s/(r Rw6) McZero/(r Rw7) McZero/' ZdjBlank
+mutate interncheck-path-blank-stored '/^(thm ZdjBlank$/,/^(/s/IcReadBack vacant (m t j)/IcReadBack vacant (m s j)/' ZdjBlank
+mutate interncheck-path-blank-target '/^(thm ZdjBlank$/,/^(/s/RwWritten m s t j row write/RwWritten m s t x row write/' ZdjBlank
+mutate interncheck-path-blank-history '/^(thm ZdjBlank$/,/^(/s/RwWritten m s t j row write/RwWritten m t s j row write/' ZdjBlank
+mutate interncheck-path-blank-initialized '/^(thm ZdjBlank$/,/^(/s/(vacant row) clear/(vacant row) write/' ZdjBlank
+mutate interncheck-path-blank-busy '/^(thm ZdjBlank$/,/^(/s/(m t j Rw6) (word Pk3)/(m t j Rw6) (word Pk2)/' ZdjBlank
+mutate interncheck-path-blank-success '/^(thm ZdjBlank$/,/^(/s/(m t j Rw6) (word Pk1)/(m t j Rw6) (word Pk2)/' ZdjBlank
+mutate interncheck-path-blank-nonzero '/^(thm ZdjBlank$/,/^(/s/left nz yes/right nz yes/' ZdjBlank
+mutate interncheck-path-blank-test '/^(thm ZdjBlank$/,/^(/s/right (Not busy)/left (Not busy)/' ZdjBlank
+mutate interncheck-path-blank-lookup '/^(thm ZdjBlank$/,/^(/s/(And nz yes) hit/(And nz yes) clear/' ZdjBlank
+change_conclusion ZdjBlank '/^(check ZdjBlank$/,/^(/s/(RwWrite m s t j/(RwWrite m t s j/'
+change_conclusion ZdjBlank '/^(check ZdjBlank$/,/^(/s/(RwWrite m s t j/(RwWrite m s t x/'
+change_conclusion ZdjBlank '/^(check ZdjBlank$/,/^(/s/(word Pk16) x y McZero/(word Pk16) y x McZero/'
+change_conclusion ZdjBlank '/^(check ZdjBlank$/,/^(/s/x y McZero loose/x y j loose/'
+change_conclusion ZdjBlank '/^(check ZdjBlank$/,/^(/s/(Not (ZcpReturn word (m t j)))/(ZcpReturn word (m t j))/'
+change_conclusion ZdjBlank '/^(check ZdjBlank$/,/^(/s/(ZcpReturn word (m t j))/(ZcpReturn word (m s j))/'
+change_conclusion ZdjBlank '/^(check ZdjBlank$/,/^(/s/(ZcpReturn word (m t j))/(ZcpReturn word (m t y))/'
+mutate interncheck-path-retain-transport '/^(thm ZdjRetain$/,/^(/s/(positive u) (positive s)/(positive u) (positive t)/' ZdjRetain
+mutate interncheck-path-retain-established '/^(thm ZdjRetain$/,/^(/s/(positive s) proof) yes/(positive s) proof) kept/' ZdjRetain
+mutate interncheck-path-retain-generation '/^(thm ZdjRetain$/,/^(/s/pos serial x y j links/pos j x y j links/' ZdjRetain
+mutate interncheck-path-retain-operands '/^(thm ZdjRetain$/,/^(/s/serial x y j links/serial y x j links/' ZdjRetain
+mutate interncheck-path-retain-snapshot '/^(thm ZdjRetain$/,/^(/s/ZdjFound word m s slots/ZdjFound word m t slots/' ZdjRetain
+mutate interncheck-path-retain-stamp '/^(thm ZdjRetain$/,/^(/s/pair stamp result same/pair stamp result live/' ZdjRetain
+mutate interncheck-path-retain-preserve '/^(thm ZdjRetain$/,/^(/s/row kept/row same/' ZdjRetain
+mutate interncheck-path-retain-status '/^(thm ZdjRetain$/,/^(/s/key status/key yes/' ZdjRetain
+mutate interncheck-path-retain-live '/^(thm ZdjRetain$/,/^(/s/fields live/fields key/' ZdjRetain
+mutate interncheck-path-retain-new-row '/^(thm ZdjRetain$/,/^(/s/ZdjBlank word m s t j/ZdjBlank word m s t x/' ZdjRetain
+mutate interncheck-path-retain-before '/^(thm ZdjRetain$/,/^(/s/ZdjBlank word m s t j/ZdjBlank word m t s j/' ZdjRetain
+mutate interncheck-path-retain-arguments '/^(thm ZdjRetain$/,/^(/s/ZdjBlank word m s t j x y/ZdjBlank word m s t j y x/' ZdjRetain
+mutate interncheck-path-retain-link '/^(thm ZdjRetain$/,/^(/s/loose free chain one two three written/loose free McZero one two three written/' ZdjRetain
+mutate interncheck-path-retain-blank '/^(thm ZdjRetain$/,/^(/s/three written yes target/three yes written target/' ZdjRetain
+change_conclusion ZdjRetain '/^(check ZdjRetain$/,/^(/s/(And (McWordEq (slots pos) serial)/(And (McWordEq (slots pos) x)/'
+change_conclusion ZdjRetain '/^(check ZdjRetain$/,/^(/s/MsReturn s t/MsReturn t s/'
+change_conclusion ZdjRetain '/^(check ZdjRetain$/,/^(/s/McLive s j/McLive t j/'
+change_conclusion ZdjRetain '/^(check ZdjRetain$/,/^(/s/(m s j) x y/(m s j) y x/'
+change_conclusion ZdjRetain '/^(check ZdjRetain$/,/^(/s/ZcpReturn word (m s j)/ZcpReturn word (m s x)/'
+change_conclusion ZdjRetain '/^(check ZdjRetain$/,/^(/s/ZcpReturn word (m t j)/ZcpReturn word (m t x)/'
+change_conclusion ZdjRetain '/^(check ZdjRetain$/,/^(/s/serial x y j/serial y x j/'
+mutate interncheck-model-retain-generation '/^(def ZdjAttempt /,/^(/s/slots pos serial x y j/slots pos x x y j/' ZdjRetain
+mutate interncheck-model-retain-query '/^(def ZdjAttempt /,/^(/s/serial x y j/serial y x j/' ZdjRetain
+mutate interncheck-model-retain-retained '/^(def ZdjAttempt /,/^(/s/MsReturn s t/MsReturn t s/' ZdjRetain
+mutate interncheck-model-retain-lookup '/^(def ZdjAttempt /,/^(/s/ZdjFind word m s/ZdjFind word m t/' ZdjRetain
+mutate interncheck-model-retain-returned '/^(def ZdjAttempt /,/^(/s/RwWrite m s t j/RwWrite m s t x/' ZdjRetain
+mutate interncheck-model-retain-write '/^(def ZdjAttempt /,/^(/s/RwWrite m s t j/RwWrite m s s j/' ZdjRetain
+mutate interncheck-model-retain-operands '/^(def ZdjAttempt /,/^(/s/(word Pk16) x y McZero/(word Pk16) y x McZero/' ZdjRetain
+mutate interncheck-model-retain-tag '/^(def ZdjAttempt /,/^(/s/(word Pk16) x y McZero/(word Pk1) x y McZero/' ZdjRetain
+mutate interncheck-model-retain-status '/^(def ZdjAttempt /,/^(/s/(RwAStore (word Pk16) x y McZero loose free chain one two three)/(fn slot RwSlot (slot (word Pk16) x y McZero loose free (word Pk1) McZero chain McZero McZero))/' ZdjRetain
+mutate interncheck-path-guard-serial '/^(thm ZdjGuard$/,/^(/s/let stamp (McWordEq (slots pos) serial/let stamp (McWordEq (slots (BiS pos)) serial/' ZdjGuard
+mutate interncheck-path-guard-lookup '/^(thm ZdjGuard$/,/^(/s/ZdjRetain word m s t slots pos/ZdjRetain word m t s slots pos/' ZdjGuard
+mutate interncheck-path-guard-bucket '/^(thm ZdjGuard$/,/^(/s/ZdjRetain word m s t slots pos/ZdjRetain word m s t slots (BiS pos)/' ZdjGuard
+mutate interncheck-path-guard-ordered '/^(thm ZdjGuard$/,/^(/s/serial x y j links/serial y x j links/' ZdjGuard
+mutate interncheck-path-guard-prestate '/^(thm ZdjGuard$/,/^(/s/let status (ZcpReturn word (m s j))/let status (ZcpReturn word (m t j))/' ZdjGuard
+mutate interncheck-path-guard-active '/^(thm ZdjGuard$/,/^(/s/pair stamp result active/pair stamp result yes/' ZdjGuard
+mutate interncheck-path-guard-unchanged '/^(thm ZdjGuard$/,/^(/s/guard same$/guard active/' ZdjGuard
+mutate interncheck-path-guard-tag '/^(thm ZdjGuard$/,/^(/s/(at n BiZ)) (word Pk16)/(at n BiZ)) (word Pk11)/' ZdjGuard
+mutate interncheck-path-guard-left '/^(thm ZdjGuard$/,/^(/s/(at n Pk1)) x/(at n Pk1)) y/' ZdjGuard
+mutate interncheck-path-guard-right '/^(thm ZdjGuard$/,/^(/s/(at n Pk2)) y/(at n Pk2)) x/' ZdjGuard
+mutate interncheck-path-guard-zero '/^(thm ZdjGuard$/,/^(/s/(at n Pk3)) McZero/(at n Pk3)) y/' ZdjGuard
+mutate interncheck-path-guard-status '/^(thm ZdjGuard$/,/^(/s/let pos (FsSix (idx j))/let pos (FsSix (idx x))/' ZdjGuard
+mutate interncheck-path-guard-busy '/^(thm ZdjGuard$/,/^(/s/(F pos) (word Pk3)/(F pos) (word Pk2)/' ZdjGuard
+mutate interncheck-path-guard-success '/^(thm ZdjGuard$/,/^(/s/(F pos) (word Pk1)/(F pos) (word Pk2)/' ZdjGuard
+mutate interncheck-path-guard-image '/^(thm ZdjGuard$/,/^(/s/ZdjKey word idx raw flag s/ZdjKey word idx raw flag t/' ZdjGuard
+mutate interncheck-path-guard-key '/^(thm ZdjGuard$/,/^(/s/F j x y stride range rep/F j y x stride range rep/' ZdjGuard
+mutate interncheck-path-guard-row '/^(thm ZdjGuard$/,/^(/s/cached j n lt eq fields/cached x n lt eq fields/' ZdjGuard
+mutate interncheck-path-guard-number '/^(thm ZdjGuard$/,/^(/s/cached j n lt eq fields/cached j N lt eq fields/' ZdjGuard
+mutate interncheck-path-guard-value '/^(thm ZdjGuard$/,/^(/s/F j stride range rep live positive/F y stride range rep live positive/' ZdjGuard
+mutate interncheck-path-guard-positive '/^(thm ZdjGuard$/,/^(/s/rep live positive/rep live yes/' ZdjGuard
+change_conclusion ZdjGuard '/^(check ZdjGuard$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk10)/'
+change_conclusion ZdjGuard '/^(check ZdjGuard$/,/^(/s/(JwRange word idx (at N BiZ))//'
+change_conclusion ZdjGuard '/^(check ZdjGuard$/,/^(/s/(ZcrRep raw flag word at N F s)/(ZcrRep raw flag word at N F t)/'
+change_conclusion ZdjGuard '/^(check ZdjGuard$/,/^(/s/(RwLinks m Rw8 s)/(RwLinks m Rw7 s)/'
+change_conclusion ZdjGuard '/^(check ZdjGuard$/,/^(/s/(RwPointer s (slots (BiS pos)))/(RwPointer s (slots pos))/'
+change_conclusion ZdjGuard '/^(check ZdjGuard$/,/^(/s/(ZdjAttempt word m s t slots pos serial x y j)/(ZdjAttempt word m s t slots pos serial y x j)/'
+change_conclusion ZdjGuard '/^(check ZdjGuard$/,/^(/s/(ZcpReturn word (m t j))//'
+change_conclusion ZdjGuard '/^(check ZdjGuard$/,/^(/s/(ZcpReturn word (m t j))/(ZcpReturn word (m s j))/'
+change_conclusion ZdjGuard '/^(check ZdjGuard$/,/^(/s/(And (McWordEq (slots pos) serial)/(And (McWordEq (slots (BiS pos)) serial)/'
+change_conclusion ZdjGuard '/^(check ZdjGuard$/,/^(/s/(MsReturn s t)/(MsReturn t s)/'
+change_conclusion ZdjGuard '/^(check ZdjGuard$/,/^(/s/(ZdhGuard word idx at N F x y)/(ZdhGuard word idx at N F y x)/'
+mutate interncheck-path-live-image '/^(thm ZdjLive$/,/^(/s/image (ZdhImage word idx raw flag s x d)/image (ZdhImage word idx raw flag s d x)/' ZdjLive
+mutate interncheck-path-live-target '/^(thm ZdjLive$/,/^(/s/let goal (McLive s d)/let goal (McLive s x)/' ZdjLive
+mutate interncheck-path-live-address '/^(thm ZdjLive$/,/^(/s/(FvAddr word at n) x/(FvAddr word at n) w/' ZdjLive
+mutate interncheck-path-live-fields '/^(thm ZdjLive$/,/^(/s/(McSyntax (McRow s x))/(McSyntax (McRow s w))/' ZdjLive
+mutate interncheck-path-live-cache '/^(thm ZdjLive$/,/^(/s/ZcwCache idx F x w/ZcwCache idx F x d/' ZdjLive
+mutate interncheck-path-live-guard '/^(thm ZdjLive$/,/^(/s/ZdhGuard word idx at N F w d/ZdhGuard word idx at N F d w/' ZdjLive
+mutate interncheck-path-live-seen '/^(thm ZdjLive$/,/^(/s/F w d stride range rep tag codes/F x d stride range rep tag codes/' ZdjLive
+mutate interncheck-path-live-tag '/^(thm ZdjLive$/,/^(/s/rep tag codes guard goal/rep codes tag guard goal/' ZdjLive
+mutate interncheck-path-live-same '/^(thm ZdjLive$/,/^(/s/fn same (McWordEq w d)/fn same (McWordEq d w)/' ZdjLive
+mutate interncheck-path-live-inferred '/^(thm ZdjLive$/,/^(/s/MxInfer B g read x s w s/MxInfer B g read x s d s/' ZdjLive
+mutate interncheck-path-live-type '/^(thm ZdjLive$/,/^(/s/flag s x w at N n ptr heap/flag s x d at N n ptr heap/' ZdjLive
+mutate interncheck-path-live-order '/^(thm ZdjLive$/,/^(/s/range lt eq rep syntax cache start/range lt eq rep cache syntax start/' ZdjLive
+mutate interncheck-path-live-hit '/^(thm ZdjLive$/,/^(/s/fn hit (McHit s McC w d)/fn hit (McHit s McC d w)/' ZdjLive
+mutate interncheck-path-live-history '/^(thm ZdjLive$/,/^(/s/MxCoherent B g read s start goal/MxCoherent B g read s image goal/' ZdjLive
+mutate interncheck-path-live-result '/^(thm ZdjLive$/,/^(/s/right (McLive s w) goal/left (McLive s w) goal/' ZdjLive
+mutate interncheck-path-live-pair '/^(thm ZdjLive$/,/^(/s/(And (McLive s w) goal)/(And goal (McLive s w))/' ZdjLive
+mutate interncheck-path-live-coherence '/^(thm ZdjLive$/,/^(/s/MxClosed B g read s McC w d/MxClosed B g read s McI w d/' ZdjLive
+mutate interncheck-path-live-operand '/^(thm ZdjLive$/,/^(/s/good McC w d hit/good McC d w hit/' ZdjLive
+mutate interncheck-path-live-kind '/^(thm ZdjLive$/,/^(/s/good McC w d hit/good McI w d hit/' ZdjLive
+change_conclusion ZdjLive '/^(check ZdjLive$/,/^(/s/(word Pk16) ZcnEquivTag/(word Pk1) ZcnEquivTag/'
+change_conclusion ZdjLive '/^(check ZdjLive$/,/^(/s/(ZdhImage word idx raw flag s x d)/(ZdhImage word idx raw flag s d x)/'
+change_conclusion ZdjLive '/^(check ZdjLive$/,/^(/s/(ZdhImage word idx raw flag s x d)/(ZdhImage word idx raw flag s x x)/'
+change_conclusion ZdjLive '/^(check ZdjLive$/,/^(/s/(ZdhImage word idx raw flag s x d)/(ZdhImage word idx raw flag s d d)/'
+change_conclusion ZdjLive '/^(check ZdjLive$/,/^(/s/(McLive s d)/(McLive s x)/'
+change_conclusion ZdjLive '/^(check ZdjLive$/,/^(/s/(McLive s d)/(McLive s McZero)/'
+change_conclusion ZdjLive '/^(check ZdjLive$/,/^(/s/(McLive s d)/(Not (McLive s d))/'
+mutate interncheck-model-bucket-stamp-index '/^(def ZdjBuckets /,/^(/s/let next (BiS pos)/let next pos/' ZdjBucket
+mutate interncheck-model-bucket-missing '/^(def ZdjBuckets /,/^(/s/(Not (McWordEq (F pos) serial))/(McWordEq (F pos) serial)/' ZdjBucket
+mutate interncheck-model-bucket-initial '/^(def ZdjBuckets /,/^(/s/(Not (McWordEq (F pos) serial))/(Not (McWordEq (F next) serial))/' ZdjBucket
+mutate interncheck-model-bucket-origin '/^(def ZdjBuckets /,/^(/s/(P o F)/(P s F)/' ZdjBucket
+mutate interncheck-model-bucket-growth '/^(def ZdjBuckets /,/^(/s/(RwGrew a b j)/(RwGrew b a j)/' ZdjBucket
+mutate interncheck-model-bucket-fresh '/^(def ZdjBuckets /,/^(/s/(RwGrew a b j)/(RwGrew a b serial)/' ZdjBucket
+mutate interncheck-model-bucket-published '/^(def ZdjBuckets /,/^(/s/(McWordEq (G pos) serial)/(McWordEq (F pos) serial)/' ZdjBucket
+mutate interncheck-model-bucket-handle '/^(def ZdjBuckets /,/^(/s/(McWordEq (G next) j)/(McWordEq (G next) serial)/' ZdjBucket
+mutate interncheck-model-bucket-address '/^(def ZdjBuckets /,/^(/s/(McWordEq (G next) j)/(McWordEq (F next) j)/' ZdjBucket
+mutate interncheck-model-bucket-prior '/^(def ZdjBuckets /,/^(/s/(P a F) (Pi j MsWord/(P a G) (Pi j MsWord/' ZdjBucket
+mutate interncheck-model-bucket-retained '/^(def ZdjBuckets /,/^(/s/(McLive a j) (McLive b j)/(McLive b j) (McLive a j)/' ZdjBucket
+mutate interncheck-model-bucket-preserve-stamp '/^(def ZdjBuckets /,/^(/s/(McWordEq (F pos) (G pos))/(McWordEq (F pos) (F pos))/' ZdjBucket
+mutate interncheck-model-bucket-preserve-head '/^(def ZdjBuckets /,/^(/s/(McWordEq (F next) (G next))/(McWordEq (G next) (G next))/' ZdjBucket
+mutate interncheck-model-bucket-destination '/^(def ZdjBuckets /,/^(/s/(P s slots)/(P o slots)/' ZdjBucket
+mutate interncheck-path-bucket-column '/^(thm ZdjBucket$/,/^(/s/let next (BiS pos)/let next (BiS (BiS pos))/' ZdjBucket
+mutate interncheck-path-bucket-guard '/^(thm ZdjBucket$/,/^(/s/(McWordEq (F pos) serial) (RwPointer a (F next))/(McWordEq (F next) serial) (RwPointer a (F next))/' ZdjBucket
+mutate interncheck-path-bucket-initial '/^(thm ZdjBucket$/,/^(/s/different stamp (RwPointer o (F next))/different stamp (RwPointer o (F pos))/' ZdjBucket
+mutate interncheck-path-bucket-source '/^(thm ZdjBucket$/,/^(/s/grew (RwGrew a b j)/grew (RwGrew a b serial)/' ZdjBucket
+mutate interncheck-path-bucket-publication '/^(thm ZdjBucket$/,/^(/s/published (McWordEq (G pos) serial)/published (McWordEq (G next) serial)/' ZdjBucket
+mutate interncheck-path-bucket-address '/^(thm ZdjBucket$/,/^(/s/address (McWordEq (G next) j)/address (McWordEq (F next) j)/' ZdjBucket
+mutate interncheck-path-bucket-new '/^(thm ZdjBucket$/,/^(/s/grew (McLive b (G next))/grew (McLive a (G next))/' ZdjBucket
+mutate interncheck-path-bucket-target '/^(thm ZdjBucket$/,/^(/s/McBack (G next) j address/McBack (G pos) j address/' ZdjBucket
+mutate interncheck-path-bucket-fresh '/^(thm ZdjBucket$/,/^(/s/address (McLive b) live/address (McLive a) live/' ZdjBucket
+mutate interncheck-path-bucket-identity '/^(thm ZdjBucket$/,/^(/s/same (McWordEq (F pos) (G pos))/same (McWordEq (F pos) (G next))/' ZdjBucket
+mutate interncheck-path-bucket-stamp '/^(thm ZdjBucket$/,/^(/s/RwTrans (F pos) (G pos) serial/RwTrans (F pos) (F next) serial/' ZdjBucket
+mutate interncheck-path-bucket-serial '/^(thm ZdjBucket$/,/^(/s/serial same stamp/serial stamp same/' ZdjBucket
+mutate interncheck-path-bucket-transport '/^(thm ZdjBucket$/,/^(/s/head (RwPointer b)/head (RwPointer a)/' ZdjBucket
+mutate interncheck-path-bucket-nonzero '/^(thm ZdjBucket$/,/^(/s/fn nz (Not (McWordEq (F next) McZero))/fn nz (Not (McWordEq (F pos) McZero))/' ZdjBucket
+mutate interncheck-path-bucket-kept '/^(thm ZdjBucket$/,/^(/s/keep (F next) (prior old nz)/keep (G next) (prior old nz)/' ZdjBucket
+mutate interncheck-path-bucket-step '/^(thm ZdjBucket$/,/^(/s/prior old nz/prior stamp nz/' ZdjBucket
+change_conclusion ZdjBucket '/^(check ZdjBucket$/,/^(/s/ZdjBuckets o s slots/ZdjBuckets s o slots/'
+change_conclusion ZdjBucket '/^(check ZdjBucket$/,/^(/s/slots pos serial)/slots (BiS pos) serial)/'
+change_conclusion ZdjBucket '/^(check ZdjBucket$/,/^(/s/slots pos serial)/slots pos McZero)/'
+change_conclusion ZdjBucket '/^(check ZdjBucket$/,/^(/s/(slots pos) serial/(slots (BiS pos)) serial/'
+change_conclusion ZdjBucket '/^(check ZdjBucket$/,/^(/s/(McWordEq (slots pos) serial)/(Not (McWordEq (slots pos) serial))/'
+change_conclusion ZdjBucket '/^(check ZdjBucket$/,/^(/s/(RwPointer s (slots (BiS pos)))/(RwPointer s (slots pos))/'
+change_conclusion ZdjBucket '/^(check ZdjBucket$/,/^(/s/(RwPointer s (slots (BiS pos)))/(RwPointer o (slots (BiS pos)))/'
+change_conclusion ZdjBucket '/^(check ZdjBucket$/,/^(/s/(RwPointer s (slots (BiS pos)))/(McLive s (slots (BiS pos)))/'
+mutate interncheck-path-lookup-state '/^(thm ZdjLookup$/,/^(/s/ZdjGuard word idx raw flag s t/ZdjGuard word idx raw flag t s/' ZdjLookup
+mutate interncheck-path-lookup-order '/^(thm ZdjLookup$/,/^(/s/serial x y j stride/serial y x j stride/' ZdjLookup
+mutate interncheck-path-lookup-target '/^(thm ZdjLookup$/,/^(/s/serial x y j stride/serial x y x stride/' ZdjLookup
+mutate interncheck-path-lookup-table '/^(thm ZdjLookup$/,/^(/s/at N F slots pos serial x y j stride/at N slots F pos serial x y j stride/' ZdjLookup
+mutate interncheck-path-lookup-range '/^(thm ZdjLookup$/,/^(/s/stride range rep/stride rep range/' ZdjLookup
+mutate interncheck-path-lookup-initial '/^(thm ZdjLookup$/,/^(/s/ZdjLinks m read o s/ZdjLinks m read s s/' ZdjLookup
+mutate interncheck-path-lookup-links '/^(thm ZdjLookup$/,/^(/s/s initial history/s initial bucket/' ZdjLookup
+mutate interncheck-path-lookup-bucket '/^(thm ZdjLookup$/,/^(/s/ZdjBucket o s slots/ZdjBucket o t slots/' ZdjLookup
+mutate interncheck-path-lookup-offset '/^(thm ZdjLookup$/,/^(/s/ZdjBucket o s slots pos/ZdjBucket o s slots (BiS pos)/' ZdjLookup
+mutate interncheck-path-lookup-stamp '/^(thm ZdjLookup$/,/^(/s/slots pos serial bucket/slots pos j bucket/' ZdjLookup
+mutate interncheck-path-lookup-status '/^(thm ZdjLookup$/,/^(/s/attempt yes/yes attempt/' ZdjLookup
+change_conclusion ZdjLookup '/^(check ZdjLookup$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk10)/'
+change_conclusion ZdjLookup '/^(check ZdjLookup$/,/^(/s/(ZcrRep raw flag word at N F s)/(ZcrRep raw flag word at N F t)/'
+change_conclusion ZdjLookup '/^(check ZdjLookup$/,/^(/s/(McInit read o)//'
+change_conclusion ZdjLookup '/^(check ZdjLookup$/,/^(/s/(ZdjHistory m o s)//'
+change_conclusion ZdjLookup '/^(check ZdjLookup$/,/^(/s/(ZdjBuckets o s slots pos serial)//'
+change_conclusion ZdjLookup '/^(check ZdjLookup$/,/^(/s/(ZdjAttempt word m s t slots pos serial x y j)/(ZdjAttempt word m s t slots pos serial y x j)/'
+change_conclusion ZdjLookup '/^(check ZdjLookup$/,/^(/s/(ZcpReturn word (m t j))/(ZcpReturn word (m s j))/'
+change_conclusion ZdjLookup '/^(check ZdjLookup$/,/^(/s/(McWordEq (slots pos) serial)/(McWordEq (slots (BiS pos)) serial)/'
+change_conclusion ZdjLookup '/^(check ZdjLookup$/,/^(/s/(MsReturn s t)/(MsReturn t s)/'
+change_conclusion ZdjLookup '/^(check ZdjLookup$/,/^(/s/(ZdhGuard word idx at N F x y)/(ZdhGuard word idx at N F y x)/'
+mutate interncheck-path-pair-image '/^(thm ZdjPair$/,/^(/s/let image (ZdhImage word idx raw flag s x d/let image (ZdhImage word idx raw flag t x d/' ZdjPair
+mutate interncheck-path-pair-test '/^(thm ZdjPair$/,/^(/s/let test (ZdhGuard word idx at N F w d/let test (ZdhGuard word idx at N F x d/' ZdjPair
+mutate interncheck-path-pair-earlier '/^(thm ZdjPair$/,/^(/s/ZdjLookup read o word/ZdjLookup read s word/' ZdjPair
+mutate interncheck-path-pair-state '/^(thm ZdjPair$/,/^(/s/flag s t at N F slots pos serial w d j/flag s s at N F slots pos serial w d j/' ZdjPair
+mutate interncheck-path-pair-operands '/^(thm ZdjPair$/,/^(/s/serial w d j$/serial d w j/' ZdjPair
+mutate interncheck-path-pair-history '/^(thm ZdjPair$/,/^(/s/initial history bucket attempt/initial bucket history attempt/' ZdjPair
+mutate interncheck-path-pair-compare '/^(thm ZdjPair$/,/^(/s/attempt yes target/attempt attempt target/' ZdjPair
+mutate interncheck-path-pair-serial '/^(thm ZdjPair$/,/^(/s/active (McWordEq (slots pos) serial/active (McWordEq (slots (BiS pos)) serial/' ZdjPair
+mutate interncheck-path-pair-same '/^(thm ZdjPair$/,/^(/s/image same$/image active/' ZdjPair
+mutate interncheck-path-pair-row '/^(thm ZdjPair$/,/^(/s/give at N n ptr heap/give at N N ptr heap/' ZdjPair
+mutate interncheck-path-pair-memory '/^(thm ZdjPair$/,/^(/s/give at N n ptr heap/give at N n ptr F/' ZdjPair
+mutate interncheck-path-pair-inferred '/^(thm ZdjPair$/,/^(/s/heap w stride range/heap x stride range/' ZdjPair
+mutate interncheck-path-pair-syntax '/^(thm ZdjPair$/,/^(/s/rep syntax cache guard/rep cache syntax guard/' ZdjPair
+mutate interncheck-path-pair-guard '/^(thm ZdjPair$/,/^(/s/rep syntax cache guard/rep syntax cache yes/' ZdjPair
+change_conclusion ZdjPair '/^(check ZdjPair$/,/^(/s/(BiLt n N)//'
+change_conclusion ZdjPair '/^(check ZdjPair$/,/^(/s/(FvAddr word at n) x/(FvAddr word at n) w/'
+change_conclusion ZdjPair '/^(check ZdjPair$/,/^(/s/(ZcrRep raw flag word at N F s)/(ZcrRep raw flag word at N F t)/'
+change_conclusion ZdjPair '/^(check ZdjPair$/,/^(/s/(McSyntax (McRow s x))//'
+change_conclusion ZdjPair '/^(check ZdjPair$/,/^(/s/(ZcwCache idx F x w)/(ZcwCache idx F x d)/'
+change_conclusion ZdjPair '/^(check ZdjPair$/,/^(/s/(McInit read o)//'
+change_conclusion ZdjPair '/^(check ZdjPair$/,/^(/s/(ZdjHistory m o s)/(ZdjHistory m o t)/'
+change_conclusion ZdjPair '/^(check ZdjPair$/,/^(/s/(ZdjBuckets o s slots pos serial)/(ZdjBuckets o s slots (BiS pos) serial)/'
+change_conclusion ZdjPair '/^(check ZdjPair$/,/^(/s/serial w d j)/serial x d j)/'
+change_conclusion ZdjPair '/^(check ZdjPair$/,/^(/s/(ZcpReturn word (m t j))/(ZcpReturn word (m t w))/'
+change_conclusion ZdjPair '/^(check ZdjPair$/,/^(/s/(MsReturn s t)/(MsReturn t s)/'
+change_conclusion ZdjPair '/^(check ZdjPair$/,/^(/s/(ZdhImage word idx raw flag s x d)/(ZdhImage word idx raw flag s w d)/'
+mutate interncheck-path-sound-term '/^(thm ZdjSound$/,/^(/s/ZdjLive D g read word idx raw flag s x d/ZdjLive D g read word idx raw flag s d x/' ZdjSound
+mutate interncheck-path-sound-bucket '/^(thm ZdjSound$/,/^(/s/slots pos serial x w d j/slots pos serial w x d j/' ZdjSound
+mutate interncheck-path-sound-ordered '/^(thm ZdjSound$/,/^(/s/slots pos serial x w d j/slots pos serial x d w j/' ZdjSound
+mutate interncheck-path-sound-row '/^(thm ZdjSound$/,/^(/s/ZdjPair read o word idx raw flag s t/ZdjPair read o word idx raw flag t s/' ZdjSound
+mutate interncheck-path-sound-alias '/^(thm ZdjSound$/,/^(/s/at N n ptr heap slots/at N n ptr slots slots/' ZdjSound
+mutate interncheck-path-sound-start '/^(thm ZdjSound$/,/^(/s/ZdjPair read o word idx/ZdjPair read s word idx/' ZdjSound
+mutate interncheck-path-sound-checked '/^(thm ZdjSound$/,/^(/s/stride range lt eq rep syntax cache initial history bucket/stride range lt eq rep syntax cache initial bucket history/' ZdjSound
+mutate interncheck-path-sound-tag '/^(thm ZdjSound$/,/^(/s/tag codes reach image/tag codes reach cache/' ZdjSound
+mutate interncheck-path-sound-history '/^(thm ZdjSound$/,/^(/s/(ZdjHistory m o s)/(ZdjHistory m o t)/' ZdjSound
+mutate interncheck-path-sound-status '/^(thm ZdjSound$/,/^(/s/(ZcpReturn word (m t j))/(ZcpReturn word (m t w))/' ZdjSound
+mutate interncheck-path-sound-cache '/^(thm ZdjSound$/,/^(/s/(ZcwCache idx F x w)/(ZcwCache idx F x d)/' ZdjSound
+mutate interncheck-path-sound-address '/^(thm ZdjSound$/,/^(/s/(McWordEq (FvAddr word at n) x)/(McWordEq (FvAddr word at n) j)/' ZdjSound
+mutate interncheck-path-sound-arity '/^(thm ZdjSound$/,/^(/s/ZdiImage D g read word idx raw flag s x d/ZdiImage D g read word idx raw flag s d x/' ZdjSound
+mutate interncheck-path-sound-run '/^(thm ZdjSound$/,/^(/s/ZdhCached D g read word idx raw flag s x d/ZdhCached D g read word idx raw flag t x d/' ZdjSound
+mutate interncheck-path-sound-compare '/^(thm ZdjSound$/,/^(/s/ZdhCheck D g read x d s s run/ZdhCheck D g read d x s s run/' ZdjSound
+mutate interncheck-path-sound-subject '/^(thm ZdjSound$/,/^(/s/ZdiCallOk D g read word idx raw flag s s x d/ZdiCallOk D g read word idx raw flag s s d x/' ZdjSound
+mutate interncheck-path-sound-end '/^(thm ZdjSound$/,/^(/s/ZdiCallOk D g read word idx raw flag s s/ZdiCallOk D g read word idx raw flag s t/' ZdjSound
+mutate interncheck-path-sound-exit '/^(thm ZdjSound$/,/^(/s/(pair (call t) result/(pair (call s) result/' ZdjSound
+mutate interncheck-path-sound-member '/^(thm ZdjSound$/,/^(/s/(KxSound th inj sep keys H D rank/(KxAgreement th inj sep keys H D rank/' ZdjSound
+mutate interncheck-path-sound-reverse '/^(thm ZdjSound$/,/^(/s/g (read s x) (read s d) typed/g (read s d) (read s x) typed/' ZdjSound
+mutate interncheck-path-sound-semantic '/^(thm ZdjSound$/,/^(/s/(MrT H g (read s x) (read s d))/(MrT H g (read s d) (read s x))/' ZdjSound
+change_conclusion ZdjSound '/^(check ZdjSound$/,/^(/s/(MxReach (ZdgBasis D) g read s)/(MmReach D g read s)/'
+change_conclusion ZdjSound '/^(check ZdjSound$/,/^(/s/(McWordEq (FvAddr word at n) x)/(McWordEq (FvAddr word at n) w)/'
+change_conclusion ZdjSound '/^(check ZdjSound$/,/^(/s/(ZcrRep raw flag word at N F s)/(ZcrRep raw flag word at N F t)/'
+change_conclusion ZdjSound '/^(check ZdjSound$/,/^(/s/(ZcwCache idx F x w)/(ZcwCache idx F x d)/'
+change_conclusion ZdjSound '/^(check ZdjSound$/,/^(/s/(ZdjHistory m o s)/(ZdjHistory m s o)/'
+change_conclusion ZdjSound '/^(check ZdjSound$/,/^(/s/(ZdjBuckets o s slots pos serial)/(ZdjBuckets o t slots pos serial)/'
+change_conclusion ZdjSound '/^(check ZdjSound$/,/^(/s/slots pos serial w d j/slots pos serial d w j/'
+change_conclusion ZdjSound '/^(check ZdjSound$/,/^(/s/slots pos serial w d j/slots pos serial x d j/'
+change_conclusion ZdjSound '/^(check ZdjSound$/,/^(/s/(ZcpReturn word (m t j))/(ZcpReturn word (m s j))/'
+change_conclusion ZdjSound '/^(check ZdjSound$/,/^(/s/(ZcwCall D g read word idx raw flag s t x d)/(ZcwCall D g read word idx raw flag s t d x)/'
+change_conclusion ZdjSound '/^(check ZdjSound$/,/^(/s/(KxHas D g (read s x) (read s d))/(KxHas D g (read s d) (read s x))/'
+change_conclusion ZdjSound '/^(check ZdjSound$/,/^(/s/(MrT H g (read s x) (read s d))/(MrT H g (read s d) (read s x))/'
+# The archive projection follows generation tests, links and both bucket writes.
+change_publish() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    ./rows publish < altered.mkt > changed
+    replace_fragment archive-publish "$1" ZdkSource
+}
+reject_publish() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    if cmp -s "$src/../terms.mkt" altered.mkt; then echo "Ineffective edit $1" >&2; exit 1; fi
+    rc=0
+    ./rows publish < altered.mkt > changed || rc=$?
+    if [ "$rc" != 1 ] || [ -s changed ]; then echo "Expected publication reader refusal for $1" >&2; exit 1; fi
+    count=$((count+1))
+}
+change_publish stamp-probe '/^fn intern(/,/^}/s/if w\.slots\[slot\] ==/if w.slots[slot+1] ==/'
+change_publish head-probe '/^fn intern(/,/^}/s/chain = w\.slots\[slot+1\]/chain = w.slots[slot]/'
+change_publish swapped-probe '/^fn intern(/,/^}/s/if w\.slots\[slot\] ==/if w.slots[slot+1] ==/; /^fn intern(/,/^}/s/chain = w\.slots\[slot+1\]/chain = w.slots[slot]/'
+change_publish link-tag '/^fn intern(/,/^}/s/j+8\]/j+0]/'
+change_publish link-left '/^fn intern(/,/^}/s/j+8\]/j+1]/'
+change_publish link-head '/^fn intern(/,/^}/s/j+8\]/j+6]/'
+change_publish link-type '/^fn intern(/,/^}/s/j+8\]/j+7]/'
+change_publish stamp-position '/^fn intern(/,/^}/s/w\.slots\[slot\] = w\.serial;/w.slots[slot+1] = w.serial;/'
+change_publish head-position '/^fn intern(/,/^}/s/w\.slots\[slot+1\] = i;/w.slots[slot] = i;/'
+change_publish stamp-value '/^fn intern(/,/^}/s/w\.slots\[slot\] = w\.serial;/w.slots[slot] = i;/'
+change_publish head-value '/^fn intern(/,/^}/s/w\.slots\[slot+1\] = i;/w.slots[slot+1] = w.serial;/'
+change_publish swapped-values '/^fn intern(/,/^}/s/w\.slots\[slot\] = w\.serial;/w.slots[slot] = i;/; /^fn intern(/,/^}/s/w\.slots\[slot+1\] = i;/w.slots[slot+1] = w.serial;/'
+change_publish swapped-stores '/^    w\.slots\[slot\] = w\.serial;$/N; s/\(w\.slots\[slot\] = w\.serial;\)\(\n    \)\(w\.slots\[slot+1\] = i;\)/\3\2\1/'
+reject_publish size '/^const SIZE:/s/1048583/1048581/'
+reject_publish size-duplicate '/^const SIZE:/p'
+reject_publish stride '/^const STRIDE:/s/= 11;/= 10;/'
+reject_publish node-word '/^fn node(/,/^}/s/x: w\.data\[i+1\]/x: w.data[i+2]/'
+reject_publish tick-write '/^fn tick(/,/^}/s/w\.budget -= 1;/w.budget -= 1; w.serial = 0;/'
+reject_publish tick-split '/^fn tick(/,/^}/s/-=/- =/'
+reject_publish tick-duplicate '/^fn tick(/s/^/fn tick() {} /'
+reject_publish intern-duplicate '/^fn intern(/s/^/fn intern() {} /'
+reject_publish unchecked-tick '/^fn intern(/,/^}/s/tick(\&mut w,0)?;/tick(\&mut w,0);/'
+reject_publish slot-width '/^fn intern(/,/^}/s/let slot = 2\*/let slot = 1*/'
+reject_publish stale-head '/^fn intern(/,/^}/s/let mut chain = 0usize;/let mut chain = w.slots[slot+1];/'
+reject_publish stamp-index '/^fn intern(/,/^}/s/if w\.slots\[slot\]/if w.slots[slot+2]/'
+reject_publish stamp-split '/^fn intern(/,/^}/s/== w\.serial/= = w.serial/'
+reject_publish stamp-inverted '/^fn intern(/,/^}/s/== w\.serial/!= w.serial/'
+reject_publish head-index '/^fn intern(/,/^}/s/chain = w\.slots\[slot+1\]/chain = w.slots[slot-1]/'
+reject_publish cursor '/^fn intern(/,/^}/s/let mut j = chain;/let mut j = 0usize;/'
+reject_publish stop-split '/^fn intern(/,/^}/s/while j != 0/while j ! = 0/'
+reject_publish cursor-node '/^fn intern(/,/^}/s/node(\&w,j)/node(\&w,chain)/'
+reject_publish hit-return '/^fn intern(/,/^}/s/return Some(j);/return Some(chain);/'
+reject_publish hit-write '/^fn intern(/,/^}/s/return Some(j);/w.slots[slot+1] = j; return Some(j);/'
+reject_publish link-offset '/^fn intern(/,/^}/s/j+8\]/j+10]/'
+reject_publish link-root '/^fn intern(/,/^}/s/w\.data\[j+8\]/w.data[chain+8]/'
+reject_publish fresh-row '/^fn intern(/,/^}/s/let i = w\.next;/let i = chain;/'
+reject_publish duplicate-column '/^fn intern(/,/^}/s/w\.data\[i+8\] = chain;/w.data[i+7] = chain;/'
+reject_publish missing-stamp '/^fn intern(/,/^}/s/w\.slots\[slot\] = w\.serial;//'
+reject_publish stale-store '/^fn intern(/,/^}/s/w\.slots\[slot+1\] = i;/w.slots[slot+1] = chain;/'
+reject_publish extra-store '/^fn intern(/,/^}/s/w\.next = i+STRIDE;/w.slots[slot] = i; w.next = i+STRIDE;/'
+reject_publish increment '/^fn intern(/,/^}/s/w\.next = i+STRIDE;/w.next = i+1;/'
+reject_publish fresh-return '/^fn intern(/,/^}/s/^    Some(i)$/    Some(chain)/'
+reject_publish link-four '/^fn intern(/,/^}/s/j+8\]/j+4]/'
+reject_publish link-nine '/^fn intern(/,/^}/s/j+8\]/j+9]/'
+reject_publish intern-arrow '/^fn intern(/s/->/- >/'
+reject_publish node-arrow '/^fn node(/s/->/- >/'
+reject_publish guard-op '/^fn intern(/,/^}/s/t.tag == k/t.tag = = k/'
+reject_publish guard-and '/^fn intern(/,/^}/s/t.tag == k &&/t.tag == k \& \&/'
+reject_publish limit-op '/^fn intern(/,/^}/s/i >= 60000000/i > = 60000000/'
+reject_publish fill-loop '/^fn intern(/,/^}/s/0usize\.\.STRIDE/0usize. .STRIDE/'
+reject_publish tag-or '/^fn intern(/,/^}/s/k == PI ||/k == PI | |/'
+reject_publish loose-and '/^fn intern(/,/^}/s/&& m > 0/\& \& m > 0/'
+# A single history for generation tests, row links and ordered bucket stores.
+mutate publishrow-path-source-stamp '/^(thm ZdkSource$/,/^(/s/(ZdcTest (McWordEq (F p) serial)/(ZdcTest (McWordEq (F (BiS p)) serial)/' ZdkSource
+mutate publishrow-path-source-head '/^(thm ZdkSource$/,/^(/s/(McWordEq (F (BiS p)) chain)/(McWordEq (F p) chain)/' ZdkSource
+mutate publishrow-path-source-stale '/^(thm ZdkSource$/,/^(/s/(McWordEq McZero chain)/(McWordEq serial chain)/' ZdkSource
+mutate publishrow-path-source-generation '/^(thm ZdkSource$/,/^(/s/(And (McWordEq (F p) serial)/(And (McWordEq (F p) j)/' ZdkSource
+mutate publishrow-path-source-link '/^(thm ZdkSource$/,/^(/s/(RwSeek (m s) Rw8/(RwSeek (m s) Rw6/' ZdkSource
+mutate publishrow-path-source-cursor '/^(thm ZdkSource$/,/^(/s/test (F (BiS p)) j/test (F p) j/' ZdkSource
+mutate publishrow-path-source-return '/^(thm ZdkSource$/,/^(/s/test (F (BiS p)) j/test (F (BiS p)) serial/' ZdkSource
+mutate publishrow-path-source-first '/^(thm ZdkSource$/,/^(/s/(CxPut pick F p serial)/(CxPut pick F p j)/' ZdkSource
+mutate publishrow-path-source-second '/^(thm ZdkSource$/,/^(/s/(BiS p) j)))))/(BiS p) serial)))))/' ZdkSource
+mutate publishrow-path-source-overlap '/^(thm ZdkSource$/,/^(/s/(CxPut pick F p serial) (BiS p)/(CxPut pick F p serial) p/' ZdkSource
+mutate publishrow-path-source-reverse '/^(thm ZdkSource$/,/^(/s/(CxPut pick F p serial) (BiS p) j/(CxPut pick F (BiS p) j) p serial/' ZdkSource
+change_conclusion ZdkSource '/^(check ZdkSource$/,/^(/s/(ZdcTest (McWordEq (F p) serial)/(ZdcTest (McWordEq (F (BiS p)) serial)/'
+change_conclusion ZdkSource '/^(check ZdkSource$/,/^(/s/(McWordEq (F (BiS p)) chain)/(McWordEq (F p) chain)/'
+change_conclusion ZdkSource '/^(check ZdkSource$/,/^(/s/(McWordEq McZero chain)/(McWordEq serial chain)/'
+change_conclusion ZdkSource '/^(check ZdkSource$/,/^(/s/(And (McWordEq (F p) serial)/(And (McWordEq (F p) j)/'
+change_conclusion ZdkSource '/^(check ZdkSource$/,/^(/s/(RwSeek (m s) Rw8/(RwSeek (m s) Rw7/'
+change_conclusion ZdkSource '/^(check ZdkSource$/,/^(/s/test (F (BiS p)) j/test (F p) j/'
+change_conclusion ZdkSource '/^(check ZdkSource$/,/^(/s/(CxPut pick F p serial) (BiS p) j/(CxPut pick F p j) (BiS p) serial/'
+change_conclusion ZdkSource '/^(check ZdkSource$/,/^(/s/(CxPut pick F p serial) (BiS p) j/(CxPut pick F (BiS p) j) p serial/'
+mutate publishrow-path-slots-generation '/^(thm ZdkHere$/,/^(/s/let H (CxPut pick F p serial/let H (CxPut pick F p j/' ZdkHere
+mutate publishrow-path-slots-head '/^(thm ZdkHere$/,/^(/s/let G (CxPut pick H (BiS p) j/let G (CxPut pick H p j/' ZdkHere
+mutate publishrow-path-slots-natural '/^(thm ZdkHere$/,/^(/s/JfNat at Pk2 i BiZ/JfNat at Pk2 i Pk1/' ZdkHere
+mutate publishrow-path-slots-disjoint '/^(thm ZdkHere$/,/^(/s/BiDifferent inj sep p (BiS p)/BiDifferent inj sep p p/' ZdkHere
+mutate publishrow-path-slots-preserved '/^(thm ZdkHere$/,/^(/s/CxReadOther pick H (BiS p) j p/CxReadOther pick F (BiS p) j p/' ZdkHere
+mutate publishrow-path-slots-first '/^(thm ZdkHere$/,/^(/s/CxReadNow pick F p serial/CxReadNow pick F p j/' ZdkHere
+mutate publishrow-path-slots-second '/^(thm ZdkHere$/,/^(/s/CxReadNow pick H (BiS p) j/CxReadNow pick F (BiS p) j/' ZdkHere
+change_conclusion ZdkHere '/^(check ZdkHere$/,/^(/s/(JfStride at Pk2)/(JfStride at Pk1)/'
+change_conclusion ZdkHere '/^(check ZdkHere$/,/^(/s/(BiNat i)//'
+change_conclusion ZdkHere '/^(check ZdkHere$/,/^(/s/(CxPick pick)//'
+change_conclusion ZdkHere '/^(check ZdkHere$/,/^(/s/(CxPut pick F p serial)/(CxPut pick F p j)/'
+change_conclusion ZdkHere '/^(check ZdkHere$/,/^(/s/(BiS p) j)/p j)/'
+change_conclusion ZdkHere '/^(check ZdkHere$/,/^(/s/(G p) serial/(G p) j/'
+change_conclusion ZdkHere '/^(check ZdkHere$/,/^(/s/(G (BiS p)) j/(G (BiS p)) serial/'
+mutate publishrow-path-slots-reverse '/^(thm ZdkOther$/,/^(/s/diff (BiSym k i same)/diff same/' ZdkOther
+mutate publishrow-path-slots-other '/^(thm ZdkOther$/,/^(/s/let r (at k a)/let r (at i a)/' ZdkOther
+mutate publishrow-path-slots-separated '/^(thm ZdkOther$/,/^(/s/Pk2 k a i b stride/Pk2 i a k b stride/' ZdkOther
+mutate publishrow-path-slots-row '/^(thm ZdkOther$/,/^(/s/nk nat small ni nb bound/ni nat small nk nb bound/' ZdkOther
+mutate publishrow-path-slots-apart '/^(thm ZdkOther$/,/^(/s/inl (BiNe k i)/inr (BiNe k i)/' ZdkOther
+mutate publishrow-path-slots-column '/^(thm ZdkOther$/,/^(/s/col i BiZ (BiNe r)/col k BiZ (BiNe r)/' ZdkOther
+mutate publishrow-path-slots-serial '/^(thm ZdkOther$/,/^(/s/let first (away BiZ zero low)/let first (away Pk1 one high)/' ZdkOther
+mutate publishrow-path-slots-link '/^(thm ZdkOther$/,/^(/s/away Pk1 one high/away BiZ zero low/' ZdkOther
+mutate publishrow-path-slots-direction '/^(thm ZdkOther$/,/^(/s/McBack (G r) (F r)/McBack (F r) (G r)/' ZdkOther
+mutate publishrow-path-slots-firstwrite '/^(thm ZdkOther$/,/^(/s/CxReadOther pick F p serial r mux first/CxReadOther pick F p serial r mux second/' ZdkOther
+mutate publishrow-path-slots-secondwrite '/^(thm ZdkOther$/,/^(/s/CxReadOther pick H (BiS p) j r mux second/CxReadOther pick F (BiS p) j r mux second/' ZdkOther
+mutate publishrow-path-slots-offset '/^(thm ZdkOther$/,/^(/s/col k BiZ kept/col i BiZ kept/' ZdkOther
+mutate publishrow-path-slots-successor '/^(thm ZdkOther$/,/^(/s/other Pk1 one high/other BiZ zero low/' ZdkOther
+change_conclusion ZdkOther '/^(check ZdkOther$/,/^(/s/(BiNat i)//'
+change_conclusion ZdkOther '/^(check ZdkOther$/,/^(/s/(BiNat k)//'
+change_conclusion ZdkOther '/^(check ZdkOther$/,/^(/s/(BiNe i k)//'
+change_conclusion ZdkOther '/^(check ZdkOther$/,/^(/s/(BiNe i k)/(BiEq i k)/'
+change_conclusion ZdkOther '/^(check ZdkOther$/,/^(/s/let q (at k BiZ)/let q (at i BiZ)/'
+change_conclusion ZdkOther '/^(check ZdkOther$/,/^(/s/(CxPut pick F p serial)/(CxPut pick F q serial)/'
+change_conclusion ZdkOther '/^(check ZdkOther$/,/^(/s/(BiS p) j)/(BiS q) j)/'
+change_conclusion ZdkOther '/^(check ZdkOther$/,/^(/s/(F q) (G q)/(F p) (G q)/'
+change_conclusion ZdkOther '/^(check ZdkOther$/,/^(/s/(F (BiS q)) (G (BiS q))/(F (BiS q)) (G (BiS p))/'
+mutate publishrow-path-bucket-initial '/^(thm ZdkBase$/,/^(/s/different (Not (McWordEq (slots pos) serial))/different (McWordEq (slots pos) serial)/' ZdkBase
+mutate publishrow-path-bucket-stale '/^(thm ZdkBase$/,/^(/s/base (Pi A RwAddr (-> (Not (McWordEq (A pos) serial))/base (Pi A RwAddr (-> (Not (McWordEq (A next) serial))/' ZdkBase
+mutate publishrow-path-bucket-column '/^(thm ZdkBase$/,/^(/s/let next (BiS pos)/let next pos/' ZdkBase
+mutate publishrow-path-bucket-source '/^(thm ZdkBase$/,/^(/s/(base slots different)/(base slots (fn t (McWordEq (slots pos) serial) t))/' ZdkBase
+mutate publishrow-path-bucket-generation '/^(thm ZdkBase$/,/^(/s/(McWordEq (B pos) serial)/(McWordEq (A pos) serial)/' ZdkBase
+mutate publishrow-path-bucket-destination '/^(thm ZdkBase$/,/^(/s/(A next) (B next)/(A next) (A next)/' ZdkBase
+change_conclusion ZdkBase '/^(check ZdkBase$/,/^(/s/(Not (McWordEq (slots pos) serial))/(McWordEq (slots pos) serial)/'
+change_conclusion ZdkBase '/^(check ZdkBase$/,/^(/s/(slots pos) serial/(slots (BiS pos)) serial/'
+change_conclusion ZdkBase '/^(check ZdkBase$/,/^(/s/o o slots pos serial/o o slots (BiS pos) serial/'
+change_conclusion ZdkBase '/^(check ZdkBase$/,/^(/s/o o slots pos serial/o o slots pos (slots pos)/'
+mutate publishrow-path-bucket-history '/^(thm ZdkPublish$/,/^(/s/history (ZdjBuckets o s F pos serial)/history (ZdjBuckets o t F pos serial)/' ZdkPublish
+mutate publishrow-path-bucket-old '/^(thm ZdkPublish$/,/^(/s/history (ZdjBuckets o s F pos serial)/history (ZdjBuckets o s G pos serial)/' ZdkPublish
+mutate publishrow-path-bucket-growth '/^(thm ZdkPublish$/,/^(/s/grew (RwGrew s t j)/grew (RwGrew t s j)/' ZdkPublish
+mutate publishrow-path-bucket-stamp '/^(thm ZdkPublish$/,/^(/s/stamp (McWordEq (G pos) serial)/stamp (McWordEq (F pos) serial)/' ZdkPublish
+mutate publishrow-path-bucket-address '/^(thm ZdkPublish$/,/^(/s/address (McWordEq (G (BiS pos)) j)/address (McWordEq (F (BiS pos)) j)/' ZdkPublish
+mutate publishrow-path-bucket-fresh '/^(thm ZdkPublish$/,/^(/s/publish s F t G j/publish s F t G serial/' ZdkPublish
+mutate publishrow-path-bucket-image '/^(thm ZdkPublish$/,/^(/s/publish s F t G j/publish s F t F j/' ZdkPublish
+mutate publishrow-path-bucket-before '/^(thm ZdkPublish$/,/^(/s/publish s F t G j/publish t F t G j/' ZdkPublish
+mutate publishrow-path-bucket-pair '/^(thm ZdkPublish$/,/^(/s/grew stamp address/grew address stamp/' ZdkPublish
+change_conclusion ZdkPublish '/^(check ZdkPublish$/,/^(/s/(ZdjBuckets o s F pos serial)/(ZdjBuckets o s G pos serial)/'
+change_conclusion ZdkPublish '/^(check ZdkPublish$/,/^(/s/(RwGrew s t j)/(RwGrew s t serial)/'
+change_conclusion ZdkPublish '/^(check ZdkPublish$/,/^(/s/(G pos) serial/(G (BiS pos)) serial/'
+change_conclusion ZdkPublish '/^(check ZdkPublish$/,/^(/s/(G (BiS pos)) j/(G (BiS pos)) serial/'
+change_conclusion ZdkPublish '/^(check ZdkPublish$/,/^(/s/o t G pos serial/o s G pos serial/'
+change_conclusion ZdkPublish '/^(check ZdkPublish$/,/^(/s/o t G pos serial/o t G pos j/'
+mutate publishrow-path-bucket-earlier '/^(thm ZdkFrame$/,/^(/s/history (ZdjBuckets o s F pos serial)/history (ZdjBuckets t s F pos serial)/' ZdkFrame
+mutate publishrow-path-bucket-live '/^(thm ZdkFrame$/,/^(/s/keep (Pi u MsWord (-> (McLive s u) (McLive t u)))/keep (Pi u MsWord (-> (McLive t u) (McLive s u)))/' ZdkFrame
+mutate publishrow-path-bucket-serial '/^(thm ZdkFrame$/,/^(/s/same (McWordEq (F pos) (G pos))/same (McWordEq (F pos) (F pos))/' ZdkFrame
+mutate publishrow-path-bucket-handle '/^(thm ZdkFrame$/,/^(/s/head (McWordEq (F (BiS pos)) (G (BiS pos)))/head (McWordEq (F (BiS pos)) (G pos))/' ZdkFrame
+mutate publishrow-path-bucket-words '/^(thm ZdkFrame$/,/^(/s/keep same head/keep head same/' ZdkFrame
+mutate publishrow-path-bucket-arena '/^(thm ZdkFrame$/,/^(/s/frame s F t G/frame s F s G/' ZdkFrame
+mutate publishrow-path-bucket-buffer '/^(thm ZdkFrame$/,/^(/s/frame s F t G/frame s G t G/' ZdkFrame
+mutate publishrow-path-bucket-step '/^(thm ZdkFrame$/,/^(/s/history P base publish frame/history P base frame publish/' ZdkFrame
+change_conclusion ZdkFrame '/^(check ZdkFrame$/,/^(/s/o s F pos serial/o t F pos serial/'
+change_conclusion ZdkFrame '/^(check ZdkFrame$/,/^(/s/(McLive s u) (McLive t u)/(McLive t u) (McLive s u)/'
+change_conclusion ZdkFrame '/^(check ZdkFrame$/,/^(/s/(F pos) (G pos)/(F pos) (F pos)/'
+change_conclusion ZdkFrame '/^(check ZdkFrame$/,/^(/s/(F (BiS pos)) (G (BiS pos))/(G (BiS pos)) (G (BiS pos))/'
+change_conclusion ZdkFrame '/^(check ZdkFrame$/,/^(/s/o t G pos serial/o t F pos serial/'
+change_conclusion ZdkFrame '/^(check ZdkFrame$/,/^(/s/o t G pos serial/o t G (BiS pos) serial/'
+mutate publishrow-path-update-position '/^(thm ZdkUpdate$/,/^(/s/let p (at i BiZ)/let p (at i Pk1)/' ZdkUpdate
+mutate publishrow-path-update-selectors '/^(thm ZdkUpdate$/,/^(/s/BiCompare inj sep i k ni nk/BiCompare inj sep k i nk ni/' ZdkUpdate
+mutate publishrow-path-update-distinct '/^(thm ZdkUpdate$/,/^(/s/fn diff (BiNe i k)/fn diff (BiNe k i)/' ZdkUpdate
+mutate publishrow-path-update-same '/^(thm ZdkUpdate$/,/^(/s/same after/same (fn n BiI (ZdjBuckets o s F (at n BiZ) serial))/' ZdkUpdate
+mutate publishrow-path-update-target '/^(thm ZdkUpdate$/,/^(/s/ZdkHere inj sep at i F/ZdkHere inj sep at k F/' ZdkUpdate
+mutate publishrow-path-update-head '/^(thm ZdkUpdate$/,/^(/s/pick serial j stride ni mux/pick j serial stride ni mux/' ZdkUpdate
+mutate publishrow-path-update-stamp '/^(thm ZdkUpdate$/,/^(/s/ZdkPublish o s t p F G serial j/ZdkPublish o s t p F G j serial/' ZdkUpdate
+mutate publishrow-path-update-publish '/^(thm ZdkUpdate$/,/^(/s/ZdkPublish o s t p F G/ZdkPublish o s t p G F/' ZdkUpdate
+mutate publishrow-path-update-previous '/^(thm ZdkUpdate$/,/^(/s/before i ni/before k nk/' ZdkUpdate
+mutate publishrow-path-update-growth '/^(thm ZdkUpdate$/,/^(/s/(before i ni) grew/(before i ni) mux/' ZdkUpdate
+mutate publishrow-path-update-preserve '/^(thm ZdkUpdate$/,/^(/s/(before k nk) keep/(before k nk) live/' ZdkUpdate
+mutate publishrow-path-update-earlier '/^(thm ZdkUpdate$/,/^(/s/before k nk/before i ni/' ZdkUpdate
+mutate publishrow-path-update-disjoint '/^(thm ZdkUpdate$/,/^(/s/ZdkOther inj sep at i k/ZdkOther inj sep at k i/' ZdkUpdate
+mutate publishrow-path-update-offset '/^(thm ZdkUpdate$/,/^(/s/ZdkFrame o s t (at k BiZ)/ZdkFrame o s t p/' ZdkUpdate
+mutate publishrow-path-update-frame '/^(thm ZdkUpdate$/,/^(/s/(at k BiZ) F G serial/(at k BiZ) G F serial/' ZdkUpdate
+change_conclusion ZdkUpdate '/^(check ZdkUpdate$/,/^(/s/(JfStride at Pk2)/(JfStride at Pk1)/'
+change_conclusion ZdkUpdate '/^(check ZdkUpdate$/,/^(/s/(CxPick pick)//'
+change_conclusion ZdkUpdate '/^(check ZdkUpdate$/,/^(/s/(BiNat i)//'
+change_conclusion ZdkUpdate '/^(check ZdkUpdate$/,/^(/s/(RwGrew s t j)//'
+change_conclusion ZdkUpdate '/^(check ZdkUpdate$/,/^(/s/(RwGrew s t j)/(RwGrew s t serial)/'
+change_conclusion ZdkUpdate '/^(check ZdkUpdate$/,/^(/s/(ZdjBuckets o s F (at k BiZ) serial)/(ZdjBuckets o s F (at i BiZ) serial)/'
+change_conclusion ZdkUpdate '/^(check ZdkUpdate$/,/^(/s/(CxPut pick F p serial)/(CxPut pick F p j)/'
+change_conclusion ZdkUpdate '/^(check ZdkUpdate$/,/^(/s/(BiS p) j)/p j)/'
+change_conclusion ZdkUpdate '/^(check ZdkUpdate$/,/^(/s/(ZdjBuckets o t G (at k BiZ) serial)/(ZdjBuckets o t F (at k BiZ) serial)/'
+change_conclusion ZdkUpdate '/^(check ZdkUpdate$/,/^(/s/(ZdjBuckets o t G (at k BiZ) serial)/(ZdjBuckets o t G (at k Pk1) serial)/'
+change_conclusion ZdkUpdate '/^(check ZdkUpdate$/,/^(/s/(ZdjBuckets o t G (at k BiZ) serial)/(ZdjBuckets o t G (at k BiZ) j)/'
+mutate publishrow-path-history-origin '/^(thm ZdkInitial$/,/^(/s/    initial))$/    update))/' ZdkInitial
+mutate publishrow-path-history-base-case '/^(thm ZdkInitial$/,/^(/s/initial (P o)/initial (Not (P o))/' ZdkInitial
+mutate publishrow-path-history-pointer '/^(thm ZdkInitial$/,/^(/s/RwPointer a (r Rw8)/RwPointer b (r Rw8)/' ZdkInitial
+mutate publishrow-path-history-start '/^(thm ZdkAppend$/,/^(/s/append s t j row/append o t j row/' ZdkAppend
+mutate publishrow-path-history-end '/^(thm ZdkAppend$/,/^(/s/append s t j row/append s s j row/' ZdkAppend
+mutate publishrow-path-history-address '/^(thm ZdkAppend$/,/^(/s/append s t j row/append s t McZero row/' ZdkAppend
+mutate publishrow-path-history-row '/^(thm ZdkAppend$/,/^(/s/append s t j row/append s t j (m s j)/' ZdkAppend
+mutate publishrow-path-history-prior '/^(thm ZdkAppend$/,/^(/s/(prior P initial append update)/initial/' ZdkAppend
+mutate publishrow-path-history-write '/^(thm ZdkAppend$/,/^(/s/fresh write link/write fresh link/' ZdkAppend
+mutate publishrow-path-history-pointer '/^(thm ZdkAppend$/,/^(/s/link (RwPointer s/link (RwPointer t/' ZdkAppend
+mutate publishrow-path-history-fresh '/^(thm ZdkAppend$/,/^(/s/fresh (RwGrew s t j)/fresh (RwGrew t s j)/' ZdkAppend
+mutate publishrow-path-history-start '/^(thm ZdkIdle$/,/^(/s/update s t (prior/update o t (prior/' ZdkIdle
+mutate publishrow-path-history-end '/^(thm ZdkIdle$/,/^(/s/update s t (prior/update s s (prior/' ZdkIdle
+mutate publishrow-path-history-prior '/^(thm ZdkIdle$/,/^(/s/(prior P initial append update)/initial/' ZdkIdle
+mutate publishrow-path-history-forward '/^(thm ZdkIdle$/,/^(/s/(mp (McLive s u)/(mpr (McLive s u)/' ZdkIdle
+mutate publishrow-path-history-back '/^(thm ZdkIdle$/,/^(/s/(mpr (McLive s u)/(mp (McLive s u)/' ZdkIdle
+mutate publishrow-path-history-row '/^(thm ZdkIdle$/,/^(/s/keep u live/keep McZero live/' ZdkIdle
+mutate publishrow-path-history-link '/^(thm ZdkIdle$/,/^(/s/keep u live/keep u nonzero/' ZdkIdle
+mutate publishrow-path-history-snapshot '/^(thm ZdkIdle$/,/^(/s/(m s u Rw8) (m t u Rw8)/(m s u Rw8) (m s u Rw8)/' ZdkIdle
+change_conclusion ZdkInitial '/^(check ZdkInitial$/,/^(/s/o MsState (ZdjHistory m o o)/o MsState s MsState (ZdjHistory m o s)/'
+change_conclusion ZdkAppend '/^(check ZdkAppend$/,/^(/s/ZdjHistory m o s/ZdjHistory m s o/'
+change_conclusion ZdkAppend '/^(check ZdkAppend$/,/^(/s/RwGrew s t j/RwGrew s s j/'
+change_conclusion ZdkAppend '/^(check ZdkAppend$/,/^(/s/RwWrite m s t j row/RwWrite m t s j row/'
+change_conclusion ZdkAppend '/^(check ZdkAppend$/,/^(/s/RwPointer s (row Rw8)/RwPointer t (row Rw8)/'
+change_conclusion ZdkAppend '/^(check ZdkAppend$/,/^(/s/ZdjHistory m o t/ZdjHistory m t o/'
+change_conclusion ZdkIdle '/^(check ZdkIdle$/,/^(/s/ZdjHistory m o s/ZdjHistory m o o/'
+change_conclusion ZdkIdle '/^(check ZdkIdle$/,/^(/s/Iff (McLive s u)/-> (McLive s u)/'
+change_conclusion ZdkIdle '/^(check ZdkIdle$/,/^(/s/(m t u Rw8)/(m s u Rw8)/'
+change_conclusion ZdkIdle '/^(check ZdkIdle$/,/^(/s/ZdjHistory m o t/ZdjHistory m t o/'
+mutate publishrow-path-grow-end '/^(thm ZdkGrew$/,/^(/s/let pos (at N BiZ)/let pos (at N Pk1)/' ZdkGrew
+mutate publishrow-path-grow-limit '/^(thm ZdkGrew$/,/^(/s/let len (at (BiS N) BiZ)/let len (at N BiZ)/' ZdkGrew
+mutate publishrow-path-grow-word '/^(thm ZdkGrew$/,/^(/s/range (JwRange word idx (at (BiS N) BiZ)/range (JwRange word idx (at N BiZ)/' ZdkGrew
+mutate publishrow-path-grow-row '/^(thm ZdkGrew$/,/^(/s/let inside (JfEarlier at Pk11 N BiZ/let inside (JfEarlier at Pk11 N Pk1/' ZdkGrew
+mutate publishrow-path-grow-next '/^(thm ZdkGrew$/,/^(/s/N BiZ (BiS N) BiZ stride/N BiZ N BiZ stride/' ZdkGrew
+mutate publishrow-path-grow-natural '/^(thm ZdkGrew$/,/^(/s/JfNat at Pk11 N BiZ/JfNat at Pk11 (BiS N) BiZ/' ZdkGrew
+mutate publishrow-path-grow-extend '/^(thm ZdkGrew$/,/^(/s/RwLength inj sep s t addr N size/RwLength inj sep t s addr N size/' ZdkGrew
+mutate publishrow-path-grow-count '/^(thm ZdkGrew$/,/^(/s/t addr N size/t addr (BiS N) size/' ZdkGrew
+mutate publishrow-path-grow-old '/^(thm ZdkGrew$/,/^(/s/old (RwLayout s addr N)/old (RwLayout s addr (BiS N))/' ZdkGrew
+mutate publishrow-path-grow-new '/^(thm ZdkGrew$/,/^(/s/new (RwLayout t addr (BiS N))/new (RwLayout s addr (BiS N))/' ZdkGrew
+mutate publishrow-path-grow-alias '/^(thm ZdkGrew$/,/^(/s/equal (McWordEq (addr i) (addr N))/equal (McWordEq (addr N) (addr i))/' ZdkGrew
+mutate publishrow-path-grow-offset '/^(thm ZdkGrew$/,/^(/s/let base (at i BiZ)/let base (at N BiZ)/' ZdkGrew
+mutate publishrow-path-grow-before '/^(thm ZdkGrew$/,/^(/s/JfEarlier at Pk11 i BiZ N BiZ/JfEarlier at Pk11 i BiZ i BiZ/' ZdkGrew
+mutate publishrow-path-grow-prior '/^(thm ZdkGrew$/,/^(/s/BiEarlier base pos len/BiEarlier pos base len/' ZdkGrew
+mutate publishrow-path-grow-range '/^(thm ZdkGrew$/,/^(/s/(range base prior) (range pos inside)/(range pos inside) (range base prior)/' ZdkGrew
+mutate publishrow-path-grow-encoded '/^(thm ZdkGrew$/,/^(/s/JwInject word idx base pos/JwInject word idx pos base/' ZdkGrew
+mutate publishrow-path-grow-strict '/^(thm ZdkGrew$/,/^(/s/base pos nat before alias/base pos nat prior alias/' ZdkGrew
+mutate publishrow-path-grow-conclusion '/^(thm ZdkGrew$/,/^(/s/alias (BiEq i N)/alias (BiEq N i)/' ZdkGrew
+mutate publishrow-path-grow-layout '/^(thm ZdkGrew$/,/^(/s/old new/new old/' ZdkGrew
+change_conclusion ZdkGrew '/^(check ZdkGrew$/,/^(/s/(JfStride at Pk11)/(JfStride at Pk3)/'
+change_conclusion ZdkGrew '/^(check ZdkGrew$/,/^(/s/(BiNat N)/(BiNat (BiS N))/'
+change_conclusion ZdkGrew '/^(check ZdkGrew$/,/^(/s/(at (BiS N) BiZ)/(at N BiZ)/'
+change_conclusion ZdkGrew '/^(check ZdkGrew$/,/^(/s/(RwLayout s addr N)/(RwLayout s addr (BiS N))/'
+change_conclusion ZdkGrew '/^(check ZdkGrew$/,/^(/s/(RwLayout t addr (BiS N))/(RwLayout t addr N)/'
+change_conclusion ZdkGrew '/^(check ZdkGrew$/,/^(/s/(RwGrew s t (addr N))/(RwGrew t s (addr N))/'
+change_conclusion ZdkGrew '/^(check ZdkGrew$/,/^(/s/(RwGrew s t (addr N))/(RwGrew s t (addr (BiS N)))/'
+change_conclusion ZdkGrew '/^(check ZdkGrew$/,/^(/s/(RwGrew s t (addr N))/(RwGrew s t (word N))/'
+mutate publishrow-path-keep-each-query '/^(thm ZdkEach$/,/^(/s/goal u)/goal j)/' ZdkEach
+mutate publishrow-path-keep-each-decision '/^(thm ZdkEach$/,/^(/s/decide u live/decide j live/' ZdkEach
+mutate publishrow-path-keep-each-visible '/^(thm ZdkEach$/,/^(/s/others u live diff/others u diff live/' ZdkEach
+mutate publishrow-path-keep-each-case '/^(thm ZdkEach$/,/^(/s/same goal/same (fn i MsWord (prop i (m s i)))/' ZdkEach
+mutate publishrow-path-keep-each-link '/^(thm ZdkEach$/,/^(/s/prop j) (m t j)/prop u) (m t j)/' ZdkEach
+mutate publishrow-path-keep-each-write '/^(thm ZdkEach$/,/^(/s/row write link/row write (RwId (m s j Rw8))/' ZdkEach
+mutate publishrow-path-keep-each-different '/^(thm ZdkEach$/,/^(/s/others u live diff/others j live diff/' ZdkEach
+mutate publishrow-path-keep-each-unchanged '/^(thm ZdkEach$/,/^(/s/(prop u) (m t u) (m s u)/(prop u) (m t u) (m t u)/' ZdkEach
+mutate publishrow-path-keep-each-read '/^(thm ZdkEach$/,/^(/s/RwId (m s u Rw8)/RwId (m t u Rw8)/' ZdkEach
+mutate publishrow-path-keep-six-row '/^(thm ZdkSix$/,/^(/s/ZcpSet (m s j) w/ZcpSet (m t j) w/' ZdkSix
+mutate publishrow-path-keep-six-column '/^(thm ZdkSix$/,/^(/s/ZcpSet (m s j) w/ZcwSet (m s j) w/' ZdkSix
+mutate publishrow-path-keep-six-state '/^(thm ZdkSix$/,/^(/s/ZdkEach m s t j/ZdkEach m t s j/' ZdkSix
+mutate publishrow-path-keep-six-address '/^(thm ZdkSix$/,/^(/s/ZdkEach m s t j/ZdkEach m s t w/' ZdkSix
+mutate publishrow-path-keep-six-prior '/^(thm ZdkSix$/,/^(/s/RwId (m s j Rw8)/RwId (m t j Rw8)/' ZdkSix
+mutate publishrow-path-keep-six-offset '/^(thm ZdkSix$/,/^(/s/RwId (m s j Rw8)/RwId (m s j Rw6)/' ZdkSix
+mutate publishrow-path-keep-six-store '/^(thm ZdkSix$/,/^(/s/write (RwSame (m t j) row)/write (RwSame (m t w) row)/' ZdkSix
+mutate publishrow-path-keep-seven-row '/^(thm ZdkSeven$/,/^(/s/ZcwSet (m s j) w/ZcwSet (m t j) w/' ZdkSeven
+mutate publishrow-path-keep-seven-column '/^(thm ZdkSeven$/,/^(/s/ZcwSet (m s j) w/ZcpSet (m s j) w/' ZdkSeven
+mutate publishrow-path-keep-seven-state '/^(thm ZdkSeven$/,/^(/s/ZdkEach m s t j/ZdkEach m t s j/' ZdkSeven
+mutate publishrow-path-keep-seven-address '/^(thm ZdkSeven$/,/^(/s/ZdkEach m s t j/ZdkEach m s t w/' ZdkSeven
+mutate publishrow-path-keep-seven-prior '/^(thm ZdkSeven$/,/^(/s/RwId (m s j Rw8)/RwId (m t j Rw8)/' ZdkSeven
+mutate publishrow-path-keep-seven-offset '/^(thm ZdkSeven$/,/^(/s/RwId (m s j Rw8)/RwId (m s j Rw7)/' ZdkSeven
+mutate publishrow-path-keep-seven-store '/^(thm ZdkSeven$/,/^(/s/write (RwSame (m t j) row)/write (RwSame (m t w) row)/' ZdkSeven
+change_conclusion ZdkEach '/^(check ZdkEach$/,/^(/s/(row Rw8)/(m s j Rw8)/'
+change_conclusion ZdkEach '/^(check ZdkEach$/,/^(/s/RwSame (m t j) row/RwSame (m s j) row/'
+change_conclusion ZdkSix '/^(check ZdkSix$/,/^(/s/ZcpPut m s t j w/ZcwPut m s t j w/'
+change_conclusion ZdkSix '/^(check ZdkSix$/,/^(/s/m t u Rw8/m t u Rw6/'
+change_conclusion ZdkSix '/^(check ZdkSix$/,/^(/s/m s u Rw8/m s j Rw8/'
+change_conclusion ZdkSix '/^(check ZdkSix$/,/^(/s/McLive s u/McLive t u/'
+change_conclusion ZdkSix '/^(check ZdkSix$/,/^(/s/(Not (McWordEq j u))/(McWordEq j u)/'
+change_conclusion ZdkSeven '/^(check ZdkSeven$/,/^(/s/ZcwPut m s t j w/ZcpPut m s t j w/'
+change_conclusion ZdkSeven '/^(check ZdkSeven$/,/^(/s/m t u Rw8/m t u Rw7/'
+change_conclusion ZdkSeven '/^(check ZdkSeven$/,/^(/s/m s u Rw8/m s j Rw8/'
+change_conclusion ZdkSeven '/^(check ZdkSeven$/,/^(/s/McLive s u/McLive t u/'
+change_conclusion ZdkSeven '/^(check ZdkSeven$/,/^(/s/(Not (McWordEq j u))/(McWordEq j u)/'
+mutate publishrow-path-start-generation '/^(thm ZdkStart$/,/^(/s/ZdkBase o F (at k BiZ) serial/ZdkBase o F (at k BiZ) McZero/' ZdkStart
+mutate publishrow-path-start-column '/^(thm ZdkStart$/,/^(/s/ZdkBase o F (at k BiZ) serial/ZdkBase o F (at k (BiS BiZ)) serial/' ZdkStart
+mutate publishrow-path-start-position '/^(thm ZdkStart$/,/^(/s/ZdkBase o F (at k BiZ) serial/ZdkBase o F (at BiZ BiZ) serial/' ZdkStart
+mutate publishrow-path-start-history '/^(thm ZdkStart$/,/^(/s/(ZdkInitial m o)/(ZdkBase o F BiZ serial)/' ZdkStart
+mutate publishrow-path-start-cold '/^(thm ZdkStart$/,/^(/s/cold k nk/cold BiZ nk/' ZdkStart
+mutate publishrow-path-start-stamp '/^(thm ZdkStart$/,/^(/s/(ZdjBuckets o o F (at k BiZ) serial)/(ZdjBuckets o o F (at k BiZ) McZero)/' ZdkStart
+change_conclusion ZdkStart '/^(check ZdkStart$/,/^(/s/(Not (McWordEq (F (at k BiZ)) serial))/(McWordEq (F (at k BiZ)) serial)/'
+change_conclusion ZdkStart '/^(check ZdkStart$/,/^(/s/(F (at k BiZ))/(F (at k (BiS BiZ)))/'
+change_conclusion ZdkStart '/^(check ZdkStart$/,/^(/s/(McWordEq (F (at k BiZ)) serial)/(McWordEq (F (at k BiZ)) McZero)/'
+change_conclusion ZdkStart '/^(check ZdkStart$/,/^(/s/(ZdkStable m at serial o o F)/(ZdkStable m at McZero o o F)/'
+change_conclusion ZdkStart '/^(check ZdkStart$/,/^(/s/(BiNat k)/(BiLe k BiZ)/'
+mutate publishrow-model-start-history '/^(def ZdkStable /,/^(/s/(ZdjHistory m o s)/(ZdjBuckets o s F BiZ serial)/' ZdkStart
+mutate publishrow-model-start-bound '/^(def ZdkStable /,/^(/s/(BiNat k)/(BiLe k BiZ)/' ZdkStart
+mutate publishrow-model-start-natural '/^(def ZdkStable /,/^(/s/(BiNat k)/(BiNat (BiS k))/' ZdkStart
+mutate publishrow-model-start-index '/^(def ZdkStable /,/^(/s/(at k BiZ)/(at BiZ BiZ)/' ZdkStart
+mutate publishrow-model-start-column '/^(def ZdkStable /,/^(/s/(at k BiZ)/(at k (BiS BiZ))/' ZdkStart
+mutate publishrow-model-start-stamp '/^(def ZdkStable /,/^(/s/(at k BiZ) serial/(at k BiZ) McZero/' ZdkStart
+mutate publishrow-path-link-generation '/^(thm ZdkLink$/,/^(/s/let stamp (McWordEq (F p) serial/let stamp (McWordEq (F (BiS p)) serial/' ZdkLink
+mutate publishrow-path-link-adjacent '/^(thm ZdkLink$/,/^(/s/let current (McWordEq (F (BiS p)) chain/let current (McWordEq (F p) chain/' ZdkLink
+mutate publishrow-path-link-ordered '/^(thm ZdkLink$/,/^(/s/let current (McWordEq (F (BiS p)) chain/let current (McWordEq chain (F (BiS p))/' ZdkLink
+mutate publishrow-path-link-zero '/^(thm ZdkLink$/,/^(/s/let stale (McWordEq McZero chain/let stale (McWordEq serial chain/' ZdkLink
+mutate publishrow-path-link-output '/^(thm ZdkLink$/,/^(/s/selected (RwPointer s chain)/selected (RwPointer s serial)/' ZdkLink
+mutate publishrow-path-link-state '/^(thm ZdkLink$/,/^(/s/eq (RwPointer s)/eq (RwPointer o)/' ZdkLink
+mutate publishrow-path-link-history '/^(thm ZdkLink$/,/^(/s/ZdjBucket o s F p serial/ZdjBucket s o F p serial/' ZdkLink
+mutate publishrow-path-link-bucket '/^(thm ZdkLink$/,/^(/s/ZdjBucket o s F p serial/ZdjBucket o s F (BiS p) serial/' ZdkLink
+mutate publishrow-path-link-select '/^(thm ZdkLink$/,/^(/s/ZdjBucket o s F p serial/ZdjBucket o s F p chain/' ZdkLink
+mutate publishrow-path-link-guard '/^(thm ZdkLink$/,/^(/s/serial prior same/serial prior eq/' ZdkLink
+mutate publishrow-path-link-stale '/^(thm ZdkLink$/,/^(/s/right (Not stamp) stale miss/left (Not stamp) stale miss/' ZdkLink
+mutate publishrow-path-link-origin '/^(thm ZdkLink$/,/^(/s/RwEmptyBucket s/RwEmptyBucket o/' ZdkLink
+change_conclusion ZdkLink '/^(check ZdkLink$/,/^(/s/(ZdjBuckets o s F p serial)//'
+change_conclusion ZdkLink '/^(check ZdkLink$/,/^(/s/(ZdjBuckets o s F p serial)/(ZdjBuckets o o F p serial)/'
+change_conclusion ZdkLink '/^(check ZdkLink$/,/^(/s/(ZdkSelect F p serial chain)//'
+change_conclusion ZdkLink '/^(check ZdkLink$/,/^(/s/(ZdkSelect F p serial chain)/(ZdkSelect F (BiS p) serial chain)/'
+change_conclusion ZdkLink '/^(check ZdkLink$/,/^(/s/(ZdkSelect F p serial chain)/(ZdkSelect F p chain serial)/'
+change_conclusion ZdkLink '/^(check ZdkLink$/,/^(/s/(RwPointer s/(RwPointer o/'
+change_conclusion ZdkLink '/^(check ZdkLink$/,/^(/s/loose free chain one/loose free serial one/'
+change_conclusion ZdkLink '/^(check ZdkLink$/,/^(/s/Rw8/Rw1/'
+mutate publishrow-path-touch-history '/^(thm ZdkTouch$/,/^(/s/ZdkIdle m o s t/ZdkIdle m s o t/' ZdkTouch
+mutate publishrow-path-touch-exit '/^(thm ZdkTouch$/,/^(/s/ZdkIdle m o s t/ZdkIdle m o s s/' ZdkTouch
+mutate publishrow-path-touch-links '/^(thm ZdkTouch$/,/^(/s/path domain link/path domain domain/' ZdkTouch
+mutate publishrow-path-touch-source '/^(thm ZdkTouch$/,/^(/s/ZdkFrame o s t/ZdkFrame o t s/' ZdkTouch
+mutate publishrow-path-touch-position '/^(thm ZdkTouch$/,/^(/s/ZdkFrame o s t pos/ZdkFrame o s t (BiS pos)/' ZdkTouch
+mutate publishrow-path-touch-serial '/^(thm ZdkTouch$/,/^(/s/pos F F serial/pos F F j/' ZdkTouch
+mutate publishrow-path-touch-bucket '/^(thm ZdkTouch$/,/^(/s/active k nat/active BiZ nat/' ZdkTouch
+mutate publishrow-path-touch-forward '/^(thm ZdkTouch$/,/^(/s/mp (McLive s u)/mpr (McLive s u)/' ZdkTouch
+mutate publishrow-path-touch-stamp '/^(thm ZdkTouch$/,/^(/s/(RwId (F pos))/(RwId (F (BiS pos)))/' ZdkTouch
+mutate publishrow-path-touch-head '/^(thm ZdkTouch$/,/^(/s/(RwId (F (BiS pos)))/(RwId (F pos))/' ZdkTouch
+mutate publishrow-path-touch-six '/^(thm ZdkTouch$/,/^(/s/ZdkSix m s t/ZdkSeven m s t/' ZdkTouch
+mutate publishrow-path-touch-seven '/^(thm ZdkTouch$/,/^(/s/ZdkSeven m s t/ZdkSix m s t/' ZdkTouch
+mutate publishrow-path-touch-six-position '/^(thm ZdkTouch$/,/^(/s/ZdkSix m s t j w/ZdkSix m s t w j/' ZdkTouch
+mutate publishrow-path-touch-seven-position '/^(thm ZdkTouch$/,/^(/s/ZdkSeven m s t j w/ZdkSeven m s t w j/' ZdkTouch
+mutate publishrow-path-touch-six-target '/^(thm ZdkTouch$/,/^(/s/ZdkSix m s t/ZdkSix m t s/' ZdkTouch
+mutate publishrow-path-touch-seven-target '/^(thm ZdkTouch$/,/^(/s/ZdkSeven m s t/ZdkSeven m t s/' ZdkTouch
+mutate publishrow-path-touch-offset '/^(thm ZdkTouch$/,/^(/s/ZcwSet (m s j) w/ZcpSet (m s j) w/' ZdkTouch
+mutate publishrow-path-touch-live '/^(thm ZdkTouch$/,/^(/s/step domain (ZdkSix/step others (ZdkSix/' ZdkTouch
+mutate publishrow-path-touch-decision '/^(thm ZdkTouch$/,/^(/s/w decide seven/w domain seven/' ZdkTouch
+change_conclusion ZdkTouch '/^(check ZdkTouch$/,/^(/s/at serial o s F/at serial o o F/'
+change_conclusion ZdkTouch '/^(check ZdkTouch$/,/^(/s/at serial o t F/at serial t o F/'
+change_conclusion ZdkTouch '/^(check ZdkTouch$/,/^(/s/at serial o t F/at j o t F/'
+change_conclusion ZdkTouch '/^(check ZdkTouch$/,/^(/s/at serial o t F/at serial o t (fn i BiI (F (BiS i)))/'
+change_conclusion ZdkTouch '/^(check ZdkTouch$/,/^(/s/McLive s u/McLive t u/'
+change_conclusion ZdkTouch '/^(check ZdkTouch$/,/^(/s/McWordEq j u/McWordEq w u/'
+change_conclusion ZdkTouch '/^(check ZdkTouch$/,/^(/s/ZcwPut m s t j w/ZcwPut m t s j w/'
+change_conclusion ZdkTouch '/^(check ZdkTouch$/,/^(/s/ZcpPut m s t j w/ZcpPut m s t w j/'
+mutate publishrow-path-intern-query '/^(thm ZdkAttempt$/,/^(/s/ZcpGate word row x y/ZcpGate word row y x/' ZdkAttempt
+mutate publishrow-path-intern-generation '/^(thm ZdkAttempt$/,/^(/s/McWordEq (slots pos) serial/McWordEq (slots pos) j/' ZdkAttempt
+mutate publishrow-path-intern-probe '/^(thm ZdkAttempt$/,/^(/s/ZdkProbe m s slots/ZdkProbe m t slots/' ZdkAttempt
+mutate publishrow-path-intern-result '/^(thm ZdkAttempt$/,/^(/s/serial test j/serial test x/' ZdkAttempt
+mutate publishrow-path-intern-branch '/^(thm ZdkAttempt$/,/^(/s/hit (inl/hit (inr/' ZdkAttempt
+mutate publishrow-path-intern-address '/^(thm ZdkAttempt$/,/^(/s/test (slots (BiS pos)) j/test (slots pos) j/' ZdkAttempt
+mutate publishrow-path-intern-inactive '/^(thm ZdkAttempt$/,/^(/s/test McZero j/test serial j/' ZdkAttempt
+mutate publishrow-path-intern-return '/^(thm ZdkAttempt$/,/^(/s/kept (MsReturn s t)/kept (MsReturn t s)/' ZdkAttempt
+mutate publishrow-path-intern-chain '/^(thm ZdkAttempt$/,/^(/s/fresh loose free chain/fresh loose free McZero/' ZdkAttempt
+mutate publishrow-path-intern-selection '/^(thm ZdkAttempt$/,/^(/s/selected (ZdkSelect slots pos serial chain)/selected (ZdkSelect slots pos serial j)/' ZdkAttempt
+mutate publishrow-path-intern-metadata '/^(thm ZdkAttempt$/,/^(/s/fresh loose free chain/fresh free loose chain/' ZdkAttempt
+mutate publishrow-path-intern-write '/^(thm ZdkAttempt$/,/^(/s/write (RwWrite m s t j/write (RwWrite m s t x/' ZdkAttempt
+mutate publishrow-path-intern-new-row '/^(thm ZdkAttempt$/,/^(/s/three write/three selected/' ZdkAttempt
+change_conclusion ZdkAttempt '/^(check ZdkAttempt$/,/^(/s/ZdkIntern word m s t/ZdkIntern word m t s/'
+change_conclusion ZdkAttempt '/^(check ZdkAttempt$/,/^(/s/ZdjAttempt word m s t/ZdjAttempt word m s s/'
+change_conclusion ZdkAttempt '/^(check ZdkAttempt$/,/^(/s/ZdjAttempt word m s t slots pos serial x y j/ZdjAttempt word m s t slots pos serial y x j/'
+change_conclusion ZdkAttempt '/^(check ZdkAttempt$/,/^(/s/ZdjAttempt word m s t slots pos serial x y j/ZdjAttempt word m s t slots pos serial x y x/'
+change_conclusion ZdkAttempt '/^(check ZdkAttempt$/,/^(/s/ZdkIntern word m s t slots pos serial/ZdkIntern word m s t slots (BiS pos) serial/'
+change_conclusion ZdkAttempt '/^(check ZdkAttempt$/,/^(/s/ZdjAttempt word m s t slots pos serial/ZdjAttempt word m s t slots pos y/'
+mutate publishrow-model-intern-old '/^(def ZdkIntern /,/^(/s/ZdkProbe m s slots/ZdkProbe m t slots/' ZdkAttempt
+mutate publishrow-model-intern-query '/^(def ZdkIntern /,/^(/s/word row x y/word row y x/' ZdkAttempt
+mutate publishrow-model-intern-serial '/^(def ZdkIntern /,/^(/s/slots pos serial (fn/slots pos j (fn/' ZdkAttempt
+mutate publishrow-model-intern-response '/^(def ZdkIntern /,/^(/s/(MsReturn s t)/(MsReturn t s)/' ZdkAttempt
+mutate publishrow-model-intern-active '/^(def ZdkIntern /,/^(/s/ZdkSelect slots pos serial chain/ZdkSelect slots (BiS pos) serial chain/' ZdkAttempt
+mutate publishrow-model-intern-selected '/^(def ZdkIntern /,/^(/s/ZdkSelect slots pos serial chain/ZdkSelect slots pos serial j/' ZdkAttempt
+mutate publishrow-model-intern-prestate '/^(def ZdkIntern /,/^(/s/RwWrite m s t j/RwWrite m t t j/' ZdkAttempt
+mutate publishrow-model-intern-written '/^(def ZdkIntern /,/^(/s/RwWrite m s t j/RwWrite m s t x/' ZdkAttempt
+mutate publishrow-model-intern-operands '/^(def ZdkIntern /,/^(/s/(word Pk16) x y McZero/(word Pk16) y x McZero/' ZdkAttempt
+mutate publishrow-model-intern-link '/^(def ZdkIntern /,/^(/s/loose free chain one/loose free McZero one/' ZdkAttempt
+mutate publishrow-path-next-projection '/^(thm ZdkNext$/,/^(/s/let G (ZdkCommit pick F p serial (addr N)/let G (ZdkCommit pick F p serial chain/' ZdkNext
+mutate publishrow-path-next-generation '/^(thm ZdkNext$/,/^(/s/let G (ZdkCommit pick F p serial/let G (ZdkCommit pick F p chain/' ZdkNext
+mutate publishrow-path-next-width '/^(thm ZdkNext$/,/^(/s/ZdkGrew inj sep word idx a N/ZdkGrew inj sep word idx at N/' ZdkNext
+mutate publishrow-path-next-extension '/^(thm ZdkNext$/,/^(/s/a N s t rows size range/a N t s rows size range/' ZdkNext
+mutate publishrow-path-next-layout '/^(thm ZdkNext$/,/^(/s/rows size range old new/rows size range new old/' ZdkNext
+mutate publishrow-path-next-history '/^(thm ZdkNext$/,/^(/s/fn history (ZdjHistory m o s)/fn history (ZdjHistory m o t)/' ZdkNext
+mutate publishrow-path-next-row '/^(thm ZdkNext$/,/^(/s/let row (RwAStore k x y z/let row (RwAStore k y x z/' ZdkNext
+mutate publishrow-path-next-link '/^(thm ZdkNext$/,/^(/s/let row (RwAStore k x y z loose free chain/let row (RwAStore k x y z loose free serial/' ZdkNext
+mutate publishrow-path-next-predecessor '/^(thm ZdkNext$/,/^(/s/ZdkLink o s F p serial/ZdkLink o t F p serial/' ZdkNext
+mutate publishrow-path-next-slot '/^(thm ZdkNext$/,/^(/s/ZdkLink o s F p serial/ZdkLink o s F (BiS p) serial/' ZdkNext
+mutate publishrow-path-next-selected '/^(thm ZdkNext$/,/^(/s/serial k x y z loose free chain/serial k x y z loose free (addr N)/' ZdkNext
+mutate publishrow-path-next-fresh '/^(thm ZdkNext$/,/^(/s/ZdkAppend m o s t (addr N)/ZdkAppend m o s t chain/' ZdkNext
+mutate publishrow-path-next-previous '/^(thm ZdkNext$/,/^(/s/row history grow write link/row prior grow write link/' ZdkNext
+mutate publishrow-path-next-append '/^(thm ZdkNext$/,/^(/s/row history grow write link/row history grow link write/' ZdkNext
+mutate publishrow-path-next-bucket '/^(thm ZdkNext$/,/^(/s/ZdkUpdate inj sep at o s t F/ZdkUpdate inj sep at o s t G/' ZdkNext
+mutate publishrow-path-next-offset '/^(thm ZdkNext$/,/^(/s/serial i (addr N) stride mux/serial N (addr N) stride mux/' ZdkNext
+mutate publishrow-path-next-publish '/^(thm ZdkNext$/,/^(/s/serial i (addr N) stride mux/serial i chain stride mux/' ZdkNext
+mutate publishrow-path-next-invariant '/^(thm ZdkNext$/,/^(/s/ni grow all/ni grow history/' ZdkNext
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(JfStride at Pk2)/(JfStride at Pk1)/'
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(CxPick pick)//'
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(ZdkStable m at serial o s F)/(ZdkStable m at serial o t F)/'
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(BiNat i)//'
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(JfStride a Pk11)/(JfStride a Pk2)/'
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(a (BiS N) BiZ)/(a N BiZ)/'
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(RwLayout t addr (BiS N))/(RwLayout t addr N)/'
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(ZdkSelect F p serial chain)//'
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(RwWrite m s t (addr N)/(RwWrite m s t (addr (BiS N))/'
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(RwAStore k x y z loose free chain/(RwAStore k x y z loose free serial/'
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(ZdkStable m at serial o t/(ZdkStable m at serial o s/'
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(ZdkCommit pick F p serial (addr N))/(ZdkCommit pick F p serial chain)/'
+change_conclusion ZdkNext '/^(check ZdkNext$/,/^(/s/(ZdkCommit pick F p serial (addr N))/(ZdkCommit pick F (BiS p) serial (addr N))/'
+mutate publishrow-model-trace-origin '/^(def ZdkTrace /,/^(/s/(I o first)/(I last first)/' ZdkSafe
+mutate publishrow-model-trace-initial '/^(def ZdkTrace /,/^(/s/(I o first)/(I o slots)/' ZdkSafe
+mutate publishrow-model-trace-row-base '/^(def ZdkTrace /,/^(/s/let addr (FvAddr word a)/let addr (FvAddr word at)/' ZdkSafe
+mutate publishrow-model-trace-select-address '/^(def ZdkTrace /,/^(/s/let p (at i BiZ)/let p (at i Pk1)/' ZdkSafe
+mutate publishrow-model-trace-prior '/^(def ZdkTrace /,/^(/s/(I s F) (BiNat i)/(I t F) (BiNat i)/' ZdkSafe
+mutate publishrow-model-trace-stride '/^(def ZdkTrace /,/^(/s/JfStride a Pk11/JfStride a Pk2/' ZdkSafe
+mutate publishrow-model-trace-length '/^(def ZdkTrace /,/^(/s/(a (BiS N) BiZ)/(a N BiZ)/' ZdkSafe
+mutate publishrow-model-trace-layout '/^(def ZdkTrace /,/^(/s/(RwLayout t addr (BiS N))/(RwLayout t addr N)/' ZdkSafe
+mutate publishrow-model-trace-stamp '/^(def ZdkTrace /,/^(/s/ZdkSelect F p serial chain/ZdkSelect F p chain serial/' ZdkSafe
+mutate publishrow-model-trace-chain '/^(def ZdkTrace /,/^(/s/loose free chain one/loose free McZero one/' ZdkSafe
+mutate publishrow-model-trace-write '/^(def ZdkTrace /,/^(/s/RwWrite m s t (addr N)/RwWrite m s t (addr (BiS N))/' ZdkSafe
+mutate publishrow-model-trace-commit '/^(def ZdkTrace /,/^(/s/ZdkCommit pick F p serial (addr N)/ZdkCommit pick F p serial chain/' ZdkSafe
+mutate publishrow-model-trace-bucket '/^(def ZdkTrace /,/^(/s/ZdkCommit pick F p serial/ZdkCommit pick F (BiS p) serial/' ZdkSafe
+mutate publishrow-model-trace-generation '/^(def ZdkTrace /,/^(/s/ZdkCommit pick F p serial/ZdkCommit pick F p k/' ZdkSafe
+mutate publishrow-model-trace-publish-state '/^(def ZdkTrace /,/^(/s/(I t (ZdkCommit/(I s (ZdkCommit/' ZdkSafe
+mutate publishrow-model-trace-head '/^(def ZdkTrace /,/^(/s/ZcpPut m s t j w/ZcpPut m s t w j/' ZdkSafe
+mutate publishrow-model-trace-type '/^(def ZdkTrace /,/^(/s/ZcwPut m s t j w/ZcwPut m t s j w/' ZdkSafe
+mutate publishrow-model-trace-memo '/^(def ZdkTrace /,/^(/s/(I t F)/(I t first)/' ZdkSafe
+mutate publishrow-model-trace-result '/^(def ZdkTrace /,/^(/s/(I last slots)/(I last first)/' ZdkSafe
+mutate publishrow-path-trace-start '/^(thm ZdkSafe$/,/^(/s/ZdkStart m at serial o first cold/ZdkStart m at serial o slots cold/' ZdkSafe
+mutate publishrow-path-trace-cold '/^(thm ZdkSafe$/,/^(/s/cold (Pi k BiI (-> (BiNat k) (Not (McWordEq (first/cold (Pi k BiI (-> (BiNat k) (Not (McWordEq (slots/' ZdkSafe
+mutate publishrow-path-trace-basis '/^(thm ZdkSafe$/,/^(/s/let I (ZdkStable m at serial o)/let I (ZdkStable m at serial last)/' ZdkSafe
+mutate publishrow-path-trace-base '/^(thm ZdkSafe$/,/^(/s/let addr (FvAddr word a)/let addr (FvAddr word at)/' ZdkSafe
+mutate publishrow-path-trace-position '/^(thm ZdkSafe$/,/^(/s/let p (at i BiZ)/let p (at N BiZ)/' ZdkSafe
+mutate publishrow-path-trace-size '/^(thm ZdkSafe$/,/^(/s/size (BiNat N)/size (BiNat i)/' ZdkSafe
+mutate publishrow-path-trace-range '/^(thm ZdkSafe$/,/^(/s/range (JwRange word idx (a (BiS N) BiZ))/range (JwRange word idx (a N BiZ))/' ZdkSafe
+mutate publishrow-path-trace-layout '/^(thm ZdkSafe$/,/^(/s/old (RwLayout s addr N)/old (RwLayout t addr N)/' ZdkSafe
+mutate publishrow-path-trace-selected '/^(thm ZdkSafe$/,/^(/s/selected (ZdkSelect F p serial chain)/selected (ZdkSelect F p serial k)/' ZdkSafe
+mutate publishrow-path-trace-write '/^(thm ZdkSafe$/,/^(/s/write (RwWrite m s t (addr N)/write (RwWrite m t s (addr N)/' ZdkSafe
+mutate publishrow-path-trace-next '/^(thm ZdkSafe$/,/^(/s/m at pick serial word idx o s t F i a N/m at pick serial word idx o t s F i a N/' ZdkSafe
+mutate publishrow-path-trace-row '/^(thm ZdkSafe$/,/^(/s/k x y z loose free chain one two three stride/k x y z loose free one chain two three stride/' ZdkSafe
+mutate publishrow-path-trace-step '/^(thm ZdkSafe$/,/^(/s/ni rows size range old new/ni rows size range new old/' ZdkSafe
+mutate publishrow-path-trace-order '/^(thm ZdkSafe$/,/^(/s/old new selected write/old new write selected/' ZdkSafe
+mutate publishrow-path-trace-edit '/^(thm ZdkSafe$/,/^(/s/update (Or (ZcpPut/update (And (ZcpPut/' ZdkSafe
+mutate publishrow-path-trace-touch '/^(thm ZdkSafe$/,/^(/s/ZdkTouch m at serial o s t F j w/ZdkTouch m at serial o s t F w j/' ZdkSafe
+mutate publishrow-path-trace-prior '/^(thm ZdkSafe$/,/^(/s/ZdkTouch m at serial o s t F j w/ZdkTouch m at serial o s t first j w/' ZdkSafe
+mutate publishrow-path-trace-decision '/^(thm ZdkSafe$/,/^(/s/ZeDecision split word idx j u back/ZeDecision split word idx u j back/' ZdkSafe
+change_conclusion ZdkSafe '/^(check ZdkSafe$/,/^(/s/(JfStride at Pk2)/(JfStride at Pk11)/'
+change_conclusion ZdkSafe '/^(check ZdkSafe$/,/^(/s/(Not (McWordEq (first (at k BiZ)) serial))/(McWordEq (first (at k BiZ)) serial)/'
+change_conclusion ZdkSafe '/^(check ZdkSafe$/,/^(/s/(first (at k BiZ)) serial/(slots (at k BiZ)) serial/'
+change_conclusion ZdkSafe '/^(check ZdkSafe$/,/^(/s/(first (at k BiZ)) serial/(first (at k Pk1)) serial/'
+change_conclusion ZdkSafe '/^(check ZdkSafe$/,/^(/s/o first last slots/last first o slots/'
+change_conclusion ZdkSafe '/^(check ZdkSafe$/,/^(/s/o first last slots/o slots last first/'
+change_conclusion ZdkSafe '/^(check ZdkSafe$/,/^(/s/ZdkStable m at serial o last slots/ZdkStable m at serial o last first/'
+change_conclusion ZdkSafe '/^(check ZdkSafe$/,/^(/s/ZdkStable m at serial o last slots/ZdkStable m at serial last o slots/'
+change_conclusion ZdkSafe '/^(check ZdkSafe$/,/^(/s/ZdkStable m at serial o last slots/ZdkStable m at McZero o last slots/'
+mutate publishrow-path-sound-state '/^(thm ZdkSound$/,/^(/s/(ZdkSafe inj sep m table pick serial word idx o first s slots/(ZdkSafe inj sep m table pick serial word idx o first t slots/' ZdkSound
+mutate publishrow-path-sound-head '/^(thm ZdkSound$/,/^(/s/(ZdkSafe inj sep m table pick serial word idx o first s slots/(ZdkSafe inj sep m table pick serial word idx o slots s first/' ZdkSound
+mutate publishrow-path-sound-stride '/^(thm ZdkSound$/,/^(/s/split back pairs mux cold trace/split back stride mux cold trace/' ZdkSound
+mutate publishrow-path-sound-pair '/^(thm ZdkSound$/,/^(/s/(JfStride table Pk2)/(JfStride table Pk11)/' ZdkSound
+mutate publishrow-path-sound-start '/^(thm ZdkSound$/,/^(/s/(first (table k BiZ))/(slots (table k BiZ))/' ZdkSound
+mutate publishrow-path-sound-at '/^(thm ZdkSound$/,/^(/s/(table i BiZ)/(table n BiZ)/' ZdkSound
+mutate publishrow-path-sound-choice '/^(thm ZdkSound$/,/^(/s/(buckets i ni)/(buckets n ni)/' ZdkSound
+mutate publishrow-path-sound-history '/^(thm ZdkSound$/,/^(/s/(ZdjHistory m o s)/(ZdjHistory m o t)/' ZdkSound
+mutate publishrow-path-sound-scope '/^(thm ZdkSound$/,/^(/s/trace (ZdkTrace m table pick serial word idx o first s slots)/trace (ZdkTrace m at pick serial word idx o first s slots)/' ZdkSound
+mutate publishrow-path-sound-cursor '/^(thm ZdkSound$/,/^(/s/ZdkAttempt word m s t slots pos/ZdkAttempt word m t s slots pos/' ZdkSound
+mutate publishrow-path-sound-bucket '/^(thm ZdkSound$/,/^(/s/ZdkAttempt word m s t slots pos/ZdkAttempt word m s t first pos/' ZdkSound
+mutate publishrow-path-sound-query '/^(thm ZdkSound$/,/^(/s/slots pos serial w d j intern/slots pos serial d w j intern/' ZdkSound
+mutate publishrow-path-sound-type '/^(thm ZdkSound$/,/^(/s/slots pos serial w d j intern/slots pos serial x d j intern/' ZdkSound
+mutate publishrow-path-sound-target '/^(thm ZdkSound$/,/^(/s/slots pos serial w d j intern/slots pos serial w d w intern/' ZdkSound
+mutate publishrow-path-sound-check '/^(thm ZdkSound$/,/^(/s/slots pos serial x w d j rank/slots pos serial x d w j rank/' ZdkSound
+mutate publishrow-path-sound-reach '/^(thm ZdkSound$/,/^(/s/tag codes reach/tag codes initial/' ZdkSound
+mutate publishrow-path-sound-decide '/^(thm ZdkSound$/,/^(/s/yes (ZcpReturn word (m t j))/yes (ZcpReturn word (m s j))/' ZdkSound
+mutate publishrow-path-sound-link '/^(thm ZdkSound$/,/^(/s/(ZcwCache idx F x w)/(ZcwCache idx F x d)/' ZdkSound
+mutate publishrow-path-sound-call '/^(thm ZdkSound$/,/^(/s/(ZcwCall D g read word idx raw flag s t x d)/(ZcwCall D g read word idx raw flag s t d x)/' ZdkSound
+mutate publishrow-path-sound-typing '/^(thm ZdkSound$/,/^(/s/(KxHas D g (read s x) (read s d))/(KxHas D g (read s d) (read s x))/' ZdkSound
+mutate publishrow-path-sound-semantic '/^(thm ZdkSound$/,/^(/s/(MrT H g (read s x) (read s d))/(MrT H g (read s d) (read s x))/' ZdkSound
+change_conclusion ZdkSound '/^(check ZdkSound$/,/^(/s/(table i BiZ)/(table i Pk1)/'
+change_conclusion ZdkSound '/^(check ZdkSound$/,/^(/s/(first (table k BiZ))/(slots (table k BiZ))/'
+change_conclusion ZdkSound '/^(check ZdkSound$/,/^(/s/(JfStride table Pk2)/(JfStride table Pk11)/'
+change_conclusion ZdkSound '/^(check ZdkSound$/,/^(/s/(ZdkTrace m table pick serial word idx o first s slots)/(ZdkTrace m table pick serial word idx o slots s first)/'
+change_conclusion ZdkSound '/^(check ZdkSound$/,/^(/s/(ZdkIntern word m s t slots pos serial w d j)/(ZdkIntern word m s t first pos serial w d j)/'
+change_conclusion ZdkSound '/^(check ZdkSound$/,/^(/s/(ZdkIntern word m s t slots pos serial w d j)/(ZdkIntern word m s t slots pos serial d w j)/'
+change_conclusion ZdkSound '/^(check ZdkSound$/,/^(/s/(ZdkIntern word m s t slots pos serial w d j)/(ZdkIntern word m t s slots pos serial w d j)/'
+change_conclusion ZdkSound '/^(check ZdkSound$/,/^(/s/(ZcpReturn word (m t j))/(ZcpReturn word (m t w))/'
+change_conclusion ZdkSound '/^(check ZdkSound$/,/^(/s/(ZcwCall D g read word idx raw flag s t x d)/(ZcwCall D g read word idx raw flag s t d x)/'
+change_conclusion ZdkSound '/^(check ZdkSound$/,/^(/s/(KxHas D g (read s x) (read s d))/(KxHas D g (read s d) (read s x))/'
+change_conclusion ZdkSound '/^(check ZdkSound$/,/^(/s/(MrT H g (read s x) (read s d))/(MrT H g (read s d) (read s x))/'
+# Follow the initialized register and the serial increment across resets.
+change_generation() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    ./generation < altered.mkt > changed
+    replace_fragment archive-generation "$1" ZdlSource
+}
+reject_generation() {
+    sed "$2" "$src/../terms.mkt" > altered.mkt
+    if cmp -s "$src/../terms.mkt" altered.mkt; then echo "Ineffective edit $1" >&2; exit 1; fi
+    rc=0
+    ./generation < altered.mkt > changed || rc=$?
+    if [ "$rc" != 1 ] || [ -s changed ]; then echo "Expected generation reader refusal for $1" >&2; exit 1; fi
+    count=$((count+1))
+}
+change_generation pad 's/w\.slots,0);/w.slots,1);/'
+change_generation seed 's/serial: 0,/serial: 1,/'
+change_generation stuck 's/w\.serial += 1;/w.serial += 0;/'
+change_generation double 's/w\.serial += 1;/w.serial += 2;/'
+change_generation both 's/serial: 0,/serial: 1,/;s/w\.slots,0);/w.slots,1);/'
+reject_generation size 's/1048583;/1048582;/'
+reject_generation stride 's/STRIDE: usize = 11;/STRIDE: usize = 10;/'
+reject_generation duplicate-size '/^const SIZE:/p'
+reject_generation duplicate-stride '/^const STRIDE:/p'
+reject_generation duplicate-work '/^struct Work {/s/^/struct Work {} /'
+reject_generation duplicate-initialize '/^fn initialize(/s/^/fn initialize() {} /'
+reject_generation duplicate-reset '/^fn reset(/s/^/fn reset() {} /'
+reject_generation duplicate-run '/^fn run(/s/^/fn run() {} /'
+reject_generation counter-type 's/^    serial: usize,/    serial: u8,/'
+reject_generation missing-reset 's/^fn reset(/fn restart(/'
+reject_generation missing-seed 's/serial: 0,//'
+reject_generation initial-range 's/serial: 0,/serial: 10,/'
+reject_generation initial-residue 's/serial: 0,/serial: 0usize,/'
+reject_generation wrong-start 's/slots: vec_new()/slots: vec_from(data)/'
+reject_generation skip-setup 's/if initialize(/if setup(/'
+reject_generation ignored-failure '/if initialize(/s/return 1/return 0/'
+reject_generation split-guard '/if initialize(/s/==/= =/'
+reject_generation reserve '/^fn initialize(/,/^}/s/w\.slots,2\*SIZE/w.slots,SIZE/'
+reject_generation split-disjunction '/^fn initialize(/,/^}/s/||/| |/'
+reject_generation allocation-failure '/^fn initialize(/,/^}/s/return None;/return Some(());/'
+reject_generation length 's/0usize\.\.2\*SIZE/0usize..SIZE/'
+reject_generation split-range 's/0usize\.\.2\*SIZE/0usize. .2*SIZE/'
+reject_generation pad-range 's/w\.slots,0);/w.slots,2);/'
+reject_generation pad-register 's/w\.slots,0);/w.slots,w.serial);/'
+reject_generation vector 's/w\.slots,0);/w.data,0);/'
+reject_generation sentinel '/^fn initialize(/,/^}/s/w\.data,0);/w.data,1);/'
+reject_generation setup-side-effect '/^fn initialize(/,/^}/s/Some(())/w.serial = 1; Some(())/'
+reject_generation bytes '/^fn initialize(/,/^}/s/b"Nat"/b "Nat"/'
+reject_generation post-increment 's/w\.serial += 1;/w.serial = 1;/'
+reject_generation step-range 's/w\.serial += 1;/w.serial += 3;/'
+reject_generation split-step 's/w\.serial += 1;/w.serial + = 1;/'
+reject_generation reset-counter 's/w\.serial += 1;/w.serial += 1; w.serial = 0;/'
+reject_generation reset-data '/^fn reset(/,/^}/s/w\.next = STRIDE;/w.next = 0;/'
+reject_generation reset-slot '/^fn reset(/,/^}/s/w\.site = 0;/w.slots[0] = 1; w.site = 0;/'
+reject_generation budget '/^fn reset(/,/^}/s/200000000/200000001/'
+reject_generation reset-id '/^fn reset(/,/^}/s/w\.current = i;/w.current = 0;/'
+# Generation bounds, zero fill, reset transitions and the cached comparison after reset.
+mutate resetrow-path-source-payload '/^(thm ZdlSource$/,/^(/s/(fn word RwAddr McZero) (fn word RwAddr McZero)/(fn word RwAddr (word BiZ)) (fn word RwAddr McZero)/' ZdlSource
+mutate resetrow-path-source-initial '/^(thm ZdlSource$/,/^(/s/(fn word RwAddr McZero) (fn word RwAddr McZero)/(fn word RwAddr McZero) (fn word RwAddr (word BiZ))/' ZdlSource
+mutate resetrow-path-source-increment '/^(thm ZdlSource$/,/^(/s/(word (BiS (idx old)))/(word (idx old))/' ZdlSource
+mutate resetrow-path-source-register '/^(thm ZdlSource$/,/^(/s/(idx old)/(idx McZero)/' ZdlSource
+change_conclusion ZdlSource '/^(check ZdlSource$/,/^(/s/(fn word RwAddr McZero) (fn word RwAddr McZero)/(fn word RwAddr (word Pk1)) (fn word RwAddr McZero)/'
+change_conclusion ZdlSource '/^(check ZdlSource$/,/^(/s/(fn word RwAddr McZero) (fn word RwAddr McZero)/(fn word RwAddr McZero) (fn word RwAddr (word Pk1))/'
+change_conclusion ZdlSource '/^(check ZdlSource$/,/^(/s/(word (BiS (idx old)))/(word (idx old))/'
+change_conclusion ZdlSource '/^(check ZdlSource$/,/^(/s/(idx old)/(idx McZero)/'
+mutate resetrow-model-source-increment '/^(def ZdlAdvance /,/^(/s/(word (BiS (idx old)))/(word (BiS (BiS (idx old))))/' ZdlSource
+mutate resetrow-model-source-origin '/^(def ZdlAdvance /,/^(/s/(idx old)/(idx McZero)/' ZdlSource
+mutate resetrow-model-source-pad '/^(def ZdlPad /s/McZero/(word Pk1)/' ZdlSource
+mutate resetrow-model-source-seed '/^(def ZdlSeed /s/McZero/(word Pk1)/' ZdlSource
+mutate resetrow-path-later-index '/^(thm ZdlLater$/,/^(/s/(at k BiZ)/(at k Pk1)/' ZdlLater
+mutate resetrow-path-later-earlier '/^(thm ZdlLater$/,/^(/s/(before k nk/(before BiZ nk/' ZdlLater
+mutate resetrow-path-later-bound '/^(thm ZdlLater$/,/^(/s/(RwBefore word (BiS (BiS n)) j)/(RwBefore word (BiS n) j)/' ZdlLater
+mutate resetrow-path-later-order '/^(thm ZdlLater$/,/^(/s/(BiLt i (BiS n))/(BiLt i n)/' ZdlLater
+mutate resetrow-path-later-reverse '/^(thm ZdlLater$/,/^(/s/(McWordEq (word i) j)/(McWordEq j (word i))/' ZdlLater
+mutate resetrow-path-later-next '/^(thm ZdlLater$/,/^(/s/(use i (BiNext/(use n (BiNext/' ZdlLater
+mutate resetrow-path-later-target '/^(thm ZdlLater$/,/^(/s/(BiNext (BiS i) (BiS n) lt)/(BiNext (BiS i) n lt)/' ZdlLater
+change_conclusion ZdlLater '/^(check ZdlLater$/,/^(/s/(ZdlUsed word at n F)/(ZdlUsed word at (BiS (BiS n)) F)/'
+change_conclusion ZdlLater '/^(check ZdlLater$/,/^(/s/(ZdlUsed word at (BiS n) F)/(ZdlUsed word at n F)/'
+mutate resetrow-model-later-bound '/^(def ZdlUsed /,/^(/s/(BiS n)/n/' ZdlLater
+mutate resetrow-model-later-slot '/^(def ZdlUsed /,/^(/s/(at k BiZ)/(at k Pk1)/' ZdlLater
+mutate resetrow-model-later-index '/^(def ZdlUsed /,/^(/s/(at k BiZ)/(at n BiZ)/' ZdlLater
+mutate resetrow-model-later-head '/^(def ZdlUsed /,/^(/s/(F (at k BiZ))/(word k)/' ZdlLater
+mutate resetrow-path-step-selected '/^(thm ZdlStep$/,/^(/s/let p (at i BiZ)/let p (at k BiZ)/' ZdlStep
+mutate resetrow-path-step-other '/^(thm ZdlStep$/,/^(/s/let q (at k BiZ)/let q (at i BiZ)/' ZdlStep
+mutate resetrow-path-step-generation '/^(thm ZdlStep$/,/^(/s/pick F p (word n) j/pick F p (word (BiS n)) j/' ZdlStep
+mutate resetrow-path-step-bound '/^(thm ZdlStep$/,/^(/s/let bound (RwBefore word (BiS n))/let bound (RwBefore word n)/' ZdlStep
+mutate resetrow-path-step-split '/^(thm ZdlStep$/,/^(/s/BiCompare inj sep i k ni nk/BiCompare inj sep k i nk ni/' ZdlStep
+mutate resetrow-path-step-head '/^(thm ZdlStep$/,/^(/s/let stamp (left/let stamp (right/' ZdlStep
+mutate resetrow-path-step-row '/^(thm ZdlStep$/,/^(/s/ZdkHere inj sep at i F/ZdkHere inj sep at k F/' ZdlStep
+mutate resetrow-path-step-index '/^(thm ZdlStep$/,/^(/s/give n (BiSelf (BiS n))/give i (BiSelf (BiS n))/' ZdlStep
+mutate resetrow-path-step-old '/^(thm ZdlStep$/,/^(/s/McBack (G p) (word n) stamp/McBack (F p) (word n) stamp/' ZdlStep
+mutate resetrow-path-step-value '/^(thm ZdlStep$/,/^(/s/ZdkOther inj sep at i k F pick (word n) j/ZdkOther inj sep at i k F pick j (word n)/' ZdlStep
+mutate resetrow-path-step-unchanged '/^(thm ZdlStep$/,/^(/s/left (McWordEq (F q) (G q))/right (McWordEq (F q) (G q))/' ZdlStep
+mutate resetrow-path-step-previous '/^(thm ZdlStep$/,/^(/s/used k nk/used i ni/' ZdlStep
+change_conclusion ZdlStep '/^(check ZdlStep$/,/^(/s/(JfStride at Pk2)/(JfStride at Pk1)/'
+change_conclusion ZdlStep '/^(check ZdlStep$/,/^(/s/(CxPick pick)//'
+change_conclusion ZdlStep '/^(check ZdlStep$/,/^(/s/(BiNat i)//'
+change_conclusion ZdlStep '/^(check ZdlStep$/,/^(/s/(ZdlUsed word at n F)//'
+change_conclusion ZdlStep '/^(check ZdlStep$/,/^(/s/(ZdlUsed word at n F)/(ZdlUsed word at (BiS n) F)/'
+change_conclusion ZdlStep '/^(check ZdlStep$/,/^(/s/(ZdlUsed word at n (ZdkCommit/(ZdlUsed word at BiZ (ZdkCommit/'
+change_conclusion ZdlStep '/^(check ZdlStep$/,/^(/s/(at i BiZ)/(at i Pk1)/'
+change_conclusion ZdlStep '/^(check ZdlStep$/,/^(/s/(word n) j/(word (BiS n)) j/'
+change_conclusion ZdlStep '/^(check ZdlStep$/,/^(/s/(word n) j/j (word n)/'
+mutate resetrow-path-pass-initial '/^(thm ZdlPass$/,/^(/s/old (ZdlUsed word at n first)/old (ZdlUsed word at n slots)/' ZdlPass
+mutate resetrow-path-pass-trace '/^(thm ZdlPass$/,/^(/s/trace (ZdkTrace m at pick (word (BiS n))/trace (ZdkTrace m at pick (word n)/' ZdlPass
+mutate resetrow-path-pass-serial '/^(thm ZdlPass$/,/^(/s/let serial (word (BiS n))/let serial (word n)/' ZdlPass
+mutate resetrow-path-pass-invariant '/^(thm ZdlPass$/,/^(/s/ZdlUsed word at (BiS n) F/ZdlUsed word at n F/' ZdlPass
+mutate resetrow-path-pass-later '/^(thm ZdlPass$/,/^(/s/ZdlLater word at n first old/ZdlLater word at n slots old/' ZdlPass
+mutate resetrow-path-pass-step '/^(thm ZdlPass$/,/^(/s/ZdlLater word at n first old/ZdlLater word at (BiS n) first old/' ZdlPass
+mutate resetrow-path-pass-row '/^(thm ZdlPass$/,/^(/s/let addr (FvAddr word a)/let addr (FvAddr word at)/' ZdlPass
+mutate resetrow-path-pass-index '/^(thm ZdlPass$/,/^(/s/let p (at i BiZ)/let p (at N BiZ)/' ZdlPass
+mutate resetrow-path-pass-stride '/^(thm ZdlPass$/,/^(/s/rows (JfStride a Pk11)/rows (JfStride a Pk2)/' ZdlPass
+mutate resetrow-path-pass-bound '/^(thm ZdlPass$/,/^(/s/range (JwRange word idx (a (BiS N) BiZ))/range (JwRange word idx (a N BiZ))/' ZdlPass
+mutate resetrow-path-pass-layout '/^(thm ZdlPass$/,/^(/s/after (RwLayout t addr (BiS N))/after (RwLayout t addr N)/' ZdlPass
+mutate resetrow-path-pass-select '/^(thm ZdlPass$/,/^(/s/selected (ZdkSelect F p serial chain)/selected (ZdkSelect first p serial chain)/' ZdlPass
+mutate resetrow-path-pass-chain '/^(thm ZdlPass$/,/^(/s/loose free chain one two three/loose free k one two three/' ZdlPass
+mutate resetrow-path-pass-generation '/^(thm ZdlPass$/,/^(/s/ZdlStep inj sep word at pick (BiS n)/ZdlStep inj sep word at pick n/' ZdlPass
+mutate resetrow-path-pass-start '/^(thm ZdlPass$/,/^(/s/F i (addr N) stride mux ni prior/first i (addr N) stride mux ni prior/' ZdlPass
+mutate resetrow-path-pass-address '/^(thm ZdlPass$/,/^(/s/F i (addr N) stride mux ni prior/F i (addr (BiS N)) stride mux ni prior/' ZdlPass
+mutate resetrow-path-pass-order '/^(thm ZdlPass$/,/^(/s/stride mux ni prior/stride mux size prior/' ZdlPass
+mutate resetrow-path-pass-touch '/^(thm ZdlPass$/,/^(/s/prior (I s F) update/prior (I s first) update/' ZdlPass
+mutate resetrow-path-pass-head '/^(thm ZdlPass$/,/^(/s/ZcpPut m s t j w/ZcpPut m t s j w/' ZdlPass
+mutate resetrow-path-pass-type '/^(thm ZdlPass$/,/^(/s/ZcwPut m s t j w/ZcwPut m s t w j/' ZdlPass
+mutate resetrow-path-pass-memo '/^(thm ZdlPass$/,/^(/s/update (Or (ZcpPut/update (And (ZcpPut/' ZdlPass
+change_conclusion ZdlPass '/^(check ZdlPass$/,/^(/s/(JfStride at Pk2)/(JfStride at Pk11)/'
+change_conclusion ZdlPass '/^(check ZdlPass$/,/^(/s/(ZdlUsed word at n first)/(ZdlUsed word at n slots)/'
+change_conclusion ZdlPass '/^(check ZdlPass$/,/^(/s/(ZdlUsed word at n first)/(ZdlUsed word at BiZ first)/'
+change_conclusion ZdlPass '/^(check ZdlPass$/,/^(/s/(word (BiS n))/(word n)/'
+change_conclusion ZdlPass '/^(check ZdlPass$/,/^(/s/o first last slots/o slots last first/'
+change_conclusion ZdlPass '/^(check ZdlPass$/,/^(/s/o first last slots/last first o slots/'
+change_conclusion ZdlPass '/^(check ZdlPass$/,/^(/s/ZdlUsed word at (BiS n) slots/ZdlUsed word at n slots/'
+change_conclusion ZdlPass '/^(check ZdlPass$/,/^(/s/ZdlUsed word at (BiS n) slots/ZdlUsed word at (BiS n) first/'
+mutate resetrow-path-cold-next '/^(thm ZdlCold$/,/^(/s/let next (BiS n)/let next n/' ZdlCold
+mutate resetrow-path-cold-bucket-serial '/^(thm ZdlCold$/,/^(/s/word idx next (BiNext/word idx k (BiNext/' ZdlCold
+mutate resetrow-path-cold-stamp '/^(thm ZdlCold$/,/^(/s/same (McWordEq (first (at k BiZ))/same (McWordEq (first (at k (BiS BiZ)))/' ZdlCold
+mutate resetrow-path-cold-range '/^(thm ZdlCold$/,/^(/s/range (JwRange word idx (BiS (BiS n)))/range (JwRange word idx (BiS n))/' ZdlCold
+mutate resetrow-path-cold-natural '/^(thm ZdlCold$/,/^(/s/BiNext BiZ n nat/BiNext BiZ k bucket/' ZdlCold
+mutate resetrow-path-cold-earlier '/^(thm ZdlCold$/,/^(/s/range i (BiNext/range next (BiNext/' ZdlCold
+mutate resetrow-path-cold-strict '/^(thm ZdlCold$/,/^(/s/BiNext (BiS i) next lt/BiNext i next lt/' ZdlCold
+mutate resetrow-path-cold-boundary '/^(thm ZdlCold$/,/^(/s/range next (BiSelf (BiS next))/range n (BiSelf (BiS next))/' ZdlCold
+mutate resetrow-path-cold-fit '/^(thm ZdlCold$/,/^(/s/BiSelf (BiS next)/BiSelf next/' ZdlCold
+mutate resetrow-path-cold-transport '/^(thm ZdlCold$/,/^(/s/RwBefore word next/RwBefore word n/' ZdlCold
+mutate resetrow-path-cold-index '/^(thm ZdlCold$/,/^(/s/used k bucket/used n nat/' ZdlCold
+mutate resetrow-path-cold-old '/^(thm ZdlCold$/,/^(/s/used (ZdlUsed word at n first)/used (ZdlUsed word at (BiS n) first)/' ZdlCold
+change_conclusion ZdlCold '/^(check ZdlCold$/,/^(/s/(JwRange word idx (BiS (BiS n)))/(JwRange word idx (BiS n))/'
+change_conclusion ZdlCold '/^(check ZdlCold$/,/^(/s/ZdlUsed word at n first/ZdlUsed word at (BiS n) first/'
+change_conclusion ZdlCold '/^(check ZdlCold$/,/^(/s/at k BiZ/at k (BiS BiZ)/'
+change_conclusion ZdlCold '/^(check ZdlCold$/,/^(/s/word (BiS n)/word n/'
+change_conclusion ZdlCold '/^(check ZdlCold$/,/^(/s/word (BiS n)/word (BiS k)/'
+change_conclusion ZdlCold '/^(check ZdlCold$/,/^(/s/(Not (McWordEq (first (at k BiZ)) (word (BiS n))))/(McWordEq (first (at k BiZ)) (word (BiS n)))/'
+mutate resetrow-path-begin-starting '/^(thm ZdlFilled$/,/^(/s/pair (BiNat BiZ) (clear/pair (BiNat (BiS BiZ)) (clear/' ZdlFilled
+mutate resetrow-path-begin-base '/^(thm ZdlFilled$/,/^(/s/RwId McZero/RwId (word BiZ)/' ZdlFilled
+mutate resetrow-path-begin-initial '/^(thm ZdlFilled$/,/^(/s/prior (valid (BiS n) B)/prior (valid (BiS n) A)/' ZdlFilled
+mutate resetrow-path-begin-next '/^(thm ZdlFilled$/,/^(/s/BiNext BiZ n nn/nn/' ZdlFilled
+mutate resetrow-path-begin-position '/^(thm ZdlFilled$/,/^(/s/last (McWordEq (B n)/last (McWordEq (A n)/' ZdlFilled
+mutate resetrow-path-begin-frame '/^(thm ZdlFilled$/,/^(/s/(BiNe i n) (McWordEq (A i) (B i))/(BiNe i n) (McWordEq (B i) (A i))/' ZdlFilled
+mutate resetrow-path-begin-compare '/^(thm ZdlFilled$/,/^(/s/BiCompare inj sep n i nn ni/BiCompare inj sep i n ni nn/' ZdlFilled
+mutate resetrow-path-begin-chosen '/^(thm ZdlFilled$/,/^(/s/(McWordEq (B r) McZero)/(McWordEq (A r) McZero)/' ZdlFilled
+mutate resetrow-path-begin-apart '/^(thm ZdlFilled$/,/^(/s/diff (BiSym i n eq)/diff eq/' ZdlFilled
+mutate resetrow-path-begin-preserved '/^(thm ZdlFilled$/,/^(/s/zero i ni/zero n nn/' ZdlFilled
+change_conclusion ZdlFilled '/^(check ZdlFilled$/,/^(/s/(P BiZ (fn i BiI McZero))/(P BiZ (fn i BiI (word BiZ)))/'
+change_conclusion ZdlFilled '/^(check ZdlFilled$/,/^(/s/(JfPush A n (ZdlPad word) B)/(JfPush A (BiS n) (ZdlPad word) B)/'
+change_conclusion ZdlFilled '/^(check ZdlFilled$/,/^(/s/(P (BiS n) B)/(P n B)/'
+change_conclusion ZdlFilled '/^(check ZdlFilled$/,/^(/s/(P len F)/(P BiZ F)/'
+change_conclusion ZdlFilled '/^(check ZdlFilled$/,/^(/s/(McWordEq (F i) McZero)/(McWordEq (F i) (word i))/'
+mutate resetrow-path-begin-current '/^(thm ZdlBegin$/,/^(/s/let seed (McWordEq (word BiZ)/let seed (McWordEq (word len)/' ZdlBegin
+mutate resetrow-path-begin-generation '/^(thm ZdlBegin$/,/^(/s/let used (ZdlUsed word at BiZ F)/let used (ZdlUsed word at len F)/' ZdlBegin
+mutate resetrow-path-begin-all '/^(thm ZdlBegin$/,/^(/s/let zero (right (BiNat len)/let zero (left (BiNat len)/' ZdlBegin
+mutate resetrow-path-begin-filled '/^(thm ZdlBegin$/,/^(/s/word len F fill/word BiZ F fill/' ZdlBegin
+mutate resetrow-path-begin-address '/^(thm ZdlBegin$/,/^(/s/let p (at k BiZ)/let p (at k Pk1)/' ZdlBegin
+mutate resetrow-path-begin-natural '/^(thm ZdlBegin$/,/^(/s/JfNat at Pk2 k BiZ/JfNat at Pk2 k Pk1/' ZdlBegin
+mutate resetrow-path-begin-witness '/^(thm ZdlBegin$/,/^(/s/give BiZ (BiSelf (BiS BiZ))/give len (BiSelf (BiS BiZ))/' ZdlBegin
+mutate resetrow-path-begin-reverse '/^(thm ZdlBegin$/,/^(/s/McBack (F p) McZero/McBack McZero (F p)/' ZdlBegin
+mutate resetrow-path-begin-slots '/^(thm ZdlBegin$/,/^(/s/zero p np/zero k nk/' ZdlBegin
+change_conclusion ZdlBegin '/^(check ZdlBegin$/,/^(/s/(JfStride at Pk2)//'
+change_conclusion ZdlBegin '/^(check ZdlBegin$/,/^(/s/(McWordEq (word BiZ) McZero)//'
+change_conclusion ZdlBegin '/^(check ZdlBegin$/,/^(/s/(ZdlFill word len F)//'
+change_conclusion ZdlBegin '/^(check ZdlBegin$/,/^(/s/(ZdlState word at BiZ/(ZdlState word at len/'
+change_conclusion ZdlBegin '/^(check ZdlBegin$/,/^(/s/(ZdlSeed word)/(word len)/'
+mutate resetrow-model-begin-length '/^(def ZdlFill /,/^(/s/P BiZ (fn i BiI McZero)/P (BiS BiZ) (fn i BiI McZero)/' ZdlFilled
+mutate resetrow-model-begin-initial '/^(def ZdlFill /,/^(/s/fn i BiI McZero/fn i BiI (word i)/' ZdlFilled
+mutate resetrow-model-begin-prior '/^(def ZdlFill /,/^(/s/(P n A)/(P n B)/' ZdlFilled
+mutate resetrow-model-begin-pos '/^(def ZdlFill /,/^(/s/JfPush A n/JfPush A (BiS n)/' ZdlFilled
+mutate resetrow-model-begin-pad '/^(def ZdlFill /,/^(/s/(ZdlPad word)/(word BiZ)/' ZdlFilled
+mutate resetrow-model-begin-write '/^(def ZdlFill /,/^(/s/JfPush A n (ZdlPad word) B/JfPush B n (ZdlPad word) A/' ZdlFilled
+mutate resetrow-model-begin-advance '/^(def ZdlFill /,/^(/s/P (BiS n) B/P n B/' ZdlFilled
+mutate resetrow-model-begin-output '/^(def ZdlFill /,/^(/s/P (BiS n) B/P (BiS n) A/' ZdlFilled
+mutate resetrow-model-begin-end '/^(def ZdlFill /,/^(/s/P len F/P len (fn i BiI McZero)/' ZdlFilled
+mutate resetrow-model-begin-count '/^(def ZdlState /,/^(/s/(BiNat n)/(BiNat (BiS n))/' ZdlBegin
+mutate resetrow-model-begin-serial '/^(def ZdlState /,/^(/s/(word n)/(word (BiS n))/' ZdlBegin
+mutate resetrow-model-begin-register '/^(def ZdlState /,/^(/s/(McWordEq (word n) reg)/(McWordEq reg (word n))/' ZdlBegin
+mutate resetrow-model-begin-used '/^(def ZdlState /,/^(/s/(ZdlUsed word at n slots)/(ZdlUsed word at (BiS n) slots)/' ZdlBegin
+mutate resetrow-path-next-register '/^(thm ZdlNext$/,/^(/s/let reg (ZdlAdvance word idx old)/let reg old/' ZdlNext
+mutate resetrow-path-next-successor '/^(thm ZdlNext$/,/^(/s/let next (BiS n)/let next n/' ZdlNext
+mutate resetrow-path-next-fit '/^(thm ZdlNext$/,/^(/s/fit (JwFits word idx n)/fit (JwFits word idx (BiS n))/' ZdlNext
+mutate resetrow-path-next-index '/^(thm ZdlNext$/,/^(/s/BiEq (idx v) n/BiEq (idx v) (BiS n)/' ZdlNext
+mutate resetrow-path-next-encoding '/^(thm ZdlNext$/,/^(/s/McWordEq reg (word (BiS i))/McWordEq reg (word i)/' ZdlNext
+mutate resetrow-path-next-old '/^(thm ZdlNext$/,/^(/s/(RwId reg)/(RwId old)/' ZdlNext
+mutate resetrow-path-next-natural '/^(thm ZdlNext$/,/^(/s/BiNext BiZ n nat/BiNext BiZ next nat/' ZdlNext
+mutate resetrow-path-next-orientation '/^(thm ZdlNext$/,/^(/s/McBack reg (word next) serial/McBack (word next) reg serial/' ZdlNext
+mutate resetrow-path-next-before '/^(thm ZdlNext$/,/^(/s/m at pick word idx n o first last slots stride/m at pick word idx n last first last slots stride/' ZdlNext
+mutate resetrow-path-next-input '/^(thm ZdlNext$/,/^(/s/n o first last slots stride/n o slots last slots stride/' ZdlNext
+mutate resetrow-path-next-after '/^(thm ZdlNext$/,/^(/s/n o first last slots stride/n o first o slots stride/' ZdlNext
+mutate resetrow-path-next-output '/^(thm ZdlNext$/,/^(/s/n o first last slots stride/n o first last first stride/' ZdlNext
+mutate resetrow-path-next-generation '/^(thm ZdlNext$/,/^(/s/idx n o first last slots stride/idx next o first last slots stride/' ZdlNext
+mutate resetrow-path-next-transport '/^(thm ZdlNext$/,/^(/s/m at pick v word idx/m at pick old word idx/' ZdlNext
+mutate resetrow-path-next-bound '/^(thm ZdlNext$/,/^(/s/ZdlUsed word at next slots/ZdlUsed word at n slots/' ZdlNext
+mutate resetrow-path-next-state '/^(thm ZdlNext$/,/^(/s/(McWordEq (word next) reg) stored/(McWordEq (word next) old) stored/' ZdlNext
+change_conclusion ZdlNext '/^(check ZdlNext$/,/^(/s/JwFits word idx n/JwFits word idx (BiS n)/'
+change_conclusion ZdlNext '/^(check ZdlNext$/,/^(/s/ZdlAdvance word idx old/ZdlAdvance word idx (word n)/'
+change_conclusion ZdlNext '/^(check ZdlNext$/,/^(/s/at n old first/at n old slots/'
+change_conclusion ZdlNext '/^(check ZdlNext$/,/^(/s/reg word idx o first last slots/reg word idx o slots last first/'
+change_conclusion ZdlNext '/^(check ZdlNext$/,/^(/s/reg word idx o first last slots/old word idx o first last slots/'
+change_conclusion ZdlNext '/^(check ZdlNext$/,/^(/s/(BiS n) reg slots/n reg slots/'
+change_conclusion ZdlNext '/^(check ZdlNext$/,/^(/s/(BiS n) reg slots/(BiS n) old slots/'
+change_conclusion ZdlNext '/^(check ZdlNext$/,/^(/s/(BiS n) reg slots/(BiS n) reg first/'
+mutate resetrow-path-epoch-state '/^(thm ZdlEpoch$/,/^(/s/(ZdlState word at b r A)/(ZdlState word at b reg A)/' ZdlEpoch
+mutate resetrow-path-epoch-first '/^(thm ZdlEpoch$/,/^(/s/(ZdlBegin inj sep word at len F/(ZdlBegin inj sep word at BiZ F/' ZdlEpoch
+mutate resetrow-path-epoch-initial '/^(thm ZdlEpoch$/,/^(/s/(ZdlBegin inj sep word at len F/(ZdlBegin inj sep word at len slots/' ZdlEpoch
+mutate resetrow-path-epoch-increment '/^(thm ZdlEpoch$/,/^(/s/(ZdlAdvance word idx old)/(ZdlAdvance word idx reg)/' ZdlEpoch
+mutate resetrow-path-epoch-register '/^(thm ZdlEpoch$/,/^(/s/(I b old F)/(I b reg F)/' ZdlEpoch
+mutate resetrow-path-epoch-trace '/^(thm ZdlEpoch$/,/^(/s/next word idx o F last G/next word idx last F o G/' ZdlEpoch
+mutate resetrow-path-epoch-slots '/^(thm ZdlEpoch$/,/^(/s/next word idx o F last G/next word idx o G last F/' ZdlEpoch
+mutate resetrow-path-epoch-next '/^(thm ZdlEpoch$/,/^(/s/b old o F last G stride/b reg o F last G stride/' ZdlEpoch
+mutate resetrow-path-epoch-prior '/^(thm ZdlEpoch$/,/^(/s/b old o F last G stride/b old o slots last G stride/' ZdlEpoch
+mutate resetrow-path-epoch-result '/^(thm ZdlEpoch$/,/^(/s/b old o F last G stride/b old o F last F stride/' ZdlEpoch
+mutate resetrow-path-epoch-fit '/^(thm ZdlEpoch$/,/^(/s/(range b (BiSelf (BiS b)))/(range n (BiSelf (BiS n)))/' ZdlEpoch
+mutate resetrow-path-epoch-prefix '/^(thm ZdlEpoch$/,/^(/s/(BiNext (BiS i) b lt)/lt/' ZdlEpoch
+mutate resetrow-path-epoch-bound '/^(thm ZdlEpoch$/,/^(/s/(JwRange word idx (BiS b))/(JwRange word idx b)/' ZdlEpoch
+change_conclusion ZdlEpoch '/^(check ZdlEpoch$/,/^(/s/(JfStride at Pk2)/(JfStride at Pk1)/'
+change_conclusion ZdlEpoch '/^(check ZdlEpoch$/,/^(/s/(McWordEq (word BiZ) McZero)/(McWordEq McZero (word BiZ))/'
+change_conclusion ZdlEpoch '/^(check ZdlEpoch$/,/^(/s/(ZdlRounds m at pick word idx n reg slots)/(ZdlRounds m at pick word idx n McZero slots)/'
+change_conclusion ZdlEpoch '/^(check ZdlEpoch$/,/^(/s/(JwRange word idx n)/(JwRange word idx (BiS n))/'
+change_conclusion ZdlEpoch '/^(check ZdlEpoch$/,/^(/s/(ZdlState word at n reg slots)/(ZdlState word at (BiS n) reg slots)/'
+change_conclusion ZdlEpoch '/^(check ZdlEpoch$/,/^(/s/(ZdlState word at n reg slots)/(ZdlState word at n McZero slots)/'
+mutate resetrow-model-epoch-seed '/^(def ZdlRounds /,/^(/s/(ZdlSeed word)/(word BiZ)/' ZdlEpoch
+mutate resetrow-model-epoch-initial-count '/^(def ZdlRounds /,/^(/s/(P BiZ (ZdlSeed word) F)/(P len (ZdlSeed word) F)/' ZdlEpoch
+mutate resetrow-model-epoch-initial-slots '/^(def ZdlRounds /,/^(/s/(P BiZ (ZdlSeed word) F)/(P BiZ (ZdlSeed word) slots)/' ZdlEpoch
+mutate resetrow-model-epoch-pad '/^(def ZdlRounds /,/^(/s/(ZdlFill word len F)/(ZdlFill word len slots)/' ZdlEpoch
+mutate resetrow-model-epoch-increment '/^(def ZdlRounds /,/^(/s/(ZdlAdvance word idx old)/old/' ZdlEpoch
+mutate resetrow-model-epoch-previous '/^(def ZdlRounds /,/^(/s/(P b old F)/(P b reg F)/' ZdlEpoch
+mutate resetrow-model-epoch-vector '/^(def ZdlRounds /,/^(/s/(P b old F)/(P b old G)/' ZdlEpoch
+mutate resetrow-model-epoch-serial '/^(def ZdlRounds /,/^(/s/at pick next word idx/at pick old word idx/' ZdlEpoch
+mutate resetrow-model-epoch-before '/^(def ZdlRounds /,/^(/s/idx o F last G/idx o G last G/' ZdlEpoch
+mutate resetrow-model-epoch-after '/^(def ZdlRounds /,/^(/s/idx o F last G/idx o F last F/' ZdlEpoch
+mutate resetrow-model-epoch-count '/^(def ZdlRounds /,/^(/s/(P (BiS b) next G)/(P b next G)/' ZdlEpoch
+mutate resetrow-model-epoch-retain '/^(def ZdlRounds /,/^(/s/(P (BiS b) next G)/(P (BiS b) next F)/' ZdlEpoch
+mutate resetrow-model-epoch-keep '/^(def ZdlRounds /,/^(/s/(P (BiS b) next G)/(P (BiS b) old G)/' ZdlEpoch
+mutate resetrow-model-epoch-exit '/^(def ZdlRounds /,/^(/s/(P n reg slots)/(P n McZero slots)/' ZdlEpoch
+mutate resetrow-path-fresh-use '/^(thm ZdlFresh$/,/^(/s/(slots (at k BiZ))/(slots (at k Pk1))/' ZdlFresh
+mutate resetrow-path-fresh-register '/^(thm ZdlFresh$/,/^(/s/(ZdlAdvance word idx reg)/(ZdlAdvance word idx McZero)/' ZdlFresh
+mutate resetrow-path-fresh-shrink '/^(thm ZdlFresh$/,/^(/s/(BiNext (BiS i) n lt)/lt/' ZdlFresh
+mutate resetrow-path-fresh-epoch '/^(thm ZdlFresh$/,/^(/s/n reg slots stride mux/n McZero slots stride mux/' ZdlFresh
+mutate resetrow-path-fresh-count '/^(thm ZdlFresh$/,/^(/s/(BiNat n) fields/(BiNat k) fields/' ZdlFresh
+mutate resetrow-path-fresh-order '/^(thm ZdlFresh$/,/^(/s/(McWordEq (word n) reg)/(McWordEq reg (word n))/' ZdlFresh
+mutate resetrow-path-fresh-next '/^(thm ZdlFresh$/,/^(/s/(range n (BiNext/(range (BiS n) (BiNext/' ZdlFresh
+mutate resetrow-path-fresh-decode '/^(thm ZdlFresh$/,/^(/s/(BiEq (idx u) n)/(BiEq n (idx u))/' ZdlFresh
+mutate resetrow-path-fresh-cold '/^(thm ZdlFresh$/,/^(/s/at n slots nat range/at k slots nk range/' ZdlFresh
+mutate resetrow-path-fresh-frame '/^(thm ZdlFresh$/,/^(/s/used k nk/used n nat/' ZdlFresh
+mutate resetrow-path-fresh-advance '/^(thm ZdlFresh$/,/^(/s/(word (BiS b))/(word b)/' ZdlFresh
+change_conclusion ZdlFresh '/^(check ZdlFresh$/,/^(/s/(JwRange word idx (BiS (BiS n)))/(JwRange word idx (BiS n))/'
+change_conclusion ZdlFresh '/^(check ZdlFresh$/,/^(/s/(ZdlAdvance word idx reg)/reg/'
+change_conclusion ZdlFresh '/^(check ZdlFresh$/,/^(/s/(ZdlAdvance word idx reg)/(ZdlAdvance word idx McZero)/'
+change_conclusion ZdlFresh '/^(check ZdlFresh$/,/^(/s/(slots (at k BiZ))/(slots (at k Pk1))/'
+change_conclusion ZdlFresh '/^(check ZdlFresh$/,/^(/s/(slots (at k BiZ))/(slots (at n BiZ))/'
+change_conclusion ZdlFresh '/^(check ZdlFresh$/,/^(/s/n reg slots)/n McZero slots)/'
+change_conclusion ZdlFresh '/^(check ZdlFresh$/,/^(/s/(JfStride at Pk2)/(JfStride at Pk11)/'
+mutate resetrow-path-sound-prior-count '/^(thm ZdlSound$/,/^(/s/count old first pairs/n old first pairs/' ZdlSound
+mutate resetrow-path-sound-initial '/^(thm ZdlSound$/,/^(/s/count old first pairs/count old slots pairs/' ZdlSound
+mutate resetrow-path-sound-epoch '/^(thm ZdlSound$/,/^(/s/count old first pairs/count serial first pairs/' ZdlSound
+mutate resetrow-path-sound-cold '/^(thm ZdlSound$/,/^(/s/m table pick word idx count old first pairs/m at pick word idx count old first pairs/' ZdlSound
+mutate resetrow-path-sound-zero '/^(thm ZdlSound$/,/^(/s/(McWordEq (word BiZ) McZero)/(McWordEq (word count) McZero)/' ZdlSound
+mutate resetrow-path-sound-reset '/^(thm ZdlSound$/,/^(/s/(ZdlAdvance word idx old)/old/' ZdlSound
+mutate resetrow-path-sound-fit '/^(thm ZdlSound$/,/^(/s/(JwRange word idx (BiS (BiS count)))/(JwRange word idx (BiS count))/' ZdlSound
+mutate resetrow-path-sound-rounds '/^(thm ZdlSound$/,/^(/s/pick word idx count old first)/pick word idx count old slots)/' ZdlSound
+mutate resetrow-path-sound-trace '/^(thm ZdlSound$/,/^(/s/serial word idx o first s slots/old word idx o first s slots/' ZdlSound
+mutate resetrow-path-sound-entry '/^(thm ZdlSound$/,/^(/s/word idx o first s slots/word idx o slots s first/' ZdlSound
+mutate resetrow-path-sound-register '/^(thm ZdlSound$/,/^(/s/first slots table pick i serial/first slots table pick i old/' ZdlSound
+mutate resetrow-path-sound-begin '/^(thm ZdlSound$/,/^(/s/first slots table pick i serial/slots first table pick i serial/' ZdlSound
+mutate resetrow-path-sound-bucket '/^(thm ZdlSound$/,/^(/s/first slots table pick i serial/first slots table pick n serial/' ZdlSound
+mutate resetrow-path-sound-source '/^(thm ZdlSound$/,/^(/s/first slots table pick i serial/first slots at pick i serial/' ZdlSound
+mutate resetrow-path-sound-comparison '/^(thm ZdlSound$/,/^(/s/serial x w d j rank/serial x d w j rank/' ZdlSound
+mutate resetrow-path-sound-result '/^(thm ZdlSound$/,/^(/s/serial x w d j rank/serial x w d x rank/' ZdlSound
+mutate resetrow-path-sound-arena '/^(thm ZdlSound$/,/^(/s/g read o word idx raw flag s t at N n ptr heap/g read o word idx raw flag t s at N n ptr heap/' ZdlSound
+mutate resetrow-path-sound-post '/^(thm ZdlSound$/,/^(/s/yes (ZcpReturn word (m t j))/yes (ZcpReturn word (m s j))/' ZdlSound
+mutate resetrow-path-sound-typed '/^(thm ZdlSound$/,/^(/s/(KxHas D g (read s x) (read s d))/(KxHas D g (read s d) (read s x))/' ZdlSound
+mutate resetrow-path-sound-valid '/^(thm ZdlSound$/,/^(/s/(MrT H g (read s x) (read s d))/(MrT H g (read s d) (read s x))/' ZdlSound
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/(JwRange word idx (BiS (BiS count)))/(JwRange word idx (BiS count))/'
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/(ZdlAdvance word idx old)/old/'
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/(ZdlRounds m table pick word idx count old first)/(ZdlRounds m table pick word idx count old slots)/'
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/(ZdlRounds m table pick word idx count old first)/(ZdlRounds m table pick word idx i old first)/'
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/(McWordEq (word BiZ) McZero)/(McWordEq (word BiZ) old)/'
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/(ZdkTrace m table pick serial word idx o first s slots)/(ZdkTrace m table pick serial word idx o first t slots)/'
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/(ZdkTrace m table pick serial word idx o first s slots)/(ZdkTrace m table pick old word idx o first s slots)/'
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/slots pos serial w d j/first pos serial w d j/'
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/slots pos serial w d j/slots pos old w d j/'
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/(ZcpReturn word (m t j))/(ZcpReturn word (m s j))/'
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/(ZcwCall D g read word idx raw flag s t x d)/(ZcwCall D g read word idx raw flag s t d x)/'
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/(KxHas D g (read s x) (read s d))/(KxHas D g (read s d) (read s x))/'
+change_conclusion ZdlSound '/^(check ZdlSound$/,/^(/s/(MrT H g (read s x) (read s d))/(MrT H g (read s d) (read s x))/'
+# Accept all four memo columns in the trace and preserve the link in every live row.
+mutate memocol-path-keep-six '/^(thm ZdmColumns$/,/^(/s/lower Pk6 (IyFour/lower Pk7 (IyFour/' ZdmColumns
+mutate memocol-path-keep-seven '/^(thm ZdmColumns$/,/^(/s/lower Pk7 (BiNext/lower Pk8 (BiNext/' ZdmColumns
+mutate memocol-path-keep-nine '/^(thm ZdmColumns$/,/^(/s/upper Pk9/upper Pk8/' ZdmColumns
+mutate memocol-path-keep-ten '/^(thm ZdmColumns$/,/^(/s/upper Pk10/upper Pk11/' ZdmColumns
+mutate memocol-path-keep-below '/^(thm ZdmColumns$/,/^(/s/BiDifferent inj sep j Pk8/BiDifferent inj sep Pk8 j/' ZdmColumns
+mutate memocol-path-keep-above '/^(thm ZdmColumns$/,/^(/s/BiDifferent inj sep Pk8 j/BiDifferent inj sep j Pk8/' ZdmColumns
+mutate memocol-path-keep-width '/^(thm ZdmColumns$/,/^(/s/ten (BiNext Pk9/nine (BiNext Pk9/' ZdmColumns
+mutate memocol-path-keep-memo '/^(thm ZdmKeep$/,/^(/s/ZdmColumns inj sep c memo/ZdmColumns inj sep Pk8 memo/' ZdmKeep
+mutate memocol-path-keep-range '/^(thm ZdmKeep$/,/^(/s/len (a N BiZ)/len (a h BiZ)/' ZdmKeep
+mutate memocol-path-keep-extent '/^(thm ZdmKeep$/,/^(/s/JfEarlier a Pk11 h c/JfEarlier a Pk11 i c/' ZdmKeep
+mutate memocol-path-keep-target '/^(thm ZdmKeep$/,/^(/s/pos (a h c)/pos (a i c)/' ZdmKeep
+mutate memocol-path-keep-query '/^(thm ZdmKeep$/,/^(/s/link (a i Pk8)/link (a h Pk8)/' ZdmKeep
+mutate memocol-path-keep-column '/^(thm ZdmKeep$/,/^(/s/link (a i Pk8)/link (a i Pk9)/' ZdmKeep
+mutate memocol-path-keep-separation '/^(thm ZdmKeep$/,/^(/s/a Pk11 i Pk8 h c stride/a Pk11 i c h Pk8 stride/' ZdmKeep
+mutate memocol-path-keep-row '/^(thm ZdmKeep$/,/^(/s/row h hit/row i earlier/' ZdmKeep
+mutate memocol-path-keep-live '/^(thm ZdmKeep$/,/^(/s/row i earlier/row h hit/' ZdmKeep
+mutate memocol-path-keep-distinct '/^(thm ZdmKeep$/,/^(/s/inr (BiNe i h)/inl (BiNe i h)/' ZdmKeep
+mutate memocol-path-keep-source '/^(thm ZdmKeep$/,/^(/s/NwVAssign F len pos w G/NwVAssign G len pos w F/' ZdmKeep
+mutate memocol-path-keep-slot '/^(thm ZdmKeep$/,/^(/s/NwVAssign F len pos w G/NwVAssign F len link w G/' ZdmKeep
+mutate memocol-path-keep-preserved '/^(thm ZdmKeep$/,/^(/s/keep link separate/keep pos separate/' ZdmKeep
+change_conclusion ZdmColumns '/^(check ZdmColumns$/,/^(/s/BiNe Pk8 c/BiNe Pk6 c/'
+change_conclusion ZdmColumns '/^(check ZdmColumns$/,/^(/s/BiLt c Pk11/BiLt c Pk10/'
+change_conclusion ZdmKeep '/^(check ZdmKeep$/,/^(/s/BiLt h N/BiLt N h/'
+change_conclusion ZdmKeep '/^(check ZdmKeep$/,/^(/s/a h c/a h Pk8/'
+change_conclusion ZdmKeep '/^(check ZdmKeep$/,/^(/s/BiLt i N/BiLt N i/'
+change_conclusion ZdmKeep '/^(check ZdmKeep$/,/^(/s/(G (a i Pk8))/(G (a h Pk8))/'
+change_conclusion ZdmKeep '/^(check ZdmKeep$/,/^(/s/G (a i Pk8)/G (a i c)/'
+change_conclusion ZdmKeep '/^(check ZdmKeep$/,/^(/s/F (a i Pk8)/F (a i Pk7)/'
+change_conclusion ZdmKeep '/^(check ZdmKeep$/,/^(/s/a N BiZ/a h BiZ/'
+mutate memocol-model-keep-head '/^(def ZdmMemo /,/^(/s/Pk6/Pk8/' ZdmColumns
+mutate memocol-model-keep-infer '/^(def ZdmMemo /,/^(/s/Pk7/Pk8/' ZdmColumns
+mutate memocol-model-keep-light '/^(def ZdmMemo /,/^(/s/Pk9/Pk8/' ZdmColumns
+mutate memocol-model-keep-known '/^(def ZdmMemo /,/^(/s/Pk10/Pk8/' ZdmColumns
+mutate memocol-model-keep-width '/^(def ZdmMemo /,/^(/s/Pk10/Pk11/' ZdmColumns
+mutate memocol-path-frame-prior '/^(thm ZdmFrame$/,/^(/s/before (ZcrRep raw flag word a N F s)/before (ZcrRep raw flag word a N G s)/' ZdmFrame
+mutate memocol-path-frame-post '/^(thm ZdmFrame$/,/^(/s/after (ZcrRep raw flag word a N G t)/after (ZcrRep raw flag word a N G s)/' ZdmFrame
+mutate memocol-path-frame-memo '/^(thm ZdmFrame$/,/^(/s/memo (ZdmMemo c)/memo (ZdmMemo h)/' ZdmFrame
+mutate memocol-path-frame-write '/^(thm ZdmFrame$/,/^(/s/write (NwVWrite F (a N BiZ) (a h c)/write (NwVWrite F (a N BiZ) (a c h)/' ZdmFrame
+mutate memocol-path-frame-position '/^(thm ZdmFrame$/,/^(/s/let kept (ZdmKeep inj sep a N h c/let kept (ZdmKeep inj sep a N c h/' ZdmFrame
+mutate memocol-path-frame-buffers '/^(thm ZdmFrame$/,/^(/s/a N h c F G w stride/a N h c G F w stride/' ZdmFrame
+mutate memocol-path-frame-liveness '/^(thm ZdmFrame$/,/^(/s/IcLayout s t addr N old new/IcLayout s t addr N new old/' ZdmFrame
+mutate memocol-path-frame-bound '/^(thm ZdmFrame$/,/^(/s/IcLayout s t addr N old new/IcLayout s t addr h old new/' ZdmFrame
+mutate memocol-path-frame-layout '/^(thm ZdmFrame$/,/^(/s/(old u) l (link u)/(new u) l (link u)/' ZdmFrame
+mutate memocol-path-frame-address '/^(thm ZdmFrame$/,/^(/s/(McWordEq (addr i) u)/(McWordEq (addr N) u)/' ZdmFrame
+mutate memocol-path-frame-left '/^(thm ZdmFrame$/,/^(/s/a N s F i stride range pre inside/a N s G i stride range pre inside/' ZdmFrame
+mutate memocol-path-frame-right '/^(thm ZdmFrame$/,/^(/s/a N t G i stride range post inside/a N s G i stride range post inside/' ZdmFrame
+mutate memocol-path-frame-column '/^(thm ZdmFrame$/,/^(/s/(McWordEq (f Rw8) (r Rw8))/(McWordEq (F (a i Pk7)) (r Rw8))/' ZdmFrame
+mutate memocol-path-frame-slot '/^(thm ZdmFrame$/,/^(/s/let f (ZcqPack (FvSlice a F i))/let f (ZcqPack (FvSlice a F h))/' ZdmFrame
+mutate memocol-path-frame-target '/^(thm ZdmFrame$/,/^(/s/let g (ZcqPack (FvSlice a G i))/let g (ZcqPack (FvSlice a F i))/' ZdmFrame
+mutate memocol-path-frame-row '/^(thm ZdmFrame$/,/^(/s/(kept i inside)/(kept h lt)/' ZdmFrame
+mutate memocol-path-frame-direction '/^(thm ZdmFrame$/,/^(/s/(m t (addr i)) g rightRow/(m s (addr i)) g rightRow/' ZdmFrame
+change_conclusion ZdmFrame '/^(check ZdmFrame$/,/^(/s/(BiLt h N)/(BiLt N h)/'
+change_conclusion ZdmFrame '/^(check ZdmFrame$/,/^(/s/(ZdmMemo c)/(ZdmMemo h)/'
+change_conclusion ZdmFrame '/^(check ZdmFrame$/,/^(/s/N F s)/N F t)/'
+change_conclusion ZdmFrame '/^(check ZdmFrame$/,/^(/s/N G t)/N G s)/'
+change_conclusion ZdmFrame '/^(check ZdmFrame$/,/^(/s/(a h c) w/(a c h) w/'
+change_conclusion ZdmFrame '/^(check ZdmFrame$/,/^(/s/(Iff (McLive s u) (McLive t u))/(Iff (McLive s u) (McLive s u))/'
+change_conclusion ZdmFrame '/^(check ZdmFrame$/,/^(/s/(m s u Rw8)/(F (a h Pk7))/'
+change_conclusion ZdmFrame '/^(check ZdmFrame$/,/^(/s/(m t u Rw8)/(G (a h Pk6))/'
+mutate memocol-path-reset-reg '/^(thm ZdmReset$/,/^(/s/let reg (ZdlAdvance word idx old)/let reg old/' ZdmReset
+mutate memocol-path-reset-fit '/^(thm ZdmReset$/,/^(/s/range n (BiNext next next (BiSelf next))/range next (BiSelf (BiS next))/' ZdmReset
+mutate memocol-path-reset-decode '/^(thm ZdmReset$/,/^(/s/BiEq (idx v) n/BiEq (idx old) n/' ZdmReset
+mutate memocol-path-reset-serial '/^(thm ZdmReset$/,/^(/s/McWordEq (word (BiS i)) reg/McWordEq (word i) reg/' ZdmReset
+mutate memocol-path-reset-later '/^(thm ZdmReset$/,/^(/s/let later (ZdlUsed word at next F)/let later (ZdlUsed word at n F)/' ZdmReset
+mutate memocol-path-reset-slots '/^(thm ZdmReset$/,/^(/s/ZdkStable m at v o o F/ZdkStable m at v o o word/' ZdmReset
+mutate memocol-path-reset-cold '/^(thm ZdmReset$/,/^(/s/word idx at n F nat range used/word idx at next F nat range used/' ZdmReset
+mutate memocol-path-reset-invariant '/^(thm ZdmReset$/,/^(/s/nat range used/nat range stamp/' ZdmReset
+mutate memocol-path-reset-state '/^(thm ZdmReset$/,/^(/s/pair (ZdlState word at next reg F)/pair (ZdlState word at next old F)/' ZdmReset
+mutate memocol-path-reset-advance '/^(thm ZdmReset$/,/^(/s/BiNext BiZ n nat/nat/' ZdmReset
+mutate memocol-path-reset-bound '/^(thm ZdmReset$/,/^(/s/ZdlLater word at n F used/ZdlLater word at next F used/' ZdmReset
+mutate memocol-path-reset-register '/^(thm ZdmReset$/,/^(/s/serial stable (ZdkStart/stamp stable (ZdkStart/' ZdmReset
+mutate memocol-path-reset-start '/^(thm ZdmReset$/,/^(/s/ZdkStart m at (word next) o F cold/ZdkStart m at old o F cold/' ZdmReset
+change_conclusion ZdmReset '/^(check ZdmReset$/,/^(/s/(ZdlState word at n old F)//'
+change_conclusion ZdmReset '/^(check ZdmReset$/,/^(/s/(ZdlState word at n old F)/(ZdlState word at n (word n) F)/'
+change_conclusion ZdmReset '/^(check ZdmReset$/,/^(/s/(JwRange word idx (BiS (BiS n)))/(JwRange word idx (BiS n))/'
+change_conclusion ZdmReset '/^(check ZdmReset$/,/^(/s/(ZdmActive m at word (BiS n)/(ZdmActive m at word n/'
+change_conclusion ZdmReset '/^(check ZdmReset$/,/^(/s/(ZdlAdvance word idx old)/old/'
+change_conclusion ZdmReset '/^(check ZdmReset$/,/^(/s/(ZdlAdvance word idx old)/(ZdlAdvance word idx McZero)/'
+change_conclusion ZdmReset '/^(check ZdmReset$/,/^(/s/o o F/o o word/'
+mutate memocol-model-reset-generation '/^(def ZdmActive /,/^(/s/ZdlState word at n reg F/ZdlState word at (BiS n) reg F/' ZdmReset
+mutate memocol-model-reset-register '/^(def ZdmActive /,/^(/s/ZdlState word at n reg F/ZdlState word at n (word n) F/' ZdmReset
+mutate memocol-model-reset-memory '/^(def ZdmActive /,/^(/s/ZdlState word at n reg F/ZdlState word at n reg word/' ZdmReset
+mutate memocol-model-reset-slots '/^(def ZdmActive /,/^(/s/ZdkStable m at reg o s F/ZdkStable m at reg o s word/' ZdmReset
+mutate memocol-model-reset-stamp '/^(def ZdmActive /,/^(/s/ZdkStable m at reg o s F/ZdkStable m at (word n) o s F/' ZdmReset
+mutate memocol-model-reset-conjunction '/^(def ZdmActive /,/^(/s/And (ZdlState/Or (ZdlState/' ZdmReset
+mutate memocol-path-touch-origin '/^(thm ZdmTouch$/,/^(/s/ZdjBuckets o a F/ZdjBuckets s a F/' ZdmTouch
+mutate memocol-path-touch-stamp '/^(thm ZdmTouch$/,/^(/s/let state (ZdlState word at n serial F/let state (ZdlState word at n McZero F/' ZdmTouch
+mutate memocol-path-touch-history '/^(thm ZdmTouch$/,/^(/s/ZdkIdle m o s t path/ZdkIdle m o t s path/' ZdmTouch
+mutate memocol-path-touch-link '/^(thm ZdmTouch$/,/^(/s/path domain link/path domain domain/' ZdmTouch
+mutate memocol-path-touch-source '/^(thm ZdmTouch$/,/^(/s/ZdkFrame o s t pos/ZdkFrame o t s pos/' ZdmTouch
+mutate memocol-path-touch-previous '/^(thm ZdmTouch$/,/^(/s/let pos (at k BiZ)/let pos (at BiZ BiZ)/' ZdmTouch
+mutate memocol-path-touch-destination '/^(thm ZdmTouch$/,/^(/s/pos F F serial/pos F word serial/' ZdmTouch
+mutate memocol-path-touch-bucket '/^(thm ZdmTouch$/,/^(/s/active k nat/active n nat/' ZdmTouch
+mutate memocol-path-touch-live '/^(thm ZdmTouch$/,/^(/s/mp (McLive s u) (McLive t u)/mp (McLive t u) (McLive s u)/' ZdmTouch
+mutate memocol-path-touch-key '/^(thm ZdmTouch$/,/^(/s/(RwId (F pos)) (RwId (F (BiS pos)))/(RwId (F (BiS pos))) (RwId (F pos))/' ZdmTouch
+mutate memocol-path-touch-chain '/^(thm ZdmTouch$/,/^(/s/link (Pi u MsWord (-> (McLive s u) (McWordEq (m s u Rw8) (m t u Rw8))))/link (Pi u MsWord (-> (McLive s u) (McWordEq (m s u Rw7) (m t u Rw7))))/' ZdmTouch
+change_conclusion ZdmTouch '/^(check ZdmTouch$/,/^(/s/(ZdmActive m at word n serial o s F)//'
+change_conclusion ZdmTouch '/^(check ZdmTouch$/,/^(/s/(Iff (McLive s u) (McLive t u))/(-> (McLive s u) (McLive t u))/'
+change_conclusion ZdmTouch '/^(check ZdmTouch$/,/^(/s/(m t u Rw8)/(m s u Rw8)/'
+change_conclusion ZdmTouch '/^(check ZdmTouch$/,/^(/s/(m s u Rw8)/(m s u Rw6)/'
+change_conclusion ZdmTouch '/^(check ZdmTouch$/,/^(/s/(ZdmActive m at word n serial o t F)/(ZdmActive m at word n serial t o F)/'
+change_conclusion ZdmTouch '/^(check ZdmTouch$/,/^(/s/(ZdmActive m at word n serial o t F)/(ZdmActive m at word (BiS n) serial o t F)/'
+change_conclusion ZdmTouch '/^(check ZdmTouch$/,/^(/s/(ZdmActive m at word n serial o t F)/(ZdmActive m at word n serial o t word)/'
+mutate memocol-model-touch-swap '/^(def ZdmActive /,/^(/s/ZdkStable m at reg o s F/ZdkStable m at reg s o F/' ZdmTouch
+mutate memocol-model-touch-origin '/^(def ZdmActive /,/^(/s/ZdkStable m at reg o s F/ZdkStable m at reg s s F/' ZdmTouch
+mutate memocol-model-touch-current '/^(def ZdmActive /,/^(/s/ZdkStable m at reg o s F/ZdkStable m at reg o o F/' ZdmTouch
+mutate memocol-path-append-commit '/^(thm ZdmAppend$/,/^(/s/ZdkCommit pick F (at i BiZ) r j/ZdkCommit pick F (at i BiZ) j r/' ZdmAppend
+mutate memocol-path-append-generation '/^(thm ZdmAppend$/,/^(/s/let G (update serial)/let G (update (word n))/' ZdmAppend
+mutate memocol-path-append-origin '/^(thm ZdmAppend$/,/^(/s/image (ZdkStable m at serial o s F)/image (ZdkStable m at serial s o F)/' ZdmAppend
+mutate memocol-path-append-before '/^(thm ZdmAppend$/,/^(/s/let state (ZdlState word at n serial G/let state (ZdlState word at n serial F/' ZdmAppend
+mutate memocol-path-append-column '/^(thm ZdmAppend$/,/^(/s/let stable (ZdkStable m at serial o t G/let stable (ZdkStable m at serial o t F/' ZdmAppend
+mutate memocol-path-append-stamp '/^(thm ZdmAppend$/,/^(/s/let mark (McWordEq (word n) serial/let mark (McWordEq (word n) j/' ZdmAppend
+mutate memocol-path-append-bound '/^(thm ZdmAppend$/,/^(/s/let limit (ZdlUsed word at n G/let limit (ZdlUsed word at (BiS n) G/' ZdmAppend
+mutate memocol-path-append-vector '/^(thm ZdmAppend$/,/^(/s/ZdlUsed word at n (update r)/ZdlUsed word at n (update serial)/' ZdmAppend
+mutate memocol-path-append-serial '/^(thm ZdmAppend$/,/^(/s/ZdlStep inj sep word at pick n F i j/ZdlStep inj sep word at pick n F i serial/' ZdmAppend
+mutate memocol-path-append-natural '/^(thm ZdmAppend$/,/^(/s/stride mux ni used/stride mux nat used/' ZdmAppend
+mutate memocol-path-append-step '/^(thm ZdmAppend$/,/^(/s/ZdlStep inj sep word at pick n F i j/ZdlStep inj sep word at pick n G i j/' ZdmAppend
+mutate memocol-path-append-extend '/^(thm ZdmAppend$/,/^(/s/extend image/extend old/' ZdmAppend
+change_conclusion ZdmAppend '/^(check ZdmAppend$/,/^(/s/(at i BiZ) serial j/(at i BiZ) j serial/'
+change_conclusion ZdmAppend '/^(check ZdmAppend$/,/^(/s/(at i BiZ) serial j/(at i Pk1) serial j/'
+change_conclusion ZdmAppend '/^(check ZdmAppend$/,/^(/s/(CxPick pick)//'
+change_conclusion ZdmAppend '/^(check ZdmAppend$/,/^(/s/(BiNat i)//'
+change_conclusion ZdmAppend '/^(check ZdmAppend$/,/^(/s/(ZdmActive m at word n serial o s F)//'
+change_conclusion ZdmAppend '/^(check ZdmAppend$/,/^(/s/(ZdkStable m at serial o t G)/(ZdkStable m at serial o t F)/'
+change_conclusion ZdmAppend '/^(check ZdmAppend$/,/^(/s/(ZdkStable m at serial o s F)/(ZdkStable m at serial o t F)/'
+change_conclusion ZdmAppend '/^(check ZdmAppend$/,/^(/s/(ZdmActive m at word n serial o t G)/(ZdmActive m at word (BiS n) serial o t G)/'
+change_conclusion ZdmAppend '/^(check ZdmAppend$/,/^(/s/(ZdmActive m at word n serial o t G)/(ZdmActive m at word n serial o t F)/'
+mutate memocol-path-trace-register '/^(thm ZdmReady$/,/^(/s/(I n old b s F)/(I n McZero b s F)/' ZdmReady
+mutate memocol-path-trace-base '/^(thm ZdmReady$/,/^(/s/BiZ (ZdlSeed word) F o/BiZ (word Pk1) F o/' ZdmReady
+mutate memocol-path-trace-begin '/^(thm ZdmReady$/,/^(/s/(ZdlBegin inj sep word at len F/(ZdlBegin inj sep word at count F/' ZdmReady
+mutate memocol-path-trace-old '/^(thm ZdmReady$/,/^(/s/m at word idx n old F o/m at word idx n reg F o/' ZdmReady
+mutate memocol-path-trace-restart '/^(thm ZdmReady$/,/^(/s/m at word idx n old F o/m at word idx n old slots o/' ZdmReady
+mutate memocol-path-trace-origin '/^(thm ZdmReady$/,/^(/s/m at word idx n old F o/m at word idx n old F b/' ZdmReady
+mutate memocol-path-trace-previous '/^(thm ZdmReady$/,/^(/s/(ZdkStable m at old b s F)/(ZdkStable m at old b b F)/' ZdmReady
+mutate memocol-path-trace-limit '/^(thm ZdmReady$/,/^(/s/(BiNext (BiS i) (BiS n) lt)/lt/' ZdmReady
+mutate memocol-path-trace-row-stride '/^(thm ZdmReady$/,/^(/s/rows (JfStride a Pk11)/rows (JfStride a Pk10)/' ZdmReady
+mutate memocol-path-trace-prior '/^(thm ZdmReady$/,/^(/s/(I n serial o s F)/(I n serial o t F)/' ZdmReady
+mutate memocol-path-trace-allocation '/^(thm ZdmReady$/,/^(/s/n serial o s t F i (addr N)/n serial o s t F i (addr i)/' ZdmReady
+mutate memocol-path-trace-position '/^(thm ZdmReady$/,/^(/s/n serial o s t F i (addr N)/n serial o s t F N (addr N)/' ZdmReady
+mutate memocol-path-trace-after '/^(thm ZdmReady$/,/^(/s/n serial o s t F i (addr N)/n serial o s s F i (addr N)/' ZdmReady
+mutate memocol-path-trace-selected '/^(thm ZdmReady$/,/^(/s/(ZdkSelect F p serial chain)/(ZdkSelect F p reg chain)/' ZdmReady
+mutate memocol-path-trace-link '/^(thm ZdmReady$/,/^(/s/(RwAStore k x y z loose free chain/(RwAStore k x y z loose free serial/' ZdmReady
+mutate memocol-path-trace-term '/^(thm ZdmReady$/,/^(/s/k x y z loose free chain one two three stride/k y x z loose free chain one two three stride/' ZdmReady
+mutate memocol-path-trace-frame '/^(thm ZdmReady$/,/^(/s/n serial o s t S (prior bound)/n serial o t s S (prior bound)/' ZdmReady
+mutate memocol-path-trace-stamps '/^(thm ZdmReady$/,/^(/s/n serial o s t S (prior bound)/n serial o s t G (prior bound)/' ZdmReady
+mutate memocol-path-trace-column '/^(thm ZdmReady$/,/^(/s/idx a N h c F G w s t/idx a N h Pk8 F G w s t/' ZdmReady
+mutate memocol-path-trace-target '/^(thm ZdmReady$/,/^(/s/idx a N h c F G w s t/idx a N c h F G w s t/' ZdmReady
+mutate memocol-path-trace-vector '/^(thm ZdmReady$/,/^(/s/idx a N h c F G w s t/idx a N h c G F w s t/' ZdmReady
+mutate memocol-path-trace-incoming '/^(thm ZdmReady$/,/^(/s/rows size range hit memo before after store/rows size range hit memo after before store/' ZdmReady
+mutate memocol-path-trace-outgoing '/^(thm ZdmReady$/,/^(/s/rows size range hit memo before after store/rows size range hit memo before before store/' ZdmReady
+mutate memocol-path-trace-slots '/^(thm ZdmReady$/,/^(/s/(I n serial o s S)/(I n serial o s slots)/' ZdmReady
+change_conclusion ZdmReady '/^(check ZdmReady$/,/^(/s/(JfStride at Pk2)/(JfStride at Pk11)/'
+change_conclusion ZdmReady '/^(check ZdmReady$/,/^(/s/(McWordEq (word BiZ) McZero)/(McWordEq reg McZero)/'
+change_conclusion ZdmReady '/^(check ZdmReady$/,/^(/s/(JwRange word idx (BiS count))/(JwRange word idx count)/'
+change_conclusion ZdmReady '/^(check ZdmReady$/,/^(/s/(ZdmTrace raw flag at pick word idx count reg start last slots)/(ZdmTrace raw flag at pick word idx BiZ reg start last slots)/'
+change_conclusion ZdmReady '/^(check ZdmReady$/,/^(/s/(ZdmTrace raw flag at pick word idx count reg start last slots)/(ZdmTrace raw flag at pick word idx count reg last start slots)/'
+change_conclusion ZdmReady '/^(check ZdmReady$/,/^(/s/at word count reg start last slots/at word count reg last start slots/'
+change_conclusion ZdmReady '/^(check ZdmReady$/,/^(/s/at word count reg start last slots/at word (BiS count) reg start last slots/'
+change_conclusion ZdmReady '/^(check ZdmReady$/,/^(/s/at word count reg start last slots/at word count McZero start last slots/'
+change_conclusion ZdmReady '/^(check ZdmReady$/,/^(/s/at word count reg start last slots/at word count reg start start slots/'
+mutate memocol-model-trace-base '/^(def ZdmTrace /,/^(/s/(ZdlFill word len F)/(ZdlFill word len slots)/' ZdmReady
+mutate memocol-model-trace-seed '/^(def ZdmTrace /,/^(/s/(ZdlSeed word)/(word Pk1)/' ZdmReady
+mutate memocol-model-trace-initial '/^(def ZdmTrace /,/^(/s/I Pk1 (ZdlAdvance/I BiZ (ZdlAdvance/' ZdmReady
+mutate memocol-model-trace-begin '/^(def ZdmTrace /,/^(/s/(ZdlSeed word)) o o F/(ZdlSeed word)) o o slots/' ZdmReady
+mutate memocol-model-trace-reset-before '/^(def ZdmTrace /,/^(/s/I n old b s F/I n old s b F/' ZdmReady
+mutate memocol-model-trace-reset-count '/^(def ZdmTrace /,/^(/s/I (BiS n) (ZdlAdvance/I n (ZdlAdvance/' ZdmReady
+mutate memocol-model-trace-reset-reg '/^(def ZdmTrace /,/^(/s/(ZdlAdvance word idx old)/old/' ZdmReady
+mutate memocol-model-trace-reset-slots '/^(def ZdmTrace /,/^(/s/(ZdlAdvance word idx old) o o F/(ZdlAdvance word idx old) o o slots/' ZdmReady
+mutate memocol-model-trace-reset-arena '/^(def ZdmTrace /,/^(/s/(ZdlAdvance word idx old) o o F/(ZdlAdvance word idx old) b o F/' ZdmReady
+mutate memocol-model-trace-serial '/^(def ZdmTrace /,/^(/s/(ZdkSelect F p serial chain)/(ZdkSelect F p reg chain)/' ZdmReady
+mutate memocol-model-trace-append '/^(def ZdmTrace /,/^(/s/(I n serial o s F)/(I n serial o t F)/' ZdmReady
+mutate memocol-model-trace-store '/^(def ZdmTrace /,/^(/s/(RwWrite m s t (addr N)/(RwWrite m t s (addr N)/' ZdmReady
+mutate memocol-model-trace-chain '/^(def ZdmTrace /,/^(/s/(RwAStore k x y z loose free chain/(RwAStore k x y z loose free x/' ZdmReady
+mutate memocol-model-trace-bucket '/^(def ZdmTrace /,/^(/s/(ZdkCommit pick F p serial (addr N))/F/' ZdmReady
+mutate memocol-model-trace-payload '/^(def ZdmTrace /,/^(/s/(ZdkCommit pick F p serial (addr N))/(ZdkCommit pick F p chain (addr N))/' ZdmReady
+mutate memocol-model-trace-head '/^(def ZdmTrace /,/^(/s/(ZdkCommit pick F p serial (addr N))/(ZdkCommit pick F p serial (addr i))/' ZdmReady
+mutate memocol-model-trace-column '/^(def ZdmTrace /,/^(/s/(ZdmMemo c)/(ZdmMemo h)/' ZdmReady
+mutate memocol-model-trace-write '/^(def ZdmTrace /,/^(/s/(a h c) w G/(a c h) w G/' ZdmReady
+mutate memocol-model-trace-output '/^(def ZdmTrace /,/^(/s/(a h c) w G/(a h c) w F/' ZdmReady
+mutate memocol-model-trace-rep '/^(def ZdmTrace /,/^(/s/(ZcrRep raw flag word a N G t)/(ZcrRep raw flag word a N F t)/' ZdmReady
+mutate memocol-model-trace-memo '/^(def ZdmTrace /,/^(/s/(I n serial o t S)/(I n serial o t G)/' ZdmReady
+mutate memocol-model-trace-last '/^(def ZdmTrace /,/^(/s/I count reg start last slots/I count reg last start slots/' ZdmReady
+mutate memocol-model-trace-counter '/^(def ZdmTrace /,/^(/s/I count reg start last slots/I (BiS count) reg start last slots/' ZdmReady
+mutate memocol-path-sound-state '/^(thm ZdmSound$/,/^(/s/(ZdmReady inj sep raw flag table/(ZdmReady inj sep raw flag at/' ZdmSound
+mutate memocol-path-sound-count '/^(thm ZdmSound$/,/^(/s/count serial o s slots/i serial o s slots/' ZdmSound
+mutate memocol-path-sound-origin '/^(thm ZdmSound$/,/^(/s/count serial o s slots/count serial s o slots/' ZdmSound
+mutate memocol-path-sound-stamp '/^(thm ZdmSound$/,/^(/s/count serial o s slots/count x o s slots/' ZdmSound
+mutate memocol-path-sound-end '/^(thm ZdmSound$/,/^(/s/count serial o s slots/count serial o t slots/' ZdmSound
+mutate memocol-path-sound-vector '/^(thm ZdmSound$/,/^(/s/count serial o s slots/count serial o s F/' ZdmSound
+mutate memocol-path-sound-old '/^(thm ZdmSound$/,/^(/s/(JwRange word idx (BiS count))/(JwRange word idx count)/' ZdmSound
+mutate memocol-path-sound-projection '/^(thm ZdmSound$/,/^(/s/(ZdlState word table count serial slots)/(ZdlState word table n serial slots)/' ZdmSound
+mutate memocol-path-sound-stable '/^(thm ZdmSound$/,/^(/s/(ZdkStable m table serial o s slots)/(ZdkStable m table serial o t slots)/' ZdmSound
+mutate memocol-path-sound-before '/^(thm ZdmSound$/,/^(/s/(ZdkAttempt word m s t slots/(ZdkAttempt word m t s slots/' ZdmSound
+mutate memocol-path-sound-generation '/^(thm ZdmSound$/,/^(/s/slots pos serial w d j intern/slots pos j w d j intern/' ZdmSound
+mutate memocol-path-sound-subject '/^(thm ZdmSound$/,/^(/s/slots pos serial w d j intern/slots pos serial x d j intern/' ZdmSound
+mutate memocol-path-sound-answer '/^(thm ZdmSound$/,/^(/s/slots pos serial w d j intern/slots pos serial w d w intern/' ZdmSound
+mutate memocol-path-sound-entry '/^(thm ZdmSound$/,/^(/s/ZdjSound th inj sep keys H T g read o/ZdjSound th inj sep keys H T g read t/' ZdmSound
+mutate memocol-path-sound-index '/^(thm ZdmSound$/,/^(/s/(buckets i ni)/(buckets n ni)/' ZdmSound
+mutate memocol-path-sound-result '/^(thm ZdmSound$/,/^(/s/slots pos serial x w d j rank/slots pos serial d w x j rank/' ZdmSound
+mutate memocol-path-sound-typing '/^(thm ZdmSound$/,/^(/s/KxHas D g (read s x) (read s d)/KxHas D g (read s d) (read s x)/' ZdmSound
+mutate memocol-path-sound-semantic '/^(thm ZdmSound$/,/^(/s/MrT H g (read s x) (read s d)/MrT H g (read s d) (read s x)/' ZdmSound
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/(JwRange word idx (BiS count))/(JwRange word idx count)/'
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/(McInit read o)/(McInit read s)/'
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/(MxReach (ZdgBasis D) g read s)/(MxReach (ZdgBasis D) g read t)/'
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/count serial o s slots/i serial o s slots/'
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/count serial o s slots/count serial o t slots/'
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/count serial o s slots/count serial s o slots/'
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/count serial o s slots/count serial o s F/'
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/count serial o s slots/count w o s slots/'
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/slots pos serial w d j/slots pos serial d w j/'
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/(ZcpReturn word (m t j))/(ZcpReturn word (m s j))/'
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/(ZcwCall D g read word idx raw flag s t x d)/(ZcwCall D g read word idx raw flag s t d x)/'
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/(KxHas D g (read s x) (read s d))/(KxHas D g (read s d) (read s x))/'
+change_conclusion ZdmSound '/^(check ZdmSound$/,/^(/s/(MrT H g (read s x) (read s d))/(MrT H g (read s d) (read s x))/'
 echo "Metatheory replay rejected $count invalid inputs"

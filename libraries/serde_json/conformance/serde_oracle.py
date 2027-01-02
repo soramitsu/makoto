@@ -21,7 +21,7 @@ from the first `fix_position` that sees it, exactly as in de.rs.
 import math
 from decimal import Decimal
 
-# error.rs `impl Display for ErrorCode`
+# Display text for ErrorCode in error.rs
 TEXT = {
     'EofWhileParsingList': 'EOF while parsing a list',
     'EofWhileParsingObject': 'EOF while parsing an object',

@@ -1,0 +1,44 @@
+// Interpreter side of the Learn contract tests. These are deliberately
+// unproved fixtures. Never turn a successful evaluation into proof evidence.
+//   observe CORE ITEM ROWS
+use std::file_args::path_argument;
+
+fn observe(problem: &mut Vec<u8>) -> Option<()> uses alloc,env,fs,io {
+    let path = path_argument(1)?;
+    let name = path_argument(2)?;
+    let inputs = path_argument(3)?;
+    let core = leval_file::read(&path,b"Core",&mut problem);
+    if problem.len() != 0 { return None; }
+    let schema = image::schema()?;
+    let program = wire::named(&schema,b"Program")?;
+    let p = image::decode(&schema,program,&core)?;
+    if !int_admit::admitted(&p,&mut problem) { return None; }
+    let mut f = leval_execute::function();
+    let mut rows = leval_cells::cells();
+    let mut answers = leval_cells::cells();
+    if !leval_execute::find(&p,&name,&mut f,&mut problem)
+        || !leval_rows::inputs(&inputs,&f.inputs,&mut rows,&mut problem)
+        || !leval_execute::run(&p,&f,&name,&rows,&mut answers,&mut problem) { return None; }
+    let count = leval_cells::count(&rows)/f.inputs.len();
+    if leval_cells::count(&answers) != count*f.outputs.len() { return None; }
+    let mut text: Vec<u8> = vec_new();
+    for i in 0usize..count {
+        leval_execute::put_row(&answers,&f.outputs,i,&mut text);
+        cert_text::put(&mut text,b"\n");
+    }
+    print_bytes(&text);
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut problem: Vec<u8> = vec_new();
+    match observe(&mut problem) {
+        Some(_) => 0,
+        None => {
+            if problem.len() == 0 { eprint_bytes(b"invalid interpreter test input\n"); return 2; }
+            eprint_bytes(&problem);
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}

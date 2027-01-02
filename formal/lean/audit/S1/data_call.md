@@ -206,11 +206,18 @@ the validator lies in the new folder, not in the checkout. `--archive` needs no
 Lean. It checks the report digest, the selected sources and every recorded
 observation.
 
-The focused fixture `sh data_cases/check.sh` compares 50 Lean edits, 20 edits of
-the former Rust validator and 16 observation edits with independently recorded
-outputs for all four families. It reads the Rust validator from the history and
-says so if the clone lacks it. The 20 edits of the Makoto validator must each
-find their place once and change the recorded lines. It also checks three altered
-invariant certificates and rejects misplaced diagnostics. To check freshly emitted
+The focused fixture `sh data_cases/check.sh` compares 50 Lean edits, 20 Makoto
+validator edits and 16 observation edits with the independently recorded
+outputs for all four families. Each validator edit must find its place once
+and change the recorded lines. The fixture also checks three altered invariant
+certificates and rejects misplaced diagnostics. To check freshly emitted
 records, pass `--observed DIR` with the four generated record directories
 under `DIR/values`, `DIR/loans`, `DIR/slices` and `DIR/vectors`.
+
+Run `sh data_cases/check.sh --require-history` to require all 20 historical
+validator comparisons as well. The [Makoto reader](data_cases/src/main.mkt)
+checks the lengths and SHA-256 digests of the original plan and validator
+streamed from local Git objects at `ba7a73b93`. It hashes each prefix,
+replacement and suffix in order without writing the retired sources.
+The default command performs these comparisons when both objects are
+available and reports them separately as unchecked when either is absent.

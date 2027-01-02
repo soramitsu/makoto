@@ -5,13 +5,17 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(cd "$here/../../../.." && pwd -P)
 pin="$here/frame_replay/current.sha256"
-usage() { echo "usage: $0 (--work DIR | --archive DIR) [--jobs 1|2]"; }
+usage() { echo "usage: $0 (--work DIR | --archive DIR | --history-inputs) [--jobs 1|2]"; }
 fail() { echo "$*" >&2; exit 1; }
 invalid() { usage >&2; exit 2; }
 mode=
 jobs=1
 while (( $# )); do
     case "$1" in
+        --history-inputs)
+            [[ -z $mode ]] || invalid
+            mode=$1
+            shift ;;
         --archive|--work)
             [[ -z $mode && $# -gt 1 && -n $2 ]] || invalid
             mode=$1
@@ -40,27 +44,44 @@ if [[ -z ${FRAME_REPLAY:-} ]]; then
     build frame_replay "$here"
     FRAME_REPLAY=$stage/frame_replay/target/debug/frame_replay
 fi
+# Read the published revision locally, without replacing any object. Only
+# the Lean imports and the Python text used as data need paths on disk.
+history_inputs() {
+    local rev=75826d8bebaf4d58fb26e4975809433e58be82864cdcf63fac33b1cf3953cb5f
+    local sources=$stage/reviewed size file
+    local -a repo=(git -C "$root" --no-replace-objects)
+    local -x GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= LC_ALL=C
+    mkdir "$sources"
+    "${repo[@]}" archive "$rev" -- ':(glob)formal/lean/audit/NativeProof/*.lean' \
+        formal/lean/audit/NativeProof/{runtime_arithmetic,runtime_frames,runtime_rvalues,runtime_entry,runtime_refinement,rust_lexical,source_mutations}.py \
+        formal/lean/audit/S1/{frame_replay,loan_machine,corevc_mixed}.py \
+        formal/lean/audit/S1/nested_loan/borrow_cert_replay.py | tar -xf - -C "$sources"
+    "${repo[@]}" ls-tree -rl "$rev" -- crates/makoto-core/src crates/makoto-interp/src \
+        crates/kamotsu/src/native_proof/kernel.rs formal/lean/audit/NativeProof/runtime_arithmetic.rs |
+        awk '$1=="100644" && $2=="blob" && $5 ~ /\.rs$/ && NF==5 {print $4, $5}' > "$sources/history.list"
+    while read -r size file; do
+        "${repo[@]}" cat-file blob "$rev:$file" || exit 1
+    done < "$sources/history.list" | "$FRAME_REPLAY" "$1" "$sources" "${@:2}"
+}
+if [[ $mode == --history-inputs ]]; then
+    history_inputs history > "$stage/inputs"
+    cat "$stage/inputs"
+    exit 0
+fi
 if [[ $mode == --archive ]]; then
     archive=$(cd "$path" && pwd -P)
     kind=$("$FRAME_REPLAY" identify "$archive/report.json" "$pin") || fail "wrong frame audit report"
-    sources=$root
     case "$kind" in
         historical)
-            # Inspect only historical bytes. Never execute an archived driver.
-            sources=$stage/reviewed
-            mkdir "$sources"
-            git -C "$root" archive 75826d8bebaf4d58fb26e4975809433e58be82864cdcf63fac33b1cf3953cb5f \
-                crates/makoto-core/src crates/makoto-interp/src crates/kamotsu/src/native_proof/kernel.rs \
-                formal/lean/audit/NativeProof formal/lean/audit/S1/{frame_replay,loan_machine,corevc_mixed}.py \
-                formal/lean/audit/S1/nested_loan/borrow_cert_replay.py | tar -xf - -C "$sources"
+            history_inputs historical "$archive/logs" > "$stage/report.json"
             refusals=25
             modules=43 ;;
         current)
-            refusals=80
+            "$FRAME_REPLAY" current "$root" "$archive/logs" > "$stage/report.json"
+            refusals=91
             modules=46 ;;
         *) fail "unexpected source revision" ;;
     esac
-    "$FRAME_REPLAY" "$kind" "$sources" "$archive/logs" > "$stage/report.json"
     cmp "$stage/report.json" "$archive/report.json"
     echo "Matched five source checks, $modules Lean modules, $refusals extraction refusals and five failed proofs."
     echo "Verified the $kind archive without rerunning Rust or Lean."
@@ -140,4 +161,4 @@ cmp "$stage/inputs" "$stage/snapshot"
 "$FRAME_REPLAY" digest "$work/report.json"
 kind=$("$FRAME_REPLAY" identify "$work/report.json" "$pin") || fail "changed frame audit report"
 [[ $kind == current ]] || fail "wrong frame proof revision"
-echo "Matched five source checks, 46 Lean modules, 80 extraction refusals and five failed proofs."
+echo "Matched five source checks, 46 Lean modules, 91 extraction refusals and five failed proofs."

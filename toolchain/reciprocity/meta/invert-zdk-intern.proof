@@ -1,0 +1,38 @@
+; A returned match uses the active bucket. A fresh row records the
+; choice of its chain link as well as the actual archive write.
+(def ZdkIntern (-> RwAddr RwMemory MsState MsState RwAddr BiI MsWord MsWord MsWord MsWord Prop)
+  (fn word RwAddr m RwMemory s MsState t MsState slots RwAddr pos BiI serial MsWord
+      x MsWord y MsWord j MsWord
+    (Pi P Prop
+      (-> (-> (ZdkProbe m s slots pos serial (fn row RwRow (ZcpGate word row x y)) j)
+              (MsReturn s t) P)
+          (Pi loose MsWord free MsWord chain MsWord one MsWord two MsWord three MsWord
+            (-> (ZdkSelect slots pos serial chain)
+                (RwWrite m s t j
+                  (RwAStore (word Pk16) x y McZero loose free chain one two three)) P))
+          P))))
+
+(thm ZdkAttempt
+  (Pi word RwAddr m RwMemory s MsState t MsState slots RwAddr pos BiI serial MsWord
+      x MsWord y MsWord j MsWord
+    (-> (ZdkIntern word m s t slots pos serial x y j)
+        (ZdjAttempt word m s t slots pos serial x y j)))
+  (fn word RwAddr m RwMemory s MsState t MsState slots RwAddr pos BiI serial MsWord
+      x MsWord y MsWord j MsWord
+      run (ZdkIntern word m s t slots pos serial x y j)
+      P Prop hit (-> (ZdjFind word m s slots pos serial x y j) (MsReturn s t) P)
+      fresh (Pi loose MsWord free MsWord chain MsWord one MsWord two MsWord three MsWord
+               (-> (RwWrite m s t j
+                     (RwAStore (word Pk16) x y McZero loose free chain one two three)) P))
+    (let test (fn row RwRow (ZcpGate word row x y))
+    (let stamp (McWordEq (slots pos) serial)
+      (run P
+        (fn probe (ZdkProbe m s slots pos serial test j) kept (MsReturn s t)
+          (hit (inl (And stamp (RwSeek (m s) Rw8 test (slots (BiS pos)) j))
+                    (And (Not stamp) (RwSeek (m s) Rw8 test McZero j)) probe)
+               kept))
+        (fn loose MsWord free MsWord chain MsWord one MsWord two MsWord three MsWord
+            selected (ZdkSelect slots pos serial chain)
+            write (RwWrite m s t j
+                    (RwAStore (word Pk16) x y McZero loose free chain one two three))
+          (fresh loose free chain one two three write)))))))

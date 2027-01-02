@@ -1,0 +1,192 @@
+// Project the generation literals in terms.mkt. The reset body and
+// initialization paths are fixed. Only the prefix of run ending at
+// its initialize guard is read here, not the later declaration loop.
+mod prooflex;
+use prooflex::Scan;
+use prooflex::matches;
+use prooflex::same;
+use prooflex::skip;
+use prooflex::token;
+
+// Locate exactly one top-level declaration. Do not treat text in
+// comments, quoted strings or nested blocks as a declaration.
+fn locate(s: &[u8], header: &[u8]) -> Option<usize> {
+    let mut p = Scan { at: 0 };
+    let mut found = 0usize;
+    let mut depth = 0usize;
+    while p.at < s.len() {
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if depth == 0 && matches(&s,&mut p,&header) {
+            if found != 0 { return None; }
+            found = p.at;
+        } else {
+            let i = token(&s,&mut p)?;
+            if s[i] == 123 { depth += 1; }
+            if s[i] == 125 {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
+        }
+    }
+    if depth != 0 || found == 0 { return None; }
+    Some(found)
+}
+
+// prooflex returns punctuation one byte at a time. Preserve adjacency
+// within the operators and byte literals of this restricted grammar.
+fn joined(a: u8, b: u8) -> bool {
+    (a == 45 && b == 62) || (a == 98 && b == 34)
+    || (b == 61 && (a == 33 || a == 43 || a == 61))
+    || (a == b && (a == 46 || a == 58 || a == 124))
+}
+fn expect(s: &[u8], p: &mut Scan, pattern: &[u8]) -> Option<()> {
+    let mut q = Scan { at: 0 };
+    while q.at < pattern.len() {
+        let last = p.at;
+        let i = token(&pattern,&mut q)?;
+        let j = token(&s,&mut p)?;
+        if i != 0 && joined(pattern[i-1],pattern[i]) && last != j { return None; }
+        if !same(&pattern[i..q.at],&s[j..p.at]) { return None; }
+    }
+    Some(())
+}
+fn literal(s: &[u8], p: &mut Scan, limit: usize) -> Option<usize> {
+    let i = token(&s,&mut p)?;
+    if p.at != i+1 || s[i] < 48 || s[i] > 57 { return None; }
+    let n = (s[i]-48) as usize;
+    if n > limit { return None; }
+    Some(n)
+}
+
+fn layout(s: &[u8]) -> Option<()> {
+    let start = locate(&s,b"const SIZE")?;
+    let mut p = Scan { at: start };
+    expect(&s,&mut p,b":usize=1048583;")?;
+    let stride = locate(&s,b"const STRIDE")?;
+    p.at = stride;
+    expect(&s,&mut p,b":usize=11;")?;
+    let work = locate(&s,b"struct Work")?;
+    p.at = work;
+    expect(&s,&mut p,b"{data:Vec<usize>,slots:Vec<usize>,next:usize,serial:usize,")?;
+    expect(&s,&mut p,b"current:usize,fresh:usize,budget:usize,site:usize,want:usize,got:usize,")?;
+    expect(&s,&mut p,b"naturals:usize,zero:usize,succ:usize,strings:usize,ops:[usize;8],fast:[bool;6],error:usize,}")
+}
+
+fn initialize(s: &[u8]) -> Option<usize> {
+    let start = locate(&s,b"fn initialize")?;
+    let mut p = Scan { at: start };
+    expect(&s,&mut p,b"(g:&Graph,w:&mut Work)->Option<()> uses alloc {")?;
+    expect(&s,&mut p,b"if !vec_try_reserve(&mut w.slots,2*SIZE)||!vec_try_reserve(&mut w.data,STRIDE){return None;}")?;
+    expect(&s,&mut p,b"for i in 0usize..2*SIZE{vec_push(&mut w.slots,")?;
+    let pad = literal(&s,&mut p,1)?;
+    expect(&s,&mut p,b");}for i in 0usize..STRIDE{vec_push(&mut w.data,0);}")?;
+    expect(&s,&mut p,b"let n=named(&g,0,b\"Nat\");if n!=0{w.naturals=graph::name(&g,n).decl;")?;
+    expect(&s,&mut p,b"w.zero=graph::name(&g,named(&g,n,b\"zero\")).decl;")?;
+    expect(&s,&mut p,b"w.succ=graph::name(&g,named(&g,n,b\"succ\")).decl;")?;
+    expect(&s,&mut p,b"w.ops[0]=graph::name(&g,named(&g,n,b\"add\")).decl;")?;
+    expect(&s,&mut p,b"w.ops[1]=graph::name(&g,named(&g,n,b\"mul\")).decl;")?;
+    expect(&s,&mut p,b"w.ops[2]=graph::name(&g,named(&g,n,b\"pow\")).decl;")?;
+    expect(&s,&mut p,b"w.ops[3]=graph::name(&g,named(&g,n,b\"ble\")).decl;")?;
+    expect(&s,&mut p,b"w.ops[4]=graph::name(&g,named(&g,n,b\"beq\")).decl;")?;
+    expect(&s,&mut p,b"w.ops[5]=graph::name(&g,named(&g,n,b\"sub\")).decl;}")?;
+    expect(&s,&mut p,b"let b=named(&g,0,b\"Bool\");if b!=0{")?;
+    expect(&s,&mut p,b"w.ops[6]=graph::name(&g,named(&g,b,b\"false\")).decl;")?;
+    expect(&s,&mut p,b"w.ops[7]=graph::name(&g,named(&g,b,b\"true\")).decl;}")?;
+    expect(&s,&mut p,b"w.strings=graph::name(&g,named(&g,0,b\"String\")).decl;Some(())}")?;
+    Some(pad)
+}
+
+fn reset(s: &[u8]) -> Option<usize> {
+    let start = locate(&s,b"fn reset")?;
+    let mut p = Scan { at: start };
+    expect(&s,&mut p,b"(w:&mut Work,i:usize){w.current=i;w.serial+=")?;
+    let advance = literal(&s,&mut p,2)?;
+    expect(&s,&mut p,b";w.next=STRIDE;w.fresh=0;w.budget=200000000;w.site=0;w.want=0;w.got=0;w.error=0;}")?;
+    Some(advance)
+}
+
+fn seed(s: &[u8]) -> Option<usize> {
+    let start = locate(&s,b"fn run")?;
+    let mut p = Scan { at: start };
+    expect(&s,&mut p,b"(g:&Graph,l:&mut Levels)->u8 uses alloc,io{")?;
+    expect(&s,&mut p,b"let mut w=Work{data:vec_new(),slots:vec_new(),next:STRIDE,serial:")?;
+    let initial = literal(&s,&mut p,1)?;
+    expect(&s,&mut p,b",current:0,fresh:0,budget:0,site:0,want:0,got:0,")?;
+    expect(&s,&mut p,b"naturals:0,zero:0,succ:0,strings:0,ops:[0usize;8],fast:[false;6],error:0};")?;
+    expect(&s,&mut p,b"if initialize(&g,&mut w)==None{return 1;}")?;
+    Some(initial)
+}
+
+fn emit_word(n: usize) uses io {
+    if n == 0 { print_str("McZero"); } else { print_str("(word Pk1)"); }
+}
+fn project(s: &[u8]) -> Option<()> uses io {
+    layout(&s)?;
+    let pad = initialize(&s)?;
+    let initial = seed(&s)?;
+    let advance = reset(&s)?;
+    print_str("(def ZdlPad (-> RwAddr MsWord) (fn word RwAddr ");
+    emit_word(pad);
+    print_str("))\n(def ZdlSeed (-> RwAddr MsWord) (fn word RwAddr ");
+    emit_word(initial);
+    print_str("))\n(def ZdlAdvance (-> RwAddr JwIndex MsWord MsWord)\n");
+    print_str("  (fn word RwAddr idx JwIndex old MsWord (word ");
+    if advance == 0 { print_str("(idx old)"); }
+    else if advance == 1 { print_str("(BiS (idx old))"); }
+    else { print_str("(BiS (BiS (idx old)))"); }
+    print_str(")))\n");
+    Some(())
+}
+
+fn main() -> u8 uses alloc, io, env {
+    let mut arg = [0u8;8];
+    if os_arg(1,&mut arg) != -2 { return 2; }
+    let mut s: Vec<u8> = vec_new();
+    while true {
+        match read_byte() {
+            None => { break; },
+            Some(c) => {
+                if s.len() == 1048576 || !vec_try_reserve(&mut s,1) { return 1; }
+                vec_push(&mut s,c);
+            },
+        }
+    }
+    if project(&s) == None { return 1; }
+    0
+}
+
+#[test]
+fn unique_sites() {
+    assert locate(b"fn reset(){} fn reset(){}",b"fn reset") == None;
+    assert locate(b"fn resets(){} // fn reset()\n",b"fn reset") == None;
+    assert locate(b"fn f(){\"fn reset\"}",b"fn reset") == None;
+    assert locate(b"fn reset(){",b"fn reset") == None;
+    assert locate(b"fn reset(){}",b"fn reset") == Some(8usize);
+}
+
+#[test]
+fn compound_tokens() {
+    let mut p = Scan { at: 0 };
+    assert expect(b"for i in 0usize .. 2 * SIZE",&mut p,b"for i in 0usize..2*SIZE") == Some(());
+    p.at = 0;
+    assert expect(b"0usize. .2",&mut p,b"0usize..2") == None;
+    p.at = 0;
+    assert expect(b"+ =",&mut p,b"+=") == None;
+    p.at = 0;
+    assert expect(b"=// split\n=",&mut p,b"==") == None;
+    p.at = 0;
+    assert expect(b"b \"Nat\"",&mut p,b"b\"Nat\"") == None;
+}
+
+#[test]
+fn generation_values() {
+    let mut p = Scan { at: 0 };
+    assert literal(b"1",&mut p,1) == Some(1usize);
+    p.at = 0;
+    assert literal(b"2",&mut p,1) == None;
+    p.at = 0;
+    assert literal(b"10",&mut p,2) == None;
+    assert reset(b"fn reset(w:&mut Work,i:usize){w.current=i;w.serial+=2;w.next=STRIDE;w.fresh=0;w.budget=200000000;w.site=0;w.want=0;w.got=0;w.error=0;}") == Some(2usize);
+    assert reset(b"fn reset(w:&mut Work,i:usize){w.current=i;w.serial+=0;w.next=STRIDE;w.fresh=0;w.budget=200000000;w.site=0;w.want=0;w.got=0;w.error=0;w.serial=0;}") == None;
+}

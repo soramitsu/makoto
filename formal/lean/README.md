@@ -243,7 +243,9 @@ To compare the native proof with the actual package contract and the Rust refere
 formal/lean/audit/check_norito_crc16.sh --package libraries/norito --iroha ../iroha
 ```
 
-The [Makoto checker](audit/Norito/checksum/src/main.mkt) compares the Rust body and constants. Run `formal/lean/audit/Norito/checksum/check.sh` for the source mutations and digest tests with Kamotsu alone. The [CRC64 contract check](../native/crc64_contract.sh) accepts the same `--package` argument and can save the exact definitions checked by Lean with `--retain-definitions FILE`.
+The [Makoto checker](audit/Norito/checksum/src/main.mkt) checks the two literal constants and the length and SHA-256 of the function body after removing whitespace and comments. The external Iroha check requires the original 241 normalized bytes. Run `formal/lean/audit/Norito/checksum/check.sh` with Kamotsu alone for four known answers, 13 source mutations and both definition digests. These controls use a separately pinned [Makoto fixture](audit/Norito/checksum/fixture.mkt). The external check must reject it.
+
+The [CRC64 contract check](../native/crc64_contract.sh) accepts the same `--package` argument and can save the exact definitions checked by Lean with `--retain-definitions FILE`.
 
 The theorem identifies Norito’s generated `literal::crc` for every byte list, including a tag, the colon byte and a body. The Rust check compares the complete checksum function and its parameters with that recurrence. The compiled C implementation relies on the target’s fixed-width operations, byte ordering, intrinsic semantics and C compiler. Checked native tests exercise those implementation assumptions. The public parser and formatter retain their own package contracts.
 

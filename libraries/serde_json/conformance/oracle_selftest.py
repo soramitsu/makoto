@@ -32,7 +32,7 @@ ANIMAL = ('enum', 'Animal', [
     ('Frog', 'tuple', [STRING, ('vec', ('int', 'isize'))]),
     ('Cat', 'struct', [('age', ('int', 'usize'), False), ('name', STRING, False)]),
     ('AntHive', 'newtype', ('vec', STRING)),
-], True)  # #[serde(deny_unknown_fields)] on Animal (test.rs:66)
+], True)  # Animal rejects unknown fields (test.rs:66).
 FOO = ('struct', 'Foo', [('x', ('int', 'u32'), False)], False)
 
 L1E309 = '1' + '0' * 309

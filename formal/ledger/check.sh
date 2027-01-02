@@ -12,7 +12,7 @@ input=$tmp/formal/ledger/ledger.toml
 page=$tmp/docs/assurance-ledger.md
 cat > "$tmp/source" <<'SOURCE'
   private noncomputable def step (x : Nat) := x
-pub(crate) fn run() {}
+pub(crate) fn run
 partial fn retry(x: u32) -> u32
 pub spec fn is_digit(b: u8) -> bool
 pub spec missing_fn()

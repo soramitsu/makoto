@@ -327,6 +327,33 @@ equality from a branch tree before storing success.
 projected successes of `equal`, including nested cache updates.
 [ZcuStandalone and ZcuJoint](#archive-body-checks-and-joint-replay)
 use these comparisons in the final declaration walk.
+[ZcvInfer](#observing-the-inferred-type-at-offset-seven) derives
+the top-level inference judgment from an observation of the type
+slot and a sequence of justified updates.
+[ZdcZero](#zero-returns-from-the-arithmetic-evaluator) derives the
+ordered operand calls on a zero return from evaluation.
+[ZddSound](#opening-a-lambda-in-the-archive-head-function) follows
+the lambda branch through the common store. For two early returns
+from substitution, [ZdeSound](#early-returns-from-opening-an-archive-term)
+derives the opening from input representation and the projected guards.
+[ZdfEarly](#checking-the-argument-up-to-conversion) allows the argument
+check to use a convertible domain when proving the result of this call.
+[ZdgEarly](#reusing-a-head-result-after-argument-conversion) proves
+that the write preserves the cache invariant for declarative typing
+and equality, and that the next guarded load returns an equal term.
+[ZdhEarly](#checking-a-cached-type-against-a-domain) derives the
+argument check and preservation on a path with cached inference.
+[ZdiJoint](#checking-the-body-of-an-archive-declaration) uses the
+liveness of the declared type derived from the sort check and the
+guarded comparison in each body check.
+[ZdjSound](#finding-the-comparison-row) derives the comparison
+key, declared type liveness and typing for a cached check from the
+bucket and link histories, a search trace and a positive status.
+[ZdkSound](#publishing-a-bucket-and-its-collision-link) derives the
+two histories from one trace of allocations and memo writes.
+[ZdlSound](#bounding-stamps-across-archive-resets) derives stamp
+separation across resets. [ZdmSound](#preserving-links-across-four-memo-columns)
+combines resets, publication and writes to all four memo columns.
 Connecting the synthesis tree to a production run remains open.
 [LzSound](meta/invert-l-sound.goal) covers the last two calls in
 lambda synthesis. Given the earlier domain and body judgments and
@@ -399,7 +426,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 5,295 theorems and 4,105 required conclusions on identical
+each checked 5,581 theorems and 4,391 required conclusions on identical
 inputs. The count includes both forms of [NoReplay](meta/reader-plain.goal),
 one using `NoRun` and one spelling out its operations. Each extension
 replayed all the derivations and goals.
@@ -799,6 +826,68 @@ has 4,194,301 buckets. Each probe still spends one unit of work.
 | Archive body checks and joint replay | 5,295 | 4,105 | 209 |
 | Changes to body and walk conclusions | — | — | 91 |
 | Changes to body and walk definitions | — | — | 51 |
+| Observing the inferred type at offset seven | 5,307 | 4,117 | 132 |
+| Changes to type slot conclusions | — | — | 71 |
+| Changes to type slot definitions | — | — | 46 |
+| Archive inference guards and type writes | 5,343 | 4,153 | 313 |
+| Changes to inference conclusions | — | — | 159 |
+| Changes to inference definitions | — | — | 132 |
+| Changes to the source of infer | — | — | 47 |
+| Ordered child calls in an archive application | 5,354 | 4,164 | 121 |
+| Changes to child call conclusions | — | — | 66 |
+| Changes to child call definitions | — | — | 19 |
+| The archive head cache | 5,387 | 4,197 | 265 |
+| Changes to head cache conclusions | — | — | 158 |
+| Changes to head cache definitions | — | — | 80 |
+| Changes to the source of head | — | — | 55 |
+| Recursive head calls and a product cache hit | 5,412 | 4,222 | 238 |
+| Changes to recursive head conclusions | — | — | 144 |
+| Changes to recursive head definitions | — | — | 70 |
+| Default dispatch in the archive head function | 5,419 | 4,229 | 62 |
+| Changes to dispatch conclusions | — | — | 48 |
+| Changes to dispatch source and node fields | — | — | 42 |
+| Operand calls before a slow application | 5,430 | 4,240 | 97 |
+| Changes to operand call conclusions | — | — | 58 |
+| Changes to operand call definitions | — | — | 18 |
+| Zero returns from the arithmetic evaluator | 5,446 | 4,256 | 136 |
+| Changes to evaluator conclusions | — | — | 90 |
+| Changes to evaluator definitions | — | — | 31 |
+| Changes to evaluator source | — | — | 71 |
+| Opening a lambda in the archive head function | 5,464 | 4,274 | 222 |
+| Changes to lambda branch conclusions | — | — | 139 |
+| Changes to lambda branch definitions | — | — | 32 |
+| Changes to lambda branch source | — | — | 106 |
+| Early returns from opening an archive term | 5,471 | 4,281 | 90 |
+| Changes to early opening conclusions | — | — | 58 |
+| Changes to early opening definitions | — | — | 26 |
+| Changes to early opening source | — | — | 92 |
+| Checking the argument up to conversion | 5,483 | 4,293 | 158 |
+| Changes to conversion conclusions | — | — | 93 |
+| Changes to conversion definitions | — | — | 8 |
+| Reusing a head result after argument conversion | 5,501 | 4,311 | 235 |
+| Changes to head reuse conclusions | — | — | 132 |
+| Changes to head reuse definitions | — | — | 11 |
+| Checking a cached type against a domain | 5,519 | 4,329 | 255 |
+| Changes to domain check conclusions | — | — | 137 |
+| Changes to domain check definitions | — | — | 38 |
+| Checking the body of an archive declaration | 5,529 | 4,339 | 171 |
+| Changes to body check conclusions | — | — | 82 |
+| Changes to body check definitions | — | — | 59 |
+| Finding the comparison row | 5,541 | 4,351 | 188 |
+| Changes to comparison lookup conclusions | — | — | 105 |
+| Changes to comparison lookup definitions | — | — | 44 |
+| Publishing a bucket and its collision link | 5,562 | 4,372 | 237 |
+| Changes to bucket publication conclusions | — | — | 141 |
+| Changes to bucket publication definitions | — | — | 35 |
+| Changes to bucket publication source | — | — | 52 |
+| Bounding stamps across archive resets | 5,573 | 4,383 | 135 |
+| Changes to reset conclusions | — | — | 73 |
+| Changes to reset definitions | — | — | 35 |
+| Changes to generation source | — | — | 41 |
+| Preserving links across four memo columns | 5,581 | 4,391 | 115 |
+| Changes to memo column conclusions | — | — | 62 |
+| Changes to memo column definitions | — | — | 37 |
+| Dropped collision link in the archive store | — | — | 1 |
 
 The first two C readers and the independent checker rejected 65 new inputs
 per build. Of those, 24 were refused by the readers, 21 changed the
@@ -873,7 +962,7 @@ return value and removal of the cache reachability premise. Five
 further checks change the resumed frame, second result, disjointness,
 rule pointer and second call's final heap.
 
-The driver has 18,427 refusal cases. The table counts each case once.
+The driver has 24,641 refusal cases. The table counts each case once.
 Earlier proof and goal prefixes were compared byte for byte. When
 five earlier files received comment edits, the comparison excluded
 only comment lines. The store stage introduced the projected constant
@@ -2732,7 +2821,25 @@ added 16. [Backing heap updates](#comparison-updates-in-the-backing-heap)
 added six. [Fresh comparisons](#fresh-comparisons-before-the-success-write)
 added 35 and [nested calls](#nested-calls-to-archive-equality) added 32.
 [Archive checks](#archive-body-checks-and-joint-replay) added 18.
-All 446 theorems have matching required conclusions.
+[Type slot observations](#observing-the-inferred-type-at-offset-seven)
+added twelve. [Inference guards and type writes](#from-the-archive-inference-guards-to-the-returned-type)
+added 36 and [ordered child calls](#ordered-child-calls-in-an-archive-application)
+added eleven. [The archive head cache](#the-archive-head-cache) added
+33 and [recursive head calls](#recursive-head-calls-and-a-product-cache-hit)
+added 25. [Default dispatch](#default-dispatch-in-the-archive-head-function)
+added seven. [Operand calls](#operand-calls-before-a-slow-application)
+added eleven. [Zero returns](#zero-returns-from-the-arithmetic-evaluator)
+added sixteen. [Opening a lambda](#opening-a-lambda-in-the-archive-head-function)
+added eighteen. [Early opening returns](#early-returns-from-opening-an-archive-term)
+added seven. [Argument conversion](#checking-the-argument-up-to-conversion)
+added twelve. [Head reuse](#reusing-a-head-result-after-argument-conversion)
+added eighteen. [Cached type checks](#checking-a-cached-type-against-a-domain)
+added eighteen and [declaration body checks](#checking-the-body-of-an-archive-declaration)
+added ten. [Comparison lookup](#finding-the-comparison-row) added
+twelve. [Bucket publication](#publishing-a-bucket-and-its-collision-link)
+added 21. [Archive resets](#bounding-stamps-across-archive-resets)
+added eleven and [four memo columns](#preserving-links-across-four-memo-columns)
+added eight. All 732 theorems have matching required conclusions.
 
 | Last theorem | Book bytes | Work units of 200,000,000 | Proof edits | Conclusion edits | Definition edits |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -2763,6 +2870,24 @@ All 446 theorems have matching required conclusions.
 | `ZcsNew` | 13,194,551 | 169,653,138 | 202 | 141 | 89 |
 | `ZctSound` | 13,272,630 | 169,785,148 | 317 | 163 | 79 |
 | `ZcuJoint` | 13,329,290 | 169,887,119 | 209 | 91 | 51 |
+| `ZcvJoint` | 13,369,971 | 169,965,657 | 132 | 71 | 46 |
+| `ZcwJoint` | 13,474,993 | 170,174,309 | 313 | 159 | 132 |
+| `ZcxResult` | 13,516,393 | 170,235,985 | 121 | 66 | 19 |
+| `ZcyJoint` | 13,621,711 | 170,416,566 | 265 | 158 | 80 |
+| `ZczJoint` | 13,725,934 | 170,616,404 | 238 | 144 | 70 |
+| `ZdaSound` | 13,748,758 | 170,667,956 | 62 | 48 | 0 |
+| `ZdbSound` | 13,777,818 | 170,718,867 | 97 | 58 | 18 |
+| `ZdcSound` | 13,823,086 | 170,821,543 | 136 | 90 | 31 |
+| `ZddSound` | 13,885,999 | 170,950,742 | 222 | 139 | 32 |
+| `ZdeSound` | 13,910,695 | 171,001,231 | 90 | 58 | 26 |
+| `ZdfEarly` | 13,958,990 | 171,103,311 | 158 | 93 | 8 |
+| `ZdgEarly` | 14,024,344 | 171,249,577 | 235 | 132 | 11 |
+| `ZdhEarly` | 14,074,949 | 171,335,320 | 255 | 137 | 38 |
+| `ZdiJoint` | 14,111,450 | 171,424,207 | 171 | 82 | 59 |
+| `ZdjSound` | 14,145,485 | 171,466,138 | 188 | 105 | 44 |
+| `ZdkSound` | 14,186,494 | 171,523,439 | 237 | 141 | 35 |
+| `ZdlSound` | 14,209,040 | 171,554,601 | 135 | 73 | 35 |
+| `ZdmSound` | 14,233,641 | 171,608,668 | 115 | 62 | 37 |
 
 Each pinned seed rebuild reproduced its book. Through `ZchBody`
 the preceding derivations and conclusions were exact prefixes.
@@ -2771,15 +2896,26 @@ the new entry check. It retains the unguarded inner operations
 and replays all intervening derivations. The three builds
 checked the complete inputs, the 45 logic and framing controls
 and each stage's focused refusals. All rejected reversed membership
-at `ZazRecursive`. The separate build also rejected all 614 definition
+at `ZazRecursive`. The separate build also rejected all 1,335 definition
 changes on the corresponding full books. Through `ZcnBody` it rejected
 reversed membership at the final declaration of each stage. For
 `ZcoSound`, `ZcpSound`, `ZcqSound`, `ZcrSound`, `ZcsNew` and `ZctSound`
 it rejected reversed operands in declarative equality and, separately,
-reversed denotations in the final conclusion. At `ZcuJoint` it rejected
+reversed denotations in the final conclusion. At `ZcuJoint`,
+`ZcvJoint`, `ZcwJoint`, `ZcyJoint`, `ZczJoint` and `ZdiJoint` it rejected
 using the imported declaration count for the final graph and moving
 the request section back one byte. It also rejected swapped membership
-in `ZcuSound` and swapped value and type vectors in `ZcuStandalone`.
+in `ZcuSound` and `ZcvBody`, and swapped value and type vectors in
+`ZcuStandalone`, `ZcvStandalone` and `ZdiStandalone`. It rejected a
+swap of the subject and expected type in the conclusion of `ZdiImage`.
+At `ZcxResult` it rejected
+reversed typing and reversed membership separately. At `ZdaSound`,
+`ZdbSound`, `ZdcSound`, `ZddSound`, `ZdeSound`, `ZdfEarly`, `ZdgEarly`
+and `ZdhEarly` it rejected swapped operands of declarative equality
+and swapped denotations in the semantic conclusion. At `ZdjSound`,
+`ZdkSound`, `ZdlSound` and `ZdmSound` it rejected swapping the subject
+and expected type separately in the
+projected call, the typing judgment and the semantic conclusion.
 The separate build also rejected four changes
 to the local definitions of the position, address, value and limit
 in `ZcrStore` on the full book. These count among the 71 proof edits.
@@ -2834,7 +2970,54 @@ edits respectively changed projected operands, guards and writes.
 These failed the independent source contracts on the dependency
 slices and on the corresponding complete books.
 
-These twenty-seven stages account for 6,252 proof, definition and
+The inference reader rejected 27 unsupported edits without output.
+Twenty other edits changed the projected guards, offsets, store or
+return. The independent checker rejected each at `ZcwHit` or
+`ZcwExitOk` on the focused input and on the complete book.
+
+The head cache reader rejected 32 changes without output.
+Another 23 changed its projections. The checker rejected each at
+the intended theorem on the focused input and the separate build
+also rejected each on the full book.
+
+The default dispatch reader refused 25 unsupported source changes
+without emitting a relation. Changing one of the four dispatch codes
+to any of the other four supported values or initializing the answer
+to zero changed the projection. All 17 changes failed at `ZdaOpen`
+on the focused input and on the separate full replay.
+
+The evaluator reader refused 47 unsupported source changes without
+output. Another 24 changed the dispatch, operand choices, payloads
+or arithmetic guards. Each changed projection failed at `ZdcZero`,
+`ZdcOperands` or `ZdcReasons` on the dependency slice and with the
+separate checker on the full book.
+
+The lambda branch reader refused 63 source changes with no output.
+Another 43 changed the evaluation, reduction, rebuild, opening or
+return decision. Each failed at `ZddRead` on the dependency slice and
+with the separate checker on the full book.
+
+The early opening reader refused 49 edits without output. Another
+43 changed the loose column, scope checks, call operands, variable
+tests or returned handle. All failed at `ZdeRead` on the focused
+input and with the separate checker on the full book.
+Those counts include six refusals in each mode for changes to
+`tick`. One mutation writes to the arena on success. After adding
+the helper check, both readers emitted identical definitions for
+the unchanged source and for each of the 43 supported changes in
+their respective modes.
+
+The bucket reader rejected 39 changes without output. Thirteen
+other edits changed the stamp, head, link or stores. All thirteen
+failed at `ZdkSource` on the focused and complete inputs. The two
+original row projections remained byte-identical.
+
+The generation reader rejected 36 changes without output. Five
+changed projections failed at `ZdlSource` on focused and complete
+inputs. All three builds also rejected replacing the stored
+collision link with zero at `RwArchiveStore` on the complete book.
+
+These forty-five stages account for 11,959 proof, definition and
 conclusion changes. The constructor check added five source and
 27 generated C refusals. The archive reader rejected changing
 EQUIV from 16 to 15. The cumulative count includes earlier stages.
@@ -3036,6 +3219,11 @@ declarations and 49 required conclusions.
 | Archive comparison hit | [ZcrSound](meta/invert-zcr-sound.goal) derives declarative and semantic equality of the decoded operands at a successful cache read. | A reachable signature, [heap history](meta/invert-zcr-trace.goal), [field equations](meta/invert-zcr-image.goal), index and flag laws, key and status reads. |
 | Archive equality call | [ZctSound](meta/invert-zct-sound.goal) derives both equalities for the input terms before interning. | A reachable signature, live inputs, [prior history](meta/invert-zcs-trace.goal), encoding laws and a [projected success](meta/invert-zct-source.goal) with evidence for the branches and heap effects. |
 | Archive body check | [ZcuBody](meta/invert-zcu-body.goal) derives typing and membership. [ZcuStandalone](meta/invert-zcu-standalone.goal) and [ZcuJoint](meta/invert-zcu-joint.goal) use the checks across declarations. | An initial cache and complete intervals of operations, the open synthesis derivation, the equality projection and a [walk](meta/invert-zcu-walk.goal) with the appropriate graph and base signature premises. |
+| Archive inference at return | [ZcvStandalone](meta/invert-zcv-standalone.goal) and [ZcvJoint](meta/invert-zcv-joint.goal) derive the same results from observations of the returned types. | A [single history per declaration](meta/invert-zcv-action.proof), including the head step, both type observations for a checked body, justified writes and the earlier graph and signature premises. |
+| Archive inference guards and store | [ZcwStandalone](meta/invert-zcw-standalone.goal) and [ZcwJoint](meta/invert-zcw-joint.goal) derive the type observations and final writes. | [Inference paths](meta/invert-zcw-infer.proof), decoded branch evidence before a fresh write, intermediate operations and the earlier signature, graph and representation premises. |
+| Application on a cache miss | [ZcxResult](meta/invert-zcx-result.goal) proves typing and membership for the application and its returned type. | The [ordered calls](meta/invert-zcx-application.goal), decoding, heap, signature and foundational hypotheses. |
+| Archive head cache | [ZcyHeadOk](meta/invert-zcy-head.goal) derives the head judgment and effects. [ZcySound](meta/invert-zcy-sound.goal) derives equality. | The projected head path, prior history, branch witnesses, decoding, representation and semantic premises. |
+| Recursive head calls | [ZczResult](meta/invert-zcz-result.goal) uses the finite tree in an application. [ZczRepeat](meta/invert-zcz-repeat.goal) constructs two calls for a product. | The application still requires the tree. The product case requires a represented row and heap update, decoding, prior history and the displayed word laws. |
 | Archive | [KtBodies](meta/archive-typing.goal) types every ordinary and theorem body. [MaSound](meta/archive.goal) derives validity of the final table and excludes a closed derivation of falsehood. | `MaLoop` for typing. Semantic validity also requires initialization, boundary and family checks, and proofs that these checks justify the extra rows in the starting signature. |
 | Joint | [NgSound](meta/reader-sound.goal) derives the histories and request log, typing across the final declaration vector, validity of the signature and validity of the requests. [PjrReadback and PjrNoFalse](meta/joint-requests.goal) recover the source bytes and exclude an absurd request. | [NgRun](meta/reader-run.proof), one `MaAccepted` for the final graph, the archive premises above, word encoding, three-word addressing, graph layout and decoder laws. |
 
@@ -7814,6 +8002,604 @@ by the reader. It does not prove that a zero process exit supplies
 those witnesses or that all heaps in different actions belong to one
 execution.
 
+### Observing the inferred type at offset seven
+
+Both successful paths of `infer` in [terms.mkt](terms.mkt) return
+the type recorded at `t + 7`. One returns a nonzero cache hit.
+The other writes the inferred handle there after the final checks.
+[ZcvSlot](meta/invert-zcv-slot.proof) specifies the observation in
+the heap at return, with a live row address, a syntax key, an
+eleven-word stride and a nonzero value equal to the returned handle.
+
+[ZcvRead](meta/invert-zcv-read.goal) bounds the seventh offset
+in the used vector. [ZcvSlotOk](meta/invert-zcv-slot.goal)
+turns the physical read into a logical pointer for that same row.
+[ZcvCached](meta/invert-zcv-cached.goal) uses coherence of a reachable
+state to derive liveness of the result and the open inference
+judgment. [ZcvInfer](meta/invert-zcv-infer.goal) obtains the memory
+path and reachability from the interval ending at that read.
+[ZcvBody](meta/invert-zcv-body.goal) applies this result to the first
+operand of equality and obtains typing and membership for the input
+terms. In particular, this proof does not read the separate
+`known_type` slot at offset ten.
+
+[ZcvActionOk](meta/invert-zcv-action.goal) uses one initial state per
+declaration. It joins the intervals of type inference, head reduction
+and subsequent operations into the prefix for checking the body.
+The declared type and the body each use their own return observation.
+[ZcvStandalone](meta/invert-zcv-standalone.goal) and
+[ZcvJoint](meta/invert-zcv-joint.goal) use this evidence throughout
+the final walk. The judgment at each step concerns the signature
+before that step's update.
+
+The result removes the separate inference premise at the two return
+sites. It still needs proof from execution of the slot observations,
+syntax and liveness, and of the intervals. In particular the update
+rule in [ZctSpan](meta/invert-zct-span.proof) requires a derivation
+in the state *before* any new positive type or head answer is stored.
+Reading the new slot cannot discharge that obligation. Head reduction,
+branch evidence for comparisons, signature validity at initialization,
+the reader and the machine representation laws remain open.
+
+### From the archive inference guards to the returned type
+
+The `infer` mode of [reflect.mkt](reflect.mkt) reads the successful
+paths through the entry and exit of [terms.mkt](terms.mkt). It emits
+three definitions. `ZcwCache` reads the nonzero slot on a hit.
+`ZcwVacant` records the opposite test before any recursive call.
+Both test the loose variable count at offset four. `ZcwExit` tests
+the candidate and its loose count, performs the selected heap update
+and relates the returned word to the candidate. A represented
+poststate for that heap is an explicit premise.
+
+[ZcwFresh](meta/invert-zcw-fresh.proof) justifies a new type pointer
+in the state immediately **before** writing it. Its proof uses only
+hits already present there and earlier calls. The decoded alternatives
+are [finite sorts, locals, shifts and signature entries](meta/invert-zcw-atom.proof),
+[application](meta/invert-zcw-app.proof), the two [let](meta/invert-zcw-let.proof)
+cases and [products and lambdas](meta/invert-zcw-binders.proof).
+The binder cases quantify over openings with a fresh local and require
+the local subcalls under the corresponding typing hypothesis.
+A constant or literal needs evidence for its decoded type in the
+signature. No alternative directly handles the production `PROJ` arm.
+
+[ZcwStore](meta/invert-zcw-store.goal) bounds the physical assignment.
+[ZcwRaw](meta/invert-zcw-raw.proof) and [ZcwWrite](meta/invert-zcw-write.proof)
+recover the updated row and the exit word. The other ten columns and
+every other row in the used range are unchanged.
+[ZcwTypes](meta/invert-zcw-types.goal) accounts for every type pointer
+in the poststate and [ZcwHeads](meta/invert-zcw-heads.goal) recovers
+each head pointer from the prestate. [ZcwPublish](meta/invert-zcw-publish.proof)
+therefore supplies the final operation and the slot observation together.
+[ZcwInferOk](meta/invert-zcw-infer.goal) handles both a hit and a miss.
+[ZcwStandalone](meta/invert-zcw-standalone.goal) and
+[ZcwJoint](meta/invert-zcw-joint.goal) use this inference for declaration
+types and for their bodies when present.
+
+### Ordered child calls in an archive application
+
+[ZcxSequence](meta/invert-zcx-sequence.goal) connects the end of each
+call to the start of the next. It derives the interval and the decoded
+application branch from inference of the function, head reduction of
+that type, a check of the argument against the domain, and opening
+the codomain with the same argument. [ZcxChecked](meta/invert-zcx-checked.proof)
+recovers the argument check's effects and transports its judgment to
+the end of opening. [ZcxApplication](meta/invert-zcx-application.goal)
+combines the entry read, those calls and the reflected exit. The
+backing heap used for the exit can differ from the entry heap.
+
+[ZcxSound](meta/invert-zcx-sound.goal) proves declarative typing and
+semantic membership for a projected inference under a valid signature
+and the displayed foundational and representation hypotheses.
+[ZcxResult](meta/invert-zcx-result.goal) specializes this to the
+application path. The term is decoded at entry and the returned type
+at exit. Reading both in the initial state would miss a new allocation.
+
+The source reader checks the order of the arms and the surrounding
+control flow. It treats the computations inside the arms as opaque.
+The separate projections for application, let and binders supply some
+of their rules. The execution proof must still produce the child
+witnesses, head and opening effects, live result and decoding equations.
+It must justify the heap representations, signature, declaration walk
+and mapping from executable code to the projected operations. A
+successful production run alone does not yet supply these premises.
+
+### The archive head cache
+
+The `hcache` mode of [reflect.mkt](reflect.mkt) reads
+[head](terms.mkt) through the common return. After the depth and
+budget checks, a nonzero loose index count at offset four fails.
+A nonzero word at offset six returns immediately. On a miss, the
+application fast path stores and returns its nonzero answer. The
+common store and return have no such test. Two constant branches
+return directly without that store. The reader checks the shape of
+these exits and leaves the computations inside the arms opaque.
+
+[ZcyHit](meta/invert-zcy-hit.goal) reads offset six of a syntax row.
+A comparison row uses that offset for status, so the proof needs the
+row distinction. [ZcyPublish](meta/invert-zcy-publish.goal) follows
+the write through the backing heap. It preserves the status of
+comparisons and existing type pointers. The new head pointer needs
+a justified answer before the write. The [branch proof](meta/invert-zcy-branches.proof)
+covers identity, opening a let, rebuilding an application and beta
+reduction. It uses the opening relation and, for beta, typing of the
+argument. It also needs the returned handle to be live.
+
+[ZcyHeadOk](meta/invert-zcy-head.goal) derives both the effects and
+the head judgment from the projected path and a history reaching
+its entry. [ZcySound](meta/invert-zcy-sound.goal) gives declarative
+and semantic equality under its signature and model assumptions.
+[ZcyResult](meta/invert-zcy-result.goal) uses this step when checking
+an application. [ZcyStandalone](meta/invert-zcy-standalone.goal)
+and [ZcyJoint](meta/invert-zcy-joint.goal) use it in the declaration
+type check. The body still needs the earlier call evidence.
+
+### Recursive head calls and a product cache hit
+
+[ZczTree](meta/invert-zcz-tree.proof) quantifies over relations closed
+under a single node. [ZczInduct](meta/invert-zcz-tree.goal) uses this
+induction principle with the property that every history reaching the
+node supplies its head judgment and effects. A let extends the history
+through opening before the recursive call. For beta, the first child
+reduces the function. The next interval covers rebuilding and opening.
+The second child reduces the opened body. The proof carries the first
+answer across those later effects. [ZczRoll and ZczUnfold](meta/invert-zcz-roll.goal)
+construct and expose one layer of a tree.
+
+[ZczCold](meta/invert-zcz-cold.goal) constructs a tree for the default
+store on a product row. The physical tag is four and the two cache
+guards read zero. Round trips for codes four and sixteen separate
+the row from a comparison. The store writes the row handle at its own
+offset six. [ZczRemember](meta/invert-zcz-remember.goal) proves the
+offset four guard survives and a nonzero handle gives a cache hit.
+[ZczRepeat](meta/invert-zcz-repeat.goal) obtains both head judgments
+and the history between calls. Neither judgment nor a tree is a
+premise. The representation and decoder after the store still are.
+
+[ZczStandalone](meta/invert-zcz-standalone.goal) and
+[ZczJoint](meta/invert-zcz-joint.goal) take finite trees for the
+declaration type checks. These trees certify conversion. They do
+not characterize execution or prove normalization. For instance,
+the identity arm and a direct return alone allow a vacant let to
+retain its handle. Proving which constant branches can return
+directly requires their guards. A failed fast evaluation may have
+already reduced operands and changed the cache before the function
+call. The original application tree starts the function at entry.
+The [extended tree](#operand-calls-before-a-slow-application) handles
+one or two earlier operand calls.
+
+### Default dispatch in the archive head function
+
+The `fall` mode of [reflect.mkt](reflect.mkt) reads the archive
+`node` definition, checks the product code and extracts the four
+branch codes from [terms.mkt](terms.mkt). It reuses the guard and
+store definitions from the `hcache` run on the same source.
+[ZdaOpen](meta/invert-zda-open.goal) expands this path into the tests
+at offsets four and six, the excluded tags, the write and the answer.
+With no matching arm, `out` retains its initial value `t`.
+
+[ZdaSkip](meta/invert-zda-skip.goal) uses the round trips for the
+five tag codes to show that a product skips LET, CST, APP and PROJ.
+[ZdaChoose](meta/invert-zda-choose.goal) constructs the projected path
+from the two zero guards, product code, round trips and representation
+of the heap after the write. [ZdaOnce](meta/invert-zda-once.goal)
+rules out a second default miss for the same nonzero handle on
+that updated heap, for any tag taking this path.
+
+[ZdaRepeat](meta/invert-zda-repeat.goal) recovers both head judgments
+and a hit on the returned handle from the product path.
+[ZdaSound](meta/invert-zda-sound.goal) derives declarative equality
+and equality of denotations in each admissible environment. The
+projection includes the poststate representation. The proof still
+requires the decoder at exit, the prior history, the signature and
+model premises and the physical word and layout laws. The source
+reader checks a restricted syntax. Establishing these premises from
+the actual machine execution, including successful budget checks,
+remains open. A tag test alone does not establish that a decoded
+term is a dependent product.
+
+### Operand calls before a slow application
+
+In [evaluate](terms.mkt) a failed fast path can return zero after
+calling `head` on one operand or both. For example, the first
+result might be a numeral and the second a different kind of term.
+Both calls can have modified the heap before evaluation of the
+function begins.
+
+[ZdbEffects](meta/invert-zdb-probe.goal) derives an interval from
+the original entry to the end of the operand calls. The second
+operand uses the first operand's result state and extended history.
+[ZdbExtend](meta/invert-zdb-extend.goal) prepends this interval to
+the remaining branch. [ZdbStep](meta/invert-zdb-step.goal) keeps
+the two cache guards and the row evidence at the original entry.
+The remaining calls see the state after the operand reductions.
+
+[ZdbTree](meta/invert-zdb-tree.proof) permits the ordinary rule or
+the rule with operand calls at every depth. [ZdbLift](meta/invert-zdb-tree.goal)
+embeds the earlier trees. [ZdbRoll](meta/invert-zdb-roll.goal)
+handles an ordinary parent with a child that used the new rule.
+[ZdbStore](meta/invert-zdb-store.goal) constructs a resumed tree
+with a common store, allowing a new buffer and length after the
+calls. [ZdbInduct](meta/invert-zdb-induct.goal) derives the head
+path, interval and reduction for any valid history reaching entry.
+[ZdbSound](meta/invert-zdb-sound.goal) uses the earlier interpretation
+to obtain declarative equality and equality of denotations.
+
+These are proofs about the effects of supplied operand calls.
+The tree does not determine which operands `evaluate` selects,
+whether they are numerals, which operation it tries or whether
+the fast path returns zero. The next step derives these details
+from a projected zero return.
+
+### Zero returns from the arithmetic evaluator
+
+The `calls` mode of [evaluate.mkt](evaluate.mkt) reads the
+[evaluator](terms.mkt), the accessors and the constants for CST,
+APP and NUM. It shares the parser with the numeric projection.
+[ZdcFirst](meta/invert-zdc-scan.goal) proves the selected slot is
+below six, its operator matches and its flag is set when instantiated
+with the source tests. Every earlier slot failed. Reaching the end
+requires failure at all six slots. Duplicate operator IDs are allowed.
+
+A head call can change the heap before testing the result tag.
+[ZdcOperands](meta/invert-zdc-args.goal) distinguishes a nonnumeric
+first result, a nonnumeric second result and two numeric results.
+It takes each tag from the corresponding return state and both
+payloads from the second state. [ZdcReasons](meta/invert-zdc-stop.goal)
+separates the sum bound, product bound, exponent cap and overflow
+at an earlier checked power iteration. The last case uses the same
+`EvStep` as the numeric projection. Slots three through five cannot
+reach an arithmetic stop.
+
+[ZdcNonzero](meta/invert-zdc-insert.goal) distinguishes an interner
+result from the zero signal. A successful search visits a nonzero
+row. A fresh allocation cannot be the already live sentinel.
+[ZdcZero](meta/invert-zdc-zero.goal) inverts a projected zero return
+under this distinction. It excludes the immediate successor return
+and recovers either an unchanged heap or the ordered operand calls.
+[ZdcStore](meta/invert-zdc-store.goal) constructs the parent tree
+using the original cache miss, this evaluation and the continuation
+through the common store. [ZdcSound](meta/invert-zdc-sound.goal)
+derives declarative equality and equality of denotations.
+
+The proof assumes the projected execution ending in zero. It still
+needs the correspondence of physical reads, arithmetic, the operator
+table and calls to the actual run. The observer abstracts a successful
+intern by its return path and heap evidence. This suffices to exclude
+it from the zero cases. The separate proofs of numeric results require
+the qualification and word laws in [EvCallSound](meta/evaluate.goal).
+These results have yet to account for all successful fast returns
+in the head cache and throughout the declaration walk.
+
+### Opening a lambda in the archive head function
+
+The `beta` mode of [reflect.mkt](reflect.mkt) reads the application
+branch of [head](terms.mkt#L416) after a cache miss. It checks the
+tag constants, accessors, depth increments, the body of `tick`
+and both stores. It projects
+the path on which evaluation returns zero and the function reduces to
+a lambda. It skips the bodies of unselected alternatives.
+
+[ZddRead](meta/invert-zdd-read.goal) recovers the guards, calls and
+return decision in order. [ZddIncoming](meta/invert-zdd-incoming.goal)
+accounts for changes made by evaluation. [ZddHead](meta/invert-zdd-env.goal)
+gives the next heap interval and liveness of the reduced function.
+[ZddRebuilt](meta/invert-zdd-intern.goal) supplies the exact application
+key. The [search proof](meta/invert-zdd-found.proof) uses the links and
+comparison at the returned row. The [allocation proof](meta/invert-zdd-fresh.proof)
+uses growth and the written fields.
+
+[ZddPath](meta/invert-zdd-path.proof) reads the application at entry
+and the lambda after rebuilding. It uses the history to decode both
+and the rebuilt row at the same later state. [ZddMove](meta/invert-zdd-info.goal)
+transports an opening across the final interval. When opening returns
+the rebuilt handle, [ZddFinish](meta/invert-zdd-finish.proof) uses
+application congruence. Otherwise it uses argument typing, substitution
+and the recursive call starting from the state after opening.
+[ZddStore](meta/invert-zdd-store.goal) recovers the evidence for the
+common store, including output liveness. [ZddSound](meta/invert-zdd-sound.goal)
+proves declarative equality and equality of denotations.
+
+The statement assumes the selected source path with its child trees,
+a represented input and store, the initial history, search or
+allocation evidence, the opening interval with live handles and
+substitution, and the signature, word and foundational hypotheses.
+The two `ZddForm` decoder laws quantify over all field values,
+including padding and handles outside the live rows.
+
+Both `ZddSound` and `ZdeSound` require an extra premise when the
+opened and rebuilt handles differ. [ZcsInput](meta/invert-zcs-input.proof)
+must supply inference evidence for the argument at the **exact
+lambda-domain handle**. The [head branch](terms.mkt#L444) performs
+no such test. Application inference calls [check](terms.mkt#L859)
+against the domain of a product and can succeed with a different,
+convertible inferred type. The general proof must connect the product
+and lambda domains and justify conversion in this branch.
+
+### Early returns from opening an archive term
+
+The `early` mode of [reflect.mkt](reflect.mkt) projects
+[open_term](terms.mkt#L170) and the first two successes in the
+opening arm of [subst](terms.mkt#L140). [ZdeRead](meta/invert-zde-read.goal)
+checks the selector for column four independently of its generated
+name. Success requires a body loose bound at most one and an argument
+bound of zero. The initial call passes both handles in order, sets
+closing to false and starts at index and depth zero.
+
+[ZdeRun](meta/invert-zde-run.goal) works at any natural binder index.
+When the body bound is at most that index, pruning keeps the body.
+Otherwise the second early return requires a variable with a matching
+index and returns the argument. Both cases give a `BiRunOpen`
+derivation and identify the result with one of the two inputs.
+[ZdeInputs](meta/invert-zde-inputs.proof) transports liveness and
+quotation along that equality.
+
+[ZdeOpening](meta/invert-zde-opening.proof) combines the wrapper
+guards, traversal and quotations with the unchanged represented
+arena to supply the opening required by the lambda branch.
+[ZdeSound](meta/invert-zde-sound.goal) handles either outcome of the
+final comparison in [ZddSound](meta/invert-zdd-sound.goal). This
+does not establish that both can occur in a real arena. It requires input
+representation facts in `ZdeRows`, including the loose bounds,
+variable decoding and quotations. It no longer assumes an opening
+graph for these cases. The represented arena omits the work budget.
+The reader checks the call and body of `tick`. Success decrements
+the budget and preserves the arena. It skips the closing arm and
+recursive suffix structurally. Successful execution, including the
+budget check, still has to imply the projected path and input facts.
+The cache and recursive cases of substitution remain open.
+
+### Checking the argument up to conversion
+
+[ZdfSound](meta/invert-zdf-sound.goal) proves both equalities for
+the returned value when the checked product domain and the lambda
+domain may have different handles. [ZdfEarly](meta/invert-zdf-early.goal)
+uses the two early opening paths. Neither theorem requires the
+inferred type of the argument to be the lambda-domain handle.
+
+1. [ZdfDomain](meta/invert-zdf-domain.proof) converts an earlier
+   completed check into a declarative typing derivation. It moves
+   the checked argument and product domain to the observation heap,
+   then uses a comparison of the two domains and the conversion rule.
+   [ZdfArgument](meta/invert-zdf-argument.goal) selects the archive
+   check. The proof needs the earlier check and comparison witnesses
+   and preservation of the two decoded terms. It does not construct
+   them from the application inference code.
+2. [ZdfHead](meta/invert-zdf-head.goal) interprets a child head
+   tree in declarative equality. It moves each endpoint from its own
+   heap to the common observation heap. [ZdfCase](meta/invert-zdf-case.proof)
+   uses congruence if the two handles match. Otherwise it combines
+   the converted typing, opening and child equalities in the beta rule.
+3. [ZdfPath](meta/invert-zdf-path.proof) connects that result to the
+   original application and derives stability at the store.
+   [ZdfExit](meta/invert-zdf-exit.proof) follows the write to offset
+   six through the represented backing heap. It derives a prefix and
+   uses stability to recover the decoded value of the returned word.
+   [ZdfStore](meta/invert-zdf-store.goal) concludes declarative equality.
+   The semantic conclusion follows from [KxAgreement](meta/elaboration.proof)
+   under the hierarchy and signature assumptions.
+
+This proof concerns the result of one call. The earlier machine
+invariant asks for a head judgment valid for every interpretation
+of the machine rules. The conversion step here uses the declarative
+rules, so the theorem does not establish that invariant for the new
+cache entry. Its child calls still require `ZdbTree`.
+
+### Reusing a head result after argument conversion
+
+[ZdgEarly](meta/invert-zdg-early.goal) follows the application through
+the write and a subsequent cache hit. It covers the two early returns
+from opening. [ZdgSound](meta/invert-zdg-sound.goal) takes the opening
+relation as a premise. Both prove declarative and semantic equality
+to the original input under the same signature and hierarchy hypotheses.
+
+1. [ZdgComplete](meta/invert-zdg-basis.proof) interprets inference as
+   typing and both head reduction and successful comparison as equality.
+   A new entry needs two live handles and a derivation of equality
+   **before** the store. [ZdgCarry](meta/invert-zdg-carry.proof) moves
+   the preceding machine history into this interpretation. The reverse
+   implication is not used.
+2. [ZdgSpan](meta/invert-zdg-span.goal) and
+   [ZdgState](meta/invert-zdg-history.goal) transport the original
+   syntax row and its decoding to the point of the write.
+   [ZdgStore](meta/invert-zdg-store.proof) combines the converted
+   argument proof with the backing heap update at offset six.
+   It preserves the represented comparison statuses even when the
+   answer is zero.
+3. [ZdgSlot](meta/invert-zdg-slot.proof) derives the next load from
+   the write when the loose bound was zero and the result is nonzero.
+   [ZdgAnswers](meta/invert-zdg-read.proof) gives typing for hits
+   on inferred types and equality for heads and positive comparisons.
+   [ZdgLater](meta/invert-zdg-keep.goal) allows intervening steps
+   justified under the same interpretation. The later result may
+   have a different handle.
+
+The proof requires a represented heap and a decoder for the poststate.
+For a later load it needs a path of justified updates and evidence of
+a hit. Establishing those paths for arbitrary nested calls remains open.
+
+### Checking a cached type against a domain
+
+[ZdhEarly](meta/invert-zdh-early.goal) replaces the completed check,
+domain comparison and two preservation premises in `ZdfChecked` with
+observations of the arena and its history. It applies to cached
+inference followed by a comparison that leaves the arena unchanged.
+
+* [ZdhInfer](meta/invert-zdh-infer.proof) uses the zero loose bound
+  and nonzero type slot at offset seven. The returned type is the
+  left operand of the comparison against the expected type.
+  [ZdhSeen](meta/invert-zdh-guard.proof) allows identical handles.
+  On a cache hit it requires the EQUIV tag, ordered operands, zero
+  fourth field and a successful status at offset six. The guard
+  excludes pending, empty and negative entries.
+* [ZdhCached](meta/invert-zdh-cached.proof) takes both reads from one
+  represented image and constructs the projected `MsArchive` check.
+  [ZdhCheck](meta/invert-zdh-checkrun.proof) proves typing for an
+  arbitrary completed archive check under the declarative cache
+  invariant. [ZdhReuse](meta/invert-zdh-reuse.goal) applies this to a
+  later check of the original input. Its conclusion uses the expected
+  type at the later check, which may have been allocated since entry.
+* [ZdhLink](meta/invert-zdh-link.proof) uses the earlier machine
+  invariant at the argument check. It joins the interval up to the
+  head call with [the interval of the call](meta/invert-zdh-interval.goal)
+  to preserve the argument and product domain. It compares the product
+  and lambda domains using the same heap image as the pending head
+  store. Only the recursive branch requires this evidence.
+
+The two domain handles may differ. The proof still needs evidence that
+the earlier check occurred with the stated operands, that the lambda
+domain is live and that the indicated comparisons succeed. A matching
+row by itself does not show that interning selected that row.
+
+### Checking the body of an archive declaration
+
+[ZdiStandalone](meta/invert-zdi-standalone.goal) and
+[ZdiJoint](meta/invert-zdi-joint.goal) derive the preceding archive
+and joint conclusions with two changes to the body check.
+
+1. [ZdiExpected](meta/invert-zdi-expected.proof) derives liveness of
+   the expected type from the inference of the declaration type,
+   the recursive head call that reveals its sort and the intervening
+   arena updates. The body check no longer supplies this as a premise.
+2. [ZdiCallOk](meta/invert-zdi-call.proof) links the body inference
+   result to the comparison against the declared type.
+   [ZdiRead](meta/invert-zdi-read.proof) reconstructs the projected
+   comparison from the physical row and status guards.
+   [ZdiEqual](meta/invert-zdi-equal.proof) retains the direct return
+   and the fresh comparison with its pending and success writes.
+   [ZdiImage](meta/invert-zdi-image.goal) constructs the two calls
+   from a single image when both operations can finish by reading.
+
+[ZdiActionOk](meta/invert-zdi-action.proof) uses the check only when
+the declaration has a body. [ZdiWalkOk](meta/invert-zdi-walk.proof)
+retains every declaration index and signature update. In joint mode
+the resulting declarations and the checked queries refer to the
+same final graph. Constructing this walk, the graph and the call
+observations from executable replay remains open.
+
+### Finding the comparison row
+
+[ZdjSound](meta/invert-zdj-sound.goal) proves the projected body
+call, declarative typing and semantic membership for a cached
+inference followed by a positive comparison lookup. It takes the
+status read **after** interning and proves that the matching key
+and status were present **before** the call. The proof uses the
+following facts about [the archive arena](terms.mkt).
+
+1. [ZdjBucket](meta/invert-zdj-bucket.proof) follows one bucket from
+   the start of a generation. Its initial stamp must differ from the
+   current serial. Its old address may be arbitrary. A publication
+   writes the new stamp and the address of a fresh row. Other steps
+   preserve both words and retain old live rows.
+   [ZdjLinks](meta/invert-zdj-links.proof) derives validity of the
+   link at offset eight by induction from the initial sentinel.
+   Appends use `RwLinkStep`. Other updates preserve liveness and
+   each link on a live nonzero row.
+2. [ZdjFound](meta/invert-zdj-find.proof) rules out a successful
+   search on an inactive bucket. On the active branch it follows
+   the finite `RwSeek` derivation to a live row passing the archive
+   gate for the exact ordered operands. [ZdjBlank](meta/invert-zdj-blank.proof)
+   rules out success on a newly allocated comparison row because
+   the store writes zero to offset six.
+3. [ZdjRetain](meta/invert-zdj-retain.proof) recovers the unchanged
+   arena on the remaining branch. [ZdjKey](meta/invert-zdj-key.proof)
+   and [ZdjStatus](meta/invert-zdj-status.proof) recover the row
+   index, the four key fields and the guarded read in the represented
+   buffer. [ZdjPair](meta/invert-zdj-pair.goal) connects the lookup
+   to the return slot of inference.
+4. [ZdjLive](meta/invert-zdj-live.proof) derives liveness of the
+   expected type from a coherent comparison hit or from the inferred
+   type when the handles coincide. The two reads supply the body
+   call via `ZdiImage` and the typing proof via `ZdhCheck`.
+
+The theorem takes the selected bucket position, the two histories,
+the traversal or fresh write, and the cache and representation
+invariants as premises. It does not reconstruct the hash arithmetic,
+generation changes, collision walk or writes from machine execution.
+The expected type and subject are both decoded in the entry state.
+
+### Publishing a bucket and its collision link
+
+[ZdkSound](meta/invert-zdk-sound.goal) derives the two histories
+used by `ZdjSound` from one [ordered trace](meta/invert-zdk-trace.proof)
+starting at a generation boundary. The trace admits fresh rows and
+writes to the two memo fields. Its initial bucket heads may be
+arbitrary. It requires a different stamp on each initial bucket.
+
+* The [source check](meta/invert-zdk-source.proof) compares the
+  projected selection, search and two stores against their contracts.
+  The [pair update](meta/invert-zdk-update.proof) publishes a live
+  row in the chosen bucket and preserves both words in every other
+  bucket. The proof uses a two-word stride and case analysis on
+  equality of bucket indices.
+* The [growth proof](meta/invert-zdk-grow.proof) uses the eleven-word
+  stride, layouts and word range to establish freshness and retention
+  of live addresses. [The link proof](meta/invert-zdk-link.proof)
+  reads the old head only when the stamp matches. Otherwise it
+  derives a zero link. [Memo writes](meta/invert-zdk-touch.proof)
+  preserve links at offset eight.
+* [ZdkAttempt](meta/invert-zdk-intern.proof) obtains the lookup
+  alternatives from the result of interning. The positive status
+  eliminates a fresh row. The typing and membership conclusions
+  refer to the subject and expected type at entry.
+
+This proof uses the selected index, represented heaps, initial arena,
+cache invariant, trace and interning result. The projection checks
+the hash expression syntactically. It does not derive the index or
+the finite search from machine arithmetic or loop execution.
+
+### Bounding stamps across archive resets
+
+The [generation reader](generation.mkt) checks the `Work` layout,
+`SIZE`, `STRIDE`, the start of `run` through the initialization
+guard and the bodies of `initialize` and `reset`. It projects the
+slot payload, initial serial and increment. [ZdlSource](meta/invert-zdl-source.proof)
+checks these operations against the expected functions.
+
+[ZdlFilled](meta/invert-zdl-begin.proof) starts from an empty
+vector with virtual zero padding and follows individual pushes.
+[ZdlStep](meta/invert-zdl-step.proof) proves that publishing a pair
+preserves a bound on every bucket stamp, including those at
+unselected indices. [ZdlEpoch](meta/invert-zdl-epoch.proof)
+carries the bound and serial representation across a sequence
+of generations using the trace above. Each reset starts with the
+previous slot vector and can start a different arena.
+
+[ZdlFresh](meta/invert-zdl-fresh.proof) shows that the next serial
+differs from all stamps when the word encoding round-trips through
+that next value. [ZdlSound](meta/invert-zdl-sound.goal) uses this
+result to discharge the initial stamp premise of `ZdkSound`.
+The count is the number of resets, which may exceed the number
+of declarations. The projection does not count the calls in the
+driver or prove the machine bound.
+
+### Preserving links across four memo columns
+
+[ZdmSound](meta/invert-zdm-sound.goal) derives the cached body
+check from [one trace](meta/invert-zdm-trace.proof) that includes
+initialization, resets, publication and individual memo writes.
+The number of resets and the current serial are separate outputs
+of the trace. A single range condition covers the count through the
+last reset. Each [reset](meta/invert-zdm-reset.proof) establishes
+a new bucket history. Each [publication](meta/invert-zdm-append.proof)
+preserves the bound on stamps and advances the bucket and link histories.
+
+In [terms.mkt](terms.mkt), offset six holds a head or status,
+seven holds an inferred type, nine caches `light` and ten caches
+`known_type`. [ZdmKeep](meta/invert-zdm-keep.proof) uses the
+eleven-word stride to show that writing any of these offsets in
+one row preserves offset eight in every row. [ZdmFrame](meta/invert-zdm-frame.proof)
+transfers the result from the finite vector to live handles in
+the represented arena. [ZdmTouch](meta/invert-zdm-touch.proof)
+uses it to preserve both histories.
+
+The theorem needs the projected trace and interning result, the
+word bound, the representation and cache invariants and the
+foundational and signature premises. In particular, the theorem
+does not establish that execution produces the trace. Preserving
+a collision link says nothing about the correctness of a cached
+value at offset nine or ten.
+
 ### Closing a local in the inferred type of a lambda body
 
 [LzWalk](meta/invert-l-walk.proof) proves by induction that a successful
@@ -8348,6 +9134,13 @@ is still open. These local lemmas do not assert that a complete
   been decoded and omit allocations and failing paths. Replay uses the
   fresh output. Tests change operands and guards and bypass the copy
   comparison to require a proof failure.
+* The archive `infer`, `hcache` and `fall` modes read the cache
+  tests and assignments, the default dispatch and the node fields.
+  [ZdaOpen](meta/invert-zda-open.goal) checks the projected default
+  path against explicit tests and a heap update. The [operand
+  call proof](meta/invert-zdb-induct.goal) uses the order recovered
+  from a projected zero return by [ZdcOrder](meta/invert-zdc-order.goal)
+  in [ZdcStore](meta/invert-zdc-store.goal).
 * The same reader checks the layouts and selected guards in
   `add_name`, `lookup`, `declaration` and `run`. [Reverse scans](meta/scan.goal)
   recover a row on a hit and prove absence on a miss. They establish
@@ -8376,8 +9169,13 @@ is still open. These local lemmas do not assert that a complete
   connect symbolic comparison and instantiation to level values.
   The quotation dictionary can contain literals and sort atoms with
   their original universe cuts. These graphs are manual formalizations.
+* [generation.mkt](generation.mkt) extracts the slot fill, initial
+  counter and increment. The [reset proofs](#bounding-stamps-across-archive-resets)
+  require a finite history of these updates and a word range.
 * [rows.mkt](rows.mkt) extracts the key comparisons and stored fields
-  from both interners. [The row proofs](meta/rows.goal) check hits
+  from both interners. Its `publish` mode extracts the archive bucket
+  reads, traversal link and ordered stores for a given position.
+  [The row proofs](meta/rows.goal) check hits
   through arbitrary collision chains, projection of fresh keys, initial
   links and clearing of the memo fields. They use aligned, nonwrapping
   addresses, faithful projections, older children and valid links.
@@ -8393,7 +9191,8 @@ is still open. These local lemmas do not assert that a complete
   projects the six pair and subtype rewrites, successor and recursion.
   [The equations](meta/reductions.goal) assume the specified typed
   operands and head calls. [evaluate.mkt](evaluate.mkt) projects the
-  archive integer fast paths. [Their bounds and dispatch](meta/evaluate.goal)
+  archive integer fast paths and [zero returns](meta/invert-zdc-zero.goal).
+  [The numeric bounds and dispatch](meta/evaluate.goal)
   require qualified operations, word and division semantics, and
   successful operand evaluation.
 * Separate derivations cover [pairs and subsets](meta/pairs.goal),
@@ -8442,6 +9241,32 @@ is still open. These local lemmas do not assert that a complete
    intervals in `ZcuRun` as well as the inference witness in
    `ZcuCall`. Connect the per-row checks to the same execution
    of the graph walk, including the sort and boundary checks.
+   For `ZcwAction`, derive the guards, child calls, decoding and
+   physical operations from execution. For applications, establish
+   `ZdbTree` for the head step, the opening of the body and
+   the candidate's liveness. For `ZddSound`, derive the application
+   and lambda decoder laws, the rebuild and the opening relation.
+   Derive `ZdhEarlier` from the earlier application check and head
+   reduction. Derive the selected bucket, `ZdmTrace` and `ZdkIntern`
+   from the same execution as the cache history. Bound the reset
+   count including the block and qualification loops, prove the
+   generation word range and establish that raw slot loads and link
+   traversal use the selected addresses. Extend the argument
+   to inference misses and fresh comparisons.
+   For `ZdiJoint`, derive the body inference and comparison witnesses
+   in `ZdiCall` from the same run as the preceding sort check.
+   Derive the update paths for `ZdgLater` from nested calls
+   and establish the cache invariant across generation changes.
+   For the early opening paths, derive `ZdeRows` from the arena
+   history. Prove preservation of the loose bound and meaning of
+   cached openings. Handle recursive substitution and rebuilding
+   under binders, lets and projections.
+   Account for early constant returns,
+   operand selection and the guards for fast evaluation, numeric
+   reductions, unfolding, iota, quotient and field selection.
+   Derive the represented poststate and decoding laws for the
+   product store. Prove the remaining arms including projection,
+   and connect the returned word to the caller.
    Prove that the operational guard projection matches
    the generated comparisons and control flow.
    Derive the `ZccSite` observations for each selected

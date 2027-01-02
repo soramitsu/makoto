@@ -3,6 +3,9 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 s1=$here/../../lean/audit/S1
+archives=0
+if [[ ${1:-} == --archives ]]; then archives=1; shift; fi
+if (( $# > 1 )); then echo "usage: $0 [--archives] [S1_DATA]" >&2; exit 2; fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -176,3 +179,34 @@ grep -Fqx 'def base : List UInt8 := unpack 32 0xa7' changed
 reject flip OtherFile data "$plan"
 reject pinned "$plan" data
 echo 'Matched ordered VM questions and mutation routes. Rejected changed releases, diagnostics and control sites.'
+
+# Only the generator input changes between a new run and an archived run.
+mkdir identity
+echo '{"modules":["A"],"pin":"replace-once"}' > identity/plan
+echo '{"A":"current","B":"parent"}' > identity/digests
+echo '[["source","revision"]]' > identity/compiler
+printf abc > identity/generator
+printf vm > identity/DataCertVM.lean
+printf 'a replace-once b' > identity/historical
+"$bin" inputs identity identity/plan > fresh
+jq -e '.lean == {"A":"current"} and .parents == {"B":"parent"} and
+    .rust == {"source":"revision"} and
+    .harness == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"' fresh >/dev/null
+: > identity/generator
+reject inputs identity identity/plan
+reject published-inputs identity identity/plan < /dev/null
+dd if=/dev/zero of=wrong bs=158389 count=1 2>/dev/null
+reject published-inputs identity identity/plan < wrong
+if [[ $archives == 1 ]]; then
+    revision=7013f4fc50477bf059a8e1580c290368852d004ecd16e5a690200cc5077a3b05
+    generator() {
+        git -C "$here" --no-replace-objects cat-file blob "$revision:formal/lean/audit/S1/data_goal.rs"
+    }
+    generator | "$bin" published-inputs identity identity/plan > published
+    jq -e '.harness == "ddfe7a926b9e4d605e61eb608d4e3672fcf8369a24fdd99c516be6a55afb1064"' published >/dev/null
+    jq -S 'del(.harness)' fresh > before
+    jq -S 'del(.harness)' published > after
+    cmp before after
+    { generator; echo; } | reject published-inputs identity identity/plan
+    echo 'Verified the published generator and rejected trailing data.'
+fi

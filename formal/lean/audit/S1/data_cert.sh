@@ -80,18 +80,19 @@ collect_cert() {
     "$S1_DATA" modules "$folder/staged" "$folder/list" >"$folder/all"
     "$S1_PACKAGE" digests "$folder/all" >"$folder/digests"
     cp "$here/DataCertVM.lean" "$folder/"
-    # The report has the digest of the program that wrote the corpus. That of
-    # the published ones was in Rust and is read from its revision as data.
-    if [[ $fresh == 1 ]]; then
-        (cd "$here/observers" && cat build.sh programs.txt programs.mkt s1_build.mkt \
-            s1_random.mkt s1_owners.mkt s1_speech.mkt s1_set.mkt s1_lines.mkt s1_rows.mkt)
-    else
-        git -C "$root" --no-replace-objects show "$published:formal/lean/audit/S1/data_goal.rs"
-    fi >"$folder/data_goal.rs"
     git -C "$root" --no-replace-objects show \
         "$historical:formal/lean/audit/S1/data_cert.py" \
         >"$folder/historical"
-    "$S1_DATA" inputs "$folder" "$plan" >"$folder/inputs"
+    # Hash the current generator files in order. For the published corpus
+    # stream the fixed historical object directly into the Makoto reader.
+    if [[ $fresh == 1 ]]; then
+        (cd "$here/observers" && cat build.sh programs.txt programs.mkt s1_build.mkt \
+            s1_random.mkt s1_owners.mkt s1_speech.mkt s1_set.mkt s1_lines.mkt s1_rows.mkt) >"$folder/generator"
+        "$S1_DATA" inputs "$folder" "$plan" >"$folder/inputs"
+    else
+        git -C "$root" --no-replace-objects cat-file blob "$published:formal/lean/audit/S1/data_goal.rs" |
+            "$S1_DATA" published-inputs "$folder" "$plan" >"$folder/inputs"
+    fi
 }
 
 replay_cert() {

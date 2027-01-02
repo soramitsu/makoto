@@ -5,6 +5,8 @@
 mod prooflex;
 use prooflex::Scan;
 use prooflex::matches;
+use prooflex::same;
+use prooflex::skip;
 use prooflex::space;
 use prooflex::token;
 
@@ -779,6 +781,709 @@ fn fresh_comparison(s: &[u8]) -> Option<()> uses io {
     Some(())
 }
 
+// Project cache reads and writes in terms::infer and terms::head.
+// Keep two-byte operators contiguous even though prooflex tokenizes
+// punctuation one byte at a time.
+fn infer_op(s: &[u8], p: &mut Scan, op: &[u8]) -> bool {
+    skip(&s,&mut p);
+    let i = p.at;
+    if i+2 > s.len() || !same(&s[i..i+2],&op) { return false; }
+    p.at += 2;
+    true
+}
+// True selects != 0. A guard that returns None is negated on success.
+fn infer_test(s: &[u8], p: &mut Scan) -> Option<bool> {
+    let ne = infer_op(&s,&mut p,b"!=");
+    if !ne && !infer_op(&s,&mut p,b"==") { return None; }
+    if !matches(&s,&mut p,b"0") && !matches(&s,&mut p,b"0usize") { return None; }
+    Some(ne)
+}
+fn infer_offset(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"+4]") { return Some(4usize); }
+    if matches(&s,&mut p,b"+6]") { return Some(6usize); }
+    if matches(&s,&mut p,b"+7]") { return Some(7usize); }
+    None
+}
+// Application, let and binder bodies have separate path projections.
+// Here the arms are opaque computations. Check the dispatch and balanced
+// delimiters, and prohibit early success and competing direct slot writes.
+fn cache_arm(s: &[u8], p: &mut Scan, tag: &[u8], second: &[u8]) -> Option<()> {
+    if !matches(&s,&mut p,b"if u.tag") || !infer_op(&s,&mut p,b"==")
+        || !matches(&s,&mut p,&tag) { return None; }
+    if second.len() != 0 {
+        if !infer_op(&s,&mut p,b"||") || !matches(&s,&mut p,b"u.tag")
+            || !infer_op(&s,&mut p,b"==") || !matches(&s,&mut p,&second) { return None; }
+    }
+    if !matches(&s,&mut p,b"{") { return None; }
+    Some(())
+}
+fn cache_block(s: &[u8], p: &mut Scan, head: bool) -> Option<bool> {
+    let mut ends = [0u8;64];
+    ends[0] = 125;
+    let mut depth = 1usize;
+    let mut assigned = false;
+    while depth != 0 {
+        let i = token(&s,&mut p)?;
+        let c = s[i];
+        if c == 123 || c == 40 || c == 91 {
+            if depth == 64 { return None; }
+            if c == 123 { ends[depth] = 125; }
+            else if c == 40 { ends[depth] = 41; }
+            else { ends[depth] = 93; }
+            depth += 1;
+        } else if c == 125 || c == 41 || c == 93 {
+            depth -= 1;
+            if c != ends[depth] { return None; }
+        } else if same(&s[i..p.at],b"return") {
+            if head || !matches(&s,&mut p,b"None;") { return None; }
+        } else if same(&s[i..p.at],b"w") && matches(&s,&mut p,b".data") {
+            return None;
+        } else if !head && same(&s[i..p.at],b"ty") {
+            if !matches(&s,&mut p,b"=v;") && !matches(&s,&mut p,b"=u.y;") { return None; }
+            assigned = true;
+        } else if head && same(&s[i..p.at],b"out") {
+            if !matches(&s,&mut p,b"=a;") && !matches(&s,&mut p,b"=rebuilt;")
+                && !matches(&s,&mut p,b"=v;") && !matches(&s,&mut p,b"=value;") { return None; }
+            assigned = true;
+        }
+    }
+    Some(assigned)
+}
+fn cache_body(s: &[u8], p: &mut Scan, head: bool) -> Option<()> {
+    if !cache_block(&s,&mut p,head)? { return None; }
+    Some(())
+}
+fn infer_arm(s: &[u8], p: &mut Scan, tag: &[u8], second: &[u8]) -> Option<()> {
+    cache_arm(&s,&mut p,&tag,&second)?;
+    cache_body(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b"else") { return None; }
+    Some(())
+}
+fn infer_index(offset: usize, term: bool) uses io {
+    if offset == 4 { print_str("(BiS (BiS (BiS (BiS "); }
+    else if offset == 6 { print_str("(FsSix "); }
+    else { print_str("(BiS (FsSix "); }
+    if term { print_str("(idx j)"); } else { print_str("(idx w)"); }
+    if offset == 4 { print_str("))))"); }
+    else if offset == 6 { print_str(")"); }
+    else { print_str("))"); }
+}
+fn infer_input(offset: usize) uses io {
+    print_str("(F "); infer_index(offset,true); print_str(")");
+}
+fn cache_word(s: &[u8], p: &mut Scan, candidate: &[u8]) -> Option<usize> {
+    if matches(&s,&mut p,b"t") { return Some(1usize); }
+    if candidate.len() != 0 && matches(&s,&mut p,&candidate) { return Some(2usize); }
+    if matches(&s,&mut p,b"0") || matches(&s,&mut p,b"0usize") { return Some(0usize); }
+    None
+}
+fn emit_infer_word(k: usize) uses io {
+    if k == 1 { print_str("j"); }
+    else if k == 2 { print_str("w"); }
+    else { print_str("McZero"); }
+}
+fn infer_eq(neg: bool) uses io {
+    if neg { print_str("(Not "); }
+    print_str("(McWordEq ");
+}
+fn infer_zero(neg: bool) uses io {
+    print_str(" McZero)");
+    if neg { print_str(")"); }
+}
+fn infer_prefix(head: bool, free: usize, reject: bool, cache: usize, hit: bool, returned: usize) uses io {
+    if head { print_str("(def ZcyCache "); } else { print_str("(def ZcwCache "); }
+    print_str("(-> JwIndex RwAddr MsWord MsWord Prop)\n");
+    print_str("  (fn idx JwIndex F RwAddr j MsWord w MsWord\n");
+    print_str("    (let slot "); infer_input(cache); print_str("\n");
+    print_str("      (And "); infer_eq(!reject); infer_input(free); infer_zero(!reject);
+    print_str("\n        (And "); infer_eq(hit); print_str("slot"); infer_zero(hit);
+    print_str(" (McWordEq ");
+    if returned == cache { print_str("slot"); }
+    else if returned >= 4 { infer_input(returned); }
+    else { emit_infer_word(returned); }
+    print_str(" w))))))\n");
+    if head { print_str("(def ZcyVacant "); } else { print_str("(def ZcwVacant "); }
+    print_str("(-> JwIndex RwAddr MsWord Prop)\n");
+    print_str("  (fn idx JwIndex F RwAddr j MsWord\n");
+    print_str("    (And "); infer_eq(!reject); infer_input(free); infer_zero(!reject);
+    print_str("\n         "); infer_eq(!hit); infer_input(cache); infer_zero(!hit);
+    print_str(")))\n");
+}
+struct CacheWrite { dest: bool, offset: usize, value: usize, answer: usize }
+fn cache_write(s: &[u8], p: &mut Scan, candidate: &[u8], early: bool) -> Option<CacheWrite> {
+    if !matches(&s,&mut p,b"w.data[") { return None; }
+    let dest = choice(&s,&mut p,b"t",&candidate)?;
+    let offset = infer_offset(&s,&mut p)?;
+    if !matches(&s,&mut p,b"=") { return None; }
+    let value = cache_word(&s,&mut p,&candidate)?;
+    if !matches(&s,&mut p,b";") || (early && !matches(&s,&mut p,b"return")) { return None; }
+    if !matches(&s,&mut p,b"Some(") { return None; }
+    let answer = cache_word(&s,&mut p,&candidate)?;
+    if early {
+        if !matches(&s,&mut p,b");}") { return None; }
+    } else if !matches(&s,&mut p,b")}") { return None; }
+    Some(CacheWrite { dest: dest, offset: offset, value: value, answer: answer })
+}
+fn emit_cache_write(write: &CacheWrite) uses io {
+    print_str("(-> DzRaw RwFlag RwAddr JwIndex JfAddr BiI PdUnary RwAddr CxMux MsWord MsWord MsState MsWord Prop)\n");
+    print_str("  (fn raw DzRaw flag RwFlag word RwAddr idx JwIndex at JfAddr N BiI\n");
+    print_str("      ptr PdUnary heap RwAddr pick CxMux j MsWord w MsWord t MsState y MsWord\n");
+    print_str("    (let next (CxPut pick heap (ptr "); infer_index(write.offset,write.dest);
+    print_str(") "); emit_infer_word(write.value); print_str(")\n");
+}
+fn infer_suffix(check: usize, nonzero: bool, base: bool, free: usize, reject: bool, write: &CacheWrite) uses io {
+    print_str("(def ZcwExit "); emit_cache_write(&write);
+    print_str("      (Pi P Prop\n");
+    print_str("        (-> (-> "); infer_eq(!nonzero); emit_infer_word(check); infer_zero(!nonzero);
+    print_str("\n                "); infer_eq(!reject); print_str("(heap (ptr ");
+    infer_index(free,base); print_str("))"); infer_zero(!reject);
+    print_str("\n                (ZcrRep raw flag word at N (FbAt ptr next) t)\n");
+    print_str("                (McWordEq "); emit_infer_word(write.answer); print_str(" y) P) P)))))\n");
+}
+fn head_suffix(write: &CacheWrite, early: bool, test: usize, nonzero: bool) uses io {
+    if early { print_str("(def ZcyFast "); } else { print_str("(def ZcyExit "); }
+    emit_cache_write(&write);
+    if early {
+        print_str("      (And "); infer_eq(nonzero); emit_infer_word(test); infer_zero(nonzero);
+        print_str("\n  ");
+    }
+    print_str("      (And (ZcrRep raw flag word at N (FbAt ptr next) t) (McWordEq ");
+    emit_infer_word(write.answer); print_str(" y))");
+    if early { print_str(")"); }
+    print_str(")))\n");
+}
+// The two constant bypasses do not call the common store. Match their
+// complete guards and returns, but leave their correctness and the
+// computations inside each arm as separate obligations.
+fn head_constants(s: &[u8], p: &mut Scan) -> Option<()> {
+    if !matches(&s,&mut p,b"let d=graph") || !infer_op(&s,&mut p,b"::")
+        || !matches(&s,&mut p,b"decl(&g,u.x);if u.x") || !infer_op(&s,&mut p,b"==")
+        || !matches(&s,&mut p,b"w.zero{return intern(&mut w,NUM,0,0,0);}for k in 0usize")
+        || !infer_op(&s,&mut p,b"..") || !matches(&s,&mut p,b"6{if u.x")
+        || !infer_op(&s,&mut p,b"==") || !matches(&s,&mut p,b"w.ops[k]")
+        || !infer_op(&s,&mut p,b"&&") || !matches(&s,&mut p,b"w.fast[k]{return Some(t);}}if d.tag")
+        || !infer_op(&s,&mut p,b"==") || !matches(&s,&mut p,b"3{") { return None; }
+    cache_body(&s,&mut p,true)?;
+    if !matches(&s,&mut p,b"}else") { return None; }
+    Some(())
+}
+// For the fallthrough path the dispatch tag is exactly the first
+// word of the node. Read the entire constructor to exclude other loads.
+fn fall_node(s: &[u8]) -> Option<()> {
+    let start = locate(&s,b"fn node")?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(w:&Work,i:usize)") || !infer_op(&s,&mut p,b"->")
+        || !matches(&s,&mut p,b"Term{Term{tag:w.data[i],x:w.data[i+1],y:w.data[i+2],z:w.data[i+3]}}") {
+        return None;
+    }
+    Some(())
+}
+fn fall_tag(s: &[u8], header: &[u8]) -> Option<usize> {
+    let start = locate(&s,&header)?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b":usize=") { return None; }
+    if matches(&s,&mut p,b"3;") { return Some(3usize); }
+    if matches(&s,&mut p,b"4;") { return Some(4usize); }
+    if matches(&s,&mut p,b"6;") { return Some(6usize); }
+    if matches(&s,&mut p,b"7;") { return Some(7usize); }
+    if matches(&s,&mut p,b"8;") { return Some(8usize); }
+    None
+}
+fn fall_out(s: &[u8], p: &mut Scan, fall: bool) -> Option<usize> {
+    if !matches(&s,&mut p,b"let mut out=") { return None; }
+    let out = cache_word(&s,&mut p,b"")?;
+    if (!fall && out != 1) || !matches(&s,&mut p,b";") { return None; }
+    Some(out)
+}
+fn exclude_tag(k: usize) uses io {
+    print_str("(Not (McWordEq k (word ");
+    if k == 3 { print_str("Pk3"); }
+    else if k == 4 { print_str("Pk4"); }
+    else if k == 6 { print_str("Pk6"); }
+    else if k == 7 { print_str("Pk7"); }
+    else { print_str("Pk8"); }
+    print_str(")))");
+}
+// ZcyVacant and ZcyExit come from hcache on the same source. None
+// of the four arms executes here, so out retains its initial value.
+fn emit_fall(s: &[u8], out: usize) -> Option<()> uses io {
+    fall_node(&s)?;
+    if fall_tag(&s,b"const PI") != Some(4usize) { return None; }
+    let binding = fall_tag(&s,b"const LET")?;
+    let constant = fall_tag(&s,b"const CST")?;
+    let app = fall_tag(&s,b"const APP")?;
+    let proj = fall_tag(&s,b"const PROJ")?;
+    print_str("(def ZdaFall (-> DzRaw RwFlag RwAddr JwIndex JfAddr BiI PdUnary RwAddr CxMux MsWord MsState MsWord Prop)\n");
+    print_str("  (fn raw DzRaw flag RwFlag word RwAddr idx JwIndex at JfAddr N BiI\n");
+    print_str("      ptr PdUnary heap RwAddr pick CxMux j MsWord t MsState y MsWord\n");
+    print_str("    (let F (FbAt ptr heap) (let k (F (idx j))\n");
+    print_str("      (And (ZcyVacant idx F j)\n");
+    print_str("        (And (And "); exclude_tag(binding);
+    print_str("\n             (And "); exclude_tag(constant);
+    print_str("\n             (And "); exclude_tag(app); print_str(" "); exclude_tag(proj);
+    print_str(")))\n             (ZcyExit raw flag word idx at N ptr heap pick j ");
+    emit_infer_word(out);
+    print_str(" t y)))))))\n");
+    Some(())
+}
+fn head_end(s: &[u8], p: &mut Scan) -> Option<CacheWrite> {
+    if !matches(&s,&mut p,b"else") { return None; }
+    cache_arm(&s,&mut p,b"PROJ",b"")?;
+    cache_body(&s,&mut p,true)?;
+    cache_write(&s,&mut p,b"out",false)
+}
+fn canonical_head(write: &CacheWrite) -> bool {
+    write.dest && write.offset == 6 && write.value == 2 && write.answer == 2
+}
+
+// Only handles already in scope may appear in an operand. In particular
+// u.x names the original function, while the source variable f names
+// the result of reducing it. The two handles need not be identical.
+const ORIGINAL: usize = 3;
+const REDUCED: usize = 4;
+const REBUILT: usize = 5;
+const BODY: usize = 6;
+const OPENED: usize = 7;
+fn beta_word(s: &[u8], p: &mut Scan, scope: usize) -> Option<usize> {
+    if matches(&s,&mut p,b"u.x") { return Some(2usize); }
+    if matches(&s,&mut p,b"u.y") { return Some(3usize); }
+    if scope >= REDUCED && matches(&s,&mut p,b"f") { return Some(REDUCED); }
+    if scope >= REBUILT && matches(&s,&mut p,b"rebuilt") { return Some(REBUILT); }
+    if scope >= BODY && matches(&s,&mut p,b"body") { return Some(BODY); }
+    if scope >= OPENED && matches(&s,&mut p,b"v") { return Some(OPENED); }
+    cache_word(&s,&mut p,b"")
+}
+fn beta_next(s: &[u8], p: &mut Scan, next: usize) -> Option<usize> {
+    if matches(&s,&mut p,b"next") { return Some(next); }
+    beta_word(&s,&mut p,REBUILT)
+}
+fn beta_tag(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if matches(&s,&mut p,b"APP") { return Some(6usize); }
+    if matches(&s,&mut p,b"LAM") { return Some(5usize); }
+    if matches(&s,&mut p,b"PI") { return Some(4usize); }
+    None
+}
+fn beta_accessor(s: &[u8], header: &[u8], load: &[u8]) -> Option<()> {
+    let start = locate(&s,&header)?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(w:&Work,i:usize)") || !infer_op(&s,&mut p,b"->")
+        || !matches(&s,&mut p,b"usize{") || !matches(&s,&mut p,&load)
+        || !matches(&s,&mut p,b"}") { return None; }
+    Some(())
+}
+// Both projections read the original arena after a successful tick.
+// Check the helper too. Its only write on success spends one budget unit.
+fn arena_tick(s: &[u8]) -> Option<()> {
+    let start = locate(&s,b"fn tick")?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(w:&mut Work,depth:usize)") || !infer_op(&s,&mut p,b"->")
+        || !matches(&s,&mut p,b"Option<()>{if depth>4096") || !infer_op(&s,&mut p,b"||")
+        || !matches(&s,&mut p,b"w.budget") || !infer_op(&s,&mut p,b"==")
+        || !matches(&s,&mut p,b"0{w.error=1;return None;}w.budget")
+        || !infer_op(&s,&mut p,b"-=") || !matches(&s,&mut p,b"1;Some(())}") {
+        return None;
+    }
+    Some(())
+}
+fn beta_layout(s: &[u8]) -> Option<()> {
+    arena_tick(&s)?;
+    fall_node(&s)?;
+    beta_accessor(&s,b"fn kind",b"w.data[i]")?;
+    beta_accessor(&s,b"fn first",b"w.data[i+1]")?;
+    beta_accessor(&s,b"fn second",b"w.data[i+2]")?;
+    let start = locate(&s,b"const LAM")?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b":usize=5;")
+        || fall_tag(&s,b"const LET") != Some(7usize)
+        || fall_tag(&s,b"const CST") != Some(3usize)
+        || fall_tag(&s,b"const APP") != Some(6usize)
+        || fall_tag(&s,b"const PI") != Some(4usize)
+        || fall_tag(&s,b"const PROJ") != Some(8usize) { return None; }
+    Some(())
+}
+struct Beta {
+    fun: usize, tag: usize, left: usize, right: usize, last: usize,
+    test: usize, first: bool, source: usize, body: usize, arg: usize,
+    lhs: usize, ne: bool, rhs: usize, answer: usize, recurse: usize,
+}
+fn beta_arm(s: &[u8], p: &mut Scan) -> Option<Beta> {
+    if !matches(&s,&mut p,b"let f=head(&g,&mut l,&mut w,") { return None; }
+    let fun = beta_word(&s,&mut p,ORIGINAL)?;
+    if !matches(&s,&mut p,b",depth+1)?;let rebuilt=intern(&mut w,") { return None; }
+    let tag = beta_tag(&s,&mut p)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let left = beta_word(&s,&mut p,REDUCED)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let right = beta_word(&s,&mut p,REDUCED)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let last = beta_word(&s,&mut p,REDUCED)?;
+    if !matches(&s,&mut p,b")?;let mut next=rebuilt;if kind(&w,") { return None; }
+    let test = beta_word(&s,&mut p,REBUILT)?;
+    if !matches(&s,&mut p,b")") || !infer_op(&s,&mut p,b"==")
+        || !matches(&s,&mut p,b"LAM{let body=") { return None; }
+    let first = choice(&s,&mut p,b"first",b"second")?;
+    if !matches(&s,&mut p,b"(&w,") { return None; }
+    let source = beta_word(&s,&mut p,REBUILT)?;
+    if !matches(&s,&mut p,b");let v=open_term(&mut w,") { return None; }
+    let body = beta_word(&s,&mut p,BODY)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let arg = beta_word(&s,&mut p,BODY)?;
+    if !matches(&s,&mut p,b")?;next=") { return None; }
+    let next = beta_word(&s,&mut p,OPENED)?;
+    // The alternate block is unreachable on the projected LAM path.
+    // Consume its closing brace before reading the common continuation.
+    if !matches(&s,&mut p,b";}else{") || cache_block(&s,&mut p,true) != Some(false)
+        || !matches(&s,&mut p,b"if") { return None; }
+    let lhs = beta_next(&s,&mut p,next)?;
+    let ne = infer_op(&s,&mut p,b"!=");
+    if !ne && !infer_op(&s,&mut p,b"==") { return None; }
+    let rhs = beta_next(&s,&mut p,next)?;
+    if !matches(&s,&mut p,b"{out=") { return None; }
+    let answer = beta_next(&s,&mut p,next)?;
+    if !matches(&s,&mut p,b";}else{let v=head(&g,&mut l,&mut w,") { return None; }
+    let recurse = beta_next(&s,&mut p,next)?;
+    if !matches(&s,&mut p,b",depth+1)?;out=v;}}") { return None; }
+    Some(Beta { fun: fun, tag: tag, left: left, right: right, last: last,
+        test: test, first: first, source: source, body: body, arg: arg,
+        lhs: lhs, ne: ne, rhs: rhs, answer: answer, recurse: recurse })
+}
+fn beta_name(i: usize) uses io {
+    if i == 0 { print_str("McZero"); }
+    else if i == 1 { print_str("j"); }
+    else if i == 2 { print_str("f"); }
+    else if i == 3 { print_str("x"); }
+    else if i == REDUCED { print_str("h"); }
+    else if i == REBUILT { print_str("b"); }
+    else { print_str("z"); }
+}
+fn beta_value(i: usize, arm: &Beta) uses io {
+    if i == BODY {
+        print_str("(row v "); beta_name(arm.source);
+        if arm.first { print_str(" Rw1)"); } else { print_str(" Rw2)"); }
+    } else { beta_name(i); }
+}
+// ZcyVacant and ZcyExit project the cache tests and final write on
+// the same source. This definition ends at the common pre-write state.
+fn emit_beta(eval: usize, arm: &Beta) uses io {
+    print_str("(type ZddBuild (-> MsState MsState MsWord MsWord MsWord MsWord MsWord Prop))\n");
+    print_str("(type ZddOpen (-> MsState MsState MsWord MsWord MsWord Prop))\n");
+    print_str("(def ZddBeta (-> ZczRel RwAddr RwMemory MsInfer ZddBuild ZddOpen MsWord\n");
+    print_str("                 MsState MsState MsState MsState MsState MsState MsWord MsWord MsWord MsWord Prop)\n");
+    print_str("  (fn R ZczRel word RwAddr row RwMemory eval MsInfer build ZddBuild open ZddOpen j MsWord\n");
+    print_str("      r MsState p MsState u MsState v MsState q MsState s MsState h MsWord b MsWord z MsWord w MsWord\n");
+    print_str("    (let tag (row r j Rw0)\n");
+    print_str("    (let f (row r j Rw1) (let x (row r j Rw2)\n");
+    print_str("      (And (Not (McWordEq tag (word Pk7)))\n");
+    print_str("      (And (Not (McWordEq tag (word Pk3)))\n");
+    print_str("      (And (McWordEq tag (word Pk6))\n");
+    print_str("      (And (eval "); beta_name(eval); print_str(" r McZero p)\n");
+    print_str("      (And (R p u "); beta_name(arm.fun); print_str(" h)\n");
+    print_str("      (And (build u v (word ");
+    if arm.tag == 6 { print_str("Pk6"); }
+    else if arm.tag == 5 { print_str("Pk5"); }
+    else { print_str("Pk4"); }
+    print_str(") "); beta_name(arm.left); print_str(" "); beta_name(arm.right);
+    print_str(" "); beta_name(arm.last); print_str(" b)\n");
+    print_str("      (And (McWordEq (row v "); beta_name(arm.test); print_str(" Rw0) (word Pk5))\n");
+    print_str("      (And (open v q "); beta_value(arm.body,&arm);
+    print_str(" "); beta_value(arm.arg,&arm); print_str(" z)\n");
+    print_str("           (ZdcTest "); infer_eq(arm.ne); beta_value(arm.lhs,&arm);
+    print_str(" "); beta_value(arm.rhs,&arm); print_str(")");
+    if arm.ne { print_str(")"); }
+    print_str("\n             (And (McWordEq "); beta_value(arm.answer,&arm);
+    print_str(" w) (MsReturn q s))\n             (R q s "); beta_value(arm.recurse,&arm);
+    print_str(" w)))))))))))))))\n");
+}
+fn head_cache(s: &[u8], p: &mut Scan, free: usize, reject: bool, cache: usize, hit: bool, returned: usize, fall: bool, beta: bool) -> Option<()> uses io {
+    let out = fall_out(&s,&mut p,fall)?;
+    cache_arm(&s,&mut p,b"LET",b"")?;
+    cache_body(&s,&mut p,true)?;
+    if !matches(&s,&mut p,b"else") { return None; }
+    cache_arm(&s,&mut p,b"CST",b"")?;
+    head_constants(&s,&mut p)?;
+    cache_arm(&s,&mut p,b"APP",b"")?;
+    if !matches(&s,&mut p,b"let fast=evaluate(&g,&mut l,&mut w,") { return None; }
+    let eval = beta_word(&s,&mut p,ORIGINAL)?;
+    if (!beta && eval != 1) || !matches(&s,&mut p,b",depth+1)?;if") { return None; }
+    let check = cache_word(&s,&mut p,b"fast")?;
+    let nonzero = infer_test(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{") { return None; }
+    let fast = cache_write(&s,&mut p,b"fast",true)?;
+    if beta {
+        if free != 4 || !reject || cache != 6 || !hit || returned != 6
+            || check != 2 || !nonzero || !canonical_head(&fast) { return None; }
+        beta_layout(&s)?;
+        let arm = beta_arm(&s,&mut p)?;
+        let write = head_end(&s,&mut p)?;
+        if !canonical_head(&write) { return None; }
+        emit_beta(eval,&arm);
+        return Some(());
+    }
+    cache_body(&s,&mut p,true)?;
+    let common = head_end(&s,&mut p)?;
+    if fall { return emit_fall(&s,out); }
+    infer_prefix(true,free,reject,cache,hit,returned);
+    head_suffix(&common,false,0,false);
+    head_suffix(&fast,true,check,nonzero);
+    Some(())
+}
+fn cache_paths(s: &[u8], head: bool, fall: bool, beta: bool) -> Option<()> uses io {
+    let start = if head { locate(&s,b"fn head")? } else { locate(&s,b"fn infer")? };
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b"(g:&Graph,l:&mut Levels,w:&mut Work,t:usize,depth:usize)")
+        || !infer_op(&s,&mut p,b"->") || !matches(&s,&mut p,b"Option<usize> uses alloc {") { return None; }
+    if head {
+        if !matches(&s,&mut p,b"if depth>4096") || !infer_op(&s,&mut p,b"&&")
+            || !matches(&s,&mut p,b"w.site") || !infer_op(&s,&mut p,b"==")
+            || !matches(&s,&mut p,b"0{w.site=t;}") { return None; }
+    }
+    if !matches(&s,&mut p,b"tick(&mut w,depth)?;if w.data[t") { return None; }
+    let free = infer_offset(&s,&mut p)?;
+    let reject = infer_test(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{return None;}if w.data[t") { return None; }
+    let cache = infer_offset(&s,&mut p)?;
+    let hit = infer_test(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{return Some(") { return None; }
+    let mut returned = 0usize;
+    if matches(&s,&mut p,b"w.data[t") { returned = infer_offset(&s,&mut p)?; }
+    else { returned = cache_word(&s,&mut p,b"")?; }
+    if !matches(&s,&mut p,b");}let u=node(&w,t);") { return None; }
+    if head { return head_cache(&s,&mut p,free,reject,cache,hit,returned,fall,beta); }
+    if !matches(&s,&mut p,b"let mut ty=0usize;") { return None; }
+    infer_arm(&s,&mut p,b"SORT",b"")?;
+    infer_arm(&s,&mut p,b"LOCAL",b"")?;
+    infer_arm(&s,&mut p,b"CST",b"")?;
+    infer_arm(&s,&mut p,b"NUM",b"STR")?;
+    infer_arm(&s,&mut p,b"LET",b"")?;
+    infer_arm(&s,&mut p,b"APP",b"")?;
+    infer_arm(&s,&mut p,b"PI",b"LAM")?;
+    infer_arm(&s,&mut p,b"PROJ",b"")?;
+    if !matches(&s,&mut p,b"{return None;}if") { return None; }
+    let check = cache_word(&s,&mut p,b"ty")?;
+    let nonzero = infer_test(&s,&mut p)?;
+    if !infer_op(&s,&mut p,b"||") || !matches(&s,&mut p,b"w.data[") { return None; }
+    let base = choice(&s,&mut p,b"t",b"ty")?;
+    let bound = infer_offset(&s,&mut p)?;
+    let fail = infer_test(&s,&mut p)?;
+    if !matches(&s,&mut p,b"{return None;}") { return None; }
+    let write = cache_write(&s,&mut p,b"ty",false)?;
+    infer_prefix(false,free,reject,cache,hit,returned);
+    infer_suffix(check,nonzero,base,bound,fail,&write);
+    Some(())
+}
+
+// The early opening projection follows open_term through the two
+// successful returns at the start of the opening arm of subst.
+struct EarlyRead { term: bool, slot: usize, comparison: usize, bound: usize }
+struct EarlyCall { left: EarlyRead, right: EarlyRead, either: bool, term: bool, arg: bool }
+struct EarlySub {
+    node: bool, loose: EarlyRead, closed: usize, tag: usize, neq: bool,
+    both: bool, index: EarlyRead, replacement: usize,
+}
+const LE: usize = 0;
+const GT: usize = 1;
+const EQ: usize = 2;
+const NE: usize = 3;
+const LT: usize = 4;
+const GE: usize = 5;
+fn early_cmp(s: &[u8], p: &mut Scan, reject: bool) -> Option<usize> {
+    // open_term's guard aborts, so reflect its complement on success.
+    if infer_op(&s,&mut p,b"<=") { return Some(if reject { GT } else { LE }); }
+    if infer_op(&s,&mut p,b">=") { return Some(if reject { LT } else { GE }); }
+    if infer_op(&s,&mut p,b"==") { return Some(if reject { NE } else { EQ }); }
+    if infer_op(&s,&mut p,b"!=") { return Some(if reject { EQ } else { NE }); }
+    if matches(&s,&mut p,b"<") { return Some(if reject { GE } else { LT }); }
+    if matches(&s,&mut p,b">") { return Some(if reject { LE } else { GT }); }
+    None
+}
+fn early_bound(s: &[u8], p: &mut Scan, wrapper: bool) -> Option<usize> {
+    if matches(&s,&mut p,b"0") || matches(&s,&mut p,b"0usize") { return Some(0usize); }
+    if matches(&s,&mut p,b"1") || matches(&s,&mut p,b"1usize") { return Some(1usize); }
+    if matches(&s,&mut p,b"2") || matches(&s,&mut p,b"2usize") { return Some(2usize); }
+    if !wrapper && matches(&s,&mut p,b"n") { return Some(3usize); }
+    None
+}
+fn early_read(s: &[u8], p: &mut Scan, wrapper: bool) -> Option<EarlyRead> {
+    if !matches(&s,&mut p,b"w.data[") { return None; }
+    let term = if wrapper { choice(&s,&mut p,b"body",b"arg")? } else { choice(&s,&mut p,b"t",b"arg")? };
+    let mut slot = 0usize;
+    if matches(&s,&mut p,b"+3]") { slot = 3; }
+    else if matches(&s,&mut p,b"+5]") { slot = 5; }
+    else { slot = infer_offset(&s,&mut p)?; }
+    let comparison = early_cmp(&s,&mut p,wrapper)?;
+    let bound = early_bound(&s,&mut p,wrapper)?;
+    Some(EarlyRead { term: term, slot: slot, comparison: comparison, bound: bound })
+}
+fn early_field(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if !matches(&s,&mut p,b"a.") { return None; }
+    if matches(&s,&mut p,b"tag") { return Some(0usize); }
+    if matches(&s,&mut p,b"z") { return Some(3usize); }
+    field(&s,&mut p,true)
+}
+fn early_result(s: &[u8], p: &mut Scan) -> Option<usize> {
+    if !matches(&s,&mut p,b"{return Some(") { return None; }
+    let value = cache_word(&s,&mut p,b"arg")?;
+    if !matches(&s,&mut p,b");}") { return None; }
+    Some(value)
+}
+// Neither the close arm nor the later substitution cases execute on
+// these paths. Consume balanced delimiters and require the final return
+// of subst, without assigning semantics to the recursive cases.
+fn early_skip(s: &[u8], p: &mut Scan, tail: bool) -> Option<()> {
+    let mut ends = [0u8;64];
+    ends[0] = 125;
+    let mut depth = 1usize;
+    while depth != 0 {
+        if tail && depth == 1 && matches(&s,&mut p,b"Some(u)}") { return Some(()); }
+        let i = token(&s,&mut p)?;
+        let c = s[i];
+        if c == 123 || c == 40 || c == 91 {
+            if depth == 64 { return None; }
+            if c == 123 { ends[depth] = 125; }
+            else if c == 40 { ends[depth] = 41; }
+            else { ends[depth] = 93; }
+            depth += 1;
+        } else if c == 125 || c == 41 || c == 93 {
+            depth -= 1;
+            if c != ends[depth] { return None; }
+        }
+    }
+    if tail { return None; }
+    Some(())
+}
+fn early_name(term: bool, wrapper: bool) uses io {
+    if wrapper {
+        if term { print_str("body"); } else { print_str("x"); }
+    } else if term { print_str("t"); } else { print_str("arg"); }
+}
+fn early_column(slot: usize, loose: usize) uses io {
+    if slot == loose { print_str("ZdeLoose"); }
+    else if slot == 0 { print_str("Rw0"); }
+    else if slot == 1 { print_str("Rw1"); }
+    else if slot == 2 { print_str("Rw2"); }
+    else if slot == 3 { print_str("Rw3"); }
+    else if slot == 5 { print_str("Rw5"); }
+    else if slot == 6 { print_str("Rw6"); }
+    else { print_str("Rw7"); }
+}
+fn early_limit(bound: usize) uses io {
+    if bound == 0 { print_str("BiZ"); }
+    else if bound == 1 { print_str("Pk1"); }
+    else if bound == 2 { print_str("Pk2"); }
+    else { print_str("n"); }
+}
+fn early_check(read: &EarlyRead, wrapper: bool, loose: usize) uses io {
+    let cmp = read.comparison;
+    if cmp == LE || cmp == GE { print_str("(BiLe "); }
+    else if cmp == LT || cmp == GT { print_str("(BiLt "); }
+    else if cmp == NE { print_str("(BiNe "); }
+    else { print_str("(BiEq "); }
+    if cmp == GT || cmp == GE { early_limit(read.bound); print_str(" "); }
+    print_str("(idx (row s "); early_name(read.term,wrapper);
+    print_str(" "); early_column(read.slot,loose); print_str("))");
+    if cmp != GT && cmp != GE { print_str(" "); early_limit(read.bound); }
+    print_str(")");
+}
+fn early_answer(v: usize) uses io {
+    print_str("(McWordEq ");
+    if v == 0 { print_str("McZero"); } else { early_name(v == 1,false); }
+    print_str(" z)");
+}
+fn early(s: &[u8]) -> Option<()> uses io {
+    arena_tick(&s)?;
+    let start = locate(&s,b"const VAR")?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,b":usize=2;") { return None; }
+    fall_node(&s)?;
+    p.at = locate(&s,b"fn open_term")?;
+    if !matches(&s,&mut p,b"(w:&mut Work,body:usize,arg:usize)") || !infer_op(&s,&mut p,b"->")
+        || !matches(&s,&mut p,b"Option<usize> uses alloc {if") { return None; }
+    let left = early_read(&s,&mut p,true)?;
+    let either = infer_op(&s,&mut p,b"||");
+    if !either && !infer_op(&s,&mut p,b"&&") { return None; }
+    let right = early_read(&s,&mut p,true)?;
+    if !matches(&s,&mut p,b"{return None;}subst(&mut w,") { return None; }
+    let term = choice(&s,&mut p,b"body",b"arg")?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let arg = choice(&s,&mut p,b"body",b"arg")?;
+    if !matches(&s,&mut p,b",false,0,0)}") { return None; }
+    let call = EarlyCall { left: left, right: right, either: either, term: term, arg: arg };
+    p.at = locate(&s,b"fn subst")?;
+    if !matches(&s,&mut p,b"(w:&mut Work,t:usize,arg:usize,close:bool,n:usize,depth:usize)")
+        || !infer_op(&s,&mut p,b"->")
+        || !matches(&s,&mut p,b"Option<usize> uses alloc {tick(&mut w,depth)?;let a=node(&w,") { return None; }
+    let node = choice(&s,&mut p,b"t",b"arg")?;
+    if !matches(&s,&mut p,b");if close{") { return None; }
+    early_skip(&s,&mut p,false)?;
+    if !matches(&s,&mut p,b"else{if") { return None; }
+    let loose = early_read(&s,&mut p,false)?;
+    let closed = early_result(&s,&mut p)?;
+    if !matches(&s,&mut p,b"if") { return None; }
+    let tag = early_field(&s,&mut p)?;
+    let neq = infer_op(&s,&mut p,b"!=");
+    if !neq && !infer_op(&s,&mut p,b"==") { return None; }
+    if !matches(&s,&mut p,b"VAR") { return None; }
+    let both = infer_op(&s,&mut p,b"&&");
+    if !both && !infer_op(&s,&mut p,b"||") { return None; }
+    let slot = early_field(&s,&mut p)?;
+    let comparison = early_cmp(&s,&mut p,false)?;
+    let bound = early_bound(&s,&mut p,false)?;
+    let index = EarlyRead { term: node, slot: slot, comparison: comparison, bound: bound };
+    let replacement = early_result(&s,&mut p)?;
+    if !matches(&s,&mut p,b"}if a.tag<PI") || !infer_op(&s,&mut p,b"||")
+        || !matches(&s,&mut p,b"a.tag>PROJ{") { return None; }
+    early_skip(&s,&mut p,false)?;
+    early_skip(&s,&mut p,true)?;
+    let sub = EarlySub { node: node, loose: loose, closed: closed, tag: tag, neq: neq,
+        both: both, index: index, replacement: replacement };
+    emit_early(&call,&sub);
+    Some(())
+}
+fn emit_early(call: &EarlyCall, sub: &EarlySub) uses io {
+    // Column four has no Rw4 selector. When all three offsets agree,
+    // bind the common column directly. Otherwise use the named columns
+    // for non-four offsets so that every read retains its own address.
+    let mut loose = 4usize;
+    if sub.loose.slot == call.left.slot && sub.loose.slot == call.right.slot {
+        loose = sub.loose.slot;
+    }
+    print_str("(def ZdeLoose RwSlot\n");
+    print_str("  (fn a MsWord b MsWord c MsWord d MsWord e MsWord f MsWord g MsWord h MsWord i MsWord j MsWord l MsWord ");
+    if loose == 3 { print_str("d"); }
+    else if loose == 4 { print_str("e"); }
+    else if loose == 5 { print_str("f"); }
+    else if loose == 6 { print_str("g"); }
+    else { print_str("h"); }
+    print_str("))\n");
+    print_str("(def ZdeEarly (-> RwMemory RwAddr JwIndex MsState MsWord MsWord BiI MsWord Prop)\n");
+    print_str("  (fn row RwMemory word RwAddr idx JwIndex s MsState t MsWord arg MsWord n BiI z MsWord\n");
+    print_str("    (ZdcTest "); early_check(&sub.loose,false,loose);
+    print_str("\n      "); early_answer(sub.closed);
+    print_str("\n      (And ");
+    if !sub.both { print_str("(Or "); }
+    infer_eq(sub.neq); print_str("(row s "); early_name(sub.node,false);
+    print_str(" "); early_column(sub.tag,loose); print_str(") (word Pk2))");
+    if sub.neq { print_str(")"); }
+    if sub.both { print_str("\n           (And "); } else { print_str(" "); }
+    early_check(&sub.index,false,loose);
+    if !sub.both { print_str(")"); }
+    print_str(" "); early_answer(sub.replacement);
+    if sub.both { print_str(")"); }
+    print_str("))))\n");
+    print_str("(def ZdeOpen (-> RwMemory RwAddr JwIndex ZddOpen)\n");
+    print_str("  (fn row RwMemory word RwAddr idx JwIndex s MsState u MsState body MsWord x MsWord z MsWord\n");
+    print_str("    (And ");
+    if !call.either { print_str("(Or "); }
+    early_check(&call.left,true,loose);
+    if call.either { print_str("\n      (And "); } else { print_str(" "); }
+    early_check(&call.right,true,loose);
+    if !call.either { print_str(")"); }
+    print_str("\n        (And (ZdeEarly row word idx s "); early_name(call.term,true);
+    print_str(" "); early_name(call.arg,true); print_str(" BiZ z) (MsReturn s u))))");
+    if call.either { print_str(")"); }
+    print_str(")\n");
+}
+
 fn command(a: &[u8], n: i64, b: &[u8]) -> bool {
     if n != (b.len() as i64) { return false; }
     for i in 0usize..b.len() { if a[i] != b[i] { return false; } }
@@ -793,7 +1498,13 @@ fn main() -> u8 uses alloc, io, env {
     let fresh = command(&arg,n,b"compare");
     let decl = command(&arg,n,b"names");
     let head = command(&arg,n,b"head");
-    if (!cache && !raw && !call && !fresh && !decl && !head && n != -2) || os_arg(2,&mut arg) != -2 { return 2; }
+    let infer = command(&arg,n,b"infer");
+    let hcache = command(&arg,n,b"hcache");
+    let fall = command(&arg,n,b"fall");
+    let beta = command(&arg,n,b"beta");
+    let opening = command(&arg,n,b"early");
+    if (!cache && !raw && !call && !fresh && !decl && !head && !infer && !hcache && !fall && !beta && !opening && n != -2)
+        || os_arg(2,&mut arg) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -804,7 +1515,11 @@ fn main() -> u8 uses alloc, io, env {
             },
         }
     }
-    if fresh {
+    if opening {
+        if early(&s) == None { return 1; }
+    } else if infer || hcache || fall || beta {
+        if cache_paths(&s,hcache || fall || beta,fall,beta) == None { return 1; }
+    } else if fresh {
         if fresh_comparison(&s) == None { return 1; }
     } else if cache || raw || call {
         if comparison(&s,raw,call) == None { return 1; }
@@ -814,6 +1529,187 @@ fn main() -> u8 uses alloc, io, env {
         if head_paths(&s) == None { return 1; }
     } else if translate(&s) == None { return 1; }
     0
+}
+
+#[test]
+fn tick_preserves_rows() {
+    assert arena_tick(b"fn tick(w:&mut Work,depth:usize)->Option<()> {if depth>4096 || w.budget==0 {w.error=1;return None;} w.budget -= 1; Some(())}") == Some(());
+    assert arena_tick(b"fn tick(w:&mut Work,depth:usize)->Option<()> {if depth>4096 || w.budget==0 {w.error=1;return None;} w.budget -= 1; w.data[4]=1; Some(())}") == None;
+    assert arena_tick(b"fn tick(w:&mut Work,depth:usize)->Option<()> {if depth>4096 || w.budget==0 {w.error=1;return None;} w.budget - = 1; Some(())}") == None;
+}
+
+#[test]
+fn early_guards() {
+    let mut p = Scan { at: 0 };
+    let s = b"w.data[body+4] > 1 w.data[arg+5] != 0 w.data[t+4] <= n";
+    match early_read(&s,&mut p,true) {
+        Some(r) => { assert r.term && r.slot == 4 && r.comparison == LE && r.bound == 1; },
+        None => { assert false; },
+    }
+    match early_read(&s,&mut p,true) {
+        Some(r) => { assert !r.term && r.slot == 5 && r.comparison == EQ && r.bound == 0; },
+        None => { assert false; },
+    }
+    match early_read(&s,&mut p,false) {
+        Some(r) => { assert r.term && r.slot == 4 && r.comparison == LE && r.bound == 3; },
+        None => { assert false; },
+    }
+    assert p.at == s.len();
+    p.at = 0;
+    assert early_read(b"w.data[t+4] < = n",&mut p,false) == None;
+    p.at = 0;
+    assert early_read(b"w.data[body+9] > 1",&mut p,true) == None;
+}
+
+#[test]
+fn early_boundaries() {
+    let mut p = Scan { at: 0 };
+    let s = b"a.tag a.x a.y a.z {return Some(arg);} if ok { f(x); } Some(u)}";
+    for i in 0usize..4 { assert early_field(&s,&mut p) == Some(i); }
+    assert early_result(&s,&mut p) == Some(2usize);
+    assert early_skip(&s,&mut p,true) == Some(());
+    assert p.at == s.len();
+    p.at = 0;
+    assert early_skip(b"if c {x=([a)];}}",&mut p,false) == None;
+    p.at = 0;
+    assert early_skip(b"if c {x=f();}}",&mut p,true) == None;
+    p.at = 0;
+    assert early_result(b"{return None;}",&mut p) == None;
+}
+
+#[test]
+fn beta_handles() {
+    let mut p = Scan { at: 0 };
+    let s = b"u.x u.y f rebuilt body v next";
+    assert beta_word(&s,&mut p,ORIGINAL) == Some(2usize);
+    assert beta_word(&s,&mut p,ORIGINAL) == Some(3usize);
+    assert beta_word(&s,&mut p,ORIGINAL) == None;
+    assert beta_word(&s,&mut p,REDUCED) == Some(REDUCED);
+    assert beta_word(&s,&mut p,REDUCED) == None;
+    assert beta_word(&s,&mut p,REBUILT) == Some(REBUILT);
+    assert beta_word(&s,&mut p,REBUILT) == None;
+    assert beta_word(&s,&mut p,BODY) == Some(BODY);
+    assert beta_word(&s,&mut p,BODY) == None;
+    assert beta_word(&s,&mut p,OPENED) == Some(OPENED);
+    assert beta_next(&s,&mut p,OPENED) == Some(OPENED);
+    assert p.at == s.len();
+}
+
+#[test]
+fn beta_branch() {
+    let mut p = Scan { at: 0 };
+    let s = b"let f=head(&g,&mut l,&mut w,u.y,depth+1)?;let rebuilt=intern(&mut w,PI,u.x,f,0)?;let mut next=rebuilt;if kind(&w,f)==LAM{let body=first(&w,f);let v=open_term(&mut w,u.y,body)?;next=v;}else{if x{next=r;}}if next!=rebuilt{out=t;}else{let v=head(&g,&mut l,&mut w,next,depth+1)?;out=v;}}";
+    match beta_arm(&s,&mut p) {
+        Some(a) => {
+            assert a.fun == 3 && a.tag == 4 && a.left == 2 && a.right == REDUCED && a.last == 0;
+            assert a.test == REDUCED && a.first && a.source == REDUCED;
+            assert a.body == 3 && a.arg == BODY;
+            assert a.lhs == OPENED && a.ne && a.rhs == REBUILT;
+            assert a.answer == 1 && a.recurse == OPENED;
+        },
+        None => { assert false; },
+    }
+    assert p.at == s.len();
+    p.at = 0;
+    assert beta_arm(b"let f=head(&g,&mut l,&mut w,f,depth+1)?;",&mut p) == None;
+    p.at = 0;
+    assert cache_block(b"if x { return Some(t); }}",&mut p,true) == None;
+    p.at = 0;
+    assert cache_block(b"next = f;}",&mut p,true) == Some(false);
+    p.at = 0;
+    assert cache_block(b"next = f;out=v;}",&mut p,true) == Some(true);
+}
+
+#[test]
+fn fall_sources() {
+    let node = b"fn node(w: &Work, i: usize) -> Term {Term {tag: w.data[i], x: w.data[i+1], y: w.data[i+2], z: w.data[i+3]}}";
+    assert fall_node(&node) == Some(());
+    assert fall_node(b"fn node(w:&Work,i:usize)->Term{Term{tag:w.data[i+1],x:w.data[i+1],y:w.data[i+2],z:w.data[i+3]}}") == None;
+    assert fall_node(b"fn node(w:&Work,i:usize)->Term{Term{tag:w.data[i]}}") == None;
+    let tags = b"// const LET:usize=6;\nconst LET: usize = 7; const PI: usize = 4;";
+    assert fall_tag(&tags,b"const LET") == Some(7usize);
+    assert fall_tag(&tags,b"const PI") == Some(4usize);
+    assert fall_tag(&tags,b"const CST") == None;
+    assert fall_tag(b"const CST:usize=3; const CST:usize=6;",b"const CST") == None;
+    assert fall_tag(b"const APP:usize=6+1;",b"const APP") == None;
+    assert fall_tag(b"const PROJ:usize=9;",b"const PROJ") == None;
+}
+
+#[test]
+fn fall_initial() {
+    let mut p = Scan { at: 0 };
+    let s = b"let mut out = t; let mut out = 0; let mut out = 0usize; let mut out = u.x;";
+    assert fall_out(&s,&mut p,true) == Some(1usize);
+    assert fall_out(&s,&mut p,true) == Some(0usize);
+    assert fall_out(&s,&mut p,true) == Some(0usize);
+    assert fall_out(&s,&mut p,true) == None;
+    p.at = 0;
+    assert fall_out(&s,&mut p,false) == Some(1usize);
+    assert fall_out(&s,&mut p,false) == None;
+}
+
+#[test]
+fn inference_guards() {
+    let mut p = Scan { at: 0 };
+    let s = b"+ 4] != 0 +6] == 0usize + 7] ! =0";
+    assert infer_offset(&s,&mut p) == Some(4usize);
+    assert infer_test(&s,&mut p) == Some(true);
+    assert infer_offset(&s,&mut p) == Some(6usize);
+    assert infer_test(&s,&mut p) == Some(false);
+    assert infer_offset(&s,&mut p) == Some(7usize);
+    assert infer_test(&s,&mut p) == None;
+    p.at = 0;
+    assert infer_test(b"!=1",&mut p) == None;
+}
+
+#[test]
+fn inference_arms() {
+    let mut p = Scan { at: 0 };
+    let arm = b"if u.tag==PI || u.tag==LAM { // return Some(t); }\n if ok { return None; } ty = v; } else";
+    assert infer_arm(&arm,&mut p,b"PI",b"LAM") == Some(());
+    assert p.at == arm.len();
+    p.at = 0;
+    assert infer_arm(&arm,&mut p,b"LAM",b"PI") == None;
+    p.at = 0;
+    assert infer_arm(b"if u.tag==APP { ty=v; return Some(ty); } else",&mut p,b"APP",b"") == None;
+    p.at = 0;
+    assert infer_arm(b"if u.tag==APP { let x = ([a)]; ty=v; } else",&mut p,b"APP",b"") == None;
+}
+
+#[test]
+fn head_store_paths() {
+    let mut p = Scan { at: 0 };
+    match cache_write(b"w.data[t+6]=fast;return Some(t);}",&mut p,b"fast",true) {
+        Some(write) => {
+            assert write.dest && write.offset == 6;
+            assert write.value == 2 && write.answer == 1;
+        },
+        None => { assert false; },
+    }
+    p.at = 0;
+    match cache_write(b"w.data[out+7]=t;Some(out)}",&mut p,b"out",false) {
+        Some(write) => {
+            assert !write.dest && write.offset == 7;
+            assert write.value == 1 && write.answer == 2;
+        },
+        None => { assert false; },
+    }
+    p.at = 0;
+    assert cache_write(b"w.data[t+6]=fast;Some(fast)}",&mut p,b"fast",true) == None;
+    p.at = 0;
+    assert cache_write(b"w.data[t+6]=fast;Some(out)}",&mut p,b"out",false) == None;
+}
+
+#[test]
+fn head_arm_bounds() {
+    let mut p = Scan { at: 0 };
+    assert cache_body(b"if ok { out = v; } // return Some(v);\n}",&mut p,true) == Some(());
+    p.at = 0;
+    assert cache_body(b"if ok { return Some(t); } out = v; }",&mut p,true) == None;
+    p.at = 0;
+    assert cache_body(b"w.data[t+6]=v; out = v; }",&mut p,true) == None;
+    p.at = 0;
+    assert cache_body(b"let a = f([x)]; out = v; }",&mut p,true) == None;
 }
 
 #[test]

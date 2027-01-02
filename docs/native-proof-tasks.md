@@ -1004,6 +1004,97 @@ walk, including the translated suffix in the joint case. They still
 require an open synthesis derivation, the operations from initialization
 through each check, the graph and reader correspondence, and validity
 of the primitive and family rows.
+[ZcvInfer](../toolchain/reciprocity/meta/invert-zcv-infer.goal)
+derives that top-level inference judgment from the returned type slot
+and justified effects. [ZcvStandalone](../toolchain/reciprocity/meta/invert-zcv-standalone.goal)
+and [ZcvJoint](../toolchain/reciprocity/meta/invert-zcv-joint.goal)
+chain those effects from one initial state per declaration.
+[ZcwPublish](../toolchain/reciprocity/meta/invert-zcw-publish.goal)
+derives the final write and slot observation from the heap update
+and a type derivation in the previous state.
+[ZcwJoint](../toolchain/reciprocity/meta/invert-zcw-joint.goal) uses
+the [inference guards and decoded branch evidence](../toolchain/reciprocity/metatheory.md#from-the-archive-inference-guards-to-the-returned-type).
+[ZcxResult](../toolchain/reciprocity/meta/invert-zcx-result.goal)
+proves typing and semantic membership for an application on a cache
+miss from the [ordered child calls](../toolchain/reciprocity/metatheory.md#ordered-child-calls-in-an-archive-application).
+[ZcyHeadOk](../toolchain/reciprocity/meta/invert-zcy-head.goal)
+derives the head step and its effects from the [archive head cache](../toolchain/reciprocity/metatheory.md#the-archive-head-cache)
+and branch evidence. [ZczJoint](../toolchain/reciprocity/meta/invert-zcz-joint.goal)
+uses finite trees of recursive calls for the declaration type checks.
+[ZczRepeat](../toolchain/reciprocity/meta/invert-zcz-repeat.goal)
+constructs a product store and immediate hit under the displayed
+representation and decoder assumptions. The [tree proof](../toolchain/reciprocity/metatheory.md#recursive-head-calls-and-a-product-cache-hit)
+still leaves the direct constant guards and further reductions to
+be justified. [ZdbInduct](../toolchain/reciprocity/meta/invert-zdb-induct.goal)
+accounts for the [effects of earlier operand calls](../toolchain/reciprocity/metatheory.md#operand-calls-before-a-slow-application).
+[ZdbSound](../toolchain/reciprocity/meta/invert-zdb-sound.goal)
+interprets the enlarged tree. [ZdcZero](../toolchain/reciprocity/meta/invert-zdc-zero.goal)
+recovers the selected slot and operand calls from a [projected zero return](../toolchain/reciprocity/metatheory.md#zero-returns-from-the-arithmetic-evaluator).
+[ZdcSound](../toolchain/reciprocity/meta/invert-zdc-sound.goal)
+interprets the common store after that return. Derive the projection
+and its word, table, allocation and recursive call hypotheses from
+the actual evaluator.
+[ZddSound](../toolchain/reciprocity/meta/invert-zdd-sound.goal)
+proves both equalities for the [lambda branch](../toolchain/reciprocity/metatheory.md#opening-a-lambda-in-the-archive-head-function)
+after that return. The proof derives the rebuilt key for both
+search and allocation, and accounts for both outcomes of comparing
+the opened and rebuilt handles. Establish the representation, decoder,
+child executions and opening from the run. The recursive case needs
+the argument at the exact lambda-domain handle in this proof.
+[ZdeSound](../toolchain/reciprocity/meta/invert-zde-sound.goal)
+derives opening for [two early returns](../toolchain/reciprocity/metatheory.md#early-returns-from-opening-an-archive-term)
+from the input rows, quotations and projected guards. Prove those
+input facts across the arena history and extend to cached and
+recursive opening.
+[ZdfSound](../toolchain/reciprocity/meta/invert-zdf-sound.goal)
+and [ZdfEarly](../toolchain/reciprocity/meta/invert-zdf-early.goal)
+prove equality for one returned result with [argument conversion](../toolchain/reciprocity/metatheory.md#checking-the-argument-up-to-conversion).
+Derive the earlier check, preservation and comparison of domains
+from one execution.
+[ZdgEarly](../toolchain/reciprocity/meta/invert-zdg-early.goal)
+proves [head cache reuse](../toolchain/reciprocity/metatheory.md#reusing-a-head-result-after-argument-conversion)
+on a closed input with a nonzero answer. For a later hit,
+[ZdgLater](../toolchain/reciprocity/meta/invert-zdg-keep.goal)
+needs a path of updates preserving declarative typing and equality.
+Derive those updates from nested calls and handle arena resets.
+[ZdhEarly](../toolchain/reciprocity/meta/invert-zdh-early.goal)
+constructs the earlier check, domain comparison and preservation
+from [cached reads and the intervening updates](../toolchain/reciprocity/metatheory.md#checking-a-cached-type-against-a-domain).
+Derive the observed rows from interning and cover misses.
+[ZdiStandalone](../toolchain/reciprocity/meta/invert-zdi-standalone.goal)
+and [ZdiJoint](../toolchain/reciprocity/meta/invert-zdi-joint.goal)
+derive expected type liveness for the [body check](../toolchain/reciprocity/metatheory.md#checking-the-body-of-an-archive-declaration)
+from the sort check and intervening updates. They reconstruct the
+cached comparison from the represented row. Derive the graph walk
+and the ordered body calls from the executable.
+[ZdjSound](../toolchain/reciprocity/meta/invert-zdj-sound.goal)
+proves [comparison lookup](../toolchain/reciprocity/metatheory.md#finding-the-comparison-row)
+for the cached case. It rules out stale and newly allocated rows and
+derives the live key and the typing of the subject. Prove that the
+bucket, arena history and chain traversal come from the executed
+lookup and cover the rest of the body checks.
+[ZdkSound](../toolchain/reciprocity/meta/invert-zdk-sound.goal)
+derives both histories from a [trace of arena and bucket updates](../toolchain/reciprocity/metatheory.md#publishing-a-bucket-and-its-collision-link).
+[ZdlSound](../toolchain/reciprocity/meta/invert-zdl-sound.goal)
+derives stamp separation from [initialization and the reset history](../toolchain/reciprocity/metatheory.md#bounding-stamps-across-archive-resets)
+under a word-range bound. [ZdmSound](../toolchain/reciprocity/meta/invert-zdm-sound.goal)
+uses one trace across resets and [all four memo columns](../toolchain/reciprocity/metatheory.md#preserving-links-across-four-memo-columns).
+Prove the reset bound for the actual loops. Derive the selected
+bucket, vector operations and traversal from the same execution
+as the cache invariant. Establish the meaning of cached values
+at offsets nine and ten.
+[ZdaChoose](../toolchain/reciprocity/meta/invert-zda-choose.goal)
+constructs the [default product path](../toolchain/reciprocity/metatheory.md#default-dispatch-in-the-archive-head-function)
+from projected guards and the represented write.
+[ZdaOnce](../toolchain/reciprocity/meta/invert-zda-once.goal)
+rules out an immediate second default miss on that heap.
+[ZdaSound](../toolchain/reciprocity/meta/invert-zda-sound.goal)
+proves equality for the projected product path under the representation,
+decoder, history, signature and foundational hypotheses.
+Derive the calls, decoder laws, head reduction, body opening, type
+and head writes, and heap views from actual execution. Extend the
+proof to record projection. Justifying the projected inputs to those
+theorems remains necessary for implementation soundness.
 
 Derive the prior history, projected call, nested effects and comparison
 tree together from the actual evaluator. Prove the typing of known
@@ -1144,7 +1235,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ```
 
-Normal and sanitizer replay each checked 5,295 theorems with 4,105
+Normal and sanitizer replay each checked 5,581 theorems with 4,391
 required conclusions. The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 lists the staged runs.
 The first six covered 474 controls through `NvStable`. The next six added
@@ -1357,20 +1448,56 @@ six. The comparison history added 238, 123 and 46. Its physical
 reads and writes added 152, 85 and 28. The backing heap added 71,
 44 and 27. The comparison tree added 202, 141 and 89. The ordered
 calls added 317, 163 and 79. The body checks and joint replay added
-209, 91 and 51. Each group ran on its dependency slice. The separate
-checker also rejected all 430 definition changes on the
+209, 91 and 51. The returned type slot added 132, 71 and 46.
+The archive inference guards and final heap update added 313,
+159 and 132. The ordered application calls added 121, 66 and 19.
+The archive head cache added 265, 158 and 80. The recursive head
+tree and product store added 238, 144 and 70. Default dispatch added
+62 proof edits and 48 conclusion edits. Earlier operand calls added
+97 proof edits, 58 conclusion edits and 18 definition edits.
+The evaluator's zero paths added 136, 90 and 31 respectively.
+The lambda branch added 222, 139 and 32. Early opening returns
+added 90, 58 and 26. Argument conversion added 158, 93 and eight.
+Reuse of the head result added 235, 132 and eleven. Cached type checks
+added 255, 137 and 38. Declaration body checks added 171, 82 and 59.
+Comparison lookup added 188, 105 and 44. Bucket publication added
+237, 141 and 35. Generation resets added 135, 73 and 35.
+The trace for four memo columns added 115, 62 and 37.
+Each group ran on its dependency slice. The separate checker also
+rejected all 1,151 definition changes on the
 corresponding full books. Eleven edits to
 the comparison source failed extraction. Ten other edits changed the
 projection and failed their contracts, including on the separate
 full-book replay. In the new `compare` and `call` modes, 16 and 17
 source changes respectively failed extraction. Another 19 and nine
 changed the emitted relations and failed the source contracts, also
-on the full books. The archive reader rejected a change
+on the full books. The inference reader rejected 27 unsupported
+source changes and emitted changed definitions for twenty others.
+All twenty failed the intended theorem on both the dependency
+slice and the complete book. The head cache reader refused 32
+edits and emitted changed relations for 23 more. Each changed
+relation failed its theorem on both inputs. The default dispatch reader
+refused 25 edits. Another 17 changed the projection, all rejected
+at `ZdaOpen` on the focused and complete inputs. The evaluator's
+`calls` mode rejected 47 edits and produced 24 changed projections.
+All 24 failed the intended theorem on both inputs. The lambda
+branch reader refused 63 changes. All 43 changed projections
+failed at `ZddRead` on both inputs. The early opening reader
+refused 49 edits and emitted 43 changed projections, each
+rejected at `ZdeRead` on both inputs. Each mode refused six
+changes to `tick`, including a write to the arena.
+The bucket reader refused 39 edits. Thirteen others changed the
+projection and failed at `ZdkSource` on the focused and complete inputs.
+The generation reader refused 36 edits. Five more changed the
+projection and failed at `ZdlSource` on both inputs. Replacing
+the collision link with zero failed at `RwArchiveStore` on all
+three builds of the complete book.
+The archive reader rejected a change
 of EQUIV from 16 to 15. The constructor readers
 rejected five new source edits and 27 generated C changes. Both
 ordinary and sanitizer kernel tests covered 12 zero-operand cases
 and accepted zero payloads in leaves.
-Counting each case once gives a staged total of 18,427.
+Counting each case once gives a staged total of 24,641.
 The independent checker exhausted its budget on the 2,844-theorem
 input. Enlarging its term table reduced collision scans while
 preserving the fuel, depth and node limits. Both rebuilt checkers

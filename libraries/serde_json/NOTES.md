@@ -2,9 +2,9 @@
 
 Status: library complete and checked; see "Status" at the end (kept current).
 
-Commands, from `libraries/serde_json` (`K` is the frozen compiler,
-`/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu`; give
-it a private `XDG_CACHE_HOME`):
+Run the checks in a disposable copy of `libraries/serde_json`.
+Set `K` to the absolute path of an installed Makoto Kamotsu and give it
+a private `XDG_CACHE_HOME`.
 
 - check: `$K --package . check`
 - native tests: `$K --package . test --native` then `grep -B1 differs` on the log
@@ -16,10 +16,37 @@ it a private `XDG_CACHE_HOME`):
   - `$P conformance/float/compare_float.py --kamotsu $K` (json_float)
   - `$P conformance/debug/compare_debug.py --kamotsu $K` (json_debug)
   - `$P conformance/message/compare_message.py --kamotsu $K` (json_message;
-    also checks every text verbatim in the Rust sources)
+    checks the ordered error texts against the pinned upstream data)
   - `$P conformance/serde/compare_serde.py --kamotsu $K` (rule S2 with
     json_serde: typed positions and texts, both wordings)
   - `$P conformance/oracle_selftest.py` (the oracle against serde_json's tests)
+
+## Checking the independent JSON data
+
+The comparisons run offline. The [error table](conformance/message/error-codes.json)
+preserves the 23 display strings and their declaration order from
+serde_json 1.0.151. The debug model reads the Unicode 17.0.0
+[compressed tables](conformance/debug/unicode_17_tables.json) and
+[uncompressed test ranges](conformance/debug/unicode_17_test_data.json)
+separately. Each reader verifies the SHA-256 before parsing. The two
+representations agree on all five properties for all 1,111,936 non-ASCII
+scalars. Table generation still uses the compressed lookups.
+
+To review the original sources, run the following in the repository’s
+`libraries/serde_json` directory. Supply a Makoto seed, the `src` directories
+of serde_json 1.0.151 and serde_core 1.0.229, and the `library` directory
+of the 1.99.1 standard library source distribution with its tests.
+
+```sh
+sh conformance/audit.sh "$SEED" "$SERDE_JSON_SRC" "$SERDE_CORE_SRC" "$LIBRARY"
+```
+
+The [Makoto reader](conformance/audit.mkt) checks all ten original files
+and all three extracts by SHA-256. It reads the supplied files as data.
+A missing or changed file fails the review. Before archiving, the original
+checks found all 48 message fragments and 28 debug fragments in these files.
+Review source changes and regenerate independent extracts before updating
+a pin. Do not derive expectations from the library under test.
 
 ## Renames and signature changes (2026-12-19; lands in one step)
 
@@ -254,7 +281,7 @@ early in the body has to win over a syntax error later in it. Walk it once:
    value (an unknown key without `deny_unknown_fields`: `ignore(data, v)?`).
    After `}`: a required field never seen is `missing_field` at
    `after_map(data, i)`, in declaration order (the first missing one);
-   `Option` fields and `#[serde(default)]` fields default instead. A struct
+   Optional fields and fields with declared defaults use those defaults. A struct
    given as an array (`[`) reads the fields in order; too few elements is
    `invalid_length(n, "struct Name with N elements")` at `after_seq`.
 3. Data errors raised inside an object or array (missing, unknown, duplicate
@@ -302,22 +329,22 @@ floats in errors with zmij (error.rs 465-479): `-9.223372036854776e+18`.
   `position` uses `self.index`, `peek_position` uses
   `cmp::min(self.slice.len(), self.index + 1)`.
 - error.rs 337-346 `fix_position`: only an error whose line is 0 gets the
-  position (`if self.err.line == 0 { f(self.err.code) } else { self }`).
+  position. An existing position is preserved.
 - de.rs 441-443 `fix_position` uses `self.error(code)`, the current index.
-- de.rs 509-528 `parse_number`: `let neg = (significand as i64).wrapping_neg();`
-  then "Convert into a float if we underflow, or on `-0`":
-  `if neg >= 0 { ParserNumber::F64(-(significand as f64)) }`.
+- de.rs 509-528 `parse_number` negates the signed interpretation of the
+  significand with wrapping arithmetic. A nonnegative result, including
+  negative zero, selects the negated floating-point value.
 - de.rs 319-343 `deserialize_number`: `-` or a digit goes to
-  `parse_integer(...).visit(visitor)`; anything else to `peek_invalid_type`;
-  then `fix_position`. Every integer and float target uses it, with or without
-  `arbitrary_precision`.
+  the integer parser and visitor. Other inputs take the `peek_invalid_type`
+  path. Both finish with `fix_position` for every integer and float target,
+  with or without `arbitrary_precision`.
 - de.rs 269-316 `peek_invalid_type` and 933-955 `parse_any_number`: only here
   does `arbitrary_precision` matter (`scan_integer`, then the text as u64 or
   i64, else `ParserNumber::String`, printed "number").
 - de.rs 1820-1866 `deserialize_struct`: `end_map`/`end_seq` runs even after the
-  visitor failed (`match (ret, self.end_map())`), then `fix_position`.
-- error.rs 465-479: `Unexpected::Float` is printed with
-  `zmij::Buffer::new().format(value)`; `Unit` as `null`.
+  visitor failed. Then `fix_position` supplies the position.
+- error.rs 465-479 formats unexpected floats with zmij and the unit value
+  as `null`.
 - error.rs 483-540 `make_error`/`parse_line_col`: a custom message ending in
   " at line N column M" is cut there and keeps N and M.
 
@@ -333,8 +360,9 @@ Two independent sources, each checked against the other:
    suite (the serde 1.0.228-1.0.230 crates in the registry ship none;
    serde_test 1.0.177 is the assertion library), so serde_core's visitor
    texts are instead found verbatim in serde_core-1.0.229 `de/mod.rs` and
-   serde_json's in error.rs and de.rs (`compare_message.py` checks 23
-   ErrorCode texts and 48 fragments on every run).
+   serde_json’s in error.rs and de.rs. The [source audit](#checking-the-independent-json-data)
+   fixes all three files by digest. The message test checks the spelling
+   and order of all 23 errors on every run.
 2. **A transcription.** `conformance/serde_oracle.py` is a Python
    transcription of read.rs, de.rs and error.rs (serde_json 1.0.151) and of
    the serde_core/serde_derive 1.0.229 visitors, written from the Rust
@@ -416,9 +444,8 @@ fork at `kasumi/vendor/serde_json-1.0.151` (`de.rs`, `number.rs`, `ser.rs`,
 `read.rs`), `niue-core/src/validation_fee_browser_receipt.rs::canonical_json`
 and `niue-core/src/audit/mod.rs::{canonicalize_value, canonical_json_string}`.
 
-Kasumi computes the canonical form of a document as
-`serde_json::from_slice::<Value>` followed by
-`serde_json::to_writer(CanonicalJsonValue(&value))`. The workspace enables
+Kasumi decodes a document as a serde_json value and serializes it with
+the canonical value writer. The workspace enables
 `arbitrary_precision` (and `raw_value`) on Kasumi's reviewed fork of
 serde_json 1.0.151. The Niue crates use the same fork through a `[patch]`
 entry. The rules below follow from that path.
@@ -458,7 +485,7 @@ entry. The rules below follow from that path.
    - An integer (no fraction, no exponent) that parses as `u64` (non-negative)
      or `i64` (negative) becomes `itoa` of that value. JSON forbids leading
      zeros, so the text is unchanged **except `-0`, which becomes `0`**
-     (`"-0".parse::<i64>() == Ok(0)`). Integers outside those ranges keep
+     when parsed as a signed integer. Integers outside those ranges keep
      their text (`18446744073709551616`, `-9223372036854775809`).
    - A number with a fraction or exponent keeps its text, except that the
      exponent marker is written as lowercase `e` and is always followed by a
@@ -760,7 +787,6 @@ then mutated byte-wise to produce invalid inputs).
 Commands (from `libraries/serde_json`):
 
 ```
-K=/Users/takemiyamakoto/soramitsudev/makoto/target/head-d5d61bd/kamotsu
 /opt/homebrew/bin/python3.12 -I conformance/compare.py --kamotsu $K --backend native
 /opt/homebrew/bin/python3.12 -I conformance/compare.py --kamotsu $K --backend interpreter
 /opt/homebrew/bin/python3.12 -I conformance/compare.py --kamotsu $K --backend native \
@@ -774,16 +800,16 @@ it batches and reports any record that alone exceeds the limit as skipped
 ### Typed corpus for rule S2 (`conformance/serde/`)
 
 `serde_typed` is a binary package whose decoders follow rule S2 with
-`json_serde` and `json_message` only, for fixed Rust types: every integer
-width, u128, i128, f64, bool, String, (), `Value`, `IgnoredAny`,
-`Box<RawValue>`, `Option<u64>`, `Vec<i32>`, `BTreeMap<String, u8>` and
+`json_serde` and `json_message` only. The driver covers every integer width,
+f64, Boolean, string, unit, general, ignored and raw JSON values, optional
+u64, lists of i32, string-to-u8 maps and four composite schemas.
 
-```
-struct Req { amount: u64, memo: String, tag: Option<bool> }
-#[serde(deny_unknown_fields)] struct Strict { id: u32, name: String }
-enum Op { Stop, Move(i64), Pair(u8, u8), Rect { w: u32, h: u32 } }
-struct Outer { items: Vec<Strict>, kind: Op, note: Option<String> }
-```
+| Schema | Fields or variants in declaration order |
+| --- | --- |
+| Req | `amount` u64, `memo` string, optional `tag` Boolean |
+| Strict | `id` u32 and `name` string. Reject unknown fields. |
+| Op | Stop, Move with i64, Pair with two u8 values, Rect with u32 fields `w` and `h` |
+| Outer | `items` list of Strict, `kind` Op, optional `note` string |
 
 It prints `ok <value>` or `err <serde_json Display>` per record
 (`src/main.mkt`; no recursion, since 0.2 refuses mutual recursion: the
@@ -881,8 +907,17 @@ canonical form).
 
 ## Status
 
-Results of the private copy (`target/work/serde_json`, 2026-12-19, frozen
-compiler, private `XDG_CACHE_HOME`); they are rerun in place after landing.
+On 2 January 2027 the self-hosted arm64 macOS Kamotsu (`918dda56…`)
+replayed all 4,871 obligations. All 256 examples agreed between the
+interpreter and the native build. The debug, message and typed drivers
+replayed 4,920, 5,018 and 5,082 obligations respectively. The offline
+comparisons reproduced the debug, message (both sample sizes), typed
+and oracle results below with Python 3.12. The source audit passed for both
+the vendor and registry copies. It rejected missing inputs, substituted
+symbolic links and all three changed data files.
+
+The following results describe the earlier private copy
+(`target/work/serde_json`, 19 December 2026, frozen compiler and private cache).
 
 - Eight modules: `json_scan`, `json_read`, `json_canon`, `json_write`,
   `json_float`, `json_debug`, `json_message`, `json_serde`. All checked with

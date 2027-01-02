@@ -1,0 +1,42 @@
+; The selected archive code is decoded by a binary term constructor.
+; This is an explicit condition on the decoder at the observation state.
+(def ZddForm (-> MsDecode MsState MsWord (-> KT KT KT) Prop)
+  (fn read MsDecode s MsState code MsWord make (-> KT KT KT)
+    (Pi x MsWord y MsWord z MsWord
+      (McSame (McView read s (ZcnAKey code x y z)) (make (read s x) (read s y))))))
+
+; The prefix preserves the earlier key. Unfold the handle in the later
+; state so the two children are decoded there as well.
+(thm ZddDecode
+  (Pi read MsDecode r MsState s MsState j MsWord code MsWord x MsWord y MsWord z MsWord
+      make (-> KT KT KT)
+    (-> (McPrefix r s) (McDecode read s) (ZddForm read s code make)
+        (RwHit r j (ZcnAKey code x y z))
+        (McSame (read s j) (make (read s x) (read s y)))))
+  (fn read MsDecode r MsState s MsState j MsWord code MsWord x MsWord y MsWord z MsWord
+      make (-> KT KT KT)
+      prefix (McPrefix r s) decode (McDecode read s) form (ZddForm read s code make)
+      hit (RwHit r j (ZcnAKey code x y z))
+    (let key (ZcnAKey code x y z)
+    (let same (McSame (read s j))
+    (let unfold (fn k McKey (same (McView read s k)))
+      (hit (same (make (read s x) (read s y)))
+        (fn live (McLive r j) fields (RwEqual (McRow r j) key)
+          (form x y z same
+            (fields unfold
+              (McKeyKeep r s prefix j live unfold
+                (McUnfold read s j decode (McKeep r s prefix j live))))))))))))
+(thm ZddFields
+  (Pi row RwMemory read MsDecode r MsState s MsState j MsWord code MsWord make (-> KT KT KT)
+    (-> (McPrefix r s) (McDecode read s) (ZddForm read s code make)
+        (RwView row (RwArchive ZcnAKey) r) (McLive r j) (McWordEq (row r j Rw0) code)
+        (McSame (read s j) (make (read s (row r j Rw1)) (read s (row r j Rw2))))))
+  (fn row RwMemory read MsDecode r MsState s MsState j MsWord code MsWord make (-> KT KT KT)
+      prefix (McPrefix r s) decode (McDecode read s) form (ZddForm read s code make)
+      view (RwView row (RwArchive ZcnAKey) r) live (McLive r j) tag (McWordEq (row r j Rw0) code)
+    (let x (row r j Rw1)
+    (let y (row r j Rw2)
+    (let z (row r j Rw3)
+    (let fields (fn k MsWord (RwEqual (McRow r j) (ZcnAKey k x y z)))
+      (ZddDecode read r s j code x y z make prefix decode form
+        (pair (McLive r j) (fields code) live (tag fields (view j live))))))))))

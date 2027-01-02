@@ -69,7 +69,7 @@ case "$mode" in
         mkdir "$tmp/meta-src"
         build_program meta "$tmp/meta-src" "$kernel/meta.mkt"
         cp "$kernel/prooflex.mkt" "$tmp/meta-src/"
-        for reader in reflect telescopes recursor evaluate jointread reductions rows \
+        for reader in reflect telescopes recursor evaluate jointread reductions rows generation \
             frameread lexread spellread parseread archiveread graphread \
             scoperead atomread noderead digitsread requestread pathread stateread declread jdeclread moderead \
             storeread limitread entryread appendread nameread seekread hostread; do

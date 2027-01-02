@@ -1,0 +1,50 @@
+; No arena action is needed to serve a cache hit.
+(thm ZcyIdle
+  (Pi D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag r MsState
+    (ZctSpan D g read word idx raw flag r r))
+  (fn D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag r MsState
+    (let m (ZcrMemory raw idx)
+    (fn I MsAct
+        idle (Pi a MsState (I a a))
+        join (Pi a MsState b MsState c MsState (-> (I a b) (I b c) (I a c)))
+        alloc (Pi a MsState b MsState (-> (ZcpAlloc word m flag read a b) (I a b)))
+        change (Pi u MsState v MsState
+          (-> (RwView m (RwArchive ZcnAKey) u)
+              (RwView m (RwArchive ZcnAKey) v)
+              (RwMemos m Rw6 Rw7 flag u)
+              (RwMemos m Rw6 Rw7 flag v)
+              (McExtend u v)
+              (Pi j MsWord (-> (McLive v j) (McWordEq (m v j Rw0) (word Pk16))
+                (And (McLive u j) (And (McWordEq (m u j Rw0) (word Pk16))
+                                       (McWordEq (m u j Rw6) (m v j Rw6))))))
+              (Pi a MsWord b MsWord (-> (McPointer McTypeAt v a b)
+                (Or (McPointer McTypeAt u a b) (MxComplete (MmBasis D) g read u McI a b))))
+              (Pi a MsWord b MsWord (-> (McPointer McHeadAt v a b)
+                (Or (McPointer McHeadAt u a b) (MxComplete (MmBasis D) g read u McW a b))))
+              (McDecode read v) (I u v)))
+        nested (Pi u MsState mid MsState p MsState v MsState j MsWord a MsWord b MsWord w MsWord
+          (-> (McWordEq (m u j Rw6) McZero)
+              (ZctStore word idx raw flag u mid j a b (word Pk3))
+              (McDecode read mid) (I mid p)
+              (ZctStore word idx raw flag p v j a b w)
+              (ZctClose word a b (ZcsFresh D g read p) w)
+              (McDecode read v) (I u v)))
+      (idle r)))))
+
+; Transport both the unchanged interval and the head call through
+; the return, keeping the entry handle and the exact stored answer.
+(thm ZcyReuse
+  (Pi D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag
+      r MsState t MsState j MsWord y MsWord
+    (-> (MmReach D g read r) (McPointer McHeadAt r j y) (MsReturn r t)
+        (And (ZctSpan D g read word idx raw flag r t)
+             (MmHead D g read j r y t))))
+  (fn D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag
+      r MsState t MsState j MsWord y MsWord
+      start (MmReach D g read r) ptr (McPointer McHeadAt r j y) still (MsReturn r t)
+    (let span (ZctSpan D g read word idx raw flag r)
+    (let head (MmHead D g read j r y)
+      (still (fn u MsState (And (span u) (head u)))
+        (pair (span r) (head r)
+          (ZcyIdle D g read word idx raw flag r)
+          (ZcyCached D g read r j y start ptr)))))))

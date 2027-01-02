@@ -29,6 +29,8 @@
 # answer for missing.json has the same refusal without the messages about the
 # package.
 set -eu
+# Match the recording host so the file and directory modes are reproducible.
+umask 022
 usage() { echo "usage: command_check.sh [--learn PROGRAM] KAMOTSU [NAME ...]" >&2; exit 2; }
 whole() { echo "$(CDPATH='' cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; }
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)

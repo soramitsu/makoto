@@ -361,9 +361,45 @@ fn prefix_report(audit: &[u8], names: &[u8], archive: bool) -> Option<bool> uses
     Some(true)
 }
 
+// The two blobs at ba7a73b93 are data, never build inputs. Use the
+// digest of each payload independently of Git's object naming scheme.
+fn former(family: &[u8], label: &[u8]) -> Option<bool> uses io, alloc {
+    let raw = std::binary_io::read_exact(22754)?;
+    let source = std::binary_io::read_exact(212430)?;
+    match read_byte() { Some(_) => { return None; }, None => {}, }
+    let plan_hash = hex(&raw);
+    let source_hash = hex(&source);
+    if !equal(&plan_hash,b"b847a7b70abacf96519d0cb869ca4216b0a9b76195bf65546f903413dd3c6051")
+        || !equal(&source_hash,b"ddd64fd2fb1b13bedc8d708eb35517e2aca6e2bd09b3ead985bb7c253a17ae67") {
+        return None;
+    }
+    let plans = compact(&raw)?;
+    let cfg = token(&plans, field(&plans, 0, &family))?;
+    if !layout(&cfg, &family, &raw)? { return None; }
+    let edit = fields(&cfg, 0, b"runs", &label);
+    let before = string(&cfg, item(&cfg, edit, 0))?;
+    let after = string(&cfg, item(&cfg, edit, 1))?;
+    if equal(&before, &after) || !std::source_text::unique(&source, &before) { return None; }
+    let start = std::source_text::find_marker(&source, &before, 0);
+    if start >= source.len() || before.len() > source.len()-start { return None; }
+    // Hash the three spans in order without constructing the edited text.
+    let mut state = std::sha256::stream();
+    let prefix = std::sha256::update(&mut state, &source[0..start]);
+    let replacement = std::sha256::update(&mut state, &after);
+    let suffix = std::sha256::update(&mut state, &source[start+before.len()..source.len()]);
+    if !prefix || !replacement || !suffix { return None; }
+    let digest = std::sha256::finalize(&state)?;
+    print_bytes(&digest);
+    Some(true)
+}
+
 fn run() -> Option<bool> uses io, alloc, env, fs {
     let mode = argument(1)?;
     let family = argument(2)?;
+    if equal(&mode, b"former") {
+        let label = argument(3)?;
+        return former(&family, &label);
+    }
     let raw = input(3)?;
     if equal(&mode, b"prefix") { return prefix_source(&family, &raw); }
     if equal(&mode, b"report") || equal(&mode, b"archive") {

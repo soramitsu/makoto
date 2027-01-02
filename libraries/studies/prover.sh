@@ -18,8 +18,7 @@ copy_packages() {
 isolated() {
     mkdir -p "$tmp/home"
     env -u LEAN_PATH -u LEAN_SRC_PATH -u LEAN_SYSROOT -u ELAN_TOOLCHAIN HOME="$tmp/home" \
-        ELAN_HOME="$tmp/absent-elan" PATH=/usr/bin:/bin:/usr/sbin:/sbin KAMOTSU_EVIDENCE_CACHE=off \
-        RUST_MIN_STACK=16777216 "$@"
+        ELAN_HOME="$tmp/absent-elan" PATH=/usr/bin:/bin:/usr/sbin:/sbin KAMOTSU_EVIDENCE_CACHE=off "$@"
 }
 for command in lean elan; do
     if (PATH=/usr/bin:/bin:/usr/sbin:/sbin command -v "$command") > /dev/null 2>&1; then

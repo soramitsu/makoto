@@ -1,26 +1,23 @@
-// Translate the successful numeric paths of terms.mkt::evaluate to HOL.
-// Slot tests are specialized by unrolling k=0..6. For soundness a
-// successful path may come from any matching slot, even if an earlier
-// slot would also match. The power loop itself is never unrolled.
+// Translate terms.mkt::evaluate to HOL. The default numeric projection
+// allows any matching slot. The calls projection preserves first-match
+// order and follows the state through both possible head calls, including
+// returns of zero. The power loop itself is never unrolled.
 // Check the entire body before emitting anything, including all of the failure exits.
 mod prooflex;
 use prooflex::Scan;
 use prooflex::matches;
+use prooflex::same;
 use prooflex::skip;
 use prooflex::token;
 
-fn locate(s: &[u8]) -> Option<usize> {
+fn locate(s: &[u8], header: &[u8]) -> Option<usize> {
     let mut p = Scan { at: 0 };
     let mut depth = 0usize;
     let mut found = 0usize;
-    let mut limit = false;
     while p.at < s.len() {
         skip(&s,&mut p);
         if p.at == s.len() { break; }
-        if depth == 0 && matches(&s,&mut p,b"const MAX_NUM") {
-            if limit || !matches(&s,&mut p,b":usize=999999999999999999;") { return None; }
-            limit = true;
-        } else if depth == 0 && matches(&s,&mut p,b"fn evaluate") {
+        if depth == 0 && matches(&s,&mut p,&header) {
             if found != 0 { return None; }
             found = p.at;
         } else {
@@ -32,8 +29,44 @@ fn locate(s: &[u8]) -> Option<usize> {
             }
         }
     }
-    if depth != 0 || found == 0 || !limit { return None; }
+    if depth != 0 || found == 0 { return None; }
     Some(found)
+}
+
+// prooflex splits punctuation into bytes. In the accepted grammar the
+// following pairs are operators, even when comments obscure a split.
+fn operators(s: &[u8]) -> bool {
+    let mut p = Scan { at: 0 };
+    while p.at < s.len() {
+        let end = p.at;
+        skip(&s,&mut p);
+        if p.at == s.len() { break; }
+        if end != 0 && end < p.at {
+            let a = s[end-1];
+            let b = s[p.at];
+            // ==  !=  +=  -=  *=
+            if b == 61 && (a == 61 || a == 33 || a == 43 || a == 45 || a == 42) { return false; }
+            // &&  ||  ..  ->
+            if (a == b && (a == 38 || a == 124 || a == 46)) || (a == 45 && b == 62) { return false; }
+        }
+        if token(&s,&mut p) == None { return false; }
+    }
+    true
+}
+fn definition(s: &[u8], header: &[u8], body: &[u8]) -> Option<()> {
+    let start = locate(&s,&header)?;
+    let mut p = Scan { at: start };
+    if !matches(&s,&mut p,&body) || !operators(&s[start..p.at]) { return None; }
+    Some(())
+}
+fn accessors(s: &[u8]) -> Option<()> {
+    definition(&s,b"const CST",b":usize=3;")?;
+    definition(&s,b"const APP",b":usize=6;")?;
+    definition(&s,b"const NUM",b":usize=9;")?;
+    definition(&s,b"fn node",b"(w:&Work,i:usize)->Term{Term{tag:w.data[i],x:w.data[i+1],y:w.data[i+2],z:w.data[i+3]}}")?;
+    definition(&s,b"fn kind",b"(w:&Work,i:usize)->usize{w.data[i]}")?;
+    definition(&s,b"fn first",b"(w:&Work,i:usize)->usize{w.data[i+1]}")?;
+    definition(&s,b"fn second",b"(w:&Work,i:usize)->usize{w.data[i+2]}")
 }
 
 const M: usize = 0;
@@ -112,8 +145,10 @@ fn payload(s: &[u8], p: &mut Scan) -> Option<bool> {
     if !matches(&s,&mut p,b");") { return None; }
     Some(a)
 }
-fn parse(s: &[u8]) -> Option<()> uses io {
-    let start = locate(&s)?;
+fn parse(s: &[u8], calls: bool) -> Option<()> uses io {
+    definition(&s,b"const MAX_NUM",b":usize=999999999999999999;")?;
+    if calls { accessors(&s)?; }
+    let start = locate(&s,b"fn evaluate")?;
     let mut p = Scan { at: start };
     if !matches(&s,&mut p,b"(g:&Graph,l:&mut Levels,w:&mut Work,t:usize,depth:usize)->Option<usize> uses alloc {")
         || !matches(&s,&mut p,b"let f=first(&w,t);let y=second(&w,t);")
@@ -184,7 +219,10 @@ fn parse(s: &[u8]) -> Option<()> uses io {
         sum: sum, test: test, product: product, limit: limit, start: init, count: count,
         check: check, step: Expr { x: R, op: action, y: factor }, large: large,
         small: small, diff: diff, yes: yes, no: no };
-    emit(&c);
+    if calls {
+        if !operators(&s[start..p.at]) { return None; }
+        emit_calls(&c);
+    } else { emit(&c); }
     Some(())
 }
 
@@ -208,14 +246,19 @@ fn write_expr(e: &Expr) uses io {
     write_arg(e.y);
     print_str(")");
 }
-fn write_guard(g: &Test) uses io {
-    print_str("(Not (And (Not (VEq ");
+fn write_stop(g: &Test) uses io {
+    print_str("(And (Not (VEq ");
     write_arg(g.nz);
     print_str(" VEmpty)) (mem (div ");
     write_arg(g.divisor);
     print_str(") ");
     write_arg(g.lhs);
-    print_str(")))");
+    print_str("))");
+}
+fn write_guard(g: &Test) uses io {
+    print_str("(Not ");
+    write_stop(&g);
+    print_str(")");
 }
 fn number(k: usize) uses io {
     for i in 0usize..k { print_str("(VNext "); }
@@ -301,7 +344,117 @@ fn emit(c: &Code) uses io {
     if c.n { print_str("a "); } else { print_str("b "); }
     print_str("out) G)) G))))\n");
 }
-fn main() -> u8 uses io, alloc {
+// The bounded dispatch uses BiI indices. K is the parsed loop variable.
+fn call_slot(k: usize) uses io {
+    if k == K { print_str("k"); }
+    else if k == 0 { print_str("BiZ"); }
+    else if k == 1 { print_str("Pk1"); }
+    else if k == 2 { print_str("Pk2"); }
+    else if k == 3 { print_str("Pk3"); }
+    else if k == 4 { print_str("Pk4"); }
+    else if k == 5 { print_str("Pk5"); }
+    else if k == 6 { print_str("Pk6"); }
+    else { print_str("Pk7"); }
+}
+fn scan_calls(c: &Code) uses io {
+    print_str("(type ZdcPred (-> BiI Prop))\n");
+    print_str("(def ZdcTest (-> Prop Prop Prop Prop)\n");
+    print_str("  (fn guard Prop yes Prop no Prop (Or (And guard yes) (And (Not guard) no))))\n");
+    print_str("(def ZdcScan (-> ZdcPred ZdcPred Prop Prop)\n");
+    print_str("  (fn E ZdcPred H ZdcPred end Prop\n");
+    for k in 0usize..6 {
+        print_str("    (ZdcTest (E "); call_slot(k);
+        print_str(") (H "); call_slot(k); print_str(")");
+        if k != 5 { print_str("\n"); }
+    }
+    print_str(" end))))))))\n");
+    print_str("(type ZdcValue (-> MsWord V))\n");
+    print_str("(type ZdcIntern (-> MsState MsWord MsState Prop))\n");
+    print_str("(def ZdcReturn (-> MsWord MsAct)\n");
+    print_str("  (fn z MsWord r MsState p MsState (And (McWordEq z McZero) (MsReturn r p))))\n");
+    print_str("(def ZdcEnable (-> RwAddr ZdcPred MsWord ZdcPred)\n");
+    print_str("  (fn ops RwAddr fast ZdcPred id MsWord k BiI (And (McWordEq id (ops ");
+    call_slot(c.op); print_str(")) ");
+    if c.negate { print_str("(Not "); }
+    print_str("(fast "); call_slot(c.flag); print_str(")");
+    if c.negate { print_str(")"); }
+    print_str(")))\n");
+}
+// A power failure occurs at the cap or at a checked prefix strictly
+// before the loop end. EvStep comes from the same source in numeric mode.
+fn stops(c: &Code) uses io {
+    print_str("(def ZdcPower (-> ANFn V V Prop)\n");
+    print_str("  (fn div ANFn m V n V\n");
+    print_str("    (Or (mem EvCap "); write_arg(c.limit); print_str(")\n");
+    print_str("      (And (Not (mem EvCap "); write_arg(c.limit); print_str("))\n");
+    print_str("        (Pi Q Prop (-> (Pi i V r V\n");
+    print_str("          (-> (mem i "); write_arg(c.count); print_str(")\n");
+    print_str("              (Pi P VNRel (-> (P VEmpty "); write_arg(c.start);
+    print_str(") (EvStep div m n P) (P i r)))\n");
+    print_str("              "); write_stop(&c.check); print_str(" Q)) Q))))))\n");
+    print_str("(def ZdcStop (-> V ANFn BiI V V Prop)\n");
+    print_str("  (fn K V div ANFn k BiI m V n V\n");
+    print_str("    (ZdcTest (BiEq k "); call_slot(c.add);
+    print_str(") (mem (ANSub K "); write_arg(c.minus); print_str(") "); write_arg(c.bound);
+    print_str(")\n      (ZdcTest (BiEq k "); call_slot(c.mul); print_str(") ");
+    write_stop(&c.test);
+    print_str("\n        (ZdcTest (BiEq k "); call_slot(c.pow);
+    print_str(") (ZdcPower div m n) False)))))\n");
+}
+fn call_payload(first: bool) uses io {
+    if first { print_str("(val (row v a Rw1))"); }
+    else { print_str("(val (row v b Rw1))"); }
+}
+fn arguments(c: &Code) uses io {
+    print_str("(def ZdcArgs (-> ZczRel RwAddr RwMemory ZdcValue V ANFn ZdcIntern BiI MsWord MsWord MsState MsWord MsState Prop)\n");
+    print_str("  (fn R ZczRel word RwAddr row RwMemory val ZdcValue K V div ANFn ins ZdcIntern\n");
+    print_str("      k BiI x MsWord y MsWord r MsState z MsWord p MsState\n");
+    print_str("    (Pi Q Prop (-> (Pi u MsState a MsWord\n");
+    print_str("      (-> (R r u ");
+    if c.a { print_str("x"); } else { print_str("y"); }
+    print_str(" a)\n");
+    print_str("          (ZdcTest (McWordEq (row u a Rw0) (word Pk9))\n");
+    print_str("            (Pi P Prop (-> (Pi v MsState b MsWord\n");
+    print_str("              (-> (R u v ");
+    if c.b { print_str("x"); } else { print_str("y"); }
+    print_str(" b)\n");
+    print_str("                  (ZdcTest (McWordEq (row v b Rw0) (word Pk9))\n");
+    print_str("                    (ZdcTest (ZdcStop K div k ");
+    call_payload(c.m); print_str(" "); call_payload(c.n); print_str(")\n");
+    print_str("                      (ZdcReturn z v p) (ins v z p))\n");
+    print_str("                    (ZdcReturn z v p)) P)) P))\n");
+    print_str("            (ZdcReturn z u p)) Q)) Q))))\n");
+}
+// Every successful intern is left to ins. Only computations that
+// control calls or returns of zero are needed by this projection.
+fn emit_calls(c: &Code) uses io {
+    scan_calls(&c);
+    stops(&c);
+    arguments(&c);
+    print_str("(def ZdcEval (-> ZczRel RwAddr RwMemory ZdcValue V ANFn ZdcIntern MsWord RwAddr ZdcPred MsWord MsState MsWord MsState Prop)\n");
+    print_str("  (fn R ZczRel word RwAddr row RwMemory val ZdcValue K V div ANFn ins ZdcIntern\n");
+    print_str("      succ MsWord ops RwAddr fast ZdcPred j MsWord r MsState z MsWord p MsState\n");
+    print_str("    (let f (row r j Rw1) (let y (row r j Rw2)\n");
+    print_str("    (let c (row r f Rw1)\n");
+    print_str("    (let done (ZdcReturn z r p)\n");
+    print_str("      (ZdcTest\n");
+    print_str("        (And (McWordEq (row r f Rw0) (word Pk3))\n");
+    print_str("          (And (McWordEq (row r f Rw1) succ)\n");
+    print_str("            (And (McWordEq (row r y Rw0) (word Pk9)) (mem (val (row r y Rw1)) K))))\n");
+    print_str("        (ins r z p)\n");
+    print_str("        (ZdcTest (McWordEq (row r f Rw0) (word Pk6))\n");
+    print_str("          (ZdcTest (McWordEq (row r c Rw0) (word Pk3))\n");
+    print_str("            (ZdcScan (ZdcEnable ops fast (row r c Rw1))\n");
+    print_str("              (fn k BiI (ZdcArgs R word row val K div ins k (row r f Rw2) y r z p))\n");
+    print_str("              done) done)\n");
+    print_str("          done))))))))\n");
+}
+
+fn main() -> u8 uses io, alloc, env {
+    let mut name = [0u8;8];
+    let n = os_arg(1,&mut name);
+    let calls = n == 5 && same(&name[0..5],b"calls");
+    if (n != -2 && !calls) || os_arg(2,&mut name) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -312,8 +465,36 @@ fn main() -> u8 uses io, alloc {
             },
         }
     }
-    if parse(&s) == None { return 1; }
+    if parse(&s,calls) == None { return 1; }
     0
+}
+
+#[test]
+fn joined_operators() {
+    assert operators(b"-> 0usize..6 == != && || *= += -=");
+    assert operators(b"if m // x ! =\n != 0 && n > MAX_NUM / m { r *= m; }");
+    assert !operators(b"if m ! = 0");
+    assert !operators(b"if k = = 0");
+    assert !operators(b"for k in 0usize. .6");
+    assert !operators(b"0usize.// comment\n.6");
+    assert !operators(b"a & & b");
+    assert !operators(b"a | | b");
+    assert !operators(b"r * = m");
+    assert !operators(b"r + = m");
+    assert !operators(b"r - = m");
+    assert !operators(b") - > Option<usize>");
+}
+
+#[test]
+fn top_level_definitions() {
+    let body = b"(w:&Work,i:usize)->usize{w.data[i+1]}";
+    let s = b"// fn first\nfn first(w: &Work, i: usize) -> usize { w.data[i+1] }";
+    assert definition(&s,b"fn first",&body) == Some(());
+    assert definition(b"fn first(w:&Work,i:usize)->usize{w.data[i+2]}",b"fn first",&body) == None;
+    assert definition(b"fn first(w:&Work,i:usize)- >usize{w.data[i+1]}",b"fn first",&body) == None;
+    assert definition(b"const NUM:usize=9; const NUM:usize=9;",b"const NUM",b":usize=9;") == None;
+    assert definition(b"fn f(){const NUM:usize=9;}",b"const NUM",b":usize=9;") == None;
+    assert definition(b"const NUM:usize=9;",b"const NUM",b":usize=9;") == Some(());
 }
 
 #[test]

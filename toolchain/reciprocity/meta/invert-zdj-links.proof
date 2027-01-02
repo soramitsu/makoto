@@ -1,0 +1,44 @@
+; The archive follows slot 8 for the next row in a bucket. A new row
+; points into the old arena or ends the chain. Updates need preserve
+; only liveness and this slot on live, nonzero handles.
+(def ZdjHistory (-> RwMemory MsState MsState Prop)
+  (fn m RwMemory o MsState s MsState
+    (Pi P McInv
+      (-> (P o)
+          (Pi a MsState b MsState j MsWord row RwRow
+            (-> (P a) (RwGrew a b j) (RwWrite m a b j row)
+                (RwPointer a (row Rw8)) (P b)))
+          (Pi a MsState b MsState
+            (-> (P a)
+                (Pi i MsWord (-> (McLive a i) (McLive b i)))
+                (Pi i MsWord (-> (McLive b i) (McLive a i)))
+                (Pi i MsWord (-> (McLive a i) (Not (McWordEq i McZero))
+                    (McWordEq (m a i Rw8) (m b i Rw8))))
+                (P b)))
+          (P s)))))
+
+(thm ZdjLinks
+  (Pi m RwMemory read MsDecode o MsState s MsState
+    (-> (McInit read o) (ZdjHistory m o s) (RwLinks m Rw8 s)))
+  (fn m RwMemory read MsDecode o MsState s MsState
+      init (McInit read o) history (ZdjHistory m o s)
+    (history (RwLinks m Rw8)
+      (init (RwLinks m Rw8 o)
+        (fn decode (McDecode read o)
+            only (Pi i MsWord (-> (McLive o i) (McWordEq McZero i)))
+            none (McAll o (fn k McTag x MsWord y MsWord False))
+          (RwInitialLinks m Rw8 o only)))
+      (fn a MsState b MsState j MsWord row RwRow
+          links (RwLinks m Rw8 a) fresh (RwGrew a b j) write (RwWrite m a b j row)
+          ptr (RwPointer a (row Rw8))
+        (RwLinkStep m Rw8 a b j row fresh write links ptr))
+      (fn a MsState b MsState links (RwLinks m Rw8 a)
+          forward (Pi i MsWord (-> (McLive a i) (McLive b i)))
+          back (Pi i MsWord (-> (McLive b i) (McLive a i)))
+          same (Pi i MsWord (-> (McLive a i) (Not (McWordEq i McZero))
+                  (McWordEq (m a i Rw8) (m b i Rw8))))
+          i MsWord live (McLive b i) nz (Not (McWordEq i McZero))
+        (let old (back i live)
+          (same i old nz (RwPointer b)
+            (fn nonzero (Not (McWordEq (m a i Rw8) McZero))
+              (forward (m a i Rw8) (links i old nz nonzero)))))))))
