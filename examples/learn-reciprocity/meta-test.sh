@@ -495,6 +495,8 @@ frame derivations claims > valid
 # The explicit book mode exports the checked input before the
 # refusal suite reuses the scratch files. Normal tests continue.
 if [ "${3:-}" = --book ]; then exit 0; fi
+shard=${3:-0}
+case "$shard" in 0|1|2|3|4) ;; *) echo "Invalid metatheory test part" >&2; exit 2 ;; esac
 count=0
 refuse() {
     rc=0
@@ -506,6 +508,7 @@ refuse() {
     fi
     count=$((count+1))
 }
+if [ "$shard" -le 1 ]; then
 # Logical controls exercise capture under nested binders, generalization
 # under assumptions, polymorphic predicates, and proof/term separation.
 cat > base <<'PROOF'
@@ -633,9 +636,20 @@ sed 's/(f a b d e g i j k z)/(f a b d e g i j z z)/' base > altered
 frame altered goal > invalid
 refuse beta-capture
 grep -qx groupResult log
+fi
+
+# Only these independent edits to the checked book are distributed. Choose
+# each edit before preparing the input so its refusal and diagnostic stay
+# together. Zero runs the complete suite in the original order.
+mutation=0
+selected() {
+    mutation=$((mutation+1))
+    [ "$shard" = 0 ] || [ "$(((mutation-1)%4+1))" = "$shard" ]
+}
 # Keep the derivations and the independent claims. Change one rule in
 # the mathematics, checking that the proof really depends on its meaning.
 mutate() {
+    selected || return 0
     sed "$2" derivations > altered
     if cmp -s altered derivations; then echo "Ineffective mutation $1" >&2; exit 1; fi
     frame altered claims > invalid
@@ -1220,6 +1234,7 @@ mutate observed-source '/^(thm DzObserved$/,/^  (fn th /s/(DzAgree d e S S)/(DzA
 mutate observed-replay '/^(thm DzObserved$/,/^  (fn th /s/(IcClaim h e T U U t v)/(IcClaim h e T U U v t)/' DzObserved
 # Keep the terms intact and change a required semantic conclusion.
 change_conclusion() {
+    selected || return 0
     sed "$2" claims > altered-goal
     if cmp -s altered-goal claims; then echo "Ineffective mutation $1" >&2; exit 1; fi
     frame derivations altered-goal > invalid
@@ -8141,6 +8156,13 @@ mutate readerops-model-read-number '/^(def ZbdRead /,/^(/s/PvLiteral node word/P
 mutate readerops-model-read-bound '/^(def ZbdRead /,/^(/s/PzBound node word/PzBound node (fn i BiI (word (BiS i)))/' ZbdReadLeaf
 mutate sort-model-site-exit '/^(def ZawSite /,/^(/s/ZanAtoms view tree word idx addr p atoms levels B/ZanAtoms view tree word idx addr p atoms levels A/' ZawRecursive
 mutate append-false-check '/^(thm JaDeclStep$/,/^(thm JaAskStep$/s/(MjCount count False)/(MjCount count MdTrue)/' JaDeclStep
+# Part one also runs the remaining controls, including all later calls
+# to mutate interleaved with the translation checks.
+if [ "$shard" -gt 1 ]; then
+    echo "Metatheory replay rejected $count invalid inputs in part $shard"
+    exit 0
+fi
+shard=0
 # Re-translate changed source. Skip the review copy comparison here so
 # the HOL proof itself must reject these well-formed translated programs.
 replace_fragment() {

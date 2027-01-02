@@ -18,6 +18,13 @@ Otherwise it verifies the pinned snapshot digest and builds the seed in
 a temporary directory. Set `MAKOTO_SEED` to use another self-hosted compiler
 or `SANITIZE=1` to run the tests and study with AddressSanitizer and UBSan.
 
+On macOS CI, four jobs run `sh examples/learn-reciprocity/check.sh test-part N`
+with `N` from 1 through 4. Each job first replays the complete valid book.
+The jobs take turns checking independent edits to derivations and required
+conclusions in source order. Part 1 also runs the other controls and the
+remaining proof and learner tests. All four parts are required. The default
+command above runs every case in sequence.
+
 ## Check both laws for every prime
 
 Run the full [Makoto dependent checker](../../toolchain/reciprocity/native.md)
