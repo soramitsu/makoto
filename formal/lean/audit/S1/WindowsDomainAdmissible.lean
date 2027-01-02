@@ -1,7 +1,7 @@
 import WindowsDomainProduct
 
 /-! Relate the generated product to the exact argument premise for
-    ordinary Windows calls. Reject missing locals and preconditions.
+    ordinary Windows calls before evaluating any entry clauses.
     No user-supplied samples determine the domain. -/
 namespace Makoto.S1.Cooperative.Network.Typed.Fork.Domain
 open Schema Raw.Full
@@ -54,25 +54,31 @@ theorem tupleCovered (ok : size limit ds = some total) (len : xs.length = ds.len
 
 def slots (f : Func) := f.locals.take f.params.length
 
-def enumerate (f : Func) (limit : Nat) : Option (List Tuple) := do
-  guard (f.params.length ≤ f.locals.length ∧ f.requires = [])
+def candidates (f : Func) (limit : Nat) : Option (List Tuple) := do
+  guard (f.params.length ≤ f.locals.length)
   let _ ← size limit (slots f)
   return tuples (slots f)
 
+/-- A caller without a program for interpreting clauses can only use
+    the full domain if there are no preconditions. -/
+def enumerate (f : Func) (limit : Nat) : Option (List Tuple) := do
+  guard (f.requires = [])
+  candidates f limit
+
 variable {f : Func} {domain : List Tuple}
 
-theorem enumeratedSize (ok : enumerate f limit = some domain) :
-    f.params.length ≤ f.locals.length ∧ f.requires = [] ∧
+theorem candidatesSize (ok : candidates f limit = some domain) :
+    f.params.length ≤ f.locals.length ∧
     ∃ n, size limit (slots f) = some n ∧ domain = tuples (slots f) := by
-  simp only [enumerate,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
+  simp only [candidates,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded,
     Option.pure_def,Option.some.injEq] at ok
-  obtain ⟨_,⟨le,empty⟩,n,fit,rfl⟩ := ok
-  exact ⟨le,empty,n,fit,rfl⟩
+  obtain ⟨_,le,n,fit,rfl⟩ := ok
+  exact ⟨le,n,fit,rfl⟩
 
-theorem enumerated (p : Schema.Program) (ok : enumerate f limit = some domain) :
+theorem candidatesExact (p : Schema.Program) (ok : candidates f limit = some domain) :
     domain ≠ [] ∧ domain.length ≤ limit ∧
       (∀ xs, xs ∈ domain ↔ Static.Admissible p f xs ∧ Goal.Within p f xs) := by
-  obtain ⟨enough,_,total,bound,rfl⟩ := enumeratedSize ok
+  obtain ⟨enough,total,bound,rfl⟩ := candidatesSize ok
   have len : (slots f).length = f.params.length := by
     simp only [slots,List.length_take,Nat.min_eq_left enough]
   obtain ⟨count,pos,le⟩ := measured bound
@@ -99,12 +105,33 @@ theorem enumerated (p : Schema.Program) (ok : enumerate f limit = some domain) :
     rw [slots,List.getElem?_take_of_lt near] at s
     exact admit.typed i v d h s
 
+theorem enumerable (ok : enumerate f limit = some domain) :
+    f.requires = [] ∧ candidates f limit = some domain := by
+  simp only [enumerate,Option.bind_eq_bind,Option.bind_eq_some_iff,Calls.guarded] at ok
+  obtain ⟨_,empty,hit⟩ := ok
+  exact ⟨empty,hit⟩
+
+theorem enumeratedSize (ok : enumerate f limit = some domain) :
+    f.params.length ≤ f.locals.length ∧ f.requires = [] ∧
+    ∃ n, size limit (slots f) = some n ∧ domain = tuples (slots f) := by
+  obtain ⟨empty,hit⟩ := enumerable ok
+  have found := candidatesSize hit
+  exact ⟨found.1,empty,found.2⟩
+
+theorem enumerated (p : Schema.Program) (ok : enumerate f limit = some domain) :
+    domain ≠ [] ∧ domain.length ≤ limit ∧
+      (∀ xs, xs ∈ domain ↔ Static.Admissible p f xs ∧ Goal.Within p f xs) :=
+  candidatesExact p (enumerable ok).2
+
 theorem enumeratedDistinct (ok : enumerate f limit = some domain) : domain.Nodup := by
   obtain ⟨_,_,_,_,rfl⟩ := enumeratedSize ok
   exact uniqueTuples _
 
 #print axioms tupleFacts
 #print axioms tupleCovered
+#print axioms candidatesSize
+#print axioms candidatesExact
+#print axioms enumerable
 #print axioms enumeratedSize
 #print axioms enumerated
 #print axioms enumeratedDistinct

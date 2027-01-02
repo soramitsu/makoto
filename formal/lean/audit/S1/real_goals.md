@@ -6457,13 +6457,17 @@ This leaves arbitrary task entries and general call coverage open.
 ### Complete scalar calls to a yielding task
 
 [Domain.prepare](WindowsDomainPlan.lean) decodes the program and checks
-the ordinary companion once. It requires empty entry preconditions.
+the ordinary companion once.
 [The product](WindowsDomainProduct.lean) checks each scalar cardinality
 and the overall limit before constructing the tuples. The list contains
 [exactly the admissible inputs](WindowsDomainAdmissible.lean), once
 each. Signed integers use machine word order. The empty product has
-one tuple. Each row agrees with translation from the original bytes,
-including when translation fails.
+one tuple. [Domain.selected](WindowsDomainSelect.lean) preserves the
+order and keeps exactly the calls satisfying the original `Requires`.
+It checks every clause at the initial view, even when an earlier one
+is false. Undefined scalar expressions and an empty selection fail.
+Each row agrees with translation from the original bytes, including
+when translation fails.
 
 [Domain.equivalent](WindowsDomainContract.lean) assumes a successful
 plan and no declaration recognized as a byte reader. It relates all
@@ -6482,6 +6486,51 @@ and its two verified return lists for each argument tuple.
 replay with the stream check. The transcript here is a list of Lean
 values. Serialized package evidence and other task shapes still need
 separate justification.
+
+### A finite table for all byte streams
+
+[Prefix.equivalent](WindowsPrefixCertificate.lean) replaces the
+no-reader check with successful generation of a complete table.
+[The alphabet](WindowsPrefixWords.lean) has 257 symbols. EOF uses
+one position and may be followed by another byte. The two caps
+limit the full scalar product and the number of words separately.
+At width `n`, each selected tuple is checked `257^n` times.
+
+[The drive proof](WindowsPrefixDrive.lean) counts completed reads
+from the actual instructions and recorded advice, including calls
+and returns. [The join](WindowsPrefixFork.lean) passes the worker's
+remaining stream to the parent. [The bound](WindowsPrefixReturn.lean)
+takes the larger of their combined count and the refusal count.
+A read beyond the width rejects the row even if the extra input
+would have been ignored.
+
+[Prefix.coverage](WindowsPrefixCoverage.lean) gives a unique prefix
+whose entire argument transcript replays on an arbitrary stream.
+[Prefix.atCall](WindowsPrefixCertificate.lean) identifies the unique
+argument row and verifies both original lists. Unread input and
+histories may vary. The result covers completed reads at fixed
+budgets for the immediate yielding fork. Blocking and arbitrary
+interleavings still need separate semantics.
+
+### Deriving the input width from the execution budgets
+
+[Prefix.decoded](WindowsPrefixUniversal.lean) identifies the program
+from the original bytes and checks its ordinary companion and task
+registry. The proposition `Questions` quantifies over the original
+argument and precondition premises. Neither `Questions` nor its
+correctness conclusion inspects the list of sample inputs. For every
+such call, translation must generate a report with valid obligations
+on all words of the specified width.
+
+[Each drive](WindowsPrefixFuel.lean) reads at most once per unit of
+fuel. [The combined bound](WindowsPrefixBound.lean) therefore uses
+`max (workerFuel + afterFuel) deniedFuel`. This explains why an
+arbitrary suffix cannot change the result. [The construction](WindowsPrefixConstruction.lean)
+relates these universal goals to the existence of a verified finite
+table when argument enumeration succeeds. A shorter table must pass
+the read-count check on each path. These results still require the
+specific fork, switch, yield, join and refusal structure, the supported
+postcondition generator and sufficient execution budgets.
 
 ### Schedules for ordinary Windows launches
 

@@ -154,7 +154,8 @@ sed 's/15 bad/14 bad/' scheduled >bad
 reject probe task-levels WindowsScheduleProbe bad
 printf '%s\n' 'Checked 256 U8 calls and 512 Bool, I8 and Unit tuples in order.' \
     'Rejected short budgets, partial domains and a contract false only at input 255.' \
-    'Replayed 1,024 obligations on two streams. Rejected eight edits and a false transcript.' >domain
+    'Replayed 1,024 obligations on two streams. Rejected eight edits and a false transcript.' \
+    'Verified 255 guarded inputs. Rejected a changed guard, stale rows and four invalid selections.' >domain
 "$bin" probe task-levels WindowsDomainProbe domain >result
 test "$(cat result)" = ok
 sed '3d' domain >bad
@@ -163,6 +164,20 @@ sed 's/256 U8/255 U8/' domain >bad
 reject probe task-levels WindowsDomainProbe bad
 sed 's/two streams/one stream/' domain >bad
 reject probe task-levels WindowsDomainProbe bad
+sed '4d' domain >bad
+reject probe task-levels WindowsDomainProbe bad
+sed 's/255 guarded/256 guarded/' domain >bad
+reject probe task-levels WindowsDomainProbe bad
+printf '%s\n' 'Checked EOF and 256 bytes read by the caller or worker, including unread suffixes.' \
+    'Rejected five transcript edits, short caps, two overreads and a claim false only at byte 255.' >prefixes
+"$bin" probe task-levels WindowsPrefixProbe prefixes >result
+test "$(cat result)" = ok
+sed '2d' prefixes >bad
+reject probe task-levels WindowsPrefixProbe bad
+sed 's/256 bytes/255 bytes/' prefixes >bad
+reject probe task-levels WindowsPrefixProbe bad
+sed 's/two overreads/one overread/' prefixes >bad
+reject probe task-levels WindowsPrefixProbe bad
 printf '%s\n' '13 total entries, 19 tests and one Gate retry consumed 3,315 answers in 2,666 ticks.' \
     'Rejected 33 short schedules, 132 changed observations and a Gate run without a usable byte.' >launched
 "$bin" probe task-levels WindowsLaunchReplayProbe launched >result

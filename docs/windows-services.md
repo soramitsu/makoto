@@ -673,6 +673,17 @@ return or reach a limit before publication. After handoff the service
 proof gives safety and either a reachable exit or a weakly fair
 continuation for rounds with a slice of at least 19.
 
+A separate [task proof](../formal/lean/audit/S1/WindowsPrefixCertificate.lean)
+covers a single immediate spawn, a yield and join on success and a
+returning fallback on refusal. It selects every admissible scalar
+call satisfying defined entry preconditions and checks all input
+prefixes of a fixed width. [The general statement for this task
+shape](../formal/lean/audit/S1/WindowsPrefixUniversal.lean) uses the
+original call premises and derives a sufficient width from the
+execution budgets. A worker and a resumed parent share the same stream. The [probe](../formal/lean/audit/S1/WindowsPrefixProbe.lean)
+uses constructed Core and includes EOF followed by another byte.
+This proof does not cover arbitrary task bodies or blocking I/O.
+
 The [S1 milestone](../kotowari/08-roadmap.md) requires the implication
 for general rules-v2 Core. The [assurance ledger](assurance-ledger.md)
 tracks the remaining allocation, task and host semantics under S1-04,

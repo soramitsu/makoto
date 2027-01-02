@@ -31,7 +31,8 @@ private def make (label : String) (types : List Schema.Ty) (mode : ParamMode)
   ⟨⟨"main",label⟩,false,false,false,false,[],[⟨0,mode⟩],word,locals,
     [],[],none,[],effects,body,none,false,span⟩
 
-private def bytes (p : Program) (post : List Clause) : IO (List UInt8) := do
+private def bytes (p : Program) (post : List Clause) (pre : List Clause := []) :
+    IO (List UInt8) := do
   let task := Schema.Ty.Task word
   let joinFn := {make "join" [task] .Value [.Thread] none with
     name := ⟨"@builtin","task_join"⟩,intrinsic := some (.Sync .TaskJoin)}
@@ -48,7 +49,7 @@ private def bytes (p : Program) (post : List Clause) : IO (List UInt8) := do
   let body : Raw.Block := [⟨.Spawn 1 0 [.Copy 0],0,span⟩,
     ⟨.Switch (.Move 1) [⟨.Bind 1 [some 2],good⟩,⟨.None,bad⟩],1,span⟩]
   let parent := {make "add" [word,.Option task,task,word,word] .RefMut
-    [.Thread,.Alloc] (some body) with ensures := post}
+    [.Thread,.Alloc] (some body) with requires := pre,ensures := post}
   let q := {p with fns := p.fns ++ [joinFn,pause,parent],entry := some (p.fns.length+2)}
   let some (size,bits) := Windows.CoreBytes.encode 256 (Schema.encode q) | fail "encoding"
   return (List.range size).map fun i => (bits >>> (8*i)).toUInt8
@@ -80,7 +81,6 @@ private def transcript (bs : List UInt8) (k : Fork.Domain.Plan) : IO Unit := do
       {a with refusal := a.refusal.reverse}::b::rest] do
     if (replay bs q 256 changed).isSome then fail "altered transcript"
 
-
 private def axes : IO Unit := do
   let unary := make "signed" [.Int .I8] .Value [] none
   let mixed := {make "mixed" [.Bool,.Int .I8,.Unit] .Value [] none with
@@ -97,9 +97,10 @@ private def axes : IO Unit := do
     if (enum f 512).isSome then fail "invalid domain"
   if (enum mixed 511).isSome then fail "partial product"
 
+private def changed := claims ++ [clause (prop (.Not (rel .Eq result (lit 16))))]
+
 private def lastInput : IO Unit := do
-  let extra := clause (prop (.Not (rel .Eq result (lit 16))))
-  let bs ← bytes base (claims ++ [extra])
+  let bs ← bytes base changed
   let some k := Fork.Domain.prepare bs q.depth 256 | fail "changed contract"
   let first := (List.range 255).map fun (n : Nat) => [number n .U8]
   let last := [number 255 .U8]
@@ -113,6 +114,44 @@ private def lastInput : IO Unit := do
   let some es := Fork.Domain.record k q | fail "record invalid"
   if (Fork.Domain.replay bs q 256 es).isSome then fail "replayed invalid contract"
 
+open Fork.Domain in
+private def guarded : IO Unit := do
+  let exclude (n : Nat) := clause (rel .Ne arg (lit n))
+  let bs ← bytes base changed [exclude 255]
+  let some k := check bs q 256 | fail "guarded contract"
+  let first := (List.range 255).map fun (n : Nat) => [number n .U8]
+  let some es := record k q | fail "guarded transcript"
+  unless k.inputs == first && es.map Evidence.args == first &&
+      es.all (fun e => e.grant.length == 3 && e.refusal.length == 3) &&
+      (verify bs q 256 es).isSome do fail "guarded replay"
+  if (prepare bs q.depth 255).isSome then fail "cap applied after filtering"
+  let bad ← bytes base changed [exclude 254]
+  let some plan := prepare bad q.depth 256 | fail "changed guard"
+  unless plan.inputs == first.dropLast ++ [[number 255 .U8]] do fail "changed selection"
+  let some invalid := record plan q | fail "record changed guard"
+  if (check bad q 256).isSome || (replay bad q 256 invalid).isSome then
+    fail "guard admits counterexample"
+  let small := clause (rel .Lt arg (lit 3))
+  let before ← bytes base changed [small,exclude 1]
+  let after ← bytes base changed [small,exclude 0]
+  let some left := check before q 256 | fail "first pair"
+  let some right := check after q 256 | fail "second pair"
+  let some old := record left q | fail "record pair"
+  unless left.inputs == [[number 0 .U8],[number 2 .U8]] &&
+      right.inputs == [[number 1 .U8],[number 2 .U8]] &&
+      (replay before q 256 old).isSome && (replay after q 256 old).isNone do fail "stale pair"
+  -- Only the excluded last tuple divides by zero in the second clause.
+  let diff : Spec := ⟨.Binary .Sub (lit 255) arg,word,span⟩
+  let div : Spec := ⟨.Binary .Div diff diff,word,span⟩
+  let hidden := [exclude 255,clause (rel .Eq div (lit 1))]
+  unless first.all (fun xs => predicate k.core k.fn xs hidden == some true) &&
+      (predicate k.core k.fn [number 255 .U8] hidden).isNone do fail "masked division"
+  for pre in [[clause (prop (.Bool false))],[clause (prop (.Bound 0))],[clause (lit 1)],hidden] do
+    let test ← bytes base changed pre
+    let some (_,j,_) := Fork.Invocation.verifyTable test | fail "guard fixture table"
+    unless (Registry.check test q.depth j).isSome do fail "guard fixture registry"
+    if (prepare test q.depth 256).isSome then fail "empty or unsupported guard"
+
 def main : IO Unit := do
   axes
   let bs ← bytes base claims
@@ -124,6 +163,8 @@ def main : IO Unit := do
     if (Fork.Domain.check bs req 256).isSome then fail "short budget"
   lastInput
   transcript bs k
+  guarded
   IO.println "Checked 256 U8 calls and 512 Bool, I8 and Unit tuples in order."
   IO.println "Rejected short budgets, partial domains and a contract false only at input 255."
   IO.println "Replayed 1,024 obligations on two streams. Rejected eight edits and a false transcript."
+  IO.println "Verified 255 guarded inputs. Rejected a changed guard, stale rows and four invalid selections."

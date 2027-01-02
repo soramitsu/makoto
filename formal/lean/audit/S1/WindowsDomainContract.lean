@@ -29,45 +29,51 @@ theorem generatedAll (built : prepare bs q.depth limit = some k) :
     check bs q limit = some k ↔ AllGoals bs q k := by
   constructor
   · intro ok xs mem
-    obtain ⟨h,g⟩ := ((inputsExact built).2.2.2 xs).mp mem
-    obtain ⟨a,t,c⟩ := (checked.mp ok).2 xs h g
+    obtain ⟨m,_⟩ := hasModel built
+    obtain ⟨h,g⟩ := ((inputsExact built).2.2.2 m xs).mp mem
+    obtain ⟨a,t,c⟩ := (checked.mp ok).2 m xs h g
     exact ⟨a,t,(Invocation.equivalent t).mpr c⟩
   intro all
   refine checked.mpr ⟨built,?_⟩
-  intro xs h g
-  obtain ⟨a,t,valid⟩ := all xs (((inputsExact built).2.2.2 xs).mpr ⟨h,g⟩)
+  intro m xs h g
+  obtain ⟨a,t,valid⟩ := all xs (((inputsExact built).2.2.2 m xs).mpr ⟨h,g⟩)
   exact ⟨a,t,Invocation.sound t valid⟩
 
-theorem sameSource {r : Request} (built : prepare bs q.depth limit = some k)
+theorem readySource {r : Request} {depth : Nat} (built : Ready bs depth k)
     (t : translate bs r = some a) :
     a.core = k.core ∧ a.entry = k.entry ∧ a.no.caller = k.fn ∧ a.table = k.table := by
   have gen := reconstructed t
   obtain ⟨_,_,call,_⟩ := evaluated gen.ran
-  obtain ⟨checkedTable,_,fn,_⟩ := prepared built
+  obtain ⟨checkedTable,_,fn⟩ := built
   obtain ⟨p,pair⟩ := Prod.mk.inj (Option.some.inj (gen.table.symm.trans checkedTable))
   obtain ⟨j,rows⟩ := Prod.mk.inj pair
   rw [p,j] at call
   exact ⟨p,j,Option.some.inj (call.symm.trans fn),rows⟩
 
-theorem sound (built : prepare bs q.depth limit = some k) (shut : Stdin.quiet k.core = true)
-    (goals : AllGoals bs q k) : Correct bs q k := by
-  have ok := (generatedAll built).mpr goals
+theorem sameSource {r : Request} (built : prepare bs q.depth limit = some k)
+    (t : translate bs r = some a) :
+    a.core = k.core ∧ a.entry = k.entry ∧ a.no.caller = k.fn ∧ a.table = k.table :=
+  readySource (ready built) t
+
+theorem allInputs (built : prepare bs q.depth limit = some k)
+    (checks : ∀ i, check bs {q with input := i} limit = some k) : Correct bs q k := by
   intro m facts xs adm req i
-  have again := (checkInput shut i).mpr ok
-  obtain ⟨a,t,c⟩ := (checked.mp again).2 xs adm req.1
+  have again := checks i
+  obtain ⟨a,t,c⟩ := (checked.mp again).2 m xs adm req
   obtain ⟨p,j,f,r⟩ := sameSource built t
   have h := c.posts m (p.symm ▸ facts)
   rw [p,f] at h
   exact ⟨a,t,p,j,f,r,c,h⟩
 
+theorem sound (built : prepare bs q.depth limit = some k) (shut : Stdin.quiet k.core = true)
+    (goals : AllGoals bs q k) : Correct bs q k :=
+  allInputs built fun i => (checkInput shut i).mpr ((generatedAll built).mpr goals)
+
 theorem complete (built : prepare bs q.depth limit = some k) (good : Correct bs q k) :
     AllGoals bs q k := by
-  obtain ⟨base,_,_,enum⟩ := prepared built
-  obtain ⟨_,_,_,⟨m,facts⟩,_⟩ := ordinaryChecked base
-  have empty := (enumeratedSize enum).2.1
+  obtain ⟨m,facts⟩ := hasModel built
   intro xs mem
-  obtain ⟨adm,ranges⟩ := ((inputsExact built).2.2.2 xs).mp mem
-  have req : @Requires m k.core k.fn xs := ⟨ranges,by simp [empty]⟩
+  obtain ⟨adm,req⟩ := ((inputsExact built).2.2.2 m xs).mp mem
   obtain ⟨a,t,_,_,_,_,good,_⟩ := good m facts xs adm req q.input
   exact ⟨a,t,(Invocation.equivalent t).mpr good⟩
 
@@ -75,7 +81,9 @@ theorem equivalent (built : prepare bs q.depth limit = some k) (shut : Stdin.qui
     AllGoals bs q k ↔ Correct bs q k := ⟨sound built shut,complete built⟩
 
 #print axioms generatedAll
+#print axioms readySource
 #print axioms sameSource
+#print axioms allInputs
 #print axioms sound
 #print axioms complete
 #print axioms equivalent

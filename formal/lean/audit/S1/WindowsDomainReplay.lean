@@ -53,18 +53,19 @@ theorem replayed (ok : replay bs q limit es = some k) :
   obtain ⟨a,hit,g,r⟩ := each e mem
   rw [sameRow built] at hit
   have inside : e.args ∈ k.inputs := order ▸ List.mem_map_of_mem mem
-  obtain ⟨legal,bound⟩ := (domain e.args).mp inside
-  obtain ⟨c,regen,good⟩ := all e.args legal bound
+  obtain ⟨m,_⟩ := hasModel built
+  obtain ⟨legal,bound⟩ := (domain m e.args).mp inside
+  obtain ⟨c,regen,good⟩ := all m e.args legal bound
   cases Option.some.inj (hit.symm.trans regen)
   exact ⟨a,Invocation.verified.mpr ⟨hit,g,r,good⟩⟩
 
-theorem replayedAt (ok : replay bs q limit es = some k)
-    (admit : Static.Admissible k.core k.fn xs) (within : Goal.Within k.core k.fn xs) :
+theorem replayedAt {m : Goal.Meaning} (ok : replay bs q limit es = some k)
+    (admit : Static.Admissible k.core k.fn xs) (req : @Goal.Requires m k.core k.fn xs) :
     ∃ e ∈ es, e.args = xs ∧ (∀ d ∈ es, d.args = xs → d = e) ∧
       ∃ a, Invocation.verify bs {q with args := xs} e.grant e.refusal = some a := by
   have built := (checked.mp (replayIff.mp ok).1).1
   obtain ⟨order,_,each⟩ := replayed ok
-  have mem := ((inputsExact built).2.2.2 xs).mpr ⟨admit,within⟩
+  have mem := ((inputsExact built).2.2.2 m xs).mpr ⟨admit,req⟩
   rw [← order] at mem
   obtain ⟨e,found,rfl⟩ := List.mem_map.mp mem
   refine ⟨e,found,rfl,?_,each e found⟩

@@ -46068,19 +46068,56 @@ duplicate, swapped branches and a changed site all failed replay.
 Entry 13 remains pending in the general plan.
 
 The [finite call theorem](../formal/lean/audit/S1/WindowsDomainContract.lean)
-covers every admissible scalar input to this task shape. The entry
-must have no preconditions, the program must have no recognized
-byte reader and all executions must fit the chosen bounds. One
+covers every admissible scalar call satisfying the original entry
+preconditions for this task shape. The cap applies to the full
+product before [selection](../formal/lean/audit/S1/WindowsDomainSelect.lean).
+All clauses must evaluate on every tuple, even after a false clause.
+An empty selection fails. With no recognized byte reader, one
 [ordered transcript](../formal/lean/audit/S1/WindowsDomainCertificate.lean)
-then suffices on every input stream. These are Lean obligation lists.
-General task shapes, other parameter types and correspondence with
-the production verifier remain open.
+suffices on every input stream.
+
+[The prefix theorem](../formal/lean/audit/S1/WindowsPrefixCertificate.lean)
+also covers completed byte reads. Under successful generation, validity
+on the finite table is equivalent to correctness on all input streams.
+[Replay](../formal/lean/audit/S1/WindowsPrefixCoverage.lean) selects
+one word and one argument row for the original call. Each word of
+width `n` has a byte or EOF at each position. The separate word cap
+must admit all `257^n` words. Each word requires a complete check of
+the selected tuples. On a grant, the parent starts at the worker's
+unread suffix. A refusal leaves the initial stream for the caller.
+Exceeding the read bound on either path fails generation. These are
+Lean obligation lists. General task shapes, blocking reads, other
+parameter types and correspondence with production verification remain open.
 
 [The small probe](../formal/lean/audit/S1/WindowsDomainProbe.lean)
 checks all 256 U8 inputs and a separate 512-tuple mixed product.
 It replays 1,024 obligations on two streams. Eight edits failed, as
-did a contract false only at input 255. The extended Codec task
-passed all 65,536 U16 inputs. A second pass checked both returns
+did a contract false only at input 255. A guard excluding 255 passed
+all 255 remaining inputs. Changing the guard to include 255 failed.
+[The reader probe](../formal/lean/audit/S1/WindowsPrefixProbe.lean)
+checked EOF and every byte for a caller and a worker, including the
+next unread position. Five altered transcripts, short caps and a false
+claim at 255 failed. A worker read followed by a caller read and an
+extra refusal read after EOF each exceeded the one-position bound.
+
+The two-position check replayed every one of the 66,049 pairs of
+bytes or EOF. It matched the grant list to the second observation and
+the refusal list to the first, using separate single-read calls.
+
+[The universal rule](../formal/lean/audit/S1/WindowsPrefixUniversal.lean)
+uses the original decoded entry, its admissibility and precondition
+predicates and every matching call. It requires translation to succeed
+and the regenerated obligations to hold on all words of a sufficient
+width. The [fuel proof](../formal/lean/audit/S1/WindowsPrefixBound.lean)
+derives this width from the larger of the refusal fuel and the sum of
+the worker and post-join fuel. The rule proves correctness for all
+streams without assuming a transcript or enumerating the arguments.
+[The construction](../formal/lean/audit/S1/WindowsPrefixConstruction.lean)
+proves existence of a verified table for a prepared finite domain.
+The fuel bound can be too large for practical enumeration. The probes
+use the separately checked read count to justify a smaller width.
+
+The extended Codec task passed all 65,536 U16 inputs. A second pass checked both returns
 against addition modulo 65,536 and counted 196,608 terminal schedules.
 The [launch check](../formal/lean/audit/S1/WindowsLaunchReplayProbe.lean)
 also runs on the original 15 packages. It consumed 3,315 answers in
@@ -46109,11 +46146,16 @@ and two sufficient budgets. The probe rejected 20 short runs, five
 wrong wake codes and five incompatible replies. Multiple concurrent
 timers remain open.
 
-Reproduce the launch, clock and longer Codec checks after the task
+Reproduce the input, launch, clock and longer Codec checks after the task
 allowances command.
 
 ```sh
 export LEAN_PATH=/tmp/s1-task-levels
+for probe in WindowsDomainProbe WindowsPrefixProbe; do
+  lean -j1 -s131072 -M6800 -DwarningAsError=true --run "$audit/$probe.lean"
+done
+lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
+  "$audit/WindowsPrefixProbe.lean" --pairs
 lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
   "$audit/WindowsLaunchReplayProbe.lean" /tmp/s1-task/inputs/*.json
 lean -j1 -s131072 -M6800 -DwarningAsError=true --run \
@@ -46138,21 +46180,22 @@ sh formal/native/toolchain.sh "$PWD/target/toolchain/makoto-package" \
 S1_CALLS="$work/calls" sh formal/native/s1_package/test.sh "$work/stage"
 ```
 
-The full list of roots was 7,125 bytes. The old 4,096-byte argument
+The full list of roots was 7,176 bytes. The old 4,096-byte argument
 buffer refused it before the import walk. The scheduler now passes
 the names in a file and checks the list again after replay. The
 negative control puts a missing module after 5,120 bytes of valid
 names. The Windows x64 and Linux staging tools produced identical
-schedules and file contents for all 4,477 files across 816 layers,
+schedules and file contents for all 4,495 files across 816 layers,
 including shared dependencies and generated Echo inputs. The Windows
 x64 scheduler probe produced 12 I/O histories. The Makoto checker
 accepted the full list and rejected all 12 single-history omissions.
 
-The audit counted 48,994 theorem declarations in 3,167 modules.
-The incremental kernel replays checked 15 domain and input modules,
-20 invocation and schedule modules, 12 launch modules and eight clock
-modules. The audit lists 9,033 targets and 9,030 distinct names.
-Removing each of 12 selected targets in turn failed the audit.
+The audit counted 49,209 theorem declarations in 3,185 modules.
+The incremental kernel replays checked 16 domain and input modules,
+17 prefix modules, 20 invocation and schedule modules, 12 launch
+modules and eight clock modules. The audit lists 9,102 targets and
+9,099 distinct names. Each of ten additional omission controls failed.
+The three preceding batches checked 12 other omissions.
 The list includes `checkedUniform`, `silentPrefix` and `beginSteps` twice
 each. The [audit generator](../formal/native/s1_calls/src/main.mkt)
 now splits large conclusion lists into declarations of at most 768
