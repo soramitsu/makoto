@@ -6,12 +6,16 @@ export LC_ALL=C
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
 root=$(CDPATH='' cd "$here/../.." && pwd -P)
 shard=0
+shards=4
 case "${1:-test}/$#" in
-    test-part/2)
-        case "$2" in
-            1|2|3|4) shard=$2; shift 2 ;;
-            *) echo "Expected a test part from 1 to 4" >&2; exit 2 ;;
-        esac ;;
+    test-part/2|test-part/3)
+        shards=${3-4}
+        for n in "$2" "$shards"; do
+            case "$n" in ''|0*|*[!0-9]*) echo "Expected a positive decimal integer" >&2; exit 2 ;; esac
+        done
+        [ "$2" -le "$shards" ] || { echo "Expected a test part from 1 to $shards" >&2; exit 2; }
+        shard=$2
+        shift "$#" ;;
     test/0|test/1|prove/1|verify/2|verify/3|euler/1|euler/2|foundations/1|rebuild/1) ;;
     kernel/2|dependent/1|native/1|square/1|cubic/1|inert/1|pentagonal/1|scope/1|artin/1|export-euler/1|ring/1|joint/1|metatheory/1) ;;
     metatheory-book/2)
@@ -19,7 +23,7 @@ case "${1:-test}/$#" in
             echo "metatheory-book requires a new output file" >&2
             exit 2
         fi ;;
-    *) echo "usage: $0 [test | test-part N | prove | verify PROOF [LAWS] | euler [FILE] | kernel FILE | dependent | native | square | cubic | inert | pentagonal | scope | artin | joint | export-euler | ring | metatheory | metatheory-book FILE | foundations | rebuild]" >&2; exit 2 ;;
+    *) echo "usage: $0 [test | test-part N [TOTAL] | prove | verify PROOF [LAWS] | euler [FILE] | kernel FILE | dependent | native | square | cubic | inert | pentagonal | scope | artin | joint | export-euler | ring | metatheory | metatheory-book FILE | foundations | rebuild]" >&2; exit 2 ;;
 esac
 mode=${1:-test}
 case "$mode" in cubic|joint) mode=native ;; esac
@@ -90,7 +94,7 @@ case "$mode" in
             (set -C; cat "$tmp/valid" > "$2")
             exit 0
         fi
-        sh "$here/meta-test.sh" "$tmp" "$kernel/meta" "$shard"
+        sh "$here/meta-test.sh" "$tmp" "$kernel/meta" "$shard" "$shards"
         if [ "$mode" = metatheory ] || [ "$shard" -gt 1 ]; then exit 0; fi ;;
 esac
 case "$mode" in

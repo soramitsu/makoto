@@ -896,8 +896,11 @@ frame derivations claims > valid
 # The explicit book mode exports the checked input before the
 # refusal suite reuses the scratch files. Normal tests continue.
 if [ "${3:-}" = --book ]; then exit 0; fi
-shard=${3:-0}
-case "$shard" in 0|1|2|3|4) ;; *) echo "Invalid metatheory test part" >&2; exit 2 ;; esac
+shard=${3-0}
+shards=${4-4}
+case "$shards" in ''|0*|*[!0-9]*) echo "Invalid metatheory part count" >&2; exit 2 ;; esac
+case "$shard" in ''|0?*|*[!0-9]*) echo "Invalid metatheory test part" >&2; exit 2 ;; esac
+[ "$shard" -le "$shards" ] || { echo "Invalid metatheory test part" >&2; exit 2; }
 
 # Exercise the original controls with their abstract definitions.
 mv derivations concrete-derivations
@@ -1051,7 +1054,7 @@ fi
 mutation=0
 selected() {
     mutation=$((mutation+1))
-    [ "$shard" = 0 ] || [ "$(((mutation-1)%4+1))" = "$shard" ]
+    [ "$shard" = 0 ] || [ "$(((mutation-1)%shards+1))" = "$shard" ]
 }
 # Keep the derivations and the independent claims. Change one rule in
 # the mathematics, checking that the proof really depends on its meaning.
