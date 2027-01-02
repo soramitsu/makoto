@@ -28,28 +28,17 @@ brief
 release_files "$name"
 json verify --unreviewed --policy verifier-policy.toml "$release_certificate" "$release_artifact"
 brief
-# Git Bash expands HOME to an absolute path for a native program. Set the
-# entries in the Windows child process so the test receives the given bytes.
-# Windows PowerShell exposes the child environment through EnvironmentVariables.
+# Git Bash rewrites HOME for native programs. Pass the setting as an
+# argument and construct the exact environment in a Makoto process.
+case "$tool" in
+    *.exe)
+        OPTIMIZE=-O0 make_kept snapshot-child.exe sh toolchain/build-tool.sh "$seed" \
+            toolchain/package-tests/fixtures/snapshot_child.mkt "$keep/snapshot-child.exe" \
+            --host --std 'bytes little_endian path fs directory file_args decimal' ;;
+esac
 snapshot_child() { # [ENTRY]
     case "$tool" in
-        *.exe)
-            snapshot_exe=$(cygpath -am -- "$release_artifact") || return 1
-            SNAPSHOT_PROGRAM=$snapshot_exe SNAPSHOT_ENTRY=${1-} powershell.exe -NoProfile -NonInteractive -Command '
-                $ErrorActionPreference = "Stop"
-                $start = [Diagnostics.ProcessStartInfo]::new($env:SNAPSHOT_PROGRAM)
-                $start.UseShellExecute = $false
-                $entries = $start.EnvironmentVariables
-                $entries.Clear()
-                $entries["HOME2"] = "other"
-                if ($env:SNAPSHOT_ENTRY) {
-                    $name, $value = $env:SNAPSHOT_ENTRY -split "=", 2
-                    $entries[$name] = $value
-                }
-                $child = [Diagnostics.Process]::Start($start)
-                $child.WaitForExit()
-                exit $child.ExitCode
-            ' ;;
+        *.exe) MSYS2_ARG_CONV_EXCL='*' "$keep/snapshot-child.exe" "$release_artifact" "$@" ;;
         *) env -i HOME2=other "$@" "$release_artifact" ;;
     esac
 }
