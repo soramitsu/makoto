@@ -1,0 +1,66 @@
+; Structural comparison in one decoded state. The recursive relation
+; lives in g, so a binder body needs a comparison under its own extension.
+(def ZcsShape (-> KSig KG MsDecode MsState (-> MsWord MsWord Prop) MsWord MsWord Prop)
+  (fn D KSig g KG read MsDecode s MsState E (-> MsWord MsWord Prop) x MsWord y MsWord
+    (Pi P Prop
+      (-> (-> (McSame (read s x) (read s y)) P)
+          (Pi i UvCut j UvCut
+            (-> (McSame (read s x) (KSort i)) (McSame (read s y) (KSort j))
+                (UvSame i j) P))
+          (Pi f MsWord h MsWord a MsWord b MsWord
+            (-> (McSame (read s x) (KApp (read s f) (read s a)))
+                (McSame (read s y) (KApp (read s h) (read s b)))
+                (E f h) (E a b) P))
+          (Pi a MsWord b MsWord u KT v KT
+            (-> (McSame (read s x) (KLam (read s a) u))
+                (McSame (read s y) (KLam (read s b) v))
+                (E a b) (MrCompare D (KBind g (read s a)) u v) P))
+          (Pi a MsWord b MsWord u KT v KT
+            (-> (McSame (read s x) (KPi (read s a) u))
+                (McSame (read s y) (KPi (read s b) v))
+                (E a b) (MrCompare D (KBind g (read s a)) u v) P))
+          P))))
+(thm ZcsStructural
+  (Pi D KSig g KG read MsDecode s MsState E (-> MsWord MsWord Prop) x MsWord y MsWord
+    (-> (Pi a MsWord b MsWord (-> (E a b) (MmOpen D g read s McC a b)))
+        (ZcsShape D g read s E x y)
+        (MmOpen D g read s McC x y)))
+  (fn D KSig g KG read MsDecode s MsState E (-> MsWord MsWord Prop) x MsWord y MsWord
+      recur (Pi a MsWord b MsWord (-> (E a b) (MmOpen D g read s McC a b)))
+      shape (ZcsShape D g read s E x y)
+      I KRel W KRel C KRel Q KRel rules (MrRules D I W C Q)
+      hits (McAll s (McEval g read s I W C))
+    (let result (C g (read s x) (read s y))
+    (let child (fn a MsWord b MsWord ev (E a b) (recur a b ev I W C Q rules hits))
+    (let restore
+        (fn u KT v KT first (McSame (read s x) u) second (McSame (read s y) v) cmp (C g u v)
+          (McReverse (read s y) v second (C g (read s x))
+            (McReverse (read s x) u first (fn z KT (C g z v)) cmp)))
+      (ZcsRules D I W C Q rules result
+        (fn atom (KRefl W) sym (KSym C) refl (KRefl C) level (KLevelEq C)
+            app (KApplyCong C) lam (KCong KLam C) prod (KCong KPi C)
+          (shape result
+            (fn same (McSame (read s x) (read s y))
+              (same (C g (read s x)) (refl g (read s x))))
+            (fn i UvCut j UvCut first (McSame (read s x) (KSort i))
+                second (McSame (read s y) (KSort j)) equal (UvSame i j)
+              (restore (KSort i) (KSort j) first second (level g i j equal)))
+            (fn f MsWord h MsWord a MsWord b MsWord
+                first (McSame (read s x) (KApp (read s f) (read s a)))
+                second (McSame (read s y) (KApp (read s h) (read s b)))
+                funs (E f h) args (E a b)
+              (restore (KApp (read s f) (read s a)) (KApp (read s h) (read s b)) first second
+                (app g (read s f) (read s h) (read s a) (read s b)
+                  (child f h funs) (child a b args))))
+            (fn a MsWord b MsWord u KT v KT
+                first (McSame (read s x) (KLam (read s a) u))
+                second (McSame (read s y) (KLam (read s b) v))
+                domains (E a b) bodies (MrCompare D (KBind g (read s a)) u v)
+              (restore (KLam (read s a) u) (KLam (read s b) v) first second
+                (lam g (read s a) (read s b) u v (child a b domains) (bodies I W C Q rules))))
+            (fn a MsWord b MsWord u KT v KT
+                first (McSame (read s x) (KPi (read s a) u))
+                second (McSame (read s y) (KPi (read s b) v))
+                domains (E a b) bodies (MrCompare D (KBind g (read s a)) u v)
+              (restore (KPi (read s a) u) (KPi (read s b) v) first second
+                (prod g (read s a) (read s b) u v (child a b domains) (bodies I W C Q rules))))))))))))

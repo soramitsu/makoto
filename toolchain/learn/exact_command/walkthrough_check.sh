@@ -25,6 +25,7 @@ blocks() {
 blocks sh > "$tmp/session"
 blocks text > "$tmp/shown"
 test -s "$tmp/session" && test -s "$tmp/shown" || exit 1
+sh "$here/no_budget_check.sh" "$bin/kamotsu"
 PATH="$bin:$PATH" sh -e "$tmp/session" > "$tmp/out" 2> "$tmp/err" ||
     { tail -10 "$tmp/out" >&2; tail -10 "$tmp/err" >&2; exit 1; }
 while IFS= read -r line; do

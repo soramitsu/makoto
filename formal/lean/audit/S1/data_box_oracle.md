@@ -75,15 +75,39 @@ for name in DataBoxOracle DataBoxOracleStep DataBoxOracleRun DataBoxOracleEntry 
   lean -j1 -s131072 -DwarningAsError=true -o "$name.olean" "$name.lean"
   leanchecker "$name"
 done
-python3 -B - "$audit" <<'PY'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import data_call
-mods = {f.stem: f.read_text() for f in Path(".").glob("DataBoxOracle*.lean")
-        if f.stem != "DataBoxOracleCases"}
-Path("BoxAudit.lean").write_text(data_call.audit(mods))
-PY
+{
+  cat <<'LEAN'
+import Lean
+import DataBoxOracleOwners
+open Lean
+run_cmd do
+  let env := (← getEnv).setExporting false
+  let allowed := #[`propext, `Quot.sound, `Classical.choice]
+  let mut checked : Array Name := #[]
+  for mod in #[`DataBoxOracle, `DataBoxOracleStep, `DataBoxOracleRun, `DataBoxOracleEntry, `DataBoxOracleOwners] do
+    let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
+    let some data := env.header.moduleData[i]? | throwError "missing declarations for {mod}"
+    let before := checked.size
+    for decl in data.constants do
+      match decl with
+      | .axiomInfo a => throwError "unexpected assumption {a.name} in {mod}"
+      | .thmInfo t =>
+        for dep in ← collectAxioms t.name do
+          unless allowed.contains dep do throwError "{t.name} depends on {dep}"
+        checked := checked.push t.name
+      | _ => pure ()
+    if checked.size == before then throwError "no theorems in {mod}"
+  for key in #[
+LEAN
+  for name in DataBoxOracle DataBoxOracleStep DataBoxOracleRun DataBoxOracleEntry DataBoxOracleOwners; do
+    sed -n 's/^theorem \([^ :({]*\).*/    `Makoto.S1.Raw.Full.BoxOracle.\1,/p' "$name.lean"
+  done | sed '$s/,$//'
+  cat <<'LEAN'
+    ] do
+    unless checked.contains key do throwError "missing conclusion {key}"
+  logInfo m!"Audited {checked.size} theorem declarations."
+LEAN
+} > BoxAudit.lean
 lean -j1 -s131072 -DwarningAsError=true BoxAudit.lean
 mkdir -p sample/src
 cat >sample/Kamotsu.toml <<'TOML'

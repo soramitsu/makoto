@@ -1,0 +1,94 @@
+; Keep both heap reachability and the history of every readable type slot.
+(def ZbpPast (-> CxView JzSafe ZbpLog JzSafe)
+  (fn view CxView lo JzSafe R ZbpLog X RwAddr
+    (And (lo X) (ZbpIndex R (view X)))))
+
+(thm ZbpCross
+  (Pi view CxView lo JzSafe R ZbpLog
+    (-> (ZbpMoves R)
+        (Pi A RwAddr B RwAddr
+          (-> (ZbpPast view lo R A) (ZarTrail view lo A B) (ZbpPast view lo R B)))))
+  (fn view CxView lo JzSafe R ZbpLog moves (ZbpMoves R) A RwAddr B RwAddr
+      past (ZbpPast view lo R A) trail (ZarTrail view lo A B)
+    (let P (ZbpPast view lo R)
+      (trail P past
+        (fn F RwAddr H RwAddr before (P F) start (lo F) ready (lo H)
+            edit (McEdit (view F) (view H) McNone)
+          (pair (lo H) (ZbpIndex R (view H)) ready
+            (ZbpBlank R (view F) (view H) moves edit
+              (right (lo F) (ZbpIndex R (view F)) before))))))))
+
+(thm ZbpPlain
+  (Pi view CxView lo JzSafe R ZbpLog word RwAddr node KzNode
+    (-> (ZbpMoves R) (ZarNodes view lo node) (ZadNodes (ZbpPast view lo R) word node)))
+  (fn view CxView lo JzSafe R ZbpLog word RwAddr node KzNode
+      moves (ZbpMoves R) nodes (ZarNodes view lo node)
+      k MsWord x MsWord y MsWord other (Not (McWordEq (word Pk3) k))
+      F RwAddr b BiI H RwAddr c BiI w MsWord call (node k x y F b H c w) past (ZbpPast view lo R F)
+    (ZbpCross view lo R moves F H past (nodes k x y F b H c w call))))
+
+; The scalar increment preserves the view. The checked node call
+; supplies reachability after the increment and the subsequent edits.
+(thm ZbpFresh
+  (-> BiInj BiSep
+    (Pi key RwKey word RwAddr idx JwIndex addr JzAddr len JzSize view CxView
+        max BiI pick CxMux slot BiI actual KzNode origin RwAddr R ZbpLog
+      (let lo (ZkReach key word idx addr len view max pick slot actual origin)
+      (let source (ZkCall key word view lo slot actual)
+      (let T (ZbpPast view lo R)
+        (-> (ZbpMoves R)
+            (Pi X RwAddr (let Y (CxPut pick X slot (word (BiS (idx (X slot)))))
+              (-> (lo X) (BiLe (BiS (idx (X slot))) max)
+                  (Pi P McInv (-> (P (view X)) (P (view Y)))))))
+            (ZarNodes view lo source)
+            (Pi k MsWord v MsWord (ZadKeeps T (ZxFresh word idx max pick slot source k v)))))))))
+  (fn inj BiInj sep BiSep key RwKey word RwAddr idx JwIndex addr JzAddr len JzSize view CxView
+      max BiI pick CxMux slot BiI actual KzNode origin RwAddr R ZbpLog
+    (let lo (ZkReach key word idx addr len view max pick slot actual origin)
+    (let source (ZkCall key word view lo slot actual)
+    (let T (ZbpPast view lo R)
+    (fn moves (ZbpMoves R)
+        ticks (Pi X RwAddr (let Y (CxPut pick X slot (word (BiS (idx (X slot)))))
+          (-> (lo X) (BiLe (BiS (idx (X slot))) max)
+              (Pi P McInv (-> (P (view X)) (P (view Y)))))))
+        nodes (ZarNodes view lo source)
+        k MsWord v MsWord F RwAddr b BiI H RwAddr c BiI w MsWord
+        run (ZxFresh word idx max pick slot source k v F b H c w) past (T F)
+      (let n (BiS (idx (F slot)))
+      (let Y (CxPut pick F slot (word n))
+      (let x (Y slot)
+        (ZacRun inj sep word idx max pick slot source k v F b H c w run (T H)
+          (fn fits (BiLe n max) made (source k x v Y b H c w)
+            (let row (key k x v McZero)
+              (made (T H)
+                (fn ready (lo Y) syntax (McSyntax row) old (McOlder (view Y) row)
+                    inputs (ZbInputs view word slot Y k x v) call (actual k x v Y b H c w)
+                  (past (T H)
+                    (fn start (lo F) prior (ZbpIndex R (view F))
+                      (ZbpCross view lo R moves Y H
+                        (pair (lo Y) (ZbpIndex R (view Y)) ready
+                          (ticks F start fits (ZbpIndex R) prior))
+                        (nodes k x v Y b H c w made))))))))))))))))))
+
+; A bounded write to the head column cannot install a type pointer.
+(thm ZbpBound
+  (Pi view CxView lo JzSafe R ZbpLog idx JwIndex addr JzAddr len JzSize pick CxMux
+    (let P (ZbpPast view lo R)
+      (-> (ZbpMoves R) (ZasWrite view lo idx addr len pick)
+          (Pi H RwAddr t MsWord v MsWord
+            (let i (FxFive (idx t))
+              (-> (KzSeen view H t) (McLive (view H) v) (BiLt i (len H)) (P H)
+                  (P (CxPut pick H (addr H i) v))))))))
+  (fn view CxView lo JzSafe R ZbpLog idx JwIndex addr JzAddr len JzSize pick CxMux
+      moves (ZbpMoves R) write (ZasWrite view lo idx addr len pick)
+      H RwAddr t MsWord v MsWord
+    (let P (ZbpPast view lo R)
+    (let i (FxFive (idx t))
+    (let E (CxPut pick H (addr H i) v)
+      (fn seen (KzSeen view H t) value (McLive (view H) v) bound (BiLt i (len H)) past (P H)
+        (past (P E)
+          (fn start (lo H) prior (ZbpIndex R (view H))
+            (write H t v start seen value bound (P E)
+              (fn ready (lo E) edit (McEdit (view H) (view E) (McOne McW t v))
+                (pair (lo E) (ZbpIndex R (view E)) ready
+                  (ZbpHead R (view H) (view E) t v moves edit prior))))))))))))

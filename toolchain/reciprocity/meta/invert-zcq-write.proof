@@ -1,0 +1,46 @@
+; Transport the physical row equations to the potentially relocated views.
+; Distinct live handles imply distinct row indices.
+(def ZcqRows (-> RwMemory MsState RwAddr JfAddr BiI RwAddr Prop)
+  (fn m RwMemory s MsState addr RwAddr at JfAddr N BiI F RwAddr
+    (Pi i BiI (-> (BiLt i N) (RwSame (m s (addr i)) (ZcqPack (FvSlice at F i)))))))
+(def ZcqView (-> RwMemory MsState RwAddr JfAddr BiI RwAddr Prop)
+  (fn m RwMemory s MsState word RwAddr at JfAddr N BiI F RwAddr
+    (let addr (FvAddr word at)
+      (And (RwLayout s addr N) (ZcqRows m s addr at N F)))))
+(thm ZcqWrite
+  (-> BiInj BiSep
+    (Pi m RwMemory s MsState t MsState addr RwAddr at JfAddr
+        N BiI n BiI F RwAddr w MsWord G RwAddr
+      (-> (BiLt n N)
+          (RwLayout s addr N)
+          (RwLayout t addr N)
+          (ZcqRows m s addr at N F)
+          (ZcqRows m t addr at N G)
+          (ZcqUpdate at N n F w G)
+          (ZcpPut m s t (addr n) w))))
+  (fn inj BiInj sep BiSep m RwMemory s MsState t MsState addr RwAddr at JfAddr
+        N BiI n BiI F RwAddr w MsWord G RwAddr
+    (fn lt (BiLt n N)
+        before (RwLayout s addr N)
+        after (RwLayout t addr N)
+        old (ZcqRows m s addr at N F)
+        new (ZcqRows m t addr at N G)
+        effect (ZcqUpdate at N n F w G)
+      (let copy (fn i BiI
+            (FvCopy (m t (addr i)) (m s (addr i)) (ZcqPack (FvSlice at G i)) (ZcqPack (FvSlice at F i))))
+      (let rest (right (McWordEq (G (at n Pk6)) w) (ZcqRest at N n F G) effect)
+      (let keep (fn u MsWord (-> (Not (McWordEq (addr n) u)) (RwSame (m t u) (m s u))))
+      (let changed (RwSame (m t (addr n)) (ZcpSet (m s (addr n)) w))
+        (fn P Prop give (-> (IcDomain s t) (Pi u MsWord (-> (McLive s u) (keep u))) changed P)
+          (give (IcLayout s t addr N before after)
+            (fn u MsWord live (McLive s u)
+              (mp (McLive s u) (RwBefore addr N u) (before u) live (keep u)
+                (fn i BiI small (BiLt i N) eq (McWordEq (addr i) u)
+                  (eq keep
+                    (fn diff (Not (McWordEq (addr n) (addr i)))
+                      (let apart (fn same (BiEq i n)
+                            (diff (same (fn k BiI (McWordEq (addr k) (addr i))) (RwId (addr i)))))
+                        (copy i (fn r RwRow r) (new i small) (old i small)
+                          (ZcqKeep at N n i F G rest small apart))))))))
+            (copy n (fn r RwRow (ZcpSet r w)) (new n lt) (old n lt)
+              (ZcqTarget inj sep at N n F w G lt effect)))))))))))

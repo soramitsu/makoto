@@ -1,0 +1,51 @@
+; At every extension, any decoder satisfying the row equations there
+; must read the same term at this handle.
+(def ZbnKnown (-> MsState MsWord KT Prop)
+  (fn S MsState w MsWord a KT
+    (Pi T MsState d MsDecode
+      (-> (McPrefix S T) (McDecode d T) (McSame (d T w) a)))))
+(thm ZbnMove
+  (Pi S MsState T MsState w MsWord a KT
+    (-> (McPrefix S T) (ZbnKnown S w a) (ZbnKnown T w a)))
+  (fn S MsState T MsState w MsWord a KT
+      prefix (McPrefix S T) known (ZbnKnown S w a)
+      U MsState d MsDecode later (McPrefix T U) decodes (McDecode d U)
+    (known U d (McPrefixes S T U prefix later) decodes)))
+(def ZbnValue (-> CxView JzSafe RwAddr JzFlow KT Prop)
+  (fn view CxView lo JzSafe S RwAddr flow JzFlow a KT
+    (Pi b BiI E RwAddr r BiI w MsWord
+      (-> (lo S) (flow S b E r w)
+          (And (lo E) (And (McPrefix (view S) (view E)) (ZbnKnown (view E) w a)))))))
+
+; The continuation receives the first handle's meaning in the heap
+; that produced it. Its own return keeps the prefix of the initial heap.
+(thm ZbnBind
+  (Pi view CxView lo JzSafe S RwAddr A JzFlow B (-> MsWord JzFlow) a KT t KT
+    (-> (ZbnValue view lo S A a)
+        (Pi H RwAddr x MsWord
+          (-> (McPrefix (view S) (view H)) (ZbnKnown (view H) x a)
+              (ZbnValue view lo H (B x) t)))
+        (ZbnValue view lo S (ZbmBind A B) t)))
+  (fn view CxView lo JzSafe S RwAddr A JzFlow B (-> MsWord JzFlow) a KT t KT
+      first (ZbnValue view lo S A a)
+      next (Pi H RwAddr x MsWord
+          (-> (McPrefix (view S) (view H)) (ZbnKnown (view H) x a)
+              (ZbnValue view lo H (B x) t)))
+      b BiI E RwAddr r BiI w MsWord safe (lo S) run (ZbmBind A B S b E r w)
+    (let path (fn X RwAddr Y RwAddr (McPrefix (view X) (view Y)))
+    (let result (ZbnKnown (view E) w t)
+    (let goal (And (lo E) (And (path S E) result))
+      (ZbmSplit A B S b E r w run goal
+        (fn H RwAddr c BiI x MsWord before (A S b H c x) after (B x H c E r w)
+          (first b H c x safe before goal
+            (fn ready (lo H) earlier (And (path S H) (ZbnKnown (view H) x a))
+              (earlier goal
+                (fn prior (path S H) known (ZbnKnown (view H) x a)
+                  (next H x prior known c E r w ready after goal
+                    (fn end (lo E) later (And (path H E) result)
+                      (later goal
+                        (fn last (path H E) value result
+                          (pair (lo E) (And (path S E) result) end
+                            (pair (path S E) result
+                              (McPrefixes (view S) (view H) (view E) prior last)
+                              value)))))))))))))))))

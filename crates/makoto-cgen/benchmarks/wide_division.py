@@ -43,9 +43,9 @@ def helper_source(name):
     if sha256(source).hexdigest() != digest:
         raise ValueError(f'changed {name} division fixture')
     c = source.decode('ascii')
-    # Keep checking for drift while the old emitter is still in the checkout.
-    emitter = HERE.parent / 'src/int128.rs'
-    if name == 'current' and emitter.is_file():
+    # The Makoto emitter takes its wide helpers from this C fragment table.
+    emitter = ROOT / 'toolchain/cgen/fragments.c'
+    if name == 'current':
         pattern = r'static inline mk_u128 mk_w_(?:u?div(?:rem)?|quotient|rem)\(.*?^\}'
         if re.findall(pattern, emitter.read_text(), re.M | re.S) != re.findall(pattern, c, re.M | re.S):
             raise ValueError('division fixture differs from the emitter')

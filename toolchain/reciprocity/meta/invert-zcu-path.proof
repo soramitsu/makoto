@@ -1,0 +1,80 @@
+; A span also carries the memory invariant when no particular
+; comparison row is being watched. Each nested call contributes
+; two writes and the path between them.
+(thm ZcuPath
+  (-> BiInj BiSep
+    (Pi D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag
+        r MsState t MsState
+    (let m (ZcrMemory raw idx)
+      (-> DzSplit
+          (Pi v MsWord (McWordEq (word (idx v)) v))
+          (McWordEq (word Pk16) ZcnEquivTag)
+          (Pi a MsWord b MsWord (Not (McSyntax (ZcnAKey (word Pk16) a b McZero))))
+          (ZcoCodes word flag)
+          (ZcpClean word m r)
+          (ZctSpan D g read word idx raw flag r t)
+          (And (MmPath D g read r t) (ZcpClean word m t))))))
+  (fn inj BiInj sep BiSep D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag
+      r MsState t MsState
+    (let m (ZcrMemory raw idx)
+    (fn split DzSplit
+        back (Pi v MsWord (McWordEq (word (idx v)) v))
+        tag (McWordEq (word Pk16) ZcnEquivTag)
+        separate (Pi a MsWord b MsWord (Not (McSyntax (ZcnAKey (word Pk16) a b McZero))))
+        codes (ZcoCodes word flag)
+        initial (ZcpClean word m r)
+        span (ZctSpan D g read word idx raw flag r t)
+      (let J (fn s MsState (And (MmPath D g read r s) (ZcpClean word m s)))
+      (let I (fn s MsState t MsState (-> (J s) (J t)))
+      (let clean (fn s MsState old (J s)
+             (right (MmPath D g read r s) (ZcpClean word m s) old))
+      (let advance (fn s MsState t MsState old (J s)
+              edge (And (MmStep D g read s t) (ZcpClean word m t))
+            (let history (left (MmPath D g read r s) (ZcpClean word m s) old)
+              (edge (J t)
+                (fn step (MmStep D g read s t) kept (ZcpClean word m t)
+                  (pair (MmPath D g read r t) (ZcpClean word m t)
+                    (fn P McInv init (P r) next (MxInductive (MmBasis D) g read P)
+                      (next s t (history P init next) step))
+                    kept)))))
+      (let run (span I
+        (fn s MsState old (J s) old)
+        (fn s MsState u MsState t MsState leftPart (I s u) rightPart (I u t) old (J s)
+          (rightPart (leftPart old)))
+        (fn s MsState t MsState alloc (ZcpAlloc word m flag read s t) old (J s)
+          (advance s t old (ZcpAllocate D g read word m flag s t alloc (clean s old))))
+        (fn s MsState t MsState
+            pre (RwView m (RwArchive ZcnAKey) s)
+            post (RwView m (RwArchive ZcnAKey) t)
+            before (RwMemos m Rw6 Rw7 flag s)
+            after (RwMemos m Rw6 Rw7 flag t)
+            extend (McExtend s t)
+            kept (Pi j MsWord (-> (McLive t j) (McWordEq (m t j Rw0) (word Pk16))
+                           (And (McLive s j) (And (McWordEq (m s j Rw0) (word Pk16))
+                                                  (McWordEq (m s j Rw6) (m t j Rw6))))))
+            types (Pi a MsWord b MsWord (-> (McPointer McTypeAt t a b)
+                 (Or (McPointer McTypeAt s a b) (MxComplete (MmBasis D) g read s McI a b))))
+            heads (Pi a MsWord b MsWord (-> (McPointer McHeadAt t a b)
+                 (Or (McPointer McHeadAt s a b) (MxComplete (MmBasis D) g read s McW a b))))
+            decode (McDecode read t) old (J s)
+          (advance s t old
+            (ZcpMove D g read word m flag s t tag post before after extend kept types heads decode (clean s old))))
+        (fn s MsState u MsState v MsState t MsState q MsWord a MsWord b MsWord w MsWord
+            vacant (McWordEq (m s q Rw6) McZero)
+            begin (ZctStore word idx raw flag s u q a b (word Pk3))
+            first (McDecode read u)
+            inside (I u v)
+            end (ZctStore word idx raw flag v t q a b w)
+            outcome (ZctClose word a b (ZcsFresh D g read v) w)
+            last (McDecode read t) old (J s)
+          (let mark (ZctUpdate inj sep D g read word idx raw flag s u q a b (word Pk3)
+                       split back tag separate codes begin
+                       (ZctPendingWrite word a b (ZcsFresh D g read s)) first (clean s old))
+          (let middle (inside (advance s u old mark))
+            (advance v t middle
+              (ZctUpdate inj sep D g read word idx raw flag v t q a b w
+                split back tag separate codes end
+                (ZctClosed word a b (ZcsFresh D g read v) w outcome) last (clean v middle)))))))
+        (run (pair (MmPath D g read r r) (ZcpClean word m r)
+               (fn P McInv init (P r) next (MxInductive (MmBasis D) g read P) init)
+               initial)))))))))))

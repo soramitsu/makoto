@@ -3,9 +3,8 @@
 #   command_check.sh [--learn PROGRAM] KAMOTSU [NAME ...]
 # KAMOTSU is a complete program with `learn --minimize`, which needs the program
 # learn-minimize beside its other parts. PROGRAM is learn-exact of
-# package_build.sh. It gets the fits and evaluations, and KAMOTSU only the
-# commands that it does not have. Runs that are answered before the exact path
-# is chosen are then left out.
+# package_build.sh. It gets the fits and evaluations. KAMOTSU handles the
+# other commands and the refusals that precede exact learner selection.
 # NAME is a file of recorded/ without its ending. The runs of a case follow
 # each other in one package, which starts without a proof store:
 #   first     the smallest cases, for a quick check
@@ -43,7 +42,9 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/learn-existing.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 tmp=$(CDPATH='' cd "$tmp" && pwd -P)
 trap 'exit 1' HUP INT TERM
-export LC_ALL=C HOME="$tmp/home" XDG_CACHE_HOME TMPDIR="$tmp/scratch"
+# The affine and affine-json recordings in large.txt came from a machine
+# running four proof jobs. Both transcripts include the job count.
+export LC_ALL=C HOME="$tmp/home" XDG_CACHE_HOME TMPDIR="$tmp/scratch" KAMOTSU_JOBS=4
 mkdir "$tmp/home" "$tmp/scratch" "$tmp/stores"
 # The words of a run have no pattern to expand.
 set -f
@@ -69,7 +70,6 @@ listed() { # DIRECTORY: its entries with their modes, without a build directory
 
 total=0
 failed=0
-left=0
 wrong() { failed=$((failed+1)); echo "FAIL $case run $number: $*"; }
 
 # Both the human and JSON forms can report concurrently finished obligations
@@ -87,7 +87,6 @@ order_acceptances() {
 
 one() { # the directory of a recorded run
     run=$1
-    if [ -n "$learn" ] && [ -f "$run/dispatcher" ]; then left=$((left+1)); return; fi
     total=$((total+1))
     set --
     chosen=$program
@@ -95,6 +94,7 @@ one() { # the directory of a recorded run
         set -- "$@" "$word"
         case $word in learn) if [ -n "$learn" ]; then chosen=$learn; fi ;; --minimize) chosen=$program ;; esac
     done < "$run/arguments"
+    if [ -f "$run/dispatcher" ]; then chosen=$program; fi
     code=0
     (cd "$at/$(cat "$run/start")" && exec "$chosen" "$@") > "$tmp/out" 2> "$tmp/err" < /dev/null || code=$?
     want=$(cat "$run/status")
@@ -177,4 +177,3 @@ for group do
 done
 if [ "$failed" != 0 ]; then echo "$failed of $total runs differ"; exit 1; fi
 echo "$total of $total runs agree"
-if [ "$left" != 0 ]; then echo "$left runs of the dispatcher were not compared"; fi

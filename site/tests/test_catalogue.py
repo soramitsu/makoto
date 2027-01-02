@@ -42,7 +42,8 @@ NOT_FOUND = SITE / "404.html"
 LLMS = SITE / "llms.txt"
 VERCEL = SITE / "vercel.json"
 SITEMAP = SITE / "sitemap.xml"
-CLI = ROOT / "crates" / "kamotsu" / "src" / "main.rs"
+CLI = ROOT / "toolchain" / "commands" / "main.mkt"
+DRIVER = ROOT / "toolchain" / "driver" / "dr_main.mkt"
 
 ROW = re.compile(r"^\|\s*\[([a-z0-9_]+)\]\((https://[^)\s]+)\)\s*\|")
 STATED = re.compile(r"(?<![\w.,])(\d+)\s+(?:source\s+|Makoto\s+)?librar(?:y|ies)\b")
@@ -338,14 +339,22 @@ class CatalogueTest(unittest.TestCase):
     def test_command_reference_lists_supported_commands(self):
         """Each command in the reference is one the 0.1 dispatcher runs; none it refuses appears."""
         source = CLI.read_text(encoding="utf-8")
-        refused = re.search(r'^\s*((?:"[a-z-]+"\s*\|\s*)*"[a-z-]+")\s*=>\s*usage\(&format!\("`kamotsu \{command\}` is not supported', source, re.M)
+        dispatch = source.split("\nfn dispatch(", 1)[1].split("\n}", 1)[0]
+        refused = re.search(r'if one_of\(b"([a-z -]+)",&command\) \{\s*'
+                            r'let words = cert_text::fill\(b"`kamotsu \{\}` is not supported', dispatch)
         self.assertIsNotNone(refused, "the dispatcher no longer names its unsupported commands")
-        refused = set(re.findall(r'"([a-z-]+)"', refused[1]))
+        refused = set(refused[1].split())
         self.assertTrue({"add", "publish"} <= refused)
-        arms = set()
-        for m in re.finditer(r'^\s*((?:"[a-z-]+"\s*\|\s*)*"[a-z-]+")\s*=>', source, re.M):
-            arms.update(re.findall(r'"([a-z-]+)"', m[1]))
-        arms -= refused
+        # A delegated command must pass the entry gate and have a driver branch.
+        self.assertIn("if one_of(&COMPILED,&command) { return dr_main::run(", dispatch)
+        compiled = re.search(r'^const COMPILED: .*? = b"([a-z -]+)";', source, re.M)
+        self.assertIsNotNone(compiled)
+        driver = DRIVER.read_text(encoding="utf-8").split("\npub fn run(", 1)[1].split("\n}", 1)[0]
+        branch = re.compile(r'(?:if |\|\| )is\(&command,b"([a-z-]+)"\)')
+        delegated = set(branch.findall(driver))
+        self.assertEqual(set(compiled[1].split()), delegated)
+        arms = set(branch.findall(dispatch)) | delegated
+        self.assertFalse(arms & refused)
         self.assertTrue(self.page.commands, "the page has no command reference")
         seen = set()
         for row in self.page.commands:

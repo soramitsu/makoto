@@ -1,0 +1,100 @@
+; A hit on a sealed handle must return the type stored in its key.
+(def ZbjCache (-> RwKey RwAddr McInv)
+  (fn key RwKey word RwAddr S MsState
+    (Pi g MsWord v MsWord x MsWord y MsWord
+      (-> (McPointer McTypeAt S g v)
+          (RwEqual (McRow S g) (key (word If12) x y McZero))
+          (McWordEq v y)))))
+(thm ZbjEmpty
+  (Pi key RwKey word RwAddr S MsState
+    (-> (Pi g MsWord (-> (McLive S g) (Not (McSyntax (McRow S g)))))
+        (ZbjCache key word S)))
+  (fn key RwKey word RwAddr S MsState
+      empty (Pi g MsWord (-> (McLive S g) (Not (McSyntax (McRow S g)))))
+      g MsWord v MsWord x MsWord y MsWord hit (McPointer McTypeAt S g v)
+      sealed (RwEqual (McRow S g) (key (word If12) x y McZero))
+    (hit (McWordEq v y)
+      (fn live (McLive S g) syntax (McSyntax (McRow S g))
+          read (McWordEq (McTypeAt S g) v) nz (Not (McWordEq v McZero))
+        (empty g live syntax (McWordEq v y))))))
+
+; A surviving pointer and a newly stored pointer both identify a live
+; source row. Pull the returned key back along the prefix in each case.
+(thm ZbjEdit
+  (Pi key RwKey word RwAddr S MsState T MsState put McRel
+    (-> (McEdit S T put)
+        (Pi g MsWord v MsWord
+          (-> (put McI g v)
+              (And (McLive S g)
+                (Pi x MsWord y MsWord
+                  (-> (RwEqual (McRow S g) (key (word If12) x y McZero)) (McWordEq v y))))))
+        (ZbjCache key word S) (ZbjCache key word T)))
+  (fn key RwKey word RwAddr S MsState T MsState put McRel
+    (let row (fn x MsWord y MsWord (key (word If12) x y McZero))
+    (let allow (fn g MsWord v MsWord
+          (Pi x MsWord y MsWord (-> (RwEqual (McRow S g) (row x y)) (McWordEq v y))))
+    (fn edit (McEdit S T put)
+        valid (Pi g MsWord v MsWord (-> (put McI g v) (And (McLive S g) (allow g v))))
+        cache (ZbjCache key word S)
+      (edit (ZbjCache key word T)
+        (fn grow (McExtend S T) types (McSet S T McTypeAt (put McI))
+            heads (McSet S T McHeadAt (put McW)) flags (McMark S T (put McC))
+            g MsWord v MsWord x MsWord y MsWord hit (McPointer McTypeAt T g v)
+            sealed (RwEqual (McRow T g) (row x y))
+          (let prefix (McOld S T grow)
+          (let oldKey (fn live (McLive S g)
+                (McKeyKeep S T prefix g live (fn r McKey (RwEqual r (row x y))) sealed))
+          (let goal (McWordEq v y)
+            (McSetPointer S T McTypeAt (put McI) prefix types g v hit goal
+              (fn prior (McPointer McTypeAt S g v)
+                (prior goal
+                  (fn live (McLive S g) syntax (McSyntax (McRow S g))
+                      read (McWordEq (McTypeAt S g) v) nz (Not (McWordEq v McZero))
+                    (cache g v x y prior (oldKey live)))))
+              (fn written (put McI g v)
+                (valid g v written goal
+                  (fn live (McLive S g) permit (allow g v)
+                    (permit x y (oldKey live))))))))))))))))
+(thm ZbjBlank
+  (Pi key RwKey word RwAddr S MsState T MsState
+    (-> (McEdit S T McNone) (ZbjCache key word S) (ZbjCache key word T)))
+  (fn key RwKey word RwAddr S MsState T MsState
+      edit (McEdit S T McNone) cache (ZbjCache key word S)
+    (ZbjEdit key word S T McNone edit
+      (fn g MsWord v MsWord dead False
+        (dead (And (McLive S g)
+          (Pi x MsWord y MsWord
+            (-> (RwEqual (McRow S g) (key (word If12) x y McZero)) (McWordEq v y))))))
+      cache)))
+(thm ZbjHead
+  (Pi key RwKey word RwAddr S MsState T MsState g MsWord v MsWord
+    (-> (McEdit S T (McOne McW g v)) (ZbjCache key word S) (ZbjCache key word T)))
+  (fn key RwKey word RwAddr S MsState T MsState g MsWord v MsWord
+      edit (McEdit S T (McOne McW g v)) cache (ZbjCache key word S)
+    (ZbjEdit key word S T (McOne McW g v) edit
+      (fn a MsWord b MsWord written (McOne McW g v McI a b)
+        (let dead (written (fn k McTag u MsWord z MsWord (k False (-> False False) False))
+              (fn impossible False impossible))
+          (dead (And (McLive S a)
+            (Pi x MsWord y MsWord
+              (-> (RwEqual (McRow S a) (key (word If12) x y McZero)) (McWordEq b y)))))))
+      cache)))
+(thm ZbjSet
+  (Pi key RwKey word RwAddr S MsState T MsState g MsWord v MsWord
+    (-> (McLive S g) (McEdit S T (McOne McI g v))
+        (Pi x MsWord y MsWord
+          (-> (RwEqual (McRow S g) (key (word If12) x y McZero)) (McWordEq v y)))
+        (ZbjCache key word S) (ZbjCache key word T)))
+  (fn key RwKey word RwAddr S MsState T MsState g MsWord v MsWord
+      live (McLive S g) edit (McEdit S T (McOne McI g v))
+      permit (Pi x MsWord y MsWord
+        (-> (RwEqual (McRow S g) (key (word If12) x y McZero)) (McWordEq v y)))
+      cache (ZbjCache key word S)
+    (let allowed (fn u MsWord z MsWord
+          (Pi x MsWord y MsWord
+            (-> (RwEqual (McRow S u) (key (word If12) x y McZero)) (McWordEq z y))))
+      (ZbjEdit key word S T (McOne McI g v) edit
+        (fn a MsWord b MsWord written (McOne McI g v McI a b)
+          (written (fn k McTag u MsWord z MsWord (And (McLive S u) (allowed u z)))
+            (pair (McLive S g) (allowed g v) live permit)))
+        cache))))

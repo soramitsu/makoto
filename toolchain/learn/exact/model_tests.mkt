@@ -38,6 +38,42 @@ fn sparse_polynomial_cost_and_signed_quotient() uses alloc {
     assert formulas() == Some(());
 }
 
+// The ordinary predictor uses BigInt and truncates after evaluating
+// the whole numerator. Compare it with the word-based batch scorer.
+fn wide_scores() -> Option<()> uses alloc {
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let x = (1BigInt << 259)+5;
+    let y = (1BigInt << 513)-3;
+    let powers = [0u64,1,32,19];
+    let coeff: [BigInt;4] = [-x,x*y,-y,7];
+    let id = leaf(&mut nodes,&mut terms,&powers,&coeff,x+1)?;
+    let rows: [BigInt;12] = [0,0, -x,y, y,-x, -1,-y, y,y, -y,y];
+    let labels: [BigInt;6] = [0,1,-x,y,x,-y];
+    for mode in 0usize..4 {
+        let range = Axis { lower: mode%2 != 0, upper: mode >= 2, lo: -y, hi: x };
+        let mut maximum = 0BigInt;
+        let mut total = 0BigInt;
+        let mut exact = 0usize;
+        for i in 0usize..6 {
+            let sample: [BigInt;2] = [rows[i*2],rows[i*2+1]];
+            let predicted = models::predict(&nodes,&terms,id,&sample)?;
+            let error = domain::abs(domain::clamp(&range,predicted)-labels[i]);
+            if error == 0 { exact += 1; }
+            if error > maximum { maximum = error; }
+            total += error;
+        }
+        let score = models::score(&nodes,&terms,id,&rows,2,&labels,&range)?;
+        assert score.exact == exact && score.max_error == maximum && score.total_error == total;
+    }
+    Some(())
+}
+
+#[test]
+fn wide_signed_scores_match_individual_predictions_with_both_limits() uses alloc {
+    assert wide_scores() == Some(());
+}
+
 fn cuts() -> Option<()> uses alloc {
     let mut nodes: Vec<Node> = vec_new();
     let mut terms: Vec<Term> = vec_new();

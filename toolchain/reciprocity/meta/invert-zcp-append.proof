@@ -1,0 +1,50 @@
+; Only EQUIV rows use slot 6 for a comparison status. Other tags can
+; store term handles in this slot.
+(def ZcpClean (-> RwAddr RwMemory McInv)
+  (fn word RwAddr m RwMemory s MsState
+    (Pi j MsWord (-> (McLive s j) (McWordEq (m s j Rw0) (word Pk16))
+                    (ZcoStatus word (m s j Rw6))))))
+
+(thm ZcpSeed
+  (Pi word RwAddr m RwMemory s MsState
+    (-> (Pi j MsWord (-> (McLive s j) (McWordEq McZero j)))
+        (Not (McWordEq (m s McZero Rw0) (word Pk16)))
+        (ZcpClean word m s)))
+  (fn word RwAddr m RwMemory s MsState
+      only (Pi j MsWord (-> (McLive s j) (McWordEq McZero j)))
+      empty (Not (McWordEq (m s McZero Rw0) (word Pk16)))
+      j MsWord live (McLive s j) tag (McWordEq (m s j Rw0) (word Pk16))
+    (let other (fn i MsWord (Not (McWordEq (m s i Rw0) (word Pk16))))
+      (only j live other empty tag (ZcoStatus word (m s j Rw6))))))
+
+; Previously live rows keep their entire contents. A newly written row
+; starts with a zero status even if its storage was reused.
+(thm ZcpAppend
+  (Pi word RwAddr m RwMemory s MsState t MsState j MsWord
+      k MsWord x MsWord y MsWord z MsWord l MsWord f MsWord p MsWord a MsWord b MsWord c MsWord
+    (-> (RwGrew s t j)
+        (RwWrite m s t j (RwAStore k x y z l f p a b c))
+        (ZcpClean word m s) (ZcpClean word m t)))
+  (fn word RwAddr m RwMemory s MsState t MsState j MsWord
+      k MsWord x MsWord y MsWord z MsWord l MsWord f MsWord p MsWord a MsWord b MsWord c MsWord
+    (let row (RwAStore k x y z l f p a b c)
+    (fn grew (RwGrew s t j) write (RwWrite m s t j row) clean (ZcpClean word m s)
+      (let valid (fn r RwRow (-> (McWordEq (r Rw0) (word Pk16)) (ZcoStatus word (r Rw6))))
+      (let reset (RwArchiveStore k x y z l f p a b c Rw6)
+      (let initial (fn P (-> MsWord Prop) zero (P McZero) yes (P (word Pk1))
+                         no (P (word Pk2)) busy (P (word Pk3)) zero)
+      (let inserted (fn tag (McWordEq (row Rw0) (word Pk16))
+                       (McBack (row Rw6) McZero reset (ZcoStatus word) initial))
+        (grew (ZcpClean word m t)
+          (fn keep (Pi i MsWord (-> (McLive s i) (McLive t i)))
+              fresh (Not (McLive s j)) live (McLive t j)
+              range (Pi i MsWord (-> (McLive t i) (Or (McLive s i) (McWordEq j i))))
+              i MsWord visible (McLive t i)
+            (range i visible (valid (m t i))
+              (fn old (McLive s i)
+                (RwPreserved m s t j row write i old (fn r RwRow (-> (valid r) (valid (m t i))))
+                  (fn h (valid (m t i)) h) (clean i old)))
+              (fn same (McWordEq j i)
+                (same (fn u MsWord (valid (m t u)))
+                  (RwWritten m s t j row write (fn r RwRow (-> (valid r) (valid (m t j))))
+                    (fn h (valid (m t j)) h) inserted))))))))))))))

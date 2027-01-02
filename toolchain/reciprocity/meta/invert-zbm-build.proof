@@ -1,0 +1,74 @@
+; The next constructor consumes the returned handle at the exact heap
+; and remaining budget of the preceding call.
+(def ZbmBind (-> JzFlow (-> MsWord JzFlow) JzFlow)
+  (fn A JzFlow B (-> MsWord JzFlow) S RwAddr b BiI E RwAddr r BiI w MsWord
+    (CxOk (JzBind (JzSend A) (fn x MsWord (JzSend (B x)))) S b (CxExit E r w))))
+(thm ZbmSplit
+  (Pi A JzFlow B (-> MsWord JzFlow) S RwAddr b BiI E RwAddr r BiI w MsWord
+    (-> (ZbmBind A B S b E r w)
+        (Pi Q Prop (-> (Pi H RwAddr c BiI x MsWord
+              (-> (A S b H c x) (B x H c E r w) Q)) Q))))
+  (fn A JzFlow B (-> MsWord JzFlow) S RwAddr b BiI E RwAddr r BiI w MsWord
+      run (ZbmBind A B S b E r w) Q Prop
+      use (Pi H RwAddr c BiI x MsWord (-> (A S b H c x) (B x H c E r w) Q))
+    (run Q
+      (fn H RwAddr c BiI x MsWord first (A S b H c x)
+          next (CxOk (JzSend (B x)) H c (CxExit E r w))
+        (next Q
+          (fn G RwAddr m BiI y MsWord second (B x H c G m y) exit (CxExit E r w G m y)
+            (use H c x first (exit (B x H c) second))))))))
+(def ZbmBuild (-> CxView JzSafe JzSafe JzFlow Prop)
+  (fn view CxView lo JzSafe P JzSafe flow JzFlow
+    (Pi S RwAddr b BiI E RwAddr r BiI w MsWord
+      (-> (lo S) (P S) (flow S b E r w) (And (P E) (ZawDone view lo S E w))))))
+
+; The final result comes from the second call. Compose the two prefixes
+; at the intermediate heap, retaining its history for that call.
+(thm ZbmJoin
+  (Pi view CxView lo JzSafe P JzSafe A JzFlow B (-> MsWord JzFlow)
+    (-> (ZbmBuild view lo P A) (Pi x MsWord (ZbmBuild view lo P (B x)))
+        (ZbmBuild view lo P (ZbmBind A B))))
+  (fn view CxView lo JzSafe P JzSafe A JzFlow B (-> MsWord JzFlow)
+      first (ZbmBuild view lo P A) next (Pi x MsWord (ZbmBuild view lo P (B x)))
+      S RwAddr b BiI E RwAddr r BiI w MsWord
+      start (lo S) past (P S) run (ZbmBind A B S b E r w)
+    (let done (ZawDone view lo) (let seen (KzSeen view)
+    (let path (fn X RwAddr Y RwAddr (McPrefix (view X) (view Y)))
+    (let goal (And (P E) (done S E w))
+      (ZbmSplit A B S b E r w run goal
+        (fn H RwAddr c BiI x MsWord leftRun (A S b H c x) rightRun (B x H c E r w)
+          (first S b H c x start past leftRun goal
+            (fn kept (P H) earlier (done S H x)
+              (earlier goal
+                (fn safe (lo H) leftData (And (seen H x) (path S H))
+                  (next x H c E r w safe kept rightRun goal
+                    (fn after (P E) later (done H E w)
+                      (later goal
+                        (fn end (lo E) rightData (And (seen E w) (path H E))
+                          (let before (right (seen H x) (path S H) leftData)
+                          (let found (left (seen E w) (path H E) rightData)
+                          (let last (right (seen E w) (path H E) rightData)
+                            (pair (P E) (done S E w) after
+                              (pair (lo E) (And (seen E w) (path S E)) end
+                                (pair (seen E w) (path S E) found
+                                  (McPrefixes (view S) (view H) (view E) before last)))))))))))))))))))))))
+
+; The plain constructor rule excludes LOCAL, whose serial increment is
+; handled by fresh. A constructor trace gives the required prefix.
+(thm ZbmNode
+  (Pi view CxView lo JzSafe P JzSafe word RwAddr node KzNode
+    (-> (ZarReady lo node) (ZarNodes view lo node) (ZatRow view node) (ZadNodes P word node)
+        (Pi k MsWord x MsWord y MsWord
+          (-> (Not (McWordEq (word Pk3) k)) (ZbmBuild view lo P (node k x y))))))
+  (fn view CxView lo JzSafe P JzSafe word RwAddr node KzNode
+      ready (ZarReady lo node) nodes (ZarNodes view lo node)
+      returned (ZatRow view node) plain (ZadNodes P word node)
+      k MsWord x MsWord y MsWord other (Not (McWordEq (word Pk3) k))
+      S RwAddr b BiI E RwAddr r BiI w MsWord
+      start (lo S) past (P S) run (node k x y S b E r w)
+    (let path (McPrefix (view S) (view E))
+    (let trail (nodes k x y S b E r w run)
+    (let prefix (ZauBefore (view S) (view E) (ZarPrep view lo S E trail))
+      (pair (P E) (ZawDone view lo S E w) (plain k x y other S b E r w run past)
+        (pair (lo E) (And (KzSeen view E w) path) (ready k x y S b E r w run)
+          (pair (KzSeen view E w) path (returned k x y S b E r w run) prefix))))))))

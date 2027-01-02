@@ -35,6 +35,8 @@ fn first(a: &Arena, t: usize) -> usize { a.data[t+1] }
 fn second(a: &Arena, t: usize) -> usize { a.data[t+2] }
 
 fn node(a: &mut Arena, k: usize, x: usize, y: usize) -> Option<usize> uses alloc {
+    // Zero is the sentinel. A binary row needs two real term handles.
+    if (k == PI || k == LAM || k == APP || k == LET) && (x == 0 || y == 0) { return None; }
     if a.budget == 0 { return None; }
     a.budget -= 1;
     let h = ((k*65537 + x%BUCKETS)*104729+y%BUCKETS)%BUCKETS;
@@ -1163,4 +1165,62 @@ fn binder_direct_comparison() uses alloc {
         assert synth(&mut a,right,0) != None;
         assert synth(&mut a,other,0) != None;
     }
+}
+
+// Exercise the constructor directly, including failure before the budget charge.
+fn reject_zero_child(a: &mut Arena, k: usize, x: usize, y: usize) uses alloc {
+    let before = a.data.len();
+    let fuel = a.budget;
+    assert fuel > 0;
+    assert node(&mut a,k,x,y) == None;
+    assert a.budget == fuel;
+    assert a.data.len() == before;
+}
+
+fn check_new_row(a: &mut Arena, k: usize, x: usize, y: usize) -> usize uses alloc {
+    let t = a.data.len();
+    let fuel = a.budget;
+    assert node(&mut a,k,x,y) == Some(t);
+    assert t != 0 && a.budget == fuel-1 && a.data.len() == t+STRIDE;
+    assert tag(&a,t) == k && first(&a,t) == x && second(&a,t) == y;
+    assert node(&mut a,k,x,y) == Some(t);
+    assert a.budget == fuel-2 && a.data.len() == t+STRIDE;
+    t
+}
+
+fn check_binary_row(a: &mut Arena, k: usize, x: usize, y: usize) -> usize uses alloc {
+    assert x != 0 && y != 0;
+    reject_zero_child(&mut a,k,0,y);
+    reject_zero_child(&mut a,k,x,0);
+    reject_zero_child(&mut a,k,0,0);
+    check_new_row(&mut a,k,x,y)
+}
+
+#[test]
+fn binary_operands_and_scalar_zero() uses alloc {
+    let mut a = Arena { data: vec_new(), buckets: vec_new(), rules: vec_new(), fresh: 0,
+        budget: 50000, want: 0, got: 0, site: 0 };
+    assert initialize(&mut a) == Some(());
+    assert a.data.len() == STRIDE;
+
+    // Zero is legal in a leaf's scalar fields, including index zero and ind.
+    let prop = check_new_row(&mut a,SORT,0,0);
+    let bound = check_new_row(&mut a,BOUND,0,0);
+    let naturals = check_new_row(&mut a,NAT,0,0);
+    let zero = check_new_row(&mut a,LIT,0,0);
+    let successor = check_new_row(&mut a,SUCC,0,0);
+    let induction = check_new_row(&mut a,REC,0,0);
+    let universe = check_new_row(&mut a,SORT,1,0);
+
+    let product = check_binary_row(&mut a,PI,naturals,naturals);
+    let identity = check_binary_row(&mut a,LAM,naturals,bound);
+    let applied = check_binary_row(&mut a,APP,identity,zero);
+    let local = check_binary_row(&mut a,LET,zero,bound);
+    assert synth(&mut a,product,0) == Some(universe);
+    assert synth(&mut a,identity,0) == Some(product);
+    assert synth(&mut a,applied,0) == Some(naturals);
+    assert synth(&mut a,local,0) == Some(naturals);
+    assert synth(&mut a,prop,0) == Some(universe);
+    assert synth(&mut a,successor,0) == Some(product);
+    assert synth(&mut a,induction,0) != None;
 }

@@ -1,0 +1,160 @@
+; A loop can stop strictly inside the input only on its stopping byte.
+(thm ZbrInside
+  (-> BiInj BiSep
+    (Pi s ByteStream z BiI p (-> BiI Prop) i BiI
+      (-> (BiNat i) (BiLt i z) (BlEnd s z i p) (p (s i)))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI p (-> BiI Prop) i BiI
+      nat (BiNat i) lt (BiLt i z) end (BlEnd s z i p)
+    (end (p (s i))
+      (fn eq (BiEq i z)
+        (BiStrict inj sep i nat (BiSym i z eq (BiLt i) lt) (p (s i))))
+      (fn hit (And (BiLt i z) (p (s i))) (right (BiLt i z) (p (s i)) hit)))))
+
+; Induct on a finite run. At each cursor inspect a second run ending
+; at k. If it continues, retain its suffix at the uniquely chosen next
+; cursor. No comparison of arbitrary stream bytes is required.
+(thm ZbrWalk
+  (Pi stop (-> BiI Prop) step (-> BiI BiI Prop) i BiI j BiI k BiI
+    (let run (fn x BiI y BiI
+          (Pi R (-> BiI Prop)
+            (-> (-> (stop y) (R y))
+                (Pi a BiI b BiI (-> (step a b) (R b) (R a))) (R x))))
+      (-> (Pi a BiI b BiI (-> (BiNat a) (step a b) (BiNat b)))
+          (Pi a BiI b BiI (-> (BiNat a) (step a b) (Not (stop a))))
+          (Pi a BiI b BiI c BiI (-> (BiNat a) (step a b) (step a c) (BiEq b c)))
+          (BiNat i) (run i j) (run i k) (BiEq j k))))
+  (fn stop (-> BiI Prop) step (-> BiI BiI Prop) i BiI j BiI k BiI
+    (let run (fn x BiI y BiI
+          (Pi R (-> BiI Prop)
+            (-> (-> (stop y) (R y))
+                (Pi a BiI b BiI (-> (step a b) (R b) (R a))) (R x))))
+    (fn grow (Pi a BiI b BiI (-> (BiNat a) (step a b) (BiNat b)))
+        more (Pi a BiI b BiI (-> (BiNat a) (step a b) (Not (stop a))))
+        same (Pi a BiI b BiI c BiI (-> (BiNat a) (step a b) (step a c) (BiEq b c)))
+        nat (BiNat i) first (run i j) second (run i k)
+      (let last (fn a BiI (-> (BiNat a) (stop a) (BiEq a k)))
+      (let tail (fn a BiI (Pi b BiI (-> (BiNat a) (step a b) (run b k))))
+      (let cases (fn a BiI (And (last a) (tail a)))
+      (let next (fn R (-> BiI Prop) (Pi a BiI b BiI (-> (step a b) (R b) (R a))))
+      (let inspect (fn a BiI path (run a k)
+            (right (run a k) (cases a)
+              (path (fn p BiI (And (run p k) (cases p)))
+                (fn end (stop k)
+                  (pair (run k k) (cases k)
+                    (fn R (-> BiI Prop) done (-> (stop k) (R k)) take (next R) (done end))
+                    (pair (last k) (tail k)
+                      (fn nk (BiNat k) halt (stop k) (BiRefl k))
+                      (fn b BiI nk (BiNat k) move (step k b)
+                        (more k b nk move end (run b k))))))
+                (fn p BiI q BiI edge (step p q) ih (And (run q k) (cases q))
+                  (let rest (left (run q k) (cases q) ih)
+                    (pair (run p k) (cases p)
+                      (fn R (-> BiI Prop) done (-> (stop k) (R k)) take (next R)
+                        (take p q edge (rest R done take)))
+                      (pair (last p) (tail p)
+                        (fn np (BiNat p) halt (stop p) (more p q np edge halt (BiEq p k)))
+                        (fn b BiI np (BiNat p) move (step p b)
+                          (same p q b np edge move (fn x BiI (run x k)) rest)))))))))
+      (let agree (fn p BiI (-> (BiNat p) (run p k) (BiEq j k)))
+        (first agree
+          (fn end (stop j) nj (BiNat j) other (run j k)
+            (left (last j) (tail j) (inspect j other) nj end))
+          (fn a BiI b BiI move (step a b) ih (agree b) na (BiNat a) other (run a k)
+            (ih (grow a b na move) (right (last a) (tail a) (inspect a other) b na move)))
+          nat second)))))))))))
+
+; Every comment step consumes precisely one byte before the next LF.
+(thm ZbrComment
+  (-> BiInj BiSep
+    (Pi s ByteStream z BiI i BiI j BiI k BiI
+      (-> (BiNat i) (BlComment s z i j) (BlComment s z i k) (BiEq j k))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI j BiI k BiI
+      nat (BiNat i) run1 (BlComment s z i j) run2 (BlComment s z i k)
+    (let stop (fn a BiI (BlEnd s z a BlNewline))
+    (let step (fn a BiI b BiI
+          (Pi Q Prop (-> (-> (BiLt a z) (BiNe (s a) BlLF) (BiEq (BiS a) b) Q) Q)))
+    (let walk (fn u BiI line (BlComment s z i u) R (-> BiI Prop)
+          done (-> (stop u) (R u)) take (Pi a BiI b BiI (-> (step a b) (R b) (R a)))
+          (right (BiLe i z) (BlCommentLoop s z i u) line R done
+            (fn a BiI lt (BiLt a z) no (BiNe (s a) BlLF) rest (R (BiS a))
+              (take a (BiS a)
+                (fn Q Prop give (-> (BiLt a z) (BiNe (s a) BlLF) (BiEq (BiS a) (BiS a)) Q)
+                  (give lt no (BiRefl (BiS a))))
+                rest))))
+      (ZbrWalk stop step i j k
+        (fn a BiI b BiI na (BiNat a) move (step a b)
+          (move (BiNat b)
+            (fn lt (BiLt a z) no (BiNe (s a) BlLF) eq (BiEq (BiS a) b)
+              (eq BiNat (BiNext BiZ a na)))))
+        (fn a BiI b BiI na (BiNat a) move (step a b) end (stop a)
+          (move False
+            (fn lt (BiLt a z) no (BiNe (s a) BlLF) eq (BiEq (BiS a) b)
+              (no (ZbrInside inj sep s z BlNewline a na lt end)))))
+        (fn a BiI b BiI c BiI na (BiNat a) leftStep (step a b) rightStep (step a c)
+          (leftStep (BiEq b c)
+            (fn lt (BiLt a z) no (BiNe (s a) BlLF) eq (BiEq (BiS a) b)
+              (rightStep (BiEq b c)
+                (fn seen (BiLt a z) other (BiNe (s a) BlLF) same (BiEq (BiS a) c)
+                  (eq (fn u BiI (BiEq u c)) same))))))
+        nat (walk j run1) (walk k run2)))))))
+
+; A semicolon and a blank step cannot both be taken. Two comment
+; steps finish at the same cursor even when the line meets the limit.
+(thm ZbrSkip
+  (-> BiInj BiSep
+    (Pi s ByteStream z BiI i BiI j BiI k BiI
+      (-> (BiNat i) (BlSkip s z i j) (BlSkip s z i k) (BiEq j k))))
+  (fn inj BiInj sep BiSep s ByteStream z BiI i BiI j BiI k BiI
+      nat (BiNat i) run1 (BlSkip s z i j) run2 (BlSkip s z i k)
+    (let stop (fn a BiI (BlEnd s z a BlHalt))
+    (let marked (fn a BiI (BiEq (s a) BlSemi))
+    (let blank (fn a BiI (BlWhite (s a)))
+    (let line (fn a BiI b BiI Q Prop
+          (-> (BiLt a z) (marked a) (BlComment s z a b) Q))
+    (let space (fn a BiI b BiI Q Prop
+          (-> (BiLt a z) (Not (marked a)) (blank a) (BiEq (BiS a) b) Q))
+    (let step (fn a BiI b BiI (Pi Q Prop (-> (line a b Q) (space a b Q) Q)))
+    (let walk (fn u BiI skip (BlSkip s z i u) R (-> BiI Prop)
+          done (-> (stop u) (R u)) take (Pi a BiI b BiI (-> (step a b) (R b) (R a)))
+          (right (BiLe i z) (BlSkipLoop s z i u) skip R done
+            (fn a BiI b BiI lt (BiLt a z) yes (marked a) sub (BlComment s z a b) rest (R b)
+              (take a b
+                (fn Q Prop onLine (line a b Q) onSpace (space a b Q) (onLine lt yes sub))
+                rest))
+            (fn a BiI lt (BiLt a z) no (Not (marked a)) white (blank a) rest (R (BiS a))
+              (take a (BiS a)
+                (fn Q Prop onLine (line a (BiS a) Q) onSpace (space a (BiS a) Q)
+                  (onSpace lt no white (BiRefl (BiS a))))
+                rest))))
+      (ZbrWalk stop step i j k
+        (fn a BiI b BiI na (BiNat a) move (step a b)
+          (move (BiNat b)
+            (fn lt (BiLt a z) yes (marked a) sub (BlComment s z a b)
+              (BlCommentSound s z a b sub (BiNat b)
+                (fn bounds (BlBounds z a b)
+                    pieces (And (BlInterval s a b BlNotNL) (BlEnd s z b BlNewline))
+                  (BiTrans BiZ a b na (left (BiLe a b) (BiLe b z) bounds)))))
+            (fn lt (BiLt a z) no (Not (marked a)) white (blank a) eq (BiEq (BiS a) b)
+              (eq BiNat (BiNext BiZ a na)))))
+        (fn a BiI b BiI na (BiNat a) move (step a b) end (stop a)
+          (let halt (fn lt (BiLt a z) (ZbrInside inj sep s z BlHalt a na lt end))
+            (move False
+              (fn lt (BiLt a z) yes (marked a) sub (BlComment s z a b)
+                (left (Not (marked a)) (Not (blank a)) (halt lt) yes))
+              (fn lt (BiLt a z) no (Not (marked a)) white (blank a) eq (BiEq (BiS a) b)
+                (right (Not (marked a)) (Not (blank a)) (halt lt) white)))))
+        (fn a BiI b BiI c BiI na (BiNat a) leftStep (step a b) rightStep (step a c)
+          (leftStep (BiEq b c)
+            (fn lt (BiLt a z) yes (marked a) sub (BlComment s z a b)
+              (rightStep (BiEq b c)
+                (fn seen (BiLt a z) mark (marked a) other (BlComment s z a c)
+                  (ZbrComment inj sep s z a b c na sub other))
+                (fn seen (BiLt a z) absent (Not (marked a)) w (blank a) same (BiEq (BiS a) c)
+                  (absent yes (BiEq b c)))))
+            (fn lt (BiLt a z) no (Not (marked a)) white (blank a) eq (BiEq (BiS a) b)
+              (rightStep (BiEq b c)
+                (fn seen (BiLt a z) mark (marked a) other (BlComment s z a c)
+                  (no mark (BiEq b c)))
+                (fn seen (BiLt a z) absent (Not (marked a)) w (blank a) same (BiEq (BiS a) c)
+                  (eq (fn u BiI (BiEq u c)) same))))))
+        nat (walk j run1) (walk k run2)))))))))))

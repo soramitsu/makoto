@@ -105,24 +105,34 @@ pub fn independent(matrix: &[BigInt], order: &[u64], width: usize)
     Some(chosen)
 }
 
-pub fn gcd(x: BigInt, y: BigInt) -> BigInt {
-    let mut a = domain::abs(x);
-    let mut b = domain::abs(y);
-    let mut skip = 0usize;
-    while b > 0
-        decreases b
-    {
-        let step = ratio::divide(a,b,&mut skip);
-        a = b;
-        b = step.rest;
+// Euclid's intermediate remainders can be nearly as wide as the inputs.
+// Reuse the same three slots throughout instead of retaining the chain.
+pub fn gcd(x: BigInt, y: BigInt) -> Option<BigInt> uses alloc {
+    let a = domain::abs(x);
+    let b = domain::abs(y);
+    if a == 0 || a == b { return Some(b); }
+    if b == 0 { return Some(a); }
+    if a <= (u128::MAX as BigInt) && b <= (u128::MAX as BigInt) {
+        let mut r = a as u128;
+        let mut s = b as u128;
+        while s != 0 decreases s { let more = r%s; r = s; s = more; }
+        return Some(r as BigInt);
     }
-    a
+    let pair: [BigInt;2] = [a,b];
+    let size = linear::width(&pair);
+    let mut w = linear::work(3,size,0,1)?;
+    linear::load(&mut w,0,size,a);
+    linear::load(&mut w,1,size,b);
+    while !linear::empty(&w,1) {
+        linear::divide(&mut w,2,0,1);
+        linear::exchange(&mut w,0,1);
+    }
+    Some(linear::read(&w,0))
 }
 
-// Restore omitted terms with zero coefficients. Reduce the common
-// divisor once for the complete vector, including the intercept.
-pub fn interpolate(matrix: &[BigInt], labels: &[BigInt], chosen: &Basis,
-                   coeff: &mut Vec<BigInt>) -> Option<BigInt> uses alloc {
+// Restore omitted terms with zero coefficients.
+pub fn raw(matrix: &[BigInt], labels: &[BigInt], chosen: &Basis,
+           coeff: &mut Vec<BigInt>) -> Option<BigInt> uses alloc {
     let n = chosen.rows.len();
     if n == 0 || n > 45 || n != chosen.columns.len() || labels.len() == 0
         || matrix.len()%labels.len() != 0 || coeff.len() != 0 { return None; }
@@ -143,15 +153,29 @@ pub fn interpolate(matrix: &[BigInt], labels: &[BigInt], chosen: &Basis,
     }
     let mut answer: Vec<BigInt> = vec_new();
     let divisor = linear::solve(&square,&rhs,n,&mut answer)?;
-    let mut common = divisor;
-    for i in 0usize..n {
-        if common == 1 { break; }
-        common = gcd(common,answer[i]);
-    }
     if !vec_try_reserve(&mut coeff,width) { return None; }
     for j in 0usize..width { vec_push(&mut coeff,0); }
-    for i in 0usize..n { coeff[chosen.columns[i]] = quotient::divide(answer[i],common); }
-    Some(quotient::divide(divisor,common))
+    for i in 0usize..n { coeff[chosen.columns[i]] = answer[i]; }
+    Some(divisor)
+}
+
+// A failed interpolant is discarded. In that case skip reducing its
+// denominator, since clearing a common factor cannot change equality.
+pub fn normalize(coeff: &mut [BigInt], divisor: BigInt) -> Option<BigInt> uses alloc {
+    let mut common = divisor;
+    for i in 0usize..coeff.len() {
+        if common == 1 { return Some(divisor); }
+        if coeff[i] != 0 { common = gcd(common,coeff[i])?; }
+    }
+    if common == 1 { return Some(divisor); }
+    for i in 0usize..coeff.len() { coeff[i] = coeff[i]/common; }
+    Some(divisor/common)
+}
+
+pub fn interpolate(matrix: &[BigInt], labels: &[BigInt], chosen: &Basis,
+                   coeff: &mut Vec<BigInt>) -> Option<BigInt> uses alloc {
+    let divisor = raw(&matrix,&labels,&chosen,&mut coeff)?;
+    normalize(&mut coeff,divisor)
 }
 
 fn selection() -> Option<()> uses alloc {

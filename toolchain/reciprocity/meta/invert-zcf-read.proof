@@ -1,0 +1,53 @@
+; Dispatch on the tag stored in the syntax key. APP has two
+; children in the same scope. PI, LAM and LET extend the scope of
+; their second child. A LOCAL is handled before these cases.
+(type ZcfMux (-> MsWord MsWord BiT BiT BiT))
+(def ZcfTest (-> ZcfMux Prop)
+  (fn mux ZcfMux
+    (Pi u MsWord v MsWord x BiT y BiT
+      (let k (McWordEq u v) (let t (mux u v x y)
+        (Or (And k (BiSame x t)) (And (Not k) (BiSame y t))))))))
+(def ZcfPlain (-> RwAddr JwIndex KzTags (-> McKey BiA) ZcfMux MsWord MsWord McKey BiT BiT BiT)
+  (fn word RwAddr idx JwIndex code KzTags symbol (-> McKey BiA) mux ZcfMux
+      k MsWord x MsWord row McKey a BiT b BiT
+    (let bind (BiFork (code k) BiS a b)
+    (let app (BiFork (code k) BiStay a b)
+      (mux k (word Pk2) (BiB (idx x))
+        (mux k (word Pk8) bind
+          (mux k (word Pk9) bind
+            (mux k (word Pk10) app
+              (mux k (word Pk11) bind (BiAtom (symbol row)))))))))))
+(def ZcfRead (-> RwAddr JwIndex KzTags (-> McKey BiA) ZcfMux (-> McKey MsWord) (-> McKey MsWord) ZcfOp)
+  (fn word RwAddr idx JwIndex code KzTags symbol (-> McKey BiA) mux ZcfMux
+      kind (-> McKey MsWord) first (-> McKey MsWord) row McKey a BiT b BiT
+    (let k (kind row) (let x (first row)
+      (mux k (word Pk3) (BiV (idx x)) (ZcfPlain word idx code symbol mux k x row a b))))))
+(thm ZcfChoose
+  (Pi mux ZcfMux k MsWord j MsWord a BiT b BiT
+    (-> (ZcfTest mux) (ZcfOther a) (ZcfOther b) (ZcfOther (mux k j a b))))
+  (fn mux ZcfMux k MsWord j MsWord a BiT b BiT test (ZcfTest mux) yes (ZcfOther a) no (ZcfOther b)
+    (let t (mux k j a b) (let same (McWordEq k j)
+      (test k j a b (ZcfOther t)
+        (fn hit (And same (BiSame a t))
+          (right same (BiSame a t) hit ZcfOther yes))
+        (fn miss (And (Not same) (BiSame b t))
+          (right (Not same) (BiSame b t) miss ZcfOther no)))))))
+(thm ZcfRest
+  (Pi word RwAddr idx JwIndex code KzTags symbol (-> McKey BiA) mux ZcfMux
+      k MsWord x MsWord row McKey a BiT b BiT
+    (-> (ZcfTest mux) (ZcfOther (ZcfPlain word idx code symbol mux k x row a b))))
+  (fn word RwAddr idx JwIndex code KzTags symbol (-> McKey BiA) mux ZcfMux
+      k MsWord x MsWord row McKey a BiT b BiT test (ZcfTest mux)
+    (let bind (BiFork (code k) BiS a b)
+    (let app (BiFork (code k) BiStay a b)
+    (let atom (BiAtom (symbol row))
+    (let binder (ZcfFork (code k) BiS a b)
+    (let bot (mux k (word Pk11) bind atom)
+    (let alt (mux k (word Pk10) app bot)
+    (let lam (mux k (word Pk9) bind alt)
+    (let pi (mux k (word Pk8) bind lam)
+      (ZcfChoose mux k (word Pk2) (BiB (idx x)) pi test (ZcfBound (idx x))
+        (ZcfChoose mux k (word Pk8) bind lam test binder
+          (ZcfChoose mux k (word Pk9) bind alt test binder
+            (ZcfChoose mux k (word Pk10) app bot test (ZcfFork (code k) BiStay a b)
+              (ZcfChoose mux k (word Pk11) bind atom test binder (ZcfAtom (symbol row)))))))))))))))))

@@ -2,6 +2,12 @@
 
 **Design · 4 December 2026 · revision 3**
 
+> The measurements and the `cargo test` commands below belong to the Rust
+> implementation of December 2026, which is gone. The
+> [retirement record](../rust-retirement.md) names the Makoto check that
+> replaced each test. Most are in `toolchain/commands/tests` and
+> `toolchain/package-tests`.
+
 Kamotsu selects sources, builds and proves a package, and publishes a release that anyone can verify. Revision 1 of this document proposed five changes drawn from Cargo's best-known problems, and milestones 1 to 4 delivered them. Revision 2 widened the comparison to the whole of Cargo's documented problem list, recorded three defects in the delivered code, and set out milestones 5 to 11 from two independently written positions. An adversarial review of that text then found eleven rules that a tool could satisfy while defeating their purpose. This revision replaces those rules, corrects the status claims the code did not support, and records what milestones 5 and 6 delivered. [Round 1 positions](2026-12-04-kamotsu-round1-positions.md) · [Round 2 review and closure](2026-12-04-kamotsu-round2-review.md) · [Toolchain reference](../../kotowari/05-toolchain.md)
 
 A successful compilation proves the program Kamotsu selected. It says nothing about whether the developer tested the checkout they meant to test, whether CI built the plan a reviewer approved, or whether the release a user installs is the one that was verified. The design makes each of those three independently checkable.

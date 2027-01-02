@@ -310,8 +310,9 @@ sh toolchain/learn/big/build.sh target/toolchain/makoto-seed "$work/level" \
 
 ## Search a checked package
 
-Use a complete [Makoto installation](../../toolchain/README.md) with
-`kamotsu` and its matching `learn-minimize` helper. The [package command](../../toolchain/learn/minimize_command/lmin_command.mkt)
+Use a complete [Makoto installation](../../toolchain/README.md) on a
+64-bit POSIX host. Keep `bin/kamotsu` and `libexec/makoto/learn-minimize`
+from the same build. The [package command](../../toolchain/learn/minimize_command/lmin_command.mkt)
 checks the package before it calls the objective. The linked examples above
 run separately from package proof and release checks. Use [source synthesis](../../docs/learn.md) if you
 want to replace a function body.

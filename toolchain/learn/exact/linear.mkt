@@ -1,84 +1,429 @@
-// Fraction-free elimination for interpolation and minimax bases.
-pub fn exact(numerator: BigInt, denominator: BigInt) -> Option<BigInt> {
-    if denominator == 0 { return None; }
-    if denominator == 1 { return Some(numerator); }
-    if denominator == -1 { return Some(-numerator); }
-    let q = quotient::divide(numerator,denominator);
-    if q*denominator != numerator { return None; }
-    Some(q)
+// The seed keeps wide BigInt results until the process exits. Use reusable
+// signed magnitudes for elimination and simplex instead. A slot owns a
+// fixed slice of words, little endian, and ignores words above its length.
+// Only the inputs and the published solution cross the BigInt boundary.
+#[derive(Copy)]
+struct Entry { at: usize, used: usize, negative: bool }
+
+// Slots have two widths. Matrix inputs only need their original width,
+// whereas the small set of elimination registers must hold products.
+pub struct Workspace {
+    slots: Vec<usize>,
+    words: Vec<u64>,
+    mask8: BigInt,
+    mask16: BigInt,
+    split: usize,
+    digits: usize,
+    stride: usize,
 }
 
-fn copy(input: &[BigInt]) -> Option<Vec<BigInt>> uses alloc {
-    let mut out: Vec<BigInt> = vec_new();
-    if !vec_try_reserve(&mut out,input.len()) { return None; }
-    for i in 0usize..input.len() { vec_push(&mut out,input[i]); }
-    Some(out)
-}
-
-fn swap_rows(rows: &mut [BigInt], width: usize, i: usize, k: usize) {
-    for j in 0usize..width {
-        let temp = rows[i*width+j];
-        rows[i*width+j] = rows[k*width+j];
-        rows[k*width+j] = temp;
+pub fn work(small: usize, digits: usize, large: usize, stride: usize) -> Option<Workspace> uses alloc {
+    if digits == 0 || stride == 0 || small > usize::MAX/digits { return None; }
+    let at = small*digits;
+    if small > usize::MAX/2 || large > usize::MAX/2-small { return None; }
+    if large > (usize::MAX-at)/stride { return None; }
+    let mut slots: Vec<usize> = vec_new();
+    let mut words: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut slots,2*(small+large)) || !vec_try_reserve(&mut words,at+large*stride) { return None; }
+    for i in 0usize..small {
+        vec_push(&mut slots,i*digits); vec_push(&mut slots,0);
     }
+    for i in 0usize..large {
+        vec_push(&mut slots,at+i*stride); vec_push(&mut slots,0);
+    }
+    for i in 0usize..at+large*stride { vec_push(&mut words,0); }
+    let w = Workspace { slots: slots, words: words, mask8: 0, mask16: 0, split: at, digits: digits, stride: stride };
+    Some(w)
 }
 
-// Solve matrix * values = rhs * |det(matrix)|. Both inputs are row-major
-// with n rows. Each right-hand side is one column of rhs and of values.
-// The output vector must start empty. Publish it only after every pivot succeeds.
-pub fn solve(matrix: &[BigInt], rhs: &[BigInt], n: usize,
-             out: &mut Vec<BigInt>) -> Option<BigInt> uses alloc {
-    if out.len() != 0 { return None; }
-    if n == 0 || matrix.len()/n != n || matrix.len()%n != 0
-        || rhs.len() == 0 || rhs.len()%n != 0 { return None; }
-    let width = rhs.len()/n;
-    let mut a = copy(&matrix)?;
-    let mut b = copy(&rhs)?;
-    let mut previous = 1BigInt;
+// Search from the high end. Overshifts return zero and each successful
+// shift at least halves the remaining width (as in lmin_wide::bits).
+pub fn length(value: BigInt) -> usize {
+    let mut top = domain::abs(value);
+    if top <= (u128::MAX as BigInt) { return domain::bits(top); }
+    let mut n = 0usize;
+    let mut step = 2147483648u32;
+    while step >= 128 decreases step {
+        let rest = top >> step;
+        if rest != 0 { top = rest; n += step as usize; }
+        step /= 2;
+    }
+    n+domain::bits(top)
+}
+
+pub fn width(values: &[BigInt]) -> usize {
+    let mut largest = 1BigInt;
+    for i in 0usize..values.len() {
+        let x = domain::abs(values[i]);
+        if x > largest { largest = x; }
+    }
+    (length(largest)+63)/64
+}
+
+fn capacity(w: &Workspace, at: usize) -> usize {
+    if at < w.split { w.digits } else { w.stride }
+}
+
+// Each metadata pair holds the offset and the length with the sign
+// in its low bit. Exchanging slots never copies a magnitude.
+fn slot(w: &Workspace, id: usize) -> Entry {
+    let size = w.slots[2*id+1];
+    let s = Entry { at: w.slots[2*id], used: size/2, negative: size%2 != 0 };
+    s
+}
+
+fn replace(w: &mut Workspace, id: usize, s: Entry) {
+    w.slots[2*id] = s.at;
+    w.slots[2*id+1] = 2*s.used+(if s.negative { 1usize } else { 0usize });
+}
+
+fn finish(w: &mut Workspace, id: usize, size: usize, neg: bool) {
+    let s = slot(&w,id);
+    let mut n = size;
+    while n > 0 && w.words[s.at+n-1] == 0 decreases n { n -= 1; }
+    replace(&mut w,id,Entry { at: s.at, used: n, negative: n > 0 && neg });
+}
+
+pub fn zero(w: &mut Workspace, id: usize) {
+    let s = slot(&w,id);
+    replace(&mut w,id,Entry { at: s.at, used: 0, negative: false });
+}
+
+pub fn empty(w: &Workspace, id: usize) -> bool { let x = slot(&w,id); x.used == 0 }
+pub fn negative(w: &Workspace, id: usize) -> bool { let x = slot(&w,id); x.negative }
+
+pub fn negate(w: &mut Workspace, id: usize) {
+    let mut s = slot(&w,id);
+    if s.used > 0 { s.negative = !s.negative; }
+    replace(&mut w,id,s);
+}
+
+// Read a pair of limbs at a time. Split large values in halves so the
+// shifts retain O(bits log bits) space, even for a very wide feature.
+fn unpack(dst: &mut Workspace, at: usize, x: BigInt, count: usize) -> usize decreases count {
+    if x == 0 { return 0; }
+    if count <= 8 || x <= (u128::MAX as BigInt) {
+        let mut v = x;
+        let mut i = 0usize;
+        while v > 0 {
+            let pair = (v & (u128::MAX as BigInt)) as u128;
+            assert i < count;
+            dst.words[at+i] = pair as% u64;
+            i += 1;
+            if v <= (u64::MAX as BigInt) { break; }
+            assert i < count;
+            dst.words[at+i] = (pair >> 64) as u64;
+            i += 1;
+            if v <= (u128::MAX as BigInt) { break; }
+            v >>= 128;
+        }
+        return i;
+    }
+    // Split at power-of-two boundaries. Most subtrees end in eight or
+    // sixteen words, so build those two masks only once per workspace.
+    let mut low = 8usize;
+    while low*2 < count decreases count-low { low *= 2; }
+    let shift = (low*64) as u32;
+    let top = x >> shift;
+    if top == 0 { return unpack(&mut dst,at,x,low); }
+    let mut mask = 0BigInt;
+    if low == 8 { mask = dst.mask8; }
+    if low == 16 { mask = dst.mask16; }
+    if mask == 0 {
+        mask = (1BigInt << shift)-1;
+        if low == 8 { dst.mask8 = mask; }
+        if low == 16 { dst.mask16 = mask; }
+    }
+    let length = unpack(&mut dst,at,x & mask,low);
+    for i in length..low { dst.words[at+i] = 0; }
+    low+unpack(&mut dst,at+low,top,count-low)
+}
+
+pub fn load(w: &mut Workspace, id: usize, width: usize, x: BigInt) {
+    let s = slot(&w,id);
+    assert width <= capacity(&w,s.at);
+    let n = unpack(&mut w,s.at,domain::abs(x),width);
+    replace(&mut w,id,Entry { at: s.at, used: n, negative: x < 0 });
+}
+
+fn pack(words: &[u64], n: usize) -> BigInt decreases n {
+    if n == 0 { return 0; }
+    if n == 1 { return words[0] as BigInt; }
+    if n == 2 { return (((words[1] as u128) << 64) | (words[0] as u128)) as BigInt; }
+    let low = n/2;
+    (pack(&words[low..n],n-low) << ((64*low) as u32))+pack(&words[0..low],low)
+}
+
+pub fn read(w: &Workspace, id: usize) -> BigInt {
+    let s = slot(&w,id);
+    let v = pack(&w.words[s.at..s.at+s.used],s.used);
+    if s.negative { -v } else { v }
+}
+
+pub fn assign(w: &mut Workspace, dst: usize, src: usize) {
+    let x = slot(&w,src);
+    let place = slot(&w,dst);
+    let start = place.at;
+    assert x.used <= capacity(&w,start);
+    for i in 0usize..x.used { w.words[start+i] = w.words[x.at+i]; }
+    replace(&mut w,dst,Entry { at: start, used: x.used, negative: x.negative });
+}
+
+pub fn transfer(w: &mut Workspace, dst: usize, source: &Workspace, src: usize) {
+    let x = slot(&source,src);
+    let place = slot(&w,dst);
+    assert x.used <= capacity(&w,place.at);
+    for i in 0usize..x.used { w.words[place.at+i] = source.words[x.at+i]; }
+    replace(&mut w,dst,Entry { at: place.at, used: x.used, negative: x.negative });
+}
+
+pub fn used(w: &Workspace, id: usize) -> usize { let x = slot(&w,id); x.used }
+
+pub fn exchange(w: &mut Workspace, a: usize, b: usize) {
+    let saved = slot(&w,a);
+    let other = slot(&w,b);
+    replace(&mut w,a,other);
+    replace(&mut w,b,saved);
+}
+
+pub fn compare(w: &Workspace, a: usize, b: usize) -> i32 {
+    let x = slot(&w,a);
+    let y = slot(&w,b);
+    if x.used < y.used { return -1; }
+    if x.used > y.used { return 1; }
+    let mut i = x.used;
+    while i != 0 decreases i {
+        i -= 1;
+        if w.words[x.at+i] < w.words[y.at+i] { return -1; }
+        if w.words[x.at+i] > w.words[y.at+i] { return 1; }
+    }
+    0
+}
+
+pub fn less(w: &Workspace, a: usize, b: usize) -> bool {
+    let neg = negative(&w,a);
+    if neg != negative(&w,b) { return neg; }
+    let order = compare(&w,a,b);
+    if neg { order > 0 } else { order < 0 }
+}
+
+// In-place signed addition or subtraction. Read both digits before
+// writing the output, including when the second magnitude is larger.
+pub fn add(w: &mut Workspace, dst: usize, src: usize, subtract: bool) {
+    let mut a = slot(&w,dst);
+    let mut b = slot(&w,src);
+    if b.used == 0 { return; }
+    let at = a.at;
+    let limit = capacity(&w,at);
+    assert b.used <= limit;
+    b.negative = b.negative != subtract;
+    if a.negative == b.negative {
+        let mut carry = 0u128;
+        let n = if a.used > b.used { a.used } else { b.used };
+        for i in 0usize..n {
+            if i < a.used { carry += w.words[a.at+i] as u128; }
+            if i < b.used { carry += w.words[b.at+i] as u128; }
+            w.words[at+i] = carry as% u64;
+            carry >>= 64;
+        }
+        let mut size = n;
+        if carry != 0 { assert n < limit; w.words[at+n] = 1; size += 1; }
+        replace(&mut w,dst,Entry { at: at, used: size, negative: a.negative });
+        return;
+    }
+    if compare(&w,dst,src) < 0 { let t = a; a = b; b = t; }
+    let mut borrow = 0u128;
+    for i in 0usize..a.used {
+        let word = (1u128 << 64)+(w.words[a.at+i] as u128);
+        if i < b.used { borrow += w.words[b.at+i] as u128; }
+        let delta = word-borrow;
+        w.words[at+i] = delta as% u64;
+        borrow = 1-(delta >> 64);
+    }
+    finish(&mut w,dst,a.used,a.negative);
+}
+
+// The product slot must be distinct from the two operands.
+pub fn multiply(w: &mut Workspace, dst: usize, a: usize, b: usize) {
+    let x = slot(&w,a);
+    let y = slot(&w,b);
+    if x.used == 0 || y.used == 0 { zero(&mut w,dst); return; }
+    let place = slot(&w,dst);
+    let at = place.at;
+    assert dst != a && dst != b && x.used+y.used <= capacity(&w,at);
+    for j in 0usize..y.used { w.words[at+j] = 0; }
+    for i in 0usize..x.used {
+        let mut carry = 0u128;
+        let v = w.words[x.at+i] as u128;
+        for j in 0usize..y.used {
+            let amount = v*(w.words[y.at+j] as u128)+carry+(w.words[at+i+j] as u128);
+            w.words[at+i+j] = amount as% u64;
+            carry = amount >> 64;
+        }
+        w.words[at+i+y.used] = carry as u64;
+    }
+    finish(&mut w,dst,x.used+y.used,x.negative != y.negative);
+}
+
+fn bits(w: &Workspace, id: usize) -> usize {
+    let s = slot(&w,id);
+    if s.used == 0 { return 0; }
+    let mut v = w.words[s.at+s.used-1];
+    let mut n = 64*(s.used-1);
+    while v > 0 decreases v { n += 1; v >>= 1; }
+    n
+}
+
+// Return the leading word after normalization, without shifting the
+// operands themselves. The spare high word of the dividend is implicit.
+fn leading(w: &Workspace, end: usize, count: usize, shift: u32) -> u64 {
+    let upper = w.words[end-1] <<% shift;
+    if shift == 0 || count < 2 { return upper; }
+    upper | (w.words[end-2] >> (64-shift))
+}
+
+// Divide the magnitude at a by that at b, replacing a with the remainder.
+// The quotient is truncated toward zero. Work most significant word first.
+// The normalized leading digit of b gives an upper estimate at most two
+// too large. Correct an overestimate by adding the divisor back in place.
+pub fn divide(w: &mut Workspace, dst: usize, a: usize, b: usize) {
+    let x = slot(&w,a);
+    let y = slot(&w,b);
+    let target = slot(&w,dst);
+    let n = y.used;
+    assert n > 0 && a != b && dst != a && dst != b;
+    if x.used < n { zero(&mut w,dst); return; }
+    let mut v = w.words[y.at+n-1];
+    let mut shift = 0u32;
+    while v < (1u64 << 63) decreases 64-shift { v <<= 1; shift += 1; }
+    let top = leading(&w,y.at+n,n,shift) as u128;
+    let count = x.used-n+1;
+    assert count <= capacity(&w,target.at);
+    let mut i = count;
+    while i != 0 decreases i {
+        i -= 1;
+        let at = x.at+i;
+        let mut extra = 0u64;
+        if i+1 < count { extra = w.words[at+n]; }
+        let mut high = extra <<% shift;
+        if shift > 0 { high |= w.words[at+n-1] >> (64-shift); }
+        let low = leading(&w,at+n,n,shift);
+        let estimate = (((high as u128) << 64) | (low as u128))/top;
+        let mut digit = if estimate > (u64::MAX as u128) { u64::MAX } else { estimate as u64 };
+        if digit != 0 {
+            let mut borrow = 0u128;
+            for j in 0usize..n {
+                let amount = (digit as u128)*(w.words[y.at+j] as u128)+borrow;
+                let delta = (1u128 << 64)+(w.words[at+j] as u128)-((amount as% u64) as u128);
+                w.words[at+j] = delta as% u64;
+                borrow = (amount >> 64)+1-(delta >> 64);
+            }
+            let mut head = (1u128 << 64)+(extra as u128)-borrow;
+            for correction in 0usize..2 {
+                if head >= (1u128 << 64) { break; }
+                digit -= 1;
+                let mut carry = 0u128;
+                for j in 0usize..n {
+                    carry += (w.words[at+j] as u128)+(w.words[y.at+j] as u128);
+                    w.words[at+j] = carry as% u64;
+                    carry >>= 64;
+                }
+                head += carry;
+            }
+            assert head == (1u128 << 64);
+        }
+        w.words[target.at+i] = digit;
+    }
+    finish(&mut w,a,n,x.negative);
+    finish(&mut w,dst,count,x.negative != y.negative);
+}
+
+// Fraction-free row operation, with two scratch slots. Neither the
+// pivot nor its source row is overwritten.
+pub fn reduce(w: &mut Workspace, dst: usize, pivot: usize, factor: usize, src: usize,
+              denominator: usize, tmp: usize) -> Option<()> {
+    multiply(&mut w,tmp,dst,pivot);
+    multiply(&mut w,tmp+1,factor,src);
+    add(&mut w,tmp,tmp+1,true);
+    divide(&mut w,dst,tmp,denominator);
+    if !empty(&w,tmp) { return None; }
+    Some(())
+}
+
+pub fn eliminate(w: &mut Workspace, a: usize, b: usize, n: usize, columns: usize,
+                 tmp: usize) -> Option<usize> {
+    let mut previous = tmp+2;
+    load(&mut w,previous,1,1);
     for k in 0usize..n {
-        // A basis can have a zero diagonal. Pivot on the shortest
-        // nonzero entry of this column, keeping the variables in order.
         let mut row = n;
         let mut shortest = usize::MAX;
         for i in k..n {
-            let bits = domain::bits(a[i*n+k]);
-            if bits > 0 && bits < shortest {
-                row = i;
-                shortest = bits;
-            }
+            let count = bits(&w,a+i*n+k);
+            if count > 0 && count < shortest { row = i; shortest = count; }
         }
         if row == n { return None; }
         if row != k {
-            swap_rows(&mut a,n,row,k);
-            swap_rows(&mut b,width,row,k);
+            for j in k..n { exchange(&mut w,a+row*n+j,a+k*n+j); }
+            for j in 0usize..columns { exchange(&mut w,b+row*columns+j,b+k*columns+j); }
         }
-        let pivot = a[k*n+k];
+        let pivot = a+k*n+k;
         for i in 0usize..n {
             if i == k { continue; }
-            let factor = a[i*n+k];
-            // No later pivot needs the eliminated columns.
-            // Update both above and below the pivot so every row of the
-            // result has the same denominator, even when factor is zero.
+            let factor = a+i*n+k;
             for j in k+1..n {
-                let diff = a[i*n+j]*pivot-factor*a[k*n+j];
-                let value = exact(diff,previous)?;
-                a[i*n+j] = value;
+                reduce(&mut w,a+i*n+j,pivot,factor,a+k*n+j,previous,tmp)?;
             }
-            for j in 0usize..width {
-                let diff = b[i*width+j]*pivot-factor*b[k*width+j];
-                let value = exact(diff,previous)?;
-                b[i*width+j] = value;
+            for j in 0usize..columns {
+                reduce(&mut w,b+i*columns+j,pivot,factor,b+k*columns+j,previous,tmp)?;
             }
         }
         previous = pivot;
     }
-    if previous < 0 {
-        previous = -previous;
-        for i in 0usize..b.len() { b[i] = -b[i]; }
+    if negative(&w,previous) {
+        negate(&mut w,previous);
+        for i in 0usize..n*columns { negate(&mut w,b+i); }
     }
-    if !vec_try_reserve(&mut out,b.len()) { return None; }
-    for j in 0usize..b.len() { vec_push(&mut out,b[j]); }
     Some(previous)
+}
+
+// Every stored entry of fraction-free elimination is a minor of order
+// at most n. With entries of at most m words, n! products need at most
+// n*(m+1) words. Allow for two such minors multiplied and subtracted,
+// and for an extra factor in the reduced costs of the simplex.
+pub fn stride(n: usize, m: usize) -> Option<usize> {
+    if m >= usize::MAX/2 || n >= (usize::MAX-2)/(2*(m+1)) { return None; }
+    Some(2*(n+1)*(m+1)+2)
+}
+
+// Solve matrix * values = rhs * |det(matrix)|. Both inputs are row-major.
+// Publish the output only after every pivot and exact division succeeds.
+pub fn solve(matrix: &[BigInt], rhs: &[BigInt], n: usize,
+             out: &mut Vec<BigInt>) -> Option<BigInt> uses alloc {
+    if out.len() != 0 || n == 0 || matrix.len()/n != n || matrix.len()%n != 0
+        || rhs.len() == 0 || rhs.len()%n != 0 || matrix.len() > usize::MAX-3
+        || rhs.len() > usize::MAX-3-matrix.len() { return None; }
+    let x = width(&matrix);
+    let y = width(&rhs);
+    let m = if x > y { x } else { y };
+    let b = matrix.len();
+    let tmp = b+rhs.len();
+    let size = stride(n,m)?;
+    let mut w = work(0,1,tmp+3,size)?;
+    for i in 0usize..matrix.len() { load(&mut w,i,x,matrix[i]); }
+    for i in 0usize..rhs.len() { load(&mut w,b+i,y,rhs[i]); }
+    let den = eliminate(&mut w,0,b,n,rhs.len()/n,tmp)?;
+    if !vec_try_reserve(&mut out,rhs.len()) { return None; }
+    for i in 0usize..rhs.len() { vec_push(&mut out,read(&w,b+i)); }
+    Some(read(&w,den))
+}
+
+pub fn exact(numerator: BigInt, denominator: BigInt) -> Option<BigInt> {
+    if denominator == 0 { return None; }
+    if denominator == 1 { return Some(numerator); }
+    if denominator == -1 { return Some(-numerator); }
+    let q = numerator/denominator;
+    if q*denominator != numerator { return None; }
+    Some(q)
 }
 
 // Check the original equations independently, including column order and
@@ -138,4 +483,56 @@ fn singular_matrix_malformed_shapes_and_inexact_division() uses alloc {
     assert rejected(&a,&rhs,usize::MAX);
     assert exact(0,0) == None && exact(-7,2) == None;
     assert exact(-8,-2) == Some(4BigInt);
+}
+
+fn check_arithmetic(w: &mut Workspace, a: BigInt, b: BigInt) {
+    let inputs: [BigInt;2] = [a,b];
+    let n = width(&inputs);
+    load(&mut w,0,n,a);
+    load(&mut w,1,n,b);
+    assert read(&w,0) == a && read(&w,1) == b;
+    assert less(&w,0,1) == (a < b);
+    assign(&mut w,2,0);
+    add(&mut w,2,1,false);
+    assert read(&w,2) == a+b;
+    assign(&mut w,2,0);
+    add(&mut w,2,1,true);
+    assert read(&w,2) == a-b;
+    multiply(&mut w,2,0,1);
+    assert read(&w,2) == a*b;
+    if b != 0 {
+        divide(&mut w,3,0,1);
+        assert read(&w,3) == a/b && read(&w,0) == a%b;
+        divide(&mut w,3,2,1);
+        assert read(&w,3) == a && empty(&w,2) && !negative(&w,2);
+        assert read(&w,1) == b;
+    }
+}
+
+#[test]
+fn reused_slots_match_signed_bigints() uses alloc {
+    let mut w = match work(2,65,2,130) { Some(space) => space, None => { assert false; return; }, };
+    let word = 1BigInt << 64;
+    let widths = [4096u32,1024,257,192,129,128,64];
+    for signs in 0usize..4 {
+        let x = if signs < 2 { 1BigInt } else { -1BigInt };
+        let y = if signs%2 == 0 { 1BigInt } else { -1BigInt };
+        // The leading estimate is word-1 but the quotient is word-3.
+        // Both corrections are needed, with and without normalization.
+        for i in 0usize..2 {
+            let d = ((word/2+1) << ((64-i) as u32))-1;
+            check_arithmetic(&mut w,x*((word-2)*d-1),y*d);
+        }
+        for i in 0usize..widths.len() {
+            let p = 1BigInt << widths[i];
+            check_arithmetic(&mut w,x*(p-1),y);
+            check_arithmetic(&mut w,x*(p+1),y*(p-1));
+            check_arithmetic(&mut w,x*(p-1),y*((p >> (widths[i]/2))+3));
+        }
+        check_arithmetic(&mut w,x,y);
+        check_arithmetic(&mut w,x,y*word);
+    }
+    check_arithmetic(&mut w,0,-word);
+    check_arithmetic(&mut w,word,0);
+    check_arithmetic(&mut w,0,0);
 }

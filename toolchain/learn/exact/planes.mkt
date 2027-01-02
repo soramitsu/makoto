@@ -83,30 +83,104 @@ fn local_fit(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], d: u
 
 fn bit(i: usize) -> u64 { 1u64 << ((i%64) as u32) }
 
-// Store one bit per observed row, in blocks of 64. These exact matches
-// also supply the per-row plane masks for the eventual tree.
-fn remember(nodes: &[Node], terms: &[Term], id: usize, rows: &[BigInt], d: usize, labels: &[BigInt],
-            config: &Config, found: &mut Vec<usize>, masks: &mut Vec<u64>,
-            scratch: &mut [u64]) -> Option<()> uses alloc {
-    for k in 0usize..found.len() {
-        if models::same(&nodes,&terms,id,found[k]) { return Some(()); }
+// Local fits use the degree-one basis in axis order, with zero weights
+// dropped. Decode just the active axes once for this plane.
+fn matches(w: &mut linear::Workspace, node: Node, terms: &[Term], d: usize, n: usize,
+           m: usize, config: &Config, scratch: &mut [u64]) -> usize {
+    let label = n*d;
+    let low = label+n;
+    let high = low+1;
+    let budget = high+1;
+    let intercept = budget+1;
+    let den = intercept+1;
+    let coeff = den+1;
+    let sum = coeff+d;
+    let error = sum+1;
+    linear::load(&mut w,intercept,m,node.constant);
+    linear::load(&mut w,den,m,node.divisor);
+    let mut axes = [0usize;16];
+    let mut axis = 0usize;
+    for j in node.start..node.end {
+        let term = terms[j];
+        while axis < d && (1u64 << ((4*axis) as u32)) != term.power
+            decreases d-axis
+        {
+            axis += 1;
+        }
+        assert axis < d;
+        axes[j-node.start] = axis;
+        linear::load(&mut w,coeff+j-node.start,m,term.coefficient);
+        axis += 1;
     }
-    let node = nodes[id];
-    let needed = node.end-node.start+1;
-    if labels.len() <= needed { return Some(()); }
     for j in 0usize..scratch.len() { scratch[j] = 0; }
     let mut count = 0usize;
-    for i in 0usize..labels.len() {
-        let value = models::predict(&nodes,&terms,id,&rows[i*d..(i+1)*d])?;
-        if domain::abs(domain::clamp(&config.range,value)-labels[i]) <= config.max_error {
+    for i in 0usize..n {
+        linear::assign(&mut w,sum,intercept);
+        for j in 0usize..node.end-node.start {
+            linear::multiply(&mut w,error,coeff+j,i*d+axes[j]);
+            linear::add(&mut w,sum,error,false);
+        }
+        if node.divisor == 1 { linear::exchange(&mut w,error,sum); }
+        else { linear::divide(&mut w,error,sum,den); }
+        if config.range.lower && linear::less(&w,error,low) { linear::assign(&mut w,error,low); }
+        if config.range.upper && linear::less(&w,high,error) { linear::assign(&mut w,error,high); }
+        linear::add(&mut w,error,label+i,true);
+        // compare ignores the sign, so a tie at either endpoint counts.
+        if linear::compare(&w,error,budget) <= 0 {
             scratch[i/64] = scratch[i/64] | bit(i);
             count += 1;
         }
     }
-    if count <= needed { return Some(()); }
-    if !vec_try_reserve(&mut found,1) || !vec_try_reserve(&mut masks,scratch.len()) { return None; }
-    vec_push(&mut found,id);
-    for j in 0usize..scratch.len() { vec_push(&mut masks,scratch[j]); }
+    count
+}
+
+// Reuse the same packed observations for every proposal. Only coefficients
+// and the two arithmetic registers change while constructing the masks.
+fn remember(nodes: &[Node], terms: &[Term], first: usize, rows: &[BigInt], d: usize, labels: &[BigInt],
+            config: &Config, found: &mut Vec<usize>, masks: &mut Vec<u64>) -> Option<()> uses alloc {
+    if first == nodes.len() { return Some(()); }
+    let mut largest = 1BigInt;
+    for id in first..nodes.len() {
+        let node = nodes[id];
+        if node.divisor > largest { largest = node.divisor; }
+        if domain::abs(node.constant) > largest { largest = domain::abs(node.constant); }
+        for j in node.start..node.end {
+            let term = terms[j];
+            let weight = domain::abs(term.coefficient);
+            if weight > largest { largest = weight; }
+        }
+    }
+    let m = (linear::length(largest)+63)/64;
+    let x = linear::width(&rows);
+    let y = linear::width(&labels);
+    let digits = if x > y { x } else { y };
+    let limits: [BigInt;3] = [config.range.lo,config.range.hi,config.max_error];
+    let z = linear::width(&limits);
+    // At most 16 products of m+x words plus the intercept, followed
+    // by truncation, optional clamping and one signed subtraction.
+    let low = rows.len()+labels.len();
+    let mut w = linear::work(low,digits,d+7,m+digits+z+2)?;
+    for i in 0usize..rows.len() { linear::load(&mut w,i,x,rows[i]); }
+    for i in 0usize..labels.len() { linear::load(&mut w,rows.len()+i,y,labels[i]); }
+    for i in 0usize..limits.len() { linear::load(&mut w,low+i,z,limits[i]); }
+    let words = (labels.len()-1)/64+1;
+    let mut scratch: Vec<u64> = vec_new();
+    if !vec_try_reserve(&mut scratch,words) { return None; }
+    for j in 0usize..words { vec_push(&mut scratch,0); }
+    for id in first..nodes.len() {
+        let node = nodes[id];
+        let needed = node.end-node.start+1;
+        if labels.len() <= needed { continue; }
+        let mut duplicate = false;
+        for k in 0usize..found.len() {
+            if models::same(&nodes,&terms,id,found[k]) { duplicate = true; break; }
+        }
+        if duplicate { continue; }
+        if matches(&mut w,node,&terms,d,labels.len(),m,&config,&mut scratch) <= needed { continue; }
+        if !vec_try_reserve(&mut found,1) || !vec_try_reserve(&mut masks,words) { return None; }
+        vec_push(&mut found,id);
+        for j in 0usize..words { vec_push(&mut masks,scratch[j]); }
+    }
     Some(())
 }
 
@@ -115,36 +189,23 @@ fn candidates(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], d: 
     let powers = features::terms(d,1)?;
     let n = labels.len();
     let seeds = if n < MAX_SEEDS { n } else { MAX_SEEDS };
-    let words = (n-1)/64+1;
     let binary = selectors(&rows,d);
     let mut near: Vec<usize> = vec_new();
     let mut distance: Vec<BigInt> = vec_new();
-    let mut scratch: Vec<u64> = vec_new();
     let mut same = [0usize;72];
-    if !vec_try_reserve(&mut near,n) || !vec_try_reserve(&mut distance,n)
-        || !vec_try_reserve(&mut scratch,words) { return None; }
+    if !vec_try_reserve(&mut near,n) || !vec_try_reserve(&mut distance,n) { return None; }
     for i in 0usize..n { vec_push(&mut near,i); vec_push(&mut distance,0); }
-    for j in 0usize..words { vec_push(&mut scratch,0); }
+    // Every successful local_fit appends exactly one leaf. Keep that
+    // order for the tie breaker when scoring them together below.
+    let first = nodes.len();
     for k in 0usize..seeds {
         let seed = k*(n/seeds)+k*(n%seeds)/seeds;
         let keep = neighbors(&rows,d,seed,binary,&mut near,&mut distance,&mut same);
-        let general = local_fit(&mut nodes,&mut terms,&rows,d,&labels,&powers,&near);
-        match general {
-            Some(id) => {
-                remember(&nodes,&terms,id,&rows,d,&labels,&config,&mut found,&mut masks,&mut scratch)?;
-            },
-            None => {},
-        }
+        let _general = local_fit(&mut nodes,&mut terms,&rows,d,&labels,&powers,&near);
         if keep == 0 { continue; }
-        let restricted = local_fit(&mut nodes,&mut terms,&rows,d,&labels,&powers,&same[0..keep]);
-        match restricted {
-            Some(id) => {
-                remember(&nodes,&terms,id,&rows,d,&labels,&config,&mut found,&mut masks,&mut scratch)?;
-            },
-            None => {},
-        }
+        let _restricted = local_fit(&mut nodes,&mut terms,&rows,d,&labels,&powers,&same[0..keep]);
     }
-    Some(())
+    remember(&nodes,&terms,first,&rows,d,&labels,&config,&mut found,&mut masks)
 }
 
 fn ones(x: u64) -> usize {
@@ -208,6 +269,25 @@ pub fn search(nodes: &mut Vec<Node>, terms: &mut Vec<Term>, rows: &[BigInt], d: 
     cover(labels.len(),&found,&masks,&mut planes,&mut fits,&mut unexplained)?;
     if unexplained.len() != 0 || planes.len() < 2 { return None; }
     planes_tree::tree(&mut nodes,&mut terms,&rows,d,&planes,&fits)
+}
+
+#[test]
+fn wide_plane_masks_truncate_before_clamping() uses alloc {
+    let scale = 1BigInt << 200;
+    let x: [BigInt;18] = [9,-10, 9,-6, 9,-4, 9,-3, 9,0, 9,3, 9,6, 9,9, 9,14];
+    let y: [BigInt;9] = [-2,-1,0,0,0,1,1,2,2];
+    let mut config = options::defaults();
+    config.range = domain::Axis { lo: -2, hi: 2, lower: true, upper: true };
+    let mut nodes: Vec<Node> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    let powers = [0u64,1,16];
+    let coeff: [BigInt;3] = [1,0,scale];
+    assert models::leaf(&mut nodes,&mut terms,&powers,&coeff,3*scale) == Some(0);
+    let mut found: Vec<usize> = vec_new();
+    let mut masks: Vec<u64> = vec_new();
+    assert remember(&nodes,&terms,0,&x,2,&y,&config,&mut found,&mut masks) == Some(());
+    // (1-3*scale)/(3*scale) truncates to zero. Only rows 2 and 6 miss.
+    assert found.len() == 1 && masks.len() == 1 && masks[0] == 0x1bb;
 }
 
 #[test]

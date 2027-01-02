@@ -1,0 +1,88 @@
+; Each projected constructor passes the original tag, fields and state.
+(thm ZbgArenaNode
+  (Pi node PaNode k BiI x MsWord y MsWord S MsState w MsWord T MsState
+    (-> (PnArenaCall node k x y S w T) (node k x y S w T)))
+  (fn node PaNode k BiI x MsWord y MsWord S MsState w MsWord T MsState
+      made (PnArenaCall node k x y S w T)
+    (let call (fn j BiI (node j x y S w T))
+      (made call
+        (fn pi (call BpPi) pi)
+        (fn lam (call BpLam) lam)
+        (fn bind (call BpLet) bind)
+        (fn app (call PaApp) app)))))
+
+; Preserve the state and name vector on every iteration. The APP node
+; receives the handle and exit state of the current argument.
+(thm ZbgArenaLoop
+  (Pi s ByteStream z BiI node PaNode R NeTree
+    (-> (NeApply s z node R) (NeApply s z (PnArenaCall node) R)))
+  (fn s ByteStream z BiI node PaNode R NeTree apply (NeApply s z node R)
+      d BiI i BiI k BiI f BiI l BiI a BiI b BiI j BiI
+      F RwAddr len BiI u BiI S MsState x MsWord H RwAddr mid BiI v BiI T MsState
+      y MsWord G RwAddr after BiI w BiI U MsState
+      entry (PsEntry s z d i k) open (BlAccept s z k BlOpen f) skip (BlSkip s z f l)
+      lt (BiLt l z) head (PsHead s z PkKey l a)
+      term (R (PtChild d) BiZ a b F len u S x H mid v T)
+      args (NeArgs s z (PnArenaCall node) R d BiZ b x H mid v T j y G after w U)
+    (apply d i k f l a b j F len u S x H mid v T y G after w U entry open skip lt head term
+      (fn P NeLoop end (NeEnd s z P) step (NeLoopStep s z node R d P)
+        (args P end
+          (fn n BiI p BiI h MsWord D RwAddr size BiI r BiI A MsState
+              start BiI stop BiI arg MsWord L RwAddr m BiI used BiI B MsState
+              t MsWord C MsState q BiI out MsWord E RwAddr last BiI c BiI V MsState
+              miss (BlReject s z p BlClose start) cap (BiLt n BpCap)
+              next (R (PtChild d) BiZ start stop D size r A arg L m used B)
+              make (PrApplyNode (PnArenaCall node) PaApp h arg B t C)
+              rest (P (BiS n) stop t L m used C q out E last c V)
+            (step n p h D size r A start stop arg L m used B t C q out E last c V
+              miss cap next (ZbgArenaNode node PaApp h arg B t C make) rest)))))))
+
+; The arrow arm always builds PI. A named binder uses its reader mode.
+; The atom, keyword and final-expression arms pass through unchanged.
+(thm ZbgArenaRules
+  (Pi s ByteStream z BiI g BiI op NvPut reserved (-> MdName Prop) read NeRead node PaNode R NeTree
+    (-> (NeRules s z g op reserved read node R)
+        (NeRules s z g op reserved read (PnArenaCall node) R)))
+  (fn s ByteStream z BiI g BiI op NvPut reserved (-> MdName Prop) read NeRead node PaNode R NeTree
+      rules (NeRules s z g op reserved read node R)
+    (let arena (PnArenaCall node)
+      (fn Q Prop take (-> (NeAtom s z g read R) (NeKey s z R) (NeApply s z arena R)
+            (NeFinal s z R) (NeMore s z op arena R) (NeNamedArm s z op reserved arena R) Q)
+        (rules Q
+          (fn atom (NeAtom s z g read R) key (NeKey s z R) apply (NeApply s z node R)
+              final (NeFinal s z R) more (NeMore s z op node R) named (NeNamedArm s z op reserved node R)
+            (take atom key (ZbgArenaLoop s z node R apply) final
+              (fn d BiI m BiI i BiI k BiI e BiI f BiI j BiI
+                  F RwAddr len BiI u BiI S MsState x MsWord H RwAddr mid BiI v BiI T MsState
+                  K RwAddr inner BiI count BiI y MsWord G RwAddr after BiI t BiI U MsState r BiI h MsWord V MsState
+                  entry (PsEntry s z d i k) first (R (PtChild d) BiZ k e F len u S x H mid v T)
+                  skip (BlSkip s z e f) keep (PsContinue s z m f)
+                  add (op H mid v PtArrowLo PtArrowHi McZero False K inner count)
+                  second (R (PtChild d) BpTail f j K inner count T y G after t U)
+                  pop (PtDrop PtArrowLeave t r) make (PrArrowNode arena m x y U h V)
+                (more d m i k e f j F len u S x H mid v T K inner count y G after t U r h V
+                  entry first skip keep add second pop (ZbgArenaNode node BpPi x y U h V make)))
+              (fn d BiI m BiI i BiI k BiI a BiI b BiI n MdName e BiI f BiI next BiI resume BiI j BiI
+                  F RwAddr len BiI u BiI S MsState x MsWord H RwAddr mid BiI v BiI T MsState
+                  K RwAddr inner BiI count BiI y MsWord G RwAddr after BiI t BiI U MsState r BiI h MsWord V MsState
+                  entry (PsEntry s z d i k) mode (BpBind m) token (BlWord s z k a b)
+                  slice (BnSlice s a b n) allowed (Not (reserved n))
+                  first (R (PtChild d) BiZ b e F len u S x H mid v T)
+                  add (op H mid v (PtNamedLo a b) (PtNamedHi a b) McZero False K inner count)
+                  skip (BlSkip s z e f) lt (BiLt f z) pick (PtPick s z m f next resume)
+                  second (R (PtChild d) next resume j K inner count T y G after t U)
+                  pop (PtDrop PtLeave t r) make (PrNamedNode arena m x y U h V)
+                (named d m i k a b n e f next resume j F len u S x H mid v T K inner count y G after t U r h V
+                  entry mode token slice allowed first add skip lt pick second pop
+                  (ZbgArenaNode node m x y U h V make))))))))))
+
+(thm ZbgArena
+  (Pi s ByteStream z BiI g BiI op NvPut reserved (-> MdName Prop) read NeRead node PaNode
+      d BiI m BiI i BiI j BiI F RwAddr len BiI u BiI S MsState x MsWord G RwAddr after BiI v BiI T MsState
+    (-> (NeCall s z g op reserved read (PnArenaCall node) d m i j F len u S x G after v T)
+        (NeCall s z g op reserved read node d m i j F len u S x G after v T)))
+  (fn s ByteStream z BiI g BiI op NvPut reserved (-> MdName Prop) read NeRead node PaNode
+      d BiI m BiI i BiI j BiI F RwAddr len BiI u BiI S MsState x MsWord G RwAddr after BiI v BiI T MsState
+      run (NeCall s z g op reserved read (PnArenaCall node) d m i j F len u S x G after v T)
+      R NeTree rules (NeRules s z g op reserved read node R)
+    (run R (ZbgArenaRules s z g op reserved read node R rules))))

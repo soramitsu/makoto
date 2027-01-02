@@ -1,0 +1,71 @@
+; rec_type allocates only BOUND 0 through BOUND 3. The last index needs
+; an inert row but no successor equation at that row.
+(def ZclRange (-> RwKey RwAddr BiI Prop)
+  (fn key RwKey word RwAddr bound BiI
+    (let K (PzIndexKey key word)
+      (And (Pi i BiI (-> (BiNat i) (BiLe i bound) (PzInert (K i))))
+        (And (McSame (PzBuild (K BiZ)) KTop)
+          (Pi i BiI (-> (BiNat i) (BiLt i bound)
+                        (McSame (PzBuild (K (BiS i))) (KUp (PzBuild (K i)))))))))))
+(def ZclIndices (-> RwKey RwAddr Prop)
+  (fn key RwKey word RwAddr (ZclRange key word Pk3)))
+
+; The index decoder uses McZero for the unused operand. The recursor
+; emits word BiZ there. Transport that operand at the boundary.
+(thm ZclIndex0
+  (Pi key RwKey word RwAddr
+    (-> (ZclIndices key word) (McWordEq (word BiZ) McZero)
+        (ZbnAtom key (word Pk2) (word BiZ) (word BiZ) KTop)))
+  (fn key RwKey word RwAddr indices (ZclIndices key word) empty (McWordEq (word BiZ) McZero)
+    (let K (PzIndexKey key word) (let D (fn i BiI (PzBuild (K i)))
+    (let zero (McSame (D BiZ) KTop)
+    (let step (Pi i BiI (-> (BiNat i) (BiLt i Pk3) (McSame (D (BiS i)) (KUp (D i)))))
+    (let goal (fn y MsWord (ZbnAtom key (word Pk2) (word BiZ) y KTop))
+      (indices (goal (word BiZ))
+        (fn inert (Pi i BiI (-> (BiNat i) (BiLe i Pk3) (PzInert (K i)))) eq (And zero step)
+          (McBack (word BiZ) McZero empty goal
+            (pair (PzInert (K BiZ)) zero
+              (inert BiZ (BiSelf BiZ) (BiNext BiZ Pk2 (IyTwo BiZ BiZ (BiSelf BiZ))))
+              (left zero step eq))))))))))))
+
+; Apply exactly one successor equation at the preceding natural index.
+(thm ZclIndexStep
+  (Pi key RwKey word RwAddr i BiI t KT
+    (-> (ZclIndices key word) (McWordEq (word BiZ) McZero) (BiNat i) (BiLt i Pk3)
+        (ZbnAtom key (word Pk2) (word i) (word BiZ) t)
+        (ZbnAtom key (word Pk2) (word (BiS i)) (word BiZ) (KUp t))))
+  (fn key RwKey word RwAddr i BiI t KT indices (ZclIndices key word) empty (McWordEq (word BiZ) McZero)
+      nat (BiNat i) small (BiLt i Pk3) prior (ZbnAtom key (word Pk2) (word i) (word BiZ) t)
+    (let K (PzIndexKey key word) (let D (fn j BiI (PzBuild (K j)))
+    (let zero (McSame (D BiZ) KTop)
+    (let step (Pi j BiI (-> (BiNat j) (BiLt j Pk3) (McSame (D (BiS j)) (KUp (D j)))))
+    (let goal (fn y MsWord (ZbnAtom key (word Pk2) (word (BiS i)) y (KUp t)))
+    (let raw (empty (fn y MsWord (ZbnAtom key (word Pk2) (word i) y t)) prior)
+    (let decoded (right (PzInert (K i)) (McSame (D i) t) raw)
+      (indices (goal (word BiZ))
+        (fn inert (Pi j BiI (-> (BiNat j) (BiLe j Pk3) (PzInert (K j)))) eq (And zero step)
+          (McBack (word BiZ) McZero empty goal
+            (pair (PzInert (K (BiS i))) (McSame (D (BiS i)) (KUp t))
+              (inert (BiS i) (BiNext BiZ i nat) small)
+              (decoded (fn a KT (McSame (D (BiS i)) (KUp a))) (right zero step eq i nat small)))))))))))))))
+(thm ZclIndex1
+  (Pi key RwKey word RwAddr
+    (-> (ZclIndices key word) (McWordEq (word BiZ) McZero)
+        (ZbnAtom key (word Pk2) (word Pk1) (word BiZ) (KUp KTop))))
+  (fn key RwKey word RwAddr indices (ZclIndices key word) empty (McWordEq (word BiZ) McZero)
+    (ZclIndexStep key word BiZ KTop indices empty
+      (BiSelf BiZ) (IyTwo Pk1 Pk1 (BiSelf Pk1)) (ZclIndex0 key word indices empty))))
+(thm ZclIndex2
+  (Pi key RwKey word RwAddr
+    (-> (ZclIndices key word) (McWordEq (word BiZ) McZero)
+        (ZbnAtom key (word Pk2) (word Pk2) (word BiZ) (KUp (KUp KTop)))))
+  (fn key RwKey word RwAddr indices (ZclIndices key word) empty (McWordEq (word BiZ) McZero)
+    (ZclIndexStep key word Pk1 (KUp KTop) indices empty
+      (BiNext BiZ BiZ (BiSelf BiZ)) (BiNext Pk2 Pk2 (BiSelf Pk2)) (ZclIndex1 key word indices empty))))
+(thm ZclIndex3
+  (Pi key RwKey word RwAddr
+    (-> (ZclIndices key word) (McWordEq (word BiZ) McZero)
+        (ZbnAtom key (word Pk2) (word Pk3) (word BiZ) (KUp (KUp (KUp KTop))))))
+  (fn key RwKey word RwAddr indices (ZclIndices key word) empty (McWordEq (word BiZ) McZero)
+    (ZclIndexStep key word Pk2 (KUp (KUp KTop)) indices empty
+      (IyTwo BiZ BiZ (BiSelf BiZ)) (BiSelf Pk3) (ZclIndex2 key word indices empty))))

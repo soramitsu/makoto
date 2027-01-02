@@ -140,20 +140,24 @@
   <div class="wrap">
     <div class="head">
     <h2 id="first-h">Return the first word of a slice</h2>
-      <p>Both functions return a copy of the first word, or <code>None</code> for an empty slice. Read the Makoto <code>ensures</code> clause as a caller would. If you get <code>None</code>, you know the slice was empty.</p>
+      <p>In Rust, the slice method <code>first</code> borrows the first element. Here we copy a 32-bit word so the caller can keep it after the borrow ends. Both Makoto versions check the length before indexing. The second also tells callers exactly when they get <code>None</code>.</p>
     </div>
     <div class="compare">
       <figure>
 <div class="code-file">
-  <div class="code-bar"><span>Rust</span></div>
-<pre><code class="language-rust">fn first(data: &amp;[u32]) -&gt; Option&lt;u32&gt; {
-    data.first().copied()
+  <div class="code-bar"><span>Makoto · Body only</span></div>
+<pre><code class="language-makoto">fn first(data: &amp;[u32]) -&gt; Option&lt;u32&gt; {
+    if data.len() == 0 {
+        None
+    } else {
+        Some(data[0])
+    }
 }</code></pre>
 </div>
       </figure>
       <figure class="mk">
 <div class="code-file">
-  <div class="code-bar"><span>Makoto</span></div>
+  <div class="code-bar"><span>Makoto · With a contract</span></div>
 <pre><code class="language-makoto">fn first(data: &amp;[u32]) -&gt; Option&lt;u32&gt;
     ensures match result {
         Some(x) =&gt; data.len() &gt; 0 &amp;&amp; x == data[0],
@@ -165,7 +169,7 @@
 </div>
       </figure>
     </div>
-    <p class="after">Change the Makoto <code>else</code> branch to return <code>None</code>. The return type still fits. The compiler refuses the change because the branch handles a nonempty slice and the contract allows <code>None</code> only for an empty one.</p>
+    <p class="after">In each version, change the <code>else</code> branch to return <code>None</code>. The return type still fits. Only the second version rules out the change. That branch handles a nonempty slice, and the contract allows <code>None</code> only for an empty one.</p>
   </div>
 </section>
 
@@ -173,34 +177,10 @@
   <div class="wrap">
     <div class="head">
       <h2 id="midpoint-h">One function, two compilers</h2>
-      <p>Both functions return the midpoint of two 32-bit numbers. Rust compiles this one. Makoto refuses it, because <code>lo + hi</code> can overflow.</p>
+      <p>The midpoint of two equal numbers should be that same number. Try adding the largest <code>u32</code> to itself before dividing by two. The sum needs 33 bits. In the original Rust 1.94.1 comparison, the optimized build returned 2,147,483,647 instead of 4,294,967,295. The debug build panicked on the addition.</p>
+      <p>Makoto checks the addition for every permitted pair of inputs, even though <code>main</code> calls the function only with 2 and 9.</p>
     </div>
     <div class="compare">
-      <figure>
-<div class="code-file">
-  <div class="code-bar"><span>mid.rs</span></div>
-<pre><code class="language-rust">/// The midpoint of `lo` and `hi`, rounded down.
-fn midpoint(lo: u32, hi: u32) -&gt; u32 {
-    (lo + hi) / 2
-}
-
-fn main() {
-    println!("{}", midpoint(2, 9));
-    println!("{}", midpoint(u32::MAX, u32::MAX));
-}</code></pre>
-</div>
-<div class="code-file log">
-  <div class="code-bar"><span>Terminal</span></div>
-<pre><code class="language-console">$ rustc -O mid.rs &amp;&amp; ./mid
-5
-2147483647
-$ rustc mid.rs &amp;&amp; ./mid
-5
-thread 'main' panicked at mid.rs:3:5:
-attempt to add with overflow</code></pre>
-</div>
-        <figcaption>With <code>-O</code>, the overflow wraps and the midpoint of two equal numbers comes out wrong. A debug build panics at run time. Built with rustc 1.94.1. The panic message is abridged.</figcaption>
-      </figure>
       <figure class="mk">
 <div class="code-file">
   <div class="code-bar"><span>src/main.mkt</span></div>
@@ -216,6 +196,8 @@ fn main()
     println();
 }</code></pre>
 </div>
+      </figure>
+      <figure>
 <div class="code-file log">
   <div class="code-bar"><span>Terminal</span></div>
 <pre><code class="language-console">$ kamotsu check

@@ -31,7 +31,7 @@ pub struct Node {
     leaves: usize,
 }
 
-fn cost(x: BigInt) -> usize { domain::bits(x)+1 }
+fn cost(x: BigInt) -> usize { linear::length(x)+1 }
 
 fn total_degree(power: u64) -> usize {
     let mut p = power;
@@ -177,13 +177,88 @@ pub fn predict(nodes: &[Node], terms: &[Term], id: usize, x: &[BigInt]) -> Optio
     let n = nodes[at];
     let raw = value(&nodes,&terms,at,&x)?;
     if n.divisor == 1 { return Some(raw); }
-    Some(quotient::divide(raw,n.divisor))
+    Some(raw/n.divisor)
+}
+
+// A single wide formula may be scored on the entire training set many
+// times. Keep only its coefficients, one input row, and the running
+// error statistics. The terms are evaluated independently of fitting.
+fn score_formula(n: Node, terms: &[Term], rows: &[BigInt], d: usize, labels: &[BigInt],
+                 range: &Axis) -> Option<Score> uses alloc {
+    let x = linear::width(&rows);
+    let mut largest = domain::abs(n.constant);
+    if n.divisor > largest { largest = n.divisor; }
+    for j in n.start..n.end {
+        let t = terms[j];
+        if d < 16 && (t.power >> ((4*d) as u32)) != 0 { return None; }
+        if domain::abs(t.coefficient) > largest { largest = domain::abs(t.coefficient); }
+    }
+    let m = (linear::length(largest)+63)/64;
+    let y = linear::width(&labels);
+    let bounds: [BigInt;2] = [range.lo,range.hi];
+    let z = linear::width(&bounds);
+    // A product has at most m + degree*x words. Allow one word each
+    // for summing terms, taking the difference and accumulating rows.
+    let stride = m+n.degree*x+y+z+3;
+    let intercept = d+n.end-n.start;
+    let den = intercept+1;
+    let low = den+1;
+    let high = low+1;
+    let label = high+1;
+    let sum = label+1;
+    let factor = sum+1;
+    let temp = factor+1;
+    let error = temp+1;
+    let worst = error+1;
+    let total = worst+1;
+    let mut w = linear::work(d,x,total+1-d,stride)?;
+    for j in n.start..n.end {
+        let t = terms[j];
+        linear::load(&mut w,d+j-n.start,m,t.coefficient);
+    }
+    linear::load(&mut w,intercept,m,n.constant);
+    linear::load(&mut w,den,m,n.divisor);
+    linear::load(&mut w,low,z,range.lo);
+    linear::load(&mut w,high,z,range.hi);
+    let mut exact = 0usize;
+    for i in 0usize..labels.len() {
+        for k in 0usize..d { linear::load(&mut w,k,x,rows[i*d+k]); }
+        linear::assign(&mut w,sum,intercept);
+        for j in n.start..n.end {
+            let t = terms[j];
+            let mut power = t.power;
+            linear::assign(&mut w,factor,d+j-n.start);
+            for k in 0usize..d {
+                if power == 0 { break; }
+                for count in 0usize..((power & 15) as usize) {
+                    linear::multiply(&mut w,temp,factor,k);
+                    linear::exchange(&mut w,temp,factor);
+                }
+                power >>= 4;
+            }
+            linear::add(&mut w,sum,factor,false);
+        }
+        linear::divide(&mut w,error,sum,den);
+        if range.lower && linear::less(&w,error,low) { linear::assign(&mut w,error,low); }
+        if range.upper && linear::less(&w,high,error) { linear::assign(&mut w,error,high); }
+        linear::load(&mut w,label,y,labels[i]);
+        linear::add(&mut w,error,label,true);
+        if linear::empty(&w,error) { exact += 1; continue; }
+        if linear::negative(&w,error) { linear::negate(&mut w,error); }
+        if linear::compare(&w,error,worst) > 0 { linear::assign(&mut w,worst,error); }
+        linear::add(&mut w,total,error,false);
+    }
+    Some(Score { exact: exact, max_error: linear::read(&w,worst), total_error: linear::read(&w,total) })
 }
 
 pub fn score(nodes: &[Node], terms: &[Term], id: usize, rows: &[BigInt], d: usize, labels: &[BigInt],
-             range: &Axis) -> Option<Score> {
+             range: &Axis) -> Option<Score> uses alloc {
     if id >= nodes.len() || d == 0 || d > 16 || rows.len()%d != 0
         || rows.len()/d != labels.len() || sampler::is_empty(&range) { return None; }
+    let n = nodes[id];
+    if n.leaf && n.size > 128 && labels.len() > 0 {
+        return score_formula(n,&terms,&rows,d,&labels,&range);
+    }
     let mut s = Score { exact: 0, max_error: 0, total_error: 0 };
     for i in 0usize..labels.len() {
         let raw = predict(&nodes,&terms,id,&rows[i*d..(i+1)*d])?;

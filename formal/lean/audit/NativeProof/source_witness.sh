@@ -8,7 +8,7 @@ root=$(CDPATH='' cd "$formal/../.." && pwd -P)
 usage() {
     echo 'Usage: source_witness.sh [--kamotsu PATH] [--runner PATH] [--lean-path PATH]'
 }
-cli=${KAMOTSU:-$root/target/debug/kamotsu}
+cli=${KAMOTSU:-kamotsu}
 runner=
 modules=$formal/.lake/build/lib/lean
 while [[ $# -gt 0 ]]; do

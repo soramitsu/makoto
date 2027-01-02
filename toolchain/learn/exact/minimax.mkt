@@ -1,7 +1,7 @@
 // Exact minimax fit by dual simplex. Each column is one signed row
 // followed by 1. The last column of the basis inverse gives nonnegative
 // weights summing to 1, so their signed objective is a lower bound.
-use domain::abs;
+use linear::Workspace;
 
 #[derive(Copy)]
 pub struct Fit {
@@ -14,148 +14,167 @@ pub struct Fit {
 const MAX_PIVOTS: usize = 400;
 const STALLED: usize = 24;
 
-// Encode (observation, sign) in the same order as the ratio tie break.
-// The negative copy of the first row and its positive copy each have
-// initial weight 1/2. The other starting columns have weight zero.
-fn signed(column: usize, x: BigInt) -> BigInt {
-    if column%2 == 0 { -x } else { x }
+// The immutable matrix and labels use one short slot per entry. The
+// inverse, multipliers (including the level), direction, determinant and
+// three scratch values use wider slots independent of the pivot count.
+#[derive(Copy)]
+struct Layout {
+    n: usize,
+    count: usize,
+    labels: usize,
+    basis: usize,
+    coeff: usize,
+    direction: usize,
+    divisor: usize,
+    temp: usize,
 }
 
-fn initial(matrix: &[BigInt], rows: &[usize], count: usize,
-           columns: &mut Vec<usize>, basis: &mut Vec<BigInt>) -> Option<BigInt> uses alloc {
-    let d = rows.len();
-    if d == 0 || d > count || count > usize::MAX/2 { return None; }
-    if matrix.len()/d != count || matrix.len()%d != 0 { return None; }
-    let n = d+1;
-    if n > usize::MAX/n || !vec_try_reserve(&mut columns,n) { return None; }
-    for j in 0usize..d {
-        if rows[j] >= count { return None; }
-        if j == 0 { vec_push(&mut columns,2*rows[j]); }
-        vec_push(&mut columns,2*rows[j]+1);
+// Encode each signed column by twice the row plus its positive sign bit.
+// The negative and positive copies of the first row start with weight 1/2.
+fn initial(w: &mut Workspace, t: &Layout, rows: &[usize], columns: &mut Vec<usize>) -> Option<()> uses alloc {
+    let n = t.n;
+    let d = n-1;
+    let a = t.basis+n*n;
+    if !vec_try_reserve(&mut columns,n) { return None; }
+    for i in 0usize..d {
+        if rows[i] >= t.count { return None; }
+        if i == 0 { vec_push(&mut columns,2*rows[i]); }
+        vec_push(&mut columns,2*rows[i]+1);
     }
-    let mut a: Vec<BigInt> = vec_new();
-    let mut identity: Vec<BigInt> = vec_new();
-    if !vec_try_reserve(&mut a,n*n) || !vec_try_reserve(&mut identity,n*n) { return None; }
     for i in 0usize..n {
         for j in 0usize..n {
             let col = columns[j];
-            let mut x = 1BigInt;
-            if i != d { x = signed(col,matrix[(col/2)*d+i]); }
-            vec_push(&mut a,x);
-            let b = if i == j { 1BigInt } else { 0BigInt };
-            vec_push(&mut identity,b);
+            let id = a+i*n+j;
+            if i == d { linear::load(&mut w,id,1,1); }
+            else {
+                linear::assign(&mut w,id,(col/2)*d+i);
+                if col%2 == 0 { linear::negate(&mut w,id); }
+            }
+        }
+        linear::load(&mut w,t.basis+i*n+i,1,1);
+    }
+    let det = linear::eliminate(&mut w,a,t.basis,n,n,t.temp)?;
+    linear::assign(&mut w,t.divisor,det);
+    Some(())
+}
+
+// Coefficients and the dual objective share a positive divisor.
+fn multipliers(w: &mut Workspace, t: &Layout, columns: &[usize]) {
+    for j in 0usize..t.n {
+        linear::zero(&mut w,t.coeff+j);
+        for i in 0usize..t.n {
+            linear::multiply(&mut w,t.temp,t.labels+columns[i]/2,t.basis+i*t.n+j);
+            linear::add(&mut w,t.coeff+j,t.temp,columns[i]%2 == 0);
         }
     }
-    linear::solve(&a,&identity,n,&mut basis)
-}
-
-fn product(a: &[BigInt], b: &[BigInt]) -> BigInt {
-    let mut value = 0BigInt;
-    for j in 0usize..a.len() { value += a[j]*b[j]; }
-    value
-}
-
-// Compute coefficients and the dual objective over the same divisor.
-fn multipliers(basis: &[BigInt], columns: &[usize], labels: &[BigInt],
-               coeff: &mut [BigInt]) -> BigInt {
-    let n = columns.len();
-    for j in 0usize..coeff.len() { coeff[j] = 0; }
-    let mut level = 0BigInt;
-    for i in 0usize..n {
-        let weight = signed(columns[i],labels[columns[i]/2]);
-        for j in 0usize..coeff.len() { coeff[j] += weight*basis[i*n+j]; }
-        level += weight*basis[i*n+n-1];
-    }
-    level
 }
 
 // The first violation in row order replaces the largest violation
 // after a run of degenerate pivots (Bland's rule).
-fn entering(matrix: &[BigInt], labels: &[BigInt], coeff: &[BigInt],
-            divisor: BigInt, level: BigInt, stalled: usize) -> Option<usize> {
-    let d = coeff.len();
-    let mut worst = level;
-    let mut col = 0usize;
-    for i in 0usize..labels.len() {
-        let residual = labels[i]*divisor-product(&coeff,&matrix[i*d..(i+1)*d]);
-        let size = abs(residual);
-        if size > worst {
-            worst = size;
-            col = 2*i;
-            if residual > 0 { col += 1; }
+fn entering(w: &mut Workspace, t: &Layout, stalled: usize) -> Option<usize> {
+    let d = t.n-1;
+    let residual = t.temp+1;
+    let worst = t.temp+2;
+    linear::assign(&mut w,worst,t.coeff+d);
+    let mut col: Option<usize> = None;
+    for i in 0usize..t.count {
+        linear::multiply(&mut w,residual,t.labels+i,t.divisor);
+        for j in 0usize..d {
+            linear::multiply(&mut w,t.temp,i*d+j,t.coeff+j);
+            linear::add(&mut w,residual,t.temp,true);
+        }
+        if linear::compare(&w,residual,worst) > 0 {
+            let sign = if linear::negative(&w,residual) { 0usize } else { 1usize };
+            col = Some(2*i+sign);
             if stalled >= STALLED { break; }
+            linear::exchange(&mut w,worst,residual);
         }
     }
-    if worst == level { return None; }
-    Some(col)
+    col
 }
 
-// The convexity row guarantees a positive entry in the direction.
 // Compare ratios by cross multiplication, then by signed column index.
-fn leaving(basis: &[BigInt], columns: &[usize], col: usize, x: &[BigInt],
-           direction: &mut [BigInt]) -> Option<usize> {
-    let n = columns.len();
-    let d = x.len();
+fn leaving(w: &mut Workspace, t: &Layout, columns: &[usize], col: usize) -> Option<usize> {
+    let n = t.n;
+    let d = n-1;
+    let x = (col/2)*d;
     let mut best = n;
     for i in 0usize..n {
-        let dot = product(&x,&basis[i*n..i*n+d]);
-        let weight = basis[i*n+d];
-        if weight < 0 { return None; }
-        let step = signed(col,dot)+weight;
-        direction[i] = step;
-        if step <= 0 { continue; }
+        let weight = t.basis+i*n+d;
+        if linear::negative(&w,weight) { return None; }
+        let step = t.direction+i;
+        linear::assign(&mut w,step,weight);
+        for j in 0usize..d {
+            linear::multiply(&mut w,t.temp,x+j,t.basis+i*n+j);
+            linear::add(&mut w,step,t.temp,col%2 == 0);
+        }
+        if linear::negative(&w,step) || linear::empty(&w,step) { continue; }
         if best == n { best = i; continue; }
-        let a = weight*direction[best];
-        let b = basis[best*n+d]*step;
-        if a < b || (a == b && columns[i] < columns[best]) { best = i; }
+        linear::multiply(&mut w,t.temp,weight,t.direction+best);
+        linear::multiply(&mut w,t.temp+1,t.basis+best*n+d,step);
+        let order = linear::compare(&w,t.temp,t.temp+1);
+        if order < 0 || (order == 0 && columns[i] < columns[best]) { best = i; }
     }
     if best == n { return None; }
     Some(best)
 }
 
-// The pivot row stays fixed. All other entries of the inverse are
-// rescaled to the new positive determinant with no rounding.
-fn update(basis: &mut [BigInt], direction: &[BigInt], r: usize, divisor: BigInt) -> Option<BigInt> {
-    let n = direction.len();
-    let pivot = direction[r];
+// Keep the pivot row fixed, rescaling all other rows exactly.
+fn update(w: &mut Workspace, t: &Layout, r: usize) -> Option<()> {
+    let n = t.n;
     for i in 0usize..n {
         if i == r { continue; }
         for j in 0usize..n {
-            let a = basis[i*n+j]*pivot-direction[i]*basis[r*n+j];
-            let value = linear::exact(a,divisor)?;
-            basis[i*n+j] = value;
+            linear::reduce(&mut w,t.basis+i*n+j,t.direction+r,t.direction+i,
+                t.basis+r*n+j,t.divisor,t.temp)?;
         }
     }
-    Some(pivot)
+    linear::assign(&mut w,t.divisor,t.direction+r);
+    Some(())
+}
+
+fn layout(count: usize, d: usize) -> Option<Layout> {
+    if d == 0 || d > count || count > usize::MAX/2 { return None; }
+    let n = d+1;
+    if n > usize::MAX/n || n*n > (usize::MAX-4)/4 { return None; }
+    let size = 2*n*n+2*n+4;
+    if count > (usize::MAX-size)/n { return None; }
+    let basis = n*count;
+    let coeff = basis+2*n*n;
+    let t = Layout { n: n, count: count, labels: count*d, basis: basis, coeff: coeff,
+                     direction: coeff+n, divisor: coeff+2*n, temp: coeff+2*n+1 };
+    Some(t)
 }
 
 fn limited(matrix: &[BigInt], labels: &[BigInt], rows: &[usize], budget: usize,
-           out: &mut [BigInt])
-        -> Option<Fit> uses alloc {
-    let mut columns: Vec<usize> = vec_new();
-    if out.len() != rows.len() { return None; }
-    let mut basis: Vec<BigInt> = vec_new();
-    let mut divisor = initial(&matrix,&rows,labels.len(),&mut columns,&mut basis)?;
+           out: &mut [BigInt]) -> Option<Fit> uses alloc {
     let d = rows.len();
-    let mut coeff: Vec<BigInt> = vec_new();
-    let mut direction: Vec<BigInt> = vec_new();
-    if !vec_try_reserve(&mut coeff,d) || !vec_try_reserve(&mut direction,d+1) { return None; }
-    for j in 0usize..d { vec_push(&mut coeff,0); }
-    for j in 0usize..d+1 { vec_push(&mut direction,0); }
+    let t = layout(labels.len(),d)?;
+    if out.len() != d || matrix.len() != t.labels { return None; }
+    let xs = linear::width(&matrix);
+    let ys = linear::width(&labels);
+    let m = if xs > ys { xs } else { ys };
+    let size = linear::stride(t.n,m)?;
+    let mut w = linear::work(t.basis,m,t.temp+3-t.basis,size)?;
+    for i in 0usize..matrix.len() { linear::load(&mut w,i,xs,matrix[i]); }
+    for i in 0usize..labels.len() { linear::load(&mut w,t.labels+i,ys,labels[i]); }
+    let mut columns: Vec<usize> = vec_new();
+    initial(&mut w,&t,&rows,&mut columns)?;
     let mut stalled = 0usize;
     let mut optimal = false;
-    let mut level = multipliers(&basis,&columns,&labels,&mut coeff);
+    multipliers(&mut w,&t,&columns);
     for turn in 0usize..budget {
-        let next = entering(&matrix,&labels,&coeff,divisor,level,stalled);
+        let next = entering(&mut w,&t,stalled);
         let col = match next { Some(v) => v, None => { optimal = true; break; }, };
-        let start = (col/2)*d;
-        let r = leaving(&basis,&columns,col,&matrix[start..start+d],&mut direction)?;
-        if basis[r*(d+1)+d] == 0 { stalled += 1; } else { stalled = 0; }
-        divisor = update(&mut basis,&direction,r,divisor)?;
+        let r = leaving(&mut w,&t,&columns,col)?;
+        if linear::empty(&w,t.basis+r*t.n+d) { stalled += 1; } else { stalled = 0; }
+        update(&mut w,&t,r)?;
         columns[r] = col;
-        level = multipliers(&basis,&columns,&labels,&mut coeff);
+        multipliers(&mut w,&t,&columns);
     }
-    for i in 0usize..d { out[i] = coeff[i]; }
+    for i in 0usize..d { out[i] = linear::read(&w,t.coeff+i); }
+    let level = linear::read(&w,t.coeff+d);
+    let divisor = linear::read(&w,t.divisor);
     let fitted = Fit { level: level, divisor: divisor, optimal: optimal };
     Some(fitted)
 }
@@ -179,9 +198,12 @@ fn bounded() -> Option<()> uses alloc {
     assert full.optimal && full.level == full.divisor*4 && out[0] == full.divisor*5;
     // An earlier, smaller violation wins after enough stalled pivots.
     let other: [BigInt;3] = [1,3,9];
-    let zero: [BigInt;1] = [0];
-    assert entering(&x,&other,&zero,1,0,0) == Some(5usize);
-    assert entering(&x,&other,&zero,1,0,STALLED) == Some(1usize);
+    let t = layout(3,1)?;
+    let mut w = linear::work(t.basis,1,t.temp+3-t.basis,6)?;
+    for i in 0usize..3 { linear::load(&mut w,t.labels+i,1,other[i]); }
+    linear::load(&mut w,t.divisor,1,1);
+    assert entering(&mut w,&t,0) == Some(5usize);
+    assert entering(&mut w,&t,STALLED) == Some(1usize);
     Some(())
 }
 

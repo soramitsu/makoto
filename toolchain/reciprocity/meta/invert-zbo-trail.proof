@@ -1,0 +1,58 @@
+; A finite sequence of edits may clear the root's type slot, but
+; no step can install a type pointer there. Other writes are allowed.
+(def ZboTrail (-> MsWord MsState MsState Prop)
+  (fn root MsWord A MsState B MsState
+    (Pi P McInv
+      (-> (P A)
+          (Pi S MsState T MsState put McRel
+            (-> (P S) (McEdit S T put) (Pi v MsWord (Not (put McI root v))) (P T)))
+          (P B)))))
+
+(thm ZboStart
+  (Pi root MsWord A MsState (ZboTrail root A A))
+  (fn root MsWord A MsState P McInv base (P A)
+      step (Pi S MsState T MsState put McRel
+        (-> (P S) (McEdit S T put) (Pi v MsWord (Not (put McI root v))) (P T)))
+    base))
+
+(thm ZboStep
+  (Pi root MsWord A MsState B MsState C MsState put McRel
+    (-> (ZboTrail root A B) (McEdit B C put)
+        (Pi v MsWord (Not (put McI root v))) (ZboTrail root A C)))
+  (fn root MsWord A MsState B MsState C MsState put McRel
+      trail (ZboTrail root A B) edit (McEdit B C put)
+      other (Pi v MsWord (Not (put McI root v)))
+      P McInv base (P A)
+      step (Pi S MsState T MsState write McRel
+        (-> (P S) (McEdit S T write) (Pi v MsWord (Not (write McI root v))) (P T)))
+    (step B C put (trail P base step) edit other)))
+
+(thm ZboPrefix
+  (Pi root MsWord A MsState B MsState
+    (-> (ZboTrail root A B) (McPrefix A B)))
+  (fn root MsWord A MsState B MsState trail (ZboTrail root A B)
+    (trail (McPrefix A) (PnIdentity A)
+      (fn S MsState T MsState put McRel
+          prior (McPrefix A S) edit (McEdit S T put) other (Pi v MsWord (Not (put McI root v)))
+        (edit (McPrefix A T)
+          (fn grow (McExtend S T) types (McSet S T McTypeAt (put McI))
+              heads (McSet S T McHeadAt (put McW)) flags (McMark S T (put McC))
+            (McPrefixes A S T prior (McOld S T grow))))))))
+
+; A nonzero pointer at the end must already have been present at
+; the start. This implication runs backwards because clears are allowed.
+(thm ZboPast
+  (Pi root MsWord A MsState B MsState v MsWord
+    (-> (ZboTrail root A B) (McPointer McTypeAt B root v) (McPointer McTypeAt A root v)))
+  (fn root MsWord A MsState B MsState v MsWord trail (ZboTrail root A B)
+    (let ptr (fn X MsState (McPointer McTypeAt X root v))
+    (let back (fn X MsState (-> (ptr X) (ptr A)))
+      (trail back (fn initial (ptr A) initial)
+        (fn S MsState T MsState put McRel
+            prior (back S) edit (McEdit S T put) other (Pi y MsWord (Not (put McI root y)))
+          (edit (back T)
+            (fn grow (McExtend S T) types (McSet S T McTypeAt (put McI))
+                heads (McSet S T McHeadAt (put McW)) flags (McMark S T (put McC))
+                pointer (ptr T)
+              (McSetPointer S T McTypeAt (put McI) (McOld S T grow) types root v pointer
+                (ptr A) prior (fn added (put McI root v) (other v added (ptr A))))))))))))

@@ -10,7 +10,7 @@ first. From the repository root run
 
 ```sh
 bash formal/lean/audit/NativeProof/core_witness.sh
-bash formal/lean/audit/NativeProof/source_witness.sh --kamotsu "$PWD/target/debug/kamotsu"
+bash formal/lean/audit/NativeProof/source_witness.sh --kamotsu "$PWD/target/makoto/bin/kamotsu"
 ```
 
 The Core audit uses the reviewed digest in

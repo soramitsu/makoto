@@ -376,7 +376,9 @@ use `std::statistics`, `std::bigint` and `std::uint`. The package driver follows
 the original sources and binds implementations, contracts and proof
 companions to the source lock. The [carried files](tools/standard.mkt)
 are generated from the standard library at qualification time. No external
-copy is needed by an installed driver. The [retirement inventory](../docs/rust-retirement.md)
+copy is needed by an installed driver. Some modules are kept at an
+[older text](maintainer/standard-older.txt) because `makoto-derive`
+establishes more of it or because a test pins its independent archive. The [retirement inventory](../docs/rust-retirement.md)
 records which changes still need qualification. To compare the frozen
 table with a checkout, run the following command from the repository root.
 
@@ -2392,8 +2394,9 @@ statement file as an additional argument after the package, the audit checks
 the definitions, prelude and toolchain bindings, recomputes each goal digest
 and tries to establish the supplied statements by typed evaluation, congruence
 and bounded arithmetic. It counts those proofs separately. They do not validate
-the original selector derivations. The observer still
-uses Rust to regenerate Core and Ukehi goals and to lower them to graphs.
+the original selector derivations. The observer
+uses the front end and the goal translation of the toolchain to regenerate
+Core and Ukehi goals and to lower them to graphs.
 The Makoto audit trusts the graph inputs. It cannot establish their
 correspondence to source, interpret policy, verify a signature or
 reproduce the production executable. Use `kamotsu verify` for a release.

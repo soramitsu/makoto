@@ -3,103 +3,210 @@ use models::Term;
 // Shorten a rational fit within its error budget, then center the
 // intercept for the actual truncating integer division.
 use domain::abs;
-use quotient::divide;
 use options::Config;
 
 fn floor(x: BigInt, d: BigInt) -> BigInt {
-    let q = divide(x,d);
+    let q = x/d;
     if q*d > x { q-1 } else { q }
 }
 
-fn nearest(n: BigInt, d: BigInt) -> BigInt { floor(n*2+d,d*2) }
-
-// Intersect the admissible dividends. At zero the interval extends on
-// both sides, because the language truncates negative quotients toward zero.
-fn intercept(sums: &[BigInt], labels: &[BigInt], d: BigInt, error: BigInt) -> Option<BigInt> {
-    let mut first = 0BigInt;
-    let mut last = 0BigInt;
-    for i in 0usize..labels.len() {
-        let low = labels[i]-error;
-        let high = labels[i]+error;
-        let a = low*d-sums[i];
-        let b = high*d-sums[i];
-        let lo = if low > 0 { a } else { a-d+1 };
-        let hi = if high < 0 { b } else { b+d-1 };
-        if i == 0 || lo > first { first = lo; }
-        if i == 0 || hi < last { last = hi; }
-        if first > last { return None; }
-    }
-    if first <= 0 && last >= 0 { return Some(0BigInt); }
-    let mid = floor(first+last,2);
-    let whole = nearest(mid,d)*d;
-    if first <= whole && whole <= last { return Some(whole); }
-    Some(mid)
+// Division replaces the dividend by its signed remainder. Convert
+// truncation to floor only for a nonzero negative remainder.
+fn floor_slot(w: &mut linear::Workspace, q: usize, x: usize, d: usize, one: usize) {
+    linear::divide(&mut w,q,x,d);
+    if linear::negative(&w,x) { linear::add(&mut w,q,one,true); }
 }
 
-fn center(matrix: &[BigInt], labels: &[BigInt], slopes: &[BigInt], d: BigInt)
-        -> Option<BigInt> uses alloc {
-    let width = slopes.len();
-    let mut sums: Vec<BigInt> = vec_new();
-    if !vec_try_reserve(&mut sums,labels.len()) { return None; }
-    let mut low = 0BigInt;
-    let mut high = 0BigInt;
+// A residual r = label*d - sum permits intercepts starting at r-error*d,
+// extended down by d-1 if label-error <= 0. The upper end is symmetric.
+// Determine the active extrema before applying the common offset.
+fn intercept(w: &mut linear::Workspace, labels: &[BigInt], d: usize, error: usize,
+             low: usize, high: usize, tmp: usize) -> Option<BigInt> {
+    let one = tmp;
+    let two = tmp+1;
+    let first = tmp+2;
+    let last = tmp+3;
+    let offset = tmp+4;
+    let mid = tmp+5;
+    let whole = tmp+6;
+    linear::assign(&mut w,first,high);
+    linear::add(&mut w,first,d,true);
+    linear::add(&mut w,first,one,false);
+    linear::assign(&mut w,last,low);
+    linear::add(&mut w,last,d,false);
+    linear::add(&mut w,last,one,true);
+    let e = linear::read(&w,error);
+    let negative = -e;
     for i in 0usize..labels.len() {
-        let mut sum = 0BigInt;
-        for j in 1usize..width { sum += slopes[j]*matrix[i*width+j]; }
-        vec_push(&mut sums,sum);
-        let residual = labels[i]*d-sum;
-        if i == 0 || residual < low { low = residual; }
-        if i == 0 || residual > high { high = residual; }
+        if labels[i] > e && linear::less(&w,first,i) { linear::assign(&mut w,first,i); }
+        if labels[i] < negative && linear::less(&w,i,last) { linear::assign(&mut w,last,i); }
     }
-    // Truncation shifts a residual by less than 1. Rounding the midpoint
-    // to an integral dividend costs at most half a unit. These four
-    // consecutive bounds therefore include a feasible intercept.
-    let half = divide(high-low,d*2);
-    let first = if half > 0 { half-1 } else { 0BigInt };
+    linear::multiply(&mut w,offset,error,d);
+    linear::add(&mut w,first,offset,true);
+    linear::add(&mut w,last,offset,false);
+    if linear::less(&w,last,first) { return None; }
+    if (linear::empty(&w,first) || linear::negative(&w,first)) && !linear::negative(&w,last) { return Some(0BigInt); }
+    linear::assign(&mut w,offset,first);
+    linear::add(&mut w,offset,last,false);
+    floor_slot(&mut w,mid,offset,two,one);
+    // Prefer a multiple of d if rounding the midpoint gives one in range.
+    linear::multiply(&mut w,offset,mid,two);
+    linear::add(&mut w,offset,d,false);
+    linear::multiply(&mut w,whole,d,two);
+    floor_slot(&mut w,tmp+7,offset,whole,one);
+    linear::multiply(&mut w,whole,tmp+7,d);
+    if !linear::less(&w,whole,first) && !linear::less(&w,last,whole) { return Some(linear::read(&w,whole)); }
+    Some(linear::read(&w,mid))
+}
+
+// Each candidate needs a residual per observation. Size those slots
+// from the actual reduced coefficients, never from the LCM upper bound.
+fn center(samples: &linear::Workspace, digits: usize, labels: &[BigInt],
+          slopes: &linear::Workspace, base: usize, n: usize) -> Option<BigInt> uses alloc {
+    let mut c = 1usize;
+    for j in 0usize..n {
+        let size = linear::used(&slopes,base+j);
+        if size > c { c = size; }
+    }
+    let den = labels.len();
+    let input = den+n;
+    let product = input+1;
+    let error = product+1;
+    let one = error+1;
+    let two = one+1;
+    let mut w = linear::work(0,1,one+8,digits+c+4)?;
+    for j in 0usize..n { linear::transfer(&mut w,den+j,&slopes,base+j); }
+    let mut min = 0usize;
+    let mut max = 0usize;
+    for i in 0usize..labels.len() {
+        linear::transfer(&mut w,input,&samples,i*n);
+        linear::multiply(&mut w,i,input,den);
+        for j in 1usize..n {
+            if linear::empty(&w,den+j) { continue; }
+            linear::transfer(&mut w,input,&samples,i*n+j);
+            linear::multiply(&mut w,product,input,den+j);
+            linear::add(&mut w,i,product,true);
+        }
+        if linear::less(&w,i,min) { min = i; }
+        if linear::less(&w,max,i) { max = i; }
+    }
+    // The half range is within one unit of the best error before
+    // rounding the intercept. The four original bounds include a fit.
+    linear::load(&mut w,one,1,1);
+    linear::load(&mut w,two,1,2);
+    linear::assign(&mut w,input,max);
+    linear::add(&mut w,input,min,true);
+    linear::multiply(&mut w,product,den,two);
+    linear::divide(&mut w,error,input,product);
+    if !linear::empty(&w,error) { linear::add(&mut w,error,one,true); }
     for i in 0usize..4 {
-        let found = intercept(&sums,&labels,d,first+(i as BigInt));
-        match found { Some(n) => { return Some(n); }, None => {}, }
+        let found = intercept(&mut w,&labels,den,error,min,max,one);
+        match found { Some(value) => { return Some(value); }, None => {}, }
+        linear::add(&mut w,error,one,false);
     }
     None
 }
+// The first eleven slots belong to interval::slope. Keep the input
+// magnitudes across all six budgets. The common denominator is the LCM
+// of the reduced fractions, hence no further slope reduction is needed.
+const DEN: usize = 11;
+const SLACK: usize = 12;
+const FACTOR: usize = 13;
+const MARGIN: usize = 14;
+const SCALE: usize = 15;
+const NUM: usize = 16;
+const DIV: usize = 17;
+const RAW: usize = 18;
 
-// Share the permissible slack across slopes at each column's largest
-// magnitude, then combine the resulting fractions over one denominator.
-fn simplify(raw: &[BigInt], largest: &[BigInt], den: BigInt, slack: BigInt,
-            up: usize, down: usize, coeff: &mut [BigInt]) -> Option<BigInt> {
-    let n = raw.len()-1;
-    let mut divisor = 1BigInt;
-    let t = slack*(up as BigInt);
-    for j in 1usize..raw.len() {
-        let scale = largest[j]*(down as BigInt)*(n as BigInt);
-        let a = raw[j]*2*scale;
-        let b = den*2*scale;
-        let f = interval::simplest(a-t,b,a+t,b)?;
-        let step = divide(f.den,basis::gcd(divisor,f.den));
-        if step != 1 {
-            for k in 1usize..j { coeff[k] = coeff[k]*step; }
-            divisor = divisor*step;
+fn simplify(w: &mut linear::Workspace, up: usize, down: usize, n: usize) -> Option<()> {
+    let common = RAW+2*n;
+    let a = common+n;
+    let b = a+1;
+    let step = a+2;
+    let carry = a+3;
+    let one = a+4;
+    linear::load(&mut w,one,1,1);
+    linear::assign(&mut w,common,one);
+    linear::load(&mut w,FACTOR,1,up as BigInt);
+    linear::multiply(&mut w,MARGIN,SLACK,FACTOR);
+    linear::load(&mut w,FACTOR,2,2*(down as BigInt)*((n-1) as BigInt));
+    for j in 1usize..n {
+        linear::multiply(&mut w,SCALE,RAW+n+j,FACTOR);
+        interval::slope(&mut w,RAW+j,DEN,SCALE,MARGIN,NUM,DIV)?;
+        if linear::empty(&w,NUM) { linear::zero(&mut w,common+j); continue; }
+        // g = gcd(common, DIV). Scale the old fractions by DIV/g,
+        // and the new numerator by common/g.
+        linear::assign(&mut w,a,common);
+        linear::assign(&mut w,b,DIV);
+        while !linear::empty(&w,b) {
+            linear::divide(&mut w,step,a,b);
+            linear::exchange(&mut w,a,b);
         }
-        coeff[j] = f.num*divide(divisor,f.den);
+        linear::divide(&mut w,step,DIV,a);
+        linear::assign(&mut w,b,common);
+        linear::divide(&mut w,carry,b,a);
+        linear::multiply(&mut w,common+j,NUM,carry);
+        if linear::compare(&w,step,one) != 0 {
+            for k in 0usize..j {
+                linear::multiply(&mut w,b,common+k,step);
+                linear::exchange(&mut w,b,common+k);
+            }
+        }
     }
-    Some(divisor)
+    Some(())
 }
 
-fn propose(nodes: &mut Vec<Node>, stored: &mut Vec<Term>, matrix: &[BigInt], labels: &[BigInt], terms: &[u64],
-           coeff: &mut [BigInt], divisor: BigInt, found: &mut Vec<usize>) -> Option<()> uses alloc {
-    // Only the slopes survive recentering. Reduce them before computing
-    // the intercept, since it must be an integer over this denominator.
-    let mut g = divisor;
-    for j in 1usize..coeff.len() {
-        if g == 1 { break; }
-        g = basis::gcd(g,coeff[j]);
+// Reduce the slopes before centering, since the intercept must be
+// integral over the chosen denominator. The two final trials use the
+// nearest dyadic slopes and the original slopes, respectively.
+fn prepare(w: &mut linear::Workspace, n: usize, dyadic: BigInt) {
+    let base = RAW+2*n;
+    let tmp = base+n;
+    let a = tmp+1;
+    let b = tmp+2;
+    let q = tmp+3;
+    let one = tmp+4;
+    linear::load(&mut w,one,1,1);
+    if dyadic == 0 {
+        linear::assign(&mut w,base,DEN);
+        for j in 1usize..n { linear::assign(&mut w,base+j,RAW+j); }
+    } else {
+        linear::load(&mut w,base,(linear::length(dyadic)+63)/64,dyadic);
+        linear::load(&mut w,b,1,2);
+        linear::multiply(&mut w,tmp,b,base);
+        linear::multiply(&mut w,q,b,DEN);
+        for j in 1usize..n {
+            linear::multiply(&mut w,a,RAW+j,tmp);
+            linear::add(&mut w,a,DEN,false);
+            floor_slot(&mut w,base+j,a,q,one);
+        }
     }
-    if g != 1 {
-        for j in 1usize..coeff.len() { coeff[j] = divide(coeff[j],g); }
+    linear::assign(&mut w,a,base);
+    for j in 1usize..n {
+        if linear::compare(&w,a,one) == 0 { return; }
+        linear::assign(&mut w,b,base+j);
+        if linear::negative(&w,b) { linear::negate(&mut w,b); }
+        while !linear::empty(&w,b) {
+            linear::divide(&mut w,q,a,b);
+            linear::exchange(&mut w,a,b);
+        }
     }
-    let d = divide(divisor,g);
-    let c = center(&matrix,&labels,&coeff,d)?;
+    if linear::compare(&w,a,one) == 0 { return; }
+    for j in 0usize..n {
+        linear::divide(&mut w,q,base+j,a);
+        linear::exchange(&mut w,q,base+j);
+    }
+}
+
+fn propose(nodes: &mut Vec<Node>, stored: &mut Vec<Term>, samples: &linear::Workspace,
+           digits: usize, labels: &[BigInt], terms: &[u64], w: &linear::Workspace,
+           coeff: &mut [BigInt], found: &mut Vec<usize>) -> Option<()> uses alloc {
+    let n = terms.len();
+    let base = RAW+2*n;
+    let c = center(&samples,digits,&labels,&w,base,n)?;
     coeff[0] = c;
+    let d = linear::read(&w,base);
+    for j in 1usize..n { coeff[j] = linear::read(&w,base+j); }
     let root = models::leaf(&mut nodes,&mut stored,&terms,&coeff,d)?;
     for j in 0usize..found.len() {
         if models::same(&nodes,&stored,found[j],root) { return Some(()); }
@@ -138,21 +245,43 @@ pub fn shorten(nodes: &mut Vec<Node>, stored: &mut Vec<Term>, matrix: &[BigInt],
     let goals = if config.accurate && budget != needed { 2usize } else { 1usize };
     let up = [16usize,4,1,1,1,1];
     let down = [1usize,1,1,4,64,4096];
+    let inputs: [BigInt;3] = [den,budget,level];
+    let bound = linear::width(&inputs);
+    let m = linear::width(&raw);
+    let high_width = linear::width(&largest);
+    // Each shortest denominator is at most den since raw/den lies
+    // in its interval. The product of n-1 such denominators bounds
+    // the LCM. Reserve a further numerator width for rescaling.
+    let endpoint = m+high_width+2*bound+5;
+    let mut w = linear::work(RAW+2*n,2*endpoint,n+5,(n+1)*endpoint)?;
+    // Store the label in place of the unused intercept column.
+    let y = linear::width(&labels);
+    let digits = if high_width > y { high_width } else { y };
+    let mut samples = linear::work(matrix.len(),digits,0,1)?;
+    for i in 0usize..labels.len() {
+        linear::load(&mut samples,i*n,y,labels[i]);
+        for j in 1usize..n { linear::load(&mut samples,i*n+j,high_width,matrix[i*n+j]); }
+    }
+    linear::load(&mut w,DEN,bound,den);
+    for j in 1usize..n {
+        linear::load(&mut w,RAW+j,m,raw[j]);
+        linear::load(&mut w,RAW+n+j,high_width,largest[j]);
+    }
     for k in 0usize..goals {
         let goal = if k == 0 { budget } else { needed };
         let slack = goal*den*2+den-double;
         let margin = if slack > 0 { slack } else { 1BigInt };
+        linear::load(&mut w,SLACK,2*bound+1,margin);
         for i in 0usize..up.len() {
-            let d = simplify(&raw,&largest,den,margin,up[i],down[i],&mut trial)?;
-            propose(&mut nodes,&mut stored,&matrix,&labels,&terms,&mut trial,d,&mut found)?;
+            simplify(&mut w,up[i],down[i],n)?;
+            propose(&mut nodes,&mut stored,&samples,digits,&labels,&terms,&w,&mut trial,&mut found)?;
         }
         let reach = high*((n-1) as BigInt)*den*2;
-        let bits = domain::bits(divide(reach,margin));
+        let bits = linear::length(reach/margin);
         if bits >= 4294967295usize { return None; }
-        let d = 1BigInt << ((bits+1) as u32);
-        for j in 1usize..n { trial[j] = nearest(raw[j]*d,den); }
-        propose(&mut nodes,&mut stored,&matrix,&labels,&terms,&mut trial,d,&mut found)?;
+        prepare(&mut w,n,1BigInt << ((bits+1) as u32));
+        propose(&mut nodes,&mut stored,&samples,digits,&labels,&terms,&w,&mut trial,&mut found)?;
     }
-    for j in 1usize..n { trial[j] = raw[j]; }
-    propose(&mut nodes,&mut stored,&matrix,&labels,&terms,&mut trial,den,&mut found)
+    prepare(&mut w,n,0);
+    propose(&mut nodes,&mut stored,&samples,digits,&labels,&terms,&w,&mut trial,&mut found)
 }

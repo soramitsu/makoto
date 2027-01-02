@@ -1,5 +1,6 @@
 // Translate kernel.mkt's straight-line rec_type constructor to a KT
-// expression. Retain each index as KTop weakened by KUp, so the proof
+// expression or, with "calls", to its ordered node operations. In the
+// expression retain each index as KTop weakened by KUp, so the proof
 // checker must validate the meaning of every lookup. Only the successful
 // path is relevant. Unknown constructs, dangling references and open
 // outputs fail before any bytes are printed.
@@ -210,7 +211,47 @@ fn emit(d: &Dag, i: usize) uses io {
         print_str(")");
     }
 }
-fn main() -> u8 uses io, alloc {
+fn literal(n: usize) uses io {
+    print_str("(word ");
+    if n == 0 { print_str("BiZ"); }
+    else if n <= 11 { print_str("Pk"); print_uint(n as u64); }
+    else {
+        for i in 11usize..n { print_str("(BiS "); }
+        print_str("Pk11");
+        for i in 11usize..n { print_str(")"); }
+    }
+    print_str(")");
+}
+fn handle(i: usize) uses io {
+    print_str("r"); print_uint(i as u64);
+}
+// A shared child reuses its earlier handle. Even unused lets have
+// already called node and must remain in the sequence of heap updates.
+fn emit_calls(d: &Dag, root: usize) uses io {
+    print_str("(def ZbmRec (-> RwAddr KzNode MsWord JzFlow)\n  (fn word RwAddr node KzNode u MsWord\n");
+    for i in 0usize..d.n {
+        print_str("    ");
+        if i != root { print_str("(ZbmBind "); }
+        print_str("(node ");
+        literal(d.kind[i]);
+        print_str(" ");
+        if d.kind[i] == PI || d.kind[i] == APP {
+            handle(d.x[i]); print_str(" "); handle(d.y[i]);
+        } else {
+            if d.x[i] == 64 { print_str("u"); } else { literal(d.x[i]); }
+            print_str(" "); literal(0);
+        }
+        print_str(")");
+        if i != root { print_str(" (fn "); handle(i); print_str(" MsWord\n"); }
+    }
+    for i in 0usize..root { print_str("))"); }
+    print_str("))\n");
+}
+fn main() -> u8 uses io, alloc, env {
+    let mut option = [0u8;8];
+    let len = os_arg(1,&mut option);
+    let calls = len == 5 && same(&option[0..5],b"calls");
+    if (!calls && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -227,6 +268,10 @@ fn main() -> u8 uses io, alloc {
     match load(&s,&mut d) {
         None => { return 1; },
         Some(i) => { root = i; },
+    }
+    if calls {
+        emit_calls(&d,root);
+        return 0;
     }
     print_str("(def RcSyntax (-> UvCut KT) (fn u UvCut ");
     emit(&d,root);

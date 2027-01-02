@@ -13,9 +13,6 @@ on:
     paths: &package_inputs
       - '.github/workflows/kamotsu-package-tests.yml'
       - '.gitattributes'
-      - '.cargo/config.toml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
       - 'crates/**'
       - 'std/**'
       - 'toolchain/**'
@@ -1183,7 +1180,6 @@ jobs:
       - name: Check pinned library exports and patch integrity offline
         run: |
           python3 -B libraries/test_checkout.py
-          python3 -B -m unittest libraries.studies.configuration.test_check
           python3 -B libraries/studies/host-callers/test_report.py
           python3 -B -m unittest discover -s libraries/studies/host-callers/contracts
           sh libraries/studies/host-callers/trials.sh "$RUNNER_TEMP/trials"
@@ -1221,6 +1217,17 @@ jobs:
           BIN: ${{ github.workspace }}/target/studies/tools
           PROOFS: ${{ github.workspace }}/target/studies/proofs
         run: sh scripts/check-services-libraries.sh --standalone
+      - name: Test the refusals of the library study scripts
+        env: *study_programs
+        run: |
+          study=libraries/studies/host-callers/diagnostics
+          sh $study/compare-test.sh
+          sh $study/blake3-test.sh
+          sh $study/keyed-test.sh
+          sh libraries/studies/proofs-test.sh "$PROOFS"
+          sh libraries/studies/configuration/check-test.sh "$PROOFS"
+          sh libraries/studies/core.sh target/studies/core
+          sh $study/inspect-test.sh target/studies/core
       # On macOS this has the part xcode_link of toolchain/recipe/check.sh.
       - name: Check the Apple recipe and Clang resource discovery through a symlinked Xcode installation
         run: sh toolchain/recipe/check.sh --keep target/recipe target/toolchain/makoto-seed
@@ -2907,45 +2914,35 @@ jobs:
           subject-path: windows-qualification.json
           create-storage-record: false
 
-  # THE LAST USE OF RUST. These are the Learn tests that toolchain/learn does
-  # not replace yet: the learner, the equivalence proofs in Core, and
-  # `kamotsu learn`. Remove this job, and the three Cargo files in the paths
-  # above, when Learn is ported and `crates` goes.
-  # Until then nothing else in this workflow may call Cargo or rustc.
-  learn-legacy:
+  # `kamotsu learn`, the learner and the equivalence proofs that it uses. The
+  # runner names its parts with --list. They share no files.
+  learn-commands:
+    needs: programs
     if: github.event_name != 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { runner: ubuntu-24.04, rust: 1.94.1-x86_64-unknown-linux-gnu }
-          - { runner: windows-2025, rust: 1.94.1-x86_64-pc-windows-msvc }
-          - { runner: windows-11-arm, rust: 1.94.1-aarch64-pc-windows-msvc }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
-    env:
-      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+        part: [models, exact, numeric, structured, graphs, lookup, compare, lean, proofs, schedules, search, minimize, warm, wide, training, sequences]
+    # The kernel checks pin the arm64 macOS distribution of Lean 4.30.0.
+    runs-on: ${{ matrix.part == 'lean' && 'macos-15' || 'ubuntu-24.04' }}
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      # The native timing tests of the learner call clang.
-      - name: Install the native Linux tools
-        if: matrix.runner == 'ubuntu-24.04'
-        run: sudo apt-get update && sudo apt-get install -y clang lld musl-dev libclang-rt-dev
-      - name: Test the learner
-        run: cargo test --locked --release -p makoto-learn
-      - name: Test the equivalence proofs in Core
-        run: cargo test --locked --release -p makoto-core --lib equivalence
-      - name: Test the code generation of the learn command
-        run: cargo test --locked --release -p kamotsu --lib commands::learn
-      - name: Build the pinned Makoto compiler for the BigInt walkthrough
-        if: matrix.runner == 'ubuntu-24.04'
-        run: *build_makoto_seed
-      - name: Test the learn command
-        if: matrix.runner == 'ubuntu-24.04'
-        run: cargo test --locked --release -p kamotsu --test learn
+      - *take_programs
+      - *unpack_programs
+      # Some checks compile the C that learn writes and time it.
+      - name: Install the tools of the checks
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bc clang jq libclang-rt-dev lld musl-dev time
+      - name: Put the pinned Lean where elan keeps it
+        if: matrix.part == 'lean'
+        run: *install_lean
+      - name: Find the parts that the matrix does not name
+        if: matrix.part == 'models'
+        run: |
+          sed -n 's/^        part: \[\(.*\)\]$/\1/p' .github/workflows/kamotsu-package-tests.yml | tr -d ' ' | tr ',' '\n' > "$RUNNER_TEMP/named"
+          sh toolchain/learn/commands-check.sh --list | diff "$RUNNER_TEMP/named" -
+      - name: Check this part of the learn commands
+        run: sh toolchain/learn/commands-check.sh target/toolchain/makoto-seed target/makoto/bin ${{ matrix.part }}

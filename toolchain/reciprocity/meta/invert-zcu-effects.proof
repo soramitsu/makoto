@@ -1,0 +1,61 @@
+; A hit makes no edit. A miss first interns the key, then brackets the
+; child history with a pending write and a witnessed success write.
+(thm ZcuEffects
+  (Pi D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag
+      p MsState t MsState x MsWord y MsWord
+    (-> (ZctRun D g read word idx raw flag p t x y)
+        (ZctSpan D g read word idx raw flag p t)))
+  (fn D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag
+      p MsState t MsState x MsWord y MsWord
+      run (ZctRun D g read word idx raw flag p t x y)
+    (let m (ZcrMemory raw idx)
+    (fn I MsAct
+        idle (Pi a MsState (I a a))
+        join (Pi a MsState b MsState c MsState (-> (I a b) (I b c) (I a c)))
+        alloc (Pi a MsState b MsState (-> (ZcpAlloc word m flag read a b) (I a b)))
+        change (Pi s MsState v MsState
+          (-> (RwView m (RwArchive ZcnAKey) s)
+              (RwView m (RwArchive ZcnAKey) v)
+              (RwMemos m Rw6 Rw7 flag s)
+              (RwMemos m Rw6 Rw7 flag v)
+              (McExtend s v)
+              (Pi j MsWord (-> (McLive v j) (McWordEq (m v j Rw0) (word Pk16))
+                (And (McLive s j) (And (McWordEq (m s j Rw0) (word Pk16))
+                                       (McWordEq (m s j Rw6) (m v j Rw6))))))
+              (Pi a MsWord b MsWord (-> (McPointer McTypeAt v a b)
+                (Or (McPointer McTypeAt s a b) (MxComplete (MmBasis D) g read s McI a b))))
+              (Pi a MsWord b MsWord (-> (McPointer McHeadAt v a b)
+                (Or (McPointer McHeadAt s a b) (MxComplete (MmBasis D) g read s McW a b))))
+              (McDecode read v) (I s v)))
+        nested (Pi r MsState u MsState s MsState v MsState j MsWord a MsWord b MsWord w MsWord
+          (-> (McWordEq (m r j Rw6) McZero)
+              (ZctStore word idx raw flag r u j a b (word Pk3))
+              (McDecode read u) (I u s)
+              (ZctStore word idx raw flag s v j a b w)
+              (ZctClose word a b (ZcsFresh D g read s) w)
+              (McDecode read v) (I r v)))
+      (let same (fn v MsState still (MsReturn p v) (still (I p) (idle p)))
+        (run (I p t)
+          (fn equal (McWordEq x y) (same t))
+          (fn j MsWord view (RwView m (RwArchive ZcnAKey) p)
+              before (RwMemos m Rw6 Rw7 flag p) live (McLive p j)
+              gate (ZcpGate word (m p j) x y) hit (ZcpReturn word (m p j))
+            (same t))
+          (fn r MsState u MsState s MsState j MsWord
+              found (Or (MsReturn p r) (ZcpAlloc word m flag read p r))
+              guard (Not (McWordEq (m r j Rw6) (word Pk3)))
+              vacant (McWordEq (m r j Rw6) McZero)
+              begin (ZctStore word idx raw flag r u j x y (word Pk3))
+              first (McDecode read u)
+              span (ZctSpan D g read word idx raw flag u s)
+              fresh (ZcsFresh D g read s x y)
+              end (ZctStore word idx raw flag s t j x y (word Pk1))
+              last (McDecode read t)
+            (let prefix (found (I p r) (same r) (alloc p r))
+            (let inside (span I idle join alloc change nested)
+            (let yes (McWordEq (word Pk1) (word Pk1))
+            (let proof (ZcsFresh D g read s x y)
+            (let close (inr (McWordEq (word Pk1) (word Pk2)) (And yes proof)
+                          (pair yes proof (RwId (word Pk1)) fresh))
+              (join p r t prefix
+                (nested r u s t j x y (word Pk1) vacant begin first inside end close last))))))))))))))

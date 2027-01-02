@@ -3,26 +3,27 @@
 The Rust paths and test names in this map are historical identifiers.
 
 All 87 tests in `crates/makoto-learn` at the start of the bit-probe migration have Makoto checks. See the [retirement tracker](rust-retirement.md) for results.
+The [earlier test index](learn-earlier-tests.md) covers another 292 library tests from `ba7a73b93`.
 
 ## `crates/makoto-learn/src/exact/tests.rs`
 
 Run `sh toolchain/learn/exact/check.sh target/toolchain/makoto-seed` for the [interval](../toolchain/learn/exact/interval_tests.mkt), [sampling](../toolchain/learn/exact/sampler_tests.mkt), [minimax](../toolchain/learn/exact/minimax_tests.mkt), [polynomial fitting](../toolchain/learn/exact/fit_tests.mkt) and [scoring](../toolchain/learn/exact/polynomial.mkt) checks. The same study checks [model selection](../toolchain/learn/exact/search_tests.mkt), [plane boundaries](../toolchain/learn/exact/plane_tests.mkt), [segmented fits and tables](../toolchain/learn/exact/segment_tests.mkt) and [teacher queries](../toolchain/learn/exact/refine_tests.mkt). The [exact package command](../toolchain/learn/exact_command/lexisting_command.mkt) uses the Makoto search.
 
-- `affine_coefficients_are_exact_at_every_magnitude` → `fit_tests.mkt` — fit both signs of slopes and intercepts from 128 through 16,384 bits and recover the exact affine leaf on unseen inputs.
-- `a_float_sized_perturbation_changes_the_model` → `fit_tests.mkt` — distinguish three constant models a single unit apart around 2⁴⁰⁹⁶.
-- `polynomials_include_cross_terms_and_large_centers` → `fit_tests.mkt` — recover a shifted square’s linear coefficient, a large cross term and a degree-six polynomial.
-- `half_integers_and_quotients_keep_an_exact_divisor` → `fit_tests.mkt` — retain the exact divisors 2, 3 and 2³⁰⁰ through polynomial and affine fitting.
-- `continuous_pieces_meet_exactly_without_nearby_observations` → `plane_tests.mkt` — infer the unsampled corner of an absolute value up to 4,096 bits and check all seven nearby points.
-- `oblique_and_crossing_boundaries_are_found_in_two_dimensions` → `plane_tests.mkt` — fit oblique absolute values, maxima and crossing cuts from anchored stencils and check 300 fresh rows per teacher.
-- `bisection_finds_a_jump_that_no_formula_predicts` → `refine_tests.mkt` — isolate a 500-bit jump to adjacent inputs in fewer than 530 calls and report exhaustion at ten.
-- `minimax_level_matches_exhaustive_search` → `minimax_tests.mkt` compares 60 exact fits with the largest half-gap over all 5,040 triples and checks each of the 540 residuals.
-- `noise_leaves_the_smallest_reachable_error_and_short_constants` → `search_tests.mkt` — fit alternating noise of magnitude seven and distinguish size from accuracy when shortening large coefficients.
-- `smooth_curves_use_pieces_within_a_budget` → `segment_tests.mkt` — approximate a translated quartic on 200 points with fewer than 20 leaves and maximum error 200,000.
-- `scores_count_clamped_predictions` → `polynomial.mkt` — clamp 300-bit extremes to bytes before scoring one exact prediction, maximum error three and total error four.
-- `a_table_reproduces_unrelated_rows_and_is_never_automatic` → `segment_tests.mkt` — fit all 20 unrelated rows with an explicit table and rule out table selection in automatic mode.
-- `simplest_rationals_match_a_scan_of_denominators` → `interval_tests.mkt` checks inclusion and the least denominator against an independent scan of 13,920 closed intervals.
-- `malformed_observations_are_errors` → `search_tests.mkt` — reject empty, zero-width, mismatched and ragged exact data, negative tolerance and labels outside the range.
-- `samples_respect_open_and_closed_ends` → `sampler_tests.mkt` checks all 400 distinct rows, matching seeded streams, both magnitude tails, axis lengths and bounds.
+- `affine_coefficients_are_exact_at_every_magnitude` → [`fit_tests.mkt`](../toolchain/learn/exact/fit_tests.mkt#L98) — fit both signs of slopes and intercepts from 128 through 16,384 bits and recover the exact affine leaf on unseen inputs.
+- `a_float_sized_perturbation_changes_the_model` → [`fit_tests.mkt`](../toolchain/learn/exact/fit_tests.mkt#L118) — distinguish three constant models a single unit apart around 2⁴⁰⁹⁶.
+- `polynomials_include_cross_terms_and_large_centers` → [`fit_tests.mkt`](../toolchain/learn/exact/fit_tests.mkt#L143) — recover a shifted square’s linear coefficient, a large cross term and a degree-six polynomial.
+- `half_integers_and_quotients_keep_an_exact_divisor` → [`fit_tests.mkt`](../toolchain/learn/exact/fit_tests.mkt#L194) — retain the exact divisors 2, 3 and 2³⁰⁰ through polynomial and affine fitting.
+- `continuous_pieces_meet_exactly_without_nearby_observations` → [`plane_tests.mkt`](../toolchain/learn/exact/plane_tests.mkt#L39) — infer the unsampled corner of an absolute value up to 4,096 bits and check all seven nearby points.
+- `oblique_and_crossing_boundaries_are_found_in_two_dimensions` → [`plane_tests.mkt`](../toolchain/learn/exact/plane_tests.mkt#L115) — fit oblique absolute values, maxima and crossing cuts from anchored stencils and check 300 fresh rows per teacher.
+- `bisection_finds_a_jump_that_no_formula_predicts` → [`refine_tests.mkt`](../toolchain/learn/exact/refine_tests.mkt#L68) — isolate a 500-bit jump to adjacent inputs in fewer than 530 calls and report exhaustion at ten.
+- `minimax_level_matches_exhaustive_search` → [`minimax_tests.mkt`](../toolchain/learn/exact/minimax_tests.mkt#L75) compares 60 exact fits with the largest half-gap over all 5,040 triples and checks each of the 540 residuals.
+- `noise_leaves_the_smallest_reachable_error_and_short_constants` → [`search_tests.mkt`](../toolchain/learn/exact/search_tests.mkt#L81) — fit alternating noise of magnitude seven and distinguish size from accuracy when shortening large coefficients.
+- `smooth_curves_use_pieces_within_a_budget` → [`segment_tests.mkt`](../toolchain/learn/exact/segment_tests.mkt#L41) — approximate a translated quartic on 200 points with fewer than 20 leaves and maximum error 200,000.
+- `scores_count_clamped_predictions` → [`polynomial.mkt`](../toolchain/learn/exact/polynomial.mkt#L75) — clamp 300-bit extremes to bytes before scoring one exact prediction, maximum error three and total error four.
+- `a_table_reproduces_unrelated_rows_and_is_never_automatic` → [`segment_tests.mkt`](../toolchain/learn/exact/segment_tests.mkt#L84) — fit all 20 unrelated rows with an explicit table and rule out table selection in automatic mode.
+- `simplest_rationals_match_a_scan_of_denominators` → [`interval_tests.mkt`](../toolchain/learn/exact/interval_tests.mkt#L18) checks inclusion and the least denominator against an independent scan of 13,920 closed intervals.
+- `malformed_observations_are_errors` → [`search_tests.mkt`](../toolchain/learn/exact/search_tests.mkt#L120) — reject empty, zero-width, mismatched and ragged exact data, negative tolerance and labels outside the range.
+- `samples_respect_open_and_closed_ends` → [`sampler_tests.mkt`](../toolchain/learn/exact/sampler_tests.mkt#L60) checks all 400 distinct rows, matching seeded streams, both magnitude tails, axis lengths and bounds.
 
 ## `crates/makoto-learn/src/induction/tests.rs`
 
@@ -91,30 +92,30 @@ The [induction study](../toolchain/learn/induction/study.mkt) registers 18 direc
 
 The [general learner study](../toolchain/learn/general/study.mkt) runs through [general/check.sh](../toolchain/learn/general/check.sh).
 
-- `integer_refit_handles_signed_division_and_redundant_features` → `signed_division_and_repeated_inputs` checks three divisors on every signed byte pair.
-- `one_unit_generalizes_to_every_byte_pair` → `one_unit_covers_every_pair_of_bytes` checks the first two fits agree and enumerates every byte pair for difference, minimum and maximum.
-- `close_knots_are_resolved_at_machine_boundaries` → `close_thresholds_near_the_largest_input` checks the shifted absolute value and unsigned 32-bit saturation.
-- `extra_units_improve_a_held_out_curve` → `more_units_follow_a_curve_more_closely` compares both complete fits at widths 1, 2, 4 and 8, then checks that the held-out error improves twice and ends at most two.
-- `constant_or_dependent_columns_do_not_create_spurious_units` → `equal_rows_need_no_unit` refuses an empty affine fit and predicts 82 for repeated rows with no hidden unit at any width.
+- `integer_refit_handles_signed_division_and_redundant_features` → [`signed_division_and_repeated_inputs`](../toolchain/learn/general/study.mkt#L202) checks three divisors on every signed byte pair.
+- `one_unit_generalizes_to_every_byte_pair` → [`one_unit_covers_every_pair_of_bytes`](../toolchain/learn/general/study.mkt#L232) checks the first two fits agree and enumerates every byte pair for difference, minimum and maximum.
+- `close_knots_are_resolved_at_machine_boundaries` → [`close_thresholds_near_the_largest_input`](../toolchain/learn/general/study.mkt#L257) checks the shifted absolute value and unsigned 32-bit saturation.
+- `extra_units_improve_a_held_out_curve` → [`more_units_follow_a_curve_more_closely`](../toolchain/learn/general/study.mkt#L297) compares both complete fits at widths 1, 2, 4 and 8, then checks that the held-out error improves twice and ends at most two.
+- `constant_or_dependent_columns_do_not_create_spurious_units` → [`equal_rows_need_no_unit`](../toolchain/learn/general/study.mkt#L318) refuses an empty affine fit and predicts 82 for repeated rows with no hidden unit at any width.
 
 ## `crates/makoto-learn/src/regression/deep.rs`
 
 The [general learner study](../toolchain/learn/general/study.mkt) runs through [general/check.sh](../toolchain/learn/general/check.sh).
 
-- `auto_discovers_a_genuine_second_layer_and_generalizes` → `the_largest_of_three_needs_a_second_layer` repeats the search and compares every split, trial, coefficient and rank, then checks both layer dependencies and the held-out predictions.
-- `depth_tracks_the_number_of_nonlinear_comparisons` → `depth_follows_the_number_of_comparisons` checks depth, the number and direction of emitted comparisons for minima and maxima, and the absence of `raw`.
-- `adaptive_bias_fits_an_unseen_turn_on_a_folded_coordinate` → `a_second_turn_on_a_folded_input` checks second-layer bias 77 and predictions across all 256 inputs.
-- `layers_share_only_preceding_values_and_reject_unsafe_arithmetic` → `later_layers_read_earlier_ones_within_range` checks the emitted first hidden unit, all signed byte predictions, overflow and rejection of an extra final weight during prediction and emission.
+- `auto_discovers_a_genuine_second_layer_and_generalizes` → [`the_largest_of_three_needs_a_second_layer`](../toolchain/learn/general/study.mkt#L371) repeats the search and compares every split, trial, coefficient and rank, then checks both layer dependencies and the held-out predictions.
+- `depth_tracks_the_number_of_nonlinear_comparisons` → [`depth_follows_the_number_of_comparisons`](../toolchain/learn/general/study.mkt#L429) checks depth, the number and direction of emitted comparisons for minima and maxima, and the absence of `raw`.
+- `adaptive_bias_fits_an_unseen_turn_on_a_folded_coordinate` → [`a_second_turn_on_a_folded_input`](../toolchain/learn/general/study.mkt#L458) checks second-layer bias 77 and predictions across all 256 inputs.
+- `layers_share_only_preceding_values_and_reject_unsafe_arithmetic` → [`later_layers_read_earlier_ones_within_range`](../toolchain/learn/general/study.mkt#L477) checks the emitted first hidden unit, all signed byte predictions, overflow and rejection of an extra final weight during prediction and emission.
 
 ## `crates/makoto-learn/src/wide.rs`
 
 Run `sh toolchain/learn/wide/check.sh target/toolchain/makoto-seed` for the [model comparison](../toolchain/learn/wide/selection_tests.mkt) and [column selection](../toolchain/learn/wide/study.mkt). The [selector](../toolchain/learn/wide/selection.mkt) uses the general fitter and the bit forest on the same split. The [wide record adapter](../toolchain/learn/wide_command/lwide_fit.mkt) supplies the model and validation data to Kamotsu.
 
-- `same_inputs_choose_distinct_families_from_labels` → `selection_tests.mkt` — switch among constant, affine and bit-tree models on the same 24-column inputs, keep both tree trials and check validation and all predictions.
-- `numeric_ensembles_keep_their_limits_in_wide_search` → `selection_tests.mkt` — retain boosted trials at depth limits one and two with capacity eight and refit every trial on all 256 rows.
-- `unsupported_numeric_width_and_malformed_observations` → `selection_tests.mkt` — route 64-bit data to a bit tree without numeric columns and reject out-of-width and contradictory rows.
+- `same_inputs_choose_distinct_families_from_labels` → [`selection_tests.mkt`](../toolchain/learn/wide/selection_tests.mkt#L46) — switch among constant, affine and bit-tree models on the same 24-column inputs, keep both tree trials and check validation and all predictions.
+- `numeric_ensembles_keep_their_limits_in_wide_search` → [`selection_tests.mkt`](../toolchain/learn/wide/selection_tests.mkt#L77) — retain boosted trials at depth limits one and two with capacity eight and refit every trial on all 256 rows.
+- `unsupported_numeric_width_and_malformed_observations` → [`selection_tests.mkt`](../toolchain/learn/wide/selection_tests.mkt#L106) — route 64-bit data to a bit tree without numeric columns and reject out-of-width and contradictory rows.
 
 ## `crates/makoto-learn/src/wide/numeric.rs`
 
-- `selection_uses_only_training_rows_and_prefers_a_copy` → `study.mkt` — screen only training rows, exclude the 64-bit field and select the copy in column 18 before columns 2 through 16.
-- `constant_output_breaks_ties_in_input_order` → `study.mkt` — keep all three columns in input order for a constant output, including the constant column.
+- `selection_uses_only_training_rows_and_prefers_a_copy` → [`study.mkt`](../toolchain/learn/wide/study.mkt#L29) — screen only training rows, exclude the 64-bit field and select the copy in column 18 before columns 2 through 16.
+- `constant_output_breaks_ties_in_input_order` → [`study.mkt`](../toolchain/learn/wide/study.mkt#L47) — keep all three columns in input order for a constant output, including the constant column.

@@ -188,11 +188,16 @@ It resolves the file from the caller’s working directory and reads at most
 The command refuses a review pin. A malformed save produces `K0603`
 without a partial report.
 
-For a checked package, use the installed [Kamotsu search](../toolchain/learn/minimize_command/lmin_command.mkt).
-Kamotsu checks the package and starts its matching `learn-minimize` helper.
-The helper records the checked model identity and each measured cost.
-Run these commands from the repository root with a complete installation
-on `PATH`.
+For a checked package, use the installed [Kamotsu search](../toolchain/learn/minimize_command/lmin_command.mkt)
+on a 64-bit POSIX host. Kamotsu checks the package and starts its matching
+`learn-minimize` helper. The helper depends on POSIX socket and process
+APIs and has no native Windows build. It records the checked model identity and
+each measured cost. Kamotsu reads saved searches with `--inspect` in its
+own process.
+
+Run these commands from the repository root with the installation’s `bin`
+directory on `PATH`. Keep `libexec/makoto` beside `bin`. Kamotsu checks that
+all the helper files are present even for commands such as `check`.
 
 ```sh
 save="$(mktemp -d)/level.json"
@@ -202,6 +207,12 @@ kamotsu learn --inspect "$save"
 kamotsu --package examples/learn-minimize learn --minimize \
     --item calibration::level --probes 2 --resume "$save" --save "$save"
 ```
+
+The first run saves two measurements. The resumed search rechecks the
+best saved input and reaches zero at `245003304183075693693629717350873112248`
+after one new evaluation. The result is a `u128`, so zero is the lowest
+possible value. The search stops with `type-minimum` and leaves three
+observations in the file.
 
 For `kamotsu learn --minimize --inputs FILE`, name a regular file directly.
 On POSIX the reader refuses a symbolic link in the last path component.
@@ -2209,8 +2220,8 @@ same evaluation cap too small to visit every coordinate.
 
 For the original search on an Apple M2 Ultra with rustc 1.95.0 in release
 mode, the median of seven runs of the benchmark's reported medians gave
-the following times. The [updated comparison](../examples/learn-minimize/scaling/README.md)
-reports wall time to a satisfactory input for the current implementation.
+the following times. The [scaling study](../examples/learn-minimize/scaling/README.md)
+measured wall time to a satisfactory input for later search policies.
 The machine was shared, so use these measurements as an indication of
 scale. Rerun on the intended hardware and objective.
 

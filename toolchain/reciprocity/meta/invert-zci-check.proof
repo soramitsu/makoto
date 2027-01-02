@@ -1,0 +1,54 @@
+(def ZciNonzero (-> MsWord Prop)
+  (fn x MsWord (Not (McWordEq x McZero))))
+(def ZciPair (-> MsWord MsWord Prop)
+  (fn x MsWord y MsWord (And (ZciNonzero x) (ZciNonzero y))))
+; Leaf fields can contain zero. For a binary constructor, stop at
+; the first zero operand before entering the body.
+(def ZciCheck (-> RwAddr MsWord MsWord MsWord CxCmd CxCmd)
+  (fn word RwAddr k MsWord x MsWord y MsWord body CxCmd
+    (CxIf (KzLeaf word k) body
+      (CxIf (McWordEq x McZero) CxNone
+        (CxIf (McWordEq y McZero) CxNone body)))))
+(thm ZciCheckOk
+  (Pi word RwAddr k MsWord x MsWord y MsWord body CxCmd F RwAddr b BiI ok CxEnd
+    (-> (CxOk (ZciCheck word k x y body) F b ok)
+        (And (CxOk body F b ok) (-> (KzBinary word k) (ZciPair x y)))))
+  (fn word RwAddr k MsWord x MsWord y MsWord body CxCmd F RwAddr b BiI ok CxEnd
+      run (CxOk (ZciCheck word k x y body) F b ok)
+    (let last (CxIf (McWordEq y McZero) CxNone body)
+    (let both (CxIf (McWordEq x McZero) CxNone last)
+    (let done (CxOk body F b ok)
+    (let guard (-> (KzBinary word k) (ZciPair x y))
+    (let goal (And done guard)
+      (CxCase (KzLeaf word k) body both F b ok run goal
+        (fn leaf (KzLeaf word k) result done
+          (pair done guard result (fn binary (KzBinary word k) (binary leaf (ZciPair x y)))))
+        (fn binary (KzBinary word k) checked (CxOk both F b ok)
+          (CxBypass (McWordEq x McZero) last F b ok checked goal
+            (fn nx (ZciNonzero x) next (CxOk last F b ok)
+              (CxBypass (McWordEq y McZero) body F b ok next goal
+                (fn ny (ZciNonzero y) result done
+                  (pair done guard result
+                    (fn branch (KzBinary word k)
+                      (pair (ZciNonzero x) (ZciNonzero y) nx ny))))))))))))))))
+(thm ZciCheckRun
+  (Pi word RwAddr k MsWord x MsWord y MsWord body CxCmd F RwAddr b BiI ok CxEnd
+    (-> (Or (KzLeaf word k) (And (KzBinary word k) (ZciPair x y)))
+        (CxOk body F b ok)
+        (CxOk (ZciCheck word k x y body) F b ok)))
+  (fn word RwAddr k MsWord x MsWord y MsWord body CxCmd F RwAddr b BiI ok CxEnd
+      allowed (Or (KzLeaf word k) (And (KzBinary word k) (ZciPair x y)))
+      run (CxOk body F b ok)
+    (let last (CxIf (McWordEq y McZero) CxNone body)
+    (let both (CxIf (McWordEq x McZero) CxNone last)
+    (let goal (CxOk (ZciCheck word k x y body) F b ok)
+      (allowed goal
+        (fn leaf (KzLeaf word k) (CxOkYes (KzLeaf word k) body both F b ok leaf run))
+        (fn valid (And (KzBinary word k) (ZciPair x y))
+          (valid goal
+            (fn binary (KzBinary word k) nonzero (ZciPair x y)
+              (nonzero goal
+                (fn nx (ZciNonzero x) ny (ZciNonzero y)
+                  (CxOkNo (KzLeaf word k) body both F b ok binary
+                    (CxOkNo (McWordEq x McZero) CxNone last F b ok nx
+                      (CxOkNo (McWordEq y McZero) CxNone body F b ok ny run))))))))))))))

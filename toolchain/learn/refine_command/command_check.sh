@@ -18,7 +18,8 @@
 # system or the caller's C text changes is masked in each place: `arch`, `os`,
 # `clang`, `clock`, `flags` and `caller_digest`. synthesis.json and latency.json
 # are long, so their SHA-256 is recorded, without these. KEEP=DIRECTORY keeps
-# the files.
+# the files. Superoptimization's target is checked against the host before
+# comparing the report with the arm64 recording.
 set -eu
 if [ "$#" -lt 1 ]; then echo "usage: command_check.sh KAMOTSU [GROUP ...]" >&2; exit 2; fi
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd -P)
@@ -31,6 +32,8 @@ stand=$(mktemp -d "${TMPDIR:-/tmp}/learn-search.XXXXXXXX")
 trap 'rm -rf "$stand"' EXIT
 trap 'exit 1' HUP INT TERM
 compiler=$(command -v clang) || { echo "command_check.sh: no clang" >&2; exit 2; }
+arch=$(uname -m)
+case $arch in arm64) arch=aarch64 ;; esac
 mkdir "$stand/bin" "$stand/clock" "$stand/check" "$stand/home"
 # One request needs the Lean checker and is refused without an installation.
 export HOME="$stand/home"
@@ -55,9 +58,21 @@ cat > "$stand/clock/clock.h" <<'X'
 #include <mach/mach_time.h>
 #endif
 static uint64_t made_up_now = 1000000, made_up_state = 12345;
+/* Only the single-call runner queries resolution. Its recording used
+   125/3 ns ticks and rounded each elapsed interval up to whole ns.
+   The POSIX runner reads nanoseconds directly. Batch timing is unchanged. */
+static int individual_calls;
+static int made_up_getres(clockid_t c, struct timespec *t) {
+    (void)c;
+    individual_calls = 1;
+    t->tv_sec = 0;
+    t->tv_nsec = 42;
+    return 0;
+}
 static uint64_t made_up_clock(void) {
     made_up_state = (made_up_state * 1103515245u + 12345u) & 0x7fffffffu;
-    made_up_now += 2000000 + (made_up_state >> 8) % 1000000;
+    uint64_t step = 2000000 + (made_up_state >> 8) % 1000000;
+    made_up_now += individual_calls ? (step * 125 + 2) / 3 : step;
     return made_up_now;
 }
 static int made_up_gettime(clockid_t c, struct timespec *t) {
@@ -68,6 +83,7 @@ static int made_up_gettime(clockid_t c, struct timespec *t) {
     return 0;
 }
 #define clock_gettime made_up_gettime
+#define clock_getres made_up_getres
 #define mach_absolute_time made_up_clock
 X
 cat > "$stand/clock/clang" <<X
@@ -77,6 +93,15 @@ exec "$compiler" "\$@"
 X
 # The flags are an array on one line or on several.
 cat > "$stand/mask.awk" <<'X'
+/^  "selection_rule": \{$/ { rule = 1 }
+/^  \},?$/ { rule = 0 }
+rule && /^    "target": / {
+    if ($0 != "    \"target\": \"" arch "\",") {
+        print "expected selection_rule.target " arch ", got " $0 > "/dev/stderr"
+        exit 1
+    }
+    $0 = "    \"target\": \"aarch64\","
+}
 /"flags": \[$/ { print "@flags"; inside = 1; next }
 inside { if ($0 ~ /^ *\],?$/) inside = 0; next }
 {
@@ -91,7 +116,7 @@ code=0
 PATH="$stand/\$(cat "$stand/mode"):/usr/bin:/bin" "$real" "\$@" || code=\$?
 for f in ../*/synthesis.json ../*/latency.json; do
     [ -f "\$f" ] || continue
-    awk -f "$stand/mask.awk" "\$f" > "$stand/masked"
+    awk -v arch="$arch" -f "$stand/mask.awk" "\$f" > "$stand/masked" || exit 1
     if [ -n "$keep" ]; then cp "$stand/masked" "$keep/\$(ls "$keep" | wc -l | tr -d ' ')"; fi
     if command -v sha256sum > /dev/null 2>&1; then hash=\$(sha256sum < "$stand/masked"); else hash=\$(shasum -a 256 < "$stand/masked"); fi
     echo "\${hash%% *}" > "\$f.sum"

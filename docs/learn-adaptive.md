@@ -187,9 +187,9 @@ the proposed row once. Use `checked::answer` for a label,
 If the teacher cannot supply an answer, call `checked::reject`.
 Only `bank::FOUND` permits `checked::publish` to return the program.
 
-The implementation links below point to the current Makoto code. The
-measurements retain the build identifiers and search schedules used
-for each comparison.
+The implementation links below point to the current Makoto code.
+The Rust measurements describe earlier builds. Each comparison retains
+its original build identifiers and search schedules.
 
 ## Search at equal budgets
 
@@ -1084,8 +1084,8 @@ kept identical counters. Full orderings took fewer calls on both sets.
 
 #### The 14 missed teachers
 
-The Rust driver repeats the 14 cases with all the controls below.
-The flat-sweeps-only experiment sets the optional grid allowance to
+The Rust driver repeated the 14 cases with all the controls below.
+The flat-sweeps-only experiment set the optional grid allowance to
 zero. Calls include ordinary labels and exclude the training rows.
 Guided search inspects the checked teacher program. Full orderings
 return up to 32 three-way comparison results per call.
@@ -1385,7 +1385,7 @@ The label-only audit matched the previous run byte for byte. All
 
 The CLI driver generated the teachers independently with 128 training
 rows. It compared builds `84bde429` and `1ceebfc9`. The table gives
-exact panels and total additional calls. Both current feedback modes
+exact panels and total additional calls. Both feedback modes
 and guided search emitted the same sources on all 322 teachers.
 
 | Search | Two misses | Separated guards | Independent guards |
@@ -1407,8 +1407,8 @@ Summed per-teacher medians fell from 19.87 to 18.60 seconds over
 three trials with five jobs. With independent guards, calls fell
 **39.0%** and the single-trial total went from 86.48 to 86.69 seconds
 with seven jobs. Times exclude native panel checks on a busy shared
-Apple M2 Ultra. The CLI inventories also differ in six standard library
-files. The Rust comparisons use identical dependencies.
+Apple M2 Ultra. The CLI inventories also differed in six standard library
+files. The Rust comparisons used identical dependencies.
 
 For the two repaired cases and the 64 separated controls, the original
 contracts checked only the origin. Separate packages added postconditions
@@ -1549,7 +1549,7 @@ The other two suites used three trials with four jobs. Parity used
 teachers. Timings rose from 2.61 to 2.90 seconds and from 3.47 to
 3.60 seconds respectively. These times exclude native output checks
 and come from a busy shared Apple M2 Ultra. The CLI builds also
-differ in eight standard library files. The Rust comparisons use
+differed in eight standard library files. The Rust comparisons used
 the same dependencies.
 
 #### Native verification
@@ -1595,7 +1595,7 @@ The [one-bit search](../toolchain/learn/induction/bit_probe.mkt)
 receives a label on each call and one parity bit on selected calls.
 It gets no input-value hints, comparison operands, guard count or Core.
 The limits remain 34,816 probe attempts within 65,536 additional
-teacher calls. The Rust driver fits 64 training rows and checks every
+teacher calls. The Rust driver fit 64 training rows and checked every
 teacher response against an independent reference.
 
 Three 32-bit teachers in `--follow` and `--holdout` exposed different
@@ -1734,8 +1734,8 @@ For the three targets, summed per-teacher parity medians fell from
 Times rose from 2.77 to 2.84 seconds on wide pairs and 2.49 to 2.56
 seconds on structured teachers. They fell from 18.20 to 17.78 seconds
 on the 64 two-exception teachers. The Apple M2 Ultra was heavily loaded.
-Builds `0a28d13c` and `02decfe1` also differ in eight standard library
-files. Use the Rust runs for comparisons with matching library sources.
+Builds `0a28d13c` and `02decfe1` also differed in eight standard library
+files. The Rust runs used matching library sources.
 
 On the three targets, updated parity, full orderings and guided search
 produced identical source. Separate local unreviewed releases checked
@@ -1795,7 +1795,7 @@ version before testing `--reserve`.
 
 #### Replaying the three holdout misses
 
-The Rust driver uses 64 training rows. Each teacher has 5,175
+The Rust driver used 64 training rows. Each teacher had 5,175
 independent checks, including the exceptional inputs and their
 neighbors. All 15,525 checks passed after the change. Requests
 for comparison bits fell from 71,494 to 59,581.
@@ -2044,8 +2044,8 @@ identical source.
 Across three trials at seed 38125, median learning time was 733 ms
 before and 742 ms after the change. The machine was heavily loaded
 and the other CLI suites ran once. CLI builds `42800e84` and
-`e834f261` also differ in six standard library files. Use the Rust
-comparison with matching dependencies to compare the learner alone.
+`e834f261` also differed in six standard library files. The Rust
+comparison used matching dependencies to isolate the learner changes.
 
 The original contract and a version strengthened with all three
 exceptional answers produced matching models and validation
@@ -2092,7 +2092,7 @@ parity attempts and 65,536 additional teacher calls.
 
 #### Replaying the three teachers
 
-The Rust `--guard-three` run uses 64 training rows per teacher. Both
+The Rust `--guard-three` run used 64 training rows per teacher. Both
 versions used the same driver and dependencies. The updated search
 matched all **15,493** checked inputs. Nine exceptions came from bit
 queries and one from the ordinary boundary pass.
@@ -2183,8 +2183,8 @@ identical source for each teacher. Guided search used 3,749 calls.
 Fewer calls did not guarantee lower elapsed time. Across the targeted
 teachers the sum of median learning times over three trials went
 from 2.31 s to 2.55 s. The machine was heavily loaded. The other CLI
-suites ran once. CLI builds `e834f261` and `574f1db6` also differ in
-eight standard library files. The Rust comparison isolates the probe
+suites ran once. CLI builds `e834f261` and `574f1db6` also differed in
+eight standard library files. The Rust comparison isolated the probe
 changes. All 126 ranking rows agreed with the earlier run apart from
 timing.
 
@@ -2231,7 +2231,7 @@ through the first eighth of alternate root cells. The previous
 
 #### Replaying the six teachers
 
-The Rust `--trio-six` replay uses 64 training rows per teacher.
+The Rust `--trio-six` replay used 64 training rows per teacher.
 Each parity request returns one bit alongside the ordinary label.
 No input-value hints, teacher source, comparison operands or guard
 counts enter the search. The limits remain 34,816 parity attempts
@@ -2406,7 +2406,7 @@ line from both sides before finishing the interior cuts.
 
 #### Comparing the three replays
 
-The Rust driver uses 64 training rows. Calls include additional
+The Rust driver used 64 training rows. Calls include additional
 labels requested during learning. The parity columns count which
 of those calls requested the extra bit.
 
@@ -2560,8 +2560,8 @@ For the three replays, the sums of per-teacher median times over
 three trials were 2.56 s for previous parity, 2.00 s for updated
 parity and 1.60 s for full orderings. The other CLI suites ran once.
 The host was busy, and the CLI builds `db2ac048` and `f899bc6d`
-also differed in nine standard library files. Use the Rust query
-counts with matching dependencies to compare the searches.
+also differed in nine standard library files. The Rust runs used
+matching dependencies to compare query counts across searches.
 
 We verified the three unreviewed releases with their original
 contracts, then added a postcondition for each exception in separate
@@ -2758,7 +2758,7 @@ comparison operands, ordering trace or teacher source.
 Each pair below flipped the bit twice between consecutive samples,
 leaving the endpoints equal. The fractions locate the separating
 probes within a single interval, measured from its lower end. The
-Rust driver starts with 64 observations. Call counts exclude those
+Rust driver started with 64 observations. Call counts exclude those
 observations and the scoring panel.
 
 | Seed | Width | Sweep | Intervals | Fraction | Previous calls | Revised calls |
@@ -2819,7 +2819,7 @@ received 37,189 orderings on 2,844 requests. Probes off, boundary
 only, automatic probes, a constant bit, any equality and the first
 less-than result all missed every exception.
 
-The Rust comparison counts each panel once in the combined row.
+The Rust comparison counted each panel once in the combined row.
 The two original holdouts and both control groups are included in
 the earlier panels. Each parity column shows passes and additional
 calls. Full comparison feedback passed every panel.
@@ -2861,9 +2861,9 @@ pairs or establish equivalence on untested inputs.
 
 #### CLI costs and contract checks
 
-The CLI starts with 128 observations. The replays compare builds
-`76e4b7ee` and `b66fd234`. The build inventories also differ in 18
-standard-library files. The Rust comparison above uses the same
+The CLI started with 128 observations. The replays compared builds
+`76e4b7ee` and `b66fd234`. The build inventories also differed in 18
+standard-library files. The Rust comparison above used the same
 driver and dependency versions for both learners. Each cell below gives
 panels passed and additional calls for one run.
 
@@ -2929,7 +2929,7 @@ ordinary label probes.
 
 #### Other algorithms on the same teacher
 
-The Rust driver starts with 64 observations. Counts exclude these
+The Rust driver started with 64 observations. Counts exclude these
 and the 5,159 evaluation inputs. Revised parity passed the entire
 panel with **28.76% fewer calls** and **42.54% fewer bit requests**
 than the previous parity search.
@@ -2948,7 +2948,7 @@ equality and the first less-than result all missed the three exceptions.
 
 #### Results across suites
 
-The Rust comparison counts each panel once in the combined row.
+The Rust comparison counted each panel once in the combined row.
 The two original holdouts and both control groups are included in
 the earlier panels. Each parity column shows passes and additional
 calls. Full comparison feedback passed every panel.
@@ -3205,8 +3205,8 @@ All three modes passed all 82 controls. Across the six replays the
 sum of median parity times over three trials per teacher fell from
 10.33 to 8.24 seconds. The host was busy, and the CLI builds
 (`aa546156` and `b69e8a33`) also differed in two native proof files
-and 64 standard library files. Use the matched Rust runs for the
-isolated search comparison. The new Cargo release reproduced all
+and 64 standard library files. The matched Rust runs isolated the
+search changes. The Cargo release build reproduced all
 five Rust reports for the replays and the four holdouts byte for
 byte. All 126 ranking results agreed apart from timing.
 
@@ -3387,8 +3387,8 @@ the sum of the median parity times over three trials per teacher
 fell from 2.64 to 2.39 seconds. On the two-exception controls the
 single-trial total rose from 13.90 to 14.28 seconds. The host was
 busy and the CLI builds (`b69e8a33` and `b84408d7`) also differed in
-14 standard library files. Use the matched Rust runs to isolate
-search cost. The Cargo release reproduced the five reports for
+14 standard library files. The matched Rust runs isolated the
+search cost. The Cargo release build reproduced the five reports for
 the eight replays and four holdouts byte for byte. All 126 ranking
 results agreed apart from timing.
 
@@ -3604,8 +3604,8 @@ All three searches passed all 82 controls. Across the ten replays,
 the sum of median parity times over three trials per teacher
 fell from 3.72 to 3.41 seconds. The host was busy. The CLI builds
 (`b84408d7` and `e7979053`) also differed in 24 standard library
-files and the Windows provider import list. Use the matched Rust
-runs for an isolated comparison. The Cargo release reproduced all
+files and the Windows provider import list. The matched Rust runs
+isolated the search changes. The Cargo release build reproduced all
 eight reports for the two replays and six sets byte for byte. All
 126 ranking rows agreed apart from timing.
 
@@ -3694,7 +3694,7 @@ still go undetected.
 
 #### Replaying the three teachers
 
-The Rust driver uses 64 training rows per teacher. The revised
+The Rust driver used 64 training rows per teacher. The revised
 parity sweep found all 11 exceptions, up from five, and passed
 15,509 evaluation rows. The 64-bit cases each filled all four
 repair slots, letting the search skip later ordinary checks.
@@ -3763,9 +3763,9 @@ published no model on these three cases.
 All three searches passed all 82 control panels. Across the three
 replays the sum of median parity times for three trials per teacher
 fell from 1.99 to 1.86 seconds. The machine was busy. The two CLI
-builds (`e7979053` and `dab38c77`) also differ in 116 standard
+builds (`e7979053` and `dab38c77`) also differed in 116 standard
 library files and the native proof kernel wrapper. The matched Rust
-runs isolate the search changes. The Cargo release reproduced the
+runs isolated the search changes. The Cargo release build reproduced the
 five Rust reports for the replay and four sets byte for byte. All
 126 ranking rows agreed apart from timing.
 
@@ -3841,7 +3841,7 @@ the short search with and without the priority queue.
 
 #### Five-teacher replay
 
-The Rust benchmark uses 64 training rows per teacher. One-bit
+The Rust benchmark used 64 training rows per teacher. One-bit
 feedback recovered all 17 exceptions, up from seven. All 25,829
 evaluation rows matched. The revised search requested more bits
 on this replay, but fewer total calls. In particular, finding both
@@ -3943,7 +3943,7 @@ The additional controls for those five ran once each.
 
 The previous and revised CLI builds (`dab38c77` and `e2031a00`)
 also differed in 18 standard library files. The matched Rust comparison
-isolates the induction change. The 126 ranking rows matched apart
+isolated the induction change. The 126 ranking rows matched apart
 from timing.
 
 A separate native run built and verified the five learned packages
@@ -4133,7 +4133,7 @@ to match the full evaluation grid on either teacher.
 | Opaque | 10/10 · 26,833 | 10/10 · 26,833 | 10/10 · 16,767 | — |
 
 The CLI builds (`e2031a00` and `583ac54c`) also differed in 13
-standard library files. The matched Rust comparison isolates the
+standard library files. The matched Rust comparison isolated the
 induction change. The 126 ranking rows matched apart from timing.
 
 The native verifier checked the two learned packages under their
@@ -4337,7 +4337,7 @@ and bit-tree search published no programs for these teachers.
 The wider and opaque controls cost parity 128 and 96 more calls
 respectively. The CLI builds (`583ac54c` and `ecfebf23`) differed
 in 42 standard library and 28 Rust source files, including the two
-induction files. The matched Rust comparison uses the same driver
+induction files. The matched Rust comparison used the same driver
 and dependencies for both sweeps. All 126 ranking rows matched
 apart from timing.
 
@@ -5607,8 +5607,8 @@ source per task and matched **58,946/58,946** native checks each.
 Each opaque configuration used 49,595 additional calls including
 interventions. Adaptive with auto used 393,874 calls on the eight
 published cases alone. Both interior bands failed validation with auto,
-so their diagnostics omit query and discovery counts. The previous
-compiler and current one agreed on outputs and available counters for
+so their diagnostics omit query and discovery counts. The two
+compiler builds agreed on outputs and available counters for
 ordinary adaptive ranking with probes off and with auto. Memory and
 representation each failed validation on four tasks. Discovery also
 failed validation on four and rejected four. Bit trees failed validation
@@ -5866,10 +5866,10 @@ timings. To include the two previous adaptive rows add
 `--previous /path/to/previous/kamotsu`. The comparison used the
 earlier compiler with fingerprint prefix `098962f2` for the byte-pair
 suite, `afde3bc1` for the eight full-width exceptions and `70d5f90c` for
-the ten opaque teachers. Use `8f695dbe` as the previous compiler for the
-earlier `--wide` run with vocabulary controls. The comparison with
-feedback uses `8c1c7841` as the previous compiler. The previous Rust search
-rows use the learner from `098962f2` on the expanded inputs. The wide
+the ten opaque teachers. The baseline was `8f695dbe` for the earlier
+`--wide` run with vocabulary controls and `8c1c7841` for the comparison
+with feedback. For the earlier Rust search rows, we ran the learner from
+`098962f2` on the expanded inputs. The wide
 driver runs ten configurations including comparison feedback, the larger
 budget and vocabulary controls. For the 960-command `--multiple`
 comparison, add `--previous /path/to/bf5d612f/kamotsu` to the command

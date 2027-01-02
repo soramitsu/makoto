@@ -1,0 +1,46 @@
+; Recover the raw status of a winning comparison by cases on the four
+; possible states. The converse requires no reachability argument.
+(def ZcoStatus (-> RwAddr MsWord Prop)
+  (fn word RwAddr w MsWord
+    (Pi P (-> MsWord Prop)
+      (-> (P McZero) (P (word Pk1)) (P (word Pk2)) (P (word Pk3)) (P w)))))
+(def ZcoCodes (-> RwAddr RwFlag Prop)
+  (fn word RwAddr flag RwFlag
+    (let f (flag (word Pk16))
+      (Pi P Prop (-> (-> (McFlagEq (f McZero) McEmpty)
+                          (McFlagEq (f (word Pk1)) MgSuccess)
+                          (McFlagEq (f (word Pk2)) MgFailure)
+                          (McFlagEq (f (word Pk3)) MgBusy) P) P)))))
+(thm ZcoOne
+  (Pi word RwAddr flag RwFlag w MsWord
+    (-> (ZcoCodes word flag) (ZcoStatus word w)
+        (McWon (flag (word Pk16) w)) (McWordEq w (word Pk1))))
+  (fn word RwAddr flag RwFlag w MsWord codes (ZcoCodes word flag) status (ZcoStatus word w)
+    (let f (flag (word Pk16))
+    (let result (fn t MsWord (-> (McWon (f t)) (McWordEq t (word Pk1))))
+      (codes (result w)
+        (fn empty (McFlagEq (f McZero) McEmpty)
+            ok (McFlagEq (f (word Pk1)) MgSuccess)
+            bad (McFlagEq (f (word Pk2)) MgFailure)
+            pending (McFlagEq (f (word Pk3)) MgBusy)
+          (status result
+            (fn h (McWon (f McZero)) (empty McWon h (McWordEq McZero (word Pk1))))
+            (fn h (McWon (f (word Pk1))) (RwId (word Pk1)))
+            (fn h (McWon (f (word Pk2)))
+              (right (Not (McWon MgBusy)) (Not (McWon MgFailure)) MgCannot
+                (bad McWon h) (McWordEq (word Pk2) (word Pk1))))
+            (fn h (McWon (f (word Pk3)))
+              (left (Not (McWon MgBusy)) (Not (McWon MgFailure)) MgCannot
+                (pending McWon h) (McWordEq (word Pk3) (word Pk1)))))))))))
+(thm ZcoYes
+  (Pi word RwAddr flag RwFlag w MsWord
+    (-> (ZcoCodes word flag) (McWordEq w (word Pk1)) (McWon (flag (word Pk16) w))))
+  (fn word RwAddr flag RwFlag w MsWord codes (ZcoCodes word flag) same (McWordEq w (word Pk1))
+    (let f (flag (word Pk16))
+      (codes (McWon (f w))
+        (fn empty (McFlagEq (f McZero) McEmpty)
+            ok (McFlagEq (f (word Pk1)) MgSuccess)
+            bad (McFlagEq (f (word Pk2)) MgFailure)
+            pending (McFlagEq (f (word Pk3)) MgBusy)
+          (McBack w (word Pk1) same (fn t MsWord (McWon (f t)))
+            (MgWon (f (word Pk1)) ok)))))))

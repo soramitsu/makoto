@@ -1,0 +1,81 @@
+; After the shared leaf case, test PRIM, NAT, LIT, SUCC and REC in
+; synth order. The remaining cases run only if every test fails.
+(def ZbmSelect (-> Prop Prop Prop Prop Prop JzFlow JzFlow JzFlow JzFlow JzFlow JzFlow JzFlow)
+  (fn p Prop q Prop t Prop u Prop v Prop
+      A JzFlow B JzFlow C JzFlow D JzFlow F JzFlow G JzFlow
+      S RwAddr b BiI E RwAddr r BiI w MsWord
+    (CxOk (CxIf p (JzSend A)
+            (CxIf q (JzSend B)
+              (CxIf t (JzSend C)
+                (CxIf u (JzSend D)
+                  (CxIf v (JzSend F) (JzSend G))))))
+          S b (CxExit E r w))))
+
+(thm ZbmSelectMono
+  (Pi p Prop q Prop t Prop u Prop v Prop
+      A JzFlow B JzFlow C JzFlow D JzFlow F JzFlow G JzFlow H JzFlow
+    (-> (ZakFlow G H)
+        (ZakFlow (ZbmSelect p q t u v A B C D F G)
+                 (ZbmSelect p q t u v A B C D F H))))
+  (fn p Prop q Prop t Prop u Prop v Prop
+      A JzFlow B JzFlow C JzFlow D JzFlow F JzFlow G JzFlow H JzFlow
+      sub (ZakFlow G H) S RwAddr b BiI E RwAddr r BiI w MsWord
+    (let rec (fn X JzFlow (CxIf v (JzSend F) (JzSend X)))
+    (let succ (fn X JzFlow (CxIf u (JzSend D) (rec X)))
+    (let lit (fn X JzFlow (CxIf t (JzSend C) (succ X)))
+    (let nat (fn X JzFlow (CxIf q (JzSend B) (lit X)))
+    (let last (ZakIf v (JzSend F) (JzSend F) (JzSend G) (JzSend H)
+          (ZakRef (JzSend F)) (ZakSend G H sub))
+    (let next (ZakIf u (JzSend D) (JzSend D) (rec G) (rec H) (ZakRef (JzSend D)) last)
+    (let more (ZakIf t (JzSend C) (JzSend C) (succ G) (succ H) (ZakRef (JzSend C)) next)
+    (let rest (ZakIf q (JzSend B) (JzSend B) (lit G) (lit H) (ZakRef (JzSend B)) more)
+      (ZakIf p (JzSend A) (JzSend A) (nat G) (nat H) (ZakRef (JzSend A)) rest
+        S b (CxExit E r w) (fn X RwAddr j BiI False) False)))))))))))
+
+(thm ZbmSplitCases
+  (Pi p Prop q Prop t Prop u Prop v Prop
+      A JzFlow B JzFlow C JzFlow D JzFlow F JzFlow G JzFlow
+      S RwAddr b BiI E RwAddr r BiI w MsWord
+    (-> (ZbmSelect p q t u v A B C D F G S b E r w)
+        (Pi Q Prop
+          (-> (-> p (A S b E r w) Q)
+              (-> (Not p) q (B S b E r w) Q)
+              (-> (Not p) (Not q) t (C S b E r w) Q)
+              (-> (Not p) (Not q) (Not t) u (D S b E r w) Q)
+              (-> (Not p) (Not q) (Not t) (Not u) v (F S b E r w) Q)
+              (-> (Not p) (Not q) (Not t) (Not u) (Not v) (G S b E r w) Q) Q))))
+  (fn p Prop q Prop t Prop u Prop v Prop
+      A JzFlow B JzFlow C JzFlow D JzFlow F JzFlow G JzFlow
+      S RwAddr b BiI E RwAddr r BiI w MsWord run (ZbmSelect p q t u v A B C D F G S b E r w)
+      Q Prop
+      prim (-> p (A S b E r w) Q)
+      nat (-> (Not p) q (B S b E r w) Q)
+      lit (-> (Not p) (Not q) t (C S b E r w) Q)
+      succ (-> (Not p) (Not q) (Not t) u (D S b E r w) Q)
+      rec (-> (Not p) (Not q) (Not t) (Not u) v (F S b E r w) Q)
+      other (-> (Not p) (Not q) (Not t) (Not u) (Not v) (G S b E r w) Q)
+    (let ok (CxExit E r w)
+    (let leave (fn X JzFlow send (CxOk (JzSend X) S b ok)
+          (send (X S b E r w)
+            (fn H RwAddr n BiI z MsWord call (X S b H n z) exit (ok H n z)
+              (exit (X S b) call))))
+    (let fifth (CxIf v (JzSend F) (JzSend G))
+    (let fourth (CxIf u (JzSend D) fifth)
+    (let third (CxIf t (JzSend C) fourth)
+    (let second (CxIf q (JzSend B) third)
+      (CxCase p (JzSend A) second S b ok run Q
+        (fn tag p a (CxOk (JzSend A) S b ok) (prim tag (leave A a)))
+        (fn np (Not p) step2 (CxOk second S b ok)
+          (CxCase q (JzSend B) third S b ok step2 Q
+            (fn tag q call (CxOk (JzSend B) S b ok) (nat np tag (leave B call)))
+            (fn nq (Not q) step3 (CxOk third S b ok)
+              (CxCase t (JzSend C) fourth S b ok step3 Q
+                (fn tag t c (CxOk (JzSend C) S b ok) (lit np nq tag (leave C c)))
+                (fn nt (Not t) step4 (CxOk fourth S b ok)
+                  (CxCase u (JzSend D) fifth S b ok step4 Q
+                    (fn tag u d (CxOk (JzSend D) S b ok) (succ np nq nt tag (leave D d)))
+                    (fn nu (Not u) step5 (CxOk fifth S b ok)
+                      (CxCase v (JzSend F) (JzSend G) S b ok step5 Q
+                        (fn tag v f (CxOk (JzSend F) S b ok) (rec np nq nt nu tag (leave F f)))
+                        (fn nv (Not v) g (CxOk (JzSend G) S b ok)
+                          (other np nq nt nu nv (leave G g))))))))))))))))))))

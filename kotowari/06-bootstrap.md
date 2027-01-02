@@ -32,6 +32,10 @@ modules, build scripts.
 
 ## 2. Deliverables
 
+The names in parentheses are those of the first implementation. Its parts are
+now programs under `toolchain/`, and the [retirement record](../docs/rust-retirement.md)
+names the counterpart of each.
+
 | Component | Deliverable |
 | --- | --- |
 | **Makotoc** | Lexer, parser and formatter (`makoto-syntax`); package loading, name resolution, type and mode checking, compile-time constant evaluation, Shimenawa (moves, initialization, loans, effects, totality), lowering to Core (`makoto-front`); the Core data model and its canonical serialization (`makoto-core`); the Core validator, printer and fixture builder (`makoto-validate`); mandatory replay of proof evidence before compiler output or execution; the `makotoc` binary |
@@ -51,8 +55,9 @@ detached specification reviews at release and independent verification (D-204).
 
 ## 3. Constraints on the implementation
 
-- **Bootstrap compiler in Rust** (stable; the minimum version is recorded in the workspace
-  manifest and the toolchain build digest in every Ofuda). No `unsafe` code.
+- **The toolchain is written in Makoto** and built from a C11 seed that it generates
+  itself ([D-219](DECISIONS.md)). The toolchain build digest is recorded in every Ofuda.
+  The first bootstrap compiler was a Rust program without `unsafe` code.
 - **Dependencies are part of the TCB** and are kept to a short, pinned, vendorable list:
   serialization of manifests and JSON, SHA-256, Ed25519 for review signatures (D-204),
   and arbitrary-precision integers. Anything further
@@ -90,8 +95,10 @@ Repository layout:
 
 ```
 kotowari/            this specification
-crates/              makoto-base, makoto-core, makoto-validate, makoto-syntax, makoto-front,
-                     makoto-interp, ukehi, saniwa, makoto-cgen, ofuda, harae, kamotsu, makotoc
+toolchain/           the compiler, the proof programs, the commands and the package driver
+std/                 the standard library
+crates/              the embedded arithmetic checker, the fixed C and Metal sources of the
+                     back end, fixtures and recorded answers
 formal/lean/         Makoto/Prelude (trusted), Makoto/Proof (termination support, in the replay
                      base; and the untrusted library and portfolio, outside it);
                      pinned lean-toolchain
@@ -99,9 +106,10 @@ formal/saniwa/       exporter and replay driver
 examples/            the seven acceptance packages of §4, each with its lock and proof scripts
 ```
 
-End-to-end, rejection, gate-level and soundness tests live with the driver
-(`crates/kamotsu/tests`), the soundness fixtures as minimal packages beside them; each
-component's conformance vectors and golden files live in its own crate.
+End-to-end, rejection, gate-level and soundness tests live with the commands
+(`toolchain/commands/tests` and `toolchain/package-tests`). Shared fixtures are in
+`crates/kamotsu/tests/fixtures`, and each component's recorded answers are in its own
+directory.
 
 ## 4. Acceptance suite
 

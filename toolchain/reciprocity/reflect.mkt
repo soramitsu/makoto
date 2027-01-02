@@ -349,11 +349,74 @@ fn side(s: &[u8], p: &mut Scan) -> Option<usize> {
     if matches(&s,&mut p,b"y") { return Some(2usize); }
     None
 }
+// Keep the raw status words separate from the semantic McFlag projection.
+// A failed or pending write needs no successful comparison. Only the
+// success alternative carries the two operands of the recursive call.
+fn raw_status(value: usize) uses io {
+    if value == 0 { print_str("McZero"); }
+    else {
+        print_str("(word Pk");
+        print_uint(value as u64);
+        print_str(")");
+    }
+}
+fn emit_status(a: usize, b: usize, blocked: usize, empty: usize, hit: usize,
+    pending: usize, x: usize, y: usize, yes: usize, no: usize) uses io {
+    print_str("(def ZcpGate (-> RwAddr RwRow MsWord MsWord Prop)\n");
+    print_str("  (fn word RwAddr r RwRow x MsWord y MsWord\n");
+    print_str("    (RwGateAt RwAGate (word Pk16) ");
+    emit_field(a); print_str(" "); emit_field(b); print_str(" McZero r)))\n");
+    print_str("(def ZcpReturn (-> RwAddr RwRow Prop)\n");
+    print_str("  (fn word RwAddr r RwRow (let state (r Rw6)\n");
+    print_str("    (And (Not (McWordEq state "); raw_status(blocked);
+    print_str("))\n      (And (Not (McWordEq state "); raw_status(empty);
+    print_str(")) (McWordEq state "); raw_status(hit); print_str("))))))\n");
+    print_str("(def ZcpWrites (-> RwAddr MsWord MsWord (-> MsWord MsWord Prop) MsWord Prop)\n");
+    print_str("  (fn word RwAddr x MsWord y MsWord done (-> MsWord MsWord Prop) w MsWord\n");
+    print_str("    (Pi P (-> MsWord Prop) (-> (P "); raw_status(pending);
+    print_str(") (P "); raw_status(no);
+    print_str(") (-> (done "); emit_field(x); print_str(" "); emit_field(y);
+    print_str(") (P "); raw_status(yes); print_str(")) (P w)))))\n");
+}
+
+// The successful branches of equal, with the effects of intern, the two
+// stores and the intervening comparison kept in execution order. Cache
+// hits project to the original heap. Only a miss may allocate a key.
+fn emit_call(a: usize, b: usize, blocked: usize, empty: usize, hit: usize,
+    pending: usize, x: usize, y: usize, yes: usize) uses io {
+    print_str("(def ZctRun (-> KSig KG MsDecode RwAddr JwIndex DzRaw RwFlag MsState MsState MsWord MsWord Prop)\n");
+    print_str("  (fn D KSig g KG read MsDecode word RwAddr idx JwIndex raw DzRaw flag RwFlag\n");
+    print_str("      p MsState t MsState x MsWord y MsWord\n");
+    print_str("    (let m (ZcrMemory raw idx)\n");
+    print_str("    (Pi P Prop\n");
+    print_str("      (-> (-> (McWordEq x y) (MsReturn p t) P)\n");
+    print_str("          (Pi j MsWord\n");
+    print_str("            (-> (RwView m (RwArchive ZcnAKey) p)\n");
+    print_str("                (RwMemos m Rw6 Rw7 flag p)\n");
+    print_str("                (McLive p j)\n");
+    print_str("                (ZcpGate word (m p j) "); emit_field(a); print_str(" "); emit_field(b); print_str(")\n");
+    print_str("                (And (Not (McWordEq (m p j Rw6) "); raw_status(blocked); print_str("))\n");
+    print_str("                     (And (Not (McWordEq (m p j Rw6) "); raw_status(empty); print_str("))\n");
+    print_str("                          (McWordEq (m p j Rw6) "); raw_status(hit); print_str(")))\n");
+    print_str("                (MsReturn p t) P))\n");
+    print_str("          (Pi r MsState u MsState s MsState j MsWord\n");
+    print_str("            (-> (Or (MsReturn p r) (ZcpAlloc word m flag read p r))\n");
+    print_str("                (Not (McWordEq (m r j Rw6) "); raw_status(blocked); print_str("))\n");
+    print_str("                (McWordEq (m r j Rw6) "); raw_status(empty); print_str(")\n");
+    print_str("                (ZctStore word idx raw flag r u j "); emit_field(a); print_str(" "); emit_field(b); print_str(" "); raw_status(pending); print_str(")\n");
+    print_str("                (McDecode read u)\n");
+    print_str("                (ZctSpan D g read word idx raw flag u s)\n");
+    print_str("                (ZcsFresh D g read s "); emit_field(x); print_str(" "); emit_field(y); print_str(")\n");
+    print_str("                (ZctStore word idx raw flag s t j "); emit_field(a); print_str(" "); emit_field(b); print_str(" "); raw_status(yes); print_str(")\n");
+    print_str("                (McDecode read t) P))\n");
+    print_str("          P)))))\n");
+}
+
 // Project positive returns of terms.mkt::equal. The state here is just
 // after interning the key, or the input state for address equality. The
 // store arguments also constrain the two completion writes and the
 // intermediate state seen by recursive calls.
-fn comparison(s: &[u8]) -> Option<()> uses io {
+fn comparison(s: &[u8], raw: bool, call: bool) -> Option<()> uses io {
     let at = locate(&s,b"fn equal")?;
     let mut p = Scan { at: at };
     if !matches(&s,&mut p,b"(g:&Graph,l:&mut Levels,w:&mut Work,x:usize,y:usize,depth:usize)->Option<bool> uses alloc {") { return None; }
@@ -379,6 +442,15 @@ fn comparison(s: &[u8]) -> Option<()> uses io {
     if !matches(&s,&mut p,b"} else {") { return None; }
     let no = flag(&s,&mut p)?;
     if !matches(&s,&mut p,b"};Some(ok)}") { return None; }
+    if raw || call {
+        // The row reader also checks the constant and the intern layout.
+        let tag = locate(&s,b"const EQUIV")?;
+        let mut q = Scan { at: tag };
+        if !matches(&s,&mut q,b":usize=16;") { return None; }
+        if call { emit_call(a,b,blocked,empty,hit,pending,x,y,yes); }
+        else { emit_status(a,b,blocked,empty,hit,pending,x,y,yes,no); }
+        return Some(());
+    }
     print_str("(def MgBusy McFlag "); emit_flag(pending);
     print_str(")\n(def MgSuccess McFlag "); emit_flag(yes);
     print_str(")\n(def MgFailure McFlag "); emit_flag(no);
@@ -594,6 +666,119 @@ fn head_paths(s: &[u8]) -> Option<()> uses io {
     head_name(u); print_str(" "); head_name(v); print_str(") w result))))\n");
     Some(())
 }
+// Read the positive paths through terms::compare. The full guard syntax is
+// checked, but the projection forgets negative tests and failed attempts.
+// The caller must justify every successful child in the pre-write state.
+fn choice(s: &[u8], p: &mut Scan, a: &[u8], b: &[u8]) -> Option<bool> {
+    if matches(&s,&mut p,&a) { return Some(true); }
+    if matches(&s,&mut p,&b) { return Some(false); }
+    None
+}
+struct Operands { first: bool, second: bool }
+fn operands(s: &[u8], p: &mut Scan, a: &[u8], b: &[u8]) -> Option<Operands> {
+    let first = choice(&s,&mut p,&a,&b)?;
+    if !matches(&s,&mut p,b",") { return None; }
+    let second = choice(&s,&mut p,&a,&b)?;
+    Some(Operands { first: first, second: second })
+}
+fn print_uv(first: bool) uses io {
+    if first { print_str("u"); } else { print_str("v"); }
+}
+fn print_pair(pair: &Operands) uses io {
+    print_uv(pair.first); print_str(" "); print_uv(pair.second);
+}
+fn print_types(first: bool) uses io {
+    if first { print_str("tx"); } else { print_str("ty"); }
+}
+fn print_num(lit: bool, other: bool) uses io {
+    print_str("      (Pi z MsWord (-> (num "); print_uv(lit);
+    print_str(" z) (equal z "); print_uv(other); print_str(") P))\n");
+}
+fn fresh_comparison(s: &[u8]) -> Option<()> uses io {
+    let at = locate(&s,b"fn compare")?;
+    let mut p = Scan { at: at };
+    if !matches(&s,&mut p,b"(g:&Graph,l:&mut Levels,w:&mut Work,x:usize,y:usize,depth:usize)->Option<bool> uses alloc {") { return None; }
+    if !matches(&s,&mut p,b"let left=light(&mut w,") { return None; }
+    let lx = side(&s,&mut p)?;
+    if !matches(&s,&mut p,b",depth+1)?;let right=light(&mut w,") { return None; }
+    let ly = side(&s,&mut p)?;
+    if !matches(&s,&mut p,b",depth+1)?;if left==right{return Some(true);}") { return None; }
+    if !matches(&s,&mut p,b"let rx=node(&w,root(&w,left));let ry=node(&w,root(&w,right));") { return None; }
+    if !matches(&s,&mut p,b"let tried=rx.tag==ry.tag && (rx.tag!=CST || rx.x==ry.x) && (rx.tag!=PROJ || rx.x==ry.x);") { return None; }
+    if !matches(&s,&mut p,b"if tried{let ok=structural(&g,&mut l,&mut w,") { return None; }
+    let early = operands(&s,&mut p,b"left",b"right")?;
+    if !matches(&s,&mut p,b",depth)?;if ok{return Some(true);}}else if (rx.tag==CST || rx.tag==PROJ) && (ry.tag==CST || ry.tag==PROJ){") { return None; }
+    if !matches(&s,&mut p,b"let ok=align(&g,&mut l,&mut w,") { return None; }
+    let align = operands(&s,&mut p,b"left",b"right")?;
+    if !matches(&s,&mut p,b",depth)?;if ok{return Some(true);}}let u=head(&g,&mut l,&mut w,") { return None; }
+    let hx = side(&s,&mut p)?;
+    if !matches(&s,&mut p,b",depth+1)?;let v=head(&g,&mut l,&mut w,") { return None; }
+    let hy = side(&s,&mut p)?;
+    if !matches(&s,&mut p,b",depth+1)?;if u==v{return Some(true);}let a=kind(&w,u);let b=kind(&w,v);") { return None; }
+    if !matches(&s,&mut p,b"if !tried || u!=left || v!=right {let exact=structural(&g,&mut l,&mut w,") { return None; }
+    let late = operands(&s,&mut p,b"u",b"v")?;
+    if !matches(&s,&mut p,b",depth)?;if exact{return Some(true);}}") { return None; }
+    if !matches(&s,&mut p,b"if a==SORT || b==SORT || a==PI || b==PI {return Some(false);}") { return None; }
+    if !matches(&s,&mut p,b"if a==NUM || b==NUM {if a==b{return Some(false);}let lit=if a==NUM {") { return None; }
+    let lit_a = choice(&s,&mut p,b"u",b"v")?;
+    if !matches(&s,&mut p,b"}else{") { return None; }
+    let lit_b = choice(&s,&mut p,b"u",b"v")?;
+    if !matches(&s,&mut p,b"};let other=if a==NUM{") { return None; }
+    let other_a = choice(&s,&mut p,b"u",b"v")?;
+    if !matches(&s,&mut p,b"}else{") { return None; }
+    let other_b = choice(&s,&mut p,b"u",b"v")?;
+    if !matches(&s,&mut p,b"};let c=node(&w,root(&w,other));if c.tag!=CST || (c.x!=w.zero && c.x!=w.succ){return Some(false);}") { return None; }
+    if !matches(&s,&mut p,b"let expanded=unfold_num(&mut w,lit)?;return equal(&g,&mut l,&mut w,expanded,other,depth+1);}") { return None; }
+    if !matches(&s,&mut p,b"let tx=known_type(&g,&mut l,&mut w,") { return None; }
+    let tx = side(&s,&mut p)?;
+    if !matches(&s,&mut p,b",depth+1)?;let sx=known_type(&g,&mut l,&mut w,tx,depth+1)?;") { return None; }
+    if !matches(&s,&mut p,b"let st=head(&g,&mut l,&mut w,sx,depth+1)?;if kind(&w,st)!=SORT{return None;}") { return None; }
+    if !matches(&s,&mut p,b"let prop=universe::equal(&l,first(&w,st),0)?;if prop{let ty=known_type(&g,&mut l,&mut w,") { return None; }
+    let ty = side(&s,&mut p)?;
+    if !matches(&s,&mut p,b",depth+1)?;return equal(&g,&mut l,&mut w,") { return None; }
+    let types = operands(&s,&mut p,b"tx",b"ty")?;
+    if !matches(&s,&mut p,b",depth+1);}if a==LAM && b!=LAM {return eta_fun(&g,&mut l,&mut w,") { return None; }
+    let eta_a = operands(&s,&mut p,b"u",b"v")?;
+    if !matches(&s,&mut p,b",depth+1);}if a!=LAM && b==LAM {return eta_fun(&g,&mut l,&mut w,") { return None; }
+    let eta_b = operands(&s,&mut p,b"u",b"v")?;
+    if !matches(&s,&mut p,b",depth+1);}let record=eta_record(&g,&mut l,&mut w,") { return None; }
+    let record_a = operands(&s,&mut p,b"u",b"v")?;
+    if !matches(&s,&mut p,b",depth+1)?;if record{return Some(true);}eta_record(&g,&mut l,&mut w,") { return None; }
+    let record_b = operands(&s,&mut p,b"u",b"v")?;
+    if !matches(&s,&mut p,b",depth+1)}") { return None; }
+
+    print_str("(type ZcsRel (-> MsWord MsWord Prop))\n");
+    print_str("(def ZcsEarly (-> ZcsRel ZcsRel ZcsRel)\n");
+    print_str("  (fn shape ZcsRel align ZcsRel u MsWord v MsWord\n    (Pi P Prop\n");
+    print_str("    (-> (-> (McWordEq u v) P) (-> (shape "); print_pair(&early);
+    print_str(") P) (-> (align "); print_pair(&align); print_str(") P) P))))\n");
+    print_str("(def ZcsLate (-> ZcsRel ZcsRel ZcsRel ZcsRel ZcsRel ZcsRel)\n");
+    print_str("  (fn shape ZcsRel num ZcsRel eta ZcsRel record ZcsRel equal ZcsRel u MsWord v MsWord\n    (Pi P Prop\n");
+    print_str("    (-> (-> (McWordEq u v) P) (-> (shape "); print_pair(&late); print_str(") P)\n");
+    print_num(lit_a,other_a);
+    print_num(lit_b,other_b);
+    print_str("      (-> (eta "); print_pair(&eta_a); print_str(") P) (-> (eta "); print_pair(&eta_b);
+    print_str(") P)\n      (-> (record "); print_pair(&record_a); print_str(") P) (-> (record "); print_pair(&record_b);
+    print_str(") P) P))))\n");
+    print_str("(def ZcsProof (-> ZcsRel ZcsRel (-> MsWord Prop) ZcsRel ZcsRel)\n");
+    print_str("  (fn known ZcsRel hd ZcsRel prop (-> MsWord Prop) equal ZcsRel x MsWord y MsWord\n    (Pi P Prop\n");
+    print_str("    (-> (Pi tx MsWord sx MsWord st MsWord ty MsWord (-> (known "); emit_field(tx);
+    print_str(" tx) (known tx sx)\n          (hd sx st) (prop st) (known "); emit_field(ty);
+    print_str(" ty) (equal "); print_types(types.first); print_str(" "); print_types(types.second);
+    print_str(") P)) P))))\n");
+    print_str("(def ZcsCode (-> ZcsRel ZcsRel ZcsRel ZcsRel ZcsRel ZcsRel (-> MsWord Prop) ZcsRel ZcsRel ZcsRel ZcsRel)\n");
+    print_str("  (fn light ZcsRel hd ZcsRel shape ZcsRel align ZcsRel num ZcsRel known ZcsRel\n");
+    print_str("      prop (-> MsWord Prop) eta ZcsRel record ZcsRel equal ZcsRel x MsWord y MsWord\n    (Pi P Prop\n");
+    print_str("    (-> (Pi u MsWord v MsWord (-> (light "); emit_field(lx);
+    print_str(" u) (light "); emit_field(ly);
+    print_str(" v) (ZcsEarly shape align u v) P))\n");
+    print_str("        (Pi u MsWord v MsWord (-> (hd "); emit_field(hx);
+    print_str(" u) (hd "); emit_field(hy);
+    print_str(" v) (ZcsLate shape num eta record equal u v) P))\n");
+    print_str("        (-> (ZcsProof known hd prop equal x y) P) P))))\n");
+    Some(())
+}
+
 fn command(a: &[u8], n: i64, b: &[u8]) -> bool {
     if n != (b.len() as i64) { return false; }
     for i in 0usize..b.len() { if a[i] != b[i] { return false; } }
@@ -603,9 +788,12 @@ fn main() -> u8 uses alloc, io, env {
     let mut arg = [0u8;8];
     let n = os_arg(1,&mut arg);
     let cache = command(&arg,n,b"cache");
+    let raw = command(&arg,n,b"status");
+    let call = command(&arg,n,b"call");
+    let fresh = command(&arg,n,b"compare");
     let decl = command(&arg,n,b"names");
     let head = command(&arg,n,b"head");
-    if (!cache && !decl && !head && n != -2) || os_arg(2,&mut arg) != -2 { return 2; }
+    if (!cache && !raw && !call && !fresh && !decl && !head && n != -2) || os_arg(2,&mut arg) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -616,8 +804,10 @@ fn main() -> u8 uses alloc, io, env {
             },
         }
     }
-    if cache {
-        if comparison(&s) == None { return 1; }
+    if fresh {
+        if fresh_comparison(&s) == None { return 1; }
+    } else if cache || raw || call {
+        if comparison(&s,raw,call) == None { return 1; }
     } else if decl {
         if names(&s) == None { return 1; }
     } else if head {

@@ -251,6 +251,82 @@ call to [derive the exit history](#deriving-the-exit-history).
 [ZbdFirst](meta/invert-zbd-first.goal) supplies the [reader projection](#from-reader-calls-to-the-allocation-trace).
 [ZbeFirst](meta/invert-zbe-first.goal) proves [absence of free locals](#free-locals-in-the-first-declaration)
 for the type and body after the two parses, synthesis and the sort read.
+[ZbfFirst](meta/invert-zbf-first.goal) follows body synthesis, comparison and
+[sealing of the first theorem](#sealing-the-first-theorem).
+[ZbgFirst](meta/invert-zbg-first.goal) follows that handle through
+[registration and lookup](#reading-back-a-sealed-theorem).
+[ZbhFirst](meta/invert-zbh-first.goal) links the sealing heap to
+[the next request's type parse](#parsing-a-request-with-one-global).
+[ZbiFirst](meta/invert-zbi-first.goal) follows [the next request](#checking-the-next-request)
+through the level-zero sort probe and a restricted positive comparison.
+[ZbjFirst](meta/invert-zbj-first.goal) identifies [the type returned
+on a cache hit](#the-sealed-type-cache) under a guarded history.
+[ZbkFirst](meta/invert-zbk-first.goal) [derives that history](#deriving-the-write-history)
+from the projected operations and proves the tag used by dispatch.
+[ZblFirst](meta/invert-zbl-first.goal) extends the query to
+[recursive references to the sealed value](#recursive-references-in-a-query).
+[ZbmFirst](meta/invert-zbm-first.goal) includes [natural number synthesis](#natural-number-synthesis)
+in recursive queries. [ZbnPhysical](meta/invert-zbn-physical.goal)
+proves [semantic typing on a recursor cache miss](#decoding-the-recursor-type)
+for the projected dispatcher. [ZboPhysical](meta/invert-zbo-physical.goal)
+extends this result to [later type cache hits](#rereading-a-recursor-type).
+[ZbpChecked](meta/invert-zbp-checked.goal) proves the result for
+either cache branch on the [first parsed term after registration](#tracking-recursor-writes-through-registration).
+[ZbqChecked](meta/invert-zbq-checked.goal) derives [typing for both named recursors](#typing-the-named-recursors)
+in the small and joint signatures.
+[ZbrChecked](meta/invert-zbr-checked.goal) derives the recursor fields
+from [the input token](#reading-the-two-recursor-names).
+[ZbsChecked](meta/invert-zbs-checked.goal) covers a
+[first definition with a recursor body](#a-first-definition-with-a-recursor-body).
+[ZbtBody](meta/invert-zbt-body.goal) proves [conversion to the declared type](#comparing-the-declared-and-inferred-types)
+for identical inputs or identical head results under additional
+history and interpretation premises.
+[ZbuBody and ZbvBody](#deriving-the-head-history-and-recursive-calls)
+derive the history and the calls that need evidence.
+[ZbwBody](meta/invert-zbw-body.goal) derives the
+[shapes of the relevant rows](#deriving-the-shape-of-a-head-reduction)
+from the layout and two code equations.
+[ZbxBody and ZbyBody](#deriving-substitution-and-the-let-bounds)
+derive substitution and the two let bounds from the projected operations.
+[ZbzBody, ZcaBody and ZcbBody](#typing-the-argument-of-a-beta-call)
+derive the beta guards, type both recursor products and reuse the
+inferred type for matching beta arguments.
+[ZccBody](#recovering-the-argument-match-from-heap-reads) derives
+the product match from the inferred handle and the domain row.
+[ZcdBody](#excluding-free-locals-from-both-operands) proves that
+both comparison operands are free of local variables.
+[ZceBody](#identifying-the-recursor-in-the-body) recovers the token
+and its universe from the parsed result. [ZcfBody](#constructing-the-syntax-trees)
+constructs the trees used by the proof and derives their stability
+and the interpretation of local variables.
+[ZcgBody](#proving-the-row-equations-at-the-chosen-depth) derives
+the row equations for those trees on both heaps.
+[ZchBody](#deriving-the-tree-layout-from-the-key) obtains the tree
+shape from those equations. [ZciBody](#excluding-sentinel-children)
+derives child visibility from the checks in the constructor.
+[ZcjAppend](#metadata-of-an-inserted-row) proves the two stored
+bounds of a newly inserted row from the bounds of its children.
+[ZckBody](#preserving-the-bounds-of-all-syntax-rows) derives the
+bounds from the history of the logical heap.
+[Finite indices](#finite-bound-indices) suffice for the recursor.
+[ZcmBody](#agreement-between-trees-and-decoded-terms) derives
+quotation for the selected tree and decoder.
+[ZcnBody](#compact-and-archive-keys) supplies the compact key projections.
+[ZcoSound](#reading-a-successful-comparison-from-memory) derives
+declarative and semantic equality for a successful stored archive
+comparison under the reachability and representation hypotheses.
+[ZcpReach](#comparison-status-across-archive-updates) derives cache
+reachability and the status invariant from an operation history.
+[ZcqSound](#archive-comparison-on-a-flat-vector) uses the individual
+word assignments and the raw reads on a flat archive vector.
+[ZcrSound](#comparison-updates-in-the-backing-heap) derives that
+result using a functional update to the backing heap.
+[ZcsNew](#fresh-comparisons-before-the-success-write) derives
+equality from a branch tree before storing success.
+[ZctSound](#nested-calls-to-archive-equality) covers the three
+projected successes of `equal`, including nested cache updates.
+[ZcuStandalone and ZcuJoint](#archive-body-checks-and-joint-replay)
+use these comparisons in the final declaration walk.
 Connecting the synthesis tree to a production run remains open.
 [LzSound](meta/invert-l-sound.goal) covers the last two calls in
 lambda synthesis. Given the earlier domain and body judgments and
@@ -297,13 +373,18 @@ For unit tests, refusal controls and separate dependent replay, run
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
 SANITIZE=1 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh dependent
+SANITIZE=1 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh dependent
 ```
 
 [The driver](../../examples/learn-reciprocity/check.sh) uses a Makoto
 seed or builds one from the pinned snapshot. [The tests](../../examples/learn-reciprocity/meta-test.sh)
 translate selected source and the generated `dependent.c`, combine the
 derivations in dependency order and supply a separate sequence of
-required conclusions. The driver uses the same translation unit for
+required conclusions. Replay first checks the original abstract keys.
+The exported book rechecks those derivations with a format-specific
+key type and defined comparison fields before applying the specialized
+theorems. Neither build treats the previous verdict as a proof.
+The driver uses the same translation unit for
 the executable and all nine C readers. No theorem
 archive, Lean toolchain, learner, network, package profile or Ofuda is
 involved. `check.sh native` separately checks the number theory library
@@ -318,7 +399,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ### Verification record
 
 Normal replay and replay under AddressSanitizer and UndefinedBehaviorSanitizer
-each checked 4,523 theorems and 3,333 required conclusions on identical
+each checked 5,295 theorems and 4,105 required conclusions on identical
 inputs. The count includes both forms of [NoReplay](meta/reader-plain.goal),
 one using `NoRun` and one spelling out its operations. Each extension
 replayed all the derivations and goals.
@@ -591,6 +672,133 @@ has 4,194,301 buckets. Each probe still spends one unit of work.
 | Free locals in the first declaration | 4,523 | 3,333 | 134 |
 | Changes to the closure conclusions | — | — | 65 |
 | Changes to the closure definitions | — | — | 24 |
+| Sealing the first theorem | 4,534 | 3,344 | 91 |
+| Changes to the sealing conclusions | — | — | 47 |
+| Changes to the sealing definitions | — | — | 19 |
+| Registering and looking up the first theorem | 4,560 | 3,370 | 148 |
+| Changes to the name lookup conclusions | — | — | 76 |
+| Changes to the name lookup definitions | — | — | 28 |
+| Parsing the next requested type with one global | 4,582 | 3,392 | 118 |
+| Changes to the global lookup conclusions | — | — | 53 |
+| Changes to the global lookup definitions | — | — | 20 |
+| Query synthesis, sealed payload and comparison | 4,592 | 3,402 | 99 |
+| Changes to the query conclusions | — | — | 53 |
+| Sealed cache, physical writes and comparison | 4,624 | 3,434 | 170 |
+| Changes to sealed cache conclusions | — | — | 77 |
+| Changes to sealed cache definitions | — | — | 20 |
+| From rule registration through sealed dispatch | 4,656 | 3,466 | 223 |
+| Changes to write history conclusions | — | — | 92 |
+| Changes to write history definitions | — | — | 15 |
+| Recursive sealed reads during query synthesis | 4,671 | 3,481 | 124 |
+| Changes to recursive query conclusions | — | — | 50 |
+| Changes to the recursive dispatcher | — | — | 3 |
+| Natural number cases in recursive synthesis | 4,696 | 3,506 | 158 |
+| Changes to natural number conclusions | — | — | 59 |
+| Changes to the constructor graph and dispatcher | — | — | 57 |
+| Recursor reader and source changes | — | — | 15 |
+| Decoding and recursor membership | 4,721 | 3,531 | 177 |
+| Changes to decoder and typing conclusions | — | — | 73 |
+| Changes to decoder definitions | — | — | 17 |
+| Returning the stored recursor type | 4,734 | 3,544 | 87 |
+| Changes to recursor hit conclusions | — | — | 44 |
+| Changes to the history and hit definitions | — | — | 14 |
+| Tracking recursor writes through registration | 4,765 | 3,575 | 264 |
+| Changes to last write conclusions | — | — | 112 |
+| Changes to the pointer index and branch definitions | — | — | 24 |
+| Named recursors in both signatures | 4,800 | 3,610 | 122 |
+| Changes to the named recursor conclusions | — | — | 80 |
+| Reading the two recursor names | 4,828 | 3,638 | 200 |
+| Changes to the input token conclusions | — | — | 82 |
+| Changes to the token and parse definitions | — | — | 5 |
+| First definition with a recursor body | 4,838 | 3,648 | 113 |
+| Changes to the definition body conclusions | — | — | 57 |
+| Comparison with the declared type | 4,849 | 3,659 | 114 |
+| Changes to comparison and declared-type conclusions | — | — | 54 |
+| Deriving the head cache history | 4,865 | 3,675 | 104 |
+| Changes to history conclusions | — | — | 49 |
+| Changes to history definitions | — | — | 19 |
+| Deriving the recursive calls | 4,875 | 3,685 | 97 |
+| Changes to call set conclusions | — | — | 41 |
+| Changes to call set definitions | — | — | 32 |
+| Reading let and beta rows | 4,884 | 3,694 | 83 |
+| Changes to row conclusions | — | — | 42 |
+| Changes to row definitions | — | — | 22 |
+| Opening the body by replacement | 4,892 | 3,702 | 93 |
+| Changes to replacement conclusions | — | — | 45 |
+| Changes to replacement definitions | — | — | 22 |
+| Deriving the let bounds | 4,900 | 3,710 | 95 |
+| Changes to opening guard conclusions | — | — | 46 |
+| Changes to opening guard definitions | — | — | 16 |
+| Typing the guarded application | 4,913 | 3,723 | 149 |
+| Changes to application conclusions | — | — | 66 |
+| Changes to application definitions | — | — | 18 |
+| Forming both recursor products | 4,963 | 3,773 | 205 |
+| Changes to product conclusions | — | — | 106 |
+| Changes to product definitions | — | — | 17 |
+| Matching the inferred type | 4,967 | 3,777 | 37 |
+| Changes to match conclusions | — | — | 21 |
+| Changes to the match definition | — | — | 8 |
+| Reading the argument and domain | 4,986 | 3,796 | 193 |
+| Changes to heap observation conclusions | — | — | 80 |
+| Changes to heap observation definitions | — | — | 25 |
+| Excluding free locals from both operands | 4,995 | 3,805 | 104 |
+| Changes to closure conclusions | — | — | 36 |
+| Changes to the construction invariant | — | — | 5 |
+| Identifying the recursor in the body | 5,016 | 3,826 | 197 |
+| Changes to token conclusions | — | — | 88 |
+| Changes to parser definitions | — | — | 13 |
+| Constructing the syntax trees | 5,033 | 3,843 | 133 |
+| Changes to tree conclusions | — | — | 50 |
+| Changes to tree definitions | — | — | 26 |
+| Proving the row equations at the chosen depth | 5,047 | 3,857 | 153 |
+| Changes to row equation conclusions | — | — | 56 |
+| Changes to row invariants | — | — | 10 |
+| Deriving the tree layout from the key | 5,054 | 3,864 | 109 |
+| Changes to layout conclusions | — | — | 35 |
+| Changes to layout definitions | — | — | 10 |
+| Excluding sentinel children | 5,073 | 3,883 | 153 |
+| Changes to child visibility conclusions | — | — | 56 |
+| Changes to child visibility definitions | — | — | 16 |
+| Constructor source and generated code | — | — | 32 |
+| Metadata of an inserted row | 5,089 | 3,899 | 134 |
+| Changes to metadata conclusions | — | — | 47 |
+| Changes to column definitions | — | — | 5 |
+| Preserving the bounds of all syntax rows | 5,113 | 3,923 | 265 |
+| Changes to preservation conclusions | — | — | 92 |
+| Changes to the stored row invariant | — | — | 5 |
+| Finite bound indices | 5,123 | 3,933 | 63 |
+| Changes to index conclusions | — | — | 25 |
+| Changes to the range definitions | — | — | 7 |
+| Agreement between trees and decoded terms | 5,134 | 3,944 | 171 |
+| Changes to quotation conclusions | — | — | 69 |
+| Compact and archive keys | 5,149 | 3,959 | 56 |
+| Changes to key conclusions | — | — | 37 |
+| Changes to key and comparison definitions | — | — | 12 |
+| Archive EQUIV tag in source | — | — | 1 |
+| Reading a successful comparison from memory | 5,160 | 3,970 | 80 |
+| Changes to comparison conclusions | — | — | 41 |
+| Changes to status encodings | — | — | 6 |
+| Comparison status across archive updates | 5,188 | 3,998 | 238 |
+| Changes to update conclusions | — | — | 123 |
+| Changes to update definitions | — | — | 46 |
+| Changes to comparison source | — | — | 21 |
+| Archive comparison on a flat vector | 5,204 | 4,014 | 152 |
+| Changes to flat comparison conclusions | — | — | 85 |
+| Changes to flat comparison definitions | — | — | 28 |
+| Comparison updates in the backing heap | 5,210 | 4,020 | 71 |
+| Changes to heap comparison conclusions | — | — | 44 |
+| Changes to heap comparison definitions | — | — | 27 |
+| Fresh comparisons before the success write | 5,245 | 4,055 | 202 |
+| Changes to fresh comparison conclusions | — | — | 141 |
+| Changes to fresh comparison definitions | — | — | 89 |
+| Changes to the source of compare | — | — | 35 |
+| Nested calls to archive equality | 5,277 | 4,087 | 317 |
+| Changes to call conclusions | — | — | 163 |
+| Changes to call definitions | — | — | 79 |
+| Changes to the source of equal in call mode | — | — | 26 |
+| Archive body checks and joint replay | 5,295 | 4,105 | 209 |
+| Changes to body and walk conclusions | — | — | 91 |
+| Changes to body and walk definitions | — | — | 51 |
 
 The first two C readers and the independent checker rejected 65 new inputs
 per build. Of those, 24 were refused by the readers, 21 changed the
@@ -665,7 +873,7 @@ return value and removal of the cache reachability premise. Five
 further checks change the resumed frame, second result, disjointness,
 rule pointer and second call's final heap.
 
-The driver has 8,606 refusal cases. The table counts each case once.
+The driver has 18,427 refusal cases. The table counts each case once.
 Earlier proof and goal prefixes were compared byte for byte. When
 five earlier files received comment edits, the comparison excluded
 only comment lines. The store stage introduced the projected constant
@@ -2138,6 +2346,527 @@ at the expected theorems. The production sources and native inputs
 match the reader stage. The dependent and joint runs reported above
 are earlier checks.
 
+#### Checking the sealed row
+
+[ZbfFirst](meta/invert-zbf-first.goal) ends a 9,674,276-byte book
+with 11 more theorems, 11 required conclusions and five definitions.
+The profiled checker used 125,584,882 of 200,000,000 work units.
+The previous proof and conclusion streams are exact prefixes.
+The driver and a separate assembly agreed byte for byte. The ordinary,
+separately compiled, sanitizer and pinned-seed builds accepted the book.
+
+The first three builds repeated the 45 logic and framing controls.
+Each also accepted the unmodified groups below and rejected the 157
+changes at the expected declarations. The groups share dependencies.
+
+| Group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Checking and table preservation | 13 | 2 | 20 |
+| Replaying the increment | 27 | 1 | 14 |
+| SEALED syntax | 28 | 1 | 13 |
+| Constructor inputs | 27 | 1 | 12 |
+| Three physical fields | 36 | 1 | 14 |
+| Transport of the atom | 29 | 1 | 9 |
+| The fresh call | 81 | 1 | 14 |
+| Heap and synthesis facts | 726 | 1 | 11 |
+| Checking followed by sealing | 14 | 1 | 14 |
+| First theorem | 790 | 1 | 17 |
+| Definitions | 84 | 5 | 19 |
+
+All three rejected reversed membership at `ZazRecursive` on the
+full book. The separate build rejected all 19 definition changes,
+the old counter in place of its successor and the proof body in
+place of the declared type in the sealed row. The production
+regression runs are the earlier runs described above.
+
+#### Checking name lookup
+
+[ZbgFirst](meta/invert-zbg-first.goal) adds 26 theorems, 26
+required conclusions and seven definitions. The 9,762,235-byte book
+used 125,905,902 of 200,000,000 work units in the profiled build.
+The ordinary, separately compiled and sanitizer builds accepted
+the full book. The pinned seed regenerated the same checker source
+and book. The previous derivations and conclusions are exact prefixes.
+
+The three builds each repeated the 45 logic and framing controls,
+accepted each unmodified group and rejected the following 252 changes.
+Groups share dependencies. Counts include the cases that change the
+name bounds, reuse a stale vector, advance the wrong cursor or read
+the flag instead of the handle.
+
+| Group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Balanced parses | 6 | 3 | 17 |
+| Restoring the name table | 60 | 1 | 15 |
+| Append and overwrite | 44 | 2 | 20 |
+| Finding a spelling | 18 | 1 | 14 |
+| Inverting a hit | 35 | 1 | 13 |
+| Bounds across parsing | 95 | 1 | 12 |
+| Projecting the arena calls | 4 | 4 | 15 |
+| Registration | 106 | 1 | 9 |
+| Active row | 97 | 2 | 12 |
+| Declaration command | 117 | 1 | 14 |
+| Query projection | 1 | 1 | 9 |
+| Selecting the global | 48 | 2 | 15 |
+| Reading the returned vector | 129 | 1 | 17 |
+| Request sequences | 132 | 3 | 13 |
+| Handle transport | 142 | 1 | 10 |
+| First declaration and subsequent queries | 916 | 1 | 19 |
+| Definitions | 162 | 25 | 28 |
+
+All three rejected reversed membership at `ZazRecursive` on the full
+book. The separate build also rejected all 28 definition changes and
+two changed `ZbgFirst` conclusions on the full book. The latter use
+the old serial or substitute the proof body for its declared type.
+
+#### Checking global reuse
+
+[ZbhFirst](meta/invert-zbh-first.goal) adds 22 theorems, 22
+required conclusions and five definitions. The 9,847,616-byte book
+used 126,284,534 of 200,000,000 work units in the profiled build.
+The preceding derivations and conclusions remain exact prefixes.
+The ordinary, separately compiled, sanitizer and pinned-seed builds
+accepted the book. Independent assembly and the driver produced
+identical bytes.
+
+The first three builds each repeated the 45 logic and framing
+controls. Each accepted the following unmodified groups and rejected
+the 191 changes at the expected declarations. The tests change the
+returned global, the arena or budget on a direct return, the heap
+used to read the free field and the direction of prefix preservation.
+
+| Group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Direct return and allocation | 4 | 4 | 12 |
+| Preserving the global row | 88 | 3 | 19 |
+| Lookup | 14 | 1 | 12 |
+| Atom alternatives | 19 | 2 | 11 |
+| Atom parse | 22 | 1 | 7 |
+| Application loop | 88 | 1 | 10 |
+| Binder arms | 103 | 2 | 15 |
+| Combining parser rules | 119 | 3 | 12 |
+| Projecting a call | 120 | 1 | 9 |
+| Closure and visibility | 48 | 1 | 14 |
+| Request and parse endpoints | 121 | 1 | 11 |
+| Physical free fields | 552 | 1 | 16 |
+| First theorem and next request | 937 | 1 | 23 |
+| Definitions | 123 | 19 | 20 |
+
+The same full-book membership, serial and payload controls were
+repeated with the final two aimed at `ZbhFirst`. The separate build
+also rejected all 20 definition changes on the full book. The
+dependent and joint production runs described above are earlier
+regression checks. The two new stages change proof inputs and tests.
+
+#### Checking the query proof
+
+[ZbiFirst](meta/invert-zbi-first.goal) adds ten theorems and ten
+required conclusions. The 9,945,480-byte book used 127,271,035 of
+200,000,000 work units in the profiled build. The earlier derivations
+and conclusions are exact prefixes. The ordinary, separately compiled,
+sanitizer and pinned-seed builds accepted the book. Independent
+assembly and the driver produced the same bytes.
+
+The first three builds each repeated the 45 logic and framing
+controls. Each accepted the unmodified groups and rejected all 152
+changes at the expected declarations. The groups share dependencies.
+
+| Group | Theorems | Conclusions | Refusals |
+| --- | ---: | ---: | ---: |
+| Parse history | 47 | 1 | 14 |
+| Value synthesis | 73 | 1 | 13 |
+| Heap facts | 721 | 1 | 19 |
+| Sort and comparison | 13 | 1 | 26 |
+| Payload reads | 33 | 2 | 14 |
+| Cache hit and miss | 53 | 1 | 11 |
+| Initial rule table and type | 875 | 1 | 14 |
+| Selected value and final heap | 40 | 1 | 16 |
+| First theorem and checked request | 948 | 1 | 25 |
+
+All three rejected reversed membership at `ZazRecursive` on the full
+book. The separate build also rejected a cache read from the earlier
+parse heap and the body substituted for the declared type in the
+later payload. Both failed at `ZbiFirst`.
+
+The production dependent regression used the same frozen kernel
+sources. It replayed 1,506 theorems, 708 definitions and 35 requested
+conclusions, rejected 15 invalid plain streams and 68 invalid
+certificates, and passed the entry-point checks. A separate plain
+input exercise used the generated translation unit read by the
+metatheory driver. It accepted four valid streams and rejected three
+invalid ones. The streams included repeated requests, a local binder
+shadowing the global, a reference to the global in a requested type,
+a wrong type and an unknown name.
+
+For example, this stream exercises the shadowing and reuse cases.
+
+```sh
+sample=$(mktemp)
+cat >"$sample" <<'PROOF'
+(thm identity (Pi P Prop p P P) (fn P Prop p P p))
+(check identity (Pi identity Prop (-> identity identity)))
+(check identity (let ignored identity (Pi Q Prop (-> Q Q))))
+(check identity (Pi Q Prop (-> Q Q)))
+PROOF
+PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh kernel "$sample"
+```
+
+The reference inside the `let` can trigger recursive synthesis of a
+sealed value. The production test exercises more cases than the
+theorem covers.
+
+The frozen production build also passed `check.sh native` with the
+pinned `norm.ndjson`. It checked 1,540 inductive blocks and 116,712
+declaration bodies. Joint replay included 2,757 native declarations
+and 49 required conclusions. The output matched the earlier run.
+These checks exercise production acceptance. The implication from
+acceptance to semantic validity remains open.
+
+#### Checking the sealed cache
+
+[ZbjFirst](meta/invert-zbj-first.goal) adds 32 theorems with 32
+required conclusions. The 10,057,048-byte book used 128,011,903 of
+200,000,000 work units in the profiled checker. All prior derivations
+and claims remain exact prefixes. The driver and the rebuild from
+the pinned seed produced identical input.
+
+The ordinary, separate and sanitizer builds accepted the book,
+repeated the 45 logic and framing controls, and rejected 170 proof
+changes, 77 changed conclusions and 20 definition changes in the
+focused groups. The group for the final result used 975 theorems.
+All three rejected reversed membership at `ZazRecursive` in the full
+book. The separate build repeated all 20 definition changes there
+and rejected both substituting the body for the declared type in the
+comparison and equating the answer to the body at `ZbjFirst`.
+
+#### Checking the write history
+
+[ZbkFirst](meta/invert-zbk-first.goal) adds 32 theorems and 32
+required conclusions. The 10,213,911-byte book used 129,491,273
+of 200,000,000 work units in the profiled checker. The derivations
+and claims through `ZbjFirst` are exact prefixes. Rebuilding from
+the pinned seed and assembling with the driver reproduced the input.
+
+The ordinary, separately built and sanitizer checkers accepted
+the full book. Each ran 45 logic and framing controls and 330
+changes in the focused groups. These included 223 proof changes,
+92 changed claims and 15 altered definitions. The combined result
+used a group of 1,011 theorems. The groups share dependencies.
+
+All three builds rejected reversed membership at `ZazRecursive`.
+On the full book the separate checker also rejected each definition
+change and two substitutions of the body for its type at `ZbkFirst`.
+One changes the returned handle and the other changes the second
+operand of the successful comparison.
+
+#### Checking recursive references
+
+[ZblFirst](meta/invert-zbl-first.goal) adds 15 theorems with
+15 required conclusions. The 10,325,881-byte book used 130,657,046
+of 200,000,000 work units. The previous derivations and conclusions
+are exact prefixes. The pinned-seed rebuild reproduced the input.
+
+The ordinary, separate and sanitizer builds accepted the entire book.
+Each replayed 45 logic and framing controls and rejected 124 proof
+changes, 50 changed conclusions and three definition changes in the
+focused groups. The final group used 1,013 theorems. All three
+builds rejected reversed membership at `ZazRecursive`. The separate
+build rejected the three changes of the recursive dispatcher on the
+full book and both body substitutions at `ZblFirst`.
+
+The [production regressions](../../examples/learn-reciprocity/kernel-test.sh)
+exercise a nested reference, two references and a shadowing binder
+in both plain and framed inputs. Each successful stream checks three
+requests. Appending a wrong requested type, a missing name, an
+ill-typed unused binding or a term in place of a type rejects the
+whole stream. This stage rejected 19 plain streams and 72
+certificates. These tests also cover production behavior outside
+the projected proof.
+
+#### Checking the recursor proofs
+
+The natural number and decoder stages each added 25 theorems with
+25 required conclusions. The ordinary, separately compiled and sanitizer
+builds checked both complete books. Each build also reran the 45 logic
+and framing controls at each stage. The checker used 132,260,507 and
+133,375,927 of 200,000,000 work units respectively. Rebuilding from
+the pinned seed reproduced both inputs, 10,451,264 and 10,549,190
+bytes. Each stage retains the previous derivations and conclusions
+as exact prefixes.
+
+The three builds each rejected 274 and 267 changes in the focused
+groups. The separate build also rejected all 57 and 17 definition
+edits on the respective complete books. It rejected a different
+comparison target and result in `ZbmFirst`. In `ZbnPhysical` it
+rejected reversed membership and reading the returned handle in
+the input heap. All three builds rejected reversed membership at
+`ZazRecursive`.
+
+The reader controls include three invalid invocations and eight
+unrecognised inputs, all with empty output. Four more edits change
+a bound index, the final product, the motive universe or the literal.
+The tests compare the emitted calls to the expected change and
+require refusal at `ZbmRecBuild` when replacing just that fragment.
+The separate syntax projection stays intact in those tests.
+
+The [reread proof](#rereading-a-recursor-type) adds 13 theorems
+and 13 required conclusions. The 10,600,199-byte book used
+133,685,247 of 200,000,000 work units. Each build checked the
+complete book and the 45 logic and framing controls. Each rejected
+87 changed proofs, 44 changed conclusions and 14 definition changes
+in the focused groups. The separate build also rejected all 14
+definition changes on the full input, a reversal of membership and
+substitution of the root for the second answer at `ZboPhysical`.
+The complete book retains the earlier derivations and conclusions as
+exact prefixes. A fresh build from the pinned seed and a new run
+of the source and generated C readers reproduced all 10,600,199 bytes.
+
+The [dependent tests](../../examples/learn-reciprocity/kernel-test.sh)
+now exercise `ind` and `rec` twice each, with an unrelated allocation
+between uses. Both plain and certificate modes accept the same five
+checks and reject five changes at the expected request. The changes
+swap the motive levels, change the hypothesis or use the previous
+index instead of its successor. These are behavioral checks. They
+do not observe which cache path ran. At this stage the suite rejected
+24 plain streams and 77 certificates.
+
+The [registration and cache proof](#tracking-recursor-writes-through-registration)
+adds 31 theorems and 31 required conclusions. Regeneration from the
+pinned seed reproduced all 10,760,841 bytes, with the previous
+derivations and conclusions as exact prefixes. The checker used
+134,616,181 of 200,000,000 work units. The ordinary, separately
+compiled and sanitizer builds each checked the full book, the
+45 logic and framing controls and 400 new focused refusals. These
+cover 264 proof changes, 112 conclusion changes and 24 definition
+changes. The separate build also rejected all 24 definition changes
+on the full input. It rejected switching the two sides of membership
+and reading the return value in the entry heap at `ZbpChecked`.
+All three builds rejected reversed membership at `ZazRecursive`.
+
+The [named recursor proof](#typing-the-named-recursors) adds
+35 theorems and 35 required conclusions. The 10,831,057-byte book
+used 134,932,570 of 200,000,000 work units and preserves both earlier
+prefixes. The ordinary, separately compiled and sanitizer builds
+each checked the full book, the 45 logic and framing controls and
+202 new focused refusals. The latter comprise 122 changed proofs
+and 80 changed conclusions. All three builds rejected reversed
+membership at `ZazRecursive`. On the full input the separate build
+also rejected reversed membership at `ZbqChecked` and exchanging
+the subject and type in its joint-signature `KHas` judgment.
+
+[Reading the two names](#reading-the-two-recursor-names) adds
+28 theorems and 28 required conclusions. The 10,934,866-byte book
+used 135,383,471 of 200,000,000 work units. The 287 new focused
+refusals cover 200 proof changes, 82 conclusion changes and five
+definition changes. The separate build rejected all five definition
+changes on the full book. It also rejected reversal of membership
+and moving the end of the token one byte earlier at `ZbrChecked`.
+
+[The definition body](#a-first-definition-with-a-recursor-body)
+adds ten theorems and ten required conclusions. The 11,027,997-byte
+book used 135,871,909 of 200,000,000 work units. The 170 new focused
+refusals comprise 113 proof changes and 57 conclusion changes.
+The separate build rejected reversal of membership and substitution
+of the annotation handle for the installed body at `ZbsChecked` on
+the full book.
+
+For both stages, regeneration with the pinned seed reproduced the
+whole input. Each stage preserved the previous derivations and
+conclusions as exact prefixes. The ordinary, separately compiled
+and sanitizer builds each checked all statements, ran the 45 logic
+and framing controls, rejected reversed membership at `ZazRecursive`
+and checked each new group on a slice containing its dependencies.
+The three builds use the same [HOL checker](meta.mkt).
+
+The [dependent tests](../../examples/learn-reciprocity/kernel-test.sh)
+also introduce `induction` and `recurse` as separate first definitions.
+Their annotations use local binders. Comments surround the body token,
+including a comment with the other name. Each stream uses the new
+name in a theorem with a separate check. Both normal and sanitizer
+builds accept them in plain and certificate modes. Swapping the two
+bodies, extending or truncating the token, and changing the base
+or step index give six refusals in each mode, at the expected name
+and line. At this stage the suite rejected 30 plain streams and
+83 certificates. The tests do not identify which internal
+comparison or cache branch executed.
+
+[Comparison with the declared type](#comparing-the-declared-and-inferred-types)
+adds eleven theorems and eleven required conclusions. The 11,115,391-byte
+book used 141,011,958 of 200,000,000 work units. The pinned seed
+reproduced the whole book with the earlier derivations and conclusions
+as exact prefixes. All three builds checked it, the 45 logic and framing
+controls and the 168 new focused refusals. The latter comprise
+114 changed proofs and 54 changed conclusions. Each build rejected
+reversed membership at `ZazRecursive`. On the full input the separate
+build also rejected swapping the two arguments of `KsMember` and using
+the inferred type in the declared-type judgment at `ZbtBody`.
+
+The production tests wrap both annotations in a `let` returning its
+bound variable. Both builds accepted the declarations, later theorems
+and requests in both modes. Changing the return to `Nat` produced a
+type mismatch at each first definition. The tests check that the
+reported expected type is a `let` and the inferred type is a `Pi`.
+At that stage the suite rejected 32 plain streams and 85 certificates.
+These tests observe behavior. They do not supply a formal execution trace.
+
+[The head cache history](#deriving-the-head-history-and-recursive-calls)
+and the recursive call set added 16 and 10 theorems respectively.
+[Reading the rows](#deriving-the-shape-of-a-head-reduction) added
+nine more. [Substitution and the let bounds](#deriving-substitution-and-the-let-bounds)
+added eight each. [Beta arguments](#typing-the-argument-of-a-beta-call)
+added another 13, 50 and four theorems. [The heap reads](#recovering-the-argument-match-from-heap-reads)
+added 19 and [closure](#excluding-free-locals-from-both-operands)
+added nine. [Token recovery](#identifying-the-recursor-in-the-body)
+and [tree construction](#constructing-the-syntax-trees) added 21
+and 17. [The row equations](#proving-the-row-equations-at-the-chosen-depth)
+added 14. [Layout](#deriving-the-tree-layout-from-the-key) added
+seven. [Child visibility](#excluding-sentinel-children) added 19.
+[Metadata of an inserted row](#metadata-of-an-inserted-row) added 16.
+[Preserving the bounds](#preserving-the-bounds-of-all-syntax-rows) added 24.
+[Finite indices](#finite-bound-indices), [quotation](#agreement-between-trees-and-decoded-terms)
+and [key projections](#compact-and-archive-keys) added ten, eleven and
+fifteen. [Comparison rows](#reading-a-successful-comparison-from-memory)
+added eleven. [Comparison histories](#comparison-status-across-archive-updates)
+added 28. [Flat archive comparisons](#archive-comparison-on-a-flat-vector)
+added 16. [Backing heap updates](#comparison-updates-in-the-backing-heap)
+added six. [Fresh comparisons](#fresh-comparisons-before-the-success-write)
+added 35 and [nested calls](#nested-calls-to-archive-equality) added 32.
+[Archive checks](#archive-body-checks-and-joint-replay) added 18.
+All 446 theorems have matching required conclusions.
+
+| Last theorem | Book bytes | Work units of 200,000,000 | Proof edits | Conclusion edits | Definition edits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ZbuBody` | 11,215,686 | 144,120,477 | 104 | 49 | 19 |
+| `ZbvBody` | 11,303,383 | 144,811,282 | 97 | 41 | 32 |
+| `ZbwBody` | 11,386,839 | 145,465,707 | 83 | 42 | 22 |
+| `ZbxBody` | 11,470,628 | 146,161,974 | 93 | 45 | 22 |
+| `ZbyBody` | 11,554,422 | 146,874,787 | 95 | 46 | 16 |
+| `ZbzBody` | 11,683,652 | 149,771,333 | 149 | 66 | 18 |
+| `ZcaBody` | 11,819,181 | 150,327,622 | 205 | 106 | 17 |
+| `ZcbBody` | 11,884,056 | 150,845,028 | 37 | 21 | 8 |
+| `ZccBody` | 12,006,609 | 151,747,295 | 193 | 80 | 25 |
+| `ZcdBody` | 12,136,679 | 153,293,262 | 104 | 36 | 5 |
+| `ZceBody` | 12,302,522 | 154,475,152 | 197 | 88 | 13 |
+| `ZcfBody` | 12,385,388 | 154,949,328 | 133 | 50 | 26 |
+| `ZcgBody` | 12,465,154 | 155,588,673 | 153 | 56 | 10 |
+| `ZchBody` | 12,523,323 | 155,847,309 | 109 | 35 | 10 |
+| `ZciBody` | 12,615,832 | 156,599,094 | 153 | 56 | 16 |
+| `ZcjAppend` | 12,654,416 | 156,722,256 | 134 | 47 | 5 |
+| `ZckBody` | 12,791,583 | 168,469,942 | 265 | 92 | 5 |
+| `ZckBody` with finite indices | 12,807,207 | 168,498,935 | 63 | 25 | 7 |
+| `ZcmBody` | 12,925,584 | 169,149,358 | 171 | 69 | 0 |
+| `ZcnBody` | 12,972,289 | 169,275,183 | 56 | 37 | 12 |
+| `ZcoSound` | 12,991,744 | 169,304,863 | 80 | 41 | 6 |
+| `ZcpSound` | 13,057,351 | 169,400,694 | 238 | 123 | 46 |
+| `ZcqSound` | 13,102,184 | 169,477,584 | 152 | 85 | 28 |
+| `ZcrSound` | 13,129,091 | 169,547,671 | 71 | 44 | 27 |
+| `ZcsNew` | 13,194,551 | 169,653,138 | 202 | 141 | 89 |
+| `ZctSound` | 13,272,630 | 169,785,148 | 317 | 163 | 79 |
+| `ZcuJoint` | 13,329,290 | 169,887,119 | 209 | 91 | 51 |
+
+Each pinned seed rebuild reproduced its book. Through `ZchBody`
+the preceding derivations and conclusions were exact prefixes.
+The `ZciBody` stage changes the two constructor relations to match
+the new entry check. It retains the unguarded inner operations
+and replays all intervening derivations. The three builds
+checked the complete inputs, the 45 logic and framing controls
+and each stage's focused refusals. All rejected reversed membership
+at `ZazRecursive`. The separate build also rejected all 614 definition
+changes on the corresponding full books. Through `ZcnBody` it rejected
+reversed membership at the final declaration of each stage. For
+`ZcoSound`, `ZcpSound`, `ZcqSound`, `ZcrSound`, `ZcsNew` and `ZctSound`
+it rejected reversed operands in declarative equality and, separately,
+reversed denotations in the final conclusion. At `ZcuJoint` it rejected
+using the imported declaration count for the final graph and moving
+the request section back one byte. It also rejected swapped membership
+in `ZcuSound` and swapped value and type vectors in `ZcuStandalone`.
+The separate build also rejected four changes
+to the local definitions of the position, address, value and limit
+in `ZcrStore` on the full book. These count among the 71 proof edits.
+Other full-book refusals moved the
+history to the comparison exit, reversed inclusion of the call set,
+restricted the local data premise to the roots, read the replacement
+result in the input heap or dropped the shared binder interpretation.
+The next changes replaced `ZaiValid` with `ZamArg` and `ZcaShape`
+with `ZaiValid`. Two more substituted the declared tree or handle
+for the inferred one in `ZcbMatch` or `ZccSite`. In `ZcdBody` the
+extra change replaced the local variable law with closure of the
+inferred operand alone. The next three changes substitute tag 6 for
+tag 7, reduce the tree construction depth by one step and read the
+sentinel in place of the requested handle. Both layout stages also
+reject reading the tag instead of the loose bound. Rejection checks
+the identity of a conclusion. It does not establish the negation of
+the changed statement.
+
+For `ZcjAppend` the independent build also rejected reading the
+loose bound a second time in place of the newest local.
+
+The independent build rejected changing the postcondition of
+`ZckInsert` to the precondition and swapping the membership
+arguments in `ZckBody`. The first version of the search proof
+computed equivalent buffer expressions in different forms. Replay
+exhausted its budget while checking the `CyRegistered` claim.
+An instrumented diagnostic run measured 245,617,560 units. Sharing
+the definitions of the last handle, row count, address, length
+and capacity with `ZtInner` brought the proof within the existing
+budget. Neither the checker nor the claim changed.
+
+The index stage changed the index premise of 22 earlier results.
+The full replay rejected replacing the endpoint three by two in
+`ZckBody`. The next two stages each rejected reversing the arguments
+of the final typing and membership judgments. The key stage preserves
+the earlier abstract book as a separate replay. The specialized book
+replaces one sort and three constants and checks the earlier claims
+again before the fifteen additional ones. The separate build also
+rejected all 105 key changes on the complete 5,149-theorem book,
+including all 93 proof and goal edits and twelve definition changes.
+
+For `ZcpSound`, all three builds also exercised 21 edits to
+`terms.mkt`. The reader rejected eleven unrecognized forms without
+emitting a projection. Ten well-formed changes to key operands, return
+tests, recursive operands and writes reached the checker. Each failed
+at its corresponding source contract on the focused input and again
+on the full book with the separate checker.
+
+The comparison reader rejected 16 changes to `compare`
+and 17 to `equal` without emitting a relation. Another 19 and nine
+edits respectively changed projected operands, guards and writes.
+These failed the independent source contracts on the dependency
+slices and on the corresponding complete books.
+
+These twenty-seven stages account for 6,252 proof, definition and
+conclusion changes. The constructor check added five source and
+27 generated C refusals. The archive reader rejected changing
+EQUIV from 16 to 15. The cumulative count includes earlier stages.
+The refusal tests ran against their respective inputs and dependency
+slices. The complete set has not run against the final book.
+
+The [executable tests](../../examples/learn-reciprocity/kernel-test.sh)
+also expose a lambda through a let and apply it to the declared
+product type. Changing the lambda to return a different type gives
+a mismatch at the first declaration for both recursors, before the
+later theorem. The original cases brought the counts to 34 plain
+streams and 87 certificates. A further pair changes only the
+lambda domain to `Type`. The checker rejects the application
+on the first line. It expects `Sort1` and infers `Sort0` for the
+induction product or `Sort2` for the recursion product. The test
+compares the complete plain and certificate diagnostics. Both the
+ordinary and sanitizer builds rejected 36 plain streams and 89
+certificates in the extended suite.
+The product argument in this regression is outside `ZamArg`.
+The sort judgments below cover its mathematical type. The test
+observes the executable. It supplies no proof that the projected
+operations follow from running those bytes.
+
+The parser tests place both recursor names and a closing parenthesis
+inside comments on either side of the body. A space, tab, carriage
+return, line feed or the comment itself terminates the actual name.
+Both plain and certificate mode accepted the ten valid inputs.
+Changing the case of any one of the three letters caused rejection
+at line four. The diagnostics matched across modes in all thirty
+cases. The two builds each rejected 66 plain streams and 119
+certificates in the complete dependent suite.
+
 #### Earlier checks on the term table and scratch storage
 
 At 3,631,622 bytes the former 65,537-bucket term table exhausted the
@@ -2304,6 +3033,9 @@ declarations and 49 required conclusions.
 | Small, both modes | [HzSound](meta/invert-h-sound.goal) supplies the decoder, installed rules, initial cache reachability and final bucket validity for the two branches below. | A successful `HkMain` with the [registration trace](meta/invert-h-adapt.proof), a subsequent arena log and the [command trace](meta/invert-f-visible.proof) for each decoder satisfying the reconstructed conditions. |
 | Small, plain | [IlSound](meta/loader-sound.goal) gives the installed rules and uses [IaSound](meta/driver-start.goal), [DxSound](meta/driver-sound.goal), [NuSound](meta/reader-entry.goal) and [OuSound](meta/plain-run.goal) for the command results. | A zero return in [HkMain](meta/host-main.proof) with [IlStartup](meta/loader-startup.proof) and [DxCall](meta/driver-call.proof) in the successful callback, command traces and compact layout and decoding laws. A stream may have no check commands. |
 | Small, certificate | [IlSound](meta/loader-sound.goal) also recovers exactly one argument after the program name, its four bytes, source intervals, typing and membership for every request via [CeProject](meta/cert-route.goal) and [PySound](meta/prefix-sound.goal). | The same entry and representation premises, including traces of inference, head reduction and checking. |
+| Archive comparison hit | [ZcrSound](meta/invert-zcr-sound.goal) derives declarative and semantic equality of the decoded operands at a successful cache read. | A reachable signature, [heap history](meta/invert-zcr-trace.goal), [field equations](meta/invert-zcr-image.goal), index and flag laws, key and status reads. |
+| Archive equality call | [ZctSound](meta/invert-zct-sound.goal) derives both equalities for the input terms before interning. | A reachable signature, live inputs, [prior history](meta/invert-zcs-trace.goal), encoding laws and a [projected success](meta/invert-zct-source.goal) with evidence for the branches and heap effects. |
+| Archive body check | [ZcuBody](meta/invert-zcu-body.goal) derives typing and membership. [ZcuStandalone](meta/invert-zcu-standalone.goal) and [ZcuJoint](meta/invert-zcu-joint.goal) use the checks across declarations. | An initial cache and complete intervals of operations, the open synthesis derivation, the equality projection and a [walk](meta/invert-zcu-walk.goal) with the appropriate graph and base signature premises. |
 | Archive | [KtBodies](meta/archive-typing.goal) types every ordinary and theorem body. [MaSound](meta/archive.goal) derives validity of the final table and excludes a closed derivation of falsehood. | `MaLoop` for typing. Semantic validity also requires initialization, boundary and family checks, and proofs that these checks justify the extra rows in the starting signature. |
 | Joint | [NgSound](meta/reader-sound.goal) derives the histories and request log, typing across the final declaration vector, validity of the signature and validity of the requests. [PjrReadback and PjrNoFalse](meta/joint-requests.goal) recover the source bytes and exclude an absurd request. | [NgRun](meta/reader-run.proof), one `MaAccepted` for the final graph, the archive premises above, word encoding, three-word addressing, graph layout and decoder laws. |
 
@@ -4253,8 +4985,10 @@ original continuation holds.
 
 ### Constructor execution on two heaps
 
-[ZvPhysical](meta/invert-zv-node.proof) reads its starting descriptor
-from the scan of the observed heap. On a miss, [ZvInsert](meta/invert-zv-opened.proof)
+[ZvPhysical](meta/invert-zv-node.proof) first checks the operands.
+[ZciCore](meta/invert-zv-node.goal) covers the inner call after
+this check. Its descriptor comes from the scan of the observed
+heap. On a miss, [ZvInsert](meta/invert-zv-opened.proof)
 uses the allocator observations in `ZuEffect`. The returned allocation
 must have a valid base, agree with the scheduled base and capacity, and
 be separate from the other live addresses through its whole capacity.
@@ -5710,10 +6444,1375 @@ indices. The stored field at offset three tracks that separate issue.
 reader calls with a shared cursor and name table, synthesis in
 `ZbbLayer`, a sort read, and the stated heap and decoding laws.
 The fields alone do not imply that the body has the declared type.
-The declaration header, level guard, closing delimiter, binder
-count check, body checking, sealing, global installation and later
-lookups remain to be joined to this path. The execution link and
-semantic validity of earlier cache entries remain open.
+The next theorem follows body checking and sealing for a successful
+projected case. The execution link and semantic validity of earlier
+cache entries remain open.
+
+### Sealing the first theorem
+
+[ZbfFirst](meta/invert-zbf-first.goal) specializes the first
+declaration to a theorem. The projected sort read returns level
+zero and the body parse finishes with no active names. The theorem
+takes successful body synthesis, a positive comparison and a
+physical `fresh` call. It proves that the returned handle represents
+an atom with no free locals. Its row in the final heap has tag 12,
+the successor of the pre-seal counter as its first operand, the
+declared type as its second operand and zero as its newest local.
+The rule table, type and body still contain no free locals. The
+inferred type handle remains visible.
+
+* [ZbfCheck](meta/invert-zbf-check.proof) follows the comparison
+  in the heap left by body synthesis. The declared type is the
+  first argument, and the inferred type is the second. The positive
+  paths in `TxEqual` cover identical handles and identical heads.
+* [ZbfPermit](meta/invert-zbf-permit.proof) discharges the
+  constructor checks with the visible type, the sentinel and
+  `ZbfKey`. This key law treats the serial as a scalar and the type
+  as a dependency. [ZbfReplay](meta/invert-zbf-replay.proof) rebuilds
+  the checked increment and node call using the actual slot reload.
+* [ZbfSealed](meta/invert-zbf-sealed.proof) excludes BOUND, LOCAL
+  and the four binary tags. [ZbfLift](meta/invert-zbf-base.proof)
+  transfers the resulting atom to the physical view.
+  [ZbfColumns](meta/invert-zbf-columns.proof) identifies all three
+  fields using in-bounds reads in the coupled heaps.
+* [ZbfSeal](meta/invert-zbf-seal.proof) starts from the physical
+  call and proves the field values and allocation history.
+  [ZbfContext](meta/invert-zbf-context.proof) supplies the heap and
+  synthesis facts used by [ZbfEnd](meta/invert-zbf-end.proof).
+
+**Scope.** The allocation proof identifies the type pointer.
+Proving that the body inhabits that type still requires semantic
+soundness of synthesis and conversion on the same execution.
+The following stages connect the projected header, closing delimiter
+and name operations. Deriving those projections and the key laws
+from production remains open.
+
+### Reading back a sealed theorem
+
+[ZbgFirst](meta/invert-zbg-first.goal) starts with an empty name
+vector and a projected `thm` command. It connects the global handle
+to the result of `fresh` and the type pointer in the sealing heap.
+It also proves what a successful `check` request reads from the name
+vector when that theorem is the only global.
+
+* [ZbgCommand](meta/invert-zbg-command.proof) takes the name bounds,
+  both parses, closing cursor and installation from the same
+  `NeSmallRaw`. [ZbgBalance](meta/invert-zbg-balance.proof) follows
+  the parser through nested pushes and pops. [ZbgRegister](meta/invert-zbg-register.proof)
+  handles both appending a row and reusing space left by a binder.
+  It relates the active prefix to the bytes, handle and theorem flag.
+* [ZbgSelect](meta/invert-zbg-select.proof) proves a match at index
+  zero for a slice with that spelling. [ZbgReply](meta/invert-zbg-reply.proof)
+  proves the converse for a successful request. Lookup precedes the
+  type parse. The flag and handle are read from the returned vector.
+  [ZbgHold](meta/invert-zbg-hold.proof) proves that all four offsets
+  remain in bounds and the corresponding words are unchanged.
+* [ZbgTrailActive](meta/invert-zbg-trail.proof) carries the active row
+  through any finite sequence of these requests, threading the cursor,
+  vector and physical length. [ZbgLater](meta/invert-zbg-later.proof)
+  transfers the original handle's certificate to the value read back.
+
+**Scope.** The sequence tracks name operations. Each request can
+supply its own arena state. The tag, serial and payload in this
+conclusion refer to the sealing heap. The result neither requires
+nor establishes successful synthesis or conversion of requested types.
+
+### Parsing a request with one global
+
+[ZbhFirst](meta/invert-zbh-first.goal) specializes to the request
+immediately following that theorem. The type parse starts at the
+declaration's exit cursor with the installed name vector, the heap
+returned by `fresh` and its remaining budget. The request records its
+actual type handle and parse exit state. Both this handle and the
+global are visible at parse exit. Their quoted trees have no free
+locals, and their physical fields at offset four are zero.
+
+* [ZbhLookup](meta/invert-zbh-lookup.proof) separates local references
+  from reuse of the sole global. The global branch of
+  [ZbhParse](meta/invert-zbh-base.proof) keeps the same heap and budget.
+  `ZbhDirect` describes the reader returning the existing word and
+  state. It has no premise about their semantic interpretation.
+* [ZbhGuardThen and ZbhGuardAdd](meta/invert-zbh-guard.proof)
+  carry the global through a balanced parse and a binder push.
+  [ZbhRules](meta/invert-zbh-rules.proof) combines all six parser
+  branches. [ZbhExpose](meta/invert-zbh-expose.proof) derives both the
+  name operation and the allocation trace from one projected request.
+* [ZbhClosed](meta/invert-zbh-closed.proof) preserves the visible
+  global across both children of a binary constructor.
+  [ZbhPhysical](meta/invert-zbh-physical.proof) derives the heap
+  premises from the startup laws and reads the two free-variable
+  fields from the parser's output heap.
+
+**Scope.** Closure here means absence of free locals. It does not give
+a typing judgment. The runtime reads the sealed tag after synthesis
+and the sort probe, and checks the two free-variable fields later
+still. This proof ends at parse exit.
+
+### Checking the next request
+
+[ZbiFirst](meta/invert-zbi-first.goal) takes the same initial
+theorem and request, then follows the projected operations in
+[declaration](kernel.mkt). It assumes successful synthesis of the
+requested type, a sort probe returning level zero, a successful
+sealed-tag test, synthesis of the selected handle and a positive
+comparison. The two reads at offset four are proved zero in the
+heap **after** the sort probe. The payload in that heap is the
+type given in the original theorem declaration.
+
+* [ZbiStart](meta/invert-zbi-start.proof) keeps the declared type
+  visible and all eleven rule entries closed in the sealing heap.
+  [ZbiTraverse](meta/invert-zbi-traverse.proof) carries the heap
+  history through the request, including references to the global.
+* [ZbiRight and ZbiPayload](meta/invert-zbi-payload.proof) use the
+  compact row representation twice. The key of the live handle
+  persists across the heap prefix. Its right operand identifies
+  the type payload in each heap using the corresponding sealed tag.
+  The position of the underlying vector can change.
+* [ZbiContext](meta/invert-zbi-context.proof) supplies the heap
+  facts for [ZbiProbe](meta/invert-zbi-probe.proof).
+  [ZbiEnd](meta/invert-zbi-end.proof) establishes the premise for
+  the selected value by transporting the visibility of its declared
+  type and instantiating [ZbiLeaf](meta/invert-zbi-leaf.proof).
+  This last call uses the charged guard and the shared LOCAL or
+  SEALED branch at depth zero.
+* [ZbiAnswer](meta/invert-zbi-answer.proof) distinguishes the
+  results by reading offset six in the heap after the sort probe.
+  With an empty cache the returned type is the original declared type.
+  With a populated cache the returned type is the word in that cell.
+  The final comparison uses the requested type first and this result
+  second. Both checked handles and the eleven rules remain visible
+  and free of locals in the final heap.
+
+**Scope.** The cache-hit result identifies a word. Its semantic
+validity needs a proof about previous writes. The selected handle has
+a specialized synthesis proof. The requested type and earlier declaration
+still use the restricted `ZbbLayer`, which omits general SEALED misses.
+Comparison covers identical handles or identical heads. The projection
+of those calls, the successful tag test and the heap representation
+laws still need to follow from execution. There is no conclusion here
+that the original body inhabits its type or that all accepted inputs
+are sound.
+
+### The sealed type cache
+
+[ZbjFirst](meta/invert-zbj-first.goal) strengthens the query result.
+On both branches of the cache probe, the selected global synthesizes
+the handle of the declared type. The positive comparison uses the
+requested type first and that declared type second, with the original
+heaps and budgets. The statement adds two premises to `ZbiFirst`.
+Equal keys for a SEALED row must agree on its tag, and a guarded
+history must reach the heap after the sort probe.
+
+* [ZbjCache](meta/invert-zbj-cache.proof) requires each nonzero
+  type pointer on a sealed row to equal the row's payload.
+  [ZbjOrigin](meta/invert-zbj-origin.proof) proves this at startup.
+  [ZbjMatchRow](meta/invert-zbj-key.proof) uses the tag law
+  `ZbjTags` and the sealed layout law `ZbfKey`.
+* [ZbjTrail](meta/invert-zbj-trail.proof) distinguishes allocation,
+  head writes, type stores on other tags, and execution of the
+  shared LOCAL or SEALED branch. [ZbjSave](meta/invert-zbj-save.proof)
+  transports the row back through the prefix from nested calls.
+  [ZbjLeaf](meta/invert-zbj-leaf.proof) checks the actual store on
+  a miss. [ZbjCarry](meta/invert-zbj-carry.proof) proves the cache
+  invariant by induction over the history.
+* [ZbjFinish](meta/invert-zbj-finish.proof) uses [the physical
+  read](meta/invert-zbj-hit.proof) at column six and the payload at
+  column two. [ZbjCompare](meta/invert-zbj-compare.proof) preserves
+  the history through the restricted comparison. The final heap
+  again satisfies the invariant.
+
+The history here is a premise about the earlier writes. Visibility
+alone allows arbitrary live handles in column six. Equality of the
+cached and declared handles leaves both typing of the original
+declaration and semantic validity of its type to be proved.
+
+### Deriving the write history
+
+[ZbkFirst](meta/invert-zbk-first.goal) discharges the history
+premise of `ZbjFirst` and proves the SEALED tag at the heap where
+the query synthesizes the selected value. The synthesis premise
+now starts with the guard, the cache probe and the first two
+dispatch tests in [synth](kernel.mkt). The conclusion includes
+the tag, the declared type handle, the comparison against that
+type and the preserved cache invariant.
+
+1. [ZbkTail](meta/invert-zbk-base.proof) records which term and
+   input heap justify a write. The later store can happen after
+   a sequence of nested calls. [ZbkSeparate](meta/invert-zbk-tags.proof)
+   uses word decoding to distinguish each of SORT, LOCAL, PI, LAM,
+   PRIM, APP and LET from SEALED. [ZbkRun](meta/invert-zbk-run.proof)
+   uses this fact at each recursive miss of the restricted dispatcher.
+2. [ZbkStartup](meta/invert-zbk-startup.proof) instantiates this
+   argument for the eleven registrations.
+   [ZbkDeclare](meta/invert-zbk-declare.proof) follows the theorem's
+   type and body through synthesis and comparison.
+   [ZbkSeal](meta/invert-zbk-seal.proof) includes the counter update,
+   reload and node operation.
+3. [ZbkTrace](meta/invert-zbk-trace.proof) obtains the history through
+   the sort probe and preserves the earlier rows.
+   [ZbkTag](meta/invert-zbk-tag.proof) identifies the sealed row in
+   the new heap using the stored record and the key representation.
+4. [ZbkGuard](meta/invert-zbk-guard.proof) preserves the budget
+   debit, memo hit and operand reads. At the actual tag,
+   [ZbkBranch](meta/invert-zbk-dispatch.proof) rules out SORT
+   and proves the shared LOCAL or SEALED branch. Any continuation
+   after these tests is unreachable on this miss.
+
+**Scope.** The theorem still takes the successful projected operations
+and representation laws, including `ZbjTags`, as premises. The earlier
+recursive dispatcher covers the seven listed cases and memo hits.
+The selected global has a separate proof through the two leading
+tests. General recursive misses on globals, other synthesis arms,
+comparison beyond equal handles or equal heads, and the connection
+from the program's acceptance to these operations remain open.
+The handle result alone gives no typing judgment for the original
+body.
+
+### Recursive references in a query
+
+A type such as `(let saved identity (Pi Q Prop (-> Q Q)))` refers
+to `identity` even though the binder does not occur in the body.
+Checking the type can synthesize the sealed global and populate its
+type cache before the query asks for the global's type again.
+
+[ZblFirst](meta/invert-zbl-first.goal) uses one recursive dispatcher
+for both synthesis calls in the query. It obtains the SEALED tag
+and the comparison of the requested type with the original declared
+type. The final heap again satisfies the sealed cache invariant.
+
+* [ZblLayer](meta/invert-zbl-layer.proof) adds the leading SORT
+  and LOCAL or SEALED tests to each recursive miss. The remaining
+  path uses the earlier seven-case layer with this same recursive
+  dispatcher. [ZblSkip](meta/invert-zbl-skip.proof) embeds each
+  non-SEALED path into the earlier layer.
+* [ZblNested](meta/invert-zbl-answer.proof) proves at every natural
+  depth that a successful call on a visible sealed row returns its
+  payload under the cache invariant. [ZblSeen](meta/invert-zbl-seen.proof)
+  preserves the history and result visibility. [ZblRun](meta/invert-zbl-run.proof)
+  combines this case with the other branches by depth induction.
+* [ZblTrace](meta/invert-zbl-trace.proof) uses the earlier dispatcher
+  for rule registration and the first declaration. It carries the
+  extended history through the query and sort probe.
+  [ZblRecord](meta/invert-zbl-record.proof) recovers both the tag
+  and the payload in the heap supplied to the second synthesis call.
+
+**Scope.** The inputs still describe successful projected operations
+and assume the physical representation laws. The query now handles
+recursive misses on the one installed global. More globals and
+general comparison require further work.
+
+### Natural number synthesis
+
+[ZbmFirst](meta/invert-zbm-first.goal) uses [ZbmLayer](meta/invert-zbm-layer.proof)
+in both synthesis calls of the query. A miss tests SORT and the
+shared LOCAL or SEALED branch, then PRIM, NAT, LIT, SUCC and REC.
+The remaining cases are APP, LET and the two guarded binder paths.
+[ZbmRun](meta/invert-zbm-run.proof) uses the same fixed point in
+recursive calls. It preserves the heap and sealed cache conditions.
+Registration and the first declaration still use the earlier layer.
+
+The [source reader](recursor.mkt) has two outputs. The default
+translates the returned expression to `RcSyntax`. The `calls` mode
+retains all 20 calls of `rec_type` in source order, including shared
+handles. Each of the 19 binds passes the result, heap and remaining
+budget to the next call. [ZbmRecBuild](meta/invert-zbm-rec.proof)
+proves preservation through that sequence. [ZbmStore](meta/invert-zbm-store.proof)
+connects the result to the checked cache write. The source reader,
+including its interpretation of numeric tags, remains trusted.
+
+### Decoding the recursor type
+
+[ZbnPhysical](meta/invert-zbn-physical.goal) concerns a successful
+projected synthesis call on a reachable REC row with an empty type
+cache. Its statement chooses **one decoder for every reachable view**
+before quantifying over the synthesis call. The term comes from the
+initial heap and the inferred type from the final heap.
+
+1. [ZbnFamily](meta/invert-zbn-family.proof) recovers the logical
+   history and derives a decoder with depth bounded by the successor
+   of the maximum word index. [ZbnLogical](meta/invert-zbn-logical.proof)
+   obtains its premises from the logical arena operations.
+   [ZbnDecode](meta/invert-zbn-lift.proof) transfers the decoding
+   equations to the paired physical views.
+2. [ZbnRows](meta/invert-zbn-hit.proof) derives the key of each
+   returned row from its fields. [ZbnKnown](meta/invert-zbn-value.proof)
+   states that any decoder satisfying the equations in a later view
+   reads the specified term there. This allows shared children to
+   survive intervening allocations. [ZbnRec](meta/invert-zbn-rec.proof)
+   applies those equations to the source-derived graph and obtains
+   the separately written [RcExpected](meta/recursor.proof).
+   [ZbnNat, ZbnLit and ZbnSucc](meta/invert-zbn-small.goal) also
+   identify the three smaller builders' outputs.
+3. [ZbnBranch](meta/invert-zbn-branch.proof) excludes the earlier
+   tests. [ZbnMiss](meta/invert-zbn-miss.proof) unfolds the fixed
+   point once after the charged cache probe. [ZbnCache](meta/invert-zbn-cache.proof)
+   transports the result through the final write. [ZbnMeaning](meta/invert-zbn-stored.proof)
+   uses `RcType` under `VTheory` and `VInfinity` to prove membership
+   for every environment and the empty-context semantic judgment
+   `KIn` at the decoded type.
+
+The theorem assumes the word and arena representation laws, frame
+and initialization conditions, the sentinel equations and the
+meaning of the relevant leaf, PI and APP keys. It does not assume a
+decoder or membership at the result. Deriving the key equations for
+each named recursor and the projected run from execution remains
+open at this stage. [The named recursor proof](#typing-the-named-recursors)
+derives the typing judgment for this branch from the common decoder
+laws and the two supported motive levels.
+
+### Rereading a recursor type
+
+[ZboPhysical](meta/invert-zbo-physical.goal) adds two consequences
+of a successful projected REC miss. The type memo in the output
+heap contains the nonzero handle returned by synthesis. A successful
+second synthesis at that root returns the same handle, with the
+expected type and semantic membership. The second call can use any
+recursive arm, budget and natural depth.
+
+* [ZboWrite](meta/invert-zbo-write.proof) uses the checked write
+  bound and preservation of the arena location to read column six
+  in the new heap. [ZboStore](meta/invert-zbo-store.proof) applies
+  this argument after all the constructor calls, so the earlier
+  allocations may relocate the arena.
+* [ZboTrail](meta/invert-zbo-trail.proof) permits any finite number
+  of projected edits that exclude a new type write to this root.
+  An edit may clear a memo. For a nonzero final entry,
+  [ZboReturn](meta/invert-zbo-return.proof) traces the pointer back
+  to the original write using the frame in both heaps.
+* [ZboAfter](meta/invert-zbo-after.proof) carries the decoded term
+  and its type along the syntax prefix. [ZboTyped](meta/invert-zbo-typed.proof)
+  then establishes the same semantic judgment using the input and
+  output views of the later hit.
+
+The immediate case needs no assumption about an intervening history.
+The later case requires reachability, the edit history and a nonzero
+final memo. The next proof derives the write for histories
+constructed by the projected dispatcher.
+
+### Tracking recursor writes through registration
+
+[ZbpChecked](meta/invert-zbp-checked.goal) starts with the
+initialized arena, eleven successful registrations, a successful
+parser call and synthesis of its result. The registration and
+the final call both use `ZbmLayer`. A single decoder covers every
+reachable view. When the parsed root is a REC row with the stated
+constructor interpretations, synthesis returns the expected type.
+It satisfies membership in every environment and `KIn` in the empty
+context. The statement requires neither an empty memo nor an
+earlier successful call supplied as a premise.
+
+* [ZbpIndex](meta/invert-zbp-index.proof) associates each readable
+  type pointer with a fact about its source. [ZbpSource](meta/invert-zbp-source.proof)
+  records the actual save, its heap and the later edits that leave
+  this root unwritten. A REC write also records the successful
+  constructor graph. [ZbpExact](meta/invert-zbp-exact.proof) and
+  [ZbpPublish](meta/invert-zbp-publish.proof) replace the fact at
+  the written root and carry the others forward.
+* [ZbpRun](meta/invert-zbp-run.proof) propagates this history through
+  the recursive dispatcher. Only a branch that excludes REC can
+  use the ordinary write rule. [ZbpMatch](meta/invert-zbp-match.proof)
+  uses key preservation and an explicit separation law for the REC
+  tag and motive level. [ZbpKnown](meta/invert-zbp-known.proof)
+  retrieves the saved builder and transports the decoded type to
+  the input heap. [ZbpSound](meta/invert-zbp-sound.proof) splits
+  on the actual memo and handles both outcomes.
+* [ZbpVector](meta/invert-zbp-vector.proof) maintains visibility
+  through each push into the rule array. [ZbpBatch](meta/invert-zbp-batch.proof)
+  uses the current array and rule count for each registration.
+  [ZbpFirst](meta/invert-zbp-first.proof) carries that history
+  through parsing to the first synthesis call. [ZbpPhysical](meta/invert-zbp-physical.proof)
+  provides the initial history, preservation and decoder using the
+  stated arena and key assumptions.
+
+These results concern successful projected calls. Deriving those
+calls from execution and extending the proof to later declarations
+and requests remain open. See the [verification record](#checking-the-recursor-proofs).
+
+### Typing the named recursors
+
+[ZbqChecked](meta/invert-zbq-checked.goal) gives the independent
+typing judgment `KHas` and the inference judgment `MrInf` for the
+term decoded in the input heap and the type decoded in the output
+heap. The term is a recursor at the indicated motive universe and
+its type is [RcExpected](meta/recursor.proof). The same statement
+proves membership for every environment and the empty-context
+semantic judgment.
+
+| Primitive | Tag | First field | Motive level |
+| --- | --- | --- | --- |
+| `ind` | 7 | 0 | `UvZero` |
+| `rec` | 7 | 1 | `UvSucc UvZero` |
+
+1. [Fixed entries](meta/invert-zbq-fixed.proof) select these two
+   names, `Nat`, `succ`, `Prop` and `Type` from the generated
+   `PkSmallFixed` table. [Code inversion](meta/invert-zbq-codes.proof)
+   rules out other entries of `PkCodesAt` at each tag and payload.
+   [ZbqEntry](meta/invert-zbq-entries.proof) uses the common
+   dictionary law to recover their meanings.
+2. [ZbqMotive](meta/invert-zbq-motive.proof) connects the first
+   field to both the recursor and the sort in the constructed type.
+   It uses `KHZero` to identify sort zero with the proposition set.
+   The four [bound variables](meta/invert-zbq-indices.proof)
+   follow from the index recurrence. [ZbqZero](meta/invert-zbq-zero.proof)
+   derives the literal zero from the decimal reader's code law.
+3. [ZbqLookup](meta/invert-zbq-signature.proof) uses the matching
+   row of the [existing signature](meta/bootstrap.proof) and
+   `MbAvailable` for any table obtained by `MrReach`.
+   [ZbqStart](meta/invert-zbq-start.proof) constructs the empty
+   extension for each initial signature. [ZbqDirect](meta/invert-zbq-direct.proof)
+   combines the judgments with the semantic result. The conclusion
+   of `ZbqChecked` gives both initial judgments directly.
+
+The hypotheses still specify a successful projected registration,
+parse and synthesis, the tag, zero second field and choice of first
+field in the table above. They also include the arena and word
+laws, dictionary, index and digit interpretations, PI and APP code
+equations, `VTheory`, `VInfinity` and `KHZero`. The next stage derives
+the fields from input bytes. The joint signature supplies the same
+constant rows. This does not establish acceptance of an export,
+agreement of the two formats or soundness of joint replay.
+
+### Reading the two recursor names
+
+[ZbrChecked](meta/invert-zbr-checked.goal) removes the three row
+premises of `ZbqChecked`. It takes a projected parse in ordinary mode
+after the rule batch, a natural cursor, a skip to the token, its
+three bytes and a delimiter or end of input. It proves the exact
+end cursor and the row fields. Given successful synthesis and the
+same interpretation laws it gives the semantic, typing and inference
+judgments above.
+
+1. [ZbrSkip](meta/invert-zbr-skip.proof) proves uniqueness of the
+   skip endpoint, including comments. [The token lemmas](meta/invert-zbr-token.proof)
+   identify the name from the bytes and boundary.
+2. [ZbrParse](meta/invert-zbr-parse.proof) inverts the parse tree.
+   The [other parser arms](meta/invert-zbr-arms.proof) cannot match
+   this token in ordinary mode. The resulting read uses the same
+   cursor interval, state transition and returned handle.
+3. [ZbrRead](meta/invert-zbr-read.proof) uses the generated fixed
+   table and uniqueness of the selected entry. [ZbrPhysical](meta/invert-zbr-physical.proof)
+   connects the emitted node to tag 7, the matching payload and the
+   zero second field. The arena may reuse an existing node.
+
+The first parse in a declaration reads its annotation. A successful
+synthesis of a recursor there would still need to pass the sort
+test. The following result places the recursor in the body instead.
+
+### A first definition with a recursor body
+
+[ZbsChecked](meta/invert-zbs-checked.goal) starts from an empty name
+table, the projected rule batch and a `PyDef` command with successful
+type probes and comparison. It uses one decoder across all heaps.
+[ZbsCommand](meta/invert-zbs-command.proof) extracts the two parse
+calls, the body cursor, closing delimiter and name write from that
+command. The second parse uses the annotation's actual name storage
+after the type probe. [ZbsInstalled](meta/invert-zbs-installed.proof)
+recovers the new count of one and the four words of the first entry.
+They store the name start and end, the body handle and the zero flag.
+
+| State | Operation just completed | Fact used next |
+| --- | --- | --- |
+| `heap M` | Eleven rule registrations | The rule table and cache history hold. |
+| `heap J` | Annotation parse, synthesis and sort probe | The annotation handle is visible. |
+| `heap K` | Body parse | The body handle is visible. |
+| `I` | Body synthesis | The inferred type handle is visible. |
+| `W` | Successful comparison | Earlier rows still decode to the same terms. |
+
+[ZbsTrace](meta/invert-zbs-trace.proof) connects these states.
+[ZbsColumns](meta/invert-zbs-columns.proof) allows the backing vector
+left by annotation binders. Given the skip, bytes and boundary for
+`ind` or `rec` at the extracted body cursor, it recovers the token end
+and REC fields. [ZbsRetain](meta/invert-zbs-retain.proof) preserves
+the body and inferred type through the comparison. The judgments
+in `ZbsChecked` refer to those handles decoded in `W`. They cover
+both initial signatures and their `MrReach` extensions.
+
+[ZbsExit](meta/invert-zbs-exit.proof) also gives the judgments at
+the **declared type** when the two compared handles coincide. For
+distinct handles this result only proves typing at the inferred
+type. The next proof treats two comparison exits. The command
+and successful operation traces are premises. In particular,
+the theorem does not reconstruct those traces from an executable's
+exit code, establish the concrete arena laws, or construct the later
+theorems and requests needed for a complete accepted file. See the
+[verification record](#checking-the-recursor-proofs).
+
+### Comparing the declared and inferred types
+
+[ZbtBody](meta/invert-zbt-body.goal) connects the preceding body
+proof to two successful exits of the [projected comparison](meta/invert-t-code.proof).
+For the initial small signature it derives `MrCompare` between the
+declared and inferred types, the `MrRun` check at body synthesis entry
+and the independent `KxHas` judgment and semantic membership at the
+declared type in the comparison exit heap. The two input handles
+may differ. This conclusion uses the extended calculus `KxHas`.
+The earlier `KHas` result at the inferred type remains separate.
+
+1. [ZbtEqual](meta/invert-zbt-equal.proof) inverts a successful
+   `ZbbCompare`. Equality of the input handles gives a reflexive
+   comparison and preserves the head cache log. Otherwise the two
+   head calls must return the same handle. The second starts with
+   the first call's output heap, budget and updated log.
+2. [ZbtPair](meta/invert-zbt-pair.proof) transports both reductions
+   to the final heap. A stable quotation gives them the same result
+   there. [ZbtReduce](meta/invert-zbt-reduce.proof) specializes each
+   reduction to a source without free locals. [ZbtMeet](meta/invert-zbt-meet.proof)
+   uses the common result to derive comparison.
+3. [ZbtKeep](meta/invert-zbt-keep.proof) proves preservation of the
+   decoded terms by uniqueness of quotation. [ZbtFinish](meta/invert-zbt-finish.proof)
+   uses the body decoded before synthesis, the inferred type decoded
+   after synthesis and the comparison exit as three separate states.
+   `ZbtRun` constructs the two events of the abstract small check.
+   [ZbtChecked](meta/invert-zbt-checked.proof) derives the required
+   head-call property from [ZaoFrame](meta/invert-zao-frame.proof)
+   and returns an updated log.
+4. [ZbtBody](meta/invert-zbt-body.proof) obtains the inference
+   judgment from `ZbsChecked` on this command. It uses
+   [MbSmallValid](meta/bootstrap.proof) for the initial constants.
+   [ZbtSemantic](meta/invert-zbt-semantic.proof) applies the independent
+   soundness theorem in the set model. The model premises include
+   `VTheory`, `VInfinity`, `KHierarchy` and membership of `VInfinite`
+   in the first type universe.
+
+The additional hypotheses include a [head cache log](meta/invert-zan-history.proof)
+through body synthesis, marks for the selected calls,
+[ZaoData](meta/invert-zao-run.proof) for marked misses, absence of
+free locals in both operands, tree stability and agreement with the
+decoder. The preceding type cache history alone does not supply these
+facts. Deriving them for the whole run remains open. The comparison
+projection omits speculative application congruence and structural
+comparison after unequal heads. A check of a whole file also needs
+the remaining branches and the outer driver. See the
+[verification record](#checking-the-recursor-proofs).
+
+### Deriving the head history and recursive calls
+
+[ZbuBody](meta/invert-zbu-body.goal) builds the history used by
+`ZbtBody` from the operations of the first projected definition.
+[ZbuLog](meta/invert-zbu-log.proof) starts empty. A step either
+preserves the head cache or records a completed outer head call
+with its argument, depth, heaps, budgets and result. A
+[type cache write](meta/invert-zbu-tail.proof) preserves this
+history, including the [sealed case](meta/invert-zbu-sealed.proof).
+[ZbuPhysical](meta/invert-zbu-physical.proof) carries the invariant
+through registration, reading the annotation, synthesis, the sort
+check, reading the body and synthesis of its type. The resulting
+history ends at comparison entry. The proof produces the set of
+recorded calls before the choice of a semantic interpretation.
+[ZbuReplay](meta/invert-zbu-replay.proof) then permits construction
+of the semantic cache invariant from evidence about those calls.
+
+[ZbvBody](meta/invert-zbv-body.goal) also constructs the set of
+calls that need evidence. [ZbvMark](meta/invert-zbv-base.proof)
+is the intersection of all relations containing the recorded calls,
+both calls of each matching comparison pair and the recursive calls
+of selected let and beta branches. A let adds the head call on the
+opened body. A beta step adds both the function call and the call on
+the opened body. [ZbvClose](meta/invert-zbv-close.proof) proves
+closure, [ZbvLeast](meta/invert-zbv-data.proof) proves minimality
+and [ZbvSubset](meta/invert-zbv-pair.proof) proves inclusion in the
+projected head relation. The pair condition ranges over all matching
+intermediate budgets and states in `ZbvBoth`. It does not identify
+a unique execution. [ZbvLift](meta/invert-zbv-lift.proof) recovers
+the guards, the replacement frame and the child marks needed for
+the earlier semantic proof.
+
+### Deriving the shape of a head reduction
+
+[ZbwBody](meta/invert-zbw-body.goal) obtains the let and application
+shapes in the entry heap. After reducing the function of an application
+it reads the lambda in the heap the call returned.
+[ZbwFetch](meta/invert-zbw-fetch.proof) bounds the tag and two
+operand reads and transfers the logical row layout to the physical
+heap. [ZbwDecode](meta/invert-zbw-tags.proof) distinguishes tags 9
+and 11 from 10 using the word range. This establishes the depth
+shift on the right child for the two binders. The application keeps
+the depth unchanged. [ZbwRecover](meta/invert-zbw-data.proof)
+uses visibility after replacement and the common decoder agreement
+to recover a quotation of the opened result.
+
+Two shared code equations in [ZbwNames](meta/invert-zbw-base.proof)
+still identify the meanings of the let and lambda tags. For each
+selected miss, `ZbwData` requires the row bounds and opening
+traversal in `ZbwOpen`. Beta also requires
+[ZamArg](meta/invert-zam-arg.proof), which handles a sort with
+its successor type or a local with its table entry. The remaining
+premises include the layout and dictionary, stability and agreement
+of quotation, closed operands, the registration and command traces,
+the token at the body cursor and the same model assumptions as
+`ZbtBody`. The result gives typing and membership at the declared
+type in the initial small signature for the two comparison exits
+described above. See the [verification record](#checking-the-recursor-proofs).
+
+### Deriving substitution and the let bounds
+
+[ZbxPhysical](meta/invert-zbx-physical.goal) proves the following
+fact independently of the interpretation of any recursor. Start in
+a reachable physical heap with a visible body and argument. If the
+projected replacement succeeds at depth zero in opening mode with
+the head fuel limit, its result in the **exit heap** is the tree
+obtained by opening the input body with the input argument.
+
+1. [ZbxAlloc](meta/invert-zbx-alloc.proof) uses the actual fields of
+   the returned row, its visibility and an edit with no cache write.
+   It constructs the allocation contract on logical heaps using the
+   layout, decoder and stability of the syntax trees.
+2. [ZbxWalkFrom](meta/invert-zbx-walk.proof) replays the physical
+   replacement on a paired logical heap. The earlier induction on
+   replacement proves `BiRunOpen` there. Agreement of the views on
+   live cells transports the two input trees and the output tree
+   across the two pairs of heaps. The auxiliary decoder used for
+   allocation does not occur in the traversal result.
+3. [ZbxBeta](meta/invert-zbx-beta.proof) carries the argument from
+   before the function call to the heap with the lambda. The body
+   comes from that lambda. [ZbxBody](meta/invert-zbx-body.goal)
+   consequently requires no local proof about the result of opening.
+   It asks for stability on the logical heaps. [ZajStable](meta/invert-zaj-stable.proof)
+   derives stability on the physical heaps.
+
+[ZbyBody](meta/invert-zby-body.goal) eliminates the local let
+premise. [ZbyLet](meta/invert-zby-let.proof) inverts a successful
+projected head call at a let with a cold memo. Both opening guards
+are checked on the entry heap. [ZbyFetch](meta/invert-zby-fetch.proof)
+reads the field at offset three and [ZbyBound](meta/invert-zby-bound.proof)
+derives the two row bounds. The body has at most one loose index
+and the argument has none. One shared `BsTags` interpretation now
+applies to all binders.
+
+For beta, [ZbyInvoke](meta/invert-zby-invoke.proof) obtains the
+guards for the intermediate heap returned by the function in a
+successful projected branch. [ZbyData](meta/invert-zby-data.proof)
+still requires them for **every** matching decomposition of a
+selected call, together with `ZamArg`. The existential branch result
+alone cannot supply this universal premise. The proof also retains
+the representation, quotation and model assumptions and the limits
+on the first command and its comparison. No theorem here recovers
+those operations from a successful run of the file checker.
+
+### Typing the argument of a beta call
+
+[ZbzApplication](meta/invert-zbz-app.proof) applies the guard to
+the heap returned by the function call that exposed the lambda.
+The argument comes from the entry heap and the domain comes from
+that lambda. [ZbzBound](meta/invert-zbz-bound.proof) uses the guard
+on the returned heap and transports the argument back to entry.
+[ZbzNeed](meta/invert-zbz-need.proof) restricts the obligation to
+marked cold applications with a matching guard, opening call,
+recursive head call and memo write. [ZbzPhysical](meta/invert-zbz-physical.goal)
+connects the operations to the head history. [ZbzBody](meta/invert-zbz-body.goal)
+takes the independent validity of each such argument as a premise.
+
+For the two wrapped annotations in the kernel tests the argument
+is itself the type of the recursor. Write `P` for the motive.
+The step has type `Π n : Nat, P n → P (succ n)`. The two occurrences
+of `n` sit at different depths because the induction hypothesis
+binds another variable. [ZcaStepOpen and ZcaFamilyOpen](meta/invert-zca-nested.goal)
+check the opening graphs with the exact shifts, including the motive
+below three binders. The [row constructors](meta/invert-zca-join.proof)
+compute the two maxima and trim the loose bound under a binder.
+[ZcaGraph](meta/invert-zca-graph.proof) uses the same interpretation
+of both trees and the argument throughout one substitution.
+
+[ZcaProduct](meta/invert-zca-product.proof) reads the domain sort
+and requires an opening and a typing derivation under the extended
+context for every local value. [ZcaStep and ZcaTail](meta/invert-zca-stages.proof)
+apply it to the induction hypothesis, step, base and result.
+[ZcaType](meta/invert-zca-type.proof) rebuilds the literal
+`RcExpected` term and discharges the empty context. The two
+[required judgments](meta/invert-zca-type.goal) use the small
+signature at any parameter `U`.
+
+| Body | Motive | Sort of the whole recursor type |
+| --- | --- | --- |
+| `ind` | `Nat → Prop` | `Prop` |
+| `rec` | `Nat → Type` | `Type1` |
+
+Both use the set theory, index representation laws and an atom
+for sort quotations. For `rec`, [ZcaHigh](meta/invert-zca-level.proof)
+uses `UvFree` to prove that the outer domain strictly raises the
+positive result level. These are derivations of `MrInf` for the
+products themselves. Looking up the type of the recursor constant
+alone would leave that step open.
+
+[ZcaBody](meta/invert-zca-body.goal) can now take a closed argument
+whose quotation is one of the two products and whose atomic domain
+quotes its sort. [ZcbBody](meta/invert-zcb-body.goal) specializes this
+to a match with the actual inferred tree. It first obtains the
+recursor type from the synthesis result and its preservation across
+comparison. [ZcbRecover](meta/invert-zcb-recover.proof) transports
+the quotation of the inferred tree. [ZcbShape](meta/invert-zcb-match.proof)
+uses the tree match to transfer that quotation and closure to the
+argument. The declared-type comparison and semantic membership
+are derived after that transfer.
+
+The remaining `ZcbMatch` condition allows the earlier sort and
+local cases. For a recursor product the argument tree must equal
+the inferred tree at the synthesis exit and the atomic domain
+must denote the sort for the body's motive level. The statement
+requires this condition at every selected application. It still
+assumes the projected first definition, the common heap and
+quotation laws, closed comparison operands, the two supported
+comparison exits and the stated foundations. The full parser,
+execution and joint replay obligations remain open.
+
+### Recovering the argument match from heap reads
+
+[ZccBody](meta/invert-zcc-body.goal) moves the product branch of
+`ZcbMatch` down to [a comparison and three reads](meta/invert-zcc-match.proof).
+The [observation](meta/invert-zcc-lift.proof) is required only when a
+marked application reaches the guarded beta step and completes the
+recursive call and memo write. The existing sort and local branch
+remains available.
+
+The argument belongs to the heap at entry to the application. The
+inferred type belongs to the heap after synthesis. Neither heap is
+assumed to precede the other. [ZccMarks](meta/invert-zcc-marks.proof)
+places the exits of all marked calls before the comparison exit.
+It covers [the earlier log](meta/invert-zcc-roots.proof),
+[both comparison heads](meta/invert-zcc-both.proof) and
+[recursive let and beta calls](meta/invert-zcc-step.proof).
+[ZccThrough](meta/invert-zcc-before.proof) includes the call entry.
+[ZccTransfer](meta/invert-zcc-transfer.proof) transports the two
+trees to this common heap and uses equality of the handles there.
+
+[ZccSelect](meta/invert-zcc-select.proof) recovers the payload and
+level pair from the spelling witness. The observed lambda domain
+has tag 1, second field zero and first field zero for `ind` or two
+for `rec`. [ZccRead](meta/invert-zcc-read.proof) uses the frame to
+decode the live row. [ZccProduct](meta/invert-zcc-product.proof)
+uses the [dictionary](meta/invert-zcc-type.proof) and
+[quotation inversion](meta/invert-zcc-atom.proof) to establish
+the required atom and sort. [ZccPhysical](meta/invert-zcc-physical.proof)
+supplies the heap properties for the physical allocator.
+
+This result still requires the observations at the selected sites.
+It does not establish them by running the wrapped examples.
+
+### Excluding free locals from both operands
+
+[ZcdBody](meta/invert-zcd-body.goal) replaces the two closure
+hypotheses with [ZaVar](meta/invert-za-leaf.proof). This law says
+that if a live row on the logical heap represents a local variable,
+it has the local tag and the first field gives the variable's serial.
+It is a representation assumption. It allows the proof to rule out
+free locals on branches that build only atoms, bound indices and
+binary terms. A bound index under a binder is distinct from a
+free local, including a local with serial zero.
+
+[ZcdDeclared](meta/invert-zcd-declared.proof) extracts the first
+annotation read from the declaration command. The parser constructs
+a tree containing no locals. Synthesis and the sort check preserve
+that property up to the entry of the body parser.
+
+[ZcdRec](meta/invert-zcd-rec.proof) follows the twenty node calls
+in the recursor type constructor. [ZcdBind and ZcdMake](meta/invert-zcd-make.proof)
+carry visibility and closure of earlier handles across subsequent
+calls, including calls that return an existing row.
+[ZcdMiss](meta/invert-zcd-miss.proof) carries the result through the
+cache write. On a hit [ZcdKnown](meta/invert-zcd-known.proof) follows
+the recorded save back to its originating heap. The recursor tag
+there identifies the graph to replay. [ZcdInferred](meta/invert-zcd-inferred.proof)
+combines the two cases.
+
+[ZcdPhysical](meta/invert-zcd-physical.proof) transfers the declared
+type into the heap at synthesis exit and establishes both closure
+facts there. The result still assumes the projected operations,
+the application observations, shared quotation and stability,
+the other representation laws and the stated foundations. The
+remaining work includes deriving the call histories and the
+representation laws from production execution.
+
+### Identifying the recursor in the body
+
+[ZceBody](meta/invert-zce-body.goal) treats the case where the body
+handle of a first definition has tag 7 in the heap immediately after
+parsing. Given this observation, the theorem produces the position of
+the token after skipping whitespace and comments, the exact endpoint
+three bytes later, the delimiter, and the payload and universe selected
+by those bytes. The same witnesses are used in the comparison, typing
+and membership conclusions.
+
+[ZceRules](meta/invert-zce-rules.proof) instantiates the parser induction
+with a [tree of calls](meta/invert-zce-base.proof) that records how the
+last node was obtained. The application loop can return its accumulator.
+[ZceApply](meta/invert-zce-apply.proof) handles that case separately
+from a loop that built at least one application. At the outer call
+[ZceNoFork](meta/invert-zce-fork.proof) rules out a binary root by
+reading the result tag, even if interning reused an earlier row.
+[ZceTag](meta/invert-zce-tag.proof) recovers the emitted tag of an atom.
+
+[ZceOrigin](meta/invert-zce-origin.proof) excludes literals and local
+lookups. A global lookup would need an index below zero at this
+first definition. For a fixed name [ZceName](meta/invert-zce-name.proof)
+leaves the two recursor spellings. [ZceLex](meta/invert-zce-lex.proof)
+extracts the bytes of `ind` or `rec` from the actual slice. They select
+payload zero and universe zero, or payload one and the successor
+universe respectively. [ZceChecked](meta/invert-zce-checked.proof)
+uses [ZceParse](meta/invert-zce-parse.proof) on the body call taken
+from the same declaration trace. The proof needs no uniqueness
+assumption about two executions of that command.
+
+### Constructing the syntax trees
+
+[ZcfBody](meta/invert-zcf-body.goal) constructs a map from heap states
+and handles to syntax trees. [ZcfBuild](meta/invert-zcf-base.proof)
+starts with a constant atom and applies a row operation for any given
+natural number of steps. [ZcfModel](meta/invert-zcf-decode.proof)
+chooses one step beyond the word index bound. The construction and
+the two laws below precede the layout premise. Showing that this
+depth suffices for the required layout is still open.
+
+* [ZcfPreserve](meta/invert-zcf-stable.proof) proves by induction on
+  the depth that the tree of each live handle stays the same across
+  a heap prefix. At the next step the old syntax key is preserved.
+  Heap closure ensures that both of its child handles were live.
+  This gives `ZzStable` for the constructed map.
+* [ZcfVars](meta/invert-zcf-local.proof) uses
+  [constructor discrimination](meta/invert-zcf-shape.proof) to
+  exclude the initial atom, bound indices, ordinary atoms and forks
+  when the result is a local. The [tag dispatch](meta/invert-zcf-read.proof)
+  then requires tag 3 and returns the first field as the serial.
+  [ZcfRow](meta/invert-zcf-key.proof) connects the two fields of the
+  syntax key to the corresponding physical reads. This gives `ZaVar`.
+
+The same field equations give `ZbpTags` when two keys agree.
+[ZcfDecide](meta/invert-zcf-test.proof) uses comparison of natural
+indices and the word inverse to justify the two alternatives of
+the selector. The field projections and the selector equations
+remain representation premises. The proof still needs agreement
+between these trees and the term decoder, the application observations,
+the projected execution and the foundational assumptions.
+
+### Proving the row equations at the chosen depth
+
+[ZcgBody](meta/invert-zcg-body.goal) proves that one more step of the
+tree decoder leaves the tree at any live handle unchanged. In this
+step the decoder reads the key and applies its tag operation to the
+two decoded children. Both sides of this equation use the same heap.
+The proof supplies the equation for every reachable logical heap
+and every corresponding physical heap before requesting `KzLayout`.
+
+[The invariant](meta/invert-zcg-base.proof) quantifies over all row
+counts consistent with the current vector layout and all decoding
+depths at least as large as the count. Three facts preserve it.
+
+* [ZcgZero](meta/invert-zcg-zero.proof) calculates the result of the
+  tag comparisons on the all-zero key. [ZcgSeed](meta/invert-zcg-seed.proof)
+  reads that key from initialization. The only live handle is the
+  sentinel and its tree is the chosen initial atom at every depth.
+* [ZcgUpdate](meta/invert-zcg-update.proof) handles an unchanged live
+  domain. The prefix preserves the syntax key. Applying tree stability
+  at the given depth and at its successor transfers the equation.
+* A fresh allocation [strictly increases the count](meta/invert-zcg-moves.proof).
+  [ZcgNext](meta/invert-zcg-next.proof) obtains a predecessor depth
+  sufficient for the old heap. [ZcgAdvance](meta/invert-zcg-advance.proof)
+  uses the old equations for the two children, which were already
+  live in the old heap. This gives the equation for their parent
+  after one more decoding step.
+
+[ZcgTrace](meta/invert-zcg-trace.proof) applies these results to the
+projected initialization, edits, isolated counter increments and node
+calls. [ZcgUniform](meta/invert-zcg-uniform.proof) bounds the count by
+one plus the word index bound. [ZcgLogical](meta/invert-zcg-logical.proof)
+uses the history of reachable arenas. [ZcgTransfer](meta/invert-zcg-transfer.proof)
+then uses equality of the interpreted heaps.
+
+### Deriving the tree layout from the key
+
+[ZchStep](meta/invert-zch-base.proof) rewrites the equation for a
+live row using the observed tag and first operand. [ZchLeaf](meta/invert-zch-leaf.proof)
+distinguishes bound variables from local constants. For a binary
+row [ZchPointers](meta/invert-zch-pointers.proof) identifies both
+stored projections with the operands. [ZchFork](meta/invert-zch-fork.proof)
+and [ZchShape](meta/invert-zch-shape.proof) give the application
+case and the three cases where a binder scopes the second child.
+
+[ZchLayout](meta/invert-zch-layout.proof) constructs `KzLayout`
+from these facts, child visibility and the stored loose bound.
+[ZchBody](meta/invert-zch-body.goal) spells out those two remaining
+premises for the particular tree selected by the depth proof.
+
+### Excluding sentinel children
+
+The zero row is live at initialization and has no syntax.
+A test of liveness alone therefore cannot justify using a binary
+operand as a term. [The constructor](kernel.mkt) rejects a zero
+operand of PI, LAM, APP and LET before the budget check. Zero is
+still a legal scalar in a leaf. The direct unit test tries the
+three invalid pairs for each binary tag, checks the unchanged
+length and budget, and exercises insertion, reuse and synthesis.
+
+[rows.mkt](rows.mkt) recognizes the guard in the source.
+[nodestore.mkt](nodestore.mkt) checks the generated tests and
+early return before the budget read in every mode. The driver
+compares its guard projection to [ZciCheck](meta/invert-zci-check.proof)
+before replay. This projection interprets the four comparisons
+using `KzLeaf`. The translation and the correspondence of the
+word tests to this predicate are in the trusted boundary.
+
+1. [ZciAllowed](meta/invert-zci-gate.proof) derives the permitted
+   cases from a successful command. [ZvNode](meta/invert-zv-node.proof)
+   retains this condition across physical relocation. [ZciTarget](meta/invert-zci-target.proof)
+   recovers the two nonzero facts for a logical binary call.
+   `ZtInner`, `ZvInner` and `ZciRaw` preserve the earlier inner
+   projections. The new `ZtNode` and `ZvPhysical` constrain both
+   histories used by the main theorem.
+2. [ZciIssued](meta/invert-zci-base.proof) transfers the facts to
+   the key. [ZciBegin](meta/invert-zci-seed.proof) handles the
+   sentinel, [ZciIdle](meta/invert-zci-stay.proof) handles edits
+   and [ZciAllocate](meta/invert-zci-allocate.proof) handles both
+   interning outcomes. [ZciFlow](meta/invert-zci-flow.proof)
+   propagates the resulting invariant through the command history.
+3. [ZciKids](meta/invert-zci-kids.proof) combines nonzero operands
+   with closure and the classification of live rows. [ZciFamily](meta/invert-zci-family.proof)
+   derives visibility for each reachable heap. [ZciLogical](meta/invert-zci-logical.proof)
+   specializes the result to the projected logical command.
+
+[ZciBody](meta/invert-zci-body.goal) no longer assumes child
+visibility or the tree shapes. It still requires the loose bound
+at offset three, key and selector laws, agreement with the term
+decoder and the outstanding execution and semantic premises.
+No theorem here shows that the previous unguarded model satisfied
+the stronger invariant.
+
+### Metadata of an inserted row
+
+[ZcjAppend](meta/invert-zcj-append.goal) starts at the successful
+`ZtInsert` command. For a binary row it assumes the two older
+operands have correct metadata and that each column four lies in
+the old buffer. It proves `BiRow` for the new tree by reading offsets
+three and four relative to the returned handle in the published
+heap. It also retains the reserve, address, capacity, bucket,
+metadata execution and result facts.
+
+* [ZcjCopy and ZcjReserve](meta/invert-zcj-copy.proof) transport
+  the child bounds to the buffer used after reserve.
+  [ZcjColumn](meta/invert-zcj-column.proof) identifies the addresses
+  in the checked additions with the two structural offsets.
+* [ZcjRecover](meta/invert-zcj-recover.proof) instantiates the
+  continuation in `ZpMeta` with equality to both recorded words.
+  Inverting the metadata execution recovers their computation.
+  [ZcjLeaf](meta/invert-zcj-leaf.proof) handles the checked successor
+  for a bound index, the serial number of a local, and zero for
+  inactive fields.
+* [ZcjTrim](meta/invert-zcj-trim.proof) keeps the right loose
+  bound for application. Under a binder, it maps zero to zero and
+  a successor to its predecessor. [ZcjBranch](meta/invert-zcj-branch.proof)
+  proves both maxima. [ZcjValue](meta/invert-zcj-value.proof) applies
+  these facts to the actual tag and reads.
+* [ZcjPosted](meta/invert-zcj-posted.proof) binds both computed
+  words to the store sequence. [ZcjStored](meta/invert-zcj-stored.proof)
+  reads them after all eight writes and the disjoint bucket update.
+
+The insertion proof alone leaves open the bounds of the children
+and the survival of earlier rows. The next result discharges both
+obligations on the logical heaps.
+
+### Preserving the bounds of all syntax rows
+
+[ZckBody](meta/invert-zck-body.goal) removes the `ZchBounds`
+premise of the selected recursor theorem. [ZckLogical](meta/invert-zck-logical.goal)
+derives that premise on every heap reachable through the guarded
+logical constructor. The induction in [ZckFamily](meta/invert-zck-family.proof)
+uses the same history as the live-row and bucket invariants.
+[ZckGood](meta/invert-zck-base.proof) records the stronger property
+needed for insertion. Both fields in the heap, read at offsets
+three and four, satisfy `BiRow` for the chosen quotation of each
+live syntax handle.
+
+* [Initialization](meta/invert-zck-seed.proof) has only the sentinel.
+  [ZckSame](meta/invert-zck-same.proof) transfers the row assertion
+  through the raw view of each heap. It uses each buffer's own length.
+  This covers [counter increments](meta/invert-zck-tick.proof) and
+  search hits.
+* The earlier `EzKept` predicate preserves columns zero, one, two
+  and seven. [ZckCells](meta/invert-zck-cells.proof) separates the
+  two metadata reads from the actual writes to columns five and six.
+  [ZckEdit](meta/invert-zck-edit.proof) recovers the original live
+  handle, key and tree. [ZckMemo](meta/invert-zck-memo.proof)
+  uses this for the weak-head store, synthesis tail and bounded
+  type write in the history.
+* [ZckRequest](meta/invert-zck-request.proof) combines the
+  [key and freshness result](meta/invert-zck-route.proof) with
+  [the bucket search](meta/invert-zck-run.proof) for the same call.
+  [ZckChildren](meta/invert-zck-children.proof) uses the nonzero
+  guard and the input liveness facts to obtain the child bounds
+  from the old heap. [ZckDecode](meta/invert-zck-decode.proof)
+  identifies the constructed tree with the quotation at the result.
+* [ZckInsert](meta/invert-zck-insert.proof) applies `ZcjAppend` and
+  transports its actual heap and handle through the exit relation.
+  [ZckPublish](meta/invert-zck-publish.proof) proves the initialized
+  prefix survives reserve, eight stores and publication. [ZckCommit](meta/invert-zck-commit.proof)
+  identifies the new buffer base by the scan. [ZckLift](meta/invert-zck-lift.proof)
+  splits the live handles between that one new row and the copied prefix.
+
+The proof still uses the heap representation, key projections,
+selector laws and the relation between the quoted tree and the
+decoded term. It does not derive the complete call history from
+execution of either production entry point.
+
+### Finite bound indices
+
+[ZclRange](meta/invert-zcl-indices.proof) requires the edge
+projections of BOUND to be zero for natural payloads up to and
+including the bound. It requires a successor equation only **below**
+the bound. The greatest index has no outgoing successor obligation.
+[ZclIndex](meta/invert-zcl-index.proof) proves the de Bruijn
+interpretation by induction inside this interval. [ZclRead](meta/invert-zcl-read.proof)
+transports the result to a stored word through its index and round trip.
+
+The recursor constructor needs only indices zero through three.
+[ZbqDirect](meta/invert-zbq-direct.goal) and the 21 later results
+through [ZckBody](meta/invert-zck-body.goal) that used the unbounded
+hypothesis now use that finite interval. [ZclRestrict and ZclNarrow](meta/invert-zcl-restrict.proof)
+recover the required interval from the original law or any larger
+interval. This keeps the original mathematical lemmas available.
+It does not assume that a wrapping word represents all natural numbers.
+
+### Agreement between trees and decoded terms
+
+[ZcmLogical](meta/invert-zcm-logical.goal) derives a quotation
+judgment for every visible handle on a reachable logical heap where
+the decoder equations hold. [ZcmInduct](meta/invert-zcm-induct.proof)
+uses the stored tree's row derivation. Its induction hypothesis covers
+every visible handle for the same subtree, including shared children.
+It never assumes that the tree uniquely determines a handle.
+
+* [ZcmTag](meta/invert-zcm-tag.proof) splits binary constructors from
+  leaves. [ZcmScalar](meta/invert-zcm-scalar.proof) uses the first
+  operand of LOCAL as the serial. [ZcmBound](meta/invert-zcm-bound.proof)
+  uses the finite range and an explicit law that the unused operand
+  has no effect. [ZcmLeaf](meta/invert-zcm-leaf.proof) uses the atom
+  dictionary for the remaining leaf tags.
+* [ZcmBinary](meta/invert-zcm-binary.proof) applies the two induction
+  hypotheses to the actual operands. [ZcmBind](meta/invert-zcm-bind.proof)
+  obtains the binder shape for PI, LAM or LET. [ZcmFork](meta/invert-zcm-fork.proof)
+  combines the decoded children in order, including the application case.
+* [ZcmTransfer](meta/invert-zcm-transfer.proof) uses the paired history
+  and locality of the heap view to transfer the result to the physical
+  heap. [ZcmBody](meta/invert-zcm-body.goal) applies it to the tree and
+  decoder selected in the proof. It derives the small interval for
+  the recursor from the bound on all word indices.
+
+This removes the global quotation hypothesis for the selected
+declaration. The proof still depends on uniform equations for the
+constructors, labels and dictionary. The interpretation of local serials
+is fixed for the decoder in question. The range must cover the decoded
+word payloads, not just the number of allocated arena rows.
+
+### Compact and archive keys
+
+[The specialized key type](meta/invert-zcn-type.proof) takes two
+selectors. [ZcnKey and ZcnAKey](meta/invert-zcn-key.proof) apply the
+compact and archive selector respectively to four words. The enclosing
+reader determines the format. This distinction matters even when the
+fourth word is zero. For example, tag 7 is REC in the compact format
+and LET in the archive. [ZcnDisjoint](meta/invert-zcn-compare.proof)
+uses the encodings of zero and one to distinguish the two constructors
+for arbitrary payloads. No claim of coverage for arbitrary functions
+of the key type is needed.
+
+[The store proofs](meta/invert-zcn-store.proof) read the projections
+of the source-derived row stores. The compact key has a zero fourth
+word even when the loose bound at offset three is nonzero. The archive
+uses the third operand there. [The gate proofs](meta/invert-zcn-gate.proof)
+recover the requested fields after a successful lookup. They also
+prove equality of each field from equality of constructed keys.
+[ZcnBody](meta/invert-zcn-body.goal) instantiates the compact recursor
+theorem with these projections and supplies the tag and payload law
+by reduction.
+
+For archive comparisons, [the cache predicate](meta/invert-zcn-equiv.proof)
+requires the archive selector, the EQUIV tag and a zero final operand.
+[ZcnSchema](meta/invert-zcn-compare.proof) proves the ordered pair
+schema from the encoding of tag 16. [ZcnHit and ZcnNew](meta/invert-zcn-compare.goal)
+apply this to old and newly allocated slots. They retain the reachability,
+recursive comparison and slot inspection hypotheses. The reader checks
+the source literal, while agreement between the mathematical word
+encoding and the distinguished tag remains a premise. The dependency
+edges of a syntax row still depend on its format and constructor.
+
+### Reading a successful comparison from memory
+
+A compact row has no archive comparison slot. The two selectors
+in [ZcoNoKey](meta/invert-zco-compact.proof) return the encodings
+of zero and one. The archive predicate would make them equal on a
+compact key. [ZcoNoCompact](meta/invert-zco-compact.goal) applies
+this contradiction to the live row view. [ZcoCompactWrites](meta/invert-zco-writes.goal)
+therefore needs just the type and head pointer clauses to establish
+all three clauses of the write invariant.
+
+For an archive, [ZcoRead](meta/invert-zco-read.goal) and
+[ZcoRecover](meta/invert-zco-recover.goal) prove both directions
+between an ordered match and a live row whose first four fields
+satisfy the projected archive gate for EQUIV, the two operands and
+zero. [ZcoMemo](meta/invert-zco-memo.proof) reads the comparison
+status at offset six. [ZcoOne and ZcoYes](meta/invert-zco-status.proof)
+use the code equations for empty, success, failure and pending.
+Inversion requires that the status be one of those four codes.
+The forward direction only needs the observed success word.
+
+[ZcoInvert](meta/invert-zco-invert.goal) eliminates a comparison
+cache hit to obtain a live row with the exact ordered key and status
+one. [ZcoPositive](meta/invert-zco-positive.goal) derives the hit from
+such a row. It requires no assumption that the cache entries are true.
+[ZcoSound](meta/invert-zco-sound.goal) adds the reachability of the
+signature and cache. It derives declarative equality and equality of
+denotations in every environment satisfying the context.
+
+The signature, reachable cache, row and memo views, encoding of the
+tag and four flag equations are explicit inputs. The proof does not
+establish them for every call to `equal` in [terms.mkt](terms.mkt)
+or handle a fresh recursive comparison by reasoning from its own
+pending slot.
+
+### Comparison status across archive updates
+
+The `status` mode of [the source reader](reflect.mkt) reads the
+`EQUIV` constant and the body of [equal](terms.mkt). It extracts
+the two operands of `intern`, the tests on the status at offset six,
+the operands passed to `compare` and the pending, failure and success
+values. [Three contracts](meta/invert-zcp-source.goal) check the
+resulting predicates under arbitrary substitution. The write
+predicate describes allowed writes. It forgets their ordering and
+does not establish that a particular execution performs them.
+
+[ZcpReach](meta/invert-zcp-history.goal) proves two invariants by
+induction. The cache is reachable under the logical cache rules, and
+each live comparison row contains one of the four status words.
+The required conclusion expands the permitted histories.
+
+* [Initialization](meta/invert-zcp-initial.goal) starts with the
+  sentinel as the only possible live cell and excludes an EQUIV tag there.
+* [Allocation](meta/invert-zcp-alloc.proof) uses the archive row written
+  by `intern`. Its two memo slots start at zero. Growth and the view
+  of the previous rows preserve existing answers.
+* [A status update](meta/invert-zcp-step.proof) replaces just column six.
+  [ZcpTarget](meta/invert-zcp-target.proof) recovers the ordered key
+  and the new flag for that cell. [ZcpWon](meta/invert-zcp-won.proof)
+  splits on the cell index. A win elsewhere was already present.
+  At the edited cell, pending and failed writes cannot win. A successful
+  write requires both operands to be live and a local comparison
+  derivation in the state **before** the write. The written result
+  cannot supply this premise. [ZcpCommit](meta/invert-zcp-commit.goal)
+  also preserves the two pointer caches.
+* [Other changes](meta/invert-zcp-move.goal) must account for new
+  pointer entries and preserve the tag and status of each surviving
+  comparison. [ZcpIdle](meta/invert-zcp-idle.proof) proves that these
+  conditions imply the comparison clause of the cache update.
+
+[ZcpInvert](meta/invert-zcp-invert.goal) recovers all three return
+tests from a logical comparison hit. In the forward direction,
+[ZcpSound](meta/invert-zcp-sound.goal) derives declarative and semantic
+equality for a successful stored comparison. Its inputs include the
+operation history and the signature history. It needs no separate
+assumption of cache reachability or of the four possible stored values.
+
+The next stage derives the logical effect of individual status stores
+from flat vector operations. Remaining work includes proving that
+successful recursive calls supply
+[the local derivation](meta/invert-zcp-finish.proof), and connecting
+the row, memo and decoder views to execution. The index laws, tag
+equation, separation from syntax keys and four equations interpreting
+status words as flags are still hypotheses. Source extraction and the
+HOL checker remain trusted.
+
+### Archive comparison on a flat vector
+
+[ZcqPosition](meta/invert-zcq-position.goal) starts with a live row
+index, an eleven-word stride and an address codec that round-trips
+below the used length. It proves that decoding the base and adding
+six gives a position strictly inside the vector prefix.
+[ZcqAssign](meta/invert-zcq-assign.goal) converts the assignment
+by encoded address to an update of exactly one index. Words in
+unused capacity need no preservation law.
+
+[ZcqFinite](meta/invert-zcq-finite.goal) excludes every other live
+row and column from that update. [ZcqSix](meta/invert-zcq-pack.goal)
+packs the eleven words with the changed status. In particular,
+the link at eight and the words at nine and ten keep their values.
+[ZcqRaw](meta/invert-zcq-raw.goal) derives liveness and the entire
+logical update, including preservation of other rows. Its two
+vector views share a layout for the duration of the assignment.
+
+[ZcqRead](meta/invert-zcq-read.goal) identifies the status read at
+the computed position. [ZcqHit](meta/invert-zcq-hit.goal) combines
+the four physical key comparisons with the three status tests.
+[ZcqTrace](meta/invert-zcq-trace.goal) translates histories of
+these physical status writes to the operation histories above.
+[ZcqSound](meta/invert-zcq-sound.goal) concludes declarative and
+semantic equality from such a history and the final comparison reads.
+
+This still assumes that the execution yields the displayed history,
+including the vector views, the allocation and other update cases,
+the pre-write comparison derivations, and the assignment by encoded
+address. In particular, the proof starts with the row returned by
+the search. It does not show that every search, allocation or
+generation reset produces the required layout or that a raw Makoto
+vector write implements the assignment relation.
+
+### Comparison updates in the backing heap
+
+[ZcrPacked](meta/invert-zcr-row.goal) starts at the decoded address
+and reads the eleven successive words. It proves agreement with the
+row obtained by slicing the physical vector at the corresponding
+index. [ZcrImage](meta/invert-zcr-image.goal) uses the field
+equations for the state to recover the key and memo views.
+Column six supplies the head pointer and the comparison status.
+The row tag determines which observation applies. Column seven
+holds the type pointer.
+
+[ZcrStore](meta/invert-zcr-store.goal) derives the vector assignment
+from a single functional heap update at the translated address
+of `key + 6`. The independent conclusion expands the effect on
+each live word. [ZcrApart](meta/invert-zcr-apart.goal) shows that
+a second vector retains its contents when its used addresses are
+disjoint from the archive vector.
+
+[ZcrTrace](meta/invert-zcr-trace.goal) takes histories whose status
+transitions use this update. The same heap interpretation gives
+the states before and after each store. [ZcrSound](meta/invert-zcr-sound.goal)
+then derives declarative equality and equality of denotations for
+a cache hit, with the final observations expressed as heap reads.
+The assignment and row views follow from the representation, pointer
+and address selection laws.
+
+A complete execution proof still has to establish these laws, justify
+the functional update from the generated store, and derive the
+history from the evaluator. Allocation, other updates, the signature,
+the flag encoding and recursive comparison successes still have
+explicit premises.
+
+### Fresh comparisons before the success write
+
+The `compare` mode of [reflect.mkt](reflect.mkt) recognizes the body
+of `compare` in [terms.mkt](terms.mkt). It projects the successful
+branches into four relations. [Four source contracts](meta/invert-zcs-source.goal)
+require their operands, directions and alternatives independently.
+The projection keeps sufficient conditions for equality. It omits
+unsuccessful attempts and does not assert which branch will run.
+
+[ZcsInduct](meta/invert-zcs-tree.goal) eliminates a finite tree of
+comparisons. A child can use identical handles, a successful cache
+entry or another branch. [ZcsFinish](meta/invert-zcs-fresh.goal)
+requires live operands and an actual branch at the root. In particular,
+a successful write cannot be justified by citing that write as a leaf.
+[ZcsSupply](meta/invert-zcs-input.goal) accepts a cached result or a
+completed head or type call with an open derivation, a reachable
+starting state and paths through its return to the state being read.
+
+[ZcsStep](meta/invert-zcs-branch.goal) proves equality in that state.
+It uses congruence for applications and binders, paired reductions
+for alignment, a reduction for numeral expansion and a comparison
+of the propositions for proof irrelevance. [ZcsProp](meta/invert-zcs-prop.goal)
+also requires typing evidence and a head decoding to `Sort 0`.
+[ZcsTrace](meta/invert-zcs-trace.goal) replaces the open comparison
+judgment on a successful status write with this tree. [ZcsNew](meta/invert-zcs-new.goal)
+derives declarative and semantic equality **before** the write.
+[ZcsSound](meta/invert-zcs-sound.goal) covers a later successful read.
+
+The executable still has to produce the branch evidence. A cached
+type or a call to `known_type` needs a typing justification. The
+binder cases need comparisons under the extended context. Function
+eta currently uses the same decoded domain on both sides, so an
+execution with merely convertible domains needs an additional proof.
+[ZcsFields](meta/invert-zcs-fields.proof) compares applications of
+a common decoded root. It does not justify expanding an arbitrary
+record into a constructor applied to its projections.
+
+### Nested calls to archive equality
+
+The `call` mode of [reflect.mkt](reflect.mkt) reads `equal` and emits
+`ZctRun`. [ZctSource](meta/invert-zct-source.goal) states the relation
+independently. It distinguishes identical handles, a successful
+cache read with unchanged memory and a successful comparison on
+a cache miss. The miss can reuse a row or allocate one.
+[ZctIntern](meta/invert-zct-intern.goal) preserves the input operands,
+reachability and the cache invariant across that choice.
+
+[ZctCall](meta/invert-zct-call.goal) follows one miss. A zero status
+rules out both a pending entry and a successful hit. The first write
+to `key + 6` stores three. [ZctBegin](meta/invert-zct-mark.goal) shows
+that this marks the entry as pending and cannot establish success.
+[ZctSpanOk](meta/invert-zct-span.goal) proves by induction that a
+finite interval of allocations, framed updates to the type and head
+caches, and nested calls preserves this key and its pending status.
+A nested call begins on a vacant row. [ZctDistinct](meta/invert-zct-miss.goal)
+therefore derives a different address. [ZctNested](meta/invert-zct-nested.goal)
+uses the same distinction for the child's final write, even across
+further recursion. A failed child may write two. Writing one needs
+a fresh comparison tree for its own operands before the write.
+
+After the interval the parent has its original pending key, and the
+positive branch requires its own tree. Both writes are functional
+heap edits with explicit address and representation laws.
+[ZctFresh](meta/invert-zct-fresh.goal) restores the input state from
+before interning. [ZctEqual](meta/invert-zct-equal.goal) proves the
+memory comparison contract for all three projected successes.
+[ZctSound](meta/invert-zct-sound.goal) derives declarative equality
+and equality of denotations in every valid stack for the terms
+decoded **at entry**. The statement retains the hierarchy, reachable
+signature, initial history, live operands, encoding laws and
+successful projection as premises.
+
+There is no theorem yet turning every successful execution into this
+projection. In particular the history, the interval of effects and
+the comparison tree must come from the same execution. The projection
+abstracts the budget, level mutations, diagnostics and failed searches.
+The reader and the implementation of the independent proof checker
+remain trusted. This result alone cannot certify either complete
+acceptance path or their joint replay.
+
+### Archive body checks and joint replay
+
+[ZcuPath](meta/invert-zcu-path.goal) constructs a memory path and
+proves the exit status invariant for a complete interval given only
+the initial status invariant and the representation laws.
+[ZcuEffects](meta/invert-zcu-effects.goal) turns a projected positive
+equality call into such an interval. It groups the pending store,
+all nested calls and the success store into one complete operation.
+[ZcuInitial](meta/invert-zcu-initial.goal) starts with the sentinel,
+the initial decoding and no cache hits. It derives reachability and
+clean status fields from an interval ending at the input to `check`.
+
+[ZcuCheck](meta/invert-zcu-check.goal) follows the archive order in
+[terms.mkt](terms.mkt). Inference reads the subject and returns a
+handle to the inferred type. Equality starts in that exact heap,
+with that handle first and the declared type second. Liveness of
+the declared type follows along the synthesis interval. The proof
+uses the successful branch of `MsArchive` to obtain `MmCheck MsArchive`
+and preserves the cache invariant. [ZcuStep](meta/invert-zcu-step.goal)
+also obtains reachability at return for another check under the
+same signature. [ZcuArchive](meta/invert-zcu-accept.goal) derives
+the check from `ZcuRun`, which includes the initial prefix.
+
+[ZcuBody](meta/invert-zcu-body.goal) gives independent typing
+(`KxHas`) and semantic membership for the same subject and declared
+type at entry, under a valid signature. [ZcuSound](meta/invert-zcu-sound.goal)
+obtains signature validity from a valid base, an earlier sequence
+and an extension using these projected checks. Sealing a theorem
+still needs its proposition and universe checks.
+
+[ZcuWalkOk](meta/invert-zcu-walk.goal) repeats the archive loop with
+[ZcuAction](meta/invert-zcu-action.proof) at each index. It derives
+`MaAccepted` for the same declaration values, types and updates.
+[ZcuStandalone](meta/invert-zcu-standalone.goal) concludes both
+`KtDeclaration` for every visited index and `MaResult`, including
+validity of the final signature and exclusion of a closed derivation
+of `KAbsurd`. [ZcuJoint](meta/invert-zcu-joint.goal) applies the walk
+to the final graph of [GsSound](meta/graph-sound.goal). The bound is
+the length after appending the translated declarations. It retains
+the declarative judgments and the connection between closed requests
+and the corresponding input bytes.
+
+All of these statements are conditional. In particular, `ZcuCall`
+requires an open inference derivation at the state before equality.
+The prefix and interval must be supplied even for nested calls.
+The walk still needs the declaration type and sort checks, valid
+primitive and inductive rows, and a connection to the graph produced
+by the reader. It does not prove that a zero process exit supplies
+those witnesses or that all heaps in different actions belong to one
+execution.
 
 ### Closing a local in the inferred type of a lambda body
 
@@ -6106,9 +8205,10 @@ does not assert that they have a model.
 specifies the interpretation of every natural de Bruijn index by a
 zero case and a successor equation. Interpreting that operation by
 wrapping machine arithmetic would eventually repeat an index. A
-concrete refinement must bound the indices used in successful executions
-and show that each encoding agrees with the mathematical one on that
-range. The proof makes no claim about the word size of the host.
+concrete refinement must bound the indices used in successful executions.
+[ZclRange](#finite-bound-indices) limits the obligation for the selected
+recursor. The encoding equations on that interval still need a concrete
+implementation proof. The proof makes no claim about the host word size.
 
 [Function traces](meta/trace.proof) encode a section by the pairs
 `(x,y)` with `x ∈ A` and `y ∈ f(x)`. Application takes a fiber. A
@@ -6321,13 +8421,49 @@ is still open. These local lemmas do not assert that a complete
    reader, heap operations and rule writes. Include the literal
    cursor and empty-binder checks. Derive the two reader calls,
    sort read and representation laws of `ZbeFirst` from execution.
-   Extend absence of free locals to global lookup and sealed values.
-   Establish the semantic validity of prior cache entries. Construct
-   the root and child marks, the `ZavFields` and `ZaxData` facts,
+   Derive the successful operations of `ZbfFirst` and its sealed
+   key law. Derive the projected operations in `ZbmFirst` from
+   the same execution, including dispatch in the production checker.
+   Derive the remaining representation and code equations in
+   `ZbsChecked`, including the dictionary and agreement of the
+   stored name with the source. For `ZceBody` derive the command
+   trace and reach the tag test from the production reader.
+   For `ZcnBody` establish the tree selector, finite index and uniform
+   decoder equations. Derive the syntax predicate and dependency
+   projections for each format. Connect the archive comparison
+   word to the distinguished tag in `ZcnSchema`. Establish
+   `ZcoCodes` and the representation equations of `ZcrImage`.
+   Derive `ZcsHistory` and the `ZctRun` projection from execution.
+   Establish the nested interval and branch evidence together,
+   including the inferred types, comparisons under binders and
+   record projections. The status invariant and `MmReach` then
+   follow by `ZcsReach` under the indicated premises.
+   For the body and joint proofs, derive the initialization and
+   intervals in `ZcuRun` as well as the inference witness in
+   `ZcuCall`. Connect the per-row checks to the same execution
+   of the graph walk, including the sort and boundary checks.
+   Prove that the operational guard projection matches
+   the generated comparisons and control flow.
+   Derive the `ZccSite` observations for each selected
+   application from execution. In the two wrapped examples,
+   identify the argument with the inferred handle and read the
+   lambda domain fields. Generalize to arbitrary well-typed
+   arguments. Establish the `ZbwNames` and `BsTags` equations.
+   Extend conversion beyond equal handles
+   and equal head results. Establish the corresponding
+   histories at later declarations and queries.
+   Prove the physical tag law `ZbjTags` and carry the recursive
+   cache argument across declarations and requests.
+   Handle multiple declarations and connect the request sequence to
+   the loop counters and end of input. Establish the semantic validity
+   of prior cache entries.
+   For the broader recursive synthesis theorem, construct the root
+   and child marks, the `ZavFields` and `ZaxData` facts,
    the `ZanAtoms` decoding law at each sort read and both root quotations.
    Extend `ZamLayer` to other reductions and general beta arguments.
-   Extend the `ZbbLayer` heap result to the remaining synthesis arms
-   and comparison paths. Extend the `ZalStep` typing argument to all
+   Extend the `ZbmLayer` heap result beyond registration and the first
+   synthesis to declaration bodies and the remaining comparison paths.
+   Extend the `ZalStep` typing argument to all
    of these paths.
    Derive the cached
    source bound and address stability from the arena history. Derive

@@ -143,16 +143,51 @@ if [ "$suite" = retry ]; then
     exit 0
 fi
 
-# Explicit bit trees and discovery use the wide learner. Its inputs must
-# have a fixed layout, even when a graph learner could handle the slices.
+# Both bodies, with their proof counts, are recorded as gr-two in
+# structured_command/cases/recorded.txt. The samples here are generated.
+graph_result() { # PACKAGE SELECTION OBLIGATIONS BODY_HASH
+    report=$1/learn.json
+    grep -Fq '"architecture": "gnn"' "$report" &&
+        grep -Fq "\"selection\": \"$2\"" "$report" &&
+        grep -Fq '"selected_attempt": 0,' "$report" || fail "unexpected graph selection in $report"
+    digest "$1/src/paths.mkt" "$4"
+    cmp graph/src/paths.spec.mkt "$1/src/paths.spec.mkt"
+    checked "$1" "$3"
+    tested "$1" 8
+}
 mkdir graph
 cp -R "$root/examples/learn-graph/Kamotsu.toml" "$root/examples/learn-graph/src" graph/
 cp -R graph before/
-set -- --item paths::signal --as paths::preview --max-error 0 --selection static --samples 8
+set -- --item paths::signal --as paths::preview --max-error 0 --samples 8
+
+# Equal timings select the first proved native variant. Only the timing
+# command sees the compiler stand-in. Both packages replay independently.
+(
+    mkdir graph-bin graph-capture
+    cp "$here/../benchmark_command/tests/clang" graph-bin/clang
+    chmod +x graph-bin/clang
+    cat >graph-times <<'END'
+#!/bin/sh
+echo "1024 17 0 0"
+i=0
+while [ "$i" -lt 16 ]; do echo "2000000 2000000"; i=$((i+1)); done
+END
+    export LEARN_CAPTURE="$tmp/graph-capture" LEARN_TIMES="$tmp/graph-times" PATH="$tmp/graph-bin:$PATH"
+    learn graph graph-gather "$@" --selection native --architecture gnn
+    [ "$rc" = 0 ] && [ "$(grep -Fc '"accepted": true' "$output/learn.json")" = 2 ] &&
+        grep -Fq '"optimization": "small-graph-gather"' "$output/learn.json" || failed
+    [ -s graph-capture/0/args ] && [ -s graph-capture/1/args ] && [ ! -e graph-capture/2 ] || failed
+)
+graph_result graph-gather native 217 2078657b2eb483f3c23b93fdb8f4096b5a252f6305535950d7a62cbdd7a30d5a
+
+set -- "$@" --selection static
 learn graph graph-fit "$@" --architecture gnn
-[ "$rc" = 0 ] && grep -Fq '"architecture": "gnn"' "$output/learn.json" || failed
-checked "$output" 217
-tested "$output" 8
+[ "$rc" = 0 ] && [ "$(grep -Fc '"optimization":' "$output/learn.json")" = 1 ] &&
+    grep -Fq '"optimization": null' "$output/learn.json" || failed
+graph_result graph-fit static 169 689dd01e05a6e0ab7dbccdabd45e509a3dd0c16d0b658debfa4c3df76dce30eb
+
+# Explicit bit trees and discovery use the wide learner. Its inputs must
+# have a fixed layout, even when a graph learner can handle the slices.
 reason='unsupported wide record input type Slice(Int(U8))'
 reject graph K0603 "$@" --architecture bit-tree
 "$tmp/check" refused events K0603 "$reason" || failed

@@ -157,7 +157,7 @@ chapter 03 §6 is frozen (Q-9).
    gates. Measure changes in proof attempts, failed checks and reviewed requirements
    alongside runtime ([repair workload](../scripts/check-contracts.py)).
 2. Keep all 394 split goals closed, including the mutable-slice reassembly
-   obligations. Extend the independent list proofs to the Rust matcher. Keep
+   obligations. Extend the independent list proofs to the matcher. Keep
    the overlap and incorrect-result controls.
 3. Connect the ordered echo trace to the complete server once the closure and host
    rules are available. The frame interpreter test covers a component only.

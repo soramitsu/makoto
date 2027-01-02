@@ -13,7 +13,10 @@ function name(digest, kind) {
     if (digest in known) return
     if (kind != "build") { count[kind]++; known[digest] = "sha256:" kind count[kind] }
     else known[digest] = "sha256:build"
-    if (kind == "certificate") generation[substr(digest, 8)] = kind count[kind]
+    if (kind == "certificate") {
+        generation[substr(digest, 8)] = kind count[kind]
+        number[substr(digest, 8)] = count[kind]
+    }
 }
 function learn(s, before, kind) {
     while ((at = index(s, before "sha256:")) > 0) {
@@ -65,6 +68,37 @@ function clean(s,    out, at) {
         else { out = out "sha256:"; s = substr(s, 8) }
     }
     return out s
+}
+# The name of a bounds run depends on the toolchain. An evidence object names
+# its base, and the file has its digest.
+function place(line) {
+    gsub(/bounds\/v1\/[0-9a-f]+/, "bounds/v1/RUN", line)
+    sub(/\.evidence\/[0-9a-f]+$/, ".evidence/OBJECT", line)
+    return line
+}
+# Print a tree. Its lines have the order of the real names, and the name of a
+# release generation is the digest of its certificate. So generations that are
+# beside each other come in the order of their numbers, each with its own files.
+function listed(file, prefix,    line, row, rows, of, above, n, m, at, best, done) {
+    rows = 0
+    while ((getline line < file) > 0) {
+        row[++rows] = line
+        of[rows] = above[rows] = ""
+        if (match(line, /\/releases\/[0-9a-f]+/) && RLENGTH == 74 && (substr(line, RSTART + 10, 64) in number)) {
+            of[rows] = substr(line, RSTART + 10, 64)
+            above[rows] = substr(line, 1, RSTART)
+        }
+    }
+    close(file)
+    for (n = 1; n <= rows; n = m) {
+        for (m = n + 1; of[n] != "" && m <= rows && of[m] != "" && above[m] == above[n]; m++) { }
+        do {
+            best = 0
+            for (at = n; at < m; at++)
+                if (!(at in done) && (!best || number[of[at]] < number[of[best]])) best = at
+            if (best) { done[best] = 1; print prefix clean(place(row[best])) }
+        } while (best)
+    }
 }
 function each(file, learning, prefix,    line, part, base) {
     while ((getline line < file) > 0) {
@@ -131,12 +165,9 @@ function each(file, learning, prefix,    line, part, base) {
             sub(/git failed: [^"]*/, "git failed: (message)", line)
             # Systems number this error differently. With `numbers` the number stays.
             if (!numbers) sub(/Too many levels of symbolic links \(os error [0-9]+\)/, "Too many levels of symbolic links", line)
-            # The name of a bounds run depends on the toolchain.
-            gsub(/bounds\/v1\/[0-9a-f]+/, "bounds/v1/RUN", line)
+            line = place(line)
             sub(/run [0-9a-f]+ for /, "run RUN for ", line)
             sub(/"run":"[0-9a-f]+"/, "\"run\":\"RUN\"", line)
-            # An evidence object names its base, and the file has its digest.
-            sub(/\.evidence\/[0-9a-f]+$/, ".evidence/OBJECT", line)
             # The recipe, the target and the tools of this host.
             sub(/linked .* \([0-9]+ bytes, /, "&#", line)
             sub(/[0-9]+ bytes, #/, "N bytes, ", line)
@@ -171,7 +202,8 @@ END {
         sub(/^[a-z]+ /, "", rest)
         if (f[1] == "note") { print "# " clean(rest); continue }
         sub(/^[0-9]+ /, "", rest)
-        if (f[1] == "show" || f[1] == "tree") { print "# " f[1] " " clean(release_path(rest, f[1])); each(logs f[2] ".out", 0, "  "); continue }
+        if (f[1] == "tree") { print "# tree " clean(rest); listed(logs f[2] ".out", "  "); continue }
+        if (f[1] == "show") { print "# show " clean(release_path(rest, f[1])); each(logs f[2] ".out", 0, "  "); continue }
         sub(/^[0-9]+ /, "", rest)
         print "$ " clean(release_path(rest, "run"))
         each(logs f[2] ".out", 0, "  ")

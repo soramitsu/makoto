@@ -4,6 +4,7 @@
 // Bucket mode projects the three inputs to the checked slot calculation.
 // Walk mode projects the short-circuit tests and checked link read.
 // Reserve mode projects the slot helper at the eight-word call site.
+// Guard mode projects the binary operand checks before the budget read.
 mod prooflex;
 mod cpattern;
 use prooflex::Scan;
@@ -146,8 +147,26 @@ fn getter(s: &[u8], n: &mut Names, a: &mut Spans, j: usize, start: usize) -> Opt
     }
     keep(&mut a,start,p.at)
 }
+// Keep slots 150..175 bound through publication. A later declaration
+// cannot reuse a guard temporary, even in a different short-circuit arm.
+fn guard(s: &[u8], p: &mut Scan, n: &mut Names) -> bool {
+    eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; m_usize D150 = v_k; m_usize D151 = 8ULL;")
+        && eat(&s,&mut p,&mut n,b"m_bool D152 = (m_int)T150==(m_int)T151; m_bool D153 = T152;")
+        && eat(&s,&mut p,&mut n,b"if (!T153) { m_usize D154 = v_k; m_usize D155 = 9ULL;")
+        && eat(&s,&mut p,&mut n,b"m_bool D156 = (m_int)T154==(m_int)T155; T153 = T156; } m_bool D157 = T153;")
+        && eat(&s,&mut p,&mut n,b"if (!T157) { m_usize D158 = v_k; m_usize D159 = 10ULL;")
+        && eat(&s,&mut p,&mut n,b"m_bool D160 = (m_int)T158==(m_int)T159; T157 = T160; } m_bool D161 = T157;")
+        && eat(&s,&mut p,&mut n,b"if (!T161) { m_usize D162 = v_k; m_usize D163 = 11ULL;")
+        && eat(&s,&mut p,&mut n,b"m_bool D164 = (m_int)T162==(m_int)T163; T161 = T164; } m_bool D165 = T161;")
+        && eat(&s,&mut p,&mut n,b"m_bool D166 = T165; if (T166) { m_usize D167 = v_x; m_usize D168 = 0ULL;")
+        && eat(&s,&mut p,&mut n,b"m_bool D169 = (m_int)T167==(m_int)T168; m_bool D170 = T169;")
+        && eat(&s,&mut p,&mut n,b"if (!T170) { m_usize D171 = v_y; m_usize D172 = 0ULL;")
+        && eat(&s,&mut p,&mut n,b"m_bool D173 = (m_int)T171==(m_int)T172; T170 = T173; }")
+        && eat(&s,&mut p,&mut n,b"m_bool D174 = T170; T166 = T174; } if (T166) {")
+        && eat(&s,&mut p,&mut n,b"m_opt_usize D175 = (m_opt_usize){0}; return T175; } else { }")
+}
 fn bucket(s: &[u8], p: &mut Scan, n: &mut Names, r: &mut Row) -> Option<()> {
-    if !eat(&s,&mut p,&mut n,b"Rarena prior_v_a = *v_a; m_usize D1 = v_a->field_budget; m_usize D2 = 0ULL;")
+    if !eat(&s,&mut p,&mut n,b"m_usize D1 = v_a->field_budget; m_usize D2 = 0ULL;")
         || !eat(&s,&mut p,&mut n,b"m_bool D3 = (m_int)T1==(m_int)T2; if (T3) { m_opt_usize D4 = (m_opt_usize){0}; return T4; } else { }")
         || !eat(&s,&mut p,&mut n,b"m_usize D5 = v_a->field_budget; m_usize D6 = 1ULL; v_a->field_budget = sub(T5,T6,UINT64_MAX);")
         || !eat(&s,&mut p,&mut n,b"m_usize D7 =") { return None; }
@@ -293,6 +312,7 @@ fn read(s: &[u8], r: &mut Row) -> Option<()> {
     for j in 0usize..a.count { if a.to[j] > h.body[3] { return None; } }
     for i in 0usize..240 { n.end[i] = 0; }
     let mut p = Scan { at: h.body[3] };
+    if !guard(&s,&mut p,&mut n) { return None; }
     bucket(&s,&mut p,&mut n,&mut r)?;
     search(&s,&mut p,&mut n,&mut r)?;
     if !reserve(&s,&mut p,&mut n) || !classify(&s,&mut p,&mut n) || !bounds(&s,&mut p,&mut n) { return None; }
@@ -363,13 +383,21 @@ fn emit_reserve() uses io {
     print_str("          (Or (And (BiLe need cap) reuse)\n");
     print_str("              (And (BiLt cap need) (ZtSelect need cap limit grow))) R)) R))))\n");
 }
+fn emit_guard() uses io {
+    print_str("(def ZciCheck (-> RwAddr MsWord MsWord MsWord CxCmd CxCmd)\n");
+    print_str("  (fn word RwAddr k MsWord x MsWord y MsWord body CxCmd\n");
+    print_str("    (CxIf (KzLeaf word k) body\n");
+    print_str("      (CxIf (McWordEq x McZero) CxNone\n");
+    print_str("        (CxIf (McWordEq y McZero) CxNone body)))))\n");
+}
 fn main() -> u8 uses io, alloc, env {
     let mut option = [0u8;16];
     let len = os_arg(1,&mut option);
     let project = len == 6 && same(&option[0..6],b"bucket");
     let walk = len == 4 && same(&option[0..4],b"walk");
     let slots = len == 7 && same(&option[0..7],b"reserve");
-    if (!project && !walk && !slots && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
+    let check = len == 5 && same(&option[0..5],b"guard");
+    if (!project && !walk && !slots && !check && len != -2) || os_arg(2,&mut option) != -2 { return 2; }
     let mut s: Vec<u8> = vec_new();
     while true {
         match read_byte() {
@@ -383,7 +411,7 @@ fn main() -> u8 uses io, alloc, env {
     let mut r = Row { pushes: [0usize;8], gate: [0usize;3], inputs: [0usize;3] };
     if read(&s,&mut r) == None { return 1; }
     // Only the operands emitted by the selected projection may vary.
-    if project || walk || slots {
+    if project || walk || slots || check {
         for i in 0usize..5 { if r.pushes[i] != i { return 1; } }
         if r.pushes[5] != 6 || r.pushes[6] != 6 || r.pushes[7] != 5 { return 1; }
     }
@@ -394,9 +422,10 @@ fn main() -> u8 uses io, alloc, env {
         emit_input(b"ZcThird",r.inputs[2]);
     } else {
         for i in 0usize..3 { if r.inputs[i] != i { return 1; } }
-        if slots {
+        if slots || check {
             for i in 0usize..3 { if r.gate[i] != i { return 1; } }
-            emit_reserve();
+            if check { emit_guard(); }
+            else { emit_reserve(); }
         } else if walk { emit_probe(&r); }
         else { emit(&r); }
     }

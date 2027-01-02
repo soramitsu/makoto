@@ -3,6 +3,28 @@
 The Rust paths and test names in this map are historical identifiers.
 
 All 159 unit tests from 51 files under `crates/kamotsu/src/commands/learn/` have Makoto checks. See the [retirement tracker](rust-retirement.md) for the runs and their scope.
+The [earlier test index](learn-earlier-tests.md) covers another 33 command tests from `ba7a73b93`.
+
+## Running the command suite
+
+From the repository root, use the seed and the `bin` directory of a complete
+Makoto installation. Keep `libexec/makoto` beside `bin` so Kamotsu can verify
+and start the helper programs built with it. The [runner](../toolchain/learn/commands-check.sh)
+lists 16 parts. Supply one or more names to select them, or omit the names
+to run the entire suite.
+
+```sh
+seed="$PWD/target/toolchain/makoto-seed"
+bin="$PWD/target/makoto/bin"
+sh toolchain/learn/commands-check.sh --list
+sh toolchain/learn/commands-check.sh "$seed" "$bin" exact
+```
+
+Run as an ordinary user so the checks can exercise read-only directories.
+The `lean` part needs the [pinned Lean installation](learn-equivalence-tests.md#replaying-the-independent-comparison-archives)
+on arm64 macOS. If Lean is missing, the runner lists the skipped checks and
+returns status 3 when the other checks pass. A failed part keeps its failure
+status even if later parts pass.
 
 For the [schedule tests](../toolchain/learn/refine_command/check.sh), `schedules` and `families` check the ordered family names and the generated bodies of accepted proposals against the [recordings](../toolchain/learn/refine_command/schedules.txt). The `verdicts` group requires `MAKOTOC`. It compiles every proposal and checks the ordered full-state decisions independently. Each schedule replay row gives the fixture prefix and the number of accepted proposals out of those checked.
 
@@ -257,7 +279,7 @@ on generated text and a changed writeback.
 - `guards_precede_arm_work_even_when_fused` → [Guard checks](../toolchain/learn/refine_command/check.sh) — Parse all 33 guard variants before composition. Require one short-circuit guard, two reads of `s.full` per body and reset before the key assignment in every empty arm.
 - `arm_guards_preserve_early_effects_and_reject_a_stale_test` → [Schedule replay](../toolchain/learn/refine_command/check.sh) — Prove arm-local tests with an independent limit and reject stale counter guards while retaining valid alternatives. For `guards`, the checker approved 251 of 448 proposals (`schedules`, `guards`, `verdicts`).
 - `composed_search_leaves_room_for_all_the_payload_arms` → [Guard checks](../toolchain/learn/refine_command/check.sh) — The three-field payload gives 18 `payload-arm` variants and fewer than 3,488 proposals in the combined search.
-- `never_lift_effectful_match_input` → [Guard controls](../toolchain/learn/refine_command/check.sh#L65) — Change the match input to `fetch(&mut s)`, verify that the edit took effect and require zero guard joins and splits.
+- `never_lift_effectful_match_input` → [Guard controls](../toolchain/learn/refine_command/check.sh#L87) — Change the match input to `fetch(&mut s)`, verify that the edit took effect and require zero guard joins and splits.
 
 ## `crates/kamotsu/src/commands/learn/synthesis/schedules/paths/bridge.rs`
 

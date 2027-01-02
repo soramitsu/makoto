@@ -36,12 +36,6 @@ refuse() {
 current=$root/toolchain/nativeproof/np_audited.mkt
 grep -Fxq "const AUDITED: [u8;64] = b\"$digest\";" "$current"
 read_pin pinned "$current"
-# The earlier host holds the same digest for as long as it exists.
-earlier=$root/crates/kamotsu/src/native_proof/kernel.rs
-if [[ -e $earlier ]]; then
-    [[ $(grep -c "\"$digest\"" "$earlier") == 1 ]] || exit 1
-    read_pin pinned "$earlier"
-fi
 printf 'const AUDITED: [u8; 64] = b"%s";\n' "$digest" > "$work/makoto"
 printf 'const AUDITED_CORE_DIGEST: &str =\n    "%s";\n' "$digest" > "$work/rust"
 for form in makoto rust; do

@@ -4,8 +4,8 @@ All seven reached **50% gap closure in 608–979 calls**. The mean cost
 to reach the target or the 1,024-call limit fell from 1,024 to 812.7
 evaluations. The median of the seven time ratios fell to 0.8613.
 On the original 1,070 cases this raised fixed-budget success from
-1,063 to 1,070. The demonstration uses the Rust optimizer in Makoto
-Learn. The CLI still accepts up to 256 coordinates.
+1,063 to 1,070. The archived demonstration used Makoto Learn’s Rust
+optimizer. The CLI accepts up to 256 coordinates.
 
 | 640D instance | First target call | Gap closed at 1,024 | Median ms to target or cap | Time saved |
 | ---: | ---: | ---: | ---: | ---: |

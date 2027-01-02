@@ -1,6 +1,7 @@
 # Learn package test coverage
 
 All 194 tests across 29 files have Makoto checks. The Rust paths and test names are historical identifiers.
+The [earlier test index](learn-earlier-tests.md) covers three additional package tests from `ba7a73b93`.
 
 Run the [lookup suite](../toolchain/learn/training/lookup-check.sh) with `LOOKUP_TESTS=all` and the [numeric suite](../toolchain/learn/training/numeric-check.sh) with `NUMERIC_TESTS=all` for the package checks, including native execution. Both take the seed and the complete Kamotsu executable.
 
@@ -87,8 +88,60 @@ The [evaluation](../toolchain/learn/evaluate/check.sh), [package review](../tool
 - `comparisons_report_signed_and_absolute_errors` → [Evaluation options and comparisons](../toolchain/learn/evaluate_command/command_check.sh) — Replay the [recorded rows and diagnostics](../toolchain/learn/evaluate_command/recorded/compare.txt) for signed errors, absolute totals, limits 6 and 7, invalid inputs, incompatible signatures and the maximum `u32` input. Build `q` matched all 56 answers in the two groups.
 - `a_predeclared_target_keeps_its_contract` → [Exact package replay](../toolchain/learn/exact_command/command_check.sh) — `contract` compares the declared spec byte for byte, checks a prediction at `2^3000` and refuses to replace an occupied implicit name.
 - `the_published_example_data_learns_and_compares` → [Standalone command](../toolchain/learn/exact/standalone-check.sh) — Fit the published `examples/learn-bigint/observations.json`, compare the record with `learn.json`, and require exact holdout predictions and positive proof counts with no open obligations.
-- `the_bigint_walkthrough_runs_as_written` → [BigInt walkthrough](../toolchain/learn/exact_command/walkthrough_check.sh) — Run every `sh` block in order. Check every displayed line, both error totals, the two three-evaluation runs and the resumed search with eight saved evaluations.
+- `the_bigint_walkthrough_runs_as_written` → [BigInt walkthrough](../toolchain/learn/exact_command/walkthrough_check.sh) — Run every `sh` block in order. Check every displayed line, both error totals, the two three-evaluation runs and the resumed search with eight saved evaluations. The [run without an error budget](../toolchain/learn/exact_command/no_budget_check.sh) must exit 1 within 120 CPU seconds and 1 GiB, reproduce the full K0603 diagnostic (973558433 on 347 inputs, suggested budget 973870003), and leave no output package.
 - `a_private_function_without_a_contract_can_be_measured` → [Private command replay](../toolchain/learn/exact_command/command_check.sh) and [private precondition](../toolchain/learn/exact_command/answers_check.sh) — Verify three quadratic outputs and the minimum independently. Check the absent error bound, native execution, a private definition with `requires`, the missing public spec and the sealed-target refusal.
+
+The [refusal check](../toolchain/learn/exact_command/no_budget_check.sh)
+runs the [BigInt example](../examples/learn-bigint/README.md) in a fresh
+package with `learn --item cost::calculate --out learned`. The first two
+measurements come from the retirement run. The
+[focused package driver](../toolchain/learn/exact_command/package_build.sh)
+and the installed Kamotsu both used seed-10 and `-O2` on macOS arm64.
+
+| Run | CPU seconds | Memory | Outcome |
+| --- | ---: | ---: | --- |
+| Reference | 34 | 48 MB | K0603, exit 1 |
+| Makoto before the workspace change, build `s` | 771 | 15 GB | Stopped without an answer |
+| Makoto with reusable word buffers, focused driver | 24.73 | 704.6 MiB peak | Identical K0603, exit 1 |
+| Makoto with reusable word buffers, installed Kamotsu `918dda56` | 24.71 | 699.1 MiB peak | Identical K0603, exit 1 |
+
+The interrupted run had already used over 31 times as much CPU time as
+the installed driver. Both completed Makoto runs stayed below
+the 1 GiB limit and used substantially more memory than the reference.
+The installed driver also passed the rest of the walkthrough, including
+evaluation, minimization and resuming a saved search.
+
+In a separate run, the suggested `--max-error 973870003` produced the same
+piecewise formulas and report as the focused driver. The maximum measured
+error on 64 held-out inputs was 971027648. The unreviewed local release
+and its locked rebuild matched byte for byte. Both verified all 43 goals.
+Changing the threshold in `cost.mkt` from `-10891327340` to `-10891327339`
+made verification reject the original Ofuda with O0701. The proof covers
+the emitted formulas. The error against the teacher remains a measurement.
+
+### Verifying the learned package after relocation
+
+The arm64 macOS installation of Kamotsu `918dda56` verified the original
+release from an unpacked archive in a path containing spaces. With an
+empty cache and no Lean installation on the search path, the verifier
+replayed all 43 evidence objects without proof search. A locked local
+rebuild from the same sources reproduced the artifact, Ofuda, evidence
+and lock byte for byte. Both verifications used `--unreviewed`.
+
+The verifier refused an extra newline in the artifact with K0403, an
+extra newline in one evidence file with O0804 and the changed cutoff
+above with O0701. The [installation checks](../toolchain/driver/stages-check.sh)
+also rejected a missing or changed `learn-minimize` helper. The unpacked
+driver matched all 39 cases in the `scalar` and `command` groups of the
+[minimizer replay](../toolchain/learn/minimize_command/check.sh).
+
+For the [archive check](../toolchain/package.sh), the embedded source
+inventory matched build ID `c079b5ae` in the lock. All 1,329 input
+digests matched the checkout, including 431 Learn inputs. The
+[driver build](../toolchain/driver/build.sh) reproduced `learn-minimize`
+from the source archive with the snapshot compiler. Repacking with
+`--stages` reused the other executables and reproduced both archives
+byte for byte.
 
 ## `crates/kamotsu/tests/learn/feature_graphs.rs`
 

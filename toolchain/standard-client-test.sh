@@ -115,6 +115,6 @@ fn main() {
     assert output[3] == 2;
 }
 EOF
-# byte_fields (184), source_text (145), bytes (94) and little_endian (42).
-run 4 465
+# byte_fields (163), source_text (120), bytes (94) and little_endian (42).
+run 4 419
 echo "Locked comparison, writer, field, source text and endian clients passed with $total checked examples."

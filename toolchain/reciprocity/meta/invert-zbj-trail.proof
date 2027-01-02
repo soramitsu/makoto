@@ -1,0 +1,67 @@
+; This history records the operations that can change the type cache.
+; The non-leaf store checks its tag in F, before nested calls produce H.
+; For the shared LOCAL and SEALED branch the premise is the run itself.
+; Neither rule requires the resulting cache to satisfy ZbjCache.
+(def ZbjGrow (-> CxView JzSafe JzSafe Prop)
+  (fn view CxView lo JzSafe P JzSafe
+    (Pi F RwAddr H RwAddr
+      (-> (P F) (lo H)
+          (McEdit (view F) (view H) McNone) (P H)))))
+(def ZbjHeadWrite (-> CxView JzSafe JzSafe Prop)
+  (fn view CxView lo JzSafe P JzSafe
+    (Pi F RwAddr H RwAddr g MsWord v MsWord
+      (-> (P F) (lo H)
+          (McEdit (view F) (view H) (McOne McW g v)) (P H)))))
+(def ZbjOther (-> RwAddr JwIndex JzAddr JzSize CxView JzSafe BiI CxMux JzSafe Prop)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize view CxView lo JzSafe max BiI pick CxMux P JzSafe
+    (Pi F RwAddr H RwAddr g MsWord v MsWord b BiI E RwAddr m BiI w MsWord
+      (-> (P H) (lo F)
+          (lo E)
+          (KzSeen view F g)
+          (McPrefix (view F) (view H))
+          (McLive (view H) v)
+          (Not (McWordEq (XzTag idx addr F g) (word If12)))
+          (ZadSave idx addr len max pick g v H b E m w) (P E)))))
+(def ZbjAtom (-> RwAddr JwIndex JzAddr JzSize CxView JzSafe BiI CxMux JzSafe Prop)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize view CxView lo JzSafe max BiI pick CxMux P JzSafe
+    (Pi F RwAddr g MsWord depth BiI b BiI E RwAddr m BiI w MsWord
+      (-> (P F) (lo E)
+          (KzSeen view F g)
+          (McLive (view F) (XzArg idx addr F g))
+          (BiNat depth)
+          (ZafRun idx addr len max (ZafLeaf word idx addr len max pick) g depth F b E m w) (P E)))))
+(def ZbjTrail (-> RwAddr JwIndex JzAddr JzSize CxView JzSafe BiI CxMux RwAddr JzSafe)
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize view CxView lo JzSafe max BiI pick CxMux origin RwAddr U RwAddr
+    (Pi P JzSafe
+      (-> (P origin)
+          (ZbjGrow view lo P)
+          (ZbjHeadWrite view lo P)
+          (ZbjOther word idx addr len view lo max pick P)
+          (ZbjAtom word idx addr len view lo max pick P)
+          (P U)))))
+(thm ZbjReady
+  (Pi word RwAddr idx JwIndex addr JzAddr len JzSize view CxView lo JzSafe max BiI pick CxMux origin RwAddr
+    (-> (lo origin) (Pi U RwAddr (-> (ZbjTrail word idx addr len view lo max pick origin U) (lo U)))))
+  (fn word RwAddr idx JwIndex addr JzAddr len JzSize view CxView lo JzSafe max BiI pick CxMux origin RwAddr
+      initial (lo origin) U RwAddr trail (ZbjTrail word idx addr len view lo max pick origin U)
+      (trail lo initial
+        (fn F RwAddr H RwAddr
+            past (lo F) ready (lo H)
+            edit (McEdit (view F) (view H) McNone) ready)
+        (fn F RwAddr H RwAddr g MsWord v MsWord
+            past (lo F) ready (lo H)
+            edit (McEdit (view F) (view H) (McOne McW g v)) ready)
+        (fn F RwAddr H RwAddr g MsWord v MsWord b BiI E RwAddr m BiI w MsWord
+            past (lo H) start (lo F)
+            ready (lo E)
+            seen (KzSeen view F g)
+            prefix (McPrefix (view F) (view H))
+            live (McLive (view H) v)
+            diff (Not (McWordEq (XzTag idx addr F g) (word If12)))
+            save (ZadSave idx addr len max pick g v H b E m w) ready)
+        (fn F RwAddr g MsWord depth BiI b BiI E RwAddr m BiI w MsWord
+            past (lo F) ready (lo E)
+            seen (KzSeen view F g)
+            live (McLive (view F) (XzArg idx addr F g))
+            nat (BiNat depth)
+            run (ZafRun idx addr len max (ZafLeaf word idx addr len max pick) g depth F b E m w) ready))))

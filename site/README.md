@@ -1,7 +1,8 @@
 # Websites
 
-Static sites for the three domains. There is no build step: each domain directory is the
-document root as it is deployed.
+The three sites are static. Each domain directory is its document root.
+The five historical [source downloads](#historical-source-downloads) also
+have URL rewrites for existing clients.
 
 | Directory | Serves | Contents |
 | --- | --- | --- |
@@ -100,11 +101,10 @@ Kamotsu accepts registry version ranges and can check generated files with
 Keep each published generation at its original URL so existing releases can use
 their matching compiler.
 
-Each platform has a source archive under `source/<target>/` in the distribution
-directory. All four contain the same 298 compiler inputs, plus the license and
-packaging script. Each inventory records the Rust 1.94.1 build host. The install
-page links each archive and its SHA-256 checksum.
-[Source downloads](makoto-lang.org/install/index.html#source)
+The [install page](makoto-lang.org/install/index.html#source) links each
+platform's source archive and its SHA-256 checksum. All four archives contain
+the same 298 compiler inputs, plus the license and packaging script. Each
+inventory records the Rust 1.94.1 build host.
 
 The packaging workflow rebuilt both archives byte for byte from the source
 archive on each platform. It also installed Kamotsu, resolved the catalog range
@@ -129,6 +129,34 @@ python3 site/tests/test_install.py --dist built --check-registry
 
 The platform archive also contains the programs that `kamotsu` starts, in
 `libexec/makoto`. Keep `bin` and `libexec` together when you move it.
+
+### Historical source downloads
+
+The source archives for generations 2 and 4 are preserved at
+[the distribution commit](https://github.com/soramitsu/makoto/tree/c617c00112ce23ebf4fbcd80f22a0d41df3c4cc7e1aaa3511807e22c7fca1e34/site/makoto-lang.org/dist).
+The install page links directly to the pinned files. The original download
+URLs still have callers, so [vercel.json](makoto-lang.org/vercel.json) maps
+each one to those same bytes. On other hosts, configure the same five
+[external rewrites](https://vercel.com/docs/routing/rewrites). Keep the
+checksum files and platform binaries at their original paths.
+
+From the repository root, check the archived bytes against the published
+checksums without unpacking them. Run this with Bash, curl, jq and shasum.
+
+```bash
+(
+  set -euo pipefail
+  cd site/makoto-lang.org
+  jq -e '.rewrites | length == 5' vercel.json >/dev/null
+  jq -r '.rewrites[] | [.source, .destination] | @tsv' vercel.json |
+    while IFS=$'\t' read -r url archive; do
+      expected=$(cut -d ' ' -f 1 < ".$url.sha256")
+      actual=$(curl --proto '=https' -fsS "$archive" | shasum -a 256 | cut -d ' ' -f 1)
+      test "$actual" = "$expected"
+      printf '%s verified\n' "$url"
+    done
+)
+```
 
 ### Native Windows packages
 

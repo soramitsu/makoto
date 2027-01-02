@@ -254,7 +254,7 @@ Declare a library in the consuming package's `Kamotsu.toml`. The path is relativ
 norito = { path = "../../libraries/norito" }
 ```
 
-Kamotsu resolves transitive local packages and makes their declared modules available to the checked compiler and interpreter. The Norito library uses SHA-256 for schema identities and UTF-8 validation for strings. The Iroha hash library uses BLAKE2b for the ledger's 32-byte marked digest. A library package can run its own tests with `target/debug/kamotsu --package libraries/norito test --native` from the Makoto repository root. The current native target is arm64 macOS. A release certificate must cover the linked program and its obligations. The Iroha follower currently uses checked builds.
+Kamotsu resolves transitive local packages and makes their declared modules available to the checked compiler and interpreter. The Norito library uses SHA-256 for schema identities and UTF-8 validation for strings. The Iroha hash library uses BLAKE2b for the ledger's 32-byte marked digest. A library package can run its own tests with `target/makoto/bin/kamotsu --package libraries/norito test --native` from the Makoto repository root. The current native target is arm64 macOS. A release certificate must cover the linked program and its obligations. The Iroha follower currently uses checked builds.
 
 | Package | Implemented surface |
 | --- | --- |
@@ -367,8 +367,8 @@ From this checkout with Kamotsu built, run formatting and interpreter tests on e
 ```sh
 for manifest in libraries/*/Kamotsu.toml; do
     package=${manifest%/*}
-    target/debug/kamotsu --package "$package" fmt --check || exit 1
-    target/debug/kamotsu --package "$package" test || exit 1
+    target/makoto/bin/kamotsu --package "$package" fmt --check || exit 1
+    target/makoto/bin/kamotsu --package "$package" test || exit 1
 done
 ```
 

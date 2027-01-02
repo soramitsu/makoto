@@ -833,11 +833,203 @@ extends this path through `sort_of` and the body parse. It proves
 and zero at offset four for the type, body and eleven saved rules
 in the body's exit heap, even with an advanced fresh counter.
 
-Derive the projected batch, reader, synthesis and sort calls from
-execution. Establish the heap laws, including the representation
-of the maximum free serial. Extend the proof to global lookup and
-sealing, prove that previous cache entries remain valid, and connect
-the two field reads to body checking and name installation.
+[ZbfFirst](../toolchain/reciprocity/meta/invert-zbf-first.goal)
+follows body synthesis, positive comparison and
+[sealing of the first theorem](../toolchain/reciprocity/metatheory.md#sealing-the-first-theorem).
+It identifies the sealed tag, incremented serial, declared type and
+zero free field in the final heap. The comparison covers identical
+handles or identical head results.
+
+[ZbgFirst](../toolchain/reciprocity/meta/invert-zbg-first.goal)
+connects the first sealed row to
+[registration and lookup](../toolchain/reciprocity/metatheory.md#reading-back-a-sealed-theorem).
+For one global, a finite sequence of projected queries preserves the
+active name and handle. The saved index stays in bounds across each
+requested type parse. The stored type refers to the sealing heap.
+
+[ZbhFirst](../toolchain/reciprocity/meta/invert-zbh-first.goal)
+follows [the next requested type](../toolchain/reciprocity/metatheory.md#parsing-a-request-with-one-global)
+from that heap and budget. The parser can return the existing global
+under binders. Both the global and the parsed type remain visible,
+with no free locals and zero at offset four in the returned heap.
+
+[ZbiFirst](../toolchain/reciprocity/meta/invert-zbi-first.goal)
+follows [the query through comparison](../toolchain/reciprocity/metatheory.md#checking-the-next-request).
+Given a successful sealed-tag test, the payload after the sort probe
+still points to the original declared type. The two free fields read
+there are zero. Value synthesis returns that type on a miss and the
+cached word on a hit. This proof uses the dedicated depth-zero
+SEALED path for the selected value. The restricted dispatcher used
+on the requested type still omits general SEALED misses.
+
+[ZbjFirst](../toolchain/reciprocity/meta/invert-zbj-first.goal)
+proves that [a cache hit also returns the declared type](../toolchain/reciprocity/metatheory.md#the-sealed-type-cache)
+given a guarded history through the sort probe and a law for tag
+representation. The actual comparison uses this type and preserves
+the cache invariant.
+
+[ZbkFirst](../toolchain/reciprocity/meta/invert-zbk-first.goal)
+[derives the history and tag](../toolchain/reciprocity/metatheory.md#deriving-the-write-history)
+from the projected operations. Its recursive proof covers seven
+miss cases and cache hits. For the selected global, the first two
+dispatch tests suffice to reach the shared LOCAL or SEALED branch
+on a miss.
+
+[ZblFirst](../toolchain/reciprocity/meta/invert-zbl-first.goal)
+allows [recursive references to the sealed global](../toolchain/reciprocity/metatheory.md#recursive-references-in-a-query)
+inside the requested type. Both synthesis calls in the query use
+the same dispatcher. [ZblNested](../toolchain/reciprocity/meta/invert-zbl-answer.goal)
+proves that a successful call at any natural depth on a visible
+sealed row returns the payload under the cache invariant.
+
+[ZbmFirst](../toolchain/reciprocity/meta/invert-zbm-first.goal)
+adds [NAT, LIT, SUCC and REC](../toolchain/reciprocity/metatheory.md#natural-number-synthesis)
+to the recursive query. The [source reader](../toolchain/reciprocity/recursor.mkt)
+projects both the recursor syntax and its 20 ordered node calls.
+[ZbnPhysical](../toolchain/reciprocity/meta/invert-zbn-physical.goal)
+constructs a decoder for the reachable heap views. For a projected
+REC cache miss, it proves the returned type decodes to the expected
+recursor type and proves membership and semantic typing at that
+type. The heap representation and constructor equations are
+[explicit premises](../toolchain/reciprocity/metatheory.md#decoding-the-recursor-type).
+[ZboPhysical](../toolchain/reciprocity/meta/invert-zbo-physical.goal)
+proves the [immediate reread and surviving cache hits](../toolchain/reciprocity/metatheory.md#rereading-a-recursor-type)
+after any finite projected edit history that excludes a new type
+write at that root.
+[ZbpChecked](../toolchain/reciprocity/meta/invert-zbp-checked.goal)
+derives the [last write and its history](../toolchain/reciprocity/metatheory.md#tracking-recursor-writes-through-registration)
+through the eleven projected registrations, parsing and first
+synthesis. It proves REC membership and semantic typing for either
+outcome of the cache probe.
+[ZbqChecked](../toolchain/reciprocity/meta/invert-zbq-checked.goal)
+proves [typing for the two named recursors](../toolchain/reciprocity/metatheory.md#typing-the-named-recursors)
+in the initial small and joint signatures, and in their checked
+extensions, given the row fields and common decoder laws.
+[ZbrChecked](../toolchain/reciprocity/meta/invert-zbr-checked.goal)
+derives the row from the skip, token bytes, boundary and successful
+parse. [ZbsChecked](../toolchain/reciprocity/meta/invert-zbs-checked.goal)
+covers the [first definition with such a body](../toolchain/reciprocity/metatheory.md#a-first-definition-with-a-recursor-body).
+It derives the installed name entry and proves typing and membership
+in the final heap at the inferred type. Identical handles give the
+same judgments at the declared type.
+[ZbtBody](../toolchain/reciprocity/meta/invert-zbt-body.goal)
+proves [typing and membership at the declared type](../toolchain/reciprocity/metatheory.md#comparing-the-declared-and-inferred-types)
+in the initial small signature for identical input handles or
+matching head results. It requires a head cache history, marked
+calls, closed operands and agreement with the syntax decoder.
+[ZbuBody](../toolchain/reciprocity/meta/invert-zbu-body.goal)
+derives the history and [ZbvBody](../toolchain/reciprocity/meta/invert-zbv-body.goal)
+constructs the least set of calls required by the projected rules.
+[ZbwBody](../toolchain/reciprocity/meta/invert-zbw-body.goal)
+recovers the [let, application and lambda shapes](../toolchain/reciprocity/metatheory.md#deriving-the-shape-of-a-head-reduction)
+from the layout.
+[ZbxBody](../toolchain/reciprocity/meta/invert-zbx-body.goal)
+derives the [opening traversal](../toolchain/reciprocity/metatheory.md#deriving-substitution-and-the-let-bounds)
+and [ZbyBody](../toolchain/reciprocity/meta/invert-zby-body.goal)
+derives the let bounds. A shared binder interpretation is required.
+[ZbzBody](../toolchain/reciprocity/meta/invert-zbz-body.goal)
+uses the guard on the heap returned by the actual function call.
+[The product derivations](../toolchain/reciprocity/meta/invert-zca-type.goal)
+type the induction and recursion products at `Prop` and `Type1`.
+[ZcbBody](../toolchain/reciprocity/meta/invert-zcb-body.goal)
+reuses the inferred type in the [argument proof](../toolchain/reciprocity/metatheory.md#typing-the-argument-of-a-beta-call).
+[ZccBody](../toolchain/reciprocity/meta/invert-zcc-body.goal)
+derives that match from the [observed handles and rows](../toolchain/reciprocity/metatheory.md#recovering-the-argument-match-from-heap-reads).
+[ZcdBody](../toolchain/reciprocity/meta/invert-zcd-body.goal)
+derives [closure of both operands](../toolchain/reciprocity/metatheory.md#excluding-free-locals-from-both-operands)
+from the parse, recursor construction and memo history under the
+local tag and serial law.
+[ZceBody](../toolchain/reciprocity/meta/invert-zce-body.goal)
+recovers [the body token](../toolchain/reciprocity/metatheory.md#identifying-the-recursor-in-the-body)
+from the tag of the parsed value. The first definition cannot
+resolve a global reference. A tag of 7 therefore gives the
+`ind` or `rec` slice and its payload and universe.
+[ZcfBody](../toolchain/reciprocity/meta/invert-zcf-body.goal)
+[constructs the syntax trees](../toolchain/reciprocity/metatheory.md#constructing-the-syntax-trees)
+and derives stability, the local tag and serial law and recursor
+key agreement.
+[ZcgBody](../toolchain/reciprocity/meta/invert-zcg-body.goal)
+derives the [row equations](../toolchain/reciprocity/metatheory.md#proving-the-row-equations-at-the-chosen-depth)
+at the chosen depth from the arena history and the row count bound.
+[ZchBody](../toolchain/reciprocity/meta/invert-zch-body.goal)
+derives the layout from those equations, the loose bound and the
+visibility of binary children. [ZciBody](../toolchain/reciprocity/meta/invert-zci-body.goal)
+[derives child visibility](../toolchain/reciprocity/metatheory.md#excluding-sentinel-children)
+using the new operand check before the budget read. The physical
+and logical constructor relations both carry the check.
+[ZcjAppend](../toolchain/reciprocity/meta/invert-zcj-append.goal)
+[proves the two metadata fields after insertion](../toolchain/reciprocity/metatheory.md#metadata-of-an-inserted-row)
+from the child rows. [ZckBody](../toolchain/reciprocity/meta/invert-zck-body.goal)
+[derives the bounds on reachable heaps](../toolchain/reciprocity/metatheory.md#preserving-the-bounds-of-all-syntax-rows)
+from initialization, cache writes, counter updates and the guarded
+constructor. It identifies the inserted tree at the returned handle
+and proves the previous rows retain their metadata across relocation.
+[The finite index proof](../toolchain/reciprocity/metatheory.md#finite-bound-indices)
+limits the successor law to representable indices.
+[ZcmBody](../toolchain/reciprocity/meta/invert-zcm-body.goal)
+derives agreement with the decoder from the row history, finite
+range and constructor equations for this declaration.
+[ZcnBody](../toolchain/reciprocity/meta/invert-zcn-body.goal)
+supplies the compact key projections. [ZcnHit and ZcnNew](../toolchain/reciprocity/meta/invert-zcn-compare.goal)
+derive the archive comparison schema from the EQUIV word equation.
+[ZcoSound](../toolchain/reciprocity/meta/invert-zco-sound.goal) derives
+declarative and semantic equality from a live archive comparison row
+with status one under the stated reachability and representation laws.
+[ZcpReach](../toolchain/reciprocity/meta/invert-zcp-history.goal)
+derives cache reachability and the range of comparison statuses from
+initialization, allocation, status writes and other framed updates.
+[ZcpSound](../toolchain/reciprocity/meta/invert-zcp-sound.goal)
+uses the source return guards and this history to prove equality.
+[ZcqRaw](../toolchain/reciprocity/meta/invert-zcq-raw.goal) proves the
+effect of a single flat assignment at offset six. [ZcqSound](../toolchain/reciprocity/meta/invert-zcq-sound.goal)
+uses a history with these assignments and a final flat read.
+[ZcrTrace](../toolchain/reciprocity/meta/invert-zcr-trace.goal) and
+[ZcrSound](../toolchain/reciprocity/meta/invert-zcr-sound.goal)
+derive the flat vector observations and assignments from functional
+heap updates, field equations and address laws.
+[ZcsNew](../toolchain/reciprocity/meta/invert-zcs-new.goal)
+derives equality before a successful write using a comparison tree.
+[ZctSpanOk](../toolchain/reciprocity/meta/invert-zct-span.goal) proves
+that nested calls preserve an outer pending row. A child starts with
+a vacant row, which rules out aliasing. [ZctSound](../toolchain/reciprocity/meta/invert-zct-sound.goal)
+covers identical handles, cache hits and fresh successes. It derives
+declarative and semantic equality at entry under the [stated conditions](../toolchain/reciprocity/metatheory.md#nested-calls-to-archive-equality).
+[ZcuArchive](../toolchain/reciprocity/meta/invert-zcu-accept.goal)
+uses the inferred type and declared type in that order.
+[ZcuBody](../toolchain/reciprocity/meta/invert-zcu-body.goal) gives
+typing and membership at entry. [ZcuStandalone](../toolchain/reciprocity/meta/invert-zcu-standalone.goal)
+and [ZcuJoint](../toolchain/reciprocity/meta/invert-zcu-joint.goal)
+use the new body check at every applicable row of a projected archive
+walk, including the translated suffix in the joint case. They still
+require an open synthesis derivation, the operations from initialization
+through each check, the graph and reader correspondence, and validity
+of the primitive and family rows.
+
+Derive the prior history, projected call, nested effects and comparison
+tree together from the actual evaluator. Prove the typing of known
+types, comparisons under binders, function eta with convertible domains
+and record eta for a term that has yet to expose its constructor.
+Connect the functional store to generated code. Establish the field
+equations, syntax separation and status code equations.
+Prove the selector and decoder equations on the concrete word range,
+the format-specific dependency edges and the archive tag encoding.
+Justify the guard translation. Derive the
+command trace and the split on its result tag from execution.
+Derive the observations from execution for each selected application.
+In the wrapped examples show equality of the inferred and argument
+handles and the three fields of the lambda domain. Extend the
+argument proof to other well-typed applications.
+
+Derive the projected batch, declaration, query, synthesis, sort,
+dispatch, comparison and fresh calls from execution. Establish the
+heap laws, including the sealed key layout, tag separation and the
+maximum free serial. Derive the common decoder laws and establish
+the token and command traces from execution. Supply the shared binder
+equations, closed operands and interpretation of the call set.
+Extend typing to other branches and prove the remaining conversion cases.
+Extend to recursive synthesis with multiple globals and the loop
+exit. Prove that previous cache entries remain valid and the checked
+body has the declared type.
 
 Construct [ZavFields](../toolchain/reciprocity/meta/invert-zav-step.proof)
 and [ZaxData](../toolchain/reciprocity/meta/invert-zax-head.proof)
@@ -952,7 +1144,7 @@ PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh
 PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh native
 ```
 
-Normal and sanitizer replay each checked 4,523 theorems with 3,333
+Normal and sanitizer replay each checked 5,295 theorems with 4,105
 required conclusions. The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
 lists the staged runs.
 The first six covered 474 controls through `NvStable`. The next six added
@@ -1115,8 +1307,70 @@ to conclusions and 56 definition changes. Vector registration added
 51 proof edits, 25 changes to conclusions and 20 definition changes.
 Reader calls added 86 proof edits, 36 changes to conclusions and 25
 definition changes. The free-local result added 134 proof edits,
-65 changed conclusions and 24 definition changes. Counting each
-case once gives a staged total of 8,606.
+65 changed conclusions and 24 definition changes. Sealing added
+91 proof edits, 47 changed conclusions and 19 definition changes.
+[Name lookup](../toolchain/reciprocity/metatheory.md#checking-name-lookup)
+added 148 proof changes, 76 changed conclusions and 28 definition
+changes. [Global reuse](../toolchain/reciprocity/metatheory.md#checking-global-reuse)
+added 118 proof changes, 53 changed conclusions and 20 definition
+changes. [The query proof](../toolchain/reciprocity/metatheory.md#checking-the-query-proof)
+added 99 proof changes and 53 changed conclusions. [The sealed cache proof](../toolchain/reciprocity/metatheory.md#checking-the-sealed-cache)
+added 170 proof changes, 77 changed conclusions and 20 definition
+changes. [The write history proof](../toolchain/reciprocity/metatheory.md#checking-the-write-history)
+added 223 proof changes, 92 changed conclusions and 15 definition
+changes. [The recursive query proof](../toolchain/reciprocity/metatheory.md#checking-recursive-references)
+added 124 proof changes, 50 changed conclusions and three definition
+changes. [The natural number and decoder proofs](../toolchain/reciprocity/metatheory.md#checking-the-recursor-proofs)
+added 335 proof changes, 132 changed conclusions and 74 definition
+changes. The recursor reader and four retranslations of changed
+source added 15 refusals. The recursor cache hit stage added
+87 changed proofs, 44 changed conclusions and 14 definition changes.
+The last write and registration stage added 264 changed proofs,
+112 changed conclusions and 24 definition changes. The two named
+recursors added 122 proof changes and 80 conclusion changes.
+The token proof added 200 proof changes, 82 conclusion changes
+and five definition changes. The first definition with a recursor
+body added 113 proof changes and 57 conclusion changes.
+Comparison at the declared type added 114 changed proofs and 54
+changed conclusions. The head history, recursive calls and row
+shapes added 104, 97 and 83 proof changes, 49, 41 and 42
+conclusion changes and 19, 32 and 22 definition changes respectively.
+Opening and the let bounds added 93 and 95 changed proofs, 45
+and 46 changed conclusions and 22 and 16 definition changes.
+The guarded application, recursor products and inferred tree match
+added 149, 205 and 37 changed proofs, 66, 106 and 21 changed
+conclusions and 18, 17 and eight definition changes respectively.
+The argument and domain reads added 193 changed proofs, 80
+changed conclusions and 25 definition changes.
+The operand closure proofs added 104 changed proofs, 36 changed
+conclusions and five definition changes.
+Body token recovery added 197 changed proofs, 88 changed
+conclusions and 13 changed definitions. Constructing the syntax
+trees added 133, 50 and 26 respectively. The row equations added
+153, 56 and ten. Deriving the tree shapes added 109, 35 and ten.
+Excluding the sentinel added 153, 56 and 16. The metadata proof added
+134, 47 and five. The induction over reachable heaps added 265, 92
+and five. Finite indices added 63, 25 and seven. The quotation proof
+added 171 changed proofs and 69 changed claims. Specializing the keys
+added 56, 37 and twelve. Reading comparison hits added 80, 41 and
+six. The comparison history added 238, 123 and 46. Its physical
+reads and writes added 152, 85 and 28. The backing heap added 71,
+44 and 27. The comparison tree added 202, 141 and 89. The ordered
+calls added 317, 163 and 79. The body checks and joint replay added
+209, 91 and 51. Each group ran on its dependency slice. The separate
+checker also rejected all 430 definition changes on the
+corresponding full books. Eleven edits to
+the comparison source failed extraction. Ten other edits changed the
+projection and failed their contracts, including on the separate
+full-book replay. In the new `compare` and `call` modes, 16 and 17
+source changes respectively failed extraction. Another 19 and nine
+changed the emitted relations and failed the source contracts, also
+on the full books. The archive reader rejected a change
+of EQUIV from 16 to 15. The constructor readers
+rejected five new source edits and 27 generated C changes. Both
+ordinary and sanitizer kernel tests covered 12 zero-operand cases
+and accepted zero payloads in leaves.
+Counting each case once gives a staged total of 18,427.
 The independent checker exhausted its budget on the 2,844-theorem
 input. Enlarging its term table reduced collision scans while
 preserving the fuel, depth and node limits. Both rebuilt checkers
@@ -1394,7 +1648,15 @@ book used 124,937,168 work units. Ordinary, separate and sanitizer
 builds accepted it, ran 45 logic and framing tests and rejected all
 223 new controls. The pinned-seed checker agreed. The separate build
 rejected the 24 definition edits, a wrong field offset and exchanged
-body budgets on the full book. Reproduce the positive input with
+body budgets on the full book.
+
+The [sealing stage](../toolchain/reciprocity/metatheory.md#checking-the-sealed-row)
+added 11 theorems and 11 required conclusions. The 9,674,276-byte
+book used 125,584,882 work units. The same builds passed replay.
+Each regular build rejected the 157 new controls and repeated the
+45 logic and framing tests. The separate build rejected the 19
+definition changes, a stale serial and a body pointer substituted for
+the declared type on the full book. Reproduce the positive input with
 `PATH=/usr/bin:/bin sh examples/learn-reciprocity/check.sh metatheory-book proof.hol`
 with a fresh output path.
 The [verification record](../toolchain/reciprocity/metatheory.md#verification-record)
@@ -1404,9 +1666,23 @@ Both dependent builds verified
 For the head and sort stages, rebuilding the
 dependent kernel from the hash-checked snapshot reproduced the
 earlier generated C in both builds.
-The separate dependent tests rejected 68 invalid certificates and
-fifteen invalid plain streams. Both builds repeated the plain tests,
-including eight changed product levels and a changed lambda body.
+The separate dependent tests originally rejected 68 invalid
+certificates and fifteen invalid plain streams. The recursive query
+regressions added four of each. Repeating both recursors with a
+changed motive, hypothesis or step added five of each. The first
+definition tests added six of each by changing recursor bodies,
+token boundaries or indices. Changing the result of a `let` in
+each annotation added two of each. Exposing a lambda with a let and
+changing its result added two of each. Changing only its domain to
+`Type` added two more of each. The [two product judgments](../toolchain/reciprocity/meta/invert-zca-type.goal)
+predict the reported inferred sorts, `Sort0` and `Sort2`. The tests
+check the first-line application error and identical diagnostics in
+plain and certificate modes. The parser tests add ten valid
+spellings with comments and different delimiters in each mode.
+Changing one letter at each position adds thirty invalid inputs
+per mode. Both builds rejected 119 invalid certificates and
+66 invalid plain streams, including eight changed product
+levels and a changed lambda body.
 [ZamIdentity](../toolchain/reciprocity/meta/invert-zam-identity.goal)
 proves the head reduction of the application in `ReducedBody` at
 every finite level. Proving synthesis of the entire input still
@@ -40694,11 +40970,12 @@ passed. Editing the absent-key test in `kvstore` required four searches,
 fresh release with the cache disabled.
 
 The x86-64 package passed installation, proof and integrity tests in
-Windows PowerShell and PowerShell 7. Reproduce in a fresh checkout with
-the unmodified compiler paths.
+Windows PowerShell and PowerShell 7. A Python script packed it then.
+[`toolchain/package.sh`](../toolchain/package.sh) packs it now and has not
+run on a Windows machine yet. Use a fresh checkout and Git's `sh`.
 
-```powershell
-python -B scripts/package-toolchain.py x86_64-pc-windows-msvc --include-source --output target/windows-dist
+```sh
+WINDOWS_CC='C:/Program Files/LLVM/bin/clang.exe' sh toolchain/package.sh --source --output target/windows-dist
 python -B site/tests/test_install_windows.py --dist target/windows-dist --target x86_64-pc-windows-msvc
 ```
 

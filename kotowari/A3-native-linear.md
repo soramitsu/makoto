@@ -1027,7 +1027,7 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   original `list_slice` terms. No premise is replaced in this step. Require
   at least one changed observation and then rerun the usual version 4 preparation.
   The [list theorem and counterexamples](../formal/lean/audit/NativeProof/ContiguousSplice.lean)
-  give the equations under these guards. Rust matching remains trusted. Evidence
+  give the equations under these guards. The matching remains trusted. Evidence
   carries no alias, endpoint, source term or supplied equality.
 - **Reads after a conditional splice.** A prepared rules-2 certificate
   `makoto-linear/4-joined-reads/1` in a `makoto-linear/4` package
@@ -1043,7 +1043,7 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   The matcher allows at most 192 unconditional conjuncts, 288 facts
   per arm, 768 splice/read pairs and 96 distinct new equalities.
   [The frame proof](../formal/lean/audit/S1/BlendCells.lean) allows
-  arbitrary reply elements. The Rust recognition of these premises
+  arbitrary reply elements. The recognition of these premises
   remains trusted. Evidence supplies only the ordinary replay payload.
 - **Reads through nested branches.** The rules-2 profile
   `makoto-linear/4-branch-reads/1` requires `prepared = true` in a
@@ -1149,7 +1149,7 @@ The following trusted rules apply only to their stated term shapes. Preparation 
   establishes sufficiency and gives a counterexample for removing each
   test. Capacity alone cannot establish the upper bound. A
   [source check](../formal/lean/audit/NativeProof/runner/src/sources.mkt) compares
-  the matcher and lifts its arithmetic condition into Lean. The Rust
+  the matcher and lifts its arithmetic condition into Lean. The
   implementation, ordinary goal construction and arithmetic translation
   remain trusted.
 - **Nonempty slices of record fields.** `makoto-linear/4-field-slice/1`

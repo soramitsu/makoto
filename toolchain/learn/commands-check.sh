@@ -134,6 +134,7 @@ part_models() {
     run command-check.sh "$seed" "$kamotsu"
 }
 part_exact() {
+    uses perl /usr/bin/time ps
     run exact/check.sh "$seed"
     run exact/command-check.sh "$seed" "$kamotsu"
     run exact/examples-check.sh "$seed" "$kamotsu"
@@ -146,7 +147,7 @@ part_exact() {
     run exact_command/walkthrough_check.sh "$seed" "$kamotsu"
 }
 part_numeric() {
-    uses tar gzip
+    uses clang tar gzip
     need numeric
     export PROGRAM="$keep/numeric/program" TESTS="$keep/numeric/tests"
     run numeric_command/check.sh "$seed"

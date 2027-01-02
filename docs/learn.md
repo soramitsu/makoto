@@ -290,6 +290,15 @@ after interpolation. For approximate fits it uses minimax on up to twelve
 independent columns and least squares on larger systems. It also tries
 shorter coefficients and division truncated toward zero.
 
+The fitter stores signed integers in a [workspace of 64-bit words](../toolchain/learn/exact/linear.mkt).
+It sizes the simplex registers from the input magnitudes and the number
+of independent columns. Each pivot reuses those registers. Wider inputs,
+larger tables and additional fits can still increase memory use.
+The [BigInt refusal check](../toolchain/learn/exact_command/no_budget_check.sh)
+runs the noisy example without `--max-error` and checks the suggested
+budget, exit status and absence of an output package under a 1 GiB
+memory limit and a 120-second CPU limit.
+
 The Makoto [search](../toolchain/learn/exact/search.mkt) compares errors
 after clamping each prediction to the result type. It tries polynomials
 and piecewise models automatically. A table must be requested explicitly.
@@ -556,10 +565,10 @@ One rectified linear unit (ReLU) and a linear term are enough to capture this
 turn. You can force an affine model by passing `--architecture affine` and
 a fresh output path. No single affine model can meet the zero-error budget.
 
-Build Kamotsu and Makotoc together in a fresh directory. Each benchmark
-below needs a Kamotsu build that supports the Learn modes it uses. The
-[retirement tracker](rust-retirement.md) lists the modes connected to
-the package driver.
+Build Kamotsu, Makotoc and their helper programs together in a fresh
+directory. The [Makoto package driver](../toolchain/driver/dr_main.mkt)
+dispatches the Learn commands used by the benchmarks below. To check
+individual modes, see the [Learn test runner](../toolchain/learn/commands-check.sh).
 
 ```sh
 sh toolchain/driver/build.sh target/toolchain/makoto-seed target/makoto

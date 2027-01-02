@@ -66,8 +66,12 @@ The outputs have about 400 bits, so an error of 30 bits is small. The proof
 says what the generated code computes. The distance to the original is only
 measured, and an untested input could be further off.
 
-Without `--max-error` the model has to match every observation. That fails
-here and the message names the smallest budget that would work.
+Without `--max-error` the model has to match every observation. Here the
+command exits with status 1 and leaves the destination untouched. The
+K0603 message reports a maximum error of 973558433 on 347 inputs and
+suggests `--max-error 973870003`. Rerunning with that budget fits a
+piecewise model with two formulas. The suggested budget covers the
+earlier rounds of the search as well as the final observations.
 
 `learned/` is a complete package. `learned/learn.json` records the model, the
 measurements and the digests of both sources.

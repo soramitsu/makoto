@@ -1,0 +1,81 @@
+; Each surviving type pointer carries a fact about the write it came
+; from. A fact can move past any edit that does not write its root.
+(type ZbpLog (-> MsWord MsWord MsState Prop))
+(def ZbpIndex (-> ZbpLog McInv)
+  (fn R ZbpLog S MsState
+    (Pi g MsWord v MsWord (-> (McPointer McTypeAt S g v) (R g v S)))))
+(def ZbpMoves (-> ZbpLog Prop)
+  (fn R ZbpLog
+    (Pi g MsWord v MsWord S MsState T MsState put McRel
+      (-> (R g v S) (McEdit S T put) (Pi a MsWord (Not (put McI g a))) (R g v T)))))
+
+(thm ZbpEmpty
+  (Pi R ZbpLog S MsState
+    (-> (Pi g MsWord (-> (McLive S g) (Not (McSyntax (McRow S g)))))
+        (ZbpIndex R S)))
+  (fn R ZbpLog S MsState
+      empty (Pi g MsWord (-> (McLive S g) (Not (McSyntax (McRow S g)))))
+      g MsWord v MsWord hit (McPointer McTypeAt S g v)
+    (hit (R g v S)
+      (fn live (McLive S g) syntax (McSyntax (McRow S g))
+          read (McWordEq (McTypeAt S g) v) nz (Not (McWordEq v McZero))
+        (empty g live syntax (R g v S))))))
+
+; Recover the old pointer before moving its fact across this edit.
+(thm ZbpOther
+  (Pi R ZbpLog S MsState T MsState put McRel g MsWord v MsWord
+    (-> (ZbpMoves R) (McEdit S T put) (ZbpIndex R S)
+        (Pi a MsWord (Not (put McI g a))) (McPointer McTypeAt T g v)
+        (R g v T)))
+  (fn R ZbpLog S MsState T MsState put McRel g MsWord v MsWord
+      moves (ZbpMoves R) edit (McEdit S T put) prior (ZbpIndex R S)
+      other (Pi a MsWord (Not (put McI g a))) hit (McPointer McTypeAt T g v)
+    (let trail (ZboStep g S S T put (ZboStart g S) edit other)
+    (let before (ZboPast g S T v trail hit)
+      (moves g v S T put (prior g v before) edit other)))))
+
+(thm ZbpBlank
+  (Pi R ZbpLog S MsState T MsState
+    (-> (ZbpMoves R) (McEdit S T McNone) (ZbpIndex R S) (ZbpIndex R T)))
+  (fn R ZbpLog S MsState T MsState
+      moves (ZbpMoves R) edit (McEdit S T McNone) prior (ZbpIndex R S)
+      g MsWord v MsWord
+    (ZbpOther R S T McNone g v moves edit prior (fn a MsWord dead False dead))))
+
+(thm ZbpHead
+  (Pi R ZbpLog S MsState T MsState g MsWord v MsWord
+    (-> (ZbpMoves R) (McEdit S T (McOne McW g v)) (ZbpIndex R S) (ZbpIndex R T)))
+  (fn R ZbpLog S MsState T MsState g MsWord v MsWord
+      moves (ZbpMoves R) edit (McEdit S T (McOne McW g v)) prior (ZbpIndex R S)
+      x MsWord y MsWord
+    (ZbpOther R S T (McOne McW g v) x y moves edit prior
+      (fn a MsWord written (McOne McW g v McI x a)
+        (written (fn k McTag u MsWord z MsWord (k False (-> False False) False))
+          (fn dead False dead))))))
+
+; At the updated root, use the exact value of the new write even if
+; an older pointer was present. Every other root uses its prior fact.
+(thm ZbpSet
+  (-> DzSplit
+    (Pi word RwAddr idx JwIndex R ZbpLog S MsState T MsState root MsWord value MsWord
+      (-> (Pi v MsWord (McWordEq (word (idx v)) v))
+          (ZbpMoves R) (McEdit S T (McOne McI root value)) (ZbpIndex R S)
+          (Pi x MsWord (-> (McPointer McTypeAt T root x) (McWordEq x value)))
+          (R root value T) (ZbpIndex R T))))
+  (fn split DzSplit word RwAddr idx JwIndex R ZbpLog S MsState T MsState root MsWord value MsWord
+      back (Pi v MsWord (McWordEq (word (idx v)) v))
+      moves (ZbpMoves R) edit (McEdit S T (McOne McI root value)) prior (ZbpIndex R S)
+      exact (Pi x MsWord (-> (McPointer McTypeAt T root x) (McWordEq x value)))
+      new (R root value T) g MsWord v MsWord hit (McPointer McTypeAt T g v)
+    (let put (McOne McI root value)
+      (ZeDecision split word idx root g back (R g v T)
+        (fn same (McWordEq root g)
+          (let here (McBack root g same (fn x MsWord (McPointer McTypeAt T x v)) hit)
+          (let read (exact v here)
+            (same (fn x MsWord (R x v T))
+              (McBack v value read (fn y MsWord (R root y T)) new)))))
+        (fn apart (Not (McWordEq root g))
+          (ZbpOther R S T put g v moves edit prior
+            (fn a MsWord written (put McI g a)
+              (apart (written (fn k McTag x MsWord y MsWord (McWordEq root x)) (RwId root))))
+            hit))))))

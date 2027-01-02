@@ -1,0 +1,82 @@
+; A branch retains both child runs and its final allocation, which
+; can return an existing row. Only the application loop may return
+; its input without a fresh atom read or final binary node call.
+(def ZceFork (-> RwAddr KzNode (-> MsState RwAddr) (-> MsState BiI) MsState MsWord MsState Prop)
+  (fn word RwAddr actual KzNode heap (-> MsState RwAddr) budget (-> MsState BiI) S MsState h MsWord V MsState
+    (Pi Q Prop
+      (-> (Pi j BiI x MsWord y MsWord A MsState B MsState
+            (-> (ZazBranch j)
+                (ZazParse word actual (heap S) (budget S) (heap A) (budget A) x)
+                (ZazParse word actual (heap A) (budget A) (heap B) (budget B) y)
+                (ZbdNode word actual heap budget j x y B h V) Q)) Q))))
+(def ZceLeaf (-> ByteStream BiI NeRead BiI BiI RwAddr BiI MsState MsWord MsState Prop)
+  (fn s ByteStream z BiI read NeRead i BiI j BiI F RwAddr u BiI S MsState x MsWord T MsState
+    (Pi Q Prop
+      (-> (Pi a BiI n MdName
+            (-> (BlSkip s z i a) (BlEnd s z j BlDelimiter) (BnSlice s a j n)
+                (read s a j n F LtGlobals u S x T) Q)) Q))))
+(def ZceTree (-> RwAddr KzNode (-> MsState RwAddr) (-> MsState BiI) ByteStream BiI NeRead NeTree)
+  (fn word RwAddr actual KzNode heap (-> MsState RwAddr) budget (-> MsState BiI)
+      s ByteStream z BiI read NeRead
+      d BiI m BiI i BiI j BiI F RwAddr len BiI u BiI S MsState x MsWord
+      G RwAddr after BiI v BiI T MsState
+    (And (ZazParse word actual (heap S) (budget S) (heap T) (budget T) x)
+         (Or (BiEq m BpTail)
+             (Or (And (BiEq m BiZ) (ZceLeaf s z read i j F u S x T))
+                 (ZceFork word actual heap budget S x T))))))
+(thm ZcePush
+  (Pi word RwAddr actual KzNode heap (-> MsState RwAddr) budget (-> MsState BiI)
+      j BiI x MsWord y MsWord S MsState A MsState B MsState h MsWord V MsState
+    (-> (ZazBranch j)
+        (ZazParse word actual (heap S) (budget S) (heap A) (budget A) x)
+        (ZazParse word actual (heap A) (budget A) (heap B) (budget B) y)
+        (ZbdNode word actual heap budget j x y B h V)
+        (ZceFork word actual heap budget S h V)))
+  (fn word RwAddr actual KzNode heap (-> MsState RwAddr) budget (-> MsState BiI)
+      j BiI x MsWord y MsWord S MsState A MsState B MsState h MsWord V MsState
+      tag (ZazBranch j)
+      l (ZazParse word actual (heap S) (budget S) (heap A) (budget A) x)
+      r (ZazParse word actual (heap A) (budget A) (heap B) (budget B) y)
+      emit (ZbdNode word actual heap budget j x y B h V)
+      Q Prop use (Pi k BiI a MsWord b MsWord X MsState Y MsState
+            (-> (ZazBranch k)
+                (ZazParse word actual (heap S) (budget S) (heap X) (budget X) a)
+                (ZazParse word actual (heap X) (budget X) (heap Y) (budget Y) b)
+                (ZbdNode word actual heap budget k a b Y h V) Q))
+    (use j x y A B tag l r emit)))
+(thm ZceJoin
+  (Pi word RwAddr actual KzNode heap (-> MsState RwAddr) budget (-> MsState BiI)
+      s ByteStream z BiI read NeRead d BiI m BiI i BiI j BiI F RwAddr len BiI u BiI S MsState x MsWord
+      G RwAddr after BiI v BiI T MsState
+    (-> (ZceFork word actual heap budget S x T)
+        (ZceTree word actual heap budget s z read d m i j F len u S x G after v T)))
+  (fn word RwAddr actual KzNode heap (-> MsState RwAddr) budget (-> MsState BiI)
+      s ByteStream z BiI read NeRead d BiI m BiI i BiI j BiI F RwAddr len BiI u BiI S MsState x MsWord
+      G RwAddr after BiI v BiI T MsState
+      fork (ZceFork word actual heap budget S x T)
+    (let run (ZazParse word actual (heap S) (budget S) (heap T) (budget T) x)
+    (let tail (BiEq m BpTail)
+    (let atom (And (BiEq m BiZ) (ZceLeaf s z read i j F u S x T))
+    (let branch (ZceFork word actual heap budget S x T)
+      (pair run (Or tail (Or atom branch))
+        (fork run
+          (fn k BiI a MsWord b MsWord X MsState Y MsState tag (ZazBranch k)
+              l (ZazParse word actual (heap S) (budget S) (heap X) (budget X) a)
+              r (ZazParse word actual (heap X) (budget X) (heap Y) (budget Y) b)
+              emit (ZbdNode word actual heap budget k a b Y x T)
+            (ZbdJoin word actual heap budget k a b S X Y x T tag l r emit)))
+        (inr tail (Or atom branch) (inr atom branch fork)))))))))
+(thm ZceRun
+  (Pi word RwAddr actual KzNode heap (-> MsState RwAddr) budget (-> MsState BiI)
+      s ByteStream z BiI read NeRead d BiI m BiI i BiI j BiI F RwAddr len BiI u BiI S MsState x MsWord
+      G RwAddr after BiI v BiI T MsState
+    (-> (ZceTree word actual heap budget s z read d m i j F len u S x G after v T)
+        (ZazParse word actual (heap S) (budget S) (heap T) (budget T) x)))
+  (fn word RwAddr actual KzNode heap (-> MsState RwAddr) budget (-> MsState BiI)
+      s ByteStream z BiI read NeRead d BiI m BiI i BiI j BiI F RwAddr len BiI u BiI S MsState x MsWord
+      G RwAddr after BiI v BiI T MsState
+      tree (ZceTree word actual heap budget s z read d m i j F len u S x G after v T)
+    (left (ZazParse word actual (heap S) (budget S) (heap T) (budget T) x)
+         (Or (BiEq m BpTail)
+             (Or (And (BiEq m BiZ) (ZceLeaf s z read i j F u S x T))
+                 (ZceFork word actual heap budget S x T))) tree)))

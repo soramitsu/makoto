@@ -186,6 +186,229 @@ reject_plain duplicate-after-check
 cat identity plain-alias > broken
 printf '%s\n' '(check alias (Pi Q Prop (-> Q Q)))' >> broken
 reject_plain definition-at-sealed-handle
+# A check can synthesize the sealed handle inside its requested
+# type before synthesizing that handle again for comparison.
+cat > nested-requests <<'DATA'
+(check identity (let saved identity (Pi Q Prop (-> Q Q))))
+(check identity (let saved identity (let copy identity (Pi Q Prop (-> Q Q)))))
+(check identity (Pi identity Prop (-> identity identity)))
+DATA
+cat identity nested-requests > nested-plain
+{
+    printf '\000'
+    cat identity
+    printf '\000'
+    cat nested-requests
+} > nested-cert
+./dependent < nested-plain > checked
+grep -qx 'makoto-dependent/1: 1 theorems, 0 definitions, 3 checked conclusions' checked
+./dependent cert < nested-cert > nested-checked
+cmp checked nested-checked
+# A successful prefix cannot hide a wrong type, an unknown name,
+# an ill-typed unused binding or a requested term that is not a type.
+while IFS= read -r wrong; do
+    printf '%s\n' "$wrong" > last-request
+    cat nested-plain last-request > broken
+    reject_plain "$wrong"
+    grep -q '^open dependent obligation identity at line 5 ' err
+    cat nested-cert last-request > broken
+    reject "$wrong"
+done <<'CASES'
+(check identity (let saved identity (Pi Q Prop Q)))
+(check identity (let saved missing (Pi Q Prop (-> Q Q))))
+(check identity (let saved (identity Prop) (Pi Q Prop (-> Q Q))))
+(check identity (let saved identity identity))
+CASES
+# Use both motive universes twice, separated by unrelated allocations.
+# Check the failing request in both modes, including errors after reuse.
+cat > rec-decls <<'DATA'
+(def At (-> Nat Prop) (fn n Nat (Pi P (-> Nat Prop) (-> (P n) (P n)))))
+(def atSelf (Pi n Nat (At n)) (fn n Nat P (-> Nat Prop) x (P n) x))
+DATA
+cat identity >> rec-decls
+cat > rec-requests <<'DATA'
+(check identity (let n (ind (fn k Nat (At k)) (atSelf 0) (fn k Nat ih (At k) (atSelf (succ k)))) (Pi P Prop (-> P P))))
+(check identity (let f (rec (fn k Nat Nat) 0 (fn k Nat ih Nat (succ ih))) (Pi P Prop (-> P P))))
+(check identity (let spare (succ 42) (Pi P Prop (-> P P))))
+(check identity (let g (ind (fn k Nat (At 0)) (atSelf 0) (fn k Nat ih (At 0) ih)) (Pi P Prop (-> P P))))
+(check identity (let h (rec (fn k Nat Nat) 1 (fn k Nat ih Nat (succ ih)) 2) (Pi P Prop (-> P P))))
+DATA
+cat rec-decls rec-requests > rec-plain
+{ printf '\000'; cat rec-decls; printf '\000'; cat rec-requests; } > rec-cert
+./dependent < rec-plain > checked
+grep -qx 'makoto-dependent/1: 1 theorems, 2 definitions, 5 checked conclusions' checked
+./dependent cert < rec-cert > rec-checked
+cmp checked rec-checked
+while read -r line edit; do
+    sed "$edit" rec-requests > wrong-rec
+    if cmp -s rec-requests wrong-rec; then exit 1; fi
+    cat rec-decls wrong-rec > broken
+    reject_plain "$edit"
+    grep -q "^open dependent obligation identity at line $line " err
+    { printf '\000'; cat rec-decls; printf '\000'; cat wrong-rec; } > broken
+    reject "$edit"
+    grep -q "^open dependent obligation identity at line $line " err
+done <<'REC_EDITS'
+7 4s/(ind /(rec /
+8 5s/(rec /(ind /
+7 4s/ih (At 0)/ih (At 1)/
+8 5s/ih Nat/ih Prop/
+4 1s/(atSelf (succ k))/(atSelf k)/
+REC_EDITS
+# Make the first name a bare recursor. The Pi binder names leave a
+# nonempty backing vector before the body is read. Use the installed
+# value in a later theorem and check the theorem independently.
+cat > first-ind <<'DATA'
+(def induction (Pi P (-> Nat Prop) base (P 0) step (Pi k Nat h (P k) (P (succ k))) n Nat (P n))
+  ; rec
+  ind)
+(thm atFive (Pi P (-> Nat Prop) (-> (P 5) (P 5)))
+  (induction (fn n Nat (Pi P (-> Nat Prop) (-> (P n) (P n))))
+    (fn P (-> Nat Prop) x (P 0) x)
+    (fn k Nat h (Pi P (-> Nat Prop) (-> (P k) (P k)))
+      P (-> Nat Prop) x (P (succ k)) x) 5))
+DATA
+cat > first-rec <<'DATA'
+(def recurse (Pi P (-> Nat Type) base (P 0) step (Pi k Nat h (P k) (P (succ k))) n Nat (P n))
+  ; ind
+  rec; trailing comment
+)
+(thm atFive (Pi P (-> Nat Prop)
+    (-> (P (recurse (fn k Nat Nat) 0 (fn k Nat h Nat (succ h)) 5)) (P 5)))
+  (fn P (-> Nat Prop) x (P 5) x))
+DATA
+echo '(check atFive (Pi P (-> Nat Prop) (-> (P 5) (P 5))))' > first-check
+for op in ind rec; do
+    cat "first-$op" first-check > first-plain
+    { printf '\000'; cat "first-$op"; printf '\000'; cat first-check; } > first-cert
+    ./dependent < first-plain > checked
+    grep -qx 'makoto-dependent/1: 1 theorems, 1 definitions, 1 checked conclusions' checked
+    ./dependent cert < first-cert > checked-cert
+    cmp checked checked-cert
+done
+while read -r op name line edit; do
+    sed "$edit" "first-$op" > first-bad
+    if cmp -s "first-$op" first-bad; then exit 1; fi
+    cat first-bad first-check > broken
+    reject_plain "$edit"
+    grep -q "^open dependent obligation $name at line $line " err
+    { printf '\000'; cat first-bad; printf '\000'; cat first-check; } > broken
+    reject "$edit"
+    grep -q "^open dependent obligation $name at line $line " err
+done <<'FIRST_BODY_EDITS'
+ind induction 3 3s/ind/rec/
+rec recurse 4 3s/rec/ind/
+ind induction 3 3s/ind/indx/
+rec recurse 3 3s/rec/re/
+ind induction 3 1s/(P (succ k))/(P k)/
+rec recurse 4 1s/(P 0)/(P 1)/
+FIRST_BODY_EDITS
+# Keep both valid spellings and a closing parenthesis in comments on
+# either side of the body. Only the three bytes on line 4 count. An
+# empty separator puts the semicolon immediately after the last byte.
+while read -r op name first middle last; do
+    for separator in ' ' '\t' '\r' '\n' ''; do
+        {
+            sed -n '1p' "first-$op"
+            printf '\t; ind rec )\r\n \r\n\t%s%b; rec ind )\r\n\t)\n' "$op" "$separator"
+            sed -n '/^(thm /,$p' "first-$op"
+        } > spaced
+        cat spaced first-check > spaced-plain
+        { printf '\000'; cat spaced; printf '\000'; cat first-check; } > spaced-cert
+        ./dependent < spaced-plain > checked
+        grep -qx 'makoto-dependent/1: 1 theorems, 1 definitions, 1 checked conclusions' checked
+        ./dependent cert < spaced-cert > checked-cert
+        cmp checked checked-cert
+        for miss in "$first" "$middle" "$last"; do
+            sed "4s/$op/$miss/" spaced > misspelled
+            if cmp -s spaced misspelled; then exit 1; fi
+            cat misspelled first-check > broken
+            reject_plain "body $miss in $name"
+            grep -q "^open dependent obligation $name at line 4 " err
+            cp err spelling-error
+            { printf '\000'; cat misspelled; printf '\000'; cat first-check; } > broken
+            reject "body $miss in $name"
+            cmp err spelling-error
+        done
+    done
+done <<'MISSPELLINGS'
+ind induction Ind iNd inD
+rec recurse Rec rEc reC
+MISSPELLINGS
+# Use a different handle for the declared type. Comparing it to
+# the inferred Pi type must look through a let in the annotation.
+for op in ind rec; do
+    case $op in
+        ind) name=induction; line=3 ;;
+        rec) name=recurse; line=4 ;;
+    esac
+    sed '1s/(Pi P/(let annotation (Pi P/; 1s/$/ annotation)/' "first-$op" > converted
+    if cmp -s converted "first-$op"; then exit 1; fi
+    cat converted first-check > converted-plain
+    { printf '\000'; cat converted; printf '\000'; cat first-check; } > converted-cert
+    ./dependent < converted-plain > checked
+    grep -qx 'makoto-dependent/1: 1 theorems, 1 definitions, 1 checked conclusions' checked
+    ./dependent cert < converted-cert > checked-cert
+    cmp checked checked-cert
+    sed '1s/ annotation)$/ Nat)/' converted > wrong-type
+    if cmp -s converted wrong-type; then exit 1; fi
+    cat wrong-type first-check > broken
+    reject_plain "wrong declared type for $op"
+    grep -q "^open dependent obligation $name at line $line " err
+    grep -q '^expected (let ' err
+    grep -q '^inferred (Pi ' err
+    { printf '\000'; cat wrong-type; printf '\000'; cat first-check; } > broken
+    reject "wrong declared type for $op"
+    grep -q "^open dependent obligation $name at line $line " err
+    grep -q '^expected (let ' err
+    grep -q '^inferred (Pi ' err
+done
+# A let in function position must expose the lambda. The application
+# then reduces its substituted body before the two type handles agree.
+for op in ind rec; do
+    case $op in
+        ind) name=induction; line=3; sort=Prop; wrong='(Pi X Prop X)' ;;
+        rec) name=recurse; line=4; sort=Type1; wrong=Nat ;;
+    esac
+    sed "1s/(Pi P/((let id (fn ann $sort ann) id) (Pi P/; 1s/$/)/" "first-$op" > beta
+    if cmp -s beta "first-$op"; then exit 1; fi
+    cat beta first-check > beta-plain
+    { printf '\000'; cat beta; printf '\000'; cat first-check; } > beta-cert
+    ./dependent < beta-plain > checked
+    grep -qx 'makoto-dependent/1: 1 theorems, 1 definitions, 1 checked conclusions' checked
+    ./dependent cert < beta-cert > checked-cert
+    cmp checked checked-cert
+    sed "1s/ $sort ann)/ $sort $wrong)/" beta > wrong-beta
+    if cmp -s beta wrong-beta; then exit 1; fi
+    cat wrong-beta first-check > broken
+    reject_plain "wrong beta result for $op"
+    grep -q "^open dependent obligation $name at line $line " err
+    grep -q '^expected ((let ' err
+    grep -q '^inferred (Pi ' err
+    { printf '\000'; cat wrong-beta; printf '\000'; cat first-check; } > broken
+    reject "wrong beta result for $op"
+    grep -q "^open dependent obligation $name at line $line " err
+    grep -q '^expected ((let ' err
+    grep -q '^inferred (Pi ' err
+    # Keep the identity function and product intact. Type is one level
+    # above the induction product and one below the recursion product.
+    case $op in
+        ind) inferred=Sort0 ;;
+        rec) inferred=Sort2 ;;
+    esac
+    sed "1s/(fn ann $sort ann)/(fn ann Type ann)/" beta > wrong-domain
+    if cmp -s beta wrong-domain; then exit 1; fi
+    cat wrong-domain first-check > broken
+    reject_plain "wrong beta domain for $op"
+    grep -q "^open dependent obligation $name at line 1 " err
+    grep -q '^application ((let ' err
+    grep -qx 'expected Sort1' err
+    grep -qx "inferred $inferred" err
+    cp err domain-error
+    { printf '\000'; cat wrong-domain; printf '\000'; cat first-check; } > broken
+    reject "wrong beta domain for $op"
+    cmp err domain-error
+done
 # Exercise both product comparisons, including the zero codomain.
 # A local can have a type whose head only becomes a sort after
 # beta reduction or let expansion. Exercise both PI reads and the

@@ -1,0 +1,49 @@
+; At the written handle slot 6 contains the supplied status. Every
+; other live row inherits its previous classification and contents.
+(thm ZcpCleanPut
+  (Pi word RwAddr idx JwIndex m RwMemory s MsState t MsState j MsWord w MsWord
+    (-> DzSplit (Pi v MsWord (McWordEq (word (idx v)) v))
+        (ZcpPut m s t j w) (ZcoStatus word w) (ZcpClean word m s)
+        (ZcpClean word m t)))
+  (fn word RwAddr idx JwIndex m RwMemory s MsState t MsState j MsWord w MsWord
+      split DzSplit back (Pi v MsWord (McWordEq (word (idx v)) v))
+      put (ZcpPut m s t j w) status (ZcoStatus word w) clean (ZcpClean word m s)
+    (let valid (fn r RwRow (-> (McWordEq (r Rw0) (word Pk16)) (ZcoStatus word (r Rw6))))
+    (let recover (fn u MsWord r RwRow eq (RwSame (m t u) r)
+          (eq (fn a RwRow (-> (valid a) (valid (m t u)))) (fn h (valid (m t u)) h)))
+    (let updated (ZcpSet (m s j) w)
+    (let written (fn tag (McWordEq (updated Rw0) (word Pk16))
+          (McBack (updated Rw6) w (ZcpSetSix (m s j) w) (ZcoStatus word) status))
+      (put (ZcpClean word m t)
+        (fn domain (Pi u MsWord (Iff (McLive s u) (McLive t u)))
+            others (Pi u MsWord (-> (McLive s u) (Not (McWordEq j u)) (RwSame (m t u) (m s u))))
+            write (RwSame (m t j) updated)
+            u MsWord live (McLive t u)
+          (ZeDecision split word idx j u back (valid (m t u))
+            (fn same (McWordEq j u)
+              (same (fn v MsWord (valid (m t v))) (recover j updated write written)))
+            (fn ne (Not (McWordEq j u))
+              (let old (mpr (McLive s u) (McLive t u) (domain u) live)
+                (recover u (m s u) (others u old ne) (clean u old)))))))))))))
+
+; Other updates need only preserve the tag and status of the live
+; EQUIV rows that remain visible after the update.
+(thm ZcpOther
+  (Pi word RwAddr m RwMemory s MsState t MsState
+    (-> (Pi j MsWord
+          (-> (McLive t j) (McWordEq (m t j Rw0) (word Pk16))
+              (And (McLive s j)
+                (And (McWordEq (m s j Rw0) (word Pk16)) (McWordEq (m s j Rw6) (m t j Rw6))))))
+        (ZcpClean word m s) (ZcpClean word m t)))
+  (fn word RwAddr m RwMemory s MsState t MsState
+      kept (Pi j MsWord
+          (-> (McLive t j) (McWordEq (m t j Rw0) (word Pk16))
+              (And (McLive s j)
+                (And (McWordEq (m s j Rw0) (word Pk16)) (McWordEq (m s j Rw6) (m t j Rw6))))))
+      clean (ZcpClean word m s) j MsWord live (McLive t j) tag (McWordEq (m t j Rw0) (word Pk16))
+    (let before (McWordEq (m s j Rw0) (word Pk16))
+    (let same (McWordEq (m s j Rw6) (m t j Rw6))
+      (kept j live tag (ZcoStatus word (m t j Rw6))
+        (fn old (McLive s j) fields (And before same)
+          (right before same fields (ZcoStatus word)
+            (clean j old (left before same fields)))))))))

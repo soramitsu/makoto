@@ -47,8 +47,8 @@ run() {
         archive) sh toolchain/recipe/archive-check.sh ;;
         table) sh toolchain/driver/dr_table_check.sh "$compiler" ;;
         compat) sh toolchain/driver/dr_compat_check.sh "$compiler" ;;
-        # The standard library inside the package driver is the one in std/.
-        library) sh toolchain/maintainer/standard-source.sh "$compiler" check ;;
+        # Only the listed modules of the package driver's library are older than std/.
+        library) sh toolchain/maintainer/standard-source.sh "$compiler" listed ;;
         general) sh toolchain/general/test.sh "$compiler" ;;
         speed) sh toolchain/driver/dr_speed_check.sh "$compiler" ;;
         publish) sh toolchain/driver/dr_publish_check.sh "$compiler" ;;

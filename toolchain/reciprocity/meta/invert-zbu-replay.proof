@@ -1,0 +1,77 @@
+; At a call, restrict the supplied coverage to the previous roots and
+; extract the mark for the newly recorded call. Quiet edits use the same
+; coverage at both ends.
+(thm ZbuReplay
+  (Pi view CxView lo JzSafe head JzCall origin RwAddr S RwAddr roots JzCall mark JzCall
+    (-> (ZbuLog view lo head origin S roots) (JzSubset roots mark)
+        (ZapPath view lo head origin mark S)))
+  (fn view CxView lo JzSafe head JzCall origin RwAddr S RwAddr roots JzCall mark JzCall
+      log (ZbuLog view lo head origin S roots) covers (JzSubset roots mark)
+      P JzSafe start (P origin)
+      quiet (Pi H RwAddr G RwAddr (-> (P H) (ZaoQuiet view lo H G) (P G)))
+      step (Pi t MsWord d BiI H RwAddr b BiI G RwAddr n BiI v MsWord
+             (-> (P H) (BiNat d) (lo H) (KzSeen view H t)
+                 (mark t d H b G n v) (head t d H b G n v) (P G)))
+    (let replay (fn X RwAddr rows JzCall (-> (JzSubset rows mark) (P X)))
+      (log replay
+        (fn none (JzSubset ZanEmpty mark) start)
+        (fn H RwAddr G RwAddr prev JzCall prior (replay H prev) edit (ZaoQuiet view lo H G)
+            keep (JzSubset prev mark)
+          (quiet H G (prior keep) edit))
+        (fn prev JzCall t MsWord d BiI H RwAddr b BiI G RwAddr n BiI v MsWord
+            prior (replay H prev) nat (BiNat d) safe (lo H) seen (KzSeen view H t)
+            call (head t d H b G n v) all (JzSubset (ZanAdd prev t d H b G n v) mark)
+          (let old (fn x MsWord i BiI A RwAddr j BiI B RwAddr k BiI y MsWord row (prev x i A j B k y)
+                (all x i A j B k y
+                  (fn R JzCall keep (JzSubset prev R) new (R t d H b G n v)
+                    (keep x i A j B k y row))))
+          (let here (all t d H b G n v
+                (fn R JzCall keep (JzSubset prev R) new (R t d H b G n v) new))
+            (step t d H b G n v (prior old) nat safe seen here call))))
+        covers))))
+
+; Every member of the index arose from a call with these input facts.
+; A quiet edit introduces no members, and the empty index has none.
+(thm ZbuEach
+  (Pi view CxView lo JzSafe head JzCall origin RwAddr S RwAddr roots JzCall
+    (-> (ZbuLog view lo head origin S roots)
+      (Pi R JzCall
+        (-> (Pi t MsWord d BiI H RwAddr b BiI G RwAddr n BiI v MsWord
+              (-> (BiNat d) (lo H) (KzSeen view H t) (head t d H b G n v) (R t d H b G n v)))
+            (JzSubset roots R)))))
+  (fn view CxView lo JzSafe head JzCall origin RwAddr S RwAddr roots JzCall
+      log (ZbuLog view lo head origin S roots) R JzCall
+      prove (Pi t MsWord d BiI H RwAddr b BiI G RwAddr n BiI v MsWord
+              (-> (BiNat d) (lo H) (KzSeen view H t) (head t d H b G n v) (R t d H b G n v)))
+    (log (fn X RwAddr rows JzCall (JzSubset rows R))
+      (fn x MsWord i BiI A RwAddr j BiI B RwAddr k BiI y MsWord row False
+        (row (R x i A j B k y)))
+      (fn H RwAddr G RwAddr prev JzCall prior (JzSubset prev R) edit (ZaoQuiet view lo H G) prior)
+      (fn prev JzCall t MsWord d BiI H RwAddr b BiI G RwAddr n BiI v MsWord
+          prior (JzSubset prev R) nat (BiNat d) safe (lo H) seen (KzSeen view H t)
+          call (head t d H b G n v)
+          x MsWord i BiI A RwAddr j BiI B RwAddr k BiI y MsWord
+          row (ZanAdd prev t d H b G n v x i A j B k y)
+        (row R prior (prove t d H b G n v nat safe seen call))))))
+(thm ZbuRoots
+  (Pi view CxView lo JzSafe head JzCall origin RwAddr S RwAddr roots JzCall
+    (-> (ZbuLog view lo head origin S roots) (JzSubset roots head)))
+  (fn view CxView lo JzSafe head JzCall origin RwAddr S RwAddr roots JzCall
+      log (ZbuLog view lo head origin S roots)
+    (ZbuEach view lo head origin S roots log head
+      (fn t MsWord d BiI H RwAddr b BiI G RwAddr n BiI v MsWord
+          nat (BiNat d) safe (lo H) seen (KzSeen view H t) call (head t d H b G n v) call))))
+(thm ZbuInputs
+  (Pi view CxView lo JzSafe head JzCall origin RwAddr S RwAddr roots JzCall
+    (-> (ZbuLog view lo head origin S roots)
+      (Pi t MsWord d BiI H RwAddr b BiI G RwAddr n BiI v MsWord
+        (-> (roots t d H b G n v) (And (BiNat d) (And (lo H) (KzSeen view H t)))))))
+  (fn view CxView lo JzSafe head JzCall origin RwAddr S RwAddr roots JzCall
+      log (ZbuLog view lo head origin S roots)
+    (ZbuEach view lo head origin S roots log
+      (fn t MsWord d BiI H RwAddr b BiI G RwAddr n BiI v MsWord
+        (And (BiNat d) (And (lo H) (KzSeen view H t))))
+      (fn t MsWord d BiI H RwAddr b BiI G RwAddr n BiI v MsWord
+          nat (BiNat d) safe (lo H) seen (KzSeen view H t) call (head t d H b G n v)
+        (pair (BiNat d) (And (lo H) (KzSeen view H t)) nat
+          (pair (lo H) (KzSeen view H t) safe seen))))))

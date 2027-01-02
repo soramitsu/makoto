@@ -6,9 +6,11 @@ on:
     branches: [master]
     paths:
       - '.github/workflows/package-toolchain.yml'
-      - 'crates/makoto-cgen/src/recipe/windows.rs'
-      - 'crates/makoto-cgen/src/recipe/windows/**'
-      - 'scripts/package-toolchain.py'
+      - 'std/**'
+      - 'toolchain/**'
+      - 'formal/lean/Makoto/**'
+      - 'formal/saniwa/**'
+      - 'crates/makoto-cgen/src/**'
       - 'site/makoto-lang.org/install.sh'
       - 'site/makoto-lang.org/install.ps1'
       - 'site/tests/test_install.py'
@@ -32,23 +34,26 @@ jobs:
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
-    env:
-      RUSTUP_TOOLCHAIN: 1.94.1
+    # Each job builds the downloads twice: once here and once from their source archive.
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13'
-      - run: rustup toolchain install 1.94.1 --profile minimal --target ${{ matrix.target }}
-      - run: python3 scripts/package-toolchain.py ${{ matrix.target }} --include-source --output built
+      - name: Install the static C library
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
+          echo CC=musl-gcc >> "$GITHUB_ENV"
+      - run: sh toolchain/package.sh --source --jobs 3 --output built
       - name: Rebuild the downloads from their source archive
-        shell: bash
         run: |
           mkdir "$RUNNER_TEMP/source-rebuild"
           tar -xzf built/makoto-compiler-source.tar.gz -C "$RUNNER_TEMP/source-rebuild"
-          CARGO_TARGET_DIR="$RUNNER_TEMP/rebuilt-target" python3 \
-            "$RUNNER_TEMP/source-rebuild/makoto-compiler-source/scripts/package-toolchain.py" \
-            "${{ matrix.target }}" --include-source --output "$RUNNER_TEMP/rebuilt"
+          sh "$RUNNER_TEMP/source-rebuild/makoto-compiler-source/toolchain/package.sh" \
+            --source --jobs 3 --output "$RUNNER_TEMP/rebuilt"
           for archive in built/*.tar.gz; do
             cmp "$archive" "$RUNNER_TEMP/rebuilt/${archive##*/}"
           done
@@ -78,6 +83,7 @@ jobs:
           path: built/*
           if-no-files-found: error
 
+  # No Windows machine has run this job with the programs of toolchain/ yet.
   windows:
     strategy:
       fail-fast: false
@@ -86,8 +92,8 @@ jobs:
           - { runner: windows-2025, target: x86_64-pc-windows-msvc, cpu: X64 }
           - { runner: windows-11-arm, target: aarch64-pc-windows-msvc, cpu: Arm64 }
     runs-on: ${{ matrix.runner }}
-    env:
-      RUSTUP_TOOLCHAIN: 1.94.1-${{ matrix.target }}
+    # Each job builds the downloads twice: once here and once from their source archive.
+    timeout-minutes: 360
     defaults:
       run:
         shell: pwsh
@@ -95,27 +101,55 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Build the native Windows tools and bundle their source
+      - name: Confirm the native Windows host
         run: |
           if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne '${{ matrix.cpu }}') {
             throw 'The runner must match the native Windows architecture.'
           }
-          rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
-          if ($LASTEXITCODE) { throw 'Rust installation failed' }
-          python -B scripts/package-toolchain.py ${{ matrix.target }} --include-source --output built
-      - name: Reproduce both archives from the bundled source
+      - name: Select LLVM 20.1.8 for the Windows tests and proof inputs
         run: |
-          $stage = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/rebuild"
-          tar -xzf built/makoto-compiler-source.tar.gz -C "$stage"
-          if ($LASTEXITCODE) { throw 'Cannot unpack the source distribution' }
-          $env:CARGO_TARGET_DIR = "$stage/target"
-          python -B "$stage/makoto-compiler-source/scripts/package-toolchain.py" ${{ matrix.target }} --include-source --output "$stage/built"
-          if ($LASTEXITCODE) { throw 'Source rebuild failed' }
-          foreach ($archive in 'makoto-${{ matrix.target }}.zip', 'makoto-compiler-source.tar.gz') {
-            if ((Get-FileHash "built/$archive").Hash -ne (Get-FileHash "$stage/built/$archive").Hash) {
-              throw "Rebuilt $archive differs"
-            }
+          if ('${{ matrix.cpu }}' -eq 'Arm64') {
+            $asset = 'LLVM-20.1.8-woa64.exe'
+            $sha = '7c4ac97eb2ae6b960ca5f9caf3ff6124c8d2a18cc07a7840a4d2ea15537bad8e'
+          } else {
+            $asset = 'LLVM-20.1.8-win64.exe'
+            $sha = '3197846a2b19063687dd56e93e34cd941e3548d907f23a6131571321bdf9fe7b'
           }
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $stage = Join-Path $env:RUNNER_TEMP 'proof-llvm'
+          Invoke-WebRequest "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/$asset" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $sha) { throw "Wrong digest for $asset" }
+          7z x $archive "-o$stage" bin/clang.exe bin/lld-link.exe
+          if ($LASTEXITCODE -ne 0) { throw "Cannot extract $asset" }
+          # The recipe hashes every DLL in bin. Keep the hosted runner's
+          # preinstalled files separate from the two pinned executables.
+          $bin = 'C:/Program Files/LLVM/bin'
+          if (Test-Path -LiteralPath $bin) {
+            Rename-Item -LiteralPath $bin -NewName 'runner-bin'
+          }
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          foreach ($tool in 'clang.exe','lld-link.exe') {
+            Copy-Item "$stage/bin/$tool" "$bin/$tool"
+            & "$bin/$tool" --version
+            if ($LASTEXITCODE -ne 0) { throw "Cannot run $tool" }
+          }
+      - name: Build the native Windows tools and bundle their source
+        shell: bash
+        env:
+          WINDOWS_CC: C:/Program Files/LLVM/bin/clang.exe
+        run: sh toolchain/package.sh --jobs 3 --source --output built
+      - name: Reproduce both archives from the bundled source
+        shell: bash
+        env:
+          WINDOWS_CC: C:/Program Files/LLVM/bin/clang.exe
+        run: |
+          stage=$(cygpath -u "$RUNNER_TEMP")/rebuild
+          mkdir "$stage"
+          tar -xzf built/makoto-compiler-source.tar.gz -C "$stage"
+          sh "$stage/makoto-compiler-source/toolchain/package.sh" --jobs 3 --source --output "$stage/built"
+          for archive in makoto-${{ matrix.target }}.zip makoto-compiler-source.tar.gz; do
+            cmp "built/$archive" "$stage/built/$archive"
+          done
       - name: Install the ZIP, test both proof checkers and reject damaged packages
         run: python -B site/tests/test_install_windows.py --dist built --target ${{ matrix.target }}
       - name: Record independent checksums for the Windows installer

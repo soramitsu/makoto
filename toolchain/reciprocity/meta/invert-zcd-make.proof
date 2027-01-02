@@ -1,0 +1,83 @@
+; Include the prefix needed to reuse any live child in a later call.
+(def ZcdValue (-> CxView JzSafe KzMap RwAddr JzFlow Prop)
+  (fn view CxView lo JzSafe tree KzMap S RwAddr flow JzFlow
+    (Pi b BiI E RwAddr r BiI w MsWord
+      (-> (lo S) (flow S b E r w)
+          (And (lo E) (And (McPrefix (view S) (view E)) (ZbeGood view tree E w)))))))
+
+; The continuation receives the new handle and a way to transport older ones.
+(thm ZcdBind
+  (Pi view CxView lo JzSafe tree KzMap
+    (-> (ZzStable view lo tree)
+      (Pi S RwAddr A JzFlow B (-> MsWord JzFlow)
+        (-> (ZcdValue view lo tree S A)
+            (Pi H RwAddr x MsWord
+              (-> (Pi t MsWord (-> (ZbeGood view tree S t) (ZbeGood view tree H t)))
+                  (ZbeGood view tree H x) (ZcdValue view lo tree H (B x))))
+            (ZcdValue view lo tree S (ZbmBind A B))))))
+  (fn view CxView lo JzSafe tree KzMap stable (ZzStable view lo tree)
+      S RwAddr A JzFlow B (-> MsWord JzFlow)
+      first (ZcdValue view lo tree S A)
+      next (Pi H RwAddr x MsWord
+              (-> (Pi t MsWord (-> (ZbeGood view tree S t) (ZbeGood view tree H t)))
+                  (ZbeGood view tree H x) (ZcdValue view lo tree H (B x))))
+      b BiI E RwAddr r BiI w MsWord safe (lo S) run (ZbmBind A B S b E r w)
+    (let path (fn X RwAddr Y RwAddr (McPrefix (view X) (view Y)))
+    (let good (ZbeGood view tree)
+    (let goal (And (lo E) (And (path S E) (good E w)))
+      (ZbmSplit A B S b E r w run goal
+        (fn H RwAddr c BiI x MsWord before (A S b H c x) after (B x H c E r w)
+          (first b H c x safe before goal
+            (fn ready (lo H) earlier (And (path S H) (good H x))
+              (earlier goal
+                (fn prior (path S H) known (good H x)
+                  (next H x (fn t MsWord (ZbeKeep view lo tree S H t stable safe ready prior))
+                    known c E r w ready after goal
+                    (fn end (lo E) later (And (path H E) (good E w))
+                      (later goal
+                        (fn last (path H E) value (good E w)
+                          (pair (lo E) (And (path S E) (good E w)) end
+                            (pair (path S E) (good E w)
+                              (McPrefixes (view S) (view H) (view E) prior last)
+                              value)))))))))))))))))
+
+; Read both children in the output heap after the allocation trail.
+(thm ZcdMake
+  (Pi view CxView lo JzSafe tree KzMap word RwAddr node KzNode
+    (-> (ZarReady lo node) (ZarNodes view lo node) (ZatRow view node)
+        (ZzStable view lo tree) (ZbeNode tree word lo node)
+        (Pi S RwAddr j BiI x MsWord y MsWord
+          (-> (Or (ZazAtom j) (And (ZazBranch j)
+                (And (ZbeGood view tree S x) (ZbeGood view tree S y))))
+              (ZcdValue view lo tree S (node (word j) x y))))))
+  (fn view CxView lo JzSafe tree KzMap word RwAddr node KzNode
+      ready (ZarReady lo node) nodes (ZarNodes view lo node) returned (ZatRow view node)
+      stable (ZzStable view lo tree) checked (ZbeNode tree word lo node)
+      S RwAddr j BiI x MsWord y MsWord
+      cases (Or (ZazAtom j) (And (ZazBranch j)
+               (And (ZbeGood view tree S x) (ZbeGood view tree S y))))
+      b BiI E RwAddr r BiI w MsWord safe (lo S) made (node (word j) x y S b E r w)
+    (let clean (fn t MsWord (ZbeClosed (tree E t)))
+    (let good (ZbeGood view tree)
+    (let prefix (McPrefix (view S) (view E))
+    (let after (ready (word j) x y S b E r w made)
+    (let path (ZauBefore (view S) (view E) (ZarPrep view lo S E (nodes (word j) x y S b E r w made)))
+    (let child (fn t MsWord prior (good S t)
+          (right (KzSeen view E t) (clean t)
+            (ZbeKeep view lo tree S E t stable safe after path prior)))
+    (let fork (And (ZazBranch j) (And (clean x) (clean y)))
+    (let arg (Or (ZazAtom j) fork)
+      (pair (lo E) (And prefix (good E w)) after
+        (pair prefix (good E w) path
+          (pair (KzSeen view E w) (clean w)
+            (returned (word j) x y S b E r w made)
+            (checked j x y S b E r w safe made
+              (cases arg (inl (ZazAtom j) fork)
+                (fn pairCase (And (ZazBranch j) (And (good S x) (good S y)))
+                  (pairCase arg
+                    (fn tag (ZazBranch j) children (And (good S x) (good S y))
+                      (children arg
+                        (fn a (good S x) d (good S y)
+                          (inr (ZazAtom j) fork
+                            (pair (ZazBranch j) (And (clean x) (clean y)) tag
+                              (pair (clean x) (clean y) (child x a) (child y d))))))))))))))))))))))))

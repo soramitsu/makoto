@@ -1,13 +1,39 @@
 // Shorten a rational coefficient within the error allowed by the fit.
+use linear::Workspace;
+
 #[derive(Copy)]
 pub struct Fraction {
     pub num: BigInt,
     pub den: BigInt,
 }
 
+// Current lower and upper endpoints A/B and C/D, and the two convergents
+// of their common continued fraction prefix.
+const A: usize = 0;
+const B: usize = 1;
+const C: usize = 2;
+const D: usize = 3;
+const P: usize = 4;
+const Q: usize = 5;
+const R: usize = 6;
+const S: usize = 7;
+const DIGIT: usize = 8;
+const ONE: usize = 9;
+const PRODUCT: usize = 10;
+
+// Add or subtract DIGIT * src. Long prefixes often have many ones.
+fn accumulate(w: &mut Workspace, dst: usize, src: usize, subtract: bool) {
+    if linear::compare(&w,DIGIT,ONE) == 0 {
+        linear::add(&mut w,dst,src,subtract);
+    } else {
+        linear::multiply(&mut w,PRODUCT,DIGIT,src);
+        linear::add(&mut w,dst,PRODUCT,subtract);
+    }
+}
+
 // Smallest positive denominator in the closed interval [lo/ld, hi/hd].
 // Among ties prefer the numerator closest to zero.
-pub fn simplest(lo: BigInt, ld: BigInt, hi: BigInt, hd: BigInt) -> Option<Fraction> {
+pub fn simplest(lo: BigInt, ld: BigInt, hi: BigInt, hd: BigInt) -> Option<Fraction> uses alloc {
     if ld <= 0 || hd <= 0 { return None; }
     if ld == hd {
         if lo > hi { return None; }
@@ -18,44 +44,79 @@ pub fn simplest(lo: BigInt, ld: BigInt, hi: BigInt, hd: BigInt) -> Option<Fracti
 
     // Reflect a negative interval to keep both divisions nonnegative.
     let negative = hi < 0;
-    let mut a = if negative { -hi } else { lo };
-    let mut b = if negative { hd } else { ld };
-    let mut c = if negative { -lo } else { hi };
-    let mut d = if negative { ld } else { hd };
+    let a = if negative { -hi } else { lo };
+    let b = if negative { hd } else { ld };
+    let c = if negative { -lo } else { hi };
+    let d = if negative { ld } else { hd };
+    let endpoints: [BigInt;4] = [a,b,c,d];
 
-    // The common continued fraction prefix maps the remaining tail t to
-    // (p*t + r)/(q*t + s). Keep its two convergents as we scan, so even
-    // a long prefix needs neither a stack of digits nor recursive calls.
-    let mut p = 1BigInt;
-    let mut q = 0BigInt;
-    let mut r = 0BigInt;
-    let mut s = 1BigInt;
-    let mut skip = 0usize;
-    while b > 0 && d > 0 {
-        let step = ratio::divide(a,b,&mut skip);
-        let whole = step.digit;
-        let left = step.rest;
-        let right = if whole == 1 { c-d } else { c-whole*d };
-        // Once the tail interval contains an integer, its smallest
-        // integer minimizes the original denominator.
-        if left == 0 || right >= d {
-            let digit = if left == 0 { whole } else { whole+1 };
-            let num = p*digit+r;
-            let signed = if negative { -num } else { num };
-            return Some(Fraction { num: signed, den: q*digit+s });
+    // The prefix maps t to (P*t + R)/(Q*t + S). Each convergent is
+    // bounded componentwise by an original endpoint. Only multiplication
+    // writes both operands' full widths before trimming leading zeroes.
+    let width = linear::width(&endpoints);
+    let mut w = linear::work(PRODUCT,width+1,1,2*width)?;
+    for i in 0usize..4 { linear::load(&mut w,i,width,endpoints[i]); }
+    solve(&mut w,negative)?;
+    Some(Fraction { num: linear::read(&w,R), den: linear::read(&w,S) })
+}
+
+// Shorten (raw*scale +/- margin)/(den*scale) in place. The six caller
+// slots must be distinct and above PRODUCT. Slots 0..10 are scratch.
+// Each must hold twice the maximum endpoint width plus four words.
+pub fn slope(w: &mut Workspace, raw: usize, den: usize, scale: usize,
+             margin: usize, num: usize, divisor: usize) -> Option<()> {
+    if linear::empty(&w,den) || linear::negative(&w,den) ||
+       linear::empty(&w,scale) || linear::negative(&w,scale) ||
+       linear::negative(&w,margin) { return None; }
+    // Reflect the center before applying the symmetric margin.
+    linear::multiply(&mut w,A,raw,scale);
+    let negative = linear::negative(&w,A);
+    if negative { linear::negate(&mut w,A); }
+    linear::assign(&mut w,C,A);
+    linear::add(&mut w,A,margin,true);
+    linear::add(&mut w,C,margin,false);
+    linear::multiply(&mut w,B,den,scale);
+    linear::assign(&mut w,D,B);
+    solve(&mut w,negative)?;
+    linear::assign(&mut w,num,R);
+    linear::assign(&mut w,divisor,S);
+    Some(())
+}
+
+// Solve the reflected interval, leaving the signed result in R/S.
+fn solve(w: &mut Workspace, negative: bool) -> Option<()> {
+    linear::load(&mut w,ONE,1,1);
+    linear::assign(&mut w,P,ONE);
+    linear::zero(&mut w,Q);
+    linear::zero(&mut w,R);
+    linear::assign(&mut w,S,ONE);
+    // The upper endpoint is positive. If the interval reaches zero,
+    // the initial R/S is already the answer.
+    if linear::negative(&w,A) || linear::empty(&w,A) { return Some(()); }
+    while !linear::empty(&w,B) && !linear::empty(&w,D) {
+        // Division leaves the lower remainder in A. If the tail interval
+        // contains an integer, choose its smallest one.
+        linear::divide(&mut w,DIGIT,A,B);
+        let mut last = linear::empty(&w,A);
+        if !last {
+            accumulate(&mut w,C,D,true);
+            if linear::compare(&w,C,D) >= 0 {
+                linear::add(&mut w,DIGIT,ONE,false);
+                last = true;
+            }
         }
-        let next_p = if whole == 1 { p+r } else { p*whole+r };
-        let next_q = if whole == 1 { q+s } else { q*whole+s };
-        r = p;
-        s = q;
-        p = next_p;
-        q = next_q;
-        // Reciprocals reverse the endpoints. Both remainders are
-        // positive and their sum strictly decreases from b+d.
-        a = d;
-        c = b;
-        b = right;
-        d = left;
+        accumulate(&mut w,R,P,false);
+        accumulate(&mut w,S,Q,false);
+        if last {
+            if negative { linear::negate(&mut w,R); }
+            return Some(());
+        }
+        linear::exchange(&mut w,P,R);
+        linear::exchange(&mut w,Q,S);
+        // Reciprocals reverse the endpoints. The new denominators are
+        // the positive remainders in C and A, strictly decreasing in sum.
+        linear::exchange(&mut w,A,D);
+        linear::exchange(&mut w,B,C);
     }
     None
 }

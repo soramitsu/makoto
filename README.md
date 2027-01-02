@@ -569,8 +569,9 @@ are listed in chapter 06 §6.
 ## Norito interoperability
 
 The [Norito package](examples/norito/README.md) implements the uncompressed Iroha binary
-wire format in Makoto. Its comparison tool exchanges typed frames with the Rust crate
-in an Iroha checkout across the fixed, compact and dense layouts.
+wire format in Makoto. Its comparison tool exchanges typed frames with an independent
+Makoto reference across the fixed, compact and dense layouts. It also checks the archived
+results of the comparison with the Rust crate of Iroha.
 
 The native backend selects hardware instructions for recognized CRC64 and
 UTF-8 loops in ordinary Makoto source. It can combine a payload copy and

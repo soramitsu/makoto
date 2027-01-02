@@ -1,0 +1,49 @@
+; The first two words of a key store the constructor and its first field.
+(def ZcfAccess (-> RwKey (-> McKey MsWord) (-> McKey MsWord) Prop)
+  (fn key RwKey kind (-> McKey MsWord) first (-> McKey MsWord)
+    (Pi k MsWord x MsWord y MsWord
+      (let row (key k x y McZero)
+        (And (McWordEq (kind row) k) (McWordEq (first row) x))))))
+
+; Equal keys have equal tags and first fields, including the REC payload.
+(thm ZcfTags
+  (Pi key RwKey word RwAddr kind (-> McKey MsWord) first (-> McKey MsWord)
+    (-> (ZcfAccess key kind first) (ZbpTags key word)))
+  (fn key RwKey word RwAddr kind (-> McKey MsWord) first (-> McKey MsWord)
+      access (ZcfAccess key kind first)
+      k MsWord a MsWord b MsWord x MsWord y MsWord
+      equal (RwEqual (key k a b McZero) (key (word Pk7) x y McZero))
+    (let code (word Pk7)
+    (let dst (key code x y McZero)
+    (let goal (And (McWordEq k code) (McWordEq a x))
+    (let fields (fn row McKey (And (McWordEq (kind row) k) (McWordEq (first row) a)))
+      (equal fields (access k a b) goal
+        (fn tag (McWordEq (kind dst) k) arg (McWordEq (first dst) a)
+          (access code x y goal
+            (fn stored (McWordEq (kind dst) code) value (McWordEq (first dst) x)
+              (pair (McWordEq k code) (McWordEq a x)
+                (tag (fn z MsWord (McWordEq z code)) stored)
+                (arg (fn z MsWord (McWordEq z x)) value))))))))))))
+
+; Relate each projection of a visible row to the corresponding arena read.
+(thm ZcfRow
+  (Pi raw DzRaw key RwKey word RwAddr idx JwIndex at JfAddr rows JzSize addr JzAddr
+      view CxView hi JzSafe kind (-> McKey MsWord) first (-> McKey MsWord)
+    (-> (JfStride at IaEight) (JzFrame raw key ZoFlag word idx at rows addr view hi)
+        (ZcfAccess key kind first)
+        (Pi H RwAddr t MsWord
+          (-> (hi H) (KzSeen view H t)
+              (And (McWordEq (kind (McRow (view H) t)) (XzTag idx addr H t))
+                   (McWordEq (first (McRow (view H) t)) (XzFun idx addr H t)))))))
+  (fn raw DzRaw key RwKey word RwAddr idx JwIndex at JfAddr rows JzSize addr JzAddr
+      view CxView hi JzSafe kind (-> McKey MsWord) first (-> McKey MsWord)
+      stride (JfStride at IaEight) frame (JzFrame raw key ZoFlag word idx at rows addr view hi)
+      access (ZcfAccess key kind first)
+      H RwAddr t MsWord ready (hi H) seen (KzSeen view H t)
+    (let row (McRow (view H) t)
+    (let k (XzTag idx addr H t) (let x (XzFun idx addr H t) (let y (XzArg idx addr H t)
+    (let live (left (McLive (view H) t) (McSyntax row) seen)
+    (let equal (ZbjRow raw key ZoFlag word idx at rows addr view hi H t stride frame ready live)
+      (RwBack row (key k x y McZero) equal
+        (fn r McKey (And (McWordEq (kind r) k) (McWordEq (first r) x)))
+        (access k x y))))))))))
