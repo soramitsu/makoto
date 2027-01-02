@@ -48,8 +48,13 @@ FNR == 1 { file = FILENAME; sub(/.*\//, "", file) }
 cat > "$work/one.sh" <<'SH'
 base=$1; compiler=$2; flags=$3; at=$(cat "$base.at")
 "$compiler" < "$base.in" > "$base.c" 2> "$base.err" || { echo "bad $at: refused: $(cat "$base.err")"; exit 0; }
+# A forced include opens libc headers before runtime_host::features can
+# enable the POSIX clock declarations. Count allocations after stdlib.h.
+sed '/^#include <stdlib.h>$/a\
+#include "count.h"
+' "$base.c" > "$base.counted.c" || exit 1
 # shellcheck disable=SC2086
-cc -std=c11 $flags -Werror=return-type -w -include "${base%/*}/count.h" "$base.c" -o "$base.exe" 2> "$base.err" ||
+cc -std=c11 $flags -Werror=return-type -w "$base.counted.c" -o "$base.exe" 2> "$base.err" ||
     { echo "bad $at: the C compiler refuses it: $(head -1 "$base.err")"; exit 0; }
 number=0
 while read -r want arguments; do
@@ -68,7 +73,7 @@ while read -r want arguments; do
     else echo "good $at run $number"
     fi
 done < "$base.runs"
-rm -rf "$base.exe" "$base.c" "$base.exe.dSYM"
+rm -rf "$base.exe" "$base.c" "$base.counted.c" "$base.exe.dSYM"
 SH
 ls "$work"/*.in | xargs -P "${JOBS:-2}" -I '{}' sh -c 'sh "$1/one.sh" "${2%.in}" "$3" "$4"' - "$work" '{}' "$compiler" "$flags" > "$work/results"
 grep '^bad' "$work/results" || :
